@@ -4,7 +4,8 @@
 use std::time::Duration;
 
 use codemode_protocol::{
-    Cleanup, Envelope, ErrorCode, HostSession, Json, Message, Payload, Profile, RunId, Stage,
+    Cleanup, Envelope, ErrorCode, HostSession, Json, Message, Payload, Profile, ProfileId, RunId,
+    Stage,
 };
 use codemode_sandbox::{
     Arch, Backend, Capability, Fault, HostInfo, Observation, Policy, Reap, RunOutcome, Sandbox,
@@ -34,6 +35,8 @@ fn release_needs_both_build_family_and_display_version() {
 struct Fake {
     host: HostInfo,
     caps: Vec<Capability>,
+    /// 관문 인정표 행 일치(D-4). None은 probe 관측(이미지 잠금 등) 실패다.
+    row: Option<bool>,
     prepare: Result<(), Fault>,
     spawn: Result<(), Fault>,
     seen: Observation,
@@ -57,7 +60,9 @@ impl Fake {
                 revision: 9278,
                 arch: Arch::X64,
             },
-            caps: Policy::P0.required().to_vec(),
+            // capabilities()는 실행별 관측분만 보고한다(D-4).
+            caps: per_run(),
+            row: Some(true),
             prepare: Ok(()),
             spawn: Ok(()),
             seen: Observation {
@@ -68,6 +73,7 @@ impl Fake {
             reap: Reap {
                 process_gone: Some(true),
                 resources_released: Some(true),
+                violation: false,
             },
             clock: Duration::ZERO,
             prepare_cost: Duration::from_secs(1),
@@ -93,6 +99,9 @@ impl Backend for Fake {
     }
     fn capabilities(&mut self) -> Vec<Capability> {
         self.caps.clone()
+    }
+    fn gate_row(&mut self) -> Option<bool> {
+        self.row
     }
     fn prepare(&mut self, _: &Policy) -> Result<(), Fault> {
         self.clock += self.prepare_cost;
@@ -247,27 +256,46 @@ fn fake_unsupported_host_is_rejected_before_spawn() {
     assert!(floor.is_supported());
 }
 
+fn per_run() -> Vec<Capability> {
+    Policy::P0
+        .required()
+        .iter()
+        .copied()
+        .filter(|c| c.observed_per_run())
+        .collect()
+}
+
+/// D-4: P0는 관문 인정표 행과 실행별 관측을 모두 요구한다. 하나라도 없으면 Worker를 만들지 않는다.
 #[test]
-fn fake_each_missing_capability_is_rejected_before_spawn() {
-    for missing in Policy::P0.required() {
-        let caps = Policy::P0
-            .required()
-            .iter()
-            .copied()
-            .filter(|c| c != missing)
-            .collect();
-        let o = lifecycle(Fake {
-            caps,
+fn fake_missing_row_or_per_run_observation_is_rejected_before_spawn() {
+    let mut fakes: Vec<Fake> = per_run()
+        .iter()
+        .map(|missing| Fake {
+            caps: per_run().into_iter().filter(|c| c != missing).collect(),
             ..Fake::healthy()
-        });
+        })
+        .collect();
+    fakes.push(Fake {
+        row: Some(false),
+        ..Fake::healthy()
+    });
+    // 토큰·Job만으로는 PSEC·차단을 인정하지 않는다: 행 없이 모든 기능을 관측했다고 해도 거부한다.
+    fakes.push(Fake {
+        row: Some(false),
+        caps: Policy::P0.required().to_vec(),
+        ..Fake::healthy()
+    });
+    for fake in fakes {
+        let o = lifecycle(fake);
         assert_eq!(
             o.result,
-            Err(err(ErrorCode::MissingCapability, Stage::Probed)),
-            "{missing:?}"
+            Err(err(ErrorCode::MissingCapability, Stage::Probed))
         );
         assert_eq!(o.spawned, 0);
         assert!(o.delivered.is_empty());
     }
+    assert_eq!(per_run().len(), 4);
+    assert_eq!(codemode_sandbox::credited(&per_run(), true).len(), 9);
 }
 
 #[test]
@@ -487,6 +515,7 @@ fn fake_cleanup_needs_observed_exit_within_deadline() {
         let reap = Reap {
             process_gone,
             resources_released,
+            violation: false,
         };
         let o = lifecycle(Fake {
             reap,
@@ -535,4 +564,155 @@ fn fake_session_of_another_run_is_not_delivered() {
     );
     assert_eq!(o.terminated, 1);
     assert!(o.delivered.is_empty());
+}
+
+#[test]
+fn fake_reap_violation_is_reported_apart_from_cleanup() {
+    let mut sandbox = Sandbox::new(Fake {
+        reap: Reap {
+            process_gone: Some(true),
+            resources_released: Some(true),
+            violation: true,
+        },
+        ..Fake::healthy()
+    });
+    let caps = sandbox.probe(Policy::P0.required()).unwrap();
+    let prepared = sandbox
+        .prepare(caps, Policy::P0, RunId::parse(RUN).unwrap())
+        .unwrap();
+    let worker = sandbox.spawn(prepared).unwrap();
+    let report = sandbox.terminate_and_collect(worker);
+    assert_eq!(
+        (report.cleanup, report.violation),
+        (Cleanup::Verified, true)
+    );
+}
+
+/// D-4 시험 정책: 행 없이 실행별 관측만으로 준비하고, 컴파일된 fixture 하나만 conformance Start로 보낸다.
+#[test]
+fn fake_conformance_entry_runs_only_its_compiled_fixture() {
+    let mut sandbox = Sandbox::new(Fake {
+        row: Some(false),
+        ..Fake::healthy()
+    });
+    let run = || RunId::parse(RUN).unwrap();
+    let caps = sandbox.probe_conformance().unwrap();
+    assert_eq!(
+        sandbox
+            .prepare_conformance(caps, "no-such-fixture", run())
+            .unwrap_err(),
+        err(ErrorCode::InvalidRequest, Stage::Prepared)
+    );
+    let caps = sandbox.probe_conformance().unwrap();
+    let prepared = sandbox.prepare_conformance(caps, "smoke", run()).unwrap();
+    let mut worker = sandbox.spawn(prepared).unwrap();
+    // 일반 run은 시험 정책 Worker를 받지 않는다. fixture payload라도 거부한다.
+    let js = Payload::Javascript {
+        code: "1".into(),
+        input: Json::Null,
+    };
+    for payload in [fixture(), js] {
+        let ready = sandbox.verify_ready(&mut worker).unwrap();
+        assert_eq!(
+            sandbox
+                .run(ready, &mut session(Profile::CONFORMANCE), payload)
+                .unwrap_err(),
+            err(ErrorCode::InvalidRequest, Stage::Ready)
+        );
+    }
+    // 시험 세션이 아니면 conformance 실행도 거부한다.
+    let ready = sandbox.verify_ready(&mut worker).unwrap();
+    assert_eq!(
+        sandbox
+            .run_conformance(ready, &mut session(Profile::M0), Json::Null)
+            .unwrap_err(),
+        err(ErrorCode::InvalidRequest, Stage::Ready)
+    );
+    assert!(sandbox.backend().delivered.is_empty());
+    let ready = sandbox.verify_ready(&mut worker).unwrap();
+    let outcome = sandbox.run_conformance(ready, &mut session(Profile::CONFORMANCE), Json::Null);
+    assert_eq!(outcome, Ok(RunOutcome::Finished));
+    let _ = sandbox.terminate_and_collect(worker);
+    let delivered = &sandbox.backend().delivered;
+    assert_eq!(delivered.len(), 1);
+    let env = codemode_protocol::decode(&delivered[0], codemode_protocol::Side::Host).unwrap();
+    assert_eq!(
+        env.message,
+        Message::Start {
+            profile: ProfileId::Conformance,
+            payload: fixture()
+        }
+    );
+}
+
+/// D-4: 일반 prepare/run 경로는 시험 정책을 받지 않는다. 시험 정책 값은 공개 생성자가 없고(Policy::P0뿐),
+/// 시험 probe의 결과로는 P0를 준비할 수 없으며, P0 Worker는 conformance 실행을 받지 않는다.
+#[test]
+fn fake_general_path_refuses_conformance() {
+    let mut sandbox = Sandbox::new(Fake {
+        row: Some(false),
+        ..Fake::healthy()
+    });
+    let caps = sandbox.probe_conformance().unwrap();
+    assert_eq!(
+        sandbox
+            .prepare(caps, Policy::P0, RunId::parse(RUN).unwrap())
+            .unwrap_err(),
+        err(ErrorCode::PolicyNotEnforceable, Stage::Prepared)
+    );
+    assert_eq!(sandbox.backend().spawned, 0);
+
+    let mut sandbox = Sandbox::new(Fake::healthy());
+    let caps = sandbox.probe(Policy::P0.required()).unwrap();
+    let prepared = sandbox
+        .prepare(caps, Policy::P0, RunId::parse(RUN).unwrap())
+        .unwrap();
+    let mut worker = sandbox.spawn(prepared).unwrap();
+    let ready = sandbox.verify_ready(&mut worker).unwrap();
+    assert_eq!(
+        sandbox
+            .run_conformance(ready, &mut session(Profile::CONFORMANCE), Json::Null)
+            .unwrap_err(),
+        err(ErrorCode::InvalidRequest, Stage::Ready)
+    );
+    // P0 Worker라도 시험 세션으로는 일반 run을 하지 않는다.
+    let ready = sandbox.verify_ready(&mut worker).unwrap();
+    assert_eq!(
+        sandbox
+            .run(ready, &mut session(Profile::CONFORMANCE), fixture())
+            .unwrap_err(),
+        err(ErrorCode::InvalidRequest, Stage::Ready)
+    );
+    let _ = sandbox.terminate_and_collect(worker);
+    assert!(sandbox.backend().delivered.is_empty());
+}
+
+#[test]
+fn conformance_requires_only_per_run_capabilities() {
+    let mut sandbox = Sandbox::new(Fake {
+        row: Some(false),
+        caps: per_run().into_iter().skip(1).collect(),
+        ..Fake::healthy()
+    });
+    assert_eq!(
+        sandbox.probe_conformance().unwrap_err(),
+        err(ErrorCode::MissingCapability, Stage::Probed)
+    );
+}
+
+/// D-4·N6: 이미지 잠금이나 드라이브 관측이 실패하면 두 정책 모두 probe에서 MissingCapability로 거부한다.
+#[test]
+fn fake_failed_image_lock_refuses_both_policies_at_probe() {
+    let mut sandbox = Sandbox::new(Fake {
+        row: None,
+        ..Fake::healthy()
+    });
+    let missing = err(ErrorCode::MissingCapability, Stage::Probed);
+    assert_eq!(sandbox.probe(Policy::P0.required()).unwrap_err(), missing);
+    assert_eq!(sandbox.probe_conformance().unwrap_err(), missing);
+    assert_eq!(sandbox.backend().spawned, 0);
+    assert_eq!(
+        codemode_sandbox::admit(true, &per_run(), None, &per_run(), false),
+        Err(ErrorCode::MissingCapability)
+    );
 }

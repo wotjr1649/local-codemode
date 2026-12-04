@@ -5,8 +5,8 @@ use std::io::{self, Read, Write};
 use std::process::ExitCode;
 
 use codemode_protocol::{
-    Envelope, ErrorBody, ErrorCode, FrameReader, Message, Output, Payload, RunId, Side, Stage,
-    WireError, decode, encode, limits, write_frame,
+    Envelope, ErrorBody, ErrorCode, FrameReader, Message, NATIVE_FIXTURES, Output, Payload,
+    ProfileId, RunId, Side, Stage, WireError, decode, encode, limits, write_frame,
 };
 
 #[cfg(windows)]
@@ -51,7 +51,7 @@ fn serve(run_id: &RunId, input: impl Read, out: &mut impl Write) -> Result<(), W
     };
     send(out, &frame(run_id, 0, hello)?)?;
     let reply = match read_start(run_id, input) {
-        Ok(payload) => dispatch(run_id, payload),
+        Ok((profile, payload)) => dispatch(run_id, profile, payload),
         Err(e) => Err(body(e.code(), Stage::Ready, &e.to_string())),
     };
     let message = match reply {
@@ -75,7 +75,7 @@ fn serve(run_id: &RunId, input: impl Read, out: &mut impl Write) -> Result<(), W
 }
 
 /// Host→Worker 입력은 M0에서 Start 하나뿐이므로 누계도 프레임 하나로 묶는다.
-fn read_start(run_id: &RunId, input: impl Read) -> Result<Payload, WireError> {
+fn read_start(run_id: &RunId, input: impl Read) -> Result<(ProfileId, Payload), WireError> {
     let mut reader = FrameReader::new(input, limits::MAX_FRAME, 4 + u64::from(limits::MAX_FRAME));
     let bytes = reader.read_frame()?.ok_or(WireError::Truncated)?;
     let envelope = decode(&bytes, Side::Host)?;
@@ -83,12 +83,16 @@ fn read_start(run_id: &RunId, input: impl Read) -> Result<Payload, WireError> {
         return Err(WireError::Order("start"));
     }
     match envelope.message {
-        Message::Start { payload } => Ok(payload),
+        Message::Start { profile, payload } => Ok((profile, payload)),
         _ => Err(WireError::Order("expected Start")),
     }
 }
 
-fn dispatch(run_id: &RunId, payload: Payload) -> Result<codemode_protocol::Json, ErrorBody> {
+fn dispatch(
+    run_id: &RunId,
+    profile: ProfileId,
+    payload: Payload,
+) -> Result<codemode_protocol::Json, ErrorBody> {
     let Payload::NativeFixture { fixture_id, input } = payload else {
         return Err(body(
             ErrorCode::InvalidRequest,
@@ -96,6 +100,14 @@ fn dispatch(run_id: &RunId, payload: Payload) -> Result<codemode_protocol::Json,
             "native worker runs fixtures only",
         ));
     };
+    // 시험 정책(D-4)에서는 컴파일된 fixture만 받는다. Host 결함에 대비한 이중 방어이며 독립 검증이 아니다.
+    if profile == ProfileId::Conformance && !NATIVE_FIXTURES.contains(&fixture_id.as_str()) {
+        return Err(body(
+            ErrorCode::InvalidRequest,
+            Stage::Running,
+            "conformance runs compiled fixtures only",
+        ));
+    }
     let frame_len = |value: &codemode_protocol::Json| {
         let output = Output {
             value: value.clone(),
@@ -146,10 +158,14 @@ mod tests {
 
     /// Host 쪽 Start 프레임을 만든다.
     fn start(run: &RunId, seq: u32, payload: Payload) -> Vec<u8> {
+        start_as(run, seq, ProfileId::P0, payload)
+    }
+
+    fn start_as(run: &RunId, seq: u32, profile: ProfileId, payload: Payload) -> Vec<u8> {
         let envelope = Envelope {
             run_id: run.clone(),
             seq,
-            message: Message::Start { payload },
+            message: Message::Start { profile, payload },
         };
         let mut wire = Vec::new();
         write_frame(
@@ -241,6 +257,36 @@ mod tests {
             let msgs = served(&start(&run_id(), 0, payload));
             assert_eq!(error_code(&msgs[1]), ErrorCode::InvalidRequest);
         }
+    }
+
+    #[test]
+    fn conformance_profile_runs_only_compiled_fixtures() {
+        let smoke = fixture("smoke", r#"{"echo":"a","n":3}"#);
+        let msgs = served(&start_as(&run_id(), 0, ProfileId::Conformance, smoke));
+        assert!(matches!(&msgs[1], Message::Result { .. }), "{:?}", msgs[1]);
+        let unknown = fixture("no-such-fixture", "{}");
+        let msgs = served(&start_as(&run_id(), 0, ProfileId::Conformance, unknown));
+        assert_eq!(error_code(&msgs[1]), ErrorCode::InvalidRequest);
+    }
+
+    #[test]
+    fn every_listed_fixture_is_compiled_into_the_worker() {
+        // 잘못된 입력은 OS 접근 전에 거부되므로 fixture를 실제로 돌리지 않고 ID 인식만 본다.
+        let frame_len = |_: &Json| None;
+        let cx = native_fixture::Context {
+            run_id: "0123456789abcdef0123456789abcdef",
+            frame_len: &frame_len,
+        };
+        for id in NATIVE_FIXTURES {
+            let outcome = native_fixture::run(id, &Json::Bool(true), &cx);
+            assert_eq!(
+                outcome,
+                Err((ErrorCode::InvalidRequest, "invalid fixture input")),
+                "{id}"
+            );
+        }
+        let unknown = native_fixture::run("no-such-fixture", &Json::Bool(true), &cx);
+        assert_eq!(unknown, Err((ErrorCode::InvalidRequest, "unknown fixture")));
     }
 
     #[test]

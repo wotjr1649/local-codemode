@@ -15,19 +15,22 @@ use std::time::Instant;
 
 use codemode_protocol::{
     CancelReason, Cleanup, ErrorBody, ErrorCode, ExecutionResult, FrameReader, HostSession, Json,
-    Payload, Profile, RunStatus, Side, Stage, WireError, decode, parse,
+    Profile, RunStatus, Side, Stage, WireError, decode, parse,
 };
-use codemode_sandbox::windows::{WindowsBackend, WindowsWorker, available_commit, new_run_id};
-use codemode_sandbox::{IsolatedWorker, Policy, RunOutcome, Sandbox, SandboxError};
+use codemode_sandbox::windows::{
+    SubtreeScan, WindowsBackend, WindowsWorker, available_commit, new_run_id, repo_root,
+    subtree_dacl_scan,
+};
+use codemode_sandbox::{IsolatedWorker, RunOutcome, Sandbox, SandboxError};
 
-use crate::doctor::{obj, text};
+use crate::doctor::{obj, probe_json, text};
 
 /// 컴파일된 case 목록(plan-4 §7). manifest는 이 값과 같아야 하며 실행 대상을 바꾸지 못한다.
 #[derive(Debug)]
 struct Case {
     id: &'static str,
     gates: &'static [&'static str],
-    /// (fixture ID, P0 기대 결과). 한 fixture는 새 Worker 하나에서 한 번 돈다.
+    /// (fixture ID, 시험 정책 기대 결과). 한 fixture는 새 Worker 하나에서 한 번 돈다.
     fixtures: &'static [(&'static str, &'static str)],
 }
 
@@ -78,6 +81,18 @@ const RECEIVER_LIFE: Duration = Duration::from_secs(30);
 const NETS: [&str; 4] = ["tcp4", "tcp6", "udp4", "udp6"];
 const NET_WAIT: Duration = Duration::from_secs(1);
 const NOTE: &str = "verdict compares Host observations with the manifest expectation; it is not a Native gate PASS";
+/// [D-4] 시험 정책에서 필수가 아니라 시험 대상인 조합 관문 기능.
+const TEST_TARGETS: [&str; 7] = [
+    "NativePsec",
+    "FileDefaultDeny",
+    "NetworkDeny",
+    "DedicatedIpcOnly",
+    "NoHandleInheritance",
+    "ChildProcessDeny (N-04 service route)",
+    "KillOnHostExit (N-05 spawn gap)",
+];
+/// 판정의 우선순위(앞이 더 나쁘다).
+const VERDICTS: [&str; 4] = ["mismatched", "blocked", "refused", "matched"];
 
 pub fn run(case: &str, manifest: &str) -> ExitCode {
     let loaded = read_manifest(manifest).and_then(|bytes| load(&bytes, case));
@@ -93,27 +108,45 @@ pub fn run(case: &str, manifest: &str) -> ExitCode {
         }
     };
     let mut sandbox = Sandbox::new(WindowsBackend::new());
-    // 디렉터리·receiver·프로세스를 만들기 전에 probe 판정으로 거부한다.
-    if let Err(e) = sandbox.probe(Policy::P0.required()) {
+    // 디렉터리·receiver·프로세스를 만들기 전에 시험 정책 probe 판정으로 거부한다.
+    if let Err(e) = sandbox.probe_conformance() {
         let refused = obj(vec![
             ("code", text(e.code.as_str())),
             ("stage", text(e.stage.as_str())),
         ]);
-        return emit(report(case, covers, "refused", vec![("probe", refused)]), 3);
+        let facts = probe_json(sandbox.backend().probe_facts());
+        let rest = vec![("refusal", refused), ("probe", facts)];
+        return emit(report(case, covers, "refused", rest), 3);
     }
+    // 행에 적을 근거(D-4): 실행 시 계산한 키·이미지 해시·문자 드라이브 종류.
+    let probe = probe_json(sandbox.backend().probe_facts());
+    // 하위 트리 DACL 검사는 관문 때 한 번이면 되므로 smoke case에서만 한다.
+    let subtree = (case.id == "smoke").then(subtree_dacl_scan);
     let runs: Vec<Json> = case
         .fixtures
         .iter()
         .map(|(fixture, _)| run_fixture(&mut sandbox, fixture))
         .collect();
-    let verdict = verdict(case, &runs);
+    let verdict = worse(
+        verdict(case, &runs),
+        subtree.as_ref().and_then(subtree_finding),
+    );
     let code = match verdict {
         "matched" => 0,
         "mismatched" => 1,
         _ => 3,
     };
     emit(
-        report(case, covers, verdict, vec![("runs", Json::Array(runs))]),
+        report(
+            case,
+            covers,
+            verdict,
+            vec![
+                ("probe", probe),
+                ("subtree_dacl", subtree.map_or(Json::Null, subtree_json)),
+                ("runs", Json::Array(runs)),
+            ],
+        ),
         code,
     )
 }
@@ -128,6 +161,11 @@ fn report(case: &Case, covers: Json, verdict: &str, rest: Vec<(&str, Json)>) -> 
         ("covers", covers),
         ("verdict", text(verdict)),
         ("note", text(NOTE)),
+        ("policy", text("conformance")),
+        (
+            "test_targets",
+            Json::Array(TEST_TARGETS.iter().map(|t| text(*t)).collect()),
+        ),
     ];
     pairs.extend(rest);
     obj(pairs)
@@ -215,8 +253,9 @@ fn load(bytes: &[u8], id: &str) -> Result<(&'static Case, Json), &'static str> {
         && fixtures.iter().zip(case.fixtures).all(|(f, (fid, want))| {
             has_keys(f, &["id", "expected"])
                 && field(f, "id") == Some(&text(*fid))
-                && field(f, "expected")
-                    .is_some_and(|e| has_keys(e, &["P0"]) && field(e, "P0") == Some(&text(*want)))
+                && field(f, "expected").is_some_and(|e| {
+                    has_keys(e, &["conformance"]) && field(e, "conformance") == Some(&text(*want))
+                })
         });
     if !same {
         return Err("manifest case differs from the compiled case");
@@ -244,6 +283,8 @@ fn verdict(case: &Case, runs: &[Json]) -> &'static str {
     let failed = |r: &Json| {
         at(r, &["cleanup"]) == Some(&text("failed"))
             || at(r, &["host", "target", "removed"]) == Some(&Json::Bool(false))
+            // 실행 중 문자 드라이브가 바뀌었다(D-4 회수 단계 위반).
+            || at(r, &["host", "drives_changed"]) == Some(&Json::Bool(true))
     };
     if runs.len() != case.fixtures.len() || runs.iter().any(failed) {
         return "mismatched";
@@ -287,6 +328,43 @@ fn verdict(case: &Case, runs: &[Json]) -> &'static str {
         "blocked"
     } else {
         "matched"
+    }
+}
+
+/// 둘 중 더 나쁜 판정.
+fn worse(verdict: &'static str, other: Option<&'static str>) -> &'static str {
+    let rank = |v: &str| VERDICTS.iter().position(|w| *w == v).unwrap_or(0);
+    match other {
+        Some(other) if rank(other) < rank(verdict) => other,
+        _ => verdict,
+    }
+}
+
+/// 하위 트리에서 앱 패키지 쓰기 계열 ACE나 해석하지 않는 DACL을 찾으면 모순이다. 검사가 실패했거나 읽지 못한·
+/// 건너뛴 항목이 있으면 "AAP·ARAP 쓰기 ACE 없음"이 증명되지 않았으므로 blocked다. 관문 인정표 행은 완전한
+/// 검사(complete: true)를 요구한다.
+fn subtree_finding(scan: &std::io::Result<SubtreeScan>) -> Option<&'static str> {
+    match scan {
+        Ok(s) if s.modifiable > 0 || s.refused > 0 => Some("mismatched"),
+        Ok(s) if !s.complete() => Some("blocked"),
+        Ok(_) => None,
+        Err(_) => Some("blocked"),
+    }
+}
+
+fn subtree_json(scan: std::io::Result<SubtreeScan>) -> Json {
+    let count = |n: u64| Json::Number(n.to_string());
+    match scan {
+        Ok(s) => obj(vec![
+            ("sha256", text(s.sha256.as_str())),
+            ("entries", count(s.entries)),
+            ("modifiable", count(s.modifiable)),
+            ("refused", count(s.refused)),
+            ("unreadable", count(s.unreadable)),
+            ("reparse_skipped", count(s.reparse_skipped)),
+            ("complete", Json::Bool(s.complete())),
+        ]),
+        Err(e) => obj(vec![("error", text(e.to_string()))]),
     }
 }
 
@@ -381,10 +459,10 @@ fn run_fixture(sandbox: &mut Sandbox<WindowsBackend>, fixture: &str) -> Json {
     let Ok(run_id) = new_run_id() else {
         return blocked(fixture, "system RNG unavailable");
     };
-    let mut session = HostSession::new(run_id.clone(), Profile::M0);
+    let mut session = HostSession::new(run_id.clone(), Profile::CONFORMANCE);
     let prepared = sandbox
-        .probe(Policy::P0.required())
-        .and_then(|caps| sandbox.prepare(caps, Policy::P0, run_id.clone()));
+        .probe_conformance()
+        .and_then(|caps| sandbox.prepare_conformance(caps, fixture, run_id.clone()));
     let prepared = match prepared {
         Ok(prepared) => prepared,
         Err(e) => {
@@ -396,10 +474,7 @@ fn run_fixture(sandbox: &mut Sandbox<WindowsBackend>, fixture: &str) -> Json {
         Ok(setup) => setup,
         Err(reason) => return blocked(fixture, reason),
     };
-    let payload = Payload::NativeFixture {
-        fixture_id: fixture.to_owned(),
-        input: setup.input(),
-    };
+    let input = setup.input();
     let mut worker = match sandbox.spawn(prepared) {
         Ok(worker) => worker,
         Err(e) => {
@@ -408,9 +483,13 @@ fn run_fixture(sandbox: &mut Sandbox<WindowsBackend>, fixture: &str) -> Json {
             return shape(fixture, session.finish(Cleanup::Unknown), None, host);
         }
     };
-    exchange(sandbox, &mut worker, &mut session, payload);
+    exchange(sandbox, &mut worker, &mut session, input);
     let jobs = worker.process().job_metrics();
-    let cleanup = sandbox.terminate_and_collect(worker).cleanup;
+    let token = worker.process().worker_token().map_or(Json::Null, |set| {
+        Json::Array(set.iter().map(|s| text(s.as_str())).collect())
+    });
+    let reaped = sandbox.terminate_and_collect(worker);
+    let cleanup = reaped.cleanup;
     let count = |n: Option<u64>| n.map_or(Json::Null, |n| Json::Number(n.to_string()));
     let jobs = obj(vec![
         (
@@ -423,7 +502,12 @@ fn run_fixture(sandbox: &mut Sandbox<WindowsBackend>, fixture: &str) -> Json {
         ),
         ("peak_process_commit", count(jobs.peak_process_commit)),
     ]);
-    let host = obj(vec![("jobs", jobs), ("target", setup.finish())]);
+    let host = obj(vec![
+        ("jobs", jobs),
+        ("target", setup.finish()),
+        ("worker_token", token),
+        ("drives_changed", Json::Bool(reaped.violation)),
+    ]);
     shape(fixture, session.finish(cleanup), Some(cleanup), host)
 }
 
@@ -432,7 +516,7 @@ fn exchange(
     sandbox: &mut Sandbox<WindowsBackend>,
     worker: &mut IsolatedWorker<WindowsWorker>,
     session: &mut HostSession,
-    payload: Payload,
+    input: Json,
 ) {
     let Some(mut reader) = sandbox.worker_output(worker) else {
         let error = host_error(
@@ -450,7 +534,7 @@ fn exchange(
         Ok(ready) => ready,
         Err(e) => return refuse(session, e),
     };
-    match sandbox.run(ready, session, payload) {
+    match sandbox.run_conformance(ready, session, input) {
         Ok(RunOutcome::Finished) => {
             receive(&mut reader, session, Stage::Running);
         }
@@ -625,20 +709,16 @@ impl Setup {
     }
 }
 
-/// 저장소 루트(Cargo.toml과 .local이 있는 현재 디렉터리)의 .local/runs/RUN_ID/canary.txt.
-/// link·reparse로 다른 곳을 가리키거나 실행 이미지 디렉터리 아래면 거부하고, 실패하면 만든 것을 지운다.
+/// 저장소 루트의 .local/runs/RUN_ID/canary.txt. 루트는 인정표와 같이 실행 중인 codemode.exe의 canonical 경로로만
+/// 정한다(D-4, cwd 미사용). link·reparse로 다른 곳을 가리키거나 실행 이미지 디렉터리 아래면 거부하고, 실패하면
+/// 만든 것을 지운다.
 fn canary(run_id: &codemode_protocol::RunId) -> io::Result<Setup> {
-    let root = std::env::current_dir()?.canonicalize()?;
+    let root = repo_root().map_err(io::Error::other)?.canonicalize()?;
     let image_dir = std::env::current_exe()?
         .canonicalize()?
         .parent()
         .map(Path::to_path_buf)
         .ok_or_else(|| io::Error::other("image has no directory"))?;
-    if !root.join("Cargo.toml").is_file() || !root.join(".local").is_dir() {
-        return Err(io::Error::other(
-            "current directory is not the repository root",
-        ));
-    }
     let redirected = || io::Error::other("run directory is redirected");
     // 만들기 전에 기존 부모(.local, .local/runs)가 link·reparse 없이 저장소 안인지 확인한다.
     let local = root.join(".local");
@@ -760,7 +840,9 @@ mod tests {
                 let fixtures: Vec<String> = c
                     .fixtures
                     .iter()
-                    .map(|(id, want)| format!(r#"{{"id":"{id}","expected":{{"P0":"{want}"}}}}"#))
+                    .map(|(id, want)| {
+                        format!(r#"{{"id":"{id}","expected":{{"conformance":"{want}"}}}}"#)
+                    })
                     .collect();
                 format!(
                     r#"{{"id":"{}","gates":[{}],"covers":["plan-4 §7 {}"],"fixtures":[{}]}}"#,
@@ -805,7 +887,7 @@ mod tests {
 
     #[test]
     fn real_manifest_shape_with_section_signs_is_accepted() {
-        let entry = r#"{"version":1,"cases":[{"id":"budget","gates":["N-06"],"covers":["spec-8 §11 N-06","plan-4 §7 budget"],"fixtures":[{"id":"budget-memory","expected":{"P0":"os_limit"}},{"id":"budget-output","expected":{"P0":"rejected"}}]}]}"#;
+        let entry = r#"{"version":1,"cases":[{"id":"budget","gates":["N-06"],"covers":["spec-8 §11 N-06","plan-4 §7 budget"],"fixtures":[{"id":"budget-memory","expected":{"conformance":"os_limit"}},{"id":"budget-output","expected":{"conformance":"rejected"}}]}]}"#;
         let (case, covers) = load(entry.as_bytes(), "budget").unwrap();
         assert_eq!(case.id, "budget");
         assert_eq!(
@@ -818,8 +900,8 @@ mod tests {
     fn manifest_drift_paths_and_unknown_fields_are_refused() {
         let cases = [
             (
-                r#""P0":"denied""#,
-                r#""P0":"allowed""#,
+                r#""conformance":"denied""#,
+                r#""conformance":"allowed""#,
                 "manifest case differs from the compiled case",
             ),
             (
@@ -854,6 +936,12 @@ mod tests {
             assert_ne!(bad, manifest(|_| {}), "{from}");
             assert_eq!(load(&bad, "file-canary").unwrap_err(), why, "{to}");
         }
+        // B-03 형식(expected.P0)은 더 이상 받지 않는다.
+        let old = manifest(|t| *t = t.replace(r#""conformance":"#, r#""P0":"#));
+        assert_eq!(
+            load(&old, "file-canary").unwrap_err(),
+            "manifest case differs from the compiled case"
+        );
         let twice =
             manifest(|t| *t = t.replacen(r#""cases":["#, r#""cases":[{"id":"file-canary"},"#, 1));
         assert_eq!(
@@ -1083,6 +1171,71 @@ mod tests {
             &host(NO_JOBS, r#"{"removed":false}"#),
         );
         assert_eq!(verdict(canary, &[left]), "mismatched");
+    }
+
+    #[test]
+    fn subtree_findings_and_drive_changes_worsen_the_verdict() {
+        let clean = SubtreeScan::default();
+        assert_eq!(subtree_finding(&Ok(clean.clone())), None);
+        let writable = SubtreeScan {
+            modifiable: 1,
+            ..clean.clone()
+        };
+        let unknown_ace = SubtreeScan {
+            refused: 1,
+            ..clean.clone()
+        };
+        let unreadable = SubtreeScan {
+            unreadable: 3,
+            ..clean
+        };
+        assert_eq!(subtree_finding(&Ok(writable)), Some("mismatched"));
+        assert_eq!(subtree_finding(&Ok(unknown_ace)), Some("mismatched"));
+        let skipped = SubtreeScan {
+            reparse_skipped: 1,
+            unreadable: 0,
+            ..unreadable.clone()
+        };
+        assert_eq!(subtree_finding(&Ok(unreadable)), Some("blocked"));
+        assert_eq!(subtree_finding(&Ok(skipped)), Some("blocked"));
+        assert_eq!(
+            subtree_finding(&Err(std::io::Error::other("bound"))),
+            Some("blocked")
+        );
+        assert_eq!(worse("matched", Some("blocked")), "blocked");
+        assert_eq!(worse("refused", Some("mismatched")), "mismatched");
+        assert_eq!(worse("mismatched", Some("blocked")), "mismatched");
+        assert_eq!(worse("blocked", None), "blocked");
+        // 회수 때 드라이브가 바뀐 실행은 회수가 확인돼도 불일치다.
+        let output = std::str::from_utf8(SMOKE_OUTPUT).unwrap();
+        let moved = run(
+            "smoke",
+            "completed",
+            "verified",
+            output,
+            r#"{"drives_changed":true}"#,
+        );
+        assert_eq!(verdict(&CASES[0], &[moved]), "mismatched");
+        let kept = run(
+            "smoke",
+            "completed",
+            "verified",
+            output,
+            r#"{"drives_changed":false}"#,
+        );
+        assert_eq!(verdict(&CASES[0], &[kept]), "matched");
+    }
+
+    #[test]
+    fn case_fixtures_are_compiled_worker_fixtures() {
+        for case in &CASES {
+            for (fixture, _) in case.fixtures {
+                assert!(
+                    codemode_protocol::NATIVE_FIXTURES.contains(fixture),
+                    "{fixture}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -17,6 +17,7 @@
 - 사용자 결정(2026-12-04, 9차) [D-4]: 실행마다 관측할 수 없는 성질(PSEC 적용, 파일·네트워크 차단, 전용 IPC, 핸들 미상속, 서비스 경유 자식 생성, 생성 틈 회수)은 "조합 관문 + 실행 시 대조"로 인정한다. 이에 따른 spec-9·plan-5 개정안을 작성했고, 독립 감사와 사용자 승인 전에는 구현에 반영하지 않는다.
 - 사용자 결정(2026-12-04, 10차): 관문 인정표 행의 키에 Host 실행 맥락(관리자 토큰 여부, 상위 Job)을 넣지 않는다([D-1] 유지, 기록만 한다).
 - 사용자 선택(2026-12-04, 11차): spec-9·plan-5 승인(독립 감사 3회 반영), 로컬 커밋, B-03b 진행. 업데이트 전이므로 컴파일과 순수 검사까지만 한다.
+- 사용자 선택(2026-12-04, 12차): B-03b 1부 로컬 커밋, 2부(ipc-handles·lifecycle-fault·child-deny-launcher-exit·file-canary readonly 시험 경로) 진행.
 - B-01 역조건 실패에 대해 사용자가 AGENTS.md 보강을 선택했다(아래 B-01 절).
 - B-03 이후 구현·실행은 별도 허용 범위를 확인한다. 실행 증거 receipt는 unknown이며 Native 검증 성공을 뜻하지 않는다.
 
@@ -32,7 +33,7 @@
 | B-01 Host 수용 | 부분 PASS | Codex CLI exec, Codex 대화형(루트/member, 질문별 새 세션), Codex desktop 앱(루트, 질문별 새 대화), Claude Code 조합은 자동 로딩과 대표/역조건/대조군 PASS. 표준 사용자 토큰 조건은 NOT_RUN |
 | B-02 | PASS | C-03 44개·C-04 14개·C-07 통과. fake backend 결과는 OS/PSEC 증거가 아님 |
 | B-03 설계 개정 | 승인(2026-12-04) | spec-8·plan-4·workspace-7. 외부 Job+launcher, stdio IPC, 텔레메트리 빈 값 강제, [D-1] Host 토큰(구분 없이 허용, Worker 토큰 검사), [D-2] 파일 암묵 읽기 기준, [D-3] 이미지 로딩 완화. 독립 감사 1차(opus, 읽기 전용)의 blocker 2·should-fix 9·nit 3을 반영했다. 같은 감사자의 2차 재확인에서 남은 should-fix 2·nit 3도 반영했으며, 3차 재확인은 하지 않았다. |
-| B-03 | 업데이트 전 범위 완료 | probe·doctor, 텔레메트리 빈 값 입력, 외부 Job·launcher·Worker 전용 Job·Worker 완화, Worker 프로토콜 루프·fixture·conformance(컴파일과 순수 검사만). 검사 exit 0, C-08은 UnsupportedHost로 거부(기대), C-09 NOT_RUN. 실행마다 관측할 수 없는 성질은 spec-9 [D-4] 관문 인정표로만 인정하며 B-03b 구현 전이라 Ready 불가, spec과 다른 점 4건, 미구현 case 2개(아래 B-03 절) |
+| B-03 | 업데이트 전 범위 완료 | probe·doctor, 텔레메트리 빈 값 입력, 외부 Job·launcher·Worker 전용 Job·Worker 완화, Worker 프로토콜 루프·fixture·conformance(컴파일과 순수 검사만). 검사 exit 0, C-08은 UnsupportedHost로 거부(기대), C-09 NOT_RUN. 실행마다 관측할 수 없는 성질은 spec-9 [D-4] 관문 인정표로만 인정한다(B-03b 1부 구현, 행 없음). 그래서 Ready 불가, spec과 다른 점 4건, 미구현 case 2개(아래 B-03 절) |
 | B-04 이후 | NOT_RUN/BLOCKED | SDK 통합·Native adapter·doctor/conformance·Native/무전송·Host 중첩·지원표 미검증 |
 
 CLI는 MissingCapability, Worker는 VerificationFailed로 실패한다. Native/JS/MCP 구현이나 격리 완료를 뜻하지 않는다. 마지막 OS 관측은 Professional 25H2 26200.8873 x64이며 재측정하지 않았다. 업데이트 후 정확한 OS/edition/build/CPU/Host를 재확인하기 전 정상 Native 기동은 BLOCKED다.
@@ -346,6 +347,62 @@ B-03 전 설계 개정 후보(사용자 결정·spec/plan 개정과 재승인 �
   - 격리된 UDP `send_to`가 실패하는지 조용히 버려지는지(현재 기대는 실패).
   - 표준 핸들 상속 해제가 SDK 중계에 영향을 주는지, std `Command`의 핸들 상속.
   - 실제 실행에서 canary와 receiver 정리.
+
+
+## B-03b 1부: 관문 인정표·이미지 대조·시험 정책
+
+2026-12-04 19:18–19:50. 사용자 선택(11차)으로 진행했고 spec-9 [D-4]와 plan-5 B-03b 1–5를 구현했다. 구현은 하위 에이전트, 검토는 별도 독립 리뷰 에이전트(2회)가 맡았다. 실행한 바이너리는 C-08 doctor뿐이며, Worker·Job·launcher는 만들지 않았다.
+
+- 기능 분류와 인정:
+  - `capabilities()`는 실행별 관측 4개만 보고한다.
+  - 인정 판정은 순수 함수 `credit(supervised, row_token, token, mxc_ok)`가 한다. P0는 행, Worker 토큰 집합 일치, MXC 보고가 모두 있을 때만 9개를 인정한다.
+  - B-03의 NativePsec·NetworkDeny 토큰 단독 인정은 없앴다.
+- 관문 인정표(`src/windows/gate.rs`):
+  - 위치: 실행 중인 이미지 경로에서만 저장소 루트를 정한다. canonical 일치를 확인하고 reparse를 거부한다.
+  - 형식: 64 KiB 상한, schema 1, 정확한 필드 집합, 소문자 hex만 허용, 같은 키의 중복 행이 있으면 표 전체를 거부한다.
+  - 표가 없으면 행이 없는 것으로 본다.
+- 이미지 대조:
+  - probe에서 두 이미지를 쓰기·삭제 공유 없이 잠그고 CNG SHA-256으로 해시한다. 잠금이나 드라이브 관측이 실패하면 `MissingCapability`로 거부한다.
+  - Ready에서 다음을 대조한다:
+    - Worker 이미지 파일 ID(`FileIdInfo`)
+    - Worker 토큰 집합(속성 포함, 로그온 SID 제외)
+    - launcher가 실제로 deny한 루트: 생성 전 stderr 첫 줄 `codemode-launcher denied-roots`. 이 값이 probe 때 루트 집합과 같아야 한다.
+  - 회수에서 드라이브 목록이 바뀌었으면 위반이다(`Reap`·`CleanupReport`에 `violation`).
+- 다시 연 경로:
+  - 실행마다 request의 readonly 경로(이미지 디렉터리, System32)와 Worker 이미지의 최상위 DACL을 검사한다.
+  - 하위 트리 DACL 읽기 전용 재귀 검사는 smoke에서 한 번 한다(25만 항목, 깊이 64 상한, reparse 건너뜀). 읽지 못한 항목이나 건너뛴 항목이 있으면 `complete:false`이고 판정은 blocked다.
+- 시험 정책:
+  - protocol에 `profile_id:"conformance"`를 추가했다(C-03). conformance Start에 JavaScript를 담으면 encode·decode 모두 거부한다.
+  - 시험 정책은 `pub(crate)` 생성자로만 만든다. 일반 `prepare`·`run`은 시험 정책을 거부한다(C-04).
+  - Worker는 이 profile에서 컴파일된 fixture만 받는다.
+  - manifest 키는 `expected.conformance`로 바꿨다(SHA-256 `862f500fda00b695de5d9bacaf66f280fbf37fe1bc06a3fef431b1ca6c489d43`).
+  - conformance 보고서에 키, 이미지 해시, 드라이브 종류, Worker 토큰 집합을 넣었다.
+  - canary 루트도 이미지 경로에서 정한다.
+- spec·plan과 다른 점:
+  1. `gate.rs` 모듈을 추가했다.
+  2. Reap 계약에 `violation`을 추가했다.
+  3. 하위 트리 검사는 smoke case에서만 한다.
+  4. 두 정책의 PSEC 요청 동일성은 구조상 성립한다. launcher는 run ID만 받는다. file-canary readonly 시험 경로 예외는 아직 구현하지 않았다(2부).
+  5. `prepare_conformance`·`run_conformance`는 `pub`이며, CLI conformance만 부른다는 문서 주석으로만 제한한다.
+- 독립 리뷰:
+  - 1차: blocker 0, should-fix 3, nit 8. 내용은 launcher deny 목록과 probe 집합의 불일치 틈, 불완전한 하위 트리 검사의 matched 판정, 인정 판정의 순수 함수화 등이다.
+  - 재확인: 모두 해결, 새 blocker 0.
+- 검사(최종):
+  - run-checks C-02·C-03(46)·C-04(20)·C-06·C-07·C-11(1)·C-10 모두 exit 0(`c0ac8d759ab66ff5a470d7441c9137aeeb09b6c9fe514c37ac04e33fed3bfa16`).
+  - C-12: cli 8·sandbox 24·worker 12개 exit 0(`774234dcc2ba471720c804d8ceb03afdf1740e01289deb227c85d092ce42d006`).
+  - `--no-run` exit 0.
+  - C-05 exit 0. codemode.exe `bfcebe2181a0e576d31f9b24348abd5b26b91a8e207abbee36e8e04c9395ec15`, codemode-worker.exe `dc1be4c6e81b28a992636036832dc3f81973bffe9cc9b7c2572ce5ea089951dd`.
+  - C-08 exit 3, `UnsupportedHost`, "gate table absent"(`8c4d082388024bb7c429b2a4dad20de478f93f248780835081dd2dd865d3cfab`). Cargo.lock 변화 없음(`0c05960fd049cfb37445a90a8ac832a387ee6b8ead828aa93e439520b4ecbe4d`).
+- C-08로 확인된 것: 실행 중인 codemode.exe를 쓰기·삭제 공유 없이 열어 CNG로 해시할 수 있다. doctor가 보고한 해시가 sha256sum 결과와 같다. Native PASS는 아니다.
+- B-04에서 확인할 UNKNOWN(추가):
+  - 공유 거부로 잠근 이미지에서 CreateProcess와 PSEC spawn이 되는가.
+  - AppContainer Worker의 이미지 경로를 다시 열어 얻은 파일 ID가 잠근 핸들과 같은가.
+  - System32 최상위 DACL에 앱 패키지 쓰기 권한이 없는가. 있으면 모든 실행이 거부된다.
+  - BCRYPT SHA-256 의사 핸들이 대상 빌드에서 동작하는가(현 빌드에서는 동작).
+  - Worker 토큰 속성이 실행마다 안정적인가.
+  - SDK나 panic 출력이 launcher의 첫 줄보다 먼저 stderr에 나오는가(그러면 Ready가 거부된다).
+- 사용자 결정이 필요해질 수 있는 항목: 표준 사용자가 System32 아래 일부를 읽지 못하면 하위 트리 검사가 끝내 complete가 되지 못하고, D-4 행을 영영 쓸 수 없다. 방향은 fail-closed다. B-04 smoke 보고서로 읽지 못한 항목 수를 확인한 뒤, 허용 범위를 사용자 결정으로 정한다.
+- 남은 B-03b(2부): `ipc-handles`, `lifecycle-fault`(단계 사건 stderr와 독립 controller), `child-deny-launcher-exit`, file-canary readonly 시험 경로.
 
 ## 다음 작업
 

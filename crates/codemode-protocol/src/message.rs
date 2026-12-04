@@ -108,6 +108,22 @@ impl CancelReason {
     }
 }
 
+/// Start의 profile_id(spec §6.1). Conformance는 [D-4] 시험 정책이며 native_fixture만 싣는다.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProfileId {
+    P0,
+    Conformance,
+}
+
+impl ProfileId {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::P0 => "P0",
+            Self::Conformance => "conformance",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Payload {
     /// 검토된 고정 자체 Worker manifest의 fixture ID만 받는다.
@@ -142,6 +158,7 @@ pub enum Message {
         worker_build_id: String,
     },
     Start {
+        profile: ProfileId,
         payload: Payload,
     },
     ToolCall {
@@ -330,12 +347,19 @@ fn message_from(kind: &str, body: &Json) -> Result<Message, WireError> {
         }
         "Start" => {
             let p = fields(body, "Start", &["profile_id", "payload"], &[])?;
-            if as_str(req(p, "profile_id")?, "profile_id")? != "P0" {
-                return Err(WireError::Schema("profile_id"));
+            let profile = match as_str(req(p, "profile_id")?, "profile_id")? {
+                "P0" => ProfileId::P0,
+                "conformance" => ProfileId::Conformance,
+                _ => return Err(WireError::Schema("profile_id")),
+            };
+            let payload = payload_from(req(p, "payload")?)?;
+            // 시험 정책은 컴파일된 fixture만 실행한다. JavaScript를 실을 수 없다.
+            if profile == ProfileId::Conformance
+                && !matches!(payload, Payload::NativeFixture { .. })
+            {
+                return Err(WireError::Schema("conformance payload"));
             }
-            Message::Start {
-                payload: payload_from(req(p, "payload")?)?,
-            }
+            Message::Start { profile, payload }
         }
         "ToolCall" => {
             let p = fields(
@@ -545,7 +569,7 @@ fn error_json(body: &ErrorBody) -> Json {
 /// 직렬화는 clone과 재귀를 쓰므로, 파서를 거치지 않은 Host 값은 그 전에 반복문으로 깊이를 확인한다.
 fn values_within_depth(message: &Message) -> bool {
     let values: Vec<&Json> = match message {
-        Message::Start { payload } => match payload {
+        Message::Start { payload, .. } => match payload {
             Payload::NativeFixture { input, .. } | Payload::Javascript { input, .. } => vec![input],
         },
         Message::ToolCall { arguments, .. } => vec![arguments],
@@ -572,7 +596,7 @@ fn message_json(message: &Message) -> Json {
             ("protocol_version", num(PROTOCOL_VERSION)),
             ("worker_build_id", text(worker_build_id)),
         ]),
-        Message::Start { payload } => {
+        Message::Start { profile, payload } => {
             let payload = match payload {
                 Payload::NativeFixture { fixture_id, input } => obj(vec![
                     ("kind", text("native_fixture")),
@@ -585,7 +609,10 @@ fn message_json(message: &Message) -> Json {
                     ("input", input.clone()),
                 ]),
             };
-            obj(vec![("profile_id", text("P0")), ("payload", payload)])
+            obj(vec![
+                ("profile_id", text(profile.as_str())),
+                ("payload", payload),
+            ])
         }
         Message::ToolCall {
             call_id,

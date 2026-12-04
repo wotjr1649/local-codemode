@@ -38,6 +38,32 @@ pub const EXIT_NOT_ENFORCEABLE: u8 = 3;
 /// 요청을 만드는 중 I/O·준비 오류가 났다. Host는 3 밖의 모든 코드를 SetupFailed로 본다.
 const EXIT_SETUP_FAILED: u8 = 4;
 
+/// launcher stderr 첫 줄: 실제로 deniedPaths에 넣은 루트. Host가 Ready에서 probe 때의 루트 집합과 대조한다(D-4).
+const DENIED_PREFIX: &str = "codemode-launcher denied-roots ";
+/// 첫 줄의 상한(문자 드라이브 26개를 충분히 담는다).
+pub(super) const DENIED_LINE_MAX: usize = 256;
+
+/// `codemode-launcher denied-roots C:\|D:\` 형식의 한 줄(끝에 줄바꿈).
+pub(super) fn denied_line(roots: &[String]) -> String {
+    format!("{DENIED_PREFIX}{}\n", roots.join("|"))
+}
+
+/// 줄바꿈을 뺀 첫 줄을 해석한다. 형식이 다르거나 루트가 `X:\` 꼴이 아니거나 비었으면 None.
+pub(super) fn parse_denied_line(line: &[u8]) -> Option<Vec<String>> {
+    if line.len() > DENIED_LINE_MAX {
+        return None;
+    }
+    let roots = std::str::from_utf8(line)
+        .ok()?
+        .strip_prefix(DENIED_PREFIX)?;
+    let root = |r: &str| {
+        let b = r.as_bytes();
+        b.len() == 3 && b[0].is_ascii_uppercase() && b[1] == b':' && b[2] == b'\\'
+    };
+    let roots: Vec<String> = roots.split('|').map(str::to_owned).collect();
+    roots.iter().all(|r| root(r)).then_some(roots)
+}
+
 /// 중계 버퍼 크기. 프레임 경계와 무관하다.
 const RELAY_BUFFER: usize = 16 * 1024;
 
@@ -157,6 +183,19 @@ pub fn run(run_id: &str) -> ExitCode {
         }
         Err(_) => return ExitCode::from(EXIT_SETUP_FAILED),
     };
+    // 중계보다 먼저, 실제로 거부한 루트를 Host에 한 줄로 알린다. Host는 이 줄이 probe 때와 다르면 Ready를 거부한다.
+    let denied = request
+        .filesystem
+        .as_ref()
+        .map_or(&[][..], |f| f.denied_paths.as_slice());
+    let mut diag = io::stderr();
+    if diag
+        .write_all(denied_line(denied).as_bytes())
+        .and_then(|()| diag.flush())
+        .is_err()
+    {
+        return ExitCode::from(EXIT_SETUP_FAILED);
+    }
     // 중계 스레드보다 먼저, 단일 스레드에서 SDK가 HANDLE_LIST로 pipe 3개만 상속시킨다.
     let Ok(mut worker) = mxc_sdk::v1::spawn(request, SpawnOptions::default()) else {
         return ExitCode::FAILURE;
@@ -267,5 +306,31 @@ impl Drop for AttributeList<'_> {
     fn drop(&mut self) {
         // SAFETY: new에서 초기화에 성공한 목록만 존재하며 한 번만 해제한다.
         unsafe { DeleteProcThreadAttributeList(self.ptr()) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn denied_line_round_trips_and_rejects_other_shapes() {
+        let roots = vec![r"C:\".to_owned(), r"E:\".to_owned()];
+        let line = denied_line(&roots);
+        assert!(line.ends_with('\n'));
+        let body = line.trim_end_matches('\n').as_bytes();
+        assert_eq!(parse_denied_line(body), Some(roots));
+        for bad in [
+            "codemode-launcher denied-roots ",
+            r"codemode-launcher denied-roots C:\|",
+            r"codemode-launcher denied-roots c:\",
+            r"codemode-launcher denied-roots C:\x",
+            r"codemode-launcher denied-roots \\server\share\",
+            r"other C:\",
+        ] {
+            assert_eq!(parse_denied_line(bad.as_bytes()), None, "{bad}");
+        }
+        let long = format!("{DENIED_PREFIX}{}", vec![r"C:\"; 100].join("|"));
+        assert_eq!(parse_denied_line(long.as_bytes()), None);
     }
 }

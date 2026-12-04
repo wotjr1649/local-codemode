@@ -2,17 +2,22 @@
 //! launcher가 SDK로 Worker를 만든다. Ready는 Host 자신의 OS 관측으로만 확정하며 모든 실패는 거부다.
 #![allow(unsafe_code)]
 
+mod gate;
 mod job;
 pub mod launcher;
 mod policy;
 mod process;
 
+pub use gate::{Key, ProbeFacts, repo_root};
+pub use policy::{SubtreeScan, subtree_dacl_scan};
+
+use std::cell::OnceCell;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -98,18 +103,6 @@ pub fn mxc_facts() -> MxcFacts {
     }
 }
 
-/// 이 Backend가 실행마다 Host 관측으로 확인할 수 있는 기능. 나머지 필수 기능(FileDefaultDeny·DedicatedIpcOnly·
-/// NoHandleInheritance)은 probe에서 MissingCapability로 거부되어 Job·launcher를 만들기 전에 멈춘다.
-/// shortcut: 세 기능의 실행별 관측 근거는 B-04 실측으로 정한다.
-const OBSERVABLE: [Capability; 6] = [
-    Capability::NativePsec,
-    Capability::NetworkDeny,
-    Capability::ChildProcessDeny,
-    Capability::ProcessMemoryLimit,
-    Capability::KillOnHostExit,
-    Capability::SafeImageLoading,
-];
-
 /// 감독 대기 간격. 출력 예산 위반 표시를 이 간격으로 확인한다.
 const POLL: Duration = Duration::from_millis(20);
 
@@ -146,6 +139,13 @@ pub struct WindowsBackend {
     started: Instant,
     /// prepare가 만든 (외부 Job, Worker 전용 Job). spawn이 가져간다.
     jobs: Option<(Job, Job)>,
+    /// probe(gate_row)가 잠근 CLI·Worker 이미지. spawn이 가져가 회수 때까지 쥔다.
+    images: Option<gate::Images>,
+    /// probe에서 일치한 관문 인정표 행. P0 Worker의 Ready 대조에 쓴다.
+    row: Option<gate::Row>,
+    probe: Option<ProbeFacts>,
+    /// probe 때 MXC가 PSEC와 deny 경로 지원을 보고했다.
+    mxc_ok: bool,
 }
 
 impl WindowsBackend {
@@ -153,7 +153,16 @@ impl WindowsBackend {
         Self {
             started: Instant::now(),
             jobs: None,
+            images: None,
+            row: None,
+            probe: None,
+            mxc_ok: false,
         }
+    }
+
+    /// 마지막 probe의 관측(키·이미지 해시·문자 드라이브·인정표 판정). probe 전이면 None.
+    pub fn probe_facts(&self) -> Option<&ProbeFacts> {
+        self.probe.as_ref()
     }
 }
 
@@ -178,6 +187,17 @@ pub struct WindowsWorker {
     /// stdout·stderr 배출 스레드가 예산 초과를 표시한다.
     violated: Arc<AtomicBool>,
     policy: Policy,
+    /// launcher 생성 전에 잠근 이미지. 회수(drop)까지 쥔다.
+    images: gate::Images,
+    /// probe 때의 문자 드라이브(루트, 종류). 회수 때 다시 읽어 대조한다.
+    drives: Vec<(String, &'static str)>,
+    /// P0이면 대조할 행. 시험 정책은 None.
+    row: Option<gate::Row>,
+    /// Ready 관측에서 읽은 Worker 토큰 집합(보고용).
+    token: OnceCell<Vec<String>>,
+    mxc_ok: bool,
+    /// launcher stderr 첫 줄로 받은, 실제로 deniedPaths에 넣은 루트. 형식이 틀리면 None.
+    denied: Arc<OnceLock<Option<Vec<String>>>>,
 }
 
 /// 실행 뒤 회수 전에 Host가 직접 읽은 Job 지표. None은 관측 실패다.
@@ -197,6 +217,11 @@ impl WindowsWorker {
             worker_total_processes: self.worker_job.accounting().ok().map(|(total, _)| total),
             peak_process_commit: self.outer.peak_process_memory().ok().map(|p| p as u64),
         }
+    }
+
+    /// Ready 관측에서 읽은 Worker 토큰 그룹·권한 집합(속성 포함, 로그온 SID 제외). 읽지 못했으면 None.
+    pub fn worker_token(&self) -> Option<&[String]> {
+        self.token.get().map(Vec::as_slice)
     }
 }
 
@@ -248,17 +273,31 @@ impl Backend for WindowsBackend {
         host_facts().info
     }
 
-    /// 지원 Host이고 MXC가 PSEC와 deny 경로 지원을 보고할 때 실행별로 관측 가능한 기능만 보고한다.
+    /// 지원 Host이고 MXC가 PSEC와 deny 경로 지원을 보고할 때 observe가 실행마다 확인하는 기능만 보고한다(D-4).
+    /// PSEC 적용·파일·네트워크 차단·전용 IPC·핸들 미상속은 여기서 보고하지 않고 관문 인정표 행으로만 인정한다.
     fn capabilities(&mut self) -> Vec<Capability> {
         let mxc = mxc_facts();
-        if host_facts().info.is_supported() && mxc.psec_api_present && mxc.deny_paths {
-            OBSERVABLE.to_vec()
+        self.mxc_ok = mxc.psec_api_present && mxc.deny_paths;
+        if host_facts().info.is_supported() && self.mxc_ok {
+            crate::policy::PER_RUN.to_vec()
         } else {
             Vec::new()
         }
     }
 
+    fn gate_row(&mut self) -> Option<bool> {
+        let (facts, images, row) = gate::probe(&host_facts());
+        (self.probe, self.images, self.row) = (Some(facts), images, row);
+        // 이미지를 잠그지 못했거나 드라이브를 읽지 못했으면 두 정책 모두 probe에서 거부한다(D-4).
+        self.images.as_ref()?;
+        Some(self.row.is_some())
+    }
+
     fn prepare(&mut self, policy: &Policy) -> Result<(), Fault> {
+        // probe가 이미지를 잠그지 못했으면 Job도 만들지 않는다.
+        if self.images.is_none() {
+            return Err(Fault::SetupFailed);
+        }
         let outer = Job::create(Limits::outer(policy)).map_err(|_| Fault::SetupFailed)?;
         let worker = Job::create(Limits::worker_only(policy)).map_err(|_| Fault::SetupFailed)?;
         self.jobs = Some((outer, worker));
@@ -271,6 +310,15 @@ impl Backend for WindowsBackend {
         run_id: &RunId,
     ) -> Result<WindowsWorker, Fault> {
         let (outer, worker_job) = self.jobs.take().ok_or(Fault::SetupFailed)?;
+        let images = self.images.take().ok_or(Fault::SetupFailed)?;
+        let drives = self
+            .probe
+            .as_ref()
+            .ok_or(Fault::SetupFailed)?
+            .drives
+            .clone();
+        // 시험 정책은 행을 쓰지 않는다. P0는 probe에서 행이 일치해야 여기까지 온다.
+        let row = self.row.clone().filter(|_| policy.fixture().is_none());
         let deadlines = policy.deadlines();
         // 실패하면 외부 Job을 끝내고 비었는지 기다린다. 핸들 drop의 kill-on-close가 마지막 방어다.
         let fail = |fault| {
@@ -285,7 +333,13 @@ impl Backend for WindowsBackend {
         let (out, flag) = (launcher.stdout, violated.clone());
         thread::spawn(move || drain(out, budget, Some(tx), &flag));
         // shortcut: 진단 내용은 버리고 양만 센다. 가린 진단 보존은 3차 조각에서 붙인다.
-        let (err, flag) = (launcher.stderr, violated.clone());
+        let denied = Arc::new(OnceLock::new());
+        let err = FirstLine {
+            inner: launcher.stderr,
+            line: Vec::new(),
+            seen: denied.clone(),
+        };
+        let flag = violated.clone();
         thread::spawn(move || drain(err, budget, None, &flag));
         let until = Instant::now() + deadlines.prepare;
         let read_until = Arc::new(Mutex::new(until));
@@ -315,24 +369,39 @@ impl Backend for WindowsBackend {
             read_until,
             violated,
             policy: *policy,
+            images,
+            drives,
+            row,
+            token: OnceCell::new(),
+            mxc_ok: self.mxc_ok,
+            denied,
         })
     }
 
     /// spec §5 Ready 관측. 호출자는 먼저 worker_output으로 Worker Hello를 받아야 한다(3차 조각에서 연결).
     /// Worker 전용 Job 연결은 Worker가 이미지 로딩 완화를 적용한 것을 관측한 뒤에만 한다. 완화는 Worker의 main이
     /// 돌았다는 뜻이고, SDK는 자체 Job 연결 뒤에 재개하므로 중첩 순서가 SDK Job 아래가 된다.
-    /// 이 실행에서 실제로 확인한 것만 enforced에 넣는다.
+    /// 이 실행에서 실제로 확인한 것만 enforced에 넣는다. 조합 관문 기능은 P0 행의 Worker 토큰 집합이 같을 때만 넣는다.
     fn observe(&mut self, p: &WindowsWorker) -> Observation {
         let alive = process::running(&p.worker);
         let outer_limits = Limits::outer(&p.policy);
-        // shortcut: 이미지 식별은 경로뿐이다. spec §4의 배포 이미지 해시 확인은 B-04 Release provenance와 함께 붙인다.
+        // 경로와 함께 파일 ID가 launcher 생성 전에 잠가 해시한 이미지와 같아야 한다(D-4).
         let image_ok = policy::worker_image().is_ok_and(|expected| {
-            process::image_path(raw(&p.worker)).is_ok_and(|a| process::same_path(&a, &expected))
+            process::image_path(raw(&p.worker)).is_ok_and(|a| {
+                process::same_path(&a, &expected)
+                    && gate::path_file_id(&a).is_ok_and(|id| id == p.images.worker.id)
+            })
         });
         // SAFETY: 현재 프로세스 의사 핸들은 닫을 필요가 없다.
         let host = process::token_facts(unsafe { GetCurrentProcess() });
+        let worker_token = process::token_facts(raw(&p.worker));
+        if let Ok(t) = &worker_token {
+            let _ = p.token.set(t.gate_set());
+        }
         let token_ok = host.is_ok_and(|host| {
-            process::token_facts(raw(&p.worker)).is_ok_and(|t| t.acceptable(&host.user))
+            worker_token
+                .as_ref()
+                .is_ok_and(|t| t.acceptable(&host.user))
         });
         // shortcut: AppContainer Worker를 Host가 중첩 Job에 넣을 수 있는지는 B-04에서 실측한다.
         let mitigated = alive
@@ -354,19 +423,15 @@ impl Backend for WindowsBackend {
             && p.outer.limits().is_ok_and(|l| l == outer_limits)
             && p.worker_job
                 .limits()
-                .is_ok_and(|l| l == Limits::worker_only(&p.policy));
-        let mut enforced = Vec::new();
-        if supervised {
-            // 토큰은 AppContainer 속성만 증명한다(D-1). 네트워크는 capability SID 0개로만 본다.
-            enforced.extend([
-                Capability::ChildProcessDeny,
-                Capability::ProcessMemoryLimit,
-                Capability::KillOnHostExit,
-                Capability::NativePsec,
-                Capability::NetworkDeny,
-                Capability::SafeImageLoading,
-            ]);
-        }
+                .is_ok_and(|l| l == Limits::worker_only(&p.policy))
+            // launcher가 실제로 거부한 루트가 probe 때의 문자 드라이브와 같아야 한다(D-4).
+            && denied_roots(p).is_some_and(|roots| same_roots(roots, &p.drives));
+        let enforced = credit(
+            supervised,
+            p.row.as_ref().map(|row| row.worker_token.as_slice()),
+            p.token.get().map(Vec::as_slice),
+            p.mxc_ok,
+        );
         Observation {
             alive,
             supervised,
@@ -421,10 +486,87 @@ impl Backend for WindowsBackend {
             Some(code) if code != 0 => Some(false),
             _ => None,
         };
+        // 열거 뒤에 붙은 드라이브는 deny 목록에 없으므로 probe 때와 다르면 위반이다(D-4). 읽지 못해도 위반이다.
+        let violation = drives_changed(&p.drives, gate::drive_types());
         Reap {
             process_gone,
             resources_released,
+            violation,
         }
+    }
+}
+
+/// [D-4] 기능 인정. Host 감독 관측이 모두 성립하고 probe 때 MXC가 PSEC·deny 경로를 보고했어야 실행별 관측분을
+/// 인정하고, 그 위에 P0 행의 Worker 토큰 집합이 이번 Worker와 같을 때만 조합 관문 기능까지 인정한다.
+/// 토큰 관측만으로는 PSEC·차단·IPC·상속을 인정하지 않는다.
+fn credit(
+    supervised: bool,
+    row_token: Option<&[String]>,
+    token: Option<&[String]>,
+    mxc_ok: bool,
+) -> Vec<Capability> {
+    match (supervised && mxc_ok, row_token, token) {
+        (false, _, _) => Vec::new(),
+        (true, Some(row), Some(seen)) if row == seen => Policy::P0.required().to_vec(),
+        (true, _, _) => crate::policy::PER_RUN.to_vec(),
+    }
+}
+
+/// launcher가 보고한 거부 루트와 probe 때 문자 드라이브 루트가 집합으로 같다.
+fn same_roots(denied: &[String], probe: &[(String, &'static str)]) -> bool {
+    let mut a: Vec<&str> = denied.iter().map(String::as_str).collect();
+    let mut b: Vec<&str> = probe.iter().map(|(root, _)| root.as_str()).collect();
+    a.sort_unstable();
+    b.sort_unstable();
+    a == b
+}
+
+/// 회수 때 다시 읽은 (루트, 종류) 집합이 probe 때와 다르거나 읽지 못했다.
+fn drives_changed(
+    probe: &[(String, &'static str)],
+    now: io::Result<Vec<(String, &'static str)>>,
+) -> bool {
+    now.map_or(true, |mut now| {
+        let mut probe = probe.to_vec();
+        probe.sort_unstable();
+        now.sort_unstable();
+        now != probe
+    })
+}
+
+/// launcher의 거부 루트 줄을 준비 deadline까지 기다린다. 오지 않거나 형식이 틀리면 None.
+fn denied_roots(p: &WindowsWorker) -> Option<&Vec<String>> {
+    let until = *p.read_until.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if let Some(seen) = p.denied.get() {
+            return seen.as_ref();
+        }
+        if Instant::now() >= until {
+            return None;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// launcher stderr의 첫 줄(고정 형식 진단)만 상한 안에서 떼어 해석하고, 바이트는 그대로 흘려보낸다.
+struct FirstLine<R> {
+    inner: R,
+    line: Vec<u8>,
+    seen: Arc<OnceLock<Option<Vec<String>>>>,
+}
+
+impl<R: Read> Read for FirstLine<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if self.seen.get().is_none() {
+            let end = buf[..n].iter().position(|&b| b == b'\n');
+            self.line.extend_from_slice(&buf[..end.unwrap_or(n)]);
+            if end.is_some() || n == 0 || self.line.len() > launcher::DENIED_LINE_MAX {
+                let parsed = end.and_then(|_| launcher::parse_denied_line(&self.line));
+                let _ = self.seen.set(parsed);
+            }
+        }
+        Ok(n)
     }
 }
 
@@ -580,14 +722,106 @@ mod tests {
     use super::*;
 
     #[test]
-    fn capabilities_never_claim_what_observe_cannot_verify() {
+    fn capabilities_report_only_per_run_observations() {
         for c in [
+            Capability::NativePsec,
             Capability::FileDefaultDeny,
+            Capability::NetworkDeny,
             Capability::DedicatedIpcOnly,
             Capability::NoHandleInheritance,
         ] {
-            assert!(!OBSERVABLE.contains(&c), "{c:?}");
+            assert!(!crate::policy::PER_RUN.contains(&c), "{c:?}");
         }
+        // 행이 없으면 아무 기능도 P0에 인정되지 않는다.
+        assert!(crate::credited(&crate::policy::PER_RUN, false).is_empty());
+    }
+
+    fn set(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn credit_needs_supervision_mxc_and_the_row_token_set() {
+        let row = set(&["group:S-1-1-0:0x00000007"]);
+        let other = set(&["group:S-1-1-0:0x00000003"]);
+        let p0 = |c: &[Capability]| Policy::P0.required().iter().all(|r| c.contains(r));
+        let per_run = crate::policy::PER_RUN.to_vec();
+        // 일치: 9개 모두.
+        assert!(p0(&credit(true, Some(&row), Some(&row), true)));
+        // 토큰 불일치·토큰 미관측·행 없음: 실행별 관측분만이라 P0는 성립하지 않는다.
+        for (row_token, token) in [
+            (Some(row.as_slice()), Some(other.as_slice())),
+            (Some(row.as_slice()), None),
+            (None, Some(row.as_slice())),
+        ] {
+            let got = credit(true, row_token, token, true);
+            assert_eq!(got, per_run, "{row_token:?} {token:?}");
+            assert!(!p0(&got));
+        }
+        // MXC가 PSEC·deny 경로를 보고하지 않았거나 감독 관측이 깨졌으면 아무것도 인정하지 않는다.
+        assert!(credit(true, Some(&row), Some(&row), false).is_empty());
+        assert!(credit(false, Some(&row), Some(&row), true).is_empty());
+    }
+
+    #[test]
+    fn denied_roots_and_reap_drives_compare_as_sets() {
+        let probe = vec![
+            (r"C:\".to_owned(), "fixed"),
+            (r"E:\".to_owned(), "removable"),
+        ];
+        assert!(same_roots(&set(&[r"E:\", r"C:\"]), &probe));
+        // probe 때 있던 E:가 launcher 열거 때 빠졌다.
+        assert!(!same_roots(&set(&[r"C:\"]), &probe));
+        assert!(!same_roots(&set(&[r"C:\", r"E:\", r"F:\"]), &probe));
+        assert!(!drives_changed(
+            &probe,
+            Ok(probe.iter().rev().cloned().collect())
+        ));
+        let retyped = vec![(r"C:\".to_owned(), "fixed"), (r"E:\".to_owned(), "remote")];
+        assert!(drives_changed(&probe, Ok(retyped)));
+        assert!(drives_changed(&probe, Ok(probe[..1].to_vec())));
+        assert!(drives_changed(&probe, Err(io::Error::other("unreadable"))));
+    }
+
+    #[test]
+    fn first_stderr_line_is_parsed_once_and_bytes_pass_through() {
+        let read = |bytes: &[u8]| {
+            let seen = Arc::new(OnceLock::new());
+            let mut r = FirstLine {
+                inner: bytes,
+                line: Vec::new(),
+                seen: seen.clone(),
+            };
+            let mut out = Vec::new();
+            r.read_to_end(&mut out).unwrap();
+            assert_eq!(out, bytes);
+            seen.get().cloned()
+        };
+        let line = launcher::denied_line(&set(&[r"C:\", r"D:\"]));
+        let with_tail = format!("{line}worker diag\ncodemode-launcher denied-roots Z:\\\n");
+        assert_eq!(
+            read(with_tail.as_bytes()),
+            Some(Some(set(&[r"C:\", r"D:\"])))
+        );
+        // 줄바꿈 없이 끝났거나 형식이 틀리거나 상한을 넘으면 None.
+        assert_eq!(read(line.trim_end().as_bytes()), Some(None));
+        assert_eq!(read(b"VerificationFailed: x\n"), Some(None));
+        assert_eq!(read(&[b'x'; 4096]), Some(None));
+    }
+
+    #[test]
+    fn conformance_and_p0_share_psec_request_and_job_limits() {
+        let conformance = Policy::conformance("smoke");
+        assert_eq!(Limits::outer(&conformance), Limits::outer(&Policy::P0));
+        assert_eq!(
+            Limits::worker_only(&conformance),
+            Limits::worker_only(&Policy::P0)
+        );
+        assert_eq!(conformance.deadlines(), Policy::P0.deadlines());
+        // PSEC 요청은 정책 값을 입력으로 받지 않는다(policy::request의 인자는 이미지·Windows 경로·루트·run ID).
+        // launcher는 run ID만 받아 요청을 만들므로 두 정책의 요청은 구조적으로 같다.
+        // shortcut: file-canary의 readonly 시험 경로 예외(spec §4)는 아직 없다. 넣을 때 이 검사를 그 차이 하나만
+        // 허용하도록 바꾼다.
     }
 
     #[test]

@@ -7,14 +7,25 @@ pub mod session;
 
 pub use codec::{FrameReader, Json, WireError, parse, write_frame};
 pub use message::{
-    CallOutcome, CancelReason, Envelope, ErrorBody, Message, Output, Payload, RunId, Side, Stage,
-    decode, encode,
+    CallOutcome, CancelReason, Envelope, ErrorBody, Message, Output, Payload, ProfileId, RunId,
+    Side, Stage, decode, encode,
 };
 pub use session::{
     CallReport, CallState, Cleanup, ExecutionResult, HostSession, Profile, RunStatus,
 };
 
 pub const PROTOCOL_VERSION: u32 = 1;
+
+/// Worker에 컴파일된 native fixture ID(plan §7). conformance 진입점과 Worker는 이 목록 밖의 ID를 받지 않는다.
+pub const NATIVE_FIXTURES: [&str; 7] = [
+    "smoke",
+    "file-canary",
+    "network-loopback",
+    "child-deny",
+    "budget-memory",
+    "budget-output",
+    "cancel-timeout",
+];
 
 /// spec §6 P0 상한 중 protocol이 직접 집행하는 값. 실행 중 바꿀 수 없다.
 pub mod limits {

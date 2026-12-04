@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 
 use crate::codec::WireError;
 use crate::message::{
-    CallOutcome, CancelReason, Envelope, ErrorBody, Message, Output, Payload, RunId, Side, Stage,
-    encode,
+    CallOutcome, CancelReason, Envelope, ErrorBody, Message, Output, Payload, ProfileId, RunId,
+    Side, Stage, encode,
 };
 use crate::{ErrorCode, limits};
 
@@ -15,6 +15,8 @@ use crate::{ErrorCode, limits};
 pub struct Profile {
     tool_calls: u32,
     javascript: bool,
+    /// Start에 싣는 profile_id.
+    start: ProfileId,
 }
 
 impl Profile {
@@ -22,11 +24,19 @@ impl Profile {
     pub const M0: Self = Self {
         tool_calls: 0,
         javascript: false,
+        start: ProfileId::P0,
     };
     /// P0 상한 전체(도구 요청 32). JavaScript는 M1 이후 단계에서만 쓴다.
     pub const P0: Self = Self {
         tool_calls: limits::MAX_TOOL_CALLS,
         javascript: true,
+        start: ProfileId::P0,
+    };
+    /// [D-4] 시험 정책: 컴파일된 fixture 하나만, 도구 호출 없음. Start profile_id는 "conformance"다.
+    pub const CONFORMANCE: Self = Self {
+        tool_calls: 0,
+        javascript: false,
+        start: ProfileId::Conformance,
     };
 }
 
@@ -149,6 +159,10 @@ impl HostSession {
         &self.run_id
     }
 
+    pub fn profile(&self) -> Profile {
+        self.profile
+    }
+
     /// Worker 채널에서 decode한 envelope를 받는다. 위반은 기록되고 이후 모든 Worker 메시지를 거부한다.
     pub fn receive(&mut self, envelope: Envelope) -> Result<(), WireError> {
         let result = self.accept(envelope);
@@ -261,7 +275,10 @@ impl HostSession {
                 return Err(WireError::Limit("code"));
             }
         }
-        let frame = self.encode_next(Message::Start { payload })?;
+        let frame = self.encode_next(Message::Start {
+            profile: self.profile.start,
+            payload,
+        })?;
         self.tx_seq += 1;
         self.started = true;
         self.phase = Phase::Running;

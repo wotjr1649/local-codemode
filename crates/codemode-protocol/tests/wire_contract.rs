@@ -5,8 +5,8 @@ use std::io::Cursor;
 use codemode_protocol::limits::{MAX_DEPTH, MAX_FRAME, MAX_WORKER_OUTPUT};
 use codemode_protocol::{
     CallOutcome, CallReport, CallState, CancelReason, Cleanup, Envelope, ErrorBody, ErrorCode,
-    FrameReader, HostSession, Json, Message, Output, Payload, Profile, RunId, RunStatus, Side,
-    Stage, WireError, decode, encode, parse, write_frame,
+    FrameReader, HostSession, Json, Message, Output, Payload, Profile, ProfileId, RunId, RunStatus,
+    Side, Stage, WireError, decode, encode, parse, write_frame,
 };
 
 const RUN: &str = "0123456789abcdef0123456789abcdef";
@@ -202,8 +202,12 @@ fn every_message_kind_round_trips() {
         data,
     };
     let host = [
-        Message::Start { payload: fixture() },
         Message::Start {
+            profile: ProfileId::P0,
+            payload: fixture(),
+        },
+        Message::Start {
+            profile: ProfileId::P0,
             payload: Payload::Javascript {
                 code: "1".into(),
                 input: Json::Array(vec![]),
@@ -372,7 +376,13 @@ fn closed_union_rejects_unknown_missing_and_mistyped_fields() {
 #[test]
 fn direction_and_worker_error_codes_are_enforced() {
     let start = encode(
-        &worker(0, Message::Start { payload: fixture() }),
+        &worker(
+            0,
+            Message::Start {
+                profile: ProfileId::P0,
+                payload: fixture(),
+            },
+        ),
         Side::Host,
     )
     .unwrap();
@@ -1199,4 +1209,88 @@ fn deep_host_values_are_rejected_in_every_carrier() {
         };
         assert_eq!(encode(&env, side), Err(WireError::DepthExceeded), "{kind}");
     }
+}
+
+#[test]
+fn conformance_start_carries_only_native_fixtures() {
+    let start = |profile: &str, payload: &str| {
+        envelope_json(
+            "0",
+            "Start",
+            &format!(r#"{{"profile_id":"{profile}","payload":{payload}}}"#),
+        )
+    };
+    let fixture = r#"{"kind":"native_fixture","fixture_id":"smoke","input":null}"#;
+    let js = r#"{"kind":"javascript","code":"1","input":null}"#;
+    let env = decode(start("conformance", fixture).as_bytes(), Side::Host).unwrap();
+    assert!(matches!(
+        env.message,
+        Message::Start {
+            profile: ProfileId::Conformance,
+            payload: Payload::NativeFixture { .. }
+        }
+    ));
+    assert!(decode(start("P0", js).as_bytes(), Side::Host).is_ok());
+    for bad in [
+        start("conformance", js),
+        start("Conformance", fixture),
+        start("CONFORMANCE", fixture),
+    ] {
+        assert!(
+            decode(bad.as_bytes(), Side::Host).is_err(),
+            "accepted {bad}"
+        );
+    }
+    // 보내는 쪽 encode도 같은 검증을 거친다.
+    let js_start = Message::Start {
+        profile: ProfileId::Conformance,
+        payload: Payload::Javascript {
+            code: "1".into(),
+            input: Json::Null,
+        },
+    };
+    assert_eq!(
+        encode(&worker(0, js_start), Side::Host),
+        Err(WireError::Schema("conformance payload"))
+    );
+}
+
+#[test]
+fn conformance_session_sends_conformance_start_without_javascript() {
+    let mut s = HostSession::new(run_id(), Profile::CONFORMANCE);
+    s.receive(worker(0, hello())).unwrap();
+    s.mark_ready().unwrap();
+    let js = Payload::Javascript {
+        code: "1".into(),
+        input: Json::Null,
+    };
+    assert!(s.start(js).is_err());
+    let frame = s.start(fixture()).unwrap();
+    let env = decode(&frame, Side::Host).unwrap();
+    assert_eq!(
+        env.message,
+        Message::Start {
+            profile: ProfileId::Conformance,
+            payload: fixture()
+        }
+    );
+    assert_eq!(s.profile(), Profile::CONFORMANCE);
+    // 도구 호출은 M0와 같이 위반이다.
+    assert!(s.receive(worker(1, tool_call(0))).is_err());
+    // 일반 P0 세션의 Start는 P0다.
+    let frame = running_frame(Profile::P0);
+    assert!(matches!(
+        decode(&frame, Side::Host).unwrap().message,
+        Message::Start {
+            profile: ProfileId::P0,
+            ..
+        }
+    ));
+}
+
+fn running_frame(profile: Profile) -> Vec<u8> {
+    let mut s = HostSession::new(run_id(), profile);
+    s.receive(worker(0, hello())).unwrap();
+    s.mark_ready().unwrap();
+    s.start(fixture()).unwrap()
 }

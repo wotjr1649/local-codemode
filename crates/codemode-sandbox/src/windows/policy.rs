@@ -3,8 +3,10 @@
 #![allow(unsafe_code)]
 
 use std::ffi::OsString;
+use std::fs;
 use std::io;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 
@@ -18,7 +20,9 @@ use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE
 use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, GetAce, PSECURITY_DESCRIPTOR,
 };
-use windows_sys::Win32::Storage::FileSystem::GetLogicalDriveStringsW;
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_REPARSE_POINT, GetLogicalDriveStringsW,
+};
 use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 use windows_sys::Win32::System::SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -47,19 +51,137 @@ pub fn worker_image() -> io::Result<PathBuf> {
 /// 정책상 강제할 수 없는 거부는 ErrorKind::Unsupported, 그 밖의 오류는 준비 실패다.
 pub fn worker_request(run_id: &RunId) -> io::Result<ContainerRequest> {
     let image = worker_image()?;
-    let dir = image
-        .parent()
-        .ok_or_else(|| refuse("image has no directory"))?;
-    // shortcut: 다시 여는 System32와 그 하위 경로의 DACL 기준은 B-04에서 정한다.
-    for path in [dir, image.as_path()] {
+    let request = request(&image, &windows_dir()?, volume_roots()?, run_id)
+        .ok_or_else(|| refuse("worker request cannot be built"))?;
+    // 다시 연 모든 경로(이미지 디렉터리·System32 등)와 Worker 이미지 파일의 최상위 DACL을 실행마다 본다(spec §4).
+    // 하위 트리는 관문 때 subtree_dacl_scan으로 한 번 본다.
+    let reopened = request.filesystem.iter().flat_map(|f| &f.readonly_paths);
+    for path in reopened.map(Path::new).chain([image.as_path()]) {
         if app_packages_can_modify(&dacl_aces(path)?) {
-            return Err(refuse(
-                "worker image or its directory is writable by app packages",
-            ));
+            return Err(refuse("a reopened path is writable by app packages"));
         }
     }
-    request(&image, &windows_dir()?, volume_roots()?, run_id)
-        .ok_or_else(|| refuse("worker request cannot be built"))
+    Ok(request)
+}
+
+/// 다시 여는 디렉터리 하위 트리 DACL의 읽기 전용 요약(spec §4). 관문 때 conformance가 한 번 실행해 해시로 보고한다.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SubtreeScan {
+    /// 정렬한 "상대 경로\tACE 목록" 줄들의 SHA-256(hex). 설치 경로가 달라도 같은 내용이면 같다.
+    pub sha256: String,
+    pub entries: u64,
+    /// 앱 패키지 그룹에 쓰기 계열 권한을 주는 항목.
+    pub modifiable: u64,
+    /// null DACL이나 해석하지 않는 ACE 형식이 있는 항목.
+    pub refused: u64,
+    /// DACL이나 목록을 읽지 못한 항목.
+    pub unreadable: u64,
+    /// 따라가지 않고 건너뛴 link·reparse 항목.
+    pub reparse_skipped: u64,
+}
+
+impl SubtreeScan {
+    /// 읽지 못하거나 건너뛴 항목이 없다. 관문 인정표 행은 완전한 검사 결과만 근거로 삼는다(D-4).
+    pub fn complete(&self) -> bool {
+        self.unreadable == 0 && self.reparse_skipped == 0
+    }
+}
+
+/// 하위 트리 검사의 상한. 넘으면 결과가 불완전하므로 오류다.
+const SCAN_MAX_ENTRIES: u64 = 250_000;
+const SCAN_MAX_DEPTH: usize = 64;
+
+/// PSEC 요청이 다시 여는 읽기 전용 경로(이미지 디렉터리·System32 등) 아래를 재귀로 읽기만 한다. link·reparse는
+/// 따라가지 않고 건너뛴다.
+/// shortcut: 열거와 DACL 조회 사이의 교체(TOCTOU)는 막지 않는다. 증거 기록용이며 실행 중 쓰기 차단은 N-02의
+/// readonly 재개방 강제에 기댄다.
+pub fn subtree_dacl_scan() -> io::Result<SubtreeScan> {
+    let roots = readonly_paths(&worker_image()?, &windows_dir()?)
+        .ok_or_else(|| refuse("reopened paths cannot be built"))?;
+    let mut scan = SubtreeScan::default();
+    let mut lines = Vec::new();
+    // 설치 경로가 달라도 같은 내용이면 같은 해시가 되도록 경로 대신 목록 순번을 쓴다.
+    for (i, root) in roots.iter().enumerate() {
+        let (tag, root) = (format!("readonly{i}"), Path::new(root));
+        scan_entry(root, &tag, &mut scan, &mut lines);
+        walk(root, &tag, 0, &mut scan, &mut lines)?;
+    }
+    scan.sha256 = super::gate::hex(&super::gate::sha256(&lines)?);
+    Ok(scan)
+}
+
+fn walk(
+    dir: &Path,
+    rel: &str,
+    depth: usize,
+    scan: &mut SubtreeScan,
+    lines: &mut Vec<u8>,
+) -> io::Result<()> {
+    if depth >= SCAN_MAX_DEPTH {
+        return Err(io::Error::other("subtree deeper than the scan limit"));
+    }
+    let listed = fs::read_dir(dir).and_then(|entries| entries.collect::<io::Result<Vec<_>>>());
+    let mut entries = match listed {
+        Ok(entries) => entries,
+        // 최상위 목록을 못 읽으면 검사 자체가 성립하지 않는다.
+        Err(e) if depth == 0 => return Err(e),
+        Err(e) => {
+            scan.unreadable += 1;
+            lines.extend(format!("{rel}\t!list {}\n", os_error(&e)).bytes());
+            return Ok(());
+        }
+    };
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        scan.entries += 1;
+        if scan.entries > SCAN_MAX_ENTRIES {
+            return Err(io::Error::other("subtree larger than the scan limit"));
+        }
+        let rel = format!("{rel}\\{}", entry.file_name().to_string_lossy());
+        // DirEntry 메타데이터는 열거 결과이며 link를 따라가지 않는다.
+        let meta = entry.metadata()?;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            scan.reparse_skipped += 1;
+            lines.extend(format!("{rel}\treparse\n").bytes());
+            continue;
+        }
+        let path = entry.path();
+        scan_entry(&path, &rel, scan, lines);
+        if meta.is_dir() {
+            walk(&path, &rel, depth + 1, scan, lines)?;
+        }
+    }
+    Ok(())
+}
+
+/// 한 항목의 DACL을 한 줄로 남기고 판정을 센다.
+fn scan_entry(path: &Path, rel: &str, scan: &mut SubtreeScan, lines: &mut Vec<u8>) {
+    let line = match dacl_aces(path) {
+        Ok(aces) => {
+            if app_packages_can_modify(&aces) {
+                scan.modifiable += 1;
+            }
+            let aces: Vec<String> = aces
+                .iter()
+                .map(|(kind, sid, mask)| format!("{kind}:{sid}:{mask:#x}"))
+                .collect();
+            aces.join(";")
+        }
+        Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+            scan.refused += 1;
+            format!("!refused {e}")
+        }
+        Err(e) => {
+            scan.unreadable += 1;
+            format!("!read {}", os_error(&e))
+        }
+    };
+    lines.extend(format!("{rel}\t{line}\n").bytes());
+}
+
+fn os_error(e: &io::Error) -> String {
+    e.raw_os_error()
+        .map_or_else(|| format!("{:?}", e.kind()), |code| code.to_string())
 }
 
 fn refuse(reason: &str) -> io::Error {
@@ -126,6 +248,21 @@ unsafe fn ace(acl: *const ACL, index: u32) -> io::Result<(u32, String, u32)> {
     Ok((kind, super::process::sid_string(sid)?, mask))
 }
 
+/// 다시 여는 읽기 전용 경로. 첫째는 Worker 이미지 디렉터리다. 요청과 하위 트리 검사가 같은 목록을 쓴다.
+/// 상대 경로·드라이브 루트의 이미지·비UTF-8 경로는 None이다.
+fn readonly_paths(worker: &Path, windows: &Path) -> Option<Vec<String>> {
+    let dir = worker.parent().filter(|d| d.parent().is_some())?;
+    if !worker.is_absolute() || !windows.is_absolute() {
+        return None;
+    }
+    // shortcut: 읽기 전용 예외는 이미지 디렉터리와 System32뿐이다. 실제 로딩 경로(AppPatch·WinSxS 등)는
+    // B-04에서 여러 깊이 canary와 함께 확정한다.
+    Some(vec![
+        dir.to_str()?.to_owned(),
+        format!(r"{}\System32", windows.to_str()?),
+    ])
+}
+
 /// 순수 조립. 상대 경로·드라이브 루트의 이미지·비UTF-8 경로·빈 거부 목록은 None이다.
 /// Worker 인자는 Hello 귀속용 run ID 하나뿐이다.
 pub fn request(
@@ -134,18 +271,11 @@ pub fn request(
     roots: Vec<String>,
     run_id: &RunId,
 ) -> Option<ContainerRequest> {
-    let dir = worker.parent().filter(|d| d.parent().is_some())?;
-    if !worker.is_absolute() || !windows.is_absolute() || roots.is_empty() {
+    if roots.is_empty() {
         return None;
     }
-    let (image, dir, windows) = (
-        worker.to_str()?,
-        dir.to_str()?.to_owned(),
-        windows.to_str()?,
-    );
-    // shortcut: 읽기 전용 예외는 이미지 디렉터리와 System32뿐이다. 실제 로딩 경로(AppPatch·WinSxS 등)는
-    // B-04에서 여러 깊이 canary와 함께 확정한다.
-    let system32 = format!(r"{windows}\System32");
+    let readonly = readonly_paths(worker, windows)?;
+    let (image, dir) = (worker.to_str()?, readonly[0].clone());
     let mut config = ProcessContainerConfig::default();
     config.learning_mode = false;
     config.capabilities = Vec::new();
@@ -154,7 +284,7 @@ pub fn request(
         command: format!("\"{image}\" {}", run_id.as_str()),
         filesystem: Some(FilesystemPolicy {
             readwrite_paths: Vec::new(),
-            readonly_paths: vec![dir.clone(), system32],
+            readonly_paths: readonly,
             denied_paths: roots,
             clear_policy_on_exit: None,
         }),
@@ -178,7 +308,7 @@ pub fn request(
         // PSEC는 두 이름의 존재만 요구한다(SDK launch_diagnostics). 사용자 경로는 넘기지 않는다.
         // shortcut: 빈 LOCALAPPDATA로 Worker가 기동하는지는 B-04에서 확인한다.
         environment: Some(vec![
-            ("SYSTEMROOT".into(), windows.into()),
+            ("SYSTEMROOT".into(), windows.to_str()?.into()),
             ("LOCALAPPDATA".into(), String::new()),
         ]),
         inherit_default_environment: Some(false),
@@ -271,6 +401,23 @@ mod tests {
                 "{sid} {mask:#x}"
             );
         }
+    }
+
+    #[test]
+    fn subtree_line_records_unreadable_entries_without_failing() {
+        let (mut scan, mut lines) = (SubtreeScan::default(), Vec::new());
+        scan_entry(
+            Path::new(r"Z:\codemode-missing\entry"),
+            "image\\x",
+            &mut scan,
+            &mut lines,
+        );
+        assert_eq!((scan.unreadable, scan.modifiable, scan.refused), (1, 0, 0));
+        let line = String::from_utf8(lines).unwrap();
+        assert!(
+            line.starts_with("image\\x\t!read ") && line.ends_with('\n'),
+            "{line}"
+        );
     }
 
     #[test]

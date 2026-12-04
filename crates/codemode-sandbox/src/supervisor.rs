@@ -4,10 +4,11 @@
 use std::time::Duration;
 
 use codemode_protocol::{
-    Cleanup, ErrorCode, FrameReader, HostSession, Payload, RunId, Stage, WireError, limits,
+    Cleanup, ErrorCode, FrameReader, HostSession, Json, NATIVE_FIXTURES, Payload, Profile, RunId,
+    Stage, WireError, limits,
 };
 
-use crate::{Capability, HostInfo, Policy, SandboxError};
+use crate::{Capability, HostInfo, Policy, SandboxError, admit};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Fault {
@@ -32,6 +33,8 @@ pub struct Observation {
 pub struct Reap {
     pub process_gone: Option<bool>,
     pub resources_released: Option<bool>,
+    /// 회수 때 다시 본 실행 조건이 probe 때와 달랐다([D-4] 문자 드라이브 집합). 회수 성공과 별개인 위반이다.
+    pub violation: bool,
 }
 
 /// Worker 출력은 전용 채널에서 protocol FrameReader가 길이·누계 검사 후 읽는다. 여기서 버퍼링하지 않는다.
@@ -53,8 +56,11 @@ pub trait Backend {
     /// 단조 시계.
     fn now(&mut self) -> Duration;
     fn host_info(&mut self) -> HostInfo;
-    /// Native 계층이 실제로 강제할 수 있다고 확인한 기능.
+    /// 이 Backend가 실행마다 Host 관측으로 확인하는 기능([D-4] 실행별 관측분)만.
     fn capabilities(&mut self) -> Vec<Capability>;
+    /// probe 단계 관측(이미지 잠금·해시, 문자 드라이브)을 하고, 그 결과가 [D-4] 관문 인정표의 행과 일치하는지.
+    /// None은 관측 실패이며 두 정책 모두 거부된다. 시험 정책은 행 일치를 요구하지 않는다.
+    fn gate_row(&mut self) -> Option<bool>;
     fn prepare(&mut self, policy: &Policy) -> Result<(), Fault>;
     /// 고정 Worker 이미지만 payload 없이 생성한다. run_id는 Worker Hello의 귀속에만 쓴다.
     fn spawn_fixed_worker(
@@ -115,6 +121,7 @@ pub struct ReadyWorker<'w, P> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CleanupReport {
     pub cleanup: Cleanup,
+    pub violation: bool,
 }
 
 pub struct Sandbox<B> {
@@ -141,24 +148,64 @@ impl<B: Backend> Sandbox<B> {
         &self.backend
     }
 
-    /// 지원 Host와 required 기능을 확인한다. 하나라도 없으면 Worker를 만들지 않는다.
+    /// 지원 Host와 required 기능을 확인한다. 기능은 [D-4]대로 관문 인정표 행과 실행별 관측으로만 인정하며
+    /// 하나라도 없으면 Worker를 만들지 않는다.
     pub fn probe(&mut self, required: &[Capability]) -> Result<Capabilities, SandboxError> {
+        self.probe_with(required, true)
+    }
+
+    /// [D-4] 시험 정책 probe. CLI `conformance` 명령만 부른다. 행을 요구하지 않고 실행별 관측 기능만 확인한다. 결과로는 P0를 준비할 수 없다.
+    pub fn probe_conformance(&mut self) -> Result<Capabilities, SandboxError> {
+        self.probe_with(&crate::policy::PER_RUN, false)
+    }
+
+    fn probe_with(
+        &mut self,
+        required: &[Capability],
+        needs_row: bool,
+    ) -> Result<Capabilities, SandboxError> {
         let validated_at = self.backend.now();
         if !self.backend.host_info().is_supported() {
             return Err(error(ErrorCode::UnsupportedHost, Stage::Probed));
         }
-        let available = self.backend.capabilities();
-        if required.iter().any(|c| !available.contains(c)) {
-            return Err(error(ErrorCode::MissingCapability, Stage::Probed));
-        }
+        let observed = self.backend.capabilities();
+        // 이미지 잠금·드라이브 관측은 두 정책 모두 하고, 행 일치는 P0만 요구한다.
+        let row = self.backend.gate_row();
+        admit(true, &observed, row, required, needs_row).map_err(|c| error(c, Stage::Probed))?;
         Ok(Capabilities {
             verified: required.to_vec(),
             validated_at,
         })
     }
 
-    /// probe가 정책의 필수 기능을 모두 확인하지 않았으면 거부한다.
+    /// probe가 정책의 필수 기능을 모두 확인하지 않았으면 거부한다. 일반 경로는 시험 정책을 받지 않는다.
     pub fn prepare(
+        &mut self,
+        capabilities: Capabilities,
+        policy: Policy,
+        run_id: RunId,
+    ) -> Result<PreparedSandbox, SandboxError> {
+        if policy.fixture().is_some() {
+            return Err(error(ErrorCode::PolicyNotEnforceable, Stage::Prepared));
+        }
+        self.prepare_with(capabilities, policy, run_id)
+    }
+
+    /// [D-4] 시험 정책의 유일한 진입점. CLI `conformance` 명령만 부른다. Gateway 등 다른 경로는 부르지 않는다. 컴파일된 fixture ID 하나에 묶인 시험 정책을 여기서만 만든다.
+    /// 이 준비물로 만든 Worker는 run_conformance로 그 fixture만 실행할 수 있다.
+    pub fn prepare_conformance(
+        &mut self,
+        capabilities: Capabilities,
+        fixture: &str,
+        run_id: RunId,
+    ) -> Result<PreparedSandbox, SandboxError> {
+        let Some(fixture) = NATIVE_FIXTURES.iter().find(|f| **f == fixture) else {
+            return Err(error(ErrorCode::InvalidRequest, Stage::Prepared));
+        };
+        self.prepare_with(capabilities, Policy::conformance(fixture), run_id)
+    }
+
+    fn prepare_with(
         &mut self,
         capabilities: Capabilities,
         policy: Policy,
@@ -251,7 +298,41 @@ impl<B: Backend> Sandbox<B> {
 
     /// Ready 확인된 Worker에 HostSession이 검증한 Start 하나만 전달한다. session은 Worker Hello를 이미
     /// 받은 상태여야 하며, 이 호출이 Host Ready를 확정한다. 실행 deadline은 전달 시점부터 따로 잰다.
+    /// 시험 정책 Worker와 시험 세션은 받지 않는다.
     pub fn run(
+        &mut self,
+        ready: ReadyWorker<'_, B::Process>,
+        session: &mut HostSession,
+        payload: Payload,
+    ) -> Result<RunOutcome, SandboxError> {
+        if ready.worker.policy.fixture().is_some() || session.profile() == Profile::CONFORMANCE {
+            return Err(error(ErrorCode::InvalidRequest, Stage::Ready));
+        }
+        self.deliver_start(ready, session, payload)
+    }
+
+    /// [D-4] 시험 정책 Worker에 준비 때 고른 fixture 하나만 보낸다. CLI `conformance` 명령만 부른다. payload를 받지 않으므로 JavaScript나 다른
+    /// fixture를 실을 수 없다. 세션은 Profile::CONFORMANCE여야 한다.
+    pub fn run_conformance(
+        &mut self,
+        ready: ReadyWorker<'_, B::Process>,
+        session: &mut HostSession,
+        input: Json,
+    ) -> Result<RunOutcome, SandboxError> {
+        let Some(fixture) = ready.worker.policy.fixture() else {
+            return Err(error(ErrorCode::InvalidRequest, Stage::Ready));
+        };
+        if session.profile() != Profile::CONFORMANCE {
+            return Err(error(ErrorCode::InvalidRequest, Stage::Ready));
+        }
+        let payload = Payload::NativeFixture {
+            fixture_id: fixture.to_owned(),
+            input,
+        };
+        self.deliver_start(ready, session, payload)
+    }
+
+    fn deliver_start(
         &mut self,
         ready: ReadyWorker<'_, B::Process>,
         session: &mut HostSession,
@@ -293,6 +374,9 @@ impl<B: Backend> Sandbox<B> {
             (Some(false), _) | (_, Some(false)) => Cleanup::Failed,
             _ => Cleanup::Unknown,
         };
-        CleanupReport { cleanup }
+        CleanupReport {
+            cleanup,
+            violation: reap.violation,
+        }
     }
 }

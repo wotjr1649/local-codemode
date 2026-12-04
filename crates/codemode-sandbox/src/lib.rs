@@ -6,7 +6,7 @@ mod supervisor;
 #[cfg(windows)]
 pub mod windows;
 
-pub use policy::{Arch, Capability, Deadlines, HostInfo, Policy, WindowsRelease};
+pub use policy::{Arch, Capability, Deadlines, HostInfo, Policy, WindowsRelease, admit, credited};
 pub use supervisor::{
     Backend, Capabilities, CleanupReport, Fault, IsolatedWorker, Observation, PreparedSandbox,
     ReadyWorker, Reap, RunOutcome, Sandbox,

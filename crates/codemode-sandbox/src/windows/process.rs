@@ -73,7 +73,8 @@ pub struct TokenFacts {
     pub user: String,
     /// (SID 문자열, SE_GROUP_* 속성).
     pub groups: Vec<(String, u32)>,
-    pub privileges: Vec<String>,
+    /// (권한 이름, SE_PRIVILEGE_* 속성).
+    pub privileges: Vec<(String, u32)>,
     /// TokenIntegrityLevel의 레이블 SID. 없으면 None.
     pub integrity: Option<String>,
 }
@@ -88,6 +89,27 @@ impl TokenFacts {
             && privileges_allowed(&self.privileges)
             && integrity_ok(self.integrity.as_deref())
     }
+
+    /// [D-4] 행과 대조하는 그룹·권한 집합. 속성을 포함하고 실행마다 바뀌는 로그온 SID는 뺀다. 정렬한 문자열이다.
+    pub fn gate_set(&self) -> Vec<String> {
+        let groups = self
+            .groups
+            .iter()
+            .filter(|(sid, attrs)| !is_logon_sid(sid, *attrs))
+            .map(|(sid, attrs)| format!("group:{sid}:{attrs:#010x}"));
+        let privileges = self
+            .privileges
+            .iter()
+            .map(|(name, attrs)| format!("privilege:{name}:{attrs:#010x}"));
+        let mut set: Vec<String> = groups.chain(privileges).collect();
+        set.sort();
+        set
+    }
+}
+
+fn is_logon_sid(sid: &str, attrs: u32) -> bool {
+    let logon = SE_GROUP_LOGON_ID as u32;
+    attrs & logon == logon && sid.starts_with("S-1-5-5-")
 }
 
 /// deny-only가 아닌 그룹은 지금 꺼져 있어도 Worker가 AdjustTokenGroups로 켤 수 있으므로 모두 허용 목록·로그온
@@ -98,7 +120,7 @@ pub fn groups_allowed(groups: &[(String, u32)]) -> bool {
         flag(SE_GROUP_INTEGRITY)
             || flag(SE_GROUP_USE_FOR_DENY_ONLY)
             || ALLOWED_GROUPS.contains(&sid.as_str())
-            || (flag(SE_GROUP_LOGON_ID) && sid.starts_with("S-1-5-5-"))
+            || is_logon_sid(sid, *attrs)
     })
 }
 
@@ -111,10 +133,10 @@ pub fn integrity_ok(label: Option<&str>) -> bool {
 }
 
 /// 사용 여부와 관계없이 보유한 권한이 모두 허용 목록 안이다.
-pub fn privileges_allowed(names: &[String]) -> bool {
-    names
+pub fn privileges_allowed(privileges: &[(String, u32)]) -> bool {
+    privileges
         .iter()
-        .all(|n| ALLOWED_PRIVILEGES.contains(&n.as_str()))
+        .all(|(n, _)| ALLOWED_PRIVILEGES.contains(&n.as_str()))
 }
 
 pub fn image_load_ok(flags: u32) -> bool {
@@ -231,7 +253,7 @@ pub fn token_facts(process: HANDLE) -> io::Result<TokenFacts> {
         groups: groups(&token_info(t, TokenGroups)?)?,
         privileges: luids
             .iter()
-            .map(|l| privilege_name(&l.Luid))
+            .map(|l| Ok((privilege_name(&l.Luid)?, l.Attributes)))
             .collect::<io::Result<_>>()?,
         integrity: (!label_sid.is_null())
             .then(|| sid_string(label_sid))
@@ -347,7 +369,7 @@ mod tests {
             capabilities: 0,
             user: "S-1-5-21-1-2-3-1001".into(),
             groups: vec![g("S-1-1-0", ENABLED)],
-            privileges: vec!["SeChangeNotifyPrivilege".into()],
+            privileges: vec![("SeChangeNotifyPrivilege".into(), 3)],
             integrity: Some("S-1-16-4096".into()),
         };
         assert!(ok.acceptable("S-1-5-21-1-2-3-1001"));
@@ -362,11 +384,11 @@ mod tests {
                 ..ok.clone()
             },
             TokenFacts {
-                privileges: vec!["SeDebugPrivilege".into()],
+                privileges: vec![("SeDebugPrivilege".into(), 0)],
                 ..ok.clone()
             },
             TokenFacts {
-                privileges: vec!["SeBackupPrivilege".into()],
+                privileges: vec![("SeBackupPrivilege".into(), 0)],
                 ..ok.clone()
             },
             TokenFacts {
@@ -377,6 +399,35 @@ mod tests {
         for t in bad {
             assert!(!t.acceptable("S-1-5-21-1-2-3-1001"), "{t:?}");
         }
+    }
+
+    #[test]
+    fn gate_set_keeps_attributes_and_drops_only_the_logon_sid() {
+        let t = TokenFacts {
+            groups: vec![
+                g("S-1-5-32-545", ENABLED),
+                g("S-1-5-5-0-123456", ENABLED | 0xC000_0000),
+                g("S-1-1-0", ENABLED),
+                g("S-1-5-32-544", DENY_ONLY),
+            ],
+            privileges: vec![("SeChangeNotifyPrivilege".into(), 3)],
+            ..TokenFacts::default()
+        };
+        assert_eq!(
+            t.gate_set(),
+            [
+                "group:S-1-1-0:0x00000007",
+                "group:S-1-5-32-544:0x00000010",
+                "group:S-1-5-32-545:0x00000007",
+                "privilege:SeChangeNotifyPrivilege:0x00000003",
+            ]
+        );
+        // 같은 SID라도 속성이 다르면 다른 집합이다.
+        let enabled_admin = TokenFacts {
+            groups: vec![g("S-1-5-32-544", ENABLED)],
+            ..t.clone()
+        };
+        assert_ne!(enabled_admin.gate_set(), t.gate_set());
     }
 
     #[test]
