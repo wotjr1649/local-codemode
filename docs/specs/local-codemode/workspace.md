@@ -1,6 +1,6 @@
 # Rust 워크스페이스와 개발 규칙
 
-- 문서판: workspace-6. 기준일: 2026-12-04.
+- 문서판: workspace-7(spec-8과 함께 2026-12-04 사용자 승인). 기준일: 2026-12-04.
 - [spec](../../changes/local-codemode-foundation/spec.md)의 Rust/루트 계약이다. 구현 순서는 [plan](../../changes/local-codemode-foundation/plan.md), 현재 상태와 검증은 [status](../../changes/local-codemode-foundation/status.md)를 따른다.
 
 ## 1. 실제 루트 구성
@@ -9,6 +9,7 @@
 local-codemode/
   AGENTS.md / CLAUDE.md
   Cargo.toml / Cargo.lock / rust-toolchain.toml
+  .cargo/config.toml  # MXC 비라우팅 빌드 입력, B-03에서 추가
   .gitignore / .gitattributes
   LICENSE / README.md
   crates/
@@ -37,7 +38,7 @@ codemode-worker ----------------> codemode-protocol
 
 protocol은 순수 IPC 계약이다. MXC·정책 집행/감독용 OS 의존성은 sandbox의 Windows target에 둔다. Worker에는 sandbox/MXC/MCP/자격 증명 의존성을 넣지 않는다. 고정 Native 검사 Worker에만 실제 차단 시도를 위한 최소 OS 바인딩을 허용하며 생성 JS에 OS/FFI API를 노출하지 않는다. target별 Release Worker와 통합 빌드의 실제 transitive dependency/feature 및 배포물을 확인한다.
 
-새 자체 Rust는 기본 unsafe 금지다. Native backend와 고정 Native 검사 Worker의 최소 OS 호출 모듈에서만 좁게 허용하며 FFI·handle ownership·Drop·취소/부모 사망을 검토한다. 외부 생성 코드의 FFI·동적 로딩은 금지한다. 외부 SDK 자체의 unsafe 부재를 주장하지 않는다.
+새 자체 Rust는 기본 unsafe 금지다. Native backend(외부 Job·launcher 포함)와, 고정 Native 검사·이미지 로딩 완화를 위한 Worker의 최소 OS 호출 모듈에서만 좁게 허용하며 FFI·handle ownership·Drop·취소/부모 사망을 검토한다. 외부 생성 코드의 FFI·동적 로딩은 금지한다. 외부 SDK 자체의 unsafe 부재를 주장하지 않는다.
 
 Cargo.lock을 추적하고 검증/Release는 --locked를 사용한다. Git dependency는 immutable revision을 고정한다. feature·target·native 부속물·빌드 환경도 입력이다. build.rs/proc-macro를 포함한 직접/전이 실행 코드의 출처·해시·효과·라이선스를 실행 전에 검토한다. lock·공식 출처·--offline만으로 신뢰나 OS 격리를 보장하지 않는다. 형식·lint는 고정 toolchain의 rustfmt/clippy를 쓰며 실제 명령은 plan에 둔다. 전역 allow나 검사 완화로 통과시키지 않는다.
 
@@ -45,7 +46,7 @@ Cargo.lock을 추적하고 검증/Release는 --locked를 사용한다. Git depen
 
 실제 규칙은 [.gitignore](../../../.gitignore)와 [.gitattributes](../../../.gitattributes)가 소유한다. target/dist, .local/.work, artifacts/handoff, Python cache와 개인 .env는 제외한다. Cargo.lock·지침·소스·합성 fixture·현재 설계는 검토 대상으로 남긴다. .env.example은 필요할 때 가린 예제만 둔다. *.json, *.log, .cargo/, .github/, .codex/, .claude/ 전체를 숨기지 않는다. 개인 IDE/OS 파일은 기존 사용자 exclude를 존중하고 전역 설정을 바꾸지 않는다.
 
-MXC 비라우팅에 project-local .cargo/config.toml이 필요하면 build 입력을 검토하고 빈 MXC_TELEMETRY_COMPONENT_PATH의 강제/전파와 Release 산출물을 확인한다. 미설정과 빈 값을 같게 취급하지 않는다. 설정을 ignore하거나 전역 Cargo 설정을 바꾸지 않는다.
+MXC 비라우팅에는 project-local .cargo/config.toml이 필요하다(B-00 정적 검토). build 입력을 검토하고 빈 MXC_TELEMETRY_COMPONENT_PATH의 강제/전파와 Release 산출물을 확인한다. 미설정과 빈 값을 같게 취급하지 않는다. 설정을 ignore하거나 전역 Cargo 설정을 바꾸지 않는다.
 
 원시 증거·개인 설정은 .local/에 최소 보존한다. 실제 비밀을 수집하지 않으며 ignore는 접근 통제·암호화·삭제를 대신하지 않는다. 가린 검증 요약은 status에 ID·환경/버전·명령/exit·예상/관측·대조군·입력/산출물 해시·한계와 함께 둔다. 개인 절대 경로·계정·토큰·payload·원시 환경을 게시하지 않는다. 추가 증거의 비공개 전달은 허용된 경로에서만 한다.
 

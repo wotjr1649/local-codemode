@@ -1,6 +1,7 @@
 # local-codemode 상세 설계
 
-- 문서판: spec-7. 기준일: 2026-12-04.
+- 문서판: spec-8. 기준일: 2026-12-04. 2026-12-04 사용자 승인(UI 선택), 독립 감사 2회 반영.
+- spec-7 대비 변경: B-00 1차 정적 검토 결과를 §1·§2·§3·§4·§5·§6·§10·§12·§13에 반영했다. [D-1]은 사용자 결정이고, [D-2]·[D-3]은 B-00 결과에 따른 설계 항목이다.
 - 상위 요구사항: [intent](intent.md). Rust/루트 계약: [workspace](../../specs/local-codemode/workspace.md).
 - 구현 순서와 현재 범위는 [plan](plan.md), [status](status.md)를 따른다.
 
@@ -15,11 +16,12 @@ flowchart TD
   G --> B[Broker: 서버 등록·인증·인가·예산]
   B --> M[허용된 기존 MCP 서버]
   G --> S[Sandbox / Supervisor]
-  S -->|전용 IPC · 검증 뒤 payload| W[새 Native Worker / 후속 JS]
+  S -->|외부 Job 생성 · 감독| L[Windows launcher]
+  L -->|SDK 생성 · stdio 바이트 중계 · 검증 뒤 payload| W[새 Native Worker / 후속 JS]
   W -->|도구 요청 데이터| B
 ```
 
-마지막 화살표는 동일 전용 IPC를 거치는 논리 경로다. Worker에는 서버 연결·토큰·Host 파일·네트워크 핸들을 주지 않는다. Gateway는 생성 코드를 자기 프로세스에서 실행하지 않는다. 모델 입력·프로젝트 파일·다운스트림 결과·도구 설명·Worker 전체를 비신뢰 데이터로 다룬다. JS Runtime이 장악된 경우에도 Native 경계가 유지되어야 한다.
+Windows launcher는 Host가 만든 외부 Job 안에서 SDK로 Worker를 만들고 전용 pipe의 바이트만 중계하는 검토된 자체 코드다. 격리 경계가 아니며 Worker와 같은 Job 한도를 받는다. 마지막 화살표는 동일 전용 IPC를 거치는 논리 경로다. Worker에는 서버 연결·토큰·Host 파일·네트워크 핸들을 주지 않는다. Gateway는 생성 코드를 자기 프로세스에서 실행하지 않는다. 모델 입력·프로젝트 파일·다운스트림 결과·도구 설명·Worker 전체를 비신뢰 데이터로 다룬다. JS Runtime이 장악된 경우에도 Native 경계가 유지되어야 한다.
 
 Host/정책/Broker/SDK와 검토한 OS 기능은 신뢰 기반이다. 이미 장악된 관리자·커널·Host·외부 MCP 서버를 이 제품이 복구하거나 격리한다고 주장하지 않는다. 그렇다고 외부 서버의 이름이나 readOnlyHint를 인가 증거로 믿지 않는다. 조회 도구의 결과·서비스 자체 부작용 위험은 별도 승인 대상이다.
 
@@ -29,8 +31,8 @@ Host/정책/Broker/SDK와 검토한 OS 기능은 신뢰 기반이다. 이미 장
 |---|---|---|
 | `codemode-protocol` | IPC 데이터 형식·제한·순서 검증·공통 결과/오류 | OS·SDK·MCP·인증·프로세스 실행 없음 |
 | `codemode-sandbox` | 정책→Native 강제, capability, 생성·감독·정리 | protocol 사용; MXC와 정책 집행/감독용 Windows API는 이 계층의 플랫폼 모듈에 한정 |
-| `codemode-worker` | 별도 실행 파일, 고정 Native 동작; 후속 제한 JS | protocol, 고정 Native 검사에 필요한 최소 OS 바인딩 및 후속 선택 Runtime; sandbox/MXC/MCP/자격 증명 의존 금지 |
-| `codemode-cli` | CLI/Gateway·Broker·신뢰 설정·증거 요약 | protocol+sandbox 사용; MCP는 후속 단계에서 이 패키지에 추가 |
+| `codemode-worker` | 별도 실행 파일, 고정 Native 동작; 후속 제한 JS | protocol, 고정 Native 검사와 자기 이미지 로딩 완화 적용에 필요한 최소 OS 바인딩 및 후속 선택 Runtime; sandbox/MXC/MCP/자격 증명 의존 금지 |
+| `codemode-cli` | CLI/Gateway·Broker·신뢰 설정·증거 요약, Windows 내부 launcher 모드 | protocol+sandbox 사용; launcher 모드는 Host가 내부적으로만 시작하며 공개 명령/run_code에 노출하지 않음; MCP는 후속 단계에서 이 패키지에 추가 |
 
 패키지 분리는 검토 경계이며 OS 격리 증거는 아니다. Windows target별 Release Worker의 실제 dependency/feature 그래프와 배포물로 금지 의존성의 부재를 확인한다. 워크스페이스 통합 빌드의 feature 결합 결과도 별도로 확인한다. 경계를 위해 추가 crate·플러그인·범용 실행 프레임워크를 미리 만들지 않는다.
 
@@ -42,7 +44,9 @@ Host/정책/Broker/SDK와 검토한 OS 기능은 신뢰 기반이다. 이미 장
 
 Windows는 MXC Native PSEC 하나만 선택한다. 기술적 하한은 24H2 `26100.9278`, 25H2 `26200.9278`이며 릴리스 식별과 빌드 전체를 함께 검사한다. 다른 Windows 릴리스와 ARM64를 숫자 대소 비교만으로 자동 허용하지 않는다. 첫 실측은 업데이트 후 현재 x64 PC의 정확한 조합이다. 공식 지원표에는 보안 업데이트 지원 중인 에디션·릴리스·빌드·CPU·Host 버전/모드 및 산출물 해시를 명시한다. 현재 지원 PASS 행은 없다. [S-01](#s-01), [S-08](#s-08).
 
-Host가 이미 Job/샌드박스/기업 정책 안에 있으면 그 제한 안에서 필수 정책과 감독을 추가할 수 있는지 검사한다. 상위 경계 이탈·권한 상승·관리자 실행·상위 Job/EDR 무력화로 성공시키지 않는다. 중첩 불가·필수 capability 부재·선택 계층 판정 불가·확인 실패는 payload 이전 거부다. 기능 캐시는 진단용이며 실행별 실제 적용 확인을 대체하지 않는다.
+Host가 이미 Job/샌드박스/기업 정책 안에 있으면 그 제한 안에서 필수 정책과 감독을 추가할 수 있는지 검사한다. 상위 경계 이탈·권한 상승·제품이 관리자 권한을 요구하거나 얻는 방식·상위 Job/EDR 무력화로 성공시키지 않는다. 중첩 불가·필수 capability 부재·선택 계층 판정 불가·확인 실패는 payload 이전 거부다. 기능 캐시는 진단용이며 실행별 실제 적용 확인을 대체하지 않는다.
+
+<a id="d-1"></a>**[D-1, 2026-12-04 사용자 결정: 구분 없이 허용] Host 토큰.** Host가 이미 관리자(상승) 토큰으로 실행 중이라는 사실만으로 거부하지 않는다. 제품은 권한을 요구하거나 올리지 않는다. Ready는 Host 토큰 종류와 무관하게 Worker 토큰과 프로세스를 실행마다 관측해 확정한다: AppContainer, capability SID 0개, 활성 그룹이 고정 허용 목록 안(Administrators·Backup Operators 같은 고권한 그룹 없음), 권한이 고정 허용 목록 안, 토큰 사용자가 Host 사용자와 같음, 이미지 경로가 고정 Worker 이미지. 확인 불가나 불일치는 payload 이전 거부다. 이 관측은 AppContainer 속성만 증명하며 PSEC 적용 자체는 Host가 직접 관측할 수 없다. PSEC 적용은 검토된 launcher 경로와 N-02/N-03 시험으로만 뒷받침한다. doctor와 증거에는 관측한 Host 토큰 종류를 환경 속성으로 기록하되 토큰 종류별 지원표를 따로 두지 않는다. 표준 사용자 clean 검증(N-01, N-12)은 유지한다. 관리자 Host에서는 격리 밖 Gateway·Broker·launcher가 관리자 권한으로 동작하는 위험이 남으며 제품이 이를 줄이지 않는다. 상승 토큰에서 파생된 AppContainer 토큰의 그룹·권한은 UNKNOWN이다. 고권한 그룹이 활성으로 남으면 이 조건으로 거부되며, 그때 launcher를 Administrators deny-only·권한 제거 토큰으로 만드는 방안은 B-04 실측 뒤 별도로 결정한다.
 
 Linux의 후보는 seccomp+Landlock+no_new_privs, macOS는 Seatbelt+감독이다. Windows 이후 각 OS의 자원·부모 사망·서비스 우회 관문을 통과해야 지원된다. 현재 커널 ABI·배포판·macOS 버전·CPU 하한은 미확정이며 Windows SDK나 Job의 의미를 그대로 이식하지 않는다. 외부 bwrap/VM 설치를 제품 실행 조건으로 추가하지 않는다.
 
@@ -50,12 +54,12 @@ Linux의 후보는 seccomp+Landlock+no_new_privs, macOS는 Seatbelt+감독이다
 
 | 영역 | 필수 동작 | 확인과 거부 조건 |
 |---|---|---|
-| 파일 | 사용자/프로젝트/자격 증명·다른 볼륨·UNC·장치/별칭·링크 경유 데이터 접근과 변경 금지 | 이미지+필수 OS Runtime RX만 식별된 예외. 공유 ACL/암묵 권한까지 합성 canary 대조; 일반 디렉터리 몇 개 deny만으로 완료 불가 |
-| 프로세스 | Worker 하나, 직접·Shell·서비스 경유 자식 생성 금지 | 생성 자체 제한과 실제 시도 모두 검사; 자식이 잠시 실행한 뒤 죽은 경우 실패 |
+| 파일 | 사용자/프로젝트/자격 증명·다른 볼륨·UNC·장치/별칭·링크 경유 데이터 접근과 변경 금지 | 이미지+필수 OS Runtime RX만 식별된 예외. 공유 ACL/암묵 권한까지 합성 canary 대조; 일반 디렉터리 몇 개 deny만으로 완료 불가. [D-2] Windows는 AppContainer 암묵 읽기(ALL APPLICATION PACKAGES 허용)를 ACL 조사에 기대지 않고 막는다. 실행마다 prepare에서 고정 볼륨 루트를 열거해 모두 PSEC `deniedPaths`로 거부하고, Worker 이미지 디렉터리와 로딩에 실제로 필요한 하위 경로(System32 등, 실측으로 확정)만 더 구체적인 readonly로 다시 연다. 부모 deny가 하위 디렉터리의 자체 허용까지 막는지는 여러 깊이의 canary로 확인한다. 다시 연 경로에 ALL APPLICATION PACKAGES 쓰기·생성 권한이 있거나, `FS_DENY` 지원이 없거나, 목록 밖 암묵 접근이 남으면 `PolicyNotEnforceable`. 정적 검토상 PSEC 경로는 Host ACL을 바꾸지 않지만(SDK의 ACL 변경 함수는 다른 백엔드에서만 호출) OS 내부 동작은 전후 snapshot으로 확인한다 |
+| 프로세스 | Worker 하나, 직접·Shell·서비스 경유 자식 생성 금지 | 생성 자체 제한과 실제 시도 모두 검사; 자식이 잠시 실행한 뒤 죽은 경우 실패. Windows는 Worker를 활성 프로세스 1의 Worker 전용 Job에 넣어 launcher 생존과 무관하게 직접 생성을 막고, 서비스 경유는 별도 시험한다 |
 | 네트워크 | 송수신·DNS·TCP/UDP·IPv4/6·외부/loopback/LAN 직접 통신 금지 | 작동하는 수신자/관측으로 증명; 상속 socket 및 서비스/외부 IPC 우회 포함 |
-| IPC/객체 | Host와 해당 실행의 전용 pipe만 허용 | 다른 실행·Named Pipe·서비스·프로세스 메모리/제어·GUI/입력/클립보드·자격 증명 통신 차단 |
+| IPC/객체 | Host와 해당 실행의 전용 pipe만 허용. Windows는 SDK가 만든 Worker stdin/stdout/stderr 익명 pipe 3개와 Host↔launcher 익명 pipe 3개의 1:1 연결이다 | 다른 실행·Named Pipe·서비스·프로세스 메모리/제어·GUI/입력/클립보드·자격 증명 통신 차단 |
 | 환경/상속 | 명시한 최소 비밀 없는 환경과 전용 pipe만 전달 | Job·토큰·파일·socket·인증 핸들 미상속. Windows 필수 환경은 실제 필요를 검토하고 값 대신 종류/출처 기록 |
-| 런타임 | 고정 이미지·OS DLL만 안전한 경로에서 로딩 | 사용자 CWD/PATH/변경 가능한 DLL 탐색으로 실행 확대 금지; 배포 이미지 해시 확인 |
+| 런타임 | 고정 이미지·OS DLL만 안전한 경로에서 로딩 | 사용자 CWD/PATH/변경 가능한 DLL 탐색으로 실행 확대 금지; 배포 이미지 해시 확인. [D-3] Windows는 쓰기 불가를 확인한 고정 이미지 디렉터리와 절대 경로로 생성한다. Worker는 프레임을 읽기 전에 이미지 로딩 완화(System32 우선, 원격·낮은 무결성 이미지 금지)를 스스로 적용하고 Host가 `GetProcessMitigationPolicy`로 확인한다. DLL 검색 경로 제한(`SetDefaultDllDirectories`)도 Worker가 적용하지만 Host가 조회할 수 없어 정적 검토로만 확인한다. 정적 import와 시작 초기화 로딩은 완화 적용 전에 일어나므로 OS DLL로 한정됨을 산출물에서 확인한다. AppContainer에서의 자체 적용과 Host 조회 권한은 B-04 실측 전 UNKNOWN이다 |
 | Host 상태 | 기존 ACL/방화벽/레지스트리/보안 정책 불변 | 실행별 제품 소유 자원만 생성/회수; 전후 snapshot의 범위와 차이를 기록 |
 
 MXC의 Native PSEC 지원과 파일 default-deny 충족은 다르다. SDK 문서에 있는 암묵 접근·정책 우선순위·필수 환경을 고정 버전에서 검토한다. 정책 컴파일러는 허용 RX 집합, 보호 대상 모델, 실제 지원되는 deny의 범위·우선순위를 산출하며 목록 밖 접근이 남으면 `PolicyNotEnforceable`이다. 전체 사용자 데이터 경계를 구현할 수 없다는 증거가 나오면 R-05/R-07을 재검토하며 deny 대상을 줄여 PASS로 바꾸지 않는다. [S-02](#s-02).
@@ -75,13 +79,23 @@ MXC의 Native PSEC 지원과 파일 default-deny 충족은 다르다. SDK 문서
 
 Worker가 보낸 Hello/Ready는 버전·생존 확인만 한다. Host는 자기 OS 관찰로 Ready 조건을 확정한다. Ready 이전에는 코드·실제 도구 입력·인증 정보를 전송하지 않는다. 성공 결과도 Reaped 확인 전에는 최종 성공으로 보고하지 않는다.
 
-생성 도중 Host 사망을 포함해 모든 시점에 Worker 잔존이 없어야 한다. `CREATE_SUSPENDED → Job 연결 → resume` 사이에 부모가 죽는 틈을 단순 RAII/kill-on-close만으로 해결했다고 취급하지 않는다. SDK의 생성 시 감독 결합·자식 정책·실제 제한 확인 수단을 소스 수준에서 검토하고, 불가능하면 검증 가능한 adapter/제한적 SDK 수정의 별도 설계를 검토한다. 검증 전 SDK fork나 우회 실행을 기본 채택하지 않는다. [S-03](#s-03), [Q-02](#q-02).
+생성 도중 Host 사망을 포함해 모든 시점에 Worker 잔존이 없어야 한다. `CREATE_SUSPENDED → Job 연결 → resume` 사이에 부모가 죽는 틈을 단순 RAII/kill-on-close만으로 해결했다고 취급하지 않는다. 고정 SDK(v1.1.0)는 Worker를 정지 상태로 만든 뒤 자체 Job(kill-on-close)에 연결하고 재개하며, 그 사이 부모가 죽으면 정지 프로세스가 남는다. 메모리·자식 제한과 생성 시점 개입 수단도 없다(B-00 정적 검토). 따라서 Windows는 다음 구조를 쓴다.
+
+- Host가 실행마다 외부 Job을 만든다: kill-on-close, breakaway 금지, 프로세스별 commit 128 MiB, 활성 프로세스 2(launcher+Worker, 값은 B-04 실측 전 가정). 이 Job의 핸들은 Host만 가진다.
+- Host는 같은 attribute list의 `PROC_THREAD_ATTRIBUTE_JOB_LIST`와 `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`로 launcher를 이 Job 안에서 `DETACHED_PROCESS`로 생성하고, 전용 pipe 3개만 상속한다.
+- launcher는 SDK v1 spawn으로 Windows subsystem Worker를 만든다. Worker가 launcher의 Job을 상속해 생성 시점부터 외부 Job 안에 있다는 것은 설계 가정이다(PSEC 생성은 OS 내부 경로를 거친다). 가정이 맞으면 SDK 내부 틈에 Host나 launcher가 죽어도 외부 Job 종료로 회수된다.
+- launcher는 Worker가 회수될 때까지 종료하지 않고 중계 버퍼는 고정 크기다. Host는 Worker 회수 전 launcher 종료를 위반으로 보고 즉시 외부 Job을 종료한다.
+- Host는 spawn 직후·Ready 전에 Worker를 활성 프로세스 1의 빈 Worker 전용 Job에 연결한다(SDK Job 아래 중첩). 연결 뒤에는 launcher가 먼저 죽어도 자식 생성 한도가 유지된다. SDK spawn은 Worker를 재개한 뒤 반환하므로 연결 전 구간이 항상 있다. 이 구간에는 launcher가 살아 있는 한 외부 Job 한도 2가 막고, 연결 전에 launcher가 종료되면 Ready 불가로 거부한다. 연결 뒤 외부 Job의 누적 프로세스 수(TotalProcesses)가 2인지 확인해 그 구간의 추가 생성을 탐지하며, 탐지되면 FAIL이다. Worker는 payload 전까지 자식을 만들지 않는 고정 코드만 실행하므로 이 구간은 생성 코드에 노출되지 않지만, 잔여 위험으로 B-04에서 확인한다.
+- Ready 조건: 외부 Job 프로세스 목록이 정확히 {launcher, SDK가 보고한 Worker}, Worker가 Worker 전용 Job 안에 있음, [D-1]의 토큰 관측, [D-3]의 완화 정책, 두 Job의 한도 조회. launcher 보고만 믿지 않는다.
+- timeout·취소·위반은 외부 Job 종료로 처리하고 Job이 비었는지 확인한다.
+
+이 구조가 SDK 내부 helper·중첩 Job·프로세스 계수(콘솔 호스트·Worker 전용 Job 연결 권한 포함)와 실제로 함께 동작하는지는 B-04에서 실측한다. 동작하지 않으면 SDK 수정이나 다른 구조를 별도 설계로 다루며, 검증 전 SDK fork나 우회 실행을 기본 채택하지 않는다. [S-03](#s-03), [S-09](#s-09), [Q-02](#q-02).
 
 취소·timeout·crash·Host 종료·프로토콜 위반은 같은 유한 종료 절차를 사용한다. 종료 명령 성공만 보지 않고 정확한 프로세스 식별자/생성 시각·자원 상태로 소멸을 확인한다. 후속 실행은 새 Worker·새 pipe·새 상태를 쓴다. 이전 실행 복원·자동 재시도·fallback 재실행은 없다. 회수 불확실은 `CleanupFailed`와 잔존 종류를 남기고 새 실행을 거부한다. 사용자의 다른 프로세스를 이름이나 PID만 보고 종료하지 않는다.
 
 ## 6. IPC v1과 예산
 
-IPC는 실행마다 Host가 만든 상속 전용 양방향 pipe다. 임의 endpoint·파일·socket을 Worker 입력으로 받지 않는다. Host는 물리적 pipe/소유 프로세스와 run ID를 결합하며 ID 문자열만 맞는 메시지를 인증하지 않는다. stdout을 사용하는 경우 이 채널은 프레임 전용이며 진단은 별도 제한 채널로 보낸다. 비상 출력도 전체 예산에 포함한다.
+IPC는 실행마다 새로 만든 상속 전용 pipe다. Windows에서는 Host↔launcher 익명 pipe 3개와 SDK가 Worker stdin/stdout/stderr로 만든 익명 pipe 3개를 launcher가 1:1로 바이트 그대로 중계한다(프레임은 stdin/stdout, 진단은 stderr). launcher는 프레임을 해석·변형·확장하지 않으며 모든 검증과 누계는 Host가 한다. Worker stderr는 진단 채널로 따로 누계한다. 임의 endpoint·파일·socket을 Worker 입력으로 받지 않는다. Host는 물리적 pipe/소유 프로세스와 run ID를 결합하며 ID 문자열만 맞는 메시지를 인증하지 않는다. stdout을 사용하는 경우 이 채널은 프레임 전용이며 진단은 별도 제한 채널로 보낸다. 비상 출력도 전체 예산에 포함한다.
 
 프레임은 4바이트 big-endian 길이와 해당 길이의 UTF-8 JSON으로 한다. 최대 길이를 검증한 뒤에만 버퍼를 확보한다. 객체의 중복 key·알 수 없는 필드/메시지·비정상 UTF-8·불완전/과대 프레임·깊이 초과·버전 불일치·역순·중복 request ID·다른 run ID는 거부하고 종료한다. 길이 제한 외 JSON 깊이는 32, 누적 수신 바이트도 제한한다. 메시지당 처리 후 상태 전이를 확인한다.
 
@@ -97,12 +111,12 @@ IPC는 실행마다 Host가 만든 상속 전용 양방향 pipe다. 임의 endpo
 | 결과/진단 및 브리지 응답 누계 | 각각 1 MiB / 실행 | Host가 원본 수신량부터 계산, 초과 즉시 실패; 자르며 성공시키지 않음 |
 | 실행 wall time | 5초 | Start 시각부터 Host monotonic 감독; MCP 대기 포함 |
 | 준비 / 종료 확인 | 각각 10초 / 5초 | 별도 monotonic deadline; 초과 시 실패/잔존 확인 |
-| Worker 프로세스 메모리 | 128 MiB | Windows의 강제 가능한 process commit 지표; Working Set 측정과 구분 |
+| Worker 프로세스 메모리 | 128 MiB | Windows의 강제 가능한 process commit 지표(외부 Job의 프로세스별 commit 한도); Working Set 측정과 구분 |
 | 후속 JS heap | 64 MiB | Runtime 한도, OS 메모리 한도와 함께 적용 |
-| Worker 프로세스 수 | 1 | OS 생성 제한; 간접 생성 별도 차단 |
+| Worker 프로세스 수 | 1 | Worker 전용 Job 활성 프로세스 1로 OS가 생성 제한(외부 Job 2는 보조); 간접 생성 별도 차단 |
 | 도구 요청 / 큐 / 동시 Worker | 32 / 32 / 1 | Host admission; M0 도구 수는 0; 초과는 즉시 거부 |
 
-유휴 IPC의 느린 전송도 준비/실행 deadline을 넘길 수 없다. 무한한 프레임/작은 로그/알림도 누계와 시간을 소모한다. Host/다운스트림 브리지 메모리는 유한 큐·프레임·결과 상한으로 제한하며 Worker의 128 MiB에 포함됐다고 주장하지 않는다. 여러 Host 프로세스의 전역 동시성·외부 서버 메모리까지 한 프로세스 상한이 보장하지 않는다. 4/8/16 동시성은 별도 명시된 시험 프로필에서 검증하고 제품 프로필을 묵시적으로 확장하지 않는다.
+유휴 IPC의 느린 전송도 준비/실행 deadline을 넘길 수 없다. 무한한 프레임/작은 로그/알림도 누계와 시간을 소모한다. Host/다운스트림 브리지 메모리는 유한 큐·프레임·결과 상한으로 제한하며 Worker의 128 MiB에 포함됐다고 주장하지 않는다. 여러 Host 프로세스의 전역 동시성·외부 서버 메모리까지 한 프로세스 상한이 보장하지 않는다. 4/8/16 동시성은 별도 명시된 시험 프로필에서 검증하고 제품 프로필을 묵시적으로 확장하지 않는다. B-02 측정에서 1 MiB 프레임 decode의 Host 힙 증폭은 보존 용량 기준 최대 약 x16.5였다(할당기 오버헤드·decode 사본 제외). P0는 노드 수 상한을 두지 않고 이 증폭을 Host 브리지 메모리 계획에 포함하며, 측정 회귀 검사로 x24 미만을 유지한다.
 
 ### 6.1 메시지 본문과 상관관계
 
@@ -175,7 +189,7 @@ JS 엔진은 M0 이후 Boa/QuickJS 등의 고정 버전에서 JIT 없음·모듈
 
 SDK v1.1.0은 소스 검토 후보다. 공개 API `mxc_sdk::v1`, SDK release/commit, wire JSON version은 별도 식별한다. 실제 채택은 M0에서 immutable commit·Cargo.lock·features·toolchain·target·빌드 환경·빌드 스크립트·보조 DLL/라이선스와 해시를 기록한 후 확정한다. SDK 업데이트는 증거의 입력 변경이므로 관련 보안/정리/무전송 회귀를 다시 검토한다.
 
-MXC의 필수 진단은 일반 동의/옵션만으로 꺼진다고 가정할 수 없다. 후보의 Release 빌드에서 `MXC_TELEMETRY_COMPONENT_PATH`를 **빈 값으로 전달하는 비라우팅 구성**을 검토하고 실제 build script 입력·생성된 routing 경로·동봉 라이브러리 및 산출물을 확인한다. 미설정과 빈 값을 같게 취급하지 않는다. SDK뿐 아니라 제품/도우미/위임 경로도 확인한다. [S-04](#s-04).
+MXC의 필수 진단은 일반 동의/옵션만으로 꺼진다고 가정할 수 없다. 후보의 Release 빌드에서 `MXC_TELEMETRY_COMPONENT_PATH`를 **빈 값으로 전달하는 비라우팅 구성**을 검토하고 실제 build script 입력·생성된 routing 경로·동봉 라이브러리 및 산출물을 확인한다. 미설정과 빈 값을 같게 취급하지 않는다. SDK뿐 아니라 제품/도우미/위임 경로도 확인한다. B-00 정적 검토 결과, 미설정 상태의 Windows Release는 동봉 DLL을 빌드 중 로드·실행하고 Required 이벤트 라우팅을 켜며 실행 중에는 끌 수 없다. 따라서 project-local `.cargo/config.toml`의 `[env]`로 빈 값을 `force` 전달하고, 생성된 provider 정의가 비라우팅인지와 Release 산출물을 확인한다. SDK build script는 `git`과 `rc.exe`를 실행하고, 기본 feature 없이도 tokio·ureq·native-tls 같은 미사용 백엔드 의존성이 컴파일되므로 모두 신뢰 검토와 빌드 환경 기록에 포함한다. [S-04](#s-04).
 
 동일 배포 후보에 대해 정상·정책 거부·취소·crash·지연된 종료 경로의 외부 연결을 관찰하고, 별도 합성 송신 대조군으로 관측기의 동작을 증명한다. 관측 공백/암호화 트래픽/OS 독립 수집을 숨기지 않는다. 단순히 패킷을 못 봤거나 Worker가 offline인 것만으로 Host SDK 무전송 PASS를 선언하지 않는다. 무전송 증거 불충분은 BLOCKED, 실제 전송은 FAIL이다. 제품이 OS/다른 앱의 독자적 진단을 모두 끈다고 주장하지 않는다.
 
@@ -231,9 +245,9 @@ Native 보안 관문 N-01–N-09는 모두 통과해야 M1로 전이한다. N-10
 질문은 제한된 소스 검토/PoC로 답한다. 예상 성공을 설계 사실로 표시하지 않는다. 아래 exit가 실패하면 후속 단계 HOLD이며 정책을 낮추려면 소유자 결정을 다시 받는다.
 
 <a id="q-01"></a>
-- **Q-01 파일/IPC/서비스 완전성:** 고정 SDK/지원 빌드에서 §4의 보호 범위를 모두 강제할 수 있는가? exit: 실제 tier/정책 확인, 합성 대조군과 우회 시험의 완전한 기록. 불가하면 R-05/R-07 재개방.
+- **Q-01 파일/IPC/서비스 완전성:** 고정 SDK/지원 빌드에서 §4의 보호 범위를 모두 강제할 수 있는가? exit: 실제 tier/정책 확인, 합성 대조군과 우회 시험의 완전한 기록. 불가하면 R-05/R-07 재개방. B-00: AppContainer 암묵 읽기 범위가 남아 [D-2] 기준과 deny 지원 확인이 필요하다.
 <a id="q-02"></a>
-- **Q-02 원자적 감독/자원:** payload 이전 실제 commit/프로세스/시간 제한과 생성 중 부모 사망 회수가 가능한가? exit: 소스 경로·강제 수단·각 창의 fault injection. SDK 추가 수정이 필요하면 plan 전에 별도 변경/유지비를 평가한다.
+- **Q-02 원자적 감독/자원:** payload 이전 실제 commit/프로세스/시간 제한과 생성 중 부모 사망 회수가 가능한가? exit: 소스 경로·강제 수단·각 창의 fault injection. SDK 추가 수정이 필요하면 plan 전에 별도 변경/유지비를 평가한다. B-00: SDK 단독으로는 불가(정적 판단). §5의 외부 Job+launcher 구조를 B-04에서 실측한다.
 - **Q-03 무전송 배포:** 고정 Release와 모든 도우미에서 routing 없는 build와 관측을 일치시킬 수 있는가? exit: build provenance+외부 연결 대조 관측. 검증 불가면 N-08 BLOCKED.
 - **Q-04 JS 선택:** M0 통과 이후 같은 payload/Native 정책에서 API·interrupt·메모리·배포/라이선스·정확성을 비교한다. exit: 한 엔진의 고정 버전과 근거; 실패하면 JS 기능을 배포하지 않는다.
 - **Q-05 Host/지원표:** 두 Host의 실제 모드에서 중첩·stdio·MCP 협상이 가능한가? exit: 정확한 버전/모드/지원 행별 증거. 한 행 실패로 모든 Host 정책을 완화하지 않는다.
@@ -259,6 +273,8 @@ Native 보안 관문 N-01–N-09는 모두 통과해야 M1로 전이한다. N-10
 - **S-06:** [MCP cancellation](https://modelcontextprotocol.io/specification/2025-11-25/basic/utilities/cancellation), [transports](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) — 취소·transport·외부 효과는 별도 상태.
 <a id="s-08"></a>
 - **S-08:** [24H2 Release Health](https://learn.microsoft.com/en-us/windows/release-health/status-windows-11-24h2) — 에디션 수명주기는 배포 시 재확인.
+<a id="s-09"></a>
+- **S-09:** (2026-12-04 정적 검토) [고정 commit runner](https://github.com/microsoft/mxc/blob/c66201839d63cae2239db5e92f1f1d6076cf5181/src/mxc-sdk/src/backends/process_container/common/base_container_runner.rs), [job_object](https://github.com/microsoft/mxc/blob/c66201839d63cae2239db5e92f1f1d6076cf5181/src/mxc-sdk/src/backends/process_container/common/job_object.rs), [PROC_THREAD_ATTRIBUTE_JOB_LIST](https://devblogs.microsoft.com/oldnewthing/20230209-00/?p=107812), [UpdateProcThreadAttribute](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-updateprocthreadattribute), [SetProcessMitigationPolicy](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-setprocessmitigationpolicy) — 정지 생성~Job 연결 틈, 생성 시 Job 배정, 자체 완화 적용의 근거. 실측 증거가 아니다.
 
 ## 14. VM 없는 현재 PC 시험 계약
 

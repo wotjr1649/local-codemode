@@ -4,11 +4,12 @@
 
 ## 현재 범위
 
-- 브랜치: codex/foundation-native-poc. 첫 부트스트랩 BASE: 0f4f2bce573ea399ad78214f36db5e2cff6a8470. 사용자 선택으로 B-01/B-02 1차 결과까지 로컬 커밋 `8cb935bad360a2ace5c9ff78844380b9f54449c6`을 만들었다(푸시 없음). 그 뒤의 B-02 2차 보완과 B-00 기록은 미커밋이다.
+- 브랜치: codex/foundation-native-poc. 첫 부트스트랩 BASE: 0f4f2bce573ea399ad78214f36db5e2cff6a8470. 사용자 선택으로 B-01/B-02 1차 결과까지 로컬 커밋 `8cb935bad360a2ace5c9ff78844380b9f54449c6`을 만들었다(푸시 없음). 이어 사용자 선택으로 B-02 2차 보완과 B-00·B-01 기록을 로컬 커밋 `33f6f8a8de925f8135ddca7229f41bbc03da51fb`로 만들었다(푸시 없음). spec-8/plan-4/workspace-7 개정안은 미커밋이다.
 - 커밋 바이트 대조: 커밋한 40개 파일을 `git archive` 결과와 대조했다. 보존 대상(conversations, intent/spec/plan/workspace)은 모두 일치했다. 속성이 없는 README.md와 이 status.md는 시스템 `core.autocrlf=true` 때문에 새 checkout에서 CRLF가 된다(인덱스는 LF).
 - 사용자 허용(2026-12-04, 1차): B-01 Host 지침 자동 로딩 검증, 통과 시 B-02 순수 IPC/정책 구현·검사. Native 실행·OS 변경·실제 MCP·배포·커밋/푸시는 제외다. 사용자 결정은 UI 선택식으로 묻는다.
 - 사용자 선택(2026-12-04, 2차, Windows Update 전): B-02 보완, B-00 MXC 정적 신뢰 검토(의존성 추가·빌드 없음), B-01 보강 재검증, 위 로컬 커밋 1회. 관리자 토큰 정책은 미결정이다(사용자 재검토 요청).
 - 사용자 선택(2026-12-04, 3차): 이번 변경 로컬 커밋, B-03 설계 개정(spec/plan 개정안 작성과 독립 감사 후 승인 요청에서 정지, 코드·의존성 변경 없음). 관리자 토큰은 "구분 없이 허용할 수 없는가"라는 재분석 요청이 있다.
+- 사용자 선택(2026-12-04, 4차): [D-1] 구분 없이 허용(Worker 토큰 검사), spec-8·plan-4·workspace-7 승인과 B-00b 진행(MXC 의존성 추가, lock 생성·fetch, 전이 소스 정적 검토, 빌드 없음), 승인 반영 문서 로컬 커밋.
 - B-01 역조건 실패에 대해 사용자가 AGENTS.md 보강을 선택했다(아래 B-01 절).
 - B-03 이후 구현·실행은 별도 허용 범위를 확인한다. 실행 증거 receipt는 unknown이며 Native 검증 성공을 뜻하지 않는다.
 
@@ -23,6 +24,7 @@
 | B-01b | C-02/C-06/C-10 통과 | cargo check만으로 실행파일 link/실행·Native 성공을 주장하지 않음 |
 | B-01 Host 수용 | 부분 PASS | Codex CLI exec, Codex 대화형(루트/member, 질문별 새 세션), Claude Code 조합은 자동 로딩과 대표/역조건/대조군 PASS. plan이 지정한 Codex desktop 앱 세션과 표준 사용자 토큰 조건은 NOT_RUN |
 | B-02 | PASS | C-03 44개·C-04 14개·C-07 통과. fake backend 결과는 OS/PSEC 증거가 아님 |
+| B-03 설계 개정 | 승인(2026-12-04) | spec-8·plan-4·workspace-7. 외부 Job+launcher, stdio IPC, 텔레메트리 빈 값 강제, [D-1] Host 토큰(구분 없이 허용, Worker 토큰 검사), [D-2] 파일 암묵 읽기 기준, [D-3] 이미지 로딩 완화. 독립 감사 1차(opus, 읽기 전용)의 blocker 2·should-fix 9·nit 3을 반영했다. 같은 감사자의 2차 재확인에서 남은 should-fix 2·nit 3도 반영했으며, 3차 재확인은 하지 않았다. |
 | B-03 이후 | NOT_RUN/BLOCKED | SDK 통합·Native adapter·doctor/conformance·Native/무전송·Host 중첩·지원표 미검증 |
 
 CLI는 MissingCapability, Worker는 VerificationFailed로 실패한다. Native/JS/MCP 구현이나 격리 완료를 뜻하지 않는다. 마지막 OS 관측은 Professional 25H2 26200.8873 x64이며 재측정하지 않았다. 업데이트 후 정확한 OS/edition/build/CPU/Host를 재확인하기 전 정상 Native 기동은 BLOCKED다.
@@ -140,7 +142,7 @@ C-05 Release, C-08 doctor, C-09 Native conformance는 미실행이다. 실행파
 
 ## B-00 MXC SDK 1차 정적 검토
 
-2026-12-04. 원격 tag `v1.1.0`(및 `v1.1.0-rc2`)이 가리키는 commit `c66201839d63cae2239db5e92f1f1d6076cf5181`의 GitHub tarball(SHA-256 `b5a155db715788777a117e6cd663e1a7c1d8dbb5115e48a6ba7cad298a9a8aab`)을 `.local/review/`에 풀어 정적으로만 읽었다. 빌드·실행은 하지 않았다. 저장소의 AGENTS.md/CLAUDE.md/.github 지침은 검토 대상 데이터로만 취급했다. 독립 에이전트 둘이 공급망과 수명주기·강제를 나눠 검토했고, 원시 보고는 `.local/proofs/b00/`에 있다. 이 결과는 SDK 채택이나 Native 성공의 증거가 아니다.
+2026-12-04. 원격 tag `v1.1.0`(및 `v1.1.0-rc2`)이 가리키는 commit `c66201839d63cae2239db5e92f1f1d6076cf5181`의 GitHub tarball(SHA-256 `b5a155db715788777a117e6cd663e1a7c1d8dbb5115e48a6ba7cad298a9a8aab`)을 `.local/review/`에 풀어 정적으로만 읽었다. 빌드·실행은 하지 않았다. 저장소의 AGENTS.md/CLAUDE.md/.github 지침은 검토 대상 데이터로만 취급했다. 독립 에이전트 둘이 공급망과 수명주기·강제를 나눠 검토했고, 원시 보고는 `.local/proofs/b00/`에 있다. 두 보고 파일은 처음에 본문 없이 남아(수명주기는 0바이트, 공급망은 시작 메타데이터만) 2026-12-04 16:06–16:15에 같은 세션 기록의 에이전트 최종 결과에서 복원했다(SHA-256 수명주기 `bffb07caf5bc4dcf80b2fbf0c0caebf33c618c887dbefd7fda24ab22b0637e48`, 공급망 `3919501b3eee59e9c4b273b22ee1baa2c294f85d88aeef2d79e01c233b459e9b`). 이 결과는 SDK 채택이나 Native 성공의 증거가 아니다.
 
 공급망:
 
@@ -193,9 +195,9 @@ B-03 전 설계 개정 후보(사용자 결정·spec/plan 개정과 재승인 �
 
 devflow 단계는 build이고 증거 receipt는 unknown이다. 이 change의 실행 범위는 plan의 B-00–B-06(Windows Native PoC)이며, B-06 정산·독립 리뷰·delivery 뒤에 닫는다. M1 이후는 새 change로 시작한다.
 
-1. 사용자 결정: 관리자 토큰 정책, B-03 설계 개정 착수.
+1. 사용자 결정 완료(2026-12-04): [D-1] 구분 없이 허용, 개정안 승인. `change-check` 명령이 현재 환경에서 발견되지 않아 개정 뒤 devflow 상태 재확인은 NOT_RUN이다. 승인 뒤 감사 binding을 현재 해시로 다시 결합해야 build로 돌아간다.
 2. 사용자 조작: Codex desktop 앱 B-01 질문, 일반 권한 토큰 확인, Windows Update(26200.9278 이상).
-3. B-03 설계 개정(spec/plan 변경, 독립 감사, 승인) → B-00b(lock 생성·fetch, 전이 소스 검토) → B-03 구현과 C-05/C-08.
+3. B-00b(lock 생성·fetch, 전이 소스 검토) → B-03 구현과 C-05/C-08.
 4. 업데이트 후 B-04(N-01–07) → B-05(N-08/09) → B-06 정산.
 
 사용자 결정이 필요한 정책은 UI 선택식으로 질문한다.
