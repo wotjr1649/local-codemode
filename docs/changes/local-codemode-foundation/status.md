@@ -14,6 +14,9 @@
 - 사용자 선택(2026-12-04, 6차): B-03 1차 조각 로컬 커밋, 2차 조각(외부 Job·launcher·Worker 완화) 진행. 업데이트 전이므로 컴파일과 순수 검사까지만 한다.
 - 사용자 선택(2026-12-04, 7차): B-03 2차 조각 로컬 커밋, 3차 조각(Worker 프로토콜 루프·fixture·conformance) 진행. 업데이트 전이므로 컴파일과 순수 검사까지만 한다.
 - 사용자 선택(2026-12-04, 8차): B-03 3차 조각 로컬 커밋, B-04 설계 보완안(세 기능의 실행별 관측, spec과 다른 점, 미구현 case) 작성. 승인 전에는 반영하지 않는다.
+- 사용자 결정(2026-12-04, 9차) [D-4]: 실행마다 관측할 수 없는 성질(PSEC 적용, 파일·네트워크 차단, 전용 IPC, 핸들 미상속, 서비스 경유 자식 생성, 생성 틈 회수)은 "조합 관문 + 실행 시 대조"로 인정한다. 이에 따른 spec-9·plan-5 개정안을 작성했고, 독립 감사와 사용자 승인 전에는 구현에 반영하지 않는다.
+- 사용자 결정(2026-12-04, 10차): 관문 인정표 행의 키에 Host 실행 맥락(관리자 토큰 여부, 상위 Job)을 넣지 않는다([D-1] 유지, 기록만 한다).
+- 사용자 선택(2026-12-04, 11차): spec-9·plan-5 승인(독립 감사 3회 반영), 로컬 커밋, B-03b 진행. 업데이트 전이므로 컴파일과 순수 검사까지만 한다.
 - B-01 역조건 실패에 대해 사용자가 AGENTS.md 보강을 선택했다(아래 B-01 절).
 - B-03 이후 구현·실행은 별도 허용 범위를 확인한다. 실행 증거 receipt는 unknown이며 Native 검증 성공을 뜻하지 않는다.
 
@@ -29,7 +32,7 @@
 | B-01 Host 수용 | 부분 PASS | Codex CLI exec, Codex 대화형(루트/member, 질문별 새 세션), Codex desktop 앱(루트, 질문별 새 대화), Claude Code 조합은 자동 로딩과 대표/역조건/대조군 PASS. 표준 사용자 토큰 조건은 NOT_RUN |
 | B-02 | PASS | C-03 44개·C-04 14개·C-07 통과. fake backend 결과는 OS/PSEC 증거가 아님 |
 | B-03 설계 개정 | 승인(2026-12-04) | spec-8·plan-4·workspace-7. 외부 Job+launcher, stdio IPC, 텔레메트리 빈 값 강제, [D-1] Host 토큰(구분 없이 허용, Worker 토큰 검사), [D-2] 파일 암묵 읽기 기준, [D-3] 이미지 로딩 완화. 독립 감사 1차(opus, 읽기 전용)의 blocker 2·should-fix 9·nit 3을 반영했다. 같은 감사자의 2차 재확인에서 남은 should-fix 2·nit 3도 반영했으며, 3차 재확인은 하지 않았다. |
-| B-03 | 업데이트 전 범위 완료 | probe·doctor, 텔레메트리 빈 값 입력, 외부 Job·launcher·Worker 전용 Job·Worker 완화, Worker 프로토콜 루프·fixture·conformance(컴파일과 순수 검사만). 검사 exit 0, C-08은 UnsupportedHost로 거부(기대), C-09 NOT_RUN. 세 기능의 관측 방법 미정이라 Ready 불가, spec과 다른 점 4건, 미구현 case 2개(아래 B-03 절) |
+| B-03 | 업데이트 전 범위 완료 | probe·doctor, 텔레메트리 빈 값 입력, 외부 Job·launcher·Worker 전용 Job·Worker 완화, Worker 프로토콜 루프·fixture·conformance(컴파일과 순수 검사만). 검사 exit 0, C-08은 UnsupportedHost로 거부(기대), C-09 NOT_RUN. 실행마다 관측할 수 없는 성질은 spec-9 [D-4] 관문 인정표로만 인정하며 B-03b 구현 전이라 Ready 불가, spec과 다른 점 4건, 미구현 case 2개(아래 B-03 절) |
 | B-04 이후 | NOT_RUN/BLOCKED | SDK 통합·Native adapter·doctor/conformance·Native/무전송·Host 중첩·지원표 미검증 |
 
 CLI는 MissingCapability, Worker는 VerificationFailed로 실패한다. Native/JS/MCP 구현이나 격리 완료를 뜻하지 않는다. 마지막 OS 관측은 Professional 25H2 26200.8873 x64이며 재측정하지 않았다. 업데이트 후 정확한 OS/edition/build/CPU/Host를 재확인하기 전 정상 Native 기동은 BLOCKED다.
@@ -350,7 +353,7 @@ devflow 단계는 build이고 증거 receipt는 unknown이다. 이 change의 실
 
 1. 사용자 결정 완료(2026-12-04): [D-1] 구분 없이 허용, 개정안 승인. `change-check` 명령이 현재 환경에서 발견되지 않아 개정 뒤 devflow 상태 재확인은 NOT_RUN이다. 승인 뒤 감사 binding을 현재 해시로 다시 결합해야 build로 돌아간다.
 2. 사용자 조작: 일반 권한 토큰 확인, Windows Update(26200.9278 이상).
-3. B-03 업데이트 전 범위는 완료했다(아래 B-03 절). 남은 설계 항목: FileDefaultDeny·DedicatedIpcOnly·NoHandleInheritance를 실행마다 관측하는 방법, spec과 다른 점 4건, 미구현 case 2개(`ipc-handles`, `lifecycle-fault`), launcher 먼저 종료 변형. 정하려면 spec·plan 개정과 사용자 승인이 필요하다.
+3. B-03 업데이트 전 범위는 완료했다(아래 B-03 절). 남은 설계 항목은 spec-9·plan-5([D-4] 관문 인정표, 시험 정책, B-03b)로 정리해 승인받았다. 다음은 B-03b 구현이다.
 4. 업데이트 후 B-04(N-01–07) → B-05(N-08/09) → B-06 정산.
 
 사용자 결정이 필요한 정책은 UI 선택식으로 질문한다.
