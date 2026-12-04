@@ -11,6 +11,26 @@ use codemode_sandbox::{
     SandboxError, WindowsRelease,
 };
 
+#[test]
+fn release_needs_both_build_family_and_display_version() {
+    assert_eq!(
+        WindowsRelease::classify(26200, "25H2"),
+        WindowsRelease::H25H2
+    );
+    assert_eq!(
+        WindowsRelease::classify(26100, "24H2"),
+        WindowsRelease::H24H2
+    );
+    assert_eq!(
+        WindowsRelease::classify(26200, "24H2"),
+        WindowsRelease::Other
+    );
+    assert_eq!(
+        WindowsRelease::classify(26300, "26H1"),
+        WindowsRelease::Other
+    );
+}
+
 struct Fake {
     host: HostInfo,
     caps: Vec<Capability>,

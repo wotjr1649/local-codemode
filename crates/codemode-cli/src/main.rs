@@ -1,7 +1,19 @@
 use std::process::ExitCode;
 
+mod doctor;
+
 fn main() -> ExitCode {
-    let error: codemode_protocol::ErrorCode = codemode_sandbox::unavailable_reason();
-    eprintln!("{error:?}: Native 백엔드가 아직 구현되지 않았습니다.");
-    ExitCode::FAILURE
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        ["doctor", "--json"] => doctor::run(),
+        _ => {
+            eprintln!("usage: codemode doctor --json");
+            ExitCode::from(2)
+        }
+    }
 }

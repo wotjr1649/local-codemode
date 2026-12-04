@@ -11,6 +11,7 @@
 - 사용자 선택(2026-12-04, 3차): 이번 변경 로컬 커밋, B-03 설계 개정(spec/plan 개정안 작성과 독립 감사 후 승인 요청에서 정지, 코드·의존성 변경 없음). 관리자 토큰은 "구분 없이 허용할 수 없는가"라는 재분석 요청이 있다.
 - 사용자 선택(2026-12-04, 4차): [D-1] 구분 없이 허용(Worker 토큰 검사), spec-8·plan-4·workspace-7 승인과 B-00b 진행(MXC 의존성 추가, lock 생성·fetch, 전이 소스 정적 검토, 빌드 없음), 승인 반영 문서 로컬 커밋.
 - 사용자 선택(2026-12-04, 5차): Codex desktop 앱 B-01은 반자동(딥링크+사용자 전송)으로 진행, B-00b 신뢰 목록 승인, B-03 시작, B-00b 변경 로컬 커밋.
+- 사용자 선택(2026-12-04, 6차): B-03 1차 조각 로컬 커밋, 2차 조각(외부 Job·launcher·Worker 완화) 진행. 업데이트 전이므로 컴파일과 순수 검사까지만 한다.
 - B-01 역조건 실패에 대해 사용자가 AGENTS.md 보강을 선택했다(아래 B-01 절).
 - B-03 이후 구현·실행은 별도 허용 범위를 확인한다. 실행 증거 receipt는 unknown이며 Native 검증 성공을 뜻하지 않는다.
 
@@ -26,7 +27,8 @@
 | B-01 Host 수용 | 부분 PASS | Codex CLI exec, Codex 대화형(루트/member, 질문별 새 세션), Codex desktop 앱(루트, 질문별 새 대화), Claude Code 조합은 자동 로딩과 대표/역조건/대조군 PASS. 표준 사용자 토큰 조건은 NOT_RUN |
 | B-02 | PASS | C-03 44개·C-04 14개·C-07 통과. fake backend 결과는 OS/PSEC 증거가 아님 |
 | B-03 설계 개정 | 승인(2026-12-04) | spec-8·plan-4·workspace-7. 외부 Job+launcher, stdio IPC, 텔레메트리 빈 값 강제, [D-1] Host 토큰(구분 없이 허용, Worker 토큰 검사), [D-2] 파일 암묵 읽기 기준, [D-3] 이미지 로딩 완화. 독립 감사 1차(opus, 읽기 전용)의 blocker 2·should-fix 9·nit 3을 반영했다. 같은 감사자의 2차 재확인에서 남은 should-fix 2·nit 3도 반영했으며, 3차 재확인은 하지 않았다. |
-| B-03 이후 | NOT_RUN/BLOCKED | SDK 통합·Native adapter·doctor/conformance·Native/무전송·Host 중첩·지원표 미검증 |
+| B-03 | 1차 조각 완료 | probe·doctor와 텔레메트리 빈 값 입력. 검사 exit 0, C-08은 UnsupportedHost로 거부(기대). 외부 Job·launcher·Worker 완화·conformance는 미구현(아래 B-03 절) |
+| B-04 이후 | NOT_RUN/BLOCKED | SDK 통합·Native adapter·doctor/conformance·Native/무전송·Host 중첩·지원표 미검증 |
 
 CLI는 MissingCapability, Worker는 VerificationFailed로 실패한다. Native/JS/MCP 구현이나 격리 완료를 뜻하지 않는다. 마지막 OS 관측은 Professional 25H2 26200.8873 x64이며 재측정하지 않았다. 업데이트 후 정확한 OS/edition/build/CPU/Host를 재확인하기 전 정상 Native 기동은 BLOCKED다.
 
@@ -229,6 +231,19 @@ B-03 전 설계 개정 후보(사용자 결정·spec/plan 개정과 재승인 �
 | 동봉 바이너리 | `windows_x86_64_msvc@0.52.6/lib/windows.0.52.0.lib`(5,210,890바이트, SHA-256 `24d8cbc445955b0d48041948a3c71ce2cddb948c089b25ec7106fadd9f3efde0`)는 링크되는 import library다. 신뢰 근거는 crates.io 체크섬뿐이며 내부 구성은 파싱하지 않았다. 그 밖에는 시험용 데이터·문서 이미지뿐이다 |
 
 판정: 정적 검토는 끝났고, 사용자가 2026-12-04 위 효과와 함께 빌드 시 실행 코드 66개를 신뢰 목록으로 승인했다(UI 선택). sandbox를 컴파일하는 명령(C-04, C-07, C-10, C-05)은 이 build script들을 실행한다. lock·feature·빌드 도구가 바뀌면 이 승인은 다시 검토한다. protocol만 컴파일하는 C-03, C-11은 영향이 없다. 실행 PATH의 `rc.exe`·`reg.exe`·`git` 같은 도구가 바뀌면 이 판단의 입력도 바뀐다.
+
+
+## B-03 1차 조각: probe와 doctor
+
+2026-12-04 16:47–16:51. 사용자 선택(5차)으로 시작했다. Native Worker는 만들지 않았다.
+
+- 변경: `.cargo/config.toml`(`MXC_TELEMETRY_COMPONENT_PATH` 빈 값 force), sandbox `src/windows/mod.rs`(레지스트리 `CurrentBuildNumber`·`UBR`·`DisplayVersion`·`EditionID`, `IsWow64Process2`, MXC `v1::probe(None)`), `WindowsRelease::classify`, CLI `doctor --json`, C-04 테스트 1개. `WindowsBackend`는 아직 어떤 capability도 보고하지 않으며 prepare/spawn은 `NotEnforceable`이다.
+- 의존성 변경(B-00b 추가분): sandbox Windows target에 `windows-sys 0.61.2`(이미 lock에 있던 버전, build script 없음)를 직접 의존성으로 추가했다. feature는 `Win32_System_Registry`·`Win32_System_SystemInformation`·`Win32_System_Threading`이며 함수 선언뿐이다. Cargo.lock에는 의존 관계 1줄만 늘었다(SHA-256 `0c05960fd049cfb37445a90a8ac832a387ee6b8ead828aa93e439520b4ecbe4d`).
+- 검사(pwsh 7.6.10, plan 명령 그대로): C-02, C-03(44개), C-04(15개), C-06(Worker → protocol만), C-07, C-11(1개), C-10 모두 exit 0. C-05 Release 빌드 exit 0. 기록은 `.local/proofs/b03/`(checks-1 SHA-256 `0d75e4ea825438524a993c64a5b0e4c1dbf6e2a76de62d0efbbe94b7b37d567a`).
+- C-08 doctor: exit 3, verdict `UnsupportedHost`(기대 결과). 관측은 25H2, 26200.8873, x64, Professional이며, MXC probe는 PSEC API 없음과 "PSEC is not enabled"를 보고했다. 필수 기능 9개 모두 미확인이다(SHA-256 `02cddb8425d417f4b561e9f0919f96740b3b7ed7fd33a488dafba47946ea994d`).
+- 텔레메트리 빌드 출처: Release의 mxc-sdk 생성 파일 `provider_def.rs`는 `IS_UTC_ROUTED: bool = false`이고 그룹 GUID가 없다. release 디렉터리에 DLL 산출물이 없다. 이것은 빌드 입력 확인일 뿐이며 N-08 무전송 증거가 아니다.
+- 산출물 SHA-256: codemode.exe `e6e9bd4e2b94118c86c25fef34be168a37e63a6270182de44e7e949f6cc798b0`, codemode-worker.exe `7045fb223cd253cd8dbbc6516ce4654791ef555934ec5ad907c293b7acfb9b06`, `.cargo/config.toml` `77ead930f5b6a9123fbddde2ff89fd953ae825003a78f4c00af04d5504e1266d`.
+- 남은 B-03: 외부 Job·launcher·stdio 중계, Worker 전용 Job, Worker 토큰·완화 관측, PSEC 정책(`deniedPaths`), Worker 자체 완화, conformance 명령과 fixture. 업데이트 전에는 컴파일과 순수 검사까지만 한다.
 
 ## 다음 작업
 

@@ -125,6 +125,7 @@ version = "0.1.0"
 dependencies = [
  "codemode-protocol",
  "mxc-sdk",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

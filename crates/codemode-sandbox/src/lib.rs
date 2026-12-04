@@ -1,8 +1,10 @@
-//! 정책·capability·수명주기 감독 계약(spec §2–5). 실제 Windows Native adapter는 B-03에서
-//! Backend로 구현하며, 그 전에는 이 crate가 실행 기능을 제공하지 않는다.
+//! 정책·capability·수명주기 감독 계약(spec §2–5). Windows Native adapter는 `windows` 모듈의
+//! Backend로 구현하며, 필수 기능을 확인하기 전에는 Worker를 만들지 않는다.
 
 mod policy;
 mod supervisor;
+#[cfg(windows)]
+pub mod windows;
 
 pub use policy::{Arch, Capability, Deadlines, HostInfo, Policy, WindowsRelease};
 pub use supervisor::{

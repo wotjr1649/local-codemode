@@ -34,6 +34,17 @@ pub enum WindowsRelease {
     Other,
 }
 
+impl WindowsRelease {
+    /// 릴리스 표기와 빌드 계열이 모두 맞아야 지원 후보다. 숫자만 보고 다른 릴리스를 받지 않는다.
+    pub fn classify(build: u32, display_version: &str) -> Self {
+        match (build, display_version) {
+            (26100, "24H2") => Self::H24H2,
+            (26200, "25H2") => Self::H25H2,
+            _ => Self::Other,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Arch {
     X64,

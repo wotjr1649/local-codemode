@@ -1,0 +1,3 @@
+# MXC SDK의 Release 텔레메트리 라우팅을 끈다. 빈 값은 비라우팅이며 미설정과 다르다(spec §10, B-00).
+[env]
+MXC_TELEMETRY_COMPONENT_PATH = { value = "", force = true }
