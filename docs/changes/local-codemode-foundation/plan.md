@@ -1,7 +1,7 @@
 # Windows Native PoC부터의 단계별 개발 계획
 
-- 문서판: plan-5. 기준일: 2026-12-04. 실행 모드: M1. 2026-12-04 사용자 승인(UI 선택).
-- plan-4 대비 변경: spec-9 [D-4]에 맞춰 바꿨다. §2에 C-12, §6에 B-03 대상·순서 정정과 B-03b(관문 인정표·이미지 대조·시험 정책·미구현 case), §7에 시험 정책 사용과 행 작성 절차를 더했다.
+- 문서판: plan-6. 기준일: 2026-12-05. 2026-12-05 사용자 승인(UI 선택 16차), 독립 감사 2회 반영. 실행 모드: M1. 직전판은 plan-5(2026-12-04 사용자 승인, UI 선택)다.
+- plan-5 대비 변경: spec-10 [D-5]에 맞춰 §10의 M2·M3·M5 행에 H와 모드 검사를 넣고, §10.1 M2 설계 입력, §10.2 M5 측정 조건, §10.3 재확인 시점을 더했다. B-00–B-06은 바꾸지 않았다.
 - 상위 계약: [intent](intent.md), [spec](spec.md), [workspace](../../specs/local-codemode/workspace.md).
 - 현재 완료·미검증·허용 범위는 [status](status.md)를 따른다.
 
@@ -175,13 +175,48 @@ N-09는 설치된 두 Host의 정확한 버전/모드·상위 Job/샌드박스�
 | 단계 | 선행 조건·파일/작업 | 검사·증거와 완료 조건 |
 |---|---|---|
 | M1 제한 JS | Native 전체 통과, engine 소스/실행 신뢰 검토, 후속 실행 범위 승인. worker `runtime.rs`와 고정 `tests/runtime_contract.rs`, sandbox 기존 회귀 | Boa/QuickJS의 고정 버전 비교표; JIT/FFI/OS module 없음·heap64MiB와 process128MiB·interrupt/Promise/bridge/형 변환·새 상태. 검토된 고정 JS만; 엔진 선택/명령/lock 변경을 별도 plan slice로 고정 |
-| M2 Mock Gateway/Broker | M1 통과. cli `gateway.rs/broker.rs/discovery.rs`, `tests/mock_mcp.rs`; downstream은 자체 고정 mock만 | 공개 search_tools/get_tool_definition/run_code, stdio, 점진적 정의, §6.2 탐색/알림/큐 한도·무캐시·전체 결과 보존. 로컬 mock가 실제 MCP/인가 증거가 아님을 구분 |
-| M3 서버/인가 | M2 통과. cli `server_registry.rs/authorization.rs`, `tests/authorization_contract.rs` | 등록·시작·인증부터 모든 경로의 사용자∩Host∩세션∩서버∩도구·인자/target 의미·위조·링크/race·대상/audience 격리·cancel/불명·무자동재시도; 실제 계정 없이 합성 mock로 N-10 통과 |
+| M2 Mock Gateway/Broker | M1 통과. cli `gateway.rs/broker.rs/discovery.rs`, `tests/mock_mcp.rs`; downstream은 자체 고정 mock만 | 공개 search_tools/get_tool_definition/run_code, stdio, 점진적 정의, §6.2 탐색/알림/큐 한도·무캐시·전체 결과 보존. H 모드(R-16, [spec D-5](spec.md#d-5)): run_code·Worker 없이 인가된 mock 도구 개별 노출, 같은 Broker 판정·§6.2 예산. 모드 설정 출처·G/H 합집합 금지·시작 힌트 대조. 설계 입력은 §10.1. 로컬 mock가 실제 MCP/인가 증거가 아님을 구분 |
+| M3 서버/인가 | M2 통과. cli `server_registry.rs/authorization.rs`, `tests/authorization_contract.rs` | 등록·시작·인증부터 모든 경로(R-16 H Broker-direct 포함)의 사용자∩Host∩세션∩서버∩도구·인자/target 의미·위조·링크/race·대상/audience 격리·cancel/불명·무자동재시도; 실제 계정 없이 합성 mock로 N-10 통과 |
 | M4 실제 읽기 전용 MCP | N-10 통과, 구체 서버/실행 구성/계정/대상/도구/인자 정책을 사용자가 확인. cli `mcp_stdio.rs/mcp_http.rs`, `tests/mcp_fidelity.rs` | stdio/Streamable HTTP 협상/페이지/변경 알림·text/image/audio/resource/structured·progress/cancel/오류/인증/세션. resources/prompts는 초기 명시 미지원. 실제 계정 비밀은 Host만; N-11·전체 공통 인가/예산 |
-| M5 Windows 검증판 준비 | M4와 모든 배포/지원표/무설치/무전송 관문 통과. status의 지원표·가린 결과·dist 후보 | 두 Host 전체 토큰/코드/검색/cache 비용·정확성·latency/메모리, 10,000회/4·8·16은 별도 유한 부하 프로필과 안전 상한 승인 후. 같은 package 표준 사용자 clean 환경과 최소/지원 조합 증거. 실제 공개/업로드는 별도 승인 |
+| M5 Windows 검증판 준비 | M4와 모든 배포/지원표/무설치/무전송 관문 통과. status의 지원표·가린 결과·dist 후보 | §10.2 조건(R-16 G/H 모드별)의 두 Host 전체 토큰/코드/검색/cache 비용·정확성·latency/메모리, 10,000회/4·8·16은 별도 유한 부하 프로필과 안전 상한 승인 후. 같은 package 표준 사용자 clean 환경과 최소/지원 조합 증거. 실제 공개/업로드는 별도 승인 |
 | Linux/macOS | Windows 이후 각각 native backend/고정 Worker부터, 별도 환경 범위/plan 승인 | 같은 N 관문/자원/회수·배포 기준. seccomp/Landlock ABI와 macOS Seatbelt/서비스/종료 실측. VM 미사용 유지, 현재 Windows 결과를 이식 증거로 대체하지 않음 |
 
 후속 단계는 선행 결과가 정하는 실제 버전/파일/명령/효과/증거를 별도 실행 slice에 고정하고 감사한다. 현재 아직 선택하지 않은 JS/MCP SDK·실제 서버 명령을 실행 가능한 것처럼 발명하지 않는다. Cloudflare Code Mode·cmcp·Skarn의 Windows 벤치마크는 M5와 관련된 별도 비교 작업으로 미완료 상태를 유지하며, 그 프로젝트의 비신뢰 코드를 이 PC에서 실행하는 범위는 없다.
+
+### 10.1 M2 설계 입력(사용자 결정 14차)
+
+status의 Code Mode 비교 분석에서 나온 M2 설계 입력이다. 이 목록은 구현이나 spec 계약 변경을 허가하지 않는다. M2 시작 때 spec 계약으로 옮기고 독립 감사를 받는다.
+
+1. Host 호출자용 오류 의미: 실패한 run을 `isError=true`로 반환하고 Host만 만드는 ExecutionResult를 `structuredContent`에 담는 방식. G인데 Host Code Mode가 켜진 오설정(Host 코드가 run_code를 부르는 중첩)에서의 의미와 진단.
+2. JS 오류 모델: `tools.call`은 실패를 타입이 있는 예외(status·code·detail)로 던진다. outcome_unknown은 별도 타입이며 자동 재시도하지 않는다. 한도 초과 오류는 관측 크기와 한도 종류를 담는다.
+3. TS 선언: JSON Schema에서 생성한다. downstream 설명은 비신뢰 텍스트로 다뤄 길이 제한·이스케이프하고, 권한을 주지 않는다.
+4. 코드 안 탐색(search/describe): 같은 Broker 판정과 spec §6.2 예산을 쓰는 bridge 경로.
+5. 한 실행 안에서 동시에 진행 중인 bridge 호출 수의 상한.
+6. 출처 분리: Gateway 상태와 downstream 콘텐츠를 구분한다(예: Gateway 상태는 structuredContent 필드에만 둔다).
+7. 실행 5초 한도는 모든 MCP 대기를 포함한다. M4에서 실제 MCP로 다시 측정할 항목으로 표시한다.
+8. MCP 프로토콜 버전: Codex(rust-v0.174.0)는 legacy initialize에서 2025-06-18을 쓰고, 새 프로토콜 모드에서는 2026-07-28을 우선한다. 2026-07-28은 initialize 없는 무상태 방식으로 보고됐다(M2에서 재확인). Host가 실제로 협상하는 고정 버전은 M2/M4 증거로 정한다. tools/list의 `ttlMs`·`cacheScope` 의미가 요청 간 캐시 없음 규칙과 맞아야 한다. 버전 협상과 clientInfo 힌트 설계에 영향을 준다.
+9. Host MCP 출력 한도: Claude Code는 `MAX_MCP_OUTPUT_TOKENS` 기본 25,000토큰, 50,000자 넘는 텍스트는 파일로 저장한다. 제품 출력 1 MiB와의 관계를 정한다.
+10. H 도구별 노출: 이름 규칙, 목록 크기, search_tools/get_tool_definition 병행 여부(정하기 전에는 노출하지 않음), Host 권한 규칙(도구 이름 단위)과의 관계. 예산 공백도 정한다:
+    - Host가 시작한 tools/list 생성에 admission·예산을 적용하는가.
+    - 캐시 없이 호출마다 정의를 다시 가져오는 비용과, 그것이 downstream 32회 예산 안에 드는가.
+    - downstream 목록이 바뀌면 Host에 listChanged를 보내는가.
+11. doctor: 같은 downstream 서버의 Host 직접 등록 경고, 모드 힌트 대조 결과(일치·모순·UNVERIFIED) 보고. 중복 등록 탐지는 Host 설정 파일(`~/.claude.json`, `.mcp.json`, `~/.codex/config.toml` 등)에서 서버 식별 필드만 읽는다. env·header 값은 해석·보관·출력하지 않는다. 형식을 해석할 수 없으면 UNVERIFIED다.
+12. 모드 프로필: 필드·위치·schema(기대 Host 포함), R-01에 따라 한 Gateway를 여러 Host가 함께 쓸 때의 처리.
+
+### 10.2 M5 측정 조건(사용자 결정 15차)
+
+- 비교 조건은 넷이다: O(Host Code Mode OFF, Gateway 없이 직접 MCP), Host 내장 Code Mode가 MCP를 직접 호출, G(Host Code Mode OFF), H(Host Code Mode ON, Broker-direct).
+- Claude Code·Codex의 Host 버전·모델·모드 설정·작업 세트·반복 수를 고정해 기록한다. 결과는 그 버전에만 해당한다.
+- G 우위 판정은 MCP 조합 작업에 한한다. 작업 성공률과 전체 토큰(정의·재시도·one-shot 재주입 포함)이 Host 내장 Code Mode 대비 비열등이어야 한다. 비열등 마진은 측정 전에 이 절에 정하고 사용자 승인을 받는다.
+- 지연 p50/p95(Worker 기동 포함)를 공개하고 5초 한도 실패는 따로 보고한다.
+- 혼합 세션 손실: G에서 Host Code Mode를 꺼서 Host 도구 작업이 잃는 것을 측정해 공개한다.
+- 보안 우위와 금지 주장은 [spec D-5](spec.md#d-5)와 spec §11을 따른다. Host Code Mode를 쓸 수 없는 표면은 실제로 통과한 조합만 지원표에 적는다.
+
+### 10.3 재확인 시점
+
+- B-04 결과 뒤 B-06 정산에서 N-01–N-09 중 BLOCKED가 남으면, Broker 트랙을 앞당길지 사용자에게 UI 선택으로 다시 묻는다. 답을 받기 전에는 R-06 순서를 유지한다.
+- One-shot Worker, 생성 코드가 볼 수 있는 요청 간 상태 없음, 검색·정의 캐시 없음은 R-10(M5) 측정 뒤 다시 검토한다(사용자 결정 14차).
+- X(Codex direct-only 혼합)는 해당 Codex 기능이 안정된 뒤 다시 검토한다.
 
 ## 11. 증거·실패 대응·완료 기준
 

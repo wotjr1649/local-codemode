@@ -2,6 +2,8 @@
 
 기준일: 2026-12-04, Asia/Seoul. 현재 계약은 [intent](intent.md), [spec](spec.md), [plan](plan.md), [workspace](../../specs/local-codemode/workspace.md)다.
 
+승인된 정본은 intent-8·spec-10·plan-6이다(2026-12-05 사용자 승인, 16차).
+
 ## 현재 범위
 
 - 브랜치: codex/foundation-native-poc. 첫 부트스트랩 BASE: 0f4f2bce573ea399ad78214f36db5e2cff6a8470. 사용자 선택으로 B-01/B-02 1차 결과까지 로컬 커밋 `8cb935bad360a2ace5c9ff78844380b9f54449c6`을 만들었다(푸시 없음). 이어 사용자 선택으로 B-02 2차 보완과 B-00·B-01 기록을 로컬 커밋 `33f6f8a8de925f8135ddca7229f41bbc03da51fb`로 만들었다(푸시 없음). spec-8/plan-4/workspace-7 개정안은 미커밋이다.
@@ -19,6 +21,9 @@
 - 사용자 선택(2026-12-04, 11차): spec-9·plan-5 승인(독립 감사 3회 반영), 로컬 커밋, B-03b 진행. 업데이트 전이므로 컴파일과 순수 검사까지만 한다.
 - 사용자 선택(2026-12-04, 12차): B-03b 1부 로컬 커밋, 2부(ipc-handles·lifecycle-fault·child-deny-launcher-exit·file-canary readonly 시험 경로) 진행.
 - 사용자 선택(2026-12-04, 13차): B-03b 2부 로컬 커밋. 업데이트 전 구현 범위 완료.
+- 사용자 선택(2026-12-04, 14차): Code Mode 비교 분석의 M2 설계 입력을 plan에 목록으로 넣고, spec 계약 변경은 M2 시작 때 감사와 함께 한다. One-shot Worker와 요청 간 상태·캐시 없음을 유지하고 R-10 측정 뒤 다시 본다. 포지셔닝은 재분석을 요청했다: Host 내장 Code Mode와 우리 Code Mode 중 하나만 활성이어야 하며, 우리 것이 대체하려면 더 낫고 검증돼야 하고, Host 것을 쓰면 우리 것은 꺼야 한다.
+- 사용자 결정(2026-12-04, 15차) [D-5]: G 기본(Gateway 실행, Host Code Mode OFF가 배포 조건), H 선택(사용자 설정, run_code·Worker 없이 Broker-direct 도구 개별 노출, 코드 격리 주장 없음), 한 세션에 G·H 합집합 금지, X 보류. G 우위는 MCP 조합 작업·고정 Host 버전/모델·사전 승인 비열등 마진·지연과 혼합 세션 손실 공개·보안은 관문 행과 N-10으로만 주장한다. 모드는 신뢰된 사용자 수준 설정의 단일 값이며 확정 모순이면 시작 거부, 힌트가 없으면 UNVERIFIED로 진행한다. R-06 순서는 유지하고 H는 Gateway/Broker 단계에서 만들며, B-04 결과 뒤 Native 관문이 오래 막히면 Broker 트랙 선행을 다시 묻는다. 이에 따른 intent-8·spec-10·plan-6 초안을 작성했고, 독립 감사와 사용자 승인 전에는 구현에 반영하지 않는다.
+- 사용자 선택(2026-12-05, 16차): intent-8·spec-10·plan-6 승인(독립 감사 1회와 재확인 1회의 지적 모두 반영). H 프로필에서 Host Code Mode가 꺼진 경우는 Broker 인가 도구의 직접 호출로 허용하되 H 측정·주장에서 제외한다(spec [D-5] 초안 해석 확정). 문서 4개만 로컬 커밋하고, 작성자가 따로 있는 `docs/conversations/03-code-mode-comparison/`은 untracked로 둔다.
 - B-01 역조건 실패에 대해 사용자가 AGENTS.md 보강을 선택했다(아래 B-01 절).
 - B-03 이후 구현·실행은 별도 허용 범위를 확인한다. 실행 증거 receipt는 unknown이며 Native 검증 성공을 뜻하지 않는다.
 
@@ -473,14 +478,51 @@ B-03 전 설계 개정 후보(사용자 결정·spec/plan 개정과 재승인 �
   - StrictHandleCheck 비트 해석이 맞는가.
   - Worker가 launcher의 직접 자식인가(SDK가 중간 프로세스나 부모 지정 속성을 쓰는가).
 
+## Code Mode 비교 분석(2026-12-04)
+
+사용자 선택 14·15차의 근거다. 대상은 docs/conversations/03-code-mode-comparison 기록(분석·대화·출처와 SVG 9개)과, 하위 에이전트가 웹 1차 자료로 한 두 차례 조사, 그리고 Codex 소스(rust-v0.174.0·main) 정적 재검증이다. 원시 보고서는 `.local/research/code-mode-2026-12-04/`에 있다. 문서 조사만 했으며 Native 실행, Host Code Mode 실행, 제품 바이너리 실행은 하지 않았다.
+
+확인한 사실(문서 기준, Claude Code v2.1.336):
+
+- Claude Code Code Mode는 v2.1.323부터 실험 기능이다. shell env·사용자 설정·`--settings`에서만 켜지고 project/local 설정은 무시한다. managed를 포함해 어디든 `0`이면 꺼지며 `--disallowedTools REPL`도 끈다. 켜지면 MCP 도구는 REPL 안에서만 호출되고, direct-only 설정은 공식 문서에서 찾지 못했다(UNVERIFIED).
+- 문서는 "The JavaScript itself and its file, web, and MCP tool calls run outside the sandbox"라고 적는다. auto 모드 분류기는 실행 중 계산된 값을 보지 못하고, MCP 권한 규칙은 도구 이름 단위다.
+- `MAX_MCP_OUTPUT_TOKENS` 기본값은 25,000이고 50,000자를 넘는 텍스트는 파일로 저장된다. stdio MCP 서버는 기본으로 사용자 shell 환경을 상속하고 `CLAUDECODE=1`을 받는다.
+- Codex Code Mode(`features.code_mode`)는 개발 중이며 기본 꺼짐이고 `direct_only_tool_namespaces`가 있다. 런타임은 V8이며 V8 sandbox는 OS 경계가 아니다. Code Mode 호스트에 OS 샌드박스를 거는 근거는 찾지 못했다.
+- Codex 소스(rust-v0.174.0과 main, round2-codex-control): `mcp_servers.<id>.omit_tools_from`(값 `code_mode`·`deferred`·`direct`)이 있다. exec마다 새 V8 isolate를 쓰고, store/load로 같은 세션의 exec 간 값을 유지한다. 기본 legacy initialize는 MCP 2025-06-18이고 새 프로토콜 모드는 2026-07-28을 우선한다. stdio 서버 환경은 `DEFAULT_ENV_VARS` 허용 목록과 `env_vars`·`env`만 넘기고 상속 불가 변수를 제거한다. clientInfo는 `codex-mcp-client`다. Code Mode 호스트 spawn 경로에서 MXC·restricted token·AppContainer 적용은 찾지 못했다.
+- MCP 2026-07-28 사양은 initialize 없는 무상태 방식으로 보고됐다(M2에서 재확인). 공식 client best-practices 문서는 Host가 broker가 되는 샌드박스를 권하고 "Approving the script does not grant blanket approval for every tool call"이라고 적는다.
+- Cloudflare 문서는 "Code execution does not replace authorization."이라고 적는다. 실행기는 V8 isolate이고 workerd README는 "not a hardened sandbox"라고 밝힌다.
+- 조사 범위에서 Windows OS 경계 안의 일회성 Worker로 생성 코드를 실행한다고 주장하는 다른 구현은 찾지 못했다. Skarn의 Windows `execute`에는 OS 샌드박스가 없다.
+
+03 기록 정정:
+
+- Codex 자체 Code Mode(`features.code_mode`)가 빠져 있었다. Claude Code 행의 "Codex 지원 불가" 판단도 인용이 없다.
+- Cloudflare API MCP 서버의 도구는 `docs`·`search`·`execute`·`whoami` 4개다. `submit_feedback`은 PR #414에서만 보이며 출시 여부는 확인하지 못했다.
+- Cloudflare 토큰 수치는 README 표 기준 도구 2,594개 전체 schema 1,170,523토큰이다(01의 "2,500개 이상"과 표기 차이). 같은 블로그의 메타 설명 "over 2M"은 본문과 어긋난다.
+- v2.1.323의 2026-11-12 공개와 동기 10분·백그라운드 2시간 한도는 1차 자료로 확인했다(03에는 근거 snippet이 없었다). 백그라운드는 auto 또는 bypassPermissions 모드에서만 시작된다.
+- 03의 외부 벤치마크 차트 수치(35/15초 등)는 저장 증거로 확인되지 않는다.
+
+원시 보고서 SHA-256(`sha256sum`, 10개):
+
+- `claude-code-code-mode.md`: `eee95a75fc737382577886b54c698ecde97b4dc1db3e612df1cc78fe69301158`
+- `cloudflare-code-mode.md`: `ee30a47a689a2a5434694334029b1f2848998c488dab641cdb94e77f4d36fb06`
+- `codex-and-others.md`: `93355245c7229c0f90dce928cbcf1a73cd78aa672153bf2492cd2404258b6f6d`
+- `conversation-03-extraction.md`: `a551756da31518717c8678e1d45d91173406021fe629019f750aed1f5ef47572`
+- `internal-design-mapping.md`: `4a8215db5d5968e583aa0bc008661554849eb61e13c53d720f80feeb5293dbfa`
+- `round2-brainstorm.md`: `551174b154d4f909cb206dac62e53c645204cc5ea7cf6e8d166cc5557a6ee58e`
+- `round2-claude-code-control.md`: `0d2e55150ae8069c1559d92fffcac061b01c9e9a79549c6d084582df7a98129f`
+- `round2-codex-control.md`: `b002735922182ae56ac265035cb33e772a9529c2122b18e41d563b75446dc108`
+- `round2-mcp-ecosystem.md`: `a27f8af7df59dc79592677b8714d48f50edb23afe0d25796012e6b2de18f07d4`
+- `round2-mode-design.md`: `a28ab25636c2c635bc92928952ebebbdab5db688110d6ef611ab05ce1458a5f2`
+
 ## 다음 작업
 
 devflow 단계는 build이고 증거 receipt는 unknown이다. 이 change의 실행 범위는 plan의 B-00–B-06(Windows Native PoC)이며, B-06 정산·독립 리뷰·delivery 뒤에 닫는다. M1 이후는 새 change로 시작한다.
 
 1. 사용자 결정 완료(2026-12-04): [D-1] 구분 없이 허용, 개정안 승인. `change-check` 명령이 현재 환경에서 발견되지 않아 개정 뒤 devflow 상태 재확인은 NOT_RUN이다. 승인 뒤 감사 binding을 현재 해시로 다시 결합해야 build로 돌아간다.
-2. 사용자 조작: 일반 권한 토큰 확인, Windows Update(26200.9278 이상).
+2. 사용자 조작: Windows Update(26200.9278 이상)와 표준 사용자 토큰 확인. 그다음 B-04.
 3. B-03 업데이트 전 범위는 완료했다(아래 B-03 절). spec-9·plan-5([D-4] 관문 인정표, 시험 정책, B-03b)로 정리해 승인받았고, B-03b 1·2부 구현을 마쳤다(컴파일과 순수 검사만). 업데이트 전에 남은 구현 작업은 없다.
 4. 업데이트 후 B-04(N-01–07) → B-05(N-08/09) → B-06 정산.
+5. intent-8·spec-10·plan-6(사용자 결정 14·15차, [D-5] 실행 모드)은 2026-12-05에 승인됐다. B-00–B-06의 범위와 순서는 바뀌지 않으며, [D-5]와 plan §10.1 M2 설계 입력은 M2 시작 때 spec 개정·감사와 함께 구현 범위로 옮긴다. B-04 결과 뒤 B-06 정산에서 N-01–N-09 중 BLOCKED가 남으면 Broker 트랙 선행 여부를 UI 선택으로 다시 묻는다.
 
 사용자 결정이 필요한 정책은 UI 선택식으로 질문한다.
 
