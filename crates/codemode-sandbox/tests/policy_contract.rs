@@ -49,6 +49,8 @@ struct Fake {
     spawned: u32,
     terminated: u32,
     delivered: Vec<Vec<u8>>,
+    /// 생성마다 받은 정책의 launcher 종료 지연(child-deny-launcher-exit 전용 경로).
+    delays: Vec<Option<Duration>>,
 }
 
 impl Fake {
@@ -83,6 +85,7 @@ impl Fake {
             spawned: 0,
             terminated: 0,
             delivered: Vec::new(),
+            delays: Vec::new(),
         }
     }
 }
@@ -107,8 +110,9 @@ impl Backend for Fake {
         self.clock += self.prepare_cost;
         self.prepare
     }
-    fn spawn_fixed_worker(&mut self, _: &Policy, _: &RunId) -> Result<u32, Fault> {
+    fn spawn_fixed_worker(&mut self, policy: &Policy, _: &RunId) -> Result<u32, Fault> {
         self.spawn?;
+        self.delays.push(policy.launcher_exit_delay());
         self.spawned += 1;
         Ok(self.spawned)
     }
@@ -715,4 +719,30 @@ fn fake_failed_image_lock_refuses_both_policies_at_probe() {
         codemode_sandbox::admit(true, &per_run(), None, &per_run(), false),
         Err(ErrorCode::MissingCapability)
     );
+}
+
+/// plan-5 B-03b 6: launcher를 먼저 끝내고 외부 Job 종료를 1초 늦추는 경로는 conformance 진입점의
+/// child-deny-launcher-exit fixture로만 도달한다. P0와 다른 fixture의 Worker는 지연이 없다.
+#[test]
+fn fake_launcher_exit_delay_is_reachable_only_from_its_conformance_fixture() {
+    assert_eq!(Policy::P0.launcher_exit_delay(), None);
+    let mut sandbox = Sandbox::new(Fake::healthy());
+    let run = || RunId::parse(RUN).unwrap();
+    let caps = sandbox.probe(Policy::P0.required()).unwrap();
+    let prepared = sandbox.prepare(caps, Policy::P0, run()).unwrap();
+    let worker = sandbox.spawn(prepared).unwrap();
+    let _ = sandbox.terminate_and_collect(worker);
+    for fixture in codemode_protocol::NATIVE_FIXTURES {
+        let caps = sandbox.probe_conformance().unwrap();
+        let prepared = sandbox.prepare_conformance(caps, fixture, run()).unwrap();
+        let worker = sandbox.spawn(prepared).unwrap();
+        let _ = sandbox.terminate_and_collect(worker);
+    }
+    let delays = &sandbox.backend().delays;
+    assert_eq!(delays.len(), 1 + codemode_protocol::NATIVE_FIXTURES.len());
+    assert_eq!(delays[0], None, "P0");
+    for (fixture, delay) in codemode_protocol::NATIVE_FIXTURES.iter().zip(&delays[1..]) {
+        let expected = (*fixture == "child-deny-launcher-exit").then_some(Duration::from_secs(1));
+        assert_eq!(*delay, expected, "{fixture}");
+    }
 }

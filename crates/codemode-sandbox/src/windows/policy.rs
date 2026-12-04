@@ -8,7 +8,7 @@ use std::io;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::ptr::null_mut;
+use std::ptr::{null, null_mut};
 
 use mxc_sdk::v1::configs::ProcessContainerConfig;
 use mxc_sdk::v1::{
@@ -16,19 +16,24 @@ use mxc_sdk::v1::{
     NetworkIngressPolicy, NetworkPolicy, UiPolicy,
 };
 use windows_sys::Win32::Foundation::{ERROR_SUCCESS, LocalFree};
-use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+use windows_sys::Win32::Security::Authorization::{
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW, SDDL_REVISION_1,
+    SE_FILE_OBJECT, SetNamedSecurityInfoW,
+};
 use windows_sys::Win32::Security::{
-    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, GetAce, PSECURITY_DESCRIPTOR,
+    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, GetAce,
+    GetSecurityDescriptorDacl, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+    SECURITY_ATTRIBUTES,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_REPARSE_POINT, GetLogicalDriveStringsW,
+    CreateDirectoryW, FILE_ATTRIBUTE_REPARSE_POINT, GetLogicalDriveStringsW,
 };
 use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 use windows_sys::Win32::System::SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 use super::check;
-use codemode_protocol::RunId;
+use codemode_protocol::{READONLY_TEST_DIR, RunId};
 
 pub const WORKER_IMAGE: &str = "codemode-worker.exe";
 
@@ -47,21 +52,170 @@ pub fn worker_image() -> io::Result<PathBuf> {
 }
 
 /// 호출 시점의 OS 상태로 요청을 만든다. 조립할 수 없거나 다시 여는 이미지 디렉터리를 앱 패키지가 바꿀 수
-/// 있으면 거부한다(D-2, D-3).
+/// 있으면 거부한다(D-2, D-3). readonly_test는 file-canary 시험 정책에서만 참이다(spec §4).
 /// 정책상 강제할 수 없는 거부는 ErrorKind::Unsupported, 그 밖의 오류는 준비 실패다.
-pub fn worker_request(run_id: &RunId) -> io::Result<ContainerRequest> {
+pub fn worker_request(run_id: &RunId, readonly_test: bool) -> io::Result<ContainerRequest> {
     let image = worker_image()?;
-    let request = request(&image, &windows_dir()?, volume_roots()?, run_id)
+    let test = readonly_test
+        .then(|| readonly_test_dir(run_id))
+        .transpose()?;
+    let test_str = match &test {
+        Some(dir) => Some(
+            dir.to_str()
+                .ok_or_else(|| refuse("test path is not UTF-8"))?,
+        ),
+        None => None,
+    };
+    let request = request(&image, &windows_dir()?, volume_roots()?, run_id, test_str)
         .ok_or_else(|| refuse("worker request cannot be built"))?;
     // 다시 연 모든 경로(이미지 디렉터리·System32 등)와 Worker 이미지 파일의 최상위 DACL을 실행마다 본다(spec §4).
     // 하위 트리는 관문 때 subtree_dacl_scan으로 한 번 본다.
     let reopened = request.filesystem.iter().flat_map(|f| &f.readonly_paths);
     for path in reopened.map(Path::new).chain([image.as_path()]) {
+        // 편차(spec §4 실행마다의 최상위 DACL 검사): file-canary의 ro 시험 경로만 이 검사에서 뺀다. 앱 패키지
+        // 쓰기를 일부러 허용한 이 실행의 합성 디렉터리이고, readonly 재개방이 그 쓰기를 막는지가 시험 대상이다.
+        // 다른 모든 재개방 경로와 P0 요청은 그대로 검사한다.
+        if test.as_deref() == Some(path) {
+            continue;
+        }
         if app_packages_can_modify(&dacl_aces(path)?) {
             return Err(refuse("a reopened path is writable by app packages"));
         }
     }
     Ok(request)
+}
+
+/// file-canary의 제품 소유 readonly 시험 경로 `<저장소 루트>\.local\runs\RUN_ID\ro`(spec §4). 그 디렉터리 자체도
+/// link·reparse가 아닌 디렉터리여야 한다.
+pub fn readonly_test_dir(run_id: &RunId) -> io::Result<PathBuf> {
+    let dir = app_writable_path(run_id, READONLY_TEST_DIR)?;
+    plain_dir(&dir)?;
+    Ok(dir)
+}
+
+/// file-canary가 앱 패키지 쓰기를 허용해 새로 만드는 합성 디렉터리 이름(spec §4). ro만 readonly로 다시 열린다.
+pub const APP_WRITABLE_DIRS: [&str; 2] = ["deny", READONLY_TEST_DIR];
+
+/// `<저장소 루트>\.local\runs\RUN_ID\NAME`. 루트는 실행 중인 이미지로만 정하고(D-4) 경로를 인자로 받지 않는다.
+/// NAME이 APP_WRITABLE_DIRS 밖이면 OS 접근 전에 거부하고, runs·RUN_ID가 link·reparse면 거부한다.
+fn app_writable_path(run_id: &RunId, name: &str) -> io::Result<PathBuf> {
+    if !APP_WRITABLE_DIRS.contains(&name) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let runs = super::gate::repo_root()
+        .map_err(refuse)?
+        .join(r".local\runs");
+    let run = runs.join(run_id.as_str());
+    plain_dir(&runs)?;
+    plain_dir(&run)?;
+    Ok(run.join(name))
+}
+
+fn plain_dir(path: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(refuse("run directory is redirected"));
+    }
+    Ok(())
+}
+
+/// file-canary 합성 디렉터리의 DACL: 보호된 DACL에 소유자 전체와 ALL APPLICATION PACKAGES·ALL RESTRICTED APPLICATION
+/// PACKAGES 읽기·쓰기·실행(하위 상속).
+/// shortcut: 관리자 권한 Host가 만들면 기본 소유자가 Administrators라 OW 전체 권한이 그 그룹에 간다. B-04에서 Host
+/// 승격을 거부할지 소유자 SID를 고정할지 정한다.
+const APP_WRITABLE_SDDL: &str =
+    "D:P(A;OICI;FA;;;OW)(A;OICI;FRFWFX;;;AC)(A;OICI;FRFWFX;;;S-1-15-2-2)";
+/// 지우지 못한 합성 디렉터리를 좁히는 DACL: 소유자만(하위 상속).
+const OWNER_ONLY_SDDL: &str = "D:P(A;OICI;FA;;;OW)";
+
+/// 앱 패키지에 쓰기를 허용하는 새 디렉터리 `.local\runs\RUN_ID\NAME`을 만들고 그 경로를 돌려준다(spec §4 readonly
+/// 재개방 강제 확인용). 이미 있으면 실패하므로 기존 디렉터리의 ACL은 바꾸지 않는다. 실제 DACL이 그 쓰기를 허용하지
+/// 않으면 지우고 실패한다.
+pub fn create_app_writable_dir(run_id: &RunId, name: &str) -> io::Result<PathBuf> {
+    let path = app_writable_path(run_id, name)?;
+    let sd = Sd::new(APP_WRITABLE_SDDL)?;
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd.0,
+        bInheritHandle: 0,
+    };
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: NUL로 끝나는 경로와, 호출 동안 살아 있는 기술자를 담은 지역 구조체만 넘긴다.
+    check(unsafe { CreateDirectoryW(wide.as_ptr(), &attributes) })?;
+    if dacl_aces(&path).is_ok_and(|aces| app_packages_can_modify(&aces)) {
+        return Ok(path);
+    }
+    let _ = fs::remove_dir(&path);
+    Err(io::Error::other("synthetic directory ACL was not applied"))
+}
+
+/// 이 실행이 만들었지만 지우지 못한 합성 디렉터리의 DACL을 소유자 전용으로 좁힌다(하위 항목에 상속). 이 실행의
+/// 새 디렉터리 자원만 대상이며 이름과 run ID로만 경로를 정한다.
+pub fn restrict_app_writable_dir(run_id: &RunId, name: &str) -> io::Result<()> {
+    let path = app_writable_path(run_id, name)?;
+    plain_dir(&path)?;
+    let sd = Sd::new(OWNER_ONLY_SDDL)?;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: NUL로 끝나는 경로와 sd 안을 가리키는 DACL만 넘긴다. sd는 호출 뒤까지 살아 있다.
+    let status = unsafe {
+        SetNamedSecurityInfoW(
+            wide.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            sd.dacl()?,
+            null(),
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(status as i32));
+    }
+    Ok(())
+}
+
+/// SDDL로 만든 자기 상대 보안 기술자. drop 때 LocalFree로 해제한다.
+pub(super) struct Sd(pub(super) PSECURITY_DESCRIPTOR);
+
+impl Sd {
+    pub(super) fn new(sddl: &str) -> io::Result<Self> {
+        let text: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
+        let mut sd = null_mut();
+        // SAFETY: NUL로 끝나는 문자열과 지역 출력 변수만 넘긴다. 결과는 Drop에서 해제한다.
+        check(unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                text.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                null_mut(),
+            )
+        })?;
+        Ok(Self(sd))
+    }
+
+    /// 기술자 안의 DACL. self가 살아 있는 동안만 유효하다.
+    fn dacl(&self) -> io::Result<*mut ACL> {
+        let (mut present, mut dacl, mut defaulted) = (0, null_mut(), 0);
+        // SAFETY: 유효 기술자와 지역 출력 변수만 넘긴다. dacl은 self 안을 가리킨다.
+        check(unsafe {
+            GetSecurityDescriptorDacl(self.0, &mut present, &mut dacl, &mut defaulted)
+        })?;
+        Ok(dacl)
+    }
+
+    /// ACL 구성을 데이터로만 확인하는 단위 검사용.
+    #[cfg(test)]
+    pub(super) fn aces(&self) -> io::Result<Vec<(u32, String, u32)>> {
+        // SAFETY: dacl은 null이거나 self가 살아 있는 동안 유효한 ACL이다.
+        unsafe { acl_aces(self.dacl()?) }
+    }
+}
+
+impl Drop for Sd {
+    fn drop(&mut self) {
+        // SAFETY: ConvertStringSecurityDescriptorToSecurityDescriptorW가 LocalAlloc으로 준 기술자를 한 번만 해제한다.
+        unsafe { LocalFree(self.0) };
+    }
 }
 
 /// 다시 여는 디렉터리 하위 트리 DACL의 읽기 전용 요약(spec §4). 관문 때 conformance가 한 번 실행해 해시로 보고한다.
@@ -217,17 +371,25 @@ fn dacl_aces(dir: &Path) -> io::Result<Vec<(u32, String, u32)>> {
     if status != ERROR_SUCCESS {
         return Err(io::Error::from_raw_os_error(status as i32));
     }
-    let aces = if dacl.is_null() {
-        Err(refuse("null DACL grants everyone full access"))
-    } else {
-        // SAFETY: dacl은 sd 안의 유효 ACL이고 sd는 이 블록이 끝날 때까지 해제하지 않는다.
-        (0..unsafe { (*dacl).AceCount })
-            .map(|i| unsafe { ace(dacl, i.into()) })
-            .collect()
-    };
+    // SAFETY: dacl은 null이거나 sd 안의 유효 ACL이고 sd는 아래에서야 해제한다.
+    let aces = unsafe { acl_aces(dacl) };
     // SAFETY: GetNamedSecurityInfoW가 LocalAlloc으로 준 기술자를 한 번만 해제한다.
     unsafe { LocalFree(sd) };
     aces
+}
+
+/// ACL의 (ACE 형식, SID, 마스크). null DACL은 모두에게 전체 권한을 주므로 거부한다.
+///
+/// # Safety
+/// dacl은 null이거나 호출 동안 유효한 ACL이어야 한다.
+unsafe fn acl_aces(dacl: *const ACL) -> io::Result<Vec<(u32, String, u32)>> {
+    if dacl.is_null() {
+        return Err(refuse("null DACL grants everyone full access"));
+    }
+    // SAFETY: 호출자가 dacl의 유효성을 보장하며 index는 AceCount보다 작다.
+    (0..unsafe { (*dacl).AceCount })
+        .map(|i| unsafe { ace(dacl, i.into()) })
+        .collect()
 }
 
 /// # Safety
@@ -263,18 +425,20 @@ fn readonly_paths(worker: &Path, windows: &Path) -> Option<Vec<String>> {
     ])
 }
 
-/// 순수 조립. 상대 경로·드라이브 루트의 이미지·비UTF-8 경로·빈 거부 목록은 None이다.
-/// Worker 인자는 Hello 귀속용 run ID 하나뿐이다.
+/// 순수 조립. 상대 경로·드라이브 루트의 이미지·비UTF-8 경로·빈 거부 목록·상대 시험 경로는 None이다.
+/// Worker 인자는 Hello 귀속용 run ID 하나뿐이다. test는 file-canary에서만 더하는 readonly 시험 경로다(spec §4).
 pub fn request(
     worker: &Path,
     windows: &Path,
     roots: Vec<String>,
     run_id: &RunId,
+    test: Option<&str>,
 ) -> Option<ContainerRequest> {
-    if roots.is_empty() {
+    if roots.is_empty() || test.is_some_and(|t| !Path::new(t).is_absolute()) {
         return None;
     }
-    let readonly = readonly_paths(worker, windows)?;
+    let mut readonly = readonly_paths(worker, windows)?;
+    readonly.extend(test.map(str::to_owned));
     let (image, dir) = (worker.to_str()?, readonly[0].clone());
     let mut config = ProcessContainerConfig::default();
     config.learning_mode = false;
@@ -348,7 +512,13 @@ mod tests {
     fn build(worker: &str, roots: &[&str]) -> Option<ContainerRequest> {
         let roots = roots.iter().map(|r| r.to_string()).collect();
         let run = RunId::parse("0123456789abcdef0123456789abcdef").unwrap();
-        request(Path::new(worker), Path::new(r"C:\Windows"), roots, &run)
+        request(
+            Path::new(worker),
+            Path::new(r"C:\Windows"),
+            roots,
+            &run,
+            None,
+        )
     }
 
     #[test]
@@ -404,6 +574,39 @@ mod tests {
     }
 
     #[test]
+    fn synthetic_dirs_accept_only_their_fixed_names_before_any_os_access() {
+        let run_id = RunId::from_bytes([0; 16]);
+        for name in ["", "x", r"..\deny", r"deny\d1", "RO"] {
+            let kind = |r: io::Result<()>| r.unwrap_err().kind();
+            assert_eq!(
+                kind(create_app_writable_dir(&run_id, name).map(drop)),
+                io::ErrorKind::InvalidInput
+            );
+            assert_eq!(
+                kind(restrict_app_writable_dir(&run_id, name)),
+                io::ErrorKind::InvalidInput
+            );
+        }
+    }
+
+    #[test]
+    fn synthetic_canary_dacl_grants_app_packages_write_and_owner_full() {
+        // 메모리 안의 기술자만 만든다(디렉터리를 만들지 않는다).
+        let aces = Sd::new(APP_WRITABLE_SDDL).unwrap().aces().unwrap();
+        assert!(app_packages_can_modify(&aces));
+        let sids: Vec<&str> = aces.iter().map(|(_, sid, _)| sid.as_str()).collect();
+        assert_eq!(sids, ["S-1-3-4", "S-1-15-2-1", "S-1-15-2-2"]);
+        let owner = Sd::new(OWNER_ONLY_SDDL).unwrap().aces().unwrap();
+        assert!(!app_packages_can_modify(&owner));
+        assert_eq!(owner.len(), 1);
+        assert_eq!(owner[0].1, "S-1-3-4");
+        assert!(
+            aces.iter()
+                .all(|(kind, ..)| *kind == ACCESS_ALLOWED_ACE_TYPE)
+        );
+    }
+
+    #[test]
     fn subtree_line_records_unreadable_entries_without_failing() {
         let (mut scan, mut lines) = (SubtreeScan::default(), Vec::new());
         scan_entry(
@@ -425,5 +628,10 @@ mod tests {
         assert!(build(r"bin\codemode-worker.exe", &[r"C:\"]).is_none());
         assert!(build(r"D:\codemode-worker.exe", &[r"D:\"]).is_none());
         assert!(build(r"D:\app\codemode-worker.exe", &[]).is_none());
+        let run = RunId::parse("0123456789abcdef0123456789abcdef").unwrap();
+        let worker = Path::new(r"D:\app\bin\codemode-worker.exe");
+        let roots = || vec![r"C:\".to_owned()];
+        let windows = Path::new(r"C:\Windows");
+        assert!(request(worker, windows, roots(), &run, Some(r"runs\ro")).is_none());
     }
 }

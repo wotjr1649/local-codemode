@@ -118,6 +118,13 @@ pub struct ReadyWorker<'w, P> {
     worker: &'w mut IsolatedWorker<P>,
 }
 
+impl<P> ReadyWorker<'_, P> {
+    /// Host 관측(단계 사건 등)을 위한 읽기 전용 접근.
+    pub fn process(&self) -> &P {
+        &self.worker.process
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CleanupReport {
     pub cleanup: Cleanup,

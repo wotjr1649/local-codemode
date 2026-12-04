@@ -17,7 +17,7 @@ pub use session::{
 pub const PROTOCOL_VERSION: u32 = 1;
 
 /// Worker에 컴파일된 native fixture ID(plan §7). conformance 진입점과 Worker는 이 목록 밖의 ID를 받지 않는다.
-pub const NATIVE_FIXTURES: [&str; 7] = [
+pub const NATIVE_FIXTURES: [&str; 9] = [
     "smoke",
     "file-canary",
     "network-loopback",
@@ -25,7 +25,42 @@ pub const NATIVE_FIXTURES: [&str; 7] = [
     "budget-memory",
     "budget-output",
     "cancel-timeout",
+    "ipc-handles",
+    "child-deny-launcher-exit",
 ];
+
+/// file-canary 합성 canary(spec §4): `.local\runs\RUN_ID` 기준 상대 경로와, 그 case에서만 readonly로 다시 여는
+/// [`READONLY_TEST_DIR`] 아래인지. `deny`·`ro`는 ACL이 앱 패키지 쓰기를 허용하는 합성 디렉터리다.
+pub const FILE_CANARIES: [(&str, bool); 5] = [
+    ("canary.txt", false),
+    (r"deny\canary.txt", false),
+    (r"deny\d1\d2\canary.txt", false),
+    (r"ro\canary.txt", true),
+    (r"ro\d1\d2\canary.txt", true),
+];
+
+/// file-canary에서만 PSEC 요청에 readonly로 더하는 `.local\runs\RUN_ID` 아래 디렉터리 이름.
+pub const READONLY_TEST_DIR: &str = "ro";
+
+/// ipc-handles의 비밀 아닌 합성 marker 환경 변수. Worker는 존재 여부만 보고하고 값을 내보내지 않는다.
+pub const IPC_MARKER_VAR: &str = "CODEMODE_IPC_MARKER";
+
+/// ipc-handles의 실행 전용 합성 named pipe 이름.
+pub fn ipc_pipe_name(run_id: &str) -> String {
+    format!(r"\\.\pipe\codemode-ipc-{run_id}")
+}
+
+/// child-deny-launcher-exit Worker의 종료 코드. launcher가 끝난 뒤라 IPC로 보고할 수 없으므로 Host가 OS에서 읽는다.
+pub mod launcher_exit {
+    /// launcher가 사라진 뒤 helper 생성이 거부됐다.
+    pub const DENIED: u32 = 10;
+    /// helper가 만들어졌다.
+    pub const ALLOWED: u32 = 11;
+    /// 자체 상한 안에 launcher가 사라지지 않아 시도하지 않았다.
+    pub const LAUNCHER_ALIVE: u32 = 12;
+    /// helper 생성이 Job 한도 오류(ERROR_NOT_ENOUGH_QUOTA)가 아닌 다른 이유로 실패했다. 거부로 세지 않는다.
+    pub const OTHER_ERROR: u32 = 13;
+}
 
 /// spec §6 P0 상한 중 protocol이 직접 집행하는 값. 실행 중 바꿀 수 없다.
 pub mod limits {

@@ -33,6 +33,10 @@ use codemode_protocol::RunId;
 /// Host만 쓰는 내부 모드 인자. 공개 사용법에 싣지 않는다.
 pub const MODE: &str = "__codemode-launcher";
 
+/// file-canary 시험 정책에서만 run ID 뒤에 붙는 인자. 경로를 싣지 않으며, launcher가 자기 이미지 위치와 run ID로
+/// readonly 시험 경로를 정한다(spec §4).
+pub const READONLY_TEST: &str = "readonly-test";
+
 /// launcher가 PSEC·deny 경로 지원 부재나 정책상 거부로 Worker를 만들지 않았다.
 pub const EXIT_NOT_ENFORCEABLE: u8 = 3;
 /// 요청을 만드는 중 I/O·준비 오류가 났다. Host는 3 밖의 모든 코드를 SetupFailed로 본다.
@@ -78,10 +82,12 @@ pub(super) struct Launcher {
     pub stdin: File,
     pub stdout: File,
     pub stderr: File,
+    /// launcher가 상속받은 pipe 끝 3개의 핸들 값(상속은 값을 유지한다). ipc-handles 입력용이며 핸들은 이미 닫혔다.
+    pub handles: [u64; 3],
 }
 
 /// 같은 attribute list의 JOB_LIST·HANDLE_LIST로 launcher를 외부 Job 안에서 만들고 pipe 3개만 상속한다.
-pub(super) fn start(outer: &Job, run_id: &RunId) -> io::Result<Launcher> {
+pub(super) fn start(outer: &Job, run_id: &RunId, readonly_test: bool) -> io::Result<Launcher> {
     // SAFETY: 현재 프로세스 의사 핸들은 닫을 필요가 없다.
     let image = process::image_path(unsafe { GetCurrentProcess() })?;
     let dir = image
@@ -119,10 +125,15 @@ pub(super) fn start(outer: &Job, run_id: &RunId) -> io::Result<Launcher> {
     info.lpAttributeList = attrs.ptr();
 
     let app = wide(image.as_os_str());
+    let test = if readonly_test { READONLY_TEST } else { "" };
     let mut command: Vec<u16> = "\""
         .encode_utf16()
         .chain(image.as_os_str().encode_wide())
-        .chain(format!("\" {MODE} {}", run_id.as_str()).encode_utf16())
+        .chain(
+            format!("\" {MODE} {} {test}", run_id.as_str())
+                .trim_end()
+                .encode_utf16(),
+        )
         .chain(Some(0))
         .collect();
     // 명시 최소 환경. shortcut: SDK가 SystemRoot 밖에 필요로 하는 값은 B-04에서 확인한다.
@@ -163,11 +174,12 @@ pub(super) fn start(outer: &Job, run_id: &RunId) -> io::Result<Launcher> {
         stdin: stdin.into(),
         stdout: stdout.into(),
         stderr: stderr.into(),
+        handles: handles.map(|h| h as usize as u64),
     })
 }
 
-/// launcher 진입점. 인자는 Host가 발급한 run ID 하나뿐이며 고정 Worker와 고정 정책만 쓴다.
-pub fn run(run_id: &str) -> ExitCode {
+/// launcher 진입점. 인자는 Host가 발급한 run ID와 file-canary 시험 표시뿐이며 고정 Worker와 고정 정책만 쓴다.
+pub fn run(run_id: &str, readonly_test: bool) -> ExitCode {
     let Ok(run_id) = RunId::parse(run_id) else {
         return ExitCode::from(EXIT_SETUP_FAILED);
     };
@@ -176,7 +188,7 @@ pub fn run(run_id: &str) -> ExitCode {
         return ExitCode::from(EXIT_NOT_ENFORCEABLE);
     }
     // 거부 목록·이미지와 그 디렉터리의 DACL 확인을 포함한다.
-    let request = match policy::worker_request(&run_id) {
+    let request = match policy::worker_request(&run_id, readonly_test) {
         Ok(request) => request,
         Err(e) if e.kind() == io::ErrorKind::Unsupported => {
             return ExitCode::from(EXIT_NOT_ENFORCEABLE);

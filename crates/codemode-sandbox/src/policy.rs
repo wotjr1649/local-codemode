@@ -152,6 +152,17 @@ impl Policy {
         self.fixture
     }
 
+    /// child-deny-launcher-exit 시험 정책에서만, Host가 launcher를 먼저 끝낸 뒤 외부 Job 종료를 늦추는 시간(plan-5
+    /// B-03b 6). 제품 Host 동작이 아니며 `Sandbox::prepare_conformance`의 그 fixture로만 도달한다.
+    pub fn launcher_exit_delay(&self) -> Option<Duration> {
+        (self.fixture == Some("child-deny-launcher-exit")).then_some(Duration::from_secs(1))
+    }
+
+    /// spec §4: file-canary 시험 정책에서만 `.local\runs\RUN_ID\ro`를 readonly로 다시 연다. PSEC 요청의 유일한 차이다.
+    pub(crate) fn readonly_test(&self) -> bool {
+        self.fixture == Some("file-canary")
+    }
+
     /// P0는 9개 모두, 시험 정책은 실행별 관측 기능만 Ready 전에 확인한다. 조합 관문 기능은 시험 대상이다.
     pub fn required(&self) -> &'static [Capability] {
         match self.fixture {

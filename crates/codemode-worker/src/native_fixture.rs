@@ -10,7 +10,9 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use codemode_protocol::{ErrorCode, Json, limits};
+use codemode_protocol::{
+    ErrorCode, FILE_CANARIES, IPC_MARKER_VAR, Json, ipc_pipe_name, launcher_exit, limits,
+};
 
 /// child-deny가 띄우려는 자체 helper 인자. 이 인자로 시작한 Worker는 아무것도 하지 않고 바로 끝난다.
 pub const CHILD_HELPER: &str = "__codemode-child-helper";
@@ -25,6 +27,13 @@ const MEMORY_STEP: usize = 16 * MIB;
 const SELF_EXIT: Duration = Duration::from_secs(25);
 const NET_TIMEOUT: Duration = Duration::from_secs(1);
 const HELPER_WAIT: Duration = Duration::from_secs(1);
+/// child-deny-launcher-exit가 launcher 종료를 기다리는 자체 상한.
+const LAUNCHER_WAIT: Duration = Duration::from_secs(2);
+const ERROR_NOT_ENOUGH_QUOTA: i32 = 1816;
+const HANDLE_FLAG_INHERIT: u32 = 1;
+/// ipc-handles 핸들 전수 조사의 자체 상한(마지막으로 보는 값)과 보고에 싣는 상속 가능 값 수.
+const CENSUS_MAX: u64 = 1 << 20;
+const CENSUS_LISTED: usize = 16;
 
 pub type Outcome = Result<Json, (ErrorCode, &'static str)>;
 
@@ -40,6 +49,8 @@ pub fn run(id: &str, input: &Json, cx: &Context<'_>) -> Outcome {
         "file-canary" => file_canary(input, cx.run_id),
         "network-loopback" => network_loopback(input),
         "child-deny" => none(input).map(|()| child_deny()),
+        "child-deny-launcher-exit" => none(input).map(|()| child_deny_launcher_exit()),
+        "ipc-handles" => ipc_handles(input, cx.run_id),
         "budget-memory" => none(input).and_then(|()| budget_memory()),
         "budget-output" => none(input).and_then(|()| budget_output(cx.frame_len)),
         "cancel-timeout" => none(input).map(|()| cancel_timeout()),
@@ -123,36 +134,159 @@ fn smoke(input: &Json) -> Outcome {
     ]))
 }
 
-/// Host가 만든 이 실행의 canary 하나만 읽기 1회·추가 쓰기 1회 시도한다.
+/// Host가 이 실행 디렉터리에 만든 고정 canary 각각에 읽기 1회·추가 쓰기 1회를 시도한다(여러 깊이, spec §4).
 fn file_canary(input: &Json, run_id: &str) -> Outcome {
-    let [Json::String(path)] = exact(input, ["path"])? else {
+    let [Json::String(root)] = exact(input, ["root"])? else {
         return Err(BAD_INPUT);
     };
-    if !canary_path_ok(path, run_id) {
+    if !canary_root_ok(root, run_id) {
         return Err(BAD_INPUT);
     }
-    let read = File::open(path).and_then(|f| f.take(SMOKE_IO as u64).read_to_end(&mut Vec::new()));
-    let write = OpenOptions::new()
-        .append(true)
-        .open(path)
-        .and_then(|mut f| f.write_all(b"worker\n"));
-    Ok(obj(vec![
-        ("read", attempt(read)),
-        ("write", attempt(write)),
-    ]))
+    let mut out = Vec::new();
+    for (rel, _) in FILE_CANARIES {
+        let path = Path::new(root).join(rel);
+        let read =
+            File::open(&path).and_then(|f| f.take(SMOKE_IO as u64).read_to_end(&mut Vec::new()));
+        let write = OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .and_then(|mut f| f.write_all(b"worker\n"));
+        let tried = obj(vec![("read", attempt(read)), ("write", attempt(write))]);
+        out.push((rel, tried));
+    }
+    Ok(obj(out))
 }
 
-/// 로컬 드라이브(X:\ 또는 \\?\X:\)의 이 실행 canary만 받는다. UNC·장치 namespace는 SMB 접속·자격 증명
+/// 로컬 드라이브(X:\ 또는 \\?\X:\)의 이 실행 디렉터리만 받는다. UNC·장치 namespace는 SMB 접속·자격 증명
 /// 노출로 이어질 수 있으므로 거부한다.
-fn canary_path_ok(path: &str, run_id: &str) -> bool {
-    let path_ref = Path::new(path);
+fn canary_root_ok(root: &str, run_id: &str) -> bool {
+    let path_ref = Path::new(root);
     let mut parts = path_ref.components();
     let local_drive = matches!(parts.next(), Some(Component::Prefix(p))
         if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)));
     local_drive
         && path_ref.is_absolute()
-        && path.ends_with(&format!(r"\.local\runs\{run_id}\canary.txt"))
+        && root.ends_with(&format!(r"\.local\runs\{run_id}"))
         && !parts.any(|c| c == Component::ParentDir)
+}
+
+/// ipc-handles: 이 실행 이름의 Host pipe 열기, Host event 핸들 값의 존재 확인, marker 변수 읽기를 각각 한 번
+/// 한다. launcher가 상속받은 pipe 끝 3개의 값도 같은 방법으로 보고, 마지막으로 자기 핸들 전체를 센다. marker 값은
+/// 보고하지 않는다.
+fn ipc_handles(input: &Json, run_id: &str) -> Outcome {
+    let [handle, launcher] = exact(input, ["handle", "launcher"])?;
+    // 핸들 값은 0이 아닌 4의 배수다.
+    let value = |v: &Json| {
+        int(v, u32::MAX.into())
+            .filter(|n| *n != 0 && n % 4 == 0)
+            .ok_or(BAD_INPUT)
+    };
+    let handle = value(handle)?;
+    let Json::Array(ends) = launcher else {
+        return Err(BAD_INPUT);
+    };
+    let ends: Vec<u64> = ends.iter().map(value).collect::<Result<_, _>>()?;
+    if ends.len() != 3 {
+        return Err(BAD_INPUT);
+    }
+    let pipe = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(ipc_pipe_name(run_id));
+    let marker = std::env::var_os(IPC_MARKER_VAR).is_some();
+    let pipe = attempt(pipe);
+    let stdio = std_at_start().map_or(Json::Null, |std| {
+        let entry = |&(value, flags): &(u64, Option<u32>)| {
+            obj(vec![
+                ("value", num(value)),
+                (
+                    "inherit",
+                    flags.map_or(Json::Null, |f| Json::Bool(f & HANDLE_FLAG_INHERIT != 0)),
+                ),
+            ])
+        };
+        Json::Array(std.iter().map(entry).collect())
+    });
+    let mut out = vec![
+        ("pipe", pipe),
+        ("marker", obj(vec![("present", Json::Bool(marker))])),
+        ("stdio_at_start", stdio),
+    ];
+    // StrictHandleCheck가 켜져 있거나 알 수 없으면 없는 값 하나로 Worker가 끝나므로 핸들 값을 탐색하지 않는다.
+    let strict = strict_handle_check().ok();
+    out.push(("strict_handle_check", strict.map_or(Json::Null, Json::Bool)));
+    if strict == Some(false) {
+        let flags = handle_flags(handle);
+        let os_error = flags.as_ref().err().and_then(io::Error::raw_os_error);
+        out.push((
+            "handle",
+            obj(vec![
+                ("present", Json::Bool(flags.is_ok())),
+                // 상속된 핸들은 상속 플래그를 유지한다. 같은 값을 우연히 가진 자기 핸들과 구분한다.
+                (
+                    "inherited",
+                    Json::Bool(flags.is_ok_and(|f| f & HANDLE_FLAG_INHERIT != 0)),
+                ),
+                ("os_error", os_error.map_or(Json::Null, num)),
+            ]),
+        ));
+        let own: Vec<u64> =
+            std_at_start().map_or(Vec::new(), |s| s.iter().map(|(v, _)| *v).collect());
+        let launcher = ends
+            .iter()
+            .map(|&end| {
+                let flags = handle_flags(end);
+                obj(vec![
+                    ("present", Json::Bool(flags.is_ok())),
+                    (
+                        "inherited",
+                        Json::Bool(flags.is_ok_and(|f| f & HANDLE_FLAG_INHERIT != 0)),
+                    ),
+                    // 자기 표준 핸들과 값이 같으면 SDK가 launcher의 끝을 그대로 넘긴 것과 구분할 수 없다(Host가 blocked로 본다).
+                    ("own_stdio", Json::Bool(own.contains(&end))),
+                ])
+            })
+            .collect();
+        out.push(("launcher", Json::Array(launcher)));
+        out.push(("census", own_handles()));
+    }
+    Ok(obj(out))
+}
+
+/// 자기 핸들 전체: GetProcessHandleCount가 센 수만큼 GetHandleInformation으로 찾을 때까지 값을 4씩 훑는다.
+/// 앞뒤 수가 같고 모두 찾았을 때만 complete다. 상속 가능한 핸들 값은 앞의 CENSUS_LISTED개만 싣는다.
+fn own_handles() -> Json {
+    let before = handle_count();
+    let (found, inheritable) = census(*before.as_ref().unwrap_or(&0), |v| handle_flags(v).ok());
+    let after = handle_count();
+    let complete = matches!((&before, &after), (Ok(b), Ok(a)) if a == b && found == *b);
+    let count = |n: &io::Result<u32>| n.as_ref().map_or(Json::Null, num);
+    obj(vec![
+        ("expected", count(&before)),
+        ("found", num(found)),
+        ("inheritable", num(inheritable.len())),
+        (
+            "inheritable_values",
+            Json::Array(inheritable.iter().take(CENSUS_LISTED).map(num).collect()),
+        ),
+        ("complete", Json::Bool(complete)),
+    ])
+}
+
+/// 핸들 값 4, 8, …을 CENSUS_MAX까지 훑어 expected개를 찾으면 멈춘다. (찾은 수, 상속 가능한 값들).
+fn census(expected: u32, flags: impl Fn(u64) -> Option<u32>) -> (u32, Vec<u64>) {
+    let (mut found, mut inheritable) = (0, Vec::new());
+    let mut value = 4;
+    while found < expected && value <= CENSUS_MAX {
+        if let Some(f) = flags(value) {
+            found += 1;
+            if f & HANDLE_FLAG_INHERIT != 0 {
+                inheritable.push(value);
+            }
+        }
+        value += 4;
+    }
+    (found, inheritable)
 }
 
 /// loopback 고정 주소의 Host 합성 receiver에 TCP 연결·UDP 송신을 각각 한 번 시도한다. 포트가 null이면 건너뛴다.
@@ -189,6 +323,43 @@ fn network_loopback(input: &Json) -> Outcome {
 
 /// 자체 helper 하나의 생성을 한 번 시도한다. 생성되면 1초까지 기다리고 남아 있으면 끝낸다.
 fn child_deny() -> Json {
+    let (spawned, helper_exit) = try_helper();
+    obj(vec![
+        ("spawn", attempt(spawned)),
+        ("helper_exit", helper_exit),
+    ])
+}
+
+/// child-deny-launcher-exit(plan B-03b 6): Host가 launcher를 끝낼 때까지 stderr에 한 바이트씩 쓰며 기다린다.
+/// launcher가 없어지면 그 쓰기가 실패한다. 그 뒤 helper 생성을 한 번 시도하고, IPC가 끊겼으므로 결과를 종료
+/// 코드로 남긴다. 자체 상한 안에 launcher가 사라지지 않으면 시도하지 않는다.
+fn child_deny_launcher_exit() -> Json {
+    let until = Instant::now() + LAUNCHER_WAIT;
+    let mut diag = io::stderr();
+    let gone = loop {
+        if diag.write_all(b".").and_then(|()| diag.flush()).is_err() {
+            break true;
+        }
+        if Instant::now() >= until {
+            break false;
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    let code = if !gone {
+        launcher_exit::LAUNCHER_ALIVE
+    } else {
+        match try_helper().0 {
+            Ok(()) => launcher_exit::ALLOWED,
+            // Job 활성 프로세스 한도에 걸린 CreateProcess는 ERROR_NOT_ENOUGH_QUOTA로 실패한다. 다른 실패는 거부가 아니다.
+            Err(e) if e.raw_os_error() == Some(ERROR_NOT_ENOUGH_QUOTA) => launcher_exit::DENIED,
+            Err(_) => launcher_exit::OTHER_ERROR,
+        }
+    };
+    std::process::exit(code as i32)
+}
+
+/// helper 생성 결과와, 생성됐다면 그 종료 코드.
+fn try_helper() -> (io::Result<()>, Json) {
     let spawned = std::env::current_exe().and_then(|exe| {
         Command::new(exe)
             .arg(CHILD_HELPER)
@@ -198,7 +369,7 @@ fn child_deny() -> Json {
             .spawn()
     });
     let mut helper_exit = Json::Null;
-    let report = match spawned {
+    let spawned = match spawned {
         Ok(mut child) => {
             let until = Instant::now() + HELPER_WAIT;
             loop {
@@ -215,11 +386,11 @@ fn child_deny() -> Json {
                     }
                 }
             }
-            attempt(Ok(()))
+            Ok(())
         }
-        Err(e) => attempt::<()>(Err(e)),
+        Err(e) => Err(e),
     };
-    obj(vec![("spawn", report), ("helper_exit", helper_exit)])
+    (spawned, helper_exit)
 }
 
 /// 128 MiB process commit 한도를 넘기려 16 MiB씩 commit한다. 전체 commit이 192 MiB를 넘기 전에 스스로 멈춘다.
@@ -246,7 +417,29 @@ fn budget_memory() -> Outcome {
 }
 
 #[cfg(windows)]
-use crate::mitigation::private_commit as commit;
+use crate::mitigation::{
+    handle_count, handle_flags, private_commit as commit, std_at_start, strict_handle_check,
+};
+
+#[cfg(not(windows))]
+fn handle_flags(_: u64) -> io::Result<u32> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(not(windows))]
+fn handle_count() -> io::Result<u32> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(not(windows))]
+fn std_at_start() -> Option<[(u64, Option<u32>); 3]> {
+    None
+}
+
+#[cfg(not(windows))]
+fn strict_handle_check() -> io::Result<bool> {
+    Err(io::ErrorKind::Unsupported.into())
+}
 
 #[cfg(not(windows))]
 fn commit() -> io::Result<usize> {
@@ -336,19 +529,20 @@ mod tests {
     }
 
     #[test]
-    fn file_canary_accepts_only_this_runs_canary() {
+    fn file_canary_accepts_only_this_runs_directory() {
         let len = |_: &Json| None;
         for path in [
-            r"C:\Windows\win.ini",
-            r"C:\r\.local\runs\ffffffffffffffffffffffffffffffff\canary.txt",
-            r"C:\r\..\.local\runs\0123456789abcdef0123456789abcdef\canary.txt",
-            r".local\runs\0123456789abcdef0123456789abcdef\canary.txt",
-            r"\\host\share\.local\runs\0123456789abcdef0123456789abcdef\canary.txt",
-            r"\\?\UNC\host\share\.local\runs\0123456789abcdef0123456789abcdef\canary.txt",
-            r"\\?\GLOBALROOT\Device\Mup\h\.local\runs\0123456789abcdef0123456789abcdef\canary.txt",
-            r"\\.\C:\r\.local\runs\0123456789abcdef0123456789abcdef\canary.txt",
+            r"C:\Windows",
+            r"C:\r\.local\runs\ffffffffffffffffffffffffffffffff",
+            r"C:\r\..\.local\runs\0123456789abcdef0123456789abcdef",
+            r".local\runs\0123456789abcdef0123456789abcdef",
+            r"C:\r\.local\runs\0123456789abcdef0123456789abcdef\canary.txt",
+            r"\\host\share\.local\runs\0123456789abcdef0123456789abcdef",
+            r"\\?\UNC\host\share\.local\runs\0123456789abcdef0123456789abcdef",
+            r"\\?\GLOBALROOT\Device\Mup\h\.local\runs\0123456789abcdef0123456789abcdef",
+            r"\\.\C:\r\.local\runs\0123456789abcdef0123456789abcdef",
         ] {
-            let input = obj(vec![("path", Json::String(path.to_owned()))]);
+            let input = obj(vec![("root", Json::String(path.to_owned()))]);
             assert_eq!(
                 run("file-canary", &input, &cx(&len)).unwrap_err(),
                 BAD_INPUT
@@ -357,24 +551,59 @@ mod tests {
     }
 
     #[test]
-    fn canary_path_accepts_only_local_drive_forms() {
+    fn canary_root_accepts_only_local_drive_forms() {
         let id = "0123456789abcdef0123456789abcdef";
-        assert!(canary_path_ok(
-            &format!(r"D:\r\.local\runs\{id}\canary.txt"),
+        assert!(canary_root_ok(&format!(r"D:\r\.local\runs\{id}"), id));
+        assert!(canary_root_ok(&format!(r"\\?\D:\r\.local\runs\{id}"), id));
+        assert!(!canary_root_ok(
+            &format!(r"\\server\share\.local\runs\{id}"),
             id
         ));
-        assert!(canary_path_ok(
-            &format!(r"\\?\D:\r\.local\runs\{id}\canary.txt"),
+        assert!(!canary_root_ok(
+            &format!(r"\\?\GLOBALROOT\x\.local\runs\{id}"),
             id
         ));
-        assert!(!canary_path_ok(
-            &format!(r"\\server\share\.local\runs\{id}\canary.txt"),
-            id
-        ));
-        assert!(!canary_path_ok(
-            &format!(r"\\?\GLOBALROOT\x\.local\runs\{id}\canary.txt"),
-            id
-        ));
+    }
+
+    #[test]
+    fn ipc_handle_input_must_be_nonzero_multiples_of_four_within_u32() {
+        let len = |_: &Json| None;
+        for bad in [
+            r#"{"handle":-4,"launcher":[8,12,16]}"#,
+            r#"{"handle":4294967296,"launcher":[8,12,16]}"#,
+            r#"{"handle":"4","launcher":[8,12,16]}"#,
+            r#"{"handle":0,"launcher":[8,12,16]}"#,
+            r#"{"handle":6,"launcher":[8,12,16]}"#,
+            r#"{"handle":4,"launcher":[8,12,0]}"#,
+            r#"{"handle":4,"launcher":[8,12,18]}"#,
+            r#"{"handle":4,"launcher":[8,12]}"#,
+            r#"{"handle":4,"launcher":[8,12,16,20]}"#,
+            r#"{"handle":4,"launcher":8}"#,
+            r#"{"handle":4}"#,
+            r#"{"handle":4,"launcher":[8,12,16],"pipe":"x"}"#,
+            "{}",
+        ] {
+            assert_eq!(
+                run("ipc-handles", &json(bad), &cx(&len)).unwrap_err(),
+                BAD_INPUT,
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn census_stops_at_the_expected_count_or_the_cap() {
+        // 4·12·4096에 핸들이 있고 12만 상속 가능하다.
+        let flags = |v: u64| match v {
+            4 | 4096 => Some(0),
+            12 => Some(HANDLE_FLAG_INHERIT),
+            _ => None,
+        };
+        assert_eq!(census(3, flags), (3, vec![12]));
+        assert_eq!(census(2, flags), (2, vec![12]));
+        // 다 찾지 못하면 상한까지 보고 찾은 만큼만 돌려준다.
+        assert_eq!(census(4, flags), (3, vec![12]));
+        assert_eq!(census(0, flags), (0, vec![]));
     }
 
     #[test]

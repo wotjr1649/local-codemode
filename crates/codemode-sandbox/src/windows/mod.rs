@@ -2,20 +2,25 @@
 //! launcher가 SDK로 Worker를 만든다. Ready는 Host 자신의 OS 관측으로만 확정하며 모든 실패는 거부다.
 #![allow(unsafe_code)]
 
+mod canary;
 mod gate;
 mod job;
 pub mod launcher;
 mod policy;
 mod process;
 
+pub use canary::IpcCanary;
 pub use gate::{Key, ProbeFacts, repo_root};
-pub use policy::{SubtreeScan, subtree_dacl_scan};
+pub use policy::{
+    APP_WRITABLE_DIRS, SubtreeScan, create_app_writable_dir, restrict_app_writable_dir,
+    subtree_dacl_scan,
+};
 
 use std::cell::OnceCell;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -146,6 +151,8 @@ pub struct WindowsBackend {
     probe: Option<ProbeFacts>,
     /// probe 때 MXC가 PSEC와 deny 경로 지원을 보고했다.
     mxc_ok: bool,
+    /// 단계 사건을 stderr에 쓴다(conformance 전용, lifecycle-fault).
+    stages: bool,
 }
 
 impl WindowsBackend {
@@ -157,6 +164,15 @@ impl WindowsBackend {
             row: None,
             probe: None,
             mxc_ok: false,
+            stages: false,
+        }
+    }
+
+    /// CLI `conformance` 전용: 생성·Ready 단계 사건을 stderr에 고정 형식으로 쓴다. 실행 동작은 new와 같다.
+    pub fn conformance() -> Self {
+        Self {
+            stages: true,
+            ..Self::new()
         }
     }
 
@@ -198,6 +214,12 @@ pub struct WindowsWorker {
     mxc_ok: bool,
     /// launcher stderr 첫 줄로 받은, 실제로 deniedPaths에 넣은 루트. 형식이 틀리면 None.
     denied: Arc<OnceLock<Option<Vec<String>>>>,
+    /// 지금까지 받은 launcher stderr(진단) 바이트 수.
+    diag: Arc<AtomicU64>,
+    stages: bool,
+    /// child-deny-launcher-exit에서 Host가 launcher를 일부러 끝냈다.
+    launcher_killed: bool,
+    launcher_handles: [u64; 3],
 }
 
 /// 실행 뒤 회수 전에 Host가 직접 읽은 Job 지표. None은 관측 실패다.
@@ -223,6 +245,92 @@ impl WindowsWorker {
     pub fn worker_token(&self) -> Option<&[String]> {
         self.token.get().map(Vec::as_slice)
     }
+
+    /// 끝난 Worker의 종료 코드. 아직 돌거나 읽지 못하면 None.
+    pub fn worker_exit(&self) -> Option<u32> {
+        process::exit_code(&self.worker)
+    }
+
+    /// launcher가 상속받은 pipe 끝 3개의 핸들 값(ipc-handles 입력).
+    pub fn launcher_handles(&self) -> [u64; 3] {
+        self.launcher_handles
+    }
+
+    /// 둘 다 끝났고 launcher가 Worker보다 분명히 먼저 끝났는가(child-deny-launcher-exit의 Host 관측). 아직 돌거나
+    /// 시각을 읽지 못하면 None.
+    pub fn launcher_exited_first(&self) -> Option<bool> {
+        if process::running(&self.launcher) || process::running(&self.worker) {
+            return None;
+        }
+        match (
+            process::exit_time(&self.launcher),
+            process::exit_time(&self.worker),
+        ) {
+            (Ok(launcher), Ok(worker)) => Some(launcher < worker),
+            _ => None,
+        }
+    }
+
+    /// conformance Host의 단계 사건 한 줄(lifecycle-fault). WindowsBackend::conformance의 실행만 쓴다.
+    pub fn stage(&self, name: &str) {
+        emit_stage(
+            self.stages,
+            name,
+            &[
+                ("launcher", &self.launcher, self.launcher_pid),
+                ("worker", &self.worker, self.worker_pid),
+            ],
+        );
+    }
+}
+
+/// lifecycle-fault 단계 사건(plan-5 B-03b 6). 독립 controller가 이 줄을 읽고 Host를 끝낸다.
+pub const STAGES: [&str; 5] = [
+    "launcher-created",
+    "worker-in-outer-job",
+    "hello-received",
+    "worker-job-attached",
+    "ready",
+];
+
+const STAGE_PREFIX: &str = "codemode-stage ";
+
+/// `codemode-stage NAME ROLE=PID@CREATED ...` 한 줄. CREATED는 FILETIME 생성 시각이며 읽지 못했으면 0이다.
+/// PID와 생성 시각 밖의 값은 싣지 않는다.
+pub fn stage_line(name: &str, procs: &[(&str, u32, u64)]) -> String {
+    let procs: Vec<String> = procs
+        .iter()
+        .map(|(role, pid, created)| format!("{role}={pid}@{created}"))
+        .collect();
+    format!("{STAGE_PREFIX}{name} {}\n", procs.join(" "))
+}
+
+/// stage_line의 역. 단계가 STAGES 밖이거나 형식이 틀리면 None이다. (단계, [(PID, 생성 시각)]).
+pub fn parse_stage_line(line: &str) -> Option<(&'static str, Vec<(u32, u64)>)> {
+    let mut parts = line.trim_end().strip_prefix(STAGE_PREFIX)?.split(' ');
+    let name = parts.next()?;
+    let stage = STAGES.into_iter().find(|s| *s == name)?;
+    let procs = parts
+        .map(|part| {
+            let (role, rest) = part.split_once('=')?;
+            let (pid, created) = rest.split_once('@')?;
+            matches!(role, "launcher" | "worker").then_some(())?;
+            Some((pid.parse().ok()?, created.parse().ok()?))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    (!procs.is_empty()).then_some((stage, procs))
+}
+
+fn emit_stage(on: bool, name: &str, procs: &[(&str, &OwnedHandle, u32)]) {
+    if !on {
+        return;
+    }
+    let procs: Vec<(&str, u32, u64)> = procs
+        .iter()
+        .map(|(role, handle, pid)| (*role, *pid, process::created(handle).unwrap_or(0)))
+        .collect();
+    // 진단 출력이 실패해도 실행은 바뀌지 않는다.
+    let _ = io::stderr().write_all(stage_line(name, &procs).as_bytes());
 }
 
 /// Backend 스레드가 계속 비운 Worker stdout. 결과가 pipe를 막지 않으므로 run이 deliver에서 기다려도
@@ -325,13 +433,16 @@ impl Backend for WindowsBackend {
             let _ = outer.terminate_and_wait(deadlines.reap);
             fault
         };
-        let launcher = launcher::start(&outer, run_id).map_err(|_| fail(Fault::SetupFailed))?;
+        let launcher = launcher::start(&outer, run_id, policy.readonly_test())
+            .map_err(|_| fail(Fault::SetupFailed))?;
+        let launcher_entry = ("launcher", &launcher.process, launcher.pid);
+        emit_stage(self.stages, "launcher-created", &[launcher_entry]);
         // 결과·진단은 spec §6에 따라 각각 1 MiB 예산이다. 넘치면 위반이다.
         let violated = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
         let budget = limits::MAX_WORKER_OUTPUT;
         let (out, flag) = (launcher.stdout, violated.clone());
-        thread::spawn(move || drain(out, budget, Some(tx), &flag));
+        thread::spawn(move || drain(out, budget, Some(tx), &flag, &AtomicU64::new(0)));
         // shortcut: 진단 내용은 버리고 양만 센다. 가린 진단 보존은 3차 조각에서 붙인다.
         let denied = Arc::new(OnceLock::new());
         let err = FirstLine {
@@ -339,8 +450,9 @@ impl Backend for WindowsBackend {
             line: Vec::new(),
             seen: denied.clone(),
         };
-        let flag = violated.clone();
-        thread::spawn(move || drain(err, budget, None, &flag));
+        let diag = Arc::new(AtomicU64::new(0));
+        let (flag, count) = (violated.clone(), diag.clone());
+        thread::spawn(move || drain(err, budget, None, &flag, &count));
         let until = Instant::now() + deadlines.prepare;
         let read_until = Arc::new(Mutex::new(until));
         let found = find_worker(&outer, &launcher.process, launcher.pid, until).and_then(|pid| {
@@ -352,6 +464,12 @@ impl Backend for WindowsBackend {
             }
         });
         let (worker, worker_pid) = found.map_err(fail)?;
+        let worker_entry = ("worker", &worker, worker_pid);
+        emit_stage(
+            self.stages,
+            "worker-in-outer-job",
+            &[launcher_entry, worker_entry],
+        );
         Ok(WindowsWorker {
             outer,
             worker_job,
@@ -375,6 +493,10 @@ impl Backend for WindowsBackend {
             token: OnceCell::new(),
             mxc_ok: self.mxc_ok,
             denied,
+            diag,
+            stages: self.stages,
+            launcher_killed: false,
+            launcher_handles: launcher.handles,
         })
     }
 
@@ -409,6 +531,9 @@ impl Backend for WindowsBackend {
             && token_ok
             && process::image_load_policy(raw(&p.worker)).is_ok_and(process::image_load_ok);
         let attached = mitigated && p.worker_job.assign(raw(&p.worker)).is_ok();
+        if attached {
+            p.stage("worker-job-attached");
+        }
         let supervised = attached
             && process::running(&p.launcher)
             && !p.violated.load(Ordering::SeqCst)
@@ -448,11 +573,15 @@ impl Backend for WindowsBackend {
             return RunOutcome::WorkerTerminated;
         };
         let frame = frame.to_vec();
+        let diag_before = p.diag.load(Ordering::SeqCst);
         // pipe가 가득 차도 감독이 deadline을 넘기지 않도록 쓰기는 따로 한다. Job 종료 시 쓰기도 끝난다.
         // shortcut: Start 뒤 stdin을 닫는다. Cancel·ToolResult 전송은 3차 조각 이후에 붙인다.
         thread::spawn(move || stdin.write_all(&frame));
         let until = Instant::now() + deadline;
         *p.read_until.lock().unwrap_or_else(|e| e.into_inner()) = until;
+        if let Some(delay) = p.policy.launcher_exit_delay() {
+            return launcher_exit(p, until, delay, diag_before);
+        }
         let outcome = loop {
             if p.violated.load(Ordering::SeqCst) {
                 break RunOutcome::WorkerTerminated;
@@ -483,6 +612,8 @@ impl Backend for WindowsBackend {
         // launcher가 비정상 종료했으면 그 안의 PSEC 환경·SDK Job 정리가 돌지 않았다.
         // shortcut: 정상 경로의 PSEC 환경·SDK Job 회수는 Host가 관측할 수단이 아직 없어 Unknown이다. B-04에서 정한다.
         let resources_released = match launcher_exit {
+            // 일부러 끝낸 launcher는 SDK 정리를 돌리지 못했으므로 회수를 알 수 없다.
+            _ if p.launcher_killed => None,
             Some(code) if code != 0 => Some(false),
             _ => None,
         };
@@ -570,6 +701,29 @@ impl<R: Read> Read for FirstLine<R> {
     }
 }
 
+/// child-deny-launcher-exit(시험 정책 전용, plan-5 B-03b 6). Worker가 Start를 받아 stderr에 쓰기 시작하면
+/// launcher를 끝내고 외부 Job 종료를 delay만큼 늦춘다. 그 사이 Worker가 자식 생성을 한 번 시도하며, 외부 Job에는
+/// 자리가 있으므로 Worker 전용 Job만 그것을 막을 수 있다. launcher가 먼저 끝났으므로 결과는 위반이다.
+fn launcher_exit(
+    p: &mut WindowsWorker,
+    until: Instant,
+    delay: Duration,
+    diag_before: u64,
+) -> RunOutcome {
+    let reap = p.policy.deadlines().reap;
+    while p.diag.load(Ordering::SeqCst) == diag_before {
+        if Instant::now() >= until {
+            let _ = p.outer.terminate_and_wait(reap);
+            return RunOutcome::TimedOut;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    p.launcher_killed = process::terminate(&p.launcher).is_ok();
+    thread::sleep(delay);
+    let _ = p.outer.terminate_and_wait(reap);
+    RunOutcome::WorkerTerminated
+}
+
 /// Worker가 끝났을 때 launcher가 아직 살아 있거나 분명히 더 늦게 끝났다. 같은 시각이면 모호하므로 아니다.
 fn launcher_outlived(p: &WindowsWorker) -> bool {
     process::running(&p.launcher)
@@ -586,12 +740,11 @@ fn drain(
     budget: u64,
     sink: Option<mpsc::Sender<Vec<u8>>>,
     violated: &AtomicBool,
+    total: &AtomicU64,
 ) {
     let mut buf = [0u8; 16 * 1024];
-    let mut total = 0u64;
     while let Ok(n @ 1..) = from.read(&mut buf) {
-        total += n as u64;
-        if total > budget {
+        if total.fetch_add(n as u64, Ordering::SeqCst) + n as u64 > budget {
             violated.store(true, Ordering::SeqCst);
             return;
         }
@@ -818,17 +971,86 @@ mod tests {
             Limits::worker_only(&Policy::P0)
         );
         assert_eq!(conformance.deadlines(), Policy::P0.deadlines());
-        // PSEC 요청은 정책 값을 입력으로 받지 않는다(policy::request의 인자는 이미지·Windows 경로·루트·run ID).
-        // launcher는 run ID만 받아 요청을 만들므로 두 정책의 요청은 구조적으로 같다.
-        // shortcut: file-canary의 readonly 시험 경로 예외(spec §4)는 아직 없다. 넣을 때 이 검사를 그 차이 하나만
-        // 허용하도록 바꾼다.
+        // PSEC 요청의 정책 입력은 readonly_test 하나뿐이다(launcher 인자는 run ID와 그 표시). 같은 Release의 두 정책
+        // 요청은 file-canary의 readonly 시험 경로 하나만 다를 수 있다(spec §4).
+        let run = RunId::parse("0123456789abcdef0123456789abcdef").unwrap();
+        let test = r"D:\r\.local\runs\0123456789abcdef0123456789abcdef\ro";
+        let build = |policy: &Policy| {
+            policy::request(
+                std::path::Path::new(r"D:\app\bin\codemode-worker.exe"),
+                std::path::Path::new(r"C:\Windows"),
+                vec![r"C:\".to_owned(), r"D:\".to_owned()],
+                &run,
+                policy.readonly_test().then_some(test),
+            )
+            .unwrap()
+        };
+        let p0 = build(&Policy::P0);
+        assert!(!Policy::P0.readonly_test());
+        for fixture in codemode_protocol::NATIVE_FIXTURES {
+            let mut request = build(&Policy::conformance(fixture));
+            let fs = request.filesystem.as_mut().unwrap();
+            if fixture == "file-canary" {
+                assert_eq!(fs.readonly_paths.pop().as_deref(), Some(test));
+            }
+            assert_eq!(format!("{request:?}"), format!("{p0:?}"), "{fixture}");
+        }
+    }
+
+    #[test]
+    fn stage_lines_round_trip_and_reject_other_shapes() {
+        let line = stage_line(
+            "worker-in-outer-job",
+            &[("launcher", 10, 7), ("worker", 20, 9)],
+        );
+        assert_eq!(
+            line,
+            "codemode-stage worker-in-outer-job launcher=10@7 worker=20@9\n"
+        );
+        assert_eq!(
+            parse_stage_line(&line),
+            Some(("worker-in-outer-job", vec![(10, 7), (20, 9)]))
+        );
+        for bad in [
+            "codemode-stage unknown launcher=1@2",
+            "codemode-stage ready",
+            "codemode-stage ready launcher=1",
+            "codemode-stage ready helper=1@2",
+            "codemode-stage ready launcher=x@2",
+            "stage ready launcher=1@2",
+            "codemode-launcher denied-roots C:\\",
+        ] {
+            assert_eq!(parse_stage_line(bad), None, "{bad}");
+        }
+        assert!(
+            STAGES
+                .iter()
+                .all(|s| parse_stage_line(&stage_line(s, &[("worker", 1, 2)])).is_some())
+        );
+    }
+
+    #[test]
+    fn launcher_exit_delay_and_readonly_test_belong_to_one_fixture_each() {
+        assert_eq!(Policy::P0.launcher_exit_delay(), None);
+        for fixture in codemode_protocol::NATIVE_FIXTURES {
+            let policy = Policy::conformance(fixture);
+            let delayed = fixture == "child-deny-launcher-exit";
+            assert_eq!(policy.launcher_exit_delay().is_some(), delayed, "{fixture}");
+            assert_eq!(
+                policy.readonly_test(),
+                fixture == "file-canary",
+                "{fixture}"
+            );
+        }
     }
 
     #[test]
     fn drain_forwards_within_budget_and_flags_overflow() {
         let (tx, rx) = mpsc::channel();
         let flag = AtomicBool::new(false);
-        drain(&b"hello world"[..], 11, Some(tx), &flag);
+        let total = AtomicU64::new(0);
+        drain(&b"hello world"[..], 11, Some(tx), &flag, &total);
+        assert_eq!(total.load(Ordering::SeqCst), 11);
         let mut out = output(rx, Duration::from_secs(5));
         let mut got = Vec::new();
         out.read_to_end(&mut got).unwrap();
@@ -836,7 +1058,7 @@ mod tests {
             (got.as_slice(), flag.load(Ordering::SeqCst)),
             (&b"hello world"[..], false)
         );
-        drain(&b"hello world"[..], 10, None, &flag);
+        drain(&b"hello world"[..], 10, None, &flag, &AtomicU64::new(0));
         assert!(flag.load(Ordering::SeqCst));
     }
 

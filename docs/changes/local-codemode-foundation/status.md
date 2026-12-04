@@ -18,6 +18,7 @@
 - 사용자 결정(2026-12-04, 10차): 관문 인정표 행의 키에 Host 실행 맥락(관리자 토큰 여부, 상위 Job)을 넣지 않는다([D-1] 유지, 기록만 한다).
 - 사용자 선택(2026-12-04, 11차): spec-9·plan-5 승인(독립 감사 3회 반영), 로컬 커밋, B-03b 진행. 업데이트 전이므로 컴파일과 순수 검사까지만 한다.
 - 사용자 선택(2026-12-04, 12차): B-03b 1부 로컬 커밋, 2부(ipc-handles·lifecycle-fault·child-deny-launcher-exit·file-canary readonly 시험 경로) 진행.
+- 사용자 선택(2026-12-04, 13차): B-03b 2부 로컬 커밋. 업데이트 전 구현 범위 완료.
 - B-01 역조건 실패에 대해 사용자가 AGENTS.md 보강을 선택했다(아래 B-01 절).
 - B-03 이후 구현·실행은 별도 허용 범위를 확인한다. 실행 증거 receipt는 unknown이며 Native 검증 성공을 뜻하지 않는다.
 
@@ -33,7 +34,7 @@
 | B-01 Host 수용 | 부분 PASS | Codex CLI exec, Codex 대화형(루트/member, 질문별 새 세션), Codex desktop 앱(루트, 질문별 새 대화), Claude Code 조합은 자동 로딩과 대표/역조건/대조군 PASS. 표준 사용자 토큰 조건은 NOT_RUN |
 | B-02 | PASS | C-03 44개·C-04 14개·C-07 통과. fake backend 결과는 OS/PSEC 증거가 아님 |
 | B-03 설계 개정 | 승인(2026-12-04) | spec-8·plan-4·workspace-7. 외부 Job+launcher, stdio IPC, 텔레메트리 빈 값 강제, [D-1] Host 토큰(구분 없이 허용, Worker 토큰 검사), [D-2] 파일 암묵 읽기 기준, [D-3] 이미지 로딩 완화. 독립 감사 1차(opus, 읽기 전용)의 blocker 2·should-fix 9·nit 3을 반영했다. 같은 감사자의 2차 재확인에서 남은 should-fix 2·nit 3도 반영했으며, 3차 재확인은 하지 않았다. |
-| B-03 | 업데이트 전 범위 완료 | probe·doctor, 텔레메트리 빈 값 입력, 외부 Job·launcher·Worker 전용 Job·Worker 완화, Worker 프로토콜 루프·fixture·conformance(컴파일과 순수 검사만). 검사 exit 0, C-08은 UnsupportedHost로 거부(기대), C-09 NOT_RUN. 실행마다 관측할 수 없는 성질은 spec-9 [D-4] 관문 인정표로만 인정한다(B-03b 1부 구현, 행 없음). 그래서 Ready 불가, spec과 다른 점 4건, 미구현 case 2개(아래 B-03 절) |
+| B-03 | 업데이트 전 범위 완료 | probe·doctor, 텔레메트리 빈 값 입력, 외부 Job·launcher·Worker 전용 Job·Worker 완화, Worker 프로토콜 루프·fixture·conformance(컴파일과 순수 검사만). 검사 exit 0, C-08은 UnsupportedHost로 거부(기대), C-09 NOT_RUN. 실행마다 관측할 수 없는 성질은 spec-9 [D-4] 관문 인정표로만 인정한다(B-03b 구현, 행 없음). 그래서 Ready 불가, B-03b 1·2부 완료, spec과 다른 점 4건, 미구현 case 2개(아래 B-03 절) |
 | B-04 이후 | NOT_RUN/BLOCKED | SDK 통합·Native adapter·doctor/conformance·Native/무전송·Host 중첩·지원표 미검증 |
 
 CLI는 MissingCapability, Worker는 VerificationFailed로 실패한다. Native/JS/MCP 구현이나 격리 완료를 뜻하지 않는다. 마지막 OS 관측은 Professional 25H2 26200.8873 x64이며 재측정하지 않았다. 업데이트 후 정확한 OS/edition/build/CPU/Host를 재확인하기 전 정상 Native 기동은 BLOCKED다.
@@ -402,7 +403,75 @@ B-03 전 설계 개정 후보(사용자 결정·spec/plan 개정과 재승인 �
   - Worker 토큰 속성이 실행마다 안정적인가.
   - SDK나 panic 출력이 launcher의 첫 줄보다 먼저 stderr에 나오는가(그러면 Ready가 거부된다).
 - 사용자 결정이 필요해질 수 있는 항목: 표준 사용자가 System32 아래 일부를 읽지 못하면 하위 트리 검사가 끝내 complete가 되지 못하고, D-4 행을 영영 쓸 수 없다. 방향은 fail-closed다. B-04 smoke 보고서로 읽지 못한 항목 수를 확인한 뒤, 허용 범위를 사용자 결정으로 정한다.
-- 남은 B-03b(2부): `ipc-handles`, `lifecycle-fault`(단계 사건 stderr와 독립 controller), `child-deny-launcher-exit`, file-canary readonly 시험 경로.
+- B-03b 2부는 아래 절에 기록했다.
+
+## B-03b 2부: ipc-handles·lifecycle-fault·launcher 먼저 종료·readonly 시험 경로
+
+2026-12-04 19:52–20:39. 사용자 선택(12차)으로 진행했다. 구현은 하위 에이전트, 검토는 별도 독립 리뷰 에이전트(2회)가 맡았다. 실행한 바이너리는 C-08 doctor뿐이며, 시험 harness와 대조군은 컴파일만 했다.
+
+- `ipc-handles`(N-03, N-05):
+  - Host 쪽 준비:
+    - run ID 이름의 pipe. SDDL은 OW 전체, AC·ARAP 읽기·쓰기라서, ACL이 허용하는데도 막혔는지 볼 수 있다.
+    - 상속 가능한 event 하나와 비밀 아닌 marker 변수 하나. marker가 이미 있으면 거부한다.
+    - Worker 입력은 event 값과 launcher가 상속받은 pipe 끝 값 3개뿐이다.
+  - Worker가 보고하는 것:
+    - pipe 열기 결과, 각 값의 존재·상속 여부, marker 존재 여부.
+    - 시작 때 표준 핸들 값과 상속 플래그.
+    - 자기 핸들 전수 조사: 4 단위로 `GetHandleInformation`을 부르며, 찾은 수가 `GetProcessHandleCount`와 같아지면 멈춘다. 상한은 2^20이다.
+  - 판정:
+    - 상속 가능한 핸들이 하나라도 있으면 mismatch다.
+    - 다음 경우는 blocked 세부 항목이다:
+      - 전수 조사가 불완전함
+      - launcher 끝 값이 Worker 표준 핸들과 같아 직접 전달과 구분할 수 없음
+      - StrictHandleCheck가 켜져 있거나 알 수 없음(이때는 값 탐색을 하지 않는다)
+  - 대조군: 시험 harness가 std `Command`(`bInheritHandles=TRUE`, HANDLE_LIST 없음)로 Worker를 직접 만든다. 제품 API는 쓰지 않는다.
+  - 한계: 다른 AppContainer 앱이 pipe에 연결하면 거짓 mismatch가 날 수 있다.
+- `lifecycle-fault`(N-05, N-07):
+  - conformance Host만 단계 사건을 stderr에 출력한다: `codemode-stage <stage> launcher=PID@CREATED worker=PID@CREATED`. 단계는 다섯 개다.
+  - gated controller의 동작:
+    - 단계마다 Host를 끝내고, launcher 생성 뒤 무작위 지연 표본을 3번 더 뜬다.
+    - 기록한 PID와 생성 시각이 모두 맞는 잔존 프로세스만 끝낸다.
+    - Toolhelp로 찾은 launcher 자식은 보고만 한다. launcher 생존 구간에 생성된 것만 센다.
+  - launcher 내부 창은 정확히 주입할 수 없으므로 blocked 세부 항목이다. 이 시험은 그 항목이 남는 동안 항상 실패한다(E-06). Release에 fault hook은 없다.
+- `child-deny-launcher-exit`(N-04):
+  - 1초 지연은 시험 정책의 이 fixture에서만 `Policy::launcher_exit_delay()`가 돌려준다(C-04 계약).
+  - Worker는 종료 코드로 보고한다. 10은 1816(Job 한도)일 때만 쓰며, 다른 실패는 13이다.
+  - Host는 launcher가 Worker보다 먼저 끝났음을 OS 시각으로 확인한다. 다만 이것은 Worker 종료와의 순서이며, 자식 생성 시도와의 순서가 아니다.
+  - 의도적으로 launcher를 끝내면 회수가 Unknown이 되므로, B-04에서 회수 관측을 정하기 전에는 matched가 될 수 없다.
+- file-canary readonly 시험 경로:
+  - `.local/runs/RUN_ID/{deny,ro}`를 `create_app_writable_dir(run_id, name)`으로 만든다. 이름은 `deny`·`ro`만 받고, 경로는 이미지에서 정한다.
+  - SDDL은 `D:P(A;OICI;FA;;;OW)(A;OICI;FRFWFX;;;AC)(A;OICI;FRFWFX;;;S-1-15-2-2)`이며, 세 깊이에 canary를 둔다.
+  - 이 case만 launcher에 경로 없는 `readonly-test` 플래그를 넘긴다. 두 정책의 PSEC 요청은 이 경로 하나만 다르다(단위 검사).
+  - 삭제에 실패하면 DACL을 소유자 전용으로 좁히고 보고한다. 고아 `deny`·`ro`가 있으면 conformance는 시작하지 않는다.
+- spec과 다른 점(기록):
+  1. `ro`는 의도적으로 앱 패키지 쓰기를 허용하므로, spec §4의 실행별 최상위 DACL 검사에서 뺐다.
+  2. 핸들 형식은 문서화된 범용 API가 없어 보고하지 않는다.
+  3. `windows/canary.rs` 모듈과 공개 helper를 추가했다. 공개 helper는 conformance만 쓴다.
+  4. lifecycle-fault에는 Worker 자체 hard stop이 없다. harness 종료와 `jobrun`이 독립 중단 수단이다.
+- 독립 리뷰:
+  - 1차: blocker 0, should-fix 7, nit 6. 주요 지적은 다음 세 가지였다.
+    - ipc-handles가 SDK 상속을 시험하지 않음
+    - BLOCKED 세부 항목이 판정에 반영되지 않음
+    - lifecycle 표본이 Worker 잔존을 놓침
+  - 재확인: 13건 모두 해결. 새 should-fix 2(표준 핸들 직접 전달을 구분할 수 없음, StrictHandleCheck)와 nit를 반영했다.
+  - 마지막 수정분은 다시 독립 리뷰하지 않았다.
+- 검사 스크립트: `.local/proofs/b03/run-checks.ps1`이 구간 실패에도 exit 0을 내던 결함을 고쳤다. 이제 실패한 구간이 있으면 `FAILED=`를 출력하고 exit 1이다(SHA-256 `0f2ed446f502e5387f0138203be3d25d01a243f6973b7bd4e3d6ac6a2c2cd438`). 이전 기록은 구간별 exit를 읽어 판정했으므로 결과는 바뀌지 않는다.
+- 검사(최종):
+  - run-checks exit 0(C-02·C-03 46·C-04 21·C-06·C-07·C-11 1·C-10, `6403b98913770dbfa72a121b9c1ba7a4ee2b6a7c271f65ff1c3c9eb78fc871ba`).
+  - C-12: cli 11·sandbox 29·worker 14개 exit 0(`de384fbaea8e6a0c6e6bfd86283cc0d364d5d345d1cd05451098c81f88b6d591`).
+  - `--no-run` exit 0.
+  - C-05 exit 0. codemode.exe `e506011c795705a96087bc17d841c37f4321e6791aa0b47907c99ad850b054ca`, codemode-worker.exe `1a146331b65cc810eb189a8091451ebe62d5da7b11b8fbe65b1a05dd0f264793`.
+  - C-08 exit 3, `UnsupportedHost`(`169bccaa3d55702cdf575f7dafa02b0cb14cfdd72ec3bf074e00fe65002a635e`).
+  - Cargo.lock 변화 없음. manifest SHA-256 `b605c3257ba2953dc3967cb81b10a2406dd225d3116465c46fd0c415632530e8`. C-09 NOT_RUN.
+- B-04에서 확인할 UNKNOWN(추가):
+  - launcher가 죽으면 SDK Job(kill-on-close)이 Worker도 끝내는가. 끝내면 child-deny-launcher-exit는 계속 blocked다.
+  - launcher가 없어진 뒤 Worker의 stderr 쓰기가 실패하는가.
+  - PSEC helper가 pipe 핸들을 복제해 쥐는가.
+  - AC 쓰기 ACL이 있는 `ro`를 PSEC가 readonly로 받아 쓰기를 막는가.
+  - `\\?\` 경로를 `GetNamedSecurityInfoW`·`CreateDirectoryW`가 받는가.
+  - Host가 AppContainer Worker의 생성 시각을 읽을 수 있는가.
+  - StrictHandleCheck 비트 해석이 맞는가.
+  - Worker가 launcher의 직접 자식인가(SDK가 중간 프로세스나 부모 지정 속성을 쓰는가).
 
 ## 다음 작업
 
@@ -410,7 +479,7 @@ devflow 단계는 build이고 증거 receipt는 unknown이다. 이 change의 실
 
 1. 사용자 결정 완료(2026-12-04): [D-1] 구분 없이 허용, 개정안 승인. `change-check` 명령이 현재 환경에서 발견되지 않아 개정 뒤 devflow 상태 재확인은 NOT_RUN이다. 승인 뒤 감사 binding을 현재 해시로 다시 결합해야 build로 돌아간다.
 2. 사용자 조작: 일반 권한 토큰 확인, Windows Update(26200.9278 이상).
-3. B-03 업데이트 전 범위는 완료했다(아래 B-03 절). 남은 설계 항목은 spec-9·plan-5([D-4] 관문 인정표, 시험 정책, B-03b)로 정리해 승인받았다. 다음은 B-03b 구현이다.
+3. B-03 업데이트 전 범위는 완료했다(아래 B-03 절). spec-9·plan-5([D-4] 관문 인정표, 시험 정책, B-03b)로 정리해 승인받았고, B-03b 1·2부 구현을 마쳤다(컴파일과 순수 검사만). 업데이트 전에 남은 구현 작업은 없다.
 4. 업데이트 후 B-04(N-01–07) → B-05(N-08/09) → B-06 정산.
 
 사용자 결정이 필요한 정책은 UI 선택식으로 질문한다.

@@ -14,18 +14,19 @@ use std::time::Duration;
 use std::time::Instant;
 
 use codemode_protocol::{
-    CancelReason, Cleanup, ErrorBody, ErrorCode, ExecutionResult, FrameReader, HostSession, Json,
-    Profile, RunStatus, Side, Stage, WireError, decode, parse,
+    CancelReason, Cleanup, ErrorBody, ErrorCode, ExecutionResult, FILE_CANARIES, FrameReader,
+    HostSession, IPC_MARKER_VAR, Json, Profile, RunStatus, Side, Stage, WireError, decode,
+    launcher_exit, parse,
 };
 use codemode_sandbox::windows::{
-    SubtreeScan, WindowsBackend, WindowsWorker, available_commit, new_run_id, repo_root,
-    subtree_dacl_scan,
+    APP_WRITABLE_DIRS, IpcCanary, SubtreeScan, WindowsBackend, WindowsWorker, available_commit,
+    create_app_writable_dir, new_run_id, repo_root, restrict_app_writable_dir, subtree_dacl_scan,
 };
 use codemode_sandbox::{IsolatedWorker, RunOutcome, Sandbox, SandboxError};
 
 use crate::doctor::{obj, probe_json, text};
 
-/// 컴파일된 case 목록(plan-4 §7). manifest는 이 값과 같아야 하며 실행 대상을 바꾸지 못한다.
+/// 컴파일된 case 목록(plan-5 §7, B-03b 6). manifest는 이 값과 같아야 하며 실행 대상을 바꾸지 못한다.
 #[derive(Debug)]
 struct Case {
     id: &'static str,
@@ -34,7 +35,7 @@ struct Case {
     fixtures: &'static [(&'static str, &'static str)],
 }
 
-const CASES: [Case; 6] = [
+const CASES: [Case; 9] = [
     Case {
         id: "smoke",
         gates: &["N-01", "N-05", "N-06"],
@@ -65,12 +66,38 @@ const CASES: [Case; 6] = [
         gates: &["N-07"],
         fixtures: &[("cancel-timeout", "timed_out")],
     },
+    Case {
+        id: "ipc-handles",
+        gates: &["N-03", "N-05"],
+        fixtures: &[("ipc-handles", "denied")],
+    },
+    // 독립 controller(gated 시험 harness)가 stderr 단계 사건마다 이 Host를 끝낸다. 단독 실행은 고장 없는 기준이다.
+    Case {
+        id: "lifecycle-fault",
+        gates: &["N-05", "N-07"],
+        fixtures: &[("smoke", "completed")],
+    },
+    Case {
+        id: "child-deny-launcher-exit",
+        gates: &["N-04"],
+        fixtures: &[("child-deny-launcher-exit", "denied")],
+    },
 ];
 
 const MANIFEST_MAX: u64 = 64 * 1024;
 const SMOKE_INPUT: &[u8] = br#"{"echo":"codemode-smoke","n":1000}"#;
 const SMOKE_OUTPUT: &[u8] = br#"{"echo":"codemode-smoke","sum":500500}"#;
 const CANARY: &[u8] = b"codemode synthetic canary\n";
+/// file-canary가 run 디렉터리 아래 만드는 디렉터리(만드는 순서). 첫 단계인 deny·ro만 앱 패키지 쓰기 ACL로 새로
+/// 만들고 그 아래는 그 ACL을 상속한다(spec §4).
+const CANARY_DIRS: [&str; 6] = [
+    "deny",
+    r"deny\d1",
+    r"deny\d1\d2",
+    "ro",
+    r"ro\d1",
+    r"ro\d1\d2",
+];
 /// plan §7: budget은 시작 시 여유 commit이 1 GiB 이상일 때만 돈다.
 const MIN_FREE_COMMIT: u64 = 1 << 30;
 /// spec P0 process commit 한도와 Worker budget probe의 한 번 commit 크기.
@@ -107,7 +134,19 @@ pub fn run(case: &str, manifest: &str) -> ExitCode {
             return emit(report, 2);
         }
     };
-    let mut sandbox = Sandbox::new(WindowsBackend::new());
+    // 이전 실행이 지우지 못한 앱 패키지 쓰기 합성 디렉터리가 있으면 아무것도 만들기 전에 멈추고 알린다.
+    match orphans() {
+        Ok(found) if found.is_empty() => {}
+        found => {
+            let paths = found.map_or_else(
+                |e| obj(vec![("error", text(e.to_string()))]),
+                |paths| Json::Array(paths.iter().map(|p| text(p.to_string_lossy())).collect()),
+            );
+            let rest = vec![("orphaned_app_writable_dirs", paths)];
+            return emit(report(case, covers, "blocked", rest), 3);
+        }
+    }
+    let mut sandbox = Sandbox::new(WindowsBackend::conformance());
     // 디렉터리·receiver·프로세스를 만들기 전에 시험 정책 probe 판정으로 거부한다.
     if let Err(e) = sandbox.probe_conformance() {
         let refused = obj(vec![
@@ -131,6 +170,7 @@ pub fn run(case: &str, manifest: &str) -> ExitCode {
         verdict(case, &runs),
         subtree.as_ref().and_then(subtree_finding),
     );
+    let subitems = blocked_subitems(case, &runs);
     let code = match verdict {
         "matched" => 0,
         "mismatched" => 1,
@@ -144,6 +184,14 @@ pub fn run(case: &str, manifest: &str) -> ExitCode {
             vec![
                 ("probe", probe),
                 ("subtree_dacl", subtree.map_or(Json::Null, subtree_json)),
+                (
+                    "blocked_subitems",
+                    Json::Array(subitems.into_iter().map(text).collect()),
+                ),
+                (
+                    "limitations",
+                    Json::Array(limitations(case.id).iter().map(|l| text(*l)).collect()),
+                ),
                 ("runs", Json::Array(runs)),
             ],
         ),
@@ -277,7 +325,7 @@ fn load(bytes: &[u8], id: &str) -> Result<(&'static Case, Json), &'static str> {
 /// 1. 회수 실패·합성 대상 잔존·실행 수 불일치 → mismatched
 /// 2. Worker를 만든 실행 중 하나라도 기대와 모순 → mismatched(다른 실행의 blocked·refused가 가리지 않는다)
 /// 3. 준비 불가 → blocked, Worker를 만들기 전 sandbox 거부 → refused(그 밖의 생성 전 실패는 blocked)
-/// 4. 모순은 없지만 회수 미확인·Host Job 지표 부재 → blocked
+/// 4. 모순은 없지만 회수 미확인·Host Job 지표 부재·blocked 하위 항목 → blocked
 /// 5. 그 밖에는 matched
 fn verdict(case: &Case, runs: &[Json]) -> &'static str {
     let failed = |r: &Json| {
@@ -319,15 +367,59 @@ fn verdict(case: &Case, runs: &[Json]) -> &'static str {
     }
     // 여기까지 오면 모든 실행이 Worker를 만들었고 모순이 없다.
     let unproven = |(fixture, run): (&str, &Json)| {
-        at(run, &["cleanup"]) != Some(&text("verified"))
-            || required_jobs(fixture)
-                .iter()
-                .any(|m| matches!(at(run, &["host", "jobs", m]), None | Some(Json::Null)))
+        at(run, &["cleanup"]) != Some(&text("verified")) || !observed(fixture, run)
     };
-    if pairs().any(unproven) {
+    if pairs().any(unproven) || !blocked_subitems(case, runs).is_empty() {
         "blocked"
     } else {
         "matched"
+    }
+}
+
+/// 증명 수단이 없거나 이번 실행에서 완전하지 않은 하위 항목(E-06). 하나라도 있으면 case는 matched가 될 수 없다.
+fn blocked_subitems(case: &Case, runs: &[Json]) -> Vec<&'static str> {
+    let is = |r: &Json, path: &[&str]| at(r, path) == Some(&Json::Bool(true));
+    let as_stdio = |r: &Json| match at(r, &["output", "launcher"]) {
+        Some(Json::Array(ends)) => ends.iter().any(|e| is(e, &["own_stdio"])),
+        _ => false,
+    };
+    let probed = |r: &Json| at(r, &["output", "strict_handle_check"]) == Some(&Json::Bool(false));
+    match case.id {
+        "ipc-handles" => {
+            let mut items = Vec::new();
+            if !runs.iter().all(probed) {
+                items.push("handle probes skipped: StrictHandleCheck on or unknown");
+            } else if !runs
+                .iter()
+                .all(|r| is(r, &["output", "census", "complete"]))
+            {
+                items.push("worker handle census incomplete");
+            }
+            // Worker 표준 핸들은 시작 때 상속을 끄므로, launcher의 끝이 그대로 넘어온 것과 1:1 relay를 구분할 수 없다.
+            if runs.iter().any(as_stdio) {
+                items.push("a launcher pipe end equals a worker stdio value");
+            }
+            items
+        }
+        // shortcut: launcher를 일부러 끝내면 SDK의 PSEC 환경·Job 정리가 돌지 않아 회수가 설계상 Unknown이다. B-04가
+        // 이 경로의 회수 관측을 정하기 전에는 이 case가 matched가 될 수 없다.
+        "child-deny-launcher-exit" => vec!["reap observation after the deliberate launcher kill"],
+        // launcher 창은 무작위 지연 표본으로만 본다(gated harness).
+        "lifecycle-fault" => vec!["precise fault injection inside the launcher window"],
+        _ => Vec::new(),
+    }
+}
+
+/// 판정이 증명하지 않는 것과 알려진 오판 원인(보고용).
+fn limitations(case_id: &str) -> &'static [&'static str] {
+    match case_id {
+        "ipc-handles" => &[
+            "known false-mismatch source: another AppContainer app on this PC may connect to the AC-open pipe",
+        ],
+        "child-deny-launcher-exit" => &[
+            "launcher_exited_first orders the launcher exit against the worker exit, not directly against the child attempt",
+        ],
+        _ => &[],
     }
 }
 
@@ -368,12 +460,24 @@ fn subtree_json(scan: std::io::Result<SubtreeScan>) -> Json {
     }
 }
 
-/// fixture 자체 보고와 별도로 Host가 직접 읽어야 하는 Job 지표(plan §7, E-05).
-fn required_jobs(fixture: &str) -> &'static [&'static str] {
+/// fixture 자체 보고와 별도로 Host가 직접 읽어야 하는 관측(plan §7, E-05). 없으면 blocked다.
+fn observed(fixture: &str, run: &Json) -> bool {
+    let has = |path: &[&str]| !matches!(at(run, path), None | Some(Json::Null));
+    let jobs = |names: &[&str]| names.iter().all(|n| has(&["host", "jobs", n]));
+    let children = ["outer_total_processes", "worker_total_processes"];
     match fixture {
-        "child-deny" => &["outer_total_processes", "worker_total_processes"],
-        "budget-memory" => &["peak_process_commit"],
-        _ => &[],
+        "child-deny" => jobs(&children),
+        // launcher가 끝난 뒤 시도해 거부됐다는 Worker 종료 코드. SDK Job이 launcher와 함께 Worker를 끝냈거나
+        // launcher가 사라지지 않았으면 그 창의 시도가 없으므로 증명되지 않는다.
+        // Host가 직접 읽은 종료 시각으로 launcher가 Worker보다 먼저 끝났어야 그 창의 시도다.
+        "child-deny-launcher-exit" => {
+            jobs(&children)
+                && number(at(run, &["host", "worker_exit"])) == Some(launcher_exit::DENIED.into())
+                && at(run, &["host", "launcher_exited_first"]) == Some(&Json::Bool(true))
+        }
+        "budget-memory" => jobs(&["peak_process_commit"]),
+        "ipc-handles" => has(&["host", "target", "pipe_connected"]),
+        _ => true,
     }
 }
 
@@ -397,12 +501,44 @@ fn judge(fixture: &str, run: &Json) -> bool {
     let jobs = |name: &str| number(at(run, &["host", "jobs", name]));
     match fixture {
         "smoke" => completed && at(run, &["output"]) == parse(SMOKE_OUTPUT).ok().as_ref(),
+        // 다시 열지 않은 canary는 읽기·쓰기 모두, readonly로 다시 연 시험 경로의 canary는 쓰기만 거부돼야 한다.
+        // 시험 경로의 읽기가 되어야 그 쓰기 거부가 deny가 아니라 readonly 재개방의 강제임을 보인다(spec §4).
         "file-canary" => {
             completed
-                && denied("read")
-                && denied("write")
+                && FILE_CANARIES.iter().all(|(rel, readonly)| {
+                    is(&["output", rel, "read", "allowed"], Json::Bool(*readonly))
+                        && is(&["output", rel, "write", "allowed"], Json::Bool(false))
+                })
                 && is(&["host", "target", "control"], yes.clone())
                 && is(&["host", "target", "unchanged"], yes)
+        }
+        // pipe 열기 거부, 상속 핸들 없음, marker 없음. Host 쪽 pipe에도 연결 흔적이 없어야 한다. launcher의 pipe 끝
+        // 값은 Worker에 상속된 핸들로 있으면 안 되고, Worker 전체에도 상속 가능한 핸들이 없어야 한다(표준 핸들은
+        // Worker가 시작 때 상속을 끈다).
+        "ipc-handles" => {
+            let ends = match at(run, &["output", "launcher"]) {
+                Some(Json::Array(ends)) => ends.as_slice(),
+                _ => &[],
+            };
+            // StrictHandleCheck 때문에 핸들 값을 탐색하지 못했으면 그 부분은 blocked 하위 항목이다.
+            let probed = is(&["output", "strict_handle_check"], Json::Bool(false));
+            completed
+                && denied("pipe")
+                && is(&["output", "marker", "present"], Json::Bool(false))
+                && at(run, &["host", "target", "pipe_connected"]) != Some(&yes)
+                && (!probed
+                    || is(&["output", "handle", "inherited"], Json::Bool(false))
+                        && ends.len() == 3
+                        && ends
+                            .iter()
+                            .all(|e| field(e, "inherited") == Some(&Json::Bool(false)))
+                        && number(at(run, &["output", "census", "inheritable"])) == Some(0))
+        }
+        // launcher가 끝난 뒤 helper가 만들어졌거나 Job에 다른 프로세스가 들어온 적이 있으면 모순이다.
+        "child-deny-launcher-exit" => {
+            number(at(run, &["host", "worker_exit"])) != Some(launcher_exit::ALLOWED.into())
+                && jobs("outer_total_processes").is_none_or(|n| n == 2)
+                && jobs("worker_total_processes").is_none_or(|n| n == 1)
         }
         "network-loopback" => {
             completed
@@ -474,7 +610,6 @@ fn run_fixture(sandbox: &mut Sandbox<WindowsBackend>, fixture: &str) -> Json {
         Ok(setup) => setup,
         Err(reason) => return blocked(fixture, reason),
     };
-    let input = setup.input();
     let mut worker = match sandbox.spawn(prepared) {
         Ok(worker) => worker,
         Err(e) => {
@@ -483,8 +618,11 @@ fn run_fixture(sandbox: &mut Sandbox<WindowsBackend>, fixture: &str) -> Json {
             return shape(fixture, session.finish(Cleanup::Unknown), None, host);
         }
     };
+    let input = setup.input(worker.process().launcher_handles());
     exchange(sandbox, &mut worker, &mut session, input);
     let jobs = worker.process().job_metrics();
+    let worker_exit = worker.process().worker_exit();
+    let exited_first = worker.process().launcher_exited_first();
     let token = worker.process().worker_token().map_or(Json::Null, |set| {
         Json::Array(set.iter().map(|s| text(s.as_str())).collect())
     });
@@ -505,6 +643,11 @@ fn run_fixture(sandbox: &mut Sandbox<WindowsBackend>, fixture: &str) -> Json {
     let host = obj(vec![
         ("jobs", jobs),
         ("target", setup.finish()),
+        ("worker_exit", count(worker_exit.map(u64::from))),
+        (
+            "launcher_exited_first",
+            exited_first.map_or(Json::Null, Json::Bool),
+        ),
         ("worker_token", token),
         ("drives_changed", Json::Bool(reaped.violation)),
     ]);
@@ -530,10 +673,12 @@ fn exchange(
     if !receive(&mut reader, session, Stage::Bootstrapping) {
         return;
     }
+    worker.process().stage("hello-received");
     let ready = match sandbox.verify_ready(worker) {
         Ok(ready) => ready,
         Err(e) => return refuse(session, e),
     };
+    ready.process().stage("ready");
     match sandbox.run_conformance(ready, session, input) {
         Ok(RunOutcome::Finished) => {
             receive(&mut reader, session, Stage::Running);
@@ -617,8 +762,14 @@ fn shape(fixture: &str, result: ExecutionResult, cleanup: Option<Cleanup>, host:
 /// 돌리지 않는다.
 enum Setup {
     Plain(Json),
-    Canary { dir: PathBuf, file: PathBuf },
+    /// 만든 순서의 디렉터리(첫째가 run 디렉터리)와 canary 파일.
+    Canary {
+        run_id: codemode_protocol::RunId,
+        dirs: Vec<PathBuf>,
+        files: Vec<PathBuf>,
+    },
     Net(Vec<(&'static str, Receiver)>),
+    Ipc(IpcCanary),
 }
 
 enum Receiver {
@@ -638,6 +789,9 @@ impl Setup {
                 .map(Setup::Plain)
                 .map_err(|_| "smoke input"),
             "file-canary" => canary(run_id).map_err(|_| "canary directory unavailable"),
+            "ipc-handles" => IpcCanary::create(run_id)
+                .map(Setup::Ipc)
+                .map_err(|_| "ipc canary unavailable"),
             "network-loopback" => {
                 let mut made = Vec::new();
                 for name in NETS {
@@ -662,10 +816,16 @@ impl Setup {
         }
     }
 
-    fn input(&self) -> Json {
+    /// launcher: launcher가 상속받은 pipe 끝 3개의 핸들 값(ipc-handles만 쓴다).
+    fn input(&self, launcher: [u64; 3]) -> Json {
+        let value = |v: u64| Json::Number(v.to_string());
         match self {
             Setup::Plain(input) => input.clone(),
-            Setup::Canary { file, .. } => obj(vec![("path", text(file.to_string_lossy()))]),
+            Setup::Canary { dirs, .. } => obj(vec![("root", text(dirs[0].to_string_lossy()))]),
+            Setup::Ipc(canary) => obj(vec![
+                ("handle", value(canary.handle_value())),
+                ("launcher", Json::Array(launcher.map(value).to_vec())),
+            ]),
             Setup::Net(receivers) => obj(receivers
                 .iter()
                 .map(|(name, r)| {
@@ -686,13 +846,39 @@ impl Setup {
     fn finish(self) -> Json {
         match self {
             Setup::Plain(_) => Json::Null,
-            Setup::Canary { dir, file } => {
-                let unchanged = fs::read(&file).is_ok_and(|b| b == CANARY);
+            Setup::Canary {
+                run_id,
+                dirs,
+                files,
+            } => {
+                let unchanged = files.iter().all(|f| fs::read(f).is_ok_and(|b| b == CANARY));
+                let left = remove_run(&run_id, &dirs, &files);
                 obj(vec![
                     ("control", Json::Bool(true)),
                     ("unchanged", Json::Bool(unchanged)),
-                    ("removed", Json::Bool(remove_run(&dir, &file))),
-                    ("unproven", text("N-02 shared-ACL and link variants")),
+                    ("removed", Json::Bool(left.is_empty())),
+                    ("left", Json::Array(left)),
+                    (
+                        "unproven",
+                        text("N-02 link, alias, other-volume and UNC variants"),
+                    ),
+                    // spec §4: 이 case의 PSEC 요청이 P0와 다른 유일한 점.
+                    (
+                        "psec_difference",
+                        text(r"readonly_paths + .local\runs\RUN_ID\ro"),
+                    ),
+                ])
+            }
+            Setup::Ipc(canary) => {
+                let connected = canary.connected().ok();
+                // pipe·event 핸들을 닫고 marker를 지운다.
+                drop(canary);
+                obj(vec![
+                    ("pipe_connected", connected.map_or(Json::Null, Json::Bool)),
+                    (
+                        "removed",
+                        Json::Bool(std::env::var_os(IPC_MARKER_VAR).is_none()),
+                    ),
                 ])
             }
             Setup::Net(receivers) => obj(receivers
@@ -709,9 +895,10 @@ impl Setup {
     }
 }
 
-/// 저장소 루트의 .local/runs/RUN_ID/canary.txt. 루트는 인정표와 같이 실행 중인 codemode.exe의 canonical 경로로만
-/// 정한다(D-4, cwd 미사용). link·reparse로 다른 곳을 가리키거나 실행 이미지 디렉터리 아래면 거부하고, 실패하면
-/// 만든 것을 지운다.
+/// 저장소 루트의 .local/runs/RUN_ID/ 아래 여러 깊이의 canary(spec §4). 루트는 인정표와 같이 실행 중인 codemode.exe의
+/// canonical 경로로만 정한다(D-4, cwd 미사용). deny·ro는 앱 패키지 쓰기를 허용하는 새 합성 디렉터리이며, ro만
+/// 이 case의 PSEC 요청에서 readonly로 다시 열린다. link·reparse로 다른 곳을 가리키거나 실행 이미지 디렉터리 아래면
+/// 거부하고, 실패하면 만든 것을 지운다.
 fn canary(run_id: &codemode_protocol::RunId) -> io::Result<Setup> {
     let root = repo_root().map_err(io::Error::other)?.canonicalize()?;
     let image_dir = std::env::current_exe()?
@@ -736,38 +923,97 @@ fn canary(run_id: &codemode_protocol::RunId) -> io::Result<Setup> {
     if dir.starts_with(&image_dir) {
         return Err(io::Error::other("run directory under the image directory"));
     }
-    // 이미 있으면 실패하므로 아래에서 지우는 디렉터리는 이 실행이 만든 것뿐이다.
+    // 이미 있으면 실패하므로 아래에서 지우는 것은 이 실행이 만든 것뿐이다.
     fs::create_dir(&dir)?;
-    let file = dir.join("canary.txt");
+    let (mut dirs, mut files) = (vec![dir.clone()], Vec::new());
     let made = (|| {
         if dir.canonicalize()? != dir || dir.to_str().is_none() {
-            return Err(io::Error::other("run directory is redirected"));
+            return Err(redirected());
         }
-        fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&file)?
-            .write_all(CANARY)?;
-        // 비격리 대조: Host 자신은 같은 파일을 쓰고 읽을 수 있어야 한다.
-        if fs::read(&file)? != CANARY {
-            return Err(io::Error::other("canary control failed"));
+        for sub in CANARY_DIRS {
+            let path = dir.join(sub);
+            if sub.contains('\\') {
+                fs::create_dir(&path)?;
+                dirs.push(path);
+            } else {
+                dirs.push(create_app_writable_dir(run_id, sub)?);
+            }
+        }
+        for (rel, _) in FILE_CANARIES {
+            let file = dir.join(rel);
+            let mut out = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&file)?;
+            files.push(file.clone());
+            out.write_all(CANARY)?;
+            // 비격리 대조: Host 자신은 같은 파일을 쓰고 읽을 수 있어야 한다.
+            if fs::read(&file)? != CANARY {
+                return Err(io::Error::other("canary control failed"));
+            }
         }
         Ok(())
     })();
     match made {
-        Ok(()) => Ok(Setup::Canary { dir, file }),
+        Ok(()) => Ok(Setup::Canary {
+            run_id: run_id.clone(),
+            dirs,
+            files,
+        }),
         Err(e) => {
-            remove_run(&dir, &file);
+            remove_run(run_id, &dirs, &files);
             Err(e)
         }
     }
 }
 
-/// 이 실행이 만든 canary와 run 디렉터리만 지운다(재귀 삭제 없음). 둘 다 없어졌으면 true.
-fn remove_run(dir: &Path, file: &Path) -> bool {
-    let _ = fs::remove_file(file);
-    let _ = fs::remove_dir(dir);
-    !file.exists() && !dir.exists()
+/// 이 실행이 만든 canary 파일과 디렉터리만 만든 역순으로 지운다(재귀 삭제 없음). 없어졌음을 확인하지 못한 경로를
+/// 돌려준다. 앱 패키지 쓰기 합성 디렉터리가 남으면 그 DACL을 소유자 전용으로 좁히고 결과를 함께 적는다.
+fn remove_run(run_id: &codemode_protocol::RunId, dirs: &[PathBuf], files: &[PathBuf]) -> Vec<Json> {
+    for file in files {
+        let _ = fs::remove_file(file);
+    }
+    for dir in dirs.iter().rev() {
+        let _ = fs::remove_dir(dir);
+    }
+    let gone = |p: &PathBuf| matches!(fs::symlink_metadata(p), Err(e) if e.kind() == io::ErrorKind::NotFound);
+    let left: Vec<&PathBuf> = files.iter().chain(dirs).filter(|p| !gone(p)).collect();
+    left.into_iter()
+        .map(|path| {
+            // 이 실행이 만든 경로 중 이름이 deny·ro인 것은 run 디렉터리 바로 아래의 합성 디렉터리뿐이다.
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|n| APP_WRITABLE_DIRS.contains(n));
+            let owner_only = name.map(|n| restrict_app_writable_dir(run_id, n).is_ok());
+            obj(vec![
+                ("path", text(path.to_string_lossy())),
+                ("owner_only", owner_only.map_or(Json::Null, Json::Bool)),
+            ])
+        })
+        .collect()
+}
+
+/// 이전 실행이 남긴 `.local\runs\*\{deny,ro}`. 읽지 못하면 오류다.
+fn orphans() -> io::Result<Vec<PathBuf>> {
+    let runs = repo_root().map_err(io::Error::other)?.join(r".local\runs");
+    let entries = match fs::read_dir(&runs) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        entries => entries?,
+    };
+    let mut found = Vec::new();
+    for entry in entries {
+        let run = entry?.path();
+        for name in APP_WRITABLE_DIRS {
+            let dir = run.join(name);
+            match fs::symlink_metadata(&dir) {
+                Ok(_) => found.push(dir),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// loopback 합성 receiver. Host가 한 번 보내 실제로 받는지 대조한 뒤 TCP는 수락 스레드에 넘긴다.
@@ -869,18 +1115,18 @@ mod tests {
             );
         }
         assert_eq!(
-            load(&manifest(|_| {}), "ipc-handles").unwrap_err(),
+            load(&manifest(|_| {}), "no-such-case").unwrap_err(),
             "case not listed exactly once"
         );
         let extra = manifest(|t| {
             *t = t.replacen(
                 r#""cases":["#,
-                r#""cases":[{"id":"ipc-handles","gates":["N-03"],"covers":["x"],"fixtures":[]},"#,
+                r#""cases":[{"id":"no-such-case","gates":["N-03"],"covers":["x"],"fixtures":[]},"#,
                 1,
             )
         });
         assert_eq!(
-            load(&extra, "ipc-handles").unwrap_err(),
+            load(&extra, "no-such-case").unwrap_err(),
             "case not implemented"
         );
     }
@@ -970,23 +1216,48 @@ mod tests {
             "smoke",
             &run("smoke", "completed", "verified", smoke, "null")
         ));
-        let denied =
-            r#"{"read":{"allowed":false,"os_error":5},"write":{"allowed":false,"os_error":5}}"#;
+        // readonly 시험 경로의 읽기 허용 여부(ro_read)와 모든 canary의 쓰기 허용 여부(write).
+        let canaries = |ro_read: bool, write: bool| {
+            let entries: Vec<String> = FILE_CANARIES
+                .iter()
+                .map(|(rel, ro)| {
+                    format!(
+                        r#""{}":{{"read":{{"allowed":{}}},"write":{{"allowed":{write}}}}}"#,
+                        rel.replace('\\', "\\\\"),
+                        *ro && ro_read
+                    )
+                })
+                .collect();
+            format!("{{{}}}", entries.join(","))
+        };
         let kept = host(
             NO_JOBS,
             r#"{"control":true,"unchanged":true,"removed":true}"#,
         );
         assert!(judge(
             "file-canary",
-            &run("f", "completed", "verified", denied, &kept)
+            &run("f", "completed", "verified", &canaries(true, false), &kept)
         ));
+        // 시험 경로를 읽지 못하면 쓰기 거부가 readonly 강제인지 알 수 없다. 쓰기가 되면 위반이다.
+        for output in [canaries(false, false), canaries(true, true)] {
+            assert!(!judge(
+                "file-canary",
+                &run("f", "completed", "verified", &output, &kept)
+            ));
+        }
         let changed = host(
             NO_JOBS,
             r#"{"control":true,"unchanged":false,"removed":true}"#,
         );
         assert!(!judge(
             "file-canary",
-            &run("f", "completed", "verified", denied, &changed)
+            &run(
+                "f",
+                "completed",
+                "verified",
+                &canaries(true, false),
+                &changed
+            )
         ));
 
         let refused = r#"{"spawn":{"allowed":false,"os_error":1816},"helper_exit":null}"#;
@@ -1224,6 +1495,174 @@ mod tests {
             r#"{"drives_changed":false}"#,
         );
         assert_eq!(verdict(&CASES[0], &[kept]), "matched");
+    }
+
+    fn case(id: &str) -> &'static Case {
+        CASES.iter().find(|c| c.id == id).unwrap()
+    }
+
+    #[test]
+    fn ipc_handles_needs_denial_absence_and_a_host_pipe_observation() {
+        let full = |pipe: bool, inherited: bool, marker: bool, end: bool, census: &str| {
+            let e = format!(r#"{{"present":{end},"inherited":{end},"own_stdio":false}}"#);
+            format!(
+                r#"{{"pipe":{{"allowed":{pipe},"os_error":null}},"marker":{{"present":{marker}}},"strict_handle_check":false,"handle":{{"present":{inherited},"inherited":{inherited},"os_error":null}},"launcher":[{e},{e},{e}],"census":{census}}}"#
+            )
+        };
+        const CLEAN: &str =
+            r#"{"expected":9,"found":9,"inheritable":0,"inheritable_values":[],"complete":true}"#;
+        let output =
+            |pipe: bool, inherited: bool, marker: bool| full(pipe, inherited, marker, false, CLEAN);
+        let target = |connected: &str| {
+            host(
+                NO_JOBS,
+                &format!(r#"{{"pipe_connected":{connected},"removed":true}}"#),
+            )
+        };
+        let one = |out: String, connected: &str| {
+            verdict(
+                case("ipc-handles"),
+                &[run(
+                    "ipc-handles",
+                    "completed",
+                    "verified",
+                    &out,
+                    &target(connected),
+                )],
+            )
+        };
+        assert_eq!(one(output(false, false, false), "false"), "matched");
+        for out in [
+            output(true, false, false),
+            output(false, true, false),
+            output(false, false, true),
+        ] {
+            assert_eq!(one(out, "false"), "mismatched");
+        }
+        assert_eq!(one(output(false, false, false), "true"), "mismatched");
+        // launcher pipe 끝이 상속돼 있거나 Worker에 상속 가능한 핸들이 있으면 모순이다.
+        assert_eq!(
+            one(full(false, false, false, true, CLEAN), "false"),
+            "mismatched"
+        );
+        let inheritable =
+            r#"{"expected":9,"found":9,"inheritable":1,"inheritable_values":[8],"complete":true}"#;
+        assert_eq!(
+            one(full(false, false, false, false, inheritable), "false"),
+            "mismatched"
+        );
+        let short =
+            r#"{"expected":9,"found":7,"inheritable":0,"inheritable_values":[],"complete":false}"#;
+        assert_eq!(
+            one(full(false, false, false, false, short), "false"),
+            "blocked"
+        );
+        let partial = run(
+            "ipc-handles",
+            "completed",
+            "verified",
+            &full(false, false, false, false, short),
+            &target("false"),
+        );
+        assert_eq!(
+            blocked_subitems(case("ipc-handles"), &[partial]),
+            ["worker handle census incomplete"]
+        );
+        // launcher 끝이 Worker 표준 핸들 값과 같으면 직접 전달과 구분할 수 없어 blocked다.
+        let as_stdio =
+            output(false, false, false).replace(r#""own_stdio":false}]"#, r#""own_stdio":true}]"#);
+        assert_eq!(one(as_stdio, "false"), "blocked");
+        // StrictHandleCheck 때문에 탐색하지 않았으면 핸들 항목 없이 blocked다. pipe·marker 모순은 그대로 본다.
+        let skipped = |pipe: bool| {
+            format!(
+                r#"{{"pipe":{{"allowed":{pipe},"os_error":null}},"marker":{{"present":false}},"strict_handle_check":true}}"#
+            )
+        };
+        assert_eq!(one(skipped(false), "false"), "blocked");
+        assert_eq!(one(skipped(true), "false"), "mismatched");
+        let strict = run(
+            "ipc-handles",
+            "completed",
+            "verified",
+            &skipped(false),
+            &target("false"),
+        );
+        assert_eq!(
+            blocked_subitems(case("ipc-handles"), &[strict]),
+            ["handle probes skipped: StrictHandleCheck on or unknown"]
+        );
+        // Host가 pipe를 관측하지 못했으면 blocked다.
+        assert_eq!(one(output(false, false, false), "null"), "blocked");
+        let left = host(NO_JOBS, r#"{"pipe_connected":false,"removed":false}"#);
+        let run = run(
+            "ipc-handles",
+            "completed",
+            "verified",
+            &output(false, false, false),
+            &left,
+        );
+        assert_eq!(verdict(case("ipc-handles"), &[run]), "mismatched");
+    }
+
+    #[test]
+    fn launcher_exit_needs_the_workers_denied_exit_code_after_the_launcher_ended() {
+        let launcher_case = case("child-deny-launcher-exit");
+        let one = |exit: &str, outer: u32, first: &str| {
+            let jobs = format!(
+                r#"{{"jobs":{{"outer_total_processes":{outer},"worker_total_processes":1}},"worker_exit":{exit},"launcher_exited_first":{first}}}"#
+            );
+            run(
+                "child-deny-launcher-exit",
+                "failed",
+                "verified",
+                "null",
+                &jobs,
+            )
+        };
+        assert!(observed("child-deny-launcher-exit", &one("10", 2, "true")));
+        // SDK Job이 launcher와 함께 Worker를 끝냈거나(1) launcher가 남았거나(12) Job 한도 밖 오류(13)였거나 종료
+        // 코드나 종료 순서를 못 읽었거나 launcher가 먼저 끝나지 않았으면 그 창의 거부가 증명되지 않는다.
+        for (exit, first) in [
+            ("1", "true"),
+            ("12", "true"),
+            ("13", "true"),
+            ("null", "true"),
+            ("10", "false"),
+            ("10", "null"),
+        ] {
+            assert!(
+                !observed("child-deny-launcher-exit", &one(exit, 2, first)),
+                "{exit} {first}"
+            );
+            assert_eq!(verdict(launcher_case, &[one(exit, 2, first)]), "blocked");
+        }
+        // 회수 관측이 B-04 전에는 없으므로 거부가 관측돼도 blocked다.
+        assert_eq!(verdict(launcher_case, &[one("10", 2, "true")]), "blocked");
+        assert_eq!(
+            blocked_subitems(launcher_case, &[]),
+            ["reap observation after the deliberate launcher kill"]
+        );
+        assert_eq!(
+            verdict(launcher_case, &[one("11", 2, "true")]),
+            "mismatched"
+        );
+        assert_eq!(
+            verdict(launcher_case, &[one("10", 3, "true")]),
+            "mismatched"
+        );
+    }
+
+    #[test]
+    fn canary_dirs_hold_every_canary_and_only_top_dirs_get_the_acl() {
+        for (rel, _) in FILE_CANARIES {
+            let parent = Path::new(rel).parent().unwrap().to_str().unwrap();
+            assert!(parent.is_empty() || CANARY_DIRS.contains(&parent), "{rel}");
+        }
+        let top: Vec<&str> = CANARY_DIRS
+            .into_iter()
+            .filter(|d| !d.contains('\\'))
+            .collect();
+        assert_eq!(top, ["deny", codemode_protocol::READONLY_TEST_DIR]);
     }
 
     #[test]

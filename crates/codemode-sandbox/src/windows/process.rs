@@ -25,7 +25,7 @@ use windows_sys::Win32::System::SystemServices::{
 use windows_sys::Win32::System::Threading::{
     GetExitCodeProcess, GetProcessMitigationPolicy, GetProcessTimes, OpenProcess, OpenProcessToken,
     PROCESS_QUERY_INFORMATION, PROCESS_SET_QUOTA, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
-    ProcessImageLoadPolicy, QueryFullProcessImageNameW, WaitForMultipleObjects,
+    ProcessImageLoadPolicy, QueryFullProcessImageNameW, TerminateProcess, WaitForMultipleObjects,
     WaitForSingleObject,
 };
 use windows_sys::core::PWSTR;
@@ -175,11 +175,27 @@ pub fn exit_code(process: &OwnedHandle) -> Option<u32> {
 
 /// 종료한 프로세스의 종료 시각(FILETIME 100ns 단위).
 pub fn exit_time(process: &OwnedHandle) -> io::Result<u64> {
+    times(process).map(|t| t[1])
+}
+
+/// 프로세스 생성 시각(FILETIME 100ns 단위). PID 재사용과 구분하는 데 쓴다.
+pub fn created(process: &OwnedHandle) -> io::Result<u64> {
+    times(process).map(|t| t[0])
+}
+
+/// (생성, 종료) 시각.
+fn times(process: &OwnedHandle) -> io::Result<[u64; 2]> {
     let mut t = [FILETIME::default(); 4];
     let [created, exited, kernel, user] = &mut t;
     // SAFETY: 유효 프로세스 핸들과 지역 출력 변수만 넘긴다.
     check(unsafe { GetProcessTimes(process.as_raw_handle(), created, exited, kernel, user) })?;
-    Ok(u64::from(t[1].dwHighDateTime) << 32 | u64::from(t[1].dwLowDateTime))
+    Ok([0, 1].map(|i| u64::from(t[i].dwHighDateTime) << 32 | u64::from(t[i].dwLowDateTime)))
+}
+
+/// 이 Host가 만든 프로세스 하나를 끝낸다(child-deny-launcher-exit의 launcher 종료 전용).
+pub fn terminate(process: &OwnedHandle) -> io::Result<()> {
+    // SAFETY: 이 Host가 만든 프로세스의 유효 핸들이다.
+    check(unsafe { TerminateProcess(process.as_raw_handle(), 1) })
 }
 
 /// 먼저 끝난 프로세스의 순번. timeout이면 None.

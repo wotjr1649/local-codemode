@@ -17,8 +17,14 @@ fn main() -> ExitCode {
         ["conformance", "--case", case, "--manifest", manifest] => conformance::run(case, manifest),
         #[cfg(windows)]
         [codemode_sandbox::windows::launcher::MODE, run_id] => {
-            codemode_sandbox::windows::launcher::run(run_id)
+            codemode_sandbox::windows::launcher::run(run_id, false)
         }
+        #[cfg(windows)]
+        [
+            codemode_sandbox::windows::launcher::MODE,
+            run_id,
+            codemode_sandbox::windows::launcher::READONLY_TEST,
+        ] => codemode_sandbox::windows::launcher::run(run_id, true),
         _ => {
             eprintln!(
                 "usage: codemode doctor --json\n       codemode conformance --case ID --manifest PATH"
