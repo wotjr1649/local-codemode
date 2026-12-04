@@ -17,6 +17,7 @@ publish = false
 [workspace.dependencies]
 codemode-protocol = { path = "crates/codemode-protocol" }
 codemode-sandbox = { path = "crates/codemode-sandbox" }
+mxc-sdk = { git = "https://github.com/microsoft/mxc", rev = "c66201839d63cae2239db5e92f1f1d6076cf5181", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

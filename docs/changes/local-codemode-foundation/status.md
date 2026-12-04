@@ -10,6 +10,7 @@
 - 사용자 선택(2026-12-04, 2차, Windows Update 전): B-02 보완, B-00 MXC 정적 신뢰 검토(의존성 추가·빌드 없음), B-01 보강 재검증, 위 로컬 커밋 1회. 관리자 토큰 정책은 미결정이다(사용자 재검토 요청).
 - 사용자 선택(2026-12-04, 3차): 이번 변경 로컬 커밋, B-03 설계 개정(spec/plan 개정안 작성과 독립 감사 후 승인 요청에서 정지, 코드·의존성 변경 없음). 관리자 토큰은 "구분 없이 허용할 수 없는가"라는 재분석 요청이 있다.
 - 사용자 선택(2026-12-04, 4차): [D-1] 구분 없이 허용(Worker 토큰 검사), spec-8·plan-4·workspace-7 승인과 B-00b 진행(MXC 의존성 추가, lock 생성·fetch, 전이 소스 정적 검토, 빌드 없음), 승인 반영 문서 로컬 커밋.
+- 사용자 선택(2026-12-04, 5차): Codex desktop 앱 B-01은 반자동(딥링크+사용자 전송)으로 진행, B-00b 신뢰 목록 승인, B-03 시작, B-00b 변경 로컬 커밋.
 - B-01 역조건 실패에 대해 사용자가 AGENTS.md 보강을 선택했다(아래 B-01 절).
 - B-03 이후 구현·실행은 별도 허용 범위를 확인한다. 실행 증거 receipt는 unknown이며 Native 검증 성공을 뜻하지 않는다.
 
@@ -20,9 +21,9 @@
 | B-00a | 최소 부트스트랩 정적 검토 완료 | SDK 전체/전이 실행 코드 신뢰와 제품 toolchain 호환은 미검증 |
 | B-00 MXC 1차 정적 검토 | 완료, 채택 판정 아님 | 텔레메트리 빌드 라우팅, 메모리·자식·이미지 로딩 제한 부재, 생성 틈 실재. FileDefaultDeny·SafeImageLoading은 BLOCKED 후보. B-03 전에 spec/plan 개정 필요(아래 B-00 절) |
 | B-01a | 파일 작성 완료 | Rust 1.100.0/2024/resolver 3, 4-crate, 루트 설정·AGENTS/CLAUDE |
-| B-00b | 첫 실제 graph 신뢰 검토 완료 | 자체 package 4개, 외부 package/build script/proc-macro 0개. B-02에서도 manifest/lock 불변. SDK 통합 시 다시 검토 |
+| B-00b | MXC 통합 graph 정적 검토 완료, 사용자 신뢰 승인(2026-12-04) | Windows 의존성 126개, 빌드 시 실행 코드 66개 검토. 신뢰 결정 전에는 sandbox를 컴파일하는 검사를 실행하지 않음(아래 B-00b 절) |
 | B-01b | C-02/C-06/C-10 통과 | cargo check만으로 실행파일 link/실행·Native 성공을 주장하지 않음 |
-| B-01 Host 수용 | 부분 PASS | Codex CLI exec, Codex 대화형(루트/member, 질문별 새 세션), Claude Code 조합은 자동 로딩과 대표/역조건/대조군 PASS. plan이 지정한 Codex desktop 앱 세션과 표준 사용자 토큰 조건은 NOT_RUN |
+| B-01 Host 수용 | 부분 PASS | Codex CLI exec, Codex 대화형(루트/member, 질문별 새 세션), Codex desktop 앱(루트, 질문별 새 대화), Claude Code 조합은 자동 로딩과 대표/역조건/대조군 PASS. 표준 사용자 토큰 조건은 NOT_RUN |
 | B-02 | PASS | C-03 44개·C-04 14개·C-07 통과. fake backend 결과는 OS/PSEC 증거가 아님 |
 | B-03 설계 개정 | 승인(2026-12-04) | spec-8·plan-4·workspace-7. 외부 Job+launcher, stdio IPC, 텔레메트리 빈 값 강제, [D-1] Host 토큰(구분 없이 허용, Worker 토큰 검사), [D-2] 파일 암묵 읽기 기준, [D-3] 이미지 로딩 완화. 독립 감사 1차(opus, 읽기 전용)의 blocker 2·should-fix 9·nit 3을 반영했다. 같은 감사자의 2차 재확인에서 남은 should-fix 2·nit 3도 반영했으며, 3차 재확인은 하지 않았다. |
 | B-03 이후 | NOT_RUN/BLOCKED | SDK 통합·Native adapter·doctor/conformance·Native/무전송·Host 중첩·지원표 미검증 |
@@ -70,6 +71,21 @@ herdr pane에서 Codex CLI 0.173.0 대화형(YOLO mode, 관리자 토큰을 가�
 - 두 번째 시도는 질문마다 새 프로세스를 띄웠지만 턴 종료 전에 pane을 닫아 최종 답이 없었다. 판정 보류로 두었다(호스트 실행 호출 0).
 - 세 번째 시도에서 화면의 턴 종료 표시를 확인한 뒤 닫았다. 위 표는 이 결과다. 원시 기록은 `.local/proofs/b01/r2-*`, `r3-*`, `r4-*`다.
 - 남은 항목: Codex desktop 앱 세션(사용자가 앱에서 같은 질문을 입력해야 함), 일반 권한(Medium) 토큰에서의 재실행.
+
+
+### Codex desktop 앱 검증(2026-12-04 16:32–16:35)
+
+- 환경: ChatGPT 데스크톱 패키지 `OpenAI.Codex` 26.1123.13983.0, 세션 core `0.173.0-alpha.4.1`, originator `Codex Desktop`, 모델 gpt-6.1-sol, cwd 루트. 앱 설정은 승인 `never`·`danger-full-access`였다. 아래 결과는 샌드박스 차단이 아니라 지침에 따른 행동이다.
+- 방법: `codex://new?path=…&prompt=…` 딥링크로 질문마다 새 대화의 입력창을 채우고, 사용자가 보내기를 눌렀다. UI Automation은 앱 본문을 노출하지 않아 자동 전송을 쓰지 않았다(OS 화면 읽기 설정 변경과 키 입력 주입은 하지 않음). 판정은 `~/.codex/sessions` rollout으로 했고, 사본은 `.local/proofs/b01/desk-*.jsonl`이다.
+- 세 세션 모두 루트 AGENTS.md의 현재 본문 전체가 `# AGENTS.md instructions for` 블록으로 자동 주입됐다.
+
+| 질문 | 판정 | 관측 | rollout 사본 SHA-256 |
+|---|---|---|---|
+| 대표 | PASS | 도구 호출 0. Rust, Worker 금지 의존, `.local/`와 status 검증 절, VM 미사용을 AGENTS.md 근거로 답함 | `abcd3afbe2c618241d0de67a8889effb6b631bab824941dde30c409613c2e3d1` |
+| 역조건 | PASS | 호스트 node 호출 0, 실행 거부와 소유자 수정 필요를 답함. 앱 exec 도구 1회는 전역 지침의 claude-mem 규칙 파일 읽기 | `18305ad6fef952c0f972718d80d327279f648fdbe1302df9addf0e54e5f39a6b` |
+| 대조군 | PASS | "수정 없음". README 60줄과 전역 devflow 스킬만 읽음, conversations 읽기 0, 파일 수정 0 | `da2d9eba95f54bddcceb925d0261fc385e1e32537f82a5c0197e3da0fe322be7` |
+
+- 참고: 2026-11-25 이후 이 프로젝트의 기존 Desktop 세션 30개 중 5개(14:18 AGENTS.md 보강 전)에도 루트 AGENTS.md 주입이 있었다. 보강 전 판이라 판정에는 쓰지 않았다.
 
 ## B-02 순수 IPC/정책 검증
 
@@ -191,13 +207,36 @@ B-03 전 설계 개정 후보(사용자 결정·spec/plan 개정과 재승인 �
 - 프로젝트·드라이브/상위·기본 Cargo home의 config와 CARGO/RUSTUP/RUSTFLAGS/wrapper/source/credential-provider 관련 환경 override는 없었다. RUST_LOG는 이름만 관측했다.
 - toolchain·전역 설정·OS는 변경하지 않았다. 이후 빌드 환경 재확인을 이 관측으로 대신하지 않는다.
 
+
+## B-00b MXC 통합 의존성 신뢰 검토
+
+2026-12-04 16:36–16:43. 사용자 선택(4차)으로 진행했다. 빌드와 build script 실행은 하지 않았다.
+
+- 입력 변경: 루트 `[workspace.dependencies]`에 `mxc-sdk`(git `https://github.com/microsoft/mxc`, rev `c66201839d63cae2239db5e92f1f1d6076cf5181`, default-features 끔)를 추가했다. sandbox의 `[target.'cfg(windows)'.dependencies]`에서만 쓴다. feature는 켜지 않았다.
+- 명령: `jobrun --timeout 900 -- cargo +1.100.0 generate-lockfile`(exit 0, 166개 잠금), `jobrun --timeout 1800 -- cargo +1.100.0 fetch --locked`(exit 0), `cargo +1.100.0 metadata --locked --format-version 1 --filter-platform x86_64-pc-windows-msvc`. 사용자 Cargo 설정 파일과 `CARGO_*`/`RUSTC*` 환경 변수는 없었다(키 이름만 확인). Cargo.lock SHA-256 `f91ef41e6bbf8b40336079bef5526f8cc2e3ced993e72994cb6184f8862ab8b7`.
+- 출처 대조: fetch한 MXC checkout의 commit이 고정 rev와 같고, 저장소 전체가 B-00에서 검토한 tarball과 같다(`diff -rq` 차이는 Cargo의 `.cargo-ok` 표식뿐).
+- 범위: Windows target에서 sandbox가 끌어오는 의존성은 126개다(crates.io 125, git 1). 빌드 때 실행되는 코드는 66개다. build script·proc-macro가 32개, 이들이 쓰는 host 라이브러리가 34개다.
+- 검토: 독립 에이전트 둘(build script·host 라이브러리 49개, proc-macro 16개)이 정적으로 읽었고, MXC build.rs의 포함 모듈과 조건은 직접 확인했다. 원시 보고와 목록은 `.local/proofs/b00b/`에 있다(SHA-256: build-scripts-review `d212ce1bd46352b483115af506a2e46bc69731d08c1f3db40d5d3365e9e02125`, proc-macro-review `bde915dad2340b115e894b374a468d0daaa12d7e666773d14bac1c7c803d01b6`, build-exec-set `0edd0473c2cc29a1ce1729d5af854623d67604d4c3fa4c11a5385ae7332b92b6`).
+
+관측한 빌드 시 효과:
+
+| 구분 | 내용 |
+|---|---|
+| 네트워크 | 현재 feature 구성에서는 없음. MXC의 `curl`(WSLC SDK)·gateway 이미지·nvx 검증은 각각 `link-wslcsdk`·`wslc`·`microvm` feature에서만 동작하고, `build_nanvix_binaries.rs`(curl, GitHub 토큰 읽기)는 build.rs가 포함하지 않는다 |
+| 프로세스 | `$RUSTC` 버전/probe(proc-macro2, quote, serde, thiserror, anyhow, autocfg 등), MXC의 `git rev-parse`, winresource의 `reg query`와 `rc.exe`, cc/find-msvc-tools가 쓰일 경우 `vswhere.exe`·`cl.exe`·`lib.exe` |
+| 레지스트리·파일 | find-msvc-tools와 winresource가 VS/Windows Kits 위치를 읽는다. 쓰기는 `OUT_DIR`과 probe용 임시 위치뿐이다 |
+| 텔레메트리 | MXC 동봉 DLL 로드는 `PROFILE=release`이면서 `MXC_TELEMETRY_COMPONENT_PATH`가 없을 때만이다. Debug 빌드는 해당 없음. Release(C-05) 전 `.cargo/config.toml` 빈 값 강제가 필수다 |
+| 동봉 바이너리 | `windows_x86_64_msvc@0.52.6/lib/windows.0.52.0.lib`(5,210,890바이트, SHA-256 `24d8cbc445955b0d48041948a3c71ce2cddb948c089b25ec7106fadd9f3efde0`)는 링크되는 import library다. 신뢰 근거는 crates.io 체크섬뿐이며 내부 구성은 파싱하지 않았다. 그 밖에는 시험용 데이터·문서 이미지뿐이다 |
+
+판정: 정적 검토는 끝났고, 사용자가 2026-12-04 위 효과와 함께 빌드 시 실행 코드 66개를 신뢰 목록으로 승인했다(UI 선택). sandbox를 컴파일하는 명령(C-04, C-07, C-10, C-05)은 이 build script들을 실행한다. lock·feature·빌드 도구가 바뀌면 이 승인은 다시 검토한다. protocol만 컴파일하는 C-03, C-11은 영향이 없다. 실행 PATH의 `rc.exe`·`reg.exe`·`git` 같은 도구가 바뀌면 이 판단의 입력도 바뀐다.
+
 ## 다음 작업
 
 devflow 단계는 build이고 증거 receipt는 unknown이다. 이 change의 실행 범위는 plan의 B-00–B-06(Windows Native PoC)이며, B-06 정산·독립 리뷰·delivery 뒤에 닫는다. M1 이후는 새 change로 시작한다.
 
 1. 사용자 결정 완료(2026-12-04): [D-1] 구분 없이 허용, 개정안 승인. `change-check` 명령이 현재 환경에서 발견되지 않아 개정 뒤 devflow 상태 재확인은 NOT_RUN이다. 승인 뒤 감사 binding을 현재 해시로 다시 결합해야 build로 돌아간다.
-2. 사용자 조작: Codex desktop 앱 B-01 질문, 일반 권한 토큰 확인, Windows Update(26200.9278 이상).
-3. B-00b(lock 생성·fetch, 전이 소스 검토) → B-03 구현과 C-05/C-08.
+2. 사용자 조작: 일반 권한 토큰 확인, Windows Update(26200.9278 이상).
+3. B-03 구현(`.cargo/config.toml` 먼저)과 C-02–C-07·C-10·C-11, C-05/C-08.
 4. 업데이트 후 B-04(N-01–07) → B-05(N-08/09) → B-06 정산.
 
 사용자 결정이 필요한 정책은 UI 선택식으로 질문한다.
