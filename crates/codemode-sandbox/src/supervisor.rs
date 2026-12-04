@@ -3,7 +3,9 @@
 
 use std::time::Duration;
 
-use codemode_protocol::{Cleanup, ErrorCode, HostSession, Payload, RunId, Stage, WireError};
+use codemode_protocol::{
+    Cleanup, ErrorCode, FrameReader, HostSession, Payload, RunId, Stage, WireError, limits,
+};
 
 use crate::{Capability, HostInfo, Policy, SandboxError};
 
@@ -45,6 +47,8 @@ pub enum RunOutcome {
 /// 아직 계약에 없다. B-03 adapter에서 kill-on-close·자원 해제 결과를 Fault/Reap로 보고하도록 확장한다.
 pub trait Backend {
     type Process;
+    /// Worker 출력 전용 채널의 바이트 스트림.
+    type Output: std::io::Read;
 
     /// 단조 시계.
     fn now(&mut self) -> Duration;
@@ -55,6 +59,8 @@ pub trait Backend {
     /// 고정 Worker 이미지만 payload 없이 생성한다.
     fn spawn_fixed_worker(&mut self, policy: &Policy) -> Result<Self::Process, Fault>;
     fn observe(&mut self, process: &Self::Process) -> Observation;
+    /// 출력 채널을 한 번만 넘긴다.
+    fn take_output(&mut self, process: &mut Self::Process) -> Option<Self::Output>;
     /// 검증된 Start 프레임 하나를 전용 채널로 보내고 종료/deadline까지 감독한다.
     fn deliver(
         &mut self,
@@ -190,6 +196,19 @@ impl<B: Backend> Sandbox<B> {
 
     fn prepare_expired(&mut self, validated_at: Duration, policy: Policy) -> bool {
         self.backend.now().saturating_sub(validated_at) > policy.deadlines().prepare
+    }
+
+    /// Worker Hello·결과를 읽을 FrameReader. 한 번만 받을 수 있고 길이·누계는 protocol이 검사한다.
+    pub fn worker_output(
+        &mut self,
+        worker: &mut IsolatedWorker<B::Process>,
+    ) -> Option<FrameReader<B::Output>> {
+        let output = self.backend.take_output(&mut worker.process)?;
+        Some(FrameReader::new(
+            output,
+            limits::MAX_FRAME,
+            limits::MAX_WORKER_OUTPUT,
+        ))
     }
 
     /// Host 관측으로 Ready를 확정한다. 정책의 모든 필수 기능이 이 Worker에 적용됐음을 관측해야 한다.

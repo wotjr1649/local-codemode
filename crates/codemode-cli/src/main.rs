@@ -11,6 +11,8 @@ fn main() -> ExitCode {
         .as_slice()
     {
         ["doctor", "--json"] => doctor::run(),
+        #[cfg(windows)]
+        [codemode_sandbox::windows::launcher::MODE] => codemode_sandbox::windows::launcher::run(),
         _ => {
             eprintln!("usage: codemode doctor --json");
             ExitCode::from(2)

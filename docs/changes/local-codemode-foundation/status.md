@@ -12,6 +12,7 @@
 - 사용자 선택(2026-12-04, 4차): [D-1] 구분 없이 허용(Worker 토큰 검사), spec-8·plan-4·workspace-7 승인과 B-00b 진행(MXC 의존성 추가, lock 생성·fetch, 전이 소스 정적 검토, 빌드 없음), 승인 반영 문서 로컬 커밋.
 - 사용자 선택(2026-12-04, 5차): Codex desktop 앱 B-01은 반자동(딥링크+사용자 전송)으로 진행, B-00b 신뢰 목록 승인, B-03 시작, B-00b 변경 로컬 커밋.
 - 사용자 선택(2026-12-04, 6차): B-03 1차 조각 로컬 커밋, 2차 조각(외부 Job·launcher·Worker 완화) 진행. 업데이트 전이므로 컴파일과 순수 검사까지만 한다.
+- 사용자 선택(2026-12-04, 7차): B-03 2차 조각 로컬 커밋, 3차 조각(Worker 프로토콜 루프·fixture·conformance) 진행. 업데이트 전이므로 컴파일과 순수 검사까지만 한다.
 - B-01 역조건 실패에 대해 사용자가 AGENTS.md 보강을 선택했다(아래 B-01 절).
 - B-03 이후 구현·실행은 별도 허용 범위를 확인한다. 실행 증거 receipt는 unknown이며 Native 검증 성공을 뜻하지 않는다.
 
@@ -27,7 +28,7 @@
 | B-01 Host 수용 | 부분 PASS | Codex CLI exec, Codex 대화형(루트/member, 질문별 새 세션), Codex desktop 앱(루트, 질문별 새 대화), Claude Code 조합은 자동 로딩과 대표/역조건/대조군 PASS. 표준 사용자 토큰 조건은 NOT_RUN |
 | B-02 | PASS | C-03 44개·C-04 14개·C-07 통과. fake backend 결과는 OS/PSEC 증거가 아님 |
 | B-03 설계 개정 | 승인(2026-12-04) | spec-8·plan-4·workspace-7. 외부 Job+launcher, stdio IPC, 텔레메트리 빈 값 강제, [D-1] Host 토큰(구분 없이 허용, Worker 토큰 검사), [D-2] 파일 암묵 읽기 기준, [D-3] 이미지 로딩 완화. 독립 감사 1차(opus, 읽기 전용)의 blocker 2·should-fix 9·nit 3을 반영했다. 같은 감사자의 2차 재확인에서 남은 should-fix 2·nit 3도 반영했으며, 3차 재확인은 하지 않았다. |
-| B-03 | 1차 조각 완료 | probe·doctor와 텔레메트리 빈 값 입력. 검사 exit 0, C-08은 UnsupportedHost로 거부(기대). 외부 Job·launcher·Worker 완화·conformance는 미구현(아래 B-03 절) |
+| B-03 | 2차 조각 완료 | probe·doctor, 텔레메트리 빈 값 입력, 외부 Job·launcher·Worker 전용 Job·Worker 완화(컴파일과 순수 검사만). 검사 exit 0, C-08은 UnsupportedHost로 거부(기대). Worker 프로토콜 루프·fixture·conformance는 미구현, spec과 다른 점 4건(아래 B-03 절) |
 | B-04 이후 | NOT_RUN/BLOCKED | SDK 통합·Native adapter·doctor/conformance·Native/무전송·Host 중첩·지원표 미검증 |
 
 CLI는 MissingCapability, Worker는 VerificationFailed로 실패한다. Native/JS/MCP 구현이나 격리 완료를 뜻하지 않는다. 마지막 OS 관측은 Professional 25H2 26200.8873 x64이며 재측정하지 않았다. 업데이트 후 정확한 OS/edition/build/CPU/Host를 재확인하기 전 정상 Native 기동은 BLOCKED다.
@@ -244,6 +245,54 @@ B-03 전 설계 개정 후보(사용자 결정·spec/plan 개정과 재승인 �
 - 텔레메트리 빌드 출처: Release의 mxc-sdk 생성 파일 `provider_def.rs`는 `IS_UTC_ROUTED: bool = false`이고 그룹 GUID가 없다. release 디렉터리에 DLL 산출물이 없다. 이것은 빌드 입력 확인일 뿐이며 N-08 무전송 증거가 아니다.
 - 산출물 SHA-256: codemode.exe `e6e9bd4e2b94118c86c25fef34be168a37e63a6270182de44e7e949f6cc798b0`, codemode-worker.exe `7045fb223cd253cd8dbbc6516ce4654791ef555934ec5ad907c293b7acfb9b06`, `.cargo/config.toml` `77ead930f5b6a9123fbddde2ff89fd953ae825003a78f4c00af04d5504e1266d`.
 - 남은 B-03: 외부 Job·launcher·stdio 중계, Worker 전용 Job, Worker 토큰·완화 관측, PSEC 정책(`deniedPaths`), Worker 자체 완화, conformance 명령과 fixture. 업데이트 전에는 컴파일과 순수 검사까지만 한다.
+
+## B-03 2차 조각: 외부 Job·launcher·Worker 완화
+
+2026-12-04 16:54–17:26. 사용자 선택(6차)으로 진행했다. 구현은 하위 에이전트(opus), 검토는 별도 독립 리뷰 에이전트(opus)가 맡았다. 만든 바이너리, Job, 프로세스는 실행하거나 생성하지 않았다.
+
+- 변경:
+  - sandbox `src/windows/{job,launcher,policy,process}.rs` 추가, `mod.rs`의 `WindowsBackend` 구현.
+  - `Backend` trait에 `type Output: Read`와 `take_output()` 추가(`Sandbox::worker_output`, C-04 fake 갱신).
+  - Worker를 Windows subsystem으로 바꾸고 `src/mitigation.rs`(extern 선언만, 새 의존성 없음) 추가.
+  - CLI에 숨은 launcher 진입점 추가.
+  - windows-sys feature `Win32_Security`·`Win32_Security_Authorization`·`Win32_Storage_FileSystem`·`Win32_System_JobObjects`·`Win32_System_Pipes`·`Win32_System_SystemServices` 추가(선언만). Cargo.lock은 변하지 않았다(SHA-256 `0c05960fd049cfb37445a90a8ac832a387ee6b8ead828aa93e439520b4ecbe4d`).
+- 구현 요약:
+  - 외부 Job: kill-on-close, breakaway 없음, 프로세스별 commit 128 MiB, 활성 2.
+  - Worker 전용 Job: 활성 1.
+  - launcher 생성: attribute list 하나에 JOB_LIST와 HANDLE_LIST를 넣고, `DETACHED_PROCESS`, 환경은 `SystemRoot`만, `CreatePipe` 3개를 쓴다. 생성 구간은 프로세스 전역 mutex로 직렬화한다.
+  - PSEC 요청:
+    - 네트워크 전면 거부, capability 0개.
+    - 문자 드라이브 루트는 종류와 관계없이 모두 deny하고, Worker 이미지 디렉터리와 System32만 readonly로 다시 연다.
+    - 이미지 디렉터리와 `codemode-worker.exe`의 DACL에 ALL APPLICATION PACKAGES 또는 ALL RESTRICTED APPLICATION PACKAGES 쓰기 계열 권한이 있으면 거부한다.
+  - Worker 식별: 외부 Job에서 launcher가 아닌 유일한 PID를 찾고, 핸들을 연 뒤 Job 소속을 다시 확인한다.
+  - Worker 전용 Job 연결: Worker 신원(경로·토큰)과 ImageLoad 완화가 확인된 뒤에만 한다. 완화가 적용됐다면 SDK가 이미 Worker를 재개한 뒤다.
+  - 토큰 판정: AppContainer, capability 0개, 같은 사용자, deny-only가 아닌 모든 그룹이 허용 목록 안, 권한 허용 목록, 무결성 Low 이하.
+  - stdout·stderr는 각각 상한 1 MiB인 drain 스레드가 읽는다. 상한을 넘으면 위반으로 보고 외부 Job을 종료한다. Hello 읽기는 prepare deadline, 실행은 run deadline으로 제한한다.
+  - 종료 판정: launcher가 Worker보다 먼저 끝났거나 종료 시각이 같으면 `WorkerTerminated`로 보고 외부 Job을 종료한다. reap에서 launcher 종료 코드가 0이 아니면 정리 실패다.
+- fail-closed 상태: 실행마다 Host가 관측할 방법이 아직 없는 FileDefaultDeny, DedicatedIpcOnly, NoHandleInheritance 세 기능은 `capabilities()`가 보고하지 않는다. 그래서 업데이트 뒤에도 probe와 doctor는 Job이나 launcher를 만들기 전에 `MissingCapability`로 거부한다. 이 세 기능의 관측 방법은 B-04 설계 항목이다.
+- spec-8·plan-4와 다른 점(B-04 전 사용자 검토 필요):
+  1. "SDK가 보고한 Worker" 대신 Job PID 목록, 핸들 재확인, 이미지 경로로 Worker를 식별한다. launcher가 1:1 중계를 깨지 않으려고 PID를 돌려주지 않는다.
+  2. NativePsec과 NetworkDeny를 토큰 관측만으로 인정한다. spec §4는 실측을 요구하므로 B-04에서 보강해야 한다.
+  3. 무결성 Low 요구는 spec에 없는 추가 조건이다.
+  4. plan의 `mxc.rs`·`lifecycle.rs` 분리는 하지 않았다.
+- 독립 리뷰:
+  - 1차: blocker 1(B1, 확인하지 않은 기능 보고), should-fix 6, nit 3. 모두 반영했고, 재검토에서 7건 해결, 2건 일부 해결, 1건(배포 이미지 해시)은 B-04로 미뤘다.
+  - 재검토 신규: should-fix 2(Hello 읽기 기한, Worker 전용 Job 연결 순서), nit 3. 연결 순서, 기한, 이미지 파일 DACL, 종료 코드 분리 4건을 반영했다. 남은 nit(같은 tick 종료 시각의 거짓 음성)은 B-04 측정 항목이다.
+  - 최종 수정분은 다시 독립 리뷰하지 않았고, 주 에이전트가 해당 코드만 직접 읽었다.
+- 검사(최종 수정 뒤, 같은 명령):
+  - run-checks C-02·C-03(44)·C-04(15)·C-06·C-07·C-11(1)·C-10 모두 exit 0(SHA-256 `470b2495b0b18046cd42fce6f68de4edaee302addc2792f038d50d084d3ec92d`).
+  - sandbox 순수 단위 테스트 13개 exit 0(`8ce2a1ba3e8f8e0c5557dd66a4f93e7279f2bc29b8fd9c61a8e52debcbf0b683`). 이 테스트는 plan의 C 목록에 없는 보조 검사다.
+  - C-05 Release 빌드 exit 0. codemode.exe `58e38aef16d9a9b8a25b5762f91f2f5a5a22ad402d8724dd24be25536b3d1bcb`, codemode-worker.exe `660ab6bdc633dbd6ee7e18d5308286ae57ff161bfaed722d2cfd93dac7ae5589`.
+  - C-08 doctor exit 3, `UnsupportedHost`(`02cddb8425d417f4b561e9f0919f96740b3b7ed7fd33a488dafba47946ea994d`).
+- B-04에서만 확인할 수 있는 UNKNOWN:
+  - PSEC Worker가 외부 Job을 상속하는지. conhost나 PSEC helper가 활성 2에 들어가는지. launcher와 mxc-sdk가 128 MiB 안에서 동작하는지.
+  - Host가 AppContainer Worker를 열고, 중첩 Job에 넣고, 토큰과 `GetProcessMitigationPolicy`를 조회할 수 있는지. 조회할 수 없으면 Ready는 항상 거부된다.
+  - Worker가 AppContainer 안에서 ImageLoad 완화와 `SetDefaultDllDirectories`를 적용할 수 있는지.
+  - 실제 토큰에서 정할 그룹·권한 허용 목록. Microsoft 계정 그룹 S-1-11-96-*은 현재 거부한다.
+  - readonly 재개방 목록이 System32로 충분한지. 루트 deny 아래 재개방이 동작하는지. 드라이브 루트 deny를 PSEC가 받는지. 문자 없는 볼륨, 폴더 마운트, UNC 경로를 어떻게 다룰지.
+  - 빈 `LOCALAPPDATA`와 `SystemRoot`만 있는 환경으로 SDK가 동작하는지. SDK가 Worker 파이프 쓰기 끝을 닫는지.
+  - 같은 tick 종료 시각 때문에 정상 실행이 거짓 음성으로 판정되는 빈도. `resources_released` 판정 기준. Release Worker의 정적 import 목록.
+- 남은 B-03(3차 조각): Worker 프로토콜 루프와 native fixture, conformance 명령, `tests/native_conformance.rs`, fixture manifest. 업데이트 전에는 컴파일과 순수 검사까지만 한다.
 
 ## 다음 작업
 

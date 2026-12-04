@@ -83,6 +83,7 @@ impl Fake {
 
 impl Backend for Fake {
     type Process = u32;
+    type Output = std::io::Empty;
 
     fn now(&mut self) -> Duration {
         self.clock
@@ -105,6 +106,9 @@ impl Backend for Fake {
     fn observe(&mut self, _: &u32) -> Observation {
         self.clock += self.observe_cost;
         self.seen.clone()
+    }
+    fn take_output(&mut self, _: &mut u32) -> Option<std::io::Empty> {
+        Some(std::io::empty())
     }
     fn deliver(&mut self, _: &mut u32, frame: &[u8], _: Duration) -> RunOutcome {
         self.clock += self.run_cost;
