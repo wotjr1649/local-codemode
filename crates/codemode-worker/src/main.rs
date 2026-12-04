@@ -1,19 +1,262 @@
+//! 고정 Worker: 이미지 로딩 완화 → Hello → Start 하나 → 컴파일된 native fixture → Result/Error 하나 → 종료.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-use codemode_protocol::ErrorCode;
+use std::io::{self, Read, Write};
 use std::process::ExitCode;
+
+use codemode_protocol::{
+    Envelope, ErrorBody, ErrorCode, FrameReader, Message, Output, Payload, RunId, Side, Stage,
+    WireError, decode, encode, limits, write_frame,
+};
 
 #[cfg(windows)]
 mod mitigation;
+mod native_fixture;
+
+const BUILD_ID: &str = concat!("codemode-worker/", env!("CARGO_PKG_VERSION"));
 
 fn main() -> ExitCode {
-    let error = ErrorCode::VerificationFailed;
-    // 프레임을 읽기 전에 적용한다(D-3). 실패하면 아무것도 읽지 않고 끝낸다.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let run_id = match args.as_slice() {
+        [helper] if helper == native_fixture::CHILD_HELPER => return ExitCode::SUCCESS,
+        [run_id] => RunId::parse(run_id),
+        _ => return ExitCode::FAILURE,
+    };
+    let Ok(run_id) = run_id else {
+        return ExitCode::FAILURE;
+    };
     #[cfg(windows)]
     if let Err(cause) = mitigation::apply() {
-        eprintln!("{error:?}: 이미지 로딩 완화를 적용하지 못했습니다: {cause}");
+        eprintln!("VerificationFailed: 이미지 로딩 완화를 적용하지 못했습니다: {cause}");
         return ExitCode::FAILURE;
     }
-    eprintln!("{error:?}: 전용 IPC와 격리 감독이 구현되기 전에는 Worker를 실행할 수 없습니다.");
-    ExitCode::FAILURE
+    #[cfg(windows)]
+    if let Err(cause) = mitigation::stop_std_inheritance() {
+        eprintln!("VerificationFailed: 표준 핸들의 상속을 끄지 못했습니다: {cause}");
+        return ExitCode::FAILURE;
+    }
+    match serve(&run_id, io::stdin().lock(), &mut io::stdout().lock()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Hello를 쓰고 Start 프레임 하나만 읽어 처리한 뒤 종료 메시지 하나를 쓴다.
+fn serve(run_id: &RunId, input: impl Read, out: &mut impl Write) -> Result<(), WireError> {
+    let hello = Message::Hello {
+        worker_build_id: BUILD_ID.to_owned(),
+    };
+    send(out, &frame(run_id, 0, hello)?)?;
+    let reply = match read_start(run_id, input) {
+        Ok(payload) => dispatch(run_id, payload),
+        Err(e) => Err(body(e.code(), Stage::Ready, &e.to_string())),
+    };
+    let message = match reply {
+        Ok(value) => Message::Result {
+            output: Output {
+                value,
+                content: Vec::new(),
+            },
+        },
+        Err(error) => Message::Error(error),
+    };
+    // 결과가 프레임 한도를 넘으면 결과 대신 한도 오류를 보낸다.
+    let last = frame(run_id, 1, message).or_else(|e| {
+        frame(
+            run_id,
+            1,
+            Message::Error(body(e.code(), Stage::Running, "result not encodable")),
+        )
+    })?;
+    send(out, &last)
+}
+
+/// Host→Worker 입력은 M0에서 Start 하나뿐이므로 누계도 프레임 하나로 묶는다.
+fn read_start(run_id: &RunId, input: impl Read) -> Result<Payload, WireError> {
+    let mut reader = FrameReader::new(input, limits::MAX_FRAME, 4 + u64::from(limits::MAX_FRAME));
+    let bytes = reader.read_frame()?.ok_or(WireError::Truncated)?;
+    let envelope = decode(&bytes, Side::Host)?;
+    if envelope.run_id != *run_id || envelope.seq != 0 {
+        return Err(WireError::Order("start"));
+    }
+    match envelope.message {
+        Message::Start { payload } => Ok(payload),
+        _ => Err(WireError::Order("expected Start")),
+    }
+}
+
+fn dispatch(run_id: &RunId, payload: Payload) -> Result<codemode_protocol::Json, ErrorBody> {
+    let Payload::NativeFixture { fixture_id, input } = payload else {
+        return Err(body(
+            ErrorCode::InvalidRequest,
+            Stage::Running,
+            "native worker runs fixtures only",
+        ));
+    };
+    let frame_len = |value: &codemode_protocol::Json| {
+        let output = Output {
+            value: value.clone(),
+            content: Vec::new(),
+        };
+        frame(run_id, 1, Message::Result { output })
+            .ok()
+            .map(|f| f.len())
+    };
+    let cx = native_fixture::Context {
+        run_id: run_id.as_str(),
+        frame_len: &frame_len,
+    };
+    native_fixture::run(&fixture_id, &input, &cx)
+        .map_err(|(code, message)| body(code, Stage::Running, message))
+}
+
+fn body(code: ErrorCode, stage: Stage, message: &str) -> ErrorBody {
+    ErrorBody {
+        code,
+        stage,
+        message: message.to_owned(),
+    }
+}
+
+fn frame(run_id: &RunId, seq: u32, message: Message) -> Result<Vec<u8>, WireError> {
+    let envelope = Envelope {
+        run_id: run_id.clone(),
+        seq,
+        message,
+    };
+    encode(&envelope, Side::Worker)
+}
+
+fn send(out: &mut impl Write, frame: &[u8]) -> Result<(), WireError> {
+    write_frame(out, frame, limits::MAX_FRAME)?;
+    out.flush().map_err(|e| WireError::Io(e.kind()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use codemode_protocol::Json;
+
+    fn run_id() -> RunId {
+        RunId::parse("0123456789abcdef0123456789abcdef").unwrap()
+    }
+
+    /// Host 쪽 Start 프레임을 만든다.
+    fn start(run: &RunId, seq: u32, payload: Payload) -> Vec<u8> {
+        let envelope = Envelope {
+            run_id: run.clone(),
+            seq,
+            message: Message::Start { payload },
+        };
+        let mut wire = Vec::new();
+        write_frame(
+            &mut wire,
+            &encode(&envelope, Side::Host).unwrap(),
+            limits::MAX_FRAME,
+        )
+        .unwrap();
+        wire
+    }
+
+    fn served(input: &[u8]) -> Vec<Message> {
+        let mut out = Vec::new();
+        serve(&run_id(), input, &mut out).unwrap();
+        let mut reader = FrameReader::new(out.as_slice(), limits::MAX_FRAME, u64::MAX);
+        let mut messages = Vec::new();
+        while let Some(bytes) = reader.read_frame().unwrap() {
+            let envelope = decode(&bytes, Side::Worker).unwrap();
+            assert_eq!(envelope.seq as usize, messages.len());
+            messages.push(envelope.message);
+        }
+        messages
+    }
+
+    fn fixture(id: &str, input: &str) -> Payload {
+        Payload::NativeFixture {
+            fixture_id: id.to_owned(),
+            input: codemode_protocol::parse(input.as_bytes()).unwrap(),
+        }
+    }
+
+    fn error_code(message: &Message) -> ErrorCode {
+        match message {
+            Message::Error(body) => body.code,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn hello_then_one_fixture_result() {
+        let msgs = served(&start(
+            &run_id(),
+            0,
+            fixture("smoke", r#"{"echo":"a","n":3}"#),
+        ));
+        assert!(
+            matches!(&msgs[0], Message::Hello { worker_build_id } if worker_build_id == BUILD_ID)
+        );
+        let Message::Result { output } = &msgs[1] else {
+            panic!("{:?}", msgs[1]);
+        };
+        assert_eq!(
+            output.value,
+            codemode_protocol::parse(br#"{"echo":"a","sum":6}"#).unwrap()
+        );
+        assert_eq!(msgs.len(), 2);
+    }
+
+    #[test]
+    fn malformed_or_foreign_start_gets_protocol_error() {
+        let other = RunId::parse("ffffffffffffffffffffffffffffffff").unwrap();
+        let smoke = || fixture("smoke", r#"{"echo":"a","n":3}"#);
+        let cases: [(Vec<u8>, ErrorCode); 5] = [
+            (Vec::new(), ErrorCode::VerificationFailed),
+            (vec![0, 0, 0, 2, b'{'], ErrorCode::VerificationFailed),
+            (
+                (limits::MAX_FRAME + 1).to_be_bytes().to_vec(),
+                ErrorCode::ResourceLimitExceeded,
+            ),
+            (start(&other, 0, smoke()), ErrorCode::VerificationFailed),
+            (start(&run_id(), 1, smoke()), ErrorCode::VerificationFailed),
+        ];
+        for (input, code) in cases {
+            let msgs = served(&input);
+            assert_eq!(msgs.len(), 2);
+            assert_eq!(error_code(&msgs[1]), code);
+        }
+    }
+
+    #[test]
+    fn unknown_fixture_and_javascript_are_invalid_requests() {
+        for payload in [
+            fixture("no-such-fixture", "{}"),
+            Payload::Javascript {
+                code: "1".to_owned(),
+                input: Json::Null,
+            },
+        ] {
+            let msgs = served(&start(&run_id(), 0, payload));
+            assert_eq!(error_code(&msgs[1]), ErrorCode::InvalidRequest);
+        }
+    }
+
+    #[test]
+    fn output_probe_overruns_worker_output_budget_by_at_most_4_kib() {
+        let mut out = Vec::new();
+        serve(
+            &run_id(),
+            start(&run_id(), 0, fixture("budget-output", "{}")).as_slice(),
+            &mut out,
+        )
+        .unwrap();
+        let total = out.len() as u64;
+        assert!(total > limits::MAX_WORKER_OUTPUT && total <= limits::MAX_WORKER_OUTPUT + 4096);
+        let mut reader =
+            FrameReader::new(out.as_slice(), limits::MAX_FRAME, limits::MAX_WORKER_OUTPUT);
+        assert!(reader.read_frame().unwrap().is_some());
+        assert_eq!(reader.read_frame(), Err(WireError::BudgetExceeded));
+    }
 }

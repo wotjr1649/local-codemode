@@ -1,5 +1,7 @@
 use std::process::ExitCode;
 
+#[cfg(windows)]
+mod conformance;
 mod doctor;
 
 fn main() -> ExitCode {
@@ -12,9 +14,15 @@ fn main() -> ExitCode {
     {
         ["doctor", "--json"] => doctor::run(),
         #[cfg(windows)]
-        [codemode_sandbox::windows::launcher::MODE] => codemode_sandbox::windows::launcher::run(),
+        ["conformance", "--case", case, "--manifest", manifest] => conformance::run(case, manifest),
+        #[cfg(windows)]
+        [codemode_sandbox::windows::launcher::MODE, run_id] => {
+            codemode_sandbox::windows::launcher::run(run_id)
+        }
         _ => {
-            eprintln!("usage: codemode doctor --json");
+            eprintln!(
+                "usage: codemode doctor --json\n       codemode conformance --case ID --manifest PATH"
+            );
             ExitCode::from(2)
         }
     }

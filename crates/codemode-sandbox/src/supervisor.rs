@@ -56,8 +56,12 @@ pub trait Backend {
     /// Native 계층이 실제로 강제할 수 있다고 확인한 기능.
     fn capabilities(&mut self) -> Vec<Capability>;
     fn prepare(&mut self, policy: &Policy) -> Result<(), Fault>;
-    /// 고정 Worker 이미지만 payload 없이 생성한다.
-    fn spawn_fixed_worker(&mut self, policy: &Policy) -> Result<Self::Process, Fault>;
+    /// 고정 Worker 이미지만 payload 없이 생성한다. run_id는 Worker Hello의 귀속에만 쓴다.
+    fn spawn_fixed_worker(
+        &mut self,
+        policy: &Policy,
+        run_id: &RunId,
+    ) -> Result<Self::Process, Fault>;
     fn observe(&mut self, process: &Self::Process) -> Observation;
     /// 출력 채널을 한 번만 넘긴다.
     fn take_output(&mut self, process: &mut Self::Process) -> Option<Self::Output>;
@@ -93,6 +97,13 @@ pub struct IsolatedWorker<P> {
     /// 이 Worker가 속한 실행. run은 같은 run_id의 HostSession만 받는다.
     run_id: RunId,
     used: bool,
+}
+
+impl<P> IsolatedWorker<P> {
+    /// Host 관측(Job 지표 등)을 위한 읽기 전용 접근. 수명주기 단계를 건너뛰는 경로는 주지 않는다.
+    pub fn process(&self) -> &P {
+        &self.process
+    }
 }
 
 /// Host가 Ready를 확인한 Worker. run에 한 번만 넘길 수 있다.
@@ -183,7 +194,7 @@ impl<B: Backend> Sandbox<B> {
         }
         let process = self
             .backend
-            .spawn_fixed_worker(&prepared.policy)
+            .spawn_fixed_worker(&prepared.policy, &prepared.run_id)
             .map_err(|f| fault(f, Stage::Bootstrapping))?;
         Ok(IsolatedWorker {
             process,

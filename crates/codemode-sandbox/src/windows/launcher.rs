@@ -28,6 +28,7 @@ use windows_sys::Win32::System::Threading::{
 use super::job::Job;
 use super::{check, owned, policy, process};
 use crate::Policy;
+use codemode_protocol::RunId;
 
 /// Host만 쓰는 내부 모드 인자. 공개 사용법에 싣지 않는다.
 pub const MODE: &str = "__codemode-launcher";
@@ -54,7 +55,7 @@ pub(super) struct Launcher {
 }
 
 /// 같은 attribute list의 JOB_LIST·HANDLE_LIST로 launcher를 외부 Job 안에서 만들고 pipe 3개만 상속한다.
-pub(super) fn start(outer: &Job) -> io::Result<Launcher> {
+pub(super) fn start(outer: &Job, run_id: &RunId) -> io::Result<Launcher> {
     // SAFETY: 현재 프로세스 의사 핸들은 닫을 필요가 없다.
     let image = process::image_path(unsafe { GetCurrentProcess() })?;
     let dir = image
@@ -95,7 +96,7 @@ pub(super) fn start(outer: &Job) -> io::Result<Launcher> {
     let mut command: Vec<u16> = "\""
         .encode_utf16()
         .chain(image.as_os_str().encode_wide())
-        .chain(format!("\" {MODE}").encode_utf16())
+        .chain(format!("\" {MODE} {}", run_id.as_str()).encode_utf16())
         .chain(Some(0))
         .collect();
     // 명시 최소 환경. shortcut: SDK가 SystemRoot 밖에 필요로 하는 값은 B-04에서 확인한다.
@@ -139,14 +140,17 @@ pub(super) fn start(outer: &Job) -> io::Result<Launcher> {
     })
 }
 
-/// launcher 진입점. 인자를 받지 않으며 고정 Worker와 고정 정책만 쓴다.
-pub fn run() -> ExitCode {
+/// launcher 진입점. 인자는 Host가 발급한 run ID 하나뿐이며 고정 Worker와 고정 정책만 쓴다.
+pub fn run(run_id: &str) -> ExitCode {
+    let Ok(run_id) = RunId::parse(run_id) else {
+        return ExitCode::from(EXIT_SETUP_FAILED);
+    };
     let mxc = super::mxc_facts();
     if !(mxc.psec_api_present && mxc.deny_paths) {
         return ExitCode::from(EXIT_NOT_ENFORCEABLE);
     }
     // 거부 목록·이미지와 그 디렉터리의 DACL 확인을 포함한다.
-    let request = match policy::worker_request() {
+    let request = match policy::worker_request(&run_id) {
         Ok(request) => request,
         Err(e) if e.kind() == io::ErrorKind::Unsupported => {
             return ExitCode::from(EXIT_NOT_ENFORCEABLE);

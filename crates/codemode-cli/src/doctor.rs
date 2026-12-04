@@ -6,7 +6,7 @@ use std::process::ExitCode;
 use codemode_protocol::Json;
 use codemode_sandbox::Policy;
 
-fn text(s: impl Into<String>) -> Json {
+pub(crate) fn text(s: impl Into<String>) -> Json {
     Json::String(s.into())
 }
 
@@ -14,7 +14,7 @@ fn opt(s: Option<impl Into<String>>) -> Json {
     s.map_or(Json::Null, text)
 }
 
-fn obj(pairs: Vec<(&str, Json)>) -> Json {
+pub(crate) fn obj(pairs: Vec<(&str, Json)>) -> Json {
     Json::Object(pairs.into_iter().map(|(k, v)| (k.to_owned(), v)).collect())
 }
 

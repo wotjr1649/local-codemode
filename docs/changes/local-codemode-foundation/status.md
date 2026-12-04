@@ -13,6 +13,7 @@
 - 사용자 선택(2026-12-04, 5차): Codex desktop 앱 B-01은 반자동(딥링크+사용자 전송)으로 진행, B-00b 신뢰 목록 승인, B-03 시작, B-00b 변경 로컬 커밋.
 - 사용자 선택(2026-12-04, 6차): B-03 1차 조각 로컬 커밋, 2차 조각(외부 Job·launcher·Worker 완화) 진행. 업데이트 전이므로 컴파일과 순수 검사까지만 한다.
 - 사용자 선택(2026-12-04, 7차): B-03 2차 조각 로컬 커밋, 3차 조각(Worker 프로토콜 루프·fixture·conformance) 진행. 업데이트 전이므로 컴파일과 순수 검사까지만 한다.
+- 사용자 선택(2026-12-04, 8차): B-03 3차 조각 로컬 커밋, B-04 설계 보완안(세 기능의 실행별 관측, spec과 다른 점, 미구현 case) 작성. 승인 전에는 반영하지 않는다.
 - B-01 역조건 실패에 대해 사용자가 AGENTS.md 보강을 선택했다(아래 B-01 절).
 - B-03 이후 구현·실행은 별도 허용 범위를 확인한다. 실행 증거 receipt는 unknown이며 Native 검증 성공을 뜻하지 않는다.
 
@@ -28,7 +29,7 @@
 | B-01 Host 수용 | 부분 PASS | Codex CLI exec, Codex 대화형(루트/member, 질문별 새 세션), Codex desktop 앱(루트, 질문별 새 대화), Claude Code 조합은 자동 로딩과 대표/역조건/대조군 PASS. 표준 사용자 토큰 조건은 NOT_RUN |
 | B-02 | PASS | C-03 44개·C-04 14개·C-07 통과. fake backend 결과는 OS/PSEC 증거가 아님 |
 | B-03 설계 개정 | 승인(2026-12-04) | spec-8·plan-4·workspace-7. 외부 Job+launcher, stdio IPC, 텔레메트리 빈 값 강제, [D-1] Host 토큰(구분 없이 허용, Worker 토큰 검사), [D-2] 파일 암묵 읽기 기준, [D-3] 이미지 로딩 완화. 독립 감사 1차(opus, 읽기 전용)의 blocker 2·should-fix 9·nit 3을 반영했다. 같은 감사자의 2차 재확인에서 남은 should-fix 2·nit 3도 반영했으며, 3차 재확인은 하지 않았다. |
-| B-03 | 2차 조각 완료 | probe·doctor, 텔레메트리 빈 값 입력, 외부 Job·launcher·Worker 전용 Job·Worker 완화(컴파일과 순수 검사만). 검사 exit 0, C-08은 UnsupportedHost로 거부(기대). Worker 프로토콜 루프·fixture·conformance는 미구현, spec과 다른 점 4건(아래 B-03 절) |
+| B-03 | 업데이트 전 범위 완료 | probe·doctor, 텔레메트리 빈 값 입력, 외부 Job·launcher·Worker 전용 Job·Worker 완화, Worker 프로토콜 루프·fixture·conformance(컴파일과 순수 검사만). 검사 exit 0, C-08은 UnsupportedHost로 거부(기대), C-09 NOT_RUN. 세 기능의 관측 방법 미정이라 Ready 불가, spec과 다른 점 4건, 미구현 case 2개(아래 B-03 절) |
 | B-04 이후 | NOT_RUN/BLOCKED | SDK 통합·Native adapter·doctor/conformance·Native/무전송·Host 중첩·지원표 미검증 |
 
 CLI는 MissingCapability, Worker는 VerificationFailed로 실패한다. Native/JS/MCP 구현이나 격리 완료를 뜻하지 않는다. 마지막 OS 관측은 Professional 25H2 26200.8873 x64이며 재측정하지 않았다. 업데이트 후 정확한 OS/edition/build/CPU/Host를 재확인하기 전 정상 Native 기동은 BLOCKED다.
@@ -292,7 +293,56 @@ B-03 전 설계 개정 후보(사용자 결정·spec/plan 개정과 재승인 �
   - readonly 재개방 목록이 System32로 충분한지. 루트 deny 아래 재개방이 동작하는지. 드라이브 루트 deny를 PSEC가 받는지. 문자 없는 볼륨, 폴더 마운트, UNC 경로를 어떻게 다룰지.
   - 빈 `LOCALAPPDATA`와 `SystemRoot`만 있는 환경으로 SDK가 동작하는지. SDK가 Worker 파이프 쓰기 끝을 닫는지.
   - 같은 tick 종료 시각 때문에 정상 실행이 거짓 음성으로 판정되는 빈도. `resources_released` 판정 기준. Release Worker의 정적 import 목록.
-- 남은 B-03(3차 조각): Worker 프로토콜 루프와 native fixture, conformance 명령, `tests/native_conformance.rs`, fixture manifest. 업데이트 전에는 컴파일과 순수 검사까지만 한다.
+- 남은 B-03: 3차 조각에서 이어 간다(아래).
+
+## B-03 3차 조각: Worker 프로토콜 루프·fixture·conformance
+
+2026-12-04 18:01–18:31. 사용자 선택(7차)으로 진행했다. 구현은 하위 에이전트, 검토는 별도 독립 리뷰 에이전트가 맡았다. 만든 바이너리, Job, 프로세스는 실행하거나 생성하지 않았고, Native case는 하나도 실행하지 않았다.
+
+- 변경:
+  - Worker `main.rs`: 완화 적용 → 표준 핸들 상속 해제 → Hello(seq 0) → Start 1개 → 컴파일된 fixture → Result 또는 Error(seq 1) → 종료. javascript payload와 알 수 없는 fixture는 OS 접근 전에 `InvalidRequest`.
+  - Worker `src/native_fixture.rs` 추가. fixture는 smoke, file-canary, network-loopback, child-deny, budget-memory, budget-output, cancel-timeout이며 각자 자체 상한이 있다.
+  - sandbox: `spawn_fixed_worker(&RunId)`(run ID는 소문자 hex 32자로 검증해 launcher와 PSEC 명령줄에 전달), `IsolatedWorker::process()`, Job 지표 조회.
+  - CLI: `conformance --case ID --manifest PATH`, `src/conformance.rs`, `tests/native_conformance.rs`(`#[ignore]`와 `CODEMODE_NATIVE_CONFORMANCE=1`가 둘 다 있어야 실행).
+  - windows-sys feature `Win32_Security_Cryptography` 추가(선언만). Cargo.lock 변화 없음(SHA-256 `0c05960fd049cfb37445a90a8ac832a387ee6b8ead828aa93e439520b4ecbe4d`).
+  - C-09 manifest `.local/config/native-fixtures.json`(git 제외, SHA-256 `4a160b9be04a30a2c7730a4763f589c0ac2ec3649d745556b0c9fbfd84508163`). 컴파일된 case 표와 다르면 거부하므로 독립 통제가 아니다. plan §7이 말하는 fixture 해시, 자체 상한, receiver 목록은 아직 담지 않는다.
+- conformance 동작:
+  - manifest 확인과 probe를 먼저 하고, 거부되면 디렉터리·receiver·프로세스를 만들기 전에 끝낸다.
+  - Hello를 읽은 뒤 `verify_ready`를 부른다. canary는 저장소 루트의 `.local/runs/RUN_ID/`에만 두고, 부모 경로의 리다이렉트를 생성 전에 확인하며, 모든 경로에서 정리한다.
+  - Host가 회수 전에 Job 지표를 읽는다. child-deny는 외부 Job 2와 Worker Job 1, budget-memory는 최대 commit이 112 MiB 초과 128 MiB 이하인지 본다.
+  - 판정 순서:
+    1. 정리 실패, 남은 합성 대상, 실행 수 불일치 → mismatched
+    2. Worker를 만든 실행의 관측이 기대와 모순 → mismatched
+    3. 준비 불가 → blocked
+    4. Worker 생성 전 sandbox 거부 → refused, 그 밖의 실패 → blocked
+    5. 회수 미확인 또는 Host 지표 없음 → blocked
+    6. 그 밖 → matched
+    보고서는 matched가 관문 PASS가 아니라고 적는다.
+- 현재 상태: `OBSERVABLE`에 세 기능이 없으므로 모든 case가 probe에서 `refused`로 끝난다(예상 동작). `terminate`가 `resources_released`를 확인하지 못하므로, B-04 전에는 matched가 나올 수 없다.
+- 구현하지 않은 것(plan §7 대비):
+  - `ipc-handles`, `lifecycle-fault`(별도 Host와 독립 controller 필요).
+  - child-deny의 launcher 먼저 종료 변형(1초 지연).
+  - file-canary의 공유 ACL·link 변형(보고서에 N-02 일부 미증명으로 표시).
+  - manifest의 fixture·이미지 해시(B-04 provenance).
+- plan과 다른 점: budget을 Worker 2개(메모리, 출력)로 나눴다. 출력 거부 프레임이 메모리 보고를 지우지 않게 하기 위해서다. 게이트 testsuite `native_conformance.rs`는 `jobrun`을 거치지 않는 편의 래퍼이고, 기록 기준은 C-09 명령이다.
+- 독립 리뷰:
+  - 1차: blocker 1(실제 manifest의 `§`를 covers 검사가 거부해 모든 case가 invalid. 주 에이전트의 단위 테스트 실행에서도 같은 실패가 나왔다), should-fix 4, nit 5.
+  - 재검토: 대부분 해결. 새 should-fix 1(실제 위반을 blocked로 가림)과 nit 4.
+  - 주 에이전트 검토: 두 fixture case에서 blocked가 다른 fixture의 위반을 가리는 같은 계열 결함 1.
+  - 모두 반영했다. 마지막 두 수정은 다시 독립 리뷰하지 않았고, 주 에이전트가 판정 코드를 직접 읽었다.
+- 검사(최종 수정 뒤):
+  - run-checks C-02·C-03(44)·C-04(15)·C-06·C-07·C-11(1)·C-10 모두 exit 0(`43a483fd654959c55e67e296ba2ffd0def590dc654041f2040b43727f896bace`).
+  - 순수 단위 테스트 cli 6·sandbox 13·worker 10개 exit 0(`1938e6d5f1aaffa87008d76ef6ff7b30ab50fc8ffd2c75777927848c735dbb96`). plan의 C 목록에 없는 보조 검사다.
+  - 게이트된 Native 테스트는 `--no-run`으로 컴파일만 했다(exit 0).
+  - C-05 Release exit 0. codemode.exe `d0a61cb767118b3c9ad83dffdc92f2668c77198c26c231fc8228cb30fe979700`, codemode-worker.exe `de59656886b77968677ce1fa2fe9ec622782b322935f1e8de90af7addf3db454`.
+  - C-08 doctor exit 3, `UnsupportedHost`(`02cddb8425d417f4b561e9f0919f96740b3b7ed7fd33a488dafba47946ea994d`).
+  - C-09는 실행하지 않았다(NOT_RUN).
+- B-04에서 확인할 UNKNOWN(2차 조각 목록에 더해):
+  - 활성 한도로 거부된 자식이 `TotalProcesses`를 올리는지(`TotalTerminatedProcesses`도 기록). 올린다면 child-deny가 거짓 mismatched가 된다.
+  - 외부 Job의 최대 commit이 Worker 할당을 예상대로 반영하는지, 128 MiB 한도에서 `try_reserve`가 실패하는지, Worker 기본 commit.
+  - 격리된 UDP `send_to`가 실패하는지 조용히 버려지는지(현재 기대는 실패).
+  - 표준 핸들 상속 해제가 SDK 중계에 영향을 주는지, std `Command`의 핸들 상속.
+  - 실제 실행에서 canary와 receiver 정리.
 
 ## 다음 작업
 
@@ -300,7 +350,7 @@ devflow 단계는 build이고 증거 receipt는 unknown이다. 이 change의 실
 
 1. 사용자 결정 완료(2026-12-04): [D-1] 구분 없이 허용, 개정안 승인. `change-check` 명령이 현재 환경에서 발견되지 않아 개정 뒤 devflow 상태 재확인은 NOT_RUN이다. 승인 뒤 감사 binding을 현재 해시로 다시 결합해야 build로 돌아간다.
 2. 사용자 조작: 일반 권한 토큰 확인, Windows Update(26200.9278 이상).
-3. B-03 구현(`.cargo/config.toml` 먼저)과 C-02–C-07·C-10·C-11, C-05/C-08.
+3. B-03 업데이트 전 범위는 완료했다(아래 B-03 절). 남은 설계 항목: FileDefaultDeny·DedicatedIpcOnly·NoHandleInheritance를 실행마다 관측하는 방법, spec과 다른 점 4건, 미구현 case 2개(`ipc-handles`, `lifecycle-fault`), launcher 먼저 종료 변형. 정하려면 spec·plan 개정과 사용자 승인이 필요하다.
 4. 업데이트 후 B-04(N-01–07) → B-05(N-08/09) → B-06 정산.
 
 사용자 결정이 필요한 정책은 UI 선택식으로 질문한다.

@@ -131,6 +131,14 @@ impl Job {
         })
     }
 
+    /// Job 안 프로세스 하나가 쓴 최대 commit(바이트).
+    pub fn peak_process_memory(&self) -> io::Result<usize> {
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        // SAFETY: 정보 종류와 구조체가 일치한다.
+        unsafe { self.query(JobObjectExtendedLimitInformation, &mut info) }?;
+        Ok(info.PeakProcessMemoryUsed)
+    }
+
     /// 모든 프로세스를 끝내고 deadline 안에 Job이 비었는지 확인한다.
     pub fn terminate_and_wait(&self, deadline: Duration) -> io::Result<bool> {
         let until = Instant::now() + deadline;

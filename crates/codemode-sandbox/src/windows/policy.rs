@@ -24,6 +24,7 @@ use windows_sys::Win32::System::SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 use super::check;
+use codemode_protocol::RunId;
 
 pub const WORKER_IMAGE: &str = "codemode-worker.exe";
 
@@ -44,7 +45,7 @@ pub fn worker_image() -> io::Result<PathBuf> {
 /// 호출 시점의 OS 상태로 요청을 만든다. 조립할 수 없거나 다시 여는 이미지 디렉터리를 앱 패키지가 바꿀 수
 /// 있으면 거부한다(D-2, D-3).
 /// 정책상 강제할 수 없는 거부는 ErrorKind::Unsupported, 그 밖의 오류는 준비 실패다.
-pub fn worker_request() -> io::Result<ContainerRequest> {
+pub fn worker_request(run_id: &RunId) -> io::Result<ContainerRequest> {
     let image = worker_image()?;
     let dir = image
         .parent()
@@ -57,7 +58,7 @@ pub fn worker_request() -> io::Result<ContainerRequest> {
             ));
         }
     }
-    request(&image, &windows_dir()?, volume_roots()?)
+    request(&image, &windows_dir()?, volume_roots()?, run_id)
         .ok_or_else(|| refuse("worker request cannot be built"))
 }
 
@@ -126,7 +127,13 @@ unsafe fn ace(acl: *const ACL, index: u32) -> io::Result<(u32, String, u32)> {
 }
 
 /// 순수 조립. 상대 경로·드라이브 루트의 이미지·비UTF-8 경로·빈 거부 목록은 None이다.
-pub fn request(worker: &Path, windows: &Path, roots: Vec<String>) -> Option<ContainerRequest> {
+/// Worker 인자는 Hello 귀속용 run ID 하나뿐이다.
+pub fn request(
+    worker: &Path,
+    windows: &Path,
+    roots: Vec<String>,
+    run_id: &RunId,
+) -> Option<ContainerRequest> {
     let dir = worker.parent().filter(|d| d.parent().is_some())?;
     if !worker.is_absolute() || !windows.is_absolute() || roots.is_empty() {
         return None;
@@ -144,7 +151,7 @@ pub fn request(worker: &Path, windows: &Path, roots: Vec<String>) -> Option<Cont
     config.capabilities = Vec::new();
     let deny = Some(NetworkAction::Deny);
     Some(ContainerRequest {
-        command: format!("\"{image}\""),
+        command: format!("\"{image}\" {}", run_id.as_str()),
         filesystem: Some(FilesystemPolicy {
             readwrite_paths: Vec::new(),
             readonly_paths: vec![dir.clone(), system32],
@@ -210,13 +217,17 @@ mod tests {
 
     fn build(worker: &str, roots: &[&str]) -> Option<ContainerRequest> {
         let roots = roots.iter().map(|r| r.to_string()).collect();
-        request(Path::new(worker), Path::new(r"C:\Windows"), roots)
+        let run = RunId::parse("0123456789abcdef0123456789abcdef").unwrap();
+        request(Path::new(worker), Path::new(r"C:\Windows"), roots, &run)
     }
 
     #[test]
     fn request_denies_volumes_and_reopens_only_image_and_system32() {
         let r = build(r"D:\app\bin\codemode-worker.exe", &[r"C:\", r"D:\"]).unwrap();
-        assert_eq!(r.command, r#""D:\app\bin\codemode-worker.exe""#);
+        assert_eq!(
+            r.command,
+            r#""D:\app\bin\codemode-worker.exe" 0123456789abcdef0123456789abcdef"#
+        );
         let fs = r.filesystem.unwrap();
         assert_eq!(fs.denied_paths, [r"C:\", r"D:\"]);
         assert_eq!(fs.readonly_paths, [r"D:\app\bin", r"C:\Windows\System32"]);

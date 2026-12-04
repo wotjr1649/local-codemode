@@ -98,7 +98,7 @@ impl Backend for Fake {
         self.clock += self.prepare_cost;
         self.prepare
     }
-    fn spawn_fixed_worker(&mut self, _: &Policy) -> Result<u32, Fault> {
+    fn spawn_fixed_worker(&mut self, _: &Policy, _: &RunId) -> Result<u32, Fault> {
         self.spawn?;
         self.spawned += 1;
         Ok(self.spawned)

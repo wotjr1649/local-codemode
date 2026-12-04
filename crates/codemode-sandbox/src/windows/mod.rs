@@ -16,14 +16,17 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use codemode_protocol::limits;
+use codemode_protocol::{RunId, limits};
 
 use windows_sys::Win32::Foundation::{ERROR_SUCCESS, HANDLE};
+use windows_sys::Win32::Security::Cryptography::{
+    BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
+};
 use windows_sys::Win32::System::Registry::{
     HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegGetValueW,
 };
 use windows_sys::Win32::System::SystemInformation::{
-    IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64,
+    GlobalMemoryStatusEx, IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64, MEMORYSTATUSEX,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, IsWow64Process2};
 
@@ -110,6 +113,35 @@ const OBSERVABLE: [Capability; 6] = [
 /// 감독 대기 간격. 출력 예산 위반 표시를 이 간격으로 확인한다.
 const POLL: Duration = Duration::from_millis(20);
 
+/// Host가 발급하는 128비트 OS 난수 run ID(spec §6.1).
+pub fn new_run_id() -> io::Result<RunId> {
+    let mut bytes = [0u8; 16];
+    // SAFETY: 길이를 알려 준 지역 버퍼를 시스템 기본 RNG로 채운다.
+    let status = unsafe {
+        BCryptGenRandom(
+            std::ptr::null_mut(),
+            bytes.as_mut_ptr(),
+            bytes.len() as u32,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    if status != 0 {
+        return Err(io::Error::other("system RNG failed"));
+    }
+    Ok(RunId::from_bytes(bytes))
+}
+
+/// 지금 남은 commit 여유(바이트). budget case의 사전 검사용이다(plan §7).
+pub fn available_commit() -> io::Result<u64> {
+    let mut status = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: dwLength를 채운 지역 구조체만 넘긴다.
+    check(unsafe { GlobalMemoryStatusEx(&mut status) })?;
+    Ok(status.ullAvailPageFile)
+}
+
 pub struct WindowsBackend {
     started: Instant,
     /// prepare가 만든 (외부 Job, Worker 전용 Job). spawn이 가져간다.
@@ -146,6 +178,26 @@ pub struct WindowsWorker {
     /// stdout·stderr 배출 스레드가 예산 초과를 표시한다.
     violated: Arc<AtomicBool>,
     policy: Policy,
+}
+
+/// 실행 뒤 회수 전에 Host가 직접 읽은 Job 지표. None은 관측 실패다.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct JobMetrics {
+    /// 외부 Job 누적 프로세스 수(launcher 포함).
+    pub outer_total_processes: Option<u32>,
+    pub worker_total_processes: Option<u32>,
+    /// 외부 Job 안 프로세스 하나의 최대 commit(바이트).
+    pub peak_process_commit: Option<u64>,
+}
+
+impl WindowsWorker {
+    pub fn job_metrics(&self) -> JobMetrics {
+        JobMetrics {
+            outer_total_processes: self.outer.accounting().ok().map(|(total, _)| total),
+            worker_total_processes: self.worker_job.accounting().ok().map(|(total, _)| total),
+            peak_process_commit: self.outer.peak_process_memory().ok().map(|p| p as u64),
+        }
+    }
 }
 
 /// Backend 스레드가 계속 비운 Worker stdout. 결과가 pipe를 막지 않으므로 run이 deliver에서 기다려도
@@ -213,7 +265,11 @@ impl Backend for WindowsBackend {
         Ok(())
     }
 
-    fn spawn_fixed_worker(&mut self, policy: &Policy) -> Result<WindowsWorker, Fault> {
+    fn spawn_fixed_worker(
+        &mut self,
+        policy: &Policy,
+        run_id: &RunId,
+    ) -> Result<WindowsWorker, Fault> {
         let (outer, worker_job) = self.jobs.take().ok_or(Fault::SetupFailed)?;
         let deadlines = policy.deadlines();
         // 실패하면 외부 Job을 끝내고 비었는지 기다린다. 핸들 drop의 kill-on-close가 마지막 방어다.
@@ -221,7 +277,7 @@ impl Backend for WindowsBackend {
             let _ = outer.terminate_and_wait(deadlines.reap);
             fault
         };
-        let launcher = launcher::start(&outer).map_err(|_| fail(Fault::SetupFailed))?;
+        let launcher = launcher::start(&outer, run_id).map_err(|_| fail(Fault::SetupFailed))?;
         // 결과·진단은 spec §6에 따라 각각 1 MiB 예산이다. 넘치면 위반이다.
         let violated = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
