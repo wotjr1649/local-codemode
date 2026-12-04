@@ -145,6 +145,10 @@ impl HostSession {
         }
     }
 
+    pub fn run_id(&self) -> &RunId {
+        &self.run_id
+    }
+
     /// Worker 채널에서 decode한 envelope를 받는다. 위반은 기록되고 이후 모든 Worker 메시지를 거부한다.
     pub fn receive(&mut self, envelope: Envelope) -> Result<(), WireError> {
         let result = self.accept(envelope);
@@ -191,19 +195,22 @@ impl HostSession {
                 self.terminal = true;
                 self.stop();
             }
-            // Cancel과 경쟁해 이미 날아온 호출은 위반이 아니다. 전송하지 않고 버린다.
-            Message::ToolCall { .. } if self.cancel.is_some() => {}
-            Message::ToolCall { .. }
-                if self.phase == Phase::Running && self.profile.tool_calls == 0 =>
+            // Cancel과 경쟁해 이미 날아온 호출은 위반이 아니지만 순서·상한에는 포함하고, 전송하지 않고 버린다.
+            Message::ToolCall { call_id, .. }
+                if self.started && (self.phase == Phase::Running || self.cancel.is_some()) =>
             {
-                return Err(WireError::Order("tool call in M0"));
-            }
-            Message::ToolCall { call_id, .. } if self.phase == Phase::Running => {
+                if self.profile.tool_calls == 0 {
+                    return Err(WireError::Order("tool call in M0"));
+                }
                 if call_id != self.next_call {
                     return Err(WireError::Order("call_id"));
                 }
                 if call_id >= self.profile.tool_calls {
                     return Err(WireError::Limit("tool calls"));
+                }
+                if self.cancel.is_some() {
+                    self.next_call += 1;
+                    return Ok(());
                 }
                 self.calls.insert(
                     call_id,

@@ -223,6 +223,9 @@ pub fn decode(frame: &[u8], from: Side) -> Result<Envelope, WireError> {
 
 /// 보내는 프레임도 받는 쪽과 같은 검증(크기·깊이·schema·방향)을 통과해야 한다.
 pub fn encode(envelope: &Envelope, from: Side) -> Result<Vec<u8>, WireError> {
+    if !values_within_depth(&envelope.message) {
+        return Err(WireError::DepthExceeded);
+    }
     let bytes = obj(vec![
         ("version", num(PROTOCOL_VERSION)),
         ("run_id", text(envelope.run_id.as_str())),
@@ -537,6 +540,30 @@ fn error_json(body: &ErrorBody) -> Json {
         ("stage", text(body.stage.as_str())),
         ("message", text(&body.message)),
     ])
+}
+
+/// 직렬화는 clone과 재귀를 쓰므로, 파서를 거치지 않은 Host 값은 그 전에 반복문으로 깊이를 확인한다.
+fn values_within_depth(message: &Message) -> bool {
+    let values: Vec<&Json> = match message {
+        Message::Start { payload } => match payload {
+            Payload::NativeFixture { input, .. } | Payload::Javascript { input, .. } => vec![input],
+        },
+        Message::ToolCall { arguments, .. } => vec![arguments],
+        Message::ToolResult { outcome, .. } => match outcome {
+            CallOutcome::Response(result) => vec![result],
+            CallOutcome::RpcError {
+                data: Some(data), ..
+            } => vec![data],
+            _ => vec![],
+        },
+        Message::Result { output } => std::iter::once(&output.value)
+            .chain(output.content.iter())
+            .collect(),
+        _ => vec![],
+    };
+    values
+        .into_iter()
+        .all(|v| v.depth_within(limits::MAX_DEPTH))
 }
 
 fn message_json(message: &Message) -> Json {

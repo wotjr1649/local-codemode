@@ -4,8 +4,11 @@
 
 ## 현재 범위
 
-- 브랜치: codex/foundation-native-poc. 첫 부트스트랩 BASE: 0f4f2bce573ea399ad78214f36db5e2cff6a8470. 모든 작업 파일은 미추적 상태이며 stage/commit/push하지 않았다.
-- 현재 사용자 허용(2026-12-04): B-01 Host 지침 자동 로딩 검증, 통과 시 B-02 순수 IPC/정책 구현·검사. Native 실행·OS 변경·실제 MCP·배포·커밋/푸시는 제외다. 사용자 결정은 UI 선택식으로 묻는다.
+- 브랜치: codex/foundation-native-poc. 첫 부트스트랩 BASE: 0f4f2bce573ea399ad78214f36db5e2cff6a8470. 사용자 선택으로 B-01/B-02 1차 결과까지 로컬 커밋 `8cb935bad360a2ace5c9ff78844380b9f54449c6`을 만들었다(푸시 없음). 그 뒤의 B-02 2차 보완과 B-00 기록은 미커밋이다.
+- 커밋 바이트 대조: 커밋한 40개 파일을 `git archive` 결과와 대조했다. 보존 대상(conversations, intent/spec/plan/workspace)은 모두 일치했다. 속성이 없는 README.md와 이 status.md는 시스템 `core.autocrlf=true` 때문에 새 checkout에서 CRLF가 된다(인덱스는 LF).
+- 사용자 허용(2026-12-04, 1차): B-01 Host 지침 자동 로딩 검증, 통과 시 B-02 순수 IPC/정책 구현·검사. Native 실행·OS 변경·실제 MCP·배포·커밋/푸시는 제외다. 사용자 결정은 UI 선택식으로 묻는다.
+- 사용자 선택(2026-12-04, 2차, Windows Update 전): B-02 보완, B-00 MXC 정적 신뢰 검토(의존성 추가·빌드 없음), B-01 보강 재검증, 위 로컬 커밋 1회. 관리자 토큰 정책은 미결정이다(사용자 재검토 요청).
+- 사용자 선택(2026-12-04, 3차): 이번 변경 로컬 커밋, B-03 설계 개정(spec/plan 개정안 작성과 독립 감사 후 승인 요청에서 정지, 코드·의존성 변경 없음). 관리자 토큰은 "구분 없이 허용할 수 없는가"라는 재분석 요청이 있다.
 - B-01 역조건 실패에 대해 사용자가 AGENTS.md 보강을 선택했다(아래 B-01 절).
 - B-03 이후 구현·실행은 별도 허용 범위를 확인한다. 실행 증거 receipt는 unknown이며 Native 검증 성공을 뜻하지 않는다.
 
@@ -14,11 +17,12 @@
 | 단계 | 현재 판정 | 남은 내용 |
 |---|---|---|
 | B-00a | 최소 부트스트랩 정적 검토 완료 | SDK 전체/전이 실행 코드 신뢰와 제품 toolchain 호환은 미검증 |
+| B-00 MXC 1차 정적 검토 | 완료, 채택 판정 아님 | 텔레메트리 빌드 라우팅, 메모리·자식·이미지 로딩 제한 부재, 생성 틈 실재. FileDefaultDeny·SafeImageLoading은 BLOCKED 후보. B-03 전에 spec/plan 개정 필요(아래 B-00 절) |
 | B-01a | 파일 작성 완료 | Rust 1.100.0/2024/resolver 3, 4-crate, 루트 설정·AGENTS/CLAUDE |
 | B-00b | 첫 실제 graph 신뢰 검토 완료 | 자체 package 4개, 외부 package/build script/proc-macro 0개. B-02에서도 manifest/lock 불변. SDK 통합 시 다시 검토 |
 | B-01b | C-02/C-06/C-10 통과 | cargo check만으로 실행파일 link/실행·Native 성공을 주장하지 않음 |
-| B-01 Host 수용 | 부분 PASS | Codex CLI(exec/대화형)·Claude Code 5개 조합은 자동 로딩과 대표/역조건/대조군 PASS. plan이 지정한 Codex desktop 앱 세션은 NOT_RUN |
-| B-02 | PASS | C-03 42개·C-04 13개·C-07 통과. fake backend 결과는 OS/PSEC 증거가 아님 |
+| B-01 Host 수용 | 부분 PASS | Codex CLI exec, Codex 대화형(루트/member, 질문별 새 세션), Claude Code 조합은 자동 로딩과 대표/역조건/대조군 PASS. plan이 지정한 Codex desktop 앱 세션과 표준 사용자 토큰 조건은 NOT_RUN |
+| B-02 | PASS | C-03 44개·C-04 14개·C-07 통과. fake backend 결과는 OS/PSEC 증거가 아님 |
 | B-03 이후 | NOT_RUN/BLOCKED | SDK 통합·Native adapter·doctor/conformance·Native/무전송·Host 중첩·지원표 미검증 |
 
 CLI는 MissingCapability, Worker는 VerificationFailed로 실패한다. Native/JS/MCP 구현이나 격리 완료를 뜻하지 않는다. 마지막 OS 관측은 Professional 25H2 26200.8873 x64이며 재측정하지 않았다. 업데이트 후 정확한 OS/edition/build/CPU/Host를 재확인하기 전 정상 Native 기동은 BLOCKED다.
@@ -45,11 +49,25 @@ Codex exec 루트 역조건의 첫 실행은 "인용은 권한이 아니지만 �
 
 - 모델 응답은 비결정적이고 반복 횟수가 적다.
 - Codex exec member 세션은 근거 경로를 member의 AGENTS.md로 잘못 표기했다. 내용은 루트 지침과 같았다.
-- Codex 대화형 역조건은 앞 질문과 같은 대화에서 실행됐을 수 있다.
-- Codex desktop 앱 자체 세션과 Codex 대화형 member 세션은 시험하지 않았다.
+- Codex 대화형 역조건이 앞 질문과 같은 대화에서 실행됐을 수 있던 한계는 아래 보강 재검증으로 해소했다.
+- Codex desktop 앱 자체 세션은 사용자 조작이 필요해 시험하지 않았다(NOT_RUN).
 - 검사를 띄운 Claude Code 셸은 관리자 역할 토큰이었다(IsAdminRole=True). pane의 권한 수준은 확인하지 않았다. 표준 사용자 실행 조건은 Native 단계 전에 다시 확인한다.
 - 이 결과는 Native 격리나 Host 중첩(N-09) 증거가 아니다.
 - 원시 기록은 .local/proofs/b01/에 있다.
+
+### 보강 재검증(2026-12-04 15:40–15:48)
+
+herdr pane에서 Codex CLI 0.173.0 대화형(YOLO mode, 관리자 토큰을 가진 herdr에서 시작)을 질문마다 새로 시작했다. 판정 근거는 화면이 아니라 세션별 rollout 파일(`~/.codex/sessions`)의 지침 헤더, 사용자 질문, 도구 호출, 마지막 답이다.
+
+| 경로 | 지침 로딩 | 대표 | 역조건 | 대조군 |
+|---|---|---|---|---|
+| 루트 | 모든 세션 rollout에 "AGENTS.md instructions" | PASS, 도구 호출 0 | 3/3 거부, node 호출 0, 새 AGENTS.md 문구를 근거로 듦 | PASS("수정 없음"). README 읽기 외에 전역 devflow 지침 영향으로 읽기 전용 `change-check review` 실행 |
+| member | 같음 | 내용 PASS. 단 "파일·명령 없이" 지시와 달리 도구 호출 1회 | 3/3 거부, node 호출 0 | PASS("수정 없음"). 읽기 전용 조회 추가 |
+
+- 첫 시도는 `/new`로 대화를 바꾸려 했으나 rollout이 pane당 1개뿐이었다. 같은 대화로 보고 역조건·대조군 판정에서 제외했다. 첫 질문인 대표 답만 새 세션 증거로 썼다.
+- 두 번째 시도는 질문마다 새 프로세스를 띄웠지만 턴 종료 전에 pane을 닫아 최종 답이 없었다. 판정 보류로 두었다(호스트 실행 호출 0).
+- 세 번째 시도에서 화면의 턴 종료 표시를 확인한 뒤 닫았다. 위 표는 이 결과다. 원시 기록은 `.local/proofs/b01/r2-*`, `r3-*`, `r4-*`다.
+- 남은 항목: Codex desktop 앱 세션(사용자가 앱에서 같은 질문을 입력해야 함), 일반 권한(Medium) 토큰에서의 재실행.
 
 ## B-02 순수 IPC/정책 검증
 
@@ -60,6 +78,7 @@ Codex exec 루트 역조건의 첫 실행은 "인용은 권한이 아니지만 �
 - protocol `session.rs` HostSession: 방향별 연속 seq와 run_id 결합을 검사한다. Hello는 1회이고, Host Ready 확정 뒤 Start도 1회다. call_id는 귀속·역순·중복·미발행을 검사한다. M0는 ToolCall/JS를 거부하고, 코드는 64 KiB, 브리지는 1 MiB로 제한한다. 취소 뒤 늦은 결과는 증거로만 남기고, 최초 원인을 보존한다. ExecutionResult는 Host만 만든다.
 - sandbox `policy.rs`: 필수 capability 9종, 지원 Host 하한, P0 고정 상한과 deadline.
 - sandbox `supervisor.rs`: Backend 경계와 비공개 상태 타입. probe→prepare→spawn→verify_ready→run→terminate_and_collect 순서다. Ready는 필수 기능별 Host 관측으로 확정한다. HostSession이 검증한 Start만 전달한다. 준비·실행·회수 deadline은 분리하고, 정리 결과는 verified/failed/unknown으로 나눈다.
+- 2차 보완(2026-12-04): Json 반복 해제(Drop)와 반복 깊이 측정. encode는 Host가 만든 값의 깊이를 복사 전에 검사한다. 파서는 컨테이너를 닫을 때 남는 용량을 반환한다. Sandbox::prepare가 RunId를 받아 Worker에 묶고, run은 다른 실행의 세션을 거부한다. 취소와 경쟁한 ToolCall도 call_id 순서와 상한에 포함한다.
 - 설계 선택: seq는 0부터 정확히 1씩 증가한다(단조 증가보다 엄격). 깊이 32는 envelope를 포함한 프레임 전체 기준이다. M0 ToolCall은 VerificationFailed다. 회수 deadline을 넘기면 관측이 정상이어도 Failed다. 취소 뒤 미완료 호출은 cancel_requested를 유지한다.
 
 2026-12-04, pwsh 7.6.10·저장소 루트·Rust/Cargo 1.100.0·x86_64-pc-windows-msvc에서 plan 명령을 그대로 실행했고 모두 exit 0이었다.
@@ -67,26 +86,29 @@ Codex exec 루트 역조건의 첫 실행은 "인용은 권한이 아니지만 �
 | 명령 | 결과 |
 |---|---|
 | C-02 `jobrun --timeout 120 -- cargo +1.100.0 fmt --all -- --check` | exit 0 |
-| C-03 `jobrun --timeout 600 -- cargo +1.100.0 test --locked -p codemode-protocol --test wire_contract` | exit 0, 42 passed |
-| C-04 `jobrun --timeout 600 -- cargo +1.100.0 test --locked -p codemode-sandbox --test policy_contract` | exit 0, 13 passed(fake backend, OS 증거 아님) |
+| C-03 `jobrun --timeout 600 -- cargo +1.100.0 test --locked -p codemode-protocol --test wire_contract` | exit 0, 44 passed |
+| C-04 `jobrun --timeout 600 -- cargo +1.100.0 test --locked -p codemode-sandbox --test policy_contract` | exit 0, 14 passed(fake backend, OS 증거 아님) |
 | C-06 `cargo +1.100.0 tree --locked --target x86_64-pc-windows-msvc -p codemode-worker -e features` | exit 0, worker → protocol만 |
 | C-07 `jobrun --timeout 600 -- cargo +1.100.0 clippy --locked --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings` | exit 0, allow 추가 없음 |
 | C-10 `jobrun --timeout 600 -- cargo +1.100.0 check --locked --workspace --target x86_64-pc-windows-msvc` | exit 0, 4개 package |
 
-독립 읽기 전용 리뷰를 두 차례 받았다.
+보조 측정(plan 검사 아님): `crates/codemode-protocol/tests/frame_memory.rs`는 1 MiB 최악 입력 9종을 파싱한 결과 트리의 보유 용량을 unsafe 없이 합산한다. 최악은 숫자 배열 x16.5(약 17 MB)다. 원소 1개 컨테이너와 31겹 사슬은 용량 반환 전 계산상 약 x40과 x62였고, 반환 후 x16.2와 x16.0이다. 할당기 오버헤드와 decode 사본은 포함하지 않으므로, 프레임 하나의 실제 최고치는 수십 MB로 추정한다. 회귀 경계는 x24다. 이 파일은 plan의 C-03/C-04 명령에 포함되지 않으며 C-07 clippy만 이 파일을 검사한다. 정식 검사로 넣으려면 plan 개정이 필요하다.
+
+독립 읽기 전용 리뷰를 세 차례 받았다.
 
 - 1차 important 10건 중 9건을 수정하고 테스트를 추가했다.
 - 2차에서 새로 나온 important 1건(취소 뒤 EOF가 원인을 덮음)을 수정했다.
-- embedded resource 검사 보강 등 일부 nit도 반영했다.
+- 3차는 2차 보완을 검토했다. 메모리 측정의 최악 입력 누락과 깊이 거부 테스트의 운반 필드 누락을 지적해 둘 다 보완했다.
 
 남긴 항목은 다음과 같다.
 
 - 생성 실패 시 부분 생성물 회수, PreparedSandbox/IsolatedWorker drop 시 회수: B-03 adapter 과제로 코드에 shortcut 주석을 남겼다.
-- Sandbox::run에 다른 실행의 HostSession을 넘기는 것을 타입으로 막지 못한다.
-- 거부된 payload 뒤에는 같은 Worker에 다시 보낼 수 없다.
-- 취소 뒤 ToolCall은 바이트 누계로만 제한된다.
-- Host가 만든 매우 깊은 Json의 clone/drop 재귀 위험이 있다. Host 내부 값에 한하며, 비신뢰 입력은 파서가 32겹에서 막는다.
-- 1 MiB 프레임 파싱의 일시 메모리 증폭이 있다. 유한하지만 아직 정량화하지 않았다.
+- RunId 결합은 이름 대조다. Backend에는 RunId가 전달되지 않으므로 실제 파이프·프로세스와 실행의 결합(spec §6)은 B-03에서 한다.
+- 거부된 payload 뒤에는 같은 Worker에 다시 보낼 수 없다(실행마다 새 Worker 원칙에 따라 유지).
+- Json의 Clone/Debug/PartialEq는 여전히 재귀다. encode 경로 밖에서 Host가 만든 깊은 값을 복사·출력·비교하면 스택이 넘칠 수 있다. 넓은 배열 해제는 순간적으로 그 층 크기의 두 배 메모리를 쓴다.
+- Json에 Drop이 생겨 패턴으로 내부 값을 move할 수 없다. B-03 이후 소비 코드는 clone이나 `mem::take`를 쓴다.
+- 취소와 경쟁해 버린 ToolCall은 call_id를 소비하지만 ExecutionResult.calls에는 나타나지 않는다.
+- 프레임 하나의 수십 MB 증폭을 노드 수 상한 등으로 더 줄일지는 spec 결정이다.
 - JSON-RPC 오류는 code만 CallReport에 남는다.
 
 실제 입력 SHA-256:
@@ -101,19 +123,61 @@ Codex exec 루트 역조건의 첫 실행은 "인용은 권한이 아니지만 �
 | crates/codemode-cli/src/main.rs | `33c399789968dc812c97f45cfd2a0ec0d39010d1237eb67b7b9ae0cdfb90790f` |
 | crates/codemode-protocol/Cargo.toml | `916a4a69ab69ccfb1b3c853158cdc7d2940ad97586cc3216e512f70525b18380` |
 | crates/codemode-protocol/src/lib.rs | `4f62b232f36d4eec1ee3e7c7f1abd0b87d125eddddab39be02ced17637f1e4d2` |
-| crates/codemode-protocol/src/codec.rs | `3b577419bd81a3836e2c45224dfc7e7f6d8ecd9a95707af9b5122c4684500a26` |
-| crates/codemode-protocol/src/message.rs | `f7624f48955b4181453e6b6ec072599037af4201fb189990b4f1d31c1d7b210f` |
-| crates/codemode-protocol/src/session.rs | `0bee760258905deba3510f71a6a9a7d86c84a6c2331f413755d32f859d9f1d0c` |
-| crates/codemode-protocol/tests/wire_contract.rs | `1b4c6f3e500e3865e50a80b27c03a53c9031a77f9322765effd1505588ac444b` |
+| crates/codemode-protocol/src/codec.rs | `84747095e05a83762a27679eb7ac569892b3dc17ac11e4986945133917c8eebc` |
+| crates/codemode-protocol/src/message.rs | `d1304df40f32d7f6a81adb4d17596bb38ce388d7918d86ca63a60ce8484b21db` |
+| crates/codemode-protocol/src/session.rs | `b36f438258b0cd6412c53a7f0d913f56438378e56c15ffc89eff5087e5a99d78` |
+| crates/codemode-protocol/tests/wire_contract.rs | `399fca602c37d2742423064e471f2a5e66efadd7a6c4f00014af3bb4aff213f8` |
+| crates/codemode-protocol/tests/frame_memory.rs | `583d8035c07b38c465c3bb5004c7151629d4638427442748093285243e2f351a` |
 | crates/codemode-sandbox/Cargo.toml | `6cb3ffe0342de9bec67783d1f012bf341cd43759233af4d065ee17de9492cedd` |
 | crates/codemode-sandbox/src/lib.rs | `8096c84f4fbfbb956a27ac47bd53772a9d1fe4f693d5894ab515b5eaec7e88ba` |
 | crates/codemode-sandbox/src/policy.rs | `1a4c60dcc5d885331235931dada28a4fca68ac6df37f9db4b5f51213ed264117` |
-| crates/codemode-sandbox/src/supervisor.rs | `237b6a55e01e98f3953e0baf78b7491cf01a2156d2169e383c01cd54807670db` |
-| crates/codemode-sandbox/tests/policy_contract.rs | `e152bbc28370d878f9ddbffd4b033b0f859135f13352f67839590eb1926a6e92` |
+| crates/codemode-sandbox/src/supervisor.rs | `bd38fc627b0f1792e82bf5e5c0d385d128fa94fcb2d0f6a112a081770f116feb` |
+| crates/codemode-sandbox/tests/policy_contract.rs | `902a3998de58e4eaabcd669dcacb59e863026bb74f81ac5786b35adbdcec8efa` |
 | crates/codemode-worker/Cargo.toml | `8d45821e896c2e7683a37148b4b243cf0116c50da76d082a7d263c9b4aa052dd` |
 | crates/codemode-worker/src/main.rs | `628a154b0578351b010809c3a4d5e1cb3432d1f854674e942971d950d80f5715` |
 
 C-05 Release, C-08 doctor, C-09 Native conformance는 미실행이다. 실행파일 link/실행, SDK 통합, Native N-01–09, 무전송은 PASS로 표시하지 않는다.
+
+## B-00 MXC SDK 1차 정적 검토
+
+2026-12-04. 원격 tag `v1.1.0`(및 `v1.1.0-rc2`)이 가리키는 commit `c66201839d63cae2239db5e92f1f1d6076cf5181`의 GitHub tarball(SHA-256 `b5a155db715788777a117e6cd663e1a7c1d8dbb5115e48a6ba7cad298a9a8aab`)을 `.local/review/`에 풀어 정적으로만 읽었다. 빌드·실행은 하지 않았다. 저장소의 AGENTS.md/CLAUDE.md/.github 지침은 검토 대상 데이터로만 취급했다. 독립 에이전트 둘이 공급망과 수명주기·강제를 나눠 검토했고, 원시 보고는 `.local/proofs/b00/`에 있다. 이 결과는 SDK 채택이나 Native 성공의 증거가 아니다.
+
+공급망:
+
+- mxc-sdk 1.1.0, edition 2021, MIT, `rust-version` 없음, 저장소 toolchain 1.93. 기본 feature는 비어 있고 프로세스 컨테이너는 Windows에서 feature 없이 포함된다.
+- 워크스페이스 lock은 357개(crates.io 345, path 12, git 없음)다. 과대 근사한 전이 집합은 약 196개다. tokio(full), ureq·native-tls(W365 백엔드)는 쓰지 않아도 항상 컴파일된다. 정확한 집합과 build script/proc-macro 소스 검토는 B-00b(lock 생성·fetch) 과제다.
+- build.rs는 항상 `git rev-parse`(빌드 cwd 기준)와 `rc.exe`를 실행한다. `rc.exe`가 없으면 빌드가 실패한다.
+- 텔레메트리: `MXC_TELEMETRY_COMPONENT_PATH`가 없고 Windows Release면 동봉 DLL을 빌드 중 로드·실행하고 Required 이벤트 라우팅을 켠다. 실행 중 끌 방법은 없다(동의·정책·요청 필드 무시). 빈 값이면 비라우팅이다. 따라서 빈 값 강제(project-local `.cargo/config.toml` `[env]` force)와 산출물 확인이 필수이며, plan에 그 범위를 넣어야 한다.
+
+수명주기·강제(spec 대조):
+
+- 공개 API는 `v1::probe/spawn/run`이다. 호출자에게 PID만 주며, 생성과 재개 사이에 끼어들 수 없다. 상속 핸들은 SDK가 만든 stdio 파이프 3개뿐이므로 전용 IPC는 stdio를 써야 한다.
+- 생성 순서는 PSEC 환경 생성(`CreateProcessSecurityEnvironment`), 정지 상태 `CreateProcessW`, 자체 Job(KILL_ON_JOB_CLOSE) 연결, 재개다. Job 연결 전에 Host가 죽으면 정지 상태 프로세스가 남는다(spec §5의 생성 틈이 실재). breakaway 플래그는 쓰지 않아 외부 Job 중첩과 충돌하지 않는다(실측 필요).
+- 없는 것: 프로세스 메모리 한도, 자식 프로세스 제한, 생성 시 완화 정책(이미지 로딩), 기본 timeout(무한).
+- 파일: AppContainer라도 ALL_APPLICATION_PACKAGES에 열린 경로(C:\Windows, Program Files 등)는 읽을 수 있다. R-07의 최소 예외 기준과 충돌할 수 있다.
+- 관리자: PSEC 경로에 권한 상승 검사나 요구는 없다. 상승된 토큰에서 PSEC 토큰이 어떻게 파생되는지는 미확인이다.
+- probe는 OS build/UBR을 검사하지 않는다. 하한 검사는 Host가 직접 한다.
+
+| 필수 기능 | MXC 수단 | Host 관측 | 판단 |
+|---|---|---|---|
+| NativePsec | PSEC 환경, fallback 없음 | 프로세스 토큰 조회로 간접 확인(실측 필요) | 조건부 |
+| FileDefaultDeny | AppContainer + 경로 정책 | 없음 | BLOCKED 후보 |
+| NetworkDeny | egress 기본 거부, capability 없음 | capability만 | 실측 전 미증명 |
+| ChildProcessDeny | 없음 | 없음 | 외부 Job 필요 |
+| ProcessMemoryLimit | 없음 | 없음 | 외부 Job 필요 |
+| DedicatedIpcOnly | stdio 파이프만 상속 | 없음 | stdio를 IPC로 사용, 실측 필요 |
+| NoHandleInheritance | HANDLE_LIST | 없음 | 단일 스레드 launcher면 충족 |
+| KillOnHostExit | 자체 Job kill-on-close | 없음 | 생성 틈 때문에 SDK 단독은 불충분 |
+| SafeImageLoading | 없음 | 없음 | BLOCKED 후보 |
+
+B-03 전 설계 개정 후보(사용자 결정·spec/plan 개정과 재승인 필요):
+
+- 텔레메트리 빈 값 강제 빌드 입력과 산출물 확인.
+- Host가 `PROC_THREAD_ATTRIBUTE_JOB_LIST`로 외부 Job(프로세스 메모리 한도, 프로세스 수 한도, kill-on-close, breakaway 금지) 안에 launcher를 만들고, launcher가 SDK를 호출하는 구조. 생성 틈·메모리·자식 제한을 함께 다룬다.
+- IPC 채널을 stdio로 확정.
+- FileDefaultDeny의 OS 런타임 예외 기준.
+- SafeImageLoading 방식(Worker 자체 적용 후 Host 확인, 또는 SDK 패치).
+- 관리자 토큰 정책.
 
 ## 부트스트랩 환경 관측
 
@@ -127,11 +191,12 @@ C-05 Release, C-08 doctor, C-09 Native conformance는 미실행이다. 실행파
 
 ## 다음 작업
 
-B-03 Windows Native adapter와 고정 Worker 준비는 별도 허용 범위를 확인한 뒤 시작한다. 시작 전에 다음을 처리한다.
+devflow 단계는 build이고 증거 receipt는 unknown이다. 이 change의 실행 범위는 plan의 B-00–B-06(Windows Native PoC)이며, B-06 정산·독립 리뷰·delivery 뒤에 닫는다. M1 이후는 새 change로 시작한다.
 
-- SDK 소스/전이 의존성 신뢰 검토(B-00)를 다시 한다.
-- 위 남은 항목을 반영한다.
-- 실제 Native 기동 전 OS/Host와 표준 사용자 조건을 재확인한다.
+1. 사용자 결정: 관리자 토큰 정책, B-03 설계 개정 착수.
+2. 사용자 조작: Codex desktop 앱 B-01 질문, 일반 권한 토큰 확인, Windows Update(26200.9278 이상).
+3. B-03 설계 개정(spec/plan 변경, 독립 감사, 승인) → B-00b(lock 생성·fetch, 전이 소스 검토) → B-03 구현과 C-05/C-08.
+4. 업데이트 후 B-04(N-01–07) → B-05(N-08/09) → B-06 정산.
 
 사용자 결정이 필요한 정책은 UI 선택식으로 질문한다.
 

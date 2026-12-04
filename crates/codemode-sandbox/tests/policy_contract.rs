@@ -141,7 +141,7 @@ fn lifecycle_with(fake: Fake, mut s: HostSession, payload: Payload) -> Outcome {
     let mut cleanup = None;
     let result = (|| {
         let caps = sandbox.probe(Policy::P0.required())?;
-        let prepared = sandbox.prepare(caps, Policy::P0)?;
+        let prepared = sandbox.prepare(caps, Policy::P0, RunId::parse(RUN).unwrap())?;
         let mut worker = sandbox.spawn(prepared)?;
         let outcome = sandbox
             .verify_ready(&mut worker)
@@ -251,7 +251,9 @@ fn fake_weaker_probe_cannot_prepare_p0() {
     let mut sandbox = Sandbox::new(Fake::healthy());
     let caps = sandbox.probe(&[Capability::NativePsec]).unwrap();
     assert_eq!(
-        sandbox.prepare(caps, Policy::P0).unwrap_err(),
+        sandbox
+            .prepare(caps, Policy::P0, RunId::parse(RUN).unwrap())
+            .unwrap_err(),
         err(ErrorCode::PolicyNotEnforceable, Stage::Prepared)
     );
     assert_eq!(sandbox.backend().spawned, 0);
@@ -427,7 +429,9 @@ fn fake_payload_must_pass_host_session_validation() {
 fn fake_worker_accepts_only_one_payload() {
     let mut sandbox = Sandbox::new(Fake::healthy());
     let caps = sandbox.probe(Policy::P0.required()).unwrap();
-    let prepared = sandbox.prepare(caps, Policy::P0).unwrap();
+    let prepared = sandbox
+        .prepare(caps, Policy::P0, RunId::parse(RUN).unwrap())
+        .unwrap();
     let mut worker = sandbox.spawn(prepared).unwrap();
     let ready = sandbox.verify_ready(&mut worker).unwrap();
     let mut s = session(Profile::M0);
@@ -486,4 +490,25 @@ fn p0_policy_values_are_fixed() {
         )
     );
     assert_eq!(p.required().len(), 9);
+}
+
+#[test]
+fn fake_session_of_another_run_is_not_delivered() {
+    let other = RunId::parse("ffffffffffffffffffffffffffffffff").unwrap();
+    let mut s = HostSession::new(other.clone(), Profile::M0);
+    s.receive(Envelope {
+        run_id: other,
+        seq: 0,
+        message: Message::Hello {
+            worker_build_id: "fixed-smoke-1".into(),
+        },
+    })
+    .unwrap();
+    let o = lifecycle_with(Fake::healthy(), s, fixture());
+    assert_eq!(
+        o.result,
+        Err(err(ErrorCode::VerificationFailed, Stage::Ready))
+    );
+    assert_eq!(o.terminated, 1);
+    assert!(o.delivered.is_empty());
 }

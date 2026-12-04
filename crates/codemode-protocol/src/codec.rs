@@ -18,6 +18,43 @@ pub enum Json {
     Object(Vec<(String, Json)>),
 }
 
+impl Json {
+    /// 컨테이너 중첩이 max 이하인지 반복문으로 잰다. Host가 만든 값을 재귀 clone/직렬화하기 전에 거른다.
+    pub fn depth_within(&self, max: usize) -> bool {
+        let mut stack = vec![(self, 1)];
+        while let Some((value, depth)) = stack.pop() {
+            let children: Box<dyn Iterator<Item = &Json>> = match value {
+                Json::Array(items) => Box::new(items.iter()),
+                Json::Object(pairs) => Box::new(pairs.iter().map(|(_, v)| v)),
+                _ => continue,
+            };
+            if depth > max {
+                return false;
+            }
+            stack.extend(children.map(|child| (child, depth + 1)));
+        }
+        true
+    }
+}
+
+impl Drop for Json {
+    /// 깊게 중첩된 값도 호출 스택을 쓰지 않도록 자식을 꺼내 반복문으로 해제한다.
+    fn drop(&mut self) {
+        fn take_children(value: &mut Json, stack: &mut Vec<Json>) {
+            match value {
+                Json::Array(items) => stack.append(items),
+                Json::Object(pairs) => stack.extend(pairs.drain(..).map(|(_, v)| v)),
+                _ => {}
+            }
+        }
+        let mut stack = Vec::new();
+        take_children(self, &mut stack);
+        while let Some(mut value) = stack.pop() {
+            take_children(&mut value, &mut stack);
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WireError {
     FrameTooLarge,
@@ -221,6 +258,8 @@ impl Parser<'_> {
                 Some(b',') => self.i += 1,
                 Some(b'}') => {
                     self.i += 1;
+                    // 작은 컨테이너가 많은 입력의 힙 증폭을 줄이도록 남는 용량을 돌려준다.
+                    pairs.shrink_to_fit();
                     return Ok(Json::Object(pairs));
                 }
                 _ => return Err(WireError::Syntax),
@@ -244,6 +283,7 @@ impl Parser<'_> {
                 Some(b',') => self.i += 1,
                 Some(b']') => {
                     self.i += 1;
+                    items.shrink_to_fit();
                     return Ok(Json::Array(items));
                 }
                 _ => return Err(WireError::Syntax),

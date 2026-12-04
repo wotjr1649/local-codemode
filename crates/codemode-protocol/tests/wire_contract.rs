@@ -815,9 +815,9 @@ fn host_built_input_deeper_than_limit_is_not_sent() {
     let mut s = HostSession::new(run_id(), Profile::M0);
     s.receive(worker(0, hello())).unwrap();
     s.mark_ready().unwrap();
-    // Host 내부 값의 clone/drop은 재귀이므로 한도 바로 위(33겹)로 검사한다. 비신뢰 입력은 파서가 32겹에서 막는다.
+    // 파서를 거치지 않은 Host 값도 스택 넘침 없이 거부되고 해제돼야 한다.
     let mut deep = Json::Null;
-    for _ in 0..=MAX_DEPTH {
+    for _ in 0..200_000 {
         deep = Json::Array(vec![deep]);
     }
     let payload = Payload::NativeFixture {
@@ -1104,4 +1104,99 @@ fn worker_result_after_host_failure_is_not_success() {
         (r.status, r.output, r.error.unwrap().code),
         (RunStatus::Failed, None, ErrorCode::ResourceLimitExceeded)
     );
+}
+
+#[test]
+fn tool_calls_racing_cancel_still_follow_order_and_limit() {
+    let mut s = running(Profile::P0);
+    s.cancel(CancelReason::User).unwrap();
+    assert_eq!(
+        s.receive(worker(1, tool_call(1))),
+        Err(WireError::Order("call_id"))
+    );
+
+    let mut s = running(Profile::P0);
+    for id in 0..32 {
+        s.receive(worker(id + 1, tool_call(id))).unwrap();
+    }
+    s.cancel(CancelReason::User).unwrap();
+    assert_eq!(
+        s.receive(worker(33, tool_call(32))),
+        Err(WireError::Limit("tool calls"))
+    );
+
+    let mut s = running(Profile::M0);
+    s.cancel(CancelReason::User).unwrap();
+    assert_eq!(
+        s.receive(worker(1, tool_call(0))),
+        Err(WireError::Order("tool call in M0"))
+    );
+}
+
+#[test]
+fn deep_host_values_are_rejected_in_every_carrier() {
+    let deep = || {
+        let mut v = Json::Null;
+        for _ in 0..100_000 {
+            v = Json::Array(vec![v]);
+        }
+        v
+    };
+    let id = run_id();
+    let messages = [
+        (
+            Side::Worker,
+            Message::ToolCall {
+                call_id: 0,
+                server_id: "s".into(),
+                tool_id: "t".into(),
+                arguments: deep(),
+            },
+        ),
+        (
+            Side::Host,
+            Message::ToolResult {
+                call_id: 0,
+                outcome: CallOutcome::Response(deep()),
+            },
+        ),
+        (
+            Side::Host,
+            Message::ToolResult {
+                call_id: 0,
+                outcome: CallOutcome::RpcError {
+                    code: -1,
+                    message: "m".into(),
+                    data: Some(deep()),
+                },
+            },
+        ),
+        (
+            Side::Worker,
+            Message::Result {
+                output: Output {
+                    value: deep(),
+                    content: vec![],
+                },
+            },
+        ),
+        (
+            Side::Worker,
+            Message::Result {
+                output: Output {
+                    value: Json::Null,
+                    content: vec![deep()],
+                },
+            },
+        ),
+    ];
+    for (side, message) in messages {
+        let kind = message.kind();
+        let env = Envelope {
+            run_id: id.clone(),
+            seq: 0,
+            message,
+        };
+        assert_eq!(encode(&env, side), Err(WireError::DepthExceeded), "{kind}");
+    }
 }

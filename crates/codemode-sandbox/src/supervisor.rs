@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use codemode_protocol::{Cleanup, ErrorCode, HostSession, Payload, Stage, WireError};
+use codemode_protocol::{Cleanup, ErrorCode, HostSession, Payload, RunId, Stage, WireError};
 
 use crate::{Capability, HostInfo, Policy, SandboxError};
 
@@ -75,6 +75,7 @@ pub struct Capabilities {
 pub struct PreparedSandbox {
     policy: Policy,
     validated_at: Duration,
+    run_id: RunId,
 }
 
 #[derive(Debug)]
@@ -83,6 +84,8 @@ pub struct IsolatedWorker<P> {
     process: P,
     policy: Policy,
     validated_at: Duration,
+    /// 이 Worker가 속한 실행. run은 같은 run_id의 HostSession만 받는다.
+    run_id: RunId,
     used: bool,
 }
 
@@ -142,6 +145,7 @@ impl<B: Backend> Sandbox<B> {
         &mut self,
         capabilities: Capabilities,
         policy: Policy,
+        run_id: RunId,
     ) -> Result<PreparedSandbox, SandboxError> {
         if policy
             .required()
@@ -156,6 +160,7 @@ impl<B: Backend> Sandbox<B> {
         Ok(PreparedSandbox {
             policy,
             validated_at: capabilities.validated_at,
+            run_id,
         })
     }
 
@@ -178,6 +183,7 @@ impl<B: Backend> Sandbox<B> {
             process,
             policy: prepared.policy,
             validated_at: prepared.validated_at,
+            run_id: prepared.run_id,
             used: false,
         })
     }
@@ -221,6 +227,9 @@ impl<B: Backend> Sandbox<B> {
         session: &mut HostSession,
         payload: Payload,
     ) -> Result<RunOutcome, SandboxError> {
+        if session.run_id() != &ready.worker.run_id {
+            return Err(error(ErrorCode::VerificationFailed, Stage::Ready));
+        }
         session
             .mark_ready()
             .map_err(|_| error(ErrorCode::VerificationFailed, Stage::Ready))?;
