@@ -1,0 +1,615 @@
+//! IPC v1 envelope와 spec §6.1의 닫힌 메시지 union. 모든 필드는 필수이고 추가 필드는 거부한다.
+
+use crate::codec::{Json, WireError, parse};
+use crate::{ErrorCode, PROTOCOL_VERSION, limits};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Side {
+    Host,
+    Worker,
+}
+
+/// Host가 만든 128비트 난수의 소문자 hex 32자.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub struct RunId(String);
+
+impl RunId {
+    pub fn parse(text: &str) -> Result<Self, WireError> {
+        if text.len() == 32 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            Ok(Self(text.to_owned()))
+        } else {
+            Err(WireError::Schema("run_id"))
+        }
+    }
+
+    /// 난수 출처는 Host(sandbox/cli) 소관이다.
+    pub fn from_bytes(bytes: [u8; 16]) -> Self {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut text = String::with_capacity(32);
+        for b in bytes {
+            text.push(HEX[usize::from(b >> 4)] as char);
+            text.push(HEX[usize::from(b & 0xF)] as char);
+        }
+        Self(text)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// spec §5의 수명주기 상태 이름. Error.stage는 이 중 하나여야 한다.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Stage {
+    Validated,
+    Probed,
+    Prepared,
+    Bootstrapping,
+    Ready,
+    Running,
+    Stopping,
+    Reaped,
+}
+
+impl Stage {
+    const ALL: [Self; 8] = [
+        Self::Validated,
+        Self::Probed,
+        Self::Prepared,
+        Self::Bootstrapping,
+        Self::Ready,
+        Self::Running,
+        Self::Stopping,
+        Self::Reaped,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Validated => "Validated",
+            Self::Probed => "Probed",
+            Self::Prepared => "Prepared",
+            Self::Bootstrapping => "Bootstrapping",
+            Self::Ready => "Ready",
+            Self::Running => "Running",
+            Self::Stopping => "Stopping",
+            Self::Reaped => "Reaped",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|stage| stage.as_str() == name)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ErrorBody {
+    pub code: ErrorCode,
+    pub stage: Stage,
+    /// 가린 UTF-8, 최대 1 KiB.
+    pub message: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CancelReason {
+    User,
+    Deadline,
+    Shutdown,
+    Violation,
+}
+
+impl CancelReason {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Deadline => "deadline",
+            Self::Shutdown => "shutdown",
+            Self::Violation => "violation",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Payload {
+    /// 검토된 고정 자체 Worker manifest의 fixture ID만 받는다.
+    NativeFixture { fixture_id: String, input: Json },
+    /// M1 이후 단계용. M0 HostSession은 거부한다.
+    Javascript { code: String, input: Json },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CallOutcome {
+    /// MCP 도구 결과 객체 원문(content 필수, structuredContent/isError/_meta 선택)을 그대로 보존한다.
+    Response(Json),
+    /// JSON-RPC 오류는 tool isError로 바꾸지 않는다. data 부재와 null을 구분한다.
+    RpcError {
+        code: i64,
+        message: String,
+        data: Option<Json>,
+    },
+    NotDispatched(ErrorBody),
+    OutcomeUnknown(ErrorBody),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Output {
+    pub value: Json,
+    pub content: Vec<Json>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Message {
+    Hello {
+        worker_build_id: String,
+    },
+    Start {
+        payload: Payload,
+    },
+    ToolCall {
+        call_id: u32,
+        server_id: String,
+        tool_id: String,
+        arguments: Json,
+    },
+    ToolResult {
+        call_id: u32,
+        outcome: CallOutcome,
+    },
+    Result {
+        output: Output,
+    },
+    Cancel {
+        reason: CancelReason,
+    },
+    Error(ErrorBody),
+}
+
+impl Message {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Hello { .. } => "Hello",
+            Self::Start { .. } => "Start",
+            Self::ToolCall { .. } => "ToolCall",
+            Self::ToolResult { .. } => "ToolResult",
+            Self::Result { .. } => "Result",
+            Self::Cancel { .. } => "Cancel",
+            Self::Error(_) => "Error",
+        }
+    }
+
+    /// 이 메시지를 보낼 수 있는 쪽. Error는 양방향이라 None.
+    pub fn sender(&self) -> Option<Side> {
+        match self {
+            Self::Hello { .. } | Self::ToolCall { .. } | Self::Result { .. } => Some(Side::Worker),
+            Self::Start { .. } | Self::ToolResult { .. } | Self::Cancel { .. } => Some(Side::Host),
+            Self::Error(_) => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Envelope {
+    pub run_id: RunId,
+    pub seq: u32,
+    pub message: Message,
+}
+
+/// 한 프레임 본문을 envelope로 검증한다. from은 실제 채널에서 이 프레임을 보낸 쪽이다.
+pub fn decode(frame: &[u8], from: Side) -> Result<Envelope, WireError> {
+    let root = parse(frame)?;
+    let p = fields(
+        &root,
+        "envelope",
+        &["version", "run_id", "seq", "kind", "body"],
+        &[],
+    )?;
+    if as_u32(req(p, "version")?, "version")? != PROTOCOL_VERSION {
+        return Err(WireError::Schema("version"));
+    }
+    let run_id = RunId::parse(as_str(req(p, "run_id")?, "run_id")?)?;
+    let seq = as_u32(req(p, "seq")?, "seq")?;
+    let message = message_from(as_str(req(p, "kind")?, "kind")?, req(p, "body")?)?;
+    match &message {
+        m if m.sender().is_some_and(|side| side != from) => Err(WireError::Order("direction")),
+        Message::Error(body) if from == Side::Worker && !body.code.worker_may_send() => {
+            Err(WireError::Schema("worker error code"))
+        }
+        _ => Ok(Envelope {
+            run_id,
+            seq,
+            message,
+        }),
+    }
+}
+
+/// 보내는 프레임도 받는 쪽과 같은 검증(크기·깊이·schema·방향)을 통과해야 한다.
+pub fn encode(envelope: &Envelope, from: Side) -> Result<Vec<u8>, WireError> {
+    let bytes = obj(vec![
+        ("version", num(PROTOCOL_VERSION)),
+        ("run_id", text(envelope.run_id.as_str())),
+        ("seq", num(envelope.seq)),
+        ("kind", text(envelope.message.kind())),
+        ("body", message_json(&envelope.message)),
+    ])
+    .to_bytes()?;
+    if bytes.len() > limits::MAX_FRAME as usize {
+        return Err(WireError::FrameTooLarge);
+    }
+    decode(&bytes, from)?;
+    Ok(bytes)
+}
+
+type Pairs = [(String, Json)];
+
+fn fields<'a>(
+    value: &'a Json,
+    what: &'static str,
+    required: &[&str],
+    optional: &[&str],
+) -> Result<&'a Pairs, WireError> {
+    let Json::Object(pairs) = value else {
+        return Err(WireError::Schema(what));
+    };
+    let known = |key: &str| required.contains(&key) || optional.contains(&key);
+    if pairs.iter().any(|(key, _)| !known(key))
+        || required.iter().any(|key| field(pairs, key).is_none())
+    {
+        return Err(WireError::Schema(what));
+    }
+    Ok(pairs)
+}
+
+fn field<'a>(pairs: &'a Pairs, key: &str) -> Option<&'a Json> {
+    pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+}
+
+fn req<'a>(pairs: &'a Pairs, key: &'static str) -> Result<&'a Json, WireError> {
+    field(pairs, key).ok_or(WireError::Schema(key))
+}
+
+fn as_str<'a>(value: &'a Json, what: &'static str) -> Result<&'a str, WireError> {
+    match value {
+        Json::String(text) => Ok(text),
+        _ => Err(WireError::Schema(what)),
+    }
+}
+
+/// JSON 정수 0..2^32-1만 받는다(부호·소수점·지수 거부).
+fn as_u32(value: &Json, what: &'static str) -> Result<u32, WireError> {
+    match value {
+        Json::Number(n) if n.bytes().all(|b| b.is_ascii_digit()) => {
+            n.parse().map_err(|_| WireError::Schema(what))
+        }
+        _ => Err(WireError::Schema(what)),
+    }
+}
+
+fn as_i64(value: &Json, what: &'static str) -> Result<i64, WireError> {
+    match value {
+        Json::Number(n)
+            if n.trim_start_matches('-')
+                .bytes()
+                .all(|b| b.is_ascii_digit()) =>
+        {
+            n.parse().map_err(|_| WireError::Schema(what))
+        }
+        _ => Err(WireError::Schema(what)),
+    }
+}
+
+fn ascii_id(value: &Json, what: &'static str) -> Result<String, WireError> {
+    let id = as_str(value, what)?;
+    if (1..=limits::MAX_ASCII_ID).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_graphic()) {
+        Ok(id.to_owned())
+    } else {
+        Err(WireError::Schema(what))
+    }
+}
+
+fn mcp_id(value: &Json, what: &'static str) -> Result<String, WireError> {
+    let id = as_str(value, what)?;
+    if (1..=limits::MAX_MCP_ID).contains(&id.len()) && !id.chars().any(char::is_control) {
+        Ok(id.to_owned())
+    } else {
+        Err(WireError::Schema(what))
+    }
+}
+
+fn message_from(kind: &str, body: &Json) -> Result<Message, WireError> {
+    Ok(match kind {
+        "Hello" => {
+            let p = fields(body, "Hello", &["protocol_version", "worker_build_id"], &[])?;
+            if as_u32(req(p, "protocol_version")?, "protocol_version")? != PROTOCOL_VERSION {
+                return Err(WireError::Schema("protocol_version"));
+            }
+            Message::Hello {
+                worker_build_id: ascii_id(req(p, "worker_build_id")?, "worker_build_id")?,
+            }
+        }
+        "Start" => {
+            let p = fields(body, "Start", &["profile_id", "payload"], &[])?;
+            if as_str(req(p, "profile_id")?, "profile_id")? != "P0" {
+                return Err(WireError::Schema("profile_id"));
+            }
+            Message::Start {
+                payload: payload_from(req(p, "payload")?)?,
+            }
+        }
+        "ToolCall" => {
+            let p = fields(
+                body,
+                "ToolCall",
+                &["call_id", "server_id", "tool_id", "arguments"],
+                &[],
+            )?;
+            let arguments = req(p, "arguments")?;
+            if !matches!(arguments, Json::Object(_)) {
+                return Err(WireError::Schema("arguments"));
+            }
+            Message::ToolCall {
+                call_id: as_u32(req(p, "call_id")?, "call_id")?,
+                server_id: mcp_id(req(p, "server_id")?, "server_id")?,
+                tool_id: mcp_id(req(p, "tool_id")?, "tool_id")?,
+                arguments: arguments.clone(),
+            }
+        }
+        "ToolResult" => {
+            let p = fields(body, "ToolResult", &["call_id", "outcome"], &[])?;
+            Message::ToolResult {
+                call_id: as_u32(req(p, "call_id")?, "call_id")?,
+                outcome: outcome_from(req(p, "outcome")?)?,
+            }
+        }
+        "Result" => {
+            let p = fields(body, "Result", &["output"], &[])?;
+            let o = fields(req(p, "output")?, "output", &["value", "content"], &[])?;
+            Message::Result {
+                output: Output {
+                    value: req(o, "value")?.clone(),
+                    content: content_blocks(req(o, "content")?)?,
+                },
+            }
+        }
+        "Cancel" => {
+            let p = fields(body, "Cancel", &["reason"], &[])?;
+            let reason = match as_str(req(p, "reason")?, "reason")? {
+                "user" => CancelReason::User,
+                "deadline" => CancelReason::Deadline,
+                "shutdown" => CancelReason::Shutdown,
+                "violation" => CancelReason::Violation,
+                _ => return Err(WireError::Schema("reason")),
+            };
+            Message::Cancel { reason }
+        }
+        "Error" => Message::Error(error_body(body)?),
+        _ => return Err(WireError::Schema("kind")),
+    })
+}
+
+fn payload_from(value: &Json) -> Result<Payload, WireError> {
+    let Json::Object(p) = value else {
+        return Err(WireError::Schema("payload"));
+    };
+    match as_str(req(p, "kind")?, "payload")? {
+        "native_fixture" => {
+            let p = fields(value, "payload", &["kind", "fixture_id", "input"], &[])?;
+            Ok(Payload::NativeFixture {
+                fixture_id: ascii_id(req(p, "fixture_id")?, "fixture_id")?,
+                input: req(p, "input")?.clone(),
+            })
+        }
+        "javascript" => {
+            let p = fields(value, "payload", &["kind", "code", "input"], &[])?;
+            Ok(Payload::Javascript {
+                code: as_str(req(p, "code")?, "code")?.to_owned(),
+                input: req(p, "input")?.clone(),
+            })
+        }
+        _ => Err(WireError::Schema("payload")),
+    }
+}
+
+fn outcome_from(value: &Json) -> Result<CallOutcome, WireError> {
+    let Json::Object(p) = value else {
+        return Err(WireError::Schema("outcome"));
+    };
+    let status = as_str(req(p, "status")?, "status")?;
+    match status {
+        "response_received" if field(p, "result").is_some() => {
+            let p = fields(value, "outcome", &["status", "result"], &[])?;
+            Ok(CallOutcome::Response(tool_result(req(p, "result")?)?))
+        }
+        "response_received" => {
+            let p = fields(value, "outcome", &["status", "rpc_error"], &[])?;
+            let e = fields(
+                req(p, "rpc_error")?,
+                "rpc_error",
+                &["code", "message"],
+                &["data"],
+            )?;
+            Ok(CallOutcome::RpcError {
+                code: as_i64(req(e, "code")?, "rpc_error.code")?,
+                message: as_str(req(e, "message")?, "rpc_error.message")?.to_owned(),
+                data: field(e, "data").cloned(),
+            })
+        }
+        "not_dispatched" | "outcome_unknown" => {
+            let p = fields(value, "outcome", &["status", "error"], &[])?;
+            let body = error_body(req(p, "error")?)?;
+            Ok(if status == "not_dispatched" {
+                CallOutcome::NotDispatched(body)
+            } else {
+                CallOutcome::OutcomeUnknown(body)
+            })
+        }
+        _ => Err(WireError::Schema("status")),
+    }
+}
+
+fn tool_result(value: &Json) -> Result<Json, WireError> {
+    let p = fields(
+        value,
+        "result",
+        &["content"],
+        &["structuredContent", "isError", "_meta"],
+    )?;
+    content_blocks(req(p, "content")?)?;
+    let typed = |key, ok: fn(&Json) -> bool| field(p, key).is_none_or(ok);
+    if !typed("structuredContent", |v| matches!(v, Json::Object(_)))
+        || !typed("isError", |v| matches!(v, Json::Bool(_)))
+        || !typed("_meta", |v| matches!(v, Json::Object(_)))
+    {
+        return Err(WireError::Schema("result"));
+    }
+    Ok(value.clone())
+}
+
+/// MCP ContentBlock 닫힌 union: type과 그 종류의 필수 필드·타입을 확인하고, 선택 필드(annotations·_meta 등)는
+/// 손실 없이 보존한다.
+fn content_blocks(value: &Json) -> Result<Vec<Json>, WireError> {
+    let Json::Array(blocks) = value else {
+        return Err(WireError::Schema("content"));
+    };
+    for block in blocks {
+        let Json::Object(p) = block else {
+            return Err(WireError::Schema("content block"));
+        };
+        let strings: &[&str] = match as_str(req(p, "type")?, "content type")? {
+            "text" => &["text"],
+            "image" | "audio" => &["data", "mimeType"],
+            "resource_link" => &["uri", "name"],
+            "resource" => {
+                let resource = req(p, "resource")?;
+                let Json::Object(r) = resource else {
+                    return Err(WireError::Schema("content block"));
+                };
+                as_str(req(r, "uri")?, "content block")?;
+                // embedded resource는 text 또는 blob 문자열 중 정확히 하나를 가진다.
+                let body: Vec<_> = ["text", "blob"]
+                    .iter()
+                    .filter_map(|k| field(r, k))
+                    .collect();
+                if body.len() != 1 || !matches!(body[0], Json::String(_)) {
+                    return Err(WireError::Schema("content block"));
+                }
+                &[]
+            }
+            _ => return Err(WireError::Schema("content type")),
+        };
+        for key in strings {
+            as_str(req(p, key)?, "content block")?;
+        }
+    }
+    Ok(blocks.clone())
+}
+
+fn error_body(value: &Json) -> Result<ErrorBody, WireError> {
+    let p = fields(value, "error", &["code", "stage", "message"], &[])?;
+    let code = ErrorCode::from_name(as_str(req(p, "code")?, "error.code")?)
+        .ok_or(WireError::Schema("error.code"))?;
+    let stage = Stage::from_name(as_str(req(p, "stage")?, "error.stage")?)
+        .ok_or(WireError::Schema("error.stage"))?;
+    let message = as_str(req(p, "message")?, "error.message")?;
+    if message.len() > limits::MAX_ERROR_MESSAGE {
+        return Err(WireError::Schema("error.message"));
+    }
+    Ok(ErrorBody {
+        code,
+        stage,
+        message: message.to_owned(),
+    })
+}
+
+fn obj(pairs: Vec<(&str, Json)>) -> Json {
+    Json::Object(pairs.into_iter().map(|(k, v)| (k.to_owned(), v)).collect())
+}
+
+fn num(n: impl ToString) -> Json {
+    Json::Number(n.to_string())
+}
+
+fn text(s: &str) -> Json {
+    Json::String(s.to_owned())
+}
+
+fn error_json(body: &ErrorBody) -> Json {
+    obj(vec![
+        ("code", text(body.code.as_str())),
+        ("stage", text(body.stage.as_str())),
+        ("message", text(&body.message)),
+    ])
+}
+
+fn message_json(message: &Message) -> Json {
+    match message {
+        Message::Hello { worker_build_id } => obj(vec![
+            ("protocol_version", num(PROTOCOL_VERSION)),
+            ("worker_build_id", text(worker_build_id)),
+        ]),
+        Message::Start { payload } => {
+            let payload = match payload {
+                Payload::NativeFixture { fixture_id, input } => obj(vec![
+                    ("kind", text("native_fixture")),
+                    ("fixture_id", text(fixture_id)),
+                    ("input", input.clone()),
+                ]),
+                Payload::Javascript { code, input } => obj(vec![
+                    ("kind", text("javascript")),
+                    ("code", text(code)),
+                    ("input", input.clone()),
+                ]),
+            };
+            obj(vec![("profile_id", text("P0")), ("payload", payload)])
+        }
+        Message::ToolCall {
+            call_id,
+            server_id,
+            tool_id,
+            arguments,
+        } => obj(vec![
+            ("call_id", num(call_id)),
+            ("server_id", text(server_id)),
+            ("tool_id", text(tool_id)),
+            ("arguments", arguments.clone()),
+        ]),
+        Message::ToolResult { call_id, outcome } => {
+            let outcome = match outcome {
+                CallOutcome::Response(result) => obj(vec![
+                    ("status", text("response_received")),
+                    ("result", result.clone()),
+                ]),
+                CallOutcome::RpcError {
+                    code,
+                    message,
+                    data,
+                } => {
+                    let mut e = vec![("code", num(code)), ("message", text(message))];
+                    if let Some(data) = data {
+                        e.push(("data", data.clone()));
+                    }
+                    obj(vec![
+                        ("status", text("response_received")),
+                        ("rpc_error", obj(e)),
+                    ])
+                }
+                CallOutcome::NotDispatched(body) => obj(vec![
+                    ("status", text("not_dispatched")),
+                    ("error", error_json(body)),
+                ]),
+                CallOutcome::OutcomeUnknown(body) => obj(vec![
+                    ("status", text("outcome_unknown")),
+                    ("error", error_json(body)),
+                ]),
+            };
+            obj(vec![("call_id", num(call_id)), ("outcome", outcome)])
+        }
+        Message::Result { output } => obj(vec![(
+            "output",
+            obj(vec![
+                ("value", output.value.clone()),
+                ("content", Json::Array(output.content.clone())),
+            ]),
+        )]),
+        Message::Cancel { reason } => obj(vec![("reason", text(reason.as_str()))]),
+        Message::Error(body) => error_json(body),
+    }
+}

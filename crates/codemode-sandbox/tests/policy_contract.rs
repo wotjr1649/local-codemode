@@ -1,0 +1,489 @@
+//! C-04: 가짜 backend로 정책·capability·수명주기 전이를 검사한다.
+//! fake_ 테스트의 결과는 OS/PSEC 강제 증거가 아니다. Native 호출·Worker 프로세스 실행 없음.
+
+use std::time::Duration;
+
+use codemode_protocol::{
+    Cleanup, Envelope, ErrorCode, HostSession, Json, Message, Payload, Profile, RunId, Stage,
+};
+use codemode_sandbox::{
+    Arch, Backend, Capability, Fault, HostInfo, Observation, Policy, Reap, RunOutcome, Sandbox,
+    SandboxError, WindowsRelease,
+};
+
+struct Fake {
+    host: HostInfo,
+    caps: Vec<Capability>,
+    prepare: Result<(), Fault>,
+    spawn: Result<(), Fault>,
+    seen: Observation,
+    reap: Reap,
+    clock: Duration,
+    prepare_cost: Duration,
+    observe_cost: Duration,
+    run_cost: Duration,
+    reap_cost: Duration,
+    spawned: u32,
+    terminated: u32,
+    delivered: Vec<Vec<u8>>,
+}
+
+impl Fake {
+    fn healthy() -> Self {
+        Self {
+            host: HostInfo {
+                release: WindowsRelease::H25H2,
+                build: 26200,
+                revision: 9278,
+                arch: Arch::X64,
+            },
+            caps: Policy::P0.required().to_vec(),
+            prepare: Ok(()),
+            spawn: Ok(()),
+            seen: Observation {
+                alive: true,
+                supervised: true,
+                enforced: Policy::P0.required().to_vec(),
+            },
+            reap: Reap {
+                process_gone: Some(true),
+                resources_released: Some(true),
+            },
+            clock: Duration::ZERO,
+            prepare_cost: Duration::from_secs(1),
+            observe_cost: Duration::ZERO,
+            run_cost: Duration::from_secs(1),
+            reap_cost: Duration::from_secs(1),
+            spawned: 0,
+            terminated: 0,
+            delivered: Vec::new(),
+        }
+    }
+}
+
+impl Backend for Fake {
+    type Process = u32;
+
+    fn now(&mut self) -> Duration {
+        self.clock
+    }
+    fn host_info(&mut self) -> HostInfo {
+        self.host
+    }
+    fn capabilities(&mut self) -> Vec<Capability> {
+        self.caps.clone()
+    }
+    fn prepare(&mut self, _: &Policy) -> Result<(), Fault> {
+        self.clock += self.prepare_cost;
+        self.prepare
+    }
+    fn spawn_fixed_worker(&mut self, _: &Policy) -> Result<u32, Fault> {
+        self.spawn?;
+        self.spawned += 1;
+        Ok(self.spawned)
+    }
+    fn observe(&mut self, _: &u32) -> Observation {
+        self.clock += self.observe_cost;
+        self.seen.clone()
+    }
+    fn deliver(&mut self, _: &mut u32, frame: &[u8], _: Duration) -> RunOutcome {
+        self.clock += self.run_cost;
+        self.delivered.push(frame.to_vec());
+        RunOutcome::Finished
+    }
+    fn terminate(&mut self, _: u32) -> Reap {
+        self.clock += self.reap_cost;
+        self.terminated += 1;
+        self.reap
+    }
+}
+
+const RUN: &str = "0123456789abcdef0123456789abcdef";
+
+fn err(code: ErrorCode, stage: Stage) -> SandboxError {
+    SandboxError { code, stage }
+}
+
+/// Worker Hello를 이미 받은 세션. Host Ready 확정은 Sandbox::run이 한다.
+fn session(profile: Profile) -> HostSession {
+    let run_id = RunId::parse(RUN).unwrap();
+    let mut s = HostSession::new(run_id.clone(), profile);
+    let hello = Message::Hello {
+        worker_build_id: "fixed-smoke-1".into(),
+    };
+    s.receive(Envelope {
+        run_id,
+        seq: 0,
+        message: hello,
+    })
+    .unwrap();
+    s
+}
+
+fn fixture() -> Payload {
+    Payload::NativeFixture {
+        fixture_id: "smoke".into(),
+        input: Json::Null,
+    }
+}
+
+struct Outcome {
+    result: Result<RunOutcome, SandboxError>,
+    cleanup: Option<Cleanup>,
+    spawned: u32,
+    terminated: u32,
+    delivered: Vec<Vec<u8>>,
+}
+
+/// 전체 수명주기. 실패 지점 이후 단계는 실행되지 않으며 생성된 Worker는 항상 회수한다.
+fn lifecycle_with(fake: Fake, mut s: HostSession, payload: Payload) -> Outcome {
+    let mut sandbox = Sandbox::new(fake);
+    let mut cleanup = None;
+    let result = (|| {
+        let caps = sandbox.probe(Policy::P0.required())?;
+        let prepared = sandbox.prepare(caps, Policy::P0)?;
+        let mut worker = sandbox.spawn(prepared)?;
+        let outcome = sandbox
+            .verify_ready(&mut worker)
+            .and_then(|ready| sandbox.run(ready, &mut s, payload));
+        cleanup = Some(sandbox.terminate_and_collect(worker).cleanup);
+        outcome
+    })();
+    let b = sandbox.backend();
+    Outcome {
+        result,
+        cleanup,
+        spawned: b.spawned,
+        terminated: b.terminated,
+        delivered: b.delivered.clone(),
+    }
+}
+
+fn lifecycle(fake: Fake) -> Outcome {
+    lifecycle_with(fake, session(Profile::M0), fixture())
+}
+
+#[test]
+fn fake_healthy_lifecycle_delivers_one_validated_start_frame() {
+    let o = lifecycle(Fake::healthy());
+    assert_eq!(o.result, Ok(RunOutcome::Finished));
+    assert_eq!(o.cleanup, Some(Cleanup::Verified));
+    assert_eq!((o.spawned, o.terminated), (1, 1));
+    assert_eq!(o.delivered.len(), 1);
+    let env = codemode_protocol::decode(&o.delivered[0], codemode_protocol::Side::Host).unwrap();
+    assert!(matches!(env.message, Message::Start { .. }));
+}
+
+#[test]
+fn fake_unsupported_host_is_rejected_before_spawn() {
+    let recorded_pc = HostInfo {
+        release: WindowsRelease::H25H2,
+        build: 26200,
+        revision: 8873,
+        arch: Arch::X64,
+    };
+    let hosts = [
+        recorded_pc,
+        HostInfo {
+            arch: Arch::Arm64,
+            revision: 9278,
+            ..recorded_pc
+        },
+        HostInfo {
+            release: WindowsRelease::H24H2,
+            revision: 9278,
+            ..recorded_pc
+        },
+        HostInfo {
+            release: WindowsRelease::Other,
+            build: 26300,
+            revision: 9999,
+            ..recorded_pc
+        },
+    ];
+    for host in hosts {
+        let o = lifecycle(Fake {
+            host,
+            ..Fake::healthy()
+        });
+        assert_eq!(
+            o.result,
+            Err(err(ErrorCode::UnsupportedHost, Stage::Probed)),
+            "{host:?}"
+        );
+        assert_eq!((o.cleanup, o.spawned), (None, 0));
+        assert!(o.delivered.is_empty());
+    }
+    let floor = HostInfo {
+        release: WindowsRelease::H24H2,
+        build: 26100,
+        revision: 9278,
+        arch: Arch::X64,
+    };
+    assert!(floor.is_supported());
+}
+
+#[test]
+fn fake_each_missing_capability_is_rejected_before_spawn() {
+    for missing in Policy::P0.required() {
+        let caps = Policy::P0
+            .required()
+            .iter()
+            .copied()
+            .filter(|c| c != missing)
+            .collect();
+        let o = lifecycle(Fake {
+            caps,
+            ..Fake::healthy()
+        });
+        assert_eq!(
+            o.result,
+            Err(err(ErrorCode::MissingCapability, Stage::Probed)),
+            "{missing:?}"
+        );
+        assert_eq!(o.spawned, 0);
+        assert!(o.delivered.is_empty());
+    }
+}
+
+#[test]
+fn fake_weaker_probe_cannot_prepare_p0() {
+    let mut sandbox = Sandbox::new(Fake::healthy());
+    let caps = sandbox.probe(&[Capability::NativePsec]).unwrap();
+    assert_eq!(
+        sandbox.prepare(caps, Policy::P0).unwrap_err(),
+        err(ErrorCode::PolicyNotEnforceable, Stage::Prepared)
+    );
+    assert_eq!(sandbox.backend().spawned, 0);
+}
+
+#[test]
+fn fake_limit_application_failure_stops_before_spawn() {
+    for (fault, code) in [
+        (Fault::NotEnforceable, ErrorCode::PolicyNotEnforceable),
+        (Fault::SetupFailed, ErrorCode::IsolationSetupFailed),
+    ] {
+        let o = lifecycle(Fake {
+            prepare: Err(fault),
+            ..Fake::healthy()
+        });
+        assert_eq!(o.result, Err(err(code, Stage::Prepared)));
+        assert_eq!(o.spawned, 0);
+        assert!(o.delivered.is_empty());
+    }
+    let o = lifecycle(Fake {
+        spawn: Err(Fault::SetupFailed),
+        ..Fake::healthy()
+    });
+    assert_eq!(
+        o.result,
+        Err(err(ErrorCode::IsolationSetupFailed, Stage::Bootstrapping))
+    );
+    assert!(o.delivered.is_empty());
+}
+
+#[test]
+fn fake_each_unobserved_capability_blocks_ready() {
+    for missing in Policy::P0.required() {
+        let enforced = Policy::P0
+            .required()
+            .iter()
+            .copied()
+            .filter(|c| c != missing)
+            .collect();
+        let seen = Observation {
+            alive: true,
+            supervised: true,
+            enforced,
+        };
+        let o = lifecycle(Fake {
+            seen,
+            ..Fake::healthy()
+        });
+        assert_eq!(
+            o.result,
+            Err(err(ErrorCode::VerificationFailed, Stage::Ready)),
+            "{missing:?}"
+        );
+        assert_eq!(
+            (o.cleanup, o.terminated),
+            (Some(Cleanup::Verified), 1),
+            "spawned worker is still collected"
+        );
+        assert!(o.delivered.is_empty());
+    }
+}
+
+#[test]
+fn fake_lost_supervision_or_dead_worker_blocks_ready() {
+    let ok = Fake::healthy().seen;
+    for (seen, code) in [
+        (
+            Observation {
+                supervised: false,
+                ..ok.clone()
+            },
+            ErrorCode::VerificationFailed,
+        ),
+        (
+            Observation { alive: false, ..ok },
+            ErrorCode::WorkerTerminated,
+        ),
+    ] {
+        let o = lifecycle(Fake {
+            seen,
+            ..Fake::healthy()
+        });
+        assert_eq!(o.result, Err(err(code, Stage::Ready)));
+        assert_eq!(o.terminated, 1);
+        assert!(o.delivered.is_empty());
+    }
+}
+
+#[test]
+fn fake_prepare_deadline_boundary() {
+    let at_limit = lifecycle(Fake {
+        prepare_cost: Duration::from_secs(10),
+        ..Fake::healthy()
+    });
+    assert_eq!(at_limit.result, Ok(RunOutcome::Finished));
+
+    let o = lifecycle(Fake {
+        prepare_cost: Duration::from_secs(11),
+        ..Fake::healthy()
+    });
+    assert_eq!(
+        o.result,
+        Err(err(ErrorCode::ResourceLimitExceeded, Stage::Bootstrapping))
+    );
+    assert_eq!(
+        o.spawned, 0,
+        "no Worker is created after the prepare deadline"
+    );
+
+    // 관측이 늦어 deadline을 넘기면 Ready가 아니다.
+    let slow_observe = Fake {
+        prepare_cost: Duration::from_secs(9),
+        observe_cost: Duration::from_secs(2),
+        ..Fake::healthy()
+    };
+    let o = lifecycle(slow_observe);
+    assert_eq!(
+        o.result,
+        Err(err(ErrorCode::ResourceLimitExceeded, Stage::Ready))
+    );
+    assert_eq!(o.terminated, 1);
+    assert!(o.delivered.is_empty());
+}
+
+#[test]
+fn fake_run_deadline_is_separate_from_prepare() {
+    // 준비에 6초를 써도 실행 5초는 Start(전달) 시점부터 따로 잰다.
+    let slow_prepare = Fake {
+        prepare_cost: Duration::from_secs(6),
+        run_cost: Duration::from_secs(5),
+        ..Fake::healthy()
+    };
+    assert_eq!(lifecycle(slow_prepare).result, Ok(RunOutcome::Finished));
+    let slow_run = Fake {
+        run_cost: Duration::from_secs(6),
+        ..Fake::healthy()
+    };
+    assert_eq!(lifecycle(slow_run).result, Ok(RunOutcome::TimedOut));
+}
+
+#[test]
+fn fake_payload_must_pass_host_session_validation() {
+    let js = Payload::Javascript {
+        code: "1".into(),
+        input: Json::Null,
+    };
+    let o = lifecycle_with(Fake::healthy(), session(Profile::M0), js);
+    assert_eq!(o.result, Err(err(ErrorCode::InvalidRequest, Stage::Ready)));
+    assert!(o.delivered.is_empty());
+
+    let big = Payload::Javascript {
+        code: "x".repeat(64 * 1024 + 1),
+        input: Json::Null,
+    };
+    let o = lifecycle_with(Fake::healthy(), session(Profile::P0), big);
+    assert_eq!(
+        o.result,
+        Err(err(ErrorCode::ResourceLimitExceeded, Stage::Ready))
+    );
+    assert!(o.delivered.is_empty());
+
+    // Worker Hello를 받지 않은 세션은 Ready가 될 수 없다.
+    let no_hello = HostSession::new(RunId::parse(RUN).unwrap(), Profile::M0);
+    let o = lifecycle_with(Fake::healthy(), no_hello, fixture());
+    assert_eq!(
+        o.result,
+        Err(err(ErrorCode::VerificationFailed, Stage::Ready))
+    );
+    assert!(o.delivered.is_empty());
+}
+
+#[test]
+fn fake_worker_accepts_only_one_payload() {
+    let mut sandbox = Sandbox::new(Fake::healthy());
+    let caps = sandbox.probe(Policy::P0.required()).unwrap();
+    let prepared = sandbox.prepare(caps, Policy::P0).unwrap();
+    let mut worker = sandbox.spawn(prepared).unwrap();
+    let ready = sandbox.verify_ready(&mut worker).unwrap();
+    let mut s = session(Profile::M0);
+    sandbox.run(ready, &mut s, fixture()).unwrap();
+    assert_eq!(
+        sandbox.verify_ready(&mut worker).unwrap_err(),
+        err(ErrorCode::VerificationFailed, Stage::Ready)
+    );
+    let _ = sandbox.terminate_and_collect(worker);
+    assert_eq!(sandbox.backend().delivered.len(), 1);
+}
+
+#[test]
+fn fake_cleanup_needs_observed_exit_within_deadline() {
+    let one = Duration::from_secs(1);
+    let cases = [
+        (Some(true), None, one, Cleanup::Unknown),
+        (None, None, one, Cleanup::Unknown),
+        (Some(false), Some(true), one, Cleanup::Failed),
+        (Some(true), Some(false), one, Cleanup::Failed),
+        (
+            Some(true),
+            Some(true),
+            Duration::from_secs(6),
+            Cleanup::Failed,
+        ),
+    ];
+    for (process_gone, resources_released, reap_cost, expected) in cases {
+        let reap = Reap {
+            process_gone,
+            resources_released,
+        };
+        let o = lifecycle(Fake {
+            reap,
+            reap_cost,
+            ..Fake::healthy()
+        });
+        assert_eq!(o.cleanup, Some(expected), "{reap:?} {reap_cost:?}");
+    }
+}
+
+#[test]
+fn p0_policy_values_are_fixed() {
+    let p = Policy::P0;
+    assert_eq!(
+        (p.process_memory_bytes(), p.max_processes()),
+        (128 * 1024 * 1024, 1)
+    );
+    let d = p.deadlines();
+    assert_eq!(
+        (d.prepare, d.run, d.reap),
+        (
+            Duration::from_secs(10),
+            Duration::from_secs(5),
+            Duration::from_secs(5)
+        )
+    );
+    assert_eq!(p.required().len(), 9);
+}

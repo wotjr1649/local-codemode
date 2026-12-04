@@ -1,0 +1,14 @@
+*.rs text eol=lf
+Cargo.toml text eol=lf
+Cargo.lock text eol=lf
+rust-toolchain.toml text eol=lf
+AGENTS.md text eol=lf
+CLAUDE.md text eol=lf
+.gitignore text eol=lf
+.gitattributes text eol=lf
+
+docs/conversations/** -text
+docs/changes/local-codemode-foundation/intent.md -text
+docs/changes/local-codemode-foundation/spec.md -text
+docs/changes/local-codemode-foundation/plan.md -text
+docs/specs/local-codemode/workspace.md -text

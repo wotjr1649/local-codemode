@@ -1,0 +1,450 @@
+//! Host 쪽 순서·귀속 검증과 Host 전용 최종 결과(spec §5–7).
+//! 카운터(seq·call_id·브리지 바이트)는 단계가 바뀌어도 초기화하지 않는다.
+
+use std::collections::BTreeMap;
+
+use crate::codec::WireError;
+use crate::message::{
+    CallOutcome, CancelReason, Envelope, ErrorBody, Message, Output, Payload, RunId, Side, Stage,
+    encode,
+};
+use crate::{ErrorCode, limits};
+
+/// 실행 단계별 허용 범위. 값은 고정 상수로만 만든다.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Profile {
+    tool_calls: u32,
+    javascript: bool,
+}
+
+impl Profile {
+    /// Native M0: ToolCall과 JavaScript payload를 받지 않는다.
+    pub const M0: Self = Self {
+        tool_calls: 0,
+        javascript: false,
+    };
+    /// P0 상한 전체(도구 요청 32). JavaScript는 M1 이후 단계에서만 쓴다.
+    pub const P0: Self = Self {
+        tool_calls: limits::MAX_TOOL_CALLS,
+        javascript: true,
+    };
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RunStatus {
+    Completed,
+    Rejected,
+    Cancelled,
+    TimedOut,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Cleanup {
+    Verified,
+    Failed,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CallState {
+    NotDispatched,
+    Dispatched,
+    ResponseReceived,
+    CancelRequested,
+    OutcomeUnknown,
+}
+
+/// 호출별 상태와 원격 오류 분류(JSON-RPC code)·가린 실패 정보.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CallReport {
+    pub call_id: u32,
+    pub state: CallState,
+    pub rpc_error_code: Option<i64>,
+    pub error: Option<ErrorBody>,
+}
+
+/// Host만 만드는 최종 결과. wire에서 decode하는 경로가 없고 crate 밖에서 직접 만들 수 없다.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct ExecutionResult {
+    pub run_id: RunId,
+    pub status: RunStatus,
+    /// completed이면서 cleanup verified일 때만 채운다.
+    pub output: Option<Output>,
+    /// 최초 실패 원인. 정리 결과는 cleanup에 따로 남는다.
+    pub error: Option<ErrorBody>,
+    pub cleanup: Cleanup,
+    pub calls: Vec<CallReport>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Phase {
+    AwaitHello,
+    AwaitReady,
+    Ready,
+    Running,
+    Stopping,
+    Closed,
+}
+
+impl Phase {
+    fn stage(self) -> Stage {
+        match self {
+            Self::AwaitHello | Self::AwaitReady => Stage::Bootstrapping,
+            Self::Ready => Stage::Ready,
+            Self::Running => Stage::Running,
+            Self::Stopping | Self::Closed => Stage::Stopping,
+        }
+    }
+}
+
+struct Call {
+    state: CallState,
+    done: bool,
+    rpc_error_code: Option<i64>,
+    error: Option<ErrorBody>,
+}
+
+pub struct HostSession {
+    run_id: RunId,
+    profile: Profile,
+    phase: Phase,
+    rx_seq: u32,
+    tx_seq: u32,
+    next_call: u32,
+    bridge_bytes: usize,
+    calls: BTreeMap<u32, Call>,
+    started: bool,
+    terminal: bool,
+    violated: bool,
+    rejected: bool,
+    output: Option<Output>,
+    cancel: Option<CancelReason>,
+    error: Option<ErrorBody>,
+}
+
+impl HostSession {
+    pub fn new(run_id: RunId, profile: Profile) -> Self {
+        Self {
+            run_id,
+            profile,
+            phase: Phase::AwaitHello,
+            rx_seq: 0,
+            tx_seq: 0,
+            next_call: 0,
+            bridge_bytes: 0,
+            calls: BTreeMap::new(),
+            started: false,
+            terminal: false,
+            violated: false,
+            rejected: false,
+            output: None,
+            cancel: None,
+            error: None,
+        }
+    }
+
+    /// Worker 채널에서 decode한 envelope를 받는다. 위반은 기록되고 이후 모든 Worker 메시지를 거부한다.
+    pub fn receive(&mut self, envelope: Envelope) -> Result<(), WireError> {
+        let result = self.accept(envelope);
+        if let Err(e) = result {
+            self.violate(e);
+        }
+        result
+    }
+
+    fn violate(&mut self, e: WireError) {
+        let stage = self.phase.stage();
+        self.error.get_or_insert(ErrorBody {
+            code: e.code(),
+            stage,
+            message: e.to_string(),
+        });
+        self.violated = true;
+        self.stop();
+    }
+
+    fn stop(&mut self) {
+        if self.phase != Phase::Closed {
+            self.phase = Phase::Stopping;
+        }
+    }
+
+    fn accept(&mut self, envelope: Envelope) -> Result<(), WireError> {
+        if self.violated || self.terminal || self.phase == Phase::Closed {
+            return Err(WireError::Order("message after end"));
+        }
+        if envelope.run_id != self.run_id {
+            return Err(WireError::Order("run_id"));
+        }
+        if envelope.seq != self.rx_seq {
+            return Err(WireError::Order("seq"));
+        }
+        self.rx_seq = self.rx_seq.checked_add(1).ok_or(WireError::Order("seq"))?;
+        match envelope.message {
+            Message::Hello { .. } if self.phase == Phase::AwaitHello => {
+                self.phase = Phase::AwaitReady;
+            }
+            Message::Error(body) if body.code.worker_may_send() => {
+                self.error.get_or_insert(body);
+                self.terminal = true;
+                self.stop();
+            }
+            // Cancel과 경쟁해 이미 날아온 호출은 위반이 아니다. 전송하지 않고 버린다.
+            Message::ToolCall { .. } if self.cancel.is_some() => {}
+            Message::ToolCall { .. }
+                if self.phase == Phase::Running && self.profile.tool_calls == 0 =>
+            {
+                return Err(WireError::Order("tool call in M0"));
+            }
+            Message::ToolCall { call_id, .. } if self.phase == Phase::Running => {
+                if call_id != self.next_call {
+                    return Err(WireError::Order("call_id"));
+                }
+                if call_id >= self.profile.tool_calls {
+                    return Err(WireError::Limit("tool calls"));
+                }
+                self.calls.insert(
+                    call_id,
+                    Call {
+                        state: CallState::NotDispatched,
+                        done: false,
+                        rpc_error_code: None,
+                        error: None,
+                    },
+                );
+                self.next_call += 1;
+            }
+            Message::Result { output }
+                if matches!(self.phase, Phase::Running | Phase::Stopping) =>
+            {
+                // 취소·Host 실패 뒤의 Result는 성공이 될 수 없으므로 활성 호출 검사는 Running에만 둔다.
+                if self.phase == Phase::Running && self.calls.values().any(|call| !call.done) {
+                    return Err(WireError::Order("result with active calls"));
+                }
+                self.output = Some(output);
+                self.terminal = true;
+                self.stop();
+            }
+            _ => return Err(WireError::Order("unexpected message")),
+        }
+        Ok(())
+    }
+
+    /// Host 자신의 OS 관찰로 Ready를 확정한 뒤 부른다. Worker Hello만으로는 Ready가 아니다.
+    pub fn mark_ready(&mut self) -> Result<(), WireError> {
+        if self.phase != Phase::AwaitReady || self.violated {
+            return Err(WireError::Order("ready"));
+        }
+        self.phase = Phase::Ready;
+        Ok(())
+    }
+
+    /// Ready 이후 한 번만 Start 프레임을 만든다. 실패하면 상태를 바꾸지 않는다.
+    pub fn start(&mut self, payload: Payload) -> Result<Vec<u8>, WireError> {
+        if self.phase != Phase::Ready || self.started {
+            return Err(WireError::Order("start"));
+        }
+        if let Payload::Javascript { code, .. } = &payload {
+            if !self.profile.javascript {
+                return Err(WireError::Schema("javascript payload in M0"));
+            }
+            if code.len() > limits::MAX_CODE {
+                return Err(WireError::Limit("code"));
+            }
+        }
+        let frame = self.encode_next(Message::Start { payload })?;
+        self.tx_seq += 1;
+        self.started = true;
+        self.phase = Phase::Running;
+        Ok(frame)
+    }
+
+    /// Broker가 실제 전송을 시작하기 직전에 부른다. 중지 단계에서는 새 전송을 허용하지 않는다.
+    pub fn mark_dispatched(&mut self, call_id: u32) -> Result<(), WireError> {
+        match self.calls.get_mut(&call_id) {
+            Some(call)
+                if self.phase == Phase::Running
+                    && !call.done
+                    && call.state == CallState::NotDispatched =>
+            {
+                call.state = CallState::Dispatched;
+                Ok(())
+            }
+            _ => Err(WireError::Order("dispatch")),
+        }
+    }
+
+    /// 호출 완료를 기록한다. 실행 중이면 Worker에 보낼 프레임을, 취소·종료 뒤의 늦은 결과면 None을 돌려준다.
+    /// 프레임을 만들 수 없으면 상태를 바꾸지 않는다.
+    pub fn tool_result(
+        &mut self,
+        call_id: u32,
+        outcome: CallOutcome,
+    ) -> Result<Option<Vec<u8>>, WireError> {
+        let call = self
+            .calls
+            .get(&call_id)
+            .ok_or(WireError::Order("unissued call"))?;
+        if call.done {
+            return Err(WireError::Order("duplicate completion"));
+        }
+        let undispatched = call.state == CallState::NotDispatched;
+        let (state, rpc_error_code, error) = match &outcome {
+            CallOutcome::NotDispatched(_) if !undispatched => {
+                return Err(WireError::Order("dispatched call reported not_dispatched"));
+            }
+            CallOutcome::OutcomeUnknown(_) if undispatched => {
+                return Err(WireError::Order(
+                    "undispatched call reported outcome_unknown",
+                ));
+            }
+            CallOutcome::NotDispatched(body) => {
+                (CallState::NotDispatched, None, Some(body.clone()))
+            }
+            CallOutcome::OutcomeUnknown(body) => {
+                (CallState::OutcomeUnknown, None, Some(body.clone()))
+            }
+            CallOutcome::RpcError { code, .. } => (CallState::ResponseReceived, Some(*code), None),
+            CallOutcome::Response(_) => (CallState::ResponseReceived, None, None),
+        };
+        let frame = if self.phase == Phase::Running {
+            Some(self.encode_next(Message::ToolResult { call_id, outcome })?)
+        } else {
+            None
+        };
+        if let Some(call) = self.calls.get_mut(&call_id) {
+            *call = Call {
+                state,
+                done: true,
+                rpc_error_code,
+                error,
+            };
+        }
+        let Some(frame) = frame else {
+            return Ok(None);
+        };
+        self.tx_seq += 1;
+        self.bridge_bytes += 4 + frame.len();
+        if self.bridge_bytes > limits::MAX_BRIDGE {
+            self.violate(WireError::Limit("bridge bytes"));
+            return Err(WireError::Limit("bridge bytes"));
+        }
+        Ok(Some(frame))
+    }
+
+    /// 실행 전체 취소. 전송된 활성 호출은 cancel_requested가 된다.
+    pub fn cancel(&mut self, reason: CancelReason) -> Result<Vec<u8>, WireError> {
+        if self.phase != Phase::Running {
+            return Err(WireError::Order("cancel"));
+        }
+        let frame = self.encode_next(Message::Cancel { reason })?;
+        self.tx_seq += 1;
+        for call in self.calls.values_mut() {
+            if !call.done && call.state == CallState::Dispatched {
+                call.state = CallState::CancelRequested;
+            }
+        }
+        self.cancel = Some(reason);
+        self.phase = Phase::Stopping;
+        Ok(frame)
+    }
+
+    /// Host 쪽 실패(probe·정책·감독 등). 다른 원인보다 먼저 일어났고 Start 전이면 rejected로 끝난다.
+    pub fn fail(&mut self, error: ErrorBody) {
+        if self.error.is_none() {
+            self.rejected = !self.started;
+            self.error = Some(error);
+        }
+        self.stop();
+    }
+
+    /// 채널 EOF. terminal 이전의 EOF는 성공으로 해석하지 않는다.
+    pub fn eof(&mut self) {
+        // 취소 뒤의 EOF는 Host가 요청한 종료이므로 새 원인이 아니다.
+        if !self.terminal && self.cancel.is_none() {
+            let stage = self.phase.stage();
+            self.error.get_or_insert(ErrorBody {
+                code: ErrorCode::WorkerTerminated,
+                stage,
+                message: "channel closed before a terminal message".to_owned(),
+            });
+        }
+        self.phase = Phase::Closed;
+    }
+
+    /// 다음 tx seq로 프레임을 만든다. 호출자가 성공한 뒤에만 tx_seq를 올린다.
+    fn encode_next(&self, message: Message) -> Result<Vec<u8>, WireError> {
+        if self.tx_seq == u32::MAX {
+            return Err(WireError::Order("seq"));
+        }
+        let envelope = Envelope {
+            run_id: self.run_id.clone(),
+            seq: self.tx_seq,
+            message,
+        };
+        encode(&envelope, Side::Host)
+    }
+
+    /// 회수 확인 결과를 받아 최종 결과를 만든다. 최초 실패 원인과 정리 결과를 따로 보존한다.
+    pub fn finish(self, cleanup: Cleanup) -> ExecutionResult {
+        let stage = self.phase.stage();
+        let (status, error, output) = match (self.cancel, self.error, self.output) {
+            (Some(CancelReason::Deadline), error, _) => (RunStatus::TimedOut, error, None),
+            (Some(_), error, _) => (RunStatus::Cancelled, error, None),
+            (None, Some(error), _) if self.rejected => (RunStatus::Rejected, Some(error), None),
+            (None, Some(error), _) => (RunStatus::Failed, Some(error), None),
+            (None, None, Some(output)) if cleanup == Cleanup::Verified => {
+                (RunStatus::Completed, None, Some(output))
+            }
+            (None, None, Some(_)) => (
+                RunStatus::Failed,
+                Some(host_error(
+                    ErrorCode::CleanupFailed,
+                    Stage::Reaped,
+                    "cleanup not verified",
+                )),
+                None,
+            ),
+            (None, None, None) => (
+                RunStatus::Failed,
+                Some(host_error(
+                    ErrorCode::WorkerTerminated,
+                    stage,
+                    "no terminal message",
+                )),
+                None,
+            ),
+        };
+        let calls = self
+            .calls
+            .into_iter()
+            .map(|(call_id, call)| CallReport {
+                call_id,
+                state: match call.state {
+                    CallState::Dispatched if !call.done => CallState::OutcomeUnknown,
+                    state => state,
+                },
+                rpc_error_code: call.rpc_error_code,
+                error: call.error,
+            })
+            .collect();
+        ExecutionResult {
+            run_id: self.run_id,
+            status,
+            output,
+            error,
+            cleanup,
+            calls,
+        }
+    }
+}
+
+fn host_error(code: ErrorCode, stage: Stage, message: &str) -> ErrorBody {
+    ErrorBody {
+        code,
+        stage,
+        message: message.to_owned(),
+    }
+}

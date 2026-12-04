@@ -1,0 +1,22 @@
+[workspace]
+members = [
+    "crates/codemode-protocol",
+    "crates/codemode-sandbox",
+    "crates/codemode-worker",
+    "crates/codemode-cli",
+]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.0"
+license = "Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+codemode-protocol = { path = "crates/codemode-protocol" }
+codemode-sandbox = { path = "crates/codemode-sandbox" }
+
+[workspace.lints.rust]
+unsafe_code = "deny"

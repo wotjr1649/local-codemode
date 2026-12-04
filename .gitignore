@@ -1,0 +1,15 @@
+# Build and release output
+/target/
+/dist/
+
+# Private local configuration, raw proof, and operator state
+/.local/
+/.work/
+/artifacts/handoff/
+
+# Python cache
+__pycache__/
+
+.env
+.env.*
+!.env.example

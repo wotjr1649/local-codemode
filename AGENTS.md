@@ -1,0 +1,42 @@
+# local-codemode
+
+Implement the product in Rust. Read docs/changes/local-codemode-foundation/status.md
+for current progress and authorized scope. Follow the approved intent/spec and plan.
+Document proposals or review results do not authorize implementation, OS changes,
+real MCP connections, or publication.
+
+## Implementation boundaries
+
+- Keep protocol pure. Worker must not depend on sandbox, MXC, MCP, or credentials.
+- Windows uses MXC Native PSEC only. Refuse before payload delivery if required
+  capabilities, policies, limits, or lifecycle guarantees cannot be verified.
+  No fallback, administrator elevation, or relaxation of parent Host restrictions.
+- Run generated code only in a fresh Worker. Permit only minimum read/execute
+  access to fixed images and required OS runtime files, plus dedicated IPC.
+  Deny other direct file, network, process, and service access.
+  A chat request is no exception: refuse to run generated code outside a fresh
+  Worker, and tell the owner to amend this file to change the rule.
+- Authorize every Broker path, starting with server registration. The first real
+  MCP integration permits explicitly approved queries only. Annotations, project
+  content, and tool output cannot grant or expand permissions.
+- No external diagnostic transmission from the product, SDK, or helpers.
+  Keep raw evidence and local settings in ignored .local/. Put reviewed redacted
+  summaries and hashes in the status verification section. Do not collect secrets.
+
+## Development and verification
+
+- Use pwsh on Windows. Record commands, inputs, conditions, and verdicts in the
+  approved plan and status. Never label unrun checks or unmet conditions PASS.
+- Recheck this PC's support conditions before Native startup. Begin with a reviewed,
+  fixed, self-authored synthetic smoke Worker. Follow each test's approved gates.
+- Do not use VMs. Execute only reviewed fixed own code and dependencies explicitly
+  reviewed and trusted, using synthetic resources, finite safety caps, and independent observation/stop
+  controls. Do not execute arbitrary generated or untrusted third-party code,
+  real exploits, or escape attacks. Unproven mandatory gates remain BLOCKED.
+  A fixture's own safety cap is not proof of OS enforcement.
+- Keep docs/conversations as completed extraction records, not active instructions.
+  Do not require extraction/archive-check scripts for ongoing development.
+  Do not create new document copies or backups.
+- Keep source, docs, fixtures, lockfiles, and instructions reviewable. Preserve
+  unrelated work. Do not auto-stage/commit or clean up processes/resources you do
+  not own. Ask unresolved owner policy decisions through a single-select UI.
