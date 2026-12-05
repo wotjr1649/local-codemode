@@ -6,7 +6,7 @@
 
 ## 현재 범위
 
-- 브랜치: codex/foundation-native-poc. 첫 부트스트랩 BASE: 0f4f2bce573ea399ad78214f36db5e2cff6a8470. 사용자 선택으로 B-01/B-02 1차 결과까지 로컬 커밋 `8cb935bad360a2ace5c9ff78844380b9f54449c6`을 만들었다(푸시 없음). 이어 사용자 선택으로 B-02 2차 보완과 B-00·B-01 기록을 로컬 커밋 `33f6f8a8de925f8135ddca7229f41bbc03da51fb`로 만들었다(푸시 없음). spec-8/plan-4/workspace-7 개정안은 미커밋이다.
+- 브랜치: codex/foundation-native-poc. 첫 부트스트랩 BASE: 0f4f2bce573ea399ad78214f36db5e2cff6a8470. 사용자 선택으로 B-01/B-02 1차 결과까지 로컬 커밋 `873d2563fc3187a937b5b5e0eb5ee4227b55b2e3`을 만들었다(푸시 없음). 이어 사용자 선택으로 B-02 2차 보완과 B-00·B-01 기록을 로컬 커밋 `34afb67bc0ec57dafe783933426dd07d02754c67`로 만들었다(푸시 없음). spec-8/plan-4/workspace-7 개정안은 미커밋이다.
 - 커밋 바이트 대조: 커밋한 40개 파일을 `git archive` 결과와 대조했다. 보존 대상(conversations, intent/spec/plan/workspace)은 모두 일치했다. 속성이 없는 README.md와 이 status.md는 시스템 `core.autocrlf=true` 때문에 새 checkout에서 CRLF가 된다(인덱스는 LF).
 - 사용자 허용(2026-12-04, 1차): B-01 Host 지침 자동 로딩 검증, 통과 시 B-02 순수 IPC/정책 구현·검사. Native 실행·OS 변경·실제 MCP·배포·커밋/푸시는 제외다. 사용자 결정은 UI 선택식으로 묻는다.
 - 사용자 선택(2026-12-04, 2차, Windows Update 전): B-02 보완, B-00 MXC 정적 신뢰 검토(의존성 추가·빌드 없음), B-01 보강 재검증, 위 로컬 커밋 1회. 관리자 토큰 정책은 미결정이다(사용자 재검토 요청).
