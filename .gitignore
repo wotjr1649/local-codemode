@@ -13,3 +13,6 @@ __pycache__/
 .env
 .env.*
 !.env.example
+
+# Exported AI conversation transcripts (kept local, never published)
+/docs/conversations/
