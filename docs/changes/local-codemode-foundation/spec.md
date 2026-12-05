@@ -1,7 +1,7 @@
 # local-codemode 상세 설계
 
 - 문서판: spec-10. 기준일: 2026-12-05. 2026-12-05 사용자 승인(UI 선택 16차), 독립 감사 2회 반영. 직전판은 spec-9(2026-12-04 사용자 승인(UI 선택), 독립 감사 3회 반영)다.
-- 재기준화(2026-12-05 사용자 결정): foundation ID는 B-00–B-03b로 닫고 B-04–B-06은 [native-gate](../native-gate/spec.md)로 넘겼다. 이 문서는 이력이다. 구현된 순수 계약은 [docs/specs](../../specs/local-codemode/ipc-protocol.md)로 옮겼고, 미증명 계약은 후속 change spec이 다시 기술한다.
+- 재기준화(2026-12-05 사용자 결정): foundation ID는 B-00–B-03b로 닫고 B-04–B-06은 [native-gate](../native-gate/spec.md)로 넘겼다. 이 문서는 이력이다. 구현된 순수 계약은 [docs/specs](../../specs/local-codemode/ipc-protocol.md)로 옮겼고, 미증명 계약은 후속 change spec이 다시 기술한다. 본문의 status 참조는 Git 이력의 `ced994b` 판 status를 뜻한다.
 - spec-9 대비 변경: 사용자 결정 15차의 실행 모드 G/H([D-5](#d-5))를 §1·§6.2·§8·§9·§11·§12에 반영했다. M0/M1과 Native 절(§3–§5, §14)은 바꾸지 않았다. Code Mode 비교 분석에서 나온 M2 설계 입력은 plan에 목록으로만 두고, spec 계약 변경은 M2 시작 때 감사와 함께 한다(사용자 결정 14차).
 - 상위 요구사항: [intent](intent.md). Rust/루트 계약: [workspace](../../specs/local-codemode/workspace.md).
 - 구현 순서와 현재 범위는 [plan](plan.md), [status](status.md)를 따른다.
@@ -39,7 +39,7 @@ Host/정책/Broker/SDK와 검토한 OS 기능은 신뢰 기반이다. 이미 장
 
 고정 Native 검사는 실제 OS 호출을 시도해 차단을 관찰해야 하므로 그 최소 바인딩은 허용한다. 이 코드는 검토된 자체 fixture이며 생성 JS에 OS/FFI API를 노출하지 않는다. native_fixture 선택은 신뢰된 conformance harness의 내부 경로에만 두고 공개 Gateway run_code에는 노출하지 않는다. 코드/feature/산출물이 바뀌면 과거 M0 artifact의 증거를 새 배포물 PASS로 자동 승계하지 않는다.
 
-외부 호출 가능한 라이브러리 수명주기는 `probe(required) → prepare(policy) → spawn(prepared) → verify_ready() → run(validated_payload) → terminate_and_collect()`다. 정확한 Rust 서명은 plan에서 고정한다. 준비/검증 상태 객체는 비공개 생성자로 만들고 직렬화 입력이나 Worker 자체 Ready 메시지로 승격할 수 없게 한다. 공개 API에서 raw spawn·정책 미검증 실행·상한 해제를 제공하지 않는다. 내부의 검토된 고정 부트스트랩만 payload 없이 검증 전에 실행할 수 있다.
+> 외부 호출 가능한 라이브러리 수명주기와 공개 API 금지 경계는 [workspace §2](../../specs/local-codemode/workspace.md#2-cargo와-패키지-경계)로 옮겼다(2026-12-05 재기준화).
 
 ## 3. 지원과 실패 시 거부
 
@@ -147,7 +147,7 @@ search_tools의 tools/list 각 페이지, 정의 조회의 downstream 요청, �
 
 > 공통 오류 목록과 실행 결과 상태는 [ipc-protocol §5](../../specs/local-codemode/ipc-protocol.md)로 옮겼다(2026-12-05 재기준화).
 
-외부 호출은 `not_dispatched → dispatched → response_received`와 `cancel_requested`, `outcome_unknown`을 구분한다. Host가 쓰기 전 거부한 경우에만 not_dispatched다. 전송 시작 뒤 응답 손실·취소·서버 crash는 효과가 없었다고 추정하지 않는다. MCP cancellation 통지는 강제 종료·부작용 취소 보장이 아니다. 읽기 전용 호출도 자동 재실행하지 않으며 사용자가 불명 상태를 보고 새로 요청하게 한다. 외부 서버를 종료하는 권한은 Worker 종료 권한과 다르다. [S-06](#s-06).
+외부 호출 상태 목록은 [ipc-protocol §5](../../specs/local-codemode/ipc-protocol.md)에 있다. 전송 시작 뒤 응답 손실·취소·서버 crash는 효과가 없었다고 추정하지 않는다. MCP cancellation 통지는 강제 종료·부작용 취소 보장이 아니다. 읽기 전용 호출도 자동 재실행하지 않으며 사용자가 불명 상태를 보고 새로 요청하게 한다. 외부 서버를 종료하는 권한은 Worker 종료 권한과 다르다. [S-06](#s-06).
 
 ## 8. 서버 등록·Broker 인가
 

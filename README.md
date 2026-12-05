@@ -2,7 +2,7 @@
 
 Rust로 개발하는 로컬 Code Mode Gateway다. Claude Code와 Codex에서 기존 MCP 도구를 탐색하고 제한된 코드로 조합하도록 한다. Windows MXC Native PSEC 보안 관문을 먼저 검증하며 이후 제한 JS·Gateway/Broker·인가·읽기 전용 MCP 순서로 개발한다.
 
-현재는 Rust 1.100.0의 4-crate 부트스트랩만 구현됐다. 형식·Worker 의존 경계·cargo check를 통과했으며 CLI와 Worker는 실행을 거부한다. IPC·Native 격리·JS·MCP는 아직 구현하지 않았다. 실제 검사와 한계는 현재 change의 status를 따른다.
+현재는 Rust 1.100.0의 4-crate 부트스트랩, 순수 IPC v1·정책 검사, Windows Native adapter의 업데이트 전 구현(컴파일과 순수 검사만)까지 있다. Native 격리는 관문 검증 전이고 JS·MCP는 아직 구현하지 않았으며, CLI와 Worker는 실행을 거부한다. 실제 검사와 한계는 현재 change의 status를 따른다.
 
 ## 개발 문서
 

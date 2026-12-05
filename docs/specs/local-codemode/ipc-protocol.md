@@ -1,8 +1,8 @@
 # IPC v1·실행 상태·결과 계약
 
-- 출처: foundation spec-10 §5–§7 가운데 B-02(2026-12-04 PASS, C-03·C-04)로 `codemode-protocol`과 sandbox 정책에 구현된 순수 계약이다. 2026-12-05 재기준화 때 옮겼다.
+- 출처: foundation spec-10 §5–§7 가운데 B-02(2026-12-04 PASS, C-03·C-04)와 B-03b의 conformance 프로필(C-03), 프레임 메모리 회귀(C-11)로 `codemode-protocol`과 sandbox 정책에 구현된 순수 계약이다. 2026-12-05 재기준화 때 옮겼다.
 - 이 문서는 Worker 프레임·메시지·실행 상태·오류의 형식과 P0 상한 값을 소유한다. Windows pipe 배치·Native 감독·Ready 관측은 [native-gate spec](../../changes/native-gate/spec.md)이, Gateway/Broker 예산과 외부 호출 처리는 해당 후속 change spec이 소유한다. 결정 배경은 [decisions](decisions.md)다.
-- 미증명: P0 값의 OS 강제(Native 관문), JavaScript payload, ToolCall 실제 처리. fake backend 결과는 OS 증거가 아니다.
+- 미증명: P0 값과 Ready·Reaped 조건, Job 기반 집행의 OS 강제(Native 관문), JavaScript payload, ToolCall 실제 처리와 Broker의 외부 호출 처리. B-02 구현에서 run_id 결합은 이름 대조뿐이고(실제 pipe·프로세스 결합은 native-gate), JSON-RPC 오류는 code만 호출 보고에 남으며, 취소와 경쟁해 버린 ToolCall은 `calls`에 나타나지 않는다. fake backend 결과는 OS 증거가 아니다.
 
 ## 1. 실행 상태
 
@@ -23,11 +23,11 @@ Worker가 보낸 Hello/Ready는 버전·생존 확인만 한다. Host는 자기 
 
 프레임은 4바이트 big-endian 길이와 해당 길이의 UTF-8 JSON으로 한다. 최대 길이를 검증한 뒤에만 버퍼를 확보한다. 객체의 중복 key·알 수 없는 필드/메시지·비정상 UTF-8·불완전/과대 프레임·깊이 초과·버전 불일치·역순·중복 request ID·다른 run ID는 거부하고 종료한다. 길이 제한 외 JSON 깊이는 32, 누적 수신 바이트도 제한한다. 메시지당 처리 후 상태 전이를 확인한다.
 
-공통 envelope는 `version=1`, `run_id`, `seq`, `kind`, `body`다. 각 송신 방향 seq는 0부터 단조 증가한다. 메시지는 Worker `Hello`, Host `Start`, Worker `ToolCall`/`Result`, Host `ToolResult`/`Cancel`, 양방향 `Error`다. Hello는 한 번, Start는 Ready 이후 한 번, terminal Result/Error는 한 번이다. Native M0에서는 ToolCall이 금지다. 호출 ID는 실행 내 유일하며 한도·큐를 소모한다. 종료 이후 응답·EOF·잘린 프레임은 성공으로 해석하지 않는다. Host crash에 대한 정리는 IPC EOF만 의존하지 않는다.
+공통 envelope는 `version=1`, `run_id`, `seq`, `kind`, `body`다. 각 송신 방향 seq는 0부터 정확히 1씩 증가한다. JSON 깊이 32는 envelope를 포함한 프레임 전체 기준이다. 메시지는 Worker `Hello`, Host `Start`, Worker `ToolCall`/`Result`, Host `ToolResult`/`Cancel`, 양방향 `Error`다. Hello는 한 번, Start는 Ready 이후 한 번, terminal Result/Error는 한 번이다. Native 관문 단계(M0)에서는 ToolCall이 금지이며 받으면 `VerificationFailed`다. 호출 ID는 실행 내 유일하며 한도·큐를 소모한다. 종료 이후 응답·EOF·잘린 프레임은 성공으로 해석하지 않는다. Host crash에 대한 정리는 IPC EOF만 의존하지 않는다.
 
 ## 3. P0 상한
 
-다음 값은 **초기 제품 프로필 P0 제안**이며([D-4](decisions.md#d-4) 시험 정책도 같은 값을 쓴다) 성능 보장이나 SDK가 제공하는 기능이라는 주장이 아니다. plan에서 소스/API에 근거한 강제 수단과 고정 Worker 시험 설계를 확정하고 M0에서 실제 강제를 검증한다. 강제 불가면 관문을 통과하지 못한다. 값 변경은 프로필 개정·관련 증거 재검토 대상이다. 모델/Worker가 값을 늘리거나 0/무제한으로 바꿀 수 없다.
+다음 값은 **초기 제품 프로필 P0 제안**이며([D-4](decisions.md#d-4) 시험 정책도 같은 값을 쓴다) 성능 보장이나 SDK가 제공하는 기능이라는 주장이 아니다. native-gate plan에서 소스/API에 근거한 강제 수단과 고정 Worker 시험 설계를 확정하고 Native 관문에서 실제 강제를 검증한다. 강제 불가면 관문을 통과하지 못한다. 값 변경은 프로필 개정·관련 증거 재검토 대상이다. 모델/Worker가 값을 늘리거나 0/무제한으로 바꿀 수 없다.
 
 | 항목 | P0 상한 | 집행/판정 |
 |---|---:|---|
@@ -62,10 +62,12 @@ Worker가 보낸 Hello/Ready는 버전·생존 확인만 한다. Host는 자기 
 
 활성 호출 map은 Host가 실제 pipe/run과 call_id를 결합해 소유한다. 여러 호출의 ToolResult는 역순 도착해도 call_id에 귀속한다. 미발행 ID·중복 응답은 프로토콜 위반이며 한 번 완료된 호출을 재완료하지 않는다. Worker의 Result/Error가 활성 호출 중 도착하면 성공을 거부하고 Stopping으로 전환해 각 외부 호출의 확정/불명 상태를 수집한다. 취소 이후 늦은 결과는 Host의 증거 상태만 갱신하고 Worker에 전달하거나 실행을 성공으로 바꾸지 않는다. Error/Cancel 자체에 응답을 요구하는 루프는 없다.
 
-최종 `ExecutionResult`는 **Host만** 생성하며 `{run_id, status, output?, error?, cleanup, calls}`를 담는다. status/cleanup은 §5 enum이고, calls는 call_id별 §5 상태·원격 오류 분류·가린 실패 정보를 포함한다. output은 정상 Result가 있어도 completed+cleanup verified일 때만 성공 출력으로 전달한다. 실패 시 존재했던 출력은 성공 결과로 공개하지 않고 가린 로컬 진단으로만 남긴다. Worker는 cleanup·외부 dispatch 상태를 확정할 수 없다. optional 필드가 없는 경우와 JSON null은 구분하고 plan의 codec 검사에 이 계약을 그대로 반영한다.
+최종 `ExecutionResult`는 **Host만** 생성하며 `{run_id, status, output?, error?, cleanup, calls}`를 담는다. status/cleanup은 §5 enum이고, calls는 call_id별 §5 외부 호출 상태·원격 오류 분류·가린 실패 정보를 포함한다. output은 정상 Result가 있어도 completed+cleanup verified일 때만 성공 출력으로 전달한다. 실패 시 존재했던 출력은 성공 결과로 공개하지 않고 가린 로컬 진단으로만 남긴다. Worker는 cleanup·외부 dispatch 상태를 확정할 수 없다. optional 필드가 없는 경우와 JSON null은 구분하고 codec 검사(C-03)에 이 계약을 그대로 반영한다.
 
 ## 5. 오류와 결과 상태
 
 공통 Native 오류는 `UnsupportedHost`, `MissingCapability`, `PolicyNotEnforceable`, `IsolationSetupFailed`, `VerificationFailed`, `ResourceLimitExceeded`, `WorkerTerminated`, `CleanupFailed`다. 프로토콜 위반은 `VerificationFailed`의 단계/원인으로, Broker 거부는 별도 `AuthorizationDenied`, 인자 오류는 `InvalidRequest`, 지원하지 않는 MCP 기능은 `UnsupportedFeature`, JS 실행 예외는 `RuntimeError`로 구분한다. Worker가 보낼 수 있는 ErrorCode는 `InvalidRequest`/`VerificationFailed`/`ResourceLimitExceeded`/`RuntimeError`뿐이며 다른 코드나 잘못된 stage는 위반이다. OS별 상세 원인은 가린 로컬 증거에 남기고 오류 메시지로 비밀·개인 경로·도구 본문을 내보내지 않는다.
 
 실행 결과는 `completed / rejected / cancelled / timed_out / failed`와 로컬 정리 `verified / failed / unknown`, 각 외부 호출 상태를 분리해 담는다. `completed`는 정리 verified와 정상 terminal 응답을 모두 요구한다. 겹친 오류는 정리 실패를 가리지 않고 원래 원인도 보존한다. 입출력 절단을 정상 성공으로 포장하지 않는다.
+
+외부 호출은 `not_dispatched → dispatched → response_received`와 `cancel_requested`, `outcome_unknown`을 구분한다. Host가 쓰기 전 거부한 경우에만 not_dispatched다. 취소 뒤 미완료 호출은 cancel_requested를 유지한다. 회수 deadline을 넘기면 관측이 정상이어도 정리는 failed다. 전송 뒤 상태의 해석과 재시도 금지 같은 Broker 동작은 해당 후속 change spec이 소유한다.

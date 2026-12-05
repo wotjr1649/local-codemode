@@ -1,6 +1,7 @@
 # local-codemode 요구사항과 개발 범위
 
 - 문서판: intent-8. 기준일: 2026-12-05. 2026-12-05 사용자 승인(UI 선택 16차), 독립 감사 2회 반영. 직전판은 intent-7이다.
+- 재기준화(2026-12-05 사용자 결정): foundation ID는 B-00–B-03b로 닫고 B-04–B-06은 [native-gate](../native-gate/intent.md)로 넘겼다. 이 문서는 이력이며 실행 범위가 아니다. 현재 change와 범위는 devflow `change-check <stage>`가 알려 주고, 본문의 status 참조는 Git 이력의 `ced994b` 판 status를 뜻한다.
 - intent-7 대비 변경: §1 포지셔닝, R-06 재확인 시점, R-07 요청 간 상태 범위 축소와 재검토 시점, R-10 기준선·G 판정 기준, 새 R-16(실행 모드), AC-01.
 - 상세 계약은 [spec](spec.md)과 [workspace](../../specs/local-codemode/workspace.md), 구현 순서는 [plan](plan.md), 현재 완료·허용 범위는 [status](status.md)를 따른다.
 

@@ -31,7 +31,7 @@ foundation의 B-04·B-05·B-06, 곧 Windows MXC Native PSEC 관문을 이 ID에�
 | R-02 | 별도 Sandbox·VM·상주 서비스·관리자 권한 없이 동작하고 기존 Host 보안 설정을 바꾸지 않음, 깨끗한 표준 사용자 환경의 동일 후보로 검증 | N-01, N-07 |
 | R-04 | 하한 24H2 `26100.9278`, 25H2 `26200.9278`; 보안 업데이트 지원 에디션의 실측 조합만 지원; 한 PC 성공을 다른 조합으로 전이하지 않음 | N-01, N-09 |
 | R-05 | MXC Native PSEC 단독, 사용한 SDK와 실제 계층 확인, LPAC·AppContainer·비격리·관리자 전환 fallback 없음, 필수 기능·정책·제한을 적용·확인할 수 없으면 payload 전 거부 | N-01, N-02, N-05 |
-| R-07 | One-shot, Shell·직접·서비스 경유 자식 금지, 직접 네트워크 전면 차단, 전용 IPC만, 파일·볼륨·UNC·링크·암묵 ACL·상속 socket·외부 IPC·다른 프로세스·UI·자격 증명 차단, 이미지·OS Runtime 최소 RX만 예외 | N-02–N-07 |
+| R-07 | One-shot, Shell·직접·서비스 경유 자식 금지, 직접 네트워크 전면 차단, 전용 IPC만, 파일·볼륨·UNC·링크·암묵 ACL·상속 socket·외부 IPC·다른 프로세스·UI·자격 증명 차단, 이미지·OS Runtime 최소 RX만 예외, 빈 허용 목록·알려진 비밀 파일 몇 개 차단만으로 통과 불가, 강제·판정 불가면 거부 | N-02–N-07 |
 | R-12 | 입력·출력·시간·OS 프로세스 메모리 상한을 실제 강제, payload 전 미전달, 지정 IPC 외 상속 차단, 취소·timeout·crash·생성 중 부모 사망 뒤 회수 | N-05–N-07 |
 | R-13 | 제품·SDK·도우미의 진단 무전송을 동일 Release와 작동하는 관측 대조군으로 확인, 증명 불가면 PASS 아님 | N-08 |
 | R-14 | SDK API·JSON 계약·커밋·feature·빌드 환경·toolchain·의존성·배포물 해시 고정, 같은 산출물로 검증 | N-01, N-08 |
@@ -41,9 +41,12 @@ foundation의 B-04·B-05·B-06, 곧 Windows MXC Native PSEC 관문을 이 ID에�
 
 - VM·Windows Sandbox·WSL2·MicroVM·LPAC 우회를 쓰지 않는다. 임의 생성 코드·비신뢰 타사 코드·실제 exploit·탈출 공격·무제한 고갈은 실행하지 않으며, 이 미실행은 한계로 남고 임의 탈출 안전성을 주장하지 않는다.
 - E-01: 직접/전이 의존성과 build.rs·proc-macro·native helper는 정적 검토로 명시 신뢰한 것만 실행한다. 공식 출처·lock·`--offline`은 보장이 아니며, 불충분하면 빌드 BLOCKED, 업데이트·feature·빌드 환경 변경은 판단을 무효화한다.
-- E-02: 릴리스·edition·빌드·CPU·Host를 재확인하기 전 정상 Native 기동은 BLOCKED다. 마지막 관측은 Professional 25H2 `26200.8873` x64로 하한 미달이다. 순수 검사는 하한 아래에서도 할 수 있다.
+- E-02: 첫 실측은 업데이트한 현재 x64 PC의 정확한 조합이다. 릴리스·edition·빌드·CPU·Host를 재확인하기 전 정상 Native 기동은 BLOCKED다. 마지막 관측은 Professional 25H2 `26200.8873` x64로 하한 미달이다. 순수 검사는 하한 아래에서도 할 수 있다.
 - E-03: 임의 명령·이미지·경로·URL을 받는 범용 Native 실행기를 만들지 않는다. 실제 계정·비밀·무관한 프로세스·서비스·UI는 시험 대상이 아니다.
 - E-04: 자기 canary·receiver·helper만 쓰고 자체 상한은 OS 제한보다 높되 PC에 무리 없는 유한값이다. 안전 상한·독립 관측/중단을 갖출 수 없는 시험은 BLOCKED다. 검증 중인 MXC/Job의 동작을 안전 전제로 삼지 않으며, fixture 자체 상한은 OS 강제 증거가 아니다.
+- 판정 상태는 `PASS / FAIL / BLOCKED / NOT_RUN / NOT_APPLICABLE`이다. 정책상 제외만 NOT_APPLICABLE, 환경 부족은 BLOCKED, 실행 없는 source review는 `document_checked`이고, 같은 binary/환경/입력/조건의 증거만 재사용한다.
+- E-05 오판 방지: OS 차단과 자체 상한 정지를 타임라인·OS 관측으로 구분한다. 자체 상한 정지, 제한 미초과 입력, 이미지·정책 읽기, 미시도 payload, 없는 대상·닫힌 receiver·관측 실패는 PASS가 아니며, 대조군 동작과 실제 시도가 관측되어야 한다.
+- E-06 결과: 세부 범위를 ledger로 남기고 실행한 부분만 PASS/FAIL로 판정한다. 실행 불가·관측 부족(안전한 IPv6/LAN/UNC 대조군, 표준 사용자 외부 통신 관측, 생성 경쟁 독립 감독의 부재 포함)은 생략하지 않고 BLOCKED이며, 필수 세부 하나라도 미충족이면 Native 전체 미통과다. 임의 탈출 안전성은 주장하지 않는다.
 - E-07: 관문을 모두 통과해도 현재 PC의 임의 생성 코드 실행, 실제 모델 생성 코드, 제3자 실행, 공개 배포는 범위 밖이다. 행이 있는 P0 Ready도 생성 코드 실행을 허가하지 않는다.
 - 관리자 Host에서는 격리 밖 CLI·launcher가 관리자 권한으로 도는 위험이 남으며 제품은 이를 줄이지 않는다.
 - 다른 OS, JS, Gateway/Broker, 실제 MCP, N-10–N-12, 장비 구매·새 계정·추가 Sandbox는 이 ID 밖이다.
@@ -68,3 +71,11 @@ foundation의 B-04·B-05·B-06, 곧 Windows MXC Native PSEC 관문을 이 ID에�
 | AC-N4 | 관문 인정표 행은 같은 키의 N-01–N-09 전체 PASS, 독립 검토, 사용자 UI 승인 뒤에만 존재한다. |
 | AC-N5 | 기존 순수 검사(C-02–C-04, C-06, C-07, C-10–C-12)와 fail-closed 거부가 회귀하지 않는다. |
 | AC-N6 | 원시 증거는 `.local/`에만, status에는 가린 요약·해시만 있으며 비밀·개인 경로·계정을 담지 않는다. |
+
+## 7. 남은 기술 질문과 전이
+
+- **Q-01** [spec](spec.md) §5 전체를 강제할 수 있는가(exit: 실제 tier/정책 확인, 합성 대조군·우회 시험 기록; 불가하면 R-05/R-07 재개방).
+- **Q-02** payload 전 commit/프로세스/시간 제한과 생성 중 부모 사망 회수가 되는가(exit: 창별 fault injection; SDK 수정이 필요하면 별도 변경으로 유지비 평가).
+- **Q-03** 고정 Release와 모든 도우미의 비라우팅 빌드와 관측이 일치하는가(검증 불가면 N-08 BLOCKED).
+
+exit 실패면 후속 단계 HOLD이고 정책을 낮추려면 소유자 결정을 다시 받는다.
