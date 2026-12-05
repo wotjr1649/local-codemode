@@ -1,7 +1,7 @@
 # Rust 워크스페이스와 개발 규칙
 
-- 문서판: workspace-7(spec-8과 함께 2026-12-04 사용자 승인). 기준일: 2026-12-04.
-- [spec](../../changes/local-codemode-foundation/spec.md)의 Rust/루트 계약이다. 구현 순서는 [plan](../../changes/local-codemode-foundation/plan.md), 현재 상태와 검증은 [status](../../changes/local-codemode-foundation/status.md)를 따른다.
+- 문서판: workspace-8(2026-12-05 재기준화, 사용자 승인 전). 직전판 workspace-7은 spec-8과 함께 2026-12-04 사용자 승인. 기준일: 2026-12-05.
+- foundation change에서 나온 Rust/루트 계약이다. 현재 change의 ID와 intent·spec·plan·status는 devflow `change-check <stage>`가 알려 준다.
 
 ## 1. 실제 루트 구성
 
@@ -18,8 +18,8 @@ local-codemode/
     codemode-worker/
     codemode-cli/
   docs/
-    changes/local-codemode-foundation/{intent,spec,plan,status}.md
-    specs/local-codemode/workspace.md
+    changes/<id>/{intent,spec,plan,status}.md  # change마다 하나의 출시 결과
+    specs/local-codemode/{workspace,ipc-protocol,decisions}.md
     conversations/
   .work/ / .local/ / target/  # 로컬 상태·증거·빌드 출력, ignore
 ```
@@ -66,6 +66,6 @@ MXC 비라우팅에는 project-local .cargo/config.toml이 필요하다(B-00 정
 
 ## 5. 문서 운영
 
-개발 기준은 intent/spec/plan/status와 이 계약 5개다. 정책은 intent, 기술 계약은 spec, 파일·명령·순서는 plan, 실제 결과·미완료는 status가 소유한다. 변경된 계약은 사용자 승인 범위와 독립 검토에 연결하고 기존 로컬 assignment의 해시/감사를 현재 입력에 맞춘다. 문서 변경만으로 제품 실행 범위를 늘리지 않는다.
+개발 기준은 현재 change의 intent/spec/plan/status와 docs/specs/local-codemode/의 계약이다. 정책은 intent, 기술 계약은 spec, 파일·명령·순서는 plan, 실제 결과·미완료는 status가 소유한다. 오래 유지되는 구현 계약은 change를 닫을 때 docs/specs/로 옮기고, 닫힌 change 폴더에는 15줄 이하 status만 남긴다. 로그·증거·검토 이력은 Git 이력이나 .local/에 둔다. 변경된 계약은 사용자 승인 범위와 독립 검토에 연결하고 기존 로컬 assignment의 해시/감사를 현재 입력에 맞춘다. 문서 변경만으로 제품 실행 범위를 늘리지 않는다.
 
 conversations는 추출 완료 보관물이다. 정본 판별 사본·초안·승인 대화·완료된 문서 전환 과정을 별도 개발 문서로 계속 쌓지 않는다. 재추출/보관 검증 스크립트를 개발 필수 조건으로 요구하지 않는다. 새 사본·백업을 만들지 않는다.

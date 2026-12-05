@@ -1,6 +1,7 @@
 # local-codemode 상세 설계
 
 - 문서판: spec-10. 기준일: 2026-12-05. 2026-12-05 사용자 승인(UI 선택 16차), 독립 감사 2회 반영. 직전판은 spec-9(2026-12-04 사용자 승인(UI 선택), 독립 감사 3회 반영)다.
+- 재기준화(2026-12-05 사용자 결정): foundation ID는 B-00–B-03b로 닫고 B-04–B-06은 [native-gate](../native-gate/spec.md)로 넘겼다. 이 문서는 이력이다. 구현된 순수 계약은 [docs/specs](../../specs/local-codemode/ipc-protocol.md)로 옮겼고, 미증명 계약은 후속 change spec이 다시 기술한다.
 - spec-9 대비 변경: 사용자 결정 15차의 실행 모드 G/H([D-5](#d-5))를 §1·§6.2·§8·§9·§11·§12에 반영했다. M0/M1과 Native 절(§3–§5, §14)은 바꾸지 않았다. Code Mode 비교 분석에서 나온 M2 설계 입력은 plan에 목록으로만 두고, spec 계약 변경은 M2 시작 때 감사와 함께 한다(사용자 결정 14차).
 - 상위 요구사항: [intent](intent.md). Rust/루트 계약: [workspace](../../specs/local-codemode/workspace.md).
 - 구현 순서와 현재 범위는 [plan](plan.md), [status](status.md)를 따른다.
@@ -105,18 +106,7 @@ MXC의 Native PSEC 지원과 파일 default-deny 충족은 다르다. SDK 문서
 
 ## 5. 생성·준비·실행·종료 계약
 
-| 상태 | 허용되는 효과 | 다음 상태/실패 |
-|---|---|---|
-| Validated | Host 요청·예산 검증, run ID 발급 | Probed / 거부 |
-| Probed | OS/계층/기능 확인 | Prepared / 거부 |
-| Prepared | 정책·pipe·전용 자원 준비, 제한 구성 | Bootstrapping / 정리 |
-| Bootstrapping | 고정 Worker만 생성, Native 제한·감독 적용 | Ready / 종료·정리 |
-| Ready | Host가 실제 계층·제한을 확인하고, 실행마다 관측할 수 없는 상속·전용 채널 등은 [D-4] 행 대조로 확인 | Running / 종료·정리 |
-| Running | 이 시점부터 생성 코드/입력 전달, Broker 요청 가능 | Stopping |
-| Stopping | 신규 호출 금지, 실행 종료·진행 중 호출 상태 수집 | Reaped / CleanupFailed |
-| Reaped | 프로세스 소멸·핸들/전용 자원 회수 확인 | 최종 결과 1회 |
-
-Worker가 보낸 Hello/Ready는 버전·생존 확인만 한다. Host는 자기 OS 관찰로 Ready 조건을 확정하며, 실행마다 관측할 수 없는 성질은 [D-4]의 행과 실행 시 대조로 대신한다. Ready 이전에는 코드·실제 도구 입력·인증 정보를 전송하지 않는다. 성공 결과도 Reaped 확인 전에는 최종 성공으로 보고하지 않는다.
+> 실행 상태 표와 Hello/Ready 규칙은 [ipc-protocol §1](../../specs/local-codemode/ipc-protocol.md)로 옮겼다(2026-12-05 재기준화).
 
 생성 도중 Host 사망을 포함해 모든 시점에 Worker 잔존이 없어야 한다. `CREATE_SUSPENDED → Job 연결 → resume` 사이에 부모가 죽는 틈을 단순 RAII/kill-on-close만으로 해결했다고 취급하지 않는다. 고정 SDK(v1.1.0)는 Worker를 정지 상태로 만든 뒤 자체 Job(kill-on-close)에 연결하고 재개하며, 그 사이 부모가 죽으면 정지 프로세스가 남는다. 메모리·자식 제한과 생성 시점 개입 수단도 없다(B-00 정적 검토). 따라서 Windows는 다음 구조를 쓴다.
 
@@ -137,46 +127,11 @@ Worker가 보낸 Hello/Ready는 버전·생존 확인만 한다. Host는 자기 
 
 IPC는 실행마다 새로 만든 상속 전용 pipe다. Windows에서는 Host↔launcher 익명 pipe 3개와 SDK가 Worker stdin/stdout/stderr로 만든 익명 pipe 3개를 launcher가 1:1로 바이트 그대로 중계한다(프레임은 stdin/stdout, 진단은 stderr). launcher는 프레임을 해석·변형·확장하지 않으며 모든 검증과 누계는 Host가 한다. Worker stderr는 진단 채널로 따로 누계한다. 임의 endpoint·파일·socket을 Worker 입력으로 받지 않는다. Host는 물리적 pipe/소유 프로세스와 run ID를 결합하며 ID 문자열만 맞는 메시지를 인증하지 않는다. stdout을 사용하는 경우 이 채널은 프레임 전용이며 진단은 별도 제한 채널로 보낸다. 비상 출력도 전체 예산에 포함한다.
 
-프레임은 4바이트 big-endian 길이와 해당 길이의 UTF-8 JSON으로 한다. 최대 길이를 검증한 뒤에만 버퍼를 확보한다. 객체의 중복 key·알 수 없는 필드/메시지·비정상 UTF-8·불완전/과대 프레임·깊이 초과·버전 불일치·역순·중복 request ID·다른 run ID는 거부하고 종료한다. 길이 제한 외 JSON 깊이는 32, 누적 수신 바이트도 제한한다. 메시지당 처리 후 상태 전이를 확인한다.
-
-공통 envelope는 `version=1`, `run_id`, `seq`, `kind`, `body`다. 각 송신 방향 seq는 0부터 단조 증가한다. 메시지는 Worker `Hello`, Host `Start`, Worker `ToolCall`/`Result`, Host `ToolResult`/`Cancel`, 양방향 `Error`다. Hello는 한 번, Start는 Ready 이후 한 번, terminal Result/Error는 한 번이다. Native M0에서는 ToolCall이 금지다. 호출 ID는 실행 내 유일하며 한도·큐를 소모한다. 종료 이후 응답·EOF·잘린 프레임은 성공으로 해석하지 않는다. Host crash에 대한 정리는 IPC EOF만 의존하지 않는다.
-
-다음 값은 **초기 제품 프로필 P0 제안**이며([D-4] 시험 정책도 같은 값을 쓴다) 성능 보장이나 SDK가 제공하는 기능이라는 주장이 아니다. plan에서 소스/API에 근거한 강제 수단과 고정 Worker 시험 설계를 확정하고 M0에서 실제 강제를 검증한다. 강제 불가면 관문을 통과하지 못한다. 값 변경은 프로필 개정·관련 증거 재검토 대상이다. 모델/Worker가 값을 늘리거나 0/무제한으로 바꿀 수 없다.
-
-| 항목 | P0 상한 | 집행/판정 |
-|---|---:|---|
-| 생성 코드 | 64 KiB | Host가 Start 이전 검증 |
-| 한 프레임 | 1 MiB | 양측 decoder의 할당 전 검사 |
-| 실행 입력 누계 | 1 MiB | 코드+초기 데이터; 브리지 유입은 별도 누계 |
-| 결과/진단 및 브리지 응답 누계 | 각각 1 MiB / 실행 | Host가 원본 수신량부터 계산, 초과 즉시 실패; 자르며 성공시키지 않음 |
-| 실행 wall time | 5초 | Start 시각부터 Host monotonic 감독; MCP 대기 포함 |
-| 준비 / 종료 확인 | 각각 10초 / 5초 | 별도 monotonic deadline; 초과 시 실패/잔존 확인 |
-| Worker 프로세스 메모리 | 128 MiB | Windows의 강제 가능한 process commit 지표(외부 Job의 프로세스별 commit 한도); Working Set 측정과 구분 |
-| 후속 JS heap | 64 MiB | Runtime 한도, OS 메모리 한도와 함께 적용 |
-| Worker 프로세스 수 | 1 | Worker 전용 Job 활성 프로세스 1로 OS가 생성 제한(외부 Job 2는 보조); 간접 생성 별도 차단 |
-| 도구 요청 / 큐 / 동시 Worker | 32 / 32 / 1 | Host admission; M0 도구 수는 0; 초과는 즉시 거부 |
-
-유휴 IPC의 느린 전송도 준비/실행 deadline을 넘길 수 없다. 무한한 프레임/작은 로그/알림도 누계와 시간을 소모한다. Host/다운스트림 브리지 메모리는 유한 큐·프레임·결과 상한으로 제한하며 Worker의 128 MiB에 포함됐다고 주장하지 않는다. 여러 Host 프로세스의 전역 동시성·외부 서버 메모리까지 한 프로세스 상한이 보장하지 않는다. 4/8/16 동시성은 별도 명시된 시험 프로필에서 검증하고 제품 프로필을 묵시적으로 확장하지 않는다. B-02 측정에서 1 MiB 프레임 decode의 Host 힙 증폭은 보존 용량 기준 최대 약 x16.5였다(할당기 오버헤드·decode 사본 제외). P0는 노드 수 상한을 두지 않고 이 증폭을 Host 브리지 메모리 계획에 포함하며, 측정 회귀 검사로 x24 미만을 유지한다.
+> 프레임·envelope 규칙과 P0 상한은 [ipc-protocol §2–§3](../../specs/local-codemode/ipc-protocol.md)로 옮겼다(2026-12-05 재기준화).
 
 ### 6.1 메시지 본문과 상관관계
 
-`run_id`는 Host가 생성한 128비트 난수의 소문자 hex 32자, `seq`와 `call_id`는 JSON 정수 `0..2^32-1`이다. call_id는 Worker가 0부터 증가시키며 되돌리거나 재사용하지 않는다. server_id/tool_id는 신뢰 설정에 귀속된 UTF-8 문자열 각 1–128바이트이며 제어 문자를 허용하지 않는다. JSON 값은 위 깊이/바이트 예산을 따른다. 아래 필드는 모두 필수이고 추가 필드는 거부한다. enum 분기에서 명시된 필드만 허용한다.
-
-| kind / 방향 | body 계약 |
-|---|---|
-| Hello / W→H | `{protocol_version:1, worker_build_id:string}`. build ID는 최대 64 ASCII자 진단값이며 실제 binary 해시 확인을 대신하지 않음 |
-| Start / H→W | `{profile_id:"P0"|"conformance", payload:Payload}`. `conformance`는 [D-4] 시험 정책이며 native_fixture만 허용한다. Payload는 `{kind:"native_fixture", fixture_id:string, input:Json}` 또는 후속 `{kind:"javascript", code:string, input:Json}`. fixture_id는 검토된 고정 자체 Worker manifest의 최대 64 ASCII자 ID만; 임의 실행 이미지/경로/명령 없음. M0는 javascript 거부 |
-| ToolCall / W→H | `{call_id:u32, server_id:string, tool_id:string, arguments:JsonObject}` |
-| ToolResult / H→W | `{call_id:u32, outcome:CallOutcome}`. CallOutcome은 `{status:"response_received", result:McpToolResult}` 또는 `{status:"not_dispatched"\|"outcome_unknown", error:ErrorBody}` |
-| Result / W→H | `{output:{value:Json, content:ContentBlock[]}}`. 순수 연산은 content 빈 배열. JS 최종 반환은 이 output 구조로 검증하며 임의 객체를 자동 MCP 블록으로 승격하지 않음 |
-| Cancel / H→W | `{reason:"user"\|"deadline"\|"shutdown"\|"violation"}`. 해당 run 전체 대상, 개별 도구 취소 통지는 Host가 별도 관리 |
-| Error / 양방향 | ErrorBody는 `{code:ErrorCode, stage:string, message:string}`. stage는 위 상태 이름, message는 가린 UTF-8 최대 1 KiB. code는 §7의 닫힌 오류 목록이며 Worker는 자신의 입력/Runtime/자원 실패만 보고할 수 있음 |
-
-`McpToolResult`는 협상 버전의 `content`와 선택 필드 `structuredContent`/`isError`/`_meta`를 손실 없이 보존한 객체다. ContentBlock은 해당 버전의 text/image/audio/resource_link/embedded resource 등을 구분하는 닫힌 union이다. JSON-RPC 오류는 tool isError로 바꾸지 않고 `{status:"response_received", rpc_error:{code:integer,message:string,data?:Json}}`라는 CallOutcome 분기로 운반한다. message/data는 가린 값이며 원격 오류 분류로도 보존한다. 미지원 버전/종류는 §9에 따라 명시 오류다. resource 도구 결과 보존은 resources/read 지원 선언이나 URI 자동 fetch를 뜻하지 않는다.
-
-활성 호출 map은 Host가 실제 pipe/run과 call_id를 결합해 소유한다. 여러 호출의 ToolResult는 역순 도착해도 call_id에 귀속한다. 미발행 ID·중복 응답은 프로토콜 위반이며 한 번 완료된 호출을 재완료하지 않는다. Worker의 Result/Error가 활성 호출 중 도착하면 성공을 거부하고 Stopping으로 전환해 각 외부 호출의 확정/불명 상태를 수집한다. 취소 이후 늦은 결과는 Host의 증거 상태만 갱신하고 Worker에 전달하거나 실행을 성공으로 바꾸지 않는다. Error/Cancel 자체에 응답을 요구하는 루프는 없다.
-
-최종 `ExecutionResult`는 **Host만** 생성하며 `{run_id, status, output?, error?, cleanup, calls}`를 담는다. status/cleanup은 §7 enum이고, calls는 call_id별 §7 상태·원격 오류 분류·가린 실패 정보를 포함한다. output은 정상 Result가 있어도 completed+cleanup verified일 때만 성공 출력으로 전달한다. 실패 시 존재했던 출력은 성공 결과로 공개하지 않고 가린 로컬 진단으로만 남긴다. Worker는 cleanup·외부 dispatch 상태를 확정할 수 없다. optional 필드가 없는 경우와 JSON null은 구분하고 plan의 codec 검사에 이 계약을 그대로 반영한다.
+> 메시지 본문과 상관관계 계약은 [ipc-protocol §4](../../specs/local-codemode/ipc-protocol.md)로 옮겼다(2026-12-05 재기준화).
 
 ### 6.2 Worker 밖 Gateway/Broker 예산
 
@@ -190,9 +145,7 @@ search_tools의 tools/list 각 페이지, 정의 조회의 downstream 요청, �
 
 ## 7. 결과·오류·외부 호출 상태
 
-공통 Native 오류는 `UnsupportedHost`, `MissingCapability`, `PolicyNotEnforceable`, `IsolationSetupFailed`, `VerificationFailed`, `ResourceLimitExceeded`, `WorkerTerminated`, `CleanupFailed`다. 프로토콜 위반은 `VerificationFailed`의 단계/원인으로, Broker 거부는 별도 `AuthorizationDenied`, 인자 오류는 `InvalidRequest`, 지원하지 않는 MCP 기능은 `UnsupportedFeature`, JS 실행 예외는 `RuntimeError`로 구분한다. Worker가 보낼 수 있는 ErrorCode는 `InvalidRequest`/`VerificationFailed`/`ResourceLimitExceeded`/`RuntimeError`뿐이며 다른 코드나 잘못된 stage는 위반이다. OS별 상세 원인은 가린 로컬 증거에 남기고 오류 메시지로 비밀·개인 경로·도구 본문을 내보내지 않는다.
-
-실행 결과는 `completed / rejected / cancelled / timed_out / failed`와 로컬 정리 `verified / failed / unknown`, 각 외부 호출 상태를 분리해 담는다. `completed`는 정리 verified와 정상 terminal 응답을 모두 요구한다. 겹친 오류는 정리 실패를 가리지 않고 원래 원인도 보존한다. 입출력 절단을 정상 성공으로 포장하지 않는다.
+> 공통 오류 목록과 실행 결과 상태는 [ipc-protocol §5](../../specs/local-codemode/ipc-protocol.md)로 옮겼다(2026-12-05 재기준화).
 
 외부 호출은 `not_dispatched → dispatched → response_received`와 `cancel_requested`, `outcome_unknown`을 구분한다. Host가 쓰기 전 거부한 경우에만 not_dispatched다. 전송 시작 뒤 응답 손실·취소·서버 crash는 효과가 없었다고 추정하지 않는다. MCP cancellation 통지는 강제 종료·부작용 취소 보장이 아니다. 읽기 전용 호출도 자동 재실행하지 않으며 사용자가 불명 상태를 보고 새로 요청하게 한다. 외부 서버를 종료하는 권한은 Worker 종료 권한과 다르다. [S-06](#s-06).
 

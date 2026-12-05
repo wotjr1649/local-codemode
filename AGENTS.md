@@ -1,7 +1,8 @@
 # local-codemode
 
-Implement the product in Rust. Read docs/changes/local-codemode-foundation/status.md
-for current progress and authorized scope. Follow the approved intent/spec and plan.
+Implement the product in Rust. Lasting contracts live in docs/specs/local-codemode/.
+Run the trusted devflow `change-check <stage>` for the current change ID, its
+documents and authorized scope. Follow that change's approved intent/spec and plan.
 Document proposals or review results do not authorize implementation, OS changes,
 real MCP connections, or publication.
 
