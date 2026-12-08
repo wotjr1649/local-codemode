@@ -9,6 +9,7 @@ mod job;
 pub mod launcher;
 mod policy;
 mod process;
+mod runs;
 
 pub use canary::{IpcCanary, RegistryCanary, open_event_control, open_process_control};
 pub use gate::{Key, ProbeFacts, STALE_LATCH, append_stale, repo_root, stale_latched, stale_line};
@@ -27,6 +28,7 @@ pub use process::{
     TokenDetail, agentic_capability_sid, observe_process, process_parents, process_state,
     stop_recorded,
 };
+pub use runs::{RunDir, clean_stale_runs, create_run_dir};
 
 use std::cell::OnceCell;
 use std::collections::BTreeSet;
@@ -406,23 +408,23 @@ pub struct WindowsWorker {
     keys_before: Option<AppContainerKeys>,
     /// Ready 때 읽은 `Mappings\<SID>`의 Moniker 값(소문자). Some(None)은 항목·값 없음, 비어 있으면 읽지 못했다.
     moniker: OnceCell<Option<String>>,
-    /// 이 실행의 목록 파일. 회수(drop) 때 지운다.
+    /// 이 실행의 목록 파일과 이 실행이 만든 실행 디렉터리 핸들. 회수(drop) 때 지운다.
     _list_file: ListFile,
 }
 
-/// 이 실행의 목록 파일(plan §2-23 h). drop하면 파일을 지우고, 실행 디렉터리를 이 실행이 만들었으면 비었을 때 함께
-/// 지운다. launcher가 공유 삭제 없이 열고 있는 동안에는 지워지지 않으므로 launcher가 끝난 뒤(회수·생성 실패)에
-/// drop한다.
+/// 이 실행의 목록 파일(plan §2-23 h). drop하면 파일을 지우고, 실행 디렉터리를 이 실행이 만들었으면 만들 때 연 핸들로
+/// 비었을 때만 함께 지운다(plan §2-24). launcher가 공유 삭제 없이 열고 있는 동안에는 지워지지 않으므로 launcher가 끝난
+/// 뒤(회수·생성 실패)에 drop한다.
 struct ListFile {
     path: Option<PathBuf>,
-    made_run_dir: bool,
+    run_dir: Option<RunDir>,
 }
 
 impl ListFile {
-    fn new(run_id: &RunId, made_run_dir: bool) -> Self {
+    fn new(run_id: &RunId, run_dir: Option<RunDir>) -> Self {
         Self {
             path: policy::deny_list_path(run_id).ok(),
-            made_run_dir,
+            run_dir,
         }
     }
 }
@@ -433,10 +435,8 @@ impl Drop for ListFile {
             return;
         };
         let _ = std::fs::remove_file(path);
-        if self.made_run_dir
-            && let Some(dir) = path.parent()
-        {
-            let _ = std::fs::remove_dir(dir);
+        if let Some(dir) = self.run_dir.take() {
+            let _ = dir.remove();
         }
     }
 }
@@ -734,11 +734,12 @@ impl Backend for WindowsBackend {
         };
         let written = list
             .ok_or_else(|| io::Error::other("no deny list"))
-            .and_then(|list| policy::write_deny_list(run_id, &list));
-        let Ok((list_sha256, made_run_dir)) = written else {
+            .and_then(|list| policy::write_deny_list(run_id, &list, policy.readonly_test()));
+        // plan §2-24: 실행 디렉터리 핸들을 얻지 못한 경우도 여기서 launcher 전에 거부한다.
+        let Ok((list_sha256, run_dir)) = written else {
             return Err(Fault::NotEnforceable);
         };
-        let list_file = ListFile::new(run_id, made_run_dir);
+        let list_file = ListFile::new(run_id, run_dir);
         // spec §6 (4): 생성 전 AppContainer 하위 키 이름을 읽어 둔다(읽기만 한다).
         let keys_before = app_container_keys().ok();
         // 실패하면 외부 Job을 끝내고 비었는지 기다린다. 핸들 drop의 kill-on-close가 마지막 방어다.

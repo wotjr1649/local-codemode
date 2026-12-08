@@ -19,6 +19,8 @@ codemode-protocol = { path = "crates/codemode-protocol" }
 codemode-sandbox = { path = "crates/codemode-sandbox" }
 mxc-sdk = { git = "https://github.com/microsoft/mxc", rev = "d666552e8d88074f337ac522973341221f5f15cb", default-features = false }
 windows-sys = { version = "0.61.2", features = [
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Security_Cryptography",

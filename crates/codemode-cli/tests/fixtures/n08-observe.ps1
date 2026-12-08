@@ -47,6 +47,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 
 public sealed class N08Proc { public uint Pid; public uint Ppid; public string Name; }
+public sealed class N08Msg { public uint Msg; public uint Pid; public bool HasPpid; public uint Ppid; public long Ct; public string Name; }
 public sealed class N08Sock { public uint Pid; public string Proto; public string Local; public string Remote; public uint State; }
 
 // 읽기 전용 조회(소켓 표, 프로세스·모듈 스냅숏)와 관측기 자기 Job 관리만 한다. 임의 프로세스 종료·네트워크 접속 없음.
@@ -85,6 +86,7 @@ public static class N08 {
     [DllImport("kernel32.dll", SetLastError = true)] static extern uint ResumeThread(IntPtr thread);
     [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
     [DllImport("kernel32.dll", SetLastError = true)] static extern bool GetProcessTimes(IntPtr h, out long created, out long exited, out long kernel, out long user);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool QueryFullProcessImageNameW(IntPtr h, uint flags, StringBuilder buf, ref uint size);
     [DllImport("kernel32.dll", SetLastError = true)] static extern bool TerminateProcess(IntPtr proc, uint code);
     [DllImport("kernel32.dll", SetLastError = true)] static extern uint WaitForSingleObject(IntPtr h, uint ms);
     [DllImport("kernel32.dll", SetLastError = true)] static extern bool GetExitCodeProcess(IntPtr h, out uint code);
@@ -121,16 +123,40 @@ public static class N08 {
         Set(job, 9, e);
         Port = CreateIoCompletionPort(Invalid, IntPtr.Zero, UIntPtr.Zero, 1);
         if (Port == IntPtr.Zero) throw new Win32Exception();
+        System.Threading.Thread t = new System.Threading.Thread(Pump);
+        t.IsBackground = true; t.Start(Port);
         PORT p = new PORT(); p.Key = job; p.Port = Port;
         Set(job, 7, p);
         return job;
     }
 
-    // 완료 포트 메시지 {메시지 ID, PID}를 모두 비운다. 6 NEW_PROCESS, 7 EXIT_PROCESS, 8 ABNORMAL_EXIT_PROCESS.
-    public static uint[][] Drain() {
-        List<uint[]> l = new List<uint[]>();
-        uint msg; UIntPtr key; IntPtr ov;
-        while (GetQueuedCompletionStatus(Port, out msg, out key, out ov, 0)) l.Add(new uint[] { msg, (uint)ov.ToInt64() });
+    static readonly System.Collections.Concurrent.ConcurrentQueue<N08Msg> Queue = new System.Collections.Concurrent.ConcurrentQueue<N08Msg>();
+
+    // 완료 포트를 전용 스레드가 즉시 읽는다. 관측 루프가 느려도 새 프로세스의 부모·생성 시각·이미지 이름을 도착 직후에 얻는다.
+    // 6 NEW_PROCESS, 7 EXIT_PROCESS, 8 ABNORMAL_EXIT_PROCESS. 포트를 닫으면 스레드가 끝난다.
+    static void Pump(object state) {
+        IntPtr port = (IntPtr)state;
+        while (true) {
+            uint msg; UIntPtr key; IntPtr ov;
+            if (!GetQueuedCompletionStatus(port, out msg, out key, out ov, 0xFFFFFFFF)) break;
+            N08Msg m = new N08Msg(); m.Msg = msg; m.Pid = (uint)ov.ToInt64();
+            if (msg == 6) {
+                m.Ct = CreationTime(m.Pid);
+                N08Proc p = Lookup(m.Pid);
+                if (p != null) { m.HasPpid = true; m.Ppid = p.Ppid; }
+                m.Name = ImageName(m.Pid, m.Ct);
+                // 이미지 경로를 못 읽고 생성 시각은 읽었을 때만 스냅숏 이름으로 대신한다(재사용이면 시각을 못 읽거나 달라진다).
+                if (m.Name == null && m.Ct != 0 && p != null) m.Name = p.Name;
+            }
+            Queue.Enqueue(m);
+        }
+    }
+
+    // 쌓인 메시지를 도착 순서대로 모두 꺼낸다.
+    public static N08Msg[] Drain() {
+        List<N08Msg> l = new List<N08Msg>();
+        N08Msg m;
+        while (Queue.TryDequeue(out m)) l.Add(m);
         return l.ToArray();
     }
 
@@ -143,7 +169,7 @@ public static class N08 {
     public static void KillJob(IntPtr job) { TerminateJobObject(job, 1); }
 
     // 정지 상태로 만들고 Job에 넣은 뒤 재개하므로 첫 명령어 전부터 자손이 Job 안에 든다. 출력은 outFile로만 보낸다.
-    public static uint Start(IntPtr job, string cmdline, string cwd, string outFile) {
+    public static uint Start(IntPtr job, string cmdline, string cwd, string outFile, bool noWindow) {
         SA sa = new SA(); sa.Length = Marshal.SizeOf(typeof(SA)); sa.Inherit = true;
         IntPtr hin = CreateFileW("NUL", 0x80000000, 3, ref sa, 3, 0, IntPtr.Zero);
         if (hin == Invalid) throw new Win32Exception();
@@ -162,9 +188,11 @@ public static class N08 {
             if (!UpdateProcThreadAttribute(list, 0, new IntPtr(0x00020002), hl, new IntPtr(2 * IntPtr.Size), IntPtr.Zero, IntPtr.Zero)) throw new Win32Exception();
             SIEX si = new SIEX(); si.Si.cb = Marshal.SizeOf(typeof(SIEX)); si.Si.Flags = 0x100; si.Si.StdIn = hin; si.Si.StdOut = hout; si.Si.StdErr = hout; si.Attr = list;
             PI pi;
-            // DETACHED_PROCESS(0x8) | CREATE_SUSPENDED(0x4) | EXTENDED_STARTUPINFO_PRESENT(0x80000). CREATE_NO_WINDOW는 콘솔 이미지에 conhost.exe 자식을
-            // 만들어 제품 귀속 오탐과 Job TotalProcesses 증가를 일으키므로 쓰지 않는다. 표준 핸들은 STARTF_USESTDHANDLES로 직접 넘긴다.
-            if (!CreateProcessW(null, new StringBuilder(cmdline), IntPtr.Zero, IntPtr.Zero, true, 0x8 | 0x4 | 0x00080000, IntPtr.Zero, cwd, ref si, out pi)) throw new Win32Exception();
+            // 제품 명령: DETACHED_PROCESS(0x8) | CREATE_SUSPENDED(0x4) | EXTENDED_STARTUPINFO_PRESENT(0x80000). CREATE_NO_WINDOW는 콘솔 이미지에
+            // conhost.exe 자식을 만들어 제품 귀속 오탐과 Job TotalProcesses 증가를 일으키므로 제품에는 쓰지 않는다.
+            // 대조군(pwsh)만 noWindow=true(CREATE_NO_WINDOW): 콘솔이 없는 DETACHED pwsh는 스크립트를 실행하지 않고 종료 코드 0으로 끝난다(실측).
+            // 그 conhost.exe는 대조군 pwsh의 자식으로 대조군 계보에 든다. 표준 핸들은 STARTF_USESTDHANDLES로 직접 넘긴다.
+            if (!CreateProcessW(null, new StringBuilder(cmdline), IntPtr.Zero, IntPtr.Zero, true, (noWindow ? 0x08000000u : 0x8u) | 0x4 | 0x00080000, IntPtr.Zero, cwd, ref si, out pi)) throw new Win32Exception();
             if (!AssignProcessToJobObject(job, pi.Process)) {
                 int err = Marshal.GetLastWin32Error();
                 TerminateProcess(pi.Process, 1); CloseHandle(pi.Thread); CloseHandle(pi.Process);
@@ -209,6 +237,26 @@ public static class N08 {
         if (h == IntPtr.Zero) return 0;
         try { long c, e, k, u; return GetProcessTimes(h, out c, out e, out k, out u) ? c : 0; } finally { CloseHandle(h); }
     }
+
+    static string NameOf(IntPtr h) {
+        StringBuilder sb = new StringBuilder(1024); uint n = 1024;
+        return QueryFullProcessImageNameW(h, 0, sb, ref n) ? System.IO.Path.GetFileName(sb.ToString()) : null;
+    }
+
+    // 이미지 파일 이름(경로 제외). 이미 끝났거나 열지 못하거나, 같은 핸들의 생성 시각이 ct와 다르거나 ct를 모르면
+    // (PID 재사용을 가릴 수 없음) null이다.
+    static string ImageName(uint pid, long ct) {
+        IntPtr h = OpenProcess(0x1000, false, pid);
+        if (h == IntPtr.Zero) return null;
+        try {
+            long c, e, k, u;
+            if (ct == 0 || !GetProcessTimes(h, out c, out e, out k, out u) || c != ct) return null;
+            return NameOf(h);
+        } finally { CloseHandle(h); }
+    }
+
+    // 방금 Start한 명령 루트(LastProcess 핸들)의 이미지 이름. 루트가 이미 끝났어도 핸들이 있어 읽을 수 있다.
+    public static string LastImageName() { return NameOf(LastProcess); }
 
     // 스냅숏에서 PID 하나를 찾는다. 이미 끝났으면 null.
     public static N08Proc Lookup(uint pid) {
@@ -326,10 +374,18 @@ $active = $null
 
 # 새 항목. 부모 항목의 역할·명령을 이어받고, 계보를 모르면 unknown이다(명령 역할로 짐작하지 않는다).
 function New-Entry($id, $ppid, $ct, $role, $cmd, $root) {
-    $e = @{ pid = $id; ct = $ct; ppid = $ppid; role = $role; cmd = $cmd; root = $root; name = $null; notified = $false; polled = $false; modTry = 0 }
+    $e = @{ pid = $id; ct = $ct; ppid = $ppid; role = $role; cmd = $cmd; root = $root; name = $null; named = $false; exited = $false; gone = $false; notified = $false; polled = $false; modTry = 0 }
     $proc[$id] = $e
     $all.Add($e)
     return $e
+}
+# 이미지 이름을 처음 알았을 때 한 번만 판정한다. 제품 계보의 이름이 codemode.exe·codemode-worker.exe면 기대한 프로세스이고, 다르면 예상 밖이다.
+function Set-Name($e, $name) {
+    if ($e.named) { return $false }
+    $e.named = $true; $e.name = $name; $e.exited = $false
+    $odd = ($e.role -eq 'product') -and ($Expected -notcontains $name)
+    if ($odd) { $script:unexpected++ }
+    return $odd
 }
 function Add-Unreadable {
     if (-not $blocked.Contains('creation time unreadable')) { $blocked.Add('creation time unreadable') }
@@ -356,10 +412,10 @@ function Add-Child($id, $ppid, $ct) {
 # Job 완료 포트 알림(6 새 프로세스, 7·8 종료). 전달 보장이 없어 끝에서 TotalProcesses와 대조한다.
 function Read-Port {
     foreach ($m in @([N08]::Drain())) {
-        $id = [int]$m[1]
-        if ($m[0] -eq 6) {
+        $id = [int]$m.Pid
+        if ($m.Msg -eq 6) {
             $script:newCount++
-            $ct = [N08]::CreationTime([uint32]$id)
+            $ct = [long]$m.Ct   # 부모·시각·이름은 C# 스레드가 알림 도착 직후에 읽은 값이다.
             $e = $null
             if ($proc.ContainsKey($id)) {
                 $x = $proc[$id]
@@ -368,18 +424,23 @@ function Read-Port {
                 else { [void]$proc.Remove($id) }   # 이미 알림을 받은 PID의 새 알림 = 재사용
             }
             if (-not $e) {
-                $lk = [N08]::Lookup([uint32]$id)
-                $pp = if ($lk) { [int]$lk.Ppid } else { $null }
+                $pp = if ($m.HasPpid) { [int]$m.Ppid } else { $null }
                 $e = Add-Child $id $pp $ct
             }
             $e.notified = $true
+            # 알림 시점의 이름(이미지 경로, 실패하면 스냅숏 이름). 못 얻으면 '이름 짓기 전 종료'로 남긴다.
+            $odd = $false
+            if (-not $e.named) {
+                if ($m.Name) { $odd = Set-Name $e $m.Name } else { $e.exited = $true }
+            }
             if ($e.role -eq 'product' -and $e.cmd -ge 0) { $cmdNew[$e.cmd] = 1 + [int]$cmdNew[$e.cmd] }
-            Write-Event 'job_new' @{ pid = $id; ppid = $e.ppid; role = $e.role; cmd = $e.cmd }
-        } elseif ($m[0] -eq 7 -or $m[0] -eq 8) {
+            Write-Event 'job_new' @{ pid = $id; ppid = $e.ppid; ct = $e.ct; role = $e.role; cmd = $e.cmd; name = $e.name; exited_before_naming = $e.exited; unexpected = $odd }
+        } elseif ($m.Msg -eq 7 -or $m.Msg -eq 8) {
             $script:exitCount++
             # 생성 시각을 못 얻은 PID는 종료 알림에서 퇴역시켜 재사용과 섞이지 않게 한다.
             if ($proc.ContainsKey($id) -and $proc[$id].ct -eq 0) { [void]$proc.Remove($id) }
-            Write-Event 'job_exit' @{ pid = $id; abnormal = ($m[0] -eq 8) }
+            elseif ($proc.ContainsKey($id)) { $proc[$id].gone = $true }   # Job이 종료를 알린 PID는 스냅숏에서 재사용 PID와 섞지 않는다.
+            Write-Event 'job_exit' @{ pid = $id; abnormal = ($m.Msg -eq 8) }
         }
     }
 }
@@ -405,6 +466,7 @@ try {
         if ($cur) {
             $code = [N08]::ExitCode($cur.handle)
             if ($code -ge 0) {
+                [Threading.Thread]::Sleep(20)   # 포트 스레드가 처리 중인 알림이 큐에 들어올 시간을 준다.
                 Read-Port   # 루트 종료 전에 만든 자식의 알림은 이미 큐에 있으므로 종료 표시 전에 비운다.
                 $cmdEnded[$cur.idx] = $true
                 Write-Event 'command_exit' @{ name = $cur.name; pid = $cur.pid; exit_code = $code; ms = [math]::Round($sw.Elapsed.TotalMilliseconds - $cur.start, 0) }
@@ -426,10 +488,12 @@ try {
                 Read-Port   # 다음 명령을 시작하기 전에 남은 알림을 비운다.
                 $out = Join-Path $Proofs ('cmd-{0}-{1}.out' -f $c.name, $Stamp)
                 $cmdline = '"{0}" {1}' -f $c.exe, $c.args
-                $startPid = [int][N08]::Start($job, $cmdline, $Root, $out)
+                $startPid = [int][N08]::Start($job, $cmdline, $Root, $out, ($c.role -eq 'control'))
                 $cur = @{ idx = $ci; start_ft = [DateTime]::UtcNow.ToFileTimeUtc(); name = $c.name; pid = $startPid; handle = [N08]::LastProcess; start = $sw.Elapsed.TotalMilliseconds; limit_ms = [math]::Min($CommandSeconds * 1000, $left) }
                 if ($proc.ContainsKey($startPid)) { [void]$proc.Remove($startPid) }
-                [void](New-Entry $startPid $PID ([N08]::CreationTime([uint32]$startPid)) $c.role $ci $true)
+                $rootEntry = New-Entry $startPid $PID ([N08]::CreationTime([uint32]$startPid)) $c.role $ci $true
+                $rn = [N08]::LastImageName()   # 빨리 끝나는 루트도 이름을 잃지 않게 시작 직후 같은 핸들로 읽는다.
+                if ($rn) { [void](Set-Name $rootEntry $rn) }   # $root는 $Root(저장소 경로)와 같은 변수다(대소문자 무시).
                 Write-Event 'command_start' @{ name = $c.name; pid = $startPid; role = $c.role; cmd = $ci }
                 $ci++
             }
@@ -440,12 +504,13 @@ try {
         }
         Read-Port
 
-        # 2) 프로세스 스냅숏: 알려진 PID나 그 자식만 받는다. 먼저 생성 시각이 다른 낡은 항목을 퇴역시킨다.
+        # 2) 프로세스 스냅숏: Job 알림으로 이미 아는 PID만 이름 확인·모듈 조회에 쓴다. 알림 없이 부모 PID만으로 새 항목을 만들지 않는다
+        #    (Job 밖 프로세스는 이 트리의 자식일 수 없고, 낡은 부모 PID 재사용으로 무관한 프로세스가 붙는 것을 막는다). 먼저 생성 시각이 다른 낡은 항목을 퇴역시킨다.
         $listed = @([N08]::Procs([uint32[]]@($proc.Keys | ForEach-Object { [uint32]$_ })))
         $cts = @{}
         foreach ($p in $listed) {
             $id = [int]$p.Pid; $ct = [N08]::CreationTime($p.Pid); $cts[$id] = $ct
-            if ($proc.ContainsKey($id)) {
+            if ($proc.ContainsKey($id) -and -not $proc[$id].gone) {
                 $x = $proc[$id]
                 if ($x.ct -eq 0 -or $ct -eq 0) { Add-Unreadable; [void]$proc.Remove($id) }
                 elseif ($x.ct -ne $ct) { [void]$proc.Remove($id) }
@@ -453,16 +518,13 @@ try {
         }
         foreach ($p in $listed) {
             $id = [int]$p.Pid
-            if ($proc.ContainsKey($id)) { $e = $proc[$id] }
-            else {
-                if (-not $proc.ContainsKey([int]$p.Ppid)) { continue }
-                $e = Add-Child $id ([int]$p.Ppid) $cts[$id]
-            }
+            if (-not $proc.ContainsKey($id) -or $proc[$id].gone) { continue }
+            $e = $proc[$id]
             if (-not $e.polled) {
-                $e.polled = $true; $e.name = $p.Name
+                $e.polled = $true
                 if ($null -eq $e.ppid) { $e.ppid = [int]$p.Ppid }
-                $odd = ($e.role -eq 'product') -and ($Expected -notcontains $p.Name)
-                if ($odd) { $unexpected++ }
+                $odd = Set-Name $e $p.Name
+                if ($e.named -and -not $odd) { $odd = ($e.role -eq 'product') -and ($Expected -notcontains $e.name) }
                 Write-Event 'process' @{ pid = $id; ppid = [int]$p.Ppid; name = $p.Name; role = $e.role; cmd = $e.cmd; unexpected = $odd }
             }
             if ($e.role -eq 'product') {
@@ -480,7 +542,7 @@ try {
         if ($proc.Count -gt 0) {
             foreach ($s in @([N08]::Socks([uint32[]]@($proc.Keys | ForEach-Object { [uint32]$_ })))) {
                 $id = [int]$s.Pid
-                if (-not $proc.ContainsKey($id)) { continue }
+                if (-not $proc.ContainsKey($id) -or $proc[$id].gone) { continue }
                 $e = $proc[$id]
                 $k = "$id|$($e.ct)|$($s.Proto)|$($s.Local)"
                 if ($seenSock.ContainsKey($k)) { continue }
@@ -534,8 +596,8 @@ foreach ($e in $all) {
 }
 $unknown = @($all | Where-Object { $_.role -eq 'unknown' }).Count
 if ($unknown -gt 0) { $blocked.Add("processes with unknown ancestry: $unknown") }
-$unnamed = @($all | Where-Object { $_.role -eq 'product' -and $_.notified -and -not $_.polled }).Count
-if ($unnamed -gt 0) { $blocked.Add("unnamed product process: $unnamed") }
+$unnamed = @($all | Where-Object { $_.role -eq 'product' -and $_.notified -and -not $_.named }).Count
+if ($unnamed -gt 0) { $blocked.Add("unnamed product process (exited before naming): $unnamed") }
 foreach ($r in $results) {
     $c = $cmds[$r.idx]
     if ($r.exit_code -eq 'timeout') { continue }

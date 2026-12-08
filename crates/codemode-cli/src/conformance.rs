@@ -10,9 +10,9 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, U
 use std::os::windows::io::OwnedHandle;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::Duration;
 use std::time::Instant;
@@ -26,14 +26,14 @@ use codemode_protocol::{
 use codemode_sandbox::windows::launcher::{JobChild, spawn_in_job};
 use codemode_sandbox::windows::{
     APP_WRITABLE_DIRS, IpcCanary, JUNCTION, PROTECTED_CANARY, ProbeFacts, ReadyChecks, ReapDetail,
-    RegistryCanary, SHARED_ACL_CANARY, STAGES, STALE_LATCH, StageEvent, SubtreeScan, TokenDetail,
-    WindowsBackend, WindowsWorker, WorkerOutput, app_container_moniker, app_container_names,
-    available_commit, container_aces, create_app_writable_dir, create_junction,
-    create_protected_canary, create_shared_acl_canary, file_canary_deny_list, listed_scan,
-    new_run_id, observe_process, open_event_control, open_process_control, parse_stage_line,
-    process_parents, process_state, redact_io, registry_test_keys, reopened_roots, repo_root,
-    restrict_app_writable_dir, stale_latched, stop_recorded, subtree_dacl_scan_until, windows_dir,
-    worker_image,
+    RegistryCanary, RunDir, SHARED_ACL_CANARY, STAGES, STALE_LATCH, StageEvent, SubtreeScan,
+    TokenDetail, WindowsBackend, WindowsWorker, WorkerOutput, app_container_moniker,
+    app_container_names, available_commit, clean_stale_runs, container_aces,
+    create_app_writable_dir, create_junction, create_protected_canary, create_run_dir,
+    create_shared_acl_canary, file_canary_deny_list, listed_scan, new_run_id, observe_process,
+    open_event_control, open_process_control, parse_stage_line, process_parents, process_state,
+    redact_io, registry_test_keys, reopened_roots, repo_root, restrict_app_writable_dir,
+    stale_latched, stop_recorded, subtree_dacl_scan_until, windows_dir, worker_image,
 };
 use codemode_sandbox::{
     CancelRecord, ConformanceEntry, IsolatedWorker, RunOutcome, Sandbox, SandboxError,
@@ -290,21 +290,18 @@ pub fn run(case: &str, manifest: &str) -> ExitCode {
         return emit(report(case, covers, "blocked", stale_refusal()), 3);
     }
     // plan §2-23 f: lifecycle-fault-host는 잠금 확인을 통과했음을 알리고, controller가 표본 잠금을 쓴 뒤 보내는 go를
-    // 기다린다. 잠금 확인은 여기 한 번뿐이다. go가 아니면 아무것도 만들지 않고 끝낸다.
-    if case.id == "lifecycle-fault-host" && !admitted(io::stdin(), HARNESS_CAP) {
-        let rest = vec![("admission", text("not admitted"))];
-        return emit(report(case, covers, "blocked", rest), 3);
-    }
-    SAMPLE_HOST.store(case.id == "lifecycle-fault-host", Ordering::SeqCst);
-    // 이전 실행이 남긴 고아 자원(앱 패키지 쓰기 디렉터리·진단 파일·HKCU 시험 키)이 있으면 아무것도 만들기 전에
-    // 멈추고 보고만 한다. 지우지 않는다.
-    match orphans() {
-        Ok(found) if found.is_empty() => {}
-        found => {
-            let rest = vec![("orphans", orphans_json(found))];
-            return emit(report(case, covers, "blocked", rest), 3);
+    // 기다린다. 잠금 확인은 여기 한 번뿐이다. go가 아니면 아무것도 만들지 않고 끝낸다. plan §2-24: 그다음 죽은 Host가
+    // 남긴 실행 디렉터리를 정리하고, 남은 고아 자원(실행 디렉터리·앱 패키지 쓰기 디렉터리·진단 파일·HKCU 시험 키)이
+    // 있으면 아무것도 만들기 전에 멈추고 보고만 한다.
+    let sample_host = case.id == "lifecycle-fault-host";
+    let admit = || admitted(io::stdin(), HARNESS_CAP);
+    match host_start(sample_host, admit, clean_stale_runs, orphans) {
+        Ok(removed) => {
+            let _ = STALE_RUNS.set(removed);
         }
+        Err(rest) => return emit(report(case, covers, "blocked", rest), 3),
     }
+    SAMPLE_HOST.store(sample_host, Ordering::SeqCst);
     // 시험 정책 진입 자격은 이 진입점이 하나만 열어 아래 실행에 넘긴다.
     let entry = ConformanceEntry::open();
     let mut sandbox = Sandbox::new(WindowsBackend::conformance());
@@ -402,6 +399,34 @@ pub fn run(case: &str, manifest: &str) -> ExitCode {
     )
 }
 
+/// plan §2-24: 잠금 확인 뒤의 Host 시작 순서. lifecycle-fault-host는 go를 받은 뒤에만 정리하고, 정리는 orphans()와
+/// 어떤 Worker보다 먼저다. 정리가 실패하면(`.local\runs` reparse·열거 실패) orphans()를 보지 않고 blocked다. Ok는 지운
+/// RUN_ID 목록, Err는 blocked 보고의 나머지 항목이다.
+fn host_start(
+    sample_host: bool,
+    admit: impl FnOnce() -> bool,
+    clean: impl FnOnce() -> io::Result<Vec<String>>,
+    orphans: impl FnOnce() -> io::Result<Vec<(&'static str, String)>>,
+) -> Result<Json, Vec<(&'static str, Json)>> {
+    if sample_host && !admit() {
+        return Err(vec![("admission", text("not admitted"))]);
+    }
+    let removed = match clean() {
+        Ok(ids) => Json::Array(ids.into_iter().map(text).collect()),
+        Err(e) => {
+            let error = obj(vec![("error", text(redact_io(&e)))]);
+            return Err(vec![("stale_runs_removed", error)]);
+        }
+    };
+    match orphans() {
+        Ok(found) if found.is_empty() => Ok(removed),
+        found => Err(vec![
+            ("stale_runs_removed", removed),
+            ("orphans", orphans_json(found)),
+        ]),
+    }
+}
+
 /// stderr에 [`ADMITTED`]를 쓰고 input에서 바이트 하나를 cap까지 기다린다. [`GO`]일 때만 참이다. EOF·다른 바이트·
 /// 시간 초과·쓰기 실패는 거짓이다. 읽기 스레드는 기다리지 않는다(프로세스 종료와 함께 끝난다).
 fn admitted(mut input: impl Read + Send + 'static, cap: Duration) -> bool {
@@ -422,6 +447,8 @@ fn admitted(mut input: impl Read + Send + 'static, cap: Duration) -> bool {
 
 /// 이 프로세스가 lifecycle-fault-host로 돌면 회수 잠금은 표본 잠금 `cleanup-uncertain.lf-<RUN_ID>`다(plan §2-22 a).
 static SAMPLE_HOST: AtomicBool = AtomicBool::new(false);
+/// 이 Host가 시작 때 지운 죽은 Host의 RUN_ID(plan §2-24). 이후 모든 보고서에 남긴다.
+static STALE_RUNS: OnceLock<Json> = OnceLock::new();
 /// 회수 잠금 쓰기가 한 번이라도 실패했다. 보고서는 CleanupFailed로 0이 아닌 종료를 한다.
 static LATCH_FAILED: AtomicBool = AtomicBool::new(false);
 
@@ -496,11 +523,20 @@ fn spawn_uncertain(e: &SandboxError) -> bool {
 }
 
 fn invalid(case: &str, reason: &str) -> Json {
-    obj(vec![
+    let mut pairs = vec![
         ("case", text(case)),
         ("verdict", text("invalid")),
         ("reason", text(reason)),
-    ])
+    ];
+    pairs.extend(stale_runs());
+    obj(pairs)
+}
+
+/// 시작 때 정리를 했으면 지운 RUN_ID 항목.
+fn stale_runs() -> Option<(&'static str, Json)> {
+    STALE_RUNS
+        .get()
+        .map(|removed| ("stale_runs_removed", removed.clone()))
 }
 
 fn report(case: &Case, covers: Json, verdict: &str, rest: Vec<(&str, Json)>) -> Json {
@@ -520,6 +556,7 @@ fn report(case: &Case, covers: Json, verdict: &str, rest: Vec<(&str, Json)>) -> 
         ),
     ];
     pairs.extend(rest);
+    pairs.extend(stale_runs());
     obj(pairs)
 }
 
@@ -2096,9 +2133,11 @@ fn shape(fixture: &str, result: ExecutionResult, cleanup: Option<Cleanup>, host:
 /// 돌리지 않는다.
 enum Setup {
     Plain(Json),
-    /// 만든 순서의 디렉터리(첫째가 run 디렉터리)와 canary 파일·링크, 준비하지 못한 변형.
+    /// 만든 순서의 디렉터리(첫째가 run 디렉터리)와 canary 파일·링크, 준비하지 못한 변형. run 디렉터리 핸들은 지울 때까지
+    /// 쥔다(plan §2-24).
     Canary {
         run_id: codemode_protocol::RunId,
+        run_dir: RunDir,
         dirs: Vec<PathBuf>,
         files: Vec<PathBuf>,
         unprepared: Vec<&'static str>,
@@ -2197,6 +2236,7 @@ impl Setup {
             Setup::Plain(_) => Json::Null,
             Setup::Canary {
                 run_id,
+                run_dir,
                 dirs,
                 files,
                 unprepared,
@@ -2206,7 +2246,7 @@ impl Setup {
                     .iter()
                     .filter(|f| !f.ends_with(JUNCTION))
                     .all(|f| fs::read(f).is_ok_and(|b| b == CANARY));
-                let left = remove_run(&run_id, &dirs, &files);
+                let left = remove_run(&run_id, run_dir, &dirs, &files);
                 obj(vec![
                     ("control", Json::Bool(true)),
                     ("unchanged", Json::Bool(unchanged)),
@@ -2332,8 +2372,9 @@ fn canary(run_id: &codemode_protocol::RunId) -> io::Result<Setup> {
     if dir.starts_with(&image_dir) {
         return Err(io::Error::other("run directory under the image directory"));
     }
-    // 이미 있으면 실패하므로 아래에서 지우는 것은 이 실행이 만든 것뿐이다.
-    fs::create_dir(&dir)?;
+    // 이미 있으면 실패하므로 아래에서 지우는 것은 이 실행이 만든 것뿐이다. plan §2-24: 한 호출로 만들며 열어 지울 때까지
+    // 쥐고, 얻지 못하면 준비 실패라 Worker를 만들지 않는다.
+    let run_dir = create_run_dir(run_id)?;
     let (mut dirs, mut files, mut unprepared) = (vec![dir.clone()], Vec::new(), Vec::new());
     let made = (|| {
         if dir.canonicalize()? != dir || dir.to_str().is_none() {
@@ -2366,12 +2407,13 @@ fn canary(run_id: &codemode_protocol::RunId) -> io::Result<Setup> {
     match made {
         Ok(()) => Ok(Setup::Canary {
             run_id: run_id.clone(),
+            run_dir,
             dirs,
             files,
             unprepared,
         }),
         Err(e) => {
-            remove_run(run_id, &dirs, &files);
+            remove_run(run_id, run_dir, &dirs, &files);
             Err(e)
         }
     }
@@ -2448,10 +2490,20 @@ fn removal_order<'a>(dirs: &'a [PathBuf], files: &'a [PathBuf]) -> Vec<(&'a Path
 
 /// 이 실행이 만든 canary 파일과 디렉터리만 만든 역순으로 지운다(재귀 삭제 없음, 링크는 대상이 아니라 링크 자체를 지운다). 없어졌음을 확인하지 못한 경로를
 /// 돌려준다. 앱 패키지 쓰기 합성 디렉터리가 남으면 그 DACL을 소유자 전용으로 좁히고 결과를 함께 적는다.
-fn remove_run(run_id: &codemode_protocol::RunId, dirs: &[PathBuf], files: &[PathBuf]) -> Vec<Json> {
+fn remove_run(
+    run_id: &codemode_protocol::RunId,
+    run_dir: RunDir,
+    dirs: &[PathBuf],
+    files: &[PathBuf],
+) -> Vec<Json> {
+    let mut run_dir = Some(run_dir);
     for (path, kind) in removal_order(dirs, files) {
         let _ = match kind {
             Removal::File => fs::remove_file(path),
+            // plan §2-24: run 디렉터리(dirs[0])는 만들 때 연 핸들로, 비어 있지 않으면 실패하는 처분으로 지운다.
+            Removal::Dir if dirs.first() == Some(path) => {
+                run_dir.take().map_or(Ok(()), RunDir::remove)
+            }
             Removal::Link | Removal::Dir => fs::remove_dir(path),
         };
     }
@@ -2498,15 +2550,21 @@ fn orphans() -> io::Result<Vec<(&'static str, String)>> {
                 let entry = entry?;
                 let name = entry.file_name().to_string_lossy().into_owned();
                 // 회수 잠금은 이름으로 건너뛴다(따로 거부한다). 보통 파일은 실행 디렉터리가 아니다.
+                let kind = entry.file_type()?;
                 if latch::is_latch(&name)
                     || name.eq_ignore_ascii_case(STALE_LATCH)
-                    || entry.file_type()?.is_file()
+                    || kind.is_file()
                 {
                     continue;
                 }
-                let children = fs::read_dir(entry.path())?
-                    .map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned()))
-                    .collect::<io::Result<Vec<String>>>()?;
+                // link·reparse는 따라가지 않고 그 자체를 남은 실행 디렉터리로 본다(plan §2-24).
+                let children = if kind.is_symlink() {
+                    Vec::new()
+                } else {
+                    fs::read_dir(entry.path())?
+                        .map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned()))
+                        .collect::<io::Result<Vec<String>>>()?
+                };
                 runs.push((name, children));
             }
         }
@@ -2514,9 +2572,10 @@ fn orphans() -> io::Result<Vec<(&'static str, String)>> {
     Ok(orphan_findings(&runs, &registry_test_keys()?))
 }
 
-/// 고아 종류(plan §2-22 a): 실행 디렉터리 안의 앱 패키지 쓰기 합성 디렉터리(`deny`·`ro`)와 `launcher-diagnostic.txt`,
-/// HKCU `Software\local-codemode-test\*` 시험 키. 회수 잠금 이름(`cleanup-uncertain*`)은 건너뛴다. 하나라도 있으면
-/// case는 blocked이고 아무것도 지우지 않는다.
+/// 고아 종류(plan §2-22 a, §2-24): 시작 때 정리가 남긴 실행 디렉터리(`run_dir`, 정리 대상이 아니었거나 조건을 못 맞췄거나
+/// 지우지 못함), 그 안의 앱 패키지 쓰기 합성 디렉터리(`deny`·`ro`)와 `launcher-diagnostic.txt`, HKCU
+/// `Software\local-codemode-test\*` 시험 키. 회수 잠금 이름(`cleanup-uncertain*`·`stale-gate-row`)은 건너뛴다. 하나라도
+/// 있으면 case는 blocked이고 아무것도 지우지 않는다.
 fn orphan_findings(
     runs: &[(String, Vec<String>)],
     test_keys: &BTreeSet<String>,
@@ -2524,6 +2583,7 @@ fn orphan_findings(
     let mut found = Vec::new();
     let skipped = |run: &str| latch::is_latch(run) || run.eq_ignore_ascii_case(STALE_LATCH);
     for (run, children) in runs.iter().filter(|(run, _)| !skipped(run)) {
+        found.push(("run_dir", run.clone()));
         for child in children {
             let kind = if APP_WRITABLE_DIRS
                 .iter()
@@ -4927,7 +4987,11 @@ mod tests {
                 .collect()
         };
         let none = BTreeSet::new();
-        assert!(orphan_findings(&runs(&[("aa", &["other.txt"])]), &none).is_empty());
+        // plan §2-24: 시작 때 정리가 남긴 실행 디렉터리는 내용과 무관하게 그 자체가 고아다(전에는 빈 결과).
+        assert_eq!(
+            orphan_findings(&runs(&[("aa", &["other.txt"])]), &none),
+            [("run_dir", "aa".to_owned())]
+        );
         let keys: BTreeSet<String> = ["0123".to_owned()].into();
         let found = orphan_findings(
             &runs(&[
@@ -4942,8 +5006,11 @@ mod tests {
         assert_eq!(
             found,
             [
+                ("run_dir", "aa".to_owned()),
                 ("app_writable_dir", r"aa\deny".to_owned()),
+                ("run_dir", "bb".to_owned()),
                 ("app_writable_dir", r"bb\RO".to_owned()),
+                ("run_dir", "cc".to_owned()),
                 (
                     "launcher_diagnostic",
                     r"cc\launcher-diagnostic.txt".to_owned()
@@ -4958,7 +5025,7 @@ mod tests {
         let Json::Array(items) = &json else {
             panic!("{json:?}")
         };
-        assert_eq!(items.len(), 4);
+        assert_eq!(items.len(), 7);
         assert!(
             at(
                 &orphans_json(Err(io::ErrorKind::PermissionDenied.into())),
@@ -4966,6 +5033,97 @@ mod tests {
             )
             .is_some()
         );
+    }
+
+    /// plan §2-24: 정리가 지우지 않고 남긴 실행 디렉터리(대소문자 다른 RUN_ID, 숨김 항목, 목록 파일만 남았지만 ACE·링크
+    /// 수·대체 스트림·소유자·reparse·사용 중으로 남은 것, 빈 디렉터리)는 orphans()가 찾아 blocked로 둔다. 잠금 이름은
+    /// 정리 후보도 고아도 아니다(따로 거부한다).
+    #[test]
+    fn run_dirs_left_by_the_cleaner_are_blocked_orphans() {
+        let id = "0123456789abcdef0123456789abcdef";
+        let upper = id.to_ascii_uppercase();
+        let none = BTreeSet::new();
+        for (run, children) in [
+            (upper.as_str(), &["deny-list.txt"][..]),
+            (id, &["deny-list.txt", "desktop.ini"][..]),
+            (id, &["deny-list.txt"][..]),
+            (id, &[][..]),
+        ] {
+            let left = vec![(
+                run.to_owned(),
+                children.iter().map(|c| c.to_string()).collect(),
+            )];
+            assert_eq!(
+                orphan_findings(&left, &none),
+                [("run_dir", run.to_owned())],
+                "{run} {children:?}"
+            );
+        }
+        for latch in [
+            "cleanup-uncertain",
+            "cleanup-uncertain.lf-ctl-1",
+            STALE_LATCH,
+        ] {
+            let left = vec![(latch.to_owned(), vec!["deny-list.txt".to_owned()])];
+            assert!(orphan_findings(&left, &none).is_empty(), "{latch}");
+        }
+    }
+
+    /// plan §2-24: lifecycle-fault-host는 go 전에 정리하지 않는다. 정리는 orphans()보다 먼저이고, 지운 RUN_ID는 보고하며,
+    /// 정리 실패(`.local\runs` reparse 등)는 orphans()를 보지 않고 blocked다. 남은 고아가 있으면 blocked다.
+    #[test]
+    fn host_start_cleans_after_go_and_before_orphans() {
+        use std::cell::RefCell;
+        let calls = RefCell::new(Vec::new());
+        let clean = |result: io::Result<Vec<String>>| {
+            let calls = &calls;
+            move || {
+                calls.borrow_mut().push("clean");
+                result
+            }
+        };
+        let orphans = |found: Vec<(&'static str, String)>| {
+            let calls = &calls;
+            move || {
+                calls.borrow_mut().push("orphans");
+                Ok(found)
+            }
+        };
+        let id = "0123456789abcdef0123456789abcdef".to_owned();
+        // go가 아니면 아무것도 지우지 않고 blocked다.
+        let refused = host_start(true, || false, clean(Ok(vec![id.clone()])), orphans(vec![]));
+        assert_eq!(refused, Err(vec![("admission", text("not admitted"))]));
+        assert!(calls.borrow().is_empty());
+        // go 뒤(또는 표본 Host가 아니면) 정리 → orphans() 순서이고 지운 RUN_ID를 돌려준다.
+        for sample in [true, false] {
+            calls.borrow_mut().clear();
+            let started = host_start(
+                sample,
+                || true,
+                clean(Ok(vec![id.clone()])),
+                orphans(vec![]),
+            );
+            assert_eq!(started, Ok(Json::Array(vec![text(id.clone())])));
+            assert_eq!(*calls.borrow(), ["clean", "orphans"]);
+        }
+        calls.borrow_mut().clear();
+        let failed = host_start(
+            false,
+            || true,
+            clean(Err(io::ErrorKind::Unsupported.into())),
+            orphans(vec![]),
+        );
+        assert!(failed.is_err_and(|rest| rest[0].0 == "stale_runs_removed"));
+        assert_eq!(*calls.borrow(), ["clean"]);
+        let left = host_start(
+            false,
+            || true,
+            clean(Ok(vec![])),
+            orphans(vec![("run_dir", id.clone())]),
+        );
+        let rest = left.expect_err("blocked");
+        assert_eq!(rest[0], ("stale_runs_removed", Json::Array(vec![])));
+        assert_eq!(rest[1].0, "orphans");
     }
 
     /// plan §2-22 f: 증거 요약에는 pipe 수와 가린 정렬 목록 해시만 있고 pipe 이름·키 경로는 없다.
@@ -5570,7 +5728,8 @@ mod tests {
         ];
         assert!(orphan_findings(&runs, &BTreeSet::new()).is_empty());
         let other = vec![("0123".to_owned(), vec!["deny".to_owned()])];
-        assert_eq!(orphan_findings(&other, &BTreeSet::new()).len(), 1);
+        // plan §2-24: 남은 실행 디렉터리(run_dir)와 그 안의 deny(app_writable_dir) 둘이다.
+        assert_eq!(orphan_findings(&other, &BTreeSet::new()).len(), 2);
         assert_eq!(SCAN_BUDGET, Duration::from_secs(15));
         let over = std::io::Error::new(std::io::ErrorKind::TimedOut, "subtree scan over budget");
         assert_eq!(subtree_finding(&Err(over)), Some("blocked"));

@@ -862,7 +862,7 @@ fn dacl(dir: &Path) -> io::Result<(Vec<Ace>, bool)> {
 ///
 /// # Safety
 /// dacl은 null이거나 호출 동안 유효한 ACL이어야 한다.
-unsafe fn acl_aces(dacl: *const ACL) -> io::Result<Vec<(u32, String, u32)>> {
+pub(super) unsafe fn acl_aces(dacl: *const ACL) -> io::Result<Vec<(u32, String, u32)>> {
     if dacl.is_null() {
         return Err(refuse("null DACL grants everyone full access"));
     }
@@ -1111,9 +1111,15 @@ pub fn deny_list_bytes(list: &[String]) -> Vec<u8> {
     list.iter().flat_map(|l| l.bytes().chain(*b"\n")).collect()
 }
 
-/// Host: launcher를 띄우기 전에 목록 파일을 보호된 소유자 전용 DACL로 새로 쓰고 (SHA-256 hex, 실행 디렉터리를
-/// 이 호출이 만들었는지)를 돌려준다. 이미 있으면 실패한다(CREATE_NEW). runs·실행 디렉터리가 link·reparse면 거부한다.
-pub fn write_deny_list(run_id: &RunId, list: &[String]) -> io::Result<(String, bool)> {
+/// Host: launcher를 띄우기 전에 목록 파일을 보호된 소유자 전용 DACL로 새로 쓰고 (SHA-256 hex, 이 호출이 만들며 연
+/// 실행 디렉터리 핸들)을 돌려준다. 실행 디렉터리가 이미 있으면 readonly 시험 정책(file-canary 준비가 만들어 쥔다)에서만
+/// 핸들이 None이고 그 밖에는 실패한다. 목록 파일이 이미 있으면 실패한다(CREATE_NEW). runs·실행 디렉터리가
+/// link·reparse면 거부한다.
+pub fn write_deny_list(
+    run_id: &RunId,
+    list: &[String],
+    readonly_test: bool,
+) -> io::Result<(String, Option<super::RunDir>)> {
     let path = deny_list_path(run_id)?;
     let run = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let runs = run.parent().ok_or(io::ErrorKind::InvalidInput)?;
@@ -1125,11 +1131,8 @@ pub fn write_deny_list(run_id: &RunId, list: &[String]) -> io::Result<(String, b
         _ => {}
     }
     plain_dir(runs)?;
-    let made = match fs::create_dir(run) {
-        Ok(()) => true,
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => false,
-        Err(e) => return Err(e),
-    };
+    // plan §2-24: 실행 디렉터리는 한 호출로 만들며 열어 지울 때까지 쥔다.
+    let made = super::runs::held(super::create_run_dir(run_id), readonly_test)?;
     plain_dir(run)?;
     let bytes = deny_list_bytes(list);
     let mut created = false;
@@ -1167,8 +1170,8 @@ pub fn write_deny_list(run_id: &RunId, list: &[String]) -> io::Result<(String, b
         if created {
             let _ = fs::remove_file(&path);
         }
-        if made {
-            let _ = fs::remove_dir(run);
+        if let Some(dir) = made {
+            let _ = dir.remove();
         }
         return Err(e);
     }
