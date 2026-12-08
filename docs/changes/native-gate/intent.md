@@ -1,6 +1,6 @@
 # native-gate 요구사항과 범위
 
-승인됨(build 단계, 감사 14). 2026-12-08 Cancel 전달·Host 사망 잔존 소유자 결정(intent §5)을 반영한 이 개정은 독립 감사와 재승인 전이며, 그 전에는 plan §2-20 h를 구현하지 않는다.
+승인됨(build 단계): 감사 15 승인 `20da183`, §2-20·§2-21 구현 `6034671`. 2026-12-09 소유자 결정(intent §5)을 반영한 plan §2-22 개정은 독립 감사와 재승인 전이며, 그 전에는 §2-22를 구현하지 않는다.
 
 - 기준일 2026-12-08. 상세 계약은 [spec](spec.md), 파일·명령·순서는 [plan](plan.md), 진행 상태는 git 제외 `.work/devflow/native-gate.md`, 검토된 가린 검증 요약은 git 제외 증거 기록 `artifacts/native-gate/verification.md`이 소유한다.
 - 선행 ID [local-codemode-foundation](../local-codemode-foundation/intent.md)은 B-03b까지로 닫는다. 그 요구 R-01–R-16과 이후 단계 M1–M5는 그 문서에 남고, 이 ID는 Native 관문 부분만 넘겨받는다. 결정 요약은 [decisions](../../specs/decisions.md), IPC 계약은 [ipc-protocol](../../specs/ipc-protocol.md), Rust 규칙은 [workspace](../../specs/workspace.md)다.
@@ -73,6 +73,7 @@ B-04 전 조건은 사용자 조작이다: 하한 이상 Windows Update와 관�
 - 2026-12-08 소유자 결정(capability 권한 열거): B-05 전 관문 때 서비스·HKLM/HKCU 키 DACL(named pipe는 이름만)에서 `AgenticAppContainer` capability SID의 허용 ACE를 비상승·읽기 전용·유한 상한으로 열거해 목록·SHA-256을 보고한다. 일치는 자동 FAIL이 아니라 B-06에서 소유자가 판정하며 N-02/N-03을 대신하지 않는다(spec §3, plan §2-21).
 - 2026-12-08 소유자 결정(Cancel 전달): Start 뒤 Worker stdin을 열어 두고 Host 취소·deadline에서 Cancel 프레임 1개를 보내는 전달을 §2-20·§2-21과 같은 코드 묶음으로 이 ID 안에서 구현한다. N-07 cancel은 Cancel 뒤 유예 안에 Worker가 전용 종료 코드로 스스로 끝난 것을 관측했을 때만 인정한다(spec §6, plan §2-20 h).
 - 2026-12-08 소유자 결정(Host 사망 잔존): 정리·설계 방법은 잔존을 실제로 관측한 뒤 정하고, 그 전까지 잔존은 FAIL로 기록한다.
+- 2026-12-09 소유자 결정(B-04 실행 안전): Verified가 아닌 회수는 소유자만 지우는 지속 잠금을 남기고 고아 자원은 보고만 한다. controller 사전 검사, `capability-grants` 루트별 예산·보고 가림, 일반 생성 프로세스의 Job 배정, `stop()` 기준 회수 deadline을 더한다. B-04 case는 정한 순서로 하나씩 하고 첫 잔존·비Verified 회수에서 멈추며, 공개 MXC 이슈의 예상 한계를 기록한다(plan §2-22, §4, §5).
 - 열린 소유자 결정(생기면 UI 선택으로 묻는다): 상승 토큰에서 고권한 그룹이 활성일 때 launcher 토큰 축소 여부, 회수가 항상 미확인인 `child-deny-launcher-exit`를 N-04 필수 세부로 둘지, Host 사망 뒤 잔존이 확인되면 정리·설계 방법(예: 시작 시 고아 프로필 정리; 잔존 관측 뒤 정하며, 정해지기 전에는 lifecycle-fault FAIL이 N-05/N-07과 관문 행을 막는다), 공유 거부 잠금 이미지로 생성이 안 될 때의 잠금 방식, 외부 Job 구조가 실패할 때의 SDK 수정·대체 구조, 이 ID의 브랜치와 BASE.
 
 ## 6. 수용 기준
