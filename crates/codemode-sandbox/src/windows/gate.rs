@@ -42,12 +42,12 @@ const DRIVE_TYPES: [&str; 7] = [
 /// 기록용 Host 토큰 종류(TokenElevationType). 키에 넣지 않는다(D-1).
 const TOKEN_KINDS: [&str; 3] = ["default", "full", "limited"];
 
-/// 행의 키(D-4): Release 산출물 해시와 OS edition·릴리스·전체 빌드·CPU 아키텍처.
+/// 행의 키(D-4): Release 산출물 해시와 OS 릴리스·전체 빌드·CPU 아키텍처. 에디션은 키가 아니라 행의 기록 속성이다
+/// (native-gate intent §5, D-6).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Key {
     pub cli_sha256: String,
     pub worker_sha256: String,
-    pub edition: String,
     pub release: String,
     pub build: u32,
     pub revision: u32,
@@ -141,7 +141,6 @@ fn key(host: &HostFacts, images: &Images) -> Option<Key> {
     Some(Key {
         cli_sha256: images.cli.sha256.clone(),
         worker_sha256: images.worker.sha256.clone(),
-        edition: host.edition.clone()?,
         release: host.display_version.clone()?,
         build: host.info.build,
         revision: host.info.revision,
@@ -389,10 +388,21 @@ pub fn find<'a>(rows: &'a [Row], key: &Key, drive_types: &[&str]) -> Result<&'a 
 }
 
 fn row(value: &Json) -> Option<Row> {
-    let [key, drives, token, subtree, gates, kinds, parent, approved] = exact(
+    let [
+        key,
+        edition,
+        drives,
+        token,
+        subtree,
+        gates,
+        kinds,
+        parent,
+        approved,
+    ] = exact(
         value,
         [
             "key",
+            "edition",
             "drive_types",
             "worker_token",
             "subtree_dacl_sha256",
@@ -402,12 +412,11 @@ fn row(value: &Json) -> Option<Row> {
             "approved_at",
         ],
     )?;
-    let [cli, worker, edition, release, build, revision, arch] = exact(
+    let [cli, worker, release, build, revision, arch] = exact(
         key,
         [
             "cli_sha256",
             "worker_sha256",
-            "edition",
             "release",
             "build",
             "revision",
@@ -417,7 +426,6 @@ fn row(value: &Json) -> Option<Row> {
     let key = Key {
         cli_sha256: sha(cli)?,
         worker_sha256: sha(worker)?,
-        edition: label(edition)?,
         release: label(release)?,
         build: uint(build)?,
         revision: uint(revision)?,
@@ -431,7 +439,8 @@ fn row(value: &Json) -> Option<Row> {
             *gate == Json::String(id.into()) && label(ledger).is_some() && sha(hash).is_some()
         })
     };
-    let recorded = gates.len() == GATES.len()
+    let recorded = label(edition).is_some()
+        && gates.len() == GATES.len()
         && gates.iter().zip(GATES).all(gate_ok)
         && sha(subtree).is_some()
         && set(kinds, |k| TOKEN_KINDS.contains(&k)).is_some_and(|k| !k.is_empty())
@@ -539,7 +548,7 @@ mod tests {
             })
             .collect();
         let mut text = format!(
-            r#"{{"version":1,"rows":[{{"key":{{"cli_sha256":"{H1}","worker_sha256":"{H2}","edition":"Professional","release":"25H2","build":26200,"revision":9300,"arch":"x64"}},"drive_types":["fixed","removable"],"worker_token":["group:S-1-1-0:0x00000007","privilege:SeChangeNotifyPrivilege:0x00000003"],"subtree_dacl_sha256":"{H2}","gates":[{}],"host_token_kinds":["default","full"],"parent_job":false,"approved_at":"2026-12-04T10:00:00+09:00"}}]}}"#,
+            r#"{{"version":1,"rows":[{{"key":{{"cli_sha256":"{H1}","worker_sha256":"{H2}","release":"25H2","build":26200,"revision":9300,"arch":"x64"}},"edition":"Professional","drive_types":["fixed","removable"],"worker_token":["group:S-1-1-0:0x00000007","privilege:SeChangeNotifyPrivilege:0x00000003"],"subtree_dacl_sha256":"{H2}","gates":[{}],"host_token_kinds":["default","full"],"parent_job":false,"approved_at":"2026-12-04T10:00:00+09:00"}}]}}"#,
             gates.join(",")
         );
         edit(&mut text);
@@ -550,7 +559,6 @@ mod tests {
         Key {
             cli_sha256: H1.into(),
             worker_sha256: H2.into(),
-            edition: "Professional".into(),
             release: "25H2".into(),
             build: 26200,
             revision: 9300,
@@ -586,6 +594,30 @@ mod tests {
             find(&[], &current(), &[]).unwrap_err(),
             "no row for this key"
         );
+    }
+
+    /// plan §2-14: 에디션은 키가 아니라 기록 속성이다. 값이 달라도 대조는 같고, 키 안의 edition은 schema 위반이다.
+    #[test]
+    fn edition_is_a_recorded_attribute_not_a_key() {
+        let enterprise = table(|t| {
+            *t = t.replacen(
+                r#""edition":"Professional""#,
+                r#""edition":"Enterprise""#,
+                1,
+            )
+        });
+        let rows = parse_table(&enterprise).unwrap();
+        assert!(find(&rows, &current(), &["fixed"]).is_ok());
+        let in_key = table(|t| {
+            *t = t.replacen(r#""edition":"Professional","#, "", 1).replacen(
+                r#""release":"25H2""#,
+                r#""edition":"Professional","release":"25H2""#,
+                1,
+            )
+        });
+        assert_eq!(parse_table(&in_key).unwrap_err(), "gate table row schema");
+        let missing = table(|t| *t = t.replacen(r#""edition":"Professional","#, "", 1));
+        assert_eq!(parse_table(&missing).unwrap_err(), "gate table row schema");
     }
 
     #[test]

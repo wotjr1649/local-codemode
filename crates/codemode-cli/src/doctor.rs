@@ -103,7 +103,6 @@ pub(crate) fn probe_json(facts: Option<&codemode_sandbox::windows::ProbeFacts>) 
         obj(vec![
             ("cli_sha256", text(k.cli_sha256.as_str())),
             ("worker_sha256", text(k.worker_sha256.as_str())),
-            ("edition", text(k.edition.as_str())),
             ("release", text(k.release.as_str())),
             ("build", number(k.build)),
             ("revision", number(k.revision)),
