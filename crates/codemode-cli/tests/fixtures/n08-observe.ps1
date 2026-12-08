@@ -238,6 +238,13 @@ public static class N08 {
         try { long c, e, k, u; return GetProcessTimes(h, out c, out e, out k, out u) ? c : 0; } finally { CloseHandle(h); }
     }
 
+    // 열 수 없는 이유(Win32 오류). 열리면 0. 87(ERROR_INVALID_PARAMETER)은 그 PID의 프로세스가 이미 없다는 뜻이다.
+    public static int OpenError(uint pid) {
+        IntPtr h = OpenProcess(0x1000, false, pid);
+        if (h == IntPtr.Zero) return Marshal.GetLastWin32Error();
+        CloseHandle(h); return 0;
+    }
+
     static string NameOf(IntPtr h) {
         StringBuilder sb = new StringBuilder(1024); uint n = 1024;
         return QueryFullProcessImageNameW(h, 0, sb, ref n) ? System.IO.Path.GetFileName(sb.ToString()) : null;
@@ -387,7 +394,8 @@ function Set-Name($e, $name) {
     if ($odd) { $script:unexpected++ }
     return $odd
 }
-function Add-Unreadable {
+function Add-Unreadable($site, $id) {
+    Write-Event 'ct_unreadable' @{ site = $site; pid = $id }
     if (-not $blocked.Contains('creation time unreadable')) { $blocked.Add('creation time unreadable') }
 }
 function Add-Child($id, $ppid, $ct) {
@@ -396,7 +404,7 @@ function Add-Child($id, $ppid, $ct) {
         $cand = $proc[$ppid]
         # 부모는 자식보다 먼저 만들어졌어야 한다(PID 재사용한 낡은 부모 배제).
         # 생성 시각을 읽지 못하면(0) 일치로 받아들이지 않고 BLOCKED로 둔다.
-        if ($cand.ct -eq 0 -or $ct -eq 0) { Add-Unreadable }
+        if ($cand.ct -eq 0 -or $ct -eq 0) { Add-Unreadable 'parent' $id }
         elseif ($cand.ct -le $ct) { $par = $cand }
     }
     if (-not $par) { return (New-Entry $id $ppid $ct 'unknown' -1 $false) }
@@ -419,7 +427,7 @@ function Read-Port {
             $e = $null
             if ($proc.ContainsKey($id)) {
                 $x = $proc[$id]
-                if ($x.ct -eq 0 -or $ct -eq 0) { Add-Unreadable; [void]$proc.Remove($id) }
+                if ($x.ct -eq 0 -or $ct -eq 0) { Add-Unreadable 'notify' $id; [void]$proc.Remove($id) }
                 elseif ((-not $x.notified) -and $x.ct -eq $ct) { $e = $x }
                 else { [void]$proc.Remove($id) }   # 이미 알림을 받은 PID의 새 알림 = 재사용
             }
@@ -507,18 +515,21 @@ try {
         # 2) 프로세스 스냅숏: Job 알림으로 이미 아는 PID만 이름 확인·모듈 조회에 쓴다. 알림 없이 부모 PID만으로 새 항목을 만들지 않는다
         #    (Job 밖 프로세스는 이 트리의 자식일 수 없고, 낡은 부모 PID 재사용으로 무관한 프로세스가 붙는 것을 막는다). 먼저 생성 시각이 다른 낡은 항목을 퇴역시킨다.
         $listed = @([N08]::Procs([uint32[]]@($proc.Keys | ForEach-Object { [uint32]$_ })))
-        $cts = @{}
+        $cts = @{}; $skipIds = @{}
         foreach ($p in $listed) {
             $id = [int]$p.Pid; $ct = [N08]::CreationTime($p.Pid); $cts[$id] = $ct
             if ($proc.ContainsKey($id) -and -not $proc[$id].gone) {
                 $x = $proc[$id]
-                if ($x.ct -eq 0 -or $ct -eq 0) { Add-Unreadable; [void]$proc.Remove($id) }
+                # 종료 알림을 비우기 전에 PID가 재사용되면 새 프로세스의 생성 시각을 못 읽을 수 있다. 알림 때 확인한 이름이나 부모가 다르면 다른 프로세스로 보고 이번 바퀴만 건너뛴다.
+                if ($x.ct -ne 0 -and $ct -eq 0 -and (($x.named -and $x.name -ne $p.Name) -or ($null -ne $x.ppid -and $x.ppid -ne [int]$p.Ppid))) { $skipIds[$id] = $true; Write-Event 'reuse_skip' @{ pid = $id } }
+                elseif ($x.ct -ne 0 -and $ct -eq 0 -and ($oe = [N08]::OpenError([uint32]$id)) -eq 87) { $skipIds[$id] = $true; Write-Event 'gone_skip' @{ pid = $id } }   # 스냅숏 뒤 끝난 프로세스: 종료 알림이 뒤따른다.
+                elseif ($x.ct -eq 0 -or $ct -eq 0) { Add-Unreadable 'snapshot' $id; [void]$proc.Remove($id) }
                 elseif ($x.ct -ne $ct) { [void]$proc.Remove($id) }
             }
         }
         foreach ($p in $listed) {
             $id = [int]$p.Pid
-            if (-not $proc.ContainsKey($id) -or $proc[$id].gone) { continue }
+            if (-not $proc.ContainsKey($id) -or $proc[$id].gone -or $skipIds.ContainsKey($id)) { continue }
             $e = $proc[$id]
             if (-not $e.polled) {
                 $e.polled = $true
@@ -542,7 +553,7 @@ try {
         if ($proc.Count -gt 0) {
             foreach ($s in @([N08]::Socks([uint32[]]@($proc.Keys | ForEach-Object { [uint32]$_ })))) {
                 $id = [int]$s.Pid
-                if (-not $proc.ContainsKey($id) -or $proc[$id].gone) { continue }
+                if (-not $proc.ContainsKey($id) -or $proc[$id].gone -or $skipIds.ContainsKey($id)) { continue }
                 $e = $proc[$id]
                 $k = "$id|$($e.ct)|$($s.Proto)|$($s.Local)"
                 if ($seenSock.ContainsKey($k)) { continue }
