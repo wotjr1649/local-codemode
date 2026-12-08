@@ -12,8 +12,8 @@ mod process;
 pub use canary::IpcCanary;
 pub use gate::{Key, ProbeFacts, repo_root};
 pub use policy::{
-    APP_WRITABLE_DIRS, SubtreeScan, create_app_writable_dir, restrict_app_writable_dir,
-    subtree_dacl_scan,
+    APP_WRITABLE_DIRS, SHARED_ACL_CANARY, SubtreeScan, create_app_writable_dir,
+    create_shared_acl_canary, restrict_app_writable_dir, subtree_dacl_scan,
 };
 
 use std::cell::OnceCell;

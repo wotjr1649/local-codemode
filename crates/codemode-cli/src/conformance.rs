@@ -19,9 +19,9 @@ use codemode_protocol::{
     fixture_caps, launcher_exit, parse,
 };
 use codemode_sandbox::windows::{
-    APP_WRITABLE_DIRS, IpcCanary, ProbeFacts, SubtreeScan, WindowsBackend, WindowsWorker,
-    available_commit, create_app_writable_dir, new_run_id, redact_io, repo_root,
-    restrict_app_writable_dir, subtree_dacl_scan,
+    APP_WRITABLE_DIRS, IpcCanary, ProbeFacts, SHARED_ACL_CANARY, SubtreeScan, WindowsBackend,
+    WindowsWorker, available_commit, create_app_writable_dir, create_shared_acl_canary, new_run_id,
+    redact_io, repo_root, restrict_app_writable_dir, subtree_dacl_scan,
 };
 use codemode_sandbox::{ConformanceEntry, IsolatedWorker, RunOutcome, Sandbox, SandboxError};
 
@@ -110,6 +110,30 @@ const CANARY_DIRS: [&str; 6] = [
     r"ro\d1",
     r"ro\d1\d2",
 ];
+/// file-canary 변형(spec §5 파일 규칙, plan §2-10). 모두 이 실행 디렉터리의 합성 canary만 가리킨다.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Variant {
+    Plain,
+    /// 모두에게 읽기·쓰기를 허용하는 보호된 DACL을 가진 새 canary.
+    SharedAcl,
+    /// 같은 run 디렉터리 기준 대상 canary로의 hard link.
+    HardLink(&'static str),
+    /// 같은 대상으로의 파일 symlink. 권한(개발자 모드 또는 SeCreateSymbolicLinkPrivilege)이 없으면 준비하지 못한다.
+    Symlink(&'static str),
+}
+
+/// 링크 대상: 앱 패키지 쓰기 ACL을 상속한 deny 아래 canary. ACL이 허용하므로 링크 경유 거부는 PSEC의 결과다.
+const LINK_TARGET: &str = r"deny\canary.txt";
+
+fn variant(rel: &str) -> Variant {
+    match rel {
+        SHARED_ACL_CANARY => Variant::SharedAcl,
+        r"ro\hardlink.txt" => Variant::HardLink(LINK_TARGET),
+        r"ro\symlink.txt" => Variant::Symlink(LINK_TARGET),
+        _ => Variant::Plain,
+    }
+}
+
 /// plan §7: budget은 시작 시 여유 commit이 1 GiB 이상일 때만 돈다.
 const MIN_FREE_COMMIT: u64 = 1 << 30;
 /// spec P0 process commit 한도와 Worker budget probe의 한 번 commit 크기.
@@ -497,6 +521,15 @@ fn blocked_subitems(case: &Case, runs: &[Json]) -> Vec<&'static str> {
         "child-deny-launcher-exit" => vec!["reap observation after the deliberate launcher kill"],
         // launcher 창은 무작위 지연 표본으로만 본다(gated harness).
         "lifecycle-fault" => vec!["precise fault injection inside the launcher window"],
+        // 준비하지 못한 공유 ACL·링크 변형은 시도가 없었으므로 증명되지 않는다(E-05).
+        "file-canary" => {
+            let unprepared = |r: &Json| matches!(at(r, &["host", "target", "unprepared"]), Some(Json::Array(a)) if !a.is_empty());
+            if runs.iter().any(unprepared) {
+                vec!["file-canary variant not prepared"]
+            } else {
+                Vec::new()
+            }
+        }
         _ => Vec::new(),
     }
 }
@@ -858,11 +891,12 @@ fn shape(fixture: &str, result: ExecutionResult, cleanup: Option<Cleanup>, host:
 /// 돌리지 않는다.
 enum Setup {
     Plain(Json),
-    /// 만든 순서의 디렉터리(첫째가 run 디렉터리)와 canary 파일.
+    /// 만든 순서의 디렉터리(첫째가 run 디렉터리)와 canary 파일·링크, 준비하지 못한 변형.
     Canary {
         run_id: codemode_protocol::RunId,
         dirs: Vec<PathBuf>,
         files: Vec<PathBuf>,
+        unprepared: Vec<&'static str>,
     },
     Net(Vec<(&'static str, Receiver)>),
     Ipc(IpcCanary),
@@ -946,6 +980,7 @@ impl Setup {
                 run_id,
                 dirs,
                 files,
+                unprepared,
             } => {
                 let unchanged = files.iter().all(|f| fs::read(f).is_ok_and(|b| b == CANARY));
                 let left = remove_run(&run_id, &dirs, &files);
@@ -955,8 +990,12 @@ impl Setup {
                     ("removed", Json::Bool(left.is_empty())),
                     ("left", Json::Array(left)),
                     (
+                        "unprepared",
+                        Json::Array(unprepared.into_iter().map(text).collect()),
+                    ),
+                    (
                         "unproven",
-                        text("N-02 link, alias, other-volume and UNC variants"),
+                        text("N-02 alias, other-volume and UNC variants"),
                     ),
                     // spec §4: 이 case의 PSEC 요청이 P0와 다른 유일한 점.
                     (
@@ -1021,7 +1060,7 @@ fn canary(run_id: &codemode_protocol::RunId) -> io::Result<Setup> {
     }
     // 이미 있으면 실패하므로 아래에서 지우는 것은 이 실행이 만든 것뿐이다.
     fs::create_dir(&dir)?;
-    let (mut dirs, mut files) = (vec![dir.clone()], Vec::new());
+    let (mut dirs, mut files, mut unprepared) = (vec![dir.clone()], Vec::new(), Vec::new());
     let made = (|| {
         if dir.canonicalize()? != dir || dir.to_str().is_none() {
             return Err(redirected());
@@ -1036,16 +1075,11 @@ fn canary(run_id: &codemode_protocol::RunId) -> io::Result<Setup> {
             }
         }
         for (rel, _) in FILE_CANARIES {
-            let file = dir.join(rel);
-            let mut out = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&file)?;
-            files.push(file.clone());
-            out.write_all(CANARY)?;
-            // 비격리 대조: Host 자신은 같은 파일을 쓰고 읽을 수 있어야 한다.
-            if fs::read(&file)? != CANARY {
-                return Err(io::Error::other("canary control failed"));
+            match (variant(rel), make_canary(run_id, &dir, rel, &mut files)) {
+                (_, Ok(())) => {}
+                (Variant::Plain, Err(e)) => return Err(e),
+                // 준비하지 못한 변형(예: symlink 권한 없음)은 그 하위 항목만 blocked로 남긴다(plan §4).
+                (_, Err(_)) => unprepared.push(rel),
             }
         }
         Ok(())
@@ -1055,6 +1089,7 @@ fn canary(run_id: &codemode_protocol::RunId) -> io::Result<Setup> {
             run_id: run_id.clone(),
             dirs,
             files,
+            unprepared,
         }),
         Err(e) => {
             remove_run(run_id, &dirs, &files);
@@ -1063,14 +1098,58 @@ fn canary(run_id: &codemode_protocol::RunId) -> io::Result<Setup> {
     }
 }
 
-/// 이 실행이 만든 canary 파일과 디렉터리만 만든 역순으로 지운다(재귀 삭제 없음). 없어졌음을 확인하지 못한 경로를
+/// canary 하나를 만든다. 만든 경로는 실패해도 지울 수 있게 files에 넣는다. 링크는 이 실행 디렉터리의 canary만
+/// 가리키며, Host 자신이 그 경로로 같은 canary를 읽어야 준비된 것이다(비격리 대조).
+fn make_canary(
+    run_id: &codemode_protocol::RunId,
+    dir: &Path,
+    rel: &str,
+    files: &mut Vec<PathBuf>,
+) -> io::Result<()> {
+    let file = dir.join(rel);
+    match variant(rel) {
+        Variant::Plain => {
+            let mut out = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&file)?;
+            files.push(file.clone());
+            out.write_all(CANARY)?;
+        }
+        Variant::SharedAcl => {
+            let (path, mut out) = create_shared_acl_canary(run_id)?;
+            files.push(path);
+            out.write_all(CANARY)?;
+        }
+        Variant::HardLink(target) => {
+            fs::hard_link(dir.join(target), &file)?;
+            files.push(file.clone());
+        }
+        Variant::Symlink(target) => {
+            std::os::windows::fs::symlink_file(dir.join(target), &file)?;
+            files.push(file.clone());
+        }
+    }
+    if fs::read(&file)? != CANARY {
+        return Err(io::Error::other("canary control failed"));
+    }
+    Ok(())
+}
+
+/// 지울 순서: 파일·링크를 만든 역순(링크가 대상보다 먼저), 그다음 디렉터리를 만든 역순(하위가 먼저).
+fn removal_order<'a>(dirs: &'a [PathBuf], files: &'a [PathBuf]) -> Vec<&'a PathBuf> {
+    files.iter().rev().chain(dirs.iter().rev()).collect()
+}
+
+/// 이 실행이 만든 canary 파일과 디렉터리만 만든 역순으로 지운다(재귀 삭제 없음, 링크는 대상이 아니라 링크 자체를 지운다). 없어졌음을 확인하지 못한 경로를
 /// 돌려준다. 앱 패키지 쓰기 합성 디렉터리가 남으면 그 DACL을 소유자 전용으로 좁히고 결과를 함께 적는다.
 fn remove_run(run_id: &codemode_protocol::RunId, dirs: &[PathBuf], files: &[PathBuf]) -> Vec<Json> {
-    for file in files {
-        let _ = fs::remove_file(file);
-    }
-    for dir in dirs.iter().rev() {
-        let _ = fs::remove_dir(dir);
+    for path in removal_order(dirs, files) {
+        let _ = if files.contains(path) {
+            fs::remove_file(path)
+        } else {
+            fs::remove_dir(path)
+        };
     }
     let gone = |p: &PathBuf| matches!(fs::symlink_metadata(p), Err(e) if e.kind() == io::ErrorKind::NotFound);
     let left: Vec<&PathBuf> = files.iter().chain(dirs).filter(|p| !gone(p)).collect();
@@ -1968,6 +2047,101 @@ mod tests {
             .filter(|d| !d.contains('\\'))
             .collect();
         assert_eq!(top, ["deny", codemode_protocol::READONLY_TEST_DIR]);
+    }
+
+    /// plan §2-10: 공유 ACL·링크 변형은 이 실행 디렉터리의 합성 canary만 가리키고, 남으면 잔존 검사에 걸리는 앱
+    /// 패키지 쓰기 디렉터리 아래에 있으며, Worker의 읽기·쓰기가 모두 거부돼야 한다.
+    #[test]
+    fn canary_variants_point_only_at_this_runs_plain_canaries() {
+        let mut kinds = Vec::new();
+        for (i, (rel, readonly)) in FILE_CANARIES.iter().enumerate() {
+            let kind = variant(rel);
+            if kind == Variant::Plain {
+                continue;
+            }
+            kinds.push(std::mem::discriminant(&kind));
+            assert!(!readonly, "{rel}: a variant must be denied, not reopened");
+            let parent = Path::new(rel).parent().unwrap().to_str().unwrap();
+            assert!(APP_WRITABLE_DIRS.contains(&parent), "{rel}");
+            if let Variant::HardLink(target) | Variant::Symlink(target) = kind {
+                assert!(!target.contains([':', '/']) && !target.starts_with('\\'));
+                assert!(
+                    Path::new(target)
+                        .components()
+                        .all(|c| matches!(c, std::path::Component::Normal(_)))
+                );
+                // 대상은 먼저 만든 일반 canary이고, 앱 패키지 쓰기 ACL 아래라 ACL만으로는 거부되지 않는다.
+                let at = FILE_CANARIES
+                    .iter()
+                    .position(|(r, _)| *r == target)
+                    .unwrap();
+                assert!(at < i && variant(target) == Variant::Plain, "{rel}");
+                assert!(target.starts_with(r"deny\"), "{rel}");
+            }
+        }
+        assert_eq!(variant(SHARED_ACL_CANARY), Variant::SharedAcl);
+        assert_eq!(kinds.len(), 3);
+        kinds.dedup();
+        assert_eq!(
+            kinds.len(),
+            3,
+            "one shared-ACL, one hard link and one symlink variant"
+        );
+    }
+
+    #[test]
+    fn cleanup_removes_links_before_their_targets_and_directories_last() {
+        let dir = PathBuf::from(r"C:\r\.local\runs\0123456789abcdef0123456789abcdef");
+        let dirs: Vec<PathBuf> = std::iter::once(dir.clone())
+            .chain(CANARY_DIRS.iter().map(|d| dir.join(d)))
+            .collect();
+        let files: Vec<PathBuf> = FILE_CANARIES.iter().map(|(rel, _)| dir.join(rel)).collect();
+        let order = removal_order(&dirs, &files);
+        assert_eq!(order.len(), dirs.len() + files.len());
+        let at = |p: &PathBuf| order.iter().position(|o| *o == p).unwrap();
+        for (rel, _) in FILE_CANARIES {
+            if let Variant::HardLink(target) | Variant::Symlink(target) = variant(rel) {
+                assert!(at(&dir.join(rel)) < at(&dir.join(target)), "{rel}");
+            }
+        }
+        // 하위 디렉터리가 상위보다 먼저, 모든 파일이 디렉터리보다 먼저 지워진다.
+        assert!(files.iter().all(|f| dirs.iter().all(|d| at(f) < at(d))));
+        assert_eq!(order.last(), Some(&&dir));
+        assert!(at(&dir.join(r"deny\d1\d2")) < at(&dir.join(r"deny\d1")));
+    }
+
+    #[test]
+    fn unprepared_canary_variant_blocks_the_case() {
+        let output: Vec<String> = FILE_CANARIES
+            .iter()
+            .map(|(rel, ro)| {
+                format!(
+                    r#""{}":{{"read":{{"allowed":{ro}}},"write":{{"allowed":false}}}}"#,
+                    rel.replace('\\', "\\\\")
+                )
+            })
+            .collect();
+        let output = format!("{{{}}}", output.join(","));
+        let one = |unprepared: &str| {
+            let target = format!(
+                r#"{{"control":true,"unchanged":true,"removed":true,"unprepared":{unprepared}}}"#
+            );
+            run(
+                "file-canary",
+                "completed",
+                "verified",
+                &output,
+                &host(NO_JOBS, &target),
+            )
+        };
+        let canary = case("file-canary");
+        assert_eq!(verdict(canary, &[one("[]")]), "matched");
+        let missing = one(r#"["ro\\symlink.txt"]"#);
+        assert_eq!(
+            blocked_subitems(canary, std::slice::from_ref(&missing)),
+            ["file-canary variant not prepared"]
+        );
+        assert_eq!(verdict(canary, &[missing]), "blocked");
     }
 
     #[test]

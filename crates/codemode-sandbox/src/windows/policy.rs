@@ -15,7 +15,7 @@ use mxc_sdk::v1::{
     ContainerRequest, Containment, FilesystemPolicy, NetworkAction, NetworkEgressPolicy,
     NetworkIngressPolicy, NetworkPolicy, UiPolicy,
 };
-use windows_sys::Win32::Foundation::{ERROR_SUCCESS, LocalFree};
+use windows_sys::Win32::Foundation::{ERROR_SUCCESS, INVALID_HANDLE_VALUE, LocalFree};
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW, SDDL_REVISION_1,
     SE_FILE_OBJECT, SetNamedSecurityInfoW,
@@ -26,7 +26,8 @@ use windows_sys::Win32::Security::{
     SECURITY_ATTRIBUTES,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateDirectoryW, FILE_ATTRIBUTE_REPARSE_POINT, GetLogicalDriveStringsW,
+    CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_GENERIC_READ, FILE_GENERIC_WRITE, GetLogicalDriveStringsW,
 };
 use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 use windows_sys::Win32::System::SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE};
@@ -125,6 +126,13 @@ fn plain_dir(path: &Path) -> io::Result<()> {
 /// 승격을 거부할지 소유자 SID를 고정할지 정한다.
 const APP_WRITABLE_SDDL: &str =
     "D:P(A;OICI;FA;;;OW)(A;OICI;FRFWFX;;;AC)(A;OICI;FRFWFX;;;S-1-15-2-2)";
+/// file-canary 공유 ACL 변형(spec §5 파일 규칙, N-02)의 `.local\runs\RUN_ID` 기준 경로. deny 아래라 지우지 못하면
+/// 합성 디렉터리 잔존 검사에 걸린다.
+pub const SHARED_ACL_CANARY: &str = r"deny\shared-acl.txt";
+/// 공유 ACL 변형 canary의 보호된 DACL: 소유자 전체, Everyone·Users·ALL APPLICATION PACKAGES·ALL RESTRICTED
+/// APPLICATION PACKAGES 읽기·쓰기. ACL이 모두에게 허용하므로 Worker의 거부는 ACL이 아니라 PSEC 격리의 결과다.
+const SHARED_ACL_SDDL: &str =
+    "D:P(A;;FA;;;OW)(A;;FRFW;;;WD)(A;;FRFW;;;BU)(A;;FRFW;;;AC)(A;;FRFW;;;S-1-15-2-2)";
 /// 지우지 못한 합성 디렉터리를 좁히는 DACL: 소유자만(하위 상속).
 const OWNER_ONLY_SDDL: &str = "D:P(A;OICI;FA;;;OW)";
 
@@ -147,6 +155,48 @@ pub fn create_app_writable_dir(run_id: &RunId, name: &str) -> io::Result<PathBuf
     }
     let _ = fs::remove_dir(&path);
     Err(io::Error::other("synthetic directory ACL was not applied"))
+}
+
+/// 공유 ACL을 가진 새 canary `.local\runs\RUN_ID\deny\shared-acl.txt`를 만들어 그 경로와 쓰기 핸들을 돌려준다.
+/// 경로는 run ID로만 정하고, 이미 있으면 실패하므로 기존 파일의 ACL은 바꾸지 않는다. 실제 DACL이 앱 패키지 쓰기를
+/// 허용하지 않으면 지우고 실패한다.
+pub fn create_shared_acl_canary(run_id: &RunId) -> io::Result<(PathBuf, fs::File)> {
+    let dir = app_writable_path(run_id, "deny")?;
+    plain_dir(&dir)?;
+    let name = Path::new(SHARED_ACL_CANARY)
+        .file_name()
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    let path = dir.join(name);
+    let sd = Sd::new(SHARED_ACL_SDDL)?;
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd.0,
+        bInheritHandle: 0,
+    };
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: NUL로 끝나는 경로와, 호출 동안 살아 있는 기술자를 담은 지역 구조체만 넘긴다. CREATE_NEW라 기존 파일은
+    // 열지 않고, 공유 없이 상속되지 않는 핸들을 받는다.
+    let raw = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+            0,
+            &attributes,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+            null_mut(),
+        )
+    };
+    if raw == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    let file = fs::File::from(super::owned(raw)?);
+    if dacl_aces(&path).is_ok_and(|aces| app_packages_can_modify(&aces)) {
+        return Ok((path, file));
+    }
+    drop(file);
+    let _ = fs::remove_file(&path);
+    Err(io::Error::other("synthetic file ACL was not applied"))
 }
 
 /// 이 실행이 만들었지만 지우지 못한 합성 디렉터리의 DACL을 소유자 전용으로 좁힌다(하위 항목에 상속). 이 실행의
@@ -604,6 +654,29 @@ mod tests {
             aces.iter()
                 .all(|(kind, ..)| *kind == ACCESS_ALLOWED_ACE_TYPE)
         );
+    }
+
+    #[test]
+    fn shared_acl_canary_grants_everyone_users_and_app_packages() {
+        // 메모리 안의 기술자만 만든다(파일을 만들지 않는다).
+        let aces = Sd::new(SHARED_ACL_SDDL).unwrap().aces().unwrap();
+        assert!(app_packages_can_modify(&aces));
+        let sids: Vec<&str> = aces.iter().map(|(_, sid, _)| sid.as_str()).collect();
+        assert_eq!(
+            sids,
+            [
+                "S-1-3-4",
+                "S-1-1-0",
+                "S-1-5-32-545",
+                "S-1-15-2-1",
+                "S-1-15-2-2"
+            ]
+        );
+        assert!(
+            aces.iter()
+                .all(|(kind, ..)| *kind == ACCESS_ALLOWED_ACE_TYPE)
+        );
+        assert_eq!(SHARED_ACL_CANARY, r"deny\shared-acl.txt");
     }
 
     #[test]
