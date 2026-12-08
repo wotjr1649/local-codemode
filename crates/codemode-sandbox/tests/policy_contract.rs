@@ -8,8 +8,8 @@ use codemode_protocol::{
     Stage,
 };
 use codemode_sandbox::{
-    Arch, Backend, Capability, Fault, HostInfo, Observation, Policy, Reap, RunOutcome, Sandbox,
-    SandboxError, WindowsRelease,
+    Arch, Backend, Capability, ConformanceEntry, Fault, HostInfo, Observation, Policy, Reap,
+    RunOutcome, Sandbox, SandboxError, WindowsRelease,
 };
 
 #[test]
@@ -93,6 +93,7 @@ struct Fake {
     observe_cost: Duration,
     run_cost: Duration,
     reap_cost: Duration,
+    prepares: u32,
     spawned: u32,
     terminated: u32,
     delivered: Vec<Vec<u8>>,
@@ -129,6 +130,7 @@ impl Fake {
             observe_cost: Duration::ZERO,
             run_cost: Duration::from_secs(1),
             reap_cost: Duration::from_secs(1),
+            prepares: 0,
             spawned: 0,
             terminated: 0,
             delivered: Vec::new(),
@@ -155,6 +157,7 @@ impl Backend for Fake {
     }
     fn prepare(&mut self, _: &Policy) -> Result<(), Fault> {
         self.clock += self.prepare_cost;
+        self.prepares += 1;
         self.prepare
     }
     fn spawn_fixed_worker(&mut self, policy: &Policy, _: &RunId) -> Result<u32, Fault> {
@@ -647,15 +650,21 @@ fn fake_conformance_entry_runs_only_its_compiled_fixture() {
         ..Fake::healthy()
     });
     let run = || RunId::parse(RUN).unwrap();
-    let caps = sandbox.probe_conformance().unwrap();
+    let caps = sandbox
+        .probe_conformance(&ConformanceEntry::open())
+        .unwrap();
     assert_eq!(
         sandbox
-            .prepare_conformance(caps, "no-such-fixture", run())
+            .prepare_conformance(&ConformanceEntry::open(), caps, "no-such-fixture", run())
             .unwrap_err(),
         err(ErrorCode::InvalidRequest, Stage::Prepared)
     );
-    let caps = sandbox.probe_conformance().unwrap();
-    let prepared = sandbox.prepare_conformance(caps, "smoke", run()).unwrap();
+    let caps = sandbox
+        .probe_conformance(&ConformanceEntry::open())
+        .unwrap();
+    let prepared = sandbox
+        .prepare_conformance(&ConformanceEntry::open(), caps, "smoke", run())
+        .unwrap();
     let mut worker = sandbox.spawn(prepared).unwrap();
     // 일반 run은 시험 정책 Worker를 받지 않는다. fixture payload라도 거부한다.
     let js = Payload::Javascript {
@@ -675,13 +684,23 @@ fn fake_conformance_entry_runs_only_its_compiled_fixture() {
     let ready = sandbox.verify_ready(&mut worker).unwrap();
     assert_eq!(
         sandbox
-            .run_conformance(ready, &mut session(Profile::M0), Json::Null)
+            .run_conformance(
+                &ConformanceEntry::open(),
+                ready,
+                &mut session(Profile::M0),
+                Json::Null
+            )
             .unwrap_err(),
         err(ErrorCode::InvalidRequest, Stage::Ready)
     );
     assert!(sandbox.backend().delivered.is_empty());
     let ready = sandbox.verify_ready(&mut worker).unwrap();
-    let outcome = sandbox.run_conformance(ready, &mut session(Profile::CONFORMANCE), Json::Null);
+    let outcome = sandbox.run_conformance(
+        &ConformanceEntry::open(),
+        ready,
+        &mut session(Profile::CONFORMANCE),
+        Json::Null,
+    );
     assert_eq!(outcome, Ok(RunOutcome::Finished));
     let _ = sandbox.terminate_and_collect(worker);
     let delivered = &sandbox.backend().delivered;
@@ -704,7 +723,9 @@ fn fake_general_path_refuses_conformance() {
         row: Some(false),
         ..Fake::healthy()
     });
-    let caps = sandbox.probe_conformance().unwrap();
+    let caps = sandbox
+        .probe_conformance(&ConformanceEntry::open())
+        .unwrap();
     assert_eq!(
         sandbox
             .prepare(caps, Policy::P0, RunId::parse(RUN).unwrap())
@@ -722,7 +743,12 @@ fn fake_general_path_refuses_conformance() {
     let ready = sandbox.verify_ready(&mut worker).unwrap();
     assert_eq!(
         sandbox
-            .run_conformance(ready, &mut session(Profile::CONFORMANCE), Json::Null)
+            .run_conformance(
+                &ConformanceEntry::open(),
+                ready,
+                &mut session(Profile::CONFORMANCE),
+                Json::Null
+            )
             .unwrap_err(),
         err(ErrorCode::InvalidRequest, Stage::Ready)
     );
@@ -746,7 +772,9 @@ fn conformance_requires_only_per_run_capabilities() {
         ..Fake::healthy()
     });
     assert_eq!(
-        sandbox.probe_conformance().unwrap_err(),
+        sandbox
+            .probe_conformance(&ConformanceEntry::open())
+            .unwrap_err(),
         err(ErrorCode::MissingCapability, Stage::Probed)
     );
 }
@@ -760,7 +788,12 @@ fn fake_failed_image_lock_refuses_both_policies_at_probe() {
     });
     let missing = err(ErrorCode::MissingCapability, Stage::Probed);
     assert_eq!(sandbox.probe(Policy::P0.required()).unwrap_err(), missing);
-    assert_eq!(sandbox.probe_conformance().unwrap_err(), missing);
+    assert_eq!(
+        sandbox
+            .probe_conformance(&ConformanceEntry::open())
+            .unwrap_err(),
+        missing
+    );
     assert_eq!(sandbox.backend().spawned, 0);
     assert_eq!(
         codemode_sandbox::admit(true, &per_run(), None, &per_run(), false),
@@ -780,8 +813,12 @@ fn fake_launcher_exit_delay_is_reachable_only_from_its_conformance_fixture() {
     let worker = sandbox.spawn(prepared).unwrap();
     let _ = sandbox.terminate_and_collect(worker);
     for fixture in codemode_protocol::NATIVE_FIXTURES {
-        let caps = sandbox.probe_conformance().unwrap();
-        let prepared = sandbox.prepare_conformance(caps, fixture, run()).unwrap();
+        let caps = sandbox
+            .probe_conformance(&ConformanceEntry::open())
+            .unwrap();
+        let prepared = sandbox
+            .prepare_conformance(&ConformanceEntry::open(), caps, fixture, run())
+            .unwrap();
         let worker = sandbox.spawn(prepared).unwrap();
         let _ = sandbox.terminate_and_collect(worker);
     }
@@ -792,4 +829,77 @@ fn fake_launcher_exit_delay_is_reachable_only_from_its_conformance_fixture() {
         let expected = (*fixture == "child-deny-launcher-exit").then_some(Duration::from_secs(1));
         assert_eq!(*delay, expected, "{fixture}");
     }
+}
+
+const RUN2: &str = "fedcba9876543210fedcba9876543210";
+
+/// plan §2-17: P0 동시 Worker 한도는 Sandbox당 1이다. 첫 실행이 살아 있는 동안 두 번째 실행은 backend를
+/// 건드리기 전, payload 전에 ResourceLimitExceeded(Prepared)로 거부되고 첫 실행은 영향받지 않는다.
+#[test]
+fn fake_second_run_while_active_is_refused_at_prepare_and_first_is_unaffected() {
+    let mut sandbox = Sandbox::new(Fake::healthy());
+    let caps = sandbox.probe(Policy::P0.required()).unwrap();
+    let first = sandbox
+        .prepare(caps, Policy::P0, RunId::parse(RUN).unwrap())
+        .unwrap();
+    let mut worker = sandbox.spawn(first).unwrap();
+    assert_eq!(Policy::P0.max_workers(), 1);
+
+    let caps = sandbox.probe(Policy::P0.required()).unwrap();
+    let refused = sandbox
+        .prepare(caps, Policy::P0, RunId::parse(RUN2).unwrap())
+        .unwrap_err();
+    assert_eq!(
+        refused,
+        err(ErrorCode::ResourceLimitExceeded, Stage::Prepared)
+    );
+    // 거부된 실행은 정책 적용·생성·전달 어디에도 닿지 않았다.
+    let b = sandbox.backend();
+    assert_eq!((b.prepares, b.spawned, b.delivered.len()), (1, 1, 0));
+
+    // 첫 실행은 그대로 끝까지 간다.
+    let ready = sandbox.verify_ready(&mut worker).unwrap();
+    let outcome = sandbox.run(ready, &mut session(Profile::M0), fixture());
+    assert_eq!(outcome, Ok(RunOutcome::Finished));
+    assert_eq!(
+        sandbox.terminate_and_collect(worker).cleanup,
+        Cleanup::Verified
+    );
+    let b = sandbox.backend();
+    assert_eq!((b.spawned, b.terminated, b.delivered.len()), (1, 1, 1));
+
+    // 회수된 뒤에는 새 실행이 허용된다.
+    let caps = sandbox.probe(Policy::P0.required()).unwrap();
+    let next = sandbox
+        .prepare(caps, Policy::P0, RunId::parse(RUN2).unwrap())
+        .unwrap();
+    let worker = sandbox.spawn(next).unwrap();
+    let _ = sandbox.terminate_and_collect(worker);
+}
+
+/// 두 실행을 모두 준비한 경우에도 두 번째 spawn은 Worker를 만들기 전에 거부된다(Bootstrapping).
+#[test]
+fn fake_second_spawn_while_active_is_refused_before_worker_creation() {
+    let mut sandbox = Sandbox::new(Fake::healthy());
+    let mut prepare = |run: &str| {
+        let caps = sandbox.probe(Policy::P0.required()).unwrap();
+        sandbox
+            .prepare(caps, Policy::P0, RunId::parse(run).unwrap())
+            .unwrap()
+    };
+    let (a, b) = (prepare(RUN), prepare(RUN2));
+    let mut worker = sandbox.spawn(a).unwrap();
+    assert_eq!(
+        sandbox.spawn(b).unwrap_err(),
+        err(ErrorCode::ResourceLimitExceeded, Stage::Bootstrapping)
+    );
+    assert_eq!(sandbox.backend().spawned, 1);
+    let ready = sandbox.verify_ready(&mut worker).unwrap();
+    let outcome = sandbox.run(ready, &mut session(Profile::M0), fixture());
+    assert_eq!(outcome, Ok(RunOutcome::Finished));
+    assert_eq!(
+        sandbox.terminate_and_collect(worker).cleanup,
+        Cleanup::Verified
+    );
+    assert_eq!(sandbox.backend().delivered.len(), 1);
 }

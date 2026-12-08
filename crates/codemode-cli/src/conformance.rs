@@ -22,7 +22,7 @@ use codemode_sandbox::windows::{
     APP_WRITABLE_DIRS, IpcCanary, SubtreeScan, WindowsBackend, WindowsWorker, available_commit,
     create_app_writable_dir, new_run_id, repo_root, restrict_app_writable_dir, subtree_dacl_scan,
 };
-use codemode_sandbox::{IsolatedWorker, RunOutcome, Sandbox, SandboxError};
+use codemode_sandbox::{ConformanceEntry, IsolatedWorker, RunOutcome, Sandbox, SandboxError};
 
 use crate::doctor::{obj, probe_json, text};
 
@@ -146,9 +146,11 @@ pub fn run(case: &str, manifest: &str) -> ExitCode {
             return emit(report(case, covers, "blocked", rest), 3);
         }
     }
+    // 시험 정책 진입 자격은 이 진입점이 하나만 열어 아래 실행에 넘긴다.
+    let entry = ConformanceEntry::open();
     let mut sandbox = Sandbox::new(WindowsBackend::conformance());
     // 디렉터리·receiver·프로세스를 만들기 전에 시험 정책 probe 판정으로 거부한다.
-    if let Err(e) = sandbox.probe_conformance() {
+    if let Err(e) = sandbox.probe_conformance(&entry) {
         let refused = obj(vec![
             ("code", text(e.code.as_str())),
             ("stage", text(e.stage.as_str())),
@@ -164,7 +166,7 @@ pub fn run(case: &str, manifest: &str) -> ExitCode {
     let runs: Vec<Json> = case
         .fixtures
         .iter()
-        .map(|(fixture, _)| run_fixture(&mut sandbox, fixture))
+        .map(|(fixture, _)| run_fixture(&entry, &mut sandbox, fixture))
         .collect();
     let verdict = worse(
         verdict(case, &runs),
@@ -591,14 +593,18 @@ fn refuse(session: &mut HostSession, e: SandboxError) {
 }
 
 /// 새 Worker 하나에서 fixture 하나를 한 번 돌린다. 생성한 Worker는 결과와 무관하게 회수한다.
-fn run_fixture(sandbox: &mut Sandbox<WindowsBackend>, fixture: &str) -> Json {
+fn run_fixture(
+    entry: &ConformanceEntry,
+    sandbox: &mut Sandbox<WindowsBackend>,
+    fixture: &str,
+) -> Json {
     let Ok(run_id) = new_run_id() else {
         return blocked(fixture, "system RNG unavailable");
     };
     let mut session = HostSession::new(run_id.clone(), Profile::CONFORMANCE);
     let prepared = sandbox
-        .probe_conformance()
-        .and_then(|caps| sandbox.prepare_conformance(caps, fixture, run_id.clone()));
+        .probe_conformance(entry)
+        .and_then(|caps| sandbox.prepare_conformance(entry, caps, fixture, run_id.clone()));
     let prepared = match prepared {
         Ok(prepared) => prepared,
         Err(e) => {
@@ -619,7 +625,7 @@ fn run_fixture(sandbox: &mut Sandbox<WindowsBackend>, fixture: &str) -> Json {
         }
     };
     let input = setup.input(worker.process().launcher_handles());
-    exchange(sandbox, &mut worker, &mut session, input);
+    exchange(entry, sandbox, &mut worker, &mut session, input);
     let jobs = worker.process().job_metrics();
     let worker_exit = worker.process().worker_exit();
     let exited_first = worker.process().launcher_exited_first();
@@ -656,6 +662,7 @@ fn run_fixture(sandbox: &mut Sandbox<WindowsBackend>, fixture: &str) -> Json {
 
 /// Hello 수신 → Host 관측 Ready → Start 하나 → 종료 메시지 하나.
 fn exchange(
+    entry: &ConformanceEntry,
     sandbox: &mut Sandbox<WindowsBackend>,
     worker: &mut IsolatedWorker<WindowsWorker>,
     session: &mut HostSession,
@@ -679,7 +686,7 @@ fn exchange(
         Err(e) => return refuse(session, e),
     };
     ready.process().stage("ready");
-    match sandbox.run_conformance(ready, session, input) {
+    match sandbox.run_conformance(entry, ready, session, input) {
         Ok(RunOutcome::Finished) => {
             receive(&mut reader, session, Stage::Running);
         }

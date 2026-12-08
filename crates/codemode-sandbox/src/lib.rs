@@ -8,8 +8,8 @@ pub mod windows;
 
 pub use policy::{Arch, Capability, Deadlines, HostInfo, Policy, WindowsRelease, admit, credited};
 pub use supervisor::{
-    Backend, Capabilities, CleanupReport, Fault, IsolatedWorker, Observation, PreparedSandbox,
-    ReadyWorker, Reap, RunOutcome, Sandbox,
+    Backend, Capabilities, CleanupReport, ConformanceEntry, Fault, IsolatedWorker, Observation,
+    PreparedSandbox, ReadyWorker, Reap, RunOutcome, Sandbox,
 };
 
 use codemode_protocol::{ErrorCode, Stage};

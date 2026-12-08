@@ -131,8 +131,24 @@ pub struct CleanupReport {
     pub violation: bool,
 }
 
+/// [D-4] 시험 정책 진입 자격. 시험 정책의 probe·prepare·run은 이 값을 요구한다. 필드가 비공개라 리터럴로 만들 수
+/// 없고, `open`은 CLI `conformance` 진입점만 부른다(workspace §2: 공개 run_code·Gateway 경로에 두지 않는다).
+/// shortcut: 같은 crate 밖의 호출을 컴파일러가 막지는 못한다. Gateway 같은 후속 의존자가 생기면 의존 검사(C-06류)와
+/// 리뷰로 `open` 호출처를 conformance 진입점 하나로 유지하고, 필요하면 cargo feature로 옮긴다.
+#[derive(Debug)]
+pub struct ConformanceEntry(());
+
+impl ConformanceEntry {
+    pub fn open() -> Self {
+        Self(())
+    }
+}
+
 pub struct Sandbox<B> {
     backend: B,
+    /// spawn 성공 뒤 terminate_and_collect 전까지 살아 있는 Worker 수. Policy::max_workers 이상이면 새 실행을
+    /// 거부한다(ipc-protocol §3 동시 Worker 한도). 회수하지 않고 버린 Worker는 계속 센다(fail-closed).
+    active: u32,
 }
 
 fn error(code: ErrorCode, stage: Stage) -> SandboxError {
@@ -148,7 +164,7 @@ fn fault(fault: Fault, stage: Stage) -> SandboxError {
 
 impl<B: Backend> Sandbox<B> {
     pub fn new(backend: B) -> Self {
-        Self { backend }
+        Self { backend, active: 0 }
     }
 
     pub fn backend(&self) -> &B {
@@ -162,7 +178,10 @@ impl<B: Backend> Sandbox<B> {
     }
 
     /// [D-4] 시험 정책 probe. CLI `conformance` 명령만 부른다. 행을 요구하지 않고 실행별 관측 기능만 확인한다. 결과로는 P0를 준비할 수 없다.
-    pub fn probe_conformance(&mut self) -> Result<Capabilities, SandboxError> {
+    pub fn probe_conformance(
+        &mut self,
+        _entry: &ConformanceEntry,
+    ) -> Result<Capabilities, SandboxError> {
         self.probe_with(&crate::policy::PER_RUN, false)
     }
 
@@ -202,6 +221,7 @@ impl<B: Backend> Sandbox<B> {
     /// 이 준비물로 만든 Worker는 run_conformance로 그 fixture만 실행할 수 있다.
     pub fn prepare_conformance(
         &mut self,
+        _entry: &ConformanceEntry,
         capabilities: Capabilities,
         fixture: &str,
         run_id: RunId,
@@ -218,6 +238,8 @@ impl<B: Backend> Sandbox<B> {
         policy: Policy,
         run_id: RunId,
     ) -> Result<PreparedSandbox, SandboxError> {
+        // 동시 Worker 한도는 정책·backend를 건드리기 전에 본다.
+        self.admit_worker(&policy, Stage::Prepared)?;
         if policy
             .required()
             .iter()
@@ -240,6 +262,8 @@ impl<B: Backend> Sandbox<B> {
         &mut self,
         prepared: PreparedSandbox,
     ) -> Result<IsolatedWorker<B::Process>, SandboxError> {
+        // 둘 이상 준비한 경우에도 살아 있는 Worker가 한도면 Worker를 만들기 전에 거부한다.
+        self.admit_worker(&prepared.policy, Stage::Bootstrapping)?;
         if self.prepare_expired(prepared.validated_at, prepared.policy) {
             return Err(error(
                 ErrorCode::ResourceLimitExceeded,
@@ -250,6 +274,7 @@ impl<B: Backend> Sandbox<B> {
             .backend
             .spawn_fixed_worker(&prepared.policy, &prepared.run_id)
             .map_err(|f| fault(f, Stage::Bootstrapping))?;
+        self.active += 1;
         Ok(IsolatedWorker {
             process,
             policy: prepared.policy,
@@ -257,6 +282,13 @@ impl<B: Backend> Sandbox<B> {
             run_id: prepared.run_id,
             used: false,
         })
+    }
+
+    fn admit_worker(&self, policy: &Policy, stage: Stage) -> Result<(), SandboxError> {
+        if self.active >= policy.max_workers() {
+            return Err(error(ErrorCode::ResourceLimitExceeded, stage));
+        }
+        Ok(())
     }
 
     fn prepare_expired(&mut self, validated_at: Duration, policy: Policy) -> bool {
@@ -322,6 +354,7 @@ impl<B: Backend> Sandbox<B> {
     /// fixture를 실을 수 없다. 세션은 Profile::CONFORMANCE여야 한다.
     pub fn run_conformance(
         &mut self,
+        _entry: &ConformanceEntry,
         ready: ReadyWorker<'_, B::Process>,
         session: &mut HostSession,
         input: Json,
@@ -374,6 +407,7 @@ impl<B: Backend> Sandbox<B> {
         let deadline = worker.policy.deadlines().reap;
         let started = self.backend.now();
         let reap = self.backend.terminate(worker.process);
+        self.active = self.active.saturating_sub(1);
         let late = self.backend.now().saturating_sub(started) > deadline;
         let cleanup = match (reap.process_gone, reap.resources_released) {
             _ if late => Cleanup::Failed,
