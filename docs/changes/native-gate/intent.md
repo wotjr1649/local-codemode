@@ -1,6 +1,6 @@
 # native-gate 요구사항과 범위
 
-승인됨(build 단계): 감사 16 승인 `2e40391`(§2-22까지). 2026-12-09 B-04 관측 뒤 소유자 결정(intent §5)을 반영한 plan §2-23·§2-24 개정은 독립 감사와 재승인 전이며, 그 전에는 §2-23·§2-24를 구현하지 않는다.
+승인됨(build 단계): 감사 16 승인 `2e40391`(§2-22까지), §2-23·§2-24 승인(change.json). 2026-12-09 소유자 결정(intent §5)을 반영한 plan §2-25 개정은 독립 감사와 재승인 전이며, 그 전에는 §2-25를 구현하지 않는다.
 
 - 기준일 2026-12-08. 상세 계약은 [spec](spec.md), 파일·명령·순서는 [plan](plan.md), 진행 상태는 git 제외 `.work/devflow/native-gate.md`, 검토된 가린 검증 요약은 git 제외 증거 기록 `artifacts/native-gate/verification.md`이 소유한다.
 - 선행 ID [local-codemode-foundation](../local-codemode-foundation/intent.md)은 B-03b까지로 닫는다. 그 요구 R-01–R-16과 이후 단계 M1–M5는 그 문서에 남고, 이 ID는 Native 관문 부분만 넘겨받는다. 결정 요약은 [decisions](../../specs/decisions.md), IPC 계약은 [ipc-protocol](../../specs/ipc-protocol.md), Rust 규칙은 [workspace](../../specs/workspace.md)다.
@@ -76,7 +76,9 @@ B-04 전 조건은 사용자 조작이다: 하한 이상 Windows Update와 관�
 - 2026-12-09 소유자 결정(B-04 실행 안전): Verified가 아닌 회수는 소유자만 지우는 지속 잠금을 남기고 고아 자원은 보고만 한다. controller 사전 검사, `capability-grants` 루트별 예산·보고 가림, 일반 생성 프로세스의 Job 배정, `stop()` 기준 회수 deadline을 더한다. B-04 case는 정한 순서로 하나씩 하고 첫 잔존·비Verified 회수에서 멈추며, 공개 MXC 이슈의 예상 한계를 기록한다(plan §2-22, §4, §5).
 - 2026-12-09 소유자 결정(B-04 관측 뒤): 이 빌드의 PSEC 격리는 DACL 기반이라 readonly 재개방이 앱 패키지 그룹·ALL RESTRICTED·capability SID에 이미 준 쓰기를 없애지 않고, 그 SID에 권한을 준 파일·named pipe에 Worker가 닿는다. N-02 `ro` 쓰기 차단 세부와 N-03/N-05 named pipe 세부는 어떤 시험도 약하게 하지 않고 FAIL 후보로 기록한다. 대응 개정(plan §2-23)을 둔다: 다시 연 경로 아래 쓰기 가능 항목은 모두 `deniedPaths`로 막고 못 막으면 거부한다(2026-12-08 결정의 "`ro` 확인 PASS 전제"를 대체), 제품 객체는 그 SID에 권한을 주지 않는다. `capability-grants` 루트별 키 상한은 200만 개로 올린다(시간 상한 불변).
 - 2026-12-09 소유자 결정(Host 사망 잔존 정리): 첫 Host 사망 관측(`lifecycle-fault` 자식 Host 8개 kill)에서 AppContainer 프로필·ACE·NamedObjects 잔존은 없었고 실행 디렉터리마다 소유자 전용 `deny-list.txt`만 남았다. Host 시작 때 사용 중이 아니고 그 파일만 담으며 AppContainer·capability ACE와 reparse가 없는 실행 디렉터리만 지우고 보고하며, 그 밖의 것은 남겨 blocked로 보고한다(plan §2-24). 이 결정은 열린 결정 "Host 사망 잔존 정리"를 이 관측 잔존에 한해 닫는다. AppContainer 잔존이 나오면 그 정리는 여전히 소유자 결정이다.
-- 열린 소유자 결정(생기면 UI 선택으로 묻는다): B-06에서 N-02 `ro` 쓰기 차단 FAIL을 deny 보완과 함께 받아들일지, N-03 named pipe FAIL과 OS·타사 pipe 남은 위험을 명시 문서화로 받아들일지 아니면 Native P0를 두지 않을지(결정 전까지 P0 거부; FAIL 세부를 받아들이려면 spec §4 "FAIL 세부가 있으면 행 없음"을 바꾸는 별도 개정과 새 감사가 필요하며 ledger에는 FAIL이 남는다), 상승 토큰에서 고권한 그룹이 활성일 때 launcher 토큰 축소 여부, 회수가 항상 미확인인 `child-deny-launcher-exit`를 N-04 필수 세부로 둘지, Host 사망 뒤 AppContainer 잔존이 확인되면 정리·설계 방법(실행 디렉터리의 `deny-list.txt` 잔존은 위 2026-12-09 결정으로 닫힘; 잔존 관측 뒤 정하며, 정해지기 전에는 lifecycle-fault FAIL이 N-05/N-07과 관문 행을 막는다), 공유 거부 잠금 이미지로 생성이 안 될 때의 잠금 방식, 외부 Job 구조가 실패할 때의 SDK 수정·대체 구조, 이 ID의 브랜치와 BASE.
+- 2026-12-09 소유자 결정(B-06 판정): N-02 `ro` FAIL 세부는 같은 키의 deny 보완 하위 항목 PASS와 P0의 고정 재개방 집합 밖 `readonlyPaths` 미사용을 조건으로 행과 공존하고, N-03/N-05 OS·타사 named pipe FAIL 세부는 명시 문서화한 남은 위험으로 받아들이되 제품 객체 세부는 필수로 남는다. 두 세부 모두 ledger에는 FAIL이 남는다(spec §4 좁은 예외). `child-deny-launcher-exit`는 보조 증거이고 N-04는 `child-deny`로 판정하며 늘 blocked인 회수 하위 항목만 N-04와 행을 막지 않는다(그 밖의 mismatched·blocked는 막는다). 이 결정으로 열린 결정의 N-02/N-03 수용과 `child-deny-launcher-exit` 필수 여부를 닫는다(plan §2-25 a).
+- 2026-12-09 소유자 결정(상승 Host, 반드시 해결): `codemode.exe`는 진입 때 상승·고권한 토큰이면 자기 토큰의 제한 토큰(고권한 그룹 deny-only, 권한은 UAC 필터 토큰과 같은 다섯만, 무결성 Medium)으로 자신을 다시 띄우고, 강등이 안 되면 payload 전 거부한다. 근거는 MXC SDK가 launcher 토큰을 그대로 Worker 기반 토큰으로 쓰는 것이며, 셸·linked token 방식은 explorer 의존·UAC 꺼짐·Administrator Protection 때문에 버린다. 상승 세션 검증은 소유자 실행 case `elevated-host`다. 이 결정으로 열린 결정 "launcher 토큰 축소 여부"를 닫는다(spec §3, plan §2-25 b).
+- 열린 소유자 결정(생기면 UI 선택으로 묻는다): Host 사망 뒤 AppContainer 잔존이 확인되면 정리·설계 방법(실행 디렉터리의 `deny-list.txt` 잔존은 위 2026-12-09 결정으로 닫힘; 잔존 관측 뒤 정하며, 정해지기 전에는 lifecycle-fault FAIL이 N-05/N-07과 관문 행을 막는다), 공유 거부 잠금 이미지로 생성이 안 될 때의 잠금 방식, 외부 Job 구조가 실패할 때의 SDK 수정·대체 구조, 이 ID의 브랜치와 BASE.
 
 ## 6. 수용 기준
 
