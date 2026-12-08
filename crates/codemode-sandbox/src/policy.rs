@@ -80,6 +80,7 @@ static REQUIRED: [Capability; 9] = [
 pub enum WindowsRelease {
     H24H2,
     H25H2,
+    H26H2,
     Other,
 }
 
@@ -89,6 +90,7 @@ impl WindowsRelease {
         match (build, display_version) {
             (26100, "24H2") => Self::H24H2,
             (26200, "25H2") => Self::H25H2,
+            (26300, "26H2") => Self::H26H2,
             _ => Self::Other,
         }
     }
@@ -110,16 +112,17 @@ pub struct HostInfo {
 }
 
 impl HostInfo {
-    /// spec §3 하한(24H2 26100.9278, 25H2 26200.9278, x64). 릴리스와 빌드 계열이 일치해야 하며
-    /// 숫자 대소만으로 다른 릴리스를 허용하지 않는다.
-    /// shortcut: 에디션·보안 지원 수명주기·Host 버전 확인은 B-03 doctor에서 추가한다.
+    /// native-gate spec §2 하한(24H2 26100.9278, 25H2 26200.9278, 26H2 26300.9550, x64). 릴리스와 빌드 계열이
+    /// 일치해야 하며 숫자 대소만으로 다른 릴리스를 허용하지 않는다. 에디션은 판정 입력이 아니다(실측 속성).
+    /// 보안 업데이트 상태는 실행 시 검사가 아니라 지원표 행의 속성이다.
     pub fn is_supported(&self) -> bool {
-        let build = match self.release {
-            WindowsRelease::H24H2 => 26100,
-            WindowsRelease::H25H2 => 26200,
+        let (build, floor) = match self.release {
+            WindowsRelease::H24H2 => (26100, 9278),
+            WindowsRelease::H25H2 => (26200, 9278),
+            WindowsRelease::H26H2 => (26300, 9550),
             WindowsRelease::Other => return false,
         };
-        self.arch == Arch::X64 && self.build == build && self.revision >= 9278
+        self.arch == Arch::X64 && self.build == build && self.revision >= floor
     }
 }
 

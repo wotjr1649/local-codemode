@@ -32,6 +32,53 @@ fn release_needs_both_build_family_and_display_version() {
     );
 }
 
+/// plan §2-12: 릴리스·빌드 계열·x64와 릴리스별 하한(24H2·25H2 9278, 26H2 9550)으로만 판정한다.
+/// 에디션은 HostInfo 입력이 아니므로 어떤 에디션이든 같은 판정이다(intent §5 결정).
+#[test]
+fn release_rule_covers_26h2_and_per_release_floors() {
+    assert_eq!(
+        WindowsRelease::classify(26300, "26H2"),
+        WindowsRelease::H26H2
+    );
+    for (build, display) in [
+        (26100, "26H2"),
+        (26200, "26H2"),
+        (26300, "24H2"),
+        (26300, "25H2"),
+        (26300, "26H1"),
+        (26100, "25H2"),
+        (26200, "24H2"),
+    ] {
+        assert_eq!(
+            WindowsRelease::classify(build, display),
+            WindowsRelease::Other,
+            "{build} {display}"
+        );
+    }
+    let host = |release, build, revision, arch| HostInfo {
+        release,
+        build,
+        revision,
+        arch,
+    };
+    let cases = [
+        (host(WindowsRelease::H26H2, 26300, 9457, Arch::X64), false),
+        (host(WindowsRelease::H26H2, 26300, 9549, Arch::X64), false),
+        (host(WindowsRelease::H26H2, 26300, 9550, Arch::X64), true),
+        (host(WindowsRelease::H26H2, 26300, 9974, Arch::X64), true),
+        (host(WindowsRelease::H26H2, 26300, 9550, Arch::Arm64), false),
+        (host(WindowsRelease::H26H2, 26200, 9999, Arch::X64), false),
+        (host(WindowsRelease::H24H2, 26100, 9277, Arch::X64), false),
+        (host(WindowsRelease::H24H2, 26100, 9278, Arch::X64), true),
+        (host(WindowsRelease::H25H2, 26200, 9277, Arch::X64), false),
+        (host(WindowsRelease::H25H2, 26200, 9278, Arch::X64), true),
+        (host(WindowsRelease::H25H2, 26300, 9999, Arch::X64), false),
+    ];
+    for (h, supported) in cases {
+        assert_eq!(h.is_supported(), supported, "{h:?}");
+    }
+}
+
 struct Fake {
     host: HostInfo,
     caps: Vec<Capability>,
