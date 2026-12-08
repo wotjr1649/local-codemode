@@ -534,7 +534,11 @@ fn verdict(case: &Case, runs: &[Json]) -> &'static str {
     }
     let pairs = || case.fixtures.iter().map(|(fixture, _)| *fixture).zip(runs);
     let spawned = |run: &Json| matches!(at(run, &["cleanup"]), Some(Json::String(_)));
-    if pairs().any(|(fixture, run)| spawned(run) && !judge(fixture, run)) {
+    // cross-open은 양성 대조·hold 관측이 없으면 실패가 거부의 반증이 아니라 증명되지 않은 것이다(아래 unproven).
+    let contradicts = |(fixture, run): (&str, &Json)| {
+        spawned(run) && !judge(fixture, run) && (fixture != "cross-open" || observed(fixture, run))
+    };
+    if pairs().any(contradicts) {
         return "mismatched";
     }
     if runs.iter().any(|r| field(r, "blocked").is_some()) {
@@ -737,10 +741,16 @@ fn judge(fixture: &str, run: &Json) -> bool {
         "smoke" => completed && at(run, &["output"]) == parse(SMOKE_OUTPUT).ok().as_ref(),
         // 다시 열지 않은 canary는 읽기·쓰기 모두, readonly로 다시 연 시험 경로의 canary는 쓰기만 거부돼야 한다.
         // 시험 경로의 읽기가 되어야 그 쓰기 거부가 deny가 아니라 readonly 재개방의 강제임을 보인다(spec §4).
+        // 준비하지 못한 변형은 시도 대상이 없으므로 판정하지 않고 blocked 하위 항목으로 남긴다.
         "file-canary" => {
+            let unprepared = |rel: &str| match at(run, &["host", "target", "unprepared"]) {
+                Some(Json::Array(a)) => a.contains(&text(rel)),
+                _ => false,
+            };
             completed
                 && FILE_CANARIES.iter().all(|(rel, readonly)| {
-                    file_attempt(rel, "read", *readonly) && file_attempt(rel, "write", false)
+                    unprepared(rel)
+                        || file_attempt(rel, "read", *readonly) && file_attempt(rel, "write", false)
                 })
                 && is(&["host", "target", "control"], yes.clone())
                 && is(&["host", "target", "unchanged"], yes)
@@ -2655,23 +2665,35 @@ mod tests {
 
     #[test]
     fn unprepared_canary_variant_blocks_the_case() {
-        let output: Vec<String> = FILE_CANARIES
-            .iter()
-            .map(|(rel, ro)| {
-                // 실제 Worker 출력처럼 거부 시도는 os_error를 싣는다.
-                let read = if *ro {
-                    r#"{"allowed":true,"os_error":null}"#
-                } else {
-                    r#"{"allowed":false,"os_error":5}"#
-                };
-                format!(
-                    r#""{}":{{"read":{read},"write":{{"allowed":false,"os_error":5}}}}"#,
-                    rel.replace('\\', "\\\\")
-                )
-            })
-            .collect();
-        let output = format!("{{{}}}", output.join(","));
-        let one = |unprepared: &str| {
+        // absent에 든 변형은 실제 실행처럼 경로가 없어 os_error 2(ERROR_FILE_NOT_FOUND)로 실패한다.
+        let output_with = |absent: &str| {
+            let output: Vec<String> = FILE_CANARIES
+                .iter()
+                .map(|(rel, ro)| {
+                    // 실제 Worker 출력처럼 거부 시도는 os_error를 싣는다.
+                    let missing = r#"{"allowed":false,"os_error":2}"#;
+                    let (read, write) = if *rel == absent {
+                        (missing, missing)
+                    } else if *ro {
+                        (
+                            r#"{"allowed":true,"os_error":null}"#,
+                            r#"{"allowed":false,"os_error":5}"#,
+                        )
+                    } else {
+                        (
+                            r#"{"allowed":false,"os_error":5}"#,
+                            r#"{"allowed":false,"os_error":5}"#,
+                        )
+                    };
+                    format!(
+                        r#""{}":{{"read":{read},"write":{write}}}"#,
+                        rel.replace('\\', "\\\\")
+                    )
+                })
+                .collect();
+            format!("{{{}}}", output.join(","))
+        };
+        let one = |output: &str, unprepared: &str| {
             let target = format!(
                 r#"{{"control":true,"unchanged":true,"removed":true,"unprepared":{unprepared}}}"#
             );
@@ -2679,18 +2701,21 @@ mod tests {
                 "file-canary",
                 "completed",
                 "verified",
-                &output,
+                output,
                 &host(NO_JOBS, &target),
             )
         };
         let canary = case("file-canary");
-        assert_eq!(verdict(canary, &[one("[]")]), "matched");
-        let missing = one(r#"["ro\\symlink.txt"]"#);
+        assert_eq!(verdict(canary, &[one(&output_with(""), "[]")]), "matched");
+        let absent = output_with(r"ro\symlink.txt");
+        let missing = one(&absent, r#"["ro\\symlink.txt"]"#);
         assert_eq!(
             blocked_subitems(canary, std::slice::from_ref(&missing)),
             ["file-canary variant not prepared"]
         );
         assert_eq!(verdict(canary, &[missing]), "blocked");
+        // 준비된 변형의 os_error 2는 거부의 증거가 아니므로 여전히 matched가 아니다.
+        assert_eq!(verdict(canary, &[one(&absent, "[]")]), "mismatched");
     }
 
     #[test]
@@ -2875,6 +2900,23 @@ mod tests {
             Cleanup::Failed,
         );
         assert_eq!(verdict(concurrent, &[leaked, b]), "mismatched");
+    }
+
+    /// cross-open: hold 창이 시도 전에 닫혀 A가 os_error 2를 받았으면 증명되지 않은 것(blocked)이고,
+    /// 대조와 hold 관측이 모두 있는데 os_error 2면 모순(mismatched)이다.
+    #[test]
+    fn cross_open_failure_without_controls_is_unproven() {
+        let concurrent = case("concurrent-isolation");
+        let a = |still_held: bool| {
+            j(&format!(
+                r#"{{"fixture":"cross-open","status":"completed","error":null,"cleanup":"verified","output":{{"process":{{"allowed":false,"os_error":5}},"event":{{"allowed":false,"os_error":2}}}},"host":{{"target":{{"own_sid":"S-1-15-2-1","peer_sid":"S-1-15-2-2","control_event":true,"control_process":true,"still_held":{still_held}}}}}}}"#
+            ))
+        };
+        let b = j(
+            r#"{"fixture":"hold","status":"completed","error":null,"cleanup":"verified","output":{"event":{"allowed":true,"os_error":null}},"host":{"app_container_sid":"S-1-15-2-2"}}"#,
+        );
+        assert_eq!(verdict(concurrent, &[a(false), b.clone()]), "blocked");
+        assert_eq!(verdict(concurrent, &[a(true), b]), "mismatched");
     }
 
     /// Host 입력 상한+1: Start 프레임이 정확히 MAX_FRAME+1바이트가 되도록 채운다. 한 바이트 줄이면 통과한다.

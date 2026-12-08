@@ -223,6 +223,10 @@ impl<B: Backend> Sandbox<B> {
         required: &[Capability],
         needs_row: bool,
     ) -> Result<Capabilities, SandboxError> {
+        // 회수가 불확실하면 이후 probe 거부가 case를 refused로 바꾸지 못하게 기능 확인보다 먼저 거부한다.
+        if self.cleanup_uncertain {
+            return Err(error(ErrorCode::CleanupFailed, Stage::Probed));
+        }
         let validated_at = self.backend.now();
         if !self.backend.host_info().is_supported() {
             return Err(error(ErrorCode::UnsupportedHost, Stage::Probed));
@@ -306,7 +310,11 @@ impl<B: Backend> Sandbox<B> {
         let process = self
             .backend
             .spawn_fixed_worker(&prepared.policy, &prepared.run_id)
-            .map_err(|f| fault(f, Stage::Bootstrapping))?;
+            .map_err(|f| {
+                // 실패한 생성의 부분 회수 결과는 보이지 않으므로 회수를 불확실로 본다(fail-closed).
+                self.cleanup_uncertain = true;
+                fault(f, Stage::Bootstrapping)
+            })?;
         self.cap = match self.active {
             0 => prepared.policy.max_workers(),
             _ => self.cap.min(prepared.policy.max_workers()),

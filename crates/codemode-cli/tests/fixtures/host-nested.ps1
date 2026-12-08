@@ -5,14 +5,22 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $Root = (Resolve-Path (Join-Path $PSScriptRoot '..\..\..\..')).Path
 Set-Location $Root
-Add-Type -Namespace HostNested -Name Native -MemberDefinition '[System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError=true)] public static extern bool IsProcessInJob(System.IntPtr process, System.IntPtr job, out bool result);'
+Add-Type -Namespace HostNested -Name Native -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError=true)] public static extern System.IntPtr OpenProcess(uint access, bool inherit, uint pid);
+[System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError=true)] public static extern bool IsProcessInJob(System.IntPtr process, System.IntPtr job, out bool result);
+[System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError=true)] public static extern bool CloseHandle(System.IntPtr handle);
+'@
+# 상위 Host 프로세스는 PROCESS_QUERY_LIMITED_INFORMATION(0x1000)으로만 연다.
 function InJob($id) {
+    $handle = [HostNested.Native]::OpenProcess(0x1000, $false, [uint32]$id)
+    if ($handle -eq [IntPtr]::Zero) { return $null }
     try {
-        $handle = (Get-Process -Id $id -ErrorAction Stop).Handle
         $r = $false
         if ([HostNested.Native]::IsProcessInJob($handle, [IntPtr]::Zero, [ref]$r)) { return $r }
-    } catch { }
-    return $null
+        return $null
+    } finally {
+        [void][HostNested.Native]::CloseHandle($handle)
+    }
 }
 $chain = @()
 $id = $PID

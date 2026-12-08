@@ -615,18 +615,47 @@ fn fake_uncertain_cleanup_refuses_new_runs() {
             .unwrap();
         let worker = sandbox.spawn(prepared).unwrap();
         let _ = sandbox.terminate_and_collect(worker);
-        let caps = sandbox.probe(Policy::P0.required()).unwrap();
-        let next = sandbox.prepare(caps, Policy::P0, RunId::parse(RUN).unwrap());
+        // 회수가 불확실하면 기능 확인 전에 probe부터 CleanupFailed로 거부한다.
+        let probed = sandbox.probe(Policy::P0.required());
         if refused {
             assert_eq!(
-                next.unwrap_err(),
-                err(ErrorCode::CleanupFailed, Stage::Prepared),
+                probed.unwrap_err(),
+                err(ErrorCode::CleanupFailed, Stage::Probed),
                 "{process_gone:?} {resources_released:?}"
             );
         } else {
+            let next = sandbox.prepare(probed.unwrap(), Policy::P0, RunId::parse(RUN).unwrap());
             assert!(next.is_ok());
         }
     }
+}
+
+#[test]
+fn fake_spawn_fault_refuses_new_runs() {
+    let mut sandbox = Sandbox::new(Fake {
+        spawn: Err(Fault::SetupFailed),
+        ..Fake::healthy()
+    });
+    let caps = sandbox.probe(Policy::P0.required()).unwrap();
+    let later = sandbox.probe(Policy::P0.required()).unwrap();
+    let prepared = sandbox
+        .prepare(caps, Policy::P0, RunId::parse(RUN).unwrap())
+        .unwrap();
+    assert_eq!(
+        sandbox.spawn(prepared).err(),
+        Some(err(ErrorCode::IsolationSetupFailed, Stage::Bootstrapping))
+    );
+    // backend가 부분 회수 결과를 돌려주지 않으므로 이후 실행은 fail-closed로 거부한다.
+    assert_eq!(
+        sandbox.probe(Policy::P0.required()).unwrap_err(),
+        err(ErrorCode::CleanupFailed, Stage::Probed)
+    );
+    assert_eq!(
+        sandbox
+            .prepare(later, Policy::P0, RunId::parse(RUN).unwrap())
+            .unwrap_err(),
+        err(ErrorCode::CleanupFailed, Stage::Prepared)
+    );
 }
 
 #[test]
