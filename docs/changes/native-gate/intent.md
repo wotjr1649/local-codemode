@@ -13,7 +13,7 @@ foundation의 B-04·B-05·B-06, 곧 Windows MXC Native PSEC 관문을 이 ID에�
 - B-05: 같은 Release로 N-08(진단 무전송)과 N-09(Host 중첩·안전 DLL 로딩)를 시험한다.
 - B-06: N-01–N-09 결과를 정산하고, 같은 키로 모두 PASS이고 독립 검토를 마쳤을 때만 사용자 승인을 받아 관문 인정표 행을 쓴다. 남은 BLOCKED가 있으면 Native PoC 부분 결과로 멈추고 전이를 정한다.
 
-B-04 전 조건은 사용자 조작이다: 하한 이상 Windows Update와 §5 결정에 따른 표준 사용자 토큰. 작업자가 조건을 읽기 전용으로 재확인해 증거 기록에 남긴 뒤 B-04를 시작한다. foundation의 R-01·R-03·R-06·R-08–R-11·R-16은 이 ID 범위 밖이다.
+B-04 전 조건은 사용자 조작이다: 하한 이상 Windows Update와 관리자 권한 없는 비상승 세션(§5 결정). 작업자가 조건을 읽기 전용으로 재확인해 증거 기록에 남긴 뒤 B-04를 시작한다. foundation의 R-01·R-03·R-06·R-08–R-11·R-16은 이 ID 범위 밖이다.
 
 출발점은 crates/에 있는 B-03·B-03b 구현이다: probe·doctor, 외부 Job·launcher·Worker 전용 Job, Worker 이미지 로딩 완화, Worker 프로토콜 루프·fixture, conformance와 시험 정책, 관문 인정표 loader, 이미지 잠금·대조, ipc-handles·lifecycle-fault·child-deny-launcher-exit·readonly 시험 경로. 모두 컴파일과 순수 검사만 거쳤고 Native로 실행된 적이 없다.
 
@@ -28,7 +28,7 @@ B-04 전 조건은 사용자 조작이다: 하한 이상 Windows Update와 §5 �
 
 | 요구 | Native 부분(foundation 요구를 줄이지 않는다) | 관문 |
 |---|---|---|
-| R-02 | 별도 Sandbox·VM·상주 서비스·관리자 권한 없이 동작하고 기존 Host 보안 설정을 바꾸지 않음, 깨끗한 표준 사용자 환경의 동일 후보로 검증 | N-01, N-07 |
+| R-02 | 별도 Sandbox·VM·상주 서비스·관리자 권한 없이 동작하고 기존 Host 보안 설정을 바꾸지 않음, 비상승 세션의 동일 후보로 검증. 깨끗한 표준 사용자 환경 검증은 foundation R-02대로 유지하되 M5 배포 후보 검증에서 한다(§5) | N-01, N-07 |
 | R-04 | 하한 24H2 `26100.9278`, 25H2 `26200.9278`, 26H2 `26300.9550`; 릴리스·빌드 규칙으로 판정하고 에디션은 실측 속성으로 기록(현재 실측: Professional 26H2); 한 PC 성공을 다른 릴리스·빌드로 전이하지 않음 | N-01, N-09 |
 | R-05 | MXC Native PSEC 단독, 사용한 SDK와 실제 계층 확인, LPAC·AppContainer·비격리·관리자 전환 fallback 없음, 필수 기능·정책·제한을 적용·확인할 수 없으면 payload 전 거부 | N-01, N-02, N-05 |
 | R-07 | One-shot, Shell·직접·서비스 경유 자식 금지, 직접 네트워크 전면 차단, 전용 IPC만, 파일·볼륨·UNC·링크·암묵 ACL·상속 socket·외부 IPC·다른 프로세스·UI·자격 증명 차단, 이미지·OS Runtime 최소 RX만 예외, 빈 허용 목록·알려진 비밀 파일 몇 개 차단만으로 통과 불가, 강제·판정 불가면 거부 | N-02–N-07 |

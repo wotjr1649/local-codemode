@@ -11,19 +11,19 @@
 
 ## 2. 지원과 거부
 
-- MXC Native PSEC만 쓴다. 하한은 24H2 `26100.9278`, 25H2 `26200.9278`, 26H2 `26300.9550`(고정 MXC SDK v1.2.0(`d666552`) `docs/backends/process-container/os-version-support.md`(v1.1.0과 같은 표))이다. 지원 판정은 결정적이다: (릴리스 표시, 빌드 계열, x64)가 위 표의 한 행과 일치하고 revision이 그 행 하한 이상일 때만 지원이고, 그 밖(다른 릴리스·계열 불일치·ARM64·하한 미만)은 `UnsupportedHost`다. MXC는 에디션을 검사하지 않으므로 분류기도 에디션을 판정에 쓰지 않고 실측 환경 속성으로만 기록한다(현재 실측 환경: Professional 26H2). 보안 업데이트 상태는 실행 시 시계 검사가 아니라 지원표 행의 속성이다. 24H2·25H2 하한은 입장 기준일 뿐 이 PC에서 실측하지 않는다. 지원표에는 보안 업데이트 지원 에디션·릴리스·빌드·CPU·Host 버전/모드와 산출물 해시를 적으며 현재 PASS 행은 없다.
+- MXC Native PSEC만 쓴다. 하한은 24H2 `26100.9278`, 25H2 `26200.9278`, 26H2 `26300.9550`(고정 MXC SDK v1.2.0(`d666552`) `docs/backends/process-container/os-version-support.md`(v1.1.0과 같은 표))이다. 지원 판정은 결정적이다: (릴리스 표시, 빌드 계열, x64)가 위 표의 한 행과 일치하고 revision이 그 행 하한 이상일 때만 지원이고, 그 밖(다른 릴리스·계열 불일치·ARM64·하한 미만)은 `UnsupportedHost`다. MXC는 에디션을 검사하지 않으므로 분류기도 에디션을 판정에 쓰지 않고 실측 환경 속성으로만 기록한다(현재 실측 환경: Professional 26H2). 보안 업데이트 상태는 실행 시 시계 검사가 아니라 지원표 행의 속성이다. 24H2·25H2 하한은 입장 기준일 뿐 이 PC에서 실측하지 않는다. 지원표에는 실측한 릴리스·빌드·CPU·Host 버전/모드·에디션(속성)과 산출물 해시를 적으며 현재 PASS 행은 없다.
 - Host가 이미 Job/샌드박스/기업 정책 안이면 그 안에서 필수 정책·감독을 더할 수 있는지 검사하며, 상위 경계 이탈·권한 상승·관리자 권한 요구/획득·상위 Job/EDR 무력화로 성공시키지 않는다. 중첩 불가·capability 부재·계층 판정 불가·확인 실패는 payload 전 거부다. 기능 캐시는 진단용이며, 실행별 확인의 예외는 실행마다 대조한 §4 행뿐이다.
 
 ## 3. Host 토큰 ([D-1](../../specs/decisions.md#d-1))
 
-Host 관리자(상승) 토큰만으로 거부하지 않고 제품은 권한을 요구하거나 올리지 않는다. Ready는 실행마다 Worker를 관측해 확정한다: AppContainer, capability SID 0개, deny-only가 아닌 모든 그룹(비활성 포함)이 고정 허용 목록 안(Administrators·Backup Operators 같은 고권한 그룹 없음), 권한이 고정 허용 목록 안, 토큰 사용자 = Host 사용자, 무결성 Low 이하(`TokenIntegrityLevel`), 로그온 SID 허용, 이미지 = 고정 Worker 이미지. 확인 불가·불일치는 payload 전 거부다. 이 관측은 AppContainer 속성만 증명하고, PSEC 적용은 검토된 launcher 경로와 N-02/N-03으로만 뒷받침한다. Host 토큰 종류는 환경 속성으로 기록하되 종류별 지원표는 없고, 표준 사용자 clean 검증(N-01)은 유지한다. 상승 토큰에서 파생된 AppContainer 토큰의 그룹·권한은 UNKNOWN이며 고권한 그룹이 활성이면 거부한다. 그때 launcher를 Administrators deny-only·권한 제거 토큰으로 만들지는 B-04 뒤 별도로 결정한다.
+Host 관리자(상승) 토큰만으로 거부하지 않고 제품은 권한을 요구하거나 올리지 않는다. Ready는 실행마다 Worker를 관측해 확정한다: AppContainer, capability SID 0개, deny-only가 아닌 모든 그룹(비활성 포함)이 고정 허용 목록 안(Administrators·Backup Operators 같은 고권한 그룹 없음), 권한이 고정 허용 목록 안, 토큰 사용자 = Host 사용자, 무결성 Low 이하(`TokenIntegrityLevel`), 로그온 SID 허용, 이미지 = 고정 Worker 이미지. 확인 불가·불일치는 payload 전 거부다. 이 관측은 AppContainer 속성만 증명하고, PSEC 적용은 검토된 launcher 경로와 N-02/N-03으로만 뒷받침한다. Host 토큰 종류는 환경 속성으로 기록하되 종류별 지원표는 없다. N-01의 "관리자 권한 없이 동작" 검증은 현재 계정의 비상승 세션에서 하고, 별도 표준 계정 clean 검증은 M5로 옮긴다(intent §5). 상승 토큰에서 파생된 AppContainer 토큰의 그룹·권한은 UNKNOWN이며 고권한 그룹이 활성이면 거부한다. 그때 launcher를 Administrators deny-only·권한 제거 토큰으로 만들지는 B-04 뒤 별도로 결정한다.
 
 ## 4. 기능 인정 ([D-4](../../specs/decisions.md#d-4))
 
 실행마다 관측할 수 없는 성질은 같은 조합의 관문 통과 기록(관문 인정표 행)으로만 인정한다.
 
 - **분류:** 실행별 관측은 ChildProcessDeny·ProcessMemoryLimit·KillOnHostExit 중 두 Job의 구성·한도·계수 조회로 확인되는 부분과 SafeImageLoading(`GetProcessMitigationPolicy`)이다. 조합 관문은 NativePsec·FileDefaultDeny·NetworkDeny·DedicatedIpcOnly·NoHandleInheritance 전체, 서비스 경유 자식 생성(N-04), 생성 틈 회수(N-05)다. P0는 9개 기능 모두에 행을 요구한다.
-- **행:** 키는 Release CLI·Worker SHA-256과 OS 릴리스·전체 빌드(UBR 포함)·CPU 아키텍처(에디션은 키가 아닌 실측 속성, 2026-12-08 소유자 결정)(정책 값·SDK revision·텔레메트리 입력은 해시에 포함, UBR 변경 시 재관문). 키마다 하나, 같은 키로 N-01–N-09가 모두 PASS일 때만 쓰며, 세부 하나라도 BLOCKED·FAIL이면 행이 없어 P0 Ready가 불가능하다(의도한 fail-closed). 내용은 키, 관문별 ledger 항목·증거 해시(conformance 보고서가 실행 시 계산한 키·해시가 근거), 시험 때 문자 드라이브 종류 집합, Worker 토큰 그룹·권한 집합(속성 포함, 로그온 SID 제외), 하위 트리 DACL 검사 결과 해시, 사용자 승인 일시다. Host 토큰 종류·상위 Job 유무는 기록만 하고 키에 넣지 않는다. 증거 독립 검토와 사용자 UI 승인 뒤 작업자가 쓰며 제품은 행을 만들거나 고치지 않는다.
+- **행:** 키는 Release CLI·Worker SHA-256과 OS 릴리스·전체 빌드(UBR 포함)·CPU 아키텍처(에디션은 키가 아닌 실측 속성, 2026-12-08 소유자 결정)(정책 값·SDK revision·텔레메트리 입력은 해시에 포함, UBR 변경 시 재관문). 키마다 하나, 같은 키로 N-01–N-09가 모두 PASS일 때만 쓰며, 세부 하나라도 BLOCKED·FAIL이면 행이 없어(사유를 기록한 NOT_APPLICABLE은 막지 않음) P0 Ready가 불가능하다(의도한 fail-closed). 내용은 키, 관문별 ledger 항목·증거 해시(conformance 보고서가 실행 시 계산한 키·해시가 근거), 시험 때 문자 드라이브 종류 집합, Worker 토큰 그룹·권한 집합(속성 포함, 로그온 SID 제외), 하위 트리 DACL 검사 결과 해시, 사용자 승인 일시다. Host 토큰 종류·상위 Job 유무는 기록만 하고 키에 넣지 않는다. 증거 독립 검토와 사용자 UI 승인 뒤 작업자가 쓰며 제품은 행을 만들거나 고치지 않는다.
 - **위치:** git 제외 `.local/config/gate-table.json`. 루트는 실행 중인 `codemode.exe`의 canonical 경로(`<root>\target\x86_64-pc-windows-msvc\release\`, 루트에 `Cargo.toml`·`.local`)로만 정하고 cwd·환경 변수·프로젝트 내용은 쓰지 않으며 link·reparse는 거부한다. doctor가 표 SHA-256을 출력하고 증거 기록에 남긴다.
 - **실행 시 대조:** (1) probe: 키가 행과 같고 현재 드라이브 종류 집합이 행 집합 안이며, launcher 생성 전 CLI·Worker 이미지를 `FILE_SHARE_WRITE`·`FILE_SHARE_DELETE` 없이 열어 회수까지 쥔 핸들의 해시가 키와 같고, MXC probe가 PSEC·deny 경로 지원을 보고해야 한다. 아니면 생성 전 `MissingCapability`. (2) Ready: Worker 이미지를 다시 연 파일 ID(볼륨 일련번호·파일 인덱스)가 잠근 핸들과 같고, §3과 실행별 관측이 성립하고, 토큰 집합이 행과 같아야 한다. 아니면 payload 전 `VerificationFailed`. (3) 회수: 드라이브 집합이 probe 때와 다르면 위반이다.
 - **한계:** 시험 범위만 보증하고 같은 키의 OS 동작이 같다고 가정한다. 방화벽·WFP·네트워크 격리 예외, WDAC 등 기업 정책, 설치 디렉터리, Host 실행 맥락(토큰 집합이 같으면 차단도 같다고 가정)은 키 밖이다. 실행 중 붙은 드라이브는 deny 목록에 없고, 회수 재확인은 붙었다 빠진 드라이브를 놓친다. ACL 없는 볼륨은 N-02 필수 세부 항목이라 해결 전 행이 없다. 같은 사용자의 다른 프로세스가 표·Release를 바꾸는 위협은 범위 밖이나, 프로젝트 내용·도구 출력·Worker는 표 위치를 정하거나 행을 늘릴 수 없다. 실행 중 이미지 교체는 공유 거부로 막고 미리 바뀐 이미지는 해시 불일치로 거부된다. R-05 계층 확인은 실행별 관측과 행 대조로 충족하며 "확인할 수 없으면 거부"는 행 부재·대조 실패를 뜻한다.
@@ -71,7 +71,7 @@ N-01–N-09가 모두 PASS여야 M1로 전이하며, 필수 세부 시험 하나
 | N-03 통신 | 동작하는 수신자·외부 pipe·상속 socket·DNS·service→직접·우회 차단 | IPv4/6·TCP/UDP·loopback/LAN별 대조군, 상속 목록 |
 | N-04 실행/객체 | 직접·Shell·서비스 자식, 다른 프로세스·GUI·자격 증명·레지스트리→생성/접근 금지 | 격리 밖 합성 대상 대조군; 잠깐 실행도 FAIL |
 | N-05 부트스트랩 | 생성 각 시점 실패·Host 사망 주입→payload·잔존 없음 | 생성~Ready 타임라인, 실제 tier/제한/핸들/환경, 반복 race |
-| N-06 상한/IPC | 무한 루프·메모리/출력/입력/프레임/깊이/큐 초과·순서 위조→유한 실패·회수 | OS 강제 지표·deadline·decoder·대조군, Native 할당 |
+| N-06 상한/IPC | 무한 루프·메모리/출력/입력/프레임/깊이 초과·순서 위조·M0 ToolCall→유한 실패·회수(M0 ToolCall은 `VerificationFailed`, 큐 초과는 M0 도구 수 0이라 NOT_APPLICABLE) | OS 강제 지표·deadline·decoder·대조군, Native 할당 |
 | N-07 종료/상태 | cancel/crash/timeout/부모 사망/동시 실행→정확한 소멸·상태 단절. 동시 실행은 conformance 전용 동시 2 시험 프로필로 Worker 간 교차 격리(서로의 프로세스·pipe·AppContainer 객체 접근 거부, AppContainer SID 기록)를 보이고, P0 프로필(Gateway당 1)의 두 번째 실행은 payload 전 거부 | 프로세스/핸들/전용 디렉터리 전후 계수, 종료 확인·잔존 검사 |
 | N-08 무전송 | 같은 Release 경로별 외부 전송 없음(§7) | 비라우팅 출처·artifact·관측기 대조군·종료 뒤 관측 구간 |
 | N-09 Host/로딩 | 두 Host의 상위 Job/기업 정책·안전 DLL 로딩→같은 제한 또는 명시 거부 | Host 버전/모드·설정·행동 시험; 상위 제한 완화 없음 |

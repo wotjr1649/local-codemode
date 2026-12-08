@@ -40,7 +40,7 @@ Worker가 보낸 Hello/Ready는 버전·생존 확인만 한다. Host는 자기 
 | Worker 프로세스 메모리 | 128 MiB | Windows의 강제 가능한 process commit 지표(외부 Job의 프로세스별 commit 한도); Working Set 측정과 구분 |
 | 후속 JS heap | 64 MiB | Runtime 한도, OS 메모리 한도와 함께 적용 |
 | Worker 프로세스 수 | 1 | Worker 전용 Job 활성 프로세스 1로 OS가 생성 제한(외부 Job 2는 보조); 간접 생성 별도 차단 |
-| 도구 요청 / 큐 / 동시 Worker | 32 / 32 / 1 | Host admission; M0 도구 수는 0; 초과는 즉시 거부 |
+| 도구 요청 / 큐 / 동시 Worker | 32 / 32 / 1 | Host admission; M0 도구 수는 0; 초과는 즉시 거부. native-gate `concurrent-isolation`의 conformance 전용 프로필만 동시 Worker 2(다른 값은 같음, [D-6](decisions.md#d-6)) |
 
 유휴 IPC의 느린 전송도 준비/실행 deadline을 넘길 수 없다. 무한한 프레임/작은 로그/알림도 누계와 시간을 소모한다. Host/다운스트림 브리지 메모리는 유한 큐·프레임·결과 상한으로 제한하며 Worker의 128 MiB에 포함됐다고 주장하지 않는다. 여러 Host 프로세스의 전역 동시성·외부 서버 메모리까지 한 프로세스 상한이 보장하지 않는다. 4/8/16 동시성은 별도 명시된 시험 프로필에서 검증하고 제품 프로필을 묵시적으로 확장하지 않는다. B-02 측정에서 1 MiB 프레임 decode의 Host 힙 증폭은 보존 용량 기준 최대 약 x16.5였다(할당기 오버헤드·decode 사본 제외). P0는 노드 수 상한을 두지 않고 이 증폭을 Host 브리지 메모리 계획에 포함하며, 측정 회귀 검사로 x24 미만을 유지한다.
 
