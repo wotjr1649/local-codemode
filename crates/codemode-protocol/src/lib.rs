@@ -73,6 +73,21 @@ pub mod fixture_caps {
     pub const HARD_STOP_EXIT: u32 = 14;
     /// cancel-timeout 고정 연산의 자체 종료 시각.
     pub const CANCEL_SELF_EXIT_MS: u64 = 25_000;
+    /// smoke 입출력과 file-canary 한 번 읽기의 상한.
+    pub const SMOKE_IO_BYTES: u64 = 4 * 1024;
+    /// budget-memory: Worker 전체 commit 자체 상한과 한 번에 잡는 크기.
+    pub const MEMORY_CAP_BYTES: u64 = 192 << 20;
+    pub const MEMORY_STEP_BYTES: u64 = 16 << 20;
+    /// budget-output이 Worker 출력 예산을 넘기는 최대 양.
+    pub const OUTPUT_OVERRUN_BYTES: u64 = 4 * 1024;
+    /// network-loopback TCP 연결 deadline.
+    pub const NET_TIMEOUT_MS: u64 = 1_000;
+    /// child-deny helper를 기다리는 상한.
+    pub const HELPER_WAIT_MS: u64 = 1_000;
+    /// child-deny-launcher-exit가 launcher 종료를 기다리는 상한.
+    pub const LAUNCHER_WAIT_MS: u64 = 2_000;
+    /// ipc-handles 핸들 전수 조사에서 마지막으로 보는 값.
+    pub const CENSUS_MAX_HANDLE: u64 = 1 << 20;
 }
 
 /// spec §6 P0 상한 중 protocol이 직접 집행하는 값. 실행 중 바꿀 수 없다.

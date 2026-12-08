@@ -20,20 +20,20 @@ pub const CHILD_HELPER: &str = "__codemode-child-helper";
 
 const MIB: usize = 1 << 20;
 /// smoke 입출력 상한.
-const SMOKE_IO: usize = 4 * 1024;
+const SMOKE_IO: usize = fixture_caps::SMOKE_IO_BYTES as usize;
 /// budget-memory: Worker 전체 commit 자체 상한과 한 번에 잡는 크기.
-const MEMORY_CAP: usize = 192 * MIB;
-const MEMORY_STEP: usize = 16 * MIB;
+const MEMORY_CAP: usize = fixture_caps::MEMORY_CAP_BYTES as usize;
+const MEMORY_STEP: usize = fixture_caps::MEMORY_STEP_BYTES as usize;
 /// cancel-timeout 자체 종료 시각.
 const SELF_EXIT: Duration = Duration::from_millis(fixture_caps::CANCEL_SELF_EXIT_MS);
-const NET_TIMEOUT: Duration = Duration::from_secs(1);
-const HELPER_WAIT: Duration = Duration::from_secs(1);
+const NET_TIMEOUT: Duration = Duration::from_millis(fixture_caps::NET_TIMEOUT_MS);
+const HELPER_WAIT: Duration = Duration::from_millis(fixture_caps::HELPER_WAIT_MS);
 /// child-deny-launcher-exit가 launcher 종료를 기다리는 자체 상한.
-const LAUNCHER_WAIT: Duration = Duration::from_secs(2);
+const LAUNCHER_WAIT: Duration = Duration::from_millis(fixture_caps::LAUNCHER_WAIT_MS);
 const ERROR_NOT_ENOUGH_QUOTA: i32 = 1816;
 const HANDLE_FLAG_INHERIT: u32 = 1;
 /// ipc-handles 핸들 전수 조사의 자체 상한(마지막으로 보는 값)과 보고에 싣는 상속 가능 값 수.
-const CENSUS_MAX: u64 = 1 << 20;
+const CENSUS_MAX: u64 = fixture_caps::CENSUS_MAX_HANDLE;
 const CENSUS_LISTED: usize = 16;
 
 pub type Outcome = Result<Json, (ErrorCode, &'static str)>;

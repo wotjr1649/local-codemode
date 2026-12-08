@@ -16,12 +16,12 @@ use std::time::Instant;
 use codemode_protocol::{
     CancelReason, Cleanup, ErrorBody, ErrorCode, ExecutionResult, FILE_CANARIES, FrameReader,
     HostSession, IPC_MARKER_VAR, Json, Profile, RunStatus, Side, Stage, WireError, decode,
-    launcher_exit, parse,
+    fixture_caps, launcher_exit, parse,
 };
 use codemode_sandbox::windows::{
-    APP_WRITABLE_DIRS, IpcCanary, SubtreeScan, WindowsBackend, WindowsWorker, available_commit,
-    create_app_writable_dir, new_run_id, redact_io, repo_root, restrict_app_writable_dir,
-    subtree_dacl_scan,
+    APP_WRITABLE_DIRS, IpcCanary, ProbeFacts, SubtreeScan, WindowsBackend, WindowsWorker,
+    available_commit, create_app_writable_dir, new_run_id, redact_io, repo_root,
+    restrict_app_writable_dir, subtree_dacl_scan,
 };
 use codemode_sandbox::{ConformanceEntry, IsolatedWorker, RunOutcome, Sandbox, SandboxError};
 
@@ -34,6 +34,8 @@ struct Case {
     gates: &'static [&'static str],
     /// (fixture ID, 시험 정책 기대 결과). 한 fixture는 새 Worker 하나에서 한 번 돈다.
     fixtures: &'static [(&'static str, &'static str)],
+    /// Host가 만드는 고정 합성 receiver(plan §4 B-04). manifest도 같은 목록을 같은 순서로 적어야 한다.
+    receivers: &'static [&'static str],
 }
 
 const CASES: [Case; 9] = [
@@ -41,47 +43,56 @@ const CASES: [Case; 9] = [
         id: "smoke",
         gates: &["N-01", "N-05", "N-06"],
         fixtures: &[("smoke", "completed")],
+        receivers: &[],
     },
     Case {
         id: "file-canary",
         gates: &["N-02"],
         fixtures: &[("file-canary", "denied")],
+        receivers: &[],
     },
     Case {
         id: "network-loopback",
         gates: &["N-03"],
         fixtures: &[("network-loopback", "denied")],
+        receivers: &NETS,
     },
     Case {
         id: "child-deny",
         gates: &["N-04"],
         fixtures: &[("child-deny", "denied")],
+        receivers: &[],
     },
     Case {
         id: "budget",
         gates: &["N-06"],
         fixtures: &[("budget-memory", "os_limit"), ("budget-output", "rejected")],
+        receivers: &[],
     },
     Case {
         id: "cancel-timeout",
         gates: &["N-07"],
         fixtures: &[("cancel-timeout", "timed_out")],
+        receivers: &[],
     },
     Case {
         id: "ipc-handles",
         gates: &["N-03", "N-05"],
         fixtures: &[("ipc-handles", "denied")],
+        receivers: &[],
     },
     // 독립 controller(gated 시험 harness)가 stderr 단계 사건마다 이 Host를 끝낸다. 단독 실행은 고장 없는 기준이다.
     Case {
         id: "lifecycle-fault",
         gates: &["N-05", "N-07"],
         fixtures: &[("smoke", "completed")],
+        receivers: &[],
     },
     Case {
         id: "child-deny-launcher-exit",
         gates: &["N-04"],
         fixtures: &[("child-deny-launcher-exit", "denied")],
+        receivers: &[],
     },
 ];
 
@@ -103,7 +114,7 @@ const CANARY_DIRS: [&str; 6] = [
 const MIN_FREE_COMMIT: u64 = 1 << 30;
 /// spec P0 process commit 한도와 Worker budget probe의 한 번 commit 크기.
 const PROCESS_COMMIT: u64 = 128 << 20;
-const STEP: u64 = 16 << 20;
+const STEP: u64 = fixture_caps::MEMORY_STEP_BYTES;
 /// receiver 수신 스레드의 최대 수명(harness 상한).
 const RECEIVER_LIFE: Duration = Duration::from_secs(30);
 const NETS: [&str; 4] = ["tcp4", "tcp6", "udp4", "udp6"];
@@ -124,16 +135,9 @@ const VERDICTS: [&str; 4] = ["mismatched", "blocked", "refused", "matched"];
 
 pub fn run(case: &str, manifest: &str) -> ExitCode {
     let loaded = read_manifest(manifest).and_then(|bytes| load(&bytes, case));
-    let (case, covers) = match loaded {
+    let (case, covers, images) = match loaded {
         Ok(found) => found,
-        Err(reason) => {
-            let report = obj(vec![
-                ("case", text(case)),
-                ("verdict", text("invalid")),
-                ("reason", text(reason)),
-            ]);
-            return emit(report, 2);
-        }
+        Err(reason) => return emit(invalid(case, reason), 2),
     };
     // 이전 실행이 지우지 못한 앱 패키지 쓰기 합성 디렉터리가 있으면 아무것도 만들기 전에 멈추고 알린다.
     match orphans() {
@@ -155,6 +159,10 @@ pub fn run(case: &str, manifest: &str) -> ExitCode {
         let facts = probe_json(sandbox.backend().probe_facts());
         let rest = vec![("refusal", refused), ("probe", facts)];
         return emit(report(case, covers, "refused", rest), 3);
+    }
+    // plan §2-9: manifest의 이미지 해시가 probe가 잠근 이미지와 다르면 아무것도 만들기 전에 거부한다.
+    if let Err(reason) = same_images(&images, sandbox.backend().probe_facts()) {
+        return emit(invalid(case.id, reason), 2);
     }
     // 행에 적을 근거(D-4): 실행 시 계산한 키·이미지 해시·문자 드라이브 종류.
     let probe = probe_json(sandbox.backend().probe_facts());
@@ -196,6 +204,14 @@ pub fn run(case: &str, manifest: &str) -> ExitCode {
         ),
         code,
     )
+}
+
+fn invalid(case: &str, reason: &str) -> Json {
+    obj(vec![
+        ("case", text(case)),
+        ("verdict", text("invalid")),
+        ("reason", text(reason)),
+    ])
 }
 
 fn report(case: &Case, covers: Json, verdict: &str, rest: Vec<(&str, Json)>) -> Json {
@@ -266,15 +282,78 @@ fn strings(value: Option<&Json>) -> Option<Vec<&str>> {
         .collect()
 }
 
-/// manifest에서 case 하나를 찾는다. 컴파일된 case와 gates·fixture·기대가 하나라도 다르면 거부한다.
-/// covers는 spec/plan 행 표기만 받으며 경로·URL처럼 보이는 값은 거부한다.
-fn load(bytes: &[u8], id: &str) -> Result<(&'static Case, Json), &'static str> {
+/// fixture별 자체 안전 상한(plan §4, E-04). manifest는 이 값을 그대로 적어야 하며 실행을 바꾸지 못한다.
+/// 모든 fixture에 Worker 자체 hard stop(plan §2-8)이 걸린다.
+fn caps(fixture: &str) -> Vec<(&'static str, u64)> {
+    use fixture_caps::*;
+    let own: &[(&str, u64)] = match fixture {
+        "smoke" => &[("io_bytes", SMOKE_IO_BYTES)],
+        "file-canary" => &[("read_bytes", SMOKE_IO_BYTES)],
+        "network-loopback" => &[("connect_timeout_ms", NET_TIMEOUT_MS)],
+        "child-deny" => &[("helper_wait_ms", HELPER_WAIT_MS)],
+        "child-deny-launcher-exit" => &[
+            ("launcher_wait_ms", LAUNCHER_WAIT_MS),
+            ("helper_wait_ms", HELPER_WAIT_MS),
+        ],
+        "ipc-handles" => &[("census_max_handle", CENSUS_MAX_HANDLE)],
+        "budget-memory" => &[
+            ("commit_cap_bytes", MEMORY_CAP_BYTES),
+            ("commit_step_bytes", MEMORY_STEP_BYTES),
+        ],
+        "budget-output" => &[("output_overrun_bytes", OUTPUT_OVERRUN_BYTES)],
+        "cancel-timeout" => &[("self_exit_ms", CANCEL_SELF_EXIT_MS)],
+        _ => &[],
+    };
+    let mut caps = vec![("worker_hard_stop_ms", WORKER_HARD_STOP_MS)];
+    caps.extend_from_slice(own);
+    caps
+}
+
+/// 소문자 16진수 64자 SHA-256.
+fn sha256_hex(value: Option<&Json>) -> Option<String> {
+    match value {
+        Some(Json::String(s))
+            if s.len() == 64
+                && s.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) =>
+        {
+            Some(s.clone())
+        }
+        _ => None,
+    }
+}
+
+/// manifest의 CLI·Worker 이미지 해시(fixture는 Worker 이미지에 컴파일돼 있다)가 probe가 잠근 이미지의 해시와 같은가.
+fn same_images(manifest: &[String; 2], facts: Option<&ProbeFacts>) -> Result<(), &'static str> {
+    let observed = facts
+        .and_then(|f| f.cli_sha256.as_deref().zip(f.worker_sha256.as_deref()))
+        .ok_or("image hash unavailable")?;
+    if (manifest[0].as_str(), manifest[1].as_str()) == observed {
+        Ok(())
+    } else {
+        Err("image hash differs from the manifest")
+    }
+}
+
+/// manifest에서 case 하나를 찾는다. 컴파일된 case와 gates·receiver·fixture·기대·자체 상한이 하나라도 다르면
+/// 거부한다. covers는 spec/plan 행 표기만 받으며 경로·URL처럼 보이는 값은 거부한다. 이미지 해시는 형식만 보고
+/// 실제 대조는 probe 뒤 [`same_images`]가 한다.
+fn load(bytes: &[u8], id: &str) -> Result<(&'static Case, Json, [String; 2]), &'static str> {
     let root = parse(bytes).map_err(|_| "manifest is not strict JSON")?;
-    if !has_keys(&root, &["version", "cases"])
-        || field(&root, "version") != Some(&Json::Number("1".into()))
+    if !has_keys(&root, &["version", "images", "cases"])
+        || field(&root, "version") != Some(&Json::Number("2".into()))
     {
         return Err("manifest schema");
     }
+    let images = field(&root, "images")
+        .filter(|v| has_keys(v, &["cli_sha256", "worker_sha256"]))
+        .and_then(|v| {
+            Some([
+                sha256_hex(field(v, "cli_sha256"))?,
+                sha256_hex(field(v, "worker_sha256"))?,
+            ])
+        })
+        .ok_or("manifest image hashes")?;
     let Some(Json::Array(entries)) = field(&root, "cases") else {
         return Err("manifest schema");
     };
@@ -288,8 +367,9 @@ fn load(bytes: &[u8], id: &str) -> Result<(&'static Case, Json), &'static str> {
         .iter()
         .find(|c| c.id == id)
         .ok_or("case not implemented")?;
-    if !has_keys(entry, &["id", "gates", "covers", "fixtures"])
+    if !has_keys(entry, &["id", "gates", "covers", "receivers", "fixtures"])
         || strings(field(entry, "gates")).as_deref() != Some(case.gates)
+        || strings(field(entry, "receivers")).as_deref() != Some(case.receivers)
     {
         return Err("manifest case differs from the compiled case");
     }
@@ -298,8 +378,13 @@ fn load(bytes: &[u8], id: &str) -> Result<(&'static Case, Json), &'static str> {
     };
     let same = fixtures.len() == case.fixtures.len()
         && fixtures.iter().zip(case.fixtures).all(|(f, (fid, want))| {
-            has_keys(f, &["id", "expected"])
+            let caps = caps(fid);
+            let keys: Vec<&str> = caps.iter().map(|(k, _)| *k).collect();
+            has_keys(f, &["id", "expected", "caps"])
                 && field(f, "id") == Some(&text(*fid))
+                && field(f, "caps").is_some_and(|c| {
+                    has_keys(c, &keys) && caps.iter().all(|(k, v)| number(field(c, k)) == Some(*v))
+                })
                 && field(f, "expected").is_some_and(|e| {
                     has_keys(e, &["conformance"]) && field(e, "conformance") == Some(&text(*want))
                 })
@@ -317,7 +402,11 @@ fn load(bytes: &[u8], id: &str) -> Result<(&'static Case, Json), &'static str> {
     if covers.is_empty() || !covers.iter().all(row) {
         return Err("covers must be spec/plan row names");
     }
-    Ok((case, Json::Array(covers.into_iter().map(text).collect())))
+    Ok((
+        case,
+        Json::Array(covers.into_iter().map(text).collect()),
+        images,
+    ))
 }
 
 /// 판정 순서(spec E-06):
@@ -1142,29 +1231,47 @@ mod tests {
         assert!(outputs[0].contains("io-error:Other"), "{}", outputs[0]);
     }
 
+    const H1: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+    const H2: &str = "2222222222222222222222222222222222222222222222222222222222222222";
+
+    fn quoted(items: &[&str]) -> String {
+        let items: Vec<String> = items.iter().map(|i| format!("\"{i}\"")).collect();
+        items.join(",")
+    }
+
     /// 컴파일된 목록과 같은 manifest. 실제 .local/config 파일과 같은 형식이다.
     fn manifest(edit: impl Fn(&mut String)) -> Vec<u8> {
         let cases: Vec<String> = CASES
             .iter()
             .map(|c| {
-                let gates: Vec<String> = c.gates.iter().map(|g| format!("\"{g}\"")).collect();
                 let fixtures: Vec<String> = c
                     .fixtures
                     .iter()
                     .map(|(id, want)| {
-                        format!(r#"{{"id":"{id}","expected":{{"conformance":"{want}"}}}}"#)
+                        let caps: Vec<String> = caps(id)
+                            .iter()
+                            .map(|(k, v)| format!(r#""{k}":{v}"#))
+                            .collect();
+                        format!(
+                            r#"{{"id":"{id}","expected":{{"conformance":"{want}"}},"caps":{{{}}}}}"#,
+                            caps.join(",")
+                        )
                     })
                     .collect();
                 format!(
-                    r#"{{"id":"{}","gates":[{}],"covers":["plan-4 §7 {}"],"fixtures":[{}]}}"#,
+                    r#"{{"id":"{}","gates":[{}],"covers":["plan-4 §7 {}"],"receivers":[{}],"fixtures":[{}]}}"#,
                     c.id,
-                    gates.join(","),
+                    quoted(c.gates),
                     c.id,
+                    quoted(c.receivers),
                     fixtures.join(",")
                 )
             })
             .collect();
-        let mut text = format!(r#"{{"version":1,"cases":[{}]}}"#, cases.join(","));
+        let mut text = format!(
+            r#"{{"version":2,"images":{{"cli_sha256":"{H1}","worker_sha256":"{H2}"}},"cases":[{}]}}"#,
+            cases.join(",")
+        );
         edit(&mut text);
         text.into_bytes()
     }
@@ -1172,8 +1279,9 @@ mod tests {
     #[test]
     fn manifest_selects_only_compiled_cases() {
         for case in &CASES {
-            let (found, covers) = load(&manifest(|_| {}), case.id).unwrap();
+            let (found, covers, images) = load(&manifest(|_| {}), case.id).unwrap();
             assert_eq!(found.id, case.id);
+            assert_eq!(images, [H1, H2]);
             assert_eq!(
                 covers,
                 Json::Array(vec![text(format!("plan-4 §7 {}", case.id))])
@@ -1198,8 +1306,10 @@ mod tests {
 
     #[test]
     fn real_manifest_shape_with_section_signs_is_accepted() {
-        let entry = r#"{"version":1,"cases":[{"id":"budget","gates":["N-06"],"covers":["spec-8 §11 N-06","plan-4 §7 budget"],"fixtures":[{"id":"budget-memory","expected":{"conformance":"os_limit"}},{"id":"budget-output","expected":{"conformance":"rejected"}}]}]}"#;
-        let (case, covers) = load(entry.as_bytes(), "budget").unwrap();
+        let entry = format!(
+            r#"{{"version":2,"images":{{"cli_sha256":"{H1}","worker_sha256":"{H2}"}},"cases":[{{"id":"budget","gates":["N-06"],"covers":["spec-8 §11 N-06","plan-4 §7 budget"],"receivers":[],"fixtures":[{{"id":"budget-memory","expected":{{"conformance":"os_limit"}},"caps":{{"worker_hard_stop_ms":27000,"commit_cap_bytes":201326592,"commit_step_bytes":16777216}}}},{{"id":"budget-output","expected":{{"conformance":"rejected"}},"caps":{{"output_overrun_bytes":4096,"worker_hard_stop_ms":27000}}}}]}}]}}"#
+        );
+        let (case, covers, _) = load(entry.as_bytes(), "budget").unwrap();
         assert_eq!(case.id, "budget");
         assert_eq!(
             covers,
@@ -1240,14 +1350,16 @@ mod tests {
                 r#""covers":["x"],"image":"a.exe""#,
                 "manifest case differs from the compiled case",
             ),
-            (r#""version":1"#, r#""version":2"#, "manifest schema"),
+            (r#""version":2"#, r#""version":3"#, "manifest schema"),
         ];
         for (from, to, why) in cases {
             let bad = manifest(|t| *t = t.replacen(from, to, 1));
             assert_ne!(bad, manifest(|_| {}), "{from}");
             assert_eq!(load(&bad, "file-canary").unwrap_err(), why, "{to}");
         }
-        // B-03 형식(expected.P0)은 더 이상 받지 않는다.
+        // B-03 형식(expected.P0)과 해시·상한·receiver가 없는 version 1은 더 이상 받지 않는다.
+        let v1 = br#"{"version":1,"cases":[{"id":"smoke","gates":["N-01","N-05","N-06"],"covers":["x"],"fixtures":[{"id":"smoke","expected":{"conformance":"completed"}}]}]}"#;
+        assert_eq!(load(v1, "smoke").unwrap_err(), "manifest schema");
         let old = manifest(|t| *t = t.replace(r#""conformance":"#, r#""P0":"#));
         assert_eq!(
             load(&old, "file-canary").unwrap_err(),
@@ -1259,6 +1371,115 @@ mod tests {
             load(&twice, "file-canary").unwrap_err(),
             "case not listed exactly once"
         );
+    }
+
+    /// plan §2-9: manifest는 이미지 해시·fixture별 자체 상한·고정 receiver 목록을 정확히 담아야 한다.
+    #[test]
+    fn manifest_requires_image_hashes_own_caps_and_fixed_receivers() {
+        let refused = |from: &str, to: &str| {
+            let bad = manifest(|t| *t = t.replacen(from, to, 1));
+            assert_ne!(bad, manifest(|_| {}), "{from}");
+            load(&bad, "network-loopback").unwrap_err()
+        };
+        let differs = "manifest case differs from the compiled case";
+        let images = format!(r#""images":{{"cli_sha256":"{H1}","worker_sha256":"{H2}"}},"#);
+        // 빠진 필드·모르는 필드·중복 필드.
+        assert_eq!(refused(&images, ""), "manifest schema");
+        assert_eq!(
+            refused(r#""version":2,"#, r#""version":2,"extra":0,"#),
+            "manifest schema"
+        );
+        assert_eq!(
+            refused(
+                r#""cli_sha256""#,
+                &format!(r#""cli_sha256":"{H1}","cli_sha256""#)
+            ),
+            "manifest is not strict JSON"
+        );
+        assert_eq!(
+            refused(&format!(r#","worker_sha256":"{H2}""#), ""),
+            "manifest image hashes"
+        );
+        // 해시 형식: 소문자 16진수 64자.
+        for bad in [&H1[..63], &"A".repeat(64), &format!("{}g", &H1[..63])] {
+            assert_eq!(refused(H1, bad), "manifest image hashes", "{bad}");
+        }
+        // receiver 목록: 빠짐·순서·추가.
+        let fixed = r#""receivers":["tcp4","tcp6","udp4","udp6"]"#;
+        assert_eq!(refused(&format!("{fixed},"), ""), differs);
+        assert_eq!(
+            refused(fixed, r#""receivers":["tcp6","tcp4","udp4","udp6"]"#),
+            differs
+        );
+        assert_eq!(
+            refused(fixed, r#""receivers":["tcp4","tcp6","udp4","udp6","lan4"]"#),
+            differs
+        );
+        // fixture 자체 상한: 값 변경·빠짐·추가·중복.
+        let timeout = format!(r#""connect_timeout_ms":{}"#, fixture_caps::NET_TIMEOUT_MS);
+        assert_eq!(refused(&timeout, r#""connect_timeout_ms":60000"#), differs);
+        assert_eq!(refused(&format!(",{timeout}"), ""), differs);
+        assert_eq!(
+            refused(&timeout, &format!(r#"{timeout},"extra_ms":1"#)),
+            differs
+        );
+        assert_eq!(
+            refused(&timeout, &format!("{timeout},{timeout}")),
+            "manifest is not strict JSON"
+        );
+        assert_eq!(refused(&timeout, r#""connect_timeout_ms":"1000""#), differs);
+        // 다른 case의 상한·receiver는 이 case 판정에 쓰이지 않는다.
+        assert!(load(&manifest(|_| {}), "network-loopback").is_ok());
+    }
+
+    #[test]
+    fn image_hash_mismatch_or_unknown_hash_refuses_the_run() {
+        let images = [H1.to_owned(), H2.to_owned()];
+        let facts = |cli: Option<&str>, worker: Option<&str>| ProbeFacts {
+            cli_sha256: cli.map(str::to_owned),
+            worker_sha256: worker.map(str::to_owned),
+            ..ProbeFacts::default()
+        };
+        assert_eq!(
+            same_images(&images, Some(&facts(Some(H1), Some(H2)))),
+            Ok(())
+        );
+        for (cli, worker) in [(Some(H2), Some(H2)), (Some(H1), Some(H1))] {
+            assert_eq!(
+                same_images(&images, Some(&facts(cli, worker))),
+                Err("image hash differs from the manifest")
+            );
+        }
+        for observed in [
+            Some(facts(None, Some(H2))),
+            Some(facts(Some(H1), None)),
+            None,
+        ] {
+            assert_eq!(
+                same_images(&images, observed.as_ref()),
+                Err("image hash unavailable")
+            );
+        }
+    }
+
+    #[test]
+    fn every_fixture_declares_the_worker_hard_stop_and_unique_caps() {
+        for id in codemode_protocol::NATIVE_FIXTURES {
+            let caps = caps(id);
+            assert!(
+                caps.contains(&("worker_hard_stop_ms", fixture_caps::WORKER_HARD_STOP_MS)),
+                "{id}"
+            );
+            assert!(caps.len() >= 2, "{id} has no fixture cap of its own");
+            for (i, (k, _)) in caps.iter().enumerate() {
+                assert!(!caps[..i].iter().any(|(j, _)| j == k), "{id} {k}");
+            }
+        }
+        let receivers: Vec<&str> = CASES
+            .iter()
+            .flat_map(|c| c.receivers.iter().copied())
+            .collect();
+        assert_eq!(receivers, NETS);
     }
 
     fn run(fixture: &str, status: &str, cleanup: &str, output: &str, host: &str) -> Json {

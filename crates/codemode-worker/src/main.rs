@@ -350,7 +350,8 @@ mod tests {
         )
         .unwrap();
         let total = out.len() as u64;
-        assert!(total > limits::MAX_WORKER_OUTPUT && total <= limits::MAX_WORKER_OUTPUT + 4096);
+        let overrun = fixture_caps::OUTPUT_OVERRUN_BYTES;
+        assert!(total > limits::MAX_WORKER_OUTPUT && total <= limits::MAX_WORKER_OUTPUT + overrun);
         let mut reader =
             FrameReader::new(out.as_slice(), limits::MAX_FRAME, limits::MAX_WORKER_OUTPUT);
         assert!(reader.read_frame().unwrap().is_some());
