@@ -1,7 +1,8 @@
 //! C-09 Native conformance: 실제 Job·launcher·Worker를 만드므로 기본 실행에서 빠진다.
 //! `--ignored`와 CODEMODE_NATIVE_CONFORMANCE=1이 함께 있어야 돌며, 미지원 Host에서는 CLI가 probe 판정으로
 //! 아무것도 만들기 전에 거부한다(그 경우 이 테스트는 실패이고 PASS가 아니다).
-//! 대상은 C-05 Release 산출물이며 case는 한 번에 하나씩, harness 상한 30초(lifecycle-fault controller는 330초)로 돈다.
+//! 대상은 C-05 Release 산출물이며 case는 한 번에 하나씩, harness 상한 30초(cancel-timeout fixture 셋은 120초,
+//! lifecycle-fault controller는 330초)로 돈다.
 //! ipc-handles 비격리 대조군과 lifecycle-fault controller는 C-09 case(`ipc-handles`·`lifecycle-fault`) 안의 고정
 //! 코드다(plan §2-20 e·f). 이 파일은 C-09를 부르는 개발 편의 래퍼일 뿐이며 증거 기준은 C-09 Release 보고서다(spec §9).
 //! shortcut: jobrun --timeout 60을 거치지 않는다. 기록된 C-09 명령이 정식 실행 경로이고 이 파일은 편의 wrapper다.
@@ -16,6 +17,8 @@ use std::time::{Duration, Instant};
 
 const OPT_IN: &str = "CODEMODE_NATIVE_CONFORMANCE";
 const HARNESS: Duration = Duration::from_secs(30);
+/// cancel-timeout: fixture 셋(cancel-timeout·cancel-user·timeout-ignore)을 한 case에서 차례로 돈다(plan §2-22 g).
+const CANCEL_CAP: Duration = Duration::from_secs(120);
 /// lifecycle-fault controller: Host 8회 × (harness 30초 + 회수 5초)보다 길게(plan §3 C-09 jobrun 360초 안).
 const LIFECYCLE_CAP: Duration = Duration::from_secs(330);
 const RELEASE: &str = "target/x86_64-pc-windows-msvc/release/codemode.exe";
@@ -133,7 +136,7 @@ fn budget() {
 #[test]
 #[ignore = "creates Native processes; needs --ignored and CODEMODE_NATIVE_CONFORMANCE=1"]
 fn cancel_timeout() {
-    conformance("cancel-timeout");
+    conformance_within("cancel-timeout", CANCEL_CAP);
 }
 
 #[test]

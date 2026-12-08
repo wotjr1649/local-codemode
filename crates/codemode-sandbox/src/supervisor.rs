@@ -29,13 +29,20 @@ pub struct Observation {
 }
 
 /// None은 관측 불가(unknown).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Reap {
     pub process_gone: Option<bool>,
     pub resources_released: Option<bool>,
     /// 회수 때 다시 본 실행 조건이 probe 때와 달랐다([D-4] 문자 드라이브 집합). 회수 성공과 별개인 위반이다.
     pub violation: bool,
+    /// 정지 순서([`stop`])가 돌아온 Backend 시각. 회수 deadline은 이 시각으로 판정한다(spec §6).
+    pub stopped_at: Duration,
+    /// 정지 순서 뒤 (3)(4)·드라이브 종류 확인에 걸린 시간. [`CHECK_BUDGET`]을 넘으면 미확인이다.
+    pub checks: Duration,
 }
+
+/// 정지 순서 뒤 확인의 별도 예산(spec §6, plan §2-22 e). 넘으면 읽지 못함과 같이 미확인이고 실패는 아니다.
+pub const CHECK_BUDGET: Duration = Duration::from_secs(5);
 
 /// Host가 시작한 모든 launcher·외부 Job·Worker 종료의 전용 종료 코드(spec §6). launcher 자체 실패 코드(1바이트
 /// 값·panic·NTSTATUS)와 Worker fixture 종료 코드와 겹치지 않으므로, launcher가 이 코드로 끝났으면 Host가 끝낸 것이다.
@@ -70,6 +77,8 @@ pub trait StopSteps {
     fn kill_outer(&mut self);
     /// timeout 안에 (외부 Job 빔, launcher 종료 신호, Worker 종료 신호)를 각각 기다려 본다. 관측 실패는 None이다.
     fn wait_gone(&mut self, timeout: Duration) -> [Option<bool>; 3];
+    /// Worker 종료 코드. 아직 돌거나 읽지 못하면 None.
+    fn worker_exit(&mut self) -> Option<u32>;
 }
 
 /// 정지 순서의 기록(spec §6, §9 회수 세부).
@@ -88,6 +97,8 @@ pub struct Stopped {
     pub outer_empty: Option<bool>,
     pub launcher_gone: Option<bool>,
     pub worker_gone: Option<bool>,
+    /// 정지 순서가 끝난 뒤 읽은 Worker 종료 코드(spec §9 `host.worker_exit`). Host가 끝냈으면 [`HOST_STOP_EXIT`]다.
+    pub worker_exit: Option<u32>,
     /// 전체 회수 deadline을 넘겼다.
     pub late: bool,
 }
@@ -136,6 +147,8 @@ pub fn stop(steps: &mut impl StopSteps, deadline: Duration) -> Stopped {
     steps.kill_outer();
     let left = deadline.saturating_sub(steps.now().saturating_sub(started));
     let [outer_empty, launcher_gone, worker_gone] = steps.wait_gone(left);
+    // 정지 순서 전에는 응답 없는 Worker가 아직 살아 있어 종료 코드가 없다.
+    let worker_exit = steps.worker_exit();
     let late = steps.now().saturating_sub(started) > deadline;
     Stopped {
         worker_identified,
@@ -145,8 +158,40 @@ pub fn stop(steps: &mut impl StopSteps, deadline: Duration) -> Stopped {
         outer_empty,
         launcher_gone,
         worker_gone,
+        worker_exit,
         late,
     }
+}
+
+/// child-deny-launcher-exit 관측 창(plan §2-23 g): 의도한 launcher kill 뒤 launcher 종료 시각부터 이만큼만 Worker
+/// 종료를 관측하고 그 뒤에 정지 순서를 시작한다. Worker 종료 시각이 launcher 종료+이 값 안이어야 한다.
+pub const LAUNCHER_EXIT_WINDOW: Duration = Duration::from_millis(250);
+
+/// [`launcher_kill_window`]의 OS 단계. Windows adapter가 구현하고 C-04 가짜 backend가 흉내 낸다.
+pub trait LauncherKill {
+    /// 단조 시계.
+    fn now(&mut self) -> Duration;
+    /// Host가 launcher를 전용 종료 코드로 직접 끝낸다.
+    fn kill_launcher(&mut self);
+    /// timeout 안에 launcher 종료를 관측하면 그 시각(now 기준). 못 보면 None.
+    fn wait_launcher(&mut self, timeout: Duration) -> Option<Duration>;
+    /// at까지 관측만 한다.
+    fn sleep_until(&mut self, at: Duration);
+    /// 정지 순서의 첫 단계(Worker 정지)를 시작한다.
+    fn stop_worker(&mut self);
+}
+
+/// plan §2-23 g: launcher를 끝내고 그 종료+[`LAUNCHER_EXIT_WINDOW`] 창(delay 안)이 끝날 때까지 관측만 한 뒤에야
+/// 정지 순서를 시작한다. launcher 종료를 delay 안에 못 보면 delay 끝까지 기다린다.
+pub fn launcher_kill_window(steps: &mut impl LauncherKill, delay: Duration) {
+    let started = steps.now();
+    steps.kill_launcher();
+    let limit = started + delay;
+    let end = steps
+        .wait_launcher(delay)
+        .map_or(limit, |exit| (exit + LAUNCHER_EXIT_WINDOW).min(limit));
+    steps.sleep_until(end);
+    steps.stop_worker();
 }
 
 /// Worker 출력은 전용 채널에서 protocol FrameReader가 길이·누계 검사 후 읽는다. 여기서 버퍼링하지 않는다.
@@ -176,7 +221,8 @@ pub trait Backend {
     /// probe 단계 관측(이미지 잠금·해시, 문자 드라이브)을 하고, 그 결과가 [D-4] 관문 인정표의 행과 일치하는지.
     /// None은 관측 실패이며 두 정책 모두 거부된다. 시험 정책은 행 일치를 요구하지 않는다.
     fn gate_row(&mut self) -> Option<bool>;
-    fn prepare(&mut self, policy: &Policy) -> Result<(), Fault>;
+    /// run_id는 Worker 생성 전 실행 디렉터리 확인(spec §5)에만 쓴다.
+    fn prepare(&mut self, policy: &Policy, run_id: &RunId) -> Result<(), Fault>;
     /// 고정 Worker 이미지만 payload 없이 생성한다. run_id는 Worker Hello의 귀속에만 쓴다.
     fn spawn_fixed_worker(
         &mut self,
@@ -337,6 +383,11 @@ impl<B: Backend> Sandbox<B> {
         &self.backend
     }
 
+    /// backend 설정(CLI `conformance`의 시험 정책 deny 목록 등)을 바꾼다. 감독 상태는 건드리지 않는다.
+    pub fn backend_mut(&mut self) -> &mut B {
+        &mut self.backend
+    }
+
     /// 지원 Host와 required 기능을 확인한다. 기능은 [D-4]대로 관문 인정표 행과 실행별 관측으로만 인정하며
     /// 하나라도 없으면 Worker를 만들지 않는다.
     pub fn probe(&mut self, required: &[Capability]) -> Result<Capabilities, SandboxError> {
@@ -418,7 +469,7 @@ impl<B: Backend> Sandbox<B> {
             return Err(error(ErrorCode::PolicyNotEnforceable, Stage::Prepared));
         }
         self.backend
-            .prepare(&policy)
+            .prepare(&policy, &run_id)
             .map_err(|f| fault(f, Stage::Prepared))?;
         Ok(PreparedSandbox {
             policy,
@@ -690,8 +741,13 @@ impl<B: Backend> Sandbox<B> {
         };
         let reap = self.backend.terminate(worker.process);
         self.active = self.active.saturating_sub(1);
-        let late = self.backend.now().saturating_sub(started) > deadline;
-        let cleanup = match (reap.process_gone, reap.resources_released) {
+        // 회수 deadline은 정지 순서가 돌아온 시점으로 판정한다. 그 뒤 확인의 소요 시간만으로 실패가 되지 않는다.
+        let late = reap.stopped_at.saturating_sub(started) > deadline;
+        let released = match reap.resources_released {
+            Some(true) if reap.checks > CHECK_BUDGET => None,
+            released => released,
+        };
+        let cleanup = match (reap.process_gone, released) {
             _ if late => Cleanup::Failed,
             (Some(true), Some(true)) => Cleanup::Verified,
             (Some(false), _) | (_, Some(false)) => Cleanup::Failed,

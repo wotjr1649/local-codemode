@@ -54,8 +54,8 @@ pub struct Key {
     pub arch: String,
 }
 
-/// 실행 시 대조에 쓰는 행 내용. 기록용 필드(관문 ledger·증거 해시·하위 트리 해시·Host 토큰 종류·상위 Job·승인
-/// 일시)는 형식만 검사하고 보관하지 않는다. 하위 트리 해시 `subtree_dacl_sha256`은 전체 검사 해시가 아니라
+/// 실행 시 대조에 쓰는 행 내용. 기록용 필드(관문 ledger·증거 해시·Host 토큰 종류·상위 Job·승인 일시)는 형식만
+/// 검사하고 보관하지 않는다. 하위 트리 해시 `subtree_dacl_sha256`은 전체 검사 해시가 아니라
 /// [`super::SubtreeScan::verdict_sha256`] 판정 해시다(spec §5).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Row {
@@ -64,6 +64,55 @@ pub struct Row {
     pub drive_types: Vec<String>,
     /// 정렬한 Worker 토큰 그룹·권한 집합(TokenFacts::gate_set 형식).
     pub worker_token: Vec<String>,
+    /// 하위 트리 판정 해시(hex).
+    pub subtree_dacl_sha256: String,
+    /// 판정 해시의 입력인 `deny_list`(plan §2-23 h): `readonly0`·`readonly1` 레이블 기준 줄, 정렬·중복 없음.
+    pub deny_list: Vec<String>,
+}
+
+/// 지속 잠금 `.local/runs/stale-gate-row`(plan §2-23 a·h). 있으면(파일·디렉터리·reparse·읽지 못함) 행이 없는
+/// 것과 같고 P0는 `MissingCapability`다. 덧붙이기만 하며 소유자만 지운다.
+pub const STALE_LATCH: &str = "stale-gate-row";
+
+fn stale_latch_path() -> Result<PathBuf, &'static str> {
+    Ok(repo_root()?.join(r".local\runs").join(STALE_LATCH))
+}
+
+/// 잠금이 있는가. 위치를 정하지 못하거나 상태를 읽지 못해도 있는 것으로 본다.
+pub fn stale_latched() -> bool {
+    stale_latch_path().map_or(true, |path| stale_present(&fs::symlink_metadata(path)))
+}
+
+/// 없음(NotFound)만 거짓이다. 파일·디렉터리·reparse·그 밖의 오류는 모두 있음이다.
+fn stale_present(meta: &io::Result<fs::Metadata>) -> bool {
+    !matches!(meta, Err(e) if e.kind() == io::ErrorKind::NotFound)
+}
+
+/// 덧붙일 한 줄: 행 키·행 판정 해시·새 판정 해시·시각만 담는다(경로·SID 없음).
+pub fn stale_line(key: &Key, row: &str, fresh: &str, unix_secs: u64) -> String {
+    format!(
+        "{}:{}:{}:{}.{}:{}\t{row}\t{fresh}\t{unix_secs}\n",
+        key.cli_sha256, key.worker_sha256, key.release, key.build, key.revision, key.arch
+    )
+}
+
+/// 잠금 파일 끝에 text를 덧붙인다. 없으면 만들고, 디렉터리·reparse면 쓰지 않고 오류다. 재시도하지 않는다.
+pub fn append_stale(text: &str) -> io::Result<()> {
+    let path = stale_latch_path().map_err(io::Error::other)?;
+    if let Some(runs) = path.parent() {
+        fs::create_dir_all(runs)?;
+    }
+    let mut file = OpenOptions::new()
+        .append(true)
+        .create(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&path)?;
+    let meta = file.metadata()?;
+    if meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::Error::other("stale latch is not a plain file"));
+    }
+    io::Write::write_all(&mut file, text.as_bytes())?;
+    file.sync_all()
 }
 
 /// probe 관측 요약(doctor·conformance 보고용). 값이 없으면 관측하지 못한 것이다.
@@ -115,7 +164,13 @@ pub(super) fn probe(host: &HostFacts) -> (ProbeFacts, Option<Images>, Option<Row
     facts.key = key(host, &images);
     let types: Vec<&str> = drives.iter().map(|(_, kind)| *kind).collect();
     facts.drives = drives;
-    let row = load_table().and_then(|(sha, bytes)| {
+    // plan §2-23 h (3): 지속 잠금이 있으면 유효한 행이 없을 때와 같다(MissingCapability).
+    let row = if stale_latched() {
+        Err("stale gate row latch present")
+    } else {
+        Ok(())
+    };
+    let row = row.and_then(|()| load_table()).and_then(|(sha, bytes)| {
         facts.table_sha256 = Some(sha);
         let rows = parse_table(&bytes)?;
         let key = facts.key.as_ref().ok_or("host key unavailable")?;
@@ -395,6 +450,7 @@ fn row(value: &Json) -> Option<Row> {
         drives,
         token,
         subtree,
+        deny_list,
         gates,
         kinds,
         parent,
@@ -407,6 +463,7 @@ fn row(value: &Json) -> Option<Row> {
             "drive_types",
             "worker_token",
             "subtree_dacl_sha256",
+            "deny_list",
             "gates",
             "host_token_kinds",
             "parent_job",
@@ -454,7 +511,26 @@ fn row(value: &Json) -> Option<Row> {
         key,
         drive_types: set(drives, |d| DRIVE_TYPES.contains(&d)).filter(|d| !d.is_empty())?,
         worker_token: set(token, token_entry)?,
+        subtree_dacl_sha256: sha(subtree)?,
+        deny_list: deny_list_value(deny_list)?,
     })
+}
+
+/// 행의 `deny_list`: 정렬·중복 없는 문자열 배열이고, 줄마다 P0가 다시 여는 두 루트(`readonly0`·`readonly1`)
+/// 레이블 기준이어야 한다(절대 경로·`..`·모르는 레이블은 거부).
+fn deny_list_value(value: &Json) -> Option<Vec<String>> {
+    let Json::Array(items) = value else {
+        return None;
+    };
+    let roots = ["readonly0".to_owned(), "readonly1".to_owned()];
+    let list: Vec<String> = items
+        .iter()
+        .map(|item| match item {
+            Json::String(s) if policy::listed_path(s, &roots).is_some() => Some(s.clone()),
+            _ => None,
+        })
+        .collect::<Option<_>>()?;
+    list.windows(2).all(|w| w[0] < w[1]).then_some(list)
 }
 
 static NULL: Json = Json::Null;
@@ -549,7 +625,7 @@ mod tests {
             })
             .collect();
         let mut text = format!(
-            r#"{{"version":1,"rows":[{{"key":{{"cli_sha256":"{H1}","worker_sha256":"{H2}","release":"25H2","build":26200,"revision":9300,"arch":"x64"}},"edition":"Professional","drive_types":["fixed","removable"],"worker_token":["group:S-1-1-0:0x00000007","privilege:SeChangeNotifyPrivilege:0x00000003"],"subtree_dacl_sha256":"{H2}","gates":[{}],"host_token_kinds":["default","full"],"parent_job":false,"approved_at":"2026-12-04T10:00:00+09:00"}}]}}"#,
+            r#"{{"version":1,"rows":[{{"key":{{"cli_sha256":"{H1}","worker_sha256":"{H2}","release":"25H2","build":26200,"revision":9300,"arch":"x64"}},"edition":"Professional","drive_types":["fixed","removable"],"worker_token":["group:S-1-1-0:0x00000007","privilege:SeChangeNotifyPrivilege:0x00000003"],"subtree_dacl_sha256":"{H2}","deny_list":["readonly1\\config","readonly1\\drivers\\x.sys"],"gates":[{}],"host_token_kinds":["default","full"],"parent_job":false,"approved_at":"2026-12-04T10:00:00+09:00"}}]}}"#,
             gates.join(",")
         );
         edit(&mut text);
@@ -701,6 +777,60 @@ mod tests {
             "gate table is not strict JSON"
         );
         assert_eq!(parse_table(br#"{"version":1,"rows":[]}"#).unwrap(), []);
+    }
+
+    /// plan §2-23 h (2): 행 parser는 정확히 새 키 `deny_list`만 더 받는다. 값은 정렬·중복 없는 P0 레이블(`readonly0`·
+    /// `readonly1`) 기준 줄이고 판정 해시와 함께 보관한다.
+    #[test]
+    fn deny_list_is_the_only_new_row_key_and_is_validated() {
+        let rows = parse_table(&table(|_| {})).unwrap();
+        assert_eq!(rows[0].subtree_dacl_sha256, H2);
+        assert_eq!(
+            rows[0].deny_list,
+            [r"readonly1\config", r"readonly1\drivers\x.sys"]
+        );
+        let list = r#""deny_list":["readonly1\\config","readonly1\\drivers\\x.sys"]"#;
+        let empty = table(|t| *t = t.replacen(list, r#""deny_list":[]"#, 1));
+        assert!(parse_table(&empty).unwrap()[0].deny_list.is_empty());
+        for to in [
+            "",
+            r#""deny_list":["readonly1\\drivers\\x.sys","readonly1\\config"]"#,
+            r#""deny_list":["readonly1\\config","readonly1\\config"]"#,
+            r#""deny_list":["C:\\Windows\\System32\\config"]"#,
+            r#""deny_list":["readonly1\\..\\config"]"#,
+            r#""deny_list":["readonly2\\listed-deny.txt"]"#,
+            r#""deny_list":"readonly1\\config""#,
+            r#""deny_list":[1]"#,
+        ] {
+            let bad = table(|t| {
+                *t = if to.is_empty() {
+                    t.replacen(&format!("{list},"), "", 1)
+                } else {
+                    t.replacen(list, to, 1)
+                }
+            });
+            assert_ne!(bad, table(|_| {}), "{to}");
+            assert_eq!(
+                parse_table(&bad).unwrap_err(),
+                "gate table row schema",
+                "{to}"
+            );
+        }
+        let extra = table(|t| *t = t.replacen(list, &format!(r#"{list},"deny_extra":[]"#), 1));
+        assert_eq!(parse_table(&extra).unwrap_err(), "gate table row schema");
+    }
+
+    /// plan §2-23 a·h: stale-gate-row는 없음(NotFound)일 때만 없는 것이다. 파일·디렉터리·읽지 못함은 있음이다. 줄에는
+    /// 행 키·두 해시·시각만 있다.
+    #[test]
+    fn stale_latch_presence_and_line_follow_the_cleanup_latch_rule() {
+        assert!(!stale_present(&Err(io::ErrorKind::NotFound.into())));
+        assert!(stale_present(&Err(io::ErrorKind::PermissionDenied.into())));
+        assert!(stale_present(&Err(io::Error::from_raw_os_error(5))));
+        assert!(stale_present(&fs::symlink_metadata(std::env::temp_dir())));
+        assert_eq!(STALE_LATCH, "stale-gate-row");
+        let line = stale_line(&current(), "r", "f", 7);
+        assert_eq!(line, format!("{H1}:{H2}:25H2:26200.9300:x64\tr\tf\t7\n"));
     }
 
     #[test]

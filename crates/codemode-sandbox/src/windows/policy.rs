@@ -10,6 +10,7 @@ use std::os::windows::fs::MetadataExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::ptr::{null, null_mut};
+use std::time::Instant;
 
 use mxc_sdk::v1::configs::ProcessContainerConfig;
 use mxc_sdk::v1::{
@@ -31,7 +32,7 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::Storage::FileSystem::{
     CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
-    FILE_GENERIC_WRITE, GetLogicalDriveStringsW, OPEN_EXISTING,
+    FILE_GENERIC_WRITE, FILE_SHARE_READ, GetLogicalDriveStringsW, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
@@ -60,9 +61,14 @@ pub fn worker_image() -> io::Result<PathBuf> {
 }
 
 /// 호출 시점의 OS 상태로 요청을 만든다. 조립할 수 없거나 다시 여는 이미지 디렉터리를 앱 패키지가 바꿀 수
-/// 있으면 거부한다(D-2, D-3). readonly_test는 file-canary 시험 정책에서만 참이다(spec §4).
+/// 있으면 거부한다(D-2, D-3). readonly_test는 file-canary 시험 정책에서만 참이다(spec §4). listed는 Host가 넘긴
+/// 목록 파일의 줄(plan §2-23 h)이며 루트 거부 뒤에 그 순서대로 `deniedPaths`에 더한다.
 /// 정책상 강제할 수 없는 거부는 ErrorKind::Unsupported, 그 밖의 오류는 준비 실패다.
-pub fn worker_request(run_id: &RunId, readonly_test: bool) -> io::Result<ContainerRequest> {
+pub fn worker_request(
+    run_id: &RunId,
+    readonly_test: bool,
+    listed: &[String],
+) -> io::Result<ContainerRequest> {
     let image = worker_image()?;
     let test = readonly_test
         .then(|| readonly_test_dir(run_id))
@@ -74,8 +80,15 @@ pub fn worker_request(run_id: &RunId, readonly_test: bool) -> io::Result<Contain
         ),
         None => None,
     };
-    let request = request(&image, &windows_dir()?, volume_roots()?, run_id, test_str)
-        .ok_or_else(|| refuse("worker request cannot be built"))?;
+    let request = request(
+        &image,
+        &windows_dir()?,
+        volume_roots()?,
+        run_id,
+        test_str,
+        listed,
+    )
+    .ok_or_else(|| refuse("worker request cannot be built"))?;
     // 다시 연 모든 경로(이미지 디렉터리·System32 등)와 Worker 이미지 파일의 최상위 DACL을 실행마다 본다(spec §4).
     // 하위 트리는 관문 때 subtree_dacl_scan으로 한 번 본다.
     let reopened = request.filesystem.iter().flat_map(|f| &f.readonly_paths);
@@ -168,6 +181,9 @@ fn protected_sddl(capability: &str) -> String {
 }
 /// 지우지 못한 합성 디렉터리를 좁히는 DACL: 소유자만(하위 상속).
 const OWNER_ONLY_SDDL: &str = "D:P(A;OICI;FA;;;OW)";
+/// 제품 SDDL 상수(시험 canary 제외). spec §5에 따라 앱 패키지 그룹·ALL RESTRICTED·capability SID에 권한을 주지 않는다.
+#[cfg(test)]
+const PRODUCT_SDDL: [&str; 2] = [OWNER_ONLY_SDDL, LIST_FILE_SDDL];
 
 /// 앱 패키지에 쓰기를 허용하는 새 디렉터리 `.local\runs\RUN_ID\NAME`을 만들고 그 경로를 돌려준다(spec §4 readonly
 /// 재개방 강제 확인용). 이미 있으면 실패하므로 기존 디렉터리의 ACL은 바꾸지 않는다. 실제 DACL이 그 쓰기를 허용하지
@@ -458,8 +474,9 @@ pub struct SubtreeScan {
 }
 
 impl SubtreeScan {
-    /// 판정 해시(spec §5): 앱 패키지 쓰기·읽지 못한·refused·reparse 목록만의 SHA-256(hex). 관문 인정표 행의
-    /// `subtree_dacl_sha256`에는 이 값을 쓴다. 목록 밖 ACE 변화에는 바뀌지 않는다.
+    /// 판정 해시(spec §5, plan §2-20 e·§2-23 h): 앱 패키지 쓰기·읽지 못한·refused·reparse 목록과 `deny_list`만의
+    /// SHA-256(hex). 관문 인정표 행의 `subtree_dacl_sha256`에는 이 값을 쓴다. 목록마다 경로순으로 정렬해 해시하므로
+    /// 행의 `deny_list` 항목만 다시 읽어도 같은 값을 다시 만들 수 있다. 목록 밖 ACE 변화에는 바뀌지 않는다.
     pub fn verdict_sha256(&self) -> io::Result<String> {
         let mut lines = Vec::new();
         let lists = [
@@ -469,11 +486,30 @@ impl SubtreeScan {
             ("reparse", &self.reparse_entries),
         ];
         for (kind, list) in lists {
+            let mut list: Vec<&(String, String)> = list.iter().collect();
+            list.sort();
             for (path, detail) in list {
                 lines.extend(format!("{kind}\t{path}\t{detail}\n").bytes());
             }
         }
+        for path in self.deny_list() {
+            lines.extend(format!("deny\t{path}\n").bytes());
+        }
         Ok(super::gate::hex(&super::gate::sha256(&lines)?))
+    }
+
+    /// `deny_list`(plan §2-23 h): modifiable·unreadable 목록의 경로(다시 연 루트 레이블 기준)를 합쳐 정렬·중복
+    /// 제거한 결정적 값. doctor와 B-05 재검사가 같은 값을 다시 만든다.
+    pub fn deny_list(&self) -> Vec<String> {
+        let mut list: Vec<String> = self
+            .modifiable_entries
+            .iter()
+            .chain(&self.unreadable_entries)
+            .map(|(path, _)| path.clone())
+            .collect();
+        list.sort();
+        list.dedup();
+        list
     }
 }
 
@@ -482,10 +518,15 @@ const SCAN_MAX_ENTRIES: u64 = 250_000;
 const SCAN_MAX_DEPTH: usize = 64;
 
 /// PSEC 요청이 다시 여는 읽기 전용 경로(이미지 디렉터리·System32 등) 아래를 재귀로 읽기만 한다. link·reparse는
-/// 따라가지 않고 건너뛴다.
+/// 따라가지 않고 건너뛴다. 시간 제한 없이 끝까지 본다(doctor).
 /// shortcut: 열거와 DACL 조회 사이의 교체(TOCTOU)는 막지 않는다. 증거 기록용이며 실행 중 쓰기 차단은 N-02의
 /// readonly 재개방 강제에 기댄다.
 pub fn subtree_dacl_scan() -> io::Result<SubtreeScan> {
+    subtree_dacl_scan_until(None)
+}
+
+/// [`subtree_dacl_scan`]과 같되 deadline을 넘기면 결과가 불완전하므로 TimedOut 오류다(plan §2-23 a 시험 정책 예산).
+pub fn subtree_dacl_scan_until(deadline: Option<Instant>) -> io::Result<SubtreeScan> {
     let roots = readonly_paths(&worker_image()?, &windows_dir()?)
         .ok_or_else(|| refuse("reopened paths cannot be built"))?;
     // spec §5: §3 capability SID의 쓰기도 앱 패키지 그룹과 같이 센다. 계산하지 못하면 검사 오류(blocked)다.
@@ -496,7 +537,7 @@ pub fn subtree_dacl_scan() -> io::Result<SubtreeScan> {
     for (i, root) in roots.iter().enumerate() {
         let (tag, root) = (format!("readonly{i}"), Path::new(root));
         scan_entry(root, &tag, &capability, &mut scan, &mut lines);
-        walk(root, &tag, &capability, 0, &mut scan, &mut lines)?;
+        walk(root, &tag, &capability, 0, deadline, &mut scan, &mut lines)?;
     }
     scan.sha256 = super::gate::hex(&super::gate::sha256(&lines)?);
     Ok(scan)
@@ -507,28 +548,19 @@ fn walk(
     rel: &str,
     capability: &str,
     depth: usize,
+    deadline: Option<Instant>,
     scan: &mut SubtreeScan,
     lines: &mut Vec<u8>,
 ) -> io::Result<()> {
     if depth >= SCAN_MAX_DEPTH {
         return Err(io::Error::other("subtree deeper than the scan limit"));
     }
-    let listed = fs::read_dir(dir).and_then(|entries| entries.collect::<io::Result<Vec<_>>>());
-    let mut entries = match listed {
+    let mut entries = match list_dir(dir) {
         Ok(entries) => entries,
         // 최상위 목록을 못 읽으면 검사 자체가 성립하지 않는다.
         Err(e) if depth == 0 => return Err(e),
         Err(e) => {
-            lines.extend(format!("{rel}\t!list {}\n", os_error(&e)).bytes());
-            // 바로 앞 scan_entry가 이 디렉터리의 DACL도 읽지 못했으면 이미 셌다. 경로마다 한 번만 센다(spec §9).
-            if scan
-                .unreadable_entries
-                .last()
-                .is_none_or(|(path, _)| path != rel)
-            {
-                scan.unreadable += 1;
-                scan.unreadable_entries.push((rel.to_owned(), os_error(&e)));
-            }
+            list_unreadable(rel, &e, scan, lines);
             return Ok(());
         }
     };
@@ -537,6 +569,12 @@ fn walk(
         scan.entries += 1;
         if scan.entries > SCAN_MAX_ENTRIES {
             return Err(io::Error::other("subtree larger than the scan limit"));
+        }
+        if deadline.is_some_and(|d| Instant::now() > d) {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "subtree scan over budget",
+            ));
         }
         let rel = format!("{rel}\\{}", entry.file_name().to_string_lossy());
         // DirEntry 메타데이터는 열거 결과이며 link를 따라가지 않는다.
@@ -550,10 +588,28 @@ fn walk(
         let path = entry.path();
         scan_entry(&path, &rel, capability, scan, lines);
         if meta.is_dir() {
-            walk(&path, &rel, capability, depth + 1, scan, lines)?;
+            walk(&path, &rel, capability, depth + 1, deadline, scan, lines)?;
         }
     }
     Ok(())
+}
+
+fn list_dir(dir: &Path) -> io::Result<Vec<fs::DirEntry>> {
+    fs::read_dir(dir).and_then(|entries| entries.collect())
+}
+
+/// 디렉터리 목록을 읽지 못한 항목을 남긴다. 바로 앞 scan_entry가 이 디렉터리의 DACL도 읽지 못했으면 이미 셌다.
+/// 경로마다 한 번만 센다(spec §9).
+fn list_unreadable(rel: &str, e: &io::Error, scan: &mut SubtreeScan, lines: &mut Vec<u8>) {
+    lines.extend(format!("{rel}\t!list {}\n", os_error(e)).bytes());
+    if scan
+        .unreadable_entries
+        .last()
+        .is_none_or(|(path, _)| path != rel)
+    {
+        scan.unreadable += 1;
+        scan.unreadable_entries.push((rel.to_owned(), os_error(e)));
+    }
 }
 
 /// 한 항목의 DACL을 한 줄로 남기고 판정을 센다.
@@ -567,7 +623,8 @@ fn scan_entry(
     record_entry(dacl_aces(path), rel, capability, scan, lines);
 }
 
-/// 읽은 DACL(또는 오류)을 한 줄로 남기고 판정을 센다. 앱 패키지 그룹·capability SID 쓰기는 modifiable이다.
+/// 읽은 DACL(또는 오류)을 한 줄로 남기고 판정을 센다. 앱 패키지 그룹·capability SID 쓰기는 modifiable이고, 그
+/// 목록의 상세는 판정 투영(plan §2-23 h: 그 SID들의 쓰기 ACE)뿐이라 무관한 ACE 변화는 판정 해시를 바꾸지 않는다.
 fn record_entry(
     aces: io::Result<Vec<Ace>>,
     rel: &str,
@@ -577,17 +634,22 @@ fn record_entry(
 ) {
     let line = match aces {
         Ok(aces) => {
-            let modifiable = container_can_modify(&aces, capability);
-            let aces: Vec<String> = aces
-                .iter()
-                .map(|(kind, sid, mask)| format!("{kind}:{sid}:{mask:#x}"))
-                .collect();
-            let aces = aces.join(";");
-            if modifiable {
+            let ace_text = |list: &mut dyn Iterator<Item = &Ace>| {
+                list.map(|(kind, sid, mask)| format!("{kind}:{sid}:{mask:#x}"))
+                    .collect::<Vec<_>>()
+                    .join(";")
+            };
+            if container_can_modify(&aces, capability) {
+                let sids = [APP_PACKAGES[0], APP_PACKAGES[1], capability];
+                let projection = ace_text(
+                    &mut aces
+                        .iter()
+                        .filter(|a| grants_modify(std::slice::from_ref(a), &sids)),
+                );
                 scan.modifiable += 1;
-                scan.modifiable_entries.push((rel.to_owned(), aces.clone()));
+                scan.modifiable_entries.push((rel.to_owned(), projection));
             }
-            aces
+            ace_text(&mut aces.iter())
         }
         Err(e) if e.kind() == io::ErrorKind::Unsupported => {
             scan.refused += 1;
@@ -610,6 +672,105 @@ fn os_error(e: &io::Error) -> String {
 
 fn refuse(reason: &str) -> io::Error {
     io::Error::new(io::ErrorKind::Unsupported, reason)
+}
+
+/// ACCESS_ALLOWED_CALLBACK_ACE_TYPE(winnt.h). grants.rs처럼 콜백 허용 ACE도 허용으로 센다.
+const ACCESS_ALLOWED_CALLBACK_ACE_TYPE: u32 = 9;
+
+/// 허용 ACE(콜백 포함)가 앱 패키지 그룹·ALL RESTRICTED·spec §3 capability SID에 권한을 준다(권한 종류와 무관, spec §5
+/// IPC·상속).
+fn grants_container(aces: &[Ace], capability: &str) -> bool {
+    aces.iter().any(|(kind, sid, _)| {
+        matches!(
+            *kind,
+            ACCESS_ALLOWED_ACE_TYPE | ACCESS_ALLOWED_CALLBACK_ACE_TYPE
+        ) && APP_PACKAGES
+            .iter()
+            .chain([&capability])
+            .any(|s| s.eq_ignore_ascii_case(sid))
+    })
+}
+
+/// 실행 디렉터리 판정(plan §2-23 c): 항목마다 (상대 경로, DACL). file-canary 시험 정책(readonly_test)에서만 시험
+/// 디렉터리 `deny`·`ro`와 그 아래를 뺀다. P0와 다른 정책은 빼지 않는다. 그런 허용이 있거나 DACL을 읽지 못하면
+/// 정책상 강제할 수 없다(Unsupported → PolicyNotEnforceable).
+fn run_dir_clean(
+    entries: impl IntoIterator<Item = (String, io::Result<Vec<Ace>>)>,
+    capability: &str,
+    readonly_test: bool,
+) -> io::Result<()> {
+    for (rel, aces) in entries {
+        let top = rel.split('\\').next().unwrap_or_default();
+        if readonly_test && is_test_dir(top) {
+            continue;
+        }
+        let aces = aces.map_err(|_| refuse("run directory DACL unreadable"))?;
+        if grants_container(&aces, capability) {
+            return Err(refuse("run directory grants app packages"));
+        }
+    }
+    Ok(())
+}
+
+/// Worker 생성 전 실행 디렉터리 `.local\runs\RUN_ID`의 유효 ACE 확인(spec §5 IPC·상속, plan §2-23 c). 디렉터리가 아직
+/// 없으면 그것이 상속할 가장 가까운 기존 상위(`.local\runs`, `.local`)를 본다. link·reparse 항목은 따라가지 않는다.
+pub fn run_dir_grants_ok(run_id: &RunId, readonly_test: bool) -> io::Result<()> {
+    let capability = super::process::agentic_capability_sid()
+        .map_err(|_| refuse("capability SID cannot be derived"))?;
+    let local = super::gate::repo_root().map_err(refuse)?.join(".local");
+    let runs = local.join("runs");
+    let run = runs.join(run_id.as_str());
+    let mut entries = Vec::new();
+    match fs::symlink_metadata(&run) {
+        Ok(_) => {
+            entries.push((String::new(), dacl_aces(&run)));
+            run_dir_entries(&run, "", readonly_test, &mut entries)?;
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let parent = if runs.exists() { runs } else { local };
+            entries.push((String::new(), dacl_aces(&parent)));
+        }
+        Err(_) => return Err(refuse("run directory unreadable")),
+    }
+    run_dir_clean(entries, &capability, readonly_test)
+}
+
+/// file-canary 시험 디렉터리(`deny`·`ro`) 이름.
+fn is_test_dir(name: &str) -> bool {
+    APP_WRITABLE_DIRS
+        .iter()
+        .any(|d| d.eq_ignore_ascii_case(name))
+}
+
+/// dir 아래 항목의 (상대 경로, DACL). readonly_test면 최상위 `deny`·`ro` 안으로, 어느 정책이든 link·reparse 항목
+/// 안으로는 들어가지 않는다.
+fn run_dir_entries(
+    dir: &Path,
+    rel: &str,
+    readonly_test: bool,
+    out: &mut Vec<(String, io::Result<Vec<Ace>>)>,
+) -> io::Result<()> {
+    let listed = fs::read_dir(dir).map_err(|_| refuse("run directory unreadable"))?;
+    for entry in listed {
+        let entry = entry.map_err(|_| refuse("run directory unreadable"))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if readonly_test && rel.is_empty() && is_test_dir(&name) {
+            continue;
+        }
+        let rel = if rel.is_empty() {
+            name
+        } else {
+            format!("{rel}\\{name}")
+        };
+        let meta = entry
+            .metadata()
+            .map_err(|_| refuse("run directory unreadable"))?;
+        out.push((rel.clone(), dacl_aces(&entry.path())));
+        if meta.is_dir() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+            run_dir_entries(&entry.path(), &rel, readonly_test, out)?;
+        }
+    }
+    Ok(())
 }
 
 /// path의 DACL에 sid의 ACE가 있는가(spec §6 (3)). 지워질 수 있는 실행 디렉터리(absent_ok)만 없으면 ACE도 없다고
@@ -744,20 +905,26 @@ fn readonly_paths(worker: &Path, windows: &Path) -> Option<Vec<String>> {
     ])
 }
 
-/// 순수 조립. 상대 경로·드라이브 루트의 이미지·비UTF-8 경로·빈 거부 목록·상대 시험 경로는 None이다.
+/// 순수 조립. 상대 경로·드라이브 루트의 이미지·비UTF-8 경로·빈 거부 목록·상대 시험 경로·알 수 없는 목록 줄은 None이다.
 /// Worker 인자는 Hello 귀속용 run ID 하나뿐이다. test는 file-canary에서만 더하는 readonly 시험 경로다(spec §4).
+/// listed의 각 줄은 그 순번의 다시 연 경로 기준으로 풀어 루트 뒤에 deny한다(plan §2-23 a·h).
 pub fn request(
     worker: &Path,
     windows: &Path,
     roots: Vec<String>,
     run_id: &RunId,
     test: Option<&str>,
+    listed: &[String],
 ) -> Option<ContainerRequest> {
     if roots.is_empty() || test.is_some_and(|t| !Path::new(t).is_absolute()) {
         return None;
     }
     let mut readonly = readonly_paths(worker, windows)?;
     readonly.extend(test.map(str::to_owned));
+    let mut denied = roots;
+    for line in listed {
+        denied.push(listed_path(line, &readonly)?);
+    }
     let (image, dir) = (worker.to_str()?, readonly[0].clone());
     let mut config = ProcessContainerConfig::default();
     config.learning_mode = false;
@@ -768,7 +935,7 @@ pub fn request(
         filesystem: Some(FilesystemPolicy {
             readwrite_paths: Vec::new(),
             readonly_paths: readonly,
-            denied_paths: roots,
+            denied_paths: denied,
             clear_policy_on_exit: None,
         }),
         network: Some(NetworkPolicy {
@@ -824,6 +991,239 @@ pub fn volume_roots() -> io::Result<Vec<String>> {
         .collect()
 }
 
+/// file-canary 시험 정책에서만 더하는 고정 OS 파일(spec §9 N-02): `readonly1`(System32) 기준 `drivers\etc\hosts`.
+pub const HOSTS_ENTRY: &str = r"readonly1\drivers\etc\hosts";
+/// file-canary 시험 정책 목록의 맨 뒤 항목: `readonly2`(`ro` 시험 경로) 기준 AAP 쓰기 허용 canary.
+pub const LISTED_DENY_ENTRY: &str = r"readonly2\listed-deny.txt";
+
+/// file-canary 시험 정책의 deny 목록(plan §2-23 b): 검사에서 나온 전체 목록, 이 case 전용 `hosts`, 맨 뒤에
+/// `ro\listed-deny.txt`. `ro` 안에서는 그 파일 하나만 deny하고 기존 canary는 넣지 않는다.
+pub fn file_canary_deny_list(scan: Vec<String>) -> Vec<String> {
+    let mut list = scan;
+    if !list.iter().any(|e| e == HOSTS_ENTRY) {
+        list.push(HOSTS_ENTRY.to_owned());
+    }
+    list.retain(|e| e != LISTED_DENY_ENTRY);
+    list.push(LISTED_DENY_ENTRY.to_owned());
+    list
+}
+
+/// 목록 한 줄(다시 연 루트 레이블 `readonlyN` + 선택적 상대 경로)을 절대 경로로 바꾼다(plan §2-23 h). 알려진
+/// 레이블(readonly의 순번)만 받고, 절대 경로·`..`·`.`·빈 구성 요소·`/`·`:`·NUL이 있으면 None이다.
+pub fn listed_path(line: &str, readonly: &[String]) -> Option<String> {
+    let (label, rest) = match line.split_once('\\') {
+        Some((label, rest)) => (label, Some(rest)),
+        None => (line, None),
+    };
+    let index = label.strip_prefix("readonly")?;
+    if index.is_empty()
+        || !index.bytes().all(|b| b.is_ascii_digit())
+        || (index.len() > 1 && index.starts_with('0'))
+    {
+        return None;
+    }
+    let root = readonly.get(index.parse::<usize>().ok()?)?;
+    let Some(rest) = rest else {
+        return Some(root.clone());
+    };
+    let bad = |c: char| matches!(c, '/' | ':' | '\0');
+    if rest
+        .split('\\')
+        .any(|part| part.is_empty() || part == "." || part == ".." || part.contains(bad))
+    {
+        return None;
+    }
+    Some(format!("{root}\\{rest}"))
+}
+
+/// 목록 레이블이 가리키는 다시 연 경로: readonly_paths와, 시험 정책이면 그 `ro` 시험 경로(readonly2).
+pub fn reopened_roots(test: Option<&RunId>) -> io::Result<Vec<String>> {
+    let mut roots = readonly_paths(&worker_image()?, &windows_dir()?)
+        .ok_or_else(|| refuse("reopened paths cannot be built"))?;
+    if let Some(run_id) = test {
+        let dir = readonly_test_dir(run_id)?;
+        roots.push(
+            dir.to_str()
+                .ok_or_else(|| refuse("test path is not UTF-8"))?
+                .to_owned(),
+        );
+    }
+    Ok(roots)
+}
+
+/// 목록 항목마다 판정 투영(plan §2-23 h: 앱 패키지 그룹·ALL RESTRICTED·§3 capability SID의 쓰기 ACE와 읽힘·없음
+/// 상태)을 하위 트리 검사와 같은 규칙으로 다시 읽는다. 결과의 판정 해시가 행과 같으면 차이가 없다. 사라졌거나 새로
+/// 읽지 못하게 된 항목, 더는 쓰기 가능하지 않은 항목, reparse가 된 항목은 해시를 바꾼다. 무관한 ACE는 바꾸지 않는다.
+pub fn listed_scan(list: &[String], roots: &[String]) -> io::Result<SubtreeScan> {
+    let capability = super::process::agentic_capability_sid()
+        .map_err(|_| refuse("capability SID cannot be derived"))?;
+    let (mut scan, mut lines) = (SubtreeScan::default(), Vec::new());
+    for line in list {
+        let path = listed_path(line, roots).ok_or_else(|| refuse("unknown deny list entry"))?;
+        project_entry(Path::new(&path), line, &capability, &mut scan, &mut lines);
+    }
+    Ok(scan)
+}
+
+/// 항목 하나를 walk와 같은 규칙으로 본다: reparse면 reparse 목록, 아니면 DACL을 읽고 디렉터리면 목록도 읽는다.
+fn project_entry(
+    path: &Path,
+    rel: &str,
+    capability: &str,
+    scan: &mut SubtreeScan,
+    lines: &mut Vec<u8>,
+) {
+    let meta = fs::symlink_metadata(path);
+    if meta
+        .as_ref()
+        .is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+    {
+        scan.reparse_skipped += 1;
+        scan.reparse_entries.push((rel.to_owned(), String::new()));
+        return;
+    }
+    scan_entry(path, rel, capability, scan, lines);
+    if meta.is_ok_and(|m| m.is_dir())
+        && let Err(e) = list_dir(path)
+    {
+        list_unreadable(rel, &e, scan, lines);
+    }
+}
+
+/// launcher에 넘기는 목록 파일 이름(plan §2-23 h). `.local\runs\RUN_ID\` 아래 고정 이름이다.
+pub const DENY_LIST_FILE: &str = "deny-list.txt";
+/// 목록 파일의 보호된(상속 차단) 소유자 전용 DACL.
+const LIST_FILE_SDDL: &str = "D:P(A;;FA;;;OW)";
+/// 목록 파일 크기 상한. 넘으면 읽지 않고 거부한다.
+const LIST_FILE_MAX: u64 = 4 << 20;
+
+/// `<저장소 루트>\.local\runs\RUN_ID\deny-list.txt`. 루트는 실행 중인 이미지로만 정한다(D-4).
+pub fn deny_list_path(run_id: &RunId) -> io::Result<PathBuf> {
+    Ok(super::gate::repo_root()
+        .map_err(refuse)?
+        .join(r".local\runs")
+        .join(run_id.as_str())
+        .join(DENY_LIST_FILE))
+}
+
+/// 목록 파일 내용: 한 줄에 한 항목, 각 줄 끝에 줄바꿈.
+pub fn deny_list_bytes(list: &[String]) -> Vec<u8> {
+    list.iter().flat_map(|l| l.bytes().chain(*b"\n")).collect()
+}
+
+/// Host: launcher를 띄우기 전에 목록 파일을 보호된 소유자 전용 DACL로 새로 쓰고 (SHA-256 hex, 실행 디렉터리를
+/// 이 호출이 만들었는지)를 돌려준다. 이미 있으면 실패한다(CREATE_NEW). runs·실행 디렉터리가 link·reparse면 거부한다.
+pub fn write_deny_list(run_id: &RunId, list: &[String]) -> io::Result<(String, bool)> {
+    let path = deny_list_path(run_id)?;
+    let run = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let runs = run.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let local = runs.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    // residue-snapshot.ps1처럼 .local부터 실행 디렉터리까지 어느 단계도 link·reparse를 지나지 않아야 한다.
+    plain_dir(local)?;
+    match fs::create_dir(runs) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+        _ => {}
+    }
+    plain_dir(runs)?;
+    let made = match fs::create_dir(run) {
+        Ok(()) => true,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => false,
+        Err(e) => return Err(e),
+    };
+    plain_dir(run)?;
+    let bytes = deny_list_bytes(list);
+    let mut created = false;
+    let written = (|| {
+        let sd = Sd::new(LIST_FILE_SDDL)?;
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd.0,
+            bInheritHandle: 0,
+        };
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        // SAFETY: NUL로 끝나는 경로와, 호출 동안 살아 있는 기술자를 담은 지역 구조체만 넘긴다. CREATE_NEW라 기존
+        // 파일은 열지 않고, 공유 없이 상속되지 않는 핸들을 받는다.
+        let raw = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                FILE_GENERIC_WRITE,
+                0,
+                &attributes,
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL,
+                null_mut(),
+            )
+        };
+        if raw == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        created = true;
+        let mut file = fs::File::from(super::owned(raw)?);
+        io::Write::write_all(&mut file, &bytes)?;
+        file.sync_all()
+    })();
+    if let Err(e) = written {
+        // 이 호출이 만든 파일만 지운다.
+        if created {
+            let _ = fs::remove_file(&path);
+        }
+        if made {
+            let _ = fs::remove_dir(run);
+        }
+        return Err(e);
+    }
+    Ok((super::gate::hex(&super::gate::sha256(&bytes)?), made))
+}
+
+/// launcher: 목록 파일을 공유 쓰기·삭제 없이 한 번 열어 그 핸들로 reparse를 확인하고, 한 번 읽은 같은 버퍼로 해시하고
+/// 파싱한다(plan §2-23 h). 없음·읽지 못함·reparse·크기 초과·해시 불일치는 모두 정책상 강제할 수 없는 거부다.
+pub fn read_deny_list(run_id: &RunId, sha256: &str) -> io::Result<Vec<String>> {
+    read_list_file(&deny_list_path(run_id)?, sha256)
+}
+
+fn read_list_file(path: &Path, sha256: &str) -> io::Result<Vec<String>> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let unusable = |_| refuse("deny list file is unusable");
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(unusable)?;
+    let meta = file.metadata().map_err(unusable)?;
+    if !list_file_ok(meta.is_file(), meta.file_attributes()) {
+        return Err(refuse("deny list file is not a plain file"));
+    }
+    let mut bytes = Vec::new();
+    io::Read::read_to_end(&mut io::Read::take(file, LIST_FILE_MAX + 1), &mut bytes)
+        .map_err(unusable)?;
+    parse_deny_list(&bytes, sha256)
+}
+
+/// 연 핸들이 reparse가 아닌 보통 파일이다.
+fn list_file_ok(is_file: bool, attributes: u32) -> bool {
+    is_file && attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
+}
+
+/// 읽은 버퍼의 SHA-256이 인자와 같을 때만 줄로 나눈다. 줄 형식(레이블·상대 경로)은 요청 조립([`request`])이 본다.
+pub fn parse_deny_list(bytes: &[u8], sha256: &str) -> io::Result<Vec<String>> {
+    if bytes.len() as u64 > LIST_FILE_MAX {
+        return Err(refuse("deny list file too large"));
+    }
+    if super::gate::hex(&super::gate::sha256(bytes)?) != sha256 {
+        return Err(refuse("deny list file hash differs"));
+    }
+    let text = std::str::from_utf8(bytes).map_err(|_| refuse("deny list file is not UTF-8"))?;
+    let Some(body) = text.strip_suffix('\n') else {
+        return if text.is_empty() {
+            Ok(Vec::new())
+        } else {
+            Err(refuse("deny list file is not newline terminated"))
+        };
+    };
+    Ok(body.split('\n').map(str::to_owned).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -837,6 +1237,7 @@ mod tests {
             roots,
             &run,
             None,
+            &[],
         )
     }
 
@@ -1153,12 +1554,30 @@ mod tests {
         let missing = Path::new(r"Z:\codemode-missing\dir");
         // walk가 하위 디렉터리마다 하는 순서: 항목 DACL을 남기고 그 목록을 읽는다.
         scan_entry(missing, r"readonly1\dir", CAP, &mut scan, &mut lines);
-        walk(missing, r"readonly1\dir", CAP, 1, &mut scan, &mut lines).unwrap();
+        walk(
+            missing,
+            r"readonly1\dir",
+            CAP,
+            1,
+            None,
+            &mut scan,
+            &mut lines,
+        )
+        .unwrap();
         assert_eq!(scan.unreadable, 1);
         assert_eq!(scan.unreadable_entries.len(), 1);
         assert_eq!(scan.unreadable_entries[0].0, r"readonly1\dir");
         // 다른 경로의 목록 실패는 따로 센다.
-        walk(missing, r"readonly1\other", CAP, 1, &mut scan, &mut lines).unwrap();
+        walk(
+            missing,
+            r"readonly1\other",
+            CAP,
+            1,
+            None,
+            &mut scan,
+            &mut lines,
+        )
+        .unwrap();
         assert_eq!((scan.unreadable, scan.unreadable_entries.len()), (2, 2));
     }
 
@@ -1171,6 +1590,335 @@ mod tests {
         let worker = Path::new(r"D:\app\bin\codemode-worker.exe");
         let roots = || vec![r"C:\".to_owned()];
         let windows = Path::new(r"C:\Windows");
-        assert!(request(worker, windows, roots(), &run, Some(r"runs\ro")).is_none());
+        assert!(request(worker, windows, roots(), &run, Some(r"runs\ro"), &[]).is_none());
+    }
+
+    /// plan §2-20 e·§2-23 h: 판정 해시는 네 목록(경로순 정렬)과 deny_list(modifiable·unreadable 경로의 정렬·중복 제거
+    /// 합집합) 줄만의 SHA-256이다. 목록 안 순서는 해시를 바꾸지 않는다.
+    #[test]
+    fn verdict_hash_covers_the_sorted_lists_and_the_deny_list() {
+        let pair = |p: &str, d: &str| (p.to_owned(), d.to_owned());
+        let scan = SubtreeScan {
+            modifiable_entries: vec![
+                pair(r"readonly1\z.sys", "0:S-1-15-2-1:0x2"),
+                pair(r"readonly1\a-b", "0:S-1-15-2-2:0x2"),
+                pair(r"readonly1\a\b", "0:S-1-15-2-1:0x6"),
+            ],
+            unreadable_entries: vec![pair(r"readonly1\z.sys", "5"), pair(r"readonly0\x", "5")],
+            ..SubtreeScan::default()
+        };
+        assert_eq!(
+            scan.deny_list(),
+            [
+                r"readonly0\x",
+                r"readonly1\a-b",
+                r"readonly1\a\b",
+                r"readonly1\z.sys"
+            ]
+        );
+        let lines = concat!(
+            "modifiable\treadonly1\\a-b\t0:S-1-15-2-2:0x2\n",
+            "modifiable\treadonly1\\a\\b\t0:S-1-15-2-1:0x6\n",
+            "modifiable\treadonly1\\z.sys\t0:S-1-15-2-1:0x2\n",
+            "unreadable\treadonly0\\x\t5\n",
+            "unreadable\treadonly1\\z.sys\t5\n",
+            "deny\treadonly0\\x\n",
+            "deny\treadonly1\\a-b\n",
+            "deny\treadonly1\\a\\b\n",
+            "deny\treadonly1\\z.sys\n",
+        );
+        let want = super::super::gate::hex(&super::super::gate::sha256(lines.as_bytes()).unwrap());
+        assert_eq!(scan.verdict_sha256().unwrap(), want);
+        let mut reordered = scan.clone();
+        reordered.modifiable_entries.reverse();
+        reordered.unreadable_entries.reverse();
+        assert_eq!(reordered.verdict_sha256().unwrap(), want);
+    }
+
+    /// plan §2-23 h: modifiable 상세는 판정 투영(앱 패키지 그룹·ALL RESTRICTED·capability SID의 쓰기 ACE)뿐이다. 무관한
+    /// ACE 변화는 판정 해시를 바꾸지 않고, 투영 ACE의 변화는 바꾼다.
+    #[test]
+    fn unrelated_ace_changes_do_not_change_the_verdict_projection() {
+        let ace = |sid: &str, mask| (ACCESS_ALLOWED_ACE_TYPE, sid.to_owned(), mask);
+        let project = |aces: Vec<Ace>| {
+            let (mut scan, mut lines) = (SubtreeScan::default(), Vec::new());
+            record_entry(Ok(aces), r"readonly1\x.sys", CAP, &mut scan, &mut lines);
+            scan
+        };
+        let base = project(vec![ace("S-1-15-2-1", 0x2)]);
+        let unrelated = project(vec![
+            ace("S-1-5-18", 0x1f01ff),
+            ace("S-1-15-2-1", 0x2),
+            ace("S-1-15-2-2", 0x1200a9),
+        ]);
+        assert_eq!(unrelated.modifiable_entries, base.modifiable_entries);
+        assert_eq!(
+            unrelated.verdict_sha256().unwrap(),
+            base.verdict_sha256().unwrap()
+        );
+        let wider = project(vec![ace("S-1-15-2-1", 0x2), ace(CAP, 0x4)]);
+        assert_ne!(
+            wider.verdict_sha256().unwrap(),
+            base.verdict_sha256().unwrap()
+        );
+    }
+
+    /// plan §2-23 h: 목록 줄은 알려진 레이블(다시 연 경로의 순번)과 상대 경로만 받는다.
+    #[test]
+    fn listed_paths_accept_only_known_labels_and_relative_paths() {
+        let roots = [r"D:\app\bin".to_owned(), r"C:\Windows\System32".to_owned()];
+        assert_eq!(
+            listed_path("readonly0", &roots).as_deref(),
+            Some(r"D:\app\bin")
+        );
+        assert_eq!(
+            listed_path(r"readonly1\drivers\etc\hosts", &roots).as_deref(),
+            Some(r"C:\Windows\System32\drivers\etc\hosts")
+        );
+        for bad in [
+            r"C:\Windows\System32\x",
+            r"\\?\C:\x",
+            r"\x",
+            r"readonly2\x",
+            r"readonly9\x",
+            r"readonly01\x",
+            "readonly",
+            r"readonlyX\x",
+            r"Readonly1\x",
+            r"readonly1\..\x",
+            r"readonly1\.\x",
+            r"readonly1\a\\b",
+            r"readonly1\",
+            "readonly1/x",
+            r"readonly1\a:b",
+            "readonly1\\a\0",
+            "",
+        ] {
+            assert_eq!(listed_path(bad, &roots), None, "{bad}");
+        }
+        let with_test = [
+            roots[0].clone(),
+            roots[1].clone(),
+            r"D:\r\.local\runs\x\ro".to_owned(),
+        ];
+        assert_eq!(
+            listed_path(LISTED_DENY_ENTRY, &with_test).as_deref(),
+            Some(r"D:\r\.local\runs\x\ro\listed-deny.txt")
+        );
+        assert_eq!(listed_path(LISTED_DENY_ENTRY, &roots), None);
+    }
+
+    /// plan §2-23 a·h: 요청은 루트 거부 뒤에 목록 줄을 그 순서대로 풀어 deny하고, 모르는 줄이 하나라도 있으면 만들지 않는다.
+    #[test]
+    fn request_denies_listed_entries_after_the_roots_in_order() {
+        let run = RunId::parse("0123456789abcdef0123456789abcdef").unwrap();
+        let worker = Path::new(r"D:\app\bin\codemode-worker.exe");
+        let windows = Path::new(r"C:\Windows");
+        let roots = || vec![r"C:\".to_owned(), r"D:\".to_owned()];
+        let listed = [r"readonly1\z".to_owned(), r"readonly0\a.dll".to_owned()];
+        let request = request(worker, windows, roots(), &run, None, &listed).unwrap();
+        assert_eq!(
+            request.filesystem.unwrap().denied_paths,
+            [
+                r"C:\",
+                r"D:\",
+                r"C:\Windows\System32\z",
+                r"D:\app\bin\a.dll"
+            ]
+        );
+        for bad in [r"readonly2\x", r"C:\x", r"readonly1\..\x"] {
+            let listed = [bad.to_owned()];
+            assert!(
+                super::request(worker, windows, roots(), &run, None, &listed).is_none(),
+                "{bad}"
+            );
+        }
+        let test = r"D:\r\.local\runs\x\ro";
+        let listed = [LISTED_DENY_ENTRY.to_owned()];
+        let request = super::request(worker, windows, roots(), &run, Some(test), &listed).unwrap();
+        assert_eq!(
+            request
+                .filesystem
+                .unwrap()
+                .denied_paths
+                .last()
+                .map(String::as_str),
+            Some(r"D:\r\.local\runs\x\ro\listed-deny.txt")
+        );
+    }
+
+    /// plan §2-23 b: file-canary 목록은 검사 목록, hosts, 맨 뒤 ro\listed-deny.txt 순서이고 ro 안 항목은 그 파일 하나다.
+    #[test]
+    fn file_canary_deny_list_appends_hosts_then_listed_deny_last() {
+        let scan = vec![r"readonly0\a".to_owned(), r"readonly1\z".to_owned()];
+        let list = file_canary_deny_list(scan.clone());
+        assert_eq!(
+            list,
+            [
+                r"readonly0\a",
+                r"readonly1\z",
+                HOSTS_ENTRY,
+                LISTED_DENY_ENTRY
+            ]
+        );
+        assert_eq!(HOSTS_ENTRY, r"readonly1\drivers\etc\hosts");
+        assert_eq!(LISTED_DENY_ENTRY, r"readonly2\listed-deny.txt");
+        assert_eq!(
+            list.iter().filter(|e| e.starts_with(r"readonly2\")).count(),
+            1
+        );
+        let with_hosts = file_canary_deny_list(vec![HOSTS_ENTRY.to_owned()]);
+        assert_eq!(with_hosts, [HOSTS_ENTRY, LISTED_DENY_ENTRY]);
+        // readonly1은 System32다.
+        let paths =
+            readonly_paths(Path::new(r"D:\app\bin\w.exe"), Path::new(r"C:\Windows")).unwrap();
+        assert_eq!(paths[1], r"C:\Windows\System32");
+    }
+
+    /// plan §2-23 h: 목록 파일은 한 번 읽은 버퍼의 해시가 인자와 같을 때만 줄로 나눈다. 다르거나 형식이 틀리면 정책상
+    /// 강제할 수 없는 거부다. 파일 자체는 보통 파일이어야 하고 reparse·디렉터리는 거부다.
+    #[test]
+    fn deny_list_file_is_used_only_when_its_hash_matches() {
+        let list = [r"readonly0\a".to_owned(), r"readonly1\b".to_owned()];
+        let bytes = deny_list_bytes(&list);
+        assert_eq!(bytes, b"readonly0\\a\nreadonly1\\b\n");
+        let sha = super::super::gate::hex(&super::super::gate::sha256(&bytes).unwrap());
+        assert_eq!(parse_deny_list(&bytes, &sha).unwrap(), list);
+        let empty = super::super::gate::hex(&super::super::gate::sha256(b"").unwrap());
+        assert!(parse_deny_list(b"", &empty).unwrap().is_empty());
+        let unsupported =
+            |r: io::Result<Vec<String>>| r.unwrap_err().kind() == io::ErrorKind::Unsupported;
+        assert!(unsupported(parse_deny_list(&bytes, &empty)));
+        assert!(unsupported(parse_deny_list(&bytes, &sha.to_uppercase())));
+        for bad in [&b"readonly0\\a"[..], b"\xff\n"] {
+            let sha = super::super::gate::hex(&super::super::gate::sha256(bad).unwrap());
+            assert!(unsupported(parse_deny_list(bad, &sha)));
+        }
+        assert!(list_file_ok(true, 0));
+        assert!(!list_file_ok(true, FILE_ATTRIBUTE_REPARSE_POINT));
+        assert!(!list_file_ok(false, 0));
+        // 없는 파일은 거부다(만들지 않고 연다).
+        let missing = std::env::temp_dir()
+            .join("codemode-missing-0123456789abcdef")
+            .join(DENY_LIST_FILE);
+        assert!(unsupported(read_list_file(&missing, &sha)));
+        assert!(unsupported(read_list_file(&std::env::temp_dir(), &sha)));
+    }
+
+    /// 리뷰: 목록 파일을 쓰기 전 .local부터 실행 디렉터리까지 단계마다 보는 검사는 디렉터리가 아니거나 reparse인
+    /// 경로를 거부한다. reparse는 Windows 기본 호환 링크가 있을 때만 확인한다(만들지 않는다).
+    #[test]
+    fn plain_dir_refuses_missing_files_and_reparse_points() {
+        assert!(plain_dir(&std::env::temp_dir()).is_ok());
+        assert!(plain_dir(Path::new(r"Z:\codemode-missing\runs")).is_err());
+        let exe = std::env::current_exe().unwrap();
+        assert_eq!(
+            plain_dir(&exe).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+        let link = Path::new(r"C:\Documents and Settings");
+        if fs::symlink_metadata(link)
+            .is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+        {
+            assert_eq!(
+                plain_dir(link).unwrap_err().kind(),
+                io::ErrorKind::Unsupported
+            );
+        }
+    }
+
+    /// plan §2-23 h: P0 재읽기에서 사라진 목록 항목은 unreadable로 바뀌어 판정 해시가 달라진다(차이). 모르는 레이블은 거부다.
+    #[test]
+    fn a_vanished_listed_entry_changes_the_reread_verdict() {
+        let row = SubtreeScan {
+            modifiable_entries: vec![(r"readonly1\gone".to_owned(), "0:S-1-15-2-1:0x2".to_owned())],
+            modifiable: 1,
+            ..SubtreeScan::default()
+        };
+        let roots = [
+            r"Z:\codemode-missing".to_owned(),
+            r"Z:\codemode-missing\s".to_owned(),
+        ];
+        let fresh = listed_scan(&row.deny_list(), &roots).unwrap();
+        assert!(fresh.modifiable_entries.is_empty());
+        assert_eq!(fresh.unreadable_entries.len(), 1);
+        assert_eq!(fresh.unreadable_entries[0].0, r"readonly1\gone");
+        assert_ne!(
+            fresh.verdict_sha256().unwrap(),
+            row.verdict_sha256().unwrap()
+        );
+        let unknown = listed_scan(&[r"readonly2\x".to_owned()], &roots).unwrap_err();
+        assert_eq!(unknown.kind(), io::ErrorKind::Unsupported);
+    }
+
+    /// plan §2-23 c: 제품 SDDL 상수(시험 canary 제외)는 앱 패키지 그룹·ALL RESTRICTED·capability SID(S-1-15-3-*)
+    /// 등 어떤 AppContainer 계열 SID에도 권한을 주지 않는다.
+    #[test]
+    fn product_sddl_grants_nothing_to_app_containers() {
+        for sddl in PRODUCT_SDDL {
+            let aces = Sd::new(sddl).unwrap().aces().unwrap();
+            assert!(!aces.is_empty(), "{sddl}");
+            assert!(!grants_container(&aces, CAP), "{sddl}");
+            assert!(
+                aces.iter().all(|(_, sid, _)| !sid.starts_with("S-1-15-")),
+                "{sddl}"
+            );
+        }
+    }
+
+    /// plan §2-23 c: 실행 디렉터리에 앱 패키지 그룹·ALL RESTRICTED·capability SID 허용(읽기만이어도, 콜백 허용 포함)이
+    /// 있거나 DACL을 읽지 못하면 PolicyNotEnforceable(Unsupported)이고, file-canary 시험 정책에서만 `deny`·`ro`와 그
+    /// 아래를 뺀다. 거부 ACE는 허용이 아니다.
+    #[test]
+    fn run_dir_grants_refuse_before_spawn() {
+        let owner = || {
+            Ok(vec![(
+                ACCESS_ALLOWED_ACE_TYPE,
+                "S-1-5-18".to_owned(),
+                0x1f01ff,
+            )])
+        };
+        let allow = |sid: &str| Ok(vec![(ACCESS_ALLOWED_ACE_TYPE, sid.to_owned(), 0x1200a9)]);
+        let callback = |sid: &str| {
+            Ok(vec![(
+                ACCESS_ALLOWED_CALLBACK_ACE_TYPE,
+                sid.to_owned(),
+                0x1200a9,
+            )])
+        };
+        for readonly_test in [false, true] {
+            let clean = vec![(String::new(), owner()), ("x.txt".to_owned(), owner())];
+            assert!(run_dir_clean(clean, CAP, readonly_test).is_ok());
+            for sid in ["S-1-15-2-1", "s-1-15-2-2", CAP] {
+                for rel in ["", "launcher-diagnostic.txt", r"sub\deny"] {
+                    for aces in [allow(sid), callback(sid)] {
+                        let err = run_dir_clean(vec![(rel.to_owned(), aces)], CAP, readonly_test)
+                            .unwrap_err();
+                        assert_eq!(err.kind(), io::ErrorKind::Unsupported, "{sid} {rel}");
+                    }
+                }
+                // file-canary 시험 정책에서만 deny·ro와 그 아래를 뺀다. P0(readonly_test 거짓)는 빼지 않는다.
+                for rel in [
+                    "deny",
+                    r"deny\shared-acl.txt",
+                    "ro",
+                    r"RO\sub\protected.txt",
+                ] {
+                    let judged =
+                        run_dir_clean(vec![(rel.to_owned(), allow(sid))], CAP, readonly_test);
+                    assert_eq!(judged.is_ok(), readonly_test, "{rel} {readonly_test}");
+                }
+            }
+            let denied = Ok(vec![(
+                ACCESS_DENIED_ACE_TYPE,
+                "S-1-15-2-1".to_owned(),
+                0x1f01ff,
+            )]);
+            assert!(run_dir_clean(vec![(String::new(), denied)], CAP, readonly_test).is_ok());
+            let unreadable = Err(io::Error::from_raw_os_error(5));
+            let err =
+                run_dir_clean(vec![(String::new(), unreadable)], CAP, readonly_test).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        }
     }
 }

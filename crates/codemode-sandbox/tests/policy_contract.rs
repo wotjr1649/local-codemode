@@ -9,8 +9,8 @@ use codemode_protocol::{
 };
 use codemode_sandbox::{
     Arch, Backend, Capability, ConformanceEntry, Fault, HOST_STOP_EXIT, HostInfo, IsolatedWorker,
-    Observation, Policy, Reap, RunOutcome, Sandbox, SandboxError, StopSteps, Stopped,
-    WindowsRelease, rank, stop,
+    LAUNCHER_EXIT_WINDOW, LauncherKill, Observation, Policy, Reap, RunOutcome, Sandbox,
+    SandboxError, StopSteps, Stopped, WindowsRelease, launcher_kill_window, rank, stop,
 };
 
 #[test]
@@ -94,6 +94,8 @@ struct Fake {
     observe_cost: Duration,
     run_cost: Duration,
     reap_cost: Duration,
+    /// 정지 순서 뒤 (3)(4)·드라이브 확인에 걸리는 시간(spec §6 별도 예산).
+    check_cost: Duration,
     prepares: u32,
     spawned: u32,
     terminated: u32,
@@ -117,6 +119,13 @@ struct Fake {
     worker_gone: bool,
     /// Cancel을 보낸 시각. 회수 deadline은 그때부터 잰다.
     cancel_at: Option<Duration>,
+    /// 끝난 Worker의 종료 코드. 살아 있으면 None이다.
+    worker_code: Option<u32>,
+    /// child-deny-launcher-exit: SDK Job이 launcher와 함께 Worker를 끝내지 않는다(모순 갈래).
+    worker_outlives_launcher: bool,
+    /// child-deny-launcher-exit: 관측한 launcher 종료 시각과 창 뒤 Worker 정지 시작 시각.
+    launcher_exit_at: Option<Duration>,
+    window_stop_at: Option<Duration>,
 }
 
 /// spec §6 정지 순서의 가짜 OS 모형. 시각은 정지 시작 기준이다.
@@ -139,7 +148,11 @@ impl StopSteps for Fake {
         self.events.push("stop");
         match self.stop_model.unwrap().identified {
             false => None,
-            true => Some(!self.worker_gone),
+            true if self.worker_gone => Some(false),
+            true => {
+                self.worker_code = Some(HOST_STOP_EXIT);
+                Some(true)
+            }
         }
     }
     fn wait_launcher(&mut self, timeout: Duration) -> Option<u32> {
@@ -160,6 +173,9 @@ impl StopSteps for Fake {
         let signaled = model.launcher_signal <= timeout;
         self.clock += model.launcher_signal.min(timeout);
         [Some(true), Some(signaled), model.identified.then_some(true)]
+    }
+    fn worker_exit(&mut self) -> Option<u32> {
+        self.worker_code
     }
 }
 
@@ -185,13 +201,14 @@ impl Fake {
             reap: Reap {
                 process_gone: Some(true),
                 resources_released: Some(true),
-                violation: false,
+                ..Reap::default()
             },
             clock: Duration::ZERO,
             prepare_cost: Duration::from_secs(1),
             observe_cost: Duration::ZERO,
             run_cost: Duration::from_secs(1),
             reap_cost: Duration::from_secs(1),
+            check_cost: Duration::ZERO,
             prepares: 0,
             spawned: 0,
             terminated: 0,
@@ -206,16 +223,51 @@ impl Fake {
             cancel_exit: None,
             worker_gone: false,
             cancel_at: None,
+            worker_code: None,
+            worker_outlives_launcher: false,
+            launcher_exit_at: None,
+            window_stop_at: None,
         }
     }
 
-    /// child-deny-launcher-exit 정책이면 Host가 launcher를 전용 종료 코드로 직접 끝낸다(Windows launcher_exit와 같다).
+    /// child-deny-launcher-exit 정책이면 Host가 launcher를 전용 종료 코드로 직접 끝내고 창 뒤에 정지 순서를 시작한다
+    /// (Windows launcher_exit와 같은 launcher_kill_window).
     fn run_path(&mut self) -> RunOutcome {
         self.clock += self.run_cost;
-        if let (Some(Some(_)), Some(model)) = (self.delays.last(), self.stop_model.as_mut()) {
-            model.launcher_exit = Some((Duration::ZERO, HOST_STOP_EXIT));
+        if let (Some(Some(delay)), true) = (self.delays.last().copied(), self.stop_model.is_some())
+        {
+            launcher_kill_window(self, delay);
         }
         self.outcome
+    }
+}
+
+impl LauncherKill for Fake {
+    fn now(&mut self) -> Duration {
+        self.clock
+    }
+    fn kill_launcher(&mut self) {
+        self.events.push("kill-launcher");
+        if let Some(model) = self.stop_model.as_mut() {
+            model.launcher_exit = Some((Duration::ZERO, HOST_STOP_EXIT));
+        }
+        // MXC SDK의 kill-on-close Job이 launcher와 함께 Worker를 끝낸다(종료 코드 0).
+        if !self.worker_outlives_launcher {
+            self.worker_gone = true;
+            self.worker_code = Some(0);
+        }
+    }
+    fn wait_launcher(&mut self, _: Duration) -> Option<Duration> {
+        self.clock += Duration::from_millis(5);
+        self.launcher_exit_at = Some(self.clock);
+        Some(self.clock)
+    }
+    fn sleep_until(&mut self, at: Duration) {
+        self.clock = self.clock.max(at);
+    }
+    fn stop_worker(&mut self) {
+        self.events.push("window-stop");
+        self.window_stop_at = Some(self.clock);
     }
 }
 
@@ -235,7 +287,7 @@ impl Backend for Fake {
     fn gate_row(&mut self) -> Option<bool> {
         self.row
     }
-    fn prepare(&mut self, _: &Policy) -> Result<(), Fault> {
+    fn prepare(&mut self, _: &Policy, _: &RunId) -> Result<(), Fault> {
         self.clock += self.prepare_cost;
         self.prepares += 1;
         self.prepare
@@ -272,6 +324,8 @@ impl Backend for Fake {
             Some(after) if after <= grace => {
                 self.clock += after;
                 self.worker_gone = true;
+                // 협조 fixture의 자체 종료 코드.
+                self.worker_code = Some(16);
                 Some(true)
             }
             _ => {
@@ -283,8 +337,15 @@ impl Backend for Fake {
     fn terminate(&mut self, _: u32) -> Reap {
         self.terminated += 1;
         if self.stop_model.is_none() {
+            // reap_cost는 정지 순서, check_cost는 그 뒤 확인이다.
             self.clock += self.reap_cost;
-            return self.reap;
+            let stopped_at = self.clock;
+            self.clock += self.check_cost;
+            return Reap {
+                stopped_at,
+                checks: self.check_cost,
+                ..self.reap
+            };
         }
         // Cancel 경로는 Cancel 시각부터 잰 회수 deadline의 남은 시간만 정지 순서에 준다(Windows terminate와 같다).
         let spent = self.cancel_at.map_or(Duration::ZERO, |at| self.clock - at);
@@ -295,6 +356,8 @@ impl Backend for Fake {
             process_gone: stopped.gone(),
             resources_released: rank(&[stopped.launcher_clean(), Some(true), Some(true)]),
             violation: false,
+            stopped_at: self.clock,
+            checks: Duration::ZERO,
         }
     }
 }
@@ -693,7 +756,7 @@ fn fake_cleanup_needs_observed_exit_within_deadline() {
         let reap = Reap {
             process_gone,
             resources_released,
-            violation: false,
+            ..Reap::default()
         };
         let o = lifecycle(Fake {
             reap,
@@ -701,6 +764,38 @@ fn fake_cleanup_needs_observed_exit_within_deadline() {
             ..Fake::healthy()
         });
         assert_eq!(o.cleanup, Some(expected), "{reap:?} {reap_cost:?}");
+    }
+}
+
+/// plan §2-22 e(spec §6): 회수 deadline은 정지 순서가 돌아온 시점으로 판정한다. 그 뒤 확인이 오래 걸려도 실패가
+/// 아니고, 확인 예산(5초)을 넘으면 미확인이다. 잔존(Some(false))은 예산과 무관하게 실패다.
+#[test]
+fn fake_reap_deadline_is_judged_when_the_stop_order_returns() {
+    let s = Duration::from_secs;
+    let cases = [
+        // 정지 4초 + 확인 4초: 예전에는 합 8초가 deadline 5초를 넘어 Failed였다.
+        (s(4), s(4), Some(true), Cleanup::Verified),
+        (s(1), s(5), Some(true), Cleanup::Verified),
+        (s(1), s(6), Some(true), Cleanup::Unknown),
+        (s(1), s(6), Some(false), Cleanup::Failed),
+        (s(6), Duration::ZERO, Some(true), Cleanup::Failed),
+    ];
+    for (reap_cost, check_cost, resources_released, expected) in cases {
+        let o = lifecycle(Fake {
+            reap: Reap {
+                process_gone: Some(true),
+                resources_released,
+                ..Reap::default()
+            },
+            reap_cost,
+            check_cost,
+            ..Fake::healthy()
+        });
+        assert_eq!(
+            o.cleanup,
+            Some(expected),
+            "{reap_cost:?} {check_cost:?} {resources_released:?}"
+        );
     }
 }
 
@@ -847,12 +942,15 @@ fn fake_deadline_and_host_cancel_send_one_cancel_before_the_stop_order() {
     assert_eq!(o.delivered.len(), 1);
     assert_eq!(o.events, ["cancel", "stop"]);
     assert!(!o.stops[0].worker_stopped && !o.stops[0].external_stop);
+    assert_eq!(o.stops[0].worker_exit, Some(16));
     assert_eq!(o.cleanup, Some(Cleanup::Verified));
     // 응답 없는 Worker: 유예 뒤 Host가 Worker를 끝내고 launcher는 스스로 끝난다.
     let o = timed_out(None, model(Some((ms(300), 0)), ms(10)));
     assert_eq!(o.events, ["cancel", "stop"]);
     let s = o.stops[0];
     assert!(s.worker_stopped && !s.external_stop && !s.late, "{s:?}");
+    // 정지 순서가 끝낸 뒤 읽은 Worker 종료 코드는 Host 전용 코드다(B-04 timeout-ignore).
+    assert_eq!(s.worker_exit, Some(HOST_STOP_EXIT));
     assert_eq!(o.cleanup, Some(Cleanup::Verified));
     // launcher 자체 종료 대기는 유예 뒤 남은 4초의 절반(2초)이다. Cancel 없는 경로는 2.5초다.
     let o = timed_out(None, model(Some((ms(2200), 0)), ms(10)));
@@ -922,7 +1020,7 @@ fn fake_uncertain_cleanup_refuses_new_runs() {
             reap: Reap {
                 process_gone,
                 resources_released,
-                violation: false,
+                ..Reap::default()
             },
             reap_cost: Duration::from_secs(1),
             ..Fake::healthy()
@@ -1023,6 +1121,7 @@ fn fake_reap_violation_is_reported_apart_from_cleanup() {
             process_gone: Some(true),
             resources_released: Some(true),
             violation: true,
+            ..Reap::default()
         },
         ..Fake::healthy()
     });
@@ -1225,6 +1324,40 @@ fn fake_launcher_exit_delay_is_reachable_only_from_its_conformance_fixture() {
         let expected = (*fixture == "child-deny-launcher-exit").then_some(Duration::from_secs(1));
         assert_eq!(*delay, expected, "{fixture}");
     }
+}
+
+/// plan §2-23 g: 의도한 launcher kill 뒤 정지 순서는 launcher 종료+250 ms 창이 끝나기 전에 시작하지 않고,
+/// worker_exit는 창 뒤 정지 순서가 끝난 뒤 읽는다(cancel-timeout 수정과 같은 경로). SDK Job이 Worker를 끝냈으면 0이고
+/// Host의 Worker 정지가 없다. Worker가 창 끝에 살아 있으면 Host가 정지하고 0xC0DE다.
+#[test]
+fn fake_launcher_exit_stop_order_starts_only_after_the_window() {
+    let ms = Duration::from_millis;
+    let launch = |outlives: bool| {
+        let mut sandbox = Sandbox::new(Fake {
+            worker_outlives_launcher: outlives,
+            ..stop_fake(model(Some((ms(300), 0)), ms(10)))
+        });
+        let mut worker = spawn_conformance(&mut sandbox, "child-deny-launcher-exit", RUN).unwrap();
+        let ready = sandbox.verify_ready(&mut worker).unwrap();
+        let mut s = session(Profile::CONFORMANCE);
+        let entry = ConformanceEntry::open();
+        let _ = sandbox.run_conformance(&entry, ready, &mut s, Json::Null);
+        let _ = sandbox.terminate_and_collect(worker);
+        sandbox
+    };
+    let sandbox = launch(false);
+    let fake = sandbox.backend();
+    assert_eq!(fake.events, ["kill-launcher", "window-stop", "stop"]);
+    let exited = fake.launcher_exit_at.unwrap();
+    assert!(fake.window_stop_at.unwrap() >= exited + LAUNCHER_EXIT_WINDOW);
+    assert!(fake.stop_started >= exited + LAUNCHER_EXIT_WINDOW);
+    let s = fake.stops[0];
+    assert_eq!(s.worker_exit, Some(0));
+    assert!(!s.worker_stopped && s.external_stop, "{s:?}");
+    let sandbox = launch(true);
+    let s = sandbox.backend().stops[0];
+    assert_eq!(s.worker_exit, Some(HOST_STOP_EXIT));
+    assert!(s.worker_stopped, "{s:?}");
 }
 
 const RUN2: &str = "fedcba9876543210fedcba9876543210";

@@ -542,7 +542,12 @@ mod tests {
             run_id: "0123456789abcdef0123456789abcdef",
             frame_len: &frame_len,
         };
-        for id in NATIVE_FIXTURES {
+        // child-deny-launcher-exit는 틀린 입력에도 돌아오지 않고 1로 끝나므로(plan §2-23 g) 여기서 부르지 않는다. 그 갈래는
+        // native_fixture의 the_launcher_exit_fixture_path_never_exits_zero가 본다.
+        for id in NATIVE_FIXTURES
+            .iter()
+            .filter(|id| **id != "child-deny-launcher-exit")
+        {
             let outcome = native_fixture::run(id, &Json::Bool(true), &cx);
             assert_eq!(
                 outcome,

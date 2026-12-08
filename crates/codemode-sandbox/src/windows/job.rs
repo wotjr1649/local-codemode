@@ -41,6 +41,15 @@ impl Limits {
         }
     }
 
+    /// Host가 만드는 일반 자식용(plan §2-22 d): kill-on-close만 둔다.
+    pub fn kill_on_close() -> Self {
+        Self {
+            flags: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            active_processes: 0,
+            process_memory: 0,
+        }
+    }
+
     pub fn worker_only(policy: &Policy) -> Self {
         Self {
             flags: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_ACTIVE_PROCESS,

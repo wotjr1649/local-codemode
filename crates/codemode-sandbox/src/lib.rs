@@ -8,9 +8,10 @@ pub mod windows;
 
 pub use policy::{Arch, Capability, Deadlines, HostInfo, Policy, WindowsRelease, admit, credited};
 pub use supervisor::{
-    Backend, CANCEL_GRACE, CancelRecord, Capabilities, CleanupReport, ConformanceEntry, Fault,
-    HOST_STOP_EXIT, IsolatedWorker, Observation, PreparedSandbox, ReadyWorker, Reap, RunOutcome,
-    Sandbox, StartedRun, StopSteps, Stopped, rank, stop,
+    Backend, CANCEL_GRACE, CHECK_BUDGET, CancelRecord, Capabilities, CleanupReport,
+    ConformanceEntry, Fault, HOST_STOP_EXIT, IsolatedWorker, LAUNCHER_EXIT_WINDOW, LauncherKill,
+    Observation, PreparedSandbox, ReadyWorker, Reap, RunOutcome, Sandbox, StartedRun, StopSteps,
+    Stopped, launcher_kill_window, rank, stop,
 };
 
 use codemode_protocol::{ErrorCode, Stage};

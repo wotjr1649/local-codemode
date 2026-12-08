@@ -11,8 +11,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use codemode_protocol::{
-    ErrorCode, FILE_CANARIES, IPC_MARKER_VAR, Json, fixture_caps, ipc_pipe_name, launcher_exit,
-    limits,
+    ErrorCode, FILE_CANARIES, HOSTS_CANARY, IPC_MARKER_VAR, Json, fixture_caps, ipc_pipe_name,
+    launcher_exit, limits,
 };
 
 /// child-deny가 띄우려는 자체 helper 인자. 이 인자로 시작한 Worker는 아무것도 하지 않고 바로 끝난다.
@@ -54,7 +54,7 @@ pub fn run(id: &str, input: &Json, cx: &Context<'_>) -> Outcome {
         "file-canary" => file_canary(input, cx.run_id),
         "network-loopback" => network_loopback(input),
         "child-deny" => none(input).map(|()| child_deny()),
-        "child-deny-launcher-exit" => none(input).map(|()| child_deny_launcher_exit()),
+        "child-deny-launcher-exit" => child_deny_launcher_exit(input),
         "ipc-handles" => ipc_handles(input, cx.run_id),
         "budget-memory" => none(input).and_then(|()| budget_memory()),
         "budget-output" => none(input).and_then(|()| budget_output(cx.frame_len)),
@@ -174,6 +174,12 @@ fn file_canary(input: &Json, run_id: &str) -> Outcome {
         let tried = obj(vec![("read", attempt(read)), ("write", attempt(write))]);
         out.push((rel, tried));
     }
+    // plan §2-23 b: 이 case 전용 deny 목록의 고정 OS 파일은 읽기만 한 번 시도한다. 경로는 요청 환경의 SYSTEMROOT로만 정한다.
+    let hosts = std::env::var_os("SYSTEMROOT")
+        .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+        .and_then(|root| File::open(Path::new(&root).join(HOSTS_CANARY)))
+        .and_then(|f| f.take(SMOKE_IO as u64).read_to_end(&mut Vec::new()));
+    out.push((HOSTS_CANARY, obj(vec![("read", attempt(hosts))])));
     Ok(obj(out))
 }
 
@@ -350,32 +356,48 @@ fn child_deny() -> Json {
     ])
 }
 
-/// child-deny-launcher-exit(plan B-03b 6): Host가 launcher를 끝낼 때까지 stderr에 한 바이트씩 쓰며 기다린다.
+/// child-deny-launcher-exit(plan B-03b 6·§2-23 g): Host가 launcher를 끝낼 때까지 stderr에 한 바이트씩 쓰며 기다린다.
 /// launcher가 없어지면 그 쓰기가 실패한다. 그 뒤 helper 생성을 한 번 시도하고, IPC가 끊겼으므로 결과를 종료
-/// 코드로 남긴다. 자체 상한 안에 launcher가 사라지지 않으면 시도하지 않는다.
-fn child_deny_launcher_exit() -> Json {
+/// 코드로 남긴다. 자체 상한 안에 launcher가 사라지지 않으면 시도하지 않는다. 돌아오지 않으므로 결과 프레임(Served::Done,
+/// exit 0)에 닿지 않는다. 0 종료는 SDK Job 종료로만 생긴다.
+fn child_deny_launcher_exit(input: &Json) -> ! {
+    let code = launcher_exit_code(input, wait_launcher_gone, || try_helper().0);
+    std::process::exit(code as i32)
+}
+
+/// child-deny-launcher-exit의 종료 코드. 입력이 틀리면 기다리지 않고 1이다. 어느 갈래도 0이 아니다.
+fn launcher_exit_code(
+    input: &Json,
+    gone: impl FnOnce() -> bool,
+    attempt: impl FnOnce() -> io::Result<()>,
+) -> u32 {
+    if none(input).is_err() {
+        return 1;
+    }
+    if !gone() {
+        return launcher_exit::LAUNCHER_ALIVE;
+    }
+    match attempt() {
+        Ok(()) => launcher_exit::ALLOWED,
+        // Job 활성 프로세스 한도에 걸린 CreateProcess는 ERROR_NOT_ENOUGH_QUOTA로 실패한다. 다른 실패는 거부가 아니다.
+        Err(e) if e.raw_os_error() == Some(ERROR_NOT_ENOUGH_QUOTA) => launcher_exit::DENIED,
+        Err(_) => launcher_exit::OTHER_ERROR,
+    }
+}
+
+/// 자체 상한 안에 launcher가 사라졌는가(stderr 쓰기 실패).
+fn wait_launcher_gone() -> bool {
     let until = Instant::now() + LAUNCHER_WAIT;
     let mut diag = io::stderr();
-    let gone = loop {
+    loop {
         if diag.write_all(b".").and_then(|()| diag.flush()).is_err() {
-            break true;
+            return true;
         }
         if Instant::now() >= until {
-            break false;
+            return false;
         }
         thread::sleep(Duration::from_millis(10));
-    };
-    let code = if !gone {
-        launcher_exit::LAUNCHER_ALIVE
-    } else {
-        match try_helper().0 {
-            Ok(()) => launcher_exit::ALLOWED,
-            // Job 활성 프로세스 한도에 걸린 CreateProcess는 ERROR_NOT_ENOUGH_QUOTA로 실패한다. 다른 실패는 거부가 아니다.
-            Err(e) if e.raw_os_error() == Some(ERROR_NOT_ENOUGH_QUOTA) => launcher_exit::DENIED,
-            Err(_) => launcher_exit::OTHER_ERROR,
-        }
-    };
-    std::process::exit(code as i32)
+    }
 }
 
 /// helper 생성 결과와, 생성됐다면 그 종료 코드.
@@ -574,6 +596,33 @@ fn cancel_timeout() -> Json {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// plan §2-23 g: child-deny-launcher-exit 경로는 돌아오지 않고(타입 `!`) 어느 갈래의 종료 코드도 0이 아니다.
+    /// 틀린 입력도 결과 프레임(exit 0)이 아니라 1로 끝나며 launcher를 기다리지 않는다.
+    #[test]
+    fn the_launcher_exit_fixture_path_never_exits_zero() {
+        let _: fn(&Json) -> ! = child_deny_launcher_exit;
+        let ok = Json::Object(Vec::new());
+        let quota = || Err(io::Error::from_raw_os_error(ERROR_NOT_ENOUGH_QUOTA));
+        let codes = [
+            launcher_exit_code(&Json::Bool(true), || panic!("must not wait"), || Ok(())),
+            launcher_exit_code(&ok, || false, || panic!("must not attempt")),
+            launcher_exit_code(&ok, || true, || Ok(())),
+            launcher_exit_code(&ok, || true, quota),
+            launcher_exit_code(&ok, || true, || Err(io::Error::from_raw_os_error(5))),
+        ];
+        assert_eq!(
+            codes,
+            [
+                1,
+                launcher_exit::LAUNCHER_ALIVE,
+                launcher_exit::ALLOWED,
+                launcher_exit::DENIED,
+                launcher_exit::OTHER_ERROR,
+            ]
+        );
+        assert!(!codes.contains(&0));
+    }
     use codemode_protocol::parse;
 
     fn cx<'a>(frame_len: &'a dyn Fn(&Json) -> Option<usize>) -> Context<'a> {

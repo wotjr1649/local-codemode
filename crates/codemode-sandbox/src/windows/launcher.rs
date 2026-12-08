@@ -61,12 +61,14 @@ pub(super) fn parse_denied_line(line: &[u8]) -> Option<Vec<String>> {
     let roots = std::str::from_utf8(line)
         .ok()?
         .strip_prefix(DENIED_PREFIX)?;
-    let root = |r: &str| {
-        let b = r.as_bytes();
-        b.len() == 3 && b[0].is_ascii_uppercase() && b[1] == b':' && b[2] == b'\\'
-    };
     let roots: Vec<String> = roots.split('|').map(str::to_owned).collect();
-    roots.iter().all(|r| root(r)).then_some(roots)
+    roots.iter().all(|r| is_root(r)).then_some(roots)
+}
+
+/// `X:\` 꼴의 문자 드라이브 루트. deniedPaths 중 이것만 denied-roots 줄에 싣는다(목록 항목은 싣지 않는다).
+fn is_root(r: &str) -> bool {
+    let b = r.as_bytes();
+    b.len() == 3 && b[0].is_ascii_uppercase() && b[1] == b':' && b[2] == b'\\'
 }
 
 /// launcher가 stderr에 내는 실패 코드(닫힌 목록). 오류 상세는 이 줄에 싣지 않고 실행별 진단 파일로만 보낸다(spec §7).
@@ -165,7 +167,16 @@ pub(super) struct Launcher {
 }
 
 /// 같은 attribute list의 JOB_LIST·HANDLE_LIST로 launcher를 외부 Job 안에서 만들고 pipe 3개만 상속한다.
-pub(super) fn start(outer: &Job, run_id: &RunId, readonly_test: bool) -> io::Result<Launcher> {
+/// list_sha256은 Host가 먼저 쓴 목록 파일의 SHA-256(hex)이며 새 인자는 이것 하나다(plan §2-23 h).
+pub(super) fn start(
+    outer: &Job,
+    run_id: &RunId,
+    list_sha256: &str,
+    readonly_test: bool,
+) -> io::Result<Launcher> {
+    if !is_sha256(list_sha256) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
     // SAFETY: 현재 프로세스 의사 핸들은 닫을 필요가 없다.
     let image = process::image_path(unsafe { GetCurrentProcess() })?;
     let dir = image
@@ -208,7 +219,7 @@ pub(super) fn start(outer: &Job, run_id: &RunId, readonly_test: bool) -> io::Res
         .encode_utf16()
         .chain(image.as_os_str().encode_wide())
         .chain(
-            format!("\" {MODE} {} {test}", run_id.as_str())
+            format!("\" {MODE} {} {list_sha256} {test}", run_id.as_str())
                 .trim_end()
                 .encode_utf16(),
         )
@@ -256,6 +267,168 @@ pub(super) fn start(outer: &Job, run_id: &RunId, readonly_test: bool) -> io::Res
     })
 }
 
+/// Host가 만드는 일반 자식 프로세스(plan §2-22 d: ipc-handles 비격리 대조 Worker, registry-process helper,
+/// lifecycle-fault controller의 자식 Host). 생성 때부터 Host 소유 kill-on-close Job 안에 있고, drop하면 Job을 닫아
+/// 그 안(자손 포함)의 프로세스가 모두 끝난다.
+pub struct JobChild {
+    _job: Job,
+    process: OwnedHandle,
+    pid: u32,
+    pub stdin: Option<File>,
+    pub stdout: Option<File>,
+    pub stderr: Option<File>,
+}
+
+impl JobChild {
+    pub fn id(&self) -> u32 {
+        self.pid
+    }
+
+    /// 끝났으면 종료 코드. 돌고 있거나 읽지 못하면 None.
+    pub fn try_wait(&self) -> Option<u32> {
+        process::exit_code(&self.process)
+    }
+
+    /// timeout까지 기다린 뒤의 [`Self::try_wait`].
+    pub fn wait(&self, timeout: Duration) -> Option<u32> {
+        let _ = process::wait(&self.process, timeout);
+        self.try_wait()
+    }
+
+    /// 이 프로세스 하나만 끝낸다. Job 안의 다른 프로세스는 Job을 닫을 때(drop)까지 건드리지 않는다.
+    pub fn kill(&self) -> io::Result<()> {
+        process::terminate(&self.process)
+    }
+}
+
+/// image를 args로, 생성 때부터 새 kill-on-close Job 안에서 만든다(`PROC_THREAD_ATTRIBUTE_JOB_LIST`). piped가 참인
+/// 표준 스트림(stdin, stdout, stderr)만 pipe이고 나머지는 NUL이다. 환경·작업 디렉터리는 Host 것을 물려준다. 상속은
+/// `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`로 자식 쪽 표준 스트림 끝 3개와 inherit(이미 상속 가능한 핸들 값, 예: ipc-handles
+/// 대조의 canary event)로만 제한한다. Job·속성 목록을 구성하지 못하면 아무것도 만들지 않고 오류다.
+pub fn spawn_in_job(
+    image: &Path,
+    args: &[&str],
+    piped: [bool; 3],
+    inherit: &[u64],
+) -> io::Result<JobChild> {
+    let job = Job::create(super::job::Limits::kill_on_close())?;
+    let _serial = CREATE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut host_ends: [Option<File>; 3] = [None, None, None];
+    let mut child_ends: Vec<OwnedHandle> = Vec::new();
+    for (i, pipe_it) in piped.into_iter().enumerate() {
+        let child_end = if pipe_it {
+            let (read, write) = pipe()?;
+            let (host, child) = if i == 0 { (write, read) } else { (read, write) };
+            host_ends[i] = Some(host.into());
+            child
+        } else {
+            OwnedHandle::from(OpenOptions::new().read(true).write(true).open("NUL")?)
+        };
+        // SAFETY: 이 함수가 소유한 자식 쪽 핸들의 상속 플래그만 켠다.
+        check(unsafe {
+            SetHandleInformation(
+                child_end.as_raw_handle(),
+                HANDLE_FLAG_INHERIT,
+                HANDLE_FLAG_INHERIT,
+            )
+        })?;
+        child_ends.push(child_end);
+    }
+    let jobs = [job.raw()];
+    let handles: Vec<HANDLE> = child_ends
+        .iter()
+        .map(|h| h.as_raw_handle())
+        .chain(inherit.iter().map(|&v| v as usize as HANDLE))
+        .collect();
+    let mut attrs = AttributeList::new(2)?;
+    attrs.set(PROC_THREAD_ATTRIBUTE_JOB_LIST, &jobs)?;
+    attrs.set(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &handles)?;
+    let mut info = STARTUPINFOEXW::default();
+    info.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+    info.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    info.StartupInfo.hStdInput = child_ends[0].as_raw_handle();
+    info.StartupInfo.hStdOutput = child_ends[1].as_raw_handle();
+    info.StartupInfo.hStdError = child_ends[2].as_raw_handle();
+    info.lpAttributeList = attrs.ptr();
+    let app = wide(image.as_os_str());
+    let mut command = command_line(image.as_os_str(), args);
+    let mut pi = PROCESS_INFORMATION::default();
+    // SAFETY: 문자열은 NUL로 끝나는 지역 버퍼이고 attribute list와 그 값(jobs, handles)은 호출 뒤까지 살아 있다.
+    // 환경과 작업 디렉터리는 Host 것을 물려준다(null). HANDLE_LIST 때문에 상속되는 핸들은 handles뿐이다.
+    check(unsafe {
+        CreateProcessW(
+            app.as_ptr(),
+            command.as_mut_ptr(),
+            null(),
+            null(),
+            1,
+            EXTENDED_STARTUPINFO_PRESENT,
+            null(),
+            null(),
+            (&raw const info).cast(),
+            &mut pi,
+        )
+    })?;
+    // SAFETY: 성공한 CreateProcessW가 돌려준 두 핸들의 유일한 소유자가 된다.
+    let (process, _thread) = unsafe {
+        (
+            OwnedHandle::from_raw_handle(pi.hProcess),
+            OwnedHandle::from_raw_handle(pi.hThread),
+        )
+    };
+    drop(child_ends);
+    let [stdin, stdout, stderr] = host_ends;
+    Ok(JobChild {
+        _job: job,
+        process,
+        pid: pi.dwProcessId,
+        stdin,
+        stdout,
+        stderr,
+    })
+}
+
+/// `"image" arg ...` 명령줄(NUL 끝). 공백·따옴표가 있거나 빈 인자는 MSVC 규칙으로 따옴표로 감싼다.
+fn command_line(image: &OsStr, args: &[&str]) -> Vec<u16> {
+    let mut line: Vec<u16> = "\""
+        .encode_utf16()
+        .chain(image.encode_wide())
+        .chain("\"".encode_utf16())
+        .collect();
+    for arg in args {
+        line.push(u16::from(b' '));
+        line.extend(quote(arg).encode_utf16());
+    }
+    line.push(0);
+    line
+}
+
+fn quote(arg: &str) -> String {
+    if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
+        return arg.to_owned();
+    }
+    let mut out = String::from('"');
+    let mut slashes = 0;
+    for c in arg.chars() {
+        match c {
+            '\\' => slashes += 1,
+            '"' => {
+                out.extend(std::iter::repeat_n('\\', slashes * 2 + 1));
+                out.push('"');
+                slashes = 0;
+            }
+            _ => {
+                out.extend(std::iter::repeat_n('\\', slashes));
+                out.push(c);
+                slashes = 0;
+            }
+        }
+    }
+    out.extend(std::iter::repeat_n('\\', slashes * 2));
+    out.push('"');
+    out
+}
+
 /// 요청 구성 실패의 분류. 정책상 강제할 수 없는 거부(Unsupported: 재개방 경로 DACL, capability SID 계산 실패 등)는
 /// PolicyNotEnforceable, 그 밖은 준비 실패다.
 fn request_failure(e: &io::Error) -> (Failure, u8) {
@@ -265,8 +438,36 @@ fn request_failure(e: &io::Error) -> (Failure, u8) {
     }
 }
 
-/// launcher 진입점. 인자는 Host가 발급한 run ID와 file-canary 시험 표시뿐이며 고정 Worker와 고정 정책만 쓴다.
-pub fn run(run_id: &str, readonly_test: bool) -> ExitCode {
+/// deniedPaths 중 문자 드라이브 루트만(목록 항목 제외).
+fn denied_roots(paths: &[String]) -> Vec<String> {
+    paths.iter().filter(|p| is_root(p)).cloned().collect()
+}
+
+/// 소문자 hex 64자.
+fn is_sha256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// SDK 생성 오류의 분류(spec §5): SDK·PSEC가 정책(경로 수 상한 `RequestPathLimit` 포함)을 거부했으면 재시도 없이
+/// PolicyNotEnforceable, 그 밖은 생성 실패다. 정책 거부는 policy_validation 코드, 정책 결과 상세, 또는
+/// ERROR_ACCESS_DISABLED_BY_POLICY HRESULT로 드러난다.
+fn spawn_failure(e: &mxc_sdk::v1::Error) -> (Failure, u8) {
+    let details = e.details.as_deref().and_then(|d| d.as_object());
+    let policy = e.code == mxc_sdk::v1::ErrorCode::PolicyValidation
+        || e.native_code.as_deref() == Some("0x800704EC")
+        || details.is_some_and(|d| {
+            d.contains_key("policyFailures") || d.contains_key("policyResultUnavailable")
+        });
+    if policy {
+        (Failure::NotEnforceable, EXIT_NOT_ENFORCEABLE)
+    } else {
+        (Failure::Spawn, 1)
+    }
+}
+
+/// launcher 진입점. 인자는 Host가 발급한 run ID, 목록 파일 SHA-256, file-canary 시험 표시뿐이며 고정 Worker와 고정
+/// 정책만 쓴다.
+pub fn run(run_id: &str, list_sha256: &str, readonly_test: bool) -> ExitCode {
     let Ok(run_id) = RunId::parse(run_id) else {
         return ExitCode::from(EXIT_SETUP_FAILED);
     };
@@ -274,8 +475,16 @@ pub fn run(run_id: &str, readonly_test: bool) -> ExitCode {
     if !(mxc.psec_api_present && mxc.deny_paths) {
         return ExitCode::from(EXIT_NOT_ENFORCEABLE);
     }
+    // plan §2-23 h: 목록 파일을 한 번 열어 한 번 읽은 버퍼로 해시·파싱한다. 실패는 모두 정책상 강제할 수 없는 거부다.
+    let listed = match policy::read_deny_list(&run_id, list_sha256) {
+        Ok(listed) => listed,
+        Err(e) => {
+            let (failure, exit) = request_failure(&e);
+            return fail(&run_id, failure, &e.to_string(), exit);
+        }
+    };
     // 거부 목록·이미지와 그 디렉터리의 DACL 확인을 포함한다.
-    let request = match policy::worker_request(&run_id, readonly_test) {
+    let request = match policy::worker_request(&run_id, readonly_test, &listed) {
         Ok(request) => request,
         Err(e) => {
             let (failure, exit) = request_failure(&e);
@@ -283,13 +492,15 @@ pub fn run(run_id: &str, readonly_test: bool) -> ExitCode {
         }
     };
     // 중계보다 먼저, 실제로 거부한 루트를 Host에 한 줄로 알린다. Host는 이 줄이 probe 때와 다르면 Ready를 거부한다.
-    let denied = request
-        .filesystem
-        .as_ref()
-        .map_or(&[][..], |f| f.denied_paths.as_slice());
+    let denied = denied_roots(
+        request
+            .filesystem
+            .as_ref()
+            .map_or(&[][..], |f| f.denied_paths.as_slice()),
+    );
     let mut diag = io::stderr();
     if diag
-        .write_all(denied_line(denied).as_bytes())
+        .write_all(denied_line(&denied).as_bytes())
         .and_then(|()| diag.flush())
         .is_err()
     {
@@ -299,7 +510,10 @@ pub fn run(run_id: &str, readonly_test: bool) -> ExitCode {
     // SDK 오류 상세(정책 실패의 경로 포함 가능)는 진단 파일로만 보내고 stderr에는 코드만 낸다.
     let mut worker = match mxc_sdk::v1::spawn(request, SpawnOptions::default()) {
         Ok(worker) => worker,
-        Err(e) => return fail(&run_id, Failure::Spawn, &e.to_string(), 1),
+        Err(e) => {
+            let (failure, exit) = spawn_failure(&e);
+            return fail(&run_id, failure, &e.to_string(), exit);
+        }
     };
     let host = |h: std::os::windows::io::BorrowedHandle<'_>| h.try_clone_to_owned().map(File::from);
     let streams = (
@@ -414,6 +628,21 @@ impl Drop for AttributeList<'_> {
 mod tests {
     use super::*;
 
+    /// plan §2-22 d: 일반 자식의 명령줄은 고정 인자를 MSVC 규칙대로 하나씩 넘긴다(경로의 공백·따옴표 포함).
+    #[test]
+    fn job_child_arguments_are_quoted_one_by_one() {
+        let line = command_line(
+            OsStr::new(r"C:\a b\codemode.exe"),
+            &["conformance", "x y", "", r#"a"b\"#],
+        );
+        let text = String::from_utf16(&line[..line.len() - 1]).unwrap();
+        assert_eq!(
+            text,
+            r#""C:\a b\codemode.exe" conformance "x y" "" "a\"b\\""#
+        );
+        assert_eq!(line.last(), Some(&0));
+    }
+
     /// plan §2-13: 합성 경로 marker가 든 SDK 상세는 진단 sink로만 가고 stderr 줄에는 나타나지 않는다.
     #[test]
     fn failure_detail_reaches_only_the_diagnostic_sink() {
@@ -459,6 +688,48 @@ mod tests {
             request_failure(&other),
             (Failure::RequestBuild, EXIT_SETUP_FAILED)
         );
+    }
+
+    /// plan §2-23 h·spec §5: SDK·PSEC의 정책 거부(경로 수 상한 포함)는 재시도 없이 PolicyNotEnforceable 종료 코드다.
+    #[test]
+    fn sdk_policy_refusals_map_to_policy_not_enforceable() {
+        use mxc_sdk::v1::{Error, ErrorCode};
+        let policy = Error::new(ErrorCode::PolicyValidation, "path count");
+        assert_eq!(
+            spawn_failure(&policy),
+            (Failure::NotEnforceable, EXIT_NOT_ENFORCEABLE)
+        );
+        let mut disabled = Error::new(ErrorCode::BackendError, "launch failed");
+        disabled.native_code = Some("0x800704EC".into());
+        assert_eq!(
+            spawn_failure(&disabled),
+            (Failure::NotEnforceable, EXIT_NOT_ENFORCEABLE)
+        );
+        let other = Error::new(ErrorCode::BackendError, "launch failed");
+        assert_eq!(spawn_failure(&other), (Failure::Spawn, 1));
+    }
+
+    /// plan §2-23 h: 새 launcher 인자는 목록 파일 SHA-256(소문자 hex 64자) 하나이고, denied-roots 줄에는 목록 항목이
+    /// 아니라 문자 드라이브 루트만 싣는다.
+    #[test]
+    fn list_hash_argument_and_denied_roots_line() {
+        assert!(is_sha256(&"a1".repeat(32)));
+        for bad in [
+            "",
+            "A1".repeat(32).as_str(),
+            "a1".repeat(31).as_str(),
+            "g".repeat(64).as_str(),
+        ] {
+            assert!(!is_sha256(bad), "{bad}");
+        }
+        let denied = [
+            r"C:\",
+            r"D:\",
+            r"C:\Windows\System32\drivers",
+            r"D:\app\x.dll",
+        ]
+        .map(String::from);
+        assert_eq!(denied_roots(&denied), [r"C:\", r"D:\"]);
     }
 
     #[test]

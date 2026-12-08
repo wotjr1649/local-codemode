@@ -1,0 +1,300 @@
+//! 지속 회수 잠금(spec §9, plan §2-22 a). 회수가 Verified가 아닌 실행은 `.local/runs/cleanup-uncertain`에 run ID·판정
+//! 순위·시각 한 줄만 덧붙인다(덮어쓰지 않음, 경로·SID 없음). `cleanup-uncertain*` 이름이 하나라도 있으면(파일·디렉터리·
+//! reparse·읽지 못함 모두) 모든 실행·conformance 호출은 Worker 생성 전 `CleanupFailed`로 거부하고 doctor가 보고한다.
+//! 지우는 것은 소유자뿐이고 우회 플래그는 없다. 유일한 예외로 lifecycle-fault controller는 자기 표본 잠금만 지운다.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// 주 잠금 이름. 다른 잠금은 모두 이 이름으로 시작한다.
+pub const LATCH: &str = "cleanup-uncertain";
+/// lifecycle-fault 표본 잠금 접두사. 뒤에 RUN_ID나 `ctl-<표본 번호>`가 온다.
+pub const SAMPLE_PREFIX: &str = "cleanup-uncertain.lf-";
+
+/// reparse point 자체를 연다(따라가지 않는다).
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+/// 잠금 저장소. 실제는 `.local/runs` 디렉터리([`Dir`]), C-12는 메모리 안 가짜다.
+pub trait Store {
+    /// 디렉터리 안의 모든 이름. 읽지 못하면 오류다.
+    fn names(&self) -> io::Result<Vec<String>>;
+    /// name 파일 끝에 text를 덧붙인다. 없으면 만들고, 디렉터리·reparse면 쓰지 않고 오류다.
+    fn append(&mut self, name: &str, text: &str) -> io::Result<()>;
+    fn read(&self, name: &str) -> io::Result<String>;
+    fn remove(&mut self, name: &str) -> io::Result<()>;
+}
+
+/// 잠금 이름인가(대소문자 무시, Windows 이름 규칙).
+pub fn is_latch(name: &str) -> bool {
+    name.get(..LATCH.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(LATCH))
+}
+
+/// 거부 사유가 되는 잠금 이름들. 없으면 None이다. 목록을 읽지 못하면 있는 것으로 보고 그 사유를 담는다.
+pub fn latched(store: &impl Store) -> Option<Vec<String>> {
+    match store.names() {
+        Ok(names) => {
+            let found: Vec<String> = names.into_iter().filter(|n| is_latch(n)).collect();
+            (!found.is_empty()).then_some(found)
+        }
+        Err(e) => Some(vec![format!("unreadable:{:?}", e.kind())]),
+    }
+}
+
+/// 지금 `.local/runs`의 잠금(plan §2-22 a). 저장소 위치를 정하지 못해도 있는 것으로 본다.
+pub fn current() -> Option<Vec<String>> {
+    Dir::runs().map_or_else(
+        |e| Some(vec![format!("unreadable:{:?}", e.kind())]),
+        |dir| latched(&dir),
+    )
+}
+
+/// 덧붙일 한 줄: `ID\tRANK\tUNIX_SECONDS\n`. ID는 run ID(hex)나 `ctl-<n>`, RANK는 Failed·Unknown이다.
+pub fn line(id: &str, rank: &str, unix_secs: u64) -> String {
+    format!("{id}\t{rank}\t{unix_secs}\n")
+}
+
+pub fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+pub fn sample_name(id: &str) -> String {
+    format!("{SAMPLE_PREFIX}{id}")
+}
+
+/// 회수가 Verified가 아닌 실행 하나를 잠금 name에 남긴다.
+pub fn record(store: &mut impl Store, name: &str, id: &str, rank: &str) -> io::Result<()> {
+    store.append(name, &line(id, rank, now()))
+}
+
+/// controller: 표본 잠금이 자기가 쓴 줄 그대로일 때만 지운다(Host가 덧붙였으면 그 Host의 잠금 규칙대로 남긴다).
+pub fn release(store: &mut impl Store, name: &str, ours: &str) -> bool {
+    store.read(name).is_ok_and(|text| text == ours) && store.remove(name).is_ok()
+}
+
+/// controller 끝: 남은 표본(id, 순위)을 주 잠금에 먼저 한 번에 덧붙이고, 그게 성공한 뒤에만 names(이 controller가 쓴
+/// 표본 잠금만)를 지운다.
+/// 덧붙이기에 실패하면 아무것도 지우지 않고 오류다. 지우지 못한 표본 잠금은 남아 계속 막는다.
+pub fn fold(
+    store: &mut impl Store,
+    entries: &[(String, &str)],
+    names: &[String],
+) -> io::Result<()> {
+    if entries.is_empty() && names.is_empty() {
+        return Ok(());
+    }
+    let now = now();
+    let text: String = entries
+        .iter()
+        .map(|(id, rank)| line(id, rank, now))
+        .collect();
+    store.append(LATCH, &text)?;
+    for name in names {
+        let _ = store.remove(name);
+    }
+    Ok(())
+}
+
+/// `.local/runs` 디렉터리 저장소.
+pub struct Dir(PathBuf);
+
+impl Dir {
+    pub fn runs() -> io::Result<Self> {
+        let root = codemode_sandbox::windows::repo_root().map_err(io::Error::other)?;
+        Ok(Self(root.join(".local").join("runs")))
+    }
+
+    /// reparse를 따라가지 않고 열어 보통 파일인지 확인한다.
+    fn open(&self, name: &str, options: &mut OpenOptions) -> io::Result<File> {
+        let file = options
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(self.0.join(name))?;
+        let meta = file.metadata()?;
+        if meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::other("latch is not a plain file"));
+        }
+        Ok(file)
+    }
+}
+
+impl Store for Dir {
+    fn names(&self) -> io::Result<Vec<String>> {
+        match fs::read_dir(&self.0) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+            entries => entries?
+                .map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned()))
+                .collect(),
+        }
+    }
+
+    fn append(&mut self, name: &str, text: &str) -> io::Result<()> {
+        fs::create_dir_all(&self.0)?;
+        let mut file = self.open(name, OpenOptions::new().append(true).create(true))?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()
+    }
+
+    fn read(&self, name: &str) -> io::Result<String> {
+        let mut text = String::new();
+        self.open(name, OpenOptions::new().read(true))?
+            .read_to_string(&mut text)?;
+        Ok(text)
+    }
+
+    fn remove(&mut self, name: &str) -> io::Result<()> {
+        fs::remove_file(self.0.join(name))
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    /// 메모리 안 저장소. dirs는 같은 이름의 디렉터리(쓰기 실패), fail은 모든 쓰기 실패, events는 쓰기·지우기 순서다.
+    #[derive(Default)]
+    pub struct Mem {
+        pub files: BTreeMap<String, String>,
+        pub dirs: Vec<String>,
+        pub unreadable: bool,
+        pub fail: bool,
+        pub events: Vec<String>,
+    }
+
+    impl Store for Mem {
+        fn names(&self) -> io::Result<Vec<String>> {
+            if self.unreadable {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            Ok(self.files.keys().chain(&self.dirs).cloned().collect())
+        }
+        fn append(&mut self, name: &str, text: &str) -> io::Result<()> {
+            if self.fail || self.dirs.iter().any(|d| d == name) {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            self.events.push(format!("append {name}"));
+            self.files
+                .entry(name.to_owned())
+                .or_default()
+                .push_str(text);
+            Ok(())
+        }
+        fn read(&self, name: &str) -> io::Result<String> {
+            self.files
+                .get(name)
+                .cloned()
+                .ok_or_else(|| io::ErrorKind::NotFound.into())
+        }
+        fn remove(&mut self, name: &str) -> io::Result<()> {
+            self.events.push(format!("remove {name}"));
+            self.files
+                .remove(name)
+                .map(drop)
+                .ok_or_else(|| io::ErrorKind::NotFound.into())
+        }
+    }
+
+    const RUN: &str = "0123456789abcdef0123456789abcdef";
+
+    /// 잠금 내용은 run ID·순위·시각뿐이고 덧붙이기만 한다.
+    #[test]
+    fn latch_lines_carry_no_path_or_sid_and_are_appended() {
+        let mut store = Mem::default();
+        record(&mut store, LATCH, RUN, "Unknown").unwrap();
+        record(&mut store, LATCH, RUN, "Failed").unwrap();
+        let text = &store.files[LATCH];
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2);
+        for (l, rank) in lines.iter().zip(["Unknown", "Failed"]) {
+            let fields: Vec<&str> = l.split('\t').collect();
+            assert_eq!(fields[..2], [RUN, rank]);
+            assert!(fields[2].parse::<u64>().is_ok());
+            assert!(
+                !l.contains('\\') && !l.contains(':') && !l.contains("S-1-"),
+                "{l}"
+            );
+        }
+    }
+
+    /// 주 잠금·표본 잠금·같은 이름의 디렉터리(reparse 포함)·읽지 못한 목록은 모두 막고, 다른 이름은 막지 않는다.
+    #[test]
+    fn any_latch_name_or_an_unreadable_list_blocks() {
+        let mut store = Mem::default();
+        store.files.insert("0123abcd".into(), String::new());
+        assert_eq!(latched(&store), None);
+        for name in [
+            LATCH,
+            "Cleanup-Uncertain",
+            &sample_name(RUN),
+            "cleanup-uncertain.lf-ctl-3",
+        ] {
+            let mut s = Mem::default();
+            s.files.insert(name.to_owned(), String::new());
+            assert_eq!(latched(&s), Some(vec![name.to_owned()]), "{name}");
+        }
+        let dir = Mem {
+            dirs: vec![LATCH.to_owned()],
+            ..Mem::default()
+        };
+        assert!(latched(&dir).is_some());
+        let unreadable = Mem {
+            unreadable: true,
+            ..Mem::default()
+        };
+        assert!(latched(&unreadable).is_some());
+        // 같은 이름의 디렉터리에는 쓰지 못한다(쓰기 실패는 호출자가 CleanupFailed로 끝낸다).
+        let mut dir = dir;
+        assert!(record(&mut dir, LATCH, RUN, "Unknown").is_err());
+    }
+
+    /// controller는 자기가 쓴 줄 그대로인 표본 잠금만 지운다.
+    #[test]
+    fn release_removes_only_an_unchanged_sample_latch() {
+        let name = sample_name(RUN);
+        let ours = line(RUN, "Unknown", 5);
+        let mut store = Mem::default();
+        store.append(&name, &ours).unwrap();
+        assert!(release(&mut store, &name, &ours));
+        assert!(store.files.is_empty());
+        store.append(&name, &ours).unwrap();
+        store.append(&name, &line(RUN, "Failed", 6)).unwrap();
+        assert!(!release(&mut store, &name, &ours));
+        assert!(store.files.contains_key(&name));
+    }
+
+    /// 주 잠금 덧붙이기가 성공한 뒤에만 표본 잠금을 지운다. 실패하면 아무것도 지우지 않는다.
+    #[test]
+    fn fold_appends_before_it_removes_and_keeps_samples_on_failure() {
+        let names = [sample_name(RUN), sample_name("ctl-2")];
+        let entries = [(RUN.to_owned(), "Failed"), ("ctl-2".to_owned(), "Unknown")];
+        let mut store = Mem::default();
+        for n in &names {
+            store.append(n, "x").unwrap();
+        }
+        store.events.clear();
+        fold(&mut store, &entries, &names).unwrap();
+        assert_eq!(
+            store.events,
+            [
+                format!("append {LATCH}"),
+                format!("remove {}", names[0]),
+                format!("remove {}", names[1]),
+            ]
+        );
+        assert_eq!(store.files[LATCH].lines().count(), 2);
+        let mut failing = Mem::default();
+        for n in &names {
+            failing.append(n, "x").unwrap();
+        }
+        failing.fail = true;
+        assert!(fold(&mut failing, &entries, &names).is_err());
+        assert!(names.iter().all(|n| failing.files.contains_key(n)));
+        assert!(!failing.files.contains_key(LATCH));
+    }
+}

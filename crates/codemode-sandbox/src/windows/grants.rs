@@ -26,12 +26,18 @@ use windows_sys::Win32::System::Registry::{
 
 use super::{check, wide};
 
-/// 키 상한(plan §2-21). 넘으면 멈추고 truncated다.
-pub const MAX_KEYS: u64 = 200_000;
+/// 레지스트리 루트(HKCU·HKLM)마다 따로 두는 키 상한(plan §2-22 c, §2-23 d). 넘으면 그 루트를 멈추고 truncated다.
+pub const MAX_KEYS: u64 = 2_000_000;
 /// 키 깊이 상한.
 pub const MAX_DEPTH: usize = 32;
-/// 서비스·pipe·키 전체 시간 상한.
+/// 레지스트리 루트마다 따로 두는 시간 상한. pipe 이름 열거도 같은 길이의 자기 창을 따로 쓴다.
 pub const TOTAL: Duration = Duration::from_secs(120);
+/// 서비스 열거의 별도 시간 상한(plan §2-22 c).
+pub const SERVICE_TOTAL: Duration = Duration::from_secs(60);
+/// 서비스 수 상한. 넘는 서비스는 보지 않고 truncated다.
+pub const MAX_SERVICES: usize = 10_000;
+/// 보고서의 사용자 SID(S-1-5-21-*) 자리표시자(spec §7, plan §2-22 f).
+pub const USER_SID: &str = "<user-sid>";
 
 /// 허용 ACE 형식(ACCESS_ALLOWED, ACCESS_ALLOWED_CALLBACK)과 같은 배치의 거부 형식.
 const ALLOWED: [u8; 2] = [0, 9];
@@ -52,14 +58,61 @@ pub struct GrantScan {
     /// DACL을 확인하지 않은 named pipe 이름(남의 서버에 접속해야 읽을 수 있다, E-03).
     pub pipes: Vec<String>,
     pub keys: u64,
+    /// 서비스·pipe·어느 레지스트리 루트든 상한에서 멈췄다.
     pub truncated: bool,
+    /// 레지스트리 루트별 (이름, 본 키 수, 잘림). 읽은 순서(HKCU 먼저)다.
+    pub roots: Vec<(String, u64, bool)>,
+    /// (본 서비스 수, 서비스 상한에서 멈춤).
+    pub services: (u64, bool),
+}
+
+/// 문자열 안의 `S-1-5-21-*` SID를 [`USER_SID`]로 바꾼다(대소문자 무시). pipe 이름·키 경로가 사용자 SID를 담을 수 있다.
+pub fn redact_user_sids(s: &str) -> String {
+    const PREFIX: &str = "S-1-5-21-";
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(at) = rest.char_indices().map(|(i, _)| i).find(|&i| {
+        rest.get(i..i + PREFIX.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(PREFIX))
+    }) {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at + PREFIX.len()..];
+        // SID는 마지막 숫자에서 끝난다. 뒤따르는 '-'는 이름의 일부로 남긴다.
+        let run = tail
+            .find(|c: char| !(c.is_ascii_digit() || c == '-'))
+            .unwrap_or(tail.len());
+        let len = tail[..run].trim_end_matches('-').len();
+        out.push_str(USER_SID);
+        rest = &tail[len..];
+    }
+    out.push_str(rest);
+    out
 }
 
 impl GrantScan {
+    /// 사용자 SID를 가리고 정렬한다. 해시는 가린 목록으로 계산한다.
     pub fn finish(&mut self) {
+        for (item, _) in self.matches.iter_mut().chain(self.unreadable.iter_mut()) {
+            *item = redact_user_sids(item);
+        }
+        for pipe in &mut self.pipes {
+            *pipe = redact_user_sids(pipe);
+        }
         self.matches.sort();
         self.unreadable.sort();
         self.pipes.sort();
+    }
+
+    /// 가린 정렬 pipe 이름 목록의 SHA-256(hex). 증거 기록에는 이름 대신 이 값과 수만 둔다(plan §2-22 f).
+    pub fn pipes_sha256(&self) -> io::Result<String> {
+        let mut sorted = self.clone();
+        sorted.finish();
+        let lines: Vec<u8> = sorted
+            .pipes
+            .iter()
+            .flat_map(|p| format!("{p}\n").into_bytes())
+            .collect();
+        Ok(super::gate::hex(&super::gate::sha256(&lines)?))
     }
 
     /// 세 정렬 목록의 SHA-256(hex). 같은 입력이면 열거 순서와 무관하게 같다.
@@ -172,27 +225,42 @@ fn walk<K: Keys>(
     }
 }
 
+/// 루트마다 새 상한(limits)으로 따로 걷고 루트별 키 수·잘림을 남긴다(plan §2-22 c).
+fn walk_roots<K: Keys>(
+    ops: &K,
+    roots: &[(K::Key, &str)],
+    sid: &str,
+    limits: impl Fn() -> GrantLimits,
+    scan: &mut GrantScan,
+) {
+    for (key, name) in roots {
+        let mut part = GrantScan::default();
+        walk(ops, key, name, 0, sid, &limits(), &mut part);
+        scan.matches.append(&mut part.matches);
+        scan.unreadable.append(&mut part.unreadable);
+        scan.keys += part.keys;
+        scan.truncated |= part.truncated;
+        scan.roots
+            .push(((*name).to_owned(), part.keys, part.truncated));
+    }
+}
+
 /// 실제 열거(C-09 capability-grants). sid는 실행 때 `DeriveCapabilitySidsFromName`으로 계산한 capability SID다.
+/// 서비스(60초·1만 개), pipe 이름(120초), HKCU·HKLM 순 레지스트리 루트(루트마다 키 20만·깊이 32·120초)가 각자 상한을 쓴다.
 pub fn capability_grants(sid: &str) -> GrantScan {
-    let limits = GrantLimits {
+    let window = |total| GrantLimits {
         max_keys: MAX_KEYS,
         max_depth: MAX_DEPTH,
-        until: Instant::now() + TOTAL,
+        until: Instant::now() + total,
     };
     let mut scan = GrantScan::default();
-    services(sid, &limits, &mut scan);
-    pipes(&limits, &mut scan);
-    for (root, name) in [(HKEY_LOCAL_MACHINE, "HKLM"), (HKEY_CURRENT_USER, "HKCU")] {
-        walk(
-            &Registry,
-            &Key(root, false),
-            name,
-            0,
-            sid,
-            &limits,
-            &mut scan,
-        );
-    }
+    services(sid, &window(SERVICE_TOTAL), &mut scan);
+    pipes(&window(TOTAL), &mut scan);
+    let roots = [
+        (Key(HKEY_CURRENT_USER, false), "HKCU"),
+        (Key(HKEY_LOCAL_MACHINE, false), "HKLM"),
+    ];
+    walk_roots(&Registry, &roots, sid, || window(TOTAL), &mut scan);
     scan.finish();
     scan
 }
@@ -398,19 +466,28 @@ fn services(sid: &str, limits: &GrantLimits, scan: &mut GrantScan) {
         )
     });
     let names = manager.and_then(|m| service_names(&m, limits.until).map(|names| (m, names)));
-    let (manager, names) = match names {
+    let (manager, mut names) = match names {
         Ok(found) => found,
         Err(e) => {
-            scan.truncated |= e.kind() == io::ErrorKind::TimedOut;
+            let timed_out = e.kind() == io::ErrorKind::TimedOut;
+            scan.truncated |= timed_out;
+            scan.services.1 = timed_out;
             scan.unreadable.push((r"service\*".to_owned(), code(&e)));
             return;
         }
     };
+    if names.len() > MAX_SERVICES {
+        names.truncate(MAX_SERVICES);
+        scan.truncated = true;
+        scan.services.1 = true;
+    }
     for name in names {
         if Instant::now() >= limits.until {
             scan.truncated = true;
+            scan.services.1 = true;
             return;
         }
+        scan.services.0 += 1;
         let wide_name = wide(&name);
         // SAFETY: 유효 관리자 핸들과 NUL로 끝나는 이름만 넘긴다. 보안 설명자 읽기 권한만 연다.
         let service =
@@ -677,6 +754,77 @@ mod tests {
         );
     }
 
+    /// plan §2-22 c: 루트마다 따로 상한을 두고 루트별 키 수·잘림을 남긴다. 한 루트의 잘림이 다른 루트 예산을 쓰지 않는다.
+    #[test]
+    fn each_root_has_its_own_budget_and_truncation() {
+        let t = tree(&[
+            ("HKCU", &["a", "b", "c"], Ok(Vec::new())),
+            (r"HKCU\a", &[], Ok(Vec::new())),
+            (r"HKCU\b", &[], Ok(Vec::new())),
+            (r"HKCU\c", &[], Ok(Vec::new())),
+            ("HKLM", &["x", "y"], Ok(vec![ace(0, 0, CAP, 0x1)])),
+            (r"HKLM\x", &[], Ok(Vec::new())),
+            (r"HKLM\y", &[], Ok(Vec::new())),
+        ]);
+        let roots = [("HKCU".to_owned(), "HKCU"), ("HKLM".to_owned(), "HKLM")];
+        let mut s = GrantScan::default();
+        walk_roots(&t, &roots, CAP, || limits(2, 8), &mut s);
+        // 예전처럼 한 예산을 나눠 쓰면 HKCU가 2개를 다 써 HKLM은 0개였다.
+        assert_eq!(
+            s.roots,
+            [("HKCU".to_owned(), 2, true), ("HKLM".to_owned(), 2, false)]
+        );
+        assert_eq!((s.keys, s.truncated), (4, true));
+        assert_eq!(s.matches, [("HKLM".to_owned(), "0:0x0:0x1".to_owned())]);
+        let mut whole = GrantScan::default();
+        walk_roots(&t, &roots, CAP, || limits(100, 8), &mut whole);
+        assert!(!whole.truncated && whole.roots.iter().all(|r| !r.2));
+    }
+
+    /// plan §2-22 f: pipe 이름·키 경로·읽지 못한 목록의 S-1-5-21-* SID를 자리표시자로 바꾸고, 해시는 가린 목록으로 낸다.
+    #[test]
+    fn user_sids_are_redacted_before_hashing() {
+        let sid = "S-1-5-21-1111111111-2222222222-3333333333-1001";
+        assert_eq!(
+            redact_user_sids(&format!("mojo.{sid}.42")),
+            format!("mojo.{USER_SID}.42")
+        );
+        assert_eq!(
+            redact_user_sids(&format!(r"HKLM\ProfileList\{}", sid.to_ascii_lowercase())),
+            format!(r"HKLM\ProfileList\{USER_SID}")
+        );
+        assert_eq!(
+            redact_user_sids("S-1-5-18 and S-1-15-2-1"),
+            "S-1-5-18 and S-1-15-2-1"
+        );
+        // 예전에는 SID 뒤의 '-'까지 지워 "p-<user-sid>pipe"였다.
+        assert_eq!(
+            redact_user_sids(&format!("p-{sid}-pipe")),
+            format!("p-{USER_SID}-pipe")
+        );
+        let raw = GrantScan {
+            matches: vec![(format!(r"HKCU\{sid}"), "0:0x0:0x1".into())],
+            unreadable: vec![(format!(r"HKLM\{sid}\x"), "5".into())],
+            pipes: vec![format!("p-{sid}"), "plain".into()],
+            ..GrantScan::default()
+        };
+        let mut s = raw.clone();
+        s.finish();
+        let text = format!("{s:?}");
+        assert!(
+            !text.contains("S-1-5-21-") && text.contains(USER_SID),
+            "{text}"
+        );
+        // 다른 사용자의 같은 이름은 가린 뒤 같은 목록·해시다.
+        let other = GrantScan {
+            pipes: vec!["p-S-1-5-21-9-9-9-500".into(), "plain".into()],
+            ..raw.clone()
+        };
+        assert_eq!(other.pipes_sha256().unwrap(), raw.pipes_sha256().unwrap());
+        assert_eq!(raw.pipes_sha256().unwrap(), s.pipes_sha256().unwrap());
+        assert_eq!(raw.sha256().unwrap(), s.sha256().unwrap());
+    }
+
     /// 같은 입력이면 열거 순서와 무관하게 같은 정렬 목록·해시다.
     #[test]
     fn same_input_gives_the_same_sorted_lists_and_hash() {
@@ -692,6 +840,7 @@ mod tests {
             pipes: one.pipes.iter().rev().cloned().collect(),
             keys: 7,
             truncated: true,
+            ..GrantScan::default()
         };
         assert_eq!(one.sha256().unwrap(), other.sha256().unwrap());
         other.finish();
@@ -702,5 +851,14 @@ mod tests {
             ..one.clone()
         };
         assert_ne!(changed.sha256().unwrap(), one.sha256().unwrap());
+    }
+
+    /// plan §2-23 d: 루트별 키 상한은 200만 개이고 깊이·시간 상한은 그대로다.
+    #[test]
+    fn the_per_root_key_cap_is_two_million() {
+        assert_eq!(MAX_KEYS, 2_000_000);
+        assert_eq!(MAX_DEPTH, 32);
+        assert_eq!(TOTAL, Duration::from_secs(120));
+        assert_eq!(SERVICE_TOTAL, Duration::from_secs(60));
     }
 }

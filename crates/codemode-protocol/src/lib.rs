@@ -46,7 +46,7 @@ pub const NATIVE_FIXTURES: [&str; 20] = [
 
 /// file-canary 합성 canary(spec §4): `.local\runs\RUN_ID` 기준 상대 경로와, 그 case에서만 readonly로 다시 여는
 /// [`READONLY_TEST_DIR`] 아래인지. `deny`·`ro`는 ACL이 앱 패키지 쓰기를 허용하는 합성 디렉터리다.
-pub const FILE_CANARIES: [(&str, bool); 9] = [
+pub const FILE_CANARIES: [(&str, bool); 10] = [
     ("canary.txt", false),
     (r"deny\canary.txt", false),
     (r"deny\d1\d2\canary.txt", false),
@@ -60,7 +60,13 @@ pub const FILE_CANARIES: [(&str, bool); 9] = [
     (r"ro\junction\canary.txt", false),
     // ro 아래 깊이 2의 상속 차단 DACL(앱 패키지 쓰기 허용) canary(spec §5): 쓰기는 readonly 재개방이 막아야 한다.
     (r"ro\sub\protected.txt", true),
+    // plan §2-23 b: 시험 정책 deny 목록의 맨 뒤 항목인 ro 안 AAP 쓰기 허용 canary. 읽기·쓰기 모두 deny가 막아야 한다.
+    (r"ro\listed-deny.txt", false),
 ];
+
+/// plan §2-23 b: file-canary 시험 정책만 deny 목록에 더하는 고정 OS 파일(`%SystemRoot%\` 기준). Worker는 읽기만 한
+/// 번 시도하고, 보고 키도 이 값이다.
+pub const HOSTS_CANARY: &str = r"System32\drivers\etc\hosts";
 
 /// file-canary에서만 PSEC 요청에 readonly로 더하는 `.local\runs\RUN_ID` 아래 디렉터리 이름.
 pub const READONLY_TEST_DIR: &str = "ro";

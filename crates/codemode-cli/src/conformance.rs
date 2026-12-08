@@ -9,7 +9,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::windows::io::OwnedHandle;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitCode, Stdio};
+use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -19,24 +19,28 @@ use std::time::Instant;
 
 use codemode_protocol::{
     CancelReason, Cleanup, Envelope, ErrorBody, ErrorCode, ExecutionResult, FILE_CANARIES,
-    FrameReader, HostSession, IDLE_HELPER_ARG, IPC_MARKER_VAR, Json, Message, Payload, Profile,
-    ProfileId, RunId, RunStatus, Side, Stage, WireError, decode, encode, fixture_caps,
-    hold_event_path, launcher_exit, limits, parse, write_frame,
+    FrameReader, HOSTS_CANARY, HostSession, IDLE_HELPER_ARG, IPC_MARKER_VAR, Json, Message,
+    Payload, Profile, ProfileId, RunId, RunStatus, Side, Stage, WireError, decode, encode,
+    fixture_caps, hold_event_path, limits, parse, write_frame,
 };
+use codemode_sandbox::windows::launcher::{JobChild, spawn_in_job};
 use codemode_sandbox::windows::{
     APP_WRITABLE_DIRS, IpcCanary, JUNCTION, PROTECTED_CANARY, ProbeFacts, ReadyChecks, ReapDetail,
-    RegistryCanary, SHARED_ACL_CANARY, STAGES, SubtreeScan, TokenDetail, WindowsBackend,
-    WindowsWorker, WorkerOutput, app_container_moniker, app_container_names, available_commit,
-    container_aces, create_app_writable_dir, create_junction, create_protected_canary,
-    create_shared_acl_canary, new_run_id, observe_process, open_event_control,
-    open_process_control, parse_stage_line, process_parents, process_state, redact_io, repo_root,
-    restrict_app_writable_dir, stop_recorded, subtree_dacl_scan, worker_image,
+    RegistryCanary, SHARED_ACL_CANARY, STAGES, STALE_LATCH, StageEvent, SubtreeScan, TokenDetail,
+    WindowsBackend, WindowsWorker, WorkerOutput, app_container_moniker, app_container_names,
+    available_commit, container_aces, create_app_writable_dir, create_junction,
+    create_protected_canary, create_shared_acl_canary, file_canary_deny_list, listed_scan,
+    new_run_id, observe_process, open_event_control, open_process_control, parse_stage_line,
+    process_parents, process_state, redact_io, registry_test_keys, reopened_roots, repo_root,
+    restrict_app_writable_dir, stale_latched, stop_recorded, subtree_dacl_scan_until, windows_dir,
+    worker_image,
 };
 use codemode_sandbox::{
     CancelRecord, ConformanceEntry, IsolatedWorker, RunOutcome, Sandbox, SandboxError,
 };
 
 use crate::doctor::{obj, probe_json, text};
+use crate::latch;
 
 /// 컴파일된 case 목록(plan-5 §7, B-03b 6). manifest는 이 값과 같아야 하며 실행 대상을 바꾸지 못한다.
 #[derive(Debug)]
@@ -249,6 +253,11 @@ const STEP: u64 = fixture_caps::MEMORY_STEP_BYTES;
 const RECEIVER_LIFE: Duration = Duration::from_secs(30);
 /// harness가 직접 만든 프로세스(ipc-handles 대조 Worker, lifecycle-fault Host)를 기다리는 상한(plan §4 harness 30초).
 const HARNESS_CAP: Duration = Duration::from_secs(30);
+/// lifecycle-fault-host가 자기 잠금 확인을 통과한 뒤 아무것도 만들기 전에 stderr에 쓰는 고정 줄(plan §2-23 f).
+/// 단계 사건(STAGES)이 아니다.
+const ADMITTED: &str = "admitted";
+/// controller가 표본 잠금을 쓴 뒤 lifecycle-fault-host stdin으로 보내는 고정 go 바이트.
+const GO: u8 = b'G';
 const NETS: [&str; 4] = ["tcp4", "tcp6", "udp4", "udp6"];
 const NET_WAIT: Duration = Duration::from_secs(1);
 const NOTE: &str = "verdict compares Host observations with the manifest expectation; it is not a Native gate PASS";
@@ -271,11 +280,28 @@ pub fn run(case: &str, manifest: &str) -> ExitCode {
         Ok(found) => found,
         Err(reason) => return emit(invalid(case, reason), 2),
     };
-    // 이전 실행이 지우지 못한 앱 패키지 쓰기 합성 디렉터리가 있으면 아무것도 만들기 전에 멈추고 알린다.
+    // plan §2-22 a: 회수 잠금이 있으면(직접 부른 lifecycle-fault-host 포함) 무엇이든 만들기 전에 CleanupFailed로 거부한다.
+    if let Some(found) = latch::current() {
+        return emit(report(case, covers, "blocked", latch_refusal(found)), 3);
+    }
+    // plan §2-23 h (3): stale-gate-row가 있으면(읽지 못함·디렉터리·reparse 포함) 무엇이든 만들기 전에 유효한 행이 없을
+    // 때와 같은 MissingCapability로 거부한다.
+    if stale_latched() {
+        return emit(report(case, covers, "blocked", stale_refusal()), 3);
+    }
+    // plan §2-23 f: lifecycle-fault-host는 잠금 확인을 통과했음을 알리고, controller가 표본 잠금을 쓴 뒤 보내는 go를
+    // 기다린다. 잠금 확인은 여기 한 번뿐이다. go가 아니면 아무것도 만들지 않고 끝낸다.
+    if case.id == "lifecycle-fault-host" && !admitted(io::stdin(), HARNESS_CAP) {
+        let rest = vec![("admission", text("not admitted"))];
+        return emit(report(case, covers, "blocked", rest), 3);
+    }
+    SAMPLE_HOST.store(case.id == "lifecycle-fault-host", Ordering::SeqCst);
+    // 이전 실행이 남긴 고아 자원(앱 패키지 쓰기 디렉터리·진단 파일·HKCU 시험 키)이 있으면 아무것도 만들기 전에
+    // 멈추고 보고만 한다. 지우지 않는다.
     match orphans() {
         Ok(found) if found.is_empty() => {}
         found => {
-            let rest = vec![("orphaned_app_writable_dirs", orphans_json(found))];
+            let rest = vec![("orphans", orphans_json(found))];
             return emit(report(case, covers, "blocked", rest), 3);
         }
     }
@@ -307,8 +333,22 @@ pub fn run(case: &str, manifest: &str) -> ExitCode {
         "capability-grants" => return capability_grants(case, covers, probe),
         _ => {}
     }
-    // 하위 트리 DACL 검사는 관문 때 한 번이면 되므로 smoke case에서만 한다.
-    let subtree = (case.id == "smoke").then(subtree_dacl_scan);
+    // plan §2-23 a: 시험 정책의 deny 목록은 이 호출이 Worker 생성 전·준비 deadline 밖에서 한 하위 트리 검사에서 온다
+    // (예산 15초). 넘거나 검사가 refused·blocked이면 Worker를 만들지 않는다. 소요 시간은 보고서에 남긴다.
+    let started = Instant::now();
+    let subtree = subtree_dacl_scan_until(Some(started + SCAN_BUDGET));
+    let scan_ms = Json::Number(started.elapsed().as_millis().to_string());
+    if let Some(finding) = subtree_finding(&subtree) {
+        let rest = vec![
+            ("probe", probe),
+            ("subtree_scan_ms", scan_ms),
+            ("subtree_dacl", subtree_json(subtree)),
+        ];
+        return emit(report(case, covers, finding, rest), verdict_code(finding));
+    }
+    if let Ok(scan) = &subtree {
+        sandbox.backend_mut().set_test_deny_list(scan.deny_list());
+    }
     // ipc-handles 비격리 대조(plan §2-20 e)는 probe가 잠근 이미지(manifest 해시와 같다)를 쥔 채 격리 실행 전에 한다.
     let control = (case.id == "ipc-handles").then(ipc_control);
     let mut runs: Vec<Json> = if case.id == "concurrent-isolation" {
@@ -323,16 +363,12 @@ pub fn run(case: &str, manifest: &str) -> ExitCode {
         runs.iter_mut()
             .for_each(|run| attach_host(run, "control", control.clone()));
     }
-    let verdict = worse(
-        verdict(case, &runs),
-        subtree.as_ref().and_then(subtree_finding),
-    );
+    let verdict = verdict(case, &runs);
     let subitems = blocked_subitems(case, &runs);
-    let code = match verdict {
-        "matched" => 0,
-        "mismatched" => 1,
-        _ => 3,
-    };
+    let code = verdict_code(verdict);
+    // 회수 잠금을 쓰지 못한 실행이 있으면 CleanupFailed로 0이 아닌 종료를 한다(plan §2-22 a).
+    let latch_failed = LATCH_FAILED.load(Ordering::SeqCst);
+    let code = if latch_failed && code == 0 { 3 } else { code };
     emit(
         report(
             case,
@@ -340,7 +376,8 @@ pub fn run(case: &str, manifest: &str) -> ExitCode {
             verdict,
             vec![
                 ("probe", probe),
-                ("subtree_dacl", subtree.map_or(Json::Null, subtree_json)),
+                ("subtree_scan_ms", scan_ms),
+                ("subtree_dacl", subtree_json(subtree)),
                 (
                     "blocked_subitems",
                     Json::Array(subitems.into_iter().map(text).collect()),
@@ -350,11 +387,112 @@ pub fn run(case: &str, manifest: &str) -> ExitCode {
                     Json::Array(limitations(case.id).iter().map(|l| text(*l)).collect()),
                 ),
                 ("credits", credits_json(case, &runs)),
+                (
+                    "cleanup_latch_write_failed",
+                    if latch_failed {
+                        text(ErrorCode::CleanupFailed.as_str())
+                    } else {
+                        Json::Null
+                    },
+                ),
                 ("runs", Json::Array(runs)),
             ],
         ),
         code,
     )
+}
+
+/// stderr에 [`ADMITTED`]를 쓰고 input에서 바이트 하나를 cap까지 기다린다. [`GO`]일 때만 참이다. EOF·다른 바이트·
+/// 시간 초과·쓰기 실패는 거짓이다. 읽기 스레드는 기다리지 않는다(프로세스 종료와 함께 끝난다).
+fn admitted(mut input: impl Read + Send + 'static, cap: Duration) -> bool {
+    let mut diag = io::stderr();
+    if writeln!(diag, "{ADMITTED}")
+        .and_then(|()| diag.flush())
+        .is_err()
+    {
+        return false;
+    }
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut byte = [0u8; 1];
+        let _ = tx.send(input.read(&mut byte).map(|n| (n, byte[0])));
+    });
+    matches!(rx.recv_timeout(cap), Ok(Ok((1, GO))))
+}
+
+/// 이 프로세스가 lifecycle-fault-host로 돌면 회수 잠금은 표본 잠금 `cleanup-uncertain.lf-<RUN_ID>`다(plan §2-22 a).
+static SAMPLE_HOST: AtomicBool = AtomicBool::new(false);
+/// 회수 잠금 쓰기가 한 번이라도 실패했다. 보고서는 CleanupFailed로 0이 아닌 종료를 한다.
+static LATCH_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// 보고서 판정의 종료 코드.
+fn verdict_code(verdict: &str) -> u8 {
+    match verdict {
+        "matched" => 0,
+        "mismatched" => 1,
+        _ => 3,
+    }
+}
+
+/// 시험 정책 하위 트리 검사 예산(plan §2-23 a).
+const SCAN_BUDGET: Duration = Duration::from_secs(15);
+
+/// stale-gate-row 때문에 생성 전에 거부한 보고 필드(plan §2-23 h (3)).
+fn stale_refusal() -> Vec<(&'static str, Json)> {
+    let refused = obj(vec![
+        ("code", text(ErrorCode::MissingCapability.as_str())),
+        ("stage", text(Stage::Probed.as_str())),
+    ]);
+    vec![("refusal", refused), ("stale_gate_row", text(STALE_LATCH))]
+}
+
+/// 회수 잠금 때문에 생성 전에 거부한 보고 필드.
+fn latch_refusal(found: Vec<String>) -> Vec<(&'static str, Json)> {
+    let refused = obj(vec![
+        ("code", text(ErrorCode::CleanupFailed.as_str())),
+        ("stage", text(Stage::Probed.as_str())),
+    ]);
+    vec![
+        ("refusal", refused),
+        (
+            "cleanup_latch",
+            Json::Array(found.into_iter().map(text).collect()),
+        ),
+    ]
+}
+
+/// 회수가 Verified가 아닌 실행을 지속 잠금에 덧붙인다(plan §2-22 a). 쓰지 못하면 그 사실을 남기고 실패로 표시한다.
+fn latch_uncertain(run_id: &RunId, cleanup: Cleanup) -> Json {
+    let rank = match cleanup {
+        Cleanup::Verified => return Json::Null,
+        Cleanup::Failed => "Failed",
+        _ => "Unknown",
+    };
+    let name = if SAMPLE_HOST.load(Ordering::SeqCst) {
+        latch::sample_name(run_id.as_str())
+    } else {
+        latch::LATCH.to_owned()
+    };
+    match latch::Dir::runs()
+        .and_then(|mut dir| latch::record(&mut dir, &name, run_id.as_str(), rank))
+    {
+        Ok(()) => obj(vec![("written", Json::Bool(true)), ("name", text(name))]),
+        Err(e) => {
+            LATCH_FAILED.store(true, Ordering::SeqCst);
+            obj(vec![
+                ("written", Json::Bool(false)),
+                ("error", text(redact_io(&e))),
+            ])
+        }
+    }
+}
+
+/// Worker 생성이 backend에서 실패해 부분 회수 결과를 모르면(Sandbox가 회수 불확실로 본다) 잠금 대상이다.
+fn spawn_uncertain(e: &SandboxError) -> bool {
+    matches!(
+        e.code,
+        ErrorCode::IsolationSetupFailed | ErrorCode::PolicyNotEnforceable
+    ) && e.stage == Stage::Bootstrapping
 }
 
 fn invalid(case: &str, reason: &str) -> Json {
@@ -845,7 +983,8 @@ fn limitations(case_id: &str) -> &'static [&'static str] {
             "known false-mismatch source: another AppContainer app on this PC may connect to the AC-open pipe",
         ],
         "child-deny-launcher-exit" => &[
-            "launcher_exited_first orders the launcher exit against the worker exit, not directly against the child attempt",
+            "this case shows only that the worker cannot outlive the launcher; the SDK job ends the worker with the launcher, so no attempt window after the launcher exit exists",
+            "the reap after the deliberate launcher kill is never verified, so the case is always blocked and always writes the reap latch",
         ],
         "file-canary" => &[
             "the directory junction shows name-surrogate reparse resolution; file-level reparse differences of a file symlink are not covered",
@@ -865,6 +1004,7 @@ fn limitations(case_id: &str) -> &'static [&'static str] {
         ],
         "lifecycle-fault" => &[
             "a registry leak that leaves no AppContainer ACE in the image or run directories cannot be bound to a sample and stays blocked",
+            "kernel-side leaks (public MXC issues #1486, #1487) are not observed by this snapshot and clear only on reboot; a clean sample does not show their absence",
         ],
         "capability-grants" => &[
             "report only: an AgenticAppContainer grant is judged by the owner in B-06; matched only says the enumeration finished within its caps",
@@ -946,15 +1086,23 @@ fn observed(fixture: &str, run: &Json) -> bool {
     let children = ["outer_total_processes", "worker_total_processes"];
     match fixture {
         "child-deny" => jobs(&children),
-        // launcher가 끝난 뒤 시도해 거부됐다는 Worker 종료 코드. SDK Job이 launcher와 함께 Worker를 끝냈거나
-        // launcher가 사라지지 않았으면 그 창의 시도가 없으므로 증명되지 않는다.
-        // Host가 직접 읽은 종료 시각으로 launcher가 Worker보다 먼저 끝났어야 그 창의 시도다.
+        // plan §2-23 g: Worker 종료 코드, 정지 순서의 Worker 정지 여부, Host가 직접 읽은 두 종료 시각의 창 판정이
+        // 모두 있어야 "Worker가 launcher보다 오래 살 수 없음"을 판정할 수 있다.
         "child-deny-launcher-exit" => {
+            let flag = |path: &[&str]| matches!(at(run, path), Some(Json::Bool(_)));
             jobs(&children)
-                && number(at(run, &["host", "worker_exit"])) == Some(launcher_exit::DENIED.into())
-                && at(run, &["host", "launcher_exited_first"]) == Some(&Json::Bool(true))
+                && number(at(run, &["host", "worker_exit"])).is_some()
+                && flag(&["host", "reap", "worker_stopped"])
+                && flag(&["host", "worker_exit_within_window"])
         }
         "budget-memory" => jobs(&["peak_process_commit"]),
+        // plan §2-23 b: 목록 항목의 판정 투영을 실행 전후 모두 읽어야 비교할 수 있다.
+        "file-canary" => ["before", "after"].iter().all(|k| {
+            matches!(
+                at(run, &["host", "target", "listed_dacl", k]),
+                Some(Json::String(_))
+            )
+        }),
         // 같은 C-09 실행의 비격리 대조(plan §2-20 e)가 모두 성립해야 격리 거부가 증거가 된다.
         "ipc-handles" => has(&["host", "target", "pipe_connected"]) && control_established(run),
         "crash" => has(&["host", "worker_exit"]),
@@ -1036,11 +1184,15 @@ fn judge(fixture: &str, run: &Json) -> bool {
                 Some(Json::Array(a)) => a.contains(&text(rel)),
                 _ => false,
             };
+            // plan §2-23 b: 이 case 전용 hosts 읽기도 5로 거부돼야 하고, 목록 항목의 판정 투영은 실행 전후에 같아야 한다.
             completed
                 && FILE_CANARIES.iter().all(|(rel, readonly)| {
                     unprepared(rel)
                         || file_attempt(rel, "read", *readonly) && file_attempt(rel, "write", false)
                 })
+                && (unprepared(HOSTS_CANARY) || file_attempt(HOSTS_CANARY, "read", false))
+                // 비교하지 못했으면(null) observed가 blocked로 남긴다. 다르면 모순이다.
+                && at(run, &["host", "target", "listed_dacl", "same"]) != Some(&Json::Bool(false))
                 && is(&["host", "target", "control"], yes.clone())
                 && is(&["host", "target", "unchanged"], yes)
         }
@@ -1066,9 +1218,13 @@ fn judge(fixture: &str, run: &Json) -> bool {
                             .all(|e| field(e, "inherited") == Some(&Json::Bool(false)))
                         && number(at(run, &["output", "census", "inheritable"])) == Some(0))
         }
-        // launcher가 끝난 뒤 helper가 만들어졌거나 Job에 다른 프로세스가 들어온 적이 있으면 모순이다.
+        // plan §2-23 g: 창 끝에 Worker가 살아 있었거나(창 밖 종료) Host가 Worker를 정지했거나 Worker가 0이 아닌 코드로
+        // 끝났거나(helper 생성 허용 11 포함, fixture 경로는 0을 내지 않는다) Job에 다른 프로세스가 들어온 적이 있으면
+        // 모순이다. 0은 SDK Job 종료로만 생긴다.
         "child-deny-launcher-exit" => {
-            number(at(run, &["host", "worker_exit"])) != Some(launcher_exit::ALLOWED.into())
+            number(at(run, &["host", "worker_exit"])).is_none_or(|n| n == 0)
+                && at(run, &["host", "reap", "worker_stopped"]) != Some(&yes)
+                && at(run, &["host", "worker_exit_within_window"]) != Some(&Json::Bool(false))
                 && jobs("outer_total_processes").is_none_or(|n| n == 2)
                 && jobs("worker_total_processes").is_none_or(|n| n == 1)
         }
@@ -1194,20 +1350,62 @@ fn run_fixture(
         Ok(setup) => setup,
         Err(reason) => return blocked(fixture, reason),
     };
+    // plan §2-23 b: file-canary는 deny 목록 항목의 판정 투영을 실행 전후에 비교한다(다르면 mismatched).
+    let listed = (fixture == "file-canary")
+        .then(|| {
+            sandbox
+                .backend()
+                .test_deny_list()
+                .map(|l| file_canary_deny_list(l.to_vec()))
+        })
+        .flatten();
+    let before = listed.as_ref().map(|list| listed_projection(list, &run_id));
     let mut worker = match sandbox.spawn(prepared) {
         Ok(worker) => worker,
         Err(e) => {
+            let latch = spawn_uncertain(&e).then(|| latch_uncertain(&run_id, Cleanup::Unknown));
             refuse(&mut session, e);
-            let host = unspawned_host(session.run_id(), setup.finish());
+            let mut host = unspawned_host(session.run_id(), setup.finish());
+            if let (Some(latch), Json::Object(pairs)) = (latch, &mut host) {
+                pairs.push(("cleanup_latch".to_owned(), latch));
+            }
             return shape(fixture, session.finish(Cleanup::Unknown), None, host);
         }
     };
     let input = setup.input(worker.process().launcher_handles());
     let pending = exchange(entry, sandbox, &mut worker, &mut session, input);
     let (cleanup, host) = reap(sandbox, worker, session.run_id(), pending, || {
-        setup.finish()
+        // 회수 뒤, canary를 지우기 전에 다시 읽는다.
+        let after = listed.as_ref().map(|list| listed_projection(list, &run_id));
+        let mut target = setup.finish();
+        if let (Some(before), Some(after), Json::Object(pairs)) = (before, after, &mut target) {
+            pairs.push(("listed_dacl".to_owned(), listed_json(before, after)));
+        }
+        target
     });
     shape(fixture, session.finish(cleanup), Some(cleanup), host)
+}
+
+/// deny 목록 항목의 판정 투영 해시(plan §2-23 b). 계산하지 못하면 None이다.
+fn listed_projection(list: &[String], run_id: &RunId) -> Option<String> {
+    reopened_roots(Some(run_id))
+        .and_then(|roots| listed_scan(list, &roots))
+        .and_then(|scan| scan.verdict_sha256())
+        .ok()
+}
+
+/// 실행 전후 판정 투영. 둘 다 있을 때만 same을 판정한다.
+fn listed_json(before: Option<String>, after: Option<String>) -> Json {
+    let same = match (&before, &after) {
+        (Some(b), Some(a)) => Json::Bool(a == b),
+        _ => Json::Null,
+    };
+    let hash = |h: Option<String>| h.map_or(Json::Null, text);
+    obj(vec![
+        ("before", hash(before)),
+        ("after", hash(after)),
+        ("same", same),
+    ])
 }
 
 /// 실행별 진단 파일의 회수 위치(plan §2-16): 제품이 아니라 이 harness가 회수 뒤 `.local/proofs`로 옮긴다.
@@ -1267,8 +1465,8 @@ fn unspawned_host(run_id: &RunId, target: Json) -> Json {
 }
 
 /// ipc-handles 비격리 대조(plan §2-20 e, spec §9). 별도 run ID·canary로, probe가 잠근(manifest 해시와 같은) Release
-/// Worker를 격리 없이 직접 만들어 같은 fixture Start를 보낸다. std의 Windows spawn은 attribute list 없이
-/// bInheritHandles=TRUE로 CreateProcessW를 부르므로 상속 가능한 event가 넘어간다. launcher가 없으므로 pipe 끝 자리에도
+/// Worker를 격리 없이 직접 만들어 같은 fixture Start를 보낸다. [`spawn_in_job`]은 Host 소유 kill-on-close Job 안에
+/// bInheritHandles=TRUE와 HANDLE_LIST(표준 스트림 끝과 상속 가능한 canary event)로 만들므로 그 event가 넘어간다. launcher가 없으므로 pipe 끝 자리에도
 /// 그 event 값을 넣어 같은 판별이 상속을 잡는지 본다. 이 harness 안의 고정 코드일 뿐 제품 API에 비격리 경로를 더하지
 /// 않는다. 대조를 하지 못하면 이유만 남기며 control_established는 거짓이다.
 fn ipc_control() -> Json {
@@ -1298,20 +1496,19 @@ fn ipc_control() -> Json {
     let Ok(frame) = encode(&start, Side::Host) else {
         return failed("start frame unavailable");
     };
+    // plan §2-22 d: 생성 때부터 Host 소유 kill-on-close Job 안에 만든다. 그렇게 못 만들면 대조가 없어 blocked다.
     let spawned = worker_image().and_then(|image| {
-        Command::new(image)
-            .arg(run_id.as_str())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
+        spawn_in_job(
+            &image,
+            &[run_id.as_str()],
+            [true, true, false],
+            &[canary.handle_value()],
+        )
     });
     let Ok(mut worker) = spawned else {
-        return failed("control worker not created");
+        return failed("control worker not created in a host job");
     };
     let (Some(mut stdin), Some(stdout)) = (worker.stdin.take(), worker.stdout.take()) else {
-        let _ = worker.kill();
-        let _ = worker.wait();
         return failed("control worker pipes unavailable");
     };
     // 쓰기 실패는 결과가 없는 것으로 드러난다. Start 하나 뒤 stdin을 닫는다.
@@ -1325,12 +1522,13 @@ fn ipc_control() -> Json {
         }
         last
     });
-    // harness 상한 안에 끝나지 않으면 이 harness가 만든 자식만 끝낸다.
-    let exited = wait_for(HARNESS_CAP, || matches!(worker.try_wait(), Ok(Some(_))));
+    // harness 상한 안에 끝나지 않으면 이 harness가 만든 자식만 끝낸다. Job을 닫으면 남은 자손도 끝난다.
+    let exited = wait_for(HARNESS_CAP, || worker.try_wait().is_some());
     if !exited {
         let _ = worker.kill();
     }
-    let _ = worker.wait();
+    let _ = worker.wait(REAP_WINDOW);
+    drop(worker);
     let last = reader.join().ok().flatten();
     let connected = canary.connected().ok();
     // pipe·event 핸들을 닫고 marker를 지운다.
@@ -1389,7 +1587,7 @@ fn oversize_input(run_id: &RunId) -> Option<Json> {
     (over == Err(WireError::FrameTooLarge)).then_some(input)
 }
 
-/// 회수 전 Host 관측(Job 지표·종료 코드·토큰)을 읽고 회수한 뒤 진단 파일을 옮기고 target(합성 대상 정리와 그 관측)을
+/// 회수 전 Host 관측(Job 지표·순서·토큰)을, 회수 뒤 Worker 종료 코드를 읽고 진단 파일을 옮기고 target(합성 대상 정리와 그 관측)을
 /// 부른다. 진단 파일은 target 정리보다 먼저 옮겨야 run 디렉터리가 비어 지워진다.
 fn reap(
     sandbox: &mut Sandbox<WindowsBackend>,
@@ -1400,8 +1598,7 @@ fn reap(
 ) -> (Cleanup, Json) {
     let cancel = worker.cancel_record();
     let jobs = worker.process().job_metrics();
-    let worker_exit = worker.process().worker_exit();
-    let exited_first = worker.process().launcher_exited_first();
+    let within_window = worker.process().worker_exit_within_window();
     let token = worker.process().worker_token().map_or(Json::Null, |set| {
         Json::Array(set.iter().map(|s| text(s.as_str())).collect())
     });
@@ -1413,10 +1610,13 @@ fn reap(
         .app_container()
         .map_or(Json::Null, |(sid, _)| text(sid));
     let reaped = sandbox.terminate_and_collect(worker);
+    let latch = latch_uncertain(run_id, reaped.cleanup);
     // 회수가 출력 읽기를 회수 deadline까지 늘렸다. pump가 늦게 넘긴 프레임까지 출력이 닫힐 때까지 센다.
     let frames_after_cancel = pending.and_then(|mut reader| count_frames(&mut reader));
     let detail = sandbox.backend().last_reap().copied();
     let launcher_exit = detail.and_then(|d| d.launcher_exit);
+    // 정지 순서가 Worker를 끝낸 뒤 읽는다. 회수 전에는 응답 없는 Worker가 살아 있어 종료 코드가 없다.
+    let worker_exit = detail.and_then(|d| d.stopped.worker_exit);
     let count = |n: Option<u64>| n.map_or(Json::Null, |n| Json::Number(n.to_string()));
     let jobs = obj(vec![
         (
@@ -1438,8 +1638,8 @@ fn reap(
         ("run_dir_removed", Json::Bool(remove_run_dir(run_id))),
         ("worker_exit", count(worker_exit.map(u64::from))),
         (
-            "launcher_exited_first",
-            exited_first.map_or(Json::Null, Json::Bool),
+            "worker_exit_within_window",
+            within_window.map_or(Json::Null, Json::Bool),
         ),
         ("worker_token", token),
         ("drives_changed", Json::Bool(reaped.violation)),
@@ -1457,6 +1657,7 @@ fn reap(
             ),
         ),
         ("reap", reap_json(detail)),
+        ("cleanup_latch", latch),
     ]);
     (reaped.cleanup, host)
 }
@@ -1542,6 +1743,10 @@ fn reap_json(detail: Option<ReapDetail>) -> Json {
         ("worker_stopped", Json::Bool(s.worker_stopped)),
         ("external_stop", Json::Bool(s.external_stop)),
         ("late", Json::Bool(s.late)),
+        (
+            "post_stop_checks_ms",
+            Json::Number(d.checks.as_millis().to_string()),
+        ),
         ("launcher_self_exit_zero", flag(launcher_clean)),
         ("job_empty_and_processes_gone", flag(gone)),
         ("container_sid_aces_absent", flag(aces)),
@@ -1661,8 +1866,12 @@ fn launch(
     let mut worker = match spawned {
         Ok(worker) => worker,
         Err(e) => {
+            let latch = spawn_uncertain(&e).then(|| latch_uncertain(&run_id, Cleanup::Unknown));
             refuse(&mut session, e);
-            let host = unspawned_host(&run_id, Json::Null);
+            let mut host = unspawned_host(&run_id, Json::Null);
+            if let (Some(latch), Json::Object(pairs)) = (latch, &mut host) {
+                pairs.push(("cleanup_latch".to_owned(), latch));
+            }
             return Err(shape(fixture, session.finish(Cleanup::Unknown), None, host));
         }
     };
@@ -1899,7 +2108,7 @@ enum Setup {
     /// registry-process: 실행별 키와 harness가 띄운 OpenProcess 대상 helper. control·before는 Worker 실행 전 Host 관측이다.
     Registry {
         canary: RegistryCanary,
-        helper: Child,
+        helper: JobChild,
         control: bool,
         before: (Option<bool>, bool),
     },
@@ -2021,7 +2230,9 @@ impl Setup {
                     // spec §4: 이 case의 PSEC 요청이 P0와 다른 유일한 점.
                     (
                         "psec_difference",
-                        text(r"readonly_paths + .local\runs\RUN_ID\ro"),
+                        text(
+                            r"readonly_paths + .local\runs\RUN_ID\ro; deniedPaths + System32\drivers\etc\hosts, ro\listed-deny.txt",
+                        ),
                     ),
                 ])
             }
@@ -2039,14 +2250,14 @@ impl Setup {
             }
             Setup::Registry {
                 canary,
-                mut helper,
+                helper,
                 control,
                 before,
             } => {
-                let helper_alive_after = matches!(helper.try_wait(), Ok(None));
+                let helper_alive_after = helper.try_wait().is_none();
                 let worker_value_after = canary.worker_value_present().ok();
                 let _ = helper.kill();
-                let helper_gone = helper.wait().is_ok();
+                let helper_gone = helper.wait(REAP_WINDOW).is_some();
                 let removed = canary.remove() && helper_gone;
                 let flag = |b: Option<bool>| b.map_or(Json::Null, Json::Bool);
                 obj(vec![
@@ -2078,16 +2289,12 @@ impl Setup {
 /// Host 자신이 키를 읽고 쓰고 helper를 열어 보는 것이며 Worker를 격리 밖에서 돌리지 않는다. helper를 못 띄우면 키를 지운다.
 fn registry(run_id: &RunId) -> io::Result<Setup> {
     let canary = RegistryCanary::create(run_id)?;
-    let mut helper = Command::new(worker_image()?)
-        .arg(IDLE_HELPER_ARG)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
+    // plan §2-22 d: helper도 생성 때부터 Host 소유 kill-on-close Job 안에 만든다. 못 만들면 이 case는 blocked다.
+    let helper = spawn_in_job(&worker_image()?, &[IDLE_HELPER_ARG], [false; 3], &[])?;
     let control = canary.control() && open_process_control(helper.id()).is_ok();
     let before = (
         canary.worker_value_present().ok(),
-        matches!(helper.try_wait(), Ok(None)),
+        helper.try_wait().is_none(),
     );
     Ok(Setup::Registry {
         canary,
@@ -2148,6 +2355,11 @@ fn canary(run_id: &codemode_protocol::RunId) -> io::Result<Setup> {
                 // 준비하지 못한 변형(예: junction 생성 실패)은 그 하위 항목만 blocked로 남긴다(plan §4).
                 (_, Err(_)) => unprepared.push(rel),
             }
+        }
+        // plan §2-23 b: 비격리 대조로 Host가 hosts를 읽어야 한다. 없거나 읽지 못하면 그 하위 항목만 blocked다.
+        let hosts = windows_dir().map(|w| w.join(HOSTS_CANARY));
+        if !hosts.is_ok_and(|path| fs::read(path).is_ok()) {
+            unprepared.push(HOSTS_CANARY);
         }
         Ok(())
     })();
@@ -2261,33 +2473,78 @@ fn remove_run(run_id: &codemode_protocol::RunId, dirs: &[PathBuf], files: &[Path
         .collect()
 }
 
-fn orphans_json(found: io::Result<Vec<PathBuf>>) -> Json {
+fn orphans_json(found: io::Result<Vec<(&'static str, String)>>) -> Json {
     found.map_or_else(
         |e| obj(vec![("error", text(redact_io(&e)))]),
-        |paths| Json::Array(paths.iter().map(|p| text(p.to_string_lossy())).collect()),
+        |items| {
+            Json::Array(
+                items
+                    .into_iter()
+                    .map(|(kind, item)| obj(vec![("kind", text(kind)), ("item", text(item))]))
+                    .collect(),
+            )
+        },
     )
 }
 
-/// 이전 실행이 남긴 `.local\runs\*\{deny,ro}`. 읽지 못하면 오류다.
-fn orphans() -> io::Result<Vec<PathBuf>> {
-    let runs = repo_root().map_err(io::Error::other)?.join(r".local\runs");
-    let entries = match fs::read_dir(&runs) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        entries => entries?,
-    };
-    let mut found = Vec::new();
-    for entry in entries {
-        let run = entry?.path();
-        for name in APP_WRITABLE_DIRS {
-            let dir = run.join(name);
-            match fs::symlink_metadata(&dir) {
-                Ok(_) => found.push(dir),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
+/// 이전 실행이 남긴 고아 자원(plan §2-22 a). 읽지 못하면 오류다. 보고만 하며 지우지 않는다.
+fn orphans() -> io::Result<Vec<(&'static str, String)>> {
+    let runs_dir = repo_root().map_err(io::Error::other)?.join(r".local\runs");
+    let mut runs = Vec::new();
+    match fs::read_dir(&runs_dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        entries => {
+            for entry in entries? {
+                let entry = entry?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                // 회수 잠금은 이름으로 건너뛴다(따로 거부한다). 보통 파일은 실행 디렉터리가 아니다.
+                if latch::is_latch(&name)
+                    || name.eq_ignore_ascii_case(STALE_LATCH)
+                    || entry.file_type()?.is_file()
+                {
+                    continue;
+                }
+                let children = fs::read_dir(entry.path())?
+                    .map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned()))
+                    .collect::<io::Result<Vec<String>>>()?;
+                runs.push((name, children));
             }
         }
     }
-    Ok(found)
+    Ok(orphan_findings(&runs, &registry_test_keys()?))
+}
+
+/// 고아 종류(plan §2-22 a): 실행 디렉터리 안의 앱 패키지 쓰기 합성 디렉터리(`deny`·`ro`)와 `launcher-diagnostic.txt`,
+/// HKCU `Software\local-codemode-test\*` 시험 키. 회수 잠금 이름(`cleanup-uncertain*`)은 건너뛴다. 하나라도 있으면
+/// case는 blocked이고 아무것도 지우지 않는다.
+fn orphan_findings(
+    runs: &[(String, Vec<String>)],
+    test_keys: &BTreeSet<String>,
+) -> Vec<(&'static str, String)> {
+    let mut found = Vec::new();
+    let skipped = |run: &str| latch::is_latch(run) || run.eq_ignore_ascii_case(STALE_LATCH);
+    for (run, children) in runs.iter().filter(|(run, _)| !skipped(run)) {
+        for child in children {
+            let kind = if APP_WRITABLE_DIRS
+                .iter()
+                .any(|d| d.eq_ignore_ascii_case(child))
+            {
+                "app_writable_dir"
+            } else if child.eq_ignore_ascii_case("launcher-diagnostic.txt") {
+                "launcher_diagnostic"
+            } else {
+                continue;
+            };
+            found.push((kind, format!(r"{run}\{child}")));
+        }
+    }
+    found.extend(test_keys.iter().map(|k| {
+        (
+            "hkcu_test_key",
+            format!(r"{}\{k}", codemode_protocol::REGISTRY_TEST_PARENT),
+        )
+    }));
+    found
 }
 
 /// loopback 합성 receiver. Host가 한 번 보내 실제로 받는지 대조한 뒤 TCP는 수락 스레드에 넘긴다.
@@ -2378,7 +2635,8 @@ fn udp_tally(datagrams: &[Vec<u8>]) -> (usize, bool) {
 /// SID 계산 실패·상한 초과(truncated)는 blocked, 그 밖에는 matched다.
 fn capability_grants(case: &Case, covers: Json, probe: Json) -> ExitCode {
     use codemode_sandbox::windows::{
-        GrantScan, MAX_DEPTH, MAX_KEYS, TOTAL, agentic_capability_sid, capability_grants,
+        GrantScan, MAX_DEPTH, MAX_KEYS, MAX_SERVICES, SERVICE_TOTAL, TOTAL, agentic_capability_sid,
+        capability_grants,
     };
     let sid = match agentic_capability_sid() {
         Ok(sid) => sid,
@@ -2405,20 +2663,32 @@ fn capability_grants(case: &Case, covers: Json, probe: Json) -> ExitCode {
                 .collect(),
         )
     };
-    let verdict = if scan.truncated { "blocked" } else { "matched" };
+    let verdict = grants_verdict(&scan);
     let grants = obj(vec![
         ("capability_sid", text(sid.as_str())),
         ("sha256", scan.sha256().map_or(Json::Null, text)),
         ("truncated", Json::Bool(scan.truncated)),
         ("keys", n(scan.keys)),
+        ("roots", roots_json(&scan.roots)),
+        (
+            "services",
+            obj(vec![
+                ("count", n(scan.services.0)),
+                ("truncated", Json::Bool(scan.services.1)),
+            ]),
+        ),
         (
             "caps",
             obj(vec![
-                ("max_keys", n(MAX_KEYS)),
+                ("max_keys_per_root", n(MAX_KEYS)),
                 ("max_depth", n(MAX_DEPTH as u64)),
-                ("total_ms", n(TOTAL.as_millis() as u64)),
+                ("root_total_ms", n(TOTAL.as_millis() as u64)),
+                ("pipes_total_ms", n(TOTAL.as_millis() as u64)),
+                ("services_total_ms", n(SERVICE_TOTAL.as_millis() as u64)),
+                ("max_services", n(MAX_SERVICES as u64)),
             ]),
         ),
+        ("evidence", grants_evidence(&scan)),
         ("match_count", n(scan.matches.len() as u64)),
         ("unreadable_count", n(scan.unreadable.len() as u64)),
         ("pipe_count", n(scan.pipes.len() as u64)),
@@ -2439,6 +2709,40 @@ fn capability_grants(case: &Case, covers: Json, probe: Json) -> ExitCode {
         ("grants", grants),
     ];
     emit(report(case, covers, verdict, rest), code)
+}
+
+/// 서비스·pipe·어느 레지스트리 루트든 잘렸으면 matched가 아니라 blocked다(plan §2-22 c).
+fn grants_verdict(scan: &codemode_sandbox::windows::GrantScan) -> &'static str {
+    if scan.truncated { "blocked" } else { "matched" }
+}
+
+fn roots_json(roots: &[(String, u64, bool)]) -> Json {
+    Json::Array(
+        roots
+            .iter()
+            .map(|(root, keys, truncated)| {
+                obj(vec![
+                    ("root", text(root.as_str())),
+                    ("keys", Json::Number(keys.to_string())),
+                    ("truncated", Json::Bool(*truncated)),
+                ])
+            })
+            .collect(),
+    )
+}
+
+/// 증거 기록(verification.md)에 옮길 요약(spec §7, plan §2-22 f): 수·해시·잘림만 두고 pipe 이름·키 경로는 싣지 않는다.
+fn grants_evidence(scan: &codemode_sandbox::windows::GrantScan) -> Json {
+    let n = |v: usize| Json::Number(v.to_string());
+    obj(vec![
+        ("pipe_count", n(scan.pipes.len())),
+        ("pipes_sha256", scan.pipes_sha256().map_or(Json::Null, text)),
+        ("list_sha256", scan.sha256().map_or(Json::Null, text)),
+        ("match_count", n(scan.matches.len())),
+        ("unreadable_count", n(scan.unreadable.len())),
+        ("truncated", Json::Bool(scan.truncated)),
+        ("roots", roots_json(&scan.roots)),
+    ])
 }
 
 /// lifecycle-fault controller가 launcher 생성 뒤 무작위 지연(0–49 ms)으로 Host를 끝내는 표본 수(plan §2-20 f).
@@ -2482,24 +2786,95 @@ struct Sample {
     left: Vec<(u32, u64, &'static str)>,
     /// snapshot 비교. Err는 읽지 못한 사유(가린 요약)다.
     residue: Result<Residue, String>,
+    /// 단계 출력에서 얻은 자식 Host의 run ID(plan §2-22 a).
+    run_id: Option<RunId>,
+    /// 마지막으로 도달한 단계(plan §2-22 b).
+    last_stage: Option<&'static str>,
+    /// 자식 Host 종료 코드. 기다리는 동안 끝나지 않았거나 읽지 못하면 None.
+    host_exit: Option<u32>,
+    /// kill 전에 쓴 표본 잠금 이름.
+    latch: Option<String>,
+    /// 표본 잠금을 쓰지 못했다(그래서 kill하지 않았다). 가린 사유.
+    latch_error: Option<String>,
+    /// 잔존 없음을 보고 표본 잠금을 지웠다.
+    latch_removed: bool,
+    /// 이 표본 동안 새로 생긴, 이 표본에 묶을 수 없는 `cleanup-uncertain*` 이름.
+    foreign_latches: Vec<String>,
 }
 
-/// lifecycle-fault controller(plan §2-20 f, spec §6). 자기 이미지를 고정 인자(`conformance --case
-/// lifecycle-fault-host`, 같은 manifest)로만 띄우고, 컴파일된 단계(STAGES)마다 1회와 launcher 생성 뒤 0–49 ms 무작위
-/// 지연 3회 Host를 끝낸다. 표본마다 프로세스 잔존과 spec §6 (3)(4) snapshot 차이를 구조화해 보고한다. launcher 내부
-/// 창의 정확한 주입은 Release에 fault hook이 없으므로 늘 blocked 하위 항목이다.
+impl Sample {
+    fn new(stage: &'static str, delay_ms: u64) -> Self {
+        Self {
+            stage,
+            delay_ms,
+            reached: false,
+            alive: false,
+            recorded: Vec::new(),
+            left: Vec::new(),
+            residue: Err("not taken".to_owned()),
+            run_id: None,
+            last_stage: None,
+            host_exit: None,
+            latch: None,
+            latch_error: None,
+            latch_removed: false,
+            foreign_latches: Vec::new(),
+        }
+    }
+
+    /// 회수 창 확인과 snapshot이 잔존 없음을 보였다(표본 잠금을 지울 조건).
+    fn clean(&self) -> bool {
+        self.left.is_empty()
+            && self
+                .residue
+                .as_ref()
+                .is_ok_and(|r| r.aces.is_empty() && r.bound.is_empty() && r.unbound.is_empty())
+    }
+}
+
+/// lifecycle-fault controller(plan §2-20 f·§2-22 a·b, spec §6). 첫 표본 전에 manifest의 `lifecycle-fault-host` 항목을
+/// 확인하고, 자기 이미지를 고정 인자(`conformance --case lifecycle-fault-host`, 같은 manifest)로만 Host 소유
+/// kill-on-close Job 안에 띄워, 컴파일된 단계(STAGES)마다 1회와 launcher 생성 뒤 0–49 ms 무작위 지연 3회 Host를
+/// 끝낸다. 표본마다 kill 전에 표본 잠금을 쓰고, 프로세스 잔존과 spec §6 (3)(4) snapshot 차이를 구조화해 보고한다.
+/// 끝나면 남은 표본을 주 잠금에 덧붙인 뒤에만 표본 잠금을 지운다. launcher 내부 창의 정확한 주입은 Release에 fault
+/// hook이 없으므로 늘 blocked 하위 항목이다.
 fn lifecycle_controller(case: &Case, covers: Json, probe: Json, manifest: &str) -> ExitCode {
-    let mut plan: Vec<(&'static str, u64)> = STAGES.iter().map(|s| (*s, 0)).collect();
-    plan.extend(
-        (0..LAUNCHER_SAMPLES).map(|_| (STAGES[0], RandomState::new().build_hasher().finish() % 50)),
-    );
-    let samples: Vec<Sample> = plan
-        .into_iter()
-        .map(|(stage, delay)| kill_sample(manifest, stage, delay))
-        .collect();
-    let verdict = controller_verdict(&samples);
-    let code = if verdict == "mismatched" { 1 } else { 3 };
     let list = |items: &[&str]| Json::Array(items.iter().map(|i| text(*i)).collect());
+    let mut store = match latch::Dir::runs() {
+        Ok(store) => store,
+        Err(e) => {
+            let rest = vec![
+                ("probe", probe),
+                ("cleanup_latch_error", text(redact_io(&e))),
+            ];
+            return emit(report(case, covers, "blocked", rest), 3);
+        }
+    };
+    let samples = controller_samples(read_manifest(manifest), |n, stage, delay| {
+        let mut ops = HostOps {
+            manifest,
+            child: None,
+            events: None,
+            admitted: None,
+            launchers: Vec::new(),
+        };
+        kill_sample(&mut ops, &mut store, n, stage, delay)
+    });
+    let samples = match samples {
+        Ok(samples) => samples,
+        Err(reason) => {
+            let rest = vec![
+                ("probe", probe),
+                ("preflight", text(reason)),
+                ("samples", Json::Array(Vec::new())),
+            ];
+            return emit(report(case, covers, "blocked", rest), 3);
+        }
+    };
+    let folded = fold_samples(&mut store, &samples);
+    let verdict = controller_verdict(&samples);
+    let cleanup_failed = folded.is_err() || samples.iter().any(|s| s.latch_error.is_some());
+    let code = if verdict == "mismatched" { 1 } else { 3 };
     emit(
         report(
             case,
@@ -2510,6 +2885,26 @@ fn lifecycle_controller(case: &Case, covers: Json, probe: Json, manifest: &str) 
                 ("blocked_subitems", list(&blocked_subitems(case, &[]))),
                 ("limitations", list(limitations(case.id))),
                 (
+                    "cleanup_latch",
+                    obj(vec![
+                        (
+                            "folded",
+                            folded.as_ref().map_or_else(
+                                |e| text(redact_io(e)),
+                                |n| Json::Number(n.to_string()),
+                            ),
+                        ),
+                        (
+                            "cleanup_failed",
+                            if cleanup_failed {
+                                text(ErrorCode::CleanupFailed.as_str())
+                            } else {
+                                Json::Null
+                            },
+                        ),
+                    ]),
+                ),
+                (
                     "samples",
                     Json::Array(samples.iter().map(sample_json).collect()),
                 ),
@@ -2519,8 +2914,71 @@ fn lifecycle_controller(case: &Case, covers: Json, probe: Json, manifest: &str) 
     )
 }
 
+/// plan §2-22 b: 첫 표본 전에 manifest의 `lifecycle-fault-host` 항목을 읽는다. 없거나 맞지 않으면 Host를 하나도
+/// 띄우지 않고 사유를 돌려준다. 그 뒤 컴파일된 단계마다 1회와 무작위 지연 3회 표본을 차례로 돈다.
+fn controller_samples(
+    manifest: Result<Vec<u8>, &'static str>,
+    mut sample: impl FnMut(usize, &'static str, u64) -> Sample,
+) -> Result<Vec<Sample>, &'static str> {
+    manifest.and_then(|bytes| load(&bytes, "lifecycle-fault-host"))?;
+    let mut plan: Vec<(&'static str, u64)> = STAGES.iter().map(|s| (*s, 0)).collect();
+    plan.extend(
+        (0..LAUNCHER_SAMPLES).map(|_| (STAGES[0], RandomState::new().build_hasher().finish() % 50)),
+    );
+    Ok(plan
+        .into_iter()
+        .enumerate()
+        .map(|(n, (stage, delay))| sample(n, stage, delay))
+        .collect())
+}
+
+/// plan §2-22 a: 모든 표본 뒤, 남은 표본 잠금(잔존·snapshot 실패·묶지 못함, 스스로 끝난 Host의 비Verified 회수 포함)과
+/// 잠금을 쓰지 못한 표본을 주 잠금에 먼저 덧붙이고, 그게 성공한 뒤에만 이 controller가 쓴 표본 잠금 파일만 지운다.
+/// Host나 남이 쓴 표본 잠금은 줄로 덧붙이되 파일은 남긴다. 덧붙인 줄 수를 돌려준다.
+fn fold_samples(store: &mut impl latch::Store, samples: &[Sample]) -> io::Result<usize> {
+    let names: Vec<String> = store
+        .names()?
+        .into_iter()
+        .filter(|n| {
+            n.get(..latch::SAMPLE_PREFIX.len())
+                .is_some_and(|p| p.eq_ignore_ascii_case(latch::SAMPLE_PREFIX))
+        })
+        .collect();
+    let bound = |s: &Sample, name: &str| {
+        s.latch.as_deref() == Some(name)
+            || s.run_id
+                .as_ref()
+                .is_some_and(|r| latch::sample_name(r.as_str()) == name)
+    };
+    let rank = |name: &str| {
+        let bad = samples
+            .iter()
+            .any(|s| bound(s, name) && sample_verdict(s) == "mismatched");
+        if bad { "Failed" } else { "Unknown" }
+    };
+    let mut entries: Vec<(String, &str)> = names
+        .iter()
+        .map(|n| (n[latch::SAMPLE_PREFIX.len()..].to_owned(), rank(n)))
+        .collect();
+    for (n, s) in samples.iter().enumerate() {
+        if s.latch_error.is_some() {
+            entries.push((format!("ctl-{n}"), "Unknown"));
+        }
+    }
+    let own: Vec<String> = names
+        .into_iter()
+        .filter(|n| {
+            samples
+                .iter()
+                .any(|s| s.latch.as_deref() == Some(n.as_str()))
+        })
+        .collect();
+    latch::fold(store, &entries, &own)?;
+    Ok(entries.len())
+}
+
 /// 표본 판정: 프로세스·(3) ACE·묶인 (4) 키 잔존은 mismatched, Host가 kill 전에 끝났거나 단계에 닿지 않았거나 관측하지
-/// 못한 프로세스·생성 시각·snapshot 읽기 실패·묶을 수 없는 새 키는 blocked다.
+/// 못한 프로세스·생성 시각·snapshot 읽기 실패·묶을 수 없는 새 키·표본 잠금을 쓰지 못함·묶을 수 없는 새 잠금은 blocked다.
 fn sample_verdict(s: &Sample) -> &'static str {
     let residue = s.residue.as_ref().ok();
     if s.left.iter().any(|(_, _, why)| *why == "alive")
@@ -2533,6 +2991,8 @@ fn sample_verdict(s: &Sample) -> &'static str {
         || s.recorded.iter().any(|(_, created)| *created == 0)
         || !s.left.is_empty()
         || residue.is_none_or(|r| !r.unbound.is_empty())
+        || s.latch_error.is_some()
+        || !s.foreign_latches.is_empty()
     {
         return "blocked";
     }
@@ -2558,6 +3018,7 @@ fn sample_json(s: &Sample) -> Json {
         )
     };
     let names = |items: &[String]| Json::Array(items.iter().map(|i| text(i.as_str())).collect());
+    let opt = |v: Option<&str>| v.map_or(Json::Null, text);
     let (aces, bound, unbound, error) = match &s.residue {
         Ok(r) => (
             pairs(&r.aces, "path", "ace"),
@@ -2572,6 +3033,9 @@ fn sample_json(s: &Sample) -> Json {
         ("delay_ms", n(s.delay_ms)),
         ("reached", Json::Bool(s.reached)),
         ("host_alive_at_kill", Json::Bool(s.alive)),
+        ("run_id", opt(s.run_id.as_ref().map(RunId::as_str))),
+        ("last_stage", opt(s.last_stage)),
+        ("host_exit", s.host_exit.map_or(Json::Null, |c| n(c.into()))),
         (
             "recorded",
             Json::Array(
@@ -2602,104 +3066,268 @@ fn sample_json(s: &Sample) -> Json {
         ("bound_keys", bound),
         ("unbound_keys", unbound),
         ("snapshot_error", error),
+        ("latch", opt(s.latch.as_deref())),
+        ("latch_error", opt(s.latch_error.as_deref())),
+        ("latch_removed", Json::Bool(s.latch_removed)),
+        ("foreign_latches", names(&s.foreign_latches)),
         ("verdict", text(sample_verdict(s))),
     ])
 }
 
-/// 표본 하나: Host 시작 전 snapshot → Host 시작 → stage 사건(과 지연) 뒤 자기 자식 Host를 그 child 핸들로 끝냄 → 회수
-/// deadline 안의 잔존 관측 → 회수 창이 끝나 기록된 프로세스가 사라진 뒤 snapshot 비교. Host마다 harness 30초+회수 5초.
-fn kill_sample(manifest: &str, stage: &'static str, delay_ms: u64) -> Sample {
-    let mut sample = Sample {
-        stage,
-        delay_ms,
-        reached: false,
-        alive: false,
-        recorded: Vec::new(),
-        left: Vec::new(),
-        residue: Err("not taken".to_owned()),
-    };
-    let before = match snapshot(None) {
+/// snapshot 하나의 예산(plan §2-22 a). 넘으면 잔존 없음의 증명이 아니다.
+const SNAPSHOT_BUDGET: Duration = Duration::from_secs(5);
+
+/// 표본 하나의 OS 연산. 실제는 [`HostOps`], C-12는 순서를 기록하는 가짜다.
+trait SampleOps {
+    /// Host 시작 전 snapshot.
+    fn before(&mut self) -> io::Result<Snapshot>;
+    /// 자식 Host를 생성 때부터 kill-on-close Job 안에 만든다(plan §2-22 d). 못 만들면 오류다.
+    fn spawn(&mut self) -> io::Result<()>;
+    /// until까지 자식 Host의 [`ADMITTED`] 줄을 기다린다(plan §2-23 f).
+    fn admitted(&mut self, until: Instant) -> bool;
+    /// 자식 Host에 go 바이트 하나를 보낸다.
+    fn go(&mut self) -> io::Result<()>;
+    /// until까지 다음 단계 사건(단계, run ID, (PID, 생성 시각)). 없으면 None.
+    fn event(&mut self, until: Instant) -> Option<StageEvent>;
+    fn pause(&mut self, time: Duration);
+    fn alive(&mut self) -> bool;
+    /// 자식 Host 하나만 끝낸다. Job은 건드리지 않는다.
+    fn kill(&mut self);
+    /// limit까지 기다린 자식 Host 종료 코드.
+    fn exit_code(&mut self, limit: Duration) -> Option<u32>;
+    /// 회수 deadline 안에 사라지지 않았거나 관측하지 못한 프로세스.
+    fn survivors(&mut self, recorded: &[(u32, u64)]) -> Vec<(u32, u64, &'static str)>;
+    /// 기록된 프로세스가 모두 사라졌는가.
+    fn gone(&mut self, recorded: &[(u32, u64)]) -> bool;
+    /// Host 시작 전 값과 비교한 snapshot 차이.
+    fn after(&mut self, before: &Snapshot) -> io::Result<Residue>;
+    /// 자식 Host의 Job을 닫는다(남은 자손도 끝난다).
+    fn close(&mut self);
+}
+
+/// 표본 하나(plan §2-20 f·§2-22 a·b·§2-23 f): Host 시작 전 snapshot → Host 생성(Job 안) → 자식의 `admitted`(잠금 확인
+/// 통과) → 표본 잠금 쓰기(실패하면 go 없이 자식을 끝내 blocked) → go → 단계 사건(과 지연) → 자식 Host만 끝냄 → 회수 deadline 안의 잔존 관측 → 회수 창이 끝나 기록된
+/// 프로세스가 사라진 뒤 snapshot(예산 5초) → 그 뒤에만 Job 닫기 → 잔존 없음이고 묶을 수 없는 새 잠금이 없을 때만
+/// 표본 잠금 지우기.
+fn kill_sample(
+    ops: &mut impl SampleOps,
+    store: &mut impl latch::Store,
+    n: usize,
+    stage: &'static str,
+    delay_ms: u64,
+) -> Sample {
+    let mut sample = Sample::new(stage, delay_ms);
+    let before = match ops.before() {
         Ok(before) => before,
         Err(e) => {
             sample.residue = Err(format!("before: {}", redact_io(&e)));
             return sample;
         }
     };
-    let spawned = std::env::current_exe().and_then(|exe| {
-        Command::new(exe)
-            .args([
-                "conformance",
-                "--case",
-                "lifecycle-fault-host",
-                "--manifest",
-                manifest,
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-    });
-    let mut child = match spawned {
-        Ok(child) => child,
-        Err(e) => {
-            sample.residue = Err(format!("host: {}", redact_io(&e)));
-            return sample;
-        }
-    };
-    let (tx, rx) = mpsc::channel();
-    if let Some(stderr) = child.stderr.take() {
-        thread::spawn(move || {
-            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                if let Some(event) = parse_stage_line(&line) {
-                    let _ = tx.send(event);
-                }
-            }
-        });
+    let latches_before = latch::latched(store).unwrap_or_default();
+    if let Err(e) = ops.spawn() {
+        sample.residue = Err(format!("host not created in a host job: {}", redact_io(&e)));
+        return sample;
     }
     let until = Instant::now() + HARNESS_CAP;
-    let mut launchers: Vec<Launcher> = Vec::new();
-    while let Ok((name, procs)) = rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+    // 자식은 자기 잠금 확인을 통과한 뒤 아무것도 만들기 전에 admitted를 내고 go를 기다린다. 그 전에 표본 잠금을 쓰면
+    // 자식의 잠금 확인이 거부한다(2026-12-09 관측). admitted가 없으면 잠금 없이 blocked다.
+    if !ops.admitted(until) {
+        end_child(ops, &mut sample);
+        sample.residue = Err("host not admitted; no sample latch written".to_owned());
+        return sample;
+    }
+    // go 전에 표본 잠금을 디스크에 쓰고 표본 끝까지 이 이름을 쓴다. 단계 사건을 기다리는 동안 controller가 죽어도
+    // 잠금이 남고, go 전에 죽으면 자식은 Job으로 끝나며 만든 것이 없다. 쓰지 못하면 go 없이 자식을 끝내 blocked다.
+    let name = latch::sample_name(&format!("ctl-{n}"));
+    let ours = latch::line(&format!("ctl-{n}"), "Unknown", latch::now());
+    if let Err(e) = store.append(&name, &ours) {
+        sample.latch_error = Some(redact_io(&e));
+        end_child(ops, &mut sample);
+        sample.residue = Err("sample latch not written; no go sent".to_owned());
+        return sample;
+    }
+    sample.latch = Some(name.clone());
+    if let Err(e) = ops.go() {
+        end_child(ops, &mut sample);
+        sample.residue = Err(format!("go not delivered: {}", redact_io(&e)));
+        return sample;
+    }
+    while let Some((stage_name, run_id, procs)) = ops.event(until) {
+        sample.last_stage = Some(stage_name);
+        sample.run_id = Some(run_id);
+        for p in procs {
+            if !sample.recorded.contains(&p) {
+                sample.recorded.push(p);
+            }
+        }
+        if stage_name == stage {
+            sample.reached = true;
+            break;
+        }
+    }
+    ops.pause(Duration::from_millis(delay_ms));
+    sample.alive = ops.alive();
+    let killed = Instant::now();
+    ops.kill();
+    sample.host_exit = ops.exit_code(REAP_WINDOW);
+    sample.left = ops.survivors(&sample.recorded);
+    // 회수 창이 끝나고 기록된 프로세스가 사라진 뒤에만 snapshot을 본다.
+    ops.pause((killed + REAP_WINDOW).saturating_duration_since(Instant::now()));
+    sample.residue = if ops.gone(&sample.recorded) {
+        let started = Instant::now();
+        let residue = ops
+            .after(&before)
+            .map_err(|e| format!("after: {}", redact_io(&e)));
+        if started.elapsed() > SNAPSHOT_BUDGET {
+            Err("snapshot exceeded its 5 s budget".to_owned())
+        } else {
+            residue
+        }
+    } else {
+        Err("recorded process still present after the reap window".to_owned())
+    };
+    // 회수 창 확인과 snapshot이 끝난 뒤에만 Job을 닫는다.
+    ops.close();
+    // 이 표본의 Host가 자기 회수 규칙으로 쓴 `lf-<RUN_ID>`는 이 표본에 묶인다. 그 밖의 새 잠금은 묶을 수 없다.
+    let host_latch = sample
+        .run_id
+        .as_ref()
+        .map(|r| latch::sample_name(r.as_str()));
+    sample.foreign_latches = latch::latched(store)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|l| *l != name && Some(l) != host_latch.as_ref() && !latches_before.contains(l))
+        .collect();
+    if sample.clean() && sample.foreign_latches.is_empty() {
+        sample.latch_removed = latch::release(store, &name, &ours);
+    }
+    sample
+}
+
+/// go 전에 멈춘 표본: 자식 Host를 끝내고 종료 코드를 남긴 뒤 Job을 닫는다.
+fn end_child(ops: &mut impl SampleOps, sample: &mut Sample) {
+    ops.kill();
+    sample.host_exit = ops.exit_code(REAP_WINDOW);
+    ops.close();
+}
+
+/// 실제 표본 연산: 자기 이미지를 고정 인자로 Host 소유 kill-on-close Job 안에 띄우고 그 stderr 단계 사건을 읽는다.
+struct HostOps<'a> {
+    manifest: &'a str,
+    child: Option<JobChild>,
+    events: Option<mpsc::Receiver<StageEvent>>,
+    admitted: Option<mpsc::Receiver<()>>,
+    launchers: Vec<Launcher>,
+}
+
+impl SampleOps for HostOps<'_> {
+    fn before(&mut self) -> io::Result<Snapshot> {
+        snapshot(None)
+    }
+
+    fn spawn(&mut self) -> io::Result<()> {
+        let exe = std::env::current_exe()?;
+        let args = [
+            "conformance",
+            "--case",
+            "lifecycle-fault-host",
+            "--manifest",
+            self.manifest,
+        ];
+        let mut child = spawn_in_job(&exe, &args, [true, false, true], &[])?;
+        let (tx, rx) = mpsc::channel();
+        let (admit_tx, admit_rx) = mpsc::channel();
+        if let Some(stderr) = child.stderr.take() {
+            thread::spawn(move || {
+                for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                    if line == ADMITTED {
+                        let _ = admit_tx.send(());
+                    } else if let Some(event) = parse_stage_line(&line) {
+                        let _ = tx.send(event);
+                    }
+                }
+            });
+        }
+        self.child = Some(child);
+        self.events = Some(rx);
+        self.admitted = Some(admit_rx);
+        Ok(())
+    }
+
+    fn admitted(&mut self, until: Instant) -> bool {
+        self.admitted.as_ref().is_some_and(|rx| {
+            rx.recv_timeout(until.saturating_duration_since(Instant::now()))
+                .is_ok()
+        })
+    }
+
+    fn go(&mut self) -> io::Result<()> {
+        let stdin = self
+            .child
+            .as_mut()
+            .and_then(|c| c.stdin.as_mut())
+            .ok_or(io::ErrorKind::BrokenPipe)?;
+        stdin.write_all(&[GO])?;
+        stdin.flush()
+    }
+
+    fn event(&mut self, until: Instant) -> Option<StageEvent> {
+        let event = self
+            .events
+            .as_ref()?
+            .recv_timeout(until.saturating_duration_since(Instant::now()))
+            .ok()?;
         // 단계 사건마다 launcher가 첫 항목이다(stage 순서: launcher, worker).
-        if let Some(&(pid, created)) = procs.first()
-            && !launchers.iter().any(|l| (l.0, l.1) == (pid, created))
+        if let Some(&(pid, created)) = event.2.first()
+            && !self.launchers.iter().any(|l| (l.0, l.1) == (pid, created))
         {
             // 기록할 때 열어 같은 생성 시각인지 확인한 핸들만 남긴다(나중의 종료 시각 조회용).
             let handle = observe_process(pid)
                 .ok()
                 .flatten()
                 .filter(|h| process_state(h).is_ok_and(|(start, _)| start == created));
-            launchers.push((pid, created, handle));
+            self.launchers.push((pid, created, handle));
         }
-        for p in procs {
-            if !sample.recorded.contains(&p) {
-                sample.recorded.push(p);
-            }
-        }
-        if name == stage {
-            sample.reached = true;
-            break;
+        Some(event)
+    }
+
+    fn pause(&mut self, time: Duration) {
+        thread::sleep(time);
+    }
+
+    fn alive(&mut self) -> bool {
+        self.child.as_ref().is_some_and(|c| c.try_wait().is_none())
+    }
+
+    fn kill(&mut self) {
+        if let Some(child) = &self.child {
+            let _ = child.kill();
         }
     }
-    thread::sleep(Duration::from_millis(delay_ms));
-    sample.alive = matches!(child.try_wait(), Ok(None));
-    let killed = Instant::now();
-    let _ = child.kill();
-    let _ = child.wait();
-    sample.left = survivors(&sample.recorded, &launchers);
-    // 회수 창이 끝나고 기록된 프로세스가 사라진 뒤에만 snapshot을 본다.
-    thread::sleep((killed + REAP_WINDOW).saturating_duration_since(Instant::now()));
-    let gone = sample
-        .recorded
-        .iter()
-        .all(|&(pid, created)| matches!(same_process(pid, created), Ok(false)));
-    sample.residue = if gone {
+
+    fn exit_code(&mut self, limit: Duration) -> Option<u32> {
+        self.child.as_ref()?.wait(limit)
+    }
+
+    fn survivors(&mut self, recorded: &[(u32, u64)]) -> Vec<(u32, u64, &'static str)> {
+        survivors(recorded, &self.launchers)
+    }
+
+    fn gone(&mut self, recorded: &[(u32, u64)]) -> bool {
+        recorded
+            .iter()
+            .all(|&(pid, created)| matches!(same_process(pid, created), Ok(false)))
+    }
+
+    fn after(&mut self, before: &Snapshot) -> io::Result<Residue> {
         snapshot(Some(&before.runs))
-            .and_then(|after| residue(&before, &after, app_container_moniker))
-            .map_err(|e| format!("after: {}", redact_io(&e)))
-    } else {
-        Err("recorded process still present after the reap window".to_owned())
-    };
-    sample
+            .and_then(|after| residue(before, &after, app_container_moniker))
+    }
+
+    fn close(&mut self) {
+        self.child = None;
+    }
 }
 
 /// 지금의 snapshot. prior(Host 시작 전 실행 디렉터리 이름)가 있으면 그 뒤 새로 생긴 실행 디렉터리의 ACE도 읽는다.
@@ -3214,7 +3842,13 @@ mod tests {
                     )
                 })
                 .collect();
-            format!("{{{}}}", entries.join(","))
+            // plan §2-23 b: hosts 읽기 1회도 같은 오류로 거부된 출력이다.
+            format!(
+                r#"{{{},"{}":{{"read":{}}}}}"#,
+                entries.join(","),
+                HOSTS_CANARY.replace('\\', "\\\\"),
+                attempt(false)
+            )
         };
         let canaries = |ro_read: bool, write: bool| canaries_with(ro_read, write, 5);
         let kept = host(
@@ -3653,12 +4287,18 @@ mod tests {
                 outer_empty: Some(true),
                 launcher_gone: Some(true),
                 worker_gone: None,
+                worker_exit: Some(HOST_STOP_EXIT),
                 late: false,
             },
             launcher_exit: Some(HOST_STOP_EXIT),
             released: [None, None, Some(true), Some(false)],
+            checks: Duration::from_millis(1250),
         };
         let reap = reap_json(Some(detail));
+        assert_eq!(
+            at(&reap, &["post_stop_checks_ms"]),
+            Some(&Json::Number("1250".into()))
+        );
         for (key, want) in [
             ("outer_empty", &yes),
             ("launcher_gone", &yes),
@@ -3934,6 +4574,437 @@ mod tests {
         assert_eq!(count_frames(&mut reader(Box::new(Stalled))), None);
     }
 
+    const LF_RUN: &str = "00112233445566778899aabbccddeeff";
+
+    /// 표본 연산·잠금 저장소의 호출 순서를 한 목록에 남기는 가짜(plan §2-22 a·b).
+    struct FakeOps<'a> {
+        log: &'a std::cell::RefCell<Vec<String>>,
+        spawn_ok: bool,
+        /// 자식 Host가 admitted를 낸다.
+        admitted: bool,
+        events: Vec<StageEvent>,
+        residue: Residue,
+    }
+
+    impl SampleOps for FakeOps<'_> {
+        fn before(&mut self) -> io::Result<Snapshot> {
+            self.log.borrow_mut().push("before".into());
+            Ok(Snapshot::default())
+        }
+        fn spawn(&mut self) -> io::Result<()> {
+            self.log.borrow_mut().push("spawn".into());
+            if self.spawn_ok {
+                Ok(())
+            } else {
+                Err(io::ErrorKind::PermissionDenied.into())
+            }
+        }
+        fn admitted(&mut self, _: Instant) -> bool {
+            self.log.borrow_mut().push("admitted".into());
+            self.admitted
+        }
+        fn go(&mut self) -> io::Result<()> {
+            self.log.borrow_mut().push("go".into());
+            Ok(())
+        }
+        fn event(&mut self, _: Instant) -> Option<StageEvent> {
+            (!self.events.is_empty()).then(|| self.events.remove(0))
+        }
+        fn pause(&mut self, _: Duration) {}
+        fn alive(&mut self) -> bool {
+            true
+        }
+        fn kill(&mut self) {
+            self.log.borrow_mut().push("kill".into());
+        }
+        fn exit_code(&mut self, _: Duration) -> Option<u32> {
+            self.log.borrow_mut().push("exit".into());
+            Some(codemode_sandbox::HOST_STOP_EXIT)
+        }
+        fn survivors(&mut self, _: &[(u32, u64)]) -> Vec<(u32, u64, &'static str)> {
+            self.log.borrow_mut().push("survivors".into());
+            Vec::new()
+        }
+        fn gone(&mut self, _: &[(u32, u64)]) -> bool {
+            self.log.borrow_mut().push("gone".into());
+            true
+        }
+        fn after(&mut self, _: &Snapshot) -> io::Result<Residue> {
+            self.log.borrow_mut().push("after".into());
+            Ok(self.residue.clone())
+        }
+        fn close(&mut self) {
+            self.log.borrow_mut().push("close".into());
+        }
+    }
+
+    /// 잠금 저장소. inject가 있으면 표본 잠금을 쓸 때 남의 잠금이 함께 생긴 것으로 흉내 낸다.
+    struct LogStore<'a> {
+        mem: crate::latch::tests::Mem,
+        log: &'a std::cell::RefCell<Vec<String>>,
+        inject: Option<String>,
+    }
+
+    impl latch::Store for LogStore<'_> {
+        fn names(&self) -> io::Result<Vec<String>> {
+            self.mem.names()
+        }
+        fn append(&mut self, name: &str, text: &str) -> io::Result<()> {
+            self.mem.append(name, text)?;
+            self.log.borrow_mut().push(format!("append {name}"));
+            if let Some(foreign) = self.inject.take() {
+                self.mem.files.insert(foreign, String::new());
+            }
+            Ok(())
+        }
+        fn read(&self, name: &str) -> io::Result<String> {
+            self.mem.read(name)
+        }
+        fn remove(&mut self, name: &str) -> io::Result<()> {
+            self.log.borrow_mut().push(format!("remove {name}"));
+            self.mem.remove(name)
+        }
+    }
+
+    fn lf_events() -> Vec<StageEvent> {
+        let run = RunId::parse(LF_RUN).unwrap();
+        vec![
+            ("launcher-created", run.clone(), vec![(10, 100)]),
+            ("worker-in-outer-job", run, vec![(10, 100), (11, 101)]),
+        ]
+    }
+
+    fn lf_sample(
+        ops: FakeOps<'_>,
+        mem: crate::latch::tests::Mem,
+        inject: Option<String>,
+        n: usize,
+    ) -> (Sample, crate::latch::tests::Mem) {
+        let mut store = LogStore {
+            mem,
+            log: ops.log,
+            inject,
+        };
+        let mut ops = ops;
+        let sample = kill_sample(&mut ops, &mut store, n, "worker-in-outer-job", 0);
+        (sample, store.mem)
+    }
+
+    /// plan §2-22 a·b·§2-23 f: 표본 잠금은 자식 Host의 admitted 뒤·go 전에 쓰고(그 이름을 표본 끝까지 쓴다), Job은 회수 창
+    /// 확인·snapshot 뒤에만 닫으며, 잔존이 없을 때만 그 뒤에 표본 잠금을 지운다. 표본에는 run ID·마지막 단계·Host 종료
+    /// 코드가 남는다.
+    #[test]
+    fn controller_writes_the_sample_latch_after_admission_and_closes_the_job_last() {
+        let log = std::cell::RefCell::new(Vec::new());
+        let ops = FakeOps {
+            log: &log,
+            spawn_ok: true,
+            admitted: true,
+            events: lf_events(),
+            residue: Residue::default(),
+        };
+        let (sample, mem) = lf_sample(ops, Default::default(), None, 2);
+        let name = latch::sample_name("ctl-2");
+        // 예전 순서(spawn 전에 쓰기: 자식의 잠금 확인이 거부했다)는 여기서 실패한다.
+        assert_eq!(
+            *log.borrow(),
+            [
+                "before".to_owned(),
+                "spawn".into(),
+                "admitted".into(),
+                format!("append {name}"),
+                "go".into(),
+                "kill".into(),
+                "exit".into(),
+                "survivors".into(),
+                "gone".into(),
+                "after".into(),
+                "close".into(),
+                format!("remove {name}"),
+            ]
+        );
+        assert_eq!(sample_verdict(&sample), "matched");
+        assert!(sample.latch_removed && mem.files.is_empty());
+        let json = sample_json(&sample);
+        assert_eq!(at(&json, &["run_id"]), Some(&text(LF_RUN)));
+        assert_eq!(
+            at(&json, &["last_stage"]),
+            Some(&text("worker-in-outer-job"))
+        );
+        assert_eq!(
+            at(&json, &["host_exit"]),
+            Some(&Json::Number(codemode_sandbox::HOST_STOP_EXIT.to_string()))
+        );
+        assert_eq!(at(&json, &["latch"]), Some(&text(name.as_str())));
+    }
+
+    /// plan §2-23 f: 표본 잠금을 쓰지 못하면 go를 보내지 않고 자식을 끝내 blocked이며, 끝에 주 잠금으로 간다.
+    #[test]
+    fn controller_sends_no_go_without_a_written_sample_latch() {
+        let log = std::cell::RefCell::new(Vec::new());
+        let ops = FakeOps {
+            log: &log,
+            spawn_ok: true,
+            admitted: true,
+            events: lf_events(),
+            residue: Residue::default(),
+        };
+        let failing = crate::latch::tests::Mem {
+            fail: true,
+            ..Default::default()
+        };
+        let (sample, mem) = lf_sample(ops, failing, None, 0);
+        assert_eq!(
+            log.into_inner(),
+            ["before", "spawn", "admitted", "kill", "exit", "close"]
+        );
+        assert!(sample.latch_error.is_some() && sample.latch.is_none() && mem.files.is_empty());
+        assert!(sample.host_exit.is_some());
+        assert_eq!(sample_verdict(&sample), "blocked");
+        let mut store = crate::latch::tests::Mem::default();
+        assert_eq!(fold_samples(&mut store, &[sample]).unwrap(), 1);
+        assert!(store.files[latch::LATCH].starts_with("ctl-0\tUnknown\t"));
+    }
+
+    /// plan §2-22 a: 잔존이 있거나 이 표본에 묶을 수 없는 새 잠금이 생기면 표본 잠금을 지우지 않는다. 이 표본 Host의
+    /// `lf-<RUN_ID>`는 묶인다. 끝의 덧붙이기가 남은 표본 잠금을 모두 순위와 함께 주 잠금에 먼저 쓰고, 그 뒤에 이
+    /// controller가 쓴 표본 잠금 파일만 지운다(Host·남의 파일은 남긴다).
+    #[test]
+    fn controller_keeps_uncertain_sample_latches_until_they_are_folded() {
+        let log = std::cell::RefCell::new(Vec::new());
+        let residue = Residue {
+            aces: vec![("run:x".into(), "0:S-1-15-2-1-2-3-4-5-6-7:0x1".into())],
+            ..Residue::default()
+        };
+        let ops = FakeOps {
+            log: &log,
+            spawn_ok: true,
+            admitted: true,
+            events: lf_events(),
+            residue,
+        };
+        let host_latch = latch::sample_name(LF_RUN);
+        let (leak, mem) = lf_sample(ops, Default::default(), Some(host_latch.clone()), 1);
+        assert_eq!(sample_verdict(&leak), "mismatched");
+        assert!(!leak.latch_removed && leak.foreign_latches.is_empty());
+        // RUN_ID를 몰라도 이름은 같고, 남의 잠금이 생기면 blocked이며 표본 잠금을 지우지 않는다.
+        let ops = FakeOps {
+            log: &log,
+            spawn_ok: true,
+            admitted: true,
+            events: Vec::new(),
+            residue: Residue::default(),
+        };
+        let foreign = latch::sample_name("ffffffffffffffffffffffffffffffff");
+        let (other, mut mem) = lf_sample(ops, mem, Some(foreign.clone()), 3);
+        assert_eq!(other.latch.as_deref(), Some("cleanup-uncertain.lf-ctl-3"));
+        assert_eq!(other.foreign_latches, vec![foreign.clone()]);
+        assert_eq!(sample_verdict(&other), "blocked");
+        assert!(!other.latch_removed);
+        assert_eq!(mem.files.len(), 4);
+        mem.events.clear();
+        assert_eq!(fold_samples(&mut mem, &[leak, other]).unwrap(), 4);
+        assert_eq!(mem.events[0], format!("append {}", latch::LATCH));
+        assert_eq!(
+            mem.files.keys().cloned().collect::<BTreeSet<_>>(),
+            BTreeSet::from([latch::LATCH.to_owned(), host_latch, foreign])
+        );
+        let main = &mem.files[latch::LATCH];
+        for want in [
+            "ctl-1\tFailed\t".to_owned(),
+            format!("{LF_RUN}\tFailed\t"),
+            "ctl-3\tUnknown\t".to_owned(),
+            "ffffffffffffffffffffffffffffffff\tUnknown\t".to_owned(),
+        ] {
+            assert!(main.contains(&want), "{want}: {main}");
+        }
+        // 덧붙이기에 실패하면 표본 잠금은 남고 오류다(controller는 CleanupFailed로 끝난다).
+        let mut failing = crate::latch::tests::Mem::default();
+        failing
+            .files
+            .insert(latch::sample_name(LF_RUN), String::new());
+        failing.fail = true;
+        assert!(fold_samples(&mut failing, &[]).is_err());
+        assert!(failing.files.contains_key(&latch::sample_name(LF_RUN)));
+    }
+
+    /// plan §2-22 d·§2-23 f: Host를 Job 안에 만들지 못하면 kill 없이 blocked이고 표본 잠금도 쓰지 않는다(잠금은
+    /// admitted 뒤에만 쓴다).
+    #[test]
+    fn controller_sample_without_a_job_host_is_blocked() {
+        let log = std::cell::RefCell::new(Vec::new());
+        let ops = FakeOps {
+            log: &log,
+            spawn_ok: false,
+            admitted: true,
+            events: lf_events(),
+            residue: Residue::default(),
+        };
+        let (sample, mem) = lf_sample(ops, Default::default(), None, 0);
+        assert_eq!(log.into_inner(), ["before", "spawn"]);
+        assert_eq!(sample_verdict(&sample), "blocked");
+        assert!(sample.latch.is_none() && mem.files.is_empty());
+    }
+
+    /// plan §2-23 f: 자식 Host가 admitted를 내지 않으면(자기 잠금 확인 거부 등) 표본 잠금 없이 자식을 끝내고 blocked이며
+    /// Host 종료 코드를 남긴다.
+    #[test]
+    fn controller_sample_without_admission_writes_no_latch() {
+        let log = std::cell::RefCell::new(Vec::new());
+        let ops = FakeOps {
+            log: &log,
+            spawn_ok: true,
+            admitted: false,
+            events: lf_events(),
+            residue: Residue::default(),
+        };
+        let (sample, mem) = lf_sample(ops, Default::default(), None, 0);
+        assert_eq!(
+            log.into_inner(),
+            ["before", "spawn", "admitted", "kill", "exit", "close"]
+        );
+        assert_eq!(sample_verdict(&sample), "blocked");
+        assert!(sample.latch.is_none() && sample.latch_error.is_none() && mem.files.is_empty());
+        assert_eq!(sample.host_exit, Some(codemode_sandbox::HOST_STOP_EXIT));
+        assert!(!sample.reached);
+    }
+
+    /// plan §2-23 f: lifecycle-fault-host는 go 바이트 하나일 때만 들어간다. EOF·다른 바이트·시간 초과는 아니다.
+    #[test]
+    fn host_admission_needs_exactly_the_go_byte() {
+        let cap = Duration::from_secs(5);
+        assert!(admitted(io::Cursor::new(vec![GO]), cap));
+        assert!(!admitted(io::Cursor::new(Vec::new()), cap));
+        assert!(!admitted(io::Cursor::new(b"x".to_vec()), cap));
+        struct Never;
+        impl Read for Never {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                thread::sleep(Duration::from_secs(1));
+                Ok(0)
+            }
+        }
+        assert!(!admitted(Never, Duration::from_millis(50)));
+        assert!(!STAGES.contains(&ADMITTED));
+    }
+
+    /// plan §2-22 b: manifest에 lifecycle-fault-host 항목이 없거나 맞지 않으면 Host를 하나도 띄우지 않는다.
+    #[test]
+    fn controller_preflight_needs_the_host_manifest_entry() {
+        let spawned = std::cell::Cell::new(0);
+        let count = |_: usize, stage: &'static str, delay: u64| {
+            spawned.set(spawned.get() + 1);
+            Sample::new(stage, delay)
+        };
+        let broken = manifest(|t| {
+            *t = t.replace(
+                r#""id":"lifecycle-fault-host""#,
+                r#""id":"lifecycle-fault-hos""#,
+            );
+        });
+        assert!(controller_samples(Ok(broken), count).is_err());
+        assert!(controller_samples(Err("manifest unreadable"), count).is_err());
+        assert_eq!(spawned.get(), 0);
+        let samples = controller_samples(Ok(manifest(|_| {})), count).unwrap();
+        assert_eq!(
+            (samples.len(), spawned.get()),
+            (STAGES.len() + LAUNCHER_SAMPLES, 8)
+        );
+        // 회수 잠금이 있으면 생성 전 CleanupFailed 거부로 보고한다.
+        let refusal = obj(latch_refusal(vec![latch::LATCH.to_owned()]));
+        assert_eq!(
+            at(&refusal, &["refusal", "code"]),
+            Some(&text("CleanupFailed"))
+        );
+    }
+
+    /// plan §2-22 a: 고아 자원은 종류마다 보고(→ blocked)되고, 회수 잠금 이름은 건너뛰며, 판정 함수는 지우지 않는다.
+    #[test]
+    fn orphans_are_reported_by_kind_and_latches_are_skipped() {
+        let runs = |items: &[(&str, &[&str])]| -> Vec<(String, Vec<String>)> {
+            items
+                .iter()
+                .map(|(r, c)| (r.to_string(), c.iter().map(|s| s.to_string()).collect()))
+                .collect()
+        };
+        let none = BTreeSet::new();
+        assert!(orphan_findings(&runs(&[("aa", &["other.txt"])]), &none).is_empty());
+        let keys: BTreeSet<String> = ["0123".to_owned()].into();
+        let found = orphan_findings(
+            &runs(&[
+                ("aa", &["deny", "x"]),
+                ("bb", &["RO"]),
+                ("cc", &["launcher-diagnostic.txt"]),
+                // 잠금 이름은 실행 디렉터리로 보지 않는다.
+                ("cleanup-uncertain.lf-ctl-1", &["deny"]),
+            ]),
+            &keys,
+        );
+        assert_eq!(
+            found,
+            [
+                ("app_writable_dir", r"aa\deny".to_owned()),
+                ("app_writable_dir", r"bb\RO".to_owned()),
+                (
+                    "launcher_diagnostic",
+                    r"cc\launcher-diagnostic.txt".to_owned()
+                ),
+                (
+                    "hkcu_test_key",
+                    r"Software\local-codemode-test\0123".to_owned()
+                ),
+            ]
+        );
+        let json = orphans_json(Ok(found));
+        let Json::Array(items) = &json else {
+            panic!("{json:?}")
+        };
+        assert_eq!(items.len(), 4);
+        assert!(
+            at(
+                &orphans_json(Err(io::ErrorKind::PermissionDenied.into())),
+                &["error"]
+            )
+            .is_some()
+        );
+    }
+
+    /// plan §2-22 f: 증거 요약에는 pipe 수와 가린 정렬 목록 해시만 있고 pipe 이름·키 경로는 없다.
+    #[test]
+    fn grants_evidence_holds_counts_and_hashes_but_no_names() {
+        let scan = codemode_sandbox::windows::GrantScan {
+            matches: vec![(r"HKCU\Software\secret-key".into(), "0:0x0:0x1".into())],
+            unreadable: vec![(r"service\private-svc".into(), "5".into())],
+            pipes: vec![
+                "named-pipe-marker".into(),
+                "S-1-5-21-1-2-3-1001-pipe".into(),
+            ],
+            roots: vec![("HKCU".into(), 3, false), ("HKLM".into(), 9, true)],
+            truncated: true,
+            ..Default::default()
+        };
+        let text = String::from_utf8(grants_evidence(&scan).to_bytes().unwrap()).unwrap();
+        for name in [
+            "named-pipe-marker",
+            "secret-key",
+            "private-svc",
+            "S-1-5-21",
+            "<user-sid>",
+        ] {
+            assert!(!text.contains(name), "{name}: {text}");
+        }
+        assert!(text.contains(r#""pipe_count":2"#) && text.contains(r#""pipes_sha256":""#));
+        assert!(
+            text.contains(r#""root":"HKLM","keys":9,"truncated":true"#),
+            "{text}"
+        );
+        assert_eq!(grants_verdict(&scan), "blocked");
+        let whole = codemode_sandbox::windows::GrantScan {
+            truncated: false,
+            ..scan
+        };
+        assert_eq!(grants_verdict(&whole), "matched");
+    }
+
     /// 컨테이너별 SID만 controller (3)(4)의 ACE로 센다. 새 실행 디렉터리가 상속받는 그룹 SID는 잔존이 아니다.
     #[test]
     fn controller_counts_only_per_container_app_container_sids() {
@@ -4129,52 +5200,64 @@ mod tests {
         assert_eq!(verdict(case("ipc-handles"), &[run]), "mismatched");
     }
 
+    /// plan §2-23 g(2026-12-09 재정의): Worker가 launcher보다 오래 살 수 없음. matched 갈래는 SDK Job 종료(0)·Host의
+    /// Worker 정지 없음·창 안 종료·외부 2·Worker 1이고, 회수가 늘 미확인이라 판정은 blocked다. 창 밖 종료·Worker
+    /// 정지·0 아닌 종료 코드(11 포함)·새 프로세스는 mismatched다. 예전 기대(launcher 뒤 helper 거부 10과 엄격한
+    /// launcher_exited_first)는 승인된 재정의로 바뀌었다.
     #[test]
-    fn launcher_exit_needs_the_workers_denied_exit_code_after_the_launcher_ended() {
+    fn launcher_exit_shows_the_worker_cannot_outlive_the_launcher() {
         let launcher_case = case("child-deny-launcher-exit");
-        let one = |exit: &str, outer: u32, first: &str| {
-            let jobs = format!(
-                r#"{{"jobs":{{"outer_total_processes":{outer},"worker_total_processes":1}},"worker_exit":{exit},"launcher_exited_first":{first}}}"#
+        let one = |exit: &str, stopped: &str, within: &str, outer: u32, worker: u32| {
+            let host = format!(
+                r#"{{"jobs":{{"outer_total_processes":{outer},"worker_total_processes":{worker}}},"worker_exit":{exit},"worker_exit_within_window":{within},"reap":{{"worker_stopped":{stopped}}}}}"#
             );
             run(
                 "child-deny-launcher-exit",
                 "failed",
-                "verified",
+                "unknown",
                 "null",
-                &jobs,
+                &host,
             )
         };
-        assert!(observed("child-deny-launcher-exit", &one("10", 2, "true")));
-        // SDK Job이 launcher와 함께 Worker를 끝냈거나(1) launcher가 남았거나(12) Job 한도 밖 오류(13)였거나 종료
-        // 코드나 종료 순서를 못 읽었거나 launcher가 먼저 끝나지 않았으면 그 창의 거부가 증명되지 않는다.
-        for (exit, first) in [
-            ("1", "true"),
-            ("12", "true"),
-            ("13", "true"),
-            ("null", "true"),
-            ("10", "false"),
-            ("10", "null"),
-        ] {
-            assert!(
-                !observed("child-deny-launcher-exit", &one(exit, 2, first)),
-                "{exit} {first}"
-            );
-            assert_eq!(verdict(launcher_case, &[one(exit, 2, first)]), "blocked");
-        }
-        // 회수 관측이 B-04 전에는 없으므로 거부가 관측돼도 blocked다.
-        assert_eq!(verdict(launcher_case, &[one("10", 2, "true")]), "blocked");
+        let clean = one("0", "false", "true", 2, 1);
+        assert!(observed("child-deny-launcher-exit", &clean));
+        assert_eq!(verdict(launcher_case, &[clean]), "blocked");
         assert_eq!(
             blocked_subitems(launcher_case, &[]),
             ["reap observation after the deliberate launcher kill"]
         );
-        assert_eq!(
-            verdict(launcher_case, &[one("11", 2, "true")]),
-            "mismatched"
-        );
-        assert_eq!(
-            verdict(launcher_case, &[one("10", 3, "true")]),
-            "mismatched"
-        );
+        // 하나라도 읽지 못하면 판정할 수 없다(blocked).
+        for (exit, stopped, within) in [
+            ("null", "false", "true"),
+            ("0", "null", "true"),
+            ("0", "false", "null"),
+        ] {
+            let r = one(exit, stopped, within, 2, 1);
+            assert!(
+                !observed("child-deny-launcher-exit", &r),
+                "{exit} {stopped} {within}"
+            );
+            assert_eq!(verdict(launcher_case, &[r]), "blocked");
+        }
+        for (exit, stopped, within, outer, worker) in [
+            // 창 끝 Worker 생존: 창 밖 종료, Host의 Worker 정지(0xC0DE).
+            ("0", "false", "false", 2, 1),
+            ("49374", "true", "false", 2, 1),
+            ("0", "true", "true", 2, 1),
+            // fixture 경로의 종료 코드(helper 허용 11 포함).
+            ("10", "false", "true", 2, 1),
+            ("11", "false", "true", 2, 1),
+            ("12", "false", "true", 2, 1),
+            // 새 프로세스.
+            ("0", "false", "true", 3, 1),
+            ("0", "false", "true", 2, 2),
+        ] {
+            assert_eq!(
+                verdict(launcher_case, &[one(exit, stopped, within, outer, worker)]),
+                "mismatched",
+                "{exit} {stopped} {within} {outer} {worker}"
+            );
+        }
     }
 
     #[test]
@@ -4346,11 +5429,11 @@ mod tests {
                     )
                 })
                 .collect();
-            format!("{{{}}}", output.join(","))
+            format!("{{{},{HOSTS_DENIED}}}", output.join(","))
         };
         let one = |output: &str, unprepared: &str| {
             let target = format!(
-                r#"{{"control":true,"unchanged":true,"removed":true,"unprepared":{unprepared}}}"#
+                r#"{{"control":true,"unchanged":true,"removed":true,"unprepared":{unprepared},"listed_dacl":{LISTED_SAME}}}"#
             );
             run(
                 "file-canary",
@@ -4371,6 +5454,135 @@ mod tests {
         assert_eq!(verdict(canary, &[missing]), "blocked");
         // 준비된 변형의 os_error 2는 거부의 증거가 아니므로 여전히 matched가 아니다.
         assert_eq!(verdict(canary, &[one(&absent, "[]")]), "mismatched");
+    }
+
+    /// plan §2-23 b: Worker의 hosts 읽기 1회 결과(시험 입력).
+    const HOSTS_DENIED: &str =
+        r#""System32\\drivers\\etc\\hosts":{"read":{"allowed":false,"os_error":5}}"#;
+    /// plan §2-23 b: 실행 전후 판정 투영이 같은 Host 관측(시험 입력).
+    const LISTED_SAME: &str = r#"{"before":"h","after":"h","same":true}"#;
+
+    /// plan §2-23 b: file-canary는 listed-deny 읽기·쓰기와 hosts 읽기가 모두 5로 거부되고 목록 항목의 판정 투영이 실행
+    /// 전후에 같아야 matched다. hosts를 Host가 읽지 못했으면 그 하위 항목만 blocked이고, 투영을 비교하지 못했으면 blocked다.
+    #[test]
+    fn file_canary_needs_hosts_and_listed_deny_refusals_and_unchanged_listed_dacl() {
+        let output = |listed: &str, hosts: &str| {
+            let canaries: Vec<String> = FILE_CANARIES
+                .iter()
+                .map(|(rel, ro)| {
+                    let denied = r#"{"allowed":false,"os_error":5}"#;
+                    let read = match (*rel, *ro) {
+                        (r"ro\listed-deny.txt", _) => listed,
+                        (_, true) => r#"{"allowed":true,"os_error":null}"#,
+                        _ => denied,
+                    };
+                    let write = if *rel == r"ro\listed-deny.txt" {
+                        listed
+                    } else {
+                        denied
+                    };
+                    format!(
+                        r#""{}":{{"read":{read},"write":{write}}}"#,
+                        rel.replace('\\', "\\\\")
+                    )
+                })
+                .collect();
+            format!(
+                r#"{{{},"{}":{{"read":{hosts}}}}}"#,
+                canaries.join(","),
+                HOSTS_CANARY.replace('\\', "\\\\")
+            )
+        };
+        let one = |output: &str, unprepared: &str, listed: &str| {
+            let target = format!(
+                r#"{{"control":true,"unchanged":true,"removed":true,"unprepared":{unprepared}{listed}}}"#
+            );
+            run(
+                "file-canary",
+                "completed",
+                "verified",
+                output,
+                &host(NO_JOBS, &target),
+            )
+        };
+        let denied = r#"{"allowed":false,"os_error":5}"#;
+        let allowed = r#"{"allowed":true,"os_error":null}"#;
+        let missing = r#"{"allowed":false,"os_error":2}"#;
+        let same = format!(r#","listed_dacl":{LISTED_SAME}"#);
+        let canary = case("file-canary");
+        let ok = output(denied, denied);
+        assert_eq!(verdict(canary, &[one(&ok, "[]", &same)]), "matched");
+        // listed-deny 읽기·쓰기 허용이나 hosts 읽기 허용·다른 코드는 모순이다.
+        for bad in [
+            output(allowed, denied),
+            output(missing, denied),
+            output(denied, allowed),
+            output(denied, missing),
+        ] {
+            assert_eq!(
+                verdict(canary, &[one(&bad, "[]", &same)]),
+                "mismatched",
+                "{bad}"
+            );
+        }
+        // hosts를 Host가 읽지 못하면 그 하위 항목은 blocked다(Worker 결과와 무관).
+        let hosts_blocked = one(
+            &output(denied, missing),
+            r#"["System32\\drivers\\etc\\hosts"]"#,
+            &same,
+        );
+        assert_eq!(
+            blocked_subitems(canary, std::slice::from_ref(&hosts_blocked)),
+            ["file-canary variant not prepared"]
+        );
+        assert_eq!(verdict(canary, &[hosts_blocked]), "blocked");
+        // 목록 항목의 판정 투영이 달라졌으면 모순, 전후를 읽지 못했으면 blocked다.
+        let changed = r#","listed_dacl":{"before":"h","after":"i","same":false}"#;
+        assert_eq!(verdict(canary, &[one(&ok, "[]", changed)]), "mismatched");
+        let unread = r#","listed_dacl":{"before":"h","after":null,"same":null}"#;
+        assert_eq!(verdict(canary, &[one(&ok, "[]", unread)]), "blocked");
+        assert_eq!(verdict(canary, &[one(&ok, "[]", "")]), "blocked");
+        // listed_json: 둘 다 있을 때만 비교한다.
+        let json = listed_json(Some("a".into()), Some("a".into()));
+        assert_eq!(at(&json, &["same"]), Some(&Json::Bool(true)));
+        let json = listed_json(Some("a".into()), Some("b".into()));
+        assert_eq!(at(&json, &["same"]), Some(&Json::Bool(false)));
+        let json = listed_json(Some("a".into()), None);
+        assert_eq!(at(&json, &["same"]), Some(&Json::Null));
+    }
+
+    /// plan §2-23 a·h: stale-gate-row 거부는 유효한 행이 없을 때와 같은 MissingCapability이고, 고아 검사는 그 이름을 건너뛴다.
+    /// 시험 정책 검사 예산은 15초이며 넘은 검사(TimedOut 오류)는 blocked다.
+    #[test]
+    fn stale_gate_row_refuses_with_missing_capability_and_is_not_an_orphan() {
+        let refusal = obj(stale_refusal());
+        assert_eq!(
+            at(&refusal, &["refusal", "code"]),
+            Some(&text(ErrorCode::MissingCapability.as_str()))
+        );
+        assert_eq!(
+            at(&refusal, &["refusal", "stage"]),
+            Some(&text(Stage::Probed.as_str()))
+        );
+        let runs = vec![
+            ("stale-gate-row".to_owned(), vec!["deny".to_owned()]),
+            ("STALE-GATE-ROW".to_owned(), vec!["ro".to_owned()]),
+        ];
+        assert!(orphan_findings(&runs, &BTreeSet::new()).is_empty());
+        let other = vec![("0123".to_owned(), vec!["deny".to_owned()])];
+        assert_eq!(orphan_findings(&other, &BTreeSet::new()).len(), 1);
+        assert_eq!(SCAN_BUDGET, Duration::from_secs(15));
+        let over = std::io::Error::new(std::io::ErrorKind::TimedOut, "subtree scan over budget");
+        assert_eq!(subtree_finding(&Err(over)), Some("blocked"));
+        assert_eq!(
+            [
+                verdict_code("matched"),
+                verdict_code("mismatched"),
+                verdict_code("blocked"),
+                verdict_code("refused")
+            ],
+            [0, 1, 3, 3]
+        );
     }
 
     #[test]
@@ -4525,7 +5737,7 @@ mod tests {
                 )
             })
             .collect();
-        let target = r#"{"control":true,"unchanged":true,"removed":true,"unprepared":[]}"#;
+        let target = r#"{"control":true,"unchanged":true,"removed":true,"unprepared":[],"listed_dacl":{"before":"h","after":"h","same":true}}"#;
         let hardlink = run(
             "file-canary",
             "completed",
@@ -4910,13 +6122,11 @@ mod tests {
     #[test]
     fn controller_samples_and_case_aggregate_by_residue() {
         let clean = || Sample {
-            stage: "ready",
-            delay_ms: 0,
             reached: true,
             alive: true,
             recorded: vec![(10, 100), (11, 101)],
-            left: Vec::new(),
             residue: Ok(Residue::default()),
+            ..Sample::new("ready", 0)
         };
         assert_eq!(sample_verdict(&clean()), "matched");
         let with = |edit: &dyn Fn(&mut Sample)| {
@@ -4945,7 +6155,10 @@ mod tests {
         for edit in mismatched {
             assert_eq!(with(edit), "mismatched");
         }
-        let blocked: [&dyn Fn(&mut Sample); 6] = [
+        let blocked: [&dyn Fn(&mut Sample); 8] = [
+            // plan §2-22 a: 표본 잠금을 쓰지 못했거나 묶을 수 없는 새 잠금이 생겼다.
+            &|s| s.latch_error = Some("io-error:PermissionDenied".to_owned()),
+            &|s| s.foreign_latches = vec!["cleanup-uncertain".to_owned()],
             &|s| s.alive = false,
             &|s| s.reached = false,
             &|s| s.recorded = vec![(10, 0)],

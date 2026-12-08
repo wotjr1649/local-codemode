@@ -3,6 +3,8 @@ use std::process::ExitCode;
 #[cfg(windows)]
 mod conformance;
 mod doctor;
+#[cfg(windows)]
+mod latch;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -16,15 +18,18 @@ fn main() -> ExitCode {
         #[cfg(windows)]
         ["conformance", "--case", case, "--manifest", manifest] => conformance::run(case, manifest),
         #[cfg(windows)]
-        [codemode_sandbox::windows::launcher::MODE, run_id] => {
-            codemode_sandbox::windows::launcher::run(run_id, false)
-        }
+        [
+            codemode_sandbox::windows::launcher::MODE,
+            run_id,
+            list_sha256,
+        ] => codemode_sandbox::windows::launcher::run(run_id, list_sha256, false),
         #[cfg(windows)]
         [
             codemode_sandbox::windows::launcher::MODE,
             run_id,
+            list_sha256,
             codemode_sandbox::windows::launcher::READONLY_TEST,
-        ] => codemode_sandbox::windows::launcher::run(run_id, true),
+        ] => codemode_sandbox::windows::launcher::run(run_id, list_sha256, true),
         _ => {
             eprintln!(
                 "usage: codemode doctor --json\n       codemode conformance --case ID --manifest PATH"
