@@ -2325,6 +2325,11 @@ mod tests {
             verdict(smoke, &[before("IsolationSetupFailed", "Bootstrapping")]),
             "blocked"
         );
+        // 앞 회수가 불확실해 거부된 실행(CleanupFailed)은 refused도 matched도 아니다.
+        assert_eq!(
+            verdict(smoke, &[before("CleanupFailed", "Prepared")]),
+            "blocked"
+        );
         // 앞 실행이 blocked여도 Worker를 만든 실행의 모순은 가려지지 않는다.
         let short = super::blocked(
             "budget-memory",

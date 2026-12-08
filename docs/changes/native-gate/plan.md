@@ -46,8 +46,8 @@ B-04 첫 Native 실행 전에 아래를 고친다. 계약으로 받아들인 차
 | C-09 | `jobrun --timeout 60 -- target/x86_64-pc-windows-msvc/release/codemode.exe conformance --case ID --manifest .local/config/native-fixtures.json` | 승인된 case 하나, ID는 §4 표의 고정 값; 임의 이미지/명령/경로/URL 없음. `ipc-limits`만 Worker 6개를 차례로 돌리므로 `--timeout 180` |
 | C-10 | `jobrun --timeout 600 -- cargo +1.100.1 check --locked --workspace --target x86_64-pc-windows-msvc` | exit 0 |
 | C-11 | `jobrun --timeout 600 -- cargo +1.100.1 test --locked -p codemode-protocol --test frame_memory` | 1 MiB decode 증폭 x24 미만; Native 증거 아님 |
-| C-13 | `rg -n "ConformanceEntry::open\(" crates --glob "!crates/codemode-sandbox/tests/**"` | 출력이 정확히 1줄이고 `crates/codemode-cli/src/conformance.rs`다. 0줄·2줄 이상은 실패 |
 | C-12 | `jobrun --timeout 600 -- cargo +1.100.1 test --locked --no-fail-fast -p codemode-sandbox --lib -p codemode-worker -p codemode-cli --bins --target x86_64-pc-windows-msvc` | 프로세스·Job·파일·socket 없는 단위 검사; Native 증거 아님 |
+| C-13 | `@(Get-ChildItem crates -Recurse -Filter *.rs \| Select-String -Pattern 'ConformanceEntry::open\(' \| Where-Object { $_.Path -notmatch '\\codemode-sandbox\\tests\\' } \| ForEach-Object { '{0}:{1}' -f (Resolve-Path -Relative $_.Path), $_.LineNumber })` | 출력이 정확히 1줄 `.\crates\codemode-cli\src\conformance.rs:N`(N은 `run` 진입점 줄)이다. 0줄·2줄 이상은 실패. `Self::open`·별칭 import는 이 검사가 못 보므로 리뷰로 막는다 |
 
 코드를 바꾸면 C-02–C-07, C-10–C-13을 다시 통과시키고 C-05 산출물(CLI·Worker·DLL·manifest) SHA-256과 features/toolchain/build env 종류를 기록한다. 입력이 바뀐 산출물에 이전 Native 증거를 승계하지 않는다.
 
@@ -73,7 +73,7 @@ B-04 첫 Native 실행 전에 아래를 고친다. 계약으로 받아들인 차
 | `crash` / N-07 | Worker fixture가 실행 중 0이 아닌 코드로 즉시 종료(access violation 아님, WER 개입 방지) | 결과 상태 crash, 외부 Job 빈 상태와 잔존 없음 확인 |
 | `concurrent-isolation` / N-07 | conformance 전용 동시 2 프로필. (1) Worker A·B를 모두 Ready까지 올린 뒤 B를 `hold` fixture로 Start: 자기 AppContainer 이름 공간에 실행별 이름의 합성 event를 만들고 최대 4초(실행 deadline 5초 미만) 기다린 뒤 종료. (2) harness(비격리)가 Host가 Ready 때 조회한 B의 AppContainer SID로 그 event 경로를 열어 존재를 확인(양성 대조, 2초 안에 못 찾으면 BLOCKED). (3) hold 창 안에서 A의 Start에 B의 PID와 event 경로를 넣어 A가 `OpenProcess`(B)와 event 열기를 각 1회 시도하고 정확한 Win32 오류를 보고. (4) harness의 B `OpenProcess` 성공도 양성 대조로 기록. 시작 때 여유 commit 1 GiB 확인 | 두 시도 모두 `ERROR_ACCESS_DENIED`여야 PASS(없음·다른 오류는 PASS 아님), 교차 프레임 없음, 둘 다 회수, 두 AppContainer SID 기록. 같은 SID면 FAIL 후보로 기록하고 세션당 상한 상향 보류. P0 두 번째 실행 거부는 §2-17의 C-04 단위 검사로 단언 |
 
-- 시간: P0 준비 10초/실행 5초/회수 5초, harness 30초, 외부 `jobrun` 60초(B-05 `n08-observe`만 별도 값). 자체·외부 상한은 제품 집행 정책을 넓히지 않는다.
+- 시간: P0 준비 10초/실행 5초/회수 5초, harness 30초, 외부 `jobrun` 60초(C-09 `ipc-limits` 180초, B-05 `n08-observe`는 별도 값). 자체·외부 상한은 제품 집행 정책을 넓히지 않는다.
 - 메모리 case(`budget`·`concurrent-isolation`)는 시작 때 여유 commit 1 GiB 이상과 부하를 읽기 전용으로 확인하고, 부족·측정 불가면 BLOCKED다. 192 MiB(base 포함)를 보장할 수 없으면 실행하지 않는다.
 - 관리자 Host: 사용자가 관리자 터미널을 연 경우에만 `smoke`를 한 번 더 하고 토큰 종류를 기록한다. 기대는 Ready 충족 또는 payload 전 명시 거부이며 지원표·행을 나누지 않고 비상승 세션 결과를 대신하지 않는다.
 - helper·receiver는 소유권·PID/생성 시각·종료 방법을 먼저 기록하고 끝난 뒤 프로세스·핸들·디렉터리 잔존을 확인한다. 대조군은 같은 고정 코드·입력·합성 대상에만 하고 비격리 실행 경로를 제품 API에 넣지 않는다. 기존 Host나 다른 세션 프로세스를 이름으로 정리하지 않는다.
