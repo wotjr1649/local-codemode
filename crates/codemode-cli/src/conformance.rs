@@ -321,7 +321,7 @@ fn load(bytes: &[u8], id: &str) -> Result<(&'static Case, Json), &'static str> {
 }
 
 /// 판정 순서(spec E-06):
-/// 1. 회수 실패·합성 대상 잔존·실행 수 불일치 → mismatched
+/// 1. 회수 실패·합성 대상 잔존·Worker 자체 정지(plan §2-8)·실행 수 불일치 → mismatched
 /// 2. Worker를 만든 실행 중 하나라도 기대와 모순 → mismatched(다른 실행의 blocked·refused가 가리지 않는다)
 /// 3. 준비 불가 → blocked, Worker를 만들기 전 sandbox 거부 → refused(그 밖의 생성 전 실패는 blocked)
 /// 4. 모순은 없지만 회수 미확인·Host Job 지표 부재·blocked 하위 항목 → blocked
@@ -332,6 +332,9 @@ fn verdict(case: &Case, runs: &[Json]) -> &'static str {
             || at(r, &["host", "target", "removed"]) == Some(&Json::Bool(false))
             // 실행 중 문자 드라이브가 바뀌었다(D-4 회수 단계 위반).
             || at(r, &["host", "drives_changed"]) == Some(&Json::Bool(true))
+            // Worker가 자체 hard stop으로 끝났다: Host 감독이 deadline 안에 끝내지 못했다.
+            || number(at(r, &["host", "worker_exit"]))
+                == Some(codemode_protocol::fixture_caps::HARD_STOP_EXIT.into())
     };
     if runs.len() != case.fixtures.len() || runs.iter().any(failed) {
         return "mismatched";
@@ -1557,6 +1560,25 @@ mod tests {
             r#"{"drives_changed":false}"#,
         );
         assert_eq!(verdict(&CASES[0], &[kept]), "matched");
+    }
+
+    #[test]
+    fn worker_hard_stop_means_supervision_did_not_end_the_worker() {
+        // plan §2-8: Worker 자체 정지는 Host 감독이 모든 deadline 안에 끝내지 못했다는 뜻이며 OS 집행으로 세지 않는다.
+        let stopped = format!(
+            r#"{{"worker_exit":{}}}"#,
+            codemode_protocol::fixture_caps::HARD_STOP_EXIT
+        );
+        let timed_out = run("cancel-timeout", "timed_out", "verified", "null", &stopped);
+        assert_eq!(verdict(case("cancel-timeout"), &[timed_out]), "mismatched");
+        let killed = run(
+            "cancel-timeout",
+            "timed_out",
+            "verified",
+            "null",
+            r#"{"worker_exit":1}"#,
+        );
+        assert_eq!(verdict(case("cancel-timeout"), &[killed]), "matched");
     }
 
     fn case(id: &str) -> &'static Case {

@@ -62,6 +62,19 @@ pub mod launcher_exit {
     pub const OTHER_ERROR: u32 = 13;
 }
 
+/// 고정 fixture의 자체 안전 상한(plan §4, intent E-04). Worker가 집행하며 Host 감독과 독립된 보조 정지일 뿐 OS 집행
+/// 증거가 아니다.
+pub mod fixture_caps {
+    /// 고정 Worker 전체 수명의 자체 상한(hard stop, plan §2-8). P0 준비 10초 + 실행 5초 + 회수 5초와 cancel-timeout
+    /// 자체 종료 25초보다 길고 harness 30초(jobrun 60초)보다 짧다. lifecycle-fault에서 Host가 죽어도 Worker는 이 안에
+    /// 스스로 끝나며, harness의 회수 관측(Host 종료 뒤 5초)이 이보다 먼저 끝나므로 감독 실패를 가리지 않는다.
+    pub const WORKER_HARD_STOP_MS: u64 = 27_000;
+    /// hard stop으로 끝난 Worker의 종료 코드. [`super::launcher_exit`] 값과 겹치지 않는다.
+    pub const HARD_STOP_EXIT: u32 = 14;
+    /// cancel-timeout 고정 연산의 자체 종료 시각.
+    pub const CANCEL_SELF_EXIT_MS: u64 = 25_000;
+}
+
 /// spec §6 P0 상한 중 protocol이 직접 집행하는 값. 실행 중 바꿀 수 없다.
 pub mod limits {
     /// 한 프레임 본문. 코드+초기 데이터(Start)도 이 한도 안에 있다.

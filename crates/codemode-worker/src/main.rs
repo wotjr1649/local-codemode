@@ -3,10 +3,12 @@
 
 use std::io::{self, Read, Write};
 use std::process::ExitCode;
+use std::thread;
+use std::time::Duration;
 
 use codemode_protocol::{
     Envelope, ErrorBody, ErrorCode, FrameReader, Message, NATIVE_FIXTURES, Output, Payload,
-    ProfileId, RunId, Side, Stage, WireError, decode, encode, limits, write_frame,
+    ProfileId, RunId, Side, Stage, WireError, decode, encode, fixture_caps, limits, write_frame,
 };
 
 #[cfg(windows)]
@@ -14,6 +16,8 @@ mod mitigation;
 mod native_fixture;
 
 const BUILD_ID: &str = concat!("codemode-worker/", env!("CARGO_PKG_VERSION"));
+/// Worker 전체 수명의 자체 상한(plan §2-8). Host 감독과 독립된 보조 정지다.
+const HARD_STOP: Duration = Duration::from_millis(fixture_caps::WORKER_HARD_STOP_MS);
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -35,6 +39,15 @@ fn main() -> ExitCode {
         eprintln!("VerificationFailed: 표준 핸들의 상속을 끄지 못했습니다: {cause}");
         return ExitCode::FAILURE;
     }
+    // Host가 죽거나 멈춰도 Worker는 유한 시간 안에 스스로 끝난다. 감시를 시작하지 못하면 진행하지 않는다.
+    let stop = || std::process::exit(fixture_caps::HARD_STOP_EXIT as i32);
+    if thread::Builder::new()
+        .spawn(move || hard_stop(HARD_STOP, thread::sleep, stop))
+        .is_err()
+    {
+        eprintln!("RuntimeError: 자체 정지 감시를 시작하지 못했습니다");
+        return ExitCode::FAILURE;
+    }
     match serve(&run_id, io::stdin().lock(), &mut io::stdout().lock()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -42,6 +55,12 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// cap만큼 기다린 뒤 stop을 부른다. 단위 검사는 sleep·stop을 바꿔 프로세스 없이 본다.
+fn hard_stop(cap: Duration, sleep: impl FnOnce(Duration), stop: impl FnOnce()) {
+    sleep(cap);
+    stop();
 }
 
 /// Hello를 쓰고 Start 프레임 하나만 읽어 처리한 뒤 종료 메시지 하나를 쓴다.
@@ -202,6 +221,38 @@ mod tests {
             Message::Error(body) => body.code,
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn hard_stop_sleeps_exactly_the_cap_then_stops() {
+        let events = std::cell::RefCell::new(Vec::new());
+        hard_stop(
+            Duration::from_secs(27),
+            |d| events.borrow_mut().push(format!("sleep {d:?}")),
+            || events.borrow_mut().push("stop".to_owned()),
+        );
+        assert_eq!(events.into_inner(), ["sleep 27s", "stop"]);
+    }
+
+    #[test]
+    fn hard_stop_cap_outlives_host_deadlines_and_ends_before_the_harness() {
+        use codemode_protocol::{fixture_caps, launcher_exit};
+        // plan §4: P0 준비 10초 + 실행 5초 + 회수 5초, cancel-timeout 자체 종료 25초, harness 30초(jobrun 60초).
+        assert!(HARD_STOP > Duration::from_secs(10 + 5 + 5));
+        assert!(HARD_STOP > Duration::from_millis(fixture_caps::CANCEL_SELF_EXIT_MS));
+        assert!(HARD_STOP < Duration::from_secs(30));
+        // Host가 자체 정지를 다른 종료와 구분할 수 있어야 한다.
+        assert!(
+            ![
+                launcher_exit::DENIED,
+                launcher_exit::ALLOWED,
+                launcher_exit::LAUNCHER_ALIVE,
+                launcher_exit::OTHER_ERROR,
+                0,
+                1,
+            ]
+            .contains(&fixture_caps::HARD_STOP_EXIT)
+        );
     }
 
     #[test]

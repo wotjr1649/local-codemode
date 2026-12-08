@@ -11,7 +11,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use codemode_protocol::{
-    ErrorCode, FILE_CANARIES, IPC_MARKER_VAR, Json, ipc_pipe_name, launcher_exit, limits,
+    ErrorCode, FILE_CANARIES, IPC_MARKER_VAR, Json, fixture_caps, ipc_pipe_name, launcher_exit,
+    limits,
 };
 
 /// child-deny가 띄우려는 자체 helper 인자. 이 인자로 시작한 Worker는 아무것도 하지 않고 바로 끝난다.
@@ -24,7 +25,7 @@ const SMOKE_IO: usize = 4 * 1024;
 const MEMORY_CAP: usize = 192 * MIB;
 const MEMORY_STEP: usize = 16 * MIB;
 /// cancel-timeout 자체 종료 시각.
-const SELF_EXIT: Duration = Duration::from_secs(25);
+const SELF_EXIT: Duration = Duration::from_millis(fixture_caps::CANCEL_SELF_EXIT_MS);
 const NET_TIMEOUT: Duration = Duration::from_secs(1);
 const HELPER_WAIT: Duration = Duration::from_secs(1);
 /// child-deny-launcher-exit가 launcher 종료를 기다리는 자체 상한.
