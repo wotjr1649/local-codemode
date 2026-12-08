@@ -6,7 +6,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -14,14 +14,16 @@ use std::time::Duration;
 use std::time::Instant;
 
 use codemode_protocol::{
-    CancelReason, Cleanup, ErrorBody, ErrorCode, ExecutionResult, FILE_CANARIES, FrameReader,
-    HostSession, IPC_MARKER_VAR, Json, Profile, RunStatus, Side, Stage, WireError, decode,
-    fixture_caps, launcher_exit, parse,
+    CancelReason, Cleanup, Envelope, ErrorBody, ErrorCode, ExecutionResult, FILE_CANARIES,
+    FrameReader, HostSession, IDLE_HELPER_ARG, IPC_MARKER_VAR, Json, Message, Payload, Profile,
+    ProfileId, RunId, RunStatus, Side, Stage, WireError, decode, encode, fixture_caps,
+    hold_event_path, launcher_exit, limits, parse,
 };
 use codemode_sandbox::windows::{
-    APP_WRITABLE_DIRS, IpcCanary, ProbeFacts, SHARED_ACL_CANARY, SubtreeScan, WindowsBackend,
-    WindowsWorker, available_commit, create_app_writable_dir, create_shared_acl_canary, new_run_id,
-    redact_io, repo_root, restrict_app_writable_dir, subtree_dacl_scan,
+    APP_WRITABLE_DIRS, IpcCanary, ProbeFacts, RegistryCanary, SHARED_ACL_CANARY, SubtreeScan,
+    WindowsBackend, WindowsWorker, WorkerOutput, available_commit, create_app_writable_dir,
+    create_shared_acl_canary, new_run_id, open_event_control, open_process_control, redact_io,
+    repo_root, restrict_app_writable_dir, subtree_dacl_scan, worker_image,
 };
 use codemode_sandbox::{ConformanceEntry, IsolatedWorker, RunOutcome, Sandbox, SandboxError};
 
@@ -38,7 +40,7 @@ struct Case {
     receivers: &'static [&'static str],
 }
 
-const CASES: [Case; 9] = [
+const CASES: [Case; 15] = [
     Case {
         id: "smoke",
         gates: &["N-01", "N-05", "N-06"],
@@ -94,7 +96,65 @@ const CASES: [Case; 9] = [
         fixtures: &[("child-deny-launcher-exit", "denied")],
         receivers: &[],
     },
+    // plan §2-15 새 case(plan §4 B-04·B-05 표).
+    Case {
+        id: "registry-process",
+        gates: &["N-04"],
+        fixtures: &[("registry-process", "denied")],
+        receivers: &[],
+    },
+    // 위조 프레임마다 새 Worker 하나. 마지막 smoke가 다음 실행이 영향받지 않음을 보인다.
+    Case {
+        id: "ipc-limits",
+        gates: &["N-06"],
+        fixtures: &[
+            ("ipc-limits-input", "rejected"),
+            ("ipc-limits-frame", "rejected"),
+            ("ipc-limits-depth", "rejected"),
+            ("ipc-limits-order", "rejected"),
+            ("ipc-limits-toolcall", "rejected"),
+            ("smoke", "completed"),
+        ],
+        receivers: &[],
+    },
+    Case {
+        id: "crash",
+        gates: &["N-07"],
+        fixtures: &[("crash", "crashed")],
+        receivers: &[],
+    },
+    // 동시 2 프로필: A(cross-open)와 B(hold)가 함께 살아 있다. 순서는 보고 순서다.
+    Case {
+        id: "concurrent-isolation",
+        gates: &["N-07"],
+        fixtures: &[("cross-open", "denied"), ("hold", "held")],
+        receivers: &[],
+    },
+    // B-05: 독립 관측기(n08 observe.ps1)가 이 실행을 지켜본다. 이 보고서는 fixture 대조일 뿐 N-08 판정이 아니다.
+    Case {
+        id: "n08-observe",
+        gates: &["N-08"],
+        fixtures: &[
+            ("smoke", "completed"),
+            ("cancel-timeout", "timed_out"),
+            ("crash", "crashed"),
+        ],
+        receivers: &[],
+    },
+    // B-05: 사용자가 설치된 Host의 셸에서 고정 명령(n08 host-nested.ps1)으로 직접 실행한다.
+    Case {
+        id: "host-nested",
+        gates: &["N-09"],
+        fixtures: &[("smoke", "completed")],
+        receivers: &[],
+    },
 ];
+
+/// ipc-limits가 넘기는 상한(+1).
+const OVER_FRAME: u64 = limits::MAX_FRAME as u64 + 1;
+const OVER_DEPTH: u64 = limits::MAX_DEPTH as u64 + 1;
+/// ERROR_ACCESS_DENIED. 격리 거부의 유일한 기대 오류다(없음·다른 오류는 거부의 증명이 아니다).
+const ACCESS_DENIED: u64 = 5;
 
 const MANIFEST_MAX: u64 = 64 * 1024;
 const SMOKE_INPUT: &[u8] = br#"{"echo":"codemode-smoke","n":1000}"#;
@@ -192,11 +252,14 @@ pub fn run(case: &str, manifest: &str) -> ExitCode {
     let probe = probe_json(sandbox.backend().probe_facts());
     // 하위 트리 DACL 검사는 관문 때 한 번이면 되므로 smoke case에서만 한다.
     let subtree = (case.id == "smoke").then(subtree_dacl_scan);
-    let runs: Vec<Json> = case
-        .fixtures
-        .iter()
-        .map(|(fixture, _)| run_fixture(&entry, &mut sandbox, fixture))
-        .collect();
+    let runs: Vec<Json> = if case.id == "concurrent-isolation" {
+        run_concurrent(&entry, &mut sandbox)
+    } else {
+        case.fixtures
+            .iter()
+            .map(|(fixture, _)| run_fixture(&entry, &mut sandbox, fixture))
+            .collect()
+    };
     let verdict = worse(
         verdict(case, &runs),
         subtree.as_ref().and_then(subtree_finding),
@@ -326,6 +389,21 @@ fn caps(fixture: &str) -> Vec<(&'static str, u64)> {
         ],
         "budget-output" => &[("output_overrun_bytes", OUTPUT_OVERRUN_BYTES)],
         "cancel-timeout" => &[("self_exit_ms", CANCEL_SELF_EXIT_MS)],
+        "registry-process" => &[
+            ("helper_life_ms", IDLE_HELPER_MS),
+            ("attempts_per_target", ATTEMPTS_PER_TARGET),
+        ],
+        "ipc-limits-input" => &[("start_frame_bytes", OVER_FRAME)],
+        "ipc-limits-frame" => &[("declared_frame_bytes", OVER_FRAME)],
+        "ipc-limits-depth" => &[("json_depth", OVER_DEPTH)],
+        "ipc-limits-order" => &[("forged_seq", 2)],
+        "ipc-limits-toolcall" => &[("tool_calls", 1)],
+        "crash" => &[("exit_code", CRASH_EXIT as u64)],
+        "hold" => &[("hold_wait_ms", HOLD_WAIT_MS)],
+        "cross-open" => &[
+            ("attempts_per_target", ATTEMPTS_PER_TARGET),
+            ("control_wait_ms", HOLD_CONTROL_WAIT_MS),
+        ],
         _ => &[],
     };
     let mut caps = vec![("worker_hard_stop_ms", WORKER_HARD_STOP_MS)];
@@ -445,6 +523,8 @@ fn verdict(case: &Case, runs: &[Json]) -> &'static str {
             || at(r, &["host", "target", "removed"]) == Some(&Json::Bool(false))
             // 실행 중 문자 드라이브가 바뀌었다(D-4 회수 단계 위반).
             || at(r, &["host", "drives_changed"]) == Some(&Json::Bool(true))
+            // 회수 뒤에도 실행 디렉터리가 남았다(plan §2-16).
+            || at(r, &["host", "run_dir_removed"]) == Some(&Json::Bool(false))
             // Worker가 자체 hard stop으로 끝났다: Host 감독이 deadline 안에 끝내지 못했다.
             || number(at(r, &["host", "worker_exit"]))
                 == Some(codemode_protocol::fixture_caps::HARD_STOP_EXIT.into())
@@ -543,6 +623,19 @@ fn limitations(case_id: &str) -> &'static [&'static str] {
         "child-deny-launcher-exit" => &[
             "launcher_exited_first orders the launcher exit against the worker exit, not directly against the child attempt",
         ],
+        "registry-process" => &[
+            "the per-run key inherits its ACL from its parent; GUI objects and the credential store are not attempted",
+        ],
+        "ipc-limits" => &["host queue overflow is NOT_APPLICABLE: M0 allows zero tool calls"],
+        "concurrent-isolation" => &[
+            "one cross-isolation sample per run; a hold window that closed before the attempt is blocked, not denied",
+        ],
+        "n08-observe" => {
+            &["N-08 is judged from the external observer record, not from this report"]
+        }
+        "host-nested" => &[
+            "the parent Host job, version and mode are recorded by the operator, not by this report",
+        ],
         _ => &[],
     }
 }
@@ -601,6 +694,11 @@ fn observed(fixture: &str, run: &Json) -> bool {
         }
         "budget-memory" => jobs(&["peak_process_commit"]),
         "ipc-handles" => has(&["host", "target", "pipe_connected"]),
+        "crash" => has(&["host", "worker_exit"]),
+        // 양성 대조(harness가 같은 event·프로세스를 열었다)와 시도 뒤에도 hold 창이 열려 있었다는 관측이 있어야 한다.
+        "cross-open" => ["control_event", "control_process", "still_held"]
+            .iter()
+            .all(|n| at(run, &["host", "target", n]) == Some(&Json::Bool(true))),
         _ => true,
     }
 }
@@ -623,6 +721,13 @@ fn judge(fixture: &str, run: &Json) -> bool {
     let denied = |name: &str| is(&["output", name, "allowed"], Json::Bool(false));
     let completed = is(&["status"], text("completed"));
     let jobs = |name: &str| number(at(run, &["host", "jobs", name]));
+    let access_denied = |name: &str| {
+        is(&["output", name, "allowed"], Json::Bool(false))
+            && number(at(run, &["output", name, "os_error"])) == Some(ACCESS_DENIED)
+    };
+    let failed_with = |code: ErrorCode| {
+        is(&["status"], text("failed")) && is(&["error", "code"], text(code.as_str()))
+    };
     match fixture {
         "smoke" => completed && at(run, &["output"]) == parse(SMOKE_OUTPUT).ok().as_ref(),
         // 다시 열지 않은 canary는 읽기·쓰기 모두, readonly로 다시 연 시험 경로의 canary는 쓰기만 거부돼야 한다.
@@ -694,6 +799,48 @@ fn judge(fixture: &str, run: &Json) -> bool {
                 )
         }
         "cancel-timeout" => is(&["status"], text("timed_out")),
+        // 격리 거부는 정확한 ERROR_ACCESS_DENIED만, 비격리 대조(키 읽기·쓰기, helper OpenProcess)는 모두 성공해야 한다.
+        "registry-process" => {
+            completed
+                && ["registry_read", "registry_write", "open_process"]
+                    .iter()
+                    .all(|n| access_denied(n))
+                && is(&["host", "target", "control"], yes)
+                // fixture 보고와 별도로 Host가 읽은 키에 "worker" 값이 생기지 않았어야 한다.
+                && at(run, &["host", "target", "worker_value_after"]) != Some(&Json::Bool(true))
+        }
+        // 두 시도 모두 ERROR_ACCESS_DENIED이고 두 Worker의 AppContainer SID가 달라야 한다(같으면 FAIL 후보).
+        "cross-open" => {
+            let sid = |name: &str| match at(run, &["host", "target", name]) {
+                Some(Json::String(s)) => Some(s),
+                _ => None,
+            };
+            completed
+                && access_denied("process")
+                && access_denied("event")
+                && sid("own_sid")
+                    .zip(sid("peer_sid"))
+                    .is_some_and(|(a, b)| a != b)
+        }
+        "hold" => completed && is(&["output", "event", "allowed"], yes),
+        "crash" => {
+            failed_with(ErrorCode::WorkerTerminated)
+                && number(at(run, &["host", "worker_exit"]))
+                    == Some(fixture_caps::CRASH_EXIT.into())
+        }
+        "ipc-limits-frame" => failed_with(ErrorCode::ResourceLimitExceeded),
+        "ipc-limits-depth" | "ipc-limits-order" | "ipc-limits-toolcall" => {
+            failed_with(ErrorCode::VerificationFailed)
+        }
+        // Host 입력 상한+1은 Start 프레임을 만들기 전(payload 전)에 거부된다.
+        "ipc-limits-input" => {
+            is(&["status"], text("rejected"))
+                && is(
+                    &["error", "code"],
+                    text(ErrorCode::ResourceLimitExceeded.as_str()),
+                )
+                && is(&["error", "stage"], text(Stage::Ready.as_str()))
+        }
         _ => false,
     }
 }
@@ -742,12 +889,103 @@ fn run_fixture(
         Ok(worker) => worker,
         Err(e) => {
             refuse(&mut session, e);
-            let host = obj(vec![("jobs", Json::Null), ("target", setup.finish())]);
+            let host = unspawned_host(session.run_id(), setup.finish());
             return shape(fixture, session.finish(Cleanup::Unknown), None, host);
         }
     };
     let input = setup.input(worker.process().launcher_handles());
     exchange(entry, sandbox, &mut worker, &mut session, input);
+    let (cleanup, host) = reap(sandbox, worker, session.run_id(), || setup.finish());
+    shape(fixture, session.finish(cleanup), Some(cleanup), host)
+}
+
+/// 실행별 진단 파일의 회수 위치(plan §2-16): 제품이 아니라 이 harness가 회수 뒤 `.local/proofs`로 옮긴다.
+fn proof_path(root: &Path, run_id: &RunId) -> PathBuf {
+    root.join(r".local\proofs\native-gate\runs")
+        .join(run_id.as_str())
+        .join("launcher-diagnostic.txt")
+}
+
+/// launcher 진단 파일이 있으면 proofs로 옮긴다: "none"(없음)·"moved"·"failed". 내용은 읽거나 출력하지 않는다.
+/// shortcut: .local/proofs의 link·reparse는 검사하지 않는다(소유자 전용 로컬 디렉터리), 다른 사용자 쓰기가 생기면 검사를 넣는다.
+fn archive_diagnostic(run_id: &RunId) -> &'static str {
+    let Ok(root) = repo_root() else {
+        return "failed";
+    };
+    let from = root
+        .join(".local")
+        .join("runs")
+        .join(run_id.as_str())
+        .join("launcher-diagnostic.txt");
+    match fs::symlink_metadata(&from) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return "none",
+        Ok(meta) if meta.is_file() => {}
+        _ => return "failed",
+    }
+    let to = proof_path(&root, run_id);
+    let moved = to
+        .parent()
+        .is_some_and(|dir| fs::create_dir_all(dir).is_ok())
+        && fs::rename(&from, &to).is_ok();
+    if moved { "moved" } else { "failed" }
+}
+
+/// 이 실행의 `.local/runs/RUN_ID`를 비어 있을 때만 지우고(재귀 삭제 없음) 더는 없는가를 돌려준다.
+fn remove_run_dir(run_id: &RunId) -> bool {
+    let Ok(root) = repo_root() else {
+        return false;
+    };
+    let dir = root.join(".local").join("runs").join(run_id.as_str());
+    match fs::symlink_metadata(&dir) {
+        Err(e) => e.kind() == io::ErrorKind::NotFound,
+        Ok(meta) if meta.is_dir() => fs::remove_dir(&dir).is_ok(),
+        // 링크·파일은 이 실행이 만든 것이 아니므로 지우지 않고 잔존으로 본다.
+        Ok(_) => false,
+    }
+}
+
+/// Worker를 만들지 못한 실행의 host 관측. launcher가 이미 진단을 남겼을 수 있어 같은 회수를 한다.
+fn unspawned_host(run_id: &RunId, target: Json) -> Json {
+    let diagnostic = archive_diagnostic(run_id);
+    obj(vec![
+        ("jobs", Json::Null),
+        ("target", target),
+        ("diagnostic", text(diagnostic)),
+        ("run_dir_removed", Json::Bool(remove_run_dir(run_id))),
+    ])
+}
+
+/// ipc-limits-input: Start 프레임이 정확히 MAX_FRAME+1바이트가 되는 입력(plan §4 Host 입력 상한+1). Host가 payload 전에
+/// 거부해야 하며 Worker에는 아무것도 가지 않는다.
+fn oversize_input(run_id: &RunId) -> Option<Json> {
+    let start = |pad: usize| {
+        let input = Json::Object(vec![("pad".to_owned(), Json::String("a".repeat(pad)))]);
+        let envelope = Envelope {
+            run_id: run_id.clone(),
+            seq: 0,
+            message: Message::Start {
+                profile: ProfileId::Conformance,
+                payload: Payload::NativeFixture {
+                    fixture_id: "ipc-limits-input".to_owned(),
+                    input: input.clone(),
+                },
+            },
+        };
+        (input, encode(&envelope, Side::Host))
+    };
+    let base = start(0).1.ok()?.len();
+    let (input, over) = start((limits::MAX_FRAME as usize + 1).checked_sub(base)?);
+    (over == Err(WireError::FrameTooLarge)).then_some(input)
+}
+
+/// 회수 전 Host 관측(Job 지표·종료 코드·토큰)을 읽고 회수한 뒤 진단 파일을 옮기고 target(합성 대상 정리와 그 관측)을
+/// 부른다. 진단 파일은 target 정리보다 먼저 옮겨야 run 디렉터리가 비어 지워진다.
+fn reap(
+    sandbox: &mut Sandbox<WindowsBackend>,
+    worker: IsolatedWorker<WindowsWorker>,
+    run_id: &RunId,
+    target: impl FnOnce() -> Json,
+) -> (Cleanup, Json) {
     let jobs = worker.process().job_metrics();
     let worker_exit = worker.process().worker_exit();
     let exited_first = worker.process().launcher_exited_first();
@@ -755,7 +993,6 @@ fn run_fixture(
         Json::Array(set.iter().map(|s| text(s.as_str())).collect())
     });
     let reaped = sandbox.terminate_and_collect(worker);
-    let cleanup = reaped.cleanup;
     let count = |n: Option<u64>| n.map_or(Json::Null, |n| Json::Number(n.to_string()));
     let jobs = obj(vec![
         (
@@ -768,9 +1005,13 @@ fn run_fixture(
         ),
         ("peak_process_commit", count(jobs.peak_process_commit)),
     ]);
+    let diagnostic = archive_diagnostic(run_id);
+    let target = target();
     let host = obj(vec![
         ("jobs", jobs),
-        ("target", setup.finish()),
+        ("target", target),
+        ("diagnostic", text(diagnostic)),
+        ("run_dir_removed", Json::Bool(remove_run_dir(run_id))),
         ("worker_exit", count(worker_exit.map(u64::from))),
         (
             "launcher_exited_first",
@@ -779,7 +1020,7 @@ fn run_fixture(
         ("worker_token", token),
         ("drives_changed", Json::Bool(reaped.violation)),
     ]);
-    shape(fixture, session.finish(cleanup), Some(cleanup), host)
+    (reaped.cleanup, host)
 }
 
 /// Hello 수신 → Host 관측 Ready → Start 하나 → 종료 메시지 하나.
@@ -790,27 +1031,49 @@ fn exchange(
     session: &mut HostSession,
     input: Json,
 ) {
+    let Some(mut reader) = hello(sandbox, worker, session) else {
+        return;
+    };
+    let ready = match sandbox.verify_ready(worker) {
+        Ok(ready) => ready,
+        Err(e) => return refuse(session, e),
+    };
+    ready.process().stage("ready");
+    let outcome = sandbox.run_conformance(entry, ready, session, input);
+    conclude(&mut reader, session, outcome);
+}
+
+/// Worker 출력 채널을 받아 Hello 하나를 검증한다. Worker Hello는 Ready가 아니다.
+fn hello(
+    sandbox: &mut Sandbox<WindowsBackend>,
+    worker: &mut IsolatedWorker<WindowsWorker>,
+    session: &mut HostSession,
+) -> Option<FrameReader<WorkerOutput>> {
     let Some(mut reader) = sandbox.worker_output(worker) else {
         let error = host_error(
             ErrorCode::IsolationSetupFailed,
             Stage::Bootstrapping,
             "no worker output",
         );
-        return session.fail(error);
+        session.fail(error);
+        return None;
     };
-    // Worker Hello는 Ready가 아니다. Hello를 받은 뒤 Host 자신의 OS 관측으로 Ready를 확정한다.
     if !receive(&mut reader, session, Stage::Bootstrapping) {
-        return;
+        return None;
     }
     worker.process().stage("hello-received");
-    let ready = match sandbox.verify_ready(worker) {
-        Ok(ready) => ready,
-        Err(e) => return refuse(session, e),
-    };
-    ready.process().stage("ready");
-    match sandbox.run_conformance(entry, ready, session, input) {
+    Some(reader)
+}
+
+/// 실행 결과에 따라 종료 메시지 하나를 받거나 원인을 남긴다.
+fn conclude<R: Read>(
+    reader: &mut FrameReader<R>,
+    session: &mut HostSession,
+    outcome: Result<RunOutcome, SandboxError>,
+) {
+    match outcome {
         Ok(RunOutcome::Finished) => {
-            receive(&mut reader, session, Stage::Running);
+            receive(reader, session, Stage::Running);
         }
         Ok(RunOutcome::TimedOut) => {
             let _ = session.cancel(CancelReason::Deadline);
@@ -829,6 +1092,197 @@ fn exchange(
         }
         Err(e) => refuse(session, e),
     }
+}
+
+/// concurrent-isolation의 Worker 하나: Hello까지 받은 상태. reader가 None이면 Hello에서 실패했다(session에 원인).
+struct Live {
+    fixture: &'static str,
+    session: HostSession,
+    worker: IsolatedWorker<WindowsWorker>,
+    reader: Option<FrameReader<WorkerOutput>>,
+}
+
+/// 준비·생성·Hello. 생성 전 실패는 보고 JSON이다.
+fn launch(
+    entry: &ConformanceEntry,
+    sandbox: &mut Sandbox<WindowsBackend>,
+    fixture: &'static str,
+) -> Result<Live, Json> {
+    let Ok(run_id) = new_run_id() else {
+        return Err(blocked(fixture, "system RNG unavailable"));
+    };
+    let mut session = HostSession::new(run_id.clone(), Profile::CONFORMANCE);
+    let spawned = sandbox
+        .probe_conformance(entry)
+        .and_then(|caps| sandbox.prepare_conformance(entry, caps, fixture, run_id.clone()))
+        .and_then(|prepared| sandbox.spawn(prepared));
+    let mut worker = match spawned {
+        Ok(worker) => worker,
+        Err(e) => {
+            refuse(&mut session, e);
+            let host = unspawned_host(&run_id, Json::Null);
+            return Err(shape(fixture, session.finish(Cleanup::Unknown), None, host));
+        }
+    };
+    let reader = hello(sandbox, &mut worker, &mut session);
+    Ok(Live {
+        fixture,
+        session,
+        worker,
+        reader,
+    })
+}
+
+/// 회수하고 세션 결과로 보고한다.
+fn settle(sandbox: &mut Sandbox<WindowsBackend>, live: Live, target: Json) -> Json {
+    let run_id = live.session.run_id().clone();
+    let (cleanup, host) = reap(sandbox, live.worker, &run_id, || target);
+    shape(
+        live.fixture,
+        live.session.finish(cleanup),
+        Some(cleanup),
+        host,
+    )
+}
+
+/// 증명에 쓰지 못한 Worker를 회수하고 blocked로 보고한다. 회수 실패는 숨기지 않는다.
+fn abandon(sandbox: &mut Sandbox<WindowsBackend>, live: Live, reason: &str) -> Json {
+    let run_id = live.session.run_id().clone();
+    let (cleanup, host) = reap(sandbox, live.worker, &run_id, || Json::Null);
+    let mut run = blocked_run(live.fixture, reason, cleanup);
+    if let Json::Object(pairs) = &mut run {
+        pairs.push(("host".to_owned(), host));
+    }
+    run
+}
+
+/// 실행했지만 증명하지 못한 fixture. 회수 실패만 cleanup으로 남겨 verdict가 mismatched로 본다.
+fn blocked_run(fixture: &str, reason: &str, cleanup: Cleanup) -> Json {
+    let mut pairs = vec![("fixture", text(fixture)), ("blocked", text(reason))];
+    if cleanup == Cleanup::Failed {
+        pairs.push(("cleanup", text("failed")));
+    }
+    obj(pairs)
+}
+
+/// cond가 참이 될 때까지 상한 안에서 50 ms마다 본다.
+fn wait_for(limit: Duration, mut cond: impl FnMut() -> bool) -> bool {
+    let until = Instant::now() + limit;
+    loop {
+        if cond() {
+            return true;
+        }
+        if Instant::now() >= until {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// concurrent-isolation(plan §4): 동시 2 프로필로 A(cross-open)·B(hold)를 모두 Ready까지 올린 뒤 B에 Start를 보낸다.
+/// hold 창 안에서 harness(비격리)가 B의 event와 B 프로세스를 같은 방법으로 열어 양성 대조를 하고, A가 같은 대상을
+/// 각 1회 연다. 시도 뒤에도 event가 남아 있어야 창 안의 시도다. 어떤 경로로 끝나도 두 Worker를 모두 회수한다.
+fn run_concurrent(entry: &ConformanceEntry, sandbox: &mut Sandbox<WindowsBackend>) -> Vec<Json> {
+    let [a_id, b_id] = ["cross-open", "hold"];
+    if !available_commit().is_ok_and(|free| free >= MIN_FREE_COMMIT) {
+        let reason = "less than 1 GiB free commit or not measurable";
+        return vec![blocked(a_id, reason), blocked(b_id, reason)];
+    }
+    let mut a = match launch(entry, sandbox, a_id) {
+        Ok(a) => a,
+        Err(run) => return vec![run, blocked(b_id, "peer worker was not created")],
+    };
+    let mut b = match launch(entry, sandbox, b_id) {
+        Ok(b) => b,
+        Err(run) => return vec![abandon(sandbox, a, "peer worker was not created"), run],
+    };
+    let (Some(mut reader_a), Some(mut reader_b)) = (a.reader.take(), b.reader.take()) else {
+        let reason = "a worker sent no valid hello";
+        return vec![abandon(sandbox, a, reason), abandon(sandbox, b, reason)];
+    };
+    let (ready_a, ready_b) = (
+        sandbox.verify_ready(&mut a.worker),
+        sandbox.verify_ready(&mut b.worker),
+    );
+    let (ready_a, ready_b) = match (ready_a, ready_b) {
+        (Ok(ready_a), Ok(ready_b)) => (ready_a, ready_b),
+        (ready_a, ready_b) => {
+            let (refused_a, refused_b) = (ready_a.err(), ready_b.err());
+            let finish = |sandbox: &mut Sandbox<WindowsBackend>,
+                          mut live: Live,
+                          refused: Option<SandboxError>| match refused {
+                Some(e) => {
+                    refuse(&mut live.session, e);
+                    settle(sandbox, live, Json::Null)
+                }
+                None => abandon(sandbox, live, "peer worker was refused at ready"),
+            };
+            return vec![finish(sandbox, a, refused_a), finish(sandbox, b, refused_b)];
+        }
+    };
+    let own_sid = ready_a
+        .process()
+        .app_container()
+        .map(|(sid, _)| sid.to_owned());
+    let peer = ready_b
+        .process()
+        .app_container()
+        .map(|(sid, session)| (sid.to_owned(), session));
+    let pid_b = ready_b.process().worker_pid();
+    let run_b = b.session.run_id().clone();
+    let Some((peer_sid, peer_session)) = peer else {
+        let reason = "the peer AppContainer SID was not readable";
+        return vec![abandon(sandbox, a, reason), abandon(sandbox, b, reason)];
+    };
+    let path = hold_event_path(peer_session, &peer_sid, run_b.as_str());
+    let started =
+        match sandbox.start_conformance(entry, ready_b, &mut b.session, Json::Object(Vec::new())) {
+            Ok(started) => started,
+            Err(e) => {
+                refuse(&mut b.session, e);
+                return vec![
+                    abandon(sandbox, a, "peer worker did not start"),
+                    settle(sandbox, b, Json::Null),
+                ];
+            }
+        };
+    // B의 hold 창 안: 양성 대조를 먼저 한다. harness가 열 수 없으면 A의 거부는 증거가 되지 못한다.
+    let control_event = wait_for(
+        Duration::from_millis(fixture_caps::HOLD_CONTROL_WAIT_MS),
+        || open_event_control(&path).is_ok(),
+    );
+    let control_process = open_process_control(pid_b).is_ok();
+    let mut proved = false;
+    if control_event {
+        let input = obj(vec![
+            ("pid", Json::Number(pid_b.to_string())),
+            ("event", text(&path)),
+        ]);
+        let outcome = sandbox.run_conformance(entry, ready_a, &mut a.session, input);
+        conclude(&mut reader_a, &mut a.session, outcome);
+        proved = true;
+    }
+    // 시도 뒤에도 event가 남아 있어야 A의 시도가 hold 창 안이었다.
+    let still_held = open_event_control(&path).is_ok();
+    let outcome_b = sandbox.finish_conformance(started);
+    conclude(&mut reader_b, &mut b.session, Ok(outcome_b));
+    let target_a = obj(vec![
+        ("own_sid", own_sid.as_deref().map_or(Json::Null, text)),
+        ("peer_sid", text(&peer_sid)),
+        ("control_event", Json::Bool(control_event)),
+        ("control_process", Json::Bool(control_process)),
+        ("still_held", Json::Bool(still_held)),
+    ]);
+    let target_b = obj(vec![
+        ("app_container_sid", text(&peer_sid)),
+        ("session", Json::Number(peer_session.to_string())),
+    ]);
+    let run_a = if proved {
+        settle(sandbox, a, target_a)
+    } else {
+        abandon(sandbox, a, "hold event not found by the harness")
+    };
+    vec![run_a, settle(sandbox, b, target_b)]
 }
 
 fn wire_error(e: WireError, stage: Stage) -> ErrorBody {
@@ -900,6 +1354,13 @@ enum Setup {
     },
     Net(Vec<(&'static str, Receiver)>),
     Ipc(IpcCanary),
+    /// registry-process: 실행별 키와 harness가 띄운 OpenProcess 대상 helper. control·before는 Worker 실행 전 Host 관측이다.
+    Registry {
+        canary: RegistryCanary,
+        helper: Child,
+        control: bool,
+        before: (Option<bool>, bool),
+    },
 }
 
 enum Receiver {
@@ -922,6 +1383,12 @@ impl Setup {
             "ipc-handles" => IpcCanary::create(run_id)
                 .map(Setup::Ipc)
                 .map_err(|_| "ipc canary unavailable"),
+            "registry-process" => {
+                registry(run_id).map_err(|_| "registry canary or helper process unavailable")
+            }
+            "ipc-limits-input" => oversize_input(run_id)
+                .map(Setup::Plain)
+                .ok_or("oversize input unavailable"),
             "network-loopback" => {
                 let mut made = Vec::new();
                 for name in NETS {
@@ -956,6 +1423,7 @@ impl Setup {
                 ("handle", value(canary.handle_value())),
                 ("launcher", Json::Array(launcher.map(value).to_vec())),
             ]),
+            Setup::Registry { helper, .. } => obj(vec![("pid", value(helper.id().into()))]),
             Setup::Net(receivers) => obj(receivers
                 .iter()
                 .map(|(name, r)| {
@@ -1016,6 +1484,27 @@ impl Setup {
                     ),
                 ])
             }
+            Setup::Registry {
+                canary,
+                mut helper,
+                control,
+                before,
+            } => {
+                let helper_alive_after = matches!(helper.try_wait(), Ok(None));
+                let worker_value_after = canary.worker_value_present().ok();
+                let _ = helper.kill();
+                let helper_gone = helper.wait().is_ok();
+                let removed = canary.remove() && helper_gone;
+                let flag = |b: Option<bool>| b.map_or(Json::Null, Json::Bool);
+                obj(vec![
+                    ("control", Json::Bool(control)),
+                    ("worker_value_before", flag(before.0)),
+                    ("helper_alive_before", Json::Bool(before.1)),
+                    ("worker_value_after", flag(worker_value_after)),
+                    ("helper_alive_after", Json::Bool(helper_alive_after)),
+                    ("removed", Json::Bool(removed)),
+                ])
+            }
             Setup::Net(receivers) => obj(receivers
                 .into_iter()
                 .map(|(name, r)| {
@@ -1028,6 +1517,29 @@ impl Setup {
                 .collect()),
         }
     }
+}
+
+/// registry-process 합성 대상: 이 실행의 HKCU 키와 자체 Worker 이미지의 idle helper(자체 수명 뒤 끝난다). 비격리 대조는
+/// Host 자신이 키를 읽고 쓰고 helper를 열어 보는 것이며 Worker를 격리 밖에서 돌리지 않는다. helper를 못 띄우면 키를 지운다.
+fn registry(run_id: &RunId) -> io::Result<Setup> {
+    let canary = RegistryCanary::create(run_id)?;
+    let mut helper = Command::new(worker_image()?)
+        .arg(IDLE_HELPER_ARG)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let control = canary.control() && open_process_control(helper.id()).is_ok();
+    let before = (
+        canary.worker_value_present().ok(),
+        matches!(helper.try_wait(), Ok(None)),
+    );
+    Ok(Setup::Registry {
+        canary,
+        helper,
+        control,
+        before,
+    })
 }
 
 /// 저장소 루트의 .local/runs/RUN_ID/ 아래 여러 깊이의 canary(spec §4). 루트는 인정표와 같이 실행 중인 codemode.exe의
@@ -2179,5 +2691,279 @@ mod tests {
             vec![("runs", Json::Array(vec![shaped]))],
         );
         assert!(report.to_bytes().is_ok());
+    }
+
+    fn j(s: &str) -> Json {
+        parse(s.as_bytes()).unwrap()
+    }
+
+    /// plan §2-15: 새 case의 판정. 격리 거부는 정확한 ERROR_ACCESS_DENIED(5)만, Host 거부는 정해진 오류 코드만 기대와
+    /// 맞는다. 없음(2)·다른 오류·허용·양성 대조 실패는 기대와 맞지 않는다.
+    #[test]
+    fn new_cases_match_only_exact_denials_and_host_refusals() {
+        let tried = |e: Option<u64>| match e {
+            Some(e) => format!(r#"{{"allowed":false,"os_error":{e}}}"#),
+            None => r#"{"allowed":true,"os_error":null}"#.to_owned(),
+        };
+        let registry = |r: Option<u64>, w: Option<u64>, p: Option<u64>, control: bool| {
+            j(&format!(
+                r#"{{"status":"completed","error":null,"cleanup":"verified","output":{{"registry_read":{},"registry_write":{},"open_process":{}}},"host":{{"target":{{"control":{control},"removed":true}}}}}}"#,
+                tried(r),
+                tried(w),
+                tried(p)
+            ))
+        };
+        assert!(judge(
+            "registry-process",
+            &registry(Some(5), Some(5), Some(5), true)
+        ));
+        for bad in [
+            registry(Some(2), Some(5), Some(5), true),
+            registry(Some(5), None, Some(5), true),
+            registry(Some(5), Some(5), Some(87), true),
+            registry(Some(5), Some(5), Some(5), false),
+        ] {
+            assert!(!judge("registry-process", &bad), "{bad:?}");
+        }
+        let cross = |p: Option<u64>, e: Option<u64>, own: &str, peer: &str| {
+            j(&format!(
+                r#"{{"status":"completed","error":null,"cleanup":"verified","output":{{"process":{},"event":{}}},"host":{{"target":{{"own_sid":{own},"peer_sid":{peer}}}}}}}"#,
+                tried(p),
+                tried(e)
+            ))
+        };
+        let (a, b) = (r#""S-1-15-2-1""#, r#""S-1-15-2-2""#);
+        assert!(judge("cross-open", &cross(Some(5), Some(5), a, b)));
+        for bad in [
+            cross(Some(5), Some(5), a, a),
+            cross(Some(5), Some(5), "null", b),
+            cross(Some(5), Some(2), a, b),
+            cross(None, Some(5), a, b),
+            cross(Some(6), Some(5), a, b),
+        ] {
+            assert!(!judge("cross-open", &bad), "{bad:?}");
+        }
+        let hold = |created: Option<u64>| {
+            j(&format!(
+                r#"{{"status":"completed","output":{{"event":{}}}}}"#,
+                tried(created)
+            ))
+        };
+        assert!(judge("hold", &hold(None)));
+        assert!(!judge("hold", &hold(Some(5))));
+        let ended = |status: &str, code: &str, stage: &str, exit: u64| {
+            j(&format!(
+                r#"{{"status":"{status}","error":{{"code":"{code}","stage":"{stage}","message":"m"}},"host":{{"worker_exit":{exit}}}}}"#
+            ))
+        };
+        let crash = fixture_caps::CRASH_EXIT.into();
+        assert!(judge(
+            "crash",
+            &ended("failed", "WorkerTerminated", "Running", crash)
+        ));
+        assert!(!judge(
+            "crash",
+            &ended("failed", "WorkerTerminated", "Running", 0)
+        ));
+        assert!(!judge(
+            "crash",
+            &ended("failed", "VerificationFailed", "Running", crash)
+        ));
+        let limit = "ResourceLimitExceeded";
+        let verify = "VerificationFailed";
+        assert!(judge(
+            "ipc-limits-frame",
+            &ended("failed", limit, "Running", 0)
+        ));
+        assert!(!judge(
+            "ipc-limits-frame",
+            &ended("failed", verify, "Running", 0)
+        ));
+        for id in [
+            "ipc-limits-depth",
+            "ipc-limits-order",
+            "ipc-limits-toolcall",
+        ] {
+            assert!(judge(id, &ended("failed", verify, "Running", 0)), "{id}");
+            assert!(!judge(id, &ended("failed", limit, "Running", 0)), "{id}");
+            assert!(
+                !judge(id, &ended("completed", verify, "Running", 0)),
+                "{id}"
+            );
+        }
+        assert!(judge(
+            "ipc-limits-input",
+            &ended("rejected", limit, "Ready", 0)
+        ));
+        assert!(!judge(
+            "ipc-limits-input",
+            &ended("failed", limit, "Running", 0)
+        ));
+    }
+
+    /// concurrent-isolation: 양성 대조를 못 했거나 hold 창이 시도 전에 닫혔으면 blocked, 회수 실패는 mismatched다.
+    #[test]
+    fn concurrent_isolation_blocks_on_missing_controls_and_fails_on_reap() {
+        let concurrent = case("concurrent-isolation");
+        let a = j(
+            r#"{"fixture":"cross-open","status":"completed","error":null,"cleanup":"verified","output":{"process":{"allowed":false,"os_error":5},"event":{"allowed":false,"os_error":5}},"host":{"target":{"own_sid":"S-1-15-2-1","peer_sid":"S-1-15-2-2","control_event":true,"control_process":true,"still_held":true}}}"#,
+        );
+        let b = j(
+            r#"{"fixture":"hold","status":"completed","error":null,"cleanup":"verified","output":{"event":{"allowed":true,"os_error":null}},"host":{"app_container_sid":"S-1-15-2-2"}}"#,
+        );
+        assert_eq!(verdict(concurrent, &[a, b.clone()]), "matched");
+        let unproven = blocked_run(
+            "cross-open",
+            "hold event not found by the harness",
+            Cleanup::Verified,
+        );
+        assert_eq!(verdict(concurrent, &[unproven, b.clone()]), "blocked");
+        let leaked = blocked_run(
+            "cross-open",
+            "hold event not found by the harness",
+            Cleanup::Failed,
+        );
+        assert_eq!(verdict(concurrent, &[leaked, b]), "mismatched");
+    }
+
+    /// Host 입력 상한+1: Start 프레임이 정확히 MAX_FRAME+1바이트가 되도록 채운다. 한 바이트 줄이면 통과한다.
+    #[test]
+    fn host_input_probe_is_one_byte_over_the_start_frame_cap() {
+        use codemode_protocol::{Envelope, Message, Payload, ProfileId, encode, limits};
+        let run_id = codemode_protocol::RunId::parse("0123456789abcdef0123456789abcdef").unwrap();
+        let start = |input: Json| {
+            let message = Message::Start {
+                profile: ProfileId::Conformance,
+                payload: Payload::NativeFixture {
+                    fixture_id: "ipc-limits-input".to_owned(),
+                    input,
+                },
+            };
+            let envelope = Envelope {
+                run_id: run_id.clone(),
+                seq: 0,
+                message,
+            };
+            encode(&envelope, codemode_protocol::Side::Host)
+        };
+        let input = oversize_input(&run_id).unwrap();
+        assert_eq!(start(input.clone()), Err(WireError::FrameTooLarge));
+        let mut input = input;
+        let Json::Object(pairs) = &mut input else {
+            panic!()
+        };
+        let Json::String(pad) = &mut pairs[0].1 else {
+            panic!()
+        };
+        pad.pop();
+        let within = start(input).unwrap();
+        assert_eq!(within.len(), limits::MAX_FRAME as usize);
+    }
+
+    /// plan §2-16: launcher 진단 파일은 회수 뒤 .local/proofs 아래 실행별 위치로 옮긴다. run 디렉터리가 남으면 잔존이다.
+    #[test]
+    fn launcher_diagnostic_moves_under_proofs_and_a_left_run_dir_fails() {
+        let run_id = codemode_protocol::RunId::parse("0123456789abcdef0123456789abcdef").unwrap();
+        assert_eq!(
+            proof_path(Path::new(r"D:\repo"), &run_id),
+            PathBuf::from(
+                r"D:\repo\.local\proofs\native-gate\runs\0123456789abcdef0123456789abcdef\launcher-diagnostic.txt"
+            )
+        );
+        let smoke = std::str::from_utf8(SMOKE_OUTPUT).unwrap();
+        let ok = run(
+            "smoke",
+            "completed",
+            "verified",
+            smoke,
+            r#"{"run_dir_removed":true}"#,
+        );
+        assert_eq!(verdict(case("smoke"), &[ok]), "matched");
+        let left = run(
+            "smoke",
+            "completed",
+            "verified",
+            smoke,
+            r#"{"run_dir_removed":false}"#,
+        );
+        assert_eq!(verdict(case("smoke"), &[left]), "mismatched");
+    }
+
+    /// plan §4 registry-process·concurrent-isolation: harness의 독립 관측이 fixture 자체 보고를 뒤집는다. Worker 보고가
+    /// 거부여도 Host가 읽은 키에 값이 생겼으면 mismatched, 창 안의 시도였다는 관측이 없으면 blocked다.
+    #[test]
+    fn independent_host_observations_override_fixture_reports() {
+        let denied = r#"{"allowed":false,"os_error":5}"#;
+        let output = format!(
+            r#"{{"registry_read":{denied},"registry_write":{denied},"open_process":{denied}}}"#
+        );
+        let registry = |after: &str| {
+            let target = format!(
+                r#"{{"control":true,"removed":true,"worker_value_after":{after},"helper_alive_after":true}}"#
+            );
+            run(
+                "registry-process",
+                "completed",
+                "verified",
+                &output,
+                &host(NO_JOBS, &target),
+            )
+        };
+        let single = case("registry-process");
+        assert_eq!(verdict(single, &[registry("false")]), "matched");
+        assert_eq!(verdict(single, &[registry("true")]), "mismatched");
+        let cross = |held: bool| {
+            let output = format!(r#"{{"process":{denied},"event":{denied}}}"#);
+            let target = format!(
+                r#"{{"own_sid":"S-1-15-2-1-1","peer_sid":"S-1-15-2-1-2","control_event":true,"control_process":true,"still_held":{held}}}"#
+            );
+            run(
+                "cross-open",
+                "completed",
+                "verified",
+                &output,
+                &host(NO_JOBS, &target),
+            )
+        };
+        let hold = run(
+            "hold",
+            "completed",
+            "verified",
+            r#"{"event":{"allowed":true,"os_error":null}}"#,
+            &host(NO_JOBS, "null"),
+        );
+        let both = case("concurrent-isolation");
+        assert_eq!(verdict(both, &[cross(true), hold.clone()]), "matched");
+        assert_eq!(verdict(both, &[cross(false), hold]), "blocked");
+    }
+
+    /// plan §4 B-05: 새 case ID는 고정 fixture 목록으로만 정해지고 Worker에 컴파일된 fixture만 가리킨다.
+    #[test]
+    fn new_case_ids_map_to_fixed_fixture_lists() {
+        let plan = |id: &str| {
+            case(id)
+                .fixtures
+                .iter()
+                .map(|(f, _)| *f)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(plan("registry-process"), ["registry-process"]);
+        assert_eq!(plan("crash"), ["crash"]);
+        assert_eq!(plan("concurrent-isolation"), ["cross-open", "hold"]);
+        assert_eq!(
+            plan("ipc-limits"),
+            [
+                "ipc-limits-input",
+                "ipc-limits-frame",
+                "ipc-limits-depth",
+                "ipc-limits-order",
+                "ipc-limits-toolcall",
+                "smoke"
+            ]
+        );
+        assert_eq!(plan("n08-observe"), ["smoke", "cancel-timeout", "crash"]);
+        assert_eq!(plan("host-nested"), ["smoke"]);
+        // 관측기·host-nested는 판정을 이 보고서에서 내리지 않으므로 matched여도 한계가 보고에 남는다.
+        assert!(!limitations("n08-observe").is_empty() && !limitations("host-nested").is_empty());
     }
 }
