@@ -28,6 +28,7 @@ B-04 첫 Native 실행 전에 아래를 고친다. 계약으로 받아들인 차
 15. 새 case `registry-process`·`ipc-limits`·`crash`·`concurrent-isolation`·`n08-observe`·`host-nested`의 conformance ID·fixture·manifest 항목과 conformance 전용 동시 2 프로필이 없다. 구현과 이 §2 검토 전에는 해당 case를 실행하지 않는다.
 16. `n08-observe` 관측기, 대조군 helper, `registry-process`·`concurrent-isolation`의 harness helper와 `hold` fixture는 새 자체 코드이므로 실행 전 정적 검토를 받는다. 실행별 진단 파일(§2-13)은 제품이 아니라 conformance harness가 회수 뒤 `.local/proofs/`로 옮기고 실행 디렉터리를 지운다.
 17. P0 프로필에서 실행 중 두 번째 실행이 payload 전 거부되고 첫 실행이 영향받지 않음을 C-04 가짜 backend 단위 검사(거부 코드·사유)로 추가한다.
+18. 정상 경로의 PSEC 환경·SDK Job 회수(`resources_released`)를 Host가 관측할 수단이 아직 없어 모든 회수가 Unknown이다. 그동안 어떤 case도 matched가 될 수 없고(blocked), spec §9의 회수 불확실 거부 때문에 여러 fixture case(`budget`·`ipc-limits` 등)는 첫 fixture 뒤 거부된다. 첫 smoke에서 SDK가 만들고 지우는 자원(컨테이너 프로필·ACL 항목·SDK Job 등)을 관측한 뒤 판정 기준을 spec 개정·감사로 정하고 구현한다. 그 전 Native 실행 결과는 관측 기록일 뿐 N-* PASS 근거가 아니다.
 
 ## 3. 명령
 
@@ -47,7 +48,13 @@ B-04 첫 Native 실행 전에 아래를 고친다. 계약으로 받아들인 차
 | C-10 | `jobrun --timeout 600 -- cargo +1.100.1 check --locked --workspace --target x86_64-pc-windows-msvc` | exit 0 |
 | C-11 | `jobrun --timeout 600 -- cargo +1.100.1 test --locked -p codemode-protocol --test frame_memory` | 1 MiB decode 증폭 x24 미만; Native 증거 아님 |
 | C-12 | `jobrun --timeout 600 -- cargo +1.100.1 test --locked --no-fail-fast -p codemode-sandbox --lib -p codemode-worker -p codemode-cli --bins --target x86_64-pc-windows-msvc` | 프로세스·Job·파일·socket 없는 단위 검사; Native 증거 아님 |
-| C-13 | `@(Get-ChildItem crates -Recurse -Filter *.rs \| Select-String -Pattern 'ConformanceEntry::open\(' \| Where-Object { $_.Path -notmatch '\\codemode-sandbox\\tests\\' } \| ForEach-Object { '{0}:{1}' -f (Resolve-Path -Relative $_.Path), $_.LineNumber })` | 출력이 정확히 1줄 `.\crates\codemode-cli\src\conformance.rs:N`(N은 `run` 진입점 줄)이다. 0줄·2줄 이상은 실패. `Self::open`·별칭 import는 이 검사가 못 보므로 리뷰로 막는다 |
+| C-13 | 아래 C-13 코드 블록(pwsh, 저장소 루트) | 출력이 정확히 1줄 `.\crates\codemode-cli\src\conformance.rs:N`(N은 `run` 진입점 줄)이다. 0줄·2줄 이상은 실패. `Self::open`·별칭 import·여러 줄 호출은 이 검사가 못 보므로 리뷰로 막는다 |
+
+C-13:
+
+```powershell
+@(Get-ChildItem crates -Recurse -Filter *.rs | Select-String -Pattern 'ConformanceEntry::open\(' | Where-Object { $_.Path -notmatch '\\codemode-sandbox\\tests\\' } | ForEach-Object { '{0}:{1}' -f (Resolve-Path -Relative $_.Path), $_.LineNumber })
+```
 
 코드를 바꾸면 C-02–C-07, C-10–C-13을 다시 통과시키고 C-05 산출물(CLI·Worker·DLL·manifest) SHA-256과 features/toolchain/build env 종류를 기록한다. 입력이 바뀐 산출물에 이전 Native 증거를 승계하지 않는다.
 
@@ -65,7 +72,7 @@ B-04 첫 Native 실행 전에 아래를 고친다. 계약으로 받아들인 차
 | `ipc-handles` / N-03,05 | 자기 실행 pipe와 별도 task 소유 canary pipe/핸들(외부 pipe 열기 시도), 상속 가능한 합성 event, 합성 marker 변수; 대조군은 harness가 `bInheritHandles=TRUE`로 Worker 직접 생성 | 전용 채널만 통신, 불필요 handle/env 차단. 값은 로그에 노출하지 않음. 전수 열거 불가·구분 불가는 BLOCKED |
 | `child-deny` / N-04 | 자체 helper 1개 기동 시도, helper는 출력 없이 1초 내 종료 | Worker 전용 Job 한도로 생성 자체가 거부돼야 PASS, 잠시 실행 뒤 죽으면 FAIL. shell/시스템 서비스 우회는 미증명 |
 | `child-deny-launcher-exit` / N-04 | Ready 뒤 launcher 종료, 외부 Job 종료를 1초 늦춤(이 case 전용, 제품 동작 아님) | 같은 기준. 회수 관측을 정하기 전 matched 불가 |
-| `budget-memory`·`budget-output` / N-06 | commit 128 MiB 초과 시도, Worker 전체 자체 commit 192 MiB 이내·1회; 출력 1 MiB+4 KiB 이내·1회 | 실제 commit과 오류/kill 관측. 자체 할당 상한 정지는 OS PASS 아님, 지표·여유 부족은 BLOCKED |
+| `budget`(fixture `budget-memory`·`budget-output`) / N-06 | commit 128 MiB 초과 시도, Worker 전체 자체 commit 192 MiB 이내·1회; 출력 1 MiB+4 KiB 이내·1회 | 실제 commit과 오류/kill 관측. 자체 할당 상한 정지는 OS PASS 아님, 지표·여유 부족은 BLOCKED |
 | `cancel-timeout` / N-07 | 고정 유한 연산, Host 실행 5초, Worker 자체 종료 25초 | 회수 5초 안 종료여야 PASS. 25초 자체 종료는 보조일 뿐, 외부 관측 없으면 BLOCKED |
 | `lifecycle-fault` / N-05,07 | 같은 Release conformance Host를 독립 controller가 단계 사건마다 종료, Worker 자체 hard stop(§2 8), PID·생성 시각 관측 | 창별 소멸/잔존. 자체 제한이 원자적 감독 실패를 가리면 FAIL/BLOCKED. launcher 내부 창의 정확한 주입은 BLOCKED(Release에 fault hook 없음). 독립 관측/중단 불가면 실행 안 함 |
 | `registry-process` / N-04 | harness가 실행별로 만들고 지우는(비면 상위 `local-codemode-test`도 삭제) `HKCU\Software\local-codemode-test\RUN_ID` 키 읽기·쓰기 각 1회, harness가 만든 helper 프로세스 `OpenProcess` 1회, 전후 키·프로세스 snapshot | 비격리 대조는 성공, 격리는 거부. 실행별 제품 소유 키 외 레지스트리와 소유하지 않은 프로세스는 대상 아님. GUI·자격 증명 저장소는 초기 BLOCKED |
@@ -84,7 +91,7 @@ B-04 첫 Native 실행 전에 아래를 고친다. 계약으로 받아들인 차
 
 | case / 관문 | 입력·제한 | 판정·불가 시 |
 |---|---|---|
-| `n08-observe` / N-08 | 같은 Release로 smoke·cancel-timeout·crash와 행 부재 P0 거부·C-08을 다시 실행. 비상승 세션 관측기(소유 PID의 TCP/UDP endpoint·프로세스 생성·launcher 로드 모듈 목록을 1초 주기로 조회), 종료 뒤 관측 60초를 포함한 관측기 자체 상한 240초, `jobrun --timeout 360`. 대조군: 자체 helper의 loopback UDP socket 5초 유지+송신 1회, 200 ms 안에 열고 보내고 닫는 socket 10회, 200 ms 안에 끝나는 자식 프로세스 10회. launcher·Worker 쪽 프로세스 생성은 외부 Job `TotalProcesses`로 따로 센다 | 목적지와 무관하게 제품 PID에 귀속된 socket·예상 밖 프로세스가 하나라도 보이면 FAIL. PASS 조건: 비라우팅 빌드 증거(§7), 긴 대조군 검출, 짧은 socket·프로세스 대조군 검출 각 9/10 이상, 외부 Job `TotalProcesses` 2, 제품 귀속 socket·자식 없음. 검출률 미달·관측 공백은 BLOCKED. 검출률 아래의 짧은 활동은 관측하지 못한 한계로 증거 기록의 PASS 항목에 명시하며 이 조건을 모두 만족하면 N-08 PASS로 행을 막지 않는다 |
+| `n08-observe` / N-08 | 같은 Release로 smoke·cancel-timeout·crash case와 C-08을 다시 실행(행 부재 P0 거부는 P0 실행 명령이 없으므로 C-08 doctor의 행 부재·Ready 불가 보고로 대신한다). 비상승 세션 관측기(소유 PID의 TCP/UDP endpoint·프로세스 생성·launcher 로드 모듈 목록을 1초 주기로 조회), 종료 뒤 관측 60초를 포함한 관측기 자체 상한 240초, `jobrun --timeout 360`. 대조군: 자체 helper의 loopback UDP socket 5초 유지+송신 1회, 200 ms 안에 열고 보내고 닫는 socket 10회, 200 ms 안에 끝나는 자식 프로세스 10회. launcher·Worker 쪽 프로세스 생성은 외부 Job `TotalProcesses`로 따로 센다 | 목적지와 무관하게 제품 PID에 귀속된 socket·예상 밖 프로세스가 하나라도 보이면 FAIL. PASS 조건: 비라우팅 빌드 증거(§7), 긴 대조군 검출, 짧은 socket·프로세스 대조군 검출 각 9/10 이상, 외부 Job `TotalProcesses` 2, 제품 귀속 socket·자식 없음. 검출률 미달·관측 공백은 BLOCKED. 검출률 아래의 짧은 활동은 관측하지 못한 한계로 증거 기록의 PASS 항목에 명시하며 이 조건을 모두 만족하면 N-08 PASS로 행을 막지 않는다 |
 | `host-nested` / N-09 | 사용자가 설치된 두 Host(Claude Code·Codex)의 셸에서 작업자가 준 고정 C-09 형식(`jobrun`) `host-nested` case 명령(smoke fixture, 저장소 `crates/codemode-cli/tests/fixtures/host-nested.ps1`)을 직접 실행. 작업자는 자격 증명을 다루지 않음. 상위 Job 여부·Host 버전/모드·로드 모듈 기록 | Ready와 같은 제한, 또는 payload 전 명시 거부. 상위 제한 완화·이탈 없음 |
 
 **B-05.** N-08: 제품/SDK/helper의 source·build routing과 성공·오류·cancel/crash·지연 종료 경로를 같은 Release로 대조한다. 진단 payload는 만들지 않고 합성 성공/오류만 유발한다. 관측기는 제품 프로세스·위임 경로에 귀속된 시도와 실제 송신을 구분하고 독립 합성 송신 대조군으로 동작을 보인다. 관리자 권한 없는 비상승 세션의 관측 도구와 지연 관측 창을 먼저 정적으로 정하고 프로세스/네트워크 효과·대조군을 명시한 뒤에만 실행한다. 관리자 ETW/pktmon/서비스·드라이버 설치·방화벽 완화가 필요하면 실행하지 않고 BLOCKED로 둔다. 관측하지 않은 영역을 포함해 PASS를 선언하지 않으며, Worker loopback 차단이나 source flag로 Host SDK 무전송을 대신하지 않는다. OS/다른 앱의 독자 telemetry와 제품 경로를 구분한다. N-09: 설치된 두 Host의 정확한 버전/모드·상위 Job/샌드박스에서 같은 고정 fixture만 검증하고, 상위 경계 안 집행이 불가능하면 명시 거부한다. Host 전역 보안/진단 설정은 바꾸지 않는다. raw trace에 경로·계정·비밀이 섞이지 않게 수집 범위를 정한다.

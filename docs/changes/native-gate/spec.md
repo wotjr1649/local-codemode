@@ -92,13 +92,14 @@ N-01–N-09가 모두 PASS여야 M1로 전이하며, 필수 세부 시험 하나
 
 B-04 구현 결정(2026-12-08):
 
-- 동시 Worker 한도는 Sandbox가 살아 있는 Worker 수로 판정한다. 준비(Prepared)와 생성(Bootstrapping) 두 곳에서 Worker를 만들기 전에 `ResourceLimitExceeded`로 거부하고, 회수하지 않고 버린 Worker도 계속 센다(fail-closed). 한도는 P0 1이고 conformance 전용 동시 2 프로필은 `hold`·`cross-open` fixture에만 2다. 회수가 한 번이라도 Verified가 아니면(Failed·Unknown) 그 Sandbox는 이후 모든 새 실행을 Worker 생성 전에 `CleanupFailed`로 거부한다(§6). conformance는 case마다 Sandbox 하나를 쓰므로 같은 case의 남은 fixture는 거부되고, case는 앞 회수가 Failed면 mismatched, Unknown이면 blocked다. 어느 쪽도 matched나 refused가 되지 않는다.
+- 동시 Worker 한도는 Sandbox가 살아 있는 Worker 수로 판정한다. 준비(Prepared)와 생성(Bootstrapping) 두 곳에서 Worker를 만들기 전에 `ResourceLimitExceeded`로 거부하고, 회수하지 않고 버린 Worker도 계속 센다(fail-closed). 한도는 P0 1이고 conformance 전용 동시 2 프로필은 `hold`·`cross-open` fixture에만 2다. 회수가 한 번이라도 Verified가 아니면(Failed·Unknown) 그 Sandbox는 이후 모든 새 실행을 Worker 생성 전에 `CleanupFailed`로 거부한다(§6). 이 거부는 probe보다 먼저 하므로 뒤 실행이 UnsupportedHost·MissingCapability 거부로 바뀌지 않는다. Worker 생성이 실패하면 backend의 부분 정리 결과를 알 수 없으므로 같은 상태로 본다. conformance는 case마다 Sandbox 하나를 쓰므로 같은 case의 남은 fixture는 거부되고, case는 앞 회수가 Failed면 mismatched, Unknown이면 blocked다. 어느 쪽도 matched나 refused가 되지 않는다.
 - 시험 정책의 probe·prepare·run은 `ConformanceEntry` 값을 요구하고, CLI `conformance` 진입점만 그 값을 연다. crate 경계로는 다른 의존자의 호출을 막지 못하므로, plan C-13이 시험 밖 호출처가 `codemode-cli` `conformance.rs` 하나뿐임을 확인한다. 호출처가 늘면 C-13이 실패한다.
 - launcher 실패는 stderr에 닫힌 목록의 코드 줄(`codemode-launcher error CODE`)만 내고, SDK·OS 상세는 `.local/runs/RUN_ID/launcher-diagnostic.txt`(새 파일만, 4 KiB 상한)에만 쓴다. doctor·conformance의 오류 필드는 가린 요약 코드다. harness는 회수 뒤 이 파일을 `.local/proofs/native-gate/runs/RUN_ID/`로 옮기고 실행 디렉터리를 지우며, 남은 실행 디렉터리는 mismatched다.
 - 모든 Worker fixture는 Host와 무관하게 27초 뒤 exit 14로 스스로 끝난다. Host 준비 10초+실행 5초+회수 5초와 cancel-timeout 자체 종료 25초보다 길고 harness 30초보다 짧다. hard stop으로 끝난 실행은 감독이 Worker를 끝내지 못한 것이므로 mismatched다.
 - fixture manifest는 version 2다. 최상위 `images`(CLI·Worker SHA-256), case별 고정 `receivers`, fixture별 정확한 `caps`를 요구하고 version 1과 모르는·중복 필드를 거부한다. fixture는 Worker 이미지에 컴파일되므로 fixture 해시는 Worker 이미지 해시다. 해시 불일치·누락은 probe 뒤 생성 전에 invalid(exit 2)로 끝낸다.
-- file-canary 변형은 `deny\shared-acl.txt`(Everyone·Users·app package 그룹에 읽기·쓰기를 준 DACL)와 `ro\hardlink.txt`·`ro\symlink.txt`(→ `deny\canary.txt`)다. Worker의 읽기·쓰기가 셋 모두 거부돼야 하고, 준비하지 못한 변형은 blocked다. 정리는 link를 대상보다 먼저 지운다.
-- registry-process는 harness가 그 키를 직접 다시 읽어 Worker 보고와 무관하게 쓰기 여부를 판정한다.
+- file-canary 변형은 `deny\shared-acl.txt`(Everyone·Users·app package 그룹에 읽기·쓰기를 준 DACL)와 `ro\hardlink.txt`·`ro\symlink.txt`(→ `deny\canary.txt`)다. Worker의 읽기·쓰기가 셋 모두 거부돼야 하고, 준비하지 못한 변형은 blocked다. 준비하지 못한 변형은 판정에서 빼고 case를 blocked로 남긴다(없는 경로의 실패를 거부로도 모순으로도 세지 않는다). 정리는 link를 대상보다 먼저 지운다.
+- registry-process는 harness가 그 키를 직접 다시 읽어 Worker 보고와 무관하게 쓰기 여부를 판정하며, 다시 읽지 못하면 matched가 아니다.
+- concurrent-isolation의 cross-open은 양성 대조(harness의 event·프로세스 열기)와 시도 시점의 hold 유지가 관측되지 않으면 판정 실패를 모순이 아니라 미증명(blocked)으로 본다.
 
 crates/의 B-03·B-03b 코드는 후보 구현이며 runtime 미증명이다. 계약과의 차이는 [plan](plan.md) §2에서 B-04 전에 받아들이거나 고친다. B-02 순수 계약(C-03·C-04·C-11), C-12, C-06 Worker 의존 경계, 미지원 Host에서 C-08이 생성 없이 `UnsupportedHost`로 거부하는 동작, 행이 없으면 모든 case가 생성 전 거부되는 fail-closed를 회귀 없이 유지하며 검사를 약하게 바꿔 통과시키지 않는다.
 
