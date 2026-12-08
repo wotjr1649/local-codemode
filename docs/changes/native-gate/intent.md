@@ -1,6 +1,6 @@
 # native-gate 요구사항과 범위
 
-승인됨(build 단계). 2026-12-08 B-04 준비 소유자 결정(intent §5)을 반영한 이 개정은 독립 감사와 재승인 전이며, 그 전에는 plan §2-20·§2-21을 구현하지 않는다.
+승인됨(build 단계, 감사 14). 2026-12-08 Cancel 전달·Host 사망 잔존 소유자 결정(intent §5)을 반영한 이 개정은 독립 감사와 재승인 전이며, 그 전에는 plan §2-20 h를 구현하지 않는다.
 
 - 기준일 2026-12-08. 상세 계약은 [spec](spec.md), 파일·명령·순서는 [plan](plan.md), 진행 상태는 git 제외 `.work/devflow/native-gate.md`, 검토된 가린 검증 요약은 git 제외 증거 기록 `artifacts/native-gate/verification.md`이 소유한다.
 - 선행 ID [local-codemode-foundation](../local-codemode-foundation/intent.md)은 B-03b까지로 닫는다. 그 요구 R-01–R-16과 이후 단계 M1–M5는 그 문서에 남고, 이 ID는 Native 관문 부분만 넘겨받는다. 결정 요약은 [decisions](../../specs/decisions.md), IPC 계약은 [ipc-protocol](../../specs/ipc-protocol.md), Rust 규칙은 [workspace](../../specs/workspace.md)다.
@@ -71,7 +71,9 @@ B-04 전 조건은 사용자 조작이다: 하한 이상 Windows Update와 관�
 - 2026-12-08 소유자 결정(대조군·controller): ipc-handles 비격리 대조군과 lifecycle-fault controller를 C-09 고정 case 안의 검토된 코드로 옮긴다. 대조 관측이 없는 ipc-handles는 blocked이고, controller는 Host kill마다 spec §6 (3)(4) snapshot을 구조화 결과로 낸다(plan §2-20, §3). 이 결정으로 열린 결정 "Host 사망 경로의 회수 판정 수단"을 닫는다: controller snapshot이 수단이고, 이 표본에 묶인 잔존은 spec §6 판정 순위와 R-12에 따라 Failed다.
 - 2026-12-08 소유자 결정(실행 전 판정 해석): `ro\hardlink.txt` 읽기 허용은 N-02 FAIL 후보, UDP는 송신 실패 또는 Worker 시도 뒤 두 번째 대조 수신이 있고 Worker 수신 0이면 거부, TCP는 `WSAEACCES`(10013)만 거부이고 timeout·다른 오류는 blocked다(spec §9).
 - 2026-12-08 소유자 결정(capability 권한 열거): B-05 전 관문 때 서비스·HKLM/HKCU 키 DACL(named pipe는 이름만)에서 `AgenticAppContainer` capability SID의 허용 ACE를 비상승·읽기 전용·유한 상한으로 열거해 목록·SHA-256을 보고한다. 일치는 자동 FAIL이 아니라 B-06에서 소유자가 판정하며 N-02/N-03을 대신하지 않는다(spec §3, plan §2-21).
-- 열린 소유자 결정(생기면 UI 선택으로 묻는다): 상승 토큰에서 고권한 그룹이 활성일 때 launcher 토큰 축소 여부, 회수가 항상 미확인인 `child-deny-launcher-exit`를 N-04 필수 세부로 둘지, Host 사망 뒤 잔존이 확인되면 정리·설계 방법(예: 시작 시 고아 프로필 정리; 정해지기 전에는 lifecycle-fault FAIL이 N-05/N-07과 관문 행을 막는다), Host가 Start 뒤 stdin을 닫아 Cancel 메시지 취소를 시험할 수 없으므로 B-06 전에 이 ID에서 열린 stdin으로 Cancel 전달을 구현할지 N-07 cancel 세부를 BLOCKED(부분 결과)로 둘지, 공유 거부 잠금 이미지로 생성이 안 될 때의 잠금 방식, 외부 Job 구조가 실패할 때의 SDK 수정·대체 구조, 이 ID의 브랜치와 BASE.
+- 2026-12-08 소유자 결정(Cancel 전달): Start 뒤 Worker stdin을 열어 두고 Host 취소·deadline에서 Cancel 프레임 1개를 보내는 전달을 §2-20·§2-21과 같은 코드 묶음으로 이 ID 안에서 구현한다. N-07 cancel은 Cancel 뒤 유예 안에 Worker가 전용 종료 코드로 스스로 끝난 것을 관측했을 때만 인정한다(spec §6, plan §2-20 h).
+- 2026-12-08 소유자 결정(Host 사망 잔존): 정리·설계 방법은 잔존을 실제로 관측한 뒤 정하고, 그 전까지 잔존은 FAIL로 기록한다.
+- 열린 소유자 결정(생기면 UI 선택으로 묻는다): 상승 토큰에서 고권한 그룹이 활성일 때 launcher 토큰 축소 여부, 회수가 항상 미확인인 `child-deny-launcher-exit`를 N-04 필수 세부로 둘지, Host 사망 뒤 잔존이 확인되면 정리·설계 방법(예: 시작 시 고아 프로필 정리; 잔존 관측 뒤 정하며, 정해지기 전에는 lifecycle-fault FAIL이 N-05/N-07과 관문 행을 막는다), 공유 거부 잠금 이미지로 생성이 안 될 때의 잠금 방식, 외부 Job 구조가 실패할 때의 SDK 수정·대체 구조, 이 ID의 브랜치와 BASE.
 
 ## 6. 수용 기준
 
