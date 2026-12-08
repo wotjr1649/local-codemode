@@ -68,6 +68,6 @@ MXC 비라우팅에는 project-local .cargo/config.toml이 필요하다(B-00 정
 
 ## 5. 문서 운영
 
-개발 기준은 현재 change의 intent/spec/plan과 docs/specs/의 계약이다(devflow 0.13.0). 정책은 intent, 기술 계약은 spec, 파일·명령·기대 판정은 plan이 소유하고, 승인된 plan에는 결과를 쓰지 않는다. 진행 상태·다음 행동은 git 제외 `.work/devflow/<id>.md`, 검토된 가린 검증 요약은 git 제외 `artifacts/<id>/verification.md`, 원시 증거는 .local/에 둔다. 공개 이력에 남길 요약은 종료 커밋 메시지나 PR에 가린 형태로 쓴다. 증거 기록은 추가만 하고, git 제외 증거와 관문 인정표는 승인 요청과 종료 커밋 메시지에 남긴 SHA-256으로 로컬에서 대조해 검토한다. 오래 유지되는 구현 계약은 change를 닫을 때 docs/specs/에 평면 파일로 옮기고, 닫힌 change 폴더에는 intent·spec·plan만 남기며 종료 요약은 마지막 커밋 메시지나 PR에 둔다. 검토 이력은 Git 이력에 둔다. 변경된 계약은 사용자 승인 범위와 독립 검토에 연결하고 기존 로컬 assignment의 해시/감사를 현재 입력에 맞춘다. 문서 변경만으로 제품 실행 범위를 늘리지 않는다.
+개발 기준은 현재 change의 intent/spec/plan과 docs/specs/의 계약이다(devflow 0.13.0). 정책은 intent, 기술 계약은 spec, 파일·명령·기대 판정은 plan이 소유하고, 승인된 plan에는 결과를 쓰지 않는다. 진행 상태·다음 행동은 git 제외 `.work/devflow/<id>.md`, 검토된 가린 검증 요약은 git 제외 `artifacts/<id>/verification.md`, 원시 증거는 .local/에 둔다. 공개 이력에 남길 요약은 종료 커밋 메시지나 PR에 가린 형태로 쓴다. 증거 기록은 추가만 한다. git 제외 증거는 승인 요청에, 관문 인정표는 행을 쓴 뒤 종료 커밋 메시지에 SHA-256을 남기고 로컬에서 그 해시와 대조해 검토한다. 오래 유지되는 구현 계약은 change를 닫을 때 docs/specs/에 평면 파일로 옮기고, 닫힌 change 폴더에는 intent·spec·plan만 남기며 종료 요약은 마지막 커밋 메시지나 PR에 둔다. 검토 이력은 Git 이력에 둔다. 변경된 계약은 사용자 승인 범위와 독립 검토에 연결하고 기존 로컬 assignment의 해시/감사를 현재 입력에 맞춘다. 문서 변경만으로 제품 실행 범위를 늘리지 않는다.
 
 conversations는 추출 완료 보관물이다. 정본 판별 사본·초안·승인 대화·완료된 문서 전환 과정을 별도 개발 문서로 계속 쌓지 않는다. 재추출/보관 검증 스크립트를 개발 필수 조건으로 요구하지 않는다. 새 사본·백업을 만들지 않는다.

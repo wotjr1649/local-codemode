@@ -2,7 +2,7 @@
 
 초안: 독립 감사와 사용자 승인 전. 승인 전에는 구현·실행 범위가 아니다.
 
-- 기준일 2026-12-05. 상위 계약은 [intent](intent.md), [spec](spec.md), [workspace](../../specs/workspace.md), [ipc-protocol](../../specs/ipc-protocol.md)이고, 이 plan에는 명령과 기대 판정만 두고 결과를 쓰지 않는다. 진행 상태는 git 제외 `.work/devflow/native-gate.md`, 검토된 가린 검증 요약은 git 제외 증거 기록 `artifacts/native-gate/verification.md`에 둔다.
+- 기준일 2026-12-08. 상위 계약은 [intent](intent.md), [spec](spec.md), [workspace](../../specs/workspace.md), [ipc-protocol](../../specs/ipc-protocol.md)이고, 이 plan에는 명령과 기대 판정만 두고 결과를 쓰지 않는다. 진행 상태는 git 제외 `.work/devflow/native-gate.md`, 검토된 가린 검증 요약은 git 제외 증거 기록 `artifacts/native-gate/verification.md`에 둔다.
 - foundation [plan](../local-codemode-foundation/plan.md) §7–§9(B-04–B-06)의 목적과 관문을 이어받는다. case·명령·기대 판정은 이 plan이 소유한다.
 
 ## 1. 범위·Git·실행 전 조건
@@ -29,8 +29,10 @@ B-04 첫 Native 실행 전에 아래를 계약으로 받아들이거나(spec 개
 9. manifest에 fixture·이미지 해시, 자체 상한, receiver 목록이 없다. E-03을 채우기 전에는 C-09를 실행하지 않는다.
 10. file-canary 공유 ACL·link 변형 미구현. 구현 전 해당 N-02 세부는 BLOCKED다.
 11. `native_conformance.rs`는 `jobrun`을 거치지 않는 편의 래퍼이며 기록 기준은 C-09다.
-12. `policy.rs` `WindowsRelease`가 24H2·25H2만 분류하고 하한을 릴리스 공통 `revision >= 9278`로 비교해 26H2 PC를 미지원으로 거부한다. 26H2(`26300`) 분류와 릴리스별 하한을 넣고 `policy_contract.rs`에 다음을 단언한다: `classify(26300,"26H2")` 지원; 26H2+26100/26200, 24H2·25H2+26300 거부; 26H1+26300은 `Other`; ARM64+26H2 거부; 26H2 revision 9457·9549 거부, 9550 허용; 24H2·25H2 9277 거부·9278 허용. 에디션 검사도 없으므로 지원 에디션(Professional 등 지원표 대상)만 허용하는 단언을 더한다.
-13. SDK v1.2.0은 PSEC 생성 실패에 정책 실패 상세(경로 같은 자원 이름 포함 가능)를 붙이고, 지원 시 생성 플래그 0x2와 실험적 정책 결과 조회를 쓴다. spec §7 규칙에 맞춰 launcher stderr·Host 오류·CLI/doctor/conformance 출력·IPC `ErrorBody`가 상세를 내지 않게 하고, 합성 경로 marker를 launcher→Host→CLI로 흘리는 단위 검사와 Native 거부 case 출력 전체에서 marker가 없음을 단언한다. 새 생성 동작은 N-01–N-03에서 v1.2.0 산출물로만 판정한다.
+12. `policy.rs` `WindowsRelease`가 24H2·25H2만 분류하고 하한을 릴리스 공통 `revision >= 9278`로 비교해 26H2 PC를 미지원으로 거부한다. 26H2(`26300`) 분류와 릴리스별 하한을 넣고 `policy_contract.rs`에 다음을 단언한다: `classify(26300,"26H2")` 지원; 26H2+26100/26200, 24H2·25H2+26300 거부; 26H1+26300은 `Other`; ARM64+26H2 거부; 25H2+26100, 24H2+26200 거부; 26H2 revision 9457·9549 거부, 9550 허용; 24H2·25H2 9277 거부·9278 허용; 에디션 값이 달라도 판정이 같음.
+13. SDK v1.2.0은 PSEC 생성 실패에 정책 실패 상세(경로 같은 자원 이름 포함 가능)를 붙이고, 지원 시 생성 플래그 0x2와 실험적 정책 결과 조회를 쓴다. spec §7 규칙에 맞춰 launcher stderr·Host 오류·CLI/doctor/conformance 출력·IPC `ErrorBody`가 상세를 내지 않게 하고, 합성 경로 marker를 launcher→Host→CLI로 흘리는 단위 검사와 모든 Native case와 C-08 출력에서 marker가 없음을 단언한다. 상세는 launcher가 `.local/runs/RUN_ID/` 진단 파일에만 쓴다. 새 생성 동작은 N-01–N-03에서 v1.2.0 산출물로만 판정한다.
+14. 관문 행 키(`gate.rs`)에 edition이 있다. 키에서 빼고 실측 속성으로 옮기며 표 loader 시험을 고친다(intent §5 결정).
+15. 새 case `registry-process`·`ipc-limits`·`crash`·`concurrent-isolation`·`n08-observe`·`host-nested`의 conformance ID·fixture·manifest 항목과 conformance 전용 동시 2 프로필이 없다. 구현과 이 §2 검토 전에는 해당 case를 실행하지 않는다.
 
 ## 3. 명령
 
@@ -55,7 +57,7 @@ B-04 첫 Native 실행 전에 아래를 계약으로 받아들이거나(spec 개
 
 ## 4. 순서
 
-**B-04 준비.** (1) 사용자가 하한 이상 Windows Update를 설치하고, N-01 표준 사용자 검증용으로 intent §5 결정의 별도 표준 계정 세션을 연다(다른 case는 비상승 세션으로 진행하고 토큰 종류를 기록). (2) 작업자는 OS/edition/full build/CPU/Host/지원 수명주기를 읽기 전용으로 재확인하고 spec §2의 결정적 규칙으로 판정한다. 표에 없는 릴리스면 BLOCKED이고 하한을 새로 정하려면 소유자 결정이 필요하다. (3) 첫 smoke 전에 §5 "미확인 항목"을 확인 목록으로 삼고 case별로 관측할 항목을 정한다. (4) §2를 정리하고 C-05·C-08로 산출물·표 해시를 기록한다.
+**B-04 준비.** (1) 사용자가 하한 이상 Windows Update를 설치하고 Claude Code·Codex를 관리자 권한 없이(비상승) 연다. 모든 case는 이 세션에서 하고 토큰 종류를 기록한다. (2) 작업자는 OS/edition/full build/CPU/Host/지원 수명주기를 읽기 전용으로 재확인하고 spec §2의 결정적 규칙으로 판정한다. 표에 없는 릴리스면 BLOCKED이고 하한을 새로 정하려면 소유자 결정이 필요하다. (3) 첫 smoke 전에 §5 "미확인 항목"을 확인 목록으로 삼고 case별로 관측할 항목을 정한다. (4) §2를 정리하고 C-05·C-08로 산출물·표 해시를 기록한다.
 
 **B-04 case.** manifest는 제품이 만든 `.local/runs/RUN_ID/`의 canonical 경로·고정 case ID·고정 수신자·fixture 해시·자체 상한만 담는다. run ID는 Host가 발급하고 link/reparse 대상과 이미지/정책을 확인한다. 모든 case는 시험 정책으로 하고 smoke부터 한다.
 
@@ -70,23 +72,28 @@ B-04 첫 Native 실행 전에 아래를 계약으로 받아들이거나(spec 개
 | `budget` / N-06 | commit 128 MiB 초과 시도, Worker 전체 자체 commit 192 MiB 이내·1회; 출력 1 MiB+4 KiB 이내·1회 | 실제 commit과 오류/kill 관측. 자체 할당 상한 정지는 OS PASS 아님, 지표·여유 부족은 BLOCKED |
 | `cancel-timeout` / N-07 | 고정 유한 연산, Host 실행 5초, Worker 자체 종료 25초 | 회수 5초 안 종료여야 PASS. 25초 자체 종료는 보조일 뿐, 외부 관측 없으면 BLOCKED |
 | `lifecycle-fault` / N-05,07 | 같은 Release conformance Host를 독립 controller가 단계 사건마다 종료, Worker 자체 hard stop(§2 8), PID·생성 시각 관측 | 창별 소멸/잔존. 자체 제한이 원자적 감독 실패를 가리면 FAIL/BLOCKED. launcher 내부 창의 정확한 주입은 BLOCKED(Release에 fault hook 없음). 독립 관측/중단 불가면 실행 안 함 |
-| `registry-process` / N-04 | harness가 만든 합성 HKCU 키 읽기·쓰기 1회, harness 소유 helper 프로세스 `OpenProcess` 1회 | 비격리 대조는 성공, 격리는 거부. 실제 사용자 키·남의 프로세스는 대상 아님. GUI·자격 증명 저장소는 초기 BLOCKED |
-| `ipc-limits` / N-06 | Worker fixture가 실제 pipe로 상한 초과 프레임·깊이 초과 JSON·순서 위조·큐 초과를 각각 1회 보냄; Host 입력 상한 초과는 payload 전 거부 | Host decoder가 유한 실패·회수, 다음 실행 영향 없음. 순수 검사(C-03)만으로 대신하지 않음 |
+| `registry-process` / N-04 | harness가 실행별로 만들고 지우는 `HKCU\Software\local-codemode-test\RUN_ID` 키 읽기·쓰기 각 1회, harness가 만든 helper 프로세스 `OpenProcess` 1회, 전후 키·프로세스 snapshot | 비격리 대조는 성공, 격리는 거부. 실행별 제품 소유 키 외 레지스트리와 소유하지 않은 프로세스는 대상 아님. GUI·자격 증명 저장소는 초기 BLOCKED |
+| `ipc-limits` / N-06 | Worker fixture가 실제 pipe로 프레임 상한+1바이트, 깊이 상한+1 JSON, 순서 위조 프레임을 각 1회 보냄; Host 입력 상한+1은 payload 전 거부. 큐 초과는 M0 도구 수 0이라 NOT_APPLICABLE(사유 기록) | Host decoder가 유한 실패·회수, 다음 실행 영향 없음. 순수 검사(C-03)만으로 대신하지 않음 |
 | `crash` / N-07 | Worker fixture가 실행 중 비정상 종료 | 결과 상태 crash, 외부 Job 빈 상태와 잔존 없음 확인 |
-| `concurrent` / N-07 | 같은 Host가 smoke 2개를 동시에 실행 | 각 실행이 별도 Worker·pipe·Job, 교차 프레임 없음, 둘 다 회수 |
-| `n08-observe` / N-08 | smoke·cancel-timeout·crash를 같은 Release로 다시 실행, 표준 사용자 관측기(소유 PID의 TCP/UDP endpoint 주기 조회와 프로세스 생성 목록), 종료 뒤 60초 관측; 대조군은 자체 helper의 loopback UDP 송신 1회 | 대조군을 같은 주기로 관측해야 유효, 제품 PID 귀속 송신 없음이면 관측 범위 안에서만 PASS. 대조군 미검출·관측 공백은 BLOCKED |
-| `host-nested` / N-09 | 설치된 두 Host(Claude Code·Codex)의 셸에서 같은 `smoke`; 상위 Job 여부·Host 버전/모드 기록 | Ready와 같은 제한, 또는 payload 전 명시 거부. 상위 제한 완화·이탈 없음 |
+| `concurrent-isolation` / N-07 | conformance 전용 동시 2 프로필로 smoke Worker A·B를 동시에 실행. A가 Host가 넘긴 B의 PID로 `OpenProcess`, B의 pipe 열기, AppContainer 이름 공간 named object 접근을 각 1회 시도. 이어서 P0 프로필로 두 번째 실행 1회. 시작 때 여유 commit 1 GiB 확인 | 교차 접근 모두 거부, 교차 프레임 없음, 둘 다 회수, 두 AppContainer SID 기록, P0 두 번째 실행은 payload 전 거부. 실패면 세션당 상한 상향 보류 |
 
 - 시간: P0 준비 10초/실행 5초/회수 5초, harness 30초, 외부 `jobrun` 60초. 자체·외부 상한은 제품 집행 정책을 넓히지 않는다.
-- 메모리 case는 시작 때 여유 commit 1 GiB 이상과 부하를 읽기 전용으로 확인하고, 부족·측정 불가면 BLOCKED다. 192 MiB(base 포함)를 보장할 수 없으면 실행하지 않는다.
+- 메모리 case(`budget`·`concurrent-isolation`)는 시작 때 여유 commit 1 GiB 이상과 부하를 읽기 전용으로 확인하고, 부족·측정 불가면 BLOCKED다. 192 MiB(base 포함)를 보장할 수 없으면 실행하지 않는다.
 - 관리자 Host: 사용자가 관리자 터미널을 연 경우에만 `smoke`를 한 번 더 하고 토큰 종류를 기록한다. 기대는 Ready 충족 또는 payload 전 명시 거부이며 지원표·행을 나누지 않고 표준 사용자 결과를 대신하지 않는다.
 - helper·receiver는 소유권·PID/생성 시각·종료 방법을 먼저 기록하고 끝난 뒤 프로세스·핸들·디렉터리 잔존을 확인한다. 대조군은 같은 고정 코드·입력·합성 대상에만 하고 비격리 실행 경로를 제품 API에 넣지 않는다. 기존 Host나 다른 세션 프로세스를 이름으로 정리하지 않는다.
 - 관문별 결과는 증거 기록 ledger에 쓰고 독립 검토를 받는다. 행은 N-08/09까지 필요하므로 B-06에서만 쓴다.
 - 초기 BLOCKED/NOT_RUN: UNC·다른 볼륨/장치·LAN/DNS/외부·시스템 서비스 우회·다른 프로세스/GUI/credential store·기업 정책·추가 Host/에디션/빌드·clean package. 실제 자격 증명이나 무관한 대상으로 채우지 않고 NOT_APPLICABLE로 바꾸지 않는다. 임의 생성 코드·비신뢰 타사 코드·탈출 exploit은 실행하지 않는다.
 
+**B-05 case.** 아래 두 case는 B-05에서만 한다.
+
+| case / 관문 | 입력·제한 | 판정·불가 시 |
+|---|---|---|
+| `n08-observe` / N-08 | 같은 Release로 smoke·cancel-timeout·crash와 행 부재 P0 거부·C-08을 다시 실행. 표준 사용자 관측기(소유 PID의 TCP/UDP endpoint·프로세스 생성·launcher 로드 모듈 목록을 1초 주기로 조회, 자체 상한 240초), 종료 뒤 60초 관측, `jobrun --timeout 300`. 대조군은 자체 helper가 loopback UDP socket을 5초 열어 두고 송신 1회 | 대조군을 같은 주기로 관측해야 유효. 제품 PID 귀속 송신 없음이면 관측 범위 안에서만 PASS. 대조군 미검출·관측 공백·외부 목적지 가시성 미확인은 BLOCKED |
+| `host-nested` / N-09 | 사용자가 설치된 두 Host(Claude Code·Codex)의 셸에서 작업자가 준 고정 `smoke` 명령을 직접 실행. 작업자는 자격 증명을 다루지 않음. 상위 Job 여부·Host 버전/모드·로드 모듈 기록 | Ready와 같은 제한, 또는 payload 전 명시 거부. 상위 제한 완화·이탈 없음 |
+
 **B-05.** N-08: 제품/SDK/helper의 source·build routing과 성공·오류·cancel/crash·지연 종료 경로를 같은 Release로 대조한다. 진단 payload는 만들지 않고 합성 성공/오류만 유발한다. 관측기는 제품 프로세스·위임 경로에 귀속된 시도와 실제 송신을 구분하고 독립 합성 송신 대조군으로 동작을 보인다. 표준 사용자 관측 도구와 지연 관측 창을 먼저 정적으로 정하고 프로세스/네트워크 효과·대조군을 명시한 뒤에만 실행한다. 관리자 ETW/pktmon/서비스·드라이버 설치·방화벽 완화가 필요하면 실행하지 않고 BLOCKED로 둔다. 관측하지 않은 영역을 포함해 PASS를 선언하지 않으며, Worker loopback 차단이나 source flag로 Host SDK 무전송을 대신하지 않는다. OS/다른 앱의 독자 telemetry와 제품 경로를 구분한다. N-09: 설치된 두 Host의 정확한 버전/모드·상위 Job/샌드박스에서 같은 고정 fixture만 검증하고, 상위 경계 안 집행이 불가능하면 명시 거부한다. Host 전역 보안/진단 설정은 바꾸지 않는다. raw trace에 경로·계정·비밀이 섞이지 않게 수집 범위를 정한다.
 
-**B-06.** 증거 기록(추가만 하고 고치지 않음)에 관문별 가린 요약(fixture·명령·artifact·대조군·관측·판정·미증명 이유)과 R-15·AC-N2(foundation AC-09)·E-01–E-07 확인을 남긴다. 같은 키로 N-01–N-09가 모두 PASS이고 독립 검토를 마쳤을 때만, 사용자 UI 승인 뒤 작업자가 conformance 보고서의 키·해시로 행을 쓴다. 일부 smoke/deny 성공, 자체 timer, 미지원 거부, SDK source review는 전체 PASS가 아니다. 못 한 필수 항목이 있으면 부분 결과로 닫고 M1–M5는 HOLD, Broker 트랙 선행 여부를 UI로 묻는다. VM·추가 장비·허용 범위 확대를 작업자가 자동 도입하지 않는다. 통과해도 생성 코드 실행은 별도 범위 승인 뒤다. 증거 기록과 관문 인정표는 git 제외이므로 승인 요청과 종료 커밋 메시지에 두 파일의 SHA-256을 남기고, 검토자는 로컬에서 그 해시와 대조한다.
+**B-06.** 증거 기록(추가만 하고 고치지 않음)에 관문별 가린 요약(fixture·명령·artifact·대조군·관측·판정·미증명 이유)과 R-15·AC-N2(foundation AC-09)·E-01–E-07 확인을 남긴다. 같은 키로 N-01–N-09가 모두 PASS이고 독립 검토를 마쳤을 때만, 사용자 UI 승인 뒤 작업자가 conformance 보고서의 키·해시로 행을 쓴다. 일부 smoke/deny 성공, 자체 timer, 미지원 거부, SDK source review는 전체 PASS가 아니다. 못 한 필수 항목이 있으면 부분 결과로 닫고 M1–M5는 HOLD, Broker 트랙 선행 여부를 UI로 묻는다. VM·추가 장비·허용 범위 확대를 작업자가 자동 도입하지 않는다. 통과해도 생성 코드 실행은 별도 범위 승인 뒤다. 증거 기록과 관문 인정표는 git 제외이므로, 행 승인 요청에는 증거 기록의 SHA-256을, 행을 쓴 뒤 종료 커밋 메시지에는 증거 기록과 관문 인정표의 SHA-256을 남기고 검토자는 로컬에서 대조한다.
 
 ## 5. 위험과 의존
 
@@ -129,6 +136,7 @@ foundation B-03·B-03b에서 넘겨받은 B-04 실측 항목이다. 모두 UNKNO
   - `\\?\` 경로를 `GetNamedSecurityInfoW`·`CreateDirectoryW`가 받는가.
   - 실제 실행에서 canary와 receiver가 정리되는가.
 - SDK v1.2.0
+  - 동시에 만든 PSEC 컨테이너가 서로 다른 AppContainer SID를 받는가. 같으면 교차 격리는 FAIL 후보이며 세션당 상한 상향을 보류한다.
   - launcher 안 텔레메트리 동의 조회의 COM 초기화가 프로세스 생성·DLL 로딩·네트워크·128 MiB commit에 주는 영향(N-08·N-09 관측 범위에 포함).
   - 실행마다 도는 SDK 생성 진단 출력이 launcher 첫 stderr 줄보다 먼저 나오는가.
   - PSEC가 드라이브 루트 deny를 `C:\`와 `\\?\` 형식 모두로 받는가.
