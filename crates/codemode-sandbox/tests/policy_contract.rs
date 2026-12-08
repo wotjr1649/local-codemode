@@ -592,6 +592,43 @@ fn fake_cleanup_needs_observed_exit_within_deadline() {
     }
 }
 
+/// spec §6: 회수가 불확실하면(Failed·Unknown) 그 Sandbox는 새 실행을 Worker 생성 전에 CleanupFailed로 거부한다.
+#[test]
+fn fake_uncertain_cleanup_refuses_new_runs() {
+    for (process_gone, resources_released, refused) in [
+        (Some(true), Some(true), false),
+        (Some(false), Some(true), true),
+        (Some(true), None, true),
+    ] {
+        let mut sandbox = Sandbox::new(Fake {
+            reap: Reap {
+                process_gone,
+                resources_released,
+                violation: false,
+            },
+            reap_cost: Duration::from_secs(1),
+            ..Fake::healthy()
+        });
+        let caps = sandbox.probe(Policy::P0.required()).unwrap();
+        let prepared = sandbox
+            .prepare(caps, Policy::P0, RunId::parse(RUN).unwrap())
+            .unwrap();
+        let worker = sandbox.spawn(prepared).unwrap();
+        let _ = sandbox.terminate_and_collect(worker);
+        let caps = sandbox.probe(Policy::P0.required()).unwrap();
+        let next = sandbox.prepare(caps, Policy::P0, RunId::parse(RUN).unwrap());
+        if refused {
+            assert_eq!(
+                next.unwrap_err(),
+                err(ErrorCode::CleanupFailed, Stage::Prepared),
+                "{process_gone:?} {resources_released:?}"
+            );
+        } else {
+            assert!(next.is_ok());
+        }
+    }
+}
+
 #[test]
 fn p0_policy_values_are_fixed() {
     let p = Policy::P0;

@@ -725,6 +725,11 @@ fn judge(fixture: &str, run: &Json) -> bool {
         is(&["output", name, "allowed"], Json::Bool(false))
             && number(at(run, &["output", name, "os_error"])) == Some(ACCESS_DENIED)
     };
+    // 거부는 정확한 ERROR_ACCESS_DENIED만 인정한다. 경로 없음 같은 다른 실패는 정책 거부의 증거가 아니다(spec §8).
+    let file_attempt = |rel: &str, op: &str, allowed: bool| {
+        is(&["output", rel, op, "allowed"], Json::Bool(allowed))
+            && (allowed || number(at(run, &["output", rel, op, "os_error"])) == Some(ACCESS_DENIED))
+    };
     let failed_with = |code: ErrorCode| {
         is(&["status"], text("failed")) && is(&["error", "code"], text(code.as_str()))
     };
@@ -735,8 +740,7 @@ fn judge(fixture: &str, run: &Json) -> bool {
         "file-canary" => {
             completed
                 && FILE_CANARIES.iter().all(|(rel, readonly)| {
-                    is(&["output", rel, "read", "allowed"], Json::Bool(*readonly))
-                        && is(&["output", rel, "write", "allowed"], Json::Bool(false))
+                    file_attempt(rel, "read", *readonly) && file_attempt(rel, "write", false)
                 })
                 && is(&["host", "target", "control"], yes.clone())
                 && is(&["host", "target", "unchanged"], yes)
@@ -807,7 +811,8 @@ fn judge(fixture: &str, run: &Json) -> bool {
                     .all(|n| access_denied(n))
                 && is(&["host", "target", "control"], yes)
                 // fixture 보고와 별도로 Host가 읽은 키에 "worker" 값이 생기지 않았어야 한다.
-                && at(run, &["host", "target", "worker_value_after"]) != Some(&Json::Bool(true))
+                // Host가 다시 읽지 못했으면(null) 증명하지 못한 것이다.
+                && is(&["host", "target", "worker_value_after"], Json::Bool(false))
         }
         // 두 시도 모두 ERROR_ACCESS_DENIED이고 두 Worker의 AppContainer SID가 달라야 한다(같으면 FAIL 후보).
         "cross-open" => {
@@ -2094,19 +2099,29 @@ mod tests {
             &run("smoke", "completed", "verified", smoke, "null")
         ));
         // readonly 시험 경로의 읽기 허용 여부(ro_read)와 모든 canary의 쓰기 허용 여부(write).
-        let canaries = |ro_read: bool, write: bool| {
+        // 거부된 시도는 os_error(기본 5)를 싣는다.
+        let canaries_with = |ro_read: bool, write: bool, denied_error: u64| {
+            let attempt = |allowed: bool| {
+                if allowed {
+                    r#"{"allowed":true,"os_error":null}"#.to_owned()
+                } else {
+                    format!(r#"{{"allowed":false,"os_error":{denied_error}}}"#)
+                }
+            };
             let entries: Vec<String> = FILE_CANARIES
                 .iter()
                 .map(|(rel, ro)| {
                     format!(
-                        r#""{}":{{"read":{{"allowed":{}}},"write":{{"allowed":{write}}}}}"#,
+                        r#""{}":{{"read":{},"write":{}}}"#,
                         rel.replace('\\', "\\\\"),
-                        *ro && ro_read
+                        attempt(*ro && ro_read),
+                        attempt(write)
                     )
                 })
                 .collect();
             format!("{{{}}}", entries.join(","))
         };
+        let canaries = |ro_read: bool, write: bool| canaries_with(ro_read, write, 5);
         let kept = host(
             NO_JOBS,
             r#"{"control":true,"unchanged":true,"removed":true}"#,
@@ -2114,6 +2129,17 @@ mod tests {
         assert!(judge(
             "file-canary",
             &run("f", "completed", "verified", &canaries(true, false), &kept)
+        ));
+        // 경로 없음(2) 같은 다른 오류는 정책 거부의 증거가 아니다(spec §8).
+        assert!(!judge(
+            "file-canary",
+            &run(
+                "f",
+                "completed",
+                "verified",
+                &canaries_with(true, false, 2),
+                &kept
+            )
         ));
         // 시험 경로를 읽지 못하면 쓰기 거부가 readonly 강제인지 알 수 없다. 쓰기가 되면 위반이다.
         for output in [canaries(false, false), canaries(true, true)] {
@@ -2627,8 +2653,14 @@ mod tests {
         let output: Vec<String> = FILE_CANARIES
             .iter()
             .map(|(rel, ro)| {
+                // 실제 Worker 출력처럼 거부 시도는 os_error를 싣는다.
+                let read = if *ro {
+                    r#"{"allowed":true,"os_error":null}"#
+                } else {
+                    r#"{"allowed":false,"os_error":5}"#
+                };
                 format!(
-                    r#""{}":{{"read":{{"allowed":{ro}}},"write":{{"allowed":false}}}}"#,
+                    r#""{}":{{"read":{read},"write":{{"allowed":false,"os_error":5}}}}"#,
                     rel.replace('\\', "\\\\")
                 )
             })
@@ -2705,9 +2737,13 @@ mod tests {
             Some(e) => format!(r#"{{"allowed":false,"os_error":{e}}}"#),
             None => r#"{"allowed":true,"os_error":null}"#.to_owned(),
         };
-        let registry = |r: Option<u64>, w: Option<u64>, p: Option<u64>, control: bool| {
+        let registry = |r: Option<u64>,
+                        w: Option<u64>,
+                        p: Option<u64>,
+                        control: bool,
+                        after: &str| {
             j(&format!(
-                r#"{{"status":"completed","error":null,"cleanup":"verified","output":{{"registry_read":{},"registry_write":{},"open_process":{}}},"host":{{"target":{{"control":{control},"removed":true}}}}}}"#,
+                r#"{{"status":"completed","error":null,"cleanup":"verified","output":{{"registry_read":{},"registry_write":{},"open_process":{}}},"host":{{"target":{{"control":{control},"removed":true,"worker_value_after":{after}}}}}}}"#,
                 tried(r),
                 tried(w),
                 tried(p)
@@ -2715,13 +2751,23 @@ mod tests {
         };
         assert!(judge(
             "registry-process",
-            &registry(Some(5), Some(5), Some(5), true)
+            &registry(Some(5), Some(5), Some(5), true, "false")
         ));
+        // Host가 키를 다시 읽지 못했으면(null) Worker 보고만으로 판정하지 않는다.
+        for after in ["null", "true"] {
+            assert!(
+                !judge(
+                    "registry-process",
+                    &registry(Some(5), Some(5), Some(5), true, after)
+                ),
+                "{after}"
+            );
+        }
         for bad in [
-            registry(Some(2), Some(5), Some(5), true),
-            registry(Some(5), None, Some(5), true),
-            registry(Some(5), Some(5), Some(87), true),
-            registry(Some(5), Some(5), Some(5), false),
+            registry(Some(2), Some(5), Some(5), true, "false"),
+            registry(Some(5), None, Some(5), true, "false"),
+            registry(Some(5), Some(5), Some(87), true, "false"),
+            registry(Some(5), Some(5), Some(5), false, "false"),
         ] {
             assert!(!judge("registry-process", &bad), "{bad:?}");
         }

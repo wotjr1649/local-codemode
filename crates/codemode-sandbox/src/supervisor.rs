@@ -175,6 +175,8 @@ pub struct Sandbox<B> {
     active: u32,
     /// 살아 있는 Worker들의 정책 한도 중 가장 작은 값. 동시 프로필이 P0·다른 fixture Worker 옆에 붙지 못하게 한다.
     cap: u32,
+    /// 한 번이라도 회수가 Verified가 아니었으면 이 Sandbox는 새 실행을 CleanupFailed로 거부한다(spec §6).
+    cleanup_uncertain: bool,
 }
 
 fn error(code: ErrorCode, stage: Stage) -> SandboxError {
@@ -194,6 +196,7 @@ impl<B: Backend> Sandbox<B> {
             backend,
             active: 0,
             cap: 1,
+            cleanup_uncertain: false,
         }
     }
 
@@ -319,6 +322,9 @@ impl<B: Backend> Sandbox<B> {
     }
 
     fn admit_worker(&self, policy: &Policy, stage: Stage) -> Result<(), SandboxError> {
+        if self.cleanup_uncertain {
+            return Err(error(ErrorCode::CleanupFailed, stage));
+        }
         if self.active >= policy.max_workers() || (self.active > 0 && self.active >= self.cap) {
             return Err(error(ErrorCode::ResourceLimitExceeded, stage));
         }
@@ -502,6 +508,9 @@ impl<B: Backend> Sandbox<B> {
             (Some(false), _) | (_, Some(false)) => Cleanup::Failed,
             _ => Cleanup::Unknown,
         };
+        if cleanup != Cleanup::Verified {
+            self.cleanup_uncertain = true;
+        }
         CleanupReport {
             cleanup,
             violation: reap.violation,
