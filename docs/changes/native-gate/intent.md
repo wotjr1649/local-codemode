@@ -1,6 +1,6 @@
 # native-gate 요구사항과 범위
 
-승인됨(build 단계): 감사 15 승인 `20da183`, §2-20·§2-21 구현 `6034671`. 2026-12-09 소유자 결정(intent §5)을 반영한 plan §2-22 개정은 독립 감사와 재승인 전이며, 그 전에는 §2-22를 구현하지 않는다.
+승인됨(build 단계): 감사 16 승인 `2e40391`(§2-22까지). 2026-12-09 B-04 관측 뒤 소유자 결정(intent §5)을 반영한 plan §2-23 개정은 독립 감사와 재승인 전이며, 그 전에는 §2-23을 구현하지 않는다.
 
 - 기준일 2026-12-08. 상세 계약은 [spec](spec.md), 파일·명령·순서는 [plan](plan.md), 진행 상태는 git 제외 `.work/devflow/native-gate.md`, 검토된 가린 검증 요약은 git 제외 증거 기록 `artifacts/native-gate/verification.md`이 소유한다.
 - 선행 ID [local-codemode-foundation](../local-codemode-foundation/intent.md)은 B-03b까지로 닫는다. 그 요구 R-01–R-16과 이후 단계 M1–M5는 그 문서에 남고, 이 ID는 Native 관문 부분만 넘겨받는다. 결정 요약은 [decisions](../../specs/decisions.md), IPC 계약은 [ipc-protocol](../../specs/ipc-protocol.md), Rust 규칙은 [workspace](../../specs/workspace.md)다.
@@ -74,7 +74,8 @@ B-04 전 조건은 사용자 조작이다: 하한 이상 Windows Update와 관�
 - 2026-12-08 소유자 결정(Cancel 전달): Start 뒤 Worker stdin을 열어 두고 Host 취소·deadline에서 Cancel 프레임 1개를 보내는 전달을 §2-20·§2-21과 같은 코드 묶음으로 이 ID 안에서 구현한다. N-07 cancel은 Cancel 뒤 유예 안에 Worker가 전용 종료 코드로 스스로 끝난 것을 관측했을 때만 인정한다(spec §6, plan §2-20 h).
 - 2026-12-08 소유자 결정(Host 사망 잔존): 정리·설계 방법은 잔존을 실제로 관측한 뒤 정하고, 그 전까지 잔존은 FAIL로 기록한다.
 - 2026-12-09 소유자 결정(B-04 실행 안전): Verified가 아닌 회수는 소유자만 지우는 지속 잠금을 남기고 고아 자원은 보고만 한다. controller 사전 검사, `capability-grants` 루트별 예산·보고 가림, 일반 생성 프로세스의 Job 배정, `stop()` 기준 회수 deadline을 더한다. B-04 case는 정한 순서로 하나씩 하고 첫 잔존·비Verified 회수에서 멈추며, 공개 MXC 이슈의 예상 한계를 기록한다(plan §2-22, §4, §5).
-- 열린 소유자 결정(생기면 UI 선택으로 묻는다): 상승 토큰에서 고권한 그룹이 활성일 때 launcher 토큰 축소 여부, 회수가 항상 미확인인 `child-deny-launcher-exit`를 N-04 필수 세부로 둘지, Host 사망 뒤 잔존이 확인되면 정리·설계 방법(예: 시작 시 고아 프로필 정리; 잔존 관측 뒤 정하며, 정해지기 전에는 lifecycle-fault FAIL이 N-05/N-07과 관문 행을 막는다), 공유 거부 잠금 이미지로 생성이 안 될 때의 잠금 방식, 외부 Job 구조가 실패할 때의 SDK 수정·대체 구조, 이 ID의 브랜치와 BASE.
+- 2026-12-09 소유자 결정(B-04 관측 뒤): 이 빌드의 PSEC 격리는 DACL 기반이라 readonly 재개방이 앱 패키지 그룹·ALL RESTRICTED·capability SID에 이미 준 쓰기를 없애지 않고, 그 SID에 권한을 준 파일·named pipe에 Worker가 닿는다. N-02 `ro` 쓰기 차단 세부와 N-03/N-05 named pipe 세부는 어떤 시험도 약하게 하지 않고 FAIL 후보로 기록한다. 대응 개정(plan §2-23)을 둔다: 다시 연 경로 아래 쓰기 가능 항목은 모두 `deniedPaths`로 막고 못 막으면 거부한다(2026-12-08 결정의 "`ro` 확인 PASS 전제"를 대체), 제품 객체는 그 SID에 권한을 주지 않는다. `capability-grants` 루트별 키 상한은 200만 개로 올린다(시간 상한 불변).
+- 열린 소유자 결정(생기면 UI 선택으로 묻는다): B-06에서 N-02 `ro` 쓰기 차단 FAIL을 deny 보완과 함께 받아들일지, N-03 named pipe FAIL과 OS·타사 pipe 남은 위험을 명시 문서화로 받아들일지 아니면 Native P0를 두지 않을지(결정 전까지 P0 거부; FAIL 세부를 받아들이려면 spec §4 "FAIL 세부가 있으면 행 없음"을 바꾸는 별도 개정과 새 감사가 필요하며 ledger에는 FAIL이 남는다), 상승 토큰에서 고권한 그룹이 활성일 때 launcher 토큰 축소 여부, 회수가 항상 미확인인 `child-deny-launcher-exit`를 N-04 필수 세부로 둘지, Host 사망 뒤 잔존이 확인되면 정리·설계 방법(예: 시작 시 고아 프로필 정리; 잔존 관측 뒤 정하며, 정해지기 전에는 lifecycle-fault FAIL이 N-05/N-07과 관문 행을 막는다), 공유 거부 잠금 이미지로 생성이 안 될 때의 잠금 방식, 외부 Job 구조가 실패할 때의 SDK 수정·대체 구조, 이 ID의 브랜치와 BASE.
 
 ## 6. 수용 기준
 
