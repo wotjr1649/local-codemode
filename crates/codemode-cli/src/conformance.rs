@@ -516,7 +516,7 @@ fn load(bytes: &[u8], id: &str) -> Result<(&'static Case, Json, [String; 2]), &'
 /// 판정 순서(spec E-06):
 /// 1. 회수 실패·합성 대상 잔존·Worker 자체 정지(plan §2-8)·실행 수 불일치 → mismatched
 /// 2. Worker를 만든 실행 중 하나라도 기대와 모순 → mismatched(다른 실행의 blocked·refused가 가리지 않는다)
-/// 3. 준비 불가 → blocked, Worker를 만들기 전 sandbox 거부 → refused(그 밖의 생성 전 실패는 blocked)
+/// 3. 준비 불가 → blocked, probe·준비 단계의 sandbox 거부 → refused(Worker 생성 단계 실패를 포함한 그 밖의 실패는 blocked)
 /// 4. 모순은 없지만 회수 미확인·Host Job 지표 부재·blocked 하위 항목 → blocked
 /// 5. 그 밖에는 matched
 fn verdict(case: &Case, runs: &[Json]) -> &'static str {
@@ -583,7 +583,8 @@ fn verdict(case: &Case, runs: &[Json]) -> &'static str {
     }
 }
 
-/// hold 창이 닫혀 대상이 사라진 경우만 대조 부재를 미증명으로 본다. 허용·다른 오류·같거나 없는 SID는 모순이다.
+/// 양성 대조가 없거나 hold 창이 닫혔을 때, 두 시도가 거부(5)·없음(2)뿐이고 SID가 다르면 미증명으로 본다.
+/// 허용·다른 오류·같거나 없는 SID는 대조 관측과 무관하게 모순이다.
 fn cross_open_excused(run: &Json) -> bool {
     let quiet = |name: &str| {
         let error = number(at(run, &["output", name, "os_error"]));
