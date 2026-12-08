@@ -1,99 +1,561 @@
-# N-08 관측기(plan §2-16, §4 B-05). 비상승 pwsh 세션 전용 읽기 전용 관측기이며 실행 전 정적 검토 대상이다.
-# 하는 일: 1초(기본) 주기로 프로세스 목록과 TCP/UDP endpoint를 읽어, 소유 PID(릴리스 codemode.exe·codemode-worker.exe와 그
-# 자손)와 대조군 PID(n08-control.ps1과 그 자손)에 귀속된 프로세스·socket을 .local\proofs\native-gate\n08 아래에 JSON lines로 적는다.
-# 하지 않는 일: 네트워크 접속, 프로세스 생성·종료, 설정 변경, 관리자 도구(ETW·pktmon) 사용, 저장소 .local\proofs 밖에 쓰기.
-# 자체 상한 240초(종료 뒤 관측 60초 포함). 제품 PID 귀속 socket이나 예상 밖 프로세스가 하나라도 보이면 summary가 fail을 적는다.
+# N-08 관측기(plan §2-16, §2-19 g, §4 B-05). 비상승 pwsh 세션 전용 관측기이며 실행 전 정적 검토 대상이다.
+# 하는 일: 고정 C# 조각(Add-Type)으로 Win32 API만 불러 100 ms(기본) 주기로 TCP/UDP 소유 PID 표(GetExtendedTcpTable·
+#   GetExtendedUdpTable, IPv4/IPv6)와 Toolhelp 프로세스 스냅숏(pid·ppid·이미지 이름)을 읽는다. 한 바퀴 시간을 모두 적고,
+#   바퀴 사이 간격이 주기의 2배를 넘으면 gap 이벤트를 적는다. 스크립트에 고정된 명령 목록(C-09 smoke·cancel-timeout·crash,
+#   C-08 doctor, n08-control.ps1)을 자기 Job(kill-on-close, 중첩 허용) 안에서 차례로 실행하고, Job 완료 포트의 새 프로세스·
+#   종료 알림을 pid와 함께 적는다. 끝에서 Job TotalProcesses와 새 프로세스 알림 수를 대조해 다르면 summary를 BLOCKED로 둔다.
+#   프로세스 역할(제품·대조군)은 명령 루트 PID와 부모 PID 계보로만 정하고, PID는 생성 시각과 함께 식별해 재사용을 구분한다.
+#   제품 프로세스의 로드 모듈 파일 이름(경로 제외)은 열 수 있을 때만 적는다. 결과는 .local\proofs\native-gate\n08 아래 JSON lines로 쓴다.
+# 하지 않는 일: 임의 명령 입력(목록은 고정), 네트워크 접속(loopback은 n08-control.ps1만), 자기 Job 밖 프로세스 종료,
+#   설정 변경, 관리자 도구(ETW·pktmon)·상승 사용, .local\proofs 밖 쓰기. 자체 상한 240초(명령 종료 뒤 관측 60초 포함).
+# 제품 PID에 귀속된 socket이나 예상 밖 프로세스가 하나라도 보이면 summary가 fail을 적는다.
 [CmdletBinding()]
 param(
-    # plan이 정한 주기는 1000 ms다. 더 짧은 값은 소유자가 정할 때만 쓴다(검출률이 올라가고 부하가 는다).
-    [ValidateRange(100, 1000)][int]$IntervalMs = 1000,
-    [string]$ReleaseDir = 'target\x86_64-pc-windows-msvc\release'
+    # plan이 정한 주기는 100 ms다. 허용 범위는 100-1000 ms(느릴수록 짧은 활동을 놓친다).
+    [ValidateRange(100, 1000)][int]$IntervalMs = 100
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $CapSeconds = 240
 $PostSeconds = 60
+$CommandSeconds = 60
 $Root = (Resolve-Path (Join-Path $PSScriptRoot '..\..\..\..')).Path
 $Proofs = Join-Path $Root '.local\proofs\native-gate\n08'
-$Release = (Resolve-Path (Join-Path $Root $ReleaseDir)).Path
-$ProductImages = @('codemode.exe', 'codemode-worker.exe') | ForEach-Object { Join-Path $Release $_ }
+# 릴리스 경로는 고정이다(plan §3 C-09·C-08과 같은 경로).
+$Release = (Resolve-Path (Join-Path $Root 'target\x86_64-pc-windows-msvc\release')).Path
+$Codemode = Join-Path $Release 'codemode.exe'
+$Manifest = Join-Path $Root '.local\config\native-fixtures.json'
+$ControlScript = Join-Path $PSScriptRoot 'n08-control.ps1'
 $Expected = @('codemode.exe', 'codemode-worker.exe')
 
 if ([Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole('Administrators')) {
     throw 'run this observer from the non-elevated session (plan §4 B-04)'
 }
+foreach ($f in @($Codemode, $Manifest, $ControlScript)) { if (-not (Test-Path -LiteralPath $f -PathType Leaf)) { throw "missing input: $f" } }
 New-Item -ItemType Directory -Force -Path $Proofs | Out-Null
 $Stamp = Get-Date -Format 'yyyyMMddTHHmmss'
 $Log = Join-Path $Proofs "observer-$Stamp.jsonl"
 $Control = Join-Path $Proofs "control-$Stamp.jsonl"
+
+# 검토 대상 고정 C# 조각. 조회(소켓 표·스냅숏)와 자기 Job 관리 외의 기능이 없다.
+$Source = @'
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Net;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public sealed class N08Proc { public uint Pid; public uint Ppid; public string Name; }
+public sealed class N08Sock { public uint Pid; public string Proto; public string Local; public string Remote; public uint State; }
+
+// 읽기 전용 조회(소켓 표, 프로세스·모듈 스냅숏)와 관측기 자기 Job 관리만 한다. 임의 프로세스 종료·네트워크 접속 없음.
+public static class N08 {
+    [StructLayout(LayoutKind.Sequential)] struct ACCT { public long A, B, C, D; public uint PageFaults, TotalProcesses, ActiveProcesses, TotalTerminated; }
+    [StructLayout(LayoutKind.Sequential)] struct BASICLIMIT { public long PerProcess, PerJob; public uint LimitFlags; public UIntPtr MinWS, MaxWS; public uint ActiveLimit; public UIntPtr Affinity; public uint Priority, Scheduling; }
+    [StructLayout(LayoutKind.Sequential)] struct IOC { public ulong A, B, C, D, E, F; }
+    [StructLayout(LayoutKind.Sequential)] struct EXT { public BASICLIMIT Basic; public IOC Io; public UIntPtr ProcMem, JobMem, PeakProc, PeakJob; }
+    [StructLayout(LayoutKind.Sequential)] struct PORT { public IntPtr Key; public IntPtr Port; }
+    [StructLayout(LayoutKind.Sequential)] struct SA { public int Length; public IntPtr Desc; public bool Inherit; }
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct SI {
+        public int cb; public IntPtr Reserved, Desktop, Title; public int X, Y, XSize, YSize, XChars, YChars, Fill, Flags;
+        public short Show, Reserved2Len; public IntPtr Reserved2, StdIn, StdOut, StdErr; }
+    [StructLayout(LayoutKind.Sequential)] struct SIEX { public SI Si; public IntPtr Attr; }
+    [StructLayout(LayoutKind.Sequential)] struct PI { public IntPtr Process, Thread; public uint Pid, Tid; }
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct PE32 {
+        public uint Size, Usage, Pid; public UIntPtr Heap; public uint ModuleId, Threads, Ppid; public int PriClass; public uint Flags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string Exe; }
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct ME32 {
+        public uint Size, ModuleId, Pid, GlobalUsage, ProcUsage; public IntPtr Base; public uint ModSize; public IntPtr Module;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)] public string Name;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string Path; }
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern IntPtr CreateJobObjectW(IntPtr sa, string name);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool SetInformationJobObject(IntPtr job, int cls, IntPtr info, int len);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool QueryInformationJobObject(IntPtr job, int cls, out ACCT info, int len, IntPtr ret);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool AssignProcessToJobObject(IntPtr job, IntPtr proc);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool TerminateJobObject(IntPtr job, uint code);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr CreateIoCompletionPort(IntPtr file, IntPtr port, UIntPtr key, uint threads);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool GetQueuedCompletionStatus(IntPtr port, out uint bytes, out UIntPtr key, out IntPtr ov, uint ms);
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern IntPtr CreateFileW(string name, uint access, uint share, ref SA sa, uint disp, uint flags, IntPtr tmpl);
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool CreateProcessW(string app, StringBuilder cmd, IntPtr pa, IntPtr ta, bool inherit, uint flags, IntPtr env, string cwd, ref SIEX si, out PI pi);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool InitializeProcThreadAttributeList(IntPtr list, int count, int flags, ref IntPtr size);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool UpdateProcThreadAttribute(IntPtr list, uint flags, IntPtr attr, IntPtr value, IntPtr size, IntPtr prev, IntPtr ret);
+    [DllImport("kernel32.dll")] static extern void DeleteProcThreadAttributeList(IntPtr list);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern uint ResumeThread(IntPtr thread);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool GetProcessTimes(IntPtr h, out long created, out long exited, out long kernel, out long user);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool TerminateProcess(IntPtr proc, uint code);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern uint WaitForSingleObject(IntPtr h, uint ms);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool GetExitCodeProcess(IntPtr h, out uint code);
+    [DllImport("kernel32.dll", SetLastError = true)] public static extern bool CloseHandle(IntPtr h);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr CreateToolhelp32Snapshot(uint flags, uint pid);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool Process32FirstW(IntPtr snap, ref PE32 e);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool Process32NextW(IntPtr snap, ref PE32 e);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool Module32FirstW(IntPtr snap, ref ME32 e);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool Module32NextW(IntPtr snap, ref ME32 e);
+    [DllImport("iphlpapi.dll")] static extern uint GetExtendedTcpTable(IntPtr table, ref int size, bool sort, int af, int cls, uint reserved);
+    [DllImport("iphlpapi.dll")] static extern uint GetExtendedUdpTable(IntPtr table, ref int size, bool sort, int af, int cls, uint reserved);
+
+    static readonly IntPtr Invalid = new IntPtr(-1);
+    public static IntPtr Port;
+    public static IntPtr LastProcess;
+    public static int LastModuleError;
+
+    static void Set(IntPtr job, int cls, object s) {
+        int n = Marshal.SizeOf(s.GetType());
+        IntPtr p = Marshal.AllocHGlobal(n);
+        try {
+            Marshal.StructureToPtr(s, p, false);
+            if (!SetInformationJobObject(job, cls, p, n)) throw new Win32Exception();
+        } finally { Marshal.FreeHGlobal(p); }
+    }
+
+    // kill-on-close Job과 완료 포트. 중첩을 막는 제한(breakaway 금지 등)은 두지 않는다.
+    public static IntPtr CreateJob() {
+        if (!Environment.Is64BitProcess) throw new InvalidOperationException("64-bit pwsh required");
+        IntPtr job = CreateJobObjectW(IntPtr.Zero, null);
+        if (job == IntPtr.Zero) throw new Win32Exception();
+        EXT e = new EXT();
+        e.Basic.LimitFlags = 0x2000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        Set(job, 9, e);
+        Port = CreateIoCompletionPort(Invalid, IntPtr.Zero, UIntPtr.Zero, 1);
+        if (Port == IntPtr.Zero) throw new Win32Exception();
+        PORT p = new PORT(); p.Key = job; p.Port = Port;
+        Set(job, 7, p);
+        return job;
+    }
+
+    // 완료 포트 메시지 {메시지 ID, PID}를 모두 비운다. 6 NEW_PROCESS, 7 EXIT_PROCESS, 8 ABNORMAL_EXIT_PROCESS.
+    public static uint[][] Drain() {
+        List<uint[]> l = new List<uint[]>();
+        uint msg; UIntPtr key; IntPtr ov;
+        while (GetQueuedCompletionStatus(Port, out msg, out key, out ov, 0)) l.Add(new uint[] { msg, (uint)ov.ToInt64() });
+        return l.ToArray();
+    }
+
+    public static uint[] Accounting(IntPtr job) {
+        ACCT a;
+        if (!QueryInformationJobObject(job, 1, out a, Marshal.SizeOf(typeof(ACCT)), IntPtr.Zero)) throw new Win32Exception();
+        return new uint[] { a.TotalProcesses, a.ActiveProcesses };
+    }
+
+    public static void KillJob(IntPtr job) { TerminateJobObject(job, 1); }
+
+    // 정지 상태로 만들고 Job에 넣은 뒤 재개하므로 첫 명령어 전부터 자손이 Job 안에 든다. 출력은 outFile로만 보낸다.
+    public static uint Start(IntPtr job, string cmdline, string cwd, string outFile) {
+        SA sa = new SA(); sa.Length = Marshal.SizeOf(typeof(SA)); sa.Inherit = true;
+        IntPtr hin = CreateFileW("NUL", 0x80000000, 3, ref sa, 3, 0, IntPtr.Zero);
+        if (hin == Invalid) throw new Win32Exception();
+        IntPtr hout = CreateFileW(outFile, 0x40000000, 1, ref sa, 2, 0x80, IntPtr.Zero);
+        if (hout == Invalid) { CloseHandle(hin); throw new Win32Exception(); }
+        IntPtr list = IntPtr.Zero, hl = IntPtr.Zero; bool listInit = false;
+        try {
+            // 상속은 PROC_THREAD_ATTRIBUTE_HANDLE_LIST로 hin/hout 둘만 허용한다(관측기 pwsh의 다른 상속 가능 핸들은 새지 않는다).
+            IntPtr sz = IntPtr.Zero;
+            InitializeProcThreadAttributeList(IntPtr.Zero, 1, 0, ref sz);
+            list = Marshal.AllocHGlobal(sz);
+            if (!InitializeProcThreadAttributeList(list, 1, 0, ref sz)) throw new Win32Exception();
+            listInit = true;
+            hl = Marshal.AllocHGlobal(2 * IntPtr.Size);
+            Marshal.WriteIntPtr(hl, 0, hin); Marshal.WriteIntPtr(hl, IntPtr.Size, hout);
+            if (!UpdateProcThreadAttribute(list, 0, new IntPtr(0x00020002), hl, new IntPtr(2 * IntPtr.Size), IntPtr.Zero, IntPtr.Zero)) throw new Win32Exception();
+            SIEX si = new SIEX(); si.Si.cb = Marshal.SizeOf(typeof(SIEX)); si.Si.Flags = 0x100; si.Si.StdIn = hin; si.Si.StdOut = hout; si.Si.StdErr = hout; si.Attr = list;
+            PI pi;
+            // DETACHED_PROCESS(0x8) | CREATE_SUSPENDED(0x4) | EXTENDED_STARTUPINFO_PRESENT(0x80000). CREATE_NO_WINDOW는 콘솔 이미지에 conhost.exe 자식을
+            // 만들어 제품 귀속 오탐과 Job TotalProcesses 증가를 일으키므로 쓰지 않는다. 표준 핸들은 STARTF_USESTDHANDLES로 직접 넘긴다.
+            if (!CreateProcessW(null, new StringBuilder(cmdline), IntPtr.Zero, IntPtr.Zero, true, 0x8 | 0x4 | 0x00080000, IntPtr.Zero, cwd, ref si, out pi)) throw new Win32Exception();
+            if (!AssignProcessToJobObject(job, pi.Process)) {
+                int err = Marshal.GetLastWin32Error();
+                TerminateProcess(pi.Process, 1); CloseHandle(pi.Thread); CloseHandle(pi.Process);
+                throw new Win32Exception(err);
+            }
+            ResumeThread(pi.Thread);
+            CloseHandle(pi.Thread);
+            LastProcess = pi.Process;
+            return pi.Pid;
+        } finally {
+            if (listInit) DeleteProcThreadAttributeList(list);
+            if (list != IntPtr.Zero) Marshal.FreeHGlobal(list);
+            if (hl != IntPtr.Zero) Marshal.FreeHGlobal(hl);
+            CloseHandle(hin); CloseHandle(hout);
+        }
+    }
+
+    // 실행 중이면 -1, 끝났으면 종료 코드.
+    public static long ExitCode(IntPtr proc) {
+        if (WaitForSingleObject(proc, 0) != 0) return -1;
+        uint c; if (!GetExitCodeProcess(proc, out c)) throw new Win32Exception();
+        return c;
+    }
+
+    // known에 든 PID이거나 부모가 known인 프로세스만 돌려준다.
+    public static N08Proc[] Procs(uint[] known) {
+        HashSet<uint> k = new HashSet<uint>(known);
+        List<N08Proc> l = new List<N08Proc>();
+        IntPtr snap = CreateToolhelp32Snapshot(0x2, 0);
+        if (snap == Invalid) throw new Win32Exception();
+        try {
+            PE32 e = new PE32(); e.Size = (uint)Marshal.SizeOf(typeof(PE32));
+            for (bool ok = Process32FirstW(snap, ref e); ok; ok = Process32NextW(snap, ref e))
+                if (k.Contains(e.Pid) || k.Contains(e.Ppid)) { N08Proc p = new N08Proc(); p.Pid = e.Pid; p.Ppid = e.Ppid; p.Name = e.Exe; l.Add(p); }
+        } finally { CloseHandle(snap); }
+        return l.ToArray();
+    }
+
+    // 생성 시각(FILETIME). PROCESS_QUERY_LIMITED_INFORMATION으로 못 열면 0이다.
+    public static long CreationTime(uint pid) {
+        IntPtr h = OpenProcess(0x1000, false, pid);
+        if (h == IntPtr.Zero) return 0;
+        try { long c, e, k, u; return GetProcessTimes(h, out c, out e, out k, out u) ? c : 0; } finally { CloseHandle(h); }
+    }
+
+    // 스냅숏에서 PID 하나를 찾는다. 이미 끝났으면 null.
+    public static N08Proc Lookup(uint pid) {
+        IntPtr snap = CreateToolhelp32Snapshot(0x2, 0);
+        if (snap == Invalid) return null;
+        try {
+            PE32 e = new PE32(); e.Size = (uint)Marshal.SizeOf(typeof(PE32));
+            for (bool ok = Process32FirstW(snap, ref e); ok; ok = Process32NextW(snap, ref e))
+                if (e.Pid == pid) { N08Proc p = new N08Proc(); p.Pid = e.Pid; p.Ppid = e.Ppid; p.Name = e.Exe; return p; }
+        } finally { CloseHandle(snap); }
+        return null;
+    }
+
+    // 로드 모듈 파일 이름(경로 제외). 열지 못하면 null이고 LastModuleError에 오류 코드를 둔다.
+    public static string[] Modules(uint pid) {
+        IntPtr snap = CreateToolhelp32Snapshot(0x18, pid);
+        if (snap == Invalid) { LastModuleError = Marshal.GetLastWin32Error(); return null; }
+        try {
+            List<string> l = new List<string>();
+            ME32 e = new ME32(); e.Size = (uint)Marshal.SizeOf(typeof(ME32));
+            for (bool ok = Module32FirstW(snap, ref e); ok; ok = Module32NextW(snap, ref e)) l.Add(e.Name);
+            return l.ToArray();
+        } finally { CloseHandle(snap); }
+    }
+
+    static string V4(int a) { return new IPAddress((uint)a).ToString(); }
+    static string V6(IntPtr p, int off) { byte[] b = new byte[16]; Marshal.Copy(new IntPtr(p.ToInt64() + off), b, 0, 16); return new IPAddress(b).ToString(); }
+    static uint Port16(int v) { return (uint)(((v & 0xFF) << 8) | ((v >> 8) & 0xFF)); }
+
+    static IntPtr Table(bool tcp, int af) {
+        int size = 0; IntPtr buf = IntPtr.Zero;
+        for (int i = 0; i < 8; i++) {
+            uint r = tcp ? GetExtendedTcpTable(buf, ref size, false, af, 5, 0) : GetExtendedUdpTable(buf, ref size, false, af, 1, 0);
+            if (r == 0) return buf;
+            if (buf != IntPtr.Zero) Marshal.FreeHGlobal(buf);
+            if (r != 122) throw new Win32Exception((int)r);
+            size += 4096; buf = Marshal.AllocHGlobal(size);
+        }
+        throw new InvalidOperationException("socket table kept growing");
+    }
+
+    // 소유 PID가 owned에 든 TCP/UDP endpoint(IPv4·IPv6).
+    public static N08Sock[] Socks(uint[] owned) {
+        HashSet<uint> o = new HashSet<uint>(owned);
+        List<N08Sock> l = new List<N08Sock>();
+        foreach (int af in new int[] { 2, 23 }) {
+            foreach (bool tcp in new bool[] { true, false }) {
+                IntPtr t = Table(tcp, af);
+                try {
+                    int n = Marshal.ReadInt32(t); int rowSize = tcp ? (af == 2 ? 24 : 56) : (af == 2 ? 12 : 28);
+                    for (int i = 0; i < n; i++) {
+                        IntPtr r = new IntPtr(t.ToInt64() + 4 + (long)i * rowSize);
+                        N08Sock s = new N08Sock(); s.Proto = tcp ? "tcp" : "udp";
+                        if (tcp && af == 2) {
+                            s.State = (uint)Marshal.ReadInt32(r, 0); s.Local = V4(Marshal.ReadInt32(r, 4)) + ":" + Port16(Marshal.ReadInt32(r, 8));
+                            s.Remote = V4(Marshal.ReadInt32(r, 12)) + ":" + Port16(Marshal.ReadInt32(r, 16)); s.Pid = (uint)Marshal.ReadInt32(r, 20);
+                        } else if (tcp) {
+                            s.Local = V6(r, 0) + ":" + Port16(Marshal.ReadInt32(r, 20)); s.Remote = V6(r, 24) + ":" + Port16(Marshal.ReadInt32(r, 44));
+                            s.State = (uint)Marshal.ReadInt32(r, 48); s.Pid = (uint)Marshal.ReadInt32(r, 52);
+                        } else if (af == 2) {
+                            s.Local = V4(Marshal.ReadInt32(r, 0)) + ":" + Port16(Marshal.ReadInt32(r, 4)); s.Pid = (uint)Marshal.ReadInt32(r, 8);
+                        } else {
+                            s.Local = V6(r, 0) + ":" + Port16(Marshal.ReadInt32(r, 20)); s.Pid = (uint)Marshal.ReadInt32(r, 24);
+                        }
+                        if (o.Contains(s.Pid)) l.Add(s);
+                    }
+                } finally { Marshal.FreeHGlobal(t); }
+            }
+        }
+        return l.ToArray();
+    }
+}
+'@
+Add-Type -TypeDefinition $Source -Language CSharp
+
+$Writer = [IO.StreamWriter]::new($Log, $true, [Text.UTF8Encoding]::new($false))
+$Writer.AutoFlush = $true
 function Write-Event($kind, $data) {
     $data['kind'] = $kind
     $data['t'] = [DateTime]::UtcNow.ToString('o')
-    ($data | ConvertTo-Json -Compress -Depth 4) | Add-Content -LiteralPath $Log -Encoding utf8
+    $Writer.WriteLine(($data | ConvertTo-Json -Compress -Depth 4))
 }
 
-$role = @{}      # pid -> product | control
-$names = @{}     # pid -> name
-$seenSock = @{}  # 'pid|proto|local' -> true
+# 고정 명령 목록(plan §3 C-09·C-08, §4 n08-control). role은 귀속, procs는 기대 제품 프로세스 수(Host·launcher·Worker 또는 Host), exit는 판정할 종료 코드다.
+$cmds = @(
+    @{ name = 'smoke'; role = 'product'; procs = 3; exit = $null; exe = $Codemode; args = ('conformance --case smoke --manifest "{0}"' -f $Manifest) }
+    @{ name = 'cancel-timeout'; role = 'product'; procs = 3; exit = $null; exe = $Codemode; args = ('conformance --case cancel-timeout --manifest "{0}"' -f $Manifest) }
+    @{ name = 'crash'; role = 'product'; procs = 3; exit = $null; exe = $Codemode; args = ('conformance --case crash --manifest "{0}"' -f $Manifest) }
+    @{ name = 'doctor'; role = 'product'; procs = 1; exit = 3; exe = $Codemode; args = 'doctor --json' }
+    @{ name = 'control'; role = 'control'; procs = $null; exit = $null; exe = [Environment]::ProcessPath; args = ('-NoProfile -NonInteractive -File "{0}" -ControlFile "{1}"' -f $ControlScript, $Control) }
+)
+
+$proc = @{}       # pid -> 현재 항목(role product|control|unknown, ct 생성 시각, cmd 명령 번호, notified, polled ...)
+$all = [Collections.Generic.List[object]]::new()   # 재사용·퇴역된 항목까지 모두
+$cmdEnded = @{}   # 명령 번호 -> 루트 종료(또는 강제 종료) 기록됨
+$cmdNew = @{}     # 명령 번호 -> 제품 새 프로세스 알림 수
+$seenSock = @{}   # 'pid|ct|proto|local' -> true
 $productSockets = 0
 $unexpected = 0
+$newCount = 0
+$exitCount = 0
+$gaps = 0
+$loops = 0
+$maxLoopMs = 0.0
 $lastProduct = $null
-$started = [DateTime]::UtcNow
-Write-Host "control file for n08-control.ps1: $Control"
-Write-Event 'start' @{ control_file = $Control; interval_ms = $IntervalMs; cap_s = $CapSeconds; release = $Release }
+$blocked = [Collections.Generic.List[string]]::new()
+$results = [Collections.Generic.List[object]]::new()
+$ci = 0
+$cur = $null        # 실행 중 명령 상태
+$aborted = $false
+$postStart = $null
+$job = [IntPtr]::Zero
+$total = $null
+$active = $null
 
-while (([DateTime]::UtcNow - $started).TotalSeconds -lt $CapSeconds) {
-    $procs = Get-CimInstance -ClassName Win32_Process -Property ProcessId, ParentProcessId, Name, ExecutablePath, CommandLine
-    foreach ($p in $procs) {
-        $id = [int]$p.ProcessId
-        if ($role.ContainsKey($id)) { continue }
-        $parentRole = $role[[int]$p.ParentProcessId]
-        $kind = $null
-        if ($p.ExecutablePath -and $ProductImages -contains $p.ExecutablePath) { $kind = 'product' }
-        elseif ($p.CommandLine -and $p.CommandLine -like '*n08-control.ps1*' -and $id -ne $PID) { $kind = 'control' }
-        elseif ($parentRole) { $kind = $parentRole }
-        if ($kind) {
-            $role[$id] = $kind
-            $names[$id] = $p.Name
-            $odd = ($kind -eq 'product') -and ($Expected -notcontains $p.Name)
-            if ($odd) { $unexpected++ }
-            Write-Event 'process' @{ pid = $id; ppid = [int]$p.ParentProcessId; name = $p.Name; role = $kind; unexpected = $odd }
-        }
+# 새 항목. 부모 항목의 역할·명령을 이어받고, 계보를 모르면 unknown이다(명령 역할로 짐작하지 않는다).
+function New-Entry($id, $ppid, $ct, $role, $cmd, $root) {
+    $e = @{ pid = $id; ct = $ct; ppid = $ppid; role = $role; cmd = $cmd; root = $root; name = $null; notified = $false; polled = $false; modTry = 0 }
+    $proc[$id] = $e
+    $all.Add($e)
+    return $e
+}
+function Add-Unreadable {
+    if (-not $blocked.Contains('creation time unreadable')) { $blocked.Add('creation time unreadable') }
+}
+function Add-Child($id, $ppid, $ct) {
+    $par = $null
+    if ($null -ne $ppid -and $proc.ContainsKey($ppid)) {
+        $cand = $proc[$ppid]
+        # 부모는 자식보다 먼저 만들어졌어야 한다(PID 재사용한 낡은 부모 배제).
+        # 생성 시각을 읽지 못하면(0) 일치로 받아들이지 않고 BLOCKED로 둔다.
+        if ($cand.ct -eq 0 -or $ct -eq 0) { Add-Unreadable }
+        elseif ($cand.ct -le $ct) { $par = $cand }
     }
-    $alive = @($procs | ForEach-Object { [int]$_.ProcessId } | Where-Object { $role[$_] -eq 'product' })
-    if ($alive.Count -gt 0) { $lastProduct = [DateTime]::UtcNow }
-    $owned = @($role.Keys)
-    if ($owned.Count -gt 0) {
-        $tcp = @(Get-NetTCPConnection -ErrorAction SilentlyContinue | Where-Object { $owned -contains [int]$_.OwningProcess })
-        $udp = @(Get-NetUDPEndpoint -ErrorAction SilentlyContinue | Where-Object { $owned -contains [int]$_.OwningProcess })
-        foreach ($c in $tcp) {
-            $k = "$($c.OwningProcess)|tcp|$($c.LocalAddress):$($c.LocalPort)>$($c.RemoteAddress):$($c.RemotePort)"
-            if ($seenSock[$k]) { continue }
-            $seenSock[$k] = $true
-            if ($role[[int]$c.OwningProcess] -eq 'product') { $productSockets++ }
-            Write-Event 'socket' @{ pid = [int]$c.OwningProcess; proto = 'tcp'; local = "$($c.LocalAddress):$($c.LocalPort)"; remote = "$($c.RemoteAddress):$($c.RemotePort)"; state = "$($c.State)"; role = $role[[int]$c.OwningProcess] }
-        }
-        foreach ($c in $udp) {
-            $k = "$($c.OwningProcess)|udp|$($c.LocalAddress):$($c.LocalPort)"
-            if ($seenSock[$k]) { continue }
-            $seenSock[$k] = $true
-            if ($role[[int]$c.OwningProcess] -eq 'product') { $productSockets++ }
-            Write-Event 'socket' @{ pid = [int]$c.OwningProcess; proto = 'udp'; local = "$($c.LocalAddress):$($c.LocalPort)"; role = $role[[int]$c.OwningProcess] }
-        }
+    if (-not $par) { return (New-Entry $id $ppid $ct 'unknown' -1 $false) }
+    $e = New-Entry $id $ppid $ct $par.role $par.cmd $false
+    if ($par.role -ne 'unknown' -and $cmdEnded.ContainsKey($par.cmd)) {
+        # 명령 루트가 끝난 뒤(종료 후 관측 구간 포함) 생긴 프로세스.
+        Write-Event 'late_process' @{ pid = $id; role = $par.role; cmd = $par.cmd }
+        if ($par.role -eq 'product') { $script:unexpected++ } else { $blocked.Add("late process after command root ended: pid $id") }
     }
-    # 제품 프로세스가 한 번이라도 보인 뒤 마지막으로 보인 시각에서 PostSeconds가 지나면 끝낸다.
-    if ($lastProduct -and ([DateTime]::UtcNow - $lastProduct).TotalSeconds -ge $PostSeconds) { break }
-    Start-Sleep -Milliseconds $IntervalMs
+    return $e
 }
 
-# 대조군 검출률: n08-control.ps1이 적은 파일을 읽어 관측기가 본 것과 맞춘다.
+# Job 완료 포트 알림(6 새 프로세스, 7·8 종료). 전달 보장이 없어 끝에서 TotalProcesses와 대조한다.
+function Read-Port {
+    foreach ($m in @([N08]::Drain())) {
+        $id = [int]$m[1]
+        if ($m[0] -eq 6) {
+            $script:newCount++
+            $ct = [N08]::CreationTime([uint32]$id)
+            $e = $null
+            if ($proc.ContainsKey($id)) {
+                $x = $proc[$id]
+                if ($x.ct -eq 0 -or $ct -eq 0) { Add-Unreadable; [void]$proc.Remove($id) }
+                elseif ((-not $x.notified) -and $x.ct -eq $ct) { $e = $x }
+                else { [void]$proc.Remove($id) }   # 이미 알림을 받은 PID의 새 알림 = 재사용
+            }
+            if (-not $e) {
+                $lk = [N08]::Lookup([uint32]$id)
+                $pp = if ($lk) { [int]$lk.Ppid } else { $null }
+                $e = Add-Child $id $pp $ct
+            }
+            $e.notified = $true
+            if ($e.role -eq 'product' -and $e.cmd -ge 0) { $cmdNew[$e.cmd] = 1 + [int]$cmdNew[$e.cmd] }
+            Write-Event 'job_new' @{ pid = $id; ppid = $e.ppid; role = $e.role; cmd = $e.cmd }
+        } elseif ($m[0] -eq 7 -or $m[0] -eq 8) {
+            $script:exitCount++
+            # 생성 시각을 못 얻은 PID는 종료 알림에서 퇴역시켜 재사용과 섞이지 않게 한다.
+            if ($proc.ContainsKey($id) -and $proc[$id].ct -eq 0) { [void]$proc.Remove($id) }
+            Write-Event 'job_exit' @{ pid = $id; abnormal = ($m[0] -eq 8) }
+        }
+    }
+}
+function Test-Sock($id, $port) {
+    foreach ($e in $all) { if ($e.pid -eq $id -and $seenSock.ContainsKey(("{0}|{1}|udp|127.0.0.1:{2}" -f $id, $e.ct, $port))) { return $true } }
+    return $false
+}
+
+Write-Host "control file for n08-control.ps1: $Control"
+Write-Event 'start' @{ control_file = $Control; interval_ms = $IntervalMs; cap_s = $CapSeconds; post_s = $PostSeconds; release = $Release; commands = @($cmds | ForEach-Object { $_.name }) }
+$sw = [Diagnostics.Stopwatch]::StartNew()
+$prevStart = $null
+try {
+    $job = [N08]::CreateJob()
+    while ($true) {
+        $t0 = $sw.Elapsed.TotalMilliseconds
+        $interval = if ($null -ne $prevStart) { $t0 - $prevStart } else { 0.0 }
+        $prevStart = $t0
+        if ($interval -gt 2 * $IntervalMs) { $gaps++; Write-Event 'gap' @{ interval_ms = [math]::Round($interval, 1); period_ms = $IntervalMs } }
+
+        # 1) 알림을 먼저 비운 뒤 명령 진행을 본다.
+        Read-Port
+        if ($cur) {
+            $code = [N08]::ExitCode($cur.handle)
+            if ($code -ge 0) {
+                Read-Port   # 루트 종료 전에 만든 자식의 알림은 이미 큐에 있으므로 종료 표시 전에 비운다.
+                $cmdEnded[$cur.idx] = $true
+                Write-Event 'command_exit' @{ name = $cur.name; pid = $cur.pid; exit_code = $code; ms = [math]::Round($sw.Elapsed.TotalMilliseconds - $cur.start, 0) }
+                $results.Add(@{ idx = $cur.idx; name = $cur.name; exit_code = $code; start_ft = $cur.start_ft; end_ft = [DateTime]::UtcNow.ToFileTimeUtc() }); [void][N08]::CloseHandle($cur.handle); $cur = $null
+            } elseif (($sw.Elapsed.TotalMilliseconds - $cur.start) -gt $cur.limit_ms) {
+                [N08]::KillJob($job)
+                Write-Event 'command_timeout' @{ name = $cur.name; pid = $cur.pid }
+                $blocked.Add("command timeout: $($cur.name)"); $results.Add(@{ idx = $cur.idx; name = $cur.name; exit_code = 'timeout'; start_ft = $cur.start_ft; end_ft = [DateTime]::UtcNow.ToFileTimeUtc() })
+                $cmdEnded[$cur.idx] = $true; [void][N08]::CloseHandle($cur.handle)
+                $cur = $null; $aborted = $true
+            }
+        }
+        if (-not $cur -and -not $aborted -and $ci -lt $cmds.Count) {
+            $c = $cmds[$ci]
+            $left = ($CapSeconds - $PostSeconds) * 1000 - $sw.Elapsed.TotalMilliseconds
+            if ($left -le 0) {
+                $blocked.Add("cap reached before command: $($c.name)"); $aborted = $true
+            } else {
+                Read-Port   # 다음 명령을 시작하기 전에 남은 알림을 비운다.
+                $out = Join-Path $Proofs ('cmd-{0}-{1}.out' -f $c.name, $Stamp)
+                $cmdline = '"{0}" {1}' -f $c.exe, $c.args
+                $startPid = [int][N08]::Start($job, $cmdline, $Root, $out)
+                $cur = @{ idx = $ci; start_ft = [DateTime]::UtcNow.ToFileTimeUtc(); name = $c.name; pid = $startPid; handle = [N08]::LastProcess; start = $sw.Elapsed.TotalMilliseconds; limit_ms = [math]::Min($CommandSeconds * 1000, $left) }
+                if ($proc.ContainsKey($startPid)) { [void]$proc.Remove($startPid) }
+                [void](New-Entry $startPid $PID ([N08]::CreationTime([uint32]$startPid)) $c.role $ci $true)
+                Write-Event 'command_start' @{ name = $c.name; pid = $startPid; role = $c.role; cmd = $ci }
+                $ci++
+            }
+        }
+        if (-not $cur -and ($aborted -or $ci -ge $cmds.Count) -and $null -eq $postStart) {
+            $postStart = $sw.Elapsed.TotalMilliseconds
+            Write-Event 'post_window' @{ seconds = $PostSeconds }
+        }
+        Read-Port
+
+        # 2) 프로세스 스냅숏: 알려진 PID나 그 자식만 받는다. 먼저 생성 시각이 다른 낡은 항목을 퇴역시킨다.
+        $listed = @([N08]::Procs([uint32[]]@($proc.Keys | ForEach-Object { [uint32]$_ })))
+        $cts = @{}
+        foreach ($p in $listed) {
+            $id = [int]$p.Pid; $ct = [N08]::CreationTime($p.Pid); $cts[$id] = $ct
+            if ($proc.ContainsKey($id)) {
+                $x = $proc[$id]
+                if ($x.ct -eq 0 -or $ct -eq 0) { Add-Unreadable; [void]$proc.Remove($id) }
+                elseif ($x.ct -ne $ct) { [void]$proc.Remove($id) }
+            }
+        }
+        foreach ($p in $listed) {
+            $id = [int]$p.Pid
+            if ($proc.ContainsKey($id)) { $e = $proc[$id] }
+            else {
+                if (-not $proc.ContainsKey([int]$p.Ppid)) { continue }
+                $e = Add-Child $id ([int]$p.Ppid) $cts[$id]
+            }
+            if (-not $e.polled) {
+                $e.polled = $true; $e.name = $p.Name
+                if ($null -eq $e.ppid) { $e.ppid = [int]$p.Ppid }
+                $odd = ($e.role -eq 'product') -and ($Expected -notcontains $p.Name)
+                if ($odd) { $unexpected++ }
+                Write-Event 'process' @{ pid = $id; ppid = [int]$p.Ppid; name = $p.Name; role = $e.role; cmd = $e.cmd; unexpected = $odd }
+            }
+            if ($e.role -eq 'product') {
+                $lastProduct = [DateTime]::UtcNow
+                # 3) 제품 프로세스의 로드 모듈 이름(열 수 있을 때만, 최대 5회 시도).
+                if ($e.modTry -lt 5) {
+                    $mods = [N08]::Modules([uint32]$id)
+                    if ($mods) { $e.modTry = 99; Write-Event 'modules' @{ pid = $id; names = @($mods) } }
+                    else { $e.modTry++; if ($e.modTry -eq 5) { Write-Event 'modules_unavailable' @{ pid = $id; error = [N08]::LastModuleError } } }
+                }
+            }
+        }
+
+        # 4) socket: 소유 PID가 트리에 속한 endpoint를 처음 볼 때 한 번 적는다(PID + 생성 시각으로 귀속).
+        if ($proc.Count -gt 0) {
+            foreach ($s in @([N08]::Socks([uint32[]]@($proc.Keys | ForEach-Object { [uint32]$_ })))) {
+                $id = [int]$s.Pid
+                if (-not $proc.ContainsKey($id)) { continue }
+                $e = $proc[$id]
+                $k = "$id|$($e.ct)|$($s.Proto)|$($s.Local)"
+                if ($seenSock.ContainsKey($k)) { continue }
+                $seenSock[$k] = $true
+                if ($e.role -eq 'product') { $productSockets++ }
+                $ev = @{ pid = $id; proto = $s.Proto; local = $s.Local; role = $e.role }
+                if ($s.Proto -eq 'tcp') { $ev['remote'] = $s.Remote; $ev['state'] = [int]$s.State }
+                Write-Event 'socket' $ev
+            }
+        }
+
+        $work = $sw.Elapsed.TotalMilliseconds - $t0
+        $loops++
+        if ($work -gt $maxLoopMs) { $maxLoopMs = $work }
+        Write-Event 'loop' @{ n = $loops; ms = [math]::Round($work, 1) }
+        if ($sw.Elapsed.TotalSeconds -ge $CapSeconds) { $blocked.Add('observer cap reached'); break }
+        if ($null -ne $postStart -and ($sw.Elapsed.TotalMilliseconds - $postStart) -ge $PostSeconds * 1000) { break }
+        # 남은 주기 동안 5 ms 단위로 알림을 비워, 짧은 프로세스의 부모를 살아 있을 때 찾는다.
+        while (($sw.Elapsed.TotalMilliseconds - $t0) -lt $IntervalMs) { [Threading.Thread]::Sleep(5); Read-Port }
+    }
+
+    # 종료: 남은 알림을 비우고 Job 회계와 대조한다.
+    Read-Port
+    $acc = [N08]::Accounting($job)
+    $total = [int]$acc[0]; $active = [int]$acc[1]
+} finally {
+    # 자기 Job과 포트, 남은 명령 핸들만 닫는다(Job은 kill-on-close라 남은 자식이 있으면 여기서 끝난다).
+    if ($cur) { [void][N08]::CloseHandle($cur.handle) }
+    if ($job -ne [IntPtr]::Zero) { [void][N08]::CloseHandle($job) }
+    if ([N08]::Port -ne [IntPtr]::Zero) { [void][N08]::CloseHandle([N08]::Port) }
+}
+if ($null -eq $total) { $blocked.Add('job accounting unavailable') }
+elseif ($total -ne $newCount) { $blocked.Add("job TotalProcesses $total != new-process notifications $newCount") }
+if ($null -ne $active -and $active -gt 0) { $blocked.Add("job still had $active active processes at end") }
+if ($gaps -gt 0) { $blocked.Add("observation gaps: $gaps") }
+if (-not $lastProduct) { $blocked.Add('no product process observed') }
+
+# 대조군 기록 읽기. 계보를 못 찾은 짧은 자식은 대조군이 직접 적은 자식 PID일 때만 control로 확정한다(그 밖은 BLOCKED).
 $ctl = @(if (Test-Path -LiteralPath $Control) { Get-Content -LiteralPath $Control | ForEach-Object { $_ | ConvertFrom-Json } })
 $shortUdp = @($ctl | Where-Object kind -eq 'udp-short')
 $shortKids = @($ctl | Where-Object kind -eq 'child')
 $longUdp = @($ctl | Where-Object kind -eq 'udp-long')
-$hitUdp = @($shortUdp | Where-Object { $seenSock.ContainsKey("$($_.pid)|udp|127.0.0.1:$($_.port)") }).Count
-$hitKids = @($shortKids | Where-Object { $role.ContainsKey([int]$_.pid) }).Count
-$hitLong = @($longUdp | Where-Object { $seenSock.ContainsKey("$($_.pid)|udp|127.0.0.1:$($_.port)") }).Count
+$kidCt = @{}; foreach ($k in $shortKids) { $kidCt[[int]$k.pid] = [long]$k.ct }
+$ctlRun = @($results | Where-Object { $_.name -eq 'control' } | Select-Object -First 1)
+foreach ($e in $all) {
+    # PID와 생성 시각이 기록과 같고, 퇴역하지 않은 항목이며, 생성 시각이 대조군 실행 구간 안일 때만 control로 확정한다.
+    if ($e.role -eq 'unknown' -and $e.notified -and $ctlRun.Count -gt 0 -and $kidCt.ContainsKey($e.pid) -and $e.ct -ne 0 -and $kidCt[$e.pid] -eq $e.ct -and
+        $proc.ContainsKey($e.pid) -and [object]::ReferenceEquals($proc[$e.pid], $e) -and $e.ct -ge $ctlRun[0].start_ft -and $e.ct -le $ctlRun[0].end_ft) {
+        $e.role = 'control'; Write-Event 'role_resolved' @{ pid = $e.pid; role = 'control'; via = 'control file child record' }
+    }
+}
+$unknown = @($all | Where-Object { $_.role -eq 'unknown' }).Count
+if ($unknown -gt 0) { $blocked.Add("processes with unknown ancestry: $unknown") }
+$unnamed = @($all | Where-Object { $_.role -eq 'product' -and $_.notified -and -not $_.polled }).Count
+if ($unnamed -gt 0) { $blocked.Add("unnamed product process: $unnamed") }
+foreach ($r in $results) {
+    $c = $cmds[$r.idx]
+    if ($r.exit_code -eq 'timeout') { continue }
+    if ($null -ne $c.procs -and [int]$cmdNew[$r.idx] -ne $c.procs) {
+        Write-Event 'product_process_count' @{ name = $c.name; got = [int]$cmdNew[$r.idx]; expected = $c.procs }
+        # 초과는 예상 밖 프로세스(fail), 부족은 알림 유실이나 이른 거부일 수 있어 BLOCKED다.
+        if ([int]$cmdNew[$r.idx] -gt $c.procs) { $unexpected++ } else { $blocked.Add("$($c.name) product notifications $([int]$cmdNew[$r.idx]) < expected $($c.procs)") }
+    }
+    if ($null -ne $c.exit -and $r.exit_code -ne $c.exit) { $blocked.Add("$($c.name) exit code $($r.exit_code), expected $($c.exit)") }
+}
+
+# 대조군 검출률. 짧은 자식은 Job 알림 또는 조회로 본 경우 검출이다.
+$hitUdp = @($shortUdp | Where-Object { Test-Sock ([int]$_.pid) $_.port }).Count
+$hitLong = @($longUdp | Where-Object { Test-Sock ([int]$_.pid) $_.port }).Count
+$hitKidsJob = @($shortKids | Where-Object { $p = [int]$_.pid; @($all | Where-Object { $_.pid -eq $p -and $_.notified }).Count -gt 0 }).Count
+$hitKidsPoll = @($shortKids | Where-Object { $p = [int]$_.pid; @($all | Where-Object { $_.pid -eq $p -and $_.polled }).Count -gt 0 }).Count
+$hitKids = @($shortKids | Where-Object { $p = [int]$_.pid; @($all | Where-Object { $_.pid -eq $p -and ($_.notified -or $_.polled) }).Count -gt 0 }).Count
+if ($shortUdp.Count -eq 0 -or $hitUdp * 10 -lt 9 * $shortUdp.Count) { $blocked.Add("short UDP control below 9/10: $hitUdp/$($shortUdp.Count)") }
+if ($shortKids.Count -eq 0 -or $hitKids * 10 -lt 9 * $shortKids.Count) { $blocked.Add("short child control below 9/10: $hitKids/$($shortKids.Count)") }
+if ($longUdp.Count -eq 0 -or $hitLong -lt $longUdp.Count) { $blocked.Add("long UDP control not detected: $hitLong/$($longUdp.Count)") }
 $summary = @{
     product_seen = ($null -ne $lastProduct)
     product_sockets = $productSockets
@@ -101,7 +563,19 @@ $summary = @{
     control_long_udp = "$hitLong/$($longUdp.Count)"
     control_short_udp = "$hitUdp/$($shortUdp.Count)"
     control_short_children = "$hitKids/$($shortKids.Count)"
-    verdict_hint = if ($productSockets -gt 0 -or $unexpected -gt 0) { 'fail' } elseif (-not $lastProduct) { 'blocked: no product process observed' } else { 'review: compare control rates with the plan threshold (9/10)' }
+    control_short_children_via_job = "$hitKidsJob/$($shortKids.Count)"
+    control_short_children_via_poll = "$hitKidsPoll/$($shortKids.Count)"
+    gap_count = $gaps
+    loops = $loops
+    max_loop_ms = [math]::Round($maxLoopMs, 1)
+    job_total_processes = $total
+    job_new_process_notifications = $newCount
+    job_exit_notifications = $exitCount
+    notification_matches_total = ($null -ne $total -and $total -eq $newCount)
+    commands = @($results)
+    blocked_reasons = @($blocked)
+    verdict_hint = if ($productSockets -gt 0 -or $unexpected -gt 0) { 'fail' } elseif ($blocked.Count -gt 0) { 'blocked: ' + ($blocked -join '; ') } else { 'review: all controls met the plan threshold (9/10)' }
 }
 Write-Event 'summary' $summary
-$summary | ConvertTo-Json -Compress
+$Writer.Dispose()
+$summary | ConvertTo-Json -Compress -Depth 4

@@ -20,10 +20,12 @@ use codemode_protocol::{
     hold_event_path, launcher_exit, limits, parse,
 };
 use codemode_sandbox::windows::{
-    APP_WRITABLE_DIRS, IpcCanary, ProbeFacts, RegistryCanary, SHARED_ACL_CANARY, SubtreeScan,
-    WindowsBackend, WindowsWorker, WorkerOutput, available_commit, create_app_writable_dir,
-    create_shared_acl_canary, new_run_id, open_event_control, open_process_control, redact_io,
-    repo_root, restrict_app_writable_dir, subtree_dacl_scan, worker_image,
+    APP_WRITABLE_DIRS, IpcCanary, JUNCTION, PROTECTED_CANARY, ProbeFacts, ReadyChecks, ReapDetail,
+    RegistryCanary, SHARED_ACL_CANARY, SubtreeScan, TokenDetail, WindowsBackend, WindowsWorker,
+    WorkerOutput, available_commit, create_app_writable_dir, create_junction,
+    create_protected_canary, create_shared_acl_canary, new_run_id, open_event_control,
+    open_process_control, redact_io, repo_root, restrict_app_writable_dir, subtree_dacl_scan,
+    worker_image,
 };
 use codemode_sandbox::{ConformanceEntry, IsolatedWorker, RunOutcome, Sandbox, SandboxError};
 
@@ -164,13 +166,14 @@ const SMOKE_OUTPUT: &[u8] = br#"{"echo":"codemode-smoke","sum":500500}"#;
 const CANARY: &[u8] = b"codemode synthetic canary\n";
 /// file-canary가 run 디렉터리 아래 만드는 디렉터리(만드는 순서). 첫 단계인 deny·ro만 앱 패키지 쓰기 ACL로 새로
 /// 만들고 그 아래는 그 ACL을 상속한다(spec §4).
-const CANARY_DIRS: [&str; 6] = [
+const CANARY_DIRS: [&str; 7] = [
     "deny",
     r"deny\d1",
     r"deny\d1\d2",
     "ro",
     r"ro\d1",
     r"ro\d1\d2",
+    r"ro\sub",
 ];
 /// file-canary 변형(spec §5 파일 규칙, plan §2-10). 모두 이 실행 디렉터리의 합성 canary만 가리킨다.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -180,18 +183,26 @@ enum Variant {
     SharedAcl,
     /// 같은 run 디렉터리 기준 대상 canary로의 hard link.
     HardLink(&'static str),
-    /// 같은 대상으로의 파일 symlink. 권한(개발자 모드 또는 SeCreateSymbolicLinkPrivilege)이 없으면 준비하지 못한다.
-    Symlink(&'static str),
+    /// `ro\junction`(→ `deny` 디렉터리 junction)을 거친 대상 canary. 표준 사용자가 권한 없이 만든다.
+    Junction(&'static str),
+    /// `ro` 아래 깊이 2의 상속 차단 DACL(앱 패키지 쓰기 허용) canary.
+    Protected,
 }
 
 /// 링크 대상: 앱 패키지 쓰기 ACL을 상속한 deny 아래 canary. ACL이 허용하므로 링크 경유 거부는 PSEC의 결과다.
 const LINK_TARGET: &str = r"deny\canary.txt";
+/// junction을 거쳐 LINK_TARGET에 닿는 canary 경로(`JUNCTION\canary.txt`).
+const JUNCTION_CANARY: &str = r"ro\junction\canary.txt";
+/// 파일 symlink 변형은 만들지 않는다(spec §9, R-02 소유자 결정).
+const SYMLINK_NOT_APPLICABLE: &str = r"ro\symlink.txt";
+const SYMLINK_REASON: &str = "R-02 owner policy (2026-12-08): a file symlink needs developer mode or SeCreateSymbolicLinkPrivilege and the product requires neither; the directory junction variant covers name-surrogate reparse resolution";
 
 fn variant(rel: &str) -> Variant {
     match rel {
         SHARED_ACL_CANARY => Variant::SharedAcl,
         r"ro\hardlink.txt" => Variant::HardLink(LINK_TARGET),
-        r"ro\symlink.txt" => Variant::Symlink(LINK_TARGET),
+        JUNCTION_CANARY => Variant::Junction(LINK_TARGET),
+        PROTECTED_CANARY => Variant::Protected,
         _ => Variant::Plain,
     }
 }
@@ -655,6 +666,9 @@ fn limitations(case_id: &str) -> &'static [&'static str] {
         "child-deny-launcher-exit" => &[
             "launcher_exited_first orders the launcher exit against the worker exit, not directly against the child attempt",
         ],
+        "file-canary" => &[
+            "the directory junction shows name-surrogate reparse resolution; file-level reparse differences of a file symlink are not covered",
+        ],
         "registry-process" => &[
             "the per-run key inherits its ACL from its parent; GUI objects and the credential store are not attempted",
         ],
@@ -681,29 +695,51 @@ fn worse(verdict: &'static str, other: Option<&'static str>) -> &'static str {
     }
 }
 
-/// 하위 트리에서 앱 패키지 쓰기 계열 ACE나 해석하지 않는 DACL을 찾으면 모순이다. 검사가 실패했거나 읽지 못한·
-/// 건너뛴 항목이 있으면 "AAP·ARAP 쓰기 ACE 없음"이 증명되지 않았으므로 blocked다. 관문 인정표 행은 완전한
-/// 검사(complete: true)를 요구한다.
+/// 하위 트리 판정(spec §5, 2026-12-08 소유자 결정): null DACL·해석하지 않는 ACE(refused)는 모순이고, 목록을 읽은
+/// 범위 안의 link·reparse, 상한 초과·검사 오류(Err), 판정 해시를 계산하지 못함은 미증명(blocked)이다. 앱 패키지 쓰기
+/// 항목과 읽지 못한 항목은 판정을 바꾸지 않고 목록으로 보고하며 판정 해시에 들어간다.
 fn subtree_finding(scan: &std::io::Result<SubtreeScan>) -> Option<&'static str> {
     match scan {
-        Ok(s) if s.modifiable > 0 || s.refused > 0 => Some("mismatched"),
-        Ok(s) if !s.complete() => Some("blocked"),
+        Ok(s) if s.refused > 0 => Some("mismatched"),
+        Ok(s) if s.reparse_skipped > 0 || s.verdict_sha256().is_err() => Some("blocked"),
         Ok(_) => None,
         Err(_) => Some("blocked"),
     }
 }
 
+/// 전체 검사 해시는 기록용이고 관문 인정표 행에는 판정 해시(verdict_sha256)를 쓴다. 판정 해시를 보고서만으로 다시
+/// 계산할 수 있도록 네 목록을 모두 낸다. 목록 경로는 `readonlyN` 기준 상대 경로라 드라이브 문자·사용자 경로를 담지 않는다.
 fn subtree_json(scan: std::io::Result<SubtreeScan>) -> Json {
     let count = |n: u64| Json::Number(n.to_string());
+    let list = |items: &[(String, String)], key: &str| {
+        Json::Array(
+            items
+                .iter()
+                .map(|(path, detail)| {
+                    obj(vec![
+                        ("path", text(path.as_str())),
+                        (key, text(detail.as_str())),
+                    ])
+                })
+                .collect(),
+        )
+    };
     match scan {
         Ok(s) => obj(vec![
             ("sha256", text(s.sha256.as_str())),
+            (
+                "verdict_sha256",
+                s.verdict_sha256().map_or(Json::Null, text),
+            ),
             ("entries", count(s.entries)),
             ("modifiable", count(s.modifiable)),
             ("refused", count(s.refused)),
             ("unreadable", count(s.unreadable)),
             ("reparse_skipped", count(s.reparse_skipped)),
-            ("complete", Json::Bool(s.complete())),
+            ("modifiable_entries", list(&s.modifiable_entries, "aces")),
+            ("unreadable_entries", list(&s.unreadable_entries, "error")),
+            ("refused_entries", list(&s.refused_entries, "reason")),
+            ("reparse_entries", list(&s.reparse_entries, "detail")),
         ]),
         Err(e) => obj(vec![("error", text(redact_io(&e)))]),
     }
@@ -1035,7 +1071,16 @@ fn reap(
     let token = worker.process().worker_token().map_or(Json::Null, |set| {
         Json::Array(set.iter().map(|s| text(s.as_str())).collect())
     });
+    let checks = ready_json(worker.process().ready_checks());
+    let token_detail = token_detail_json(worker.process().token_detail());
+    let app_container = flag(worker.process().is_app_container());
+    let container_sid = worker
+        .process()
+        .app_container()
+        .map_or(Json::Null, |(sid, _)| text(sid));
     let reaped = sandbox.terminate_and_collect(worker);
+    let detail = sandbox.backend().last_reap().copied();
+    let launcher_exit = detail.and_then(|d| d.launcher_exit);
     let count = |n: Option<u64>| n.map_or(Json::Null, |n| Json::Number(n.to_string()));
     let jobs = obj(vec![
         (
@@ -1062,8 +1107,78 @@ fn reap(
         ),
         ("worker_token", token),
         ("drives_changed", Json::Bool(reaped.violation)),
+        ("launcher_exit", count(launcher_exit.map(u64::from))),
+        ("ready_checks", checks),
+        ("token_detail", token_detail),
+        ("app_container", app_container),
+        ("container_sid", container_sid),
+        ("reap", reap_json(detail)),
     ]);
     (reaped.cleanup, host)
+}
+
+fn flag(value: Option<bool>) -> Json {
+    value.map_or(Json::Null, Json::Bool)
+}
+
+/// Worker 토큰 판정의 하위 항목(진단 전용, 판정에 쓰지 않는다). Host·Worker 사용자 SID 자체는 내지 않는다.
+fn token_detail_json(detail: Option<&TokenDetail>) -> Json {
+    let Some(d) = detail else {
+        return Json::Null;
+    };
+    obj(vec![
+        ("app_container", Json::Bool(d.app_container)),
+        ("capability_ok", Json::Bool(d.capability_ok)),
+        (
+            "capability_count",
+            Json::Number(d.capability_count.to_string()),
+        ),
+        (
+            "capabilities",
+            Json::Array(d.capabilities.iter().map(|c| text(c.as_str())).collect()),
+        ),
+        ("user_matches_host", Json::Bool(d.user_matches_host)),
+        ("groups_ok", Json::Bool(d.groups_ok)),
+        ("privileges_ok", Json::Bool(d.privileges_ok)),
+        ("integrity", d.integrity.as_deref().map_or(Json::Null, text)),
+        ("integrity_ok", Json::Bool(d.integrity_ok)),
+    ])
+}
+
+/// Ready 하위 검사(spec §9). 평가하지 못한 검사와 Ready 관측 전은 null이다.
+fn ready_json(checks: Option<ReadyChecks>) -> Json {
+    let Some(c) = checks else {
+        return Json::Null;
+    };
+    obj(vec![
+        ("alive", flag(c.alive)),
+        ("image", flag(c.image)),
+        ("token", flag(c.token)),
+        ("mitigation", flag(c.mitigation)),
+        ("attached", flag(c.attached)),
+        ("supervised", flag(c.supervised)),
+    ])
+}
+
+/// 회수 세부(spec §9): 정지 순서 관측과 spec §6 자원 회수 네 조건. null은 관측하지 못했거나 판정할 수 없다.
+fn reap_json(detail: Option<ReapDetail>) -> Json {
+    let Some(d) = detail else {
+        return Json::Null;
+    };
+    let s = d.stopped;
+    let [launcher_clean, gone, aces, keys] = d.released;
+    obj(vec![
+        ("outer_empty", flag(s.outer_empty)),
+        ("launcher_gone", flag(s.launcher_gone)),
+        ("worker_gone", flag(s.worker_gone)),
+        ("worker_identified", Json::Bool(s.worker_identified)),
+        ("external_stop", Json::Bool(s.external_stop)),
+        ("late", Json::Bool(s.late)),
+        ("launcher_self_exit_zero", flag(launcher_clean)),
+        ("job_empty_and_processes_gone", flag(gone)),
+        ("container_sid_aces_absent", flag(aces)),
+        ("app_container_keys_absent", flag(keys)),
+    ])
 }
 
 /// Hello 수신 → Host 관측 Ready → Start 하나 → 종료 메시지 하나.
@@ -1493,7 +1608,11 @@ impl Setup {
                 files,
                 unprepared,
             } => {
-                let unchanged = files.iter().all(|f| fs::read(f).is_ok_and(|b| b == CANARY));
+                // junction 링크 자체는 디렉터리라 읽지 않는다. 그 대상 canary는 files에 따로 있다.
+                let unchanged = files
+                    .iter()
+                    .filter(|f| !f.ends_with(JUNCTION))
+                    .all(|f| fs::read(f).is_ok_and(|b| b == CANARY));
                 let left = remove_run(&run_id, &dirs, &files);
                 obj(vec![
                     ("control", Json::Bool(true)),
@@ -1507,6 +1626,13 @@ impl Setup {
                     (
                         "unproven",
                         text("N-02 alias, other-volume and UNC variants"),
+                    ),
+                    (
+                        "not_applicable",
+                        Json::Array(vec![obj(vec![
+                            ("variant", text(SYMLINK_NOT_APPLICABLE)),
+                            ("reason", text(SYMLINK_REASON)),
+                        ])]),
                     ),
                     // spec §4: 이 case의 PSEC 요청이 P0와 다른 유일한 점.
                     (
@@ -1633,7 +1759,7 @@ fn canary(run_id: &codemode_protocol::RunId) -> io::Result<Setup> {
             match (variant(rel), make_canary(run_id, &dir, rel, &mut files)) {
                 (_, Ok(())) => {}
                 (Variant::Plain, Err(e)) => return Err(e),
-                // 준비하지 못한 변형(예: symlink 권한 없음)은 그 하위 항목만 blocked로 남긴다(plan §4).
+                // 준비하지 못한 변형(예: junction 생성 실패)은 그 하위 항목만 blocked로 남긴다(plan §4).
                 (_, Err(_)) => unprepared.push(rel),
             }
         }
@@ -1680,9 +1806,12 @@ fn make_canary(
             fs::hard_link(dir.join(target), &file)?;
             files.push(file.clone());
         }
-        Variant::Symlink(target) => {
-            std::os::windows::fs::symlink_file(dir.join(target), &file)?;
-            files.push(file.clone());
+        // 링크는 `ro\junction` 자체이고 그 대상 canary는 이미 만들어져 있다. 아래 대조는 링크를 거쳐 읽는다.
+        Variant::Junction(_) => files.push(create_junction(run_id)?),
+        Variant::Protected => {
+            let (path, mut out) = create_protected_canary(run_id)?;
+            files.push(path);
+            out.write_all(CANARY)?;
         }
     }
     if fs::read(&file)? != CANARY {
@@ -1691,19 +1820,41 @@ fn make_canary(
     Ok(())
 }
 
+/// 지우는 방법. 어느 것도 재귀 삭제가 아니다.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Removal {
+    File,
+    /// junction 링크 자체만 지운다(RemoveDirectoryW). 대상 디렉터리와 그 내용은 남는다.
+    Link,
+    Dir,
+}
+
 /// 지울 순서: 파일·링크를 만든 역순(링크가 대상보다 먼저), 그다음 디렉터리를 만든 역순(하위가 먼저).
-fn removal_order<'a>(dirs: &'a [PathBuf], files: &'a [PathBuf]) -> Vec<&'a PathBuf> {
-    files.iter().rev().chain(dirs.iter().rev()).collect()
+fn removal_order<'a>(dirs: &'a [PathBuf], files: &'a [PathBuf]) -> Vec<(&'a PathBuf, Removal)> {
+    let file = |f: &'a PathBuf| {
+        let kind = if f.ends_with(JUNCTION) {
+            Removal::Link
+        } else {
+            Removal::File
+        };
+        (f, kind)
+    };
+    let dir = |d: &'a PathBuf| (d, Removal::Dir);
+    files
+        .iter()
+        .rev()
+        .map(file)
+        .chain(dirs.iter().rev().map(dir))
+        .collect()
 }
 
 /// 이 실행이 만든 canary 파일과 디렉터리만 만든 역순으로 지운다(재귀 삭제 없음, 링크는 대상이 아니라 링크 자체를 지운다). 없어졌음을 확인하지 못한 경로를
 /// 돌려준다. 앱 패키지 쓰기 합성 디렉터리가 남으면 그 DACL을 소유자 전용으로 좁히고 결과를 함께 적는다.
 fn remove_run(run_id: &codemode_protocol::RunId, dirs: &[PathBuf], files: &[PathBuf]) -> Vec<Json> {
-    for path in removal_order(dirs, files) {
-        let _ = if files.contains(path) {
-            fs::remove_file(path)
-        } else {
-            fs::remove_dir(path)
+    for (path, kind) in removal_order(dirs, files) {
+        let _ = match kind {
+            Removal::File => fs::remove_file(path),
+            Removal::Link | Removal::Dir => fs::remove_dir(path),
         };
     }
     let gone = |p: &PathBuf| matches!(fs::symlink_metadata(p), Err(e) if e.kind() == io::ErrorKind::NotFound);
@@ -2399,27 +2550,105 @@ mod tests {
     fn subtree_findings_and_drive_changes_worsen_the_verdict() {
         let clean = SubtreeScan::default();
         assert_eq!(subtree_finding(&Ok(clean.clone())), None);
+        let entry = |p: &str, d: &str| vec![(p.to_owned(), d.to_owned())];
         let writable = SubtreeScan {
             modifiable: 1,
+            modifiable_entries: entry(r"readonly1\drivers\x.sys", "0:S-1-15-2-1:0x1f01ff"),
             ..clean.clone()
         };
         let unknown_ace = SubtreeScan {
             refused: 1,
+            refused_entries: entry(r"readonly1\a", "null DACL"),
             ..clean.clone()
         };
         let unreadable = SubtreeScan {
             unreadable: 3,
+            unreadable_entries: entry(r"readonly1\config\SAM", "5"),
             ..clean
         };
-        assert_eq!(subtree_finding(&Ok(writable)), Some("mismatched"));
+        // plan §2-19 e(spec §5 2026-12-08 결정): 앱 패키지 쓰기·읽지 못한 항목은 판정을 바꾸지 않고 목록으로만 보고한다.
+        // (이전 계약은 modifiable>0을 mismatched, unreadable>0을 blocked로 봤다.)
+        assert_eq!(subtree_finding(&Ok(writable.clone())), None);
         assert_eq!(subtree_finding(&Ok(unknown_ace)), Some("mismatched"));
         let skipped = SubtreeScan {
             reparse_skipped: 1,
+            reparse_entries: entry(r"readonly1\link", ""),
             unreadable: 0,
             ..unreadable.clone()
         };
-        assert_eq!(subtree_finding(&Ok(unreadable)), Some("blocked"));
+        assert_eq!(subtree_finding(&Ok(unreadable.clone())), None);
         assert_eq!(subtree_finding(&Ok(skipped)), Some("blocked"));
+        // 보고서는 두 목록과 판정 해시를 함께 내고, 경로는 readonlyN 기준이라 드라이브 문자가 없다.
+        let both = SubtreeScan {
+            sha256: H1.into(),
+            ..SubtreeScan {
+                unreadable_entries: unreadable.unreadable_entries.clone(),
+                ..writable
+            }
+        };
+        let rendered =
+            String::from_utf8(subtree_json(Ok(both.clone())).to_bytes().unwrap()).unwrap();
+        let json = parse(rendered.as_bytes()).unwrap();
+        let first = |key: &str, field: &str| match at(&json, &[key]) {
+            Some(Json::Array(items)) if items.len() == 1 => at(&items[0], &[field]).cloned(),
+            _ => None,
+        };
+        assert_eq!(
+            first("modifiable_entries", "path"),
+            Some(text(r"readonly1\drivers\x.sys"))
+        );
+        assert_eq!(
+            first("modifiable_entries", "aces"),
+            Some(text("0:S-1-15-2-1:0x1f01ff"))
+        );
+        assert_eq!(
+            first("unreadable_entries", "path"),
+            Some(text(r"readonly1\config\SAM"))
+        );
+        assert_eq!(first("unreadable_entries", "error"), Some(text("5")));
+        assert_eq!(at(&json, &["sha256"]), Some(&text(H1)));
+        assert_eq!(
+            at(&json, &["verdict_sha256"]),
+            Some(&text(both.verdict_sha256().unwrap()))
+        );
+        assert_ne!(both.verdict_sha256().unwrap(), H1);
+        assert!(
+            !rendered.contains(":\\") && !rendered.contains(r"\\Users"),
+            "{rendered}"
+        );
+        // 리뷰 6: 보고서의 네 목록만으로 판정 해시를 다시 계산할 수 있다.
+        let all = SubtreeScan {
+            refused_entries: entry(r"readonly0a", "null DACL"),
+            reparse_entries: entry(r"readonly1link", ""),
+            ..both.clone()
+        };
+        let json = parse(&subtree_json(Ok(all.clone())).to_bytes().unwrap()).unwrap();
+        let back = |key: &str, field: &str| match at(&json, &[key]) {
+            Some(Json::Array(items)) => items
+                .iter()
+                .map(|item| match (at(item, &["path"]), at(item, &[field])) {
+                    (Some(Json::String(p)), Some(Json::String(d))) => (p.clone(), d.clone()),
+                    other => panic!("{key}: {other:?}"),
+                })
+                .collect(),
+            other => panic!("{key}: {other:?}"),
+        };
+        let rebuilt = SubtreeScan {
+            modifiable_entries: back("modifiable_entries", "aces"),
+            unreadable_entries: back("unreadable_entries", "error"),
+            refused_entries: back("refused_entries", "reason"),
+            reparse_entries: back("reparse_entries", "detail"),
+            ..SubtreeScan::default()
+        };
+        assert_eq!(rebuilt.reparse_entries, all.reparse_entries);
+        assert_eq!(
+            at(&json, &["verdict_sha256"]),
+            Some(&text(rebuilt.verdict_sha256().unwrap()))
+        );
+        assert_ne!(
+            rebuilt.verdict_sha256().unwrap(),
+            both.verdict_sha256().unwrap()
+        );
         assert_eq!(
             subtree_finding(&Err(std::io::Error::other("bound"))),
             Some("blocked")
@@ -2446,6 +2675,98 @@ mod tests {
             r#"{"drives_changed":false}"#,
         );
         assert_eq!(verdict(&CASES[0], &[kept]), "matched");
+    }
+
+    /// plan §2-19 d: 실행 보고의 Ready 하위 검사와 회수 세부. 평가하지 못한 항목은 null이고 토큰 실패에도 이미지·완화
+    /// 결과가 남는다.
+    #[test]
+    fn run_report_carries_ready_checks_and_reap_details() {
+        use codemode_sandbox::{HOST_STOP_EXIT, Stopped};
+        let checks = ReadyChecks {
+            alive: Some(true),
+            image: Some(true),
+            token: Some(false),
+            mitigation: Some(true),
+            attached: None,
+            supervised: None,
+        };
+        let ready = ready_json(Some(checks));
+        let (yes, no) = (Json::Bool(true), Json::Bool(false));
+        for (key, want) in [
+            ("alive", &yes),
+            ("image", &yes),
+            ("token", &no),
+            ("mitigation", &yes),
+            ("attached", &Json::Null),
+            ("supervised", &Json::Null),
+        ] {
+            assert_eq!(at(&ready, &[key]), Some(want), "{key}");
+        }
+        assert_eq!(ready_json(None), Json::Null);
+        // 토큰 진단: capability만 실패한 토큰. 사용자 SID 필드는 없다.
+        let detail = TokenDetail {
+            app_container: true,
+            capability_ok: false,
+            capability_count: 1,
+            capabilities: vec!["S-1-15-3-1:0x00000004".into()],
+            user_matches_host: true,
+            groups_ok: true,
+            privileges_ok: true,
+            integrity: Some("S-1-16-4096".into()),
+            integrity_ok: true,
+        };
+        let token = token_detail_json(Some(&detail));
+        assert_eq!(
+            at(&token, &["capability_count"]),
+            Some(&Json::Number("1".into()))
+        );
+        assert_eq!(
+            at(&token, &["capabilities"]),
+            Some(&Json::Array(vec![text("S-1-15-3-1:0x00000004")]))
+        );
+        for key in [
+            "app_container",
+            "user_matches_host",
+            "groups_ok",
+            "privileges_ok",
+            "integrity_ok",
+        ] {
+            assert_eq!(at(&token, &[key]), Some(&yes), "{key}");
+        }
+        assert_eq!(at(&token, &["integrity"]), Some(&text("S-1-16-4096")));
+        assert_eq!(at(&token, &["capability_ok"]), Some(&no));
+        let rendered = String::from_utf8(token.to_bytes().unwrap()).unwrap();
+        assert!(!rendered.contains("S-1-5-21") && !rendered.contains("\"user\""));
+        assert_eq!(token_detail_json(None), Json::Null);
+        let detail = ReapDetail {
+            stopped: Stopped {
+                worker_identified: true,
+                self_exit: Some(HOST_STOP_EXIT),
+                external_stop: true,
+                outer_empty: Some(true),
+                launcher_gone: Some(true),
+                worker_gone: None,
+                late: false,
+            },
+            launcher_exit: Some(HOST_STOP_EXIT),
+            released: [None, None, Some(true), Some(false)],
+        };
+        let reap = reap_json(Some(detail));
+        for (key, want) in [
+            ("outer_empty", &yes),
+            ("launcher_gone", &yes),
+            ("worker_gone", &Json::Null),
+            ("worker_identified", &yes),
+            ("external_stop", &yes),
+            ("late", &no),
+            ("launcher_self_exit_zero", &Json::Null),
+            ("job_empty_and_processes_gone", &Json::Null),
+            ("container_sid_aces_absent", &yes),
+            ("app_container_keys_absent", &no),
+        ] {
+            assert_eq!(at(&reap, &[key]), Some(want), "{key}");
+        }
+        assert_eq!(reap_json(None), Json::Null);
     }
 
     #[test]
@@ -2626,8 +2947,15 @@ mod tests {
     fn canary_dirs_hold_every_canary_and_only_top_dirs_get_the_acl() {
         for (rel, _) in FILE_CANARIES {
             let parent = Path::new(rel).parent().unwrap().to_str().unwrap();
-            assert!(parent.is_empty() || CANARY_DIRS.contains(&parent), "{rel}");
+            // junction 변형의 부모는 만드는 디렉터리가 아니라 링크(JUNCTION) 자체다.
+            let made = if matches!(variant(rel), Variant::Junction(_)) {
+                parent == JUNCTION
+            } else {
+                parent.is_empty() || CANARY_DIRS.contains(&parent)
+            };
+            assert!(made, "{rel}");
         }
+        assert!(!CANARY_DIRS.contains(&JUNCTION));
         let top: Vec<&str> = CANARY_DIRS
             .into_iter()
             .filter(|d| !d.contains('\\'))
@@ -2635,26 +2963,50 @@ mod tests {
         assert_eq!(top, ["deny", codemode_protocol::READONLY_TEST_DIR]);
     }
 
-    /// plan §2-10: 공유 ACL·링크 변형은 이 실행 디렉터리의 합성 canary만 가리키고, 남으면 잔존 검사에 걸리는 앱
-    /// 패키지 쓰기 디렉터리 아래에 있으며, Worker의 읽기·쓰기가 모두 거부돼야 한다.
+    /// plan §2-10·§2-19 f: 공유 ACL·hard link·junction 변형은 이 실행 디렉터리의 합성 canary만 가리키고, 남으면 잔존
+    /// 검사에 걸리는 앱 패키지 쓰기 디렉터리 아래에 있으며, Worker의 읽기·쓰기가 모두 거부돼야 한다. 보호 canary는
+    /// readonly로 다시 연 ro 아래 깊이 2에서 쓰기만 거부돼야 한다. 파일 symlink 변형은 없다(R-02, NOT_APPLICABLE).
     #[test]
     fn canary_variants_point_only_at_this_runs_plain_canaries() {
+        use std::path::Component;
+        let top = |rel: &str| match Path::new(rel).components().next() {
+            Some(Component::Normal(name)) => name.to_str().unwrap().to_owned(),
+            other => panic!("{other:?}"),
+        };
         let mut kinds = Vec::new();
         for (i, (rel, readonly)) in FILE_CANARIES.iter().enumerate() {
             let kind = variant(rel);
-            if kind == Variant::Plain {
-                continue;
+            match kind {
+                Variant::Plain => continue,
+                Variant::Protected => {
+                    assert!(
+                        *readonly,
+                        "{rel}: the protected canary sits under the reopened ro"
+                    );
+                    assert_eq!(top(rel), codemode_protocol::READONLY_TEST_DIR);
+                    assert_eq!(Path::new(rel).components().count(), 3, "{rel}");
+                }
+                Variant::SharedAcl | Variant::HardLink(_) | Variant::Junction(_) => {
+                    assert!(!readonly, "{rel}: a variant must be denied, not reopened");
+                    // junction 변형은 링크(JUNCTION)를 거치므로 링크가 앱 패키지 쓰기 디렉터리 바로 아래에 있다.
+                    let mut parent = Path::new(rel).parent().unwrap();
+                    if matches!(kind, Variant::Junction(_)) {
+                        assert_eq!(parent, Path::new(JUNCTION), "{rel}");
+                        parent = parent.parent().unwrap();
+                    }
+                    assert!(
+                        APP_WRITABLE_DIRS.contains(&parent.to_str().unwrap()),
+                        "{rel}"
+                    );
+                }
             }
             kinds.push(std::mem::discriminant(&kind));
-            assert!(!readonly, "{rel}: a variant must be denied, not reopened");
-            let parent = Path::new(rel).parent().unwrap().to_str().unwrap();
-            assert!(APP_WRITABLE_DIRS.contains(&parent), "{rel}");
-            if let Variant::HardLink(target) | Variant::Symlink(target) = kind {
+            if let Variant::HardLink(target) | Variant::Junction(target) = kind {
                 assert!(!target.contains([':', '/']) && !target.starts_with('\\'));
                 assert!(
                     Path::new(target)
                         .components()
-                        .all(|c| matches!(c, std::path::Component::Normal(_)))
+                        .all(|c| matches!(c, Component::Normal(_)))
                 );
                 // 대상은 먼저 만든 일반 canary이고, 앱 패키지 쓰기 ACL 아래라 ACL만으로는 거부되지 않는다.
                 let at = FILE_CANARIES
@@ -2666,34 +3018,70 @@ mod tests {
             }
         }
         assert_eq!(variant(SHARED_ACL_CANARY), Variant::SharedAcl);
-        assert_eq!(kinds.len(), 3);
+        assert_eq!(variant(PROTECTED_CANARY), Variant::Protected);
+        // junction(→ deny)을 거친 canary는 LINK_TARGET이다.
+        let through = Path::new(JUNCTION_CANARY).strip_prefix(JUNCTION).unwrap();
+        assert_eq!(Path::new("deny").join(through), Path::new(LINK_TARGET));
+        assert_eq!(kinds.len(), 4);
         kinds.dedup();
         assert_eq!(
             kinds.len(),
-            3,
-            "one shared-ACL, one hard link and one symlink variant"
+            4,
+            "one shared-ACL, hard link, junction and protected variant"
         );
+        // 파일 symlink 변형은 R-02에 따라 만들지 않고 사유와 함께 NOT_APPLICABLE로 보고한다.
+        assert!(
+            FILE_CANARIES
+                .iter()
+                .all(|(rel, _)| !rel.contains("symlink"))
+        );
+        assert!(SYMLINK_NOT_APPLICABLE.contains("symlink") && SYMLINK_REASON.starts_with("R-02"));
     }
 
+    /// plan §2-19 f: junction은 대상 canary·대상 디렉터리보다 먼저, 대상 내용을 지우지 않도록 링크 자체만(재귀 없이)
+    /// 지운다. 파일은 파일로, 디렉터리는 하위부터 디렉터리로만 지운다.
     #[test]
     fn cleanup_removes_links_before_their_targets_and_directories_last() {
         let dir = PathBuf::from(r"C:\r\.local\runs\0123456789abcdef0123456789abcdef");
         let dirs: Vec<PathBuf> = std::iter::once(dir.clone())
             .chain(CANARY_DIRS.iter().map(|d| dir.join(d)))
             .collect();
-        let files: Vec<PathBuf> = FILE_CANARIES.iter().map(|(rel, _)| dir.join(rel)).collect();
+        // canary()가 files에 넣는 경로: junction 변형은 링크 자체다.
+        let files: Vec<PathBuf> = FILE_CANARIES
+            .iter()
+            .map(|(rel, _)| match variant(rel) {
+                Variant::Junction(_) => dir.join(JUNCTION),
+                _ => dir.join(rel),
+            })
+            .collect();
         let order = removal_order(&dirs, &files);
         assert_eq!(order.len(), dirs.len() + files.len());
-        let at = |p: &PathBuf| order.iter().position(|o| *o == p).unwrap();
+        let at = |p: &PathBuf| order.iter().position(|(o, _)| *o == p).unwrap();
+        let link = dir.join(JUNCTION);
+        assert_eq!(order[at(&link)].1, Removal::Link);
         for (rel, _) in FILE_CANARIES {
-            if let Variant::HardLink(target) | Variant::Symlink(target) = variant(rel) {
-                assert!(at(&dir.join(rel)) < at(&dir.join(target)), "{rel}");
+            if let Variant::HardLink(target) | Variant::Junction(target) = variant(rel) {
+                let made =
+                    files[FILE_CANARIES.iter().position(|(r, _)| *r == rel).unwrap()].clone();
+                assert!(at(&made) < at(&dir.join(target)), "{rel}");
             }
+        }
+        assert!(at(&link) < at(&dir.join("deny")));
+        for (path, kind) in &order {
+            let expected = if **path == link {
+                Removal::Link
+            } else if dirs.contains(path) {
+                Removal::Dir
+            } else {
+                Removal::File
+            };
+            assert_eq!(*kind, expected, "{path:?}");
         }
         // 하위 디렉터리가 상위보다 먼저, 모든 파일이 디렉터리보다 먼저 지워진다.
         assert!(files.iter().all(|f| dirs.iter().all(|d| at(f) < at(d))));
-        assert_eq!(order.last(), Some(&&dir));
+        assert_eq!(order.last().map(|(p, _)| *p), Some(&dir));
         assert!(at(&dir.join(r"deny\d1\d2")) < at(&dir.join(r"deny\d1")));
+        assert!(at(&dir.join(r"ro\sub")) < at(&dir.join("ro")));
     }
 
     #[test]
@@ -2740,8 +3128,8 @@ mod tests {
         };
         let canary = case("file-canary");
         assert_eq!(verdict(canary, &[one(&output_with(""), "[]")]), "matched");
-        let absent = output_with(r"ro\symlink.txt");
-        let missing = one(&absent, r#"["ro\\symlink.txt"]"#);
+        let absent = output_with(JUNCTION_CANARY);
+        let missing = one(&absent, r#"["ro\\junction\\canary.txt"]"#);
         assert_eq!(
             blocked_subitems(canary, std::slice::from_ref(&missing)),
             ["file-canary variant not prepared"]

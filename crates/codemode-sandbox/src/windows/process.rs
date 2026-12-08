@@ -14,14 +14,14 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::{
-    GetTokenInformation, LUID_AND_ATTRIBUTES, LookupPrivilegeNameW, PSID, SID_AND_ATTRIBUTES,
-    TOKEN_APPCONTAINER_INFORMATION, TOKEN_GROUPS, TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL,
-    TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER, TokenAppContainerSid, TokenCapabilities,
-    TokenGroups, TokenIntegrityLevel, TokenIsAppContainer, TokenPrivileges, TokenSessionId,
-    TokenUser,
+    DeriveCapabilitySidsFromName, GetTokenInformation, LUID_AND_ATTRIBUTES, LookupPrivilegeNameW,
+    PSID, SID_AND_ATTRIBUTES, TOKEN_APPCONTAINER_INFORMATION, TOKEN_GROUPS,
+    TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL, TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER,
+    TokenAppContainerSid, TokenCapabilities, TokenGroups, TokenIntegrityLevel, TokenIsAppContainer,
+    TokenPrivileges, TokenSessionId, TokenUser,
 };
 use windows_sys::Win32::System::SystemServices::{
-    SE_GROUP_INTEGRITY, SE_GROUP_LOGON_ID, SE_GROUP_USE_FOR_DENY_ONLY,
+    SE_GROUP_ENABLED, SE_GROUP_INTEGRITY, SE_GROUP_LOGON_ID, SE_GROUP_USE_FOR_DENY_ONLY,
 };
 use windows_sys::Win32::System::Threading::{
     GetExitCodeProcess, GetProcessMitigationPolicy, GetProcessTimes, OpenProcess, OpenProcessToken,
@@ -71,6 +71,8 @@ const WORKER_ACCESS: u32 =
 pub struct TokenFacts {
     pub app_container: bool,
     pub capabilities: u32,
+    /// (capability SID 문자열, SE_GROUP_* 속성). 진단 보고용이다.
+    pub capability_sids: Vec<(String, u32)>,
     pub user: String,
     /// (SID 문자열, SE_GROUP_* 속성).
     pub groups: Vec<(String, u32)>,
@@ -81,14 +83,34 @@ pub struct TokenFacts {
 }
 
 impl TokenFacts {
-    /// AppContainer, capability 0개, 그룹·권한이 허용 목록 안, 무결성 Low 이하, 사용자가 Host와 같다.
-    pub fn acceptable(&self, host_user: &str) -> bool {
+    /// AppContainer, capability는 실행마다 계산한 `AgenticAppContainer` SID(capability) 하나뿐이고 속성은 활성만,
+    /// 그룹·권한이 허용 목록 안, 무결성 Low 이하, 사용자가 Host와 같다(spec §3). SID 계산에 실패했으면(None) 거부다.
+    pub fn acceptable(&self, host_user: &str, capability: Option<&str>) -> bool {
         self.app_container
-            && self.capabilities == 0
+            && capability_ok(self.capabilities, &self.capability_sids, capability)
             && self.user == host_user
-            && groups_allowed(&self.groups)
+            && groups_allowed(&self.groups, host_user)
             && privileges_allowed(&self.privileges)
             && integrity_ok(self.integrity.as_deref())
+    }
+
+    /// acceptable의 하위 항목(진단 보고용). 사용자 SID 자체는 담지 않는다. 판정은 acceptable만 한다.
+    pub fn detail(&self, host_user: &str, capability: Option<&str>) -> TokenDetail {
+        TokenDetail {
+            app_container: self.app_container,
+            capability_ok: capability_ok(self.capabilities, &self.capability_sids, capability),
+            capability_count: self.capabilities,
+            capabilities: self
+                .capability_sids
+                .iter()
+                .map(|(sid, attrs)| format!("{sid}:{attrs:#010x}"))
+                .collect(),
+            user_matches_host: self.user == host_user,
+            groups_ok: groups_allowed(&self.groups, host_user),
+            privileges_ok: privileges_allowed(&self.privileges),
+            integrity: self.integrity.clone(),
+            integrity_ok: integrity_ok(self.integrity.as_deref()),
+        }
     }
 
     /// [D-4] 행과 대조하는 그룹·권한 집합. 속성을 포함하고 실행마다 바뀌는 로그온 SID는 뺀다. 정렬한 문자열이다.
@@ -102,10 +124,79 @@ impl TokenFacts {
             .privileges
             .iter()
             .map(|(name, attrs)| format!("privilege:{name}:{attrs:#010x}"));
-        let mut set: Vec<String> = groups.chain(privileges).collect();
+        let capabilities = self
+            .capability_sids
+            .iter()
+            .map(|(sid, attrs)| format!("capability:{sid}:{attrs:#010x}"));
+        let mut set: Vec<String> = groups.chain(privileges).chain(capabilities).collect();
         set.sort();
         set
     }
+}
+
+/// Worker 토큰 판정의 하위 항목(conformance 실행 보고의 token_detail). capability SID는 이름에서 나온 값이다.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct TokenDetail {
+    pub app_container: bool,
+    /// capability가 계산한 `AgenticAppContainer` SID 하나·속성 활성뿐이다.
+    pub capability_ok: bool,
+    pub capability_count: u32,
+    /// "SID:0x속성" 문자열.
+    pub capabilities: Vec<String>,
+    pub user_matches_host: bool,
+    pub groups_ok: bool,
+    pub privileges_ok: bool,
+    pub integrity: Option<String>,
+    pub integrity_ok: bool,
+}
+
+/// PSEC가 모든 컨테이너 토큰에 붙이는 capability 이름(spec §3).
+pub const AGENTIC_CAPABILITY: &str = "AgenticAppContainer";
+
+/// capability가 정확히 하나이고 그 SID가 expected, 속성이 활성(0x4)뿐이다. expected가 없으면(계산 실패) 거짓이다.
+fn capability_ok(count: u32, sids: &[(String, u32)], expected: Option<&str>) -> bool {
+    match (count, sids, expected) {
+        (1, [(sid, attrs)], Some(expected)) => {
+            sid.eq_ignore_ascii_case(expected) && *attrs == SE_GROUP_ENABLED as u32
+        }
+        _ => false,
+    }
+}
+
+/// `DeriveCapabilitySidsFromName(AGENTIC_CAPABILITY)`의 capability SID(정확히 1개, spec §3). 이름에서 계산만 하며
+/// OS 상태를 바꾸지 않는다. 돌려받은 SID와 두 배열은 모두 LocalFree로 해제한다.
+pub fn agentic_capability_sid() -> io::Result<String> {
+    let name: Vec<u16> = AGENTIC_CAPABILITY.encode_utf16().chain(Some(0)).collect();
+    let (mut groups, mut group_count): (*mut PSID, u32) = (null_mut(), 0);
+    let (mut caps, mut cap_count): (*mut PSID, u32) = (null_mut(), 0);
+    // SAFETY: NUL로 끝나는 고정 이름과 지역 출력 변수만 넘긴다.
+    let derived = check(unsafe {
+        DeriveCapabilitySidsFromName(
+            name.as_ptr(),
+            &mut groups,
+            &mut group_count,
+            &mut caps,
+            &mut cap_count,
+        )
+    });
+    // SAFETY: 성공하면 caps는 cap_count개의 유효 SID 배열이다. 1개가 아니면 좁히지 않고 거부한다.
+    let first = derived.and_then(|()| match cap_count {
+        1 => sid_string(unsafe { *caps }),
+        _ => Err(io::ErrorKind::InvalidData.into()),
+    });
+    for (array, count) in [(groups, group_count), (caps, cap_count)] {
+        if array.is_null() {
+            continue;
+        }
+        // SAFETY: OS가 LocalAlloc으로 준 count개의 SID와 배열 자체를 각각 한 번만 해제한다.
+        unsafe {
+            for i in 0..count as usize {
+                LocalFree((*array.add(i)).cast());
+            }
+            LocalFree(array.cast());
+        }
+    }
+    first
 }
 
 fn is_logon_sid(sid: &str, attrs: u32) -> bool {
@@ -114,15 +205,31 @@ fn is_logon_sid(sid: &str, attrs: u32) -> bool {
 }
 
 /// deny-only가 아닌 그룹은 지금 꺼져 있어도 Worker가 AdjustTokenGroups로 켤 수 있으므로 모두 허용 목록·로그온
-/// SID여야 한다. 무결성 레이블은 TokenIntegrityLevel로 따로 본다.
-pub fn groups_allowed(groups: &[(String, u32)]) -> bool {
+/// SID여야 한다. 무결성 레이블은 TokenIntegrityLevel로 따로 본다. 허용 목록에는 Host 사용자 계정 도메인의 `-513`
+/// 하나만 Host 사용자에 따라 더한다(spec §3).
+pub fn groups_allowed(groups: &[(String, u32)], host_user: &str) -> bool {
+    let primary = primary_group(host_user);
     groups.iter().all(|(sid, attrs)| {
         let flag = |f: i32| attrs & f as u32 == f as u32;
         flag(SE_GROUP_INTEGRITY)
             || flag(SE_GROUP_USE_FOR_DENY_ONLY)
             || ALLOWED_GROUPS.contains(&sid.as_str())
+            || primary.as_deref() == Some(sid.as_str())
             || is_logon_sid(sid, *attrs)
     })
+}
+
+/// Host 사용자 SID가 정확히 `S-1-5-21-a-b-c-RID`(10진 하위 권한 넷)일 때 그 계정 도메인의 기본 그룹
+/// `S-1-5-21-a-b-c-513`(로컬 계정은 '없음', 도메인 계정은 Domain Users). 그 밖의 형식이면 None이다.
+fn primary_group(host_user: &str) -> Option<String> {
+    let parts: Vec<&str> = host_user.strip_prefix("S-1-5-21-")?.split('-').collect();
+    let decimal = |s: &str| s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u32>().is_ok();
+    match parts.as_slice() {
+        [a, b, c, rid] if [a, b, c, rid].iter().all(|s| decimal(s)) => {
+            Some(format!("S-1-5-21-{a}-{b}-{c}-513"))
+        }
+        _ => None,
+    }
 }
 
 /// 무결성 레이블(S-1-16-RID)이 있고 Low 이하다.
@@ -193,10 +300,21 @@ fn times(process: &OwnedHandle) -> io::Result<[u64; 2]> {
     Ok([0, 1].map(|i| u64::from(t[i].dwHighDateTime) << 32 | u64::from(t[i].dwLowDateTime)))
 }
 
-/// 이 Host가 만든 프로세스 하나를 끝낸다(child-deny-launcher-exit의 launcher 종료 전용).
+/// 이 Host가 만들었거나 소속·생성 시각을 확인한 프로세스 하나를 Host 정지 전용 종료 코드로 끝낸다(spec §6).
 pub fn terminate(process: &OwnedHandle) -> io::Result<()> {
-    // SAFETY: 이 Host가 만든 프로세스의 유효 핸들이다.
-    check(unsafe { TerminateProcess(process.as_raw_handle(), 1) })
+    // SAFETY: 이 Host가 연 프로세스의 유효 핸들이다.
+    check(unsafe { TerminateProcess(process.as_raw_handle(), crate::HOST_STOP_EXIT) })
+}
+
+/// timeout 안에 프로세스 객체가 종료 신호를 냈는가.
+pub fn wait(process: &OwnedHandle, timeout: Duration) -> io::Result<bool> {
+    let ms = timeout.as_millis().min(u128::from(u32::MAX - 1)) as u32;
+    // SAFETY: 유효 프로세스 핸들을 유한 시간 기다린다.
+    match unsafe { WaitForSingleObject(process.as_raw_handle(), ms) } {
+        WAIT_OBJECT_0 => Ok(true),
+        WAIT_TIMEOUT => Ok(false),
+        _ => Err(io::Error::last_os_error()),
+    }
 }
 
 /// 먼저 끝난 프로세스의 순번. timeout이면 None.
@@ -266,6 +384,7 @@ pub fn token_facts(process: HANDLE) -> io::Result<TokenFacts> {
     Ok(TokenFacts {
         app_container,
         capabilities,
+        capability_sids: groups(&caps)?,
         user: sid_string(user_sid)?,
         groups: groups(&token_info(t, TokenGroups)?)?,
         privileges: luids
@@ -377,16 +496,64 @@ mod tests {
             g("S-1-5-114", DENY_ONLY),
             g("S-1-16-4096", 0x60),
         ];
-        assert!(groups_allowed(&groups));
+        assert!(groups_allowed(&groups, HOST));
     }
 
     #[test]
     fn high_privilege_or_unknown_enabled_groups_fail() {
         for sid in ["S-1-5-32-544", "S-1-5-32-551", "S-1-5-18", "S-1-5-5-0-1"] {
-            assert!(!groups_allowed(&[g(sid, ENABLED)]), "{sid}");
+            assert!(!groups_allowed(&[g(sid, ENABLED)], HOST), "{sid}");
         }
         // 꺼져 있어도 deny-only가 아니면 나중에 켤 수 있으므로 거부한다.
-        assert!(!groups_allowed(&[g("S-1-5-32-551", 0)]));
+        assert!(!groups_allowed(&[g("S-1-5-32-551", 0)], HOST));
+    }
+
+    const HOST: &str = "S-1-5-21-111-222-333-1001";
+
+    /// plan §2-19 a: Host 사용자 계정 도메인의 -513만 더한다(spec §3).
+    #[test]
+    fn only_the_host_account_domain_primary_group_is_added() {
+        let one = |sid: &str, host: &str| groups_allowed(&[g(sid, ENABLED)], host);
+        assert!(one("S-1-5-21-111-222-333-513", HOST));
+        let token = TokenFacts {
+            app_container: true,
+            user: HOST.into(),
+            groups: vec![
+                g("S-1-1-0", ENABLED),
+                g("S-1-5-21-111-222-333-513", ENABLED),
+            ],
+            integrity: Some("S-1-16-4096".into()),
+            ..TokenFacts::default()
+        };
+        assert!(with_caps(&token, &[(CAP, 0x4)]).acceptable(HOST, Some(CAP)));
+        // 다른 도메인의 513, 같은 도메인의 다른 RID(Domain Admins 512 등).
+        for sid in [
+            "S-1-5-21-111-222-334-513",
+            "S-1-5-21-111-222-333-512",
+            "S-1-5-21-111-222-333-544",
+            "S-1-5-21-111-222-333-1001",
+            "S-1-5-21-111-222-333-0513",
+        ] {
+            assert!(!one(sid, HOST), "{sid}");
+        }
+        // Host 사용자가 정확히 S-1-5-21-a-b-c-RID가 아니면 더하지 않는다.
+        for (host, sid) in [
+            ("S-1-5-21-111-222-1001", "S-1-5-21-111-222-513"),
+            (
+                "S-1-5-21-111-222-333-444-1001",
+                "S-1-5-21-111-222-333-444-513",
+            ),
+            ("S-1-5-21-111-222-x33-1001", "S-1-5-21-111-222-x33-513"),
+            ("S-1-5-21-111-222--1001", "S-1-5-21-111-222--513"),
+            (
+                "S-1-5-21-111-222-4294967296-1001",
+                "S-1-5-21-111-222-4294967296-513",
+            ),
+            ("S-1-5-18", "S-1-5-18-513"),
+            ("S-1-12-1-111-222-333-1001", "S-1-12-1-111-222-333-513"),
+        ] {
+            assert!(!one(sid, host), "{host}");
+        }
     }
 
     #[test]
@@ -402,25 +569,36 @@ mod tests {
         }
     }
 
+    /// 리뷰 a(spec §3 2026-12-08 개정): capability는 계산한 AgenticAppContainer SID 하나·속성 0x4만 허용한다.
+    /// (이전 계약은 capability 0개만 허용했고 `capabilities: 1`을 거부 사례로 단언했다. 이제 0개·2개가 거부 사례다.)
+    const CAP: &str = "S-1-15-3-1024-1-2-3-4-5-6-7-8";
+
+    fn with_caps(t: &TokenFacts, caps: &[(&str, u32)]) -> TokenFacts {
+        TokenFacts {
+            capabilities: caps.len() as u32,
+            capability_sids: caps.iter().map(|(s, a)| (s.to_string(), *a)).collect(),
+            ..t.clone()
+        }
+    }
+
     #[test]
     fn privileges_and_token_conditions() {
-        let ok = TokenFacts {
+        let base = TokenFacts {
             app_container: true,
             capabilities: 0,
+            capability_sids: Vec::new(),
             user: "S-1-5-21-1-2-3-1001".into(),
             groups: vec![g("S-1-1-0", ENABLED)],
             privileges: vec![("SeChangeNotifyPrivilege".into(), 3)],
             integrity: Some("S-1-16-4096".into()),
         };
-        assert!(ok.acceptable("S-1-5-21-1-2-3-1001"));
-        assert!(!ok.acceptable("S-1-5-21-1-2-3-1002"));
+        let ok = with_caps(&base, &[(CAP, 0x4)]);
+        assert!(ok.acceptable("S-1-5-21-1-2-3-1001", Some(CAP)));
+        assert!(ok.acceptable("S-1-5-21-1-2-3-1001", Some(&CAP.to_ascii_lowercase())));
+        assert!(!ok.acceptable("S-1-5-21-1-2-3-1002", Some(CAP)));
         let bad = [
             TokenFacts {
                 app_container: false,
-                ..ok.clone()
-            },
-            TokenFacts {
-                capabilities: 1,
                 ..ok.clone()
             },
             TokenFacts {
@@ -437,8 +615,76 @@ mod tests {
             },
         ];
         for t in bad {
-            assert!(!t.acceptable("S-1-5-21-1-2-3-1001"), "{t:?}");
+            assert!(!t.acceptable("S-1-5-21-1-2-3-1001", Some(CAP)), "{t:?}");
         }
+        // capability: 0개, 2개, 다른 SID, 다른 속성, 수와 목록 불일치는 거부다.
+        let other = "S-1-15-3-1024-9-9-9-9-9-9-9-9";
+        let caps_bad = [
+            base.clone(),
+            with_caps(&base, &[(CAP, 0x4), (other, 0x4)]),
+            with_caps(&base, &[(CAP, 0x4), (CAP, 0x4)]),
+            with_caps(&base, &[(other, 0x4)]),
+            with_caps(&base, &[("S-1-15-3-1", 0x4)]),
+            with_caps(&base, &[(CAP, 0x7)]),
+            with_caps(&base, &[(CAP, 0x0)]),
+            with_caps(&base, &[(CAP, 0x14)]),
+            TokenFacts {
+                capabilities: 2,
+                ..ok.clone()
+            },
+        ];
+        for t in caps_bad {
+            assert!(!t.acceptable("S-1-5-21-1-2-3-1001", Some(CAP)), "{t:?}");
+        }
+        // SID 계산 실패(None)는 거부다.
+        assert!(!ok.acceptable("S-1-5-21-1-2-3-1001", None));
+    }
+
+    /// 실행 중 계산: 이름에서 S-1-15-3-1024-... capability SID가 나오고 호출마다 같다. OS 상태를 바꾸지 않는다.
+    #[test]
+    fn agentic_capability_sid_is_derived_from_the_name() {
+        let sid = agentic_capability_sid().unwrap();
+        assert!(sid.starts_with("S-1-15-3-1024-"), "{sid}");
+        // "S-1-15-3-1024" 다음에 이름 해시의 하위 권한 8개가 온다.
+        assert_eq!(sid.split('-').count(), 5 + 8, "{sid}");
+        assert_eq!(agentic_capability_sid().unwrap(), sid);
+    }
+
+    /// token_detail 진단: capability만 실패한 토큰은 capability_count>0이고 나머지 하위 항목은 모두 참이다.
+    #[test]
+    fn token_detail_names_the_failing_sub_check() {
+        const USER: &str = "S-1-5-21-1-2-3-1001";
+        let base = TokenFacts {
+            app_container: true,
+            user: USER.into(),
+            groups: vec![g("S-1-5-21-1-2-3-513", ENABLED)],
+            privileges: vec![("SeChangeNotifyPrivilege".into(), 3)],
+            integrity: Some("S-1-16-4096".into()),
+            ..TokenFacts::default()
+        };
+        let ok = with_caps(&base, &[(CAP, 0x4)]);
+        assert!(ok.acceptable(USER, Some(CAP)));
+        assert!(ok.detail(USER, Some(CAP)).capability_ok);
+        let caps = with_caps(&base, &[("S-1-15-3-1", 4)]);
+        assert!(!caps.acceptable(USER, Some(CAP)));
+        let d = caps.detail(USER, Some(CAP));
+        assert!(d.capability_count > 0 && !d.capability_ok);
+        assert_eq!(d.capabilities, ["S-1-15-3-1:0x00000004"]);
+        assert!(d.app_container && d.user_matches_host && d.groups_ok);
+        assert!(d.privileges_ok && d.integrity_ok);
+        assert_eq!(d.integrity.as_deref(), Some("S-1-16-4096"));
+        assert!(!ok.detail(USER, None).capability_ok);
+        // 다른 사용자·높은 무결성은 해당 항목만 거짓이 된다.
+        assert!(
+            !ok.detail("S-1-5-21-1-2-3-1002", Some(CAP))
+                .user_matches_host
+        );
+        let medium = TokenFacts {
+            integrity: Some("S-1-16-8192".into()),
+            ..ok
+        };
+        let d = medium.detail(USER, Some(CAP));
+        assert!(!d.integrity_ok && d.capability_ok && d.user_matches_host && d.groups_ok);
     }
 
     #[test]
@@ -456,6 +702,17 @@ mod tests {
         assert_eq!(
             t.gate_set(),
             [
+                "group:S-1-1-0:0x00000007",
+                "group:S-1-5-32-544:0x00000010",
+                "group:S-1-5-32-545:0x00000007",
+                "privilege:SeChangeNotifyPrivilege:0x00000003",
+            ]
+        );
+        // capability도 속성과 함께 집합에 든다(spec §3).
+        assert_eq!(
+            with_caps(&t, &[(CAP, 0x4)]).gate_set(),
+            [
+                "capability:S-1-15-3-1024-1-2-3-4-5-6-7-8:0x00000004",
                 "group:S-1-1-0:0x00000007",
                 "group:S-1-5-32-544:0x00000010",
                 "group:S-1-5-32-545:0x00000007",

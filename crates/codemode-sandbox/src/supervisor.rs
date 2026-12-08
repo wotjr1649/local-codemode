@@ -37,6 +37,96 @@ pub struct Reap {
     pub violation: bool,
 }
 
+/// Host가 시작한 모든 launcher·외부 Job·Worker 종료의 전용 종료 코드(spec §6). launcher 자체 실패 코드(1바이트
+/// 값·panic·NTSTATUS)와 Worker fixture 종료 코드와 겹치지 않으므로, launcher가 이 코드로 끝났으면 Host가 끝낸 것이다.
+pub const HOST_STOP_EXIT: u32 = 0xC0DE;
+
+/// spec §6 정지 순서의 OS 단계. Windows adapter가 구현하고 C-04 가짜 backend가 흉내 낸다.
+pub trait StopSteps {
+    /// 단조 시계.
+    fn now(&mut self) -> Duration;
+    /// Worker를 먼저 끝낸다(Ready 뒤 Worker 전용 Job, 그 전 외부 Job 소속·생성 시각을 확인한 Worker 핸들). 이미
+    /// 끝났으면 아무것도 하지 않고 true다. Worker를 식별하지 못했거나 끝내지 못했으면 false다.
+    fn stop_worker(&mut self) -> bool;
+    /// launcher의 종료를 timeout까지 기다린다. 끝났으면 종료 코드, 아니거나 읽지 못하면 None.
+    fn wait_launcher(&mut self, timeout: Duration) -> Option<u32>;
+    /// 외부 Job을 [`HOST_STOP_EXIT`]로 끝낸다. 기다리지 않는다.
+    fn kill_outer(&mut self);
+    /// timeout 안에 (외부 Job 빔, launcher 종료 신호, Worker 종료 신호)를 각각 기다려 본다. 관측 실패는 None이다.
+    fn wait_gone(&mut self, timeout: Duration) -> [Option<bool>; 3];
+}
+
+/// 정지 순서의 기록(spec §6, §9 회수 세부).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Stopped {
+    /// Worker를 식별해 먼저 끝냈다(이미 끝났으면 생략).
+    pub worker_identified: bool,
+    /// 외부 Job 종료 전에 관측한 launcher 종료 코드. 기다리는 동안 끝나지 않았으면 None.
+    pub self_exit: Option<u32>,
+    /// launcher의 자체 종료를 확인하지 못하고 Host가 끝냈다: 회수 deadline 절반 안에 끝나지 않았거나, Host가 직접
+    /// 끝냈거나(전용 종료 코드), Worker를 식별하지 못해 기다리지 않았다. 외부 Job을 끝내기 전에 정한다.
+    pub external_stop: bool,
+    pub outer_empty: Option<bool>,
+    pub launcher_gone: Option<bool>,
+    pub worker_gone: Option<bool>,
+    /// 전체 회수 deadline을 넘겼다.
+    pub late: bool,
+}
+
+impl Stopped {
+    /// spec §6 (1): launcher가 외부 종료 전에 스스로 exit 0. 스스로 비0이면 false, 외부 종료·모름은 None.
+    pub fn launcher_clean(&self) -> Option<bool> {
+        match self.self_exit {
+            _ if self.external_stop => None,
+            Some(code) => Some(code == 0),
+            None => None,
+        }
+    }
+
+    /// spec §6 (2): deadline 안에 외부 Job이 비고 두 프로세스 객체가 끝났다. deadline 초과는 false다.
+    pub fn gone(&self) -> Option<bool> {
+        if self.late {
+            return Some(false);
+        }
+        rank(&[self.outer_empty, self.launcher_gone, self.worker_gone])
+    }
+}
+
+/// spec §6 판정 순위: 하나라도 거짓이면 실패(false), 그 밖에 하나라도 모르면 미확인(None), 모두 참이면 true.
+pub fn rank(conditions: &[Option<bool>]) -> Option<bool> {
+    if conditions.contains(&Some(false)) {
+        return Some(false);
+    }
+    conditions.iter().all(|c| *c == Some(true)).then_some(true)
+}
+
+/// spec §6 정지 순서: Worker를 먼저 끝내고, 회수 deadline 절반 안에서 launcher의 자체 종료를 기다린 뒤, 외부 종료
+/// 사실을 기록하고 외부 Job을 끝내 남은 deadline 안에서 Job 빔과 두 프로세스 종료를 기다린다. Worker를 식별하지
+/// 못했으면 기다리지 않고 바로 외부 종료한다. 감독 위반·출력 초과·취소·timeout·정상 종료가 모두 이 절차를 쓴다.
+pub fn stop(steps: &mut impl StopSteps, deadline: Duration) -> Stopped {
+    let started = steps.now();
+    let worker_identified = steps.stop_worker();
+    let self_exit = if worker_identified {
+        steps.wait_launcher(deadline / 2)
+    } else {
+        None
+    };
+    let external_stop = self_exit.is_none_or(|code| code == HOST_STOP_EXIT);
+    steps.kill_outer();
+    let left = deadline.saturating_sub(steps.now().saturating_sub(started));
+    let [outer_empty, launcher_gone, worker_gone] = steps.wait_gone(left);
+    let late = steps.now().saturating_sub(started) > deadline;
+    Stopped {
+        worker_identified,
+        self_exit,
+        external_stop,
+        outer_empty,
+        launcher_gone,
+        worker_gone,
+        late,
+    }
+}
+
 /// Worker 출력은 전용 채널에서 protocol FrameReader가 길이·누계 검사 후 읽는다. 여기서 버퍼링하지 않는다.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RunOutcome {

@@ -7,7 +7,8 @@ use std::fs;
 use std::io;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::os::windows::io::AsRawHandle;
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::ptr::{null, null_mut};
 
 use mxc_sdk::v1::configs::ProcessContainerConfig;
@@ -15,22 +16,28 @@ use mxc_sdk::v1::{
     ContainerRequest, Containment, FilesystemPolicy, NetworkAction, NetworkEgressPolicy,
     NetworkIngressPolicy, NetworkPolicy, UiPolicy,
 };
-use windows_sys::Win32::Foundation::{ERROR_SUCCESS, INVALID_HANDLE_VALUE, LocalFree};
+use windows_sys::Win32::Foundation::{
+    ERROR_SUCCESS, GENERIC_WRITE, INVALID_HANDLE_VALUE, LocalFree,
+};
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW, SDDL_REVISION_1,
     SE_FILE_OBJECT, SetNamedSecurityInfoW,
 };
 use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, GetAce,
-    GetSecurityDescriptorDacl, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
-    SECURITY_ATTRIBUTES,
+    GetSecurityDescriptorControl, GetSecurityDescriptorDacl, PROTECTED_DACL_SECURITY_INFORMATION,
+    PSECURITY_DESCRIPTOR, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_GENERIC_READ, FILE_GENERIC_WRITE, GetLogicalDriveStringsW,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
+    FILE_GENERIC_WRITE, GetLogicalDriveStringsW, OPEN_EXISTING,
 };
+use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
-use windows_sys::Win32::System::SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE};
+use windows_sys::Win32::System::SystemServices::{
+    ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE, IO_REPARSE_TAG_MOUNT_POINT,
+};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 use super::check;
@@ -72,18 +79,37 @@ pub fn worker_request(run_id: &RunId, readonly_test: bool) -> io::Result<Contain
     // 다시 연 모든 경로(이미지 디렉터리·System32 등)와 Worker 이미지 파일의 최상위 DACL을 실행마다 본다(spec §4).
     // 하위 트리는 관문 때 subtree_dacl_scan으로 한 번 본다.
     let reopened = request.filesystem.iter().flat_map(|f| &f.readonly_paths);
-    for path in reopened.map(Path::new).chain([image.as_path()]) {
+    let paths = reopened.map(Path::new).chain([image.as_path()]);
+    reopened_dacls_ok(
+        paths,
+        test.as_deref(),
+        super::process::agentic_capability_sid(),
+        dacl_aces,
+    )?;
+    Ok(request)
+}
+
+/// 최상위 DACL 검사(spec §5): 앱 패키지 그룹이나 §3 capability SID가 바꿀 수 있는 경로가 있으면 거부다. capability
+/// SID를 계산하지 못하면 이 검사를 할 수 없으므로 정책상 강제할 수 없다(Unsupported → PolicyNotEnforceable).
+fn reopened_dacls_ok<'a>(
+    paths: impl Iterator<Item = &'a Path>,
+    test: Option<&Path>,
+    capability: io::Result<String>,
+    dacl: impl Fn(&Path) -> io::Result<Vec<Ace>>,
+) -> io::Result<()> {
+    let capability = capability.map_err(|_| refuse("capability SID cannot be derived"))?;
+    for path in paths {
         // 편차(spec §4 실행마다의 최상위 DACL 검사): file-canary의 ro 시험 경로만 이 검사에서 뺀다. 앱 패키지
         // 쓰기를 일부러 허용한 이 실행의 합성 디렉터리이고, readonly 재개방이 그 쓰기를 막는지가 시험 대상이다.
         // 다른 모든 재개방 경로와 P0 요청은 그대로 검사한다.
-        if test.as_deref() == Some(path) {
+        if test == Some(path) {
             continue;
         }
-        if app_packages_can_modify(&dacl_aces(path)?) {
+        if container_can_modify(&dacl(path)?, &capability) {
             return Err(refuse("a reopened path is writable by app packages"));
         }
     }
-    Ok(request)
+    Ok(())
 }
 
 /// file-canary의 제품 소유 readonly 시험 경로 `<저장소 루트>\.local\runs\RUN_ID\ro`(spec §4). 그 디렉터리 자체도
@@ -133,6 +159,13 @@ pub const SHARED_ACL_CANARY: &str = r"deny\shared-acl.txt";
 /// APPLICATION PACKAGES 읽기·쓰기. ACL이 모두에게 허용하므로 Worker의 거부는 ACL이 아니라 PSEC 격리의 결과다.
 const SHARED_ACL_SDDL: &str =
     "D:P(A;;FA;;;OW)(A;;FRFW;;;WD)(A;;FRFW;;;BU)(A;;FRFW;;;AC)(A;;FRFW;;;S-1-15-2-2)";
+/// file-canary 보호 canary(spec §5)의 `.local\runs\RUN_ID` 기준 경로: readonly로 다시 여는 `ro` 아래 깊이 2.
+pub const PROTECTED_CANARY: &str = r"ro\sub\protected.txt";
+/// 보호 canary의 상속 차단(P) DACL: 소유자 전체, ALL APPLICATION PACKAGES·ALL RESTRICTED APPLICATION PACKAGES와
+/// spec §3 capability SID 읽기·쓰기. 상속 ACE에 기대지 않고도 readonly 재개방이 그 쓰기를 막는지 본다.
+fn protected_sddl(capability: &str) -> String {
+    format!("D:P(A;;FA;;;OW)(A;;FRFW;;;AC)(A;;FRFW;;;S-1-15-2-2)(A;;FRFW;;;{capability})")
+}
 /// 지우지 못한 합성 디렉터리를 좁히는 DACL: 소유자만(하위 상속).
 const OWNER_ONLY_SDDL: &str = "D:P(A;OICI;FA;;;OW)";
 
@@ -163,11 +196,35 @@ pub fn create_app_writable_dir(run_id: &RunId, name: &str) -> io::Result<PathBuf
 pub fn create_shared_acl_canary(run_id: &RunId) -> io::Result<(PathBuf, fs::File)> {
     let dir = app_writable_path(run_id, "deny")?;
     plain_dir(&dir)?;
-    let name = Path::new(SHARED_ACL_CANARY)
+    create_acl_canary(&dir, SHARED_ACL_CANARY, SHARED_ACL_SDDL, None)
+}
+
+/// 보호 canary `.local\runs\RUN_ID\ro\sub\protected.txt`(spec §5)를 상속 차단 DACL로 새로 만들어 그 경로와 쓰기
+/// 핸들을 돌려준다. 실제 DACL이 상속 차단이 아니거나 앱 패키지·capability SID 쓰기를 허용하지 않으면 지우고
+/// 실패한다. capability SID를 계산하지 못해도 실패한다(준비하지 못한 변형).
+pub fn create_protected_canary(run_id: &RunId) -> io::Result<(PathBuf, fs::File)> {
+    let ro = app_writable_path(run_id, READONLY_TEST_DIR)?;
+    plain_dir(&ro)?;
+    let dir = ro.join("sub");
+    plain_dir(&dir)?;
+    let capability = super::process::agentic_capability_sid()?;
+    let sddl = protected_sddl(&capability);
+    create_acl_canary(&dir, PROTECTED_CANARY, &sddl, Some(&capability))
+}
+
+/// dir 아래 rel의 파일 이름으로 sddl DACL을 가진 새 파일을 만든다. 이미 있으면 실패한다(CREATE_NEW). 실제 DACL이
+/// sddl의 상속 차단·앱 패키지(와 capability가 있으면 그 SID) 쓰기 허용과 다르면 지우고 실패한다.
+fn create_acl_canary(
+    dir: &Path,
+    rel: &str,
+    sddl: &str,
+    capability: Option<&str>,
+) -> io::Result<(PathBuf, fs::File)> {
+    let name = Path::new(rel)
         .file_name()
         .ok_or(io::ErrorKind::InvalidInput)?;
     let path = dir.join(name);
-    let sd = Sd::new(SHARED_ACL_SDDL)?;
+    let sd = Sd::new(sddl)?;
     let attributes = SECURITY_ATTRIBUTES {
         nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: sd.0,
@@ -191,12 +248,113 @@ pub fn create_shared_acl_canary(run_id: &RunId) -> io::Result<(PathBuf, fs::File
         return Err(io::Error::last_os_error());
     }
     let file = fs::File::from(super::owned(raw)?);
-    if dacl_aces(&path).is_ok_and(|aces| app_packages_can_modify(&aces)) {
+    let wanted = sd.protected()?;
+    if dacl(&path).is_ok_and(|(aces, protected)| {
+        app_packages_can_modify(&aces)
+            && capability.is_none_or(|c| grants_modify(&aces, &[c]))
+            && protected == wanted
+    }) {
         return Ok((path, file));
     }
     drop(file);
     let _ = fs::remove_file(&path);
     Err(io::Error::other("synthetic file ACL was not applied"))
+}
+
+/// file-canary junction 변형(spec §9)의 링크 `.local\runs\RUN_ID\ro\junction`. 이 실행의 `deny` 디렉터리를 가리킨다.
+pub const JUNCTION: &str = r"ro\junction";
+
+/// FSCTL_SET_REPARSE_POINT(winioctl.h). windows-sys의 Ioctl 기능을 켜지 않으려고 값만 둔다.
+const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00A4;
+
+/// `ro\junction`을 이 실행의 `deny`로 향하는 디렉터리 junction(mount point reparse)으로 만든다. 표준 사용자 권한으로
+/// 빈 새 디렉터리에만 reparse를 붙이며 경로는 run ID로만 정한다. 이미 있으면 실패하고, 붙이지 못하면 만든 빈
+/// 디렉터리를 지운다. 링크 경로를 돌려준다.
+pub fn create_junction(run_id: &RunId) -> io::Result<PathBuf> {
+    let ro = app_writable_path(run_id, READONLY_TEST_DIR)?;
+    let target = app_writable_path(run_id, "deny")?;
+    plain_dir(&ro)?;
+    plain_dir(&target)?;
+    let buffer = target
+        .to_str()
+        .and_then(mount_point_buffer)
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    let link = ro.join("junction");
+    fs::create_dir(&link)?;
+    let wide: Vec<u16> = link.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: NUL로 끝나는 경로만 넘긴다. 방금 만든 디렉터리 자체를 공유 없이 연다(reparse를 따라가지 않는다).
+    let raw = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            GENERIC_WRITE,
+            0,
+            null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            null_mut(),
+        )
+    };
+    let set = if raw == INVALID_HANDLE_VALUE {
+        Err(io::Error::last_os_error())
+    } else {
+        super::owned(raw).and_then(|dir| {
+            let mut returned = 0;
+            // SAFETY: 위에서 연 디렉터리 핸들과 길이를 알려 준 지역 입력 버퍼만 넘긴다. 출력은 없다.
+            check(unsafe {
+                DeviceIoControl(
+                    dir.as_raw_handle(),
+                    FSCTL_SET_REPARSE_POINT,
+                    buffer.as_ptr().cast(),
+                    buffer.len() as u32,
+                    null_mut(),
+                    0,
+                    &mut returned,
+                    null_mut(),
+                )
+            })
+        })
+    };
+    match set {
+        Ok(()) => Ok(link),
+        Err(e) => {
+            let _ = fs::remove_dir(&link);
+            Err(e)
+        }
+    }
+}
+
+/// FSCTL_SET_REPARSE_POINT 입력: mount point 형식 REPARSE_DATA_BUFFER(태그, 데이터 길이, 예약, 대체 이름 위치·길이,
+/// 표시 이름 위치·길이, `\??\X:\...` 대체 이름과 표시 이름, 각각 NUL 끝). target은 로컬 드라이브 절대 경로만 받는다.
+fn mount_point_buffer(target: &str) -> Option<Vec<u8>> {
+    let target = target.strip_prefix(r"\\?\").unwrap_or(target);
+    let path = Path::new(target);
+    let disk = matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)));
+    if !disk || !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
+        return None;
+    }
+    let print: Vec<u16> = target.encode_utf16().collect();
+    let substitute: Vec<u16> = r"\??\"
+        .encode_utf16()
+        .chain(print.iter().copied())
+        .collect();
+    let (substitute_len, print_len) = (substitute.len() * 2, print.len() * 2);
+    let field = |n: usize| u16::try_from(n).ok().map(u16::to_le_bytes);
+    let data_len = 8 + substitute_len + 2 + print_len + 2;
+    let mut buf = IO_REPARSE_TAG_MOUNT_POINT.to_le_bytes().to_vec();
+    for n in [
+        data_len,
+        0,
+        0,
+        substitute_len,
+        substitute_len + 2,
+        print_len,
+    ] {
+        buf.extend(field(n)?);
+    }
+    for unit in substitute.iter().chain(&[0]).chain(&print).chain(&[0]) {
+        buf.extend(unit.to_le_bytes());
+    }
+    Some(buf)
 }
 
 /// 이 실행이 만들었지만 지우지 못한 합성 디렉터리의 DACL을 소유자 전용으로 좁힌다(하위 항목에 상속). 이 실행의
@@ -253,6 +411,12 @@ impl Sd {
         Ok(dacl)
     }
 
+    /// DACL 상속 차단(SE_DACL_PROTECTED) 여부.
+    fn protected(&self) -> io::Result<bool> {
+        // SAFETY: self.0은 self가 살아 있는 동안 유효한 기술자다.
+        unsafe { sd_protected(self.0) }
+    }
+
     /// ACL 구성을 데이터로만 확인하는 단위 검사용.
     #[cfg(test)]
     pub(super) fn aces(&self) -> io::Result<Vec<(u32, String, u32)>> {
@@ -268,10 +432,11 @@ impl Drop for Sd {
     }
 }
 
-/// 다시 여는 디렉터리 하위 트리 DACL의 읽기 전용 요약(spec §4). 관문 때 conformance가 한 번 실행해 해시로 보고한다.
+/// 다시 여는 디렉터리 하위 트리 DACL의 읽기 전용 요약(spec §5). 관문 때 conformance가 한 번 실행해 해시로 보고한다.
+/// 경로는 모두 `readonlyN` 기준 상대 경로라 드라이브 문자·사용자 경로를 담지 않는다.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct SubtreeScan {
-    /// 정렬한 "상대 경로\tACE 목록" 줄들의 SHA-256(hex). 설치 경로가 달라도 같은 내용이면 같다.
+    /// 전체 검사 해시(기록용): "상대 경로\tACE 목록" 줄들의 SHA-256(hex). 로그 회전 같은 목록 밖 ACE 변화로도 바뀐다.
     pub sha256: String,
     pub entries: u64,
     /// 앱 패키지 그룹에 쓰기 계열 권한을 주는 항목.
@@ -282,12 +447,33 @@ pub struct SubtreeScan {
     pub unreadable: u64,
     /// 따라가지 않고 건너뛴 link·reparse 항목.
     pub reparse_skipped: u64,
+    /// (상대 경로, ACE 목록): 앱 패키지 쓰기 ACE 항목. 판정을 바꾸지 않고 보고한다.
+    pub modifiable_entries: Vec<(String, String)>,
+    /// (상대 경로, OS 오류 코드): DACL이나 목록을 읽지 못한 항목. 판정을 바꾸지 않고 보고한다.
+    pub unreadable_entries: Vec<(String, String)>,
+    /// (상대 경로, 사유): null DACL·해석하지 않는 ACE.
+    pub refused_entries: Vec<(String, String)>,
+    /// (상대 경로, ""): 건너뛴 link·reparse 항목.
+    pub reparse_entries: Vec<(String, String)>,
 }
 
 impl SubtreeScan {
-    /// 읽지 못하거나 건너뛴 항목이 없다. 관문 인정표 행은 완전한 검사 결과만 근거로 삼는다(D-4).
-    pub fn complete(&self) -> bool {
-        self.unreadable == 0 && self.reparse_skipped == 0
+    /// 판정 해시(spec §5): 앱 패키지 쓰기·읽지 못한·refused·reparse 목록만의 SHA-256(hex). 관문 인정표 행의
+    /// `subtree_dacl_sha256`에는 이 값을 쓴다. 목록 밖 ACE 변화에는 바뀌지 않는다.
+    pub fn verdict_sha256(&self) -> io::Result<String> {
+        let mut lines = Vec::new();
+        let lists = [
+            ("modifiable", &self.modifiable_entries),
+            ("unreadable", &self.unreadable_entries),
+            ("refused", &self.refused_entries),
+            ("reparse", &self.reparse_entries),
+        ];
+        for (kind, list) in lists {
+            for (path, detail) in list {
+                lines.extend(format!("{kind}\t{path}\t{detail}\n").bytes());
+            }
+        }
+        Ok(super::gate::hex(&super::gate::sha256(&lines)?))
     }
 }
 
@@ -302,13 +488,15 @@ const SCAN_MAX_DEPTH: usize = 64;
 pub fn subtree_dacl_scan() -> io::Result<SubtreeScan> {
     let roots = readonly_paths(&worker_image()?, &windows_dir()?)
         .ok_or_else(|| refuse("reopened paths cannot be built"))?;
+    // spec §5: §3 capability SID의 쓰기도 앱 패키지 그룹과 같이 센다. 계산하지 못하면 검사 오류(blocked)다.
+    let capability = super::process::agentic_capability_sid()?;
     let mut scan = SubtreeScan::default();
     let mut lines = Vec::new();
     // 설치 경로가 달라도 같은 내용이면 같은 해시가 되도록 경로 대신 목록 순번을 쓴다.
     for (i, root) in roots.iter().enumerate() {
         let (tag, root) = (format!("readonly{i}"), Path::new(root));
-        scan_entry(root, &tag, &mut scan, &mut lines);
-        walk(root, &tag, 0, &mut scan, &mut lines)?;
+        scan_entry(root, &tag, &capability, &mut scan, &mut lines);
+        walk(root, &tag, &capability, 0, &mut scan, &mut lines)?;
     }
     scan.sha256 = super::gate::hex(&super::gate::sha256(&lines)?);
     Ok(scan)
@@ -317,6 +505,7 @@ pub fn subtree_dacl_scan() -> io::Result<SubtreeScan> {
 fn walk(
     dir: &Path,
     rel: &str,
+    capability: &str,
     depth: usize,
     scan: &mut SubtreeScan,
     lines: &mut Vec<u8>,
@@ -332,6 +521,7 @@ fn walk(
         Err(e) => {
             scan.unreadable += 1;
             lines.extend(format!("{rel}\t!list {}\n", os_error(&e)).bytes());
+            scan.unreadable_entries.push((rel.to_owned(), os_error(&e)));
             return Ok(());
         }
     };
@@ -347,36 +537,59 @@ fn walk(
         if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             scan.reparse_skipped += 1;
             lines.extend(format!("{rel}\treparse\n").bytes());
+            scan.reparse_entries.push((rel, String::new()));
             continue;
         }
         let path = entry.path();
-        scan_entry(&path, &rel, scan, lines);
+        scan_entry(&path, &rel, capability, scan, lines);
         if meta.is_dir() {
-            walk(&path, &rel, depth + 1, scan, lines)?;
+            walk(&path, &rel, capability, depth + 1, scan, lines)?;
         }
     }
     Ok(())
 }
 
 /// 한 항목의 DACL을 한 줄로 남기고 판정을 센다.
-fn scan_entry(path: &Path, rel: &str, scan: &mut SubtreeScan, lines: &mut Vec<u8>) {
-    let line = match dacl_aces(path) {
+fn scan_entry(
+    path: &Path,
+    rel: &str,
+    capability: &str,
+    scan: &mut SubtreeScan,
+    lines: &mut Vec<u8>,
+) {
+    record_entry(dacl_aces(path), rel, capability, scan, lines);
+}
+
+/// 읽은 DACL(또는 오류)을 한 줄로 남기고 판정을 센다. 앱 패키지 그룹·capability SID 쓰기는 modifiable이다.
+fn record_entry(
+    aces: io::Result<Vec<Ace>>,
+    rel: &str,
+    capability: &str,
+    scan: &mut SubtreeScan,
+    lines: &mut Vec<u8>,
+) {
+    let line = match aces {
         Ok(aces) => {
-            if app_packages_can_modify(&aces) {
-                scan.modifiable += 1;
-            }
+            let modifiable = container_can_modify(&aces, capability);
             let aces: Vec<String> = aces
                 .iter()
                 .map(|(kind, sid, mask)| format!("{kind}:{sid}:{mask:#x}"))
                 .collect();
-            aces.join(";")
+            let aces = aces.join(";");
+            if modifiable {
+                scan.modifiable += 1;
+                scan.modifiable_entries.push((rel.to_owned(), aces.clone()));
+            }
+            aces
         }
         Err(e) if e.kind() == io::ErrorKind::Unsupported => {
             scan.refused += 1;
+            scan.refused_entries.push((rel.to_owned(), e.to_string()));
             format!("!refused {e}")
         }
         Err(e) => {
             scan.unreadable += 1;
+            scan.unreadable_entries.push((rel.to_owned(), os_error(&e)));
             format!("!read {}", os_error(&e))
         }
     };
@@ -392,17 +605,54 @@ fn refuse(reason: &str) -> io::Error {
     io::Error::new(io::ErrorKind::Unsupported, reason)
 }
 
+/// path의 DACL에 sid의 ACE가 있는가(spec §6 (3)). 지워질 수 있는 실행 디렉터리(absent_ok)만 없으면 ACE도 없다고
+/// 보고, 남아 있어야 할 이미지·이미지 디렉터리가 없으면 DACL을 읽지 못한 것(미확인)이다.
+pub(super) fn has_sid_ace(path: &Path, sid: &str, absent_ok: bool) -> io::Result<bool> {
+    match dacl_aces(path) {
+        Ok(aces) => Ok(aces.iter().any(|(_, s, _)| s.eq_ignore_ascii_case(sid))),
+        Err(e) if absent_ok && e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// 허용 ACE가 앱 패키지 그룹에 변경 권한을 준다. 상속 전용 ACE도 하위 파일에 적용되므로 함께 센다.
-fn app_packages_can_modify(aces: &[(u32, String, u32)]) -> bool {
+fn app_packages_can_modify(aces: &[Ace]) -> bool {
+    grants_modify(aces, &APP_PACKAGES)
+}
+
+/// 앱 패키지 그룹이나 spec §3 capability SID에 변경 권한을 주는 허용 ACE가 있다(spec §5).
+fn container_can_modify(aces: &[Ace], capability: &str) -> bool {
+    app_packages_can_modify(aces) || grants_modify(aces, &[capability])
+}
+
+/// 허용 ACE가 sids 중 하나에 변경 권한을 준다.
+fn grants_modify(aces: &[Ace], sids: &[&str]) -> bool {
     aces.iter().any(|(kind, sid, mask)| {
         *kind == ACCESS_ALLOWED_ACE_TYPE
-            && APP_PACKAGES.contains(&sid.as_str())
+            && sids.iter().any(|s| s.eq_ignore_ascii_case(sid))
             && mask & MODIFY_RIGHTS != 0
     })
 }
 
 /// 파일·디렉터리 DACL의 (ACE 형식, SID, 마스크). null DACL과 허용·거부 외 형식은 해석하지 않고 거부한다.
 fn dacl_aces(dir: &Path) -> io::Result<Vec<(u32, String, u32)>> {
+    dacl(dir).map(|(aces, _)| aces)
+}
+
+/// # Safety
+/// sd는 호출 동안 유효한 보안 기술자여야 한다.
+unsafe fn sd_protected(sd: PSECURITY_DESCRIPTOR) -> io::Result<bool> {
+    let (mut control, mut revision) = (0u16, 0u32);
+    // SAFETY: 호출자가 sd의 유효성을 보장하고 지역 출력 변수만 넘긴다.
+    check(unsafe { GetSecurityDescriptorControl(sd, &mut control, &mut revision) })?;
+    Ok(control & SE_DACL_PROTECTED != 0)
+}
+
+/// (ACE 형식, SID, 마스크).
+type Ace = (u32, String, u32);
+
+/// 파일·디렉터리 DACL의 ACE 목록과 상속 차단 여부.
+fn dacl(dir: &Path) -> io::Result<(Vec<Ace>, bool)> {
     let path: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
     let (mut dacl, mut sd): (*mut ACL, PSECURITY_DESCRIPTOR) = (null_mut(), null_mut());
     // SAFETY: NUL로 끝나는 경로와 지역 출력 변수만 넘긴다. sd는 아래에서 LocalFree로 해제한다.
@@ -423,9 +673,11 @@ fn dacl_aces(dir: &Path) -> io::Result<Vec<(u32, String, u32)>> {
     }
     // SAFETY: dacl은 null이거나 sd 안의 유효 ACL이고 sd는 아래에서야 해제한다.
     let aces = unsafe { acl_aces(dacl) };
+    // SAFETY: sd는 아래에서야 해제하는 유효 기술자다.
+    let protected = unsafe { sd_protected(sd) };
     // SAFETY: GetNamedSecurityInfoW가 LocalAlloc으로 준 기술자를 한 번만 해제한다.
     unsafe { LocalFree(sd) };
-    aces
+    Ok((aces?, protected?))
 }
 
 /// ACL의 (ACE 형식, SID, 마스크). null DACL은 모두에게 전체 권한을 주므로 거부한다.
@@ -623,6 +875,66 @@ mod tests {
         }
     }
 
+    const CAP: &str = "S-1-15-3-1024-1-2-3-4-5-6-7-8";
+
+    /// 리뷰 e(spec §5 2026-12-08 개정): 최상위 DACL 검사는 §3 capability SID 쓰기도 거부하고, SID를 계산하지 못하면
+    /// Unsupported(launcher가 PolicyNotEnforceable로 낸다)다.
+    #[test]
+    fn top_level_dacl_refuses_capability_write_and_needs_the_capability_sid() {
+        let ace = |sid: &str, mask| (ACCESS_ALLOWED_ACE_TYPE, sid.to_owned(), mask);
+        let image = Path::new(r"D:\app\bin\codemode-worker.exe");
+        let check = |aces: Vec<Ace>, capability: io::Result<String>| {
+            reopened_dacls_ok([image].into_iter(), None, capability, |_| Ok(aces.clone()))
+        };
+        let read_execute = 0x1200a9;
+        let readable = vec![ace("S-1-15-2-1", read_execute), ace(CAP, read_execute)];
+        assert!(check(readable.clone(), Ok(CAP.into())).is_ok());
+        for mask in [0x2, 0x4_0000, 0x1000_0000] {
+            let writable = vec![ace("S-1-15-2-1", read_execute), ace(CAP, mask)];
+            let e = check(writable, Ok(CAP.to_ascii_lowercase())).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::Unsupported, "{mask:#x}");
+        }
+        // 다른 capability SID의 쓰기는 이 규칙의 대상이 아니다.
+        let other = vec![ace("S-1-15-3-1024-9-9-9-9-9-9-9-9", 0x2)];
+        assert!(check(other, Ok(CAP.into())).is_ok());
+        let e = check(readable, Err(io::Error::from_raw_os_error(5))).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::Unsupported);
+        // ro 시험 경로만 뺀다.
+        let writable = vec![ace(CAP, 0x2)];
+        assert!(
+            reopened_dacls_ok([image].into_iter(), Some(image), Ok(CAP.into()), |_| {
+                Ok(writable.clone())
+            })
+            .is_ok()
+        );
+    }
+
+    /// 리뷰 e·d: 하위 트리에서 capability SID 쓰기 ACE는 앱 패키지 쓰기처럼 modifiable 목록에 든다.
+    #[test]
+    fn subtree_lists_capability_write_entries_as_modifiable() {
+        let (mut scan, mut lines) = (SubtreeScan::default(), Vec::new());
+        let ace = |sid: &str, mask| (ACCESS_ALLOWED_ACE_TYPE, sid.to_owned(), mask);
+        record_entry(
+            Ok(vec![ace(CAP, 0x2)]),
+            r"readonly1\x.sys",
+            CAP,
+            &mut scan,
+            &mut lines,
+        );
+        record_entry(
+            Ok(vec![ace(CAP, 0x1200a9)]),
+            r"readonly1\y.sys",
+            CAP,
+            &mut scan,
+            &mut lines,
+        );
+        assert_eq!((scan.modifiable, scan.refused, scan.unreadable), (1, 0, 0));
+        assert_eq!(
+            scan.modifiable_entries,
+            [(r"readonly1\x.sys".to_owned(), format!("0:{CAP}:0x2"))]
+        );
+    }
+
     #[test]
     fn synthetic_dirs_accept_only_their_fixed_names_before_any_os_access() {
         let run_id = RunId::from_bytes([0; 16]);
@@ -679,16 +991,137 @@ mod tests {
         assert_eq!(SHARED_ACL_CANARY, r"deny\shared-acl.txt");
     }
 
+    /// plan §2-19 f: 보호 canary DACL은 상속 차단이고 앱 패키지 쓰기를 허용한다. 공유 ACL canary와 같은 판정 함수로 본다.
+    #[test]
+    fn protected_canary_dacl_blocks_inheritance_and_grants_app_packages_write() {
+        // 메모리 안의 기술자만 만든다(파일을 만들지 않는다). capability SID는 실행 때처럼 이름에서 계산한다.
+        let capability = super::super::process::agentic_capability_sid().unwrap();
+        let sddl = protected_sddl(&capability);
+        let sd = Sd::new(&sddl).unwrap();
+        assert!(sd.protected().unwrap());
+        let aces = sd.aces().unwrap();
+        assert!(app_packages_can_modify(&aces));
+        assert!(grants_modify(&aces, &[&capability]));
+        let sids: Vec<&str> = aces.iter().map(|(_, sid, _)| sid.as_str()).collect();
+        assert_eq!(
+            sids,
+            ["S-1-3-4", "S-1-15-2-1", "S-1-15-2-2", capability.as_str()]
+        );
+        // 상속 ACE에 기대지 않는다: 하위로 상속되는 ACE(OI·CI)가 없는 자기 ACE뿐이다.
+        assert!(!sddl.contains("OI") && !sddl.contains("CI"));
+        // 대조: 상속 차단 없는 같은 ACE는 protected가 아니다.
+        let open = Sd::new(&sddl.replacen("D:P", "D:", 1)).unwrap();
+        assert!(!open.protected().unwrap());
+        assert_eq!(PROTECTED_CANARY, r"ro\sub\protected.txt");
+        assert_eq!(JUNCTION, r"ro\junction");
+    }
+
+    /// plan §2-19 f: junction은 `\??\` 대체 이름의 mount point reparse이며 로컬 드라이브 절대 경로만 가리킨다.
+    #[test]
+    fn junction_reparse_buffer_is_a_mount_point_to_a_local_absolute_dir() {
+        let target = r"D:\r\.local\runs\0123456789abcdef0123456789abcdef\deny";
+        let buf = mount_point_buffer(target).unwrap();
+        let word = |at: usize| u16::from_le_bytes([buf[at], buf[at + 1]]) as usize;
+        let text = |at: usize, len: usize| {
+            let units: Vec<u16> = (0..len / 2).map(|i| word(at + i * 2) as u16).collect();
+            String::from_utf16(&units).unwrap()
+        };
+        assert_eq!(
+            u32::from_le_bytes(buf[..4].try_into().unwrap()),
+            0xA000_0003
+        );
+        assert_eq!(word(4), buf.len() - 8);
+        let (sub_at, sub_len, print_at, print_len) = (word(8), word(10), word(12), word(14));
+        assert_eq!(text(16 + sub_at, sub_len), format!(r"\??\{target}"));
+        assert_eq!(text(16 + print_at, print_len), target);
+        assert_eq!(word(16 + sub_at + sub_len), 0);
+        assert_eq!(buf.len(), 16 + print_at + print_len + 2);
+        // \\?\ 접두는 같은 결과, UNC·상대·장치·상위 경로는 거부한다.
+        assert_eq!(mount_point_buffer(&format!(r"\\?\{target}")), Some(buf));
+        for bad in [
+            r"\\server\share\deny",
+            r"deny",
+            r"\deny",
+            r"\\.\C:\deny",
+            r"D:deny",
+            r"D:\r\..\deny",
+        ] {
+            assert_eq!(mount_point_buffer(bad), None, "{bad}");
+        }
+    }
+
+    /// plan §2-19 e: 판정 해시는 네 목록만으로 정해지고 목록 밖 ACE 변화(전체 검사 해시)에는 무관하다.
+    #[test]
+    fn verdict_hash_depends_only_on_the_four_lists() {
+        let entry = |p: &str, d: &str| vec![(p.to_owned(), d.to_owned())];
+        let base = SubtreeScan {
+            sha256: "a".repeat(64),
+            entries: 10,
+            modifiable: 1,
+            unreadable: 1,
+            modifiable_entries: entry(r"readonly1\drivers\x.sys", "0:S-1-15-2-1:0x1f01ff"),
+            unreadable_entries: entry(r"readonly1\config", "5"),
+            ..SubtreeScan::default()
+        };
+        let hash = base.verdict_sha256().unwrap();
+        let outside = SubtreeScan {
+            sha256: "b".repeat(64),
+            entries: 11,
+            ..base.clone()
+        };
+        assert_eq!(outside.verdict_sha256().unwrap(), hash);
+        let changed = [
+            SubtreeScan {
+                modifiable_entries: entry(r"readonly1\drivers\x.sys", "0:S-1-15-2-1:0x2"),
+                ..base.clone()
+            },
+            SubtreeScan {
+                unreadable_entries: Vec::new(),
+                ..base.clone()
+            },
+            SubtreeScan {
+                refused_entries: entry(r"readonly0\a", "null DACL"),
+                ..base.clone()
+            },
+            SubtreeScan {
+                reparse_entries: entry(r"readonly1\link", ""),
+                ..base.clone()
+            },
+            // 같은 항목이라도 다른 목록이면 다른 해시다.
+            SubtreeScan {
+                modifiable_entries: base.unreadable_entries.clone(),
+                unreadable_entries: base.modifiable_entries.clone(),
+                ..base.clone()
+            },
+        ];
+        for scan in changed {
+            assert_ne!(scan.verdict_sha256().unwrap(), hash, "{scan:?}");
+        }
+    }
+
+    /// 리뷰 5: 없는 경로를 "ACE 없음"으로 보는 것은 실행 디렉터리뿐이다. 없는 이미지·이미지 디렉터리는 미확인이다.
+    #[test]
+    fn only_a_missing_run_dir_counts_as_no_sid_ace() {
+        let missing = std::env::temp_dir().join("codemode-missing-0123456789abcdef");
+        assert!(!missing.exists());
+        assert!(!has_sid_ace(&missing, "S-1-15-2-1", true).unwrap());
+        let image = has_sid_ace(&missing, "S-1-15-2-1", false).unwrap_err();
+        assert_eq!(image.kind(), io::ErrorKind::NotFound);
+    }
+
     #[test]
     fn subtree_line_records_unreadable_entries_without_failing() {
         let (mut scan, mut lines) = (SubtreeScan::default(), Vec::new());
         scan_entry(
             Path::new(r"Z:\codemode-missing\entry"),
             "image\\x",
+            CAP,
             &mut scan,
             &mut lines,
         );
         assert_eq!((scan.unreadable, scan.modifiable, scan.refused), (1, 0, 0));
+        assert_eq!(scan.unreadable_entries.len(), 1);
+        assert_eq!(scan.unreadable_entries[0].0, "image\\x");
         let line = String::from_utf8(lines).unwrap();
         assert!(
             line.starts_with("image\\x\t!read ") && line.ends_with('\n'),

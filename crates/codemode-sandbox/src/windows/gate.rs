@@ -55,7 +55,8 @@ pub struct Key {
 }
 
 /// 실행 시 대조에 쓰는 행 내용. 기록용 필드(관문 ledger·증거 해시·하위 트리 해시·Host 토큰 종류·상위 Job·승인
-/// 일시)는 형식만 검사하고 보관하지 않는다.
+/// 일시)는 형식만 검사하고 보관하지 않는다. 하위 트리 해시 `subtree_dacl_sha256`은 전체 검사 해시가 아니라
+/// [`super::SubtreeScan::verdict_sha256`] 판정 해시다(spec §5).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Row {
     pub key: Key,

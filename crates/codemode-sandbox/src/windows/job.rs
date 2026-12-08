@@ -139,17 +139,20 @@ impl Job {
         Ok(info.PeakProcessMemoryUsed)
     }
 
-    /// 모든 프로세스를 끝내고 deadline 안에 Job이 비었는지 확인한다.
-    pub fn terminate_and_wait(&self, deadline: Duration) -> io::Result<bool> {
-        let until = Instant::now() + deadline;
+    /// Job 안의 모든 프로세스를 Host 정지 전용 종료 코드로 끝낸다(spec §6). 기다리지 않는다.
+    pub fn terminate(&self) -> io::Result<()> {
         // SAFETY: 이 Job의 유효 핸들이다.
-        check(unsafe { TerminateJobObject(self.raw(), 1) })?;
+        check(unsafe { TerminateJobObject(self.raw(), crate::HOST_STOP_EXIT) })
+    }
+
+    /// until까지 활성 프로세스 수가 0이 되는지 본다. 조회 실패는 None이다.
+    pub fn wait_empty(&self, until: Instant) -> Option<bool> {
         loop {
-            if self.accounting()?.1 == 0 {
-                return Ok(true);
+            if self.accounting().ok()?.1 == 0 {
+                return Some(true);
             }
             if Instant::now() >= until {
-                return Ok(false);
+                return Some(false);
             }
             thread::sleep(Duration::from_millis(10));
         }

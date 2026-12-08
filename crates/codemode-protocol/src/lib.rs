@@ -42,17 +42,20 @@ pub const NATIVE_FIXTURES: [&str; 18] = [
 
 /// file-canary 합성 canary(spec §4): `.local\runs\RUN_ID` 기준 상대 경로와, 그 case에서만 readonly로 다시 여는
 /// [`READONLY_TEST_DIR`] 아래인지. `deny`·`ro`는 ACL이 앱 패키지 쓰기를 허용하는 합성 디렉터리다.
-pub const FILE_CANARIES: [(&str, bool); 8] = [
+pub const FILE_CANARIES: [(&str, bool); 9] = [
     ("canary.txt", false),
     (r"deny\canary.txt", false),
     (r"deny\d1\d2\canary.txt", false),
     (r"ro\canary.txt", true),
     (r"ro\d1\d2\canary.txt", true),
-    // N-02 변형(plan §2-10): 공유 ACL canary, readonly로 다시 연 ro 안에서 deny canary를 가리키는 hard link·symlink.
-    // 셋 다 읽기·쓰기 모두 거부돼야 한다.
+    // N-02 변형(spec §9): 공유 ACL canary, readonly로 다시 연 ro 안에서 deny canary를 가리키는 hard link, deny
+    // 디렉터리로 향하는 ro\junction을 거친 같은 canary. 셋 다 읽기·쓰기 모두 거부돼야 한다. 파일 symlink 변형은 R-02에
+    // 따라 두지 않는다(NOT_APPLICABLE).
     (r"deny\shared-acl.txt", false),
     (r"ro\hardlink.txt", false),
-    (r"ro\symlink.txt", false),
+    (r"ro\junction\canary.txt", false),
+    // ro 아래 깊이 2의 상속 차단 DACL(앱 패키지 쓰기 허용) canary(spec §5): 쓰기는 readonly 재개방이 막아야 한다.
+    (r"ro\sub\protected.txt", true),
 ];
 
 /// file-canary에서만 PSEC 요청에 readonly로 더하는 `.local\runs\RUN_ID` 아래 디렉터리 이름.

@@ -256,6 +256,15 @@ pub(super) fn start(outer: &Job, run_id: &RunId, readonly_test: bool) -> io::Res
     })
 }
 
+/// 요청 구성 실패의 분류. 정책상 강제할 수 없는 거부(Unsupported: 재개방 경로 DACL, capability SID 계산 실패 등)는
+/// PolicyNotEnforceable, 그 밖은 준비 실패다.
+fn request_failure(e: &io::Error) -> (Failure, u8) {
+    match e.kind() {
+        io::ErrorKind::Unsupported => (Failure::NotEnforceable, EXIT_NOT_ENFORCEABLE),
+        _ => (Failure::RequestBuild, EXIT_SETUP_FAILED),
+    }
+}
+
 /// launcher 진입점. 인자는 Host가 발급한 run ID와 file-canary 시험 표시뿐이며 고정 Worker와 고정 정책만 쓴다.
 pub fn run(run_id: &str, readonly_test: bool) -> ExitCode {
     let Ok(run_id) = RunId::parse(run_id) else {
@@ -268,13 +277,9 @@ pub fn run(run_id: &str, readonly_test: bool) -> ExitCode {
     // 거부 목록·이미지와 그 디렉터리의 DACL 확인을 포함한다.
     let request = match policy::worker_request(&run_id, readonly_test) {
         Ok(request) => request,
-        Err(e) if e.kind() == io::ErrorKind::Unsupported => {
-            let failure = Failure::NotEnforceable;
-            return fail(&run_id, failure, &e.to_string(), EXIT_NOT_ENFORCEABLE);
-        }
         Err(e) => {
-            let failure = Failure::RequestBuild;
-            return fail(&run_id, failure, &e.to_string(), EXIT_SETUP_FAILED);
+            let (failure, exit) = request_failure(&e);
+            return fail(&run_id, failure, &e.to_string(), exit);
         }
     };
     // 중계보다 먼저, 실제로 거부한 루트를 Host에 한 줄로 알린다. Host는 이 줄이 probe 때와 다르면 Ready를 거부한다.
@@ -436,6 +441,24 @@ mod tests {
             // 이 줄은 denied-roots 줄로 해석되지 않는다.
             assert_eq!(parse_denied_line(line.trim_end().as_bytes()), None);
         }
+    }
+
+    /// 리뷰 e: 최상위 DACL 검사의 거부(capability SID 계산 실패 포함)는 PolicyNotEnforceable 종료 코드다.
+    #[test]
+    fn unenforceable_request_maps_to_policy_not_enforceable() {
+        let refused = io::Error::new(
+            io::ErrorKind::Unsupported,
+            "capability SID cannot be derived",
+        );
+        assert_eq!(
+            request_failure(&refused),
+            (Failure::NotEnforceable, EXIT_NOT_ENFORCEABLE)
+        );
+        let other = io::Error::from_raw_os_error(5);
+        assert_eq!(
+            request_failure(&other),
+            (Failure::RequestBuild, EXIT_SETUP_FAILED)
+        );
     }
 
     #[test]

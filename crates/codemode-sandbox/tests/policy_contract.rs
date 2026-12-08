@@ -8,8 +8,9 @@ use codemode_protocol::{
     Stage,
 };
 use codemode_sandbox::{
-    Arch, Backend, Capability, ConformanceEntry, Fault, HostInfo, IsolatedWorker, Observation,
-    Policy, Reap, RunOutcome, Sandbox, SandboxError, WindowsRelease,
+    Arch, Backend, Capability, ConformanceEntry, Fault, HOST_STOP_EXIT, HostInfo, IsolatedWorker,
+    Observation, Policy, Reap, RunOutcome, Sandbox, SandboxError, StopSteps, Stopped,
+    WindowsRelease, rank, stop,
 };
 
 #[test]
@@ -99,6 +100,53 @@ struct Fake {
     delivered: Vec<Vec<u8>>,
     /// 생성마다 받은 정책의 launcher 종료 지연(child-deny-launcher-exit 전용 경로).
     delays: Vec<Option<Duration>>,
+    /// deliver·supervise가 돌려줄 실행 결과.
+    outcome: RunOutcome,
+    /// 있으면 terminate가 고정 reap 대신 spec §6 정지 순서를 이 모형으로 돌린다.
+    stop_model: Option<StopModel>,
+    stop_started: Duration,
+    /// 정지 순서 기록(회수마다 하나).
+    stops: Vec<Stopped>,
+}
+
+/// spec §6 정지 순서의 가짜 OS 모형. 시각은 정지 시작 기준이다.
+#[derive(Clone, Copy, Debug)]
+struct StopModel {
+    /// Worker를 식별해 먼저 끝낼 수 있다.
+    identified: bool,
+    /// launcher가 끝나는 (시각, 종료 코드). None이면 외부 Job 종료 전에는 끝나지 않는다.
+    launcher_exit: Option<(Duration, u32)>,
+    /// 외부 Job 종료 뒤 launcher 핸들이 신호되기까지 걸리는 시간. Job 빔과 Worker 핸들은 바로 관측된다.
+    launcher_signal: Duration,
+}
+
+impl StopSteps for Fake {
+    fn now(&mut self) -> Duration {
+        self.clock
+    }
+    fn stop_worker(&mut self) -> bool {
+        self.stop_started = self.clock;
+        self.stop_model.unwrap().identified
+    }
+    fn wait_launcher(&mut self, timeout: Duration) -> Option<u32> {
+        match self.stop_model.unwrap().launcher_exit {
+            Some((at, code)) if at <= timeout => {
+                self.clock = self.clock.max(self.stop_started + at);
+                Some(code)
+            }
+            _ => {
+                self.clock += timeout;
+                None
+            }
+        }
+    }
+    fn kill_outer(&mut self) {}
+    fn wait_gone(&mut self, timeout: Duration) -> [Option<bool>; 3] {
+        let model = self.stop_model.unwrap();
+        let signaled = model.launcher_signal <= timeout;
+        self.clock += model.launcher_signal.min(timeout);
+        [Some(true), Some(signaled), model.identified.then_some(true)]
+    }
 }
 
 impl Fake {
@@ -135,7 +183,20 @@ impl Fake {
             terminated: 0,
             delivered: Vec::new(),
             delays: Vec::new(),
+            outcome: RunOutcome::Finished,
+            stop_model: None,
+            stop_started: Duration::ZERO,
+            stops: Vec::new(),
         }
+    }
+
+    /// child-deny-launcher-exit 정책이면 Host가 launcher를 전용 종료 코드로 직접 끝낸다(Windows launcher_exit와 같다).
+    fn run_path(&mut self) -> RunOutcome {
+        self.clock += self.run_cost;
+        if let (Some(Some(_)), Some(model)) = (self.delays.last(), self.stop_model.as_mut()) {
+            model.launcher_exit = Some((Duration::ZERO, HOST_STOP_EXIT));
+        }
+        self.outcome
     }
 }
 
@@ -174,22 +235,30 @@ impl Backend for Fake {
         Some(std::io::empty())
     }
     fn deliver(&mut self, _: &mut u32, frame: &[u8], _: Duration) -> RunOutcome {
-        self.clock += self.run_cost;
         self.delivered.push(frame.to_vec());
-        RunOutcome::Finished
+        self.run_path()
     }
     fn send(&mut self, _: &mut u32, frame: &[u8], _: Duration) -> bool {
         self.delivered.push(frame.to_vec());
         true
     }
     fn supervise(&mut self, _: &mut u32) -> RunOutcome {
-        self.clock += self.run_cost;
-        RunOutcome::Finished
+        self.run_path()
     }
     fn terminate(&mut self, _: u32) -> Reap {
-        self.clock += self.reap_cost;
         self.terminated += 1;
-        self.reap
+        if self.stop_model.is_none() {
+            self.clock += self.reap_cost;
+            return self.reap;
+        }
+        let stopped = stop(self, Policy::P0.deadlines().reap);
+        self.stops.push(stopped);
+        // spec §6 (3)(4)는 Windows 관측이라 가짜에서는 성립으로 둔다.
+        Reap {
+            process_gone: stopped.gone(),
+            resources_released: rank(&[stopped.launcher_clean(), Some(true), Some(true)]),
+            violation: false,
+        }
     }
 }
 
@@ -232,6 +301,7 @@ struct Outcome {
     spawned: u32,
     terminated: u32,
     delivered: Vec<Vec<u8>>,
+    stops: Vec<Stopped>,
 }
 
 /// 전체 수명주기. 실패 지점 이후 단계는 실행되지 않으며 생성된 Worker는 항상 회수한다.
@@ -255,6 +325,7 @@ fn lifecycle_with(fake: Fake, mut s: HostSession, payload: Payload) -> Outcome {
         spawned: b.spawned,
         terminated: b.terminated,
         delivered: b.delivered.clone(),
+        stops: b.stops.clone(),
     }
 }
 
@@ -590,6 +661,118 @@ fn fake_cleanup_needs_observed_exit_within_deadline() {
         });
         assert_eq!(o.cleanup, Some(expected), "{reap:?} {reap_cost:?}");
     }
+}
+
+fn stop_fake(model: StopModel) -> Fake {
+    Fake {
+        stop_model: Some(model),
+        ..Fake::healthy()
+    }
+}
+
+fn model(launcher_exit: Option<(Duration, u32)>, launcher_signal: Duration) -> StopModel {
+    StopModel {
+        identified: true,
+        launcher_exit,
+        launcher_signal,
+    }
+}
+
+/// plan §2-19 b(spec §6): Worker를 먼저 끝낸 뒤 회수 deadline(5초)의 절반 안에서 launcher 자체 종료를 기다리고,
+/// 외부 Job을 끝낸 뒤 남은 deadline 안에서 Job 빔과 두 핸들 종료를 본다.
+#[test]
+fn fake_stop_order_waits_half_the_reap_deadline_for_the_launcher() {
+    let ms = Duration::from_millis;
+    let cases = [
+        // 절반 안 자체 exit 0, 핸들도 곧 신호: Verified, 외부 종료 아님. 절반 경계도 자체 종료다.
+        (model(Some((ms(800), 0)), ms(10)), false, Cleanup::Verified),
+        (model(Some((ms(2500), 0)), ms(10)), false, Cleanup::Verified),
+        // 자체 종료가 절반을 넘으면 외부 종료·Unknown.
+        (model(Some((ms(2600), 0)), ms(10)), true, Cleanup::Unknown),
+        (model(None, ms(10)), true, Cleanup::Unknown),
+        // 스스로 비0 종료는 Failed.
+        (model(Some((ms(100), 4)), ms(10)), false, Cleanup::Failed),
+        // Host가 직접 끝낸 launcher(전용 종료 코드)는 외부 종료·Unknown.
+        (
+            model(Some((Duration::ZERO, HOST_STOP_EXIT)), ms(10)),
+            true,
+            Cleanup::Unknown,
+        ),
+        // 늦게 신호되는 핸들이 남은 deadline(1초 대기 뒤 4초) 안이면 소멸이다.
+        (
+            model(Some((ms(1000), 0)), ms(3900)),
+            false,
+            Cleanup::Verified,
+        ),
+        // 전체 deadline 안에 신호되지 않으면 Failed다.
+        (model(Some((ms(1000), 0)), ms(4100)), false, Cleanup::Failed),
+        (model(None, ms(2600)), true, Cleanup::Failed),
+        // Worker를 식별하지 못하면 launcher를 기다리지 않고 바로 외부 종료한다: Unknown.
+        (
+            StopModel {
+                identified: false,
+                ..model(Some((ms(100), 0)), ms(10))
+            },
+            true,
+            Cleanup::Unknown,
+        ),
+    ];
+    for (model, external, expected) in cases {
+        let o = lifecycle(stop_fake(model));
+        assert_eq!(o.result, Ok(RunOutcome::Finished), "{model:?}");
+        assert_eq!(o.cleanup, Some(expected), "{model:?}");
+        assert_eq!(o.stops.len(), 1, "{model:?}");
+        assert_eq!(o.stops[0].external_stop, external, "{model:?}");
+        assert!(!o.stops[0].late, "{model:?}");
+    }
+    // 미식별이면 launcher 종료 코드를 기다려 읽지 않는다.
+    let o = lifecycle(stop_fake(StopModel {
+        identified: false,
+        ..model(Some((ms(100), 0)), ms(10))
+    }));
+    assert_eq!(o.stops[0].self_exit, None);
+}
+
+/// plan §2-19 b: 정상 종료·timeout·감독 위반·child-deny-launcher-exit가 모두 같은 정지 순서를 거치고 외부 종료
+/// 기록이 남는다.
+#[test]
+fn fake_every_run_path_keeps_the_external_stop_record() {
+    let ms = Duration::from_millis;
+    for outcome in [
+        RunOutcome::Finished,
+        RunOutcome::TimedOut,
+        RunOutcome::WorkerTerminated,
+    ] {
+        let late = lifecycle(Fake {
+            outcome,
+            ..stop_fake(model(None, ms(10)))
+        });
+        assert_eq!(late.result, Ok(outcome));
+        assert_eq!(late.cleanup, Some(Cleanup::Unknown), "{outcome:?}");
+        assert!(late.stops[0].external_stop, "{outcome:?}");
+        let own = lifecycle(Fake {
+            outcome,
+            ..stop_fake(model(Some((ms(300), 0)), ms(10)))
+        });
+        assert_eq!(own.cleanup, Some(Cleanup::Verified), "{outcome:?}");
+        assert!(!own.stops[0].external_stop, "{outcome:?}");
+    }
+    // child-deny-launcher-exit: launcher가 절반 안에 스스로 끝날 모형이어도 Host가 먼저 직접 끝냈으므로 외부 종료다.
+    let mut sandbox = Sandbox::new(stop_fake(model(Some((ms(300), 0)), ms(10))));
+    let mut worker = spawn_conformance(&mut sandbox, "child-deny-launcher-exit", RUN).unwrap();
+    let ready = sandbox.verify_ready(&mut worker).unwrap();
+    let entry = ConformanceEntry::open();
+    let mut s = session(Profile::CONFORMANCE);
+    let outcome = sandbox.run_conformance(&entry, ready, &mut s, Json::Null);
+    assert_eq!(outcome, Ok(RunOutcome::Finished));
+    assert_eq!(
+        sandbox.terminate_and_collect(worker).cleanup,
+        Cleanup::Unknown
+    );
+    let stopped = sandbox.backend().stops[0];
+    assert!(stopped.external_stop);
+    assert_eq!(stopped.self_exit, Some(HOST_STOP_EXIT));
+    assert_eq!(stopped.launcher_clean(), None);
 }
 
 /// spec §6: 회수가 불확실하면(Failed·Unknown) 그 Sandbox는 새 실행을 Worker 생성 전에 CleanupFailed로 거부한다.
