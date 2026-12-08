@@ -1,7 +1,7 @@
 # IPC v1·실행 상태·결과 계약
 
 - 출처: foundation spec-10 §5–§7 가운데 B-02(2026-12-04 PASS, C-03·C-04)와 B-03b의 conformance 프로필(C-03), 프레임 메모리 회귀(C-11)로 `codemode-protocol`과 sandbox 정책에 구현된 순수 계약이다. 2026-12-05 재기준화 때 옮겼다.
-- 이 문서는 Worker 프레임·메시지·실행 상태·오류의 형식과 P0 상한 값을 소유한다. Windows pipe 배치·Native 감독·Ready 관측은 [native-gate spec](../../changes/native-gate/spec.md)이, Gateway/Broker 예산과 외부 호출 처리는 해당 후속 change spec이 소유한다. 결정 배경은 [decisions](decisions.md)다.
+- 이 문서는 Worker 프레임·메시지·실행 상태·오류의 형식과 P0 상한 값을 소유한다. Windows pipe 배치·Native 감독·Ready 관측은 [native-gate spec](../changes/native-gate/spec.md)이, Gateway/Broker 예산과 외부 호출 처리는 해당 후속 change spec이 소유한다. 결정 배경은 [decisions](decisions.md)다.
 - 미증명: P0 값과 Ready·Reaped 조건, Job 기반 집행의 OS 강제(Native 관문), JavaScript payload, ToolCall 실제 처리와 Broker의 외부 호출 처리. B-02 구현에서 run_id 결합은 이름 대조뿐이고(실제 pipe·프로세스 결합은 native-gate), JSON-RPC 오류는 code만 호출 보고에 남으며, 취소와 경쟁해 버린 ToolCall은 `calls`에 나타나지 않는다. fake backend 결과는 OS 증거가 아니다.
 
 ## 1. 실행 상태
@@ -58,7 +58,7 @@ Worker가 보낸 Hello/Ready는 버전·생존 확인만 한다. Host는 자기 
 | Cancel / H→W | `{reason:"user"\|"deadline"\|"shutdown"\|"violation"}`. 해당 run 전체 대상, 개별 도구 취소 통지는 Host가 별도 관리 |
 | Error / 양방향 | ErrorBody는 `{code:ErrorCode, stage:string, message:string}`. stage는 위 상태 이름, message는 가린 UTF-8 최대 1 KiB. code는 §5의 닫힌 오류 목록이며 Worker는 자신의 입력/Runtime/자원 실패만 보고할 수 있음 |
 
-`McpToolResult`는 협상 버전의 `content`와 선택 필드 `structuredContent`/`isError`/`_meta`를 손실 없이 보존한 객체다. ContentBlock은 해당 버전의 text/image/audio/resource_link/embedded resource 등을 구분하는 닫힌 union이다. JSON-RPC 오류는 tool isError로 바꾸지 않고 `{status:"response_received", rpc_error:{code:integer,message:string,data?:Json}}`라는 CallOutcome 분기로 운반한다. message/data는 가린 값이며 원격 오류 분류로도 보존한다. 미지원 버전/종류는 [foundation spec §9](../../changes/local-codemode-foundation/spec.md#9-mcp-및-제한-javascript의-단계별-기능)에 따라 명시 오류다. resource 도구 결과 보존은 resources/read 지원 선언이나 URI 자동 fetch를 뜻하지 않는다.
+`McpToolResult`는 협상 버전의 `content`와 선택 필드 `structuredContent`/`isError`/`_meta`를 손실 없이 보존한 객체다. ContentBlock은 해당 버전의 text/image/audio/resource_link/embedded resource 등을 구분하는 닫힌 union이다. JSON-RPC 오류는 tool isError로 바꾸지 않고 `{status:"response_received", rpc_error:{code:integer,message:string,data?:Json}}`라는 CallOutcome 분기로 운반한다. message/data는 가린 값이며 원격 오류 분류로도 보존한다. 미지원 버전/종류는 [foundation spec §9](../changes/local-codemode-foundation/spec.md#9-mcp-및-제한-javascript의-단계별-기능)에 따라 명시 오류다. resource 도구 결과 보존은 resources/read 지원 선언이나 URI 자동 fetch를 뜻하지 않는다.
 
 활성 호출 map은 Host가 실제 pipe/run과 call_id를 결합해 소유한다. 여러 호출의 ToolResult는 역순 도착해도 call_id에 귀속한다. 미발행 ID·중복 응답은 프로토콜 위반이며 한 번 완료된 호출을 재완료하지 않는다. Worker의 Result/Error가 활성 호출 중 도착하면 성공을 거부하고 Stopping으로 전환해 각 외부 호출의 확정/불명 상태를 수집한다. 취소 이후 늦은 결과는 Host의 증거 상태만 갱신하고 Worker에 전달하거나 실행을 성공으로 바꾸지 않는다. Error/Cancel 자체에 응답을 요구하는 루프는 없다.
 

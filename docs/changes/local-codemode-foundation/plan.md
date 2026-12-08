@@ -3,8 +3,8 @@
 - 문서판: plan-6. 기준일: 2026-12-05. 2026-12-05 사용자 승인(UI 선택 16차), 독립 감사 2회 반영. 실행 모드: M1. 직전판은 plan-5(2026-12-04 사용자 승인, UI 선택)다.
 - 재기준화(2026-12-05 사용자 결정): foundation ID는 B-00–B-03b로 닫고 B-04–B-06은 [native-gate](../native-gate/plan.md)로 넘겼다. 이 문서는 이력이며 실행 범위가 아니다. 현재 change와 범위는 devflow `change-check <stage>`가 알려 주고, 본문의 status 참조는 Git 이력의 `ced994b` 판 status를 뜻한다.
 - plan-5 대비 변경: spec-10 [D-5]에 맞춰 §10의 M2·M3·M5 행에 H와 모드 검사를 넣고, §10.1 M2 설계 입력, §10.2 M5 측정 조건, §10.3 재확인 시점을 더했다. B-00–B-06은 바꾸지 않았다.
-- 상위 계약: [intent](intent.md), [spec](spec.md), [workspace](../../specs/local-codemode/workspace.md).
-- 현재 완료·미검증·허용 범위는 [status](status.md)를 따른다.
+- 상위 계약: [intent](intent.md), [spec](spec.md), [workspace](../../specs/workspace.md).
+- 현재 완료·미검증·허용 범위는 status(삭제, Git 이력 `f3c7353`)를 따른다.
 
 ## 1. 범위·Git·실행 전 조건
 
@@ -47,7 +47,7 @@ C-03 이후 Cargo 명령도 build.rs/proc-macro를 실행할 수 있으므로 B-
 
 정확한 순서는 **B-00a 후보/빌드 경로 정적 검토 → B-01a manifest·최소 source 작성만 → B-00b lock 생성/fetch·실제 고정 소스 최종 신뢰 검토 → B-01b 첫 컴파일/검사 → B-02**다. B-00a의 후보 판단만으로 빌드를 허용하지 않는다. generate-lockfile/fetch 전에 effective Cargo source/registry/credential-provider 및 관련 실행 설정도 비밀 값 없이 필요한 종류/경로만 확인한다. build script/proc-macro 실행 전 신뢰 검토와, 이미 검토한 Cargo의 metadata 해결·다운로드 동작을 구분한다.
 
-정적 검토 요지는 이 계획에, 실제 결과·입력 해시는 [status](status.md)에, 원시 합성 기록은 `.local/proofs/`에 둔다. 실제 코드 dependency는 Windows target의 sandbox에만 추가한다. SDK package/build.rs·native helper·telemetry build 경로·모든 실행되는 전이 build script/proc-macro를 읽고 다음을 기록한다.
+정적 검토 요지는 이 계획에, 실제 결과·입력 해시는 status(삭제, Git 이력 `f3c7353`)에, 원시 합성 기록은 `.local/proofs/`에 둔다. 실제 코드 dependency는 Windows target의 sandbox에만 추가한다. SDK package/build.rs·native helper·telemetry build 경로·모든 실행되는 전이 build script/proc-macro를 읽고 다음을 기록한다.
 
 - 출처/revision 또는 registry checksum, license/동봉 의무, 필요한 feature와 native 개발 도구, 예상 read/write/child/network 효과, 출처를 신뢰 대상으로 분류한 구체 근거와 검토자.
 - public API `mxc_sdk::v1`/SDK release/JSON 계약 축의 구분, 실제 native PSEC 확인 API, 정책/상한/핸들/생성·종료 경로와 SDK가 제공하지 않는 지점.

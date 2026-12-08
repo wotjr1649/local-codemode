@@ -1,10 +1,10 @@
 # local-codemode 상세 설계
 
 - 문서판: spec-10. 기준일: 2026-12-05. 2026-12-05 사용자 승인(UI 선택 16차), 독립 감사 2회 반영. 직전판은 spec-9(2026-12-04 사용자 승인(UI 선택), 독립 감사 3회 반영)다.
-- 재기준화(2026-12-05 사용자 결정): foundation ID는 B-00–B-03b로 닫고 B-04–B-06은 [native-gate](../native-gate/spec.md)로 넘겼다. 이 문서는 이력이다. 구현된 순수 계약은 [docs/specs](../../specs/local-codemode/ipc-protocol.md)로 옮겼고, 미증명 계약은 후속 change spec이 다시 기술한다. 본문의 status 참조는 Git 이력의 `ced994b` 판 status를 뜻한다.
+- 재기준화(2026-12-05 사용자 결정): foundation ID는 B-00–B-03b로 닫고 B-04–B-06은 [native-gate](../native-gate/spec.md)로 넘겼다. 이 문서는 이력이다. 구현된 순수 계약은 [docs/specs](../../specs/ipc-protocol.md)로 옮겼고, 미증명 계약은 후속 change spec이 다시 기술한다. 본문의 status 참조는 Git 이력의 `ced994b` 판 status를 뜻한다.
 - spec-9 대비 변경: 사용자 결정 15차의 실행 모드 G/H([D-5](#d-5))를 §1·§6.2·§8·§9·§11·§12에 반영했다. M0/M1과 Native 절(§3–§5, §14)은 바꾸지 않았다. Code Mode 비교 분석에서 나온 M2 설계 입력은 plan에 목록으로만 두고, spec 계약 변경은 M2 시작 때 감사와 함께 한다(사용자 결정 14차).
-- 상위 요구사항: [intent](intent.md). Rust/루트 계약: [workspace](../../specs/local-codemode/workspace.md).
-- 구현 순서와 현재 범위는 [plan](plan.md), [status](status.md)를 따른다.
+- 상위 요구사항: [intent](intent.md). Rust/루트 계약: [workspace](../../specs/workspace.md).
+- 구현 순서와 현재 범위는 [plan](plan.md), status(삭제, Git 이력 `f3c7353`)를 따른다.
 
 ## 1. 구조와 신뢰 경계
 
@@ -39,7 +39,7 @@ Host/정책/Broker/SDK와 검토한 OS 기능은 신뢰 기반이다. 이미 장
 
 고정 Native 검사는 실제 OS 호출을 시도해 차단을 관찰해야 하므로 그 최소 바인딩은 허용한다. 이 코드는 검토된 자체 fixture이며 생성 JS에 OS/FFI API를 노출하지 않는다. native_fixture 선택은 신뢰된 conformance harness의 내부 경로에만 두고 공개 Gateway run_code에는 노출하지 않는다. 코드/feature/산출물이 바뀌면 과거 M0 artifact의 증거를 새 배포물 PASS로 자동 승계하지 않는다.
 
-> 외부 호출 가능한 라이브러리 수명주기와 공개 API 금지 경계는 [workspace §2](../../specs/local-codemode/workspace.md#2-cargo와-패키지-경계)로 옮겼다(2026-12-05 재기준화).
+> 외부 호출 가능한 라이브러리 수명주기와 공개 API 금지 경계는 [workspace §2](../../specs/workspace.md#2-cargo와-패키지-경계)로 옮겼다(2026-12-05 재기준화).
 
 ## 3. 지원과 실패 시 거부
 
@@ -106,7 +106,7 @@ MXC의 Native PSEC 지원과 파일 default-deny 충족은 다르다. SDK 문서
 
 ## 5. 생성·준비·실행·종료 계약
 
-> 실행 상태 표와 Hello/Ready 규칙은 [ipc-protocol §1](../../specs/local-codemode/ipc-protocol.md)로 옮겼다(2026-12-05 재기준화).
+> 실행 상태 표와 Hello/Ready 규칙은 [ipc-protocol §1](../../specs/ipc-protocol.md)로 옮겼다(2026-12-05 재기준화).
 
 생성 도중 Host 사망을 포함해 모든 시점에 Worker 잔존이 없어야 한다. `CREATE_SUSPENDED → Job 연결 → resume` 사이에 부모가 죽는 틈을 단순 RAII/kill-on-close만으로 해결했다고 취급하지 않는다. 고정 SDK(v1.1.0)는 Worker를 정지 상태로 만든 뒤 자체 Job(kill-on-close)에 연결하고 재개하며, 그 사이 부모가 죽으면 정지 프로세스가 남는다. 메모리·자식 제한과 생성 시점 개입 수단도 없다(B-00 정적 검토). 따라서 Windows는 다음 구조를 쓴다.
 
@@ -127,11 +127,11 @@ MXC의 Native PSEC 지원과 파일 default-deny 충족은 다르다. SDK 문서
 
 IPC는 실행마다 새로 만든 상속 전용 pipe다. Windows에서는 Host↔launcher 익명 pipe 3개와 SDK가 Worker stdin/stdout/stderr로 만든 익명 pipe 3개를 launcher가 1:1로 바이트 그대로 중계한다(프레임은 stdin/stdout, 진단은 stderr). launcher는 프레임을 해석·변형·확장하지 않으며 모든 검증과 누계는 Host가 한다. Worker stderr는 진단 채널로 따로 누계한다. 임의 endpoint·파일·socket을 Worker 입력으로 받지 않는다. Host는 물리적 pipe/소유 프로세스와 run ID를 결합하며 ID 문자열만 맞는 메시지를 인증하지 않는다. stdout을 사용하는 경우 이 채널은 프레임 전용이며 진단은 별도 제한 채널로 보낸다. 비상 출력도 전체 예산에 포함한다.
 
-> 프레임·envelope 규칙과 P0 상한은 [ipc-protocol §2–§3](../../specs/local-codemode/ipc-protocol.md)로 옮겼다(2026-12-05 재기준화).
+> 프레임·envelope 규칙과 P0 상한은 [ipc-protocol §2–§3](../../specs/ipc-protocol.md)로 옮겼다(2026-12-05 재기준화).
 
 ### 6.1 메시지 본문과 상관관계
 
-> 메시지 본문과 상관관계 계약은 [ipc-protocol §4](../../specs/local-codemode/ipc-protocol.md)로 옮겼다(2026-12-05 재기준화).
+> 메시지 본문과 상관관계 계약은 [ipc-protocol §4](../../specs/ipc-protocol.md)로 옮겼다(2026-12-05 재기준화).
 
 ### 6.2 Worker 밖 Gateway/Broker 예산
 
@@ -145,9 +145,9 @@ search_tools의 tools/list 각 페이지, 정의 조회의 downstream 요청, �
 
 ## 7. 결과·오류·외부 호출 상태
 
-> 공통 오류 목록과 실행 결과 상태는 [ipc-protocol §5](../../specs/local-codemode/ipc-protocol.md)로 옮겼다(2026-12-05 재기준화).
+> 공통 오류 목록과 실행 결과 상태는 [ipc-protocol §5](../../specs/ipc-protocol.md)로 옮겼다(2026-12-05 재기준화).
 
-외부 호출 상태 목록은 [ipc-protocol §5](../../specs/local-codemode/ipc-protocol.md)에 있다. 전송 시작 뒤 응답 손실·취소·서버 crash는 효과가 없었다고 추정하지 않는다. MCP cancellation 통지는 강제 종료·부작용 취소 보장이 아니다. 읽기 전용 호출도 자동 재실행하지 않으며 사용자가 불명 상태를 보고 새로 요청하게 한다. 외부 서버를 종료하는 권한은 Worker 종료 권한과 다르다. [S-06](#s-06).
+외부 호출 상태 목록은 [ipc-protocol §5](../../specs/ipc-protocol.md)에 있다. 전송 시작 뒤 응답 손실·취소·서버 crash는 효과가 없었다고 추정하지 않는다. MCP cancellation 통지는 강제 종료·부작용 취소 보장이 아니다. 읽기 전용 호출도 자동 재실행하지 않으며 사용자가 불명 상태를 보고 새로 요청하게 한다. 외부 서버를 종료하는 권한은 Worker 종료 권한과 다르다. [S-06](#s-06).
 
 ## 8. 서버 등록·Broker 인가
 
@@ -210,7 +210,7 @@ MXC의 필수 진단은 일반 동의/옵션만으로 꺼진다고 가정할 수
 
 동일 배포 후보에 대해 정상·정책 거부·취소·crash·지연된 종료 경로의 외부 연결을 관찰하고, 별도 합성 송신 대조군으로 관측기의 동작을 증명한다. 관측 공백/암호화 트래픽/OS 독립 수집을 숨기지 않는다. 단순히 패킷을 못 봤거나 Worker가 offline인 것만으로 Host SDK 무전송 PASS를 선언하지 않는다. 무전송 증거 불충분은 BLOCKED, 실제 전송은 FAIL이다. 제품이 OS/다른 앱의 독자적 진단을 모두 끈다고 주장하지 않는다.
 
-원시 증거·로컬 설정은 `.local/`에 보관하고 ignore한다. 수집 시점부터 실제 비밀은 배제한다. [status](status.md)의 검증 절에는 검토한 가린 요약, test ID, 입력/fixture·정책·binary 해시, 정확한 환경, 명령/exit, 기대/관측, 대조군, 한계·판정만 Git 추적 대상으로 둔다. 원시 개인 경로·계정·환경 값·도구 payload를 게시하지 않는다. 해시가 증거의 검토나 접근 통제를 대신하지 않는다. 명시적 삭제 요청/검증 종료 후 보존 필요를 검토하며 영구 실행 이력 DB는 만들지 않는다.
+원시 증거·로컬 설정은 `.local/`에 보관하고 ignore한다. 수집 시점부터 실제 비밀은 배제한다. status(삭제, Git 이력 `f3c7353`)의 검증 절에는 검토한 가린 요약, test ID, 입력/fixture·정책·binary 해시, 정확한 환경, 명령/exit, 기대/관측, 대조군, 한계·판정만 Git 추적 대상으로 둔다. 원시 개인 경로·계정·환경 값·도구 payload를 게시하지 않는다. 해시가 증거의 검토나 접근 통제를 대신하지 않는다. 명시적 삭제 요청/검증 종료 후 보존 필요를 검토하며 영구 실행 이력 DB는 만들지 않는다.
 
 시험 상태는 `PASS / FAIL / BLOCKED / NOT_RUN / NOT_APPLICABLE`로 구분한다. 정책이 허용한 제외만 NOT_APPLICABLE이며 환경 부족은 BLOCKED다. 실행하지 않은 source review는 `document_checked`로만 기록하고 runtime PASS와 구분한다. 같은 binary/환경/입력/조건이 유지된 증거는 재사용하고 관련 변경이 있을 때만 재검증한다.
 

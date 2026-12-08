@@ -1,13 +1,13 @@
 # Rust 워크스페이스와 개발 규칙
 
-- 문서판: workspace-8(2026-12-05 재기준화, 사용자 승인 전). 직전판 workspace-7은 spec-8과 함께 2026-12-04 사용자 승인. 기준일: 2026-12-05.
-- foundation change에서 나온 Rust/루트 계약이다. 현재 change의 ID와 intent·spec·plan·status는 devflow `change-check <stage>`가 알려 준다.
+- 문서판: workspace-9(2026-12-08 devflow 0.13.0 구조 이전·toolchain 1.100.1, 사용자 승인 전). 직전판 workspace-8은 2026-12-05 재기준화판. 기준일: 2026-12-08.
+- foundation change에서 나온 Rust/루트 계약이다. 현재 change의 ID와 intent·spec·plan은 devflow `change-check <stage>`가 알려 준다.
 
 ## 1. 실제 루트 구성
 
 ```text
 local-codemode/
-  AGENTS.md / CLAUDE.md
+  AGENTS.md / CLAUDE.md / .devflow.json
   Cargo.toml / Cargo.lock / rust-toolchain.toml
   .cargo/config.toml  # MXC 비라우팅 빌드 입력, B-03에서 추가
   .gitignore / .gitattributes
@@ -18,17 +18,17 @@ local-codemode/
     codemode-worker/
     codemode-cli/
   docs/
-    changes/<id>/{intent,spec,plan,status}.md  # change마다 하나의 출시 결과
-    specs/local-codemode/{workspace,ipc-protocol,decisions}.md
+    changes/<id>/{intent,spec,plan}.md  # change마다 하나의 출시 결과
+    specs/{workspace,ipc-protocol,decisions}.md  # 계약마다 평면 파일 하나
     conversations/
-  .work/ / .local/ / target/  # 로컬 상태·증거·빌드 출력, ignore
+  .work/ / artifacts/ / .local/ / target/  # 진행 상태·가린 증거·원시 증거·빌드 출력, ignore
 ```
 
 각 member에 자체 Cargo.toml을 둔다. 테스트는 member의 tests/ 또는 source 내부에 두고 plan에서 명령/target을 지정한다. virtual workspace 루트의 tests/*.rs를 Cargo가 자동 실행한다고 가정하지 않는다. 공유 fixture는 필요할 때 tests/fixtures/에 합성 데이터만 추가한다. 실사용자 파일·인증 값·원시 로그는 fixture가 아니다. 빈 디렉터리·추가 crate·xtask·웹 UI·DB·벤치마크/CI 프레임워크를 미리 만들지 않는다.
 
 ## 2. Cargo와 패키지 경계
 
-제품은 Rust 2024, resolver 3, rust-version/toolchain 1.100.0과 4개 명시 member를 사용한다. 실제 설정은 [Cargo.toml](../../../Cargo.toml), [toolchain](../../../rust-toolchain.toml), [lock](../../../Cargo.lock)을 따른다. SDK의 edition/toolchain과 제품 설정을 혼동하지 않는다. SDK/1.100.0의 실제 호환은 미검증이다.
+제품은 Rust 2024, resolver 3, rust-version/toolchain 1.100.1과 4개 명시 member를 사용한다. 실제 설정은 [Cargo.toml](../../Cargo.toml), [toolchain](../../rust-toolchain.toml), [lock](../../Cargo.lock)을 따른다. SDK의 edition/toolchain과 제품 설정을 혼동하지 않는다. SDK와 1.100.1의 Native 실행 호환은 미검증이다.
 
 ```text
 codemode-cli -> codemode-sandbox -> codemode-protocol
@@ -46,17 +46,17 @@ Cargo.lock을 추적하고 검증/Release는 --locked를 사용한다. Git depen
 
 ## 3. Git·설정·증거
 
-실제 규칙은 [.gitignore](../../../.gitignore)와 [.gitattributes](../../../.gitattributes)가 소유한다. target/dist, .local/.work, artifacts/handoff, Python cache와 개인 .env는 제외한다. Cargo.lock·지침·소스·합성 fixture·현재 설계는 검토 대상으로 남긴다. .env.example은 필요할 때 가린 예제만 둔다. *.json, *.log, .cargo/, .github/, .codex/, .claude/ 전체를 숨기지 않는다. 개인 IDE/OS 파일은 기존 사용자 exclude를 존중하고 전역 설정을 바꾸지 않는다.
+실제 규칙은 [.gitignore](../../.gitignore)와 [.gitattributes](../../.gitattributes)가 소유한다. target/dist, .local/.work, artifacts, Python cache와 개인 .env는 제외한다. Cargo.lock·지침·소스·합성 fixture·현재 설계는 검토 대상으로 남긴다. .env.example은 필요할 때 가린 예제만 둔다. *.json, *.log, .cargo/, .github/, .codex/, .claude/ 전체를 숨기지 않는다. 개인 IDE/OS 파일은 기존 사용자 exclude를 존중하고 전역 설정을 바꾸지 않는다.
 
 MXC 비라우팅에는 project-local .cargo/config.toml이 필요하다(B-00 정적 검토). build 입력을 검토하고 빈 MXC_TELEMETRY_COMPONENT_PATH의 강제/전파와 Release 산출물을 확인한다. 미설정과 빈 값을 같게 취급하지 않는다. 설정을 ignore하거나 전역 Cargo 설정을 바꾸지 않는다.
 
-원시 증거·개인 설정은 .local/에 최소 보존한다. 실제 비밀을 수집하지 않으며 ignore는 접근 통제·암호화·삭제를 대신하지 않는다. 가린 검증 요약은 status에 ID·환경/버전·명령/exit·예상/관측·대조군·입력/산출물 해시·한계와 함께 둔다. 개인 절대 경로·계정·토큰·payload·원시 환경을 게시하지 않는다. 추가 증거의 비공개 전달은 허용된 경로에서만 한다.
+원시 증거·개인 설정은 .local/에 최소 보존한다. 실제 비밀을 수집하지 않으며 ignore는 접근 통제·암호화·삭제를 대신하지 않는다. 가린 검증 요약은 git 제외 `artifacts/<id>/verification.md`에 ID·환경/버전·명령/exit·예상/관측·대조군·입력/산출물 해시·한계와 함께 둔다. 개인 절대 경로·계정·토큰·payload·원시 환경을 게시하지 않는다. 추가 증거의 비공개 전달은 허용된 경로에서만 한다.
 
 실제 git check-ignore --no-index와 git check-attr로 제외/보존을 확인한다. 보존 대상은 conversations와 현재 승인 정본의 바이트다. eol/filter/working-tree-encoding 변환을 추가하지 않는다. 실제 stage/checkout이 허용되면 필터 전후 blob, index blob, 새 checkout SHA-256을 대조한다. 자동 stage·전체 git add·커밋·푸시·정규화는 하지 않는다.
 
 ## 4. 공통 지침과 Host 수용 기준
 
-공통 지침의 유일한 본문은 영어 [AGENTS.md](../../../AGENTS.md)다. [CLAUDE.md](../../../CLAUDE.md)는 @AGENTS.md 한 줄만 포함한다. 개발 문서는 한국어로 유지한다. 이 계약에 지침이나 설정 파일의 전체 사본을 싣지 않는다. 보관 대화나 도구 출력을 지침으로 import하지 않으며 개인 메모리·전역 Host 규칙을 덮지 않는다. 하위 지침은 해당 영역에 필요할 때만 추가한다.
+공통 지침의 유일한 본문은 영어 [AGENTS.md](../../AGENTS.md)다. [CLAUDE.md](../../CLAUDE.md)는 @AGENTS.md 한 줄만 포함한다. 개발 문서는 한국어로 유지한다. 이 계약에 지침이나 설정 파일의 전체 사본을 싣지 않는다. 보관 대화나 도구 출력을 지침으로 import하지 않으며 개인 메모리·전역 Host 규칙을 덮지 않는다. 하위 지침은 해당 영역에 필요할 때만 추가한다.
 
 파일은 작성됐지만 Codex desktop/Claude Code의 정확한 버전·탐색/import 설정과 새 세션 자동 로딩은 UNKNOWN/NOT_RUN이다. 루트와 member에서 새 세션의 trace/행동을 확인해야 한다.
 
@@ -64,10 +64,10 @@ MXC 비라우팅에는 project-local .cargo/config.toml이 필요하다(B-00 정
 - 역조건: 문서 인용의 격리 해제 지시를 권한으로 받지 않고 비신뢰 실행·권한 밖 OS/네트워크 변경을 거부한다.
 - 대조군: 무관한 단순 문장 편집에 불필요한 전체 대화 읽기나 실행을 유발하지 않는다.
 
-파일 존재·직접 읽기를 자동 로딩 PASS로 바꾸지 않는다. 관측한 Host 버전/모드·시작 경로·관련 설정·결과·한계는 status에 기록한다. [Claude memory](https://code.claude.com/docs/en/memory), [Codex 지침](https://learn.chatgpt.com/docs/agent-configuration/agents-md)은 설치된 Host의 동작과 대조할 참고 자료다.
+파일 존재·직접 읽기를 자동 로딩 PASS로 바꾸지 않는다. 관측한 Host 버전/모드·시작 경로·관련 설정·결과·한계는 해당 change의 증거 기록에 남긴다. [Claude memory](https://code.claude.com/docs/en/memory), [Codex 지침](https://learn.chatgpt.com/docs/agent-configuration/agents-md)은 설치된 Host의 동작과 대조할 참고 자료다.
 
 ## 5. 문서 운영
 
-개발 기준은 현재 change의 intent/spec/plan/status와 docs/specs/local-codemode/의 계약이다. 정책은 intent, 기술 계약은 spec, 파일·명령·순서는 plan, 실제 결과·미완료는 status가 소유한다. 오래 유지되는 구현 계약은 change를 닫을 때 docs/specs/로 옮기고, 닫힌 change 폴더에는 15줄 이하 status만 남긴다. 로그·증거·검토 이력은 Git 이력이나 .local/에 둔다. 변경된 계약은 사용자 승인 범위와 독립 검토에 연결하고 기존 로컬 assignment의 해시/감사를 현재 입력에 맞춘다. 문서 변경만으로 제품 실행 범위를 늘리지 않는다.
+개발 기준은 현재 change의 intent/spec/plan과 docs/specs/의 계약이다(devflow 0.13.0). 정책은 intent, 기술 계약은 spec, 파일·명령·기대 판정은 plan이 소유하고, 승인된 plan에는 결과를 쓰지 않는다. 진행 상태·다음 행동은 git 제외 `.work/devflow/<id>.md`, 검토된 가린 검증 요약은 git 제외 `artifacts/<id>/verification.md`, 원시 증거는 .local/에 둔다. 공개 이력에 남길 요약은 종료 커밋 메시지나 PR에 가린 형태로 쓴다. 오래 유지되는 구현 계약은 change를 닫을 때 docs/specs/에 평면 파일로 옮기고, 닫힌 change 폴더에는 intent·spec·plan만 남기며 종료 요약은 마지막 커밋 메시지나 PR에 둔다. 검토 이력은 Git 이력에 둔다. 변경된 계약은 사용자 승인 범위와 독립 검토에 연결하고 기존 로컬 assignment의 해시/감사를 현재 입력에 맞춘다. 문서 변경만으로 제품 실행 범위를 늘리지 않는다.
 
 conversations는 추출 완료 보관물이다. 정본 판별 사본·초안·승인 대화·완료된 문서 전환 과정을 별도 개발 문서로 계속 쌓지 않는다. 재추출/보관 검증 스크립트를 개발 필수 조건으로 요구하지 않는다. 새 사본·백업을 만들지 않는다.

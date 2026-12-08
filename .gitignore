@@ -5,7 +5,7 @@
 # Private local configuration, raw proof, and operator state
 /.local/
 /.work/
-/artifacts/handoff/
+/artifacts/
 
 # Python cache
 __pycache__/

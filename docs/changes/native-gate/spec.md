@@ -3,7 +3,7 @@
 초안: 독립 감사와 사용자 승인 전. 승인 전에는 구현·실행 범위가 아니다.
 
 - 기준일 2026-12-05. 요구·한계·판정 규칙·남은 질문(Q-01–Q-03)은 [intent](intent.md), 파일·명령·순서는 [plan](plan.md).
-- IPC v1 본문·P0 상한·실행 상태·Hello/Ready·오류/결과 상태는 [ipc-protocol](../../specs/local-codemode/ipc-protocol.md), Rust/루트는 [workspace](../../specs/local-codemode/workspace.md), 결정 요약은 [decisions](../../specs/local-codemode/decisions.md), 1차 자료 S-01–S-06·S-08·S-09는 [foundation spec](../local-codemode-foundation/spec.md)을 따른다. 링크 계약과 어긋나면 구현을 멈추고 소유자에게 묻는다.
+- IPC v1 본문·P0 상한·실행 상태·Hello/Ready·오류/결과 상태는 [ipc-protocol](../../specs/ipc-protocol.md), Rust/루트는 [workspace](../../specs/workspace.md), 결정 요약은 [decisions](../../specs/decisions.md), 1차 자료 S-01–S-06·S-08·S-09는 [foundation spec](../local-codemode-foundation/spec.md)을 따른다. 링크 계약과 어긋나면 구현을 멈추고 소유자에게 묻는다.
 
 ## 1. 범위
 
@@ -11,36 +11,36 @@
 
 ## 2. 지원과 거부
 
-- MXC Native PSEC만 쓴다. 하한은 24H2 `26100.9278`, 25H2 `26200.9278`이고 릴리스 식별과 전체 빌드를 함께 검사하며, 다른 릴리스·ARM64를 숫자 비교만으로 허용하지 않는다. 지원표에는 보안 업데이트 지원 에디션·릴리스·빌드·CPU·Host 버전/모드와 산출물 해시를 적으며 현재 PASS 행은 없다.
+- MXC Native PSEC만 쓴다. 하한은 24H2 `26100.9278`, 25H2 `26200.9278`, 26H2 `26300.9550`(고정 MXC SDK v1.2.0(`d666552`) `docs/backends/process-container/os-version-support.md`(v1.1.0과 같은 표))이고 릴리스 식별과 전체 빌드를 함께 검사하며, 다른 릴리스·ARM64를 숫자 비교만으로 허용하지 않는다. 지원표에는 보안 업데이트 지원 에디션·릴리스·빌드·CPU·Host 버전/모드와 산출물 해시를 적으며 현재 PASS 행은 없다.
 - Host가 이미 Job/샌드박스/기업 정책 안이면 그 안에서 필수 정책·감독을 더할 수 있는지 검사하며, 상위 경계 이탈·권한 상승·관리자 권한 요구/획득·상위 Job/EDR 무력화로 성공시키지 않는다. 중첩 불가·capability 부재·계층 판정 불가·확인 실패는 payload 전 거부다. 기능 캐시는 진단용이며, 실행별 확인의 예외는 실행마다 대조한 §4 행뿐이다.
 
-## 3. Host 토큰 ([D-1](../../specs/local-codemode/decisions.md#d-1))
+## 3. Host 토큰 ([D-1](../../specs/decisions.md#d-1))
 
 Host 관리자(상승) 토큰만으로 거부하지 않고 제품은 권한을 요구하거나 올리지 않는다. Ready는 실행마다 Worker를 관측해 확정한다: AppContainer, capability SID 0개, deny-only가 아닌 모든 그룹(비활성 포함)이 고정 허용 목록 안(Administrators·Backup Operators 같은 고권한 그룹 없음), 권한이 고정 허용 목록 안, 토큰 사용자 = Host 사용자, 무결성 Low 이하(`TokenIntegrityLevel`), 로그온 SID 허용, 이미지 = 고정 Worker 이미지. 확인 불가·불일치는 payload 전 거부다. 이 관측은 AppContainer 속성만 증명하고, PSEC 적용은 검토된 launcher 경로와 N-02/N-03으로만 뒷받침한다. Host 토큰 종류는 환경 속성으로 기록하되 종류별 지원표는 없고, 표준 사용자 clean 검증(N-01)은 유지한다. 상승 토큰에서 파생된 AppContainer 토큰의 그룹·권한은 UNKNOWN이며 고권한 그룹이 활성이면 거부한다. 그때 launcher를 Administrators deny-only·권한 제거 토큰으로 만들지는 B-04 뒤 별도로 결정한다.
 
-## 4. 기능 인정 ([D-4](../../specs/local-codemode/decisions.md#d-4))
+## 4. 기능 인정 ([D-4](../../specs/decisions.md#d-4))
 
 실행마다 관측할 수 없는 성질은 같은 조합의 관문 통과 기록(관문 인정표 행)으로만 인정한다.
 
 - **분류:** 실행별 관측은 ChildProcessDeny·ProcessMemoryLimit·KillOnHostExit 중 두 Job의 구성·한도·계수 조회로 확인되는 부분과 SafeImageLoading(`GetProcessMitigationPolicy`)이다. 조합 관문은 NativePsec·FileDefaultDeny·NetworkDeny·DedicatedIpcOnly·NoHandleInheritance 전체, 서비스 경유 자식 생성(N-04), 생성 틈 회수(N-05)다. P0는 9개 기능 모두에 행을 요구한다.
 - **행:** 키는 Release CLI·Worker SHA-256과 OS edition·릴리스·전체 빌드(UBR 포함)·CPU 아키텍처(정책 값·SDK revision·텔레메트리 입력은 해시에 포함, UBR 변경 시 재관문). 키마다 하나, 같은 키로 N-01–N-09가 모두 PASS일 때만 쓰며, 세부 하나라도 BLOCKED·FAIL이면 행이 없어 P0 Ready가 불가능하다(의도한 fail-closed). 내용은 키, 관문별 ledger 항목·증거 해시(conformance 보고서가 실행 시 계산한 키·해시가 근거), 시험 때 문자 드라이브 종류 집합, Worker 토큰 그룹·권한 집합(속성 포함, 로그온 SID 제외), 하위 트리 DACL 검사 결과 해시, 사용자 승인 일시다. Host 토큰 종류·상위 Job 유무는 기록만 하고 키에 넣지 않는다. 증거 독립 검토와 사용자 UI 승인 뒤 작업자가 쓰며 제품은 행을 만들거나 고치지 않는다.
-- **위치:** git 제외 `.local/config/gate-table.json`. 루트는 실행 중인 `codemode.exe`의 canonical 경로(`<root>\target\x86_64-pc-windows-msvc\release\`, 루트에 `Cargo.toml`·`.local`)로만 정하고 cwd·환경 변수·프로젝트 내용은 쓰지 않으며 link·reparse는 거부한다. doctor가 표 SHA-256을 출력하고 status에 기록한다.
+- **위치:** git 제외 `.local/config/gate-table.json`. 루트는 실행 중인 `codemode.exe`의 canonical 경로(`<root>\target\x86_64-pc-windows-msvc\release\`, 루트에 `Cargo.toml`·`.local`)로만 정하고 cwd·환경 변수·프로젝트 내용은 쓰지 않으며 link·reparse는 거부한다. doctor가 표 SHA-256을 출력하고 증거 기록에 남긴다.
 - **실행 시 대조:** (1) probe: 키가 행과 같고 현재 드라이브 종류 집합이 행 집합 안이며, launcher 생성 전 CLI·Worker 이미지를 `FILE_SHARE_WRITE`·`FILE_SHARE_DELETE` 없이 열어 회수까지 쥔 핸들의 해시가 키와 같고, MXC probe가 PSEC·deny 경로 지원을 보고해야 한다. 아니면 생성 전 `MissingCapability`. (2) Ready: Worker 이미지를 다시 연 파일 ID(볼륨 일련번호·파일 인덱스)가 잠근 핸들과 같고, §3과 실행별 관측이 성립하고, 토큰 집합이 행과 같아야 한다. 아니면 payload 전 `VerificationFailed`. (3) 회수: 드라이브 집합이 probe 때와 다르면 위반이다.
 - **한계:** 시험 범위만 보증하고 같은 키의 OS 동작이 같다고 가정한다. 방화벽·WFP·네트워크 격리 예외, WDAC 등 기업 정책, 설치 디렉터리, Host 실행 맥락(토큰 집합이 같으면 차단도 같다고 가정)은 키 밖이다. 실행 중 붙은 드라이브는 deny 목록에 없고, 회수 재확인은 붙었다 빠진 드라이브를 놓친다. ACL 없는 볼륨은 N-02 필수 세부 항목이라 해결 전 행이 없다. 같은 사용자의 다른 프로세스가 표·Release를 바꾸는 위협은 범위 밖이나, 프로젝트 내용·도구 출력·Worker는 표 위치를 정하거나 행을 늘릴 수 없다. 실행 중 이미지 교체는 공유 거부로 막고 미리 바뀐 이미지는 해시 불일치로 거부된다. R-05 계층 확인은 실행별 관측과 행 대조로 충족하며 "확인할 수 없으면 거부"는 행 부재·대조 실패를 뜻한다.
 - **시험 정책:** 관문 시험은 `conformance` 하위 명령만 `Conformance` 정책으로 한다. 이 값은 공개 정책 타입으로 못 만들고 conformance 전용 진입점 안에서만 생긴다. 상한·deadline·PSEC 요청·Job 한도·Ready 구조 조건(§3, Job 구성, 이미지 해시·파일 ID, 실행별 관측)은 P0와 같다. 같은 Release에서 두 정책의 PSEC 요청과 Job 한도가 같은지는 단위 검사로 확인한다(file-canary readonly 시험 경로만 예외). 조합 관문 기능은 "시험 대상"으로 보고한다. 진입점은 컴파일된 fixture ID만 받고 JS·Broker 호출 타입이 없다. Start는 `profile_id:"conformance"`이며 Worker는 이때 fixture만 받는다(이중 방어일 뿐). 이 Ready는 생성 코드 실행을 허가하지 않는다.
 
 ## 5. Native 격리 정책
 
-- **파일([D-2](../../specs/local-codemode/decisions.md#d-2)):** 사용자/프로젝트/자격 증명·다른 볼륨·UNC·장치/별칭·링크 경유 접근·변경 금지, 이미지와 필수 OS Runtime RX만 예외다. 암묵 읽기를 ACL 조사에 기대지 않고, 실행마다 launcher가 문자 드라이브 루트를 종류와 무관하게 모두 열거해 PSEC `deniedPaths`로 거부한다(열거·요청 구성 실패는 거부, 문자 없는 볼륨·폴더 마운트·UNC 직접 경로는 UNKNOWN). 그 위에 이미지 디렉터리와 실측으로 확정할 로딩 경로(System32 등)만 readonly로 다시 연다. 정책 컴파일러는 허용 RX 집합·보호 대상 모델·실제 deny 범위/우선순위를 산출한다. 다시 연 모든 경로(이미지 파일 포함)의 최상위 DACL이 ALL APPLICATION PACKAGES·ALL RESTRICTED APPLICATION PACKAGES에 쓰기·생성·삭제·DACL/소유자 변경을 주거나(상속 전용 ACE 포함, null DACL·알 수 없는 ACE도 거부, 두 정책 공통 실행별 검사), `FS_DENY` 지원이 없거나, 목록 밖 접근이 남으면 `PolicyNotEnforceable`. 하위 트리는 관문 때 읽기 전용 재귀 검사 해시를 행에 남기고(시험 경로가 없는 상태에서), 실행 중 쓰기 차단은 N-02의 readonly 강제 확인에 기댄다. 여러 깊이 canary와 readonly 강제 확인(AAP 쓰기 허용 합성 디렉터리)은 그 case에서만 이미지 디렉터리 밖 제품 소유 `.local/runs/RUN_ID/`에 두고 PSEC 요청 차이 보고·삭제 확인을 한다. 제품 소유가 아닌 경로에는 쓰지 않는다. 사용자 데이터 경계 전체를 구현할 수 없다는 증거가 나오면 R-05/R-07을 재검토하며 deny 대상을 줄여 PASS로 바꾸지 않는다.
+- **파일([D-2](../../specs/decisions.md#d-2)):** 사용자/프로젝트/자격 증명·다른 볼륨·UNC·장치/별칭·링크 경유 접근·변경 금지, 이미지와 필수 OS Runtime RX만 예외다. 암묵 읽기를 ACL 조사에 기대지 않고, 실행마다 launcher가 문자 드라이브 루트를 종류와 무관하게 모두 열거해 PSEC `deniedPaths`로 거부한다(열거·요청 구성 실패는 거부, 문자 없는 볼륨·폴더 마운트·UNC 직접 경로는 UNKNOWN). 그 위에 이미지 디렉터리와 실측으로 확정할 로딩 경로(System32 등)만 readonly로 다시 연다. 정책 컴파일러는 허용 RX 집합·보호 대상 모델·실제 deny 범위/우선순위를 산출한다. 다시 연 모든 경로(이미지 파일 포함)의 최상위 DACL이 ALL APPLICATION PACKAGES·ALL RESTRICTED APPLICATION PACKAGES에 쓰기·생성·삭제·DACL/소유자 변경을 주거나(상속 전용 ACE 포함, null DACL·알 수 없는 ACE도 거부, 두 정책 공통 실행별 검사), `FS_DENY` 지원이 없거나, 목록 밖 접근이 남으면 `PolicyNotEnforceable`. 하위 트리는 관문 때 읽기 전용 재귀 검사 해시를 행에 남기고(시험 경로가 없는 상태에서), 실행 중 쓰기 차단은 N-02의 readonly 강제 확인에 기댄다. 여러 깊이 canary와 readonly 강제 확인(AAP 쓰기 허용 합성 디렉터리)은 그 case에서만 이미지 디렉터리 밖 제품 소유 `.local/runs/RUN_ID/`에 두고 PSEC 요청 차이 보고·삭제 확인을 한다. 제품 소유가 아닌 경로에는 쓰지 않는다. 사용자 데이터 경계 전체를 구현할 수 없다는 증거가 나오면 R-05/R-07을 재검토하며 deny 대상을 줄여 PASS로 바꾸지 않는다.
 - **프로세스:** Worker 하나, 직접·Shell·서비스 경유 자식 금지. 생성 제한과 실제 시도를 모두 검사하며 잠깐 실행 뒤 죽어도 실패다. 직접 생성은 활성 1의 Worker 전용 Job이 막고 서비스 경유는 따로 시험한다.
 - **네트워크:** 송수신·DNS·TCP/UDP·IPv4/6·외부/loopback/LAN 직접 통신, 상속 socket, 서비스/외부 IPC 우회 금지. 작동하는 수신자로 증명하고 capability 0개만으로 인정하지 않는다.
 - **IPC·상속(N-03 `ipc-handles`, N-05 행):** Worker stdin/stdout/stderr 익명 pipe 3개와 Host↔launcher 익명 pipe 3개의 1:1 연결만 허용하고 임의 endpoint·파일·socket은 Worker 입력으로 받지 않는다. Host는 물리 pipe·소유 프로세스를 run ID와 결합하고 ID 문자열만 맞는 메시지는 인증하지 않는다(B-02는 이름 대조뿐, 여기서 증명). launcher는 프레임을 해석·변형·확장하지 않고 검증·누계는 모두 Host가 한다. stdout은 프레임 전용, 진단은 별도 제한 채널(stderr)로 따로 누계하며 비상 출력도 예산에 든다. 다른 실행·Named Pipe·서비스·프로세스 메모리/제어·GUI/입력/클립보드·자격 증명 통신과 Job·토큰·파일·socket·인증 핸들 상속을 막고, 비밀 없는 최소 환경만 주며 종류/출처를 기록한다.
-- **런타임([D-3](../../specs/local-codemode/decisions.md#d-3)):** 사용자 CWD/PATH/변경 가능한 DLL 탐색으로 실행을 넓히지 않고, 쓰기 불가를 확인한 고정 이미지 디렉터리와 절대 경로로 생성한다. Worker는 프레임을 읽기 전에 이미지 로딩 완화(System32 우선, 원격·낮은 무결성 이미지 금지)를 스스로 적용하고 Host가 `GetProcessMitigationPolicy`로 확인한다. Worker가 적용하는 `SetDefaultDllDirectories`는 Host가 조회할 수 없어 정적 검토로만, 완화 전 정적 import·초기화 로딩이 OS DLL뿐임은 산출물로 확인한다. AppContainer 안 자체 적용과 Host 조회 권한은 UNKNOWN이다.
+- **런타임([D-3](../../specs/decisions.md#d-3)):** 사용자 CWD/PATH/변경 가능한 DLL 탐색으로 실행을 넓히지 않고, 쓰기 불가를 확인한 고정 이미지 디렉터리와 절대 경로로 생성한다. Worker는 프레임을 읽기 전에 이미지 로딩 완화(System32 우선, 원격·낮은 무결성 이미지 금지)를 스스로 적용하고 Host가 `GetProcessMitigationPolicy`로 확인한다. Worker가 적용하는 `SetDefaultDllDirectories`는 Host가 조회할 수 없어 정적 검토로만, 완화 전 정적 import·초기화 로딩이 OS DLL뿐임은 산출물로 확인한다. AppContainer 안 자체 적용과 Host 조회 권한은 UNKNOWN이다.
 - **Host 상태:** 기존 ACL·방화벽·레지스트리·보안 정책 불변. 실행별 제품 소유 자원만 만들고 회수하며 전후 snapshot 차이를 기록한다.
 
 ## 6. 생성·감독 구조
 
-고정 SDK(v1.1.0)는 정지 생성→자체 Job 연결→재개 사이에 부모가 죽으면 정지 프로세스를 남기고 메모리·자식 제한이 없다. RAII/kill-on-close만으로 이 틈을 해결했다고 보지 않는다.
+고정 SDK(v1.1.0 정적 검토, v1.2.0 차이 검토에서 생성·Job 경로 변경 없음)는 정지 생성→자체 Job 연결→재개 사이에 부모가 죽으면 정지 프로세스를 남기고 메모리·자식 제한이 없다. RAII/kill-on-close만으로 이 틈을 해결했다고 보지 않는다.
 
 - Host가 실행마다 외부 Job을 만든다: kill-on-close, breakaway 금지, 프로세스별 commit 128 MiB, 활성 2(launcher+Worker, 실측 전 가정), 핸들은 Host만 보유.
 - launcher는 한 attribute list의 `PROC_THREAD_ATTRIBUTE_JOB_LIST`·`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`로 이 Job 안에 `DETACHED_PROCESS`로 만들고 전용 pipe 3개만 상속한다. launcher는 격리 경계가 아닌 검토된 자체 코드로 SDK v1 spawn과 고정 크기 버퍼 중계만 한다. Worker의 외부 Job 상속은 설계 가정이며, 맞으면 SDK 내부 틈의 사망도 외부 Job 종료로 회수된다.
@@ -57,7 +57,7 @@ SDK helper·중첩 Job·계수(콘솔 호스트, 연결 권한)와의 동작은 
 - API `V1`(`mxc_sdk::v1`), SDK 릴리스 `1.1.0`, JSON 계약 `1.0.0`은 따로 식별한다. 채택은 immutable commit·lock·features·toolchain·target·빌드 환경·build script·보조 DLL/라이선스·해시 기록으로 확정하며, SDK 업데이트는 보안·정리·무전송 회귀를 다시 검토한다.
 - 비라우팅: `.cargo/config.toml` `[env]`로 빈 `MXC_TELEMETRY_COMPONENT_PATH`를 `force` 전달하고 생성 provider 정의와 Release 산출물을 확인한다(미설정 ≠ 빈 값). build script의 `git`·`rc.exe`와 미사용 백엔드 의존성도 신뢰 검토 대상이다.
 - 무전송(N-08): 같은 Release의 정상·거부·취소·crash·지연 종료 경로의 외부 연결을 관찰하고 합성 송신 대조군으로 관측기를 증명한다. 관측 공백·암호화·OS 독립 수집을 숨기지 않는다. 미관측이나 Worker offline만으로 PASS가 아니며 증거 불충분은 BLOCKED, 실제 전송은 FAIL이다. OS/다른 앱의 독자 진단까지 끈다고 주장하지 않는다.
-- 증거: 원시 증거는 `.local/`, 비밀은 수집하지 않는다. status에는 가린 요약·test ID·입력/정책/binary 해시·환경·명령/exit·기대/관측·대조군·한계·판정만 두고 개인 경로·계정·환경 값·payload는 게시하지 않는다. 해시는 검토·접근 통제를 대신하지 않으며 영구 실행 이력 DB는 없다.
+- 증거: 원시 증거는 `.local/`, 비밀은 수집하지 않는다. 증거 기록(git 제외 `artifacts/native-gate/verification.md`)에는 가린 요약·test ID·입력/정책/binary 해시·환경·명령/exit·기대/관측·대조군·한계·판정만 두고 개인 경로·계정·환경 값·payload는 게시하지 않는다. 해시는 검토·접근 통제를 대신하지 않으며 영구 실행 이력 DB는 없다.
 
 ## 8. 수용 시험
 

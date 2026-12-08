@@ -2,8 +2,8 @@
 
 초안: 독립 감사와 사용자 승인 전. 승인 전에는 구현·실행 범위가 아니다.
 
-- 기준일 2026-12-05. 상세 계약은 [spec](spec.md), 파일·명령·순서는 [plan](plan.md), 현재 결과는 이 ID의 status(승인 뒤 작성)가 소유한다.
-- 선행 ID [local-codemode-foundation](../local-codemode-foundation/intent.md)은 B-03b까지로 닫는다. 그 요구 R-01–R-16과 이후 단계 M1–M5는 그 문서에 남고, 이 ID는 Native 관문 부분만 넘겨받는다. 결정 요약은 [decisions](../../specs/local-codemode/decisions.md), IPC 계약은 [ipc-protocol](../../specs/local-codemode/ipc-protocol.md), Rust 규칙은 [workspace](../../specs/local-codemode/workspace.md)다.
+- 기준일 2026-12-05. 상세 계약은 [spec](spec.md), 파일·명령·순서는 [plan](plan.md), 진행 상태는 git 제외 `.work/devflow/native-gate.md`, 검토된 가린 검증 요약은 git 제외 증거 기록 `artifacts/native-gate/verification.md`이 소유한다.
+- 선행 ID [local-codemode-foundation](../local-codemode-foundation/intent.md)은 B-03b까지로 닫는다. 그 요구 R-01–R-16과 이후 단계 M1–M5는 그 문서에 남고, 이 ID는 Native 관문 부분만 넘겨받는다. 결정 요약은 [decisions](../../specs/decisions.md), IPC 계약은 [ipc-protocol](../../specs/ipc-protocol.md), Rust 규칙은 [workspace](../../specs/workspace.md)다.
 
 ## 1. 목표
 
@@ -13,13 +13,13 @@ foundation의 B-04·B-05·B-06, 곧 Windows MXC Native PSEC 관문을 이 ID에�
 - B-05: 같은 Release로 N-08(진단 무전송)과 N-09(Host 중첩·안전 DLL 로딩)를 시험한다.
 - B-06: N-01–N-09 결과를 정산하고, 같은 키로 모두 PASS이고 독립 검토를 마쳤을 때만 사용자 승인을 받아 관문 인정표 행을 쓴다. 남은 BLOCKED가 있으면 Native PoC 부분 결과로 멈추고 전이를 정한다.
 
-승인 뒤 첫 행동은 사용자 조작이다: Windows Update(`26200.9278` 이상) 설치와 표준 사용자 토큰 조건 확인. 그다음 작업자가 조건을 읽기 전용으로 재확인하고 B-04를 시작한다.
+승인 뒤 첫 행동은 사용자 조작이다: 하한 이상 Windows Update 설치(2026-12-08 완료)와 표준 사용자 토큰 조건 확인. 그다음 작업자가 조건을 읽기 전용으로 재확인하고 B-04를 시작한다.
 
 출발점은 crates/에 있는 B-03·B-03b 구현이다: probe·doctor, 외부 Job·launcher·Worker 전용 Job, Worker 이미지 로딩 완화, Worker 프로토콜 루프·fixture, conformance와 시험 정책, 관문 인정표 loader, 이미지 잠금·대조, ipc-handles·lifecycle-fault·child-deny-launcher-exit·readonly 시험 경로. 모두 컴파일과 순수 검사만 거쳤고 Native로 실행된 적이 없다.
 
 ## 2. 영향
 
-- 바뀌는 것: sandbox Windows 모듈, Worker fixture, CLI doctor/conformance와 그 테스트, git 제외 `.local/`의 manifest·증거·관문 인정표, 이 ID의 status. 계약 차이 정리와 B-04 실측 결과에 따른 수정이 있을 수 있다.
+- 바뀌는 것: sandbox Windows 모듈, Worker fixture, CLI doctor/conformance와 그 테스트, git 제외 `.local/`의 manifest·증거·관문 인정표, 이 ID의 증거 기록. 계약 차이 정리와 B-04 실측 결과에 따른 수정이 있을 수 있다.
 - 바뀌지 않는 것: protocol의 IPC v1 계약(B-02 PASS)과 Worker의 의존 경계. 공개 Gateway·run_code·MCP 경로는 만들지 않는다.
 - 사용자에게: 행이 생기기 전까지 P0 Ready는 언제나 거부된다(의도한 fail-closed). 관문이 모두 통과해도 생성 코드 실행이나 M1 착수를 자동 허가하지 않는다.
 - PC 상태: OS 업데이트·관리자 터미널은 사용자만 한다. 작업자와 제품은 ACL·방화벽·레지스트리·보안 정책·전역 설정을 바꾸지 않고 실행별 제품 소유 자원만 만들고 회수한다.
@@ -29,7 +29,7 @@ foundation의 B-04·B-05·B-06, 곧 Windows MXC Native PSEC 관문을 이 ID에�
 | 요구 | Native 부분(foundation 요구를 줄이지 않는다) | 관문 |
 |---|---|---|
 | R-02 | 별도 Sandbox·VM·상주 서비스·관리자 권한 없이 동작하고 기존 Host 보안 설정을 바꾸지 않음, 깨끗한 표준 사용자 환경의 동일 후보로 검증 | N-01, N-07 |
-| R-04 | 하한 24H2 `26100.9278`, 25H2 `26200.9278`; 보안 업데이트 지원 에디션의 실측 조합만 지원; 한 PC 성공을 다른 조합으로 전이하지 않음 | N-01, N-09 |
+| R-04 | 하한 24H2 `26100.9278`, 25H2 `26200.9278`, 26H2 `26300.9550`; 보안 업데이트 지원 에디션의 실측 조합만 지원; 한 PC 성공을 다른 조합으로 전이하지 않음 | N-01, N-09 |
 | R-05 | MXC Native PSEC 단독, 사용한 SDK와 실제 계층 확인, LPAC·AppContainer·비격리·관리자 전환 fallback 없음, 필수 기능·정책·제한을 적용·확인할 수 없으면 payload 전 거부 | N-01, N-02, N-05 |
 | R-07 | One-shot, Shell·직접·서비스 경유 자식 금지, 직접 네트워크 전면 차단, 전용 IPC만, 파일·볼륨·UNC·링크·암묵 ACL·상속 socket·외부 IPC·다른 프로세스·UI·자격 증명 차단, 이미지·OS Runtime 최소 RX만 예외, 빈 허용 목록·알려진 비밀 파일 몇 개 차단만으로 통과 불가, 강제·판정 불가면 거부 | N-02–N-07 |
 | R-12 | 입력·출력·시간·OS 프로세스 메모리 상한을 실제 강제, payload 전 미전달, 지정 IPC 외 상속 차단, 취소·timeout·crash·생성 중 부모 사망 뒤 회수 | N-05–N-07 |
@@ -41,7 +41,7 @@ foundation의 B-04·B-05·B-06, 곧 Windows MXC Native PSEC 관문을 이 ID에�
 
 - VM·Windows Sandbox·WSL2·MicroVM·LPAC 우회를 쓰지 않는다. 임의 생성 코드·비신뢰 타사 코드·실제 exploit·탈출 공격·무제한 고갈은 실행하지 않으며, 이 미실행은 한계로 남고 임의 탈출 안전성을 주장하지 않는다.
 - E-01: 직접/전이 의존성과 build.rs·proc-macro·native helper는 정적 검토로 명시 신뢰한 것만 실행한다. 공식 출처·lock·`--offline`은 보장이 아니며, 불충분하면 빌드 BLOCKED, 업데이트·feature·빌드 환경 변경은 판단을 무효화한다.
-- E-02: 첫 실측은 업데이트한 현재 x64 PC의 정확한 조합이다. 릴리스·edition·빌드·CPU·Host를 재확인하기 전 정상 Native 기동은 BLOCKED다. 마지막 관측은 Professional 25H2 `26200.8873` x64로 하한 미달이다. 순수 검사는 하한 아래에서도 할 수 있다.
+- E-02: 첫 실측은 업데이트한 현재 x64 PC의 정확한 조합이다. 릴리스·edition·빌드·CPU·Host를 재확인하기 전 정상 Native 기동은 BLOCKED다. 마지막 관측(2026-12-08)은 Professional 26H2 `26300.9974` x64로 하한을 충족한다. 순수 검사는 하한 아래에서도 할 수 있다.
 - E-03: 임의 명령·이미지·경로·URL을 받는 범용 Native 실행기를 만들지 않는다. 실제 계정·비밀·무관한 프로세스·서비스·UI는 시험 대상이 아니다.
 - E-04: 자기 canary·receiver·helper만 쓰고 자체 상한은 OS 제한보다 높되 PC에 무리 없는 유한값이다. 안전 상한·독립 관측/중단을 갖출 수 없는 시험은 BLOCKED다. 검증 중인 MXC/Job의 동작을 안전 전제로 삼지 않으며, fixture 자체 상한은 OS 강제 증거가 아니다.
 - 판정 상태는 `PASS / FAIL / BLOCKED / NOT_RUN / NOT_APPLICABLE`이다. 정책상 제외만 NOT_APPLICABLE, 환경 부족은 BLOCKED, 실행 없는 source review는 `document_checked`이고, 같은 binary/환경/입력/조건의 증거만 재사용한다.
@@ -54,11 +54,13 @@ foundation의 B-04·B-05·B-06, 곧 Windows MXC Native PSEC 관문을 이 ID에�
 ## 5. 결정
 
 - 2026-12-05 소유자 결정: foundation을 B-03b 뒤 닫고 B-04–B-06을 이 ID로 넘긴다. 범위·순서·관문은 바꾸지 않는다.
-- [D-1](../../specs/local-codemode/decisions.md#d-1) Host 토큰: 구분 없이 허용하고 Worker 토큰을 실행마다 검사한다(spec §3).
-- [D-2](../../specs/local-codemode/decisions.md#d-2) 파일 암묵 읽기: 문자 드라이브 루트 전체 deny와 최소 readonly 재개방, 재개방 경로 DACL 검사(spec §5).
-- [D-3](../../specs/local-codemode/decisions.md#d-3) 이미지 로딩: Worker 자체 완화와 Host 확인(spec §5).
-- [D-4](../../specs/local-codemode/decisions.md#d-4) 기능 인정: 조합 관문 행과 실행 시 대조, 행 키에 Host 실행 맥락 제외(spec §4).
-- [D-5](../../specs/local-codemode/decisions.md#d-5)에서 이어지는 규칙: B-06에서 N-01–N-09 중 BLOCKED가 남으면 Broker 트랙 선행 여부를 UI 선택으로 다시 묻는다.
+- 2026-12-08 소유자 결정: 26H2를 지원 릴리스에 추가한다. 하한 `26300.9550`은 고정 MXC SDK v1.2.0(`d666552`) `docs/backends/process-container/os-version-support.md`(v1.1.0과 같은 표)의 Process Isolation 값이며 26H2 GA 빌드 `26300.9457`보다 높다. Home/Pro 보안 지원은 2028-10-10까지다(Microsoft Lifecycle).
+- 2026-12-08 소유자 결정: toolchain을 Rust 1.100.1로, MXC SDK를 v1.2.0(`d666552`)으로 올린다. SDK는 B-00b 기준 차이 신뢰 검토(조건부 신뢰) 뒤 적용했고 lock에서는 `mxc-sdk`만 바뀌었다. v1.1.0 Native 증거는 없으며 있더라도 승계하지 않는다.
+- [D-1](../../specs/decisions.md#d-1) Host 토큰: 구분 없이 허용하고 Worker 토큰을 실행마다 검사한다(spec §3).
+- [D-2](../../specs/decisions.md#d-2) 파일 암묵 읽기: 문자 드라이브 루트 전체 deny와 최소 readonly 재개방, 재개방 경로 DACL 검사(spec §5).
+- [D-3](../../specs/decisions.md#d-3) 이미지 로딩: Worker 자체 완화와 Host 확인(spec §5).
+- [D-4](../../specs/decisions.md#d-4) 기능 인정: 조합 관문 행과 실행 시 대조, 행 키에 Host 실행 맥락 제외(spec §4).
+- [D-5](../../specs/decisions.md#d-5)에서 이어지는 규칙: B-06에서 N-01–N-09 중 BLOCKED가 남으면 Broker 트랙 선행 여부를 UI 선택으로 다시 묻는다.
 - 열린 소유자 결정(생기면 UI 선택으로 묻는다): 상승 토큰에서 고권한 그룹이 활성일 때 launcher 토큰 축소 여부, System32 하위 트리 중 표준 사용자가 읽지 못하는 항목의 허용 범위, 공유 거부 잠금 이미지로 생성이 안 될 때의 잠금 방식, 외부 Job 구조가 실패할 때의 SDK 수정·대체 구조, 이 ID의 브랜치와 BASE.
 
 ## 6. 수용 기준
@@ -70,7 +72,7 @@ foundation의 B-04·B-05·B-06, 곧 Windows MXC Native PSEC 관문을 이 ID에�
 | AC-N3 | N-01–N-09 세부 범위가 ledger에 PASS/FAIL/BLOCKED/NOT_RUN/NOT_APPLICABLE로 남고, 미증명 필수 항목은 BLOCKED로 남아 M1 전이를 막는다. |
 | AC-N4 | 관문 인정표 행은 같은 키의 N-01–N-09 전체 PASS, 독립 검토, 사용자 UI 승인 뒤에만 존재한다. |
 | AC-N5 | 기존 순수 검사(C-02–C-04, C-06, C-07, C-10–C-12)와 fail-closed 거부가 회귀하지 않는다. |
-| AC-N6 | 원시 증거는 `.local/`에만, status에는 가린 요약·해시만 있으며 비밀·개인 경로·계정을 담지 않는다. |
+| AC-N6 | 원시 증거는 `.local/`에만, 증거 기록에는 가린 요약·해시만 있으며 비밀·개인 경로·계정을 담지 않는다. |
 
 ## 7. 남은 기술 질문과 전이
 
