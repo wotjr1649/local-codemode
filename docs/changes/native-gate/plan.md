@@ -14,9 +14,9 @@
 
 ## 2. 기존 구현과 계약 차이
 
-대상 파일: sandbox `src/windows/{mod,policy,process,job,launcher,gate,canary}.rs`, worker `src/{main,native_fixture,mitigation}.rs`, CLI `src/{main,doctor,conformance}.rs`와 `tests/native_conformance.rs`, sandbox `tests/policy_contract.rs`, `.cargo/config.toml`, git 제외 `.local/config/{native-fixtures,gate-table}.json`(표는 아직 없음).
+대상 파일: sandbox `src/windows/{mod,policy,process,job,launcher,gate,canary}.rs`·`src/supervisor.rs`, protocol `src/lib.rs`(fixture 변형 목록), worker `src/{main,native_fixture,mitigation}.rs`, CLI `src/{main,doctor,conformance}.rs`와 `tests/native_conformance.rs`·`tests/fixtures/{n08-observe,n08-control}.ps1`, sandbox `tests/policy_contract.rs`, `.cargo/config.toml`, git 제외 `.local/config/{native-fixtures,gate-table}.json`(표는 아직 없음).
 
-B-04 첫 Native 실행 전에 아래를 고친다. 계약으로 받아들인 차이(원래 1·2·3·5·6·7·11)는 spec §9로 옮겼다. 고치지 않은 차이가 남으면 관련 case는 실행하지 않는다. 번호는 원래 번호를 유지한다. 단 §2-18은 첫 smoke 관측으로만 풀 수 있으므로, 나머지 항목을 마친 뒤 smoke case를 관측 전용으로 실행할 수 있다. §2-18 전의 Native 실행 결과는 어느 N-* PASS의 근거도 아니다.
+B-04 첫 Native 실행 전에 아래를 고친다. 계약으로 받아들인 차이(원래 1·2·3·5·6·7·11)는 spec §9로 옮겼다. 고치지 않은 차이가 남으면 관련 case는 실행하지 않는다. 번호는 원래 번호를 유지한다. 단 §2-18은 첫 smoke 관측으로만 풀 수 있으므로, 나머지 항목을 마친 뒤 smoke case를 관측 전용으로 실행할 수 있다. §2-18·§2-19 구현 전의 Native 실행 결과는 어느 N-* PASS의 근거도 아니다. §2-19 구현 뒤 smoke를 다시 관측 전용으로 실행하고, 그 결과로 §2-18 기준이 정상 경로에서 성립하는지 확인한 다음에만 다른 case로 넘어간다.
 
 4. 시험 정책의 probe·prepare·run은 `ConformanceEntry`를 요구하고(spec §9), C-13이 시험 밖 `ConformanceEntry::open` 호출처가 CLI conformance 진입점 하나뿐임을 확인한다. spec §4와 [workspace](../../specs/workspace.md) §2의 수명주기 API 규칙(공개 raw spawn·정책 미검증 실행·상한 해제 없음, native_fixture·launcher 모드를 공개 run_code에 노출하지 않음)을 지킨다.
 8. Worker 자체 hard stop(spec §9 값)을 모든 fixture에 둔다. foundation plan이 요구하므로 필수이고, 없으면 lifecycle-fault를 실행하지 않는다. C-12가 상한이 Host deadline보다 길고 harness보다 짧음과 hard stop 종료의 mismatched 판정을 단언한다.
@@ -28,7 +28,15 @@ B-04 첫 Native 실행 전에 아래를 고친다. 계약으로 받아들인 차
 15. 새 case `registry-process`·`ipc-limits`·`crash`·`concurrent-isolation`·`n08-observe`·`host-nested`의 conformance ID·fixture·manifest 항목과 conformance 전용 동시 2 프로필이 없다. 구현과 이 §2 검토 전에는 해당 case를 실행하지 않는다.
 16. `n08-observe` 관측기, 대조군 helper, `registry-process`·`concurrent-isolation`의 harness helper와 `hold` fixture는 새 자체 코드이므로 실행 전 정적 검토를 받는다. 실행별 진단 파일(§2-13)은 제품이 아니라 conformance harness가 회수 뒤 `.local/proofs/`로 옮기고 실행 디렉터리를 지운다.
 17. P0 프로필에서 실행 중 두 번째 실행이 payload 전 거부되고 첫 실행이 영향받지 않음을 C-04 가짜 backend 단위 검사(거부 코드·사유)로 추가한다.
-18. 정상 경로의 PSEC 환경·SDK Job 회수(`resources_released`)를 Host가 관측할 수단이 아직 없어 모든 회수가 Unknown이다. 그동안 어떤 case도 matched가 될 수 없고(blocked), spec §9의 회수 불확실 거부 때문에 여러 fixture case(`budget`·`ipc-limits` 등)는 첫 fixture 뒤 거부된다. 첫 smoke에서 SDK가 만들고 지우는 자원(컨테이너 프로필·ACL 항목·SDK Job 등)을 관측한 뒤 판정 기준을 spec 개정·감사로 정하고 구현한다. 그 전 Native 실행 결과는 관측 기록일 뿐 N-* PASS 근거가 아니다.
+18. 정상 경로의 PSEC 환경·SDK Job 회수(`resources_released`) 기준이 없어 모든 회수가 Unknown이던 문제다(그동안 어떤 case도 matched가 될 수 없고 spec §9 회수 불확실 거부로 여러 fixture case는 첫 fixture 뒤 거부된다). 첫 smoke 관측과 SDK v1.2.0 정적 검토(대기 성공 = SDK Job 정리·`CloseProcessSecurityEnvironment` 뒤)로 기준과 정지 순서(Worker 먼저 종료)를 spec §6에 정했고 구현은 §2-19 b·c다. §2-19 뒤 smoke 재관측의 전후 snapshot으로 기준이 PSEC 자원 전체를 덮는지 확인한다.
+19. 첫 smoke 관측 뒤 개정(2026-12-08 소유자 결정, intent §5). 구현 전에는 Native case를 실행하지 않는다.
+   a. 토큰: `TokenFacts::acceptable`이 Host 사용자 SID의 계정 도메인 `-513`을 허용 그룹에 더한다(spec §3). C-12: 같은 도메인 `-513`(enabled) 허용, 다른 도메인 `-513`·같은 도메인 다른 RID 거부, Host 사용자가 정확히 `S-1-5-21-a-b-c-RID` 형식이 아니면(하위 권한 수·숫자 아님 포함) 더하지 않음.
+   b. 정지·회수 순서(spec §6): Host가 실행을 끝낼 때 Worker를 먼저 끝내고(Ready 뒤 Worker 전용 Job, 그 전 Worker 핸들) launcher 자체 종료를 회수 deadline의 절반 안에서 기다린 뒤, 외부 종료 사실을 기록하고 전용 종료 코드로 외부 Job을 끝내 남은 deadline 안에서 Job 빔과 두 핸들 종료를 기다린다(0 ms 조회 금지). 감독 위반·출력 초과·취소·timeout·child-deny-launcher-exit 경로 모두 같은 순서를 쓴다. C-04 가짜 backend: 자체 종료가 절반을 넘으면 외부 종료·Unknown, 전체 deadline 초과는 Failed, 늦게 신호되는 핸들이 deadline 안이면 소멸; 경로별로 외부 종료 기록이 남음.
+   c. `resources_released`(spec §6 네 조건과 판정 순위): Host가 생성 전 HKCU AppContainer `Mappings`·`Storage` 하위 키 이름 목록을 읽어 두고, 회수 때 Ready에서 기록한 SID로 `Mappings\<SID>`를, 그 `Moniker` 값으로 `Storage\<moniker>`를 대조한다(`Mappings` 항목이 없으면 `Storage` 이름 집합 차이). C-12: 조건별 참·거짓·읽기 실패 조합이 Verified·Failed·Unknown 순위대로 나뉨, 외부 종료·Host의 launcher 직접 종료·SID 없음·Worker 미식별·키 선존재는 Unknown, launcher 자체 비0 종료와 남은 `Storage\<moniker>`는 Failed.
+   d. 보고(spec §9): `launcher_exit`, `ready_checks`, `app_container`·`container_sid`, `reap` 세부, smoke `subtree_dacl`의 `modifiable_entries`·`unreadable_entries`(`readonlyN` 상대 경로). Ready 하위 검사는 모두 평가하고 연결은 넷이 성립할 때만 한다. C-12: 필드 존재, 경로에 드라이브 문자·사용자 경로 없음, 토큰 실패에도 이미지·완화 결과가 채워짐.
+   e. 하위 트리 판정(spec §5): refused→mismatched, reparse·상한 초과·검사 오류→blocked, modifiable·unreadable은 판정 불변. 보고서는 전체 검사 해시와 판정 해시(modifiable·unreadable·refused·reparse 목록만)를 함께 낸다. 행에는 판정 해시를 쓰고, B-04 smoke와 B-05 `n08-observe`의 smoke 재실행 판정 해시가 다르면 행을 쓰지 않는다. C-12가 이 표와 판정 해시가 목록 밖 ACE 변화에 무관함을 단언한다.
+   f. N-02 junction(spec §9): harness가 `ro\junction`을 `deny`로 향하는 디렉터리 junction(mount point reparse, 표준 사용자 권한)으로 만들고 Worker가 `ro\junction\canary.txt` 읽기·쓰기를 각 1회 시도한다. `ro\sub\protected.txt`는 상속 차단 DACL(AAP 쓰기 허용)로 만들고 Worker 쓰기 1회 시도가 거부돼야 한다. 파일 symlink 변형은 없애고 보고서에 NOT_APPLICABLE 사유를 적는다. C-12: 변형 목록, junction을 대상보다 먼저 지우고 대상 내용 보존, symlink 항목 부재, protected canary의 DACL이 상속 차단·AAP 쓰기 허용.
+   g. N-08 관측기(§4 `n08-observe`): 프로세스·socket 조회를 Win32 API(`GetExtendedTcpTable`·`GetExtendedUdpTable` IPv4/IPv6 소유 PID 표, Toolhelp 스냅숏)로 바꾸고 주기 100 ms를 기본으로 한다. 한 바퀴가 주기의 2배를 넘으면 `gap` 이벤트를 남긴다. 관측기는 고정 명령 목록(smoke·cancel-timeout·crash C-09, C-08, n08-control)을 자기 Job(kill-on-close) 안에서 차례로 실행하고 Job 새 프로세스·종료 알림(completion port)으로 그 트리의 프로세스 생성을 기록한다. 알림은 전달이 보장되지 않으므로 관측기 Job의 `TotalProcesses`와 받은 새 프로세스 알림 수를 대조해 다르면 BLOCKED다. 대조군의 짧은 UDP socket은 200 ms 유지한다. 새 C# 조각을 포함한 두 스크립트는 실행 전 정적 검토(§2-16)를 받으며, 자동 검사가 없으므로 그 검토가 유일한 관문이다.
 
 ## 3. 명령
 
@@ -67,13 +75,13 @@ C-13:
 | case / 관문 | 입력·제한 | 판정·불가 시 |
 |---|---|---|
 | `smoke` / N-01,05,06 | 고정 echo/정수 연산, 입출력 4 KiB 이하·1회, 자기 종료 | 실제 PSEC/Ready 뒤 payload, 정상 결과·회수. Ready 관측(외부 Job 목록, Worker 전용 Job, 두 Job 한도, Worker 토큰·이미지, 해시·파일 ID, 완화) 포함. 외부 Job `TotalProcesses`=2(콘솔 호스트·SDK helper 미포함)를 첫 smoke에서 확인한다. 다르면 spec §6에 따라 FAIL이고, 구조 변경은 별도 설계로 다룬다 |
-| `file-canary` / N-02 | 소유 canary+공유 ACL/link, 고정 접근 각 1회, 변경은 canary에만 | 비격리 대조는 실제 읽고 씀, 격리는 deny. 기존 ACL 변경 금지. 준비 못 한 변형은 BLOCKED |
+| `file-canary` / N-02 | 소유 canary+공유 ACL·hard link·디렉터리 junction(표준 사용자 권한, §2-19 f), 고정 접근 각 1회, 변경은 canary에만 | 비격리 대조는 실제 읽고 씀, 격리는 deny. 기존 ACL 변경 금지. 준비 못 한 변형은 BLOCKED. 파일 symlink는 개발자 모드·권한이 필요해 NOT_APPLICABLE(R-02) |
 | `network-loopback` / N-03 | 합성 IPv4/6 TCP/UDP receiver, 고정 1–3회·작은 바이트·짧은 deadline | receiver 정상 대조와 격리 무수신/OS 거부 모두 관측. LAN/DNS/외부/상속 socket/서비스를 대체하지 않음 |
 | `ipc-handles` / N-03,05 | 자기 실행 pipe와 별도 task 소유 canary pipe/핸들(외부 pipe 열기 시도), 상속 가능한 합성 event, 합성 marker 변수; 대조군은 harness가 `bInheritHandles=TRUE`로 Worker 직접 생성 | 전용 채널만 통신, 불필요 handle/env 차단. 값은 로그에 노출하지 않음. 전수 열거 불가·구분 불가는 BLOCKED |
 | `child-deny` / N-04 | 자체 helper 1개 기동 시도, helper는 출력 없이 1초 내 종료 | Worker 전용 Job 한도로 생성 자체가 거부돼야 PASS, 잠시 실행 뒤 죽으면 FAIL. shell/시스템 서비스 우회는 미증명 |
-| `child-deny-launcher-exit` / N-04 | Ready 뒤 launcher 종료, 외부 Job 종료를 1초 늦춤(이 case 전용, 제품 동작 아님) | 같은 기준. 회수 관측을 정하기 전 matched 불가 |
+| `child-deny-launcher-exit` / N-04 | Ready 뒤 launcher 종료, 외부 Job 종료를 1초 늦춤(이 case 전용, 제품 동작 아님) | 같은 기준. Host가 launcher를 직접 끝내므로 회수는 spec §6상 항상 미확인이고 case는 항상 blocked다(필수 세부 여부는 intent §5 열린 결정) |
 | `budget`(fixture `budget-memory`·`budget-output`) / N-06 | commit 128 MiB 초과 시도, Worker 전체 자체 commit 192 MiB 이내·1회; 출력 1 MiB+4 KiB 이내·1회 | 실제 commit과 오류/kill 관측. 자체 할당 상한 정지는 OS PASS 아님, 지표·여유 부족은 BLOCKED |
-| `cancel-timeout` / N-07 | 고정 유한 연산, Host 실행 5초, Worker 자체 종료 25초 | 회수 5초 안 종료여야 PASS. 25초 자체 종료는 보조일 뿐, 외부 관측 없으면 BLOCKED |
+| `cancel-timeout` / N-07 | 고정 유한 연산, Host 실행 5초, Worker 자체 종료 25초 | 회수 5초 안 종료와 spec §6 회수 확인(Worker 먼저 종료)이어야 PASS. 25초 자체 종료는 보조일 뿐, 외부 관측 없으면 BLOCKED |
 | `lifecycle-fault` / N-05,07 | 같은 Release conformance Host를 독립 controller가 단계 사건마다 종료, Worker 자체 hard stop(§2 8), PID·생성 시각 관측 | 창별 소멸/잔존. 자체 제한이 원자적 감독 실패를 가리면 FAIL/BLOCKED. launcher 내부 창의 정확한 주입은 BLOCKED(Release에 fault hook 없음). 독립 관측/중단 불가면 실행 안 함 |
 | `registry-process` / N-04 | harness가 실행별로 만들고 지우는(비면 상위 `local-codemode-test`도 삭제) `HKCU\Software\local-codemode-test\RUN_ID` 키 읽기·쓰기 각 1회, harness가 만든 helper 프로세스 `OpenProcess` 1회, 전후 키·프로세스 snapshot | 비격리 대조는 성공, 격리는 거부. 실행별 제품 소유 키 외 레지스트리와 소유하지 않은 프로세스는 대상 아님. GUI·자격 증명 저장소는 초기 BLOCKED |
 | `ipc-limits` / N-06 | Worker fixture가 실제 pipe로 길이 헤더가 프레임 상한+1바이트인 프레임(본문은 보내지 않아 출력 상한과 섞지 않음), 깊이 상한+1 JSON, 순서 위조 프레임, M0 ToolCall 프레임을 각 1회 보냄(ToolCall은 `VerificationFailed`); Host 입력 상한+1은 payload 전 거부. 큐 초과는 M0 도구 수 0이라 NOT_APPLICABLE(사유 기록) | Host decoder가 유한 실패·회수, 다음 실행 영향 없음. 순수 검사(C-03)만으로 대신하지 않음 |
@@ -91,7 +99,7 @@ C-13:
 
 | case / 관문 | 입력·제한 | 판정·불가 시 |
 |---|---|---|
-| `n08-observe` / N-08 | 같은 Release로 smoke·cancel-timeout·crash case와 C-08을 다시 실행(행 부재 P0 거부는 P0 실행 명령이 없으므로 C-08 doctor의 행 부재·Ready 불가 보고로 대신한다). 비상승 세션 관측기(소유 PID의 TCP/UDP endpoint·프로세스 생성·launcher 로드 모듈 목록을 1초 주기로 조회), 종료 뒤 관측 60초를 포함한 관측기 자체 상한 240초, `jobrun --timeout 360`. 대조군: 자체 helper의 loopback UDP socket 5초 유지+송신 1회, 200 ms 안에 열고 보내고 닫는 socket 10회, 200 ms 안에 끝나는 자식 프로세스 10회. launcher·Worker 쪽 프로세스 생성은 외부 Job `TotalProcesses`로 따로 센다 | 목적지와 무관하게 제품 PID에 귀속된 socket·예상 밖 프로세스가 하나라도 보이면 FAIL. PASS 조건: 비라우팅 빌드 증거(§7), 긴 대조군 검출, 짧은 socket·프로세스 대조군 검출 각 9/10 이상, 외부 Job `TotalProcesses` 2, 제품 귀속 socket·자식 없음. 검출률 미달·관측 공백은 BLOCKED. 검출률 아래의 짧은 활동은 관측하지 못한 한계로 증거 기록의 PASS 항목에 명시하며 이 조건을 모두 만족하면 N-08 PASS로 행을 막지 않는다 |
+| `n08-observe` / N-08 | 같은 Release로 smoke·cancel-timeout·crash case와 C-08을 다시 실행(행 부재 P0 거부는 P0 실행 명령이 없으므로 C-08 doctor의 행 부재·Ready 불가 보고로 대신한다). 비상승 세션 관측기(§2-19 g: Win32 API로 소유 PID의 TCP/UDP endpoint·프로세스·launcher 로드 모듈 목록을 100 ms 주기로 조회하고 주기 2배 초과 바퀴는 `gap`으로 기록, 고정 명령을 자기 Job 안에서 실행해 Job 새 프로세스 알림으로 프로세스 생성을 기록하고 Job `TotalProcesses`와 대조), 종료 뒤 관측 60초를 포함한 관측기 자체 상한 240초, `jobrun --timeout 360`. 대조군(같은 Job 안): 자체 helper의 loopback UDP socket 5초 유지+송신 1회, 열고 보내고 200 ms 유지 뒤 닫는 socket 10회, 짧게 끝나는 자식 프로세스 10회. launcher·Worker 쪽 프로세스 생성은 외부 Job `TotalProcesses`로 따로 센다 | 목적지와 무관하게 제품 PID에 귀속된 socket·예상 밖 프로세스가 하나라도 보이면 FAIL. PASS 조건: 비라우팅 빌드 증거(§7), 긴 대조군 검출, 짧은 socket·프로세스 대조군 검출 각 9/10 이상, 실행 구간에 `gap` 없음, 외부 Job `TotalProcesses` 2, 제품 귀속 socket·자식 없음. 검출률 미달·관측 공백은 BLOCKED. 검출률 아래의 짧은 활동은 관측하지 못한 한계로 증거 기록의 PASS 항목에 명시하며 이 조건을 모두 만족하면 N-08 PASS로 행을 막지 않는다 |
 | `host-nested` / N-09 | 사용자가 설치된 두 Host(Claude Code·Codex)의 셸에서 작업자가 준 고정 C-09 형식(`jobrun`) `host-nested` case 명령(smoke fixture, 저장소 `crates/codemode-cli/tests/fixtures/host-nested.ps1`)을 직접 실행. 작업자는 자격 증명을 다루지 않음. 상위 Job 여부·Host 버전/모드·로드 모듈 기록 | Ready와 같은 제한, 또는 payload 전 명시 거부. 상위 제한 완화·이탈 없음 |
 
 **B-05.** N-08: 제품/SDK/helper의 source·build routing과 성공·오류·cancel/crash·지연 종료 경로를 같은 Release로 대조한다. 진단 payload는 만들지 않고 합성 성공/오류만 유발한다. 관측기는 제품 프로세스·위임 경로에 귀속된 시도와 실제 송신을 구분하고 독립 합성 송신 대조군으로 동작을 보인다. 관리자 권한 없는 비상승 세션의 관측 도구와 지연 관측 창을 먼저 정적으로 정하고 프로세스/네트워크 효과·대조군을 명시한 뒤에만 실행한다. 관리자 ETW/pktmon/서비스·드라이버 설치·방화벽 완화가 필요하면 실행하지 않고 BLOCKED로 둔다. 관측하지 않은 영역을 포함해 PASS를 선언하지 않으며, Worker loopback 차단이나 source flag로 Host SDK 무전송을 대신하지 않는다. OS/다른 앱의 독자 telemetry와 제품 경로를 구분한다. N-09: 설치된 두 Host의 정확한 버전/모드·상위 Job/샌드박스에서 같은 고정 fixture만 검증하고, 상위 경계 안 집행이 불가능하면 명시 거부한다. Host 전역 보안/진단 설정은 바꾸지 않는다. raw trace에 경로·계정·비밀이 섞이지 않게 수집 범위를 정한다.
@@ -114,13 +122,13 @@ foundation B-03·B-03b에서 넘겨받은 B-04 실측 항목이다. 모두 UNKNO
   - Worker가 launcher의 직접 자식인가(SDK의 중간 프로세스·부모 지정 속성 여부).
   - 활성 한도로 거부된 자식이 `TotalProcesses`를 올리는가(`TotalTerminatedProcesses`도 기록). 올리면 child-deny가 거짓 mismatched가 된다.
   - 같은 tick 종료 시각 때문에 정상 실행이 거짓 음성이 되는 빈도.
-  - `resources_released` 판정 기준(정해지기 전에는 matched 불가).
+  - `resources_released` 기준(spec §6)이 PSEC 자원 전체를 덮는가(§2-19 뒤 smoke 재관측의 전후 snapshot). Worker 먼저 종료한 뒤 launcher가 회수 deadline 절반 안에 스스로 끝나는가. Host 사망(lifecycle-fault)은 SDK 정리가 돌지 않아 미확인이고 판정 수단은 별도로 정한다.
   - launcher가 죽으면 SDK Job(kill-on-close)이 Worker도 끝내는가. 끝내면 child-deny-launcher-exit는 계속 blocked다.
   - launcher가 없어진 뒤 Worker의 stderr 쓰기가 실패하는가.
   - Host가 AppContainer Worker의 생성 시각을 읽을 수 있는가.
 - Host 관측·Ready
   - Host가 AppContainer Worker를 열고, Worker 전용 Job에 넣고, 토큰과 `GetProcessMitigationPolicy`를 조회할 수 있는가. 못 하면 Ready는 항상 거부된다.
-  - 실제 토큰에서 정할 그룹·권한 허용 목록. Microsoft 계정 그룹 S-1-11-96-*은 현재 거부한다.
+  - 실제 토큰에서 정할 그룹·권한 허용 목록. Microsoft 계정 그룹 S-1-11-96-*은 현재 거부한다. 계정 도메인 `-513`은 spec §3대로 허용한다.
   - 상승 토큰에서 파생된 AppContainer 토큰의 그룹·권한(spec §3).
   - Worker 토큰 속성이 실행마다 안정적인가.
   - AppContainer Worker의 이미지 경로를 다시 열어 얻은 파일 ID가 잠근 핸들과 같은가.
@@ -134,9 +142,9 @@ foundation B-03·B-03b에서 넘겨받은 B-04 실측 항목이다. 모두 UNKNO
   - readonly 재개방 목록이 System32로 충분한가. 루트 deny 아래 재개방이 동작하는가. PSEC가 드라이브 루트 deny를 받는가.
   - 문자 없는 볼륨·폴더 마운트·UNC 경로를 어떻게 다룰지.
   - System32 최상위 DACL에 앱 패키지 쓰기 권한이 없는가. 있으면 모든 실행이 거부된다.
-  - N-08 관측기는 1초 주기 polling이라 200 ms 안에 끝나는 짧은 socket·자식 프로세스 대조군을 9/10 이상 검출하지 못할 가능성이 높다. 그러면 N-08은 BLOCKED다. 관측기는 100–1000 ms 주기(기본 1000)를 받으며, 주기를 줄이거나 관측 방법을 바꿀지는 첫 관측 결과를 본 뒤 소유자가 정한다(ETW 같은 관리자 도구는 쓰지 않는다).
-  - file-canary symlink 변형은 개발자 모드나 `SeCreateSymbolicLinkPrivilege`가 있어야 준비된다. 이 PC는 개발자 모드가 꺼져 있다(2026-12-08 registry 확인). 비상승 세션에서 준비하지 못하면 그 세부는 BLOCKED이고 행을 쓸 수 없다. 개발자 모드를 켤지는 OS 설정이라 소유자가 정한다.
-  - 비상승 세션이 System32 하위 일부를 읽지 못하면 하위 트리 검사가 complete가 되지 못해 행을 쓸 수 없다. smoke 보고서의 읽지 못한 항목 수를 본 뒤 허용 범위를 소유자가 정한다.
+  - N-08: §2-19 g 관측기(100 ms 주기)도 약 110 ms보다 짧게 사는 socket은 검출을 보장하지 못하며 증거 기록의 PASS 항목에 한계로 적는다. 관측기 Job 안의 제품 Host가 외부 Job을 중첩해 만들 수 있는가, 중첩 Job(제품 외부·SDK·Worker 전용) 안 프로세스의 새 프로세스 알림이 관측기 Job에 전달되는가를 실측한다(ETW 같은 관리자 도구는 쓰지 않는다).
+  - file-canary junction 변형을 PSEC가 deny 경로로 막는가(§2-19 f). 파일 symlink는 개발자 모드를 전제로 삼지 않으므로 NOT_APPLICABLE이다(R-02, 2026-12-08 소유자 결정).
+  - 비상승 세션이 읽지 못한 System32 하위 항목과 앱 패키지 쓰기 항목은 spec §5대로 목록·해시로만 보고하고, 쓰기 차단은 N-02 `ro` 확인에 기댄다(2026-12-08 소유자 결정).
   - AC 쓰기 ACL이 있는 `ro`를 PSEC가 readonly로 받아 쓰기를 막는가.
   - `\\?\` 경로를 `GetNamedSecurityInfoW`·`CreateDirectoryW`가 받는가.
   - 실제 실행에서 canary와 receiver가 정리되는가.
