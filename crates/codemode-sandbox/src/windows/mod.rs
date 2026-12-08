@@ -62,7 +62,25 @@ pub struct MxcFacts {
     pub psec_api_present: bool,
     pub deny_paths: bool,
     pub tier: Option<&'static str>,
-    pub error: Option<String>,
+    /// SDK probe 오류의 가린 요약 코드. 원문은 담지 않는다(spec §7).
+    pub error: Option<&'static str>,
+}
+
+/// 출력용 SDK 오류 요약 코드.
+pub const SDK_ERROR: &str = "sdk-error";
+
+/// SDK 오류 원문(정책 실패 상세의 경로·자원 이름 포함 가능)은 Host·CLI·doctor·conformance 출력과 IPC `ErrorBody`로
+/// 보내지 않는다(spec §7). 원문은 launcher의 실행별 진단 파일에만 가고 출력에는 이 닫힌 코드만 쓴다.
+pub fn redact_sdk_error(_raw: &str) -> &'static str {
+    SDK_ERROR
+}
+
+/// OS·I/O 오류의 가린 요약: OS 오류 번호 또는 오류 종류. `io::Error::other`의 문자열처럼 상세가 든 원문은 쓰지 않는다.
+pub fn redact_io(e: &io::Error) -> String {
+    e.raw_os_error().map_or_else(
+        || format!("io-error:{:?}", e.kind()),
+        |c| format!("os-error:{c}"),
+    )
 }
 
 /// shortcut: 빌드 번호는 레지스트리 값이다. RtlGetVersion 대조는 B-04 환경 재확인에서 추가한다.
@@ -97,13 +115,13 @@ pub fn mxc_facts() -> MxcFacts {
             psec_api_present: out.probes.base_container_api_present,
             deny_paths: out.probes.base_container_supports_deny_paths,
             tier: out.tier,
-            error: out.error,
+            error: out.error.as_deref().map(redact_sdk_error),
         },
-        Err(error) => MxcFacts {
+        Err(_) => MxcFacts {
             psec_api_present: false,
             deny_paths: false,
             tier: None,
-            error: Some(error.to_string()),
+            error: Some(SDK_ERROR),
         },
     }
 }
@@ -995,6 +1013,36 @@ mod tests {
             }
             assert_eq!(format!("{request:?}"), format!("{p0:?}"), "{fixture}");
         }
+    }
+
+    /// plan §2-13: launcher 실패 줄이 Host의 stderr 첫 줄 해석을 통과해도 상세가 남지 않고, 출력용 요약에는 원문이 없다.
+    #[test]
+    fn sdk_and_os_error_detail_does_not_reach_host_output() {
+        let marker = r"C:\Users\synthetic-marker-5b1e\denied\policy-path";
+        let detail = format!("policy failure: cannot deny {marker}");
+        let line = launcher::report(launcher::Failure::Spawn, &detail, |_| Ok(()));
+        let seen = Arc::new(OnceLock::new());
+        let mut host = FirstLine {
+            inner: line.as_bytes(),
+            line: Vec::new(),
+            seen: seen.clone(),
+        };
+        let mut relayed = Vec::new();
+        host.read_to_end(&mut relayed).unwrap();
+        // Host는 첫 줄이 denied-roots가 아니면 버리고(None) Ready를 거부한다. 읽은 값 어디에도 marker가 없다.
+        assert_eq!(seen.get().cloned(), Some(None));
+        assert!(!String::from_utf8_lossy(&relayed).contains(marker));
+        assert!(!redact_sdk_error(&detail).contains(marker));
+        for e in [
+            io::Error::other(marker),
+            io::Error::other(detail.as_str()),
+            io::Error::from_raw_os_error(5),
+            io::Error::from(io::ErrorKind::NotFound),
+        ] {
+            assert!(!redact_io(&e).contains(marker), "{e:?}");
+        }
+        assert_eq!(redact_io(&io::Error::from_raw_os_error(5)), "os-error:5");
+        assert_eq!(redact_io(&io::Error::other("x")), "io-error:Other");
     }
 
     #[test]

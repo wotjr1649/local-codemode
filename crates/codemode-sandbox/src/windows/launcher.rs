@@ -3,11 +3,12 @@
 #![allow(unsafe_code)]
 
 use std::ffi::OsStr;
-use std::fs::File;
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::marker::PhantomData;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::ptr::{null, null_mut};
 use std::sync::Mutex;
@@ -66,6 +67,83 @@ pub(super) fn parse_denied_line(line: &[u8]) -> Option<Vec<String>> {
     };
     let roots: Vec<String> = roots.split('|').map(str::to_owned).collect();
     roots.iter().all(|r| root(r)).then_some(roots)
+}
+
+/// launcher가 stderr에 내는 실패 코드(닫힌 목록). 오류 상세는 이 줄에 싣지 않고 실행별 진단 파일로만 보낸다(spec §7).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Failure {
+    NotEnforceable,
+    RequestBuild,
+    Spawn,
+    Streams,
+    Wait,
+}
+
+impl Failure {
+    fn code(self) -> &'static str {
+        match self {
+            Self::NotEnforceable => "not-enforceable",
+            Self::RequestBuild => "request-build-failed",
+            Self::Spawn => "spawn-failed",
+            Self::Streams => "streams-failed",
+            Self::Wait => "wait-failed",
+        }
+    }
+}
+
+const ERROR_PREFIX: &str = "codemode-launcher error ";
+/// 진단 파일 크기 상한. SDK 상세가 길어도 이 안에서 자른다.
+const DIAGNOSTIC_MAX: usize = 4096;
+
+/// `codemode-launcher error CODE` 한 줄(끝에 줄바꿈). 상세는 싣지 않는다.
+pub(super) fn failure_line(failure: Failure) -> String {
+    format!("{ERROR_PREFIX}{}\n", failure.code())
+}
+
+/// 실행별 진단 파일 `<root>/.local/runs/RUN_ID/launcher-diagnostic.txt`. conformance harness가 회수해 옮기고 지운다(plan §2-16).
+pub(super) fn diagnostic_path(root: &Path, run_id: &RunId) -> PathBuf {
+    root.join(".local")
+        .join("runs")
+        .join(run_id.as_str())
+        .join("launcher-diagnostic.txt")
+}
+
+/// 상세를 기록하는 유일한 경로. 새 파일만 만들고(기존 파일을 덮지 않는다) 상한까지만 쓴다.
+/// shortcut: `.local/runs` 자체의 link·reparse 검사는 하지 않는다. conformance harness가 run 디렉터리를 만들 때 검사한다.
+fn write_diagnostic(root: &Path, run_id: &RunId, detail: &str) -> io::Result<()> {
+    let path = diagnostic_path(root, run_id);
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let mut end = detail.len().min(DIAGNOSTIC_MAX);
+    while !detail.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    file.write_all(&detail.as_bytes()[..end])?;
+    file.write_all(b"\n")
+}
+
+/// 실패를 기록한다. 상세는 `record`로만 가고 돌려주는 stderr 줄에는 코드만 있다.
+pub(super) fn report(
+    failure: Failure,
+    detail: &str,
+    record: impl FnOnce(&str) -> io::Result<()>,
+) -> String {
+    // 진단 기록이 실패해도 실패 처리는 바뀌지 않는다.
+    let _ = record(detail);
+    failure_line(failure)
+}
+
+/// 실패 코드 줄을 stderr에, 상세를 진단 파일에 쓰고 종료 코드를 돌려준다.
+fn fail(run_id: &RunId, failure: Failure, detail: &str, exit: u8) -> ExitCode {
+    let line = report(failure, detail, |d| {
+        let root = super::repo_root().map_err(io::Error::other)?;
+        write_diagnostic(&root, run_id, d)
+    });
+    let mut diag = io::stderr();
+    let _ = diag.write_all(line.as_bytes()).and_then(|()| diag.flush());
+    ExitCode::from(exit)
 }
 
 /// 중계 버퍼 크기. 프레임 경계와 무관하다.
@@ -191,9 +269,13 @@ pub fn run(run_id: &str, readonly_test: bool) -> ExitCode {
     let request = match policy::worker_request(&run_id, readonly_test) {
         Ok(request) => request,
         Err(e) if e.kind() == io::ErrorKind::Unsupported => {
-            return ExitCode::from(EXIT_NOT_ENFORCEABLE);
+            let failure = Failure::NotEnforceable;
+            return fail(&run_id, failure, &e.to_string(), EXIT_NOT_ENFORCEABLE);
         }
-        Err(_) => return ExitCode::from(EXIT_SETUP_FAILED),
+        Err(e) => {
+            let failure = Failure::RequestBuild;
+            return fail(&run_id, failure, &e.to_string(), EXIT_SETUP_FAILED);
+        }
     };
     // 중계보다 먼저, 실제로 거부한 루트를 Host에 한 줄로 알린다. Host는 이 줄이 probe 때와 다르면 Ready를 거부한다.
     let denied = request
@@ -209,8 +291,10 @@ pub fn run(run_id: &str, readonly_test: bool) -> ExitCode {
         return ExitCode::from(EXIT_SETUP_FAILED);
     }
     // 중계 스레드보다 먼저, 단일 스레드에서 SDK가 HANDLE_LIST로 pipe 3개만 상속시킨다.
-    let Ok(mut worker) = mxc_sdk::v1::spawn(request, SpawnOptions::default()) else {
-        return ExitCode::FAILURE;
+    // SDK 오류 상세(정책 실패의 경로 포함 가능)는 진단 파일로만 보내고 stderr에는 코드만 낸다.
+    let mut worker = match mxc_sdk::v1::spawn(request, SpawnOptions::default()) {
+        Ok(worker) => worker,
+        Err(e) => return fail(&run_id, Failure::Spawn, &e.to_string(), 1),
     };
     let host = |h: std::os::windows::io::BorrowedHandle<'_>| h.try_clone_to_owned().map(File::from);
     let streams = (
@@ -225,7 +309,7 @@ pub fn run(run_id: &str, readonly_test: bool) -> ExitCode {
         streams
     else {
         stop(&mut worker);
-        return ExitCode::FAILURE;
+        return fail(&run_id, Failure::Streams, "stream setup incomplete", 1);
     };
     // Host stdin이 닫히면 Worker stdin도 닫는다. 이 스레드는 기다리지 않는다.
     thread::spawn(move || relay(input, to_worker));
@@ -234,7 +318,7 @@ pub fn run(run_id: &str, readonly_test: bool) -> ExitCode {
     let status = worker.wait();
     if !matches!(status, Ok(WaitResult::Exited(_))) {
         stop(&mut worker);
-        return ExitCode::FAILURE;
+        return fail(&run_id, Failure::Wait, &format!("{status:?}"), 1);
     }
     let _ = (out.join(), err.join());
     ExitCode::SUCCESS
@@ -324,6 +408,47 @@ impl Drop for AttributeList<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// plan §2-13: 합성 경로 marker가 든 SDK 상세는 진단 sink로만 가고 stderr 줄에는 나타나지 않는다.
+    #[test]
+    fn failure_detail_reaches_only_the_diagnostic_sink() {
+        let marker = r"C:\Users\synthetic-marker-5b1e\denied\policy-path";
+        let detail = format!("policy failure: cannot deny {marker}");
+        for failure in [
+            Failure::NotEnforceable,
+            Failure::RequestBuild,
+            Failure::Spawn,
+            Failure::Streams,
+            Failure::Wait,
+        ] {
+            let mut recorded = None;
+            let line = report(failure, &detail, |d| {
+                recorded = Some(d.to_owned());
+                Ok(())
+            });
+            assert!(!line.contains(marker), "{failure:?}");
+            assert_eq!(line, failure_line(failure));
+            assert!(line.starts_with(ERROR_PREFIX) && line.matches('\n').count() == 1);
+            assert_eq!(recorded.as_deref(), Some(detail.as_str()));
+            // 실패한 기록은 줄을 바꾸지 않는다.
+            let failed = report(failure, &detail, |_| Err(io::Error::other(marker)));
+            assert_eq!(failed, line);
+            // 이 줄은 denied-roots 줄로 해석되지 않는다.
+            assert_eq!(parse_denied_line(line.trim_end().as_bytes()), None);
+        }
+    }
+
+    #[test]
+    fn diagnostic_file_lives_under_the_run_directory() {
+        let run = RunId::parse("0123456789abcdef0123456789abcdef").unwrap();
+        let path = diagnostic_path(Path::new(r"D:\repo"), &run);
+        assert_eq!(
+            path,
+            Path::new(
+                r"D:\repo\.local\runs\0123456789abcdef0123456789abcdef\launcher-diagnostic.txt"
+            )
+        );
+    }
 
     #[test]
     fn denied_line_round_trips_and_rejects_other_shapes() {

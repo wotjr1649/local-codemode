@@ -20,7 +20,8 @@ use codemode_protocol::{
 };
 use codemode_sandbox::windows::{
     APP_WRITABLE_DIRS, IpcCanary, SubtreeScan, WindowsBackend, WindowsWorker, available_commit,
-    create_app_writable_dir, new_run_id, repo_root, restrict_app_writable_dir, subtree_dacl_scan,
+    create_app_writable_dir, new_run_id, redact_io, repo_root, restrict_app_writable_dir,
+    subtree_dacl_scan,
 };
 use codemode_sandbox::{ConformanceEntry, IsolatedWorker, RunOutcome, Sandbox, SandboxError};
 
@@ -138,11 +139,7 @@ pub fn run(case: &str, manifest: &str) -> ExitCode {
     match orphans() {
         Ok(found) if found.is_empty() => {}
         found => {
-            let paths = found.map_or_else(
-                |e| obj(vec![("error", text(e.to_string()))]),
-                |paths| Json::Array(paths.iter().map(|p| text(p.to_string_lossy())).collect()),
-            );
-            let rest = vec![("orphaned_app_writable_dirs", paths)];
+            let rest = vec![("orphaned_app_writable_dirs", orphans_json(found))];
             return emit(report(case, covers, "blocked", rest), 3);
         }
     }
@@ -458,7 +455,7 @@ fn subtree_json(scan: std::io::Result<SubtreeScan>) -> Json {
             ("reparse_skipped", count(s.reparse_skipped)),
             ("complete", Json::Bool(s.complete())),
         ]),
-        Err(e) => obj(vec![("error", text(e.to_string()))]),
+        Err(e) => obj(vec![("error", text(redact_io(&e)))]),
     }
 }
 
@@ -1001,6 +998,13 @@ fn remove_run(run_id: &codemode_protocol::RunId, dirs: &[PathBuf], files: &[Path
         .collect()
 }
 
+fn orphans_json(found: io::Result<Vec<PathBuf>>) -> Json {
+    found.map_or_else(
+        |e| obj(vec![("error", text(redact_io(&e)))]),
+        |paths| Json::Array(paths.iter().map(|p| text(p.to_string_lossy())).collect()),
+    )
+}
+
 /// 이전 실행이 남긴 `.local\runs\*\{deny,ro}`. 읽지 못하면 오류다.
 fn orphans() -> io::Result<Vec<PathBuf>> {
     let runs = repo_root().map_err(io::Error::other)?.join(r".local\runs");
@@ -1083,6 +1087,57 @@ fn received(receiver: Receiver) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// plan §2-13: launcher→Host→CLI 오류 경로에 합성 경로 marker를 흘려도 CLI·doctor·conformance 출력 문자열과
+    /// IPC `ErrorBody` 어디에도 나타나지 않는다(코드와 가린 요약만 나간다).
+    #[test]
+    fn error_detail_never_reaches_cli_output_or_error_body() {
+        use codemode_sandbox::windows::{MxcFacts, redact_sdk_error};
+
+        let marker = r"C:\Users\synthetic-marker-5b1e\denied\policy-path";
+        let detail = format!("policy failure: cannot deny {marker}");
+        let io_error = || io::Error::other(detail.clone());
+        let rendered = |json: Json| String::from_utf8(json.to_bytes().unwrap()).unwrap();
+        let mut outputs = vec![
+            rendered(subtree_json(Err(io_error()))),
+            rendered(orphans_json(Err(io_error()))),
+            rendered(crate::doctor::mxc_json(&MxcFacts {
+                psec_api_present: false,
+                deny_paths: false,
+                tier: None,
+                error: Some(redact_sdk_error(&detail)),
+            })),
+        ];
+        // Host 오류: 분류 오류와 wire 오류가 만드는 ErrorBody.
+        let run_id = codemode_protocol::RunId::parse("0123456789abcdef0123456789abcdef").unwrap();
+        let mut session = HostSession::new(run_id, Profile::CONFORMANCE);
+        for code in [
+            ErrorCode::PolicyNotEnforceable,
+            ErrorCode::IsolationSetupFailed,
+            ErrorCode::VerificationFailed,
+        ] {
+            refuse(
+                &mut session,
+                SandboxError {
+                    code,
+                    stage: Stage::Bootstrapping,
+                },
+            );
+        }
+        session.fail(wire_error(WireError::Schema("hello"), Stage::Running));
+        outputs.push(rendered(shape(
+            "smoke",
+            session.finish(Cleanup::Unknown),
+            None,
+            Json::Null,
+        )));
+        for output in &outputs {
+            assert!(!output.contains(marker), "{output}");
+            assert!(!output.contains("synthetic"), "{output}");
+        }
+        // 가린 요약은 남아 진단에 쓸 수 있다.
+        assert!(outputs[0].contains("io-error:Other"), "{}", outputs[0]);
+    }
 
     /// 컴파일된 목록과 같은 manifest. 실제 .local/config 파일과 같은 형식이다.
     fn manifest(edit: impl Fn(&mut String)) -> Vec<u8> {

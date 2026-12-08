@@ -68,15 +68,7 @@ pub fn run() -> ExitCode {
                 ("supported", Json::Bool(host.info.is_supported())),
             ]),
         ),
-        (
-            "mxc",
-            obj(vec![
-                ("psecApiPresent", Json::Bool(mxc.psec_api_present)),
-                ("denyPaths", Json::Bool(mxc.deny_paths)),
-                ("tier", opt(mxc.tier)),
-                ("error", opt(mxc.error)),
-            ]),
-        ),
+        ("mxc", mxc_json(&mxc)),
         ("probe", probe),
         ("required", names(required)),
         ("observedPerRun", names(&observed)),
@@ -90,6 +82,17 @@ pub fn run() -> ExitCode {
         ),
     ]);
     emit(report, verdict.is_ok())
+}
+
+/// MXC probe 요약. 오류는 가린 요약 코드만 싣는다(native-gate spec §7).
+#[cfg(windows)]
+pub(crate) fn mxc_json(mxc: &codemode_sandbox::windows::MxcFacts) -> Json {
+    obj(vec![
+        ("psecApiPresent", Json::Bool(mxc.psec_api_present)),
+        ("denyPaths", Json::Bool(mxc.deny_paths)),
+        ("tier", opt(mxc.tier)),
+        ("error", opt(mxc.error)),
+    ])
 }
 
 /// probe 관측: 키(인정표 행 key와 같은 형식)·이미지 해시·문자 드라이브·표 SHA-256·행 일치와 불일치 이유.
