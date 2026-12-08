@@ -14,7 +14,8 @@ if (-not $Out.StartsWith($Proofs + '\', [StringComparison]::OrdinalIgnoreCase)) 
 $Loop = [Net.IPAddress]::Loopback
 function Note($kind, $data) {
     $data['kind'] = $kind
-    $data['pid'] = $PID
+    # 자식 기록은 자식 PID를 그대로 둔다. 덮어쓰면 관측기가 놓친 자식도 검출로 세어진다.
+    if (-not $data.ContainsKey('pid')) { $data['pid'] = $PID }
     $data['t'] = [DateTime]::UtcNow.ToString('o')
     ($data | ConvertTo-Json -Compress) | Add-Content -LiteralPath $Out -Encoding utf8
 }
