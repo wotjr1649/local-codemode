@@ -3,6 +3,7 @@
 - 문서판: plan-6. 기준일: 2026-12-05. 2026-12-05 사용자 승인(UI 선택 16차), 독립 감사 2회 반영. 실행 모드: M1. 직전판은 plan-5(2026-12-04 사용자 승인, UI 선택)다.
 - 재기준화(2026-12-05 사용자 결정): foundation ID는 B-00–B-03b로 닫고 B-04–B-06은 [native-gate](../native-gate/plan.md)로 넘겼다. 이 문서는 이력이며 실행 범위가 아니다. 현재 change와 범위는 devflow `change-check <stage>`가 알려 주고, 본문의 status 참조는 Git 이력의 `ced994b` 판 status를 뜻한다.
 - plan-5 대비 변경: spec-10 [D-5]에 맞춰 §10의 M2·M3·M5 행에 H와 모드 검사를 넣고, §10.1 M2 설계 입력, §10.2 M5 측정 조건, §10.3 재확인 시점을 더했다. B-00–B-06은 바꾸지 않았다.
+- 2026-12-08 이후 증거 위치는 [workspace](../../specs/workspace.md) §5(devflow 0.13.0)를 따른다. 이 문서의 status 언급은 이력이다.
 - 상위 계약: [intent](intent.md), [spec](spec.md), [workspace](../../specs/workspace.md).
 - 현재 완료·미검증·허용 범위는 status(삭제, Git 이력 `f3c7353`)를 따른다.
 

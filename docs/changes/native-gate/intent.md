@@ -13,7 +13,7 @@ foundation의 B-04·B-05·B-06, 곧 Windows MXC Native PSEC 관문을 이 ID에�
 - B-05: 같은 Release로 N-08(진단 무전송)과 N-09(Host 중첩·안전 DLL 로딩)를 시험한다.
 - B-06: N-01–N-09 결과를 정산하고, 같은 키로 모두 PASS이고 독립 검토를 마쳤을 때만 사용자 승인을 받아 관문 인정표 행을 쓴다. 남은 BLOCKED가 있으면 Native PoC 부분 결과로 멈추고 전이를 정한다.
 
-승인 뒤 첫 행동은 사용자 조작이다: 하한 이상 Windows Update 설치(2026-12-08 완료)와 표준 사용자 토큰 조건 확인. 그다음 작업자가 조건을 읽기 전용으로 재확인하고 B-04를 시작한다.
+B-04 전 조건은 사용자 조작이다: 하한 이상 Windows Update와 §5 결정에 따른 표준 사용자 토큰. 작업자가 조건을 읽기 전용으로 재확인해 증거 기록에 남긴 뒤 B-04를 시작한다. foundation의 R-01·R-03·R-06·R-08–R-11·R-16은 이 ID 범위 밖이다.
 
 출발점은 crates/에 있는 B-03·B-03b 구현이다: probe·doctor, 외부 Job·launcher·Worker 전용 Job, Worker 이미지 로딩 완화, Worker 프로토콜 루프·fixture, conformance와 시험 정책, 관문 인정표 loader, 이미지 잠금·대조, ipc-handles·lifecycle-fault·child-deny-launcher-exit·readonly 시험 경로. 모두 컴파일과 순수 검사만 거쳤고 Native로 실행된 적이 없다.
 
@@ -41,7 +41,7 @@ foundation의 B-04·B-05·B-06, 곧 Windows MXC Native PSEC 관문을 이 ID에�
 
 - VM·Windows Sandbox·WSL2·MicroVM·LPAC 우회를 쓰지 않는다. 임의 생성 코드·비신뢰 타사 코드·실제 exploit·탈출 공격·무제한 고갈은 실행하지 않으며, 이 미실행은 한계로 남고 임의 탈출 안전성을 주장하지 않는다.
 - E-01: 직접/전이 의존성과 build.rs·proc-macro·native helper는 정적 검토로 명시 신뢰한 것만 실행한다. 공식 출처·lock·`--offline`은 보장이 아니며, 불충분하면 빌드 BLOCKED, 업데이트·feature·빌드 환경 변경은 판단을 무효화한다.
-- E-02: 첫 실측은 업데이트한 현재 x64 PC의 정확한 조합이다. 릴리스·edition·빌드·CPU·Host를 재확인하기 전 정상 Native 기동은 BLOCKED다. 마지막 관측(2026-12-08)은 Professional 26H2 `26300.9974` x64로 하한을 충족한다. 순수 검사는 하한 아래에서도 할 수 있다.
+- E-02: 첫 실측은 업데이트한 현재 x64 PC의 정확한 조합이다. 릴리스·edition·빌드·CPU·Host를 재확인하기 전 정상 Native 기동은 BLOCKED다. 현재 조합과 하한 충족 여부는 증거 기록이 소유한다. 순수 검사는 하한 아래에서도 할 수 있다.
 - E-03: 임의 명령·이미지·경로·URL을 받는 범용 Native 실행기를 만들지 않는다. 실제 계정·비밀·무관한 프로세스·서비스·UI는 시험 대상이 아니다.
 - E-04: 자기 canary·receiver·helper만 쓰고 자체 상한은 OS 제한보다 높되 PC에 무리 없는 유한값이다. 안전 상한·독립 관측/중단을 갖출 수 없는 시험은 BLOCKED다. 검증 중인 MXC/Job의 동작을 안전 전제로 삼지 않으며, fixture 자체 상한은 OS 강제 증거가 아니다.
 - 판정 상태는 `PASS / FAIL / BLOCKED / NOT_RUN / NOT_APPLICABLE`이다. 정책상 제외만 NOT_APPLICABLE, 환경 부족은 BLOCKED, 실행 없는 source review는 `document_checked`이고, 같은 binary/환경/입력/조건의 증거만 재사용한다.
@@ -49,18 +49,19 @@ foundation의 B-04·B-05·B-06, 곧 Windows MXC Native PSEC 관문을 이 ID에�
 - E-06 결과: 세부 범위를 ledger로 남기고 실행한 부분만 PASS/FAIL로 판정한다. 실행 불가·관측 부족(안전한 IPv6/LAN/UNC 대조군, 표준 사용자 외부 통신 관측, 생성 경쟁 독립 감독의 부재 포함)은 생략하지 않고 BLOCKED이며, 필수 세부 하나라도 미충족이면 Native 전체 미통과다. 임의 탈출 안전성은 주장하지 않는다.
 - E-07: 관문을 모두 통과해도 현재 PC의 임의 생성 코드 실행, 실제 모델 생성 코드, 제3자 실행, 공개 배포는 범위 밖이다. 행이 있는 P0 Ready도 생성 코드 실행을 허가하지 않는다.
 - 관리자 Host에서는 격리 밖 CLI·launcher가 관리자 권한으로 도는 위험이 남으며 제품은 이를 줄이지 않는다.
-- 다른 OS, JS, Gateway/Broker, 실제 MCP, N-10–N-12, 장비 구매·새 계정·추가 Sandbox는 이 ID 밖이다.
+- 다른 OS, JS, Gateway/Broker, 실제 MCP, N-10–N-12, 장비 구매·새 계정·추가 Sandbox는 이 ID 밖이다. 예외는 §5의 N-01용 별도 표준 계정 하나이며 사용자가 만든다.
 
 ## 5. 결정
 
 - 2026-12-05 소유자 결정: foundation을 B-03b 뒤 닫고 B-04–B-06을 이 ID로 넘긴다. 범위·순서·관문은 바꾸지 않는다.
-- 2026-12-08 소유자 결정: 26H2를 지원 릴리스에 추가한다. 하한 `26300.9550`은 고정 MXC SDK v1.2.0(`d666552`) `docs/backends/process-container/os-version-support.md`(v1.1.0과 같은 표)의 Process Isolation 값이며 26H2 GA 빌드 `26300.9457`보다 높다. Home/Pro 보안 지원은 2028-10-10까지다(Microsoft Lifecycle).
-- 2026-12-08 소유자 결정: toolchain을 Rust 1.100.1로, MXC SDK를 v1.2.0(`d666552`)으로 올린다. SDK는 B-00b 기준 차이 신뢰 검토(조건부 신뢰) 뒤 적용했고 lock에서는 `mxc-sdk`만 바뀌었다. v1.1.0 Native 증거는 없으며 있더라도 승계하지 않는다.
+- 2026-12-08 소유자 결정: 26H2를 지원 릴리스에 추가한다. 하한 `26300.9550`은 이 제품이 쓰는 processcontainer(PSEC) 백엔드에 대해 고정 MXC SDK v1.2.0(`d666552`) `docs/backends/process-container/os-version-support.md`(v1.1.0과 같은 표)의 Process Isolation 값이며 26H2 GA 빌드 `26300.9457`보다 높다. Home/Pro 보안 지원은 2028-10-10까지다(Microsoft Lifecycle).
+- 2026-12-08 소유자 결정: toolchain을 Rust 1.100.1로, MXC SDK를 v1.2.0(`d666552`)으로 올린다. SDK는 B-00b 기준 차이 신뢰 검토 뒤 적용하고 그 결과는 증거 기록에 둔다. v1.1.0 산출물의 Native 증거는 승계하지 않는다.
 - [D-1](../../specs/decisions.md#d-1) Host 토큰: 구분 없이 허용하고 Worker 토큰을 실행마다 검사한다(spec §3).
 - [D-2](../../specs/decisions.md#d-2) 파일 암묵 읽기: 문자 드라이브 루트 전체 deny와 최소 readonly 재개방, 재개방 경로 DACL 검사(spec §5).
 - [D-3](../../specs/decisions.md#d-3) 이미지 로딩: Worker 자체 완화와 Host 확인(spec §5).
 - [D-4](../../specs/decisions.md#d-4) 기능 인정: 조합 관문 행과 실행 시 대조, 행 키에 Host 실행 맥락 제외(spec §4).
 - [D-5](../../specs/decisions.md#d-5)에서 이어지는 규칙: B-06에서 N-01–N-09 중 BLOCKED가 남으면 Broker 트랙 선행 여부를 UI 선택으로 다시 묻는다.
+- 2026-12-08 소유자 결정: N-01·R-02의 표준 사용자 clean 검증은 Administrators에 속하지 않는 별도 로컬 표준 계정 세션에서 한다. 계정은 사용자가 만들고 작업자는 계정·암호를 다루지 않는다. 관리자 계정의 비상승 토큰은 표준 사용자 증거로 인정하지 않는다.
 - 열린 소유자 결정(생기면 UI 선택으로 묻는다): 상승 토큰에서 고권한 그룹이 활성일 때 launcher 토큰 축소 여부, System32 하위 트리 중 표준 사용자가 읽지 못하는 항목의 허용 범위, 공유 거부 잠금 이미지로 생성이 안 될 때의 잠금 방식, 외부 Job 구조가 실패할 때의 SDK 수정·대체 구조, 이 ID의 브랜치와 BASE.
 
 ## 6. 수용 기준
