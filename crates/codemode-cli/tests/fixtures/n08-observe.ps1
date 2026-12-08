@@ -292,10 +292,10 @@ function Write-Event($kind, $data) {
     $Writer.WriteLine(($data | ConvertTo-Json -Compress -Depth 4))
 }
 
-# 고정 명령 목록(plan §3 C-09·C-08, §4 n08-control). role은 귀속, procs는 기대 제품 프로세스 수(Host·launcher·Worker 또는 Host), exit는 판정할 종료 코드다.
+# 고정 명령 목록(plan §3 C-09·C-08, §4 n08-control). role은 귀속, procs는 기대 제품 프로세스 수(smoke·crash는 Host+launcher+Worker 3, cancel-timeout은 fixture 3개를 각각 새 Worker로 돌려 Host+3x(launcher+Worker) 7, doctor는 Host 1), exit는 판정할 종료 코드다.
 $cmds = @(
     @{ name = 'smoke'; role = 'product'; procs = 3; exit = $null; exe = $Codemode; args = ('conformance --case smoke --manifest "{0}"' -f $Manifest) }
-    @{ name = 'cancel-timeout'; role = 'product'; procs = 3; exit = $null; exe = $Codemode; args = ('conformance --case cancel-timeout --manifest "{0}"' -f $Manifest) }
+    @{ name = 'cancel-timeout'; role = 'product'; procs = 7; exit = $null; exe = $Codemode; args = ('conformance --case cancel-timeout --manifest "{0}"' -f $Manifest) }
     @{ name = 'crash'; role = 'product'; procs = 3; exit = $null; exe = $Codemode; args = ('conformance --case crash --manifest "{0}"' -f $Manifest) }
     @{ name = 'doctor'; role = 'product'; procs = 1; exit = 3; exe = $Codemode; args = 'doctor --json' }
     @{ name = 'control'; role = 'control'; procs = $null; exit = $null; exe = [Environment]::ProcessPath; args = ('-NoProfile -NonInteractive -File "{0}" -ControlFile "{1}"' -f $ControlScript, $Control) }

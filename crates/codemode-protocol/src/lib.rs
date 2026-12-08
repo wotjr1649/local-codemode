@@ -17,7 +17,7 @@ pub use session::{
 pub const PROTOCOL_VERSION: u32 = 1;
 
 /// Worker에 컴파일된 native fixture ID(plan §7). conformance 진입점과 Worker는 이 목록 밖의 ID를 받지 않는다.
-pub const NATIVE_FIXTURES: [&str; 18] = [
+pub const NATIVE_FIXTURES: [&str; 20] = [
     "smoke",
     "file-canary",
     "network-loopback",
@@ -25,6 +25,10 @@ pub const NATIVE_FIXTURES: [&str; 18] = [
     "budget-memory",
     "budget-output",
     "cancel-timeout",
+    // plan §2-20 h: cancel-timeout과 같은 고정 연산. cancel-user는 Host가 Start 1초 뒤 user Cancel을 보내고,
+    // timeout-ignore는 Cancel을 읽고 무시해 Host의 정지 순서를 시험한다.
+    "cancel-user",
+    "timeout-ignore",
     "ipc-handles",
     "child-deny-launcher-exit",
     // plan §2-15 새 case. ipc-limits-*는 위조 프레임 하나씩, ipc-limits-input은 Host가 payload 전에 거부한다.
@@ -153,6 +157,9 @@ pub mod fixture_caps {
     pub const CENSUS_MAX_HANDLE: u64 = 1 << 20;
     /// crash fixture가 Start를 받자마자 끝나는 종료 코드(access violation 아님, WER 개입 없음). 다른 종료 코드와 겹치지 않는다.
     pub const CRASH_EXIT: u32 = 15;
+    /// 같은 run의 seq 1 Cancel을 받은 Worker가 프레임 없이 스스로 끝나는 종료 코드(plan §2-20 h). 0·Host 정지 코드
+    /// 0xC0DE·[`super::launcher_exit`] 10–13·NTSTATUS 형태 값과 겹치지 않는다.
+    pub const CANCEL_EXIT: u32 = 16;
     /// hold fixture가 event를 만든 뒤 기다리는 상한. 실행 deadline 5초보다 짧다.
     pub const HOLD_WAIT_MS: u64 = 4_000;
     /// concurrent-isolation harness가 hold event를 찾는 양성 대조 상한. 넘으면 blocked다.

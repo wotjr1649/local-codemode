@@ -671,7 +671,17 @@ fn late_result_after_cancel_is_evidence_only() {
 #[test]
 fn deadline_cancel_is_timed_out() {
     let mut s = running(Profile::M0);
-    s.cancel(CancelReason::Deadline).unwrap();
+    // plan §2-20 h: ToolResult가 없는 M0에서 Cancel은 Start(seq 0) 바로 다음 seq 1이고, 한 실행에 하나만 만든다.
+    let cancel = s.cancel(CancelReason::Deadline).unwrap();
+    let env = decode(&cancel, Side::Host).unwrap();
+    assert_eq!((env.seq, env.run_id), (1, run_id()));
+    assert!(matches!(
+        env.message,
+        Message::Cancel {
+            reason: CancelReason::Deadline
+        }
+    ));
+    assert!(s.cancel(CancelReason::User).is_err());
     assert_eq!(s.finish(Cleanup::Verified).status, RunStatus::TimedOut);
 }
 

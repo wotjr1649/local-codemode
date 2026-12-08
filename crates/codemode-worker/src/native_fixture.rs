@@ -58,7 +58,10 @@ pub fn run(id: &str, input: &Json, cx: &Context<'_>) -> Outcome {
         "ipc-handles" => ipc_handles(input, cx.run_id),
         "budget-memory" => none(input).and_then(|()| budget_memory()),
         "budget-output" => none(input).and_then(|()| budget_output(cx.frame_len)),
-        "cancel-timeout" => none(input).map(|()| cancel_timeout()),
+        // 세 fixture는 같은 고정 연산이다. Cancel 처리 차이는 serve가 입력에서 정한다(plan §2-20 h).
+        "cancel-timeout" | "cancel-user" | "timeout-ignore" => {
+            none(input).map(|()| cancel_timeout())
+        }
         "registry-process" => registry_process(input, cx.run_id),
         "hold" => none(input).map(|()| hold(cx.run_id)),
         "cross-open" => cross_open(input, cx.run_id),

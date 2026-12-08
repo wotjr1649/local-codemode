@@ -4,6 +4,7 @@
 
 mod canary;
 mod gate;
+mod grants;
 mod job;
 pub mod launcher;
 mod policy;
@@ -11,12 +12,16 @@ mod process;
 
 pub use canary::{IpcCanary, RegistryCanary, open_event_control, open_process_control};
 pub use gate::{Key, ProbeFacts, repo_root};
+pub use grants::{GrantScan, MAX_DEPTH, MAX_KEYS, TOTAL, capability_grants};
 pub use policy::{
-    APP_WRITABLE_DIRS, JUNCTION, PROTECTED_CANARY, SHARED_ACL_CANARY, SubtreeScan,
+    APP_WRITABLE_DIRS, JUNCTION, PROTECTED_CANARY, SHARED_ACL_CANARY, SubtreeScan, container_aces,
     create_app_writable_dir, create_junction, create_protected_canary, create_shared_acl_canary,
     restrict_app_writable_dir, subtree_dacl_scan, worker_image,
 };
-pub use process::TokenDetail;
+pub use process::{
+    TokenDetail, agentic_capability_sid, observe_process, process_parents, process_state,
+    stop_recorded,
+};
 
 use std::cell::OnceCell;
 use std::collections::BTreeSet;
@@ -298,8 +303,13 @@ pub struct WindowsWorker {
     /// 지금까지 받은 launcher stderr(진단) 바이트 수.
     diag: Arc<AtomicU64>,
     stages: bool,
-    /// 감독이 정지 순서의 첫 단계(Worker 정지)를 이미 했으면 그 결과. 회수가 나머지 단계를 잇는다.
-    worker_stopped: Option<bool>,
+    /// 감독이 정지 순서의 첫 단계(Worker 정지)를 이미 했으면 그 결과([`StopSteps::stop_worker`] 형식). 회수가
+    /// 나머지 단계를 잇는다.
+    first_stop: Option<Option<bool>>,
+    /// Start 뒤 열어 둔 Worker stdin 쓰기 스레드의 송신자(plan §2-20 h). 회수(drop) 때 닫힌다.
+    input: Option<mpsc::Sender<Vec<u8>>>,
+    /// Cancel을 보낸 시각. 회수 deadline은 그때부터 잰다(spec §6).
+    cancelled_at: Option<Instant>,
     launcher_handles: [u64; 3],
     /// send가 정한 실행 deadline 시각과 그때의 진단 바이트 수. supervise가 쓴다.
     run_until: Option<(Instant, u64)>,
@@ -374,14 +384,14 @@ impl WindowsWorker {
             worker_job: &self.worker_job,
             launcher: &self.launcher,
             worker: Some((&self.worker, self.worker_created)),
-            worker_stopped: self.worker_stopped,
+            first_stop: self.first_stop,
         }
     }
 
     /// 정지 순서의 첫 단계(Worker 정지)를 바로 한다. 나머지는 회수가 잇는다(spec §6). 첫 결과만 기록한다.
     fn stop_worker_now(&mut self) {
         let stopped = self.halt().stop_worker();
-        self.worker_stopped.get_or_insert(stopped);
+        self.first_stop.get_or_insert(stopped);
     }
 
     /// Ready 관측에서 읽은 Worker의 (AppContainer SID, 세션 ID). 읽지 못했으면 None.
@@ -614,7 +624,7 @@ impl Backend for WindowsBackend {
                     worker_job: &worker_job,
                     launcher: &launcher.process,
                     worker: None,
-                    worker_stopped: None,
+                    first_stop: None,
                 };
                 stop(&mut halt, deadlines.reap);
                 return Err(fault);
@@ -653,7 +663,9 @@ impl Backend for WindowsBackend {
             denied,
             diag,
             stages: self.stages,
-            worker_stopped: None,
+            first_stop: None,
+            input: None,
+            cancelled_at: None,
             launcher_handles: launcher.handles,
             run_until: None,
             container: OnceCell::new(),
@@ -776,11 +788,23 @@ impl Backend for WindowsBackend {
             return false;
         };
         let diag_before = p.diag.load(Ordering::SeqCst);
-        // pipe가 가득 차도 감독이 deadline을 넘기지 않도록 쓰기는 따로 한다. Job 종료 시 쓰기도 끝난다.
-        // shortcut: Start 뒤 stdin을 닫는다. Cancel·ToolResult 전송은 3차 조각 이후에 붙인다.
-        thread::spawn(move || stdin.write_all(&frame));
+        // pipe가 가득 차도 감독이 deadline을 넘기지 않도록 쓰기는 따로 한다. Job 종료 시 쓰기도 끝난다. Start 뒤에도
+        // stdin을 열어 두고 Cancel을 같은 스레드로 보낸다(plan §2-20 h). 송신자가 사라지면(회수) stdin을 닫는다.
+        // ToolResult 전송은 범위 밖이다.
+        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+        thread::spawn(move || {
+            for frame in rx {
+                if stdin.write_all(&frame).is_err() {
+                    break;
+                }
+            }
+        });
+        if tx.send(frame).is_err() {
+            return false;
+        }
+        p.input = Some(tx);
         let until = Instant::now() + deadline;
-        *p.read_until.lock().unwrap_or_else(|e| e.into_inner()) = until;
+        hold_output(&p.read_until, until);
         p.run_until = Some((until, diag_before));
         true
     }
@@ -810,9 +834,31 @@ impl Backend for WindowsBackend {
         outcome
     }
 
+    /// plan §2-20 h: 열린 stdin으로 Cancel 하나를 보내고 유예 안에서 Worker 종료를 기다린다. 감독이 이미 Worker를
+    /// 정지했으면 그 종료는 자체 종료가 아니다.
+    fn cancel(&mut self, p: &mut WindowsWorker, frame: &[u8], grace: Duration) -> Option<bool> {
+        let wire = wire_bytes(frame)?;
+        p.input.as_ref()?.send(wire).ok()?;
+        p.cancelled_at = Some(Instant::now());
+        Some(self_exited(p.first_stop, || {
+            process::wait(&p.worker, grace).unwrap_or(false)
+        }))
+    }
+
     /// spec §6 정지 순서와 자원 회수 판정. 실행 디렉터리의 ACE는 harness가 그 디렉터리를 지우기 전인 여기서 본다.
+    /// Cancel을 보냈으면 정지 순서에는 Cancel 시각부터 잰 회수 deadline의 남은 시간만 준다.
     fn terminate(&mut self, p: WindowsWorker) -> Reap {
-        let stopped = stop(&mut p.halt(), p.policy.deadlines().reap);
+        let spent = p.cancelled_at.map_or(Duration::ZERO, |at| at.elapsed());
+        // 회수 뒤에도 출력이 닫힐 때까지(Cancel 시각부터 잰 회수 deadline 안) WorkerOutput을 읽을 수 있게 한다. 실행
+        // deadline에 멈춘 읽기는 아직 pump가 넘기지 않은 Worker 프레임을 놓친다(plan §2-20 h frames_after_cancel).
+        hold_output(
+            &p.read_until,
+            p.cancelled_at.unwrap_or_else(Instant::now) + p.policy.deadlines().reap,
+        );
+        let stopped = stop(
+            &mut p.halt(),
+            p.policy.deadlines().reap.saturating_sub(spent),
+        );
         let sid = p.container.get().map(|(sid, _)| sid.as_str());
         let aces = sid.and_then(|sid| {
             ace_paths(&p.run_id).map(|[dir, image, run]| {
@@ -839,6 +885,17 @@ impl Backend for WindowsBackend {
             violation,
         }
     }
+}
+
+/// Cancel 유예 안 자체 종료 여부. 감독이 이미 정지 순서의 Worker 정지를 했으면(first_stop) 그 종료는 Host가 한
+/// 것이므로 기다리지 않고 거짓이다.
+fn self_exited(first_stop: Option<Option<bool>>, exited: impl FnOnce() -> bool) -> bool {
+    first_stop.is_none() && exited()
+}
+
+/// WorkerOutput 읽기 deadline을 until로 바꾼다. 같은 Arc를 쥔 reader의 다음 읽기부터 적용된다.
+fn hold_output(read_until: &Mutex<Instant>, until: Instant) {
+    *read_until.lock().unwrap_or_else(|e| e.into_inner()) = until;
 }
 
 /// [D-4] 기능 인정. Host 감독 관측이 모두 성립하고 probe 때 MXC가 PSEC·deny 경로를 보고했어야 실행별 관측분을
@@ -976,7 +1033,7 @@ struct Halt<'a> {
     launcher: &'a OwnedHandle,
     worker: Option<(&'a OwnedHandle, u64)>,
     /// 감독이 이미 Worker 정지를 했으면 그 결과.
-    worker_stopped: Option<bool>,
+    first_stop: Option<Option<bool>>,
 }
 
 impl StopSteps for Halt<'_> {
@@ -984,24 +1041,23 @@ impl StopSteps for Halt<'_> {
         self.started.elapsed()
     }
 
-    fn stop_worker(&mut self) -> bool {
-        if let Some(done) = self.worker_stopped {
+    fn stop_worker(&mut self) -> Option<bool> {
+        if let Some(done) = self.first_stop {
             return done;
         }
-        let Some((worker, created)) = self.worker else {
-            return false;
-        };
+        let (worker, created) = self.worker?;
         if !process::running(worker) {
-            return true;
+            return Some(false);
         }
         // Ready 뒤에는 Host 소유 Worker 전용 Job으로 끝낸다.
         if self.worker_job.contains(raw(worker)).unwrap_or(false) {
-            return self.worker_job.terminate().is_ok();
+            return self.worker_job.terminate().is_ok().then_some(true);
         }
         // 그 전에는 외부 Job 소속과 생성 시각을 다시 확인한 Host의 Worker 핸들로만 끝낸다.
-        self.outer.contains(raw(worker)).unwrap_or(false)
+        (self.outer.contains(raw(worker)).unwrap_or(false)
             && process::created(worker).is_ok_and(|c| c == created)
-            && process::terminate(worker).is_ok()
+            && process::terminate(worker).is_ok())
+        .then_some(true)
     }
 
     fn wait_launcher(&mut self, timeout: Duration) -> Option<u32> {
@@ -1057,7 +1113,8 @@ struct AppContainerKeys {
 /// spec §6 (4). moniker는 Ready 때 읽은 `Mappings\<SID>`의 Moniker 값이다(Some(None)은 항목 없음, None은 읽지
 /// 못함). 생성 전 키가 이미 있었으면 이 실행의 것인지 모르므로 미확인, 회수 뒤 남았으면 실패다. 회수 뒤 관측은
 /// exists(상위 키, 이름)로 키를 직접 열어 본다. 동시 삭제로 열거 순번이 밀려 이 실행의 키를 건너뛰면 Verified로 새기
-/// 때문이다. Mappings 항목이 없었으면 storage_now(열거)로 생성 전후 Storage 이름 집합의 차이를 본다.
+/// 때문이다. Mappings 항목이 없었으면 storage_now(열거)로 생성 전후 Storage 이름 집합의 차이를 본다. 이때 새 Storage
+/// 키는 이 실행의 SID에 묶을 수 없어(다른 AppContainer 앱 것일 수 있다) 실패가 아니라 미확인이다(spec §6 (4)).
 fn keys_released(
     sid: Option<&str>,
     moniker: Option<Option<&str>>,
@@ -1071,9 +1128,10 @@ fn keys_released(
     }
     let storage_left = match moniker {
         Some(m) => exists("Storage", m).ok(),
-        None => storage_now()
-            .ok()
-            .map(|now| !now.is_subset(&before.storage)),
+        None => match storage_now() {
+            Ok(now) if now.is_subset(&before.storage) => Some(false),
+            _ => None,
+        },
     };
     let mapping_left = exists("Mappings", &sid).ok();
     rank(&[mapping_left.map(|l| !l), storage_left.map(|l| !l)])
@@ -1103,6 +1161,11 @@ fn key_presence(status: u32) -> io::Result<bool> {
         ERROR_FILE_NOT_FOUND => Ok(false),
         code => Err(io::Error::from_raw_os_error(code as i32)),
     }
+}
+
+/// lifecycle-fault controller(plan §2-20 f, spec §6 (4)): HKCU AppContainer `Mappings`·`Storage` 하위 키 이름(소문자).
+pub fn app_container_names() -> io::Result<(BTreeSet<String>, BTreeSet<String>)> {
+    app_container_keys().map(|k| (k.mappings, k.storage))
 }
 
 fn app_container_keys() -> io::Result<AppContainerKeys> {
@@ -1168,7 +1231,7 @@ fn subkeys(name: &str) -> io::Result<BTreeSet<String>> {
 }
 
 /// `Mappings\<SID>`의 Moniker 값(소문자). 키나 값이 없으면 None.
-fn app_container_moniker(sid: &str) -> io::Result<Option<String>> {
+pub fn app_container_moniker(sid: &str) -> io::Result<Option<String>> {
     match reg_sz(
         HKEY_CURRENT_USER,
         &format!(r"{APP_CONTAINER_KEY}\Mappings\{sid}"),
@@ -1311,6 +1374,46 @@ fn wire_bytes(frame: &[u8]) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// plan §2-20 h: 감독이 이미 Worker를 정지했으면(stop_worker_now) Cancel 유예의 종료는 자체 종료가 아니다.
+    #[test]
+    fn a_worker_stopped_by_supervision_is_not_a_self_exit() {
+        for first_stop in [Some(Some(true)), Some(Some(false)), Some(None)] {
+            assert!(
+                !self_exited(first_stop, || panic!("must not wait")),
+                "{first_stop:?}"
+            );
+        }
+        assert!(self_exited(None, || true));
+        assert!(!self_exited(None, || false));
+    }
+
+    /// plan §2-20 h: 실행 deadline이 지난 뒤 pump가 넘긴 Worker 프레임은 회수 때 늘린 deadline 안에서 출력이 닫힐
+    /// 때까지 읽힌다. 늘리지 않으면(예전 동작) 그 프레임을 놓치고 시간 초과다.
+    #[test]
+    fn frames_forwarded_after_the_run_deadline_are_read_once_the_output_is_held() {
+        let late = || {
+            let (tx, rx) = mpsc::channel();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(50));
+                let mut wire = Vec::new();
+                codemode_protocol::write_frame(&mut wire, b"{}", 16).unwrap();
+                let _ = tx.send(wire);
+            });
+            let output = output(rx, Duration::ZERO);
+            let until = output.until.clone();
+            (codemode_protocol::FrameReader::new(output, 16, 1024), until)
+        };
+        let (mut old, _) = late();
+        assert_eq!(
+            old.read_frame(),
+            Err(codemode_protocol::WireError::Io(io::ErrorKind::TimedOut))
+        );
+        let (mut held, until) = late();
+        hold_output(&until, Instant::now() + Duration::from_secs(5));
+        assert_eq!(held.read_frame(), Ok(Some(b"{}".to_vec())));
+        assert_eq!(held.read_frame(), Ok(None));
+    }
 
     #[test]
     fn capabilities_report_only_per_run_observations() {
@@ -1724,6 +1827,7 @@ mod tests {
         let sid = Some(SID);
         let clean = Stopped {
             worker_identified: true,
+            worker_stopped: true,
             self_exit: Some(0),
             external_stop: false,
             outer_empty: Some(true),
@@ -1812,13 +1916,19 @@ mod tests {
             keys_with(sid, Some(Some("mon")), Some(&before), Some(&mapping_left)),
             Some(false)
         );
-        // Mappings 항목이 없었으면 Storage 이름 집합 차이로 본다.
+        // Mappings 항목이 없었으면 Storage 이름 집합 차이로 본다. 새 Storage 키는 SID에 묶을 수 없으므로 실패가 아니라
+        // 미확인이다(spec §6 (4), plan §2-19 c 주). 남은 Mappings\<SID>는 여전히 실패다.
         assert_eq!(
             keys_with(sid, Some(None), Some(&before), Some(&after)),
             Some(true)
         );
         assert_eq!(
             keys_with(sid, Some(None), Some(&before), Some(&storage_left)),
+            None
+        );
+        let both_left = keys(&["s-1-15-2-9", "s-1-15-2-1-2-3"], &["other", "mon"]);
+        assert_eq!(
+            keys_with(sid, Some(None), Some(&before), Some(&both_left)),
             Some(false)
         );
         let ace_left = aces_released(Some([

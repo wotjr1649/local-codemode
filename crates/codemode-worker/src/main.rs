@@ -1,8 +1,11 @@
 //! 고정 Worker: 이미지 로딩 완화 → Hello → Start 하나 → 컴파일된 native fixture → Result/Error 하나 → 종료.
+//! Start 뒤에도 입력을 읽어 같은 run의 seq 1 Cancel 하나만 받는다(plan §2-20 h).
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 use std::io::{self, Read, Write};
+use std::panic::{self, AssertUnwindSafe};
 use std::process::ExitCode;
+use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
@@ -55,8 +58,10 @@ fn main() -> ExitCode {
         eprintln!("RuntimeError: 자체 정지 감시를 시작하지 못했습니다");
         return ExitCode::FAILURE;
     }
-    match serve(&run_id, io::stdin().lock(), &mut io::stdout().lock()) {
-        Ok(()) => ExitCode::SUCCESS,
+    match serve(&run_id, io::stdin(), &mut io::stdout().lock()) {
+        Ok(Served::Done) => ExitCode::SUCCESS,
+        // Cancel을 받았다: 프레임 없이 전용 코드로 끝나 fixture 스레드도 멈춘다.
+        Ok(Served::Cancelled) => ExitCode::from(fixture_caps::CANCEL_EXIT as u8),
         Err(e) => {
             eprintln!("{e}");
             ExitCode::FAILURE
@@ -70,13 +75,61 @@ fn hard_stop(cap: Duration, sleep: impl FnOnce(Duration), stop: impl FnOnce()) {
     stop();
 }
 
-/// Hello를 쓰고 Start 프레임 하나만 읽어 처리한 뒤 종료 메시지 하나를 쓴다.
-fn serve(run_id: &RunId, input: impl Read, out: &mut impl Write) -> Result<(), WireError> {
+/// serve가 끝난 방식. Cancelled면 main이 [`fixture_caps::CANCEL_EXIT`]로 끝난다.
+#[derive(Debug, Eq, PartialEq)]
+enum Served {
+    Done,
+    Cancelled,
+}
+
+/// Start 뒤 입력 감시 결과(plan §2-20 h).
+#[derive(Debug, Eq, PartialEq)]
+enum Watch {
+    /// 입력이 닫혔다. fixture를 끊지 않는다.
+    Eof,
+    /// 같은 run의 seq 1 Cancel을 받았다.
+    Cancel,
+    /// Cancel이 아닌 프레임·다른 seq·run·세 번째 프레임·읽기 실패.
+    Refused(WireError),
+}
+
+/// fixture 스레드와 입력 감시 스레드가 serve에 보내는 사건.
+enum Event {
+    Done(Result<codemode_protocol::Json, ErrorBody>),
+    Input(Watch),
+}
+
+/// Hello를 쓰고 Start 프레임 하나를 읽어 fixture를 돌린 뒤 종료 메시지 하나를 쓴다. fixture가 도는 동안 입력을 계속
+/// 읽어 Cancel이면 프레임 없이 끝나고, 입력 위반이면 결과 대신 VerificationFailed 오류 하나로 끝난다.
+fn serve(
+    run_id: &RunId,
+    input: impl Read + Send + 'static,
+    out: &mut impl Write,
+) -> Result<Served, WireError> {
+    let id = run_id.clone();
+    serve_with(run_id, input, out, move |profile, payload| {
+        dispatch(&id, profile, payload)
+    })
+}
+
+/// serve의 본체. run은 fixture 실행이며 단위 검사가 바꾼다.
+fn serve_with(
+    run_id: &RunId,
+    input: impl Read + Send + 'static,
+    out: &mut impl Write,
+    run: impl FnOnce(ProfileId, Payload) -> Result<codemode_protocol::Json, ErrorBody> + Send + 'static,
+) -> Result<Served, WireError> {
     let hello = Message::Hello {
         worker_build_id: BUILD_ID.to_owned(),
     };
     send(out, &frame(run_id, 0, hello)?)?;
-    let start = read_start(run_id, input);
+    // 입력 누계는 Start 하나와 Cancel 하나(각각 프레임 상한)까지다. 세 번째 프레임은 수로 거부한다.
+    let mut reader = FrameReader::new(
+        input,
+        limits::MAX_FRAME,
+        2 * (4 + u64::from(limits::MAX_FRAME)),
+    );
+    let start = read_start(run_id, &mut reader);
     if let Ok((_, Payload::NativeFixture { fixture_id, input })) = &start
         && let Some(wire) = forged(run_id, fixture_id, input)
     {
@@ -84,10 +137,56 @@ fn serve(run_id: &RunId, input: impl Read, out: &mut impl Write) -> Result<(), W
         return out
             .write_all(&wire?)
             .and_then(|()| out.flush())
-            .map_err(|e| WireError::Io(e.kind()));
+            .map_err(|e| WireError::Io(e.kind()))
+            .map(|()| Served::Done);
     }
     let reply = match start {
-        Ok((profile, payload)) => dispatch(run_id, profile, payload),
+        Ok((profile, payload)) => {
+            let ignore = matches!(&payload, Payload::NativeFixture { fixture_id, .. } if fixture_id == "timeout-ignore");
+            let (tx, rx) = mpsc::channel();
+            let done = tx.clone();
+            let id = run_id.clone();
+            let spawn = |name: &str, f: Box<dyn FnOnce() + Send>| {
+                thread::Builder::new()
+                    .name(name.to_owned())
+                    .spawn(f)
+                    .map_err(|e| WireError::Io(e.kind()))
+            };
+            spawn(
+                "input",
+                Box::new(move || {
+                    let _ = tx.send(Event::Input(watch(&id, &mut reader, ignore)));
+                }),
+            )?;
+            spawn(
+                "fixture",
+                Box::new(move || {
+                    // fixture panic은 예전처럼 비0 종료다. 감시 스레드가 입력을 쥐고 있어 기다리면 hard stop까지 남는다.
+                    match panic::catch_unwind(AssertUnwindSafe(|| run(profile, payload))) {
+                        Ok(reply) => {
+                            let _ = done.send(Event::Done(reply));
+                        }
+                        Err(_) => std::process::exit(101),
+                    }
+                }),
+            )?;
+            loop {
+                match rx.recv() {
+                    Ok(Event::Done(reply)) => break reply,
+                    // Start 뒤 EOF는 무시한다(plan §2-20 h).
+                    Ok(Event::Input(Watch::Eof)) => {}
+                    Ok(Event::Input(Watch::Cancel)) => return Ok(Served::Cancelled),
+                    Ok(Event::Input(Watch::Refused(e))) => {
+                        break Err(body(
+                            ErrorCode::VerificationFailed,
+                            Stage::Running,
+                            &e.to_string(),
+                        ));
+                    }
+                    Err(_) => return Err(WireError::Io(io::ErrorKind::BrokenPipe)),
+                }
+            }
+        }
         Err(e) => Err(body(e.code(), Stage::Ready, &e.to_string())),
     };
     let message = match reply {
@@ -107,12 +206,14 @@ fn serve(run_id: &RunId, input: impl Read, out: &mut impl Write) -> Result<(), W
             Message::Error(body(e.code(), Stage::Running, "result not encodable")),
         )
     })?;
-    send(out, &last)
+    send(out, &last).map(|()| Served::Done)
 }
 
-/// Host→Worker 입력은 M0에서 Start 하나뿐이므로 누계도 프레임 하나로 묶는다.
-fn read_start(run_id: &RunId, input: impl Read) -> Result<(ProfileId, Payload), WireError> {
-    let mut reader = FrameReader::new(input, limits::MAX_FRAME, 4 + u64::from(limits::MAX_FRAME));
+/// Host→Worker 첫 입력은 Start 하나다.
+fn read_start(
+    run_id: &RunId,
+    reader: &mut FrameReader<impl Read>,
+) -> Result<(ProfileId, Payload), WireError> {
     let bytes = reader.read_frame()?.ok_or(WireError::Truncated)?;
     let envelope = decode(&bytes, Side::Host)?;
     if envelope.run_id != *run_id || envelope.seq != 0 {
@@ -121,6 +222,36 @@ fn read_start(run_id: &RunId, input: impl Read) -> Result<(ProfileId, Payload), 
     match envelope.message {
         Message::Start { profile, payload } => Ok((profile, payload)),
         _ => Err(WireError::Order("expected Start")),
+    }
+}
+
+/// Start 뒤 입력(plan §2-20 h): 같은 run의 seq 1 Cancel 하나만 받는다. ignore_cancel(timeout-ignore)이면 Cancel을
+/// 읽고 무시한 채 계속 읽는다. Cancel이 아닌 프레임·다른 seq·run·세 번째 프레임은 거부다.
+fn watch(run_id: &RunId, reader: &mut FrameReader<impl Read>, ignore_cancel: bool) -> Watch {
+    let mut cancelled = false;
+    loop {
+        let bytes = match reader.read_frame() {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return Watch::Eof,
+            Err(e) => return Watch::Refused(e),
+        };
+        if cancelled {
+            return Watch::Refused(WireError::Order("third frame"));
+        }
+        match decode(&bytes, Side::Host) {
+            Ok(Envelope {
+                run_id: id,
+                seq: 1,
+                message: Message::Cancel { .. },
+            }) if id == *run_id => {
+                if !ignore_cancel {
+                    return Watch::Cancel;
+                }
+                cancelled = true;
+            }
+            Ok(_) => return Watch::Refused(WireError::Order("expected Cancel")),
+            Err(e) => return Watch::Refused(e),
+        }
     }
 }
 
@@ -281,7 +412,7 @@ mod tests {
 
     fn served(input: &[u8]) -> Vec<Message> {
         let mut out = Vec::new();
-        serve(&run_id(), input, &mut out).unwrap();
+        serve(&run_id(), io::Cursor::new(input.to_vec()), &mut out).unwrap();
         let mut reader = FrameReader::new(out.as_slice(), limits::MAX_FRAME, u64::MAX);
         let mut messages = Vec::new();
         while let Some(bytes) = reader.read_frame().unwrap() {
@@ -428,7 +559,7 @@ mod tests {
         let mut out = Vec::new();
         serve(
             &run_id(),
-            start(&run_id(), 0, fixture("budget-output", "{}")).as_slice(),
+            io::Cursor::new(start(&run_id(), 0, fixture("budget-output", "{}"))),
             &mut out,
         )
         .unwrap();
@@ -454,7 +585,7 @@ mod tests {
         ] {
             let mut out = Vec::new();
             let input = start_as(&run_id(), 0, ProfileId::Conformance, fixture(id, "{}"));
-            serve(&run_id(), input.as_slice(), &mut out).unwrap();
+            serve(&run_id(), io::Cursor::new(input), &mut out).unwrap();
             let mut reader =
                 FrameReader::new(out.as_slice(), limits::MAX_FRAME, limits::MAX_WORKER_OUTPUT);
             let mut session = HostSession::new(run_id(), Profile::CONFORMANCE);
@@ -484,6 +615,161 @@ mod tests {
         assert_eq!(decode(&over, Side::Worker), Err(WireError::DepthExceeded));
         let within = depth_frame(&run_id(), limits::MAX_DEPTH).unwrap();
         assert!(decode(&within, Side::Worker).is_ok());
+    }
+
+    /// Host 쪽 Message 하나의 길이 헤더 붙은 프레임.
+    fn host_frame(run: &RunId, seq: u32, message: Message) -> Vec<u8> {
+        let envelope = Envelope {
+            run_id: run.clone(),
+            seq,
+            message,
+        };
+        let mut wire = Vec::new();
+        write_frame(
+            &mut wire,
+            &encode(&envelope, Side::Host).unwrap(),
+            limits::MAX_FRAME,
+        )
+        .unwrap();
+        wire
+    }
+
+    fn cancel(run: &RunId, seq: u32) -> Vec<u8> {
+        let reason = codemode_protocol::CancelReason::Deadline;
+        host_frame(run, seq, Message::Cancel { reason })
+    }
+
+    /// fixture 대신 release가 닫히거나 hold가 지날 때까지 기다렸다가 null을 돌려주는 실행.
+    fn held(
+        hold: Duration,
+    ) -> (
+        mpsc::Sender<()>,
+        impl FnOnce(ProfileId, Payload) -> Result<Json, ErrorBody> + Send + 'static,
+    ) {
+        let (release, wait) = mpsc::channel::<()>();
+        let run = move |_: ProfileId, _: Payload| {
+            let _ = wait.recv_timeout(hold);
+            Ok(Json::Null)
+        };
+        (release, run)
+    }
+
+    /// serve_with 결과와 Worker가 쓴 메시지들.
+    fn served_with(input: Vec<u8>, hold: Duration) -> (Served, Vec<Message>) {
+        let (release, run) = held(hold);
+        let mut out = Vec::new();
+        let served = serve_with(&run_id(), io::Cursor::new(input), &mut out, run).unwrap();
+        drop(release);
+        let mut reader = FrameReader::new(out.as_slice(), limits::MAX_FRAME, u64::MAX);
+        let mut messages = Vec::new();
+        while let Some(bytes) = reader.read_frame().unwrap() {
+            messages.push(decode(&bytes, Side::Worker).unwrap().message);
+        }
+        (served, messages)
+    }
+
+    fn then(mut first: Vec<u8>, rest: &[Vec<u8>]) -> Vec<u8> {
+        for frame in rest {
+            first.extend_from_slice(frame);
+        }
+        first
+    }
+
+    /// plan §2-20 h: 같은 run의 seq 1 Cancel을 받으면 fixture가 돌고 있어도 프레임 없이 끝난다(main이 16으로 끝낸다).
+    #[test]
+    fn cancel_ends_the_worker_without_any_frame() {
+        let input = then(
+            start(&run_id(), 0, fixture("cancel-timeout", "{}")),
+            &[cancel(&run_id(), 1)],
+        );
+        let (served, msgs) = served_with(input, Duration::from_secs(10));
+        assert_eq!(served, Served::Cancelled);
+        assert!(
+            matches!(msgs.as_slice(), [Message::Hello { .. }]),
+            "{msgs:?}"
+        );
+    }
+
+    /// timeout-ignore는 Cancel을 읽고 무시해 fixture를 계속하고, 그 뒤 세 번째 프레임은 거부한다.
+    #[test]
+    fn timeout_ignore_reads_and_ignores_cancel_but_refuses_a_third_frame() {
+        let ignore = || start(&run_id(), 0, fixture("timeout-ignore", "{}"));
+        let (served, msgs) = served_with(
+            then(ignore(), &[cancel(&run_id(), 1)]),
+            Duration::from_millis(200),
+        );
+        assert_eq!(served, Served::Done);
+        assert!(
+            matches!(
+                msgs.as_slice(),
+                [Message::Hello { .. }, Message::Result { .. }]
+            ),
+            "{msgs:?}"
+        );
+        let (served, msgs) = served_with(
+            then(ignore(), &[cancel(&run_id(), 1), cancel(&run_id(), 2)]),
+            Duration::from_secs(10),
+        );
+        assert_eq!(served, Served::Done);
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(error_code(&msgs[1]), ErrorCode::VerificationFailed);
+    }
+
+    /// Cancel이 아닌 프레임·다른 seq·다른 run·깨진 프레임은 VerificationFailed로 끝나고, Start 뒤 EOF는 fixture를
+    /// 끊지 않는다.
+    #[test]
+    fn input_after_start_must_be_one_cancel_and_eof_is_ignored() {
+        let other = RunId::parse("ffffffffffffffffffffffffffffffff").unwrap();
+        let smoke = || fixture("smoke", r#"{"echo":"a","n":3}"#);
+        for extra in [
+            start(&run_id(), 1, smoke()),
+            cancel(&run_id(), 2),
+            cancel(&run_id(), 0),
+            cancel(&other, 1),
+            vec![0, 0, 0, 2, b'{', b'}'],
+        ] {
+            let input = then(
+                start(&run_id(), 0, fixture("cancel-timeout", "{}")),
+                &[extra],
+            );
+            let (served, msgs) = served_with(input, Duration::from_secs(10));
+            assert_eq!(served, Served::Done);
+            assert_eq!(msgs.len(), 2);
+            assert_eq!(error_code(&msgs[1]), ErrorCode::VerificationFailed);
+        }
+        let (served, msgs) = served_with(
+            start(&run_id(), 0, fixture("cancel-timeout", "{}")),
+            Duration::from_millis(100),
+        );
+        assert_eq!(served, Served::Done);
+        assert!(
+            matches!(
+                msgs.as_slice(),
+                [Message::Hello { .. }, Message::Result { .. }]
+            ),
+            "{msgs:?}"
+        );
+    }
+
+    /// CANCEL_EXIT(16)는 성공·Host 정지 코드·launcher 종료 코드·자체 정지·crash 코드와 다르고 1바이트 종료 코드다.
+    #[test]
+    fn cancel_exit_differs_from_every_other_exit_code() {
+        use codemode_protocol::launcher_exit;
+        // 0xC0DE: sandbox HOST_STOP_EXIT(Worker는 sandbox에 의존하지 않는다).
+        let others = [
+            0,
+            1,
+            0xC0DE,
+            launcher_exit::DENIED,
+            launcher_exit::ALLOWED,
+            launcher_exit::LAUNCHER_ALIVE,
+            launcher_exit::OTHER_ERROR,
+            fixture_caps::HARD_STOP_EXIT,
+            fixture_caps::CRASH_EXIT,
+        ];
+        assert_eq!(fixture_caps::CANCEL_EXIT, 16);
+        assert!(!others.contains(&fixture_caps::CANCEL_EXIT));
+        assert!(fixture_caps::CANCEL_EXIT <= u32::from(u8::MAX));
     }
 
     #[test]

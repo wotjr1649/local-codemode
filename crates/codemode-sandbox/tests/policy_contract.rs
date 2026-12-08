@@ -4,8 +4,8 @@
 use std::time::Duration;
 
 use codemode_protocol::{
-    Cleanup, Envelope, ErrorCode, HostSession, Json, Message, Payload, Profile, ProfileId, RunId,
-    Stage,
+    CancelReason, Cleanup, Envelope, ErrorCode, HostSession, Json, Message, Payload, Profile,
+    ProfileId, RunId, Stage,
 };
 use codemode_sandbox::{
     Arch, Backend, Capability, ConformanceEntry, Fault, HOST_STOP_EXIT, HostInfo, IsolatedWorker,
@@ -107,6 +107,16 @@ struct Fake {
     stop_started: Duration,
     /// 정지 순서 기록(회수마다 하나).
     stops: Vec<Stopped>,
+    /// 보낸 Cancel 프레임(plan §2-20 h). delivered(Start)와 따로 센다.
+    cancels: Vec<Vec<u8>>,
+    /// Cancel·정지 순서 시작의 순서.
+    events: Vec<&'static str>,
+    /// Cancel 뒤 Worker가 스스로 끝나기까지 걸리는 시간. None이면 Cancel에 응답하지 않는다.
+    cancel_exit: Option<Duration>,
+    /// Worker가 유예 안에 스스로 끝났다.
+    worker_gone: bool,
+    /// Cancel을 보낸 시각. 회수 deadline은 그때부터 잰다.
+    cancel_at: Option<Duration>,
 }
 
 /// spec §6 정지 순서의 가짜 OS 모형. 시각은 정지 시작 기준이다.
@@ -124,9 +134,13 @@ impl StopSteps for Fake {
     fn now(&mut self) -> Duration {
         self.clock
     }
-    fn stop_worker(&mut self) -> bool {
+    fn stop_worker(&mut self) -> Option<bool> {
         self.stop_started = self.clock;
-        self.stop_model.unwrap().identified
+        self.events.push("stop");
+        match self.stop_model.unwrap().identified {
+            false => None,
+            true => Some(!self.worker_gone),
+        }
     }
     fn wait_launcher(&mut self, timeout: Duration) -> Option<u32> {
         match self.stop_model.unwrap().launcher_exit {
@@ -187,6 +201,11 @@ impl Fake {
             stop_model: None,
             stop_started: Duration::ZERO,
             stops: Vec::new(),
+            cancels: Vec::new(),
+            events: Vec::new(),
+            cancel_exit: None,
+            worker_gone: false,
+            cancel_at: None,
         }
     }
 
@@ -245,13 +264,31 @@ impl Backend for Fake {
     fn supervise(&mut self, _: &mut u32) -> RunOutcome {
         self.run_path()
     }
+    fn cancel(&mut self, _: &mut u32, frame: &[u8], grace: Duration) -> Option<bool> {
+        self.cancels.push(frame.to_vec());
+        self.events.push("cancel");
+        self.cancel_at = Some(self.clock);
+        match self.cancel_exit {
+            Some(after) if after <= grace => {
+                self.clock += after;
+                self.worker_gone = true;
+                Some(true)
+            }
+            _ => {
+                self.clock += grace;
+                Some(false)
+            }
+        }
+    }
     fn terminate(&mut self, _: u32) -> Reap {
         self.terminated += 1;
         if self.stop_model.is_none() {
             self.clock += self.reap_cost;
             return self.reap;
         }
-        let stopped = stop(self, Policy::P0.deadlines().reap);
+        // Cancel 경로는 Cancel 시각부터 잰 회수 deadline의 남은 시간만 정지 순서에 준다(Windows terminate와 같다).
+        let spent = self.cancel_at.map_or(Duration::ZERO, |at| self.clock - at);
+        let stopped = stop(self, Policy::P0.deadlines().reap.saturating_sub(spent));
         self.stops.push(stopped);
         // spec §6 (3)(4)는 Windows 관측이라 가짜에서는 성립으로 둔다.
         Reap {
@@ -302,6 +339,8 @@ struct Outcome {
     terminated: u32,
     delivered: Vec<Vec<u8>>,
     stops: Vec<Stopped>,
+    cancels: Vec<Vec<u8>>,
+    events: Vec<&'static str>,
 }
 
 /// 전체 수명주기. 실패 지점 이후 단계는 실행되지 않으며 생성된 Worker는 항상 회수한다.
@@ -326,6 +365,8 @@ fn lifecycle_with(fake: Fake, mut s: HostSession, payload: Payload) -> Outcome {
         terminated: b.terminated,
         delivered: b.delivered.clone(),
         stops: b.stops.clone(),
+        cancels: b.cancels.clone(),
+        events: b.events.clone(),
     }
 }
 
@@ -775,6 +816,100 @@ fn fake_every_run_path_keeps_the_external_stop_record() {
     assert_eq!(stopped.launcher_clean(), None);
 }
 
+/// Cancel 프레임의 (seq, 사유).
+fn cancel_of(frame: &[u8]) -> (u32, CancelReason) {
+    let env = codemode_protocol::decode(frame, codemode_protocol::Side::Host).unwrap();
+    match env.message {
+        Message::Cancel { reason } => (env.seq, reason),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// plan §2-20 h(spec §6): 실행 deadline·Host 취소에서 Cancel 프레임 하나를 정지 순서 전에 보낸다. 유예 안 자체
+/// 종료면 Host가 Worker를 끝내지 않고, 응답 없는 Worker는 유예 뒤 정지 순서가 끝내며(외부 Job 종료 없음) 회수는
+/// Cancel 시각부터 5초 안이어야 한다. launcher 자체 종료 대기는 유예 뒤 남은 시간의 절반이다. 감독 위반·출력
+/// 초과·crash(WorkerTerminated)와 정상 종료는 Cancel이 없다.
+#[test]
+fn fake_deadline_and_host_cancel_send_one_cancel_before_the_stop_order() {
+    let ms = Duration::from_millis;
+    let timed_out = |cancel_exit, model| {
+        lifecycle(Fake {
+            outcome: RunOutcome::TimedOut,
+            cancel_exit,
+            ..stop_fake(model)
+        })
+    };
+    // 협조 Worker: 유예 안에 스스로 끝나 Host의 Worker 정지가 없다.
+    let o = timed_out(Some(ms(300)), model(Some((ms(300), 0)), ms(10)));
+    assert_eq!(o.result, Ok(RunOutcome::TimedOut));
+    assert_eq!(o.cancels.len(), 1);
+    assert_eq!(cancel_of(&o.cancels[0]), (1, CancelReason::Deadline));
+    assert_eq!(o.delivered.len(), 1);
+    assert_eq!(o.events, ["cancel", "stop"]);
+    assert!(!o.stops[0].worker_stopped && !o.stops[0].external_stop);
+    assert_eq!(o.cleanup, Some(Cleanup::Verified));
+    // 응답 없는 Worker: 유예 뒤 Host가 Worker를 끝내고 launcher는 스스로 끝난다.
+    let o = timed_out(None, model(Some((ms(300), 0)), ms(10)));
+    assert_eq!(o.events, ["cancel", "stop"]);
+    let s = o.stops[0];
+    assert!(s.worker_stopped && !s.external_stop && !s.late, "{s:?}");
+    assert_eq!(o.cleanup, Some(Cleanup::Verified));
+    // launcher 자체 종료 대기는 유예 뒤 남은 4초의 절반(2초)이다. Cancel 없는 경로는 2.5초다.
+    let o = timed_out(None, model(Some((ms(2200), 0)), ms(10)));
+    assert!(o.stops[0].external_stop);
+    assert_eq!(o.cleanup, Some(Cleanup::Unknown));
+    let finished = lifecycle(stop_fake(model(Some((ms(2200), 0)), ms(10))));
+    assert!(!finished.stops[0].external_stop);
+    assert_eq!(finished.cleanup, Some(Cleanup::Verified));
+    // 회수 deadline은 Cancel 시각부터다: 유예 1초를 포함해 5초 안에 핸들이 신호되지 않으면 Failed. 같은 모형도
+    // Cancel이 없으면 소멸이다.
+    let o = timed_out(None, model(Some((ms(1000), 0)), ms(3900)));
+    assert_eq!(o.cleanup, Some(Cleanup::Failed));
+    let finished = lifecycle(stop_fake(model(Some((ms(1000), 0)), ms(3900))));
+    assert_eq!(finished.cleanup, Some(Cleanup::Verified));
+    // Cancel 없는 경로.
+    for outcome in [RunOutcome::Finished, RunOutcome::WorkerTerminated] {
+        let o = lifecycle(Fake {
+            outcome,
+            ..stop_fake(model(Some((ms(300), 0)), ms(10)))
+        });
+        assert!(o.cancels.is_empty(), "{outcome:?}");
+        assert_eq!(o.events, ["stop"], "{outcome:?}");
+    }
+    // Host 취소: cancel-user 시험 정책만 Start 1초 뒤 user Cancel을 보내고 결과는 cancelled다.
+    let mut sandbox = Sandbox::new(Fake {
+        outcome: RunOutcome::TimedOut,
+        cancel_exit: Some(ms(100)),
+        ..stop_fake(model(Some((ms(300), 0)), ms(10)))
+    });
+    let mut worker = spawn_conformance(&mut sandbox, "cancel-user", RUN).unwrap();
+    let ready = sandbox.verify_ready(&mut worker).unwrap();
+    let mut s = session(Profile::CONFORMANCE);
+    let entry = ConformanceEntry::open();
+    assert_eq!(
+        sandbox.run_conformance(&entry, ready, &mut s, Json::Null),
+        Ok(RunOutcome::Cancelled)
+    );
+    let record = worker.cancel_record().unwrap();
+    assert_eq!(
+        (record.reason, record.sent, record.self_exit, record.sent_at),
+        (CancelReason::User, true, true, Duration::from_secs(1))
+    );
+    assert_eq!(
+        cancel_of(&sandbox.backend().cancels[0]),
+        (1, CancelReason::User)
+    );
+    assert_eq!(
+        sandbox.terminate_and_collect(worker).cleanup,
+        Cleanup::Verified
+    );
+    assert_eq!(
+        s.finish(Cleanup::Verified).status,
+        codemode_protocol::RunStatus::Cancelled
+    );
+    assert_eq!(Policy::P0.user_cancel_after(), None);
+}
+
 /// spec §6: 회수가 불확실하면(Failed·Unknown) 그 Sandbox는 새 실행을 Worker 생성 전에 CleanupFailed로 거부한다.
 #[test]
 fn fake_uncertain_cleanup_refuses_new_runs() {
@@ -1220,7 +1355,10 @@ fn fake_concurrent_profile_runs_two_workers_and_refuses_a_third() {
         sandbox.run_conformance(&entry, ready_a, &mut session_a, Json::Null),
         Ok(RunOutcome::Finished)
     );
-    assert_eq!(sandbox.finish_conformance(started), RunOutcome::Finished);
+    assert_eq!(
+        sandbox.finish_conformance(started, &mut session_b),
+        RunOutcome::Finished
+    );
     let order: Vec<String> = sandbox
         .backend()
         .delivered
@@ -1313,7 +1451,12 @@ fn fake_concurrent_run_keeps_the_p0_run_deadline() {
     let started = sandbox
         .start_conformance(&entry, ready, &mut session_b, Json::Object(Vec::new()))
         .unwrap();
-    assert_eq!(sandbox.finish_conformance(started), RunOutcome::TimedOut);
+    assert_eq!(
+        sandbox.finish_conformance(started, &mut session_b),
+        RunOutcome::TimedOut
+    );
+    // 동시 프로필 deadline에도 deadline Cancel 하나를 보낸다(spec §6).
+    assert_eq!(sandbox.backend().cancels.len(), 1);
     let _ = sandbox.terminate_and_collect(b);
 }
 

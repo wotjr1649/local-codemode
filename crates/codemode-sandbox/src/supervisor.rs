@@ -4,8 +4,8 @@
 use std::time::Duration;
 
 use codemode_protocol::{
-    Cleanup, ErrorCode, FrameReader, HostSession, Json, NATIVE_FIXTURES, Payload, Profile, RunId,
-    Stage, WireError, limits,
+    CancelReason, Cleanup, ErrorCode, FrameReader, HostSession, Json, NATIVE_FIXTURES, Payload,
+    Profile, RunId, Stage, WireError, limits,
 };
 
 use crate::{Capability, HostInfo, Policy, SandboxError, admit};
@@ -41,13 +41,29 @@ pub struct Reap {
 /// 값·panic·NTSTATUS)와 Worker fixture 종료 코드와 겹치지 않으므로, launcher가 이 코드로 끝났으면 Host가 끝낸 것이다.
 pub const HOST_STOP_EXIT: u32 = 0xC0DE;
 
+/// Cancel 유예(spec §6, plan §2-20 h): Cancel을 보낸 뒤 Worker의 자체 종료를 기다리는 시간. Cancel 시각부터 잰 회수
+/// deadline 안에 있고, 정지 순서의 launcher 자체 종료 대기는 그 뒤 남은 시간의 절반이다.
+pub const CANCEL_GRACE: Duration = Duration::from_secs(1);
+
+/// Host가 보낸 Cancel의 기록(spec §9 `host.cancel`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CancelRecord {
+    pub reason: CancelReason,
+    /// Start를 보낸 뒤 Cancel을 보내기까지 걸린 시간.
+    pub sent_at: Duration,
+    /// 프레임을 쓰기 스레드에 넘겼다. 거짓이면 유예 없이 정지 순서로 간다.
+    pub sent: bool,
+    /// 유예 안에 Worker가 스스로 끝났다.
+    pub self_exit: bool,
+}
+
 /// spec §6 정지 순서의 OS 단계. Windows adapter가 구현하고 C-04 가짜 backend가 흉내 낸다.
 pub trait StopSteps {
     /// 단조 시계.
     fn now(&mut self) -> Duration;
-    /// Worker를 먼저 끝낸다(Ready 뒤 Worker 전용 Job, 그 전 외부 Job 소속·생성 시각을 확인한 Worker 핸들). 이미
-    /// 끝났으면 아무것도 하지 않고 true다. Worker를 식별하지 못했거나 끝내지 못했으면 false다.
-    fn stop_worker(&mut self) -> bool;
+    /// Worker를 먼저 끝낸다(Ready 뒤 Worker 전용 Job, 그 전 외부 Job 소속·생성 시각을 확인한 Worker 핸들). Host가
+    /// 끝냈으면 Some(true), 이미 끝나 있어 아무것도 하지 않았으면 Some(false), 식별하지 못했거나 끝내지 못했으면 None.
+    fn stop_worker(&mut self) -> Option<bool>;
     /// launcher의 종료를 timeout까지 기다린다. 끝났으면 종료 코드, 아니거나 읽지 못하면 None.
     fn wait_launcher(&mut self, timeout: Duration) -> Option<u32>;
     /// 외부 Job을 [`HOST_STOP_EXIT`]로 끝낸다. 기다리지 않는다.
@@ -61,6 +77,9 @@ pub trait StopSteps {
 pub struct Stopped {
     /// Worker를 식별해 먼저 끝냈다(이미 끝났으면 생략).
     pub worker_identified: bool,
+    /// Host가 살아 있던 Worker를 끝냈다(plan §2-20 h `worker_stopped`). 이미 끝나 있었으면 거짓이다. 외부 Job 종료
+    /// 기록인 external_stop과 다르다.
+    pub worker_stopped: bool,
     /// 외부 Job 종료 전에 관측한 launcher 종료 코드. 기다리는 동안 끝나지 않았으면 None.
     pub self_exit: Option<u32>,
     /// launcher의 자체 종료를 확인하지 못하고 Host가 끝냈다: 회수 deadline 절반 안에 끝나지 않았거나, Host가 직접
@@ -103,9 +122,11 @@ pub fn rank(conditions: &[Option<bool>]) -> Option<bool> {
 /// spec §6 정지 순서: Worker를 먼저 끝내고, 회수 deadline 절반 안에서 launcher의 자체 종료를 기다린 뒤, 외부 종료
 /// 사실을 기록하고 외부 Job을 끝내 남은 deadline 안에서 Job 빔과 두 프로세스 종료를 기다린다. Worker를 식별하지
 /// 못했으면 기다리지 않고 바로 외부 종료한다. 감독 위반·출력 초과·취소·timeout·정상 종료가 모두 이 절차를 쓴다.
+/// deadline은 남은 회수 시간이다: Cancel 경로는 Cancel 시각부터 잰 회수 deadline에서 유예로 쓴 시간을 뺀 값이다.
 pub fn stop(steps: &mut impl StopSteps, deadline: Duration) -> Stopped {
     let started = steps.now();
-    let worker_identified = steps.stop_worker();
+    let first = steps.stop_worker();
+    let worker_identified = first.is_some();
     let self_exit = if worker_identified {
         steps.wait_launcher(deadline / 2)
     } else {
@@ -118,6 +139,7 @@ pub fn stop(steps: &mut impl StopSteps, deadline: Duration) -> Stopped {
     let late = steps.now().saturating_sub(started) > deadline;
     Stopped {
         worker_identified,
+        worker_stopped: first == Some(true),
         self_exit,
         external_stop,
         outer_empty,
@@ -131,7 +153,10 @@ pub fn stop(steps: &mut impl StopSteps, deadline: Duration) -> Stopped {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RunOutcome {
     Finished,
+    /// 실행 deadline에 Host가 deadline Cancel을 보냈다.
     TimedOut,
+    /// Host 취소(user Cancel)를 보냈다. 시험 정책 cancel-user만 실행 중 Host 취소 시각을 둔다.
+    Cancelled,
     WorkerTerminated,
 }
 
@@ -161,16 +186,27 @@ pub trait Backend {
     fn observe(&mut self, process: &Self::Process) -> Observation;
     /// 출력 채널을 한 번만 넘긴다.
     fn take_output(&mut self, process: &mut Self::Process) -> Option<Self::Output>;
-    /// 검증된 Start 프레임 하나를 전용 채널로 보내고 종료/deadline까지 감독한다.
+    /// 검증된 Start 프레임 하나를 전용 채널로 보내고 종료/deadline까지 감독한다. start_frame은 길이 헤더 없는 프레임
+    /// 본문이고 backend가 길이 헤더를 붙여 보낸다.
     fn deliver(
         &mut self,
         process: &mut Self::Process,
         start_frame: &[u8],
         deadline: Duration,
     ) -> RunOutcome;
+    /// Start 뒤 열어 둔 입력 채널로 Cancel 프레임 하나를 보내고(길이 헤더는 backend가 붙인다) grace 안에서 Worker의
+    /// 자체 종료를 기다린다. 보내지 못했으면 None, 보냈으면 유예 안 자체 종료 여부다. backend의 회수 deadline은 이
+    /// 호출 시점부터 잰다(spec §6).
+    fn cancel(
+        &mut self,
+        process: &mut Self::Process,
+        cancel_frame: &[u8],
+        grace: Duration,
+    ) -> Option<bool>;
     fn terminate(&mut self, process: Self::Process) -> Reap;
     /// conformance 동시 2 프로필 전용: 검증된 Start 프레임을 보내기만 하고 감독은 [`Backend::supervise`]에 맡긴다.
-    /// 지원하지 않는 backend는 false이며 그 실행은 감독 없이 남지 않도록 거부된다.
+    /// start_frame은 길이 헤더 없는 프레임 본문이고 backend가 길이 헤더를 붙여 보낸다. 지원하지 않는 backend는 false이며
+    /// 그 실행은 감독 없이 남지 않도록 거부된다.
     fn send(
         &mut self,
         _process: &mut Self::Process,
@@ -207,12 +243,19 @@ pub struct IsolatedWorker<P> {
     /// 이 Worker가 속한 실행. run은 같은 run_id의 HostSession만 받는다.
     run_id: RunId,
     used: bool,
+    /// 보낸 Cancel의 기록과 보낸 시각(backend 시계). 회수 deadline은 그 시각부터 잰다.
+    cancel: Option<(CancelRecord, Duration)>,
 }
 
 impl<P> IsolatedWorker<P> {
     /// Host 관측(Job 지표 등)을 위한 읽기 전용 접근. 수명주기 단계를 건너뛰는 경로는 주지 않는다.
     pub fn process(&self) -> &P {
         &self.process
+    }
+
+    /// Host가 보낸 Cancel의 기록. 보내지 않았으면 None.
+    pub fn cancel_record(&self) -> Option<CancelRecord> {
+        self.cancel.map(|(record, _)| record)
     }
 }
 
@@ -416,6 +459,7 @@ impl<B: Backend> Sandbox<B> {
             validated_at: prepared.validated_at,
             run_id: prepared.run_id,
             used: false,
+            cancel: None,
         })
     }
 
@@ -544,12 +588,49 @@ impl<B: Backend> Sandbox<B> {
         })
     }
 
-    /// start_conformance로 보낸 실행을 종료/deadline까지 감독한다. deadline은 Start를 보낸 시점부터 잰다.
-    pub fn finish_conformance(&mut self, run: StartedRun<'_, B::Process>) -> RunOutcome {
-        let outcome = self.backend.supervise(&mut run.worker.process);
+    /// start_conformance로 보낸 실행을 종료/deadline까지 감독한다. deadline은 Start를 보낸 시점부터 잰다. deadline에는
+    /// 그 실행의 session으로 deadline Cancel을 보낸다(spec §6).
+    pub fn finish_conformance(
+        &mut self,
+        run: StartedRun<'_, B::Process>,
+        session: &mut HostSession,
+    ) -> RunOutcome {
+        let mut outcome = self.backend.supervise(&mut run.worker.process);
         if self.backend.now().saturating_sub(run.started) > run.deadline {
-            return RunOutcome::TimedOut;
+            outcome = RunOutcome::TimedOut;
         }
+        self.cancel_if_due(run.worker, session, outcome, run.started, false)
+    }
+
+    /// plan §2-20 h: 실행 deadline(TimedOut)이면 session의 Cancel 프레임 하나를 보내고 유예 안 자체 종료를 기다린다.
+    /// user면 Host 취소(user)다. 감독 위반·출력 초과·crash·정상 종료는 Cancel 없이 바로 정지 순서로 간다.
+    fn cancel_if_due(
+        &mut self,
+        worker: &mut IsolatedWorker<B::Process>,
+        session: &mut HostSession,
+        outcome: RunOutcome,
+        started: Duration,
+        user: bool,
+    ) -> RunOutcome {
+        if outcome != RunOutcome::TimedOut {
+            return outcome;
+        }
+        let (reason, outcome) = match user {
+            true => (CancelReason::User, RunOutcome::Cancelled),
+            false => (CancelReason::Deadline, RunOutcome::TimedOut),
+        };
+        let at = self.backend.now();
+        let self_exit = session.cancel(reason).ok().and_then(|frame| {
+            self.backend
+                .cancel(&mut worker.process, &frame, CANCEL_GRACE)
+        });
+        let record = CancelRecord {
+            reason,
+            sent_at: at.saturating_sub(started),
+            sent: self_exit.is_some(),
+            self_exit: self_exit == Some(true),
+        };
+        worker.cancel = Some((record, at));
         outcome
     }
 
@@ -585,18 +666,28 @@ impl<B: Backend> Sandbox<B> {
     ) -> Result<RunOutcome, SandboxError> {
         let (worker, frame) = Self::start_frame(ready, session, payload)?;
         let deadline = worker.policy.deadlines().run;
+        // cancel-user 시험 정책만 실행 deadline 전의 Host 취소 시각을 둔다.
+        let user = worker
+            .policy
+            .user_cancel_after()
+            .filter(|at| *at < deadline);
+        let watch = user.unwrap_or(deadline);
         let started = self.backend.now();
-        let outcome = self.backend.deliver(&mut worker.process, &frame, deadline);
-        if self.backend.now().saturating_sub(started) > deadline {
-            return Ok(RunOutcome::TimedOut);
+        let mut outcome = self.backend.deliver(&mut worker.process, &frame, watch);
+        if self.backend.now().saturating_sub(started) > watch {
+            outcome = RunOutcome::TimedOut;
         }
-        Ok(outcome)
+        Ok(self.cancel_if_due(worker, session, outcome, started, user.is_some()))
     }
 
     /// 종료 명령의 성공만 보지 않고 프로세스 소멸과 자원 회수 관측을 함께 요구한다.
     pub fn terminate_and_collect(&mut self, worker: IsolatedWorker<B::Process>) -> CleanupReport {
         let deadline = worker.policy.deadlines().reap;
-        let started = self.backend.now();
+        // Cancel을 보냈으면 회수 deadline은 그 시각부터 잰다(유예 포함, spec §6).
+        let started = match worker.cancel {
+            Some((record, at)) if record.sent => at,
+            _ => self.backend.now(),
+        };
         let reap = self.backend.terminate(worker.process);
         self.active = self.active.saturating_sub(1);
         let late = self.backend.now().saturating_sub(started) > deadline;

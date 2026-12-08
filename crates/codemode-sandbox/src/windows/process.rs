@@ -10,7 +10,8 @@ use std::ptr::{null, null_mut};
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
-    FILETIME, HANDLE, LUID, LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_INVALID_PARAMETER, FILETIME, HANDLE, INVALID_HANDLE_VALUE, LUID, LocalFree,
+    WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::{
@@ -25,9 +26,9 @@ use windows_sys::Win32::System::SystemServices::{
 };
 use windows_sys::Win32::System::Threading::{
     GetExitCodeProcess, GetProcessMitigationPolicy, GetProcessTimes, OpenProcess, OpenProcessToken,
-    PROCESS_QUERY_INFORMATION, PROCESS_SET_QUOTA, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
-    ProcessImageLoadPolicy, QueryFullProcessImageNameW, TerminateProcess, WaitForMultipleObjects,
-    WaitForSingleObject,
+    PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
+    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, ProcessImageLoadPolicy, QueryFullProcessImageNameW,
+    TerminateProcess, WaitForMultipleObjects, WaitForSingleObject,
 };
 use windows_sys::core::PWSTR;
 
@@ -327,6 +328,90 @@ pub fn wait_first(processes: [&OwnedHandle; 2], timeout: Duration) -> io::Result
         i @ WAIT_OBJECT_0..=1 => Ok(Some(i as usize)),
         _ => Err(io::Error::last_os_error()),
     }
+}
+
+/// lifecycle-fault controller(plan §2-20 f): pid를 조회·동기화 권한으로만 연다(상속 불가). 그런 프로세스가 없으면 None.
+pub fn observe_process(pid: u32) -> io::Result<Option<OwnedHandle>> {
+    open_pid(pid, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE)
+}
+
+fn open_pid(pid: u32, access: u32) -> io::Result<Option<OwnedHandle>> {
+    // SAFETY: 실패하면 null을 돌려주는 단순 호출이다.
+    let raw = unsafe { OpenProcess(access, 0, pid) };
+    if raw.is_null() {
+        let error = io::Error::last_os_error();
+        return match error.raw_os_error() {
+            Some(code) if code as u32 == ERROR_INVALID_PARAMETER => Ok(None),
+            _ => Err(error),
+        };
+    }
+    super::owned(raw).map(Some)
+}
+
+/// (생성 시각, 종료 시각). 아직 돌면 종료 시각은 None이다.
+pub fn process_state(process: &OwnedHandle) -> io::Result<(u64, Option<u64>)> {
+    let [created, exited] = times(process)?;
+    Ok((created, (!running(process)).then_some(exited)))
+}
+
+/// 같은 PID·생성 시각으로 아직 도는 프로세스임을 종료 권한 핸들로 다시 확인한 뒤에만 끝낸다(PID 재사용 방지).
+/// 끝내기를 요청했으면 true.
+pub fn stop_recorded(pid: u32, created: u64) -> bool {
+    let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | PROCESS_TERMINATE;
+    let Ok(Some(handle)) = open_pid(pid, access) else {
+        return false;
+    };
+    if process_state(&handle).is_ok_and(|state| state == (created, None)) {
+        // SAFETY: 기록된 PID·생성 시각과 같은 프로세스의 유효 핸들이다.
+        return unsafe { TerminateProcess(handle.as_raw_handle(), 1) } != 0;
+    }
+    false
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> HANDLE;
+    fn Process32FirstW(snapshot: HANDLE, entry: *mut ProcessEntry) -> windows_sys::core::BOOL;
+    fn Process32NextW(snapshot: HANDLE, entry: *mut ProcessEntry) -> windows_sys::core::BOOL;
+}
+
+/// PROCESSENTRY32W.
+#[repr(C)]
+struct ProcessEntry {
+    size: u32,
+    usage: u32,
+    pid: u32,
+    heap_id: usize,
+    module_id: u32,
+    threads: u32,
+    parent: u32,
+    base_priority: i32,
+    flags: u32,
+    exe: [u16; 260],
+}
+
+const TH32CS_SNAPPROCESS: u32 = 0x2;
+
+/// 지금 있는 프로세스의 (PID, 부모 PID) 목록(Toolhelp 스냅숏). 이름·경로는 읽지 않는다.
+pub fn process_parents() -> io::Result<Vec<(u32, u32)>> {
+    // SAFETY: 플래그 값만 넘긴다. 실패하면 INVALID_HANDLE_VALUE다.
+    let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if raw == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    let snapshot = super::owned(raw)?;
+    // SAFETY: 정수·배열만 담은 구조체라 0 값이 유효하다.
+    let mut entry: ProcessEntry = unsafe { std::mem::zeroed() };
+    entry.size = size_of::<ProcessEntry>() as u32;
+    let mut found = Vec::new();
+    // SAFETY: 유효 스냅숏과 size를 채운 지역 구조체만 넘긴다.
+    let mut more = unsafe { Process32FirstW(snapshot.as_raw_handle(), &mut entry) } != 0;
+    while more {
+        found.push((entry.pid, entry.parent));
+        // SAFETY: 위와 같다.
+        more = unsafe { Process32NextW(snapshot.as_raw_handle(), &mut entry) } != 0;
+    }
+    Ok(found)
 }
 
 pub fn image_path(process: HANDLE) -> io::Result<PathBuf> {

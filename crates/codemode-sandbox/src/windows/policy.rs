@@ -519,9 +519,16 @@ fn walk(
         // 최상위 목록을 못 읽으면 검사 자체가 성립하지 않는다.
         Err(e) if depth == 0 => return Err(e),
         Err(e) => {
-            scan.unreadable += 1;
             lines.extend(format!("{rel}\t!list {}\n", os_error(&e)).bytes());
-            scan.unreadable_entries.push((rel.to_owned(), os_error(&e)));
+            // 바로 앞 scan_entry가 이 디렉터리의 DACL도 읽지 못했으면 이미 셌다. 경로마다 한 번만 센다(spec §9).
+            if scan
+                .unreadable_entries
+                .last()
+                .is_none_or(|(path, _)| path != rel)
+            {
+                scan.unreadable += 1;
+                scan.unreadable_entries.push((rel.to_owned(), os_error(&e)));
+            }
             return Ok(());
         }
     };
@@ -613,6 +620,16 @@ pub(super) fn has_sid_ace(path: &Path, sid: &str, absent_ok: bool) -> io::Result
         Err(e) if absent_ok && e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e),
     }
+}
+
+/// lifecycle-fault controller(plan §2-20 f, spec §6 (3)): path DACL의 ACE 중 SID가 `S-1-15-2-`(AppContainer)로 시작하는
+/// 것만 "형식:SID:마스크"로. 읽기만 한다.
+pub fn container_aces(path: &Path) -> io::Result<std::collections::BTreeSet<String>> {
+    Ok(dacl_aces(path)?
+        .into_iter()
+        .filter(|(_, sid, _)| sid.to_ascii_uppercase().starts_with("S-1-15-2-"))
+        .map(|(kind, sid, mask)| format!("{kind}:{sid}:{mask:#x}"))
+        .collect())
 }
 
 /// 허용 ACE가 앱 패키지 그룹에 변경 권한을 준다. 상속 전용 ACE도 하위 파일에 적용되므로 함께 센다.
@@ -1127,6 +1144,22 @@ mod tests {
             line.starts_with("image\\x\t!read ") && line.ends_with('\n'),
             "{line}"
         );
+    }
+
+    /// plan §2-20 b: DACL과 목록을 모두 읽지 못한 디렉터리는 unreadable 1개·목록 1항목이다(이전에는 둘씩 셌다).
+    #[test]
+    fn a_directory_unreadable_twice_is_counted_once() {
+        let (mut scan, mut lines) = (SubtreeScan::default(), Vec::new());
+        let missing = Path::new(r"Z:\codemode-missing\dir");
+        // walk가 하위 디렉터리마다 하는 순서: 항목 DACL을 남기고 그 목록을 읽는다.
+        scan_entry(missing, r"readonly1\dir", CAP, &mut scan, &mut lines);
+        walk(missing, r"readonly1\dir", CAP, 1, &mut scan, &mut lines).unwrap();
+        assert_eq!(scan.unreadable, 1);
+        assert_eq!(scan.unreadable_entries.len(), 1);
+        assert_eq!(scan.unreadable_entries[0].0, r"readonly1\dir");
+        // 다른 경로의 목록 실패는 따로 센다.
+        walk(missing, r"readonly1\other", CAP, 1, &mut scan, &mut lines).unwrap();
+        assert_eq!((scan.unreadable, scan.unreadable_entries.len()), (2, 2));
     }
 
     #[test]

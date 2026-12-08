@@ -161,6 +161,12 @@ impl Policy {
         (self.fixture == Some("child-deny-launcher-exit")).then_some(Duration::from_secs(1))
     }
 
+    /// cancel-user 시험 정책에서만, Start 뒤 Host가 user Cancel을 보내는 시각(plan §2-20 h). 제품 Host 취소 API가 아니며
+    /// `Sandbox::prepare_conformance`의 그 fixture로만 도달한다.
+    pub fn user_cancel_after(&self) -> Option<Duration> {
+        (self.fixture == Some("cancel-user")).then_some(Duration::from_secs(1))
+    }
+
     /// spec §4: file-canary 시험 정책에서만 `.local\runs\RUN_ID\ro`를 readonly로 다시 연다. PSEC 요청의 유일한 차이다.
     pub(crate) fn readonly_test(&self) -> bool {
         self.fixture == Some("file-canary")
