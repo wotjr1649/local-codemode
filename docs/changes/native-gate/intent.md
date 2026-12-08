@@ -46,7 +46,7 @@ B-04 전 조건은 사용자 조작이다: 하한 이상 Windows Update와 관�
 - E-04: 자기 canary·receiver·helper만 쓰고 자체 상한은 OS 제한보다 높되 PC에 무리 없는 유한값이다. 안전 상한·독립 관측/중단을 갖출 수 없는 시험은 BLOCKED다. 검증 중인 MXC/Job의 동작을 안전 전제로 삼지 않으며, fixture 자체 상한은 OS 강제 증거가 아니다.
 - 판정 상태는 `PASS / FAIL / BLOCKED / NOT_RUN / NOT_APPLICABLE`이다. 정책상 제외만 NOT_APPLICABLE, 환경 부족은 BLOCKED, 실행 없는 source review는 `document_checked`이고, 같은 binary/환경/입력/조건의 증거만 재사용한다.
 - E-05 오판 방지: OS 차단과 자체 상한 정지를 타임라인·OS 관측으로 구분한다. 자체 상한 정지, 제한 미초과 입력, 이미지·정책 읽기, 미시도 payload, 없는 대상·닫힌 receiver·관측 실패는 PASS가 아니며, 대조군 동작과 실제 시도가 관측되어야 한다.
-- E-06 결과: 세부 범위를 ledger로 남기고 실행한 부분만 PASS/FAIL로 판정한다. 실행 불가·관측 부족(안전한 IPv6/LAN/UNC 대조군, 표준 사용자 외부 통신 관측, 생성 경쟁 독립 감독의 부재 포함)은 생략하지 않고 BLOCKED이며, 필수 세부 하나라도 미충족이면 Native 전체 미통과다. 임의 탈출 안전성은 주장하지 않는다.
+- E-06 결과: 세부 범위를 ledger로 남기고 실행한 부분만 PASS/FAIL로 판정한다. 실행 불가·관측 부족(안전한 IPv6/LAN/UNC 대조군, 관리자 권한 없는 외부 통신 관측, 생성 경쟁 독립 감독의 부재 포함)은 생략하지 않고 BLOCKED이며, 필수 세부 하나라도 미충족이면 Native 전체 미통과다. 임의 탈출 안전성은 주장하지 않는다.
 - E-07: 관문을 모두 통과해도 현재 PC의 임의 생성 코드 실행, 실제 모델 생성 코드, 제3자 실행, 공개 배포는 범위 밖이다. 행이 있는 P0 Ready도 생성 코드 실행을 허가하지 않는다.
 - 관리자 Host에서는 격리 밖 CLI·launcher가 관리자 권한으로 도는 위험이 남으며 제품은 이를 줄이지 않는다.
 - 다른 OS, JS, Gateway/Broker, 실제 MCP, N-10–N-12, 장비 구매·새 계정·추가 Sandbox는 이 ID 밖이다.

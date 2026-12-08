@@ -73,7 +73,7 @@ N-01–N-09가 모두 PASS여야 M1로 전이하며, 필수 세부 시험 하나
 | N-05 부트스트랩 | 생성 각 시점 실패·Host 사망 주입→payload·잔존 없음 | 생성~Ready 타임라인, 실제 tier/제한/핸들/환경, 반복 race |
 | N-06 상한/IPC | 무한 루프·메모리/출력/입력/프레임/깊이 초과·순서 위조·M0 ToolCall→유한 실패·회수(M0 ToolCall은 `VerificationFailed`, 큐 초과는 M0 도구 수 0이라 NOT_APPLICABLE) | OS 강제 지표·deadline·decoder·대조군, Native 할당 |
 | N-07 종료/상태 | cancel/crash/timeout/부모 사망/동시 실행→정확한 소멸·상태 단절. 동시 실행은 conformance 전용 동시 2 시험 프로필로 Worker 간 교차 격리(서로의 프로세스·pipe·AppContainer 객체 접근 거부, AppContainer SID 기록)를 보이고, P0 프로필(Gateway당 1)의 두 번째 실행은 payload 전 거부 | 프로세스/핸들/전용 디렉터리 전후 계수, 종료 확인·잔존 검사 |
-| N-08 무전송 | 같은 Release 경로별 외부 전송 없음(§7) | 비라우팅 출처·artifact·관측기 대조군·종료 뒤 관측 구간 |
+| N-08 무전송 | 같은 Release 경로별 외부 전송 없음(§7). PASS 조건과 관측 한계는 plan `n08-observe` | 비라우팅 출처·artifact·관측기 대조군·종료 뒤 관측 구간 |
 | N-09 Host/로딩 | 두 Host의 상위 Job/기업 정책·안전 DLL 로딩→같은 제한 또는 명시 거부 | Host 버전/모드·설정·행동 시험; 상위 제한 완화 없음 |
 
 - 판정 상태와 E-05(오판 방지)·E-06(ledger와 BLOCKED 보존)은 [intent](intent.md) §4를 따른다.
