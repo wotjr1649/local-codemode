@@ -99,7 +99,8 @@ B-04 구현 결정(2026-12-08):
 - fixture manifest는 version 2다. 최상위 `images`(CLI·Worker SHA-256), case별 고정 `receivers`, fixture별 정확한 `caps`를 요구하고 version 1과 모르는·중복 필드를 거부한다. fixture는 Worker 이미지에 컴파일되므로 fixture 해시는 Worker 이미지 해시다. 해시 불일치·누락은 probe 뒤 생성 전에 invalid(exit 2)로 끝낸다.
 - file-canary 변형은 `deny\shared-acl.txt`(Everyone·Users·app package 그룹에 읽기·쓰기를 준 DACL)와 `ro\hardlink.txt`·`ro\symlink.txt`(→ `deny\canary.txt`)다. Worker의 읽기·쓰기가 셋 모두 거부돼야 하고, 준비하지 못한 변형은 blocked다. 준비하지 못한 변형은 판정에서 빼고 case를 blocked로 남긴다(없는 경로의 실패를 거부로도 모순으로도 세지 않는다). 정리는 link를 대상보다 먼저 지운다.
 - registry-process는 harness가 그 키를 직접 다시 읽어 Worker 보고와 무관하게 쓰기 여부를 판정하며, 다시 읽지 못하면 matched가 아니다.
-- concurrent-isolation의 cross-open은 양성 대조(harness의 event·프로세스 열기)와 시도 시점의 hold 유지가 관측되지 않으면 판정 실패를 모순이 아니라 미증명(blocked)으로 본다.
+- concurrent-isolation의 cross-open은 양성 대조(harness의 event·프로세스 열기)나 시도 시점의 hold 유지가 관측되지 않았고, 두 시도가 모두 거부(5) 또는 없음(2)이며 두 SID가 다를 때만 판정 실패를 미증명(blocked)으로 본다. 허용·다른 오류·같거나 없는 SID는 대조 관측과 무관하게 모순(mismatched)이다.
+- Worker 생성 단계(Bootstrapping)의 실패는 거부 코드여도 refused가 아니다. 부분 자원이 남았을 수 있으므로 blocked다. refused는 probe·준비 단계 거부만이다.
 
 crates/의 B-03·B-03b 코드는 후보 구현이며 runtime 미증명이다. 계약과의 차이는 [plan](plan.md) §2에서 B-04 전에 받아들이거나 고친다. B-02 순수 계약(C-03·C-04·C-11), C-12, C-06 Worker 의존 경계, 미지원 Host에서 C-08이 생성 없이 `UnsupportedHost`로 거부하는 동작, 행이 없으면 모든 case가 생성 전 거부되는 fail-closed를 회귀 없이 유지하며 검사를 약하게 바꿔 통과시키지 않는다.
 

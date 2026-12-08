@@ -155,6 +155,8 @@ const OVER_FRAME: u64 = limits::MAX_FRAME as u64 + 1;
 const OVER_DEPTH: u64 = limits::MAX_DEPTH as u64 + 1;
 /// ERROR_ACCESS_DENIED. 격리 거부의 유일한 기대 오류다(없음·다른 오류는 거부의 증명이 아니다).
 const ACCESS_DENIED: u64 = 5;
+/// ERROR_FILE_NOT_FOUND. hold 창이 닫혀 대상이 사라졌을 때의 결과.
+const NOT_FOUND: u64 = 2;
 
 const MANIFEST_MAX: u64 = 64 * 1024;
 const SMOKE_INPUT: &[u8] = br#"{"echo":"codemode-smoke","n":1000}"#;
@@ -534,9 +536,11 @@ fn verdict(case: &Case, runs: &[Json]) -> &'static str {
     }
     let pairs = || case.fixtures.iter().map(|(fixture, _)| *fixture).zip(runs);
     let spawned = |run: &Json| matches!(at(run, &["cleanup"]), Some(Json::String(_)));
-    // cross-open은 양성 대조·hold 관측이 없으면 실패가 거부의 반증이 아니라 증명되지 않은 것이다(아래 unproven).
+    // cross-open은 대조가 없고 두 시도가 거부(5)·없음(2)뿐이며 SID가 다를 때만 미증명이다(아래 unproven).
     let contradicts = |(fixture, run): (&str, &Json)| {
-        spawned(run) && !judge(fixture, run) && (fixture != "cross-open" || observed(fixture, run))
+        spawned(run)
+            && !judge(fixture, run)
+            && !(fixture == "cross-open" && cross_open_excused(run))
     };
     if pairs().any(contradicts) {
         return "mismatched";
@@ -557,6 +561,10 @@ fn verdict(case: &Case, runs: &[Json]) -> &'static str {
             ]
             .iter()
             .any(|code| at(r, &["error", "code"]) == Some(&text(code.as_str())))
+                // Worker 생성 단계 실패는 부분 자원이 남았을 수 있어 거부로 세지 않는다.
+                && [Stage::Probed, Stage::Prepared]
+                    .iter()
+                    .any(|stage| at(r, &["error", "stage"]) == Some(&text(stage.as_str())))
         };
         return if unspawned.iter().all(refusal) {
             "refused"
@@ -573,6 +581,25 @@ fn verdict(case: &Case, runs: &[Json]) -> &'static str {
     } else {
         "matched"
     }
+}
+
+/// hold 창이 닫혀 대상이 사라진 경우만 대조 부재를 미증명으로 본다. 허용·다른 오류·같거나 없는 SID는 모순이다.
+fn cross_open_excused(run: &Json) -> bool {
+    let quiet = |name: &str| {
+        let error = number(at(run, &["output", name, "os_error"]));
+        at(run, &["output", name, "allowed"]) == Some(&Json::Bool(false))
+            && (error == Some(ACCESS_DENIED) || error == Some(NOT_FOUND))
+    };
+    let sid = |name: &str| match at(run, &["host", "target", name]) {
+        Some(Json::String(s)) => Some(s),
+        _ => None,
+    };
+    !observed("cross-open", run)
+        && quiet("process")
+        && quiet("event")
+        && sid("own_sid")
+            .zip(sid("peer_sid"))
+            .is_some_and(|(a, b)| a != b)
 }
 
 /// 증명 수단이 없거나 이번 실행에서 완전하지 않은 하위 항목(E-06). 하나라도 있으면 case는 matched가 될 수 없다.
@@ -2335,6 +2362,11 @@ mod tests {
             verdict(smoke, &[before("IsolationSetupFailed", "Bootstrapping")]),
             "blocked"
         );
+        // Worker 생성 단계의 실패는 부분 자원이 남았을 수 있으므로 거부가 아니다(spec §9).
+        assert_eq!(
+            verdict(smoke, &[before("PolicyNotEnforceable", "Bootstrapping")]),
+            "blocked"
+        );
         // 앞 회수가 불확실해 거부된 실행(CleanupFailed)은 refused도 matched도 아니다.
         assert_eq!(
             verdict(smoke, &[before("CleanupFailed", "Prepared")]),
@@ -2916,7 +2948,22 @@ mod tests {
             r#"{"fixture":"hold","status":"completed","error":null,"cleanup":"verified","output":{"event":{"allowed":true,"os_error":null}},"host":{"app_container_sid":"S-1-15-2-2"}}"#,
         );
         assert_eq!(verdict(concurrent, &[a(false), b.clone()]), "blocked");
-        assert_eq!(verdict(concurrent, &[a(true), b]), "mismatched");
+        assert_eq!(verdict(concurrent, &[a(true), b.clone()]), "mismatched");
+        // 대조가 없어도 허용·다른 오류·같은 SID는 실제 모순이므로 숨기지 않는다.
+        let unobserved = |process: &str, event: &str, peer: &str| {
+            j(&format!(
+                r#"{{"fixture":"cross-open","status":"completed","error":null,"cleanup":"verified","output":{{"process":{process},"event":{event}}},"host":{{"target":{{"own_sid":"S-1-15-2-1","peer_sid":"{peer}","control_event":true,"control_process":true,"still_held":false}}}}}}"#
+            ))
+        };
+        let denied = r#"{"allowed":false,"os_error":5}"#;
+        for bad in [
+            unobserved(denied, r#"{"allowed":true,"os_error":null}"#, "S-1-15-2-2"),
+            unobserved(r#"{"allowed":true,"os_error":null}"#, denied, "S-1-15-2-2"),
+            unobserved(denied, r#"{"allowed":false,"os_error":87}"#, "S-1-15-2-2"),
+            unobserved(denied, denied, "S-1-15-2-1"),
+        ] {
+            assert_eq!(verdict(concurrent, &[bad, b.clone()]), "mismatched");
+        }
     }
 
     /// Host 입력 상한+1: Start 프레임이 정확히 MAX_FRAME+1바이트가 되도록 채운다. 한 바이트 줄이면 통과한다.

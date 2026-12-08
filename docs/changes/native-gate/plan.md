@@ -16,7 +16,7 @@
 
 대상 파일: sandbox `src/windows/{mod,policy,process,job,launcher,gate,canary}.rs`, worker `src/{main,native_fixture,mitigation}.rs`, CLI `src/{main,doctor,conformance}.rs`와 `tests/native_conformance.rs`, sandbox `tests/policy_contract.rs`, `.cargo/config.toml`, git 제외 `.local/config/{native-fixtures,gate-table}.json`(표는 아직 없음).
 
-B-04 첫 Native 실행 전에 아래를 고친다. 계약으로 받아들인 차이(원래 1·2·3·5·6·7·11)는 spec §9로 옮겼다. 고치지 않은 차이가 남으면 관련 case는 실행하지 않는다. 번호는 원래 번호를 유지한다.
+B-04 첫 Native 실행 전에 아래를 고친다. 계약으로 받아들인 차이(원래 1·2·3·5·6·7·11)는 spec §9로 옮겼다. 고치지 않은 차이가 남으면 관련 case는 실행하지 않는다. 번호는 원래 번호를 유지한다. 단 §2-18은 첫 smoke 관측으로만 풀 수 있으므로, 나머지 항목을 마친 뒤 smoke case를 관측 전용으로 실행할 수 있다. §2-18 전의 Native 실행 결과는 어느 N-* PASS의 근거도 아니다.
 
 4. 시험 정책의 probe·prepare·run은 `ConformanceEntry`를 요구하고(spec §9), C-13이 시험 밖 `ConformanceEntry::open` 호출처가 CLI conformance 진입점 하나뿐임을 확인한다. spec §4와 [workspace](../../specs/workspace.md) §2의 수명주기 API 규칙(공개 raw spawn·정책 미검증 실행·상한 해제 없음, native_fixture·launcher 모드를 공개 run_code에 노출하지 않음)을 지킨다.
 8. Worker 자체 hard stop(spec §9 값)을 모든 fixture에 둔다. foundation plan이 요구하므로 필수이고, 없으면 lifecycle-fault를 실행하지 않는다. C-12가 상한이 Host deadline보다 길고 harness보다 짧음과 hard stop 종료의 mismatched 판정을 단언한다.
