@@ -1,6 +1,6 @@
 # native-gate 요구사항과 범위
 
-초안: 독립 감사와 사용자 승인 전. 승인 전에는 구현·실행 범위가 아니다.
+승인됨(build 단계). 2026-12-08 B-04 준비 소유자 결정(intent §5)을 반영한 이 개정은 독립 감사와 재승인 전이며, 그 전에는 plan §2-20·§2-21을 구현하지 않는다.
 
 - 기준일 2026-12-08. 상세 계약은 [spec](spec.md), 파일·명령·순서는 [plan](plan.md), 진행 상태는 git 제외 `.work/devflow/native-gate.md`, 검토된 가린 검증 요약은 git 제외 증거 기록 `artifacts/native-gate/verification.md`이 소유한다.
 - 선행 ID [local-codemode-foundation](../local-codemode-foundation/intent.md)은 B-03b까지로 닫는다. 그 요구 R-01–R-16과 이후 단계 M1–M5는 그 문서에 남고, 이 ID는 Native 관문 부분만 넘겨받는다. 결정 요약은 [decisions](../../specs/decisions.md), IPC 계약은 [ipc-protocol](../../specs/ipc-protocol.md), Rust 규칙은 [workspace](../../specs/workspace.md)다.
@@ -15,7 +15,7 @@ foundation의 B-04·B-05·B-06, 곧 Windows MXC Native PSEC 관문을 이 ID에�
 
 B-04 전 조건은 사용자 조작이다: 하한 이상 Windows Update와 관리자 권한 없는 비상승 세션(§5 결정). 작업자가 조건을 읽기 전용으로 재확인해 증거 기록에 남긴 뒤 B-04를 시작한다. foundation의 R-01·R-03·R-06·R-08–R-11·R-16은 이 ID 범위 밖이다.
 
-출발점은 crates/에 있는 B-03·B-03b 구현이다: probe·doctor, 외부 Job·launcher·Worker 전용 Job, Worker 이미지 로딩 완화, Worker 프로토콜 루프·fixture, conformance와 시험 정책, 관문 인정표 loader, 이미지 잠금·대조, ipc-handles·lifecycle-fault·child-deny-launcher-exit·readonly 시험 경로. 모두 컴파일과 순수 검사만 거쳤고 Native로 실행된 적이 없다.
+출발점은 crates/에 있는 B-03·B-03b 구현이다: probe·doctor, 외부 Job·launcher·Worker 전용 Job, Worker 이미지 로딩 완화, Worker 프로토콜 루프·fixture, conformance와 시험 정책, 관문 인정표 loader, 이미지 잠금·대조, ipc-handles·lifecycle-fault·child-deny-launcher-exit·readonly 시험 경로. 착수 때는 모두 컴파일과 순수 검사만 거쳤다(2026-12-08 B-04 smoke가 첫 Native 실행이다).
 
 ## 2. 영향
 
@@ -67,7 +67,11 @@ B-04 전 조건은 사용자 조작이다: 하한 이상 Windows Update와 관�
 - 2026-12-08 소유자 결정(범용성): 제품은 관리자 권한이나 개발자 모드 같은 OS 설정 변경 없이 누구나 쓰는 것을 목표로 한다(R-02). 관문 행은 PC마다 쓰므로 conformance도 그런 설정을 전제로 삼지 않는다: N-02 파일 symlink 변형은 디렉터리 junction으로 바꾸고 symlink는 NOT_APPLICABLE이다. N-08 관측기는 관리자 도구 없이 Win32 API 100 ms 주기와 Job 새 프로세스 알림으로 관측한다.
 - 2026-12-08 소유자 결정(첫 smoke 관측 뒤): Worker 토큰 허용 그룹에 Host 사용자 계정 도메인 `-513`(자동 primary group)만 더한다. System32 하위 트리의 앱 패키지 쓰기 항목과 비상승 세션이 읽지 못한 항목은 판정에 쓰지 않고 목록·해시로 행에 남기며, 쓰기 차단은 N-02 `ro` 확인 PASS를 전제로 한다. Host가 실행을 끝낼 때는 Worker를 먼저 끝내 launcher 안의 SDK 정리가 돌게 하고(외부 Job 종료는 대비책), 프로세스 종료 신호를 deadline 안에서 기다리며, `resources_released`는 spec §6 네 조건으로 판정한다.
 - 2026-12-08 소유자 결정(capability): PSEC가 모든 Worker 토큰에 붙이는 `AgenticAppContainer` capability는 끌 수 없으므로, 이름에서 계산한 그 SID 1개(활성)만 허용하고 DACL 검사가 이 SID의 쓰기 권한을 앱 패키지 그룹과 같이 잡는다. 다른 capability는 계속 거부한다.
-- 열린 소유자 결정(생기면 UI 선택으로 묻는다): 상승 토큰에서 고권한 그룹이 활성일 때 launcher 토큰 축소 여부, Host 사망 경로의 회수 판정 수단, 회수가 항상 미확인인 `child-deny-launcher-exit`를 N-04 필수 세부로 둘지, OS가 `AgenticAppContainer` capability SID에 준 자원을 읽기 전용으로 열거하는 검사를 더할지(B-06 전), 공유 거부 잠금 이미지로 생성이 안 될 때의 잠금 방식, 외부 Job 구조가 실패할 때의 SDK 수정·대체 구조, 이 ID의 브랜치와 BASE.
+- 2026-12-08 소유자 결정(B-04 증거 전 정비): child-deny 거부는 helper 생성의 `ERROR_NOT_ENOUGH_QUOTA`(1816)만이고 다른 생성 오류는 blocked, 하위 트리 검사의 읽지 못한 항목 중복 제거(판정 해시가 바뀌므로 B-04 smoke 해시를 다시 잡는다), `Backend::send`·`deliver` 문서 주석, README와 문서 머리의 상태 갱신(plan §2-20).
+- 2026-12-08 소유자 결정(대조군·controller): ipc-handles 비격리 대조군과 lifecycle-fault controller를 C-09 고정 case 안의 검토된 코드로 옮긴다. 대조 관측이 없는 ipc-handles는 blocked이고, controller는 Host kill마다 spec §6 (3)(4) snapshot을 구조화 결과로 낸다(plan §2-20, §3). 이 결정으로 열린 결정 "Host 사망 경로의 회수 판정 수단"을 닫는다: controller snapshot이 수단이고, 이 표본에 묶인 잔존은 spec §6 판정 순위와 R-12에 따라 Failed다.
+- 2026-12-08 소유자 결정(실행 전 판정 해석): `ro\hardlink.txt` 읽기 허용은 N-02 FAIL 후보, UDP는 송신 실패 또는 Worker 시도 뒤 두 번째 대조 수신이 있고 Worker 수신 0이면 거부, TCP는 `WSAEACCES`(10013)만 거부이고 timeout·다른 오류는 blocked다(spec §9).
+- 2026-12-08 소유자 결정(capability 권한 열거): B-05 전 관문 때 서비스·HKLM/HKCU 키 DACL(named pipe는 이름만)에서 `AgenticAppContainer` capability SID의 허용 ACE를 비상승·읽기 전용·유한 상한으로 열거해 목록·SHA-256을 보고한다. 일치는 자동 FAIL이 아니라 B-06에서 소유자가 판정하며 N-02/N-03을 대신하지 않는다(spec §3, plan §2-21).
+- 열린 소유자 결정(생기면 UI 선택으로 묻는다): 상승 토큰에서 고권한 그룹이 활성일 때 launcher 토큰 축소 여부, 회수가 항상 미확인인 `child-deny-launcher-exit`를 N-04 필수 세부로 둘지, Host 사망 뒤 잔존이 확인되면 정리·설계 방법(예: 시작 시 고아 프로필 정리; 정해지기 전에는 lifecycle-fault FAIL이 N-05/N-07과 관문 행을 막는다), Host가 Start 뒤 stdin을 닫아 Cancel 메시지 취소를 시험할 수 없으므로 B-06 전에 이 ID에서 열린 stdin으로 Cancel 전달을 구현할지 N-07 cancel 세부를 BLOCKED(부분 결과)로 둘지, 공유 거부 잠금 이미지로 생성이 안 될 때의 잠금 방식, 외부 Job 구조가 실패할 때의 SDK 수정·대체 구조, 이 ID의 브랜치와 BASE.
 
 ## 6. 수용 기준
 
