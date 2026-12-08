@@ -183,9 +183,13 @@ impl Policy {
         1
     }
 
-    /// Sandbox당 동시에 살아 있는 Worker 수(ipc-protocol §3 P0 표). 동시 2 시험 프로필은 후속 plan 항목이다.
+    /// Sandbox당 동시에 살아 있는 Worker 수(ipc-protocol §3 P0 표). conformance 전용 동시 2 프로필(plan §2-15)은
+    /// concurrent-isolation의 두 fixture에서만 2이며, 다른 상한은 P0와 같다.
     pub fn max_workers(&self) -> u32 {
-        1
+        match self.fixture {
+            Some("hold" | "cross-open") => 2,
+            _ => 1,
+        }
     }
 
     /// 준비·실행·회수는 서로 다른 monotonic deadline이다. 한 단계가 일찍 끝나도 다른 단계는 늘지 않는다.

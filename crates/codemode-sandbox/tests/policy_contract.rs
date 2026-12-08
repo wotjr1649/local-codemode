@@ -8,8 +8,8 @@ use codemode_protocol::{
     Stage,
 };
 use codemode_sandbox::{
-    Arch, Backend, Capability, ConformanceEntry, Fault, HostInfo, Observation, Policy, Reap,
-    RunOutcome, Sandbox, SandboxError, WindowsRelease,
+    Arch, Backend, Capability, ConformanceEntry, Fault, HostInfo, IsolatedWorker, Observation,
+    Policy, Reap, RunOutcome, Sandbox, SandboxError, WindowsRelease,
 };
 
 #[test]
@@ -178,6 +178,14 @@ impl Backend for Fake {
         self.delivered.push(frame.to_vec());
         RunOutcome::Finished
     }
+    fn send(&mut self, _: &mut u32, frame: &[u8], _: Duration) -> bool {
+        self.delivered.push(frame.to_vec());
+        true
+    }
+    fn supervise(&mut self, _: &mut u32) -> RunOutcome {
+        self.clock += self.run_cost;
+        RunOutcome::Finished
+    }
     fn terminate(&mut self, _: u32) -> Reap {
         self.clock += self.reap_cost;
         self.terminated += 1;
@@ -193,7 +201,11 @@ fn err(code: ErrorCode, stage: Stage) -> SandboxError {
 
 /// Worker Hello를 이미 받은 세션. Host Ready 확정은 Sandbox::run이 한다.
 fn session(profile: Profile) -> HostSession {
-    let run_id = RunId::parse(RUN).unwrap();
+    session_for(profile, RUN)
+}
+
+fn session_for(profile: Profile, run: &str) -> HostSession {
+    let run_id = RunId::parse(run).unwrap();
     let mut s = HostSession::new(run_id.clone(), profile);
     let hello = Message::Hello {
         worker_build_id: "fixed-smoke-1".into(),
@@ -902,4 +914,181 @@ fn fake_second_spawn_while_active_is_refused_before_worker_creation() {
         Cleanup::Verified
     );
     assert_eq!(sandbox.backend().delivered.len(), 1);
+}
+
+const RUN3: &str = "00112233445566778899aabbccddeeff";
+
+fn spawn_conformance(
+    sandbox: &mut Sandbox<Fake>,
+    fixture: &str,
+    run: &str,
+) -> Result<IsolatedWorker<u32>, SandboxError> {
+    let entry = ConformanceEntry::open();
+    let caps = sandbox.probe_conformance(&entry)?;
+    let prepared =
+        sandbox.prepare_conformance(&entry, caps, fixture, RunId::parse(run).unwrap())?;
+    sandbox.spawn(prepared)
+}
+
+fn started_fixture(frame: &[u8]) -> String {
+    match codemode_protocol::decode(frame, codemode_protocol::Side::Host)
+        .unwrap()
+        .message
+    {
+        Message::Start {
+            payload: Payload::NativeFixture { fixture_id, .. },
+            ..
+        } => fixture_id,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// plan §2-15: conformance 전용 동시 2 프로필. concurrent-isolation의 두 fixture(cross-open·hold) Worker만 Sandbox당
+/// 둘까지 살아 있고 셋째는 payload 전에 거부된다. B(hold)에 Start를 보낸 채로 A(cross-open)를 끝까지 돌린 뒤 B의
+/// 감독을 마친다.
+#[test]
+fn fake_concurrent_profile_runs_two_workers_and_refuses_a_third() {
+    let entry = ConformanceEntry::open();
+    let mut sandbox = Sandbox::new(Fake {
+        row: Some(false),
+        ..Fake::healthy()
+    });
+    let mut a = spawn_conformance(&mut sandbox, "cross-open", RUN).unwrap();
+    let mut b = spawn_conformance(&mut sandbox, "hold", RUN2).unwrap();
+    assert_eq!(
+        spawn_conformance(&mut sandbox, "hold", RUN3).unwrap_err(),
+        err(ErrorCode::ResourceLimitExceeded, Stage::Prepared)
+    );
+    assert_eq!(sandbox.backend().spawned, 2);
+    let ready_a = sandbox.verify_ready(&mut a).unwrap();
+    let ready_b = sandbox.verify_ready(&mut b).unwrap();
+    let mut session_b = session_for(Profile::CONFORMANCE, RUN2);
+    let started = sandbox
+        .start_conformance(&entry, ready_b, &mut session_b, Json::Object(Vec::new()))
+        .unwrap();
+    let mut session_a = session_for(Profile::CONFORMANCE, RUN);
+    assert_eq!(
+        sandbox.run_conformance(&entry, ready_a, &mut session_a, Json::Null),
+        Ok(RunOutcome::Finished)
+    );
+    assert_eq!(sandbox.finish_conformance(started), RunOutcome::Finished);
+    let order: Vec<String> = sandbox
+        .backend()
+        .delivered
+        .iter()
+        .map(|f| started_fixture(f))
+        .collect();
+    assert_eq!(order, ["hold", "cross-open"]);
+    for worker in [a, b] {
+        assert_eq!(
+            sandbox.terminate_and_collect(worker).cleanup,
+            Cleanup::Verified
+        );
+    }
+    // 둘 다 회수되면 다시 둘까지 받는다.
+    let a = spawn_conformance(&mut sandbox, "cross-open", RUN).unwrap();
+    let b = spawn_conformance(&mut sandbox, "hold", RUN2).unwrap();
+    let _ = (
+        sandbox.terminate_and_collect(a),
+        sandbox.terminate_and_collect(b),
+    );
+}
+
+/// plan §2-15: 동시 프로필은 P0(Gateway당 1)와 다른 fixture의 한도를 바꾸지 않는다. P0나 다른 fixture Worker가
+/// 살아 있으면 동시 프로필 fixture도 거부되고, 동시 프로필 밖의 Worker는 Start만 보내고 감독을 미루는 경로를 못 쓴다.
+#[test]
+fn fake_concurrent_profile_does_not_lift_p0_or_other_fixtures() {
+    let entry = ConformanceEntry::open();
+    let refused = err(ErrorCode::ResourceLimitExceeded, Stage::Prepared);
+    let mut sandbox = Sandbox::new(Fake::healthy());
+    let caps = sandbox.probe(Policy::P0.required()).unwrap();
+    let prepared = sandbox
+        .prepare(caps, Policy::P0, RunId::parse(RUN).unwrap())
+        .unwrap();
+    let p0 = sandbox.spawn(prepared).unwrap();
+    for fixture in ["hold", "cross-open", "smoke"] {
+        assert_eq!(
+            spawn_conformance(&mut sandbox, fixture, RUN2).unwrap_err(),
+            refused,
+            "{fixture}"
+        );
+    }
+    let _ = sandbox.terminate_and_collect(p0);
+    let smoke = spawn_conformance(&mut sandbox, "smoke", RUN).unwrap();
+    for fixture in ["hold", "cross-open", "smoke"] {
+        assert_eq!(
+            spawn_conformance(&mut sandbox, fixture, RUN2).unwrap_err(),
+            refused,
+            "{fixture}"
+        );
+    }
+    let _ = sandbox.terminate_and_collect(smoke);
+    // 동시 프로필 Worker가 먼저 있어도 P0는 둘째가 될 수 없다.
+    let hold = spawn_conformance(&mut sandbox, "hold", RUN).unwrap();
+    let caps = sandbox.probe(Policy::P0.required()).unwrap();
+    assert_eq!(
+        sandbox
+            .prepare(caps, Policy::P0, RunId::parse(RUN2).unwrap())
+            .unwrap_err(),
+        refused
+    );
+    let _ = sandbox.terminate_and_collect(hold);
+    assert_eq!(Policy::P0.max_workers(), 1);
+    let mut smoke = spawn_conformance(&mut sandbox, "smoke", RUN).unwrap();
+    let ready = sandbox.verify_ready(&mut smoke).unwrap();
+    let started = sandbox.start_conformance(
+        &entry,
+        ready,
+        &mut session_for(Profile::CONFORMANCE, RUN),
+        Json::Null,
+    );
+    assert_eq!(
+        started.err(),
+        Some(err(ErrorCode::InvalidRequest, Stage::Ready))
+    );
+    let _ = sandbox.terminate_and_collect(smoke);
+    assert!(sandbox.backend().delivered.is_empty());
+}
+
+/// 동시 프로필의 실행 deadline도 P0와 같다(5초). 감독을 마친 시점이 deadline을 넘으면 TimedOut이다.
+#[test]
+fn fake_concurrent_run_keeps_the_p0_run_deadline() {
+    let entry = ConformanceEntry::open();
+    let mut sandbox = Sandbox::new(Fake {
+        run_cost: Duration::from_secs(6),
+        ..Fake::healthy()
+    });
+    let mut b = spawn_conformance(&mut sandbox, "hold", RUN2).unwrap();
+    let ready = sandbox.verify_ready(&mut b).unwrap();
+    let mut session_b = session_for(Profile::CONFORMANCE, RUN2);
+    let started = sandbox
+        .start_conformance(&entry, ready, &mut session_b, Json::Object(Vec::new()))
+        .unwrap();
+    assert_eq!(sandbox.finish_conformance(started), RunOutcome::TimedOut);
+    let _ = sandbox.terminate_and_collect(b);
+}
+
+/// plan §4 ipc-limits: Host 입력이 Start 프레임 상한을 넘으면 payload 전에 거부되고 Worker에는 아무것도 가지 않는다.
+#[test]
+fn fake_oversize_host_input_is_refused_before_any_payload() {
+    let entry = ConformanceEntry::open();
+    let mut sandbox = Sandbox::new(Fake {
+        row: Some(false),
+        ..Fake::healthy()
+    });
+    let mut worker = spawn_conformance(&mut sandbox, "ipc-limits-input", RUN).unwrap();
+    let ready = sandbox.verify_ready(&mut worker).unwrap();
+    let pad = "a".repeat(codemode_protocol::limits::MAX_FRAME as usize);
+    let input = Json::Object(vec![("pad".into(), Json::String(pad))]);
+    assert_eq!(
+        sandbox.run_conformance(
+            &entry,
+            ready,
+            &mut session_for(Profile::CONFORMANCE, RUN),
+            input
+        ),
+        Err(err(ErrorCode::ResourceLimitExceeded, Stage::Ready))
+    );
+    assert!(sandbox.backend().delivered.is_empty());
+    let _ = sandbox.terminate_and_collect(worker);
 }

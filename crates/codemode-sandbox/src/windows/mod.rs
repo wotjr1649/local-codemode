@@ -9,11 +9,11 @@ pub mod launcher;
 mod policy;
 mod process;
 
-pub use canary::IpcCanary;
+pub use canary::{IpcCanary, RegistryCanary, open_event_control, open_process_control};
 pub use gate::{Key, ProbeFacts, repo_root};
 pub use policy::{
     APP_WRITABLE_DIRS, SHARED_ACL_CANARY, SubtreeScan, create_app_writable_dir,
-    create_shared_acl_canary, restrict_app_writable_dir, subtree_dacl_scan,
+    create_shared_acl_canary, restrict_app_writable_dir, subtree_dacl_scan, worker_image,
 };
 
 use std::cell::OnceCell;
@@ -238,6 +238,10 @@ pub struct WindowsWorker {
     /// child-deny-launcher-exit에서 Host가 launcher를 일부러 끝냈다.
     launcher_killed: bool,
     launcher_handles: [u64; 3],
+    /// send가 정한 실행 deadline 시각과 그때의 진단 바이트 수. supervise가 쓴다.
+    run_until: Option<(Instant, u64)>,
+    /// Ready 관측에서 읽은 Worker 토큰의 (AppContainer SID, 세션 ID). concurrent-isolation 보고·대조용.
+    container: OnceCell<(String, u32)>,
 }
 
 /// 실행 뒤 회수 전에 Host가 직접 읽은 Job 지표. None은 관측 실패다.
@@ -267,6 +271,18 @@ impl WindowsWorker {
     /// 끝난 Worker의 종료 코드. 아직 돌거나 읽지 못하면 None.
     pub fn worker_exit(&self) -> Option<u32> {
         process::exit_code(&self.worker)
+    }
+
+    /// Worker PID(concurrent-isolation의 교차 시도 대상).
+    pub fn worker_pid(&self) -> u32 {
+        self.worker_pid
+    }
+
+    /// Ready 관측에서 읽은 Worker의 (AppContainer SID, 세션 ID). 읽지 못했으면 None.
+    pub fn app_container(&self) -> Option<(&str, u32)> {
+        self.container
+            .get()
+            .map(|(sid, session)| (sid.as_str(), *session))
     }
 
     /// launcher가 상속받은 pipe 끝 3개의 핸들 값(ipc-handles 입력).
@@ -515,6 +531,8 @@ impl Backend for WindowsBackend {
             stages: self.stages,
             launcher_killed: false,
             launcher_handles: launcher.handles,
+            run_until: None,
+            container: OnceCell::new(),
         })
     }
 
@@ -537,6 +555,9 @@ impl Backend for WindowsBackend {
         let worker_token = process::token_facts(raw(&p.worker));
         if let Ok(t) = &worker_token {
             let _ = p.token.set(t.gate_set());
+        }
+        if let Ok(container) = process::container(raw(&p.worker)) {
+            let _ = p.container.set(container);
         }
         let token_ok = host.is_ok_and(|host| {
             worker_token
@@ -587,8 +608,15 @@ impl Backend for WindowsBackend {
     }
 
     fn deliver(&mut self, p: &mut WindowsWorker, frame: &[u8], deadline: Duration) -> RunOutcome {
-        let Some(mut stdin) = p.stdin.take() else {
+        if !self.send(p, frame, deadline) {
             return RunOutcome::WorkerTerminated;
+        }
+        self.supervise(p)
+    }
+
+    fn send(&mut self, p: &mut WindowsWorker, frame: &[u8], deadline: Duration) -> bool {
+        let Some(mut stdin) = p.stdin.take() else {
+            return false;
         };
         let frame = frame.to_vec();
         let diag_before = p.diag.load(Ordering::SeqCst);
@@ -597,6 +625,14 @@ impl Backend for WindowsBackend {
         thread::spawn(move || stdin.write_all(&frame));
         let until = Instant::now() + deadline;
         *p.read_until.lock().unwrap_or_else(|e| e.into_inner()) = until;
+        p.run_until = Some((until, diag_before));
+        true
+    }
+
+    fn supervise(&mut self, p: &mut WindowsWorker) -> RunOutcome {
+        let Some((until, diag_before)) = p.run_until else {
+            return RunOutcome::WorkerTerminated;
+        };
         if let Some(delay) = p.policy.launcher_exit_delay() {
             return launcher_exit(p, until, delay, diag_before);
         }
@@ -1075,6 +1111,29 @@ mod tests {
                 .iter()
                 .all(|s| parse_stage_line(&stage_line(s, &[("worker", 1, 2)])).is_some())
         );
+    }
+
+    /// plan §2-15: conformance 전용 동시 2 프로필은 concurrent-isolation의 두 fixture에서 Gateway 동시 Worker 수만 2로
+    /// 둔다. 나머지 상한·deadline·Job 한도는 P0와 같고 P0와 다른 fixture는 1이다.
+    #[test]
+    fn only_the_concurrent_profile_allows_two_workers() {
+        assert_eq!(Policy::P0.max_workers(), 1);
+        for fixture in codemode_protocol::NATIVE_FIXTURES {
+            let policy = Policy::conformance(fixture);
+            let two = matches!(fixture, "hold" | "cross-open");
+            assert_eq!(policy.max_workers(), if two { 2 } else { 1 }, "{fixture}");
+            assert_eq!(
+                policy.process_memory_bytes(),
+                Policy::P0.process_memory_bytes()
+            );
+            assert_eq!(policy.max_processes(), Policy::P0.max_processes());
+            assert_eq!(policy.deadlines(), Policy::P0.deadlines());
+            assert_eq!(
+                Limits::outer(&policy),
+                Limits::outer(&Policy::P0),
+                "{fixture}"
+            );
+        }
     }
 
     #[test]

@@ -9,7 +9,7 @@ pub mod windows;
 pub use policy::{Arch, Capability, Deadlines, HostInfo, Policy, WindowsRelease, admit, credited};
 pub use supervisor::{
     Backend, Capabilities, CleanupReport, ConformanceEntry, Fault, IsolatedWorker, Observation,
-    PreparedSandbox, ReadyWorker, Reap, RunOutcome, Sandbox,
+    PreparedSandbox, ReadyWorker, Reap, RunOutcome, Sandbox, StartedRun,
 };
 
 use codemode_protocol::{ErrorCode, Stage};

@@ -15,9 +15,10 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::{
     GetTokenInformation, LUID_AND_ATTRIBUTES, LookupPrivilegeNameW, PSID, SID_AND_ATTRIBUTES,
-    TOKEN_GROUPS, TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL, TOKEN_PRIVILEGES, TOKEN_QUERY,
-    TOKEN_USER, TokenCapabilities, TokenGroups, TokenIntegrityLevel, TokenIsAppContainer,
-    TokenPrivileges, TokenUser,
+    TOKEN_APPCONTAINER_INFORMATION, TOKEN_GROUPS, TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL,
+    TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER, TokenAppContainerSid, TokenCapabilities,
+    TokenGroups, TokenIntegrityLevel, TokenIsAppContainer, TokenPrivileges, TokenSessionId,
+    TokenUser,
 };
 use windows_sys::Win32::System::SystemServices::{
     SE_GROUP_INTEGRITY, SE_GROUP_LOGON_ID, SE_GROUP_USE_FOR_DENY_ONLY,
@@ -275,6 +276,29 @@ pub fn token_facts(process: HANDLE) -> io::Result<TokenFacts> {
             .then(|| sid_string(label_sid))
             .transpose()?,
     })
+}
+
+/// Worker 토큰의 (AppContainer SID, 세션 ID). AppContainer가 아니면 오류다(concurrent-isolation 보고·대조용).
+pub fn container(process: HANDLE) -> io::Result<(String, u32)> {
+    let mut raw = null_mut();
+    // SAFETY: 유효 프로세스 핸들과 지역 출력 변수만 넘긴다.
+    check(unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut raw) })?;
+    // SAFETY: 성공한 호출이 돌려준 핸들의 유일한 소유자가 된다.
+    let token = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let t = token.as_raw_handle();
+    let sid = token_info(t, TokenAppContainerSid)?;
+    let session = token_info(t, TokenSessionId)?;
+    // SAFETY: 각 버퍼는 해당 정보 종류로 성공한 GetTokenInformation이 채운 정렬 버퍼다.
+    let (sid, session) = unsafe {
+        (
+            (*sid.as_ptr().cast::<TOKEN_APPCONTAINER_INFORMATION>()).TokenAppContainer,
+            *session.as_ptr().cast::<u32>(),
+        )
+    };
+    if sid.is_null() {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    Ok((sid_string(sid)?, session))
 }
 
 fn token_info(token: HANDLE, class: TOKEN_INFORMATION_CLASS) -> io::Result<Vec<u64>> {

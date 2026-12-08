@@ -79,6 +79,20 @@ pub trait Backend {
         deadline: Duration,
     ) -> RunOutcome;
     fn terminate(&mut self, process: Self::Process) -> Reap;
+    /// conformance 동시 2 프로필 전용: 검증된 Start 프레임을 보내기만 하고 감독은 [`Backend::supervise`]에 맡긴다.
+    /// 지원하지 않는 backend는 false이며 그 실행은 감독 없이 남지 않도록 거부된다.
+    fn send(
+        &mut self,
+        _process: &mut Self::Process,
+        _start_frame: &[u8],
+        _deadline: Duration,
+    ) -> bool {
+        false
+    }
+    /// send로 보낸 실행을 종료/deadline까지 감독한다.
+    fn supervise(&mut self, _process: &mut Self::Process) -> RunOutcome {
+        RunOutcome::WorkerTerminated
+    }
 }
 
 #[derive(Debug)]
@@ -110,6 +124,16 @@ impl<P> IsolatedWorker<P> {
     pub fn process(&self) -> &P {
         &self.process
     }
+}
+
+/// conformance 동시 2 프로필에서 Start를 보냈지만 감독을 아직 마치지 않은 실행. [`Sandbox::finish_conformance`]로
+/// 끝낸다. Worker를 빌려 쥐므로 감독을 마치기 전에는 회수할 수 없다.
+#[derive(Debug)]
+#[must_use = "finish_conformance로 감독을 마쳐야 한다"]
+pub struct StartedRun<'w, P> {
+    worker: &'w mut IsolatedWorker<P>,
+    started: Duration,
+    deadline: Duration,
 }
 
 /// Host가 Ready를 확인한 Worker. run에 한 번만 넘길 수 있다.
@@ -149,6 +173,8 @@ pub struct Sandbox<B> {
     /// spawn 성공 뒤 terminate_and_collect 전까지 살아 있는 Worker 수. Policy::max_workers 이상이면 새 실행을
     /// 거부한다(ipc-protocol §3 동시 Worker 한도). 회수하지 않고 버린 Worker는 계속 센다(fail-closed).
     active: u32,
+    /// 살아 있는 Worker들의 정책 한도 중 가장 작은 값. 동시 프로필이 P0·다른 fixture Worker 옆에 붙지 못하게 한다.
+    cap: u32,
 }
 
 fn error(code: ErrorCode, stage: Stage) -> SandboxError {
@@ -164,7 +190,11 @@ fn fault(fault: Fault, stage: Stage) -> SandboxError {
 
 impl<B: Backend> Sandbox<B> {
     pub fn new(backend: B) -> Self {
-        Self { backend, active: 0 }
+        Self {
+            backend,
+            active: 0,
+            cap: 1,
+        }
     }
 
     pub fn backend(&self) -> &B {
@@ -274,6 +304,10 @@ impl<B: Backend> Sandbox<B> {
             .backend
             .spawn_fixed_worker(&prepared.policy, &prepared.run_id)
             .map_err(|f| fault(f, Stage::Bootstrapping))?;
+        self.cap = match self.active {
+            0 => prepared.policy.max_workers(),
+            _ => self.cap.min(prepared.policy.max_workers()),
+        };
         self.active += 1;
         Ok(IsolatedWorker {
             process,
@@ -285,7 +319,7 @@ impl<B: Backend> Sandbox<B> {
     }
 
     fn admit_worker(&self, policy: &Policy, stage: Stage) -> Result<(), SandboxError> {
-        if self.active >= policy.max_workers() {
+        if self.active >= policy.max_workers() || (self.active > 0 && self.active >= self.cap) {
             return Err(error(ErrorCode::ResourceLimitExceeded, stage));
         }
         Ok(())
@@ -372,12 +406,55 @@ impl<B: Backend> Sandbox<B> {
         self.deliver_start(ready, session, payload)
     }
 
-    fn deliver_start(
+    /// [D-4] conformance 동시 2 프로필(plan §2-15) 전용: 준비 때 고른 fixture의 Start만 보내고 감독은
+    /// [`Sandbox::finish_conformance`]로 미룬다. 그 사이 다른 Worker의 실행을 끝까지 돌릴 수 있다. 동시 프로필이 아닌
+    /// Worker는 받지 않는다. CLI `conformance` 명령만 부른다.
+    pub fn start_conformance<'w>(
         &mut self,
-        ready: ReadyWorker<'_, B::Process>,
+        _entry: &ConformanceEntry,
+        ready: ReadyWorker<'w, B::Process>,
+        session: &mut HostSession,
+        input: Json,
+    ) -> Result<StartedRun<'w, B::Process>, SandboxError> {
+        let policy = ready.worker.policy;
+        let Some(fixture) = policy.fixture() else {
+            return Err(error(ErrorCode::InvalidRequest, Stage::Ready));
+        };
+        if policy.max_workers() < 2 || session.profile() != Profile::CONFORMANCE {
+            return Err(error(ErrorCode::InvalidRequest, Stage::Ready));
+        }
+        let payload = Payload::NativeFixture {
+            fixture_id: fixture.to_owned(),
+            input,
+        };
+        let (worker, frame) = Self::start_frame(ready, session, payload)?;
+        let deadline = policy.deadlines().run;
+        let started = self.backend.now();
+        if !self.backend.send(&mut worker.process, &frame, deadline) {
+            return Err(error(ErrorCode::PolicyNotEnforceable, Stage::Ready));
+        }
+        Ok(StartedRun {
+            worker,
+            started,
+            deadline,
+        })
+    }
+
+    /// start_conformance로 보낸 실행을 종료/deadline까지 감독한다. deadline은 Start를 보낸 시점부터 잰다.
+    pub fn finish_conformance(&mut self, run: StartedRun<'_, B::Process>) -> RunOutcome {
+        let outcome = self.backend.supervise(&mut run.worker.process);
+        if self.backend.now().saturating_sub(run.started) > run.deadline {
+            return RunOutcome::TimedOut;
+        }
+        outcome
+    }
+
+    /// Ready 확정과 Start 프레임 생성. 성공하면 Worker를 사용됨으로 표시한다.
+    fn start_frame<'w>(
+        ready: ReadyWorker<'w, B::Process>,
         session: &mut HostSession,
         payload: Payload,
-    ) -> Result<RunOutcome, SandboxError> {
+    ) -> Result<(&'w mut IsolatedWorker<B::Process>, Vec<u8>), SandboxError> {
         if session.run_id() != &ready.worker.run_id {
             return Err(error(ErrorCode::VerificationFailed, Stage::Ready));
         }
@@ -393,6 +470,16 @@ impl<B: Backend> Sandbox<B> {
         })?;
         let worker = ready.worker;
         worker.used = true;
+        Ok((worker, frame))
+    }
+
+    fn deliver_start(
+        &mut self,
+        ready: ReadyWorker<'_, B::Process>,
+        session: &mut HostSession,
+        payload: Payload,
+    ) -> Result<RunOutcome, SandboxError> {
+        let (worker, frame) = Self::start_frame(ready, session, payload)?;
         let deadline = worker.policy.deadlines().run;
         let started = self.backend.now();
         let outcome = self.backend.deliver(&mut worker.process, &frame, deadline);
