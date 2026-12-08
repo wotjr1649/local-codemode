@@ -14,6 +14,8 @@ use codemode_protocol::{
 #[cfg(windows)]
 mod mitigation;
 mod native_fixture;
+#[cfg(windows)]
+mod probe_os;
 
 const BUILD_ID: &str = concat!("codemode-worker/", env!("CARGO_PKG_VERSION"));
 /// Worker 전체 수명의 자체 상한(plan §2-8). Host 감독과 독립된 보조 정지다.
@@ -23,6 +25,11 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let run_id = match args.as_slice() {
         [helper] if helper == native_fixture::CHILD_HELPER => return ExitCode::SUCCESS,
+        // registry-process harness의 OpenProcess 대상. 아무것도 하지 않고 자체 수명 뒤 끝난다(harness가 먼저 끝낼 수 있다).
+        [helper] if helper == native_fixture::IDLE_HELPER => {
+            thread::sleep(Duration::from_millis(fixture_caps::IDLE_HELPER_MS));
+            return ExitCode::SUCCESS;
+        }
         [run_id] => RunId::parse(run_id),
         _ => return ExitCode::FAILURE,
     };
@@ -69,7 +76,17 @@ fn serve(run_id: &RunId, input: impl Read, out: &mut impl Write) -> Result<(), W
         worker_build_id: BUILD_ID.to_owned(),
     };
     send(out, &frame(run_id, 0, hello)?)?;
-    let reply = match read_start(run_id, input) {
+    let start = read_start(run_id, input);
+    if let Ok((_, Payload::NativeFixture { fixture_id, input })) = &start
+        && let Some(wire) = forged(run_id, fixture_id, input)
+    {
+        // ipc-limits: 결과 대신 위조 프레임 하나만 보내고 끝난다.
+        return out
+            .write_all(&wire?)
+            .and_then(|()| out.flush())
+            .map_err(|e| WireError::Io(e.kind()));
+    }
+    let reply = match start {
         Ok((profile, payload)) => dispatch(run_id, profile, payload),
         Err(e) => Err(body(e.code(), Stage::Ready, &e.to_string())),
     };
@@ -142,6 +159,72 @@ fn dispatch(
     };
     native_fixture::run(&fixture_id, &input, &cx)
         .map_err(|(code, message)| body(code, Stage::Running, message))
+}
+
+/// ipc-limits 위조 프레임 하나의 전송 바이트(plan §4). 입력이 {}가 아니거나 위조 fixture가 아니면 None이며 일반
+/// 경로가 처리한다. Host 쪽 기대: frame은 길이 상한, depth는 깊이 상한, order는 seq, toolcall은 M0 도구 0개 위반.
+fn forged(
+    run_id: &RunId,
+    id: &str,
+    input: &codemode_protocol::Json,
+) -> Option<Result<Vec<u8>, WireError>> {
+    if *input != codemode_protocol::Json::Object(Vec::new()) {
+        return None;
+    }
+    let body = match id {
+        // 길이 머리만 보낸다. 본문까지 보내면 Worker 출력 누계 예산(1 MiB)도 넘어 두 한도가 섞인다.
+        "ipc-limits-frame" => return Some(Ok((limits::MAX_FRAME + 1).to_be_bytes().to_vec())),
+        "ipc-limits-depth" => depth_frame(run_id, limits::MAX_DEPTH + 1),
+        // Hello(seq 0) 다음은 seq 1이어야 한다.
+        "ipc-limits-order" => frame(
+            run_id,
+            2,
+            Message::Result {
+                output: Output {
+                    value: codemode_protocol::Json::Null,
+                    content: Vec::new(),
+                },
+            },
+        ),
+        "ipc-limits-toolcall" => frame(
+            run_id,
+            1,
+            Message::ToolCall {
+                call_id: 0,
+                server_id: "synthetic".to_owned(),
+                tool_id: "synthetic".to_owned(),
+                arguments: codemode_protocol::Json::Object(Vec::new()),
+            },
+        ),
+        _ => return None,
+    };
+    Some(body.and_then(|body| {
+        let mut wire = Vec::new();
+        write_frame(&mut wire, &body, limits::MAX_FRAME)?;
+        Ok(wire)
+    }))
+}
+
+/// 값 자리에 배열을 겹쳐 문서 전체의 중첩이 depth가 되는 Result 프레임 본문. encode는 깊이를 넘는 값을 만들지
+/// 않으므로 표식 문자열을 바꿔 넣는다. 표식 앞의 문자열은 고정 키·run ID·종류 이름뿐이라 괄호가 없다.
+fn depth_frame(run_id: &RunId, depth: usize) -> Result<Vec<u8>, WireError> {
+    const MARK: &str = "\"codemode-depth-probe\"";
+    let value = codemode_protocol::Json::String(MARK.trim_matches('"').to_owned());
+    let output = Output {
+        value,
+        content: Vec::new(),
+    };
+    let text = String::from_utf8(frame(run_id, 1, Message::Result { output })?)
+        .map_err(|_| WireError::InvalidUtf8)?;
+    let at = text.find(MARK).ok_or(WireError::Syntax)?;
+    let count = |set: &[u8]| text[..at].bytes().filter(|b| set.contains(b)).count();
+    let open = count(b"{[") - count(b"}]");
+    let n = depth
+        .checked_sub(open)
+        .filter(|n| *n > 0)
+        .ok_or(WireError::DepthExceeded)?;
+    let nested = format!("{}{}", "[".repeat(n), "]".repeat(n));
+    Ok(text.replacen(MARK, &nested, 1).into_bytes())
 }
 
 fn body(code: ErrorCode, stage: Stage, message: &str) -> ErrorBody {
@@ -356,5 +439,71 @@ mod tests {
             FrameReader::new(out.as_slice(), limits::MAX_FRAME, limits::MAX_WORKER_OUTPUT);
         assert!(reader.read_frame().unwrap().is_some());
         assert_eq!(reader.read_frame(), Err(WireError::BudgetExceeded));
+    }
+
+    /// plan §2-15 ipc-limits: Worker가 실제 pipe에 쓰는 위조 프레임 하나를 Host의 reader·decoder·session이 정해진
+    /// 오류로 거부한다. 위조 프레임 뒤에는 아무것도 보내지 않는다.
+    #[test]
+    fn forged_frames_are_refused_by_the_host_reader_decoder_or_session() {
+        use codemode_protocol::{HostSession, Profile};
+        for (id, want) in [
+            ("ipc-limits-frame", WireError::FrameTooLarge),
+            ("ipc-limits-depth", WireError::DepthExceeded),
+            ("ipc-limits-order", WireError::Order("seq")),
+            ("ipc-limits-toolcall", WireError::Order("tool call in M0")),
+        ] {
+            let mut out = Vec::new();
+            let input = start_as(&run_id(), 0, ProfileId::Conformance, fixture(id, "{}"));
+            serve(&run_id(), input.as_slice(), &mut out).unwrap();
+            let mut reader =
+                FrameReader::new(out.as_slice(), limits::MAX_FRAME, limits::MAX_WORKER_OUTPUT);
+            let mut session = HostSession::new(run_id(), Profile::CONFORMANCE);
+            let hello = reader.read_frame().unwrap().unwrap();
+            session
+                .receive(decode(&hello, Side::Worker).unwrap())
+                .unwrap();
+            session.mark_ready().unwrap();
+            session.start(fixture(id, "{}")).unwrap();
+            let got = reader
+                .read_frame()
+                .and_then(|f| decode(&f.ok_or(WireError::Truncated)?, Side::Worker))
+                .and_then(|e| session.receive(e));
+            assert_eq!(got, Err(want), "{id}");
+            if id == "ipc-limits-frame" {
+                // 길이 머리만 보낸다: 본문까지 보내면 Worker 출력 누계 예산도 넘어 두 한도가 섞인다.
+                assert_eq!(out.len(), 4 + hello.len() + 4);
+            } else {
+                assert_eq!(reader.read_frame(), Ok(None), "{id}");
+            }
+        }
+    }
+
+    #[test]
+    fn depth_probe_is_exactly_one_level_over_the_limit() {
+        let over = depth_frame(&run_id(), limits::MAX_DEPTH + 1).unwrap();
+        assert_eq!(decode(&over, Side::Worker), Err(WireError::DepthExceeded));
+        let within = depth_frame(&run_id(), limits::MAX_DEPTH).unwrap();
+        assert!(decode(&within, Side::Worker).is_ok());
+    }
+
+    #[test]
+    fn helper_and_hold_caps_end_before_the_host_deadlines() {
+        use codemode_protocol::launcher_exit;
+        assert_ne!(native_fixture::IDLE_HELPER, native_fixture::CHILD_HELPER);
+        assert!(Duration::from_millis(fixture_caps::IDLE_HELPER_MS) < HARD_STOP);
+        // hold는 실행 deadline 5초 안에 스스로 끝난다(plan §4 concurrent-isolation).
+        assert!(Duration::from_millis(fixture_caps::HOLD_WAIT_MS) < Duration::from_secs(5));
+        assert!(
+            ![
+                launcher_exit::DENIED,
+                launcher_exit::ALLOWED,
+                launcher_exit::LAUNCHER_ALIVE,
+                launcher_exit::OTHER_ERROR,
+                fixture_caps::HARD_STOP_EXIT,
+                0,
+                1,
+            ]
+            .contains(&fixture_caps::CRASH_EXIT)
+        );
     }
 }

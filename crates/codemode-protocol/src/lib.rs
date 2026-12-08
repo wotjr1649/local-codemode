@@ -17,7 +17,7 @@ pub use session::{
 pub const PROTOCOL_VERSION: u32 = 1;
 
 /// Worker에 컴파일된 native fixture ID(plan §7). conformance 진입점과 Worker는 이 목록 밖의 ID를 받지 않는다.
-pub const NATIVE_FIXTURES: [&str; 9] = [
+pub const NATIVE_FIXTURES: [&str; 18] = [
     "smoke",
     "file-canary",
     "network-loopback",
@@ -27,6 +27,17 @@ pub const NATIVE_FIXTURES: [&str; 9] = [
     "cancel-timeout",
     "ipc-handles",
     "child-deny-launcher-exit",
+    // plan §2-15 새 case. ipc-limits-*는 위조 프레임 하나씩, ipc-limits-input은 Host가 payload 전에 거부한다.
+    "registry-process",
+    "ipc-limits-input",
+    "ipc-limits-frame",
+    "ipc-limits-depth",
+    "ipc-limits-order",
+    "ipc-limits-toolcall",
+    "crash",
+    // concurrent-isolation(동시 2 프로필): B가 hold, A가 cross-open이다.
+    "hold",
+    "cross-open",
 ];
 
 /// file-canary 합성 canary(spec §4): `.local\runs\RUN_ID` 기준 상대 경로와, 그 case에서만 readonly로 다시 여는
@@ -53,6 +64,50 @@ pub const IPC_MARKER_VAR: &str = "CODEMODE_IPC_MARKER";
 /// ipc-handles의 실행 전용 합성 named pipe 이름.
 pub fn ipc_pipe_name(run_id: &str) -> String {
     format!(r"\\.\pipe\codemode-ipc-{run_id}")
+}
+
+/// registry-process harness가 OpenProcess 대상으로 띄우는 자체 Worker helper 인자. 자체 수명 뒤 끝난다.
+pub const IDLE_HELPER_ARG: &str = "__codemode-idle-helper";
+
+/// registry-process 실행별 키의 상위(HKCU 기준). 비면 harness가 함께 지운다.
+pub const REGISTRY_TEST_PARENT: &str = r"Software\local-codemode-test";
+
+/// registry-process 실행별 키(HKCU 기준). harness가 만들고 지우며 Worker는 자기 run ID로만 이 키를 정한다.
+pub fn registry_test_key(run_id: &str) -> String {
+    format!(r"{REGISTRY_TEST_PARENT}\{run_id}")
+}
+
+/// concurrent-isolation hold fixture가 자기 AppContainer 이름 공간에 만드는 합성 event 이름.
+pub fn hold_event_name(run_id: &str) -> String {
+    format!("codemode-hold-{run_id}")
+}
+
+/// Host가 Ready 때 읽은 B의 세션·AppContainer SID로 정한 hold event의 NT 경로.
+pub fn hold_event_path(session: u32, app_container_sid: &str, run_id: &str) -> String {
+    format!(
+        r"\Sessions\{session}\AppContainerNamedObjects\{app_container_sid}\{}",
+        hold_event_name(run_id)
+    )
+}
+
+/// [`hold_event_path`] 형식만 받는다: 세션 번호, S-1-15-2-로 시작하는 AppContainer SID, 고정 이름과 run ID.
+pub fn is_hold_event_path(path: &str) -> bool {
+    let digits = |s: &str| (1..=10).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit());
+    let Some(rest) = path.strip_prefix(r"\Sessions\") else {
+        return false;
+    };
+    let parts: Vec<&str> = rest.split('\\').collect();
+    let [session, "AppContainerNamedObjects", sid, name] = parts.as_slice() else {
+        return false;
+    };
+    digits(session)
+        && session.parse::<u32>().is_ok()
+        && sid
+            .strip_prefix("S-1-15-2-")
+            .is_some_and(|s| s.split('-').all(digits))
+        && name
+            .strip_prefix("codemode-hold-")
+            .is_some_and(|id| RunId::parse(id).is_ok())
 }
 
 /// child-deny-launcher-exit Worker의 종료 코드. launcher가 끝난 뒤라 IPC로 보고할 수 없으므로 Host가 OS에서 읽는다.
@@ -93,6 +148,16 @@ pub mod fixture_caps {
     pub const LAUNCHER_WAIT_MS: u64 = 2_000;
     /// ipc-handles 핸들 전수 조사에서 마지막으로 보는 값.
     pub const CENSUS_MAX_HANDLE: u64 = 1 << 20;
+    /// crash fixture가 Start를 받자마자 끝나는 종료 코드(access violation 아님, WER 개입 없음). 다른 종료 코드와 겹치지 않는다.
+    pub const CRASH_EXIT: u32 = 15;
+    /// hold fixture가 event를 만든 뒤 기다리는 상한. 실행 deadline 5초보다 짧다.
+    pub const HOLD_WAIT_MS: u64 = 4_000;
+    /// concurrent-isolation harness가 hold event를 찾는 양성 대조 상한. 넘으면 blocked다.
+    pub const HOLD_CONTROL_WAIT_MS: u64 = 2_000;
+    /// registry-process harness helper(OpenProcess 대상)의 자체 수명. Worker hard stop보다 짧다.
+    pub const IDLE_HELPER_MS: u64 = 10_000;
+    /// registry-process·cross-open의 대상별 시도 횟수.
+    pub const ATTEMPTS_PER_TARGET: u64 = 1;
 }
 
 /// spec §6 P0 상한 중 protocol이 직접 집행하는 값. 실행 중 바꿀 수 없다.

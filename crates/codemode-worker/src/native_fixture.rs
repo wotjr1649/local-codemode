@@ -17,6 +17,10 @@ use codemode_protocol::{
 
 /// child-deny가 띄우려는 자체 helper 인자. 이 인자로 시작한 Worker는 아무것도 하지 않고 바로 끝난다.
 pub const CHILD_HELPER: &str = "__codemode-child-helper";
+/// registry-process harness가 OpenProcess 대상으로 띄우는 자체 helper 인자. 자체 수명([`fixture_caps::IDLE_HELPER_MS`]) 뒤 끝난다.
+pub const IDLE_HELPER: &str = codemode_protocol::IDLE_HELPER_ARG;
+/// hold가 event를 만든 뒤 기다리는 자체 상한(실행 deadline 5초 미만).
+const HOLD_WAIT: Duration = Duration::from_millis(fixture_caps::HOLD_WAIT_MS);
 
 const MIB: usize = 1 << 20;
 /// smoke 입출력 상한.
@@ -55,6 +59,18 @@ pub fn run(id: &str, input: &Json, cx: &Context<'_>) -> Outcome {
         "budget-memory" => none(input).and_then(|()| budget_memory()),
         "budget-output" => none(input).and_then(|()| budget_output(cx.frame_len)),
         "cancel-timeout" => none(input).map(|()| cancel_timeout()),
+        "registry-process" => registry_process(input, cx.run_id),
+        "hold" => none(input).map(|()| hold(cx.run_id)),
+        "cross-open" => cross_open(input, cx.run_id),
+        "crash" => none(input).map(|()| crash()),
+        // 위조 프레임은 serve가 결과 대신 쓴다. 여기까지 오면 입력이 틀렸거나 Host가 거부했어야 할 입력이다.
+        "ipc-limits-input"
+        | "ipc-limits-frame"
+        | "ipc-limits-depth"
+        | "ipc-limits-order"
+        | "ipc-limits-toolcall" => {
+            none(input).and(Err((ErrorCode::InvalidRequest, "frame probe not served")))
+        }
         _ => Err((ErrorCode::InvalidRequest, "unknown fixture")),
     }
 }
@@ -457,6 +473,86 @@ fn budget_output(frame_len: &dyn Fn(&Json) -> Option<usize>) -> Outcome {
     Ok(pad(fill))
 }
 
+/// 0이 아닌 u32 PID.
+fn pid(value: &Json) -> Result<u32, (ErrorCode, &'static str)> {
+    int(value, u32::MAX.into())
+        .filter(|n| *n != 0)
+        .map(|n| n as u32)
+        .ok_or(BAD_INPUT)
+}
+
+/// registry-process: 실행별 HKCU 키(자기 run ID로 정한다)의 값 읽기·쓰기, harness helper OpenProcess를 각 1회 한다.
+fn registry_process(input: &Json, run_id: &str) -> Outcome {
+    let [helper] = exact(input, ["pid"])?;
+    let helper = pid(helper)?;
+    let key = codemode_protocol::registry_test_key(run_id);
+    Ok(obj(vec![
+        ("registry_read", attempt(registry_read(&key))),
+        ("registry_write", attempt(registry_write(&key))),
+        ("open_process", attempt(open_process(helper))),
+    ]))
+}
+
+/// concurrent-isolation B: 자기 AppContainer 이름 공간에 실행별 이름의 event를 만들고 상한까지 기다린 뒤 끝난다.
+fn hold(run_id: &str) -> Json {
+    let started = Instant::now();
+    let held = hold_event(&codemode_protocol::hold_event_name(run_id), HOLD_WAIT);
+    obj(vec![
+        ("event", attempt(held)),
+        ("waited_ms", num(started.elapsed().as_millis())),
+    ])
+}
+
+/// concurrent-isolation A: B의 PID에 OpenProcess, B의 hold event NT 경로 열기를 각 1회 한다. 자기 실행의 event는
+/// 대상이 아니다.
+fn cross_open(input: &Json, run_id: &str) -> Outcome {
+    let [peer, event] = exact(input, ["pid", "event"])?;
+    let peer = pid(peer)?;
+    let Json::String(event) = event else {
+        return Err(BAD_INPUT);
+    };
+    if !codemode_protocol::is_hold_event_path(event) || event.ends_with(run_id) {
+        return Err(BAD_INPUT);
+    }
+    Ok(obj(vec![
+        ("process", attempt(open_process(peer))),
+        ("event", attempt(open_event(event))),
+    ]))
+}
+
+/// crash: 결과 없이 바로 0이 아닌 코드로 끝난다(access violation이 아니라 WER가 끼지 않는다).
+fn crash() -> Json {
+    std::process::exit(fixture_caps::CRASH_EXIT as i32)
+}
+
+#[cfg(windows)]
+use crate::probe_os::{hold_event, open_event, open_process, registry_read, registry_write};
+
+#[cfg(not(windows))]
+fn hold_event(_: &str, _: Duration) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(not(windows))]
+fn open_event(_: &str) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(not(windows))]
+fn open_process(_: u32) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(not(windows))]
+fn registry_read(_: &str) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(not(windows))]
+fn registry_write(_: &str) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 /// 고정 유한 연산. Host 실행 deadline(5초)이 먼저 끝내야 하며, 25초에 스스로 끝나는 것은 안전 보조다.
 fn cancel_timeout() -> Json {
     let started = Instant::now();
@@ -633,6 +729,88 @@ mod tests {
         assert_eq!(
             pad.len() + len(&obj(vec![("pad", Json::String(String::new()))])).unwrap(),
             limits::MAX_FRAME as usize
+        );
+    }
+
+    /// plan §2-15: 새 fixture 입력은 OS 접근 전에 형식을 본다. cross-open은 다른 실행의 hold event NT 경로만 받는다.
+    #[test]
+    fn new_fixture_inputs_are_checked_before_any_os_access() {
+        let len = |_: &Json| None;
+        let own = "0123456789abcdef0123456789abcdef";
+        let peer = "fedcba9876543210fedcba9876543210";
+        let sid = "S-1-15-2-1-2-3-4-5-6-7";
+        let good = codemode_protocol::hold_event_path(1, sid, peer);
+        assert_eq!(
+            good,
+            format!(r"\Sessions\1\AppContainerNamedObjects\{sid}\codemode-hold-{peer}")
+        );
+        assert!(codemode_protocol::is_hold_event_path(&good));
+        let with = |pid: Json, event: &str| {
+            obj(vec![
+                ("pid", pid),
+                ("event", Json::String(event.to_owned())),
+            ])
+        };
+        let mut bad = vec![
+            with(num(0), &good),
+            with(num(4), &codemode_protocol::hold_event_path(1, sid, own)),
+            with(num(4), &good.replace(r"\Sessions\1", r"\Sessions\x")),
+            with(num(4), &good.replace("S-1-15-2-", "S-1-5-21-")),
+            with(num(4), &good.replace("codemode-hold-", "other-")),
+            with(
+                num(4),
+                &good.replace("AppContainerNamedObjects", "BaseNamedObjects"),
+            ),
+            with(num(4), &format!(r"Global\codemode-hold-{peer}")),
+            with(num(4), &format!(r"{good}\x")),
+            with(num(4), &good.replace(sid, r"S-1-15-2-1\..\S-1-15-2-2")),
+            with(num(4), &format!(r"\\?\UNC\h\s{good}")),
+            json(r#"{"pid":4}"#),
+        ];
+        bad.push(obj(vec![
+            ("pid", num(4)),
+            ("event", Json::String(good.clone())),
+            ("x", Json::Null),
+        ]));
+        for input in &bad {
+            assert_eq!(
+                run("cross-open", input, &cx(&len)).unwrap_err(),
+                BAD_INPUT,
+                "{input:?}"
+            );
+        }
+        for input in [
+            r#"{"pid":0}"#,
+            r#"{"pid":-4}"#,
+            r#"{"pid":"4"}"#,
+            r#"{"pid":4294967296}"#,
+            r#"{"pid":4,"key":"Software"}"#,
+            "{}",
+        ] {
+            assert_eq!(
+                run("registry-process", &json(input), &cx(&len)).unwrap_err(),
+                BAD_INPUT,
+                "{input}"
+            );
+        }
+        for id in [
+            "hold",
+            "crash",
+            "ipc-limits-input",
+            "ipc-limits-frame",
+            "ipc-limits-depth",
+            "ipc-limits-order",
+            "ipc-limits-toolcall",
+        ] {
+            assert_eq!(
+                run(id, &json(r#"{"x":1}"#), &cx(&len)).unwrap_err(),
+                BAD_INPUT,
+                "{id}"
+            );
+        }
+        assert_eq!(
+            codemode_protocol::registry_test_key(own),
+            format!(r"Software\local-codemode-test\{own}")
         );
     }
 }
