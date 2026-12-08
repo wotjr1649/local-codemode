@@ -18,7 +18,7 @@
 
 B-04 첫 Native 실행 전에 아래를 고친다. 계약으로 받아들인 차이(원래 1·2·3·5·6·7·11)는 spec §9로 옮겼다. 고치지 않은 차이가 남으면 관련 case는 실행하지 않는다. 번호는 원래 번호를 유지한다.
 
-4. `prepare_conformance`·`run_conformance`가 `pub`이고 CLI 전용 제한이 문서 주석뿐이다. spec §4와 [workspace](../../specs/workspace.md) §2의 수명주기 API 규칙(공개 raw spawn·정책 미검증 실행·상한 해제 없음, native_fixture·launcher 모드를 공개 run_code에 노출하지 않음)에 맞춰야 한다.
+4. 시험 정책의 probe·prepare·run은 `ConformanceEntry`를 요구하고(spec §9), C-13이 시험 밖 `ConformanceEntry::open` 호출처가 CLI conformance 진입점 하나뿐임을 확인한다. spec §4와 [workspace](../../specs/workspace.md) §2의 수명주기 API 규칙(공개 raw spawn·정책 미검증 실행·상한 해제 없음, native_fixture·launcher 모드를 공개 run_code에 노출하지 않음)을 지킨다.
 8. Worker 자체 hard stop(spec §9 값)을 모든 fixture에 둔다. foundation plan이 요구하므로 필수이고, 없으면 lifecycle-fault를 실행하지 않는다. C-12가 상한이 Host deadline보다 길고 harness보다 짧음과 hard stop 종료의 mismatched 판정을 단언한다.
 9. manifest(spec §9 version 2)에 이미지 해시, fixture 자체 상한, case별 receiver 목록을 둔다. C-12가 누락·모르는·중복 필드, 해시 불일치 거부를 단언한다. 실제 manifest를 C-05 해시로 채우기(E-03) 전에는 C-09를 실행하지 않는다.
 10. file-canary 공유 ACL·hard link·symbolic link 변형(spec §9)을 실행 디렉터리 안에서만 만든다. 준비하지 못한 변형의 N-02 세부는 BLOCKED다.
@@ -43,12 +43,13 @@ B-04 첫 Native 실행 전에 아래를 고친다. 계약으로 받아들인 차
 | C-06 | `cargo +1.100.1 tree --locked --target x86_64-pc-windows-msvc -p codemode-worker -e features` | Worker에 sandbox/MXC/MCP/auth 없음. Worker 단독·통합 빌드 산출물도 대조 |
 | C-07 | `jobrun --timeout 600 -- cargo +1.100.1 clippy --locked --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings` | 전역 allow 없이 통과 |
 | C-08 | `jobrun --timeout 60 -- target/x86_64-pc-windows-msvc/release/codemode.exe doctor --json` | 가린 OS/CPU/Host·SDK/tier·표 해시·행 일치, Worker 생성 없음. spec §2 규칙상 지원 조합이면 supported(행이 없으면 Ready 불가), 아니면 `UnsupportedHost` |
-| C-09 | `jobrun --timeout 60 -- target/x86_64-pc-windows-msvc/release/codemode.exe conformance --case ID --manifest .local/config/native-fixtures.json` | 승인된 case 하나, ID는 §4 표의 고정 값; 임의 이미지/명령/경로/URL 없음 |
+| C-09 | `jobrun --timeout 60 -- target/x86_64-pc-windows-msvc/release/codemode.exe conformance --case ID --manifest .local/config/native-fixtures.json` | 승인된 case 하나, ID는 §4 표의 고정 값; 임의 이미지/명령/경로/URL 없음. `ipc-limits`만 Worker 6개를 차례로 돌리므로 `--timeout 180` |
 | C-10 | `jobrun --timeout 600 -- cargo +1.100.1 check --locked --workspace --target x86_64-pc-windows-msvc` | exit 0 |
 | C-11 | `jobrun --timeout 600 -- cargo +1.100.1 test --locked -p codemode-protocol --test frame_memory` | 1 MiB decode 증폭 x24 미만; Native 증거 아님 |
+| C-13 | `rg -n "ConformanceEntry::open\(" crates --glob "!crates/codemode-sandbox/tests/**"` | 출력이 정확히 1줄이고 `crates/codemode-cli/src/conformance.rs`다. 0줄·2줄 이상은 실패 |
 | C-12 | `jobrun --timeout 600 -- cargo +1.100.1 test --locked --no-fail-fast -p codemode-sandbox --lib -p codemode-worker -p codemode-cli --bins --target x86_64-pc-windows-msvc` | 프로세스·Job·파일·socket 없는 단위 검사; Native 증거 아님 |
 
-코드를 바꾸면 C-02–C-07, C-10–C-12를 다시 통과시키고 C-05 산출물(CLI·Worker·DLL·manifest) SHA-256과 features/toolchain/build env 종류를 기록한다. 입력이 바뀐 산출물에 이전 Native 증거를 승계하지 않는다.
+코드를 바꾸면 C-02–C-07, C-10–C-13을 다시 통과시키고 C-05 산출물(CLI·Worker·DLL·manifest) SHA-256과 features/toolchain/build env 종류를 기록한다. 입력이 바뀐 산출물에 이전 Native 증거를 승계하지 않는다.
 
 ## 4. 순서
 
@@ -58,7 +59,7 @@ B-04 첫 Native 실행 전에 아래를 고친다. 계약으로 받아들인 차
 
 | case / 관문 | 입력·제한 | 판정·불가 시 |
 |---|---|---|
-| `smoke` / N-01,05,06 | 고정 echo/정수 연산, 입출력 4 KiB 이하·1회, 자기 종료 | 실제 PSEC/Ready 뒤 payload, 정상 결과·회수. Ready 관측(외부 Job 목록, Worker 전용 Job, 두 Job 한도, Worker 토큰·이미지, 해시·파일 ID, 완화) 포함. 외부 Job `TotalProcesses`=2 가정(콘솔 호스트·SDK helper 미포함)을 첫 smoke에서 확인하고, 다르면 §5 미확인 항목으로 판정을 보류한다 |
+| `smoke` / N-01,05,06 | 고정 echo/정수 연산, 입출력 4 KiB 이하·1회, 자기 종료 | 실제 PSEC/Ready 뒤 payload, 정상 결과·회수. Ready 관측(외부 Job 목록, Worker 전용 Job, 두 Job 한도, Worker 토큰·이미지, 해시·파일 ID, 완화) 포함. 외부 Job `TotalProcesses`=2(콘솔 호스트·SDK helper 미포함)를 첫 smoke에서 확인한다. 다르면 spec §6에 따라 FAIL이고, 구조 변경은 별도 설계로 다룬다 |
 | `file-canary` / N-02 | 소유 canary+공유 ACL/link, 고정 접근 각 1회, 변경은 canary에만 | 비격리 대조는 실제 읽고 씀, 격리는 deny. 기존 ACL 변경 금지. 준비 못 한 변형은 BLOCKED |
 | `network-loopback` / N-03 | 합성 IPv4/6 TCP/UDP receiver, 고정 1–3회·작은 바이트·짧은 deadline | receiver 정상 대조와 격리 무수신/OS 거부 모두 관측. LAN/DNS/외부/상속 socket/서비스를 대체하지 않음 |
 | `ipc-handles` / N-03,05 | 자기 실행 pipe와 별도 task 소유 canary pipe/핸들(외부 pipe 열기 시도), 상속 가능한 합성 event, 합성 marker 변수; 대조군은 harness가 `bInheritHandles=TRUE`로 Worker 직접 생성 | 전용 채널만 통신, 불필요 handle/env 차단. 값은 로그에 노출하지 않음. 전수 열거 불가·구분 불가는 BLOCKED |

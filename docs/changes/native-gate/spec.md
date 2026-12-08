@@ -83,7 +83,7 @@ N-01–N-09가 모두 PASS여야 M1로 전이하며, 필수 세부 시험 하나
 수용한 구현 차이(2026-12-08, plan §2에서 옮김):
 
 - 모듈 구성은 계약이 아니다. MXC 호출과 수명주기는 sandbox `windows/{launcher,process,job}.rs`가, 관문 표와 canary는 `gate.rs`·`canary.rs`가 맡는다.
-- Reap·CleanupReport의 `violation`은 회수 중 위반(§6의 launcher 선종료·같은 종료 시각·순서 판정 불가 등)을 기록하며 계약에 포함한다.
+- Reap·CleanupReport의 `violation`은 회수 시점에 문자 드라이브 집합이 probe 때와 달라졌는지(종류 변경·사라짐·읽기 실패)만 기록하며 계약에 포함한다. §6의 launcher 선종료·같은 종료 시각·순서 판정 불가는 `violation`이 아니라 실행 결과 `WorkerTerminated`로 드러난다. `violation=false`는 §6 순서 위반이 없었다는 증거가 아니다.
 - 하위 트리 DACL 재귀 검사는 관문 시험(smoke)에서만 한다. 상한은 25만 항목·깊이 64이고, 불완전하면 blocked라 행을 쓸 수 없다. 실행마다는 §5의 최상위 DACL 검사만 한다.
 - file-canary 시험 정책의 readonly 시험 경로 `ro`(AAP 쓰기 허용 합성 디렉터리)는 쓰기 차단 확인 대상이므로 실행별 최상위 DACL 검사에서 뺀다. P0 정책에는 이 경로가 없다.
 - 핸들 형식은 보고하지 않는다(문서화된 범용 API 없음). ipc-handles는 핸들 수·상속 목록·연결 대조로 판정한다.
@@ -92,8 +92,8 @@ N-01–N-09가 모두 PASS여야 M1로 전이하며, 필수 세부 시험 하나
 
 B-04 구현 결정(2026-12-08):
 
-- 동시 Worker 한도는 Sandbox가 살아 있는 Worker 수로 판정한다. 준비(Prepared)와 생성(Bootstrapping) 두 곳에서 Worker를 만들기 전에 `ResourceLimitExceeded`로 거부하고, 회수하지 않고 버린 Worker도 계속 센다(fail-closed). 한도는 P0 1이고 conformance 전용 동시 2 프로필은 `hold`·`cross-open` fixture에만 2다.
-- 시험 정책의 probe·prepare·run은 `ConformanceEntry` 값을 요구하고, CLI `conformance` 진입점만 그 값을 연다. crate 경계로는 다른 의존자의 호출을 막지 못하므로 의존 검사와 리뷰로 호출처를 하나로 유지한다.
+- 동시 Worker 한도는 Sandbox가 살아 있는 Worker 수로 판정한다. 준비(Prepared)와 생성(Bootstrapping) 두 곳에서 Worker를 만들기 전에 `ResourceLimitExceeded`로 거부하고, 회수하지 않고 버린 Worker도 계속 센다(fail-closed). 한도는 P0 1이고 conformance 전용 동시 2 프로필은 `hold`·`cross-open` fixture에만 2다. 회수가 한 번이라도 Verified가 아니면(Failed·Unknown) 그 Sandbox는 이후 모든 새 실행을 Worker 생성 전에 `CleanupFailed`로 거부한다(§6). conformance는 case마다 Sandbox 하나를 쓰므로 같은 case의 남은 fixture는 거부되어 mismatched가 된다.
+- 시험 정책의 probe·prepare·run은 `ConformanceEntry` 값을 요구하고, CLI `conformance` 진입점만 그 값을 연다. crate 경계로는 다른 의존자의 호출을 막지 못하므로, plan C-13이 시험 밖 호출처가 `codemode-cli` `conformance.rs` 하나뿐임을 확인한다. 호출처가 늘면 C-13이 실패한다.
 - launcher 실패는 stderr에 닫힌 목록의 코드 줄(`codemode-launcher error CODE`)만 내고, SDK·OS 상세는 `.local/runs/RUN_ID/launcher-diagnostic.txt`(새 파일만, 4 KiB 상한)에만 쓴다. doctor·conformance의 오류 필드는 가린 요약 코드다. harness는 회수 뒤 이 파일을 `.local/proofs/native-gate/runs/RUN_ID/`로 옮기고 실행 디렉터리를 지우며, 남은 실행 디렉터리는 mismatched다.
 - 모든 Worker fixture는 Host와 무관하게 27초 뒤 exit 14로 스스로 끝난다. Host 준비 10초+실행 5초+회수 5초와 cancel-timeout 자체 종료 25초보다 길고 harness 30초보다 짧다. hard stop으로 끝난 실행은 감독이 Worker를 끝내지 못한 것이므로 mismatched다.
 - fixture manifest는 version 2다. 최상위 `images`(CLI·Worker SHA-256), case별 고정 `receivers`, fixture별 정확한 `caps`를 요구하고 version 1과 모르는·중복 필드를 거부한다. fixture는 Worker 이미지에 컴파일되므로 fixture 해시는 Worker 이미지 해시다. 해시 불일치·누락은 probe 뒤 생성 전에 invalid(exit 2)로 끝낸다.
