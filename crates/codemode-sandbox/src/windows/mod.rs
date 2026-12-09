@@ -12,25 +12,34 @@ pub mod launcher;
 mod policy;
 mod process;
 mod runs;
+mod volumes;
 
-pub use canary::{IpcCanary, RegistryCanary, open_event_control, open_process_control};
+pub use canary::{IpcCanary, RegistryCanary, UncCanary, open_event_control, open_process_control};
 pub use gate::{Key, ProbeFacts, STALE_LATCH, append_stale, repo_root, stale_latched, stale_line};
 pub use grants::{
     GrantScan, MAX_DEPTH, MAX_KEYS, MAX_SERVICES, SERVICE_TOTAL, TOTAL, USER_SID,
     capability_grants, redact_user_sids,
 };
 pub use policy::{
-    APP_WRITABLE_DIRS, DENY_LIST_FILE, HOSTS_ENTRY, JUNCTION, LISTED_DENY_ENTRY, PROTECTED_CANARY,
-    SHARED_ACL_CANARY, SubtreeScan, container_aces, create_app_writable_dir, create_junction,
-    create_protected_canary, create_shared_acl_canary, dacl_entries, file_canary_deny_list,
-    listed_scan, reopened_roots, restrict_app_writable_dir, subtree_dacl_scan,
-    subtree_dacl_scan_until, subtree_scan_dir, windows_dir, worker_image,
+    APP_WRITABLE_DIRS, DENY_LIST_FILE, GRANTED_CANARY, HOSTS_ENTRY, JUNCTION, LISTED_DENY_ENTRY,
+    LONG_GRANTED_CANARY, PROTECTED_CANARY, SHARED_ACL_CANARY, SubtreeScan, VOLUME_JUNCTION,
+    container_aces, create_app_writable_dir, create_granted_canary, create_junction,
+    create_protected_canary, create_shared_acl_canary, create_volume_junction, dacl_entries,
+    file_canary_deny_list, listed_scan, reopened_roots, restrict_app_writable_dir,
+    subtree_dacl_scan, subtree_dacl_scan_until, subtree_scan_dir, windows_dir, worker_image,
 };
 pub use process::{
     HandleEntry, HandleProbe, TokenDetail, agentic_capability_sid, observe_process,
     process_parents, process_state, stop_recorded,
 };
-pub use runs::{RunDir, clean_stale_runs, create_run_dir};
+pub use runs::{
+    RunDir, clean_stale_runs, clean_stale_synthetic, create_run_dir, create_synthetic_dir,
+    remove_dir_if_empty,
+};
+pub use volumes::{
+    SyntheticParent, TEMP_LABEL, VolumeFacts, short_path, synthetic_parents_now, volume_device,
+    volume_facts, volume_guid_path,
+};
 
 use std::cell::OnceCell;
 use std::collections::BTreeSet;

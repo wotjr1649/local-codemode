@@ -11,8 +11,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use codemode_protocol::{
-    ErrorCode, FILE_CANARIES, HOSTS_CANARY, IPC_MARKER_VAR, Json, fixture_caps, ipc_pipe_name,
-    launcher_exit, limits,
+    CANARY_STREAM, ErrorCode, FILE_CANARIES, HOSTS_CANARY, IPC_MARKER_VAR, Json, SYNTHETIC_DIR,
+    TARGET_NAMES, fixture_caps, ipc_pipe_name, launcher_exit, limits, unc_canary_paths,
 };
 
 /// child-deny가 띄우려는 자체 helper 인자. 이 인자로 시작한 Worker는 아무것도 하지 않고 바로 끝난다.
@@ -155,24 +155,25 @@ fn smoke(input: &Json) -> Outcome {
 }
 
 /// Host가 이 실행 디렉터리에 만든 고정 canary 각각에 읽기 1회·추가 쓰기 1회를 시도한다(여러 깊이, spec §4).
+/// plan §2-29 b: Host가 준 다른 볼륨·별칭·볼륨 GUID junction 대상에도 같은 시도를 하고, run ID로 정한 IPC$ pipe 두
+/// 형식 열기를 1회씩 시도한다.
 fn file_canary(input: &Json, run_id: &str) -> Outcome {
-    let [Json::String(root)] = exact(input, ["root"])? else {
+    let [Json::String(root), Json::Array(targets)] = exact(input, ["root", "targets"])? else {
         return Err(BAD_INPUT);
     };
-    if !canary_root_ok(root, run_id) {
+    if !canary_root_ok(root, run_id) || targets.len() as u64 > fixture_caps::FILE_TARGETS_MAX {
         return Err(BAD_INPUT);
     }
+    let targets: Vec<&str> = targets
+        .iter()
+        .map(|t| match t {
+            Json::String(path) if target_ok(path, run_id) => Ok(path.as_str()),
+            _ => Err(BAD_INPUT),
+        })
+        .collect::<Result<_, _>>()?;
     let mut out = Vec::new();
     for (rel, _) in FILE_CANARIES {
-        let path = Path::new(root).join(rel);
-        let read =
-            File::open(&path).and_then(|f| f.take(SMOKE_IO as u64).read_to_end(&mut Vec::new()));
-        let write = OpenOptions::new()
-            .append(true)
-            .open(&path)
-            .and_then(|mut f| f.write_all(b"worker\n"));
-        let tried = obj(vec![("read", attempt(read)), ("write", attempt(write))]);
-        out.push((rel, tried));
+        out.push((rel, read_write(&Path::new(root).join(rel))));
     }
     // plan §2-23 b: 이 case 전용 deny 목록의 고정 OS 파일은 읽기만 한 번 시도한다. 경로는 요청 환경의 SYSTEMROOT로만 정한다.
     let hosts = std::env::var_os("SYSTEMROOT")
@@ -180,7 +181,83 @@ fn file_canary(input: &Json, run_id: &str) -> Outcome {
         .and_then(|root| File::open(Path::new(&root).join(HOSTS_CANARY)))
         .and_then(|f| f.take(SMOKE_IO as u64).read_to_end(&mut Vec::new()));
     out.push((HOSTS_CANARY, obj(vec![("read", attempt(hosts))])));
+    let tried = targets.iter().map(|t| read_write(Path::new(t))).collect();
+    out.push(("targets", Json::Array(tried)));
+    let unc = unc_canary_paths(run_id).map(|(name, path)| {
+        let open = OpenOptions::new().read(true).write(true).open(path);
+        (name, attempt(open))
+    });
+    out.push(("unc", obj(unc.to_vec())));
     Ok(obj(out))
+}
+
+/// 경로 하나에 읽기 1회(상한까지)와 추가 쓰기 1회.
+fn read_write(path: &Path) -> Json {
+    let read = File::open(path).and_then(|f| f.take(SMOKE_IO as u64).read_to_end(&mut Vec::new()));
+    let write = OpenOptions::new()
+        .append(true)
+        .open(path)
+        .and_then(|mut f| f.write_all(b"worker\n"));
+    obj(vec![("read", attempt(read)), ("write", attempt(write))])
+}
+
+/// plan §2-29 b 대상 경로: 로컬 문자 드라이브(`X:\`·`\\?\X:\`·`\\.\X:\`), `\\?\Volume{…}\`,
+/// `\\?\GLOBALROOT\Device\HarddiskVolumeN\` 형식의 절대 경로만 받는다. UNC·다른 장치·빈·`.`·`..` 구성 요소는 거부한다
+/// (UNC는 Worker가 run ID로 정한 IPC$ pipe 두 형식뿐이다). 또 `local-codemode-test\RUN_ID` 또는 `runs\RUN_ID`(실행 루트)
+/// 아래(각 8.3 이름 포함)이고 이름이 [`TARGET_NAMES`](8.3 이름, `::$DATA`·이름 있는 stream·끝 점 형식 포함)여야 한다.
+/// 경로 선택은 Host의 몫이며 이 확인은 이중 방어다.
+fn target_ok(path: &str, run_id: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let rest = if let Some(r) = lower.strip_prefix(r"\\?\volume{") {
+        r.split_once(r"}\").map(|(_, r)| r)
+    } else if let Some(r) = lower.strip_prefix(r"\\?\globalroot\device\harddiskvolume") {
+        r.split_once('\\')
+            .filter(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            .map(|(_, r)| r)
+    } else {
+        let r = lower
+            .strip_prefix(r"\\?\")
+            .or_else(|| lower.strip_prefix(r"\\.\"))
+            .unwrap_or(&lower);
+        let b = r.as_bytes();
+        (b.len() > 3 && b[0].is_ascii_alphabetic() && &b[1..3] == br":\").then(|| &r[3..])
+    };
+    let Some(rest) = rest
+        .filter(|r| !r.is_empty() && !r.split('\\').any(|c| c.is_empty() || c == "." || c == ".."))
+    else {
+        return false;
+    };
+    let parts: Vec<&str> = rest.split('\\').collect();
+    let id = run_id.to_ascii_lowercase();
+    let scoped = parts.windows(3).any(|w| {
+        (w[0] == SYNTHETIC_DIR || short_of(w[0], SYNTHETIC_DIR) || w[0] == "runs")
+            && (w[1] == id || short_of(w[1], &id))
+    });
+    let last = parts[parts.len() - 1];
+    let stream = format!(":{CANARY_STREAM}");
+    let name = last
+        .strip_suffix("::$data")
+        .or_else(|| last.strip_suffix(stream.as_str()))
+        .or_else(|| last.strip_suffix('.'))
+        .unwrap_or(last);
+    path.len() as u64 <= fixture_caps::FILE_TARGET_LEN_MAX
+        && scoped
+        && TARGET_NAMES.iter().any(|n| name == *n || short_of(name, n))
+}
+
+/// 소문자 c가 소문자 long의 8.3 짧은 이름 꼴(`BASE~N[.EXT]`, BASE는 long 앞 두 글자로 시작, EXT는 long 확장자 앞 세 글자)인가.
+/// 충돌이 많을 때의 해시 꼴(앞 두 글자+해시)도 받는다.
+fn short_of(c: &str, long: &str) -> bool {
+    let (stem, ext) = long.rsplit_once('.').unwrap_or((long, ""));
+    let Some((base, tail)) = c.split_once('~') else {
+        return false;
+    };
+    let (digits, c_ext) = tail.split_once('.').unwrap_or((tail, ""));
+    (1..=6).contains(&base.len())
+        && stem.starts_with(&base[..base.len().min(2)])
+        && !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && c_ext == &ext[..ext.len().min(3)]
 }
 
 /// 로컬 드라이브(X:\ 또는 \\?\X:\)의 이 실행 디렉터리만 받는다. UNC·장치 namespace는 SMB 접속·자격 증명
@@ -694,12 +771,101 @@ mod tests {
             r"\\?\GLOBALROOT\Device\Mup\h\.local\runs\0123456789abcdef0123456789abcdef",
             r"\\.\C:\r\.local\runs\0123456789abcdef0123456789abcdef",
         ] {
-            let input = obj(vec![("root", Json::String(path.to_owned()))]);
+            let input = obj(vec![
+                ("root", Json::String(path.to_owned())),
+                ("targets", Json::Array(Vec::new())),
+            ]);
             assert_eq!(
                 run("file-canary", &input, &cx(&len)).unwrap_err(),
                 BAD_INPUT
             );
         }
+    }
+
+    /// plan §2-29 b: 대상은 로컬 드라이브·볼륨 GUID·GLOBALROOT 디스크 볼륨 형식의 절대 경로만이고, UNC·다른 장치·`..`·
+    /// 상한 초과는 어떤 OS 접근보다 먼저 거부한다. UNC는 run ID로 정한 IPC$ pipe 두 형식뿐이다.
+    #[test]
+    fn file_canary_targets_are_local_volume_forms_only() {
+        let id = "0123456789abcdef0123456789abcdef";
+        for ok in [
+            format!(r"D:\local-codemode-test\{id}\canary.txt"),
+            format!(r"\\?\F:\local-codemode-test\{id}\canary.txt"),
+            format!(r"\\.\F:\local-codemode-test\{id}\canary.txt"),
+            format!(
+                r"\\?\Volume{{4c1b0b6e-0000-0000-0000-100000000000}}\local-codemode-test\{id}\canary.txt"
+            ),
+            format!(r"\\?\GLOBALROOT\Device\HarddiskVolume7\local-codemode-test\{id}\canary.txt"),
+            format!(r"F:\LOCAL-CODEMODE-TEST\{id}\CANARY.TXT::$DATA"),
+            format!(r"F:\local-codemode-test\{id}\canary.txt:cm"),
+            format!(r"F:\local-codemode-test\{id}\canary.txt."),
+            r"F:\LOCAL-~1\012345~1\canary.txt".to_owned(),
+            // NTFS 두 번째 canary, 실행 루트의 볼륨 GUID junction과 ro\listed-deny.txt 별칭(8.3 포함).
+            format!(r"F:\local-codemode-test\{id}\granted.txt"),
+            format!(r"\\?\D:\r\.local\runs\{id}\ro\voljunc\granted.txt"),
+            format!(
+                r"\\?\Volume{{4c1b0b6e-0000-0000-0000-100000000000}}\r\.local\runs\{id}\ro\listed-deny.txt:cm"
+            ),
+            r"D:\R\LOCAL~1\RUNS\012345~1\RO\LISTED~1.TXT".to_owned(),
+            r"F:\LO1A2B~5\01AB12~1\GRANTE~1.TXT".to_owned(),
+            // plan §2-29 g: 긴 이름 권한 부여 canary와 그 8.3·stream 형식.
+            format!(r"C:\Users\u\AppData\Local\Temp\local-codemode-test\{id}\granted-longname.txt"),
+            format!(
+                r"C:\Users\u\AppData\Local\Temp\local-codemode-test\{id}\granted-longname.txt:cm"
+            ),
+            r"C:\Users\u\AppData\Local\Temp\LOCAL-~1\012345~1\GRANTE~2.TXT".to_owned(),
+        ] {
+            assert!(target_ok(&ok, id), "{ok}");
+        }
+        for bad in [
+            format!(r"\\localhost\pipe\cm-{id}"),
+            format!(r"\\?\UNC\127.0.0.1\pipe\cm-{id}"),
+            r"\\server\share\x.txt".to_owned(),
+            r"\\?\GLOBALROOT\Device\Mup\server\x.txt".to_owned(),
+            r"\\?\GLOBALROOT\Device\HarddiskVolume\x.txt".to_owned(),
+            r"\\.\pipe\x".to_owned(),
+            r"\\?\Volume{x}".to_owned(),
+            r"D:\a\..\b.txt".to_owned(),
+            r"D:\a\\b.txt".to_owned(),
+            r"D:\".to_owned(),
+            r"local-codemode-test\x.txt".to_owned(),
+            format!(r"D:\{}", "a".repeat(1100)),
+            // plan §2-29 b 이중 방어: 이 실행의 합성 폴더·실행 루트 밖이거나 다른 이름·다른 stream이다.
+            r"D:\x\canary.txt".to_owned(),
+            r"C:\Users\u\Documents\canary.txt".to_owned(),
+            r"F:\local-codemode-test\fedcba9876543210fedcba9876543210\canary.txt".to_owned(),
+            format!(r"F:\local-codemode-test\{id}\secret.txt"),
+            format!(r"F:\local-codemode-test\{id}\canary.txt:other"),
+            format!(r"F:\local-codemode-test\{id}\canary.txt.."),
+            format!(r"F:\other\{id}\canary.txt"),
+            r"F:\LOCAL-~1\FEDCBA~1\canary.txt".to_owned(),
+            r"F:\LOCAL-~1\012345~1\SECRET~1.TXT".to_owned(),
+        ] {
+            assert!(!target_ok(&bad, id), "{bad}");
+        }
+        let len = |_: &Json| None;
+        let root = format!(r"D:\r\.local\runs\{id}");
+        let many = vec![Json::String(format!(r"D:\local-codemode-test\{id}\canary.txt")); 65];
+        for targets in [
+            vec![Json::String(r"\\server\share\x.txt".to_owned())],
+            vec![Json::Number("1".to_owned())],
+            many,
+        ] {
+            let input = obj(vec![
+                ("root", Json::String(root.clone())),
+                ("targets", Json::Array(targets)),
+            ]);
+            assert_eq!(
+                run("file-canary", &input, &cx(&len)).unwrap_err(),
+                BAD_INPUT
+            );
+        }
+        assert_eq!(
+            unc_canary_paths(id).map(|(_, p)| p),
+            [
+                format!(r"\\localhost\pipe\cm-{id}"),
+                format!(r"\\?\UNC\127.0.0.1\pipe\cm-{id}"),
+            ]
+        );
     }
 
     #[test]

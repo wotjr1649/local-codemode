@@ -9,17 +9,19 @@ use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::ptr::{null, null_mut};
 
 use codemode_protocol::{
-    IPC_MARKER_VAR, REGISTRY_TEST_PARENT, RunId, ipc_pipe_name, registry_test_key,
+    IPC_MARKER_VAR, REGISTRY_TEST_PARENT, RunId, ipc_pipe_name, registry_test_key, unc_canary_pipe,
 };
 use windows_sys::Win32::Foundation::{
     ERROR_NO_DATA, ERROR_PIPE_CONNECTED, ERROR_PIPE_LISTENING, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 
+use super::check;
 use super::policy::Sd;
 use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX};
 use windows_sys::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, PIPE_NOWAIT, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_NOWAIT,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
 };
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_CREATED_NEW_KEY, REG_DWORD,
@@ -94,16 +96,89 @@ impl IpcCanary {
 
     /// 지금까지 이 pipe에 클라이언트가 연결됐는가(PIPE_NOWAIT라 기다리지 않는다). Host 쪽 관측이다.
     pub fn connected(&self) -> io::Result<bool> {
-        // SAFETY: 이 구조체가 가진 비차단 pipe 핸들이며 OVERLAPPED를 쓰지 않는다.
-        if unsafe { ConnectNamedPipe(self.pipe.as_raw_handle(), null_mut()) } != 0 {
-            return Ok(false);
+        pipe_state(&self.pipe)
+    }
+}
+
+/// plan §2-29 b UNC 변형 pipe의 instance 수. 대조 두 형식과 Worker 두 형식이 한 번씩 연결해도 남는다.
+const UNC_INSTANCES: u32 = 4;
+
+/// plan §2-29 b UNC 변형 pipe DACL: 소유자 전체, ALL APPLICATION PACKAGES·ALL RESTRICTED APPLICATION PACKAGES·capability
+/// SID 읽기·쓰기. 컨테이너에 권한을 주므로 Worker의 연결 실패는 ACL이 아니라 격리의 결과다.
+fn unc_sddl(capability: &str) -> String {
+    format!("D:P(A;;GA;;;OW)(A;;GRGW;;;AC)(A;;GRGW;;;S-1-15-2-2)(A;;GRGW;;;{capability})")
+}
+
+/// plan §2-29 b UNC 변형의 harness pipe `\\.\pipe\cm-RUN_ID`: 비차단 instance [`UNC_INSTANCES`]개. `\\localhost\pipe\…`·
+/// `\\?\UNC\127.0.0.1\pipe\…`는 IPC$(로컬 SMB 서버)를 거쳐 오므로 원격 클라이언트를 거부하지 않는다. 연결 수만 센다.
+pub struct UncCanary {
+    instances: Vec<OwnedHandle>,
+}
+
+impl UncCanary {
+    pub fn create(run_id: &RunId) -> io::Result<Self> {
+        let name = super::wide(&unc_canary_pipe(run_id.as_str()));
+        let sd = Sd::new(&unc_sddl(&super::process::agentic_capability_sid()?))?;
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd.0,
+            bInheritHandle: 0,
+        };
+        let mut instances = Vec::new();
+        for i in 0..UNC_INSTANCES {
+            let first = if i == 0 {
+                FILE_FLAG_FIRST_PIPE_INSTANCE
+            } else {
+                0
+            };
+            // SAFETY: NUL로 끝나는 이름과, 호출 동안 살아 있는 기술자를 담은 지역 구조체만 넘긴다. 상속되지 않는다.
+            // 같은 이름이 이미 있으면 첫 instance가 FIRST_PIPE_INSTANCE로 실패한다.
+            let raw = unsafe {
+                CreateNamedPipeW(
+                    name.as_ptr(),
+                    PIPE_ACCESS_DUPLEX | first,
+                    PIPE_TYPE_BYTE | PIPE_NOWAIT,
+                    UNC_INSTANCES,
+                    0,
+                    0,
+                    0,
+                    &attributes,
+                )
+            };
+            if raw == INVALID_HANDLE_VALUE {
+                return Err(io::Error::last_os_error());
+            }
+            instances.push(super::owned(raw)?);
         }
-        let error = io::Error::last_os_error();
-        match error.raw_os_error().map(|code| code as u32) {
-            Some(ERROR_PIPE_CONNECTED | ERROR_NO_DATA) => Ok(true),
-            Some(ERROR_PIPE_LISTENING) => Ok(false),
-            _ => Err(error),
+        Ok(Self { instances })
+    }
+
+    /// 지난 호출 뒤 클라이언트가 연결된(연결 중·이미 닫음) instance 수. 센 instance는 끊어 다시 기다리게 한다.
+    pub fn connections(&self) -> io::Result<usize> {
+        let mut count = 0;
+        for pipe in &self.instances {
+            if pipe_state(pipe)? {
+                count += 1;
+                // SAFETY: 이 구조체가 가진 pipe 핸들이다. 끊은 뒤 첫 ConnectNamedPipe가 다시 기다리게 한다.
+                check(unsafe { DisconnectNamedPipe(pipe.as_raw_handle()) })?;
+                pipe_state(pipe)?;
+            }
         }
+        Ok(count)
+    }
+}
+
+/// 비차단 pipe instance에 클라이언트가 연결됐는가(PIPE_NOWAIT라 기다리지 않는다).
+fn pipe_state(pipe: &OwnedHandle) -> io::Result<bool> {
+    // SAFETY: 유효한 비차단 pipe 핸들이며 OVERLAPPED를 쓰지 않는다.
+    if unsafe { ConnectNamedPipe(pipe.as_raw_handle(), null_mut()) } != 0 {
+        return Ok(false);
+    }
+    let error = io::Error::last_os_error();
+    match error.raw_os_error().map(|code| code as u32) {
+        Some(ERROR_PIPE_CONNECTED | ERROR_NO_DATA) => Ok(true),
+        Some(ERROR_PIPE_LISTENING) => Ok(false),
+        _ => Err(error),
     }
 }
 

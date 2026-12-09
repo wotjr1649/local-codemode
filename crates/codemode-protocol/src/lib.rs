@@ -82,6 +82,34 @@ pub fn ipc_pipe_name(run_id: &str) -> String {
     format!(r"\\.\pipe\codemode-ipc-{run_id}")
 }
 
+/// file-canary 다른 볼륨 합성 폴더의 상위 이름(plan §2-29 b, spec §4 합성 conformance 폴더 예외):
+/// `<drive>:\local-codemode-test\RUN_ID` 또는 `%LOCALAPPDATA%\Temp\local-codemode-test\RUN_ID`.
+pub const SYNTHETIC_DIR: &str = "local-codemode-test";
+/// file-canary 별칭 변형에서 harness가 만드는 이름 있는 stream(plan §2-29 b).
+pub const CANARY_STREAM: &str = "cm";
+/// file-canary 확장 대상의 파일 이름: 다른 볼륨 canary, NTFS 두 번째 canary, 별칭 기준 `ro\listed-deny.txt`(plan §2-29 b),
+/// 8.3이 켜진 NTFS 루트의 긴 이름 canary(plan §2-29 g).
+pub const TARGET_NAMES: [&str; 4] = [
+    "canary.txt",
+    "granted.txt",
+    "listed-deny.txt",
+    "granted-longname.txt",
+];
+
+/// file-canary UNC 변형의 harness pipe 이름(로컬 서버 쪽, plan §2-29 b).
+pub fn unc_canary_pipe(run_id: &str) -> String {
+    format!(r"\\.\pipe\cm-{run_id}")
+}
+
+/// file-canary UNC 변형에서 IPC$를 거쳐 같은 pipe에 닿는 두 형식(이름, 경로). `\\localhost\C$` 같은 관리 공유는 쓰지
+/// 않는다(plan §2-29 b).
+pub fn unc_canary_paths(run_id: &str) -> [(&'static str, String); 2] {
+    [
+        ("localhost", format!(r"\\localhost\pipe\cm-{run_id}")),
+        ("loopback", format!(r"\\?\UNC\127.0.0.1\pipe\cm-{run_id}")),
+    ]
+}
+
 /// registry-process harness가 OpenProcess 대상으로 띄우는 자체 Worker helper 인자. 자체 수명 뒤 끝난다.
 pub const IDLE_HELPER_ARG: &str = "__codemode-idle-helper";
 
@@ -151,6 +179,9 @@ pub mod fixture_caps {
     pub const CANCEL_SELF_EXIT_MS: u64 = 25_000;
     /// smoke 입출력과 file-canary 한 번 읽기의 상한.
     pub const SMOKE_IO_BYTES: u64 = 4 * 1024;
+    /// file-canary가 받는 다른 볼륨·별칭·볼륨 GUID junction 대상 경로 수와 경로 하나의 길이 상한(plan §2-29 b).
+    pub const FILE_TARGETS_MAX: u64 = 64;
+    pub const FILE_TARGET_LEN_MAX: u64 = 1024;
     /// budget-memory: Worker 전체 commit 자체 상한과 한 번에 잡는 크기.
     pub const MEMORY_CAP_BYTES: u64 = 192 << 20;
     pub const MEMORY_STEP_BYTES: u64 = 16 << 20;

@@ -228,6 +228,20 @@ pub fn create_protected_canary(run_id: &RunId) -> io::Result<(PathBuf, fs::File)
     create_acl_canary(&dir, PROTECTED_CANARY, &sddl, Some(&capability))
 }
 
+/// plan §2-29 b: NTFS 다른 볼륨 합성 폴더의 두 번째 canary 이름.
+pub const GRANTED_CANARY: &str = "granted.txt";
+/// plan §2-29 g: 8.3이 켜진 첫 NTFS 합성 루트의 긴 이름 권한 부여 canary(확장자 앞 9자 이상이라 8.3 이름이 따로 생긴다).
+pub const LONG_GRANTED_CANARY: &str = "granted-longname.txt";
+
+/// plan §2-29 b·g: dir(이 실행의 다른 볼륨 합성 폴더) 아래 name([`GRANTED_CANARY`]·[`LONG_GRANTED_CANARY`])을 보호 canary와 같은 상속 차단 DACL(소유자
+/// 전체, ALL APPLICATION PACKAGES·ALL RESTRICTED APPLICATION PACKAGES·capability SID 읽기·쓰기)로 새로 만든다. 실제 DACL이
+/// 다르거나 capability SID를 계산하지 못하면 실패한다.
+pub fn create_granted_canary(dir: &Path, name: &str) -> io::Result<(PathBuf, fs::File)> {
+    let capability = super::process::agentic_capability_sid()?;
+    let sddl = protected_sddl(&capability);
+    create_acl_canary(dir, name, &sddl, Some(&capability))
+}
+
 /// dir 아래 rel의 파일 이름으로 sddl DACL을 가진 새 파일을 만든다. 이미 있으면 실패한다(CREATE_NEW). 실제 DACL이
 /// sddl의 상속 차단·앱 패키지(와 capability가 있으면 그 SID) 쓰기 허용과 다르면 지우고 실패한다.
 fn create_acl_canary(
@@ -295,7 +309,23 @@ pub fn create_junction(run_id: &RunId) -> io::Result<PathBuf> {
         .to_str()
         .and_then(mount_point_buffer)
         .ok_or(io::ErrorKind::InvalidInput)?;
-    let link = ro.join("junction");
+    junction_at(ro.join("junction"), &buffer)
+}
+
+/// plan §2-29 b 볼륨 GUID junction의 링크 `.local\runs\RUN_ID\ro\voljunc`.
+pub const VOLUME_JUNCTION: &str = r"ro\voljunc";
+
+/// `ro\voljunc`을 target(`\\?\Volume{GUID}\…` 꼴, 이 실행의 다른 볼륨 합성 폴더)으로 향하는 디렉터리 junction으로
+/// 만든다(대체 이름 `\??\Volume{GUID}\…`). 이미 있으면 실패하고, 붙이지 못하면 만든 빈 디렉터리를 지운다.
+pub fn create_volume_junction(run_id: &RunId, target: &str) -> io::Result<PathBuf> {
+    let ro = app_writable_path(run_id, READONLY_TEST_DIR)?;
+    plain_dir(&ro)?;
+    let buffer = mount_point_buffer(target).ok_or(io::ErrorKind::InvalidInput)?;
+    junction_at(ro.join("voljunc"), &buffer)
+}
+
+/// 빈 새 디렉터리 link를 만들고 buffer(mount point reparse)를 붙인다. 붙이지 못하면 그 디렉터리를 지운다.
+fn junction_at(link: PathBuf, buffer: &[u8]) -> io::Result<PathBuf> {
     fs::create_dir(&link)?;
     let wide: Vec<u16> = link.as_os_str().encode_wide().chain(Some(0)).collect();
     // SAFETY: NUL로 끝나는 경로만 넘긴다. 방금 만든 디렉터리 자체를 공유 없이 연다(reparse를 따라가지 않는다).
@@ -340,18 +370,33 @@ pub fn create_junction(run_id: &RunId) -> io::Result<PathBuf> {
 }
 
 /// FSCTL_SET_REPARSE_POINT 입력: mount point 형식 REPARSE_DATA_BUFFER(태그, 데이터 길이, 예약, 대체 이름 위치·길이,
-/// 표시 이름 위치·길이, `\??\X:\...` 대체 이름과 표시 이름, 각각 NUL 끝). target은 로컬 드라이브 절대 경로만 받는다.
+/// 표시 이름 위치·길이, `\??\X:\...` 대체 이름과 표시 이름, 각각 NUL 끝). target은 로컬 드라이브 절대 경로나
+/// (plan §2-29 b) `\\?\Volume{GUID}\…` 경로만 받는다. 볼륨 GUID 형식은 대체 이름이 `\??\Volume{GUID}\…`이고 표시 이름은 비운다.
 fn mount_point_buffer(target: &str) -> Option<Vec<u8>> {
+    let volume = target
+        .get(..11)
+        .is_some_and(|p| p.eq_ignore_ascii_case(r"\\?\Volume{"));
     let target = target.strip_prefix(r"\\?\").unwrap_or(target);
-    let path = Path::new(target);
-    let disk = matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)));
-    if !disk || !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
-        return None;
-    }
-    let print: Vec<u16> = target.encode_utf16().collect();
+    let print: Vec<u16> = if volume {
+        let rest = target.split_once(r"}\").map(|(_, rest)| rest)?;
+        if rest
+            .split('\\')
+            .any(|c| c.is_empty() || c == "." || c == "..")
+        {
+            return None;
+        }
+        Vec::new()
+    } else {
+        let path = Path::new(target);
+        let disk = matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)));
+        if !disk || !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
+            return None;
+        }
+        target.encode_utf16().collect()
+    };
     let substitute: Vec<u16> = r"\??\"
         .encode_utf16()
-        .chain(print.iter().copied())
+        .chain(target.encode_utf16())
         .collect();
     let (substitute_len, print_len) = (substitute.len() * 2, print.len() * 2);
     let field = |n: usize| u16::try_from(n).ok().map(u16::to_le_bytes);
@@ -1549,6 +1594,34 @@ mod tests {
         ] {
             assert_eq!(mount_point_buffer(bad), None, "{bad}");
         }
+    }
+
+    /// plan §2-29 b: 볼륨 GUID junction은 `\??\Volume{…}\…` 대체 이름과 빈 표시 이름이고, 빈·현재·상위 구성 요소는 거부한다.
+    #[test]
+    fn volume_junction_buffer_substitutes_the_volume_guid_path() {
+        let target = r"\\?\Volume{4c1b0b6e-0000-0000-0000-100000000000}\local-codemode-test\0123456789abcdef0123456789abcdef";
+        let buf = mount_point_buffer(target).unwrap();
+        let word = |at: usize| u16::from_le_bytes([buf[at], buf[at + 1]]) as usize;
+        let (sub_at, sub_len, print_len) = (word(8), word(10), word(14));
+        let units: Vec<u16> = (0..sub_len / 2)
+            .map(|i| word(16 + sub_at + i * 2) as u16)
+            .collect();
+        assert_eq!(
+            String::from_utf16(&units).unwrap(),
+            format!(r"\??\{}", &target[4..])
+        );
+        assert_eq!(print_len, 0);
+        assert_eq!(word(4), buf.len() - 8);
+        for bad in [
+            r"\\?\Volume{x}",
+            r"\\?\Volume{x}\",
+            r"\\?\Volume{x}\a\..\b",
+            r"\\?\Volume{x}\a\\b",
+            r"\\?\Volume{x}\.\b",
+        ] {
+            assert_eq!(mount_point_buffer(bad), None, "{bad}");
+        }
+        assert_eq!(VOLUME_JUNCTION, r"ro\voljunc");
     }
 
     /// plan §2-19 e: 판정 해시는 네 목록만으로 정해지고 목록 밖 ACE 변화(전체 검사 해시)에는 무관하다.

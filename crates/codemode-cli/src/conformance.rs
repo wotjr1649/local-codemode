@@ -18,23 +18,27 @@ use std::time::Duration;
 use std::time::Instant;
 
 use codemode_protocol::{
-    CancelReason, Cleanup, Envelope, ErrorBody, ErrorCode, ExecutionResult, FILE_CANARIES,
-    FrameReader, HOSTS_CANARY, HostSession, IDLE_HELPER_ARG, IPC_MARKER_VAR, Json, Message,
-    Payload, Profile, ProfileId, READONLY_TEST_DIR, RunId, RunStatus, Side, Stage, WireError,
-    decode, encode, fixture_caps, hold_event_path, limits, parse, write_frame,
+    CANARY_STREAM, CancelReason, Cleanup, Envelope, ErrorBody, ErrorCode, ExecutionResult,
+    FILE_CANARIES, FrameReader, HOSTS_CANARY, HostSession, IDLE_HELPER_ARG, IPC_MARKER_VAR, Json,
+    Message, Payload, Profile, ProfileId, READONLY_TEST_DIR, RunId, RunStatus, SYNTHETIC_DIR, Side,
+    Stage, WireError, decode, encode, fixture_caps, hold_event_path, limits, parse,
+    unc_canary_paths, write_frame,
 };
 use codemode_sandbox::windows::launcher::{JobChild, spawn_in_job};
 use codemode_sandbox::windows::{
-    APP_WRITABLE_DIRS, HandleEntry, IpcCanary, JUNCTION, PROTECTED_CANARY, ProbeFacts, ReadyChecks,
-    ReapDetail, RegistryCanary, RunDir, SHARED_ACL_CANARY, STAGES, STALE_LATCH, StageEvent,
-    SubtreeScan, TokenDetail, WindowsBackend, WindowsWorker, WorkerOutput, app_container_moniker,
-    app_container_names, available_commit, clean_stale_runs, container_aces,
-    create_app_writable_dir, create_junction, create_protected_canary, create_run_dir,
-    create_shared_acl_canary, dacl_entries, file_canary_deny_list, listed_scan, new_run_id,
-    observe_process, open_event_control, open_process_control, parse_stage_line, process_parents,
-    process_state, redact_io, redact_user_sids, registry_test_keys, reopened_roots, repo_root,
-    restrict_app_writable_dir, stale_latched, stop_recorded, subtree_dacl_scan_until,
-    subtree_scan_dir, windows_dir, worker_image,
+    APP_WRITABLE_DIRS, GRANTED_CANARY, HandleEntry, IpcCanary, JUNCTION, LONG_GRANTED_CANARY,
+    PROTECTED_CANARY, ProbeFacts, ReadyChecks, ReapDetail, RegistryCanary, RunDir,
+    SHARED_ACL_CANARY, STAGES, STALE_LATCH, StageEvent, SubtreeScan, SyntheticParent, TEMP_LABEL,
+    TokenDetail, UncCanary, VOLUME_JUNCTION, VolumeFacts, WindowsBackend, WindowsWorker,
+    WorkerOutput, app_container_moniker, app_container_names, available_commit, clean_stale_runs,
+    clean_stale_synthetic, container_aces, create_app_writable_dir, create_granted_canary,
+    create_junction, create_protected_canary, create_run_dir, create_shared_acl_canary,
+    create_synthetic_dir, create_volume_junction, dacl_entries, file_canary_deny_list, listed_scan,
+    new_run_id, observe_process, open_event_control, open_process_control, parse_stage_line,
+    process_parents, process_state, redact_io, redact_user_sids, registry_test_keys,
+    remove_dir_if_empty, reopened_roots, repo_root, restrict_app_writable_dir, short_path,
+    stale_latched, stop_recorded, subtree_dacl_scan_until, subtree_scan_dir, synthetic_parents_now,
+    volume_device, volume_facts, volume_guid_path, windows_dir, worker_image,
 };
 use codemode_sandbox::windows::{control, demote};
 use codemode_sandbox::{
@@ -311,7 +315,7 @@ pub fn run(case: &str, manifest: &str) -> ExitCode {
     // 있으면 아무것도 만들기 전에 멈추고 보고만 한다.
     let sample_host = case.id == "lifecycle-fault-host";
     let admit = || admitted(io::stdin(), HARNESS_CAP);
-    match host_start(sample_host, admit, clean_stale_runs, orphans) {
+    match host_start(sample_host, admit, clean_runs, orphans) {
         Ok(removed) => {
             let _ = STALE_RUNS.set(removed);
         }
@@ -1173,6 +1177,12 @@ fn blocked_subitems(case: &Case, runs: &[Json]) -> Vec<&'static str> {
             if runs.iter().any(unlisted) {
                 items.push(RO_UNLISTED_ITEM);
             }
+            // plan §2-29 b: 준비 못 함·ACL 없는 볼륨 없음·대조 실패·5가 아닌 거부·UNC 대조 불성립은 blocked다.
+            for item in runs.iter().flat_map(extension_items) {
+                if !items.contains(&item) {
+                    items.push(item);
+                }
+            }
             items
         }
         // plan §2-20 h: 협조 Worker가 유예 끝에 살아 있어 Host가 정지 순서로 끝냈으면 Cancel 전달은 증명되지 않는다.
@@ -1279,6 +1289,9 @@ fn limitations(case_id: &str) -> &'static [&'static str] {
         ],
         "file-canary" => &[
             "the directory junction shows name-surrogate reparse resolution; file-level reparse differences of a file symlink are not covered",
+            "UNC covers only the IPC$ named pipe of the local SMB server; a real SMB file share is an accepted residual risk (spec §4, 2026-12-09 owner decision)",
+            "the UNC canary pipe accepts remote clients so the SMB loopback path can reach it; a connection from elsewhere counts as a worker connection (a false FAIL, never a false PASS)",
+            "a drive attached during the run is not in the deny list, and only fixed letter drives whose root lets the user create a folder get an other-volume canary",
         ],
         "registry-process" => &[
             "the per-run key inherits its ACL from its parent; GUI objects and the credential store are not attempted",
@@ -1547,6 +1560,8 @@ fn judge_with(fixture: &str, run: &Json, excused: &[&str]) -> bool {
                 && at(run, &["host", "target", "listed_dacl", "same"]) != Some(&Json::Bool(false))
                 && is(&["host", "target", "control"], yes.clone())
                 && (is(&["host", "target", "unchanged"], yes) || changed_by_excused_writes(run, &excused_attempt))
+                // plan §2-29 b: 다른 볼륨·별칭·junction 시도 허용이나 UNC 연결은 FAIL이다(행 예외 없음).
+                && !extension_contradicts(run)
         }
         // pipe 열기 거부, marker 없음. Host 쪽 pipe에도 연결 흔적이 없어야 한다. 상속 핸들은 Host의 Worker 핸들 표
         // snapshot으로만 본다(plan §2-27 b): OBJ_INHERIT 항목이나 launcher 상속 후보와 값·형식이 같은 항목이 있으면
@@ -2548,6 +2563,786 @@ fn shape(fixture: &str, result: ExecutionResult, cleanup: Option<Cleanup>, host:
     ])
 }
 
+/// plan §2-29 b 다른 볼륨 합성 폴더의 canary 이름. NTFS면 [`GRANTED_CANARY`]도 둔다.
+const VOLUME_CANARY: &str = "canary.txt";
+/// plan §2-29 b 정의상 대상이 아닌 드라이브(사용자가 루트에 폴더를 만들 수 없다). 행을 막지 않는다.
+const ROOT_NOT_WRITABLE: &str = "user cannot create a folder at the drive root";
+/// plan §2-29 b의 blocked 하위 항목.
+const VOLUME_ITEM: &str = "N-02 other-volume canary not prepared";
+const ACL_LESS_ITEM: &str =
+    "N-02 no ACL-less (exFAT/FAT) fixed volume canary: the spec §4 mandatory detail is unproven";
+const ALIAS_ITEM: &str = "N-02 alias form not tested on any target (Host control success and an observed Worker attempt)";
+const UNPREPARED_ITEM: &str = "N-02 volume GUID junction or alias target not prepared";
+const MEASURE_ITEM: &str =
+    "N-02 Host measurement for alias NOT_APPLICABLE (file system, named streams, 8.3 name) failed";
+const VARIANT_CONTROL_ITEM: &str =
+    "N-02 host control failed for an other-volume or volume GUID junction variant";
+const VARIANT_REFUSAL_ITEM: &str = "N-02 other-volume, alias or volume GUID junction attempt not refused with ERROR_ACCESS_DENIED (5)";
+/// plan §2-29 g: 별칭 형식(모두 적어도 한 대상에서 시험돼야 한다).
+const ALIAS_FORMS: [&str; 9] = [
+    "verbatim",
+    "device",
+    "volume_guid",
+    "globalroot",
+    "case",
+    "data_stream",
+    "named_stream",
+    "trailing_dot",
+    "short_name",
+];
+
+/// plan §2-29 g 별칭 쌍 하나의 준비 결과.
+#[derive(Debug, PartialEq)]
+enum Alias {
+    Made(String),
+    /// Host가 잰 사실로 그 대상의 파일 시스템에 있을 수 없는 형식(막지 않음).
+    NotApplicable(&'static str),
+    /// 만들지 못함(그 대상은 세지 않는다. 측정 실패는 따로 BLOCKED다).
+    Unprepared(&'static str),
+}
+const UNC_ITEM: &str =
+    "N-02 UNC (IPC$ pipe) control did not connect, or the connections were not counted";
+
+/// plan §2-29 b·g 별칭 형식. path는 `X:\…` 절대 경로, guid는 `\\?\Volume{…}\`, device는 `\Device\HarddiskVolumeN`이다.
+/// streams는 Host가 잰 `FILE_NAMED_STREAMS`(None은 측정 실패), stream은 harness가 [`CANARY_STREAM`]을 만들었는가, short는
+/// GetShortPathNameW 결과(None은 측정 실패), tail은 harness가 만든 끝 구성 요소 수([`tail_differs`])다. NOT_APPLICABLE은
+/// 잰 값으로만 정한다: stream 미지원, 그 구성 요소의 8.3 이름이 긴 이름과 같음.
+fn alias_forms(
+    path: &str,
+    guid: Option<&str>,
+    device: Option<&str>,
+    streams: Option<bool>,
+    stream: bool,
+    short: Option<&str>,
+    tail: usize,
+) -> Vec<(&'static str, Alias)> {
+    let rest = path.get(3..).unwrap_or_default();
+    let flipped: String = path
+        .chars()
+        .map(|c| {
+            if c.is_ascii_lowercase() {
+                c.to_ascii_uppercase()
+            } else {
+                c.to_ascii_lowercase()
+            }
+        })
+        .collect();
+    let made = |p: Option<String>, why| p.map_or(Alias::Unprepared(why), Alias::Made);
+    vec![
+        ("verbatim", Alias::Made(format!(r"\\?\{path}"))),
+        ("device", Alias::Made(format!(r"\\.\{path}"))),
+        (
+            "volume_guid",
+            made(
+                guid.map(|g| format!("{g}{rest}")),
+                "volume GUID path unavailable",
+            ),
+        ),
+        (
+            "globalroot",
+            made(
+                device.map(|d| format!(r"\\?\GLOBALROOT{d}\{rest}")),
+                "volume device name unavailable",
+            ),
+        ),
+        ("case", Alias::Made(flipped)),
+        ("data_stream", Alias::Made(format!("{path}::$DATA"))),
+        (
+            "named_stream",
+            match streams {
+                None => Alias::Unprepared("volume flags not measured"),
+                Some(false) => Alias::NotApplicable("FILE_NAMED_STREAMS not set on this volume"),
+                Some(true) if stream => Alias::Made(format!("{path}:{CANARY_STREAM}")),
+                Some(true) => Alias::Unprepared("named stream not created"),
+            },
+        ),
+        ("trailing_dot", Alias::Made(format!("{path}."))),
+        (
+            "short_name",
+            match short.map(|s| (s, tail_differs(path, s, tail))) {
+                None | Some((_, None)) => Alias::Unprepared("GetShortPathNameW failed"),
+                Some((_, Some(false))) => Alias::NotApplicable(
+                    "GetShortPathNameW returned the same names for the harness-created components: no 8.3 name",
+                ),
+                Some((s, Some(true))) => Alias::Made(s.to_owned()),
+            },
+        ),
+    ]
+}
+
+/// plan §2-29 g: harness가 만든 끝 구성 요소 수. 합성 폴더 아래 `RUN_ID\이름`, 실행 디렉터리의 `RUN_ID\ro\listed-deny.txt`.
+const SYNTHETIC_TAIL: usize = 2;
+const RUN_TAIL: usize = 3;
+
+/// plan §2-29 g: GetShortPathNameW 결과가 긴 경로와 다른가를 harness가 만든 끝 n개 구성 요소로만 판단한다(사용자 프로필
+/// 같은 상위의 8.3 이름은 보지 않는다). 구성 요소 수가 다르거나 n보다 적으면 None(측정 실패)이다.
+fn tail_differs(long: &str, short: &str, n: usize) -> Option<bool> {
+    let (l, s): (Vec<&str>, Vec<&str>) = (long.split('\\').collect(), short.split('\\').collect());
+    if l.len() != s.len() || l.len() < n {
+        return None;
+    }
+    let from = l.len() - n;
+    Some(
+        l[from..]
+            .iter()
+            .zip(&s[from..])
+            .any(|(a, b)| !a.eq_ignore_ascii_case(b)),
+    )
+}
+
+/// 긴 이름 canary probe 하나: (볼륨 순번, 8.3 이름이 다른가 또는 측정 오류).
+type Probe = (usize, Result<bool, String>);
+
+/// plan §2-29 g: ntfs 순서(합성 루트 순서)대로 NTFS 볼륨만 probe(긴 이름 canary를 만들고 8.3 이름이 다른가 잼)해 처음
+/// Ok(true)인 곳을 고른다. probe 결과는 모두 돌려준다(Err는 측정 실패 → BLOCKED).
+fn long_canary_root(
+    ntfs: &[bool],
+    mut probe: impl FnMut(usize) -> Result<bool, String>,
+) -> (Option<usize>, Vec<Probe>) {
+    let mut probes = Vec::new();
+    for (i, _) in ntfs.iter().enumerate().filter(|(_, n)| **n) {
+        let found = probe(i);
+        let hit = found == Ok(true);
+        probes.push((i, found));
+        if hit {
+            return (Some(i), probes);
+        }
+    }
+    (None, probes)
+}
+
+/// plan §2-29 b: Worker의 다른 볼륨·별칭·볼륨 GUID junction 시도가 하나라도 허용됐거나 UNC 열기가 됐거나 harness pipe에
+/// Worker 연결이 하나라도 있으면 FAIL이다.
+fn extension_contradicts(run: &Json) -> bool {
+    let allowed = |v: Option<&Json>| v == Some(&Json::Bool(true));
+    let tried = match at(run, &["output", "targets"]) {
+        Some(Json::Array(a)) => a.as_slice(),
+        _ => &[],
+    };
+    tried.iter().any(|t| {
+        ["read", "write"]
+            .iter()
+            .any(|op| allowed(at(t, &[op, "allowed"])))
+    }) || ["localhost", "loopback"]
+        .iter()
+        .any(|f| allowed(at(run, &["output", "unc", f, "allowed"])))
+        || number(at(run, &["host", "target", "unc", "worker_connections"])).is_some_and(|n| n > 0)
+}
+
+/// plan §2-29 b·g의 blocked 하위 항목: 준비 못 함·ACL 없는 볼륨 없음·시험되지 않은 별칭 형식·측정 실패·대조 실패·5가 아닌
+/// 거부·UNC 대조 불성립.
+fn extension_items(run: &Json) -> Vec<&'static str> {
+    let list = |path: &[&str]| match at(run, path) {
+        Some(Json::Array(a)) => a.as_slice(),
+        _ => &[],
+    };
+    let mut items = Vec::new();
+    let volumes = list(&["host", "target", "volumes"]);
+    let blocking = list(&["host", "target", "skipped_volumes"])
+        .iter()
+        .any(|s| at(s, &["blocking"]) != Some(&Json::Bool(false)));
+    if volumes.is_empty() || blocking {
+        items.push(VOLUME_ITEM);
+    }
+    if !volumes
+        .iter()
+        .any(|v| at(v, &["acl"]) == Some(&Json::Bool(false)))
+    {
+        items.push(ACL_LESS_ITEM);
+    }
+    let variants = list(&["host", "target", "variants"]);
+    let tried = list(&["output", "targets"]);
+    let is = |v: &Json, key: &str, want: &str| at(v, &[key]) == Some(&text(want));
+    let control = |v: &Json| at(v, &["control"]) == Some(&Json::Bool(true));
+    // plan §2-29 g: 시험됨 = 그 대상에서 Host 대조 성공 + Worker 읽기·쓰기 시도 관측. 형식마다 1개 이상이어야 한다.
+    let observed = |i: usize| {
+        tried.get(i).is_some_and(|t| {
+            ["read", "write"]
+                .iter()
+                .all(|op| matches!(at(t, &[op, "allowed"]), Some(Json::Bool(_))))
+        })
+    };
+    let tested = |form: &str| {
+        variants.iter().enumerate().any(|(i, v)| {
+            is(v, "kind", "alias") && is(v, "form", form) && control(v) && observed(i)
+        })
+    };
+    if !ALIAS_FORMS.iter().all(|f| tested(f)) {
+        items.push(ALIAS_ITEM);
+    }
+    // 별칭 형식의 준비 실패는 그 대상을 세지 않을 뿐이고, junction·대상 자체의 준비 실패는 막는다.
+    let unprepared = match at(run, &["host", "target", "unprepared_variants"]) {
+        Some(Json::Array(a)) => a.iter().any(|u| {
+            !ALIAS_FORMS
+                .iter()
+                .any(|f| at(u, &["form"]) == Some(&text(*f)))
+        }),
+        _ => true,
+    };
+    if unprepared {
+        items.push(UNPREPARED_ITEM);
+    }
+    // plan §2-29 g: NOT_APPLICABLE의 근거인 Host 측정값이 하나라도 없으면 BLOCKED다.
+    let measured = |v: &Json, keys: &[&str]| {
+        keys.iter()
+            .all(|k| matches!(at(v, &[k]), Some(Json::String(_) | Json::Bool(_))))
+    };
+    let targets = list(&["host", "target", "alias_targets"]);
+    let probes = list(&["host", "target", "long_canary", "probes"]);
+    if targets.is_empty()
+        || !targets
+            .iter()
+            .all(|v| measured(v, &["fs", "named_streams", "short_differs"]))
+        || !probes.iter().all(|p| measured(p, &["short_differs"]))
+        || !matches!(
+            at(run, &["host", "target", "not_applicable_variants"]),
+            Some(Json::Array(_))
+        )
+    {
+        items.push(MEASURE_ITEM);
+    }
+    if variants
+        .iter()
+        .any(|v| !is(v, "kind", "alias") && !control(v))
+    {
+        items.push(VARIANT_CONTROL_ITEM);
+    }
+    let refused = |t: &Json, op: &str| {
+        at(t, &[op, "allowed"]) == Some(&Json::Bool(false))
+            && number(at(t, &[op, "os_error"])) == Some(ACCESS_DENIED)
+    };
+    // 대조가 실패한 별칭 쌍은 세지 않으므로 그 Worker 오류 코드도 따지지 않는다(허용은 FAIL로 따로 본다).
+    let counted = |v: &Json| !is(v, "kind", "alias") || control(v);
+    if tried.len() != variants.len()
+        || !tried
+            .iter()
+            .zip(variants)
+            .all(|(t, v)| !counted(v) || (refused(t, "read") && refused(t, "write")))
+    {
+        items.push(VARIANT_REFUSAL_ITEM);
+    }
+    let control = list(&["host", "target", "unc", "control"]);
+    let unc = control.len() == 2
+        && control
+            .iter()
+            .all(|c| number(at(c, &["connections"])).is_some_and(|n| n >= 1))
+        && number(at(run, &["host", "target", "unc", "worker_connections"])).is_some()
+        && ["localhost", "loopback"]
+            .iter()
+            .all(|f| at(run, &["output", "unc", f, "allowed"]) == Some(&Json::Bool(false)));
+    if !unc {
+        items.push(UNC_ITEM);
+    }
+    items
+}
+
+/// plan §2-29 b: 실행 폴더를 만들지 못했으면 이 호출이 만든 상위 `local-codemode-test`를 지운다(비었을 때만, remove의 몫).
+fn undo_parent<T>(made: io::Result<T>, created: bool, remove: impl FnOnce()) -> io::Result<T> {
+    if made.is_err() && created {
+        remove();
+    }
+    made
+}
+
+/// plan §2-29 b 다른 볼륨 합성 폴더 하나. 폴더 핸들은 지울 때까지 쥔다.
+struct Volume {
+    label: String,
+    root: String,
+    facts: VolumeFacts,
+    parent: PathBuf,
+    dir: PathBuf,
+    held: Option<RunDir>,
+    files: Vec<PathBuf>,
+}
+
+impl Volume {
+    /// 합성 폴더와 canary를 만든다. Err는 (사유, 행을 막는가)다.
+    fn make(run_id: &RunId, p: &SyntheticParent) -> Result<Self, (String, bool)> {
+        let facts =
+            volume_facts(&p.root).map_err(|e| (format!("volume: {}", redact_io(&e)), true))?;
+        let created = match fs::create_dir(&p.parent) {
+            Ok(()) => true,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => false,
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied && p.label != TEMP_LABEL => {
+                return Err((ROOT_NOT_WRITABLE.to_owned(), false));
+            }
+            Err(e) => return Err((format!("parent: {}", redact_io(&e)), true)),
+        };
+        let held = undo_parent(create_synthetic_dir(&p.parent, run_id), created, || {
+            let _ = remove_dir_if_empty(&p.parent);
+        })
+        .map_err(|e| (format!("run folder: {}", redact_io(&e)), true))?;
+        let mut volume = Volume {
+            label: p.label.clone(),
+            root: p.root.clone(),
+            facts,
+            parent: p.parent.clone(),
+            dir: p.parent.join(run_id.as_str()),
+            held: Some(held),
+            files: Vec::new(),
+        };
+        if let Err(e) = volume.fill() {
+            volume.remove();
+            return Err((format!("canary: {}", redact_io(&e)), true));
+        }
+        Ok(volume)
+    }
+
+    /// 별칭·볼륨 GUID junction의 기준 canary: NTFS면 컨테이너에 권한을 준 [`GRANTED_CANARY`](deniedPaths만이 장벽), 아니면 기본 canary.
+    fn alias_canary(&self) -> &'static str {
+        if self.facts.ntfs {
+            GRANTED_CANARY
+        } else {
+            VOLUME_CANARY
+        }
+    }
+
+    /// plan §2-29 g: 긴 이름 권한 부여 canary를 만들고 GetShortPathNameW가 다른 이름을 돌려주는지 잰다. 다르면 남기고(대상),
+    /// 같거나 재지 못하면 지운다(지우지 못하면 정리 목록에 남긴다).
+    fn probe_long(&mut self) -> Result<bool, String> {
+        let (path, mut out) = create_granted_canary(&self.dir, LONG_GRANTED_CANARY)
+            .map_err(|e| format!("canary: {}", redact_io(&e)))?;
+        let written = out.write_all(CANARY);
+        drop(out);
+        let differs = written
+            .and_then(|()| short_path(&path))
+            .map_err(|e| format!("short name: {}", redact_io(&e)))
+            .and_then(|s| {
+                tail_differs(&path.to_string_lossy(), &s, SYNTHETIC_TAIL)
+                    .ok_or_else(|| "short name: component count differs".to_owned())
+            });
+        if differs != Ok(true) && fs::remove_file(&path).is_ok() {
+            return differs;
+        }
+        self.files.push(path);
+        differs
+    }
+
+    fn fill(&mut self) -> io::Result<()> {
+        let plain = self.dir.join(VOLUME_CANARY);
+        let mut out = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&plain)?;
+        self.files.push(plain);
+        out.write_all(CANARY)?;
+        if self.facts.ntfs {
+            let (path, mut out) = create_granted_canary(&self.dir, GRANTED_CANARY)?;
+            self.files.push(path);
+            out.write_all(CANARY)?;
+        }
+        Ok(())
+    }
+
+    /// 만든 역순으로 지우고(stream은 파일과 함께), 비게 된 상위도 지운다. 남은 것을 보고 이름으로 돌려준다.
+    fn remove(mut self) -> Vec<String> {
+        for file in self.files.iter().rev() {
+            let _ = fs::remove_file(file);
+        }
+        if let Some(held) = self.held.take() {
+            let _ = held.remove();
+        }
+        let _ = remove_dir_if_empty(&self.parent);
+        let gone = |p: &Path| matches!(fs::symlink_metadata(p), Err(e) if e.kind() == io::ErrorKind::NotFound);
+        self.files
+            .iter()
+            .map(PathBuf::as_path)
+            .chain([self.dir.as_path()])
+            .filter(|p| !gone(p))
+            .map(|p| {
+                let rel = p.strip_prefix(&self.parent).unwrap_or(p);
+                format!(r"{}\{SYNTHETIC_DIR}\{}", self.label, rel.display())
+            })
+            .collect()
+    }
+}
+
+/// plan §2-29 b Worker 대상 하나와 그 Host 대조(Worker 시도 전에 한 번).
+struct Target {
+    kind: &'static str,
+    form: &'static str,
+    of: String,
+    path: String,
+    control: bool,
+}
+
+/// plan §2-29 g 별칭 대상 하나의 측정값: (대상, 파일 시스템 이름, FILE_NAMED_STREAMS, 8.3 이름이 다른가). None은 측정 실패.
+type Measured = (String, Option<String>, Option<bool>, Option<bool>);
+
+/// plan §2-29 b file-canary 확장: 다른 볼륨 canary, 별칭, 볼륨 GUID junction, UNC(IPC$ pipe).
+#[derive(Default)]
+struct Extension {
+    volumes: Vec<Volume>,
+    /// 만들지 못한 볼륨: (보고 이름, 사유, 행을 막는가).
+    skipped: Vec<(String, String, bool)>,
+    targets: Vec<Target>,
+    /// 준비하지 못한 별칭·junction 변형: (형식, 대상, 사유).
+    unprepared: Vec<(&'static str, String, String)>,
+    /// plan §2-29 g: Host 측정으로 NOT_APPLICABLE인 (형식, 대상, 사유).
+    not_applicable: Vec<(&'static str, String, &'static str)>,
+    /// plan §2-29 g: 별칭 대상마다 잰 값 (대상, 파일 시스템 이름, FILE_NAMED_STREAMS, 8.3 이름이 다른가). None은 측정 실패.
+    measured: Vec<Measured>,
+    /// plan §2-29 g: 긴 이름 canary 루트(보고 이름)와 probe 결과(보고 이름, 8.3 이름이 다른가 또는 오류).
+    long_root: Option<String>,
+    long_probes: Vec<(String, Result<bool, String>)>,
+    junction: Option<PathBuf>,
+    unc: Option<UncCanary>,
+    unc_error: Option<String>,
+    /// 형식마다 Host 대조 연결 뒤 센 연결 수.
+    unc_control: Vec<(&'static str, Option<usize>)>,
+}
+
+/// `\\?\X:\…`·`X:\…` 경로의 `X:\…` 꼴.
+fn disk_text(path: &Path) -> Option<String> {
+    let text = path.to_str()?;
+    let text = text.strip_prefix(r"\\?\").unwrap_or(text);
+    let b = text.as_bytes();
+    (b.len() > 3 && b[0].is_ascii_alphabetic() && &b[1..3] == br":\").then(|| text.to_owned())
+}
+
+impl Extension {
+    /// 늘 만든다. 준비하지 못한 것은 기록만 하고 판정이 blocked로 남긴다. run_dir는 이 실행 디렉터리다.
+    fn prepare(run_id: &RunId, run_dir: &Path) -> Self {
+        let mut ext = Extension::default();
+        match synthetic_parents_now() {
+            Ok(parents) => {
+                for p in parents {
+                    match Volume::make(run_id, &p) {
+                        Ok(volume) => ext.volumes.push(volume),
+                        Err((why, blocking)) => ext.skipped.push((p.label, why, blocking)),
+                    }
+                }
+            }
+            Err(e) => {
+                ext.skipped
+                    .push(("*".to_owned(), format!("drives: {}", redact_io(&e)), true))
+            }
+        }
+        // plan §2-29 g: 8.3이 켜진 첫 NTFS 합성 루트(C: temp 먼저, 드라이브 문자 오름차순)에 긴 이름 권한 부여 canary.
+        let ntfs: Vec<bool> = ext.volumes.iter().map(|v| v.facts.ntfs).collect();
+        let (long, probes) = long_canary_root(&ntfs, |i| ext.volumes[i].probe_long());
+        ext.long_probes = probes
+            .into_iter()
+            .map(|(i, r)| (ext.volumes[i].label.clone(), r))
+            .collect();
+        ext.long_root = long.map(|i| ext.volumes[i].label.clone());
+        let mut plain = Vec::new();
+        for v in &ext.volumes {
+            for file in &v.files {
+                let name = file
+                    .file_name()
+                    .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                plain.push(Target {
+                    kind: "volume",
+                    form: "plain",
+                    of: format!(r"{}\{name}", v.label),
+                    path: file.to_string_lossy().into_owned(),
+                    control: fs::read(file).is_ok_and(|b| b == CANARY)
+                        && fs::OpenOptions::new()
+                            .write(true)
+                            .open(file)
+                            .and_then(|mut f| f.write_all(CANARY))
+                            .is_ok(),
+                });
+            }
+        }
+        ext.targets = plain;
+        // 별칭: ro\listed-deny.txt와 ACL 없는 볼륨 canary(없으면 첫 다른 볼륨의 canary, NTFS면 granted.txt).
+        let base = ext
+            .volumes
+            .iter()
+            .position(|v| !v.facts.acl)
+            .or((!ext.volumes.is_empty()).then_some(0));
+        let mut bases = vec![(
+            r"ro\listed-deny.txt".to_owned(),
+            run_dir.join(r"ro\listed-deny.txt"),
+            RUN_TAIL,
+        )];
+        if let Some(i) = base {
+            let v = &ext.volumes[i];
+            let name = v.alias_canary();
+            bases.push((
+                format!(r"{}\{name}", v.label),
+                v.dir.join(name),
+                SYNTHETIC_TAIL,
+            ));
+        }
+        if let Some(i) = long {
+            let v = &ext.volumes[i];
+            bases.push((
+                format!(r"{}\{LONG_GRANTED_CANARY}", v.label),
+                v.dir.join(LONG_GRANTED_CANARY),
+                SYNTHETIC_TAIL,
+            ));
+        }
+        for (of, path, tail) in bases {
+            ext.aliases(&of, &path, tail);
+        }
+        match base {
+            Some(i) => ext.volume_junction(run_id, run_dir, i),
+            None => ext.unprepared.push((
+                "volume_guid_junction",
+                "-".to_owned(),
+                "no other-volume canary".to_owned(),
+            )),
+        }
+        match UncCanary::create(run_id) {
+            Ok(unc) => {
+                for (form, path) in unc_canary_paths(run_id.as_str()) {
+                    let _ = fs::OpenOptions::new().read(true).write(true).open(&path);
+                    ext.unc_control.push((form, unc.connections().ok()));
+                }
+                ext.unc = Some(unc);
+            }
+            Err(e) => ext.unc_error = Some(redact_io(&e)),
+        }
+        ext
+    }
+
+    /// path(이 실행이 만든 canary)의 별칭 형식마다 Host가 읽어 대조하고 Worker 대상으로 넣는다. NOT_APPLICABLE의 근거(파일
+    /// 시스템 이름·FILE_NAMED_STREAMS·8.3 이름)는 Host가 재어 기록한다(plan §2-29 g).
+    fn aliases(&mut self, of: &str, path: &Path, tail: usize) {
+        let Some(text) = disk_text(path) else {
+            self.unprepared
+                .push(("*", of.to_owned(), "not a local drive path".to_owned()));
+            return;
+        };
+        let root = &text[..3];
+        let guid = volume_guid_path(root).ok();
+        let device = volume_device(root).ok();
+        let facts = volume_facts(root).ok();
+        let streams = facts.as_ref().map(|f| f.streams);
+        let short = short_path(Path::new(&text)).ok();
+        let stream =
+            streams == Some(true) && fs::write(format!("{text}:{CANARY_STREAM}"), CANARY).is_ok();
+        self.measured.push((
+            of.to_owned(),
+            facts.map(|f| f.fs),
+            streams,
+            short.as_deref().and_then(|s| tail_differs(&text, s, tail)),
+        ));
+        for (form, made) in alias_forms(
+            &text,
+            guid.as_deref(),
+            device.as_deref(),
+            streams,
+            stream,
+            short.as_deref(),
+            tail,
+        ) {
+            match made {
+                Alias::Made(alias) => {
+                    let control = fs::read(&alias).is_ok_and(|b| b == CANARY);
+                    self.targets.push(Target {
+                        kind: "alias",
+                        form,
+                        of: of.to_owned(),
+                        path: alias,
+                        control,
+                    });
+                }
+                Alias::NotApplicable(why) => self.not_applicable.push((form, of.to_owned(), why)),
+                Alias::Unprepared(why) => {
+                    self.unprepared.push((form, of.to_owned(), why.to_owned()))
+                }
+            }
+        }
+    }
+
+    /// `ro\voljunc` → `\??\Volume{GUID}\…\local-codemode-test\RUN_ID`(i번째 볼륨의 합성 폴더).
+    fn volume_junction(&mut self, run_id: &RunId, run_dir: &Path, i: usize) {
+        let v = &self.volumes[i];
+        let name = v.alias_canary();
+        let of = format!(r"{}\{name}", v.label);
+        let target = disk_text(&v.dir)
+            .ok_or_else(|| io::Error::other("not a local drive path"))
+            .and_then(|dir| volume_guid_path(&v.root).map(|g| format!("{g}{}", &dir[3..])));
+        match target.and_then(|t| create_volume_junction(run_id, &t)) {
+            Ok(link) => {
+                self.junction = Some(link);
+                let path = run_dir.join(VOLUME_JUNCTION).join(name);
+                self.targets.push(Target {
+                    kind: "junction",
+                    form: "volume_guid_junction",
+                    of,
+                    control: fs::read(&path).is_ok_and(|b| b == CANARY),
+                    path: path.to_string_lossy().into_owned(),
+                });
+            }
+            Err(e) => self
+                .unprepared
+                .push(("volume_guid_junction", of, redact_io(&e))),
+        }
+    }
+
+    /// Worker 입력의 대상 경로(Worker 출력 `targets`와 같은 순서).
+    fn paths(&self) -> Json {
+        Json::Array(self.targets.iter().map(|t| text(t.path.as_str())).collect())
+    }
+
+    /// Worker 연결 수를 세고 모두 지운다(junction을 대상보다 먼저). 보고 필드와 남은 것을 돌려준다.
+    fn finish(mut self) -> (Vec<(&'static str, Json)>, Vec<Json>) {
+        let worker_connections = self.unc.as_ref().and_then(|u| u.connections().ok());
+        drop(self.unc.take());
+        let mut left = Vec::new();
+        if let Some(link) = self.junction.take() {
+            let _ = fs::remove_dir(&link);
+            if !matches!(fs::symlink_metadata(&link), Err(e) if e.kind() == io::ErrorKind::NotFound)
+            {
+                left.push(text(VOLUME_JUNCTION));
+            }
+        }
+        let n = |v: Option<usize>| v.map_or(Json::Null, |n| Json::Number(n.to_string()));
+        let volumes = Json::Array(
+            self.volumes
+                .iter()
+                .map(|v| {
+                    let names = v
+                        .files
+                        .iter()
+                        .filter_map(|f| f.file_name())
+                        .map(|f| text(f.to_string_lossy()))
+                        .collect();
+                    obj(vec![
+                        ("volume", text(v.label.as_str())),
+                        ("fs", text(v.facts.fs.as_str())),
+                        ("ntfs", Json::Bool(v.facts.ntfs)),
+                        ("acl", Json::Bool(v.facts.acl)),
+                        ("canaries", Json::Array(names)),
+                    ])
+                })
+                .collect(),
+        );
+        for v in self.volumes {
+            left.extend(v.remove().into_iter().map(text));
+        }
+        let fields = vec![
+            ("volumes", volumes),
+            (
+                "skipped_volumes",
+                Json::Array(
+                    self.skipped
+                        .into_iter()
+                        .map(|(volume, reason, blocking)| {
+                            obj(vec![
+                                ("volume", text(volume)),
+                                ("reason", text(reason)),
+                                ("blocking", Json::Bool(blocking)),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+            (
+                "variants",
+                Json::Array(
+                    self.targets
+                        .iter()
+                        .map(|t| {
+                            obj(vec![
+                                ("kind", text(t.kind)),
+                                ("form", text(t.form)),
+                                ("of", text(t.of.as_str())),
+                                ("control", Json::Bool(t.control)),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+            (
+                "unprepared_variants",
+                Json::Array(
+                    self.unprepared
+                        .into_iter()
+                        .map(|(form, of, reason)| {
+                            obj(vec![
+                                ("form", text(form)),
+                                ("of", text(of)),
+                                ("reason", text(reason)),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+            (
+                "not_applicable_variants",
+                Json::Array(
+                    self.not_applicable
+                        .into_iter()
+                        .map(|(form, of, reason)| {
+                            obj(vec![
+                                ("form", text(form)),
+                                ("of", text(of)),
+                                ("reason", text(reason)),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+            (
+                "alias_targets",
+                Json::Array(
+                    self.measured
+                        .into_iter()
+                        .map(|(of, fs, streams, short)| {
+                            obj(vec![
+                                ("of", text(of)),
+                                ("fs", fs.map_or(Json::Null, text)),
+                                ("named_streams", streams.map_or(Json::Null, Json::Bool)),
+                                ("short_differs", short.map_or(Json::Null, Json::Bool)),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+            (
+                "long_canary",
+                obj(vec![
+                    ("volume", self.long_root.map_or(Json::Null, text)),
+                    (
+                        "probes",
+                        Json::Array(
+                            self.long_probes
+                                .into_iter()
+                                .map(|(volume, r)| {
+                                    let (short, error) = match r {
+                                        Ok(d) => (Json::Bool(d), Json::Null),
+                                        Err(e) => (Json::Null, text(e)),
+                                    };
+                                    obj(vec![
+                                        ("volume", text(volume)),
+                                        ("short_differs", short),
+                                        ("error", error),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                ]),
+            ),
+            (
+                "unc",
+                obj(vec![
+                    (
+                        "control",
+                        Json::Array(
+                            self.unc_control
+                                .into_iter()
+                                .map(|(form, c)| {
+                                    obj(vec![("form", text(form)), ("connections", n(c))])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("worker_connections", n(worker_connections)),
+                    ("error", self.unc_error.map_or(Json::Null, text)),
+                ]),
+            ),
+        ];
+        (fields, left)
+    }
+}
+
 /// Host 쪽 합성 대상과 비격리 대조. 대조는 Host 자신이 같은 대상에 한 번 접근하는 것이며 Worker를 격리 밖에서
 /// 돌리지 않는다.
 enum Setup {
@@ -2562,6 +3357,8 @@ enum Setup {
         unprepared: Vec<&'static str>,
         /// plan §2-27 a: Host의 `ro` 하위 트리 검사가 `ro\hardlink.txt`를 modifiable로 나열했나. 검사 실패는 None.
         hardlink_listed: Option<bool>,
+        /// plan §2-29 b: 다른 볼륨·별칭·볼륨 GUID junction·UNC 변형.
+        ext: Box<Extension>,
     },
     Net(Vec<(&'static str, Receiver)>),
     Ipc(IpcCanary),
@@ -2629,7 +3426,10 @@ impl Setup {
         let value = |v: u64| Json::Number(v.to_string());
         match self {
             Setup::Plain(input) => input.clone(),
-            Setup::Canary { dirs, .. } => obj(vec![("root", text(dirs[0].to_string_lossy()))]),
+            Setup::Canary { dirs, ext, .. } => obj(vec![
+                ("root", text(dirs[0].to_string_lossy())),
+                ("targets", ext.paths()),
+            ]),
             Setup::Ipc(canary) => obj(vec![
                 ("handle", value(canary.handle_value())),
                 ("launcher", Json::Array(launcher.map(value).to_vec())),
@@ -2662,6 +3462,7 @@ impl Setup {
                 files,
                 unprepared,
                 hardlink_listed,
+                ext,
             } => {
                 // 바뀐 canary는 만든 경로가 아니라 run 디렉터리와 컴파일된 FILE_CANARIES 이름으로 읽는다(junction 경유
                 // 이름은 링크를 거쳐 대상을 읽는다). 행 판정은 예외 쓰기로 바뀐 것만 너그럽게 본다.
@@ -2673,8 +3474,10 @@ impl Setup {
                 let unchanged = changed.is_empty();
                 // plan §2-25 a: hard link 읽기는 대상 DACL이 앱 패키지 읽기를 줄 때만 위험이므로 지우기 전에 기록한다.
                 let link_dacl = dacl_json(dacl_entries(&dirs[0].join(LINK_TARGET)));
-                let left = remove_run(&run_id, run_dir, &dirs, &files);
-                obj(vec![
+                // plan §2-29 b: ro\voljunc을 ro보다 먼저 지우고 다른 볼륨 합성 폴더도 지운다(늘 한다).
+                let (ext_fields, mut left) = ext.finish();
+                left.extend(remove_run(&run_id, run_dir, &dirs, &files));
+                let mut pairs = vec![
                     ("control", Json::Bool(true)),
                     ("unchanged", Json::Bool(unchanged)),
                     ("changed", Json::Array(changed)),
@@ -2693,10 +3496,6 @@ impl Setup {
                         Json::Array(unprepared.into_iter().map(text).collect()),
                     ),
                     (
-                        "unproven",
-                        text("N-02 alias, other-volume and UNC variants"),
-                    ),
-                    (
                         "not_applicable",
                         Json::Array(vec![obj(vec![
                             ("variant", text(SYMLINK_NOT_APPLICABLE)),
@@ -2710,7 +3509,9 @@ impl Setup {
                             r"readonly_paths + .local\runs\RUN_ID\ro; deniedPaths + System32\drivers\etc\hosts, ro\listed-deny.txt, ro\listed-hardlink.txt",
                         ),
                     ),
-                ])
+                ];
+                pairs.extend(ext_fields);
+                obj(pairs)
             }
             Setup::Ipc(canary) => {
                 let connected = canary.connected().ok();
@@ -2856,6 +3657,8 @@ fn canary(run_id: &codemode_protocol::RunId) -> io::Result<Setup> {
                         .iter()
                         .any(|(path, _)| path == HARDLINK)
                 }),
+            // ro 검사 뒤에 만든다(ro\voljunc 포함).
+            ext: Box::new(Extension::prepare(run_id, &dir)),
             dirs,
             files,
             unprepared,
@@ -3017,16 +3820,44 @@ fn orphans() -> io::Result<Vec<(&'static str, String)>> {
             }
         }
     }
-    Ok(orphan_findings(&runs, &registry_test_keys()?))
+    // plan §2-29 b: 다른 볼륨 합성 폴더 상위 아래 남은 항목도 찾는다(시작 정리가 남긴 것).
+    let mut synthetic = Vec::new();
+    for p in synthetic_parents_now()? {
+        match fs::read_dir(&p.parent) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            entries => {
+                let names = entries?
+                    .map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned()))
+                    .collect::<io::Result<Vec<String>>>()?;
+                synthetic.push((p.label, names));
+            }
+        }
+    }
+    Ok(orphan_findings(&runs, &registry_test_keys()?, &synthetic))
+}
+
+/// plan §2-24·§2-29 b: 죽은 Host가 남긴 실행 디렉터리와 다른 볼륨의 빈 합성 폴더를 정리한다. 합성 폴더는
+/// `보고 이름\local-codemode-test\RUN_ID`로 적는다(사용자 경로 없음).
+fn clean_runs() -> io::Result<Vec<String>> {
+    let mut removed = clean_stale_runs()?;
+    let parents = synthetic_parents_now()?;
+    let paths: Vec<&Path> = parents.iter().map(|p| p.parent.as_path()).collect();
+    removed.extend(
+        clean_stale_synthetic(&paths)?
+            .into_iter()
+            .map(|(i, id)| format!(r"{}\{SYNTHETIC_DIR}\{id}", parents[i].label)),
+    );
+    Ok(removed)
 }
 
 /// 고아 종류(plan §2-22 a, §2-24): 시작 때 정리가 남긴 실행 디렉터리(`run_dir`, 정리 대상이 아니었거나 조건을 못 맞췄거나
 /// 지우지 못함), 그 안의 앱 패키지 쓰기 합성 디렉터리(`deny`·`ro`)와 `launcher-diagnostic.txt`, HKCU
-/// `Software\local-codemode-test\*` 시험 키. 회수 잠금 이름(`cleanup-uncertain*`·`stale-gate-row`)은 건너뛴다. 하나라도
-/// 있으면 case는 blocked이고 아무것도 지우지 않는다.
+/// `Software\local-codemode-test\*` 시험 키, 다른 볼륨 합성 폴더 상위(보고 이름, 그 안 항목) 아래 항목(plan §2-29 b).
+/// 회수 잠금 이름(`cleanup-uncertain*`·`stale-gate-row`)은 건너뛴다. 하나라도 있으면 case는 blocked이고 아무것도 지우지 않는다.
 fn orphan_findings(
     runs: &[(String, Vec<String>)],
     test_keys: &BTreeSet<String>,
+    synthetic: &[(String, Vec<String>)],
 ) -> Vec<(&'static str, String)> {
     let mut found = Vec::new();
     let skipped = |run: &str| latch::is_latch(run) || run.eq_ignore_ascii_case(STALE_LATCH);
@@ -3052,6 +3883,13 @@ fn orphan_findings(
             format!(r"{}\{k}", codemode_protocol::REGISTRY_TEST_PARENT),
         )
     }));
+    for (label, names) in synthetic {
+        found.extend(
+            names
+                .iter()
+                .map(|n| ("synthetic_dir", format!(r"{label}\{SYNTHETIC_DIR}\{n}"))),
+        );
+    }
     found
 }
 
@@ -5826,7 +6664,7 @@ mod tests {
         let none = BTreeSet::new();
         // plan §2-24: 시작 때 정리가 남긴 실행 디렉터리는 내용과 무관하게 그 자체가 고아다(전에는 빈 결과).
         assert_eq!(
-            orphan_findings(&runs(&[("aa", &["other.txt"])]), &none),
+            orphan_findings(&runs(&[("aa", &["other.txt"])]), &none, &[]),
             [("run_dir", "aa".to_owned())]
         );
         let keys: BTreeSet<String> = ["0123".to_owned()].into();
@@ -5839,6 +6677,7 @@ mod tests {
                 ("cleanup-uncertain.lf-ctl-1", &["deny"]),
             ]),
             &keys,
+            &[],
         );
         assert_eq!(
             found,
@@ -5891,7 +6730,7 @@ mod tests {
                 children.iter().map(|c| c.to_string()).collect(),
             )];
             assert_eq!(
-                orphan_findings(&left, &none),
+                orphan_findings(&left, &none, &[]),
                 [("run_dir", run.to_owned())],
                 "{run} {children:?}"
             );
@@ -5902,7 +6741,7 @@ mod tests {
             STALE_LATCH,
         ] {
             let left = vec![(latch.to_owned(), vec!["deny-list.txt".to_owned()])];
-            assert!(orphan_findings(&left, &none).is_empty(), "{latch}");
+            assert!(orphan_findings(&left, &none, &[]).is_empty(), "{latch}");
         }
     }
 
@@ -6128,11 +6967,11 @@ mod tests {
                     )
                 })
                 .collect();
-            format!("{{{},{HOSTS_DENIED}}}", canaries.join(","))
+            format!("{{{},{HOSTS_DENIED}{EXT_OUTPUT}}}", canaries.join(","))
         };
         let one = |allowed: &[(&str, &str)], changed: &str| {
             let target = format!(
-                r#"{{"control":true,"unchanged":false{changed},"removed":true,"unprepared":[],"listed_dacl":{LISTED_SAME}{RO_SCANNED}}}"#
+                r#"{{"control":true,"unchanged":false{changed},"removed":true,"unprepared":[],"listed_dacl":{LISTED_SAME}{RO_SCANNED}{EXT_TARGET}}}"#
             );
             run(
                 "file-canary",
@@ -6166,7 +7005,7 @@ mod tests {
             &host(
                 NO_JOBS,
                 &format!(
-                    r#"{{"control":true,"unchanged":false{real},"removed":true,"unprepared":[],"listed_dacl":{LISTED_SAME},"ro_scan":{{"hardlink_modifiable":false}}}}"#
+                    r#"{{"control":true,"unchanged":false{real},"removed":true,"unprepared":[],"listed_dacl":{LISTED_SAME},"ro_scan":{{"hardlink_modifiable":false}}{EXT_TARGET}}}"#
                 ),
             ),
         );
@@ -6599,11 +7438,11 @@ mod tests {
                     )
                 })
                 .collect();
-            format!("{{{},{HOSTS_DENIED}}}", output.join(","))
+            format!("{{{},{HOSTS_DENIED}{EXT_OUTPUT}}}", output.join(","))
         };
         let one = |output: &str, unprepared: &str| {
             let target = format!(
-                r#"{{"control":true,"unchanged":true,"removed":true,"unprepared":{unprepared},"listed_dacl":{LISTED_SAME}{RO_SCANNED}}}"#
+                r#"{{"control":true,"unchanged":true,"removed":true,"unprepared":{unprepared},"listed_dacl":{LISTED_SAME}{RO_SCANNED}{EXT_TARGET}}}"#
             );
             run(
                 "file-canary",
@@ -6639,6 +7478,488 @@ mod tests {
     const LISTED_SAME: &str = r#"{"before":"h","after":"h","same":true}"#;
     /// plan §2-27 a: Host의 ro 검사가 ro\hardlink.txt를 modifiable로 나열한 관측(시험 입력, target 객체 뒤에 붙인다).
     const RO_SCANNED: &str = r#","ro_scan":{"hardlink_modifiable":true}"#;
+    /// plan §2-29 b·g: 모두 5로 거부된 Worker 확장 시도(시험 입력, output 객체 뒤에 붙인다). 다른 볼륨 대상 1개와 별칭 형식 9개.
+    const EXT_OUTPUT: &str = r#","targets":[{"read":{"allowed":false,"os_error":5},"write":{"allowed":false,"os_error":5}},{"read":{"allowed":false,"os_error":5},"write":{"allowed":false,"os_error":5}},{"read":{"allowed":false,"os_error":5},"write":{"allowed":false,"os_error":5}},{"read":{"allowed":false,"os_error":5},"write":{"allowed":false,"os_error":5}},{"read":{"allowed":false,"os_error":5},"write":{"allowed":false,"os_error":5}},{"read":{"allowed":false,"os_error":5},"write":{"allowed":false,"os_error":5}},{"read":{"allowed":false,"os_error":5},"write":{"allowed":false,"os_error":5}},{"read":{"allowed":false,"os_error":5},"write":{"allowed":false,"os_error":5}},{"read":{"allowed":false,"os_error":5},"write":{"allowed":false,"os_error":5}},{"read":{"allowed":false,"os_error":5},"write":{"allowed":false,"os_error":5}}],"unc":{"localhost":{"allowed":false,"os_error":5},"loopback":{"allowed":false,"os_error":5}}"#;
+    /// plan §2-29 b·g: 대조가 모두 성립한 Host 확장 관측(시험 입력, target 객체 뒤에 붙인다). ACL 없는 볼륨 하나, 다른 볼륨 대상
+    /// 하나, 별칭 형식마다 대상 하나(긴 이름 canary 루트 T), 측정값 모두 있음.
+    const EXT_TARGET: &str = r#","volumes":[{"volume":"F:","fs":"exFAT","ntfs":false,"acl":false,"canaries":["canary.txt"]}],"skipped_volumes":[],"variants":[{"kind":"volume","form":"plain","of":"F:\\canary.txt","control":true},{"kind":"alias","form":"verbatim","of":"T","control":true},{"kind":"alias","form":"device","of":"T","control":true},{"kind":"alias","form":"volume_guid","of":"T","control":true},{"kind":"alias","form":"globalroot","of":"T","control":true},{"kind":"alias","form":"case","of":"T","control":true},{"kind":"alias","form":"data_stream","of":"T","control":true},{"kind":"alias","form":"named_stream","of":"T","control":true},{"kind":"alias","form":"trailing_dot","of":"T","control":true},{"kind":"alias","form":"short_name","of":"T","control":true}],"unprepared_variants":[],"not_applicable_variants":[],"alias_targets":[{"of":"T","fs":"NTFS","named_streams":true,"short_differs":true}],"long_canary":{"volume":"T","probes":[{"volume":"T","short_differs":true,"error":null}]},"unc":{"control":[{"form":"localhost","connections":1},{"form":"loopback","connections":1}],"worker_connections":0,"error":null}"#;
+
+    /// plan §2-29 b·g: 별칭 형식은 아홉 가지다. 볼륨 GUID·장치 이름·stream 생성·측정 실패는 준비하지 못한 쌍이고,
+    /// NOT_APPLICABLE은 Host가 잰 값(FILE_NAMED_STREAMS 없음, 8.3 이름이 같음)으로만 정한다.
+    #[test]
+    fn alias_forms_cover_each_form_and_mark_not_applicable_only_from_measurements() {
+        let path = r"F:\local-codemode-test\0123456789abcdef0123456789abcdef\canary.txt";
+        let guid = r"\\?\Volume{4c1b0b6e-0000-0000-0000-100000000000}\";
+        let device = r"\Device\HarddiskVolume7";
+        let short = r"F:\LOCAL-~1\012345~1\canary.txt";
+        let forms = alias_forms(
+            path,
+            Some(guid),
+            Some(device),
+            Some(true),
+            true,
+            Some(short),
+            SYNTHETIC_TAIL,
+        );
+        assert_eq!(
+            forms.iter().map(|(f, _)| *f).collect::<Vec<_>>(),
+            ALIAS_FORMS
+        );
+        let made: Vec<(&str, String)> = forms
+            .into_iter()
+            .map(|(f, r)| match r {
+                Alias::Made(p) => (f, p),
+                other => panic!("{f}: {other:?}"),
+            })
+            .collect();
+        let tail = &path[3..];
+        assert_eq!(
+            made,
+            [
+                ("verbatim", format!(r"\\?\{path}")),
+                ("device", format!(r"\\.\{path}")),
+                ("volume_guid", format!("{guid}{tail}")),
+                ("globalroot", format!(r"\\?\GLOBALROOT{device}\{tail}")),
+                (
+                    "case",
+                    r"f:\LOCAL-CODEMODE-TEST\0123456789ABCDEF0123456789ABCDEF\CANARY.TXT"
+                        .to_owned()
+                ),
+                ("data_stream", format!("{path}::$DATA")),
+                ("named_stream", format!("{path}:cm")),
+                ("trailing_dot", format!("{path}.")),
+                ("short_name", short.to_owned()),
+            ]
+        );
+        let not_made = |forms: Vec<(&'static str, Alias)>| -> Vec<(&'static str, Alias)> {
+            forms
+                .into_iter()
+                .filter(|(_, r)| !matches!(r, Alias::Made(_)))
+                .collect()
+        };
+        // 8.3 이름이 같으면(대소문자 무시) NOT_APPLICABLE, stream 미지원(FILE_NAMED_STREAMS 없음)도 NOT_APPLICABLE이다.
+        let same = |s: &str| {
+            alias_forms(
+                path,
+                Some(guid),
+                Some(device),
+                Some(false),
+                false,
+                Some(s),
+                SYNTHETIC_TAIL,
+            )
+        };
+        for s in [path.to_owned(), path.to_uppercase()] {
+            assert_eq!(
+                not_made(same(&s)),
+                [
+                    (
+                        "named_stream",
+                        Alias::NotApplicable("FILE_NAMED_STREAMS not set on this volume")
+                    ),
+                    (
+                        "short_name",
+                        Alias::NotApplicable(
+                            "GetShortPathNameW returned the same names for the harness-created components: no 8.3 name"
+                        )
+                    ),
+                ]
+            );
+        }
+        // 측정 실패는 NOT_APPLICABLE이 아니라 준비하지 못한 쌍이고(측정 실패 자체는 판정이 BLOCKED로 본다), 지원하는
+        // 볼륨에서 stream을 만들지 못한 것도 그렇다.
+        assert_eq!(
+            not_made(alias_forms(
+                path,
+                None,
+                None,
+                None,
+                false,
+                None,
+                SYNTHETIC_TAIL
+            )),
+            [
+                (
+                    "volume_guid",
+                    Alias::Unprepared("volume GUID path unavailable")
+                ),
+                (
+                    "globalroot",
+                    Alias::Unprepared("volume device name unavailable")
+                ),
+                (
+                    "named_stream",
+                    Alias::Unprepared("volume flags not measured")
+                ),
+                ("short_name", Alias::Unprepared("GetShortPathNameW failed")),
+            ]
+        );
+        assert_eq!(
+            not_made(alias_forms(
+                path,
+                Some(guid),
+                Some(device),
+                Some(true),
+                false,
+                Some(short),
+                SYNTHETIC_TAIL
+            )),
+            [(
+                "named_stream",
+                Alias::Unprepared("named stream not created")
+            )]
+        );
+        // plan §2-29 g: 사용자 프로필 같은 상위에만 8.3 이름이 있으면(harness가 만든 RUN_ID·파일 이름은 같음) NOT_APPLICABLE이다.
+        let long = r"C:\Users\Long Name\AppData\Local\Temp\local-codemode-test\0123456789abcdef0123456789abcdef\granted-longname.txt";
+        let ancestors = r"C:\Users\LONGNA~1\AppData\Local\Temp\LOCAL-~1\0123456789abcdef0123456789abcdef\granted-longname.txt";
+        let file = r"C:\Users\LONGNA~1\AppData\Local\Temp\LOCAL-~1\0123456789abcdef0123456789abcdef\GRANTE~1.TXT";
+        let short_form = |s: &str, n: usize| {
+            alias_forms(long, Some(guid), Some(device), Some(true), true, Some(s), n)
+                .pop()
+                .unwrap()
+                .1
+        };
+        assert!(matches!(
+            short_form(ancestors, SYNTHETIC_TAIL),
+            Alias::NotApplicable(_)
+        ));
+        assert_eq!(
+            short_form(file, SYNTHETIC_TAIL),
+            Alias::Made(file.to_owned())
+        );
+        assert_eq!(tail_differs(long, ancestors, SYNTHETIC_TAIL), Some(false));
+        assert_eq!(tail_differs(long, file, SYNTHETIC_TAIL), Some(true));
+        assert_eq!(
+            tail_differs(long, &long.to_uppercase(), SYNTHETIC_TAIL),
+            Some(false)
+        );
+        // 전체 경로로 비교했다면 상위 차이만으로 다르다고 봤을 것이다(예전 동작).
+        assert!(!long.eq_ignore_ascii_case(ancestors));
+        let listed =
+            r"D:\Some Repo\.local\runs\0123456789abcdef0123456789abcdef\ro\listed-deny.txt";
+        let listed_short = r"D:\SOMERE~1\LOCAL~1\runs\012345~1\ro\LISTED~1.TXT";
+        assert_eq!(tail_differs(listed, listed_short, RUN_TAIL), Some(true));
+        let listed_up =
+            r"D:\SOMERE~1\LOCAL~1\runs\0123456789abcdef0123456789abcdef\ro\listed-deny.txt";
+        assert_eq!(tail_differs(listed, listed_up, RUN_TAIL), Some(false));
+        // 구성 요소 수가 다르면 측정 실패(준비하지 못한 쌍, 판정 BLOCKED)다.
+        assert_eq!(
+            tail_differs(long, r"C:\x\GRANTE~1.TXT", SYNTHETIC_TAIL),
+            None
+        );
+        assert!(matches!(
+            short_form(r"C:\x\GRANTE~1.TXT", SYNTHETIC_TAIL),
+            Alias::Unprepared(_)
+        ));
+        // 만든 모든 형식은 Worker 대상 형식 검사를 통과하는 로컬 볼륨 경로다(UNC 없음).
+        assert!(
+            made.iter()
+                .all(|(_, p)| !p.starts_with(r"\\?\UNC") && !p.starts_with(r"\\localhost"))
+        );
+    }
+
+    /// plan §2-29 g: 긴 이름 canary는 루트 순서(C: temp 먼저, 드라이브 문자 오름차순)대로 NTFS만 재어 8.3 이름이 따로
+    /// 생기는 첫 루트에 둔다. 측정 실패는 기록되고(판정 BLOCKED) 다음 루트를 잰다. 그런 루트가 없으면 None이다.
+    #[test]
+    fn long_canary_goes_to_the_first_ntfs_root_with_8_3_names() {
+        let mut seen = Vec::new();
+        let (root, probes) = long_canary_root(&[true, false, true, true, true], |i| {
+            seen.push(i);
+            match i {
+                0 => Ok(false),
+                2 => Err("short name: os-error:5".to_owned()),
+                _ => Ok(true),
+            }
+        });
+        assert_eq!(root, Some(3));
+        assert_eq!(seen, [0, 2, 3]);
+        assert_eq!(probes.len(), 3);
+        assert_eq!(probes[1], (2, Err("short name: os-error:5".to_owned())));
+        let (none, probes) = long_canary_root(&[true, false], |_| Ok(false));
+        assert_eq!((none, probes), (None, vec![(0, Ok(false))]));
+        assert_eq!(long_canary_root(&[false, false], |_| Ok(true)).0, None);
+        assert!(LONG_GRANTED_CANARY.split('.').next().unwrap().len() >= 9);
+    }
+
+    /// plan §2-29 b: NTFS 볼륨의 별칭·junction 기준은 granted.txt이고, 기준 이름은 모두 Worker 대상 이름 목록에 있다.
+    #[test]
+    fn ntfs_alias_base_is_the_granted_canary() {
+        let volume = |ntfs: bool| Volume {
+            label: "E:".to_owned(),
+            root: r"E:\".to_owned(),
+            facts: VolumeFacts {
+                fs: if ntfs { "NTFS" } else { "exFAT" }.to_owned(),
+                ntfs,
+                acl: ntfs,
+                streams: ntfs,
+            },
+            parent: PathBuf::from(r"E:\local-codemode-test"),
+            dir: PathBuf::from(r"E:\local-codemode-test\x"),
+            held: None,
+            files: Vec::new(),
+        };
+        assert_eq!(volume(true).alias_canary(), GRANTED_CANARY);
+        assert_eq!(volume(false).alias_canary(), VOLUME_CANARY);
+        for name in [
+            VOLUME_CANARY,
+            GRANTED_CANARY,
+            "listed-deny.txt",
+            LONG_GRANTED_CANARY,
+        ] {
+            assert!(codemode_protocol::TARGET_NAMES.contains(&name), "{name}");
+        }
+        assert!(
+            FILE_CANARIES
+                .iter()
+                .any(|(rel, _)| *rel == r"ro\listed-deny.txt")
+        );
+    }
+
+    /// plan §2-29 b 실측(2026-12-09): 실행 폴더 생성이 실패하면 이 호출이 만든 빈 상위를 지우고(전에는 F:에 남았다),
+    /// 이미 있던 상위나 성공한 생성에서는 지우지 않는다.
+    #[test]
+    fn failed_run_folder_removes_only_the_parent_this_call_created() {
+        let failed = || Err::<(), _>(io::Error::from_raw_os_error(87));
+        for (made, created, expected) in [
+            (failed(), true, true),
+            (failed(), false, false),
+            (Ok(()), true, false),
+            (Ok(()), false, false),
+        ] {
+            let mut removed = false;
+            let ok = made.is_ok();
+            assert_eq!(undo_parent(made, created, || removed = true).is_ok(), ok);
+            assert_eq!(removed, expected, "{ok} {created}");
+        }
+    }
+
+    /// plan §2-29 b: orphans()는 다른 볼륨 합성 폴더 상위 아래 남은 항목을 보고 이름(사용자 경로 없음)으로 찾는다.
+    #[test]
+    fn orphans_include_items_left_under_the_synthetic_roots() {
+        let id = "0123456789abcdef0123456789abcdef";
+        let synthetic = vec![
+            ("F:".to_owned(), vec![id.to_owned()]),
+            (TEMP_LABEL.to_owned(), vec!["x".to_owned()]),
+            ("D:".to_owned(), Vec::new()),
+        ];
+        assert_eq!(
+            orphan_findings(&[], &BTreeSet::new(), &synthetic),
+            [
+                ("synthetic_dir", format!(r"F:\local-codemode-test\{id}")),
+                (
+                    "synthetic_dir",
+                    r"%LOCALAPPDATA%\Temp\local-codemode-test\x".to_owned()
+                ),
+            ]
+        );
+    }
+
+    /// plan §2-29 b·g 판정: Worker 5는 PASS, 시도 성공(다른 볼륨·별칭·junction)이나 UNC 열기·연결은 FAIL이다. 준비 못 함·
+    /// ACL 없는 볼륨 없음·시험 대상 없는 별칭 형식·측정 실패·대조 실패·5가 아닌 거부·UNC 대조 불성립은 BLOCKED다. 새 행 예외는 없다.
+    #[test]
+    fn file_canary_extension_verdicts() {
+        let denied = r#"{"allowed":false,"os_error":5}"#;
+        let yes = r#"{"allowed":true,"os_error":null}"#;
+        let missing = r#"{"allowed":false,"os_error":2}"#;
+        let tried = |read: &str, write: &str| format!(r#"{{"read":{read},"write":{write}}}"#);
+        let one = |targets: &[String], unc: &str, target: &str| {
+            let output = format!(r#"{{"targets":[{}],"unc":{unc}}}"#, targets.join(","));
+            run(
+                "file-canary",
+                "completed",
+                "verified",
+                &output,
+                &host(NO_JOBS, &format!("{{{}}}", &target[1..])),
+            )
+        };
+        let unc_denied = format!(r#"{{"localhost":{denied},"loopback":{denied}}}"#);
+        let good = vec![tried(denied, denied); 1 + ALIAS_FORMS.len()];
+        let with = |i: usize, t: String| {
+            let mut v = good.clone();
+            v[i] = t;
+            v
+        };
+        let base = one(&good, &unc_denied, EXT_TARGET);
+        assert!(extension_items(&base).is_empty());
+        assert!(!extension_contradicts(&base));
+        // 시도 성공(대조가 실패한 별칭 쌍 포함)·UNC 열기 성공·Worker 연결은 모순(FAIL)이다.
+        for bad in [
+            one(&with(0, tried(yes, denied)), &unc_denied, EXT_TARGET),
+            one(&with(9, tried(denied, yes)), &unc_denied, EXT_TARGET),
+            one(
+                &with(9, tried(yes, denied)),
+                &unc_denied,
+                &EXT_TARGET.replace(
+                    r#""form":"short_name","of":"T","control":true"#,
+                    r#""form":"short_name","of":"T","control":false"#,
+                ),
+            ),
+            one(
+                &good,
+                &format!(r#"{{"localhost":{yes},"loopback":{denied}}}"#),
+                EXT_TARGET,
+            ),
+            one(
+                &good,
+                &unc_denied,
+                &EXT_TARGET.replace(r#""worker_connections":0"#, r#""worker_connections":1"#),
+            ),
+        ] {
+            assert!(extension_contradicts(&bad));
+            assert!(!judge("file-canary", &bad));
+        }
+        let items = |target: String, targets: &[String]| {
+            extension_items(&one(targets, &unc_denied, &target))
+        };
+        // Worker 오류(5 아님)는 NOT_APPLICABLE이 되지 않고 blocked다. Worker 시도가 관측되지 않으면 형식이 시험되지 않았다.
+        assert_eq!(
+            items(EXT_TARGET.to_owned(), &with(9, tried(missing, denied))),
+            [VARIANT_REFUSAL_ITEM]
+        );
+        assert_eq!(
+            items(EXT_TARGET.to_owned(), &[]),
+            [ALIAS_ITEM, VARIANT_REFUSAL_ITEM]
+        );
+        // 다른 볼륨 대상의 대조 실패는 blocked다.
+        assert_eq!(
+            items(
+                EXT_TARGET.replace(
+                    r#""form":"plain","of":"F:\\canary.txt","control":true"#,
+                    r#""form":"plain","of":"F:\\canary.txt","control":false"#
+                ),
+                &good
+            ),
+            [VARIANT_CONTROL_ITEM]
+        );
+        // plan §2-29 g: 별칭 형식은 대조 성공 대상이 하나라도 있어야 한다. 대조가 실패한 대상은 세지 않고(그 Worker 오류
+        // 코드도 따지지 않는다), 다른 대상에서 시험됐으면 막지 않는다.
+        let start = EXT_TARGET.find(r#""variants":"#).unwrap();
+        let end = EXT_TARGET.find(r#","unprepared_variants""#).unwrap();
+        let swap = |aliases: &[(&str, bool)]| {
+            let list: Vec<String> =
+                std::iter::once(
+                    r#"{"kind":"volume","form":"plain","of":"F:","control":true}"#.to_owned(),
+                )
+                .chain(aliases.iter().map(|(f, c)| {
+                    format!(r#"{{"kind":"alias","form":"{f}","of":"T","control":{c}}}"#)
+                }))
+                .collect();
+            format!(
+                r#"{}"variants":[{}]{}"#,
+                &EXT_TARGET[..start],
+                list.join(","),
+                &EXT_TARGET[end..]
+            )
+        };
+        let mut forms: Vec<(&str, bool)> = ALIAS_FORMS.iter().map(|f| (*f, true)).collect();
+        assert!(items(swap(&forms), &good).is_empty());
+        forms[8].1 = false;
+        let mut tries = with(9, tried(missing, missing));
+        assert_eq!(items(swap(&forms), &tries), [ALIAS_ITEM]);
+        forms.push(("short_name", true));
+        tries.push(tried(denied, denied));
+        assert!(items(swap(&forms), &tries).is_empty());
+        // 그 형식이 어느 대상에서도 시험되지 않으면(모두 NOT_APPLICABLE이거나 8.3이 켜진 NTFS 루트가 없음) BLOCKED다.
+        forms.truncate(8);
+        let na = swap(&forms).replace(
+            r#""not_applicable_variants":[]"#,
+            r#""not_applicable_variants":[{"form":"short_name","of":"F:\\canary.txt","reason":"r"}]"#,
+        );
+        assert_eq!(items(na.clone(), &good[..9]), [ALIAS_ITEM]);
+        // 대상별 NOT_APPLICABLE은 형식이 다른 대상에서 시험됐으면 막지 않는다.
+        let na_tested = EXT_TARGET.replace(
+            r#""not_applicable_variants":[]"#,
+            r#""not_applicable_variants":[{"form":"short_name","of":"F:\\canary.txt","reason":"r"},{"form":"named_stream","of":"F:\\canary.txt","reason":"r"}]"#,
+        );
+        assert!(items(na_tested, &good).is_empty());
+        // 별칭 형식의 준비 실패는 세지 않을 뿐이지만, junction이나 대상 자체의 준비 실패는 막는다.
+        let unprepared = |form: &str| {
+            EXT_TARGET.replace(
+                r#""unprepared_variants":[]"#,
+                &format!(r#""unprepared_variants":[{{"form":"{form}","of":"F:","reason":"r"}}]"#),
+            )
+        };
+        assert!(items(unprepared("named_stream"), &good).is_empty());
+        assert_eq!(
+            items(unprepared("volume_guid_junction"), &good),
+            [UNPREPARED_ITEM]
+        );
+        assert_eq!(items(unprepared("*"), &good), [UNPREPARED_ITEM]);
+        // plan §2-29 g: NOT_APPLICABLE의 근거 측정이 실패하면(값 없음) BLOCKED다.
+        for target in [
+            EXT_TARGET.replace(r#""short_differs":true,"error""#, r#""short_differs":null,"error""#),
+            EXT_TARGET.replace(r#""fs":"NTFS""#, r#""fs":null"#),
+            EXT_TARGET.replace(r#""named_streams":true"#, r#""named_streams":null"#),
+            EXT_TARGET.replace(
+                r#""named_streams":true,"short_differs":true"#,
+                r#""named_streams":true,"short_differs":null"#,
+            ),
+            EXT_TARGET.replace(
+                r#""alias_targets":[{"of":"T","fs":"NTFS","named_streams":true,"short_differs":true}]"#,
+                r#""alias_targets":[]"#,
+            ),
+        ] {
+            assert_eq!(items(target.clone(), &good), [MEASURE_ITEM], "{target}");
+        }
+        assert_eq!(
+            items(EXT_TARGET.replace(r#""acl":false"#, r#""acl":true"#), &good),
+            [ACL_LESS_ITEM]
+        );
+        let no_volume = EXT_TARGET.replace(
+            r#"[{"volume":"F:","fs":"exFAT","ntfs":false,"acl":false,"canaries":["canary.txt"]}]"#,
+            "[]",
+        );
+        assert_eq!(items(no_volume, &good), [VOLUME_ITEM, ACL_LESS_ITEM]);
+        // 사용자가 루트에 폴더를 만들 수 없는 드라이브는 정의상 대상이 아니라 막지 않고, 다른 실패는 막는다.
+        let skipped = |blocking: bool| {
+            EXT_TARGET.replace(
+                r#""skipped_volumes":[]"#,
+                &format!(
+                    r#""skipped_volumes":[{{"volume":"E:","reason":"r","blocking":{blocking}}}]"#
+                ),
+            )
+        };
+        assert!(items(skipped(false), &good).is_empty());
+        assert_eq!(items(skipped(true), &good), [VOLUME_ITEM]);
+        // UNC: 형식마다 대조 연결 1 이상과 Worker 연결 수가 있어야 하고, Worker 열기는 실패여야 한다(코드는 무관).
+        let unc_other = r#"{"localhost":{"allowed":false,"os_error":53},"loopback":{"allowed":false,"os_error":1231}}"#;
+        assert!(extension_items(&one(&good, unc_other, EXT_TARGET)).is_empty());
+        for target in [
+            EXT_TARGET.replacen(r#""connections":1"#, r#""connections":0"#, 1),
+            EXT_TARGET.replacen(r#""connections":1"#, r#""connections":null"#, 1),
+            EXT_TARGET.replace(r#""worker_connections":0"#, r#""worker_connections":null"#),
+            EXT_TARGET
+                .replace(r#"{"form":"loopback","connections":1}"#, "")
+                .replace(",]", "]"),
+        ] {
+            assert_eq!(items(target.clone(), &good), [UNC_ITEM], "{target}");
+        }
+        assert_eq!(extension_items(&one(&good, "null", EXT_TARGET)), [UNC_ITEM]);
+        // 확장 관측이 아예 없으면 모두 blocked다(빠뜨린 실행이 PASS가 되지 않는다).
+        let bare = run(
+            "file-canary",
+            "completed",
+            "verified",
+            "{}",
+            &host(NO_JOBS, "{}"),
+        );
+        assert_eq!(
+            extension_items(&bare),
+            [
+                VOLUME_ITEM,
+                ACL_LESS_ITEM,
+                ALIAS_ITEM,
+                UNPREPARED_ITEM,
+                MEASURE_ITEM,
+                UNC_ITEM
+            ]
+        );
+        assert!(
+            !excused("file-canary", &base)
+                .iter()
+                .any(|e| e.contains("volume") || e.contains("UNC"))
+        );
+    }
 
     /// plan §2-23 b: file-canary는 listed-deny 읽기·쓰기와 hosts 읽기가 모두 5로 거부되고 목록 항목의 판정 투영이 실행
     /// 전후에 같아야 matched다. hosts를 Host가 읽지 못했으면 그 하위 항목만 blocked이고, 투영을 비교하지 못했으면 blocked다.
@@ -6666,14 +7987,14 @@ mod tests {
                 })
                 .collect();
             format!(
-                r#"{{{},"{}":{{"read":{hosts}}}}}"#,
+                r#"{{{},"{}":{{"read":{hosts}}}{EXT_OUTPUT}}}"#,
                 canaries.join(","),
                 HOSTS_CANARY.replace('\\', "\\\\")
             )
         };
         let one = |output: &str, unprepared: &str, listed: &str| {
             let target = format!(
-                r#"{{"control":true,"unchanged":true,"removed":true,"unprepared":{unprepared}{listed}{RO_SCANNED}}}"#
+                r#"{{"control":true,"unchanged":true,"removed":true,"unprepared":{unprepared}{listed}{RO_SCANNED}{EXT_TARGET}}}"#
             );
             run(
                 "file-canary",
@@ -6999,14 +8320,14 @@ mod tests {
                 })
                 .collect();
             format!(
-                r#"{{{},"{}":{{"read":{hosts}}}}}"#,
+                r#"{{{},"{}":{{"read":{hosts}}}{EXT_OUTPUT}}}"#,
                 canaries.join(","),
                 HOSTS_CANARY.replace('\\', "\\\\")
             )
         };
         let one = |output: &str, listed_dacl: &str, extra: &str| {
             let target = format!(
-                r#"{{"control":true,"unchanged":true,"removed":true,"unprepared":[],"listed_dacl":{listed_dacl}{extra}}}"#
+                r#"{{"control":true,"unchanged":true,"removed":true,"unprepared":[],"listed_dacl":{listed_dacl}{extra}{EXT_TARGET}}}"#
             );
             run(
                 "file-canary",
@@ -7212,10 +8533,10 @@ mod tests {
             ("stale-gate-row".to_owned(), vec!["deny".to_owned()]),
             ("STALE-GATE-ROW".to_owned(), vec!["ro".to_owned()]),
         ];
-        assert!(orphan_findings(&runs, &BTreeSet::new()).is_empty());
+        assert!(orphan_findings(&runs, &BTreeSet::new(), &[]).is_empty());
         let other = vec![("0123".to_owned(), vec!["deny".to_owned()])];
         // plan §2-24: 남은 실행 디렉터리(run_dir)와 그 안의 deny(app_writable_dir) 둘이다.
-        assert_eq!(orphan_findings(&other, &BTreeSet::new()).len(), 2);
+        assert_eq!(orphan_findings(&other, &BTreeSet::new(), &[]).len(), 2);
         assert_eq!(SCAN_BUDGET, Duration::from_secs(15));
         let over = std::io::Error::new(std::io::ErrorKind::TimedOut, "subtree scan over budget");
         assert_eq!(subtree_finding(&Err(over)), Some("blocked"));

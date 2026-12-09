@@ -19,8 +19,9 @@ use windows_sys::Wdk::Storage::FileSystem::{
     FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
 };
 use windows_sys::Win32::Foundation::{
-    ERROR_HANDLE_EOF, ERROR_NO_MORE_FILES, ERROR_SUCCESS, INVALID_HANDLE_VALUE, LocalFree,
-    OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError, UNICODE_STRING,
+    ERROR_HANDLE_EOF, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES,
+    ERROR_SUCCESS, INVALID_HANDLE_VALUE, LocalFree, OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError,
+    UNICODE_STRING,
 };
 use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
 use windows_sys::Win32::Security::{
@@ -28,10 +29,11 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, DELETE, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_ATTRIBUTE_TAG_INFO, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_BOTH_DIR_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO, FILE_STREAM_INFO,
-    FileAttributeTagInfo, FileDispositionInfo, FileIdBothDirectoryInfo,
+    FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_FULL_DIR_INFO, FILE_ID_BOTH_DIR_INFO, FILE_LIST_DIRECTORY,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO,
+    FILE_STREAM_INFO, FileAttributeTagInfo, FileBasicInfo, FileDispositionInfo,
+    FileFullDirectoryInfo, FileFullDirectoryRestartInfo, FileIdBothDirectoryInfo,
     FileIdBothDirectoryRestartInfo, FileStandardInfo, FileStreamInfo, GetFileInformationByHandleEx,
     OPEN_EXISTING, READ_CONTROL, SYNCHRONIZE, SetFileInformationByHandle,
 };
@@ -76,6 +78,95 @@ pub fn create_run_dir(run_id: &RunId) -> io::Result<RunDir> {
         FILE_DIRECTORY_FILE,
     )
     .map(RunDir)
+}
+
+/// plan §2-29 b: 다른 볼륨 합성 폴더 `parent\RUN_ID`를 [`create_run_dir`]처럼 한 호출로 만들며 연다(지울 때까지 쥐므로
+/// 다른 Host의 시작 정리가 지우지 못한다). parent를 reparse를 따라가지 않고 열어 reparse가 아님을 확인한다.
+pub fn create_synthetic_dir(parent: &Path, run_id: &RunId) -> io::Result<RunDir> {
+    let dir = open_dir_path(parent)?;
+    if reparse(&dir)? {
+        return Err(redirected());
+    }
+    nt_open(
+        &dir,
+        run_id.as_str(),
+        RUN_DIR_ACCESS,
+        RUN_DIR_SHARE,
+        FILE_CREATE,
+        FILE_DIRECTORY_FILE,
+    )
+    .map(RunDir)
+}
+
+/// plan §2-29 b·§2-24: 합성 폴더 상위마다(없으면 건너뜀, reparse면 오류 → blocked) 죽은 Host가 남긴 빈 `RUN_ID` 폴더를
+/// 공유 없는 `DELETE` 열기로 지우고(살아 있는 Host가 쥔 폴더는 열리지 않는다), 이 호출이 무엇을 지웠을 때만 비게 된 상위도 지운다. canary가 남은
+/// 폴더는 지우지 않고 orphans()가 보고한다. 지운 `RUN_ID`를 상위별로 돌려준다.
+pub fn clean_stale_synthetic(parents: &[&Path]) -> io::Result<Vec<(usize, String)>> {
+    // SAFETY: 현재 프로세스 의사 핸들은 닫을 필요가 없다.
+    let user = super::process::token_facts(unsafe { GetCurrentProcess() })?.user;
+    let mut fs = NtRuns { user };
+    let mut removed = Vec::new();
+    for (i, parent) in parents.iter().enumerate() {
+        let dir = match open_dir_path(parent) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            opened => opened?,
+        };
+        if reparse(&dir)? {
+            return Err(redirected());
+        }
+        let gone = clean_empty(&mut fs, &dir)?;
+        drop(dir);
+        if !gone.is_empty() {
+            let _ = remove_dir_if_empty(parent);
+        }
+        removed.extend(gone.into_iter().map(|id| (i, id)));
+    }
+    Ok(removed)
+}
+
+/// parent 안의 `RUN_ID` 이름 디렉터리 중 reparse가 아니고 비어 있는 것만 지운다. 열 수 없거나(사용 중) 지우지 못하면 남긴다.
+fn clean_empty<F: RunsFs>(fs: &mut F, parent: &F::Handle) -> io::Result<Vec<String>> {
+    let mut removed = Vec::new();
+    for name in fs.list(parent)? {
+        if RunId::parse(&name).is_err() {
+            continue;
+        }
+        let Ok(dir) = fs.open(parent, &name, true) else {
+            continue;
+        };
+        if fs.reparse(&dir)? || !fs.list(&dir)?.is_empty() {
+            continue;
+        }
+        if fs.delete(dir).is_ok() {
+            removed.push(name);
+        }
+    }
+    Ok(removed)
+}
+
+/// path가 reparse가 아닌 빈 디렉터리면 공유 없는 `DELETE` 열기로 지운다. 지웠는가. 사용 중·비어 있지 않음은 false다.
+pub fn remove_dir_if_empty(path: &Path) -> io::Result<bool> {
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: NUL로 끝나는 경로만 넘기고 상속되지 않는 핸들을 받는다. 공유 0이라 다른 핸들이 있으면 실패한다.
+    let raw = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            CLEAN_ACCESS | FILE_LIST_DIRECTORY,
+            CLEAN_SHARE,
+            null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            null_mut(),
+        )
+    };
+    if raw == INVALID_HANDLE_VALUE {
+        return Ok(false);
+    }
+    let dir = super::owned(raw)?;
+    if reparse(&dir)? || !names(&dir)?.is_empty() {
+        return Ok(false);
+    }
+    dispose(dir).map(|()| true)
 }
 
 /// 만든 핸들은 쥐고, readonly 시험 정책에서 이미 있으면(file-canary 준비가 만들어 쥐고 있다) None, 그 밖의 실패(P0의
@@ -341,8 +432,23 @@ fn info<T: Default>(h: &OwnedHandle, class: i32) -> io::Result<T> {
 }
 
 fn reparse(h: &OwnedHandle) -> io::Result<bool> {
-    let tag: FILE_ATTRIBUTE_TAG_INFO = info(h, FileAttributeTagInfo)?;
-    Ok(tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+    let attributes = reparse_attributes(
+        info::<FILE_ATTRIBUTE_TAG_INFO>(h, FileAttributeTagInfo).map(|t| t.FileAttributes),
+        || info::<FILE_BASIC_INFO>(h, FileBasicInfo).map(|b| b.FileAttributes),
+    )?;
+    Ok(attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+}
+
+/// exFAT·FAT는 FileAttributeTagInfo를 ERROR_INVALID_PARAMETER(87)로 거절한다(plan §2-29 b 실측). 그때만 같은 속성
+/// 비트(FILE_ATTRIBUTE_REPARSE_POINT 포함)를 담은 FileBasicInfo로 읽고, 다른 오류는 그대로 돌려준다.
+fn reparse_attributes(
+    tag: io::Result<u32>,
+    basic: impl FnOnce() -> io::Result<u32>,
+) -> io::Result<u32> {
+    match tag {
+        Err(e) if e.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) => basic(),
+        other => other,
+    }
 }
 
 /// 정보 버퍼(8바이트 정렬, 64 KiB).
@@ -351,9 +457,36 @@ fn buffer() -> Vec<u64> {
 }
 
 fn names(dir: &OwnedHandle) -> io::Result<Vec<String>> {
+    match list_names(
+        dir,
+        [FileIdBothDirectoryRestartInfo, FileIdBothDirectoryInfo],
+        id_entry,
+    ) {
+        Err(e) if listing_fallback(e.raw_os_error()) => list_names(
+            dir,
+            [FileFullDirectoryRestartInfo, FileFullDirectoryInfo],
+            full_entry,
+        ),
+        listed => listed,
+    }
+}
+
+/// plan §2-29 b: exFAT 등 FileIdBothDirectoryInfo를 지원하지 않는 파일 시스템(ERROR_INVALID_PARAMETER·ERROR_INVALID_FUNCTION)은
+/// FileFullDirectoryInfo로 다시 연다. 그 밖의 오류는 그대로 실패다.
+fn listing_fallback(code: Option<i32>) -> bool {
+    code == Some(ERROR_INVALID_PARAMETER as i32) || code == Some(ERROR_INVALID_FUNCTION as i32)
+}
+
+/// [restart, 다음] 정보 클래스로 dir의 이름(`.`·`..` 제외)을 처음부터 끝까지 읽는다. entry는 항목 포인터에서 (NextEntryOffset,
+/// 이름)을 읽는다.
+fn list_names(
+    dir: &OwnedHandle,
+    classes: [i32; 2],
+    entry: unsafe fn(*const u8) -> (u32, String),
+) -> io::Result<Vec<String>> {
     let mut buf = buffer();
     let mut names = Vec::new();
-    let mut class = FileIdBothDirectoryRestartInfo;
+    let mut class = classes[0];
     loop {
         // SAFETY: 크기를 알려 준 지역 버퍼만 넘긴다.
         let ok = unsafe {
@@ -371,23 +504,13 @@ fn names(dir: &OwnedHandle) -> io::Result<Vec<String>> {
             }
             return Err(e);
         }
-        class = FileIdBothDirectoryInfo;
+        class = classes[1];
         let base = buf.as_ptr().cast::<u8>();
         let mut at = 0usize;
         loop {
-            // SAFETY: 성공한 호출이 버퍼 안에 8바이트 정렬 항목을 NextEntryOffset으로 이어 채웠고, 이름은 FileName에서
-            // FileNameLength바이트다.
-            let (next, name) = unsafe {
-                let entry = base.add(at);
-                let info = entry.cast::<FILE_ID_BOTH_DIR_INFO>();
-                let name = std::slice::from_raw_parts(
-                    entry
-                        .add(offset_of!(FILE_ID_BOTH_DIR_INFO, FileName))
-                        .cast::<u16>(),
-                    (*info).FileNameLength as usize / 2,
-                );
-                ((*info).NextEntryOffset, String::from_utf16_lossy(name))
-            };
+            // SAFETY: 성공한 호출이 버퍼 안에 8바이트 정렬 항목을 NextEntryOffset으로 이어 채웠고, entry는 그 클래스의
+            // 구조체로 읽는다.
+            let (next, name) = unsafe { entry(base.add(at)) };
             if name != "." && name != ".." {
                 names.push(name);
             }
@@ -396,6 +519,38 @@ fn names(dir: &OwnedHandle) -> io::Result<Vec<String>> {
             }
             at += next as usize;
         }
+    }
+}
+
+/// # Safety
+/// entry는 FileIdBothDirectoryInfo 호출이 채운 항목이고, 이름은 FileName에서 FileNameLength바이트다.
+unsafe fn id_entry(entry: *const u8) -> (u32, String) {
+    // SAFETY: 호출자가 보장한다.
+    unsafe {
+        let info = entry.cast::<FILE_ID_BOTH_DIR_INFO>();
+        let name = std::slice::from_raw_parts(
+            entry
+                .add(offset_of!(FILE_ID_BOTH_DIR_INFO, FileName))
+                .cast::<u16>(),
+            (*info).FileNameLength as usize / 2,
+        );
+        ((*info).NextEntryOffset, String::from_utf16_lossy(name))
+    }
+}
+
+/// # Safety
+/// entry는 FileFullDirectoryInfo 호출이 채운 항목이고, 이름은 FileName에서 FileNameLength바이트다.
+unsafe fn full_entry(entry: *const u8) -> (u32, String) {
+    // SAFETY: 호출자가 보장한다.
+    unsafe {
+        let info = entry.cast::<FILE_FULL_DIR_INFO>();
+        let name = std::slice::from_raw_parts(
+            entry
+                .add(offset_of!(FILE_FULL_DIR_INFO, FileName))
+                .cast::<u16>(),
+            (*info).FileNameLength as usize / 2,
+        );
+        ((*info).NextEntryOffset, String::from_utf16_lossy(name))
     }
 }
 
@@ -495,6 +650,40 @@ mod tests {
 
     const ID: &str = "0123456789abcdef0123456789abcdef";
     const DENY: &str = DENY_LIST_FILE;
+
+    /// plan §2-29 b 실측(2026-12-09): exFAT F:에서 FileAttributeTagInfo가 87로 실패해 합성 폴더를 만들지 못하고 빈 상위도
+    /// 남았다. 87일 때만 FileBasicInfo 속성으로 판단하며(reparse 비트는 그대로 거부), 다른 오류는 그대로 실패다.
+    /// plan §2-29 b: exFAT에서 빈 폴더 확인(names)이 FileIdBothDirectoryInfo로 실패하면(87·1) FileFullDirectoryInfo로 다시
+    /// 읽고, 다른 오류(접근 거부 등)나 성공은 그대로다.
+    #[test]
+    fn directory_listing_falls_back_only_on_unsupported_class() {
+        assert!(listing_fallback(Some(ERROR_INVALID_PARAMETER as i32)));
+        assert!(listing_fallback(Some(ERROR_INVALID_FUNCTION as i32)));
+        for code in [None, Some(5), Some(ERROR_NO_MORE_FILES as i32), Some(2)] {
+            assert!(!listing_fallback(code), "{code:?}");
+        }
+    }
+
+    #[test]
+    fn reparse_check_falls_back_to_basic_info_only_on_invalid_parameter() {
+        let invalid = || Err(io::Error::from_raw_os_error(ERROR_INVALID_PARAMETER as i32));
+        let plain = 0x10;
+        assert_eq!(reparse_attributes(invalid(), || Ok(plain)).unwrap(), plain);
+        let link = plain | FILE_ATTRIBUTE_REPARSE_POINT;
+        assert_eq!(reparse_attributes(invalid(), || Ok(link)).unwrap(), link);
+        assert_eq!(
+            reparse_attributes(Ok(link), || unreachable!()).unwrap(),
+            link
+        );
+        let denied = || Err(io::Error::from_raw_os_error(5));
+        assert_eq!(
+            reparse_attributes(denied(), || Ok(plain))
+                .unwrap_err()
+                .raw_os_error(),
+            Some(5)
+        );
+        assert!(reparse_attributes(invalid(), invalid).is_err());
+    }
 
     #[derive(Clone)]
     struct Node {
@@ -690,6 +879,32 @@ mod tests {
         assert!(app_sid("s-1-15-2-1"));
         assert!(!app_sid("S-1-5-18"));
         assert!(!app_sid("S-1-15-21"));
+    }
+
+    /// plan §2-29 b: 합성 폴더 상위의 정리는 RUN_ID 이름의 빈 폴더만 지운다. canary가 남았거나 사용 중이거나 reparse거나
+    /// 이름이 RUN_ID가 아니면 남긴다(orphans()가 찾는다).
+    #[test]
+    fn synthetic_cleanup_removes_only_empty_run_id_dirs() {
+        let parent = "runs".to_owned();
+        let mut fs = Mock::with(ID, &[]);
+        assert_eq!(clean_empty(&mut fs, &parent).unwrap(), [ID]);
+        assert_eq!(fs.deleted, [format!(r"runs\{ID}")]);
+        let upper = ID.to_ascii_uppercase();
+        let cases = [
+            ("canary left", Mock::with(ID, &["canary.txt"])),
+            ("granted left", Mock::with(ID, &["granted.txt"])),
+            ("in use", Mock::with(ID, &[]).edit("", |n| n.busy = true)),
+            (
+                "reparse",
+                Mock::with(ID, &[]).edit("", |n| n.reparse = true),
+            ),
+            ("not a run id", Mock::with("other", &[])),
+            ("RUN_ID case", Mock::with(&upper, &[])),
+        ];
+        for (why, mut fs) in cases {
+            assert!(clean_empty(&mut fs, &parent).unwrap().is_empty(), "{why}");
+            assert!(fs.deleted.is_empty(), "{why}");
+        }
     }
 
     /// `.local\runs`가 reparse면 열거하지 않고 오류(→ blocked)다.
