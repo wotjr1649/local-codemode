@@ -43,7 +43,7 @@ protocol은 순수 IPC 계약이다. MXC·정책 집행/감독용 OS 의존성�
 
 새 자체 Rust는 기본 unsafe 금지다. Native backend(외부 Job·launcher 포함)와, 고정 Native 검사·이미지 로딩 완화를 위한 Worker의 최소 OS 호출 모듈에서만 좁게 허용하며 FFI·handle ownership·Drop·취소/부모 사망을 검토한다. 외부 생성 코드의 FFI·동적 로딩은 금지한다. 외부 SDK 자체의 unsafe 부재를 주장하지 않는다.
 
-Cargo.lock을 추적하고 검증/Release는 --locked를 사용한다. Git dependency는 immutable revision을 고정한다. feature·target·native 부속물·빌드 환경도 입력이다. build.rs/proc-macro를 포함한 직접/전이 실행 코드의 출처·해시·효과·라이선스를 실행 전에 검토한다. lock·공식 출처·--offline만으로 신뢰나 OS 격리를 보장하지 않는다. `.cargo/config.toml`은 msvc target의 모든 crate에 `-C control-flow-guard=checks`와 `/CETCOMPAT`를, cc가 빌드하는 모든 C 객체에 `/guard:cf`(force)를 더하며 `/GS-`를 쓰지 않는다. 형식·lint는 고정 toolchain의 rustfmt/clippy를 쓰며 실제 명령은 plan에 둔다. 전역 allow나 검사 완화로 통과시키지 않는다.
+Cargo.lock을 추적하고 검증/Release는 --locked를 사용한다. Git dependency는 immutable revision을 고정한다. feature·target·native 부속물·빌드 환경도 입력이다. build.rs/proc-macro를 포함한 직접/전이 실행 코드의 출처·해시·효과·라이선스를 실행 전에 검토한다. lock·공식 출처·--offline만으로 신뢰나 OS 격리를 보장하지 않는다. `.cargo/config.toml`은 msvc target의 모든 crate에 `-C control-flow-guard=checks`와 링크 `/CETCOMPAT`·`/Brepro`를, cc가 빌드하는 모든 C 객체에 `/guard:cf /Brepro`(force)를 더하며 `/GS-`를 쓰지 않는다. 형식·lint는 고정 toolchain의 rustfmt/clippy를 쓰며 실제 명령은 plan에 둔다. 전역 allow나 검사 완화로 통과시키지 않는다.
 
 ## 3. Git·설정·증거
 

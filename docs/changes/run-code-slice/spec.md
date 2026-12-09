@@ -55,8 +55,8 @@ rquickjs의 대가와 사실(T-1이 다시 확인한다):
 - **고정:** `rquickjs = "=0.15.0"`이고 기본 feature(`std`)만 쓴다. 번들 QuickJS-NG는 rquickjs-sys 0.15.0의 submodule 커밋 `d06a85c`다 [S-3]. 버전 고정과 `Cargo.lock` `checksum`은 T-1 기록과 같아야 한다(plan C-06).
 - **보안 권고:** T-1과 모든 버전 변경 때 공개 자료 세 곳을 읽는다. 새 도구는 설치하지 않는다. (1) RustSec `advisory-db` GitHub 저장소의 `crates/<이름>/`(lock에 든 모든 crate), (2) quickjs-ng/quickjs GitHub Security Advisories, (3) DelSkayn/rquickjs Security Advisories. 번들 커밋에 해당하는 미해결 권고가 있거나 확인할 수 없으면 채택을 보류한다(plan C-19). 결과는 증거 기록에만 둔다.
 - **MSVC·링크 강화:**
-  - `.cargo/config.toml`의 `[target.x86_64-pc-windows-msvc] rustflags`에 `-C control-flow-guard=checks`와 `-C link-arg=/CETCOMPAT`를 넣는다 [S-7]. 이 rustflags는 그 target의 모든 crate(MXC SDK 의존과 시험 바이너리 포함)에 적용된다.
-  - 같은 파일 `[env]`에 `CFLAGS_x86_64_pc_windows_msvc = { value = "/guard:cf", force = true }`를 넣는다. 이 값은 cc가 빌드하는 모든 C 객체(MXC SDK 의존 포함)에 적용된다. cc는 `<var>_<target_with_underscores>` 형식을 읽고 [S-8], Cargo `[env]`는 build script에도 전달된다 [S-9].
+  - `.cargo/config.toml`의 `[target.x86_64-pc-windows-msvc] rustflags`에 `-C control-flow-guard=checks`, `-C link-arg=/CETCOMPAT`, `-C link-arg=/Brepro`를 넣는다 [S-7]. 이 rustflags는 그 target의 모든 crate(MXC SDK 의존과 시험 바이너리 포함)에 적용된다.
+  - 같은 파일 `[env]`에 `CFLAGS_x86_64_pc_windows_msvc = { value = "/guard:cf /Brepro", force = true }`를 넣는다. 이 값은 cc가 빌드하는 모든 C 객체(MXC SDK 의존 포함)에 적용된다. cc는 `<var>_<target_with_underscores>` 형식을 읽고 [S-8], Cargo `[env]`는 build script에도 전달된다 [S-9].
   - `/GS`는 MSVC 기본값이다 [S-10]. `/GS-`가 없어야 한다.
   - 재현 빌드: rustflags에 `-C link-arg=/Brepro`, CFLAGS에 `/Brepro`를 더해 C 객체와 링크 산출물의 시각 값을 없앤다. 같은 입력이면 같은 Worker·CLI 해시가 나와야 한다(2026-12-10 소유자 결정, 마감 점검 사고 뒤).
   - CFG는 컴파일러 `/guard:cf`, 링커 `/GUARD:CF`, `/DYNAMICBASE`가 모두 필요하다 [S-11]. `/CETCOMPAT`는 x64 이미지를 CET Shadow Stack 호환으로 표시한다 [S-12].

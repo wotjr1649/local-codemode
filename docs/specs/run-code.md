@@ -39,3 +39,10 @@
 - `Backend::bridge(&mut self, process)`의 기본값은 아무것도 하지 않는 것이다. `run_bridged`만 Start 전에 불러 그 Worker의 출력 읽기를 중계용으로 바꾼다. 막힌 읽기는 콘솔 제어 신호면 `TimedOut`, 출력 예산 위반이면 `QuotaExceeded`로 깬다. fixture·conformance 읽기는 부르지 않아 동작이 바뀌지 않는다.
 - `Sandbox::run_bridged(ready, session, payload, frames, broker)`는 `run`과 같은 거부 조건(fixture 정책·conformance 세션)을 쓴다. Start를 `send`한 뒤 실행 deadline까지 `frames`를 읽어 `session.receive`에 넘긴다.
 - ToolCall이면 §4의 인가를 거쳐 `broker`를 부르고 `session.tool_result`의 프레임을 `write`한다. terminal 메시지나 EOF 뒤에는 `supervise`로 종료를 기다린다. deadline·신호는 기존 Cancel 경로로 가고, 프로토콜 위반은 `session.fail`과 정지·회수 순서로 이어진다. EOF 자체를 정상 결과로 보지 않으며 최종 결과는 §2와 [ipc-protocol](ipc-protocol.md#5-오류와-결과-상태)을 따른다.
+
+## 알려진 결함
+
+2026-12-10 마감 리뷰에서 찾았고, 소유자 결정(UI)으로 실제 MCP 연결 전 다음 change에서 고친다.
+
+- **드라이브 변경 위반 누락(§2 4):** `run-code`는 회수 결과의 `CleanupReport.violation`(probe 뒤 드라이브 변경)을 결과에 반영하지 않는다. 실행 중 드라이브가 붙거나 빠져도 `completed`·exit 0일 수 있다. conformance는 같은 신호로 판정을 막는다.
+- **stdout 예산 초과 오류 코드(§5):** stdout이 출력 예산을 넘으면 읽기 스레드가 멈추며 송신 쪽을 닫아, 중계 읽기는 `QuotaExceeded`가 아닌 EOF를 본다. 실행은 실패로 닫히지만, 위 §5의 `QuotaExceeded` 깨움이 의도한 `ResourceLimitExceeded`([ipc-protocol §3·§5](ipc-protocol.md#3-p0-상한))가 아닌 EOF 경로의 오류가 된다. stderr 초과만 `QuotaExceeded`로 깬다.
