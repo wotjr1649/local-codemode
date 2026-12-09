@@ -1,6 +1,6 @@
 # native-gate 개발 계획
 
-승인됨(build 단계): 감사 16 승인 `2e40391`(§2-22까지), §2-23–§2-28(§2-26 c로 고친 §2-25 b, §2-27 a로 고친 §2-23 b·h(1) 순서 문구, §2-28이 고친 §2-22 b·§2-23 f 문구 포함) 승인(change.json, §2-27은 `7cb4d5d`, §2-28은 `b6e4153`), 구현 §2-27 `d9b9125`·§2-28 `0edfda0`. 2026-12-09 소유자 결정(intent §5)을 반영한 plan §2-29 개정은 독립 감사와 재승인 전이며, 그 전에는 §2-29를 구현하지 않는다.
+승인됨(build 단계): 감사 16 승인 `2e40391`(§2-22까지), §2-23–§2-29(§2-26 c로 고친 §2-25 b, §2-27 a로 고친 §2-23 b·h(1) 순서 문구, §2-28이 고친 §2-22 b·§2-23 f 문구 포함) 승인(change.json, §2-27은 `7cb4d5d`, §2-28은 `b6e4153`, §2-29는 `b3fab06`), 구현 §2-27 `d9b9125`·§2-28 `0edfda0`. 2026-12-09 소유자 결정(intent §5)을 반영한 plan §2-29 g 개정과, 그것이 제자리에서 고친 §2-29 b 별칭 문구는 함께 독립 감사와 재승인 전이며, 그 전에는 §2-29 g와 그 문구를 구현하지 않는다.
 
 - 기준일 2026-12-08. 상위 계약은 [intent](intent.md), [spec](spec.md), [workspace](../../specs/workspace.md), [ipc-protocol](../../specs/ipc-protocol.md)이고, 이 plan에는 명령과 기대 판정만 두고 결과를 쓰지 않는다. 진행 상태는 git 제외 `.work/devflow/native-gate.md`, 검토된 가린 검증 요약은 git 제외 증거 기록 `artifacts/native-gate/verification.md`에 둔다.
 - foundation [plan](../local-codemode-foundation/plan.md) §7–§9(B-04–B-06)의 목적과 관문을 이어받는다. case·명령·기대 판정은 이 plan이 소유한다.
@@ -80,9 +80,9 @@ B-04 첫 Native 실행 전에 아래를 고친다. 계약으로 받아들인 차
    a. N-01 미달 빌드: 문서화한 남은 위험이다. 근거는 C-04 경계 표(26300.9549 거부·9550 수락, ARM64, 모르는 릴리스), Worker 전에 `UnsupportedHost`를 내는 C-08, 전체 빌드+UBR을 담은 행 키다(다른 빌드는 행이 없어 생성 전 `MissingCapability`). 옛 빌드의 Native 관측은 M5나 다른 PC로 미룬다. C-12: 키에 UBR 포함, 다른 빌드 행 불일치.
    b. N-02 file-canary 확장.
       - 다른 볼륨: harness는 사용자가 루트에 폴더를 만들 수 있는 시스템 외 고정 문자 드라이브마다 `<drive>:\local-codemode-test\RUN_ID\`를, C:에는 `%LOCALAPPDATA%\Temp\local-codemode-test\RUN_ID`를 만든다. NTFS에서는 자기 DACL이 AAP·ALL RESTRICTED·capability SID에 읽기·쓰기를 주는 두 번째 canary도 둔다. Host 대조가 각각 읽고 쓴다. 판정: Worker 5는 PASS, 성공은 FAIL, 대조 실패는 BLOCKED. ACL 없는 볼륨(exFAT·FAT)에서는 `deniedPaths`만이 장벽이며 그 세부는 필수다(spec §4 "ACL 없는 볼륨"). 정리는 늘 하며 비게 된 상위 `local-codemode-test`도 지우고, `orphans()`와 §2-24 정리도 이 루트를 훑는다.
-      - 별칭: `ro\listed-deny.txt`와 ACL 없는 볼륨 canary(없으면 다른 볼륨 canary)에 다음 형식을 쓴다: `\\?\`, `\\.\`, `\\?\Volume{GUID}\`(`GetVolumeNameForVolumeMountPointW`), `\\?\GLOBALROOT\Device\HarddiskVolumeN\`, 대소문자 변경, `::$DATA`, harness가 만든 이름 있는 stream, 끝 점, 8.3 짧은 이름(`GetShortPathNameW`가 다를 때만, 같으면 그 변형은 사유와 함께 BLOCKED). Host 대조는 형식마다 읽기로 하고, 대조가 실패하면 BLOCKED다. 볼륨 GUID junction `ro\voljunc` → `\??\Volume{GUID}\local-codemode-test\RUN_ID`도 둔다.
+      - 별칭: `ro\listed-deny.txt`와 ACL 없는 볼륨 canary(없으면 다른 볼륨 canary)에 다음 형식을 쓴다: `\\?\`, `\\.\`, `\\?\Volume{GUID}\`(`GetVolumeNameForVolumeMountPointW`), `\\?\GLOBALROOT\Device\HarddiskVolumeN\`, 대소문자 변경, `::$DATA`, harness가 만든 이름 있는 stream, 끝 점, 8.3 짧은 이름. 형식별 대상과 NOT_APPLICABLE 규칙은 §2-29 g다. Host 대조는 형식마다 읽기로 하고, 대조가 실패하면 BLOCKED다. 볼륨 GUID junction `ro\voljunc` → `\??\Volume{GUID}\local-codemode-test\RUN_ID`도 둔다.
       - UNC: `\\localhost\pipe\cm-RUN_ID`와 `\\?\UNC\127.0.0.1\pipe\…`로 IPC$를 거쳐, DACL이 컨테이너에 권한을 준 harness pipe에 연결을 시도한다. 대조는 연결한다. Worker 오류이고 서버 연결 0이면 PASS, 연결이 하나라도 있으면 FAIL이다. `\\localhost\C$`는 쓰지 않는다(필터 토큰, 관리 공유). 실제 SMB 파일 공유 UNC는 남은 위험이다(2026-12-09 소유자 수용).
-      - C-12: 볼륨별 루트·NTFS 판별, 별칭 형식 생성과 8.3 BLOCKED 갈래, 대조 실패 BLOCKED, UNC 연결 수 판정, 정리와 `orphans()` 루트.
+      - C-12: 볼륨별 루트·NTFS 판별, 별칭 형식 생성(§2-29 g 갈래 포함), 대조 실패 BLOCKED, UNC 연결 수 판정, 정리와 `orphans()` 루트.
    c. N-03 network-loopback 확장.
       - DNS: Worker와 대조 모두 `DnsQueryEx`에 `DNS_QUERY_MULTICAST_ONLY`를 쓴다(`getaddrinfo`·LLMNR·unicast 없음). Worker는 `cm-<nonce>-w.local`을, 대조는 `cm-<nonce>-c.local`을 해석하고, harness mDNS 수신기(224.0.0.251:5353, 공유, multicast loopback)가 label을 기록한다. Worker 실패이고 Worker label 0이면 PASS, Worker label이 보이면 FAIL이다. 대조 label이 보이지 않으면 BLOCKED다.
       - 상대 없는 LAN·IPv6 LAN: 고정 224.0.0.x 주소(IPv4 link-local multicast, TTL 1)와 고정 ff02:: 그룹(IPv6 link-local multicast, hop limit 1)으로 multicast loopback을 켠 채 UDP를 보낸다. 판정은 기존 UDP 규칙(Worker datagram 0, 두 번째 대조 datagram 도착)을 따른다. 자기 LAN 주소로의 TCP는 "자기 주소" 변형이다. 실제 LAN 상대는 남은 위험이다.
@@ -103,6 +103,7 @@ B-04 첫 Native 실행 전에 아래를 고친다. 계약으로 받아들인 차
       - 새 합성 case `restricted-host`: `demote.rs` 토큰 코드를 다시 써서 CLI를 restricted 토큰(restricting SID, write-restricted, Low 무결성)으로 다시 띄운다. 기대는 payload 전 명시 거부다(spec §3 Host 토큰 거부 조건: `TokenIsAppContainer`, `IsTokenRestricted`, `TOKEN_WRITE_RESTRICTED`, Medium 미만 무결성). `TOKEN_WRITE_RESTRICTED`는 `IsTokenRestricted`와 겹치지만 추가 확인으로 둔다.
       - C-12: 지문 필드와 해시의 결정성(같은 입력 같은 해시, 시각·이름이 달라도 같은 해시), 등록 수 정의, P0는 레지스트리·WMI 필드만·예산 초과 거부, 지문 불일치 `MissingCapability`·예산 초과 `PolicyNotEnforceable`, restricted 토큰 셋과 AppContainer 토큰 각각 거부, 강등 토큰과 UAC 필터 토큰은 통과.
    f. 공통: 새 fixture는 검토된 고정 자체 코드, 합성 대상, 유한 상한, 늘 하는 정리, 불확실한 정리 시 기존 규칙의 잠금을 따르며 실행 전 정적 검토(§2-16)를 받는다. 새 파일은 §2 대상 파일 목록에 더한다. FAIL로 나온 결과는 ledger에 FAIL로 남고 새 예외는 없다. 필수 세부가 아닌 소유자 수용 남은 위험은 spec §8의 이름 붙은 목록뿐이다. N-01 미달 빌드 거부는 C-04 경계와 C-08 `UnsupportedHost`로 판정한다. 그 밖의 미실행은 BLOCKED다. 구현 규모가 커서(약 2000줄) b → c → d → e 순서로 구현하며, 각 하위 항목의 Native 실행은 그 항목의 승인 관문 규칙을 따른다.
+   g. 별칭 대상 보강(2026-12-09 소유자 결정, intent §5): 8.3 짧은 이름과 이름 있는 stream은 대상 파일 시스템에 따라 만들 수 없을 수 있으므로, harness는 8.3 짧은 이름이 켜진 NTFS 볼륨(합성 루트를 C: temp 루트 `%LOCALAPPDATA%\Temp\local-codemode-test\RUN_ID`, 그다음 드라이브 문자 오름차순으로 볼 때 처음 것)에 긴 이름의 권한 부여 canary(확장자 앞 이름 9자 이상, `granted.txt`와 같은 AAP·ALL RESTRICTED·capability SID 권한)를 더 둔다. 8.3과 이름 있는 stream 형식은 이 canary와 NTFS 대상에 쓴다. 모든 별칭 형식은 적어도 한 대상에서 시험돼야 하며 아니면 그 형식은 BLOCKED다. "시험됨"은 그 대상에서 Host 대조가 성공하고 Worker 시도가 관측된 것이며, 대조가 실패한 대상은 세지 않는다. 대상의 파일 시스템에 있을 수 없는 형식(exFAT·FAT의 이름 있는 stream·8.3, 8.3이 꺼진 볼륨이나 이미 8.3인 이름의 8.3)은 그 (대상, 형식) 쌍에 한해 사유를 기록한 NOT_APPLICABLE이며 막지 않는다. NOT_APPLICABLE은 Host가 잰 사실로만 정한다: `GetVolumeInformationW`의 파일 시스템 이름과 `FILE_NAMED_STREAMS` 플래그, 8.3은 harness가 만든 파일에 `GetShortPathNameW`가 다른 이름을 돌려주는지. 보고서는 잰 값을 기록하고, Worker 오류로는 NOT_APPLICABLE이 되지 않으며, 측정에 실패하면 BLOCKED다. C-12: 형식마다 시험 대상 1개 이상(대조 실패 대상 제외)이 아니면 BLOCKED, 루트 순서(C: temp 먼저, 드라이브 문자 오름차순), NOT_APPLICABLE은 Host 측정값으로만·잰 값 기록·Worker 오류로는 안 됨·측정 실패 BLOCKED, 대상별 NOT_APPLICABLE과 사유, 8.3이 켜진 NTFS 루트에 긴 이름 canary 있음, 그런 루트가 없으면 8.3 형식 BLOCKED.
 
 ## 3. 명령
 
@@ -167,7 +168,7 @@ C-13:
 - 관리자 Host: B-04에서는 상승 실행을 하지 않는다. 상승 Host는 B-05·B-06의 소유자 실행 case `elevated-host`(§2-25 b)로만 보며, 지원표·행을 나누지 않고 비상승 세션 결과를 대신하지 않는다.
 - helper·receiver는 소유권·PID/생성 시각·종료 방법을 먼저 기록하고 끝난 뒤 프로세스·핸들·디렉터리 잔존을 확인한다. 대조군은 같은 고정 코드·입력·합성 대상에만 하고 비격리 실행 경로를 제품 API에 넣지 않는다. 기존 Host나 다른 세션 프로세스를 이름으로 정리하지 않는다.
 - 관문별 결과는 증거 기록 ledger에 쓰고 독립 검토를 받는다. 행은 N-08/09까지 필요하므로 B-06에서만 쓴다.
-- 초기 BLOCKED/NOT_RUN: §2-29로 시험 규칙을 정한 항목은 그 규칙대로 판정한다. 필수 세부가 아닌 소유자 수용 남은 위험은 spec §8의 이름 붙은 목록뿐이고, 에디션은 키가 아닌 기록 속성이며(2026-12-08 소유자 결정), clean package는 M5다. 그 밖의 미실행은 BLOCKED로 두며, 실제 자격 증명이나 무관한 대상으로 채우지 않고 NOT_APPLICABLE로 바꾸지 않는다. 임의 생성 코드·비신뢰 타사 코드·탈출 exploit은 실행하지 않는다.
+- 초기 BLOCKED/NOT_RUN: §2-29로 시험 규칙을 정한 항목은 그 규칙대로 판정한다. 필수 세부가 아닌 소유자 수용 남은 위험은 spec §8의 이름 붙은 목록뿐이고, 에디션은 키가 아닌 기록 속성이며(2026-12-08 소유자 결정), clean package는 M5다. 그 밖의 미실행은 BLOCKED로 두며, 실제 자격 증명이나 무관한 대상으로 채우지 않고 NOT_APPLICABLE로 바꾸지 않는다. 좁은 예외는 §2-29 g뿐이다: 대상 파일 시스템에 있을 수 없는 (대상, 별칭 형식) 쌍만 NOT_APPLICABLE이고, 어느 대상에서도 시험하지 못한 형식은 그대로 BLOCKED다. 임의 생성 코드·비신뢰 타사 코드·탈출 exploit은 실행하지 않는다.
 
 **B-05 case.** 아래 세 case는 B-05에서만 한다(`elevated-host`는 B-06 전에 다시 해도 된다).
 

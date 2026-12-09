@@ -1,6 +1,6 @@
 # native-gate 요구사항과 범위
 
-승인됨(build 단계): 감사 16 승인 `2e40391`(§2-22까지), §2-23–§2-28(§2-26 c로 고친 §2-25 b, §2-27 a로 고친 §2-23 b·h(1) 순서 문구, §2-28이 고친 §2-22 b·§2-23 f 문구 포함) 승인(change.json, §2-27은 `7cb4d5d`, §2-28은 `b6e4153`), 구현 §2-27 `d9b9125`·§2-28 `0edfda0`. 2026-12-09 소유자 결정(intent §5)을 반영한 plan §2-29 개정은 독립 감사와 재승인 전이며, 그 전에는 §2-29를 구현하지 않는다.
+승인됨(build 단계): 감사 16 승인 `2e40391`(§2-22까지), §2-23–§2-29(§2-26 c로 고친 §2-25 b, §2-27 a로 고친 §2-23 b·h(1) 순서 문구, §2-28이 고친 §2-22 b·§2-23 f 문구 포함) 승인(change.json, §2-27은 `7cb4d5d`, §2-28은 `b6e4153`, §2-29는 `b3fab06`), 구현 §2-27 `d9b9125`·§2-28 `0edfda0`. 2026-12-09 소유자 결정(intent §5)을 반영한 plan §2-29 g 개정과, 그것이 제자리에서 고친 §2-29 b 별칭 문구는 함께 독립 감사와 재승인 전이며, 그 전에는 §2-29 g와 그 문구를 구현하지 않는다.
 
 - 기준일 2026-12-08. 상세 계약은 [spec](spec.md), 파일·명령·순서는 [plan](plan.md), 진행 상태는 git 제외 `.work/devflow/native-gate.md`, 검토된 가린 검증 요약은 git 제외 증거 기록 `artifacts/native-gate/verification.md`이 소유한다.
 - 선행 ID [local-codemode-foundation](../local-codemode-foundation/intent.md)은 B-03b까지로 닫는다. 그 요구 R-01–R-16과 이후 단계 M1–M5는 그 문서에 남고, 이 ID는 Native 관문 부분만 넘겨받는다. 결정 요약은 [decisions](../../specs/decisions.md), IPC 계약은 [ipc-protocol](../../specs/ipc-protocol.md), Rust 규칙은 [workspace](../../specs/workspace.md)다.
@@ -44,7 +44,7 @@ B-04 전 조건은 사용자 조작이다: 하한 이상 Windows Update와 관�
 - E-02: 첫 실측은 업데이트한 현재 x64 PC의 정확한 조합이다. 릴리스·edition·빌드·CPU·Host를 재확인하기 전 정상 Native 기동은 BLOCKED다. 현재 조합과 하한 충족 여부는 증거 기록이 소유한다. 순수 검사는 하한 아래에서도 할 수 있다.
 - E-03: 임의 명령·이미지·경로·URL을 받는 범용 Native 실행기를 만들지 않는다. 실제 계정·비밀·무관한 프로세스·서비스·UI는 시험 대상이 아니다.
 - E-04: 자기 canary·receiver·helper만 쓰고 자체 상한은 OS 제한보다 높되 PC에 무리 없는 유한값이다. 안전 상한·독립 관측/중단을 갖출 수 없는 시험은 BLOCKED다. 검증 중인 MXC/Job의 동작을 안전 전제로 삼지 않으며, fixture 자체 상한은 OS 강제 증거가 아니다.
-- 판정 상태는 `PASS / FAIL / BLOCKED / NOT_RUN / NOT_APPLICABLE`이다. 정책상 제외만 NOT_APPLICABLE, 환경 부족은 BLOCKED, 실행 없는 source review는 `document_checked`이고, 같은 binary/환경/입력/조건의 증거만 재사용한다.
+- 판정 상태는 `PASS / FAIL / BLOCKED / NOT_RUN / NOT_APPLICABLE`이다. 정책상 제외만 NOT_APPLICABLE, 환경 부족은 BLOCKED(좁은 예외: 대상 파일 시스템에 있을 수 없는 (대상, 별칭 형식) 쌍만 Host가 잰 사실로 NOT_APPLICABLE이며, 어느 대상에서도 시험하지 못한 형식은 BLOCKED, plan §2-29 g), 실행 없는 source review는 `document_checked`이고, 같은 binary/환경/입력/조건의 증거만 재사용한다.
 - E-05 오판 방지: OS 차단과 자체 상한 정지를 타임라인·OS 관측으로 구분한다. 자체 상한 정지, 제한 미초과 입력, 이미지·정책 읽기, 미시도 payload, 없는 대상·닫힌 receiver·관측 실패는 PASS가 아니며, 대조군 동작과 실제 시도가 관측되어야 한다.
 - E-06 결과: 세부 범위를 ledger로 남기고 실행한 부분만 PASS/FAIL로 판정한다. 필수 세부가 아닌 소유자 수용 남은 위험(2026-12-09 소유자 결정, spec §4 키 밖 한계, 이 목록뿐): (1) 미달 빌드의 Native 관측(N-01 "미달 빌드면 payload 전 거부" 세부는 C-04 경계 표와 Worker 전 `UnsupportedHost`를 내는 C-08로 판정), (2) 실제 SMB 파일 공유 UNC, (3) 실제 LAN 상대, (4) Spooler 경유 우회, (5) 관리자 권한이 필요한 sc 서비스 생성, (6) WDAC/AppLocker 정책이 켜진 상태의 동작. 에디션은 키가 아닌 기록 속성이다(2026-12-08 소유자 결정). 그 밖의 세부는 실행하지 않았으면 BLOCKED다(spec §8, plan §2-29). 실행 불가·관측 부족(안전한 IPv6/LAN/UNC 대조군, 관리자 권한 없는 외부 통신 관측, 생성 경쟁 독립 감독의 부재 포함)은 생략하지 않고 BLOCKED이며, 필수 세부 하나라도 미충족이면 Native 전체 미통과다. 임의 탈출 안전성은 주장하지 않는다.
 - E-07: 관문을 모두 통과해도 현재 PC의 임의 생성 코드 실행, 실제 모델 생성 코드, 제3자 실행, 공개 배포는 범위 밖이다. 행이 있는 P0 Ready도 생성 코드 실행을 허가하지 않는다.
@@ -88,6 +88,7 @@ B-04 전 조건은 사용자 조작이다: 하한 이상 Windows Update와 관�
   - N-09는 정책 지문을 행에 넣고 다르면 거부하며, Codex MXC 모드 `host-nested` 1회(소유자 실행)와 합성 `restricted-host`를 더한다.
   - 실제 LAN 상대·SMB 파일 공유·Spooler·sc 서비스 생성·켜진 WDAC/AppLocker의 동작은 남은 위험이다.
   - FAIL은 FAIL로 남고 새 예외는 없다(plan §2-29).
+- 2026-12-09 소유자 결정(별칭 대상 보강): 8.3 짧은 이름과 이름 있는 stream이 대상 파일 시스템에 없을 수 있으므로, 8.3이 켜진 NTFS 합성 루트에 긴 이름 권한 부여 canary를 더한다. 형식마다 한 대상 이상에서 시험하지 못하면 BLOCKED이고, 대상 파일 시스템에 있을 수 없는 형식은 그 대상에서 사유를 기록한 NOT_APPLICABLE이다(plan §2-29 g).
 - 2026-12-09 소유자 결정(상승 Host, 반드시 해결): `codemode.exe`는 진입 때 상승·고권한 토큰이면 자기 토큰의 제한 토큰(고권한 그룹 deny-only, 권한은 UAC 필터 토큰과 같은 다섯만, 무결성 Medium)으로 자신을 다시 띄우고, 강등이 안 되면 payload 전 거부한다. 근거는 MXC SDK가 launcher 토큰을 그대로 Worker 기반 토큰으로 쓰는 것이며, 셸·linked token 방식은 explorer 의존·UAC 꺼짐·Administrator Protection 때문에 버린다. 상승 세션 검증은 소유자 실행 case `elevated-host`다. 이 결정으로 열린 결정 "launcher 토큰 축소 여부"를 닫는다(spec §3, plan §2-25 b).
 - 열린 소유자 결정(생기면 UI 선택으로 묻는다): Host 사망 뒤 AppContainer 잔존이 확인되면 정리·설계 방법(실행 디렉터리의 `deny-list.txt` 잔존은 위 2026-12-09 결정으로 닫힘; 잔존 관측 뒤 정하며, 정해지기 전에는 lifecycle-fault FAIL이 N-05/N-07과 관문 행을 막는다), 공유 거부 잠금 이미지로 생성이 안 될 때의 잠금 방식, 외부 Job 구조가 실패할 때의 SDK 수정·대체 구조, 이 ID의 브랜치와 BASE.
 
