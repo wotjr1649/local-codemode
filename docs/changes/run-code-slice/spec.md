@@ -1,6 +1,6 @@
 # run-code-slice 상세 설계
 
-상태: 초안(2026-12-09), 소유자 승인 전. 요구는 [intent](intent.md), 파일·명령은 [plan](plan.md)에 있다.
+상태: 소유자 승인(2026-12-09). 요구는 [intent](intent.md), 파일·명령은 [plan](plan.md)에 있다.
 
 ## 목표
 
@@ -34,35 +34,19 @@ rquickjs의 대가와 사실(T-1이 다시 확인한다):
 
 ### 2. 실행 경로
 
-`codemode run-code --code FILE`은 G 모드 경로이며, 단계는 [ipc-protocol §1](../../specs/ipc-protocol.md#1-실행-상태)을 따른다. 설계는 일반 경로이지만, 이 change의 검증에서 실행하는 JS는 검토된 고정 자체 작성 fixture 6개(plan C-17)뿐이다. C-17을 다른 파일에 쓰지 않는다. 실제 JS와 모델이 생성한 JS의 실행은 native-gate E-07과 AGENTS.md에 따라, 소유자가 따로 범위를 승인할 때까지 범위 밖이다.
-
-1. **Validated:** FILE은 UTF-8이고 64 KiB 이하다. Start의 `input`은 늘 `null`이므로 실행 입력 누계 1 MiB를 넘지 않는다. §4의 등록 파일을 읽어 검증한다. 실패하면 Worker 없이 `rejected`·`InvalidRequest`다.
-2. **Probed–Ready:** 기존 P0 경로(`probe` → `prepare` → `spawn` → Hello → `verify_ready`)를 그대로 쓴다. 행 불일치·행 없음·`cleanup-uncertain*`·`stale-gate-row`이면 Worker 생성 전에 거부한다. Ready 전에는 코드를 보내지 않는다.
-3. **Running:** Start는 `{profile_id:"P0", payload:{kind:"javascript", code, input:null}}`이고 세션은 `Profile::P0`이다. ToolCall은 §5로 중계한다.
-4. **Stopping–Reaped:** 기존 `terminate_and_collect`를 쓴다. 결과는 `HostSession::finish`의 ExecutionResult를 JSON 한 줄로 stdout에 낸다. exit 0은 `completed`이면서 cleanup이 `verified`일 때뿐이고, 그 밖은 1이다. 오류 문구는 기존처럼 가린다.
+[run-code §2](../../specs/run-code.md#2-실행-경로)로 옮겼다(T-8).
 
 ### 3. Worker JS 표면(rquickjs 기준)
 
-- 실행마다 Runtime 하나와 Context 하나를 쓰고, 끝나면 프로세스도 끝난다. 재사용하지 않는다.
-- ECMAScript 표준 내장만 등록한다. 모듈 로더를 설정하지 않고, `loader`·`dyn-load`·`futures`·`allocator`·`rust-alloc`·`bindgen` feature도 쓰지 않는다.
-- 전역은 `tools.call(server_id, tool_id, args)` 하나만 더한다. `tools.call`은 동기이며 ToolCall 하나를 보내고 ToolResult를 기다린다. `args`가 일반 객체가 아니면 ToolCall을 보내지 않고 `code="InvalidRequest"`인 `ToolCallError`를 던진다. `response_received`면 McpToolResult 객체(`content`, 있으면 `structuredContent`·`isError`)를 돌려준다. `not_dispatched`·`outcome_unknown`·`rpc_error`면 `name="ToolCallError"`이고 `code`에 ErrorCode 이름이나 `"RpcError"`를 담은 Error를 던진다.
-- 결과: 스크립트 완료 값을 엔진 안 `JSON.stringify`로 직렬화해 `Result{output:{value, content:[]}}`로 보낸다. `undefined`는 `null`이 된다. 잡히지 않은 예외와 직렬화 실패는 `RuntimeError`(stage `Running`, 메시지 1 KiB)다.
-- 상한: `set_memory_limit(64 MiB)`, `set_max_stack_size(256 KiB)`를 건다. stack 초과는 엔진 예외이며 잡히지 않으면 `RuntimeError`다. interrupt handler는 Start를 받은 때부터 4초가 지나면 중단한다. 메모리 초과와 중단은 `ResourceLimitExceeded`다. `tools.call` 대기 중에는 interrupt가 돌지 않으므로 Host 5초 deadline Cancel이 덮는다(기존 경로).
-- 입력: Worker는 Start 하나, 기다리는 call_id에 맞는 ToolResult(최대 32), Cancel 하나만 받는다. 입력 누계는 Start·Cancel 프레임 상한 둘에 ToolResult 32개 상한(브리지 1 MiB와 envelope·길이 머리)을 더한 값이다. 그 밖의 프레임은 `VerificationFailed`다. 기존 27초 hard stop과 Cancel 종료 코드는 그대로다.
-- `profile_id:"conformance"`의 JS 거부는 그대로다.
+[run-code §3](../../specs/run-code.md#3-worker-js-표면rquickjs-기준)으로 옮겼다(T-8).
 
 ### 4. Mock Broker 등록·인가
 
-- Mock Broker는 Host(cli) 안에 있다. Worker는 `server_id`·`tool_id`·`arguments` 데이터만 보낸다.
-- 컴파일된 카탈로그는 서버 `mock`의 두 도구뿐이며, 실행 중에 서버나 도구를 더할 수 없다. `echo`는 `{content:[{type:"text", text:<args JSON>}], structuredContent:args}`를 돌려준다. `annotated`는 annotations `readOnlyHint:true`를 가진 같은 동작의 도구다. 둘 다 파일·네트워크·프로세스에 닿지 않는다.
-- 등록 파일: git 제외 `.local/config/mock-broker.json`, 형식은 `{"version":1,"allow":[{"server_id":"mock","tool_id":"echo"}]}`이다. 모르는 필드, 중복 항목, 카탈로그 밖 항목, link·reparse는 Validated 단계 거부다. 파일이 없으면 허용 목록이 비어 모두 거부된다. allow 항목이 없는 서버는 등록되지 않은 서버이고, 그 서버의 모든 호출은 거부된다. 루트는 관문 인정표와 같이 실행 중인 `codemode.exe`의 canonical 경로로만 정한다(cwd·환경 변수·프로젝트 내용은 쓰지 않는다). 실행 시작 때 한 번 읽어 고정한다.
-- 판정: `authorize(&Registration, server_id, tool_id) -> bool`. 입력에 annotations·설명·도구 출력·Worker 표시가 없으므로 이들은 서명 수준에서 권한에 영향을 줄 수 없다. 허용되면 `mark_dispatched` 뒤 mock을 실행해 Response를 만든다. 거부되면 `NotDispatched{AuthorizationDenied, stage:"Running"}`이다.
-- 예산: 도구 요청 32와 브리지 1 MiB(`HostSession` 누계), 실행 5초 deadline을 쓴다.
+[run-code §4](../../specs/run-code.md#4-mock-broker-등록인가)로 옮겼다(T-8).
 
 ### 5. Host 중계
 
-- `Backend::write(&mut self, process, frame: &[u8]) -> bool`(기본 false): Start 뒤 열린 입력 송신 스레드로 프레임 하나를 보낸다. Cancel과 같은 채널이다.
-- `Sandbox::run_bridged(ready, session, payload, frames, broker)`: `run`과 같은 거부 조건(fixture 정책·conformance 세션)을 쓴다. Start를 `send`한 뒤 실행 deadline까지 `frames`를 읽어 `session.receive`에 넘긴다. ToolCall이면 `broker`를 부르고 `session.tool_result`의 프레임을 `write`한다. terminal 메시지나 EOF 뒤에는 `supervise`로 종료를 기다린다. deadline·신호는 기존 Cancel 경로로 간다. 프로토콜 위반은 `session.fail`과 정지 순서로 이어진다.
+[run-code §5](../../specs/run-code.md#5-host-중계)로 옮겼다(T-8).
 
 ### 6. C 엔진 강화
 
@@ -103,7 +87,7 @@ rquickjs의 대가와 사실(T-1이 다시 확인한다):
 - [decisions](../../specs/decisions.md): D-8 런타임 선택(Q-1 결과).
 - [workspace](../../specs/workspace.md) §2: Worker 의존은 protocol과 고른 엔진(feature 고정)이고, C 빌드 입력(cc·MSVC)도 검토 대상이다. 공개 명령 `run-code`. 엔진 버전 정확 고정, §6 강화 플래그와 보안 권고 확인 규칙도 더한다.
 - [native-gate](../../specs/native-gate.md) §5 런타임: Worker 정적 import 허용 집합을 적는다.
-- 새 `docs/specs/run-code.md`: 이 spec의 §2–§5를 change를 닫을 때 옮긴다.
+- 새 `docs/specs/run-code.md`: 이 spec의 §2–§5를 옮겼다(T-8). 옮길 때 `tools.call` 일반 객체 정의, Worker 입력 누계 문구, `Backend::bridge`를 구현에 맞췄다.
 
 ## 보존
 

@@ -687,6 +687,24 @@ mod tests {
         );
     }
 
+    /// spec §3: conformance 세션의 JS는 Worker도 거부한다(protocol 거부와 이중 방어).
+    #[test]
+    fn conformance_javascript_is_refused_by_the_worker() {
+        let js = Payload::Javascript {
+            code: "1".to_owned(),
+            input: Json::Null,
+        };
+        let (tx, _rx) = mpsc::channel();
+        let refused = dispatch(
+            &run_id(),
+            ProfileId::Conformance,
+            js,
+            Bridge(tx),
+            Instant::now(),
+        );
+        assert_eq!(refused.map_err(|e| e.code), Err(ErrorCode::InvalidRequest));
+    }
+
     /// 채널 끝을 Read로 읽는다(Host와 Worker 사이 pipe 대신).
     struct Pipe(mpsc::Receiver<Vec<u8>>, io::Cursor<Vec<u8>>);
 

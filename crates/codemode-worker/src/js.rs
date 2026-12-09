@@ -79,8 +79,16 @@ fn install<'js>(
     let tool_call = Function::new(
         ctx.clone(),
         move |ctx: Ctx<'js>, server_id: String, tool_id: String, args: Value<'js>| {
-            // 일반 객체가 아니면 ToolCall을 보내지 않는다.
-            if !args.is_object() || args.is_array() || args.is_function() {
+            // 일반 객체(Proxy가 아니고 prototype이 엔진의 Object.prototype이거나 null)가 아니면 ToolCall을 보내지 않는다.
+            // 기준은 새 빈 객체의 prototype이라 스크립트가 전역 Object를 바꿔도 흔들리지 않는다. 배열·함수는 prototype에서
+            // 걸러진다. Proxy는 prototype 조회가 trap을 부르고, 던지는 trap이면 rquickjs가 panic하므로 먼저 거부한다.
+            let base = Object::new(ctx.clone())?.get_prototype();
+            let plain = !args.is_proxy()
+                && args.as_object().is_some_and(|o| match o.get_prototype() {
+                    None => true,
+                    Some(p) => base.is_some_and(|b| b.as_value() == p.as_value()),
+                });
+            if !plain {
                 return Err(tool_error(
                     &ctx,
                     "InvalidRequest",
@@ -302,9 +310,22 @@ mod tests {
 
     #[test]
     fn non_object_arguments_throw_invalid_request_without_a_tool_call() {
-        let probe = "[1, [], 'x', null, () => 1].map(a => { try { tools.call('mock', 'echo', a); return 'sent'; } catch (e) { return e.name + ':' + e.code; } })";
-        let expected = Json::Array(vec![text("ToolCallError:InvalidRequest"); 5]);
+        let probe = "[1, [], 'x', null, () => 1, new Map(), new Date(0), Object.create({}), new (class C {})(), new Number(1), new Proxy({}, {getPrototypeOf() { throw 1; }}), new Proxy({a: 1}, {})].map(a => { try { tools.call('mock', 'echo', a); return 'sent'; } catch (e) { return e.name + ':' + e.code; } })";
+        let expected = Json::Array(vec![text("ToolCallError:InvalidRequest"); 12]);
         assert_eq!(run(probe, no_call(), Instant::now()), Ok(expected));
+    }
+
+    /// prototype이 null인 객체도 일반 객체이고, 스크립트가 전역 Object를 바꿔도 판정은 그대로다.
+    #[test]
+    fn null_prototype_objects_pass_and_a_replaced_global_object_changes_nothing() {
+        let (calls, call) = recorder(CallOutcome::Response(json(r#"{"content":[]}"#)));
+        let probe = "const o = Object.create(null); o.a = 1; tools.call('mock', 'echo', o); globalThis.Object = function () {}; tools.call('mock', 'echo', {b: 2}); 0";
+        assert_eq!(
+            run(probe, call, Instant::now()),
+            Ok(Json::Number("0".into()))
+        );
+        let sent: Vec<Json> = calls.borrow().iter().map(|c| c.2.clone()).collect();
+        assert_eq!(sent, [json(r#"{"a":1}"#), json(r#"{"b":2}"#)]);
     }
 
     #[test]

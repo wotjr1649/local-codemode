@@ -1,6 +1,6 @@
 # run-code-slice 요구사항과 범위
 
-상태: 초안(2026-12-09), 소유자 승인 전. 기술 계약은 [spec](spec.md), 파일·명령·순서는 [plan](plan.md), 진행 상태는 git 제외 `.work/devflow/run-code-slice.md`가 소유한다.
+상태: 소유자 승인(2026-12-09). 기술 계약은 [spec](spec.md), 파일·명령·순서는 [plan](plan.md), 진행 상태는 git 제외 `.work/devflow/run-code-slice.md`가 소유한다.
 
 ## 문제
 
