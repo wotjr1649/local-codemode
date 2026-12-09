@@ -1,7 +1,7 @@
 # IPC v1·실행 상태·결과 계약
 
 - 출처: foundation spec-10 §5–§7 가운데 B-02(2026-12-04 PASS, C-03·C-04)와 B-03b의 conformance 프로필(C-03), 프레임 메모리 회귀(C-11)로 `codemode-protocol`과 sandbox 정책에 구현된 순수 계약이다. 2026-12-05 재기준화 때 옮겼다.
-- 이 문서는 Worker 프레임·메시지·실행 상태·오류의 형식과 P0 상한 값을 소유한다. Windows pipe 배치·Native 감독·Ready 관측은 [native-gate spec](../changes/native-gate/spec.md)이, Gateway/Broker 예산과 외부 호출 처리는 해당 후속 change spec이 소유한다. 결정 배경은 [decisions](decisions.md)다.
+- 이 문서는 Worker 프레임·메시지·실행 상태·오류의 형식과 P0 상한 값을 소유한다. Windows pipe 배치·Ready 관측은 [native-gate](native-gate.md)가, Native 감독은 [native-gate spec](../changes/native-gate/spec.md)이, Gateway/Broker 예산과 외부 호출 처리는 해당 후속 change spec이 소유한다. 결정 배경은 [decisions](decisions.md)다.
 - 미증명: P0 값과 Ready·Reaped 조건, Job 기반 집행의 OS 강제(Native 관문), JavaScript payload, ToolCall 실제 처리와 Broker의 외부 호출 처리. B-02 구현에서 run_id 결합은 이름 대조뿐이고(실제 pipe·프로세스 결합은 native-gate), JSON-RPC 오류는 code만 호출 보고에 남으며, 취소와 경쟁해 버린 ToolCall은 `calls`에 나타나지 않는다. fake backend 결과는 OS 증거가 아니다.
 
 ## 1. 실행 상태

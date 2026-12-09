@@ -10,7 +10,8 @@ Rust로 개발하는 로컬 Code Mode Gateway다. Claude Code와 Codex에서 기
 |---|---|
 | [workspace](docs/specs/workspace.md) | Rust 패키지·빌드·Git·Host 지침 연결 |
 | [ipc-protocol](docs/specs/ipc-protocol.md) | IPC v1·실행 상태·P0 상한·오류 계약 |
-| [decisions](docs/specs/decisions.md) | 사용자 설계 결정 D-1–D-5 |
+| [native-gate](docs/specs/native-gate.md) | Windows Native 관문: 지원 조건·관문 인정표 행·Host 강등·Worker 격리·남은 위험 |
+| [decisions](docs/specs/decisions.md) | 사용자 설계 결정 D-1–D-7 |
 
 진행 중인 change의 ID와 intent·spec·plan 경로는 devflow `change-check <stage>`가 알려 준다. 끝난 change는 `docs/changes/<id>/`에 intent·spec·plan만 이력으로 남고, 종료 요약은 Git 이력에 있다.
 
