@@ -313,33 +313,10 @@ pub fn spawn_in_job(
 ) -> io::Result<JobChild> {
     let job = Job::create(super::job::Limits::kill_on_close())?;
     let _serial = CREATE.lock().unwrap_or_else(|e| e.into_inner());
-    let mut host_ends: [Option<File>; 3] = [None, None, None];
-    let mut child_ends: Vec<OwnedHandle> = Vec::new();
-    for (i, pipe_it) in piped.into_iter().enumerate() {
-        let child_end = if pipe_it {
-            let (read, write) = pipe()?;
-            let (host, child) = if i == 0 { (write, read) } else { (read, write) };
-            host_ends[i] = Some(host.into());
-            child
-        } else {
-            OwnedHandle::from(OpenOptions::new().read(true).write(true).open("NUL")?)
-        };
-        // SAFETY: 이 함수가 소유한 자식 쪽 핸들의 상속 플래그만 켠다.
-        check(unsafe {
-            SetHandleInformation(
-                child_end.as_raw_handle(),
-                HANDLE_FLAG_INHERIT,
-                HANDLE_FLAG_INHERIT,
-            )
-        })?;
-        child_ends.push(child_end);
-    }
+    // 자식 끝은 여기서 CreateProcessW 뒤 drop까지 잠깐 상속 가능하다. CREATE 잠금 아래의 호출자끼리만 막힌다(기존 동작, Job 닫기로 한정).
+    let (host_ends, child_ends) = std_ends(piped)?;
     let jobs = [job.raw()];
-    let handles: Vec<HANDLE> = child_ends
-        .iter()
-        .map(|h| h.as_raw_handle())
-        .chain(inherit.iter().map(|&v| v as usize as HANDLE))
-        .collect();
+    let handles = handle_list(&child_ends, inherit);
     let mut attrs = AttributeList::new(2)?;
     attrs.set(PROC_THREAD_ATTRIBUTE_JOB_LIST, &jobs)?;
     attrs.set(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &handles)?;
@@ -386,6 +363,41 @@ pub fn spawn_in_job(
         stdout,
         stderr,
     })
+}
+
+/// 자식 std 끝과 Host 쪽 끝. 자식 끝만 상속을 켜고 Host 쪽 pipe 끝은 상속되지 않는다. piped가 아닌 자리는 NUL이다.
+fn std_ends(piped: [bool; 3]) -> io::Result<([Option<File>; 3], Vec<OwnedHandle>)> {
+    let mut host_ends: [Option<File>; 3] = [None, None, None];
+    let mut child_ends: Vec<OwnedHandle> = Vec::new();
+    for (i, pipe_it) in piped.into_iter().enumerate() {
+        let child_end = if pipe_it {
+            let (read, write) = pipe()?;
+            let (host, child) = if i == 0 { (write, read) } else { (read, write) };
+            host_ends[i] = Some(host.into());
+            child
+        } else {
+            OwnedHandle::from(OpenOptions::new().read(true).write(true).open("NUL")?)
+        };
+        // SAFETY: 이 함수가 소유한 자식 쪽 핸들의 상속 플래그만 켠다.
+        check(unsafe {
+            SetHandleInformation(
+                child_end.as_raw_handle(),
+                HANDLE_FLAG_INHERIT,
+                HANDLE_FLAG_INHERIT,
+            )
+        })?;
+        child_ends.push(child_end);
+    }
+    Ok((host_ends, child_ends))
+}
+
+/// 자식에 주는 `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`: 자식 std 끝 셋과 inherit뿐이다(plan §2-28).
+fn handle_list(child_ends: &[OwnedHandle], inherit: &[u64]) -> Vec<HANDLE> {
+    child_ends
+        .iter()
+        .map(|h| h.as_raw_handle())
+        .chain(inherit.iter().map(|&v| v as usize as HANDLE))
+        .collect()
 }
 
 /// `"image" arg ...` 명령줄(NUL 끝). 공백·따옴표가 있거나 빈 인자는 MSVC 규칙으로 따옴표로 감싼다.
@@ -637,6 +649,41 @@ impl Drop for AttributeList<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// plan §2-28: 표본 Host처럼 셋 모두 pipe로 받으면 HANDLE_LIST는 정확히 stdin 읽기 끝·stdout 쓰기 끝·stderr 쓰기
+    /// 끝이고(상속 켬), Host 쪽 끝은 상속되지 않는다. pipe만 쓰고 프로세스·파일은 만들지 않는다.
+    #[test]
+    fn piped_std_ends_are_exactly_the_three_child_ends() {
+        use windows_sys::Win32::Foundation::GetHandleInformation;
+        let inheritable = |h: HANDLE| {
+            let mut flags = 0;
+            // SAFETY: 이 시험이 소유한 열린 핸들의 플래그만 읽는다.
+            assert_ne!(unsafe { GetHandleInformation(h, &mut flags) }, 0);
+            flags & HANDLE_FLAG_INHERIT != 0
+        };
+        let (mut host, child) = std_ends([true; 3]).unwrap();
+        let list = handle_list(&child, &[]);
+        let raw: Vec<HANDLE> = child.iter().map(|h| h.as_raw_handle()).collect();
+        assert_eq!(list, raw);
+        assert!(list.iter().all(|&h| inheritable(h)));
+        for end in host.iter() {
+            assert!(!inheritable(end.as_ref().unwrap().as_raw_handle()));
+        }
+        // 방향: Host stdin 끝에 쓴 것은 자식 stdin 끝에서, 자식 stdout·stderr 끝에 쓴 것은 Host 쪽 끝에서 읽힌다.
+        let mut byte = [0u8; 1];
+        host[0].as_mut().unwrap().write_all(b"i").unwrap();
+        File::from(child[0].try_clone().unwrap())
+            .read_exact(&mut byte)
+            .unwrap();
+        assert_eq!(&byte, b"i");
+        for (i, b) in [(1, b"o"), (2, b"e")] {
+            File::from(child[i].try_clone().unwrap())
+                .write_all(b)
+                .unwrap();
+            host[i].as_mut().unwrap().read_exact(&mut byte).unwrap();
+            assert_eq!(&byte, b);
+        }
+    }
 
     /// plan §2-22 d: 일반 자식의 명령줄은 고정 인자를 MSVC 규칙대로 하나씩 넘긴다(경로의 공백·따옴표 포함).
     #[test]

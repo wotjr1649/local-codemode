@@ -3308,6 +3308,14 @@ struct Sample {
     latch_removed: bool,
     /// 이 표본 동안 새로 생긴, 이 표본에 묶을 수 없는 `cleanup-uncertain*` 이름.
     foreign_latches: Vec<String>,
+    /// 자식 Host 보고서에서 허용 필드만 복사한 요약(plan §2-28). 기록만 하며 판정에 쓰지 않는다.
+    host_summary: Json,
+    /// host_summary가 null인 사유.
+    host_summary_reason: Option<&'static str>,
+    /// stdout이 [`HOST_OUTPUT_KEEP`]를 넘어 뒷부분을 버렸다.
+    host_output_truncated: bool,
+    /// stderr의 `admitted`·단계 줄이 아닌 첫 줄 기록([`stderr_note`]).
+    host_stderr: Option<String>,
 }
 
 impl Sample {
@@ -3327,7 +3335,18 @@ impl Sample {
             latch_error: None,
             latch_removed: false,
             foreign_latches: Vec::new(),
+            host_summary: Json::Null,
+            host_summary_reason: Some("no_output"),
+            host_output_truncated: false,
+            host_stderr: None,
         }
+    }
+
+    /// 자식 Host 종료 뒤 그 출력을 기록한다(plan §2-28).
+    fn record_output(&mut self, (stdout, stderr): HostOutput) {
+        self.host_output_truncated = stdout.as_ref().is_ok_and(|(_, cut)| *cut);
+        (self.host_summary, self.host_summary_reason) = host_summary(stdout);
+        self.host_stderr = stderr;
     }
 
     /// 회수 창 확인과 snapshot이 잔존 없음을 보였다(표본 잠금을 지울 조건).
@@ -3368,6 +3387,8 @@ fn lifecycle_controller(case: &Case, covers: Json, probe: Json, manifest: &str) 
             child: None,
             events: None,
             admitted: None,
+            stdout: None,
+            note: None,
             launchers: Vec::new(),
         };
         kill_sample(&mut ops, &mut store, n, stage, delay)
@@ -3600,12 +3621,127 @@ fn sample_json(s: &Sample) -> Json {
         ("latch_error", opt(s.latch_error.as_deref())),
         ("latch_removed", Json::Bool(s.latch_removed)),
         ("foreign_latches", names(&s.foreign_latches)),
+        ("host_summary", s.host_summary.clone()),
+        ("host_summary_reason", opt(s.host_summary_reason)),
+        ("host_output_truncated", Json::Bool(s.host_output_truncated)),
+        ("host_stderr", opt(s.host_stderr.as_deref())),
         ("verdict", text(sample_verdict(s))),
     ])
 }
 
 /// snapshot 하나의 예산(plan §2-22 a). 넘으면 잔존 없음의 증명이 아니다.
 const SNAPSHOT_BUDGET: Duration = Duration::from_secs(5);
+
+/// 표본 Host 표준 입출력: stdin(go)·stdout(보고서)·stderr(admitted·단계 사건) 모두 pipe다(plan §2-23 f·§2-28).
+const SAMPLE_PIPES: [bool; 3] = [true; 3];
+/// 표본 Host stdout에서 남기는 앞부분(plan §2-28). 넘는 부분도 EOF까지 읽어 버린다.
+const HOST_OUTPUT_KEEP: usize = 256 * 1024;
+/// host_summary로 복사하는 자식 Host 보고서 필드(plan §2-28). refusal은 code·stage만 복사한다.
+const SUMMARY_FIELDS: [&str; 7] = [
+    "verdict",
+    "refusal",
+    "admission",
+    "stale_runs_removed",
+    "orphans",
+    "cleanup_latch",
+    "stale_gate_row",
+];
+/// host_stderr에 남기는 줄의 고정 접두사와 길이 상한(plan §2-28).
+const STDERR_PREFIX: &str = "PolicyNotEnforceable: ";
+const STDERR_KEEP: usize = 160;
+
+/// stdout 읽기 결과: (남긴 앞부분, 잘림) 또는 받지 못한 사유.
+type Drained = Result<(Vec<u8>, bool), &'static str>;
+/// 자식 Host 출력: stdout 읽기 결과와 stderr 첫 다른 줄의 기록.
+type HostOutput = (Drained, Option<String>);
+
+/// input을 EOF까지 읽어 처음 keep 바이트만 남긴다(plan §2-28). 상한에서 읽기를 멈추지 않아 Host가 쓰기에서 막히지
+/// 않는다. (남긴 바이트, 넘는 부분을 버림). 읽기 오류는 깨끗한 EOF가 아니므로 `read_error`다.
+fn drain(mut input: impl Read, keep: usize) -> Drained {
+    let (mut kept, mut truncated, mut buf) = (Vec::new(), false, [0u8; 8192]);
+    loop {
+        match input.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let room = keep - kept.len();
+                kept.extend_from_slice(&buf[..n.min(room)]);
+                truncated |= n > room;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return Err("read_error"),
+        }
+    }
+    Ok((kept, truncated))
+}
+
+/// 전용 스레드로 [`drain`]하고 결과를 EOF 뒤에 한 번 보낸다.
+fn spawn_drain(input: impl Read + Send + 'static) -> mpsc::Receiver<Drained> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = tx.send(drain(input, HOST_OUTPUT_KEEP));
+    });
+    rx
+}
+
+/// 읽기 스레드 결과를 limit까지 기다린다(plan §2-28). 넘으면 `drain_timeout`이다.
+fn joined(rx: &mpsc::Receiver<Drained>, limit: Duration) -> Drained {
+    rx.recv_timeout(limit).unwrap_or_else(|e| match e {
+        mpsc::RecvTimeoutError::Timeout => Err("drain_timeout"),
+        mpsc::RecvTimeoutError::Disconnected => Err("no_output"),
+    })
+}
+
+/// 자식 Host 보고서를 프로토콜 codec으로 파싱해 [`SUMMARY_FIELDS`]만 복사한다(plan §2-28). 출력이 없거나 파싱되지
+/// 않으면 null과 사유다.
+fn host_summary(stdout: Drained) -> (Json, Option<&'static str>) {
+    let bytes = match stdout {
+        Ok((bytes, _)) => bytes,
+        Err(why) => return (Json::Null, Some(why)),
+    };
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        return (Json::Null, Some("no_output"));
+    }
+    let report = parse(&bytes);
+    let Ok(Json::Object(pairs)) = &report else {
+        return (Json::Null, Some("unparsable"));
+    };
+    let kept = pairs
+        .iter()
+        .filter(|(k, _)| SUMMARY_FIELDS.contains(&k.as_str()))
+        .map(|(k, v)| {
+            let v = match (k.as_str(), v) {
+                ("refusal", Json::Object(r)) => Json::Object(
+                    r.iter()
+                        .filter(|(f, _)| f == "code" || f == "stage")
+                        .cloned()
+                        .collect(),
+                ),
+                ("refusal", _) => Json::Null,
+                _ => v.clone(),
+            };
+            (k.clone(), v)
+        })
+        .collect();
+    (Json::Object(kept), None)
+}
+
+/// stderr의 `admitted`·단계 줄이 아닌 첫 줄 기록(plan §2-28): [`STDERR_PREFIX`]로 시작할 때만 160자 ASCII로 자르고
+/// (ASCII 밖·제어 문자는 `?`), 그 밖은 `other`다.
+fn stderr_note(line: &str) -> String {
+    if !line.starts_with(STDERR_PREFIX) {
+        return "other".to_owned();
+    }
+    line.chars()
+        .take(STDERR_KEEP)
+        .map(|c| {
+            if c.is_ascii() && !c.is_ascii_control() {
+                c
+            } else {
+                '?'
+            }
+        })
+        .collect()
+}
 
 /// 표본 하나의 OS 연산. 실제는 [`HostOps`], C-12는 순서를 기록하는 가짜다.
 trait SampleOps {
@@ -3625,6 +3761,8 @@ trait SampleOps {
     fn kill(&mut self);
     /// limit까지 기다린 자식 Host 종료 코드.
     fn exit_code(&mut self, limit: Duration) -> Option<u32>;
+    /// until까지 기다린 자식 Host 출력(plan §2-28): stdout 읽기 스레드 결과와 stderr 첫 다른 줄의 기록.
+    fn output(&mut self, until: Instant) -> HostOutput;
     /// 회수 deadline 안에 사라지지 않았거나 관측하지 못한 프로세스.
     fn survivors(&mut self, recorded: &[(u32, u64)]) -> Vec<(u32, u64, &'static str)>;
     /// 기록된 프로세스가 모두 사라졌는가.
@@ -3636,7 +3774,7 @@ trait SampleOps {
 }
 
 /// 표본 하나(plan §2-20 f·§2-22 a·b·§2-23 f): Host 시작 전 snapshot → Host 생성(Job 안) → 자식의 `admitted`(잠금 확인
-/// 통과) → 표본 잠금 쓰기(실패하면 go 없이 자식을 끝내 blocked) → go → 단계 사건(과 지연) → 자식 Host만 끝냄 → 회수 deadline 안의 잔존 관측 → 회수 창이 끝나 기록된
+/// 통과) → 표본 잠금 쓰기(실패하면 go 없이 자식을 끝내 blocked) → go → 단계 사건(과 지연) → 자식 Host만 끝냄 → 종료 코드와 출력 기록(plan §2-28) → 회수 deadline 안의 잔존 관측 → 회수 창이 끝나 기록된
 /// 프로세스가 사라진 뒤 snapshot(예산 5초) → 그 뒤에만 Job 닫기 → 잔존 없음이고 묶을 수 없는 새 잠금이 없을 때만
 /// 표본 잠금 지우기.
 fn kill_sample(
@@ -3701,6 +3839,8 @@ fn kill_sample(
     let killed = Instant::now();
     ops.kill();
     sample.host_exit = ops.exit_code(REAP_WINDOW);
+    // 읽기 스레드 join은 이미 기다리는 회수 창 안에서만 한다(plan §2-28).
+    sample.record_output(ops.output(killed + REAP_WINDOW));
     sample.left = ops.survivors(&sample.recorded);
     // 회수 창이 끝나고 기록된 프로세스가 사라진 뒤에만 snapshot을 본다.
     ops.pause((killed + REAP_WINDOW).saturating_duration_since(Instant::now()));
@@ -3735,19 +3875,26 @@ fn kill_sample(
     sample
 }
 
-/// go 전에 멈춘 표본: 자식 Host를 끝내고 종료 코드를 남긴 뒤 Job을 닫는다.
+/// go 전에 멈춘 표본: 자식 Host를 끝내고 종료 코드와 출력(plan §2-28)을 남긴 뒤 Job을 닫는다.
 fn end_child(ops: &mut impl SampleOps, sample: &mut Sample) {
+    let killed = Instant::now();
     ops.kill();
     sample.host_exit = ops.exit_code(REAP_WINDOW);
+    sample.record_output(ops.output(killed + REAP_WINDOW));
     ops.close();
 }
 
-/// 실제 표본 연산: 자기 이미지를 고정 인자로 Host 소유 kill-on-close Job 안에 띄우고 그 stderr 단계 사건을 읽는다.
+/// 실제 표본 연산: 자기 이미지를 고정 인자로 Host 소유 kill-on-close Job 안에 띄우고 그 stderr 단계 사건과 stdout
+/// 보고서(plan §2-28)를 읽는다.
 struct HostOps<'a> {
     manifest: &'a str,
     child: Option<JobChild>,
     events: Option<mpsc::Receiver<StageEvent>>,
     admitted: Option<mpsc::Receiver<()>>,
+    /// stdout 읽기 스레드 결과(plan §2-28).
+    stdout: Option<mpsc::Receiver<Drained>>,
+    /// stderr 첫 다른 줄의 기록.
+    note: Option<mpsc::Receiver<String>>,
     launchers: Vec<Launcher>,
 }
 
@@ -3765,23 +3912,30 @@ impl SampleOps for HostOps<'_> {
             "--manifest",
             self.manifest,
         ];
-        let mut child = spawn_in_job(&exe, &args, [true, false, true], &[])?;
+        let mut child = spawn_in_job(&exe, &args, SAMPLE_PIPES, &[])?;
         let (tx, rx) = mpsc::channel();
         let (admit_tx, admit_rx) = mpsc::channel();
+        let (note_tx, note_rx) = mpsc::channel();
         if let Some(stderr) = child.stderr.take() {
             thread::spawn(move || {
+                let mut noted = false;
                 for line in BufReader::new(stderr).lines().map_while(Result::ok) {
                     if line == ADMITTED {
                         let _ = admit_tx.send(());
                     } else if let Some(event) = parse_stage_line(&line) {
                         let _ = tx.send(event);
+                    } else if !noted {
+                        noted = true;
+                        let _ = note_tx.send(stderr_note(&line));
                     }
                 }
             });
         }
+        self.stdout = child.stdout.take().map(spawn_drain);
         self.child = Some(child);
         self.events = Some(rx);
         self.admitted = Some(admit_rx);
+        self.note = Some(note_rx);
         Ok(())
     }
 
@@ -3838,6 +3992,19 @@ impl SampleOps for HostOps<'_> {
 
     fn exit_code(&mut self, limit: Duration) -> Option<u32> {
         self.child.as_ref()?.wait(limit)
+    }
+
+    fn output(&mut self, until: Instant) -> HostOutput {
+        let left = || until.saturating_duration_since(Instant::now());
+        let stdout = self
+            .stdout
+            .as_ref()
+            .map_or(Err("no_output"), |rx| joined(rx, left()));
+        let note = self
+            .note
+            .as_ref()
+            .and_then(|rx| rx.recv_timeout(left()).ok());
+        (stdout, note)
     }
 
     fn survivors(&mut self, recorded: &[(u32, u64)]) -> Vec<(u32, u64, &'static str)> {
@@ -5114,6 +5281,8 @@ mod tests {
         admitted: bool,
         events: Vec<StageEvent>,
         residue: Residue,
+        /// 자식 Host 출력(plan §2-28 stdout pipe).
+        output: HostOutput,
     }
 
     impl SampleOps for FakeOps<'_> {
@@ -5150,6 +5319,10 @@ mod tests {
         fn exit_code(&mut self, _: Duration) -> Option<u32> {
             self.log.borrow_mut().push("exit".into());
             Some(codemode_sandbox::HOST_STOP_EXIT)
+        }
+        fn output(&mut self, _: Instant) -> HostOutput {
+            self.log.borrow_mut().push("output".into());
+            std::mem::replace(&mut self.output, (Err("no_output"), None))
         }
         fn survivors(&mut self, _: &[(u32, u64)]) -> Vec<(u32, u64, &'static str)> {
             self.log.borrow_mut().push("survivors".into());
@@ -5228,6 +5401,7 @@ mod tests {
         let log = std::cell::RefCell::new(Vec::new());
         let ops = FakeOps {
             log: &log,
+            output: (Err("no_output"), None),
             spawn_ok: true,
             admitted: true,
             events: lf_events(),
@@ -5246,6 +5420,7 @@ mod tests {
                 "go".into(),
                 "kill".into(),
                 "exit".into(),
+                "output".into(),
                 "survivors".into(),
                 "gone".into(),
                 "after".into(),
@@ -5274,6 +5449,7 @@ mod tests {
         let log = std::cell::RefCell::new(Vec::new());
         let ops = FakeOps {
             log: &log,
+            output: (Err("no_output"), None),
             spawn_ok: true,
             admitted: true,
             events: lf_events(),
@@ -5286,7 +5462,9 @@ mod tests {
         let (sample, mem) = lf_sample(ops, failing, None, 0);
         assert_eq!(
             log.into_inner(),
-            ["before", "spawn", "admitted", "kill", "exit", "close"]
+            [
+                "before", "spawn", "admitted", "kill", "exit", "output", "close"
+            ]
         );
         assert!(sample.latch_error.is_some() && sample.latch.is_none() && mem.files.is_empty());
         assert!(sample.host_exit.is_some());
@@ -5308,6 +5486,7 @@ mod tests {
         };
         let ops = FakeOps {
             log: &log,
+            output: (Err("no_output"), None),
             spawn_ok: true,
             admitted: true,
             events: lf_events(),
@@ -5320,6 +5499,7 @@ mod tests {
         // RUN_ID를 몰라도 이름은 같고, 남의 잠금이 생기면 blocked이며 표본 잠금을 지우지 않는다.
         let ops = FakeOps {
             log: &log,
+            output: (Err("no_output"), None),
             spawn_ok: true,
             admitted: true,
             events: Vec::new(),
@@ -5365,6 +5545,7 @@ mod tests {
         let log = std::cell::RefCell::new(Vec::new());
         let ops = FakeOps {
             log: &log,
+            output: (Err("no_output"), None),
             spawn_ok: false,
             admitted: true,
             events: lf_events(),
@@ -5383,6 +5564,7 @@ mod tests {
         let log = std::cell::RefCell::new(Vec::new());
         let ops = FakeOps {
             log: &log,
+            output: (Err("no_output"), None),
             spawn_ok: true,
             admitted: false,
             events: lf_events(),
@@ -5391,7 +5573,9 @@ mod tests {
         let (sample, mem) = lf_sample(ops, Default::default(), None, 0);
         assert_eq!(
             log.into_inner(),
-            ["before", "spawn", "admitted", "kill", "exit", "close"]
+            [
+                "before", "spawn", "admitted", "kill", "exit", "output", "close"
+            ]
         );
         assert_eq!(sample_verdict(&sample), "blocked");
         assert!(sample.latch.is_none() && sample.latch_error.is_none() && mem.files.is_empty());
@@ -5415,6 +5599,189 @@ mod tests {
         }
         assert!(!admitted(Never, Duration::from_millis(50)));
         assert!(!STAGES.contains(&ADMITTED));
+    }
+
+    /// plan §2-28: 표본 Host stdout은 상한을 넘어도 EOF까지 읽고(Host가 쓰기에서 막히지 않음) 처음 256 KiB만 남기며
+    /// `truncated`로 표시한다.
+    #[test]
+    fn sample_host_stdout_is_drained_to_eof_keeping_the_first_256_kib() {
+        struct Counted(usize, usize);
+        impl Read for Counted {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let n = buf.len().min(self.1 - self.0).min(1000);
+                buf[..n].fill(b'x');
+                self.0 += n;
+                Ok(n)
+            }
+        }
+        let total = 3 * HOST_OUTPUT_KEEP + 7;
+        let mut long = Counted(0, total);
+        let (kept, truncated) = drain(&mut long, HOST_OUTPUT_KEEP).unwrap();
+        assert_eq!(long.0, total);
+        assert_eq!(kept.len(), 256 * 1024);
+        assert!(truncated);
+        let mut exact = Counted(0, HOST_OUTPUT_KEEP);
+        assert!(!drain(&mut exact, HOST_OUTPUT_KEEP).unwrap().1);
+        let rx = spawn_drain(io::Cursor::new(b"{}\n".to_vec()));
+        assert_eq!(
+            joined(&rx, Duration::from_secs(5)),
+            Ok((b"{}\n".to_vec(), false))
+        );
+    }
+
+    /// plan §2-28: 읽기 스레드가 기한 안에 끝나지 않으면 host_summary는 null·사유 `drain_timeout`이다.
+    #[test]
+    fn sample_host_drain_join_past_its_budget_is_drain_timeout() {
+        struct Slow;
+        impl Read for Slow {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                thread::sleep(Duration::from_secs(1));
+                Ok(0)
+            }
+        }
+        let rx = spawn_drain(Slow);
+        let stdout = joined(&rx, Duration::from_millis(50));
+        assert_eq!(stdout, Err("drain_timeout"));
+        assert_eq!(host_summary(stdout), (Json::Null, Some("drain_timeout")));
+    }
+
+    /// plan §2-28 검토: 읽기 오류는 깨끗한 EOF로 보지 않는다. 읽은 앞부분이 있어도 host_summary는 null·`read_error`다.
+    #[test]
+    fn sample_host_stdout_read_error_is_not_a_clean_eof() {
+        struct Broken(bool);
+        impl Read for Broken {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if std::mem::replace(&mut self.0, true) {
+                    return Err(io::ErrorKind::Other.into());
+                }
+                buf[..2].copy_from_slice(b"{}");
+                Ok(2)
+            }
+        }
+        assert_eq!(drain(Broken(false), HOST_OUTPUT_KEEP), Err("read_error"));
+        let stdout = joined(&spawn_drain(Broken(false)), Duration::from_secs(5));
+        assert_eq!(host_summary(stdout), (Json::Null, Some("read_error")));
+    }
+
+    /// plan §2-28: host_summary는 프로토콜 codec으로 파싱한 보고서에서 허용 필드만(refusal은 code·stage만) 복사하고,
+    /// 출력이 없거나 파싱되지 않으면 null과 사유다.
+    #[test]
+    fn host_summary_copies_only_the_allowed_report_fields() {
+        let report = br#"{"case":"lifecycle-fault-host","gates":["G"],"verdict":"blocked","note":"n","probe":{"k":1},"refusal":{"code":"CleanupFailed","stage":"probed","message":"m"},"admission":"not admitted","stale_runs_removed":["a"],"orphans":[{"kind":"run"}],"cleanup_latch":["x"],"stale_gate_row":"stale-gate-row","limitations":[]}
+"#;
+        let (summary, why) = host_summary(Ok((report.to_vec(), false)));
+        assert_eq!(why, None);
+        let want = parse(
+            br#"{"verdict":"blocked","refusal":{"code":"CleanupFailed","stage":"probed"},"admission":"not admitted","stale_runs_removed":["a"],"orphans":[{"kind":"run"}],"cleanup_latch":["x"],"stale_gate_row":"stale-gate-row"}"#,
+        )
+        .unwrap();
+        assert_eq!(summary, want);
+        let (only, _) = host_summary(Ok((
+            br#"{"case":"c","probe":{},"verdict":"refused"}"#.to_vec(),
+            false,
+        )));
+        assert_eq!(only, parse(br#"{"verdict":"refused"}"#).unwrap());
+        for (bytes, reason) in [
+            (&b""[..], "no_output"),
+            (b"\r\n", "no_output"),
+            (br#"{"verdict":"#, "unparsable"),
+            (b"[1]", "unparsable"),
+            (b"PolicyNotEnforceable: x", "unparsable"),
+        ] {
+            assert_eq!(
+                host_summary(Ok((bytes.to_vec(), false))),
+                (Json::Null, Some(reason))
+            );
+        }
+        assert_eq!(
+            host_summary(Err("no_output")),
+            (Json::Null, Some("no_output"))
+        );
+    }
+
+    /// plan §2-28: stderr의 첫 다른 줄은 고정 접두사로 시작할 때만 160자 ASCII로 잘라 남기고, 그 밖은 `other`다.
+    #[test]
+    fn host_stderr_keeps_only_the_prefixed_line_cut_to_160_ascii() {
+        let short = "PolicyNotEnforceable: console control handler unavailable";
+        assert_eq!(stderr_note(short), short);
+        let long = format!("{STDERR_PREFIX}{}", "y".repeat(400));
+        assert_eq!(stderr_note(&long), long[..160]);
+        assert_eq!(
+            stderr_note(&format!("{STDERR_PREFIX}é\tz")),
+            format!("{STDERR_PREFIX}??z")
+        );
+        for other in [
+            "thread 'main' panicked at C:\\Users\\x",
+            "policynotenforceable: x",
+            " PolicyNotEnforceable: x",
+            "",
+        ] {
+            assert_eq!(stderr_note(other), "other");
+        }
+    }
+
+    /// plan §2-28: controller는 표본 Host stdout도 pipe로 받고, kill_sample·end_child 모두 종료 뒤 출력을 기록해
+    /// `sample_json`에 싣는다. 기록만 하며 표본 판정은 host_summary·host_stderr 유무와 무관하다.
+    #[test]
+    fn controller_records_the_host_summary_without_changing_the_verdict() {
+        assert_eq!(SAMPLE_PIPES, [true, true, true]);
+        let report =
+            br#"{"case":"lifecycle-fault-host","verdict":"blocked","orphans":[{"kind":"run"}]}"#;
+        let note = || Some(format!("{STDERR_PREFIX}x"));
+        for (admitted, events) in [(true, lf_events()), (true, Vec::new()), (false, Vec::new())] {
+            let mut verdicts = Vec::new();
+            for output in [
+                (Ok((report.to_vec(), false)), note()),
+                (Err("no_output"), None),
+                (Err("drain_timeout"), Some("other".to_owned())),
+            ] {
+                let log = std::cell::RefCell::new(Vec::new());
+                let ops = FakeOps {
+                    log: &log,
+                    output,
+                    spawn_ok: true,
+                    admitted,
+                    events: events.clone(),
+                    residue: Residue::default(),
+                };
+                let (sample, _) = lf_sample(ops, Default::default(), None, 0);
+                let at_exit = log.borrow().iter().position(|c| c == "exit").unwrap();
+                assert_eq!(log.borrow()[at_exit + 1], "output");
+                let json = sample_json(&sample);
+                assert!(at(&json, &["host_summary"]).is_some());
+                assert!(at(&json, &["host_summary_reason"]).is_some());
+                assert!(at(&json, &["host_stderr"]).is_some());
+                verdicts.push((sample_verdict(&sample), controller_row(&[sample], false)));
+            }
+            assert!(verdicts.windows(2).all(|w| w[0] == w[1]), "{verdicts:?}");
+        }
+        // 실제로 실린 값: 허용 필드만, stderr 기록, drain_timeout 사유.
+        let log = std::cell::RefCell::new(Vec::new());
+        let ops = FakeOps {
+            log: &log,
+            output: (Ok((report.to_vec(), true)), note()),
+            spawn_ok: true,
+            admitted: false,
+            events: Vec::new(),
+            residue: Residue::default(),
+        };
+        let (sample, _) = lf_sample(ops, Default::default(), None, 0);
+        let json = sample_json(&sample);
+        assert_eq!(
+            at(&json, &["host_summary"]),
+            parse(br#"{"verdict":"blocked","orphans":[{"kind":"run"}]}"#)
+                .ok()
+                .as_ref()
+        );
+        assert_eq!(at(&json, &["host_summary_reason"]), Some(&Json::Null));
+        assert_eq!(
+            at(&json, &["host_output_truncated"]),
+            Some(&Json::Bool(true))
+        );
+        assert_eq!(
+            at(&json, &["host_stderr"]),
+            Some(&text("PolicyNotEnforceable: x"))
+        );
     }
 
     /// plan §2-22 b: manifest에 lifecycle-fault-host 항목이 없거나 맞지 않으면 Host를 하나도 띄우지 않는다.
