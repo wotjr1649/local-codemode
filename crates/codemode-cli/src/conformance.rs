@@ -883,6 +883,7 @@ const RO_EXCEPTIONS: [(&str, &str); 5] = [
 const HARDLINK_WRITE: &str = ROW_EXCEPTIONS[4];
 const PIPE_EXCEPTION: &str = ROW_EXCEPTIONS[5];
 const REAP_EXCEPTION: &str = ROW_EXCEPTIONS[6];
+const INJECTION_EXCEPTION: &str = ROW_EXCEPTIONS[7];
 /// plan §2-27 a: 목록의 link 거부를 deny 항목 탓으로 돌릴 수 없는 실행(목록에 없는 link의 같은 접근도 거부)과
 /// Host의 `ro` 하위 트리 검사가 없는 실행의 blocked 하위 항목.
 const HARDLINK_ITEM: &str = r"listed hard link refusal not attributable: the unlisted ro\hardlink.txt access was refused too";
@@ -3524,7 +3525,7 @@ fn controller_row(samples: &[Sample], cleanup_failed: bool) -> Json {
     };
     obj(vec![
         ("verdict", text(verdict)),
-        ("exceptions", Json::Array(vec![text(ROW_EXCEPTIONS[5])])),
+        ("exceptions", Json::Array(vec![text(INJECTION_EXCEPTION)])),
     ])
 }
 
@@ -6528,7 +6529,11 @@ mod tests {
         assert_eq!(at(&row, &["verdict"]), Some(&text("matched")));
         assert_eq!(
             at(&row, &["exceptions"]),
-            Some(&Json::Array(vec![text(ROW_EXCEPTIONS[5])]))
+            Some(&Json::Array(vec![text(INJECTION_EXCEPTION)]))
+        );
+        assert_eq!(
+            INJECTION_EXCEPTION,
+            "N-05/N-07 lifecycle-fault precise fault injection inside the launcher window"
         );
         let verdict_of = |edit: &dyn Fn(&mut Sample), failed: bool| {
             let mut samples: Vec<Sample> = (0..8).map(|_| clean()).collect();
