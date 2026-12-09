@@ -598,11 +598,13 @@ fn set(value: &Json, ok: impl Fn(&str) -> bool) -> Option<Vec<String>> {
     out.windows(2).all(|w| w[0] != w[1]).then_some(out)
 }
 
-/// `group:SID:0xATTR` 또는 `privilege:NAME:0xATTR`(속성은 8자리 hex).
+/// `group:SID:0xATTR`, `privilege:NAME:0xATTR` 또는 `capability:S-1-15-3-…:0xATTR`(속성은 8자리 hex). 셋 다
+/// [`super::process::TokenFacts::gate_set`]이 내는 형식이다(spec §3: 행 토큰 집합에 capability도 든다).
 fn token_entry(entry: &str) -> bool {
     let body = entry
         .strip_prefix("group:S-1-")
-        .or_else(|| entry.strip_prefix("privilege:Se"));
+        .or_else(|| entry.strip_prefix("privilege:Se"))
+        .or_else(|| entry.strip_prefix("capability:S-1-15-3-"));
     let attrs = entry.rsplit_once(":0x").map(|(_, a)| a);
     entry.len() <= 256
         && body.is_some_and(|b| b.bytes().all(|c| c.is_ascii_graphic()))
@@ -850,6 +852,148 @@ mod tests {
             assert!(demoted[0].key == base[0].key, "{kinds}");
         }
         assert_eq!(TOKEN_KINDS, ["default", "full", "limited", "demoted"]);
+    }
+
+    /// 첫 실제 행(2026-12-09): loader는 런타임이 내는 값을 그대로 받아야 한다. gate_set(capability 포함)·문자 드라이브
+    /// 종류·하위 트리 검사 deny_list(공백·`%`·`{}` 이름, 512개)로 만든 행이 64 KiB 안에서 parse_table·find·Ready 토큰
+    /// 대조를 통과하고, 토큰 항목 하나만 달라도 대조에서 떨어진다.
+    #[test]
+    fn a_row_built_from_runtime_values_loads_and_matches_the_ready_token_set() {
+        use super::super::credit;
+        use super::super::policy::SubtreeScan;
+        use super::super::process::TokenFacts;
+        use crate::Policy;
+        let token = TokenFacts {
+            app_container: true,
+            capabilities: 1,
+            capability_sids: vec![(
+                "S-1-15-3-1024-1065365936-1281604716-3511738428-1654721687-432734479-3232135806-4053264122-3456934681".into(),
+                4,
+            )],
+            groups: vec![
+                ("S-1-1-0".into(), 7),
+                ("S-1-5-5-0-123456".into(), 0xC000_0007),
+                ("S-1-15-2-1".into(), 7),
+                ("S-1-16-4096".into(), 0x60),
+            ],
+            privileges: vec![("SeChangeNotifyPrivilege".into(), 3)],
+            ..TokenFacts::default()
+        };
+        let seen = token.gate_set();
+        assert!(seen.iter().any(|e| e.starts_with("capability:S-1-15-3-")));
+        let mut modifiable: Vec<(String, String)> = (0..508)
+            .map(|i| {
+                (
+                    format!(r"readonly1\winevt\Logs\Microsoft-Windows-Intel-SST-OED%4IntcOED_ETW_Telemetry-{i:03}.evtx"),
+                    String::new(),
+                )
+            })
+            .collect();
+        modifiable.push((
+            r"readonly1\winevt\Logs\Intel-SST-OED%4IntcOED_ETW_Telemetry.evtx".into(),
+            String::new(),
+        ));
+        modifiable.push((
+            r"readonly1\SMI\Store\Machine\SCHEMA.DAT{2ad838c8-6b0c-11f0-9a3e-000d3a1b2c3d}.TM.blf"
+                .into(),
+            String::new(),
+        ));
+        let scan = SubtreeScan {
+            modifiable_entries: modifiable,
+            unreadable_entries: vec![
+                (r"readonly0\Program Files (x86)\a b".into(), "5".into()),
+                (r"readonly1\Tasks\x".into(), "5".into()),
+            ],
+            ..SubtreeScan::default()
+        };
+        let deny = scan.deny_list();
+        assert_eq!(deny.len(), 512);
+        let strings =
+            |v: &[String]| Json::Array(v.iter().map(|s| Json::String(s.clone())).collect());
+        let gates: Vec<Json> = GATES
+            .iter()
+            .map(|g| {
+                Json::Object(vec![
+                    ("gate".into(), Json::String((*g).into())),
+                    ("ledger".into(), Json::String(format!("B-06 {g} PASS"))),
+                    ("evidence_sha256".into(), Json::String(H1.into())),
+                ])
+            })
+            .collect();
+        let build = |token: &[String]| {
+            let key = Json::Object(vec![
+                ("cli_sha256".into(), Json::String(H1.into())),
+                ("worker_sha256".into(), Json::String(H2.into())),
+                ("release".into(), Json::String("25H2".into())),
+                ("build".into(), Json::Number("26200".into())),
+                ("revision".into(), Json::Number("9300".into())),
+                ("arch".into(), Json::String("x64".into())),
+            ]);
+            let row = Json::Object(vec![
+                ("key".into(), key),
+                ("edition".into(), Json::String("Professional".into())),
+                (
+                    "drive_types".into(),
+                    strings(&["fixed".into(), "removable".into()]),
+                ),
+                ("worker_token".into(), strings(token)),
+                (
+                    "subtree_dacl_sha256".into(),
+                    Json::String(scan.verdict_sha256().unwrap()),
+                ),
+                ("deny_list".into(), strings(&deny)),
+                ("gates".into(), Json::Array(gates.clone())),
+                (
+                    "host_token_kinds".into(),
+                    strings(&["demoted".into(), "limited".into()]),
+                ),
+                ("parent_job".into(), Json::Bool(true)),
+                (
+                    "approved_at".into(),
+                    Json::String("2026-12-09T15:00:00+09:00".into()),
+                ),
+            ]);
+            Json::Object(vec![
+                ("version".into(), Json::Number("1".into())),
+                ("rows".into(), Json::Array(vec![row])),
+            ])
+            .to_bytes()
+            .unwrap()
+        };
+        let bytes = build(&seen);
+        assert!(
+            (40_000..TABLE_MAX as usize).contains(&bytes.len()),
+            "{}",
+            bytes.len()
+        );
+        let rows = parse_table(&bytes).unwrap();
+        let row = find(&rows, &current(), &["fixed"]).unwrap();
+        assert_eq!(row.deny_list, deny);
+        assert_eq!(row.subtree_dacl_sha256, scan.verdict_sha256().unwrap());
+        assert_eq!(
+            credit(true, Some(&row.worker_token), Some(&seen), true),
+            Policy::P0.required()
+        );
+        // 행의 토큰 항목 하나(capability 속성)만 달라도 Ready 대조는 P0를 인정하지 않는다.
+        let other: Vec<String> = seen
+            .iter()
+            .map(|e| e.replace(":0x00000004", ":0x00000006"))
+            .collect();
+        assert_ne!(other, seen);
+        let rows = parse_table(&build(&other)).unwrap();
+        assert_eq!(
+            credit(true, Some(&rows[0].worker_token), Some(&seen), true),
+            crate::policy::PER_RUN
+        );
+        // 모르는 종류의 토큰 항목은 여전히 schema 위반이다.
+        let unknown: Vec<String> = seen
+            .iter()
+            .map(|e| e.replace("capability:S-1-15-3-", "capability:S-1-5-"))
+            .collect();
+        assert_eq!(
+            parse_table(&build(&unknown)).unwrap_err(),
+            "gate table row schema"
+        );
     }
 
     #[test]
