@@ -38,7 +38,7 @@ BASE는 `a280473`(native-gate 마감)이고, 브랜치는 Q-2로 정한다(`run-
 
 ## 명령과 기대 단언
 
-C-00, C-02–C-13은 [native-gate plan §3](../native-gate/plan.md#3-명령)의 명령·판정을 그대로 쓴다. 덧붙이는 것: C-06은 Worker 트리에 rquickjs 계열·hashbrown과 그 전이 의존(foldhash·allocator-api2·equivalent)·cc(build) 밖의 새 crate가 없고 `dlopen2`·`relative-path`·sandbox·MXC가 없어야 한다. 또한 `crates/codemode-worker/Cargo.toml`(또는 workspace 의존)이 `rquickjs = "=0.15.0"`이고, `Cargo.lock`의 새 패키지 이름·버전·`checksum`이 T-1 기록과 정확히 같아야 한다(다르면 FAIL). C-09는 동결 10 case가 기존 예외 규칙 안에서 matched여야 한다.
+C-00, C-02–C-13은 [native-gate plan §3](../native-gate/plan.md#3-명령)의 명령·판정을 그대로 쓴다. 덧붙이는 것: C-06은 Worker 빌드 트리(`cargo tree -e normal,build`, msvc target)에 rquickjs 계열·hashbrown과 그 전이 의존(foldhash·allocator-api2·equivalent)·cc(build) 밖의 새 crate가 없고 `dlopen2`·`relative-path`·sandbox·MXC가 없어야 한다. 또한 `crates/codemode-worker/Cargo.toml`(또는 workspace 의존)이 `rquickjs = "=0.15.0"`이고, `Cargo.lock`의 새 패키지 이름·버전·`checksum`이 T-1 기록(보충 포함, lock에만 있는 optional 의존 포함)과 정확히 같아야 한다(다르면 FAIL). C-09는 동결 10 case가 기존 예외 규칙 안에서 matched여야 한다.
 
 | ID | 명령 | 판정 |
 |---|---|---|
