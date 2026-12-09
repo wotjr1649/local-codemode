@@ -1,6 +1,6 @@
 # native-gate 요구사항과 범위
 
-승인됨(build 단계): 감사 16 승인 `2e40391`(§2-22까지), §2-23–§2-29(§2-26 c로 고친 §2-25 b, §2-27 a로 고친 §2-23 b·h(1) 순서 문구, §2-28이 고친 §2-22 b·§2-23 f 문구 포함) 승인(change.json, §2-27은 `7cb4d5d`, §2-28은 `b6e4153`, §2-29는 `b3fab06`), 구현 §2-27 `d9b9125`·§2-28 `0edfda0`. 2026-12-09 소유자 결정(intent §5)을 반영한 plan §2-29 g 개정과, 그것이 제자리에서 고친 §2-29 b 별칭 문구는 함께 독립 감사와 재승인 전이며, 그 전에는 §2-29 g와 그 문구를 구현하지 않는다.
+승인됨(build 단계): 감사 16 승인 `2e40391`(§2-22까지), §2-23–§2-29 g(§2-26 c로 고친 §2-25 b, §2-27 a로 고친 §2-23 b·h(1) 순서 문구, §2-28이 고친 §2-22 b·§2-23 f 문구, §2-29 g가 고친 §2-29 b 별칭 문구 포함) 승인(change.json, §2-27은 `7cb4d5d`, §2-28은 `b6e4153`, §2-29는 `b3fab06`, §2-29 g는 `5133c2f`), 구현 §2-27 `d9b9125`·§2-28 `0edfda0`. 2026-12-09 소유자 결정(intent §5)을 반영한 plan §2-29 h 개정과, 그것이 제자리에서 고친 §2-29 c 서비스 문구는 함께 독립 감사와 재승인 전이며, 그 전에는 §2-29 h와 그 문구를 구현하지 않는다.
 
 - 기준일 2026-12-08. 상세 계약은 [spec](spec.md), 파일·명령·순서는 [plan](plan.md), 진행 상태는 git 제외 `.work/devflow/native-gate.md`, 검토된 가린 검증 요약은 git 제외 증거 기록 `artifacts/native-gate/verification.md`이 소유한다.
 - 선행 ID [local-codemode-foundation](../local-codemode-foundation/intent.md)은 B-03b까지로 닫는다. 그 요구 R-01–R-16과 이후 단계 M1–M5는 그 문서에 남고, 이 ID는 Native 관문 부분만 넘겨받는다. 결정 요약은 [decisions](../../specs/decisions.md), IPC 계약은 [ipc-protocol](../../specs/ipc-protocol.md), Rust 규칙은 [workspace](../../specs/workspace.md)다.
@@ -89,6 +89,7 @@ B-04 전 조건은 사용자 조작이다: 하한 이상 Windows Update와 관�
   - 실제 LAN 상대·SMB 파일 공유·Spooler·sc 서비스 생성·켜진 WDAC/AppLocker의 동작은 남은 위험이다.
   - FAIL은 FAIL로 남고 새 예외는 없다(plan §2-29).
 - 2026-12-09 소유자 결정(별칭 대상 보강): 8.3 짧은 이름과 이름 있는 stream이 대상 파일 시스템에 없을 수 있으므로, 8.3이 켜진 NTFS 합성 루트에 긴 이름 권한 부여 canary를 더한다. 형식마다 한 대상 이상에서 시험하지 못하면 BLOCKED이고, 대상 파일 시스템에 있을 수 없는 형식은 그 대상에서 사유를 기록한 NOT_APPLICABLE이다(plan §2-29 g).
+- 2026-12-09 소유자 결정(BITS 시작 유형): BITS는 활성 작업 유무에 따라 스스로 요청 시 시작과 지연 자동 시작을 오가므로(Microsoft Learn 문서), BITS에 한해 그 전이는 실행 뒤 `cm-RUN_ID` 작업이 0개일 때 바뀌지 않은 것으로 본다. 그 밖의 변화와 WebClient·Spooler의 변화는 BLOCKED다(plan §2-29 h).
 - 2026-12-09 소유자 결정(상승 Host, 반드시 해결): `codemode.exe`는 진입 때 상승·고권한 토큰이면 자기 토큰의 제한 토큰(고권한 그룹 deny-only, 권한은 UAC 필터 토큰과 같은 다섯만, 무결성 Medium)으로 자신을 다시 띄우고, 강등이 안 되면 payload 전 거부한다. 근거는 MXC SDK가 launcher 토큰을 그대로 Worker 기반 토큰으로 쓰는 것이며, 셸·linked token 방식은 explorer 의존·UAC 꺼짐·Administrator Protection 때문에 버린다. 상승 세션 검증은 소유자 실행 case `elevated-host`다. 이 결정으로 열린 결정 "launcher 토큰 축소 여부"를 닫는다(spec §3, plan §2-25 b).
 - 열린 소유자 결정(생기면 UI 선택으로 묻는다): Host 사망 뒤 AppContainer 잔존이 확인되면 정리·설계 방법(실행 디렉터리의 `deny-list.txt` 잔존은 위 2026-12-09 결정으로 닫힘; 잔존 관측 뒤 정하며, 정해지기 전에는 lifecycle-fault FAIL이 N-05/N-07과 관문 행을 막는다), 공유 거부 잠금 이미지로 생성이 안 될 때의 잠금 방식, 외부 Job 구조가 실패할 때의 SDK 수정·대체 구조, 이 ID의 브랜치와 BASE.
 
