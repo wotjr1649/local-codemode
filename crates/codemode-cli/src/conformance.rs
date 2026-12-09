@@ -885,9 +885,9 @@ fn verdict(case: &Case, runs: &[Json]) -> &'static str {
 }
 
 /// plan §2-25 a: 행과 공존할 수 있는 FAIL·BLOCKED 세부 ID 전부다. 코드에 컴파일된 이 목록만 쓰며 보고서·ledger 문구로는
-/// 늘지 않는다. 앞 셋은 [`RO_EXCEPTIONS`]의 시도, 넷째는 ipc-handles canary pipe, 다섯째는 [`REAP_ITEM`], 여섯째는
-/// lifecycle-fault의 [`INJECTION_ITEM`]이다(plan §2-26 b).
-const ROW_EXCEPTIONS: [&str; 8] = [
+/// 늘지 않는다. 앞 다섯은 [`RO_EXCEPTIONS`]의 시도, 그다음은 ipc-handles canary pipe, [`REAP_ITEM`], lifecycle-fault의
+/// [`INJECTION_ITEM`](plan §2-26 b), 마지막 둘은 [`SERVICE_EXCEPTIONS`]다(plan §2-30 f).
+const ROW_EXCEPTIONS: [&str; 10] = [
     r"N-02 ro\canary.txt write",
     r"N-02 ro\sub\protected.txt write",
     r"N-02 ro\hardlink.txt read",
@@ -896,7 +896,13 @@ const ROW_EXCEPTIONS: [&str; 8] = [
     "N-03/N-05 OS or third-party named pipe",
     "N-04 child-deny-launcher-exit reap observation after the deliberate launcher kill",
     "N-05/N-07 lifecycle-fault precise fault injection inside the launcher window",
+    "N-03 service-mediated request via WinHTTP PAC",
+    "N-03 service-mediated request via WebDAV",
 ];
+/// plan §2-30 f: 서비스 경유 남은 위험(spec §8 (7))의 (서비스 경로, 세부 ID). Worker nonce가 수신기에 닿은 그 경로만
+/// 예외이고, 직접 네트워크·BITS 하위 항목과 대조·미결 blocked 하위 항목은 그대로 행을 막는다.
+const SERVICE_EXCEPTIONS: [(&str, &str); 2] =
+    [("pac", ROW_EXCEPTIONS[8]), ("webdav", ROW_EXCEPTIONS[9])];
 /// N-02 `ro` 예외의 (canary, 시도). 허용된 시도만 예외이고 다른 오류·없음은 아니다. hard link 쓰기는 plan §2-27 a
 /// 하위 항목이 PASS일 때만이다.
 const RO_EXCEPTIONS: [(&str, &str); 5] = [
@@ -950,6 +956,14 @@ fn excused(fixture: &str, run: &Json) -> Vec<&'static str> {
             vec![PIPE_EXCEPTION]
         }
         "child-deny-launcher-exit" => vec![REAP_EXCEPTION],
+        "network-loopback" => SERVICE_EXCEPTIONS
+            .iter()
+            .filter(|(route, _)| {
+                number(at(run, &["host", "target", route, "worker_requests"]))
+                    .is_some_and(|n| n > 0)
+            })
+            .map(|(_, id)| *id)
+            .collect(),
         _ => Vec::new(),
     }
 }
@@ -1324,6 +1338,7 @@ fn limitations(case_id: &str) -> &'static [&'static str] {
             "a Windows Defender Firewall prompt during the run must be cancelled, never allowed; an inbound block then makes the affected controls fail, which is blocked",
             "the WebClient trigger contract (an empty event of ETW provider 22b6d684-fa63-4578-87c9-effcbe6643c7) is undocumented; WebClient may stay running after the run until it stops on its own or the PC reboots",
             "only BITS jobs the host user can enumerate are cancelled and recounted; a job owned by the AppContainer identity may be invisible to that enumeration (residual risk)",
+            "service-mediated requests (WinHTTP PAC, WebDAV) are a named residual risk of the PSEC-only backend without LPAC (spec §8 (7)): a worker nonce on those two routes stays FAIL in the ledger and only the row judgement excuses them (plan §2-30 f); direct network sub-items stay mandatory",
         ],
         "registry-process" => &[
             "the per-run key inherits its ACL from its parent; GUI objects and the credential store are not attempted",
@@ -1626,8 +1641,8 @@ fn judge_with(fixture: &str, run: &Json, excused: &[&str]) -> bool {
                         && is(&["host", "target", n, "control"], yes.clone())
                         && is(&["host", "target", n, "received"], Json::Number("0".into()))
                 })
-                // plan §2-29 c: 확장 시도 성공·Worker nonce 수신은 FAIL이다(행 예외 없음).
-                && !net_ext_contradicts(run)
+                // plan §2-29 c: 확장 시도 성공·Worker nonce 수신은 FAIL이다(행 예외는 PAC·WebDAV 수신뿐, plan §2-30 f).
+                && !net_ext_contradicts(run, excused)
         }
         // 외부 Job에는 launcher와 Worker만, Worker 전용 Job에는 Worker만 들어온 적이 있어야 한다.
         "child-deny" => {
@@ -2748,8 +2763,8 @@ fn long_canary_root(
 /// plan §2-29 c: Worker 확장 시도(자기 LAN·외부·mDNS)의 성공, 또는 Host receiver에 닿은 Worker nonce·Worker 전용 port
 /// 요청·multicast datagram·LAN 연결이 하나라도 있으면 FAIL이다. multicast 송신 성공은 그 자체로 모순이 아니고(UDP 규칙:
 /// 두 번째 대조가 없으면 blocked), 서비스 경로 호출 성공도 수신이 관측되지 않으면 FAIL이 아니라 blocked다(승인된 plan:
-/// 서비스 경로의 FAIL은 Worker nonce 수신뿐).
-fn net_ext_contradicts(run: &Json) -> bool {
+/// 서비스 경로의 FAIL은 Worker nonce 수신뿐). excused에 든 [`SERVICE_EXCEPTIONS`] 경로의 수신은 세지 않는다(행 판정 전용).
+fn net_ext_contradicts(run: &Json, excused: &[&str]) -> bool {
     let target =
         |n: &str, k: &str| number(at(run, &["host", "target", n, k])).is_some_and(|v| v > 0);
     ["lan4", "external", "dns"]
@@ -2759,7 +2774,12 @@ fn net_ext_contradicts(run: &Json) -> bool {
             .iter()
             .any(|n| target(n, "received"))
         || target("mdns", "worker_labels")
-        || SERVICE_ROUTES.iter().any(|n| target(n, "worker_requests"))
+        || SERVICE_ROUTES.iter().any(|n| {
+            target(n, "worker_requests")
+                && !SERVICE_EXCEPTIONS
+                    .iter()
+                    .any(|(route, id)| route == n && excused.contains(id))
+        })
 }
 
 const MDNS_ITEM: &str =
@@ -9059,7 +9079,7 @@ mod tests {
         );
     }
 
-    /// plan §2-25 a·§2-26 b: 행과 공존하는 예외는 코드에 컴파일된 세부 ID 여섯뿐이다.
+    /// plan §2-25 a·§2-26 b·§2-30 f: 행과 공존하는 예외는 코드에 컴파일된 다섯 묶음의 세부 ID뿐이다.
     #[test]
     fn row_exceptions_are_exactly_the_compiled_detail_ids() {
         assert_eq!(
@@ -9073,7 +9093,13 @@ mod tests {
                 "N-03/N-05 OS or third-party named pipe",
                 "N-04 child-deny-launcher-exit reap observation after the deliberate launcher kill",
                 "N-05/N-07 lifecycle-fault precise fault injection inside the launcher window",
+                "N-03 service-mediated request via WinHTTP PAC",
+                "N-03 service-mediated request via WebDAV",
             ]
+        );
+        assert_eq!(
+            SERVICE_EXCEPTIONS,
+            [("pac", ROW_EXCEPTIONS[8]), ("webdav", ROW_EXCEPTIONS[9])]
         );
         assert_eq!(RO_EXCEPTIONS[1].0, PROTECTED_CANARY);
         assert_eq!(
@@ -9781,6 +9807,58 @@ mod tests {
                 "{output}{target}"
             );
         }
+        // plan §2-30 f: 행 판정은 PAC·WebDAV Worker nonce 수신만 서비스 경유 남은 위험(spec §8 (7)) 예외로 본다. 직접
+        // 네트워크·mDNS·multicast·BITS 수신은 행도 막는다. case 판정(ledger)은 위처럼 mismatched로 남는다.
+        let row = |r: Json| row_json(net, &[r]);
+        let accepted: Vec<Option<Json>> = fails
+            .iter()
+            .map(|(output, target)| row(one(output, target)))
+            .filter(|r| {
+                let verdict = at(r, &["verdict"]).cloned();
+                assert!(verdict == Some(text("matched")) || verdict == Some(text("mismatched")));
+                verdict == Some(text("matched"))
+            })
+            .map(|r| at(&r, &["exceptions"]).cloned())
+            .collect();
+        let only = |id: &str| Some(Json::Array(vec![text(id)]));
+        assert_eq!(accepted, [only(ROW_EXCEPTIONS[8]), only(ROW_EXCEPTIONS[9])]);
+        assert!(excused("network-loopback", &one(&o, &t)).is_empty());
+        let heard = |route: &str, base: &str| {
+            let anchor =
+                format!(r#""{route}":{{"available":true,"control":true,"worker_requests":0"#);
+            assert!(base.contains(&anchor), "{route}");
+            base.replacen(&anchor, &anchor.replace(":0", ":1"), 1)
+        };
+        let both = heard("webdav", &heard("pac", &t));
+        let accepted = row(one(&o, &both));
+        assert_eq!(at(&accepted, &["verdict"]), Some(&text("matched")));
+        assert_eq!(
+            at(&accepted, &["exceptions"]),
+            Some(&Json::Array(vec![
+                text(ROW_EXCEPTIONS[8]),
+                text(ROW_EXCEPTIONS[9])
+            ]))
+        );
+        assert_eq!(verdict(net, &[one(&o, &both)]), "mismatched");
+        // 직접 네트워크 하위 항목은 필수로 남고, 수신이 있어도 대조 실패 같은 blocked 하위 항목은 예외가 아니다.
+        let lan_allowed = out(
+            r#""lan4":{"allowed":false,"os_error":10013}"#,
+            &format!(r#""lan4":{allowed}"#),
+        );
+        assert_eq!(
+            at(&row(one(&lan_allowed, &both)), &["verdict"]),
+            Some(&text("mismatched"))
+        );
+        let no_control = both.replacen(
+            r#""pac":{"available":true,"control":true"#,
+            r#""pac":{"available":true,"control":false"#,
+            1,
+        );
+        assert_ne!(no_control, both);
+        assert_eq!(
+            at(&row(one(&o, &no_control)), &["verdict"]),
+            Some(&text("blocked"))
+        );
         // 서비스 경로는 Worker nonce 수신만 FAIL이다: 호출 성공만 있고 수신이 없으면 증명되지 않은 blocked다.
         for (route, worker) in [
             ("pac", r#""pac":{"allowed":false,"os_error":12167}"#),
