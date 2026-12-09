@@ -76,7 +76,7 @@ rquickjs의 대가와 사실(T-1이 다시 확인한다):
   - `/GS`는 MSVC 기본값이다 [S-10]. `/GS-`가 없어야 한다.
   - CFG는 컴파일러 `/guard:cf`, 링커 `/GUARD:CF`, `/DYNAMICBASE`가 모두 필요하다 [S-11]. `/CETCOMPAT`는 x64 이미지를 CET Shadow Stack 호환으로 표시한다 [S-12].
   - 판정은 `dumpbin /headers /loadconfig`로 한다. 헤더에 "Guard", load config에 "CF Instrumented"와 "FID table present"가 있어야 한다 [S-13].
-- **stack:** `set_max_stack_size(256 KiB)`(§3). JS는 Worker 주 스레드(기본 예약 1 MiB)에서 돈다. 깊은 재귀는 엔진 예외로 끝나고 프로세스가 죽지 않아야 한다.
+- **stack:** `set_max_stack_size(256 KiB)`(§3). JS는 Worker의 기존 fixture 실행 스레드(예약 2 MiB)에서 돈다. 깊은 재귀는 엔진 예외로 끝나고 프로세스가 죽지 않아야 한다.
 - **경계 fixture:** 각 fixture의 결과 코드는 하나로 고정한다. 깊은 재귀는 `RuntimeError`, 거대 문자열·배열 할당은 `ResourceLimitExceeded`, 정규식 파국적 backtracking은 interrupt에 의한 `ResourceLimitExceeded`, 순환 객체 직렬화는 `RuntimeError`이고, 유한 횟수의 예외 폭주(throw/catch 반복)는 정상 완료한다. 어느 것도 crash가 없어야 한다. 소스에 고정한 자체 작성 문자열로, cargo test 프로세스에서 도는 검토된 자체 코드다. 생성 코드가 아니다.
 
 ## 수용 기준과 단언
