@@ -1298,6 +1298,54 @@ fn conformance_session_sends_conformance_start_without_javascript() {
     ));
 }
 
+/// run-code-slice T-2: P0 javascript Start → ToolCall → ToolResult → Result가 왕복하고 completed로 끝난다. conformance
+/// 세션의 JS 거부는 위 두 시험이 본다.
+#[test]
+fn p0_javascript_start_tool_call_and_result_round_trip() {
+    let mut s = HostSession::new(run_id(), Profile::P0);
+    s.receive(worker(0, hello())).unwrap();
+    s.mark_ready().unwrap();
+    let js = Payload::Javascript {
+        code: "tools.call('mock', 'echo', {})".into(),
+        input: Json::Null,
+    };
+    let start = decode(&s.start(js.clone()).unwrap(), Side::Host).unwrap();
+    assert_eq!(
+        (start.seq, start.message),
+        (
+            0,
+            Message::Start {
+                profile: ProfileId::P0,
+                payload: js
+            }
+        )
+    );
+    s.receive(worker(1, tool_call(0))).unwrap();
+    s.mark_dispatched(0).unwrap();
+    let frame = s.tool_result(0, response()).unwrap().unwrap();
+    let env = decode(&frame, Side::Host).unwrap();
+    assert_eq!(
+        (env.seq, env.message),
+        (
+            1,
+            Message::ToolResult {
+                call_id: 0,
+                outcome: response()
+            }
+        )
+    );
+    s.receive(worker(
+        2,
+        Message::Result {
+            output: output("done"),
+        },
+    ))
+    .unwrap();
+    let result = s.finish(Cleanup::Verified);
+    assert_eq!(result.status, RunStatus::Completed);
+    assert_eq!(states(&result), [(0, CallState::ResponseReceived)]);
+}
+
 fn running_frame(profile: Profile) -> Vec<u8> {
     let mut s = HostSession::new(run_id(), profile);
     s.receive(worker(0, hello())).unwrap();

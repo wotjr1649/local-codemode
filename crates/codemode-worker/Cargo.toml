@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 codemode-protocol.workspace = true
+rquickjs.workspace = true
 
 [lints]
 workspace = true

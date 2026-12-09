@@ -8,7 +8,7 @@ pub mod windows;
 
 pub use policy::{Arch, Capability, Deadlines, HostInfo, Policy, WindowsRelease, admit, credited};
 pub use supervisor::{
-    Backend, CANCEL_GRACE, CHECK_BUDGET, CancelRecord, Capabilities, CleanupReport,
+    Backend, Broker, CANCEL_GRACE, CHECK_BUDGET, CancelRecord, Capabilities, CleanupReport,
     ConformanceEntry, Fault, HOST_STOP_EXIT, IsolatedWorker, LAUNCHER_EXIT_WINDOW, LauncherKill,
     Observation, Phase, PreparedSandbox, ReadyWorker, Reap, RunOutcome, SIGNAL_ABORT, Sandbox,
     StartedRun, StopSteps, Stopped, launcher_kill_window, rank, stop,

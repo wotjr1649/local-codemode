@@ -1,0 +1,482 @@
+//! `codemode run-code --code FILE`(run-code-slice spec §2): 검증 → 잠금·probe → 준비 → 생성 → Hello → Ready → Start
+//! (javascript, input null) → Mock Broker 중계 → 회수 → ExecutionResult JSON 한 줄. exit 0은 completed이면서 cleanup
+//! verified일 때뿐이다. 이 change의 검증에서 이 명령에 넣는 JS는 검토된 고정 fixture 6개뿐이다(plan C-17).
+
+use std::fs::File;
+use std::io::Read;
+use std::process::ExitCode;
+
+use codemode_protocol::{
+    CallState, Cleanup, ErrorBody, ErrorCode, ExecutionResult, FrameReader, HostSession, Json,
+    Payload, Profile, RunStatus, Side, Stage, decode, limits,
+};
+use std::path::PathBuf;
+
+use codemode_sandbox::windows::{WindowsBackend, new_run_id, redact_io, repo_root, stale_latched};
+use codemode_sandbox::{Backend, IsolatedWorker, Policy, Sandbox, SandboxError};
+
+use crate::broker::{MockBroker, Registration};
+use crate::doctor::{obj, text};
+use crate::latch;
+
+pub fn run(path: &str) -> ExitCode {
+    let Ok(run_id) = new_run_id() else {
+        eprintln!("RuntimeError: system RNG unavailable");
+        return ExitCode::FAILURE;
+    };
+    let mut session = HostSession::new(run_id, Profile::P0);
+    let cleanup = execute(&mut session, path);
+    let result = session.finish(cleanup);
+    let ok = result.status == RunStatus::Completed && result.cleanup == Cleanup::Verified;
+    match result_json(&result).to_bytes() {
+        Ok(bytes) => println!("{}", String::from_utf8_lossy(&bytes)),
+        Err(error) => {
+            eprintln!("{error:?}");
+            return ExitCode::FAILURE;
+        }
+    }
+    if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+/// 실패는 session에 원인을 남긴다. Worker를 만들지 않았으면 cleanup은 unknown이다.
+fn execute(session: &mut HostSession, path: &str) -> Cleanup {
+    execute_on(session, path, repo_root(), admitted, WindowsBackend::new)
+}
+
+/// Probed: 잠금이 있으면 무엇이든 만들기 전에 거부한다(conformance와 같은 코드).
+fn admitted(session: &mut HostSession) -> bool {
+    if latch::current().is_some() {
+        refused(
+            session,
+            ErrorCode::CleanupFailed,
+            Stage::Probed,
+            "cleanup latch present",
+        );
+        return false;
+    }
+    if stale_latched() {
+        refused(
+            session,
+            ErrorCode::MissingCapability,
+            Stage::Probed,
+            "stale gate row",
+        );
+        return false;
+    }
+    true
+}
+
+/// execute의 본문. root·잠금 확인·backend는 시험 seam이다(가짜 backend로 검증 실패 때 backend 호출 0회를 센다).
+fn execute_on<B: Backend>(
+    session: &mut HostSession,
+    path: &str,
+    root: Result<PathBuf, &'static str>,
+    admit: impl FnOnce(&mut HostSession) -> bool,
+    backend: impl FnOnce() -> B,
+) -> Cleanup {
+    // Validated: 코드(UTF-8, 64 KiB)와 등록 파일. 실패하면 Worker 없이 rejected다.
+    let code = match read_code(path) {
+        Ok(code) => code,
+        Err(reason) => {
+            return refused(session, ErrorCode::InvalidRequest, Stage::Validated, reason);
+        }
+    };
+    let registration = root.and_then(|root| Registration::load(&root));
+    let broker = match registration {
+        Ok(registration) => MockBroker(registration),
+        Err(reason) => {
+            return refused(session, ErrorCode::InvalidRequest, Stage::Validated, reason);
+        }
+    };
+    if !admit(session) {
+        return Cleanup::Unknown;
+    }
+    let mut sandbox = Sandbox::new(backend());
+    let run_id = session.run_id().clone();
+    let spawned = sandbox
+        .probe(Policy::P0.required())
+        .and_then(|caps| sandbox.prepare(caps, Policy::P0, run_id.clone()))
+        .and_then(|prepared| sandbox.spawn(prepared));
+    let mut worker = match spawned {
+        Ok(worker) => worker,
+        Err(e) => {
+            // 생성이 backend에서 실패해 부분 회수를 모르면 잠금 대상이다(conformance와 같다).
+            if matches!(
+                e.code,
+                ErrorCode::IsolationSetupFailed | ErrorCode::PolicyNotEnforceable
+            ) && e.stage == Stage::Bootstrapping
+            {
+                record_latch(session, Cleanup::Unknown);
+            }
+            refuse(session, e);
+            return Cleanup::Unknown;
+        }
+    };
+    exchange(&mut sandbox, &mut worker, session, code, broker);
+    let cleanup = sandbox.terminate_and_collect(worker).cleanup;
+    record_latch(session, cleanup);
+    cleanup
+}
+
+/// Hello → Ready → run_bridged. 원인은 session에 남는다.
+fn exchange<B: Backend>(
+    sandbox: &mut Sandbox<B>,
+    worker: &mut IsolatedWorker<B::Process>,
+    session: &mut HostSession,
+    code: String,
+    mut broker: MockBroker,
+) {
+    let Some(mut reader) = sandbox.worker_output(worker) else {
+        session.fail(body(
+            ErrorCode::IsolationSetupFailed,
+            Stage::Bootstrapping,
+            "no worker output",
+        ));
+        return;
+    };
+    if !hello(&mut reader, session) {
+        return;
+    }
+    let ready = match sandbox.verify_ready(worker) {
+        Ok(ready) => ready,
+        Err(e) => return refuse(session, e),
+    };
+    if let Err(e) = sandbox.run_bridged(
+        ready,
+        session,
+        start_payload(code),
+        &mut reader,
+        &mut broker,
+    ) {
+        refuse(session, e);
+    }
+}
+
+/// Worker Hello 하나를 받아 session에 넘긴다.
+fn hello(reader: &mut FrameReader<impl Read>, session: &mut HostSession) -> bool {
+    let envelope = match reader.read_frame() {
+        Ok(Some(bytes)) => decode(&bytes, Side::Worker),
+        Ok(None) => {
+            session.eof();
+            return false;
+        }
+        Err(e) => Err(e),
+    };
+    match envelope {
+        Ok(envelope) => session.receive(envelope).is_ok(),
+        Err(e) => {
+            session.fail(body(e.code(), Stage::Bootstrapping, &e.to_string()));
+            false
+        }
+    }
+}
+
+/// spec §2: Start의 input은 늘 null이다.
+fn start_payload(code: String) -> Payload {
+    Payload::Javascript {
+        code,
+        input: Json::Null,
+    }
+}
+
+/// FILE은 UTF-8이고 64 KiB 이하여야 한다.
+fn read_code(path: &str) -> Result<String, &'static str> {
+    let mut bytes = Vec::new();
+    File::open(path)
+        .and_then(|file| {
+            file.take(limits::MAX_CODE as u64 + 1)
+                .read_to_end(&mut bytes)
+        })
+        .map_err(|_| "code file unreadable")?;
+    validate(bytes)
+}
+
+fn validate(bytes: Vec<u8>) -> Result<String, &'static str> {
+    if bytes.len() > limits::MAX_CODE {
+        return Err("code over 64 KiB");
+    }
+    String::from_utf8(bytes).map_err(|_| "code is not UTF-8")
+}
+
+fn body(code: ErrorCode, stage: Stage, message: &str) -> ErrorBody {
+    ErrorBody {
+        code,
+        stage,
+        message: message.to_owned(),
+    }
+}
+
+fn refused(session: &mut HostSession, code: ErrorCode, stage: Stage, reason: &str) -> Cleanup {
+    session.fail(body(code, stage, reason));
+    Cleanup::Unknown
+}
+
+fn refuse(session: &mut HostSession, e: SandboxError) {
+    session.fail(body(e.code, e.stage, "sandbox refused"));
+}
+
+/// 회수가 Verified가 아니면 지속 잠금에 덧붙인다(plan §2-22 a). 쓰지 못하면 그 원인을 남긴다.
+fn record_latch(session: &mut HostSession, cleanup: Cleanup) {
+    let rank = match cleanup {
+        Cleanup::Verified => return,
+        Cleanup::Failed => "Failed",
+        Cleanup::Unknown => "Unknown",
+    };
+    let id = session.run_id().as_str().to_owned();
+    let written =
+        latch::Dir::runs().and_then(|mut dir| latch::record(&mut dir, latch::LATCH, &id, rank));
+    if let Err(e) = written {
+        let message = format!("cleanup latch not written: {}", redact_io(&e));
+        session.fail(body(ErrorCode::CleanupFailed, Stage::Reaped, &message));
+    }
+}
+
+/// ExecutionResult(ipc-protocol §4): {run_id, status, output, error, cleanup, calls}.
+fn result_json(result: &ExecutionResult) -> Json {
+    let status = match result.status {
+        RunStatus::Completed => "completed",
+        RunStatus::Rejected => "rejected",
+        RunStatus::Cancelled => "cancelled",
+        RunStatus::TimedOut => "timed_out",
+        RunStatus::Failed => "failed",
+    };
+    let cleanup = match result.cleanup {
+        Cleanup::Verified => "verified",
+        Cleanup::Failed => "failed",
+        Cleanup::Unknown => "unknown",
+    };
+    let error = |e: &Option<ErrorBody>| {
+        e.as_ref().map_or(Json::Null, |e| {
+            obj(vec![
+                ("code", text(e.code.as_str())),
+                ("stage", text(e.stage.as_str())),
+                ("message", text(e.message.as_str())),
+            ])
+        })
+    };
+    let output = result.output.as_ref().map_or(Json::Null, |o| {
+        obj(vec![
+            ("value", o.value.clone()),
+            ("content", Json::Array(o.content.clone())),
+        ])
+    });
+    let calls = result
+        .calls
+        .iter()
+        .map(|c| {
+            let state = match c.state {
+                CallState::NotDispatched => "not_dispatched",
+                CallState::Dispatched => "dispatched",
+                CallState::ResponseReceived => "response_received",
+                CallState::CancelRequested => "cancel_requested",
+                CallState::OutcomeUnknown => "outcome_unknown",
+            };
+            obj(vec![
+                ("call_id", Json::Number(c.call_id.to_string())),
+                ("state", text(state)),
+                (
+                    "rpc_error_code",
+                    c.rpc_error_code
+                        .map_or(Json::Null, |n| Json::Number(n.to_string())),
+                ),
+                ("error", error(&c.error)),
+            ])
+        })
+        .collect();
+    obj(vec![
+        ("run_id", text(result.run_id.as_str())),
+        ("status", text(status)),
+        ("output", output),
+        ("error", error(&result.error)),
+        ("cleanup", text(cleanup)),
+        ("calls", Json::Array(calls)),
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use codemode_protocol::RunId;
+
+    /// 입력 검증은 Sandbox를 만들기 전이라 실패하면 backend prepare·spawn에 닿지 않는다.
+    #[test]
+    fn code_must_be_utf8_and_at_most_64_kib() {
+        assert_eq!(validate(b"1".to_vec()), Ok("1".to_owned()));
+        assert!(validate(vec![b'a'; limits::MAX_CODE]).is_ok());
+        assert_eq!(
+            validate(vec![b'a'; limits::MAX_CODE + 1]),
+            Err("code over 64 KiB")
+        );
+        assert_eq!(validate(vec![0xff, 0xfe]), Err("code is not UTF-8"));
+    }
+
+    /// backend 호출을 모두 센다. probe에 필요한 기능을 보고하지 않아 준비 전에 멈춘다.
+    #[derive(Default)]
+    struct Counts {
+        calls: usize,
+        prepares: usize,
+        spawned: usize,
+    }
+
+    struct Counting(std::rc::Rc<std::cell::RefCell<Counts>>);
+
+    impl Counting {
+        fn tick(&self) {
+            self.0.borrow_mut().calls += 1;
+        }
+    }
+
+    impl Backend for Counting {
+        type Process = ();
+        type Output = std::io::Empty;
+
+        fn now(&mut self) -> std::time::Duration {
+            self.tick();
+            std::time::Duration::ZERO
+        }
+        fn host_info(&mut self) -> codemode_sandbox::HostInfo {
+            self.tick();
+            codemode_sandbox::HostInfo {
+                release: codemode_sandbox::WindowsRelease::H25H2,
+                build: 26200,
+                revision: 9278,
+                arch: codemode_sandbox::Arch::X64,
+            }
+        }
+        fn capabilities(&mut self) -> Vec<codemode_sandbox::Capability> {
+            self.tick();
+            Vec::new()
+        }
+        fn gate_row(&mut self) -> Option<bool> {
+            self.tick();
+            None
+        }
+        fn prepare(&mut self, _: &Policy, _: &RunId) -> Result<(), codemode_sandbox::Fault> {
+            self.tick();
+            self.0.borrow_mut().prepares += 1;
+            Err(codemode_sandbox::Fault::NotEnforceable)
+        }
+        fn spawn_fixed_worker(
+            &mut self,
+            _: &Policy,
+            _: &RunId,
+        ) -> Result<(), codemode_sandbox::Fault> {
+            self.tick();
+            self.0.borrow_mut().spawned += 1;
+            Err(codemode_sandbox::Fault::NotEnforceable)
+        }
+        fn observe(&mut self, _: &()) -> codemode_sandbox::Observation {
+            self.tick();
+            codemode_sandbox::Observation {
+                alive: false,
+                supervised: false,
+                enforced: Vec::new(),
+            }
+        }
+        fn take_output(&mut self, _: &mut ()) -> Option<std::io::Empty> {
+            self.tick();
+            None
+        }
+        fn deliver(
+            &mut self,
+            _: &mut (),
+            _: &[u8],
+            _: std::time::Duration,
+        ) -> codemode_sandbox::RunOutcome {
+            self.tick();
+            codemode_sandbox::RunOutcome::WorkerTerminated
+        }
+        fn cancel(&mut self, _: &mut (), _: &[u8], _: std::time::Duration) -> Option<bool> {
+            self.tick();
+            None
+        }
+        fn terminate(&mut self, _: ()) -> codemode_sandbox::Reap {
+            self.tick();
+            codemode_sandbox::Reap::default()
+        }
+    }
+
+    /// 실행 한 번의 결과와 backend 호출 수. 잠금 확인은 통과시킨다(실제 잠금 파일에 닿지 않는다).
+    fn counted(path: &str, root: Result<PathBuf, &'static str>) -> (ExecutionResult, Counts) {
+        let counts = std::rc::Rc::new(std::cell::RefCell::new(Counts::default()));
+        let shared = counts.clone();
+        let run_id = RunId::parse("0123456789abcdef0123456789abcdef").unwrap();
+        let mut session = HostSession::new(run_id, Profile::P0);
+        let cleanup = execute_on(&mut session, path, root, |_| true, move || Counting(shared));
+        let result = session.finish(cleanup);
+        (
+            result,
+            std::rc::Rc::try_unwrap(counts).ok().unwrap().into_inner(),
+        )
+    }
+
+    /// plan T-5: 입력(코드)·등록 검증이 실패하면 backend는 한 번도 불리지 않는다(probe·prepare·spawn 0회).
+    /// 통과하는 입력은 backend에 닿아 세기가 실제로 동작함을 함께 보인다.
+    #[test]
+    fn failed_validation_never_reaches_the_backend() {
+        let fixture = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            r"\tests\fixtures\run-code\echo.js"
+        );
+        // 등록 파일이 없는 루트: 허용 목록이 비어 검증은 통과한다.
+        let empty_root = || {
+            Ok(PathBuf::from(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                r"\tests\fixtures\run-code"
+            )))
+        };
+        for (path, root) in [
+            ("", empty_root()),
+            (fixture, Err("repository root lacks Cargo.toml or .local")),
+        ] {
+            let (result, counts) = counted(path, root);
+            assert_eq!(result.status, RunStatus::Rejected, "{path}");
+            let error = result.error.unwrap();
+            assert_eq!(
+                (error.code, error.stage),
+                (ErrorCode::InvalidRequest, Stage::Validated)
+            );
+            assert_eq!(
+                (counts.calls, counts.prepares, counts.spawned),
+                (0, 0, 0),
+                "{path}"
+            );
+        }
+        let (result, counts) = counted(fixture, empty_root());
+        assert!(counts.calls > 0);
+        assert_eq!(result.error.unwrap().stage, Stage::Probed);
+    }
+
+    #[test]
+    fn start_input_is_always_null() {
+        assert_eq!(
+            start_payload("1".to_owned()),
+            Payload::Javascript {
+                code: "1".to_owned(),
+                input: Json::Null
+            }
+        );
+    }
+
+    #[test]
+    fn rejected_validation_is_reported_without_output_and_exits_nonzero() {
+        let run_id = RunId::parse("0123456789abcdef0123456789abcdef").unwrap();
+        let mut session = HostSession::new(run_id, Profile::P0);
+        let cleanup = refused(
+            &mut session,
+            ErrorCode::InvalidRequest,
+            Stage::Validated,
+            "code is not UTF-8",
+        );
+        let result = session.finish(cleanup);
+        assert_eq!(result.status, RunStatus::Rejected);
+        assert_eq!(
+            result_json(&result).to_bytes().unwrap(),
+            br#"{"run_id":"0123456789abcdef0123456789abcdef","status":"rejected","output":null,"error":{"code":"InvalidRequest","stage":"Validated","message":"code is not UTF-8"},"cleanup":"unknown","calls":[]}"#
+        );
+    }
+}

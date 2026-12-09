@@ -1,11 +1,12 @@
 //! probe → prepare → spawn → verify_ready → run → terminate_and_collect 수명주기.
 //! 상태 타입은 비공개 생성자만 가지므로 검증 단계를 건너뛰고 payload를 보낼 수 없다.
 
+use std::io::{self, Read};
 use std::time::Duration;
 
 use codemode_protocol::{
-    CancelReason, Cleanup, ErrorCode, FrameReader, HostSession, Json, NATIVE_FIXTURES, Payload,
-    Profile, RunId, Stage, WireError, limits,
+    CallOutcome, CancelReason, Cleanup, ErrorBody, ErrorCode, FrameReader, HostSession, Json,
+    Message, NATIVE_FIXTURES, Payload, Profile, RunId, Side, Stage, WireError, decode, limits,
 };
 
 use crate::{Capability, HostInfo, Policy, SandboxError, admit};
@@ -279,6 +280,14 @@ pub trait Backend {
     fn supervise(&mut self, _process: &mut Self::Process) -> RunOutcome {
         RunOutcome::WorkerTerminated
     }
+    /// run-code-slice spec §5: send가 연 입력 채널로 프레임 하나(ToolResult)를 보낸다. Cancel과 같은 채널이며 길이
+    /// 헤더는 backend가 붙인다. 지원하지 않거나 보내지 못했으면 false다.
+    fn write(&mut self, _process: &mut Self::Process, _frame: &[u8]) -> bool {
+        false
+    }
+    /// run-code-slice T-4: 이 Worker의 출력 읽기를 중계용으로 바꾼다. 막힌 읽기가 콘솔 제어 신호면 TimedOut, 출력
+    /// 예산 위반이면 QuotaExceeded로 깬다(plan §2-26 a). fixture·conformance 읽기는 부르지 않아 예전 그대로다.
+    fn bridge(&mut self, _process: &mut Self::Process) {}
     /// plan §2-26 a: 실행 상태 전이를 콘솔 제어 처리기와 같은 잠금 아래 기록한다. starting·running은 신호가 이미
     /// 있으면 들어가지 않고 거짓이다. 콘솔 처리기가 없는 backend(C-04 가짜 포함)는 늘 참이다.
     fn enter(&mut self, _run_id: &RunId, _phase: Phase) -> bool {
@@ -355,6 +364,14 @@ impl<P> ReadyWorker<'_, P> {
     }
 }
 
+/// [`Sandbox::run_bridged`]의 도구 호출 처리(run-code-slice spec §4). 인가 입력은 server_id·tool_id뿐이라 annotations·
+/// 도구 출력·Worker 표시는 서명 수준에서 권한에 닿지 못한다.
+pub trait Broker {
+    fn authorize(&self, server_id: &str, tool_id: &str) -> bool;
+    /// 인가된 호출을 실행한다. Sandbox가 `mark_dispatched` 뒤에만 부른다.
+    fn dispatch(&mut self, server_id: &str, tool_id: &str, arguments: &Json) -> CallOutcome;
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CleanupReport {
     pub cleanup: Cleanup,
@@ -387,6 +404,15 @@ pub struct Sandbox<B> {
 
 fn error(code: ErrorCode, stage: Stage) -> SandboxError {
     SandboxError { code, stage }
+}
+
+/// 실행 중 Host 쪽 원인. message는 고정 문구나 WireError 요약뿐이다.
+fn running(code: ErrorCode, message: &str) -> ErrorBody {
+    ErrorBody {
+        code,
+        stage: Stage::Running,
+        message: message.to_owned(),
+    }
 }
 
 fn fault(fault: Fault, stage: Stage) -> SandboxError {
@@ -613,6 +639,134 @@ impl<B: Backend> Sandbox<B> {
             return Err(error(ErrorCode::InvalidRequest, Stage::Ready));
         }
         self.deliver_start(ready, session, payload)
+    }
+
+    /// run-code-slice spec §5: run과 같은 거부 조건으로 Start 하나를 보낸 뒤 실행 deadline까지 Worker 프레임을 읽어
+    /// session에 넘긴다. ToolCall은 broker 인가를 거쳐 ToolResult로 답한다(거부는 `not_dispatched`·
+    /// `AuthorizationDenied`). terminal 메시지·EOF 뒤에는 supervise로 종료를 기다린다. deadline·콘솔 신호는 기존 Cancel
+    /// 경로로, 프로토콜 위반·쓰기 실패·감독 종료는 session에 원인을 남기고 정지 순서(회수)로 간다.
+    pub fn run_bridged(
+        &mut self,
+        ready: ReadyWorker<'_, B::Process>,
+        session: &mut HostSession,
+        payload: Payload,
+        frames: &mut FrameReader<impl Read>,
+        broker: &mut impl Broker,
+    ) -> Result<RunOutcome, SandboxError> {
+        if ready.worker.policy.fixture().is_some() || session.profile() == Profile::CONFORMANCE {
+            return Err(error(ErrorCode::InvalidRequest, Stage::Ready));
+        }
+        let (worker, frame) = Self::start_frame(ready, session, payload)?;
+        if !self.backend.enter(&worker.run_id, Phase::Running) {
+            return Err(error(SIGNAL_ABORT, Stage::Ready));
+        }
+        let deadline = worker.policy.deadlines().run;
+        let started = self.backend.now();
+        self.backend.bridge(&mut worker.process);
+        let mut outcome = if self.backend.send(&mut worker.process, &frame, deadline) {
+            match self.relay(worker, session, frames, broker, started, deadline) {
+                Some(outcome) => outcome,
+                None => self.backend.supervise(&mut worker.process),
+            }
+        } else {
+            RunOutcome::WorkerTerminated
+        };
+        if self.backend.now().saturating_sub(started) > deadline {
+            outcome = RunOutcome::TimedOut;
+        }
+        if outcome == RunOutcome::WorkerTerminated {
+            session.fail(running(
+                ErrorCode::WorkerTerminated,
+                "worker stopped by supervision",
+            ));
+        }
+        let user = outcome == RunOutcome::TimedOut && self.backend.signalled();
+        Ok(self.cancel_if_due(worker, session, outcome, started, user))
+    }
+
+    /// run_bridged의 중계. None은 terminal 메시지나 EOF까지 받았다는 뜻이다(감독이 종료를 기다린다). Some은 그 결과로
+    /// 바로 끝낸다: TimedOut(deadline·신호)은 Cancel 경로, WorkerTerminated는 session에 원인을 남긴 위반이다.
+    fn relay(
+        &mut self,
+        worker: &mut IsolatedWorker<B::Process>,
+        session: &mut HostSession,
+        frames: &mut FrameReader<impl Read>,
+        broker: &mut impl Broker,
+        started: Duration,
+        deadline: Duration,
+    ) -> Option<RunOutcome> {
+        loop {
+            // backend의 출력은 실행 deadline까지만 기다린다(TimedOut).
+            let read = frames.read_frame();
+            if self.backend.signalled()
+                || self.backend.now().saturating_sub(started) > deadline
+                || read == Err(WireError::Io(io::ErrorKind::TimedOut))
+            {
+                return Some(RunOutcome::TimedOut);
+            }
+            let envelope = match read.map(|bytes| bytes.map(|b| decode(&b, Side::Worker))) {
+                Ok(None) => {
+                    session.eof();
+                    return None;
+                }
+                Ok(Some(Ok(envelope))) => envelope,
+                // 중계 읽기가 출력 예산 위반으로 깼다(Backend::bridge). 결과/진단 누계 초과는 즉시 실패다(ipc-protocol §3).
+                Err(WireError::Io(io::ErrorKind::QuotaExceeded)) => {
+                    let exceeded = "worker output budget exceeded";
+                    session.fail(running(ErrorCode::ResourceLimitExceeded, exceeded));
+                    return Some(RunOutcome::WorkerTerminated);
+                }
+                Ok(Some(Err(e))) | Err(e) => {
+                    session.fail(running(e.code(), &e.to_string()));
+                    return Some(RunOutcome::WorkerTerminated);
+                }
+            };
+            let call = match &envelope.message {
+                Message::ToolCall {
+                    call_id,
+                    server_id,
+                    tool_id,
+                    arguments,
+                } => Some((
+                    *call_id,
+                    server_id.clone(),
+                    tool_id.clone(),
+                    arguments.clone(),
+                )),
+                _ => None,
+            };
+            // receive는 위반을 session에 기록한다. ToolCall이 아니면 terminal 메시지뿐이다(Hello 재전송 등은 위반).
+            if session.receive(envelope).is_err() {
+                return Some(RunOutcome::WorkerTerminated);
+            }
+            let (call_id, server_id, tool_id, arguments) = call?;
+            let outcome = if !broker.authorize(&server_id, &tool_id) {
+                CallOutcome::NotDispatched(running(
+                    ErrorCode::AuthorizationDenied,
+                    "tool not authorized",
+                ))
+            } else if session.mark_dispatched(call_id).is_ok() {
+                broker.dispatch(&server_id, &tool_id, &arguments)
+            } else {
+                session.fail(running(ErrorCode::VerificationFailed, "dispatch refused"));
+                return Some(RunOutcome::WorkerTerminated);
+            };
+            match session.tool_result(call_id, outcome) {
+                Ok(Some(frame)) if self.backend.write(&mut worker.process, &frame) => {}
+                Ok(_) => {
+                    session.fail(running(
+                        ErrorCode::WorkerTerminated,
+                        "tool result not delivered",
+                    ));
+                    return Some(RunOutcome::WorkerTerminated);
+                }
+                // 브리지 누계 초과 등은 session이 이미 위반으로 기록했다. 첫 원인이 남는다.
+                Err(e) => {
+                    session.fail(running(e.code(), &e.to_string()));
+                    return Some(RunOutcome::WorkerTerminated);
+                }
+            }
+        }
     }
 
     /// [D-4] 시험 정책 Worker에 준비 때 고른 fixture 하나만 보낸다. CLI `conformance` 명령만 부른다. payload를 받지 않으므로 JavaScript나 다른

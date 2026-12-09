@@ -34,15 +34,16 @@ local-codemode/
 codemode-cli -> codemode-sandbox -> codemode-protocol
       +-------------------------> codemode-protocol
 codemode-worker ----------------> codemode-protocol
+      +-------------------------> rquickjs (=0.15.0, D-8)
 ```
 
-protocol은 순수 IPC 계약이다. MXC·정책 집행/감독용 OS 의존성은 sandbox의 Windows target에 둔다. Worker에는 sandbox/MXC/MCP/자격 증명 의존성을 넣지 않는다. 고정 Native 검사 Worker에만 실제 차단 시도를 위한 최소 OS 바인딩을 허용하며 생성 JS에 OS/FFI API를 노출하지 않는다. target별 Release Worker와 통합 빌드의 실제 transitive dependency/feature 및 배포물을 확인한다.
+protocol은 순수 IPC 계약이다. MXC·정책 집행/감독용 OS 의존성은 sandbox의 Windows target에 둔다. Worker에는 sandbox/MXC/MCP/자격 증명 의존성을 넣지 않는다. Worker 의존은 protocol과 [D-8](decisions.md#d-8)의 JS 엔진(버전 정확 고정, feature 고정)뿐이며, 엔진의 C 빌드 입력(cc·MSVC)도 검토 대상이다. 엔진 버전을 바꿀 때마다 공개 보안 권고(RustSec advisory-db, quickjs-ng·rquickjs Security Advisories)를 읽고, 해당 미해결 권고가 있거나 확인할 수 없으면 채택을 보류한다. 고정 Native 검사 Worker에만 실제 차단 시도를 위한 최소 OS 바인딩을 허용하며 생성 JS에 OS/FFI API를 노출하지 않는다. target별 Release Worker와 통합 빌드의 실제 transitive dependency/feature 및 배포물을 확인한다.
 
-외부 호출 가능한 라이브러리 수명주기는 `probe(required) → prepare(policy) → spawn(prepared) → verify_ready() → run(validated_payload) → terminate_and_collect()`다(B-02 `supervisor.rs`). 정확한 Rust 서명은 구현하는 change의 plan에서 고정한다. 준비/검증 상태 객체는 비공개 생성자로 만들고 직렬화 입력이나 Worker 자체 Ready 메시지로 승격할 수 없게 한다. 공개 API에서 raw spawn·정책 미검증 실행·상한 해제를 제공하지 않는다. 내부의 검토된 고정 부트스트랩만 payload 없이 검증 전에 실행할 수 있다. native_fixture 선택과 launcher 모드는 신뢰된 내부 경로에만 두고 공개 명령이나 Gateway run_code에 노출하지 않는다.
+외부 호출 가능한 라이브러리 수명주기는 `probe(required) → prepare(policy) → spawn(prepared) → verify_ready() → run(validated_payload) → terminate_and_collect()`다(B-02 `supervisor.rs`). 정확한 Rust 서명은 구현하는 change의 plan에서 고정한다. 준비/검증 상태 객체는 비공개 생성자로 만들고 직렬화 입력이나 Worker 자체 Ready 메시지로 승격할 수 없게 한다. 공개 API에서 raw spawn·정책 미검증 실행·상한 해제를 제공하지 않는다. 내부의 검토된 고정 부트스트랩만 payload 없이 검증 전에 실행할 수 있다. native_fixture 선택과 launcher 모드는 신뢰된 내부 경로에만 두고 공개 명령이나 Gateway run_code에 노출하지 않는다. 공개 명령 `run-code --code FILE`은 P0 javascript만 보낸다.
 
 새 자체 Rust는 기본 unsafe 금지다. Native backend(외부 Job·launcher 포함)와, 고정 Native 검사·이미지 로딩 완화를 위한 Worker의 최소 OS 호출 모듈에서만 좁게 허용하며 FFI·handle ownership·Drop·취소/부모 사망을 검토한다. 외부 생성 코드의 FFI·동적 로딩은 금지한다. 외부 SDK 자체의 unsafe 부재를 주장하지 않는다.
 
-Cargo.lock을 추적하고 검증/Release는 --locked를 사용한다. Git dependency는 immutable revision을 고정한다. feature·target·native 부속물·빌드 환경도 입력이다. build.rs/proc-macro를 포함한 직접/전이 실행 코드의 출처·해시·효과·라이선스를 실행 전에 검토한다. lock·공식 출처·--offline만으로 신뢰나 OS 격리를 보장하지 않는다. 형식·lint는 고정 toolchain의 rustfmt/clippy를 쓰며 실제 명령은 plan에 둔다. 전역 allow나 검사 완화로 통과시키지 않는다.
+Cargo.lock을 추적하고 검증/Release는 --locked를 사용한다. Git dependency는 immutable revision을 고정한다. feature·target·native 부속물·빌드 환경도 입력이다. build.rs/proc-macro를 포함한 직접/전이 실행 코드의 출처·해시·효과·라이선스를 실행 전에 검토한다. lock·공식 출처·--offline만으로 신뢰나 OS 격리를 보장하지 않는다. `.cargo/config.toml`은 msvc target의 모든 crate에 `-C control-flow-guard=checks`와 `/CETCOMPAT`를, cc가 빌드하는 모든 C 객체에 `/guard:cf`(force)를 더하며 `/GS-`를 쓰지 않는다. 형식·lint는 고정 toolchain의 rustfmt/clippy를 쓰며 실제 명령은 plan에 둔다. 전역 allow나 검사 완화로 통과시키지 않는다.
 
 ## 3. Git·설정·증거
 

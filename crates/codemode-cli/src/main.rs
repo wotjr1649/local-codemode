@@ -1,6 +1,8 @@
 use std::process::ExitCode;
 
 #[cfg(windows)]
+mod broker;
+#[cfg(windows)]
 mod conformance;
 mod doctor;
 #[cfg(windows)]
@@ -9,6 +11,8 @@ mod latch;
 #[cfg(windows)]
 #[path = "../../codemode-worker/src/net_os.rs"]
 mod net_os;
+#[cfg(windows)]
+mod run_code;
 #[cfg(windows)]
 mod webclient;
 
@@ -45,6 +49,8 @@ fn main() -> ExitCode {
         #[cfg(windows)]
         ["conformance", "--case", case, "--manifest", manifest] => conformance::run(case, manifest),
         #[cfg(windows)]
+        ["run-code", "--code", file] => run_code::run(file),
+        #[cfg(windows)]
         [
             codemode_sandbox::windows::launcher::MODE,
             run_id,
@@ -59,7 +65,7 @@ fn main() -> ExitCode {
         ] => codemode_sandbox::windows::launcher::run(run_id, list_sha256, true),
         _ => {
             eprintln!(
-                "usage: codemode doctor --json\n       codemode conformance --case ID --manifest PATH"
+                "usage: codemode doctor --json\n       codemode conformance --case ID --manifest PATH\n       codemode run-code --code FILE"
             );
             ExitCode::from(2)
         }

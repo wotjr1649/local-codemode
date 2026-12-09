@@ -383,6 +383,8 @@ pub struct WindowsWorker {
     read_until: Arc<Mutex<Instant>>,
     /// stdout·stderr 배출 스레드가 예산 초과를 표시한다.
     violated: Arc<AtomicBool>,
+    /// run_bridged 중계 중이다. 이때만 WorkerOutput 읽기가 신호·위반에 깬다(Backend::bridge).
+    bridged: Arc<AtomicBool>,
     policy: Policy,
     /// launcher 생성 전에 잠근 이미지. 회수(drop)까지 쥔다.
     images: gate::Images,
@@ -631,6 +633,28 @@ pub struct WorkerOutput {
     until: Arc<Mutex<Instant>>,
     chunk: Vec<u8>,
     pos: usize,
+    /// 기다림을 POLL마다 끊어 보는 깨움 조건([`output_wake`]).
+    wake: Box<dyn Fn() -> Option<io::ErrorKind> + Send>,
+}
+
+/// 중계(bridged) 읽기만 콘솔 제어 신호(TimedOut)·출력 예산 위반(QuotaExceeded)에 깬다(plan §2-26 a). 그 밖의 읽기는
+/// 예전처럼 EOF나 단계 deadline까지 읽는다(conformance harness 동결).
+fn output_wake(
+    violated: Arc<AtomicBool>,
+    bridged: Arc<AtomicBool>,
+    signalled: impl Fn() -> bool + Send + 'static,
+) -> Box<dyn Fn() -> Option<io::ErrorKind> + Send> {
+    Box::new(move || {
+        if !bridged.load(Ordering::SeqCst) {
+            None
+        } else if violated.load(Ordering::SeqCst) {
+            Some(io::ErrorKind::QuotaExceeded)
+        } else if signalled() {
+            Some(io::ErrorKind::TimedOut)
+        } else {
+            None
+        }
+    })
 }
 
 impl Read for WorkerOutput {
@@ -638,11 +662,16 @@ impl Read for WorkerOutput {
         while self.pos == self.chunk.len() && !out.is_empty() {
             // 기다리는 사이 deliver가 deadline을 실행 단계로 옮겼을 수 있으므로 매번 다시 읽는다.
             let left = self.deadline().saturating_duration_since(Instant::now());
-            match self.rx.recv_timeout(left) {
+            match self.rx.recv_timeout(left.min(POLL)) {
                 Ok(chunk) => (self.chunk, self.pos) = (chunk, 0),
                 Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(0),
-                Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < self.deadline() => {}
                 Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if let Some(kind) = (self.wake)() {
+                        return Err(kind.into());
+                    }
+                    if Instant::now() < self.deadline() {
+                        continue;
+                    }
                     return Err(io::ErrorKind::TimedOut.into());
                 }
             }
@@ -776,6 +805,7 @@ impl Backend for WindowsBackend {
         emit_stage(self.stages, "launcher-created", run_id, &[launcher_entry]);
         // 결과·진단은 spec §6에 따라 각각 1 MiB 예산이다. 넘치면 위반이다.
         let violated = Arc::new(AtomicBool::new(false));
+        let bridged = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
         let budget = limits::MAX_WORKER_OUTPUT;
         let (out, flag) = (launcher.stdout, violated.clone());
@@ -838,8 +868,10 @@ impl Backend for WindowsBackend {
                 until: read_until.clone(),
                 chunk: Vec::new(),
                 pos: 0,
+                wake: output_wake(violated.clone(), bridged.clone(), control::signalled),
             }),
             read_until,
+            bridged,
             violated,
             policy: *policy,
             images,
@@ -977,8 +1009,8 @@ impl Backend for WindowsBackend {
         };
         let diag_before = p.diag.load(Ordering::SeqCst);
         // pipe가 가득 차도 감독이 deadline을 넘기지 않도록 쓰기는 따로 한다. Job 종료 시 쓰기도 끝난다. Start 뒤에도
-        // stdin을 열어 두고 Cancel을 같은 스레드로 보낸다(plan §2-20 h). 송신자가 사라지면(회수) stdin을 닫는다.
-        // ToolResult 전송은 범위 밖이다.
+        // stdin을 열어 두고 ToolResult(run-code-slice spec §5)와 Cancel을 같은 스레드로 보낸다(plan §2-20 h). 송신자가
+        // 사라지면(회수) stdin을 닫는다.
         let (tx, rx) = mpsc::channel::<Vec<u8>>();
         thread::spawn(move || {
             for frame in rx {
@@ -1024,6 +1056,16 @@ impl Backend for WindowsBackend {
         // 위반이므로 정지 순서(Worker 먼저)를 바로 시작한다. 나머지 단계는 회수가 잇는다(spec §6).
         p.stop_worker_now();
         outcome
+    }
+
+    fn bridge(&mut self, p: &mut WindowsWorker) {
+        p.bridged.store(true, Ordering::SeqCst);
+    }
+
+    fn write(&mut self, p: &mut WindowsWorker, frame: &[u8]) -> bool {
+        wire_bytes(frame)
+            .and_then(|wire| p.input.as_ref()?.send(wire).ok())
+            .is_some()
     }
 
     /// plan §2-20 h: 열린 stdin으로 Cancel 하나를 보내고 유예 안에서 Worker 종료를 기다린다. 감독이 이미 Worker를
@@ -2054,7 +2096,63 @@ mod tests {
             until: Arc::new(Mutex::new(Instant::now() + wait)),
             chunk: Vec::new(),
             pos: 0,
+            wake: Box::new(|| None),
         }
+    }
+
+    /// plan §2-26 a: 중계 중이면 실행 deadline까지 막힌 읽기도 콘솔 제어 신호(TimedOut)나 출력 예산
+    /// 위반(QuotaExceeded)이 오면 POLL 안팎에 깨어난다.
+    #[test]
+    fn blocked_worker_output_wakes_on_signal_or_violation() {
+        for kind in [io::ErrorKind::TimedOut, io::ErrorKind::QuotaExceeded] {
+            let (_tx, rx) = mpsc::channel::<Vec<u8>>();
+            let mut out = output(rx, Duration::from_secs(3));
+            let started = Instant::now();
+            let (violated, signal) = (
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicBool::new(false)),
+            );
+            let raised = if kind == io::ErrorKind::TimedOut {
+                signal.clone()
+            } else {
+                violated.clone()
+            };
+            let seen = signal.clone();
+            let bridged = Arc::new(AtomicBool::new(true));
+            out.wake = output_wake(violated, bridged, move || seen.load(Ordering::SeqCst));
+            let raise = thread::spawn(move || {
+                thread::sleep(Duration::from_millis(50));
+                raised.store(true, Ordering::SeqCst);
+            });
+            let err = out.read(&mut [0u8; 4]).unwrap_err();
+            raise.join().unwrap();
+            assert_eq!(err.kind(), kind);
+            assert!(
+                started.elapsed() < Duration::from_millis(50) + 10 * POLL,
+                "{:?}",
+                started.elapsed()
+            );
+        }
+    }
+
+    /// 동결된 conformance harness: 중계가 아닌 읽기는 신호·위반이 서 있어도 POLL보다 긴 틈을 넘어 EOF까지 읽는다.
+    #[test]
+    fn unbridged_worker_output_reads_to_eof_despite_signal_or_violation() {
+        let (tx, rx) = mpsc::channel();
+        let mut out = output(rx, Duration::from_secs(3));
+        let set = || Arc::new(AtomicBool::new(true));
+        out.wake = output_wake(set(), Arc::new(AtomicBool::new(false)), || true);
+        let feed = thread::spawn(move || {
+            thread::sleep(5 * POLL);
+            tx.send(b"late".to_vec()).unwrap();
+        });
+        let mut got = Vec::new();
+        let read = out.read_to_end(&mut got);
+        feed.join().unwrap();
+        assert_eq!(
+            (read.map_err(|e| e.kind()), got.as_slice()),
+            (Ok(4), &b"late"[..])
+        );
     }
 
     #[test]

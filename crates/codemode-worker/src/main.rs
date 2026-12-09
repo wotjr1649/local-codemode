@@ -1,5 +1,6 @@
-//! 고정 Worker: 이미지 로딩 완화 → Hello → Start 하나 → 컴파일된 native fixture → Result/Error 하나 → 종료.
-//! Start 뒤에도 입력을 읽어 같은 run의 seq 1 Cancel 하나만 받는다(plan §2-20 h).
+//! 고정 Worker: 이미지 로딩 완화 → Hello → Start 하나 → 컴파일된 native fixture 또는 P0 javascript → Result/Error
+//! 하나 → 종료. Start 뒤에도 입력을 읽어 기다리는 call_id의 ToolResult와 Cancel 하나만 받는다(plan §2-20 h,
+//! run-code-slice spec §3).
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 use std::io::{self, Read, Write};
@@ -7,13 +8,15 @@ use std::panic::{self, AssertUnwindSafe};
 use std::process::ExitCode;
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use codemode_protocol::{
-    Envelope, ErrorBody, ErrorCode, FrameReader, Message, NATIVE_FIXTURES, Output, Payload,
-    ProfileId, RunId, Side, Stage, WireError, decode, encode, fixture_caps, limits, write_frame,
+    CallOutcome, Envelope, ErrorBody, ErrorCode, FrameReader, Message, NATIVE_FIXTURES, Output,
+    Payload, ProfileId, RunId, Side, Stage, WireError, decode, encode, fixture_caps, limits,
+    write_frame,
 };
 
+mod js;
 #[cfg(windows)]
 mod mitigation;
 mod native_fixture;
@@ -25,6 +28,9 @@ mod probe_os;
 const BUILD_ID: &str = concat!("codemode-worker/", env!("CARGO_PKG_VERSION"));
 /// Worker 전체 수명의 자체 상한(plan §2-8). Host 감독과 독립된 보조 정지다.
 const HARD_STOP: Duration = Duration::from_millis(fixture_caps::WORKER_HARD_STOP_MS);
+/// Worker 입력 누계(spec §3): Start·Cancel 프레임 상한 둘과 ToolResult 브리지 누계(Host가 길이 머리·envelope까지
+/// 세어 1 MiB로 막는다).
+const INPUT_BUDGET: u64 = 2 * (4 + limits::MAX_FRAME as u64) + limits::MAX_BRIDGE as u64;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -99,6 +105,47 @@ enum Watch {
 enum Event {
     Done(Result<codemode_protocol::Json, ErrorBody>),
     Input(Watch),
+    /// JS의 `tools.call`: serve가 ToolCall을 쓰고 그 call_id의 ToolResult를 reply로 넘긴다.
+    Call {
+        server_id: String,
+        tool_id: String,
+        arguments: codemode_protocol::Json,
+        reply: mpsc::Sender<CallOutcome>,
+    },
+    /// 입력 감시가 받은 같은 run·다음 seq의 ToolResult.
+    ToolResult(u32, CallOutcome),
+}
+
+/// fixture 스레드가 도구 호출을 serve에 넘기고 결과를 기다리는 통로(spec §3).
+struct Bridge(mpsc::Sender<Event>);
+
+impl Bridge {
+    fn call(
+        &self,
+        server_id: &str,
+        tool_id: &str,
+        arguments: codemode_protocol::Json,
+    ) -> CallOutcome {
+        let (reply, wait) = mpsc::channel();
+        let call = Event::Call {
+            server_id: server_id.to_owned(),
+            tool_id: tool_id.to_owned(),
+            arguments,
+            reply,
+        };
+        // serve가 이미 끝났으면 프로세스도 곧 끝난다. 그 사이 JS에는 보내지 않은 호출로 보인다.
+        self.0
+            .send(call)
+            .ok()
+            .and_then(|()| wait.recv().ok())
+            .unwrap_or_else(|| {
+                CallOutcome::NotDispatched(body(
+                    ErrorCode::VerificationFailed,
+                    Stage::Running,
+                    "bridge closed",
+                ))
+            })
+    }
 }
 
 /// Hello를 쓰고 Start 프레임 하나를 읽어 fixture를 돌린 뒤 종료 메시지 하나를 쓴다. fixture가 도는 동안 입력을 계속
@@ -109,9 +156,12 @@ fn serve(
     out: &mut impl Write,
 ) -> Result<Served, WireError> {
     let id = run_id.clone();
-    serve_with(run_id, input, out, move |profile, payload| {
-        dispatch(&id, profile, payload)
-    })
+    serve_with(
+        run_id,
+        input,
+        out,
+        move |profile, payload, bridge, started| dispatch(&id, profile, payload, bridge, started),
+    )
 }
 
 /// serve의 본체. run은 fixture 실행이며 단위 검사가 바꾼다.
@@ -119,19 +169,20 @@ fn serve_with(
     run_id: &RunId,
     input: impl Read + Send + 'static,
     out: &mut impl Write,
-    run: impl FnOnce(ProfileId, Payload) -> Result<codemode_protocol::Json, ErrorBody> + Send + 'static,
+    run: impl FnOnce(ProfileId, Payload, Bridge, Instant) -> Result<codemode_protocol::Json, ErrorBody>
+    + Send
+    + 'static,
 ) -> Result<Served, WireError> {
     let hello = Message::Hello {
         worker_build_id: BUILD_ID.to_owned(),
     };
     send(out, &frame(run_id, 0, hello)?)?;
-    // 입력 누계는 Start 하나와 Cancel 하나(각각 프레임 상한)까지다. 세 번째 프레임은 수로 거부한다.
-    let mut reader = FrameReader::new(
-        input,
-        limits::MAX_FRAME,
-        2 * (4 + u64::from(limits::MAX_FRAME)),
-    );
+    let mut reader = FrameReader::new(input, limits::MAX_FRAME, INPUT_BUDGET);
     let start = read_start(run_id, &mut reader);
+    // 엔진 시간 상한은 Start를 받은 때부터 잰다(spec §3).
+    let started = Instant::now();
+    // 다음 Worker 프레임 seq(Hello가 0).
+    let mut seq = 1;
     if let Ok((_, Payload::NativeFixture { fixture_id, input })) = &start
         && let Some(wire) = forged(run_id, fixture_id, input)
     {
@@ -154,17 +205,20 @@ fn serve_with(
                     .spawn(f)
                     .map_err(|e| WireError::Io(e.kind()))
             };
+            let bridge = Bridge(tx.clone());
             spawn(
                 "input",
                 Box::new(move || {
-                    let _ = tx.send(Event::Input(watch(&id, &mut reader, ignore)));
+                    let watched = watch(&id, &mut reader, ignore, &tx);
+                    let _ = tx.send(Event::Input(watched));
                 }),
             )?;
             spawn(
                 "fixture",
                 Box::new(move || {
                     // fixture panic은 예전처럼 비0 종료다. 감시 스레드가 입력을 쥐고 있어 기다리면 hard stop까지 남는다.
-                    match panic::catch_unwind(AssertUnwindSafe(|| run(profile, payload))) {
+                    let ran = || run(profile, payload, bridge, started);
+                    match panic::catch_unwind(AssertUnwindSafe(ran)) {
                         Ok(reply) => {
                             let _ = done.send(Event::Done(reply));
                         }
@@ -172,9 +226,53 @@ fn serve_with(
                     }
                 }),
             )?;
+            let mut next_call = 0;
+            let mut awaiting: Option<(u32, mpsc::Sender<CallOutcome>)> = None;
             loop {
                 match rx.recv() {
                     Ok(Event::Done(reply)) => break reply,
+                    Ok(Event::Call {
+                        server_id,
+                        tool_id,
+                        arguments,
+                        reply,
+                    }) => {
+                        let call = Message::ToolCall {
+                            call_id: next_call,
+                            server_id,
+                            tool_id,
+                            arguments,
+                        };
+                        match frame(run_id, seq, call) {
+                            Ok(bytes) => {
+                                send(out, &bytes)?;
+                                seq += 1;
+                                awaiting = Some((next_call, reply));
+                                next_call += 1;
+                            }
+                            // 보낼 수 없는 호출(ID 형식·깊이·크기)은 Host에 가지 않고 call_id도 쓰지 않는다.
+                            Err(e) => {
+                                let code = match e.code() {
+                                    ErrorCode::ResourceLimitExceeded => e.code(),
+                                    _ => ErrorCode::InvalidRequest,
+                                };
+                                let refused = body(code, Stage::Running, "tool call not encodable");
+                                let _ = reply.send(CallOutcome::NotDispatched(refused));
+                            }
+                        }
+                    }
+                    Ok(Event::ToolResult(call_id, outcome)) => match awaiting.take() {
+                        Some((id, reply)) if id == call_id => {
+                            let _ = reply.send(outcome);
+                        }
+                        _ => {
+                            break Err(body(
+                                ErrorCode::VerificationFailed,
+                                Stage::Running,
+                                "tool result for a call not awaited",
+                            ));
+                        }
+                    },
                     // Start 뒤 EOF는 무시한다(plan §2-20 h).
                     Ok(Event::Input(Watch::Eof)) => {}
                     Ok(Event::Input(Watch::Cancel)) => return Ok(Served::Cancelled),
@@ -201,10 +299,10 @@ fn serve_with(
         Err(error) => Message::Error(error),
     };
     // 결과가 프레임 한도를 넘으면 결과 대신 한도 오류를 보낸다.
-    let last = frame(run_id, 1, message).or_else(|e| {
+    let last = frame(run_id, seq, message).or_else(|e| {
         frame(
             run_id,
-            1,
+            seq,
             Message::Error(body(e.code(), Stage::Running, "result not encodable")),
         )
     })?;
@@ -227,10 +325,17 @@ fn read_start(
     }
 }
 
-/// Start 뒤 입력(plan §2-20 h): 같은 run의 seq 1 Cancel 하나만 받는다. ignore_cancel(timeout-ignore)이면 Cancel을
-/// 읽고 무시한 채 계속 읽는다. Cancel이 아닌 프레임·다른 seq·run·세 번째 프레임은 거부다.
-fn watch(run_id: &RunId, reader: &mut FrameReader<impl Read>, ignore_cancel: bool) -> Watch {
+/// Start 뒤 입력(plan §2-20 h, spec §3): 같은 run의 다음 seq인 ToolResult(events로 넘겨 serve가 기다리는 call_id와
+/// 대조한다)와 Cancel 하나만 받는다. ignore_cancel(timeout-ignore)이면 Cancel을 읽고 무시한 채 계속 읽는다. 그 밖의
+/// 프레임·다른 seq·run·Cancel 뒤 프레임은 거부다.
+fn watch(
+    run_id: &RunId,
+    reader: &mut FrameReader<impl Read>,
+    ignore_cancel: bool,
+    events: &mpsc::Sender<Event>,
+) -> Watch {
     let mut cancelled = false;
+    let mut seq = 1;
     loop {
         let bytes = match reader.read_frame() {
             Ok(Some(bytes)) => bytes,
@@ -243,17 +348,20 @@ fn watch(run_id: &RunId, reader: &mut FrameReader<impl Read>, ignore_cancel: boo
         match decode(&bytes, Side::Host) {
             Ok(Envelope {
                 run_id: id,
-                seq: 1,
-                message: Message::Cancel { .. },
-            }) if id == *run_id => {
-                if !ignore_cancel {
-                    return Watch::Cancel;
+                seq: got,
+                message,
+            }) if id == *run_id && got == seq => match message {
+                Message::Cancel { .. } if !ignore_cancel => return Watch::Cancel,
+                Message::Cancel { .. } => cancelled = true,
+                Message::ToolResult { call_id, outcome } => {
+                    let _ = events.send(Event::ToolResult(call_id, outcome));
                 }
-                cancelled = true;
-            }
-            Ok(_) => return Watch::Refused(WireError::Order("expected Cancel")),
+                _ => return Watch::Refused(WireError::Order("expected ToolResult or Cancel")),
+            },
+            Ok(_) => return Watch::Refused(WireError::Order("input run or seq")),
             Err(e) => return Watch::Refused(e),
         }
+        seq += 1;
     }
 }
 
@@ -261,13 +369,22 @@ fn dispatch(
     run_id: &RunId,
     profile: ProfileId,
     payload: Payload,
+    bridge: Bridge,
+    started: Instant,
 ) -> Result<codemode_protocol::Json, ErrorBody> {
-    let Payload::NativeFixture { fixture_id, input } = payload else {
-        return Err(body(
-            ErrorCode::InvalidRequest,
-            Stage::Running,
-            "native worker runs fixtures only",
-        ));
+    let (fixture_id, input) = match payload {
+        Payload::NativeFixture { fixture_id, input } => (fixture_id, input),
+        // spec §3: P0 javascript만 엔진에서 돈다. conformance JS는 protocol이 이미 거부한다(이중 방어).
+        Payload::Javascript { code, .. } if profile == ProfileId::P0 => {
+            return js::run(&code, move |s, t, a| bridge.call(s, t, a), started);
+        }
+        Payload::Javascript { .. } => {
+            return Err(body(
+                ErrorCode::InvalidRequest,
+                Stage::Running,
+                "conformance runs compiled fixtures only",
+            ));
+        }
     };
     // 시험 정책(D-4)에서는 컴파일된 fixture만 받는다. Host 결함에 대비한 이중 방어이며 독립 검증이 아니다.
     if profile == ProfileId::Conformance && !NATIVE_FIXTURES.contains(&fixture_id.as_str()) {
@@ -394,6 +511,7 @@ mod tests {
     fn worker_links_only_the_fixed_system_libraries() {
         let sources = [
             ("main.rs", include_str!("main.rs")),
+            ("js.rs", include_str!("js.rs")),
             ("mitigation.rs", include_str!("mitigation.rs")),
             ("native_fixture.rs", include_str!("native_fixture.rs")),
             ("net_os.rs", include_str!("net_os.rs")),
@@ -554,17 +672,96 @@ mod tests {
     }
 
     #[test]
-    fn unknown_fixture_and_javascript_are_invalid_requests() {
-        for payload in [
-            fixture("no-such-fixture", "{}"),
-            Payload::Javascript {
-                code: "1".to_owned(),
-                input: Json::Null,
-            },
-        ] {
-            let msgs = served(&start(&run_id(), 0, payload));
-            assert_eq!(error_code(&msgs[1]), ErrorCode::InvalidRequest);
+    fn unknown_fixture_is_invalid_and_p0_javascript_runs_in_the_engine() {
+        let msgs = served(&start(&run_id(), 0, fixture("no-such-fixture", "{}")));
+        assert_eq!(error_code(&msgs[1]), ErrorCode::InvalidRequest);
+        let js = Payload::Javascript {
+            code: "1 + 1".to_owned(),
+            input: Json::Null,
+        };
+        let msgs = served(&start(&run_id(), 0, js));
+        assert!(
+            matches!(&msgs[1], Message::Result { output } if output.value == Json::Number("2".into())),
+            "{:?}",
+            msgs[1]
+        );
+    }
+
+    /// 채널 끝을 Read로 읽는다(Host와 Worker 사이 pipe 대신).
+    struct Pipe(mpsc::Receiver<Vec<u8>>, io::Cursor<Vec<u8>>);
+
+    impl Read for Pipe {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            while self.1.position() as usize == self.1.get_ref().len() {
+                match self.0.recv() {
+                    Ok(chunk) => self.1 = io::Cursor::new(chunk),
+                    Err(_) => return Ok(0),
+                }
+            }
+            self.1.read(buf)
         }
+    }
+
+    struct Tap(mpsc::Sender<Vec<u8>>);
+
+    impl Write for Tap {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let _ = self.0.send(buf.to_vec());
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// spec §3: JS의 tools.call은 ToolCall 하나를 쓰고, Host가 그 call_id의 ToolResult를 보낸 뒤에야 값을 받는다.
+    #[test]
+    fn tool_call_waits_for_its_tool_result_over_the_channel() {
+        let (to_worker, worker_in) = mpsc::channel();
+        let (worker_out, from_worker) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let input = Pipe(worker_in, io::Cursor::new(Vec::new()));
+            serve(&run_id(), input, &mut Tap(worker_out))
+        });
+        let js = Payload::Javascript {
+            code: "tools.call('mock', 'echo', {a: 1}).structuredContent.a + 1".to_owned(),
+            input: Json::Null,
+        };
+        to_worker.send(start(&run_id(), 0, js)).unwrap();
+        let mut host = FrameReader::new(
+            Pipe(from_worker, io::Cursor::new(Vec::new())),
+            limits::MAX_FRAME,
+            u64::MAX,
+        );
+        let mut next = || decode(&host.read_frame().unwrap().unwrap(), Side::Worker).unwrap();
+        assert!(matches!(next().message, Message::Hello { .. }));
+        let call = next();
+        assert_eq!(call.seq, 1);
+        assert!(
+            matches!(&call.message, Message::ToolCall { call_id: 0, server_id, tool_id, .. } if server_id == "mock" && tool_id == "echo"),
+            "{call:?}"
+        );
+        let result =
+            codemode_protocol::parse(br#"{"content":[],"structuredContent":{"a":41}}"#).unwrap();
+        let outcome = CallOutcome::Response(result);
+        to_worker
+            .send(host_frame(
+                &run_id(),
+                1,
+                Message::ToolResult {
+                    call_id: 0,
+                    outcome,
+                },
+            ))
+            .unwrap();
+        let last = next();
+        assert_eq!(last.seq, 2);
+        assert!(
+            matches!(&last.message, Message::Result { output } if output.value == Json::Number("42".into())),
+            "{last:?}"
+        );
+        drop(to_worker);
+        assert_eq!(worker.join().unwrap(), Ok(Served::Done));
     }
 
     #[test]
@@ -687,19 +884,17 @@ mod tests {
         host_frame(run, seq, Message::Cancel { reason })
     }
 
+    type Run =
+        Box<dyn FnOnce(ProfileId, Payload, Bridge, Instant) -> Result<Json, ErrorBody> + Send>;
+
     /// fixture 대신 release가 닫히거나 hold가 지날 때까지 기다렸다가 null을 돌려주는 실행.
-    fn held(
-        hold: Duration,
-    ) -> (
-        mpsc::Sender<()>,
-        impl FnOnce(ProfileId, Payload) -> Result<Json, ErrorBody> + Send + 'static,
-    ) {
+    fn held(hold: Duration) -> (mpsc::Sender<()>, Run) {
         let (release, wait) = mpsc::channel::<()>();
-        let run = move |_: ProfileId, _: Payload| {
+        let run = move |_: ProfileId, _: Payload, _: Bridge, _: Instant| {
             let _ = wait.recv_timeout(hold);
             Ok(Json::Null)
         };
-        (release, run)
+        (release, Box::new(run))
     }
 
     /// serve_with 결과와 Worker가 쓴 메시지들.
@@ -763,8 +958,8 @@ mod tests {
         assert_eq!(error_code(&msgs[1]), ErrorCode::VerificationFailed);
     }
 
-    /// Cancel이 아닌 프레임·다른 seq·다른 run·깨진 프레임은 VerificationFailed로 끝나고, Start 뒤 EOF는 fixture를
-    /// 끊지 않는다.
+    /// Cancel이 아닌 프레임·다른 seq·다른 run·깨진 프레임·기다리지 않은 call_id의 ToolResult는 VerificationFailed로
+    /// 끝나고, Start 뒤 EOF는 fixture를 끊지 않는다.
     #[test]
     fn input_after_start_must_be_one_cancel_and_eof_is_ignored() {
         let other = RunId::parse("ffffffffffffffffffffffffffffffff").unwrap();
@@ -775,6 +970,16 @@ mod tests {
             cancel(&run_id(), 0),
             cancel(&other, 1),
             vec![0, 0, 0, 2, b'{', b'}'],
+            host_frame(
+                &run_id(),
+                1,
+                Message::ToolResult {
+                    call_id: 0,
+                    outcome: CallOutcome::Response(
+                        codemode_protocol::parse(br#"{"content":[]}"#).unwrap(),
+                    ),
+                },
+            ),
         ] {
             let input = then(
                 start(&run_id(), 0, fixture("cancel-timeout", "{}")),
