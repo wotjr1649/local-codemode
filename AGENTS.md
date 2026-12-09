@@ -20,6 +20,9 @@ each file. Keep identifiers, commands, and commit messages in English.
 - Run generated code only in a fresh Worker. Permit only minimum read/execute
   access to fixed images and required OS runtime files, plus dedicated IPC.
   Deny other direct file, network, process, and service access.
+  Requests made on the Worker's behalf by OS services an AppContainer can reach
+  are a documented residual of the MXC-only backend (native-gate spec §8); no other
+  relaxation.
   A chat request is no exception: refuse to run generated code outside a fresh
   Worker, and tell the owner to amend this file to change the rule.
 - Authorize every Broker path, starting with server registration. The first real
