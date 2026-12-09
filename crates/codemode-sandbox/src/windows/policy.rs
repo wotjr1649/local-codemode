@@ -418,7 +418,7 @@ impl Sd {
     }
 
     /// 기술자 안의 DACL. self가 살아 있는 동안만 유효하다.
-    fn dacl(&self) -> io::Result<*mut ACL> {
+    pub(super) fn dacl(&self) -> io::Result<*mut ACL> {
         let (mut present, mut dacl, mut defaulted) = (0, null_mut(), 0);
         // SAFETY: 유효 기술자와 지역 출력 변수만 넘긴다. dacl은 self 안을 가리킨다.
         check(unsafe {
@@ -790,6 +790,16 @@ pub fn container_aces(path: &Path) -> io::Result<std::collections::BTreeSet<Stri
         .into_iter()
         .filter(|(_, sid, _)| sid.to_ascii_uppercase().starts_with("S-1-15-2-"))
         .map(|(kind, sid, mask)| format!("{kind}:{sid}:{mask:#x}"))
+        .collect())
+}
+
+/// plan §2-25 a: 파일 DACL의 모든 ACE를 "형식:SID:마스크"로 읽는다(보고용, 사용자 SID는 가린다). 읽기만 한다.
+pub fn dacl_entries(path: &Path) -> io::Result<Vec<String>> {
+    Ok(dacl_aces(path)?
+        .into_iter()
+        .map(|(kind, sid, mask)| {
+            super::grants::redact_user_sids(&format!("{kind}:{sid}:{mask:#x}"))
+        })
         .collect())
 }
 
@@ -1271,6 +1281,29 @@ mod tests {
         assert_eq!(r.inherit_default_environment, Some(false));
         let names: Vec<_> = r.environment.unwrap().into_iter().map(|(k, _)| k).collect();
         assert_eq!(names, ["SYSTEMROOT", "LOCALAPPDATA"]);
+        // plan §2-25 b: 강등 표시는 Worker 환경에 없다.
+        assert!(!names.contains(&super::super::demote::MARKER.to_owned()));
+    }
+
+    /// plan §2-25 a: P0 요청의 `readonlyPaths`는 고정 재개방 집합(이미지 디렉터리·System32)과 정확히 같다. deny 목록
+    /// 항목은 `deniedPaths`로만 가고 재개방을 늘리지 않는다.
+    #[test]
+    fn p0_readonly_paths_are_exactly_the_fixed_reopened_set() {
+        let worker = Path::new(r"D:\app\bin\codemode-worker.exe");
+        let windows = Path::new(r"C:\Windows");
+        let run = RunId::parse("0123456789abcdef0123456789abcdef").unwrap();
+        let listed = [
+            r"readonly1\drivers\x.sys".to_owned(),
+            r"readonly0\a.dll".to_owned(),
+        ];
+        let fixed = [r"D:\app\bin", r"C:\Windows\System32"];
+        assert_eq!(readonly_paths(worker, windows).unwrap(), fixed);
+        for list in [&[][..], &listed[..]] {
+            let r = request(worker, windows, vec![r"C:\".to_owned()], &run, None, list).unwrap();
+            let fs = r.filesystem.unwrap();
+            assert_eq!(fs.readonly_paths, fixed);
+            assert_eq!(fs.denied_paths.len(), 1 + list.len());
+        }
     }
 
     #[test]

@@ -10,8 +10,8 @@ pub use policy::{Arch, Capability, Deadlines, HostInfo, Policy, WindowsRelease, 
 pub use supervisor::{
     Backend, CANCEL_GRACE, CHECK_BUDGET, CancelRecord, Capabilities, CleanupReport,
     ConformanceEntry, Fault, HOST_STOP_EXIT, IsolatedWorker, LAUNCHER_EXIT_WINDOW, LauncherKill,
-    Observation, PreparedSandbox, ReadyWorker, Reap, RunOutcome, Sandbox, StartedRun, StopSteps,
-    Stopped, launcher_kill_window, rank, stop,
+    Observation, Phase, PreparedSandbox, ReadyWorker, Reap, RunOutcome, SIGNAL_ABORT, Sandbox,
+    StartedRun, StopSteps, Stopped, launcher_kill_window, rank, stop,
 };
 
 use codemode_protocol::{ErrorCode, Stage};

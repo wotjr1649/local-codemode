@@ -9,8 +9,8 @@ use codemode_protocol::{
 };
 use codemode_sandbox::{
     Arch, Backend, Capability, ConformanceEntry, Fault, HOST_STOP_EXIT, HostInfo, IsolatedWorker,
-    LAUNCHER_EXIT_WINDOW, LauncherKill, Observation, Policy, Reap, RunOutcome, Sandbox,
-    SandboxError, StopSteps, Stopped, WindowsRelease, launcher_kill_window, rank, stop,
+    LAUNCHER_EXIT_WINDOW, LauncherKill, Observation, Phase, Policy, Reap, RunOutcome, SIGNAL_ABORT,
+    Sandbox, SandboxError, StopSteps, Stopped, WindowsRelease, launcher_kill_window, rank, stop,
 };
 
 #[test]
@@ -126,6 +126,13 @@ struct Fake {
     /// child-deny-launcher-exit: 관측한 launcher 종료 시각과 창 뒤 Worker 정지 시작 시각.
     launcher_exit_at: Option<Duration>,
     window_stop_at: Option<Duration>,
+    /// plan §2-26 a: 콘솔 제어 신호가 오는 때. "starting"·"running"은 그 전이 직전, "run"은 실행 중이다.
+    signal: Option<&'static str>,
+    signalled: bool,
+    /// 지나간 실행 상태 전이.
+    phases: Vec<Phase>,
+    /// CTRL_CLOSE close 잠금을 쓰지 못했다.
+    close_failed: bool,
 }
 
 /// spec §6 정지 순서의 가짜 OS 모형. 시각은 정지 시작 기준이다.
@@ -227,6 +234,10 @@ impl Fake {
             worker_outlives_launcher: false,
             launcher_exit_at: None,
             window_stop_at: None,
+            signal: None,
+            signalled: false,
+            phases: Vec::new(),
+            close_failed: false,
         }
     }
 
@@ -234,6 +245,11 @@ impl Fake {
     /// (Windows launcher_exit와 같은 launcher_kill_window).
     fn run_path(&mut self) -> RunOutcome {
         self.clock += self.run_cost;
+        // 실행 중 신호: 감독 대기가 깨어 deadline처럼 돌아온다.
+        if self.signal == Some("run") {
+            self.signalled = true;
+            return RunOutcome::TimedOut;
+        }
         if let (Some(Some(delay)), true) = (self.delays.last().copied(), self.stop_model.is_some())
         {
             launcher_kill_window(self, delay);
@@ -332,6 +348,28 @@ impl Backend for Fake {
                 self.clock += grace;
                 Some(false)
             }
+        }
+    }
+    fn enter(&mut self, _: &RunId, phase: Phase) -> bool {
+        self.phases.push(phase);
+        let name = match phase {
+            Phase::Starting => "starting",
+            Phase::Running => "running",
+            Phase::Reaping => "reaping",
+        };
+        if self.signal == Some(name) {
+            self.signalled = true;
+        }
+        phase == Phase::Reaping || !self.signalled
+    }
+    fn signalled(&mut self) -> bool {
+        self.signalled
+    }
+    fn reaped(&mut self, _: &RunId, cleanup: Cleanup) -> Cleanup {
+        if self.close_failed {
+            Cleanup::Failed
+        } else {
+            cleanup
         }
     }
     fn terminate(&mut self, _: u32) -> Reap {
@@ -1006,6 +1044,92 @@ fn fake_deadline_and_host_cancel_send_one_cancel_before_the_stop_order() {
         codemode_protocol::RunStatus::Cancelled
     );
     assert_eq!(Policy::P0.user_cancel_after(), None);
+}
+
+/// plan §2-26 a: 콘솔 제어 신호의 상태별 처리. 전이 직전 신호는 새 Worker를 만들지 않거나(starting) payload 전에
+/// 멈추고(running), 실행 중 신호는 기존 user Cancel 경로(Cancel 프레임 → 유예 → 정지 순서 → 회수 확인)로 가며,
+/// reaping은 신호 뒤에도 회수를 계속한다. close 잠금을 쓰지 못했으면 회수는 Failed이고 새 실행을 거부한다.
+#[test]
+fn fake_console_signal_is_handled_by_run_state() {
+    let ms = Duration::from_millis;
+    let o = lifecycle(Fake {
+        signal: Some("starting"),
+        ..Fake::healthy()
+    });
+    assert_eq!(o.result, Err(err(SIGNAL_ABORT, Stage::Bootstrapping)));
+    assert_eq!((o.spawned, o.terminated), (0, 0));
+    let o = lifecycle(Fake {
+        signal: Some("running"),
+        ..Fake::healthy()
+    });
+    assert_eq!(o.result, Err(err(SIGNAL_ABORT, Stage::Ready)));
+    assert_eq!((o.spawned, o.terminated), (1, 1));
+    assert!(o.delivered.is_empty() && o.cancels.is_empty());
+    assert_eq!(o.cleanup, Some(Cleanup::Verified));
+    // 실행 중 신호: 협조 Worker는 user Cancel에 스스로 끝나고(종료 코드 16) 회수는 Verified다.
+    let mut sandbox = Sandbox::new(Fake {
+        signal: Some("run"),
+        cancel_exit: Some(ms(100)),
+        ..stop_fake(model(Some((ms(300), 0)), ms(10)))
+    });
+    let caps = sandbox.probe(Policy::P0.required()).unwrap();
+    let prepared = sandbox
+        .prepare(caps, Policy::P0, RunId::parse(RUN).unwrap())
+        .unwrap();
+    let mut worker = sandbox.spawn(prepared).unwrap();
+    let ready = sandbox.verify_ready(&mut worker).unwrap();
+    let mut s = session(Profile::M0);
+    assert_eq!(
+        sandbox.run(ready, &mut s, fixture()),
+        Ok(RunOutcome::Cancelled)
+    );
+    assert_eq!(worker.cancel_record().unwrap().reason, CancelReason::User);
+    assert_eq!(
+        cancel_of(&sandbox.backend().cancels[0]),
+        (1, CancelReason::User)
+    );
+    assert_eq!(
+        sandbox.terminate_and_collect(worker).cleanup,
+        Cleanup::Verified
+    );
+    let b = sandbox.backend();
+    assert_eq!(b.events, ["cancel", "stop"]);
+    assert_eq!(b.stops[0].worker_exit, Some(16));
+    assert_eq!(b.phases, [Phase::Starting, Phase::Running, Phase::Reaping]);
+    // 신호 뒤 같은 Sandbox는 새 Worker를 만들지 않는다.
+    let caps = sandbox.probe(Policy::P0.required()).unwrap();
+    let prepared = sandbox
+        .prepare(caps, Policy::P0, RunId::parse(RUN).unwrap())
+        .unwrap();
+    assert_eq!(
+        sandbox.spawn(prepared).err(),
+        Some(err(SIGNAL_ABORT, Stage::Bootstrapping))
+    );
+    assert_eq!(sandbox.backend().spawned, 1);
+    // reaping 중 신호는 회수를 계속한다.
+    let o = lifecycle(Fake {
+        signal: Some("reaping"),
+        ..Fake::healthy()
+    });
+    assert_eq!(o.cleanup, Some(Cleanup::Verified));
+    // close 잠금 쓰기 실패는 CleanupFailed다.
+    let mut sandbox = Sandbox::new(Fake {
+        close_failed: true,
+        ..Fake::healthy()
+    });
+    let caps = sandbox.probe(Policy::P0.required()).unwrap();
+    let prepared = sandbox
+        .prepare(caps, Policy::P0, RunId::parse(RUN).unwrap())
+        .unwrap();
+    let worker = sandbox.spawn(prepared).unwrap();
+    assert_eq!(
+        sandbox.terminate_and_collect(worker).cleanup,
+        Cleanup::Failed
+    );
+    assert_eq!(
+        sandbox.probe(Policy::P0.required()).unwrap_err(),
+        err(ErrorCode::CleanupFailed, Stage::Probed)
+    );
 }
 
 /// spec §6: 회수가 불확실하면(Failed·Unknown) 그 Sandbox는 새 실행을 Worker 생성 전에 CleanupFailed로 거부한다.

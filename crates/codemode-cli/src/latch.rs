@@ -1,7 +1,9 @@
 //! 지속 회수 잠금(spec §9, plan §2-22 a). 회수가 Verified가 아닌 실행은 `.local/runs/cleanup-uncertain`에 run ID·판정
 //! 순위·시각 한 줄만 덧붙인다(덮어쓰지 않음, 경로·SID 없음). `cleanup-uncertain*` 이름이 하나라도 있으면(파일·디렉터리·
 //! reparse·읽지 못함 모두) 모든 실행·conformance 호출은 Worker 생성 전 `CleanupFailed`로 거부하고 doctor가 보고한다.
-//! 지우는 것은 소유자뿐이고 우회 플래그는 없다. 유일한 예외로 lifecycle-fault controller는 자기 표본 잠금만 지운다.
+//! 지우는 것은 소유자뿐이고 우회 플래그는 없다. 이름 붙은 예외는 둘이다: lifecycle-fault controller는 자기 표본 잠금만
+//! 지우고, Host는 CTRL_CLOSE로 쓴 자기 실행의 `cleanup-uncertain.close-<RUN_ID>`를 Verified 뒤에만 지운다(plan §2-26 a,
+//! sandbox `windows::control`).
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};

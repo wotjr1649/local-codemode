@@ -40,7 +40,8 @@ const DRIVE_TYPES: [&str; 7] = [
     "ramdisk",
 ];
 /// 기록용 Host 토큰 종류(TokenElevationType). 키에 넣지 않는다(D-1).
-const TOKEN_KINDS: [&str; 3] = ["default", "full", "limited"];
+/// plan §2-25 b: 강등한 자식 Host는 "demoted"로 기록만 한다(키 밖, D-1).
+const TOKEN_KINDS: [&str; 4] = ["default", "full", "limited", "demoted"];
 
 /// 행의 키(D-4): Release 산출물 해시와 OS 릴리스·전체 빌드·CPU 아키텍처. 에디션은 키가 아니라 행의 기록 속성이다
 /// (native-gate intent §5, D-6).
@@ -831,6 +832,24 @@ mod tests {
         assert_eq!(STALE_LATCH, "stale-gate-row");
         let line = stale_line(&current(), "r", "f", 7);
         assert_eq!(line, format!("{H1}:{H2}:25H2:26200.9300:x64\tr\tf\t7\n"));
+    }
+
+    #[test]
+    fn demoted_host_token_kind_is_recorded_outside_the_key() {
+        let base = parse_table(&table(|_| {})).unwrap();
+        for kinds in [
+            r#"["demoted"]"#,
+            r#"["default","demoted","full","limited"]"#,
+        ] {
+            let demoted = parse_table(&table(|t| {
+                *t = t.replacen(r#"["default","full"]"#, kinds, 1);
+            }))
+            .unwrap();
+            // 종류는 기록만 하며 Key·Row 어디에도 들어가지 않는다.
+            assert_eq!(demoted.len(), 1);
+            assert!(demoted[0].key == base[0].key, "{kinds}");
+        }
+        assert_eq!(TOKEN_KINDS, ["default", "full", "limited", "demoted"]);
     }
 
     #[test]

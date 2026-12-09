@@ -3,6 +3,8 @@
 #![allow(unsafe_code)]
 
 mod canary;
+pub mod control;
+pub mod demote;
 mod gate;
 mod grants;
 mod job;
@@ -20,9 +22,9 @@ pub use grants::{
 pub use policy::{
     APP_WRITABLE_DIRS, DENY_LIST_FILE, HOSTS_ENTRY, JUNCTION, LISTED_DENY_ENTRY, PROTECTED_CANARY,
     SHARED_ACL_CANARY, SubtreeScan, container_aces, create_app_writable_dir, create_junction,
-    create_protected_canary, create_shared_acl_canary, file_canary_deny_list, listed_scan,
-    reopened_roots, restrict_app_writable_dir, subtree_dacl_scan, subtree_dacl_scan_until,
-    windows_dir, worker_image,
+    create_protected_canary, create_shared_acl_canary, dacl_entries, file_canary_deny_list,
+    listed_scan, reopened_roots, restrict_app_writable_dir, subtree_dacl_scan,
+    subtree_dacl_scan_until, windows_dir, worker_image,
 };
 pub use process::{
     TokenDetail, agentic_capability_sid, observe_process, process_parents, process_state,
@@ -42,7 +44,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use codemode_protocol::{RunId, limits};
+use codemode_protocol::{Cleanup, RunId, limits};
 
 use windows_sys::Win32::Foundation::{
     ERROR_FILE_NOT_FOUND, ERROR_INVALID_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HANDLE,
@@ -61,7 +63,8 @@ use windows_sys::Win32::System::Threading::{GetCurrentProcess, IsWow64Process2};
 
 use crate::{
     Arch, Backend, Capability, Fault, HostInfo, LAUNCHER_EXIT_WINDOW, LauncherKill, Observation,
-    Policy, Reap, RunOutcome, StopSteps, Stopped, WindowsRelease, launcher_kill_window, rank, stop,
+    Phase, Policy, Reap, RunOutcome, StopSteps, Stopped, WindowsRelease, launcher_kill_window,
+    rank, stop,
 };
 use job::{Job, Limits};
 
@@ -985,6 +988,10 @@ impl Backend for WindowsBackend {
             if p.violated.load(Ordering::SeqCst) {
                 break RunOutcome::WorkerTerminated;
             }
+            // plan §2-26 a: 콘솔 제어 신호면 deadline과 같이 돌아오고 supervisor가 user Cancel 경로로 넘긴다.
+            if control::signalled() {
+                return RunOutcome::TimedOut;
+            }
             let slice = until.saturating_duration_since(Instant::now()).min(POLL);
             match process::wait_first([&p.worker, &p.launcher], slice) {
                 Ok(Some(0)) if launcher_outlived(p) => return RunOutcome::Finished,
@@ -1006,12 +1013,24 @@ impl Backend for WindowsBackend {
         p.input.as_ref()?.send(wire).ok()?;
         p.cancelled_at = Some(Instant::now());
         Some(self_exited(p.first_stop, || {
-            process::wait(&p.worker, grace).unwrap_or(false)
+            control::wait(raw(&p.worker), grace).unwrap_or(false)
         }))
     }
 
     /// spec §6 정지 순서와 자원 회수 판정. 실행 디렉터리의 ACE는 harness가 그 디렉터리를 지우기 전인 여기서 본다.
     /// Cancel을 보냈으면 정지 순서에는 Cancel 시각부터 잰 회수 deadline의 남은 시간만 준다.
+    fn enter(&mut self, run_id: &RunId, phase: Phase) -> bool {
+        control::enter(run_id, phase)
+    }
+
+    fn signalled(&mut self) -> bool {
+        control::signalled()
+    }
+
+    fn reaped(&mut self, run_id: &RunId, cleanup: Cleanup) -> Cleanup {
+        control::reaped(run_id, cleanup)
+    }
+
     fn terminate(&mut self, p: WindowsWorker) -> Reap {
         let spent = p.cancelled_at.map_or(Duration::ZERO, |at| at.elapsed());
         // 회수 뒤에도 출력이 닫힐 때까지(Cancel 시각부터 잰 회수 deadline 안) WorkerOutput을 읽을 수 있게 한다. 실행
@@ -1271,7 +1290,7 @@ impl StopSteps for Halt<'_> {
     }
 
     fn wait_launcher(&mut self, timeout: Duration) -> Option<u32> {
-        process::wait(self.launcher, timeout)
+        control::wait(raw(self.launcher), timeout)
             .ok()?
             .then(|| process::exit_code(self.launcher))?
     }
@@ -1285,8 +1304,11 @@ impl StopSteps for Halt<'_> {
     fn wait_gone(&mut self, timeout: Duration) -> [Option<bool>; 3] {
         let until = Instant::now() + timeout;
         let left = || until.saturating_duration_since(Instant::now());
-        let launcher = process::wait(self.launcher, left()).ok();
-        let worker = self.worker.and_then(|(w, _)| process::wait(w, left()).ok());
+        // plan §2-26 a: 정지 순서 대기는 신호 event에도 깨고 회수를 계속한다.
+        let launcher = control::wait(raw(self.launcher), left()).ok();
+        let worker = self
+            .worker
+            .and_then(|(w, _)| control::wait(raw(w), left()).ok());
         [self.outer.wait_empty(until), launcher, worker]
     }
 

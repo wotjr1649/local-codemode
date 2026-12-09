@@ -194,6 +194,20 @@ pub fn launcher_kill_window(steps: &mut impl LauncherKill, delay: Duration) {
     steps.stop_worker();
 }
 
+/// 콘솔 제어 처리기가 보는 실행 상태(plan §2-26 a). 진행 중 실행이 없으면 idle이다.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Phase {
+    /// Worker 생성부터 Start 전달 전까지.
+    Starting,
+    /// Start를 보낸 뒤 감독·Cancel까지.
+    Running,
+    /// 정지 순서와 회수 확인.
+    Reaping,
+}
+
+/// 콘솔 제어 신호로 멈춘 실행의 오류 코드(plan §2-26 a: 신호 뒤 새 Worker 없음, starting은 payload 전 중단).
+pub const SIGNAL_ABORT: ErrorCode = ErrorCode::RuntimeError;
+
 /// Worker 출력은 전용 채널에서 protocol FrameReader가 길이·누계 검사 후 읽는다. 여기서 버퍼링하지 않는다.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RunOutcome {
@@ -264,6 +278,19 @@ pub trait Backend {
     /// send로 보낸 실행을 종료/deadline까지 감독한다.
     fn supervise(&mut self, _process: &mut Self::Process) -> RunOutcome {
         RunOutcome::WorkerTerminated
+    }
+    /// plan §2-26 a: 실행 상태 전이를 콘솔 제어 처리기와 같은 잠금 아래 기록한다. starting·running은 신호가 이미
+    /// 있으면 들어가지 않고 거짓이다. 콘솔 처리기가 없는 backend(C-04 가짜 포함)는 늘 참이다.
+    fn enter(&mut self, _run_id: &RunId, _phase: Phase) -> bool {
+        true
+    }
+    /// 콘솔 제어 신호가 왔다. deliver·supervise의 대기는 신호에 깨어 TimedOut으로 돌아온다.
+    fn signalled(&mut self) -> bool {
+        false
+    }
+    /// 회수 판정을 마친 실행을 상태에서 뺀다. CTRL_CLOSE close 잠금은 Verified일 때만 지우고, 쓰지 못했으면 Failed다.
+    fn reaped(&mut self, _run_id: &RunId, cleanup: Cleanup) -> Cleanup {
+        cleanup
     }
 }
 
@@ -491,12 +518,17 @@ impl<B: Backend> Sandbox<B> {
                 Stage::Bootstrapping,
             ));
         }
+        // plan §2-26 a: 콘솔 제어 신호 뒤에는 새 Worker를 만들지 않는다.
+        if !self.backend.enter(&prepared.run_id, Phase::Starting) {
+            return Err(error(SIGNAL_ABORT, Stage::Bootstrapping));
+        }
         let process = self
             .backend
             .spawn_fixed_worker(&prepared.policy, &prepared.run_id)
             .map_err(|f| {
                 // 실패한 생성의 부분 회수 결과는 보이지 않으므로 회수를 불확실로 본다(fail-closed).
                 self.cleanup_uncertain = true;
+                self.backend.reaped(&prepared.run_id, Cleanup::Unknown);
                 fault(f, Stage::Bootstrapping)
             })?;
         self.cap = match self.active {
@@ -627,6 +659,10 @@ impl<B: Backend> Sandbox<B> {
             input,
         };
         let (worker, frame) = Self::start_frame(ready, session, payload)?;
+        // starting에서 신호를 받았으면 payload 전에 멈춘다.
+        if !self.backend.enter(&worker.run_id, Phase::Running) {
+            return Err(error(SIGNAL_ABORT, Stage::Ready));
+        }
         let deadline = policy.deadlines().run;
         let started = self.backend.now();
         if !self.backend.send(&mut worker.process, &frame, deadline) {
@@ -650,7 +686,9 @@ impl<B: Backend> Sandbox<B> {
         if self.backend.now().saturating_sub(run.started) > run.deadline {
             outcome = RunOutcome::TimedOut;
         }
-        self.cancel_if_due(run.worker, session, outcome, run.started, false)
+        // running에서 받은 신호는 기존 user Cancel 경로로 넘긴다(plan §2-26 a).
+        let user = outcome == RunOutcome::TimedOut && self.backend.signalled();
+        self.cancel_if_due(run.worker, session, outcome, run.started, user)
     }
 
     /// plan §2-20 h: 실행 deadline(TimedOut)이면 session의 Cancel 프레임 하나를 보내고 유예 안 자체 종료를 기다린다.
@@ -716,6 +754,10 @@ impl<B: Backend> Sandbox<B> {
         payload: Payload,
     ) -> Result<RunOutcome, SandboxError> {
         let (worker, frame) = Self::start_frame(ready, session, payload)?;
+        // starting에서 신호를 받았으면 payload 전에 멈춘다(plan §2-26 a).
+        if !self.backend.enter(&worker.run_id, Phase::Running) {
+            return Err(error(SIGNAL_ABORT, Stage::Ready));
+        }
         let deadline = worker.policy.deadlines().run;
         // cancel-user 시험 정책만 실행 deadline 전의 Host 취소 시각을 둔다.
         let user = worker
@@ -728,7 +770,9 @@ impl<B: Backend> Sandbox<B> {
         if self.backend.now().saturating_sub(started) > watch {
             outcome = RunOutcome::TimedOut;
         }
-        Ok(self.cancel_if_due(worker, session, outcome, started, user.is_some()))
+        // running에서 받은 콘솔 제어 신호(대기가 깨어 TimedOut)는 기존 user Cancel 경로로 넘긴다(plan §2-26 a).
+        let user = user.is_some() || (outcome == RunOutcome::TimedOut && self.backend.signalled());
+        Ok(self.cancel_if_due(worker, session, outcome, started, user))
     }
 
     /// 종료 명령의 성공만 보지 않고 프로세스 소멸과 자원 회수 관측을 함께 요구한다.
@@ -739,6 +783,9 @@ impl<B: Backend> Sandbox<B> {
             Some((record, at)) if record.sent => at,
             _ => self.backend.now(),
         };
+        // reaping은 신호 뒤에도 들어가 회수를 계속한다.
+        self.backend.enter(&worker.run_id, Phase::Reaping);
+        let run_id = worker.run_id;
         let reap = self.backend.terminate(worker.process);
         self.active = self.active.saturating_sub(1);
         // 회수 deadline은 정지 순서가 돌아온 시점으로 판정한다. 그 뒤 확인의 소요 시간만으로 실패가 되지 않는다.
@@ -753,6 +800,7 @@ impl<B: Backend> Sandbox<B> {
             (Some(false), _) | (_, Some(false)) => Cleanup::Failed,
             _ => Cleanup::Unknown,
         };
+        let cleanup = self.backend.reaped(&run_id, cleanup);
         if cleanup != Cleanup::Verified {
             self.cleanup_uncertain = true;
         }

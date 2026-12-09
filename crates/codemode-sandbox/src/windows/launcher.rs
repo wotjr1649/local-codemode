@@ -225,12 +225,7 @@ pub(super) fn start(
         )
         .chain(Some(0))
         .collect();
-    // 명시 최소 환경. shortcut: SDK가 SystemRoot 밖에 필요로 하는 값은 B-04에서 확인한다.
-    let mut env: Vec<u16> = "SystemRoot="
-        .encode_utf16()
-        .chain(policy::windows_dir()?.as_os_str().encode_wide())
-        .collect();
-    env.extend([0, 0]);
+    let env = launcher_env(&policy::windows_dir()?);
     let cwd = wide(dir.as_os_str());
     let mut pi = PROCESS_INFORMATION::default();
     // SAFETY: 모든 문자열은 NUL로 끝나는 지역 버퍼이고, attribute list와 그 값(jobs, handles)은 호출 뒤까지
@@ -571,18 +566,28 @@ fn pipe() -> io::Result<(OwnedHandle, OwnedHandle)> {
     Ok((owned(read)?, owned(write)?))
 }
 
+/// launcher의 명시 최소 환경(`SystemRoot` 하나). Host 환경·강등 표시는 넘기지 않는다(plan §2-25 b).
+/// shortcut: SDK가 SystemRoot 밖에 필요로 하는 값은 B-04에서 확인한다.
+fn launcher_env(windows: &Path) -> Vec<u16> {
+    "SystemRoot="
+        .encode_utf16()
+        .chain(windows.as_os_str().encode_wide())
+        .chain([0, 0])
+        .collect()
+}
+
 fn wide(s: &OsStr) -> Vec<u16> {
     s.encode_wide().chain(Some(0)).collect()
 }
 
 /// 초기화된 attribute list. 값 슬라이스는 목록보다 오래 살아야 하므로 수명으로 묶는다.
-struct AttributeList<'a> {
+pub(super) struct AttributeList<'a> {
     buf: Vec<usize>,
     _values: PhantomData<&'a [HANDLE]>,
 }
 
 impl<'a> AttributeList<'a> {
-    fn new(count: u32) -> io::Result<Self> {
+    pub(super) fn new(count: u32) -> io::Result<Self> {
         let mut size = 0;
         // SAFETY: 크기만 묻는 호출이며 ERROR_INSUFFICIENT_BUFFER 실패가 정상이다.
         unsafe { InitializeProcThreadAttributeList(null_mut(), count, 0, &mut size) };
@@ -597,11 +602,11 @@ impl<'a> AttributeList<'a> {
         })
     }
 
-    fn ptr(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
+    pub(super) fn ptr(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
         self.buf.as_mut_ptr().cast()
     }
 
-    fn set(&mut self, attribute: u32, values: &'a [HANDLE]) -> io::Result<()> {
+    pub(super) fn set(&mut self, attribute: u32, values: &'a [HANDLE]) -> io::Result<()> {
         // SAFETY: 초기화된 목록에 'a 동안 유효한 값 배열의 주소와 크기를 기록한다.
         check(unsafe {
             UpdateProcThreadAttribute(
@@ -641,6 +646,14 @@ mod tests {
             r#""C:\a b\codemode.exe" conformance "x y" "" "a\"b\\""#
         );
         assert_eq!(line.last(), Some(&0));
+    }
+
+    /// plan §2-25 b: launcher 환경은 SystemRoot 하나뿐이고 강등 표시가 없다.
+    #[test]
+    fn launcher_env_is_system_root_only_without_the_demotion_marker() {
+        let env = String::from_utf16(&launcher_env(Path::new(r"C:\Windows"))).unwrap();
+        assert_eq!(env, "SystemRoot=C:\\Windows\0\0");
+        assert!(!env.contains(super::super::demote::MARKER));
     }
 
     /// plan §2-13: 합성 경로 marker가 든 SDK 상세는 진단 sink로만 가고 stderr 줄에는 나타나지 않는다.

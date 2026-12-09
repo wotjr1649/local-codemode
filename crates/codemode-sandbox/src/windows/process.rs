@@ -50,7 +50,7 @@ const ALLOWED_GROUPS: [&str; 10] = [
 ];
 
 /// shortcut: 낮은 무결성 토큰에 남는 권한으로 잡은 잠정 목록이다. B-04에서 관측한 토큰으로 확정한다.
-const ALLOWED_PRIVILEGES: [&str; 5] = [
+pub(super) const ALLOWED_PRIVILEGES: [&str; 5] = [
     "SeChangeNotifyPrivilege",
     "SeIncreaseWorkingSetPrivilege",
     "SeShutdownPrivilege",
@@ -505,21 +505,14 @@ pub fn container(process: HANDLE) -> io::Result<(String, u32)> {
     Ok((sid_string(sid)?, session))
 }
 
-fn token_info(token: HANDLE, class: TOKEN_INFORMATION_CLASS) -> io::Result<Vec<u64>> {
+pub(super) fn token_info(token: HANDLE, class: TOKEN_INFORMATION_CLASS) -> io::Result<Vec<u64>> {
     let mut len = 0;
     // SAFETY: 크기만 묻는 호출이며 ERROR_INSUFFICIENT_BUFFER 실패가 정상이다.
     unsafe { GetTokenInformation(token, class, null_mut(), 0, &mut len) };
     let mut buf = vec![0u64; (len as usize).div_ceil(8).max(1)];
+    // 길이는 받은 크기 그대로 넘긴다. TokenElevation처럼 고정 크기 종류는 다른 길이(8바이트 올림)를 ERROR_BAD_LENGTH로 거부한다.
     // SAFETY: 받은 크기 이상의 8바이트 정렬 버퍼다.
-    check(unsafe {
-        GetTokenInformation(
-            token,
-            class,
-            buf.as_mut_ptr().cast(),
-            (buf.len() * 8) as u32,
-            &mut len,
-        )
-    })?;
+    check(unsafe { GetTokenInformation(token, class, buf.as_mut_ptr().cast(), len, &mut len) })?;
     Ok(buf)
 }
 
@@ -552,7 +545,7 @@ pub(super) fn sid_string(sid: PSID) -> io::Result<String> {
     Ok(s)
 }
 
-fn privilege_name(luid: &LUID) -> io::Result<String> {
+pub(super) fn privilege_name(luid: &LUID) -> io::Result<String> {
     let mut buf = [0u16; 64];
     let mut len = buf.len() as u32;
     // SAFETY: 로컬 시스템에서 길이를 알려 준 지역 버퍼로 이름을 받는다.
