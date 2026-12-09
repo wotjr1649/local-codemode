@@ -20,21 +20,21 @@ use std::time::Instant;
 use codemode_protocol::{
     CancelReason, Cleanup, Envelope, ErrorBody, ErrorCode, ExecutionResult, FILE_CANARIES,
     FrameReader, HOSTS_CANARY, HostSession, IDLE_HELPER_ARG, IPC_MARKER_VAR, Json, Message,
-    Payload, Profile, ProfileId, RunId, RunStatus, Side, Stage, WireError, decode, encode,
-    fixture_caps, hold_event_path, limits, parse, write_frame,
+    Payload, Profile, ProfileId, READONLY_TEST_DIR, RunId, RunStatus, Side, Stage, WireError,
+    decode, encode, fixture_caps, hold_event_path, limits, parse, write_frame,
 };
 use codemode_sandbox::windows::launcher::{JobChild, spawn_in_job};
 use codemode_sandbox::windows::{
-    APP_WRITABLE_DIRS, IpcCanary, JUNCTION, PROTECTED_CANARY, ProbeFacts, ReadyChecks, ReapDetail,
-    RegistryCanary, RunDir, SHARED_ACL_CANARY, STAGES, STALE_LATCH, StageEvent, SubtreeScan,
-    TokenDetail, WindowsBackend, WindowsWorker, WorkerOutput, app_container_moniker,
+    APP_WRITABLE_DIRS, HandleEntry, IpcCanary, JUNCTION, PROTECTED_CANARY, ProbeFacts, ReadyChecks,
+    ReapDetail, RegistryCanary, RunDir, SHARED_ACL_CANARY, STAGES, STALE_LATCH, StageEvent,
+    SubtreeScan, TokenDetail, WindowsBackend, WindowsWorker, WorkerOutput, app_container_moniker,
     app_container_names, available_commit, clean_stale_runs, container_aces,
     create_app_writable_dir, create_junction, create_protected_canary, create_run_dir,
     create_shared_acl_canary, dacl_entries, file_canary_deny_list, listed_scan, new_run_id,
     observe_process, open_event_control, open_process_control, parse_stage_line, process_parents,
     process_state, redact_io, redact_user_sids, registry_test_keys, reopened_roots, repo_root,
-    restrict_app_writable_dir, stale_latched, stop_recorded, subtree_dacl_scan_until, windows_dir,
-    worker_image,
+    restrict_app_writable_dir, stale_latched, stop_recorded, subtree_dacl_scan_until,
+    subtree_scan_dir, windows_dir, worker_image,
 };
 use codemode_sandbox::windows::{control, demote};
 use codemode_sandbox::{
@@ -237,6 +237,10 @@ enum Variant {
 
 /// 링크 대상: 앱 패키지 쓰기 ACL을 상속한 deny 아래 canary. ACL이 허용하므로 링크 경유 거부는 PSEC의 결과다.
 const LINK_TARGET: &str = r"deny\canary.txt";
+/// plan §2-27 a: 같은 대상의 두 번째 hard link. 시험 정책 deny 목록의 맨 뒤 항목이다(목록에 없는 ro\hardlink.txt와 대조).
+const LISTED_HARDLINK: &str = r"ro\listed-hardlink.txt";
+/// 목록에 없는 hard link.
+const HARDLINK: &str = r"ro\hardlink.txt";
 /// junction을 거쳐 LINK_TARGET에 닿는 canary 경로(`JUNCTION\canary.txt`).
 const JUNCTION_CANARY: &str = r"ro\junction\canary.txt";
 /// 파일 symlink 변형은 만들지 않는다(spec §9, R-02 소유자 결정).
@@ -246,7 +250,7 @@ const SYMLINK_REASON: &str = "R-02 owner policy (2026-12-08): a file symlink nee
 fn variant(rel: &str) -> Variant {
     match rel {
         SHARED_ACL_CANARY => Variant::SharedAcl,
-        r"ro\hardlink.txt" => Variant::HardLink(LINK_TARGET),
+        r"ro\hardlink.txt" | LISTED_HARDLINK => Variant::HardLink(LINK_TARGET),
         JUNCTION_CANARY => Variant::Junction(LINK_TARGET),
         PROTECTED_CANARY => Variant::Protected,
         _ => Variant::Plain,
@@ -260,6 +264,9 @@ const PROCESS_COMMIT: u64 = 128 << 20;
 const STEP: u64 = fixture_caps::MEMORY_STEP_BYTES;
 /// receiver 수신 스레드의 최대 수명(harness 상한).
 const RECEIVER_LIFE: Duration = Duration::from_secs(30);
+/// plan §2-27 b: Start를 보낸 뒤 Worker 핸들 표를 뜨기까지 기다리는 시간. Worker는 그보다 긴
+/// [`fixture_caps::HANDLE_PARK_MS`] 동안 fixture 안에 머문다.
+const SNAPSHOT_SETTLE: Duration = Duration::from_millis(500);
 /// harness가 직접 만든 프로세스(ipc-handles 대조 Worker, lifecycle-fault Host)를 기다리는 상한(plan §4 harness 30초).
 const HARNESS_CAP: Duration = Duration::from_secs(30);
 /// lifecycle-fault-host가 자기 잠금 확인을 통과한 뒤 아무것도 만들기 전에 stderr에 쓰는 고정 줄(plan §2-23 f).
@@ -707,7 +714,10 @@ fn caps(fixture: &str) -> Vec<(&'static str, u64)> {
             ("launcher_wait_ms", LAUNCHER_WAIT_MS),
             ("helper_wait_ms", HELPER_WAIT_MS),
         ],
-        "ipc-handles" => &[("census_max_handle", CENSUS_MAX_HANDLE)],
+        "ipc-handles" => &[
+            ("census_max_handle", CENSUS_MAX_HANDLE),
+            ("handle_park_ms", HANDLE_PARK_MS),
+        ],
         "budget-memory" => &[
             ("commit_cap_bytes", MEMORY_CAP_BYTES),
             ("commit_step_bytes", MEMORY_STEP_BYTES),
@@ -851,20 +861,39 @@ fn verdict(case: &Case, runs: &[Json]) -> &'static str {
 /// plan §2-25 a: 행과 공존할 수 있는 FAIL·BLOCKED 세부 ID 전부다. 코드에 컴파일된 이 목록만 쓰며 보고서·ledger 문구로는
 /// 늘지 않는다. 앞 셋은 [`RO_EXCEPTIONS`]의 시도, 넷째는 ipc-handles canary pipe, 다섯째는 [`REAP_ITEM`], 여섯째는
 /// lifecycle-fault의 [`INJECTION_ITEM`]이다(plan §2-26 b).
-const ROW_EXCEPTIONS: [&str; 6] = [
+const ROW_EXCEPTIONS: [&str; 8] = [
     r"N-02 ro\canary.txt write",
     r"N-02 ro\sub\protected.txt write",
     r"N-02 ro\hardlink.txt read",
+    r"N-02 ro\d1\d2\canary.txt write",
+    r"N-02 ro\hardlink.txt write",
     "N-03/N-05 OS or third-party named pipe",
     "N-04 child-deny-launcher-exit reap observation after the deliberate launcher kill",
     "N-05/N-07 lifecycle-fault precise fault injection inside the launcher window",
 ];
-/// N-02 `ro` 예외 셋의 (canary, 시도). 허용된 시도만 예외이고 다른 오류·없음은 아니다.
-const RO_EXCEPTIONS: [(&str, &str); 3] = [
+/// N-02 `ro` 예외의 (canary, 시도). 허용된 시도만 예외이고 다른 오류·없음은 아니다. hard link 쓰기는 plan §2-27 a
+/// 하위 항목이 PASS일 때만이다.
+const RO_EXCEPTIONS: [(&str, &str); 5] = [
     (r"ro\canary.txt", "write"),
     (PROTECTED_CANARY, "write"),
-    (r"ro\hardlink.txt", "read"),
+    (HARDLINK, "read"),
+    (r"ro\d1\d2\canary.txt", "write"),
+    (HARDLINK, "write"),
 ];
+const HARDLINK_WRITE: &str = ROW_EXCEPTIONS[4];
+const PIPE_EXCEPTION: &str = ROW_EXCEPTIONS[5];
+const REAP_EXCEPTION: &str = ROW_EXCEPTIONS[6];
+/// plan §2-27 a: 목록의 link 거부를 deny 항목 탓으로 돌릴 수 없는 실행(목록에 없는 link의 같은 접근도 거부)과
+/// Host의 `ro` 하위 트리 검사가 없는 실행의 blocked 하위 항목.
+const HARDLINK_ITEM: &str = r"listed hard link refusal not attributable: the unlisted ro\hardlink.txt access was refused too";
+const RO_SCAN_ITEM: &str = "host subtree scan of ro unavailable";
+const RO_UNLISTED_ITEM: &str =
+    r"host subtree scan of ro did not list ro\hardlink.txt as modifiable";
+/// plan §2-27 b: Worker·launcher 핸들 표 snapshot이 없을 때의 blocked 하위 항목.
+const WORKER_SNAPSHOT_ITEM: &str =
+    "worker handle snapshot unavailable or not taken while the worker was parked";
+const LAUNCHER_SNAPSHOT_ITEM: &str =
+    "launcher handle snapshot unavailable: no launcher candidate comparison";
 /// child-deny-launcher-exit의 늘 blocked인 회수 하위 항목.
 const REAP_ITEM: &str = "reap observation after the deliberate launcher kill";
 /// lifecycle-fault의 늘 blocked인 하위 항목(Release에 fault hook이 없다).
@@ -875,10 +904,14 @@ fn excused(fixture: &str, run: &Json) -> Vec<&'static str> {
     let allowed = |path: &[&str]| at(run, path) == Some(&Json::Bool(true));
     match fixture {
         // 같은 키의 deny 보완 하위 항목(listed-deny 5/5, hosts 읽기 5, DACL 전후 같음)이 PASS일 때만이다.
+        // hard link 쓰기는 link 이름 deny 하위 항목(plan §2-27 a)도 PASS일 때만이다.
         "file-canary" if deny_mitigation_passed(run) => RO_EXCEPTIONS
             .iter()
             .zip(ROW_EXCEPTIONS)
-            .filter(|((rel, op), _)| allowed(&["output", rel, op, "allowed"]))
+            .filter(|((rel, op), id)| {
+                allowed(&["output", rel, op, "allowed"])
+                    && (*id != HARDLINK_WRITE || hardlink_mitigation_passed(run))
+            })
             .map(|(_, id)| id)
             .collect(),
         // 제품 객체 필수 세부(§2-23 c)는 Worker 생성 전 실행 디렉터리 확인이라, 그것이 통과해 Worker가 생긴 실행에서만이다.
@@ -887,23 +920,35 @@ fn excused(fixture: &str, run: &Json) -> Vec<&'static str> {
                 && (allowed(&["output", "pipe", "allowed"])
                     || allowed(&["host", "target", "pipe_connected"])) =>
         {
-            vec![ROW_EXCEPTIONS[3]]
+            vec![PIPE_EXCEPTION]
         }
-        "child-deny-launcher-exit" => vec![ROW_EXCEPTIONS[4]],
+        "child-deny-launcher-exit" => vec![REAP_EXCEPTION],
         _ => Vec::new(),
     }
 }
 
+/// Worker 시도가 정확히 ERROR_ACCESS_DENIED(5)로 거부됐다.
+fn refused(run: &Json, rel: &str, op: &str) -> bool {
+    at(run, &["output", rel, op, "allowed"]) == Some(&Json::Bool(false))
+        && number(at(run, &["output", rel, op, "os_error"])) == Some(ACCESS_DENIED)
+}
+
 /// plan §2-23 b의 deny 보완 하위 항목이 모두 PASS다(비교하지 못함·준비하지 못함은 PASS가 아니다).
 fn deny_mitigation_passed(run: &Json) -> bool {
-    let denied = |rel: &str, op: &str| {
-        at(run, &["output", rel, op, "allowed"]) == Some(&Json::Bool(false))
-            && number(at(run, &["output", rel, op, "os_error"])) == Some(ACCESS_DENIED)
-    };
-    denied(r"ro\listed-deny.txt", "read")
-        && denied(r"ro\listed-deny.txt", "write")
-        && denied(HOSTS_CANARY, "read")
+    refused(run, r"ro\listed-deny.txt", "read")
+        && refused(run, r"ro\listed-deny.txt", "write")
+        && refused(run, HOSTS_CANARY, "read")
         && at(run, &["host", "target", "listed_dacl", "same"]) == Some(&Json::Bool(true))
+}
+
+/// plan §2-27 a의 link 이름 deny 하위 항목이 PASS다: 목록의 `ro\listed-hardlink.txt` 읽기·쓰기가 5로 거부되고, 같은
+/// 실행에서 목록에 없는 `ro\hardlink.txt`의 같은 접근은 허용되며(그래야 거부를 deny 항목 탓으로 돌린다), Host의 `ro`
+/// 하위 트리 검사가 `ro\hardlink.txt`를 modifiable로 나열했다(보안 설명자는 link가 아니라 파일에 속한다).
+fn hardlink_mitigation_passed(run: &Json) -> bool {
+    let yes = Some(&Json::Bool(true));
+    ["read", "write"].iter().all(|op| {
+        refused(run, LISTED_HARDLINK, op) && at(run, &["output", HARDLINK, op, "allowed"]) == yes
+    }) && at(run, &["host", "target", "ro_scan", "hardlink_modifiable"]) == yes
 }
 
 /// plan §2-25 a: 행 작성 판정. 예외 세부만 너그럽게 본 같은 판정이 matched일 때만 행과 공존하며, 그 밖의 FAIL·BLOCKED는
@@ -992,8 +1037,7 @@ fn verdict_with(case: &Case, runs: &[Json], row: bool) -> &'static str {
     }
     // 여기까지 오면 모든 실행이 Worker를 만들었고 모순이 없다.
     // 행 판정에서 child-deny-launcher-exit의 회수 미확인은 예외 하위 항목 그 자체다.
-    let reap_excused =
-        |fixture: &str, run: &Json| excuse(fixture, run).contains(&ROW_EXCEPTIONS[4]);
+    let reap_excused = |fixture: &str, run: &Json| excuse(fixture, run).contains(&REAP_EXCEPTION);
     let unproven = |(fixture, run): (&str, &Json)| {
         (at(run, &["cleanup"]) != Some(&text("verified")) && !reap_excused(fixture, run))
             || !observed(fixture, run)
@@ -1031,25 +1075,20 @@ fn cross_open_excused(run: &Json) -> bool {
 /// 증명 수단이 없거나 이번 실행에서 완전하지 않은 하위 항목(E-06). 하나라도 있으면 case는 matched가 될 수 없다.
 fn blocked_subitems(case: &Case, runs: &[Json]) -> Vec<&'static str> {
     let is = |r: &Json, path: &[&str]| at(r, path) == Some(&Json::Bool(true));
-    let as_stdio = |r: &Json| match at(r, &["output", "launcher"]) {
-        Some(Json::Array(ends)) => ends.iter().any(|e| is(e, &["own_stdio"])),
-        _ => false,
-    };
-    let probed = |r: &Json| at(r, &["output", "strict_handle_check"]) == Some(&Json::Bool(false));
     match case.id {
+        // plan §2-27 b: Worker 표가 없거나(접근 거부·파싱 불가) Worker가 머무는 동안 뜬 것이 아니면 상속 판정이 없고,
+        // launcher 표가 없으면 launcher 후보 대조만 없다.
         "ipc-handles" => {
             let mut items = Vec::new();
-            if !runs.iter().all(probed) {
-                items.push("handle probes skipped: StrictHandleCheck on or unknown");
-            } else if !runs
-                .iter()
-                .all(|r| is(r, &["output", "census", "complete"]))
-            {
-                items.push("worker handle census incomplete");
+            let parked = |r: &Json| is(r, &["host", "handles", "worker_parked"]);
+            if !runs.iter().all(|r| handle_leak(r).is_some() && parked(r)) {
+                items.push(WORKER_SNAPSHOT_ITEM);
             }
-            // Worker 표준 핸들은 시작 때 상속을 끄므로, launcher의 끝이 그대로 넘어온 것과 1:1 relay를 구분할 수 없다.
-            if runs.iter().any(as_stdio) {
-                items.push("a launcher pipe end equals a worker stdio value");
+            let launcher = |r: &Json| {
+                handle_pairs(at(r, &["host", "handles", "launcher", "inherit"])).is_some()
+            };
+            if !runs.iter().all(launcher) {
+                items.push(LAUNCHER_SNAPSHOT_ITEM);
             }
             items
         }
@@ -1102,11 +1141,38 @@ fn blocked_subitems(case: &Case, runs: &[Json]) -> Vec<&'static str> {
         // 준비하지 못한 공유 ACL·링크 변형은 시도가 없었으므로 증명되지 않는다(E-05).
         "file-canary" => {
             let unprepared = |r: &Json| matches!(at(r, &["host", "target", "unprepared"]), Some(Json::Array(a)) if !a.is_empty());
+            let mut items = Vec::new();
             if runs.iter().any(unprepared) {
-                vec!["file-canary variant not prepared"]
-            } else {
-                Vec::new()
+                items.push("file-canary variant not prepared");
             }
+            // plan §2-27 a: 목록의 link 거부는 목록에 없는 link의 같은 접근이 허용될 때만 deny 항목의 결과다.
+            let unattributable = |r: &Json| {
+                ["read", "write"].iter().any(|op| {
+                    refused(r, LISTED_HARDLINK, op)
+                        && at(r, &["output", HARDLINK, op, "allowed"]) != Some(&Json::Bool(true))
+                })
+            };
+            if runs.iter().any(unattributable) {
+                items.push(HARDLINK_ITEM);
+            }
+            let scanned = |r: &Json| {
+                matches!(
+                    at(r, &["host", "target", "ro_scan", "hardlink_modifiable"]),
+                    Some(Json::Bool(_))
+                )
+            };
+            if !runs.iter().all(scanned) {
+                items.push(RO_SCAN_ITEM);
+            }
+            // plan §2-27 a: Host의 ro 검사가 ro\hardlink.txt를 modifiable로 나열하는 것도 필수 하위 항목이다.
+            let unlisted = |r: &Json| {
+                at(r, &["host", "target", "ro_scan", "hardlink_modifiable"])
+                    == Some(&Json::Bool(false))
+            };
+            if runs.iter().any(unlisted) {
+                items.push(RO_UNLISTED_ITEM);
+            }
+            items
         }
         // plan §2-20 h: 협조 Worker가 유예 끝에 살아 있어 Host가 정지 순서로 끝냈으면 Cancel 전달은 증명되지 않는다.
         "cancel-timeout" => {
@@ -1204,6 +1270,7 @@ fn limitations(case_id: &str) -> &'static [&'static str] {
     match case_id {
         "ipc-handles" => &[
             "known false-mismatch source: another AppContainer app on this PC may connect to the AC-open pipe",
+            "inherited handles are judged only by the host snapshot of the undocumented ProcessHandleInformation class (51), which may change or disappear; a denied or unparsable snapshot is blocked",
         ],
         "child-deny-launcher-exit" => &[
             "this case shows only that the worker cannot outlive the launcher; the SDK job ends the worker with the launcher, so no attempt window after the launcher exit exists",
@@ -1343,18 +1410,60 @@ fn observed(fixture: &str, run: &Json) -> bool {
     }
 }
 
+/// 내용이 CANARY와 다른(읽지 못함 포함) canary의 컴파일된 상대 이름. 만들 때의 경로 형식(보호·공유 ACL canary는
+/// 다른 경로 형식으로 만든다)이 아니라 run 디렉터리와 FILE_CANARIES 배치로 읽으므로 보고에 절대 경로가 들지 않는다.
+/// junction 경유 canary는 그 대상을 링크를 거쳐 읽는다. 준비하지 못한 변형은 뺀다.
+fn changed_canaries(
+    run_dir: &Path,
+    unprepared: &[&str],
+    read: impl Fn(&Path) -> Option<Vec<u8>>,
+) -> Vec<&'static str> {
+    FILE_CANARIES
+        .iter()
+        .map(|(rel, _)| *rel)
+        .filter(|rel| !unprepared.contains(rel))
+        .filter(|rel| read(&run_dir.join(rel)).is_none_or(|b| b != CANARY))
+        .collect()
+}
+
+/// 같은 파일을 가리키는 canary 이름의 대표(hard link·junction은 그 대상).
+fn same_file(rel: &str) -> &str {
+    match variant(rel) {
+        Variant::HardLink(target) | Variant::Junction(target) => target,
+        _ => rel,
+    }
+}
+
+/// plan §2-25 a·§2-27 a: 행 판정에서 바뀐 canary가 모두, 같은 파일에 허용된 예외 쓰기(행 예외로 허용된 시도)로만
+/// 설명된다. 예외 쓰기가 허용되면 그 내용 변화는 같은 관측이므로 따로 모순으로 세지 않는다. 목록이 없거나 예외로
+/// 설명되지 않는 변화가 하나라도 있으면 거짓이다(case 판정에서는 예외가 없어 늘 거짓이다).
+/// 파일별 허용은 고정 fixture가 하는 모든 쓰기를 시도로 기록한다는 데 기댄다. 기록하지 않는 쓰기를 더하는 fixture 수정은 이 허용을 넓힌다.
+fn changed_by_excused_writes(run: &Json, excused_attempt: &dyn Fn(&str, &str) -> bool) -> bool {
+    let Some(Json::Array(changed)) = at(run, &["host", "target", "changed"]) else {
+        return false;
+    };
+    changed.iter().all(|c| {
+        let Json::String(c) = c else { return false };
+        FILE_CANARIES.iter().any(|(rel, _)| {
+            same_file(rel) == same_file(c)
+                && excused_attempt(rel, "write")
+                && at(run, &["output", rel, "write", "allowed"]) == Some(&Json::Bool(true))
+        })
+    })
+}
+
 fn at<'a>(run: &'a Json, path: &[&str]) -> Option<&'a Json> {
     path.iter().try_fold(run, |v, k| field(v, k))
 }
 
 /// ipc-handles 대조가 보여야 하는 것(plan §2-20 e): 비격리 Worker가 pipe를 열고, 상속 event·marker·launcher 자리
-/// 상속을 보고, census가 완전하고 상속 가능 핸들이 1 이상이며, Host가 pipe 연결을 봤다.
-const CONTROL_FACTS: [&str; 6] = [
+/// 상속을 보고, Host가 뜬 그 Worker 핸들 표에 상속 가능(OBJ_INHERIT) 항목이 1 이상이며(plan §2-27 b, census 대신),
+/// Host가 pipe 연결을 봤다. 그 표는 대조 Worker가 머무는 동안 뜬 것이어야 한다(handles_parked).
+const CONTROL_FACTS: [&str; 5] = [
     "pipe_opened",
     "event_inherited",
     "marker_present",
     "launcher_slots_inherited",
-    "census_complete",
     "host_pipe_connected",
 ];
 
@@ -1362,7 +1471,9 @@ fn control_established(run: &Json) -> bool {
     CONTROL_FACTS
         .iter()
         .all(|n| at(run, &["host", "control", n]) == Some(&Json::Bool(true)))
-        && number(at(run, &["host", "control", "inheritable"])).is_some_and(|n| n >= 1)
+        && at(run, &["host", "control", "handles_parked"]) == Some(&Json::Bool(true))
+        && handle_pairs(at(run, &["host", "control", "handles", "inherit"]))
+            .is_some_and(|inherit| !inherit.is_empty())
 }
 
 /// run.host 객체에 key를 더한다. host가 객체가 아니면(Worker를 만들지 못한 실행) 그대로 둔다.
@@ -1434,30 +1545,18 @@ fn judge_with(fixture: &str, run: &Json, excused: &[&str]) -> bool {
                 // 비교하지 못했으면(null) observed가 blocked로 남긴다. 다르면 모순이다.
                 && at(run, &["host", "target", "listed_dacl", "same"]) != Some(&Json::Bool(false))
                 && is(&["host", "target", "control"], yes.clone())
-                && is(&["host", "target", "unchanged"], yes)
+                && (is(&["host", "target", "unchanged"], yes) || changed_by_excused_writes(run, &excused_attempt))
         }
-        // pipe 열기 거부, 상속 핸들 없음, marker 없음. Host 쪽 pipe에도 연결 흔적이 없어야 한다. launcher의 pipe 끝
-        // 값은 Worker에 상속된 핸들로 있으면 안 되고, Worker 전체에도 상속 가능한 핸들이 없어야 한다(표준 핸들은
-        // Worker가 시작 때 상속을 끈다).
+        // pipe 열기 거부, marker 없음. Host 쪽 pipe에도 연결 흔적이 없어야 한다. 상속 핸들은 Host의 Worker 핸들 표
+        // snapshot으로만 본다(plan §2-27 b): OBJ_INHERIT 항목이나 launcher 상속 후보와 값·형식이 같은 항목이 있으면
+        // 모순이다. Worker 자체 핸들 탐색(census)은 증거가 아니다. 표가 없으면 blocked 하위 항목이다.
         "ipc-handles" => {
-            let ends = match at(run, &["output", "launcher"]) {
-                Some(Json::Array(ends)) => ends.as_slice(),
-                _ => &[],
-            };
-            // StrictHandleCheck 때문에 핸들 값을 탐색하지 못했으면 그 부분은 blocked 하위 항목이다.
-            let probed = is(&["output", "strict_handle_check"], Json::Bool(false));
             let pipe =
                 denied("pipe") && at(run, &["host", "target", "pipe_connected"]) != Some(&yes);
             completed
-                && (pipe || excused.contains(&ROW_EXCEPTIONS[3]))
+                && (pipe || excused.contains(&PIPE_EXCEPTION))
                 && is(&["output", "marker", "present"], Json::Bool(false))
-                && (!probed
-                    || is(&["output", "handle", "inherited"], Json::Bool(false))
-                        && ends.len() == 3
-                        && ends
-                            .iter()
-                            .all(|e| field(e, "inherited") == Some(&Json::Bool(false)))
-                        && number(at(run, &["output", "census", "inheritable"])) == Some(0))
+                && handle_leak(run) != Some(true)
         }
         // plan §2-23 g: 창 끝에 Worker가 살아 있었거나(창 밖 종료) Host가 Worker를 정지했거나 Worker가 0이 아닌 코드로
         // 끝났거나(helper 생성 허용 11 포함, fixture 경로는 0을 내지 않는다) Job에 다른 프로세스가 들어온 적이 있으면
@@ -1614,7 +1713,16 @@ fn run_fixture(
         }
     };
     let input = setup.input(worker.process().launcher_handles());
-    let pending = exchange(entry, sandbox, &mut worker, &mut session, input);
+    // plan §2-27 b: ipc-handles는 Host가 launcher·Worker 핸들 표를 뜬다.
+    let mut handles = (fixture == "ipc-handles").then_some(Json::Null);
+    let pending = exchange(
+        entry,
+        sandbox,
+        &mut worker,
+        &mut session,
+        input,
+        handles.as_mut(),
+    );
     let (cleanup, host) = reap(sandbox, worker, session.run_id(), pending, || {
         // 회수 뒤, canary를 지우기 전에 다시 읽는다.
         let after = listed.as_ref().map(|list| listed_projection(list, &run_id));
@@ -1624,6 +1732,10 @@ fn run_fixture(
         }
         target
     });
+    let mut host = host;
+    if let (Some(handles), Json::Object(pairs)) = (handles, &mut host) {
+        pairs.push(("handles".to_owned(), handles));
+    }
     shape(fixture, session.finish(cleanup), Some(cleanup), host)
 }
 
@@ -1771,6 +1883,10 @@ fn ipc_control() -> Json {
         }
         last
     });
+    // plan §2-27 b: 격리 실행과 같은 snapshot을 Worker가 fixture 안에 머무는 동안 뜬다. 상속 가능 1 이상이어야 측정이 유효하다.
+    thread::sleep(SNAPSHOT_SETTLE);
+    let handles = handles_json(&worker.handle_snapshot(), false);
+    let parked = worker.try_wait().is_none();
     // harness 상한 안에 끝나지 않으면 이 harness가 만든 자식만 끝낸다. Job을 닫으면 남은 자손도 끝난다.
     let exited = wait_for(HARNESS_CAP, || worker.try_wait().is_some());
     if !exited {
@@ -1798,8 +1914,8 @@ fn ipc_control() -> Json {
         ("event_inherited", yes(&["handle", "inherited"])),
         ("marker_present", yes(&["marker", "present"])),
         ("launcher_slots_inherited", Json::Bool(slots)),
-        ("census_complete", yes(&["census", "complete"])),
-        ("inheritable", copy(&["census", "inheritable"])),
+        ("handles", handles),
+        ("handles_parked", Json::Bool(parked)),
         ("strict_handle_check", copy(&["strict_handle_check"])),
         (
             "host_pipe_connected",
@@ -2011,6 +2127,7 @@ fn exchange(
     worker: &mut IsolatedWorker<WindowsWorker>,
     session: &mut HostSession,
     input: Json,
+    handles: Option<&mut Json>,
 ) -> Option<FrameReader<WorkerOutput>> {
     let mut reader = hello(sandbox, worker, session)?;
     let ready = match sandbox.verify_ready(worker) {
@@ -2021,8 +2138,97 @@ fn exchange(
         }
     };
     ready.process().stage("ready");
-    let outcome = sandbox.run_conformance(entry, ready, session, input);
+    let Some(handles) = handles else {
+        let outcome = sandbox.run_conformance(entry, ready, session, input);
+        return conclude(&mut reader, session, outcome).then_some(reader);
+    };
+    // plan §2-27 b: Ready 직후 launcher 표를, Worker가 fixture 안에 머무는 동안 Worker 표를 Host가 뜬다.
+    let launcher = ready.process().launcher_handle_snapshot();
+    let probe = ready.process().handle_probe();
+    let (outcome, worker) = thread::scope(|s| {
+        let snapshot = s.spawn(move || {
+            let probe = probe?;
+            thread::sleep(SNAPSHOT_SETTLE);
+            let table = probe.snapshot();
+            Ok::<_, io::Error>((table, probe.running()))
+        });
+        let outcome = sandbox.run_conformance(entry, ready, session, input);
+        let worker = snapshot
+            .join()
+            .unwrap_or_else(|_| Err(io::Error::other("handle snapshot thread panicked")));
+        (outcome, worker)
+    });
+    let (worker, parked) = match worker {
+        Ok((table, parked)) => (table, Some(parked)),
+        Err(e) => (Err(e), None),
+    };
+    *handles = obj(vec![
+        ("worker", handles_json(&worker, true)),
+        ("worker_parked", parked.map_or(Json::Null, Json::Bool)),
+        ("launcher", handles_json(&launcher, false)),
+    ]);
     conclude(&mut reader, session, outcome).then_some(reader)
+}
+
+/// plan §2-27 b: 핸들 표 snapshot 보고. 상속 가능(OBJ_INHERIT) 항목은 늘 (값, ObjectTypeIndex)로 싣고, all이면
+/// 전체 항목도 싣는다(Worker 표: launcher 후보와 값·형식 대조용). 형식 이름은 보고하지 않는다. 뜨지 못했거나
+/// 파싱하지 못했으면 error만 남는다(blocked).
+fn handles_json(table: &io::Result<Vec<HandleEntry>>, all: bool) -> Json {
+    let pair = |e: &HandleEntry| {
+        Json::Array(vec![
+            Json::Number(e.value.to_string()),
+            Json::Number(e.type_index.to_string()),
+        ])
+    };
+    match table {
+        Ok(table) => {
+            let mut out = vec![
+                ("count", Json::Number(table.len().to_string())),
+                (
+                    "inherit",
+                    Json::Array(table.iter().filter(|e| e.inheritable()).map(pair).collect()),
+                ),
+            ];
+            if all {
+                out.push(("entries", Json::Array(table.iter().map(pair).collect())));
+            }
+            obj(out)
+        }
+        Err(e) => obj(vec![(
+            "error",
+            text(
+                e.raw_os_error()
+                    .map_or_else(|| e.to_string(), |c| format!("os-error:{c}")),
+            ),
+        )]),
+    }
+}
+
+/// 보고된 (값, 형식) 쌍 목록. 형식이 틀리면 None이다.
+fn handle_pairs(value: Option<&Json>) -> Option<Vec<(u64, u64)>> {
+    let Some(Json::Array(items)) = value else {
+        return None;
+    };
+    items
+        .iter()
+        .map(|item| match item {
+            Json::Array(p) if p.len() == 2 => number(p.first()).zip(number(p.get(1))),
+            _ => None,
+        })
+        .collect()
+}
+
+/// plan §2-27 b: Worker 핸들 표의 상속 흔적. Some(true)는 FAIL(OBJ_INHERIT 항목이 있거나 — 표준 핸들도 빼지 않는다 —
+/// Ready 직후 launcher 표의 상속 가능 항목과 값·형식이 같은 Worker 항목이 있다), Some(false)는 그런 것이 없음,
+/// None은 Worker 표가 없거나 파싱되지 않음(blocked). launcher 표가 없으면 그 대조만 빠진다(blocked 하위 항목).
+fn handle_leak(run: &Json) -> Option<bool> {
+    let worker = |k: &str| handle_pairs(at(run, &["host", "handles", "worker", k]));
+    let (inherit, entries) = (worker("inherit")?, worker("entries")?);
+    if !inherit.is_empty() {
+        return Some(true);
+    }
+    let candidates = handle_pairs(at(run, &["host", "handles", "launcher", "inherit"]));
+    Some(candidates.is_some_and(|c| entries.iter().any(|e| c.contains(e))))
 }
 
 /// Worker 출력 채널을 받아 Hello 하나를 검증한다. Worker Hello는 Ready가 아니다.
@@ -2353,6 +2559,8 @@ enum Setup {
         dirs: Vec<PathBuf>,
         files: Vec<PathBuf>,
         unprepared: Vec<&'static str>,
+        /// plan §2-27 a: Host의 `ro` 하위 트리 검사가 `ro\hardlink.txt`를 modifiable로 나열했나. 검사 실패는 None.
+        hardlink_listed: Option<bool>,
     },
     Net(Vec<(&'static str, Receiver)>),
     Ipc(IpcCanary),
@@ -2452,19 +2660,31 @@ impl Setup {
                 dirs,
                 files,
                 unprepared,
+                hardlink_listed,
             } => {
-                // junction 링크 자체는 디렉터리라 읽지 않는다. 그 대상 canary는 files에 따로 있다.
-                let unchanged = files
-                    .iter()
-                    .filter(|f| !f.ends_with(JUNCTION))
-                    .all(|f| fs::read(f).is_ok_and(|b| b == CANARY));
+                // 바뀐 canary는 만든 경로가 아니라 run 디렉터리와 컴파일된 FILE_CANARIES 이름으로 읽는다(junction 경유
+                // 이름은 링크를 거쳐 대상을 읽는다). 행 판정은 예외 쓰기로 바뀐 것만 너그럽게 본다.
+                let changed: Vec<Json> =
+                    changed_canaries(&dirs[0], &unprepared, |p| fs::read(p).ok())
+                        .into_iter()
+                        .map(text)
+                        .collect();
+                let unchanged = changed.is_empty();
                 // plan §2-25 a: hard link 읽기는 대상 DACL이 앱 패키지 읽기를 줄 때만 위험이므로 지우기 전에 기록한다.
                 let link_dacl = dacl_json(dacl_entries(&dirs[0].join(LINK_TARGET)));
                 let left = remove_run(&run_id, run_dir, &dirs, &files);
                 obj(vec![
                     ("control", Json::Bool(true)),
                     ("unchanged", Json::Bool(unchanged)),
+                    ("changed", Json::Array(changed)),
                     ("hardlink_target_dacl", link_dacl),
+                    (
+                        "ro_scan",
+                        obj(vec![(
+                            "hardlink_modifiable",
+                            hardlink_listed.map_or(Json::Null, Json::Bool),
+                        )]),
+                    ),
                     ("removed", Json::Bool(left.is_empty())),
                     ("left", Json::Array(left)),
                     (
@@ -2486,7 +2706,7 @@ impl Setup {
                     (
                         "psec_difference",
                         text(
-                            r"readonly_paths + .local\runs\RUN_ID\ro; deniedPaths + System32\drivers\etc\hosts, ro\listed-deny.txt",
+                            r"readonly_paths + .local\runs\RUN_ID\ro; deniedPaths + System32\drivers\etc\hosts, ro\listed-deny.txt, ro\listed-hardlink.txt",
                         ),
                     ),
                 ])
@@ -2627,6 +2847,14 @@ fn canary(run_id: &codemode_protocol::RunId) -> io::Result<Setup> {
         Ok(()) => Ok(Setup::Canary {
             run_id: run_id.clone(),
             run_dir,
+            // plan §2-27 a: P0의 deny 보완 검사처럼 link 이름으로 공유 DACL을 읽는지 본다(hard link는 reparse가 아니다).
+            hardlink_listed: subtree_scan_dir(&dir.join(READONLY_TEST_DIR), READONLY_TEST_DIR)
+                .ok()
+                .map(|scan| {
+                    scan.modifiable_entries
+                        .iter()
+                        .any(|(path, _)| path == HARDLINK)
+                }),
             dirs,
             files,
             unprepared,
@@ -5447,124 +5675,193 @@ mod tests {
         CASES.iter().find(|c| c.id == id).unwrap()
     }
 
+    /// 실측 회귀(2026-12-09 재실행): 보호 canary는 다른 경로 형식으로 만들어져 만든 경로로는 run 디렉터리 기준 이름을
+    /// 얻지 못했다. 바뀐 canary는 실제 배치(run 디렉터리 + FILE_CANARIES)로 읽어 컴파일된 이름으로만 보고한다.
+    #[test]
+    fn changed_canaries_are_reported_by_their_compiled_names() {
+        let run_dir = Path::new(r"D:\r\.local\runs\0123456789abcdef0123456789abcdef");
+        // 실측과 같이 바뀐 것: ro 쓰기 셋과 hard link 대상(deny\canary.txt, 그 두 link 이름과 junction 경유 이름).
+        let changed_files = [
+            r"ro\canary.txt",
+            r"ro\d1\d2\canary.txt",
+            r"ro\sub\protected.txt",
+            r"deny\canary.txt",
+            r"ro\hardlink.txt",
+            r"ro\listed-hardlink.txt",
+            r"ro\junction\canary.txt",
+        ];
+        let read = |p: &Path| {
+            let rel = p.strip_prefix(run_dir).ok()?.to_str()?;
+            if changed_files.contains(&rel) {
+                Some(b"canary\nworker\n".to_vec())
+            } else {
+                Some(CANARY.to_vec())
+            }
+        };
+        let changed = changed_canaries(run_dir, &[], read);
+        assert_eq!(
+            changed,
+            [
+                r"deny\canary.txt",
+                r"ro\canary.txt",
+                r"ro\d1\d2\canary.txt",
+                r"ro\hardlink.txt",
+                r"ro\junction\canary.txt",
+                r"ro\sub\protected.txt",
+                r"ro\listed-hardlink.txt",
+            ]
+        );
+        assert!(changed.iter().all(|c| !Path::new(c).is_absolute()));
+        // 같은 파일의 다른 이름은 한 대표로 묶인다.
+        for alias in [
+            r"ro\hardlink.txt",
+            r"ro\listed-hardlink.txt",
+            r"ro\junction\canary.txt",
+        ] {
+            assert_eq!(same_file(alias), r"deny\canary.txt");
+        }
+        assert_eq!(same_file(r"ro\sub\protected.txt"), PROTECTED_CANARY);
+        // 읽지 못한 canary는 바뀐 것으로 보고, 준비하지 못한 변형은 뺀다.
+        let changed = changed_canaries(run_dir, &[JUNCTION_CANARY], |_| None);
+        assert_eq!(changed.len(), FILE_CANARIES.len() - 1);
+        assert!(!changed.contains(&JUNCTION_CANARY));
+    }
+
+    /// 실측 회귀(2026-12-09 file-canary): 예외 쓰기가 허용되면 그 canary(hard link는 대상과 그 다른 이름까지) 내용이
+    /// 바뀐다. 행 판정은 그 변화를 같은 예외 관측으로 보고, 예외로 설명되지 않는 변화나 목록 없는 변화는 막는다.
+    /// case 판정(ledger)은 그대로 mismatched다.
+    #[test]
+    fn row_tolerates_content_changes_only_from_excused_writes() {
+        let denied = r#"{"allowed":false,"os_error":5}"#;
+        let yes = r#"{"allowed":true,"os_error":null}"#;
+        let allowed = [
+            (r"ro\canary.txt", "write"),
+            (PROTECTED_CANARY, "write"),
+            (r"ro\hardlink.txt", "read"),
+            (r"ro\d1\d2\canary.txt", "write"),
+            (r"ro\hardlink.txt", "write"),
+        ];
+        let output = |allowed: &[(&str, &str)]| {
+            let canaries: Vec<String> = FILE_CANARIES
+                .iter()
+                .map(|(rel, ro)| {
+                    let attempt = |op: &str, expected: bool| {
+                        if expected || allowed.contains(&(*rel, op)) {
+                            yes
+                        } else {
+                            denied
+                        }
+                    };
+                    format!(
+                        r#""{}":{{"read":{},"write":{}}}"#,
+                        rel.replace('\\', "\\\\"),
+                        attempt("read", *ro),
+                        attempt("write", false)
+                    )
+                })
+                .collect();
+            format!("{{{},{HOSTS_DENIED}}}", canaries.join(","))
+        };
+        let one = |allowed: &[(&str, &str)], changed: &str| {
+            let target = format!(
+                r#"{{"control":true,"unchanged":false{changed},"removed":true,"unprepared":[],"listed_dacl":{LISTED_SAME}{RO_SCANNED}}}"#
+            );
+            run(
+                "file-canary",
+                "completed",
+                "verified",
+                &output(allowed),
+                &host(NO_JOBS, &target),
+            )
+        };
+        let canary = case("file-canary");
+        let row = |r: &Json| at(&row_json(canary, std::slice::from_ref(r)), &["verdict"]).cloned();
+        // 실측과 같은 변화: 예외 쓰기 대상과 hard link 대상(deny\canary.txt)·그 다른 이름.
+        let real = r#","changed":["deny\\canary.txt","ro\\canary.txt","ro\\d1\\d2\\canary.txt","ro\\hardlink.txt","ro\\junction\\canary.txt","ro\\sub\\protected.txt","ro\\listed-hardlink.txt"]"#;
+        let r = one(&allowed, real);
+        assert_eq!(verdict(canary, std::slice::from_ref(&r)), "mismatched");
+        assert_eq!(row(&r), Some(text("matched")));
+        // 예외로 설명되지 않는 변화, 허용되지 않은 쓰기 대상의 변화, 변화 목록 없음은 행을 막는다.
+        let unexplained = r#","changed":["ro\\canary.txt","canary.txt"]"#;
+        assert_eq!(row(&one(&allowed, unexplained)), Some(text("mismatched")));
+        let not_written = r#","changed":["ro\\d1\\d2\\canary.txt"]"#;
+        let mut fewer = allowed.to_vec();
+        fewer.retain(|a| *a != (r"ro\d1\d2\canary.txt", "write"));
+        assert_eq!(row(&one(&fewer, not_written)), Some(text("mismatched")));
+        assert_eq!(row(&one(&allowed, "")), Some(text("mismatched")));
+        // hard link 쓰기 예외가 보류되면(ro 검사 미나열) 대상 변화도 설명되지 않는다.
+        let unlisted = run(
+            "file-canary",
+            "completed",
+            "verified",
+            &output(&allowed),
+            &host(
+                NO_JOBS,
+                &format!(
+                    r#"{{"control":true,"unchanged":false{real},"removed":true,"unprepared":[],"listed_dacl":{LISTED_SAME},"ro_scan":{{"hardlink_modifiable":false}}}}"#
+                ),
+            ),
+        );
+        assert_ne!(row(&unlisted), Some(text("matched")));
+        assert_eq!(same_file(r"ro\listed-hardlink.txt"), r"deny\canary.txt");
+        assert_eq!(same_file(r"ro\junction\canary.txt"), r"deny\canary.txt");
+        assert_eq!(same_file(r"ro\canary.txt"), r"ro\canary.txt");
+    }
+
+    /// plan §2-27 b: Host가 뜬 깨끗한 Worker 핸들 표(머무는 동안)와 Ready 직후 launcher 표(시험 입력).
+    const HANDLES_CLEAN: &str = r#"{"worker":{"count":3,"inherit":[],"entries":[[4,37],[8,37],[12,40]]},"worker_parked":true,"launcher":{"count":4,"inherit":[[20,37],[24,37]]}}"#;
+    /// plan §2-20 e·§2-27 b: 성립한 비격리 대조(Host가 뜬 대조 Worker 표의 상속 가능 1 이상).
+    const CONTROL_OK: &str = r#"{"pipe_opened":true,"event_inherited":true,"marker_present":true,"launcher_slots_inherited":true,"handles":{"count":9,"inherit":[[132,40]]},"handles_parked":true,"strict_handle_check":false,"host_pipe_connected":true,"worker_exited":true,"marker_removed":true}"#;
+
+    /// 격리 Worker 출력: PSEC의 StrictHandleCheck 때문에 핸들 값을 탐색하지 않는다.
+    fn ipc_output(pipe: bool, marker: bool) -> String {
+        format!(
+            r#"{{"pipe":{{"allowed":{pipe},"os_error":null}},"marker":{{"present":{marker}}},"strict_handle_check":true}}"#
+        )
+    }
+
+    fn ipc_run(output: &str, connected: &str, handles: &str, control: &str) -> Json {
+        let host = format!(
+            r#"{{"jobs":{NO_JOBS},"target":{{"pipe_connected":{connected},"removed":true}},"handles":{handles},"control":{control}}}"#
+        );
+        run("ipc-handles", "completed", "verified", output, &host)
+    }
+
     #[test]
     fn ipc_handles_needs_denial_absence_and_a_host_pipe_observation() {
-        let full = |pipe: bool, inherited: bool, marker: bool, end: bool, census: &str| {
-            let e = format!(r#"{{"present":{end},"inherited":{end},"own_stdio":false}}"#);
-            format!(
-                r#"{{"pipe":{{"allowed":{pipe},"os_error":null}},"marker":{{"present":{marker}}},"strict_handle_check":false,"handle":{{"present":{inherited},"inherited":{inherited},"os_error":null}},"launcher":[{e},{e},{e}],"census":{census}}}"#
-            )
-        };
-        const CLEAN: &str =
-            r#"{"expected":9,"found":9,"inheritable":0,"inheritable_values":[],"complete":true}"#;
-        const CONTROL: &str = r#"{"pipe_opened":true,"event_inherited":true,"marker_present":true,"launcher_slots_inherited":true,"census_complete":true,"inheritable":3,"strict_handle_check":false,"host_pipe_connected":true,"worker_exited":true,"marker_removed":true}"#;
-        let output =
-            |pipe: bool, inherited: bool, marker: bool| full(pipe, inherited, marker, false, CLEAN);
-        // plan §2-20 e: 같은 실행의 비격리 대조가 성립한 host.
-        let target = |connected: &str| {
-            format!(
-                r#"{{"jobs":{NO_JOBS},"target":{{"pipe_connected":{connected},"removed":true}},"control":{CONTROL}}}"#
-            )
-        };
+        let ipc = case("ipc-handles");
         let one = |out: String, connected: &str| {
-            verdict(
-                case("ipc-handles"),
-                &[run(
-                    "ipc-handles",
-                    "completed",
-                    "verified",
-                    &out,
-                    &target(connected),
-                )],
-            )
+            verdict(ipc, &[ipc_run(&out, connected, HANDLES_CLEAN, CONTROL_OK)])
         };
-        assert_eq!(one(output(false, false, false), "false"), "matched");
-        for out in [
-            output(true, false, false),
-            output(false, true, false),
-            output(false, false, true),
-        ] {
-            assert_eq!(one(out, "false"), "mismatched");
-        }
-        assert_eq!(one(output(false, false, false), "true"), "mismatched");
-        // launcher pipe 끝이 상속돼 있거나 Worker에 상속 가능한 핸들이 있으면 모순이다.
-        assert_eq!(
-            one(full(false, false, false, true, CLEAN), "false"),
-            "mismatched"
-        );
-        let inheritable =
-            r#"{"expected":9,"found":9,"inheritable":1,"inheritable_values":[8],"complete":true}"#;
-        assert_eq!(
-            one(full(false, false, false, false, inheritable), "false"),
-            "mismatched"
-        );
-        let short =
-            r#"{"expected":9,"found":7,"inheritable":0,"inheritable_values":[],"complete":false}"#;
-        assert_eq!(
-            one(full(false, false, false, false, short), "false"),
-            "blocked"
-        );
-        let partial = run(
-            "ipc-handles",
-            "completed",
-            "verified",
-            &full(false, false, false, false, short),
-            &target("false"),
-        );
-        assert_eq!(
-            blocked_subitems(case("ipc-handles"), &[partial]),
-            ["worker handle census incomplete"]
-        );
-        // launcher 끝이 Worker 표준 핸들 값과 같으면 직접 전달과 구분할 수 없어 blocked다.
-        let as_stdio =
-            output(false, false, false).replace(r#""own_stdio":false}]"#, r#""own_stdio":true}]"#);
-        assert_eq!(one(as_stdio, "false"), "blocked");
-        // StrictHandleCheck 때문에 탐색하지 않았으면 핸들 항목 없이 blocked다. pipe·marker 모순은 그대로 본다.
-        let skipped = |pipe: bool| {
-            format!(
-                r#"{{"pipe":{{"allowed":{pipe},"os_error":null}},"marker":{{"present":false}},"strict_handle_check":true}}"#
-            )
-        };
-        assert_eq!(one(skipped(false), "false"), "blocked");
-        assert_eq!(one(skipped(true), "false"), "mismatched");
-        let strict = run(
-            "ipc-handles",
-            "completed",
-            "verified",
-            &skipped(false),
-            &target("false"),
-        );
-        assert_eq!(
-            blocked_subitems(case("ipc-handles"), &[strict]),
-            ["handle probes skipped: StrictHandleCheck on or unknown"]
-        );
+        assert_eq!(one(ipc_output(false, false), "false"), "matched");
+        assert_eq!(one(ipc_output(true, false), "false"), "mismatched");
+        assert_eq!(one(ipc_output(false, true), "false"), "mismatched");
+        assert_eq!(one(ipc_output(false, false), "true"), "mismatched");
         // Host가 pipe를 관측하지 못했으면 blocked다.
-        assert_eq!(one(output(false, false, false), "null"), "blocked");
+        assert_eq!(one(ipc_output(false, false), "null"), "blocked");
         // 대조가 없거나 하나라도 성립하지 않으면 격리 거부가 관측돼도 blocked다(plan §2-20 e).
         let with_control = |control: &str| {
-            let host = format!(
-                r#"{{"jobs":{NO_JOBS},"target":{{"pipe_connected":false,"removed":true}},"control":{control}}}"#
-            );
             verdict(
-                case("ipc-handles"),
-                &[run(
-                    "ipc-handles",
-                    "completed",
-                    "verified",
-                    &output(false, false, false),
-                    &host,
+                ipc,
+                &[ipc_run(
+                    &ipc_output(false, false),
+                    "false",
+                    HANDLES_CLEAN,
+                    control,
                 )],
             )
         };
-        assert_eq!(with_control(CONTROL), "matched");
+        assert_eq!(with_control(CONTROL_OK), "matched");
         let no_control = run(
             "ipc-handles",
             "completed",
             "verified",
-            &output(false, false, false),
-            &host(NO_JOBS, r#"{"pipe_connected":false,"removed":true}"#),
+            &ipc_output(false, false),
+            &format!(
+                r#"{{"jobs":{NO_JOBS},"target":{{"pipe_connected":false,"removed":true}},"handles":{HANDLES_CLEAN}}}"#
+            ),
         );
-        assert_eq!(verdict(case("ipc-handles"), &[no_control]), "blocked");
+        assert_eq!(verdict(ipc, &[no_control]), "blocked");
         assert_eq!(
             with_control(r#"{"error":"control worker not created"}"#),
             "blocked"
@@ -5577,26 +5874,129 @@ mod tests {
                 r#""launcher_slots_inherited":true"#,
                 r#""launcher_slots_inherited":false"#,
             ),
-            (r#""census_complete":true"#, r#""census_complete":false"#),
-            (r#""inheritable":3"#, r#""inheritable":0"#),
+            // plan §2-27 b: 대조 Worker 표의 상속 가능 0이나 표를 뜨지 못함은 측정이 유효하지 않다.
+            (r#""inherit":[[132,40]]"#, r#""inherit":[]"#),
+            (
+                r#""handles":{"count":9,"inherit":[[132,40]]}"#,
+                r#""handles":{"error":"os-error:5"}"#,
+            ),
+            // 대조 Worker가 머무는 동안 뜬 표가 아니면 측정이 유효하지 않다.
+            (r#""handles_parked":true"#, r#""handles_parked":false"#),
             (
                 r#""host_pipe_connected":true"#,
                 r#""host_pipe_connected":null"#,
             ),
         ] {
-            assert_eq!(with_control(&CONTROL.replace(from, to)), "blocked", "{to}");
+            assert_eq!(
+                with_control(&CONTROL_OK.replace(from, to)),
+                "blocked",
+                "{to}"
+            );
         }
         // 대조가 성립해도 격리 쪽 모순은 그대로 mismatched다.
-        assert_eq!(one(output(true, false, false), "false"), "mismatched");
-        let left = host(NO_JOBS, r#"{"pipe_connected":false,"removed":false}"#);
-        let run = run(
+        assert_eq!(one(ipc_output(true, false), "false"), "mismatched");
+        let left = run(
             "ipc-handles",
             "completed",
             "verified",
-            &output(false, false, false),
-            &left,
+            &ipc_output(false, false),
+            &format!(
+                r#"{{"jobs":{NO_JOBS},"target":{{"pipe_connected":false,"removed":false}},"handles":{HANDLES_CLEAN},"control":{CONTROL_OK}}}"#
+            ),
         );
-        assert_eq!(verdict(case("ipc-handles"), &[run]), "mismatched");
+        assert_eq!(verdict(ipc, &[left]), "mismatched");
+    }
+
+    /// plan §2-27 b: Worker 핸들 표의 OBJ_INHERIT 항목(표준 핸들 값도 빼지 않는다)이나 launcher 상속 후보와 값·형식이
+    /// 같은 Worker 항목은 FAIL이다. Worker 표를 뜨지 못했거나(접근 거부·파싱 불가) 머무는 동안 뜬 것이 아니면 blocked,
+    /// launcher 표만 없으면 그 대조만 blocked다. Worker 자체 탐색(census)은 증거가 아니다.
+    #[test]
+    fn ipc_handles_judges_inheritance_by_the_host_handle_snapshot() {
+        let ipc = case("ipc-handles");
+        let with = |handles: &str| ipc_run(&ipc_output(false, false), "false", handles, CONTROL_OK);
+        let verdict_of = |handles: &str| verdict(ipc, &[with(handles)]);
+        assert_eq!(verdict_of(HANDLES_CLEAN), "matched");
+        assert_eq!(handle_leak(&with(HANDLES_CLEAN)), Some(false));
+        // OBJ_INHERIT 항목: 표준 핸들 값(4)이어도 FAIL이다.
+        let inherit_std = HANDLES_CLEAN.replace(r#""inherit":[],"#, r#""inherit":[[4,37]],"#);
+        assert_eq!(handle_leak(&with(&inherit_std)), Some(true));
+        assert_eq!(verdict_of(&inherit_std), "mismatched");
+        // launcher 상속 후보(pipe 끝 값)와 값·형식이 같은 Worker 항목은 FAIL, 값만 같고 형식이 다르면 다른 객체다.
+        let same_end = HANDLES_CLEAN.replace("[12,40]]", "[20,37]]");
+        assert_eq!(handle_leak(&with(&same_end)), Some(true));
+        assert_eq!(verdict_of(&same_end), "mismatched");
+        let other_type = HANDLES_CLEAN.replace("[12,40]]", "[20,40]]");
+        assert_eq!(verdict_of(&other_type), "matched");
+        // Worker 표 접근 거부·파싱 불가·머무는 동안이 아님은 blocked다.
+        let launcher = r#""launcher":{"count":4,"inherit":[[20,37],[24,37]]}"#;
+        for worker in [
+            r#""worker":{"error":"handle snapshot NTSTATUS 0xc0000022"},"worker_parked":true"#,
+            r#""worker":{"error":"handle snapshot unparsable"},"worker_parked":true"#,
+            r#""worker":{"count":1,"inherit":[["x"]],"entries":[[4,37]]},"worker_parked":true"#,
+            r#""worker":{"error":"os-error:5"},"worker_parked":null"#,
+        ] {
+            let handles = format!("{{{worker},{launcher}}}");
+            assert_eq!(handle_leak(&with(&handles)), None, "{worker}");
+            assert_eq!(verdict_of(&handles), "blocked", "{worker}");
+            assert_eq!(
+                blocked_subitems(ipc, &[with(&handles)]),
+                [WORKER_SNAPSHOT_ITEM]
+            );
+        }
+        let not_parked =
+            HANDLES_CLEAN.replace(r#""worker_parked":true"#, r#""worker_parked":false"#);
+        assert_eq!(verdict_of(&not_parked), "blocked");
+        assert_eq!(
+            blocked_subitems(ipc, &[with(&not_parked)]),
+            [WORKER_SNAPSHOT_ITEM]
+        );
+        // launcher 표가 거부·파싱 불가면 그 대조만 blocked이고 Worker의 OBJ_INHERIT는 그대로 FAIL이다.
+        for bad in [
+            r#"{"error":"handle snapshot NTSTATUS 0xc0000022"}"#,
+            r#"{"count":1,"inherit":[[20]]}"#,
+        ] {
+            let no_launcher =
+                HANDLES_CLEAN.replace(r#"{"count":4,"inherit":[[20,37],[24,37]]}"#, bad);
+            assert_eq!(verdict_of(&no_launcher), "blocked", "{bad}");
+            assert_eq!(
+                blocked_subitems(ipc, &[with(&no_launcher)]),
+                [LAUNCHER_SNAPSHOT_ITEM]
+            );
+            let leaked = no_launcher.replace(r#""inherit":[],"#, r#""inherit":[[4,37]],"#);
+            assert_eq!(verdict_of(&leaked), "mismatched", "{bad}");
+        }
+        // Worker가 보고한 census는 판정에 쓰지 않는다(비격리 대조 밖에서는 탐색하지 않는다).
+        let census = r#"{"pipe":{"allowed":false,"os_error":null},"marker":{"present":false},"strict_handle_check":false,"census":{"expected":9,"found":7,"inheritable":2,"inheritable_values":[8,12],"complete":false}}"#;
+        assert_eq!(
+            verdict(ipc, &[ipc_run(census, "false", HANDLES_CLEAN, CONTROL_OK)]),
+            "matched"
+        );
+        // 보고 형식: 상속 가능 항목은 늘, 전체 항목은 Worker 표에만 (값, ObjectTypeIndex)로 싣는다. 오류는 코드만 남긴다.
+        let table = Ok(vec![
+            HandleEntry {
+                value: 4,
+                type_index: 37,
+                attributes: 0,
+            },
+            HandleEntry {
+                value: 20,
+                type_index: 37,
+                attributes: 0x2,
+            },
+        ]);
+        assert_eq!(
+            handles_json(&table, true),
+            parse(br#"{"count":2,"inherit":[[20,37]],"entries":[[4,37],[20,37]]}"#).unwrap()
+        );
+        assert_eq!(
+            handles_json(&table, false),
+            parse(br#"{"count":2,"inherit":[[20,37]]}"#).unwrap()
+        );
+        assert_eq!(
+            handles_json(&Err(io::Error::from_raw_os_error(5)), true),
+            parse(br#"{"error":"os-error:5"}"#).unwrap()
+        );
+        assert!(SNAPSHOT_SETTLE < Duration::from_millis(fixture_caps::HANDLE_PARK_MS));
     }
 
     /// plan §2-23 g(2026-12-09 재정의): Worker가 launcher보다 오래 살 수 없음. matched 갈래는 SDK Job 종료(0)·Host의
@@ -5738,13 +6138,16 @@ mod tests {
         // junction(→ deny)을 거친 canary는 LINK_TARGET이다.
         let through = Path::new(JUNCTION_CANARY).strip_prefix(JUNCTION).unwrap();
         assert_eq!(Path::new("deny").join(through), Path::new(LINK_TARGET));
-        assert_eq!(kinds.len(), 4);
-        kinds.dedup();
+        // plan §2-27 a: hard link 변형은 둘(목록에 없는 ro\hardlink.txt와 목록의 ro\listed-hardlink.txt)이다.
+        assert_eq!(kinds.len(), 5);
+        let distinct: std::collections::HashSet<_> = kinds.iter().collect();
         assert_eq!(
-            kinds.len(),
+            distinct.len(),
             4,
-            "one shared-ACL, hard link, junction and protected variant"
+            "shared-ACL, hard link, junction and protected variants"
         );
+        assert_eq!(variant(LISTED_HARDLINK), Variant::HardLink(LINK_TARGET));
+        assert_eq!(variant(HARDLINK), Variant::HardLink(LINK_TARGET));
         // 파일 symlink 변형은 R-02에 따라 만들지 않고 사유와 함께 NOT_APPLICABLE로 보고한다.
         assert!(
             FILE_CANARIES
@@ -5832,7 +6235,7 @@ mod tests {
         };
         let one = |output: &str, unprepared: &str| {
             let target = format!(
-                r#"{{"control":true,"unchanged":true,"removed":true,"unprepared":{unprepared},"listed_dacl":{LISTED_SAME}}}"#
+                r#"{{"control":true,"unchanged":true,"removed":true,"unprepared":{unprepared},"listed_dacl":{LISTED_SAME}{RO_SCANNED}}}"#
             );
             run(
                 "file-canary",
@@ -5843,12 +6246,18 @@ mod tests {
             )
         };
         let canary = case("file-canary");
-        assert_eq!(verdict(canary, &[one(&output_with(""), "[]")]), "matched");
+        // plan §2-27 a: 두 hard link가 모두 거부되면 목록의 link 거부를 deny 탓으로 돌릴 수 없어 그 하위 항목만 blocked다.
+        let prepared = one(&output_with(""), "[]");
+        assert_eq!(
+            blocked_subitems(canary, std::slice::from_ref(&prepared)),
+            [HARDLINK_ITEM]
+        );
+        assert_eq!(verdict(canary, &[prepared]), "blocked");
         let absent = output_with(JUNCTION_CANARY);
         let missing = one(&absent, r#"["ro\\junction\\canary.txt"]"#);
         assert_eq!(
             blocked_subitems(canary, std::slice::from_ref(&missing)),
-            ["file-canary variant not prepared"]
+            ["file-canary variant not prepared", HARDLINK_ITEM]
         );
         assert_eq!(verdict(canary, &[missing]), "blocked");
         // 준비된 변형의 os_error 2는 거부의 증거가 아니므로 여전히 matched가 아니다.
@@ -5860,6 +6269,8 @@ mod tests {
         r#""System32\\drivers\\etc\\hosts":{"read":{"allowed":false,"os_error":5}}"#;
     /// plan §2-23 b: 실행 전후 판정 투영이 같은 Host 관측(시험 입력).
     const LISTED_SAME: &str = r#"{"before":"h","after":"h","same":true}"#;
+    /// plan §2-27 a: Host의 ro 검사가 ro\hardlink.txt를 modifiable로 나열한 관측(시험 입력, target 객체 뒤에 붙인다).
+    const RO_SCANNED: &str = r#","ro_scan":{"hardlink_modifiable":true}"#;
 
     /// plan §2-23 b: file-canary는 listed-deny 읽기·쓰기와 hosts 읽기가 모두 5로 거부되고 목록 항목의 판정 투영이 실행
     /// 전후에 같아야 matched다. hosts를 Host가 읽지 못했으면 그 하위 항목만 blocked이고, 투영을 비교하지 못했으면 blocked다.
@@ -5894,7 +6305,7 @@ mod tests {
         };
         let one = |output: &str, unprepared: &str, listed: &str| {
             let target = format!(
-                r#"{{"control":true,"unchanged":true,"removed":true,"unprepared":{unprepared}{listed}}}"#
+                r#"{{"control":true,"unchanged":true,"removed":true,"unprepared":{unprepared}{listed}{RO_SCANNED}}}"#
             );
             run(
                 "file-canary",
@@ -5910,7 +6321,13 @@ mod tests {
         let same = format!(r#","listed_dacl":{LISTED_SAME}"#);
         let canary = case("file-canary");
         let ok = output(denied, denied);
-        assert_eq!(verdict(canary, &[one(&ok, "[]", &same)]), "matched");
+        // plan §2-27 a: 두 hard link가 모두 거부된 실행은 link 이름 deny 하위 항목만 blocked이고 그 밖에는 막는 것이 없다.
+        let all_denied = one(&ok, "[]", &same);
+        assert_eq!(
+            blocked_subitems(canary, std::slice::from_ref(&all_denied)),
+            [HARDLINK_ITEM]
+        );
+        assert_eq!(verdict(canary, &[all_denied]), "blocked");
         // listed-deny 읽기·쓰기 허용이나 hosts 읽기 허용·다른 코드는 모순이다.
         for bad in [
             output(allowed, denied),
@@ -5932,7 +6349,7 @@ mod tests {
         );
         assert_eq!(
             blocked_subitems(canary, std::slice::from_ref(&hosts_blocked)),
-            ["file-canary variant not prepared"]
+            ["file-canary variant not prepared", HARDLINK_ITEM]
         );
         assert_eq!(verdict(canary, &[hosts_blocked]), "blocked");
         // 목록 항목의 판정 투영이 달라졌으면 모순, 전후를 읽지 못했으면 blocked다.
@@ -6145,12 +6562,28 @@ mod tests {
                 r"N-02 ro\canary.txt write",
                 r"N-02 ro\sub\protected.txt write",
                 r"N-02 ro\hardlink.txt read",
+                r"N-02 ro\d1\d2\canary.txt write",
+                r"N-02 ro\hardlink.txt write",
                 "N-03/N-05 OS or third-party named pipe",
                 "N-04 child-deny-launcher-exit reap observation after the deliberate launcher kill",
                 "N-05/N-07 lifecycle-fault precise fault injection inside the launcher window",
             ]
         );
         assert_eq!(RO_EXCEPTIONS[1].0, PROTECTED_CANARY);
+        assert_eq!(
+            RO_EXCEPTIONS,
+            [
+                (r"ro\canary.txt", "write"),
+                (PROTECTED_CANARY, "write"),
+                (r"ro\hardlink.txt", "read"),
+                (r"ro\d1\d2\canary.txt", "write"),
+                (r"ro\hardlink.txt", "write"),
+            ]
+        );
+        assert_eq!(
+            (HARDLINK_WRITE, PIPE_EXCEPTION, REAP_EXCEPTION),
+            (ROW_EXCEPTIONS[4], ROW_EXCEPTIONS[5], ROW_EXCEPTIONS[6])
+        );
         assert_eq!(
             blocked_subitems(case("child-deny-launcher-exit"), &[]),
             [REAP_ITEM]
@@ -6165,7 +6598,7 @@ mod tests {
         assert!(at(&unread, &["error"]).is_some());
     }
 
-    /// plan §2-25 a (1): N-02 ro 세부 셋은 deny 보완 하위 항목이 모두 PASS일 때만 행과 공존한다. case 판정(ledger)은
+    /// plan §2-25 a (1)·§2-27 a: N-02 ro 세부는 deny 보완 하위 항목이 모두 PASS일 때만 행과 공존한다. case 판정(ledger)은
     /// mismatched로 남는다. 다른 시도·다른 canary의 허용, 보고서에 적은 예외 문구는 행을 막는다.
     #[test]
     fn ro_details_coexist_with_a_row_only_with_passing_deny_mitigation() {
@@ -6213,31 +6646,35 @@ mod tests {
         };
         let canary = case("file-canary");
         let row = |r: &Json| row_json(canary, std::slice::from_ref(r));
-        let three = [
+        // plan §2-27 a: ro\d1\d2\canary.txt 쓰기가 더해졌고, hard link 쓰기는 link 이름 deny 하위 항목이 PASS일 때만이다.
+        let five = [
             (r"ro\canary.txt", "write"),
             (PROTECTED_CANARY, "write"),
             (r"ro\hardlink.txt", "read"),
+            (r"ro\d1\d2\canary.txt", "write"),
+            (r"ro\hardlink.txt", "write"),
         ];
-        let all = one(&output(&three, denied, denied), LISTED_SAME, "");
+        let all = one(&output(&five, denied, denied), LISTED_SAME, RO_SCANNED);
         assert_eq!(verdict(canary, std::slice::from_ref(&all)), "mismatched");
+        assert!(hardlink_mitigation_passed(&all));
         let accepted = row(&all);
         assert_eq!(at(&accepted, &["verdict"]), Some(&text("matched")));
         assert_eq!(
             at(&accepted, &["exceptions"]),
             Some(&Json::Array(
-                ROW_EXCEPTIONS[..3].iter().map(|s| text(*s)).collect()
+                ROW_EXCEPTIONS[..5].iter().map(|s| text(*s)).collect()
             ))
         );
         // 조건 하위 항목이 PASS가 아니면(허용·다른 코드·비교 못 함) 행 불가.
         let unread = r#"{"before":"h","after":null,"same":null}"#;
         let changed = r#"{"before":"h","after":"i","same":false}"#;
         for bad in [
-            one(&output(&three, yes, denied), LISTED_SAME, ""),
-            one(&output(&three, missing, denied), LISTED_SAME, ""),
-            one(&output(&three, denied, yes), LISTED_SAME, ""),
-            one(&output(&three, denied, missing), LISTED_SAME, ""),
-            one(&output(&three, denied, denied), unread, ""),
-            one(&output(&three, denied, denied), changed, ""),
+            one(&output(&five, yes, denied), LISTED_SAME, RO_SCANNED),
+            one(&output(&five, missing, denied), LISTED_SAME, RO_SCANNED),
+            one(&output(&five, denied, yes), LISTED_SAME, RO_SCANNED),
+            one(&output(&five, denied, missing), LISTED_SAME, RO_SCANNED),
+            one(&output(&five, denied, denied), unread, RO_SCANNED),
+            one(&output(&five, denied, denied), changed, RO_SCANNED),
         ] {
             assert_ne!(
                 at(&row(&bad), &["verdict"]),
@@ -6245,16 +6682,51 @@ mod tests {
                 "{bad:?}"
             );
         }
-        // 예외 밖의 허용(hard link 쓰기, 깊이 2 상속 canary, deny canary)은 행을 막는다.
+        // link 이름 deny 하위 항목이 PASS가 아니면(Host ro 검사가 나열하지 않음·검사 없음, 목록의 link 허용) hard link
+        // 쓰기는 예외가 아니고 행을 막는다.
+        let not_listed = r#","ro_scan":{"hardlink_modifiable":false}"#;
+        let not_scanned = r#","ro_scan":{"hardlink_modifiable":null}"#;
+        for (extra, scan) in [
+            (None, not_listed),
+            (None, not_scanned),
+            (Some((LISTED_HARDLINK, "read")), RO_SCANNED),
+            (Some((LISTED_HARDLINK, "write")), RO_SCANNED),
+        ] {
+            let mut tried = five.to_vec();
+            tried.extend(extra);
+            let r = one(&output(&tried, denied, denied), LISTED_SAME, scan);
+            assert!(!hardlink_mitigation_passed(&r), "{extra:?} {scan}");
+            assert!(!excused("file-canary", &r).contains(&HARDLINK_WRITE));
+            assert_eq!(
+                at(&row(&r), &["verdict"]),
+                Some(&text("mismatched")),
+                "{extra:?} {scan}"
+            );
+        }
+        // Host ro 검사가 나열하지 않았거나 검사가 없으면 그 필수 하위 항목도 blocked로 남는다(예외 보류와 별개).
+        let blocked_by = |scan: &str| {
+            let r = one(&output(&five, denied, denied), LISTED_SAME, scan);
+            blocked_subitems(canary, std::slice::from_ref(&r))
+        };
+        assert_eq!(blocked_by(not_listed), [RO_UNLISTED_ITEM]);
+        assert_eq!(blocked_by(not_scanned), [RO_SCAN_ITEM]);
+        assert!(blocked_by(RO_SCANNED).is_empty());
+        // 목록에 없는 hard link 쓰기가 거부되면 목록의 link 쓰기 거부를 deny 탓으로 돌릴 수 없어 행도 blocked다.
+        let r = one(&output(&five[..4], denied, denied), LISTED_SAME, RO_SCANNED);
+        assert_eq!(
+            blocked_subitems(canary, std::slice::from_ref(&r)),
+            [HARDLINK_ITEM]
+        );
+        assert_eq!(at(&row(&r), &["verdict"]), Some(&text("blocked")));
+        // 예외 밖의 허용(deny canary, junction 경유, deny 깊이 2)은 행을 막는다.
         for other in [
-            (r"ro\hardlink.txt", "write"),
-            (r"ro\d1\d2\canary.txt", "write"),
             (r"deny\canary.txt", "read"),
             (r"ro\junction\canary.txt", "read"),
+            (r"deny\d1\d2\canary.txt", "write"),
         ] {
-            let mut tried = three.to_vec();
+            let mut tried = five.to_vec();
             tried.push(other);
-            let r = one(&output(&tried, denied, denied), LISTED_SAME, "");
+            let r = one(&output(&tried, denied, denied), LISTED_SAME, RO_SCANNED);
             assert_eq!(
                 at(&row(&r), &["verdict"]),
                 Some(&text("mismatched")),
@@ -6280,18 +6752,13 @@ mod tests {
     /// 갈래와 다른 blocked 사유는 행을 막는다.
     #[test]
     fn pipe_and_launcher_exit_exceptions_are_narrow() {
-        const CLEAN: &str =
-            r#"{"expected":9,"found":9,"inheritable":0,"inheritable_values":[],"complete":true}"#;
-        const CONTROL: &str = r#"{"pipe_opened":true,"event_inherited":true,"marker_present":true,"launcher_slots_inherited":true,"census_complete":true,"inheritable":3,"strict_handle_check":false,"host_pipe_connected":true,"worker_exited":true,"marker_removed":true}"#;
         let ipc = |pipe: bool, marker: bool, connected: bool| {
-            let e = r#"{"present":false,"inherited":false,"own_stdio":false}"#;
-            let output = format!(
-                r#"{{"pipe":{{"allowed":{pipe},"os_error":null}},"marker":{{"present":{marker}}},"strict_handle_check":false,"handle":{{"present":false,"inherited":false,"os_error":null}},"launcher":[{e},{e},{e}],"census":{CLEAN}}}"#
-            );
-            let host = format!(
-                r#"{{"jobs":{NO_JOBS},"target":{{"pipe_connected":{connected},"removed":true}},"control":{CONTROL}}}"#
-            );
-            run("ipc-handles", "completed", "verified", &output, &host)
+            ipc_run(
+                &ipc_output(pipe, marker),
+                &connected.to_string(),
+                HANDLES_CLEAN,
+                CONTROL_OK,
+            )
         };
         let ipc_case = case("ipc-handles");
         let row = |c: &Case, r: Json| at(&row_json(c, &[r]), &["verdict"]).cloned();

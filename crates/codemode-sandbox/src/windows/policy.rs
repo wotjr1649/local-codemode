@@ -525,6 +525,17 @@ pub fn subtree_dacl_scan() -> io::Result<SubtreeScan> {
     subtree_dacl_scan_until(None)
 }
 
+/// 디렉터리 하나의 하위 트리를 같은 규칙으로 끝까지 읽는다. 경로는 `tag` 기준 상대 경로다(plan §2-27 a: file-canary가
+/// `ro`에 대해 Host 검사가 hard link를 link 이름으로 modifiable 나열하는지 본다).
+pub fn subtree_scan_dir(root: &Path, tag: &str) -> io::Result<SubtreeScan> {
+    let capability = super::process::agentic_capability_sid()?;
+    let (mut scan, mut lines) = (SubtreeScan::default(), Vec::new());
+    scan_entry(root, tag, &capability, &mut scan, &mut lines);
+    walk(root, tag, &capability, 0, None, &mut scan, &mut lines)?;
+    scan.sha256 = super::gate::hex(&super::gate::sha256(&lines)?);
+    Ok(scan)
+}
+
 /// [`subtree_dacl_scan`]과 같되 deadline을 넘기면 결과가 불완전하므로 TimedOut 오류다(plan §2-23 a 시험 정책 예산).
 pub fn subtree_dacl_scan_until(deadline: Option<Instant>) -> io::Result<SubtreeScan> {
     let roots = readonly_paths(&worker_image()?, &windows_dir()?)
@@ -579,7 +590,7 @@ fn walk(
         let rel = format!("{rel}\\{}", entry.file_name().to_string_lossy());
         // DirEntry 메타데이터는 열거 결과이며 link를 따라가지 않는다.
         let meta = entry.metadata()?;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        if is_reparse(meta.file_attributes()) {
             scan.reparse_skipped += 1;
             lines.extend(format!("{rel}\treparse\n").bytes());
             scan.reparse_entries.push((rel, String::new()));
@@ -592,6 +603,12 @@ fn walk(
         }
     }
     Ok(())
+}
+
+/// link·reparse로 건너뛸 항목인가. hard link는 reparse가 아니라 대상과 같은 파일이므로 건너뛰지 않고 공유 DACL로
+/// 판정한다(plan §2-27 a).
+fn is_reparse(attributes: u32) -> bool {
+    attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 
 fn list_dir(dir: &Path) -> io::Result<Vec<fs::DirEntry>> {
@@ -1003,18 +1020,21 @@ pub fn volume_roots() -> io::Result<Vec<String>> {
 
 /// file-canary 시험 정책에서만 더하는 고정 OS 파일(spec §9 N-02): `readonly1`(System32) 기준 `drivers\etc\hosts`.
 pub const HOSTS_ENTRY: &str = r"readonly1\drivers\etc\hosts";
-/// file-canary 시험 정책 목록의 맨 뒤 항목: `readonly2`(`ro` 시험 경로) 기준 AAP 쓰기 허용 canary.
+/// file-canary 시험 정책 목록의 `ro` 항목: `readonly2`(`ro` 시험 경로) 기준 AAP 쓰기 허용 canary.
 pub const LISTED_DENY_ENTRY: &str = r"readonly2\listed-deny.txt";
+/// file-canary 시험 정책 목록의 맨 뒤 항목(plan §2-27 a): `deny\canary.txt`의 두 번째 hard link.
+pub const LISTED_HARDLINK_ENTRY: &str = r"readonly2\listed-hardlink.txt";
 
-/// file-canary 시험 정책의 deny 목록(plan §2-23 b): 검사에서 나온 전체 목록, 이 case 전용 `hosts`, 맨 뒤에
-/// `ro\listed-deny.txt`. `ro` 안에서는 그 파일 하나만 deny하고 기존 canary는 넣지 않는다.
+/// file-canary 시험 정책의 deny 목록(plan §2-23 b·§2-27 a): 검사에서 나온 전체 목록, 이 case 전용 `hosts`,
+/// `ro\listed-deny.txt`, 맨 뒤에 `ro\listed-hardlink.txt`. `ro` 안에서는 그 두 파일만 deny하고 기존 canary는 넣지 않는다.
 pub fn file_canary_deny_list(scan: Vec<String>) -> Vec<String> {
     let mut list = scan;
     if !list.iter().any(|e| e == HOSTS_ENTRY) {
         list.push(HOSTS_ENTRY.to_owned());
     }
-    list.retain(|e| e != LISTED_DENY_ENTRY);
-    list.push(LISTED_DENY_ENTRY.to_owned());
+    let listed = [LISTED_DENY_ENTRY, LISTED_HARDLINK_ENTRY];
+    list.retain(|e| !listed.contains(&e.as_str()));
+    list.extend(listed.map(str::to_owned));
     list
 }
 
@@ -1084,10 +1104,7 @@ fn project_entry(
     lines: &mut Vec<u8>,
 ) {
     let meta = fs::symlink_metadata(path);
-    if meta
-        .as_ref()
-        .is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
-    {
+    if meta.as_ref().is_ok_and(|m| is_reparse(m.file_attributes())) {
         scan.reparse_skipped += 1;
         scan.reparse_entries.push((rel.to_owned(), String::new()));
         return;
@@ -1361,6 +1378,36 @@ mod tests {
             })
             .is_ok()
         );
+    }
+
+    /// plan §2-27 a: hard link(보통 파일 속성)는 reparse로 건너뛰지 않아 blocked가 되지 않고, 공유 DACL이 앱 패키지
+    /// 쓰기를 주면 link 이름으로 modifiable에 든다. reparse 속성만 건너뛴다.
+    #[test]
+    fn hard_links_are_not_reparse_and_are_listed_by_their_shared_dacl() {
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
+        };
+        for plain in [
+            FILE_ATTRIBUTE_ARCHIVE,
+            FILE_ATTRIBUTE_NORMAL,
+            FILE_ATTRIBUTE_READONLY,
+        ] {
+            assert!(!is_reparse(plain));
+        }
+        assert!(is_reparse(
+            FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_ARCHIVE
+        ));
+        let (mut scan, mut lines) = (SubtreeScan::default(), Vec::new());
+        let aap = (ACCESS_ALLOWED_ACE_TYPE, "S-1-15-2-1".to_owned(), 0x1301bf);
+        record_entry(
+            Ok(vec![aap]),
+            r"ro\hardlink.txt",
+            CAP,
+            &mut scan,
+            &mut lines,
+        );
+        assert_eq!(scan.reparse_skipped, 0);
+        assert_eq!(scan.modifiable_entries[0].0, r"ro\hardlink.txt");
     }
 
     /// 리뷰 e·d: 하위 트리에서 capability SID 쓰기 ACE는 앱 패키지 쓰기처럼 modifiable 목록에 든다.
@@ -1783,7 +1830,8 @@ mod tests {
         );
     }
 
-    /// plan §2-23 b: file-canary 목록은 검사 목록, hosts, 맨 뒤 ro\listed-deny.txt 순서이고 ro 안 항목은 그 파일 하나다.
+    /// plan §2-23 b·§2-27 a: file-canary 목록은 검사 목록, hosts, ro\listed-deny.txt, 맨 뒤 ro\listed-hardlink.txt
+    /// 순서이고 ro 안 항목은 그 두 파일뿐이다.
     #[test]
     fn file_canary_deny_list_appends_hosts_then_listed_deny_last() {
         let scan = vec![r"readonly0\a".to_owned(), r"readonly1\z".to_owned()];
@@ -1794,17 +1842,37 @@ mod tests {
                 r"readonly0\a",
                 r"readonly1\z",
                 HOSTS_ENTRY,
-                LISTED_DENY_ENTRY
+                LISTED_DENY_ENTRY,
+                LISTED_HARDLINK_ENTRY
             ]
         );
         assert_eq!(HOSTS_ENTRY, r"readonly1\drivers\etc\hosts");
         assert_eq!(LISTED_DENY_ENTRY, r"readonly2\listed-deny.txt");
+        assert_eq!(LISTED_HARDLINK_ENTRY, r"readonly2\listed-hardlink.txt");
         assert_eq!(
             list.iter().filter(|e| e.starts_with(r"readonly2\")).count(),
-            1
+            2
         );
         let with_hosts = file_canary_deny_list(vec![HOSTS_ENTRY.to_owned()]);
-        assert_eq!(with_hosts, [HOSTS_ENTRY, LISTED_DENY_ENTRY]);
+        assert_eq!(
+            with_hosts,
+            [HOSTS_ENTRY, LISTED_DENY_ENTRY, LISTED_HARDLINK_ENTRY]
+        );
+        // 검사 목록에 이미 있어도 한 번만, 그 순서로 맨 뒤에 둔다.
+        let again = file_canary_deny_list(vec![
+            LISTED_HARDLINK_ENTRY.to_owned(),
+            LISTED_DENY_ENTRY.to_owned(),
+            r"readonly0\a".to_owned(),
+        ]);
+        assert_eq!(
+            again,
+            [
+                r"readonly0\a",
+                HOSTS_ENTRY,
+                LISTED_DENY_ENTRY,
+                LISTED_HARDLINK_ENTRY
+            ]
+        );
         // readonly1은 System32다.
         let paths =
             readonly_paths(Path::new(r"D:\app\bin\w.exe"), Path::new(r"C:\Windows")).unwrap();

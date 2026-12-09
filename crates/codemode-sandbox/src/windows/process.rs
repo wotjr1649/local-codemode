@@ -9,9 +9,10 @@ use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::time::Duration;
 
+use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, ProcessHandleInformation};
 use windows_sys::Win32::Foundation::{
     ERROR_INVALID_PARAMETER, FILETIME, HANDLE, INVALID_HANDLE_VALUE, LUID, LocalFree,
-    WAIT_OBJECT_0, WAIT_TIMEOUT,
+    STATUS_INFO_LENGTH_MISMATCH, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::{
@@ -553,6 +554,117 @@ pub(super) fn privilege_name(luid: &LUID) -> io::Result<String> {
     Ok(String::from_utf16_lossy(&buf[..len as usize]))
 }
 
+/// plan §2-27 b: 비문서 `NtQueryInformationProcess(ProcessHandleInformation = 51)` 핸들 표의 한 항목. 형식(이름)은
+/// 보고하지 않고 `ObjectTypeIndex`로만 비교한다.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HandleEntry {
+    pub value: u64,
+    pub type_index: u32,
+    pub attributes: u32,
+}
+
+impl HandleEntry {
+    pub fn inheritable(&self) -> bool {
+        self.attributes & OBJ_INHERIT != 0
+    }
+}
+
+/// `HandleAttributes`의 OBJ_INHERIT.
+pub const OBJ_INHERIT: u32 = 0x2;
+/// PROCESS_HANDLE_SNAPSHOT_INFORMATION 머리(NumberOfHandles·Reserved)와 x64 PROCESS_HANDLE_TABLE_ENTRY_INFO 크기.
+const SNAPSHOT_HEADER: usize = 16;
+const SNAPSHOT_ENTRY: usize = 40;
+/// STATUS_INFO_LENGTH_MISMATCH 뒤 돌려준 길이로 다시 부르는 상한(plan §2-27 b).
+pub const SNAPSHOT_RETRIES: usize = 4;
+/// 첫 호출 버퍼와 받아들이는 최대 길이(이보다 크면 파싱하지 않는다).
+const SNAPSHOT_FIRST: usize = 4096;
+const SNAPSHOT_MAX: usize = 16 << 20;
+
+/// 핸들 표 버퍼를 읽는다. 머리보다 짧거나 항목 수만큼의 길이가 없으면 InvalidData다(fail-closed).
+pub fn parse_handle_snapshot(buf: &[u8]) -> io::Result<Vec<HandleEntry>> {
+    let bad = || io::Error::new(io::ErrorKind::InvalidData, "handle snapshot unparsable");
+    let u64_at = |off: usize| -> io::Result<u64> {
+        let bytes = buf.get(off..off + 8).ok_or_else(bad)?;
+        Ok(u64::from_le_bytes(bytes.try_into().map_err(|_| bad())?))
+    };
+    let u32_at = |off: usize| -> io::Result<u32> {
+        let bytes = buf.get(off..off + 4).ok_or_else(bad)?;
+        Ok(u32::from_le_bytes(bytes.try_into().map_err(|_| bad())?))
+    };
+    let count = usize::try_from(u64_at(0)?).map_err(|_| bad())?;
+    let need = count
+        .checked_mul(SNAPSHOT_ENTRY)
+        .and_then(|n| n.checked_add(SNAPSHOT_HEADER))
+        .ok_or_else(bad)?;
+    if buf.len() < need {
+        return Err(bad());
+    }
+    (0..count)
+        .map(|i| {
+            let off = SNAPSHOT_HEADER + i * SNAPSHOT_ENTRY;
+            Ok(HandleEntry {
+                value: u64_at(off)?,
+                type_index: u32_at(off + 28)?,
+                attributes: u32_at(off + 32)?,
+            })
+        })
+        .collect()
+}
+
+/// 질의 한 번(버퍼 → (NTSTATUS, 돌려준 길이))을 길이 불일치에서 최대 [`SNAPSHOT_RETRIES`]번 다시 부른다. 다른 실패
+/// (접근 거부 포함)는 다시 부르지 않고 오류다.
+fn snapshot_with(mut query: impl FnMut(&mut [u64]) -> (i32, u32)) -> io::Result<Vec<HandleEntry>> {
+    let mut len = SNAPSHOT_FIRST;
+    for _ in 0..=SNAPSHOT_RETRIES {
+        let mut buf = vec![0u64; len.div_ceil(8)];
+        let (status, returned) = query(&mut buf);
+        let returned = returned as usize;
+        if status >= 0 {
+            let bytes: Vec<u8> = buf.iter().flat_map(|w| w.to_le_bytes()).collect();
+            return parse_handle_snapshot(&bytes[..returned.min(bytes.len())]);
+        }
+        if status != STATUS_INFO_LENGTH_MISMATCH || returned == 0 || returned > SNAPSHOT_MAX {
+            return Err(io::Error::other(format!(
+                "handle snapshot NTSTATUS {:#010x}",
+                status as u32
+            )));
+        }
+        len = returned;
+    }
+    Err(io::Error::other("handle snapshot length kept changing"))
+}
+
+/// 프로세스 핸들 표 snapshot. 핸들에는 PROCESS_QUERY_INFORMATION이 있어야 한다.
+pub fn handle_snapshot(process: &OwnedHandle) -> io::Result<Vec<HandleEntry>> {
+    snapshot_with(|buf| {
+        let mut returned = 0;
+        // SAFETY: 유효 프로세스 핸들과 이 호출이 소유한 버퍼·길이만 넘긴다.
+        let status = unsafe {
+            NtQueryInformationProcess(
+                process.as_raw_handle(),
+                ProcessHandleInformation,
+                buf.as_mut_ptr().cast(),
+                (buf.len() * 8) as u32,
+                &mut returned,
+            )
+        };
+        (status, returned)
+    })
+}
+
+/// 다른 스레드에서 Worker 핸들 표를 뜨는 기존 Worker 핸들의 같은 권한 복제(plan §2-27 b).
+pub struct HandleProbe(pub(super) OwnedHandle);
+
+impl HandleProbe {
+    pub fn snapshot(&self) -> io::Result<Vec<HandleEntry>> {
+        handle_snapshot(&self.0)
+    }
+
+    pub fn running(&self) -> bool {
+        running(&self.0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -562,6 +674,144 @@ mod tests {
 
     fn g(sid: &str, attrs: u32) -> (String, u32) {
         (sid.into(), attrs)
+    }
+
+    /// plan §2-27 b: 핸들 표 parser는 짧은·잘못된 버퍼를 거부하고 OBJ_INHERIT·형식 색인을 그대로 읽는다.
+    #[test]
+    fn handle_snapshot_parser_rejects_short_and_malformed_buffers() {
+        let entry = |value: u64, type_index: u32, attributes: u32| {
+            let mut e = vec![0u8; SNAPSHOT_ENTRY];
+            e[..8].copy_from_slice(&value.to_le_bytes());
+            e[8..16].copy_from_slice(&1u64.to_le_bytes());
+            e[24..28].copy_from_slice(&0x1f_0003u32.to_le_bytes());
+            e[28..32].copy_from_slice(&type_index.to_le_bytes());
+            e[32..36].copy_from_slice(&attributes.to_le_bytes());
+            e
+        };
+        let table = |count: u64, entries: &[Vec<u8>]| {
+            let mut b = count.to_le_bytes().to_vec();
+            b.extend([0u8; 8]);
+            entries.iter().for_each(|e| b.extend(e));
+            b
+        };
+        let two = table(2, &[entry(0x4, 37, 0), entry(0x8c, 16, OBJ_INHERIT)]);
+        let parsed = parse_handle_snapshot(&two).unwrap();
+        assert_eq!(
+            parsed,
+            [
+                HandleEntry {
+                    value: 0x4,
+                    type_index: 37,
+                    attributes: 0
+                },
+                HandleEntry {
+                    value: 0x8c,
+                    type_index: 16,
+                    attributes: OBJ_INHERIT
+                },
+            ]
+        );
+        assert_eq!(
+            parsed
+                .iter()
+                .map(HandleEntry::inheritable)
+                .collect::<Vec<_>>(),
+            [false, true]
+        );
+        assert_eq!(parse_handle_snapshot(&table(0, &[])).unwrap(), []);
+        // 머리보다 짧음, 항목 수보다 짧음, 넘치는 항목 수는 모두 파싱 불가다.
+        for bad in [
+            Vec::new(),
+            vec![0u8; 15],
+            two[..two.len() - 1].to_vec(),
+            table(3, &[entry(0x4, 37, 0)]),
+            table(u64::MAX, &[]),
+        ] {
+            let e = parse_handle_snapshot(&bad).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        }
+    }
+
+    /// 실제 현재 프로세스 표를 읽기만 한다(프로세스 생성 없음): 방금 만든 이름 없는 event 둘(상속 불가·상속 가능)의
+    /// 값이 같은 형식과 각자의 상속 속성으로 보여야 parser의 항목 배치가 맞다. 상속 가능 event는 바로 닫는다(다른 시험
+    /// 스레드의 자식 생성에 넘어가는 창을 짧게 둔다; 프로세스 핸들은 상속 가능으로 만들지 않는다).
+    #[test]
+    fn handle_snapshot_reads_the_real_current_process_table() {
+        use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+        use windows_sys::Win32::System::Threading::CreateEventW;
+        let event = |inherit: bool| {
+            let attributes = SECURITY_ATTRIBUTES {
+                nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: null_mut(),
+                bInheritHandle: inherit.into(),
+            };
+            // SAFETY: 지역 보안 속성만 넘기며, 성공하면 핸들의 유일한 소유자가 된다.
+            super::super::owned(unsafe { CreateEventW(&attributes, 1, 0, null()) }).unwrap()
+        };
+        let own = open(std::process::id()).unwrap();
+        let plain = event(false);
+        let inheritable = event(true);
+        let table = handle_snapshot(&own);
+        let value = |h: &OwnedHandle| h.as_raw_handle() as u64;
+        let (plain_value, inheritable_value) = (value(&plain), value(&inheritable));
+        drop(inheritable);
+        let table = table.unwrap();
+        let find = |v: u64| table.iter().copied().find(|e| e.value == v);
+        let plain = find(plain_value).expect("event listed");
+        let inheritable = find(inheritable_value).expect("inheritable event listed");
+        assert!(!plain.inheritable());
+        assert!(inheritable.inheritable());
+        assert_eq!(plain.type_index, inheritable.type_index);
+        assert!(
+            find(value(&own)).is_some_and(|e| !e.inheritable() && e.type_index != plain.type_index)
+        );
+    }
+
+    /// 길이 불일치는 돌려준 길이로 최대 4회만 다시 부르고, 접근 거부 같은 다른 실패는 다시 부르지 않는다.
+    #[test]
+    fn handle_snapshot_retries_length_mismatch_at_most_four_times() {
+        const ACCESS_DENIED: i32 = 0xC000_0022_u32 as i32;
+        let mut calls = 0;
+        let always = snapshot_with(|_| {
+            calls += 1;
+            (STATUS_INFO_LENGTH_MISMATCH, 8192)
+        });
+        assert!(always.is_err());
+        assert_eq!(calls, 1 + SNAPSHOT_RETRIES);
+        assert_eq!(SNAPSHOT_RETRIES, 4);
+        // 두 번째 호출은 돌려준 길이 이상의 버퍼를 받고, 성공하면 그 길이만 파싱한다.
+        let mut sizes = Vec::new();
+        let ok = snapshot_with(|buf| {
+            sizes.push(buf.len() * 8);
+            if sizes.len() == 1 {
+                return (STATUS_INFO_LENGTH_MISMATCH, 8200);
+            }
+            buf[0] = 1;
+            buf[2] = 0x10;
+            buf[5] = 7 << 32;
+            buf[6] = 0x2;
+            (0, 56)
+        })
+        .unwrap();
+        assert_eq!(sizes, [SNAPSHOT_FIRST, 8200]);
+        assert_eq!(
+            ok,
+            [HandleEntry {
+                value: 0x10,
+                type_index: 7,
+                attributes: 0x2
+            }]
+        );
+        let mut calls = 0;
+        let denied = snapshot_with(|_| {
+            calls += 1;
+            (ACCESS_DENIED, 0)
+        });
+        assert!(denied.unwrap_err().to_string().contains("0xc0000022"));
+        assert_eq!(calls, 1);
+        // 길이 0이나 상한을 넘는 길이는 다시 부르지 않는다.
+        assert!(snapshot_with(|_| (STATUS_INFO_LENGTH_MISMATCH, 0)).is_err());
+        assert!(snapshot_with(|_| (STATUS_INFO_LENGTH_MISMATCH, u32::MAX)).is_err());
     }
 
     #[test]

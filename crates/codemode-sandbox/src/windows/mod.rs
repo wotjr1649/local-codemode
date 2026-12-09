@@ -24,11 +24,11 @@ pub use policy::{
     SHARED_ACL_CANARY, SubtreeScan, container_aces, create_app_writable_dir, create_junction,
     create_protected_canary, create_shared_acl_canary, dacl_entries, file_canary_deny_list,
     listed_scan, reopened_roots, restrict_app_writable_dir, subtree_dacl_scan,
-    subtree_dacl_scan_until, windows_dir, worker_image,
+    subtree_dacl_scan_until, subtree_scan_dir, windows_dir, worker_image,
 };
 pub use process::{
-    TokenDetail, agentic_capability_sid, observe_process, process_parents, process_state,
-    stop_recorded,
+    HandleEntry, HandleProbe, TokenDetail, agentic_capability_sid, observe_process,
+    process_parents, process_state, stop_recorded,
 };
 pub use runs::{RunDir, clean_stale_runs, create_run_dir};
 
@@ -516,6 +516,17 @@ impl WindowsWorker {
     /// launcher가 상속받은 pipe 끝 3개의 핸들 값(ipc-handles 입력).
     pub fn launcher_handles(&self) -> [u64; 3] {
         self.launcher_handles
+    }
+
+    /// plan §2-27 b: Ready 직후 launcher 핸들 표 snapshot.
+    pub fn launcher_handle_snapshot(&self) -> io::Result<Vec<HandleEntry>> {
+        process::handle_snapshot(&self.launcher)
+    }
+
+    /// plan §2-27 b: 실행 중 다른 스레드가 Worker 핸들 표를 뜨도록, 기존 Worker 핸들(PROCESS_QUERY_INFORMATION)을
+    /// 같은 권한으로 복제한다.
+    pub fn handle_probe(&self) -> io::Result<HandleProbe> {
+        Ok(HandleProbe(self.worker.try_clone()?))
     }
 
     /// 둘 다 끝났고 Worker 종료 시각이 launcher 종료+[`LAUNCHER_EXIT_WINDOW`] 안인가(child-deny-launcher-exit의 Host

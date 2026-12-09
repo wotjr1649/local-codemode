@@ -290,6 +290,11 @@ impl JobChild {
         self.try_wait()
     }
 
+    /// plan §2-27 b: 이 프로세스의 핸들 표 snapshot(ipc-handles 비격리 대조).
+    pub fn handle_snapshot(&self) -> io::Result<Vec<super::HandleEntry>> {
+        process::handle_snapshot(&self.process)
+    }
+
     /// 이 프로세스 하나만 끝낸다. Job 안의 다른 프로세스는 Job을 닫을 때(drop)까지 건드리지 않는다.
     pub fn kill(&self) -> io::Result<()> {
         process::terminate(&self.process)

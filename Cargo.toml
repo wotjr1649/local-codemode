@@ -21,6 +21,7 @@ mxc-sdk = { git = "https://github.com/microsoft/mxc", rev = "d666552e8d88074f337
 windows-sys = { version = "0.61.2", features = [
     "Wdk_Foundation",
     "Wdk_Storage_FileSystem",
+    "Wdk_System_Threading",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Security_Cryptography",

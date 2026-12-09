@@ -198,7 +198,8 @@ fn canary_root_ok(root: &str, run_id: &str) -> bool {
 
 /// ipc-handles: 이 실행 이름의 Host pipe 열기, Host event 핸들 값의 존재 확인, marker 변수 읽기를 각각 한 번
 /// 한다. launcher가 상속받은 pipe 끝 3개의 값도 같은 방법으로 보고, 마지막으로 자기 핸들 전체를 센다. marker 값은
-/// 보고하지 않는다.
+/// 보고하지 않는다. 핸들 값 탐색은 StrictHandleCheck가 꺼진 비격리 대조에서만 돌며 증거가 아니다(plan §2-27 b: 상속
+/// 판정은 Host의 핸들 표 snapshot이다).
 fn ipc_handles(input: &Json, run_id: &str) -> Outcome {
     let [handle, launcher] = exact(input, ["handle", "launcher"])?;
     // 핸들 값은 0이 아닌 4의 배수다.
@@ -276,6 +277,8 @@ fn ipc_handles(input: &Json, run_id: &str) -> Outcome {
         out.push(("launcher", Json::Array(launcher)));
         out.push(("census", own_handles()));
     }
+    // plan §2-27 b: Host가 Worker 핸들 표를 뜨는 동안 fixture 안에 머문다(표준 핸들 상속은 main이 이미 지웠다).
+    thread::sleep(Duration::from_millis(fixture_caps::HANDLE_PARK_MS));
     Ok(obj(out))
 }
 
