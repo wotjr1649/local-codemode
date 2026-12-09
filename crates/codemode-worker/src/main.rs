@@ -18,6 +18,8 @@ use codemode_protocol::{
 mod mitigation;
 mod native_fixture;
 #[cfg(windows)]
+mod net_os;
+#[cfg(windows)]
 mod probe_os;
 
 const BUILD_ID: &str = concat!("codemode-worker/", env!("CARGO_PKG_VERSION"));
@@ -384,6 +386,47 @@ fn send(out: &mut impl Write, frame: &[u8]) -> Result<(), WireError> {
 mod tests {
     use super::*;
     use codemode_protocol::Json;
+
+    /// Worker 이미지의 정적 import 목록은 ede24a9와 같아야 한다(§2-29 c Native 실행에서 dnsapi·winhttp·ole32 정적 import가
+    /// user32·gdi32 초기화를 끌어 STATUS_DLL_INIT_FAILED로 Bootstrapping에서 죽었다). 새 #[link]는 이 목록 밖을 쓰지
+    /// 못하고, 네트워크 시도 DLL은 시도 스레드에서 동적으로만 적재한다.
+    #[test]
+    fn worker_links_only_the_fixed_system_libraries() {
+        let sources = [
+            ("main.rs", include_str!("main.rs")),
+            ("mitigation.rs", include_str!("mitigation.rs")),
+            ("native_fixture.rs", include_str!("native_fixture.rs")),
+            ("net_os.rs", include_str!("net_os.rs")),
+            ("probe_os.rs", include_str!("probe_os.rs")),
+        ];
+        let mut linked = Vec::new();
+        for (file, source) in sources {
+            for rest in source.split("#[link(name = \"").skip(1) {
+                let name = rest.split('"').next().unwrap_or_default();
+                assert!(
+                    ["kernel32", "advapi32", "ws2_32", "ntdll"].contains(&name),
+                    "{file} links {name} statically"
+                );
+                linked.push(name);
+            }
+            assert!(!source.contains(concat!("raw", "-dylib")), "{file}");
+        }
+        assert!(linked.contains(&"ws2_32") && linked.contains(&"kernel32"));
+        // plan §2-29 i: WebClient trigger(ETW 사건 쓰기)는 Host만 쓴다. Worker 소스에는 없다.
+        for (file, source) in sources {
+            for needle in [
+                concat!("Event", "Register"),
+                concat!("Event", "Write"),
+                concat!("22b6d684", "-fa63"),
+            ] {
+                assert!(!source.contains(needle), "{file} has {needle}");
+            }
+        }
+        let net = include_str!("net_os.rs");
+        for dll in ["\"dnsapi.dll\"", "\"winhttp.dll\"", "\"combase.dll\""] {
+            assert!(net.contains(dll), "{dll} must be loaded dynamically");
+        }
+    }
 
     fn run_id() -> RunId {
         RunId::parse("0123456789abcdef0123456789abcdef").unwrap()

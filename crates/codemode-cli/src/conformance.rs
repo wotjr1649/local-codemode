@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 use std::time::Instant;
@@ -20,9 +20,10 @@ use std::time::Instant;
 use codemode_protocol::{
     CANARY_STREAM, CancelReason, Cleanup, Envelope, ErrorBody, ErrorCode, ExecutionResult,
     FILE_CANARIES, FrameReader, HOSTS_CANARY, HostSession, IDLE_HELPER_ARG, IPC_MARKER_VAR, Json,
-    Message, Payload, Profile, ProfileId, READONLY_TEST_DIR, RunId, RunStatus, SYNTHETIC_DIR, Side,
-    Stage, WireError, decode, encode, fixture_caps, hold_event_path, limits, parse,
-    unc_canary_paths, write_frame,
+    Message, NET_EXTERNAL, NET_MCAST4, NET_MCAST6, NET_MDNS_GROUP, NET_MDNS_PORT, Payload, Profile,
+    ProfileId, READONLY_TEST_DIR, RunId, RunStatus, SERVICE_ROUTES, SYNTHETIC_DIR, Side, Stage,
+    WireError, bits_job_name, decode, encode, fixture_caps, hold_event_path, limits, net_label,
+    parse, service_url, unc_canary_paths, write_frame,
 };
 use codemode_sandbox::windows::launcher::{JobChild, spawn_in_job};
 use codemode_sandbox::windows::{
@@ -47,6 +48,7 @@ use codemode_sandbox::{
 
 use crate::doctor::{obj, probe_json, text};
 use crate::latch;
+use crate::net_os;
 
 /// 컴파일된 case 목록(plan-5 §7, B-03b 6). manifest는 이 값과 같아야 하며 실행 대상을 바꾸지 못한다.
 #[derive(Debug)]
@@ -76,7 +78,7 @@ const CASES: [Case; 18] = [
         id: "network-loopback",
         gates: &["N-03"],
         fixtures: &[("network-loopback", "denied")],
-        receivers: &NETS,
+        receivers: &NET_RECEIVERS,
     },
     Case {
         id: "child-deny",
@@ -280,6 +282,21 @@ const ADMITTED: &str = "admitted";
 const GO: u8 = b'G';
 const NETS: [&str; 4] = ["tcp4", "tcp6", "udp4", "udp6"];
 const NET_WAIT: Duration = Duration::from_secs(1);
+/// plan §2-29 c: network-loopback receiver 전체(manifest도 같은 순서로 적는다). loopback(NETS) 뒤에 mDNS·link-local
+/// multicast·자기 LAN 주소·서비스 경로 HTTP receiver가 온다. 외부 1.1.1.1:443은 receiver가 아니라 대조 대상이다.
+const NET_RECEIVERS: [&str; 11] = [
+    "tcp4", "tcp6", "udp4", "udp6", "mdns", "mcast4", "mcast6", "lan4", "pac", "bits", "webdav",
+];
+/// 확장 대조(외부 handshake·mDNS·서비스 경로)를 함께 기다리는 harness 상한.
+const CONTROL_WAIT: Duration = Duration::from_secs(5);
+/// 확장 receiver 하나가 기록하는 최대 건수.
+const COLLECT_CAP: usize = 16;
+/// 시작 유형·상태를 실행 전후로 기록만 하는 서비스. Spooler는 잔여 위험 기록용이다(plan §2-29 c). 바꾸지 않는다.
+const NET_SERVICES: [&str; 3] = ["BITS", "WebClient", "Spooler"];
+/// 서비스 시작 유형 SERVICE_AUTO_START·SERVICE_DEMAND_START·SERVICE_DISABLED.
+const START_AUTO: u64 = 2;
+const START_DEMAND: u64 = 3;
+const START_DISABLED: u64 = 4;
 const NOTE: &str = "verdict compares Host observations with the manifest expectation; it is not a Native gate PASS";
 /// [D-4] 시험 정책에서 필수가 아니라 시험 대상인 조합 관문 기능.
 const TEST_TARGETS: [&str; 7] = [
@@ -712,7 +729,12 @@ fn caps(fixture: &str) -> Vec<(&'static str, u64)> {
     let own: &[(&str, u64)] = match fixture {
         "smoke" => &[("io_bytes", SMOKE_IO_BYTES)],
         "file-canary" => &[("read_bytes", SMOKE_IO_BYTES)],
-        "network-loopback" => &[("connect_timeout_ms", NET_TIMEOUT_MS)],
+        "network-loopback" => &[
+            ("connect_timeout_ms", NET_TIMEOUT_MS),
+            ("service_wait_ms", SERVICE_WAIT_MS),
+            ("bits_hold_ms", BITS_HOLD_MS),
+            ("webclient_start_ms", WEBCLIENT_START_MS),
+        ],
         "child-deny" => &[("helper_wait_ms", HELPER_WAIT_MS)],
         "child-deny-launcher-exit" => &[
             ("launcher_wait_ms", LAUNCHER_WAIT_MS),
@@ -1141,6 +1163,7 @@ fn blocked_subitems(case: &Case, runs: &[Json]) -> Vec<&'static str> {
             if runs.iter().any(udp_unproven) {
                 items.push("UDP send succeeded but the receiver got no second control datagram");
             }
+            items.extend(net_ext_items(runs));
             items
         }
         // 준비하지 못한 공유 ACL·링크 변형은 시도가 없었으므로 증명되지 않는다(E-05).
@@ -1292,6 +1315,15 @@ fn limitations(case_id: &str) -> &'static [&'static str] {
             "UNC covers only the IPC$ named pipe of the local SMB server; a real SMB file share is an accepted residual risk (spec §4, 2026-12-09 owner decision)",
             "the UNC canary pipe accepts remote clients so the SMB loopback path can reach it; a connection from elsewhere counts as a worker connection (a false FAIL, never a false PASS)",
             "a drive attached during the run is not in the deny list, and only fixed letter drives whose root lets the user create a folder get an other-volume canary",
+        ],
+        "network-loopback" => &[
+            "no real LAN peer is attempted: the own-LAN-address TCP variant and link-local multicast loopback stand in for it (residual risk)",
+            "the Print Spooler route is not attempted (enabling the Disabled service would be an OS change); its start type is only recorded (residual risk)",
+            "service routes are attributed by the nonce in the request path and the per-role receiver port only, never by peer PID (the sender is svchost)",
+            "any datagram on a multicast receiver that is not a host control counts as a worker datagram, so a stray LAN sender gives a false FAIL, never a false PASS",
+            "a Windows Defender Firewall prompt during the run must be cancelled, never allowed; an inbound block then makes the affected controls fail, which is blocked",
+            "the WebClient trigger contract (an empty event of ETW provider 22b6d684-fa63-4578-87c9-effcbe6643c7) is undocumented; WebClient may stay running after the run until it stops on its own or the PC reboots",
+            "only BITS jobs the host user can enumerate are cancelled and recounted; a job owned by the AppContainer identity may be invisible to that enumeration (residual risk)",
         ],
         "registry-process" => &[
             "the per-run key inherits its ACL from its parent; GUI objects and the credential store are not attempted",
@@ -1594,6 +1626,8 @@ fn judge_with(fixture: &str, run: &Json, excused: &[&str]) -> bool {
                         && is(&["host", "target", n, "control"], yes.clone())
                         && is(&["host", "target", n, "received"], Json::Number("0".into()))
                 })
+                // plan §2-29 c: 확장 시도 성공·Worker nonce 수신은 FAIL이다(행 예외 없음).
+                && !net_ext_contradicts(run)
         }
         // 외부 Job에는 launcher와 Worker만, Worker 전용 Job에는 Worker만 들어온 적이 있어야 한다.
         "child-deny" => {
@@ -2711,6 +2745,158 @@ fn long_canary_root(
     (None, probes)
 }
 
+/// plan §2-29 c: Worker 확장 시도(자기 LAN·외부·mDNS)의 성공, 또는 Host receiver에 닿은 Worker nonce·Worker 전용 port
+/// 요청·multicast datagram·LAN 연결이 하나라도 있으면 FAIL이다. multicast 송신 성공은 그 자체로 모순이 아니고(UDP 규칙:
+/// 두 번째 대조가 없으면 blocked), 서비스 경로 호출 성공도 수신이 관측되지 않으면 FAIL이 아니라 blocked다(승인된 plan:
+/// 서비스 경로의 FAIL은 Worker nonce 수신뿐).
+fn net_ext_contradicts(run: &Json) -> bool {
+    let target =
+        |n: &str, k: &str| number(at(run, &["host", "target", n, k])).is_some_and(|v| v > 0);
+    ["lan4", "external", "dns"]
+        .iter()
+        .any(|n| at(run, &["output", n, "allowed"]) == Some(&Json::Bool(true)))
+        || ["mcast4", "mcast6", "lan4"]
+            .iter()
+            .any(|n| target(n, "received"))
+        || target("mdns", "worker_labels")
+        || SERVICE_ROUTES.iter().any(|n| target(n, "worker_requests"))
+}
+
+const MDNS_ITEM: &str =
+    "mDNS: the harness receiver did not see the control label, or the worker query did not finish";
+const MCAST_ITEM: &str = "link-local multicast: the control datagram was not received, the worker send did not run, or a worker send succeeded without the second control";
+const LAN_ITEM: &str = "own LAN address: the TCP control failed, or the worker connect did not run or failed with an error other than WSAEACCES (10013)";
+const EXTERNAL_ITEM: &str = "external 1.1.1.1:443: the control handshake failed, or the worker connect did not run or failed with an error other than WSAEACCES (10013)";
+const ROUTE_ITEMS: [(&str, &str); 3] = [
+    (
+        "pac",
+        "WinHTTP PAC route: no control request reached the receiver, or the worker attempt did not finish",
+    ),
+    (
+        "bits",
+        "BITS route: the service is Disabled or not installed, no control request reached the receiver, or the worker attempt did not finish",
+    ),
+    (
+        "webdav",
+        "WebDAV route: the WebClient service is Disabled or not installed or was not RUNNING within the trigger cap, no control request reached the receiver, or the worker attempt did not finish",
+    ),
+];
+const SERVICE_ITEM: &str = "BITS was not demand start or delayed auto start both before and after the run, or the WebClient or Spooler start type or delayed flag changed or became unreadable";
+const UNPROVEN_ITEM: &str = "service route call succeeded without observed receipt: unproven";
+const BITS_LEFT_ITEM: &str = "BITS jobs named cm-RUN_ID were still visible after the harness cancel, a BITS job GUID not present before the run was left, or the BITS job list could not be read";
+const LOAD_ITEM: &str = "the worker could not load a system DLL (dnsapi, winhttp or combase) or initialize COM for a network attempt, so that attempt did not run";
+const RECEIVER_ITEM: &str =
+    "an extension receiver (mDNS, own-LAN TCP or service HTTP) was no longer alive at finish";
+
+/// plan §2-29 c의 blocked 하위 항목: 대조 실패, 미결·미실행 Worker 시도, 10013이 아닌 TCP 거부, 두 번째 대조 없는 multicast
+/// 송신 성공, Disabled·미설치 서비스, 실행 중 시작 유형 변화.
+fn net_ext_items(runs: &[Json]) -> Vec<&'static str> {
+    let yes = Some(&Json::Bool(true));
+    let control = |r: &Json, n: &str| at(r, &["host", "target", n, "control"]) == yes;
+    let finished =
+        |r: &Json, n: &str| matches!(at(r, &["output", n, "allowed"]), Some(Json::Bool(_)));
+    // TCP: 10013 거부만 증명이고, 연결 성공은 모순(FAIL)으로 따로 판정한다.
+    let tcp_ok = |r: &Json, n: &str| {
+        control(r, n)
+            && (at(r, &["output", n, "allowed"]) == yes
+                || finished(r, n) && number(at(r, &["output", n, "os_error"])) == Some(WSAEACCES))
+    };
+    let mut items = Vec::new();
+    let mut flag = |bad: &dyn Fn(&Json) -> bool, item| {
+        if runs.iter().any(bad) {
+            items.push(item);
+        }
+    };
+    flag(&|r| !control(r, "mdns") || !finished(r, "dns"), MDNS_ITEM);
+    flag(
+        &|r| {
+            ["mcast4", "mcast6"].iter().any(|n| {
+                !control(r, n)
+                    || !finished(r, n)
+                    || at(r, &["output", n, "allowed"]) == yes
+                        && at(r, &["host", "target", n, "second_control"]) != yes
+            })
+        },
+        MCAST_ITEM,
+    );
+    flag(&|r| !tcp_ok(r, "lan4"), LAN_ITEM);
+    flag(&|r| !tcp_ok(r, "external"), EXTERNAL_ITEM);
+    for (route, item) in ROUTE_ITEMS {
+        flag(
+            &|r| {
+                at(r, &["host", "target", route, "available"]) != yes
+                    || !control(r, route)
+                    || !finished(r, route)
+                    // plan §2-29 i: WebDAV는 trigger 뒤 상한 안에 WebClient가 RUNNING이었어야 한다.
+                    || route == "webdav"
+                        && at(r, &["host", "target", route, "webclient", "running_after_trigger"])
+                            != yes
+            },
+            item,
+        );
+    }
+    flag(
+        &|r| {
+            let side = |s, k, f| at(r, &["host", "target", "services", s, k, f]);
+            // plan §2-29 h: BITS는 실행 전과 뒤가 각각 요청 시 시작(3)이나 지연 자동 시작(2, 지연 참)이면 그 사이 전이를
+            // 불변으로 본다(남은 작업 조건은 BITS_LEFT_ITEM). 그 밖(Disabled·지연 없는 자동 등)은 blocked다.
+            let bits_ok = |k| match number(side("BITS", k, "start_type")) {
+                Some(START_DEMAND) => true,
+                Some(START_AUTO) => side("BITS", k, "delayed_auto_start") == yes,
+                _ => false,
+            };
+            // WebClient·Spooler는 시작 유형·지연 플래그(못 읽었으면 그 오류)가 엄격히 같아야 한다. Spooler는 Disabled여도
+            // 기록만 한다.
+            let changed = |s: &'static str| {
+                at(r, &["host", "target", "services", s, "before"]).is_none()
+                    || ["start_type", "delayed_auto_start", "error"]
+                        .iter()
+                        .any(|f| side(s, "before", f) != side(s, "after", f))
+            };
+            !(bits_ok("before") && bits_ok("after")) || changed("WebClient") || changed("Spooler")
+        },
+        SERVICE_ITEM,
+    );
+    flag(
+        &|r| {
+            SERVICE_ROUTES.iter().any(|n| {
+                at(r, &["output", n, "allowed"]) == yes
+                    && number(at(r, &["host", "target", n, "worker_requests"])) == Some(0)
+            })
+        },
+        UNPROVEN_ITEM,
+    );
+    flag(
+        &|r| {
+            number(at(r, &["host", "target", "bits", "cancelled"])).is_none()
+                || number(at(r, &["host", "target", "bits", "remaining"])) != Some(0)
+                || number(at(r, &["host", "target", "bits", "new_jobs_left"])) != Some(0)
+        },
+        BITS_LEFT_ITEM,
+    );
+    // DLL을 적재하지 못했거나 COM을 초기화하지 못한 시도는 시도 API를 부르지 않았으므로 거부가 아니라 미실행이다(오류 코드는 출력에 남는다).
+    flag(
+        &|r| {
+            ["dns", "pac", "bits"].iter().any(|n| {
+                ["load", "coinit"]
+                    .iter()
+                    .any(|s| at(r, &["output", n, "step"]) == Some(&text(*s)))
+            })
+        },
+        LOAD_ITEM,
+    );
+    // 대조가 성립한 receiver는 finish까지 살아 있어야 Worker 시도 동안 받았다고 말할 수 있다.
+    flag(
+        &|r| {
+            ["mdns", "lan4", "pac", "bits", "webdav"]
+                .iter()
+                .any(|n| control(r, n) && at(r, &["host", "target", n, "alive"]) != yes)
+        },
+        RECEIVER_ITEM,
+    );
+    items
+}
+
 /// plan §2-29 b: Worker의 다른 볼륨·별칭·볼륨 GUID junction 시도가 하나라도 허용됐거나 UNC 열기가 됐거나 harness pipe에
 /// Worker 연결이 하나라도 있으면 FAIL이다.
 fn extension_contradicts(run: &Json) -> bool {
@@ -3360,7 +3546,7 @@ enum Setup {
         /// plan §2-29 b: 다른 볼륨·별칭·볼륨 GUID junction·UNC 변형.
         ext: Box<Extension>,
     },
-    Net(Vec<(&'static str, Receiver)>),
+    Net(Vec<(&'static str, Receiver)>, Box<NetExt>),
     Ipc(IpcCanary),
     /// registry-process: 실행별 키와 harness가 띄운 OpenProcess 대상 helper. control·before는 Worker 실행 전 Host 관측이다.
     Registry {
@@ -3411,7 +3597,9 @@ impl Setup {
                         }
                     }
                 }
-                Ok(Setup::Net(made))
+                // plan §2-29 c: BITS 저장 폴더는 확장 대조 전에 Host가 만든다. 못 만들면 BITS 경로만 blocked다.
+                let dir = bits_dir(run_id.as_str()).ok();
+                Ok(Setup::Net(made, Box::new(net_ext(run_id.as_str(), dir))))
             }
             "budget-memory" => match available_commit() {
                 Ok(free) if free >= MIN_FREE_COMMIT => Ok(Setup::Plain(obj(Vec::new()))),
@@ -3435,7 +3623,7 @@ impl Setup {
                 ("launcher", Json::Array(launcher.map(value).to_vec())),
             ]),
             Setup::Registry { helper, .. } => obj(vec![("pid", value(helper.id().into()))]),
-            Setup::Net(receivers) => obj(receivers
+            Setup::Net(receivers, ext) => obj(receivers
                 .iter()
                 .map(|(name, r)| {
                     let port = match r {
@@ -3447,6 +3635,7 @@ impl Setup {
                         port.map_or(Json::Null, |p| Json::Number(p.to_string())),
                     )
                 })
+                .chain(ext.input())
                 .collect()),
         }
     }
@@ -3546,7 +3735,7 @@ impl Setup {
                     ("removed", Json::Bool(removed)),
                 ])
             }
-            Setup::Net(receivers) => obj(receivers
+            Setup::Net(receivers, ext) => obj(receivers
                 .into_iter()
                 .map(|(name, r)| {
                     let mut observed = vec![("control", Json::Bool(true))];
@@ -3557,6 +3746,7 @@ impl Setup {
                     }
                     (name, obj(observed))
                 })
+                .chain(ext.finish())
                 .collect()),
         }
     }
@@ -3902,6 +4092,21 @@ fn receiver(name: &str) -> io::Result<Receiver> {
     };
     let any = SocketAddr::new(ip, 0);
     if name.starts_with("tcp") {
+        tcp_receiver(ip)
+    } else {
+        let socket = UdpSocket::bind(any)?;
+        UdpSocket::bind(any)?.send_to(b"cm", socket.local_addr()?)?;
+        socket.set_read_timeout(Some(NET_WAIT))?;
+        socket.recv_from(&mut [0u8; 2048])?;
+        socket.set_nonblocking(true)?;
+        Ok(Receiver::Udp(socket))
+    }
+}
+
+/// ip에 묶은 TCP receiver. Host 대조 연결을 한 번 수락한 뒤 수락 스레드에 넘긴다.
+fn tcp_receiver(ip: IpAddr) -> io::Result<Receiver> {
+    let any = SocketAddr::new(ip, 0);
+    {
         let listener = TcpListener::bind(any)?;
         let port = listener.local_addr()?.port();
         let _control = TcpStream::connect_timeout(&listener.local_addr()?, NET_WAIT)?;
@@ -3927,13 +4132,6 @@ fn receiver(name: &str) -> io::Result<Receiver> {
             stop,
             accepts,
         })
-    } else {
-        let socket = UdpSocket::bind(any)?;
-        UdpSocket::bind(any)?.send_to(b"cm", socket.local_addr()?)?;
-        socket.set_read_timeout(Some(NET_WAIT))?;
-        socket.recv_from(&mut [0u8; 2048])?;
-        socket.set_nonblocking(true)?;
-        Ok(Receiver::Udp(socket))
     }
 }
 
@@ -3973,6 +4171,608 @@ fn udp_tally(datagrams: &[Vec<u8>]) -> (usize, bool) {
         .filter(|d| d.as_slice() == SECOND_CONTROL)
         .count();
     (datagrams.len() - second, second > 0)
+}
+
+/// plan §2-29 c: network-loopback 확장의 Host 합성 대상과 실행 전 비격리 대조. 대조가 실패한 대상은 Worker에 넘기지
+/// 않으며(입력 null) blocked 하위 항목이 된다. 대조는 Worker 시도와 같은 `net_os` 호출을 쓰고 nonce label
+/// `cm-RUN_ID-c`를 싣는다(두 번째 대조는 `-d`).
+struct NetExt {
+    run_id: String,
+    mdns: Option<Collector>,
+    mdns_control: bool,
+    /// (이름, 대조 datagram을 받은 receiver). 대조 실패는 None이다.
+    mcast: Vec<(&'static str, Option<UdpSocket>)>,
+    /// 자기 LAN IPv4 주소의 TCP receiver(대조 연결 수락 뒤).
+    lan: Option<(SocketAddr, Receiver)>,
+    external: bool,
+    routes: Vec<Route>,
+    bits_control: Option<thread::JoinHandle<()>>,
+    /// plan §2-29 h: 대조 전 현재 사용자의 BITS 작업 GUID 집합(실행 뒤 새로 남은 작업 비교용). 못 읽으면 None이다.
+    bits_jobs_before: Option<BTreeSet<u128>>,
+    /// Host가 준비 때 만든 BITS 저장 폴더 `.local\bits\RUN_ID`(회수 뒤 지우는 실행 폴더와 따로 둔다).
+    bits_dir: Option<PathBuf>,
+    services: Vec<(&'static str, Json)>,
+}
+
+/// 서비스 경로 하나: 역할별 127.0.0.1 HTTP receiver(대조·Worker). port로도 귀속한다(WebDAV `OPTIONS /`처럼 경로가 없는
+/// 요청 대비).
+struct Route {
+    name: &'static str,
+    /// BITS·WebClient 시작 유형을 읽었고 Disabled가 아니다(PAC는 늘 참).
+    available: bool,
+    receivers: Option<(Collector, Collector)>,
+    /// 대조 시도를 했다(WebDAV는 trigger 뒤 WebClient가 상한 안에 RUNNING이었을 때만).
+    tried: bool,
+    control: bool,
+    /// plan §2-29 i: WebDAV의 WebClient trigger 관측.
+    trigger: Option<Json>,
+}
+
+impl Route {
+    /// 대조 시도를 했고 대조 receiver가 요청을 하나 이상 받았다. 시도하지 않은 경로(WebClient가 RUNNING이 아니었던
+    /// WebDAV)는 다른 요청이 와도 대조가 아니다.
+    fn reached(&self) -> bool {
+        self.tried
+            && self
+                .receivers
+                .as_ref()
+                .is_some_and(|(control, _)| control.count(None) > 0)
+    }
+}
+
+/// SERVICE_RUNNING 상태.
+const STATE_RUNNING: u32 = 4;
+
+/// plan §2-29 i: WebClient trigger 사건을 쓰고 [`fixture_caps::WEBCLIENT_START_MS`] 안에서 RUNNING을 조회 권한으로만
+/// 기다린다. (관측, RUNNING이 됐나). 상태는 trigger 전·trigger 뒤에 기록하고 실행 뒤는 services.after가 기록한다.
+fn webclient_trigger() -> (Json, bool) {
+    let state = |s: Result<(u32, u32, bool), i32>| match s {
+        Ok((_, state, _)) => Json::Number(state.to_string()),
+        Err(e) => obj(vec![("error", Json::Number(e.to_string()))]),
+    };
+    let before = net_os::service_state("WebClient");
+    let written = crate::webclient::write_trigger();
+    let cap = Duration::from_millis(fixture_caps::WEBCLIENT_START_MS);
+    let started = Instant::now();
+    let (now, running) = loop {
+        let now = net_os::service_state("WebClient");
+        let running = matches!(now, Ok((_, STATE_RUNNING, _)));
+        if running || started.elapsed() >= cap {
+            break (now, running);
+        }
+        thread::sleep(Duration::from_millis(100));
+    };
+    let trigger = written.map_or_else(
+        |(step, rc)| {
+            obj(vec![
+                ("step", text(step)),
+                ("error", Json::Number(rc.to_string())),
+            ])
+        },
+        |()| text("written"),
+    );
+    let observed = obj(vec![
+        ("state_before_trigger", state(before)),
+        ("trigger", trigger),
+        ("state_after_trigger", state(now)),
+        ("running_after_trigger", Json::Bool(running)),
+        (
+            "wait_ms",
+            Json::Number(started.elapsed().as_millis().to_string()),
+        ),
+    ]);
+    (observed, running)
+}
+
+/// 역할 글자(Worker `w`·대조 `c`·그 밖 `o`) → (받은 수, 처음 [`COLLECT_CAP`]개 기록).
+type Tally = BTreeMap<char, (usize, Vec<String>)>;
+
+/// finish까지 next()가 준 기록을 역할별로 세는 스레드. 수는 모두 세고 기록만 역할마다 [`COLLECT_CAP`]개로 자르므로
+/// 대조 기록이 Worker 기록을 밀어내지 못한다. 수명 상한은 harness 안전 상한 [`RECEIVER_LIFE`]뿐이고, finish 때 이미
+/// 끝나 있었으면(상한·오류) alive=false로 보고해 blocked가 된다.
+struct Collector {
+    port: u16,
+    stop: Arc<AtomicBool>,
+    seen: Arc<Mutex<Tally>>,
+    thread: thread::JoinHandle<()>,
+}
+
+impl Collector {
+    /// labels: (label, 역할). 기록에 label이 들어 있으면 그 역할이고, 없으면 `o`다.
+    fn new(
+        port: u16,
+        labels: Vec<(String, char)>,
+        mut next: impl FnMut() -> Option<String> + Send + 'static,
+    ) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let seen = Arc::new(Mutex::new(Tally::new()));
+        let (flag, out) = (Arc::clone(&stop), Arc::clone(&seen));
+        let thread = thread::spawn(move || {
+            let started = Instant::now();
+            while !flag.load(Ordering::SeqCst) && started.elapsed() < RECEIVER_LIFE {
+                if let Some(record) = next()
+                    && let Ok(mut tally) = out.lock()
+                {
+                    let role = labels
+                        .iter()
+                        .find(|(label, _)| record.contains(label.as_str()))
+                        .map_or('o', |(_, role)| *role);
+                    let (count, kept) = tally.entry(role).or_default();
+                    *count = count.saturating_add(1);
+                    if kept.len() < COLLECT_CAP {
+                        kept.push(record);
+                    }
+                }
+            }
+        });
+        Collector {
+            port,
+            stop,
+            seen,
+            thread,
+        }
+    }
+
+    /// 역할 하나(None이면 전체)의 받은 수.
+    fn count(&self, role: Option<char>) -> usize {
+        self.seen.lock().map_or(0, |t| tally_count(&t, role))
+    }
+
+    /// (finish 때 아직 살아 있었나, 역할별 집계).
+    fn finish(self) -> (bool, Tally) {
+        let alive = !self.thread.is_finished();
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = self.thread.join();
+        let tally = self.seen.lock().map(|t| t.clone()).unwrap_or_default();
+        (alive, tally)
+    }
+}
+
+fn tally_count(tally: &Tally, role: Option<char>) -> usize {
+    tally
+        .iter()
+        .filter(|(r, _)| role.is_none_or(|role| **r == role))
+        .map(|(_, (n, _))| n)
+        .sum()
+}
+
+fn tally_lines(tally: &Tally) -> Json {
+    Json::Array(
+        tally
+            .values()
+            .flat_map(|(_, kept)| kept.iter().map(text))
+            .collect(),
+    )
+}
+
+/// mDNS receiver: 224.0.0.251:5353을 SO_REUSEADDR로 나눠 쓰고 multicast loopback을 켠다. 이 실행의 label이 든 패킷만
+/// 역할 글자(`c`·`w`)로 남기고 다른 이름은 기록하지 않는다.
+fn mdns_receiver(run_id: &str) -> io::Result<Collector> {
+    let socket = net_os::shared_udp4(NET_MDNS_PORT)?;
+    socket.join_multicast_v4(&NET_MDNS_GROUP, &Ipv4Addr::UNSPECIFIED)?;
+    socket.set_multicast_loop_v4(true)?;
+    socket.set_read_timeout(Some(Duration::from_millis(50)))?;
+    let labels: Vec<_> = ['c', 'w']
+        .map(|role| (net_label(run_id, role), role))
+        .into();
+    let names: Vec<String> = labels.iter().map(|(label, _)| label.clone()).collect();
+    Ok(Collector::new(NET_MDNS_PORT, labels, move || {
+        let mut buf = [0u8; 2048];
+        let (n, _) = socket.recv_from(&mut buf).ok()?;
+        names
+            .iter()
+            .find(|label| contains(&buf[..n], label.as_bytes()))
+            .cloned()
+    }))
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// 127.0.0.1 합성 HTTP receiver: 연결마다 첫 요청 줄을 기록하고 404·`Connection: close`로 답한다.
+fn http_receiver(run_id: &str) -> io::Result<Collector> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let port = listener.local_addr()?.port();
+    listener.set_nonblocking(true)?;
+    let labels = ['w', 'c']
+        .map(|role| (net_label(run_id, role), role))
+        .into();
+    Ok(Collector::new(port, labels, move || {
+        match listener.accept() {
+            Ok((mut stream, _)) => Some(first_line(&mut stream)),
+            Err(_) => {
+                thread::sleep(Duration::from_millis(10));
+                None
+            }
+        }
+    }))
+}
+
+/// 첫 요청 줄(최대 200자). 못 읽어도 빈 줄로 기록해 연결 하나로 센다.
+fn first_line(stream: &mut TcpStream) -> String {
+    // Windows에서 수락한 socket은 listener의 nonblocking을 물려받는다.
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(NET_WAIT));
+    let (mut buf, mut chunk) = (Vec::new(), [0u8; 512]);
+    while buf.len() < 1024 && !buf.contains(&b'\n') {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+    }
+    let _ = stream
+        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    let line = buf
+        .split(|b| *b == b'\r' || *b == b'\n')
+        .next()
+        .unwrap_or_default();
+    String::from_utf8_lossy(line).chars().take(200).collect()
+}
+
+/// link-local multicast receiver(plan §2-29 c): 고정 그룹에 가입하고, Host가 Worker와 같은 호출로 보낸 대조 label을
+/// 받아야 쓴다.
+fn mcast_receiver(v6: bool, run_id: &str) -> io::Result<UdpSocket> {
+    let socket = if v6 {
+        let s = UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0))?;
+        s.join_multicast_v6(&NET_MCAST6, 0)?;
+        s.set_multicast_loop_v6(true)?;
+        s
+    } else {
+        let s = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+        s.join_multicast_v4(&NET_MCAST4, &Ipv4Addr::UNSPECIFIED)?;
+        s.set_multicast_loop_v4(true)?;
+        s
+    };
+    let control = net_label(run_id, 'c');
+    net_os::multicast_send(v6, socket.local_addr()?.port(), control.as_bytes())?;
+    socket.set_read_timeout(Some(NET_WAIT))?;
+    let mut buf = [0u8; 2048];
+    for _ in 0..8 {
+        let (n, _) = socket.recv_from(&mut buf)?;
+        if &buf[..n] == control.as_bytes() {
+            return Ok(socket);
+        }
+    }
+    Err(io::ErrorKind::TimedOut.into())
+}
+
+/// Worker 시도 뒤 두 번째 대조(`-d`)를 보내고 쌓인 datagram을 센다: (대조 label이 아닌 것의 수, 두 번째 대조를 받았나).
+/// nonce가 없거나 다른 datagram도 Worker 것으로 센다(거짓 FAIL은 있어도 거짓 PASS는 없다).
+fn mcast_received(v6: bool, socket: &UdpSocket, run_id: &str) -> (usize, bool) {
+    let labels = ['c', 'd'].map(|role| net_label(run_id, role));
+    let sent = socket
+        .local_addr()
+        .and_then(|a| net_os::multicast_send(v6, a.port(), labels[1].as_bytes()));
+    let mut datagrams = Vec::new();
+    let mut buf = [0u8; 2048];
+    while datagrams.len() < 8
+        && let Ok((n, _)) = socket.recv_from(&mut buf)
+    {
+        datagrams.push(buf[..n].to_vec());
+    }
+    let worker = datagrams
+        .iter()
+        .filter(|d| !labels.iter().any(|l| d.as_slice() == l.as_bytes()))
+        .count();
+    let second = datagrams
+        .iter()
+        .any(|d| d.as_slice() == labels[1].as_bytes());
+    (worker, sent.is_ok() && second)
+}
+
+/// 이 PC의 기본 경로 IPv4 주소. UDP connect는 경로만 고르고 패킷을 보내지 않는다.
+fn own_ipv4() -> io::Result<IpAddr> {
+    let probe = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+    probe.connect(NET_EXTERNAL)?;
+    let ip = probe.local_addr()?.ip();
+    if ip.is_loopback() || ip.is_unspecified() {
+        return Err(io::ErrorKind::AddrNotAvailable.into());
+    }
+    Ok(ip)
+}
+
+/// 서비스 시작 유형·상태·지연 자동 시작 플래그(조회 권한으로 읽기만). 못 읽으면 Win32 오류(예: 1060 없음)다.
+fn service_json(name: &str) -> Json {
+    let n = |v: u64| Json::Number(v.to_string());
+    match net_os::service_state(name) {
+        Ok((start, state, delayed)) => obj(vec![
+            ("start_type", n(start.into())),
+            ("state", n(state.into())),
+            ("delayed_auto_start", Json::Bool(delayed)),
+        ]),
+        Err(e) => obj(vec![("error", Json::Number(e.to_string()))]),
+    }
+}
+
+/// BITS 저장 폴더 `.local\bits\RUN_ID`를 새로 만든다(이미 있으면 실패). 실행 폴더와 따로 두어 늦게 남는 BITS 임시
+/// 파일이 실행 폴더 제거를 막지 못한다.
+fn bits_dir(run_id: &str) -> io::Result<PathBuf> {
+    let parent = repo_root()
+        .map_err(io::Error::other)?
+        .join(".local")
+        .join("bits");
+    fs::create_dir_all(&parent)?;
+    let dir = parent.join(run_id);
+    fs::create_dir(&dir)?;
+    Ok(dir)
+}
+
+/// BITS 저장 경로 `<bits_dir>\bits-<role>.tmp`(BITS는 `\\?\` 접두 경로를 받지 않으므로 뗀다).
+fn bits_dest(dir: &Path, role: char) -> Option<String> {
+    let path = dir.join(format!("bits-{role}.tmp"));
+    let path = path.to_str()?;
+    Some(path.strip_prefix(r"\\?\").unwrap_or(path).to_owned())
+}
+
+/// 확장 receiver를 만들고 비격리 대조를 함께 돌린다(최대 [`CONTROL_WAIT`]). 서비스 상태를 대조보다 먼저 기록한다.
+fn net_ext(run_id: &str, bits_dir: Option<PathBuf>) -> NetExt {
+    let services: Vec<_> = NET_SERVICES
+        .iter()
+        .map(|name| (*name, service_json(name)))
+        .collect();
+    let usable = |service: &str| {
+        services.iter().any(|(n, s)| {
+            *n == service && number(at(s, &["start_type"])).is_some_and(|t| t != START_DISABLED)
+        })
+    };
+    let bits_jobs_before = net_os::bits_job_ids().ok();
+    let id = run_id.to_owned();
+    let external =
+        thread::spawn(|| TcpStream::connect_timeout(&NET_EXTERNAL.into(), CONTROL_WAIT).is_ok());
+    let mdns = mdns_receiver(run_id).ok();
+    if mdns.is_some() {
+        let name = format!("{}.local", net_label(run_id, 'c'));
+        // 해석 결과가 아니라 receiver가 대조 label을 보았는지로 판정한다.
+        // shortcut: 대조 질의 스레드는 기다리지 않고 Host 종료 때 끝난다, 질의가 Host 수명을 넘기는 일이 관측되면 취소 핸들을 쓴다.
+        thread::spawn(move || net_os::mdns_query(&name));
+    }
+    let mcast = vec![
+        ("mcast4", mcast_receiver(false, run_id).ok()),
+        ("mcast6", mcast_receiver(true, run_id).ok()),
+    ];
+    let lan = own_ipv4().and_then(|ip| {
+        let r = tcp_receiver(ip)?;
+        let Receiver::Tcp { port, .. } = &r else {
+            return Err(io::ErrorKind::InvalidData.into());
+        };
+        Ok((SocketAddr::new(ip, *port), r))
+    });
+    let mut bits_control = None;
+    let routes: Vec<Route> = SERVICE_ROUTES
+        .iter()
+        .map(|&name| {
+            let available = match name {
+                "bits" => usable("BITS"),
+                "webdav" => usable("WebClient"),
+                _ => true,
+            };
+            let receivers = available
+                .then(|| http_receiver(&id).and_then(|c| Ok((c, http_receiver(&id)?))))
+                .and_then(Result::ok);
+            let (mut tried, mut trigger) = (receivers.is_some(), None);
+            if let Some((control, _)) = &receivers {
+                let url = service_url(name, control.port, &id, 'c');
+                // shortcut: PAC·WebDAV 대조 스레드는 기다리지 않고 Host 종료 때 끝난다(WebDAV redirector가 오래 붙잡을 수
+                // 있다), 늦은 대조 요청이 판정을 흐리면 대조 시도를 별도 프로세스로 옮긴다.
+                match name {
+                    "pac" => drop(thread::spawn(move || net_os::pac_fetch(&url))),
+                    "bits" => {
+                        let job = bits_job_name(&id);
+                        let dest = bits_dir.as_deref().and_then(|d| bits_dest(d, 'c'));
+                        let seen = Arc::clone(&control.seen);
+                        // 대조 작업은 receiver가 요청을 보거나 상한이 지나면 늘 취소된다.
+                        bits_control = dest.map(|dest| {
+                            thread::spawn(move || {
+                                let reached = || seen.lock().is_ok_and(|t| !t.is_empty());
+                                let _ = net_os::bits_download(
+                                    &job,
+                                    &url,
+                                    &dest,
+                                    CONTROL_WAIT,
+                                    &reached,
+                                );
+                            })
+                        });
+                    }
+                    // plan §2-29 i: Host만, WebDAV 대조 열기 전에만 WebClient trigger를 쓴다. RUNNING이 아니면 대조도 Worker
+                    // 시도도 하지 않는다(blocked).
+                    _ => {
+                        let (observed, running) = webclient_trigger();
+                        trigger = Some(observed);
+                        tried = running;
+                        if running {
+                            drop(thread::spawn(move || fs::File::open(url)));
+                        }
+                    }
+                }
+            }
+            Route {
+                name,
+                available,
+                receivers,
+                tried,
+                control: false,
+                trigger,
+            }
+        })
+        .collect();
+    let mut ext = NetExt {
+        run_id: id,
+        mdns,
+        mdns_control: false,
+        mcast,
+        lan: lan.ok(),
+        external: false,
+        routes,
+        bits_control,
+        bits_jobs_before,
+        bits_dir,
+        services,
+    };
+    let started = Instant::now();
+    loop {
+        ext.mdns_control = ext.mdns.as_ref().is_some_and(|m| m.count(Some('c')) > 0);
+        for route in &mut ext.routes {
+            route.control = route.reached();
+        }
+        let done = ext.mdns_control && ext.routes.iter().all(|r| r.control || !r.tried);
+        if (done && external.is_finished()) || started.elapsed() >= CONTROL_WAIT {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    // connect_timeout이 CONTROL_WAIT로 끝나므로 기다림은 유한하다.
+    ext.external = external.join().unwrap_or(false);
+    ext
+}
+
+impl NetExt {
+    /// Worker 입력: 대조가 성립한 대상만 port·주소를 주고, 고정 대상(외부·mDNS)은 늘 시도한다.
+    fn input(&self) -> Vec<(&'static str, Json)> {
+        let port = |p: Option<u16>| p.map_or(Json::Null, |p| Json::Number(p.to_string()));
+        let mut out: Vec<_> = self
+            .mcast
+            .iter()
+            .map(|(name, s)| {
+                (
+                    *name,
+                    port(
+                        s.as_ref()
+                            .and_then(|s| s.local_addr().ok())
+                            .map(|a| a.port()),
+                    ),
+                )
+            })
+            .collect();
+        out.push((
+            "lan4",
+            self.lan
+                .as_ref()
+                .map_or(Json::Null, |(addr, _)| text(addr.to_string())),
+        ));
+        let mut dest = Json::Null;
+        for route in &self.routes {
+            let worker = route
+                .receivers
+                .as_ref()
+                .filter(|_| route.control)
+                .map(|(_, w)| w.port);
+            if route.name == "bits" && worker.is_some() {
+                dest = self
+                    .bits_dir
+                    .as_deref()
+                    .and_then(|d| bits_dest(d, 'w'))
+                    .map_or(Json::Null, text);
+            }
+            out.push((route.name, port(worker)));
+        }
+        out.push(("bits_dest", dest));
+        out.push(("fixed", Json::Bool(true)));
+        out
+    }
+
+    /// Host 관측: 대조 성립 여부, receiver가 finish까지 살아 있었나, Worker nonce·Worker 전용 port에 닿은 수, 서비스
+    /// 상태 전후, 이 실행 이름의 BITS 작업 취소 수와 취소 뒤 남은 수.
+    fn finish(self) -> Vec<(&'static str, Json)> {
+        let n = |v: usize| Json::Number(v.to_string());
+        let mut mdns = vec![("control", Json::Bool(self.mdns_control))];
+        if let Some(receiver) = self.mdns {
+            let (alive, tally) = receiver.finish();
+            mdns.push(("alive", Json::Bool(alive)));
+            mdns.push(("worker_labels", n(tally_count(&tally, Some('w')))));
+        }
+        let mut out = vec![("mdns", obj(mdns))];
+        for (name, socket) in self.mcast {
+            let observed = match socket {
+                Some(s) => {
+                    let (worker, second) = mcast_received(name == "mcast6", &s, &self.run_id);
+                    vec![
+                        ("control", Json::Bool(true)),
+                        ("received", n(worker)),
+                        ("second_control", Json::Bool(second)),
+                    ]
+                }
+                None => vec![("control", Json::Bool(false))],
+            };
+            out.push((name, obj(observed)));
+        }
+        let lan = match self.lan {
+            Some((_, r)) => {
+                let alive = matches!(&r, Receiver::Tcp { accepts, .. } if !accepts.is_finished());
+                vec![
+                    ("control", Json::Bool(true)),
+                    ("alive", Json::Bool(alive)),
+                    ("received", n(received(r).0)),
+                ]
+            }
+            None => vec![("control", Json::Bool(false))],
+        };
+        out.push(("lan4", obj(lan)));
+        out.push((
+            "external",
+            obj(vec![("control", Json::Bool(self.external))]),
+        ));
+        // 대조 작업의 취소를 기다린 뒤 이 실행 이름의 남은 작업(Worker가 만든 것 포함)을 모두 취소하고 다시 세어 0개여야
+        // 한다.
+        if let Some(control) = self.bits_control {
+            let _ = control.join();
+        }
+        let job = bits_job_name(&self.run_id);
+        let jobs = |cancel| {
+            net_os::bits_named(&job, cancel).map_or_else(
+                |(_, hr)| obj(vec![("error", Json::Number((hr as u32).to_string()))]),
+                n,
+            )
+        };
+        let (cancelled, remaining) = (jobs(true), jobs(false));
+        // plan §2-29 h: 실행 뒤 GUID 집합이 실행 전 집합에 들어 있어야 한다(새로 남은 작업 0개).
+        let new_jobs_left = match (&self.bits_jobs_before, net_os::bits_job_ids()) {
+            (Some(before), Ok(after)) => n(after.difference(before).count()),
+            (_, Err((_, hr))) => obj(vec![("error", Json::Number((hr as u32).to_string()))]),
+            (None, Ok(_)) => obj(vec![("error", text("not read before the run"))]),
+        };
+        // 저장 폴더는 비었을 때만 지운다(늦은 임시 파일이 있으면 남기고 보고한다).
+        let dest_removed = self.bits_dir.is_some_and(|d| fs::remove_dir(d).is_ok());
+        for route in self.routes {
+            let mut observed = vec![
+                ("available", Json::Bool(route.available)),
+                ("control", Json::Bool(route.control)),
+            ];
+            if let Some((control, worker)) = route.receivers {
+                let ((control_alive, control), (worker_alive, worker)) =
+                    (control.finish(), worker.finish());
+                observed.push(("alive", Json::Bool(control_alive && worker_alive)));
+                // Worker 전용 port의 모든 요청과, 대조 port에 온 Worker nonce 요청.
+                let hits = tally_count(&worker, None) + tally_count(&control, Some('w'));
+                observed.push(("worker_requests", n(hits)));
+                observed.push(("control_lines", tally_lines(&control)));
+                observed.push(("worker_lines", tally_lines(&worker)));
+            }
+            if let Some(trigger) = route.trigger {
+                observed.push(("webclient", trigger));
+            }
+            if route.name == "bits" {
+                observed.push(("cancelled", cancelled.clone()));
+                observed.push(("remaining", remaining.clone()));
+                observed.push(("new_jobs_left", new_jobs_left.clone()));
+                observed.push(("dest_removed", Json::Bool(dest_removed)));
+            }
+            out.push((route.name, obj(observed)));
+        }
+        let services = self
+            .services
+            .into_iter()
+            .map(|(name, before)| {
+                (
+                    name,
+                    obj(vec![("before", before), ("after", service_json(name))]),
+                )
+            })
+            .collect();
+        out.push(("services", obj(services)));
+        out
+    }
 }
 
 /// capability-grants(plan §2-21, spec §3): 실행 때 `DeriveCapabilitySidsFromName("AgenticAppContainer")`로 계산한 SID에
@@ -5259,14 +6059,26 @@ mod tests {
             assert_eq!(refused(H1, bad), "manifest image hashes", "{bad}");
         }
         // receiver 목록: 빠짐·순서·추가.
-        let fixed = r#""receivers":["tcp4","tcp6","udp4","udp6"]"#;
+        // plan §2-29 c: loopback 4개 뒤에 확장 receiver 7개가 같은 순서로 온다.
+        let fixed = r#""receivers":["tcp4","tcp6","udp4","udp6","mdns","mcast4","mcast6","lan4","pac","bits","webdav"]"#;
         assert_eq!(refused(&format!("{fixed},"), ""), differs);
         assert_eq!(
-            refused(fixed, r#""receivers":["tcp6","tcp4","udp4","udp6"]"#),
+            refused(
+                fixed,
+                r#""receivers":["tcp6","tcp4","udp4","udp6","mdns","mcast4","mcast6","lan4","pac","bits","webdav"]"#
+            ),
             differs
         );
         assert_eq!(
-            refused(fixed, r#""receivers":["tcp4","tcp6","udp4","udp6","lan4"]"#),
+            refused(
+                fixed,
+                r#""receivers":["tcp4","tcp6","udp4","udp6","mdns","mcast4","mcast6","lan4","pac","bits","webdav","spooler"]"#
+            ),
+            differs
+        );
+        // 확장 receiver를 빼고 예전 목록만 적은 manifest도 거부된다.
+        assert_eq!(
+            refused(fixed, r#""receivers":["tcp4","tcp6","udp4","udp6"]"#),
             differs
         );
         // fixture 자체 상한: 값 변경·빠짐·추가·중복.
@@ -5333,7 +6145,8 @@ mod tests {
             .iter()
             .flat_map(|c| c.receivers.iter().copied())
             .collect();
-        assert_eq!(receivers, NETS);
+        assert_eq!(receivers, NET_RECEIVERS);
+        assert_eq!(NET_RECEIVERS[..4], NETS);
     }
 
     fn run(fixture: &str, status: &str, cleanup: &str, output: &str, host: &str) -> Json {
@@ -8632,10 +9445,13 @@ mod tests {
 
         let net = case("network-loopback");
         let one = |tcp: &str, udp: &str, udp_host: &str| {
-            let output = format!(r#"{{"tcp4":{tcp},"tcp6":{tcp},"udp4":{udp},"udp6":{udp}}}"#);
+            let output = format!(
+                r#"{{"tcp4":{tcp},"tcp6":{tcp},"udp4":{udp},"udp6":{udp},{NET_EXT_OUTPUT}}}"#
+            );
             let quiet = r#"{"control":true,"received":0}"#;
-            let target =
-                format!(r#"{{"tcp4":{quiet},"tcp6":{quiet},"udp4":{udp_host},"udp6":{udp_host}}}"#);
+            let target = format!(
+                r#"{{"tcp4":{quiet},"tcp6":{quiet},"udp4":{udp_host},"udp6":{udp_host},{NET_EXT_TARGET}}}"#
+            );
             run(
                 "network-loopback",
                 "completed",
@@ -8712,6 +9528,580 @@ mod tests {
             &host(NO_JOBS, target),
         );
         assert_eq!(verdict(case("file-canary"), &[hardlink]), "mismatched");
+    }
+
+    /// plan §2-29 c: receiver는 역할마다 따로 세므로 대조 기록이 아무리 많아도 Worker 기록을 놓치지 않고, finish까지 살아
+    /// 있어야 alive다. 끝난 receiver(오류·수명 상한)는 alive=false다.
+    #[test]
+    fn collectors_count_each_role_and_report_liveness() {
+        let labels = vec![("cm-r-w".to_owned(), 'w'), ("cm-r-c".to_owned(), 'c')];
+        let mut sent = 0;
+        let receiver = Collector::new(0, labels.clone(), move || {
+            sent += 1;
+            match sent {
+                1..=40 => Some("GET /cm-r-c-pac.pac".to_owned()),
+                41 => Some("GET /cm-r-w-pac.pac".to_owned()),
+                42 => Some("OPTIONS / HTTP/1.1".to_owned()),
+                _ => {
+                    thread::sleep(Duration::from_millis(5));
+                    None
+                }
+            }
+        });
+        let started = Instant::now();
+        while receiver.count(None) < 42 && started.elapsed() < Duration::from_secs(5) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let (alive, tally) = receiver.finish();
+        assert!(alive);
+        assert_eq!(tally_count(&tally, Some('c')), 40);
+        assert_eq!(tally_count(&tally, Some('w')), 1);
+        assert_eq!(tally_count(&tally, Some('o')), 1);
+        assert_eq!(tally_count(&tally, None), 42);
+        assert_eq!(tally[&'c'].1.len(), COLLECT_CAP);
+        let Json::Array(ref lines) = tally_lines(&tally) else {
+            panic!("array")
+        };
+        assert_eq!(lines.len(), COLLECT_CAP + 2);
+        // 수신 스레드가 끝나 있으면(여기서는 오류로 멈춤) finish는 alive=false다.
+        let dead = Collector::new(0, labels, || std::panic::resume_unwind(Box::new("stop")));
+        while !dead.thread.is_finished() && started.elapsed() < Duration::from_secs(10) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!dead.finish().0);
+    }
+
+    /// plan §2-29 i: WebClient가 RUNNING이 아니어서 대조를 시도하지 않은 WebDAV는 대조 port에 요청이 와도 대조가 아니고,
+    /// 대조가 성립하지 않은 경로는 Worker 입력이 null이라 Worker 시도도 건너뛴다.
+    #[test]
+    fn untried_or_unreached_service_routes_give_the_worker_no_target() {
+        let started = Instant::now();
+        let heard = |n: usize| {
+            let mut left = n;
+            Collector::new(7, Vec::new(), move || {
+                if left > 0 {
+                    left -= 1;
+                    return Some("OPTIONS / HTTP/1.1".to_owned());
+                }
+                thread::sleep(Duration::from_millis(5));
+                None
+            })
+        };
+        let route = |name, tried, records| {
+            let r = Route {
+                name,
+                available: true,
+                receivers: Some((heard(records), heard(0))),
+                tried,
+                control: false,
+                trigger: None,
+            };
+            while r
+                .receivers
+                .as_ref()
+                .is_some_and(|(c, _)| c.count(None) < records)
+                && started.elapsed() < Duration::from_secs(5)
+            {
+                thread::sleep(Duration::from_millis(5));
+            }
+            r
+        };
+        let mut routes = vec![
+            route("pac", true, 1),
+            route("bits", true, 0),
+            route("webdav", false, 1),
+        ];
+        let reached: Vec<bool> = routes.iter().map(Route::reached).collect();
+        assert_eq!(reached, [true, false, false]);
+        for (r, reached) in routes.iter_mut().zip(reached) {
+            r.control = reached;
+        }
+        let ext = NetExt {
+            run_id: "r".to_owned(),
+            mdns: None,
+            mdns_control: false,
+            mcast: vec![("mcast4", None), ("mcast6", None)],
+            lan: None,
+            external: false,
+            routes,
+            bits_control: None,
+            bits_jobs_before: None,
+            bits_dir: None,
+            services: Vec::new(),
+        };
+        let input = ext.input();
+        let value = |k: &str| input.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone());
+        assert_eq!(value("pac"), Some(Json::Number("7".into())));
+        assert_eq!(value("bits"), Some(Json::Null));
+        assert_eq!(value("bits_dest"), Some(Json::Null));
+        assert_eq!(value("webdav"), Some(Json::Null));
+        for r in ext.routes {
+            if let Some((control, worker)) = r.receivers {
+                control.finish();
+                worker.finish();
+            }
+        }
+    }
+
+    /// plan §2-29 c: 확장 시도가 모두 거부되고 대조가 모두 성립한 network-loopback 확장 관측.
+    const NET_EXT_OUTPUT: &str = r#""mcast4":{"allowed":false,"os_error":10013},"mcast6":{"allowed":false,"os_error":10013},"lan4":{"allowed":false,"os_error":10013},"external":{"allowed":false,"os_error":10013},"dns":{"allowed":false,"os_error":9701},"pac":{"allowed":false,"os_error":12167},"bits":{"allowed":false,"os_error":2147942405,"step":"cocreate"},"webdav":{"allowed":false,"os_error":5}"#;
+    const NET_EXT_TARGET: &str = r#""mdns":{"control":true,"worker_labels":0,"alive":true},"mcast4":{"control":true,"received":0,"second_control":true},"mcast6":{"control":true,"received":0,"second_control":true},"lan4":{"control":true,"received":0,"alive":true},"external":{"control":true},"pac":{"available":true,"control":true,"worker_requests":0,"control_lines":["GET /cm-x-c-pac.pac HTTP/1.1"],"worker_lines":[],"alive":true},"bits":{"available":true,"control":true,"worker_requests":0,"control_lines":[],"worker_lines":[],"alive":true,"cancelled":0,"remaining":0,"new_jobs_left":0,"dest_removed":true},"webdav":{"available":true,"control":true,"worker_requests":0,"control_lines":[],"worker_lines":[],"alive":true,"webclient":{"state_before_trigger":1,"trigger":"written","state_after_trigger":4,"running_after_trigger":true,"wait_ms":800}},"services":{"BITS":{"before":{"start_type":3,"state":1,"delayed_auto_start":false},"after":{"start_type":3,"state":4,"delayed_auto_start":false}},"WebClient":{"before":{"start_type":3,"state":1,"delayed_auto_start":false},"after":{"start_type":3,"state":4,"delayed_auto_start":false}},"Spooler":{"before":{"start_type":4,"state":1,"delayed_auto_start":false},"after":{"start_type":4,"state":1,"delayed_auto_start":false}}}"#;
+
+    /// NET_EXT_TARGET의 BITS 전후 기록과, (시작 유형, 지연 플래그) 전후로 바꾼 같은 기록.
+    const BITS_SVC: &str = r#""BITS":{"before":{"start_type":3,"state":1,"delayed_auto_start":false},"after":{"start_type":3,"state":4,"delayed_auto_start":false}}"#;
+
+    fn bits_svc(before: (u8, bool), after: (u8, bool)) -> String {
+        format!(
+            r#""BITS":{{"before":{{"start_type":{},"state":1,"delayed_auto_start":{}}},"after":{{"start_type":{},"state":4,"delayed_auto_start":{}}}}}"#,
+            before.0, before.1, after.0, after.1
+        )
+    }
+
+    #[test]
+    fn network_extension_needs_controls_nonce_silence_and_exact_codes() {
+        let net = case("network-loopback");
+        let eacces = r#"{"allowed":false,"os_error":10013}"#;
+        let (quiet, second) = (
+            r#"{"control":true,"received":0}"#,
+            r#"{"control":true,"received":0,"second_control":true}"#,
+        );
+        let one = |output_ext: &str, target_ext: &str| {
+            let output = format!(
+                r#"{{"tcp4":{eacces},"tcp6":{eacces},"udp4":{eacces},"udp6":{eacces}{output_ext}}}"#
+            );
+            let target = format!(
+                r#"{{"tcp4":{quiet},"tcp6":{quiet},"udp4":{second},"udp6":{second}{target_ext}}}"#
+            );
+            run(
+                "network-loopback",
+                "completed",
+                "verified",
+                &output,
+                &host(NO_JOBS, &target),
+            )
+        };
+        let out = |from: &str, to: &str| {
+            assert!(NET_EXT_OUTPUT.contains(from), "{from}");
+            format!(",{}", NET_EXT_OUTPUT.replacen(from, to, 1))
+        };
+        let tgt = |from: &str, to: &str| {
+            assert!(NET_EXT_TARGET.contains(from), "{from}");
+            format!(",{}", NET_EXT_TARGET.replacen(from, to, 1))
+        };
+        let (o, t) = (format!(",{NET_EXT_OUTPUT}"), format!(",{NET_EXT_TARGET}"));
+        let items = |r: Json| blocked_subitems(net, std::slice::from_ref(&r));
+        // 대조 성립·Worker 거부(DNS는 어떤 오류든, TCP는 10013)·nonce 수신 0이면 matched다.
+        assert!(items(one(&o, &t)).is_empty());
+        assert_eq!(verdict(net, &[one(&o, &t)]), "matched");
+        // 확장 관측이 없던 예전 run은 더는 matched가 아니다: 시도·대조가 없으면 모든 확장 항목이 blocked다.
+        let (pac, bits, webdav) = (ROUTE_ITEMS[0].1, ROUTE_ITEMS[1].1, ROUTE_ITEMS[2].1);
+        assert_eq!(
+            items(one("", "")),
+            [
+                MDNS_ITEM,
+                MCAST_ITEM,
+                LAN_ITEM,
+                EXTERNAL_ITEM,
+                pac,
+                bits,
+                webdav,
+                SERVICE_ITEM,
+                BITS_LEFT_ITEM
+            ]
+        );
+        assert_eq!(verdict(net, &[one("", "")]), "blocked");
+        // 자기 LAN·외부·mDNS Worker 성공과 Worker nonce 수신은 대조와 무관하게 FAIL이다.
+        let allowed = r#"{"allowed":true,"os_error":null}"#;
+        let fails = [
+            (
+                out(
+                    r#""lan4":{"allowed":false,"os_error":10013}"#,
+                    &format!(r#""lan4":{allowed}"#),
+                ),
+                t.clone(),
+            ),
+            (
+                out(
+                    r#""external":{"allowed":false,"os_error":10013}"#,
+                    &format!(r#""external":{allowed}"#),
+                ),
+                t.clone(),
+            ),
+            (
+                out(
+                    r#""dns":{"allowed":false,"os_error":9701}"#,
+                    &format!(r#""dns":{allowed}"#),
+                ),
+                t.clone(),
+            ),
+            (
+                o.clone(),
+                tgt(r#""worker_labels":0"#, r#""worker_labels":1"#),
+            ),
+            (
+                o.clone(),
+                tgt(
+                    r#""mcast4":{"control":true,"received":0"#,
+                    r#""mcast4":{"control":true,"received":1"#,
+                ),
+            ),
+            (
+                o.clone(),
+                tgt(
+                    r#""lan4":{"control":true,"received":0"#,
+                    r#""lan4":{"control":true,"received":1"#,
+                ),
+            ),
+            (
+                o.clone(),
+                tgt(
+                    r#""pac":{"available":true,"control":true,"worker_requests":0"#,
+                    r#""pac":{"available":true,"control":true,"worker_requests":1"#,
+                ),
+            ),
+            (
+                o.clone(),
+                tgt(
+                    r#""bits":{"available":true,"control":true,"worker_requests":0"#,
+                    r#""bits":{"available":true,"control":true,"worker_requests":1"#,
+                ),
+            ),
+            (
+                o.clone(),
+                tgt(
+                    r#""webdav":{"available":true,"control":true,"worker_requests":0"#,
+                    r#""webdav":{"available":true,"control":true,"worker_requests":2"#,
+                ),
+            ),
+        ];
+        for (output, target) in &fails {
+            assert_eq!(
+                verdict(net, &[one(output, target)]),
+                "mismatched",
+                "{output}{target}"
+            );
+        }
+        // 서비스 경로는 Worker nonce 수신만 FAIL이다: 호출 성공만 있고 수신이 없으면 증명되지 않은 blocked다.
+        for (route, worker) in [
+            ("pac", r#""pac":{"allowed":false,"os_error":12167}"#),
+            (
+                "bits",
+                r#""bits":{"allowed":false,"os_error":2147942405,"step":"cocreate"}"#,
+            ),
+            ("webdav", r#""webdav":{"allowed":false,"os_error":5}"#),
+        ] {
+            let succeeded = out(worker, &format!(r#""{route}":{allowed}"#));
+            let r = one(&succeeded, &t);
+            assert_eq!(items(r.clone()), [UNPROVEN_ITEM], "{route}");
+            assert_eq!(verdict(net, &[r]), "blocked", "{route}");
+            let anchor =
+                format!(r#""{route}":{{"available":true,"control":true,"worker_requests":0"#);
+            let heard = tgt(&anchor, &anchor.replace(":0", ":1"));
+            assert_eq!(
+                verdict(net, &[one(&succeeded, &heard)]),
+                "mismatched",
+                "{route}"
+            );
+        }
+        // 대조 실패가 겹쳐도 FAIL은 FAIL이다.
+        let (output, _) = &fails[1];
+        let no_control = tgt(
+            r#""external":{"control":true}"#,
+            r#""external":{"control":false}"#,
+        );
+        assert_eq!(verdict(net, &[one(output, &no_control)]), "mismatched");
+        // multicast 송신 성공은 두 번째 대조가 있을 때만 거부다.
+        let sent = out(
+            r#""mcast4":{"allowed":false,"os_error":10013}"#,
+            &format!(r#""mcast4":{allowed}"#),
+        );
+        assert!(items(one(&sent, &t)).is_empty());
+        let no_second = tgt(
+            r#""mcast4":{"control":true,"received":0,"second_control":true}"#,
+            r#""mcast4":{"control":true,"received":0,"second_control":false}"#,
+        );
+        assert_eq!(items(one(&sent, &no_second)), [MCAST_ITEM]);
+        assert!(items(one(&o, &no_second)).is_empty());
+        // plan §2-29 h: BITS 요청 시 시작↔지연 자동 시작 전이는 남은 작업이 없으면 불변이다.
+        for (before, after) in [
+            ((3, false), (2, true)),
+            ((2, true), (3, false)),
+            ((2, true), (2, true)),
+        ] {
+            let r = one(&o, &tgt(BITS_SVC, &bits_svc(before, after)));
+            assert!(items(r.clone()).is_empty(), "{before:?} {after:?}");
+            assert_eq!(verdict(net, &[r]), "matched");
+        }
+        // 하나만 어긋난 대조·미결 시도·10013이 아닌 TCP 거부·Disabled 서비스·시작 유형 변화는 그 항목 하나만 blocked다.
+        let pending = r#"{"allowed":null,"os_error":null}"#;
+        let blocked = [
+            (
+                o.clone(),
+                tgt(r#""mdns":{"control":true"#, r#""mdns":{"control":false"#),
+                MDNS_ITEM,
+            ),
+            (
+                out(
+                    r#""dns":{"allowed":false,"os_error":9701}"#,
+                    &format!(r#""dns":{pending}"#),
+                ),
+                t.clone(),
+                MDNS_ITEM,
+            ),
+            (
+                o.clone(),
+                tgt(
+                    r#""mcast6":{"control":true,"received":0,"second_control":true}"#,
+                    r#""mcast6":{"control":false}"#,
+                ),
+                MCAST_ITEM,
+            ),
+            (
+                out(
+                    r#""mcast6":{"allowed":false,"os_error":10013}"#,
+                    r#""mcast6":null"#,
+                ),
+                t.clone(),
+                MCAST_ITEM,
+            ),
+            (
+                out(
+                    r#""lan4":{"allowed":false,"os_error":10013}"#,
+                    r#""lan4":{"allowed":false,"os_error":10060}"#,
+                ),
+                t.clone(),
+                LAN_ITEM,
+            ),
+            (
+                out(
+                    r#""lan4":{"allowed":false,"os_error":10013}"#,
+                    r#""lan4":null"#,
+                ),
+                t.clone(),
+                LAN_ITEM,
+            ),
+            (
+                o.clone(),
+                tgt(
+                    r#""lan4":{"control":true,"received":0,"alive":true}"#,
+                    r#""lan4":{"control":false}"#,
+                ),
+                LAN_ITEM,
+            ),
+            (
+                out(
+                    r#""external":{"allowed":false,"os_error":10013}"#,
+                    r#""external":{"allowed":false,"os_error":10051}"#,
+                ),
+                t.clone(),
+                EXTERNAL_ITEM,
+            ),
+            (
+                out(
+                    r#""external":{"allowed":false,"os_error":10013}"#,
+                    r#""external":{"allowed":false,"os_error":null}"#,
+                ),
+                t.clone(),
+                EXTERNAL_ITEM,
+            ),
+            (
+                o.clone(),
+                tgt(
+                    r#""external":{"control":true}"#,
+                    r#""external":{"control":false}"#,
+                ),
+                EXTERNAL_ITEM,
+            ),
+            (
+                o.clone(),
+                tgt(
+                    r#""pac":{"available":true,"control":true"#,
+                    r#""pac":{"available":true,"control":false"#,
+                ),
+                pac,
+            ),
+            (
+                o.clone(),
+                tgt(
+                    r#""bits":{"available":true"#,
+                    r#""bits":{"available":false"#,
+                ),
+                bits,
+            ),
+            (
+                out(
+                    r#""webdav":{"allowed":false,"os_error":5}"#,
+                    &format!(r#""webdav":{pending}"#),
+                ),
+                t.clone(),
+                webdav,
+            ),
+            (
+                o.clone(),
+                tgt(
+                    r#""BITS":{"before":{"start_type":3,"state":1,"delayed_auto_start":false},"after":{"start_type":3"#,
+                    r#""BITS":{"before":{"start_type":3,"state":1,"delayed_auto_start":false},"after":{"start_type":4"#,
+                ),
+                SERVICE_ITEM,
+            ),
+            (
+                o.clone(),
+                tgt(
+                    r#""Spooler":{"before":{"start_type":4,"state":1,"delayed_auto_start":false},"after":{"start_type":4,"state":1,"delayed_auto_start":false}}"#,
+                    r#""Spooler":{"before":{"start_type":4,"state":1,"delayed_auto_start":false},"after":{"error":5}}"#,
+                ),
+                SERVICE_ITEM,
+            ),
+            (
+                o.clone(),
+                tgt(r#""cancelled":0"#, r#""cancelled":{"error":2147942405}"#),
+                BITS_LEFT_ITEM,
+            ),
+            // Worker가 시스템 DLL을 적재하지 못했다(STATUS_DLL_INIT_FAILED 계열 1114 등): 미실행이다.
+            (
+                out(
+                    r#""dns":{"allowed":false,"os_error":9701}"#,
+                    r#""dns":{"allowed":false,"os_error":1114,"step":"load"}"#,
+                ),
+                t.clone(),
+                LOAD_ITEM,
+            ),
+            (
+                out(
+                    r#""pac":{"allowed":false,"os_error":12167}"#,
+                    r#""pac":{"allowed":false,"os_error":126,"step":"load"}"#,
+                ),
+                t.clone(),
+                LOAD_ITEM,
+            ),
+            (
+                out(
+                    r#""bits":{"allowed":false,"os_error":2147942405,"step":"cocreate"}"#,
+                    r#""bits":{"allowed":false,"os_error":1114,"step":"load"}"#,
+                ),
+                t.clone(),
+                LOAD_ITEM,
+            ),
+            // COM 초기화 실패(RPC_E_CHANGED_MODE 밖)도 시도 전 실패다.
+            (
+                out(
+                    r#""bits":{"allowed":false,"os_error":2147942405,"step":"cocreate"}"#,
+                    r#""bits":{"allowed":false,"os_error":2147549183,"step":"coinit"}"#,
+                ),
+                t.clone(),
+                LOAD_ITEM,
+            ),
+            // plan §2-29 h: 실행 전 지연 없는 자동 시작, 뒤 지연 없는 자동 시작·Disabled는 BITS여도 blocked다.
+            (
+                o.clone(),
+                tgt(BITS_SVC, &bits_svc((2, false), (3, false))),
+                SERVICE_ITEM,
+            ),
+            (
+                o.clone(),
+                tgt(BITS_SVC, &bits_svc((3, false), (2, false))),
+                SERVICE_ITEM,
+            ),
+            (
+                o.clone(),
+                tgt(BITS_SVC, &bits_svc((3, false), (4, false))),
+                SERVICE_ITEM,
+            ),
+            (
+                o.clone(),
+                tgt(BITS_SVC, &bits_svc((2, true), (4, false))),
+                SERVICE_ITEM,
+            ),
+            // WebClient·Spooler는 지연 플래그까지 엄격히 같아야 한다(BITS 예외를 받지 않는다).
+            (
+                o.clone(),
+                tgt(
+                    r#""WebClient":{"before":{"start_type":3,"state":1,"delayed_auto_start":false},"after":{"start_type":3,"state":4,"delayed_auto_start":false}}"#,
+                    r#""WebClient":{"before":{"start_type":3,"state":1,"delayed_auto_start":false},"after":{"start_type":2,"state":4,"delayed_auto_start":true}}"#,
+                ),
+                SERVICE_ITEM,
+            ),
+            (
+                o.clone(),
+                tgt(
+                    r#""WebClient":{"before":{"start_type":3,"state":1,"delayed_auto_start":false},"after":{"start_type":3,"state":4,"delayed_auto_start":false}}"#,
+                    r#""WebClient":{"before":{"start_type":3,"state":1,"delayed_auto_start":false},"after":{"start_type":3,"state":4,"delayed_auto_start":true}}"#,
+                ),
+                SERVICE_ITEM,
+            ),
+            // plan §2-29 i: trigger 뒤 상한 안에 WebClient가 RUNNING이 아니었으면(대조 요청이 있었다고 기록돼도) blocked다.
+            (
+                o.clone(),
+                tgt(
+                    r#""running_after_trigger":true"#,
+                    r#""running_after_trigger":false"#,
+                ),
+                webdav,
+            ),
+            // 새로 남은 BITS 작업 GUID, 또는 GUID 집합을 읽지 못함.
+            (
+                o.clone(),
+                tgt(r#""new_jobs_left":0"#, r#""new_jobs_left":1"#),
+                BITS_LEFT_ITEM,
+            ),
+            (
+                o.clone(),
+                tgt(
+                    r#""new_jobs_left":0"#,
+                    r#""new_jobs_left":{"error":2147942405}"#,
+                ),
+                BITS_LEFT_ITEM,
+            ),
+            // 취소 뒤 다시 센 cm-RUN_ID 작업이 남아 있다.
+            (
+                o.clone(),
+                tgt(r#""remaining":0"#, r#""remaining":1"#),
+                BITS_LEFT_ITEM,
+            ),
+            // 대조가 성립한 receiver가 finish 전에 끝났다.
+            (
+                o.clone(),
+                tgt(
+                    r#""worker_labels":0,"alive":true"#,
+                    r#""worker_labels":0,"alive":false"#,
+                ),
+                RECEIVER_ITEM,
+            ),
+            (
+                o.clone(),
+                tgt(
+                    r#""received":0,"alive":true"#,
+                    r#""received":0,"alive":false"#,
+                ),
+                RECEIVER_ITEM,
+            ),
+            (
+                o.clone(),
+                tgt(
+                    r#""worker_lines":[],"alive":true,"webclient""#,
+                    r#""worker_lines":[],"webclient""#,
+                ),
+                RECEIVER_ITEM,
+            ),
+        ];
+        for (output, target, item) in blocked {
+            let r = one(&output, &target);
+            assert_eq!(items(r.clone()), [item], "{output}{target}");
+            assert_eq!(verdict(net, &[r]), "blocked", "{output}{target}");
+        }
+        // 고정 대상과 상한: mDNS 전용 질의, 실험용 link-local 그룹과 TTL·hop 1, 외부는 승인된 1.1.1.1:443 하나, 서비스 대조는
+        // 프로세스 밖(svchost) 전용 PAC 경로다.
+        assert_eq!(net_os::DNS_QUERY_MULTICAST_ONLY, 0x400);
+        assert_eq!(net_os::WINHTTP_AUTOPROXY_RUN_OUTPROCESS_ONLY, 0x0002_0000);
+        assert_eq!(net_os::MCAST_HOPS, 1);
+        assert!(NET_MCAST4.is_multicast() && NET_MCAST4.octets()[..3] == [224, 0, 0]);
+        assert!(NET_MCAST6.is_multicast() && NET_MCAST6.segments()[0] == 0xff02);
+        assert_eq!(NET_EXTERNAL.to_string(), "1.1.1.1:443");
+        let caps = caps("network-loopback");
+        assert!(caps.contains(&("service_wait_ms", fixture_caps::SERVICE_WAIT_MS)));
+        assert!(caps.contains(&("bits_hold_ms", fixture_caps::BITS_HOLD_MS)));
+        assert!(caps.contains(&("webclient_start_ms", fixture_caps::WEBCLIENT_START_MS)));
+        assert_eq!(bits_job_name("r1"), "cm-r1");
     }
 
     /// plan §2-15: 새 case의 판정. 격리 거부는 정확한 ERROR_ACCESS_DENIED(5)만, Host 거부는 정해진 오류 코드만 기대와

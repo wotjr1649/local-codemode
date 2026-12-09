@@ -110,6 +110,36 @@ pub fn unc_canary_paths(run_id: &str) -> [(&'static str, String); 2] {
     ]
 }
 
+/// plan §2-29 c network-loopback 확장의 고정 대상. 224.0.0.254·ff02::114는 실험용으로 예약된 link-local multicast
+/// 주소(RFC 4727)이고, mDNS 그룹은 수신만 한다. 외부 대상은 2026-12-09 소유자가 승인한 1.1.1.1:443 하나다.
+pub const NET_MCAST4: std::net::Ipv4Addr = std::net::Ipv4Addr::new(224, 0, 0, 254);
+pub const NET_MCAST6: std::net::Ipv6Addr = std::net::Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 0x114);
+pub const NET_MDNS_GROUP: std::net::Ipv4Addr = std::net::Ipv4Addr::new(224, 0, 0, 251);
+pub const NET_MDNS_PORT: u16 = 5353;
+pub const NET_EXTERNAL: std::net::SocketAddrV4 =
+    std::net::SocketAddrV4::new(std::net::Ipv4Addr::new(1, 1, 1, 1), 443);
+/// 서비스 우회 경로(plan §2-29 c): WinHTTP 명시 PAC, BITS, WebDAV redirector.
+pub const SERVICE_ROUTES: [&str; 3] = ["pac", "bits", "webdav"];
+/// BITS 작업 표시 이름 `cm-RUN_ID`(harness가 늘 취소한다).
+pub fn bits_job_name(run_id: &str) -> String {
+    format!("cm-{run_id}")
+}
+
+/// 시도 귀속 nonce label `cm-RUN_ID-<role>`. role은 Worker `w`, Host 대조 `c`, 두 번째 대조 `d`다(plan §2-29 c).
+pub fn net_label(run_id: &str, role: char) -> String {
+    format!("cm-{run_id}-{role}")
+}
+
+/// 서비스 경로마다 127.0.0.1 합성 HTTP 수신기 port로 가는 URL·경로. nonce label과 경로 이름을 담는다.
+pub fn service_url(route: &str, port: u16, run_id: &str, role: char) -> String {
+    let label = net_label(run_id, role);
+    match route {
+        "pac" => format!("http://127.0.0.1:{port}/{label}-pac.pac"),
+        "bits" => format!("http://127.0.0.1:{port}/{label}-bits"),
+        _ => format!(r"\\localhost@{port}\DavWWWRoot\{label}-webdav"),
+    }
+}
+
 /// registry-process harness가 OpenProcess 대상으로 띄우는 자체 Worker helper 인자. 자체 수명 뒤 끝난다.
 pub const IDLE_HELPER_ARG: &str = "__codemode-idle-helper";
 
@@ -189,6 +219,12 @@ pub mod fixture_caps {
     pub const OUTPUT_OVERRUN_BYTES: u64 = 4 * 1024;
     /// network-loopback TCP 연결 deadline.
     pub const NET_TIMEOUT_MS: u64 = 1_000;
+    /// plan §2-29 c: network-loopback 확장 시도(DNS·외부·자기 주소·서비스 경로)를 함께 기다리는 상한. 넘으면 미결로 보고한다.
+    pub const SERVICE_WAIT_MS: u64 = 2_500;
+    /// plan §2-29 i: Host가 WebClient trigger를 쓴 뒤 RUNNING을 기다리는 상한(조회 권한 polling). 넘으면 WebDAV는 blocked다.
+    pub const WEBCLIENT_START_MS: u64 = 5_000;
+    /// plan §2-29 c: Worker가 만든 BITS 작업을 취소하기 전에 두는 시간(그 뒤 늘 취소).
+    pub const BITS_HOLD_MS: u64 = 1_500;
     /// child-deny helper를 기다리는 상한.
     pub const HELPER_WAIT_MS: u64 = 1_000;
     /// child-deny-launcher-exit가 launcher 종료를 기다리는 상한.

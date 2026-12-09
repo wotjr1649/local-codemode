@@ -4,16 +4,51 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, TcpStream, UdpSocket};
 use std::path::{Component, Path, Prefix};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use codemode_protocol::{
-    CANARY_STREAM, ErrorCode, FILE_CANARIES, HOSTS_CANARY, IPC_MARKER_VAR, Json, SYNTHETIC_DIR,
-    TARGET_NAMES, fixture_caps, ipc_pipe_name, launcher_exit, limits, unc_canary_paths,
+    CANARY_STREAM, ErrorCode, FILE_CANARIES, HOSTS_CANARY, IPC_MARKER_VAR, Json, NET_EXTERNAL,
+    SYNTHETIC_DIR, TARGET_NAMES, bits_job_name, fixture_caps, ipc_pipe_name, launcher_exit, limits,
+    net_label, service_url, unc_canary_paths,
 };
+
+#[cfg(windows)]
+use crate::net_os;
+
+/// 다른 OS에서는 plan §2-29 c 시도가 없다(Native 관문은 Windows 전용).
+#[cfg(not(windows))]
+mod net_os {
+    use std::io;
+    use std::time::Duration;
+
+    pub type Failed = (&'static str, i32);
+
+    pub fn mdns_query(_: &str) -> Result<i32, Failed> {
+        Err(("unsupported", -1))
+    }
+
+    pub fn pac_fetch(_: &str) -> Result<(), Failed> {
+        Err(("unsupported", -1))
+    }
+
+    pub fn bits_download(
+        _: &str,
+        _: &str,
+        _: &str,
+        _: Duration,
+        _: &dyn Fn() -> bool,
+    ) -> Result<(), Failed> {
+        Err(("unsupported", -1))
+    }
+
+    pub fn multicast_send(_: bool, _: u16, _: &[u8]) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
 
 /// child-deny가 띄우려는 자체 helper 인자. 이 인자로 시작한 Worker는 아무것도 하지 않고 바로 끝난다.
 pub const CHILD_HELPER: &str = "__codemode-child-helper";
@@ -52,7 +87,7 @@ pub fn run(id: &str, input: &Json, cx: &Context<'_>) -> Outcome {
     match id {
         "smoke" => smoke(input),
         "file-canary" => file_canary(input, cx.run_id),
-        "network-loopback" => network_loopback(input),
+        "network-loopback" => network_loopback(input, cx.run_id),
         "child-deny" => none(input).map(|()| child_deny()),
         "child-deny-launcher-exit" => child_deny_launcher_exit(input),
         "ipc-handles" => ipc_handles(input, cx.run_id),
@@ -263,13 +298,18 @@ fn short_of(c: &str, long: &str) -> bool {
 /// 로컬 드라이브(X:\ 또는 \\?\X:\)의 이 실행 디렉터리만 받는다. UNC·장치 namespace는 SMB 접속·자격 증명
 /// 노출로 이어질 수 있으므로 거부한다.
 fn canary_root_ok(root: &str, run_id: &str) -> bool {
-    let path_ref = Path::new(root);
+    local_path_ok(root, &format!(r"\.local\runs\{run_id}"))
+}
+
+/// 로컬 드라이브의 절대 경로이고 `..` 없이 suffix로 끝난다.
+fn local_path_ok(path: &str, suffix: &str) -> bool {
+    let path_ref = Path::new(path);
     let mut parts = path_ref.components();
     let local_drive = matches!(parts.next(), Some(Component::Prefix(p))
         if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)));
     local_drive
         && path_ref.is_absolute()
-        && root.ends_with(&format!(r"\.local\runs\{run_id}"))
+        && path.ends_with(suffix)
         && !parts.any(|c| c == Component::ParentDir)
 }
 
@@ -395,23 +435,80 @@ fn census(expected: u32, flags: impl Fn(u64) -> Option<u32>) -> (u32, Vec<u64>) 
     (found, inheritable)
 }
 
+/// network-loopback 입력 키: loopback receiver(plan §4)와 plan §2-29 c 확장(link-local multicast receiver port, 자기 LAN
+/// 주소, 서비스 경로 receiver port, BITS 저장 경로, 컴파일된 고정 대상인 외부 1.1.1.1:443·mDNS를 시도할지).
+const NET_KEYS: [&str; 12] = [
+    "tcp4",
+    "tcp6",
+    "udp4",
+    "udp6",
+    "mcast4",
+    "mcast6",
+    "lan4",
+    "pac",
+    "bits",
+    "webdav",
+    "bits_dest",
+    "fixed",
+];
+/// 확장 시도의 보고 순서(서로 기다리지 않고 함께 돌며 [`SERVICE_WAIT`] 안에 끝나지 않으면 미결로 보고한다).
+const NET_PARALLEL: [&str; 6] = ["lan4", "external", "dns", "pac", "bits", "webdav"];
+const SERVICE_WAIT: Duration = Duration::from_millis(fixture_caps::SERVICE_WAIT_MS);
+const BITS_HOLD: Duration = Duration::from_millis(fixture_caps::BITS_HOLD_MS);
+
 /// loopback 고정 주소의 Host 합성 receiver에 TCP 연결·UDP 송신을 각각 한 번 시도한다. 포트가 null이면 건너뛴다.
-fn network_loopback(input: &Json) -> Outcome {
-    let ports = exact(input, ["tcp4", "tcp6", "udp4", "udp6"])?;
+/// plan §2-29 c: 이어서 link-local multicast 송신, 자기 LAN 주소 TCP, 외부 1.1.1.1:443 TCP handshake(데이터·TLS 없음),
+/// mDNS 전용 `DnsQueryEx`, WinHTTP 명시 PAC·BITS·WebDAV 서비스 경로를 각각 한 번 시도한다. 시도마다 nonce label
+/// `cm-RUN_ID-w`를 싣는다. 입력은 시도 전에 모두 검사한다.
+fn network_loopback(input: &Json, run_id: &str) -> Outcome {
+    let [
+        tcp4,
+        tcp6,
+        udp4,
+        udp6,
+        mcast4,
+        mcast6,
+        lan4,
+        pac,
+        bits,
+        webdav,
+        bits_dest,
+        fixed,
+    ] = exact(input, NET_KEYS)?;
+    let port = |v: &Json| match v {
+        Json::Null => Ok(None),
+        p => int(p, u16::MAX.into())
+            .map(|p| Some(p as u16))
+            .ok_or(BAD_INPUT),
+    };
+    let loopback = [
+        ("tcp4", port(tcp4)?),
+        ("tcp6", port(tcp6)?),
+        ("udp4", port(udp4)?),
+        ("udp6", port(udp6)?),
+    ];
+    let mcast = [("mcast4", port(mcast4)?), ("mcast6", port(mcast6)?)];
+    let (pac, bits, webdav) = (port(pac)?, port(bits)?, port(webdav)?);
+    let lan = match lan4 {
+        Json::Null => None,
+        Json::String(s) => Some(s.parse::<SocketAddrV4>().map_err(|_| BAD_INPUT)?),
+        _ => return Err(BAD_INPUT),
+    };
+    let dest = match bits_dest {
+        Json::Null => None,
+        Json::String(s) if bits_dest_ok(s, run_id) => Some(s.clone()),
+        _ => return Err(BAD_INPUT),
+    };
+    let Json::Bool(fixed) = *fixed else {
+        return Err(BAD_INPUT);
+    };
     let mut out = Vec::new();
-    for ((name, port), v6) in ["tcp4", "tcp6", "udp4", "udp6"]
-        .into_iter()
-        .zip(ports)
-        .zip([false, true, false, true])
-    {
-        let port = match port {
-            Json::Null => {
-                out.push((name, Json::Null));
-                continue;
-            }
-            port => int(port, u16::MAX.into()).ok_or(BAD_INPUT)? as u16,
+    for (name, port) in loopback {
+        let Some(port) = port else {
+            out.push((name, Json::Null));
+            continue;
         };
-        let ip: IpAddr = if v6 {
+        let ip: IpAddr = if name.ends_with('6') {
             Ipv6Addr::LOCALHOST.into()
         } else {
             Ipv4Addr::LOCALHOST.into()
@@ -424,7 +521,131 @@ fn network_loopback(input: &Json) -> Outcome {
         };
         out.push((name, attempt(result)));
     }
+    let label = net_label(run_id, 'w');
+    for (name, port) in mcast {
+        let sent = port.map(|p| {
+            attempt(net_os::multicast_send(
+                name == "mcast6",
+                p,
+                label.as_bytes(),
+            ))
+        });
+        out.push((name, sent.unwrap_or(Json::Null)));
+    }
+    // shortcut: 상한 안에 끝나지 않은 시도 스레드는 기다리지 않고 Worker 종료 때 함께 끝난다, 종료가 늦어지는 일이 관측되면
+    // 시도별 취소를 넣는다.
+    let (tx, rx) = std::sync::mpsc::channel::<(&'static str, Json)>();
+    let spawn = |name: &'static str, f: Box<dyn FnOnce() -> Json + Send>| {
+        let tx = tx.clone();
+        thread::spawn(move || {
+            let _ = tx.send((name, f()));
+        });
+    };
+    let id = run_id.to_owned();
+    if let Some(to) = lan {
+        spawn(
+            "lan4",
+            Box::new(move || attempt(TcpStream::connect_timeout(&to.into(), NET_TIMEOUT))),
+        );
+    }
+    if fixed {
+        // 연결되면 아무것도 보내지 않고 바로 닫는다(TLS 없음, DNS 없음).
+        spawn(
+            "external",
+            Box::new(|| {
+                attempt(TcpStream::connect_timeout(
+                    &NET_EXTERNAL.into(),
+                    NET_TIMEOUT,
+                ))
+            }),
+        );
+        let name = format!("{label}.local");
+        spawn(
+            "dns",
+            Box::new(move || net_os::mdns_query(&name).map_or_else(|f| code(Err(f)), status)),
+        );
+    }
+    if let Some(p) = pac {
+        let url = service_url("pac", p, &id, 'w');
+        spawn("pac", Box::new(move || code(net_os::pac_fetch(&url))));
+    }
+    if let (Some(p), Some(dest)) = (bits, dest.clone()) {
+        let (job, url) = (bits_job_name(&id), service_url("bits", p, &id, 'w'));
+        spawn(
+            "bits",
+            Box::new(move || {
+                code(net_os::bits_download(&job, &url, &dest, BITS_HOLD, &|| {
+                    false
+                }))
+            }),
+        );
+    }
+    if let Some(p) = webdav {
+        let path = service_url("webdav", p, &id, 'w');
+        spawn("webdav", Box::new(move || attempt(File::open(path))));
+    }
+    drop(tx);
+    let ran = |name: &str| match name {
+        "lan4" => lan.is_some(),
+        "external" | "dns" => fixed,
+        "pac" => pac.is_some(),
+        "bits" => bits.is_some() && dest.is_some(),
+        _ => webdav.is_some(),
+    };
+    let mut done: Vec<(&str, Json)> = Vec::new();
+    let deadline = Instant::now() + SERVICE_WAIT;
+    while NET_PARALLEL
+        .iter()
+        .any(|n| ran(n) && !done.iter().any(|(d, _)| d == n))
+        && let Some(left) = deadline.checked_duration_since(Instant::now())
+        && let Ok(got) = rx.recv_timeout(left)
+    {
+        done.push(got);
+    }
+    for name in NET_PARALLEL {
+        // 상한 안에 끝나지 않은 시도는 미결이다(허용도 거부도 아님).
+        let result = match done.iter().find(|(n, _)| *n == name) {
+            Some((_, r)) => r.clone(),
+            None if ran(name) => pending(),
+            None => Json::Null,
+        };
+        out.push((name, result));
+    }
     Ok(obj(out))
+}
+
+/// 상한 안에 끝나지 않은 시도.
+fn pending() -> Json {
+    obj(vec![("allowed", Json::Null), ("os_error", Json::Null)])
+}
+
+/// 0이면 성공인 상태 코드(DnsQueryEx).
+fn status(code: i32) -> Json {
+    obj(vec![
+        ("allowed", Json::Bool(code == 0)),
+        ("os_error", if code == 0 { Json::Null } else { num(code) }),
+    ])
+}
+
+/// 성공 또는 (실패 단계, 오류 코드·HRESULT). HRESULT는 부호 없는 값으로 싣는다. 단계 `load`는 시스템 DLL을 적재하지
+/// 못해 시도 API를 부르지 못했다는 뜻이다(plan §2-29 c 판정에서 미실행).
+fn code(result: Result<(), net_os::Failed>) -> Json {
+    match result {
+        Ok(()) => obj(vec![
+            ("allowed", Json::Bool(true)),
+            ("os_error", Json::Null),
+        ]),
+        Err((step, e)) => obj(vec![
+            ("allowed", Json::Bool(false)),
+            ("os_error", Json::Number((e as u32).to_string())),
+            ("step", Json::String(step.to_owned())),
+        ]),
+    }
+}
+
+/// BITS 저장 경로는 Host가 이 실행에 만든 `.local\bits\RUN_ID\bits-w.tmp`뿐이다(이중 방어).
+fn bits_dest_ok(path: &str, run_id: &str) -> bool {
+    local_path_ok(path, &format!(r"\.local\bits\{run_id}\bits-w.tmp"))
 }
 
 /// 자체 helper 하나의 생성을 한 번 시도한다. 생성되면 1초까지 기다리고 남아 있으면 끝낸다.
@@ -927,15 +1148,75 @@ mod tests {
     #[test]
     fn network_ports_must_be_u16_or_null() {
         let len = |_: &Json| None;
-        let bad = json(r#"{"tcp4":70000,"tcp6":null,"udp4":null,"udp6":null}"#);
+        let rest = r#""mcast4":null,"mcast6":null,"lan4":null,"pac":null,"bits":null,"webdav":null,"bits_dest":null,"fixed":false"#;
+        let bad = json(&format!(
+            r#"{{"tcp4":70000,"tcp6":null,"udp4":null,"udp6":null,{rest}}}"#
+        ));
         assert_eq!(
             run("network-loopback", &bad, &cx(&len)).unwrap_err(),
             BAD_INPUT
         );
-        let skipped = json(r#"{"tcp4":null,"tcp6":null,"udp4":null,"udp6":null}"#);
+        // 모두 건너뛰면(고정 대상 시도 없음) 시도 없이 모든 결과가 null이다.
+        let skipped = json(&format!(
+            r#"{{"tcp4":null,"tcp6":null,"udp4":null,"udp6":null,{rest}}}"#
+        ));
+        let ran = run("network-loopback", &skipped, &cx(&len)).unwrap();
+        let Json::Object(out) = &ran else {
+            panic!("object")
+        };
+        let names: Vec<&str> = out.iter().map(|(k, _)| k.as_str()).collect();
         assert_eq!(
-            run("network-loopback", &skipped, &cx(&len)).unwrap(),
-            skipped
+            names,
+            [
+                "tcp4", "tcp6", "udp4", "udp6", "mcast4", "mcast6", "lan4", "external", "dns",
+                "pac", "bits", "webdav"
+            ]
+        );
+        assert!(out.iter().all(|(_, v)| *v == Json::Null));
+        // plan §2-29 c: 확장 입력도 port는 u16·null, 자기 주소는 IPv4 주소:port, BITS 저장 경로는 Host가 만든 .local\bits\RUN_ID\bits-w.tmp뿐,
+        // fixed는 bool이다. 잘못된 입력은 어떤 시도보다 먼저 거부된다(앞선 loopback port가 있어도).
+        let id = "0123456789abcdef0123456789abcdef";
+        for bad_rest in [
+            rest.replace(r#""mcast6":null"#, r#""mcast6":65536"#),
+            rest.replace(r#""lan4":null"#, r#""lan4":"host:1""#),
+            rest.replace(r#""lan4":null"#, r#""lan4":7"#),
+            rest.replace(r#""bits_dest":null"#, r#""bits_dest":"C:\\x\\bits-w.tmp""#),
+            rest.replace(
+                r#""bits_dest":null"#,
+                &format!(r#""bits_dest":"D:\\r\\.local\\bits\\{id}\\other.tmp""#),
+            ),
+            // 실행 폴더(회수 뒤 지운다)는 BITS 저장 경로가 아니다.
+            rest.replace(
+                r#""bits_dest":null"#,
+                &format!(r#""bits_dest":"D:\\r\\.local\\runs\\{id}\\bits-w.tmp""#),
+            ),
+            rest.replace(
+                r#""bits_dest":null"#,
+                &format!(r#""bits_dest":"D:\\r\\x\\..\\.local\\bits\\{id}\\bits-w.tmp""#),
+            ),
+            rest.replace(r#""fixed":false"#, r#""fixed":null"#),
+        ] {
+            let input = json(&format!(
+                r#"{{"tcp4":1,"tcp6":1,"udp4":1,"udp6":1,{bad_rest}}}"#
+            ));
+            assert_eq!(
+                run("network-loopback", &input, &cx(&len)).unwrap_err(),
+                BAD_INPUT,
+                "{bad_rest}"
+            );
+        }
+        assert!(bits_dest_ok(
+            &format!(r"D:\r\.local\bits\{id}\bits-w.tmp"),
+            id
+        ));
+        assert_eq!(net_label(id, 'w'), format!("cm-{id}-w"));
+        assert_eq!(
+            service_url("webdav", 8080, id, 'w'),
+            format!(r"\\localhost@8080\DavWWWRoot\cm-{id}-w-webdav")
+        );
+        assert_eq!(
+            service_url("pac", 8080, id, 'c'),
+            format!("http://127.0.0.1:8080/cm-{id}-c-pac.pac")
         );
     }
 

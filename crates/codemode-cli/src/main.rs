@@ -5,6 +5,12 @@ mod conformance;
 mod doctor;
 #[cfg(windows)]
 mod latch;
+/// plan §2-29 c: Host 비격리 대조가 Worker 시도와 같은 OS 호출을 쓰도록 Worker의 선언 파일을 그대로 포함한다.
+#[cfg(windows)]
+#[path = "../../codemode-worker/src/net_os.rs"]
+mod net_os;
+#[cfg(windows)]
+mod webclient;
 
 fn main() -> ExitCode {
     // plan §2-25 b: 다른 어떤 일보다 먼저(모든 하위 명령) Host 토큰을 보고, 상승·고권한이면 강등한 자식만 돈다.
