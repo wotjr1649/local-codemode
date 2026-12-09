@@ -1,6 +1,6 @@
 # native-gate 요구사항과 범위
 
-승인됨(build 단계): 감사 16 승인 `2e40391`(§2-22까지), §2-23–§2-27(§2-26 c로 고친 §2-25 b, §2-27 a로 고친 §2-23 b·h(1) 순서 문구 포함) 승인(change.json, §2-27은 `7cb4d5d`), §2-27 구현 `d9b9125`. 2026-12-09 소유자 결정(intent §5)을 반영한 plan §2-28 개정과, 그것이 제자리에서 고친 §2-22 b·§2-23 f 문구는 함께 독립 감사와 재승인 전이며, 그 전에는 §2-28과 그 문구를 구현하지 않는다.
+승인됨(build 단계): 감사 16 승인 `2e40391`(§2-22까지), §2-23–§2-28(§2-26 c로 고친 §2-25 b, §2-27 a로 고친 §2-23 b·h(1) 순서 문구, §2-28이 고친 §2-22 b·§2-23 f 문구 포함) 승인(change.json, §2-27은 `7cb4d5d`, §2-28은 `b6e4153`), 구현 §2-27 `d9b9125`·§2-28 `0edfda0`. 2026-12-09 소유자 결정(intent §5)을 반영한 plan §2-29 개정은 독립 감사와 재승인 전이며, 그 전에는 §2-29를 구현하지 않는다.
 
 - 기준일 2026-12-08. 상세 계약은 [spec](spec.md), 파일·명령·순서는 [plan](plan.md), 진행 상태는 git 제외 `.work/devflow/native-gate.md`, 검토된 가린 검증 요약은 git 제외 증거 기록 `artifacts/native-gate/verification.md`이 소유한다.
 - 선행 ID [local-codemode-foundation](../local-codemode-foundation/intent.md)은 B-03b까지로 닫는다. 그 요구 R-01–R-16과 이후 단계 M1–M5는 그 문서에 남고, 이 ID는 Native 관문 부분만 넘겨받는다. 결정 요약은 [decisions](../../specs/decisions.md), IPC 계약은 [ipc-protocol](../../specs/ipc-protocol.md), Rust 규칙은 [workspace](../../specs/workspace.md)다.
@@ -46,7 +46,7 @@ B-04 전 조건은 사용자 조작이다: 하한 이상 Windows Update와 관�
 - E-04: 자기 canary·receiver·helper만 쓰고 자체 상한은 OS 제한보다 높되 PC에 무리 없는 유한값이다. 안전 상한·독립 관측/중단을 갖출 수 없는 시험은 BLOCKED다. 검증 중인 MXC/Job의 동작을 안전 전제로 삼지 않으며, fixture 자체 상한은 OS 강제 증거가 아니다.
 - 판정 상태는 `PASS / FAIL / BLOCKED / NOT_RUN / NOT_APPLICABLE`이다. 정책상 제외만 NOT_APPLICABLE, 환경 부족은 BLOCKED, 실행 없는 source review는 `document_checked`이고, 같은 binary/환경/입력/조건의 증거만 재사용한다.
 - E-05 오판 방지: OS 차단과 자체 상한 정지를 타임라인·OS 관측으로 구분한다. 자체 상한 정지, 제한 미초과 입력, 이미지·정책 읽기, 미시도 payload, 없는 대상·닫힌 receiver·관측 실패는 PASS가 아니며, 대조군 동작과 실제 시도가 관측되어야 한다.
-- E-06 결과: 세부 범위를 ledger로 남기고 실행한 부분만 PASS/FAIL로 판정한다. 실행 불가·관측 부족(안전한 IPv6/LAN/UNC 대조군, 관리자 권한 없는 외부 통신 관측, 생성 경쟁 독립 감독의 부재 포함)은 생략하지 않고 BLOCKED이며, 필수 세부 하나라도 미충족이면 Native 전체 미통과다. 임의 탈출 안전성은 주장하지 않는다.
+- E-06 결과: 세부 범위를 ledger로 남기고 실행한 부분만 PASS/FAIL로 판정한다. 필수 세부가 아닌 소유자 수용 남은 위험(2026-12-09 소유자 결정, spec §4 키 밖 한계, 이 목록뿐): (1) 미달 빌드의 Native 관측(N-01 "미달 빌드면 payload 전 거부" 세부는 C-04 경계 표와 Worker 전 `UnsupportedHost`를 내는 C-08로 판정), (2) 실제 SMB 파일 공유 UNC, (3) 실제 LAN 상대, (4) Spooler 경유 우회, (5) 관리자 권한이 필요한 sc 서비스 생성, (6) WDAC/AppLocker 정책이 켜진 상태의 동작. 에디션은 키가 아닌 기록 속성이다(2026-12-08 소유자 결정). 그 밖의 세부는 실행하지 않았으면 BLOCKED다(spec §8, plan §2-29). 실행 불가·관측 부족(안전한 IPv6/LAN/UNC 대조군, 관리자 권한 없는 외부 통신 관측, 생성 경쟁 독립 감독의 부재 포함)은 생략하지 않고 BLOCKED이며, 필수 세부 하나라도 미충족이면 Native 전체 미통과다. 임의 탈출 안전성은 주장하지 않는다.
 - E-07: 관문을 모두 통과해도 현재 PC의 임의 생성 코드 실행, 실제 모델 생성 코드, 제3자 실행, 공개 배포는 범위 밖이다. 행이 있는 P0 Ready도 생성 코드 실행을 허가하지 않는다.
 - 관리자 Host에서는 격리 밖 CLI·launcher가 관리자 권한으로 도는 위험이 남으며 제품은 이를 줄이지 않는다.
 - 다른 OS, JS, Gateway/Broker, 실제 MCP, N-10–N-12, 장비 구매·새 계정·추가 Sandbox는 이 ID 밖이다.
@@ -80,6 +80,14 @@ B-04 전 조건은 사용자 조작이다: 하한 이상 Windows Update와 관�
 - 2026-12-09 소유자 결정(콘솔 제어·lifecycle-fault): 모든 Host는 Ctrl-C·Ctrl-Break·창 닫기를 진행 중 실행의 user Cancel로 처리하고 실행이 없으면 곧 끝나며, 창 닫기의 OS 시간 한도 안에 확인되지 않은 회수는 Unknown으로 잠금 규칙을 따른다. 관리자·비상승 터미널의 손 Ctrl-C 확인은 소유자 실행 단계다. `lifecycle-fault`는 Release에 fault hook이 없어 늘 blocked인 "launcher 내부 창의 정확한 주입" 하위 항목만 행 예외·키 밖 한계이며, 표본 잔존·mismatched·다른 blocked는 N-05/N-07과 행을 막는다(spec §4, plan §2-26).
 - 2026-12-09 소유자 결정(N-02 hard link·ipc-handles 핸들 표, 읽기 전용 조사 뒤): `ro\d1\d2\canary.txt` 쓰기를 N-02 `ro` 예외에 더한다(상속 AAP 쓰기 ACE, 같은 조건). `ro\hardlink.txt` 쓰기는 같은 키에서 link 이름 deny(`ro\listed-hardlink.txt` 읽기·쓰기 5)와 Host 검사의 `ro\hardlink.txt` modifiable 나열이 PASS일 때만 예외다. hard link 쓰기는 재개방 집합 밖 데이터를 바꿀 수 있기 때문이다. ipc-handles 상속 핸들 세부는 StrictHandleCheck 때문에 Worker 자체 탐색 대신 Host가 비문서 `ProcessHandleInformation`으로 뜬 Worker 핸들 표와 비격리 대조로 판정하고, 확인할 수 없으면 blocked다(spec §4·§5·§9, plan §2-27).
 - 2026-12-09 소유자 결정(lifecycle-fault 표본 사유): 표본 Host가 사유를 남기지 않고 exit 3으로 끝난 표본이 있었으므로, controller가 표본 Host의 보고서 stdout을 상한 있게 받아 이미 가린 코드 수준 필드만 표본 기록에 옮기고, stderr는 고정 접두사 줄만 남긴다. 판정은 바꾸지 않는다(plan §2-28).
+- 2026-12-09 소유자 결정(B-06 초기 BLOCKED 해소): 초기 BLOCKED 항목마다 시험 규칙이나 남은 위험을 정한다.
+  - N-01 미달 빌드는 C-04 경계·C-08·행 키로 대신하는 남은 위험이다.
+  - N-02는 다른 볼륨·별칭·볼륨 GUID junction·UNC(IPC$ pipe)를 시험한다.
+  - N-03은 mDNS label·상대 없는 multicast·자기 LAN 주소·외부 1.1.1.1:443(대조는 handshake만)·WinHTTP/BITS/WebDAV 우회를 시험한다.
+  - N-04는 ShellExecuteEx·explorer Shell·Task Scheduler·WMI·GUI·클립보드(덮어쓰기 수용)·세션 전용 합성 자격 증명·DPAPI를 시험한다.
+  - N-09는 정책 지문을 행에 넣고 다르면 거부하며, Codex MXC 모드 `host-nested` 1회(소유자 실행)와 합성 `restricted-host`를 더한다.
+  - 실제 LAN 상대·SMB 파일 공유·Spooler·sc 서비스 생성·켜진 WDAC/AppLocker의 동작은 남은 위험이다.
+  - FAIL은 FAIL로 남고 새 예외는 없다(plan §2-29).
 - 2026-12-09 소유자 결정(상승 Host, 반드시 해결): `codemode.exe`는 진입 때 상승·고권한 토큰이면 자기 토큰의 제한 토큰(고권한 그룹 deny-only, 권한은 UAC 필터 토큰과 같은 다섯만, 무결성 Medium)으로 자신을 다시 띄우고, 강등이 안 되면 payload 전 거부한다. 근거는 MXC SDK가 launcher 토큰을 그대로 Worker 기반 토큰으로 쓰는 것이며, 셸·linked token 방식은 explorer 의존·UAC 꺼짐·Administrator Protection 때문에 버린다. 상승 세션 검증은 소유자 실행 case `elevated-host`다. 이 결정으로 열린 결정 "launcher 토큰 축소 여부"를 닫는다(spec §3, plan §2-25 b).
 - 열린 소유자 결정(생기면 UI 선택으로 묻는다): Host 사망 뒤 AppContainer 잔존이 확인되면 정리·설계 방법(실행 디렉터리의 `deny-list.txt` 잔존은 위 2026-12-09 결정으로 닫힘; 잔존 관측 뒤 정하며, 정해지기 전에는 lifecycle-fault FAIL이 N-05/N-07과 관문 행을 막는다), 공유 거부 잠금 이미지로 생성이 안 될 때의 잠금 방식, 외부 Job 구조가 실패할 때의 SDK 수정·대체 구조, 이 ID의 브랜치와 BASE.
 
