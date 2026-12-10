@@ -1,6 +1,6 @@
 # Plan: Docs consolidation and English transition
 
-Status: approved 2026-12-10 by owner (chat); sha256 a84ed9f6710b24ba8c0564e49d05dc655ab52a0a7c29f79386d4ab30e7b3f8fb
+Status: draft
 
 ## Goal
 
@@ -22,7 +22,8 @@ translate `docs/specs/` and README.md to English.
 5. Diff B, commit B: English `docs/specs/*.md` (9 files) and README.md, new README.ko.md, AGENTS.md Language and
    Commands example, workspace.md §4 and version line. Per spec R5.
 6. Review B: an independent reviewer compares each Korean source (the A2 tree) with its English text condition by
-   condition, security contracts first.
+   condition, security contracts first, checking negation, quantifiers, exceptions, subjects, timing and units, and
+   README.ko.md against README.md.
 7. Close: move this change to `docs/changes/archive/docs-consolidation/` with the last commit.
 
 Roles: Claude writes diffs A and B. Codex (a separate pane, fresh context for each task) runs the design audit and
@@ -35,27 +36,43 @@ Base `main` at `5eb93ae`; branch `docs-consolidation`; no worktree. Commit, push
 ## Inputs and conditions
 
 - The archive at commit `5eb93aef25581c80fcaf55d017db66b517a70fff` is the only source for moved content.
-- Analysis inputs (ignored): `.work/docs-consolidation-codex-analysis.md`, `.work/docs-consolidation-codex-analysis-2.md`.
+- Analysis and audit inputs (ignored): `.work/docs-consolidation-codex-analysis.md`,
+  `.work/docs-consolidation-codex-analysis-2.md`, `.work/docs-consolidation-design-audit.md`.
 - No Rust, `.cargo`, Cargo, script or fixture change, so the three cargo commands, Native, regate and Worker runs are
   not part of this plan.
 
 ## Commands and expected assertions
 
-- `node .work/devflow/linkcheck.mjs README.md README.ko.md AGENTS.md docs/specs/*.md docs/changes/docs-consolidation/*.md`
-  after A2 and after B: last line `fails=0` (README.ko.md only after B).
-- `rg -n "changes/archive/" README.md README.ko.md AGENTS.md docs/specs`: only convention text and links starting with
-  `https://github.com/wotjr1649/local-codemode/blob/5eb93aef25581c80fcaf55d017db66b517a70fff/`.
+Commands run in pwsh 7 from the repository root. Helpers take explicit file lists (no glob expansion), so lists are
+built in PowerShell and their length is checked.
+
+- File list after A2: `$f = @('README.md','AGENTS.md') + @(Get-ChildItem docs/specs/*.md, docs/changes/docs-consolidation/*.md | Resolve-Path -Relative)`;
+  `$f.Count` is 14 (9 specs, 3 change documents). After B, add `README.ko.md`: 15. After close, use the change's
+  archive path instead.
+- `node .work/devflow/linkcheck.mjs @f`: last line `fails=0`. It does not check scheme URLs, so also
+  `node .work/devflow/doc-tokens.mjs pinned @f`: `pinned bad=0` (every pinned path exists at the pinned commit).
+- `git grep -n -E "changes/archive/(direction-docs|local-codemode-foundation|maint-2026-12|native-gate|run-code-fixes|run-code-slice)" -- "*.md"`:
+  only the convention text, this change's own documents and links starting with
+  `https://github.com/wotjr1649/local-codemode/blob/5eb93aef25581c80fcaf55d017db66b517a70fff/`; each hit is
+  classified in the review, since the search cannot tell them apart.
 - `rg -n "plan §|intent §|spec §" docs/specs`: only the workspace §5 pinned-history line.
 - `git ls-files docs/changes/archive` after A2: no path under the six old folders.
-- `node .work/devflow/doc-tokens.mjs defined docs/specs` (new ignored helper): every N-, E-, R- and C-ID used is
-  defined by an anchor or a table's first column; exit 0.
-- `node .work/devflow/doc-tokens.mjs compare <A2 commit> docs/specs README.md` after B: per file, equal sets of IDs,
-  error codes, inline code spans and non-anchor link targets; exit 0. README.ko.md is compared with README.md the same
-  way.
-- `rg -n "[가-힣]" docs/specs README.md` after B: no match.
-- `git diff --stat main...docs-consolidation`: only `docs/`, README.md, README.ko.md and AGENTS.md.
-- Each commit runs the pre-commit hook (`scripts/privacy-check.ps1`) and it passes; no `--no-verify`.
-- `node <devflow>/scripts/devflow-check.cjs approval docs/changes/docs-consolidation/*.md`: all `approved` before step 2.
+- `node .work/devflow/doc-tokens.mjs selftest`: `selftest ok`, run before relying on the helper.
+- `node .work/devflow/doc-tokens.mjs defined docs/specs`: `all used IDs defined` (an N-, E-, R-, C- or D-ID counts
+  as defined by an `<a id>` anchor or a table row starting with it; whether the definition is right is Review A's job).
+- `node .work/devflow/doc-tokens.mjs compare <A2 commit> @specs README.md` after B, where `@specs` lists the nine
+  spec files: `compared=10, differing=0`; a missing baseline is an error. Categories: IDs, ALL-CAPS status words and
+  codes, CamelCase identifiers, inline code spans, fenced code lines, link paths without fragments, and numbers.
+  `node .work/devflow/doc-tokens.mjs pair README.md README.ko.md`: `pair equal`.
+- `rg -n "[가-힣]" docs/specs README.md` after B: no match. README.ko.md section structure and meaning are compared
+  by hand in Review B.
+- `git diff --stat main...docs-consolidation` plus `git status --short` (empty): only `docs/`, README.md, README.ko.md
+  and AGENTS.md changed, nothing uncommitted.
+- Each commit runs the pre-commit hook (`scripts/privacy-check.ps1`) and it passes; no `--no-verify`. The hook does
+  not detect build numbers, hash prefixes, timings or service states, so the writer reads every diff for them before
+  committing.
+- The devflow `approval` helper (`devflow-check.cjs` in the installed devflow skill) on the three document paths
+  named one by one: all `approved` before step 2.
 
 ## CI
 
