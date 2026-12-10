@@ -1,6 +1,6 @@
 # Spec: Docs consolidation and English transition
 
-Status: draft
+Status: approved 2026-12-10 by owner (chat); sha256 c1e90cec11333800fb5fc8366d8d3c9bfd84bd8fba11e4e19454e190dde8268b
 
 ## Goal
 

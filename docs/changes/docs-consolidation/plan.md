@@ -1,6 +1,6 @@
 # Plan: Docs consolidation and English transition
 
-Status: draft
+Status: approved 2026-12-10 by owner (chat); sha256 3a8caa19d5f1e22f80205c82cbd2dd47cf06b651dc5dc311d80acfbf0061930d
 
 ## Goal
 
