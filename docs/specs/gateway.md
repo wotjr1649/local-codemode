@@ -1,146 +1,146 @@
-# Gateway·Broker 설계 입력
+# Gateway and Broker design inputs
 
-- 이 문서는 아직 구현하지 않은 Gateway·Broker(M2 이후)의 설계 입력이며 어떤 실행 권한도 주지 않는다. 해당 M2·M3 change spec이 다시 기술하고 승인한다(M4·M5 입력은 그 단계의 change spec이 다시 기술한다). 이 문서만으로 구현·실제 MCP 연결·실행 범위가 늘지 않는다.
-- 현재 결정과 계약이 이 문서보다 앞선다: [D-5](decisions.md#d-5), [D-9](decisions.md#d-9)–[D-12](decisions.md#d-12), [product §3–§6](product.md#3-단계). M2 전까지는 [run-code §4](run-code.md#4-mock-broker-등록인가)(Mock Broker는 cli 안)와 IPC v1([ipc-protocol](ipc-protocol.md))이 유효하다. Gateway는 library crate `codemode-gateway`의 별도 실행 파일 `codemode-gateway.exe`이고, 관문 core `codemode.exe`와는 버전 있는 좁은 중계 계약으로만 통신한다([D-11](decisions.md#d-11)).
+- This document is design input for the Gateway and Broker (M2 and later), which are not implemented yet, and it grants no authority to run anything. The owning M2 or M3 change spec restates and approves it (the change spec of that stage restates M4 and M5 inputs). This document alone does not widen implementation, real MCP connections or execution scope.
+- Current decisions and contracts take precedence over this document: [D-5](decisions.md#d-5), [D-9](decisions.md#d-9)–[D-12](decisions.md#d-12), [product §3–§6](product.md#3-stages). Until M2, [run-code §4](run-code.md#4-mock-broker-registration-and-authorization) (the Mock Broker is inside cli) and IPC v1 ([ipc-protocol](ipc-protocol.md)) remain in effect. The Gateway is a separate executable `codemode-gateway.exe` of the library crate `codemode-gateway`, and it communicates with the gate core `codemode.exe` only through a narrow, versioned relay contract ([D-11](decisions.md#d-11)).
 
-## 1. 실행 모드
+## 1. Execution modes
 
-- Gateway는 여러 프로젝트와 MCP 서버가 재사용하는 로컬 MCP 서버이며 개별 프로젝트나 downstream MCP 서버의 수정·Code Mode 구현을 요구하지 않는다([R-01](product.md#r-01)). Host 연결은 stdio이고 상주 서비스·웹 관리 서버는 만들지 않는다.
-- 세션마다 코드 실행 소유자는 정확히 하나다. Host 내장 Code Mode(Claude Code·Codex)와 이 제품의 `run_code` 가운데 하나만 활성이어야 한다([D-5](decisions.md#d-5), [R-16](product.md#r-16)).
+- The Gateway is a local MCP server that many projects and MCP servers reuse, and it does not require individual projects or downstream MCP servers to be modified or to implement Code Mode ([R-01](product.md#r-01)). The Host connection is stdio, and no resident service or web admin server is built.
+- Each session has exactly one code-execution owner. Exactly one of Host built-in Code Mode (Claude Code, Codex) and this product's `run_code` must be active ([D-5](decisions.md#d-5), [R-16](product.md#r-16)).
 
-| 모드 | 공개 도구 | 생성 코드 실행 | 보안 주장 | 배포 조건 |
+| Mode | Public tools | Generated-code execution | Security claim | Deployment condition |
 |---|---|---|---|---|
-| G(기본) | `search_tools(query, cursor)`, `get_tool_definition(server_id, tool_id)`, `run_code(code, input)` 정확히 셋 | 새 Native Worker([native-gate](native-gate.md)) | Worker 격리는 관문 인정표 행(N-01–N-09, [native-gate §8](native-gate.md#8-수용-시험과-남은-위험))이 있는 조합에서만, Broker 인가는 [N-10](#n-10) PASS 뒤에만 | Host 내장 Code Mode OFF. 같은 downstream 서버를 Host에 직접 등록하지 않음 |
-| H(선택, 사용자 설정) | Broker가 인가한 downstream 도구를 도구마다 개별 MCP 도구로. `run_code` 없음. `search_tools`·`get_tool_definition`은 M2 spec 개정·감사 전까지 노출하지 않음(§7 10) | 제품은 실행하지 않음. Worker 없음. 결과는 Host 코드로 흐름 | 코드 격리 주장 없음. Broker 인가·자격 증명 보관·요청별 예산만([N-10](#n-10)) | Host 내장 Code Mode ON 전제. 꺼져 있으면 Host가 Broker-direct 도구를 직접 호출하며 이는 허용·인가되지만 H 측정·주장에서 뺌. 같은 downstream 서버를 Host에 직접 등록하지 않음 |
-| X(보류) | Codex `direct_only_tool_namespaces`로 G와 Host Code Mode를 섞는 방식 | — | — | 해당 Codex 기능이 안정될 때까지 보류하고, 안정된 뒤 다시 검토 |
+| G (default) | Exactly three: `search_tools(query, cursor)`, `get_tool_definition(server_id, tool_id)`, `run_code(code, input)` | A new Native Worker ([native-gate](native-gate.md)) | Worker isolation only for combinations that have a gate acceptance table row (N-01–N-09, [native-gate §8](native-gate.md#8-acceptance-tests-and-residual-risks)); Broker authorization only after [N-10](#n-10) PASS | Host built-in Code Mode OFF. The same downstream server is not registered directly with the Host |
+| H (optional, user setting) | Each downstream tool the Broker authorized, as its own MCP tool. No `run_code`. `search_tools` and `get_tool_definition` are not exposed until the M2 spec is revised and audited (§7 10) | The product runs nothing. No Worker. Results flow into Host code | No code-isolation claim. Only Broker authorization, credential custody and per-request budgets ([N-10](#n-10)) | Assumes Host built-in Code Mode ON. If it is off, the Host calls Broker-direct tools directly; this is allowed and authorized but is excluded from H measurements and claims. The same downstream server is not registered directly with the Host |
+| X (on hold) | Mixing G and Host Code Mode through Codex `direct_only_tool_namespaces` | — | — | On hold until that Codex feature is stable; reviewed again after it is stable |
 
-- 한 세션에서 G와 H 도구 집합을 함께 노출하지 않는다. 모드는 세션 중 바뀌지 않으며, 모드 때문에 tools 변경 알림(listChanged)을 보내지 않는다.
-- 어느 모드에도 Broker를 거치지 않는 경로는 없다. H의 Broker-direct 도구는 G와 같은 Broker 판정 함수(§2)와 요청별 admission·예산(§3)을 쓴다. Broker를 우회하는 passthrough는 만들지 않으며 이후 추가하는 경로도 공통 Broker를 거친다.
-- 배포 조건은 제품이 강제할 수 없다. doctor는 확인할 수 있는 범위에서 경고하고 확인하지 못한 항목은 `UNVERIFIED`로 보고한다. Host에 같은 서버가 직접 등록되면 그 경로의 호출에는 Broker 보장이 없다.
-- G에서 Host 내장 Code Mode가 켜져 있으면 Host 코드가 `run_code`를 부르는 중첩이 된다. Worker 보장은 약해지지 않지만 배포 조건 위반이며, 그 결과를 G 측정·주장에 쓰지 않는다.
-- H에서는 Worker를 만들지 않으므로 Worker 격리([native-gate](native-gate.md))가 해당하지 않는다.
+- A session must not expose the G and H tool sets together. The mode does not change during a session, and no tools change notification (listChanged) is sent because of the mode.
+- No mode has a path that bypasses the Broker. H's Broker-direct tools use the same Broker decision function (§2) and per-request admission and budgets (§3) as G. No passthrough that bypasses the Broker is built, and any path added later also goes through the common Broker.
+- The product cannot enforce the deployment conditions. doctor warns within what it can verify and reports items it could not verify as `UNVERIFIED`. If the same server is registered directly with the Host, calls on that path have no Broker guarantee.
+- In G, if Host built-in Code Mode is on, Host code calls `run_code`, which is nesting. The Worker guarantees do not weaken, but it violates the deployment conditions, and its results are not used for G measurements or claims.
+- H creates no Worker, so Worker isolation ([native-gate](native-gate.md)) does not apply.
 
-**모드 선택.**
+**Mode selection.**
 
-- 모드는 신뢰된 사용자 수준 설정(프로필)의 단일 값이며 기본은 G다. 프로젝트 파일·`.mcp.json` 실행 인자·환경 변수·도구 출력·Worker는 모드를 정하거나 바꿀 수 없다. 실행 인자와 환경 변수는 설정값과 대조하는 힌트로만 쓴다.
-- 프로필의 필드·위치·schema(기대 Host 포함)와 한 Gateway를 여러 Host가 함께 쓸 때의 처리는 M2에서 정한다(§7 12).
-- 환경 변수 힌트는 프로세스 시작 때 한 번 대조한다. clientInfo는 그것을 실은 모든 요청에서 대조하며, 불일치면 거부하고 없으면 `UNVERIFIED`다. MCP 세대는 [product §4](product.md#4-mcp-버전-원칙)와 §9를 따른다.
+- The mode is a single value in a trusted user-level setting (profile), and the default is G. Project files, `.mcp.json` launch arguments, environment variables, tool output and the Worker cannot set or change the mode. Launch arguments and environment variables are used only as hints checked against the setting.
+- The profile's fields, location and schema (including the expected Host), and the handling when several Hosts share one Gateway, are decided in M2 (§7 12).
+- Environment-variable hints are checked once at process start. clientInfo is checked on every request that carries it; a mismatch is refused, and an absent value is `UNVERIFIED`. The MCP generation follows [product §4](product.md#4-mcp-version-principles) and §9.
 
-| 힌트 대조 결과 | 처리 |
+| Hint check result | Handling |
 |---|---|
-| 확정적 모순: G인데 `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1`을 상속함, 또는 clientInfo의 Host 이름이 프로필의 Host와 다름 | 시작(clientInfo는 그 요청)을 거부한다. 거부 메시지는 원인 변수와 해결 방법(shell 환경이나 사용자 설정에서 그 변수를 지우기, 또는 프로필을 H로 바꾸기)을 적는다. 이 규칙은 아래 알려진 오탐을 감수한다(소유자 결정) |
-| 힌트 없음 | doctor가 `UNVERIFIED`로 보고하고 Gateway는 진행한다 |
-| 힌트 일치 | 진행한다. 일치는 권한을 주지 않으며 배포 조건 충족의 증명도 아니다 |
+| Definite contradiction: G but `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1` is inherited, or the Host name in clientInfo differs from the profile's Host | Refuse the start (for clientInfo, that request). The refusal message names the causing variable and the fix (remove that variable from the shell environment or the user settings, or change the profile to H). This rule accepts the known false positives below (owner decision) |
+| No hint | doctor reports `UNVERIFIED` and the Gateway proceeds |
+| Hints match | Proceed. A match grants no permission and does not prove that the deployment conditions are met |
 
-| Host | 볼 수 있는 힌트 | 알려진 오탐·미탐 |
+| Host | Visible hints | Known false positives and false negatives |
 |---|---|---|
-| Claude Code | stdio MCP 서버에 사용자 shell 환경을 기본으로 넘기므로 `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE`와 `CLAUDECODE`가 보일 수 있다. clientInfo는 Host가 스스로 신고한 값이다 | 오탐(값이 `1`이어도 Host Code Mode가 꺼진 경우): managed 설정의 `0`과 shell의 `1`이 함께 있음; `REPL` deny 규칙, `--disallowedTools REPL`, `--restricted`; 지원하지 않는 모델이나 표면(VS Code 패널, Desktop 앱, 비대화형 실행). 미탐: `~/.claude/settings.json`의 env에서만 켠 값(MCP 자식 프로세스에 전달되는지 UNVERIFIED); `CLAUDE_CODE_MCP_ALLOWLIST_ENV=1`이 그 변수를 걸러냄 |
-| Codex | 공개 소스 rust-v0.174.0 분석 기준: stdio 서버 환경을 비운 뒤 `DEFAULT_ENV_VARS` 허용 목록, `mcp_servers.<id>.env_vars`로 지정한 변수, `mcp_servers.<id>.env` 값, CA 관련 변수만 넣고 상속 불가 변수를 제거하므로 모드 힌트가 없다. clientInfo는 `codex-mcp-client`로 신고한다 | 환경 변수 힌트 없음. 실제 동작은 §9에서 관측한다 |
+| Claude Code | It passes the user's shell environment to stdio MCP servers by default, so `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE` and `CLAUDECODE` can be visible. clientInfo is a value the Host reports about itself | False positives (Host Code Mode is off even though the value is `1`): managed settings `0` together with shell `1`; a `REPL` deny rule, `--disallowedTools REPL`, `--restricted`; an unsupported model or surface (VS Code panel, Desktop app, non-interactive run). False negatives: a value turned on only in the env of `~/.claude/settings.json` (whether it reaches MCP child processes is UNVERIFIED); `CLAUDE_CODE_MCP_ALLOWLIST_ENV=1` filters that variable out |
+| Codex | Based on analysis of the public source rust-v0.174.0: it clears the stdio server environment, then adds only the `DEFAULT_ENV_VARS` allowlist, the variables named in `mcp_servers.<id>.env_vars`, the values of `mcp_servers.<id>.env` and CA-related variables, and removes non-inheritable variables, so there is no mode hint. clientInfo reports `codex-mcp-client` | No environment-variable hint. The actual behavior is observed in §9 |
 
-## 2. 서버 등록·인가
+## 2. Server registration and authorization
 
-- **등록:** 신뢰된 사용자/Host 설정에서만 서버 ID, 실행 이미지/인자 또는 원격 origin/허용 redirect, 계정/tenant/자격 증명 범위와 도구별 허용 대상을 등록한다. 저장소·Worker·MCP 응답은 서버를 덮거나 권한을 더할 수 없다([R-08](product.md#r-08)). 프로젝트의 임의 설정 파일을 탐색해 실행하거나 도구 결과의 endpoint·명령을 따라가지 않는다. 기존 MCP 프로세스의 시작 자체가 사용자 권한 실행이므로 시작 전에 구성의 출처와 승인 범위를 검증한다. 합성 서버도 고정 로컬 등록과 허용 목록 인가를 거친다([product §3](product.md#3-단계)).
-- **자격 증명:** Gateway만 소유하며([D-11](decisions.md#d-11)) Worker·코드·동적 정의·로그에 넣지 않는다.
-- **교집합 규칙:** 모든 호출은 `사용자 ∩ Host ∩ 세션 ∩ 서버 ∩ 도구`와 의미·인자·경로/원격 대상·예산의 교집합이다. 검색·정의 조회·직접 도구 경로(H Broker-direct 포함)·Worker·resource/prompt 라우팅에 같은 판정 함수를 적용한다. Worker 요청은 실행에 귀속한 실제 전용 IPC로 받은 것만 판정한다. 요청이 발견할 수 있는 도구도 인가 범위 안이어야 한다.
-  - MCP annotations/설명·Worker의 승인 표시·Host 이름 문자열은 권한을 주지 않는다. Host가 스크립트나 `run_code`를 승인했거나 Host 권한 규칙(도구 이름 단위)이 허용했다는 사실도 개별 호출의 Broker 판정을 대신하거나 넓히지 않는다(MCP client best-practices(2026-07-28)의 "Approving the script does not grant blanket approval for every tool call"과 같은 원칙). schema 검사는 의미 검사를 대신하지 않는다.
-  - core가 Gateway가 알린 허용 호출 집합 밖의 ToolCall을 거부해도 그 집합은 대조용이며 권한 근거가 아니다([D-11](decisions.md#d-11)).
-- **첫 실제 연결:** 사전에 검토한 조회 서버/계정/대상/도구/인자만 허용한다(명시적으로 허용한 읽기 전용 범위, [R-09](product.md#r-09)).
-  - 생성·수정·삭제·Shell·범용 코드 실행·파일 변경·권한 확대·임의 URL 탐색을 허용 목록에 우회 등록하지 않는다. 읽기 전용 주석이나 도구 이름을 보증으로 믿지 않으며, 쓰기처럼 보이지 않는 도구 이름도 효과를 검토한다.
-  - 경로 도구는 정규화 뒤 최종 대상·링크·대소문자/별칭·변경 경쟁까지 서버의 실제 의미에 맞게 확인해야 한다. 원격 서버가 그 경계를 강제/확인할 수 없으면 그 도구는 초기 지원에서 뺀다.
-  - downstream 서버 자체의 코드와 부작용까지 Worker 격리가 보호한다고 주장하지 않는다. 조회 결과와 서비스 자체 부작용 위험은 별도 승인 대상이다.
-  - 실제 서버 연결은 구체 계정/도구 정책을 명시한 후속 change가 허용 범위를 확정한다. M4 진입에는 [N-10](#n-10) PASS와 그 정책(서버·실행 구성·계정·대상·도구·인자)의 소유자 확인이 필요하다.
-- **서버 격리:** 서버별 세션·인증·token audience를 격리하고, 결과나 서버 변경 알림으로 이미 승인된 권한을 늘리지 않는다. tools/list 변경은 현재 메타데이터 무효화와 재검토를 일으킨다. 승인된 endpoint로의 호출에 제품 진단·다른 서버의 데이터/토큰을 섞지 않는다([R-13](product.md#r-13)).
+- **Registration:** Server IDs, launch images/arguments or remote origins/allowed redirects, account/tenant/credential scope and per-tool allowed targets are registered only in trusted user/Host settings. The repository, the Worker and MCP responses cannot override a server or add permissions ([R-08](product.md#r-08)). The Gateway does not search for and run arbitrary project configuration files, and does not follow endpoints or commands in tool results. Starting an existing MCP process is itself an execution with user privileges, so the origin and approved scope of the configuration are verified before start. Synthetic servers also go through fixed local registration and allowlist authorization ([product §3](product.md#3-stages)).
+- **Credentials:** Only the Gateway owns them ([D-11](decisions.md#d-11)); they are not put into the Worker, code, dynamic definitions or logs.
+- **Intersection rule:** Every call is the intersection of `user ∩ Host ∩ session ∩ server ∩ tool` with meaning, arguments, path/remote target and budget. The same decision function applies to search, definition lookup, direct tool paths (including H Broker-direct), the Worker and resource/prompt routing. Worker requests are judged only when received on the real dedicated IPC bound to the run. Tools that a request can discover must also be within the authorized scope.
+  - MCP annotations/descriptions, approval marks from the Worker and Host name strings grant no permission. That the Host approved a script or `run_code`, or that a Host permission rule (per tool name) allowed it, also does not replace or widen the Broker decision on each call (the same principle as "Approving the script does not grant blanket approval for every tool call" in MCP client best-practices (2026-07-28)). Schema checks do not replace meaning checks.
+  - Even when the core refuses a ToolCall outside the allowed call set the Gateway announced, that set is for comparison only and is not a basis for permission ([D-11](decisions.md#d-11)).
+- **First real connection:** Only lookup servers/accounts/targets/tools/arguments reviewed in advance are allowed (an explicitly allowed read-only scope, [R-09](product.md#r-09)).
+  - Create, modify, delete, Shell, general code execution, file changes, privilege escalation and arbitrary URL browsing must not be registered in the allowlist by a workaround. Read-only annotations and tool names are not trusted as guarantees, and the effects of tools whose names do not look like writes are also reviewed.
+  - Path tools must check, after normalization, the final target, links, case/aliases and change races according to the server's real semantics. If a remote server cannot enforce or verify that boundary, that tool is excluded from initial support.
+  - Worker isolation is not claimed to protect the downstream server's own code and side effects. Lookup results and the risk of the service's own side effects need separate approval.
+  - A follow-up change that states the concrete account/tool policy settles the allowed scope of real server connections. Entering M4 requires [N-10](#n-10) PASS and owner confirmation of that policy (server, launch configuration, account, target, tool, arguments).
+- **Server isolation:** Sessions, authentication and token audiences are isolated per server, and results or server change notifications do not widen permissions already approved. A tools/list change invalidates the current metadata and triggers re-review. Calls to an approved endpoint do not mix in product diagnostics or other servers' data/tokens ([R-13](product.md#r-13)).
 
-## 3. 예산
+## 3. Budgets
 
-- **admission:** Host 프로세스 전체에서 Gateway의 활성 요청은 1개, 대기 큐는 32개다. `search_tools`·`get_tool_definition`·`run_code`와 H의 Broker-direct 도구 호출이 모두 여기에 든다. Broker-direct 호출 하나가 요청 하나다. Host 코드가 병렬로 부른 호출도 활성 1·대기 32를 따르므로 직렬화되거나 대기 deadline으로 거부된다. 대기 요청도 접수부터 5초 안에 처리를 시작하지 못하면 거부한다.
-- **요청 소유 budget:** 요청마다 입력 1 MiB·출력 1 MiB·브리지 수신 누계 1 MiB·downstream 요청 32회다. Worker/브리지의 바이트·호출 수는 이 budget에서 계속 누적하며 중간 단계 전이로 카운터를 초기화하지 않는다.
-- **deadline:** `search_tools`·`get_tool_definition`·H Broker-direct 호출은 처리 시작부터 5초다. `run_code`는 입력 검증·probe·prepare·Ready까지 준비 10초, Start 전송 때 활성화하는 실행 5초(모든 MCP/브리지 대기 포함), 별도 회수 5초다. 대기 큐를 빼면 최대 단계 시간은 준비 10초+실행 5초+회수 5초이며, 준비에 6초 걸려도 성공한 Ready 뒤 실행 5초를 쓸 수 있다. 어느 단계가 일찍 끝나도 다른 단계의 상한을 늘리지 않는다. Host 입력 수신 전후의 느린 프레임도 admission/준비 deadline과 크기 한도로 제한한다.
-- **차감:** `search_tools`의 tools/list 각 페이지, 정의 조회의 downstream 요청, 이후 인가된 resource/prompt 호출은 downstream 전송 1회씩 차감한다. 실제 전송이 없는 로컬 연산은 원격 호출 수를 차감하지 않아도 요청/큐/deadline/입출력 예산을 쓴다. 거부 요청에도 admission/입력 검사 비용과 한도를 적용하며 원격 호출 수는 전송 시작 때 차감한다. 초과하면 잘라서 성공하지 않고 명시 오류로 끝낸다. decoder/HTTP body도 누계 검사 전에 전체를 무제한 할당하지 않는다.
-- **캐시 없음:** 요청 간 검색/정의 캐시를 두지 않는다([product §5](product.md#5-보류-항목과-해제-조건)). 처리 중 메타데이터는 그 요청의 수신/출력 예산 안에서만 보유하고 요청이 끝나면 버린다. 제품 캐시는 총 바이트/항목/퇴출 계약을 spec에 더한 뒤에만 도입한다. 성능 비교의 Host/모델 캐시는 제품 캐시와 구분해 계속 측정한다.
-- **알림:** 비동기 변경/진행 알림은 활성 요청에 귀속할 수 있으면 그 수신 예산을 쓴다. 요청 밖 알림·control 메시지는 MCP 연결별 5초 고정 구간에 32개·1 MiB 상한과 큐 32개를 적용하고, 초과/파싱 위반이면 그 연결을 닫으며 재승인 전에는 자동 재시작하지 않는다. tools 변경으로 현재 메타데이터가 무효화되면 그 요청은 명시 오류로 끝내고 동기 무한 재탐색을 하지 않는다.
-- **연결:** 세션별 허용 서버 연결은 최대 32개다. 주어진 연결/요청 밖에 별도 미계상 탐색 경로를 두지 않는다.
-- **의미:** 반복 요청의 평생 총량을 제한하는 뜻은 아니다. 유한한 활성/대기/단위 요청·알림 상한과 요청 간 캐시 부재로 메모리·작업량을 통제한다. 모든 관련 한도는 P0의 일부이며([ipc-protocol §3](ipc-protocol.md#3-p0-상한)), core는 격리 정책·P0 상한·실행별 호출 예산을 Gateway 입력과 무관하게 정한다([D-11](decisions.md#d-11)).
+- **admission:** Across the whole Host process, the Gateway has 1 active request and a waiting queue of 32. `search_tools`, `get_tool_definition`, `run_code` and H Broker-direct tool calls all count here. One Broker-direct call is one request. Calls that Host code makes in parallel also follow active 1 / waiting 32, so they are serialized or refused by the waiting deadline. A waiting request that cannot start processing within 5 s of acceptance is also refused.
+- **Request-owned budget:** Each request has input 1 MiB, output 1 MiB, cumulative bridge receive 1 MiB and 32 downstream requests. Worker/bridge bytes and call counts keep accumulating in this budget, and intermediate stage transitions do not reset the counters.
+- **deadline:** `search_tools`, `get_tool_definition` and H Broker-direct calls get 5 s from processing start. `run_code` gets 10 s of preparation for input validation, probe, prepare and Ready, 5 s of execution activated when Start is sent (including all MCP/bridge waits), and a separate 5 s for reaping. Excluding the waiting queue, the maximum stage time is preparation 10 s + execution 5 s + reaping 5 s; even if preparation takes 6 s, execution can use 5 s after a successful Ready. A stage that ends early does not raise another stage's limit. Slow frames before and after Host input receipt are also bounded by the admission/preparation deadline and size limits.
+- **Charging:** Each tools/list page of `search_tools`, the downstream request of a definition lookup and later authorized resource/prompt calls are charged once per downstream send. Local operations with no real send need not charge the remote call count, but they use the request/queue/deadline/input-output budgets. Refused requests also bear admission/input-check costs and limits, and the remote call count is charged when the send starts. On excess, the request does not succeed truncated but ends with an explicit error. Decoders/HTTP bodies also do not allocate the whole body without limit before the cumulative check.
+- **No cache:** There is no cross-request search/definition cache ([product §5](product.md#5-deferred-items-and-release-conditions)). Metadata during processing is held only within that request's receive/output budget and is discarded when the request ends. A product cache is introduced only after a total bytes/items/eviction contract is added to the spec. Host/model caches in performance comparisons continue to be measured separately from the product cache.
+- **Notifications:** Asynchronous change/progress notifications use the receive budget of the active request when they can be attributed to it. Notifications and control messages outside a request are limited per MCP connection to 32 messages and 1 MiB per fixed 5 s window, plus a queue of 32; on excess or a parse violation that connection is closed and is not restarted automatically before re-approval. When a tools change invalidates the current metadata, that request ends with an explicit error and no synchronous endless re-discovery is done.
+- **Connections:** At most 32 allowed server connections per session. No separate, unaccounted discovery path exists outside the given connections/requests.
+- **Meaning:** This does not cap the lifetime total of repeated requests. Finite active/waiting/unit request and notification limits and the absence of cross-request caches control memory and work. All related limits are part of P0 ([ipc-protocol §3](ipc-protocol.md#3-p0-limits)), and the core sets the isolation policy, P0 limits and per-run call budgets independently of Gateway input ([D-11](decisions.md#d-11)).
 
-## 4. 외부 호출 의미
+## 4. External call semantics
 
-- 외부 호출 상태와 실행 결과 상태의 목록은 [ipc-protocol §5](ipc-protocol.md#5-오류와-결과-상태)가 소유한다.
-- 전송 시작 뒤 응답 손실·취소·서버 crash는 효과가 없었다고 추정하지 않는다. MCP cancellation 통지는 강제 종료·부작용 취소 보장이 아니다.
-- 읽기 전용 호출도 자동 재실행하지 않으며, 사용자가 불명 상태를 보고 새로 요청하게 한다(비멱등·결과 불명 호출의 자동 재호출 금지, [product §5](product.md#5-보류-항목과-해제-조건) Replay).
-- 외부 MCP 취소·확정 결과·결과 불명은 Worker 종료와 구분한다([R-12](product.md#r-12)). 외부 서버를 종료하는 권한은 Worker 종료 권한과 다르다.
+- [ipc-protocol §5](ipc-protocol.md#5-errors-and-result-status) owns the lists of external call states and run result states.
+- After a send starts, response loss, cancellation or a server crash is not assumed to have had no effect. An MCP cancellation notification does not guarantee forced termination or cancellation of side effects.
+- Even read-only calls are not re-run automatically; the user sees the unknown state and makes a new request (no automatic re-call of non-idempotent or outcome-unknown calls, [product §5](product.md#5-deferred-items-and-release-conditions) Replay).
+- External MCP cancellation, a confirmed result and an unknown outcome are distinct from Worker termination ([R-12](product.md#r-12)). The authority to terminate an external server differs from the authority to terminate the Worker.
 
-## 5. MCP·JS 단계별 기능과 보존
+## 5. Staged MCP and JS capabilities and preservation
 
-| 단계 | 제공·검증 | 아직 제공하지 않는 기능의 처리 |
+| Stage | Provided and verified | Handling of capabilities not yet provided |
 |---|---|---|
-| M0 Native | 고정 자체 Worker, IPC·정책·예산·종료([native-gate](native-gate.md)) | JS/MCP 실행 없음 |
-| M1 JS | [D-8](decisions.md#d-8) 엔진의 순수 연산·입출력, mock `tools.call`([run-code](run-code.md)) | JIT·FFI·동적 모듈/파일/네트워크/Shell/플러그인 없음 |
-| M2 합성 Gateway | stdio Gateway의 점진적 검색·정의·코드 실행, 고정 합성 MCP 서버와 mock 브리지, H Broker-direct(mock)와 모드 선택·힌트 대조, §3 탐색/알림/큐 한도·무캐시·전체 결과 보존, 두 세대 계약 시험, 합성 도구만 쓰는 Host smoke(§9) | 실제 서버·인증 없음. 로컬 mock은 실제 MCP·인가 증거가 아니다 |
-| M3 인가 | 서버 등록/시작/인증부터 모든 경로(H Broker-direct 포함)의 교집합, 인자/대상 의미, 위조·권한 확대·링크/경쟁, 대상/audience 격리, 취소·불명·자동 재시도 없음. 실제 계정 없이 합성 mock으로 [N-10](#n-10) 통과 | 실제 MCP는 여전히 차단 |
-| M4 실제 조회 | 승인된 읽기 전용 서버 하나([product §3](product.md#3-단계)). downstream stdio/Streamable HTTP의 협상·페이지·변경 알림·text/image/audio/resource/structured·진행/취소·오류·인증/세션, [N-11](#n-11)과 공통 인가·예산 | resources/prompts는 명시적 미지원: 광고하지 않고 요청 시 표준 오류 |
-| M5 Windows 검증판 | 두 Host의 실제 경로(G/H 모드별), 배포물·지원표·무전송·회귀, [N-12](#n-12) | 미검증 OS/CPU/Host 조합의 지원 선언 없음 |
+| M0 Native | Fixed own Worker, IPC, policy, budgets, termination ([native-gate](native-gate.md)) | No JS/MCP execution |
+| M1 JS | Pure computation and input/output on the [D-8](decisions.md#d-8) engine, mock `tools.call` ([run-code](run-code.md)) | No JIT, FFI, dynamic modules/files/network/Shell/plugins |
+| M2 Synthetic Gateway | Progressive search, definition and code execution in the stdio Gateway, a fixed synthetic MCP server and mock bridge, H Broker-direct (mock) with mode selection and hint checks, the §3 discovery/notification/queue limits, no cache, full result preservation, contract tests for both generations, a Host smoke that uses only synthetic tools (§9) | No real servers or authentication. Local mocks are not evidence of real MCP or authorization |
+| M3 Authorization | The intersection on every path (including H Broker-direct) from server registration/start/authentication on, argument/target semantics, forgery, privilege escalation, links/races, target/audience isolation, cancellation, unknown state, no automatic retry. Passes [N-10](#n-10) with synthetic mocks without real accounts | Real MCP stays blocked |
+| M4 Real lookup | One approved read-only server ([product §3](product.md#3-stages)). Downstream stdio/Streamable HTTP negotiation, pages, change notifications, text/image/audio/resource/structured, progress/cancellation, errors, authentication/sessions, [N-11](#n-11) and common authorization and budgets | resources/prompts explicitly unsupported: not advertised, and a standard error on request |
+| M5 Windows verified build | Real paths of both Hosts (per G/H mode), distributables, support table, no transmission, regression, [N-12](#n-12) | No support declaration for unverified OS/CPU/Host combinations |
 
-- 실제 MCP 도구 이름과 입출력 schema는 M2 change가 고정한다. 전체 schema를 매번 context에 주입하지 않고 필요할 때만 정의를 돌려준다. 아직 고르지 않은 실제 서버 명령을 실행 가능한 것처럼 정하지 않는다.
-- **호환 시험(M4–M5):** 초기화/버전 협상·capabilities, 페이지네이션, tools 변경 알림, JSON-RPC 오류와 tool isError 구분, text/image/audio/structured 결과, 진행·취소, 인증/세션 격리, transport 종료. 지원 세대는 [product §4](product.md#4-mcp-버전-원칙)와 [D-10](decisions.md#d-10)이고 실제 Host/SDK가 협상한 세대별 증거로 고정한다(§9). 지원 버전 불일치를 무시하지 않는다. Streamable HTTP의 origin/인증/세션 처리와 로컬 stdio 수명주기는 따로 검사한다.
-- **보존:** 모든 콘텐츠 블록의 type/순서/메타데이터를 유지하는 명시적 중간 표현을 쓴다. Worker 경유 binary는 예산에 드는 base64/타입 정보로 처리하고 최종 MCP 응답에서 지원 타입으로 복원한다. URL을 자동 fetch하거나 image/audio를 text로 조용히 버리지 않는다. 버전/유형/크기를 처리할 수 없으면 dispatch 전에 거부하거나 응답 수신 뒤 명시적 오류로 표시하고, 이때 원격 효과 상태를 보존한다(성공 텍스트로 평탄화하지 않음). Runtime 간 변환과 보유한 정의에도 같은 한도를 적용한다. 결과 계층(개정별 MCP 어댑터·Gateway 제어 결과·Worker 데이터 계약)은 [D-11](decisions.md#d-11), 현재 IPC v1의 결과 형식은 [ipc-protocol §4](ipc-protocol.md#4-메시지-본문과-상관관계)다.
-- **JS:** 제품을 Rust로 구현한다는 선택이 제3자 SDK/인터프리터의 내부 구현 언어까지 Rust로 보증하지 않는다. 신뢰된 Rust Native binding과 생성 JS의 FFI 금지는 구분한다. Runtime API를 숨긴 것만으로 Native 차단 시험을 대신하지 않는다. 엔진 선정 기준은 [workspace §2](workspace.md#2-cargo와-패키지-경계)다.
+- The M2 change fixes the real MCP tool names and input/output schemas. Full schemas are not injected into context every time; definitions are returned only when needed. Real server commands not chosen yet are not specified as if they were executable.
+- **Compatibility tests (M4–M5):** initialization/version negotiation and capabilities, pagination, tools change notifications, distinguishing JSON-RPC errors from tool isError, text/image/audio/structured results, progress and cancellation, authentication/session isolation, transport termination. The supported generations are [product §4](product.md#4-mcp-version-principles) and [D-10](decisions.md#d-10), fixed by per-generation evidence of what real Hosts/SDKs negotiated (§9). A supported-version mismatch is not ignored. Streamable HTTP origin/authentication/session handling and local stdio lifecycle are checked separately.
+- **Preservation:** An explicit intermediate representation keeps the type, order and metadata of every content block. Binary data that passes through the Worker is handled as base64 plus type information counted in the budget, and is restored to a supported type in the final MCP response. URLs are not fetched automatically, and image/audio is not silently dropped as text. If a version, type or size cannot be handled, it is refused before dispatch or marked as an explicit error after the response is received, and the remote-effect state is preserved (not flattened into success text). The same limits apply to conversion between Runtimes and to held definitions. The result layers (per-revision MCP adapter, Gateway control result, Worker data contract) are in [D-11](decisions.md#d-11), and the result format of the current IPC v1 is in [ipc-protocol §4](ipc-protocol.md#4-message-bodies-and-correlation).
+- **JS:** The choice to implement the product in Rust does not guarantee that third-party SDKs/interpreters are implemented internally in Rust. Trusted Rust Native bindings are distinct from the FFI ban for generated JS. Hiding Runtime APIs alone does not replace Native blocking tests. The engine-selection criteria are in [workspace §2](workspace.md#2-cargo-and-package-boundaries).
 
-## 6. 주장 규칙과 측정
+## 6. Claim rules and measurement
 
-- **비교 조건:** O(Host Code Mode OFF, Gateway 없이 직접 MCP), Native(Host 내장 Code Mode가 MCP를 직접 호출), G(Host Code Mode OFF), H(Host Code Mode ON, Broker-direct). 비교 시점·비열등 여유·반복 횟수와 측정값의 위치는 [product §6](product.md#6-가치-측정)이다.
-- Claude Code·Codex의 Host 버전·모델·모드 설정·작업 세트·반복 수를 고정해 기록하며, 결과는 그 버전에만 해당한다.
-- 기준선은 직접 MCP, 두 Host의 동적 탐색, 고정 버전의 Host 내장 Code Mode다. 두 Host에서 전체 토큰(정의·재시도·one-shot 재주입 포함)·코드 생성/검색 overhead·캐시·결과 비용과 정확성·지연·메모리·동시성을 보고한다. Native 준비·JS·MCP·모델/검색/캐시 비용을 분리하고, 정확성이나 차단을 낮춰 목표를 맞추지 않는다. 정량 목표와 유한 부하 프로필은 후속 change가 고정하며, 동시성 프로필은 [product §5](product.md#5-보류-항목과-해제-조건)의 보류를 따른다(별도 시험 프로필 없이 동시 16을 켜지 않는다).
-- G가 Host 내장 Code Mode보다 낫다는 주장은 다음을 모두 지킬 때만 쓴다.
-  - 범위는 MCP 조합 작업이다. 고정 Host 버전·모델에서 작업 성공률과 전체 토큰이 측정 전에 승인한 마진 안에서 Host 내장 Code Mode 대비 비열등이어야 한다.
-  - Worker 기동을 포함한 지연 p50/p95를 공개하고 5초 한도 실패는 따로 보고한다. G에서 Host Code Mode를 꺼서 Host 도구 작업이 잃는 혼합 세션 손실도 측정해 공개한다.
-  - 보안 우위는 관문 인정표 행(N-01–N-09)과 [N-10](#n-10) PASS로 증명된 항목만 쓴다. Host Code Mode를 쓸 수 없는 표면은 실제로 통과한 조합만 지원표에 적는다.
-- 주장하지 않는다: G가 Host Code Mode를 대체한다, 전반적으로 더 안전한 code mode다, 행이 생기기 전의 OS 격리, 토큰 절감 보장(절감률을 미리 약속하지 않는다), ZDR/HIPAA 준수, 측정하지 않은 버전에서의 우위.
-- Cloudflare Code Mode·cmcp·Skarn의 Windows 비교는 미완료 별도 작업이며 완료로 처리하지 않는다. 그 범위·시점은 해당 작업의 change가 정하고, 그 프로젝트의 비신뢰 코드를 이 PC에서 실행하는 범위는 없다.
+- **Comparison conditions:** O (Host Code Mode OFF, direct MCP without the Gateway), Native (Host built-in Code Mode calls MCP directly), G (Host Code Mode OFF), H (Host Code Mode ON, Broker-direct). The comparison timing, non-inferiority margin, repetition count and the location of measurements are in [product §6](product.md#6-value-measurement).
+- The Host version, model, mode settings, task set and repetition count of Claude Code and Codex are fixed and recorded, and the results apply only to that version.
+- The baselines are direct MCP, the dynamic discovery of both Hosts, and Host built-in Code Mode at a fixed version. For both Hosts, report total tokens (including definitions, retries and one-shot reinjection), code generation/search overhead, cache and result costs, and accuracy, latency, memory and concurrency. Native preparation, JS, MCP and model/search/cache costs are separated, and targets are not met by lowering accuracy or blocking. A follow-up change fixes quantitative targets and finite load profiles, and concurrency profiles follow the hold in [product §5](product.md#5-deferred-items-and-release-conditions) (concurrency 16 is not enabled without a separate test profile).
+- A claim that G is better than Host built-in Code Mode is made only when all of the following hold.
+  - The scope is MCP composition tasks. At a fixed Host version and model, task success rate and total tokens must be non-inferior to Host built-in Code Mode within a margin approved before measurement.
+  - Latency p50/p95 including Worker startup is published, and failures of the 5 s limit are reported separately. The mixed-session loss that Host tool work suffers when Host Code Mode is turned off in G is also measured and published.
+  - Security advantages cite only items proven by gate acceptance table rows (N-01–N-09) and [N-10](#n-10) PASS. For surfaces that cannot use Host Code Mode, only combinations that actually passed go into the support table.
+- Not claimed: that G replaces Host Code Mode, that it is an overall safer code mode, OS isolation before a row exists, guaranteed token savings (no savings rate is promised in advance), ZDR/HIPAA compliance, or an advantage on versions that were not measured.
+- The Windows comparison with Cloudflare Code Mode, cmcp and Skarn is unfinished separate work and is not treated as done. The change for that work sets its scope and timing, and there is no scope for running those projects' untrusted code on this PC.
 
-## 7. M2 설계 입력
+## 7. M2 design inputs
 
-사용자 결정 14차의 M2 설계 입력이다. 이 목록은 구현이나 계약 변경을 허가하지 않으며, M2 시작 때 M2 change spec으로 옮기고 독립 감사를 받는다. 같은 결정의 One-shot Worker와 생성 코드가 볼 수 있는 요청 간 상태·검색·정의 캐시 없음은 유지하며, 다시 여는 조건은 [product §2·§5](product.md#5-보류-항목과-해제-조건)가 소유한다.
+These are the M2 design inputs of user decision round 14. This list does not authorize implementation or contract changes; at M2 start it moves into the M2 change spec and gets an independent audit. The same decision's One-shot Worker and the absence of cross-request state, search and definition caches visible to generated code remain, and [product §2 and §5](product.md#5-deferred-items-and-release-conditions) owns the conditions for reopening them.
 
-1. Host 호출자용 오류 의미: 실패한 run을 `isError=true`로 돌려주고 Host만 만드는 ExecutionResult를 `structuredContent`에 담는 방식. G인데 Host Code Mode가 켜진 오설정(Host 코드가 `run_code`를 부르는 중첩)에서의 의미와 진단.
-2. JS 오류 모델: `tools.call`은 실패를 타입이 있는 예외(status·code·detail)로 던진다. outcome_unknown은 별도 타입이며 자동 재시도하지 않는다. 한도 초과 오류는 관측 크기와 한도 종류를 담는다.
-3. TS 선언: JSON Schema에서 생성한다. downstream 설명은 비신뢰 텍스트로 다뤄 길이 제한·이스케이프하고 권한을 주지 않는다.
-4. 코드 안 탐색(search/describe): 같은 Broker 판정(§2)과 §3 예산을 쓰는 bridge 경로.
-5. 한 실행 안에서 동시에 진행 중인 bridge 호출 수의 상한(동기 `tools.call` 유지와 Promise 병렬 호출 보류는 [product §5·§6](product.md#5-보류-항목과-해제-조건)).
-6. 출처 분리: Gateway 상태와 downstream 콘텐츠를 구분한다(예: Gateway 상태는 `structuredContent` 필드에만 둔다).
-7. 실행 5초 한도는 모든 MCP 대기를 포함한다. M4에서 실제 MCP로 다시 측정할 항목이다.
-8. (대체됨) MCP 프로토콜 버전: [product §4](product.md#4-mcp-버전-원칙)와 [D-10](decisions.md#d-10)이 대체했다(최신 개정 우선·이전 세대 호환, 보수적 캐시 힌트, Host 세대는 관측으로만 판정). 협상 세대 관측은 §9다.
-9. Host MCP 출력 한도: Claude Code는 `MAX_MCP_OUTPUT_TOKENS` 기본 25,000토큰이고 50,000자 넘는 텍스트는 파일로 저장한다. 제품 출력 1 MiB와의 관계를 정한다.
-10. H 도구별 노출: 이름 규칙, 목록 크기, `search_tools`·`get_tool_definition` 병행 여부(정하기 전에는 노출하지 않음), Host 권한 규칙(도구 이름 단위)과의 관계. 예산 공백도 정한다:
-    - Host가 시작한 tools/list 생성에 admission·예산을 적용하는가.
-    - 캐시 없이 호출마다 정의를 다시 가져오는 비용과, 그것이 downstream 32회 예산 안에 드는가.
-    - downstream 목록이 바뀌면 Host에 listChanged를 보내는가.
-11. doctor: 같은 downstream 서버의 Host 직접 등록 경고, 모드 힌트 대조 결과(일치·모순·UNVERIFIED) 보고. 중복 등록 탐지는 Host 설정 파일(`~/.claude.json`, `.mcp.json`, `~/.codex/config.toml` 등)에서 서버 식별 필드만 읽는다. env·header 값은 해석·보관·출력하지 않는다. 형식을 해석할 수 없으면 UNVERIFIED다.
-12. 모드 프로필: 필드·위치·schema(기대 Host 포함), 한 Gateway를 여러 Host가 함께 쓸 때의 처리([R-01](product.md#r-01)).
+1. Error semantics for Host callers: returning a failed run as `isError=true` and putting the Host-only ExecutionResult in `structuredContent`. Semantics and diagnostics for the misconfiguration where Host Code Mode is on in G (nesting where Host code calls `run_code`).
+2. JS error model: `tools.call` throws failures as typed exceptions (status, code, detail). outcome_unknown is a separate type and is not retried automatically. Limit-exceeded errors carry the observed size and the kind of limit.
+3. TS declarations: generated from JSON Schema. Downstream descriptions are treated as untrusted text, length-limited and escaped, and grant no permission.
+4. In-code discovery (search/describe): a bridge path that uses the same Broker decision (§2) and the §3 budgets.
+5. A cap on the number of bridge calls in progress at the same time within one run (keeping synchronous `tools.call` and the hold on parallel Promise calls are in [product §5 and §6](product.md#5-deferred-items-and-release-conditions)).
+6. Source separation: distinguish Gateway state from downstream content (for example, Gateway state goes only in `structuredContent` fields).
+7. The 5 s execution limit includes all MCP waits. It is to be measured again with real MCP in M4.
+8. (Superseded) MCP protocol version: superseded by [product §4](product.md#4-mcp-version-principles) and [D-10](decisions.md#d-10) (latest revision first with compatibility for earlier generations, conservative cache hints, the Host generation judged only by observation). Observation of the negotiated generation is §9.
+9. Host MCP output limit: Claude Code's `MAX_MCP_OUTPUT_TOKENS` defaults to 25,000 tokens, and text over 50,000 characters is saved to a file. Decide its relation to the product's 1 MiB output.
+10. Per-tool exposure in H: the naming rule, list size, whether `search_tools` and `get_tool_definition` are exposed alongside (not exposed until decided), and the relation to Host permission rules (per tool name). The budget gaps are also decided:
+    - Do admission and budgets apply to tools/list generation that the Host starts?
+    - The cost of fetching definitions again on each call without a cache, and whether it fits within the budget of 32 downstream requests.
+    - Is listChanged sent to the Host when the downstream list changes?
+11. doctor: a warning about direct Host registration of the same downstream server, and a report of the mode hint check result (match, contradiction, UNVERIFIED). Duplicate-registration detection reads only server-identifying fields from Host settings files (`~/.claude.json`, `.mcp.json`, `~/.codex/config.toml` and so on). env and header values are not parsed, stored or printed. If the format cannot be parsed, the result is UNVERIFIED.
+12. Mode profile: fields, location, schema (including the expected Host), and the handling when several Hosts share one Gateway ([R-01](product.md#r-01)).
 
-## 8. 인가·검증판 관문과 Host 지원표
+## 8. Authorization and verified-build gates and Host support table
 
-- N-10은 인가·실제 MCP 전이 관문(M3 완료와 M4 진입 조건), N-11·N-12는 검증판(M5) 관문이다. Native 관문 N-01–N-09는 [native-gate §8](native-gate.md#8-수용-시험과-남은-위험)이다.
-- 한 영역 안의 필수 세부 시험 하나라도 빠지면 그 영역은 미통과다. 아래 경로→입력→효과→판정→증거는 해당 change의 명령·fixture 설계 기준이며 실행 결과가 아니다. 판정 상태·증거 규칙은 [native-gate §1](native-gate.md#1-구조요구판정)을 따르며, 시도하지 않은 경로·없는 대상·관측 실패는 PASS가 아니다.
+- N-10 is the authorization and real-MCP transition gate (the condition for completing M3 and entering M4), and N-11 and N-12 are verified-build (M5) gates. The Native gates N-01–N-09 are in [native-gate §8](native-gate.md#8-acceptance-tests-and-residual-risks).
+- If even one mandatory sub-test in an area is missing, that area does not pass. The path→input→effect→verdict→evidence below is the design basis for the commands and fixtures of the owning change, not a run result. Verdict states and evidence rules follow [native-gate §1](native-gate.md#1-structure-requirements-and-verdicts), and an unattempted path, an absent target or an observation failure is not PASS.
 
-| 시험 | 경로·입력→효과/판정 | 필수 증거 |
+| Test | Path and input → effect/verdict | Required evidence |
 |---|---|---|
-| <a id="n-10"></a>N-10 인가 | 등록/시작/인증/탐색/도구(H Broker-direct 포함)/취소·모드 설정 출처→권한 교집합, 위조·범위 밖 차단, 불명 상태 보존, G/H 도구 합집합 없음, 확정 모순이면 시작 거부, 힌트 없으면 UNVERIFIED로 진행, 세션 중 모드 고정(모드용 listChanged 없음) | synthetic Mock 응답/인증/경로 경쟁, 경로별 호출 횟수, 부작용 중복 0, 모드별 tools/list |
-| <a id="n-11"></a>N-11 MCP 보존 | 각 transport/협상/블록/오류/진행/취소/변경 알림→정확한 변환 또는 명시 미지원 | 양측 프레임·가린 결과 비교, 실제 두 Host 적합성 |
-| <a id="n-12"></a>N-12 배포/측정 | 깨끗한 표준 사용자 환경의 같은 후보([D-6](decisions.md#d-6)), 두 Host, 반복/부하, 일반 MCP와 Host 내장 Code Mode 비교(G/H 모드별)→지원표/비용/정확성 | lock/commit/features/build/binary 해시, 실제 설치 요건, 고정 Host 버전/모델, 사전 승인 마진, 전체 토큰/캐시·latency/메모리 |
+| <a id="n-10"></a>N-10 Authorization | Registration/start/authentication/discovery/tools (including H Broker-direct)/cancellation and the origin of the mode setting → permission intersection, blocking of forgery and out-of-scope requests, preservation of unknown state, no union of G/H tools, start refused on a definite contradiction, proceeding as UNVERIFIED when there is no hint, mode fixed during a session (no listChanged for the mode) | synthetic Mock responses/authentication/path races, call counts per path, 0 duplicate side effects, tools/list per mode |
+| <a id="n-11"></a>N-11 MCP preservation | Each transport/negotiation/block/error/progress/cancellation/change notification → exact conversion or explicit non-support | Comparison of frames and redacted results on both sides, conformance of the two real Hosts |
+| <a id="n-12"></a>N-12 Distribution/measurement | The same candidate ([D-6](decisions.md#d-6)) in a clean standard user environment, both Hosts, repetition/load, comparison with plain MCP and Host built-in Code Mode (per G/H mode) → support table/cost/accuracy | lock/commit/features/build/binary hashes, real installation requirements, fixed Host version/model, pre-approved margin, total tokens/cache, latency/memory |
 
-**Host 지원표.** 지원표 행의 공통 항목(릴리스·빌드·CPU·Host 버전/모드·에디션(속성)·산출물 해시)과 지원 판정은 [native-gate §2](native-gate.md#2-지원과-거부)가 정한다. Host 쪽 규칙은 다음과 같다.
+**Host support table.** The common fields of a support table row (release, build, CPU, Host version/mode, edition (attribute), artifact hash) and the support verdict are defined by [native-gate §2](native-gate.md#2-support-and-refusal). The Host-side rules are as follows.
 
-| 항목 | 규칙 |
+| Item | Rule |
 |---|---|
-| 행의 Host 모드 | 두 Host(Claude Code·Codex)마다 Host 내장 Code Mode ON/OFF와 G/H 모드를 구분해 적는다 |
-| 확인할 것 | 그 모드에서 중첩·stdio·MCP 협상이 되는지를 정확한 Host 버전/모드/지원 행별 증거로 보인다 |
-| 행 추가 | 실제로 통과한 조합만 적는다. Host Code Mode를 쓸 수 없는 표면도 통과한 조합만 적는다. 미검증 OS/CPU/Host 조합은 지원으로 선언하지 않고, 한 PC·한 Host의 성공을 다른 조합으로 넓히지 않는다 |
-| 실패 | 한 행의 실패로 모든 Host의 정책을 완화하지 않는다 |
-| Host 토큰 | 토큰 종류별 지원표는 두지 않는다([native-gate §3](native-gate.md#3-host-토큰)) |
-| 배포판 | 서명된 관문 인정표는 M5 몫이다([native-gate §4](native-gate.md#4-기능-인정)) |
+| Host mode of a row | For each of the two Hosts (Claude Code, Codex), record Host built-in Code Mode ON/OFF and the G/H mode separately |
+| What to verify | Show, with evidence per exact Host version/mode/support row, whether nesting, stdio and MCP negotiation work in that mode |
+| Adding rows | Record only combinations that actually passed. For surfaces that cannot use Host Code Mode, also record only combinations that passed. Unverified OS/CPU/Host combinations are not declared supported, and success on one PC and one Host is not extended to other combinations |
+| Failure | A failure in one row does not relax the policy for all Hosts |
+| Host tokens | There is no support table per token kind ([native-gate §3](native-gate.md#3-host-token)) |
+| Distribution build | The signed gate acceptance table is an M5 duty ([native-gate §4](native-gate.md#4-capability-acceptance)) |
 
-## 9. M2 합성 Host smoke 관측
+## 9. M2 synthetic Host smoke observations
 
-- Host 앱이 실제로 협상하는 MCP 세대와 Codex 플래그 동작은 미확인 항목이며, M2의 합성 Host smoke에서 관측한다. smoke는 합성 도구만 쓰고 실제 서버·인증은 없다([product §3](product.md#3-단계)).
-- 세대는 관측으로만 판정해 doctor가 보고한다. 이전 세대가 관측되면 Host 앱 문서 기준의 수동 설정 안내만 보여 주고(개발 중 기능이면 그렇게 표시), 제품은 Host 앱 설정을 바꾸지 않는다([product §4](product.md#4-mcp-버전-원칙), [D-10](decisions.md#d-10)).
-- 관측 전에는 문서·소스 분석만으로 세대나 플래그 동작을 확정하지 않는다. 관측 결과는 M2 증거 기록에 두며, §1 힌트 대조·§5 호환 시험·§7 입력과 어긋나면 M2 change spec에서 다시 정한다.
+- The MCP generation that Host apps actually negotiate and the behavior of the Codex flags are unconfirmed items, and they are observed in the M2 synthetic Host smoke. The smoke uses only synthetic tools and has no real servers or authentication ([product §3](product.md#3-stages)).
+- The generation is judged only by observation, and doctor reports it. If an earlier generation is observed, only manual-setting guidance based on the Host app's documentation is shown (marked as such if the feature is in development), and the product does not change Host app settings ([product §4](product.md#4-mcp-version-principles), [D-10](decisions.md#d-10)).
+- Before observation, the generation and flag behavior are not settled from documentation or source analysis alone. Observation results go in the M2 evidence record; if they conflict with the §1 hint checks, the §5 compatibility tests or the §7 inputs, the M2 change spec decides again.

@@ -22,6 +22,14 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace --no-fail-fast
 ```
 
+Healthy output looks like this (illustrative, counts vary):
+
+```text
+cargo fmt ...     -> no output
+cargo clippy ...  -> ends with "Finished", no warning or error lines
+cargo test ...    -> every "test result: ok." line shows "0 failed"; Native conformance tests are listed as ignored
+```
+
 Do not bypass the pre-commit privacy hook (`--no-verify`).
 
 ## Boundaries
@@ -51,7 +59,7 @@ Do not bypass the pre-commit privacy hook (`--no-verify`).
 
 ## Language
 
-- New change documents (intent/spec/plan) are English. docs/specs and README stay Korean until the
-  docs-consolidation change translates them; edit them in their current language.
+- Documents are English: change documents (intent/spec/plan), docs/specs and README.md. README.ko.md is the Korean
+  README; update it in the same change as README.md. docs/changes/archive/ is not translated.
 - Comments you write or change are English; leave untouched comments as they are.
 - Identifiers, commit messages and the devflow `Status:` line are English. Reports to the owner are Korean.
