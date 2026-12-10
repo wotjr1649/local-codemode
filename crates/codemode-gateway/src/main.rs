@@ -1,1 +1,123 @@
-fn main() {}
+//! The `codemode-gateway` executable: `serve` (R3, R6) and `doctor` (R10).
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::Duration;
+
+use codemode_gateway::doctor::{self, Inputs};
+use codemode_gateway::downstream::{Launch, REVISIONS, SYNTH_EXE};
+use codemode_gateway::guard::SessionEnd;
+use codemode_gateway::job::{self, SelfJob};
+use codemode_gateway::record::{self, JobResult, WRITE_FAILED_LINE};
+use codemode_gateway::root::root_from_current_exe;
+use codemode_gateway::server;
+use codemode_gateway::settings::Settings;
+use codemode_gateway::start::{self, Command, HINT_VAR, StartError};
+
+/// R6: the record write gets at most this long.
+const RECORD_WAIT: Duration = Duration::from_secs(1);
+
+fn main() {
+    let args: Option<Vec<String>> = std::env::args_os()
+        .skip(1)
+        .map(|a| a.into_string().ok())
+        .collect();
+    let code = match args
+        .ok_or(StartError::Usage)
+        .and_then(|a| start::parse_args(&a))
+    {
+        Ok(a) if a.command == Command::Serve => serve(&a.profile),
+        Ok(a) => doctor(&a.profile),
+        Err(e) => Err(e),
+    };
+    let code = code.unwrap_or_else(|e| {
+        eprintln!("{e}");
+        2
+    });
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    // Process exit, so the blocked stdin reader thread is never waited for (R6).
+    std::process::exit(code)
+}
+
+/// The directory of the running executable under the canonical root (layout already checked by R2).
+fn exe_dir(root: &Path) -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let profile_dir = exe.parent()?.file_name()?;
+    Some(
+        root.join("target")
+            .join("gateway")
+            .join("x86_64-pc-windows-msvc")
+            .join(profile_dir),
+    )
+}
+
+fn serve(name: &str) -> Result<i32, StartError> {
+    let root = root_from_current_exe()?;
+    let dir = exe_dir(&root).ok_or(StartError::RootLayout)?;
+    let settings = Settings::load(&root)?;
+    let profile = *settings.profile(name)?;
+    let hint = start::enforce_hint(profile.mode, std::env::var(HINT_VAR).ok().as_deref())?;
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return Ok(1);
+    };
+    let (end, rec) = runtime.block_on(server::run(
+        &settings,
+        name,
+        profile,
+        hint,
+        &SelfJob,
+        Launch::Exe(dir),
+        tokio::io::stdin(),
+        tokio::io::stdout(),
+    ));
+    if profile.record {
+        let (done, wait) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(record::write(&root, &rec).is_ok());
+        });
+        if wait.recv_timeout(RECORD_WAIT) != Ok(true) {
+            eprintln!("{WRITE_FAILED_LINE}");
+        }
+    }
+    // The runtime is never dropped: dropping it would wait for the blocked stdin reader.
+    std::mem::forget(runtime);
+    Ok(if end == SessionEnd::Eof { 0 } else { 1 })
+}
+
+fn doctor(name: &str) -> Result<i32, StartError> {
+    let root = root_from_current_exe();
+    let settings = root.as_deref().map_err(|e| *e).and_then(Settings::load);
+    let profile = settings
+        .as_ref()
+        .ok()
+        .and_then(|s| s.profile(name).ok().copied());
+    let hint_value = std::env::var(HINT_VAR).ok();
+    let synth = root
+        .as_deref()
+        .ok()
+        .and_then(exe_dir)
+        .map_or(doctor::SynthCheck::Missing, |d| {
+            doctor::check_synth(&d.join(SYNTH_EXE))
+        });
+    let revisions: Vec<&str> = REVISIONS.iter().map(|r| r.as_str()).collect();
+    let inputs = Inputs {
+        root: root.as_deref().map_err(|e| *e),
+        settings: settings.as_ref().map(|_| ()).map_err(|e| *e),
+        profile: profile.map(|p| (name, p)),
+        hint: profile.map(|p| start::check_hint(p.mode, hint_value.as_deref())),
+        job_probe: match job::probe() {
+            Ok(()) => JobResult::Ok,
+            Err(_) => JobResult::Failed,
+        },
+        synth,
+        supported_revisions: &revisions,
+    };
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{}", doctor::build(&inputs));
+    Ok(0)
+}

@@ -192,12 +192,28 @@ pub enum SessionEnd {
 /// Builds the guard's own `Busy` answer line for a work request (id, method); its shape is R8's, owned by the caller.
 pub type BusyAnswer = Arc<dyn Fn(&Value, &str) -> Vec<u8> + Send + Sync>;
 
+/// Builds the guard's own answer line to a malformed tools/call from its id and the whole message.
+pub type InvalidAnswer = Arc<dyn Fn(&Value, &Value) -> Vec<u8> + Send + Sync>;
+
+/// A tools/call rmcp would refuse itself (echoing parts of the input): params not an object, a name that is not a
+/// string, or arguments present and not an object.
+pub fn malformed_call(message: &Value) -> bool {
+    match message.get("params") {
+        Some(Value::Object(p)) => {
+            !p.get("name").is_some_and(Value::is_string)
+                || p.get("arguments").is_some_and(|a| !a.is_object())
+        }
+        _ => true,
+    }
+}
+
 /// Observations for tests and records.
 #[derive(Debug, Default)]
 pub struct HostStats {
     pub received_bytes: AtomicU64,
     pub busy: AtomicU64,
     pub method_not_found: AtomicU64,
+    pub invalid_calls: AtomicU64,
     pub dropped: AtomicU64,
     pub peak_waiting: AtomicU64,
 }
@@ -291,7 +307,7 @@ struct Waiting {
 
 impl HostGuard {
     /// Starts the Host guard on the Host's input and output (stdin and stdout in `serve`).
-    pub fn spawn<R, W>(input: R, output: W, busy: BusyAnswer) -> Self
+    pub fn spawn<R, W>(input: R, output: W, busy: BusyAnswer, invalid: InvalidAnswer) -> Self
     where
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
@@ -313,6 +329,7 @@ impl HostGuard {
             to_rmcp,
             out_tx.clone(),
             busy,
+            invalid,
         ));
         tokio::spawn(host_responses(shared.clone(), from_rmcp, out_tx));
         tokio::spawn(host_writer(shared.clone(), output, out_rx));
@@ -369,6 +386,7 @@ async fn host_dispatch(
     mut to_rmcp: WriteHalf<SimplexStream>,
     out: mpsc::Sender<Out>,
     busy: BusyAnswer,
+    invalid: InvalidAnswer,
 ) {
     let mut waiting: VecDeque<Waiting> = VecDeque::new();
     let mut window = Window::new();
@@ -427,6 +445,16 @@ async fn host_dispatch(
                     ok
                 };
                 match message {
+                    // Answered here like a -32601: never passed to rmcp, no admission slot.
+                    Message::Request { id, method } if method == "tools/call" && malformed_call(&value) => {
+                        if !control() {
+                            return;
+                        }
+                        shared.stats.invalid_calls.fetch_add(1, Ordering::Relaxed);
+                        if out.send(answer(invalid(&id, &value), id)).await.is_err() {
+                            return;
+                        }
+                    }
                     Message::Request { id, method } if method == "tools/list" || method == "tools/call" => {
                         let start_now = shared.active.lock().unwrap().is_none() && waiting.is_empty();
                         if start_now {

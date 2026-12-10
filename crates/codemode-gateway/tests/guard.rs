@@ -6,8 +6,8 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use codemode_gateway::guard::{
-    BusyAnswer, HostGuard, LINE_CAP, OUTPUT_QUEUE, OUTSIDE_QUEUE, RESPONSE_CAP, SessionEnd,
-    SynthClose, SynthState, Violation, WAITING_SLOTS, spawn_synth_guard,
+    BusyAnswer, HostGuard, InvalidAnswer, LINE_CAP, OUTPUT_QUEUE, OUTSIDE_QUEUE, RESPONSE_CAP,
+    SessionEnd, SynthClose, SynthState, Violation, WAITING_SLOTS, spawn_synth_guard,
 };
 use serde_json::{Value, json};
 use tokio::io::{
@@ -23,6 +23,13 @@ fn busy() -> BusyAnswer {
             &json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32000, "message": "Busy"}}),
         )
         .unwrap()
+    })
+}
+
+fn invalid() -> InvalidAnswer {
+    Arc::new(|id: &Value, _message: &Value| {
+        serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32602, "message": "invalid arguments"}}))
+            .unwrap()
     })
 }
 
@@ -74,7 +81,7 @@ struct Host {
 fn host_with(output_buf: usize, input_buf: usize) -> Host {
     let (input, guard_in) = duplex(input_buf);
     let (guard_out, output) = duplex(output_buf);
-    let g = HostGuard::spawn(guard_in, guard_out, busy());
+    let g = HostGuard::spawn(guard_in, guard_out, busy(), invalid());
     Host {
         input,
         output: BufReader::new(output),
@@ -146,6 +153,59 @@ async fn host_message_classes() {
     let stats = h.guard.stats();
     assert_eq!(stats.method_not_found.load(Ordering::Relaxed), 5);
     assert_eq!(stats.dropped.load(Ordering::Relaxed), 2);
+    assert_eq!(h.guard.ended(), None);
+}
+
+#[tokio::test]
+async fn malformed_tools_call_is_answered_by_the_guard() {
+    let mut h = host();
+    // An active request holds the only slot; the guard still answers malformed calls at once.
+    send(&mut h.input, call(1)).await;
+    assert_eq!(recv(&mut h.rmcp_in).await["id"], json!(1));
+    let rows = [
+        json!({"name": "echo", "arguments": "SECRET-INPUT"}),
+        json!({"name": "nope", "arguments": "SECRET-INPUT"}),
+        json!({"name": "echo", "arguments": null}),
+        json!({"name": "echo", "arguments": [1, 2]}),
+        json!({"name": "echo", "arguments": 7}),
+        json!({"name": 5, "arguments": {}}),
+        json!("SECRET-INPUT"),
+    ];
+    for (i, params) in rows.iter().enumerate() {
+        let id = 10 + i as u64;
+        send(
+            &mut h.input,
+            json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": params}),
+        )
+        .await;
+        let answer = recv(&mut h.output).await;
+        assert_eq!(
+            answer,
+            json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32602, "message": "invalid arguments"}}),
+            "row {i}"
+        );
+    }
+    // No params at all is malformed too; an object or absent arguments is not.
+    send(
+        &mut h.input,
+        json!({"jsonrpc": "2.0", "id": 30, "method": "tools/call"}),
+    )
+    .await;
+    assert_eq!(recv(&mut h.output).await["error"]["code"], json!(-32602));
+    silent(&mut h.rmcp_in).await;
+    assert_eq!(
+        h.guard.stats().invalid_calls.load(Ordering::Relaxed),
+        rows.len() as u64 + 1
+    );
+    assert_eq!(h.guard.stats().peak_waiting.load(Ordering::Relaxed), 0);
+    send(
+        &mut h.input,
+        json!({"jsonrpc": "2.0", "id": 31, "method": "tools/call", "params": {"name": "echo", "arguments": {"a": 1}}}),
+    )
+    .await;
+    send(&mut h.rmcp_out, response(&json!(1))).await;
+    assert_eq!(recv(&mut h.output).await["id"], json!(1));
+    assert_eq!(recv(&mut h.rmcp_in).await["id"], json!(31));
     assert_eq!(h.guard.ended(), None);
 }
 

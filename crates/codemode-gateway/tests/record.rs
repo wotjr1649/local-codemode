@@ -139,6 +139,7 @@ fn written_record_round_trips_with_exact_fields() {
     r.count_method(Method::from_name("x/unknown"));
     r.count_code(Code::from_name("Timeout").unwrap());
     r.count_late();
+    r.unexpressible_tools = 3;
     let p = write_at(&t.0, &r, at(1_000_000_000), 4242).unwrap();
     assert_eq!(p, t.runs().join("20010909T014640000Z-4242.json"));
     assert!(!t.runs().join("20010909T014640000Z-4242.json.tmp").exists());
@@ -158,6 +159,7 @@ fn written_record_round_trips_with_exact_fields() {
         "methods",
         "codes",
         "late_replies",
+        "unexpressible_tools",
     ];
     want.sort_unstable();
     assert_eq!(got, want);
@@ -165,6 +167,7 @@ fn written_record_round_trips_with_exact_fields() {
     assert_eq!(v["methods"]["other"], 1);
     assert_eq!(v["codes"]["Timeout"], 1);
     assert_eq!(v["late_replies"], 1);
+    assert_eq!(v["unexpressible_tools"], 3);
     assert_eq!(v["host_revision"], "2026-07-28");
     assert_eq!(v["hint"], "UNVERIFIED");
     // The default record is the all-none, all-zero closed form.
@@ -218,6 +221,7 @@ fn size_cap_is_16_kib_and_the_largest_record_fits() {
         other: u64::MAX,
     };
     r.late_replies = u64::MAX;
+    r.unexpressible_tools = u64::MAX;
     let p = write_at(&t.0, &r, at(1), u32::MAX).unwrap();
     assert!(fs::metadata(&p).unwrap().len() < 16 * 1024);
     assert_eq!(read(&p), Some(r));
@@ -256,6 +260,8 @@ fn strict_reader_rejects_schema_deviations() {
         good.replacen('{', "{\"extra\":1,", 1),
         good.replace(",\"late_replies\":0", ""),
         good.replace("\"late_replies\":0", "\"late_replies\":-1"),
+        good.replace(",\"unexpressible_tools\":0", ""),
+        good.replace("\"unexpressible_tools\":0", "\"unexpressible_tools\":\"0\""),
         good.replacen("\"ping\":0", "\"ping\":0,\"ping\":1", 1),
         good.replace("\"Busy\":0,", ""),
         format!("{good} x"),

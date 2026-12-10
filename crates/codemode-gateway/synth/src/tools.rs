@@ -215,7 +215,8 @@ pub async fn call(
             result.structured_content = Some(json!(SCALAR_VALUE));
             result
         }
-        // Ignores cancellation on purpose, so a cancelled call still gets its late reply.
+        // Does not watch cancellation, so it runs to the end; rmcp then drops the response of a request the client
+        // cancelled, so no late reply reaches the client.
         "slow" => {
             tokio::time::sleep(SLOW_DELAY).await;
             text_result("slow done")

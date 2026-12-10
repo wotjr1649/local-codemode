@@ -251,6 +251,8 @@ pub struct Record {
     pub methods: MethodCounts,
     pub codes: CodeCounts,
     pub late_replies: u64,
+    /// Tools left out of an H tools/list because the Host revision cannot express them (R4).
+    pub unexpressible_tools: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -267,6 +269,7 @@ struct Wire {
     methods: MethodCounts,
     codes: CodeCounts,
     late_replies: u64,
+    unexpressible_tools: u64,
 }
 
 impl Record {
@@ -284,6 +287,7 @@ impl Record {
             methods: MethodCounts::default(),
             codes: CodeCounts::default(),
             late_replies: 0,
+            unexpressible_tools: 0,
         }
     }
 
@@ -345,6 +349,7 @@ impl Record {
             methods: self.methods.clone(),
             codes: self.codes.clone(),
             late_replies: self.late_replies,
+            unexpressible_tools: self.unexpressible_tools,
         }
     }
 
@@ -363,6 +368,7 @@ impl Record {
             methods: w.methods,
             codes: w.codes,
             late_replies: w.late_replies,
+            unexpressible_tools: w.unexpressible_tools,
         };
         r.is_valid().then_some(r)
     }

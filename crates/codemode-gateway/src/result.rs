@@ -1,1 +1,359 @@
-//! See docs/changes/m2-synthetic-gateway/spec.md.
+//! R8: how downstream replies reach the Host, the Gateway's own errors and the cause-to-state table.
+
+use rmcp::model::{
+    CallToolResponse, CallToolResult, ContentBlock, ErrorCode, ErrorData, MetaObject, ResultType,
+};
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use crate::downstream::SendError;
+use crate::guard::RESPONSE_CAP;
+use crate::record::Code;
+
+/// The `_meta` key that marks a Gateway-originated result.
+pub const ORIGIN_KEY: &str = "io.github.wotjr1649.local-codemode/origin";
+/// JSON-RPC code of the Gateway's own errors that have no tool-result form (Busy and failures of an H tools/list).
+pub const GATEWAY_RPC_CODE: ErrorCode = ErrorCode(-32000);
+pub const UNKNOWN_TOOL: &str = "unknown tool";
+pub const DOWNSTREAM_ERROR: &str = "downstream error";
+
+pub const NOT_DISPATCHED: &str = "not_dispatched";
+pub const RESPONSE_RECEIVED: &str = "response_received";
+pub const OUTCOME_UNKNOWN: &str = "outcome_unknown";
+
+pub const fn name(code: Code) -> &'static str {
+    match code {
+        Code::InvalidRequest => "InvalidRequest",
+        Code::AuthorizationDenied => "AuthorizationDenied",
+        Code::Busy => "Busy",
+        Code::Timeout => "Timeout",
+        Code::ResourceLimitExceeded => "ResourceLimitExceeded",
+        Code::MetadataChanged => "MetadataChanged",
+        Code::ServerUnavailable => "ServerUnavailable",
+        Code::ProtocolError => "ProtocolError",
+        Code::DownstreamError => "DownstreamError",
+        Code::UnsupportedFeature => "UnsupportedFeature",
+    }
+}
+
+/// The fixed message of each code; it never carries input, paths or peer text.
+pub const fn message(code: Code) -> &'static str {
+    match code {
+        Code::InvalidRequest => "The arguments do not match the tool's input rules.",
+        Code::AuthorizationDenied => "The tool is not available.",
+        Code::Busy => "The Gateway is busy; try again later.",
+        Code::Timeout => "The request did not finish within its deadline.",
+        Code::ResourceLimitExceeded => "The request exceeded a Gateway resource limit.",
+        Code::MetadataChanged => "The tool list changed during the request; list the tools again.",
+        Code::ServerUnavailable => "The tool server is unavailable.",
+        Code::ProtocolError => "The tool server broke the protocol.",
+        Code::DownstreamError => "The tool server returned an error.",
+        Code::UnsupportedFeature => "The Gateway does not support this feature.",
+    }
+}
+
+fn codemode(code: Code, call_state: Option<&str>) -> Value {
+    let mut inner = json!({"error": name(code)});
+    if let Some(state) = call_state {
+        inner["call_state"] = json!(state);
+    }
+    json!({"codemode": inner})
+}
+
+/// A Gateway-originated tool result; `call_state` is given for H tools/call only.
+pub fn gateway_result(code: Code, call_state: Option<&str>) -> CallToolResult {
+    let mut result = CallToolResult::error(vec![ContentBlock::text(message(code))]);
+    result.structured_content = Some(codemode(code, call_state));
+    let mut meta = MetaObject::new();
+    meta.insert(ORIGIN_KEY.into(), json!("gateway"));
+    result.meta = Some(meta);
+    result
+}
+
+/// A Gateway-originated JSON-RPC error.
+pub fn gateway_rpc_error(code: Code, call_state: Option<&str>) -> ErrorData {
+    ErrorData::new(
+        GATEWAY_RPC_CODE,
+        message(code),
+        Some(codemode(code, call_state)),
+    )
+}
+
+/// R4: unknown, denied and unregistered tools get the same error.
+pub fn unknown_tool() -> ErrorData {
+    ErrorData::invalid_params(UNKNOWN_TOOL, None)
+}
+
+/// A downstream JSON-RPC error in H: its code (with the 2026-07-28 mapping of -32002 to -32602, which rmcp does
+/// not apply to a tools/call handler error), a fixed message and Gateway data; the downstream message and data go.
+pub fn downstream_rpc_error(error: &ErrorData, modern_host: bool, call: bool) -> ErrorData {
+    let code = if modern_host && error.code == ErrorCode::RESOURCE_NOT_FOUND {
+        ErrorCode::INVALID_PARAMS
+    } else {
+        error.code
+    };
+    let state = call.then_some(RESPONSE_RECEIVED);
+    ErrorData::new(
+        code,
+        DOWNSTREAM_ERROR,
+        Some(codemode(Code::DownstreamError, state)),
+    )
+}
+
+pub fn send_code(error: &SendError) -> Code {
+    Code::from_name(error.code()).unwrap_or(Code::ProtocolError)
+}
+
+/// Whether the Host response line for this result stays within the R7 output cap.
+pub fn fits(id: &Value, result: &impl Serialize) -> bool {
+    serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": id, "result": result}))
+        .is_ok_and(|line| line.len() <= RESPONSE_CAP)
+}
+
+/// Gives a result the envelope of the Host revision, as rmcp would, so its size is measured as sent.
+pub fn shape(result: &mut CallToolResult, modern_host: bool) {
+    result.result_type = modern_host.then_some(ResultType::COMPLETE);
+}
+
+/// R8 presentation of one H tools/call reply.
+pub fn present_call(
+    reply: Result<CallToolResponse, SendError>,
+    modern_host: bool,
+    id: &Value,
+) -> Result<CallToolResult, ErrorData> {
+    let received = Some(RESPONSE_RECEIVED);
+    let mut result = match reply {
+        Ok(CallToolResponse::Complete(result)) => result,
+        // Additional-input and task replies: no follow-up, no polling.
+        Ok(_) => return Ok(gateway_result(Code::UnsupportedFeature, received)),
+        Err(SendError::Rpc(error)) => return Err(downstream_rpc_error(&error, modern_host, true)),
+        Err(SendError::Denied) => return Err(unknown_tool()),
+        Err(error) => return Ok(gateway_result(send_code(&error), Some(error.call_state()))),
+    };
+    if result
+        .meta
+        .as_ref()
+        .is_some_and(|m| m.contains_key(ORIGIN_KEY))
+    {
+        return Ok(gateway_result(Code::ProtocolError, received));
+    }
+    // rmcp would move a non-object structuredContent into a text block for a 2025-11-25 Host.
+    if !modern_host
+        && result
+            .structured_content
+            .as_ref()
+            .is_some_and(|v| !v.is_object())
+    {
+        return Ok(gateway_result(Code::UnsupportedFeature, received));
+    }
+    shape(&mut result, modern_host);
+    if !fits(id, &result) {
+        return Ok(gateway_result(Code::ResourceLimitExceeded, received));
+    }
+    Ok(result)
+}
+
+/// A failed downstream step of G search or definition lookup: a result with no call_state.
+pub fn discovery_error(error: &SendError) -> CallToolResult {
+    gateway_result(send_code(error), None)
+}
+
+/// A failed downstream tools/list behind an H tools/list.
+pub fn list_error(error: &SendError, modern_host: bool) -> ErrorData {
+    match error {
+        SendError::Rpc(e) => downstream_rpc_error(e, modern_host, false),
+        e => gateway_rpc_error(send_code(e), None),
+    }
+}
+
+fn code_in(data: Option<&Value>) -> Option<Code> {
+    Code::from_name(data?.pointer("/codemode/error")?.as_str()?)
+}
+
+/// The R8 code of a Gateway-originated result; None for a downstream result.
+pub fn result_code(result: &CallToolResult) -> Option<Code> {
+    let gateway = result.meta.as_ref()?.get(ORIGIN_KEY)? == "gateway";
+    gateway
+        .then(|| code_in(result.structured_content.as_ref()))
+        .flatten()
+}
+
+/// The R8 code of a Gateway or downstream JSON-RPC error; None for SDK or routing errors.
+pub fn error_code(error: &ErrorData) -> Option<Code> {
+    code_in(error.data.as_ref())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gateway_result_shape() {
+        let r = serde_json::to_value(gateway_result(Code::Timeout, Some(OUTCOME_UNKNOWN))).unwrap();
+        assert_eq!(
+            r,
+            json!({
+                "resultType": "complete",
+                "content": [{"type": "text", "text": message(Code::Timeout)}],
+                "isError": true,
+                "structuredContent": {"codemode": {"error": "Timeout", "call_state": "outcome_unknown"}},
+                "_meta": {ORIGIN_KEY: "gateway"},
+            })
+        );
+        let r = serde_json::to_value(gateway_result(Code::InvalidRequest, None)).unwrap();
+        assert_eq!(
+            r["structuredContent"],
+            json!({"codemode": {"error": "InvalidRequest"}})
+        );
+    }
+
+    #[test]
+    fn every_code_round_trips_and_send_errors_map() {
+        for code in [
+            Code::InvalidRequest,
+            Code::AuthorizationDenied,
+            Code::Busy,
+            Code::Timeout,
+            Code::ResourceLimitExceeded,
+            Code::MetadataChanged,
+            Code::ServerUnavailable,
+            Code::ProtocolError,
+            Code::DownstreamError,
+            Code::UnsupportedFeature,
+        ] {
+            assert_eq!(Code::from_name(name(code)), Some(code));
+            assert_eq!(result_code(&gateway_result(code, None)), Some(code));
+            assert_eq!(error_code(&gateway_rpc_error(code, None)), Some(code));
+        }
+        let rows = [
+            (SendError::Denied, Code::AuthorizationDenied, NOT_DISPATCHED),
+            (
+                SendError::Unavailable,
+                Code::ServerUnavailable,
+                NOT_DISPATCHED,
+            ),
+            (SendError::Protocol, Code::ProtocolError, NOT_DISPATCHED),
+            (
+                SendError::Timeout { dispatched: false },
+                Code::Timeout,
+                NOT_DISPATCHED,
+            ),
+            (
+                SendError::Timeout { dispatched: true },
+                Code::Timeout,
+                OUTCOME_UNKNOWN,
+            ),
+            (
+                SendError::ResourceLimit { dispatched: true },
+                Code::ResourceLimitExceeded,
+                OUTCOME_UNKNOWN,
+            ),
+            (
+                SendError::MetadataChanged,
+                Code::MetadataChanged,
+                OUTCOME_UNKNOWN,
+            ),
+            (SendError::Closed, Code::ServerUnavailable, OUTCOME_UNKNOWN),
+            (
+                SendError::Unsupported,
+                Code::UnsupportedFeature,
+                RESPONSE_RECEIVED,
+            ),
+        ];
+        for (e, code, state) in rows {
+            assert_eq!((send_code(&e), e.call_state()), (code, state), "{e:?}");
+        }
+    }
+
+    #[test]
+    fn downstream_errors_keep_code_and_drop_text() {
+        let e = ErrorData::new(
+            ErrorCode(-32002),
+            "SYNTH-CANARY-RPC",
+            Some(json!("SYNTH-CANARY-DATA")),
+        );
+        let modern = downstream_rpc_error(&e, true, true);
+        let legacy = downstream_rpc_error(&e, false, true);
+        assert_eq!(
+            (modern.code, legacy.code),
+            (ErrorCode(-32602), ErrorCode(-32002))
+        );
+        let other =
+            downstream_rpc_error(&ErrorData::new(ErrorCode(-32000), "x", None), true, false);
+        assert_eq!(other.code, ErrorCode(-32000));
+        assert_eq!(
+            other.data,
+            Some(json!({"codemode": {"error": "DownstreamError"}}))
+        );
+        let text = serde_json::to_string(&[modern, legacy]).unwrap();
+        assert!(!text.contains("CANARY"));
+        assert!(text.contains(r#""call_state":"response_received""#));
+    }
+
+    #[test]
+    fn output_cap_boundary() {
+        let id = json!(7);
+        let empty = serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": id, "result": ""}))
+            .unwrap()
+            .len();
+        let exact = "a".repeat(RESPONSE_CAP - empty);
+        assert!(fits(&id, &exact));
+        assert!(!fits(&id, &format!("{exact}a")));
+    }
+
+    #[test]
+    fn presentation_rows() {
+        let id = json!(1);
+        let complete = |v: Value| -> Result<CallToolResponse, SendError> {
+            Ok(CallToolResponse::Complete(
+                serde_json::from_value(v).unwrap(),
+            ))
+        };
+        let code = |r: Result<CallToolResult, ErrorData>| r.ok().as_ref().and_then(result_code);
+        let forged = json!({"content": [], "_meta": {ORIGIN_KEY: "gateway"}});
+        assert_eq!(
+            code(present_call(complete(forged), true, &id)),
+            Some(Code::ProtocolError)
+        );
+        let scalar = json!({"content": [], "structuredContent": 42});
+        assert_eq!(
+            code(present_call(complete(scalar.clone()), false, &id)),
+            Some(Code::UnsupportedFeature)
+        );
+        let null = json!({"content": [], "structuredContent": null});
+        assert_eq!(
+            code(present_call(complete(null.clone()), false, &id)),
+            Some(Code::UnsupportedFeature)
+        );
+        let passed = present_call(complete(null), true, &id).unwrap();
+        assert_eq!(
+            serde_json::to_value(passed).unwrap()["structuredContent"],
+            Value::Null
+        );
+        assert_eq!(
+            present_call(complete(scalar), true, &id)
+                .unwrap()
+                .structured_content,
+            Some(json!(42))
+        );
+        let legacy = present_call(
+            complete(json!({"content": [], "isError": true})),
+            false,
+            &id,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(legacy).unwrap(),
+            json!({"content": [], "isError": true})
+        );
+        let big = json!({"content": [{"type": "text", "text": "b".repeat(RESPONSE_CAP)}]});
+        assert_eq!(
+            code(present_call(complete(big), true, &id)),
+            Some(Code::ResourceLimitExceeded)
+        );
+        assert_eq!(
+            present_call(Err(SendError::Denied), true, &id).unwrap_err(),
+            unknown_tool()
+        );
+    }
+}
