@@ -26,6 +26,8 @@ Rust로 개발하는 로컬 Code Mode Gateway다. Claude Code와 Codex에서 기
 
 진행 중인 change의 ID와 intent·spec·plan 경로는 devflow `change-check <stage>`가 알려 준다. 끝난 change는 `docs/changes/<id>/`에 intent·spec·plan만 이력으로 남고, 종료 요약은 Git 이력에 있다.
 
+공통 작업 지침은 [AGENTS.md](AGENTS.md)를 따른다. VM 없이 현재 PC의 검토된 고정 합성 검사부터 시작하며 필수 Native 관문이 미증명이면 후속 단계로 전이하지 않는다. 문서 정리가 제품 코드·실행·OS 변경·실제 MCP·배포·커밋/푸시를 자동 허용하지 않는다.
+
 ## 커밋 전 검사
 
 저장소는 공개다. clone마다 한 번 `.git/hooks/pre-commit`을 다음 내용으로 만들어 커밋 전에 개인 정보 검사를 돌린다.
@@ -34,5 +36,3 @@ Rust로 개발하는 로컬 Code Mode Gateway다. Claude Code와 Codex에서 기
 #!/bin/sh
 exec pwsh -NoProfile -File scripts/privacy-check.ps1
 ```
-
-공통 작업 지침은 [AGENTS.md](AGENTS.md)를 따른다. VM 없이 현재 PC의 검토된 고정 합성 검사부터 시작하며 필수 Native 관문이 미증명이면 후속 단계로 전이하지 않는다. 문서 정리가 제품 코드·실행·OS 변경·실제 MCP·배포·커밋/푸시를 자동 허용하지 않는다.

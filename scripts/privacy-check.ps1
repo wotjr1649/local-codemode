@@ -11,7 +11,7 @@ $ErrorActionPreference = 'Stop'
 Set-Location (git rev-parse --show-toplevel)
 $id = [System.Security.Principal.WindowsIdentity]::GetCurrent()
 $names = @($id.Name.Split('\')[-1])
-if ($env:USERPROFILE) { $names += Split-Path $env:USERPROFILE -Leaf }
+if ($env:USERPROFILE) { $leaf = Split-Path $env:USERPROFILE -Leaf; if ($leaf) { $names += $leaf } }
 $paths = foreach ($n in @($names | Sort-Object -Unique)) {
     foreach ($p in "Users\$n", "Users/$n", "Users\\$n") {
         @{ Kind = 'account-path'; Mode = '-F'; Value = $p; Word = $true }
