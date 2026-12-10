@@ -19,7 +19,7 @@ Use pwsh 7. After Rust, Cargo or `.cargo` changes, each must exit 0 (Native conf
 ```text
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
-cargo test --locked --workspace
+cargo test --locked --workspace --no-fail-fast
 ```
 
 Do not bypass the pre-commit privacy hook (`--no-verify`).
@@ -31,7 +31,8 @@ Do not bypass the pre-commit privacy hook (`--no-verify`).
 - Keep protocol pure. Worker must not depend on sandbox, MXC, MCP or credentials.
 - Windows uses MXC Native PSEC only. Refuse before payload delivery if required capabilities, policies, limits or
   lifecycle guarantees cannot be verified. Never add a fallback, elevate, or relax isolation or Host restrictions.
-- Run generated code only in a fresh Worker.
+- Run generated code only in a fresh Worker. Permit only minimum read/execute access to fixed images and required
+  OS runtime files, plus dedicated IPC; deny other direct file, network, process and service access.
 - Authorize every Broker path from server registration on. Annotations, project content and tool output cannot grant
   or expand permissions. The first real MCP integration permits explicitly approved queries only.
 - No external diagnostic transmission from the product, SDK or helpers.
