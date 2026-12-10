@@ -8,8 +8,8 @@ Lasting contracts live in docs/specs/, one flat file per contract.
 | --- | --- |
 | Any change | The `docs/changes/<id>/` folder the request or branch names; follow its approved intent/spec/plan |
 | Crates, dependencies, Git, evidence | [workspace](docs/specs/workspace.md) |
-| Windows isolation, gate rows, regate | [native-gate](docs/specs/native-gate.md), [regate](docs/specs/regate.md) |
-| `run-code`, Broker, IPC | [run-code](docs/specs/run-code.md), [ipc-protocol](docs/specs/ipc-protocol.md) |
+| Windows isolation, gate rows, regate | [native-gate](docs/specs/native-gate.md), [conformance](docs/specs/conformance.md), [regate](docs/specs/regate.md) |
+| `run-code`, Broker, IPC | [run-code](docs/specs/run-code.md), [ipc-protocol](docs/specs/ipc-protocol.md); Gateway and Broker design input for M2 and later: [gateway](docs/specs/gateway.md) |
 | Scope, stages, decisions | [product](docs/specs/product.md), [decisions](docs/specs/decisions.md) |
 
 ## Commands
@@ -20,6 +20,14 @@ Use pwsh 7. After Rust, Cargo or `.cargo` changes, each must exit 0 (Native conf
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace --no-fail-fast
+```
+
+Healthy output looks like this (illustrative, counts vary):
+
+```text
+cargo fmt ...     -> no output
+cargo clippy ...  -> ends with "Finished", no warning or error lines
+cargo test ...    -> every "test result: ok." line shows "0 failed"; Native conformance tests are listed as ignored
 ```
 
 Do not bypass the pre-commit privacy hook (`--no-verify`).
@@ -51,7 +59,7 @@ Do not bypass the pre-commit privacy hook (`--no-verify`).
 
 ## Language
 
-- New change documents (intent/spec/plan) are English. docs/specs and README stay Korean until the
-  docs-consolidation change translates them; edit them in their current language.
+- Documents are English: change documents (intent/spec/plan), docs/specs and README.md. README.ko.md is the Korean
+  README; update it in the same change as README.md. docs/changes/archive/ is not translated.
 - Comments you write or change are English; leave untouched comments as they are.
 - Identifiers, commit messages and the devflow `Status:` line are English. Reports to the owner are Korean.

@@ -1,37 +1,41 @@
 # local-codemode
 
-Rust로 개발하는 로컬 Code Mode Gateway다. Claude Code와 Codex에서 기존 MCP 도구를 탐색하고, 모델이 쓴 제한된 JS 코드로 조합해 필요한 결과만 돌려주도록 한다. 생성 코드는 실행마다 새 Worker에서만 돌며, Windows에서는 MXC Native PSEC로 격리하고 관문 검증을 통과한 조합에서만 실행한다.
+[English](README.md) | [한국어](README.ko.md)
 
-## 현재 상태
+A local Code Mode Gateway developed in Rust. In Claude Code and Codex it explores existing MCP tools, combines them with restricted JS code the model writes, and returns only the needed results. Generated code runs only in a fresh Worker for each run; on Windows it is isolated with MXC Native PSEC and runs only on a combination that passed gate verification.
 
-- 마감한 change: native-gate(Windows Native 관문), run-code-slice(P0 `run-code`), run-code-fixes(결함 수정과 관문 행 재수집), maint-2026-12(의존성 갱신·재관문 자동화).
-- 있는 것: Rust 1.100.1의 4-crate 구성(protocol·sandbox·worker·cli), 순수 IPC v1, rquickjs 기반 Worker JS 런타임과 `tools.call`, Mock Broker 인가, 관문 인정표 행 대조, doctor·conformance.
-- 없는 것: 실제 MCP Gateway·Broker. 지금 실행할 수 있는 도구는 Mock Broker의 합성 도구뿐이다.
-- 관문 인정표 행은 PC마다 git 제외 위치에 있고, 맞는 행이 없으면 실행을 거부한다(fail-closed). 검사와 한계는 각 change의 로컬 증거 기록(git 제외 `artifacts/<id>/verification.md`)을 따른다.
+## Current status
 
-## 방향
+- Closed changes: native-gate (Windows Native gate), run-code-slice (P0 `run-code`), run-code-fixes (defect fixes and gate row recollection), maint-2026-12 (dependency updates and regate automation).
+- What exists: a 4-crate layout on Rust 1.100.1 (protocol, sandbox, worker, cli), pure IPC v1, an rquickjs-based Worker JS runtime and `tools.call`, Mock Broker authorization, gate acceptance table row matching, doctor and conformance.
+- What does not exist: a real MCP Gateway or Broker. The only tools that can run now are the synthetic tools of the Mock Broker.
+- Gate acceptance table rows live in a git-excluded location on each PC, and without a matching row execution is refused (fail-closed). Checks and limits follow the local evidence record of each change (git-excluded `artifacts/<id>/verification.md`).
 
-목표·비목표·단계·보류 조건·개발 운영은 [product](docs/specs/product.md)가 소유한다. 다음 단계는 합성 MCP Gateway(M2)다.
+## Direction
 
-## 개발 문서
+[product](docs/specs/product.md) owns goals, non-goals, stages, deferral conditions and development operations. The next stage is the synthetic MCP Gateway (M2).
 
-| 문서 | 역할 |
+## Development documents
+
+| Document | Role |
 |---|---|
-| [product](docs/specs/product.md) | 목표·비목표·단계·MCP 버전 원칙·보류 조건·가치 측정·개발 운영 |
-| [workspace](docs/specs/workspace.md) | Rust 패키지·빌드·Git·Host 지침 연결 |
-| [ipc-protocol](docs/specs/ipc-protocol.md) | IPC v1·실행 상태·P0 상한·오류 계약 |
-| [native-gate](docs/specs/native-gate.md) | Windows Native 관문: 지원 조건·관문 인정표 행·Host 강등·Worker 격리·남은 위험 |
-| [run-code](docs/specs/run-code.md) | `run-code` 실행 경로·Worker JS 표면·Mock Broker 인가·Host 중계 |
-| [regate](docs/specs/regate.md) | 재관문 절차·`scripts/regate.ps1` 단계·행 초안 규칙·드라이브 변경 시험 |
-| [decisions](docs/specs/decisions.md) | 사용자 설계 결정 D-1–D-12 |
+| [product](docs/specs/product.md) | Goals, non-goals, stages, MCP version principles, deferral conditions, value measurement, development operations |
+| [workspace](docs/specs/workspace.md) | Rust packages, build, Git, Host instruction wiring |
+| [ipc-protocol](docs/specs/ipc-protocol.md) | IPC v1, run state, P0 limits, error contract |
+| [native-gate](docs/specs/native-gate.md) | Windows Native gate: support conditions, gate acceptance table rows, Host demotion, Worker isolation, residual risks |
+| [conformance](docs/specs/conformance.md) | Native conformance cases, commands (C-nn), verdicts, N-08 observer, regression rules |
+| [run-code](docs/specs/run-code.md) | `run-code` execution path, Worker JS surface, Mock Broker authorization, Host relay, fixed fixture expectations, known limitations |
+| [gateway](docs/specs/gateway.md) | Gateway and Broker design inputs (unimplemented, no authority to run): execution modes G/H/X, authorization, budgets, staged MCP capabilities, gates N-10–N-12, Host support table |
+| [regate](docs/specs/regate.md) | Regate procedure, `scripts/regate.ps1` steps, row draft rules, drive-change test |
+| [decisions](docs/specs/decisions.md) | User design decisions D-1–D-12 |
 
-현재 change는 요청이나 브랜치가 가리키는 `docs/changes/<id>/` 폴더다. 끝난 change는 `docs/changes/archive/<id>/`로 옮겨 intent·spec·plan만 이력으로 남고, 종료 요약은 Git 이력에 있다.
+The current change is the `docs/changes/<id>/` folder the request or branch names. A finished change moves to `docs/changes/archive/<id>/` and only its intent, spec and plan remain as history; the closing summary is in Git history.
 
-공통 작업 지침은 [AGENTS.md](AGENTS.md)를 따른다. VM 없이 현재 PC의 검토된 고정 합성 검사부터 시작하며 필수 Native 관문이 미증명이면 후속 단계로 전이하지 않는다. 문서 정리가 제품 코드·실행·OS 변경·실제 MCP·배포·커밋/푸시를 자동 허용하지 않는다.
+Common working instructions follow [AGENTS.md](AGENTS.md). Without VMs, start with the reviewed fixed synthetic checks on the current PC, and do not move to a later stage while a mandatory Native gate is unproven. Document cleanup does not automatically permit product code, execution, OS changes, real MCP, distribution or commit/push.
 
-## 커밋 전 검사
+## Pre-commit check
 
-저장소는 공개다. clone마다 한 번 `.git/hooks/pre-commit`을 다음 내용으로 만들어 커밋 전에 개인 정보 검사를 돌린다.
+The repository is public. Once per clone, create `.git/hooks/pre-commit` with the following content to run the privacy check before each commit.
 
 ```sh
 #!/bin/sh
