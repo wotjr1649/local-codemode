@@ -1,6 +1,6 @@
 # Intent: Docs consolidation and English transition
 
-Status: draft
+Status: approved 2026-12-10 by owner (chat); sha256 312768a98c1404b289d89a02805ad59d2cd4e67a014bca805851332a430bf5c0
 
 ## Problem
 
