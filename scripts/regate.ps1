@@ -296,6 +296,19 @@ function Test-OwnAcnoOnly($Before, $After, $Rep, [bool]$Launcher) {
     $changed = @(@($a | Where-Object { $_ -cnotin $b }) + @($b | Where-Object { $_ -cnotin $a }))
     $changed.Count -gt 0 -and @($changed | Where-Object { $_ -cnotin $own }).Count -eq 0
 }
+# lifecycle-fault의 마지막 표본 Host는 강제 종료돼 run 디렉터리 하나(deny-list.txt만)를 남기고, 다음 Host 시작 정리가
+# 지운다(2026-12-10 소유자 결정). 직후 차이가 runs뿐이고 사라진 항목 없이 새 항목이 마지막 표본의 run_id 하나일 때만 그 이름을 돌려준다.
+function Get-LastSampleRun($Before, $After, $Rep) {
+    if (-not $Before -or -not $After -or -not $Rep) { return $null }
+    $d = @(Compare-Snapshot $Before $After)
+    if ($d.Count -ne 1 -or $d[0] -cne 'runs') { return $null }
+    $b = @(Get-Path $Before 'runs'); $a = @(Get-Path $After 'runs')
+    $added = @($a | Where-Object { $_ -cnotin $b })
+    $samples = @(Get-Path $Rep 'samples')
+    $last = if ($samples.Count) { Get-Path $samples[-1] 'run_id' }
+    if (@($b | Where-Object { $_ -cnotin $a }).Count -or $added.Count -ne 1 -or $added[0] -isnot [string] -or $added[0] -cnotmatch '^[0-9a-f]{32}\z' -or $added[0] -cne $last) { return $null }
+    $added[0]
+}
 function Compare-Snapshot($A, $B, [switch]$DropLocks) {
     $diff = [Collections.Generic.List[string]]::new()
     $names = @($A.PSObject.Properties.Name + $B.PSObject.Properties.Name | Select-Object -Unique)
@@ -574,8 +587,10 @@ function Get-Snapshot([string]$Tag) {
     $r = Invoke-Job 60 @([Environment]::ProcessPath, '-NoProfile', '-File', (Join-Path $Root "$Fixtures\residue-snapshot.ps1"), '-Out', $file) (StepFile "$Tag.snap.txt")
     if ($r.Code -eq 0 -and (Test-Path -LiteralPath $file)) { Read-Json $file }
 }
-function Invoke-Case([string]$Id, [int]$Seconds, [bool]$Launcher) {
+# $Base: 이 case의 before 대신 비교할 snapshot. $Removed: 보고서 stale_runs_removed가 정확히 이 run ID여야 한다.
+function Invoke-Case([string]$Id, [int]$Seconds, [bool]$Launcher, $Base = $null, [string]$Removed = '') {
     $before = Get-Snapshot "$Id-before"
+    if ($Base) { $before = $Base }
     $file = StepFile "$Id.json"
     $r = Invoke-Job $Seconds @($CliRel, 'conformance', '--case', $Id, '--manifest', $ManifestRel) $file
     $after = Get-Snapshot "$Id-after"
@@ -587,6 +602,8 @@ function Invoke-Case([string]$Id, [int]$Seconds, [bool]$Launcher) {
     if (-not $rep) { return }
     Add-Check "$Id verdict matched" ((Get-CaseVerdict $rep) -ceq 'matched') ([string](Get-CaseVerdict $rep))
     Add-Check "$Id report key equals the build key" (Test-SameKey (Get-Path $rep 'probe', 'key') $script:BuildKey)
+    if ($Removed) { Add-Check "$Id Host start removed the left run directory" ((@(Get-Path $rep 'stale_runs_removed') -join ',') -ceq $Removed) }
+    $script:CaseBefore = $before; $script:LeftRun = ''
     foreach ($s in @(@('after', $after), @('after10s', $late))) {
         if ($s[0] -ceq 'after10s' -and -not $Launcher) { continue }
         # if 문 출력은 빈 배열을 $null로 풀므로 바깥에서 @()로 감싼다(StrictMode의 .Count).
@@ -601,6 +618,16 @@ function Invoke-Case([string]$Id, [int]$Seconds, [bool]$Launcher) {
             $script:Data["$Id-acno-settle-seconds"] = $waited
             Add-Check "$Id own container named-object directory cleared within 30 s" ($null -ne $waited) "after=$($d -join ','); seconds=$waited"
             if ($null -ne $waited) { $d = @() }
+        }
+        if ($s[0] -ceq 'after' -and $Id -ceq 'lifecycle-fault' -and $d.Count) {
+            $left = Get-LastSampleRun $before $after $rep
+            # 하위 디렉터리는 이름 뒤에 '/'를 붙여 파일 deny-list.txt와 구분한다. @()는 바깥에 둔다(if 출력이 배열을 푼다).
+            $names = @(if ($left) { Get-ChildItem -LiteralPath (Join-Path $Root ".local\runs\$left") -Force -ErrorAction SilentlyContinue | ForEach-Object { if ($_.PSIsContainer) { $_.Name + '/' } else { $_.Name } } })
+            if ($left -and $names.Count -eq 1 -and $names[0] -ceq 'deny-list.txt') {
+                $script:LeftRun = $left
+                Add-Check "$Id snapshot after differs only by the last sample run directory (deny-list.txt only)" $true $left
+                continue
+            }
         }
         Add-Check "$Id snapshot $($s[0]) equals before outside time fields" ($d.Count -eq 0) ($d -join ',')
     }
@@ -629,6 +656,10 @@ function Step-Lifecycle {
     if (Test-AnyFail) { return }
     Initialize-BuildKey
     Invoke-Case 'lifecycle-fault' $LifecycleSeconds $false
+    if ((Test-AnyFail) -or -not $script:LeftRun) { return }
+    # 남은 마지막 표본 디렉터리는 다음 Host 시작이 지운다: smoke 한 번으로 정리와 lifecycle-fault 실행 전 상태를 확인한다.
+    $smoke = @($Cases | Where-Object { $_[0] -ceq 'smoke' })[0]
+    Invoke-Case 'smoke' $smoke[1] $false $script:CaseBefore $script:LeftRun
 }
 
 function Step-N08 {
@@ -1033,6 +1064,15 @@ function Invoke-SelfTest {
         Assert-That 'acno: only the case own container SID changed -> settle allowed' (Test-OwnAcnoOnly (& $sb '["a"]' '[]') (& $sb '["a","S-1-15-2-9"]' '[]') $rp $false)
         Assert-That 'acno: another SID changed -> no settle' (-not (Test-OwnAcnoOnly (& $sb '["a"]' '[]') (& $sb '["a","S-1-15-2-8"]' '[]') $rp $false))
         Assert-That 'acno: another field differs too -> no settle' (-not (Test-OwnAcnoOnly (& $sb '["a"]' '[]') (& $sb '["a","S-1-15-2-9"]' '["x"]') $rp $false))
+
+        # lifecycle-fault 마지막 표본 run 디렉터리만 허용 대상이다
+        $id1 = 'a' * 32; $id2 = 'b' * 32
+        $lr = { param($runs, $acno) ('{"at":"t","acno":' + $acno + ',"runs":' + $runs + '}') | ConvertFrom-Json }
+        $lrep = ('{"samples":[{"run_id":"' + $id2 + '"},{"run_id":"' + $id1 + '"}]}') | ConvertFrom-Json
+        Assert-That 'lifecycle: only the last sample run directory added -> allowed' ((Get-LastSampleRun (& $lr '[]' '[]') (& $lr "[`"$id1`"]" '[]') $lrep) -ceq $id1)
+        Assert-That 'lifecycle: an earlier sample run directory -> not allowed' ($null -eq (Get-LastSampleRun (& $lr '[]' '[]') (& $lr "[`"$id2`"]" '[]') $lrep))
+        Assert-That 'lifecycle: runs and another field differ -> not allowed' ($null -eq (Get-LastSampleRun (& $lr '[]' '[]') (& $lr "[`"$id1`"]" '["x"]') $lrep))
+        Assert-That 'lifecycle: a runs entry removed as well -> not allowed' ($null -eq (Get-LastSampleRun (& $lr "[`"$id2`"]" '[]') (& $lr "[`"$id1`"]" '[]') $lrep))
 
         # C-17 기대
         $j = { param($t) $t | ConvertFrom-Json }
