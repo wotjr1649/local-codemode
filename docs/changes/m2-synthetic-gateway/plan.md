@@ -1,6 +1,6 @@
 # Plan: M2 synthetic Gateway, first change
 
-Status: draft
+Status: approved 2026-12-11 by owner (chat); sha256 fec839b53bdcc90923c00820cc1643bb7d04327b244e42e80d73abc47c07af21
 
 ## Goal
 
