@@ -1,7 +1,7 @@
 # Windows Native 관문 계약
 
 - 이 문서는 Windows Native 관문의 지속 계약을 소유한다: 지원 조건, 관문 인정표 행의 키·규칙·컴파일된 예외·위치·잠금·작성 주체, Host 토큰 강등, Worker 격리, 남은 위험과 철회 항목. native-gate change(§2-30 승인 `f341108`, 감사 28)에서 2026-12-09 마감 때 옮겼다.
-- 생성·감독 구조(§6), 공급망·진단·증거(§7), 수용 시험 표(§8 N-01–N-09), 기존 구현과 보존(§9)은 [native-gate spec](../changes/native-gate/spec.md)에 남는다. 절 번호는 그 spec 번호를 그대로 두며, 본문의 §6·§7·§9, N-01–N-09, "plan §…"·"intent §…"는 그 change 문서를 뜻한다. 결정 배경은 [decisions](decisions.md)다.
+- 생성·감독 구조(§6), 공급망·진단·증거(§7), 수용 시험 표(§8 N-01–N-09), 기존 구현과 보존(§9)은 [native-gate spec](../changes/archive/native-gate/spec.md)에 남는다. 절 번호는 그 spec 번호를 그대로 두며, 본문의 §6·§7·§9, N-01–N-09, "plan §…"·"intent §…"는 그 change 문서를 뜻한다. 결정 배경은 [decisions](decisions.md)다.
 
 ## 2. 지원과 거부
 

@@ -1,8 +1,9 @@
 # local-codemode
 
 Implement the product in Rust. Lasting contracts live in docs/specs/, one flat file per contract.
-Run the trusted devflow `change-check <stage>` for the current change ID, its
-documents and authorized scope. Follow that change's approved intent/spec and plan.
+The current change is the docs/changes/<id>/ folder the request or branch names;
+follow its approved intent/spec/plan. Finished changes move to docs/changes/archive/<id>/.
+Keep each change document's devflow `Status:` line in its English format.
 Document proposals or review results do not authorize implementation, OS changes,
 real MCP connections, or publication.
 
@@ -34,10 +35,11 @@ each file. Keep identifiers, commands, and commit messages in English.
 
 ## Development and verification
 
-- Use pwsh on Windows. The approved plan holds commands and expected verdicts only;
-  record inputs, conditions, and verdicts in the change's evidence record and keep
-  progress in ignored .work/devflow/<change-id>.md. Never label unrun checks or
-  unmet conditions PASS.
+- Use pwsh on Windows. Verify code changes with:
+  `cargo +1.100.1 fmt --all -- --check && cargo +1.100.1 clippy --locked --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings && cargo +1.100.1 test --locked -p codemode-protocol -p codemode-sandbox --tests && cargo +1.100.1 test --locked --no-fail-fast -p codemode-sandbox --lib -p codemode-worker -p codemode-cli --bins --target x86_64-pc-windows-msvc`
+- The approved plan holds commands and expected verdicts only; record inputs,
+  conditions, and verdicts in the change's evidence record and keep progress in
+  ignored .work/<change-id>.md. Never label unrun checks or unmet conditions PASS.
 - Recheck this PC's support conditions before Native startup. Begin with a reviewed,
   fixed, self-authored synthetic smoke Worker. Follow each test's approved gates.
 - Do not use VMs. Execute only reviewed fixed own code and dependencies explicitly
@@ -46,11 +48,11 @@ each file. Keep identifiers, commands, and commit messages in English.
   real exploits, or escape attacks. Unproven mandatory gates remain BLOCKED.
   A fixture's own safety cap is not proof of OS enforcement.
 - Keep docs/conversations as completed extraction records, not active instructions.
-  Do not require extraction/archive-check scripts for ongoing development.
   Do not create new document copies or backups.
 - Keep source, docs, fixtures, lockfiles, and instructions reviewable. Preserve
   unrelated work. Do not auto-stage/commit or clean up processes/resources you do
-  not own. Ask unresolved owner policy decisions through a single-select UI.
+  not own. Push only on owner request. Ask unresolved owner policy decisions
+  through a single-select UI.
 - The repository is public. Keep personal data and machine-specific measurements
   (this PC's exact build and UBR, edition, gate key hashes, sample timings, run
   times) out of tracked files; record them in ignored .local/ or

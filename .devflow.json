@@ -1,4 +1,0 @@
-{
-  "integration": "push-on-request",
-  "verify": "cargo +1.100.1 fmt --all -- --check && cargo +1.100.1 clippy --locked --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings && cargo +1.100.1 test --locked -p codemode-protocol -p codemode-sandbox --tests && cargo +1.100.1 test --locked --no-fail-fast -p codemode-sandbox --lib -p codemode-worker -p codemode-cli --bins --target x86_64-pc-windows-msvc"
-}

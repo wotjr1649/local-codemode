@@ -1,13 +1,13 @@
 # Rust 워크스페이스와 개발 규칙
 
-- 문서판: workspace-9(2026-12-08 devflow 0.13.0 구조 이전·toolchain 1.100.1, 사용자 승인 전). 직전판 workspace-8은 2026-12-05 재기준화판. 기준일: 2026-12-08.
-- foundation change에서 나온 Rust/루트 계약이다. 현재 change의 ID와 intent·spec·plan은 devflow `change-check <stage>`가 알려 준다.
+- 문서판: workspace-10(2026-12-10 devflow 0.16.0 이전). 직전판 workspace-9는 2026-12-08 devflow 0.13.0 구조 이전·toolchain 1.100.1판. 기준일: 2026-12-10.
+- foundation change에서 나온 Rust/루트 계약이다. 현재 change는 요청이나 브랜치가 가리키는 `docs/changes/<id>/` 폴더다.
 
 ## 1. 실제 루트 구성
 
 ```text
 local-codemode/
-  AGENTS.md / CLAUDE.md / .devflow.json
+  AGENTS.md / CLAUDE.md
   Cargo.toml / Cargo.lock / rust-toolchain.toml
   .cargo/config.toml  # MXC 비라우팅 빌드 입력, B-03에서 추가
   .gitignore / .gitattributes
@@ -19,6 +19,7 @@ local-codemode/
     codemode-cli/
   docs/
     changes/<id>/{intent,spec,plan}.md  # change마다 하나의 출시 결과
+    changes/archive/<id>/  # 끝난 change 이력, 내부 링크는 유지하지 않음
     specs/{workspace,ipc-protocol,decisions}.md  # 계약마다 평면 파일 하나
     conversations/
   .work/ / artifacts/ / .local/ / target/  # 진행 상태·가린 증거·원시 증거·빌드 출력, ignore
@@ -69,6 +70,6 @@ MXC 비라우팅에는 project-local .cargo/config.toml이 필요하다(B-00 정
 
 ## 5. 문서 운영
 
-개발 기준은 현재 change의 intent/spec/plan과 docs/specs/의 계약이다(devflow 0.13.0). 정책은 intent, 기술 계약은 spec, 파일·명령·기대 판정은 plan이 소유하고, 승인된 plan에는 결과를 쓰지 않는다. 진행 상태·다음 행동은 git 제외 `.work/devflow/<id>.md`, 검토된 가린 검증 요약은 git 제외 `artifacts/<id>/verification.md`, 원시 증거는 .local/에 둔다. 공개 이력에 남길 요약은 종료 커밋 메시지나 PR에 가린 형태로 쓴다. 증거 기록은 추가만 한다. git 제외 증거는 승인 요청에, 관문 인정표는 행을 쓴 뒤 종료 커밋 메시지에 SHA-256을 남기고 로컬에서 그 해시와 대조해 검토한다. 오래 유지되는 구현 계약은 change를 닫을 때 docs/specs/에 평면 파일로 옮기고, 닫힌 change 폴더에는 intent·spec·plan만 남기며 종료 요약은 마지막 커밋 메시지나 PR에 둔다. 검토 이력은 Git 이력에 둔다. 변경된 계약은 사용자 승인 범위와 독립 검토에 연결하고 기존 로컬 assignment의 해시/감사를 현재 입력에 맞춘다. 문서 변경만으로 제품 실행 범위를 늘리지 않는다.
+개발 기준은 현재 change의 intent/spec/plan과 docs/specs/의 계약이다(devflow 0.16.0). 정책은 intent, 기술 계약은 spec, 파일·명령·기대 판정은 plan이 소유하고, 승인된 plan에는 결과를 쓰지 않는다. 각 문서의 승인은 제목 다음 첫 줄의 영어 `Status:` 줄이 담는다. 진행 상태·다음 행동은 git 제외 `.work/<id>.md`, 검토된 가린 검증 요약은 git 제외 `artifacts/<id>/verification.md`, 원시 증거는 .local/에 둔다. 공개 이력에 남길 요약은 종료 커밋 메시지나 PR에 가린 형태로 쓴다. 증거 기록은 추가만 한다. git 제외 증거는 승인 요청에, 관문 인정표는 행을 쓴 뒤 종료 커밋 메시지에 SHA-256을 남기고 로컬에서 그 해시와 대조해 검토한다. 오래 유지되는 구현 계약은 change를 닫을 때 docs/specs/에 평면 파일로 옮기고, 닫힌 change 폴더는 intent·spec·plan만 남겨 `docs/changes/archive/<id>/`로 옮기며 종료 요약은 마지막 커밋 메시지나 PR에 둔다. 검토 이력은 Git 이력에 둔다. 변경된 계약은 사용자 승인 범위와 독립 검토에 연결한다. 승인은 각 문서의 `Status:` 줄이 담고, 검토 증거는 PR 본문이나 보고에 둔다. 문서 변경만으로 제품 실행 범위를 늘리지 않는다.
 
 conversations는 추출 완료 보관물이다. 정본 판별 사본·초안·승인 대화·완료된 문서 전환 과정을 별도 개발 문서로 계속 쌓지 않는다. 재추출/보관 검증 스크립트를 개발 필수 조건으로 요구하지 않는다. 새 사본·백업을 만들지 않는다.
