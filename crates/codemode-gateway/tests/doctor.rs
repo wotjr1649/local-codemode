@@ -1,0 +1,367 @@
+//! AC-3 doctor rows (R10): newer other-profile record, no matching record, no-negotiation record,
+//! malformed, oversized and reparse-point record files, and the bounded newest-100 window.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use codemode_gateway::doctor::{Inputs, RMCP_VERSION, SynthCheck, build, check_synth, scan};
+use codemode_gateway::record::{HostCategory, JobResult, Record, Revision, runs_dir, write_at};
+use codemode_gateway::settings::{Host, Mode, Profile};
+use codemode_gateway::start::{HintResult, StartError};
+
+struct TestRoot(PathBuf);
+impl TestRoot {
+    fn new(case: &str) -> Self {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/gateway/test-roots");
+        fs::create_dir_all(&base).unwrap();
+        // mklink needs a plain backslash path, so resolve the base and drop the verbatim prefix.
+        let base = PathBuf::from(
+            fs::canonicalize(&base)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .trim_start_matches(r"\\?\"),
+        );
+        let p = base.join(case);
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(p.join(".local")).unwrap();
+        TestRoot(p)
+    }
+    fn runs(&self) -> PathBuf {
+        runs_dir(&self.0)
+    }
+}
+impl Drop for TestRoot {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn junction(link: &Path, target: &Path) {
+    let out = Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "junction creation failed");
+}
+
+fn at(secs: u64) -> SystemTime {
+    UNIX_EPOCH + Duration::from_secs(secs)
+}
+
+const CANARY: &str = "SYNTH-CANARY-RPC";
+
+fn profile(mode: Mode, host: Host) -> Profile {
+    Profile {
+        mode,
+        host,
+        record: true,
+    }
+}
+
+/// A valid record of the given profile with the Host revision negotiated (or not).
+fn rec(name: &str, mode: Mode, host: HostCategory, host_rev: Revision) -> Record {
+    let mut r = Record::new(name, mode, HintResult::Match, JobResult::Ok);
+    r.host = host;
+    r.host_revision = host_rev;
+    r.synth_revision = Revision::V20251125;
+    r
+}
+
+fn cc_g_matching() -> Record {
+    rec(
+        "cc-g",
+        Mode::G,
+        HostCategory::ClaudeCode,
+        Revision::V20260728,
+    )
+}
+
+fn scan_cc_g(t: &TestRoot) -> codemode_gateway::doctor::Scan {
+    scan(&t.0, "cc-g", &profile(Mode::G, Host::ClaudeCode))
+}
+
+#[test]
+fn rmcp_constant_equals_the_pinned_version() {
+    let manifest =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml")).unwrap();
+    assert!(manifest.contains(&format!("rmcp = {{ version = \"={RMCP_VERSION}\"")));
+}
+
+#[test]
+fn newer_record_of_another_profile_is_skipped() {
+    let t = TestRoot::new("doctor-other-profile");
+    write_at(&t.0, &cc_g_matching(), at(1_000), 1).unwrap();
+    // Newer records differ in profile, mode or Host: none may be reported.
+    write_at(
+        &t.0,
+        &rec(
+            "cx-h",
+            Mode::G,
+            HostCategory::ClaudeCode,
+            Revision::V20251125,
+        ),
+        at(2_000),
+        2,
+    )
+    .unwrap();
+    write_at(
+        &t.0,
+        &rec(
+            "cc-g",
+            Mode::H,
+            HostCategory::ClaudeCode,
+            Revision::V20251125,
+        ),
+        at(3_000),
+        3,
+    )
+    .unwrap();
+    write_at(
+        &t.0,
+        &rec("cc-g", Mode::G, HostCategory::Codex, Revision::V20251125),
+        at(4_000),
+        4,
+    )
+    .unwrap();
+    write_at(
+        &t.0,
+        &rec("cc-g", Mode::G, HostCategory::Other, Revision::V20251125),
+        at(5_000),
+        5,
+    )
+    .unwrap();
+    let s = scan_cc_g(&t);
+    assert_eq!(s.invalid_records, 0);
+    let o = s.observation.unwrap();
+    assert_eq!(o.time, "1970-01-01T00:16:40.000Z");
+    assert_eq!(o.host_revision, Revision::V20260728);
+    assert_eq!(o.synth_revision, Revision::V20251125);
+    assert_eq!(o.job, JobResult::Ok);
+}
+
+#[test]
+fn newest_matching_record_wins() {
+    let t = TestRoot::new("doctor-newest");
+    write_at(&t.0, &cc_g_matching(), at(1_000), 1).unwrap();
+    let mut newer = cc_g_matching();
+    newer.host_revision = Revision::V20251125;
+    newer.job = JobResult::Failed;
+    write_at(&t.0, &newer, at(2_000), 2).unwrap();
+    let o = scan_cc_g(&t).observation.unwrap();
+    assert_eq!(o.host_revision, Revision::V20251125);
+    assert_eq!(o.job, JobResult::Failed);
+}
+
+#[test]
+fn no_matching_record_is_unverified() {
+    let t = TestRoot::new("doctor-none");
+    // No directory at all.
+    assert_eq!(scan_cc_g(&t).observation, None);
+    // Only a record of another profile.
+    write_at(
+        &t.0,
+        &rec("cx-h", Mode::H, HostCategory::Codex, Revision::V20260728),
+        at(1),
+        1,
+    )
+    .unwrap();
+    let s = scan_cc_g(&t);
+    assert_eq!((s.observation, s.invalid_records), (None, 0));
+}
+
+#[test]
+fn matching_record_without_negotiation_is_not_an_observation() {
+    let t = TestRoot::new("doctor-no-negotiation");
+    write_at(
+        &t.0,
+        &rec("cc-g", Mode::G, HostCategory::ClaudeCode, Revision::None),
+        at(1),
+        1,
+    )
+    .unwrap();
+    let s = scan_cc_g(&t);
+    assert_eq!((s.observation, s.invalid_records), (None, 0));
+}
+
+#[test]
+fn bad_files_are_counted_and_never_printed() {
+    let t = TestRoot::new("doctor-bad-files");
+    let good_path = write_at(&t.0, &cc_g_matching(), at(1_000), 1).unwrap();
+    let runs = t.runs();
+    // Newer files that are not valid records, all carrying the canary where text can be stored.
+    fs::write(
+        runs.join("20990101T000000000Z-1.json"),
+        format!("{{\"profile\":\"{CANARY}\""),
+    )
+    .unwrap();
+    fs::write(
+        runs.join("20990101T000000001Z-1.json"),
+        format!("not json {CANARY}"),
+    )
+    .unwrap();
+    fs::write(runs.join(format!("{CANARY}.json")), "{}").unwrap();
+    fs::write(runs.join("20990101T000000002Z-1.json.tmp"), CANARY).unwrap();
+    // Oversized: a valid record padded to one byte over the cap.
+    let good = fs::read_to_string(&good_path).unwrap();
+    let mut big = good.clone();
+    big.push_str(&" ".repeat(16 * 1024 + 1 - big.len()));
+    fs::write(runs.join("20990101T000000003Z-1.json"), big).unwrap();
+    // A record with an extra field (not the exact schema).
+    fs::write(
+        runs.join("20990101T000000004Z-1.json"),
+        good.replacen('{', &format!("{{\"extra\":\"{CANARY}\","), 1),
+    )
+    .unwrap();
+    // A directory with a record-like name.
+    fs::create_dir(runs.join("20990101T000000005Z-1.json")).unwrap();
+    let s = scan_cc_g(&t);
+    assert_eq!(s.invalid_records, 7);
+    assert!(s.observation.is_some());
+    // The whole doctor object carries no text from those files.
+    let out = build(&Inputs {
+        root: Ok(&t.0),
+        settings: Ok(()),
+        profile: Some(("cc-g", profile(Mode::G, Host::ClaudeCode))),
+        hint: Some(HintResult::Unverified),
+        job_probe: JobResult::Ok,
+        synth: SynthCheck::Present,
+        supported_revisions: &["2026-07-28", "2025-11-25"],
+    })
+    .to_string();
+    assert!(!out.contains(CANARY));
+    assert!(out.contains("\"invalid_records\":7"));
+}
+
+#[test]
+fn reparse_point_record_files_are_skipped() {
+    let t = TestRoot::new("doctor-reparse");
+    let good_path = write_at(&t.0, &cc_g_matching(), at(1_000), 1).unwrap();
+    let runs = t.runs();
+    // A newer record name that is a junction to a directory.
+    let target = t.0.join("elsewhere");
+    fs::create_dir_all(&target).unwrap();
+    junction(&runs.join("20990101T000000000Z-1.json"), &target);
+    // A file symlink to a valid, matching record (needs a privilege, so only when it can be created).
+    let link = runs.join("20990101T000000001Z-1.json");
+    let linked = Command::new("cmd")
+        .args(["/C", "mklink"])
+        .arg(&link)
+        .arg(&good_path)
+        .output()
+        .unwrap()
+        .status
+        .success();
+    let s = scan_cc_g(&t);
+    assert_eq!(s.invalid_records, if linked { 2 } else { 1 });
+    // The older real record is the observation, never the linked copy.
+    assert_eq!(s.observation.unwrap().time, "1970-01-01T00:16:40.000Z");
+    fs::remove_dir(runs.join("20990101T000000000Z-1.json")).unwrap();
+}
+
+#[test]
+fn a_linked_runs_directory_reads_nothing() {
+    let t = TestRoot::new("doctor-reparse-dir");
+    let real = t.0.join("real");
+    fs::create_dir_all(&real).unwrap();
+    write_at(&t.0, &cc_g_matching(), at(1_000), 1).unwrap();
+    fs::rename(t.runs(), real.join("gateway")).unwrap();
+    fs::remove_dir(t.0.join(".local").join("runs")).unwrap();
+    junction(&t.0.join(".local").join("runs"), &real);
+    let s = scan_cc_g(&t);
+    assert_eq!((s.observation, s.invalid_records), (None, 0));
+    fs::remove_dir(t.0.join(".local").join("runs")).unwrap();
+}
+
+#[test]
+fn only_the_100_newest_files_by_name_are_read() {
+    let t = TestRoot::new("doctor-window");
+    write_at(&t.0, &cc_g_matching(), at(1), 1).unwrap(); // oldest, outside the window
+    let runs = t.runs();
+    for i in 0..100 {
+        fs::write(runs.join(format!("20990101T{i:06}000Z-1.json")), "{}").unwrap();
+    }
+    let s = scan_cc_g(&t);
+    assert_eq!(s.invalid_records, 100);
+    assert_eq!(s.observation, None);
+    // One file fewer in the window lets the matching record in.
+    fs::remove_file(runs.join("20990101T000099000Z-1.json")).unwrap();
+    let s = scan_cc_g(&t);
+    assert_eq!(s.invalid_records, 99);
+    assert!(s.observation.is_some());
+}
+
+#[test]
+fn object_shape_and_unresolved_inputs() {
+    let t = TestRoot::new("doctor-object");
+    let mut r = cc_g_matching();
+    r.synth_revision = Revision::None;
+    write_at(&t.0, &r, at(1_000), 1).unwrap();
+    let revs = ["2026-07-28", "2025-11-25"];
+    let full = build(&Inputs {
+        root: Ok(&t.0),
+        settings: Ok(()),
+        profile: Some(("cc-g", profile(Mode::G, Host::ClaudeCode))),
+        hint: Some(HintResult::Match),
+        job_probe: JobResult::Failed,
+        synth: SynthCheck::Link,
+        supported_revisions: &revs,
+    });
+    assert_eq!(
+        full,
+        serde_json::json!({
+            "root_found": true,
+            "settings_valid": true,
+            "profile": {"name": "cc-g", "mode": "G", "host": "claude-code"},
+            "hint": "match",
+            "job_probe": "failed",
+            "synth": "link",
+            "rmcp_version": RMCP_VERSION,
+            "supported_revisions": ["2026-07-28", "2025-11-25"],
+            "observation": {
+                "status": "observed",
+                "host_revision": "2026-07-28",
+                "synth_revision": "none",
+                "job": "ok",
+                "time": "1970-01-01T00:16:40.000Z"
+            },
+            "invalid_records": 0
+        })
+    );
+    // Root refused, settings invalid and no profile: complete JSON, nothing read, UNVERIFIED.
+    let none = build(&Inputs {
+        root: Err(StartError::RootLayout),
+        settings: Err(StartError::SettingsMissing),
+        profile: None,
+        hint: None,
+        job_probe: JobResult::Ok,
+        synth: SynthCheck::Missing,
+        supported_revisions: &revs,
+    });
+    assert_eq!(none["root_found"], false);
+    assert_eq!(none["settings_valid"], false);
+    assert!(none["profile"].is_null() && none["hint"].is_null());
+    assert_eq!(none["synth"], "missing");
+    assert_eq!(none["observation"]["status"], "UNVERIFIED");
+    assert_eq!(none["invalid_records"], 0);
+}
+
+#[test]
+fn synth_check_rows() {
+    let t = TestRoot::new("doctor-synth");
+    let exe = t.0.join("synth.exe");
+    assert_eq!(check_synth(&exe), SynthCheck::Missing);
+    fs::write(&exe, "").unwrap();
+    assert_eq!(check_synth(&exe), SynthCheck::Present);
+    assert_eq!(check_synth(&t.0), SynthCheck::Missing); // a directory is not the executable
+    let real = t.0.join("real");
+    fs::create_dir_all(&real).unwrap();
+    let link = t.0.join("synth-link");
+    junction(&link, &real);
+    assert_eq!(check_synth(&link), SynthCheck::Link);
+    fs::remove_dir(&link).unwrap();
+}

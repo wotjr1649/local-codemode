@@ -1,0 +1,43 @@
+[workspace]
+members = [".", "synth"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.1"
+license = "Apache-2.0"
+publish = false
+
+# Every version, feature and source below must stay inside the owner-approved trust review record (workspace.md §2).
+[workspace.dependencies]
+rmcp = { version = "=3.13.0", default-features = false, features = ["server", "transport-child-process"] }
+tokio = { version = "=1.54.1", default-features = false, features = ["rt", "io-std", "io-util", "process", "sync", "time", "macros"] }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+windows = { version = "=0.101.0", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[package]
+name = "codemode-gateway"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "codemode-gateway"
+path = "src/main.rs"
+
+[dependencies]
+rmcp.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+windows.workspace = true
+
+[lints]
+workspace = true

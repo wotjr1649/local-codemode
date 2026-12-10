@@ -1,0 +1,634 @@
+//! R6 downstream connection: Job gate, authorization before any start or send, send counters, revision checks,
+//! the disabled SDK list cache, the closed latch, request limits and late replies. Peers are test-local rmcp
+//! servers or scripted JSON-RPC peers over in-memory pipes; one test runs the built synth executable.
+
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use codemode_gateway::broker::{Principal, Registration, Target};
+use codemode_gateway::downstream::{Downstream, Launch, Pipes, SYNTH_EXE, SendError};
+use codemode_gateway::guard::SynthClose;
+use codemode_gateway::job::{FakeJob, JobError, JobProvider};
+use codemode_gateway::settings::{Host, Mode, ServerEntry, Settings};
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ErrorCode,
+    InputRequiredResult, JsonObject, ListToolsResult, PaginatedRequestParams, ProtocolVersion,
+    ServerCapabilities, ServerConfig, Tool,
+};
+use rmcp::service::RequestContext;
+use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, duplex, split};
+use tokio::time::{Instant, sleep, timeout};
+
+fn registration(allow: &[&str]) -> Registration {
+    Registration::from_settings(&Settings {
+        profiles: BTreeMap::new(),
+        servers: vec![ServerEntry {
+            server_id: "synth".into(),
+            allow: allow.iter().map(|t| (*t).into()).collect(),
+        }],
+    })
+}
+
+const PRINCIPAL: Principal = Principal {
+    mode: Mode::H,
+    host: Host::Codex,
+};
+
+fn server() -> Target {
+    Target::Server("synth".into())
+}
+
+fn tool(name: &str) -> Target {
+    Target::Tool("synth".into(), name.into())
+}
+
+fn params(name: &str) -> CallToolRequestParams {
+    CallToolRequestParams::new(name.to_owned())
+}
+
+fn soon() -> Instant {
+    Instant::now() + Duration::from_secs(5)
+}
+
+/// A launch that serves one in-memory peer and counts how often it was opened.
+fn pipes_launch(
+    opened: Arc<AtomicU64>,
+    serve: impl Fn(tokio::io::DuplexStream) + Send + Sync + 'static,
+) -> Launch {
+    Launch::Pipes(Box::new(move || {
+        opened.fetch_add(1, Ordering::Relaxed);
+        let (ours, theirs) = duplex(4 * 1024 * 1024);
+        serve(theirs);
+        let (r, w) = split(ours);
+        Ok::<Pipes, std::io::Error>((Box::new(r), Box::new(w)))
+    }))
+}
+
+// ------------------------------------------------------------ rmcp test peer
+
+#[derive(Clone, Copy)]
+struct Peer {
+    versions: &'static [ProtocolVersion],
+}
+
+const BOTH: &[ProtocolVersion] = &[ProtocolVersion::V_2025_11_25, ProtocolVersion::V_2026_07_28];
+
+impl ServerHandler for Peer {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_protocol_version(ProtocolVersion::V_2025_11_25)
+    }
+
+    fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
+        Cow::Borrowed(self.versions)
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
+        let tool = Tool::new("echo", "echo", Arc::new(JsonObject::new()));
+        Ok(ListToolsResult::with_all_items(vec![tool]).with_ttl_ms(3_600_000))
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        match &*request.name {
+            "rpc-error" => Err(ErrorData::new(ErrorCode(-32000), "SYNTH-CANARY-RPC", None)),
+            "input-required" => Ok(InputRequiredResult::from_request_state("s").into()),
+            _ => Ok(CallToolResult::success(vec![ContentBlock::text("ok")]).into()),
+        }
+    }
+}
+
+fn rmcp_peer(
+    versions: &'static [ProtocolVersion],
+) -> impl Fn(tokio::io::DuplexStream) + Send + Sync {
+    move |io| {
+        tokio::spawn(async move {
+            if let Ok(s) = (Peer { versions }).serve(split(io)).await {
+                let _ = s.waiting().await;
+            }
+        });
+    }
+}
+
+// --------------------------------------------------------- scripted JSON-RPC peer
+
+/// A legacy peer: refuses server/discover with -32601, answers initialize with `revision`, then hands every other
+/// message to `on`, which returns raw lines to write (an empty line string ends the peer).
+fn scripted(
+    revision: &'static str,
+    on: impl Fn(&Value) -> Vec<String> + Send + Sync + Clone + 'static,
+) -> impl Fn(tokio::io::DuplexStream) + Send + Sync {
+    move |io| {
+        let on = on.clone();
+        tokio::spawn(async move {
+            let (r, mut w) = split(io);
+            let mut lines = BufReader::new(r).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let m: Value = serde_json::from_str(&line).unwrap();
+                let id = m["id"].clone();
+                let out = match m["method"].as_str() {
+                    Some("server/discover") => vec![json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "Method not found"}}).to_string()],
+                    Some("initialize") => vec![json!({"jsonrpc": "2.0", "id": id, "result": {
+                        "protocolVersion": revision, "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "scripted", "version": "1"}}}).to_string()],
+                    Some("notifications/initialized") => vec![],
+                    _ => on(&m),
+                };
+                for l in out {
+                    if l.is_empty() {
+                        return;
+                    }
+                    if w.write_all(format!("{l}\n").as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+    }
+}
+
+fn reply(m: &Value, result: Value) -> String {
+    json!({"jsonrpc": "2.0", "id": m["id"], "result": result}).to_string()
+}
+
+fn tools_reply(m: &Value) -> String {
+    reply(
+        m,
+        json!({"tools": [{"name": "echo", "inputSchema": {"type": "object"}}]}),
+    )
+}
+
+fn ok_call(m: &Value) -> String {
+    reply(m, json!({"content": [{"type": "text", "text": "ok"}]}))
+}
+
+// -------------------------------------------------------------------- tests
+
+#[tokio::test]
+async fn no_job_means_no_start_and_server_unavailable() {
+    let opened = Arc::new(AtomicU64::new(0));
+    let job = FakeJob(Err(JobError::Assign)).contain_self();
+    let ds = Downstream::new(
+        registration(&["echo"]),
+        PRINCIPAL,
+        job.is_ok(),
+        pipes_launch(opened.clone(), rmcp_peer(BOTH)),
+    );
+    let scope = ds.begin(soon());
+    assert_eq!(
+        scope.list_tools(&server(), None).await.unwrap_err(),
+        SendError::Unavailable
+    );
+    let err = scope
+        .call_tool(&tool("echo"), params("echo"))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (err.code(), err.call_state()),
+        ("ServerUnavailable", "not_dispatched")
+    );
+    assert_eq!((ds.synth_starts(), opened.load(Ordering::Relaxed)), (0, 0));
+}
+
+#[tokio::test]
+async fn denied_targets_start_and_send_nothing() {
+    for allow in [&[][..], &["fail"][..]] {
+        let opened = Arc::new(AtomicU64::new(0));
+        let ds = Downstream::new(
+            registration(allow),
+            PRINCIPAL,
+            true,
+            pipes_launch(opened.clone(), rmcp_peer(BOTH)),
+        );
+        let scope = ds.begin(soon());
+        let refusals = [
+            scope.list_tools(&tool("echo"), None).await.err(),
+            scope.call_tool(&tool("echo"), params("echo")).await.err(),
+            scope.call_tool(&server(), params("echo")).await.err(),
+            scope.call_tool(&tool("fail"), params("echo")).await.err(),
+            scope
+                .call_tool(&Target::Tool("other".into(), "echo".into()), params("echo"))
+                .await
+                .err(),
+            scope
+                .list_tools(&Target::Server("other".into()), None)
+                .await
+                .err(),
+        ];
+        let empty_allow = allow.is_empty();
+        for (i, r) in refusals.iter().enumerate() {
+            // With "fail" allowed, list_tools(server) is allowed but the first entry uses a Tool target.
+            assert_eq!(
+                r.as_ref(),
+                Some(&SendError::Denied),
+                "case {i}, allow {allow:?}"
+            );
+        }
+        if empty_allow {
+            assert_eq!(
+                scope.list_tools(&server(), None).await.unwrap_err(),
+                SendError::Denied
+            );
+        }
+        assert_eq!((ds.synth_starts(), opened.load(Ordering::Relaxed)), (0, 0));
+        let c = ds.counters();
+        assert_eq!(
+            [&c.tools_list, &c.tools_call, &c.cancelled, &c.other]
+                .map(|a| a.load(Ordering::Relaxed)),
+            [0; 4]
+        );
+    }
+}
+
+#[tokio::test]
+async fn modern_peer_no_cache_and_variants() {
+    let opened = Arc::new(AtomicU64::new(0));
+    let ds = Downstream::new(
+        registration(&["echo", "rpc-error", "input-required"]),
+        PRINCIPAL,
+        true,
+        pipes_launch(opened.clone(), rmcp_peer(BOTH)),
+    );
+    let scope = ds.begin(soon());
+    let first = scope.list_tools(&server(), None).await.unwrap();
+    assert_eq!(first.ttl_ms, Some(3_600_000), "the peer offered a long TTL");
+    assert_eq!(ds.negotiated(), Some(ProtocolVersion::V_2026_07_28));
+    scope.list_tools(&server(), None).await.unwrap();
+    assert_eq!(
+        ds.counters().tools_list.load(Ordering::Relaxed),
+        2,
+        "the second list is sent again"
+    );
+    assert!(matches!(
+        scope.call_tool(&tool("echo"), params("echo")).await,
+        Ok(CallToolResponse::Complete(_))
+    ));
+    assert!(matches!(
+        scope
+            .call_tool(&tool("input-required"), params("input-required"))
+            .await,
+        Ok(CallToolResponse::InputRequired(_))
+    ));
+    let err = scope
+        .call_tool(&tool("rpc-error"), params("rpc-error"))
+        .await
+        .unwrap_err();
+    assert!(matches!(&err, SendError::Rpc(e) if e.code == ErrorCode(-32000)));
+    assert_eq!(
+        (err.code(), err.call_state()),
+        ("DownstreamError", "response_received")
+    );
+    assert_eq!(scope.sent(), 5);
+    let c = ds.counters();
+    assert_eq!(c.tools_call.load(Ordering::Relaxed), 3);
+    assert!(
+        c.other.load(Ordering::Relaxed) >= 1,
+        "server/discover counts as other"
+    );
+    assert_eq!((ds.synth_starts(), opened.load(Ordering::Relaxed)), (1, 1));
+}
+
+#[tokio::test]
+async fn legacy_peer_falls_back_to_2025_11_25() {
+    let ds = Downstream::new(
+        registration(&["echo"]),
+        PRINCIPAL,
+        true,
+        pipes_launch(
+            Arc::default(),
+            scripted("2025-11-25", |m| match m["method"].as_str() {
+                Some("tools/list") => vec![tools_reply(m)],
+                _ => vec![ok_call(m)],
+            }),
+        ),
+    );
+    let scope = ds.begin(soon());
+    assert_eq!(
+        scope.list_tools(&server(), None).await.unwrap().tools.len(),
+        1
+    );
+    assert_eq!(ds.negotiated(), Some(ProtocolVersion::V_2025_11_25));
+    assert!(matches!(
+        scope.call_tool(&tool("echo"), params("echo")).await,
+        Ok(CallToolResponse::Complete(_))
+    ));
+}
+
+#[tokio::test]
+async fn other_revision_is_refused_and_latched() {
+    let opened = Arc::new(AtomicU64::new(0));
+    let ds = Downstream::new(
+        registration(&["echo"]),
+        PRINCIPAL,
+        true,
+        pipes_launch(
+            opened.clone(),
+            scripted("2025-06-18", |m| vec![tools_reply(m)]),
+        ),
+    );
+    let scope = ds.begin(soon());
+    let err = scope.list_tools(&server(), None).await.unwrap_err();
+    assert_eq!(
+        (err.code(), err.call_state()),
+        ("ProtocolError", "not_dispatched")
+    );
+    assert_eq!(ds.closed(), Some(SynthClose::Negotiation));
+    assert_eq!(
+        scope.list_tools(&server(), None).await.unwrap_err(),
+        SendError::Unavailable
+    );
+    assert_eq!(ds.counters().tools_list.load(Ordering::Relaxed), 0);
+    assert_eq!((ds.synth_starts(), opened.load(Ordering::Relaxed)), (1, 1));
+}
+
+#[tokio::test]
+async fn closed_connection_is_never_restarted() {
+    let opened = Arc::new(AtomicU64::new(0));
+    // The peer exits on its first tools/call.
+    let ds = Downstream::new(
+        registration(&["echo"]),
+        PRINCIPAL,
+        true,
+        pipes_launch(
+            opened.clone(),
+            scripted("2025-11-25", |m| match m["method"].as_str() {
+                Some("tools/list") => vec![tools_reply(m)],
+                _ => vec![String::new()],
+            }),
+        ),
+    );
+    let scope = ds.begin(soon());
+    scope.list_tools(&server(), None).await.unwrap();
+    let err = scope
+        .call_tool(&tool("echo"), params("echo"))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (err.code(), err.call_state()),
+        ("ServerUnavailable", "outcome_unknown")
+    );
+    assert_eq!(ds.closed(), Some(SynthClose::Exited));
+    drop(scope);
+    let scope = ds.begin(soon());
+    assert_eq!(
+        scope.list_tools(&server(), None).await.unwrap_err(),
+        SendError::Unavailable
+    );
+    assert_eq!((ds.synth_starts(), opened.load(Ordering::Relaxed)), (1, 1));
+}
+
+#[tokio::test]
+async fn synth_request_closes_and_ends_the_call() {
+    let ds = Downstream::new(
+        registration(&["echo"]),
+        PRINCIPAL,
+        true,
+        pipes_launch(
+            Arc::default(),
+            scripted("2025-11-25", |m| match m["method"].as_str() {
+                Some("tools/list") => vec![tools_reply(m)],
+                _ => vec![
+                    json!({"jsonrpc": "2.0", "id": "s1", "method": "ping"}).to_string(),
+                    ok_call(m),
+                ],
+            }),
+        ),
+    );
+    let scope = ds.begin(soon());
+    let err = scope
+        .call_tool(&tool("echo"), params("echo"))
+        .await
+        .unwrap_err();
+    assert_eq!(err, SendError::Closed);
+    assert_eq!(ds.closed(), Some(SynthClose::SynthRequest));
+}
+
+#[tokio::test]
+async fn deadline_cancels_and_the_late_reply_is_discarded() {
+    // "slow" is answered only after its cancel arrives: that reply is late.
+    let ds = Downstream::new(
+        registration(&["echo", "slow"]),
+        PRINCIPAL,
+        true,
+        pipes_launch(
+            Arc::default(),
+            scripted("2025-11-25", |m| {
+                match (m["method"].as_str(), m["params"]["name"].as_str()) {
+        (Some("tools/call"), Some("slow")) => vec![],
+        (Some("notifications/cancelled"), _) => vec![json!({"jsonrpc": "2.0", "id": m["params"]["requestId"], "result": {"content": []}}).to_string()],
+        _ => vec![ok_call(m)],
+    }
+            }),
+        ),
+    );
+    let scope = ds.begin(Instant::now() + Duration::from_millis(800));
+    let err = scope
+        .call_tool(&tool("slow"), params("slow"))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (err.code(), err.call_state()),
+        ("Timeout", "outcome_unknown")
+    );
+    drop(scope);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while ds.late() == 0 && Instant::now() < deadline {
+        sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(ds.counters().cancelled.load(Ordering::Relaxed), 1);
+    assert_eq!(ds.late(), 1);
+    let scope = ds.begin(soon());
+    assert!(matches!(
+        scope.call_tool(&tool("echo"), params("echo")).await,
+        Ok(CallToolResponse::Complete(_))
+    ));
+    let err = ds
+        .begin(Instant::now())
+        .list_tools(&server(), None)
+        .await
+        .unwrap_err();
+    assert_eq!(err, SendError::Timeout { dispatched: false });
+}
+
+/// A call whose reply is preceded by a log notification padded so the request receives exactly `total` bytes.
+fn receive_exactly(total: usize) -> impl Fn(&Value) -> Vec<String> + Send + Sync + Clone {
+    move |m: &Value| {
+        if m["method"] == "tools/list" {
+            return vec![tools_reply(m)];
+        }
+        let answer = ok_call(m);
+        let base = json!({"jsonrpc": "2.0", "method": "notifications/message", "params": {"level": "info", "data": ""}}).to_string();
+        let pad = total - answer.len() - 1 - base.len() - 1;
+        let note = json!({"jsonrpc": "2.0", "method": "notifications/message", "params": {"level": "info", "data": "d".repeat(pad)}}).to_string();
+        vec![note, answer]
+    }
+}
+
+#[tokio::test]
+async fn receive_cap_boundary() {
+    for (total, ok) in [(1024 * 1024, true), (1024 * 1024 + 1, false)] {
+        let ds = Downstream::new(
+            registration(&["echo"]),
+            PRINCIPAL,
+            true,
+            pipes_launch(
+                Arc::default(),
+                scripted("2025-11-25", receive_exactly(total)),
+            ),
+        );
+        // Start the connection in its own scope so only the call's bytes count below.
+        let warmup = ds.begin(soon());
+        warmup.list_tools(&server(), None).await.unwrap();
+        drop(warmup);
+        let scope = ds.begin(soon());
+        let r = scope.call_tool(&tool("echo"), params("echo")).await;
+        if ok {
+            assert!(matches!(r, Ok(CallToolResponse::Complete(_))), "{r:?}");
+            assert_eq!(scope.received(), total as u64);
+        } else {
+            let err = r.unwrap_err();
+            assert_eq!(
+                (err.code(), err.call_state()),
+                ("ResourceLimitExceeded", "outcome_unknown")
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn list_changed_during_a_request_is_metadata_changed() {
+    let ds = Downstream::new(
+        registration(&["echo"]),
+        PRINCIPAL,
+        true,
+        pipes_launch(
+            Arc::default(),
+            scripted("2025-11-25", |m| match m["method"].as_str() {
+                Some("tools/list") => vec![tools_reply(m)],
+                _ => vec![
+                    json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
+                        .to_string(),
+                ],
+            }),
+        ),
+    );
+    let scope = ds.begin(soon());
+    scope.list_tools(&server(), None).await.unwrap();
+    let err = scope
+        .call_tool(&tool("echo"), params("echo"))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (err.code(), err.call_state()),
+        ("MetadataChanged", "outcome_unknown")
+    );
+    assert_eq!(
+        ds.counters().tools_list.load(Ordering::Relaxed),
+        1,
+        "nothing is fetched again"
+    );
+}
+
+#[tokio::test]
+async fn thirty_two_sends_per_request() {
+    let ds = Downstream::new(
+        registration(&["echo"]),
+        PRINCIPAL,
+        true,
+        pipes_launch(
+            Arc::default(),
+            scripted("2025-11-25", |m| vec![tools_reply(m)]),
+        ),
+    );
+    let scope = ds.begin(soon());
+    for _ in 0..32 {
+        scope.list_tools(&server(), None).await.unwrap();
+    }
+    let err = scope.list_tools(&server(), None).await.unwrap_err();
+    assert_eq!(
+        (err.code(), err.call_state()),
+        ("ResourceLimitExceeded", "not_dispatched")
+    );
+    assert_eq!(ds.counters().tools_list.load(Ordering::Relaxed), 32);
+    drop(scope);
+    ds.begin(soon()).list_tools(&server(), None).await.unwrap();
+}
+
+// ------------------------------------------------------------ real synth process
+
+/// target/gateway/test-roots/<case>/ laid out as AC-10, holding a copy of the built synth executable.
+fn test_root(case: &str) -> PathBuf {
+    let gateway = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/gateway");
+    let built = gateway.join("x86_64-pc-windows-msvc/debug").join(SYNTH_EXE);
+    assert!(
+        built.is_file(),
+        "build the workspace first: {built:?} is missing"
+    );
+    let root = std::fs::canonicalize(&gateway)
+        .unwrap()
+        .join("test-roots")
+        .join(case);
+    let root = PathBuf::from(root.to_str().unwrap().trim_start_matches(r"\\?\"));
+    let _ = std::fs::remove_dir_all(&root);
+    let exe_dir = root.join("target/gateway/x86_64-pc-windows-msvc/debug");
+    std::fs::create_dir_all(&exe_dir).unwrap();
+    std::fs::create_dir_all(root.join(".local/config")).unwrap();
+    std::fs::write(root.join("Cargo.toml"), "").unwrap();
+    std::fs::copy(&built, exe_dir.join(SYNTH_EXE)).unwrap();
+    exe_dir
+}
+
+#[tokio::test]
+async fn real_synth_starts_once_and_shutdown_ends_it() {
+    let dir = test_root("downstream-real-synth");
+    let ds = Downstream::new(
+        registration(&["echo"]),
+        PRINCIPAL,
+        true,
+        Launch::Exe(dir.clone()),
+    );
+    let scope = ds.begin(soon());
+    let list = scope.list_tools(&server(), None).await.unwrap();
+    assert_eq!(list.tools.len(), 15);
+    assert_eq!(ds.negotiated(), Some(ProtocolVersion::V_2026_07_28));
+    let mut p = params("echo");
+    p.arguments = Some(serde_json::from_value(json!({"a": 1})).unwrap());
+    let CallToolResponse::Complete(done) = scope.call_tool(&tool("echo"), p).await.unwrap() else {
+        panic!("echo completes");
+    };
+    assert_eq!(done.structured_content, Some(json!({"a": 1})));
+    drop(scope);
+    let start = Instant::now();
+    ds.shutdown().await;
+    assert!(start.elapsed() < Duration::from_millis(1_500));
+    assert_eq!(
+        ds.begin(soon())
+            .list_tools(&server(), None)
+            .await
+            .unwrap_err(),
+        SendError::Unavailable
+    );
+    assert_eq!(ds.synth_starts(), 1);
+    // Windows keeps a running image locked, so removal proves the process is gone.
+    timeout(Duration::from_secs(2), async {
+        while std::fs::remove_file(dir.join(SYNTH_EXE)).is_err() {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("synth exited");
+    let _ = std::fs::remove_dir_all(dir.ancestors().nth(4).unwrap());
+}

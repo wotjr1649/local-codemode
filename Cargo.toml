@@ -6,6 +6,7 @@ members = [
     "crates/codemode-cli",
 ]
 resolver = "3"
+exclude = ["crates/codemode-gateway"]
 
 [workspace.package]
 version = "0.1.0"

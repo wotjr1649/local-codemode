@@ -1,0 +1,387 @@
+//! In-process tests of the R6 catalog over tokio::io::duplex, with an rmcp client fixed to each revision.
+
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use codemode_synth_server::{LIST_TTL_MS, Synth, parse_args, tools};
+use rmcp::{
+    ClientHandler, ClientLifecycleMode, ClientServiceExt, RoleClient, ServerHandler, ServiceError,
+    ServiceExt,
+    model::{
+        CallToolRequestParams, CallToolResponse, CallToolResult, ClientCapabilities, ClientConfig,
+        Implementation, ProtocolVersion,
+    },
+    service::{NotificationContext, RunningService},
+};
+use serde_json::{Value, json};
+
+const STEP: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Copy, PartialEq)]
+enum Rev {
+    Legacy,
+    Modern,
+}
+
+#[derive(Clone, Default)]
+struct Client {
+    logs: Arc<Mutex<Vec<Value>>>,
+    list_changed: Arc<AtomicUsize>,
+}
+
+impl Client {
+    fn log_count(&self) -> usize {
+        self.logs.lock().unwrap().len()
+    }
+
+    fn log_bytes(&self) -> usize {
+        let logs = self.logs.lock().unwrap();
+        logs.iter().map(|v| v.as_str().map_or(0, str::len)).sum()
+    }
+}
+
+impl ClientHandler for Client {
+    fn get_info(&self) -> ClientConfig {
+        ClientConfig::new(
+            ClientCapabilities::builder().enable_tasks().build(),
+            Implementation::new("synth-test", "0.0.0"),
+        )
+        .with_protocol_version(ProtocolVersion::V_2025_11_25)
+    }
+
+    #[expect(deprecated, reason = "synth's log notifications are under test")]
+    async fn on_logging_message(
+        &self,
+        params: rmcp::model::LoggingMessageNotificationParam,
+        _context: NotificationContext<RoleClient>,
+    ) {
+        self.logs.lock().unwrap().push(params.data);
+    }
+
+    async fn on_tool_list_changed(&self, _context: NotificationContext<RoleClient>) {
+        self.list_changed.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+type Session = RunningService<RoleClient, Client>;
+
+async fn try_connect(legacy_only: bool, rev: Rev) -> (Result<Session, String>, Client) {
+    let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+    tokio::spawn(async move {
+        if let Ok(server) = Synth::new(legacy_only).serve(server_io).await {
+            let _ = server.waiting().await;
+        }
+    });
+    let handler = Client::default();
+    let start = match rev {
+        Rev::Legacy => handler.clone().serve(client_io).await,
+        Rev::Modern => {
+            handler
+                .clone()
+                .serve_with_lifecycle(
+                    client_io,
+                    ClientLifecycleMode::Discover {
+                        preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+                    },
+                )
+                .await
+        }
+    };
+    (start.map_err(|e| e.to_string()), handler)
+}
+
+async fn connect(legacy_only: bool, rev: Rev) -> (Session, Client) {
+    let (session, handler) = tokio::time::timeout(STEP, try_connect(legacy_only, rev))
+        .await
+        .expect("connect within the step limit");
+    let session = session.expect("client starts");
+    let expected = match rev {
+        Rev::Legacy => ProtocolVersion::V_2025_11_25,
+        Rev::Modern => ProtocolVersion::V_2026_07_28,
+    };
+    assert_eq!(session.peer_info().unwrap().protocol_version, expected);
+    (session, handler)
+}
+
+async fn call(
+    session: &Session,
+    name: &str,
+    args: Value,
+) -> Result<CallToolResponse, ServiceError> {
+    let Value::Object(args) = args else {
+        panic!("arguments must be an object")
+    };
+    let params = CallToolRequestParams::new(name.to_owned()).with_arguments(args);
+    tokio::time::timeout(STEP, session.call_tool_once(params))
+        .await
+        .expect("answer within the step limit")
+}
+
+async fn complete(session: &Session, name: &str, args: Value) -> CallToolResult {
+    match call(session, name, args)
+        .await
+        .expect("tools/call succeeds")
+    {
+        CallToolResponse::Complete(result) => result,
+        other => panic!("{name}: expected a complete result, got {other:?}"),
+    }
+}
+
+fn texts(result: &CallToolResult) -> Vec<&str> {
+    result
+        .content
+        .iter()
+        .map(|b| b.as_text().unwrap().text.as_str())
+        .collect()
+}
+
+async fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + STEP;
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+fn assert_echo(result: &CallToolResult, args: &Value) {
+    assert_eq!(result.is_error, Some(false));
+    assert_eq!(texts(result), [args.to_string()]);
+    assert_eq!(result.structured_content.as_ref(), Some(args));
+}
+
+async fn check_catalog(rev: Rev) {
+    let (session, client) = connect(false, rev).await;
+
+    let list = tokio::time::timeout(STEP, session.list_tools(None))
+        .await
+        .unwrap()
+        .unwrap();
+    let names: Vec<_> = list.tools.iter().map(|t| t.name.as_ref()).collect();
+    let ids: Vec<_> = tools::CATALOG.iter().map(|&(id, _)| id).collect();
+    assert_eq!(names, ids);
+    for tool in &list.tools {
+        let read_only = tool.annotations.as_ref().and_then(|a| a.read_only_hint);
+        assert_eq!(
+            read_only,
+            (tool.name == "annotated").then_some(true),
+            "{}",
+            tool.name
+        );
+    }
+    // 2025-11-25 defines no cache hint fields, so rmcp leaves them out there.
+    let ttl = (rev == Rev::Modern).then_some(LIST_TTL_MS);
+    assert_eq!(list.ttl_ms, ttl);
+
+    let args = json!({"a": 1, "nested": {"b": [true, null]}});
+    assert_echo(&complete(&session, "echo", args.clone()).await, &args);
+    assert_echo(&complete(&session, "annotated", args.clone()).await, &args);
+    assert_echo(&complete(&session, "echo", json!({})).await, &json!({}));
+
+    let blocks = complete(&session, "blocks", json!({})).await;
+    assert_eq!(
+        serde_json::to_value(&blocks.content).unwrap(),
+        tools::blocks_json()
+    );
+    assert_eq!(blocks.is_error, Some(false));
+
+    let fail = complete(&session, "fail", json!({})).await;
+    assert_eq!(fail.is_error, Some(true));
+    assert_eq!(texts(&fail), [tools::FAIL_TEXT]);
+
+    match call(&session, "rpc-error", json!({})).await {
+        Err(ServiceError::McpError(error)) => {
+            assert_eq!(error.code.0, tools::RPC_ERROR_CODE);
+            assert!(error.message.contains("SYNTH-CANARY-RPC"));
+        }
+        other => panic!("rpc-error: expected a JSON-RPC error, got {other:?}"),
+    }
+
+    let scalar = complete(&session, "scalar", json!({})).await;
+    assert_eq!(texts(&scalar), [tools::SCALAR_VALUE.to_string()]);
+    match rev {
+        Rev::Modern => assert_eq!(scalar.structured_content, Some(json!(tools::SCALAR_VALUE))),
+        // rmcp's server keeps 2025-11-25 results schema-valid: a non-object structuredContent is
+        // dropped, and the text block already holds the value.
+        Rev::Legacy => assert_eq!(scalar.structured_content, None),
+    }
+
+    let big = complete(&session, "big", json!({})).await;
+    assert_eq!(
+        texts(&big).iter().map(|t| t.len()).collect::<Vec<_>>(),
+        [1024 * 1024 + 1]
+    );
+    let medium = complete(&session, "medium", json!({})).await;
+    let medium = texts(&medium);
+    assert_eq!(medium.len(), 1);
+    assert_eq!(medium[0].len(), 200_000);
+    assert!(medium[0].is_ascii());
+
+    let notify_args = json!({"n": 1});
+    assert_echo(
+        &complete(&session, "notify", notify_args.clone()).await,
+        &notify_args,
+    );
+    wait_until("tools/list_changed", || {
+        client.list_changed.load(Ordering::SeqCst) == 1
+    })
+    .await;
+
+    for bytes in [0, 200_000, tools::NOTIFY_DURING_MAX_BYTES] {
+        let before = client.log_bytes();
+        let args = json!({"bytes": bytes});
+        assert_echo(
+            &complete(&session, "notify-during", args.clone()).await,
+            &args,
+        );
+        let want = before + bytes as usize;
+        wait_until("notify-during logs", || client.log_bytes() == want).await;
+    }
+
+    let before = client.log_count();
+    let args = json!({"count": 3});
+    assert_echo(
+        &complete(&session, "notify-after", args.clone()).await,
+        &args,
+    );
+    assert_eq!(
+        client.log_count(),
+        before,
+        "notify-after logs before its answer"
+    );
+    wait_until("notify-after logs", || client.log_count() == before + 3).await;
+
+    let forge = complete(&session, "forge", json!({})).await;
+    let origin = forge
+        .meta
+        .as_ref()
+        .and_then(|m| m.get(tools::ORIGIN_META_KEY));
+    assert_eq!(origin, Some(&json!("gateway")));
+
+    check_reply_variants(&session, rev).await;
+    check_argument_errors(&session).await;
+    session.cancel().await.unwrap();
+}
+
+async fn check_reply_variants(session: &Session, rev: Rev) {
+    let input = call(session, "input-required", json!({})).await.unwrap();
+    let task = call(session, "task", json!({})).await.unwrap();
+    match rev {
+        Rev::Modern => {
+            let CallToolResponse::InputRequired(input) = input else {
+                panic!("input-required: expected an additional-input reply, got {input:?}")
+            };
+            assert_eq!(
+                input.request_state.as_deref(),
+                Some(tools::INPUT_REQUIRED_STATE)
+            );
+            let CallToolResponse::Task(task) = task else {
+                panic!("task: expected a task reply, got {task:?}")
+            };
+            assert_eq!(task.task.task_id, tools::TASK_ID);
+        }
+        Rev::Legacy => {
+            for response in [input, task] {
+                let CallToolResponse::Complete(result) = response else {
+                    panic!("expected a fixed tool error, got {response:?}")
+                };
+                assert_eq!(result.is_error, Some(true));
+                assert_eq!(texts(&result), [tools::LEGACY_UNAVAILABLE_TEXT]);
+            }
+        }
+    }
+}
+
+async fn check_argument_errors(session: &Session) {
+    let max = tools::NOTIFY_DURING_MAX_BYTES;
+    let cases = [
+        ("fail", json!({"x": 1})),
+        ("blocks", json!({"x": null})),
+        ("task", json!({"x": 1})),
+        ("notify-during", json!({})),
+        ("notify-during", json!({"bytes": -1})),
+        ("notify-during", json!({"bytes": "1"})),
+        ("notify-during", json!({"bytes": 1.5})),
+        ("notify-during", json!({"bytes": max + 1})),
+        ("notify-during", json!({"bytes": 1, "x": 1})),
+        ("notify-after", json!({"count": 0})),
+        ("notify-after", json!({"count": 65})),
+        ("notify-after", json!({"count": [1]})),
+    ];
+    for (name, args) in cases {
+        let result = complete(session, name, args.clone()).await;
+        assert_eq!(result.is_error, Some(true), "{name} {args}");
+        assert_eq!(
+            texts(&result),
+            [tools::ARGUMENT_ERROR_TEXT],
+            "{name} {args}"
+        );
+    }
+    assert!(matches!(
+        call(session, "no-such-tool", json!({})).await,
+        Err(ServiceError::McpError(_))
+    ));
+}
+
+#[tokio::test]
+async fn catalog_under_2025_11_25() {
+    check_catalog(Rev::Legacy).await;
+}
+
+#[tokio::test]
+async fn catalog_under_2026_07_28() {
+    check_catalog(Rev::Modern).await;
+}
+
+#[tokio::test]
+async fn legacy_only_serves_2025_11_25_alone() {
+    let (session, _client) = connect(true, Rev::Legacy).await;
+    check_reply_variants(&session, Rev::Legacy).await;
+    let list = session.list_tools(None).await.unwrap();
+    assert_eq!(list.tools.len(), tools::CATALOG.len());
+    session.cancel().await.unwrap();
+
+    let (refused, _client) = tokio::time::timeout(STEP, try_connect(true, Rev::Modern))
+        .await
+        .expect("refusal within the step limit");
+    assert!(
+        refused.is_err(),
+        "a 2026-07-28 client must not start against --legacy-only"
+    );
+}
+
+#[test]
+fn supported_revisions_replace_the_sdk_default() {
+    let both = [ProtocolVersion::V_2025_11_25, ProtocolVersion::V_2026_07_28];
+    assert_eq!(
+        ServerHandler::supported_protocol_versions(&Synth::new(false)).as_ref(),
+        both
+    );
+    assert_eq!(
+        ServerHandler::supported_protocol_versions(&Synth::new(true)).as_ref(),
+        [ProtocolVersion::V_2025_11_25]
+    );
+}
+
+#[test]
+fn arguments() {
+    assert_eq!(parse_args::<&str>(&[]), Some(false));
+    assert_eq!(parse_args(&["--legacy-only"]), Some(true));
+    assert_eq!(parse_args(&["--legacy-only", "--legacy-only"]), None);
+    assert_eq!(parse_args(&["--other"]), None);
+    assert_eq!(parse_args(&["--LEGACY-ONLY"]), None);
+}
+
+#[tokio::test]
+async fn slow_answers_after_seven_seconds() {
+    let (session, _client) = connect(false, Rev::Modern).await;
+    let start = Instant::now();
+    let result = complete(&session, "slow", json!({})).await;
+    assert!(start.elapsed() >= tools::SLOW_DELAY);
+    assert_eq!(result.is_error, Some(false));
+    session.cancel().await.unwrap();
+}
