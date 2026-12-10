@@ -16,3 +16,10 @@ __pycache__/
 
 # Exported AI conversation transcripts (kept local, never published)
 /docs/conversations/
+
+# Local tool settings, crash dumps and traces (machine-specific)
+.claude/settings.local.json
+*.dmp
+*.etl
+.vscode/
+.idea/

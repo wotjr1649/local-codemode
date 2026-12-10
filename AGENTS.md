@@ -51,3 +51,8 @@ each file. Keep identifiers, commands, and commit messages in English.
 - Keep source, docs, fixtures, lockfiles, and instructions reviewable. Preserve
   unrelated work. Do not auto-stage/commit or clean up processes/resources you do
   not own. Ask unresolved owner policy decisions through a single-select UI.
+- The repository is public. Keep personal data and machine-specific measurements
+  (this PC's exact build and UBR, edition, gate key hashes, sample timings, run
+  times) out of tracked files; record them in ignored .local/ or
+  artifacts/<change-id>/. Tracked docs state product requirements only.
+  scripts/privacy-check.ps1 checks the index before each commit.
