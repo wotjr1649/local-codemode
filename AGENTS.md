@@ -26,7 +26,7 @@ Do not bypass the pre-commit privacy hook (`--no-verify`).
 
 ## Boundaries
 
-- Document proposals, reviews and approvals do not authorize implementation, OS changes, real MCP connections or
+- Document proposals and review results do not authorize implementation, OS changes, real MCP connections or
   publication. Push only on owner request; do not auto-stage or commit; preserve work and processes you did not create.
 - Keep protocol pure. Worker must not depend on sandbox, MXC, MCP or credentials.
 - Windows uses MXC Native PSEC only. Refuse before payload delivery if required capabilities, policies, limits or
@@ -50,4 +50,7 @@ Do not bypass the pre-commit privacy hook (`--no-verify`).
 
 ## Language
 
-Committed documents are Korean. AGENTS.md, identifiers, commit messages and the devflow `Status:` line stay English.
+- New change documents (intent/spec/plan) are English. docs/specs and README stay Korean until the
+  docs-consolidation change translates them; edit them in their current language.
+- Comments you write or change are English; leave untouched comments as they are.
+- Identifiers, commit messages and the devflow `Status:` line are English. Reports to the owner are Korean.

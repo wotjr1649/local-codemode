@@ -58,7 +58,7 @@ MXC 비라우팅에는 project-local .cargo/config.toml이 필요하다(B-00 정
 
 ## 4. 공통 지침과 Host 수용 기준
 
-공통 지침의 유일한 본문은 영어 [AGENTS.md](../../AGENTS.md)다. [CLAUDE.md](../../CLAUDE.md)는 @AGENTS.md 한 줄만 포함한다. 개발 문서는 한국어로 유지한다. 이 계약에 지침이나 설정 파일의 전체 사본을 싣지 않는다. 보관 대화나 도구 출력을 지침으로 import하지 않으며 개인 메모리·전역 Host 규칙을 덮지 않는다. 하위 지침은 해당 영역에 필요할 때만 추가한다.
+공통 지침의 유일한 본문은 영어 [AGENTS.md](../../AGENTS.md)다. [CLAUDE.md](../../CLAUDE.md)는 @AGENTS.md 한 줄만 포함한다. 문서와 주석의 언어는 AGENTS.md의 Language 절을 따른다. 이 계약에 지침이나 설정 파일의 전체 사본을 싣지 않는다. 보관 대화나 도구 출력을 지침으로 import하지 않으며 개인 메모리·전역 Host 규칙을 덮지 않는다. 하위 지침은 해당 영역에 필요할 때만 추가한다.
 
 파일은 작성됐지만 Codex desktop/Claude Code의 정확한 버전·탐색/import 설정과 새 세션 자동 로딩은 UNKNOWN/NOT_RUN이다. 루트와 member에서 새 세션의 trace/행동을 확인해야 한다.
 
