@@ -1,0 +1,18 @@
+[package]
+name = "codemode-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "codemode"
+path = "src/main.rs"
+
+[dependencies]
+codemode-protocol.workspace = true
+codemode-sandbox.workspace = true
+
+[lints]
+workspace = true

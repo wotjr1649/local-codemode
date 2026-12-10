@@ -1,0 +1,10 @@
+# MXC SDK의 Release 텔레메트리 라우팅을 끈다. 빈 값은 비라우팅이며 미설정과 다르다(spec §10, B-00).
+# run-code-slice spec §6: 이 target의 모든 crate에 CFG·CET 호환 표시를, cc가 빌드하는 모든 C 객체(QuickJS-NG·MXC SDK
+# 의존 포함)에 /guard:cf를 더한다. /GS는 MSVC 기본값이다. /Brepro는 C 객체와 링크 산출물의 시각 값을 없애 행 키 해시를
+# 재현 가능하게 한다(2026-12-10 소유자 결정).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "control-flow-guard=checks", "-C", "link-arg=/CETCOMPAT", "-C", "link-arg=/Brepro"]
+
+[env]
+MXC_TELEMETRY_COMPONENT_PATH = { value = "", force = true }
+CFLAGS_x86_64_pc_windows_msvc = { value = "/guard:cf /Brepro", force = true }

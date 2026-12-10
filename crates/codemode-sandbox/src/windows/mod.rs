@@ -1,0 +1,2747 @@
+//! Windows Native adapter(B-03, spec §5). Host가 실행마다 외부 Job과 Worker 전용 Job을 만들고, 그 안의
+//! launcher가 SDK로 Worker를 만든다. Ready는 Host 자신의 OS 관측으로만 확정하며 모든 실패는 거부다.
+#![allow(unsafe_code)]
+
+mod canary;
+pub mod control;
+pub mod demote;
+mod gate;
+mod grants;
+mod job;
+pub mod launcher;
+mod policy;
+mod process;
+mod runs;
+mod volumes;
+
+pub use canary::{IpcCanary, RegistryCanary, UncCanary, open_event_control, open_process_control};
+pub use gate::{Key, ProbeFacts, STALE_LATCH, append_stale, repo_root, stale_latched, stale_line};
+pub use grants::{
+    GrantScan, MAX_DEPTH, MAX_KEYS, MAX_SERVICES, SERVICE_TOTAL, TOTAL, USER_SID,
+    capability_grants, redact_user_sids,
+};
+pub use policy::{
+    APP_WRITABLE_DIRS, DENY_LIST_FILE, GRANTED_CANARY, HOSTS_ENTRY, JUNCTION, LISTED_DENY_ENTRY,
+    LONG_GRANTED_CANARY, PROTECTED_CANARY, SHARED_ACL_CANARY, SubtreeScan, VOLUME_JUNCTION,
+    container_aces, create_app_writable_dir, create_granted_canary, create_junction,
+    create_protected_canary, create_shared_acl_canary, create_volume_junction, dacl_entries,
+    file_canary_deny_list, listed_scan, reopened_roots, restrict_app_writable_dir,
+    subtree_dacl_scan, subtree_dacl_scan_until, subtree_scan_dir, windows_dir, worker_image,
+};
+pub use process::{
+    HandleEntry, HandleProbe, TokenDetail, agentic_capability_sid, observe_process,
+    process_parents, process_state, stop_recorded,
+};
+pub use runs::{
+    RunDir, clean_stale_runs, clean_stale_synthetic, create_run_dir, create_synthetic_dir,
+    remove_dir_if_empty,
+};
+pub use volumes::{
+    SyntheticParent, TEMP_LABEL, VolumeFacts, short_path, synthetic_parents_now, volume_device,
+    volume_facts, volume_guid_path,
+};
+
+use std::cell::OnceCell;
+use std::collections::BTreeSet;
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use codemode_protocol::{Cleanup, RunId, limits};
+
+use windows_sys::Win32::Foundation::{
+    ERROR_FILE_NOT_FOUND, ERROR_INVALID_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HANDLE,
+};
+use windows_sys::Win32::Security::Cryptography::{
+    BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
+};
+use windows_sys::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_ENUMERATE_SUB_KEYS, KEY_READ,
+    RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW,
+};
+use windows_sys::Win32::System::SystemInformation::{
+    GlobalMemoryStatusEx, IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64, MEMORYSTATUSEX,
+};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, IsWow64Process2};
+
+use crate::{
+    Arch, Backend, Capability, Fault, HostInfo, LAUNCHER_EXIT_WINDOW, LauncherKill, Observation,
+    Phase, Policy, Reap, RunOutcome, StopSteps, Stopped, WindowsRelease, launcher_kill_window,
+    rank, stop,
+};
+use job::{Job, Limits};
+
+const VERSION_KEY: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
+/// PSEC가 만드는 AppContainer 프로필의 HKCU 기록(spec §6 (4)). Host는 읽기만 한다.
+const APP_CONTAINER_KEY: &str =
+    r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer";
+
+/// doctor가 보고하는 OS 관측. 값이 하나라도 없으면 release는 Other다.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HostFacts {
+    pub info: HostInfo,
+    pub display_version: Option<String>,
+    pub edition: Option<String>,
+}
+
+/// MXC probe 요약. 컨테이너를 만들지 않는다.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MxcFacts {
+    pub psec_api_present: bool,
+    pub deny_paths: bool,
+    pub tier: Option<&'static str>,
+    /// SDK probe 오류의 가린 요약 코드. 원문은 담지 않는다(spec §7).
+    pub error: Option<&'static str>,
+}
+
+/// 출력용 SDK 오류 요약 코드.
+pub const SDK_ERROR: &str = "sdk-error";
+
+/// SDK 오류 원문(정책 실패 상세의 경로·자원 이름 포함 가능)은 Host·CLI·doctor·conformance 출력과 IPC `ErrorBody`로
+/// 보내지 않는다(spec §7). 원문은 launcher의 실행별 진단 파일에만 가고 출력에는 이 닫힌 코드만 쓴다.
+pub fn redact_sdk_error(_raw: &str) -> &'static str {
+    SDK_ERROR
+}
+
+/// OS·I/O 오류의 가린 요약: OS 오류 번호 또는 오류 종류. `io::Error::other`의 문자열처럼 상세가 든 원문은 쓰지 않는다.
+pub fn redact_io(e: &io::Error) -> String {
+    e.raw_os_error().map_or_else(
+        || format!("io-error:{:?}", e.kind()),
+        |c| format!("os-error:{c}"),
+    )
+}
+
+/// shortcut: 빌드 번호는 레지스트리 값이다. RtlGetVersion 대조는 B-04 환경 재확인에서 추가한다.
+pub fn host_facts() -> HostFacts {
+    let build = reg_string("CurrentBuildNumber").and_then(|s| s.parse().ok());
+    let revision = reg_dword("UBR");
+    let display_version = reg_string("DisplayVersion");
+    let info = match (build, revision, display_version.as_deref()) {
+        (Some(build), Some(revision), Some(display)) => HostInfo {
+            release: WindowsRelease::classify(build, display),
+            build,
+            revision,
+            arch: native_arch(),
+        },
+        _ => HostInfo {
+            release: WindowsRelease::Other,
+            build: 0,
+            revision: 0,
+            arch: Arch::Other,
+        },
+    };
+    HostFacts {
+        info,
+        display_version,
+        edition: reg_string("EditionID"),
+    }
+}
+
+pub fn mxc_facts() -> MxcFacts {
+    match mxc_sdk::v1::probe(None) {
+        Ok(out) => MxcFacts {
+            psec_api_present: out.probes.base_container_api_present,
+            deny_paths: out.probes.base_container_supports_deny_paths,
+            tier: out.tier,
+            error: out.error.as_deref().map(redact_sdk_error),
+        },
+        Err(_) => MxcFacts {
+            psec_api_present: false,
+            deny_paths: false,
+            tier: None,
+            error: Some(SDK_ERROR),
+        },
+    }
+}
+
+/// 감독 대기 간격. 출력 예산 위반 표시를 이 간격으로 확인한다.
+const POLL: Duration = Duration::from_millis(20);
+
+/// Host가 발급하는 128비트 OS 난수 run ID(spec §6.1).
+pub fn new_run_id() -> io::Result<RunId> {
+    let mut bytes = [0u8; 16];
+    // SAFETY: 길이를 알려 준 지역 버퍼를 시스템 기본 RNG로 채운다.
+    let status = unsafe {
+        BCryptGenRandom(
+            std::ptr::null_mut(),
+            bytes.as_mut_ptr(),
+            bytes.len() as u32,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    if status != 0 {
+        return Err(io::Error::other("system RNG failed"));
+    }
+    Ok(RunId::from_bytes(bytes))
+}
+
+/// 지금 남은 commit 여유(바이트). budget case의 사전 검사용이다(plan §7).
+pub fn available_commit() -> io::Result<u64> {
+    let mut status = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: dwLength를 채운 지역 구조체만 넘긴다.
+    check(unsafe { GlobalMemoryStatusEx(&mut status) })?;
+    Ok(status.ullAvailPageFile)
+}
+
+pub struct WindowsBackend {
+    started: Instant,
+    /// prepare가 만든 (외부 Job, Worker 전용 Job). spawn이 가져간다.
+    jobs: Option<(Job, Job)>,
+    /// probe(gate_row)가 잠근 CLI·Worker 이미지. spawn이 가져가 회수 때까지 쥔다.
+    images: Option<gate::Images>,
+    /// probe에서 일치한 관문 인정표 행. P0 Worker의 Ready 대조에 쓴다.
+    row: Option<gate::Row>,
+    probe: Option<ProbeFacts>,
+    /// probe 때 MXC가 PSEC와 deny 경로 지원을 보고했다.
+    mxc_ok: bool,
+    /// 단계 사건을 stderr에 쓴다(conformance 전용, lifecycle-fault).
+    stages: bool,
+    /// 마지막 회수의 세부(conformance 보고용).
+    last_reap: Option<ReapDetail>,
+    /// 시험 정책의 deny 목록: 같은 conformance 호출이 Worker 생성 전에 한 하위 트리 검사에서 온다(plan §2-23 a).
+    test_deny: Option<Vec<String>>,
+    /// P0 준비가 행 대조를 마친 deny 목록. spawn이 가져간다.
+    deny: Option<Vec<String>>,
+    /// 마지막 P0 준비의 목록 재읽기 소요 시간(보고용).
+    reread: Option<Duration>,
+    /// P0 재읽기 차이를 `stale-gate-row`에 덧붙이지 못했다(plan §2-23 h `stale_latch_write_failed`).
+    stale_latch_write_failed: bool,
+}
+
+impl WindowsBackend {
+    pub fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            jobs: None,
+            images: None,
+            row: None,
+            probe: None,
+            mxc_ok: false,
+            stages: false,
+            last_reap: None,
+            test_deny: None,
+            deny: None,
+            reread: None,
+            stale_latch_write_failed: false,
+        }
+    }
+
+    /// CLI `conformance` 전용: 생성·Ready 단계 사건을 stderr에 고정 형식으로 쓴다. 실행 동작은 new와 같다.
+    pub fn conformance() -> Self {
+        Self {
+            stages: true,
+            ..Self::new()
+        }
+    }
+
+    /// 마지막 probe의 관측(키·이미지 해시·문자 드라이브·인정표 판정). probe 전이면 None.
+    pub fn probe_facts(&self) -> Option<&ProbeFacts> {
+        self.probe.as_ref()
+    }
+
+    /// 마지막 회수(terminate)의 정지 순서 기록과 spec §6 네 조건. 회수 전이면 None.
+    pub fn last_reap(&self) -> Option<&ReapDetail> {
+        self.last_reap.as_ref()
+    }
+
+    /// CLI `conformance` 전용: 시험 정책 Worker의 deny 목록(plan §2-23 a·b). P0는 이 목록을 쓰지 않는다.
+    pub fn set_test_deny_list(&mut self, list: Vec<String>) {
+        self.test_deny = Some(list);
+    }
+
+    /// set_test_deny_list로 정한 시험 정책 목록(file-canary 추가 항목 전).
+    pub fn test_deny_list(&self) -> Option<&[String]> {
+        self.test_deny.as_deref()
+    }
+
+    /// probe에서 일치한 행의 하위 트리 판정 해시(doctor의 새 검사 대조용). 행이 없으면 None.
+    pub fn row_verdict_sha256(&self) -> Option<&str> {
+        self.row.as_ref().map(|r| r.subtree_dacl_sha256.as_str())
+    }
+
+    /// 마지막 P0 준비의 목록 재읽기 소요 시간. 하지 않았으면 None.
+    pub fn reread_took(&self) -> Option<Duration> {
+        self.reread
+    }
+
+    /// P0 재읽기 차이를 `stale-gate-row`에 덧붙이지 못했다. 그 실행은 PolicyNotEnforceable이고 비0으로 끝내야 한다.
+    pub fn stale_latch_write_failed(&self) -> bool {
+        self.stale_latch_write_failed
+    }
+}
+
+/// P0 목록 재읽기 예산(plan §2-23 a): 준비 deadline 10초 안에서 2초.
+pub const REREAD_BUDGET: Duration = Duration::from_secs(2);
+
+/// P0 목록 재읽기의 판정(plan §2-23 h). Use는 행 목록을 쓴다. Refuse는 잠금 없이 PolicyNotEnforceable, Stale은
+/// PolicyNotEnforceable과 `stale-gate-row` 덧붙이기다. 예산 초과·재읽기 불가는 차이가 아니라 증명 실패다.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Reread {
+    Use,
+    Refuse,
+    Stale,
+}
+
+/// 다시 읽은 판정 해시가 행의 판정 해시와 같고 예산 안이면 Use다. 행 목록 자체가 판정 해시와 맞지 않아도(행 손상)
+/// 다시 계산한 값이 다르므로 Stale이다.
+pub fn reread_verdict(fresh: &io::Result<String>, row: &str, took: Duration) -> Reread {
+    match fresh {
+        _ if took > REREAD_BUDGET => Reread::Refuse,
+        Ok(hash) if hash == row => Reread::Use,
+        Ok(_) => Reread::Stale,
+        Err(_) => Reread::Refuse,
+    }
+}
+
+/// Stale이면 잠금 한 줄을 한 번만 덧붙인다(재시도 없음). 덧붙이기에 실패했으면 참이다.
+fn record_stale(row: &gate::Row, fresh: &str, append: impl FnOnce(&str) -> io::Result<()>) -> bool {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    append(&gate::stale_line(
+        &row.key,
+        &row.subtree_dacl_sha256,
+        fresh,
+        now,
+    ))
+    .is_err()
+}
+
+/// 회수 세부(spec §9 conformance 실행 보고).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReapDetail {
+    pub stopped: Stopped,
+    /// 정지 순서 뒤 읽은 launcher 종료 코드. Host가 끝냈으면 [`crate::HOST_STOP_EXIT`]다.
+    pub launcher_exit: Option<u32>,
+    /// spec §6 회수 네 조건: (1) launcher 자체 exit 0, (2) 외부 Job 빔·두 프로세스 소멸, (3) Worker AppContainer
+    /// SID의 ACE 없음, (4) AppContainer 키 없음. None은 관측하지 못했거나 판정할 수 없다.
+    pub released: [Option<bool>; 4],
+    /// 정지 순서 뒤 (3)(4)·드라이브 종류 확인에 걸린 시간(spec §6 별도 예산 5초, 보고용).
+    pub checks: Duration,
+}
+
+/// Ready 하위 검사 결과(spec §9). None은 평가하지 않았다.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ReadyChecks {
+    pub alive: Option<bool>,
+    pub image: Option<bool>,
+    pub token: Option<bool>,
+    pub mitigation: Option<bool>,
+    pub attached: Option<bool>,
+    pub supervised: Option<bool>,
+}
+
+/// 생존·이미지·토큰·완화는 서로 독립으로 모두 평가하고, Worker 전용 Job 연결은 넷이 모두 성립할 때만, 감독 확인은
+/// 연결됐을 때만 한다(spec §6, §9).
+fn ready_checks(
+    pre: [&dyn Fn() -> bool; 4],
+    attach: impl FnOnce() -> bool,
+    supervised: impl FnOnce() -> bool,
+) -> ReadyChecks {
+    let [alive, image, token, mitigation] = pre.map(|check| check());
+    let attached = (alive && image && token && mitigation).then(attach);
+    let supervised = (attached == Some(true)).then(supervised);
+    ReadyChecks {
+        alive: Some(alive),
+        image: Some(image),
+        token: Some(token),
+        mitigation: Some(mitigation),
+        attached,
+        supervised,
+    }
+}
+
+impl Default for WindowsBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// 한 실행의 launcher·Worker와 두 Job. drop하면 kill-on-close로 Job 안의 프로세스가 모두 끝난다.
+pub struct WindowsWorker {
+    outer: Job,
+    worker_job: Job,
+    launcher: OwnedHandle,
+    launcher_pid: u32,
+    worker: OwnedHandle,
+    worker_pid: u32,
+    /// Worker 핸들을 열 때 읽은 생성 시각. Ready 전 Worker 정지에서 같은 프로세스인지 다시 확인한다(spec §6).
+    worker_created: u64,
+    run_id: RunId,
+    stdin: Option<File>,
+    stdout: Option<WorkerOutput>,
+    /// WorkerOutput 읽기 deadline. spawn이 준비 deadline으로, deliver가 실행 deadline으로 정한다.
+    read_until: Arc<Mutex<Instant>>,
+    /// stdout·stderr 배출 스레드가 예산 초과를 표시한다.
+    violated: Arc<AtomicBool>,
+    /// run_bridged 중계 중이다. 이때만 WorkerOutput 읽기가 신호·위반에 깬다(Backend::bridge).
+    bridged: Arc<AtomicBool>,
+    policy: Policy,
+    /// launcher 생성 전에 잠근 이미지. 회수(drop)까지 쥔다.
+    images: gate::Images,
+    /// probe 때의 문자 드라이브(루트, 종류). 회수 때 다시 읽어 대조한다.
+    drives: Vec<(String, &'static str)>,
+    /// P0이면 대조할 행. 시험 정책은 None.
+    row: Option<gate::Row>,
+    /// Ready 관측에서 읽은 Worker 토큰 집합(보고용).
+    token: OnceCell<Vec<String>>,
+    mxc_ok: bool,
+    /// launcher stderr 첫 줄로 받은, 실제로 deniedPaths에 넣은 루트. 형식이 틀리면 None.
+    denied: Arc<OnceLock<Option<Vec<String>>>>,
+    /// 지금까지 받은 launcher stderr(진단) 바이트 수.
+    diag: Arc<AtomicU64>,
+    stages: bool,
+    /// 감독이 정지 순서의 첫 단계(Worker 정지)를 이미 했으면 그 결과([`StopSteps::stop_worker`] 형식). 회수가
+    /// 나머지 단계를 잇는다.
+    first_stop: Option<Option<bool>>,
+    /// Start 뒤 열어 둔 Worker stdin 쓰기 스레드의 송신자(plan §2-20 h). 회수(drop) 때 닫힌다.
+    input: Option<mpsc::Sender<Vec<u8>>>,
+    /// Cancel을 보낸 시각. 회수 deadline은 그때부터 잰다(spec §6).
+    cancelled_at: Option<Instant>,
+    launcher_handles: [u64; 3],
+    /// send가 정한 실행 deadline 시각과 그때의 진단 바이트 수. supervise가 쓴다.
+    run_until: Option<(Instant, u64)>,
+    /// Ready 관측에서 읽은 Worker 토큰의 (AppContainer SID, 세션 ID). concurrent-isolation 보고·대조용.
+    container: OnceCell<(String, u32)>,
+    /// Ready 관측에서 읽은 Worker 토큰의 AppContainer 여부.
+    is_app_container: OnceCell<bool>,
+    /// Ready 관측의 하위 검사 결과(보고용).
+    checks: OnceCell<ReadyChecks>,
+    /// Ready 관측에서 읽은 Worker 토큰 판정의 하위 항목(진단 보고용).
+    token_detail: OnceCell<TokenDetail>,
+    /// 생성 전 HKCU AppContainer 하위 키 이름. 읽지 못했으면 None이다(spec §6 (4)).
+    keys_before: Option<AppContainerKeys>,
+    /// Ready 때 읽은 `Mappings\<SID>`의 Moniker 값(소문자). Some(None)은 항목·값 없음, 비어 있으면 읽지 못했다.
+    moniker: OnceCell<Option<String>>,
+    /// 이 실행의 목록 파일과 이 실행이 만든 실행 디렉터리 핸들. 회수(drop) 때 지운다.
+    _list_file: ListFile,
+}
+
+/// 이 실행의 목록 파일(plan §2-23 h). drop하면 파일을 지우고, 실행 디렉터리를 이 실행이 만들었으면 만들 때 연 핸들로
+/// 비었을 때만 함께 지운다(plan §2-24). launcher가 공유 삭제 없이 열고 있는 동안에는 지워지지 않으므로 launcher가 끝난
+/// 뒤(회수·생성 실패)에 drop한다.
+struct ListFile {
+    path: Option<PathBuf>,
+    run_dir: Option<RunDir>,
+}
+
+impl ListFile {
+    fn new(run_id: &RunId, run_dir: Option<RunDir>) -> Self {
+        Self {
+            path: policy::deny_list_path(run_id).ok(),
+            run_dir,
+        }
+    }
+}
+
+impl Drop for ListFile {
+    fn drop(&mut self) {
+        let Some(path) = &self.path else {
+            return;
+        };
+        let _ = std::fs::remove_file(path);
+        if let Some(dir) = self.run_dir.take() {
+            let _ = dir.remove();
+        }
+    }
+}
+
+/// 실행 뒤 회수 전에 Host가 직접 읽은 Job 지표. None은 관측 실패다.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct JobMetrics {
+    /// 외부 Job 누적 프로세스 수(launcher 포함).
+    pub outer_total_processes: Option<u32>,
+    pub worker_total_processes: Option<u32>,
+    /// 외부 Job 안 프로세스 하나의 최대 commit(바이트).
+    pub peak_process_commit: Option<u64>,
+}
+
+impl WindowsWorker {
+    pub fn job_metrics(&self) -> JobMetrics {
+        JobMetrics {
+            outer_total_processes: self.outer.accounting().ok().map(|(total, _)| total),
+            worker_total_processes: self.worker_job.accounting().ok().map(|(total, _)| total),
+            peak_process_commit: self.outer.peak_process_memory().ok().map(|p| p as u64),
+        }
+    }
+
+    /// Ready 관측에서 읽은 Worker 토큰 그룹·권한 집합(속성 포함, 로그온 SID 제외). 읽지 못했으면 None.
+    pub fn worker_token(&self) -> Option<&[String]> {
+        self.token.get().map(Vec::as_slice)
+    }
+
+    /// Worker PID(concurrent-isolation의 교차 시도 대상).
+    pub fn worker_pid(&self) -> u32 {
+        self.worker_pid
+    }
+
+    /// Ready 하위 검사 결과. Ready 관측 전이면 None.
+    pub fn ready_checks(&self) -> Option<ReadyChecks> {
+        self.checks.get().copied()
+    }
+
+    /// Worker 토큰 판정의 하위 항목. Host·Worker 토큰을 읽지 못했거나 Ready 관측 전이면 None.
+    pub fn token_detail(&self) -> Option<&TokenDetail> {
+        self.token_detail.get()
+    }
+
+    /// Ready 관측에서 읽은 Worker 토큰의 AppContainer 여부. 읽지 못했으면 None.
+    pub fn is_app_container(&self) -> Option<bool> {
+        self.is_app_container.get().copied()
+    }
+
+    /// 정지 순서의 Windows 단계.
+    fn halt(&self) -> Halt<'_> {
+        Halt {
+            started: Instant::now(),
+            outer: &self.outer,
+            worker_job: &self.worker_job,
+            launcher: &self.launcher,
+            worker: Some((&self.worker, self.worker_created)),
+            first_stop: self.first_stop,
+        }
+    }
+
+    /// 정지 순서의 첫 단계(Worker 정지)를 바로 한다. 나머지는 회수가 잇는다(spec §6). 첫 결과만 기록한다.
+    fn stop_worker_now(&mut self) {
+        let stopped = self.halt().stop_worker();
+        self.first_stop.get_or_insert(stopped);
+    }
+
+    /// Ready 관측에서 읽은 Worker의 (AppContainer SID, 세션 ID). 읽지 못했으면 None.
+    pub fn app_container(&self) -> Option<(&str, u32)> {
+        self.container
+            .get()
+            .map(|(sid, session)| (sid.as_str(), *session))
+    }
+
+    /// launcher가 상속받은 pipe 끝 3개의 핸들 값(ipc-handles 입력).
+    pub fn launcher_handles(&self) -> [u64; 3] {
+        self.launcher_handles
+    }
+
+    /// plan §2-27 b: Ready 직후 launcher 핸들 표 snapshot.
+    pub fn launcher_handle_snapshot(&self) -> io::Result<Vec<HandleEntry>> {
+        process::handle_snapshot(&self.launcher)
+    }
+
+    /// plan §2-27 b: 실행 중 다른 스레드가 Worker 핸들 표를 뜨도록, 기존 Worker 핸들(PROCESS_QUERY_INFORMATION)을
+    /// 같은 권한으로 복제한다.
+    pub fn handle_probe(&self) -> io::Result<HandleProbe> {
+        Ok(HandleProbe(self.worker.try_clone()?))
+    }
+
+    /// 둘 다 끝났고 Worker 종료 시각이 launcher 종료+[`LAUNCHER_EXIT_WINDOW`] 안인가(child-deny-launcher-exit의 Host
+    /// 관측, plan §2-23 g). 아직 돌거나 시각을 읽지 못하면 None.
+    pub fn worker_exit_within_window(&self) -> Option<bool> {
+        if process::running(&self.launcher) || process::running(&self.worker) {
+            return None;
+        }
+        match (
+            process::exit_time(&self.launcher),
+            process::exit_time(&self.worker),
+        ) {
+            (Ok(launcher), Ok(worker)) => Some(within_window(launcher, worker)),
+            _ => None,
+        }
+    }
+
+    /// conformance Host의 단계 사건 한 줄(lifecycle-fault). WindowsBackend::conformance의 실행만 쓴다.
+    pub fn stage(&self, name: &str) {
+        emit_stage(
+            self.stages,
+            name,
+            &self.run_id,
+            &[
+                ("launcher", &self.launcher, self.launcher_pid),
+                ("worker", &self.worker, self.worker_pid),
+            ],
+        );
+    }
+}
+
+/// lifecycle-fault 단계 사건(plan-5 B-03b 6). 독립 controller가 이 줄을 읽고 Host를 끝낸다.
+pub const STAGES: [&str; 5] = [
+    "launcher-created",
+    "worker-in-outer-job",
+    "hello-received",
+    "worker-job-attached",
+    "ready",
+];
+
+const STAGE_PREFIX: &str = "codemode-stage ";
+
+/// `codemode-stage NAME run=RUN_ID ROLE=PID@CREATED ...` 한 줄. CREATED는 FILETIME 생성 시각이며 읽지 못했으면 0이다.
+/// run ID·PID·생성 시각 밖의 값은 싣지 않는다. controller가 run ID로 표본 잠금 이름을 정한다(plan §2-22 a).
+pub fn stage_line(name: &str, run_id: &RunId, procs: &[(&str, u32, u64)]) -> String {
+    let procs: Vec<String> = procs
+        .iter()
+        .map(|(role, pid, created)| format!("{role}={pid}@{created}"))
+        .collect();
+    format!(
+        "{STAGE_PREFIX}{name} run={} {}\n",
+        run_id.as_str(),
+        procs.join(" ")
+    )
+}
+
+/// 단계 사건 (단계, run ID, [(PID, 생성 시각)]).
+pub type StageEvent = (&'static str, RunId, Vec<(u32, u64)>);
+
+/// stage_line의 역. 단계가 STAGES 밖이거나 형식이 틀리면 None이다.
+pub fn parse_stage_line(line: &str) -> Option<StageEvent> {
+    let mut parts = line.trim_end().strip_prefix(STAGE_PREFIX)?.split(' ');
+    let name = parts.next()?;
+    let stage = STAGES.into_iter().find(|s| *s == name)?;
+    let run_id = RunId::parse(parts.next()?.strip_prefix("run=")?).ok()?;
+    let procs = parts
+        .map(|part| {
+            let (role, rest) = part.split_once('=')?;
+            let (pid, created) = rest.split_once('@')?;
+            matches!(role, "launcher" | "worker").then_some(())?;
+            Some((pid.parse().ok()?, created.parse().ok()?))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    (!procs.is_empty()).then_some((stage, run_id, procs))
+}
+
+fn emit_stage(on: bool, name: &str, run_id: &RunId, procs: &[(&str, &OwnedHandle, u32)]) {
+    if !on {
+        return;
+    }
+    let procs: Vec<(&str, u32, u64)> = procs
+        .iter()
+        .map(|(role, handle, pid)| (*role, *pid, process::created(handle).unwrap_or(0)))
+        .collect();
+    // 진단 출력이 실패해도 실행은 바뀌지 않는다.
+    let _ = io::stderr().write_all(stage_line(name, run_id, &procs).as_bytes());
+}
+
+/// Worker 미식별 진단의 사유(run-code-fixes spec §3). 닫힌 목록이다.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Why {
+    /// 준비 deadline 안에 식별하지 못했다.
+    Timeout,
+    /// launcher가 종료 코드 3이 아닌 코드로 끝났다.
+    LauncherExit,
+    /// 외부 Job PID 목록을 못 읽었거나 기대 모양이 아니다.
+    Pids,
+    /// Worker 핸들 열기·Job 소속·생성 시각 확인이 실패했다.
+    Handle,
+}
+
+/// launcher의 거부 루트 줄(`FirstLine`)의 상태.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DeniedRoots {
+    Seen,
+    Invalid,
+    Absent,
+}
+
+impl DeniedRoots {
+    fn of(seen: Option<&Option<Vec<String>>>) -> Self {
+        match seen {
+            Some(Some(_)) => Self::Seen,
+            Some(None) => Self::Invalid,
+            None => Self::Absent,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LauncherState {
+    Running,
+    Exited(u32),
+}
+
+/// 식별 실패(`Fault::SetupFailed`) 때 Host가 정지 전에 모은 상태. 진단에만 쓰고 판정·오류·잠금에는 쓰지 않는다.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Unidentified {
+    why: Why,
+    denied_roots: DeniedRoots,
+    launcher: LauncherState,
+    /// launcher 생성부터 상태를 모을 때까지 밀리초.
+    waited_ms: u64,
+}
+
+/// `codemode-diagnostic worker-unidentified ...` 한 줄. 닫힌 목록·정수·run ID밖의 값(경로·계정·SID·SDK 문구)은 싣지 않는다.
+fn worker_unidentified_line(run_id: &RunId, state: &Unidentified) -> String {
+    let why = match state.why {
+        Why::Timeout => "timeout",
+        Why::LauncherExit => "launcher_exit",
+        Why::Pids => "pids",
+        Why::Handle => "handle",
+    };
+    let denied_roots = match state.denied_roots {
+        DeniedRoots::Seen => "seen",
+        DeniedRoots::Invalid => "invalid",
+        DeniedRoots::Absent => "absent",
+    };
+    let launcher = match state.launcher {
+        LauncherState::Running => "running".to_owned(),
+        LauncherState::Exited(code) => format!("exited:{code}"),
+    };
+    format!(
+        "codemode-diagnostic worker-unidentified run={} why={why} denied_roots={denied_roots} launcher={launcher} waited_ms={}\n",
+        run_id.as_str(),
+        state.waited_ms
+    )
+}
+
+fn emit_unidentified(out: &mut impl Write, run_id: &RunId, state: &Unidentified) {
+    // 진단 출력이 실패해도 실행은 바뀌지 않는다(emit_stage와 같다).
+    let _ = out.write_all(worker_unidentified_line(run_id, state).as_bytes());
+}
+
+/// Backend 스레드가 계속 비운 Worker stdout. 결과가 pipe를 막지 않으므로 run이 deliver에서 기다려도
+/// 교착이 없다. 배출이 끝나면 EOF이고, 현재 단계 deadline까지 아무것도 오지 않으면 TimedOut이다.
+pub struct WorkerOutput {
+    rx: mpsc::Receiver<Vec<u8>>,
+    until: Arc<Mutex<Instant>>,
+    chunk: Vec<u8>,
+    pos: usize,
+    /// 기다림을 POLL마다 끊어 보는 깨움 조건([`output_wake`]).
+    wake: Box<dyn Fn() -> Option<io::ErrorKind> + Send>,
+}
+
+/// 중계(bridged) 읽기만 콘솔 제어 신호(TimedOut)·출력 예산 위반(QuotaExceeded)에 깬다(plan §2-26 a). 그 밖의 읽기는
+/// 예전처럼 EOF나 단계 deadline까지 읽는다(conformance harness 동결).
+fn output_wake(
+    violated: Arc<AtomicBool>,
+    bridged: Arc<AtomicBool>,
+    signalled: impl Fn() -> bool + Send + 'static,
+) -> Box<dyn Fn() -> Option<io::ErrorKind> + Send> {
+    Box::new(move || {
+        if !bridged.load(Ordering::SeqCst) {
+            None
+        } else if violated.load(Ordering::SeqCst) {
+            Some(io::ErrorKind::QuotaExceeded)
+        } else if signalled() {
+            Some(io::ErrorKind::TimedOut)
+        } else {
+            None
+        }
+    })
+}
+
+impl Read for WorkerOutput {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        while self.pos == self.chunk.len() && !out.is_empty() {
+            // 기다리는 사이 deliver가 deadline을 실행 단계로 옮겼을 수 있으므로 매번 다시 읽는다.
+            let left = self.deadline().saturating_duration_since(Instant::now());
+            match self.rx.recv_timeout(left.min(POLL)) {
+                Ok(chunk) => (self.chunk, self.pos) = (chunk, 0),
+                // 예산 초과 drain은 위반을 표시한 뒤 송신 쪽을 닫는다. EOF 전에 깨움 조건을 한 번 본다.
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return (self.wake)().map_or(Ok(0), |kind| Err(kind.into()));
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if let Some(kind) = (self.wake)() {
+                        return Err(kind.into());
+                    }
+                    if Instant::now() < self.deadline() {
+                        continue;
+                    }
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+            }
+        }
+        let n = out.len().min(self.chunk.len() - self.pos);
+        out[..n].copy_from_slice(&self.chunk[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+impl WorkerOutput {
+    fn deadline(&self) -> Instant {
+        *self.until.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl Backend for WindowsBackend {
+    type Process = WindowsWorker;
+    type Output = WorkerOutput;
+
+    fn now(&mut self) -> Duration {
+        self.started.elapsed()
+    }
+
+    fn host_info(&mut self) -> HostInfo {
+        host_facts().info
+    }
+
+    /// 지원 Host이고 MXC가 PSEC와 deny 경로 지원을 보고할 때 observe가 실행마다 확인하는 기능만 보고한다(D-4).
+    /// PSEC 적용·파일·네트워크 차단·전용 IPC·핸들 미상속은 여기서 보고하지 않고 관문 인정표 행으로만 인정한다.
+    fn capabilities(&mut self) -> Vec<Capability> {
+        let mxc = mxc_facts();
+        self.mxc_ok = mxc.psec_api_present && mxc.deny_paths;
+        if host_facts().info.is_supported() && self.mxc_ok {
+            crate::policy::PER_RUN.to_vec()
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn gate_row(&mut self) -> Option<bool> {
+        let (facts, images, row) = gate::probe(&host_facts());
+        (self.probe, self.images, self.row) = (Some(facts), images, row);
+        // 이미지를 잠그지 못했거나 드라이브를 읽지 못했으면 두 정책 모두 probe에서 거부한다(D-4).
+        self.images.as_ref()?;
+        Some(self.row.is_some())
+    }
+
+    fn prepare(&mut self, policy: &Policy, run_id: &RunId) -> Result<(), Fault> {
+        // probe가 이미지를 잠그지 못했으면 Job도 만들지 않는다.
+        if self.images.is_none() {
+            return Err(Fault::SetupFailed);
+        }
+        // spec §5·plan §2-23 c: 실행 디렉터리(없으면 그것이 상속할 상위)가 앱 패키지 그룹·ALL RESTRICTED·capability SID에
+        // 허용을 주면 Worker를 만들지 않는다. 아무것도 만들기 전이라 회수 잠금 대상이 아니다.
+        if policy::run_dir_grants_ok(run_id, policy.readonly_test()).is_err() {
+            return Err(Fault::NotEnforceable);
+        }
+        // plan §2-23 a·h: P0는 행의 deny_list를 쓰되, 목록 항목의 판정 투영을 다시 읽어 다시 계산한 판정 해시가 행과
+        // 같을 때만 쓴다(예산 2초). 다르면 거부하고 stale-gate-row에 덧붙인다.
+        self.deny = None;
+        if policy.fixture().is_none() {
+            let row = self.row.as_ref().ok_or(Fault::NotEnforceable)?;
+            let started = Instant::now();
+            let fresh = policy::reopened_roots(None)
+                .and_then(|roots| policy::listed_scan(&row.deny_list, &roots))
+                .and_then(|scan| scan.verdict_sha256());
+            let took = started.elapsed();
+            self.reread = Some(took);
+            match reread_verdict(&fresh, &row.subtree_dacl_sha256, took) {
+                Reread::Use => self.deny = Some(row.deny_list.clone()),
+                Reread::Refuse => return Err(Fault::NotEnforceable),
+                Reread::Stale => {
+                    let fresh = fresh.as_deref().unwrap_or_default();
+                    self.stale_latch_write_failed = record_stale(row, fresh, gate::append_stale);
+                    return Err(Fault::NotEnforceable);
+                }
+            }
+        }
+        let outer = Job::create(Limits::outer(policy)).map_err(|_| Fault::SetupFailed)?;
+        let worker = Job::create(Limits::worker_only(policy)).map_err(|_| Fault::SetupFailed)?;
+        self.jobs = Some((outer, worker));
+        Ok(())
+    }
+
+    fn spawn_fixed_worker(
+        &mut self,
+        policy: &Policy,
+        run_id: &RunId,
+    ) -> Result<WindowsWorker, Fault> {
+        let (outer, worker_job) = self.jobs.take().ok_or(Fault::SetupFailed)?;
+        let images = self.images.take().ok_or(Fault::SetupFailed)?;
+        let drives = self
+            .probe
+            .as_ref()
+            .ok_or(Fault::SetupFailed)?
+            .drives
+            .clone();
+        // 시험 정책은 행을 쓰지 않는다. P0는 probe에서 행이 일치해야 여기까지 온다.
+        let row = self.row.clone().filter(|_| policy.fixture().is_none());
+        let deadlines = policy.deadlines();
+        // plan §2-23 h: deny 목록을 launcher 생성 전에 보호된 소유자 전용 파일로 쓰고 그 SHA-256만 넘긴다. 목록이
+        // 없거나 쓰지 못하면 넣지 못한 것이므로 PolicyNotEnforceable이다.
+        let list = match policy.fixture() {
+            // plan §2-23 b: file-canary(readonly 시험)만 hosts와 ro\listed-deny.txt를 더한다.
+            Some(_) if policy.readonly_test() => {
+                self.test_deny.clone().map(policy::file_canary_deny_list)
+            }
+            Some(_) => self.test_deny.clone(),
+            None => self.deny.take(),
+        };
+        let written = list
+            .ok_or_else(|| io::Error::other("no deny list"))
+            .and_then(|list| policy::write_deny_list(run_id, &list, policy.readonly_test()));
+        // plan §2-24: 실행 디렉터리 핸들을 얻지 못한 경우도 여기서 launcher 전에 거부한다.
+        let Ok((list_sha256, run_dir)) = written else {
+            return Err(Fault::NotEnforceable);
+        };
+        let list_file = ListFile::new(run_id, run_dir);
+        // spec §6 (4): 생성 전 AppContainer 하위 키 이름을 읽어 둔다(읽기만 한다).
+        let keys_before = app_container_keys().ok();
+        // 실패하면 외부 Job을 끝내고 비었는지 기다린다. 핸들 drop의 kill-on-close가 마지막 방어다.
+        let Ok(launcher) = launcher::start(&outer, run_id, &list_sha256, policy.readonly_test())
+        else {
+            let _ = outer.terminate();
+            let _ = outer.wait_empty(Instant::now() + deadlines.reap);
+            return Err(Fault::SetupFailed);
+        };
+        let launched = Instant::now();
+        let launcher_entry = ("launcher", &launcher.process, launcher.pid);
+        emit_stage(self.stages, "launcher-created", run_id, &[launcher_entry]);
+        // 결과·진단은 spec §6에 따라 각각 1 MiB 예산이다. 넘치면 위반이다.
+        let violated = Arc::new(AtomicBool::new(false));
+        let bridged = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        let budget = limits::MAX_WORKER_OUTPUT;
+        let (out, flag) = (launcher.stdout, violated.clone());
+        thread::spawn(move || drain(out, budget, Some(tx), &flag, &AtomicU64::new(0)));
+        // shortcut: 진단 내용은 버리고 양만 센다. 가린 진단 보존은 3차 조각에서 붙인다.
+        let denied = Arc::new(OnceLock::new());
+        let err = FirstLine {
+            inner: launcher.stderr,
+            line: Vec::new(),
+            seen: denied.clone(),
+        };
+        let diag = Arc::new(AtomicU64::new(0));
+        let (flag, count) = (violated.clone(), diag.clone());
+        thread::spawn(move || drain(err, budget, None, &flag, &count));
+        let until = Instant::now() + deadlines.prepare;
+        let read_until = Arc::new(Mutex::new(until));
+        let found = find_worker(&outer, &launcher.process, launcher.pid, until).and_then(|pid| {
+            // PID 재사용을 막으려고 연 핸들이 외부 Job 안인지 다시 보고 생성 시각을 기록한다.
+            let worker = process::open(pid).map_err(|_| (Fault::SetupFailed, Why::Handle))?;
+            match (outer.contains(raw(&worker)), process::created(&worker)) {
+                (Ok(true), Ok(created)) => Ok((worker, pid, created)),
+                _ => Err((Fault::SetupFailed, Why::Handle)),
+            }
+        });
+        let (worker, worker_pid, worker_created) = match found {
+            Ok(found) => found,
+            Err((fault, why)) => {
+                // run-code-fixes spec §3: 상태는 정지 전에 모으고 줄은 정지 뒤에 낸다. launcher가 종료 코드 3으로
+                // 끝난 NotEnforceable은 대개 launcher 진단 파일이 있으므로 내지 않는다.
+                let state = matches!(fault, Fault::SetupFailed).then(|| Unidentified {
+                    why,
+                    denied_roots: DeniedRoots::of(denied.get()),
+                    launcher: process::exit_code(&launcher.process)
+                        .map_or(LauncherState::Running, LauncherState::Exited),
+                    waited_ms: u64::try_from(launched.elapsed().as_millis()).unwrap_or(u64::MAX),
+                });
+                // Worker를 식별하지 못했으므로 바로 외부 종료로 넘어간다(spec §6, 회수 미확인).
+                let mut halt = Halt {
+                    started: Instant::now(),
+                    outer: &outer,
+                    worker_job: &worker_job,
+                    launcher: &launcher.process,
+                    worker: None,
+                    first_stop: None,
+                };
+                stop(&mut halt, deadlines.reap);
+                if let Some(state) = state {
+                    emit_unidentified(&mut io::stderr(), run_id, &state);
+                }
+                return Err(fault);
+            }
+        };
+        let worker_entry = ("worker", &worker, worker_pid);
+        emit_stage(
+            self.stages,
+            "worker-in-outer-job",
+            run_id,
+            &[launcher_entry, worker_entry],
+        );
+        Ok(WindowsWorker {
+            outer,
+            worker_job,
+            launcher: launcher.process,
+            launcher_pid: launcher.pid,
+            worker,
+            worker_pid,
+            worker_created,
+            run_id: run_id.clone(),
+            stdin: Some(launcher.stdin),
+            stdout: Some(WorkerOutput {
+                rx,
+                until: read_until.clone(),
+                chunk: Vec::new(),
+                pos: 0,
+                wake: output_wake(violated.clone(), bridged.clone(), control::signalled),
+            }),
+            read_until,
+            bridged,
+            violated,
+            policy: *policy,
+            images,
+            drives,
+            row,
+            token: OnceCell::new(),
+            mxc_ok: self.mxc_ok,
+            denied,
+            diag,
+            stages: self.stages,
+            first_stop: None,
+            input: None,
+            cancelled_at: None,
+            launcher_handles: launcher.handles,
+            run_until: None,
+            container: OnceCell::new(),
+            is_app_container: OnceCell::new(),
+            checks: OnceCell::new(),
+            token_detail: OnceCell::new(),
+            keys_before,
+            moniker: OnceCell::new(),
+            _list_file: list_file,
+        })
+    }
+
+    /// spec §5 Ready 관측. 호출자는 먼저 worker_output으로 Worker Hello를 받아야 한다(3차 조각에서 연결).
+    /// Worker 전용 Job 연결은 Worker가 이미지 로딩 완화를 적용한 것을 관측한 뒤에만 한다. 완화는 Worker의 main이
+    /// 돌았다는 뜻이고, SDK는 자체 Job 연결 뒤에 재개하므로 중첩 순서가 SDK Job 아래가 된다.
+    /// 이 실행에서 실제로 확인한 것만 enforced에 넣는다. 조합 관문 기능은 P0 행의 Worker 토큰 집합이 같을 때만 넣는다.
+    fn observe(&mut self, p: &WindowsWorker) -> Observation {
+        let outer_limits = Limits::outer(&p.policy);
+        // SAFETY: 현재 프로세스 의사 핸들은 닫을 필요가 없다.
+        let host = process::token_facts(unsafe { GetCurrentProcess() });
+        let worker_token = process::token_facts(raw(&p.worker));
+        if let Ok(t) = &worker_token {
+            let _ = p.token.set(t.gate_set());
+            let _ = p.is_app_container.set(t.app_container);
+        }
+        if let Ok(container) = process::container(raw(&p.worker)) {
+            // spec §6 (4): Mappings\<SID>의 Moniker를 Ready 때 읽어 둔다. 읽지 못하면 비워 둔다.
+            if let Ok(moniker) = app_container_moniker(&container.0) {
+                let _ = p.moniker.set(moniker);
+            }
+            let _ = p.container.set(container);
+        }
+        // spec §3: 허용할 capability SID는 실행마다 이름에서 계산한다. 실패하면 토큰 검사가 거부한다.
+        let capability = process::agentic_capability_sid().ok();
+        if let (Ok(host), Ok(t)) = (&host, &worker_token) {
+            let _ = p
+                .token_detail
+                .set(t.detail(&host.user, capability.as_deref()));
+        }
+        let token_ok = host.is_ok_and(|host| {
+            worker_token
+                .as_ref()
+                .is_ok_and(|t| t.acceptable(&host.user, capability.as_deref()))
+        });
+        // 경로와 함께 파일 ID가 launcher 생성 전에 잠가 해시한 이미지와 같아야 한다(D-4).
+        let image_ok = || {
+            policy::worker_image().is_ok_and(|expected| {
+                process::image_path(raw(&p.worker)).is_ok_and(|a| {
+                    process::same_path(&a, &expected)
+                        && gate::path_file_id(&a).is_ok_and(|id| id == p.images.worker.id)
+                })
+            })
+        };
+        // shortcut: AppContainer Worker를 Host가 중첩 Job에 넣을 수 있는지는 B-04에서 실측한다.
+        let attach = || {
+            let attached = p.worker_job.assign(raw(&p.worker)).is_ok();
+            if attached {
+                p.stage("worker-job-attached");
+            }
+            attached
+        };
+        let supervised = || {
+            process::running(&p.launcher)
+                && !p.violated.load(Ordering::SeqCst)
+                && p.outer
+                    .pids()
+                    .is_ok_and(|pids| worker_in(&pids, p.launcher_pid) == Some(p.worker_pid))
+                // 연결 전 구간의 추가 생성을 누적 수로 탐지한다.
+                && p.outer.accounting().is_ok_and(|(total, active)| {
+                    total == outer_limits.active_processes && active == total
+                })
+                && p.worker_job.contains(raw(&p.worker)).unwrap_or(false)
+                && p.outer.limits().is_ok_and(|l| l == outer_limits)
+                && p.worker_job
+                    .limits()
+                    .is_ok_and(|l| l == Limits::worker_only(&p.policy))
+                // launcher가 실제로 거부한 루트가 probe 때의 문자 드라이브와 같아야 한다(D-4).
+                && denied_roots(p).is_some_and(|roots| same_roots(roots, &p.drives))
+        };
+        let checks = ready_checks(
+            [
+                &|| process::running(&p.worker),
+                &image_ok,
+                &|| token_ok,
+                &|| process::image_load_policy(raw(&p.worker)).is_ok_and(process::image_load_ok),
+            ],
+            attach,
+            supervised,
+        );
+        let _ = p.checks.set(checks);
+        let supervised = checks.supervised == Some(true);
+        let enforced = credit(
+            supervised,
+            p.row.as_ref().map(|row| row.worker_token.as_slice()),
+            p.token.get().map(Vec::as_slice),
+            p.mxc_ok,
+        );
+        Observation {
+            alive: checks.alive == Some(true),
+            supervised,
+            enforced,
+        }
+    }
+
+    fn take_output(&mut self, process: &mut WindowsWorker) -> Option<WorkerOutput> {
+        process.stdout.take()
+    }
+
+    fn deliver(&mut self, p: &mut WindowsWorker, frame: &[u8], deadline: Duration) -> RunOutcome {
+        if !self.send(p, frame, deadline) {
+            return RunOutcome::WorkerTerminated;
+        }
+        self.supervise(p)
+    }
+
+    fn send(&mut self, p: &mut WindowsWorker, frame: &[u8], deadline: Duration) -> bool {
+        let Some(mut stdin) = p.stdin.take() else {
+            return false;
+        };
+        let Some(frame) = wire_bytes(frame) else {
+            return false;
+        };
+        let diag_before = p.diag.load(Ordering::SeqCst);
+        // pipe가 가득 차도 감독이 deadline을 넘기지 않도록 쓰기는 따로 한다. Job 종료 시 쓰기도 끝난다. Start 뒤에도
+        // stdin을 열어 두고 ToolResult(run-code-slice spec §5)와 Cancel을 같은 스레드로 보낸다(plan §2-20 h). 송신자가
+        // 사라지면(회수) stdin을 닫는다.
+        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+        thread::spawn(move || {
+            for frame in rx {
+                if stdin.write_all(&frame).is_err() {
+                    break;
+                }
+            }
+        });
+        if tx.send(frame).is_err() {
+            return false;
+        }
+        p.input = Some(tx);
+        let until = Instant::now() + deadline;
+        hold_output(&p.read_until, until);
+        p.run_until = Some((until, diag_before));
+        true
+    }
+
+    fn supervise(&mut self, p: &mut WindowsWorker) -> RunOutcome {
+        let Some((until, diag_before)) = p.run_until else {
+            return RunOutcome::WorkerTerminated;
+        };
+        if let Some(delay) = p.policy.launcher_exit_delay() {
+            return launcher_exit(p, until, delay, diag_before);
+        }
+        let outcome = loop {
+            if p.violated.load(Ordering::SeqCst) {
+                break RunOutcome::WorkerTerminated;
+            }
+            // plan §2-26 a: 콘솔 제어 신호면 deadline과 같이 돌아오고 supervisor가 user Cancel 경로로 넘긴다.
+            if control::signalled() {
+                return RunOutcome::TimedOut;
+            }
+            let slice = until.saturating_duration_since(Instant::now()).min(POLL);
+            match process::wait_first([&p.worker, &p.launcher], slice) {
+                Ok(Some(0)) if launcher_outlived(p) => return RunOutcome::Finished,
+                Ok(None) if Instant::now() < until => {}
+                Ok(None) => return RunOutcome::TimedOut,
+                // launcher가 Worker보다 먼저 끝났거나 순서가 모호하거나 감시가 실패했다.
+                _ => break RunOutcome::WorkerTerminated,
+            }
+        };
+        // 위반이므로 정지 순서(Worker 먼저)를 바로 시작한다. 나머지 단계는 회수가 잇는다(spec §6).
+        p.stop_worker_now();
+        outcome
+    }
+
+    fn bridge(&mut self, p: &mut WindowsWorker) {
+        p.bridged.store(true, Ordering::SeqCst);
+    }
+
+    fn write(&mut self, p: &mut WindowsWorker, frame: &[u8]) -> bool {
+        wire_bytes(frame)
+            .and_then(|wire| p.input.as_ref()?.send(wire).ok())
+            .is_some()
+    }
+
+    /// plan §2-20 h: 열린 stdin으로 Cancel 하나를 보내고 유예 안에서 Worker 종료를 기다린다. 감독이 이미 Worker를
+    /// 정지했으면 그 종료는 자체 종료가 아니다.
+    fn cancel(&mut self, p: &mut WindowsWorker, frame: &[u8], grace: Duration) -> Option<bool> {
+        let wire = wire_bytes(frame)?;
+        p.input.as_ref()?.send(wire).ok()?;
+        p.cancelled_at = Some(Instant::now());
+        Some(self_exited(p.first_stop, || {
+            control::wait(raw(&p.worker), grace).unwrap_or(false)
+        }))
+    }
+
+    /// spec §6 정지 순서와 자원 회수 판정. 실행 디렉터리의 ACE는 harness가 그 디렉터리를 지우기 전인 여기서 본다.
+    /// Cancel을 보냈으면 정지 순서에는 Cancel 시각부터 잰 회수 deadline의 남은 시간만 준다.
+    fn enter(&mut self, run_id: &RunId, phase: Phase) -> bool {
+        control::enter(run_id, phase)
+    }
+
+    fn signalled(&mut self) -> bool {
+        control::signalled()
+    }
+
+    fn reaped(&mut self, run_id: &RunId, cleanup: Cleanup) -> Cleanup {
+        control::reaped(run_id, cleanup)
+    }
+
+    fn terminate(&mut self, p: WindowsWorker) -> Reap {
+        let spent = p.cancelled_at.map_or(Duration::ZERO, |at| at.elapsed());
+        // 회수 뒤에도 출력이 닫힐 때까지(Cancel 시각부터 잰 회수 deadline 안) WorkerOutput을 읽을 수 있게 한다. 실행
+        // deadline에 멈춘 읽기는 아직 pump가 넘기지 않은 Worker 프레임을 놓친다(plan §2-20 h frames_after_cancel).
+        hold_output(
+            &p.read_until,
+            p.cancelled_at.unwrap_or_else(Instant::now) + p.policy.deadlines().reap,
+        );
+        let stopped = stop(
+            &mut p.halt(),
+            p.policy.deadlines().reap.saturating_sub(spent),
+        );
+        let stopped_at = self.now();
+        let sid = p.container.get().map(|(sid, _)| sid.as_str());
+        let aces = sid.and_then(|sid| {
+            ace_paths(&p.run_id).map(|[dir, image, run]| {
+                [(dir, false), (image, false), (run, true)]
+                    .map(|(path, absent_ok)| policy::has_sid_ace(&path, sid, absent_ok))
+            })
+        });
+        let moniker = p.moniker.get().map(Option::as_deref);
+        // 회수 뒤에는 열거하지 않고 이 실행의 키를 직접 연다. 열거만 Storage 이름 집합 차이 대체 판정에 쓴다.
+        let keys = keys_released(sid, moniker, p.keys_before.as_ref(), key_exists, || {
+            subkeys("Storage")
+        });
+        let released = released(&stopped, aces_released(aces), keys);
+        // 열거 뒤에 붙은 드라이브는 deny 목록에 없으므로 probe 때와 다르면 위반이다(D-4). 읽지 못해도 위반이다.
+        let violation = drives_changed(&p.drives, gate::drive_types());
+        let checks = self.now().saturating_sub(stopped_at);
+        self.last_reap = Some(ReapDetail {
+            stopped,
+            launcher_exit: process::exit_code(&p.launcher),
+            released,
+            checks,
+        });
+        Reap {
+            process_gone: released[1],
+            resources_released: rank(&[released[0], released[2], released[3]]),
+            violation,
+            stopped_at,
+            checks,
+        }
+    }
+}
+
+/// Cancel 유예 안 자체 종료 여부. 감독이 이미 정지 순서의 Worker 정지를 했으면(first_stop) 그 종료는 Host가 한
+/// 것이므로 기다리지 않고 거짓이다.
+fn self_exited(first_stop: Option<Option<bool>>, exited: impl FnOnce() -> bool) -> bool {
+    first_stop.is_none() && exited()
+}
+
+/// WorkerOutput 읽기 deadline을 until로 바꾼다. 같은 Arc를 쥔 reader의 다음 읽기부터 적용된다.
+fn hold_output(read_until: &Mutex<Instant>, until: Instant) {
+    *read_until.lock().unwrap_or_else(|e| e.into_inner()) = until;
+}
+
+/// [D-4] 기능 인정. Host 감독 관측이 모두 성립하고 probe 때 MXC가 PSEC·deny 경로를 보고했어야 실행별 관측분을
+/// 인정하고, 그 위에 P0 행의 Worker 토큰 집합이 이번 Worker와 같을 때만 조합 관문 기능까지 인정한다.
+/// 토큰 관측만으로는 PSEC·차단·IPC·상속을 인정하지 않는다.
+fn credit(
+    supervised: bool,
+    row_token: Option<&[String]>,
+    token: Option<&[String]>,
+    mxc_ok: bool,
+) -> Vec<Capability> {
+    match (supervised && mxc_ok, row_token, token) {
+        (false, _, _) => Vec::new(),
+        (true, Some(row), Some(seen)) if row == seen => Policy::P0.required().to_vec(),
+        (true, _, _) => crate::policy::PER_RUN.to_vec(),
+    }
+}
+
+/// launcher가 보고한 거부 루트와 probe 때 문자 드라이브 루트가 집합으로 같다.
+fn same_roots(denied: &[String], probe: &[(String, &'static str)]) -> bool {
+    let mut a: Vec<&str> = denied.iter().map(String::as_str).collect();
+    let mut b: Vec<&str> = probe.iter().map(|(root, _)| root.as_str()).collect();
+    a.sort_unstable();
+    b.sort_unstable();
+    a == b
+}
+
+/// 회수 때 다시 읽은 (루트, 종류) 집합이 probe 때와 다르거나 읽지 못했다.
+fn drives_changed(
+    probe: &[(String, &'static str)],
+    now: io::Result<Vec<(String, &'static str)>>,
+) -> bool {
+    now.map_or(true, |mut now| {
+        let mut probe = probe.to_vec();
+        probe.sort_unstable();
+        now.sort_unstable();
+        now != probe
+    })
+}
+
+/// launcher의 거부 루트 줄을 준비 deadline까지 기다린다. 오지 않거나 형식이 틀리면 None.
+fn denied_roots(p: &WindowsWorker) -> Option<&Vec<String>> {
+    let until = *p.read_until.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if let Some(seen) = p.denied.get() {
+            return seen.as_ref();
+        }
+        if Instant::now() >= until {
+            return None;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// launcher stderr의 첫 줄(고정 형식 진단)만 상한 안에서 떼어 해석하고, 바이트는 그대로 흘려보낸다.
+struct FirstLine<R> {
+    inner: R,
+    line: Vec<u8>,
+    seen: Arc<OnceLock<Option<Vec<String>>>>,
+}
+
+impl<R: Read> Read for FirstLine<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if self.seen.get().is_none() {
+            let end = buf[..n].iter().position(|&b| b == b'\n');
+            self.line.extend_from_slice(&buf[..end.unwrap_or(n)]);
+            if end.is_some() || n == 0 || self.line.len() > launcher::DENIED_LINE_MAX {
+                let parsed = end.and_then(|_| launcher::parse_denied_line(&self.line));
+                let _ = self.seen.set(parsed);
+            }
+        }
+        Ok(n)
+    }
+}
+
+/// child-deny-launcher-exit(시험 정책 전용, plan §2-23 g). Worker가 Start를 받아 stderr에 쓰기 시작하면
+/// launcher를 끝내고, launcher 종료+[`LAUNCHER_EXIT_WINDOW`] 창(delay 안)이 끝날 때까지 관측만 한 뒤 정지 순서를
+/// 시작한다. SDK Job이 launcher와 함께 Worker를 끝내야 한다(Worker가 launcher보다 오래 살 수 없음). launcher가 먼저
+/// 끝났으므로 결과는 위반이다.
+fn launcher_exit(
+    p: &mut WindowsWorker,
+    until: Instant,
+    delay: Duration,
+    diag_before: u64,
+) -> RunOutcome {
+    while p.diag.load(Ordering::SeqCst) == diag_before {
+        if Instant::now() >= until {
+            p.stop_worker_now();
+            return RunOutcome::TimedOut;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    // Host가 launcher를 전용 종료 코드로 직접 끝낸다. 정지 순서는 이를 외부 종료로 기록하고 회수는 미확인이다(spec §6).
+    launcher_kill_window(
+        &mut KillWindow {
+            started: Instant::now(),
+            p,
+        },
+        delay,
+    );
+    RunOutcome::WorkerTerminated
+}
+
+/// FILETIME(100 ns) 종료 시각: Worker가 launcher 종료+[`LAUNCHER_EXIT_WINDOW`] 안에 끝났다(경계 포함).
+fn within_window(launcher: u64, worker: u64) -> bool {
+    worker <= launcher.saturating_add(LAUNCHER_EXIT_WINDOW.as_nanos() as u64 / 100)
+}
+
+/// [`launcher_kill_window`]의 Windows 단계.
+struct KillWindow<'a> {
+    started: Instant,
+    p: &'a mut WindowsWorker,
+}
+
+impl LauncherKill for KillWindow<'_> {
+    fn now(&mut self) -> Duration {
+        self.started.elapsed()
+    }
+
+    fn kill_launcher(&mut self) {
+        let _ = process::terminate(&self.p.launcher);
+    }
+
+    fn wait_launcher(&mut self, timeout: Duration) -> Option<Duration> {
+        process::wait(&self.p.launcher, timeout)
+            .ok()?
+            .then(|| self.started.elapsed())
+    }
+
+    fn sleep_until(&mut self, at: Duration) {
+        thread::sleep(at.saturating_sub(self.started.elapsed()));
+    }
+
+    fn stop_worker(&mut self) {
+        self.p.stop_worker_now();
+    }
+}
+
+/// Worker가 끝났을 때 launcher가 아직 살아 있거나 분명히 더 늦게 끝났다. 같은 시각이면 모호하므로 아니다.
+fn launcher_outlived(p: &WindowsWorker) -> bool {
+    process::running(&p.launcher)
+        || matches!(
+            (process::exit_time(&p.worker), process::exit_time(&p.launcher)),
+            (Ok(worker), Ok(launcher)) if launcher > worker
+        )
+}
+
+/// 고정 버퍼로 pipe를 끝까지 비우며 양을 센다. 예산을 넘기면 위반을 표시하고 멈춘다. 받는 쪽이 없어져도
+/// Worker가 막히지 않도록 계속 비운다.
+fn drain(
+    mut from: impl Read,
+    budget: u64,
+    sink: Option<mpsc::Sender<Vec<u8>>>,
+    violated: &AtomicBool,
+    total: &AtomicU64,
+) {
+    let mut buf = [0u8; 16 * 1024];
+    while let Ok(n @ 1..) = from.read(&mut buf) {
+        if total.fetch_add(n as u64, Ordering::SeqCst) + n as u64 > budget {
+            violated.store(true, Ordering::SeqCst);
+            return;
+        }
+        if let Some(tx) = &sink {
+            let _ = tx.send(buf[..n].to_vec());
+        }
+    }
+}
+
+/// spec §6 정지 순서의 Windows 단계. worker는 외부 Job 소속을 확인해 연 핸들과 그때 읽은 생성 시각이다.
+struct Halt<'a> {
+    started: Instant,
+    outer: &'a Job,
+    worker_job: &'a Job,
+    launcher: &'a OwnedHandle,
+    worker: Option<(&'a OwnedHandle, u64)>,
+    /// 감독이 이미 Worker 정지를 했으면 그 결과.
+    first_stop: Option<Option<bool>>,
+}
+
+impl StopSteps for Halt<'_> {
+    fn now(&mut self) -> Duration {
+        self.started.elapsed()
+    }
+
+    fn stop_worker(&mut self) -> Option<bool> {
+        if let Some(done) = self.first_stop {
+            return done;
+        }
+        let (worker, created) = self.worker?;
+        if !process::running(worker) {
+            return Some(false);
+        }
+        // Ready 뒤에는 Host 소유 Worker 전용 Job으로 끝낸다.
+        if self.worker_job.contains(raw(worker)).unwrap_or(false) {
+            return self.worker_job.terminate().is_ok().then_some(true);
+        }
+        // 그 전에는 외부 Job 소속과 생성 시각을 다시 확인한 Host의 Worker 핸들로만 끝낸다.
+        (self.outer.contains(raw(worker)).unwrap_or(false)
+            && process::created(worker).is_ok_and(|c| c == created)
+            && process::terminate(worker).is_ok())
+        .then_some(true)
+    }
+
+    fn wait_launcher(&mut self, timeout: Duration) -> Option<u32> {
+        control::wait(raw(self.launcher), timeout)
+            .ok()?
+            .then(|| process::exit_code(self.launcher))?
+    }
+
+    fn kill_outer(&mut self) {
+        // 실패하면 아래 Job 빔 관측이 실패로 드러난다.
+        let _ = self.outer.terminate();
+    }
+
+    /// 0 ms 조회가 아니라 남은 deadline까지 Job 빔과 두 프로세스 객체 신호를 각각 기다린다.
+    fn wait_gone(&mut self, timeout: Duration) -> [Option<bool>; 3] {
+        let until = Instant::now() + timeout;
+        let left = || until.saturating_duration_since(Instant::now());
+        // plan §2-26 a: 정지 순서 대기는 신호 event에도 깨고 회수를 계속한다.
+        let launcher = control::wait(raw(self.launcher), left()).ok();
+        let worker = self
+            .worker
+            .and_then(|(w, _)| control::wait(raw(w), left()).ok());
+        [self.outer.wait_empty(until), launcher, worker]
+    }
+
+    fn worker_exit(&mut self) -> Option<u32> {
+        self.worker.and_then(|(w, _)| process::exit_code(w))
+    }
+}
+
+/// spec §6 회수 네 조건. (3)·(4)는 Worker AppContainer SID의 ACE와 AppContainer 키 관측이다.
+fn released(stopped: &Stopped, aces: Option<bool>, keys: Option<bool>) -> [Option<bool>; 4] {
+    [stopped.launcher_clean(), stopped.gone(), aces, keys]
+}
+
+/// spec §6 (3): 경로별 "ACE 있음" 관측. SID를 모르면(None) 판정할 수 없고, 남은 ACE는 실패, 읽지 못한 경로는 미확인이다.
+fn aces_released(found: Option<[io::Result<bool>; 3]>) -> Option<bool> {
+    rank(&found?.map(|has| has.ok().map(|has| !has)))
+}
+
+/// (3)을 보는 경로: 이미지 디렉터리, Worker 이미지, 이 실행의 `.local\runs\RUN_ID`. 정하지 못하면 None.
+fn ace_paths(run_id: &RunId) -> Option<[PathBuf; 3]> {
+    let image = policy::worker_image().ok()?;
+    let dir = image.parent()?.to_path_buf();
+    let run = gate::repo_root()
+        .ok()?
+        .join(".local")
+        .join("runs")
+        .join(run_id.as_str());
+    Some([dir, image, run])
+}
+
+/// HKCU AppContainer `Mappings`(SID 이름)·`Storage`(moniker 이름) 하위 키 이름(소문자).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct AppContainerKeys {
+    mappings: BTreeSet<String>,
+    storage: BTreeSet<String>,
+}
+
+/// spec §6 (4). moniker는 Ready 때 읽은 `Mappings\<SID>`의 Moniker 값이다(Some(None)은 항목 없음, None은 읽지
+/// 못함). 생성 전 키가 이미 있었으면 이 실행의 것인지 모르므로 미확인, 회수 뒤 남았으면 실패다. 회수 뒤 관측은
+/// exists(상위 키, 이름)로 키를 직접 열어 본다. 동시 삭제로 열거 순번이 밀려 이 실행의 키를 건너뛰면 Verified로 새기
+/// 때문이다. Mappings 항목이 없었으면 storage_now(열거)로 생성 전후 Storage 이름 집합의 차이를 본다. 이때 새 Storage
+/// 키는 이 실행의 SID에 묶을 수 없어(다른 AppContainer 앱 것일 수 있다) 실패가 아니라 미확인이다(spec §6 (4)).
+fn keys_released(
+    sid: Option<&str>,
+    moniker: Option<Option<&str>>,
+    before: Option<&AppContainerKeys>,
+    exists: impl Fn(&str, &str) -> io::Result<bool>,
+    storage_now: impl FnOnce() -> io::Result<BTreeSet<String>>,
+) -> Option<bool> {
+    let (sid, moniker, before) = (sid?.to_ascii_lowercase(), moniker?, before?);
+    if before.mappings.contains(&sid) || moniker.is_some_and(|m| before.storage.contains(m)) {
+        return None;
+    }
+    let storage_left = match moniker {
+        Some(m) => exists("Storage", m).ok(),
+        None => match storage_now() {
+            Ok(now) if now.is_subset(&before.storage) => Some(false),
+            _ => None,
+        },
+    };
+    let mapping_left = exists("Mappings", &sid).ok();
+    rank(&[mapping_left.map(|l| !l), storage_left.map(|l| !l)])
+}
+
+/// 회수 뒤 `APP_CONTAINER_KEY\parent\name`을 직접 연다. 읽기만 한다.
+fn key_exists(parent: &str, name: &str) -> io::Result<bool> {
+    // 다른 키를 가리키게 되는 이름은 판정하지 않는다.
+    if name.is_empty() || name.contains('\\') {
+        return Err(io::Error::from_raw_os_error(ERROR_INVALID_DATA as i32));
+    }
+    let path = wide(&format!(r"{APP_CONTAINER_KEY}\{parent}\{name}"));
+    let mut key: HKEY = std::ptr::null_mut();
+    // SAFETY: NUL로 끝나는 이름과 지역 출력 변수만 넘긴다. 읽기 권한만 연다.
+    let status = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, path.as_ptr(), 0, KEY_READ, &mut key) };
+    if status == ERROR_SUCCESS {
+        // SAFETY: 위에서 연 키를 한 번만 닫는다.
+        unsafe { RegCloseKey(key) };
+    }
+    key_presence(status)
+}
+
+/// RegOpenKeyExW 결과: 성공은 있음, ERROR_FILE_NOT_FOUND만 없음이고 그 밖의 오류는 미확인이다.
+fn key_presence(status: u32) -> io::Result<bool> {
+    match status {
+        ERROR_SUCCESS => Ok(true),
+        ERROR_FILE_NOT_FOUND => Ok(false),
+        code => Err(io::Error::from_raw_os_error(code as i32)),
+    }
+}
+
+/// lifecycle-fault controller(plan §2-20 f, spec §6 (4)): HKCU AppContainer `Mappings`·`Storage` 하위 키 이름(소문자).
+pub fn app_container_names() -> io::Result<(BTreeSet<String>, BTreeSet<String>)> {
+    app_container_keys().map(|k| (k.mappings, k.storage))
+}
+
+fn app_container_keys() -> io::Result<AppContainerKeys> {
+    Ok(AppContainerKeys {
+        mappings: subkeys("Mappings")?,
+        storage: subkeys("Storage")?,
+    })
+}
+
+/// `APP_CONTAINER_KEY\name`의 하위 키 이름(소문자). 키가 없으면 빈 집합이다. 읽기만 한다.
+fn subkeys(name: &str) -> io::Result<BTreeSet<String>> {
+    hkcu_subkeys(&format!(r"{APP_CONTAINER_KEY}\{name}"))
+}
+
+/// 이전 실행이 남긴 HKCU 시험 키(`Software\local-codemode-test\*`, plan §2-22 a 고아 보고). 읽기만 한다.
+pub fn registry_test_keys() -> io::Result<BTreeSet<String>> {
+    hkcu_subkeys(codemode_protocol::REGISTRY_TEST_PARENT)
+}
+
+/// HKCU `path`의 하위 키 이름(소문자). 키가 없으면 빈 집합이다. 읽기만 한다.
+fn hkcu_subkeys(path: &str) -> io::Result<BTreeSet<String>> {
+    let path = wide(path);
+    let mut key: HKEY = std::ptr::null_mut();
+    // SAFETY: NUL로 끝나는 고정 이름과 지역 출력 변수만 넘긴다. 하위 키 열거 권한만 연다.
+    let status = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            path.as_ptr(),
+            0,
+            KEY_ENUMERATE_SUB_KEYS,
+            &mut key,
+        )
+    };
+    match status {
+        ERROR_SUCCESS => {}
+        ERROR_FILE_NOT_FOUND => return Ok(BTreeSet::new()),
+        code => return Err(io::Error::from_raw_os_error(code as i32)),
+    }
+    let mut names = BTreeSet::new();
+    let result = (0..).try_for_each(|i| {
+        // 레지스트리 키 이름은 최대 255자다.
+        let mut buf = [0u16; 256];
+        let mut len = buf.len() as u32;
+        // SAFETY: 위에서 연 키와 길이를 알려 준 지역 버퍼만 넘긴다. 나머지 출력은 null이다.
+        let status = unsafe {
+            RegEnumKeyExW(
+                key,
+                i,
+                buf.as_mut_ptr(),
+                &mut len,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        match status {
+            ERROR_SUCCESS => {
+                let name = String::from_utf16_lossy(&buf[..len as usize]);
+                names.insert(name.to_ascii_lowercase());
+                Ok(())
+            }
+            ERROR_NO_MORE_ITEMS => Err(None),
+            code => Err(Some(io::Error::from_raw_os_error(code as i32))),
+        }
+    });
+    // SAFETY: 위에서 연 키를 한 번만 닫는다.
+    unsafe { RegCloseKey(key) };
+    match result {
+        Err(Some(e)) => Err(e),
+        _ => Ok(names),
+    }
+}
+
+/// `Mappings\<SID>`의 Moniker 값(소문자). 키나 값이 없으면 None.
+pub fn app_container_moniker(sid: &str) -> io::Result<Option<String>> {
+    match reg_sz(
+        HKEY_CURRENT_USER,
+        &format!(r"{APP_CONTAINER_KEY}\Mappings\{sid}"),
+        "Moniker",
+    ) {
+        Ok(moniker) => Ok(Some(moniker.to_ascii_lowercase())),
+        Err(ERROR_FILE_NOT_FOUND) => Ok(None),
+        Err(code) => Err(io::Error::from_raw_os_error(code as i32)),
+    }
+}
+
+/// launcher 말고 외부 Job에 들어온 유일한 프로세스를 Worker로 본다. PID가 보이는 시점은 SDK가 Worker를 정지
+/// 상태로 만든 직후일 수 있으므로 여기서는 핸들만 열고 Worker 전용 Job 연결은 Ready 관측에서 한다.
+fn find_worker(
+    outer: &Job,
+    launcher: &OwnedHandle,
+    launcher_pid: u32,
+    until: Instant,
+) -> Result<u32, (Fault, Why)> {
+    loop {
+        if let Some(code) = process::exit_code(launcher) {
+            let fault = if code == u32::from(launcher::EXIT_NOT_ENFORCEABLE) {
+                Fault::NotEnforceable
+            } else {
+                Fault::SetupFailed
+            };
+            return Err((fault, Why::LauncherExit));
+        }
+        let pids = outer.pids().map_err(|_| (Fault::SetupFailed, Why::Pids))?;
+        if pids != [launcher_pid] {
+            return worker_in(&pids, launcher_pid).ok_or((Fault::SetupFailed, Why::Pids));
+        }
+        if Instant::now() >= until {
+            return Err((Fault::SetupFailed, Why::Timeout));
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// 외부 Job 목록이 정확히 {launcher, 다른 하나}일 때 그 하나.
+fn worker_in(pids: &[u32], launcher: u32) -> Option<u32> {
+    match *pids {
+        [a, b] if a == launcher && b != launcher => Some(b),
+        [a, b] if b == launcher && a != launcher => Some(a),
+        _ => None,
+    }
+}
+
+fn raw(handle: &OwnedHandle) -> HANDLE {
+    handle.as_raw_handle()
+}
+
+fn check(ok: windows_sys::core::BOOL) -> io::Result<()> {
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// null이면 마지막 OS 오류, 아니면 유일 소유 핸들.
+fn owned(raw: HANDLE) -> io::Result<OwnedHandle> {
+    if raw.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: 호출자가 방금 OS에서 받은, 다른 소유자가 없는 유효 핸들이다.
+    Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(Some(0)).collect()
+}
+
+fn reg_dword(name: &str) -> Option<u32> {
+    let (key, value) = (wide(VERSION_KEY), wide(name));
+    let mut data = 0u32;
+    let mut size = size_of::<u32>() as u32;
+    // SAFETY: 고정 HKLM 키의 DWORD 값을 크기를 알려 준 지역 변수로 읽는다.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            key.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&raw mut data).cast(),
+            &mut size,
+        )
+    };
+    (status == ERROR_SUCCESS).then_some(data)
+}
+
+fn reg_string(name: &str) -> Option<String> {
+    reg_sz(HKEY_LOCAL_MACHINE, VERSION_KEY, name).ok()
+}
+
+/// root\key의 문자열 값 name. 실패하면 Win32 오류 코드다.
+fn reg_sz(root: HKEY, key: &str, name: &str) -> Result<String, u32> {
+    let (key, value) = (wide(key), wide(name));
+    let mut buf = [0u16; 512];
+    let mut size = size_of_val(&buf) as u32;
+    // SAFETY: 고정 형식 키의 문자열을 크기를 알려 준 지역 버퍼로 읽는다. 버퍼가 작으면 실패한다.
+    let status = unsafe {
+        RegGetValueW(
+            root,
+            key.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut size,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(status);
+    }
+    // size는 끝의 NUL을 포함한 바이트 수다.
+    let len = (size as usize / 2).saturating_sub(1).min(buf.len());
+    String::from_utf16(&buf[..len]).map_err(|_| ERROR_INVALID_DATA)
+}
+
+/// 실제 기계 아키텍처. x64 이미지가 ARM64에서 에뮬레이션되면 Arm64다.
+fn native_arch() -> Arch {
+    let (mut process, mut native) = (0u16, 0u16);
+    // SAFETY: 현재 프로세스 의사 핸들과 지역 출력 변수만 넘긴다.
+    let ok = unsafe { IsWow64Process2(GetCurrentProcess(), &mut process, &mut native) };
+    match (ok != 0, native) {
+        (true, IMAGE_FILE_MACHINE_AMD64) => Arch::X64,
+        (true, IMAGE_FILE_MACHINE_ARM64) => Arch::Arm64,
+        _ => Arch::Other,
+    }
+}
+
+/// Worker stdin으로 보낼 바이트. Worker는 길이 헤더가 붙은 프레임만 읽는다.
+fn wire_bytes(frame: &[u8]) -> Option<Vec<u8>> {
+    let mut wire = Vec::with_capacity(4 + frame.len());
+    codemode_protocol::write_frame(&mut wire, frame, limits::MAX_FRAME).ok()?;
+    Some(wire)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// plan §2-23 g: Worker 종료 시각은 launcher 종료+250 ms까지(경계 포함)만 창 안이다. 먼저 끝난 Worker도 창 안이다.
+    #[test]
+    fn the_launcher_exit_window_is_250_ms_inclusive() {
+        let launcher = 1_000_000_000u64;
+        assert!(within_window(launcher, launcher - 1));
+        assert!(within_window(launcher, launcher + 2_500_000));
+        assert!(!within_window(launcher, launcher + 2_500_001));
+    }
+
+    /// B-04 timeout-ignore: Worker 종료 코드는 정지 순서가 Worker를 끝낸 뒤 읽는다. 정지 전에 읽으면(예전 순서)
+    /// 응답 없는 Worker가 아직 살아 있어 None이다. 이미 스스로 끝난 Worker는 자기 코드를 그대로 낸다.
+    #[test]
+    fn the_worker_exit_is_read_after_the_stop_order_ends_the_worker() {
+        struct Steps(Option<u32>);
+        impl StopSteps for Steps {
+            fn now(&mut self) -> Duration {
+                Duration::ZERO
+            }
+            fn stop_worker(&mut self) -> Option<bool> {
+                let alive = self.0.is_none();
+                self.0.get_or_insert(crate::HOST_STOP_EXIT);
+                Some(alive)
+            }
+            fn wait_launcher(&mut self, _: Duration) -> Option<u32> {
+                Some(0)
+            }
+            fn kill_outer(&mut self) {}
+            fn wait_gone(&mut self, _: Duration) -> [Option<bool>; 3] {
+                [Some(true); 3]
+            }
+            fn worker_exit(&mut self) -> Option<u32> {
+                self.0
+            }
+        }
+        let reap = Duration::from_secs(5);
+        let ignored = stop(&mut Steps(None), reap);
+        assert!(ignored.worker_stopped);
+        assert_eq!(ignored.worker_exit, Some(crate::HOST_STOP_EXIT));
+        let cooperative = stop(&mut Steps(Some(16)), reap);
+        assert!(!cooperative.worker_stopped);
+        assert_eq!(cooperative.worker_exit, Some(16));
+    }
+
+    /// plan §2-20 h: 감독이 이미 Worker를 정지했으면(stop_worker_now) Cancel 유예의 종료는 자체 종료가 아니다.
+    #[test]
+    fn a_worker_stopped_by_supervision_is_not_a_self_exit() {
+        for first_stop in [Some(Some(true)), Some(Some(false)), Some(None)] {
+            assert!(
+                !self_exited(first_stop, || panic!("must not wait")),
+                "{first_stop:?}"
+            );
+        }
+        assert!(self_exited(None, || true));
+        assert!(!self_exited(None, || false));
+    }
+
+    /// plan §2-20 h: 실행 deadline이 지난 뒤 pump가 넘긴 Worker 프레임은 회수 때 늘린 deadline 안에서 출력이 닫힐
+    /// 때까지 읽힌다. 늘리지 않으면(예전 동작) 그 프레임을 놓치고 시간 초과다.
+    #[test]
+    fn frames_forwarded_after_the_run_deadline_are_read_once_the_output_is_held() {
+        let late = || {
+            let (tx, rx) = mpsc::channel();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(50));
+                let mut wire = Vec::new();
+                codemode_protocol::write_frame(&mut wire, b"{}", 16).unwrap();
+                let _ = tx.send(wire);
+            });
+            let output = output(rx, Duration::ZERO);
+            let until = output.until.clone();
+            (codemode_protocol::FrameReader::new(output, 16, 1024), until)
+        };
+        let (mut old, _) = late();
+        assert_eq!(
+            old.read_frame(),
+            Err(codemode_protocol::WireError::Io(io::ErrorKind::TimedOut))
+        );
+        let (mut held, until) = late();
+        hold_output(&until, Instant::now() + Duration::from_secs(5));
+        assert_eq!(held.read_frame(), Ok(Some(b"{}".to_vec())));
+        assert_eq!(held.read_frame(), Ok(None));
+    }
+
+    #[test]
+    fn capabilities_report_only_per_run_observations() {
+        for c in [
+            Capability::NativePsec,
+            Capability::FileDefaultDeny,
+            Capability::NetworkDeny,
+            Capability::DedicatedIpcOnly,
+            Capability::NoHandleInheritance,
+        ] {
+            assert!(!crate::policy::PER_RUN.contains(&c), "{c:?}");
+        }
+        // 행이 없으면 아무 기능도 P0에 인정되지 않는다.
+        assert!(crate::credited(&crate::policy::PER_RUN, false).is_empty());
+    }
+
+    fn set(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn credit_needs_supervision_mxc_and_the_row_token_set() {
+        let row = set(&["group:S-1-1-0:0x00000007"]);
+        let other = set(&["group:S-1-1-0:0x00000003"]);
+        let p0 = |c: &[Capability]| Policy::P0.required().iter().all(|r| c.contains(r));
+        let per_run = crate::policy::PER_RUN.to_vec();
+        // 일치: 9개 모두.
+        assert!(p0(&credit(true, Some(&row), Some(&row), true)));
+        // 토큰 불일치·토큰 미관측·행 없음: 실행별 관측분만이라 P0는 성립하지 않는다.
+        for (row_token, token) in [
+            (Some(row.as_slice()), Some(other.as_slice())),
+            (Some(row.as_slice()), None),
+            (None, Some(row.as_slice())),
+        ] {
+            let got = credit(true, row_token, token, true);
+            assert_eq!(got, per_run, "{row_token:?} {token:?}");
+            assert!(!p0(&got));
+        }
+        // MXC가 PSEC·deny 경로를 보고하지 않았거나 감독 관측이 깨졌으면 아무것도 인정하지 않는다.
+        assert!(credit(true, Some(&row), Some(&row), false).is_empty());
+        assert!(credit(false, Some(&row), Some(&row), true).is_empty());
+    }
+
+    #[test]
+    fn denied_roots_and_reap_drives_compare_as_sets() {
+        let probe = vec![
+            (r"C:\".to_owned(), "fixed"),
+            (r"E:\".to_owned(), "removable"),
+        ];
+        assert!(same_roots(&set(&[r"E:\", r"C:\"]), &probe));
+        // probe 때 있던 E:가 launcher 열거 때 빠졌다.
+        assert!(!same_roots(&set(&[r"C:\"]), &probe));
+        assert!(!same_roots(&set(&[r"C:\", r"E:\", r"F:\"]), &probe));
+        assert!(!drives_changed(
+            &probe,
+            Ok(probe.iter().rev().cloned().collect())
+        ));
+        let retyped = vec![(r"C:\".to_owned(), "fixed"), (r"E:\".to_owned(), "remote")];
+        assert!(drives_changed(&probe, Ok(retyped)));
+        assert!(drives_changed(&probe, Ok(probe[..1].to_vec())));
+        assert!(drives_changed(&probe, Err(io::Error::other("unreadable"))));
+    }
+
+    #[test]
+    fn first_stderr_line_is_parsed_once_and_bytes_pass_through() {
+        let read = |bytes: &[u8]| {
+            let seen = Arc::new(OnceLock::new());
+            let mut r = FirstLine {
+                inner: bytes,
+                line: Vec::new(),
+                seen: seen.clone(),
+            };
+            let mut out = Vec::new();
+            r.read_to_end(&mut out).unwrap();
+            assert_eq!(out, bytes);
+            seen.get().cloned()
+        };
+        let line = launcher::denied_line(&set(&[r"C:\", r"D:\"]));
+        let with_tail = format!("{line}worker diag\ncodemode-launcher denied-roots Z:\\\n");
+        assert_eq!(
+            read(with_tail.as_bytes()),
+            Some(Some(set(&[r"C:\", r"D:\"])))
+        );
+        // 줄바꿈 없이 끝났거나 형식이 틀리거나 상한을 넘으면 None.
+        assert_eq!(read(line.trim_end().as_bytes()), Some(None));
+        assert_eq!(read(b"VerificationFailed: x\n"), Some(None));
+        assert_eq!(read(&[b'x'; 4096]), Some(None));
+    }
+
+    #[test]
+    fn conformance_and_p0_share_psec_request_and_job_limits() {
+        let conformance = Policy::conformance("smoke");
+        assert_eq!(Limits::outer(&conformance), Limits::outer(&Policy::P0));
+        assert_eq!(
+            Limits::worker_only(&conformance),
+            Limits::worker_only(&Policy::P0)
+        );
+        assert_eq!(conformance.deadlines(), Policy::P0.deadlines());
+        // PSEC 요청의 정책 입력은 readonly_test와 목록 파일 줄뿐이다(launcher 인자는 run ID·목록 해시·그 표시). 같은
+        // 목록이면 같은 Release의 두 정책 요청은 file-canary의 readonly 시험 경로 하나만 다를 수 있다(spec §4).
+        let listed = [
+            r"readonly0\x.dll".to_owned(),
+            r"readonly1\drivers".to_owned(),
+        ];
+        let run = RunId::parse("0123456789abcdef0123456789abcdef").unwrap();
+        let test = r"D:\r\.local\runs\0123456789abcdef0123456789abcdef\ro";
+        let build = |policy: &Policy| {
+            policy::request(
+                std::path::Path::new(r"D:\app\bin\codemode-worker.exe"),
+                std::path::Path::new(r"C:\Windows"),
+                vec![r"C:\".to_owned(), r"D:\".to_owned()],
+                &run,
+                policy.readonly_test().then_some(test),
+                &listed,
+            )
+            .unwrap()
+        };
+        let p0 = build(&Policy::P0);
+        assert!(!Policy::P0.readonly_test());
+        // plan §2-23 a·h: 목록 줄은 루트 거부 뒤에 그 순서대로 deny된다.
+        assert_eq!(
+            p0.filesystem.as_ref().unwrap().denied_paths,
+            [
+                r"C:\",
+                r"D:\",
+                r"D:\app\bin\x.dll",
+                r"C:\Windows\System32\drivers"
+            ]
+        );
+        for fixture in codemode_protocol::NATIVE_FIXTURES {
+            let mut request = build(&Policy::conformance(fixture));
+            let fs = request.filesystem.as_mut().unwrap();
+            if fixture == "file-canary" {
+                assert_eq!(fs.readonly_paths.pop().as_deref(), Some(test));
+            }
+            assert_eq!(format!("{request:?}"), format!("{p0:?}"), "{fixture}");
+        }
+    }
+
+    /// plan §2-23 a·h: P0 재읽기 판정. 예산(2초) 안에서 다시 계산한 판정 해시가 행과 같을 때만 행 목록을 쓴다. 다르면
+    /// 거부와 잠금 덧붙이기, 예산 초과·재읽기 불가는 잠금 없는 거부다(예산이 먼저다).
+    #[test]
+    fn p0_reread_uses_the_row_list_only_when_the_recomputed_hash_matches() {
+        assert_eq!(REREAD_BUDGET, Duration::from_secs(2));
+        let ok = |h: &str| -> io::Result<String> { Ok(h.to_owned()) };
+        let fast = Duration::from_millis(5);
+        assert_eq!(reread_verdict(&ok("h"), "h", fast), Reread::Use);
+        assert_eq!(reread_verdict(&ok("h"), "h", REREAD_BUDGET), Reread::Use);
+        assert_eq!(reread_verdict(&ok("i"), "h", fast), Reread::Stale);
+        let slow = REREAD_BUDGET + Duration::from_millis(1);
+        assert_eq!(reread_verdict(&ok("h"), "h", slow), Reread::Refuse);
+        assert_eq!(reread_verdict(&ok("i"), "h", slow), Reread::Refuse);
+        let failed: io::Result<String> = Err(io::Error::other("capability"));
+        assert_eq!(reread_verdict(&failed, "h", fast), Reread::Refuse);
+    }
+
+    /// plan §2-23 h (4): 차이는 행 키·두 해시·시각 한 줄을 한 번만 덧붙인다. 실패해도 재시도하지 않고
+    /// stale_latch_write_failed가 된다.
+    #[test]
+    fn a_stale_reread_appends_one_line_once_and_reports_a_failed_append() {
+        let row = gate::Row {
+            key: Key {
+                cli_sha256: "c".repeat(64),
+                worker_sha256: "w".repeat(64),
+                release: "26H2".into(),
+                build: 26300,
+                revision: 9550,
+                arch: "x64".into(),
+            },
+            drive_types: vec!["fixed".into()],
+            worker_token: Vec::new(),
+            subtree_dacl_sha256: "r".repeat(64),
+            deny_list: vec![r"readonly1\x".into()],
+        };
+        let mut calls = Vec::new();
+        let failed = record_stale(&row, &"f".repeat(64), |line| {
+            calls.push(line.to_owned());
+            Ok(())
+        });
+        assert!(!failed);
+        assert_eq!(calls.len(), 1);
+        let fields: Vec<&str> = calls[0].trim_end_matches('\n').split('\t').collect();
+        assert_eq!(fields.len(), 4);
+        assert_eq!(
+            fields[0],
+            format!("{}:{}:26H2:26300.9550:x64", "c".repeat(64), "w".repeat(64))
+        );
+        assert_eq!(
+            (fields[1], fields[2]),
+            ("r".repeat(64).as_str(), "f".repeat(64).as_str())
+        );
+        assert!(!calls[0].contains(r"readonly1\x") && !calls[0].contains(":\\"));
+        let mut tries = 0;
+        let failed = record_stale(&row, "f", |_| {
+            tries += 1;
+            Err(io::Error::other("disk"))
+        });
+        assert!(failed);
+        assert_eq!(tries, 1);
+    }
+
+    /// plan §2-13: launcher 실패 줄이 Host의 stderr 첫 줄 해석을 통과해도 상세가 남지 않고, 출력용 요약에는 원문이 없다.
+    #[test]
+    fn sdk_and_os_error_detail_does_not_reach_host_output() {
+        let marker = r"C:\Users\synthetic-marker-5b1e\denied\policy-path";
+        let detail = format!("policy failure: cannot deny {marker}");
+        let line = launcher::report(launcher::Failure::Spawn, &detail, |_| Ok(()));
+        let seen = Arc::new(OnceLock::new());
+        let mut host = FirstLine {
+            inner: line.as_bytes(),
+            line: Vec::new(),
+            seen: seen.clone(),
+        };
+        let mut relayed = Vec::new();
+        host.read_to_end(&mut relayed).unwrap();
+        // Host는 첫 줄이 denied-roots가 아니면 버리고(None) Ready를 거부한다. 읽은 값 어디에도 marker가 없다.
+        assert_eq!(seen.get().cloned(), Some(None));
+        assert!(!String::from_utf8_lossy(&relayed).contains(marker));
+        assert!(!redact_sdk_error(&detail).contains(marker));
+        for e in [
+            io::Error::other(marker),
+            io::Error::other(detail.as_str()),
+            io::Error::from_raw_os_error(5),
+            io::Error::from(io::ErrorKind::NotFound),
+        ] {
+            assert!(!redact_io(&e).contains(marker), "{e:?}");
+        }
+        assert_eq!(redact_io(&io::Error::from_raw_os_error(5)), "os-error:5");
+        assert_eq!(redact_io(&io::Error::other("x")), "io-error:Other");
+    }
+
+    #[test]
+    fn stage_lines_round_trip_and_reject_other_shapes() {
+        const RUN: &str = "0123456789abcdef0123456789abcdef";
+        let run = RunId::parse(RUN).unwrap();
+        let line = stage_line(
+            "worker-in-outer-job",
+            &run,
+            &[("launcher", 10, 7), ("worker", 20, 9)],
+        );
+        assert_eq!(
+            line,
+            format!("codemode-stage worker-in-outer-job run={RUN} launcher=10@7 worker=20@9\n")
+        );
+        assert_eq!(
+            parse_stage_line(&line),
+            Some(("worker-in-outer-job", run.clone(), vec![(10, 7), (20, 9)]))
+        );
+        for bad in [
+            format!("codemode-stage unknown run={RUN} launcher=1@2"),
+            format!("codemode-stage ready run={RUN}"),
+            format!("codemode-stage ready run={RUN} launcher=1"),
+            format!("codemode-stage ready run={RUN} helper=1@2"),
+            format!("codemode-stage ready run={RUN} launcher=x@2"),
+            // plan §2-22 a: run ID가 없거나 형식이 틀리면 controller가 표본 잠금 이름을 정할 수 없다.
+            "codemode-stage ready launcher=1@2".to_owned(),
+            "codemode-stage ready run=xyz launcher=1@2".to_owned(),
+            format!("stage ready run={RUN} launcher=1@2"),
+            "codemode-launcher denied-roots C:\\".to_owned(),
+        ] {
+            assert_eq!(parse_stage_line(&bad), None, "{bad}");
+        }
+        assert!(
+            STAGES
+                .iter()
+                .all(|s| parse_stage_line(&stage_line(s, &run, &[("worker", 1, 2)])).is_some())
+        );
+    }
+
+    /// plan §2-15: conformance 전용 동시 2 프로필은 concurrent-isolation의 두 fixture에서 Gateway 동시 Worker 수만 2로
+    /// 둔다. 나머지 상한·deadline·Job 한도는 P0와 같고 P0와 다른 fixture는 1이다.
+    #[test]
+    fn only_the_concurrent_profile_allows_two_workers() {
+        assert_eq!(Policy::P0.max_workers(), 1);
+        for fixture in codemode_protocol::NATIVE_FIXTURES {
+            let policy = Policy::conformance(fixture);
+            let two = matches!(fixture, "hold" | "cross-open");
+            assert_eq!(policy.max_workers(), if two { 2 } else { 1 }, "{fixture}");
+            assert_eq!(
+                policy.process_memory_bytes(),
+                Policy::P0.process_memory_bytes()
+            );
+            assert_eq!(policy.max_processes(), Policy::P0.max_processes());
+            assert_eq!(policy.deadlines(), Policy::P0.deadlines());
+            assert_eq!(
+                Limits::outer(&policy),
+                Limits::outer(&Policy::P0),
+                "{fixture}"
+            );
+        }
+    }
+
+    #[test]
+    fn launcher_exit_delay_and_readonly_test_belong_to_one_fixture_each() {
+        assert_eq!(Policy::P0.launcher_exit_delay(), None);
+        for fixture in codemode_protocol::NATIVE_FIXTURES {
+            let policy = Policy::conformance(fixture);
+            let delayed = fixture == "child-deny-launcher-exit";
+            assert_eq!(policy.launcher_exit_delay().is_some(), delayed, "{fixture}");
+            assert_eq!(
+                policy.readonly_test(),
+                fixture == "file-canary",
+                "{fixture}"
+            );
+        }
+    }
+
+    #[test]
+    fn drain_forwards_within_budget_and_flags_overflow() {
+        let (tx, rx) = mpsc::channel();
+        let flag = AtomicBool::new(false);
+        let total = AtomicU64::new(0);
+        drain(&b"hello world"[..], 11, Some(tx), &flag, &total);
+        assert_eq!(total.load(Ordering::SeqCst), 11);
+        let mut out = output(rx, Duration::from_secs(5));
+        let mut got = Vec::new();
+        out.read_to_end(&mut got).unwrap();
+        assert_eq!(
+            (got.as_slice(), flag.load(Ordering::SeqCst)),
+            (&b"hello world"[..], false)
+        );
+        drain(&b"hello world"[..], 10, None, &flag, &AtomicU64::new(0));
+        assert!(flag.load(Ordering::SeqCst));
+    }
+
+    fn output(rx: mpsc::Receiver<Vec<u8>>, wait: Duration) -> WorkerOutput {
+        WorkerOutput {
+            rx,
+            until: Arc::new(Mutex::new(Instant::now() + wait)),
+            chunk: Vec::new(),
+            pos: 0,
+            wake: Box::new(|| None),
+        }
+    }
+
+    /// plan §2-26 a: 중계 중이면 실행 deadline까지 막힌 읽기도 콘솔 제어 신호(TimedOut)나 출력 예산
+    /// 위반(QuotaExceeded)이 오면 POLL 안팎에 깨어난다.
+    #[test]
+    fn blocked_worker_output_wakes_on_signal_or_violation() {
+        for kind in [io::ErrorKind::TimedOut, io::ErrorKind::QuotaExceeded] {
+            let (_tx, rx) = mpsc::channel::<Vec<u8>>();
+            let mut out = output(rx, Duration::from_secs(3));
+            let started = Instant::now();
+            let (violated, signal) = (
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicBool::new(false)),
+            );
+            let raised = if kind == io::ErrorKind::TimedOut {
+                signal.clone()
+            } else {
+                violated.clone()
+            };
+            let seen = signal.clone();
+            let bridged = Arc::new(AtomicBool::new(true));
+            out.wake = output_wake(violated, bridged, move || seen.load(Ordering::SeqCst));
+            let raise = thread::spawn(move || {
+                thread::sleep(Duration::from_millis(50));
+                raised.store(true, Ordering::SeqCst);
+            });
+            let err = out.read(&mut [0u8; 4]).unwrap_err();
+            raise.join().unwrap();
+            assert_eq!(err.kind(), kind);
+            assert!(
+                started.elapsed() < Duration::from_millis(50) + 10 * POLL,
+                "{:?}",
+                started.elapsed()
+            );
+        }
+    }
+
+    /// 실제 `drain`과 실제 `WorkerOutput`을 잇는다(plan §2-26 a). drain은 예산 초과를 표시한 뒤에야 송신 쪽을 닫으므로
+    /// 막힌 읽기는 끊긴 채널(Disconnected)을 보기 전에 위반을 볼 수 있어야 한다. 끊긴 채널에서도 깨움을 먼저 본다.
+    /// drain은 읽기가 막힌 뒤에 끝나도록 늦춰 돌린다.
+    fn drained(
+        budget: u64,
+        bridged: bool,
+    ) -> (
+        WorkerOutput,
+        Arc<AtomicBool>,
+        Arc<AtomicBool>,
+        thread::JoinHandle<()>,
+    ) {
+        let (tx, rx) = mpsc::channel();
+        let (violated, signal) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let mut out = output(rx, Duration::from_secs(3));
+        let seen = signal.clone();
+        out.wake = output_wake(
+            violated.clone(),
+            Arc::new(AtomicBool::new(bridged)),
+            move || seen.load(Ordering::SeqCst),
+        );
+        let flag = violated.clone();
+        let done = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(30));
+            drain(
+                &b"hello world"[..],
+                budget,
+                Some(tx),
+                &flag,
+                &AtomicU64::new(0),
+            );
+        });
+        (out, violated, signal, done)
+    }
+
+    #[test]
+    fn bridged_read_sees_quota_exceeded_when_drain_overflows_and_closes_the_channel() {
+        let (mut out, violated, _signal, done) = drained(5, true);
+        let err = out.read(&mut [0u8; 4]).unwrap_err();
+        done.join().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::QuotaExceeded);
+        assert!(violated.load(Ordering::SeqCst));
+    }
+
+    /// 동결된 conformance harness: 중계가 아닌 읽기는 예산을 넘겨 채널이 끊겨도 신호가 있어도 예전처럼 EOF다.
+    #[test]
+    fn unbridged_read_stays_eof_when_drain_overflows() {
+        let (mut out, violated, signal, done) = drained(5, false);
+        signal.store(true, Ordering::SeqCst);
+        let mut got = Vec::new();
+        assert_eq!(out.read_to_end(&mut got).map_err(|e| e.kind()), Ok(0));
+        done.join().unwrap();
+        assert!(violated.load(Ordering::SeqCst));
+    }
+
+    /// 위반 없이 배출이 끝나도(채널이 끊겨도) 중계 읽기는 신호가 있으면 EOF 대신 TimedOut이다. 남은 바이트를 먼저 읽는다.
+    #[test]
+    fn bridged_read_with_a_signal_sees_timed_out_after_a_clean_drain() {
+        let (mut out, violated, signal, done) = drained(100, true);
+        let mut got = [0u8; 32];
+        assert_eq!(out.read(&mut got).unwrap(), 11);
+        done.join().unwrap();
+        signal.store(true, Ordering::SeqCst);
+        let err = out.read(&mut got).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(!violated.load(Ordering::SeqCst));
+    }
+
+    const UNIDENTIFIED_RUN: &str = "0123456789abcdef0123456789abcdef";
+
+    fn unidentified(why: Why, denied_roots: DeniedRoots, launcher: LauncherState) -> Unidentified {
+        Unidentified {
+            why,
+            denied_roots,
+            launcher,
+            waited_ms: 10_000,
+        }
+    }
+
+    /// run-code-fixes spec §3: 한 줄, 닫힌 목록·정수·run ID뿐이다.
+    #[test]
+    fn the_unidentified_line_is_one_closed_format_line() {
+        let run_id = RunId::parse(UNIDENTIFIED_RUN).unwrap();
+        let line = worker_unidentified_line(
+            &run_id,
+            &unidentified(Why::Timeout, DeniedRoots::Seen, LauncherState::Running),
+        );
+        assert_eq!(
+            line,
+            format!(
+                "codemode-diagnostic worker-unidentified run={UNIDENTIFIED_RUN} why=timeout denied_roots=seen launcher=running waited_ms=10000\n"
+            )
+        );
+        let exited = worker_unidentified_line(
+            &run_id,
+            &unidentified(
+                Why::LauncherExit,
+                DeniedRoots::Absent,
+                LauncherState::Exited(1),
+            ),
+        );
+        assert!(exited.contains(" why=launcher_exit denied_roots=absent launcher=exited:1 "));
+        for (why, name) in [
+            (Why::Timeout, "timeout"),
+            (Why::LauncherExit, "launcher_exit"),
+            (Why::Pids, "pids"),
+            (Why::Handle, "handle"),
+        ] {
+            for (roots, seen) in [
+                (DeniedRoots::Seen, "seen"),
+                (DeniedRoots::Invalid, "invalid"),
+                (DeniedRoots::Absent, "absent"),
+            ] {
+                for launcher in [LauncherState::Running, LauncherState::Exited(u32::MAX)] {
+                    let line =
+                        worker_unidentified_line(&run_id, &unidentified(why, roots, launcher));
+                    let fields: Vec<&str> = line.strip_suffix('\n').unwrap().split(' ').collect();
+                    assert_eq!(fields.len(), 7, "{line}");
+                    assert_eq!(
+                        &fields[..3],
+                        [
+                            "codemode-diagnostic",
+                            "worker-unidentified",
+                            &format!("run={UNIDENTIFIED_RUN}")
+                        ]
+                    );
+                    assert_eq!(fields[3], format!("why={name}"));
+                    assert_eq!(fields[4], format!("denied_roots={seen}"));
+                    let code = fields[5].strip_prefix("launcher=").unwrap();
+                    assert!(
+                        code == "running"
+                            || code
+                                .strip_prefix("exited:")
+                                .is_some_and(|n| n.parse::<u32>().is_ok()),
+                        "{line}"
+                    );
+                    assert_eq!(fields[6], "waited_ms=10000");
+                    assert!(line.matches('\n').count() == 1, "{line}");
+                    // 경로 구분자·드라이브 문자·SID 접두는 없다.
+                    assert!(
+                        !line.contains(['\\', '/'])
+                            && !line.contains("S-1-")
+                            && !line.contains(":\\"),
+                        "{line}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// 쓰기는 한 번의 write_all이고, 쓰기가 실패해도(닫힌 stderr 등) panic 없이 끝난다.
+    #[test]
+    fn emitting_the_unidentified_line_writes_it_once_and_ignores_write_errors() {
+        struct Broken;
+        impl Write for Broken {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+        }
+        struct Zero;
+        impl Write for Zero {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Ok(0)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let run_id = RunId::parse(UNIDENTIFIED_RUN).unwrap();
+        let state = unidentified(Why::Handle, DeniedRoots::Invalid, LauncherState::Exited(3));
+        let mut out = Vec::new();
+        emit_unidentified(&mut out, &run_id, &state);
+        assert_eq!(out, worker_unidentified_line(&run_id, &state).into_bytes());
+        emit_unidentified(&mut Broken, &run_id, &state);
+        emit_unidentified(&mut Zero, &run_id, &state);
+    }
+
+    /// launcher가 보낸 거부 루트 줄의 상태: 아직 없으면 absent, 해석 못 한 채 끝났으면 invalid, 해석됐으면 seen이다.
+    #[test]
+    fn denied_roots_state_follows_the_first_line_result() {
+        assert_eq!(DeniedRoots::of(None), DeniedRoots::Absent);
+        assert_eq!(DeniedRoots::of(Some(&None)), DeniedRoots::Invalid);
+        assert_eq!(
+            DeniedRoots::of(Some(&Some(vec!["C:\\".to_owned()]))),
+            DeniedRoots::Seen
+        );
+    }
+
+    /// 동결된 conformance harness: 중계가 아닌 읽기는 신호·위반이 서 있어도 POLL보다 긴 틈을 넘어 EOF까지 읽는다.
+    #[test]
+    fn unbridged_worker_output_reads_to_eof_despite_signal_or_violation() {
+        let (tx, rx) = mpsc::channel();
+        let mut out = output(rx, Duration::from_secs(3));
+        let set = || Arc::new(AtomicBool::new(true));
+        out.wake = output_wake(set(), Arc::new(AtomicBool::new(false)), || true);
+        let feed = thread::spawn(move || {
+            thread::sleep(5 * POLL);
+            tx.send(b"late".to_vec()).unwrap();
+        });
+        let mut got = Vec::new();
+        let read = out.read_to_end(&mut got);
+        feed.join().unwrap();
+        assert_eq!(
+            (read.map_err(|e| e.kind()), got.as_slice()),
+            (Ok(4), &b"late"[..])
+        );
+    }
+
+    #[test]
+    fn start_frame_reaches_the_worker_reader_intact() {
+        // B-04 smoke 회귀: Host가 길이 헤더 없이 본문만 보내면 Worker가 FrameTooLarge로 거부했다.
+        let body = br#"{"version":1,"kind":"start"}"#;
+        let wire = wire_bytes(body).unwrap();
+        let mut reader =
+            codemode_protocol::FrameReader::new(wire.as_slice(), limits::MAX_FRAME, u64::MAX);
+        assert_eq!(reader.read_frame(), Ok(Some(body.to_vec())));
+        assert_eq!(reader.read_frame(), Ok(None));
+    }
+
+    #[test]
+    fn silent_worker_output_times_out() {
+        let (_tx, rx) = mpsc::channel::<Vec<u8>>();
+        let mut out = output(rx, Duration::from_millis(30));
+        let err = out.read(&mut [0u8; 4]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    /// plan §2-19 d: 생존·이미지·토큰·완화는 서로 독립으로 모두 평가하고 연결은 넷이 성립할 때만 한다.
+    #[test]
+    fn ready_checks_evaluate_all_four_and_attach_only_when_all_hold() {
+        use std::cell::Cell;
+        let calls = Cell::new(0);
+        let yes = || {
+            calls.set(calls.get() + 1);
+            true
+        };
+        let no = || {
+            calls.set(calls.get() + 1);
+            false
+        };
+        let attached = Cell::new(false);
+        // 토큰이 실패해도 이미지·완화 결과가 채워지고 연결·감독은 평가하지 않는다.
+        let checks = ready_checks(
+            [&yes, &yes, &no, &yes],
+            || {
+                attached.set(true);
+                true
+            },
+            || unreachable!(),
+        );
+        assert_eq!(calls.get(), 4);
+        assert!(!attached.get());
+        assert_eq!(
+            checks,
+            ReadyChecks {
+                alive: Some(true),
+                image: Some(true),
+                token: Some(false),
+                mitigation: Some(true),
+                attached: None,
+                supervised: None,
+            }
+        );
+        // 생존이 거짓이어도 나머지를 평가한다.
+        calls.set(0);
+        let checks = ready_checks([&no, &no, &yes, &no], || unreachable!(), || unreachable!());
+        assert_eq!(calls.get(), 4);
+        assert_eq!(
+            (checks.image, checks.token, checks.mitigation),
+            (Some(false), Some(true), Some(false))
+        );
+        // 연결이 실패하면 감독은 평가하지 않고, 연결되면 감독까지 본다.
+        let checks = ready_checks([&yes, &yes, &yes, &yes], || false, || unreachable!());
+        assert_eq!((checks.attached, checks.supervised), (Some(false), None));
+        let checks = ready_checks([&yes, &yes, &yes, &yes], || true, || true);
+        assert_eq!(
+            (checks.attached, checks.supervised),
+            (Some(true), Some(true))
+        );
+    }
+
+    fn keys(mappings: &[&str], storage: &[&str]) -> AppContainerKeys {
+        let set = |items: &[&str]| items.iter().map(|s| s.to_string()).collect();
+        AppContainerKeys {
+            mappings: set(mappings),
+            storage: set(storage),
+        }
+    }
+
+    /// 회수 뒤 키 상태를 after로 흉내 낸 (4) 판정. after가 None이면 회수 뒤 키를 열지 못한다(접근 거부).
+    fn keys_with(
+        sid: Option<&str>,
+        moniker: Option<Option<&str>>,
+        before: Option<&AppContainerKeys>,
+        after: Option<&AppContainerKeys>,
+    ) -> Option<bool> {
+        let denied = || io::Error::from_raw_os_error(5);
+        let exists = |parent: &str, name: &str| {
+            let k = after.ok_or_else(denied)?;
+            Ok(match parent {
+                "Mappings" => k.mappings.contains(name),
+                _ => k.storage.contains(name),
+            })
+        };
+        keys_released(sid, moniker, before, exists, || {
+            after.map(|k| k.storage.clone()).ok_or_else(denied)
+        })
+    }
+
+    /// 리뷰 4: 회수 뒤 키는 직접 열어 보고, 없음(ERROR_FILE_NOT_FOUND) 말고 여는 오류는 Unknown이다. 남은 키가
+    /// 보이면 다른 쪽 오류와 무관하게 Failed다.
+    #[test]
+    fn app_container_key_open_errors_other_than_not_found_are_unknown() {
+        assert!(key_presence(ERROR_SUCCESS).unwrap());
+        assert!(!key_presence(ERROR_FILE_NOT_FOUND).unwrap());
+        for code in [5, 3, ERROR_INVALID_DATA] {
+            assert!(key_presence(code).is_err(), "{code}");
+        }
+        assert!(key_exists("Storage", r"a\b").is_err());
+        assert!(key_exists("Storage", "").is_err());
+        let before = keys(&[], &[]);
+        let sid = Some("S-1-15-2-1-2-3");
+        let open = |mapping: u32, storage: u32| {
+            keys_released(
+                sid,
+                Some(Some("mon")),
+                Some(&before),
+                |parent, _| {
+                    key_presence(if parent == "Mappings" {
+                        mapping
+                    } else {
+                        storage
+                    })
+                },
+                || panic!("no enumeration when the moniker is known"),
+            )
+        };
+        assert_eq!(open(ERROR_FILE_NOT_FOUND, ERROR_FILE_NOT_FOUND), Some(true));
+        assert_eq!(open(5, ERROR_FILE_NOT_FOUND), None);
+        assert_eq!(open(ERROR_FILE_NOT_FOUND, 5), None);
+        assert_eq!(open(ERROR_SUCCESS, 5), Some(false));
+        assert_eq!(open(5, ERROR_SUCCESS), Some(false));
+        // Moniker가 없으면 Storage만 열거(이름 집합 차이)로 보고, Mappings는 여전히 직접 연다.
+        let fallback = |mapping: u32, now: io::Result<BTreeSet<String>>| {
+            keys_released(
+                sid,
+                Some(None),
+                Some(&before),
+                |_, _| key_presence(mapping),
+                || now,
+            )
+        };
+        assert_eq!(
+            fallback(ERROR_FILE_NOT_FOUND, Ok(BTreeSet::new())),
+            Some(true)
+        );
+        assert_eq!(fallback(5, Ok(BTreeSet::new())), None);
+        assert_eq!(
+            fallback(ERROR_FILE_NOT_FOUND, Err(io::Error::from_raw_os_error(5))),
+            None
+        );
+    }
+
+    /// plan §2-19 c: spec §6 네 조건과 판정 순위. 거짓이 하나라도 있으면 Failed, 그 밖에 모름이 있으면 Unknown.
+    #[test]
+    fn resources_released_ranks_failed_before_unknown() {
+        const SID: &str = "S-1-15-2-1-2-3";
+        let sid = Some(SID);
+        let clean = Stopped {
+            worker_identified: true,
+            worker_stopped: true,
+            self_exit: Some(0),
+            external_stop: false,
+            outer_empty: Some(true),
+            launcher_gone: Some(true),
+            worker_gone: Some(true),
+            worker_exit: Some(0),
+            late: false,
+        };
+        let before = keys(&["s-1-15-2-9"], &["other"]);
+        let after = keys(&["s-1-15-2-9"], &["other"]);
+        let ok_keys = keys_with(sid, Some(Some("mon")), Some(&before), Some(&after));
+        let ok_aces = aces_released(Some([Ok(false), Ok(false), Ok(false)]));
+        assert_eq!((ok_keys, ok_aces), (Some(true), Some(true)));
+        let reap = |stopped: &Stopped, aces, keys| {
+            let r = released(stopped, aces, keys);
+            (r[1], rank(&[r[0], r[2], r[3]]))
+        };
+        let cleanup = |stopped: &Stopped, aces, keys| match reap(stopped, aces, keys) {
+            (Some(true), Some(true)) => "verified",
+            (Some(false), _) | (_, Some(false)) => "failed",
+            _ => "unknown",
+        };
+        assert_eq!(cleanup(&clean, ok_aces, ok_keys), "verified");
+        // Unknown: 외부 종료(절반 초과), Host의 launcher 직접 종료, Worker 미식별, SID 없음, 키 선존재, 읽기 실패.
+        let external = Stopped {
+            self_exit: None,
+            external_stop: true,
+            ..clean
+        };
+        let host_kill = Stopped {
+            self_exit: Some(crate::HOST_STOP_EXIT),
+            external_stop: true,
+            ..clean
+        };
+        let unidentified = Stopped {
+            worker_identified: false,
+            self_exit: None,
+            external_stop: true,
+            worker_gone: None,
+            ..clean
+        };
+        for s in [&external, &host_kill, &unidentified] {
+            assert_eq!(cleanup(s, ok_aces, ok_keys), "unknown", "{s:?}");
+        }
+        assert_eq!(
+            keys_with(None, Some(Some("mon")), Some(&before), Some(&after)),
+            None
+        );
+        assert_eq!(aces_released(None), None);
+        let preexisting = keys(&["s-1-15-2-1-2-3"], &[]);
+        assert_eq!(
+            keys_with(
+                sid,
+                Some(Some("mon")),
+                Some(&preexisting),
+                Some(&preexisting)
+            ),
+            None
+        );
+        let mon_before = keys(&[], &["mon"]);
+        assert_eq!(
+            keys_with(sid, Some(Some("mon")), Some(&mon_before), Some(&mon_before)),
+            None
+        );
+        assert_eq!(keys_with(sid, None, Some(&before), Some(&after)), None);
+        assert_eq!(keys_with(sid, Some(Some("mon")), None, Some(&after)), None);
+        assert_eq!(keys_with(sid, Some(Some("mon")), Some(&before), None), None);
+        let unreadable = aces_released(Some([
+            Ok(false),
+            Err(io::Error::from_raw_os_error(5)),
+            Ok(false),
+        ]));
+        assert_eq!(unreadable, None);
+        assert_eq!(cleanup(&clean, None, ok_keys), "unknown");
+        assert_eq!(cleanup(&clean, ok_aces, None), "unknown");
+        // Failed: launcher 자체 비0 종료, 남은 Storage\<moniker>, 남은 Mappings\<SID>, 남은 ACE, Job 미비움, deadline 초과.
+        let self_fail = Stopped {
+            self_exit: Some(3),
+            ..clean
+        };
+        assert_eq!(cleanup(&self_fail, ok_aces, ok_keys), "failed");
+        let storage_left = keys(&["s-1-15-2-9"], &["other", "mon"]);
+        let left = keys_with(sid, Some(Some("mon")), Some(&before), Some(&storage_left));
+        assert_eq!(left, Some(false));
+        let mapping_left = keys(&["s-1-15-2-9", "s-1-15-2-1-2-3"], &["other"]);
+        assert_eq!(
+            keys_with(sid, Some(Some("mon")), Some(&before), Some(&mapping_left)),
+            Some(false)
+        );
+        // Mappings 항목이 없었으면 Storage 이름 집합 차이로 본다. 새 Storage 키는 SID에 묶을 수 없으므로 실패가 아니라
+        // 미확인이다(spec §6 (4), plan §2-19 c 주). 남은 Mappings\<SID>는 여전히 실패다.
+        assert_eq!(
+            keys_with(sid, Some(None), Some(&before), Some(&after)),
+            Some(true)
+        );
+        assert_eq!(
+            keys_with(sid, Some(None), Some(&before), Some(&storage_left)),
+            None
+        );
+        let both_left = keys(&["s-1-15-2-9", "s-1-15-2-1-2-3"], &["other", "mon"]);
+        assert_eq!(
+            keys_with(sid, Some(None), Some(&before), Some(&both_left)),
+            Some(false)
+        );
+        let ace_left = aces_released(Some([
+            Ok(false),
+            Err(io::Error::from_raw_os_error(5)),
+            Ok(true),
+        ]));
+        assert_eq!(ace_left, Some(false));
+        let not_empty = Stopped {
+            outer_empty: Some(false),
+            ..clean
+        };
+        let late = Stopped {
+            late: true,
+            ..clean
+        };
+        for (s, aces, keys) in [
+            (&clean, ok_aces, left),
+            (&clean, ace_left, ok_keys),
+            (&not_empty, ok_aces, ok_keys),
+            (&late, ok_aces, ok_keys),
+            // 실패는 미확인보다 앞선다.
+            (&external, ok_aces, left),
+            (&host_kill, ace_left, None),
+        ] {
+            assert_eq!(cleanup(s, aces, keys), "failed", "{s:?} {aces:?} {keys:?}");
+        }
+    }
+
+    #[test]
+    fn worker_is_the_only_other_pid_in_the_outer_job() {
+        assert_eq!(worker_in(&[10, 20], 10), Some(20));
+        assert_eq!(worker_in(&[20, 10], 10), Some(20));
+        for pids in [&[10][..], &[10, 10], &[20, 30], &[10, 20, 30], &[]] {
+            assert_eq!(worker_in(pids, 10), None, "{pids:?}");
+        }
+    }
+}

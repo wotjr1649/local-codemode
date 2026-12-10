@@ -1,0 +1,12 @@
+*.rs text eol=lf
+Cargo.toml text eol=lf
+Cargo.lock text eol=lf
+rust-toolchain.toml text eol=lf
+AGENTS.md text eol=lf
+CLAUDE.md text eol=lf
+.gitignore text eol=lf
+.gitattributes text eol=lf
+
+docs/conversations/** -text
+docs/changes/** -text
+docs/specs/** -text
