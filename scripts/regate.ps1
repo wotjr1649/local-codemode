@@ -72,6 +72,7 @@ function Stop-Usage([string]$Text) { Say "regate: $Text"; exit 2 }
 # 속성 경로를 따라가며 없으면 $null이다(StrictMode에서도 안전). 배열 값은 호출하는 쪽이 @()로 감싼다.
 function Get-Path($Object, [string[]]$Path) {
     foreach ($k in $Path) {
+        if ($Object -is [Collections.IDictionary]) { if (-not $Object.Contains($k)) { return $null }; $Object = $Object[$k]; continue }
         if ($Object -isnot [pscustomobject] -or -not $Object.PSObject.Properties[$k]) { return $null }
         $Object = $Object.$k
     }
@@ -107,7 +108,8 @@ function Find-Json([string]$Text, [string]$Prop) {
     [Array]::Reverse($lines)
     foreach ($line in $lines) {
         if (-not $line.TrimStart().StartsWith('{')) { continue }
-        try { $o = $line | ConvertFrom-Json -ErrorAction Stop } catch { continue }
+        # 대소문자만 다른 키(C-17 surface의 FFI·ffi)는 ConvertFrom-Json이 거부하므로 -AsHashtable로 다시 읽는다(안쪽은 사전으로 남는다).
+        try { $o = $line | ConvertFrom-Json -ErrorAction Stop } catch { try { $o = [pscustomobject]($line | ConvertFrom-Json -AsHashtable -ErrorAction Stop) } catch { continue } }
         if ($o -is [pscustomobject] -and $o.PSObject.Properties[$Prop]) { return $o }
     }
 }
@@ -456,7 +458,10 @@ function Test-C17([string]$Id, $R, [int]$Code) {
         'echo' { return $done -and $calls.Count -eq 1 -and $calls[0].call_id -eq 0 -and $calls[0].state -ceq 'response_received' -and ((ConvertTo-Json $value -Compress -Depth 8) -match 'synthetic') }
         'deny' { return $done -and @($value).Count -eq 3 -and @(@($value) | Where-Object { $_ -cne 'AuthorizationDenied' }).Count -eq 0 -and $calls.Count -eq 3 -and @($calls | Where-Object { $_.state -cne 'not_dispatched' }).Count -eq 0 }
         { $_ -in 'memory', 'cpu' } { return (& $failed 'ResourceLimitExceeded' 'Running') }
-        'surface' { return $done -and $value -is [pscustomobject] -and @($value.PSObject.Properties).Count -gt 0 -and @($value.PSObject.Properties | Where-Object { $_.Value -cne 'undefined' }).Count -eq 0 }
+        'surface' {
+            $vals = @(if ($value -is [Collections.IDictionary]) { $value.Values } elseif ($value -is [pscustomobject]) { $value.PSObject.Properties | ForEach-Object { $_.Value } })
+            return $done -and $vals.Count -gt 0 -and @($vals | Where-Object { $_ -cne 'undefined' }).Count -eq 0
+        }
         'throw' { return (& $failed 'RuntimeError' $null) }
         'wait' { return $done -and $value -ceq 'waited' -and $calls.Count -eq 0 }
     }
@@ -1080,6 +1085,11 @@ function Invoke-SelfTest {
         Assert-That 'C-17: wait with another value fails' (-not (Test-C17 'wait' (& $j '{"status":"completed","output":{"value":"x","content":[]},"error":null,"cleanup":"verified","calls":[]}') 0))
         Assert-That 'C-17: memory is failed ResourceLimitExceeded Running verified, exit 1' (Test-C17 'memory' (& $j '{"status":"failed","output":null,"error":{"code":"ResourceLimitExceeded","stage":"Running","message":"m"},"cleanup":"verified","calls":[]}') 1)
         Assert-That 'C-17: deny needs three AuthorizationDenied and no dispatched call' (Test-C17 'deny' (& $j '{"status":"completed","output":{"value":["AuthorizationDenied","AuthorizationDenied","AuthorizationDenied"],"content":[]},"error":null,"cleanup":"verified","calls":[{"call_id":0,"state":"not_dispatched"},{"call_id":1,"state":"not_dispatched"},{"call_id":2,"state":"not_dispatched"}]}') 0)
+        $sf = '{"run_id":"r","status":"completed","output":{"value":{"require":"undefined","FFI":"undefined","ffi":"X"},"content":[]},"error":null,"cleanup":"verified","calls":[]}'
+        Assert-That 'C-17: surface with keys differing only by case is parsed and all undefined passes' (Test-C17 'surface' (Find-Json ($sf -replace '"X"', '"undefined"') 'status') 0)
+        Assert-That 'C-17: surface with one defined probe fails' (-not (Test-C17 'surface' (Find-Json ($sf -replace '"X"', '"function"') 'status') 0))
+        Assert-That 'C-17: surface plain object, all undefined passes' (Test-C17 'surface' (Find-Json '{"status":"completed","output":{"value":{"a":"undefined"},"content":[]},"error":null,"cleanup":"verified","calls":[]}' 'status') 0)
+        Assert-That 'C-17: surface with an empty value fails' (-not (Test-C17 'surface' (Find-Json '{"status":"completed","output":{"value":{},"content":[]},"error":null,"cleanup":"verified","calls":[]}' 'status') 0))
         Assert-That 'C-17: echo needs one response_received call' (-not (Test-C17 'echo' (& $j '{"status":"completed","output":{"value":{"x":"synthetic"},"content":[]},"error":null,"cleanup":"verified","calls":[]}') 0))
     } finally {
         $full = [IO.Path]::GetFullPath($tmp)
