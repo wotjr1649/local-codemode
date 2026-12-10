@@ -30,7 +30,7 @@ Not built now. Reopening one needs an owner decision, and an item listed in §5 
 
 1. Documents: set this direction and the operating rules as a contract.
 2. Maintenance: dependency updates (§7), regate automation, the subst drive-change Native test, n08 observation warm-up.
-3. M2 synthetic Gateway: a fixed synthetic MCP server, `search_tools`, `get_tool_definition` and `run_code` of the stdio Gateway, H Broker direct (mock), contract tests for two generations, a Host app smoke that uses only synthetic tools. No real server or authentication. The synthetic server also goes through fixed local registration and allowlist authorization.
+3. M2 synthetic Gateway: a fixed synthetic MCP server, `search_tools`, `get_tool_definition` and `run_code` of the stdio Gateway, H Broker direct (mock), contract tests for two generations, a Host app smoke that uses only synthetic tools. No real server or authentication. The synthetic server also goes through fixed local registration and allowlist authorization. M2 is delivered in two changes ([D-13](decisions.md#d-13)). The first covers the Gateway, the synthetic server, `search_tools`, `get_tool_definition`, H Broker direct and the smoke, with `run_code` listed but unavailable; it changes no core or Worker image and needs no regate ([gateway §10](gateway.md#10-m2-first-change-synthetic-gateway-contract)). The second adds the `run_code` relay, the raised internal IPC version, Worker-side result conversion and the regate.
 4. M3: server registration and authorization.
 5. M4: connect one real read-only MCP server and run the comparison of §6.
 

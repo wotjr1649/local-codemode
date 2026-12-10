@@ -17,6 +17,7 @@ local-codemode/
     codemode-sandbox/
     codemode-worker/
     codemode-cli/
+    codemode-gateway/  # second Cargo workspace (members . and synth), own Cargo.lock, excluded from the root workspace
   docs/
     changes/<id>/{intent,spec,plan}.md  # one shipped outcome per change
     changes/archive/<id>/  # history of finished changes, internal links not maintained
@@ -29,7 +30,7 @@ Each member has its own Cargo.toml. Tests live in the member's tests/ or inside 
 
 ## 2. Cargo and package boundaries
 
-The product uses Rust 2024, resolver 3, rust-version/toolchain 1.100.1 and 4 explicit members. The actual settings follow [Cargo.toml](../../Cargo.toml), [toolchain](../../rust-toolchain.toml) and [lock](../../Cargo.lock). Do not confuse the SDK's edition/toolchain with the product settings. Native runs with the SDK and 1.100.1 are accepted only for the combination a gate acceptance table row observed with the Release image of its key ([native-gate §4](native-gate.md#4-capability-acceptance)), and are not widened to other toolchain, SDK or image combinations.
+The product uses Rust 2024, resolver 3, rust-version/toolchain 1.100.1 and 4 explicit members (the Gateway workspace below is separate). The actual settings follow [Cargo.toml](../../Cargo.toml), [toolchain](../../rust-toolchain.toml) and [lock](../../Cargo.lock). Do not confuse the SDK's edition/toolchain with the product settings. Native runs with the SDK and 1.100.1 are accepted only for the combination a gate acceptance table row observed with the Release image of its key ([native-gate §4](native-gate.md#4-capability-acceptance)), and are not widened to other toolchain, SDK or image combinations.
 
 ```text
 codemode-cli -> codemode-sandbox -> codemode-protocol
@@ -71,6 +72,30 @@ Track Cargo.lock and use --locked for verification and Release. A Git dependency
   - For the FFI crate (windows-sys), compare the source definitions in both versions for each item codemode-sandbox uses (functions, constants, structs, types, aliases), list every difference and judge it. Only source changes with the same meaning, such as path or type-name adjustments, are allowed. If any item has a changed signature, value, struct layout, calling convention or linking method, or is unjudged, HOLD and ask the owner.
   - After the update, `cargo deny check -D yanked advisories` (no config file) must pass. If warnings appear, record the entries in evidence and ask the owner.
 
+**Gateway workspace.** `crates/codemode-gateway/` is the root of a second Cargo workspace with members `.` (package `codemode-gateway`, library and binary) and `synth` (package `codemode-synth-server`, the fixed synthetic MCP server) and its own tracked `Cargo.lock`. The root `Cargo.toml` excludes it with `exclude = ["crates/codemode-gateway"]` and is otherwise unchanged, so Gateway dependency resolution never touches the root lock or the core images ([D-13](decisions.md#d-13)). Settings equal the core (edition 2024, resolver 3, rust-version 1.100.1, Apache-2.0, `publish = false`, `unsafe_code = "deny"`); the one exception is the Gateway's own Job module ([gateway §10.6](gateway.md#106-synthetic-server-child-supervision-and-the-downstream-connection)), which allows `unsafe` for those Windows calls alone, each with a safety comment. Builds run from the repository root with the root `.cargo/config.toml` in effect and output under `target/gateway/`.
+
+```text
+codemode-gateway -> rmcp (=3.13.0, D-10; default features off, features server and transport-child-process)
+      +-----------> tokio (=1.54.1; rt, io-std, io-util, process, sync, time, macros)
+      +-----------> windows (=0.101.0; Win32_Foundation, Win32_Security, Win32_System_JobObjects, Win32_System_Threading)
+      +-----------> serde (=1.0.230, derive), serde_json (=1.0.157)
+codemode-synth-server -> rmcp, tokio, serde_json (same pins)
+```
+
+Neither Gateway package depends on codemode-protocol, codemode-sandbox, codemode-cli, codemode-worker, mxc-sdk or rquickjs, and the core crates gain no MCP dependency. The Gateway has no network client code.
+
+- **rmcp trust review (before download and build):** pin rmcp exactly with `=`. The owner reviews the package set (features, transitive crates, build scripts, proc macros, advisories) before the first `cargo fetch` and again before the first build, and the review record is kept in ignored local evidence. After approval the Gateway `Cargo.lock` must hold exactly the approved registry packages (name, version, source, checksum) plus the two local packages and no other source, and the resolved Windows features of every registry package must equal the record. Any difference, including a new version, feature or source, needs a new review before it is compiled. Dependency updates otherwise follow the dependency-update review above.
+- **Gateway commands** (pwsh 7, repository root; define `$gw` once per shell):
+
+```text
+$gw = @('--manifest-path','crates/codemode-gateway/Cargo.toml','--target','x86_64-pc-windows-msvc','--target-dir','target/gateway')
+cargo fmt --manifest-path crates/codemode-gateway/Cargo.toml --all -- --check
+cargo clippy --locked @gw --workspace --all-targets -- -D warnings
+cargo test --locked @gw --workspace --no-fail-fast
+```
+
+The advisory check on the Gateway lock is in [C-23](conformance.md#c-23).
+
 ## 3. Git, settings and evidence
 
 [.gitignore](../../.gitignore) and [.gitattributes](../../.gitattributes) own the actual rules. target/dist, .local/.work, artifacts, Python cache and personal .env are excluded. Cargo.lock, instructions, sources, synthetic fixtures and the current design stay subject to review. .env.example holds only a redacted example when needed. Do not hide all of *.json, *.log, .cargo/, .github/, .codex/ or .claude/. For personal IDE/OS files, respect the user's existing excludes and do not change global settings.
@@ -85,7 +110,7 @@ The pre-commit privacy check is [scripts/privacy-check.ps1](../../scripts/privac
 - The output is only kind, file and count, never the values found. If there is at least one, it exits 1.
 - Limits: `-I` skips UTF-16 files and files containing NUL. It cannot find build numbers, hash prefixes, measured times or service states, so the author reads the diff directly before committing.
 
-Raw evidence and personal settings are kept minimally in .local/. Do not collect real secrets; ignore does not replace access control, encryption or deletion. Redacted verification summaries go in git-excluded `artifacts/<id>/verification.md` with ID, environment/version, command/exit, expected/observed, control group, input/artifact hashes and limits. Do not publish personal absolute paths, accounts, tokens, payloads or raw environments. Further evidence is shared privately only through permitted channels.
+Raw evidence and personal settings are kept minimally in .local/. Gateway records stay there too: the settings file `.local/config/gateway.json`, run records under `.local/runs/gateway/`, and Host smoke registration files. Do not collect real secrets; ignore does not replace access control, encryption or deletion. Redacted verification summaries go in git-excluded `artifacts/<id>/verification.md` with ID, environment/version, command/exit, expected/observed, control group, input/artifact hashes and limits. Do not publish personal absolute paths, accounts, tokens, payloads or raw environments. Further evidence is shared privately only through permitted channels.
 
 Check exclusion/preservation with real git check-ignore --no-index and git check-attr. What must be preserved are the local bytes of the git-excluded conversations and the bytes of the current approved canonical documents. Do not add eol/filter/working-tree-encoding conversions. When a real stage/checkout is permitted, compare the blobs before and after filtering, the index blob and the SHA-256 of a fresh checkout. Do not auto-stage, git add everything, commit, push or normalize.
 

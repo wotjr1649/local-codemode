@@ -1,7 +1,7 @@
 # Gateway and Broker design inputs
 
-- This document is design input for the Gateway and Broker (M2 and later), which are not implemented yet, and it grants no authority to run anything. The owning M2 or M3 change spec restates and approves it (the change spec of that stage restates M4 and M5 inputs). This document alone does not widen implementation, real MCP connections or execution scope.
-- Current decisions and contracts take precedence over this document: [D-5](decisions.md#d-5), [D-9](decisions.md#d-9)–[D-12](decisions.md#d-12), [product §3–§6](product.md#3-stages). Until M2, [run-code §4](run-code.md#4-mock-broker-registration-and-authorization) (the Mock Broker is inside cli) and IPC v1 ([ipc-protocol](ipc-protocol.md)) remain in effect. The Gateway is a separate executable `codemode-gateway.exe` of the library crate `codemode-gateway`, and it communicates with the gate core `codemode.exe` only through a narrow, versioned relay contract ([D-11](decisions.md#d-11)).
+- This document is design input for the Gateway and Broker (M2 and later), except §10, which is the binding contract of the implemented part of M2 (the first M2 change: synthetic Gateway) and settles the §7 inputs listed in its disposition table. Everything else stays design input and grants no authority to run anything. The owning M2 or M3 change spec restates and approves it (the change spec of that stage restates M4 and M5 inputs). This document alone does not widen implementation, real MCP connections or execution scope.
+- Current decisions and contracts take precedence over this document: [D-5](decisions.md#d-5), [D-9](decisions.md#d-9)–[D-13](decisions.md#d-13), [product §3–§6](product.md#3-stages). Until the second M2 change, [run-code §4](run-code.md#4-mock-broker-registration-and-authorization) (the Mock Broker is inside cli) and IPC v1 ([ipc-protocol](ipc-protocol.md)) remain in effect. The Gateway is a separate executable `codemode-gateway.exe` of the library crate `codemode-gateway`, and it communicates with the gate core `codemode.exe` only through a narrow, versioned relay contract ([D-11](decisions.md#d-11)).
 
 ## 1. Execution modes
 
@@ -99,7 +99,7 @@
 
 ## 7. M2 design inputs
 
-These are the M2 design inputs of user decision round 14. This list does not authorize implementation or contract changes; at M2 start it moves into the M2 change spec and gets an independent audit. The same decision's One-shot Worker and the absence of cross-request state, search and definition caches visible to generated code remain, and [product §2 and §5](product.md#5-deferred-items-and-release-conditions) owns the conditions for reopening them.
+These are the M2 design inputs of user decision round 14. This list does not authorize implementation or contract changes; at M2 start it moves into the M2 change spec and gets an independent audit. The first M2 change settled the items as the disposition table after the list says; the items it assigns to the second M2 change stay design input. The same decision's One-shot Worker and the absence of cross-request state, search and definition caches visible to generated code remain, and [product §2 and §5](product.md#5-deferred-items-and-release-conditions) owns the conditions for reopening them.
 
 1. Error semantics for Host callers: returning a failed run as `isError=true` and putting the Host-only ExecutionResult in `structuredContent`. Semantics and diagnostics for the misconfiguration where Host Code Mode is on in G (nesting where Host code calls `run_code`).
 2. JS error model: `tools.call` throws failures as typed exceptions (status, code, detail). outcome_unknown is a separate type and is not retried automatically. Limit-exceeded errors carry the observed size and the kind of limit.
@@ -116,6 +116,20 @@ These are the M2 design inputs of user decision round 14. This list does not aut
     - Is listChanged sent to the Host when the downstream list changes?
 11. doctor: a warning about direct Host registration of the same downstream server, and a report of the mode hint check result (match, contradiction, UNVERIFIED). Duplicate-registration detection reads only server-identifying fields from Host settings files (`~/.claude.json`, `.mcp.json`, `~/.codex/config.toml` and so on). env and header values are not parsed, stored or printed. If the format cannot be parsed, the result is UNVERIFIED.
 12. Mode profile: fields, location, schema (including the expected Host), and the handling when several Hosts share one Gateway ([R-01](product.md#r-01)).
+
+**Disposition in the first M2 change.**
+
+| Item | Disposition |
+|---|---|
+| 1 Host error semantics | Gateway errors: [§10.8](#108-results-errors-and-effect-state). The `run_code` ExecutionResult and the nesting diagnosis: second M2 change |
+| 2 JS error model, 3 TS declarations, 4 in-code discovery, 5 concurrent bridge calls | Second M2 change (they serve `run_code`) |
+| 6 Source separation | [§10.8](#108-results-errors-and-effect-state) |
+| 7 5 s includes MCP waits | [§10.7](#107-io-guard-admission-and-budgets) for search, definition and H; re-measured in M4 |
+| 8 Generation | Superseded; [§10.9](#109-mcp-generations-and-golden-vectors) |
+| 9 Host output limit | [D-13](decisions.md#d-13) item 4; observed in the Host smoke ([§10.11](#1011-local-records-and-the-host-smoke)) |
+| 10 H exposure | [§10.4](#104-tools-per-mode) and [§10.7](#107-io-guard-admission-and-budgets): naming, no discovery tools in H, list under admission, no definition refetch, no listChanged |
+| 11 doctor | [§10.10](#1010-doctor); duplicate registration detection in the second M2 change |
+| 12 Mode profile | [§10.2](#102-settings-profiles-and-registration) and [§10.3](#103-start-mode-hints-and-host-identity) |
 
 ## 8. Authorization and verified-build gates and Host support table
 
@@ -144,3 +158,264 @@ These are the M2 design inputs of user decision round 14. This list does not aut
 - The MCP generation that Host apps actually negotiate and the behavior of the Codex flags are unconfirmed items, and they are observed in the M2 synthetic Host smoke. The smoke uses only synthetic tools and has no real servers or authentication ([product §3](product.md#3-stages)).
 - The generation is judged only by observation, and doctor reports it. If an earlier generation is observed, only manual-setting guidance based on the Host app's documentation is shown (marked as such if the feature is in development), and the product does not change Host app settings ([product §4](product.md#4-mcp-version-principles), [D-10](decisions.md#d-10)).
 - Before observation, the generation and flag behavior are not settled from documentation or source analysis alone. Observation results go in the M2 evidence record; if they conflict with the §1 hint checks, the §5 compatibility tests or the §7 inputs, the M2 change spec decides again.
+
+## 10. M2 first change: synthetic Gateway contract
+
+This section is the binding contract of the implemented part of M2: the stdio MCP server `codemode-gateway.exe` with one fixed synthetic MCP server `codemode-synth-server.exe`, mode G discovery, mode H Broker-direct tools and an unavailable `run_code`. It settles the §7 inputs as the disposition table there says. Everything outside this section stays design input, including `run_code` execution, the relay contract between the two executables, the raised internal IPC version, Worker-side result conversion, real servers and authentication.
+
+### 10.1 Terms and boundaries
+
+- "Host" is the Host app (Claude Code or Codex) connected over stdio; "synth" is the synthetic server; "root" is the repository root found by §10.2; "send start" is the moment the Gateway begins writing a message to synth's stdin.
+- The Gateway depends on no sandbox, MXC, protocol or Worker code, and protocol and Worker gain no MCP dependency. `codemode.exe` and `codemode-worker.exe` and IPC v1 are unchanged by this contract.
+- The Gateway has no network client code, installs no tracing subscriber, sends no diagnostics, and its only child process is synth.
+
+### 10.2 Settings, profiles and registration
+
+- Root: only from the canonical path of the running executable, which must be
+  `<root>\target\gateway\x86_64-pc-windows-msvc\(release|debug)\`, with `Cargo.toml` and `.local` in `<root>`. Links and
+  reparse points on the path are refused. cwd, environment variables and project content are not used (the gate table
+  rule of [native-gate §4](native-gate.md#4-capability-acceptance)).
+- File: git-ignored `<root>/.local/config/gateway.json`, at most 64 KiB, read once at start and then fixed.
+- Format:
+  `{"version":1,"profiles":{"<name>":{"mode":"G"|"H","host":"claude-code"|"codex","record":true|false}},
+  "servers":[{"server_id":"synth","allow":["<tool_id>", ...]}]}`.
+  Names match `[a-z0-9-]{1,32}`. Unknown fields, duplicate names or entries, a server other than `synth`, a tool outside
+  the §10.6 catalog, a missing file, or a link or reparse point refuse the start. `servers` may be empty and `allow` may be
+  empty; both authorize nothing (§10.5).
+- A profile is one trusted mode decision for one Host ([D-13](decisions.md#d-13) item 3). Launch arguments select a
+  profile by name only; they cannot set the mode, the Host or an allow entry.
+
+### 10.3 Start, mode, hints and Host identity
+
+- Commands: `codemode-gateway serve --profile <name>` and `codemode-gateway doctor --profile <name>`. Any other argument,
+  or an unknown profile, refuses the start.
+- `serve` order: root, settings, profile, environment hint check, Job (§10.6), then MCP on stdin and stdout through the I/O
+  guard (§10.7). A refused start writes one fixed line to stderr naming the cause and the fix, writes nothing to stdout and
+  exits non-zero.
+- Environment hint, read once at start from `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE`:
+
+| Profile mode | Value `1` | Value `0` | Absent or other |
+|---|---|---|---|
+| G | `contradiction`: refuse the start (message names the variable and the fixes of [§1](#1-execution-modes)) | `match` | `UNVERIFIED` |
+| H | `match` | `UNVERIFIED` (H with Host Code Mode off is allowed, outside H claims) | `UNVERIFIED` |
+
+  No other variable changes behavior.
+- Host identity: the client name is read from initialize (2025-11-25) and from the client identity of every 2026-07-28
+  request. Expected names: `claude-code` for host `claude-code`, `codex-mcp-client` for host `codex`. A different name
+  refuses that request with a JSON-RPC error, on every request where it appears (a later contradictory request is
+  refused even after an accepted one). Where the revision requires client identity and it is missing or malformed, the
+  request is refused; where the revision allows it to be absent, the result is `UNVERIFIED` and the request proceeds.
+- The mode never changes during a process. The tools capability advertises `listChanged: false`.
+
+### 10.4 Tools per mode
+
+- G lists exactly three tools and H never lists them:
+  - `search_tools {query: string (1–256 chars), cursor?: string}`: case-insensitive substring match over tool_id, title and
+    description of tools that are allowed (§10.5) and in synth's current tools/list; 20 items a page, ordered by
+    (server_id, tool_id). `cursor` is the decimal offset the previous page returned; any other value is `InvalidRequest`.
+    Result `structuredContent`: `{items:[{server_id, tool_id, title?, description}], next_cursor?}`, and one text block
+    holding the same JSON.
+  - `get_tool_definition {server_id, tool_id}`: an allowed tool present in synth's current tools/list returns
+    `{server_id, tool_id, title?, description, input_schema, output_schema?}`.
+  - `run_code {code: string, input?: any}`: passes admission and the input cap, then returns `UnsupportedFeature`. No Worker,
+    child process or downstream message, also when synth is already running.
+- H lists one tool per tool that is allowed and in synth's current tools/list, named `<server_id>__<tool_id>`, with
+  title, description, inputSchema and outputSchema. Annotations are not forwarded, so Host permission rules cannot loosen
+  on downstream claims. An H call maps the name back, runs §10.5, then sends one downstream tools/call; it does not fetch
+  the definition again.
+- Descriptions and titles are untrusted text: control characters other than newline are removed and each is cut to
+  1,024 characters with a marker. They grant nothing.
+- Host-facing list responses carry the most conservative cache hints the session revision defines (TTL 0, private).
+- In H, a tool whose definition the Host session's revision cannot express (for example a non-object `outputSchema` root
+  for a 2025-11-25 Host) is left out of that tools/list response and counted; the SDK never strips it silently. G search
+  and definition lookup are unaffected, since they return definitions as application JSON. A direct H call to such a tool
+  is decided like any other call (§10.5) and its result follows §10.8; no metadata is kept between requests for it.
+- Resources and prompts are not advertised; their methods get JSON-RPC `-32601`.
+
+Denial is indistinguishable per route (no existence oracle):
+
+| Route | Not allowed, unknown, or no registration | Malformed input |
+|---|---|---|
+| G `search_tools` | The tool is absent from the items; no other signal | `InvalidRequest` result |
+| G `get_tool_definition` | `AuthorizationDenied` result, same detail for both | `InvalidRequest` result |
+| H tools/list | The tool is absent | — |
+| H tools/call (also any G-only name in H and any synth name in G) | JSON-RPC `-32602` "unknown tool", same message for both | JSON-RPC `-32602` "invalid arguments" |
+
+### 10.5 Broker decision
+
+- One function decides every path: `decide(&Registration, &Principal, Target) -> Decision`, where `Target` is
+  `Server(server_id)` or `Tool(server_id, tool_id)` and `Principal` is the profile's mode and Host. Its inputs carry no
+  annotation, description, tool output, argument content or Host claim.
+- `Server(id)` is allowed only when `id` is registered with a non-empty `allow` list; `Tool(id, t)` only when `t` is in that
+  list. Starting synth and every downstream tools/list need `Server` allowed, and every downstream tools/call needs `Tool`
+  allowed. With no allowed server, search returns empty items, the H list is empty, and definition and H calls are
+  denied, all with no synth start and no downstream message.
+- All downstream messages pass one send function, which counts per method at send start. Tests read these counters and
+  the synth start counter; no path writes to synth without going through it.
+- Arguments must be a JSON object within the input cap. Per-argument and target semantics are M3
+  ([§2](#2-server-registration-and-authorization)); synth tools have no targets.
+
+### 10.6 Synthetic server, child supervision and the downstream connection
+
+- synth is our own fixed code. It reads no files, opens no network, starts no process and reads no environment variable.
+  It takes no argument, except `--legacy-only` (serve only 2025-11-25, and answer `server/discover` with JSON-RPC `-32601`
+  as a server of that revision does), which only tests use. Catalog:
+
+| tool_id | Behavior |
+|---|---|
+| `echo` | text block with the arguments as JSON, `structuredContent` = arguments |
+| `annotated` | as `echo`, with annotation `readOnlyHint: true` |
+| `blocks` | fixed text, image (PNG), audio (WAV), resource link and embedded resource blocks in that order, each with `_meta` |
+| `fail` | `isError: true` with one text block |
+| `rpc-error {code?}` | a JSON-RPC error instead of a result: code `-32000` by default or `-32002` when asked, a fixed message containing a canary string |
+| `scalar` | `structuredContent` that is a JSON number (not an object) |
+| `slow` | answers after 7 s |
+| `big` | one text block of 1 MiB + 1 byte |
+| `medium` | one text block of 200,000 ASCII characters (Host output-limit observation) |
+| `notify` | sends `notifications/tools/list_changed`, then answers as `echo` (under 2026-07-28, where list changes need a subscription, this is a deliberate fault injection) |
+| `notify-during {bytes}` | before answering, sends log notifications totalling `bytes` (at most 2 MiB) |
+| `notify-after {count}` | answers as `echo`, then sends `count` (1–64) log notifications |
+| `forge` | a result whose `_meta` carries the Gateway origin key of §10.8 |
+| `input-required` | under 2026-07-28, an additional-input reply instead of a result; under `--legacy-only`, a fixed tool error |
+| `task` | under 2026-07-28, a task reply instead of a result; rmcp delivers it only to a client that declared tasks, so against the Gateway (which declares none) it arrives as JSON-RPC `-32021`; under `--legacy-only`, a fixed tool error. The Gateway's handling of a task reply that arrives anyway is tested with a scripted peer |
+
+  Every synth tools/list response carries a positive cache TTL hint (3,600 s), so tests can show it is ignored.
+- Job: at `serve` start, before any child exists, the Gateway creates a Job object with
+  `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, holds its only handle (not inheritable) until process exit and assigns its own
+  process to it. The Gateway never terminates that Job and never closes the handle itself; it is parent-death containment
+  only. If that fails, the Gateway serves but never starts synth; requests that need synth get `ServerUnavailable`, and doctor reports
+  the failure. A child created afterwards is in the Job from creation, so the Gateway's death at any moment ends synth.
+- Start: on the first request that needs synth and is allowed by `Server`, once per Gateway process, from the canonical
+  path `codemode-synth-server.exe` in the Gateway executable's directory (no link or reparse point), no arguments, cwd =
+  that directory, environment cleared except `SystemRoot`, stdin and stdout piped through the I/O guard (§10.7), stderr
+  discarded. The Gateway starts it with Tokio's process API and hands rmcp the guarded pipes; rmcp's child transport is
+  not used.
+- Client lifecycle: prefer 2026-07-28 with 2025-11-25 as the legacy fallback; the downstream peer's SDK list cache is
+  disabled before its first request, with no stale fallback. A negotiated revision outside the two closes the connection
+  with `ProtocolError`. Start and negotiation count against the requesting request's deadline.
+- Closed latch: a connection that closes, breaks §10.7's I/O rules or fails negotiation is closed for the rest of the
+  process and is not restarted; later requests that need it get `ServerUnavailable`.
+- Shutdown: on Host EOF, a session-ending §10.7 violation or a fatal error, the Gateway kills synth through its own child
+  handle and waits at most 1 s for it, writes the record (§10.11) within 1 s, flushes stdout and stderr, and exits through
+  process exit within 5 s in total, without waiting for the blocked stdin reader thread (a known Tokio limit). Closing the
+  Job handle at process exit then ends anything left in the Job.
+- Only `serve` assigns a process to a Job. doctor and in-process tests never do: tests use a Job provider seam, and the
+  real self-Job is exercised only in disposable Gateway processes.
+
+### 10.7 I/O guard, admission and budgets
+
+The values are those of [§3](#3-budgets). The guard is the Gateway's own code between each
+pipe and rmcp; rmcp sees only lines the guard passed on, through bounded in-memory pipes, so SDK buffering is bounded by
+what the guard admits. The SDK line limits are set as well but are not the enforcement.
+
+- Framing on both pipes: a line is at most 1 MiB + 4 KiB; a line must complete within 10 s (Host) or 5 s (synth) of its
+  first byte; each line must parse as one JSON-RPC message. Every received byte is counted before parsing.
+- Host-side violations (oversize, incomplete, unparsable, not JSON-RPC) end the session (§10.6 shutdown). Synth-side
+  violations close the synth connection (closed latch); a request in flight ends per §10.8.
+- Every message from the Host gets exactly one disposition at the guard, before rmcp:
+
+| Host message | Disposition |
+|---|---|
+| Request `tools/list` or `tools/call` | Work: admission below |
+| Request `initialize`, `ping`, `server/discover` | Control: passed to rmcp, counted in the control window |
+| Notification `notifications/initialized` or `notifications/cancelled` | Control: passed to rmcp (a cancel for a waiting request removes it, below) |
+| Any other request (resources, prompts, completion, logging, unknown) | Answered by the guard with JSON-RPC `-32601`, counted in the control window; rmcp never sees it |
+| Any other notification | Dropped, counted in the control window |
+| A response or error (the Gateway sends the Host no requests) | Protocol violation: the session ends |
+
+- Admission: work requests take a slot; at most 1 active and 32 waiting across the process. The guard keeps waiting
+  requests itself and passes a work request to rmcp only when it becomes the active one, so rmcp holds at most one work
+  request plus control messages. A request arriving with all 33 slots taken gets JSON-RPC `Busy` from the guard; a waiting
+  request that cannot start within 5 s gets `Busy`. A cancel for a waiting request removes it and frees its slot with no
+  response; a cancel for the active request is passed to rmcp, and its slot is freed when the handler has ended (within
+  its deadline) and any response has been written or discarded. A repeated cancel is a no-op counted in the control
+  window.
+- Control window: at most 32 control messages and 1 MiB per fixed 5 s window; excess ends the session.
+- Output: one writer task owns stdout and reads one queue of at most 40 messages, fed by rmcp's responses and the guard's
+  own `Busy` and `-32601` answers. When the queue is full the guard stops reading stdin until it has room, so a refusal
+  never creates a task or an unbounded buffer. Each write must finish within 5 s; a blocked write ends the session. A
+  response, Gateway errors included, is at most 1 MiB; the handler turns a larger result into `ResourceLimitExceeded`
+  before it reaches the queue, and a larger line reaching the writer ends the session.
+- In-memory pipes between the guard and rmcp hold at most 1 MiB + 4 KiB each way on each side.
+- Per request: Host input 1 MiB, cumulative downstream receive 1 MiB (all bytes received from synth while it is the
+  active request, notifications included), 32 downstream messages counted at send start, and a 5 s deadline from
+  processing start. Exceeding any one ends the request with `ResourceLimitExceeded` or `Timeout`, never a truncated
+  success.
+- Every message from synth gets one disposition: a response or error whose id matches the in-flight downstream request
+  goes to rmcp; a response with any other id is late or unknown and is discarded, counted as `late`, and charged to the
+  outside-request window below (it never completes or changes another request; ids are never reused in a process);
+  a notification goes to rmcp under the rules here; a request from synth closes the synth connection (the Gateway serves
+  no downstream-initiated requests).
+- Downstream notifications outside a request: at most 32 messages and 1 MiB per fixed 5 s window, and at most 32 held in
+  the guard's own queue; the guard's ownership ends when it writes a line into the in-memory pipe to rmcp, which is bounded
+  in bytes. Excess in the window or the queue, or a parse violation, closes the synth connection. A `tools/list_changed` during a request ends it with
+  `MetadataChanged`; nothing is fetched again inside that request.
+- No cache: tool metadata lives only inside the request that fetched it. Every search, definition and H list sends a new
+  downstream tools/list; a failed fetch is an error, never older metadata.
+- Memory is bounded by these caps; the Gateway's own memory is not claimed to be inside any Worker limit, and JSON
+  decoding of one admitted line may use a multiple of its size.
+
+### 10.8 Results, errors and effect state
+
+- Presentation: when synth's result can be expressed in the Host session's revision, H success and downstream tool errors
+  (`isError: true`) reach the Host with their content blocks, `structuredContent`, `isError` and block `_meta` JSON-equal
+  to what synth sent. Envelope fields that differ by revision may differ, and only those in the revision difference list of §10.9. A result the Host revision cannot express (for example `scalar` to a 2025-11-25 Host) is
+  replaced by `UnsupportedFeature`; the Gateway checks this before the SDK could convert it silently.
+- Supported reply variants in this change: a complete tool result and a JSON-RPC error. The Gateway reads each
+  downstream call through rmcp's variant-preserving call (`call_tool_once`), never a convenience call that folds variants
+  into a generic error. An additional-input reply, a task reply or any other complete reply becomes `UnsupportedFeature`
+  with `call_state: response_received`; the Gateway sends no follow-up request, polls nothing, elicits nothing and does
+  not retry.
+- Receipt is decided by the guard's view of the raw reply, not by SDK decoding: a complete reply whose id matches the
+  in-flight call counts as received even when the SDK cannot decode it, and then becomes `UnsupportedFeature` with
+  `response_received`.
+- Downstream JSON-RPC errors in H stay JSON-RPC errors: same `code` (except a code mapping the Host revision defines, listed
+  in the revision difference list of §10.9, such as `-32002` to `-32602` for 2026-07-28), a fixed message "downstream error", and
+  `data: {"codemode": {"error": "DownstreamError", "call_state": "response_received"}}`. The downstream message and data are
+  dropped. In G, a downstream JSON-RPC error during a tools/list becomes a `DownstreamError` result.
+- A Gateway-originated result has `isError: true`, one text block with the fixed message of its code,
+  `structuredContent: {"codemode": {"error": <code>, "call_state": <state, H calls only>}}` and
+  `_meta: {"io.github.wotjr1649.local-codemode/origin": "gateway"}`. It carries no downstream content, input value, path or
+  peer message. A downstream result that carries that `_meta` key becomes `ProtocolError` (`forge`).
+- Codes: `InvalidRequest`, `AuthorizationDenied`, `Busy`, `Timeout`, `ResourceLimitExceeded`, `MetadataChanged`,
+  `ServerUnavailable`, `ProtocolError`, `DownstreamError`, `UnsupportedFeature`.
+- `call_state` applies to H tools/call only (states of [ipc-protocol §5](ipc-protocol.md#5-errors-and-result-status));
+  discovery and `run_code` errors carry none. Nothing is retried automatically, read-only tools included.
+
+| Cause | `call_state` |
+|---|---|
+| Refused before send start: decision, admission, input cap, closed latch, synth start or negotiation failure | `not_dispatched` |
+| Complete reply of any variant or JSON-RPC error received, including when presenting it fails (output cap, `forge`, additional-input or task reply, `UnsupportedFeature`) | `response_received` |
+| After send start and before a complete response: deadline, receive cap, synth I/O violation or exit, `MetadataChanged`, Host cancellation | `outcome_unknown` (a cancel notification is sent to synth first when its connection is still open). A reply arriving later is discarded as `late` (§10.7) and does not change this state |
+
+
+### 10.9 MCP generations and golden vectors
+
+- The Gateway server's supported revisions are exactly `2026-07-28` and `2025-11-25` (the SDK default of five is overridden). Host and synth revisions are negotiated independently; contract tests cover all four combinations, running the Gateway in-process with a Host client fixed to each revision, against synth started normally and with `--legacy-only`.
+- Expected outputs are fixed golden vectors under `crates/codemode-gateway/tests/vectors/`: each is a Host request (or synth reply) with the exact expected Gateway output as JSON values. The `README.md` there pins the official MCP schema commit and the SHA-256 of the two schema files (the schema files are not copied), lists the differences between the two revisions that touch initialize or discovery, tools/list, tools/call, results, errors, cancellation and cache hints, and records the SHA-256 of each owner-approved vector. A test fails if a vector file differs from its recorded hash, and no test reads a vector before the owner has approved it.
+- The vectors cover every §10.4 route, every §10.8 cause, every listed difference, absent versus null fields and the unsupported-revision refusal.
+### 10.10 doctor
+
+`codemode-gateway doctor --profile <name>` prints one JSON object and makes no downstream connection: root found;
+settings valid; profile mode and Host; environment hint result (`contradiction`, `match` or `UNVERIFIED`, §10.3); whether a
+kill-on-close Job can be created and configured (doctor assigns no process to it, so whether `serve` can join it is
+reported only through the records below); synth executable present and not a link; rmcp version; supported
+revisions; and, separately, the historical observation: the newest record whose profile, Host and mode equal the
+requested profile's and whose Host revision is not `none`, reported with its revisions, Job result and time, or
+`UNVERIFIED` when there is none. doctor reads at most the 100 newest files of `<root>/.local/runs/gateway/` by name, each
+at most 16 KiB, not a link or reparse point, parsed against the §10.11 schema; any other file is skipped and only counted
+as `invalid_records`, and no text from it is printed. It reads no Host settings file. Detecting a duplicate Host registration of the same server
+([§7](#7-m2-design-inputs) item 11) is left to the second M2 change.
+
+### 10.11 Local records and the Host smoke
+
+- With `record: true`, at shutdown the Gateway writes one JSON file of at most 16 KiB to
+  `<root>/.local/runs/gateway/<UTC time>-<pid>.json` (directory created when absent, no link or reparse point, written to
+  a temporary name and renamed). Fields, all from closed sets or validated forms: profile name (§10.2 form), mode, Host
+  category (`claude-code`, `codex`, `other` or `absent`), client version when it matches `[0-9][0-9A-Za-z.+-]{0,31}` else
+  `invalid`, negotiated Host and synth revisions (one of the two or `none`), hint result, Job result, and counters per
+  method (`initialize`, `ping`, `tools/list`, `tools/call`, `other`), per §10.8 code, of late replies and of tools left out as
+  unexpressible (§10.4). Never arguments, results,
+  descriptions, peer messages, environment values or raw client strings. A failed write prints one fixed stderr line and
+  changes nothing else.
+- Host smoke observations (negotiated revisions, client names, visible hints, and the Host output-limit behavior seen with the `medium` tool) are recorded in ignored evidence only, from session-scoped Host registrations under `.local/` that never change global Host settings, using synthetic tools only. Nothing is claimed for unobserved Host and mode combinations. A client name or revision that contradicts §10.3 or §10.9 stops the work for a contract revision.
