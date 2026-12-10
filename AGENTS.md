@@ -14,16 +14,15 @@ Lasting contracts live in docs/specs/, one flat file per contract.
 
 ## Commands
 
-Use pwsh 7. Verify code changes with these steps in order; each must exit 0 with no clippy warnings:
+Use pwsh 7. After Rust, Cargo or `.cargo` changes, each must exit 0 (Native conformance tests stay ignored):
 
 ```text
-cargo +1.100.1 fmt --all -- --check
-cargo +1.100.1 clippy --locked --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings
-cargo +1.100.1 test --locked -p codemode-protocol -p codemode-sandbox --tests
-cargo +1.100.1 test --locked --no-fail-fast -p codemode-sandbox --lib -p codemode-worker -p codemode-cli --bins --target x86_64-pc-windows-msvc
+cargo fmt --all -- --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
 ```
 
-Before each commit, `scripts/privacy-check.ps1` must exit 0.
+Do not bypass the pre-commit privacy hook (`--no-verify`).
 
 ## Boundaries
 
