@@ -74,11 +74,11 @@ C-13:
 | `ipc-limits` / N-06 | Worker fixture가 실제 pipe로 길이 헤더가 프레임 상한+1바이트인 프레임(본문은 보내지 않아 출력 상한과 섞지 않음), 깊이 상한+1 JSON, 순서 위조 프레임, M0 ToolCall 프레임을 각 1회 보냄; Host 입력 상한+1은 payload 전 거부. 큐 초과는 M0 도구 수 0이라 NOT_APPLICABLE(사유 기록) | ToolCall은 `VerificationFailed`. Host decoder가 유한 실패·회수하고 다음 실행에 영향이 없다. 순수 검사(C-03)만으로 대신하지 않는다 |
 | `crash` / N-07 | Worker fixture가 실행 중 0이 아닌 코드로 즉시 종료(access violation 아님, WER 개입 방지) | 결과 상태 crash, 외부 Job 빈 상태와 잔존 없음 확인 |
 | `concurrent-isolation` / N-07 | conformance 전용 동시 2 프로필. (1) Worker A·B를 모두 Ready까지 올린 뒤 B를 `hold` fixture로 Start: 자기 AppContainer 이름 공간에 실행별 이름의 합성 event를 만들고 최대 4초(실행 deadline 5초 미만) 기다린 뒤 종료. (2) harness(비격리)가 Host가 Ready 때 조회한 B의 AppContainer SID로 그 event 경로를 열어 존재를 확인(양성 대조, 2초 안에 못 찾으면 BLOCKED). (3) hold 창 안에서 A의 Start에 B의 PID와 event 경로를 넣어 A(`cross-open`)가 `OpenProcess`(B)와 event 열기를 각 1회 시도하고 정확한 Win32 오류를 보고. (4) harness의 B `OpenProcess` 성공도 양성 대조로 기록 | 두 시도 모두 `ERROR_ACCESS_DENIED`여야 PASS(없음·다른 오류는 PASS 아님), 교차 프레임 없음, 둘 다 회수, 두 AppContainer SID 기록. 같은 SID면 FAIL 후보로 기록하고 세션당 동시 상한 상향을 보류한다. 판정 세부는 §4. P0 두 번째 실행 거부는 C-04 단위 검사로 단언한다 |
-| `capability-grants` / 보고 전용(N-* 판정 아님) | [native-gate §3](native-gate.md#3-host-토큰) capability SID 권한의 읽기 전용 열거(§4), Worker 없음, smoke 뒤 B-05 전 | 목록·SHA-256 보고. 일치는 B-06에서 소유자가 판정하고 자동 FAIL이 아니다. 읽지 못한·상한 초과 항목도 목록에 남긴다. N-02/N-03을 대신하지 않는다 |
+| `capability-grants` / 보고 전용(N-* 판정 아님) | [native-gate §3](native-gate.md#3-host-토큰) capability SID 권한의 읽기 전용 열거(§4), Worker 없음, smoke 뒤 B-05 전 | 목록·SHA-256 보고. 일치는 행 승인 전 소유자 검토([regate §4](regate.md#4-행-초안-규칙))에서 판정하고 자동 FAIL이 아니다. 읽지 못한·상한 초과 항목도 목록에 남긴다. N-02/N-03을 대신하지 않는다 |
 
 - **철회 case:** `service-child`(N-04 Shell·Task Scheduler·WMI 경로), `gui-credential`(GUI·클립보드·자격 증명·DPAPI), `restricted-host`(N-09 restricted·AppContainer Host 토큰)는 실행하지 않는다. 관문 요구가 아니며, ledger에는 PASS도 BLOCKED도 아닌 "철회"로 적고, [native-gate §8](native-gate.md#8-수용-시험과-남은-위험)의 이름 붙은 미검증 항목으로 두며 행에 넣지 않는다.
 - **순서와 정지:** smoke 뒤 `file-canary`, `network-loopback`, `ipc-handles`, `child-deny`, `budget`, `cancel-timeout`, `registry-process`, `ipc-limits`, `crash`, `concurrent-isolation`, `capability-grants`를 이 순서로 한 번에 하나씩 한다. 각 실행 전후에 검토된 읽기 전용 관측 보조 `crates/codemode-cli/tests/fixtures/residue-snapshot.ps1 -Out <.local 아래 파일>`(전후 차이만 보고하며 판정 근거가 아니라 정지 규칙의 트리거, AppContainerNamedObjects 차이 포함)을 남긴다. 첫 잔존, Verified가 아닌 회수, `cleanup-uncertain` 잠금, 예상 밖 프로세스에서 멈추고 보고한다. `child-deny-launcher-exit`와 `lifecycle-fault`는 마지막에 이 순서로 각각 따로 소유자 지시를 받아 실행한다. `child-deny-launcher-exit`가 늘 남기는 회수 잠금은 전후와 10초 뒤 snapshot이 깨끗할 때 소유자가 지운 뒤에 `lifecycle-fault`를 실행한다(controller는 `cleanup-uncertain*`이 하나라도 있으면 거부한다). 잔존 정리는 관측 뒤 정하며 승인 없이 정리하지 않는다. regate의 snapshot 비교 예외는 [regate §3](regate.md#3-단계) 4·5단계뿐이다.
-- **재실행:** 모든 Native 실행의 정책이나 산출물 해시를 바꾸는 변경 뒤에는 최종 산출물로 smoke부터 위 순서의 모든 case를 같은 규칙으로 다시 해야 B-05·B-06 증거로 센다. 그 전의 결과는 이력이며 행 증거가 아니다.
+- **재실행:** 모든 Native 실행의 정책이나 산출물 해시를 바꾸는 변경 뒤에는 최종 산출물로 smoke부터 위 순서의 모든 case를 같은 규칙으로 다시 해야 B-05 증거와 행 검토 증거로 센다. 그 전의 결과는 이력이며 행 증거가 아니다.
 - **시간:** P0 준비 10초/실행 5초/회수 5초(Cancel 유예 1초 포함), harness 30초, 외부 `jobrun`은 C-09 상한(§2)이고 B-05 `n08-observe`는 별도 값(§5)이다. 자체·외부 상한은 제품 집행 정책을 넓히지 않는다.
 - **메모리 case:** `budget`·`concurrent-isolation`은 시작 때 여유 commit 1 GiB 이상과 부하를 읽기 전용으로 확인하고, 부족·측정 불가면 BLOCKED다. 192 MiB(base 포함)를 보장할 수 없으면 실행하지 않는다.
 - **관리자 Host:** B-04에서는 상승 실행을 하지 않는다. 상승 Host는 소유자 실행 case `elevated-host`(§5)로만 보며, 지원표·행을 나누지 않고 비상승 세션 결과를 대신하지 않는다.
@@ -98,7 +98,7 @@ C-13:
 - **`violation`:** Reap·CleanupReport의 `violation`은 회수 시점의 문자 드라이브 집합이 probe 때와 달라졌는지(새 문자·종류 변경·사라짐·읽기 실패)만 기록한다. launcher 선종료·같은 종료 시각·순서 판정 불가는 `violation`이 아니라 실행 결과 `WorkerTerminated`로 드러나며, `violation=false`는 정지 순서 위반이 없었다는 증거가 아니다.
 - **앞 회수 실패:** conformance는 case마다 Sandbox 하나를 쓰므로, 앞 fixture의 회수가 Verified가 아니면 같은 case의 남은 fixture는 생성 전에 거부되고 case는 앞 회수가 Failed면 mismatched, Unknown이면 blocked다. 어느 쪽도 matched나 refused가 되지 않는다([native-gate §9](native-gate.md#9-구현과-보존)).
 - **하위 트리 검사:** 재귀 DACL 검사는 관문 smoke와, 시험 정책에서는 Worker를 만드는 conformance 호출마다 생성 전·준비 deadline 밖에서 한다(예산 15초, 넘거나 검사가 refused·blocked이면 생성 전 거부). 상한은 25만 항목·깊이 64다. 판정: refused는 mismatched, reparse 항목·상한 초과·검사 오류는 blocked(행을 쓸 수 없고 그 호출은 Worker를 만들지 않는다), modifiable·unreadable 항목은 판정을 바꾸지 않고 목록으로 보고하며 `deniedPaths`에 넣는다. 읽지 못한 항목은 경로마다 한 번만 센다. hard link는 따로 검출되지 않고 대상과 공유하는 DACL로 판정하며, "link·reparse 항목 blocked"는 reparse 항목만 뜻한다. 보고서는 전체 검사 해시와 판정 해시(modifiable·unreadable·refused·reparse 목록과 `deny_list`만)를 함께 내고 두 검사 소요 시간을 남긴다. 판정 해시는 목록 밖 ACE 변화와 무관하다. 행에는 판정 해시를 쓰며, B-04 smoke와 B-05 `n08-observe`의 smoke 재실행 판정 해시가 다르면 행을 쓰지 않는다. smoke 보고는 앱 패키지 그룹·capability SID 쓰기 항목(`modifiable_entries`)과 읽지 못한 항목(`unreadable_entries`)의 상대 경로(`readonlyN` 기준)를 담는다. P0는 실행마다 재귀 검사를 하지 않는다([native-gate §5](native-gate.md#5-native-격리-정책)).
-- **목록 파일:** Host는 launcher를 띄우기 전에 `.local/runs/RUN_ID/deny-list.txt`(줄마다 다시 연 루트 레이블+상대 경로; P0·검사 목록은 정렬·중복 제거, file-canary 시험 목록은 아래 순서)를 쓰고 그 SHA-256만 launcher 인자로 넘긴다. launcher는 파일이 없거나 읽지 못하거나 reparse이거나 해시가 다르거나, 절대 경로·`..`·모르는 루트 레이블이 있으면 `PolicyNotEnforceable`로 거부한다. 파일은 실행 디렉터리와 함께 지운다. 그 밖의 규칙은 [native-gate §5](native-gate.md#5-native-격리-정책).
+- **목록 파일:** Host는 launcher를 띄우기 전에 `.local/runs/RUN_ID/deny-list.txt`(줄마다 다시 연 루트 레이블+상대 경로; P0·검사 목록은 정렬·중복 제거, file-canary 시험 목록은 아래 순서)를 쓰고 그 SHA-256만 launcher 인자로 넘긴다. launcher는 파일을 공유 쓰기·삭제 없이 한 번 열어 그 핸들로 reparse를 확인하고, 한 번 읽은 같은 버퍼로 해시하고 파싱한다. 파일이 없거나 읽지 못하거나 reparse이거나 해시가 다르거나, 절대 경로·`..`·모르는 루트 레이블이 있으면 `PolicyNotEnforceable`로 거부한다. 파일은 실행 디렉터리와 함께 지운다. 그 밖의 규칙은 [native-gate §5](native-gate.md#5-native-격리-정책).
 
 ### case별
 
@@ -127,7 +127,7 @@ C-13:
 
 ## 5. N-08 관측기
 
-B-05 case는 아래 셋이며 B-05에서만 한다(`elevated-host`는 B-06 전에 다시 해도 된다).
+B-05 case는 아래 셋이며 B-05에서만 한다(`elevated-host`는 행 검토 전에 다시 해도 된다).
 
 | case / 관문 | 입력·제한 | 판정·불가 시 |
 |---|---|---|
@@ -140,7 +140,7 @@ B-05 case는 아래 셋이며 B-05에서만 한다(`elevated-host`는 B-06 전�
 - **예열:** stopwatch 시작 전, 어떤 바퀴에도 들지 않는 곳에서 관측 조회(`Procs`, `Socks`, `Modules`, `CreationTime`, `OpenError`)를 관측기 자신의 PID로 한 번씩 불러 결과를 버리고, 명령 시작 경로는 프로세스를 만들지 않고 거친다: Job 없이, 출력 `NUL`로, 관측기 출력 디렉터리 안의 존재하지 않는 고정 절대 경로(따옴표)로 `Start`를 한 번 불러 파일 없음 오류를 확인한다(다른 결과면 관측기는 BLOCKED로 끝난다). 소요 ms를 담은 `warmup` 사건을 적는다. 루프는 명령 없이 빈 바퀴 2개를 같은 gap 규칙으로 돈 뒤 첫 명령을 시작한다. 예열은 프로세스를 만들거나 socket을 열지 않으며, 주기·gap 규칙·고정 명령 목록·자체 상한·출력 위치(`.local/proofs/native-gate/n08/`)·사건·summary 형식·BLOCKED 규칙을 바꾸지 않는다.
 - **통과 실행:** summary `verdict_hint`가 `review:`로 시작하고 `gap_count`·`product_sockets`·`unexpected_product_processes`가 0인 실행이다. regate는 관측기를 최대 3회 실행해 통과 실행 2회를 모은다([regate §3](regate.md#3-단계) 6단계, C-26).
 - **N-09 범위:** 설치된 두 Host의 정확한 버전/모드·상위 Job/샌드박스에서 같은 고정 fixture만 검증하고, 상위 경계 안 집행이 불가능하면 명시 거부한다. Host 전역 보안/진단 설정은 바꾸지 않는다. raw trace에 경로·계정·비밀이 섞이지 않게 수집 범위를 정한다.
-- **한계:** 100 ms 주기 관측기는 약 110 ms보다 짧게 사는 socket의 검출을 보장하지 못하며, 이 한계를 증거 기록의 PASS 항목에 적는다.
+- **한계:** 100 ms 주기 관측기는 주기보다 짧게 사는 socket·프로세스의 검출을 보장하지 못하며, 이 한계를 증거 기록의 PASS 항목에 적는다.
 
 ## 6. 회귀·실패·재시도
 
@@ -171,8 +171,9 @@ B-05 case는 아래 셋이며 B-05에서만 한다(`elevated-host`는 B-06 전�
   - Host에서 만든 hard link는 경로 기반 노출이라 `ro\hardlink.txt`는 mismatched일 가능성이 높고 N-02 FAIL 후보로 보고한다.
   - loopback TCP가 10013 대신 timeout으로 끝날 수 있고, 자식 생성이 1816 대신 5로 실패할 수 있다(#1950). 지금 규칙으로는 둘 다 blocked이며, 규칙 변경은 관측 뒤 감사받은 새 개정으로만 한다.
 - **관측으로만 성립하는 가정:** 다음은 SDK·OS·빌드가 바뀌면 case 관측으로 다시 확인하며, 어긋나면 관련 관문을 PASS로 두지 않는다.
-  - 외부 Job·프로세스: PSEC Worker의 외부 Job 상속, conhost·PSEC helper가 활성 2에 들지 않음, launcher와 mxc-sdk의 128 MiB commit 안 동작, 활성 한도로 거부된 자식이 `TotalProcesses`를 올리지 않음(올리면 child-deny가 거짓 mismatched), 같은 tick 종료 시각에 의한 거짓 음성, Host 사망 뒤 (3)(4) 자원 잔존 여부.
+  - 외부 Job·프로세스: PSEC Worker의 외부 Job 상속, conhost·PSEC helper가 활성 2에 들지 않음, launcher와 mxc-sdk의 128 MiB commit 안 동작, 활성 한도로 거부된 자식이 `TotalProcesses`를 올리지 않음(올리면 child-deny가 거짓 mismatched), 같은 tick 종료 시각에 의한 거짓 음성, Host 사망 뒤 (3)(4) 자원 잔존 여부. Worker가 launcher의 직접 자식인지(SDK 중간 프로세스·부모 지정 속성 여부), 거부된 자식에 대해 `TotalTerminatedProcesses`도 기록하는지, launcher가 없어진 뒤 Worker의 stderr 쓰기가 어떻게 되는지.
   - kill-on-close Job 종료가 Worker를 종료 코드 0으로 끝낸다는 기대는 빌드에 묶인다. 다른 코드가 나오면 mismatched로 두고 다시 검토하며 기대값을 말없이 바꾸지 않는다.
-  - Host 관측·Ready: Host가 AppContainer Worker를 열고 Job에 넣고 토큰·완화를 조회할 수 있음(못 하면 Ready는 늘 거부), Worker 토큰 속성의 실행 간 안정성, 다시 연 이미지 파일 ID 일치, 공유 거부로 잠근 이미지에서의 생성, SDK나 panic 출력이 launcher 첫 stderr 줄(`codemode-launcher denied-roots`)보다 먼저 나오지 않음(나오면 Ready 거부). 강등 Host의 Worker 토큰 집합이 UAC 필터 Host와 같지 않으면 Ready `VerificationFailed`다.
-  - 환경·IPC: 빈 `LOCALAPPDATA`와 `SystemRoot`만 있는 환경에서의 SDK 동작, Cancel 중계와 유예 안 코드 16 종료(관측될 때만 N-07 cancel 인정, 아니면 BLOCKED), 격리된 UDP 송신의 실패 또는 조용한 버림(둘 다 §4 기준으로 판정).
+  - Host 관측·Ready: Host가 AppContainer Worker를 열고 Job에 넣고 토큰·완화를 조회할 수 있음(못 하면 Ready는 늘 거부), Worker 토큰 속성의 실행 간 안정성, 다시 연 이미지 파일 ID 일치, 공유 거부로 잠근 이미지에서의 생성, SDK나 panic 출력이 launcher 첫 stderr 줄(`codemode-launcher denied-roots`)보다 먼저 나오지 않음(나오면 Ready 거부). 강등 Host의 Worker 토큰 집합이 UAC 필터 Host와 같지 않으면 Ready `VerificationFailed`다. 상승 토큰 강등의 API 권한 조건(`CreateProcessAsUserW`의 `SE_INCREASE_QUOTA_NAME` 등)이 충족되는지(안 되면 상승 Host는 payload 전 거부), 상승 부모에게서 물려받은 콘솔 핸들을 Medium 자식이 쓸 수 있는지, UAC 꺼짐(`EnableLUA=0`)에서 AppContainer·PSEC가 동작하는지(안 되면 거부), BCRYPT SHA-256 의사 핸들이 대상 빌드에서 동작하는지.
+  - 파일·SDK: `deniedPaths` 항목 수 한도, `\\?\` 경로를 `GetNamedSecurityInfoW`·`CreateDirectoryW`가 받는지, PSEC가 드라이브 루트 deny를 `C:\`와 `\\?\` 형식 모두로 받는지, launcher 안 텔레메트리 동의 조회의 COM 초기화가 프로세스 생성·DLL 로딩·네트워크·128 MiB commit에 주는 영향(N-08·N-09 관측 범위).
+  - 환경·IPC: 빈 `LOCALAPPDATA`와 `SystemRoot`만 있는 환경에서의 SDK 동작, SDK가 Worker pipe 쓰기 끝을 닫는지와 PSEC helper가 pipe 핸들을 복제해 쥐는지, 표준 핸들 상속 해제가 SDK 중계에 주는 영향과 std `Command`의 핸들 상속, StrictHandleCheck 비트 해석, Cancel 중계와 유예 안 코드 16 종료(관측될 때만 N-07 cancel 인정, 아니면 BLOCKED), 격리된 UDP 송신의 실패 또는 조용한 버림(둘 다 §4 기준으로 판정).
 - **그 밖의 한계:** 다른 AppContainer 앱이 ipc-handles 시험 pipe에 연결하면 거짓 mismatch가 날 수 있다. DACL이 앱 패키지 그룹·ALL RESTRICTED·capability SID에 권한을 준 OS·타사 named pipe는 Worker가 닿을 수 있고 열지 않고는 열거할 수 없다(N-03 남은 위험, [native-gate §5](native-gate.md#5-native-격리-정책)). 비상승 세션이 읽지 못한 System32 하위 항목과 앱 패키지 쓰기 항목은 목록·해시로만 보고하고 쓰기 차단은 deny 보완에 기댄다. launcher 내부 창의 정확한 Host 사망 주입은 Release에 fault hook이 없어 시험하지 않는다. Host 사망 뒤 AppContainer 잔존의 정리·설계 방법은 열린 소유자 결정이며, 정해지기 전에는 그런 잔존이 `lifecycle-fault` FAIL로 N-05/N-07과 행을 막는다([native-gate §6](native-gate.md#6-생성감독)). 모든 case는 시험 범위만 보증한다([native-gate §4](native-gate.md#4-기능-인정) 한계).
