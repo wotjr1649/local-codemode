@@ -285,6 +285,17 @@ function Get-SnapValue($S, [string]$Name, [bool]$Drop) {
     }
     ConvertTo-Json $v -Compress -Depth 6
 }
+# 직후 snapshot의 차이가 acno뿐이고 바뀐 항목이 모두 이 보고서 실행의 container_sid인가(OS의 AppContainer 이름 객체 정리 지연,
+# 2026-12-10 소유자 결정). 맞으면 Invoke-Case가 5초 간격으로 최대 30초 다시 찍는다.
+function Test-OwnAcnoOnly($Before, $After, $Rep, [bool]$Launcher) {
+    if (-not $Before -or -not $After) { return $false }
+    $d = @(Compare-Snapshot $Before $After -DropLocks:$Launcher)
+    if ($d.Count -ne 1 -or $d[0] -cne 'acno') { return $false }
+    $own = @(@(Get-Path $Rep 'runs') | ForEach-Object { Get-Path $_ 'host', 'container_sid' } | Where-Object { $_ -is [string] -and $_ })
+    $b = @(Get-Path $Before 'acno'); $a = @(Get-Path $After 'acno')
+    $changed = @(@($a | Where-Object { $_ -cnotin $b }) + @($b | Where-Object { $_ -cnotin $a }))
+    $changed.Count -gt 0 -and @($changed | Where-Object { $_ -cnotin $own }).Count -eq 0
+}
 function Compare-Snapshot($A, $B, [switch]$DropLocks) {
     $diff = [Collections.Generic.List[string]]::new()
     $names = @($A.PSObject.Properties.Name + $B.PSObject.Properties.Name | Select-Object -Unique)
@@ -580,6 +591,17 @@ function Invoke-Case([string]$Id, [int]$Seconds, [bool]$Launcher) {
         if ($s[0] -ceq 'after10s' -and -not $Launcher) { continue }
         # if 문 출력은 빈 배열을 $null로 풀므로 바깥에서 @()로 감싼다(StrictMode의 .Count).
         $d = @(if ($before -and $s[1]) { Compare-Snapshot $before $s[1] -DropLocks:$Launcher } else { 'missing' })
+        if ($s[0] -ceq 'after' -and $d.Count -and (Test-OwnAcnoOnly $before $after $rep $Launcher)) {
+            $waited = $null
+            for ($k = 1; $k -le 6 -and $null -eq $waited; $k++) {
+                Start-Sleep -Seconds 5
+                $again = Get-Snapshot "$Id-settle-$k"
+                if ($again -and @(Compare-Snapshot $before $again -DropLocks:$Launcher).Count -eq 0) { $waited = 5 * $k }
+            }
+            $script:Data["$Id-acno-settle-seconds"] = $waited
+            Add-Check "$Id own container named-object directory cleared within 30 s" ($null -ne $waited) "after=$($d -join ','); seconds=$waited"
+            if ($null -ne $waited) { $d = @() }
+        }
         Add-Check "$Id snapshot $($s[0]) equals before outside time fields" ($d.Count -eq 0) ($d -join ',')
     }
 }
@@ -1004,6 +1026,13 @@ function Invoke-SelfTest {
         $cr = { param($c) ('{"case":"cancel-timeout","runs":[{"host":{"cancel":' + $c + '}}]}') | ConvertFrom-Json }
         Assert-That 'ctrlc: a user cancel sent after start is accepted' (Test-UserCancel (& $cr '{"reason":"user","sent":true}'))
         Assert-That 'ctrlc: no cancel record (ended before start) is refused' (-not (Test-UserCancel (& $cr 'null')))
+
+        # 자기 container_sid의 acno 정리 지연만 재확인 대상이다
+        $sb = { param($acno, $other) ('{"at":"t","acno":' + $acno + ',"runs":' + $other + '}') | ConvertFrom-Json }
+        $rp = '{"runs":[{"host":{"container_sid":"S-1-15-2-9"}},{"host":{"container_sid":null}}]}' | ConvertFrom-Json
+        Assert-That 'acno: only the case own container SID changed -> settle allowed' (Test-OwnAcnoOnly (& $sb '["a"]' '[]') (& $sb '["a","S-1-15-2-9"]' '[]') $rp $false)
+        Assert-That 'acno: another SID changed -> no settle' (-not (Test-OwnAcnoOnly (& $sb '["a"]' '[]') (& $sb '["a","S-1-15-2-8"]' '[]') $rp $false))
+        Assert-That 'acno: another field differs too -> no settle' (-not (Test-OwnAcnoOnly (& $sb '["a"]' '[]') (& $sb '["a","S-1-15-2-9"]' '["x"]') $rp $false))
 
         # C-17 기대
         $j = { param($t) $t | ConvertFrom-Json }
