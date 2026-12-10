@@ -1,6 +1,6 @@
 # Spec: M2 synthetic Gateway, first change
 
-Status: draft
+Status: approved 2026-12-11 by owner (chat); sha256 02b9d7b16128ae82c94cb74d86567f9bfd1836fe9544442653c5ab575059494a
 
 ## Goal
 
