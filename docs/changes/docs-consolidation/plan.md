@@ -1,6 +1,6 @@
 # Plan: Docs consolidation and English transition
 
-Status: approved 2026-12-10 by owner (chat); sha256 3a8caa19d5f1e22f80205c82cbd2dd47cf06b651dc5dc311d80acfbf0061930d
+Status: draft
 
 ## Goal
 
@@ -61,8 +61,9 @@ built in PowerShell and their length is checked.
 - `node .work/devflow/doc-tokens.mjs defined docs/specs`: `all used IDs defined` (an N-, E-, R-, C- or D-ID counts
   as defined by an `<a id>` anchor or a table row starting with it; whether the definition is right is Review A's job).
 - `node .work/devflow/doc-tokens.mjs compare <A2 commit> @specs README.md` after B, where `@specs` lists the nine
-  spec files: `compared=10, differing=0`; a missing baseline is an error. Categories: IDs, ALL-CAPS status words and
-  codes, CamelCase identifiers, inline code spans, fenced code lines, link paths without fragments, and numbers.
+  spec files: `compared=10, differing=0`; a missing baseline is an error. Categories: IDs; upper-case words containing an
+  underscore plus the words PASS, FAIL, BLOCKED, HOLD, READY, UNKNOWN and UNVERIFIED (other status or code spellings,
+  such as `FAILED`, are left to Review B); CamelCase identifiers; inline code spans, fenced code lines, link paths without fragments, and numbers.
   `node .work/devflow/doc-tokens.mjs pair README.md README.ko.md`: `pair equal`.
 - `rg -n "[가-힣]" docs/specs README.md` after B: no match. README.ko.md section structure and meaning are compared
   by hand in Review B.

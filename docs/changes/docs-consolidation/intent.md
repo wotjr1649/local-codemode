@@ -1,6 +1,6 @@
 # Intent: Docs consolidation and English transition
 
-Status: approved 2026-12-10 by owner (chat); sha256 312768a98c1404b289d89a02805ad59d2cd4e67a014bca805851332a430bf5c0
+Status: draft
 
 ## Problem
 
@@ -103,7 +103,7 @@ None.
 - [ ] `rg -n "changes/archive/" README.md README.ko.md AGENTS.md docs/specs` shows only convention text and
   commit-pinned GitHub links, none relative.
 - [ ] `git ls-files docs/changes/archive` lists none of the six old folders.
-- [ ] `node .work/devflow/linkcheck.mjs README.md README.ko.md AGENTS.md docs/specs/*.md docs/changes/docs-consolidation/*.md`
+- [ ] The plan's phase-specific link check (explicit file list with its expected count; README.ko.md only after diff B)
   reports zero failures after diff A and after diff B.
 - [ ] `rg -n "[가-힣]" docs/specs README.md` finds nothing except Korean quoted on purpose (none planned); README.ko.md
   has the same sections as README.md.
