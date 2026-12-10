@@ -578,7 +578,8 @@ function Invoke-Case([string]$Id, [int]$Seconds, [bool]$Launcher) {
     Add-Check "$Id report key equals the build key" (Test-SameKey (Get-Path $rep 'probe', 'key') $script:BuildKey)
     foreach ($s in @(@('after', $after), @('after10s', $late))) {
         if ($s[0] -ceq 'after10s' -and -not $Launcher) { continue }
-        $d = if ($before -and $s[1]) { @(Compare-Snapshot $before $s[1] -DropLocks:$Launcher) } else { @('missing') }
+        # if 문 출력은 빈 배열을 $null로 풀므로 바깥에서 @()로 감싼다(StrictMode의 .Count).
+        $d = @(if ($before -and $s[1]) { Compare-Snapshot $before $s[1] -DropLocks:$Launcher } else { 'missing' })
         Add-Check "$Id snapshot $($s[0]) equals before outside time fields" ($d.Count -eq 0) ($d -join ',')
     }
 }
