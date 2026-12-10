@@ -1,0 +1,28 @@
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "09:00"
+      timezone: Asia/Seoul
+    cooldown:
+      default-days: 7
+    allow:
+      - dependency-type: all
+    groups:
+      routine-rust:
+        applies-to: version-updates
+        patterns: ["*"]
+        exclude-patterns: ["windows*", "mxc-sdk", "rquickjs*", "rmcp*"]
+        update-types: ["minor", "patch"]
+  - package-ecosystem: rust-toolchain
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "09:00"
+      timezone: Asia/Seoul
+    cooldown:
+      default-days: 7
