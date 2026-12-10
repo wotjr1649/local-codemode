@@ -451,7 +451,7 @@ function Step-Preflight {
     $pending = (Test-RegKey 'SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired') -or (Test-RegKey 'SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending')
     Add-Check 'no restart-pending key' (-not $pending)
     # 스크립트는 온라인 조회를 하지 않는다. 월간 창 확인은 증거 기록에 손으로 적는다.
-    Say 'record by hand: Windows Update check by the owner, monthly window (mxc release, Dependabot PRs and alerts, new rquickjs/toolchain/rmcp versions); this script does not query online'
+    Say 'record by hand: monthly window (mxc release, Dependabot PRs and alerts, new rquickjs/toolchain/rmcp versions); this script does not query online'
     $script:Data['monthly_window'] = 'record by hand'
 }
 

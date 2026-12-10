@@ -16,7 +16,7 @@
 - **T-6 계약·README:** `docs/specs/regate.md`(새), `docs/specs/product.md` §7, `README.md`(spec §6).
 - **T-7 커밋 전 검사:** C-02–C-04, C-07, C-10–C-13, C-20(Release 없이 도는 것), C-24, C-29, T-2–T-5의 독립 정적 검토(READY).
 - **T-8 로컬 커밋(소유자 UI 승인 뒤):** Release가 커밋과 대응하도록 재관문 전에 커밋한다. push는 하지 않는다.
-- **T-9 재관문:** 소유자 Windows Update 확인(UI) → `preflight`(월간 창 확인 기록) → `build` → `static` → `cases` → 소유자 잠금 확인·삭제 → `lifecycle` → `n08` → `host-nested`(Claude Code 셸은 리드, Codex 셸은 Codex pane) → 소유자 `elevated-host.ps1`·`ctrlc` → `draft` → 독립 초안 검토 → 잘못된 해시 `apply` 시험 → 소유자 행 승인(UI, 초안 SHA-256) → `apply` → 소유자 상승 `echo` → `post` → `drive-change`. 실패하면 원인을 고친 뒤 영향받은 단계부터 다시 하고, Release가 바뀌는 수정이면 `build`부터 다시 한다.
+- **T-9 재관문:** `preflight`(월간 창 확인 기록) → `build` → `static` → `cases` → 소유자 잠금 확인·삭제 → `lifecycle` → `n08` → `host-nested`(Claude Code 셸은 리드, Codex 셸은 Codex pane) → 소유자 `elevated-host.ps1`·`ctrlc` → `draft` → 독립 초안 검토 → 잘못된 해시 `apply` 시험 → 소유자 행 승인(UI, 초안 SHA-256) → `apply` → 소유자 상승 `echo` → `post` → `drive-change`. 실패하면 원인을 고친 뒤 영향받은 단계부터 다시 하고, Release가 바뀌는 수정이면 `build`부터 다시 한다.
 - **T-10 FAT/exFAT 문헌 확인(C-28):** 언제든 한다. 독립 조사자가 공개 문서만 읽는다.
 - **T-11 마감:** 증거 정리, 계약 재결속, 독립 검토(test), 소유자 승인 뒤 push·PR(base main)·merge, Dependabot PR #3이 대체돼 닫혔는지 확인(안 닫히면 소유자 승인으로 닫는다). 표 SHA-256은 증거 기록에만 둔다(AGENTS.md 공개 규칙, run-code-fixes 선례).
 
@@ -30,7 +30,7 @@ BASE `3b559b0`(direction-docs 병합 커밋, main), 브랜치 `maint-2026-12`. �
 
 - pwsh 7, Git, gh, jobrun, Rust 1.100.1(`x86_64-pc-windows-msvc`)과 MSVC, cargo-deny 0.22.1. 없으면 BLOCKED이고 무단 설치·전역 설정 변경은 하지 않는다.
 - 승인 문서 SHA-256과 `change-check`가 HOLD가 아닐 것. T-2 이후는 신뢰 승인 뒤, T-9는 커밋 뒤.
-- Native 전: 비상승 Medium 세션, C-08 지원 조건 재확인, 잠금 없음, 소유자의 Windows Update 확인.
+- Native 전: 비상승 Medium 세션, C-08 지원 조건 재확인, 잠금 없음, 재시작 대기 키 없음(Windows Update 화면 확인은 하지 않는다).
 - 장시간 명령은 `jobrun`으로 감독하고 끝나면 자기 프로세스 트리가 사라졌는지 확인한다.
 
 ## 명령과 기대 단언
@@ -64,7 +64,7 @@ CI는 구성하지 않는다. 위 로컬 검사가 필수다. 코드를 바꾸�
 
 ## 의존
 
-direction-docs 병합(완료). 소유자의 문서 승인, 신뢰 승인, Windows Update 확인, 상승 단계·Ctrl-C·잠금 삭제, 행 승인, 드라이브 변경 시험 실행, 커밋·push·merge 승인. Codex pane(host-nested Codex 셸).
+direction-docs 병합(완료). 소유자의 문서 승인, 신뢰 승인, 상승 단계·Ctrl-C·잠금 삭제, 행 승인, 드라이브 변경 시험 실행, 커밋·push·merge 승인. Codex pane(host-nested Codex 셸).
 
 ## 증거 위치
 
