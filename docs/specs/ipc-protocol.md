@@ -59,7 +59,7 @@ Worker가 보낸 Hello/Ready는 버전·생존 확인만 한다. Host는 자기 
 | Cancel / H→W | `{reason:"user"\|"deadline"\|"shutdown"\|"violation"}`. 해당 run 전체 대상, 개별 도구 취소 통지는 Host가 별도 관리 |
 | Error / 양방향 | ErrorBody는 `{code:ErrorCode, stage:string, message:string}`. stage는 위 상태 이름, message는 가린 UTF-8 최대 1 KiB. code는 §5의 닫힌 오류 목록이며 Worker는 자신의 입력/Runtime/자원 실패만 보고할 수 있음 |
 
-`McpToolResult`는 협상 버전의 `content`와 선택 필드 `structuredContent`/`isError`/`_meta`를 손실 없이 보존한 객체다. ContentBlock은 해당 버전의 text/image/audio/resource_link/embedded resource 등을 구분하는 닫힌 union이다. JSON-RPC 오류는 tool isError로 바꾸지 않고 `{status:"response_received", rpc_error:{code:integer,message:string,data?:Json}}`라는 CallOutcome 분기로 운반한다. message/data는 가린 값이며 원격 오류 분류로도 보존한다. 미지원 버전/종류는 [gateway §5](gateway.md)의 단계별 기능에 따라 명시 오류다. resource 도구 결과 보존은 resources/read 지원 선언이나 URI 자동 fetch를 뜻하지 않는다.
+`McpToolResult`는 협상 버전의 `content`와 선택 필드 `structuredContent`/`isError`/`_meta`를 손실 없이 보존한 객체다. ContentBlock은 해당 버전의 text/image/audio/resource_link/embedded resource 등을 구분하는 닫힌 union이다. JSON-RPC 오류는 tool isError로 바꾸지 않고 `{status:"response_received", rpc_error:{code:integer,message:string,data?:Json}}`라는 CallOutcome 분기로 운반한다. message/data는 가린 값이며 원격 오류 분류로도 보존한다. 미지원 버전/종류는 [gateway §5](gateway.md#5-mcpjs-단계별-기능과-보존)의 단계별 기능에 따라 명시 오류다. resource 도구 결과 보존은 resources/read 지원 선언이나 URI 자동 fetch를 뜻하지 않는다.
 
 활성 호출 map은 Host가 실제 pipe/run과 call_id를 결합해 소유한다. 여러 호출의 ToolResult는 역순 도착해도 call_id에 귀속한다. 미발행 ID·중복 응답은 프로토콜 위반이며 한 번 완료된 호출을 재완료하지 않는다. Worker의 Result/Error가 활성 호출 중 도착하면 성공을 거부하고 Stopping으로 전환해 각 외부 호출의 확정/불명 상태를 수집한다. 취소 이후 늦은 결과는 Host의 증거 상태만 갱신하고 Worker에 전달하거나 실행을 성공으로 바꾸지 않는다. Error/Cancel 자체에 응답을 요구하는 루프는 없다.
 

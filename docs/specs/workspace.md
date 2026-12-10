@@ -105,4 +105,8 @@ MXC 비라우팅에는 project-local .cargo/config.toml이 필요하다. build �
 
 개발 기준은 현재 change의 intent/spec/plan과 docs/specs/의 계약이다(devflow 0.16.0). 정책은 intent, 기술 계약은 spec, 파일·명령·기대 판정은 plan이 소유하고, 승인된 plan에는 결과를 쓰지 않는다. 각 문서의 승인은 제목 다음 첫 줄의 영어 `Status:` 줄이 담는다. 진행 상태·다음 행동은 git 제외 `.work/<id>.md`, 검토된 가린 검증 요약은 git 제외 `artifacts/<id>/verification.md`, 원시 증거는 .local/에 둔다. 공개 이력에 남길 요약은 종료 커밋 메시지나 PR에 가린 형태로 쓴다. 증거 기록은 추가만 한다. git 제외 증거는 승인 요청에, 관문 인정표의 SHA-256은 git 제외 증거에만 두고 행을 쓴 뒤 로컬에서 그 해시와 대조해 검토한다. 커밋 메시지·PR에는 공개용 개수·상태 요약만 둔다([regate §7](regate.md#7-증거)). 오래 유지되는 구현 계약은 change를 닫을 때 docs/specs/에 평면 파일로 옮기고, 닫힌 change 폴더는 intent·spec·plan만 남겨 `docs/changes/archive/<id>/`로 옮기며 종료 요약은 마지막 커밋 메시지나 PR에 둔다. 검토 이력은 Git 이력에 둔다. 변경된 계약은 사용자 승인 범위와 독립 검토에 연결한다. 승인은 각 문서의 `Status:` 줄이 담고, 검토 증거는 PR 본문이나 보고에 둔다. 문서 변경만으로 제품 실행 범위를 늘리지 않는다.
 
+코드 주석의 옛 "plan §…", "spec §…", "intent §…" 인용은 커밋 5eb93ae의 archive change 문서를 뜻한다([archive](https://github.com/wotjr1649/local-codemode/tree/5eb93aef25581c80fcaf55d017db66b517a70fff/docs/changes/archive)).
+
+한 지적을 두 번 고쳐도 해결되지 않으면 수정을 멈추고 설계로 돌아간다. Native 시험의 재시도 조건은 [conformance §6](conformance.md#6-회귀실패재시도)이다.
+
 conversations는 추출 완료 보관물이다. 정본 판별 사본·초안·승인 대화·완료된 문서 전환 과정을 별도 개발 문서로 계속 쌓지 않는다. 재추출/보관 검증 스크립트를 개발 필수 조건으로 요구하지 않는다. 새 사본·백업을 만들지 않는다.

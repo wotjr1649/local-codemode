@@ -23,6 +23,7 @@ Rust로 개발하는 로컬 Code Mode Gateway다. Claude Code와 Codex에서 기
 | [native-gate](docs/specs/native-gate.md) | Windows Native 관문: 지원 조건·관문 인정표 행·Host 강등·Worker 격리·남은 위험 |
 | [conformance](docs/specs/conformance.md) | Native conformance case·명령(C-nn)·판정·N-08 관측기·회귀 규칙 |
 | [run-code](docs/specs/run-code.md) | `run-code` 실행 경로·Worker JS 표면·Mock Broker 인가·Host 중계·고정 fixture 기대·알려진 한계 |
+| [gateway](docs/specs/gateway.md) | Gateway·Broker 설계 입력(미구현, 실행 권한 없음): 실행 모드 G/H/X·인가·예산·단계별 MCP 기능·관문 N-10–N-12·Host 지원표 |
 | [regate](docs/specs/regate.md) | 재관문 절차·`scripts/regate.ps1` 단계·행 초안 규칙·드라이브 변경 시험 |
 | [decisions](docs/specs/decisions.md) | 사용자 설계 결정 D-1–D-12 |
 
