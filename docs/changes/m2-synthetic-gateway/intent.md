@@ -1,6 +1,6 @@
 # Intent: M2 synthetic Gateway, first change (Gateway, synthetic server and H path)
 
-Status: draft
+Status: approved 2026-12-11 by owner (chat); sha256 4f39de2355aa6f04c39fad5169b5fe0f19f93bb8c2b0c3d909a92ceb6783cdef
 
 ## Problem
 
