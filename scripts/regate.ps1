@@ -494,7 +494,8 @@ function Get-Passed([string]$Text) {
     $n
 }
 function Invoke-Cargo([string]$Name, [int]$Seconds, [string[]]$Cmd, [switch]$Tests) {
-    $r = Invoke-Job $Seconds (@('cargo', '+1.100.1') + $Cmd) (StepFile "$Name.txt")
+    # 점검 이름에 파일 이름으로 쓸 수 없는 문자(C-20의 '::' 등)가 있으면 '-'로 바꾼다.
+    $r = Invoke-Job $Seconds (@('cargo', '+1.100.1') + $Cmd) (StepFile (($Name -replace '[\\/:*?"<>|]', '-') + '.txt'))
     if ($Tests) { $n = Get-Passed $r.Text; Add-Check $Name ($r.Code -eq 0 -and $n -gt 0) "passed=$n" }
     else { Add-Check $Name ($r.Code -eq 0) }
     $r
