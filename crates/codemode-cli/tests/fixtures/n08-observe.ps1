@@ -9,6 +9,8 @@
 # 하지 않는 일: 임의 명령 입력(목록은 고정), 네트워크 접속(loopback은 n08-control.ps1만), 자기 Job 밖 프로세스 종료,
 #   설정 변경, 관리자 도구(ETW·pktmon)·상승 사용, .local\proofs 밖 쓰기. 자체 상한 240초(명령 종료 뒤 관측 60초 포함).
 # 제품 PID에 귀속된 socket이나 예상 밖 프로세스가 하나라도 보이면 summary가 fail을 적는다.
+# 예열(maint-2026-12 spec §3): stopwatch 전에 조회와 명령 시작 경로를 한 번씩 거치고(프로세스·socket·파일을 만들지 않음)
+#   'warmup' 사건을 적은 뒤, 명령 없는 빈 바퀴 2개를 같은 gap 규칙으로 돌고 첫 명령을 시작한다.
 [CmdletBinding()]
 param(
     # plan이 정한 주기는 100 ms다. 허용 범위는 100-1000 ms(느릴수록 짧은 활동을 놓친다).
@@ -19,6 +21,7 @@ $ErrorActionPreference = 'Stop'
 $CapSeconds = 240
 $PostSeconds = 60
 $CommandSeconds = 60
+$IdleLaps = 2   # 첫 명령 전 빈 바퀴 수(예열)
 $Root = (Resolve-Path (Join-Path $PSScriptRoot '..\..\..\..')).Path
 $Proofs = Join-Path $Root '.local\proofs\native-gate\n08'
 # 릴리스 경로는 고정이다(plan §3 C-09·C-08과 같은 경로).
@@ -457,6 +460,22 @@ function Test-Sock($id, $port) {
     return $false
 }
 
+# 예열: 어떤 바퀴에도 들지 않는다. 시작 경로는 Job 없이, 출력 NUL로, 없는 고정 이미지를 불러 파일 없음(2)을 확인한다.
+$warm = [Diagnostics.Stopwatch]::StartNew()
+$warmPid = [uint32]$PID
+[void][N08]::Procs([uint32[]]@($warmPid)); [void][N08]::Socks([uint32[]]@($warmPid)); [void][N08]::Modules($warmPid)
+[void][N08]::CreationTime($warmPid); [void][N08]::OpenError($warmPid)
+$warmImage = Join-Path $Proofs 'warmup-missing-image.exe'
+$warmError = $null
+if (Test-Path -LiteralPath $warmImage) { $warmError = 'present' }
+else {
+    try { [void][N08]::Start([IntPtr]::Zero, ('"{0}"' -f $warmImage), $Root, 'NUL', $false); $warmError = 'started' }
+    catch [ComponentModel.Win32Exception] { $warmError = $_.Exception.NativeErrorCode }
+    catch { $warmError = $_.Exception.GetType().Name }
+}
+if ($warmError -ne 2) { $blocked.Add("warm-up start path did not fail with file-not-found: $warmError") }
+Write-Event 'warmup' @{ ms = [math]::Round($warm.Elapsed.TotalMilliseconds, 1); start_error = $warmError }
+
 Write-Host "control file for n08-control.ps1: $Control"
 Write-Event 'start' @{ control_file = $Control; interval_ms = $IntervalMs; cap_s = $CapSeconds; post_s = $PostSeconds; release = $Release; commands = @($cmds | ForEach-Object { $_.name }) }
 $sw = [Diagnostics.Stopwatch]::StartNew()
@@ -487,7 +506,7 @@ try {
                 $cur = $null; $aborted = $true
             }
         }
-        if (-not $cur -and -not $aborted -and $ci -lt $cmds.Count) {
+        if (-not $cur -and -not $aborted -and $ci -lt $cmds.Count -and $loops -ge $IdleLaps) {
             $c = $cmds[$ci]
             $left = ($CapSeconds - $PostSeconds) * 1000 - $sw.Elapsed.TotalMilliseconds
             if ($left -le 0) {

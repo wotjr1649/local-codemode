@@ -4,14 +4,14 @@ Rust로 개발하는 로컬 Code Mode Gateway다. Claude Code와 Codex에서 기
 
 ## 현재 상태
 
-- 마감한 change: native-gate(Windows Native 관문), run-code-slice(P0 `run-code`), run-code-fixes(결함 수정과 관문 행 재수집).
+- 마감한 change: native-gate(Windows Native 관문), run-code-slice(P0 `run-code`), run-code-fixes(결함 수정과 관문 행 재수집), maint-2026-12(의존성 갱신·재관문 자동화).
 - 있는 것: Rust 1.100.1의 4-crate 구성(protocol·sandbox·worker·cli), 순수 IPC v1, rquickjs 기반 Worker JS 런타임과 `tools.call`, Mock Broker 인가, 관문 인정표 행 대조, doctor·conformance.
 - 없는 것: 실제 MCP Gateway·Broker. 지금 실행할 수 있는 도구는 Mock Broker의 합성 도구뿐이다.
 - 관문 인정표 행은 PC마다 git 제외 위치에 있고, 맞는 행이 없으면 실행을 거부한다(fail-closed). 검사와 한계는 각 change의 로컬 증거 기록(git 제외 `artifacts/<id>/verification.md`)을 따른다.
 
 ## 방향
 
-목표·비목표·단계·보류 조건·개발 운영은 [product](docs/specs/product.md)가 소유한다. 다음 단계는 정비(의존성 갱신·재관문 자동화)이고, 그 뒤 합성 MCP Gateway(M2)를 만든다.
+목표·비목표·단계·보류 조건·개발 운영은 [product](docs/specs/product.md)가 소유한다. 다음 단계는 합성 MCP Gateway(M2)다.
 
 ## 개발 문서
 
@@ -22,6 +22,7 @@ Rust로 개발하는 로컬 Code Mode Gateway다. Claude Code와 Codex에서 기
 | [ipc-protocol](docs/specs/ipc-protocol.md) | IPC v1·실행 상태·P0 상한·오류 계약 |
 | [native-gate](docs/specs/native-gate.md) | Windows Native 관문: 지원 조건·관문 인정표 행·Host 강등·Worker 격리·남은 위험 |
 | [run-code](docs/specs/run-code.md) | `run-code` 실행 경로·Worker JS 표면·Mock Broker 인가·Host 중계 |
+| [regate](docs/specs/regate.md) | 재관문 절차·`scripts/regate.ps1` 단계·행 초안 규칙·드라이브 변경 시험 |
 | [decisions](docs/specs/decisions.md) | 사용자 설계 결정 D-1–D-12 |
 
 진행 중인 change의 ID와 intent·spec·plan 경로는 devflow `change-check <stage>`가 알려 준다. 끝난 change는 `docs/changes/<id>/`에 intent·spec·plan만 이력으로 남고, 종료 요약은 Git 이력에 있다.
