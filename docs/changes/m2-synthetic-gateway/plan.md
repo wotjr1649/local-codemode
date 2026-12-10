@@ -1,6 +1,6 @@
 # Plan: M2 synthetic Gateway, first change
 
-Status: approved 2026-12-11 by owner (chat); sha256 d88228786685e5e820b1fc27729c27e0e7fbd514661bec4181aa1ede3faebd9d
+Status: approved 2026-12-11 by owner (chat); sha256 9403f99a4491c8fdd785541a630618df1664a5a5ec477ca12d62baf634b81ddb
 
 ## Goal
 
@@ -25,12 +25,13 @@ exit 0; no test reads a golden vector before task 11 records the owner's approva
    `tests/lifecycle.rs` with test roots under `target/gateway/test-roots/` (AC-10). In-process tests use the seam only; only
    disposable Gateway processes join a real Job.
 5. I/O guard (R7): `src/guard.rs` (framing, byte counting, line deadlines, admission slots, control window, output write
-   deadline, the message-class table, the 40-message output queue, late-reply discarding, bounded in-memory pipes to rmcp);
+   deadline, the message-class table, the 40-message output queue, the 32-notification outside-request queue, late-reply discarding, raw receipt evidence for
+   task 10, bounded in-memory pipes to rmcp);
    `tests/guard.rs` (AC-5 framing, class, admission, cancellation and capacity rows).
 6. Broker and send boundary (R5): `src/broker.rs` (`Registration`, `Principal`, `Target`, `decide`), the single downstream
    send function with per-method counters; `tests/broker.rs` (AC-4). Written fresh: the cli Mock Broker stays inside
    cli until change 2, and the Gateway must not depend on cli.
-7. synth (R6 catalog): `synth/src/main.rs`, `synth/src/tools.rs`, `--legacy-only`; synth unit tests.
+7. synth (R6 catalog): `synth/src/lib.rs`, `synth/src/main.rs`, `synth/src/tools.rs`, `--legacy-only`; `synth/tests/`.
 8. MCP server and tools (R3, R4): `src/server.rs` (`ServerHandler`, the two revisions, per-request identity),
    `src/tools.rs` (G tools, H list and call, text sanitizing, cache hints, denial table); `tests/modes.rs` (AC-3, AC-7).
 9. Budgets (R7): `src/budget.rs` (per-request counters, notification windows, `MetadataChanged`); `tests/budgets.rs` (AC-5).
@@ -108,8 +109,9 @@ code and before the PR.
 
 - rmcp's API cannot express a rule (for example the per-request identity check or the revision override): stop that
   task and revise the spec, which then needs re-approval and re-audit. No SDK patch and no workaround outside the spec.
-- The guard and rmcp disagree on framing: the guard is authoritative; a message rmcp rejects after the guard passed it
-  is a test failure to fix in the guard, not a relaxed limit.
+- The guard and rmcp disagree on framing or limits: the guard is authoritative; a badly framed or oversized message rmcp
+  rejects after the guard passed it is a test failure to fix in the guard, not a relaxed limit. A validly framed complete
+  reply the SDK cannot decode is not such a case: R8 makes it `UnsupportedFeature` with `response_received`.
 - The Host's own Job forbids nesting, so the Gateway cannot join its Job: synth never starts (R6); doctor and the smoke
   report it, and the owner decides.
 - A Tokio stdin read blocks shutdown: R6 ends by process exit; AC-10 proves the bound with stdin kept open.

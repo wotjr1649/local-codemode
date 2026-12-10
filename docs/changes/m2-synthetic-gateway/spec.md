@@ -1,6 +1,6 @@
 # Spec: M2 synthetic Gateway, first change
 
-Status: approved 2026-12-11 by owner (chat); sha256 1e5017debb8f8d0748529edc60d61f469e9a581834d475dadd09053fcf8115c7
+Status: approved 2026-12-11 by owner (chat); sha256 56e5d187227aad990f887ffb70223e5ef976fbeec90b710d654342edcdf82d46
 
 ## Goal
 
@@ -95,6 +95,10 @@ the repository root found by R2; "send start" is the moment the Gateway begins w
 - Descriptions and titles are untrusted text: control characters other than newline are removed and each is cut to
   1,024 characters with a marker. They grant nothing.
 - Host-facing list responses carry the most conservative cache hints the session revision defines (TTL 0, private).
+- In H, a tool whose definition the Host session's revision cannot express (for example a non-object `outputSchema` root
+  for a 2025-11-25 Host) is left out of that tools/list response and counted; the SDK never strips it silently. G search
+  and definition lookup are unaffected, since they return definitions as application JSON. A direct H call to such a tool
+  is decided like any other call (R5) and its result follows R8; no metadata is kept between requests for it.
 - Resources and prompts are not advertised; their methods get JSON-RPC `-32601`.
 
 Denial is indistinguishable per route (no existence oracle):
@@ -123,7 +127,8 @@ Denial is indistinguishable per route (no existence oracle):
 ### R6. Synthetic server, child supervision and the downstream connection
 
 - synth is our own fixed code. It reads no files, opens no network, starts no process and reads no environment variable.
-  It takes no argument, except `--legacy-only` (serve only 2025-11-25), which only tests use. Catalog:
+  It takes no argument, except `--legacy-only` (serve only 2025-11-25, and answer `server/discover` with JSON-RPC `-32601`
+  as a server of that revision does), which only tests use. Catalog:
 
 | tool_id | Behavior |
 |---|---|
@@ -131,17 +136,17 @@ Denial is indistinguishable per route (no existence oracle):
 | `annotated` | as `echo`, with annotation `readOnlyHint: true` |
 | `blocks` | fixed text, image (PNG), audio (WAV), resource link and embedded resource blocks in that order, each with `_meta` |
 | `fail` | `isError: true` with one text block |
-| `rpc-error` | a JSON-RPC error (code `-32000`, a fixed message containing a canary string) instead of a result |
+| `rpc-error {code?}` | a JSON-RPC error instead of a result: code `-32000` by default or `-32002` when asked, a fixed message containing a canary string |
 | `scalar` | `structuredContent` that is a JSON number (not an object) |
 | `slow` | answers after 7 s |
 | `big` | one text block of 1 MiB + 1 byte |
 | `medium` | one text block of 200,000 ASCII characters (Host output-limit observation) |
-| `notify` | sends `notifications/tools/list_changed`, then answers as `echo` |
+| `notify` | sends `notifications/tools/list_changed`, then answers as `echo` (under 2026-07-28, where list changes need a subscription, this is a deliberate fault injection) |
 | `notify-during {bytes}` | before answering, sends log notifications totalling `bytes` (at most 2 MiB) |
 | `notify-after {count}` | answers as `echo`, then sends `count` (1–64) log notifications |
 | `forge` | a result whose `_meta` carries the Gateway origin key of R8 |
 | `input-required` | under 2026-07-28, an additional-input reply instead of a result; under `--legacy-only`, a fixed tool error |
-| `task` | under 2026-07-28, a task reply instead of a result; under `--legacy-only`, a fixed tool error |
+| `task` | under 2026-07-28, a task reply instead of a result; rmcp delivers it only to a client that declared tasks, so against the Gateway (which declares none) it arrives as JSON-RPC `-32021`; under `--legacy-only`, a fixed tool error. The Gateway's handling of a task reply that arrives anyway is tested with a scripted peer |
 
   Every synth tools/list response carries a positive cache TTL hint (3,600 s), so tests can show it is ignored.
 - Job: at `serve` start, before any child exists, the Gateway creates a Job object with
@@ -210,8 +215,9 @@ what the guard admits. The SDK line limits are set as well but are not the enfor
   outside-request window below (it never completes or changes another request; ids are never reused in a process);
   a notification goes to rmcp under the rules here; a request from synth closes the synth connection (the Gateway serves
   no downstream-initiated requests).
-- Downstream notifications outside a request: at most 32 messages and 1 MiB per fixed 5 s window plus a queue of 32;
-  excess or a parse violation closes the synth connection. A `tools/list_changed` during a request ends it with
+- Downstream notifications outside a request: at most 32 messages and 1 MiB per fixed 5 s window, and at most 32 held in
+  the guard's own queue; the guard's ownership ends when it writes a line into the in-memory pipe to rmcp, which is bounded
+  in bytes. Excess in the window or the queue, or a parse violation, closes the synth connection. A `tools/list_changed` during a request ends it with
   `MetadataChanged`; nothing is fetched again inside that request.
 - No cache: tool metadata lives only inside the request that fetched it. Every search, definition and H list sends a new
   downstream tools/list; a failed fetch is an error, never older metadata.
@@ -230,7 +236,11 @@ what the guard admits. The SDK line limits are set as well but are not the enfor
   into a generic error. An additional-input reply, a task reply or any other complete reply becomes `UnsupportedFeature`
   with `call_state: response_received`; the Gateway sends no follow-up request, polls nothing, elicits nothing and does
   not retry.
-- Downstream JSON-RPC errors in H stay JSON-RPC errors: same `code`, a fixed message "downstream error", and
+- Receipt is decided by the guard's view of the raw reply, not by SDK decoding: a complete reply whose id matches the
+  in-flight call counts as received even when the SDK cannot decode it, and then becomes `UnsupportedFeature` with
+  `response_received`.
+- Downstream JSON-RPC errors in H stay JSON-RPC errors: same `code` (except a code mapping the Host revision defines, listed
+  in the approved revision difference list, such as `-32002` to `-32602` for 2026-07-28), a fixed message "downstream error", and
   `data: {"codemode": {"error": "DownstreamError", "call_state": "response_received"}}`. The downstream message and data are
   dropped. In G, a downstream JSON-RPC error during a tools/list becomes a `DownstreamError` result.
 - A Gateway-originated result has `isError: true`, one text block with the fixed message of its code,
@@ -282,7 +292,8 @@ as `invalid_records`, and no text from it is printed. It reads no Host settings 
   a temporary name and renamed). Fields, all from closed sets or validated forms: profile name (R2 form), mode, Host
   category (`claude-code`, `codex`, `other` or `absent`), client version when it matches `[0-9][0-9A-Za-z.+-]{0,31}` else
   `invalid`, negotiated Host and synth revisions (one of the two or `none`), hint result, Job result, and counters per
-  method (`initialize`, `ping`, `tools/list`, `tools/call`, `other`), per R8 code, and of late replies. Never arguments, results,
+  method (`initialize`, `ping`, `tools/list`, `tools/call`, `other`), per R8 code, of late replies and of tools left out as
+  unexpressible (R4). Never arguments, results,
   descriptions, peer messages, environment values or raw client strings. A failed write prints one fixed stderr line and
   changes nothing else.
 - Smoke (owner-run, synthetic only): each Host in G and in H with a session-scoped registration (Claude Code
@@ -316,8 +327,8 @@ child supervision R6 requires. Each test uses only the fixed synth catalog and f
 | AC-2 Image isolation | Independent Release rebuilds at the final candidate (plan) | Base `3f7bff4` and the final commit | `codemode.exe` and `codemode-worker.exe` SHA-256 equal; no diff in the core paths | Comparing a reused artifact; running either image; hashes in tracked files |
 | AC-3 Mode, profile, identity, doctor | `settings.rs`, `modes.rs`, `doctor.rs` | Valid and invalid settings; G and H profiles; the env table of R3; client name match, mismatch on the first and on a later request, absent where allowed, missing where required, both revisions; doctor with a newer record of another profile, no matching record, a matching record with no negotiation, and malformed, oversized and reparse-point record files | G lists the three tools, H only allowed tools; refusals and `UNVERIFIED` as R3; doctor reports only the matching negotiated observation or `UNVERIFIED`, and counts the bad files without printing their text | Mode, Host or allow taken from arguments, env or cwd |
 | AC-4 Authorization | `broker.rs` | No servers; empty allow; unknown and denied tools on every R4 route | R4 denial table; synth start count and downstream list and call counts 0 where R5 says so | Any synth start or downstream message without `Allow`; a response that differs between unknown and denied |
-| AC-5 Bounds | `guard.rs`, `budgets.rs` | Oversize, incomplete, unparsable lines on each pipe; every Host message class of R7 and a Host response; a request from synth; 33 and 34 concurrent requests; all slots full with repeated refusals and a stopped stdout reader; cancels for waiting, active and delivering requests and repeated cancels; 33 control messages in a window; `slow`, `big`, `notify`, `notify-during` at 1 MiB and above, `notify-after` 32 and 33; 32 and 33 downstream messages | Session end or synth closed latch per R7; `Busy`; `-32601` from the guard; retained messages never above the R7 capacities; `Timeout` with `outcome_unknown`; `ResourceLimitExceeded`; `MetadataChanged`; exact boundaries pass | Truncated success; retry; synth restart; a second fetch hidden by a cache |
-| AC-6 Preservation and generations | `results.rs`, `generations.rs`, approved vectors | `blocks`, `fail`, `rpc-error`, `scalar`, `forge`, `input-required`, `task`, `slow` with a deadline and with a Host cancel followed by its late reply, absent and null fields; four revision combinations; a third revision; synth TTL 3,600 and a second search after the connection closed | JSON-equal pass-through within R8; R8 error shapes and states, one downstream send per call and no follow-up; late replies discarded and counted; vector hashes equal the approved list; unsupported revision refused; second search sends again or fails | Downstream messages or canaries in Gateway output, records or stderr; silent conversion; stale metadata |
+| AC-5 Bounds | `guard.rs`, `budgets.rs` | Oversize, incomplete, unparsable lines on each pipe; every Host message class of R7 and a Host response; a request from synth; 33 and 34 concurrent requests; all slots full with repeated refusals and a stopped stdout reader; cancels for waiting, active and delivering requests and repeated cancels; 33 control messages in a window; `slow`, `big`, `notify`, `notify-during` at 1 MiB and above, `notify-after` 32 and 33; 32 and 33 queued outside-request notifications with rmcp's reader paused across a window boundary; 32 and 33 downstream messages | Session end or synth closed latch per R7; `Busy`; `-32601` from the guard; retained messages never above the R7 capacities; `Timeout` with `outcome_unknown`; `ResourceLimitExceeded`; `MetadataChanged`; exact boundaries pass | Truncated success; retry; synth restart; a second fetch hidden by a cache |
+| AC-6 Preservation and generations | `results.rs`, `generations.rs`, approved vectors | `blocks`, `fail`, `rpc-error` with `-32000` and `-32002`, `scalar`, `forge`, `input-required`, `task` (and a scripted peer sending a task reply and an undecodable complete reply), a tool with a non-object `outputSchema` for a 2025-11-25 Host (scripted peer), `slow` with a deadline and with a Host cancel followed by its late reply, absent and null fields; four revision combinations; a third revision; synth TTL 3,600 and a second search after the connection closed | JSON-equal pass-through within R8; R8 error shapes and states, one downstream send per call and no follow-up; late replies discarded and counted; vector hashes equal the approved list; unsupported revision refused; second search sends again or fails | Downstream messages or canaries in Gateway output, records or stderr; silent conversion; stale metadata |
 | AC-7 `run_code` unavailable | `modes.rs` | `run_code` in G, before and after synth started | `UnsupportedFeature` | Worker, child process or downstream message |
 | AC-8 Host smoke | Owner-run R11 smoke | Both Hosts, G and H | Observations recorded in ignored evidence | Real servers, credentials or global Host settings changes |
 | AC-9 Checks | AGENTS.md commands; the same three for the Gateway workspace; pre-commit hook | Branch head | All exit 0 | `--no-verify` |
