@@ -1,8 +1,8 @@
 # IPC v1·실행 상태·결과 계약
 
-- 출처: foundation spec-10 §5–§7 가운데 B-02(2026-12-04 PASS, C-03·C-04)와 B-03b의 conformance 프로필(C-03), 프레임 메모리 회귀(C-11)로 `codemode-protocol`과 sandbox 정책에 구현된 순수 계약이다. 2026-12-05 재기준화 때 옮겼다.
-- 이 문서는 Worker 프레임·메시지·실행 상태·오류의 형식과 P0 상한 값을 소유한다. Windows pipe 배치·Ready 관측은 [native-gate](native-gate.md)가, Native 감독은 [native-gate spec](../changes/archive/native-gate/spec.md)이, Gateway/Broker 예산과 외부 호출 처리는 해당 후속 change spec이 소유한다. 결정 배경은 [decisions](decisions.md)다.
-- 미증명: P0 값과 Ready·Reaped 조건, Job 기반 집행의 OS 강제(Native 관문), JavaScript payload와 ToolCall 중계의 Native 실행(run-code-slice C-17), 실제 MCP Broker의 외부 호출 처리. B-02 구현에서 run_id 결합은 이름 대조뿐이고(실제 pipe·프로세스 결합은 native-gate), JSON-RPC 오류는 code만 호출 보고에 남으며, 취소와 경쟁해 버린 ToolCall은 `calls`에 나타나지 않는다. fake backend 결과는 OS 증거가 아니다.
+- 출처: `codemode-protocol`과 sandbox 정책에 구현된 순수 계약이다. codec 검사([C-03](conformance.md#c-03), conformance 프로필 포함), 정책 검사([C-04](conformance.md#c-04)), 프레임 메모리 회귀([C-11](conformance.md#c-11))가 이 계약을 확인한다.
+- 이 문서는 Worker 프레임·메시지·실행 상태·오류의 형식과 P0 상한 값을 소유한다. Windows pipe 배치·Ready 관측은 [native-gate](native-gate.md)가, Native 생성·감독은 [native-gate §6](native-gate.md#6-생성감독)이, conformance case와 명령은 [conformance](conformance.md)가, Gateway/Broker 예산과 외부 호출 처리는 해당 후속 change spec이 소유한다. 결정 배경은 [decisions](decisions.md)다.
+- 증명 범위: P0 값의 OS 강제와 Ready·Reaped 조건, Job 기반 집행은 Native 관문이 판정한다. 관문 인정표 행은 그 행의 키와 관문(N-01–N-09)으로 관측한 조합만 인정하며, 그 밖의 키·조합에는 아무것도 인정하지 않는다([native-gate §4](native-gate.md#4-기능-인정)). JavaScript payload와 ToolCall 중계의 Native 실행은 고정 fixture 7개([run-code §6](run-code.md#6-고정-fixture와-기대))까지만 확인 대상이다. 실제 MCP Broker의 외부 호출 처리는 구현되지 않았고 어떤 행도 이를 증명하지 않는다. 판정 결과는 증거 기록에 둔다. 현재 구현에서 run_id 결합은 이름 대조뿐이고(실제 pipe·프로세스 결합은 native-gate), JSON-RPC 오류는 code만 호출 보고에 남으며, 취소와 경쟁해 버린 ToolCall은 `calls`에 나타나지 않는다. fake backend 결과는 OS 증거가 아니다.
 
 ## 1. 실행 상태
 
@@ -23,11 +23,11 @@ Worker가 보낸 Hello/Ready는 버전·생존 확인만 한다. Host는 자기 
 
 프레임은 4바이트 big-endian 길이와 해당 길이의 UTF-8 JSON으로 한다. 최대 길이를 검증한 뒤에만 버퍼를 확보한다. 객체의 중복 key·알 수 없는 필드/메시지·비정상 UTF-8·불완전/과대 프레임·깊이 초과·버전 불일치·역순·중복 request ID·다른 run ID는 거부하고 종료한다. 길이 제한 외 JSON 깊이는 32, 누적 수신 바이트도 제한한다. 메시지당 처리 후 상태 전이를 확인한다.
 
-공통 envelope는 `version=1`, `run_id`, `seq`, `kind`, `body`다. 각 송신 방향 seq는 0부터 정확히 1씩 증가한다. JSON 깊이 32는 envelope를 포함한 프레임 전체 기준이다. 메시지는 Worker `Hello`, Host `Start`, Worker `ToolCall`/`Result`, Host `ToolResult`/`Cancel`, 양방향 `Error`다. Hello는 한 번, Start는 Ready 이후 한 번, terminal Result/Error는 한 번이다. Native 관문 단계(M0)에서는 ToolCall이 금지이며 받으면 `VerificationFailed`다. P0 `run-code`(run-code-slice)에서는 ToolCall을 실행마다 32회까지 허용하고, Worker는 Start 하나, 기다리는 call_id의 ToolResult(최대 32), Cancel 하나만 이 순서로 받으며 그 밖의 프레임은 `VerificationFailed`다. 호출 ID는 실행 내 유일하며 한도·큐를 소모한다. 종료 이후 응답·EOF·잘린 프레임은 성공으로 해석하지 않는다. Host crash에 대한 정리는 IPC EOF만 의존하지 않는다.
+공통 envelope는 `version=1`, `run_id`, `seq`, `kind`, `body`다. 각 송신 방향 seq는 0부터 정확히 1씩 증가한다. JSON 깊이 32는 envelope를 포함한 프레임 전체 기준이다. 메시지는 Worker `Hello`, Host `Start`, Worker `ToolCall`/`Result`, Host `ToolResult`/`Cancel`, 양방향 `Error`다. Hello는 한 번, Start는 Ready 이후 한 번, terminal Result/Error는 한 번이다. Native 관문 단계(M0)에서는 ToolCall이 금지이며 받으면 `VerificationFailed`다. P0 `run-code`([run-code](run-code.md))에서는 ToolCall을 실행마다 32회까지 허용하고, Worker는 Start 하나, 기다리는 call_id의 ToolResult(최대 32), Cancel 하나만 이 순서로 받으며 그 밖의 프레임은 `VerificationFailed`다. 호출 ID는 실행 내 유일하며 한도·큐를 소모한다. 종료 이후 응답·EOF·잘린 프레임은 성공으로 해석하지 않는다. Host crash에 대한 정리는 IPC EOF만 의존하지 않는다.
 
 ## 3. P0 상한
 
-다음 값은 **초기 제품 프로필 P0 제안**이며([D-4](decisions.md#d-4) 시험 정책도 같은 값을 쓴다) 성능 보장이나 SDK가 제공하는 기능이라는 주장이 아니다. native-gate plan에서 소스/API에 근거한 강제 수단과 고정 Worker 시험 설계를 확정하고 Native 관문에서 실제 강제를 검증한다. 강제 불가면 관문을 통과하지 못한다. 값 변경은 프로필 개정·관련 증거 재검토 대상이다. 모델/Worker가 값을 늘리거나 0/무제한으로 바꿀 수 없다.
+다음 값은 **초기 제품 프로필 P0 제안**이며([D-4](decisions.md#d-4) 시험 정책도 같은 값을 쓴다) 성능 보장이나 SDK가 제공하는 기능이라는 주장이 아니다. 소스/API에 근거한 강제 수단은 [native-gate](native-gate.md)가, 고정 Worker 시험은 [conformance](conformance.md)가 정하며 Native 관문에서 실제 강제를 검증한다. 강제 불가면 관문을 통과하지 못한다. 값 변경은 프로필 개정·관련 증거 재검토 대상이다. 모델/Worker가 값을 늘리거나 0/무제한으로 바꿀 수 없다.
 
 | 항목 | P0 상한 | 집행/판정 |
 |---|---:|---|
@@ -43,7 +43,7 @@ Worker가 보낸 Hello/Ready는 버전·생존 확인만 한다. Host는 자기 
 | Worker 프로세스 수 | 1 | Worker 전용 Job 활성 프로세스 1로 OS가 생성 제한(외부 Job 2는 보조); 간접 생성 별도 차단 |
 | 도구 요청 / 큐 / 동시 Worker | 32 / 32 / 1 | Host admission; M0 도구 수는 0, P0 `run-code`는 32; 초과는 즉시 거부. native-gate `concurrent-isolation`의 conformance 전용 프로필만 동시 Worker 2(다른 값은 같음, [D-6](decisions.md#d-6)) |
 
-유휴 IPC의 느린 전송도 준비/실행 deadline을 넘길 수 없다. 무한한 프레임/작은 로그/알림도 누계와 시간을 소모한다. Host/다운스트림 브리지 메모리는 유한 큐·프레임·결과 상한으로 제한하며 Worker의 128 MiB에 포함됐다고 주장하지 않는다. 여러 Host 프로세스의 전역 동시성·외부 서버 메모리까지 한 프로세스 상한이 보장하지 않는다. 4/8/16 동시성은 별도 명시된 시험 프로필에서 검증하고 제품 프로필을 묵시적으로 확장하지 않는다. B-02 측정에서 1 MiB 프레임 decode의 Host 힙 증폭은 보존 용량 기준 최대 약 x16.5였다(할당기 오버헤드·decode 사본 제외). P0는 노드 수 상한을 두지 않고 이 증폭을 Host 브리지 메모리 계획에 포함하며, 측정 회귀 검사로 x24 미만을 유지한다.
+유휴 IPC의 느린 전송도 준비/실행 deadline을 넘길 수 없다. 무한한 프레임/작은 로그/알림도 누계와 시간을 소모한다. Host/다운스트림 브리지 메모리는 유한 큐·프레임·결과 상한으로 제한하며 Worker의 128 MiB에 포함됐다고 주장하지 않는다. 여러 Host 프로세스의 전역 동시성·외부 서버 메모리까지 한 프로세스 상한이 보장하지 않는다. 4/8/16 동시성은 별도 명시된 시험 프로필에서 검증하고 제품 프로필을 묵시적으로 확장하지 않는다. 프레임 codec 구현 때 측정한 1 MiB 프레임 decode의 Host 힙 증폭은 보존 용량 기준 최대 약 x16.5였다(할당기 오버헤드·decode 사본 제외). P0는 노드 수 상한을 두지 않고 이 증폭을 Host 브리지 메모리 계획에 포함하며, 측정 회귀 검사([C-11](conformance.md#c-11))로 x24 미만을 유지한다.
 
 ## 4. 메시지 본문과 상관관계
 
@@ -59,7 +59,7 @@ Worker가 보낸 Hello/Ready는 버전·생존 확인만 한다. Host는 자기 
 | Cancel / H→W | `{reason:"user"\|"deadline"\|"shutdown"\|"violation"}`. 해당 run 전체 대상, 개별 도구 취소 통지는 Host가 별도 관리 |
 | Error / 양방향 | ErrorBody는 `{code:ErrorCode, stage:string, message:string}`. stage는 위 상태 이름, message는 가린 UTF-8 최대 1 KiB. code는 §5의 닫힌 오류 목록이며 Worker는 자신의 입력/Runtime/자원 실패만 보고할 수 있음 |
 
-`McpToolResult`는 협상 버전의 `content`와 선택 필드 `structuredContent`/`isError`/`_meta`를 손실 없이 보존한 객체다. ContentBlock은 해당 버전의 text/image/audio/resource_link/embedded resource 등을 구분하는 닫힌 union이다. JSON-RPC 오류는 tool isError로 바꾸지 않고 `{status:"response_received", rpc_error:{code:integer,message:string,data?:Json}}`라는 CallOutcome 분기로 운반한다. message/data는 가린 값이며 원격 오류 분류로도 보존한다. 미지원 버전/종류는 [foundation spec §9](../changes/archive/local-codemode-foundation/spec.md#9-mcp-및-제한-javascript의-단계별-기능)에 따라 명시 오류다. resource 도구 결과 보존은 resources/read 지원 선언이나 URI 자동 fetch를 뜻하지 않는다.
+`McpToolResult`는 협상 버전의 `content`와 선택 필드 `structuredContent`/`isError`/`_meta`를 손실 없이 보존한 객체다. ContentBlock은 해당 버전의 text/image/audio/resource_link/embedded resource 등을 구분하는 닫힌 union이다. JSON-RPC 오류는 tool isError로 바꾸지 않고 `{status:"response_received", rpc_error:{code:integer,message:string,data?:Json}}`라는 CallOutcome 분기로 운반한다. message/data는 가린 값이며 원격 오류 분류로도 보존한다. 미지원 버전/종류는 [gateway §5](gateway.md)의 단계별 기능에 따라 명시 오류다. resource 도구 결과 보존은 resources/read 지원 선언이나 URI 자동 fetch를 뜻하지 않는다.
 
 활성 호출 map은 Host가 실제 pipe/run과 call_id를 결합해 소유한다. 여러 호출의 ToolResult는 역순 도착해도 call_id에 귀속한다. 미발행 ID·중복 응답은 프로토콜 위반이며 한 번 완료된 호출을 재완료하지 않는다. Worker의 Result/Error가 활성 호출 중 도착하면 성공을 거부하고 Stopping으로 전환해 각 외부 호출의 확정/불명 상태를 수집한다. 취소 이후 늦은 결과는 Host의 증거 상태만 갱신하고 Worker에 전달하거나 실행을 성공으로 바꾸지 않는다. Error/Cancel 자체에 응답을 요구하는 루프는 없다.
 

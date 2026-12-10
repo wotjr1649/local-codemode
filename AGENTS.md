@@ -8,7 +8,7 @@ Lasting contracts live in docs/specs/, one flat file per contract.
 | --- | --- |
 | Any change | The `docs/changes/<id>/` folder the request or branch names; follow its approved intent/spec/plan |
 | Crates, dependencies, Git, evidence | [workspace](docs/specs/workspace.md) |
-| Windows isolation, gate rows, regate | [native-gate](docs/specs/native-gate.md), [regate](docs/specs/regate.md) |
+| Windows isolation, gate rows, regate | [native-gate](docs/specs/native-gate.md), [conformance](docs/specs/conformance.md), [regate](docs/specs/regate.md) |
 | `run-code`, Broker, IPC | [run-code](docs/specs/run-code.md), [ipc-protocol](docs/specs/ipc-protocol.md) |
 | Scope, stages, decisions | [product](docs/specs/product.md), [decisions](docs/specs/decisions.md) |
 

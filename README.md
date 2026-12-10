@@ -21,7 +21,8 @@ Rust로 개발하는 로컬 Code Mode Gateway다. Claude Code와 Codex에서 기
 | [workspace](docs/specs/workspace.md) | Rust 패키지·빌드·Git·Host 지침 연결 |
 | [ipc-protocol](docs/specs/ipc-protocol.md) | IPC v1·실행 상태·P0 상한·오류 계약 |
 | [native-gate](docs/specs/native-gate.md) | Windows Native 관문: 지원 조건·관문 인정표 행·Host 강등·Worker 격리·남은 위험 |
-| [run-code](docs/specs/run-code.md) | `run-code` 실행 경로·Worker JS 표면·Mock Broker 인가·Host 중계 |
+| [conformance](docs/specs/conformance.md) | Native conformance case·명령(C-nn)·판정·N-08 관측기·회귀 규칙 |
+| [run-code](docs/specs/run-code.md) | `run-code` 실행 경로·Worker JS 표면·Mock Broker 인가·Host 중계·고정 fixture 기대·알려진 한계 |
 | [regate](docs/specs/regate.md) | 재관문 절차·`scripts/regate.ps1` 단계·행 초안 규칙·드라이브 변경 시험 |
 | [decisions](docs/specs/decisions.md) | 사용자 설계 결정 D-1–D-12 |
 

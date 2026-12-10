@@ -1,8 +1,8 @@
 # run-code 실행 계약
 
-이 문서는 `run-code` 실행 경로, Worker JS 표면, Mock Broker 등록·인가와 Host 중계를 소유한다. 절 번호는 `run-code-slice` spec §2–§5와 같다. IPC 형식·공통 상태·오류·P0 상한은 [ipc-protocol](ipc-protocol.md), Native 지원·Ready·관문 행·잠금·격리와 남은 위험은 [native-gate](native-gate.md)를 따른다. 엔진 고정·의존 경계·빌드 강화는 [workspace §2](workspace.md#2-cargo와-패키지-경계)와 [D-8](decisions.md#d-8)을 따른다.
+이 문서는 `run-code` 실행 경로, Worker JS 표면, Mock Broker 등록·인가와 Host 중계를 소유한다. 코드 주석은 이 문서의 절 번호 §2–§5를 인용한다. IPC 형식·공통 상태·오류·P0 상한은 [ipc-protocol](ipc-protocol.md), Native 지원·Ready·관문 행·잠금·격리와 남은 위험은 [native-gate](native-gate.md)를 따른다. 엔진 고정·의존 경계·빌드 강화는 [workspace §2](workspace.md#2-cargo와-패키지-경계)와 [D-8](decisions.md#d-8)을 따른다.
 
-실행 검증 범위는 검토된 고정 자체 작성 fixture `echo`·`deny`·`memory`·`cpu`·`surface`·`throw`·`wait` 7개뿐이다. 일반 경로의 존재나 P0 Ready는 다른 실제 JS·모델이 생성한 JS의 실행 허가가 아니다. 생성 JS는 소유자의 별도 범위 결정 전까지 범위 밖이다([native-gate intent](../changes/archive/native-gate/intent.md) E-07, [관문 계약 §4](native-gate.md#4-기능-인정), [AGENTS.md](../../AGENTS.md)). 실제 MCP 서버·네트워크·인증·자격 증명, MCP Gateway stdio·`search_tools`·`get_tool_definition`, H 모드, 요청 간 캐시·Worker 재사용·동시 Worker 2개 이상, Promise 기반 `tools.call`·모듈·타이머, text 외 content 블록 왕복은 범위 밖이다. 검증 결과·관측·이력은 change spec과 증거 기록에 둔다.
+실행 검증 범위는 검토된 고정 자체 작성 fixture `echo`·`deny`·`memory`·`cpu`·`surface`·`throw`·`wait` 7개뿐이다. 일반 경로의 존재나 P0 Ready는 다른 실제 JS·모델이 생성한 JS의 실행 허가가 아니다. 생성 JS는 소유자의 별도 범위 결정 전까지 범위 밖이다([E-07](native-gate.md#e-07), [관문 계약 §4](native-gate.md#4-기능-인정), [AGENTS.md](../../AGENTS.md)). 각 fixture의 기대는 §6이다. 실제 MCP 서버·네트워크·인증·자격 증명, MCP Gateway stdio·`search_tools`·`get_tool_definition`, H 모드, 요청 간 캐시·Worker 재사용·동시 Worker 2개 이상, Promise 기반 `tools.call`·모듈·타이머, text 외 content 블록 왕복은 범위 밖이다. 검증 결과·관측·이력은 change spec과 증거 기록에 둔다.
 
 ## 2. 실행 경로
 
@@ -39,3 +39,31 @@
 - `Backend::bridge(&mut self, process)`의 기본값은 아무것도 하지 않는 것이다. `run_bridged`만 Start 전에 불러 그 Worker의 출력 읽기를 중계용으로 바꾼다. 막힌 읽기는 콘솔 제어 신호면 `TimedOut`, 출력 예산 위반이면 `QuotaExceeded`로 깬다. 채널이 끊겼을 때도 EOF를 돌려주기 전에 같은 깨움 조건을 한 번 본다. 예산을 넘긴 배출은 위반을 표시한 뒤에야 송신 쪽을 닫으므로 이때 읽기는 EOF가 아닌 `QuotaExceeded`를 보고, 실행은 `ResourceLimitExceeded`로 실패한다([ipc-protocol §3·§5](ipc-protocol.md#3-p0-상한)). fixture·conformance 읽기는 부르지 않아 동작이 바뀌지 않는다.
 - `Sandbox::run_bridged(ready, session, payload, frames, broker)`는 `run`과 같은 거부 조건(fixture 정책·conformance 세션)을 쓴다. Start를 `send`한 뒤 실행 deadline까지 `frames`를 읽어 `session.receive`에 넘긴다.
 - ToolCall이면 §4의 인가를 거쳐 `broker`를 부르고 `session.tool_result`의 프레임을 `write`한다. terminal 메시지나 EOF 뒤에는 `supervise`로 종료를 기다린다. deadline·신호는 기존 Cancel 경로로 가고, 프로토콜 위반은 `session.fail`과 정지·회수 순서로 이어진다. EOF 자체를 정상 결과로 보지 않으며 최종 결과는 §2와 [ipc-protocol](ipc-protocol.md#5-오류와-결과-상태)을 따른다.
+
+## 6. 고정 fixture와 기대
+
+- 대상은 `crates/codemode-cli/tests/fixtures/run-code/ID.js`의 고정 ID 7개뿐이다. 호출 형식과 선행 조건은 [C-17](conformance.md#c-17)이다. 다른 파일·실제 JS·모델이 생성한 JS에는 쓰지 않는다([E-07](native-gate.md#e-07)).
+- 실행 전에 그 fixture의 SHA-256을 증거에 기록한다.
+- 관문 행을 쓰기 전의 `echo`는 `rejected`·`MissingCapability`·stage `Probed`이고 Worker를 만들지 않으며 exit 1이어야 한다.
+
+| ID | 기대 |
+|---|---|
+| `echo` | `completed`, cleanup `verified`, value에 echo 결과(합성 인자 `synthetic` 포함), calls는 `call_id` 0의 `response_received` 하나, exit 0 |
+| `deny` | `completed`, `verified`, value `["AuthorizationDenied"×3]`, calls 0–2 셋 모두 `not_dispatched`, exit 0 |
+| `memory` / `cpu` | `failed`, `ResourceLimitExceeded`, stage `Running`, `verified`, exit 1. `cpu`는 Start 뒤 5초 안 |
+| `surface` | `completed`, `verified`, exit 0. value는 탐침이 하나 이상인 객체이고 모든 탐침 값이 정확히 `"undefined"`다(하나라도 다르거나 탐침이 없으면 FAIL) |
+| `throw` | `failed`, `RuntimeError`, `verified`, exit 1 |
+| `wait` | `completed`, `verified`, value `"waited"`, calls `[]`, exit 0. 2500 ms 바쁜 대기로 엔진 4초 중단·Host 5초 deadline 안이며 다른 API를 쓰지 않는다 |
+
+- **경계 fixture:** 결과 코드는 하나로 고정한다. 깊은 재귀는 `RuntimeError`, 거대 문자열·배열 할당은 `ResourceLimitExceeded`, 정규식 파국적 backtracking은 interrupt에 의한 `ResourceLimitExceeded`, 순환 객체 직렬화는 `RuntimeError`이고, 유한 횟수의 예외 폭주(throw/catch 반복)는 정상 완료한다. 어느 것도 crash가 없어야 한다. 소스에 고정한 자체 작성 문자열이며 cargo test 프로세스에서 도는 검토된 자체 코드다. 생성 코드가 아니다.
+- 판정은 `codemode-worker`의 `js::edge` 시험(`--exact` 없이 이름 필터)이다([C-20](conformance.md#c-20)). 정규식 case는 시험용 짧은 시간 상한을 쓴다. 시험 프로세스가 살아 있고 선택된 시험 수가 5 이상이어야 한다.
+- JS는 Worker의 기존 fixture 실행 스레드(예약 2 MiB)에서 돈다. 깊은 재귀는 엔진 예외로 끝나고 프로세스가 죽지 않아야 한다.
+- 엔진 메모리 한도는 엔진 할당만 센다. Rust 쪽 버퍼는 Job commit 128 MiB가 막는다([ipc-protocol §3](ipc-protocol.md#3-p0-상한)).
+
+## 7. 알려진 한계
+
+다음 공백은 알려진 한계이며 고치는 것은 별도 change다.
+
+- `--code` FILE은 파일 종류 검사나 열기 deadline 없이 경로를 그대로 연다. 읽기는 64 KiB+1 바이트에서 멈춘다.
+- Start 전의 이른 EOF나 수신 검증 실패(Hello 단계 포함)는 `rejected`가 아니라 `failed`로 끝난다.
+- 입력 송신 스레드에 프레임을 넣은 뒤 생긴 stdin 쓰기 실패는 `Backend::write` 호출자에게 전달되지 않는다.
