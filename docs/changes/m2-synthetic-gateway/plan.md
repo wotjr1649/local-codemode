@@ -22,9 +22,11 @@ exit 0; no test reads a golden vector before task 11 records the owner's approva
    `tests/settings.rs`.
 4. Job and synth start (R6): `src/job.rs` (the one module that allows `unsafe`: create, set kill-on-close, assign self;
    a `JobProvider` seam for tests), `src/downstream.rs` (start, lifecycle, revision check, cache disabled, closed latch);
-   `tests/lifecycle.rs` with test roots under `target/gateway/test-roots/` (AC-10).
+   `tests/lifecycle.rs` with test roots under `target/gateway/test-roots/` (AC-10). In-process tests use the seam only; only
+   disposable Gateway processes join a real Job.
 5. I/O guard (R7): `src/guard.rs` (framing, byte counting, line deadlines, admission slots, control window, output write
-   deadline, bounded in-memory pipes to rmcp); `tests/guard.rs` (AC-5 framing and admission rows).
+   deadline, the message-class table, the 40-message output queue, late-reply discarding, bounded in-memory pipes to rmcp);
+   `tests/guard.rs` (AC-5 framing, class, admission, cancellation and capacity rows).
 6. Broker and send boundary (R5): `src/broker.rs` (`Registration`, `Principal`, `Target`, `decide`), the single downstream
    send function with per-method counters; `tests/broker.rs` (AC-4). Written fresh: the cli Mock Broker stays inside
    cli until change 2, and the Gateway must not depend on cli.
@@ -32,12 +34,13 @@ exit 0; no test reads a golden vector before task 11 records the owner's approva
 8. MCP server and tools (R3, R4): `src/server.rs` (`ServerHandler`, the two revisions, per-request identity),
    `src/tools.rs` (G tools, H list and call, text sanitizing, cache hints, denial table); `tests/modes.rs` (AC-3, AC-7).
 9. Budgets (R7): `src/budget.rs` (per-request counters, notification windows, `MetadataChanged`); `tests/budgets.rs` (AC-5).
-10. Results (R8): `src/result.rs` (presentation check, JSON-RPC error mapping, Gateway errors, origin key, cause-to-state
+10. Results (R8): `src/result.rs` (variant-preserving downstream call, presentation check, JSON-RPC error mapping, Gateway errors, origin key, cause-to-state
     table); `tests/results.rs` (AC-6 without vectors), including canary checks on output, stderr and records.
 11. Vectors (R9): pin the official schema commit; write `tests/vectors/README.md` (schema SHA-256, revision difference list)
     and `tests/vectors/<revision>/*.json`; the owner reviews them; record each approved vector's SHA-256 in the README;
     then `tests/generations.rs` (AC-6) reads them.
-12. doctor and records (R10, R11): `src/doctor.rs`, `src/record.rs`; record tests in `tests/results.rs`.
+12. doctor and records (R10, R11): `src/doctor.rs` (bounded, validated record selection), `src/record.rs`; `tests/doctor.rs`
+    and record tests in `tests/results.rs`.
 13. Contracts (spec "Contracts changed"): gateway, decisions (D-13), product §3, workspace §1–§3, conformance C-23,
     AGENTS.md, README.md and README.ko.md together.
 14. Final candidate (AC-1, AC-2): repeat the lock and feature comparisons and `cargo deny`, then the image comparison below.

@@ -140,11 +140,14 @@ Denial is indistinguishable per route (no existence oracle):
 | `notify-during {bytes}` | before answering, sends log notifications totalling `bytes` (at most 2 MiB) |
 | `notify-after {count}` | answers as `echo`, then sends `count` (1–64) log notifications |
 | `forge` | a result whose `_meta` carries the Gateway origin key of R8 |
+| `input-required` | under 2026-07-28, an additional-input reply instead of a result; under `--legacy-only`, a fixed tool error |
+| `task` | under 2026-07-28, a task reply instead of a result; under `--legacy-only`, a fixed tool error |
 
   Every synth tools/list response carries a positive cache TTL hint (3,600 s), so tests can show it is ignored.
 - Job: at `serve` start, before any child exists, the Gateway creates a Job object with
-  `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, holds its only handle (not inheritable) and assigns its own process to it. If that
-  fails, the Gateway serves but never starts synth; requests that need synth get `ServerUnavailable`, and doctor reports
+  `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, holds its only handle (not inheritable) until process exit and assigns its own
+  process to it. The Gateway never terminates that Job and never closes the handle itself; it is parent-death containment
+  only. If that fails, the Gateway serves but never starts synth; requests that need synth get `ServerUnavailable`, and doctor reports
   the failure. A child created afterwards is in the Job from creation, so the Gateway's death at any moment ends synth.
 - Start: on the first request that needs synth and is allowed by `Server`, once per Gateway process, from the canonical
   path `codemode-synth-server.exe` in the Gateway executable's directory (no link or reparse point), no arguments, cwd =
@@ -156,9 +159,12 @@ Denial is indistinguishable per route (no existence oracle):
   with `ProtocolError`. Start and negotiation count against the requesting request's deadline.
 - Closed latch: a connection that closes, breaks R7's I/O rules or fails negotiation is closed for the rest of the
   process and is not restarted; later requests that need it get `ServerUnavailable`.
-- Shutdown: on Host EOF, a session-ending R7 violation or a fatal error, the Gateway kills synth through the Job, waits
-  at most 1 s for it, writes the record (R11) and exits through process exit within 5 s in total, without waiting for the
-  blocked stdin reader thread (a known Tokio limit).
+- Shutdown: on Host EOF, a session-ending R7 violation or a fatal error, the Gateway kills synth through its own child
+  handle and waits at most 1 s for it, writes the record (R11) within 1 s, flushes stdout and stderr, and exits through
+  process exit within 5 s in total, without waiting for the blocked stdin reader thread (a known Tokio limit). Closing the
+  Job handle at process exit then ends anything left in the Job.
+- Only `serve` assigns a process to a Job. doctor and in-process tests never do: tests use a Job provider seam, and the
+  real self-Job is exercised only in disposable Gateway processes (AC-10).
 
 ### R7. I/O guard, admission and budgets
 
@@ -170,18 +176,40 @@ what the guard admits. The SDK line limits are set as well but are not the enfor
   first byte; each line must parse as one JSON-RPC message. Every received byte is counted before parsing.
 - Host-side violations (oversize, incomplete, unparsable, not JSON-RPC) end the session (R6 shutdown). Synth-side
   violations close the synth connection (closed latch); a request in flight ends per R8.
-- Admission at the guard, before rmcp sees the message: requests for tools/list and tools/call take a slot; at most 1
-  active and 32 waiting across the process. A request arriving with all 33 slots taken gets a JSON-RPC error `Busy` from
-  the guard itself; a waiting request that cannot start within 5 s gets `Busy`. A slot is released only when its
-  response has been written to stdout or its cancellation is complete.
-- Control messages (initialize, ping, notifications from the Host): at most 32 messages and 1 MiB per fixed 5 s window;
-  excess ends the session.
-- Output: each response must be written to stdout within 5 s; a blocked write ends the session. Output, including Gateway
-  errors, is at most 1 MiB a response; a larger result becomes `ResourceLimitExceeded`.
+- Every message from the Host gets exactly one disposition at the guard, before rmcp:
+
+| Host message | Disposition |
+|---|---|
+| Request `tools/list` or `tools/call` | Work: admission below |
+| Request `initialize`, `ping`, `server/discover` | Control: passed to rmcp, counted in the control window |
+| Notification `notifications/initialized` or `notifications/cancelled` | Control: passed to rmcp (a cancel for a waiting request removes it, below) |
+| Any other request (resources, prompts, completion, logging, unknown) | Answered by the guard with JSON-RPC `-32601`, counted in the control window; rmcp never sees it |
+| Any other notification | Dropped, counted in the control window |
+| A response or error (the Gateway sends the Host no requests) | Protocol violation: the session ends |
+
+- Admission: work requests take a slot; at most 1 active and 32 waiting across the process. The guard keeps waiting
+  requests itself and passes a work request to rmcp only when it becomes the active one, so rmcp holds at most one work
+  request plus control messages. A request arriving with all 33 slots taken gets JSON-RPC `Busy` from the guard; a waiting
+  request that cannot start within 5 s gets `Busy`. A cancel for a waiting request removes it and frees its slot with no
+  response; a cancel for the active request is passed to rmcp, and its slot is freed when the handler has ended (within
+  its deadline) and any response has been written or discarded. A repeated cancel is a no-op counted in the control
+  window.
+- Control window: at most 32 control messages and 1 MiB per fixed 5 s window; excess ends the session.
+- Output: one writer task owns stdout and reads one queue of at most 40 messages, fed by rmcp's responses and the guard's
+  own `Busy` and `-32601` answers. When the queue is full the guard stops reading stdin until it has room, so a refusal
+  never creates a task or an unbounded buffer. Each write must finish within 5 s; a blocked write ends the session. A
+  response, Gateway errors included, is at most 1 MiB; the handler turns a larger result into `ResourceLimitExceeded`
+  before it reaches the queue, and a larger line reaching the writer ends the session.
+- In-memory pipes between the guard and rmcp hold at most 1 MiB + 4 KiB each way on each side.
 - Per request: Host input 1 MiB, cumulative downstream receive 1 MiB (all bytes received from synth while it is the
   active request, notifications included), 32 downstream messages counted at send start, and a 5 s deadline from
   processing start. Exceeding any one ends the request with `ResourceLimitExceeded` or `Timeout`, never a truncated
   success.
+- Every message from synth gets one disposition: a response or error whose id matches the in-flight downstream request
+  goes to rmcp; a response with any other id is late or unknown and is discarded, counted as `late`, and charged to the
+  outside-request window below (it never completes or changes another request; ids are never reused in a process);
+  a notification goes to rmcp under the rules here; a request from synth closes the synth connection (the Gateway serves
+  no downstream-initiated requests).
 - Downstream notifications outside a request: at most 32 messages and 1 MiB per fixed 5 s window plus a queue of 32;
   excess or a parse violation closes the synth connection. A `tools/list_changed` during a request ends it with
   `MetadataChanged`; nothing is fetched again inside that request.
@@ -197,6 +225,11 @@ what the guard admits. The SDK line limits are set as well but are not the enfor
   to what synth sent. Envelope fields that differ by revision may differ, and only those in the approved revision
   difference list (R9). A result the Host revision cannot express (for example `scalar` to a 2025-11-25 Host) is
   replaced by `UnsupportedFeature`; the Gateway checks this before the SDK could convert it silently.
+- Supported reply variants in this change: a complete tool result and a JSON-RPC error. The Gateway reads each
+  downstream call through rmcp's variant-preserving call (`call_tool_once`), never a convenience call that folds variants
+  into a generic error. An additional-input reply, a task reply or any other complete reply becomes `UnsupportedFeature`
+  with `call_state: response_received`; the Gateway sends no follow-up request, polls nothing, elicits nothing and does
+  not retry.
 - Downstream JSON-RPC errors in H stay JSON-RPC errors: same `code`, a fixed message "downstream error", and
   `data: {"codemode": {"error": "DownstreamError", "call_state": "response_received"}}`. The downstream message and data are
   dropped. In G, a downstream JSON-RPC error during a tools/list becomes a `DownstreamError` result.
@@ -212,8 +245,8 @@ what the guard admits. The SDK line limits are set as well but are not the enfor
 | Cause | `call_state` |
 |---|---|
 | Refused before send start: decision, admission, input cap, closed latch, synth start or negotiation failure | `not_dispatched` |
-| Complete result or JSON-RPC error received, including when presenting it fails (output cap, `forge`, `UnsupportedFeature`) | `response_received` |
-| After send start and before a complete response: deadline, receive cap, synth I/O violation or exit, `MetadataChanged`, Host cancellation | `outcome_unknown` (a cancel notification is sent to synth first when its connection is still open) |
+| Complete reply of any variant or JSON-RPC error received, including when presenting it fails (output cap, `forge`, additional-input or task reply, `UnsupportedFeature`) | `response_received` |
+| After send start and before a complete response: deadline, receive cap, synth I/O violation or exit, `MetadataChanged`, Host cancellation | `outcome_unknown` (a cancel notification is sent to synth first when its connection is still open). A reply arriving later is discarded as `late` (R7) and does not change this state |
 
 ### R9. MCP generations and golden vectors
 
@@ -232,10 +265,14 @@ what the guard admits. The SDK line limits are set as well but are not the enfor
 ### R10. doctor
 
 `codemode-gateway doctor --profile <name>` prints one JSON object and makes no downstream connection: root found;
-settings valid; profile mode and Host; environment hint result (`contradiction`, `match` or `UNVERIFIED`, R3); whether
-the Job can be created and assigned in a test probe; synth executable present and not a link; rmcp version; supported
-revisions; and observed revisions with their time from the newest record (R11), or `UNVERIFIED` when there is none. It
-reads no Host settings file. Detecting a duplicate Host registration of the same server
+settings valid; profile mode and Host; environment hint result (`contradiction`, `match` or `UNVERIFIED`, R3); whether a
+kill-on-close Job can be created and configured (doctor assigns no process to it, so whether `serve` can join it is
+reported only through the records below); synth executable present and not a link; rmcp version; supported
+revisions; and, separately, the historical observation: the newest record whose profile, Host and mode equal the
+requested profile's and whose Host revision is not `none`, reported with its revisions, Job result and time, or
+`UNVERIFIED` when there is none. doctor reads at most the 100 newest files of `<root>/.local/runs/gateway/` by name, each
+at most 16 KiB, not a link or reparse point, parsed against the R11 schema; any other file is skipped and only counted
+as `invalid_records`, and no text from it is printed. It reads no Host settings file. Detecting a duplicate Host registration of the same server
 ([gateway §7](../../specs/gateway.md#7-m2-design-inputs) item 11) moves to change 2.
 
 ### R11. Local records and the Host smoke
@@ -245,7 +282,7 @@ reads no Host settings file. Detecting a duplicate Host registration of the same
   a temporary name and renamed). Fields, all from closed sets or validated forms: profile name (R2 form), mode, Host
   category (`claude-code`, `codex`, `other` or `absent`), client version when it matches `[0-9][0-9A-Za-z.+-]{0,31}` else
   `invalid`, negotiated Host and synth revisions (one of the two or `none`), hint result, Job result, and counters per
-  method (`initialize`, `ping`, `tools/list`, `tools/call`, `other`) and per R8 code. Never arguments, results,
+  method (`initialize`, `ping`, `tools/list`, `tools/call`, `other`), per R8 code, and of late replies. Never arguments, results,
   descriptions, peer messages, environment values or raw client strings. A failed write prints one fixed stderr line and
   changes nothing else.
 - Smoke (owner-run, synthetic only): each Host in G and in H with a session-scoped registration (Claude Code
@@ -277,14 +314,14 @@ child supervision R6 requires. Each test uses only the fixed synth catalog and f
 |---|---|---|---|---|
 | AC-1 Trust review | lock and feature comparison helpers; `cargo deny` on the Gateway lock | Gateway `Cargo.lock` and its resolved Windows graph | Equal to the approved record (registry packages, sources, features); only the two local packages besides; no unresolved advisory or yank | Compiling a package set that differs |
 | AC-2 Image isolation | Independent Release rebuilds at the final candidate (plan) | Base `3f7bff4` and the final commit | `codemode.exe` and `codemode-worker.exe` SHA-256 equal; no diff in the core paths | Comparing a reused artifact; running either image; hashes in tracked files |
-| AC-3 Mode, profile, identity | `settings.rs`, `modes.rs` | Valid and invalid settings; G and H profiles; the env table of R3; client name match, mismatch on the first and on a later request, absent where allowed, missing where required, both revisions | G lists the three tools, H only allowed tools; refusals and `UNVERIFIED` as R3 | Mode, Host or allow taken from arguments, env or cwd |
+| AC-3 Mode, profile, identity, doctor | `settings.rs`, `modes.rs`, `doctor.rs` | Valid and invalid settings; G and H profiles; the env table of R3; client name match, mismatch on the first and on a later request, absent where allowed, missing where required, both revisions; doctor with a newer record of another profile, no matching record, a matching record with no negotiation, and malformed, oversized and reparse-point record files | G lists the three tools, H only allowed tools; refusals and `UNVERIFIED` as R3; doctor reports only the matching negotiated observation or `UNVERIFIED`, and counts the bad files without printing their text | Mode, Host or allow taken from arguments, env or cwd |
 | AC-4 Authorization | `broker.rs` | No servers; empty allow; unknown and denied tools on every R4 route | R4 denial table; synth start count and downstream list and call counts 0 where R5 says so | Any synth start or downstream message without `Allow`; a response that differs between unknown and denied |
-| AC-5 Bounds | `guard.rs`, `budgets.rs` | Oversize, incomplete, unparsable lines on each pipe; 33 and 34 concurrent requests; a stopped stdout reader; 33 control messages in a window; `slow`, `big`, `notify`, `notify-during` at 1 MiB and above, `notify-after` 32 and 33; 32 and 33 downstream messages | Session end or synth closed latch per R7; `Busy`; `Timeout` with `outcome_unknown`; `ResourceLimitExceeded`; `MetadataChanged`; exact boundaries pass | Truncated success; retry; synth restart; a second fetch hidden by a cache |
-| AC-6 Preservation and generations | `results.rs`, `generations.rs`, approved vectors | `blocks`, `fail`, `rpc-error`, `scalar`, `forge`, absent and null fields; four revision combinations; a third revision; synth TTL 3,600 and a second search after the connection closed | JSON-equal pass-through within R8; R8 error shapes and states; vector hashes equal the approved list; unsupported revision refused; second search sends again or fails | Downstream messages or canaries in Gateway output, records or stderr; silent conversion; stale metadata |
+| AC-5 Bounds | `guard.rs`, `budgets.rs` | Oversize, incomplete, unparsable lines on each pipe; every Host message class of R7 and a Host response; a request from synth; 33 and 34 concurrent requests; all slots full with repeated refusals and a stopped stdout reader; cancels for waiting, active and delivering requests and repeated cancels; 33 control messages in a window; `slow`, `big`, `notify`, `notify-during` at 1 MiB and above, `notify-after` 32 and 33; 32 and 33 downstream messages | Session end or synth closed latch per R7; `Busy`; `-32601` from the guard; retained messages never above the R7 capacities; `Timeout` with `outcome_unknown`; `ResourceLimitExceeded`; `MetadataChanged`; exact boundaries pass | Truncated success; retry; synth restart; a second fetch hidden by a cache |
+| AC-6 Preservation and generations | `results.rs`, `generations.rs`, approved vectors | `blocks`, `fail`, `rpc-error`, `scalar`, `forge`, `input-required`, `task`, `slow` with a deadline and with a Host cancel followed by its late reply, absent and null fields; four revision combinations; a third revision; synth TTL 3,600 and a second search after the connection closed | JSON-equal pass-through within R8; R8 error shapes and states, one downstream send per call and no follow-up; late replies discarded and counted; vector hashes equal the approved list; unsupported revision refused; second search sends again or fails | Downstream messages or canaries in Gateway output, records or stderr; silent conversion; stale metadata |
 | AC-7 `run_code` unavailable | `modes.rs` | `run_code` in G, before and after synth started | `UnsupportedFeature` | Worker, child process or downstream message |
 | AC-8 Host smoke | Owner-run R11 smoke | Both Hosts, G and H | Observations recorded in ignored evidence | Real servers, credentials or global Host settings changes |
 | AC-9 Checks | AGENTS.md commands; the same three for the Gateway workspace; pre-commit hook | Branch head | All exit 0 | `--no-verify` |
-| AC-10 Child supervision | `lifecycle.rs` (runs the built executables, finite waits, process-identity checks) | A test root under `target/gateway/test-roots/` holding copies of the built executables, `Cargo.toml` and `.local/config/gateway.json`; Host EOF; Gateway killed while synth runs; Gateway killed during synth start; stdin kept open while killing; in-process, a Job provider that fails (a library seam the executable cannot reach) | synth gone within 6 s in every case; with no Job, no synth start and `ServerUnavailable` | A remaining synth process; a synth started outside the Job |
+| AC-10 Child supervision | `lifecycle.rs` (runs the built executables, finite waits, process-identity checks) | A test root `target/gateway/test-roots/<case>/` holding `Cargo.toml`, `.local/config/gateway.json` and copies of both built executables at `target/gateway/x86_64-pc-windows-msvc/debug/` under it, so R2 resolves it with no bypass; Host EOF; Gateway killed while synth runs; Gateway killed during synth start; stdin kept open while killing; in-process, a Job provider that fails (a library seam the executable cannot reach) | synth gone within 6 s in every case; with no Job, no synth start and `ServerUnavailable`; after EOF the record exists; doctor prints complete JSON; the test runner survives | A remaining synth process; a synth started outside the Job |
 
 ## Contracts changed
 
