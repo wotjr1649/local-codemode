@@ -60,9 +60,9 @@ Claude Code와 Codex에서 같은 읽기 전용 MCP 자료를 가져와 필요�
 - 관문 행 키는 완화하지 않는다(부분 해시·UBR 제외 없음, [native-gate §4](native-gate.md#4-기능-인정)).
 - CLI·Worker 이미지 해시를 바꾸는 변경은 어느 crate가 원인이든 행을 무효로 만든다. 공유 lockfile의 의존성 해석과 protocol·중계 계약 개정은 core·Worker를 바꾼다. Gateway를 별도 실행 파일로 내는 목적은 Gateway만 바뀌는 릴리스에서 재관문을 없애는 것이며, M2는 Gateway 의존성 갱신이 core·Worker 이미지를 바꾸지 않게 하는 방법(예: 의존성 해석 분리, workspace 개정)을 보이거나 바뀌는 경우 재관문한다.
 - 재관문 비용은 다음으로 줄인다.
-  - 재관문 자동화(정비 change). 상승 실행과 행 승인은 소유자 몫이다.
+  - 재관문 자동화([regate](regate.md)). 상승 실행과 행 승인은 소유자 몫이다.
   - 일상 개발은 Debug와 fake Backend로 하고, Release·재관문은 안정된 최종 후보에만 한다.
   - Windows 누적 업데이트 뒤 월간 정비 창에서 일반 의존성 갱신을 묶는다.
 - 주기 밖 재관문은 보안 권고, 키를 바꾸는 긴급 OS 업데이트, 중요한 core 결함 수정, 관문 증거 오류일 때만 한다.
-- 의존성 갱신은 신뢰 검토(공개 권고·소스·build script·proc macro·native 라이브러리) 뒤에만 한다. windows-sys(FFI), mxc-sdk(PSEC SDK, 검토한 커밋으로 고정), rquickjs(엔진), rmcp(MCP SDK)는 따로 검토한다.
+- 의존성 갱신은 신뢰 검토(공개 권고·소스·build script·proc macro·native 라이브러리) 뒤에만 한다. windows-sys(FFI), mxc-sdk(PSEC SDK, 검토한 릴리스 커밋으로 고정, main의 미릴리스 커밋은 쓰지 않음), rquickjs(엔진), rmcp(MCP SDK)는 따로 검토한다.
 - Dependabot(`.github/dependabot.yml`)은 주간 후보 발견이다. 묶음 PR을 포함해 그 PR은 신뢰 승인이 아니며 자동 merge를 두지 않는다. Dependabot alerts와 security updates를 켜 둔다.

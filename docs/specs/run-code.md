@@ -2,7 +2,7 @@
 
 이 문서는 `run-code` 실행 경로, Worker JS 표면, Mock Broker 등록·인가와 Host 중계를 소유한다. 절 번호는 `run-code-slice` spec §2–§5와 같다. IPC 형식·공통 상태·오류·P0 상한은 [ipc-protocol](ipc-protocol.md), Native 지원·Ready·관문 행·잠금·격리와 남은 위험은 [native-gate](native-gate.md)를 따른다. 엔진 고정·의존 경계·빌드 강화는 [workspace §2](workspace.md#2-cargo와-패키지-경계)와 [D-8](decisions.md#d-8)을 따른다.
 
-실행 검증 범위는 검토된 고정 자체 작성 fixture `echo`·`deny`·`memory`·`cpu`·`surface`·`throw` 6개뿐이다. 일반 경로의 존재나 P0 Ready는 다른 실제 JS·모델이 생성한 JS의 실행 허가가 아니다. 생성 JS는 소유자의 별도 범위 결정 전까지 범위 밖이다([native-gate intent](../changes/native-gate/intent.md) E-07, [관문 계약 §4](native-gate.md#4-기능-인정), [AGENTS.md](../../AGENTS.md)). 실제 MCP 서버·네트워크·인증·자격 증명, MCP Gateway stdio·`search_tools`·`get_tool_definition`, H 모드, 요청 간 캐시·Worker 재사용·동시 Worker 2개 이상, Promise 기반 `tools.call`·모듈·타이머, text 외 content 블록 왕복은 범위 밖이다. 검증 결과·관측·이력은 change spec과 증거 기록에 둔다.
+실행 검증 범위는 검토된 고정 자체 작성 fixture `echo`·`deny`·`memory`·`cpu`·`surface`·`throw`·`wait` 7개뿐이다. 일반 경로의 존재나 P0 Ready는 다른 실제 JS·모델이 생성한 JS의 실행 허가가 아니다. 생성 JS는 소유자의 별도 범위 결정 전까지 범위 밖이다([native-gate intent](../changes/native-gate/intent.md) E-07, [관문 계약 §4](native-gate.md#4-기능-인정), [AGENTS.md](../../AGENTS.md)). 실제 MCP 서버·네트워크·인증·자격 증명, MCP Gateway stdio·`search_tools`·`get_tool_definition`, H 모드, 요청 간 캐시·Worker 재사용·동시 Worker 2개 이상, Promise 기반 `tools.call`·모듈·타이머, text 외 content 블록 왕복은 범위 밖이다. 검증 결과·관측·이력은 change spec과 증거 기록에 둔다.
 
 ## 2. 실행 경로
 

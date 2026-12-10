@@ -630,7 +630,7 @@ fn security(h: &OwnedHandle) -> io::Result<(String, bool)> {
 
 /// 핸들에 삭제 처분(`FileDispositionInfo`)을 걸고 닫는다. 비어 있지 않은 디렉터리는 여기서 실패한다.
 fn dispose(h: OwnedHandle) -> io::Result<()> {
-    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: 1 };
     // SAFETY: DELETE로 연 유효 핸들과 지역 구조체만 넘긴다.
     check(unsafe {
         SetFileInformationByHandle(

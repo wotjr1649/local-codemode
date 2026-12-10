@@ -1,0 +1,1147 @@
+# regate.ps1: 재관문 절차(docs/specs/regate.md)의 도구다. 이미지 해시나 OS 키(UBR 포함)가 바뀌어 관문 인정표 행을 다시 얻을 때,
+# 단계마다 고정 명령을 jobrun 감독 아래 실행하고 판정을 .local/proofs/regate/<ID>/state.json에 덧붙인다.
+# 하는 일: 단계 실행과 판정, 행 초안 작성, 승인된 초안으로 표 교체(apply).
+# 하지 않는 일: 상승 실행, 잠금(cleanup-uncertain*·stale-gate-row)·.local/runs 항목 삭제, 행 승인, 온라인 업데이트 조회.
+# 쓰는 곳: .local/proofs/regate/<ID>/, .local/config/native-fixtures.json(build), .local/config/gate-table.json(apply),
+#   .local/tmp/subst-<ID>/와 그 subst 매핑(drive-change), -SelfTest의 .local/tmp/ 임시 디렉터리(끝나면 지운다).
+# 상승·Administrators 역할·Medium 초과 무결성이면 아무것도 하지 않고 끝낸다. 표준 출력은 판정·상대 경로·안내·초안 SHA-256뿐이다.
+#Requires -Version 7
+[CmdletBinding(DefaultParameterSetName = 'Step')]
+param(
+    [Parameter(ParameterSetName = 'Step', Mandatory)]
+    [ValidateSet('preflight', 'build', 'static', 'cases', 'lifecycle', 'n08', 'host-nested', 'ctrlc', 'draft', 'apply', 'post', 'drive-change')]
+    [string]$Step,
+    [Parameter(ParameterSetName = 'Step')][string]$Run,
+    [Parameter(ParameterSetName = 'Step')][ValidateSet('claude', 'codex')][string]$HostName,
+    [Parameter(ParameterSetName = 'Step')][string]$DraftSha256,
+    [Parameter(ParameterSetName = 'SelfTest', Mandatory)][switch]$SelfTest
+)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$Root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
+$LF = [string][char]10
+$Triple = 'x86_64-pc-windows-msvc'
+$CliRel = "target/$Triple/release/codemode.exe"
+$WorkerRel = "target/$Triple/release/codemode-worker.exe"
+$ManifestRel = '.local/config/native-fixtures.json'
+$TableRel = '.local/config/gate-table.json'
+$Fixtures = 'crates/codemode-cli/tests/fixtures'
+$N08Rel = '.local/proofs/native-gate/n08'
+$DriveTypes = @('unknown', 'no_root_dir', 'removable', 'fixed', 'remote', 'cdrom', 'ramdisk')
+$TokenKinds = @('default', 'full', 'limited', 'demoted')
+$GateIds = @(1..9 | ForEach-Object { 'N-0' + $_ })
+$TableMax = 64KB
+$ClearEnv = @('CC', 'CXX', 'CFLAGS', 'CXXFLAGS', 'RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS', 'CARGO_BUILD_RUSTFLAGS', 'RUSTC_WRAPPER', 'RUSTC_WORKSPACE_WRAPPER')
+# 기준선(스크립트에 고정, 바꾸면 소유자 결정과 정적 검토가 필요하다).
+# C-06: Worker 트리(cargo tree -e normal,build)의 crate 이름 집합. sandbox·MXC·MCP·auth·dlopen2·relative-path는 없다.
+$WorkerTree = @('allocator-api2', 'cc', 'codemode-protocol', 'codemode-worker', 'equivalent', 'find-msvc-tools', 'foldhash', 'hashbrown', 'rquickjs', 'rquickjs-core', 'rquickjs-sys', 'shlex')
+# C-16: 직전 행 Worker의 import DLL 이름(소문자). 더해도 되는 것은 api-ms-win-crt-*뿐이다.
+$ImportBase = @('kernel32.dll', 'ws2_32.dll', 'advapi32.dll', 'ntdll.dll', 'bcryptprimitives.dll', 'api-ms-win-core-synch-l1-2-0.dll', 'vcruntime140.dll')
+# C-18: 이미지 헤더·load config의 CFG·CET 표식(대소문자 무시)과 C 객체 라이브러리의 CFG 표식.
+$ImageMarks = @('Dynamic base', 'Control Flow Guard', 'CF instrumented', 'FID table present', 'CET compatible')
+$LibMark = '.gfids'
+# N-08 비라우팅 빌드 증거: mxc-sdk는 검토한 릴리스 커밋에 고정되고 build script는 그 rev와 함께 불변이다.
+$MxcRev = 'd666552e8d88074f337ac522973341221f5f15cb'
+# C-09 case 고정 순서와 외부 시간 상한(초).
+$Cases = @(
+    @('smoke', 60), @('file-canary', 60), @('network-loopback', 60), @('ipc-handles', 60), @('child-deny', 60), @('budget', 60),
+    @('cancel-timeout', 180), @('registry-process', 60), @('ipc-limits', 180), @('crash', 60), @('concurrent-isolation', 60),
+    @('capability-grants', 420), @('child-deny-launcher-exit', 60)
+)
+$LifecycleSeconds = 420
+$Fixtures7 = @('echo', 'deny', 'memory', 'cpu', 'surface', 'throw', 'wait')
+$Prereq = @{
+    build = @('preflight'); static = @('build'); cases = @('static'); lifecycle = @('cases'); n08 = @('lifecycle')
+    'host-nested' = @('n08'); ctrlc = @('n08'); draft = @('host-nested:claude', 'host-nested:codex', 'ctrlc')
+    apply = @('draft'); post = @('apply'); 'drive-change' = @('post')
+}
+$Next = @{
+    preflight = 'build'; build = 'static'; static = 'cases'
+    cases = 'lifecycle (after the owner checks the snapshots and deletes the cleanup-uncertain* latch)'
+    lifecycle = 'n08'; n08 = 'host-nested for both Hosts (directly in each Host app shell, no wrapper) and ctrlc'
+    'host-nested' = 'the other Host, ctrlc, and the owner elevated-host.ps1 run, then draft'
+    ctrlc = 'host-nested for both Hosts and the owner elevated-host.ps1 run, then draft'
+    draft = 'independent review and owner approval of the draft SHA-256, then apply -DraftSha256 <hex>'
+    apply = 'the owner elevated C-17 echo (command above), then post'; post = 'drive-change (optional, needs owner approval for this run)'; 'drive-change' = 'record the summary in artifacts'
+}
+
+# ---- 공통 보조 ----
+function Say([string]$Text) { [Console]::Out.WriteLine($Text) }
+function Stop-Usage([string]$Text) { Say "regate: $Text"; exit 2 }
+
+# 속성 경로를 따라가며 없으면 $null이다(StrictMode에서도 안전). 배열 값은 호출하는 쪽이 @()로 감싼다.
+function Get-Path($Object, [string[]]$Path) {
+    foreach ($k in $Path) {
+        if ($Object -is [Collections.IDictionary]) { if (-not $Object.Contains($k)) { return $null }; $Object = $Object[$k]; continue }
+        if ($Object -isnot [pscustomobject] -or -not $Object.PSObject.Properties[$k]) { return $null }
+        $Object = $Object.$k
+    }
+    $Object
+}
+function Test-RunId([string]$Text) { $Text -cmatch '^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{7}\z' }
+# UTF-8 바이트 순 정렬·중복 제거(product의 Rust String 정렬과 같다). UTF-16 순서와 다른 문자(서로게이트 쌍)를 위해 바이트 16진 키로 정렬한다.
+function Sort-Utf8([string[]]$Items) {
+    $set = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($i in $Items) { [void]$set.Add($i) }
+    $vals = [string[]]::new($set.Count)
+    $set.CopyTo($vals)
+    $keys = [string[]]::new($vals.Length)
+    for ($i = 0; $i -lt $vals.Length; $i++) { $keys[$i] = [Convert]::ToHexString([Text.Encoding]::UTF8.GetBytes($vals[$i])) }
+    [Array]::Sort($keys, $vals, [StringComparer]::Ordinal)
+    $vals
+}
+function Get-Sha256([byte[]]$Bytes) { [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($Bytes)).ToLowerInvariant() }
+function Get-FileSha([string]$Path) { Get-Sha256 ([IO.File]::ReadAllBytes($Path)) }
+function Write-Text([string]$Path, [string]$Text) { [IO.File]::WriteAllText($Path, $Text, [Text.UTF8Encoding]::new($false)) }
+function Write-Atomic([string]$Path, [string]$Text) { Write-Text "$Path.tmp" $Text; [IO.File]::Move("$Path.tmp", $Path, $true) }
+function Read-Json([string]$Path) { [IO.File]::ReadAllText($Path) | ConvertFrom-Json }
+function Get-Rel([string]$Full) { [IO.Path]::GetRelativePath($Root, $Full).Replace('\', '/') }
+function Get-Stamp { '{0:yyyyMMddTHHmmssZ}' -f [DateTime]::UtcNow }
+function Get-Safe([string]$Text) {
+    $t = $Text -replace [regex]::Escape($Root), '<root>'
+    if ($env:USERPROFILE) { $t = $t -replace [regex]::Escape($env:USERPROFILE), '<home>' }
+    ($t -split '\r?\n')[0]
+}
+# 줄마다 JSON 객체를 시도해 Prop을 가진 마지막 객체를 돌려준다(제품 보고서는 한 줄, 앞뒤에 다른 줄이 있어도 된다).
+function Find-Json([string]$Text, [string]$Prop) {
+    $lines = @($Text -split '\r?\n')
+    [Array]::Reverse($lines)
+    foreach ($line in $lines) {
+        if (-not $line.TrimStart().StartsWith('{')) { continue }
+        # 대소문자만 다른 키(C-17 surface의 FFI·ffi)는 ConvertFrom-Json이 거부하므로 -AsHashtable로 다시 읽는다(안쪽은 사전으로 남는다).
+        try { $o = $line | ConvertFrom-Json -ErrorAction Stop } catch { try { $o = [pscustomobject]($line | ConvertFrom-Json -AsHashtable -ErrorAction Stop) } catch { continue } }
+        if ($o -is [pscustomobject] -and $o.PSObject.Properties[$Prop]) { return $o }
+    }
+}
+# conformance 보고서. elevated-host 기록은 report 문자열 안에 든다.
+function Get-Report([string]$Text) {
+    $o = Find-Json $Text 'case'
+    if ($o) { return $o }
+    $r = Find-Json $Text 'report'
+    if ($r -and $r.report -is [string]) { Find-Json $r.report 'case' }
+}
+function Get-CaseVerdict($Rep) {
+    $v = Get-Path $Rep 'row', 'verdict'
+    if ($null -eq $v) { $v = Get-Path $Rep 'verdict' }
+    $v
+}
+# Ctrl-C 기록: cancel-timeout 보고서이고 첫 실행에 사용자 취소가 실제로 보내졌다(시작 전 분기로 끝난 것이 아니다).
+function Test-UserCancel($Rep) {
+    if (-not $Rep -or $Rep.case -cne 'cancel-timeout') { return $false }
+    $runs = @(Get-Path $Rep 'runs')
+    if ($runs.Count -eq 0) { return $false }
+    $c = Get-Path $runs[0] 'host', 'cancel'
+    (Get-Path $c 'reason') -ceq 'user' -and (Get-Path $c 'sent') -eq $true
+}
+function Test-SameKey($A, $B) {
+    if ($null -eq $A -or $null -eq $B) { return $false }
+    foreach ($f in 'cli_sha256', 'worker_sha256', 'release', 'build', 'revision', 'arch') {
+        $x = Get-Path $A $f
+        if ($null -eq $x -or "$x" -cne "$(Get-Path $B $f)") { return $false }
+    }
+    $true
+}
+
+# ---- 실행 환경 검사: 상승·Administrators 역할·Medium 초과 무결성이면 아무것도 하지 않고 끝난다 ----
+Add-Type -Namespace Regate -Name Tok -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("advapi32.dll", SetLastError=true)] public static extern bool GetTokenInformation(System.IntPtr token, int cls, System.IntPtr info, int len, out int ret);
+[System.Runtime.InteropServices.DllImport("advapi32.dll")] public static extern System.IntPtr GetSidSubAuthorityCount(System.IntPtr sid);
+[System.Runtime.InteropServices.DllImport("advapi32.dll")] public static extern System.IntPtr GetSidSubAuthority(System.IntPtr sid, uint n);
+'@
+# 읽지 못하면 상승·최고 무결성으로 본다(닫힌 방향). 정보 클래스: 20 TokenElevation, 25 TokenIntegrityLevel.
+function Get-TokenState {
+    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $buf = [Runtime.InteropServices.Marshal]::AllocHGlobal(256)
+    try {
+        $n = 0
+        $elevated = $true
+        $rid = [uint32]65535
+        if ([Regate.Tok]::GetTokenInformation($id.Token, 20, $buf, 4, [ref]$n)) { $elevated = [Runtime.InteropServices.Marshal]::ReadInt32($buf) -ne 0 }
+        if ([Regate.Tok]::GetTokenInformation($id.Token, 25, $buf, 256, [ref]$n)) {
+            $sid = [Runtime.InteropServices.Marshal]::ReadIntPtr($buf)
+            $cnt = [Runtime.InteropServices.Marshal]::ReadByte([Regate.Tok]::GetSidSubAuthorityCount($sid))
+            $rid = [uint32][Runtime.InteropServices.Marshal]::ReadInt32([Regate.Tok]::GetSidSubAuthority($sid, [uint32]($cnt - 1)))
+        }
+        $admin = [Security.Principal.WindowsPrincipal]::new($id).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+        [pscustomobject]@{ Elevated = $elevated; Admin = $admin; Rid = $rid }
+    } finally {
+        [Runtime.InteropServices.Marshal]::FreeHGlobal($buf)
+        $id.Dispose()
+    }
+}
+$Token = Get-TokenState
+if ($Token.Elevated -or $Token.Admin -or $Token.Rid -gt 0x2000) {
+    Say 'regate: refused (elevated, Administrators role or above Medium integrity); nothing was done.'
+    exit 2
+}
+
+# ---- 외부 명령: 모두 jobrun --timeout N --으로 감독하고 stdout은 OutFile, stderr는 OutFile.err에 둔다 ----
+function Invoke-Job([int]$Seconds, [string[]]$Cmd, [string]$OutFile) {
+    $a = @('--timeout', "$Seconds", '--') + $Cmd
+    if ($OutFile) { $out = & jobrun @a 2>"$OutFile.err" } else { $out = & jobrun @a 2>$null }
+    $code = $LASTEXITCODE
+    $text = (@($out | ForEach-Object { "$_" })) -join $LF
+    if ($OutFile) { Write-Text $OutFile ($text + $LF) }
+    [pscustomobject]@{ Code = $code; Text = $text }
+}
+
+# ---- 단계 상태: 점검 목록·증거 파일·기록 ----
+$script:Checks = [Collections.Generic.List[object]]::new()
+$script:Files = [Collections.Generic.List[string]]::new()
+$script:Data = [ordered]@{}
+$script:Recorded = $false
+$script:Finished = $false
+$script:StepDir = $null
+$script:Attempt = 0
+$script:Key = ''
+$script:RunDir = ''
+$script:StateFile = ''
+$script:Head = ''
+$script:ExitCode = 1
+$script:BuildKey = $null
+
+# Block이면 실패해도 FAIL이 아니라 BLOCKED다(조건을 갖추지 못해 시험하지 못함).
+function Add-Check([string]$Name, $Ok, [string]$Detail = '', [switch]$Block) {
+    $script:Checks.Add([pscustomobject]@{ name = $Name; ok = [bool]$Ok; detail = $Detail; block = [bool]$Block })
+}
+function Test-AnyFail { @($script:Checks | Where-Object { -not $_.ok }).Count -gt 0 }
+function StepFile([string]$Name) { Join-Path $script:StepDir $Name }
+function New-StepDir([string]$Name) {
+    $n = 1
+    while (Test-Path -LiteralPath (Join-Path $script:RunDir "$Name-$n")) { $n++ }
+    $script:StepDir = Join-Path $script:RunDir "$Name-$n"
+    $script:Attempt = $n
+    [void](New-Item -ItemType Directory -Path $script:StepDir)
+}
+function Get-State { if (Test-Path -LiteralPath $script:StateFile) { Read-Json $script:StateFile } }
+function Add-State($Entry) {
+    $s = Get-State
+    if (-not $s) { $s = [pscustomobject]@{ id = $Run; head = $script:Head; steps = @() } }
+    $s.steps = @($s.steps) + [pscustomobject]$Entry
+    Write-Atomic $script:StateFile ($s | ConvertTo-Json -Depth 8)
+}
+# 단계의 마지막 PASS 기록. build 뒤 단계는 마지막 build PASS보다 늦은 기록만 센다(새 build가 앞선 결과를 무효로 만든다).
+function Get-Pass([string]$Name) {
+    $s = Get-State
+    if (-not $s) { return $null }
+    $all = @($s.steps)
+    $b = -1
+    for ($i = 0; $i -lt $all.Count; $i++) { if ($all[$i].step -ceq 'build' -and $all[$i].verdict -ceq 'PASS') { $b = $i } }
+    for ($i = $all.Count - 1; $i -ge 0; $i--) {
+        if ($all[$i].step -ceq $Name -and $all[$i].verdict -ceq 'PASS' -and ($Name -in @('preflight', 'build') -or $i -gt $b)) { return $all[$i] }
+    }
+}
+# 점검 결과로 판정을 정해 state.json에 덧붙이고 출력한다. 중단(Ctrl-C)·예외로 끝나도 finally에서 한 번만 부른다.
+function Complete-Step {
+    if ($script:Recorded) { return }
+    $script:Recorded = $true
+    if (-not $script:Finished) { Add-Check 'step ran to completion' $false }
+    $fail = @($script:Checks | Where-Object { -not $_.ok -and -not $_.block }).Count
+    $blocked = @($script:Checks | Where-Object { -not $_.ok -and $_.block }).Count
+    $verdict = if ($fail) { 'FAIL' } elseif ($blocked) { 'BLOCKED' } elseif ($script:Checks.Count) { 'PASS' } else { 'FAIL' }
+    $script:ExitCode = [int]($verdict -cne 'PASS')
+    $dir = if ($script:StepDir) { Get-Rel $script:StepDir } else { '' }
+    $summary = @($script:Checks | ForEach-Object { '{0} {1}' -f $(if ($_.ok) { 'PASS' } else { 'FAIL' }), $_.name })
+    Add-State ([ordered]@{ step = $script:Key; attempt = $script:Attempt; verdict = $verdict; at = (Get-Stamp); dir = $dir; files = @($script:Files); data = $script:Data; checks = $summary })
+    Say "$($script:Key): $verdict"
+    foreach ($c in $script:Checks) { Say ('  {0} {1}{2}' -f $(if ($c.ok) { 'PASS' } else { 'FAIL' }), $c.name, $(if ($c.detail) { ': ' + $c.detail } else { '' })) }
+    if ($dir) { Say "dir: $dir" }
+    $name = $script:Key -replace ':.*$', ''
+    if ($verdict -ceq 'PASS') { Say "next: $($Next[$name])" } else { Say 'next: fix the cause and run the same step again (a new attempt directory is used)' }
+}
+
+# ---- 환경 조회 ----
+# 지속 잠금: cleanup-uncertain*(대소문자 무시)·stale-gate-row.
+function Get-Locks {
+    $d = Join-Path $Root '.local\runs'
+    if (-not (Test-Path -LiteralPath $d)) { return @() }
+    @(Get-ChildItem -LiteralPath $d -Force | Where-Object { $_.Name -like 'cleanup-uncertain*' -or $_.Name -eq 'stale-gate-row' } | ForEach-Object { $_.Name })
+}
+function Test-RegKey([string]$SubKey) {
+    $k = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($SubKey)
+    if ($k) { $k.Dispose(); return $true }
+    $false
+}
+function Get-Images {
+    [pscustomobject]@{ Cli = Get-FileSha (Join-Path $Root $CliRel); Worker = Get-FileSha (Join-Path $Root $WorkerRel) }
+}
+function Initialize-BuildKey {
+    $c = Get-Pass 'cases'
+    $script:BuildKey = Get-Path (Read-Json (Join-Path $Root $c.data.doctor)) 'probe', 'key'
+}
+function Get-Doctor([string]$Name) {
+    $r = Invoke-Job 60 @($CliRel, 'doctor', '--json') (StepFile $Name)
+    [pscustomobject]@{ Code = $r.Code; Json = (Find-Json $r.Text 'verdict') }
+}
+
+# ---- 잔여물 snapshot 비교: 시각 필드(at)를 뺀 모든 필드가 같아야 한다. 목록은 순서 없이 비교하고, DropLocks면 B의 runs에서
+# cleanup-uncertain* 항목만 뺀다(child-deny-launcher-exit가 남기는 회수 잠금) ----
+function Get-SnapValue($S, [string]$Name, [bool]$Drop) {
+    $p = $S.PSObject.Properties[$Name]
+    if (-not $p) { return '<absent>' }
+    $v = $p.Value
+    if ($v -is [array]) {
+        $items = @($v)
+        if ($Drop -and $Name -ceq 'runs') { $items = @($items | Where-Object { "$_" -notlike 'cleanup-uncertain*' }) }
+        return (@(Sort-Utf8 @($items | ForEach-Object { ConvertTo-Json $_ -Compress -Depth 6 })) -join $LF)
+    }
+    ConvertTo-Json $v -Compress -Depth 6
+}
+# 직후 snapshot의 차이가 acno뿐이고 바뀐 항목이 모두 이 보고서 실행의 container_sid인가(OS의 AppContainer 이름 객체 정리 지연,
+# 2026-12-10 소유자 결정). 맞으면 Invoke-Case가 5초 간격으로 최대 30초 다시 찍는다.
+function Test-OwnAcnoOnly($Before, $After, $Rep, [bool]$Launcher) {
+    if (-not $Before -or -not $After) { return $false }
+    $d = @(Compare-Snapshot $Before $After -DropLocks:$Launcher)
+    if ($d.Count -ne 1 -or $d[0] -cne 'acno') { return $false }
+    $own = @(@(Get-Path $Rep 'runs') | ForEach-Object { Get-Path $_ 'host', 'container_sid' } | Where-Object { $_ -is [string] -and $_ })
+    $b = @(Get-Path $Before 'acno'); $a = @(Get-Path $After 'acno')
+    $changed = @(@($a | Where-Object { $_ -cnotin $b }) + @($b | Where-Object { $_ -cnotin $a }))
+    $changed.Count -gt 0 -and @($changed | Where-Object { $_ -cnotin $own }).Count -eq 0
+}
+# lifecycle-fault의 마지막 표본 Host는 강제 종료돼 run 디렉터리 하나(deny-list.txt만)를 남기고, 다음 Host 시작 정리가
+# 지운다(2026-12-10 소유자 결정). 직후 차이가 runs뿐이고 사라진 항목 없이 새 항목이 마지막 표본의 run_id 하나일 때만 그 이름을 돌려준다.
+function Get-LastSampleRun($Before, $After, $Rep) {
+    if (-not $Before -or -not $After -or -not $Rep) { return $null }
+    $d = @(Compare-Snapshot $Before $After)
+    if ($d.Count -ne 1 -or $d[0] -cne 'runs') { return $null }
+    $b = @(Get-Path $Before 'runs'); $a = @(Get-Path $After 'runs')
+    $added = @($a | Where-Object { $_ -cnotin $b })
+    $samples = @(Get-Path $Rep 'samples')
+    $last = if ($samples.Count) { Get-Path $samples[-1] 'run_id' }
+    if (@($b | Where-Object { $_ -cnotin $a }).Count -or $added.Count -ne 1 -or $added[0] -isnot [string] -or $added[0] -cnotmatch '^[0-9a-f]{32}\z' -or $added[0] -cne $last) { return $null }
+    $added[0]
+}
+function Compare-Snapshot($A, $B, [switch]$DropLocks) {
+    $diff = [Collections.Generic.List[string]]::new()
+    $names = @($A.PSObject.Properties.Name + $B.PSObject.Properties.Name | Select-Object -Unique)
+    foreach ($n in $names) {
+        if ($n -ceq 'at') { continue }
+        if ((Get-SnapValue $A $n $false) -cne (Get-SnapValue $B $n ([bool]$DropLocks))) { $diff.Add($n) }
+    }
+    $diff.ToArray()
+}
+
+# ---- 행 초안 규칙(순수 함수: 보고서·doctor·직전 행을 받아 초안과 미충족 목록을 낸다) ----
+# Entries: Path(저장소 상대), Sha(SHA-256), Gates(그 파일이 증거인 관문), Report(conformance 보고서 또는 $null).
+function New-Draft($Build, $Doctor, $Prev, $Entries) {
+    $unmet = [Collections.Generic.List[string]]::new()
+    $key = Get-Path $Doctor 'probe', 'key'
+    $edition = Get-Path $Doctor 'host', 'edition'
+    $drives = @(Get-Path $Doctor 'probe', 'drive_types')
+    if (-not $key) { $unmet.Add('doctor has no key') }
+    elseif ($key.cli_sha256 -cne $Build.Cli -or $key.worker_sha256 -cne $Build.Worker) { $unmet.Add('doctor key differs from the build images') }
+    if ($edition -isnot [string] -or $edition -cnotmatch '^[ -~]{1,64}\z') { $unmet.Add('doctor has no edition') }
+    if ($drives.Count -eq 0 -or @($drives | Where-Object { $_ -cnotin $DriveTypes }).Count) { $unmet.Add('doctor drive_types missing or unknown') }
+    $tokens = $null
+    $sub = $null
+    $deny = @()
+    $kinds = [Collections.Generic.List[string]]::new()
+    foreach ($e in $Entries) {
+        $rep = $e.Report
+        if ($null -eq $rep) { continue }
+        $k = Get-Path $rep 'probe', 'key'
+        if (-not $k) { $unmet.Add("$($e.Path): report has no key") }
+        elseif (-not (Test-SameKey $k $key)) { $unmet.Add("$($e.Path): report key differs from the build key") }
+        foreach ($one in @(Get-Path $rep 'runs')) {
+            $t = Get-Path $one 'host', 'worker_token'
+            if ($null -eq $t) { continue }
+            $set = @(Sort-Utf8 @($t))
+            if ($null -eq $tokens) { $tokens = $set }
+            elseif (($set -join $LF) -cne ($tokens -join $LF)) { $unmet.Add("$($e.Path): Worker token set differs") }
+        }
+        $v = Get-Path $rep 'subtree_dacl', 'verdict_sha256'
+        if ($v -is [string] -and $v) {
+            $mod = @(Get-Path $rep 'subtree_dacl', 'modifiable_entries')
+            $unr = @(Get-Path $rep 'subtree_dacl', 'unreadable_entries')
+            $list = @(Sort-Utf8 @(@($mod + $unr) | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_.path }))
+            if ($null -eq $sub) { $sub = $v; $deny = $list }
+            elseif ($v -cne $sub -or ($list -join $LF) -cne ($deny -join $LF)) { $unmet.Add("$($e.Path): subtree DACL verdict hash or deny list differs") }
+        }
+        $kind = Get-Path $rep 'host_token', 'kind'
+        if ($kind -is [string]) { $kinds.Add($kind) }
+    }
+    if ($null -eq $tokens) { $unmet.Add('no run reached Ready (no Worker token set)') }
+    if ($null -eq $sub) { $unmet.Add('no report with a subtree DACL verdict hash') }
+    $kindSet = @(Sort-Utf8 $kinds.ToArray())
+    if ($kindSet.Count -eq 0) { $unmet.Add('no Host token kind in the reports') }
+    foreach ($k in $kindSet) { if ($k -cnotin $TokenKinds) { $unmet.Add("Host token kind '$k' is not accepted by the table") } }
+    foreach ($p in $deny) {
+        if ($p -cnotmatch '^readonly[01](\\[^\\/:\x00]+)*\z' -or $p -match '(^|\\)\.\.?(\\|\z)') { $unmet.Add('deny_list entry is not a readonlyN-relative path'); break }
+    }
+    $parent = $null
+    $ledgers = @{}
+    if ($null -eq $Prev) { $unmet.Add('no previous row (parent_job and ledgers cannot be carried over)') }
+    else {
+        $parent = Get-Path $Prev 'parent_job'
+        if ($parent -isnot [bool]) { $unmet.Add('previous row has no parent_job') }
+        foreach ($g in @(Get-Path $Prev 'gates')) { if ($null -ne $g) { $ledgers[[string](Get-Path $g 'gate')] = [string](Get-Path $g 'ledger') } }
+    }
+    $lists = [ordered]@{}
+    $gateRows = [Collections.Generic.List[object]]::new()
+    foreach ($id in $GateIds) {
+        $by = [hashtable]::new([StringComparer]::Ordinal)
+        foreach ($e in $Entries) { if ($id -cin @($e.Gates)) { $by[$e.Path] = $e.Sha } }
+        if ($by.Count -eq 0) { $unmet.Add("$($id): no evidence file"); continue }
+        $text = (@(Sort-Utf8 @($by.Keys)) | ForEach-Object { "$($by[$_])  $_" + $LF }) -join ''
+        $lists[$id] = $text
+        $ledger = ''
+        if ($ledgers.ContainsKey($id) -and $ledgers[$id]) { $ledger = $ledgers[$id] } elseif ($Prev) { $unmet.Add("$($id): no previous ledger") }
+        $gateRows.Add([ordered]@{ gate = $id; ledger = $ledger; evidence_sha256 = (Get-Sha256 ([Text.Encoding]::UTF8.GetBytes($text))) })
+    }
+    if ($unmet.Count) { return [pscustomobject]@{ Unmet = $unmet.ToArray(); Row = $null; Lists = $lists; Compare = $null } }
+    $row = [ordered]@{
+        key = [ordered]@{ cli_sha256 = $key.cli_sha256; worker_sha256 = $key.worker_sha256; release = $key.release; build = [int]$key.build; revision = [int]$key.revision; arch = $key.arch }
+        edition = $edition
+        drive_types = @(Sort-Utf8 $drives)
+        worker_token = @($tokens)
+        subtree_dacl_sha256 = $sub
+        deny_list = @($deny)
+        gates = $gateRows.ToArray()
+        host_token_kinds = $kindSet
+        parent_job = $parent
+        approved_at = $null
+    }
+    # 표는 64 KiB 상한이 있다(approved_at 값 길이를 더해 어림한다).
+    $size = [Text.Encoding]::UTF8.GetByteCount(([ordered]@{ version = 1; rows = @($row) } | ConvertTo-Json -Compress -Depth 8)) + 32
+    if ($size -gt $TableMax) { return [pscustomobject]@{ Unmet = @('the gate table would exceed 64 KiB'); Row = $null; Lists = $lists; Compare = $null } }
+    $same = { param($a, $b) if ((ConvertTo-Json $a -Compress -Depth 6) -ceq (ConvertTo-Json $b -Compress -Depth 6)) { 'same' } else { 'different' } }
+    $cmp = [ordered]@{
+        key = if (Test-SameKey (Get-Path $Prev 'key') $key) { 'same' } else { 'different' }
+        edition = & $same (Get-Path $Prev 'edition') $edition
+        drive_types = & $same @(Get-Path $Prev 'drive_types') $row.drive_types
+        worker_token = & $same @(Get-Path $Prev 'worker_token') $row.worker_token
+        subtree_dacl_sha256 = & $same (Get-Path $Prev 'subtree_dacl_sha256') $sub
+        deny_list = & $same @(Get-Path $Prev 'deny_list') $row.deny_list
+        host_token_kinds = & $same @(Get-Path $Prev 'host_token_kinds') $row.host_token_kinds
+        parent_job = & $same $parent (Get-Path $Prev 'parent_job')
+    }
+    [pscustomobject]@{ Unmet = @(); Row = $row; Lists = $lists; Compare = $cmp }
+}
+
+# apply 전 입력 대조: 초안 SHA-256이 지정 값과 같고, 증거 목록과 그 안의 각 파일 SHA-256이 초안 때와 같아야 한다. 오류 목록을 낸다.
+function Test-ApplyInputs([string]$Dir, [string]$Base, [string]$Sha) {
+    $errs = [Collections.Generic.List[string]]::new()
+    $draft = Join-Path $Dir 'draft.json'
+    if (-not (Test-Path -LiteralPath $draft)) { return @('draft.json is missing') }
+    if ((Get-FileSha $draft) -cne $Sha) { return @('draft SHA-256 differs from the given value') }
+    foreach ($g in @((Read-Json $draft).gates)) {
+        $list = Join-Path $Dir "evidence-$($g.gate).txt"
+        if (-not (Test-Path -LiteralPath $list) -or (Get-FileSha $list) -cne $g.evidence_sha256) { $errs.Add("$($g.gate): evidence list changed"); continue }
+        foreach ($line in @([IO.File]::ReadAllText($list) -split $LF | Where-Object { $_ })) {
+            $rel = $line.Substring(66)
+            $full = Join-Path $Base $rel
+            if (-not (Test-Path -LiteralPath $full) -or (Get-FileSha $full) -cne $line.Substring(0, 64)) { $errs.Add("$($g.gate): $rel changed") }
+        }
+    }
+    $errs.ToArray()
+}
+
+# manifest의 images 두 해시만 바꾼 새 본문. 각 해시 필드가 정확히 하나가 아니면 $null이다.
+function Update-ManifestText([string]$Text, [string]$Cli, [string]$Worker) {
+    foreach ($pair in @(@('cli_sha256', $Cli), @('worker_sha256', $Worker))) {
+        $ms = [regex]::Matches($Text, '"' + $pair[0] + '"\s*:\s*"([0-9a-f]{64})"')
+        if ($ms.Count -ne 1) { return $null }
+        $g = $ms[0].Groups[1]
+        $Text = $Text.Substring(0, $g.Index) + $pair[1] + $Text.Substring($g.Index + $g.Length)
+    }
+    $Text
+}
+
+# C-17 기대(run-code-slice plan C-17 표, wait는 maint-2026-12 spec §4). R은 run-code JSON, Code는 종료 코드다.
+function Test-C17([string]$Id, $R, [int]$Code) {
+    if ($null -eq $R) { return $false }
+    $done = $Code -eq 0 -and $R.status -ceq 'completed' -and $R.cleanup -ceq 'verified'
+    $calls = @($R.calls)
+    $value = Get-Path $R 'output', 'value'
+    $failed = { param($name, $stage) $Code -eq 1 -and $R.status -ceq 'failed' -and (Get-Path $R 'error', 'code') -ceq $name -and $R.cleanup -ceq 'verified' -and ($null -eq $stage -or (Get-Path $R 'error', 'stage') -ceq $stage) }
+    switch ($Id) {
+        'echo' { return $done -and $calls.Count -eq 1 -and $calls[0].call_id -eq 0 -and $calls[0].state -ceq 'response_received' -and ((ConvertTo-Json $value -Compress -Depth 8) -match 'synthetic') }
+        'deny' { return $done -and @($value).Count -eq 3 -and @(@($value) | Where-Object { $_ -cne 'AuthorizationDenied' }).Count -eq 0 -and $calls.Count -eq 3 -and @($calls | Where-Object { $_.state -cne 'not_dispatched' }).Count -eq 0 }
+        { $_ -in 'memory', 'cpu' } { return (& $failed 'ResourceLimitExceeded' 'Running') }
+        'surface' {
+            $vals = @(if ($value -is [Collections.IDictionary]) { $value.Values } elseif ($value -is [pscustomobject]) { $value.PSObject.Properties | ForEach-Object { $_.Value } })
+            return $done -and $vals.Count -gt 0 -and @($vals | Where-Object { $_ -cne 'undefined' }).Count -eq 0
+        }
+        'throw' { return (& $failed 'RuntimeError' $null) }
+        'wait' { return $done -and $value -ceq 'waited' -and $calls.Count -eq 0 }
+    }
+    $false
+}
+
+# ---- 단계 ----
+function Step-Preflight {
+    Add-Check 'non-elevated, Medium integrity' ((-not $Token.Elevated) -and $Token.Rid -eq 0x2000)
+    $g = Invoke-Job 60 @('git', 'status', '--porcelain') (StepFile 'git-status.txt')
+    Add-Check 'git status --porcelain is empty' ($g.Code -eq 0 -and $g.Text.Trim() -eq '')
+    $c = Invoke-Job 60 @('cargo', '+1.100.1', '--version') (StepFile 'cargo-version.txt')
+    Add-Check 'toolchain 1.100.1' ($c.Code -eq 0 -and $c.Text -match '^cargo 1\.100\.1 ')
+    Add-Check 'no cleanup latch or stale-gate-row' (@(Get-Locks).Count -eq 0)
+    Add-Check 'no codemode* process' (@(Get-Process -Name 'codemode*' -ErrorAction SilentlyContinue).Count -eq 0)
+    $pending = (Test-RegKey 'SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired') -or (Test-RegKey 'SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending')
+    Add-Check 'no restart-pending key' (-not $pending)
+    # 스크립트는 온라인 조회를 하지 않는다. 월간 창 확인은 증거 기록에 손으로 적는다.
+    Say 'record by hand: monthly window (mxc release, Dependabot PRs and alerts, new rquickjs/toolchain/rmcp versions); this script does not query online'
+    $script:Data['monthly_window'] = 'record by hand'
+}
+
+function Step-Build {
+    $b = @('cargo', '+1.100.1', 'build', '--locked', '--release', '--target', $Triple, '-p', 'codemode-cli', '-p', 'codemode-worker')
+    $r1 = Invoke-Job 900 $b (StepFile 'build-1.txt')
+    Add-Check 'C-05 release build' ($r1.Code -eq 0)
+    if (Test-AnyFail) { return }
+    $h1 = Get-Images
+    $cl = Invoke-Job 300 @('cargo', '+1.100.1', 'clean', '--locked', '--release', '--target', $Triple, '-p', 'rquickjs-sys', '-p', 'codemode-worker', '-p', 'codemode-cli') (StepFile 'clean.txt')
+    Add-Check 'cargo clean of the three packages' ($cl.Code -eq 0)
+    if (Test-AnyFail) { return }
+    $r2 = Invoke-Job 900 $b (StepFile 'build-2.txt')
+    Add-Check 'C-05 release rebuild' ($r2.Code -eq 0)
+    if (Test-AnyFail) { return }
+    $h2 = Get-Images
+    $same = $h1.Cli -ceq $h2.Cli -and $h1.Worker -ceq $h2.Worker
+    Add-Check 'both builds give the same two SHA-256' $same
+    $script:Data['first'] = @{ cli = $h1.Cli; worker = $h1.Worker }
+    $script:Data['second'] = @{ cli = $h2.Cli; worker = $h2.Worker }
+    if (-not $same) { return }
+    $path = Join-Path $Root $ManifestRel
+    $new = Update-ManifestText ([IO.File]::ReadAllText($path)) $h2.Cli $h2.Worker
+    Add-Check 'manifest images updated (one hash field each)' ($null -ne $new)
+    if ($null -eq $new) { return }
+    Copy-Item -LiteralPath $path -Destination (StepFile 'native-fixtures-before.json')
+    Write-Atomic $path $new
+    $script:Data['cli'] = $h2.Cli
+    $script:Data['worker'] = $h2.Worker
+    $script:Data['at'] = Get-Stamp
+}
+
+# cargo test 출력의 통과 수 합. 실패 줄이 있으면 -1이다.
+function Get-Passed([string]$Text) {
+    $n = 0
+    foreach ($m in [regex]::Matches($Text, 'test result: (ok|FAILED)\. (\d+) passed')) {
+        if ($m.Groups[1].Value -cne 'ok') { return -1 }
+        $n += [int]$m.Groups[2].Value
+    }
+    $n
+}
+function Invoke-Cargo([string]$Name, [int]$Seconds, [string[]]$Cmd, [switch]$Tests) {
+    # 점검 이름에 파일 이름으로 쓸 수 없는 문자(C-20의 '::' 등)가 있으면 '-'로 바꾼다.
+    $r = Invoke-Job $Seconds (@('cargo', '+1.100.1') + $Cmd) (StepFile (($Name -replace '[\\/:*?"<>|]', '-') + '.txt'))
+    if ($Tests) { $n = Get-Passed $r.Text; Add-Check $Name ($r.Code -eq 0 -and $n -gt 0) "passed=$n" }
+    else { Add-Check $Name ($r.Code -eq 0) }
+    $r
+}
+function Get-Dumpbin {
+    $vs = Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'Microsoft Visual Studio\Installer\vswhere.exe'
+    $r = Invoke-Job 60 @($vs, '-latest', '-products', '*', '-find', 'VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe') (StepFile 'vswhere.txt')
+    $p = @($r.Text -split '\r?\n' | Where-Object { $_ })[0]
+    if ($r.Code -ne 0 -or -not $p -or -not (Test-Path -LiteralPath $p)) { throw 'dumpbin not found' }
+    $p
+}
+
+function Step-Static {
+    $t = @('--target', $Triple)
+    [void](Invoke-Cargo 'C-02 fmt' 120 @('fmt', '--all', '--', '--check'))
+    [void](Invoke-Cargo 'C-03 wire_contract' 600 @('test', '--locked', '-p', 'codemode-protocol', '--test', 'wire_contract') -Tests)
+    [void](Invoke-Cargo 'C-04 policy_contract' 600 @('test', '--locked', '-p', 'codemode-sandbox', '--test', 'policy_contract') -Tests)
+    $tree = Invoke-Cargo 'C-06 worker tree' 120 (@('tree', '--locked') + $t + @('-p', 'codemode-worker', '-e', 'normal,build', '--prefix', 'none'))
+    $names = @([regex]::Matches($tree.Text, '(?m)^([A-Za-z0-9_-]+) v[0-9]') | ForEach-Object { $_.Groups[1].Value })
+    Add-Check 'C-06 worker tree crate names equal the baseline' ((@(Sort-Utf8 $names) -join $LF) -ceq (@(Sort-Utf8 $WorkerTree) -join $LF))
+    $pin = '(?m)^rquickjs\s*=\s*"=0\.15\.0"'
+    Add-Check 'C-06 rquickjs is pinned to =0.15.0' ((([IO.File]::ReadAllText((Join-Path $Root 'Cargo.toml')) -match $pin)) -or ([IO.File]::ReadAllText((Join-Path $Root 'crates\codemode-worker\Cargo.toml')) -match $pin))
+    [void](Invoke-Cargo 'C-07 clippy' 600 (@('clippy', '--locked', '--workspace', '--all-targets') + $t + @('--', '-D', 'warnings')))
+    [void](Invoke-Cargo 'C-10 check' 600 (@('check', '--locked', '--workspace') + $t))
+    [void](Invoke-Cargo 'C-11 frame_memory' 600 @('test', '--locked', '-p', 'codemode-protocol', '--test', 'frame_memory') -Tests)
+    [void](Invoke-Cargo 'C-12 unit tests' 600 (@('test', '--locked', '--no-fail-fast', '-p', 'codemode-sandbox', '--lib', '-p', 'codemode-worker', '-p', 'codemode-cli', '--bins') + $t) -Tests)
+    $hits = @(Get-ChildItem -LiteralPath (Join-Path $Root 'crates') -Recurse -Filter *.rs | Select-String -Pattern 'ConformanceEntry::open\(' | Where-Object { $_.Path -notmatch '\\codemode-sandbox\\tests\\' } | ForEach-Object { '{0}:{1}' -f [IO.Path]::GetRelativePath($Root, $_.Path), $_.LineNumber })
+    Add-Check 'C-13 exactly one ConformanceEntry::open call site, in conformance.rs' ($hits.Count -eq 1 -and $hits[0] -cmatch '^crates\\codemode-cli\\src\\conformance\.rs:[0-9]+\z')
+    $dump = Get-Dumpbin
+    $dep = Invoke-Job 120 @($dump, '/nologo', '/dependents', $WorkerRel) (StepFile 'C-16.txt')
+    $dlls = @([regex]::Matches($dep.Text, '(?m)^\s+(\S+\.dll)\s*$') | ForEach-Object { $_.Groups[1].Value.ToLowerInvariant() } | Select-Object -Unique)
+    $bad = @($dlls | Where-Object { $_ -notin $ImportBase -and $_ -notlike 'api-ms-win-crt-*' })
+    Add-Check 'C-16 Worker imports stay inside the baseline' ($dep.Code -eq 0 -and $dlls.Count -gt 0 -and $bad.Count -eq 0)
+    foreach ($img in $WorkerRel, $CliRel) {
+        $h = Invoke-Job 120 @($dump, '/nologo', '/headers', '/loadconfig', $img) (StepFile ('C-18-' + [IO.Path]::GetFileNameWithoutExtension($img) + '.txt'))
+        $ok = $h.Code -eq 0
+        foreach ($m in $ImageMarks) { $ok = $ok -and $h.Text.Contains($m, [StringComparison]::OrdinalIgnoreCase) }
+        Add-Check "C-18 CFG and CET marks in $img" $ok
+    }
+    $lib = @(Get-ChildItem -LiteralPath (Join-Path $Root "target\$Triple\release\build") -Recurse -Filter *.lib -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match 'rquickjs-sys' } | Sort-Object LastWriteTime -Descending)[0]
+    $lh = if ($lib) { Invoke-Job 120 @($dump, '/nologo', '/headers', $lib.FullName) (StepFile 'C-18-quickjs-lib.txt') }
+    Add-Check 'C-18 C object library has CFG marks' ($lh -and $lh.Code -eq 0 -and [regex]::Matches($lh.Text, [regex]::Escape($LibMark)).Count -gt 0)
+    $cfg = [IO.File]::ReadAllText((Join-Path $Root '.cargo\config.toml'))
+    Add-Check 'C-18 cc flags have /guard:cf and no /GS-' ($cfg.Contains('/guard:cf') -and -not $cfg.Contains('/GS-'))
+    Add-Check 'N-08 empty MXC_TELEMETRY_COMPONENT_PATH is forced' ($cfg -match 'MXC_TELEMETRY_COMPONENT_PATH\s*=\s*\{\s*value\s*=\s*""\s*,\s*force\s*=\s*true\s*\}')
+    $rel = Join-Path $Root "target\$Triple\release"
+    $dllTop = @(Get-ChildItem -LiteralPath $rel -File -Filter *.dll -ErrorAction SilentlyContinue)
+    $dllTel = @(Get-ChildItem -LiteralPath $rel -Recurse -File -Filter '*telemetry*.dll' -ErrorAction SilentlyContinue)
+    Add-Check 'N-08 no telemetry DLL in the release output tree' ($dllTop.Count -eq 0 -and $dllTel.Count -eq 0)
+    $lock = [IO.File]::ReadAllText((Join-Path $Root 'Cargo.lock'))
+    $toml = [IO.File]::ReadAllText((Join-Path $Root 'Cargo.toml'))
+    Add-Check 'N-08 mxc-sdk rev is the reviewed release commit (build script unchanged with it)' ($lock.Contains("rev=$MxcRev#$MxcRev") -and $toml.Contains("rev = ""$MxcRev"""))
+    $d = Invoke-Job 300 @('cargo', 'deny', 'check', '-D', 'yanked', 'advisories') (StepFile 'cargo-deny.txt')
+    Add-Check 'cargo deny check -D yanked advisories' ($d.Code -eq 0)
+    $e = Invoke-Cargo 'C-20 js::edge' 600 (@('test', '--locked', '-p', 'codemode-worker', '--bins') + $t + @('js::edge'))
+    $n = Get-Passed $e.Text
+    Add-Check 'C-20 at least 5 js::edge tests passed' ($e.Code -eq 0 -and $n -ge 5) "passed=$n"
+}
+
+# case 하나: 전후 snapshot(launcher-exit는 10초 뒤 한 번 더), 실행, 판정·키·snapshot 대조.
+function Get-Snapshot([string]$Tag) {
+    $dir = Join-Path $script:StepDir 'snap'
+    if (-not (Test-Path -LiteralPath $dir)) { [void](New-Item -ItemType Directory -Path $dir) }
+    $file = Join-Path $dir "$Tag.json"
+    $r = Invoke-Job 60 @([Environment]::ProcessPath, '-NoProfile', '-File', (Join-Path $Root "$Fixtures\residue-snapshot.ps1"), '-Out', $file) (StepFile "$Tag.snap.txt")
+    if ($r.Code -eq 0 -and (Test-Path -LiteralPath $file)) { Read-Json $file }
+}
+# $Base: 이 case의 before 대신 비교할 snapshot. $Removed: 보고서 stale_runs_removed가 정확히 이 run ID여야 한다.
+function Invoke-Case([string]$Id, [int]$Seconds, [bool]$Launcher, $Base = $null, [string]$Removed = '') {
+    $before = Get-Snapshot "$Id-before"
+    if ($Base) { $before = $Base }
+    $file = StepFile "$Id.json"
+    $r = Invoke-Job $Seconds @($CliRel, 'conformance', '--case', $Id, '--manifest', $ManifestRel) $file
+    $after = Get-Snapshot "$Id-after"
+    $late = $null
+    if ($Launcher) { Start-Sleep -Seconds 10; $late = Get-Snapshot "$Id-after10s" }
+    $script:Files.Add((Get-Rel $file))
+    $rep = Get-Report $r.Text
+    Add-Check "$Id report parsed" ($rep -and $rep.case -ceq $Id)
+    if (-not $rep) { return }
+    Add-Check "$Id verdict matched" ((Get-CaseVerdict $rep) -ceq 'matched') ([string](Get-CaseVerdict $rep))
+    Add-Check "$Id report key equals the build key" (Test-SameKey (Get-Path $rep 'probe', 'key') $script:BuildKey)
+    if ($Removed) { Add-Check "$Id Host start removed the left run directory" ((@(Get-Path $rep 'stale_runs_removed') -join ',') -ceq $Removed) }
+    $script:CaseBefore = $before; $script:LeftRun = ''
+    foreach ($s in @(@('after', $after), @('after10s', $late))) {
+        if ($s[0] -ceq 'after10s' -and -not $Launcher) { continue }
+        # if 문 출력은 빈 배열을 $null로 풀므로 바깥에서 @()로 감싼다(StrictMode의 .Count).
+        $d = @(if ($before -and $s[1]) { Compare-Snapshot $before $s[1] -DropLocks:$Launcher } else { 'missing' })
+        if ($s[0] -ceq 'after' -and $d.Count -and (Test-OwnAcnoOnly $before $after $rep $Launcher)) {
+            $waited = $null
+            for ($k = 1; $k -le 6 -and $null -eq $waited; $k++) {
+                Start-Sleep -Seconds 5
+                $again = Get-Snapshot "$Id-settle-$k"
+                if ($again -and @(Compare-Snapshot $before $again -DropLocks:$Launcher).Count -eq 0) { $waited = 5 * $k }
+            }
+            $script:Data["$Id-acno-settle-seconds"] = $waited
+            Add-Check "$Id own container named-object directory cleared within 30 s" ($null -ne $waited) "after=$($d -join ','); seconds=$waited"
+            if ($null -ne $waited) { $d = @() }
+        }
+        if ($s[0] -ceq 'after' -and $Id -ceq 'lifecycle-fault' -and $d.Count) {
+            $left = Get-LastSampleRun $before $after $rep
+            # 하위 디렉터리는 이름 뒤에 '/'를 붙여 파일 deny-list.txt와 구분한다. @()는 바깥에 둔다(if 출력이 배열을 푼다).
+            $names = @(if ($left) { Get-ChildItem -LiteralPath (Join-Path $Root ".local\runs\$left") -Force -ErrorAction SilentlyContinue | ForEach-Object { if ($_.PSIsContainer) { $_.Name + '/' } else { $_.Name } } })
+            if ($left -and $names.Count -eq 1 -and $names[0] -ceq 'deny-list.txt') {
+                $script:LeftRun = $left
+                Add-Check "$Id snapshot after differs only by the last sample run directory (deny-list.txt only)" $true $left
+                continue
+            }
+        }
+        Add-Check "$Id snapshot $($s[0]) equals before outside time fields" ($d.Count -eq 0) ($d -join ',')
+    }
+}
+
+function Step-Cases {
+    $doc = Get-Doctor 'doctor-prerow.json'
+    $key = Get-Path $doc.Json 'probe', 'key'
+    $img = Get-Images
+    Add-Check 'C-08 before the row: not Ready and row_matched false' ($doc.Json -and $doc.Json.verdict -cne 'Ready' -and (Get-Path $doc.Json 'probe', 'row_matched') -eq $false)
+    Add-Check 'doctor key hashes equal the build images' ($key -and $key.cli_sha256 -ceq $img.Cli -and $key.worker_sha256 -ceq $img.Worker)
+    $script:Data['doctor'] = Get-Rel (StepFile 'doctor-prerow.json')
+    $echo = Invoke-Job 60 @($CliRel, 'run-code', '--code', "$Fixtures/run-code/echo.js") (StepFile 'c17-echo-prerow.json')
+    $e = Find-Json $echo.Text 'status'
+    Add-Check 'C-17 echo before the row: rejected MissingCapability Probed, exit 1' ($e -and $echo.Code -eq 1 -and $e.status -ceq 'rejected' -and (Get-Path $e 'error', 'code') -ceq 'MissingCapability' -and (Get-Path $e 'error', 'stage') -ceq 'Probed')
+    if (Test-AnyFail) { return }
+    $script:BuildKey = $key
+    foreach ($c in $Cases) {
+        Invoke-Case $c[0] $c[1] ($c[0] -ceq 'child-deny-launcher-exit')
+        if (Test-AnyFail) { return }
+    }
+}
+
+function Step-Lifecycle {
+    Add-Check 'no cleanup latch (the owner deletes it after checking the snapshots)' (@(Get-Locks).Count -eq 0)
+    if (Test-AnyFail) { return }
+    Initialize-BuildKey
+    Invoke-Case 'lifecycle-fault' $LifecycleSeconds $false
+    if ((Test-AnyFail) -or -not $script:LeftRun) { return }
+    # 남은 마지막 표본 디렉터리는 다음 Host 시작이 지운다: smoke 한 번으로 정리와 lifecycle-fault 실행 전 상태를 확인한다.
+    $smoke = @($Cases | Where-Object { $_[0] -ceq 'smoke' })[0]
+    Invoke-Case 'smoke' $smoke[1] $false $script:CaseBefore $script:LeftRun
+}
+
+function Step-N08 {
+    $dir = Join-Path $Root $N08Rel
+    $passed = 0
+    for ($i = 1; $i -le 3 -and $passed -lt 2; $i++) {
+        $before = @(Get-ChildItem -LiteralPath $dir -File -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
+        [void](Invoke-Job 360 @([Environment]::ProcessPath, '-NoProfile', '-File', (Join-Path $Root "$Fixtures\n08-observe.ps1")) (StepFile "n08-run-$i.txt"))
+        $new = @(Get-ChildItem -LiteralPath $dir -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -cnotin $before } | Sort-Object Name)
+        $obs = @($new | Where-Object { $_.Name -cmatch '^observer-.*\.jsonl\z' })
+        $sum = $null
+        if ($obs.Count -eq 1) {
+            foreach ($l in [IO.File]::ReadLines($obs[0].FullName)) {
+                if ($l -like '*"kind":"summary"*') { $o = $l | ConvertFrom-Json; if ($o.kind -ceq 'summary') { $sum = $o } }
+            }
+        }
+        $ok = $sum -and ([string](Get-Path $sum 'verdict_hint')).StartsWith('review:') -and (Get-Path $sum 'gap_count') -eq 0 -and (Get-Path $sum 'product_sockets') -eq 0 -and (Get-Path $sum 'unexpected_product_processes') -eq 0
+        $script:Data["run$i"] = if ($ok) { 'pass' } else { 'not pass' }
+        if ($ok) { $passed++; foreach ($f in $new) { $script:Files.Add((Get-Rel $f.FullName)) } }
+    }
+    Add-Check 'two passing observer runs (at most three attempts)' ($passed -ge 2) "passed=$passed"
+}
+
+# Host 앱의 셸에서 직접 실행한다(바깥 감독 도구를 더하지 않는다: 계보의 Job 소속이 Host 앱 자신의 상태여야 한다).
+# fixture가 같은 프로세스에서 돌아야 계보가 이전 기록과 같다. fixture 안의 제품 명령은 fixture가 jobrun으로 감독한다.
+function Step-HostNested {
+    Initialize-BuildKey
+    $fx = Join-Path $Root "$Fixtures\host-nested.ps1"
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try { $lines = @(& $fx *>&1) } finally { $ErrorActionPreference = $prev }
+    $text = (@($lines | ForEach-Object { "$_" })) -join $LF
+    $file = StepFile "host-nested-$HostName.txt"
+    Write-Text $file ($text + $LF)
+    $script:Files.Add((Get-Rel $file))
+    $chain = Find-Json $text 'chain'
+    $names = @(@(Get-Path $chain 'chain') | ForEach-Object { [string](Get-Path $_ 'name') })
+    Add-Check "process chain contains the $HostName Host app" (@($names | Where-Object { $_ -match "^$HostName(\.exe)?\z" }).Count -gt 0)
+    $script:Data['in_job'] = @(@(Get-Path $chain 'chain') | ForEach-Object { Get-Path $_ 'in_job' })
+    $rep = Get-Report $text
+    Add-Check 'host-nested report parsed' ($rep -and $rep.case -ceq 'host-nested')
+    if (-not $rep) { return }
+    Add-Check 'host-nested verdict matched' ((Get-CaseVerdict $rep) -ceq 'matched') ([string](Get-CaseVerdict $rep))
+    Add-Check 'report key equals the build key' (Test-SameKey (Get-Path $rep 'probe', 'key') $script:BuildKey)
+}
+
+# 소유자의 일반(비상승) 터미널 단계. 신호는 소유자가 손으로 Ctrl-C 한 번이고 이 스크립트는 만들지 않는다.
+# Ctrl-C로 파이프라인이 멈춰도 기록이 남도록 finally에서 판정까지 끝낸다.
+function Step-Ctrlc {
+    Initialize-BuildKey
+    $reportFile = StepFile 'ctrlc.report.json'
+    $null = Read-Host 'Press Enter to start cancel-timeout, wait about 2 seconds, then press Ctrl-C once (within 5 seconds)'
+    $a = @('--timeout', '180', '--', $CliRel, 'conformance', '--case', 'cancel-timeout', '--manifest', $ManifestRel)
+    $proc = Start-Process -FilePath 'jobrun' -ArgumentList $a -NoNewWindow -PassThru -RedirectStandardOutput $reportFile
+    $null = $proc.Handle
+    try {
+        $proc.WaitForExit()
+    } finally {
+        $proc.WaitForExit()
+        $hex = '0x{0:X8}' -f $proc.ExitCode
+        $exitFile = StepFile 'ctrlc.json'
+        Write-Text $exitFile ((@{ exit_code = $proc.ExitCode; exit_hex = $hex; expected_hex = '0xC000013A' } | ConvertTo-Json -Compress) + $LF)
+        $script:Data['report'] = Get-Rel $reportFile
+        $script:Data['exit'] = Get-Rel $exitFile
+        Add-Check 'cancel-timeout exits 0xC000013A after one owner Ctrl-C' ($hex -ceq '0xC000013A') $hex
+        $rep = if (Test-Path -LiteralPath $reportFile) { Get-Report ([IO.File]::ReadAllText($reportFile)) }
+        Add-Check 'report is cancel-timeout with a user cancel sent after start' (Test-UserCancel $rep)
+        Add-Check 'report key equals the build key' ($rep -and (Test-SameKey (Get-Path $rep 'probe', 'key') $script:BuildKey))
+        $script:Finished = $true
+        Complete-Step
+    }
+}
+
+# 증거 항목 하나: 보고서가 있으면 그 gates가, 없으면(n08 기록) 인자 Gates가 그 파일이 증거인 관문이다.
+function New-Entry([string]$Rel, [string[]]$Gates, [switch]$NoReport) {
+    $full = Join-Path $Root $Rel
+    $text = [IO.File]::ReadAllText($full)
+    $rep = if ($NoReport) { $null } else { Get-Report $text }
+    if ($rep) { $Gates = @(Get-Path $rep 'gates' | ForEach-Object { [string]$_ }) }
+    [pscustomobject]@{ Path = $Rel.Replace('\', '/'); Sha = (Get-FileSha $full); Gates = @($Gates); Report = $rep }
+}
+# build 뒤 소유자가 만든 elevated-host 기록(<stamp>.json)과 같은 stamp의 cancel-timeout 기록 두 개 중 가장 늦은 것.
+function Find-Elevated([string]$After) {
+    $d = Join-Path $Root '.local\proofs\elevated-host'
+    if (-not (Test-Path -LiteralPath $d)) { return $null }
+    foreach ($f in @(Get-ChildItem -LiteralPath $d -File | Where-Object { $_.Name -cmatch '^[0-9]{8}T[0-9]{6}Z\.json\z' } | Sort-Object Name -Descending)) {
+        $stamp = $f.BaseName
+        if ([string]::CompareOrdinal($stamp, $After) -le 0) { break }
+        $rep = Join-Path $d "$stamp.cancel-timeout.report.json"
+        $step = Join-Path $d "$stamp.cancel-timeout.json"
+        if ((Test-Path -LiteralPath $rep) -and (Test-Path -LiteralPath $step)) { return [pscustomobject]@{ Record = $f.FullName; Report = $rep; Step = $step } }
+    }
+}
+
+function Step-Draft {
+    $build = Get-Pass 'build'
+    $doctor = Read-Json (Join-Path $Root (Get-Pass 'cases').data.doctor)
+    $entries = [Collections.Generic.List[object]]::new()
+    foreach ($k in 'cases', 'lifecycle', 'host-nested:claude', 'host-nested:codex') {
+        foreach ($f in @((Get-Pass $k).files)) { $entries.Add((New-Entry $f)) }
+    }
+    # Ctrl-C 종료 기록은 보고서가 없으므로 짝 보고서의 관문에 넣는다(apply 때 함께 다시 해시한다).
+    $ct = Get-Pass 'ctrlc'
+    $ctr = New-Entry $ct.data.report
+    $entries.Add($ctr)
+    $entries.Add((New-Entry $ct.data.exit $ctr.Gates -NoReport))
+    foreach ($f in @((Get-Pass 'n08').files)) { $entries.Add((New-Entry $f @('N-08') -NoReport)) }
+    $pre = [Collections.Generic.List[string]]::new()
+    $ev = Find-Elevated $build.data.at
+    if (-not $ev) { $pre.Add('no elevated-host record made after the build (with its cancel-timeout pair)') }
+    else {
+        $step = Read-Json $ev.Step
+        if ($step.exit_hex -cne '0xC000013A') { $pre.Add('elevated-host Ctrl-C step did not exit 0xC000013A') }
+        $rec = New-Entry (Get-Rel $ev.Record)
+        if (-not $rec.Report -or (Get-CaseVerdict $rec.Report) -cne 'matched') { $pre.Add('elevated-host report is missing or not matched') }
+        $entries.Add($rec)
+        $pair = New-Entry (Get-Rel $ev.Report)
+        if (-not (Test-UserCancel $pair.Report)) { $pre.Add('elevated-host cancel-timeout report is missing or has no user cancel sent after start') }
+        $entries.Add($pair)
+        $entries.Add((New-Entry (Get-Rel $ev.Step) $pair.Gates -NoReport))
+    }
+    $table = Join-Path $Root $TableRel
+    $prev = if (Test-Path -LiteralPath $table) { @((Read-Json $table).rows)[0] }
+    $d = New-Draft ([pscustomobject]@{ Cli = $build.data.cli; Worker = $build.data.worker }) $doctor $prev $entries.ToArray()
+    $unmet = @($pre) + @($d.Unmet)
+    Add-Check 'no unmet draft condition' ($unmet.Count -eq 0) ("unmet=$($unmet.Count)")
+    foreach ($u in $unmet) { Add-Check "unmet: $u" $false }
+    if ($unmet.Count) { return }
+    foreach ($id in $d.Lists.Keys) { Write-Text (StepFile "evidence-$id.txt") $d.Lists[$id] }
+    $draft = StepFile 'draft.json'
+    Write-Text $draft (($d.Row | ConvertTo-Json -Depth 8) + $LF)
+    $inJob = [ordered]@{}
+    foreach ($h in 'claude', 'codex') { $inJob[$h] = @((Get-Pass "host-nested:$h").data.in_job) }
+    Write-Text (StepFile 'draft-compare.json') (([ordered]@{ fields = $d.Compare; host_nested_in_job = $inJob } | ConvertTo-Json -Depth 6) + $LF)
+    $s = Get-State
+    $lines = @($s.steps | ForEach-Object { "$($_.step) $($_.verdict)" })
+    $lines += 'evidence files per gate: ' + (($GateIds | ForEach-Object { '{0}={1}' -f $_, @($d.Lists[$_] -split $LF | Where-Object { $_ }).Count }) -join ' ')
+    Write-Text (StepFile 'public-summary.txt') (($lines -join $LF) + $LF)
+    $sha = Get-FileSha $draft
+    $script:Data['draft_sha256'] = $sha
+    Say "draft-sha256: $sha"
+}
+
+function Step-Apply {
+    $table = Join-Path $Root $TableRel
+    $before = if (Test-Path -LiteralPath $table) { Get-FileSha $table } else { '' }
+    $dir = Join-Path $Root (Get-Pass 'draft').dir
+    $errs = @(Test-ApplyInputs $dir $Root $DraftSha256)
+    Add-Check 'draft and evidence SHA-256 equal the approved ones' ($errs.Count -eq 0) ($errs -join '; ')
+    if (Test-AnyFail) {
+        $after = if (Test-Path -LiteralPath $table) { Get-FileSha $table } else { '' }
+        Add-Check 'gate table untouched' ($before -ceq $after)
+        return
+    }
+    $row = Read-Json (Join-Path $dir 'draft.json')
+    $row.approved_at = [DateTimeOffset]::Now.ToString('yyyy-MM-dd\THH:mm:sszzz', [Globalization.CultureInfo]::InvariantCulture)
+    $json = [ordered]@{ version = 1; rows = @($row) } | ConvertTo-Json -Compress -Depth 8
+    Add-Check 'table within 64 KiB' ([Text.Encoding]::UTF8.GetByteCount($json) -le $TableMax)
+    if (Test-AnyFail) { return }
+    if (Test-Path -LiteralPath $table) { Copy-Item -LiteralPath $table -Destination (StepFile 'gate-table-before.json') }
+    Write-Atomic $table $json
+    $doc = Get-Doctor 'doctor-after.json'
+    $sha = Get-FileSha $table
+    $script:Data['table_sha256'] = $sha
+    Add-Check 'C-08 Ready with row_matched' ($doc.Json -and $doc.Json.verdict -ceq 'Ready' -and (Get-Path $doc.Json 'probe', 'row_matched') -eq $true)
+    Add-Check 'doctor reports no stale-gate-row' ($doc.Json -and (Get-Path $doc.Json 'staleGateRow') -eq $false)
+    Add-Check 'doctor table SHA-256 equals the written table' ($doc.Json -and (Get-Path $doc.Json 'probe', 'gate_table_sha256') -ceq $sha)
+    if (Test-AnyFail) { Say 'stop and ask the owner: the table was replaced (the old one is kept in the step directory)' }
+    else { Say "owner command (administrator terminal, repository root, pwsh): jobrun --timeout 60 -- $CliRel run-code --code $Fixtures/run-code/echo.js > .local/proofs/regate/$Run/elevated-echo.json" }
+}
+
+function Step-Post {
+    $echoOut = Join-Path $script:RunDir 'elevated-echo.json'
+    if (-not (Test-Path -LiteralPath $echoOut)) { Say "owner command (administrator terminal, repository root, pwsh): jobrun --timeout 60 -- $CliRel run-code --code $Fixtures/run-code/echo.js > .local/proofs/regate/$Run/elevated-echo.json" }
+    foreach ($id in $Fixtures7) {
+        $js = "$Fixtures/run-code/$id.js"
+        $script:Data["sha256_$id"] = Get-FileSha (Join-Path $Root $js)
+        $r = Invoke-Job 60 @($CliRel, 'run-code', '--code', $js) (StepFile "c17-$id.json")
+        Add-Check "C-17 $id" (Test-C17 $id (Find-Json $r.Text 'status') $r.Code)
+    }
+    Add-Check 'no cleanup latch after the fixtures' (@(Get-Locks).Count -eq 0)
+    $e = if (Test-Path -LiteralPath $echoOut) { Find-Json ([IO.File]::ReadAllText($echoOut)) 'status' }
+    Add-Check 'owner elevated echo: completed and verified' ($e -and $e.status -ceq 'completed' -and $e.cleanup -ceq 'verified')
+}
+
+# 드라이브 변경 시험(spec §4): Worker가 뜬 뒤 빈 대상 디렉터리를 새 문자에 subst로 붙이고, 실행이 VerificationFailed로 끝나는지 본다.
+function Get-SubstMap([string]$Tag) {
+    $r = Invoke-Job 30 @('subst') (StepFile "subst-$Tag.txt")
+    $m = @{}
+    foreach ($l in ($r.Text -split $LF)) { if ($l -match '^([A-Z]):\\: => (.+)$') { $m[$Matches[1]] = $Matches[2].TrimEnd() } }
+    $m
+}
+function Get-Letters { @([IO.Directory]::GetLogicalDrives() | ForEach-Object { $_.Substring(0, 1) } | Sort-Object) }
+function Test-NoPackageAce([string]$Path) {
+    foreach ($r in (Get-Acl -LiteralPath $Path).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+        $s = $r.IdentityReference.Value
+        if ($r.AccessControlType -eq 'Allow' -and ($s -eq 'S-1-15-2-1' -or $s -eq 'S-1-15-2-2' -or $s.StartsWith('S-1-15-3-'))) { return $false }
+    }
+    $true
+}
+function Step-DriveChange {
+    Add-Check 'no cleanup latch' (@(Get-Locks).Count -eq 0) -Block
+    Add-Check 'no codemode-worker process' (@(Get-Process -Name 'codemode-worker' -ErrorAction SilentlyContinue).Count -eq 0) -Block
+    if (Test-AnyFail) { return }
+    $substBefore = Get-SubstMap 'before'
+    $lettersBefore = Get-Letters
+    $letter = $null
+    foreach ($c in 90..68) { $l = [string][char]$c; if ($l -notin $lettersBefore -and -not $substBefore.ContainsKey($l)) { $letter = $l; break } }
+    Add-Check 'a free drive letter exists (Z down to D)' ($null -ne $letter) -Block
+    if (Test-AnyFail) { return }
+    $mount = Join-Path $Root ".local\tmp\subst-$Run"
+    Add-Check 'target directory is new' (-not (Test-Path -LiteralPath $mount)) -Block
+    if (Test-AnyFail) { return }
+    [void](New-Item -ItemType Directory -Path $mount)
+    $attempted = $false
+    $ran = $false
+    $code = $null
+    $out = StepFile 'wait.json'
+    try {
+        Add-Check 'target has no ACE for application packages or capability SIDs' (Test-NoPackageAce $mount) -Block
+        if (Test-AnyFail) { return }
+        $p = Start-Process -FilePath 'jobrun' -ArgumentList @('--timeout', '60', '--', $CliRel, 'run-code', '--code', "$Fixtures/run-code/wait.js") -NoNewWindow -PassThru -RedirectStandardOutput $out -RedirectStandardError "$out.err"
+        $null = $p.Handle
+        $seen = $false
+        $deadline = [DateTime]::UtcNow.AddSeconds(10)
+        while (-not $p.HasExited -and [DateTime]::UtcNow -lt $deadline) {
+            if (@(Get-Process -Name 'codemode-worker' -ErrorAction SilentlyContinue).Count) { $seen = $true; break }
+            Start-Sleep -Milliseconds 50
+        }
+        Add-Check 'a codemode-worker process appeared within 10 seconds' $seen -Block
+        if ($seen) {
+            $attempted = $true
+            $s = Invoke-Job 30 @('subst', "$($letter):", $mount) (StepFile 'subst-attach.txt')
+            $visible = $s.Code -eq 0 -and (Test-Path -LiteralPath "$($letter):\")
+            Add-Check 'subst attached and the drive root is visible' $visible -Block
+            $ran = $visible
+        }
+        $p.WaitForExit()
+        $code = $p.ExitCode
+    } finally {
+        $map = Get-SubstMap 'after-run'
+        if ($map.ContainsKey($letter)) {
+            $same = [IO.Path]::GetFullPath(($map[$letter] -replace '^\\\?\?\\', '')).TrimEnd('\') -ieq $mount.TrimEnd('\')
+            if ($same) { [void](Invoke-Job 30 @('subst', "$($letter):", '/d') (StepFile 'subst-detach.txt')) }
+            else { Add-Check 'the letter maps elsewhere; left untouched' $false }
+        }
+        $gone = -not (Get-SubstMap 'final').ContainsKey($letter) -and -not (Test-Path -LiteralPath "$($letter):\")
+        if ($attempted -or -not $gone) { Add-Check 'mapping removed and the letter is gone' $gone "if it remains: subst $($letter): /d" }
+        $removed = $false
+        if ($gone) { try { [IO.Directory]::Delete($mount); $removed = $true } catch { } }
+        Add-Check 'target directory removed (only after the letter is gone)' $removed
+        $substAfter = Get-SubstMap 'compare'
+        $same = ((@($substBefore.Keys | Sort-Object) -join ',') + '|' + (@($substBefore.Values | Sort-Object) -join ',')) -ceq ((@($substAfter.Keys | Sort-Object) -join ',') + '|' + (@($substAfter.Values | Sort-Object) -join ','))
+        Add-Check 'subst list and logical drives equal those before' ($same -and ((Get-Letters) -join ',') -ceq ($lettersBefore -join ','))
+    }
+    if (-not $ran) { return }
+    $o = Find-Json ([IO.File]::ReadAllText($out)) 'status'
+    Add-Check 'wait fails with VerificationFailed Reaped "drive set changed", no output, cleanup verified, exit 1' ($o -and $code -eq 1 -and $o.status -ceq 'failed' -and (Get-Path $o 'error', 'code') -ceq 'VerificationFailed' -and (Get-Path $o 'error', 'stage') -ceq 'Reaped' -and (Get-Path $o 'error', 'message') -ceq 'drive set changed' -and $null -eq $o.output -and $o.cleanup -ceq 'verified')
+    Add-Check 'no new cleanup latch' (@(Get-Locks).Count -eq 0)
+    $doc = Get-Doctor 'doctor-after.json'
+    Add-Check 'C-08 Ready with row_matched' ($doc.Json -and $doc.Json.verdict -ceq 'Ready' -and (Get-Path $doc.Json 'probe', 'row_matched') -eq $true)
+}
+
+# ---- 자체 시험: 제품·외부 명령을 쓰지 않고 설정 파일을 쓰지 않는다. 임시 디렉터리(.local/tmp/ 아래)는 끝나면 지운다 ----
+function Invoke-SelfTest {
+    $script:SelfFail = 0
+    function Assert-That([string]$Name, $Cond) {
+        if ($Cond) { Say "  PASS $Name" } else { Say "  FAIL $Name"; $script:SelfFail++ }
+    }
+    function New-Fake([string]$Case, [string[]]$Gates, $Tokens, [string]$Sub, $Kind, $Key, [string[]]$Mod, [string[]]$Unr) {
+        $o = [ordered]@{
+            case = $Case; gates = @($Gates); probe = @{ key = $Key }; row = @{ verdict = 'matched' }
+            runs = @(@{ host = @{ worker_token = $Tokens } })
+            subtree_dacl = @{ verdict_sha256 = $Sub; modifiable_entries = @($Mod | ForEach-Object { @{ path = $_ } }); unreadable_entries = @($Unr | ForEach-Object { @{ path = $_ } }) }
+            host_token = if ($null -eq $Kind) { $null } else { @{ kind = $Kind } }
+        }
+        $o | ConvertTo-Json -Depth 8 -Compress | ConvertFrom-Json
+    }
+    function New-Ent([string]$Path, [string]$ShaChar, $Gates, $Report) {
+        [pscustomobject]@{ Path = $Path; Sha = ($ShaChar * 64); Gates = @($Gates); Report = $Report }
+    }
+    $tmpRoot = Join-Path $Root '.local\tmp'
+    $tmp = Join-Path $tmpRoot ('regate-selftest-' + [guid]::NewGuid().ToString('N'))
+    [void](New-Item -ItemType Directory -Path $tmp -Force)
+    try {
+        # 구문 분석
+        $perr = $null
+        $ptok = $null
+        [void][Management.Automation.Language.Parser]::ParseFile($PSCommandPath, [ref]$ptok, [ref]$perr)
+        Assert-That 'syntax: no parse errors' ($perr.Count -eq 0)
+
+        # -Run 형식
+        Assert-That '-Run: accepts yyyyMMddTHHmmssZ-<7 hex>' (Test-RunId '20261210T051234Z-abc1234')
+        foreach ($bad in '', 'abc', '20261210T051234Z-ABC1234', '20261210T051234Z-abc123', '20261210T051234Z-abc12345', '20261210t051234z-abc1234', "20261210T051234Z-abc1234$LF", '..\20261210T051234Z-abc1234') {
+            Assert-That "-Run: rejects '$($bad.Replace($LF, '\n'))'" (-not (Test-RunId $bad))
+        }
+
+        # UTF-8 바이트 순 정렬·중복 제거(U+FF5E는 EF BD 9E, U+1F600은 F0 9F 98 80이라 UTF-16 순서와 반대다)
+        $wide = [string][char]0xFF5E
+        $emoji = [char]::ConvertFromUtf32(0x1F600)
+        $sorted = @(Sort-Utf8 @($emoji, 'b', $wide, 'a', 'b', 'B'))
+        Assert-That 'sort: UTF-8 byte order, duplicates removed' (($sorted -join '|') -ceq ('B|a|b|' + $wide + '|' + $emoji))
+
+        # 행 초안 규칙
+        $cli = 'a' * 64
+        $wrk = 'b' * 64
+        $key = [pscustomobject]@{ cli_sha256 = $cli; worker_sha256 = $wrk; release = 'R1'; build = 100; revision = 7; arch = 'x64' }
+        $tokUnsorted = @('privilege:SeX:0x00000003', 'group:S-1-1-0:0x00000007')
+        $mod = @(('readonly1\x' + $emoji), 'readonly0\a', ('readonly1\x' + $wide))
+        $unr = @(('readonly1\x' + $wide), 'readonly1\b')
+        $h = '1' * 64
+        $rA = New-Fake 'smoke' @('N-01', 'N-02', 'N-03', 'N-04', 'N-05', 'N-06', 'N-07') $tokUnsorted $h 'limited' $key $mod $unr
+        $rB = New-Fake 'host-nested' @('N-09') $tokUnsorted $h 'demoted' $key $mod $unr
+        $rC = New-Fake 'lifecycle-fault' @('N-05') $null '' $null $key @() @()
+        $rC.subtree_dacl = $null
+        $entries = @(
+            (New-Ent 'cases/z.json' '3' @('N-01', 'N-02', 'N-03', 'N-04', 'N-05', 'N-06', 'N-07') $rA)
+            (New-Ent 'a/first.json' '4' @('N-01') $rA)
+            (New-Ent 'hn.txt' '5' @('N-09') $rB)
+            (New-Ent 'lc.json' '6' @('N-05') $rC)
+            (New-Ent 'n08/observer.jsonl' '7' @('N-08') $null)
+        )
+        $doctor = [pscustomobject]@{ host = [pscustomobject]@{ edition = 'Ed' }; probe = [pscustomobject]@{ key = $key; drive_types = @('fixed'); row_matched = $false } }
+        $build = [pscustomobject]@{ Cli = $cli; Worker = $wrk }
+        $gateRows = @(1..9 | ForEach-Object { [pscustomobject]@{ gate = "N-0$_"; ledger = "L$_"; evidence_sha256 = ('9' * 64) } })
+        $prev = [pscustomobject]@{ key = $key; edition = 'Ed'; drive_types = @('fixed'); worker_token = @('group:S-1-1-0:0x00000007', 'privilege:SeX:0x00000003'); subtree_dacl_sha256 = ('8' * 64); deny_list = @('readonly0\a'); gates = $gateRows; host_token_kinds = @('limited'); parent_job = $true; approved_at = 'x' }
+        $d = New-Draft $build $doctor $prev $entries
+        Assert-That 'draft: complete input has no unmet condition' ($d.Unmet.Count -eq 0)
+        $row = $d.Row
+        Assert-That 'draft: key, edition, drive_types come from the reports and doctor' ($row.key.cli_sha256 -ceq $cli -and $row.key.build -eq 100 -and $row.edition -ceq 'Ed' -and ($row.drive_types -join ',') -ceq 'fixed')
+        Assert-That 'draft: worker_token is the sorted common set' (($row.worker_token -join '|') -ceq 'group:S-1-1-0:0x00000007|privilege:SeX:0x00000003')
+        Assert-That 'draft: subtree hash and deny_list (modifiable + unreadable, UTF-8 order, no duplicates)' ($row.subtree_dacl_sha256 -ceq $h -and ($row.deny_list -join '|') -ceq ('readonly0\a|readonly1\b|readonly1\x' + $wide + '|readonly1\x' + $emoji))
+        Assert-That 'draft: host_token_kinds is the sorted union' (($row.host_token_kinds -join ',') -ceq 'demoted,limited')
+        Assert-That 'draft: parent_job and ledgers come from the previous row, approved_at is null' ($row.parent_job -eq $true -and $row.gates[2].ledger -ceq 'L3' -and $null -eq $row.approved_at)
+        $expected = ('4' * 64) + '  a/first.json' + $LF + ('3' * 64) + '  cases/z.json' + $LF
+        Assert-That 'draft: evidence list is "<sha>  <path>" lines sorted by path' ($d.Lists['N-01'] -ceq $expected)
+        Assert-That 'draft: gate evidence_sha256 is the SHA-256 of the list file text' ($row.gates[0].evidence_sha256 -ceq (Get-Sha256 ([Text.Encoding]::UTF8.GetBytes($expected))) -and $row.gates[7].gate -ceq 'N-08' -and $row.gates[8].gate -ceq 'N-09')
+        Assert-That 'draft: compare marks equal and different fields' ($d.Compare.key -ceq 'same' -and $d.Compare.subtree_dacl_sha256 -ceq 'different' -and $d.Compare.host_token_kinds -ceq 'different')
+        $rD = New-Fake 'x' @('N-01') @('group:S-1-1-0:0x00000007') $h 'limited' $key $mod $unr
+        $d2 = New-Draft $build $doctor $prev ($entries + (New-Ent 'd.json' '2' @('N-01') $rD))
+        Assert-That 'draft: a different Worker token set is unmet' ($d2.Unmet.Count -gt 0 -and $null -eq $d2.Row -and (@($d2.Unmet) -join ';') -match 'token')
+        $key2 = $key.PSObject.Copy()
+        $key2.revision = 8
+        $rE = New-Fake 'x' @('N-01') $tokUnsorted $h 'limited' $key2 $mod $unr
+        $d3 = New-Draft $build $doctor $prev ($entries + (New-Ent 'e.json' '2' @('N-01') $rE))
+        Assert-That 'draft: a different report key is unmet' ((@($d3.Unmet) -join ';') -match 'key differs')
+        $rF = New-Fake 'x' @('N-01') $tokUnsorted ('2' * 64) 'limited' $key $mod $unr
+        $d4 = New-Draft $build $doctor $prev ($entries + (New-Ent 'f.json' '2' @('N-01') $rF))
+        Assert-That 'draft: a different subtree hash is unmet' ((@($d4.Unmet) -join ';') -match 'subtree')
+        $d5 = New-Draft $build $doctor $null $entries
+        Assert-That 'draft: no previous row is unmet' ($d5.Unmet.Count -gt 0 -and $null -eq $d5.Row)
+        $rG = New-Fake 'x' @('N-01') $tokUnsorted $h 'marker-without-elevation' $key $mod $unr
+        $d6 = New-Draft $build $doctor $prev (@(New-Ent 'g.json' '2' @('N-01') $rG) + @($entries[2..4]))
+        Assert-That 'draft: a Host token kind the table does not accept is unmet' ((@($d6.Unmet) -join ';') -match 'not accepted')
+        $d7 = New-Draft $build $doctor $prev @($entries | Where-Object { $_.Path -cne 'n08/observer.jsonl' })
+        Assert-That 'draft: a gate without evidence is unmet' ((@($d7.Unmet) -join ';') -match 'N-08: no evidence')
+        $rH = New-Fake 'x' @('N-01') $tokUnsorted $h $null $key $mod $unr
+        $d8 = New-Draft $build $doctor $prev @((New-Ent 'cases/z.json' '3' @('N-01') $rH), $entries[3], $entries[4])
+        Assert-That 'draft: no Host token kind at all is unmet' ((@($d8.Unmet) -join ';') -match 'no Host token kind')
+
+        # apply 전 입력 대조(초안·증거 SHA-256 불일치 거부)
+        $ev = Join-Path $tmp 'ev'
+        [void](New-Item -ItemType Directory -Path $ev)
+        Write-Text (Join-Path $tmp 'f.txt') 'evidence'
+        $list = (Get-FileSha (Join-Path $tmp 'f.txt')) + '  f.txt' + $LF
+        Write-Text (Join-Path $ev 'evidence-N-01.txt') $list
+        $dj = [ordered]@{ gates = @([ordered]@{ gate = 'N-01'; ledger = 'x'; evidence_sha256 = (Get-Sha256 ([Text.Encoding]::UTF8.GetBytes($list))) }) }
+        Write-Text (Join-Path $ev 'draft.json') ($dj | ConvertTo-Json -Depth 6)
+        $good = Get-FileSha (Join-Path $ev 'draft.json')
+        Assert-That 'apply: matching draft and evidence are accepted' (@(Test-ApplyInputs $ev $tmp $good).Count -eq 0)
+        Assert-That 'apply: a wrong draft SHA-256 is rejected' (@(Test-ApplyInputs $ev $tmp ('0' * 64)).Count -gt 0)
+        Write-Text (Join-Path $tmp 'f.txt') 'changed'
+        Assert-That 'apply: a changed evidence file is rejected' (@(Test-ApplyInputs $ev $tmp $good).Count -gt 0)
+        Write-Text (Join-Path $tmp 'f.txt') 'evidence'
+        Write-Text (Join-Path $ev 'evidence-N-01.txt') ($list + $list)
+        Assert-That 'apply: a changed evidence list is rejected' (@(Test-ApplyInputs $ev $tmp $good).Count -gt 0)
+
+        # manifest images 갱신: 각 해시 필드가 정확히 하나일 때만
+        $mtext = '{"version":2,"images":{"cli_sha256":"' + ('c' * 64) + '","worker_sha256":"' + ('d' * 64) + '"},"cases":[]}'
+        $mnew = Update-ManifestText $mtext ('e' * 64) ('f' * 64)
+        Assert-That 'manifest: only the two image hashes change' ($mnew -ceq $mtext.Replace('c' * 64, 'e' * 64).Replace('d' * 64, 'f' * 64))
+        Assert-That 'manifest: a duplicated hash field is refused' ($null -eq (Update-ManifestText ($mtext + $mtext) ('e' * 64) ('f' * 64)))
+
+        # 잔여물 snapshot 비교: 시각 필드 밖에서 같아야 하고, 잠금 항목만 허용 옵션이 있다
+        $snap = { param($at, $runs, $acno) ('{"at":"' + $at + '","mappings":[],"storage":["s"],"packages":["p"],"acno":' + $acno + ',"acl":[{"path":".","sddl":"S"}],"runs":' + $runs + ',"procs":[],"read_errors":0}') | ConvertFrom-Json }
+        $s1 = & $snap 't1' '[]' '["x","y"]'
+        Assert-That 'snapshot: only the time field and list order differ -> same' (@(Compare-Snapshot $s1 (& $snap 't2' '[]' '["y","x"]')).Count -eq 0)
+        $s3 = & $snap 't2' '["cleanup-uncertain"]' '["x","y"]'
+        Assert-That 'snapshot: a latch entry differs without the allowance' ((@(Compare-Snapshot $s1 $s3) -join ',') -ceq 'runs')
+        Assert-That 'snapshot: a latch entry is allowed with the allowance' (@(Compare-Snapshot $s1 $s3 -DropLocks).Count -eq 0)
+        Assert-That 'snapshot: any other difference is not allowed' ((@(Compare-Snapshot $s1 (& $snap 't2' '["other"]' '["x","y"]') -DropLocks) -join ',') -ceq 'runs')
+        Assert-That 'snapshot: another field differs' ((@(Compare-Snapshot $s1 (& $snap 't2' '[]' '["x"]')) -join ',') -ceq 'acno')
+
+        # Ctrl-C 기록: 시작 뒤 사용자 취소가 보내졌어야 한다
+        $cr = { param($c) ('{"case":"cancel-timeout","runs":[{"host":{"cancel":' + $c + '}}]}') | ConvertFrom-Json }
+        Assert-That 'ctrlc: a user cancel sent after start is accepted' (Test-UserCancel (& $cr '{"reason":"user","sent":true}'))
+        Assert-That 'ctrlc: no cancel record (ended before start) is refused' (-not (Test-UserCancel (& $cr 'null')))
+
+        # 자기 container_sid의 acno 정리 지연만 재확인 대상이다
+        $sb = { param($acno, $other) ('{"at":"t","acno":' + $acno + ',"runs":' + $other + '}') | ConvertFrom-Json }
+        $rp = '{"runs":[{"host":{"container_sid":"S-1-15-2-9"}},{"host":{"container_sid":null}}]}' | ConvertFrom-Json
+        Assert-That 'acno: only the case own container SID changed -> settle allowed' (Test-OwnAcnoOnly (& $sb '["a"]' '[]') (& $sb '["a","S-1-15-2-9"]' '[]') $rp $false)
+        Assert-That 'acno: another SID changed -> no settle' (-not (Test-OwnAcnoOnly (& $sb '["a"]' '[]') (& $sb '["a","S-1-15-2-8"]' '[]') $rp $false))
+        Assert-That 'acno: another field differs too -> no settle' (-not (Test-OwnAcnoOnly (& $sb '["a"]' '[]') (& $sb '["a","S-1-15-2-9"]' '["x"]') $rp $false))
+
+        # lifecycle-fault 마지막 표본 run 디렉터리만 허용 대상이다
+        $id1 = 'a' * 32; $id2 = 'b' * 32
+        $lr = { param($runs, $acno) ('{"at":"t","acno":' + $acno + ',"runs":' + $runs + '}') | ConvertFrom-Json }
+        $lrep = ('{"samples":[{"run_id":"' + $id2 + '"},{"run_id":"' + $id1 + '"}]}') | ConvertFrom-Json
+        Assert-That 'lifecycle: only the last sample run directory added -> allowed' ((Get-LastSampleRun (& $lr '[]' '[]') (& $lr "[`"$id1`"]" '[]') $lrep) -ceq $id1)
+        Assert-That 'lifecycle: an earlier sample run directory -> not allowed' ($null -eq (Get-LastSampleRun (& $lr '[]' '[]') (& $lr "[`"$id2`"]" '[]') $lrep))
+        Assert-That 'lifecycle: runs and another field differ -> not allowed' ($null -eq (Get-LastSampleRun (& $lr '[]' '[]') (& $lr "[`"$id1`"]" '["x"]') $lrep))
+        Assert-That 'lifecycle: a runs entry removed as well -> not allowed' ($null -eq (Get-LastSampleRun (& $lr "[`"$id2`"]" '[]') (& $lr "[`"$id1`"]" '[]') $lrep))
+
+        # C-17 기대
+        $j = { param($t) $t | ConvertFrom-Json }
+        Assert-That 'C-17: wait completed with "waited" and no calls' (Test-C17 'wait' (& $j '{"status":"completed","output":{"value":"waited","content":[]},"error":null,"cleanup":"verified","calls":[]}') 0)
+        Assert-That 'C-17: wait with another value fails' (-not (Test-C17 'wait' (& $j '{"status":"completed","output":{"value":"x","content":[]},"error":null,"cleanup":"verified","calls":[]}') 0))
+        Assert-That 'C-17: memory is failed ResourceLimitExceeded Running verified, exit 1' (Test-C17 'memory' (& $j '{"status":"failed","output":null,"error":{"code":"ResourceLimitExceeded","stage":"Running","message":"m"},"cleanup":"verified","calls":[]}') 1)
+        Assert-That 'C-17: deny needs three AuthorizationDenied and no dispatched call' (Test-C17 'deny' (& $j '{"status":"completed","output":{"value":["AuthorizationDenied","AuthorizationDenied","AuthorizationDenied"],"content":[]},"error":null,"cleanup":"verified","calls":[{"call_id":0,"state":"not_dispatched"},{"call_id":1,"state":"not_dispatched"},{"call_id":2,"state":"not_dispatched"}]}') 0)
+        $sf = '{"run_id":"r","status":"completed","output":{"value":{"require":"undefined","FFI":"undefined","ffi":"X"},"content":[]},"error":null,"cleanup":"verified","calls":[]}'
+        Assert-That 'C-17: surface with keys differing only by case is parsed and all undefined passes' (Test-C17 'surface' (Find-Json ($sf -replace '"X"', '"undefined"') 'status') 0)
+        Assert-That 'C-17: surface with one defined probe fails' (-not (Test-C17 'surface' (Find-Json ($sf -replace '"X"', '"function"') 'status') 0))
+        Assert-That 'C-17: surface plain object, all undefined passes' (Test-C17 'surface' (Find-Json '{"status":"completed","output":{"value":{"a":"undefined"},"content":[]},"error":null,"cleanup":"verified","calls":[]}' 'status') 0)
+        Assert-That 'C-17: surface with an empty value fails' (-not (Test-C17 'surface' (Find-Json '{"status":"completed","output":{"value":{},"content":[]},"error":null,"cleanup":"verified","calls":[]}' 'status') 0))
+        Assert-That 'C-17: echo needs one response_received call' (-not (Test-C17 'echo' (& $j '{"status":"completed","output":{"value":{"x":"synthetic"},"content":[]},"error":null,"cleanup":"verified","calls":[]}') 0))
+    } finally {
+        $full = [IO.Path]::GetFullPath($tmp)
+        if ($full.StartsWith([IO.Path]::GetFullPath($tmpRoot) + '\', [StringComparison]::OrdinalIgnoreCase)) { Remove-Item -LiteralPath $full -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+    Say $(if ($script:SelfFail) { "selftest: FAIL ($($script:SelfFail) checks)" } else { 'selftest: PASS' })
+    [int]($script:SelfFail -ne 0)
+}
+
+# ---- 진입 ----
+if ($SelfTest) { exit (Invoke-SelfTest) }
+if ($Step -eq 'preflight') { if ($Run) { Stop-Usage 'preflight makes the run ID; do not pass -Run' } }
+elseif (-not (Test-RunId $Run)) { Stop-Usage '-Run must match ^\d{8}T\d{6}Z-[0-9a-f]{7}$' }
+if (($Step -eq 'host-nested') -ne [bool]$HostName) { Stop-Usage '-HostName is required for host-nested and only for it' }
+if ($Step -eq 'apply') {
+    if ($DraftSha256 -cnotmatch '^[0-9a-fA-F]{64}\z') { Stop-Usage 'apply needs -DraftSha256 <64 hex>' }
+    $DraftSha256 = $DraftSha256.ToLowerInvariant()
+} elseif ($DraftSha256) { Stop-Usage '-DraftSha256 is only for apply' }
+Set-Location -LiteralPath $Root
+[Environment]::CurrentDirectory = $Root
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$OutputEncoding = [Text.UTF8Encoding]::new($false)
+foreach ($n in $ClearEnv) { Remove-Item -LiteralPath "Env:$n" -ErrorAction SilentlyContinue }
+$script:Key = if ($Step -eq 'host-nested') { "host-nested:$HostName" } else { $Step }
+$h = Invoke-Job 30 @('git', 'rev-parse', '--short=7', 'HEAD') ''
+$head = $h.Text.Trim()
+if ($h.Code -ne 0 -or $head -cnotmatch '^[0-9a-f]{7}\z') { Stop-Usage 'cannot read HEAD' }
+if ($Step -eq 'preflight') {
+    $Run = '{0:yyyyMMddTHHmmssZ}-{1}' -f [DateTime]::UtcNow, $head
+} elseif ($head -cne $Run.Substring($Run.Length - 7)) { Stop-Usage 'HEAD differs from the run ID commit' }
+$script:Head = $head
+$script:RunDir = Join-Path $Root ".local\proofs\regate\$Run"
+$script:StateFile = Join-Path $script:RunDir 'state.json'
+if ($Step -eq 'preflight') { [void](New-Item -ItemType Directory -Path $script:RunDir) }
+elseif (-not (Test-Path -LiteralPath $script:StateFile)) { Stop-Usage 'unknown -Run (no state.json)' }
+if ($Prereq.ContainsKey($Step)) {
+    foreach ($p in $Prereq[$Step]) { if (-not (Get-Pass $p)) { Stop-Usage "not started: $p is not PASS" } }
+}
+Say "run: $Run"
+New-StepDir ($script:Key -replace ':', '-')
+try {
+    if ($Step -notin @('preflight', 'build')) {
+        $b = (Get-Pass 'build').data
+        $img = Get-Images
+        Add-Check 'release images equal the build record' ($img.Cli -ceq $b.cli -and $img.Worker -ceq $b.worker)
+    }
+    if (-not (Test-AnyFail)) { & ('Step-' + ($Step -replace '-', '')) }
+    $script:Finished = $true
+} catch {
+    Add-Check 'step error' $false (Get-Safe $_.Exception.Message)
+    $script:Finished = $true
+} finally {
+    Complete-Step
+}
+exit $script:ExitCode
