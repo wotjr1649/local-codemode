@@ -7,13 +7,18 @@ pub mod tools;
 use std::{borrow::Cow, ffi::OsStr};
 
 use rmcp::{
-    ErrorData as McpError, RoleServer, ServerHandler,
+    ErrorData as McpError, RoleServer, ServerHandler, ServiceExt,
     model::{
-        CallToolRequestParams, CallToolResponse, Implementation, ListToolsResult,
-        PaginatedRequestParams, ProtocolVersion, ServerCapabilities, ServerConfig,
+        CallToolRequestParams, CallToolResponse, ConstString, DiscoverRequestMethod,
+        Implementation, JsonRpcMessage, ListToolsResult, PaginatedRequestParams, ProtocolVersion,
+        ServerCapabilities, ServerConfig, ServerJsonRpcMessage,
     },
-    service::RequestContext,
+    service::{
+        RequestContext, RunningService, RxJsonRpcMessage, ServerInitializeError, TxJsonRpcMessage,
+    },
+    transport::{Transport, async_rw::AsyncRwTransport},
 };
+use tokio::io::{AsyncRead, AsyncWrite};
 
 /// The only argument synth accepts: serve MCP revision 2025-11-25 alone.
 pub const LEGACY_ONLY_ARG: &str = "--legacy-only";
@@ -30,6 +35,62 @@ pub fn parse_args<A: AsRef<OsStr>>(args: &[A]) -> Option<bool> {
         [] => Some(false),
         [arg] if arg.as_ref() == OsStr::new(LEGACY_ONLY_ARG) => Some(true),
         _ => None,
+    }
+}
+
+/// Serves synth over one read/write pair through rmcp's async read/write transport.
+pub async fn serve<R, W>(
+    legacy_only: bool,
+    read: R,
+    write: W,
+) -> Result<RunningService<RoleServer, Synth>, Box<ServerInitializeError>>
+where
+    R: AsyncRead + Send + Unpin + 'static,
+    W: AsyncWrite + Send + Unpin + 'static,
+{
+    let inner = AsyncRwTransport::new_server(read, write);
+    Synth::new(legacy_only)
+        .serve(SynthTransport { inner, legacy_only })
+        .await
+        .map_err(Box::new)
+}
+
+/// Under `--legacy-only`, answers `server/discover` with -32601 as a 2025-11-25 server does.
+/// This sits below rmcp because rmcp validates a discover request's modern metadata before any
+/// handler could refuse it.
+struct SynthTransport<T> {
+    inner: T,
+    legacy_only: bool,
+}
+
+impl<T: Transport<RoleServer>> Transport<RoleServer> for SynthTransport<T> {
+    type Error = T::Error;
+
+    fn send(
+        &mut self,
+        item: TxJsonRpcMessage<RoleServer>,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
+        self.inner.send(item)
+    }
+
+    async fn receive(&mut self) -> Option<RxJsonRpcMessage<RoleServer>> {
+        loop {
+            match self.inner.receive().await? {
+                JsonRpcMessage::Request(request)
+                    if self.legacy_only
+                        && request.request.method() == DiscoverRequestMethod::VALUE =>
+                {
+                    let error = McpError::method_not_found::<DiscoverRequestMethod>();
+                    let reply = ServerJsonRpcMessage::error(error, Some(request.id));
+                    self.inner.send(reply).await.ok()?;
+                }
+                message => return Some(message),
+            }
+        }
+    }
+
+    fn close(&mut self) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        self.inner.close()
     }
 }
 

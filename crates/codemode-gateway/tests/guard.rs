@@ -6,8 +6,8 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use codemode_gateway::guard::{
-    BusyAnswer, HostGuard, LINE_CAP, OUTPUT_QUEUE, RESPONSE_CAP, SessionEnd, SynthClose,
-    SynthState, Violation, WAITING_SLOTS, spawn_synth_guard,
+    BusyAnswer, HostGuard, LINE_CAP, OUTPUT_QUEUE, OUTSIDE_QUEUE, RESPONSE_CAP, SessionEnd,
+    SynthClose, SynthState, Violation, WAITING_SLOTS, spawn_synth_guard,
 };
 use serde_json::{Value, json};
 use tokio::io::{
@@ -592,4 +592,59 @@ async fn outside_request_window_and_active_request_accounting() {
         .unwrap();
     assert!(receive.list_changed.load(Ordering::Relaxed) && !receive.over_cap());
     recv(&mut s.rmcp_in).await;
+}
+
+/// Fills the pipe to rmcp (whose reader stays paused) with one in-request line, then queues outside-request
+/// notifications: `first` in the first fixed window and `second` in the next, so only the guard's queue can fill.
+async fn queue_across_windows(first: usize, second: usize) -> Synth {
+    let mut s = synth();
+    let t0 = Instant::now();
+    let receive = s.state.begin_request();
+    let base = log_note(0).to_string().len();
+    let mut filler = serde_json::to_vec(&log_note(LINE_CAP - base)).unwrap();
+    assert_eq!(filler.len(), LINE_CAP);
+    filler.push(b'\n');
+    s.synth_out.write_all(&filler).await.unwrap();
+    sleep(Duration::from_millis(200)).await;
+    assert!(receive.over_cap(), "the filler was admitted in the request");
+    s.state.end_request();
+    for _ in 0..first {
+        send(&mut s.synth_out, log_note(1)).await;
+    }
+    let boundary = t0 + Duration::from_millis(5_300);
+    assert!(
+        Instant::now() < boundary - Duration::from_secs(1),
+        "first batch inside the first window"
+    );
+    tokio::time::sleep_until(boundary).await;
+    for _ in 0..second {
+        send(&mut s.synth_out, log_note(1)).await;
+    }
+    sleep(Duration::from_millis(300)).await;
+    s
+}
+
+#[tokio::test]
+async fn outside_queue_holds_thirty_two() {
+    let mut s = queue_across_windows(16, 16).await;
+    assert_eq!(s.state.closed(), None);
+    assert_eq!(s.state.held_outside.load(Ordering::Relaxed), OUTSIDE_QUEUE);
+    // Resuming rmcp's reader drains the filler and every queued notification.
+    let mut line = String::new();
+    s.rmcp_in.read_line(&mut line).await.unwrap();
+    assert_eq!(line.len(), LINE_CAP + 1);
+    for _ in 0..OUTSIDE_QUEUE {
+        assert_eq!(
+            recv(&mut s.rmcp_in).await["method"],
+            json!("notifications/message")
+        );
+    }
+    assert_eq!(s.state.held_outside.load(Ordering::Relaxed), 0);
+    assert_eq!(s.state.closed(), None);
+}
+
+#[tokio::test]
+async fn outside_queue_overflow_closes() {
+    let s = queue_across_windows(16, 17).await;
+    assert_eq!(s.state.closed(), Some(SynthClose::OutsideQueue));
 }

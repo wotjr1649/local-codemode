@@ -8,10 +8,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use codemode_synth_server::{LIST_TTL_MS, Synth, parse_args, tools};
+use codemode_synth_server::{LIST_TTL_MS, Synth, parse_args, serve, tools};
 use rmcp::{
     ClientHandler, ClientLifecycleMode, ClientServiceExt, RoleClient, ServerHandler, ServiceError,
-    ServiceExt,
     model::{
         CallToolRequestParams, CallToolResponse, CallToolResult, ClientCapabilities, ClientConfig,
         Implementation, ProtocolVersion,
@@ -19,6 +18,7 @@ use rmcp::{
     service::{NotificationContext, RunningService},
 };
 use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 const STEP: Duration = Duration::from_secs(10);
 
@@ -70,33 +70,42 @@ impl ClientHandler for Client {
 
 type Session = RunningService<RoleClient, Client>;
 
-async fn try_connect(legacy_only: bool, rev: Rev) -> (Result<Session, String>, Client) {
+fn lifecycle(rev: Rev) -> ClientLifecycleMode {
+    match rev {
+        Rev::Legacy => ClientLifecycleMode::Initialize,
+        Rev::Modern => ClientLifecycleMode::Discover {
+            preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+        },
+    }
+}
+
+/// Starts synth through the binary's own entry point on one end of a duplex pipe.
+fn start_server(legacy_only: bool) -> tokio::io::DuplexStream {
     let (server_io, client_io) = tokio::io::duplex(64 * 1024);
     tokio::spawn(async move {
-        if let Ok(server) = Synth::new(legacy_only).serve(server_io).await {
+        let (read, write) = tokio::io::split(server_io);
+        if let Ok(server) = serve(legacy_only, read, write).await {
             let _ = server.waiting().await;
         }
     });
+    client_io
+}
+
+async fn try_connect(
+    legacy_only: bool,
+    lifecycle: ClientLifecycleMode,
+) -> (Result<Session, String>, Client) {
+    let client_io = start_server(legacy_only);
     let handler = Client::default();
-    let start = match rev {
-        Rev::Legacy => handler.clone().serve(client_io).await,
-        Rev::Modern => {
-            handler
-                .clone()
-                .serve_with_lifecycle(
-                    client_io,
-                    ClientLifecycleMode::Discover {
-                        preferred_versions: vec![ProtocolVersion::V_2026_07_28],
-                    },
-                )
-                .await
-        }
-    };
+    let start = handler
+        .clone()
+        .serve_with_lifecycle(client_io, lifecycle)
+        .await;
     (start.map_err(|e| e.to_string()), handler)
 }
 
 async fn connect(legacy_only: bool, rev: Rev) -> (Session, Client) {
-    let (session, handler) = tokio::time::timeout(STEP, try_connect(legacy_only, rev))
+    let (session, handler) = tokio::time::timeout(STEP, try_connect(legacy_only, lifecycle(rev)))
         .await
         .expect("connect within the step limit");
     let session = session.expect("client starts");
@@ -193,13 +202,7 @@ async fn check_catalog(rev: Rev) {
     assert_eq!(fail.is_error, Some(true));
     assert_eq!(texts(&fail), [tools::FAIL_TEXT]);
 
-    match call(&session, "rpc-error", json!({})).await {
-        Err(ServiceError::McpError(error)) => {
-            assert_eq!(error.code.0, tools::RPC_ERROR_CODE);
-            assert!(error.message.contains("SYNTH-CANARY-RPC"));
-        }
-        other => panic!("rpc-error: expected a JSON-RPC error, got {other:?}"),
-    }
+    check_rpc_error(&session).await;
 
     let scalar = complete(&session, "scalar", json!({})).await;
     assert_eq!(texts(&scalar), [tools::SCALAR_VALUE.to_string()]);
@@ -296,6 +299,34 @@ async fn check_reply_variants(session: &Session, rev: Rev) {
     }
 }
 
+/// rpc-error with each code; the client sees the code as it was on the wire, under either revision.
+async fn check_rpc_error(session: &Session) {
+    // rmcp rewrites -32002 to -32602 for 2026-07-28 peers only in shape_result_for_protocol_version,
+    // which a tools/call handler error skips (the `?` at rmcp handler/server.rs:306), so -32002
+    // reaches the wire unchanged under both revisions.
+    let cases = [
+        (json!({}), tools::RPC_ERROR_CODE),
+        (
+            json!({"code": tools::RPC_ERROR_CODE}),
+            tools::RPC_ERROR_CODE,
+        ),
+        (
+            json!({"code": tools::RPC_ERROR_ALT_CODE}),
+            tools::RPC_ERROR_ALT_CODE,
+        ),
+    ];
+    for (args, wire_code) in cases {
+        match call(session, "rpc-error", args.clone()).await {
+            Err(ServiceError::McpError(error)) => {
+                assert_eq!(error.code.0, wire_code, "rpc-error {args}");
+                assert_eq!(error.message, tools::RPC_ERROR_MESSAGE);
+                assert!(error.message.contains("SYNTH-CANARY-RPC"));
+            }
+            other => panic!("rpc-error {args}: expected a JSON-RPC error, got {other:?}"),
+        }
+    }
+}
+
 async fn check_argument_errors(session: &Session) {
     let max = tools::NOTIFY_DURING_MAX_BYTES;
     let cases = [
@@ -311,6 +342,11 @@ async fn check_argument_errors(session: &Session) {
         ("notify-after", json!({"count": 0})),
         ("notify-after", json!({"count": 65})),
         ("notify-after", json!({"count": [1]})),
+        ("rpc-error", json!({"x": 1})),
+        ("rpc-error", json!({"code": -32001})),
+        ("rpc-error", json!({"code": "-32002"})),
+        ("rpc-error", json!({"code": null})),
+        ("rpc-error", json!({"code": -32002, "x": 1})),
     ];
     for (name, args) in cases {
         let result = complete(session, name, args.clone()).await;
@@ -341,16 +377,105 @@ async fn catalog_under_2026_07_28() {
 async fn legacy_only_serves_2025_11_25_alone() {
     let (session, _client) = connect(true, Rev::Legacy).await;
     check_reply_variants(&session, Rev::Legacy).await;
+    check_rpc_error(&session).await;
     let list = session.list_tools(None).await.unwrap();
     assert_eq!(list.tools.len(), tools::CATALOG.len());
     session.cancel().await.unwrap();
 
-    let (refused, _client) = tokio::time::timeout(STEP, try_connect(true, Rev::Modern))
+    let (refused, _client) = tokio::time::timeout(STEP, try_connect(true, lifecycle(Rev::Modern)))
         .await
         .expect("refusal within the step limit");
     assert!(
         refused.is_err(),
         "a 2026-07-28 client must not start against --legacy-only"
+    );
+}
+
+#[tokio::test]
+async fn legacy_only_auto_client_falls_back_to_2025_11_25() {
+    let auto = ClientLifecycleMode::Auto {
+        preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+        legacy_version: Some(ProtocolVersion::V_2025_11_25),
+    };
+    let (session, _client) = tokio::time::timeout(STEP, try_connect(true, auto))
+        .await
+        .expect("connect within the step limit");
+    let session = session.expect("an Auto client starts against --legacy-only");
+    assert_eq!(
+        session.peer_info().unwrap().protocol_version,
+        ProtocolVersion::V_2025_11_25
+    );
+    let args = json!({"auto": true});
+    assert_echo(&complete(&session, "echo", args.clone()).await, &args);
+    session.cancel().await.unwrap();
+}
+
+/// Sends raw lines and returns one parsed reply per line.
+async fn raw_exchange(legacy_only: bool, lines: &[Value]) -> Vec<Value> {
+    let (read, mut write) = tokio::io::split(start_server(legacy_only));
+    let mut read = BufReader::new(read).lines();
+    let mut replies = Vec::new();
+    for line in lines {
+        write
+            .write_all(format!("{line}\n").as_bytes())
+            .await
+            .unwrap();
+        let reply = tokio::time::timeout(STEP, read.next_line())
+            .await
+            .expect("a reply within the step limit")
+            .unwrap()
+            .expect("a reply line");
+        replies.push(serde_json::from_str(&reply).unwrap());
+    }
+    replies
+}
+
+fn discover(id: u32, meta: bool) -> Value {
+    let mut request = json!({"jsonrpc": "2.0", "id": id, "method": "server/discover"});
+    if meta {
+        request["params"] = json!({"_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {"name": "raw", "version": "0"},
+        }});
+    }
+    request
+}
+
+#[tokio::test]
+async fn legacy_only_answers_discover_with_method_not_found() {
+    let replies = raw_exchange(true, &[discover(1, true), discover(2, false)]).await;
+    for (reply, id) in replies.iter().zip([1, 2]) {
+        assert_eq!(reply["id"], json!(id), "{reply}");
+        assert_eq!(reply["error"]["code"], json!(-32601), "{reply}");
+        assert!(reply.get("result").is_none(), "{reply}");
+    }
+}
+
+#[tokio::test]
+async fn without_legacy_only_discover_is_answered() {
+    let replies = raw_exchange(false, &[discover(1, true)]).await;
+    let versions = &replies[0]["result"]["supportedVersions"];
+    assert_eq!(
+        versions,
+        &json!(["2025-11-25", "2026-07-28"]),
+        "{}",
+        replies[0]
+    );
+}
+
+#[tokio::test]
+async fn rpc_error_alt_code_on_the_raw_2026_07_28_wire() {
+    let mut call = discover(1, true);
+    call["method"] = json!("tools/call");
+    call["params"]["name"] = json!("rpc-error");
+    call["params"]["arguments"] = json!({"code": tools::RPC_ERROR_ALT_CODE});
+    let replies = raw_exchange(false, &[call]).await;
+    assert_eq!(
+        replies[0]["error"]["code"],
+        json!(tools::RPC_ERROR_ALT_CODE),
+        "{}",
+        replies[0]
     );
 }
 

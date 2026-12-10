@@ -2,8 +2,7 @@
 
 use std::process::ExitCode;
 
-use codemode_synth_server::{Synth, parse_args};
-use rmcp::ServiceExt;
+use codemode_synth_server::{parse_args, serve};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
@@ -12,10 +11,7 @@ async fn main() -> ExitCode {
         eprintln!("codemode-synth-server: the only accepted argument is --legacy-only");
         return ExitCode::from(2);
     };
-    let Ok(server) = Synth::new(legacy_only)
-        .serve((tokio::io::stdin(), tokio::io::stdout()))
-        .await
-    else {
+    let Ok(server) = serve(legacy_only, tokio::io::stdin(), tokio::io::stdout()).await else {
         return ExitCode::FAILURE;
     };
     match server.waiting().await {

@@ -13,7 +13,9 @@ use serde_json::{Value, json};
 
 /// The Gateway origin key of spec R8; `forge` puts it into a downstream result.
 pub const ORIGIN_META_KEY: &str = "io.github.wotjr1649.local-codemode/origin";
+/// `rpc-error` answers with this code by default, or with [`RPC_ERROR_ALT_CODE`] when asked.
 pub const RPC_ERROR_CODE: i32 = -32000;
+pub const RPC_ERROR_ALT_CODE: i32 = -32002;
 pub const RPC_ERROR_MESSAGE: &str = "synth rpc-error SYNTH-CANARY-RPC";
 pub const FAIL_TEXT: &str = "synth fail";
 pub const ARGUMENT_ERROR_TEXT: &str = "arguments outside the tool's fixed schema";
@@ -22,8 +24,8 @@ pub const SCALAR_VALUE: i64 = 42;
 pub const SLOW_DELAY: Duration = Duration::from_secs(7);
 pub const BIG_LEN: usize = 1024 * 1024 + 1;
 pub const MEDIUM_LEN: usize = 200_000;
-pub const NOTIFY_DURING_MAX_BYTES: u64 = 2 * 1024 * 1024;
-pub const NOTIFY_AFTER_MAX: u64 = 64;
+pub const NOTIFY_DURING_MAX_BYTES: i64 = 2 * 1024 * 1024;
+pub const NOTIFY_AFTER_MAX: i64 = 64;
 /// `notify-during` splits its bytes into log notifications whose data strings hold at most this many.
 pub const LOG_CHUNK_BYTES: usize = 64 * 1024;
 pub const INPUT_REQUIRED_STATE: &str = "synth-input-required";
@@ -91,7 +93,7 @@ pub fn catalog() -> Vec<Tool> {
 }
 
 fn input_schema(id: &str) -> JsonObject {
-    let field = |name: &str, range: RangeInclusive<u64>| {
+    let field = |name: &str, range: RangeInclusive<i64>| {
         json!({
             "type": "object",
             "properties": {name: {"type": "integer", "minimum": range.start(), "maximum": range.end()}},
@@ -101,6 +103,11 @@ fn input_schema(id: &str) -> JsonObject {
     };
     let schema = match id {
         "echo" | "annotated" | "notify" => json!({"type": "object"}),
+        "rpc-error" => json!({
+            "type": "object",
+            "properties": {"code": {"type": "integer", "enum": [RPC_ERROR_CODE, RPC_ERROR_ALT_CODE]}},
+            "additionalProperties": false,
+        }),
         "notify-during" => field("bytes", 0..=NOTIFY_DURING_MAX_BYTES),
         "notify-after" => field("count", 1..=NOTIFY_AFTER_MAX),
         _ => json!({"type": "object", "additionalProperties": false}),
@@ -112,15 +119,20 @@ fn input_schema(id: &str) -> JsonObject {
 }
 
 /// Checks arguments against the tool's fixed schema; returns its integer field, or 0 when it has none.
-fn check_arguments(id: &str, args: &JsonObject) -> Option<u64> {
-    let field = |name: &str, range: RangeInclusive<u64>| {
+fn check_arguments(id: &str, args: &JsonObject) -> Option<i64> {
+    let field = |name: &str, range: RangeInclusive<i64>| {
         (args.len() == 1)
-            .then(|| args.get(name)?.as_u64())
+            .then(|| args.get(name)?.as_i64())
             .flatten()
             .filter(|n| range.contains(n))
     };
     match id {
         "echo" | "annotated" | "notify" => Some(0),
+        "rpc-error" if args.is_empty() => Some(RPC_ERROR_CODE.into()),
+        "rpc-error" => {
+            let codes = [RPC_ERROR_CODE, RPC_ERROR_ALT_CODE].map(i64::from);
+            field("code", i64::MIN..=i64::MAX).filter(|code| codes.contains(code))
+        }
         "notify-during" => field("bytes", 0..=NOTIFY_DURING_MAX_BYTES),
         "notify-after" => field("count", 1..=NOTIFY_AFTER_MAX),
         _ => args.is_empty().then_some(0),
@@ -191,11 +203,12 @@ pub async fn call(
         ),
         "fail" => tool_error(FAIL_TEXT),
         "rpc-error" => {
-            return Err(McpError::new(
-                ErrorCode(RPC_ERROR_CODE),
-                RPC_ERROR_MESSAGE,
-                None,
-            ));
+            let code = if n == i64::from(RPC_ERROR_ALT_CODE) {
+                RPC_ERROR_ALT_CODE
+            } else {
+                RPC_ERROR_CODE
+            };
+            return Err(McpError::new(ErrorCode(code), RPC_ERROR_MESSAGE, None));
         }
         "scalar" => {
             let mut result = text_result(SCALAR_VALUE.to_string());

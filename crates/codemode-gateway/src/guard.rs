@@ -6,7 +6,7 @@
 //! pipes of at most [`PIPE_CAP`] bytes each way.
 
 use std::collections::{HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -36,6 +36,10 @@ pub const WINDOW_MESSAGES: u32 = 32;
 pub const WINDOW_BYTES: u64 = MIB as u64;
 /// Cumulative bytes received from synth while one request is active.
 pub const REQUEST_RECEIVE_CAP: u64 = MIB as u64;
+/// Outside-request notifications the synth guard may hold before writing them into the pipe to rmcp.
+pub const OUTSIDE_QUEUE: usize = 32;
+/// Lines admitted from synth and not yet written toward rmcp; a full queue stops reading synth.
+const FORWARD_SLOTS: usize = 64;
 
 /// A framing violation on either pipe.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -549,6 +553,7 @@ pub enum SynthClose {
     Framing(Violation),
     SynthRequest,
     OutsideWindow,
+    OutsideQueue,
     Exited,
     Negotiation,
     Shutdown,
@@ -570,9 +575,26 @@ pub struct RequestReceive {
     pub bytes: AtomicU64,
     pub list_changed: AtomicBool,
     wake: Notify,
+    /// The id of the request most recently sent in this scope, and the raw evidence of its reply.
+    current: Mutex<Option<String>>,
+    reply: Mutex<Option<Reply>>,
+}
+
+/// The guard's raw view of a complete reply to the current call, decided before any SDK decoding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reply {
+    /// A JSON-RPC error rather than a result.
+    pub error: bool,
+    /// The reply line's length, newline excluded.
+    pub bytes: usize,
 }
 
 impl RequestReceive {
+    /// The reply of the request most recently sent in this scope, once a complete line with its id arrived.
+    pub fn reply(&self) -> Option<Reply> {
+        *self.reply.lock().unwrap()
+    }
+
     pub fn over_cap(&self) -> bool {
         self.bytes.load(Ordering::Relaxed) > REQUEST_RECEIVE_CAP
     }
@@ -595,6 +617,8 @@ pub struct SynthState {
     pub sent: SendCounters,
     pub late: AtomicU64,
     pub received_bytes: AtomicU64,
+    /// Outside-request notifications in the guard's queue, not yet written into the pipe to rmcp.
+    pub held_outside: AtomicUsize,
     closed: watch::Sender<Option<SynthClose>>,
     in_flight: Mutex<HashSet<String>>,
     request: Mutex<Option<Arc<RequestReceive>>>,
@@ -607,6 +631,7 @@ impl SynthState {
             sent: SendCounters::default(),
             late: AtomicU64::new(0),
             received_bytes: AtomicU64::new(0),
+            held_outside: AtomicUsize::new(0),
             closed: watch::channel(None).0,
             in_flight: Mutex::new(HashSet::new()),
             request: Mutex::new(None),
@@ -672,6 +697,10 @@ impl SynthState {
         match message {
             Message::Request { id, method } => {
                 self.in_flight.lock().unwrap().insert(id.to_string());
+                if let Some(r) = self.active() {
+                    *r.current.lock().unwrap() = Some(id.to_string());
+                    *r.reply.lock().unwrap() = None;
+                }
                 match method.as_str() {
                     "tools/list" => &c.tools_list,
                     "tools/call" => &c.tools_call,
@@ -705,7 +734,9 @@ where
 {
     let (rmcp_input, to_rmcp) = pipe();
     let (from_rmcp, rmcp_output) = pipe();
-    tokio::spawn(synth_inbound(state.clone(), from_synth, to_rmcp));
+    let (queue_tx, queue_rx) = mpsc::channel(FORWARD_SLOTS);
+    tokio::spawn(synth_inbound(state.clone(), from_synth, queue_tx));
+    tokio::spawn(synth_forward(state.clone(), queue_rx, to_rmcp));
     tokio::spawn(synth_outbound(state, from_rmcp, to_synth));
     SynthPipes {
         rmcp_input,
@@ -713,22 +744,24 @@ where
     }
 }
 
+/// A line passed on toward rmcp; `outside` marks an outside-request notification held in the guard's queue.
+type Forward = (Vec<u8>, bool);
+
 async fn synth_inbound<R: AsyncRead + Unpin>(
     state: Arc<SynthState>,
     from_synth: R,
-    mut to_rmcp: WriteHalf<SimplexStream>,
+    queue: mpsc::Sender<Forward>,
 ) {
-    if let Some(why) = synth_inbound_lines(&state, from_synth, &mut to_rmcp).await {
+    if let Some(why) = synth_inbound_lines(&state, from_synth, &queue).await {
         state.close(why);
     }
-    // Dropping a simplex half does not end the other one; rmcp needs end of input to fail in-flight requests.
-    let _ = to_rmcp.shutdown().await;
+    // On end of input the forwarder drains what was admitted, then closes the connection as Exited.
 }
 
 async fn synth_inbound_lines<R: AsyncRead + Unpin>(
     state: &SynthState,
     from_synth: R,
-    to_rmcp: &mut WriteHalf<SimplexStream>,
+    queue: &mpsc::Sender<Forward>,
 ) -> Option<SynthClose> {
     let mut reader = BufReader::new(from_synth);
     let mut closed = state.watch_closed();
@@ -739,22 +772,32 @@ async fn synth_inbound_lines<R: AsyncRead + Unpin>(
         };
         let line = match read {
             Read::Line(line) => line,
-            Read::Eof => return Some(SynthClose::Exited),
+            Read::Eof => return None,
             Read::Bad(v) => return Some(SynthClose::Framing(v)),
         };
-        let message = match classify(&line) {
-            Ok((m, _)) => m,
+        let (message, value) = match classify(&line) {
+            Ok(m) => m,
             Err(v) => return Some(SynthClose::Framing(v)),
         };
+        let mut outside = false;
         match message {
             Message::Response { id } => {
-                if !state.in_flight.lock().unwrap().remove(&id.to_string()) {
+                let key = id.to_string();
+                if !state.in_flight.lock().unwrap().remove(&key) {
                     // Late or unknown: never completes or changes another request.
                     state.late.fetch_add(1, Ordering::Relaxed);
                     if !state.charge_outside(line.len()) {
                         return Some(SynthClose::OutsideWindow);
                     }
                     continue;
+                }
+                if let Some(r) = state.active()
+                    && r.current.lock().unwrap().as_deref() == Some(key.as_str())
+                {
+                    *r.reply.lock().unwrap() = Some(Reply {
+                        error: value.get("error").is_some(),
+                        bytes: line.len(),
+                    });
                 }
             }
             Message::Notification { method } => match state.active() {
@@ -768,18 +811,57 @@ async fn synth_inbound_lines<R: AsyncRead + Unpin>(
                     if !state.charge_outside(line.len()) {
                         return Some(SynthClose::OutsideWindow);
                     }
+                    if state.held_outside.load(Ordering::Relaxed) >= OUTSIDE_QUEUE {
+                        return Some(SynthClose::OutsideQueue);
+                    }
+                    state.held_outside.fetch_add(1, Ordering::Relaxed);
+                    outside = true;
                 }
             },
             Message::Request { .. } => return Some(SynthClose::SynthRequest),
         }
-        let forwarded = tokio::select! {
-            r = write_line(to_rmcp, &line) => r.is_ok(),
+        let queued = tokio::select! {
+            r = queue.send((line, outside)) => r.is_ok(),
             _ = closed.wait_for(Option::is_some) => return None,
         };
-        if !forwarded {
-            return Some(SynthClose::Exited);
+        if !queued {
+            return None;
         }
     }
+}
+
+/// Writes admitted lines into the pipe to rmcp; the guard's ownership of a line ends when it is written there.
+async fn synth_forward(
+    state: Arc<SynthState>,
+    mut queue: mpsc::Receiver<Forward>,
+    mut to_rmcp: WriteHalf<SimplexStream>,
+) {
+    let mut closed = state.watch_closed();
+    loop {
+        let next = tokio::select! {
+            biased;
+            _ = closed.wait_for(Option::is_some) => break,
+            next = queue.recv() => next,
+        };
+        let Some((line, outside)) = next else {
+            state.close(SynthClose::Exited);
+            break;
+        };
+        let written = tokio::select! {
+            biased;
+            _ = closed.wait_for(Option::is_some) => break,
+            r = write_line(&mut to_rmcp, &line) => r.is_ok(),
+        };
+        if outside {
+            state.held_outside.fetch_sub(1, Ordering::Relaxed);
+        }
+        if !written {
+            state.close(SynthClose::Exited);
+            break;
+        }
+    }
+    // Dropping a simplex half does not end the other one; rmcp needs end of input to fail in-flight requests.
+    let _ = to_rmcp.shutdown().await;
 }
 
 async fn synth_outbound<W: AsyncWrite + Unpin>(

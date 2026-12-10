@@ -24,7 +24,7 @@ use tokio::process::{Child, Command};
 use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 
 use crate::broker::{Decision, Principal, Registration, Target, decide};
-use crate::guard::{self, LINE_CAP, RequestReceive, SendCounters, SynthClose, SynthState};
+use crate::guard::{self, LINE_CAP, Reply, RequestReceive, SendCounters, SynthClose, SynthState};
 use crate::root::is_link;
 
 pub const SYNTH_EXE: &str = "codemode-synth-server.exe";
@@ -55,10 +55,8 @@ pub enum SendError {
     Denied,
     /// No Job, closed latch or a failed start; nothing sent.
     Unavailable,
-    /// The negotiated revision is outside the two, or a reply had an unexpected shape.
-    Protocol {
-        received: bool,
-    },
+    /// The negotiated revision is outside the two; the connection is closed.
+    Protocol,
     Timeout {
         dispatched: bool,
     },
@@ -70,6 +68,8 @@ pub enum SendError {
     Closed,
     /// A downstream JSON-RPC error.
     Rpc(ErrorData),
+    /// The guard saw a complete reply to the call, but the SDK could not present it as a supported variant.
+    Unsupported,
 }
 
 impl SendError {
@@ -77,7 +77,8 @@ impl SendError {
         match self {
             Self::Denied => "AuthorizationDenied",
             Self::Unavailable | Self::Closed => "ServerUnavailable",
-            Self::Protocol { .. } => "ProtocolError",
+            Self::Protocol => "ProtocolError",
+            Self::Unsupported => "UnsupportedFeature",
             Self::Timeout { .. } => "Timeout",
             Self::ResourceLimit { .. } => "ResourceLimitExceeded",
             Self::MetadataChanged => "MetadataChanged",
@@ -89,10 +90,10 @@ impl SendError {
         match self {
             Self::Denied
             | Self::Unavailable
-            | Self::Protocol { received: false }
+            | Self::Protocol
             | Self::Timeout { dispatched: false }
             | Self::ResourceLimit { dispatched: false } => "not_dispatched",
-            Self::Protocol { received: true } | Self::Rpc(_) => "response_received",
+            Self::Rpc(_) | Self::Unsupported => "response_received",
             Self::Timeout { dispatched: true }
             | Self::ResourceLimit { dispatched: true }
             | Self::MetadataChanged
@@ -241,7 +242,7 @@ impl Downstream {
             match timeout_at(deadline, info.serve_with_lifecycle(transport, lifecycle)).await {
                 Err(_) => return Err(fail(SendError::Timeout { dispatched: false })),
                 Ok(Err(ClientInitializeError::NoCompatibleProtocolVersion { .. })) => {
-                    return Err(fail(SendError::Protocol { received: false }));
+                    return Err(fail(SendError::Protocol));
                 }
                 Ok(Err(_)) => return Err(fail(SendError::Unavailable)),
                 Ok(Ok(client)) => client,
@@ -252,7 +253,7 @@ impl Downstream {
             .map(|i| i.protocol_version.clone());
         match revision {
             Some(r) if REVISIONS.contains(&r) => *self.revision.lock().unwrap() = Some(r),
-            _ => return Err(fail(SendError::Protocol { received: false })),
+            _ => return Err(fail(SendError::Protocol)),
         }
         client
             .peer()
@@ -315,6 +316,11 @@ impl RequestScope<'_> {
         self.sent.load(Ordering::Relaxed)
     }
 
+    /// The guard's raw evidence of a complete reply to this scope's most recent send, independent of SDK decoding.
+    pub fn reply(&self) -> Option<Reply> {
+        self.receive.reply()
+    }
+
     /// Bytes received from synth while this scope was active.
     pub fn received(&self) -> u64 {
         self.receive.bytes.load(Ordering::Relaxed)
@@ -366,7 +372,7 @@ impl RequestScope<'_> {
         &self,
         call: impl Future<Output = Result<T, ServiceError>>,
     ) -> Result<T, SendError> {
-        tokio::select! {
+        let result = tokio::select! {
             biased;
             _ = self.receive.wait_tripped() => Err(if self.receive.list_changed.load(Ordering::Relaxed) {
                 SendError::MetadataChanged
@@ -376,9 +382,18 @@ impl RequestScope<'_> {
             _ = sleep_until(self.deadline) => Err(SendError::Timeout { dispatched: true }),
             r = call => r.map_err(|e| match e {
                 ServiceError::McpError(e) => SendError::Rpc(e),
-                ServiceError::UnexpectedResponse => SendError::Protocol { received: true },
+                ServiceError::UnexpectedResponse => SendError::Unsupported,
                 _ => SendError::Closed,
             }),
+        };
+        // Receipt is the guard's view (R8): a complete reply the SDK failed to deliver is response_received.
+        match result {
+            Err(SendError::Timeout { dispatched: true } | SendError::Closed)
+                if self.receive.reply().is_some() =>
+            {
+                Err(SendError::Unsupported)
+            }
+            other => other,
         }
     }
 }

@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use codemode_gateway::broker::{Principal, Registration, Target};
 use codemode_gateway::downstream::{Downstream, Launch, Pipes, SYNTH_EXE, SendError};
-use codemode_gateway::guard::SynthClose;
+use codemode_gateway::guard::{Reply, SynthClose};
 use codemode_gateway::job::{FakeJob, JobError, JobProvider};
 use codemode_gateway::settings::{Host, Mode, ServerEntry, Settings};
 use rmcp::model::{
@@ -287,6 +287,7 @@ async fn modern_peer_no_cache_and_variants() {
         .await
         .unwrap_err();
     assert!(matches!(&err, SendError::Rpc(e) if e.code == ErrorCode(-32000)));
+    assert!(matches!(scope.reply(), Some(Reply { error: true, .. })));
     assert_eq!(
         (err.code(), err.call_state()),
         ("DownstreamError", "response_received")
@@ -565,6 +566,93 @@ async fn thirty_two_sends_per_request() {
     assert_eq!(ds.counters().tools_list.load(Ordering::Relaxed), 32);
     drop(scope);
     ds.begin(soon()).list_tools(&server(), None).await.unwrap();
+}
+
+fn reply_call(result: Value) -> Downstream {
+    Downstream::new(
+        registration(&["echo"]),
+        PRINCIPAL,
+        true,
+        pipes_launch(
+            Arc::default(),
+            scripted("2025-11-25", move |m| match m["method"].as_str() {
+                Some("tools/list") => vec![tools_reply(m)],
+                _ => vec![reply(m, result.clone())],
+            }),
+        ),
+    )
+}
+
+#[tokio::test]
+async fn undecodable_complete_reply_is_received() {
+    let ds = reply_call(json!(5));
+    let scope = ds.begin(Instant::now() + Duration::from_secs(2));
+    let err = scope
+        .call_tool(&tool("echo"), params("echo"))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (err.code(), err.call_state()),
+        ("UnsupportedFeature", "response_received"),
+        "{err:?}"
+    );
+    let raw = reply(&json!({"id": 1}), json!(5)).len();
+    assert_eq!(
+        scope.reply(),
+        Some(Reply {
+            error: false,
+            bytes: raw
+        })
+    );
+}
+
+#[tokio::test]
+async fn task_reply_is_received_and_not_complete() {
+    use rmcp::model::{CreateTaskResult, Task, TaskStatus};
+    let task = Task::new(
+        "t",
+        TaskStatus::Working,
+        "2026-01-01T00:00:00Z",
+        "2026-01-01T00:00:00Z",
+    );
+    let ds = reply_call(serde_json::to_value(CreateTaskResult::new(task)).unwrap());
+    let scope = ds.begin(Instant::now() + Duration::from_secs(2));
+    let r = scope.call_tool(&tool("echo"), params("echo")).await;
+    // The variant reaches the caller unchanged; presenting it as UnsupportedFeature is result handling.
+    assert!(matches!(r, Ok(CallToolResponse::Task(_))), "{r:?}");
+    assert!(matches!(scope.reply(), Some(Reply { error: false, .. })));
+}
+
+#[tokio::test]
+async fn reply_evidence_is_per_send() {
+    let ds = reply_call(json!({"content": []}));
+    let scope = ds.begin(soon());
+    scope.list_tools(&server(), None).await.unwrap();
+    assert!(scope.reply().is_some());
+    // A send that times out with no reply leaves no evidence from the previous one.
+    let slow = Downstream::new(
+        registration(&["echo"]),
+        PRINCIPAL,
+        true,
+        pipes_launch(
+            Arc::default(),
+            scripted("2025-11-25", |m| match m["method"].as_str() {
+                Some("tools/list") => vec![tools_reply(m)],
+                _ => vec![],
+            }),
+        ),
+    );
+    let scope = slow.begin(Instant::now() + Duration::from_millis(800));
+    scope.list_tools(&server(), None).await.unwrap();
+    let err = scope
+        .call_tool(&tool("echo"), params("echo"))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (err.code(), err.call_state()),
+        ("Timeout", "outcome_unknown")
+    );
+    assert_eq!(scope.reply(), None);
 }
 
 // ------------------------------------------------------------ real synth process
