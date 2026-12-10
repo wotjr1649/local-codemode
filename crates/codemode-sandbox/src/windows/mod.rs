@@ -626,6 +626,82 @@ fn emit_stage(on: bool, name: &str, run_id: &RunId, procs: &[(&str, &OwnedHandle
     let _ = io::stderr().write_all(stage_line(name, run_id, &procs).as_bytes());
 }
 
+/// Worker 미식별 진단의 사유(run-code-fixes spec §3). 닫힌 목록이다.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Why {
+    /// 준비 deadline 안에 식별하지 못했다.
+    Timeout,
+    /// launcher가 종료 코드 3이 아닌 코드로 끝났다.
+    LauncherExit,
+    /// 외부 Job PID 목록을 못 읽었거나 기대 모양이 아니다.
+    Pids,
+    /// Worker 핸들 열기·Job 소속·생성 시각 확인이 실패했다.
+    Handle,
+}
+
+/// launcher의 거부 루트 줄(`FirstLine`)의 상태.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DeniedRoots {
+    Seen,
+    Invalid,
+    Absent,
+}
+
+impl DeniedRoots {
+    fn of(seen: Option<&Option<Vec<String>>>) -> Self {
+        match seen {
+            Some(Some(_)) => Self::Seen,
+            Some(None) => Self::Invalid,
+            None => Self::Absent,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LauncherState {
+    Running,
+    Exited(u32),
+}
+
+/// 식별 실패(`Fault::SetupFailed`) 때 Host가 정지 전에 모은 상태. 진단에만 쓰고 판정·오류·잠금에는 쓰지 않는다.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Unidentified {
+    why: Why,
+    denied_roots: DeniedRoots,
+    launcher: LauncherState,
+    /// launcher 생성부터 상태를 모을 때까지 밀리초.
+    waited_ms: u64,
+}
+
+/// `codemode-diagnostic worker-unidentified ...` 한 줄. 닫힌 목록·정수·run ID밖의 값(경로·계정·SID·SDK 문구)은 싣지 않는다.
+fn worker_unidentified_line(run_id: &RunId, state: &Unidentified) -> String {
+    let why = match state.why {
+        Why::Timeout => "timeout",
+        Why::LauncherExit => "launcher_exit",
+        Why::Pids => "pids",
+        Why::Handle => "handle",
+    };
+    let denied_roots = match state.denied_roots {
+        DeniedRoots::Seen => "seen",
+        DeniedRoots::Invalid => "invalid",
+        DeniedRoots::Absent => "absent",
+    };
+    let launcher = match state.launcher {
+        LauncherState::Running => "running".to_owned(),
+        LauncherState::Exited(code) => format!("exited:{code}"),
+    };
+    format!(
+        "codemode-diagnostic worker-unidentified run={} why={why} denied_roots={denied_roots} launcher={launcher} waited_ms={}\n",
+        run_id.as_str(),
+        state.waited_ms
+    )
+}
+
+fn emit_unidentified(out: &mut impl Write, run_id: &RunId, state: &Unidentified) {
+    // 진단 출력이 실패해도 실행은 바뀌지 않는다(emit_stage와 같다).
+    let _ = out.write_all(worker_unidentified_line(run_id, state).as_bytes());
+}
+
 /// Backend 스레드가 계속 비운 Worker stdout. 결과가 pipe를 막지 않으므로 run이 deliver에서 기다려도
 /// 교착이 없다. 배출이 끝나면 EOF이고, 현재 단계 deadline까지 아무것도 오지 않으면 TimedOut이다.
 pub struct WorkerOutput {
@@ -664,7 +740,10 @@ impl Read for WorkerOutput {
             let left = self.deadline().saturating_duration_since(Instant::now());
             match self.rx.recv_timeout(left.min(POLL)) {
                 Ok(chunk) => (self.chunk, self.pos) = (chunk, 0),
-                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(0),
+                // 예산 초과 drain은 위반을 표시한 뒤 송신 쪽을 닫는다. EOF 전에 깨움 조건을 한 번 본다.
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return (self.wake)().map_or(Ok(0), |kind| Err(kind.into()));
+                }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     if let Some(kind) = (self.wake)() {
                         return Err(kind.into());
@@ -801,6 +880,7 @@ impl Backend for WindowsBackend {
             let _ = outer.wait_empty(Instant::now() + deadlines.reap);
             return Err(Fault::SetupFailed);
         };
+        let launched = Instant::now();
         let launcher_entry = ("launcher", &launcher.process, launcher.pid);
         emit_stage(self.stages, "launcher-created", run_id, &[launcher_entry]);
         // 결과·진단은 spec §6에 따라 각각 1 MiB 예산이다. 넘치면 위반이다.
@@ -824,15 +904,24 @@ impl Backend for WindowsBackend {
         let read_until = Arc::new(Mutex::new(until));
         let found = find_worker(&outer, &launcher.process, launcher.pid, until).and_then(|pid| {
             // PID 재사용을 막으려고 연 핸들이 외부 Job 안인지 다시 보고 생성 시각을 기록한다.
-            let worker = process::open(pid).map_err(|_| Fault::SetupFailed)?;
+            let worker = process::open(pid).map_err(|_| (Fault::SetupFailed, Why::Handle))?;
             match (outer.contains(raw(&worker)), process::created(&worker)) {
                 (Ok(true), Ok(created)) => Ok((worker, pid, created)),
-                _ => Err(Fault::SetupFailed),
+                _ => Err((Fault::SetupFailed, Why::Handle)),
             }
         });
         let (worker, worker_pid, worker_created) = match found {
             Ok(found) => found,
-            Err(fault) => {
+            Err((fault, why)) => {
+                // run-code-fixes spec §3: 상태는 정지 전에 모으고 줄은 정지 뒤에 낸다. launcher가 종료 코드 3으로
+                // 끝난 NotEnforceable은 대개 launcher 진단 파일이 있으므로 내지 않는다.
+                let state = matches!(fault, Fault::SetupFailed).then(|| Unidentified {
+                    why,
+                    denied_roots: DeniedRoots::of(denied.get()),
+                    launcher: process::exit_code(&launcher.process)
+                        .map_or(LauncherState::Running, LauncherState::Exited),
+                    waited_ms: u64::try_from(launched.elapsed().as_millis()).unwrap_or(u64::MAX),
+                });
                 // Worker를 식별하지 못했으므로 바로 외부 종료로 넘어간다(spec §6, 회수 미확인).
                 let mut halt = Halt {
                     started: Instant::now(),
@@ -843,6 +932,9 @@ impl Backend for WindowsBackend {
                     first_stop: None,
                 };
                 stop(&mut halt, deadlines.reap);
+                if let Some(state) = state {
+                    emit_unidentified(&mut io::stderr(), run_id, &state);
+                }
                 return Err(fault);
             }
         };
@@ -1558,21 +1650,22 @@ fn find_worker(
     launcher: &OwnedHandle,
     launcher_pid: u32,
     until: Instant,
-) -> Result<u32, Fault> {
+) -> Result<u32, (Fault, Why)> {
     loop {
         if let Some(code) = process::exit_code(launcher) {
-            return Err(if code == u32::from(launcher::EXIT_NOT_ENFORCEABLE) {
+            let fault = if code == u32::from(launcher::EXIT_NOT_ENFORCEABLE) {
                 Fault::NotEnforceable
             } else {
                 Fault::SetupFailed
-            });
+            };
+            return Err((fault, Why::LauncherExit));
         }
-        let pids = outer.pids().map_err(|_| Fault::SetupFailed)?;
+        let pids = outer.pids().map_err(|_| (Fault::SetupFailed, Why::Pids))?;
         if pids != [launcher_pid] {
-            return worker_in(&pids, launcher_pid).ok_or(Fault::SetupFailed);
+            return worker_in(&pids, launcher_pid).ok_or((Fault::SetupFailed, Why::Pids));
         }
         if Instant::now() >= until {
-            return Err(Fault::SetupFailed);
+            return Err((Fault::SetupFailed, Why::Timeout));
         }
         thread::sleep(Duration::from_millis(10));
     }
@@ -2133,6 +2226,200 @@ mod tests {
                 started.elapsed()
             );
         }
+    }
+
+    /// 실제 `drain`과 실제 `WorkerOutput`을 잇는다(plan §2-26 a). drain은 예산 초과를 표시한 뒤에야 송신 쪽을 닫으므로
+    /// 막힌 읽기는 끊긴 채널(Disconnected)을 보기 전에 위반을 볼 수 있어야 한다. 끊긴 채널에서도 깨움을 먼저 본다.
+    /// drain은 읽기가 막힌 뒤에 끝나도록 늦춰 돌린다.
+    fn drained(
+        budget: u64,
+        bridged: bool,
+    ) -> (
+        WorkerOutput,
+        Arc<AtomicBool>,
+        Arc<AtomicBool>,
+        thread::JoinHandle<()>,
+    ) {
+        let (tx, rx) = mpsc::channel();
+        let (violated, signal) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let mut out = output(rx, Duration::from_secs(3));
+        let seen = signal.clone();
+        out.wake = output_wake(
+            violated.clone(),
+            Arc::new(AtomicBool::new(bridged)),
+            move || seen.load(Ordering::SeqCst),
+        );
+        let flag = violated.clone();
+        let done = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(30));
+            drain(
+                &b"hello world"[..],
+                budget,
+                Some(tx),
+                &flag,
+                &AtomicU64::new(0),
+            );
+        });
+        (out, violated, signal, done)
+    }
+
+    #[test]
+    fn bridged_read_sees_quota_exceeded_when_drain_overflows_and_closes_the_channel() {
+        let (mut out, violated, _signal, done) = drained(5, true);
+        let err = out.read(&mut [0u8; 4]).unwrap_err();
+        done.join().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::QuotaExceeded);
+        assert!(violated.load(Ordering::SeqCst));
+    }
+
+    /// 동결된 conformance harness: 중계가 아닌 읽기는 예산을 넘겨 채널이 끊겨도 신호가 있어도 예전처럼 EOF다.
+    #[test]
+    fn unbridged_read_stays_eof_when_drain_overflows() {
+        let (mut out, violated, signal, done) = drained(5, false);
+        signal.store(true, Ordering::SeqCst);
+        let mut got = Vec::new();
+        assert_eq!(out.read_to_end(&mut got).map_err(|e| e.kind()), Ok(0));
+        done.join().unwrap();
+        assert!(violated.load(Ordering::SeqCst));
+    }
+
+    /// 위반 없이 배출이 끝나도(채널이 끊겨도) 중계 읽기는 신호가 있으면 EOF 대신 TimedOut이다. 남은 바이트를 먼저 읽는다.
+    #[test]
+    fn bridged_read_with_a_signal_sees_timed_out_after_a_clean_drain() {
+        let (mut out, violated, signal, done) = drained(100, true);
+        let mut got = [0u8; 32];
+        assert_eq!(out.read(&mut got).unwrap(), 11);
+        done.join().unwrap();
+        signal.store(true, Ordering::SeqCst);
+        let err = out.read(&mut got).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(!violated.load(Ordering::SeqCst));
+    }
+
+    const UNIDENTIFIED_RUN: &str = "0123456789abcdef0123456789abcdef";
+
+    fn unidentified(why: Why, denied_roots: DeniedRoots, launcher: LauncherState) -> Unidentified {
+        Unidentified {
+            why,
+            denied_roots,
+            launcher,
+            waited_ms: 10_000,
+        }
+    }
+
+    /// run-code-fixes spec §3: 한 줄, 닫힌 목록·정수·run ID뿐이다.
+    #[test]
+    fn the_unidentified_line_is_one_closed_format_line() {
+        let run_id = RunId::parse(UNIDENTIFIED_RUN).unwrap();
+        let line = worker_unidentified_line(
+            &run_id,
+            &unidentified(Why::Timeout, DeniedRoots::Seen, LauncherState::Running),
+        );
+        assert_eq!(
+            line,
+            format!(
+                "codemode-diagnostic worker-unidentified run={UNIDENTIFIED_RUN} why=timeout denied_roots=seen launcher=running waited_ms=10000\n"
+            )
+        );
+        let exited = worker_unidentified_line(
+            &run_id,
+            &unidentified(
+                Why::LauncherExit,
+                DeniedRoots::Absent,
+                LauncherState::Exited(1),
+            ),
+        );
+        assert!(exited.contains(" why=launcher_exit denied_roots=absent launcher=exited:1 "));
+        for (why, name) in [
+            (Why::Timeout, "timeout"),
+            (Why::LauncherExit, "launcher_exit"),
+            (Why::Pids, "pids"),
+            (Why::Handle, "handle"),
+        ] {
+            for (roots, seen) in [
+                (DeniedRoots::Seen, "seen"),
+                (DeniedRoots::Invalid, "invalid"),
+                (DeniedRoots::Absent, "absent"),
+            ] {
+                for launcher in [LauncherState::Running, LauncherState::Exited(u32::MAX)] {
+                    let line =
+                        worker_unidentified_line(&run_id, &unidentified(why, roots, launcher));
+                    let fields: Vec<&str> = line.strip_suffix('\n').unwrap().split(' ').collect();
+                    assert_eq!(fields.len(), 7, "{line}");
+                    assert_eq!(
+                        &fields[..3],
+                        [
+                            "codemode-diagnostic",
+                            "worker-unidentified",
+                            &format!("run={UNIDENTIFIED_RUN}")
+                        ]
+                    );
+                    assert_eq!(fields[3], format!("why={name}"));
+                    assert_eq!(fields[4], format!("denied_roots={seen}"));
+                    let code = fields[5].strip_prefix("launcher=").unwrap();
+                    assert!(
+                        code == "running"
+                            || code
+                                .strip_prefix("exited:")
+                                .is_some_and(|n| n.parse::<u32>().is_ok()),
+                        "{line}"
+                    );
+                    assert_eq!(fields[6], "waited_ms=10000");
+                    assert!(line.matches('\n').count() == 1, "{line}");
+                    // 경로 구분자·드라이브 문자·SID 접두는 없다.
+                    assert!(
+                        !line.contains(['\\', '/'])
+                            && !line.contains("S-1-")
+                            && !line.contains(":\\"),
+                        "{line}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// 쓰기는 한 번의 write_all이고, 쓰기가 실패해도(닫힌 stderr 등) panic 없이 끝난다.
+    #[test]
+    fn emitting_the_unidentified_line_writes_it_once_and_ignores_write_errors() {
+        struct Broken;
+        impl Write for Broken {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+        }
+        struct Zero;
+        impl Write for Zero {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Ok(0)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let run_id = RunId::parse(UNIDENTIFIED_RUN).unwrap();
+        let state = unidentified(Why::Handle, DeniedRoots::Invalid, LauncherState::Exited(3));
+        let mut out = Vec::new();
+        emit_unidentified(&mut out, &run_id, &state);
+        assert_eq!(out, worker_unidentified_line(&run_id, &state).into_bytes());
+        emit_unidentified(&mut Broken, &run_id, &state);
+        emit_unidentified(&mut Zero, &run_id, &state);
+    }
+
+    /// launcher가 보낸 거부 루트 줄의 상태: 아직 없으면 absent, 해석 못 한 채 끝났으면 invalid, 해석됐으면 seen이다.
+    #[test]
+    fn denied_roots_state_follows_the_first_line_result() {
+        assert_eq!(DeniedRoots::of(None), DeniedRoots::Absent);
+        assert_eq!(DeniedRoots::of(Some(&None)), DeniedRoots::Invalid);
+        assert_eq!(
+            DeniedRoots::of(Some(&Some(vec!["C:\\".to_owned()]))),
+            DeniedRoots::Seen
+        );
     }
 
     /// 동결된 conformance harness: 중계가 아닌 읽기는 신호·위반이 서 있어도 POLL보다 긴 틈을 넘어 EOF까지 읽는다.

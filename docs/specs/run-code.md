@@ -11,7 +11,7 @@
 1. **Validated:** FILE은 UTF-8이고 코드 상한 64 KiB 이하다. Start의 `input`은 늘 `null`이므로 실행 입력 누계 1 MiB를 넘지 않는다. §4의 등록 파일도 검증한다. 실패하면 Worker 없이 `rejected`·`InvalidRequest`다.
 2. **Probed–Ready:** P0의 `probe` → `prepare` → `spawn` → Hello → `verify_ready` 경로를 쓴다. 관문 행 없음·불일치, `cleanup-uncertain*`·`stale-gate-row` 잠금은 Worker 생성 전에 거부한다. 행·잠금·Ready 판정은 [native-gate §4](native-gate.md#4-기능-인정)를 따르며, Ready 전에는 코드를 보내지 않는다.
 3. **Running:** 세션은 `Profile::P0`, Start는 `{profile_id:"P0", payload:{kind:"javascript", code, input:null}}`이다. ToolCall은 §5로 중계한다.
-4. **Stopping–Reaped:** `terminate_and_collect`로 회수하고 `HostSession::finish`의 ExecutionResult를 stdout에 JSON 한 줄로 낸다. exit 0은 `completed`이면서 cleanup이 `verified`일 때뿐이며 나머지는 1이다. 오류 문구는 가린다. 결과·정리·호출 상태와 실패 시 출력 처리는 [ipc-protocol §4–§5](ipc-protocol.md#4-메시지-본문과-상관관계)를 따른다.
+4. **Stopping–Reaped:** `terminate_and_collect`로 회수하고 `HostSession::finish`의 ExecutionResult를 stdout에 JSON 한 줄로 낸다. exit 0은 `completed`이면서 cleanup이 `verified`일 때뿐이며 나머지는 1이다. 회수 뒤 드라이브 집합이 probe 때와 다르면(목록을 다시 읽지 못한 경우 포함) 그 실행은 `failed`·`VerificationFailed`(stage `Reaped`, 메시지 `drive set changed`)이고 output은 없다. 회수가 `verified`이면 이 위반은 잠금을 쓰지 않고(회수가 `verified`가 아니면 잠금은 따로 쓴다), 먼저 있던 원인과 취소가 우선한다([ipc-protocol §5](ipc-protocol.md#5-오류와-결과-상태), 겹친 오류). 오류 문구는 가린다. 결과·정리·호출 상태와 실패 시 출력 처리는 [ipc-protocol §4–§5](ipc-protocol.md#4-메시지-본문과-상관관계)를 따른다.
 
 ## 3. Worker JS 표면(rquickjs 기준)
 
@@ -36,13 +36,6 @@
 ## 5. Host 중계
 
 - `Backend::write(&mut self, process, frame: &[u8]) -> bool`의 기본값은 false다. Start 뒤 열린 입력 송신 스레드로 프레임 하나를 보내며 Cancel과 같은 채널을 쓴다.
-- `Backend::bridge(&mut self, process)`의 기본값은 아무것도 하지 않는 것이다. `run_bridged`만 Start 전에 불러 그 Worker의 출력 읽기를 중계용으로 바꾼다. 막힌 읽기는 콘솔 제어 신호면 `TimedOut`, 출력 예산 위반이면 `QuotaExceeded`로 깬다. fixture·conformance 읽기는 부르지 않아 동작이 바뀌지 않는다.
+- `Backend::bridge(&mut self, process)`의 기본값은 아무것도 하지 않는 것이다. `run_bridged`만 Start 전에 불러 그 Worker의 출력 읽기를 중계용으로 바꾼다. 막힌 읽기는 콘솔 제어 신호면 `TimedOut`, 출력 예산 위반이면 `QuotaExceeded`로 깬다. 채널이 끊겼을 때도 EOF를 돌려주기 전에 같은 깨움 조건을 한 번 본다. 예산을 넘긴 배출은 위반을 표시한 뒤에야 송신 쪽을 닫으므로 이때 읽기는 EOF가 아닌 `QuotaExceeded`를 보고, 실행은 `ResourceLimitExceeded`로 실패한다([ipc-protocol §3·§5](ipc-protocol.md#3-p0-상한)). fixture·conformance 읽기는 부르지 않아 동작이 바뀌지 않는다.
 - `Sandbox::run_bridged(ready, session, payload, frames, broker)`는 `run`과 같은 거부 조건(fixture 정책·conformance 세션)을 쓴다. Start를 `send`한 뒤 실행 deadline까지 `frames`를 읽어 `session.receive`에 넘긴다.
 - ToolCall이면 §4의 인가를 거쳐 `broker`를 부르고 `session.tool_result`의 프레임을 `write`한다. terminal 메시지나 EOF 뒤에는 `supervise`로 종료를 기다린다. deadline·신호는 기존 Cancel 경로로 가고, 프로토콜 위반은 `session.fail`과 정지·회수 순서로 이어진다. EOF 자체를 정상 결과로 보지 않으며 최종 결과는 §2와 [ipc-protocol](ipc-protocol.md#5-오류와-결과-상태)을 따른다.
-
-## 알려진 결함
-
-2026-12-10 마감 리뷰에서 찾았고, 소유자 결정(UI)으로 실제 MCP 연결 전 다음 change에서 고친다.
-
-- **드라이브 변경 위반 누락(§2 4):** `run-code`는 회수 결과의 `CleanupReport.violation`(probe 뒤 드라이브 변경)을 결과에 반영하지 않는다. 실행 중 드라이브가 붙거나 빠져도 `completed`·exit 0일 수 있다. conformance는 같은 신호로 판정을 막는다.
-- **stdout 예산 초과 오류 코드(§5):** stdout이 출력 예산을 넘으면 읽기 스레드가 멈추며 송신 쪽을 닫아, 중계 읽기는 `QuotaExceeded`가 아닌 EOF를 본다. 실행은 실패로 닫히지만, 위 §5의 `QuotaExceeded` 깨움이 의도한 `ResourceLimitExceeded`([ipc-protocol §3·§5](ipc-protocol.md#3-p0-상한))가 아닌 EOF 경로의 오류가 된다. stderr 초과만 `QuotaExceeded`로 깬다.

@@ -13,7 +13,7 @@ use codemode_protocol::{
 use std::path::PathBuf;
 
 use codemode_sandbox::windows::{WindowsBackend, new_run_id, redact_io, repo_root, stale_latched};
-use codemode_sandbox::{Backend, IsolatedWorker, Policy, Sandbox, SandboxError};
+use codemode_sandbox::{Backend, CleanupReport, IsolatedWorker, Policy, Sandbox, SandboxError};
 
 use crate::broker::{MockBroker, Registration};
 use crate::doctor::{obj, text};
@@ -117,9 +117,22 @@ fn execute_on<B: Backend>(
         }
     };
     exchange(&mut sandbox, &mut worker, session, code, broker);
-    let cleanup = sandbox.terminate_and_collect(worker).cleanup;
-    record_latch(session, cleanup);
-    cleanup
+    settle(session, sandbox.terminate_and_collect(worker))
+}
+
+/// 회수 뒤 처리(run-code-fixes spec §1). 회수가 Verified가 아니면 잠금을 쓰고, probe 뒤 드라이브가 바뀌었으면
+/// (목록을 다시 읽지 못한 경우 포함) 실행을 `VerificationFailed`로 실패시킨다. 위반은 잠금을 쓰지 않는다. 먼저 있던
+/// 원인과 취소는 `fail`·`finish`가 그대로 우선한다.
+fn settle(session: &mut HostSession, report: CleanupReport) -> Cleanup {
+    record_latch(session, report.cleanup);
+    if report.violation {
+        session.fail(body(
+            ErrorCode::VerificationFailed,
+            Stage::Reaped,
+            "drive set changed",
+        ));
+    }
+    report.cleanup
 }
 
 /// Hello → Ready → run_bridged. 원인은 session에 남는다.
@@ -300,7 +313,7 @@ fn result_json(result: &ExecutionResult) -> Json {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use codemode_protocol::RunId;
+    use codemode_protocol::{CancelReason, Envelope, Message, Output, RunId};
 
     /// 입력 검증은 Sandbox를 만들기 전이라 실패하면 backend prepare·spawn에 닿지 않는다.
     #[test]
@@ -449,6 +462,112 @@ mod tests {
         let (result, counts) = counted(fixture, empty_root());
         assert!(counts.calls > 0);
         assert_eq!(result.error.unwrap().stage, Stage::Probed);
+    }
+
+    /// Hello·Ready·Start까지 진행한 세션(terminal Result는 시험이 고른다).
+    fn running_session() -> HostSession {
+        let run_id = RunId::parse("0123456789abcdef0123456789abcdef").unwrap();
+        let mut session = HostSession::new(run_id.clone(), Profile::P0);
+        let hello = Message::Hello {
+            worker_build_id: "fixed-smoke-1".into(),
+        };
+        session
+            .receive(Envelope {
+                run_id,
+                seq: 0,
+                message: hello,
+            })
+            .unwrap();
+        session.mark_ready().unwrap();
+        session.start(start_payload("1".to_owned())).unwrap();
+        session
+    }
+
+    fn finished_with_result(session: &mut HostSession) {
+        let result = Message::Result {
+            output: Output {
+                value: Json::Null,
+                content: vec![],
+            },
+        };
+        session
+            .receive(Envelope {
+                run_id: session.run_id().clone(),
+                seq: 1,
+                message: result,
+            })
+            .unwrap();
+    }
+
+    /// 회수는 Verified이므로 잠금은 쓰이지 않는다(실제 잠금 파일에 닿지 않는다).
+    fn verified(violation: bool) -> CleanupReport {
+        CleanupReport {
+            cleanup: Cleanup::Verified,
+            violation,
+        }
+    }
+
+    /// run-code-fixes spec §1: 회수 뒤 드라이브 집합이 바뀌었으면 완료된 실행도 실패다. 출력은 없고 회수는 그대로 Verified다.
+    #[test]
+    fn a_drive_violation_fails_a_completed_run_without_output() {
+        let mut session = running_session();
+        finished_with_result(&mut session);
+        let cleanup = settle(&mut session, verified(true));
+        assert_eq!(cleanup, Cleanup::Verified);
+        let result = session.finish(cleanup);
+        assert_eq!(result.status, RunStatus::Failed);
+        assert!(result.output.is_none());
+        assert_eq!(result.cleanup, Cleanup::Verified);
+        let error = result.error.unwrap();
+        assert_eq!(
+            (error.code, error.stage, error.message.as_str()),
+            (
+                ErrorCode::VerificationFailed,
+                Stage::Reaped,
+                "drive set changed"
+            )
+        );
+    }
+
+    #[test]
+    fn without_a_drive_violation_the_completed_run_stays_completed() {
+        let mut session = running_session();
+        finished_with_result(&mut session);
+        let cleanup = settle(&mut session, verified(false));
+        let result = session.finish(cleanup);
+        assert_eq!(result.status, RunStatus::Completed);
+        assert!(result.output.is_some() && result.error.is_none());
+    }
+
+    /// 먼저 있던 원인은 그대로 남고, 취소가 있으면 결과 상태는 cancelled·timed_out이다(위반은 원인이 없을 때만 error가 된다).
+    #[test]
+    fn an_earlier_cause_or_a_cancel_wins_over_the_drive_violation() {
+        let mut session = running_session();
+        finished_with_result(&mut session);
+        session.fail(body(
+            ErrorCode::ResourceLimitExceeded,
+            Stage::Running,
+            "earlier",
+        ));
+        let cleanup = settle(&mut session, verified(true));
+        let result = session.finish(cleanup);
+        assert_eq!(result.status, RunStatus::Failed);
+        let error = result.error.unwrap();
+        assert_eq!(
+            (error.code, error.message.as_str()),
+            (ErrorCode::ResourceLimitExceeded, "earlier")
+        );
+        for (reason, status) in [
+            (CancelReason::User, RunStatus::Cancelled),
+            (CancelReason::Deadline, RunStatus::TimedOut),
+        ] {
+            let mut session = running_session();
+            session.cancel(reason).unwrap();
+            let cleanup = settle(&mut session, verified(true));
+            let result = session.finish(cleanup);
+            assert_eq!(result.status, status);
+            assert!(result.output.is_none());
+        }
     }
 
     #[test]

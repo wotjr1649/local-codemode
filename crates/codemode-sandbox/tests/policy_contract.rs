@@ -137,6 +137,8 @@ struct Fake {
     /// run_bridged가 입력 채널로 보낸 ToolResult 프레임과 그 쓰기의 성공 여부.
     written: Vec<Vec<u8>>,
     write_ok: bool,
+    /// ToolResult 쓰기 하나가 걸리는 시간(늦은 쓰기 뒤의 deadline 재판정 시험).
+    write_cost: Duration,
 }
 
 /// spec §6 정지 순서의 가짜 OS 모형. 시각은 정지 시작 기준이다.
@@ -244,6 +246,7 @@ impl Fake {
             close_failed: false,
             written: Vec::new(),
             write_ok: true,
+            write_cost: Duration::ZERO,
         }
     }
 
@@ -340,6 +343,11 @@ impl Backend for Fake {
     }
     fn write(&mut self, _: &mut u32, frame: &[u8]) -> bool {
         self.written.push(frame.to_vec());
+        self.clock += self.write_cost;
+        // 중계 중 신호: signal이 "write"면 ToolResult를 쓴 직후 콘솔 제어 신호가 온다.
+        if self.signal == Some("write") {
+            self.signalled = true;
+        }
         self.write_ok
     }
     fn cancel(&mut self, _: &mut u32, frame: &[u8], grace: Duration) -> Option<bool> {
@@ -1832,6 +1840,7 @@ fn javascript() -> Payload {
 struct Bridged {
     result: Result<RunOutcome, SandboxError>,
     finished: codemode_protocol::ExecutionResult,
+    delivered: Vec<Vec<u8>>,
     written: Vec<Vec<u8>>,
     cancels: Vec<Vec<u8>>,
     dispatched: Vec<String>,
@@ -1858,6 +1867,7 @@ fn bridged(fake: Fake, frames: Vec<(u32, Message)>, tail: Option<std::io::ErrorK
     Bridged {
         result,
         finished: s.finish(cleanup),
+        delivered: b.delivered.clone(),
         written: b.written.clone(),
         cancels: b.cancels.clone(),
         dispatched: broker.dispatched,
@@ -1947,6 +1957,13 @@ fn fake_bridged_run_fails_closed_on_violation_write_failure_and_deadline() {
     );
     assert_eq!(o.result, Ok(RunOutcome::WorkerTerminated));
     assert_eq!(o.finished.status, RunStatus::Failed);
+    assert_eq!(
+        o.finished
+            .error
+            .as_ref()
+            .map(|e| (e.code, e.message.as_str())),
+        Some((ErrorCode::WorkerTerminated, "tool result not delivered"))
+    );
     // 중계 읽기가 출력 예산 위반으로 깼다(ipc-protocol §3 결과/진단 누계 초과 즉시 실패, §5 ResourceLimitExceeded).
     let o = bridged(
         Fake::healthy(),
@@ -1983,6 +2000,117 @@ fn fake_bridged_run_fails_closed_on_violation_write_failure_and_deadline() {
     assert_eq!(o.cancels.len(), 1);
     assert_eq!(cancel_of(&o.cancels[0]), (2, CancelReason::Deadline));
     assert_eq!(o.finished.status, RunStatus::TimedOut);
+}
+
+/// 실행 deadline은 읽기마다, 그리고 감독이 돌아온 뒤 다시 판정한다. 늦은 ToolResult 쓰기 뒤에는 Worker가 EOF만 보여도
+/// timed_out이고 Cancel(deadline) 하나가 가며, 감독 대기가 deadline을 넘겨 돌아오면 결과는 TimedOut이다.
+#[test]
+fn fake_bridged_run_rejudges_the_deadline_after_a_late_tool_result() {
+    use codemode_protocol::RunStatus;
+    let late = Policy::P0.deadlines().run + Duration::from_secs(1);
+    let o = bridged(
+        Fake {
+            write_cost: late,
+            cancel_exit: Some(Duration::from_millis(100)),
+            ..Fake::healthy()
+        },
+        vec![(1, tool_call(0, "echo"))],
+        None,
+    );
+    assert_eq!(o.result, Ok(RunOutcome::TimedOut));
+    assert_eq!(o.cancels.len(), 1);
+    assert_eq!(cancel_of(&o.cancels[0]), (2, CancelReason::Deadline));
+    assert_eq!(o.finished.status, RunStatus::TimedOut);
+    // 읽기는 제때였지만 감독 대기가 deadline을 넘겨 돌아왔다.
+    let o = bridged(
+        Fake {
+            run_cost: late,
+            ..Fake::healthy()
+        },
+        vec![(1, result_message())],
+        None,
+    );
+    assert_eq!(o.result, Ok(RunOutcome::TimedOut));
+}
+
+/// 프레임 사이에 콘솔 제어 신호가 오면(다음 읽기가 EOF여도) 중계가 멈추고 Host 취소(user) Cancel 하나가 간다.
+#[test]
+fn fake_bridged_console_signal_between_frames_cancels_as_user() {
+    use codemode_protocol::RunStatus;
+    let o = bridged(
+        Fake {
+            signal: Some("write"),
+            ..Fake::healthy()
+        },
+        vec![(1, tool_call(0, "echo"))],
+        None,
+    );
+    assert_eq!(o.result, Ok(RunOutcome::Cancelled));
+    assert_eq!(o.cancels.len(), 1);
+    assert_eq!(cancel_of(&o.cancels[0]), (2, CancelReason::User));
+    assert_eq!(o.finished.status, RunStatus::Cancelled);
+}
+
+/// 막힌 읽기가 콘솔 제어 신호로 TimedOut을 내며 깨면(WorkerOutput의 wake) 사용자 취소이므로 `cancelled`다.
+/// `timed_out`이 아니다.
+#[test]
+fn fake_bridged_blocked_read_woken_by_a_console_signal_is_cancelled() {
+    use codemode_protocol::RunStatus;
+    let o = bridged(
+        Fake {
+            signal: Some("write"),
+            ..Fake::healthy()
+        },
+        vec![(1, tool_call(0, "echo"))],
+        Some(std::io::ErrorKind::TimedOut),
+    );
+    assert_eq!(o.result, Ok(RunOutcome::Cancelled));
+    assert_eq!(o.cancels.len(), 1);
+    assert_eq!(cancel_of(&o.cancels[0]), (2, CancelReason::User));
+    assert_eq!(o.finished.status, RunStatus::Cancelled);
+}
+
+/// Running 진입이 거부되면(Start 전 신호) Start를 보내지 않는다. 입력 채널에 아무것도 쓰지 않고 Cancel도 없다.
+#[test]
+fn fake_bridged_run_sends_no_start_when_entering_running_is_refused() {
+    let o = bridged(
+        Fake {
+            signal: Some("running"),
+            ..Fake::healthy()
+        },
+        vec![],
+        None,
+    );
+    assert_eq!(o.result, Err(err(SIGNAL_ABORT, Stage::Ready)));
+    assert!(o.delivered.is_empty() && o.written.is_empty() && o.cancels.is_empty());
+}
+
+/// 시험 정책(fixture) Worker는 P0 세션·JavaScript payload로도 중계 실행을 받지 않는다. 아무것도 보내지 않는다.
+#[test]
+fn fake_bridged_run_refuses_a_fixture_policy_worker() {
+    let mut sandbox = Sandbox::new(Fake {
+        row: Some(false),
+        ..Fake::healthy()
+    });
+    let mut worker = spawn_conformance(&mut sandbox, "smoke", RUN).unwrap();
+    let ready = sandbox.verify_ready(&mut worker).unwrap();
+    let mut broker = MockBroker {
+        allow: &[("mock", "echo")],
+        dispatched: Vec::new(),
+    };
+    let mut reader = worker_frames(vec![], None);
+    assert_eq!(
+        sandbox.run_bridged(
+            ready,
+            &mut session(Profile::P0),
+            javascript(),
+            &mut reader,
+            &mut broker
+        ),
+        Err(err(ErrorCode::InvalidRequest, Stage::Ready))
+    );
+    let _ = sandbox.terminate_and_collect(worker);
+    assert!(sandbox.backend().delivered.is_empty() && sandbox.backend().written.is_empty());
 }
 
 /// run_bridged도 conformance 세션·시험 정책 Worker를 받지 않고 아무것도 보내지 않는다. 행이 없으면 probe에서 거부되어

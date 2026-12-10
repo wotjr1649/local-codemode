@@ -315,6 +315,52 @@ mod tests {
         assert_eq!(run(probe, no_call(), Instant::now()), Ok(expected));
     }
 
+    /// 리뷰 공백: revoked Proxy는 prototype 조회가 던지고 rquickjs가 panic하므로 ToolCall 전에 거부한다
+    /// (`is_proxy` 검사가 보호한다).
+    #[test]
+    fn a_revoked_proxy_argument_is_refused_without_a_tool_call() {
+        let (calls, call) = recorder(CallOutcome::Response(json(r#"{"content":[]}"#)));
+        let probe = "const r = Proxy.revocable({}, {}); r.revoke(); try { tools.call('mock', 'echo', r.proxy); 'sent' } catch (e) { e.name + ':' + e.code }";
+        assert_eq!(
+            run(probe, call, Instant::now()),
+            Ok(text("ToolCallError:InvalidRequest"))
+        );
+        assert!(calls.borrow().is_empty());
+    }
+
+    /// 리뷰 공백: 일반 객체 안의 Proxy나 던지는 getter는 직렬화에서 던진다. panic 없이 그 예외가 그대로 JS로 올라가
+    /// 잡히거나(`catch`), 잡히지 않으면 RuntimeError가 되고, ToolCall은 가지 않는다(`json_stringify`의 `?`가 보호한다).
+    #[test]
+    fn serialization_exceptions_inside_plain_arguments_propagate_without_a_tool_call() {
+        for args in [
+            "{a: new Proxy({}, {ownKeys() { throw new RangeError('boom'); }})}",
+            "{get a() { throw new RangeError('boom'); }}",
+        ] {
+            let (calls, call) = recorder(CallOutcome::Response(json(r#"{"content":[]}"#)));
+            let caught = format!(
+                "try {{ tools.call('mock', 'echo', {args}); 'sent' }} catch (e) {{ e.name + ':' + e.message }}"
+            );
+            assert_eq!(
+                run(&caught, call, Instant::now()),
+                Ok(text("RangeError:boom")),
+                "{args}"
+            );
+            let (uncaught_calls, call) = recorder(CallOutcome::Response(json(r#"{"content":[]}"#)));
+            let error = run(
+                &format!("tools.call('mock', 'echo', {args})"),
+                call,
+                Instant::now(),
+            )
+            .unwrap_err();
+            assert_eq!(
+                (error.code, error.message.as_str()),
+                (ErrorCode::RuntimeError, "RangeError: boom"),
+                "{args}"
+            );
+            assert!(calls.borrow().is_empty() && uncaught_calls.borrow().is_empty());
+        }
+    }
+
     /// prototype이 null인 객체도 일반 객체이고, 스크립트가 전역 Object를 바꿔도 판정은 그대로다.
     #[test]
     fn null_prototype_objects_pass_and_a_replaced_global_object_changes_nothing() {
