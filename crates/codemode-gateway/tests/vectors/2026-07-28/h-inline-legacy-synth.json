@@ -1,0 +1,368 @@
+{
+  "name": "h-inline-legacy-synth",
+  "purpose": "A 2026-07-28 Host with no discover over a --legacy-only synth: inline first request, envelope adaptation (scalar as the legacy wire carries it), the -32002 to -32602 mapping, legacy fixed tool errors.",
+  "host_revision": "2026-07-28",
+  "synth": {
+    "kind": "legacy-only"
+  },
+  "profile": {
+    "mode": "H",
+    "host": "claude-code",
+    "record": false,
+    "servers": [
+      {
+        "server_id": "synth",
+        "allow": [
+          "blocks",
+          "echo",
+          "input-required",
+          "rpc-error",
+          "scalar",
+          "task"
+        ]
+      }
+    ]
+  },
+  "host": [
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/list",
+        "params": {
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {
+              "name": "claude-code",
+              "version": "1.0.0"
+            }
+          }
+        }
+      }
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+          "name": "synth__blocks",
+          "arguments": {},
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {
+              "name": "claude-code",
+              "version": "1.0.0"
+            }
+          }
+        }
+      }
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+          "name": "synth__scalar",
+          "arguments": {},
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {
+              "name": "claude-code",
+              "version": "1.0.0"
+            }
+          }
+        }
+      }
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": {
+          "name": "synth__rpc-error",
+          "arguments": {
+            "code": -32002
+          },
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {
+              "name": "claude-code",
+              "version": "1.0.0"
+            }
+          }
+        }
+      }
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "tools/call",
+        "params": {
+          "name": "synth__rpc-error",
+          "arguments": {},
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {
+              "name": "claude-code",
+              "version": "1.0.0"
+            }
+          }
+        }
+      }
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 6,
+        "method": "tools/call",
+        "params": {
+          "name": "synth__input-required",
+          "arguments": {},
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {
+              "name": "claude-code",
+              "version": "1.0.0"
+            }
+          }
+        }
+      }
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "tools/call",
+        "params": {
+          "name": "synth__task",
+          "arguments": {},
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {
+              "name": "claude-code",
+              "version": "1.0.0"
+            }
+          }
+        }
+      }
+    }
+  ],
+  "expected": {
+    "responses": [
+      {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "resultType": "complete",
+          "tools": [
+            {
+              "name": "synth__echo",
+              "description": "Returns the arguments as JSON text and as structuredContent.",
+              "inputSchema": {
+                "type": "object"
+              }
+            },
+            {
+              "name": "synth__blocks",
+              "description": "Returns text, image, audio, resource link and embedded resource blocks.",
+              "inputSchema": {
+                "type": "object",
+                "additionalProperties": false
+              }
+            },
+            {
+              "name": "synth__rpc-error",
+              "description": "Answers with a JSON-RPC error.",
+              "inputSchema": {
+                "type": "object",
+                "properties": {
+                  "code": {
+                    "type": "integer",
+                    "enum": [
+                      -32000,
+                      -32002
+                    ]
+                  }
+                },
+                "additionalProperties": false
+              }
+            },
+            {
+              "name": "synth__scalar",
+              "description": "Returns a number as structuredContent.",
+              "inputSchema": {
+                "type": "object",
+                "additionalProperties": false
+              }
+            },
+            {
+              "name": "synth__input-required",
+              "description": "Answers with an additional-input reply (2026-07-28).",
+              "inputSchema": {
+                "type": "object",
+                "additionalProperties": false
+              }
+            },
+            {
+              "name": "synth__task",
+              "description": "Answers with a task reply (2026-07-28).",
+              "inputSchema": {
+                "type": "object",
+                "additionalProperties": false
+              }
+            }
+          ],
+          "ttlMs": 0,
+          "cacheScope": "private"
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "result": {
+          "resultType": "complete",
+          "content": [
+            {
+              "type": "text",
+              "text": "synth blocks",
+              "_meta": {
+                "synth/block": "text"
+              }
+            },
+            {
+              "type": "image",
+              "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==",
+              "mimeType": "image/png",
+              "_meta": {
+                "synth/block": "image"
+              }
+            },
+            {
+              "type": "audio",
+              "data": "UklGRiYAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQIAAACAgA==",
+              "mimeType": "audio/wav",
+              "_meta": {
+                "synth/block": "audio"
+              }
+            },
+            {
+              "type": "resource_link",
+              "uri": "synth://blocks/link",
+              "name": "link",
+              "mimeType": "text/plain",
+              "_meta": {
+                "synth/block": "resource_link"
+              }
+            },
+            {
+              "type": "resource",
+              "resource": {
+                "uri": "synth://blocks/embedded",
+                "mimeType": "text/plain",
+                "text": "embedded"
+              },
+              "_meta": {
+                "synth/block": "resource"
+              }
+            }
+          ],
+          "isError": false
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "result": {
+          "resultType": "complete",
+          "content": [
+            {
+              "type": "text",
+              "text": "42"
+            }
+          ],
+          "isError": false
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 4,
+        "error": {
+          "code": -32602,
+          "message": "downstream error",
+          "data": {
+            "codemode": {
+              "error": "DownstreamError",
+              "call_state": "response_received"
+            }
+          }
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 5,
+        "error": {
+          "code": -32000,
+          "message": "downstream error",
+          "data": {
+            "codemode": {
+              "error": "DownstreamError",
+              "call_state": "response_received"
+            }
+          }
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 6,
+        "result": {
+          "resultType": "complete",
+          "content": [
+            {
+              "type": "text",
+              "text": "not available under MCP revision 2025-11-25"
+            }
+          ],
+          "isError": true
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 7,
+        "result": {
+          "resultType": "complete",
+          "content": [
+            {
+              "type": "text",
+              "text": "not available under MCP revision 2025-11-25"
+            }
+          ],
+          "isError": true
+        }
+      }
+    ],
+    "no_response": [],
+    "downstream_sends": {
+      "tools/list": 1,
+      "tools/call": 6,
+      "notifications/cancelled": 0
+    },
+    "synth_starts": 1,
+    "record": {
+      "host_revision": "2026-07-28",
+      "synth_revision": "2025-11-25",
+      "late_replies": 0,
+      "unexpressible_tools": 0
+    }
+  }
+}

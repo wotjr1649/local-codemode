@@ -1,0 +1,471 @@
+{
+  "name": "h-unexpressible-and-null",
+  "purpose": "A 2025-11-25 Host over a modern scripted peer: a valid array outputSchema tool is left out and counted, a direct call to it is still decided; a composed inputSchema passes JSON-equal; array and null structuredContent become UnsupportedFeature; absent isError stays absent; synth exit after send start, then the closed latch.",
+  "host_revision": "2025-11-25",
+  "synth": {
+    "kind": "scripted",
+    "revision": "2026-07-28",
+    "on": {
+      "server/discover": [
+        [
+          {
+            "jsonrpc": "2.0",
+            "id": "$id",
+            "result": {
+              "resultType": "complete",
+              "supportedVersions": [
+                "2026-07-28"
+              ],
+              "capabilities": {
+                "tools": {}
+              },
+              "ttlMs": 0,
+              "cacheScope": "private",
+              "_meta": {
+                "io.modelcontextprotocol/serverInfo": {
+                  "name": "scripted",
+                  "version": "1"
+                }
+              }
+            }
+          }
+        ]
+      ],
+      "tools/list": [
+        [
+          {
+            "jsonrpc": "2.0",
+            "id": "$id",
+            "result": {
+              "resultType": "complete",
+              "tools": [
+                {
+                  "name": "echo",
+                  "description": "Array output.",
+                  "inputSchema": {
+                    "type": "object"
+                  },
+                  "outputSchema": {
+                    "type": "array",
+                    "items": {
+                      "type": "integer"
+                    }
+                  }
+                },
+                {
+                  "name": "blocks",
+                  "description": "Object output.",
+                  "inputSchema": {
+                    "type": "object",
+                    "$defs": {
+                      "n": {
+                        "type": "integer",
+                        "minimum": 0
+                      }
+                    },
+                    "properties": {
+                      "n": {
+                        "$ref": "#/$defs/n"
+                      }
+                    },
+                    "allOf": [
+                      {
+                        "required": [
+                          "n"
+                        ]
+                      }
+                    ],
+                    "if": {
+                      "properties": {
+                        "n": {
+                          "const": 0
+                        }
+                      }
+                    },
+                    "then": {
+                      "additionalProperties": false
+                    }
+                  },
+                  "outputSchema": {
+                    "type": "object",
+                    "properties": {
+                      "n": {
+                        "type": "integer"
+                      }
+                    }
+                  }
+                },
+                {
+                  "name": "fail",
+                  "description": "No output schema.",
+                  "inputSchema": {
+                    "type": "object"
+                  }
+                },
+                {
+                  "name": "scalar",
+                  "description": "Not allowed.",
+                  "inputSchema": {
+                    "type": "object"
+                  },
+                  "annotations": {
+                    "readOnlyHint": true
+                  }
+                }
+              ],
+              "ttlMs": 3600000,
+              "cacheScope": "public"
+            }
+          }
+        ]
+      ],
+      "tools/call": [
+        [
+          {
+            "jsonrpc": "2.0",
+            "id": "$id",
+            "result": {
+              "resultType": "complete",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "[1,2]"
+                }
+              ],
+              "structuredContent": [
+                1,
+                2
+              ]
+            }
+          }
+        ],
+        [
+          {
+            "jsonrpc": "2.0",
+            "id": "$id",
+            "result": {
+              "resultType": "complete",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "x",
+                  "_meta": {
+                    "k": null
+                  }
+                }
+              ],
+              "structuredContent": null
+            }
+          }
+        ],
+        [
+          {
+            "jsonrpc": "2.0",
+            "id": "$id",
+            "result": {
+              "resultType": "complete",
+              "content": [],
+              "structuredContent": {
+                "n": 1
+              }
+            }
+          }
+        ],
+        [
+          {
+            "$close": true
+          }
+        ]
+      ]
+    }
+  },
+  "profile": {
+    "mode": "H",
+    "host": "claude-code",
+    "record": false,
+    "servers": [
+      {
+        "server_id": "synth",
+        "allow": [
+          "blocks",
+          "echo",
+          "fail"
+        ]
+      }
+    ]
+  },
+  "host": [
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 0,
+        "method": "initialize",
+        "params": {
+          "protocolVersion": "2025-11-25",
+          "capabilities": {},
+          "clientInfo": {
+            "name": "claude-code",
+            "version": "1.0.0"
+          }
+        }
+      }
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "method": "notifications/initialized"
+      }
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/list"
+      }
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+          "name": "synth__echo",
+          "arguments": {}
+        }
+      }
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+          "name": "synth__fail",
+          "arguments": {}
+        }
+      }
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": {
+          "name": "synth__blocks",
+          "arguments": {}
+        }
+      }
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "tools/call",
+        "params": {
+          "name": "synth__fail",
+          "arguments": {}
+        }
+      }
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 6,
+        "method": "tools/call",
+        "params": {
+          "name": "synth__blocks",
+          "arguments": {}
+        }
+      }
+    }
+  ],
+  "expected": {
+    "responses": [
+      {
+        "jsonrpc": "2.0",
+        "id": 0,
+        "result": {
+          "protocolVersion": "2025-11-25",
+          "capabilities": {
+            "tools": {
+              "listChanged": false
+            }
+          },
+          "serverInfo": {
+            "name": "codemode-gateway",
+            "version": "0.1.0"
+          }
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "tools": [
+            {
+              "name": "synth__blocks",
+              "description": "Object output.",
+              "inputSchema": {
+                "type": "object",
+                "$defs": {
+                  "n": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                },
+                "properties": {
+                  "n": {
+                    "$ref": "#/$defs/n"
+                  }
+                },
+                "allOf": [
+                  {
+                    "required": [
+                      "n"
+                    ]
+                  }
+                ],
+                "if": {
+                  "properties": {
+                    "n": {
+                      "const": 0
+                    }
+                  }
+                },
+                "then": {
+                  "additionalProperties": false
+                }
+              },
+              "outputSchema": {
+                "type": "object",
+                "properties": {
+                  "n": {
+                    "type": "integer"
+                  }
+                }
+              }
+            },
+            {
+              "name": "synth__fail",
+              "description": "No output schema.",
+              "inputSchema": {
+                "type": "object"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "The Gateway does not support this feature."
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "codemode": {
+              "error": "UnsupportedFeature",
+              "call_state": "response_received"
+            }
+          },
+          "_meta": {
+            "io.github.wotjr1649.local-codemode/origin": "gateway"
+          }
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "The Gateway does not support this feature."
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "codemode": {
+              "error": "UnsupportedFeature",
+              "call_state": "response_received"
+            }
+          },
+          "_meta": {
+            "io.github.wotjr1649.local-codemode/origin": "gateway"
+          }
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 4,
+        "result": {
+          "content": [],
+          "structuredContent": {
+            "n": 1
+          }
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 5,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "The tool server is unavailable."
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "codemode": {
+              "error": "ServerUnavailable",
+              "call_state": "outcome_unknown"
+            }
+          },
+          "_meta": {
+            "io.github.wotjr1649.local-codemode/origin": "gateway"
+          }
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 6,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "The tool server is unavailable."
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "codemode": {
+              "error": "ServerUnavailable",
+              "call_state": "not_dispatched"
+            }
+          },
+          "_meta": {
+            "io.github.wotjr1649.local-codemode/origin": "gateway"
+          }
+        }
+      }
+    ],
+    "no_response": [],
+    "downstream_sends": {
+      "tools/list": 1,
+      "tools/call": 4,
+      "notifications/cancelled": 0
+    },
+    "synth_starts": 1,
+    "record": {
+      "host_revision": "2025-11-25",
+      "synth_revision": "2026-07-28",
+      "late_replies": 0,
+      "unexpressible_tools": 1
+    }
+  }
+}

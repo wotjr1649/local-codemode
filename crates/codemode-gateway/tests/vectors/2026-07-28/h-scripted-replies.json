@@ -1,0 +1,1216 @@
+{
+  "name": "h-scripted-replies",
+  "purpose": "Modern scripted peer: a valid array outputSchema and composed inputSchema listed JSON-equal; task, unknown resultType, undecodable, input-required (requests and state) and sampling-only-block replies refused; null, annotations, blob and result _meta preserved; -32042 sanitized; output cap after receipt; deadline and receive cap (open connection) each cancel once and their late replies are discarded; a reverse request latches the connection closed.",
+  "host_revision": "2026-07-28",
+  "synth": {
+    "kind": "scripted",
+    "revision": "2026-07-28",
+    "on": {
+      "server/discover": [
+        [
+          {
+            "jsonrpc": "2.0",
+            "id": "$id",
+            "result": {
+              "resultType": "complete",
+              "supportedVersions": [
+                "2026-07-28"
+              ],
+              "capabilities": {
+                "tools": {}
+              },
+              "ttlMs": 0,
+              "cacheScope": "private",
+              "_meta": {
+                "io.modelcontextprotocol/serverInfo": {
+                  "name": "scripted",
+                  "version": "1"
+                }
+              }
+            }
+          }
+        ]
+      ],
+      "tools/list": [
+        [
+          {
+            "jsonrpc": "2.0",
+            "id": "$id",
+            "result": {
+              "resultType": "complete",
+              "tools": [
+                {
+                  "name": "echo",
+                  "description": "Echo.",
+                  "inputSchema": {
+                    "type": "object",
+                    "$defs": {
+                      "n": {
+                        "type": "integer",
+                        "minimum": 0
+                      }
+                    },
+                    "properties": {
+                      "n": {
+                        "$ref": "#/$defs/n"
+                      }
+                    },
+                    "allOf": [
+                      {
+                        "required": [
+                          "n"
+                        ]
+                      }
+                    ],
+                    "if": {
+                      "properties": {
+                        "n": {
+                          "const": 0
+                        }
+                      }
+                    },
+                    "then": {
+                      "additionalProperties": false
+                    }
+                  },
+                  "outputSchema": {
+                    "type": "array",
+                    "items": {
+                      "type": "integer"
+                    }
+                  }
+                },
+                {
+                  "name": "blocks",
+                  "description": "Blocks.",
+                  "inputSchema": {
+                    "type": "object"
+                  }
+                }
+              ],
+              "ttlMs": 3600000,
+              "cacheScope": "public"
+            }
+          }
+        ]
+      ],
+      "tools/call": [
+        [
+          {
+            "jsonrpc": "2.0",
+            "id": "$id",
+            "result": {
+              "resultType": "task",
+              "taskId": "synth-task",
+              "status": "working",
+              "createdAt": "2026-01-01T00:00:00Z",
+              "lastUpdatedAt": "2026-01-01T00:00:00Z",
+              "ttlMs": 60000,
+              "pollIntervalMs": 1000
+            }
+          }
+        ],
+        [
+          {
+            "jsonrpc": "2.0",
+            "id": "$id",
+            "result": {
+              "resultType": "synth-other",
+              "content": []
+            }
+          }
+        ],
+        [
+          {
+            "jsonrpc": "2.0",
+            "id": "$id",
+            "result": {
+              "resultType": "complete",
+              "content": "not an array"
+            }
+          }
+        ],
+        [
+          {
+            "jsonrpc": "2.0",
+            "id": "$id",
+            "result": {
+              "resultType": "complete",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "null",
+                  "annotations": {
+                    "audience": [
+                      "user"
+                    ],
+                    "priority": 0.5
+                  },
+                  "_meta": {
+                    "k": null,
+                    "nested": {
+                      "v": null
+                    }
+                  }
+                },
+                {
+                  "type": "resource",
+                  "resource": {
+                    "uri": "synth://blocks/blob",
+                    "mimeType": "application/octet-stream",
+                    "blob": "AAEC"
+                  },
+                  "_meta": {
+                    "synth/block": "blob"
+                  }
+                }
+              ],
+              "structuredContent": null,
+              "_meta": {
+                "scripted/meta": {
+                  "nested": null
+                }
+              }
+            }
+          }
+        ],
+        [
+          {
+            "jsonrpc": "2.0",
+            "id": "$id",
+            "error": {
+              "code": -32042,
+              "message": "SYNTH-CANARY-RPC",
+              "data": {
+                "elicitations": [
+                  {
+                    "mode": "url",
+                    "url": "https://example.invalid/SYNTH-CANARY-RPC",
+                    "message": "SYNTH-CANARY-RPC",
+                    "elicitationId": "e1"
+                  }
+                ]
+              }
+            }
+          }
+        ],
+        [
+          {
+            "jsonrpc": "2.0",
+            "id": "$id",
+            "result": {
+              "resultType": "input_required",
+              "inputRequests": {
+                "r1": {
+                  "method": "elicitation/create",
+                  "params": {
+                    "mode": "form",
+                    "message": "SYNTH-CANARY-RPC",
+                    "requestedSchema": {
+                      "type": "object",
+                      "properties": {}
+                    }
+                  }
+                }
+              },
+              "requestState": "synth-input-required"
+            }
+          }
+        ],
+        [
+          {
+            "jsonrpc": "2.0",
+            "id": "$id",
+            "result": {
+              "resultType": "complete",
+              "content": [
+                {
+                  "type": "tool_use",
+                  "id": "u1",
+                  "name": "echo",
+                  "input": {}
+                }
+              ]
+            }
+          }
+        ],
+        [
+          {
+            "jsonrpc": "2.0",
+            "id": "$id",
+            "result": {
+              "resultType": "complete",
+              "content": [
+                {
+                  "type": "text",
+                  "text": {
+                    "$repeat": [
+                      "m",
+                      1047576
+                    ]
+                  }
+                }
+              ],
+              "isError": false
+            }
+          }
+        ],
+        [
+          {
+            "$delay_ms": 6000
+          },
+          {
+            "jsonrpc": "2.0",
+            "id": "$id",
+            "result": {
+              "resultType": "complete",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "late"
+                }
+              ],
+              "isError": false
+            }
+          }
+        ],
+        [
+          {
+            "jsonrpc": "2.0",
+            "method": "notifications/message",
+            "params": {
+              "level": "info",
+              "data": {
+                "$repeat": [
+                  "d",
+                  65536
+                ]
+              }
+            }
+          },
+          {
+            "jsonrpc": "2.0",
+            "method": "notifications/message",
+            "params": {
+              "level": "info",
+              "data": {
+                "$repeat": [
+                  "d",
+                  65536
+                ]
+              }
+            }
+          },
+          {
+            "jsonrpc": "2.0",
+            "method": "notifications/message",
+            "params": {
+              "level": "info",
+              "data": {
+                "$repeat": [
+                  "d",
+                  65536
+                ]
+              }
+            }
+          },
+          {
+            "jsonrpc": "2.0",
+            "method": "notifications/message",
+            "params": {
+              "level": "info",
+              "data": {
+                "$repeat": [
+                  "d",
+                  65536
+                ]
+              }
+            }
+          },
+          {
+            "jsonrpc": "2.0",
+            "method": "notifications/message",
+            "params": {
+              "level": "info",
+              "data": {
+                "$repeat": [
+                  "d",
+                  65536
+                ]
+              }
+            }
+          },
+          {
+            "jsonrpc": "2.0",
+            "method": "notifications/message",
+            "params": {
+              "level": "info",
+              "data": {
+                "$repeat": [
+                  "d",
+                  65536
+                ]
+              }
+            }
+          },
+          {
+            "jsonrpc": "2.0",
+            "method": "notifications/message",
+            "params": {
+              "level": "info",
+              "data": {
+                "$repeat": [
+                  "d",
+                  65536
+                ]
+              }
+            }
+          },
+          {
+            "jsonrpc": "2.0",
+            "method": "notifications/message",
+            "params": {
+              "level": "info",
+              "data": {
+                "$repeat": [
+                  "d",
+                  65536
+                ]
+              }
+            }
+          },
+          {
+            "jsonrpc": "2.0",
+            "method": "notifications/message",
+            "params": {
+              "level": "info",
+              "data": {
+                "$repeat": [
+                  "d",
+                  65536
+                ]
+              }
+            }
+          },
+          {
+            "jsonrpc": "2.0",
+            "method": "notifications/message",
+            "params": {
+              "level": "info",
+              "data": {
+                "$repeat": [
+                  "d",
+                  65536
+                ]
+              }
+            }
+          },
+          {
+            "jsonrpc": "2.0",
+            "method": "notifications/message",
+            "params": {
+              "level": "info",
+              "data": {
+                "$repeat": [
+                  "d",
+                  65536
+                ]
+              }
+            }
+          },
+          {
+            "jsonrpc": "2.0",
+            "method": "notifications/message",
+            "params": {
+              "level": "info",
+              "data": {
+                "$repeat": [
+                  "d",
+                  65536
+                ]
+              }
+            }
+          },
+          {
+            "jsonrpc": "2.0",
+            "method": "notifications/message",
+            "params": {
+              "level": "info",
+              "data": {
+                "$repeat": [
+                  "d",
+                  65536
+                ]
+              }
+            }
+          },
+          {
+            "jsonrpc": "2.0",
+            "method": "notifications/message",
+            "params": {
+              "level": "info",
+              "data": {
+                "$repeat": [
+                  "d",
+                  65536
+                ]
+              }
+            }
+          },
+          {
+            "jsonrpc": "2.0",
+            "method": "notifications/message",
+            "params": {
+              "level": "info",
+              "data": {
+                "$repeat": [
+                  "d",
+                  65536
+                ]
+              }
+            }
+          },
+          {
+            "jsonrpc": "2.0",
+            "method": "notifications/message",
+            "params": {
+              "level": "info",
+              "data": {
+                "$repeat": [
+                  "d",
+                  65536
+                ]
+              }
+            }
+          },
+          {
+            "$delay_ms": 500
+          },
+          {
+            "jsonrpc": "2.0",
+            "id": "$id",
+            "result": {
+              "resultType": "complete",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "late after cap"
+                }
+              ],
+              "isError": false
+            }
+          }
+        ],
+        [
+          {
+            "jsonrpc": "2.0",
+            "id": "$id",
+            "result": {
+              "resultType": "complete",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "after late"
+                }
+              ],
+              "isError": false
+            }
+          }
+        ],
+        [
+          {
+            "jsonrpc": "2.0",
+            "id": "synth-request-1",
+            "method": "sampling/createMessage",
+            "params": {
+              "messages": [],
+              "maxTokens": 1
+            }
+          }
+        ]
+      ]
+    }
+  },
+  "profile": {
+    "mode": "H",
+    "host": "claude-code",
+    "record": false,
+    "servers": [
+      {
+        "server_id": "synth",
+        "allow": [
+          "big",
+          "blocks",
+          "echo",
+          "fail",
+          "input-required",
+          "medium",
+          "notify",
+          "notify-during",
+          "rpc-error",
+          "scalar",
+          "slow",
+          "task"
+        ]
+      }
+    ]
+  },
+  "host": [
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/list",
+        "params": {
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {
+              "name": "claude-code",
+              "version": "1.0.0"
+            }
+          }
+        }
+      }
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+          "name": "synth__task",
+          "arguments": {},
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {
+              "name": "claude-code",
+              "version": "1.0.0"
+            }
+          }
+        }
+      }
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+          "name": "synth__blocks",
+          "arguments": {},
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {
+              "name": "claude-code",
+              "version": "1.0.0"
+            }
+          }
+        }
+      }
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": {
+          "name": "synth__fail",
+          "arguments": {},
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {
+              "name": "claude-code",
+              "version": "1.0.0"
+            }
+          }
+        }
+      }
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "tools/call",
+        "params": {
+          "name": "synth__scalar",
+          "arguments": {},
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {
+              "name": "claude-code",
+              "version": "1.0.0"
+            }
+          }
+        }
+      }
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 6,
+        "method": "tools/call",
+        "params": {
+          "name": "synth__rpc-error",
+          "arguments": {},
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {
+              "name": "claude-code",
+              "version": "1.0.0"
+            }
+          }
+        }
+      }
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "tools/call",
+        "params": {
+          "name": "synth__input-required",
+          "arguments": {},
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {
+              "name": "claude-code",
+              "version": "1.0.0"
+            }
+          }
+        }
+      }
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 8,
+        "method": "tools/call",
+        "params": {
+          "name": "synth__notify",
+          "arguments": {},
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {
+              "name": "claude-code",
+              "version": "1.0.0"
+            }
+          }
+        }
+      }
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": {
+          "$repeat": [
+            "h",
+            3000
+          ]
+        },
+        "method": "tools/call",
+        "params": {
+          "name": "synth__medium",
+          "arguments": {},
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {
+              "name": "claude-code",
+              "version": "1.0.0"
+            }
+          }
+        }
+      }
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 9,
+        "method": "tools/call",
+        "params": {
+          "name": "synth__echo",
+          "arguments": {
+            "n": 1
+          },
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {
+              "name": "claude-code",
+              "version": "1.0.0"
+            }
+          }
+        }
+      }
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 10,
+        "method": "tools/call",
+        "params": {
+          "name": "synth__notify-during",
+          "arguments": {},
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {
+              "name": "claude-code",
+              "version": "1.0.0"
+            }
+          }
+        }
+      },
+      "after": "script:tools/call:9"
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 11,
+        "method": "tools/call",
+        "params": {
+          "name": "synth__big",
+          "arguments": {},
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {
+              "name": "claude-code",
+              "version": "1.0.0"
+            }
+          }
+        }
+      },
+      "after": "script:tools/call:10"
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 12,
+        "method": "tools/call",
+        "params": {
+          "name": "synth__slow",
+          "arguments": {},
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {
+              "name": "claude-code",
+              "version": "1.0.0"
+            }
+          }
+        }
+      }
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 13,
+        "method": "tools/call",
+        "params": {
+          "name": "synth__echo",
+          "arguments": {
+            "n": 2
+          },
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {
+              "name": "claude-code",
+              "version": "1.0.0"
+            }
+          }
+        }
+      }
+    }
+  ],
+  "expected": {
+    "responses": [
+      {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "resultType": "complete",
+          "tools": [
+            {
+              "name": "synth__echo",
+              "description": "Echo.",
+              "inputSchema": {
+                "type": "object",
+                "$defs": {
+                  "n": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                },
+                "properties": {
+                  "n": {
+                    "$ref": "#/$defs/n"
+                  }
+                },
+                "allOf": [
+                  {
+                    "required": [
+                      "n"
+                    ]
+                  }
+                ],
+                "if": {
+                  "properties": {
+                    "n": {
+                      "const": 0
+                    }
+                  }
+                },
+                "then": {
+                  "additionalProperties": false
+                }
+              },
+              "outputSchema": {
+                "type": "array",
+                "items": {
+                  "type": "integer"
+                }
+              }
+            },
+            {
+              "name": "synth__blocks",
+              "description": "Blocks.",
+              "inputSchema": {
+                "type": "object"
+              }
+            }
+          ],
+          "ttlMs": 0,
+          "cacheScope": "private"
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "result": {
+          "resultType": "complete",
+          "content": [
+            {
+              "type": "text",
+              "text": "The Gateway does not support this feature."
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "codemode": {
+              "error": "UnsupportedFeature",
+              "call_state": "response_received"
+            }
+          },
+          "_meta": {
+            "io.github.wotjr1649.local-codemode/origin": "gateway"
+          }
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "result": {
+          "resultType": "complete",
+          "content": [
+            {
+              "type": "text",
+              "text": "The Gateway does not support this feature."
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "codemode": {
+              "error": "UnsupportedFeature",
+              "call_state": "response_received"
+            }
+          },
+          "_meta": {
+            "io.github.wotjr1649.local-codemode/origin": "gateway"
+          }
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 4,
+        "result": {
+          "resultType": "complete",
+          "content": [
+            {
+              "type": "text",
+              "text": "The Gateway does not support this feature."
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "codemode": {
+              "error": "UnsupportedFeature",
+              "call_state": "response_received"
+            }
+          },
+          "_meta": {
+            "io.github.wotjr1649.local-codemode/origin": "gateway"
+          }
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 5,
+        "result": {
+          "resultType": "complete",
+          "content": [
+            {
+              "type": "text",
+              "text": "null",
+              "annotations": {
+                "audience": [
+                  "user"
+                ],
+                "priority": 0.5
+              },
+              "_meta": {
+                "k": null,
+                "nested": {
+                  "v": null
+                }
+              }
+            },
+            {
+              "type": "resource",
+              "resource": {
+                "uri": "synth://blocks/blob",
+                "mimeType": "application/octet-stream",
+                "blob": "AAEC"
+              },
+              "_meta": {
+                "synth/block": "blob"
+              }
+            }
+          ],
+          "structuredContent": null,
+          "_meta": {
+            "scripted/meta": {
+              "nested": null
+            }
+          }
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 6,
+        "error": {
+          "code": -32042,
+          "message": "downstream error",
+          "data": {
+            "codemode": {
+              "error": "DownstreamError",
+              "call_state": "response_received"
+            }
+          }
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 7,
+        "result": {
+          "resultType": "complete",
+          "content": [
+            {
+              "type": "text",
+              "text": "The Gateway does not support this feature."
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "codemode": {
+              "error": "UnsupportedFeature",
+              "call_state": "response_received"
+            }
+          },
+          "_meta": {
+            "io.github.wotjr1649.local-codemode/origin": "gateway"
+          }
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 8,
+        "result": {
+          "resultType": "complete",
+          "content": [
+            {
+              "type": "text",
+              "text": "The Gateway does not support this feature."
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "codemode": {
+              "error": "UnsupportedFeature",
+              "call_state": "response_received"
+            }
+          },
+          "_meta": {
+            "io.github.wotjr1649.local-codemode/origin": "gateway"
+          }
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": {
+          "$repeat": [
+            "h",
+            3000
+          ]
+        },
+        "result": {
+          "resultType": "complete",
+          "content": [
+            {
+              "type": "text",
+              "text": "The request exceeded a Gateway resource limit."
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "codemode": {
+              "error": "ResourceLimitExceeded",
+              "call_state": "response_received"
+            }
+          },
+          "_meta": {
+            "io.github.wotjr1649.local-codemode/origin": "gateway"
+          }
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 9,
+        "result": {
+          "resultType": "complete",
+          "content": [
+            {
+              "type": "text",
+              "text": "The request did not finish within its deadline."
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "codemode": {
+              "error": "Timeout",
+              "call_state": "outcome_unknown"
+            }
+          },
+          "_meta": {
+            "io.github.wotjr1649.local-codemode/origin": "gateway"
+          }
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 10,
+        "result": {
+          "resultType": "complete",
+          "content": [
+            {
+              "type": "text",
+              "text": "The request exceeded a Gateway resource limit."
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "codemode": {
+              "error": "ResourceLimitExceeded",
+              "call_state": "outcome_unknown"
+            }
+          },
+          "_meta": {
+            "io.github.wotjr1649.local-codemode/origin": "gateway"
+          }
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 11,
+        "result": {
+          "resultType": "complete",
+          "content": [
+            {
+              "type": "text",
+              "text": "after late"
+            }
+          ],
+          "isError": false
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 12,
+        "result": {
+          "resultType": "complete",
+          "content": [
+            {
+              "type": "text",
+              "text": "The tool server is unavailable."
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "codemode": {
+              "error": "ServerUnavailable",
+              "call_state": "outcome_unknown"
+            }
+          },
+          "_meta": {
+            "io.github.wotjr1649.local-codemode/origin": "gateway"
+          }
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 13,
+        "result": {
+          "resultType": "complete",
+          "content": [
+            {
+              "type": "text",
+              "text": "The tool server is unavailable."
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "codemode": {
+              "error": "ServerUnavailable",
+              "call_state": "not_dispatched"
+            }
+          },
+          "_meta": {
+            "io.github.wotjr1649.local-codemode/origin": "gateway"
+          }
+        }
+      }
+    ],
+    "no_response": [],
+    "downstream_sends": {
+      "tools/list": 1,
+      "tools/call": 12,
+      "notifications/cancelled": 2
+    },
+    "synth_starts": 1,
+    "record": {
+      "host_revision": "2026-07-28",
+      "synth_revision": "2026-07-28",
+      "late_replies": 2,
+      "unexpressible_tools": 0
+    }
+  }
+}

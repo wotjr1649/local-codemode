@@ -1,0 +1,157 @@
+{
+  "name": "h-negotiation-third-revision",
+  "purpose": "A synth that negotiates 2025-06-18 is refused with ProtocolError before send start, then stays closed (ServerUnavailable) with no restart.",
+  "host_revision": "2026-07-28",
+  "synth": {
+    "kind": "scripted",
+    "revision": "2025-06-18",
+    "on": {
+      "server/discover": [
+        [
+          {
+            "jsonrpc": "2.0",
+            "id": "$id",
+            "error": {
+              "code": -32601,
+              "message": "Method not found"
+            }
+          }
+        ]
+      ],
+      "initialize": [
+        [
+          {
+            "jsonrpc": "2.0",
+            "id": "$id",
+            "result": {
+              "protocolVersion": "2025-06-18",
+              "capabilities": {
+                "tools": {}
+              },
+              "serverInfo": {
+                "name": "scripted",
+                "version": "1"
+              }
+            }
+          }
+        ]
+      ]
+    }
+  },
+  "profile": {
+    "mode": "H",
+    "host": "claude-code",
+    "record": false,
+    "servers": [
+      {
+        "server_id": "synth",
+        "allow": [
+          "echo"
+        ]
+      }
+    ]
+  },
+  "host": [
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+          "name": "synth__echo",
+          "arguments": {},
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {
+              "name": "claude-code",
+              "version": "1.0.0"
+            }
+          }
+        }
+      }
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+          "name": "synth__echo",
+          "arguments": {},
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {
+              "name": "claude-code",
+              "version": "1.0.0"
+            }
+          }
+        }
+      }
+    }
+  ],
+  "expected": {
+    "responses": [
+      {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "resultType": "complete",
+          "content": [
+            {
+              "type": "text",
+              "text": "The tool server broke the protocol."
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "codemode": {
+              "error": "ProtocolError",
+              "call_state": "not_dispatched"
+            }
+          },
+          "_meta": {
+            "io.github.wotjr1649.local-codemode/origin": "gateway"
+          }
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "result": {
+          "resultType": "complete",
+          "content": [
+            {
+              "type": "text",
+              "text": "The tool server is unavailable."
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "codemode": {
+              "error": "ServerUnavailable",
+              "call_state": "not_dispatched"
+            }
+          },
+          "_meta": {
+            "io.github.wotjr1649.local-codemode/origin": "gateway"
+          }
+        }
+      }
+    ],
+    "no_response": [],
+    "downstream_sends": {
+      "tools/list": 0,
+      "tools/call": 0,
+      "notifications/cancelled": 0
+    },
+    "synth_starts": 1,
+    "record": {
+      "host_revision": "2026-07-28",
+      "synth_revision": "none",
+      "late_replies": 0,
+      "unexpressible_tools": 0
+    }
+  }
+}

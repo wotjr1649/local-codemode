@@ -1,0 +1,71 @@
+{
+  "name": "initialize-proposes-2026",
+  "purpose": "An initialize proposing 2026-07-28 (a revision that has no initialize) is answered with 2025-11-25.",
+  "host_revision": "2025-11-25",
+  "synth": {
+    "kind": "normal"
+  },
+  "profile": {
+    "mode": "G",
+    "host": "claude-code",
+    "record": false,
+    "servers": [
+      {
+        "server_id": "synth",
+        "allow": [
+          "echo"
+        ]
+      }
+    ]
+  },
+  "host": [
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 0,
+        "method": "initialize",
+        "params": {
+          "protocolVersion": "2026-07-28",
+          "capabilities": {},
+          "clientInfo": {
+            "name": "claude-code",
+            "version": "1.0.0"
+          }
+        }
+      }
+    }
+  ],
+  "expected": {
+    "responses": [
+      {
+        "jsonrpc": "2.0",
+        "id": 0,
+        "result": {
+          "protocolVersion": "2025-11-25",
+          "capabilities": {
+            "tools": {
+              "listChanged": false
+            }
+          },
+          "serverInfo": {
+            "name": "codemode-gateway",
+            "version": "0.1.0"
+          }
+        }
+      }
+    ],
+    "no_response": [],
+    "downstream_sends": {
+      "tools/list": 0,
+      "tools/call": 0,
+      "notifications/cancelled": 0
+    },
+    "synth_starts": 0,
+    "record": {
+      "host_revision": "2025-11-25",
+      "synth_revision": "none",
+      "late_replies": 0,
+      "unexpressible_tools": 0
+    }
+  }
+}
