@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use codemode_gateway::broker::{Decision, Principal, Registration, Target, decide};
-use codemode_gateway::settings::{Host, MAX_SETTINGS_BYTES, Mode, Settings, TOOL_IDS};
+use codemode_gateway::settings::{
+    Host, MAX_SETTINGS_BYTES, Mode, RESERVED_ID, Settings, TOOL_IDS, valid_name,
+};
 use codemode_gateway::start::StartError;
 
 const VALID: &str = r#"{"version":1,"profiles":{"cc-g":{"mode":"G","host":"claude-code","record":true},"cx-h":{"mode":"H","host":"codex","record":false}},"servers":[{"server_id":"synth","allow":["echo","fail"]}]}"#;
@@ -304,5 +306,25 @@ fn load_refuses_links_on_the_path() {
         eprintln!(
             "file symlink not creatable on this machine; the junction rows above cover reparse refusal"
         );
+    }
+}
+
+/// m2-run-code R6, AC-4: a registration that collides with the reserved discovery ID is refused at start, whether as
+/// the server ID or as a profile name, and the ID is outside the name grammar.
+#[test]
+fn reserved_id_is_refused() {
+    assert!(!valid_name(RESERVED_ID));
+    for json in [
+        format!(
+            r#"{{"version":1,"profiles":{{}},"servers":[{{"server_id":"{RESERVED_ID}","allow":[]}}]}}"#
+        ),
+        format!(
+            r#"{{"version":1,"profiles":{{}},"servers":[{{"server_id":"{RESERVED_ID}","allow":["search_tools"]}}]}}"#
+        ),
+        format!(
+            r#"{{"version":1,"profiles":{{"{RESERVED_ID}":{{"mode":"G","host":"codex","record":false}}}},"servers":[]}}"#
+        ),
+    ] {
+        assert_eq!(parse(&json), Err(StartError::SettingsInvalid), "{json}");
     }
 }

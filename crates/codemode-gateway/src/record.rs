@@ -170,7 +170,7 @@ impl Method {
     }
 }
 
-/// The R8 error codes.
+/// The R8 error codes, plus the `run_code` codes of m2-run-code R9.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Code {
     InvalidRequest,
@@ -183,6 +183,15 @@ pub enum Code {
     ProtocolError,
     DownstreamError,
     UnsupportedFeature,
+    UnsupportedHost,
+    MissingCapability,
+    PolicyNotEnforceable,
+    IsolationSetupFailed,
+    VerificationFailed,
+    WorkerTerminated,
+    CleanupFailed,
+    RuntimeError,
+    Cancelled,
 }
 
 impl Code {
@@ -198,6 +207,15 @@ impl Code {
             "ProtocolError" => Self::ProtocolError,
             "DownstreamError" => Self::DownstreamError,
             "UnsupportedFeature" => Self::UnsupportedFeature,
+            "UnsupportedHost" => Self::UnsupportedHost,
+            "MissingCapability" => Self::MissingCapability,
+            "PolicyNotEnforceable" => Self::PolicyNotEnforceable,
+            "IsolationSetupFailed" => Self::IsolationSetupFailed,
+            "VerificationFailed" => Self::VerificationFailed,
+            "WorkerTerminated" => Self::WorkerTerminated,
+            "CleanupFailed" => Self::CleanupFailed,
+            "RuntimeError" => Self::RuntimeError,
+            "Cancelled" => Self::Cancelled,
             _ => return None,
         })
     }
@@ -228,6 +246,15 @@ pub struct CodeCounts {
     pub protocol_error: u64,
     pub downstream_error: u64,
     pub unsupported_feature: u64,
+    pub unsupported_host: u64,
+    pub missing_capability: u64,
+    pub policy_not_enforceable: u64,
+    pub isolation_setup_failed: u64,
+    pub verification_failed: u64,
+    pub worker_terminated: u64,
+    pub cleanup_failed: u64,
+    pub runtime_error: u64,
+    pub cancelled: u64,
 }
 
 /// Client version: kept only when it matches [0-9][0-9A-Za-z.+-]{0,31}.
@@ -331,6 +358,15 @@ impl Record {
             Code::ProtocolError => &mut c.protocol_error,
             Code::DownstreamError => &mut c.downstream_error,
             Code::UnsupportedFeature => &mut c.unsupported_feature,
+            Code::UnsupportedHost => &mut c.unsupported_host,
+            Code::MissingCapability => &mut c.missing_capability,
+            Code::PolicyNotEnforceable => &mut c.policy_not_enforceable,
+            Code::IsolationSetupFailed => &mut c.isolation_setup_failed,
+            Code::VerificationFailed => &mut c.verification_failed,
+            Code::WorkerTerminated => &mut c.worker_terminated,
+            Code::CleanupFailed => &mut c.cleanup_failed,
+            Code::RuntimeError => &mut c.runtime_error,
+            Code::Cancelled => &mut c.cancelled,
         };
         *n = n.saturating_add(1);
     }

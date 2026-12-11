@@ -6,7 +6,7 @@ use rmcp::model::{
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::downstream::SendError;
+use crate::downstream::{RequestScope, SendError};
 use crate::guard::RESPONSE_CAP;
 use crate::record::Code;
 
@@ -18,6 +18,12 @@ pub const UNKNOWN_TOOL: &str = "unknown tool";
 pub const DOWNSTREAM_ERROR: &str = "downstream error";
 
 pub const NOT_DISPATCHED: &str = "not_dispatched";
+/// m2-run-code R4, R9: the Gateway-owned limit kinds of `codemode.limit` and Gateway ErrorBodies.
+pub const HOST_RESPONSE_BYTES: &str = "host_response_bytes";
+pub const DOWNSTREAM_SENDS: &str = "downstream_sends";
+pub const DOWNSTREAM_RECEIVE_BYTES: &str = "downstream_receive_bytes";
+/// `observed` for exhausted downstream sends: the send that was refused (the sends made stay at most 32).
+pub const SENDS_OBSERVED: u64 = crate::guard::REQUEST_MESSAGES as u64 + 1;
 pub const RESPONSE_RECEIVED: &str = "response_received";
 pub const OUTCOME_UNKNOWN: &str = "outcome_unknown";
 
@@ -33,6 +39,15 @@ pub const fn name(code: Code) -> &'static str {
         Code::ProtocolError => "ProtocolError",
         Code::DownstreamError => "DownstreamError",
         Code::UnsupportedFeature => "UnsupportedFeature",
+        Code::UnsupportedHost => "UnsupportedHost",
+        Code::MissingCapability => "MissingCapability",
+        Code::PolicyNotEnforceable => "PolicyNotEnforceable",
+        Code::IsolationSetupFailed => "IsolationSetupFailed",
+        Code::VerificationFailed => "VerificationFailed",
+        Code::WorkerTerminated => "WorkerTerminated",
+        Code::CleanupFailed => "CleanupFailed",
+        Code::RuntimeError => "RuntimeError",
+        Code::Cancelled => "Cancelled",
     }
 }
 
@@ -49,6 +64,19 @@ pub const fn message(code: Code) -> &'static str {
         Code::ProtocolError => "The tool server broke the protocol.",
         Code::DownstreamError => "The tool server returned an error.",
         Code::UnsupportedFeature => "The Gateway does not support this feature.",
+        Code::UnsupportedHost => "This system is not supported for isolated runs.",
+        Code::MissingCapability => {
+            "A required isolation capability or gate row is missing on this system."
+        }
+        Code::PolicyNotEnforceable => "The isolation policy cannot be enforced here.",
+        Code::IsolationSetupFailed => "The isolated Worker could not be set up.",
+        Code::VerificationFailed => "The run could not be verified.",
+        Code::WorkerTerminated => "The Worker ended before the run finished.",
+        Code::CleanupFailed => {
+            "Cleanup after the run could not be verified; later runs are refused until the owner recovers."
+        }
+        Code::RuntimeError => "The script failed with a runtime error.",
+        Code::Cancelled => "The run was cancelled.",
     }
 }
 
@@ -106,8 +134,36 @@ pub fn send_code(error: &SendError) -> Code {
 
 /// Whether the Host response line for this result stays within the R7 output cap.
 pub fn fits(id: &Value, result: &impl Serialize) -> bool {
+    wire_len(id, result) <= RESPONSE_CAP
+}
+
+/// The serialized length of the Host response line for this result (`usize::MAX` when it cannot be serialized).
+pub fn wire_len(id: &Value, result: &impl Serialize) -> usize {
     serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": id, "result": result}))
-        .is_ok_and(|line| line.len() <= RESPONSE_CAP)
+        .map_or(usize::MAX, |line| line.len())
+}
+
+/// Adds the Gateway-owned `codemode.limit` `{kind, observed}` to a Gateway result (m2-run-code R9).
+pub fn set_limit(result: &mut CallToolResult, kind: &str, observed: u64) {
+    let observed = observed.min((1 << 53) - 1);
+    if let Some(Value::Object(codemode)) = result
+        .structured_content
+        .as_mut()
+        .and_then(|s| s.get_mut("codemode"))
+    {
+        codemode.insert("limit".into(), json!({"kind": kind, "observed": observed}));
+    }
+}
+
+/// The limit detail of a downstream limit refusal: sends exhausted, or the receive cap with the bytes read.
+pub fn send_limit(error: &SendError, scope: &RequestScope<'_>) -> Option<(&'static str, u64)> {
+    match error {
+        SendError::ResourceLimit { dispatched } if *dispatched && scope.over_receive_cap() => {
+            Some((DOWNSTREAM_RECEIVE_BYTES, scope.received()))
+        }
+        SendError::ResourceLimit { .. } => Some((DOWNSTREAM_SENDS, SENDS_OBSERVED)),
+        _ => None,
+    }
 }
 
 /// Gives a result the envelope of the Host revision, as rmcp would, so its size is measured as sent.
@@ -153,9 +209,14 @@ pub fn present_call(
     Ok(result)
 }
 
-/// A failed downstream step of G search or definition lookup: a result with no call_state.
-pub fn discovery_error(error: &SendError) -> CallToolResult {
-    gateway_result(send_code(error), None)
+/// A failed downstream step of G search or definition lookup: a result with no call_state, and with
+/// `codemode.limit` for a limit (m2-run-code R9).
+pub fn discovery_error(error: &SendError, scope: &RequestScope<'_>) -> CallToolResult {
+    let mut result = gateway_result(send_code(error), None);
+    if let Some((kind, observed)) = send_limit(error, scope) {
+        set_limit(&mut result, kind, observed);
+    }
+    result
 }
 
 /// A failed downstream tools/list behind an H tools/list.

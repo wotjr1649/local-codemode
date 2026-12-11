@@ -27,6 +27,7 @@ use crate::guard::{Answer, HostGuard, HostHandle, LINE_CAP, Refusal, SessionEnd}
 use crate::job::JobProvider;
 use crate::record::{Code, JobResult, Method, Record, Revision};
 use crate::result::{self, NOT_DISPATCHED};
+use crate::run::{self, CoreLaunch, RunCtl, Stop};
 use crate::settings::{Mode, Profile, Settings};
 use crate::start::{HintResult, IdentityCheck, check_client_identity};
 use crate::tools;
@@ -252,20 +253,23 @@ pub fn spawn_writer(
 /// was published, nothing records, or this process already printed the line); the caller exits. `job` is the seam:
 /// `SelfJob` in the executable, a fake in tests.
 #[allow(clippy::too_many_arguments)]
-pub async fn run<R, W>(
+pub async fn run<R, W, S>(
     settings: &Settings,
     name: &str,
     profile: Profile,
     hint: HintResult,
     job: Arc<dyn JobProvider + Send + Sync>,
     launch: Launch,
+    core: CoreLaunch,
     publish: Option<Publish>,
     input: R,
     output: W,
+    console: S,
 ) -> (SessionEnd, Record, Option<&'static str>)
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+    S: std::future::Future<Output = ()>,
 {
     let principal = Principal {
         mode: profile.mode,
@@ -292,9 +296,27 @@ where
         move || current(&sink, &downstream, &host)
     };
     let writer = publish.map(|p| spawn_writer(p, baseline, now.clone()));
-    let end = Gateway::new(registration, principal, downstream.clone(), sink.clone())
-        .serve(guard)
-        .await;
+    let gateway = Gateway::with_core(
+        registration,
+        principal,
+        downstream.clone(),
+        sink.clone(),
+        core,
+    );
+    // A cooperative console event ends the session through the guard, like every other session end (R8); forced
+    // termination never reaches here and stays the Gateway-death path.
+    let host = guard.handle.clone();
+    let serve = gateway.clone().serve(guard);
+    tokio::pin!(serve);
+    let end = tokio::select! {
+        end = &mut serve => end,
+        () = console => {
+            host.end(SessionEnd::Console);
+            serve.await
+        }
+    };
+    // m2-run-code R8: an active run gets cancel{shutdown} and is waited for until its backstop before synth goes.
+    gateway.end_run().await;
     downstream.shutdown().await;
     let record = now();
     let line = match writer {
@@ -322,6 +344,9 @@ struct Inner {
     downstream: Arc<Downstream>,
     sink: Arc<Sink>,
     host: OnceLock<HostHandle>,
+    core: Arc<CoreLaunch>,
+    /// The one active run (m2-run-code R8, R10), so a session end can stop it and wait for it.
+    run: Mutex<Option<Arc<RunCtl>>>,
 }
 
 /// Frees a cancelled active admission slot once the handler has ended, however it ends.
@@ -344,6 +369,83 @@ fn modern(context: &RequestContext<RoleServer>) -> bool {
 }
 
 impl Inner {
+    /// m2-run-code R9: the Gateway checks, then one run in its own task, so that a Host cancel or a session end can
+    /// stop it and still wait for the core (R8, R10). A cancelled request gets no response.
+    async fn run_code(
+        &self,
+        request: CallToolRequestParams,
+        context: &RequestContext<RoleServer>,
+        modern: bool,
+        id: Value,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let args = request.arguments.unwrap_or_default();
+        let checked = if !budget::input_fits(Some(&args)) {
+            Err(Code::ResourceLimitExceeded)
+        } else {
+            match tools::run_code_args(&args) {
+                None => Err(Code::InvalidRequest),
+                Some(_) if !self.downstream.job_in_place() => Err(Code::PolicyNotEnforceable),
+                Some(parsed) => Ok(parsed),
+            }
+        };
+        let (code, input) = match checked {
+            Ok(parsed) => parsed,
+            Err(code) => {
+                let mut out = result::gateway_result(code, None);
+                result::shape(&mut out, modern);
+                self.count(Some(code));
+                return Ok(out.into());
+            }
+        };
+        let ctl = Arc::new(RunCtl::default());
+        *self.run.lock().unwrap() = Some(ctl.clone());
+        let env = run::Env {
+            registration: self.registration.clone(),
+            principal: self.principal,
+            downstream: self.downstream.clone(),
+            core: self.core.clone(),
+        };
+        let sink = self.sink.clone();
+        let task_ctl = ctl.clone();
+        let mut task = tokio::spawn(async move {
+            let out = run::run(env, code, input, modern, id, task_ctl.clone()).await;
+            // Counted here, so a result discarded after a session end still counts (R8, R11).
+            if let Some(code) = result::result_code(&out) {
+                sink.with(|r| r.count_code(code));
+            }
+            task_ctl.ended();
+            out
+        });
+        let out = tokio::select! {
+            () = context.ct.cancelled() => None,
+            out = &mut task => Some(out),
+        };
+        let out = match out {
+            Some(out) => Some(out),
+            None => {
+                let ended = self.host.get().is_some_and(|h| h.ended().is_some());
+                ctl.stop(if ended { Stop::Shutdown } else { Stop::User });
+                let _ = task.await;
+                None
+            }
+        };
+        let mut active = self.run.lock().unwrap();
+        if active.as_ref().is_some_and(|a| Arc::ptr_eq(a, &ctl)) {
+            *active = None;
+        }
+        drop(active);
+        match out {
+            Some(Ok(out)) => Ok(out.into()),
+            Some(Err(_)) => {
+                let mut out = result::gateway_result(Code::VerificationFailed, None);
+                result::shape(&mut out, modern);
+                Ok(out.into())
+            }
+            // rmcp discards the response of a cancelled request.
+            None => Err(ErrorData::internal_error("cancelled", None)),
+        }
+    }
+
     /// Counts one request.
     fn begin(&self, method: Method, _context: &RequestContext<RoleServer>) {
         self.sink.with(|r| r.count_method(method));
@@ -409,11 +511,28 @@ impl Inner {
 }
 
 impl Gateway {
+    /// A Gateway whose `run_code` can start no core (sessions that run no code).
     pub fn new(
         registration: Registration,
         principal: Principal,
         downstream: Arc<Downstream>,
         sink: Arc<Sink>,
+    ) -> Self {
+        Self::with_core(
+            registration,
+            principal,
+            downstream,
+            sink,
+            CoreLaunch::unavailable(),
+        )
+    }
+
+    pub fn with_core(
+        registration: Registration,
+        principal: Principal,
+        downstream: Arc<Downstream>,
+        sink: Arc<Sink>,
+        core: CoreLaunch,
     ) -> Self {
         Self(Arc::new(Inner {
             registration,
@@ -421,7 +540,18 @@ impl Gateway {
             downstream,
             sink,
             host: OnceLock::new(),
+            core: Arc::new(core),
+            run: Mutex::new(None),
         }))
+    }
+
+    /// R8 session end with an active run: `cancel{shutdown}`, then wait for its result, core exit or backstop.
+    pub async fn end_run(&self) {
+        let active = self.0.run.lock().unwrap().clone();
+        if let Some(ctl) = active {
+            ctl.stop(Stop::Shutdown);
+            ctl.finished().await;
+        }
     }
 
     /// Serves one Host session through the guard's pipes until the guard or rmcp ends it. The caller then takes the
@@ -554,6 +684,9 @@ impl ServerHandler for Gateway {
             return Err(e);
         }
         let modern = modern(&context);
+        if !h && request.name == tools::RUN_CODE {
+            return g.run_code(request, &context, modern, id).await;
+        }
         let scope = budget::begin(&g.downstream);
         let (reg, principal) = (&g.registration, &g.principal);
         let work = async {

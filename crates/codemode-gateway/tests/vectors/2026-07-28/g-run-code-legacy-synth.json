@@ -1,0 +1,1489 @@
+{
+  "name": "g-run-code-legacy-synth",
+  "purpose": "G run_code with a scripted core on a 2026-07-28 Host over --legacy-only synth: a value, in-code discovery equal to the Host results with ts, explicit blocks and every R9 failure form.",
+  "host_revision": "2026-07-28",
+  "synth": {
+    "kind": "legacy-only"
+  },
+  "profile": {
+    "mode": "G",
+    "host": "claude-code",
+    "record": false,
+    "servers": [
+      {
+        "server_id": "synth",
+        "allow": [
+          "blocks",
+          "echo"
+        ]
+      }
+    ]
+  },
+  "core": [
+    [
+      {
+        "write": {
+          "type": "hello",
+          "relay_version": 1,
+          "ipc_version": 2
+        }
+      },
+      {
+        "read": "run"
+      },
+      {
+        "write": {
+          "type": "started"
+        }
+      },
+      {
+        "write": {
+          "type": "tool_call",
+          "call_id": 0,
+          "server_id": "synth",
+          "tool_id": "echo",
+          "arguments": {
+            "message": "synthetic"
+          }
+        }
+      },
+      {
+        "read": "tool_result"
+      },
+      {
+        "write": {
+          "type": "tool_call",
+          "call_id": 1,
+          "server_id": "__codemode__",
+          "tool_id": "get_tool_definition",
+          "arguments": {
+            "server_id": "synth",
+            "tool_id": "echo"
+          }
+        }
+      },
+      {
+        "read": "tool_result"
+      },
+      {
+        "write": {
+          "type": "result",
+          "execution": {
+            "run_id": "0123456789abcdef0123456789abcdef",
+            "status": "completed",
+            "output": {
+              "value": "$outcome",
+              "content": []
+            },
+            "error": null,
+            "cleanup": "verified",
+            "calls": [
+              {
+                "call_id": 0,
+                "state": "response_received",
+                "rpc_error_code": null,
+                "error": null
+              },
+              {
+                "call_id": 1,
+                "state": "response_received",
+                "rpc_error_code": null,
+                "error": null
+              }
+            ]
+          }
+        }
+      }
+    ],
+    [
+      {
+        "write": {
+          "type": "hello",
+          "relay_version": 1,
+          "ipc_version": 2
+        }
+      },
+      {
+        "read": "run"
+      },
+      {
+        "write": {
+          "type": "started"
+        }
+      },
+      {
+        "write": {
+          "type": "tool_call",
+          "call_id": 0,
+          "server_id": "__codemode__",
+          "tool_id": "search_tools",
+          "arguments": {
+            "query": "echo"
+          }
+        }
+      },
+      {
+        "read": "tool_result"
+      },
+      {
+        "write": {
+          "type": "result",
+          "execution": {
+            "run_id": "0123456789abcdef0123456789abcdef",
+            "status": "completed",
+            "output": {
+              "value": "$outcome",
+              "content": []
+            },
+            "error": null,
+            "cleanup": "verified",
+            "calls": [
+              {
+                "call_id": 0,
+                "state": "response_received",
+                "rpc_error_code": null,
+                "error": null
+              }
+            ]
+          }
+        }
+      }
+    ],
+    [
+      {
+        "write": {
+          "type": "hello",
+          "relay_version": 1,
+          "ipc_version": 2
+        }
+      },
+      {
+        "read": "run"
+      },
+      {
+        "write": {
+          "type": "started"
+        }
+      },
+      {
+        "write": {
+          "type": "result",
+          "execution": {
+            "run_id": "0123456789abcdef0123456789abcdef",
+            "status": "completed",
+            "output": {
+              "value": null,
+              "content": [
+                {
+                  "type": "text",
+                  "text": "t",
+                  "_meta": {
+                    "k": null
+                  }
+                },
+                {
+                  "type": "image",
+                  "data": "AAAA",
+                  "mimeType": "image/png"
+                }
+              ]
+            },
+            "error": null,
+            "cleanup": "verified",
+            "calls": []
+          }
+        }
+      }
+    ],
+    [
+      {
+        "write": {
+          "type": "hello",
+          "relay_version": 1,
+          "ipc_version": 2
+        }
+      },
+      {
+        "read": "run"
+      },
+      {
+        "write": {
+          "type": "result",
+          "execution": {
+            "run_id": "0123456789abcdef0123456789abcdef",
+            "status": "rejected",
+            "output": null,
+            "error": {
+              "code": "InvalidRequest",
+              "stage": "Validated",
+              "message": "code over 64 KiB",
+              "limit": {
+                "kind": "code_bytes",
+                "observed": 65537
+              }
+            },
+            "cleanup": "unknown",
+            "calls": []
+          }
+        }
+      }
+    ],
+    [
+      {
+        "write": {
+          "type": "hello",
+          "relay_version": 1,
+          "ipc_version": 2
+        }
+      },
+      {
+        "read": "run"
+      },
+      {
+        "write": {
+          "type": "result",
+          "execution": {
+            "run_id": "0123456789abcdef0123456789abcdef",
+            "status": "rejected",
+            "output": null,
+            "error": {
+              "code": "MissingCapability",
+              "stage": "Probed",
+              "message": "no gate row"
+            },
+            "cleanup": "unknown",
+            "calls": []
+          }
+        }
+      }
+    ],
+    [
+      {
+        "write": {
+          "type": "hello",
+          "relay_version": 1,
+          "ipc_version": 2
+        }
+      },
+      {
+        "read": "run"
+      },
+      {
+        "write": {
+          "type": "started"
+        }
+      },
+      {
+        "write": {
+          "type": "result",
+          "execution": {
+            "run_id": "0123456789abcdef0123456789abcdef",
+            "status": "timed_out",
+            "output": null,
+            "error": null,
+            "cleanup": "verified",
+            "calls": []
+          }
+        }
+      }
+    ],
+    [
+      {
+        "write": {
+          "type": "hello",
+          "relay_version": 1,
+          "ipc_version": 2
+        }
+      },
+      {
+        "read": "run"
+      },
+      {
+        "write": {
+          "type": "started"
+        }
+      },
+      {
+        "write": {
+          "type": "result",
+          "execution": {
+            "run_id": "0123456789abcdef0123456789abcdef",
+            "status": "cancelled",
+            "output": null,
+            "error": null,
+            "cleanup": "verified",
+            "calls": []
+          }
+        }
+      }
+    ],
+    [
+      {
+        "write": {
+          "type": "hello",
+          "relay_version": 1,
+          "ipc_version": 2
+        }
+      },
+      {
+        "read": "run"
+      },
+      {
+        "write": {
+          "type": "started"
+        }
+      },
+      {
+        "write": {
+          "type": "result",
+          "execution": {
+            "run_id": "0123456789abcdef0123456789abcdef",
+            "status": "failed",
+            "output": null,
+            "error": {
+              "code": "RuntimeError",
+              "stage": "Running",
+              "message": "Error: synthetic"
+            },
+            "cleanup": "verified",
+            "calls": []
+          }
+        }
+      }
+    ],
+    [
+      {
+        "write": {
+          "type": "hello",
+          "relay_version": 1,
+          "ipc_version": 2
+        }
+      },
+      {
+        "read": "run"
+      },
+      {
+        "write": {
+          "type": "started"
+        }
+      },
+      {
+        "write": {
+          "type": "result",
+          "execution": {
+            "run_id": "0123456789abcdef0123456789abcdef",
+            "status": "failed",
+            "output": null,
+            "error": {
+              "code": "WorkerTerminated",
+              "stage": "Running",
+              "message": "worker exit"
+            },
+            "cleanup": "verified",
+            "calls": []
+          }
+        }
+      }
+    ],
+    [
+      {
+        "write": {
+          "type": "hello",
+          "relay_version": 1,
+          "ipc_version": 2
+        }
+      },
+      {
+        "read": "run"
+      },
+      {
+        "write": {
+          "type": "started"
+        }
+      },
+      {
+        "write": {
+          "type": "result",
+          "execution": {
+            "run_id": "0123456789abcdef0123456789abcdef",
+            "status": "failed",
+            "output": null,
+            "error": {
+              "code": "CleanupFailed",
+              "stage": "Reaped",
+              "message": "reap not verified"
+            },
+            "cleanup": "failed",
+            "calls": []
+          }
+        }
+      }
+    ],
+    [
+      {
+        "write": {
+          "type": "hello",
+          "relay_version": 1,
+          "ipc_version": 2
+        }
+      },
+      {
+        "read": "run"
+      },
+      {
+        "write": {
+          "type": "started"
+        }
+      },
+      {
+        "write": {
+          "type": "result",
+          "execution": {
+            "run_id": "0123456789abcdef0123456789abcdef",
+            "status": "failed",
+            "output": null,
+            "error": {
+              "code": "ResourceLimitExceeded",
+              "stage": "Running",
+              "message": "bridge",
+              "limit": {
+                "kind": "bridge_bytes",
+                "observed": 1048600
+              }
+            },
+            "cleanup": "verified",
+            "calls": []
+          }
+        }
+      }
+    ],
+    [
+      {
+        "write": {
+          "type": "hello",
+          "relay_version": 1,
+          "ipc_version": 2
+        }
+      },
+      {
+        "read": "run"
+      },
+      {
+        "write": {
+          "type": "started"
+        }
+      },
+      {
+        "write": {
+          "type": "result",
+          "execution": {
+            "run_id": "0123456789abcdef0123456789abcdef",
+            "status": "completed",
+            "output": {
+              "value": {
+                "$repeat": [
+                  "v",
+                  600000
+                ]
+              },
+              "content": []
+            },
+            "error": null,
+            "cleanup": "verified",
+            "calls": []
+          }
+        }
+      }
+    ],
+    [
+      {
+        "write": {
+          "type": "hello",
+          "relay_version": 2,
+          "ipc_version": 2
+        }
+      }
+    ],
+    [
+      {
+        "write": {
+          "type": "hello",
+          "relay_version": 1,
+          "ipc_version": 2
+        }
+      },
+      {
+        "read": "run"
+      },
+      {
+        "write": {
+          "type": "started"
+        }
+      }
+    ]
+  ],
+  "host": [
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+          "name": "get_tool_definition",
+          "arguments": {
+            "server_id": "synth",
+            "tool_id": "echo"
+          },
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {
+              "name": "claude-code",
+              "version": "1.0.0"
+            }
+          }
+        }
+      }
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+          "name": "search_tools",
+          "arguments": {
+            "query": "echo"
+          },
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {
+              "name": "claude-code",
+              "version": "1.0.0"
+            }
+          }
+        }
+      },
+      "after": "response:1"
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+          "name": "run_code",
+          "arguments": {
+            "code": "g",
+            "input": {
+              "k": [
+                1,
+                null
+              ]
+            }
+          },
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {
+              "name": "claude-code",
+              "version": "1.0.0"
+            }
+          }
+        }
+      },
+      "after": "response:2"
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": {
+          "name": "run_code",
+          "arguments": {
+            "code": "g"
+          },
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {
+              "name": "claude-code",
+              "version": "1.0.0"
+            }
+          }
+        }
+      },
+      "after": "response:3"
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "tools/call",
+        "params": {
+          "name": "run_code",
+          "arguments": {
+            "code": "g"
+          },
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {
+              "name": "claude-code",
+              "version": "1.0.0"
+            }
+          }
+        }
+      },
+      "after": "response:4"
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 6,
+        "method": "tools/call",
+        "params": {
+          "name": "run_code",
+          "arguments": {
+            "code": "g"
+          },
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {
+              "name": "claude-code",
+              "version": "1.0.0"
+            }
+          }
+        }
+      },
+      "after": "response:5"
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "tools/call",
+        "params": {
+          "name": "run_code",
+          "arguments": {
+            "code": "g"
+          },
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {
+              "name": "claude-code",
+              "version": "1.0.0"
+            }
+          }
+        }
+      },
+      "after": "response:6"
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 8,
+        "method": "tools/call",
+        "params": {
+          "name": "run_code",
+          "arguments": {
+            "code": "g"
+          },
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {
+              "name": "claude-code",
+              "version": "1.0.0"
+            }
+          }
+        }
+      },
+      "after": "response:7"
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 9,
+        "method": "tools/call",
+        "params": {
+          "name": "run_code",
+          "arguments": {
+            "code": "g"
+          },
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {
+              "name": "claude-code",
+              "version": "1.0.0"
+            }
+          }
+        }
+      },
+      "after": "response:8"
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 10,
+        "method": "tools/call",
+        "params": {
+          "name": "run_code",
+          "arguments": {
+            "code": "g"
+          },
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {
+              "name": "claude-code",
+              "version": "1.0.0"
+            }
+          }
+        }
+      },
+      "after": "response:9"
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 11,
+        "method": "tools/call",
+        "params": {
+          "name": "run_code",
+          "arguments": {
+            "code": "g"
+          },
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {
+              "name": "claude-code",
+              "version": "1.0.0"
+            }
+          }
+        }
+      },
+      "after": "response:10"
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 12,
+        "method": "tools/call",
+        "params": {
+          "name": "run_code",
+          "arguments": {
+            "code": "g"
+          },
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {
+              "name": "claude-code",
+              "version": "1.0.0"
+            }
+          }
+        }
+      },
+      "after": "response:11"
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 13,
+        "method": "tools/call",
+        "params": {
+          "name": "run_code",
+          "arguments": {
+            "code": "g"
+          },
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {
+              "name": "claude-code",
+              "version": "1.0.0"
+            }
+          }
+        }
+      },
+      "after": "response:12"
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 14,
+        "method": "tools/call",
+        "params": {
+          "name": "run_code",
+          "arguments": {
+            "code": "g"
+          },
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {
+              "name": "claude-code",
+              "version": "1.0.0"
+            }
+          }
+        }
+      },
+      "after": "response:13"
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 15,
+        "method": "tools/call",
+        "params": {
+          "name": "run_code",
+          "arguments": {
+            "code": "g"
+          },
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {
+              "name": "claude-code",
+              "version": "1.0.0"
+            }
+          }
+        }
+      },
+      "after": "response:14"
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 16,
+        "method": "tools/call",
+        "params": {
+          "name": "run_code",
+          "arguments": {
+            "code": "g"
+          },
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {
+              "name": "claude-code",
+              "version": "1.0.0"
+            }
+          }
+        }
+      },
+      "after": "response:15"
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 17,
+        "method": "tools/call",
+        "params": {
+          "name": "run_code",
+          "arguments": {
+            "code": 1
+          },
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {
+              "name": "claude-code",
+              "version": "1.0.0"
+            }
+          }
+        }
+      },
+      "after": "response:16"
+    }
+  ],
+  "expected": {
+    "responses": [
+      {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "resultType": "complete",
+          "content": [
+            {
+              "type": "text",
+              "text": "{\"description\":\"Returns the arguments as JSON text and as structuredContent.\",\"input_schema\":{\"type\":\"object\"},\"server_id\":\"synth\",\"tool_id\":\"echo\",\"ts\":\"/**\\n * Returns the arguments as JSON text and as structuredContent.\\n */\\ntype Input = {};\"}"
+            }
+          ],
+          "isError": false,
+          "structuredContent": {
+            "server_id": "synth",
+            "tool_id": "echo",
+            "description": "Returns the arguments as JSON text and as structuredContent.",
+            "input_schema": {
+              "type": "object"
+            },
+            "ts": "/**\n * Returns the arguments as JSON text and as structuredContent.\n */\ntype Input = {};"
+          }
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "result": {
+          "resultType": "complete",
+          "content": [
+            {
+              "type": "text",
+              "text": "{\"items\":[{\"description\":\"Returns the arguments as JSON text and as structuredContent.\",\"server_id\":\"synth\",\"tool_id\":\"echo\"}]}"
+            }
+          ],
+          "isError": false,
+          "structuredContent": {
+            "items": [
+              {
+                "server_id": "synth",
+                "tool_id": "echo",
+                "description": "Returns the arguments as JSON text and as structuredContent."
+              }
+            ]
+          }
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "result": {
+          "resultType": "complete",
+          "content": [
+            {
+              "type": "text",
+              "text": "{\"result\":{\"content\":[{\"text\":\"{\\\"description\\\":\\\"Returns the arguments as JSON text and as structuredContent.\\\",\\\"input_schema\\\":{\\\"type\\\":\\\"object\\\"},\\\"server_id\\\":\\\"synth\\\",\\\"tool_id\\\":\\\"echo\\\",\\\"ts\\\":\\\"/**\\\\n * Returns the arguments as JSON text and as structuredContent.\\\\n */\\\\ntype Input = {};\\\"}\",\"type\":\"text\"}],\"isError\":false,\"structuredContent\":{\"description\":\"Returns the arguments as JSON text and as structuredContent.\",\"input_schema\":{\"type\":\"object\"},\"server_id\":\"synth\",\"tool_id\":\"echo\",\"ts\":\"/**\\n * Returns the arguments as JSON text and as structuredContent.\\n */\\ntype Input = {};\"}},\"status\":\"response_received\"}"
+            }
+          ],
+          "structuredContent": {
+            "value": {
+              "status": "response_received",
+              "result": {
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "{\"description\":\"Returns the arguments as JSON text and as structuredContent.\",\"input_schema\":{\"type\":\"object\"},\"server_id\":\"synth\",\"tool_id\":\"echo\",\"ts\":\"/**\\n * Returns the arguments as JSON text and as structuredContent.\\n */\\ntype Input = {};\"}"
+                  }
+                ],
+                "isError": false,
+                "structuredContent": {
+                  "server_id": "synth",
+                  "tool_id": "echo",
+                  "description": "Returns the arguments as JSON text and as structuredContent.",
+                  "input_schema": {
+                    "type": "object"
+                  },
+                  "ts": "/**\n * Returns the arguments as JSON text and as structuredContent.\n */\ntype Input = {};"
+                }
+              }
+            },
+            "codemode": {
+              "run": {
+                "run_id": "0123456789abcdef0123456789abcdef",
+                "status": "completed",
+                "cleanup": "verified",
+                "calls": [
+                  {
+                    "call_id": 0,
+                    "state": "response_received",
+                    "route": "tool",
+                    "server_id": "synth",
+                    "tool_id": "echo",
+                    "metadata_sends": 0,
+                    "tool_sends": 1,
+                    "downstream_state": "response_received"
+                  },
+                  {
+                    "call_id": 1,
+                    "state": "response_received",
+                    "route": "discovery",
+                    "server_id": "__codemode__",
+                    "tool_id": "get_tool_definition",
+                    "metadata_sends": 1,
+                    "tool_sends": 0
+                  }
+                ]
+              }
+            }
+          },
+          "_meta": {
+            "io.github.wotjr1649.local-codemode/origin": "gateway"
+          }
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 4,
+        "result": {
+          "resultType": "complete",
+          "content": [
+            {
+              "type": "text",
+              "text": "{\"result\":{\"content\":[{\"text\":\"{\\\"items\\\":[{\\\"description\\\":\\\"Returns the arguments as JSON text and as structuredContent.\\\",\\\"server_id\\\":\\\"synth\\\",\\\"tool_id\\\":\\\"echo\\\"}]}\",\"type\":\"text\"}],\"isError\":false,\"structuredContent\":{\"items\":[{\"description\":\"Returns the arguments as JSON text and as structuredContent.\",\"server_id\":\"synth\",\"tool_id\":\"echo\"}]}},\"status\":\"response_received\"}"
+            }
+          ],
+          "structuredContent": {
+            "value": {
+              "status": "response_received",
+              "result": {
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "{\"items\":[{\"description\":\"Returns the arguments as JSON text and as structuredContent.\",\"server_id\":\"synth\",\"tool_id\":\"echo\"}]}"
+                  }
+                ],
+                "isError": false,
+                "structuredContent": {
+                  "items": [
+                    {
+                      "server_id": "synth",
+                      "tool_id": "echo",
+                      "description": "Returns the arguments as JSON text and as structuredContent."
+                    }
+                  ]
+                }
+              }
+            },
+            "codemode": {
+              "run": {
+                "run_id": "0123456789abcdef0123456789abcdef",
+                "status": "completed",
+                "cleanup": "verified",
+                "calls": [
+                  {
+                    "call_id": 0,
+                    "state": "response_received",
+                    "route": "discovery",
+                    "server_id": "__codemode__",
+                    "tool_id": "search_tools",
+                    "metadata_sends": 1,
+                    "tool_sends": 0
+                  }
+                ]
+              }
+            }
+          },
+          "_meta": {
+            "io.github.wotjr1649.local-codemode/origin": "gateway"
+          }
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 5,
+        "result": {
+          "resultType": "complete",
+          "content": [
+            {
+              "type": "text",
+              "text": "t",
+              "_meta": {
+                "k": null
+              }
+            },
+            {
+              "type": "image",
+              "data": "AAAA",
+              "mimeType": "image/png"
+            }
+          ],
+          "structuredContent": {
+            "value": null,
+            "codemode": {
+              "run": {
+                "run_id": "0123456789abcdef0123456789abcdef",
+                "status": "completed",
+                "cleanup": "verified",
+                "calls": []
+              }
+            }
+          },
+          "_meta": {
+            "io.github.wotjr1649.local-codemode/origin": "gateway"
+          }
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 6,
+        "result": {
+          "resultType": "complete",
+          "content": [
+            {
+              "type": "text",
+              "text": "The arguments do not match the tool's input rules."
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "codemode": {
+              "error": "InvalidRequest",
+              "run": {
+                "run_id": "0123456789abcdef0123456789abcdef",
+                "status": "rejected",
+                "cleanup": "unknown",
+                "error": {
+                  "code": "InvalidRequest",
+                  "stage": "Validated",
+                  "message": "code over 64 KiB",
+                  "limit": {
+                    "kind": "code_bytes",
+                    "observed": 65537
+                  }
+                },
+                "calls": []
+              }
+            }
+          },
+          "_meta": {
+            "io.github.wotjr1649.local-codemode/origin": "gateway"
+          }
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 7,
+        "result": {
+          "resultType": "complete",
+          "content": [
+            {
+              "type": "text",
+              "text": "A required isolation capability or gate row is missing on this system."
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "codemode": {
+              "error": "MissingCapability",
+              "run": {
+                "run_id": "0123456789abcdef0123456789abcdef",
+                "status": "rejected",
+                "cleanup": "unknown",
+                "error": {
+                  "code": "MissingCapability",
+                  "stage": "Probed",
+                  "message": "no gate row"
+                },
+                "calls": []
+              }
+            }
+          },
+          "_meta": {
+            "io.github.wotjr1649.local-codemode/origin": "gateway"
+          }
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 8,
+        "result": {
+          "resultType": "complete",
+          "content": [
+            {
+              "type": "text",
+              "text": "The request did not finish within its deadline."
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "codemode": {
+              "error": "Timeout",
+              "run": {
+                "run_id": "0123456789abcdef0123456789abcdef",
+                "status": "timed_out",
+                "cleanup": "verified",
+                "calls": []
+              }
+            }
+          },
+          "_meta": {
+            "io.github.wotjr1649.local-codemode/origin": "gateway"
+          }
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 9,
+        "result": {
+          "resultType": "complete",
+          "content": [
+            {
+              "type": "text",
+              "text": "The run was cancelled."
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "codemode": {
+              "error": "Cancelled",
+              "run": {
+                "run_id": "0123456789abcdef0123456789abcdef",
+                "status": "cancelled",
+                "cleanup": "verified",
+                "calls": []
+              }
+            }
+          },
+          "_meta": {
+            "io.github.wotjr1649.local-codemode/origin": "gateway"
+          }
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 10,
+        "result": {
+          "resultType": "complete",
+          "content": [
+            {
+              "type": "text",
+              "text": "The script failed with a runtime error."
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "codemode": {
+              "error": "RuntimeError",
+              "run": {
+                "run_id": "0123456789abcdef0123456789abcdef",
+                "status": "failed",
+                "cleanup": "verified",
+                "error": {
+                  "code": "RuntimeError",
+                  "stage": "Running",
+                  "message": "Error: synthetic"
+                },
+                "calls": []
+              }
+            }
+          },
+          "_meta": {
+            "io.github.wotjr1649.local-codemode/origin": "gateway"
+          }
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 11,
+        "result": {
+          "resultType": "complete",
+          "content": [
+            {
+              "type": "text",
+              "text": "The Worker ended before the run finished."
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "codemode": {
+              "error": "WorkerTerminated",
+              "run": {
+                "run_id": "0123456789abcdef0123456789abcdef",
+                "status": "failed",
+                "cleanup": "verified",
+                "error": {
+                  "code": "WorkerTerminated",
+                  "stage": "Running",
+                  "message": "worker exit"
+                },
+                "calls": []
+              }
+            }
+          },
+          "_meta": {
+            "io.github.wotjr1649.local-codemode/origin": "gateway"
+          }
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 12,
+        "result": {
+          "resultType": "complete",
+          "content": [
+            {
+              "type": "text",
+              "text": "Cleanup after the run could not be verified; later runs are refused until the owner recovers."
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "codemode": {
+              "error": "CleanupFailed",
+              "run": {
+                "run_id": "0123456789abcdef0123456789abcdef",
+                "status": "failed",
+                "cleanup": "failed",
+                "error": {
+                  "code": "CleanupFailed",
+                  "stage": "Reaped",
+                  "message": "reap not verified"
+                },
+                "calls": []
+              }
+            }
+          },
+          "_meta": {
+            "io.github.wotjr1649.local-codemode/origin": "gateway"
+          }
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 13,
+        "result": {
+          "resultType": "complete",
+          "content": [
+            {
+              "type": "text",
+              "text": "The request exceeded a Gateway resource limit."
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "codemode": {
+              "error": "ResourceLimitExceeded",
+              "run": {
+                "run_id": "0123456789abcdef0123456789abcdef",
+                "status": "failed",
+                "cleanup": "verified",
+                "error": {
+                  "code": "ResourceLimitExceeded",
+                  "stage": "Running",
+                  "message": "bridge",
+                  "limit": {
+                    "kind": "bridge_bytes",
+                    "observed": 1048600
+                  }
+                },
+                "calls": []
+              }
+            }
+          },
+          "_meta": {
+            "io.github.wotjr1649.local-codemode/origin": "gateway"
+          }
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 14,
+        "result": {
+          "resultType": "complete",
+          "content": [
+            {
+              "type": "text",
+              "text": "The request exceeded a Gateway resource limit."
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "codemode": {
+              "error": "ResourceLimitExceeded",
+              "run": {
+                "run_id": "0123456789abcdef0123456789abcdef",
+                "status": "completed",
+                "cleanup": "verified",
+                "calls": []
+              },
+              "limit": {
+                "kind": "host_response_bytes",
+                "observed": 1200317
+              }
+            }
+          },
+          "_meta": {
+            "io.github.wotjr1649.local-codemode/origin": "gateway"
+          }
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 15,
+        "result": {
+          "resultType": "complete",
+          "content": [
+            {
+              "type": "text",
+              "text": "The run could not be verified."
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "codemode": {
+              "error": "VerificationFailed"
+            }
+          },
+          "_meta": {
+            "io.github.wotjr1649.local-codemode/origin": "gateway"
+          }
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 16,
+        "result": {
+          "resultType": "complete",
+          "content": [
+            {
+              "type": "text",
+              "text": "Cleanup after the run could not be verified; later runs are refused until the owner recovers."
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "codemode": {
+              "error": "CleanupFailed"
+            }
+          },
+          "_meta": {
+            "io.github.wotjr1649.local-codemode/origin": "gateway"
+          }
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 17,
+        "result": {
+          "resultType": "complete",
+          "content": [
+            {
+              "type": "text",
+              "text": "The arguments do not match the tool's input rules."
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "codemode": {
+              "error": "InvalidRequest"
+            }
+          },
+          "_meta": {
+            "io.github.wotjr1649.local-codemode/origin": "gateway"
+          }
+        }
+      }
+    ],
+    "no_response": [],
+    "downstream_sends": {
+      "tools/list": 4,
+      "tools/call": 1,
+      "notifications/cancelled": 0
+    },
+    "synth_starts": 1,
+    "record": {
+      "host_revision": "2026-07-28",
+      "synth_revision": "2025-11-25",
+      "late_replies": 0,
+      "unexpressible_tools": 0
+    }
+  }
+}

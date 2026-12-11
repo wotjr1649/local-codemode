@@ -14,12 +14,14 @@ use codemode_gateway::downstream::{Downstream, Launch, Pipes, SYNTH_EXE};
 use codemode_gateway::guard::{Answer, HostGuard, HostHandle, SessionEnd};
 use codemode_gateway::job::{FakeJob, JobError, JobProvider, UncontainedJob};
 use codemode_gateway::record::{JobResult, Record, Revision};
+use codemode_gateway::run::{Core, CoreLaunch};
 use codemode_gateway::server::{Gateway, Sink, guard_answer};
 use codemode_gateway::settings::{Host, Mode, ServerEntry, Settings};
 use codemode_gateway::start::HintResult;
 use serde_json::{Value, json};
 use tokio::io::{
-    AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, ReadHalf, SimplexStream, duplex, split,
+    AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream, ReadHalf, SimplexStream,
+    duplex, split,
 };
 use tokio::process::{Child, Command};
 use tokio::task::JoinHandle;
@@ -127,7 +129,8 @@ fn approved() -> BTreeMap<String, String> {
         .collect()
 }
 
-/// One read of every file under tests/vectors except the README, keyed "<folder>/<file>".
+/// One read of every file under tests/vectors except the README and the relay vectors (README section 8), keyed
+/// "<folder>/<file>".
 fn read_files() -> BTreeMap<String, Vec<u8>> {
     let mut files = BTreeMap::new();
     let mut dirs = vec![vectors_dir()];
@@ -135,7 +138,9 @@ fn read_files() -> BTreeMap<String, Vec<u8>> {
         for entry in std::fs::read_dir(&dir).unwrap() {
             let path = entry.unwrap().path();
             if path.is_dir() {
-                dirs.push(path);
+                if path != vectors_dir().join("relay") {
+                    dirs.push(path);
+                }
                 continue;
             }
             let rel = path.strip_prefix(vectors_dir()).unwrap();
@@ -182,7 +187,7 @@ fn verified() -> &'static BTreeMap<String, Vec<u8>> {
 
 #[test]
 fn vector_set_matches_readme_section_7() {
-    assert_eq!(verified().len(), 22);
+    assert_eq!(verified().len(), 26);
 }
 
 #[test]
@@ -298,6 +303,85 @@ fn scripted(on: Value, done: Arc<Mutex<HashMap<String, u64>>>, tasks: Tasks) -> 
         tasks.lock().unwrap().push(task);
         let (r, w) = split(ours);
         Ok::<Pipes, std::io::Error>((Box::new(r), Box::new(w)))
+    }))
+}
+
+/// `"$outcome"` replaced by the last tool_result outcome (README section 3).
+fn with_outcome(frame: &Value, outcome: &Value) -> Value {
+    match frame {
+        Value::String(s) if s == "$outcome" => outcome.clone(),
+        Value::Object(o) => Value::Object(
+            o.iter()
+                .map(|(k, v)| (k.clone(), with_outcome(v, outcome)))
+                .collect(),
+        ),
+        Value::Array(a) => Value::Array(a.iter().map(|v| with_outcome(v, outcome)).collect()),
+        v => v.clone(),
+    }
+}
+
+/// The scripted core of README section 3: the n-th start runs the n-th script; a step that fails is a problem.
+fn scripted_core(scripts: Value, tasks: Tasks, problems: Arc<Mutex<Vec<String>>>) -> CoreLaunch {
+    let starts = Arc::new(Mutex::new(0usize));
+    CoreLaunch::Pipes(Box::new(move || {
+        let script = {
+            let mut n = starts.lock().unwrap();
+            *n += 1;
+            scripts[*n - 1].as_array().cloned().unwrap_or_default()
+        };
+        let (gateway_in, mut from_gateway) = duplex(8 * MIB);
+        let (mut to_gateway, gateway_out) = duplex(8 * MIB);
+        let problems = problems.clone();
+        // The scripted process exits when its script ends.
+        let (exit, exited) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let _exit = exit;
+            let mut outcome = Value::Null;
+            for step in script {
+                if let Some(frame) = step.get("write") {
+                    let body = serde_json::to_vec(&with_outcome(frame, &outcome)).unwrap();
+                    let mut bytes = (body.len() as u32).to_be_bytes().to_vec();
+                    bytes.extend_from_slice(&body);
+                    if to_gateway.write_all(&bytes).await.is_err() {
+                        return;
+                    }
+                    continue;
+                }
+                let want = step["read"].as_str().unwrap_or_default();
+                let mut header = [0u8; 4];
+                let mut frame = None;
+                if let Ok(Ok(_)) = timeout(WAIT, from_gateway.read_exact(&mut header)).await {
+                    let mut body = vec![0; u32::from_be_bytes(header) as usize];
+                    if from_gateway.read_exact(&mut body).await.is_ok() {
+                        frame = serde_json::from_slice::<Value>(&body).ok();
+                    }
+                }
+                match frame {
+                    Some(f) if f["type"] == want => {
+                        if want == "tool_result" {
+                            outcome = f["outcome"].clone();
+                        }
+                    }
+                    f => {
+                        problems.lock().unwrap().push(format!(
+                            "core: expected a {want} frame, got {}",
+                            f.as_ref().map_or_else(|| "nothing".to_owned(), short)
+                        ));
+                        return;
+                    }
+                }
+            }
+        });
+        tasks.lock().unwrap().push(task);
+        Ok(Core {
+            output: Box::new(gateway_out),
+            input: Box::new(gateway_in),
+            terminate: Box::new(|| {}),
+            exit: Box::pin(async move {
+                let _ = exited.await;
+                true
+            }),
+        })
     }))
 }
 
@@ -519,8 +603,13 @@ async fn run_vector(rel: &'static str) {
             launch
         }
     };
+    let core_problems: Arc<Mutex<Vec<String>>> = Arc::default();
+    let core = match v.get("core") {
+        Some(scripts) => scripted_core(scripts.clone(), tasks.clone(), core_problems.clone()),
+        None => CoreLaunch::unavailable(),
+    };
     // The case runs as its own task so that synth is removed and peer tasks stopped even when it panics.
-    let case = tokio::spawn(run_case(v, launch, done)).await;
+    let case = tokio::spawn(run_case(v, launch, core, done)).await;
     let peers: Vec<JoinHandle<()>> = tasks.lock().unwrap().drain(..).collect();
     let mut stuck = 0;
     for mut peer in peers {
@@ -540,6 +629,7 @@ async fn run_vector(rel: &'static str) {
     if stuck > 0 {
         problems.push(format!("{stuck} scripted peer task(s) did not end"));
     }
+    problems.extend(core_problems.lock().unwrap().drain(..));
     assert!(
         problems.is_empty(),
         "{rel}: {} problem(s)\n{}",
@@ -548,7 +638,12 @@ async fn run_vector(rel: &'static str) {
     );
 }
 
-async fn run_case(v: Value, launch: Launch, done: Arc<Mutex<HashMap<String, u64>>>) -> Vec<String> {
+async fn run_case(
+    v: Value,
+    launch: Launch,
+    core: CoreLaunch,
+    done: Arc<Mutex<HashMap<String, u64>>>,
+) -> Vec<String> {
     let profile = &v["profile"];
     let mode = match profile["mode"].as_str() {
         Some("G") => Mode::G,
@@ -603,7 +698,7 @@ async fn run_case(v: Value, launch: Launch, done: Arc<Mutex<HashMap<String, u64>
         HintResult::Unverified,
         job_result,
     ));
-    let gateway = Gateway::new(registration, principal, ds.clone(), sink.clone());
+    let gateway = Gateway::with_core(registration, principal, ds.clone(), sink.clone(), core);
     let mut s = Session::start(guard_answer(principal, sink.clone()), |guard| {
         gateway.serve(guard)
     });
@@ -895,6 +990,8 @@ vectors! {
     v25_g_discovery => "2025-11-25/g-discovery.json",
     v25_g_display_and_closed => "2025-11-25/g-display-and-closed.json",
     v25_g_no_servers => "2025-11-25/g-no-servers.json",
+    v25_g_run_code => "2025-11-25/g-run-code.json",
+    v25_g_run_code_legacy_synth => "2025-11-25/g-run-code-legacy-synth.json",
     v25_h_deadline_and_list_changed => "2025-11-25/h-deadline-and-list-changed.json",
     v25_h_legacy_synth => "2025-11-25/h-legacy-synth.json",
     v25_h_modern_synth => "2025-11-25/h-modern-synth.json",
@@ -904,6 +1001,8 @@ vectors! {
     v25_initialize_proposes_2026 => "2025-11-25/initialize-proposes-2026.json",
     v25_initialize_third_revision => "2025-11-25/initialize-third-revision.json",
     v26_g_list_downstream_error => "2026-07-28/g-list-downstream-error.json",
+    v26_g_run_code => "2026-07-28/g-run-code.json",
+    v26_g_run_code_legacy_synth => "2026-07-28/g-run-code-legacy-synth.json",
     v26_h_admission_and_cancel => "2026-07-28/h-admission-and-cancel.json",
     v26_h_child_job_membership => "2026-07-28/h-child-job-membership.json",
     v26_h_empty_allow => "2026-07-28/h-empty-allow.json",

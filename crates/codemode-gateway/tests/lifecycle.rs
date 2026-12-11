@@ -17,6 +17,7 @@ use codemode_gateway::job::{FakeJob, JobError, JobProvider, UncontainedJob};
 use codemode_gateway::record::{
     self, CodeCounts, HostCategory, JobResult, Method, Record, Revision, WRITE_FAILED_LINE,
 };
+use codemode_gateway::run::CoreLaunch;
 use codemode_gateway::server;
 use codemode_gateway::settings::{Mode, Settings};
 use codemode_gateway::start::{HINT_VAR, HintResult, StartError};
@@ -557,9 +558,11 @@ async fn one_call(
             HintResult::Unverified,
             job,
             Launch::Exe(root.dir.clone()),
+            CoreLaunch::unavailable(),
             None,
             guard_in,
             guard_out,
+            std::future::pending(),
         ),
         host
     );
@@ -775,9 +778,11 @@ async fn run_with(
         HintResult::Unverified,
         Arc::new(FakeJob(Ok(()))),
         launch,
+        CoreLaunch::unavailable(),
         Some(publish),
         input,
         output,
+        std::future::pending(),
     )
     .await
 }

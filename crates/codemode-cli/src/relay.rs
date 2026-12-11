@@ -477,19 +477,23 @@ fn read_gateway(mut frames: FrameReader<impl Read>, shared: &Shared) {
             }
             Err(_) => return shared.stop(CancelReason::Violation),
         };
-        let expected = match gateway_frame(&bytes) {
-            Some(Gateway::ToolResult(call_id, outcome)) => shared.deliver(call_id, outcome),
-            Some(Gateway::Cancel(reason)) => {
-                shared.first_cancel() && {
-                    shared.stop(reason);
-                    true
-                }
-            }
-            None => false,
-        };
-        if !expected {
+        if !take(&bytes, shared) {
             shared.stop(CancelReason::Violation);
         }
+    }
+}
+
+/// Whether one Gateway frame is expected; an expected cancel stops the run with its reason.
+fn take(bytes: &[u8], shared: &Shared) -> bool {
+    match gateway_frame(bytes) {
+        Some(Gateway::ToolResult(call_id, outcome)) => shared.deliver(call_id, outcome),
+        Some(Gateway::Cancel(reason)) => {
+            shared.first_cancel() && {
+                shared.stop(reason);
+                true
+            }
+        }
+        None => false,
     }
 }
 
@@ -720,6 +724,270 @@ mod tests {
         drop(writer);
         let counts = Rc::try_unwrap(counts).ok().unwrap().into_inner();
         (result, all_frames(&out), counts, admitted.get())
+    }
+
+    /// The relay vectors (spec R12), read only after README section 8 lists their exact bytes.
+    const RELAY_VECTORS: [(&str, &str); 17] = [
+        (
+            "active-call-outcomes",
+            include_str!("../../codemode-gateway/tests/vectors/relay/active-call-outcomes.json"),
+        ),
+        (
+            "active-discovery-and-denials",
+            include_str!(
+                "../../codemode-gateway/tests/vectors/relay/active-discovery-and-denials.json"
+            ),
+        ),
+        (
+            "active-gateway-faults",
+            include_str!("../../codemode-gateway/tests/vectors/relay/active-gateway-faults.json"),
+        ),
+        (
+            "active-invalid-run-content",
+            include_str!(
+                "../../codemode-gateway/tests/vectors/relay/active-invalid-run-content.json"
+            ),
+        ),
+        (
+            "active-invalid-run-version",
+            include_str!(
+                "../../codemode-gateway/tests/vectors/relay/active-invalid-run-version.json"
+            ),
+        ),
+        (
+            "active-limit-body",
+            include_str!("../../codemode-gateway/tests/vectors/relay/active-limit-body.json"),
+        ),
+        (
+            "active-order-violation",
+            include_str!("../../codemode-gateway/tests/vectors/relay/active-order-violation.json"),
+        ),
+        (
+            "active-oversize",
+            include_str!("../../codemode-gateway/tests/vectors/relay/active-oversize.json"),
+        ),
+        (
+            "active-second-call",
+            include_str!("../../codemode-gateway/tests/vectors/relay/active-second-call.json"),
+        ),
+        (
+            "pre-run-hello-different-version",
+            include_str!(
+                "../../codemode-gateway/tests/vectors/relay/pre-run-hello-different-version.json"
+            ),
+        ),
+        (
+            "pre-run-hello-good",
+            include_str!("../../codemode-gateway/tests/vectors/relay/pre-run-hello-good.json"),
+        ),
+        (
+            "pre-run-hello-malformed",
+            include_str!("../../codemode-gateway/tests/vectors/relay/pre-run-hello-malformed.json"),
+        ),
+        (
+            "pre-run-hello-missing-version",
+            include_str!(
+                "../../codemode-gateway/tests/vectors/relay/pre-run-hello-missing-version.json"
+            ),
+        ),
+        (
+            "pre-run-hello-out-of-order",
+            include_str!(
+                "../../codemode-gateway/tests/vectors/relay/pre-run-hello-out-of-order.json"
+            ),
+        ),
+        (
+            "pre-run-hello-oversize",
+            include_str!("../../codemode-gateway/tests/vectors/relay/pre-run-hello-oversize.json"),
+        ),
+        (
+            "pre-run-hello-unknown-field",
+            include_str!(
+                "../../codemode-gateway/tests/vectors/relay/pre-run-hello-unknown-field.json"
+            ),
+        ),
+        (
+            "pre-run-hello-unknown-version",
+            include_str!(
+                "../../codemode-gateway/tests/vectors/relay/pre-run-hello-unknown-version.json"
+            ),
+        ),
+    ];
+
+    /// The string `s` repeated `n` times for `{"$repeat": [s, n]}` (README section 8).
+    fn expand(value: &Json) -> Json {
+        match value {
+            Json::Object(p) if p.len() == 1 && p[0].0 == "$repeat" => match &p[0].1 {
+                Json::Array(a) => match &a[..] {
+                    [Json::String(s), Json::Number(n)] => text(s.repeat(n.parse().unwrap())),
+                    _ => panic!("$repeat"),
+                },
+                _ => panic!("$repeat"),
+            },
+            Json::Object(p) => {
+                Json::Object(p.iter().map(|(k, v)| (k.clone(), expand(v))).collect())
+            }
+            Json::Array(a) => Json::Array(a.iter().map(expand).collect()),
+            v => v.clone(),
+        }
+    }
+
+    /// m2-run-code AC-3: the core's verdict on every Gateway frame of every relay vector: each `run` through the run
+    /// validation, and a rejected one through the fake backend with no backend call; later frames in order through one
+    /// reader (one direction budget) and the reader's frame check, with each earlier core tool_call awaited. A pre-run
+    /// vector's core gets no run and makes no backend call.
+    #[test]
+    fn relay_vectors_match_the_core() {
+        let readme = include_str!("../../codemode-gateway/tests/vectors/README.md");
+        let section = readme.split("\n## 8.").nth(1).expect("README section 8");
+        let approved: Vec<(String, String)> = section
+            .lines()
+            .filter_map(
+                |l| match l.split('|').map(str::trim).collect::<Vec<_>>()[..] {
+                    ["", path, hash, ""] if path.ends_with(".json`") => Some((
+                        path.trim_matches('`').to_owned(),
+                        hash.trim_matches('`').to_owned(),
+                    )),
+                    _ => None,
+                },
+            )
+            .collect();
+        let found: Vec<(String, String)> = RELAY_VECTORS
+            .iter()
+            .map(|(name, text)| {
+                let hash = hex(&sha256(text.as_bytes()).unwrap());
+                (format!("relay/{name}.json"), hash)
+            })
+            .collect();
+        assert_eq!(
+            found, approved,
+            "README section 8 approves each relay vector's exact bytes"
+        );
+        for (name, vector) in RELAY_VECTORS {
+            let root = json(vector);
+            let Json::Object(vector) = &root else {
+                panic!("{name}")
+            };
+            let get = |key: &str| vector.iter().find(|(k, _)| k == key).map(|(_, v)| v);
+            let Some(Json::Array(frames)) = get("frames") else {
+                panic!("{name}: frames")
+            };
+            if get("phase") == Some(&text("pre-run")) {
+                let (result, _, counts, admitted) = counted(Vec::new(), true);
+                assert!(result.is_none(), "{name}");
+                assert_eq!((counts.calls, admitted), (0, false), "{name}");
+            }
+            let body = |f: &Vec<(String, Json)>| {
+                let get = |key: &str| f.iter().find(|(k, _)| k == key).map(|(_, v)| v);
+                match (get("json"), get("raw"), get("declared")) {
+                    (Some(v), None, None) => framed(&expand(v).to_bytes().unwrap()),
+                    (None, Some(Json::String(raw)), None) => framed(raw.as_bytes()),
+                    (None, None, Some(Json::Number(n))) => {
+                        n.parse::<u32>().unwrap().to_be_bytes().to_vec()
+                    }
+                    _ => panic!("{name}: one body"),
+                }
+            };
+            // Every Gateway frame after run, through one reader, so the direction budget spans the sequence.
+            let later: Vec<u8> = frames
+                .iter()
+                .filter_map(|f| match f {
+                    Json::Object(f)
+                        if f.iter().any(|(k, v)| k == "from" && *v == text("gateway"))
+                            && !f.iter().any(|(k, v)| k == "run" && *v == Json::Bool(true)) =>
+                    {
+                        Some(body(f))
+                    }
+                    _ => None,
+                })
+                .flatten()
+                .collect();
+            let run = frames
+                .iter()
+                .find_map(|f| match f {
+                    Json::Object(f)
+                        if f.iter().any(|(k, v)| k == "run" && *v == Json::Bool(true)) =>
+                    {
+                        Some(body(f))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_default();
+            let mut reader = sequence_reader(&run, later);
+            let shared = Shared::new(quiet, nothing);
+            for (i, frame) in frames.iter().enumerate() {
+                let Json::Object(f) = frame else {
+                    panic!("{name} {i}")
+                };
+                let get = |key: &str| f.iter().find(|(k, _)| k == key).map(|(_, v)| v);
+                if get("from") == Some(&text("core")) {
+                    if let Some(Json::Object(call)) = get("json")
+                        && call
+                            .iter()
+                            .any(|(k, v)| k == "type" && *v == text("tool_call"))
+                    {
+                        let id = call.iter().find(|(k, _)| k == "call_id").unwrap();
+                        let Json::Number(id) = &id.1 else {
+                            panic!("{name} {i}")
+                        };
+                        shared.expect(id.parse().unwrap());
+                    }
+                    continue;
+                }
+                let verdict = if get("run") == Some(&Json::Bool(true)) {
+                    let bytes = body(f);
+                    match validate(&bytes[4..]) {
+                        Ok(_) => "accept".to_owned(),
+                        Err(e) => {
+                            let (result, _, counts, admitted) = counted(bytes, false);
+                            let result = result.unwrap();
+                            assert_eq!(result.status, RunStatus::Rejected, "{name} frame {i}");
+                            assert_eq!(
+                                result.error.map(|e| e.code),
+                                Some(e.code),
+                                "{name} frame {i}"
+                            );
+                            assert_eq!((counts.calls, admitted), (0, false), "{name} frame {i}");
+                            format!("rejected:{}", e.code.as_str())
+                        }
+                    }
+                } else {
+                    match reader.read_frame() {
+                        Ok(Some(body)) if take(&body, &shared) => "accept".to_owned(),
+                        _ => "violation".to_owned(),
+                    }
+                };
+                assert_eq!(Some(&text(&verdict)), get("core"), "{name} frame {i}");
+            }
+        }
+    }
+
+    /// The reader of one vector's Gateway frames after `run`: like production, one reader per direction that has
+    /// already read (and charged) the sequence's `run` frame and its header.
+    fn sequence_reader(run: &[u8], later: Vec<u8>) -> FrameReader<Cursor<Vec<u8>>> {
+        let mut reader =
+            FrameReader::new(Cursor::new([run, &later].concat()), MAX_FRAME, MAX_TOTAL);
+        if !run.is_empty() {
+            assert!(matches!(reader.read_frame(), Ok(Some(_))), "the run frame");
+        }
+        reader
+    }
+
+    /// Review RR1-C11: frames that each fit, and fit together after `run` alone, exceed the direction total once `run`
+    /// is charged.
+    #[test]
+    fn the_vector_reader_charges_run_to_the_direction_budget() {
+        let frame = framed(&vec![b' '; MAX_FRAME as usize]);
+        let later = [frame.clone(), frame.clone()].concat();
+        let mut alone = FrameReader::new(Cursor::new(later.clone()), MAX_FRAME, MAX_TOTAL);
+        assert!(matches!(alone.read_frame(), Ok(Some(_))));
+        assert!(matches!(alone.read_frame(), Ok(Some(_))));
+        let mut reader = sequence_reader(&frame, later);
+        assert!(matches!(reader.read_frame(), Ok(Some(_))));
+        assert!(
+            reader.read_frame().is_err(),
+            "run and the later frames exceed the 3 MiB direction total"
+        );
     }
 
     /// AC-5: every listed hash is its file's LF text; the received bytes are never normalized.

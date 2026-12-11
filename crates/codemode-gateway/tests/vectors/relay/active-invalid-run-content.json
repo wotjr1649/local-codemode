@@ -1,0 +1,126 @@
+{
+  "name": "active-invalid-run-content",
+  "purpose": "Runs with a repeated announced pair, an oversize code and a non-fixture (forged): InvalidRequest, the code cap with its limit.",
+  "phase": "active",
+  "allow": [
+    "echo"
+  ],
+  "host": {
+    "code": "// G echo (m2-run-code spec R1): calls the allowed synth/echo once; its result is the completion value.\ntools.call(\"synth\", \"echo\", { message: \"synthetic\" });\n"
+  },
+  "frames": [
+    {
+      "from": "core",
+      "json": {
+        "type": "hello",
+        "relay_version": 1,
+        "ipc_version": 2
+      },
+      "gateway": "accept"
+    },
+    {
+      "from": "gateway",
+      "run": true,
+      "json": {
+        "type": "run",
+        "relay_version": 1,
+        "code": "// G echo (m2-run-code spec R1): calls the allowed synth/echo once; its result is the completion value.\ntools.call(\"synth\", \"echo\", { message: \"synthetic\" });\n",
+        "announced": [
+          {
+            "server_id": "synth",
+            "tool_id": "echo"
+          },
+          {
+            "server_id": "synth",
+            "tool_id": "echo"
+          }
+        ]
+      },
+      "core": "rejected:InvalidRequest",
+      "gateway_side": "replaced",
+      "written": {
+        "type": "run",
+        "relay_version": 1,
+        "code": "// G echo (m2-run-code spec R1): calls the allowed synth/echo once; its result is the completion value.\ntools.call(\"synth\", \"echo\", { message: \"synthetic\" });\n",
+        "announced": [
+          {
+            "server_id": "synth",
+            "tool_id": "echo"
+          },
+          {
+            "server_id": "__codemode__",
+            "tool_id": "search_tools"
+          },
+          {
+            "server_id": "__codemode__",
+            "tool_id": "get_tool_definition"
+          }
+        ]
+      }
+    },
+    {
+      "from": "gateway",
+      "run": true,
+      "json": {
+        "type": "run",
+        "relay_version": 1,
+        "code": {
+          "$repeat": [
+            "a",
+            65537
+          ]
+        },
+        "announced": []
+      },
+      "core": "rejected:InvalidRequest",
+      "gateway_side": "none"
+    },
+    {
+      "from": "gateway",
+      "run": true,
+      "json": {
+        "type": "run",
+        "relay_version": 1,
+        "code": "1+1",
+        "announced": []
+      },
+      "core": "rejected:InvalidRequest",
+      "gateway_side": "none"
+    },
+    {
+      "from": "gateway",
+      "run": true,
+      "raw": "{\"type\":\"run\"",
+      "core": "rejected:VerificationFailed",
+      "gateway_side": "none"
+    },
+    {
+      "from": "core",
+      "json": {
+        "type": "result",
+        "execution": {
+          "run_id": "0123456789abcdef0123456789abcdef",
+          "status": "rejected",
+          "output": null,
+          "error": {
+            "code": "InvalidRequest",
+            "stage": "Validated",
+            "message": "code over 64 KiB",
+            "limit": {
+              "kind": "code_bytes",
+              "observed": 65537
+            }
+          },
+          "cleanup": "unknown",
+          "calls": []
+        }
+      },
+      "gateway": "accept"
+    }
+  ],
+  "expected": {
+    "host_error": "InvalidRequest",
+    "run": true,
+    "terminated": false
+  }
+}

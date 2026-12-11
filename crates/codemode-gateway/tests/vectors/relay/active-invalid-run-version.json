@@ -1,0 +1,90 @@
+{
+  "name": "active-invalid-run-version",
+  "purpose": "A run with relay_version 2 (forged): the core rejects it with VerificationFailed before any backend call.",
+  "phase": "active",
+  "allow": [
+    "echo"
+  ],
+  "host": {
+    "code": "// G echo (m2-run-code spec R1): calls the allowed synth/echo once; its result is the completion value.\ntools.call(\"synth\", \"echo\", { message: \"synthetic\" });\n"
+  },
+  "frames": [
+    {
+      "from": "core",
+      "json": {
+        "type": "hello",
+        "relay_version": 1,
+        "ipc_version": 2
+      },
+      "gateway": "accept"
+    },
+    {
+      "from": "gateway",
+      "run": true,
+      "json": {
+        "type": "run",
+        "relay_version": 2,
+        "code": "// G echo (m2-run-code spec R1): calls the allowed synth/echo once; its result is the completion value.\ntools.call(\"synth\", \"echo\", { message: \"synthetic\" });\n",
+        "announced": [
+          {
+            "server_id": "synth",
+            "tool_id": "echo"
+          },
+          {
+            "server_id": "__codemode__",
+            "tool_id": "search_tools"
+          },
+          {
+            "server_id": "__codemode__",
+            "tool_id": "get_tool_definition"
+          }
+        ]
+      },
+      "core": "rejected:VerificationFailed",
+      "gateway_side": "replaced",
+      "written": {
+        "type": "run",
+        "relay_version": 1,
+        "code": "// G echo (m2-run-code spec R1): calls the allowed synth/echo once; its result is the completion value.\ntools.call(\"synth\", \"echo\", { message: \"synthetic\" });\n",
+        "announced": [
+          {
+            "server_id": "synth",
+            "tool_id": "echo"
+          },
+          {
+            "server_id": "__codemode__",
+            "tool_id": "search_tools"
+          },
+          {
+            "server_id": "__codemode__",
+            "tool_id": "get_tool_definition"
+          }
+        ]
+      }
+    },
+    {
+      "from": "core",
+      "json": {
+        "type": "result",
+        "execution": {
+          "run_id": "0123456789abcdef0123456789abcdef",
+          "status": "rejected",
+          "output": null,
+          "error": {
+            "code": "VerificationFailed",
+            "stage": "Validated",
+            "message": "relay_version"
+          },
+          "cleanup": "unknown",
+          "calls": []
+        }
+      },
+      "gateway": "accept"
+    }
+  ],
+  "expected": {
+    "host_error": "VerificationFailed",
+    "run": true,
+    "terminated": false
+  }
+}

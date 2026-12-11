@@ -12,6 +12,7 @@ use codemode_gateway::guard::SessionEnd;
 use codemode_gateway::job::{self, SelfJob};
 use codemode_gateway::record::{self, JobResult, Record};
 use codemode_gateway::root::root_from_current_exe;
+use codemode_gateway::run::CoreLaunch;
 use codemode_gateway::server;
 use codemode_gateway::settings::Settings;
 use codemode_gateway::start::{self, Command, HINT_VAR, StartError};
@@ -90,13 +91,28 @@ fn serve(name: &str) -> Result<Finish, StartError> {
         hint,
         Arc::new(SelfJob),
         Launch::Exe(dir),
+        CoreLaunch::Exe(root.clone()),
         publish,
         tokio::io::stdin(),
         tokio::io::stdout(),
+        console(),
     ));
     // The runtime is never dropped: dropping it would wait for the blocked stdin reader.
     std::mem::forget(runtime);
     Ok((if end == SessionEnd::Eof { 0 } else { 1 }, line))
+}
+
+/// The cooperative console events (m2-run-code R8): Ctrl-C or Ctrl-Break. Without the handlers the default handling
+/// stays, which ends the process: the Gateway-death path.
+async fn console() {
+    use tokio::signal::windows::{ctrl_break, ctrl_c};
+    let (Ok(mut c), Ok(mut b)) = (ctrl_c(), ctrl_break()) else {
+        return std::future::pending().await;
+    };
+    tokio::select! {
+        _ = c.recv() => {}
+        _ = b.recv() => {}
+    }
 }
 
 fn doctor(name: &str) -> Result<Finish, StartError> {
@@ -114,6 +130,9 @@ fn doctor(name: &str) -> Result<Finish, StartError> {
         .map_or(doctor::SynthCheck::Missing, |d| {
             doctor::check_synth(&d.join(SYNTH_EXE))
         });
+    let core = root
+        .as_deref()
+        .map_or(doctor::SynthCheck::Missing, doctor::check_core);
     let revisions: Vec<&str> = REVISIONS.iter().map(|r| r.as_str()).collect();
     let inputs = Inputs {
         root: root.as_deref().map_err(|e| *e),
@@ -125,6 +144,7 @@ fn doctor(name: &str) -> Result<Finish, StartError> {
             Err(_) => JobResult::Failed,
         },
         synth,
+        core,
         supported_revisions: &revisions,
     };
     let mut out = std::io::stdout().lock();

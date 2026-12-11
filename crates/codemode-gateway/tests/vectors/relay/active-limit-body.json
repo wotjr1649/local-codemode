@@ -1,0 +1,81 @@
+{
+  "name": "active-limit-body",
+  "purpose": "A failed result whose error carries the core's limit: it stays in run.error.",
+  "phase": "active",
+  "allow": [
+    "echo"
+  ],
+  "host": {
+    "code": "// G echo (m2-run-code spec R1): calls the allowed synth/echo once; its result is the completion value.\ntools.call(\"synth\", \"echo\", { message: \"synthetic\" });\n"
+  },
+  "frames": [
+    {
+      "from": "core",
+      "json": {
+        "type": "hello",
+        "relay_version": 1,
+        "ipc_version": 2
+      },
+      "gateway": "accept"
+    },
+    {
+      "from": "gateway",
+      "run": true,
+      "json": {
+        "type": "run",
+        "relay_version": 1,
+        "code": "// G echo (m2-run-code spec R1): calls the allowed synth/echo once; its result is the completion value.\ntools.call(\"synth\", \"echo\", { message: \"synthetic\" });\n",
+        "announced": [
+          {
+            "server_id": "synth",
+            "tool_id": "echo"
+          },
+          {
+            "server_id": "__codemode__",
+            "tool_id": "search_tools"
+          },
+          {
+            "server_id": "__codemode__",
+            "tool_id": "get_tool_definition"
+          }
+        ]
+      },
+      "core": "accept"
+    },
+    {
+      "from": "core",
+      "json": {
+        "type": "started"
+      },
+      "gateway": "accept"
+    },
+    {
+      "from": "core",
+      "json": {
+        "type": "result",
+        "execution": {
+          "run_id": "0123456789abcdef0123456789abcdef",
+          "status": "failed",
+          "output": null,
+          "error": {
+            "code": "ResourceLimitExceeded",
+            "stage": "Running",
+            "message": "bridge",
+            "limit": {
+              "kind": "bridge_bytes",
+              "observed": 1048600
+            }
+          },
+          "cleanup": "verified",
+          "calls": []
+        }
+      },
+      "gateway": "accept"
+    }
+  ],
+  "expected": {
+    "host_error": "ResourceLimitExceeded",
+    "run": true,
+    "terminated": false
+  }
+}

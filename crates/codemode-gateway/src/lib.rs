@@ -1,4 +1,4 @@
-//! local-codemode Gateway: a stdio MCP server over a fixed synthetic MCP server (M2, first change).
+//! local-codemode Gateway: a stdio MCP server over a fixed synthetic MCP server (M2) and the `run_code` relay to the core.
 
 pub mod broker;
 pub mod budget;
@@ -9,7 +9,9 @@ pub mod job;
 pub mod record;
 pub mod result;
 pub mod root;
+pub mod run;
 pub mod server;
 pub mod settings;
 pub mod start;
 pub mod tools;
+pub mod ts;

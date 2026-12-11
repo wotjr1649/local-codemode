@@ -20,6 +20,37 @@
       }
     ]
   },
+  "core": [
+    [
+      {
+        "write": {
+          "type": "hello",
+          "relay_version": 1,
+          "ipc_version": 2
+        }
+      },
+      {
+        "read": "run"
+      },
+      {
+        "write": {
+          "type": "result",
+          "execution": {
+            "run_id": "0123456789abcdef0123456789abcdef",
+            "status": "rejected",
+            "output": null,
+            "error": {
+              "code": "InvalidRequest",
+              "stage": "Validated",
+              "message": "code is not a reviewed fixture"
+            },
+            "cleanup": "unknown",
+            "calls": []
+          }
+        }
+      }
+    ]
+  ],
   "host": [
     {
       "send": {
@@ -348,7 +379,7 @@
             },
             {
               "name": "run_code",
-              "description": "Runs code over the allowed tools. Not available in this version.",
+              "description": "Runs a reviewed fixed script over the allowed tools in a fresh isolated Worker; any other code is refused.",
               "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -427,7 +458,7 @@
           "content": [
             {
               "type": "text",
-              "text": "{\"description\":\"Returns the arguments as JSON text and as structuredContent.\",\"input_schema\":{\"type\":\"object\"},\"server_id\":\"synth\",\"tool_id\":\"echo\"}"
+              "text": "{\"description\":\"Returns the arguments as JSON text and as structuredContent.\",\"input_schema\":{\"type\":\"object\"},\"server_id\":\"synth\",\"tool_id\":\"echo\",\"ts\":\"/**\\n * Returns the arguments as JSON text and as structuredContent.\\n */\\ntype Input = {};\"}"
             }
           ],
           "isError": false,
@@ -437,7 +468,8 @@
             "description": "Returns the arguments as JSON text and as structuredContent.",
             "input_schema": {
               "type": "object"
-            }
+            },
+            "ts": "/**\n * Returns the arguments as JSON text and as structuredContent.\n */\ntype Input = {};"
           }
         }
       },
@@ -616,13 +648,24 @@
           "content": [
             {
               "type": "text",
-              "text": "The Gateway does not support this feature."
+              "text": "The arguments do not match the tool's input rules."
             }
           ],
           "isError": true,
           "structuredContent": {
             "codemode": {
-              "error": "UnsupportedFeature"
+              "error": "InvalidRequest",
+              "run": {
+                "run_id": "0123456789abcdef0123456789abcdef",
+                "status": "rejected",
+                "cleanup": "unknown",
+                "error": {
+                  "code": "InvalidRequest",
+                  "stage": "Validated",
+                  "message": "code is not a reviewed fixture"
+                },
+                "calls": []
+              }
             }
           },
           "_meta": {

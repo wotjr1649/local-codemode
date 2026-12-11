@@ -6,10 +6,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use codemode_gateway::doctor::{Inputs, RMCP_VERSION, SynthCheck, build, check_synth, scan};
+use codemode_gateway::doctor::{
+    Inputs, RMCP_VERSION, SynthCheck, build, check_core, check_synth, scan,
+};
 use codemode_gateway::record::{
     HostCategory, JobResult, Record, Revision, Writer, runs_dir, write_at,
 };
+use codemode_gateway::run::core_path;
 use codemode_gateway::settings::{Host, Mode, Profile};
 use codemode_gateway::start::{HintResult, StartError};
 
@@ -232,6 +235,7 @@ fn bad_files_are_counted_and_never_printed() {
         hint: Some(HintResult::Unverified),
         job_probe: JobResult::Ok,
         synth: SynthCheck::Present,
+        core: SynthCheck::Present,
         supported_revisions: &["2026-07-28", "2025-11-25"],
     })
     .to_string();
@@ -311,6 +315,7 @@ fn object_shape_and_unresolved_inputs() {
         hint: Some(HintResult::Match),
         job_probe: JobResult::Failed,
         synth: SynthCheck::Link,
+        core: SynthCheck::Missing,
         supported_revisions: &revs,
     });
     assert_eq!(
@@ -322,6 +327,7 @@ fn object_shape_and_unresolved_inputs() {
             "hint": "match",
             "job_probe": "failed",
             "synth": "link",
+            "core": "missing",
             "rmcp_version": RMCP_VERSION,
             "supported_revisions": ["2026-07-28", "2025-11-25"],
             "observation": {
@@ -342,12 +348,14 @@ fn object_shape_and_unresolved_inputs() {
         hint: None,
         job_probe: JobResult::Ok,
         synth: SynthCheck::Missing,
+        core: SynthCheck::Link,
         supported_revisions: &revs,
     });
     assert_eq!(none["root_found"], false);
     assert_eq!(none["settings_valid"], false);
     assert!(none["profile"].is_null() && none["hint"].is_null());
     assert_eq!(none["synth"], "missing");
+    assert_eq!(none["core"], "link");
     assert_eq!(none["observation"]["status"], "UNVERIFIED");
     assert_eq!(none["invalid_records"], 0);
 }
@@ -436,4 +444,28 @@ fn a_failed_first_attempt_does_not_fix_the_name() {
         ("1970-01-01T00:50:00.000Z", Revision::V20260728)
     );
     assert_eq!(fs::read_dir(t.runs()).unwrap().count(), 2);
+}
+
+/// m2-run-code R2 (review C2): a junction anywhere on the core path refuses the core before any start, here at the
+/// separate core triple directory that Gateway root discovery does not cover.
+#[test]
+fn a_junction_on_the_core_path_is_refused() {
+    let t = TestRoot::new("doctor-core-junction");
+    let exe = core_path(&t.0);
+    assert_eq!(check_core(&t.0), SynthCheck::Missing);
+    fs::create_dir_all(exe.parent().unwrap()).unwrap();
+    fs::write(&exe, b"synthetic").unwrap();
+    assert_eq!(check_core(&t.0), SynthCheck::Present);
+    let real = t.0.join("elsewhere");
+    fs::rename(t.0.join("target"), &real).unwrap();
+    fs::create_dir_all(t.0.join("target")).unwrap();
+    junction(
+        &t.0.join(r"target\x86_64-pc-windows-msvc"),
+        &real.join("x86_64-pc-windows-msvc"),
+    );
+    assert!(
+        exe.is_file(),
+        "the executable is reachable through the junction"
+    );
+    assert_eq!(check_core(&t.0), SynthCheck::Link);
 }

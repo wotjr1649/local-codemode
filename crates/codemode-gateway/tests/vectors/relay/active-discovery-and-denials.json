@@ -1,0 +1,239 @@
+{
+  "name": "active-discovery-and-denials",
+  "purpose": "Discovery with the reserved ID (a denied describe is a returned isError result with no send), an unknown reserved name and a forged pair outside the allow list.",
+  "phase": "active",
+  "allow": [
+    "echo"
+  ],
+  "host": {
+    "code": "// G echo (m2-run-code spec R1): calls the allowed synth/echo once; its result is the completion value.\ntools.call(\"synth\", \"echo\", { message: \"synthetic\" });\n"
+  },
+  "frames": [
+    {
+      "from": "core",
+      "json": {
+        "type": "hello",
+        "relay_version": 1,
+        "ipc_version": 2
+      },
+      "gateway": "accept"
+    },
+    {
+      "from": "gateway",
+      "run": true,
+      "json": {
+        "type": "run",
+        "relay_version": 1,
+        "code": "// G echo (m2-run-code spec R1): calls the allowed synth/echo once; its result is the completion value.\ntools.call(\"synth\", \"echo\", { message: \"synthetic\" });\n",
+        "announced": [
+          {
+            "server_id": "synth",
+            "tool_id": "echo"
+          },
+          {
+            "server_id": "__codemode__",
+            "tool_id": "search_tools"
+          },
+          {
+            "server_id": "__codemode__",
+            "tool_id": "get_tool_definition"
+          }
+        ]
+      },
+      "core": "accept"
+    },
+    {
+      "from": "core",
+      "json": {
+        "type": "started"
+      },
+      "gateway": "accept"
+    },
+    {
+      "from": "core",
+      "json": {
+        "type": "tool_call",
+        "call_id": 0,
+        "server_id": "__codemode__",
+        "tool_id": "get_tool_definition",
+        "arguments": {
+          "server_id": "synth",
+          "tool_id": "fail"
+        }
+      },
+      "gateway": "accept"
+    },
+    {
+      "from": "gateway",
+      "json": {
+        "type": "tool_result",
+        "call_id": 0,
+        "outcome": {
+          "status": "response_received",
+          "result": {
+            "content": [
+              {
+                "type": "text",
+                "text": "The tool is not available."
+              }
+            ],
+            "isError": true,
+            "structuredContent": {
+              "codemode": {
+                "error": "AuthorizationDenied"
+              }
+            },
+            "_meta": {
+              "io.github.wotjr1649.local-codemode/origin": "gateway"
+            }
+          }
+        }
+      },
+      "core": "accept"
+    },
+    {
+      "from": "core",
+      "json": {
+        "type": "tool_call",
+        "call_id": 1,
+        "server_id": "__codemode__",
+        "tool_id": "run_code",
+        "arguments": {}
+      },
+      "gateway": "accept"
+    },
+    {
+      "from": "gateway",
+      "json": {
+        "type": "tool_result",
+        "call_id": 1,
+        "outcome": {
+          "status": "not_dispatched",
+          "error": {
+            "code": "AuthorizationDenied",
+            "stage": "Running",
+            "message": "The tool is not available."
+          }
+        }
+      },
+      "core": "accept"
+    },
+    {
+      "from": "core",
+      "json": {
+        "type": "tool_call",
+        "call_id": 2,
+        "server_id": "synth",
+        "tool_id": "annotated",
+        "arguments": {}
+      },
+      "gateway": "accept"
+    },
+    {
+      "from": "gateway",
+      "json": {
+        "type": "tool_result",
+        "call_id": 2,
+        "outcome": {
+          "status": "not_dispatched",
+          "error": {
+            "code": "AuthorizationDenied",
+            "stage": "Running",
+            "message": "The tool is not available."
+          }
+        }
+      },
+      "core": "accept"
+    },
+    {
+      "from": "core",
+      "json": {
+        "type": "result",
+        "execution": {
+          "run_id": "0123456789abcdef0123456789abcdef",
+          "status": "completed",
+          "output": {
+            "value": null,
+            "content": []
+          },
+          "error": null,
+          "cleanup": "verified",
+          "calls": [
+            {
+              "call_id": 0,
+              "state": "response_received",
+              "rpc_error_code": null,
+              "error": null
+            },
+            {
+              "call_id": 1,
+              "state": "not_dispatched",
+              "rpc_error_code": null,
+              "error": {
+                "code": "AuthorizationDenied",
+                "stage": "Running",
+                "message": "The tool is not available."
+              }
+            },
+            {
+              "call_id": 2,
+              "state": "not_dispatched",
+              "rpc_error_code": null,
+              "error": {
+                "code": "AuthorizationDenied",
+                "stage": "Running",
+                "message": "The tool is not available."
+              }
+            }
+          ]
+        }
+      },
+      "gateway": "accept"
+    }
+  ],
+  "expected": {
+    "host_error": null,
+    "run": true,
+    "calls": [
+      {
+        "call_id": 0,
+        "state": "response_received",
+        "route": "discovery",
+        "server_id": "__codemode__",
+        "tool_id": "get_tool_definition",
+        "metadata_sends": 0,
+        "tool_sends": 0
+      },
+      {
+        "call_id": 1,
+        "state": "not_dispatched",
+        "error": {
+          "code": "AuthorizationDenied",
+          "stage": "Running",
+          "message": "The tool is not available."
+        },
+        "route": "discovery",
+        "server_id": "__codemode__",
+        "tool_id": "run_code",
+        "metadata_sends": 0,
+        "tool_sends": 0
+      },
+      {
+        "call_id": 2,
+        "state": "not_dispatched",
+        "error": {
+          "code": "AuthorizationDenied",
+          "stage": "Running",
+          "message": "The tool is not available."
+        },
+        "route": "tool",
+        "server_id": "synth",
+        "tool_id": "annotated",
+        "metadata_sends": 0,
+        "tool_sends": 0,
+        "downstream_state": "not_dispatched"
+      }
+    ],
+    "terminated": false
+  }
+}

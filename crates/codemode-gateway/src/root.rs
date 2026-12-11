@@ -21,7 +21,7 @@ fn name_is(p: Option<&Path>, want: &[&str]) -> bool {
 }
 
 /// Refuses when the path itself or any named ancestor is a link or reparse point (or cannot be read).
-fn refuse_links(path: &Path) -> Result<(), StartError> {
+pub fn refuse_links(path: &Path) -> Result<(), StartError> {
     for p in path.ancestors().filter(|p| p.file_name().is_some()) {
         let meta = fs::symlink_metadata(p).map_err(|_| StartError::RootLayout)?;
         if is_link(&meta) {

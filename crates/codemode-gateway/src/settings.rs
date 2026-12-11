@@ -14,6 +14,8 @@ use crate::start::StartError;
 
 pub const MAX_SETTINGS_BYTES: usize = 64 * 1024;
 pub const SERVER_ID: &str = "synth";
+/// m2-run-code R6: the reserved discovery server ID. Outside the name grammar, and refused by name as well.
+pub const RESERVED_ID: &str = "__codemode__";
 /// The R6 synth catalog; no other tool id can be allowed.
 pub const TOOL_IDS: [&str; 15] = [
     "echo",
@@ -159,7 +161,7 @@ fn profile(v: &Value) -> Result<Profile, StartError> {
 fn server(v: &Value) -> Result<ServerEntry, StartError> {
     let o = exact(v, &["server_id", "allow"])?;
     let server_id = string(&o["server_id"])?;
-    if server_id != SERVER_ID {
+    if server_id == RESERVED_ID || server_id != SERVER_ID {
         return Err(StartError::SettingsInvalid);
     }
     let items = o["allow"].as_array().ok_or(StartError::SettingsInvalid)?;
@@ -179,6 +181,14 @@ fn server(v: &Value) -> Result<ServerEntry, StartError> {
         server_id: server_id.to_owned(),
         allow,
     })
+}
+
+/// Strict JSON: one value, no duplicate key, no trailing data; None otherwise (also used for relay frames).
+pub fn strict_json(bytes: &[u8]) -> Option<Value> {
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    let Strict(v) = Strict::deserialize(&mut de).ok()?;
+    de.end().ok()?;
+    Some(v)
 }
 
 impl Settings {

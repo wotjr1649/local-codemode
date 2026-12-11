@@ -152,6 +152,11 @@ impl Downstream {
         self.job_in_place
     }
 
+    /// Whether the Job of the Job step holds this child (the core's start check, m2-run-code R2).
+    pub fn job_holds(&self, process: std::os::windows::io::RawHandle) -> bool {
+        self.job.holds(process)
+    }
+
     pub fn counters(&self) -> &SendCounters {
         &self.state.sent
     }
@@ -176,7 +181,6 @@ impl Downstream {
     pub fn begin(&self, deadline: Instant) -> RequestScope<'_> {
         RequestScope {
             downstream: self,
-            deadline,
             receive: self.state.begin_request(deadline),
         }
     }
@@ -321,7 +325,6 @@ impl Downstream {
 /// accounting.
 pub struct RequestScope<'a> {
     downstream: &'a Downstream,
-    deadline: Instant,
     receive: Arc<RequestReceive>,
 }
 
@@ -333,7 +336,17 @@ impl Drop for RequestScope<'_> {
 
 impl RequestScope<'_> {
     pub fn deadline(&self) -> Instant {
-        self.deadline
+        self.receive.deadline()
+    }
+
+    /// Only shortens the deadline (m2-run-code R8).
+    pub fn narrow(&self, deadline: Instant) {
+        self.receive.narrow(deadline);
+    }
+
+    /// Whether the receive cap ended a send (as opposed to the message budget).
+    pub fn over_receive_cap(&self) -> bool {
+        self.receive.over_cap()
     }
 
     /// Downstream messages sent in this scope at the send boundary, negotiation and cancellations included.
@@ -401,7 +414,7 @@ impl RequestScope<'_> {
     }
 
     async fn prepare(&self, need: u32) -> Result<Peer<RoleClient>, SendError> {
-        if Instant::now() >= self.deadline {
+        if Instant::now() >= self.deadline() {
             return Err(SendError::Timeout { dispatched: false });
         }
         let peer = self.downstream.peer(&self.receive).await?;
@@ -428,7 +441,7 @@ impl RequestScope<'_> {
             } else {
                 SendError::ResourceLimit { dispatched: true }
             }),
-            _ = sleep_until(self.deadline) => Err(SendError::Timeout { dispatched: true }),
+            _ = sleep_until(self.deadline()) => Err(SendError::Timeout { dispatched: true }),
             r = call => r.map_err(|e| match e {
                 ServiceError::McpError(e) => SendError::Rpc(e),
                 ServiceError::UnexpectedResponse => SendError::Unsupported,

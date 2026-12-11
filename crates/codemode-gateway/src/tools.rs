@@ -72,7 +72,7 @@ pub fn g_tools() -> Vec<Tool> {
         ),
         tool(
             RUN_CODE,
-            "Runs code over the allowed tools. Not available in this version.",
+            "Runs a reviewed fixed script over the allowed tools in a fresh isolated Worker; any other code is refused.",
             json!({"type": "object", "properties": {"code": {"type": "string"}, "input": {}},
                 "required": ["code"], "additionalProperties": false}),
         ),
@@ -189,7 +189,8 @@ pub async fn h_call(
     result::present_call(scope.call_tool(&target, call).await, modern_host, id)
 }
 
-/// G tools/call: the three discovery tools; any other name is an unknown tool.
+/// G tools/call of the two discovery tools (`run_code` is the server's, m2-run-code R9); any other name is an unknown
+/// tool.
 pub async fn g_call(
     registration: &Registration,
     principal: &Principal,
@@ -199,24 +200,39 @@ pub async fn g_call(
     id: &Value,
 ) -> Result<CallToolResult, ErrorData> {
     let name = params.name.as_ref();
-    if ![SEARCH_TOOLS, GET_TOOL_DEFINITION, RUN_CODE].contains(&name) {
+    if ![SEARCH_TOOLS, GET_TOOL_DEFINITION].contains(&name) {
         return Err(result::unknown_tool());
     }
     let args = params.arguments.unwrap_or_default();
-    let mut out = if !budget::input_fits(Some(&args)) {
+    Ok(discovery(registration, principal, scope, name, &args, modern_host, id).await)
+}
+
+/// One discovery operation as the Host gets it, shaped for the Host revision; the in-code path (m2-run-code R6) uses
+/// the same result minus `resultType`. A result over the response cap carries `host_response_bytes` (R9).
+pub async fn discovery(
+    registration: &Registration,
+    principal: &Principal,
+    scope: &RequestScope<'_>,
+    name: &str,
+    args: &JsonObject,
+    modern_host: bool,
+    id: &Value,
+) -> CallToolResult {
+    let mut out = if !budget::input_fits(Some(args)) {
         result::gateway_result(Code::ResourceLimitExceeded, None)
+    } else if name == SEARCH_TOOLS {
+        search(registration, principal, scope, args).await
     } else {
-        match name {
-            SEARCH_TOOLS => search(registration, principal, scope, &args).await,
-            GET_TOOL_DEFINITION => definition(registration, principal, scope, &args).await,
-            _ => run_code(&args),
-        }
+        definition(registration, principal, scope, args).await
     };
     result::shape(&mut out, modern_host);
     if !result::fits(id, &out) {
+        let observed = result::wire_len(id, &out) as u64;
         out = result::gateway_result(Code::ResourceLimitExceeded, None);
+        result::set_limit(&mut out, result::HOST_RESPONSE_BYTES, observed);
+        result::shape(&mut out, modern_host);
     }
-    Ok(out)
+    out
 }
 
 fn invalid() -> CallToolResult {
@@ -275,7 +291,7 @@ async fn search(
     };
     let tools = match current_tools(registration, principal, scope).await {
         Ok(tools) => tools,
-        Err(e) => return result::discovery_error(&e),
+        Err(e) => return result::discovery_error(&e, scope),
     };
     let mut items: Vec<(String, Value)> = tools
         .into_iter()
@@ -345,7 +361,7 @@ async fn definition(
     }
     let tools = match current_tools(registration, principal, scope).await {
         Ok(tools) => tools,
-        Err(e) => return result::discovery_error(&e),
+        Err(e) => return result::discovery_error(&e, scope),
     };
     let Some(t) = tools.into_iter().find(|t| t.name == tool_id) else {
         return denied();
@@ -362,17 +378,19 @@ async fn definition(
     if let Some(schema) = &t.output_schema {
         def["output_schema"] = json!(schema);
     }
+    def["ts"] = json!(crate::ts::declaration(
+        t.description.as_deref().unwrap_or_default(),
+        &def["input_schema"],
+        def.get("output_schema"),
+    ));
     data_result(def)
 }
 
-/// `run_code` passes admission and the input cap, then is unavailable: no Worker, process or downstream message.
-fn run_code(args: &JsonObject) -> CallToolResult {
-    match fields(args, &["code"], &["input"]) {
-        Some(f) if f[0].is_some_and(Value::is_string) => {
-            result::gateway_result(Code::UnsupportedFeature, None)
-        }
-        _ => invalid(),
-    }
+/// `run_code` arguments (m2-run-code R9): `code` a string and optional `input`; None is `InvalidRequest`.
+pub fn run_code_args(args: &JsonObject) -> Option<(String, Option<Value>)> {
+    let f = fields(args, &["code"], &["input"])?;
+    let code = f[0]?.as_str()?.to_owned();
+    Some((code, f[1].cloned()))
 }
 
 #[cfg(test)]
