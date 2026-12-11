@@ -16,7 +16,7 @@ use crate::start::{HintResult, expected_client_name};
 pub const MAX_RECORD_BYTES: usize = 16 * 1024;
 pub const INVALID_VERSION: &str = "invalid";
 /// The one stderr line a failed record write may print (R11); it never echoes a path or an OS message.
-pub const WRITE_FAILED_LINE: &str = "codemode-gateway: could not write a run record version under .local/runs/gateway; the last written version, if any, is kept";
+pub const WRITE_FAILED_LINE: &str = "codemode-gateway: could not write a run record version under .local/gateway/records; the last written version, if any, is kept";
 
 static FAILURE_REPORTED: AtomicBool = AtomicBool::new(false);
 
@@ -440,8 +440,13 @@ pub fn read(path: &Path) -> Option<Record> {
     Record::parse(&read_capped(path)?)
 }
 
-pub fn runs_dir(root: &Path) -> PathBuf {
-    root.join(".local").join("runs").join("gateway")
+/// The components under <root> of the record directory; each is checked for links where it is used.
+pub const RECORDS_CHAIN: [&str; 3] = [".local", "gateway", "records"];
+
+pub fn records_dir(root: &Path) -> PathBuf {
+    RECORDS_CHAIN
+        .iter()
+        .fold(root.to_path_buf(), |p, c| p.join(c))
 }
 
 /// A failed write; every cause maps to the same fixed stderr line, WRITE_FAILED_LINE.
@@ -517,7 +522,7 @@ impl Writer {
             return Err(RecordError::TooLarge);
         }
         let mut dir = self.root.clone();
-        for part in [".local", "runs", "gateway"] {
+        for part in RECORDS_CHAIN {
             dir.push(part);
             match fs::symlink_metadata(&dir) {
                 Ok(m) if is_link(&m) => return Err(RecordError::Link),

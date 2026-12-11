@@ -98,11 +98,11 @@ fn name_time(name: &str) -> Option<String> {
 /// profile's and whose Host revision is not none. Every other file in the window that is not a valid record
 /// is counted and never printed; a valid record of another profile is just skipped.
 pub fn scan(root: &Path, name: &str, profile: &Profile) -> Scan {
-    let dir = record::runs_dir(root);
+    let dir = record::records_dir(root);
     let mut out = Scan::default();
     // Links or a missing directory mean nothing to read.
     let mut chain = root.to_path_buf();
-    for part in [".local", "runs", "gateway"] {
+    for part in record::RECORDS_CHAIN {
         chain.push(part);
         match fs::symlink_metadata(&chain) {
             Ok(m) if !is_link(&m) && m.is_dir() => {}

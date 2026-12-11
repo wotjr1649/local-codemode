@@ -428,15 +428,15 @@ reported only through the records below); synth executable present and not a lin
 [§11.2](#112-process-chain-and-relay-transport) path and not a link (doctor starts no core); rmcp version; supported
 revisions; and, separately, the historical observation: the newest record whose profile, Host and mode equal the
 requested profile's and whose Host revision is not `none`, reported with its revisions, Job result and time, or
-`UNVERIFIED` when there is none. "Newest" is by name, whose time is the first publication of that process's record (§10.11), not its last update; an observation is a negotiated snapshot and can belong to a process still running. doctor reads at most the 100 newest files of `<root>/.local/runs/gateway/` by name, each
+`UNVERIFIED` when there is none. "Newest" is by name, whose time is the first publication of that process's record (§10.11), not its last update; an observation is a negotiated snapshot and can belong to a process still running. doctor reads at most the 100 newest files of `<root>/.local/gateway/records/` by name, each
 at most 16 KiB, not a link or reparse point, parsed against the §10.11 schema; any other file is skipped and only counted
-as `invalid_records`, and no text from it is printed. It reads no Host settings file. Detecting a duplicate Host registration of the same server
+as `invalid_records`, and no text from it is printed. It reads no Host settings file and only this location: a record left under the former `.local/runs/gateway/` is neither read, moved nor deleted, and nothing is created under `.local/runs/` for records. Detecting a duplicate Host registration of the same server
 ([§7](#7-m2-design-inputs) item 11) is deferred to M4 and unresolved (the second-change disposition there).
 
 ### 10.11 Local records and the Host smoke
 
 - With `record: true`, the Gateway keeps one JSON file of at most 16 KiB at
-  `<root>/.local/runs/gateway/<UTC time>-<pid>.json`, the time taken once, at the first publication. It publishes a
+  `<root>/.local/gateway/records/<UTC time>-<pid>.json`, the time taken once, at the first publication. It publishes a
   version whenever the content changes, starting with the first Host request it answers, and the final version at
   shutdown (§10.6). A Host may terminate the Gateway before or without closing stdin (the reviewed Codex source,
   rust-v0.175.0, does so on Windows); a hard termination leaves the last successfully published version, if any, which
