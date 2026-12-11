@@ -1,6 +1,6 @@
 # Plan: M2 synthetic Gateway, second change (run_code relay, IPC version and regate)
 
-Status: approved 2026-12-11 by owner (chat); sha256 15c5cba5c10a5c69a4d021ef0ec4197a290bb1213f01e10d0471557b3ed1d0e4
+Status: draft
 
 ## Goal
 
@@ -94,8 +94,9 @@ Owner-only steps are marked **(owner)**. Nothing in a task runs before its appro
     These are the regate's conformance runs before the row. AC-9, AC-11.
 17. **(owner)** Approves the production Native G run: recheck this PC's support conditions, start with the smoke Worker,
     then the `native_g.rs` end-to-end, lifecycle, kill and Host shutdown pair cases (spec R15) with independent
-    observation and the R15 guard; owner recovery of the run lock (spec R10 procedure) after each kill sample. AC-12,
-    AC-13.
+    observation and the R15 guard; owner recovery of the run lock (spec R10 procedure) after each kill sample, then one
+    smoke that removes exactly the killed run's directory and a snapshot equal to the sample's before-snapshot (R15).
+    AC-12, AC-13.
 18. **(owner)** Host smoke in both Hosts (R15), recording each Host's version, its observed shutdown behavior during and
     after a run, and any run lock left; owner recovery per spec R10 when one is left. AC-14.
 19. Evidence summary in `artifacts/m2-run-code/verification.md`; PR text drafted with no machine data. **(owner)** push
@@ -154,7 +155,7 @@ No CI runs for this repository; the commands above run locally. Native, regate a
 |---|---|
 | A Host ends the Gateway's tree during a run (published Host behavior on Windows) | The run takes the Gateway-death path and keeps its run lock; owner recovery per spec R10; recorded at the Host smoke; no shorter cleanup, detached core or Host setting change |
 | A Host waits less than the R8 worst case | The smoke records the Host limit; the bounds stay; a mismatch goes to a later change, never to shorter checks |
-| A broken relay or a killed core leaves the run lock | Owner recovery by the spec R10 procedure (doctor owner state `ended` plus a residue observation, never age alone); tests inject failures through fake seams only; each Native kill sample is followed by owner recovery |
+| A broken relay or a killed core leaves the run lock | Owner recovery by the spec R10 procedure (doctor owner state `ended` plus a residue observation, never age alone); tests inject failures through fake seams only; each Native kill sample is followed by owner recovery and a smoke that removes exactly the killed run's directory |
 | A live relay run's lock refuses other runs on the same root | Stated in spec R10 as a limit; one run at a time is the expected use |
 | Vector churn hides a result change | Each changed vector needs owner approval with its hash (task 10) |
 | CRLF working trees break hash tests | Tests normalize CRLF to LF; the `git ls-files --eol` check of the Git section |

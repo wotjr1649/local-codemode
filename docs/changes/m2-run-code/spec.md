@@ -1,6 +1,6 @@
 # Spec: M2 synthetic Gateway, second change (run_code relay, IPC version and regate)
 
-Status: approved 2026-12-11 by owner (chat); sha256 08659951b88f5c47c31de08d2110f026d6ec6546c8e5c3c8dab714ac3ad35b61
+Status: draft
 
 ## Goal
 
@@ -555,9 +555,13 @@ Downstream unknown states stay `outcome_unknown` without retry in every row.
     guard; if that append fails it deletes nothing and exits non-zero with `CleanupFailed`;
   - a controller crash leaves its guards in place, so the blocking state is never lost.
   Snapshot comparison accounts for the expected entries one by one: the killed run's
-  `cleanup-uncertain.relay-<RUN_ID>` and the sample's own `ng-ctl-<n>` guard are named and checked to exist; any other
-  lock change, and any other entry change, is a difference. The run lock of a killed core stays until the owner
-  recovers it (R10), so each kill sample is followed by owner recovery before the next. After a kill sample, a restarted
+  `cleanup-uncertain.relay-<RUN_ID>`, its run directory `<RUN_ID>` holding only `deny-list.txt` (the by-design residue
+  of a killed core, as with the last sample of the regate `lifecycle` step), and the sample's own `ng-ctl-<n>` guard are
+  named and checked to exist; any other lock change, and any other entry change, is a difference. The run lock of a
+  killed core stays until the owner recovers it (R10), so each kill sample is followed by owner recovery before the
+  next: after the owner deletes the locks, one conformance smoke must report `stale_runs_removed` equal to exactly that
+  run directory, and a fresh snapshot must equal the sample's before-snapshot outside the time field; anything else
+  blocks the next sample. After a kill sample, a restarted
   Gateway's `run_code` and a `codemode run-code` C-17 `echo` must both be refused with `CleanupFailed` before any
   Worker.
 - Host shutdown pairs (kill cases with the same guard): the test, acting as the Host, (a) closes the Gateway's stdin and
