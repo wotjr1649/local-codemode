@@ -1,6 +1,6 @@
 # Spec: M2 synthetic Gateway, second change (run_code relay, IPC version and regate)
 
-Status: approved 2026-12-11 by owner (chat); sha256 a6078f05ea56aa23d12524d0a07980a96f7bc0f1fbe7d8af316cff3a02ebe82f
+Status: draft
 
 ## Goal
 
@@ -461,6 +461,16 @@ Downstream unknown states stay `outcome_unknown` without retry in every row.
 
 - Records ([gateway §10.11](../../specs/gateway.md#1011-local-records-and-the-host-smoke)): the per-code counters gain the
   R9 codes; nothing else from a run (no code, value, ledger or run ID) is recorded.
+- Record location (amended 2026-12-11, owner decision after the first regate `cases` attempt was blocked): the Gateway
+  writes its run records under `<root>/.local/gateway/records/` instead of `<root>/.local/runs/gateway/`, with the same
+  names, schema, size cap, publication rules and link and reparse checks on each component of the new chain; doctor
+  reads only the new location, and the fixed write-failure line names it. `.local/runs` belongs to the core: the
+  conformance Host's orphan search ([native-gate §6](../../specs/native-gate.md#6-creation-and-supervision)) reports every
+  directory there except the lock names as a run directory left behind and blocks the case, so a Gateway record
+  directory there blocks every regate case. The orphan search and its rules are unchanged. The product moves and deletes
+  nothing: before the next conformance run the owner moves the old directory itself, or moves its records (names and
+  contents unchanged) and removes the verified-empty old directory, so that `.local/runs/gateway` is absent; while it
+  exists, even empty, the cases stay blocked (fail-closed). No product cleanup and no orphan exception are added.
 - doctor ([gateway §10.10](../../specs/gateway.md#1010-doctor)) adds whether the core executable is present at the R2 path
   and not a link. The core's `codemode doctor --json` reports each run lock's owner state (`live`, `ended`, `unproven`, R10). It still makes no downstream connection and starts no core.
 - Nesting diagnosis (gateway §7 item 1, P2): the existing start hint check refuses G with
@@ -610,6 +620,7 @@ path is given. Every JS string in tests is self-authored and fixed in the source
 | AC-13 Lifecycle | `tests/lifecycle.rs` and `tests/run_code.rs` with fake core seams; `relay.rs` units for the cause table; ignored `relay_exe.rs` `run_lock_refuses_after_restart`; ignored `native_g.rs` lifecycle and kill cases (R15) | Host cancel and EOF during a run and during a discovery wait; each R10 cause before and after Start, with a console Ctrl-C control; Gateway killed; core lost before and after Worker start; relay closed; a planted run lock, then a fresh Gateway `run_code` and `codemode run-code`; run-lock write failure; `latch::relay_owner_state` fake lookups (live owner, malformed line, lookup error, ended owner); Host shutdown pairs (EOF then prompt tree termination, termination without EOF); self-Job failure; core-side nesting refusal seam | R10 cause table (status, error, Cancel reason, `violation` recorded before cleanup); console Ctrl-C unchanged; run lock written before `spawn`, deleted only after `verified`, kept otherwise; both paths refused `CleanupFailed` before probe after a restart; write failure refuses before Worker; doctor reports `live` or `unproven` for an active or unproven owner, so the procedure refuses deletion, and `ended` only for an ended identity; Host shutdown pairs take the Gateway-death path with the run lock kept; all task-owned descendants gone within the R8 bounds; no Worker after a stop; `outcome_unknown` kept without retry | A remaining process; a retried call; a second Worker after a stop; a refusal lost on restart |
 | AC-14 Host smoke | Owner-run R15 smoke | Both Hosts in G | Observations in ignored evidence | Real servers; Host settings changes; claims for unobserved combinations |
 | AC-15 Contracts | Document review; linkcheck; doc-tokens; pre-commit hook | Changed contracts and READMEs | Contracts changed below and both READMEs describe what was built and deferred | Machine data in tracked text |
+| AC-16 Record location | `tests/record.rs`, `tests/doctor.rs`, `tests/lifecycle.rs` `record_failures_print_one_line_and_a_later_version_recovers` | Record publication and the doctor scan; a record planted under `.local/runs/gateway/`; a failure injected on a component of the new chain | Records are written and read only under `.local/gateway/records/`, with the link and reparse checks on each component; the planted record is neither read nor moved nor deleted; nothing is created under `.local/runs/`; the injected failure prints the fixed line once and a later version recovers | Writing or reading records under `.local/runs/`; moving or deleting existing records |
 
 ## Contracts changed
 
@@ -619,7 +630,7 @@ path is given. Every JS string in tests is self-authored and fixed in the source
   §10.4 (`run_code` points to §11, `ts` in definitions, new description); §10.6 (core start; shutdown with an active
   run bounded at 31 s only while the Gateway stays alive, Host tree termination taking the Gateway-death path, R8);
   §10.8 (`run_code` codes, the Gateway-owned `codemode.limit`); §10.9 (relay vectors, `core` field); §10.10 (core
-  presence); §10.11 (counters; the Host smoke records each Host's version and shutdown behavior).
+  presence; records read from `.local/gateway/records/`); §10.11 (counters; the record location `.local/gateway/records/`, R11; the Host smoke records each Host's version and shutdown behavior).
   A new §11 holds R1–R12 as the binding relay contract.
 - [ipc-protocol](../../specs/ipc-protocol.md): title and source line (v2); §2 (version 2, one in flight, v1 refused); §4
   (McpToolResult any-JSON `structuredContent`, the `response_received` error branch, the ErrorBody `limit`, the reserved
@@ -631,6 +642,8 @@ path is given. Every JS string in tests is self-authored and fixed in the source
   the Gateway pre-row refusal; [regate §3](../../specs/regate.md#3-steps) step 4 adds it (R14).
 - [workspace §2](../../specs/workspace.md#2-cargo-and-package-boundaries): the public commands are `run-code --code FILE` and
   `relay`, both sending only P0 javascript. Dependency boundaries are unchanged.
+- [workspace §3](../../specs/workspace.md#3-git-settings-and-evidence): the Gateway run records live under
+  `.local/gateway/records/` (R11).
 - [decisions](../../specs/decisions.md): D-14 and the D-12 addition (R13); [product](../../specs/product.md) §3 stage 3 (second
   change scope) and §7 (off-cycle regate by recorded owner decision).
 - README.md and README.ko.md: current status, the fixed execution scope, Busy during a run, `MissingCapability` without a

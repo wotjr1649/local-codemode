@@ -1,10 +1,10 @@
 # Plan: M2 synthetic Gateway, second change (run_code relay, IPC version and regate)
 
-Status: approved 2026-12-11 by owner (chat); sha256 b49e64ea43a256435cefd86ee93c47ffb609456bdbf3165c1400c2ba1b1b0987
+Status: draft
 
 ## Goal
 
-Implement [spec](spec.md) R1–R15 on branch `m2-run-code` so that AC-1–AC-15 hold: the relay and IPC version 2 in
+Implement [spec](spec.md) R1–R15 on branch `m2-run-code` so that AC-1–AC-16 hold: the relay and IPC version 2 in
 code and tests first, the full regate on the final Release candidate, and Native G and Host evidence only after the new
 row is approved.
 
@@ -64,6 +64,13 @@ Owner-only steps are marked **(owner)**. Nothing in a task runs before its appro
 12. Branch checks: the AGENTS.md commands for both workspaces and the conformance rows of AC-10. AC-1, AC-10.
 13. Regate script: the R14 `Step-Cases` check, regate §3 step 4 and C-25 text. Static review of the diff, then C-24,
     before the changed script runs in any step. AC-9, AC-11.
+13a. Gateway record location (spec R11 amendment, owner decision 2026-12-11): records and the doctor scan move to
+    `.local/gateway/records/` (the shared path helper, the writer's and doctor's component loops and the fixed line);
+    gateway §10.10, §10.11 and workspace §3; tests first, including the `tests/lifecycle.rs` record-failure case with
+    its injected failure moved onto the new chain; then review and the Gateway AGENTS.md commands. **(owner)** before the
+    next conformance run, moves the old directory itself, or moves its records and removes the verified-empty directory,
+    so that `.local/runs/gateway` is absent (an empty directory still blocks). The first regate attempt on `637beed` stopped at `cases` on this orphan; a new regate run starts at
+    `preflight` on the new final candidate (tasks 14–16). AC-16.
 14. Final candidate: every task above done and checked; the commit to be regated is fixed. **(owner)** commits.
 15. **(owner)** Final-candidate identity check: the own-source diff since `a9b6145` (core, Worker, fixtures, regate
     script) is the one reviewed under task 1 plus any later change, each later change reviewed once; task 1's
@@ -135,6 +142,7 @@ Owner-only steps are marked **(owner)**. Nothing in a task runs before its appro
 | AC-13 | `--test lifecycle`, `--test run_code`; core `relay::` cause tests; core `latch::relay_owner_state`; `relay_exe` `run_lock_refuses_after_restart` with `--ignored`; **(owner)** the `native_g` lifecycle and kill cases with `residue-snapshot.ps1` before and after | No remaining task process; the R10 cause table; console Ctrl-C unchanged; the run lock survives a restart and refuses both paths with `CleanupFailed`; an active or unproven owner is never reported `ended`; Host shutdown pairs take the Gateway-death path; no retry |
 | AC-14 | **(owner)** Host smoke per R15 | Observations recorded; no claim beyond them |
 | AC-15 | `node .work/devflow/linkcheck.mjs` on changed documents; `node .work/devflow/doc-tokens.mjs defined docs/specs`; `scripts/privacy-check.ps1` | 0 link failures; all used IDs defined; privacy check exit 0 |
+| AC-16 | `cargo test --locked @gw --test record`, `--test doctor`, `--test lifecycle` | Records written and read only under `.local/gateway/records/`; a record planted under `.local/runs/gateway/` neither read, moved nor deleted; the moved lifecycle failure prints the fixed line once and recovers |
 
 ## CI
 
@@ -151,6 +159,7 @@ No CI runs for this repository; the commands above run locally. Native, regate a
 | Vector churn hides a result change | Each changed vector needs owner approval with its hash (task 10) |
 | CRLF working trees break hash tests | Tests normalize CRLF to LF; the `git ls-files --eol` check of the Git section |
 | The row drifts after the regate | Any image input change after task 15 returns to tasks 15–16 |
+| A Gateway record directory under `.local/runs` blocks conformance | Spec R11 moves the records out (task 13a); the orphan search is unchanged; the old directory, even empty, keeps the cases blocked until the owner relocates it |
 | Undo | The branch is not merged until AC-11 holds. Reverting the code does not restore the local gate table: `apply` replaced it with the new row, so reverted images stay refused (`MissingCapability`) until the owner restores a row through the approved regate procedure |
 
 ## Dependencies
