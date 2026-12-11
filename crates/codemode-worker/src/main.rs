@@ -11,9 +11,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use codemode_protocol::{
-    CallOutcome, Envelope, ErrorBody, ErrorCode, FrameReader, Message, NATIVE_FIXTURES, Output,
-    Payload, ProfileId, RunId, Side, Stage, WireError, decode, encode, fixture_caps, limits,
-    write_frame,
+    CallOutcome, Envelope, ErrorBody, ErrorCode, FrameReader, Limit, LimitKind, Message,
+    NATIVE_FIXTURES, Output, Payload, ProfileId, RunId, Side, Stage, WireError, decode, encode,
+    encoded_len, fixture_caps, limits, write_frame,
 };
 
 mod js;
@@ -103,7 +103,7 @@ enum Watch {
 
 /// fixture 스레드와 입력 감시 스레드가 serve에 보내는 사건.
 enum Event {
-    Done(Result<codemode_protocol::Json, ErrorBody>),
+    Done(Result<Output, ErrorBody>),
     Input(Watch),
     /// JS의 `tools.call`: serve가 ToolCall을 쓰고 그 call_id의 ToolResult를 reply로 넘긴다.
     Call {
@@ -169,9 +169,7 @@ fn serve_with(
     run_id: &RunId,
     input: impl Read + Send + 'static,
     out: &mut impl Write,
-    run: impl FnOnce(ProfileId, Payload, Bridge, Instant) -> Result<codemode_protocol::Json, ErrorBody>
-    + Send
-    + 'static,
+    run: impl FnOnce(ProfileId, Payload, Bridge, Instant) -> Result<Output, ErrorBody> + Send + 'static,
 ) -> Result<Served, WireError> {
     let hello = Message::Hello {
         worker_build_id: BUILD_ID.to_owned(),
@@ -243,7 +241,7 @@ fn serve_with(
                             tool_id,
                             arguments,
                         };
-                        match frame(run_id, seq, call) {
+                        match frame(run_id, seq, call.clone()) {
                             Ok(bytes) => {
                                 send(out, &bytes)?;
                                 seq += 1;
@@ -256,7 +254,10 @@ fn serve_with(
                                     ErrorCode::ResourceLimitExceeded => e.code(),
                                     _ => ErrorCode::InvalidRequest,
                                 };
-                                let refused = body(code, Stage::Running, "tool call not encodable");
+                                let refused = ErrorBody {
+                                    limit: oversize(run_id, seq, call, e, LimitKind::ArgumentBytes),
+                                    ..body(code, Stage::Running, "tool call not encodable")
+                                };
                                 let _ = reply.send(CallOutcome::NotDispatched(refused));
                             }
                         }
@@ -290,21 +291,16 @@ fn serve_with(
         Err(e) => Err(body(e.code(), Stage::Ready, &e.to_string())),
     };
     let message = match reply {
-        Ok(value) => Message::Result {
-            output: Output {
-                value,
-                content: Vec::new(),
-            },
-        },
+        Ok(output) => Message::Result { output },
         Err(error) => Message::Error(error),
     };
     // 결과가 프레임 한도를 넘으면 결과 대신 한도 오류를 보낸다.
-    let last = frame(run_id, seq, message).or_else(|e| {
-        frame(
-            run_id,
-            seq,
-            Message::Error(body(e.code(), Stage::Running, "result not encodable")),
-        )
+    let last = frame(run_id, seq, message.clone()).or_else(|e| {
+        let error = ErrorBody {
+            limit: oversize(run_id, seq, message, e, LimitKind::WorkerResultBytes),
+            ..body(e.code(), Stage::Running, "result not encodable")
+        };
+        frame(run_id, seq, Message::Error(error))
     })?;
     send(out, &last).map(|()| Served::Done)
 }
@@ -371,7 +367,7 @@ fn dispatch(
     payload: Payload,
     bridge: Bridge,
     started: Instant,
-) -> Result<codemode_protocol::Json, ErrorBody> {
+) -> Result<Output, ErrorBody> {
     let (fixture_id, input) = match payload {
         Payload::NativeFixture { fixture_id, input } => (fixture_id, input),
         // spec §3: P0 javascript만 엔진에서 돈다. conformance JS는 protocol이 이미 거부한다(이중 방어).
@@ -408,7 +404,31 @@ fn dispatch(
         frame_len: &frame_len,
     };
     native_fixture::run(&fixture_id, &input, &cx)
+        .map(|value| Output {
+            value,
+            content: Vec::new(),
+        })
         .map_err(|(code, message)| body(code, Stage::Running, message))
+}
+
+/// The R4 limit detail of a frame refused for its size: its encoded bytes (m2-run-code spec R4).
+fn oversize(
+    run_id: &RunId,
+    seq: u32,
+    message: Message,
+    error: WireError,
+    kind: LimitKind,
+) -> Option<Limit> {
+    if error != WireError::FrameTooLarge {
+        return None;
+    }
+    let envelope = Envelope {
+        run_id: run_id.clone(),
+        seq,
+        message,
+    };
+    let observed = encoded_len(&envelope).ok()? as u64;
+    Some(Limit { kind, observed })
 }
 
 /// ipc-limits 위조 프레임 하나의 전송 바이트(plan §4). 입력이 {}가 아니거나 위조 fixture가 아니면 None이며 일반
@@ -881,6 +901,68 @@ mod tests {
         assert!(decode(&within, Side::Worker).is_ok());
     }
 
+    /// m2-run-code spec R4: a Result frame over 1 MiB is replaced by a run error whose limit is the refused frame's
+    /// encoded size.
+    #[test]
+    fn result_not_encodable_has_limit() {
+        let big = Output {
+            value: Json::String("x".repeat(limits::MAX_FRAME as usize)),
+            content: Vec::new(),
+        };
+        let refused = Envelope {
+            run_id: run_id(),
+            seq: 1,
+            message: Message::Result {
+                output: big.clone(),
+            },
+        };
+        let size = encoded_len(&refused).unwrap() as u64;
+        assert!(size > u64::from(limits::MAX_FRAME));
+        let mut out = Vec::new();
+        let input = start(&run_id(), 0, fixture("smoke", "{}"));
+        serve_with(
+            &run_id(),
+            io::Cursor::new(input),
+            &mut out,
+            move |_, _, _, _| Ok(big),
+        )
+        .unwrap();
+        let mut reader = FrameReader::new(out.as_slice(), limits::MAX_FRAME, u64::MAX);
+        reader.read_frame().unwrap();
+        let last = decode(&reader.read_frame().unwrap().unwrap(), Side::Worker).unwrap();
+        let Message::Error(error) = last.message else {
+            panic!("{last:?}")
+        };
+        assert_eq!(error.code, ErrorCode::ResourceLimitExceeded);
+        assert_eq!(
+            error.limit,
+            Some(Limit {
+                kind: LimitKind::WorkerResultBytes,
+                observed: size
+            })
+        );
+    }
+
+    /// m2-run-code spec R5: a ToolCall over 1 MiB is refused in the Worker with `argument_bytes`; nothing is sent or
+    /// charged, and the script sees the limit detail.
+    #[test]
+    fn oversize_tool_call_is_refused_with_argument_bytes() {
+        let code = "try { tools.call('mock', 'echo', {a: 'x'.repeat(1 << 20)}); 'sent' } catch (e) { [e.name, e.status, e.code, e.limit, e.observed > 1048576] }";
+        let js = Payload::Javascript {
+            code: code.to_owned(),
+            input: Json::Null,
+        };
+        let msgs = served(&start(&run_id(), 0, js));
+        let [Message::Hello { .. }, Message::Result { output }] = msgs.as_slice() else {
+            panic!("{msgs:?}")
+        };
+        let want = codemode_protocol::parse(
+            br#"["ToolCallError","not_dispatched","ResourceLimitExceeded","argument_bytes",true]"#,
+        )
+        .unwrap();
+        assert_eq!(output.value, want);
+    }
+
     /// Host 쪽 Message 하나의 길이 헤더 붙은 프레임.
     fn host_frame(run: &RunId, seq: u32, message: Message) -> Vec<u8> {
         let envelope = Envelope {
@@ -904,14 +986,17 @@ mod tests {
     }
 
     type Run =
-        Box<dyn FnOnce(ProfileId, Payload, Bridge, Instant) -> Result<Json, ErrorBody> + Send>;
+        Box<dyn FnOnce(ProfileId, Payload, Bridge, Instant) -> Result<Output, ErrorBody> + Send>;
 
     /// fixture 대신 release가 닫히거나 hold가 지날 때까지 기다렸다가 null을 돌려주는 실행.
     fn held(hold: Duration) -> (mpsc::Sender<()>, Run) {
         let (release, wait) = mpsc::channel::<()>();
         let run = move |_: ProfileId, _: Payload, _: Bridge, _: Instant| {
             let _ = wait.recv_timeout(hold);
-            Ok(Json::Null)
+            Ok(Output {
+                value: Json::Null,
+                content: Vec::new(),
+            })
         };
         (release, Box::new(run))
     }

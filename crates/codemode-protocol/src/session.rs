@@ -409,9 +409,13 @@ impl HostSession {
     }
 
     /// Records the run's stop cause (m2-run-code spec R10) when a Cancel frame can no longer be produced, such as after
-    /// a terminal message. A cause recorded earlier, an earlier failure and the closed message acceptance are kept.
+    /// a terminal message or before Start. A cause recorded earlier, an earlier failure and the closed message
+    /// acceptance are kept.
     pub fn stopped(&mut self, reason: CancelReason) {
-        if self.started && self.error.is_none() {
+        // m2-run-code spec R10: a violation overrides any earlier cause; otherwise the first cause stays.
+        if reason == CancelReason::Violation {
+            self.cancel = Some(reason);
+        } else if self.error.is_none() {
             self.cancel.get_or_insert(reason);
         }
         self.stop();

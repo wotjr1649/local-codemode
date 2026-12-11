@@ -101,6 +101,10 @@ pub fn run() -> ExitCode {
         ),
         ("subtreeRecheck", stale.map_or(Json::Null, |r| r.json())),
         (
+            "runLocks",
+            crate::latch::Dir::runs().map_or(Json::Null, |store| run_locks(&store, running_since)),
+        ),
+        (
             "verdict",
             text(match &verdict {
                 Ok(_) => "Ready".to_owned(),
@@ -109,6 +113,46 @@ pub fn run() -> ExitCode {
         ),
     ]);
     emit(report, verdict.is_ok())
+}
+
+/// m2-run-code spec R10: each relay run lock with its owner state (live, ended or unproven). Doctor only reads; it
+/// never deletes a lock.
+#[cfg(windows)]
+fn run_locks(
+    store: &impl crate::latch::Store,
+    lookup: impl Fn(u32) -> std::io::Result<Option<u64>>,
+) -> Json {
+    use crate::latch::{OwnerState, RELAY_PREFIX, relay_owner_state};
+    let Ok(names) = store.names() else {
+        return Json::Null;
+    };
+    let locks = names.into_iter().filter_map(|name| {
+        let prefix = name.get(..RELAY_PREFIX.len())?;
+        let run_id = prefix
+            .eq_ignore_ascii_case(RELAY_PREFIX)
+            .then(|| name[RELAY_PREFIX.len()..].to_owned())?;
+        let state = store.read(&name).map_or(OwnerState::Unproven, |t| {
+            relay_owner_state(&run_id, &t, &lookup)
+        });
+        Some(obj(vec![
+            ("name", text(name)),
+            ("owner", text(state.as_str())),
+        ]))
+    });
+    Json::Array(locks.collect())
+}
+
+/// The creation time of the running process with pid; None when none runs.
+#[cfg(windows)]
+fn running_since(pid: u32) -> std::io::Result<Option<u64>> {
+    use codemode_sandbox::windows::{observe_process, process_state};
+    let Some(process) = observe_process(pid)? else {
+        return Ok(None);
+    };
+    Ok(match process_state(&process)? {
+        (created, None) => Some(created),
+        (_, Some(_)) => None,
+    })
 }
 
 /// doctor의 행 재검사 결과(plan §2-23 a·h).
@@ -248,6 +292,32 @@ pub fn run() -> ExitCode {
 mod tests {
     use super::*;
     use codemode_protocol::ErrorCode;
+
+    /// AC-13: doctor reports each relay run lock's owner state and deletes nothing; other names are not listed.
+    #[test]
+    fn run_locks_report_owner_states_without_deleting() {
+        use crate::latch::tests::Mem;
+        use crate::latch::{Store, write_run_lock};
+        let live = "0123456789abcdef0123456789abcdef";
+        let ended = "fedcba9876543210fedcba9876543210";
+        let mut store = Mem::default();
+        write_run_lock(&mut store, live, 10, 100).unwrap();
+        write_run_lock(&mut store, ended, 20, 200).unwrap();
+        store
+            .append("cleanup-uncertain.relay-bad", "garbage\n")
+            .unwrap();
+        store.append("cleanup-uncertain", "x\n").unwrap();
+        let before = store.files.clone();
+        let report = run_locks(&store, |pid| match pid {
+            10 => Ok(Some(100)),
+            _ => Ok(None),
+        });
+        let want = format!(
+            r#"[{{"name":"cleanup-uncertain.relay-{live}","owner":"live"}},{{"name":"cleanup-uncertain.relay-bad","owner":"unproven"}},{{"name":"cleanup-uncertain.relay-{ended}","owner":"ended"}}]"#
+        );
+        assert_eq!(String::from_utf8(report.to_bytes().unwrap()).unwrap(), want);
+        assert_eq!(store.files, before);
+    }
 
     /// plan §2-22 a: 잠금이 있으면 probe 판정과 무관하게 CleanupFailed다.
     #[test]

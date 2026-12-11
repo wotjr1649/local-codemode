@@ -8,7 +8,7 @@ pub mod session;
 pub use codec::{FrameReader, Json, WireError, parse, write_frame};
 pub use message::{
     CallOutcome, CancelReason, Envelope, ErrorBody, Limit, LimitKind, Message, Output, Payload,
-    ProfileId, RunId, Side, Stage, decode, encode,
+    ProfileId, RunId, Side, Stage, content_blocks, decode, encode, encoded_len, outcome_from,
 };
 pub use session::{
     CallReport, CallState, Cleanup, ExecutionResult, HostSession, Profile, RunStatus,

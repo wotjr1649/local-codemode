@@ -1,15 +1,21 @@
-//! P0 javascript payload(run-code-slice spec §3). 실행마다 Runtime·Context 하나에 ECMAScript 표준 내장과 동기
-//! `tools.call` 하나만 둔다. 모듈 로더·파일·네트워크·프로세스 API는 없고, 엔진 메모리·stack·시간 상한을 건다.
+//! P0 javascript payload (run-code-slice spec §3). Each run has one Runtime and Context with only the ECMAScript
+//! standard built-ins and one synchronous `tools`: no module loader and no file, network or process API, with engine
+//! memory, stack and time limits. `tools` has `call`, the `search` and `describe` aliases over the same native call,
+//! and `result` (m2-run-code spec R5).
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use codemode_protocol::{CallOutcome, ErrorBody, ErrorCode, Json, Stage, limits, parse};
+use codemode_protocol::{
+    CallOutcome, ErrorBody, ErrorCode, Json, Limit, LimitKind, Output, Stage, content_blocks,
+    limits, parse,
+};
 use rquickjs::context::intrinsic::{
     Date, Eval, Json as JsonIntrinsic, MapSet, Promise, Proxy, RegExp, RegExpCompiler, TypedArrays,
     WeakRef,
 };
+use rquickjs::function::Opt;
 use rquickjs::object::Filter;
 use rquickjs::{Context, Ctx, Exception, Function, Object, Runtime, Value};
 
@@ -29,91 +35,156 @@ type Standard = (
 
 const TIME: Duration = Duration::from_millis(limits::JS_TIME_MS);
 
-/// code를 실행해 완료 값을 엔진 안 JSON 직렬화로 돌려준다. call은 `tools.call`의 동기 통로이고, started는 Start를
-/// 받은 시각이다(시험은 과거 시각을 넣어 시간 상한을 당긴다).
+/// The reserved discovery server ID (m2-run-code spec R6).
+const RESERVED: &str = "__codemode__";
+
+/// The objects `tools.result` made in this run, remembered by identity with the output each stands for.
+#[derive(Default)]
+struct Made<'js> {
+    freeze: Option<Function<'js>>,
+    results: Vec<(Object<'js>, Output)>,
+}
+
+/// Empties [`Made`] when the engine scope ends: no engine value may outlive the context through a native closure.
+struct Clear<'js>(Rc<RefCell<Made<'js>>>);
+
+impl Drop for Clear<'_> {
+    fn drop(&mut self) {
+        *self.0.borrow_mut() = Made::default();
+    }
+}
+
+/// Runs code and returns its completion value as the Result output. call is the synchronous path behind `tools`;
+/// started is when Start arrived (tests pass an earlier instant to bring the time limit forward).
 pub fn run(
     code: &str,
     call: impl FnMut(&str, &str, Json) -> CallOutcome + 'static,
     started: Instant,
-) -> Result<Json, ErrorBody> {
+) -> Result<Output, ErrorBody> {
     let rt =
         Runtime::new().map_err(|_| fail(ErrorCode::ResourceLimitExceeded, "engine runtime"))?;
     rt.set_memory_limit(limits::JS_HEAP);
     rt.set_max_stack_size(limits::JS_STACK);
-    let interrupted = Rc::new(Cell::new(false));
+    // Milliseconds since Start at the first interrupt.
+    let interrupted = Rc::new(Cell::new(None));
     let flag = interrupted.clone();
     rt.set_interrupt_handler(Some(Box::new(move || {
-        let over = started.elapsed() >= TIME;
-        flag.set(flag.get() || over);
+        let elapsed = started.elapsed();
+        let over = elapsed >= TIME;
+        if over && flag.get().is_none() {
+            flag.set(Some(observed(elapsed.as_millis())));
+        }
         over
     })));
     let cx = Context::custom::<Standard>(&rt)
         .map_err(|_| fail(ErrorCode::ResourceLimitExceeded, "engine context"))?;
-    cx.with(|ctx| {
+    let result = cx.with(|ctx| {
+        let made = Rc::new(RefCell::new(Made::default()));
+        let _clear = Clear(made.clone());
         let mut internal = None;
-        let value = install(&ctx, call)
+        let value = install(&ctx, call, made.clone())
             .and_then(|proto| {
                 internal = Some(proto);
                 ctx.eval::<Value, _>(code)
             })
-            .and_then(|value| ctx.json_stringify(value));
+            .and_then(|value| output(&ctx, &made, value));
         match value {
-            Ok(None) => Ok(Json::Null),
-            Ok(Some(text)) => text
-                .to_string()
-                .ok()
-                .and_then(|text| parse(text.as_bytes()).ok())
-                .ok_or_else(|| fail(ErrorCode::RuntimeError, "result is not representable JSON")),
+            Ok(Some(output)) => Ok(output),
+            Ok(None) => Err(fail(
+                ErrorCode::RuntimeError,
+                "result is not representable JSON",
+            )),
             Err(e) => Err(classify(&ctx, e, interrupted.get(), internal.as_ref())),
         }
+    });
+    result.map_err(|mut e| {
+        // The engine lock is free again only here: what is still allocated after unwinding is a lower bound of the
+        // allocation at the failure, never the refused size.
+        if let Some(limit) = e.limit.as_mut().filter(|l| l.kind == LimitKind::JsHeap) {
+            limit.observed = observed(rt.memory_usage().malloc_size.max(0) as u128);
+        }
+        e
     })
 }
 
-/// 전역에 `tools.call` 하나를 더하고 비표준 전역(queueMicrotask·InternalError)을 지운다. 엔진의 InternalError
-/// prototype을 돌려준다(classify가 엔진이 던진 메모리 오류를 가린다).
+fn observed(n: u128) -> u64 {
+    n.min(u128::from(Limit::MAX_OBSERVED)) as u64
+}
+
+/// The completion value as the Result output: a `tools.result` object by identity, any other value as JSON with no
+/// content blocks, so no object turns into blocks by its shape. None when the value is not representable JSON.
+fn output<'js>(
+    ctx: &Ctx<'js>,
+    made: &RefCell<Made<'js>>,
+    value: Value<'js>,
+) -> rquickjs::Result<Option<Output>> {
+    // The borrow ends before serialization: a toJSON callback may reenter tools.result.
+    let found = made
+        .borrow()
+        .results
+        .iter()
+        .find(|(o, _)| *o.as_value() == value)
+        .map(|(_, output)| output.clone());
+    if let Some(output) = found {
+        return Ok(Some(output));
+    }
+    let value = match ctx.json_stringify(value)? {
+        None => Json::Null,
+        Some(text) => match text.to_string().ok().and_then(|t| parse(t.as_bytes()).ok()) {
+            Some(value) => value,
+            None => return Ok(None),
+        },
+    };
+    Ok(Some(Output {
+        value,
+        content: Vec::new(),
+    }))
+}
+
+/// Adds the one global `tools` and removes the non-standard globals (queueMicrotask, InternalError). Returns the
+/// engine's InternalError prototype (classify uses it to tell the engine's memory error apart).
 fn install<'js>(
     ctx: &Ctx<'js>,
     call: impl FnMut(&str, &str, Json) -> CallOutcome + 'static,
+    made: Rc<RefCell<Made<'js>>>,
 ) -> rquickjs::Result<Object<'js>> {
-    let call = RefCell::new(call);
-    let tool_call = Function::new(
-        ctx.clone(),
-        move |ctx: Ctx<'js>, server_id: String, tool_id: String, args: Value<'js>| {
-            // 일반 객체(Proxy가 아니고 prototype이 엔진의 Object.prototype이거나 null)가 아니면 ToolCall을 보내지 않는다.
-            // 기준은 새 빈 객체의 prototype이라 스크립트가 전역 Object를 바꿔도 흔들리지 않는다. 배열·함수는 prototype에서
-            // 걸러진다. Proxy는 prototype 조회가 trap을 부르고, 던지는 trap이면 rquickjs가 panic하므로 먼저 거부한다.
-            let base = Object::new(ctx.clone())?.get_prototype();
-            let plain = !args.is_proxy()
-                && args.as_object().is_some_and(|o| match o.get_prototype() {
-                    None => true,
-                    Some(p) => base.is_some_and(|b| b.as_value() == p.as_value()),
-                });
-            if !plain {
-                return Err(tool_error(
-                    &ctx,
-                    "InvalidRequest",
-                    "arguments must be a plain object",
-                ));
-            }
-            let text = ctx.json_stringify(args)?;
-            let arguments = text
-                .and_then(|text| text.to_string().ok())
-                .and_then(|text| parse(text.as_bytes()).ok())
-                .filter(|json| matches!(json, Json::Object(_)));
-            let Some(arguments) = arguments else {
-                return Err(tool_error(
-                    &ctx,
-                    "InvalidRequest",
-                    "arguments are not a JSON object",
-                ));
-            };
-            let outcome = (call.borrow_mut())(&server_id, &tool_id, arguments);
-            reply(&ctx, outcome)
-        },
-    )?;
-    let tools = rquickjs::Object::new(ctx.clone())?;
-    tools.set("call", tool_call)?;
+    let call = Rc::new(RefCell::new(call));
+    let tools = Object::new(ctx.clone())?;
+    let native = call.clone();
+    let tool_call = move |ctx: Ctx<'js>, server_id: String, tool_id: String, args: Value<'js>| {
+        invoke(&ctx, &native, &server_id, &tool_id, args)
+    };
+    tools.set("call", Function::new(ctx.clone(), tool_call)?)?;
+    let native = call.clone();
+    let search = move |ctx: Ctx<'js>, query: Value<'js>, cursor: Opt<Value<'js>>| {
+        let args = Object::new(ctx.clone())?;
+        args.set("query", query)?;
+        if let Some(cursor) = cursor.0.filter(|c| !c.is_undefined()) {
+            args.set("cursor", cursor)?;
+        }
+        invoke(&ctx, &native, RESERVED, "search_tools", args.into_value())
+    };
+    tools.set("search", Function::new(ctx.clone(), search)?)?;
+    let describe = move |ctx: Ctx<'js>, server_id: Value<'js>, tool_id: Value<'js>| {
+        let args = Object::new(ctx.clone())?;
+        args.set("server_id", server_id)?;
+        args.set("tool_id", tool_id)?;
+        invoke(
+            &ctx,
+            &call,
+            RESERVED,
+            "get_tool_definition",
+            args.into_value(),
+        )
+    };
+    tools.set("describe", Function::new(ctx.clone(), describe)?)?;
     let globals = ctx.globals();
+    // Taken before any script runs, so a replaced Object.freeze changes nothing.
+    made.borrow_mut().freeze = Some(globals.get::<_, Object>("Object")?.get("freeze")?);
+    let make = move |ctx: Ctx<'js>, content: Value<'js>, structured: Opt<Value<'js>>| {
+        result(&ctx, &made, content, structured.0)
+    };
+    tools.set("result", Function::new(ctx.clone(), make)?)?;
     globals.set("tools", tools)?;
     globals.remove("queueMicrotask")?;
     let internal = globals
@@ -123,65 +194,189 @@ fn install<'js>(
     Ok(internal)
 }
 
-/// response_received는 McpToolResult 객체(content와 있으면 structuredContent·isError), 그 밖은 ToolCallError다.
-fn reply<'js>(ctx: &Ctx<'js>, outcome: CallOutcome) -> rquickjs::Result<Value<'js>> {
-    let (code, message) = match outcome {
-        CallOutcome::Response(Json::Object(ref pairs)) => {
-            let kept = pairs
-                .iter()
-                .filter(|(k, _)| matches!(k.as_str(), "content" | "structuredContent" | "isError"))
-                .cloned()
-                .collect();
-            let bytes = Json::Object(kept)
-                .to_bytes()
-                .map_err(|_| tool_error(ctx, "InvalidRequest", "tool result"))?;
-            return ctx.json_parse(bytes);
-        }
-        CallOutcome::Response(_) => ("InvalidRequest", "tool result".to_owned()),
-        CallOutcome::RpcError { message, .. } => ("RpcError", message),
-        CallOutcome::NotDispatched(body)
-        | CallOutcome::OutcomeUnknown(body)
-        | CallOutcome::ResponseError(body) => (body.code.as_str(), body.message),
+/// One native call: the Worker-side argument checks, then the bridge, then the R5 table.
+fn invoke<'js>(
+    ctx: &Ctx<'js>,
+    call: &RefCell<impl FnMut(&str, &str, Json) -> CallOutcome>,
+    server_id: &str,
+    tool_id: &str,
+    args: Value<'js>,
+) -> rquickjs::Result<Value<'js>> {
+    // No ToolCall unless args is a plain object: not a Proxy, with the engine's Object.prototype or null as prototype.
+    // The reference is a new empty object's prototype, so replacing the global Object does not move it; arrays and
+    // functions fail on the prototype. A Proxy is refused first: its prototype lookup calls a trap, and a throwing
+    // trap makes rquickjs panic.
+    let base = Object::new(ctx.clone())?.get_prototype();
+    let plain = !args.is_proxy()
+        && args.as_object().is_some_and(|o| match o.get_prototype() {
+            None => true,
+            Some(p) => base.is_some_and(|b| b.as_value() == p.as_value()),
+        });
+    if !plain {
+        return refused(ctx, "arguments must be a plain object");
+    }
+    let text = ctx.json_stringify(args)?;
+    let arguments = text
+        .and_then(|text| text.to_string().ok())
+        .and_then(|text| parse(text.as_bytes()).ok())
+        .filter(|json| matches!(json, Json::Object(_)));
+    let Some(arguments) = arguments else {
+        return refused(ctx, "arguments are not a JSON object");
     };
-    Err(tool_error(ctx, code, &message))
+    let outcome = (call.borrow_mut())(server_id, tool_id, arguments);
+    reply(ctx, outcome)
 }
 
-/// name="ToolCallError", code=ErrorCode 이름 또는 "RpcError"인 Error를 던진다.
-fn tool_error(ctx: &Ctx<'_>, code: &str, message: &str) -> rquickjs::Error {
-    match Exception::from_message(ctx.clone(), message) {
-        Ok(e) => {
-            let set = e
-                .as_object()
-                .set("name", "ToolCallError")
-                .and_then(|()| e.as_object().set("code", code));
-            match set {
-                Ok(()) => e.throw(),
-                Err(err) => err,
+/// A Worker-side refusal: no ToolCall is sent.
+fn refused<'js>(ctx: &Ctx<'js>, message: &str) -> rquickjs::Result<Value<'js>> {
+    reply(
+        ctx,
+        CallOutcome::NotDispatched(fail(ErrorCode::InvalidRequest, message)),
+    )
+}
+
+/// `tools.result(content, structured)`: checks `content` against the closed block union (TypeError otherwise) and
+/// returns a new frozen object, remembered by identity (m2-run-code spec R5).
+fn result<'js>(
+    ctx: &Ctx<'js>,
+    made: &RefCell<Made<'js>>,
+    content: Value<'js>,
+    structured: Option<Value<'js>>,
+) -> rquickjs::Result<Value<'js>> {
+    let content = to_json(ctx, content)?
+        .and_then(|c| content_blocks(&c).ok())
+        .ok_or_else(|| {
+            Exception::throw_type(
+                ctx,
+                "tools.result content must be an array of content blocks",
+            )
+        })?;
+    let structured = match structured.filter(|s| !s.is_undefined()) {
+        Some(s) => Some(to_json(ctx, s)?.ok_or_else(|| {
+            Exception::throw_type(ctx, "tools.result structured value must be JSON")
+        })?),
+        None => None,
+    };
+    let object = Object::new(ctx.clone())?;
+    object.set("content", js_value(ctx, &Json::Array(content.clone()))?)?;
+    if let Some(structured) = &structured {
+        object.set("structuredContent", js_value(ctx, structured)?)?;
+    }
+    let freeze = made.borrow().freeze.clone();
+    if let Some(freeze) = freeze {
+        freeze.call::<_, Value>((object.clone(),))?;
+    }
+    let output = Output {
+        value: structured.unwrap_or(Json::Null),
+        content,
+    };
+    made.borrow_mut().results.push((object.clone(), output));
+    Ok(object.into_value())
+}
+
+/// A JS value as strict JSON; None when it has no JSON form.
+fn to_json<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> rquickjs::Result<Option<Json>> {
+    Ok(ctx
+        .json_stringify(value)?
+        .and_then(|text| text.to_string().ok())
+        .and_then(|text| parse(text.as_bytes()).ok()))
+}
+
+fn js_value<'js>(ctx: &Ctx<'js>, json: &Json) -> rquickjs::Result<Value<'js>> {
+    let bytes = json
+        .to_bytes()
+        .map_err(|_| Exception::throw_type(ctx, "value is not representable JSON"))?;
+    ctx.json_parse(bytes)
+}
+
+/// The R5 table: a result is returned as the object it is (`_meta` and a null `structuredContent` included); every
+/// other outcome is thrown.
+fn reply<'js>(ctx: &Ctx<'js>, outcome: CallOutcome) -> rquickjs::Result<Value<'js>> {
+    let (name, status, body) = match outcome {
+        CallOutcome::Response(result) => return js_value(ctx, &result),
+        CallOutcome::RpcError {
+            code,
+            message,
+            data,
+        } => {
+            let detail = Object::new(ctx.clone())?;
+            detail.set("rpc_code", code)?;
+            detail.set("message", message.as_str())?;
+            if let Some(data) = data {
+                detail.set("data", js_value(ctx, &data)?)?;
             }
+            let thrown = Thrown {
+                name: "ToolCallError",
+                status: "response_received",
+                code: "RpcError",
+                message: &message,
+                limit: None,
+            };
+            return Err(thrown.throw(ctx, detail));
         }
-        Err(err) => err,
+        CallOutcome::NotDispatched(body) => ("ToolCallError", "not_dispatched", body),
+        CallOutcome::ResponseError(body) => ("ToolCallError", "response_received", body),
+        CallOutcome::OutcomeUnknown(body) => ("ToolCallOutcomeUnknown", "outcome_unknown", body),
+    };
+    let detail = Object::new(ctx.clone())?;
+    detail.set("stage", body.stage.as_str())?;
+    detail.set("message", body.message.as_str())?;
+    let thrown = Thrown {
+        name,
+        status,
+        code: body.code.as_str(),
+        message: &body.message,
+        limit: body.limit,
+    };
+    Err(thrown.throw(ctx, detail))
+}
+
+/// An Error with own `name`, `message`, `status`, `code`, `detail` and, with a limit, `limit` and `observed`.
+struct Thrown<'a> {
+    name: &'a str,
+    status: &'a str,
+    code: &'a str,
+    message: &'a str,
+    limit: Option<Limit>,
+}
+
+impl Thrown<'_> {
+    fn throw<'js>(&self, ctx: &Ctx<'js>, detail: Object<'js>) -> rquickjs::Error {
+        let built = Exception::from_message(ctx.clone(), self.message).and_then(|e| {
+            let o = e.as_object();
+            o.set("name", self.name)?;
+            o.set("status", self.status)?;
+            o.set("code", self.code)?;
+            o.set("detail", detail)?;
+            if let Some(limit) = self.limit {
+                o.set("limit", limit.kind.as_str())?;
+                o.set("observed", limit.observed as f64)?;
+            }
+            Ok(e)
+        });
+        match built {
+            Ok(e) => e.throw(),
+            Err(err) => err,
+        }
     }
 }
 
-/// 엔진 시간·메모리 한도는 ResourceLimitExceeded, 그 밖의 잡히지 않은 예외는 RuntimeError다.
+/// Engine time and memory limits are ResourceLimitExceeded (`js_time`, `js_heap`); any other uncaught exception is
+/// RuntimeError.
 fn classify<'js>(
     ctx: &Ctx<'js>,
     e: rquickjs::Error,
-    interrupted: bool,
+    interrupted: Option<u64>,
     internal: Option<&Object<'js>>,
 ) -> ErrorBody {
-    if interrupted {
-        return fail(
-            ErrorCode::ResourceLimitExceeded,
-            "engine time limit exceeded",
-        );
+    if let Some(ms) = interrupted {
+        return limited("engine time limit exceeded", LimitKind::JsTime, ms);
     }
+    // run fills `observed` once the engine lock is free.
+    let heap = || limited("engine memory limit exceeded", LimitKind::JsHeap, 0);
     if !matches!(e, rquickjs::Error::Exception) {
         return match e {
-            rquickjs::Error::Allocation => fail(
-                ErrorCode::ResourceLimitExceeded,
-                "engine memory limit exceeded",
-            ),
+            rquickjs::Error::Allocation => heap(),
             _ => fail(ErrorCode::RuntimeError, "engine error"),
         };
     }
@@ -204,12 +399,16 @@ fn classify<'js>(
         .own_keys::<String>(Filter::new().string())
         .any(|key| key.is_ok_and(|key| key == "name"));
     if engine && name == "InternalError" && message == "out of memory" {
-        return fail(
-            ErrorCode::ResourceLimitExceeded,
-            "engine memory limit exceeded",
-        );
+        return heap();
     }
     fail(ErrorCode::RuntimeError, &format!("{name}: {message}"))
+}
+
+fn limited(message: &str, kind: LimitKind, observed: u64) -> ErrorBody {
+    ErrorBody {
+        limit: Some(Limit { kind, observed }),
+        ..fail(ErrorCode::ResourceLimitExceeded, message)
+    }
 }
 
 /// message는 1 KiB 안에서 문자 경계로 자른다.
@@ -249,11 +448,23 @@ mod tests {
         |_: &str, _: &str, _: Json| panic!("unexpected tool call")
     }
 
+    /// The completion value of a run that made no content blocks.
+    pub(super) fn run(
+        code: &str,
+        call: impl FnMut(&str, &str, Json) -> CallOutcome + 'static,
+        started: Instant,
+    ) -> Result<Json, ErrorBody> {
+        super::run(code, call, started).map(|output| {
+            assert!(output.content.is_empty(), "{output:?}");
+            output.value
+        })
+    }
+
     pub(super) fn eval(code: &str) -> Result<Json, ErrorBody> {
         run(code, no_call(), Instant::now())
     }
 
-    pub(super) fn code_of(result: Result<Json, ErrorBody>) -> ErrorCode {
+    pub(super) fn code_of<T: std::fmt::Debug>(result: Result<T, ErrorBody>) -> ErrorCode {
         result.unwrap_err().code
     }
 
@@ -290,19 +501,13 @@ mod tests {
         assert_eq!(code_of(eval("(")), ErrorCode::RuntimeError);
     }
 
+    /// m2-run-code spec R5: the result object holds exactly the fields present, `_meta` included.
     #[test]
-    fn tool_call_sends_a_plain_object_and_returns_the_kept_result_fields() {
-        let result = json(
-            r#"{"content":[{"type":"text","text":"t"}],"structuredContent":{"a":1},"_meta":{"m":1}}"#,
-        );
-        let (calls, call) = recorder(CallOutcome::Response(result));
+    fn tool_call_sends_a_plain_object_and_returns_the_result_fields() {
+        let text = r#"{"content":[{"type":"text","text":"t"}],"structuredContent":{"a":1},"_meta":{"m":1}}"#;
+        let (calls, call) = recorder(CallOutcome::Response(json(text)));
         let value = run("tools.call('mock', 'echo', {a: 1})", call, Instant::now());
-        assert_eq!(
-            value,
-            Ok(json(
-                r#"{"content":[{"type":"text","text":"t"}],"structuredContent":{"a":1}}"#
-            ))
-        );
+        assert_eq!(value, Ok(json(text)));
         assert_eq!(
             *calls.borrow(),
             [("mock".to_owned(), "echo".to_owned(), json(r#"{"a":1}"#))]
@@ -392,7 +597,7 @@ mod tests {
             ),
             (
                 CallOutcome::OutcomeUnknown(denied),
-                "ToolCallError:AuthorizationDenied",
+                "ToolCallOutcomeUnknown:AuthorizationDenied",
             ),
             (
                 CallOutcome::RpcError {
@@ -406,6 +611,277 @@ mod tests {
             let (_, call) = recorder(outcome);
             assert_eq!(run(probe, call, Instant::now()), Ok(text(want)));
         }
+    }
+
+    fn body(code: ErrorCode, message: &str, limit: Option<Limit>) -> ErrorBody {
+        ErrorBody {
+            code,
+            stage: Stage::Running,
+            message: message.to_owned(),
+            limit,
+        }
+    }
+
+    /// m2-run-code spec R5 error table: name, status, code and detail per outcome, plus limit and observed with a limit.
+    #[test]
+    fn thrown_errors_follow_the_r5_table() {
+        let probe = "try { tools.call('s', 't', {}); 'sent' } catch (e) { const own = ['name', 'message', 'status', 'code', 'detail'].every((k) => Object.prototype.hasOwnProperty.call(e, k)); [e instanceof Error && own, e.name, e.status, e.code, e.detail, e.limit, e.observed] }";
+        let sends = Limit {
+            kind: LimitKind::DownstreamSends,
+            observed: 33,
+        };
+        for (outcome, want) in [
+            (
+                CallOutcome::NotDispatched(body(ErrorCode::AuthorizationDenied, "denied", None)),
+                r#"[true,"ToolCallError","not_dispatched","AuthorizationDenied",{"stage":"Running","message":"denied"},null,null]"#,
+            ),
+            (
+                CallOutcome::NotDispatched(body(
+                    ErrorCode::ResourceLimitExceeded,
+                    "sends",
+                    Some(sends),
+                )),
+                r#"[true,"ToolCallError","not_dispatched","ResourceLimitExceeded",{"stage":"Running","message":"sends"},"downstream_sends",33]"#,
+            ),
+            (
+                CallOutcome::RpcError {
+                    code: -32000,
+                    message: "downstream error".to_owned(),
+                    data: None,
+                },
+                r#"[true,"ToolCallError","response_received","RpcError",{"rpc_code":-32000,"message":"downstream error"},null,null]"#,
+            ),
+            (
+                CallOutcome::RpcError {
+                    code: -32002,
+                    message: "m".to_owned(),
+                    data: Some(json(r#"{"x":null}"#)),
+                },
+                r#"[true,"ToolCallError","response_received","RpcError",{"rpc_code":-32002,"message":"m","data":{"x":null}},null,null]"#,
+            ),
+            (
+                CallOutcome::ResponseError(body(ErrorCode::UnsupportedFeature, "task", None)),
+                r#"[true,"ToolCallError","response_received","UnsupportedFeature",{"stage":"Running","message":"task"},null,null]"#,
+            ),
+            (
+                CallOutcome::OutcomeUnknown(body(ErrorCode::Timeout, "late", None)),
+                r#"[true,"ToolCallOutcomeUnknown","outcome_unknown","Timeout",{"stage":"Running","message":"late"},null,null]"#,
+            ),
+        ] {
+            let (_, call) = recorder(outcome);
+            assert_eq!(run(probe, call, Instant::now()), Ok(json(want)), "{want}");
+        }
+    }
+
+    /// A null structuredContent stays null and an absent one stays absent; an isError result is returned, not thrown.
+    #[test]
+    fn results_keep_null_and_absent_fields_apart() {
+        let probe = "const r = tools.call('s', 't', {}); [r, 'structuredContent' in r]";
+        for (result, present) in [
+            (
+                r#"{"content":[],"structuredContent":null,"isError":true}"#,
+                "true",
+            ),
+            (r#"{"content":[]}"#, "false"),
+        ] {
+            let (_, call) = recorder(CallOutcome::Response(json(result)));
+            let want = json(&format!("[{result},{present}]"));
+            assert_eq!(run(probe, call, Instant::now()), Ok(want));
+        }
+    }
+
+    /// m2-run-code spec R5: search and describe are the same native call with the reserved pairs; cursor is added
+    /// only when it is not undefined, and the explicit call is identical.
+    #[test]
+    fn search_and_describe_are_aliases_of_the_reserved_calls() {
+        let (calls, call) = recorder(CallOutcome::Response(json(r#"{"content":[]}"#)));
+        let probe = "tools.search('echo'); tools.search('echo', undefined); tools.search('echo', '20'); tools.describe('synth', 'echo'); tools.call('__codemode__', 'search_tools', {query: 'echo'}); 0";
+        assert_eq!(run(probe, call, Instant::now()), Ok(json("0")));
+        let search = |args: &str| {
+            (
+                "__codemode__".to_owned(),
+                "search_tools".to_owned(),
+                json(args),
+            )
+        };
+        assert_eq!(
+            *calls.borrow(),
+            [
+                search(r#"{"query":"echo"}"#),
+                search(r#"{"query":"echo"}"#),
+                search(r#"{"query":"echo","cursor":"20"}"#),
+                (
+                    "__codemode__".to_owned(),
+                    "get_tool_definition".to_owned(),
+                    json(r#"{"server_id":"synth","tool_id":"echo"}"#)
+                ),
+                search(r#"{"query":"echo"}"#),
+            ]
+        );
+    }
+
+    /// m2-run-code spec R5: only the frozen object tools.result made becomes output content, with its structured
+    /// value or null.
+    #[test]
+    fn tools_result_turns_into_content_by_identity() {
+        let block = r#"{"type":"text","text":"a"}"#;
+        for (code, value) in [
+            (
+                "tools.result([{type: 'text', text: 'a'}], {k: 1})",
+                r#"{"k":1}"#,
+            ),
+            ("tools.result([{type: 'text', text: 'a'}])", "null"),
+            ("tools.result([{type: 'text', text: 'a'}], null)", "null"),
+        ] {
+            let output = super::run(code, no_call(), Instant::now()).unwrap();
+            assert_eq!(output.value, json(value), "{code}");
+            assert_eq!(output.content, [json(block)], "{code}");
+        }
+        let probe = "const r = tools.result([], {k: 1}); [Object.isFrozen(r), r.content, r.structuredContent]";
+        assert_eq!(eval(probe), Ok(json(r#"[true,[],{"k":1}]"#)));
+    }
+
+    /// AC-6: an object with the same enumerable properties as a tools.result value, built in JS or returned by a tool,
+    /// stays plain JSON in value with no content blocks, as does a tools.result value nested in another value.
+    #[test]
+    fn ordinary_object_stays_json() {
+        let shaped = r#"{"content":[{"type":"text","text":"a"}]}"#;
+        assert_eq!(
+            eval("({content: [{type: 'text', text: 'a'}]})"),
+            Ok(json(shaped))
+        );
+        assert_eq!(
+            eval("const r = tools.result([{type: 'text', text: 'a'}]); ({content: r.content})"),
+            Ok(json(shaped))
+        );
+        assert_eq!(
+            eval("[tools.result([{type: 'text', text: 'a'}])]"),
+            Ok(json(&format!("[{shaped}]")))
+        );
+        let (_, call) = recorder(CallOutcome::Response(json(shaped)));
+        assert_eq!(
+            run("tools.call('s', 't', {})", call, Instant::now()),
+            Ok(json(shaped))
+        );
+    }
+
+    /// Review F3: serialization that reenters tools.result keeps the completion value ordinary JSON, with no panic and
+    /// no blocks by shape.
+    #[test]
+    fn serialization_reentering_tools_result_stays_json() {
+        let code = "({toJSON() { tools.result([{type: 'text', text: 'a'}]); return {k: 1}; }})";
+        let output = super::run(code, no_call(), Instant::now()).unwrap();
+        assert_eq!(output.value, json(r#"{"k":1}"#));
+        assert!(output.content.is_empty());
+    }
+
+    #[test]
+    fn tools_result_refuses_content_outside_the_block_union_with_a_type_error() {
+        for bad in [
+            "[{type: 'nope'}]",
+            "[{type: 'image', data: 'a-b_', mimeType: 'image/png'}]",
+            "[{type: 'text'}]",
+            "[1]",
+            "{}",
+            "undefined",
+        ] {
+            let probe = format!("try {{ tools.result({bad}); 'made' }} catch (e) {{ e.name }}");
+            assert_eq!(eval(&probe), Ok(text("TypeError")), "{bad}");
+        }
+        let probe = "try { tools.result([], () => 1); 'made' } catch (e) { e.name }";
+        assert_eq!(eval(probe), Ok(text("TypeError")));
+    }
+
+    /// The R1 relay fixtures against a fake Gateway that answers as spec R1 and R6 describe (engine only, not
+    /// Native evidence; g-slow needs the real deadline and is left to Native G).
+    #[test]
+    fn relay_fixtures_reach_their_expected_values() {
+        let gateway = || {
+            |s: &str, t: &str, a: Json| -> CallOutcome {
+                let denied = || {
+                    CallOutcome::NotDispatched(body(
+                        ErrorCode::AuthorizationDenied,
+                        "tool not authorized",
+                        None,
+                    ))
+                };
+                let data = |value: &str| {
+                    let value = json(value);
+                    let text = String::from_utf8(value.to_bytes().unwrap()).unwrap();
+                    json(&format!(
+                        r#"{{"content":[{{"type":"text","text":{}}}],"structuredContent":{}}}"#,
+                        String::from_utf8(Json::String(text).to_bytes().unwrap()).unwrap(),
+                        String::from_utf8(value.to_bytes().unwrap()).unwrap()
+                    ))
+                };
+                match (s, t) {
+                    ("synth", "echo") => CallOutcome::Response(data(
+                        &String::from_utf8(a.to_bytes().unwrap()).unwrap(),
+                    )),
+                    ("synth", "blocks") => CallOutcome::Response(json(
+                        r#"{"content":[{"type":"text","text":"t","annotations":{"priority":1}},{"type":"image","data":"AAAA","mimeType":"image/png"},{"type":"audio","data":"AA==","mimeType":"audio/wav"},{"type":"resource_link","uri":"synth://r","name":"r","_meta":{"m":1}},{"type":"resource","resource":{"uri":"synth://e","text":"e"}}]}"#,
+                    )),
+                    ("synth", "fail") => CallOutcome::Response(json(
+                        r#"{"content":[{"type":"text","text":"failed"}],"isError":true}"#,
+                    )),
+                    ("synth", "rpc-error") => CallOutcome::RpcError {
+                        code: -32000,
+                        message: "downstream error".to_owned(),
+                        data: None,
+                    },
+                    ("__codemode__", "search_tools") => CallOutcome::Response(data(
+                        r#"{"items":[{"server_id":"synth","tool_id":"echo","description":"d"}]}"#,
+                    )),
+                    ("__codemode__", "get_tool_definition") => CallOutcome::Response(data(
+                        r#"{"server_id":"synth","tool_id":"echo","description":"d","input_schema":{},"ts":"type Input = unknown;"}"#,
+                    )),
+                    _ => denied(),
+                }
+            }
+        };
+        let fixture = |name: &str| {
+            let path = format!(
+                "{}/../codemode-cli/tests/fixtures/relay/{name}.js",
+                env!("CARGO_MANIFEST_DIR")
+            );
+            let code = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
+            super::run(&code, gateway(), Instant::now())
+        };
+        let value = |name: &str| fixture(name).map(|o| (o.value, o.content.len()));
+        assert_eq!(
+            value("g-echo"),
+            Ok((
+                json(
+                    r#"{"content":[{"type":"text","text":"{\"message\":\"synthetic\"}"}],"structuredContent":{"message":"synthetic"}}"#
+                ),
+                0
+            ))
+        );
+        assert_eq!(value("g-blocks"), Ok((Json::Null, 5)));
+        let refused = r#"["ToolCallError","not_dispatched","AuthorizationDenied"]"#;
+        assert_eq!(
+            value("g-deny"),
+            Ok((
+                json(&format!("[{refused},{refused},{refused},{refused}]")),
+                0
+            ))
+        );
+        assert_eq!(
+            value("g-errors"),
+            Ok((
+                json(
+                    r#"{"fail_is_error":true,"rpc":["ToolCallError","response_received","RpcError",-32000]}"#
+                ),
+                0
+            ))
+        );
+        assert_eq!(
+            value("g-discover"),
+            Ok((
+                json(r#"{"has_echo":true,"has_ts":true,"echoed":{"message":"found"}}"#),
+                0
+            ))
+        );
     }
 
     /// C-17 fixture 6개를 엔진만으로 돌린다(Native 증거가 아니다). 통로는 Mock Broker처럼 mock/echo만 허용한다.
@@ -486,17 +962,25 @@ mod tests {
         }
     }
 
+    /// m2-run-code spec R4: the heap limit reports the bytes still allocated (a lower bound) and the time limit the
+    /// milliseconds at the interrupt.
     #[test]
     fn memory_and_time_limits_are_resource_limits() {
-        assert_eq!(
-            code_of(eval(
-                "const a = []; for (;;) a.push(new Array(4096).fill(a.length));"
-            )),
-            ErrorCode::ResourceLimitExceeded
+        let heap =
+            eval("const a = []; for (;;) a.push(new Array(4096).fill(a.length));").unwrap_err();
+        assert_eq!(heap.code, ErrorCode::ResourceLimitExceeded);
+        let limit = heap.limit.unwrap();
+        assert_eq!(limit.kind, LimitKind::JsHeap);
+        assert!(
+            limit.observed > 0 && limit.observed <= limits::JS_HEAP as u64,
+            "{limit:?}"
         );
         let started = started_ago(Duration::from_millis(200));
-        let cpu = run("for (;;) {}", no_call(), started);
-        assert_eq!(code_of(cpu), ErrorCode::ResourceLimitExceeded);
+        let cpu = run("for (;;) {}", no_call(), started).unwrap_err();
+        assert_eq!(cpu.code, ErrorCode::ResourceLimitExceeded);
+        let limit = cpu.limit.unwrap();
+        assert_eq!(limit.kind, LimitKind::JsTime);
+        assert!(limit.observed >= limits::JS_TIME_MS, "{limit:?}");
         // 엔진 interrupt는 잡을 수 없다.
         let started = started_ago(Duration::from_millis(200));
         let caught = run(
@@ -511,7 +995,7 @@ mod tests {
 /// spec §6 경계 fixture(C-20, 이름 필터 `js::edge`). 결과 코드는 하나로 고정이고 시험 프로세스가 살아 있어야 한다.
 #[cfg(test)]
 mod edge {
-    use super::tests::{code_of, eval, no_call, started_ago};
+    use super::tests::{code_of, eval, no_call, run, started_ago};
     use super::*;
 
     #[test]

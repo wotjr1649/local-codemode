@@ -327,22 +327,32 @@ pub fn decode(frame: &[u8], from: Side) -> Result<Envelope, WireError> {
 
 /// 보내는 프레임도 받는 쪽과 같은 검증(크기·깊이·schema·방향)을 통과해야 한다.
 pub fn encode(envelope: &Envelope, from: Side) -> Result<Vec<u8>, WireError> {
+    let bytes = serialize(envelope)?;
+    if bytes.len() > limits::MAX_FRAME as usize {
+        return Err(WireError::FrameTooLarge);
+    }
+    decode(&bytes, from)?;
+    Ok(bytes)
+}
+
+/// The byte length `encode` would produce, before its frame size check: the observed size in the limit detail of a
+/// frame refused for its size (m2-run-code spec R4).
+pub fn encoded_len(envelope: &Envelope) -> Result<usize, WireError> {
+    serialize(envelope).map(|bytes| bytes.len())
+}
+
+fn serialize(envelope: &Envelope) -> Result<Vec<u8>, WireError> {
     if !values_within_depth(&envelope.message) {
         return Err(WireError::DepthExceeded);
     }
-    let bytes = obj(vec![
+    obj(vec![
         ("version", num(PROTOCOL_VERSION)),
         ("run_id", text(envelope.run_id.as_str())),
         ("seq", num(envelope.seq)),
         ("kind", text(envelope.message.kind())),
         ("body", message_json(&envelope.message)),
     ])
-    .to_bytes()?;
-    if bytes.len() > limits::MAX_FRAME as usize {
-        return Err(WireError::FrameTooLarge);
-    }
-    decode(&bytes, from)?;
-    Ok(bytes)
+    .to_bytes()
 }
 
 type Pairs = [(String, Json)];
@@ -533,7 +543,8 @@ fn payload_from(value: &Json) -> Result<Payload, WireError> {
     }
 }
 
-fn outcome_from(value: &Json) -> Result<CallOutcome, WireError> {
+/// A CallOutcome as IPC carries it; the relay core reads the Gateway's `tool_result` outcome with it (m2-run-code R3).
+pub fn outcome_from(value: &Json) -> Result<CallOutcome, WireError> {
     let Json::Object(p) = value else {
         return Err(WireError::Schema("outcome"));
     };
@@ -594,7 +605,7 @@ fn tool_result(value: &Json) -> Result<Json, WireError> {
 
 /// MCP ContentBlock 닫힌 union: type과 그 종류의 필수 필드·타입을 확인하고, 선택 필드(annotations·_meta 등)는
 /// 손실 없이 보존한다.
-fn content_blocks(value: &Json) -> Result<Vec<Json>, WireError> {
+pub fn content_blocks(value: &Json) -> Result<Vec<Json>, WireError> {
     let Json::Array(blocks) = value else {
         return Err(WireError::Schema("content"));
     };

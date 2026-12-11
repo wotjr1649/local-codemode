@@ -15,7 +15,9 @@ mod runs;
 mod volumes;
 
 pub use canary::{IpcCanary, RegistryCanary, UncCanary, open_event_control, open_process_control};
-pub use gate::{Key, ProbeFacts, STALE_LATCH, append_stale, repo_root, stale_latched, stale_line};
+pub use gate::{
+    Key, ProbeFacts, STALE_LATCH, append_stale, hex, repo_root, sha256, stale_latched, stale_line,
+};
 pub use grants::{
     GrantScan, MAX_DEPTH, MAX_KEYS, MAX_SERVICES, SERVICE_TOTAL, TOTAL, USER_SID,
     capability_grants, redact_user_sids,
