@@ -548,12 +548,26 @@ fn kill_sample(n: u32, how: Kill) {
     let after = snapshot("kill-after");
     // R15: the killed core's run directory, holding only its deny list, is the one expected entry besides the locks.
     let run_dir = run_lock[RUN_LOCK.len()..].to_owned();
-    let only_deny_list = holds_only_deny_list(&runs().join(&run_dir));
+    let lock_kept = runs().join(&run_lock).exists();
+    let expected = kill_expected(
+        matches!(how, Kill::EofThenTree),
+        lock_kept,
+        &run_lock,
+        &guard,
+    );
+    if matches!(how, Kill::EofThenTree) {
+        eprintln!(
+            "R15 pair (a) outcome: {}",
+            if lock_kept {
+                "Gateway death"
+            } else {
+                "cooperative end"
+            }
+        );
+    }
     let residue = !gone
-        || !only_deny_list
-        || after
-            .as_ref()
-            .is_none_or(|a| !clean(&before, a, &[run_lock.clone(), run_dir, guard.clone()]));
+        || (expected.contains(&run_dir) && !holds_only_deny_list(&runs().join(&run_dir)))
+        || after.as_ref().is_none_or(|a| !clean(&before, a, &expected));
     // Reap the Gateway only once its exit is established; otherwise end this sample's own child, still bounded.
     if !gone {
         let _ = gw.child.kill();
@@ -599,7 +613,7 @@ fn kill_sample(n: u32, how: Kill) {
     assert!(!echo.status.success());
     assert!(String::from_utf8_lossy(&echo.stdout).contains("CleanupFailed"));
     assert!(
-        runs().join(&run_lock).is_file(),
+        !expected.contains(&run_lock) || runs().join(&run_lock).is_file(),
         "the run lock stays for owner recovery"
     );
 }
@@ -626,6 +640,16 @@ fn host_eof_then_tree_termination() {
 #[ignore = "Native kill sample: after apply, owner recovery before each (m2-run-code R15)"]
 fn host_tree_termination_without_eof() {
     kill_sample(4, Kill::TreeWithoutEof);
+}
+
+/// R15: the expected new .local/runs entries after a kill sample. Only pair (a) may end cooperatively, and then only
+/// with the run lock gone (its core cleared it after `verified`); every other outcome keeps the run lock and directory.
+fn kill_expected(eof_first: bool, lock_kept: bool, run_lock: &str, guard: &str) -> Vec<String> {
+    if eof_first && !lock_kept {
+        return vec![guard.to_owned()];
+    }
+    let run_dir = run_lock[RUN_LOCK.len()..].to_owned();
+    vec![run_lock.to_owned(), run_dir, guard.to_owned()]
 }
 
 /// R15: whether a killed run's directory holds exactly one entry, the regular file `deny-list.txt`; a read error, a
@@ -690,4 +714,19 @@ fn only_a_deny_list_file_is_expected() {
     assert!(!holds_only_deny_list(&extra));
     assert!(!holds_only_deny_list(&base.join("missing")));
     std::fs::remove_dir_all(&base).unwrap();
+}
+
+/// R15 pair (a): the cooperative outcome expects only the guard; every other case expects the run lock and directory.
+#[test]
+fn only_pair_a_may_end_cooperatively() {
+    let (lock, guard) = ("cleanup-uncertain.relay-r1", "cleanup-uncertain.ng-ctl-3");
+    let full = vec![lock.to_owned(), "r1".to_owned(), guard.to_owned()];
+    assert_eq!(kill_expected(true, true, lock, guard), full);
+    assert_eq!(
+        kill_expected(true, false, lock, guard),
+        vec![guard.to_owned()]
+    );
+    assert_eq!(kill_expected(false, true, lock, guard), full);
+    // A missing run lock outside pair (a) is never cooperative: the full set stays expected, so the sample fails.
+    assert_eq!(kill_expected(false, false, lock, guard), full);
 }
