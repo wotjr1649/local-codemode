@@ -1724,6 +1724,7 @@ fn host_error(code: ErrorCode, stage: Stage, message: &str) -> ErrorBody {
         code,
         stage,
         message: message.to_owned(),
+        limit: None,
     }
 }
 
@@ -5887,6 +5888,7 @@ mod tests {
                 SandboxError {
                     code,
                     stage: Stage::Bootstrapping,
+                    limit: None,
                 },
             );
         }

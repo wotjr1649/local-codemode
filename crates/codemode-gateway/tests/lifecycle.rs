@@ -17,6 +17,7 @@ use codemode_gateway::job::{FakeJob, JobError, JobProvider, UncontainedJob};
 use codemode_gateway::record::{
     self, CodeCounts, HostCategory, JobResult, Method, Record, Revision, WRITE_FAILED_LINE,
 };
+use codemode_gateway::run::CoreLaunch;
 use codemode_gateway::server;
 use codemode_gateway::settings::{Mode, Settings};
 use codemode_gateway::start::{HINT_VAR, HintResult, StartError};
@@ -95,7 +96,7 @@ impl Root {
     }
 
     fn records(&self) -> Vec<PathBuf> {
-        std::fs::read_dir(record::runs_dir(&self.root))
+        std::fs::read_dir(record::records_dir(&self.root))
             .map(|d| d.filter_map(Result::ok).map(|e| e.path()).collect())
             .unwrap_or_default()
     }
@@ -351,8 +352,8 @@ fn gateway_killed_while_synth_runs() {
 #[test]
 fn record_failures_print_one_line_and_a_later_version_recovers() {
     let root = Root::new("lc-record-recovers");
-    // .local/runs is a regular file, so every version fails until it is removed.
-    let runs = root.root.join(r".local\runs");
+    // .local\gateway is a regular file, so every version fails until it is removed.
+    let runs = root.root.join(r".local\gateway");
     std::fs::write(&runs, "x").unwrap();
     let mut gw = Gw::serve(&root);
     let stderr = gw.child.stderr.take().unwrap();
@@ -400,7 +401,7 @@ fn record_false_writes_nothing() {
         .read_to_string(&mut stderr)
         .unwrap();
     assert!(stderr.is_empty());
-    assert!(!record::runs_dir(&root.root).exists());
+    assert!(!record::records_dir(&root.root).exists());
 }
 
 #[test]
@@ -557,9 +558,11 @@ async fn one_call(
             HintResult::Unverified,
             job,
             Launch::Exe(root.dir.clone()),
+            CoreLaunch::unavailable(),
             None,
             guard_in,
             guard_out,
+            std::future::pending(),
         ),
         host
     );
@@ -775,9 +778,11 @@ async fn run_with(
         HintResult::Unverified,
         Arc::new(FakeJob(Ok(()))),
         launch,
+        CoreLaunch::unavailable(),
         Some(publish),
         input,
         output,
+        std::future::pending(),
     )
     .await
 }

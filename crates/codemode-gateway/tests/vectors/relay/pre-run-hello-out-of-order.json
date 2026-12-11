@@ -1,0 +1,25 @@
+{
+  "name": "pre-run-hello-out-of-order",
+  "purpose": "A started frame before any hello. The Gateway terminates the core; no run is written.",
+  "phase": "pre-run",
+  "allow": [
+    "echo"
+  ],
+  "host": {
+    "code": "// G echo (m2-run-code spec R1): calls the allowed synth/echo once; its result is the completion value.\ntools.call(\"synth\", \"echo\", { message: \"synthetic\" });\n"
+  },
+  "frames": [
+    {
+      "from": "core",
+      "json": {
+        "type": "started"
+      },
+      "gateway": "fault"
+    }
+  ],
+  "expected": {
+    "host_error": "VerificationFailed",
+    "run": false,
+    "terminated": true
+  }
+}

@@ -6,15 +6,32 @@ Rust로 개발하는 로컬 Code Mode Gateway다. Claude Code와 Codex에서 기
 
 ## 현재 상태
 
-- 마감한 change: native-gate(Windows Native 관문), run-code-slice(P0 `run-code`), run-code-fixes(결함 수정과 관문 행 재수집), maint-2026-12(의존성 갱신·재관문 자동화).
-- 있는 것: Rust 1.100.1의 4-crate 구성(protocol·sandbox·worker·cli), 순수 IPC v1, rquickjs 기반 Worker JS 런타임과 `tools.call`, Mock Broker 인가, 관문 인정표 행 대조, doctor·conformance.
-- 진행 중: M2 첫 번째 change(m2-synthetic-gateway). 별도 Cargo workspace의 stdio MCP Gateway `codemode-gateway.exe`, 고정 합성 MCP 서버, G 모드 탐색 도구, H 모드 Broker 직접 도구. G의 `run_code`는 목록에는 있지만 중계와 재관문을 넣는 두 번째 M2 change 전까지 쓸 수 없다.
-- 없는 것: 실제 MCP 서버·Broker 연결, Gateway `run_code` 중계. 지금 실행할 수 있는 도구는 합성 도구(Mock Broker 도구와 M2 첫 change의 합성 서버)뿐이다.
+- 마감한 change: native-gate(Windows Native 관문), run-code-slice(P0 `run-code`), run-code-fixes(결함 수정과 관문 행 재수집), maint-2026-12(의존성 갱신·재관문 자동화), m2-synthetic-gateway(M2 첫 change: 별도 Cargo workspace의 stdio MCP Gateway `codemode-gateway.exe`, 고정 합성 MCP 서버, G 모드 탐색 도구, H 모드 Broker 직접 도구), m2-run-code(M2 두 번째 change: G 모드의 `run_code`는 검토된 고정 fixture만 `codemode.exe relay`를 거쳐 관문 검증된 새 Worker에서 실행하고, Worker는 Gateway의 Broker 판정을 거쳐 허용된 합성 도구에만 닿는다. 내부 IPC 버전 2, 코드 안 탐색(`tools.search`, `tools.describe`), `get_tool_definition` 결과의 TS 선언, 명시적 콘텐츠 블록(`tools.result`)).
+- 있는 것: Rust 1.100.1의 4-crate 코어(protocol·sandbox·worker·cli), rquickjs 기반 Worker JS 런타임, `codemode run-code`용 Mock Broker 인가, 관문 인정표 행 대조, doctor·conformance, Gateway workspace.
+- 없는 것: 실제 MCP 서버·인증·실제 Broker 연결. 지금 실행할 수 있는 도구는 합성 도구(Mock Broker 도구와 합성 서버의 도구)뿐이다.
 - 관문 인정표 행은 PC마다 git 제외 위치에 있고, 맞는 행이 없으면 실행을 거부한다(fail-closed). 검사와 한계는 각 change의 로컬 증거 기록(git 제외 `artifacts/<id>/verification.md`)을 따른다.
+
+## `run_code`가 실행하는 것
+
+- 검토된 고정 fixture만: 코어가 받은 코드의 SHA-256을 컴파일된 목록(`g-echo`, `g-blocks`, `g-deny`, `g-errors`, `g-discover`, `g-slow`, `throw`)과 대조하고, 그 밖의 텍스트는 Worker가 생기기 전에 `InvalidRequest`로 거부한다. 일반 코드 실행기가 아니며, 범위를 넓히려면 소유자 결정과 재관문이 필요하다.
+- 이 PC와 현재 이미지에 맞는 관문 행이 없으면 목록에 있는 fixture도 `Probed` 단계에서 `MissingCapability`로 거부되고 Worker는 만들어지지 않는다.
+- 실행 하나가 Gateway의 활성 슬롯 하나를 최대 약 26초(준비·실행·회수·점검) 차지한다. 그동안 Host의 다른 도구 호출은 대기열에서 기다리고, 5초 안에 시작하지 못하면 `Busy`를 받는다.
+- 토큰·왕복·지연 이득은 주장하지 않는다. 고정 fixture만 돌리므로 모델이 쓴 코드에 대해서는 아무것도 측정하지 않는다.
+
+## 실행 잠금과 소유자 복구
+
+중계 코어는 Worker를 만들기 전에 실행 잠금 `.local/runs/cleanup-uncertain.relay-<RUN_ID>`를 쓰고, 정리가 확인된(verified) 뒤에만 지운다. 실행이 그렇게 끝나지 않으면(예: Host가 실행 중에 Gateway 프로세스 트리를 끝낼 때. Host는 종료하면서 그럴 수 있다. 또는 코어가 강제 종료될 때) 잠금이 남고, 소유자가 복구할 때까지 그 루트의 이후 `run_code`와 `codemode run-code`는 모두 `CleanupFailed`로 거부된다.
+
+1. 루트를 멈춘다: 그 루트를 쓰는 Gateway의 Host 세션을 끝내고, 그곳에서 `codemode` 명령을 시작하지 않으며, `jobrun --list`와 프로세스 목록에서 그 루트의 `codemode`·`codemode-gateway` 프로세스를 확인한다.
+2. `codemode doctor --json`을 실행한다. 실행 잠금마다 `live`(소유 프로세스가 아직 있음), `ended`(없고, 조회가 성공함), `unproven`(그 밖의 모든 경우)을 보고하며 아무것도 지우지 않는다.
+3. `residue-snapshot.ps1`로 관측하고, 실행 전 마지막 스냅숏이 있으면 그것과 비교한다. 읽기 실패는 깨끗함이 아니라 미증명으로 본다.
+4. 2단계가 `ended`이고 3단계에 잔여물이 없을 때만, 확인한 그 `cleanup-uncertain.relay-<RUN_ID>` 파일 하나만 지운다. `live`·`unproven`·식별되지 않은 잠금은 그대로 둔다. 경과 시간, 실패한 요청, Worker가 없다는 사실은 삭제 근거가 아니다. 다른 `cleanup-uncertain*` 잠금은 각자의 규칙을 따른다.
+
+자세한 내용은 [gateway §11.10](docs/specs/gateway.md#1110-lifecycle-stop-causes-and-the-run-lock)과 [native-gate §9](docs/specs/native-gate.md#9-implementation-and-preservation)를 본다.
 
 ## 방향
 
-목표·비목표·단계·보류 조건·개발 운영은 [product](docs/specs/product.md)가 소유한다. 현재 단계는 합성 MCP Gateway(M2)이며 두 change로 나눠 낸다. 첫 번째는 Gateway와 합성 서버, 두 번째는 `run_code` 중계다.
+목표·비목표·단계·보류 조건·개발 운영은 [product](docs/specs/product.md)가 소유한다. 현재 단계는 합성 MCP Gateway(M2)이며 두 change로 나눠 낸다. 첫 번째(마감)는 Gateway와 합성 서버, 두 번째(마감)는 `run_code` 중계다.
 
 ## 문제 해결
 
@@ -26,13 +43,13 @@ Rust로 개발하는 로컬 Code Mode Gateway다. Claude Code와 Codex에서 기
 |---|---|
 | [product](docs/specs/product.md) | 목표·비목표·단계·MCP 버전 원칙·보류 조건·가치 측정·개발 운영 |
 | [workspace](docs/specs/workspace.md) | Rust 패키지·빌드·Git·Host 지침 연결 |
-| [ipc-protocol](docs/specs/ipc-protocol.md) | IPC v1·실행 상태·P0 상한·오류 계약 |
+| [ipc-protocol](docs/specs/ipc-protocol.md) | IPC v2·실행 상태·P0 상한·오류 계약 |
 | [native-gate](docs/specs/native-gate.md) | Windows Native 관문: 지원 조건·관문 인정표 행·Host 강등·Worker 격리·남은 위험 |
 | [conformance](docs/specs/conformance.md) | Native conformance case·명령(C-nn)·판정·N-08 관측기·회귀 규칙 |
-| [run-code](docs/specs/run-code.md) | `run-code` 실행 경로·Worker JS 표면·Mock Broker 인가·Host 중계·고정 fixture 기대·알려진 한계 |
-| [gateway](docs/specs/gateway.md) | Gateway·Broker 설계 입력(실행 권한 없음, §10은 M2 첫 change의 구속 계약): 실행 모드 G/H/X·인가·예산·단계별 MCP 기능·관문 N-10–N-12·Host 지원표 |
+| [run-code](docs/specs/run-code.md) | `run-code`·`relay` 실행 경로·Worker JS 표면·Mock Broker 인가·Host 중계·고정 fixture와 중계 fixture 기대·알려진 한계 |
+| [gateway](docs/specs/gateway.md) | Gateway·Broker 설계 입력(실행 권한 없음, §10과 §11은 두 M2 change의 구속 계약이며 §11은 `run_code` 중계): 실행 모드 G/H/X·인가·예산·단계별 MCP 기능·관문 N-10–N-12·Host 지원표 |
 | [regate](docs/specs/regate.md) | 재관문 절차·`scripts/regate.ps1` 단계·행 초안 규칙·드라이브 변경 시험 |
-| [decisions](docs/specs/decisions.md) | 사용자 설계 결정 D-1–D-13 |
+| [decisions](docs/specs/decisions.md) | 사용자 설계 결정 D-1–D-14 |
 
 현재 change는 요청이나 브랜치가 가리키는 `docs/changes/<id>/` 폴더다. 끝난 change는 `docs/changes/archive/<id>/`로 옮겨 intent·spec·plan만 이력으로 남고, 종료 요약은 Git 이력에 있다.
 

@@ -15,7 +15,9 @@ mod runs;
 mod volumes;
 
 pub use canary::{IpcCanary, RegistryCanary, UncCanary, open_event_control, open_process_control};
-pub use gate::{Key, ProbeFacts, STALE_LATCH, append_stale, repo_root, stale_latched, stale_line};
+pub use gate::{
+    Key, ProbeFacts, STALE_LATCH, append_stale, hex, repo_root, sha256, stale_latched, stale_line,
+};
 pub use grants::{
     GrantScan, MAX_DEPTH, MAX_KEYS, MAX_SERVICES, SERVICE_TOTAL, TOTAL, USER_SID,
     capability_grants, redact_user_sids,
@@ -53,7 +55,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use codemode_protocol::{Cleanup, RunId, limits};
+use codemode_protocol::{Cleanup, Limit, LimitKind, RunId, limits};
 
 use windows_sys::Win32::Foundation::{
     ERROR_FILE_NOT_FOUND, ERROR_INVALID_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HANDLE,
@@ -381,8 +383,8 @@ pub struct WindowsWorker {
     stdout: Option<WorkerOutput>,
     /// WorkerOutput 읽기 deadline. spawn이 준비 deadline으로, deliver가 실행 deadline으로 정한다.
     read_until: Arc<Mutex<Instant>>,
-    /// stdout·stderr 배출 스레드가 예산 초과를 표시한다.
-    violated: Arc<AtomicBool>,
+    /// The first stdout or stderr pump to cross its budget records the stream and its byte count (m2-run-code spec R4).
+    violated: Arc<OnceLock<Limit>>,
     /// run_bridged 중계 중이다. 이때만 WorkerOutput 읽기가 신호·위반에 깬다(Backend::bridge).
     bridged: Arc<AtomicBool>,
     policy: Policy,
@@ -716,14 +718,14 @@ pub struct WorkerOutput {
 /// 중계(bridged) 읽기만 콘솔 제어 신호(TimedOut)·출력 예산 위반(QuotaExceeded)에 깬다(plan §2-26 a). 그 밖의 읽기는
 /// 예전처럼 EOF나 단계 deadline까지 읽는다(conformance harness 동결).
 fn output_wake(
-    violated: Arc<AtomicBool>,
+    violated: Arc<OnceLock<Limit>>,
     bridged: Arc<AtomicBool>,
     signalled: impl Fn() -> bool + Send + 'static,
 ) -> Box<dyn Fn() -> Option<io::ErrorKind> + Send> {
     Box::new(move || {
         if !bridged.load(Ordering::SeqCst) {
             None
-        } else if violated.load(Ordering::SeqCst) {
+        } else if violated.get().is_some() {
             Some(io::ErrorKind::QuotaExceeded)
         } else if signalled() {
             Some(io::ErrorKind::TimedOut)
@@ -884,12 +886,13 @@ impl Backend for WindowsBackend {
         let launcher_entry = ("launcher", &launcher.process, launcher.pid);
         emit_stage(self.stages, "launcher-created", run_id, &[launcher_entry]);
         // 결과·진단은 spec §6에 따라 각각 1 MiB 예산이다. 넘치면 위반이다.
-        let violated = Arc::new(AtomicBool::new(false));
+        let violated = Arc::new(OnceLock::new());
         let bridged = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
         let budget = limits::MAX_WORKER_OUTPUT;
         let (out, flag) = (launcher.stdout, violated.clone());
-        thread::spawn(move || drain(out, budget, Some(tx), &flag, &AtomicU64::new(0)));
+        let stdout = LimitKind::WorkerStdoutBytes;
+        thread::spawn(move || drain(out, budget, stdout, Some(tx), &flag, &AtomicU64::new(0)));
         // shortcut: 진단 내용은 버리고 양만 센다. 가린 진단 보존은 3차 조각에서 붙인다.
         let denied = Arc::new(OnceLock::new());
         let err = FirstLine {
@@ -899,7 +902,8 @@ impl Backend for WindowsBackend {
         };
         let diag = Arc::new(AtomicU64::new(0));
         let (flag, count) = (violated.clone(), diag.clone());
-        thread::spawn(move || drain(err, budget, None, &flag, &count));
+        let stderr = LimitKind::WorkerStderrBytes;
+        thread::spawn(move || drain(err, budget, stderr, None, &flag, &count));
         let until = Instant::now() + deadlines.prepare;
         let read_until = Arc::new(Mutex::new(until));
         let found = find_worker(&outer, &launcher.process, launcher.pid, until).and_then(|pid| {
@@ -960,7 +964,7 @@ impl Backend for WindowsBackend {
                 until: read_until.clone(),
                 chunk: Vec::new(),
                 pos: 0,
-                wake: output_wake(violated.clone(), bridged.clone(), control::signalled),
+                wake: output_wake(violated.clone(), bridged.clone(), control::stop_requested),
             }),
             read_until,
             bridged,
@@ -1040,7 +1044,7 @@ impl Backend for WindowsBackend {
         };
         let supervised = || {
             process::running(&p.launcher)
-                && !p.violated.load(Ordering::SeqCst)
+                && p.violated.get().is_none()
                 && p.outer
                     .pids()
                     .is_ok_and(|pids| worker_in(&pids, p.launcher_pid) == Some(p.worker_pid))
@@ -1129,11 +1133,12 @@ impl Backend for WindowsBackend {
             return launcher_exit(p, until, delay, diag_before);
         }
         let outcome = loop {
-            if p.violated.load(Ordering::SeqCst) {
+            if p.violated.get().is_some() {
                 break RunOutcome::WorkerTerminated;
             }
             // plan §2-26 a: 콘솔 제어 신호면 deadline과 같이 돌아오고 supervisor가 user Cancel 경로로 넘긴다.
-            if control::signalled() {
+            // A relay stop request (m2-run-code spec R10) returns the same way; the supervisor picks its cause.
+            if control::stop_requested() {
                 return RunOutcome::TimedOut;
             }
             let slice = until.saturating_duration_since(Instant::now()).min(POLL);
@@ -1183,6 +1188,10 @@ impl Backend for WindowsBackend {
 
     fn reaped(&mut self, run_id: &RunId, cleanup: Cleanup) -> Cleanup {
         control::reaped(run_id, cleanup)
+    }
+
+    fn output_limit(&mut self, p: &WindowsWorker) -> Option<Limit> {
+        p.violated.get().copied()
     }
 
     fn terminate(&mut self, p: WindowsWorker) -> Reap {
@@ -1387,19 +1396,22 @@ fn launcher_outlived(p: &WindowsWorker) -> bool {
         )
 }
 
-/// 고정 버퍼로 pipe를 끝까지 비우며 양을 센다. 예산을 넘기면 위반을 표시하고 멈춘다. 받는 쪽이 없어져도
-/// Worker가 막히지 않도록 계속 비운다.
+/// Drains the pipe to its end through a fixed buffer, counting the bytes; it keeps draining after the receiver is gone
+/// so the Worker never blocks. Over the budget it records the violation and stops: `kind` (the stream) and the bytes
+/// counted, including the crossing chunk; the first pump to cross wins.
 fn drain(
     mut from: impl Read,
     budget: u64,
+    kind: LimitKind,
     sink: Option<mpsc::Sender<Vec<u8>>>,
-    violated: &AtomicBool,
+    violated: &OnceLock<Limit>,
     total: &AtomicU64,
 ) {
     let mut buf = [0u8; 16 * 1024];
     while let Ok(n @ 1..) = from.read(&mut buf) {
-        if total.fetch_add(n as u64, Ordering::SeqCst) + n as u64 > budget {
-            violated.store(true, Ordering::SeqCst);
+        let observed = total.fetch_add(n as u64, Ordering::SeqCst) + n as u64;
+        if observed > budget {
+            let _ = violated.set(Limit { kind, observed });
             return;
         }
         if let Some(tx) = &sink {
@@ -2165,22 +2177,75 @@ mod tests {
         }
     }
 
+    const STDOUT: LimitKind = LimitKind::WorkerStdoutBytes;
+
     #[test]
     fn drain_forwards_within_budget_and_flags_overflow() {
         let (tx, rx) = mpsc::channel();
-        let flag = AtomicBool::new(false);
+        let flag = OnceLock::new();
         let total = AtomicU64::new(0);
-        drain(&b"hello world"[..], 11, Some(tx), &flag, &total);
+        drain(&b"hello world"[..], 11, STDOUT, Some(tx), &flag, &total);
         assert_eq!(total.load(Ordering::SeqCst), 11);
         let mut out = output(rx, Duration::from_secs(5));
         let mut got = Vec::new();
         out.read_to_end(&mut got).unwrap();
-        assert_eq!(
-            (got.as_slice(), flag.load(Ordering::SeqCst)),
-            (&b"hello world"[..], false)
+        assert_eq!((got.as_slice(), flag.get()), (&b"hello world"[..], None));
+        drain(
+            &b"hello world"[..],
+            10,
+            STDOUT,
+            None,
+            &flag,
+            &AtomicU64::new(0),
         );
-        drain(&b"hello world"[..], 10, None, &flag, &AtomicU64::new(0));
-        assert!(flag.load(Ordering::SeqCst));
+        assert!(flag.get().is_some());
+    }
+
+    /// m2-run-code spec R4: each pump keeps its byte counter, and the violation names the stream that crossed and the
+    /// bytes counted including the crossing chunk (a lower bound of what the Worker wrote). The first crossing wins.
+    #[test]
+    fn drain_counts_stream() {
+        /// Reads in fixed chunks, as a pipe might deliver them.
+        struct Chunks(Vec<&'static [u8]>);
+        impl Read for Chunks {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.0.is_empty() {
+                    return Ok(0);
+                }
+                let chunk = self.0.remove(0);
+                buf[..chunk.len()].copy_from_slice(chunk);
+                Ok(chunk.len())
+            }
+        }
+        let flag = OnceLock::new();
+        let (out, err) = (AtomicU64::new(0), AtomicU64::new(0));
+        drain(Chunks(vec![b"1234", b"5678"]), 6, STDOUT, None, &flag, &out);
+        assert_eq!(out.load(Ordering::SeqCst), 8);
+        let stdout = Limit {
+            kind: LimitKind::WorkerStdoutBytes,
+            observed: 8,
+        };
+        assert_eq!(flag.get(), Some(&stdout));
+        let stderr = LimitKind::WorkerStderrBytes;
+        drain(Chunks(vec![b"abc", b"def"]), 4, stderr, None, &flag, &err);
+        assert_eq!(err.load(Ordering::SeqCst), 6);
+        assert_eq!(flag.get(), Some(&stdout), "the first crossing is kept");
+        let flag = OnceLock::new();
+        drain(
+            Chunks(vec![b"abc", b"def"]),
+            4,
+            stderr,
+            None,
+            &flag,
+            &AtomicU64::new(0),
+        );
+        assert_eq!(
+            flag.get(),
+            Some(&Limit {
+                kind: stderr,
+                observed: 6
+            })
+        );
     }
 
     fn output(rx: mpsc::Receiver<Vec<u8>>, wait: Duration) -> WorkerOutput {
@@ -2201,21 +2266,21 @@ mod tests {
             let (_tx, rx) = mpsc::channel::<Vec<u8>>();
             let mut out = output(rx, Duration::from_secs(3));
             let started = Instant::now();
-            let (violated, signal) = (
-                Arc::new(AtomicBool::new(false)),
-                Arc::new(AtomicBool::new(false)),
-            );
-            let raised = if kind == io::ErrorKind::TimedOut {
-                signal.clone()
-            } else {
-                violated.clone()
-            };
+            let (violated, signal) = (Arc::new(OnceLock::new()), Arc::new(AtomicBool::new(false)));
+            let (raised, crossed) = (signal.clone(), violated.clone());
             let seen = signal.clone();
             let bridged = Arc::new(AtomicBool::new(true));
             out.wake = output_wake(violated, bridged, move || seen.load(Ordering::SeqCst));
             let raise = thread::spawn(move || {
                 thread::sleep(Duration::from_millis(50));
-                raised.store(true, Ordering::SeqCst);
+                if kind == io::ErrorKind::TimedOut {
+                    raised.store(true, Ordering::SeqCst);
+                } else {
+                    let _ = crossed.set(Limit {
+                        kind: STDOUT,
+                        observed: 1,
+                    });
+                }
             });
             let err = out.read(&mut [0u8; 4]).unwrap_err();
             raise.join().unwrap();
@@ -2236,15 +2301,12 @@ mod tests {
         bridged: bool,
     ) -> (
         WorkerOutput,
-        Arc<AtomicBool>,
+        Arc<OnceLock<Limit>>,
         Arc<AtomicBool>,
         thread::JoinHandle<()>,
     ) {
         let (tx, rx) = mpsc::channel();
-        let (violated, signal) = (
-            Arc::new(AtomicBool::new(false)),
-            Arc::new(AtomicBool::new(false)),
-        );
+        let (violated, signal) = (Arc::new(OnceLock::new()), Arc::new(AtomicBool::new(false)));
         let mut out = output(rx, Duration::from_secs(3));
         let seen = signal.clone();
         out.wake = output_wake(
@@ -2258,6 +2320,7 @@ mod tests {
             drain(
                 &b"hello world"[..],
                 budget,
+                STDOUT,
                 Some(tx),
                 &flag,
                 &AtomicU64::new(0),
@@ -2272,7 +2335,7 @@ mod tests {
         let err = out.read(&mut [0u8; 4]).unwrap_err();
         done.join().unwrap();
         assert_eq!(err.kind(), io::ErrorKind::QuotaExceeded);
-        assert!(violated.load(Ordering::SeqCst));
+        assert!(violated.get().is_some());
     }
 
     /// 동결된 conformance harness: 중계가 아닌 읽기는 예산을 넘겨 채널이 끊겨도 신호가 있어도 예전처럼 EOF다.
@@ -2283,7 +2346,7 @@ mod tests {
         let mut got = Vec::new();
         assert_eq!(out.read_to_end(&mut got).map_err(|e| e.kind()), Ok(0));
         done.join().unwrap();
-        assert!(violated.load(Ordering::SeqCst));
+        assert!(violated.get().is_some());
     }
 
     /// 위반 없이 배출이 끝나도(채널이 끊겨도) 중계 읽기는 신호가 있으면 EOF 대신 TimedOut이다. 남은 바이트를 먼저 읽는다.
@@ -2296,7 +2359,7 @@ mod tests {
         signal.store(true, Ordering::SeqCst);
         let err = out.read(&mut got).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
-        assert!(!violated.load(Ordering::SeqCst));
+        assert!(violated.get().is_none());
     }
 
     const UNIDENTIFIED_RUN: &str = "0123456789abcdef0123456789abcdef";
@@ -2427,8 +2490,11 @@ mod tests {
     fn unbridged_worker_output_reads_to_eof_despite_signal_or_violation() {
         let (tx, rx) = mpsc::channel();
         let mut out = output(rx, Duration::from_secs(3));
-        let set = || Arc::new(AtomicBool::new(true));
-        out.wake = output_wake(set(), Arc::new(AtomicBool::new(false)), || true);
+        let crossed = Arc::new(OnceLock::from(Limit {
+            kind: STDOUT,
+            observed: 1,
+        }));
+        out.wake = output_wake(crossed, Arc::new(AtomicBool::new(false)), || true);
         let feed = thread::spawn(move || {
             thread::sleep(5 * POLL);
             tx.send(b"late".to_vec()).unwrap();

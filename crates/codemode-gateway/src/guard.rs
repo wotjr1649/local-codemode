@@ -195,6 +195,8 @@ pub enum SessionEnd {
     WriteBlocked,
     OutputTooLarge,
     RmcpClosed,
+    /// A cooperative console event (Ctrl-C, Ctrl-Break) to the Gateway (m2-run-code R8).
+    Console,
 }
 
 /// Why the guard answers a work request, or a malformed control request, itself; rmcp never sees that request.
@@ -352,6 +354,11 @@ impl HostHandle {
     /// The session end, once the guard has decided one.
     pub fn ended(&self) -> Option<SessionEnd> {
         *self.shared.end.borrow()
+    }
+
+    /// Ends the session from outside the guard (a console event, R8); the first end recorded wins.
+    pub fn end(&self, why: SessionEnd) {
+        self.shared.end(why);
     }
 
     /// Waits for the session end.
@@ -867,7 +874,8 @@ pub struct SendCounters {
 pub struct RequestReceive {
     pub bytes: AtomicU64,
     pub list_changed: AtomicBool,
-    deadline: Instant,
+    /// Narrowed only, never extended ([`Self::narrow`]).
+    deadline: Mutex<Instant>,
     /// Messages sent for this request at the send boundary, negotiation and cancellations included.
     messages: AtomicU32,
     /// Requests among them: the guard's evidence that a call reached send start.
@@ -906,7 +914,7 @@ impl RequestReceive {
             abandoned: AtomicBool::new(false),
             bytes: AtomicU64::new(0),
             list_changed: AtomicBool::new(false),
-            deadline,
+            deadline: Mutex::new(deadline),
             messages: AtomicU32::new(0),
             requests: AtomicU32::new(0),
             calls: AtomicU32::new(0),
@@ -919,7 +927,13 @@ impl RequestReceive {
     }
 
     pub fn deadline(&self) -> Instant {
-        self.deadline
+        *self.deadline.lock().unwrap()
+    }
+
+    /// Moves the deadline earlier, never later (m2-run-code R8: a run's scope narrows to `started` + 5 s).
+    pub fn narrow(&self, deadline: Instant) {
+        let mut d = self.deadline.lock().unwrap();
+        *d = (*d).min(deadline);
     }
 
     /// The value of [`SCOPE_KEY`] that marks this request's downstream requests.
@@ -1134,7 +1148,7 @@ impl SynthState {
         let call = matches!(&message, Message::Request { method, .. } if method == "tools/call");
         let now = Instant::now();
         let charged = owner.filter(|o| {
-            let ended = !cancel && (now >= o.deadline || o.tripped() || o.abandoned());
+            let ended = !cancel && (now >= o.deadline() || o.tripped() || o.abandoned());
             // A tools/call needs room for itself and its possible cancellation, which then always fits.
             let fits = reserved || o.room() >= if call { 2 } else { 1 };
             if !ended && !fits {
@@ -1178,7 +1192,7 @@ impl SynthState {
         let deadline = if cancel {
             now + WRITE_DEADLINE
         } else {
-            owner.deadline
+            owner.deadline()
         };
         let line = match tag {
             Some(_) => serde_json::to_vec(&value).ok()?,
@@ -1293,9 +1307,9 @@ async fn synth_inbound_lines<R: AsyncRead + Unpin>(
                     if let Some(r) = &active {
                         r.charge(bytes);
                     }
-                    let accepted = active
-                        .clone()
-                        .filter(|r| Instant::now() < r.deadline && !r.tripped() && !r.abandoned());
+                    let accepted = active.clone().filter(|r| {
+                        Instant::now() < r.deadline() && !r.tripped() && !r.abandoned()
+                    });
                     match accepted {
                         Some(r) => {
                             if let Some((_, true)) = flight.remove(&key) {

@@ -1,0 +1,71 @@
+{
+  "name": "active-oversize",
+  "purpose": "An oversize frame header during the run: cancel{violation}, then core exit without a result.",
+  "phase": "active",
+  "allow": [
+    "echo"
+  ],
+  "host": {
+    "code": "// G echo (m2-run-code spec R1): calls the allowed synth/echo once; its result is the completion value.\ntools.call(\"synth\", \"echo\", { message: \"synthetic\" });\n"
+  },
+  "frames": [
+    {
+      "from": "core",
+      "json": {
+        "type": "hello",
+        "relay_version": 1,
+        "ipc_version": 2
+      },
+      "gateway": "accept"
+    },
+    {
+      "from": "gateway",
+      "run": true,
+      "json": {
+        "type": "run",
+        "relay_version": 1,
+        "code": "// G echo (m2-run-code spec R1): calls the allowed synth/echo once; its result is the completion value.\ntools.call(\"synth\", \"echo\", { message: \"synthetic\" });\n",
+        "announced": [
+          {
+            "server_id": "synth",
+            "tool_id": "echo"
+          },
+          {
+            "server_id": "__codemode__",
+            "tool_id": "search_tools"
+          },
+          {
+            "server_id": "__codemode__",
+            "tool_id": "get_tool_definition"
+          }
+        ]
+      },
+      "core": "accept"
+    },
+    {
+      "from": "core",
+      "json": {
+        "type": "started"
+      },
+      "gateway": "accept"
+    },
+    {
+      "from": "core",
+      "declared": 1114113,
+      "gateway": "violation"
+    },
+    {
+      "from": "gateway",
+      "json": {
+        "type": "cancel",
+        "reason": "violation"
+      },
+      "core": "accept"
+    }
+  ],
+  "expected": {
+    "host_error": "VerificationFailed",
+    "run": false,
+    "terminated": false
+  }
+}

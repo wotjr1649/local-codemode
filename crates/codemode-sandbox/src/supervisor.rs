@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use codemode_protocol::{
     CallOutcome, CancelReason, Cleanup, ErrorBody, ErrorCode, FrameReader, HostSession, Json,
-    Message, NATIVE_FIXTURES, Payload, Profile, RunId, Side, Stage, WireError, decode, limits,
+    Limit, LimitKind, Message, NATIVE_FIXTURES, Payload, Profile, RunId, Side, Stage, WireError,
+    decode, limits,
 };
 
 use crate::{Capability, HostInfo, Policy, SandboxError, admit};
@@ -301,6 +302,11 @@ pub trait Backend {
     fn reaped(&mut self, _run_id: &RunId, cleanup: Cleanup) -> Cleanup {
         cleanup
     }
+    /// The output pump limit that woke a bridged read with QuotaExceeded or ended supervision: which stream crossed
+    /// and its byte count (m2-run-code spec R4). None when no pump crossed.
+    fn output_limit(&mut self, _process: &Self::Process) -> Option<Limit> {
+        None
+    }
 }
 
 #[derive(Debug)]
@@ -367,9 +373,24 @@ impl<P> ReadyWorker<'_, P> {
 /// [`Sandbox::run_bridged`]의 도구 호출 처리(run-code-slice spec §4). 인가 입력은 server_id·tool_id뿐이라 annotations·
 /// 도구 출력·Worker 표시는 서명 수준에서 권한에 닿지 못한다.
 pub trait Broker {
+    /// True when `dispatch` forwards the call to a peer that may still answer not_dispatched (the relay broker); the
+    /// Sandbox then marks the call forwarded instead of dispatched (m2-run-code spec R6).
+    const FORWARDS: bool;
     fn authorize(&self, server_id: &str, tool_id: &str) -> bool;
-    /// 인가된 호출을 실행한다. Sandbox가 `mark_dispatched` 뒤에만 부른다.
-    fn dispatch(&mut self, server_id: &str, tool_id: &str, arguments: &Json) -> CallOutcome;
+    /// Runs an authorized call after `mark_dispatched` or `mark_forwarded`, given the remaining run time. None means
+    /// a stop abandoned the call: no completion is recorded and the stop cause picks the Cancel path.
+    fn dispatch(
+        &mut self,
+        server_id: &str,
+        tool_id: &str,
+        arguments: &Json,
+        remaining: Duration,
+    ) -> Option<CallOutcome>;
+    /// The recorded R10 stop cause as the Worker Cancel reason, kept by the broker's precedence (violation overrides,
+    /// otherwise the first cause). None means no cause: a console signal, then the own deadline, apply.
+    fn stop_cause(&self) -> Option<CancelReason> {
+        None
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -403,7 +424,11 @@ pub struct Sandbox<B> {
 }
 
 fn error(code: ErrorCode, stage: Stage) -> SandboxError {
-    SandboxError { code, stage }
+    SandboxError {
+        code,
+        stage,
+        limit: None,
+    }
 }
 
 /// 실행 중 Host 쪽 원인. message는 고정 문구나 WireError 요약뿐이다.
@@ -412,6 +437,32 @@ fn running(code: ErrorCode, message: &str) -> ErrorBody {
         code,
         stage: Stage::Running,
         message: message.to_owned(),
+        limit: None,
+    }
+}
+
+/// Records a stop cause in the session (m2-run-code spec R10), a violation's failure included, and returns the run
+/// outcome it selects.
+fn record_stop(session: &mut HostSession, reason: CancelReason) -> RunOutcome {
+    session.stopped(reason);
+    match reason {
+        CancelReason::Deadline => RunOutcome::TimedOut,
+        CancelReason::Violation => {
+            session.fail(running(ErrorCode::VerificationFailed, "relay violation"));
+            RunOutcome::Cancelled
+        }
+        _ => RunOutcome::Cancelled,
+    }
+}
+
+/// A Worker output cap crossed (ipc-protocol §3), with the crossing detail when it is known.
+fn output_exceeded(limit: Option<Limit>) -> ErrorBody {
+    ErrorBody {
+        limit,
+        ..running(
+            ErrorCode::ResourceLimitExceeded,
+            "worker output budget exceeded",
+        )
     }
 }
 
@@ -538,12 +589,7 @@ impl<B: Backend> Sandbox<B> {
     ) -> Result<IsolatedWorker<B::Process>, SandboxError> {
         // 둘 이상 준비한 경우에도 살아 있는 Worker가 한도면 Worker를 만들기 전에 거부한다.
         self.admit_worker(&prepared.policy, Stage::Bootstrapping)?;
-        if self.prepare_expired(prepared.validated_at, prepared.policy) {
-            return Err(error(
-                ErrorCode::ResourceLimitExceeded,
-                Stage::Bootstrapping,
-            ));
-        }
+        self.prepare_expired(prepared.validated_at, prepared.policy, Stage::Bootstrapping)?;
         // plan §2-26 a: 콘솔 제어 신호 뒤에는 새 Worker를 만들지 않는다.
         if !self.backend.enter(&prepared.run_id, Phase::Starting) {
             return Err(error(SIGNAL_ABORT, Stage::Bootstrapping));
@@ -582,8 +628,24 @@ impl<B: Backend> Sandbox<B> {
         Ok(())
     }
 
-    fn prepare_expired(&mut self, validated_at: Duration, policy: Policy) -> bool {
-        self.backend.now().saturating_sub(validated_at) > policy.deadlines().prepare
+    /// The preparation deadline, with the `prepare_time` detail in milliseconds since validation (m2-run-code spec R4).
+    fn prepare_expired(
+        &mut self,
+        validated_at: Duration,
+        policy: Policy,
+        stage: Stage,
+    ) -> Result<(), SandboxError> {
+        let spent = self.backend.now().saturating_sub(validated_at);
+        if spent <= policy.deadlines().prepare {
+            return Ok(());
+        }
+        Err(SandboxError {
+            limit: Some(Limit {
+                kind: LimitKind::PrepareTime,
+                observed: spent.as_millis().min(u128::from(Limit::MAX_OBSERVED)) as u64,
+            }),
+            ..error(ErrorCode::ResourceLimitExceeded, stage)
+        })
     }
 
     /// Worker Hello·결과를 읽을 FrameReader. 한 번만 받을 수 있고 길이·누계는 protocol이 검사한다.
@@ -609,9 +671,7 @@ impl<B: Backend> Sandbox<B> {
         }
         let seen = self.backend.observe(&worker.process);
         // 관측이 끝난 시점까지 준비 deadline 안이어야 한다.
-        if self.prepare_expired(worker.validated_at, worker.policy) {
-            return Err(error(ErrorCode::ResourceLimitExceeded, Stage::Ready));
-        }
+        self.prepare_expired(worker.validated_at, worker.policy, Stage::Ready)?;
         if !seen.alive {
             return Err(error(ErrorCode::WorkerTerminated, Stage::Ready));
         }
@@ -674,24 +734,38 @@ impl<B: Backend> Sandbox<B> {
         if self.backend.now().saturating_sub(started) > deadline {
             outcome = RunOutcome::TimedOut;
         }
+        // m2-run-code spec R10: a recorded relay cause, else a console signal (user), else the own deadline.
+        let cause = broker
+            .stop_cause()
+            .or_else(|| self.backend.signalled().then_some(CancelReason::User));
+        // A cause recorded as supervision returned on its own still decides the run. The Worker has ended, so no
+        // Cancel frame is sent.
+        let stopped = match (outcome, cause) {
+            (RunOutcome::Finished | RunOutcome::WorkerTerminated, Some(reason)) => {
+                Some(record_stop(session, reason))
+            }
+            _ => None,
+        };
         if outcome == RunOutcome::WorkerTerminated {
-            session.fail(running(
-                ErrorCode::WorkerTerminated,
-                "worker stopped by supervision",
-            ));
+            session.fail(match self.backend.output_limit(&worker.process) {
+                Some(limit) => output_exceeded(Some(limit)),
+                None => running(ErrorCode::WorkerTerminated, "worker stopped by supervision"),
+            });
         }
-        let user = outcome == RunOutcome::TimedOut && self.backend.signalled();
-        Ok(self.cancel_if_due(worker, session, outcome, started, user))
+        Ok(match stopped {
+            Some(outcome) => outcome,
+            None => self.cancel_if_due(worker, session, outcome, started, cause),
+        })
     }
 
     /// run_bridged의 중계. None은 terminal 메시지나 EOF까지 받았다는 뜻이다(감독이 종료를 기다린다). Some은 그 결과로
     /// 바로 끝낸다: TimedOut(deadline·신호)은 Cancel 경로, WorkerTerminated는 session에 원인을 남긴 위반이다.
-    fn relay(
+    fn relay<Br: Broker>(
         &mut self,
         worker: &mut IsolatedWorker<B::Process>,
         session: &mut HostSession,
         frames: &mut FrameReader<impl Read>,
-        broker: &mut impl Broker,
+        broker: &mut Br,
         started: Duration,
         deadline: Duration,
     ) -> Option<RunOutcome> {
@@ -699,6 +773,7 @@ impl<B: Backend> Sandbox<B> {
             // backend의 출력은 실행 deadline까지만 기다린다(TimedOut).
             let read = frames.read_frame();
             if self.backend.signalled()
+                || broker.stop_cause().is_some()
                 || self.backend.now().saturating_sub(started) > deadline
                 || read == Err(WireError::Io(io::ErrorKind::TimedOut))
             {
@@ -712,12 +787,14 @@ impl<B: Backend> Sandbox<B> {
                 Ok(Some(Ok(envelope))) => envelope,
                 // 중계 읽기가 출력 예산 위반으로 깼다(Backend::bridge). 결과/진단 누계 초과는 즉시 실패다(ipc-protocol §3).
                 Err(WireError::Io(io::ErrorKind::QuotaExceeded)) => {
-                    let exceeded = "worker output budget exceeded";
-                    session.fail(running(ErrorCode::ResourceLimitExceeded, exceeded));
+                    session.fail(output_exceeded(self.backend.output_limit(&worker.process)));
                     return Some(RunOutcome::WorkerTerminated);
                 }
                 Ok(Some(Err(e))) | Err(e) => {
-                    session.fail(running(e.code(), &e.to_string()));
+                    session.fail(ErrorBody {
+                        limit: frames.limit(),
+                        ..running(e.code(), &e.to_string())
+                    });
                     return Some(RunOutcome::WorkerTerminated);
                 }
             };
@@ -745,11 +822,22 @@ impl<B: Backend> Sandbox<B> {
                     ErrorCode::AuthorizationDenied,
                     "tool not authorized",
                 ))
-            } else if session.mark_dispatched(call_id).is_ok() {
-                broker.dispatch(&server_id, &tool_id, &arguments)
             } else {
-                session.fail(running(ErrorCode::VerificationFailed, "dispatch refused"));
-                return Some(RunOutcome::WorkerTerminated);
+                let marked = if Br::FORWARDS {
+                    session.mark_forwarded(call_id)
+                } else {
+                    session.mark_dispatched(call_id)
+                };
+                if marked.is_err() {
+                    session.fail(running(ErrorCode::VerificationFailed, "dispatch refused"));
+                    return Some(RunOutcome::WorkerTerminated);
+                }
+                let remaining = deadline.saturating_sub(self.backend.now().saturating_sub(started));
+                match broker.dispatch(&server_id, &tool_id, &arguments, remaining) {
+                    Some(outcome) => outcome,
+                    // A stop abandoned the call: no completion is recorded.
+                    None => return Some(RunOutcome::TimedOut),
+                }
             };
             match session.tool_result(call_id, outcome) {
                 Ok(Some(frame)) if self.backend.write(&mut worker.process, &frame) => {}
@@ -841,27 +929,27 @@ impl<B: Backend> Sandbox<B> {
             outcome = RunOutcome::TimedOut;
         }
         // running에서 받은 신호는 기존 user Cancel 경로로 넘긴다(plan §2-26 a).
-        let user = outcome == RunOutcome::TimedOut && self.backend.signalled();
+        let user = self.backend.signalled().then_some(CancelReason::User);
         self.cancel_if_due(run.worker, session, outcome, run.started, user)
     }
 
-    /// plan §2-20 h: 실행 deadline(TimedOut)이면 session의 Cancel 프레임 하나를 보내고 유예 안 자체 종료를 기다린다.
-    /// user면 Host 취소(user)다. 감독 위반·출력 초과·crash·정상 종료는 Cancel 없이 바로 정지 순서로 간다.
+    /// Plan §2-20 h: on a stop (TimedOut) sends the session's one Cancel frame and waits for the Worker's own exit
+    /// within the grace. The Cancel reason is the stop cause (m2-run-code spec R10), or deadline when none was
+    /// recorded. The cause is recorded in the session even when no Cancel frame can be produced any more (after a
+    /// terminal message), and a violation is recorded before the stop sequence. Supervision violations, output
+    /// overruns, crashes and normal ends go straight to the stop sequence without a Cancel.
     fn cancel_if_due(
         &mut self,
         worker: &mut IsolatedWorker<B::Process>,
         session: &mut HostSession,
         outcome: RunOutcome,
         started: Duration,
-        user: bool,
+        cause: Option<CancelReason>,
     ) -> RunOutcome {
         if outcome != RunOutcome::TimedOut {
             return outcome;
         }
-        let (reason, outcome) = match user {
-            true => (CancelReason::User, RunOutcome::Cancelled),
-            false => (CancelReason::Deadline, RunOutcome::TimedOut),
-        };
+        let reason = cause.unwrap_or(CancelReason::Deadline);
         let at = self.backend.now();
         let self_exit = session.cancel(reason).ok().and_then(|frame| {
             self.backend
@@ -874,7 +962,7 @@ impl<B: Backend> Sandbox<B> {
             self_exit: self_exit == Some(true),
         };
         worker.cancel = Some((record, at));
-        outcome
+        record_stop(session, reason)
     }
 
     /// Ready 확정과 Start 프레임 생성. 성공하면 Worker를 사용됨으로 표시한다.
@@ -925,7 +1013,7 @@ impl<B: Backend> Sandbox<B> {
             outcome = RunOutcome::TimedOut;
         }
         // running에서 받은 콘솔 제어 신호(대기가 깨어 TimedOut)는 기존 user Cancel 경로로 넘긴다(plan §2-26 a).
-        let user = user.is_some() || (outcome == RunOutcome::TimedOut && self.backend.signalled());
+        let user = (user.is_some() || self.backend.signalled()).then_some(CancelReason::User);
         Ok(self.cancel_if_due(worker, session, outcome, started, user))
     }
 

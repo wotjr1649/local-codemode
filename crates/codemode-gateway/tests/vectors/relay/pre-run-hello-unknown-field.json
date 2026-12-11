@@ -1,0 +1,28 @@
+{
+  "name": "pre-run-hello-unknown-field",
+  "purpose": "A hello with a field outside the frame. The Gateway terminates the core; no run is written.",
+  "phase": "pre-run",
+  "allow": [
+    "echo"
+  ],
+  "host": {
+    "code": "// G echo (m2-run-code spec R1): calls the allowed synth/echo once; its result is the completion value.\ntools.call(\"synth\", \"echo\", { message: \"synthetic\" });\n"
+  },
+  "frames": [
+    {
+      "from": "core",
+      "json": {
+        "type": "hello",
+        "relay_version": 1,
+        "ipc_version": 2,
+        "extra": 1
+      },
+      "gateway": "fault"
+    }
+  ],
+  "expected": {
+    "host_error": "VerificationFailed",
+    "run": false,
+    "terminated": true
+  }
+}

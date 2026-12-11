@@ -522,6 +522,8 @@ function Get-Passed([string]$Text) {
     }
     $n
 }
+# m2-run-code R14: exactly one selected test ran and passed; 0 selected tests or any failure is false.
+function Test-OneTestPassed([string]$Text) { $Text -cmatch '(?m)^test result: ok\. 1 passed;' -and $Text -cnotmatch 'test result: FAILED' }
 function Invoke-Cargo([string]$Name, [int]$Seconds, [string[]]$Cmd, [switch]$Tests) {
     # 점검 이름에 파일 이름으로 쓸 수 없는 문자(C-20의 '::' 등)가 있으면 '-'로 바꾼다.
     $r = Invoke-Job $Seconds (@('cargo', '+1.100.1') + $Cmd) (StepFile (($Name -replace '[\\/:*?"<>|]', '-') + '.txt'))
@@ -648,6 +650,13 @@ function Step-Cases {
     $echo = Invoke-Job 60 @($CliRel, 'run-code', '--code', "$Fixtures/run-code/echo.js") (StepFile 'c17-echo-prerow.json')
     $e = Find-Json $echo.Text 'status'
     Add-Check 'C-17 echo before the row: rejected MissingCapability Probed, exit 1' ($e -and $echo.Code -eq 1 -and $e.status -ceq 'rejected' -and (Get-Path $e 'error', 'code') -ceq 'MissingCapability' -and (Get-Path $e 'error', 'stage') -ceq 'Probed')
+    # Stop before the Gateway check if a row could match: with a matching row its g-echo would reach a Worker.
+    if (Test-AnyFail) { return }
+    # m2-run-code R14: the Gateway pre-row refusal (native_g pre_row_refusal sends g-echo and expects MissingCapability Probed, no Worker).
+    # It builds the Release Gateway test binary under target/gateway only and never rebuilds the core images of build.
+    $gwArgs = @('cargo', '+1.100.1', 'test', '--locked', '--manifest-path', 'crates/codemode-gateway/Cargo.toml', '--target', $Triple, '--target-dir', 'target/gateway', '--release', '--test', 'native_g', '--', '--ignored', '--exact', 'pre_row_refusal')
+    $gwRefusal = Invoke-Job 900 $gwArgs (StepFile 'gateway-pre-row-refusal.txt')
+    Add-Check 'Gateway pre_row_refusal before the row: exit 0 and "test result: ok. 1 passed"' ($gwRefusal.Code -eq 0 -and (Test-OneTestPassed $gwRefusal.Text)) "exit=$($gwRefusal.Code)"
     if (Test-AnyFail) { return }
     $script:BuildKey = $key
     foreach ($c in $Cases) {
@@ -961,6 +970,11 @@ function Invoke-SelfTest {
         foreach ($bad in '', 'abc', '20261210T051234Z-ABC1234', '20261210T051234Z-abc123', '20261210T051234Z-abc12345', '20261210t051234z-abc1234', "20261210T051234Z-abc1234$LF", '..\20261210T051234Z-abc1234') {
             Assert-That "-Run: rejects '$($bad.Replace($LF, '\n'))'" (-not (Test-RunId $bad))
         }
+
+        # Gateway pre-row refusal output (m2-run-code R14)
+        Assert-That 'pre_row_refusal: "test result: ok. 1 passed" is accepted' (Test-OneTestPassed "running 1 test${LF}test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out; finished in 1.00s")
+        Assert-That 'pre_row_refusal: 0 selected tests is refused' (-not (Test-OneTestPassed "running 0 tests${LF}test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 0.00s"))
+        Assert-That 'pre_row_refusal: a failed test is refused' (-not (Test-OneTestPassed "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 9 filtered out; finished in 1.00s"))
 
         # UTF-8 바이트 순 정렬·중복 제거(U+FF5E는 EF BD 9E, U+1F600은 F0 9F 98 80이라 UTF-16 순서와 반대다)
         $wide = [string][char]0xFF5E

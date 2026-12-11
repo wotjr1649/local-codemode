@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use codemode_gateway::record::{
     Code, CodeCounts, HostCategory, JobResult, Method, MethodCounts, Record, RecordError, Revision,
-    WRITE_FAILED_LINE, Writer, client_version, failure_line, read, runs_dir, valid_version,
+    WRITE_FAILED_LINE, Writer, client_version, failure_line, read, records_dir, valid_version,
     write_at,
 };
 use codemode_gateway::settings::Mode;
@@ -32,7 +32,7 @@ impl TestRoot {
         TestRoot(p)
     }
     fn runs(&self) -> PathBuf {
-        runs_dir(&self.0)
+        records_dir(&self.0)
     }
 }
 impl Drop for TestRoot {
@@ -281,20 +281,59 @@ fn strict_reader_rejects_schema_deviations() {
 }
 
 #[test]
+fn records_go_to_the_new_location_and_the_old_one_is_left_alone() {
+    let t = TestRoot::new("record-location");
+    let legacy = t.0.join(".local").join("runs").join("gateway");
+    fs::create_dir_all(&legacy).unwrap();
+    fs::write(legacy.join("20990101T000000000Z-1.json"), "planted").unwrap();
+    let p = write_at(&t.0, &base(), at(1), 1).unwrap();
+    assert_eq!(
+        p.parent().unwrap(),
+        t.0.join(".local").join("gateway").join("records")
+    );
+    assert_eq!(fs::read_dir(&legacy).unwrap().count(), 1);
+    assert_eq!(
+        fs::read(legacy.join("20990101T000000000Z-1.json")).unwrap(),
+        b"planted"
+    );
+
+    // A root without the old directory gets none.
+    let t = TestRoot::new("record-location-fresh");
+    write_at(&t.0, &base(), at(1), 1).unwrap();
+    assert!(!t.0.join(".local").join("runs").exists());
+}
+
+#[test]
 fn write_failures_return_an_error_and_leave_nothing() {
-    // .local/runs is a regular file.
+    // .local/gateway is a regular file.
     let t = TestRoot::new("record-fail-file");
-    fs::write(t.0.join(".local").join("runs"), "x").unwrap();
+    fs::write(t.0.join(".local").join("gateway"), "x").unwrap();
     assert_eq!(write_at(&t.0, &base(), at(1), 1), Err(RecordError::Io));
 
-    // .local/runs is a junction (reparse point): refused, and nothing is written through it.
+    // .local/gateway/records is a regular file.
+    let t = TestRoot::new("record-fail-records-file");
+    fs::create_dir_all(t.0.join(".local").join("gateway")).unwrap();
+    fs::write(t.0.join(".local").join("gateway").join("records"), "x").unwrap();
+    assert_eq!(write_at(&t.0, &base(), at(1), 1), Err(RecordError::Io));
+
+    // .local/gateway/records is a junction: refused, and nothing is written through it.
+    let t = TestRoot::new("record-fail-records-junction");
+    let real = t.0.join("real");
+    fs::create_dir_all(&real).unwrap();
+    fs::create_dir_all(t.0.join(".local").join("gateway")).unwrap();
+    junction(&t.0.join(".local").join("gateway").join("records"), &real);
+    assert_eq!(write_at(&t.0, &base(), at(1), 1), Err(RecordError::Link));
+    assert_eq!(fs::read_dir(&real).unwrap().count(), 0);
+    fs::remove_dir(t.0.join(".local").join("gateway").join("records")).unwrap();
+
+    // .local/gateway is a junction (reparse point): refused, and nothing is written through it.
     let t = TestRoot::new("record-fail-junction");
     let real = t.0.join("real");
     fs::create_dir_all(&real).unwrap();
-    junction(&t.0.join(".local").join("runs"), &real);
+    junction(&t.0.join(".local").join("gateway"), &real);
     assert_eq!(write_at(&t.0, &base(), at(1), 1), Err(RecordError::Link));
     assert_eq!(fs::read_dir(&real).unwrap().count(), 0);
-    fs::remove_dir(t.0.join(".local").join("runs")).unwrap();
+    fs::remove_dir(t.0.join(".local").join("gateway")).unwrap();
 
     // The same name twice is refused, and the first file is kept.
     let t = TestRoot::new("record-fail-twice");

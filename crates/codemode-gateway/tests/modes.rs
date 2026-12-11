@@ -334,9 +334,11 @@ async fn denial_is_indistinguishable_on_every_route() {
             json!({"server_id": "synth", "tool_id": "echo"}),
         )
         .await;
+    // m2-run-code R7: the definition carries its TS declaration.
     assert_eq!(
         found["result"]["structuredContent"],
-        json!({"server_id": "synth", "tool_id": "echo", "description": "echo tool", "input_schema": {"type": "object"}})
+        json!({"server_id": "synth", "tool_id": "echo", "description": "echo tool", "input_schema": {"type": "object"},
+            "ts": "/**\n * echo tool\n */\ntype Input = {};"})
     );
     assert_eq!(
         found["result"]["content"][0]["text"],
@@ -538,8 +540,10 @@ async fn identity_is_checked_before_the_guards_busy() {
     h.close().await;
 }
 
+/// m2-run-code R9: the Gateway checks come first; with no core to start the run is refused before any downstream
+/// send (the relay itself is covered in run_code.rs).
 #[tokio::test]
-async fn run_code_is_unavailable_before_and_after_synth_starts() {
+async fn run_code_checks_input_and_needs_a_core() {
     let mut g = session(
         Mode::G,
         Rev::Legacy,
@@ -550,7 +554,7 @@ async fn run_code_is_unavailable_before_and_after_synth_starts() {
     let run = |code: Value| json!({"code": code, "input": {"a": [1]}});
     assert!(is_state(
         &g.call("run_code", run(json!("1+1"))).await,
-        "UnsupportedFeature",
+        "VerificationFailed",
         None
     ));
     assert_eq!((g.starts(), g.sent()), (0, [0; 3]));
@@ -558,7 +562,7 @@ async fn run_code_is_unavailable_before_and_after_synth_starts() {
     assert_eq!((g.starts(), g.sent()), (1, [1, 0, 0]));
     assert!(is_state(
         &g.call("run_code", run(json!("1+1"))).await,
-        "UnsupportedFeature",
+        "VerificationFailed",
         None
     ));
     assert!(is_state(

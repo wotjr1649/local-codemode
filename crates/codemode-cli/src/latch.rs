@@ -16,6 +16,10 @@ pub const LATCH: &str = "cleanup-uncertain";
 /// lifecycle-fault 표본 잠금 접두사. 뒤에 RUN_ID나 `ctl-<표본 번호>`가 온다.
 pub const SAMPLE_PREFIX: &str = "cleanup-uncertain.lf-";
 
+/// The relay core's run lock (m2-run-code spec R10): `cleanup-uncertain.relay-<RUN_ID>`, written before spawn and
+/// deleted only by its own core after a verified cleanup, otherwise only by the owner.
+pub const RELAY_PREFIX: &str = "cleanup-uncertain.relay-";
+
 /// reparse point 자체를 연다(따라가지 않는다).
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
@@ -53,6 +57,75 @@ pub fn current() -> Option<Vec<String>> {
         |e| Some(vec![format!("unreadable:{:?}", e.kind())]),
         |dir| latched(&dir),
     )
+}
+
+pub fn run_lock_name(run_id: &str) -> String {
+    format!("{RELAY_PREFIX}{run_id}")
+}
+
+/// Writes the run lock with the writing core's bound identity: `RUN_ID\tUnknown\tTIME\tPID\tCREATION_TIME\n`, no
+/// path, account or SID; `Dir` does not follow a reparse point and syncs the file.
+pub fn write_run_lock(
+    store: &mut impl Store,
+    run_id: &str,
+    pid: u32,
+    created: u64,
+) -> io::Result<()> {
+    let line = format!("{run_id}\tUnknown\t{}\t{pid}\t{created}\n", now());
+    store.append(&run_lock_name(run_id), &line)
+}
+
+/// The owner state doctor reports for a run lock (m2-run-code spec R10).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OwnerState {
+    /// A process with the lock's process ID and creation time runs.
+    Live,
+    /// None does, and the lookup succeeded.
+    Ended,
+    /// A malformed or unreadable line, a lookup error, or anything else.
+    Unproven,
+}
+
+impl OwnerState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Live => "live",
+            Self::Ended => "ended",
+            Self::Unproven => "unproven",
+        }
+    }
+}
+
+/// The owner state of the run lock of run_id with content text. lookup(pid) is the creation time of the running
+/// process with that ID, None when none runs. Reading never deletes anything.
+pub fn relay_owner_state(
+    run_id: &str,
+    text: &str,
+    lookup: impl FnOnce(u32) -> io::Result<Option<u64>>,
+) -> OwnerState {
+    let fields: Vec<&str> = text
+        .strip_suffix('\n')
+        .unwrap_or("\n")
+        .split('\t')
+        .collect();
+    let [id, "Unknown", secs, pid, created] = fields.as_slice() else {
+        return OwnerState::Unproven;
+    };
+    let (Ok(_), Ok(pid), Ok(created)) = (
+        secs.parse::<u64>(),
+        pid.parse::<u32>(),
+        created.parse::<u64>(),
+    ) else {
+        return OwnerState::Unproven;
+    };
+    if *id != run_id {
+        return OwnerState::Unproven;
+    }
+    match lookup(pid) {
+        Ok(Some(running)) if running == created => OwnerState::Live,
+        Ok(_) => OwnerState::Ended,
+        Err(_) => OwnerState::Unproven,
+    }
 }
 
 /// 덧붙일 한 줄: `ID\tRANK\tUNIX_SECONDS\n`. ID는 run ID(hex)나 `ctl-<n>`, RANK는 Failed·Unknown이다.
@@ -268,6 +341,66 @@ pub mod tests {
         store.append(&name, &line(RUN, "Failed", 6)).unwrap();
         assert!(!release(&mut store, &name, &ours));
         assert!(store.files.contains_key(&name));
+    }
+
+    /// m2-run-code spec R10: the run lock carries the run ID, Unknown, a time, the process ID and creation time only,
+    /// and blocks like every lock name.
+    #[test]
+    fn run_lock_line_holds_the_bound_identity_and_blocks() {
+        let mut store = Mem::default();
+        write_run_lock(&mut store, RUN, 1234, 5678).unwrap();
+        let name = run_lock_name(RUN);
+        assert_eq!(name, format!("cleanup-uncertain.relay-{RUN}"));
+        let fields: Vec<&str> = store.files[&name].trim_end().split('\t').collect();
+        assert_eq!(fields.len(), 5);
+        assert_eq!(
+            [fields[0], fields[1], fields[3], fields[4]],
+            [RUN, "Unknown", "1234", "5678"]
+        );
+        assert_eq!(latched(&store), Some(vec![name]));
+    }
+
+    /// AC-13: an active or unproven owner is never reported ended; ended needs a successful lookup without that
+    /// identity. The state is read only.
+    #[test]
+    fn relay_owner_state_needs_an_ended_identity() {
+        let line = format!("{RUN}\tUnknown\t5\t1234\t5678\n");
+        let running = |created| {
+            move |pid: u32| -> io::Result<Option<u64>> {
+                assert_eq!(pid, 1234);
+                Ok(Some(created))
+            }
+        };
+        assert_eq!(
+            relay_owner_state(RUN, &line, running(5678)),
+            OwnerState::Live
+        );
+        // The process ID was reused by another process.
+        assert_eq!(relay_owner_state(RUN, &line, running(9)), OwnerState::Ended);
+        assert_eq!(
+            relay_owner_state(RUN, &line, |_| Ok(None)),
+            OwnerState::Ended
+        );
+        let error = |_| Err(io::ErrorKind::PermissionDenied.into());
+        assert_eq!(relay_owner_state(RUN, &line, error), OwnerState::Unproven);
+        let never =
+            |_: u32| -> io::Result<Option<u64>> { panic!("no lookup for a malformed line") };
+        for bad in [
+            String::new(),
+            format!("{RUN}\tUnknown\t5\t1234\t5678"),
+            format!("{RUN}\tUnknown\t5\t1234\n"),
+            format!("{RUN}\tFailed\t5\t1234\t5678\n"),
+            format!("{RUN}\tUnknown\tx\t1234\t5678\n"),
+            format!("{RUN}\tUnknown\t5\t-1\t5678\n"),
+            "ffffffffffffffffffffffffffffffff\tUnknown\t5\t1234\t5678\n".to_owned(),
+            format!("{line}{line}"),
+        ] {
+            assert_eq!(
+                relay_owner_state(RUN, &bad, never),
+                OwnerState::Unproven,
+                "{bad:?}"
+            );
+        }
     }
 
     /// 주 잠금 덧붙이기가 성공한 뒤에만 표본 잠금을 지운다. 실패하면 아무것도 지우지 않는다.

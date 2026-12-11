@@ -1,0 +1,114 @@
+{
+  "name": "active-second-call",
+  "purpose": "A second tool_call while the first waits for synth: a violation; no tool_result is written.",
+  "phase": "active",
+  "allow": [
+    "slow"
+  ],
+  "host": {
+    "code": "// G echo (m2-run-code spec R1): calls the allowed synth/echo once; its result is the completion value.\ntools.call(\"synth\", \"echo\", { message: \"synthetic\" });\n"
+  },
+  "frames": [
+    {
+      "from": "core",
+      "json": {
+        "type": "hello",
+        "relay_version": 1,
+        "ipc_version": 2
+      },
+      "gateway": "accept"
+    },
+    {
+      "from": "gateway",
+      "run": true,
+      "json": {
+        "type": "run",
+        "relay_version": 1,
+        "code": "// G echo (m2-run-code spec R1): calls the allowed synth/echo once; its result is the completion value.\ntools.call(\"synth\", \"echo\", { message: \"synthetic\" });\n",
+        "announced": [
+          {
+            "server_id": "synth",
+            "tool_id": "slow"
+          },
+          {
+            "server_id": "__codemode__",
+            "tool_id": "search_tools"
+          },
+          {
+            "server_id": "__codemode__",
+            "tool_id": "get_tool_definition"
+          }
+        ]
+      },
+      "core": "accept"
+    },
+    {
+      "from": "core",
+      "json": {
+        "type": "started"
+      },
+      "gateway": "accept"
+    },
+    {
+      "from": "core",
+      "json": {
+        "type": "tool_call",
+        "call_id": 0,
+        "server_id": "synth",
+        "tool_id": "slow",
+        "arguments": {}
+      },
+      "gateway": "accept"
+    },
+    {
+      "from": "core",
+      "json": {
+        "type": "tool_call",
+        "call_id": 1,
+        "server_id": "synth",
+        "tool_id": "slow",
+        "arguments": {}
+      },
+      "gateway": "violation"
+    },
+    {
+      "from": "gateway",
+      "json": {
+        "type": "cancel",
+        "reason": "violation"
+      },
+      "core": "accept"
+    },
+    {
+      "from": "core",
+      "json": {
+        "type": "result",
+        "execution": {
+          "run_id": "0123456789abcdef0123456789abcdef",
+          "status": "failed",
+          "output": null,
+          "error": {
+            "code": "VerificationFailed",
+            "stage": "Running",
+            "message": "relay violation"
+          },
+          "cleanup": "verified",
+          "calls": [
+            {
+              "call_id": 0,
+              "state": "outcome_unknown",
+              "rpc_error_code": null,
+              "error": null
+            }
+          ]
+        }
+      },
+      "gateway": "accept"
+    }
+  ],
+  "expected": {
+    "host_error": "VerificationFailed",
+    "run": true,
+    "terminated": false
+  }
+}

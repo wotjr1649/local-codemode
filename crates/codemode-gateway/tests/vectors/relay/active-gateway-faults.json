@@ -1,0 +1,135 @@
+{
+  "name": "active-gateway-faults",
+  "purpose": "Gateway frames the Gateway never writes (core verdicts only): unknown cancel reason, a second cancel, an unexpected tool_result, a limit with a code that allows none, and an oversize frame.",
+  "phase": "active",
+  "allow": [],
+  "host": {
+    "code": "1+1"
+  },
+  "frames": [
+    {
+      "from": "core",
+      "json": {
+        "type": "hello",
+        "relay_version": 1,
+        "ipc_version": 2
+      },
+      "gateway": "accept"
+    },
+    {
+      "from": "gateway",
+      "run": true,
+      "json": {
+        "type": "run",
+        "relay_version": 1,
+        "code": "1+1",
+        "announced": [
+          {
+            "server_id": "__codemode__",
+            "tool_id": "search_tools"
+          },
+          {
+            "server_id": "__codemode__",
+            "tool_id": "get_tool_definition"
+          }
+        ]
+      },
+      "core": "rejected:InvalidRequest"
+    },
+    {
+      "from": "gateway",
+      "json": {
+        "type": "cancel",
+        "reason": "later"
+      },
+      "core": "violation",
+      "gateway_side": "none"
+    },
+    {
+      "from": "gateway",
+      "json": {
+        "type": "cancel",
+        "reason": "user"
+      },
+      "core": "accept",
+      "gateway_side": "none"
+    },
+    {
+      "from": "gateway",
+      "json": {
+        "type": "cancel",
+        "reason": "user"
+      },
+      "core": "violation",
+      "gateway_side": "none"
+    },
+    {
+      "from": "gateway",
+      "json": {
+        "type": "tool_result",
+        "call_id": 7,
+        "outcome": {
+          "status": "not_dispatched",
+          "error": {
+            "code": "AuthorizationDenied",
+            "stage": "Running",
+            "message": "The tool is not available."
+          }
+        }
+      },
+      "core": "violation",
+      "gateway_side": "none"
+    },
+    {
+      "from": "gateway",
+      "json": {
+        "type": "tool_result",
+        "call_id": 7,
+        "outcome": {
+          "status": "not_dispatched",
+          "error": {
+            "code": "AuthorizationDenied",
+            "stage": "Running",
+            "message": "m",
+            "limit": {
+              "kind": "downstream_sends",
+              "observed": 33
+            }
+          }
+        }
+      },
+      "core": "violation",
+      "gateway_side": "none"
+    },
+    {
+      "from": "gateway",
+      "declared": 1114113,
+      "core": "violation",
+      "gateway_side": "none"
+    },
+    {
+      "from": "core",
+      "json": {
+        "type": "result",
+        "execution": {
+          "run_id": "0123456789abcdef0123456789abcdef",
+          "status": "rejected",
+          "output": null,
+          "error": {
+            "code": "InvalidRequest",
+            "stage": "Validated",
+            "message": "code is not a reviewed fixture"
+          },
+          "cleanup": "unknown",
+          "calls": []
+        }
+      },
+      "gateway": "accept"
+    }
+  ],
+  "expected": {
+    "host_error": "InvalidRequest",
+    "run": true,
+    "terminated": false
+  }
+}

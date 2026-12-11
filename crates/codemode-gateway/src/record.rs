@@ -16,7 +16,7 @@ use crate::start::{HintResult, expected_client_name};
 pub const MAX_RECORD_BYTES: usize = 16 * 1024;
 pub const INVALID_VERSION: &str = "invalid";
 /// The one stderr line a failed record write may print (R11); it never echoes a path or an OS message.
-pub const WRITE_FAILED_LINE: &str = "codemode-gateway: could not write a run record version under .local/runs/gateway; the last written version, if any, is kept";
+pub const WRITE_FAILED_LINE: &str = "codemode-gateway: could not write a run record version under .local/gateway/records; the last written version, if any, is kept";
 
 static FAILURE_REPORTED: AtomicBool = AtomicBool::new(false);
 
@@ -170,7 +170,7 @@ impl Method {
     }
 }
 
-/// The R8 error codes.
+/// The R8 error codes, plus the `run_code` codes of m2-run-code R9.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Code {
     InvalidRequest,
@@ -183,6 +183,15 @@ pub enum Code {
     ProtocolError,
     DownstreamError,
     UnsupportedFeature,
+    UnsupportedHost,
+    MissingCapability,
+    PolicyNotEnforceable,
+    IsolationSetupFailed,
+    VerificationFailed,
+    WorkerTerminated,
+    CleanupFailed,
+    RuntimeError,
+    Cancelled,
 }
 
 impl Code {
@@ -198,6 +207,15 @@ impl Code {
             "ProtocolError" => Self::ProtocolError,
             "DownstreamError" => Self::DownstreamError,
             "UnsupportedFeature" => Self::UnsupportedFeature,
+            "UnsupportedHost" => Self::UnsupportedHost,
+            "MissingCapability" => Self::MissingCapability,
+            "PolicyNotEnforceable" => Self::PolicyNotEnforceable,
+            "IsolationSetupFailed" => Self::IsolationSetupFailed,
+            "VerificationFailed" => Self::VerificationFailed,
+            "WorkerTerminated" => Self::WorkerTerminated,
+            "CleanupFailed" => Self::CleanupFailed,
+            "RuntimeError" => Self::RuntimeError,
+            "Cancelled" => Self::Cancelled,
             _ => return None,
         })
     }
@@ -228,6 +246,15 @@ pub struct CodeCounts {
     pub protocol_error: u64,
     pub downstream_error: u64,
     pub unsupported_feature: u64,
+    pub unsupported_host: u64,
+    pub missing_capability: u64,
+    pub policy_not_enforceable: u64,
+    pub isolation_setup_failed: u64,
+    pub verification_failed: u64,
+    pub worker_terminated: u64,
+    pub cleanup_failed: u64,
+    pub runtime_error: u64,
+    pub cancelled: u64,
 }
 
 /// Client version: kept only when it matches [0-9][0-9A-Za-z.+-]{0,31}.
@@ -331,6 +358,15 @@ impl Record {
             Code::ProtocolError => &mut c.protocol_error,
             Code::DownstreamError => &mut c.downstream_error,
             Code::UnsupportedFeature => &mut c.unsupported_feature,
+            Code::UnsupportedHost => &mut c.unsupported_host,
+            Code::MissingCapability => &mut c.missing_capability,
+            Code::PolicyNotEnforceable => &mut c.policy_not_enforceable,
+            Code::IsolationSetupFailed => &mut c.isolation_setup_failed,
+            Code::VerificationFailed => &mut c.verification_failed,
+            Code::WorkerTerminated => &mut c.worker_terminated,
+            Code::CleanupFailed => &mut c.cleanup_failed,
+            Code::RuntimeError => &mut c.runtime_error,
+            Code::Cancelled => &mut c.cancelled,
         };
         *n = n.saturating_add(1);
     }
@@ -404,8 +440,13 @@ pub fn read(path: &Path) -> Option<Record> {
     Record::parse(&read_capped(path)?)
 }
 
-pub fn runs_dir(root: &Path) -> PathBuf {
-    root.join(".local").join("runs").join("gateway")
+/// The components under <root> of the record directory; each is checked for links where it is used.
+pub const RECORDS_CHAIN: [&str; 3] = [".local", "gateway", "records"];
+
+pub fn records_dir(root: &Path) -> PathBuf {
+    RECORDS_CHAIN
+        .iter()
+        .fold(root.to_path_buf(), |p, c| p.join(c))
 }
 
 /// A failed write; every cause maps to the same fixed stderr line, WRITE_FAILED_LINE.
@@ -481,7 +522,7 @@ impl Writer {
             return Err(RecordError::TooLarge);
         }
         let mut dir = self.root.clone();
-        for part in [".local", "runs", "gateway"] {
+        for part in RECORDS_CHAIN {
             dir.push(part);
             match fs::symlink_metadata(&dir) {
                 Ok(m) if is_link(&m) => return Err(RecordError::Link),

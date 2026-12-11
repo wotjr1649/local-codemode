@@ -1,7 +1,7 @@
 # Gateway and Broker design inputs
 
-- This document is design input for the Gateway and Broker (M2 and later), except §10, which is the binding contract of the implemented part of M2 (the first M2 change: synthetic Gateway) and settles the §7 inputs listed in its disposition table. Everything else stays design input and grants no authority to run anything. The owning M2 or M3 change spec restates and approves it (the change spec of that stage restates M4 and M5 inputs). This document alone does not widen implementation, real MCP connections or execution scope.
-- Current decisions and contracts take precedence over this document: [D-5](decisions.md#d-5), [D-9](decisions.md#d-9)–[D-13](decisions.md#d-13), [product §3–§6](product.md#3-stages). Until the second M2 change, [run-code §4](run-code.md#4-mock-broker-registration-and-authorization) (the Mock Broker is inside cli) and IPC v1 ([ipc-protocol](ipc-protocol.md)) remain in effect. The Gateway is a separate executable `codemode-gateway.exe` of the library crate `codemode-gateway`, and it communicates with the gate core `codemode.exe` only through a narrow, versioned relay contract ([D-11](decisions.md#d-11)).
+- This document is design input for the Gateway and Broker (M2 and later), except §10 and §11, which are the binding contract of the implemented part of M2 (§10 the first M2 change: synthetic Gateway; §11 the second: the `run_code` relay for reviewed fixed fixtures) and settle the §7 inputs listed in its disposition tables. Everything else stays design input and grants no authority to run anything. The owning M2 or M3 change spec restates and approves it (the change spec of that stage restates M4 and M5 inputs). This document alone does not widen implementation, real MCP connections or execution scope.
+- Current decisions and contracts take precedence over this document: [D-5](decisions.md#d-5), [D-9](decisions.md#d-9)–[D-13](decisions.md#d-13), [product §3–§6](product.md#3-stages). The second M2 change raised the internal IPC to version 2 ([ipc-protocol](ipc-protocol.md)); the Mock Broker inside cli ([run-code §4](run-code.md#4-mock-broker-registration-and-authorization)) stays for `codemode run-code` only, and the relay path uses the Gateway Broker (§11). The Gateway is a separate executable `codemode-gateway.exe` of the library crate `codemode-gateway`, and it communicates with the gate core `codemode.exe` only through a narrow, versioned relay contract ([D-11](decisions.md#d-11)).
 
 ## 1. Execution modes
 
@@ -10,7 +10,7 @@
 
 | Mode | Public tools | Generated-code execution | Security claim | Deployment condition |
 |---|---|---|---|---|
-| G (default) | Exactly three: `search_tools(query, cursor)`, `get_tool_definition(server_id, tool_id)`, `run_code(code, input)` | A new Native Worker ([native-gate](native-gate.md)) | Worker isolation only for combinations that have a gate acceptance table row (N-01–N-09, [native-gate §8](native-gate.md#8-acceptance-tests-and-residual-risks)); Broker authorization only after [N-10](#n-10) PASS | Host built-in Code Mode OFF. The same downstream server is not registered directly with the Host |
+| G (default) | Exactly three: `search_tools(query, cursor)`, `get_tool_definition(server_id, tool_id)`, `run_code(code, input)` | A new Native Worker ([native-gate](native-gate.md)), limited to the reviewed fixed fixtures of [§11.1](#111-execution-scope-fixtures-and-the-compiled-list); any other code is refused before a Worker exists | Worker isolation only for combinations that have a gate acceptance table row (N-01–N-09, [native-gate §8](native-gate.md#8-acceptance-tests-and-residual-risks)); Broker authorization only after [N-10](#n-10) PASS | Host built-in Code Mode OFF. The same downstream server is not registered directly with the Host |
 | H (optional, user setting) | Each downstream tool the Broker authorized, as its own MCP tool. No `run_code`. `search_tools` and `get_tool_definition` are not exposed until the M2 spec is revised and audited (§7 10) | The product runs nothing. No Worker. Results flow into Host code | No code-isolation claim. Only Broker authorization, credential custody and per-request budgets ([N-10](#n-10)) | Assumes Host built-in Code Mode ON. If it is off, the Host calls Broker-direct tools directly; this is allowed and authorized but is excluded from H measurements and claims. The same downstream server is not registered directly with the Host |
 | X (on hold) | Mixing G and Host Code Mode through Codex `direct_only_tool_namespaces` | — | — | On hold until that Codex feature is stable; reviewed again after it is stable |
 
@@ -55,7 +55,7 @@
 
 - **admission:** Across the whole Host process, the Gateway has 1 active request and a waiting queue of 32. `search_tools`, `get_tool_definition`, `run_code` and H Broker-direct tool calls all count here. One Broker-direct call is one request. Calls that Host code makes in parallel also follow active 1 / waiting 32, so they are serialized or refused by the waiting deadline. A waiting request that cannot start processing within 5 s of acceptance is also refused.
 - **Request-owned budget:** Each request has input 1 MiB, output 1 MiB, cumulative bridge receive 1 MiB and 32 downstream requests. Worker/bridge bytes and call counts keep accumulating in this budget, and intermediate stage transitions do not reset the counters.
-- **deadline:** `search_tools`, `get_tool_definition` and H Broker-direct calls get 5 s from processing start. `run_code` gets 10 s of preparation for input validation, probe, prepare and Ready, 5 s of execution activated when Start is sent (including all MCP/bridge waits), and a separate 5 s for reaping. Excluding the waiting queue, the maximum stage time is preparation 10 s + execution 5 s + reaping 5 s; even if preparation takes 6 s, execution can use 5 s after a successful Ready. A stage that ends early does not raise another stage's limit. Slow frames before and after Host input receipt are also bounded by the admission/preparation deadline and size limits.
+- **deadline:** `search_tools`, `get_tool_definition` and H Broker-direct calls get 5 s from processing start. `run_code` gets 10 s of preparation for input validation, probe, prepare and Ready, 5 s of execution activated when Start is sent (including all MCP/bridge waits), and a separate 5 s for reaping. Excluding the waiting queue, the maximum stage time is preparation 10 s + execution 5 s + reaping 5 s; even if preparation takes 6 s, execution can use 5 s after a successful Ready. A stage that ends early does not raise another stage's limit. Slow frames before and after Host input receipt are also bounded by the admission/preparation deadline and size limits. The relay composition is [§11.8](#118-budgets-and-the-deadline-composition): after reaping, a 5 s post-stop inspection and a 1 s result transport allowance give the Gateway backstop T0 + 26 s, and the Host-visible worst case from request receipt is up to 5 s admission + 26 s + 5 s response write, plus the line receipt.
 - **Charging:** Each tools/list page of `search_tools`, the downstream request of a definition lookup and later authorized resource/prompt calls are charged once per downstream send. Local operations with no real send need not charge the remote call count, but they use the request/queue/deadline/input-output budgets. Refused requests also bear admission/input-check costs and limits, and the remote call count is charged when the send starts. On excess, the request does not succeed truncated but ends with an explicit error. Decoders/HTTP bodies also do not allocate the whole body without limit before the cumulative check.
 - **No cache:** There is no cross-request search/definition cache ([product §5](product.md#5-deferred-items-and-release-conditions)). Metadata during processing is held only within that request's receive/output budget and is discarded when the request ends. A product cache is introduced only after a total bytes/items/eviction contract is added to the spec. Host/model caches in performance comparisons continue to be measured separately from the product cache.
 - **Notifications:** Asynchronous change/progress notifications use the receive budget of the active request when they can be attributed to it. Notifications and control messages outside a request are limited per MCP connection to 32 messages and 1 MiB per fixed 5 s window, plus a queue of 32; on excess or a parse violation that connection is closed and is not restarted automatically before re-approval. When a tools change invalidates the current metadata, that request ends with an explicit error and no synchronous endless re-discovery is done.
@@ -75,14 +75,14 @@
 |---|---|---|
 | M0 Native | Fixed own Worker, IPC, policy, budgets, termination ([native-gate](native-gate.md)) | No JS/MCP execution |
 | M1 JS | Pure computation and input/output on the [D-8](decisions.md#d-8) engine, mock `tools.call` ([run-code](run-code.md)) | No JIT, FFI, dynamic modules/files/network/Shell/plugins |
-| M2 Synthetic Gateway | Progressive search, definition and code execution in the stdio Gateway, a fixed synthetic MCP server and mock bridge, H Broker-direct (mock) with mode selection and hint checks, the §3 discovery/notification/queue limits, no cache, full result preservation, contract tests for both generations, a Host smoke that uses only synthetic tools (§9) | No real servers or authentication. Local mocks are not evidence of real MCP or authorization |
+| M2 Synthetic Gateway | Progressive search, definition and code execution (reviewed fixed fixtures only, [§11](#11-m2-second-change-run_code-relay-contract)) in the stdio Gateway, in-code discovery and TS declarations, a fixed synthetic MCP server and mock bridge, H Broker-direct (mock) with mode selection and hint checks, the §3 discovery/notification/queue limits, no cache, full result preservation, contract tests for both generations, a Host smoke that uses only synthetic tools (§9) | No real servers or authentication. Local mocks are not evidence of real MCP or authorization |
 | M3 Authorization | The intersection on every path (including H Broker-direct) from server registration/start/authentication on, argument/target semantics, forgery, privilege escalation, links/races, target/audience isolation, cancellation, unknown state, no automatic retry. Passes [N-10](#n-10) with synthetic mocks without real accounts | Real MCP stays blocked |
 | M4 Real lookup | One approved read-only server ([product §3](product.md#3-stages)). Downstream stdio/Streamable HTTP negotiation, pages, change notifications, text/image/audio/resource/structured, progress/cancellation, errors, authentication/sessions, [N-11](#n-11) and common authorization and budgets | resources/prompts explicitly unsupported: not advertised, and a standard error on request |
 | M5 Windows verified build | Real paths of both Hosts (per G/H mode), distributables, support table, no transmission, regression, [N-12](#n-12) | No support declaration for unverified OS/CPU/Host combinations |
 
 - The M2 change fixes the real MCP tool names and input/output schemas. Full schemas are not injected into context every time; definitions are returned only when needed. Real server commands not chosen yet are not specified as if they were executable.
 - **Compatibility tests (M4–M5):** initialization/version negotiation and capabilities, pagination, tools change notifications, distinguishing JSON-RPC errors from tool isError, text/image/audio/structured results, progress and cancellation, authentication/session isolation, transport termination. The supported generations are [product §4](product.md#4-mcp-version-principles) and [D-10](decisions.md#d-10), fixed by per-generation evidence of what real Hosts/SDKs negotiated (§9). A supported-version mismatch is not ignored. Streamable HTTP origin/authentication/session handling and local stdio lifecycle are checked separately.
-- **Preservation:** An explicit intermediate representation keeps the type, order and metadata of every content block. Binary data that passes through the Worker is handled as base64 plus type information counted in the budget, and is restored to a supported type in the final MCP response. URLs are not fetched automatically, and image/audio is not silently dropped as text. If a version, type or size cannot be handled, it is refused before dispatch or marked as an explicit error after the response is received, and the remote-effect state is preserved (not flattened into success text). The same limits apply to conversion between Runtimes and to held definitions. The result layers (per-revision MCP adapter, Gateway control result, Worker data contract) are in [D-11](decisions.md#d-11), and the result format of the current IPC v1 is in [ipc-protocol §4](ipc-protocol.md#4-message-bodies-and-correlation).
+- **Preservation:** An explicit intermediate representation keeps the type, order and metadata of every content block. Binary data that passes through the Worker is handled as base64 plus type information counted in the budget, and is restored to a supported type in the final MCP response. URLs are not fetched automatically, and image/audio is not silently dropped as text. If a version, type or size cannot be handled, it is refused before dispatch or marked as an explicit error after the response is received, and the remote-effect state is preserved (not flattened into success text). The same limits apply to conversion between Runtimes and to held definitions. The result layers (per-revision MCP adapter, Gateway control result, Worker data contract) are in [D-11](decisions.md#d-11), and the result format of the current IPC v2 is in [ipc-protocol §4](ipc-protocol.md#4-message-bodies-and-correlation).
 - **JS:** The choice to implement the product in Rust does not guarantee that third-party SDKs/interpreters are implemented internally in Rust. Trusted Rust Native bindings are distinct from the FFI ban for generated JS. Hiding Runtime APIs alone does not replace Native blocking tests. The engine-selection criteria are in [workspace §2](workspace.md#2-cargo-and-package-boundaries).
 
 ## 6. Claim rules and measurement
@@ -99,7 +99,7 @@
 
 ## 7. M2 design inputs
 
-These are the M2 design inputs of user decision round 14. This list does not authorize implementation or contract changes; at M2 start it moves into the M2 change spec and gets an independent audit. The first M2 change settled the items as the disposition table after the list says; the items it assigns to the second M2 change stay design input. The same decision's One-shot Worker and the absence of cross-request state, search and definition caches visible to generated code remain, and [product §2 and §5](product.md#5-deferred-items-and-release-conditions) owns the conditions for reopening them.
+These are the M2 design inputs of user decision round 14. This list does not authorize implementation or contract changes; at M2 start it moves into the M2 change spec and gets an independent audit. The first M2 change settled the items as the first disposition table after the list says, and the second M2 change settled the items assigned to it as the second table says (item 11 stays deferred to M4). The same decision's One-shot Worker and the absence of cross-request state, search and definition caches visible to generated code remain, and [product §2 and §5](product.md#5-deferred-items-and-release-conditions) owns the conditions for reopening them.
 
 1. Error semantics for Host callers: returning a failed run as `isError=true` and putting the Host-only ExecutionResult in `structuredContent`. Semantics and diagnostics for the misconfiguration where Host Code Mode is on in G (nesting where Host code calls `run_code`).
 2. JS error model: `tools.call` throws failures as typed exceptions (status, code, detail). outcome_unknown is a separate type and is not retried automatically. Limit-exceeded errors carry the observed size and the kind of limit.
@@ -131,6 +131,17 @@ These are the M2 design inputs of user decision round 14. This list does not aut
 | 11 doctor | [§10.10](#1010-doctor); duplicate registration detection in the second M2 change |
 | 12 Mode profile | [§10.2](#102-settings-profiles-and-registration) and [§10.3](#103-start-mode-hints-and-host-identity) |
 
+**Disposition in the second M2 change** ([D-14](decisions.md#d-14)).
+
+| Item | Disposition |
+|---|---|
+| 1 Host error semantics | [§11.9](#119-the-run_code-host-result) (ExecutionResult in `structuredContent`, `isError` on failure); nesting diagnosis [§11.11](#1111-records-doctor-and-the-nesting-diagnosis) |
+| 2 JS error model | [§11.5](#115-worker-js-surface-and-result-conversion) |
+| 3 TS declarations | [§11.7](#117-ts-declarations) |
+| 4 In-code discovery | [§11.5](#115-worker-js-surface-and-result-conversion) and [§11.6](#116-reserved-discovery-id-routing-authorization-and-accounting) |
+| 5 Concurrent bridge calls | One in flight ([§11.4](#114-internal-ipc-version-2)) |
+| 11 Duplicate registration detection | Deferred to M4 and explicitly unresolved; synthetic smoke is no evidence of safety against it |
+
 ## 8. Authorization and verified-build gates and Host support table
 
 - N-10 is the authorization and real-MCP transition gate (the condition for completing M3 and entering M4), and N-11 and N-12 are verified-build (M5) gates. The Native gates N-01–N-09 are in [native-gate §8](native-gate.md#8-acceptance-tests-and-residual-risks).
@@ -161,13 +172,13 @@ These are the M2 design inputs of user decision round 14. This list does not aut
 
 ## 10. M2 first change: synthetic Gateway contract
 
-This section is the binding contract of the implemented part of M2: the stdio MCP server `codemode-gateway.exe` with one fixed synthetic MCP server `codemode-synth-server.exe`, mode G discovery, mode H Broker-direct tools and an unavailable `run_code`. It settles the §7 inputs as the disposition table there says. Everything outside this section stays design input, including `run_code` execution, the relay contract between the two executables, the raised internal IPC version, Worker-side result conversion, real servers and authentication.
+This section is the binding contract of the first M2 change: the stdio MCP server `codemode-gateway.exe` with one fixed synthetic MCP server `codemode-synth-server.exe`, mode G discovery and mode H Broker-direct tools. It settles the §7 inputs as the first disposition table there says. `run_code` is available for the reviewed fixed fixtures only, and [§11](#11-m2-second-change-run_code-relay-contract) binds it: the relay contract between the two executables, the raised internal IPC version and Worker-side result conversion. Real servers and authentication stay design input.
 
 ### 10.1 Terms and boundaries
 
 - "Host" is the Host app (Claude Code or Codex) connected over stdio; "synth" is the synthetic server; "root" is the repository root found by §10.2; "send start" is the moment the Gateway begins writing a message to synth's stdin.
-- The Gateway depends on no sandbox, MXC, protocol or Worker code, and protocol and Worker gain no MCP dependency. `codemode.exe` and `codemode-worker.exe` and IPC v1 are unchanged by this contract.
-- The Gateway has no network client code, installs no tracing subscriber, sends no diagnostics, and its only child process is synth.
+- The Gateway depends on no sandbox, MXC, protocol or Worker code, and protocol and Worker gain no MCP dependency. `codemode.exe`, `codemode-worker.exe` and the IPC change only as §11 states.
+- The Gateway has no network client code, installs no tracing subscriber, sends no diagnostics, and its child processes are synth and, once per `run_code`, the core ([§11.2](#112-process-chain-and-relay-transport)).
 
 ### 10.2 Settings, profiles and registration
 
@@ -179,7 +190,7 @@ This section is the binding contract of the implemented part of M2: the stdio MC
 - Format:
   `{"version":1,"profiles":{"<name>":{"mode":"G"|"H","host":"claude-code"|"codex","record":true|false}},
   "servers":[{"server_id":"synth","allow":["<tool_id>", ...]}]}`.
-  Names match `[a-z0-9-]{1,32}`. Unknown fields, duplicate names or entries, a server other than `synth`, a tool outside
+  Names match `[a-z0-9-]{1,32}`. The reserved discovery ID `__codemode__` ([§11.6](#116-reserved-discovery-id-routing-authorization-and-accounting)) is outside that grammar and is also refused by name. Unknown fields, duplicate names or entries, a server other than `synth`, a tool outside
   the §10.6 catalog, a missing file, or a link or reparse point refuse the start. `servers` may be empty and `allow` may be
   empty; both authorize nothing (§10.5).
 - A profile is one trusted mode decision for one Host ([D-13](decisions.md#d-13) item 3). Launch arguments select a
@@ -216,9 +227,10 @@ This section is the binding contract of the implemented part of M2: the stdio MC
     Result `structuredContent`: `{items:[{server_id, tool_id, title?, description}], next_cursor?}`, and one text block
     holding the same JSON.
   - `get_tool_definition {server_id, tool_id}`: an allowed tool present in synth's current tools/list returns
-    `{server_id, tool_id, title?, description, input_schema, output_schema?}`.
-  - `run_code {code: string, input?: any}`: passes admission and the input cap, then returns `UnsupportedFeature`. No Worker,
-    child process or downstream message, also when synth is already running.
+    `{server_id, tool_id, title?, description, input_schema, output_schema?, ts}`, where `ts` is the TS declaration of
+    [§11.7](#117-ts-declarations).
+  - `run_code {code: string, input?: any}`, described as "Runs a reviewed fixed script over the allowed tools in a fresh
+    isolated Worker; any other code is refused.": [§11](#11-m2-second-change-run_code-relay-contract).
 - H lists one tool per tool that is allowed and in synth's current tools/list, named `<server_id>__<tool_id>`, with
   title, description, inputSchema and outputSchema. Annotations are not forwarded, so Host permission rules cannot loosen
   on downstream claims. An H call maps the name back, runs §10.5, then sends one downstream tools/call; it does not fetch
@@ -289,7 +301,9 @@ Denial is indistinguishable per route (no existence oracle):
   path `codemode-synth-server.exe` in the Gateway executable's directory (no link or reparse point), no arguments, cwd =
   that directory, environment cleared except `SystemRoot`, stdin and stdout piped through the I/O guard (§10.7), stderr
   discarded. The Gateway starts it with Tokio's process API and hands rmcp the guarded pipes; rmcp's child transport is
-  not used.
+  not used. The core is started per `run_code` from its own path under the root, after the self-Job assignment, and
+  `run_code` is refused with `PolicyNotEnforceable` before any core start when the self-Job is not in place
+  ([§11.2](#112-process-chain-and-relay-transport)).
 - Client lifecycle: prefer 2026-07-28 with 2025-11-25 as the legacy fallback; the downstream peer's SDK list cache is
   disabled before its first request, with no stale fallback. A negotiated revision outside the two closes the connection
   with `ProtocolError`. Start and negotiation count against the requesting request's deadline.
@@ -298,7 +312,12 @@ Denial is indistinguishable per route (no existence oracle):
 - Shutdown: on Host EOF, a session-ending §10.7 violation or a fatal error, the Gateway kills synth through its own child
   handle and waits at most 1 s for it, writes the final record version (§10.11) within 1 s (sharing that budget with a write in progress), flushes stdout and stderr, and exits through
   process exit within 5 s in total, without waiting for the blocked stdin reader thread (a known Tokio limit). Closing the
-  Job handle at process exit then ends anything left in the Job.
+  Job handle at process exit then ends anything left in the Job. With a `run_code` run in progress the same events take
+  the state-dependent sequence of [§11.8](#118-budgets-and-the-deadline-composition): with an active run it waits for the
+  core until the backstop, bounded at 31 s from the event only while the Gateway stays alive and runnable. A Host that
+  ends the Gateway's process tree or Job preempts that sequence and takes the Gateway-death path of
+  [§11.10](#1110-lifecycle-stop-causes-and-the-run-lock): the Jobs end the core, launcher and Worker, and the run lock
+  stays when a Worker may have existed.
 - Only `serve` assigns a process to a Job. doctor and in-process tests never do: tests use a Job provider seam, and the
   real self-Job is exercised only in disposable Gateway processes.
 
@@ -339,7 +358,7 @@ what the guard admits. The SDK line limits are set as well but are not the enfor
 - In-memory pipes between the guard and rmcp hold at most 1 MiB + 4 KiB each way on each side.
 - Per request: Host input 1 MiB, cumulative downstream receive 1 MiB (all bytes received from synth while it is the
   active request, notifications included), 32 downstream messages counted at send start, and a 5 s deadline from
-  processing start. Exceeding any one ends the request with `ResourceLimitExceeded` or `Timeout`, never a truncated
+  processing start (`run_code` uses the deadlines of [§11.8](#118-budgets-and-the-deadline-composition) instead). Exceeding any one ends the request with `ResourceLimitExceeded` or `Timeout`, never a truncated
   success.
 - Every message from synth gets one disposition: a response or error whose id matches the in-flight downstream request
   goes to rmcp; a response with any other id is late or unknown and is discarded, counted as `late`, and charged to the
@@ -378,7 +397,12 @@ what the guard admits. The SDK line limits are set as well but are not the enfor
   `_meta: {"io.github.wotjr1649.local-codemode/origin": "gateway"}`. It carries no downstream content, input value, path or
   peer message. A downstream result that carries that `_meta` key becomes `ProtocolError` (`forge`).
 - Codes: `InvalidRequest`, `AuthorizationDenied`, `Busy`, `Timeout`, `ResourceLimitExceeded`, `MetadataChanged`,
-  `ServerUnavailable`, `ProtocolError`, `DownstreamError`, `UnsupportedFeature`.
+  `ServerUnavailable`, `ProtocolError`, `DownstreamError`, `UnsupportedFeature`; for `run_code` only, also
+  `UnsupportedHost`, `MissingCapability`, `PolicyNotEnforceable`, `IsolationSetupFailed`, `VerificationFailed`,
+  `WorkerTerminated`, `CleanupFailed`, `RuntimeError` and `Cancelled` ([§11.9](#119-the-run_code-host-result)).
+- A G result with `ResourceLimitExceeded` for a limit the Gateway enforces (the `run_code` Host response cap and the
+  discovery limits) carries the Gateway-owned `codemode.limit` `{kind, observed}`; a core or Worker limit stays only in
+  `codemode.run.error.limit` ([§11.9](#119-the-run_code-host-result)). H results do not carry `codemode.limit`.
 - `call_state` applies to H tools/call only (states of [ipc-protocol §5](ipc-protocol.md#5-errors-and-result-status));
   discovery and `run_code` errors carry none. Nothing is retried automatically, read-only tools included.
 
@@ -394,23 +418,25 @@ what the guard admits. The SDK line limits are set as well but are not the enfor
 - The Gateway server's supported revisions are exactly `2026-07-28` and `2025-11-25` (the SDK default of five is overridden). Host and synth revisions are negotiated independently; contract tests cover all four combinations, running the Gateway in-process with a Host client fixed to each revision, against synth started normally and with `--legacy-only`.
 - Expected outputs are fixed golden vectors under `crates/codemode-gateway/tests/vectors/`: each is a Host request (or synth reply) with the exact expected Gateway output as JSON values. The `README.md` there pins the official MCP schema commit and the SHA-256 of the two schema files (the schema files are not copied), lists the differences between the two revisions that touch initialize or discovery, tools/list, tools/call, results, errors, cancellation and cache hints, and records the SHA-256 of each owner-approved vector. A test fails if a vector file differs from its recorded hash, and no test reads a vector before the owner has approved it.
 - The vectors cover every §10.4 route, every §10.8 cause, every listed difference, absent versus null fields and the unsupported-revision refusal.
+- The second change adds the relay vectors (`tests/vectors/relay/`, pre-run and active phases) and a `core` field in MCP vectors for a scripted core peer, with `run_code` cases for both revisions ([§11.12](#1112-golden-vectors)).
 ### 10.10 doctor
 
 `codemode-gateway doctor --profile <name>` prints one JSON object and makes no downstream connection: root found;
 settings valid; profile mode and Host; environment hint result (`contradiction`, `match` or `UNVERIFIED`, §10.3); whether a
 kill-on-close Job can be created and configured (doctor assigns no process to it, so whether `serve` can join it is
-reported only through the records below); synth executable present and not a link; rmcp version; supported
+reported only through the records below); synth executable present and not a link; the core executable present at its
+[§11.2](#112-process-chain-and-relay-transport) path and not a link (doctor starts no core); rmcp version; supported
 revisions; and, separately, the historical observation: the newest record whose profile, Host and mode equal the
 requested profile's and whose Host revision is not `none`, reported with its revisions, Job result and time, or
-`UNVERIFIED` when there is none. "Newest" is by name, whose time is the first publication of that process's record (§10.11), not its last update; an observation is a negotiated snapshot and can belong to a process still running. doctor reads at most the 100 newest files of `<root>/.local/runs/gateway/` by name, each
+`UNVERIFIED` when there is none. "Newest" is by name, whose time is the first publication of that process's record (§10.11), not its last update; an observation is a negotiated snapshot and can belong to a process still running. doctor reads at most the 100 newest files of `<root>/.local/gateway/records/` by name, each
 at most 16 KiB, not a link or reparse point, parsed against the §10.11 schema; any other file is skipped and only counted
-as `invalid_records`, and no text from it is printed. It reads no Host settings file. Detecting a duplicate Host registration of the same server
-([§7](#7-m2-design-inputs) item 11) is left to the second M2 change.
+as `invalid_records`, and no text from it is printed. It reads no Host settings file and only this location: a record left under the former `.local/runs/gateway/` is neither read, moved nor deleted, and nothing is created under `.local/runs/` for records. Detecting a duplicate Host registration of the same server
+([§7](#7-m2-design-inputs) item 11) is deferred to M4 and unresolved (the second-change disposition there).
 
 ### 10.11 Local records and the Host smoke
 
 - With `record: true`, the Gateway keeps one JSON file of at most 16 KiB at
-  `<root>/.local/runs/gateway/<UTC time>-<pid>.json`, the time taken once, at the first publication. It publishes a
+  `<root>/.local/gateway/records/<UTC time>-<pid>.json`, the time taken once, at the first publication. It publishes a
   version whenever the content changes, starting with the first Host request it answers, and the final version at
   shutdown (§10.6). A Host may terminate the Gateway before or without closing stdin (the reviewed Codex source,
   rust-v0.175.0, does so on Windows); a hard termination leaves the last successfully published version, if any, which
@@ -423,10 +449,479 @@ as `invalid_records`, and no text from it is printed. It reads no Host settings 
   changes. Fields, all from closed sets or validated forms: profile name (§10.2 form), mode, Host category
   (`claude-code`, `codex`, `other` or `absent`), client version when it matches `[0-9][0-9A-Za-z.+-]{0,31}` else
   `invalid`, negotiated Host and synth revisions (one of the two or `none`), hint result, Job result, and counters per
-  method (`initialize`, `ping`, `tools/list`, `tools/call`, `other`), per §10.8 code, of late replies and of tools left out as
+  method (`initialize`, `ping`, `tools/list`, `tools/call`, `other`), per §10.8 code (the `run_code` codes of §11.9 included; nothing else from a run is recorded), of late replies and of tools left out as
   unexpressible (§10.4). Never arguments, results,
   descriptions, peer messages, environment values or raw client strings. A failed write
   prints one fixed stderr line, at most once per process, keeps the last good version and changes nothing else; later
   versions are still attempted. At shutdown, waiting for a write in progress and writing the final version share the
   single 1 s record budget of §10.6.
-- Host smoke observations (negotiated revisions, client names, visible hints, and the Host output-limit behavior seen with the `medium` tool) are recorded in ignored evidence only, from session-scoped Host registrations under `.local/` (for Claude Code, `--settings <file>` carries the hint, since settings `env` overrides the launching shell) that never change global Host settings, using synthetic tools only. Nothing is claimed for unobserved Host and mode combinations. A client name or revision that contradicts §10.3 or §10.9 stops the work for a contract revision.
+- Host smoke observations (negotiated revisions, client names, visible hints, and the Host output-limit behavior seen with the `medium` tool) are recorded in ignored evidence only, from session-scoped Host registrations under `.local/` (for Claude Code, `--settings <file>` carries the hint, since settings `env` overrides the launching shell) that never change global Host settings, using synthetic tools only. Nothing is claimed for unobserved Host and mode combinations. A client name or revision that contradicts §10.3 or §10.9 stops the work for a contract revision. The `run_code` Host smoke ([§11](#11-m2-second-change-run_code-relay-contract), [D-14](decisions.md#d-14) item 2) also records each Host's version and its observed shutdown behavior during and after a run, and any run lock left.
+
+## 11. M2 second change: run_code relay contract
+
+This section is the binding contract of the second M2 change: in mode G, `run_code` runs only the reviewed fixed
+fixtures of §11.1 in a fresh, gate-verified Native Worker started by `codemode.exe` over a narrow versioned relay,
+reaches the allowed synthetic tools through the Gateway's one Broker decision (§10.5), supports thin in-code discovery,
+and returns an MCP result that preserves content. It settles the §7 items its disposition table assigns to the second
+change. It grants no wider execution scope: any other code is refused before a Worker exists, and real servers and
+authentication stay out of scope.
+
+Terms are those of §10.1. In addition: "core" is `codemode.exe`; "relay" is the pipe pair between the Gateway and the
+core; "run" is one `run_code` request from processing start to its Host response; "T0" is the run's processing start
+(it holds the admission slot); "started" is the relay frame of §11.3 that the core sends right before Start; "reserved
+ID" is the server ID of §11.6.
+
+### 11.1 Execution scope, fixtures and the compiled list
+
+- The core holds a compiled list `RELAY_FIXTURES` of `(fixture_id, sha256)` pairs in `crates/codemode-cli/src/relay.rs`.
+  The hash is SHA-256 over the exact UTF-8 bytes of the fixture text as stored in Git (LF line endings). The relay path
+  computes SHA-256 over the received `code` bytes, unchanged, and refuses any code whose hash is not in the list with
+  `rejected`, `InvalidRequest`, stage `Validated`, before probe, prepare or spawn. The core never normalizes code.
+- The list holds exactly these reviewed fixtures, all own code under `crates/codemode-cli/tests/fixtures/relay/`
+  except `throw`, which is the existing [run-code §6](run-code.md#6-fixed-fixtures-and-expectations) file. None reads
+  input, evaluates strings, builds code from tool output or dispatches input to code. Each relay fixture file is ASCII with
+  English comments.
+
+| ID | Content summary | Expected ExecutionResult (Native, settings allow `synth` tools `echo`, `blocks`, `fail`, `rpc-error`, `slow`) |
+|---|---|---|
+| `g-echo` | `tools.call("synth", "echo", {message: "synthetic"})` as the completion value | `completed`, `verified`; value is JSON-equal to synth's echo result for those arguments; one call, `response_received`, route `tool`, 1 tool send |
+| `g-blocks` | Calls `synth/blocks` and returns `tools.result(r.content)` (§11.5) | `completed`, `verified`; output content equals synth's five blocks (types, order, annotations, `_meta`) JSON-equal; value `null` |
+| `g-deny` | Catches each of `synth/annotated` (not allowed), `synth/nope`, `__codemode__/run_code` and `other/echo` and returns `[e.name, e.status, e.code]` per attempt | `completed`, `verified`; value four times `["ToolCallError", "not_dispatched", "AuthorizationDenied"]`; calls 0–3 `not_dispatched`, route `none`, 0 sends |
+| `g-errors` | `synth/fail` (returned, not thrown) and `synth/rpc-error` (caught) | `completed`, `verified`; value `{"fail_is_error": true, "rpc": ["ToolCallError", "response_received", "RpcError", -32000]}`; both calls `response_received`, call 1 `rpc_error_code` -32000 |
+| `g-discover` | `tools.search("echo")`, `tools.describe("synth", "echo")`, then `tools.call("synth", "echo", {message: "found"})` | `completed`, `verified`; value `{"has_echo": true, "has_ts": true, "echoed": {"message": "found"}}`; calls 0–1 route `discovery` with at least 1 metadata send each, call 2 route `tool` with 1 tool send |
+| `g-slow` | `tools.call("synth", "slow", {})` | `timed_out`, `verified`; call 0 `cancel_requested`; Gateway downstream state `outcome_unknown`; Native shows one tool send, so no retry (`tool_sends` of call 0 in the run result), and zero late replies once synth's 7 s delay has passed (`late_replies` of the Gateway record). No Native output counts cancel notifications, and synth's rmcp discards the response of a request the client cancelled, so Native claims neither the cancel count nor a late-reply discard; the scripted tests `slow_times_out_and_is_cancelled_downstream` (real synth: one call, one cancel, no retry; `tests/budgets.rs`), `deadline_cancels_and_the_late_reply_is_discarded`, `receive_trip_after_send_cancels_once_and_the_reply_is_late` (`tests/downstream.rs`) and `host_cancel_then_late_reply` (`tests/results.rs`) cover them |
+| `throw` | Existing run-code fixture | `failed`, `RuntimeError`, `verified` |
+
+  Any other text (for example `1+1`) is `rejected`, `InvalidRequest`, `Validated`, cleanup `unknown`, with no
+  Worker. Without a matching gate row, a listed fixture is `rejected`, `MissingCapability`, `Probed`, with no Worker.
+- `codemode run-code --code FILE` keeps its current behavior and is not restricted by this list (a settled choice: restricting it would refuse C-17's own fixtures on a CRLF working tree). Its
+  scope stays the 7 C-17 fixtures by procedure ([C-17](conformance.md#c-17)); the Gateway never invokes it.
+- Changing a fixture or the list changes the core image and needs the regate; the list is never widened to avoid one.
+- Canonical text: a working-tree copy may have CRLF line endings (the repository adds no eol attributes,
+  [workspace §3](workspace.md#3-git-settings-and-evidence)). Tests and the Host smoke pass the Git blob text with
+  LF endings; tests that read a working-tree file normalize CRLF to LF before sending or hashing.
+
+
+### 11.2 Process chain and relay transport
+
+- On each `run_code` that passes §11.9's Gateway checks, the Gateway starts the core once, as its child, from
+  `<root>\target\x86_64-pc-windows-msvc\release\codemode.exe` (the canonical path, no link or reparse point on it, the
+  same checks as for synth), with exactly one argument `relay`, cwd = that directory, environment cleared except
+  `SystemRoot`, stdin and stdout piped, stderr discarded. Neither process stays resident; a core serves one run and
+  exits.
+- The core is created after the Gateway's self-Job assignment ([§10.6](#106-synthetic-server-child-supervision-and-the-downstream-connection)),
+  so it is in that Job from creation. The self-Job keeps exactly `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` and no other
+  limit, so the core's outer Job, the launcher and the Worker nest under it unchanged. If the self-Job is not in place,
+  `run_code` is refused with `PolicyNotEnforceable` before any core starts. The Gateway never leaves, breaks away from
+  or weakens an enclosing Job ([native-gate §2](native-gate.md#2-support-and-refusal)).
+- An elevated core demotes itself as before ([native-gate §3](native-gate.md#3-host-token)); the
+  demoted child inherits the relay pipes through its handle list. Console control events reach the core as in a shell.
+- Transport: stdin and stdout of the core. Framing equals IPC: a 4-byte big-endian length, then strict UTF-8 JSON
+  (duplicate keys, unknown fields and messages refused). One relay frame is at most 1 MiB + 64 KiB; each direction is at
+  most 3 MiB in total per run; both are checked before allocation. The core writes nothing else to stdout.
+- Seams: the Gateway starts the core through a launch seam like synth's `Launch` (an executable directory or in-memory
+  pipes for tests). The core reaches the backend through the existing `execute_on` seam of `run_code.rs`.
+
+
+### 11.3 Relay frames, phases, handshake and versioning
+
+Each side defines these frames in its own code ([D-14](decisions.md#d-14) item 9): the core in `codemode-cli` with the protocol codec, the
+Gateway in `codemode-gateway` with serde. Shared golden vectors (§11.12) prove they agree. `relay_version` is 1.
+
+| Frame | Direction | Body |
+|---|---|---|
+| `hello` | core → Gateway, first | `{"type":"hello","relay_version":1,"ipc_version":2}` |
+| `run` | Gateway → core, once after `hello` | `{"type":"run","relay_version":1,"code":string,"input"?:any,"announced":[{"server_id","tool_id"}]}` |
+| `started` | core → Gateway, once, after Ready and right before Start | `{"type":"started"}` |
+| `tool_call` | core → Gateway | `{"type":"tool_call","call_id","server_id","tool_id","arguments"}` (the IPC ToolCall body) |
+| `tool_result` | Gateway → core | `{"type":"tool_result","call_id","outcome"}` (the IPC v2 CallOutcome, §11.4) |
+| `cancel` | Gateway → core, at most once | `{"type":"cancel","reason":"user"\|"deadline"\|"shutdown"\|"violation"}` |
+| `result` | core → Gateway, last | `{"type":"result","execution":ExecutionResult}` (the JSON of `run_code.rs` `result_json`, with §11.4's error fields) |
+
+- Order: `hello`, `run`, then at most one `started`, then alternating `tool_call` and `tool_result` (one in flight),
+  `cancel` at any point after `run`, and `result` last; the core exits after writing it. Anything else is a violation.
+- Phases, as the Gateway sees them: **pre-run** until the Gateway starts writing `run`, **active** from the first byte
+  of `run` until `result` or core exit. The start of writing `run` is the Gateway's conservative uncertainty boundary:
+  from then on it assumes a Worker may exist, whether or not `started` arrived. No acknowledgement frame is added.
+- Core preamble: the `relay` entry runs the existing entry preamble (demotion when elevated, then `control::install`,
+  which resolves the repository root only to name `.local/runs`), sends `hello`, then reads `run`. Until `run` has
+  passed validation it makes no latch, probe, prepare or spawn call and writes no file.
+- Pre-run faults: a missing, unknown or different `relay_version` in `hello`, a malformed or oversize frame, any frame
+  other than `hello`, or core exit. The Gateway terminates the core through its child handle and the Host result is
+  `VerificationFailed` without a `run` object (§11.9). Only in this phase are immediate termination and the assertion of
+  0 latch, probe, prepare and spawn calls made.
+- An invalid `run` (different `relay_version`, malformed, oversize, or §11.3's `announced` and code rules broken) is
+  answered by the core with a `result` that is `rejected`, `VerificationFailed` (version or form) or
+  `InvalidRequest` (content), stage `Validated`, after 0 latch, probe, prepare and spawn calls; the core then exits.
+- Active-phase faults seen by the Gateway (a malformed, oversize or out-of-order core frame, a second `tool_call` in
+  flight): the Gateway records the violation, sends `cancel{violation}` once, answers no further `tool_call`, and reads
+  and discards frames within the per-direction cap until `result`, core exit or the backstop (§11.8). It does not terminate
+  the core before the backstop. The Host result is `VerificationFailed`; it carries the `run` object only when a
+  well-formed `result` arrives (cleanup as the core reports it). Active-phase faults seen by the core are §11.10 causes.
+- `ipc_version` is diagnostic only: the Gateway records it and compares nothing. The core's own envelope and Hello
+  version checks of the Worker (§11.4) still refuse a mismatch before Start.
+- `input`: absent in `run` means absent in `run_code`; it becomes Start's `input` (`null` when absent). The Worker
+  exposes no input to scripts; it only counts toward the 1 MiB code-plus-input cap.
+- `announced`: the G profile's allowed pairs from the trusted settings (`synth` and each `allow` entry) plus the two
+  reserved pairs of §11.6, at most 64 entries, no duplicates, IDs within IPC rules; computed before the core starts and never
+  from tools/list or a search result. The core refuses a `run` that breaks these rules (`InvalidRequest`, `Validated`).
+- Core validation order after `run`: code over 64 KiB → `InvalidRequest`; code plus serialized input over 1 MiB →
+  `InvalidRequest`; hash not in §11.1's list → `InvalidRequest`; then the existing latch, stale-row and probe path of
+  [run-code §2](run-code.md#2-execution-path). All are `rejected` with 0 `prepare` and `spawn` calls.
+- Core per call: a pair outside `announced` is refused by the core as `not_dispatched`, `AuthorizationDenied` with no
+  relay frame (comparison only; it grants nothing). Otherwise the core marks the call forwarded (§11.6), sends `tool_call`
+  and waits for the matching `tool_result` at most until the run deadline or a stop cause (§11.10). The core keeps its own caps: 32 ToolCalls, one in flight, 1 MiB bridge.
+
+### 11.4 Internal IPC version 2
+
+[ipc-protocol](ipc-protocol.md) is at version 2; `PROTOCOL_VERSION` is 2 in the envelope and in Hello. No
+message kind was added; version 2 differs from version 1 only in bodies and checks:
+
+- A frame with version 1 or any other version, in the envelope or Hello, is `VerificationFailed` and ends the run
+  before Start.
+- McpToolResult: `content` (required), `structuredContent` (optional, any JSON value including `null`; absent and
+  `null` differ), `isError` (optional boolean), `_meta` (optional object). Unknown fields are refused, so revision
+  envelope fields such as `resultType` never cross IPC; the Gateway removes them (§11.6).
+- CallOutcome gains one branch: `{status:"response_received", error:ErrorBody}` for a complete reply that cannot be
+  presented (`UnsupportedFeature` for additional-input, task or undecodable replies; `ProtocolError` for a forged
+  origin key). The other branches are unchanged.
+- ErrorBody gains `limit: {kind, observed}` (core and Worker errors). It is allowed with `ResourceLimitExceeded` and
+  required on every `ResourceLimitExceeded` path of this table, and it is allowed with `InvalidRequest` only for the
+  two request-validation kinds `code_bytes` and `request_bytes`, whose code stays `InvalidRequest` ([D-14](decisions.md#d-14)). `observed` is a JSON integer `0..2^53-1` in the unit given. A lower bound is labelled so in the table and
+  never presented as an exact size.
+
+| Path | Layer and carrier | Code | `kind` | `observed` |
+|---|---|---|---|---|
+| ToolCall frame over 1 MiB | Worker, refused call (no ToolCall sent or charged) | `ResourceLimitExceeded` | `argument_bytes` | encoded frame bytes |
+| 33rd ToolCall | core session, run error | `ResourceLimitExceeded` | `tool_calls` | 33 |
+| Bridge total over 1 MiB | core session, run error | `ResourceLimitExceeded` | `bridge_bytes` | bridge bytes including length headers and the refused ToolResult frame |
+| Result frame not encodable within 1 MiB (`main.rs` "result not encodable") | Worker, run error sent instead of the Result | `ResourceLimitExceeded` | `worker_result_bytes` | encoded bytes of the refused Result frame |
+| Worker frame header over 1 MiB | core frame reader, run error | `ResourceLimitExceeded` | `worker_frame_bytes` | declared frame length (not received bytes) |
+| Cumulative Worker stdout over 1 MiB, frame reader budget (a valid header whose declared cost exceeds the remaining budget) | core frame reader, run error | `ResourceLimitExceeded` | `worker_stdout_declared_bytes` | stdout bytes already read plus the refused frame's declared cost (4 + declared length): a declared budget charge, neither bytes the Worker wrote nor a lower bound of them |
+| Cumulative Worker stdout over 1 MiB, stdout pump | core, run error | `ResourceLimitExceeded` | `worker_stdout_bytes` | stdout bytes read, including the chunk that crossed: a lower bound of what the Worker wrote |
+| Cumulative Worker stderr over 1 MiB (diagnostic pump) | core, run error | `ResourceLimitExceeded` | `worker_stderr_bytes` | bytes counted at the refusal, including the crossing chunk: a lower bound |
+| Code over 64 KiB; code plus input over 1 MiB | core, `rejected` | `InvalidRequest` | `code_bytes`; `request_bytes` | bytes |
+| Preparation deadline (own, or Gateway `cancel{deadline}` before Start) | core, run error | `ResourceLimitExceeded` | `prepare_time` | milliseconds since the core's own validation; neither time since the Gateway's T0 nor proof that the core's full 10 s elapsed |
+| JS heap | Worker, run error | `ResourceLimitExceeded` | `js_heap` | bytes the engine reports allocated at the failure (`memory_usage`), excluding the refused allocation: a lower bound, never the attempted allocation size |
+| JS time | Worker, run error | `ResourceLimitExceeded` | `js_time` | milliseconds at the interrupt (the 4 s engine limit and 5 s run deadline unchanged) |
+| Downstream sends exhausted, tool call | Gateway, `not_dispatched` ErrorBody | `ResourceLimitExceeded` | `downstream_sends` | 33 (sends made stay at most 32) |
+| Downstream receive over 1 MiB, tool call | Gateway, `outcome_unknown` ErrorBody | `ResourceLimitExceeded` | `downstream_receive_bytes` | bytes read before the stop: a lower bound |
+| Discovery sends exhausted or receive over 1 MiB | Gateway result `codemode.limit` (§11.9), Host and in-code alike | `ResourceLimitExceeded` | `downstream_sends`; `downstream_receive_bytes` | as the two rows above |
+| Host response over 1 MiB | Gateway result `codemode.limit` (§11.9) | `ResourceLimitExceeded` | `host_response_bytes` | serialized wire bytes of the response counted before the refusal |
+
+  The stdout pump keeps its byte counter and the violation records which stream crossed,
+  so the stdout and stderr rows stay distinct; every cap is unchanged. The frame reader still refuses on the declared
+  cost before it allocates or reads the body, and never reads a refused body to substantiate the number. Named paths without `limit`: engine runtime or
+  context creation failure (no cap was crossed, no measured claim); the Host input cap, which stays the guard's
+  existing refusal and is no tool result; relay frame and total caps, which are violations (`VerificationFailed`).
+- ErrorCode gains `Timeout`, `MetadataChanged`, `ServerUnavailable` and `ProtocolError`. They appear only in
+  ToolResult error bodies; a Worker may never send them, and the core never uses them as a run error.
+- ContentBlock: `image` and `audio` `data` must be standard base64 with padding; the bytes count in every budget as
+  sent. The closed union of five types is unchanged.
+- One in flight: a ToolCall while an earlier call of the run has no recorded completion is `VerificationFailed`
+  ([D-14](decisions.md#d-14) item 7). The session counter and the 32-call cap are unchanged; a refused or local call counts.
+- The reserved ID of §11.6 travels in ordinary ToolCall and ToolResult bodies.
+
+### 11.5 Worker JS surface and result conversion
+
+- Globals stay `tools` only. `tools` has `call`, `search`, `describe` and `result`.
+  `search(query, cursor)` calls the same native function as `call` with `("__codemode__", "search_tools", {query})`,
+  adding `cursor` only when it is not `undefined`; `describe(server_id, tool_id)` calls it with
+  `("__codemode__", "get_tool_definition", {server_id, tool_id})`. They add no check, state or retry of their own.
+- `response_received` with a result returns an object holding exactly the fields present: `content`,
+  `structuredContent` (also `null`), `isError`, `_meta`. An `isError: true` result is returned, not thrown.
+- Error model ([D-14](decisions.md#d-14) item 6). Every thrown error is an `Error` with own properties `name`, `message`, `status`, `code`,
+  `detail`, and `limit` and `observed` whenever the body has a limit (always on the §11.4 table paths):
+
+| Outcome | `name` | `status` | `code` | `detail` |
+|---|---|---|---|---|
+| `not_dispatched` (Broker, core or Worker refusal) | `ToolCallError` | `not_dispatched` | ErrorCode name | `{stage, message}` |
+| `response_received` with `rpc_error` | `ToolCallError` | `response_received` | `RpcError` | `{rpc_code, message}`, plus `data` when present |
+| `response_received` with `error` | `ToolCallError` | `response_received` | ErrorCode name | `{stage, message}` |
+| `outcome_unknown` | `ToolCallOutcomeUnknown` | `outcome_unknown` | ErrorCode name | `{stage, message}` |
+
+  Worker-side refusals send no ToolCall: arguments that are not a plain object (`InvalidRequest`) and a
+  ToolCall frame over 1 MiB (`ResourceLimitExceeded`, `limit` `argument_bytes`). Nothing is retried; the `deny`
+  fixture keeps working because `name` and `code` are unchanged for refusals.
+- Result conversion: `tools.result(content, structured)` validates `content` against the §11.4 closed union (throwing
+  `TypeError` otherwise) and returns a new frozen object that the Worker remembers by identity. Only when the completion
+  value is one of those objects does the Worker send `Result{output:{value: structured, or null when absent, content}}`.
+  Any other completion value is serialized into `value` with `content: []`; no object is ever turned into
+  blocks by its shape ([ipc-protocol §4](ipc-protocol.md#4-message-bodies-and-correlation)).
+- Unchanged: one Runtime and Context per run, standard built-ins, engine limits, the interrupt, the 27 s hard stop and
+  [run-code §3](run-code.md#3-worker-js-surface-rquickjs) otherwise. The Worker gains no dependency (C-06).
+
+### 11.6 Reserved discovery ID, routing, authorization and accounting
+
+- The reserved server ID is `__codemode__` with exactly two tool IDs, `search_tools` and `get_tool_definition`. It is
+  outside the settings name grammar `[a-z0-9-]{1,32}`, and the settings parser also refuses it by name, so a
+  registration that collides is refused at start. The CLI Mock Broker denies both pairs (they are outside its catalog).
+- Layer ownership. The core's `HostSession` owns the bridge-call state the Worker sees (the IPC call states and their
+  counters). The Gateway owns downstream effects: sends, the §10.8 effect state of each tools/call and the ledger. The
+  core never infers a downstream effect; it records the CallOutcome the Gateway reports, under one conservative rule for
+  calls the run stops before a `tool_result` arrives (below). Only the Gateway may report `not_dispatched` for a
+  forwarded call, and only when it started no downstream send for that call; after a send starts it reports a response,
+  an `rpc_error`, the `response_received` error branch or `outcome_unknown`, never `not_dispatched`.
+- Session transitions. The session has an internal `forwarded` state; `Broker` has `const FORWARDS: bool` (the
+  Mock Broker `false`, the relay broker `true`), and `Sandbox::relay` calls `mark_forwarded` instead of
+  `mark_dispatched` when it is `true`:
+
+| Core event | Session transition | Worker sees |
+|---|---|---|
+| `authorize` false (outside `announced`, or Mock Broker denial) | issued → `not_dispatched`, nothing forwarded | `ToolCallError`, `not_dispatched`, `AuthorizationDenied` |
+| Relay broker writes `tool_call` | issued → `forwarded` | — |
+| `tool_result` `not_dispatched` | `forwarded` → `not_dispatched` | `ToolCallError`, `not_dispatched`, its code |
+| `tool_result` result, `rpc_error` or error branch | `forwarded` → `response_received` | result returned, or `ToolCallError` `response_received` |
+| `tool_result` `outcome_unknown` | `forwarded` → `outcome_unknown` | `ToolCallOutcomeUnknown` |
+| Run stops with a Worker Cancel while `forwarded` | `forwarded` → `cancel_requested` | — |
+| Run stops without a Cancel while `forwarded` | `forwarded` → `outcome_unknown` | — |
+| Mock Broker path | unchanged: `dispatched` before `dispatch`; a `dispatched` call still refuses a `not_dispatched` outcome | unchanged |
+
+- Gateway dispatch of a relayed `tool_call` (`src/run.rs`), in this order:
+  1. a second `tool_call` before the `tool_result` of the first is a relay violation;
+  2. `(__codemode__, search_tools)` and `(__codemode__, get_tool_definition)` run the existing `tools.rs` `search` and
+     `definition` helpers with the run's scope; those helpers call `decide` for every downstream target as on the Host
+     path ([§10.5](#105-broker-decision)). The outcome is always `response_received` with
+     the Host operation's result (discovery mapping below);
+  3. any other name under `__codemode__` is `not_dispatched`, `AuthorizationDenied`, with no send (the only discovery
+     path that throws in the script);
+  4. every other pair goes through `decide(Target::Tool)`; a denial is `not_dispatched`, `AuthorizationDenied`, same
+     message for unknown and not allowed, with no send; an allowed call sends one downstream tools/call through
+     `RequestScope::call_tool`.
+  No parallel authorization function, internal-service registry, cache or nested admission exists.
+- Discovery mapping, separate from downstream tool calls. Each discovery result equals what the Host operation returns
+  in the same session, minus the revision envelope field `resultType`, and reaches the Worker as `response_received`
+  with that result, which the script receives as a returned value:
+
+| Discovery event | Result (Host and in-code alike) | Ledger |
+|---|---|---|
+| Success | application JSON, its text block and `structuredContent` | metadata sends made |
+| Invalid input (schema, cursor) | Gateway `isError` result, `InvalidRequest` | 0 sends |
+| `describe` of a target `decide` denies, or an unknown target | Gateway `isError` result, `AuthorizationDenied`, same text for both | 0 sends when `decide` denies |
+| Metadata failure before a send (closed latch, synth start, sends exhausted) | Gateway `isError` result with its code | 0 sends |
+| Metadata failure after a send (`Timeout`, `MetadataChanged`, `ServerUnavailable`, `ProtocolError`, `DownstreamError`, `ResourceLimitExceeded`) | Gateway `isError` result with its code | the sends made, at least 1 |
+
+  A discovery result with `ResourceLimitExceeded` carries the Gateway's `codemode.limit` (§11.4, §11.9) in both places.
+  Discovery sends count as `metadata_sends` only, never as `tool_sends`; no discovery outcome is `not_dispatched`
+  except the unknown reserved name, which makes no send.
+- Tool call outcomes on the Worker path follow the H states of [§10.8](#108-results-errors-and-effect-state):
+
+| Gateway event | CallOutcome to the core |
+|---|---|
+| `decide` denial, unknown reserved name | `not_dispatched`, `AuthorizationDenied` |
+| Sends exhausted, closed latch, synth start or negotiation failure, deadline before send | `not_dispatched`, `ResourceLimitExceeded` (`limit: downstream_sends`), `ServerUnavailable`, `ProtocolError` or `Timeout` |
+| Complete tool result | `response_received` with the result, JSON-equal except `resultType` removed |
+| Forged origin key; additional-input, task or undecodable reply | `response_received` with `error` `ProtocolError` or `UnsupportedFeature` |
+| Downstream JSON-RPC error | `response_received` with `rpc_error`: same code, message `downstream error`, no `data` |
+| After send start: deadline, receive cap, I/O violation or exit, `tools/list_changed` | `outcome_unknown` with `Timeout`, `ResourceLimitExceeded` (`limit: downstream_receive_bytes`), `ProtocolError` or `ServerUnavailable`, or `MetadataChanged`; a cancel notification goes to synth first when open |
+| Host cancellation or shutdown during a call | No `tool_result`; the Gateway sends `cancel` and the core records `cancel_requested` |
+
+- Accounting, all in the one run: every discovery invocation is one core ToolCall (local and refused ones included);
+  every downstream tools/list page and tools/call is one of the run's 32 downstream sends at send start; every
+  downstream byte counts in the run's 1 MiB receive budget; every ToolResult frame the core writes counts in the 1 MiB
+  bridge (the duplicated text and `structuredContent` and the framing included). No discovery call takes admission,
+  starts a deadline or resets a counter.
+- Ledger: the Gateway keeps per relayed call `route` (`tool` or `discovery`), `server_id`, `tool_id`,
+  `metadata_sends`, `tool_sends` and `downstream_state` (the §10.8 state of its tools/call, absent for discovery).
+  A call the core refused has route `none` and no sends.
+
+### 11.7 TS declarations
+
+- `get_tool_definition` results (Host and in-code) carry `ts`: a string generated by `src/ts.rs` from the tool's
+  `input_schema` and `output_schema`, never placed in the `run_code` description and never evaluated or compiled.
+- Form: a JSDoc block with the sanitized description, then `type Input = <T>;` and, when an output schema exists,
+  `type Output = <T>;`. Mapping: `string`, `number` and `integer` (`number`), `boolean`, `null`; `array` with
+  `items` (`T[]`); `object` with `properties` and `required` (optional `?`; `additionalProperties` adds
+  `[key: string]: unknown`); `enum` and `const` of JSON scalars (literal unions); `anyOf` and `oneOf` (unions);
+  anything else, `$ref` included, is `unknown`.
+- Untrusted text: every description goes through the existing `sanitize` (control characters removed, 1,024
+  characters with a marker), then `*/` becomes `*\/`; property names and literals are written as JSON string
+  literals. Limits: nesting depth 8 and 64 properties per object (beyond either, that subtree is `unknown`), and 16 KiB
+  in total; over the total, `ts` is the fixed text `/* declaration omitted: over 16 KiB */ type Input = unknown;`.
+
+### 11.8 Budgets and the deadline composition
+
+Values are those of [§3](#3-budgets), [ipc-protocol §3](ipc-protocol.md#3-p0-limits) and
+[native-gate §6](native-gate.md#6-creation-and-supervision); none is raised and no check is cut.
+
+| Segment | Bound | Enforced by | From |
+|---|---|---|---|
+| Host line receipt | 10 s | guard | first byte |
+| Admission wait | 5 s | guard | acceptance |
+| Preparation (core start, handshake, validation, probe, prepare, spawn, Ready) | 10 s | Gateway from T0 (sends `cancel` `deadline` if no `started`); the core from its own validation | T0 |
+| Execution (all bridge and MCP waits, discovery included) | 5 s | core from Start (deadline Cancel); Gateway downstream waits end at `started` + 5 s | Start |
+| Reaping (Cancel grace 1 s inside) | 5 s | core | Cancel or stop |
+| Post-stop inspection (DACL, registry, drive set) | 5 s | core | `stop()` return |
+| Result transport allowance | 1 s | no timer of its own: part of the backstop, because the Gateway cannot observe the end of inspection | — |
+| Host response write | 5 s | guard writer | queue |
+
+- Backstop: the one absolute bound the Gateway enforces after the boundary of §11.3 is T0 + 26 s (10 + 5 + 5 + 5 + 1). If
+  neither `result` nor core exit has come by then, the Gateway terminates the core through its child handle and the run
+  ends with `CleanupFailed` without a `run` object (§11.9). The run lock of §11.10 stays, so later runs are refused across
+  processes. The core's own deadlines end it earlier on every path that follows the contracts; no earlier Gateway bound
+  is claimed, because preparation and Worker creation are synchronous backend calls whose time to the next
+  cancellation check is bounded by their own checks, not proven.
+- Session-ending events (Host EOF, a guard fatal error, a Host write failure or timeout, Ctrl-C or Ctrl-Break to the
+  Gateway): every one goes through the same state-dependent sequence; bounds count from the event. The Gateway handles
+  only Ctrl-C and Ctrl-Break, through Tokio's `signal` feature (owner decision 2026-12-11); a console close, logoff or
+  shutdown event and forced termination keep the default handling, which ends the process: the §11.10 Gateway-death path.
+
+| Gateway state | Sequence | Bound |
+|---|---|---|
+| No run | [§10.6](#106-synthetic-server-child-supervision-and-the-downstream-connection) shutdown | 5 s |
+| Pre-run (§11.3) | terminate the core, then §10.6 | 5 s |
+| Active | cancel notification to synth for an in-flight tools/call (§10.8); `cancel{shutdown}`; wait for `result` or core exit until the backstop; then §10.6 | (T0 + 26 s − event) + 5 s: at most 31 s, while the Gateway stays alive and runnable |
+
+  The wait covers cancel receipt, the rest of any preparation or creation call, reaping, inspection and result
+  transport in one aggregate; every cleanup check and P0 stage limit stays. A `result` that arrives is discarded for the
+  Host (no request is answered after EOF) but its cleanup verdict is kept for the §11.11 counters.
+- The 31 s figure is the Gateway's own maximum, not a promise about the Host. A Host may end the Gateway's process tree
+  or Job shortly after closing stdin, or without closing it; public Host release notes and source describe such
+  shutdowns on Windows. That preempts the sequence and takes §11.10's Gateway-death path: the core, launcher and Worker end
+  through the Jobs, the run lock stays when a Worker may have existed, and owner recovery (§11.10) may be needed before the
+  next run. The design does not shorten cleanup checks, detach the core, change Host settings or leave an enclosing Job
+  to avoid this. The Host smoke records each Host's version and observed shutdown behavior; reading release notes or
+  source is not a local result.
+- Host-visible worst case from request receipt: up to 5 s admission + 26 s + 5 s write, plus the line receipt. The
+  Host smoke observes the real figure and the Hosts' own limits; nothing assumes a Host waits that long.
+- Per run: Host input 1 MiB (guard), code 64 KiB and code plus input 1 MiB (core), 32 ToolCalls and one in flight
+  (core), 32 downstream sends and 1 MiB downstream receive (Gateway scope), 1 MiB bridge (core), 1 MiB Worker output
+  (core), 1 MiB Host response (Gateway), relay frame and total caps (§11.2). Each excess ends with an explicit error,
+  never a truncated success; §11.4 lists the limit detail of each.
+- `RequestScope` has `narrow(deadline)`, which only shortens: the run's scope starts at T0 with deadline T0 + 26 s
+  and is narrowed to `started` + 5 s when `started` arrives.
+- `Broker::dispatch` in codemode-sandbox takes the remaining run time and returns `Option<CallOutcome>`; `None` means
+  the call was abandoned by a stop, so `Sandbox::relay` records no completion and returns the timed-out outcome, and
+  the stop cause of §11.10 (or the core's own deadline when no cause is recorded) selects the Cancel path. The Mock Broker
+  always returns `Some`.
+
+### 11.9 The `run_code` Host result
+
+- Gateway checks before any core start: the §11.4 schema of [§10.4](#104-tools-per-mode)
+  (`code` a string, optional `input`), the input cap, and the self-Job (§11.2). Their refusals are
+  the §10.8 Gateway results `{"codemode": {"error": <code>}}` with no `run` object.
+- With a `result` frame, `run` is `{run_id, status, cleanup, error?, calls}`: `error` is the ExecutionResult error
+  (`{code, stage, message, limit?}`), and each `calls` entry is the core's `{call_id, state, rpc_error_code?, error?}`
+  merged with the §11.6 ledger fields.
+- Completed with cleanup `verified`: `isError` absent; `structuredContent` = `{"value": <output.value>, "codemode":
+  {"run": run}}`; `content` = output.content when it is non-empty (§11.5 explicit form), else one text block holding
+  output.value as compact JSON; `_meta` = the Gateway origin key.
+- Every other ExecutionResult: `isError: true`; one text block with the fixed message of the code;
+  `structuredContent` = `{"codemode": {"error": <code>, "run": run}}`; `_meta` = the origin key. The code is
+  `error.code` when present, else `Timeout` for `timed_out` and `Cancelled` for `cancelled`. No output is shown on
+  failure ([ipc-protocol §4](ipc-protocol.md#4-message-bodies-and-correlation)).
+- Gateway-owned limit detail: a Gateway result with `ResourceLimitExceeded` carries `codemode.limit` =
+  `{kind, observed}` with exactly those two fields, `kind` from the Gateway rows of §11.4 and `observed` a JSON integer
+  `0..2^53-1`. It is the Gateway's field, separate from the core's `run.error`, which it never sets or overwrites. It
+  appears in `run_code` results and in the G discovery results (Host operations and in-code alike, so parity holds);
+  H mode results do not carry it.
+- A response over 1 MiB becomes the failure form with `ResourceLimitExceeded`, `codemode.limit`
+  `host_response_bytes`, and the same `run` without value or content; a completed run keeps `run.error` absent. All blocks of the §11.4 union are expressible in both Host revisions; `structuredContent` is always an object.
+- Relay without a `result`: in the pre-run phase (§11.3), `VerificationFailed`; in the active phase, `CleanupFailed`,
+  even if no Worker was created (the Gateway cannot tell). Neither has a `run` object. The persistent refusal comes from
+  the core's run lock (§11.10), which exists exactly when a Worker may have been created.
+- The Gateway closed code list ([§10.8](#108-results-errors-and-effect-state)) adds, for
+  `run_code` only: `UnsupportedHost`, `MissingCapability`, `PolicyNotEnforceable`, `IsolationSetupFailed`,
+  `VerificationFailed`, `WorkerTerminated`, `CleanupFailed`, `RuntimeError` and `Cancelled`, each with a fixed
+  message. `run_code` errors carry no `call_state`.
+- The G tool `run_code` keeps its input schema; its description is "Runs a reviewed fixed script over the allowed
+  tools in a fresh isolated Worker; any other code is refused." G still lists exactly three tools and H none of them.
+
+### 11.10 Lifecycle, stop causes and the run lock
+
+**Run lock (fail-closed across processes).** It reuses the `cleanup-uncertain*` lock family, its writer and its
+refusal rule ([native-gate §9](native-gate.md#9-implementation-and-preservation)):
+
+- Creation: the relay core writes `.local/runs/cleanup-uncertain.relay-<RUN_ID>` (plain file, reparse not followed,
+  one line `<RUN_ID>\tUnknown\t<time>\t<pid>\t<creation time>` with the writing core's process ID and
+  creation time as its bound identity, no path, account or SID, synced) after the latch check, probe and prepare and before `spawn`, the first
+  point at which a Worker may exist. If it cannot write it, the run is refused before Worker creation with
+  `CleanupFailed`, stage `Prepared`.
+- Clearing: only the core that wrote it, and only after the run's cleanup verdict is `verified` and the existing lock
+  rules (`record_latch`, the CTRL_CLOSE close lock) have run. A non-verified verdict appends to the main lock as for any run
+  and leaves the run lock; a failed deletion leaves it. Otherwise only the owner deletes it, by the recovery procedure
+  below.
+- What remains: Gateway death, core death and core termination at the backstop leave the run lock whenever a Worker
+  may have existed. Every later relay run, `codemode run-code`, conformance call and lifecycle-fault Host then refuses
+  with `CleanupFailed` before the probe, and doctor reports it. If the core dies before writing it, no Worker existed.
+- Limit: while a relay run's lock exists, a run from another Gateway or from `codemode run-code` on the same root whose
+  latch check observes the file is refused with `CleanupFailed`, since a live run's lock cannot be told from a dead
+  one's. It is not a global mutex: the latch check comes before prepare and the lock write, so two cores already past
+  their checks may overlap. No P0 limit or row key changes, and recovery never relies on root-wide
+  serialization. The `codemode run-code` path writes no run lock ([D-14](decisions.md#d-14) item 8); "CLI unchanged" means its own path and
+  its C-17 behavior when no lock is present.
+
+**Owner recovery of a run lock** (owner only; native-gate §9 states it next to the exception, and both READMEs repeat
+it). Nothing in the product or tests deletes a run lock except its own core after `verified`.
+
+1. Quiesce the root: end the Host sessions whose Gateway serves it and start no `codemode` command there; check
+   `jobrun --list` and the process list for that root's `codemode` and `codemode-gateway` processes.
+2. Identify the owner: run `codemode doctor --json`, which reports each run lock as `live` (a process with the lock's process
+   ID and creation time exists), `ended` (none does, and the lookup succeeded) or `unproven` (a malformed or unreadable
+   line, a lookup error, or anything else). doctor never deletes.
+3. Establish that the task-owned descendants ended: the launcher and Worker live in the core's kill-on-close outer Job,
+   so an `ended` core leaves none by contract; the owner confirms with a `residue-snapshot.ps1` observation compared
+   with the last snapshot before the run when one exists, reading every read failure as unproven, not as clean.
+4. Delete only that identified `cleanup-uncertain.relay-<RUN_ID>` file, and only when step 2 says `ended` and step 3
+   shows no residue. A `live`, `unproven` or unidentified lock stays blocking; its age, a failed request or a missing
+   Worker never authorizes deletion. Without baseline or identity evidence the state stays blocked for investigation.
+   The main `cleanup-uncertain`, CTRL_CLOSE close locks and other controllers' locks keep their own rules.
+
+**Stop causes.** The core's relay reader thread records a typed cause in its own slot and then calls `control::request_cancel`. That sets a relay-stop flag that `enter(Starting | Running)` refuses exactly like a console
+signal and sets the existing event so blocked waits wake. `signalled()` and `exit_if_signalled` stay console-only, so
+ordinary Ctrl-C keeps its behavior and exit code. A protocol cause is recorded in the session before the stop
+sequence begins. Precedence: `violation` overrides; otherwise the first recorded cause (relay or console) wins; the
+core's own deadline applies only when no cause was recorded.
+
+| Cause | Source | Before Start | Worker Cancel reason after Start | Final status and error |
+|---|---|---|---|---|
+| `user` | `cancel{user}` | no new Worker; a Worker already created is stopped and reaped | `user` | `cancelled` |
+| `deadline` | `cancel{deadline}` | as above | `deadline` | `timed_out`; before Start with `ResourceLimitExceeded`, `limit` `prepare_time` |
+| `shutdown` | `cancel{shutdown}` | as above | `shutdown` | `cancelled` |
+| `relay_eof` | relay EOF or read error | as above | `shutdown` | `cancelled`; a failed `result` write is ignored |
+| `violation` | `cancel{violation}`, or a malformed or unexpected Gateway frame | as above | `violation` | `failed`, `VerificationFailed` |
+| own deadline | core clock, no cause recorded | existing preparation expiry | `deadline` | existing |
+| console signal | console handler, no relay cause first | existing | `user` | existing |
+
+A stop never starts another Worker: the core serves one run, and `enter(Starting)` refuses after any cause.
+
+**Events.**
+
+| Event | Rule |
+|---|---|
+| Host cancel of the active run | The Gateway cancels an in-flight downstream call (§10.8), sends `cancel{user}`, waits for `result` or core exit until the backstop, sends no Host response, then frees the slot |
+| Host EOF or another session-ending event | The §11.8 state-dependent sequence |
+| Gateway death | The self-Job ends the core; the core's kill-on-close outer Job ends the launcher and Worker; the run lock remains when a Worker may have existed |
+| Core loss in the pre-run phase | `VerificationFailed`; no Worker can exist |
+| Core loss in the active phase | `CleanupFailed`; the run lock remains when a Worker may have existed |
+| Relay EOF or violation seen by the core | The cause table; the run's stop sequence, reaping and verdict as usual |
+| Nesting failure | The core refuses before payload (`IsolationSetupFailed` or `PolicyNotEnforceable`); a missing self-Job refuses before any core start (§11.2) |
+
+Downstream unknown states stay `outcome_unknown` without retry in every row.
+
+### 11.11 Records, doctor and the nesting diagnosis
+
+- Records ([§10.11](#1011-local-records-and-the-host-smoke)): the per-code counters include the
+  §11.9 codes; nothing else from a run (no code, value, ledger or run ID) is recorded.
+- doctor ([§10.10](#1010-doctor)) also reports whether the core executable is present at the §11.2 path
+  and not a link. The core's `codemode doctor --json` reports each run lock's owner state (`live`, `ended`, `unproven`, §11.10). It still makes no downstream connection and starts no core.
+- Nesting diagnosis ([§7](#7-m2-design-inputs) item 1): the existing start hint check refuses G with
+  `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1`, and doctor reports the hint result. A `run_code` call is never refused on a
+  per-request guess; runs in a session whose hint is not `match` are left out of G claims
+  ([§1](#1-execution-modes)).
+
+### 11.12 Golden vectors
+
+- Relay vectors: `crates/codemode-gateway/tests/vectors/relay/*.json`, each a sequence of relay frames with direction
+  and the expected verdict of each side. Files are split by phase: `pre-run-*.json` (handshake: good, missing, unknown
+  and different versions; malformed and oversize frames before `run`) and `active-*.json` (an invalid `run`, every
+  later frame, discovery traffic with the reserved ID, every CallOutcome branch with absent versus `null`, a limit body,
+  and active-phase order violations and oversize frames with the expected cancel and verdict). The Gateway reads them in `tests/relay.rs`; the core reads the same files
+  through `include_str!` in `relay.rs` unit tests (the pattern the Worker uses for the cli fixtures).
+- MCP vectors have a `core` field (a scripted core peer, like the scripted synth peer) and hold `run_code` cases for both
+  Host revisions against normal and `--legacy-only` synth: success with a value, explicit blocks, every §11.9 failure
+  form, discovery parity, and `ts`. The vectors that contain `run_code` or a definition result (`25/g-discovery`, `25/g-display-and-closed`,
+  `25/g-no-servers`, `26/g-list-downstream-error`) were revised with the relay.
+- The vectors README records the SHA-256 of each approved file; changed and new files need the owner's approval before any test
+  reads them, as [§10.9](#109-mcp-generations-and-golden-vectors) requires; the 25 changed and new vector files of the second change were approved
+  on 2026-12-11.

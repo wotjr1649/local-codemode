@@ -11,6 +11,14 @@ pub struct Registration {
 }
 
 impl Registration {
+    /// Every registered (server, tool) pair the allow lists name, in order.
+    pub fn pairs(&self) -> Vec<(String, String)> {
+        self.servers
+            .iter()
+            .flat_map(|(s, allow)| allow.iter().map(|t| (s.clone(), t.clone())))
+            .collect()
+    }
+
     pub fn from_settings(settings: &Settings) -> Self {
         Self {
             servers: settings

@@ -13,7 +13,9 @@ use codemode_protocol::{
 use std::path::PathBuf;
 
 use codemode_sandbox::windows::{WindowsBackend, new_run_id, redact_io, repo_root, stale_latched};
-use codemode_sandbox::{Backend, CleanupReport, IsolatedWorker, Policy, Sandbox, SandboxError};
+use codemode_sandbox::{
+    Backend, Broker, CleanupReport, IsolatedWorker, Policy, Sandbox, SandboxError,
+};
 
 use crate::broker::{MockBroker, Registration};
 use crate::doctor::{obj, text};
@@ -48,7 +50,7 @@ fn execute(session: &mut HostSession, path: &str) -> Cleanup {
 }
 
 /// Probed: 잠금이 있으면 무엇이든 만들기 전에 거부한다(conformance와 같은 코드).
-fn admitted(session: &mut HostSession) -> bool {
+pub(crate) fn admitted(session: &mut HostSession) -> bool {
     if latch::current().is_some() {
         refused(
             session,
@@ -92,15 +94,57 @@ fn execute_on<B: Backend>(
             return refused(session, ErrorCode::InvalidRequest, Stage::Validated, reason);
         }
     };
+    launch(session, code, Json::Null, broker, admit, backend, &mut ())
+}
+
+/// The relay-only steps of [`launch`] (m2-run-code spec R3, R10); the defaults are the `run-code` path.
+pub(crate) trait Steps {
+    /// After prepare, right before spawn: false stops there (the step recorded why).
+    fn before_spawn(&mut self, _session: &mut HostSession) -> bool {
+        true
+    }
+    /// After Ready, right before Start: false stops before Start (the step recorded why).
+    fn before_start(&mut self, _session: &mut HostSession) -> bool {
+        true
+    }
+    /// A stop cause recorded before Start: true when the step recorded the outcome itself at stage.
+    fn stopped(&mut self, _session: &mut HostSession, _stage: Stage) -> bool {
+        false
+    }
+    /// A sandbox refusal before Start: true when a stop cause decided the outcome instead.
+    fn refused(&mut self, session: &mut HostSession, error: &SandboxError) -> bool {
+        self.stopped(session, error.stage)
+    }
+    /// After the cleanup verdict and the existing lock rules (`record_latch`, the CTRL_CLOSE close lock).
+    fn settled(&mut self, _cleanup: Cleanup) {}
+}
+
+impl Steps for () {}
+
+/// The run path after validation (run-code §2), shared by `run-code` and `relay`: latch and probe, prepare, spawn,
+/// Hello, Ready, Start through run_bridged, reap.
+pub(crate) fn launch<B: Backend>(
+    session: &mut HostSession,
+    code: String,
+    input: Json,
+    mut broker: impl Broker,
+    admit: impl FnOnce(&mut HostSession) -> bool,
+    backend: impl FnOnce() -> B,
+    steps: &mut impl Steps,
+) -> Cleanup {
     if !admit(session) {
         return Cleanup::Unknown;
     }
     let mut sandbox = Sandbox::new(backend());
     let run_id = session.run_id().clone();
-    let spawned = sandbox
+    let prepared = sandbox
         .probe(Policy::P0.required())
-        .and_then(|caps| sandbox.prepare(caps, Policy::P0, run_id.clone()))
-        .and_then(|prepared| sandbox.spawn(prepared));
+        .and_then(|caps| sandbox.prepare(caps, Policy::P0, run_id.clone()));
+    let spawned = match prepared {
+        Ok(_) if !steps.before_spawn(session) => return Cleanup::Unknown,
+        Ok(prepared) => sandbox.spawn(prepared),
+        Err(e) => Err(e),
+    };
     let mut worker = match spawned {
         Ok(worker) => worker,
         Err(e) => {
@@ -112,12 +156,28 @@ fn execute_on<B: Backend>(
             {
                 record_latch(session, Cleanup::Unknown);
             }
-            refuse(session, e);
+            refuse_with(session, e, steps);
             return Cleanup::Unknown;
         }
     };
-    exchange(&mut sandbox, &mut worker, session, code, broker);
-    settle(session, sandbox.terminate_and_collect(worker))
+    let payload = start_payload(code, input);
+    exchange(
+        &mut sandbox,
+        &mut worker,
+        session,
+        payload,
+        &mut broker,
+        steps,
+    );
+    let cleanup = settle(session, sandbox.terminate_and_collect(worker));
+    steps.settled(cleanup);
+    cleanup
+}
+
+fn refuse_with(session: &mut HostSession, e: SandboxError, steps: &mut impl Steps) {
+    if !steps.refused(session, &e) {
+        refuse(session, e);
+    }
 }
 
 /// 회수 뒤 처리(run-code-fixes spec §1). 회수가 Verified가 아니면 잠금을 쓰고, probe 뒤 드라이브가 바뀌었으면
@@ -140,8 +200,9 @@ fn exchange<B: Backend>(
     sandbox: &mut Sandbox<B>,
     worker: &mut IsolatedWorker<B::Process>,
     session: &mut HostSession,
-    code: String,
-    mut broker: MockBroker,
+    payload: Payload,
+    broker: &mut impl Broker,
+    steps: &mut impl Steps,
 ) {
     let Some(mut reader) = sandbox.worker_output(worker) else {
         session.fail(body(
@@ -151,28 +212,36 @@ fn exchange<B: Backend>(
         ));
         return;
     };
-    if !hello(&mut reader, session) {
+    if !hello(&mut reader, session, steps) {
         return;
     }
     let ready = match sandbox.verify_ready(worker) {
         Ok(ready) => ready,
-        Err(e) => return refuse(session, e),
+        Err(e) => return refuse_with(session, e, steps),
     };
-    if let Err(e) = sandbox.run_bridged(
-        ready,
-        session,
-        start_payload(code),
-        &mut reader,
-        &mut broker,
-    ) {
-        refuse(session, e);
+    if !steps.before_start(session) {
+        return;
+    }
+    if let Err(e) = sandbox.run_bridged(ready, session, payload, &mut reader, broker) {
+        refuse_with(session, e, steps);
     }
 }
 
 /// Worker Hello 하나를 받아 session에 넘긴다.
-fn hello(reader: &mut FrameReader<impl Read>, session: &mut HostSession) -> bool {
+fn hello(
+    reader: &mut FrameReader<impl Read>,
+    session: &mut HostSession,
+    steps: &mut impl Steps,
+) -> bool {
     let envelope = match reader.read_frame() {
         Ok(Some(bytes)) => decode(&bytes, Side::Worker),
+        // A stop cause recorded while the read waited decides the status; Worker frame faults stay failures.
+        Ok(None)
+        | Err(codemode_protocol::WireError::Io(_) | codemode_protocol::WireError::Truncated)
+            if steps.stopped(session, Stage::Bootstrapping) =>
+        {
+            return false;
+        }
         Ok(None) => {
             session.eof();
             return false;
@@ -182,18 +251,18 @@ fn hello(reader: &mut FrameReader<impl Read>, session: &mut HostSession) -> bool
     match envelope {
         Ok(envelope) => session.receive(envelope).is_ok(),
         Err(e) => {
-            session.fail(body(e.code(), Stage::Bootstrapping, &e.to_string()));
+            session.fail(ErrorBody {
+                limit: reader.limit(),
+                ..body(e.code(), Stage::Bootstrapping, &e.to_string())
+            });
             false
         }
     }
 }
 
-/// spec §2: Start의 input은 늘 null이다.
-fn start_payload(code: String) -> Payload {
-    Payload::Javascript {
-        code,
-        input: Json::Null,
-    }
+/// spec §2: the `run-code` Start input is always null; the relay passes the run's input, null when absent.
+fn start_payload(code: String, input: Json) -> Payload {
+    Payload::Javascript { code, input }
 }
 
 /// FILE은 UTF-8이고 64 KiB 이하여야 한다.
@@ -215,11 +284,12 @@ fn validate(bytes: Vec<u8>) -> Result<String, &'static str> {
     String::from_utf8(bytes).map_err(|_| "code is not UTF-8")
 }
 
-fn body(code: ErrorCode, stage: Stage, message: &str) -> ErrorBody {
+pub(crate) fn body(code: ErrorCode, stage: Stage, message: &str) -> ErrorBody {
     ErrorBody {
         code,
         stage,
         message: message.to_owned(),
+        limit: None,
     }
 }
 
@@ -229,7 +299,10 @@ fn refused(session: &mut HostSession, code: ErrorCode, stage: Stage, reason: &st
 }
 
 fn refuse(session: &mut HostSession, e: SandboxError) {
-    session.fail(body(e.code, e.stage, "sandbox refused"));
+    session.fail(ErrorBody {
+        limit: e.limit,
+        ..body(e.code, e.stage, "sandbox refused")
+    });
 }
 
 /// 회수가 Verified가 아니면 지속 잠금에 덧붙인다(plan §2-22 a). 쓰지 못하면 그 원인을 남긴다.
@@ -248,8 +321,9 @@ fn record_latch(session: &mut HostSession, cleanup: Cleanup) {
     }
 }
 
-/// ExecutionResult(ipc-protocol §4): {run_id, status, output, error, cleanup, calls}.
-fn result_json(result: &ExecutionResult) -> Json {
+/// ExecutionResult(ipc-protocol §4): {run_id, status, output, error, cleanup, calls}; an error carries its `limit`
+/// when it has one (m2-run-code spec R4).
+pub(crate) fn result_json(result: &ExecutionResult) -> Json {
     let status = match result.status {
         RunStatus::Completed => "completed",
         RunStatus::Rejected => "rejected",
@@ -264,11 +338,21 @@ fn result_json(result: &ExecutionResult) -> Json {
     };
     let error = |e: &Option<ErrorBody>| {
         e.as_ref().map_or(Json::Null, |e| {
-            obj(vec![
+            let mut pairs = vec![
                 ("code", text(e.code.as_str())),
                 ("stage", text(e.stage.as_str())),
                 ("message", text(e.message.as_str())),
-            ])
+            ];
+            if let Some(limit) = e.limit {
+                pairs.push((
+                    "limit",
+                    obj(vec![
+                        ("kind", text(limit.kind.as_str())),
+                        ("observed", Json::Number(limit.observed.to_string())),
+                    ]),
+                ));
+            }
+            obj(pairs)
         })
     };
     let output = result.output.as_ref().map_or(Json::Null, |o| {
@@ -311,7 +395,7 @@ fn result_json(result: &ExecutionResult) -> Json {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use codemode_protocol::{CancelReason, Envelope, Message, Output, RunId};
 
@@ -329,13 +413,13 @@ mod tests {
 
     /// backend 호출을 모두 센다. probe에 필요한 기능을 보고하지 않아 준비 전에 멈춘다.
     #[derive(Default)]
-    struct Counts {
-        calls: usize,
-        prepares: usize,
-        spawned: usize,
+    pub(crate) struct Counts {
+        pub(crate) calls: usize,
+        pub(crate) prepares: usize,
+        pub(crate) spawned: usize,
     }
 
-    struct Counting(std::rc::Rc<std::cell::RefCell<Counts>>);
+    pub(crate) struct Counting(pub(crate) std::rc::Rc<std::cell::RefCell<Counts>>);
 
     impl Counting {
         fn tick(&self) {
@@ -459,9 +543,15 @@ mod tests {
                 "{path}"
             );
         }
+        // AC-9: without a matching gate row the run is refused MissingCapability at Probed with no spawn.
         let (result, counts) = counted(fixture, empty_root());
         assert!(counts.calls > 0);
-        assert_eq!(result.error.unwrap().stage, Stage::Probed);
+        assert_eq!(counts.spawned, 0);
+        let error = result.error.unwrap();
+        assert_eq!(
+            (error.code, error.stage),
+            (ErrorCode::MissingCapability, Stage::Probed)
+        );
     }
 
     /// Hello·Ready·Start까지 진행한 세션(terminal Result는 시험이 고른다).
@@ -479,7 +569,9 @@ mod tests {
             })
             .unwrap();
         session.mark_ready().unwrap();
-        session.start(start_payload("1".to_owned())).unwrap();
+        session
+            .start(start_payload("1".to_owned(), Json::Null))
+            .unwrap();
         session
     }
 
@@ -571,13 +663,49 @@ mod tests {
     }
 
     #[test]
-    fn start_input_is_always_null() {
+    fn start_payload_carries_code_and_input() {
         assert_eq!(
-            start_payload("1".to_owned()),
+            start_payload("1".to_owned(), Json::Null),
             Payload::Javascript {
                 code: "1".to_owned(),
                 input: Json::Null
             }
+        );
+    }
+
+    /// m2-run-code spec R4: a Hello read refused by a frame cap keeps the reader's limit detail.
+    #[test]
+    fn hello_over_the_frame_cap_keeps_its_limit() {
+        let bytes = (limits::MAX_FRAME + 1).to_be_bytes();
+        let mut reader = FrameReader::new(&bytes[..], limits::MAX_FRAME, limits::MAX_WORKER_OUTPUT);
+        let run_id = RunId::parse("0123456789abcdef0123456789abcdef").unwrap();
+        let mut session = HostSession::new(run_id, Profile::P0);
+        assert!(!hello(&mut reader, &mut session, &mut ()));
+        let error = session.finish(Cleanup::Unknown).error.unwrap();
+        assert_eq!(error.stage, Stage::Bootstrapping);
+        assert!(error.limit.is_some(), "{error:?}");
+    }
+
+    /// m2-run-code spec R4: a limit detail reaches the ExecutionResult JSON of a run error and a call error.
+    #[test]
+    fn result_json_carries_the_limit_detail() {
+        let run_id = RunId::parse("0123456789abcdef0123456789abcdef").unwrap();
+        let mut session = HostSession::new(run_id, Profile::P0);
+        session.fail(ErrorBody {
+            limit: Some(codemode_protocol::Limit {
+                kind: codemode_protocol::LimitKind::CodeBytes,
+                observed: 65537,
+            }),
+            ..body(
+                ErrorCode::InvalidRequest,
+                Stage::Validated,
+                "code over 64 KiB",
+            )
+        });
+        let result = session.finish(Cleanup::Unknown);
+        assert_eq!(
+            result_json(&result).to_bytes().unwrap(),
+            br#"{"run_id":"0123456789abcdef0123456789abcdef","status":"rejected","output":null,"error":{"code":"InvalidRequest","stage":"Validated","message":"code over 64 KiB","limit":{"kind":"code_bytes","observed":65537}},"cleanup":"unknown","calls":[]}"#
         );
     }
 

@@ -1,0 +1,473 @@
+{
+  "name": "active-call-outcomes",
+  "purpose": "Every CallOutcome branch (forged for the core; the Gateway answers each denied call itself): structuredContent null versus absent, the RPC branch, the error branch and limit bodies; the Gateway writes not_dispatched AuthorizationDenied for each and its ledger keeps route tool with no send.",
+  "phase": "active",
+  "allow": [
+    "echo"
+  ],
+  "host": {
+    "code": "// G echo (m2-run-code spec R1): calls the allowed synth/echo once; its result is the completion value.\ntools.call(\"synth\", \"echo\", { message: \"synthetic\" });\n"
+  },
+  "frames": [
+    {
+      "from": "core",
+      "json": {
+        "type": "hello",
+        "relay_version": 1,
+        "ipc_version": 2
+      },
+      "gateway": "accept"
+    },
+    {
+      "from": "gateway",
+      "run": true,
+      "json": {
+        "type": "run",
+        "relay_version": 1,
+        "code": "// G echo (m2-run-code spec R1): calls the allowed synth/echo once; its result is the completion value.\ntools.call(\"synth\", \"echo\", { message: \"synthetic\" });\n",
+        "announced": [
+          {
+            "server_id": "synth",
+            "tool_id": "echo"
+          },
+          {
+            "server_id": "__codemode__",
+            "tool_id": "search_tools"
+          },
+          {
+            "server_id": "__codemode__",
+            "tool_id": "get_tool_definition"
+          }
+        ]
+      },
+      "core": "accept"
+    },
+    {
+      "from": "core",
+      "json": {
+        "type": "started"
+      },
+      "gateway": "accept"
+    },
+    {
+      "from": "core",
+      "json": {
+        "type": "tool_call",
+        "call_id": 0,
+        "server_id": "synth",
+        "tool_id": "nope",
+        "arguments": {}
+      },
+      "gateway": "accept"
+    },
+    {
+      "from": "gateway",
+      "json": {
+        "type": "tool_result",
+        "call_id": 0,
+        "outcome": {
+          "status": "response_received",
+          "result": {
+            "content": [],
+            "structuredContent": null
+          }
+        }
+      },
+      "core": "accept",
+      "gateway_side": "replaced",
+      "written": {
+        "type": "tool_result",
+        "call_id": 0,
+        "outcome": {
+          "status": "not_dispatched",
+          "error": {
+            "code": "AuthorizationDenied",
+            "stage": "Running",
+            "message": "The tool is not available."
+          }
+        }
+      }
+    },
+    {
+      "from": "core",
+      "json": {
+        "type": "tool_call",
+        "call_id": 1,
+        "server_id": "synth",
+        "tool_id": "nope",
+        "arguments": {}
+      },
+      "gateway": "accept"
+    },
+    {
+      "from": "gateway",
+      "json": {
+        "type": "tool_result",
+        "call_id": 1,
+        "outcome": {
+          "status": "response_received",
+          "result": {
+            "content": [
+              {
+                "type": "text",
+                "text": "t"
+              }
+            ],
+            "isError": true,
+            "_meta": {
+              "k": null
+            }
+          }
+        }
+      },
+      "core": "accept",
+      "gateway_side": "replaced",
+      "written": {
+        "type": "tool_result",
+        "call_id": 1,
+        "outcome": {
+          "status": "not_dispatched",
+          "error": {
+            "code": "AuthorizationDenied",
+            "stage": "Running",
+            "message": "The tool is not available."
+          }
+        }
+      }
+    },
+    {
+      "from": "core",
+      "json": {
+        "type": "tool_call",
+        "call_id": 2,
+        "server_id": "synth",
+        "tool_id": "nope",
+        "arguments": {}
+      },
+      "gateway": "accept"
+    },
+    {
+      "from": "gateway",
+      "json": {
+        "type": "tool_result",
+        "call_id": 2,
+        "outcome": {
+          "status": "response_received",
+          "rpc_error": {
+            "code": -32000,
+            "message": "downstream error",
+            "data": null
+          }
+        }
+      },
+      "core": "accept",
+      "gateway_side": "replaced",
+      "written": {
+        "type": "tool_result",
+        "call_id": 2,
+        "outcome": {
+          "status": "not_dispatched",
+          "error": {
+            "code": "AuthorizationDenied",
+            "stage": "Running",
+            "message": "The tool is not available."
+          }
+        }
+      }
+    },
+    {
+      "from": "core",
+      "json": {
+        "type": "tool_call",
+        "call_id": 3,
+        "server_id": "synth",
+        "tool_id": "nope",
+        "arguments": {}
+      },
+      "gateway": "accept"
+    },
+    {
+      "from": "gateway",
+      "json": {
+        "type": "tool_result",
+        "call_id": 3,
+        "outcome": {
+          "status": "response_received",
+          "error": {
+            "code": "ProtocolError",
+            "stage": "Running",
+            "message": "m"
+          }
+        }
+      },
+      "core": "accept",
+      "gateway_side": "replaced",
+      "written": {
+        "type": "tool_result",
+        "call_id": 3,
+        "outcome": {
+          "status": "not_dispatched",
+          "error": {
+            "code": "AuthorizationDenied",
+            "stage": "Running",
+            "message": "The tool is not available."
+          }
+        }
+      }
+    },
+    {
+      "from": "core",
+      "json": {
+        "type": "tool_call",
+        "call_id": 4,
+        "server_id": "synth",
+        "tool_id": "nope",
+        "arguments": {}
+      },
+      "gateway": "accept"
+    },
+    {
+      "from": "gateway",
+      "json": {
+        "type": "tool_result",
+        "call_id": 4,
+        "outcome": {
+          "status": "not_dispatched",
+          "error": {
+            "code": "ResourceLimitExceeded",
+            "stage": "Running",
+            "message": "m",
+            "limit": {
+              "kind": "downstream_sends",
+              "observed": 33
+            }
+          }
+        }
+      },
+      "core": "accept",
+      "gateway_side": "replaced",
+      "written": {
+        "type": "tool_result",
+        "call_id": 4,
+        "outcome": {
+          "status": "not_dispatched",
+          "error": {
+            "code": "AuthorizationDenied",
+            "stage": "Running",
+            "message": "The tool is not available."
+          }
+        }
+      }
+    },
+    {
+      "from": "core",
+      "json": {
+        "type": "tool_call",
+        "call_id": 5,
+        "server_id": "synth",
+        "tool_id": "nope",
+        "arguments": {}
+      },
+      "gateway": "accept"
+    },
+    {
+      "from": "gateway",
+      "json": {
+        "type": "tool_result",
+        "call_id": 5,
+        "outcome": {
+          "status": "outcome_unknown",
+          "error": {
+            "code": "ResourceLimitExceeded",
+            "stage": "Running",
+            "message": "m",
+            "limit": {
+              "kind": "downstream_receive_bytes",
+              "observed": 1048577
+            }
+          }
+        }
+      },
+      "core": "accept",
+      "gateway_side": "replaced",
+      "written": {
+        "type": "tool_result",
+        "call_id": 5,
+        "outcome": {
+          "status": "not_dispatched",
+          "error": {
+            "code": "AuthorizationDenied",
+            "stage": "Running",
+            "message": "The tool is not available."
+          }
+        }
+      }
+    },
+    {
+      "from": "core",
+      "json": {
+        "type": "result",
+        "execution": {
+          "run_id": "0123456789abcdef0123456789abcdef",
+          "status": "completed",
+          "output": {
+            "value": 1,
+            "content": []
+          },
+          "error": null,
+          "cleanup": "verified",
+          "calls": [
+            {
+              "call_id": 0,
+              "state": "response_received",
+              "rpc_error_code": null,
+              "error": null
+            },
+            {
+              "call_id": 1,
+              "state": "response_received",
+              "rpc_error_code": null,
+              "error": null
+            },
+            {
+              "call_id": 2,
+              "state": "response_received",
+              "rpc_error_code": -32000,
+              "error": null
+            },
+            {
+              "call_id": 3,
+              "state": "response_received",
+              "rpc_error_code": null,
+              "error": {
+                "code": "ProtocolError",
+                "stage": "Running",
+                "message": "m"
+              }
+            },
+            {
+              "call_id": 4,
+              "state": "not_dispatched",
+              "rpc_error_code": null,
+              "error": {
+                "code": "ResourceLimitExceeded",
+                "stage": "Running",
+                "message": "m",
+                "limit": {
+                  "kind": "downstream_sends",
+                  "observed": 33
+                }
+              }
+            },
+            {
+              "call_id": 5,
+              "state": "outcome_unknown",
+              "rpc_error_code": null,
+              "error": {
+                "code": "ResourceLimitExceeded",
+                "stage": "Running",
+                "message": "m",
+                "limit": {
+                  "kind": "downstream_receive_bytes",
+                  "observed": 1048577
+                }
+              }
+            }
+          ]
+        }
+      },
+      "gateway": "accept"
+    }
+  ],
+  "expected": {
+    "host_error": null,
+    "run": true,
+    "calls": [
+      {
+        "call_id": 0,
+        "state": "response_received",
+        "route": "tool",
+        "server_id": "synth",
+        "tool_id": "nope",
+        "metadata_sends": 0,
+        "tool_sends": 0,
+        "downstream_state": "not_dispatched"
+      },
+      {
+        "call_id": 1,
+        "state": "response_received",
+        "route": "tool",
+        "server_id": "synth",
+        "tool_id": "nope",
+        "metadata_sends": 0,
+        "tool_sends": 0,
+        "downstream_state": "not_dispatched"
+      },
+      {
+        "call_id": 2,
+        "state": "response_received",
+        "rpc_error_code": -32000,
+        "route": "tool",
+        "server_id": "synth",
+        "tool_id": "nope",
+        "metadata_sends": 0,
+        "tool_sends": 0,
+        "downstream_state": "not_dispatched"
+      },
+      {
+        "call_id": 3,
+        "state": "response_received",
+        "error": {
+          "code": "ProtocolError",
+          "stage": "Running",
+          "message": "m"
+        },
+        "route": "tool",
+        "server_id": "synth",
+        "tool_id": "nope",
+        "metadata_sends": 0,
+        "tool_sends": 0,
+        "downstream_state": "not_dispatched"
+      },
+      {
+        "call_id": 4,
+        "state": "not_dispatched",
+        "error": {
+          "code": "ResourceLimitExceeded",
+          "stage": "Running",
+          "message": "m",
+          "limit": {
+            "kind": "downstream_sends",
+            "observed": 33
+          }
+        },
+        "route": "tool",
+        "server_id": "synth",
+        "tool_id": "nope",
+        "metadata_sends": 0,
+        "tool_sends": 0,
+        "downstream_state": "not_dispatched"
+      },
+      {
+        "call_id": 5,
+        "state": "outcome_unknown",
+        "error": {
+          "code": "ResourceLimitExceeded",
+          "stage": "Running",
+          "message": "m",
+          "limit": {
+            "kind": "downstream_receive_bytes",
+            "observed": 1048577
+          }
+        },
+        "route": "tool",
+        "server_id": "synth",
+        "tool_id": "nope",
+        "metadata_sends": 0,
+        "tool_sends": 0,
+        "downstream_state": "not_dispatched"
+      }
+    ],
+    "terminated": false
+  }
+}

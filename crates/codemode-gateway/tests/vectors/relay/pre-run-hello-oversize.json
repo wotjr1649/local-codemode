@@ -1,0 +1,23 @@
+{
+  "name": "pre-run-hello-oversize",
+  "purpose": "A first frame header over 1 MiB + 64 KiB, with no body. The Gateway terminates the core; no run is written.",
+  "phase": "pre-run",
+  "allow": [
+    "echo"
+  ],
+  "host": {
+    "code": "// G echo (m2-run-code spec R1): calls the allowed synth/echo once; its result is the completion value.\ntools.call(\"synth\", \"echo\", { message: \"synthetic\" });\n"
+  },
+  "frames": [
+    {
+      "from": "core",
+      "declared": 1114113,
+      "gateway": "fault"
+    }
+  ],
+  "expected": {
+    "host_error": "VerificationFailed",
+    "run": false,
+    "terminated": true
+  }
+}

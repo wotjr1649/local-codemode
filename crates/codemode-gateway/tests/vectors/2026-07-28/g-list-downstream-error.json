@@ -225,7 +225,7 @@
             },
             {
               "name": "run_code",
-              "description": "Runs code over the allowed tools. Not available in this version.",
+              "description": "Runs a reviewed fixed script over the allowed tools in a fresh isolated Worker; any other code is refused.",
               "inputSchema": {
                 "type": "object",
                 "properties": {

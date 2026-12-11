@@ -22,7 +22,17 @@ pub enum SynthCheck {
     Link,
 }
 
-/// synth executable present, a regular file and not a link or reparse point.
+/// An executable (synth, or the core) present, a regular file and not a link or reparse point.
+/// The R2 core executable under the root (m2-run-code R2): no link or reparse point anywhere on its canonical path.
+pub fn check_core(root: &Path) -> SynthCheck {
+    let exe = crate::run::core_path(root);
+    match crate::root::refuse_links(&exe) {
+        Err(StartError::RootLink) => SynthCheck::Link,
+        Err(_) => SynthCheck::Missing,
+        Ok(()) => check_synth(&exe),
+    }
+}
+
 pub fn check_synth(path: &Path) -> SynthCheck {
     match fs::symlink_metadata(path) {
         Ok(m) if is_link(&m) => SynthCheck::Link,
@@ -41,6 +51,8 @@ pub struct Inputs<'a> {
     /// Whether a kill-on-close Job could be created and configured; doctor assigns no process to it.
     pub job_probe: JobResult,
     pub synth: SynthCheck,
+    /// m2-run-code R11: the core executable at its R2 path, present and not a link (doctor starts no core).
+    pub core: SynthCheck,
     pub supported_revisions: &'a [&'a str],
 }
 
@@ -86,11 +98,11 @@ fn name_time(name: &str) -> Option<String> {
 /// profile's and whose Host revision is not none. Every other file in the window that is not a valid record
 /// is counted and never printed; a valid record of another profile is just skipped.
 pub fn scan(root: &Path, name: &str, profile: &Profile) -> Scan {
-    let dir = record::runs_dir(root);
+    let dir = record::records_dir(root);
     let mut out = Scan::default();
     // Links or a missing directory mean nothing to read.
     let mut chain = root.to_path_buf();
-    for part in [".local", "runs", "gateway"] {
+    for part in record::RECORDS_CHAIN {
         chain.push(part);
         match fs::symlink_metadata(&chain) {
             Ok(m) if !is_link(&m) && m.is_dir() => {}
@@ -130,6 +142,14 @@ pub fn scan(root: &Path, name: &str, profile: &Profile) -> Scan {
     out
 }
 
+const fn check_str(c: SynthCheck) -> &'static str {
+    match c {
+        SynthCheck::Present => "present",
+        SynthCheck::Missing => "missing",
+        SynthCheck::Link => "link",
+    }
+}
+
 /// The R10 object. It reads records only when the root is found and the profile resolved, and makes no
 /// downstream connection.
 pub fn build(i: &Inputs) -> Value {
@@ -157,11 +177,8 @@ pub fn build(i: &Inputs) -> Value {
         })),
         "hint": i.hint.map(HintResult::as_str),
         "job_probe": i.job_probe.as_str(),
-        "synth": match i.synth {
-            SynthCheck::Present => "present",
-            SynthCheck::Missing => "missing",
-            SynthCheck::Link => "link",
-        },
+        "synth": check_str(i.synth),
+        "core": check_str(i.core),
         "rmcp_version": RMCP_VERSION,
         "supported_revisions": i.supported_revisions,
         "observation": observation,

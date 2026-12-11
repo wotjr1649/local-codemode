@@ -67,6 +67,11 @@ One file per case: `<host revision>/<name>.json`. Fields:
   answered; `{"$raw": "<text>"}` writes the text as one line; `{"$delay_ms": n}` waits n ms before the next line;
   `{"$close": true}` closes the peer's output (peer exit).
 - `profile`: the trusted settings of R2 for this case: `mode`, `host`, `record`, `servers`.
+- `core` (optional, m2-run-code R12): a scripted core peer for `run_code`, like the scripted synth peer. A list of
+  scripts; the n-th core the Gateway starts runs the n-th script, and a start past the list gets a core that writes
+  nothing. Steps: `{"write": <frame>}` writes one relay frame, where the string value `"$outcome"` stands for the
+  `outcome` of the last `tool_result` read; `{"read": "<type>"}` reads the next Gateway frame, which must have that
+  `type`. After the last step the core closes its output (core exit). Without `core`, no core can start.
 - `conditions` (optional), a fixed test seam, never an OS containment proof: `{"job": "fails"}` (the Gateway's own Job
   cannot be set up, R6) or `{"job": "child-membership-fails"}` (synth is spawned but the check of its Job membership
   right after spawn fails).
@@ -265,9 +270,11 @@ fails if any vector file is missing, extra or differs from this list.
 
 | Vector | SHA-256 |
 |---|---|
-| `2025-11-25/g-discovery.json` | `82df0ac5e052f15fb149abc8341e3416bf9f8ded8d007c53723c6b66399b4136` |
-| `2025-11-25/g-display-and-closed.json` | `f78fc6282d72438d9e70a57264f68f882c54f6b56bfcbb0da5e9543027414791` |
-| `2025-11-25/g-no-servers.json` | `7e1901d1425a1abaac150f3bcd0b34b3d5e71a8ea91be3e9f853c3bb4cd05b12` |
+| `2025-11-25/g-discovery.json` | `f64340b8d5c2ae436ef158cecd91ead17a41d095845b65e095fbf9012d46ac67` |
+| `2025-11-25/g-display-and-closed.json` | `793978d33836979106b5230fb23dea6fbbe6da17a97b41a9fb7b05d4b14c37ac` |
+| `2025-11-25/g-no-servers.json` | `5bd689e01946d9e53e0b240527b4ec1fd1b099e67a34ade1fec0a2dd57deecca` |
+| `2025-11-25/g-run-code-legacy-synth.json` | `35ac7e16ecdc699009d4d4ca1b3c1714f00816f635e073553ce9c3c752ab8803` |
+| `2025-11-25/g-run-code.json` | `4053bfb8bb0d1075b50edc2060fb8c1b019aad6f43232386a5d983b13c71a0df` |
 | `2025-11-25/h-deadline-and-list-changed.json` | `4659a38496529725d11de0227eabceef221b640036c22727fec02bb1ad2bdc9e` |
 | `2025-11-25/h-legacy-synth.json` | `e581b36800f3cdad1b95ef8a4964467c1a5afc95a3f46220b8084d5e23e0c04e` |
 | `2025-11-25/h-modern-synth.json` | `f66e4c425adfc5e7d48b6aeaaa24f6548b239826cc6a70322acbafc1a680e54f` |
@@ -276,7 +283,9 @@ fails if any vector file is missing, extra or differs from this list.
 | `2025-11-25/initialize-identity-missing.json` | `0c87e544a1b5ef99a338250798e1b536badf4ed99d6371f6f77b1294301b44dd` |
 | `2025-11-25/initialize-proposes-2026.json` | `c37458ad8fa105a27310999b85c6d2ffe1c7d230a0cef2df117b22214259ae7e` |
 | `2025-11-25/initialize-third-revision.json` | `71e9e98c671cc0df3fc7ac5853839ca6d1edc47b33946383147b25d3e028bebe` |
-| `2026-07-28/g-list-downstream-error.json` | `9b73ddaabac977d9416e5196865d896bcceef9d87297480dede92495b487175d` |
+| `2026-07-28/g-list-downstream-error.json` | `6a76a1dad9327d3ae0e7753550531d41838614e86382c0630bcc71a220e47fa2` |
+| `2026-07-28/g-run-code-legacy-synth.json` | `1a97c90dfb0096556af5ef02ddd3e56d8a43962a6a40c2589074ef7f4a0c959b` |
+| `2026-07-28/g-run-code.json` | `f3d0de66e2aa3965bf90c9282db79a1cc97c63e0eadacc674d1ca20c683ed1cc` |
 | `2026-07-28/h-admission-and-cancel.json` | `6f5dc2c8214fec08d626073814802cf7850bb998436f1afed32019ef2df022b7` |
 | `2026-07-28/h-child-job-membership.json` | `d602bb9dd87e597156f06a1bf8099d9ccba2bec7cb3ef465449eb99f6db50e42` |
 | `2026-07-28/h-empty-allow.json` | `61aa32c102f484febba64ebad992dd70352e822d088ecbe3be716a3f5f5a7caa` |
@@ -287,3 +296,60 @@ fails if any vector file is missing, extra or differs from this list.
 | `2026-07-28/h-negotiation-third-revision.json` | `ff2428694a6b6b5bea2312ea8e654ded9254258045bb22df9fa28bb29af485df` |
 | `2026-07-28/h-scripted-replies.json` | `02fd5ecd56914060e8ee484ed90eee4a75d55e685789a92947a0c5d773162d8c` |
 | `2026-07-28/lifecycle-discover.json` | `4f82345727b4fdccc93e35bad7dcfdc363dff447183a42c354870cbb49c653bf` |
+
+## 8. Relay vectors (m2-run-code R12)
+
+`relay/*.json` hold relay frame sequences between the Gateway and the core (spec R3). `pre-run-*` files cover the
+handshake before `run`; `active-*` files cover `run` and every later frame. The Gateway reads them in
+`tests/relay.rs` through its run driver against a scripted core peer, with the run's log of its verdict on each core
+frame; the core reads the same files through `include_str!` in the `relay.rs` unit tests. `tests/generations.rs`
+skips this folder.
+
+A file is one object: `name` (the file stem), `purpose`, `phase` (`pre-run` or `active`), `allow` (synth tool
+IDs of the one G server entry), `host` (the `run_code` arguments), `frames` and `expected`.
+
+Each frame has `from` (`core` or `gateway`) and exactly one body: `json` (a JSON value, written compact; an object
+`{"$repeat": [s, n]}` stands for the string `s` repeated `n` times), `raw` (the body as UTF-8 text) or `declared` (a
+header declaring that many bytes, with no body). A `run` frame from the Gateway also has `run: true`.
+
+- A core frame has `gateway`: the Gateway's verdict, recorded for every core frame the Gateway reads. `accept`;
+  `fault` (pre-run: the Gateway terminates the core and writes no `run`); `violation` (active: the Gateway's next
+  frame is `cancel` `violation`, sent once, and later frames are drained).
+- A Gateway frame has `core`: the core's verdict. `accept`; `violation` (the core's reader records a violation);
+  `rejected:<Code>` (a `run` the core refuses with that error code, with no backend call and no latch). Each `run`
+  frame is judged alone; later Gateway frames are judged in order through one reader, so one direction budget spans
+  them, with each earlier core `tool_call` awaited. A `pre-run` file's core gets no `run` and makes no backend call.
+- An optional `gateway_side` on a Gateway frame says the core side is forged: `replaced` (the Gateway writes the
+  frame in `written` here instead, compared exactly) or `none` (the Gateway never writes it; its reader skips the
+  frame).
+
+`expected` is the Host result: `host_error` (the `codemode.error` code, or `null` for a success),
+`run` (whether `codemode.run` is present), optional `calls` (`codemode.run.calls` exactly: the core's call records
+with the Gateway's ledger, spec R6 and R9) and `terminated` (whether the Gateway terminated the core). After the last
+frame the core peer closes its output and exits.
+
+### Approved relay vector hashes
+
+Approved by the owner on 2026-12-11 (chat) after an independent static review. SHA-256 of each file's exact bytes, in
+the core's `include_str!` order. `tests/relay.rs` and the core `include_str!` test fail if any relay vector is missing,
+extra or differs from this list.
+
+| Vector | SHA-256 |
+|---|---|
+| `relay/active-call-outcomes.json` | `73888a59a9a4745d99635f8f9ae78df9d0c5cc1d3c383e8ca042eb5dedb2a7b5` |
+| `relay/active-discovery-and-denials.json` | `4e3facef76ad7e4325b9f8fe212e4c64f11d184360d7ea88f0e02b61cd759dd8` |
+| `relay/active-gateway-faults.json` | `a75ec98301f0e186ecf2e2357e65a13ce674d4d79f08f38a564080c8c6966758` |
+| `relay/active-invalid-run-content.json` | `8b55f1e9d2f327faed4b44c793fbb90285c62a925a71761530d51074ebc05cab` |
+| `relay/active-invalid-run-version.json` | `70019ec7d03c090df91f49bf0420872400010f85ccc338e1526cd8966517c067` |
+| `relay/active-limit-body.json` | `366fba7ab649dc967447d601841617e87d2677e335c6ca8d3014134796b1fcba` |
+| `relay/active-order-violation.json` | `9c2799d21ba1a451fc9b6ba8e4b6d85999598b81d9c55c42962d6277db24d99a` |
+| `relay/active-oversize.json` | `28aa79a84e789fb7e086349526c060194d6a2bde0003f5813b7e03aef0f5ed83` |
+| `relay/active-second-call.json` | `daed95db8f9d3da9a0758e4335cd6d44aba7f37c53f1ba46116cc65581c5c3c9` |
+| `relay/pre-run-hello-different-version.json` | `5ee09bed613d90af07f84c02f4069f596ac0b4fcd6f1b09784f41813f5d3a76b` |
+| `relay/pre-run-hello-good.json` | `21079b2402078d53007be74862b209733d5208307a0159bf835b6632dad62ec1` |
+| `relay/pre-run-hello-malformed.json` | `6cfbab8e23aca5d7544931f0f70c2b197962063ec64da2e5975e8af3f324442b` |
+| `relay/pre-run-hello-missing-version.json` | `c5ab76e626db4cd1b56b7054d010d9f3b6fe7456cd434f1b3a17c1625bc57627` |
+| `relay/pre-run-hello-out-of-order.json` | `734673697a2016b6c24a9e28802a4dc88d23ed076ee1881e92774b2c07f3452e` |
+| `relay/pre-run-hello-oversize.json` | `7e933c159159ca5e7f903d0cb073264bd11fb717f763e8a29e52256665acb792` |
+| `relay/pre-run-hello-unknown-field.json` | `d09099ec53ca718b7f0043cd4ad7c4423cae247005e9e0b979ed47f68875e0fb` |
+| `relay/pre-run-hello-unknown-version.json` | `8ae5f9de79213bee9877099a00772e4e24ebf2ffb3d0e48e1ab892e4838c4799` |

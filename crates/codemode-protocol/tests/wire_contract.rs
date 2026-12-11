@@ -1,12 +1,13 @@
-//! C-03: 고정 합성 프레임으로 IPC v1의 경계·순서·오류 계약을 검사한다. OS/Worker 실행 없음.
+//! C-03: checks the IPC v2 boundary, order and error contract with fixed synthetic frames. No OS or Worker run.
 
 use std::io::Cursor;
 
 use codemode_protocol::limits::{MAX_DEPTH, MAX_FRAME, MAX_WORKER_OUTPUT};
 use codemode_protocol::{
     CallOutcome, CallReport, CallState, CancelReason, Cleanup, Envelope, ErrorBody, ErrorCode,
-    FrameReader, HostSession, Json, Message, Output, Payload, Profile, ProfileId, RunId, RunStatus,
-    Side, Stage, WireError, decode, encode, parse, write_frame,
+    FrameReader, HostSession, Json, Limit, LimitKind, Message, Output, PROTOCOL_VERSION, Payload,
+    Profile, ProfileId, RunId, RunStatus, Side, Stage, WireError, decode, encode, parse,
+    write_frame,
 };
 
 const RUN: &str = "0123456789abcdef0123456789abcdef";
@@ -67,6 +68,7 @@ fn err_body(code: ErrorCode) -> ErrorBody {
         code,
         stage: Stage::Running,
         message: "x".into(),
+        limit: None,
     }
 }
 
@@ -283,12 +285,12 @@ fn every_message_kind_round_trips() {
 }
 
 fn envelope_json(seq: &str, kind: &str, body: &str) -> String {
-    format!(r#"{{"version":1,"run_id":"{RUN}","seq":{seq},"kind":"{kind}","body":{body}}}"#)
+    format!(r#"{{"version":2,"run_id":"{RUN}","seq":{seq},"kind":"{kind}","body":{body}}}"#)
 }
 
 #[test]
 fn closed_union_rejects_unknown_missing_and_mistyped_fields() {
-    let hello_body = r#"{"protocol_version":1,"worker_build_id":"w"}"#;
+    let hello_body = r#"{"protocol_version":2,"worker_build_id":"w"}"#;
     assert!(
         decode(
             envelope_json("0", "Hello", hello_body).as_bytes(),
@@ -300,23 +302,23 @@ fn closed_union_rejects_unknown_missing_and_mistyped_fields() {
         envelope_json(
             "0",
             "Hello",
-            r#"{"protocol_version":1,"worker_build_id":"w","x":1}"#,
+            r#"{"protocol_version":2,"worker_build_id":"w","x":1}"#,
         ),
-        envelope_json("0", "Hello", r#"{"protocol_version":1}"#),
+        envelope_json("0", "Hello", r#"{"protocol_version":2}"#),
         envelope_json(
             "0",
             "Hello",
-            r#"{"protocol_version":2,"worker_build_id":"w"}"#,
-        ),
-        envelope_json(
-            "0",
-            "Hello",
-            r#"{"protocol_version":1,"worker_build_id":"has space"}"#,
+            r#"{"protocol_version":1,"worker_build_id":"w"}"#,
         ),
         envelope_json(
             "0",
             "Hello",
-            r#"{"protocol_version":1,"worker_build_id":""}"#,
+            r#"{"protocol_version":2,"worker_build_id":"has space"}"#,
+        ),
+        envelope_json(
+            "0",
+            "Hello",
+            r#"{"protocol_version":2,"worker_build_id":""}"#,
         ),
         envelope_json("0", "Bye", "{}"),
         envelope_json("\"0\"", "Hello", hello_body),
@@ -325,7 +327,7 @@ fn closed_union_rejects_unknown_missing_and_mistyped_fields() {
         envelope_json("4294967296", "Hello", hello_body),
         envelope_json("0", "Hello", hello_body).replace(RUN, &RUN.to_uppercase()),
         envelope_json("0", "Hello", hello_body).replace(RUN, &RUN[1..]),
-        envelope_json("0", "Hello", hello_body).replace(r#""version":1"#, r#""version":2"#),
+        envelope_json("0", "Hello", hello_body).replace(r#""version":2"#, r#""version":1"#),
         envelope_json("0", "Hello", hello_body).replace(r#","body""#, r#","extra":1,"body""#),
         envelope_json(
             "0",
@@ -416,9 +418,18 @@ fn outcome_branches_allow_only_their_fields() {
             &format!(r#"{{"call_id":0,"outcome":{outcome}}}"#),
         )
     };
-    let ok = r#"{"status":"response_received","result":{"content":[],"isError":false,"_meta":{}}}"#;
-    assert!(decode(tool_result(ok).as_bytes(), Side::Host).is_ok());
+    for ok in [
+        r#"{"status":"response_received","result":{"content":[],"isError":false,"_meta":{}}}"#,
+        r#"{"status":"response_received","error":{"code":"UnsupportedFeature","stage":"Running","message":"m"}}"#,
+    ] {
+        assert!(
+            decode(tool_result(ok).as_bytes(), Side::Host).is_ok(),
+            "{ok}"
+        );
+    }
     for bad in [
+        r#"{"status":"response_received","result":{"content":[]},"error":{"code":"ProtocolError","stage":"Running","message":"m"}}"#,
+        r#"{"status":"response_received","error":{"code":"ProtocolError","stage":"Running","message":"m"},"rpc_error":{"code":1,"message":"m"}}"#,
         r#"{"status":"response_received","result":{"content":[]},"rpc_error":{"code":1,"message":"m"}}"#,
         r#"{"status":"response_received","result":{"content":[],"isError":"no"}}"#,
         r#"{"status":"response_received","result":{}}"#,
@@ -538,17 +549,14 @@ fn code_limit_is_checked_before_start() {
 }
 
 #[test]
-fn tool_results_attach_by_call_id_in_any_order_once() {
+fn tool_results_attach_by_call_id_once() {
     let mut s = running(Profile::P0);
     s.receive(worker(1, tool_call(0))).unwrap();
-    s.receive(worker(2, tool_call(1))).unwrap();
     s.mark_dispatched(0).unwrap();
-    s.mark_dispatched(1).unwrap();
-    assert!(
-        s.tool_result(1, response()).unwrap().is_some(),
-        "reverse order is fine"
-    );
     assert!(s.tool_result(0, response()).unwrap().is_some());
+    s.receive(worker(2, tool_call(1))).unwrap();
+    s.mark_dispatched(1).unwrap();
+    assert!(s.tool_result(1, response()).unwrap().is_some());
     assert_eq!(
         s.tool_result(0, response()),
         Err(WireError::Order("duplicate completion"))
@@ -596,6 +604,39 @@ fn call_ids_must_be_sequential_and_bounded() {
         s.receive(worker(33, tool_call(32))),
         Err(WireError::Limit("tool calls"))
     );
+    let error = s.finish(Cleanup::Verified).error.unwrap();
+    assert_eq!(
+        (error.code, error.limit),
+        (
+            ErrorCode::ResourceLimitExceeded,
+            Some(Limit {
+                kind: LimitKind::ToolCalls,
+                observed: 33
+            })
+        )
+    );
+}
+
+/// m2-run-code spec R4 (decision 7): a ToolCall while an earlier call has no recorded completion is a violation.
+#[test]
+fn second_tool_call_in_flight_is_verification_failed() {
+    let mut s = running(Profile::P0);
+    s.receive(worker(1, tool_call(0))).unwrap();
+    s.mark_forwarded(0).unwrap();
+    let e = s.receive(worker(2, tool_call(1))).unwrap_err();
+    assert_eq!(
+        (e, e.code()),
+        (
+            WireError::Order("call in flight"),
+            ErrorCode::VerificationFailed
+        )
+    );
+    let r = s.finish(Cleanup::Verified);
+    assert_eq!(
+        (r.status, r.error.as_ref().map(|e| e.code)),
+        (RunStatus::Failed, Some(ErrorCode::VerificationFailed))
+    );
+    assert_eq!(states(&r), vec![(0, CallState::OutcomeUnknown)]);
 }
 
 #[test]
@@ -637,8 +678,6 @@ fn late_result_after_cancel_is_evidence_only() {
     let mut s = running(Profile::P0);
     s.receive(worker(1, tool_call(0))).unwrap();
     s.mark_dispatched(0).unwrap();
-    s.receive(worker(2, tool_call(1))).unwrap();
-    s.mark_dispatched(1).unwrap();
     let cancel = s.cancel(CancelReason::User).unwrap();
     assert!(matches!(
         decode(&cancel, Side::Host).unwrap().message,
@@ -650,7 +689,7 @@ fn late_result_after_cancel_is_evidence_only() {
         "not forwarded to the Worker"
     );
     s.receive(worker(
-        3,
+        2,
         Message::Result {
             output: output("late"),
         },
@@ -659,12 +698,15 @@ fn late_result_after_cancel_is_evidence_only() {
     let result = s.finish(Cleanup::Verified);
     assert_eq!(result.status, RunStatus::Cancelled);
     assert_eq!(result.output, None);
+    assert_eq!(states(&result), vec![(0, CallState::ResponseReceived)]);
+    // Without a late result the dispatched call stays cancel_requested.
+    let mut s = running(Profile::P0);
+    s.receive(worker(1, tool_call(0))).unwrap();
+    s.mark_dispatched(0).unwrap();
+    s.cancel(CancelReason::User).unwrap();
     assert_eq!(
-        states(&result),
-        vec![
-            (0, CallState::ResponseReceived),
-            (1, CallState::CancelRequested)
-        ]
+        states(&s.finish(Cleanup::Verified)),
+        vec![(0, CallState::CancelRequested)]
     );
 }
 
@@ -755,6 +797,7 @@ fn host_failure_before_start_is_rejected() {
         code: ErrorCode::MissingCapability,
         stage: Stage::Probed,
         message: "m".into(),
+        limit: None,
     });
     let r = s.finish(Cleanup::Verified);
     assert_eq!(
@@ -774,15 +817,26 @@ fn bridge_bytes_accumulate_across_results() {
         ),
     ]));
     let mut outcome = Ok(None);
+    let mut sizes = Vec::new();
     for id in 0..3 {
         s.receive(worker(id + 1, tool_call(id))).unwrap();
         outcome = s.tool_result(id, big.clone());
+        if let Ok(Some(frame)) = &outcome {
+            sizes.push(4 + frame.len() as u64);
+        }
     }
     assert_eq!(outcome, Err(WireError::Limit("bridge bytes")));
+    let error = s.finish(Cleanup::Verified).error.unwrap();
+    assert_eq!(error.code, ErrorCode::ResourceLimitExceeded);
+    // Every frame has the same size here; the refused third frame is counted too.
     assert_eq!(
-        s.finish(Cleanup::Verified).error.unwrap().code,
-        ErrorCode::ResourceLimitExceeded
+        error.limit,
+        Some(Limit {
+            kind: LimitKind::BridgeBytes,
+            observed: 3 * sizes[0]
+        })
     );
+    assert_eq!(sizes.len(), 2);
 }
 
 #[test]
@@ -916,6 +970,7 @@ fn first_failure_cause_is_kept() {
         code: ErrorCode::PolicyNotEnforceable,
         stage: Stage::Prepared,
         message: "m".into(),
+        limit: None,
     });
     assert!(s.receive(worker(0, hello())).is_err());
     let r = s.finish(Cleanup::Verified);
@@ -929,7 +984,6 @@ fn first_failure_cause_is_kept() {
 fn call_reports_keep_remote_error_classification() {
     let mut s = running(Profile::P0);
     s.receive(worker(1, tool_call(0))).unwrap();
-    s.receive(worker(2, tool_call(1))).unwrap();
     s.mark_dispatched(0).unwrap();
     s.tool_result(
         0,
@@ -940,6 +994,7 @@ fn call_reports_keep_remote_error_classification() {
         },
     )
     .unwrap();
+    s.receive(worker(2, tool_call(1))).unwrap();
     let denied = err_body(ErrorCode::AuthorizationDenied);
     s.tool_result(1, CallOutcome::NotDispatched(denied.clone()))
         .unwrap();
@@ -1021,7 +1076,7 @@ fn start_cancel_and_id_fields_are_closed() {
         envelope_json(
             "0",
             "Hello",
-            &format!(r#"{{"protocol_version":1,"worker_build_id":"{id}"}}"#),
+            &format!(r#"{{"protocol_version":2,"worker_build_id":"{id}"}}"#),
         )
     };
     assert!(decode(hello(&"b".repeat(64)).as_bytes(), Side::Worker).is_ok());
@@ -1050,6 +1105,9 @@ fn content_block_types_and_shapes_are_checked() {
     for ok in [
         r#"{"type":"text","text":"t","annotations":{"audience":["user"]}}"#,
         r#"{"type":"audio","data":"AA==","mimeType":"audio/wav"}"#,
+        r#"{"type":"image","data":"AAA=","mimeType":"image/png"}"#,
+        r#"{"type":"image","data":"+/9a","mimeType":"image/png"}"#,
+        r#"{"type":"image","data":"","mimeType":"image/png"}"#,
         r#"{"type":"resource_link","uri":"file:///x","name":"x"}"#,
         r#"{"type":"resource","resource":{"uri":"mem://x","text":"t"}}"#,
     ] {
@@ -1066,6 +1124,13 @@ fn content_block_types_and_shapes_are_checked() {
         r#"{"type":"resource","resource":{"uri":"mem://x"}}"#,
         r#"{"type":"resource","resource":{"uri":"mem://x","text":"t","blob":"AA=="}}"#,
         r#"{"type":"resource","resource":{"uri":"mem://x","blob":1}}"#,
+        // m2-run-code spec R4: image and audio data must be standard base64 with padding.
+        r#"{"type":"image","data":"AA","mimeType":"image/png"}"#,
+        r#"{"type":"image","data":"A===","mimeType":"image/png"}"#,
+        r#"{"type":"audio","data":"-_==","mimeType":"audio/wav"}"#,
+        r#"{"type":"audio","data":"AA==
+","mimeType":"audio/wav"}"#,
+        r#"{"type":"audio","data":"A=A=","mimeType":"audio/wav"}"#,
     ] {
         assert!(
             decode(result(bad).as_bytes(), Side::Worker).is_err(),
@@ -1079,13 +1144,22 @@ fn content_block_types_and_shapes_are_checked() {
             &format!(r#"{{"call_id":0,"outcome":{{"status":"response_received","result":{r}}}}}"#),
         )
     };
-    assert!(
-        decode(
-            tool_result(r#"{"content":[],"structuredContent":null}"#).as_bytes(),
-            Side::Host
-        )
-        .is_err()
-    );
+    // structuredContent is any JSON value; null stays distinct from absent.
+    for (r, has) in [
+        (r#"{"content":[],"structuredContent":null}"#, true),
+        (r#"{"content":[],"structuredContent":[1,"a"]}"#, true),
+        (r#"{"content":[]}"#, false),
+    ] {
+        let env = decode(tool_result(r).as_bytes(), Side::Host).unwrap();
+        let Message::ToolResult {
+            outcome: CallOutcome::Response(Json::Object(ref pairs)),
+            ..
+        } = env.message
+        else {
+            panic!("{r}")
+        };
+        assert_eq!(pairs.iter().any(|(k, _)| k == "structuredContent"), has);
+    }
     assert!(
         decode(
             tool_result(r#"{"content":[],"_meta":null}"#).as_bytes(),
@@ -1111,6 +1185,7 @@ fn worker_result_after_host_failure_is_not_success() {
         code: ErrorCode::ResourceLimitExceeded,
         stage: Stage::Running,
         message: "m".into(),
+        limit: None,
     });
     s.receive(worker(
         1,
@@ -1138,6 +1213,7 @@ fn tool_calls_racing_cancel_still_follow_order_and_limit() {
     let mut s = running(Profile::P0);
     for id in 0..32 {
         s.receive(worker(id + 1, tool_call(id))).unwrap();
+        s.tool_result(id, response()).unwrap();
     }
     s.cancel(CancelReason::User).unwrap();
     assert_eq!(
@@ -1351,4 +1427,192 @@ fn running_frame(profile: Profile) -> Vec<u8> {
     s.receive(worker(0, hello())).unwrap();
     s.mark_ready().unwrap();
     s.start(fixture()).unwrap()
+}
+
+/// m2-run-code spec R4 and R6 (AC-2): the v2 bodies round-trip, including the reserved discovery ID in ordinary
+/// ToolCall and ToolResult bodies, every CallOutcome branch, limit bodies and absent versus null fields.
+#[test]
+fn v2_bodies_round_trip() {
+    assert_eq!(PROTOCOL_VERSION, 2);
+    let limited = |code, kind, observed| ErrorBody {
+        code,
+        stage: Stage::Running,
+        message: "m".into(),
+        limit: Some(Limit { kind, observed }),
+    };
+    let discovery = parse(
+        br#"{"content":[{"type":"text","text":"{\"tools\":[]}"}],"structuredContent":{"tools":[]},"isError":false}"#,
+    )
+    .unwrap();
+    let outcomes = [
+        CallOutcome::Response(discovery),
+        CallOutcome::Response(parse(br#"{"content":[],"structuredContent":null}"#).unwrap()),
+        CallOutcome::Response(
+            parse(br#"{"content":[],"structuredContent":7,"_meta":{}}"#).unwrap(),
+        ),
+        CallOutcome::ResponseError(err_body(ErrorCode::UnsupportedFeature)),
+        CallOutcome::ResponseError(err_body(ErrorCode::ProtocolError)),
+        CallOutcome::NotDispatched(err_body(ErrorCode::Timeout)),
+        CallOutcome::NotDispatched(limited(
+            ErrorCode::ResourceLimitExceeded,
+            LimitKind::DownstreamSends,
+            33,
+        )),
+        CallOutcome::OutcomeUnknown(err_body(ErrorCode::MetadataChanged)),
+        CallOutcome::OutcomeUnknown(limited(
+            ErrorCode::ResourceLimitExceeded,
+            LimitKind::DownstreamReceiveBytes,
+            Limit::MAX_OBSERVED,
+        )),
+        CallOutcome::RpcError {
+            code: -32002,
+            message: "downstream error".into(),
+            data: None,
+        },
+    ];
+    let mut host: Vec<Message> = outcomes
+        .into_iter()
+        .map(|outcome| Message::ToolResult {
+            call_id: 0,
+            outcome,
+        })
+        .collect();
+    host.push(Message::Error(limited(
+        ErrorCode::InvalidRequest,
+        LimitKind::CodeBytes,
+        64 * 1024 + 1,
+    )));
+    let from_worker = [
+        Message::ToolCall {
+            call_id: 0,
+            server_id: "__codemode__".into(),
+            tool_id: "search_tools".into(),
+            arguments: parse(br#"{"query":"x"}"#).unwrap(),
+        },
+        Message::Error(limited(
+            ErrorCode::ResourceLimitExceeded,
+            LimitKind::JsHeap,
+            1,
+        )),
+    ];
+    for (side, messages) in [(Side::Host, &host[..]), (Side::Worker, &from_worker[..])] {
+        for message in messages {
+            let env = worker(3, message.clone());
+            let bytes = encode(&env, side).unwrap();
+            assert!(String::from_utf8_lossy(&bytes).contains(r#""version":2"#));
+            assert_eq!(decode(&bytes, side).unwrap(), env);
+        }
+    }
+    // A limit-less body carries no limit key on the wire.
+    let plain = encode(
+        &worker(0, Message::Error(err_body(ErrorCode::RuntimeError))),
+        Side::Worker,
+    )
+    .unwrap();
+    assert!(!String::from_utf8_lossy(&plain).contains("limit"));
+}
+
+/// m2-run-code spec R4: version 1 or any other version, in the envelope or in Hello, is VerificationFailed.
+#[test]
+fn version_1_envelope_and_hello_are_verification_failed() {
+    let hello = |envelope: u32, body: u32| {
+        format!(
+            r#"{{"version":{envelope},"run_id":"{RUN}","seq":0,"kind":"Hello","body":{{"protocol_version":{body},"worker_build_id":"w"}}}}"#
+        )
+    };
+    assert!(decode(hello(2, 2).as_bytes(), Side::Worker).is_ok());
+    for (envelope, body) in [(1, 1), (1, 2), (2, 1), (3, 2), (2, 3)] {
+        let e = decode(hello(envelope, body).as_bytes(), Side::Worker).unwrap_err();
+        assert_eq!(e.code(), ErrorCode::VerificationFailed, "{envelope} {body}");
+    }
+}
+
+/// m2-run-code spec R4: `limit` is allowed with ResourceLimitExceeded, and with InvalidRequest only for code_bytes and
+/// request_bytes; `observed` is an integer `0..2^53-1`.
+#[test]
+fn limit_is_allowed_only_with_its_codes() {
+    let error = |code: &str, limit: &str| {
+        envelope_json(
+            "0",
+            "Error",
+            &format!(r#"{{"code":"{code}","stage":"Running","message":"m","limit":{limit}}}"#),
+        )
+    };
+    let kind = |kind: &str| format!(r#"{{"kind":"{kind}","observed":5}}"#);
+    for ok in [
+        error("ResourceLimitExceeded", &kind("tool_calls")),
+        error(
+            "ResourceLimitExceeded",
+            &kind("worker_stdout_declared_bytes"),
+        ),
+        error(
+            "ResourceLimitExceeded",
+            r#"{"kind":"js_time","observed":9007199254740991}"#,
+        ),
+        error("InvalidRequest", &kind("code_bytes")),
+        error("InvalidRequest", &kind("request_bytes")),
+    ] {
+        assert!(decode(ok.as_bytes(), Side::Worker).is_ok(), "{ok}");
+    }
+    for bad in [
+        error("InvalidRequest", &kind("tool_calls")),
+        error("ResourceLimitExceeded", &kind("code_bytes")),
+        error("RuntimeError", &kind("js_heap")),
+        error("VerificationFailed", &kind("worker_frame_bytes")),
+        error("ResourceLimitExceeded", &kind("host_response_bytes")),
+        error("ResourceLimitExceeded", &kind("unknown")),
+        error(
+            "ResourceLimitExceeded",
+            r#"{"kind":"js_time","observed":9007199254740992}"#,
+        ),
+        error(
+            "ResourceLimitExceeded",
+            r#"{"kind":"js_time","observed":-1}"#,
+        ),
+        error(
+            "ResourceLimitExceeded",
+            r#"{"kind":"js_time","observed":1.0}"#,
+        ),
+        error("ResourceLimitExceeded", r#"{"kind":"js_time"}"#),
+        error(
+            "ResourceLimitExceeded",
+            r#"{"kind":"js_time","observed":1,"x":1}"#,
+        ),
+        error("ResourceLimitExceeded", "null"),
+    ] {
+        assert!(
+            decode(bad.as_bytes(), Side::Worker).is_err(),
+            "accepted {bad}"
+        );
+    }
+}
+
+/// m2-run-code spec R4: the four call codes appear only in ToolResult error bodies; no side may send them in Error.
+#[test]
+fn call_error_codes_appear_only_in_tool_results() {
+    for code in [
+        ErrorCode::Timeout,
+        ErrorCode::MetadataChanged,
+        ErrorCode::ServerUnavailable,
+        ErrorCode::ProtocolError,
+    ] {
+        assert!(code.call_only() && !code.worker_may_send());
+        assert_eq!(ErrorCode::from_name(code.as_str()), Some(code));
+        let error = envelope_json(
+            "0",
+            "Error",
+            &format!(
+                r#"{{"code":"{}","stage":"Running","message":"m"}}"#,
+                code.as_str()
+            ),
+        );
+        for side in [Side::Host, Side::Worker] {
+            assert!(decode(error.as_bytes(), side).is_err(), "{code:?} {side:?}");
+        }
+        let result = Message::ToolResult {
+            call_id: 0,
+            outcome: CallOutcome::OutcomeUnknown(err_body(code)),
+        };
+        assert!(encode(&worker(0, result), Side::Host).is_ok());
+    }
 }
