@@ -546,10 +546,14 @@ fn kill_sample(n: u32, how: Kill) {
     // The Gateway is killed or closed in every branch; task_processes_gone bounds the wait for it and its core.
     let gone = task_processes_gone(&procs, Duration::from_secs(31));
     let after = snapshot("kill-after");
+    // R15: the killed core's run directory, holding only its deny list, is the one expected entry besides the locks.
+    let run_dir = run_lock[RUN_LOCK.len()..].to_owned();
+    let only_deny_list = holds_only_deny_list(&runs().join(&run_dir));
     let residue = !gone
+        || !only_deny_list
         || after
             .as_ref()
-            .is_none_or(|a| !clean(&before, a, &[run_lock.clone(), guard.clone()]));
+            .is_none_or(|a| !clean(&before, a, &[run_lock.clone(), run_dir, guard.clone()]));
     // Reap the Gateway only once its exit is established; otherwise end this sample's own child, still bounded.
     if !gone {
         let _ = gw.child.kill();
@@ -624,6 +628,17 @@ fn host_tree_termination_without_eof() {
     kill_sample(4, Kill::TreeWithoutEof);
 }
 
+/// R15: whether a killed run's directory holds exactly one entry, the regular file `deny-list.txt`; a read error, a
+/// link, a directory of that name or any other entry is residue.
+fn holds_only_deny_list(dir: &Path) -> bool {
+    std::fs::read_dir(dir)
+        .and_then(|d| {
+            d.map(|e| e.and_then(|e| Ok((e.file_name(), e.file_type()?.is_file()))))
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .is_ok_and(|entries| matches!(&entries[..], [(name, true)] if name == "deny-list.txt"))
+}
+
 /// A complete synthetic snapshot in the form of residue-snapshot.ps1.
 #[cfg(test)]
 fn synthetic_snapshot() -> Value {
@@ -650,4 +665,29 @@ fn incomplete_snapshots_are_never_clean() {
         assert!(!clean(&s, &s, &[]), "{s}");
         assert!(!clean(&good, &s, &[]), "{s}");
     }
+}
+
+/// R15 (review of the kill-sample amendment): only the regular deny-list file is the expected run directory content.
+#[test]
+fn only_a_deny_list_file_is_expected() {
+    let base = std::env::temp_dir().join(format!("ng-deny-list-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let case = |name: &str| {
+        let d = base.join(name);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    };
+    let file = case("file");
+    std::fs::write(file.join("deny-list.txt"), "x").unwrap();
+    assert!(holds_only_deny_list(&file));
+    let dir = case("dir");
+    std::fs::create_dir(dir.join("deny-list.txt")).unwrap();
+    assert!(!holds_only_deny_list(&dir));
+    assert!(!holds_only_deny_list(&case("empty")));
+    let extra = case("extra");
+    std::fs::write(extra.join("deny-list.txt"), "x").unwrap();
+    std::fs::write(extra.join("other"), "x").unwrap();
+    assert!(!holds_only_deny_list(&extra));
+    assert!(!holds_only_deny_list(&base.join("missing")));
+    std::fs::remove_dir_all(&base).unwrap();
 }
