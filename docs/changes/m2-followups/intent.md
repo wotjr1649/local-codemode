@@ -46,6 +46,8 @@ registration and authorization, which makes L1 reachable and builds on the run-l
 - A spawn refusal that is proven to happen before any Worker could exist does not leave a run lock (or removes the one
   just written), while every path where a Worker may have existed keeps the lock exactly as today.
 - The core and synth children inherit no Gateway handle other than the standard handles the Gateway gives them.
+- Repository tooling and lasting docs supervise long commands with `tether` instead of `jobrun`, with the timeout,
+  stop and exit-status handling each caller relies on shown to hold under `tether`.
 - Every product and tooling path that reads, stores, compares or prints the OS revision handles a five-digit UBR, shown
   by tests.
 - The chrono advisory has a recorded disposition, and the cargo deny result for it stays visible.
@@ -59,14 +61,15 @@ registration and authorization, which makes L1 reachable and builds on the run-l
   must.
 - Gateway workspace: `run.rs` (L1 validation before relay), the core and synth spawn paths (L3), their tests and vectors
   if a relay vector changes.
-- Tooling: `scripts/regate.ps1` and any helper that handles the revision, only where the five-digit check finds a
-  defect; the public-text privacy check, which today has no build or revision rule (the spec decides whether to extend
+- Tooling: `scripts/regate.ps1` and any helper that handles the revision, where the five-digit check finds a
+  defect; `scripts/regate.ps1` and the `host-nested` and `elevated-host` fixtures, which start `jobrun` today; the public-text privacy check, which today has no build or revision rule (the spec decides whether to extend
   `scripts/privacy-check.ps1` or add a separate named scan).
 - Contracts: [gateway §11](../../specs/gateway.md) (L1, L2, L3 wording, including its run-lock rule),
   [native-gate](../../specs/native-gate.md) (its run-lock deletion rule, which today allows deletion only after a
   verified cleanup: the spec settles whether proven non-creation is a verified verdict or a narrowly named exception,
-  and keeps both contracts consistent; any five-digit change), [decisions](../../specs/decisions.md) for the chrono disposition, both
-  READMEs if their status lines change.
+  and keeps both contracts consistent; any five-digit change), [decisions](../../specs/decisions.md) for the chrono disposition, [conformance](../../specs/conformance.md),
+  [regate](../../specs/regate.md) and [workspace](../../specs/workspace.md) for the supervisor change, both READMEs
+  (their recovery step names `jobrun --list`, and their status lines if they change).
 - Local state: the owner's OS update; the gate acceptance table gets a new row through the owner-approved regate; the
   current row stops matching.
 
@@ -81,7 +84,8 @@ registration and authorization, which makes L1 reachable and builds on the run-l
   the owner approves it.
 - The regate follows [regate](../../specs/regate.md) on the final candidate only, with every owner step; no row is edited
   by hand or keyed without UBR.
-- Public text holds no machine data (exact build and UBR of this PC, edition, key hashes, timings).
+- Public text holds no machine data (exact build and UBR of this PC, edition, key hashes, timings). A public release
+  number equal to this PC's exact build and UBR pair counts as machine data.
 
 ## Decisions
 
@@ -94,9 +98,16 @@ registration and authorization, which makes L1 reachable and builds on the run-l
 - Owner (UI, 2026-12-12): chrono is recorded as an accepted maintenance warning owned upstream by mxc-sdk (no fork, no
   replacement in this change), with a recheck in each monthly window; a patched or replacement release upstream reopens
   it. Reason: no patched version exists and no vulnerability is claimed.
-- Proposed: L3 is fixed for both Gateway children (core and synth) in the shared spawn path rather than only the new core
-  call site; the method (an explicit handle list or clearing the inherit flag on the Gateway's own handles) is chosen in
-  the spec.
+- Owner (UI, 2026-12-12, after the design audit): L3 is fixed for both Gateway children (core and synth) with an
+  explicit per-child handle list (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`), as the launcher does, not by clearing the
+  inherit flag on the Gateway's own handles. Reason: a sweep cannot prove it saw every inheritable handle while other
+  threads open and close handles.
+- Owner (UI, 2026-12-12, after the design audit): the public-text check rejects every occurrence of this PC's exact
+  build and UBR pair, even where it is quoted as a public release number; other release numbers stay permitted.
+  Reason: it matches the AGENTS.md public-text rule and needs no allowlist.
+- Owner (UI, 2026-12-12, after the design audit): the repository's own supervisor changes from `jobrun` to `tether`
+  in this change (scripts, fixtures, lasting docs and READMEs), following the updated global guidance. Records in
+  docs/changes/archive/ and docs/conversations/ stay as they are.
 - Proposed: the maint-2026-12 follow-up nits and the n08 robustness item stay out of scope.
 
 ## Open questions
@@ -122,8 +133,11 @@ None
 - Five-digit UBR: tests parse, match and print a gate key and doctor output with a revision of at least 10000, and the
   regate script's key handling round-trips it (its self-test today uses a one-digit revision). The public-text check
   the spec names rejects a synthetic complete build marker with a five-digit revision without printing it, accepts
-  permitted public text (public release numbers, synthetic test values), and covers both the index and the tracked
+  permitted public text (public release numbers other than this PC's exact pair, synthetic test values), and covers both the index and the tracked
   working tree; no value of this PC goes into a tracked fixture. A final public-text review of the change passes.
+- Supervisor: no tracked file outside docs/changes/archive/ and docs/conversations/ names `jobrun` as a command to
+  run; the regate script's self-test and the regate run use `tether`, and each caller that reads a supervisor exit
+  status or stops a supervised run is shown to handle `tether`'s codes and stop behaviour.
 - chrono: the disposition is recorded in decisions; cargo deny output for it is shown, not hidden.
 - Both workspaces: the AGENTS.md fmt, clippy and test commands exit 0; linkcheck, doc-tokens and privacy-check pass.
 - Regate: every mandatory step PASS in order on the final candidate after the OS update, independent review, owner row
@@ -135,6 +149,6 @@ None
 - In scope: the items above, their contracts and tests, and the regate.
 - Out of scope: M3 work, dependency updates, new fixtures or a wider execution scope, the maint-2026-12 nits, n08
   robustness, legacy cleanup, Host smoke (unless the spec shows the Host-facing result changes).
-- Depends on: the owner's OS update; the pinned toolchain and crates as they are.
+- Depends on: the owner's OS update; the pinned toolchain and crates as they are; `tether` installed on this PC.
 - Needs the owner's authority: approving this intent and the spec and plan, installing the OS update, every regate owner
   step and the row approval, each Native run, every commit, push and the merge.
