@@ -1,6 +1,6 @@
 # Plan: M2 synthetic Gateway, second change (run_code relay, IPC version and regate)
 
-Status: approved 2026-12-11 by owner (chat); sha256 6ac5e10ce459dd654c848b732a9413fb8801fed2a7bccda99629f6a9e63e0969
+Status: draft
 
 ## Goal
 
@@ -94,8 +94,9 @@ Owner-only steps are marked **(owner)**. Nothing in a task runs before its appro
     These are the regate's conformance runs before the row. AC-9, AC-11.
 17. **(owner)** Approves the production Native G run: recheck this PC's support conditions, start with the smoke Worker,
     then the `native_g.rs` end-to-end, lifecycle, kill and Host shutdown pair cases (spec R15) with independent
-    observation and the R15 guard; owner recovery of the run lock (spec R10 procedure) after each kill sample, then one
-    smoke that removes exactly the killed run's directory and a snapshot equal to the sample's before-snapshot (R15).
+    observation and the R15 guard; owner recovery of the locks (spec R10 procedure) after each kill sample, then one
+    smoke that removes exactly the killed run's directory (nothing after the cooperative outcome of Host shutdown pair
+    (a), which leaves no run lock or run directory) and a snapshot equal to the sample's before-snapshot (R15).
     AC-12, AC-13.
 18. **(owner)** Host smoke in both Hosts (R15), recording each Host's version, its observed shutdown behavior during and
     after a run, and any run lock left; owner recovery per spec R10 when one is left. AC-14.
@@ -140,7 +141,7 @@ Owner-only steps are marked **(owner)**. Nothing in a task runs before its appro
 | AC-10 | The three AGENTS.md commands for each workspace; C-02–C-07, C-10–C-13, C-16, C-18, C-20; the C-09 regression set | Every `test result` line shows `0 failed`; Native tests listed as ignored; the frozen set `matched` |
 | AC-11 | C-24 after the task 13 change; `scripts/regate.ps1 -Step <step>` in the task 16 order; the wrong-hash `apply` | Each mandatory step PASS in `state.json` in order; `pre_row_refusal` exit 0 with `1 passed`; the wrong-hash `apply` exits nonzero with the table SHA-256 unchanged; C-08 Ready and `row_matched` after the approved `apply`; `post` PASS |
 | AC-12 | **(owner)** `jobrun --timeout 900 -- cargo test --locked @gw --release --test native_g -- --ignored --exact fixed_fixtures_end_to_end` | Each R1 row as specified |
-| AC-13 | `--test lifecycle`, `--test run_code`; core `relay::` cause tests; core `latch::relay_owner_state`; `relay_exe` `run_lock_refuses_after_restart` with `--ignored`; **(owner)** the `native_g` lifecycle and kill cases with `residue-snapshot.ps1` before and after | No remaining task process; the R10 cause table; console Ctrl-C unchanged; the run lock survives a restart and refuses both paths with `CleanupFailed`; an active or unproven owner is never reported `ended`; Host shutdown pairs take the Gateway-death path; no retry |
+| AC-13 | `--test lifecycle`, `--test run_code`; core `relay::` cause tests; core `latch::relay_owner_state`; `relay_exe` `run_lock_refuses_after_restart` with `--ignored`; **(owner)** the `native_g` lifecycle and kill cases with `residue-snapshot.ps1` before and after | No remaining task process; the R10 cause table; console Ctrl-C unchanged; the run lock survives a restart and refuses both paths with `CleanupFailed`; an active or unproven owner is never reported `ended`; Host shutdown pair (b) takes the Gateway-death path and pair (a) that path or R15's cooperative outcome; no retry |
 | AC-14 | **(owner)** Host smoke per R15 | Observations recorded; no claim beyond them |
 | AC-15 | `node .work/devflow/linkcheck.mjs` on changed documents; `node .work/devflow/doc-tokens.mjs defined docs/specs`; `scripts/privacy-check.ps1` | 0 link failures; all used IDs defined; privacy check exit 0 |
 | AC-16 | `cargo test --locked @gw --test record`, `--test doctor`, `--test lifecycle` | Records written and read only under `.local/gateway/records/`; a record planted under `.local/runs/gateway/` neither read, moved nor deleted; the moved lifecycle failure prints the fixed line once and recovers |
