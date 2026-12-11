@@ -1,6 +1,6 @@
 # Intent: M2 synthetic Gateway, second change (run_code relay, IPC version and regate)
 
-Status: draft
+Status: approved 2026-12-11 by owner (chat); sha256 5b121e69476842c0ed1a49817a08535489c730f7d258d514ee739d5466410cb1
 
 ## Problem
 
