@@ -5,18 +5,21 @@
 
 use std::collections::BTreeSet;
 use std::fs::OpenOptions;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use codemode_gateway::record::{self, Record};
 use codemode_gateway::run::core_path;
 use codemode_gateway::start::HINT_VAR;
 use serde_json::{Value, json};
 
 const PROFILE: &str = "native-g";
+/// As PROFILE with `record: true`; only the g-slow late-reply check needs a record (spec R15).
+const REC_PROFILE: &str = "native-g-rec";
 const RUN_LOCK: &str = "cleanup-uncertain.relay-";
 const MAIN_LOCK: &str = "cleanup-uncertain";
 
@@ -38,19 +41,41 @@ struct Gw {
     child: Child,
     stdin: Option<ChildStdin>,
     lines: Receiver<String>,
+    /// The whole stderr once the Gateway exits; only when started with `start_capturing`.
+    stderr: Option<Receiver<std::io::Result<Vec<u8>>>>,
     next: u64,
 }
 
 impl Gw {
     fn start(exe: &Path, profile: &str) -> Self {
+        Self::start_with(exe, profile, false)
+    }
+
+    /// As `start`, keeping stderr for `close_stderr`.
+    fn start_capturing(exe: &Path, profile: &str) -> Self {
+        Self::start_with(exe, profile, true)
+    }
+
+    fn start_with(exe: &Path, profile: &str, capture: bool) -> Self {
         let mut child = Command::new(exe)
             .args(["serve", "--profile", profile])
             .env_remove(HINT_VAR)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(if capture {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .spawn()
             .unwrap();
+        let stderr = child.stderr.take().map(|e| {
+            let (tx, rx) = mpsc::channel();
+            thread::spawn(move || {
+                let _ = tx.send(read_all(e));
+            });
+            rx
+        });
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().unwrap();
         let (tx, lines) = mpsc::channel();
@@ -65,6 +90,7 @@ impl Gw {
             child,
             stdin,
             lines,
+            stderr,
             next: 2,
         };
         gw.send(
@@ -72,7 +98,12 @@ impl Gw {
             "protocolVersion": "2025-11-25", "capabilities": {},
             "clientInfo": {"name": "claude-code", "version": "2.0.0"}}}),
         );
-        assert_eq!(gw.recv(Duration::from_secs(10))["id"], 1);
+        // A Gateway that exits at once usually means an undefined profile: blocked, not a product failure.
+        let first = gw
+            .lines
+            .recv_timeout(Duration::from_secs(10))
+            .expect("blocked: no initialize response (is the profile defined?)");
+        assert_eq!(serde_json::from_str::<Value>(&first).unwrap()["id"], 1);
         gw.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
         gw
     }
@@ -105,14 +136,27 @@ impl Gw {
         r["result"].clone()
     }
 
-    /// Closes stdin and waits up to `wait` for the exit.
-    fn close(mut self, wait: Duration) {
+    /// Closes stdin and waits up to `wait` for the exit; the exit status.
+    fn close(mut self, wait: Duration) -> ExitStatus {
         self.stdin = None;
         let until = Instant::now() + wait;
-        while self.child.try_wait().unwrap().is_none() {
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return status;
+            }
             assert!(Instant::now() < until, "the Gateway did not exit in time");
             thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    /// `close`, then the exit status and the Gateway's whole stderr; stderr missing, unread to its end or failed to
+    /// read is blocked.
+    fn close_stderr(mut self, wait: Duration) -> (ExitStatus, String) {
+        let stderr = self.stderr.take();
+        let status = self.close(wait);
+        let read = stderr.and_then(|rx| rx.recv_timeout(Duration::from_secs(5)).ok());
+        let text = captured(read).unwrap_or_else(|e| panic!("blocked: {e}"));
+        (status, text)
     }
 }
 
@@ -120,8 +164,12 @@ fn codemode(result: &Value) -> &Value {
     &result["structuredContent"]["codemode"]
 }
 
+fn gateway_on(profile: &str) -> Gw {
+    Gw::start(Path::new(env!("CARGO_BIN_EXE_codemode-gateway")), profile)
+}
+
 fn gateway() -> Gw {
-    Gw::start(Path::new(env!("CARGO_BIN_EXE_codemode-gateway")), PROFILE)
+    gateway_on(PROFILE)
 }
 
 fn runs() -> PathBuf {
@@ -234,6 +282,285 @@ fn task_processes_gone(before: &BTreeSet<(u32, String)>, wait: Duration) -> bool
     }
 }
 
+/// synth's fixed `blocks` content as an independent literal (synth/src/tools.rs `blocks_json`; the same copy is in
+/// tests/results.rs): the expected whole `content` array of g-blocks.
+fn blocks() -> Value {
+    json!([
+        {"type": "text", "text": "synth blocks", "_meta": {"synth/block": "text"}},
+        {"type": "image", "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==", "mimeType": "image/png", "_meta": {"synth/block": "image"}},
+        {"type": "audio", "data": "UklGRiYAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQIAAACAgA==", "mimeType": "audio/wav", "_meta": {"synth/block": "audio"}},
+        {"type": "resource_link", "uri": "synth://blocks/link", "name": "link", "mimeType": "text/plain",
+         "_meta": {"synth/block": "resource_link"}},
+        {"type": "resource",
+         "resource": {"uri": "synth://blocks/embedded", "mimeType": "text/plain", "text": "embedded"},
+         "_meta": {"synth/block": "resource"}},
+    ])
+}
+
+/// Reads `r` to its end; any read error loses the whole read, so a valid-looking prefix is never evidence.
+fn read_all(mut r: impl Read) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    r.read_to_end(&mut bytes).map(|_| bytes)
+}
+
+/// Captured stderr text from a channel result: a missing delivery or a read error is no capture.
+fn captured(read: Option<std::io::Result<Vec<u8>>>) -> Result<String, &'static str> {
+    match read {
+        Some(Ok(bytes)) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
+        Some(Err(_)) => Err("the Gateway's stderr could not be read to its end"),
+        None => Err("the Gateway's stderr was not delivered"),
+    }
+}
+
+/// R15: whether a record-producing Gateway's last published version is its final one: it exited with success (a
+/// crash can leave an earlier good version without any diagnostic) and its stderr has no record-publication failure line.
+fn record_is_final(exit_ok: bool, stderr: &str) -> bool {
+    exit_ok && !stderr.contains(record::WRITE_FAILED_LINE)
+}
+
+/// The names in `dir`, listed completely: an entry error or a name that is not UTF-8 fails the whole listing.
+fn list_names(dir: &Path) -> std::io::Result<BTreeSet<String>> {
+    std::fs::read_dir(dir)?
+        .map(|e| {
+            e?.file_name()
+                .into_string()
+                .map_err(|_| std::io::Error::other("a name is not UTF-8"))
+        })
+        .collect()
+}
+
+/// The record directory's names before a record-writing Gateway starts; a directory not created yet is empty, any
+/// other failure is blocked.
+fn record_names_before() -> BTreeSet<String> {
+    match list_names(&record::records_dir(&repo_root())) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeSet::new(),
+        r => r.expect("blocked: the records directory could not be listed"),
+    }
+}
+
+/// R15: the one record file the Gateway process `pid` published, among the names that are new since `before`
+/// (ending `-<pid>.json`); none or several is an error, and an older file with the same ID is never picked.
+fn pick_new(
+    before: &BTreeSet<String>,
+    after: &BTreeSet<String>,
+    pid: u32,
+) -> Result<String, String> {
+    let suffix = format!("-{pid}.json");
+    let new: Vec<&String> = after
+        .difference(before)
+        .filter(|n| n.ends_with(&suffix))
+        .collect();
+    match new[..] {
+        [one] => Ok(one.clone()),
+        _ => Err(format!("{} new record files for the Gateway", new.len())),
+    }
+}
+
+/// R15: the record the closed Gateway `pid` published as a new file; anything unproven is blocked.
+fn record_of(pid: u32, before: &BTreeSet<String>) -> Record {
+    let dir = record::records_dir(&repo_root());
+    let after = list_names(&dir).expect("blocked: the records directory could not be listed");
+    let name = pick_new(before, &after, pid).unwrap_or_else(|e| panic!("blocked: {e}"));
+    record::read(&dir.join(name)).expect("blocked: the record file could not be read")
+}
+
+/// One process of the independent query: image name, ID, creation time (FILETIME) and parent ID.
+#[derive(Debug, PartialEq)]
+struct Proc {
+    name: String,
+    pid: u32,
+    created: u64,
+    parent: u32,
+}
+
+/// All-or-nothing parse of the query output, one `PID CREATED PARENT NAME` line per process: empty output or any
+/// line that does not parse is no observation.
+fn parse_procs(text: &str) -> Option<Vec<Proc>> {
+    let procs: Option<Vec<Proc>> = text
+        .lines()
+        .map(|l| {
+            let mut f = l.splitn(4, ' ');
+            Some(Proc {
+                pid: f.next()?.parse().ok()?,
+                created: f.next()?.parse().ok()?,
+                parent: f.next()?.parse().ok()?,
+                name: f.next().filter(|n| !n.is_empty())?.to_owned(),
+            })
+        })
+        .collect();
+    procs.filter(|p| !p.is_empty())
+}
+
+/// Whether `p` descends from `gateway` within 8 parent steps; a parent must be older than its child, so a reused
+/// parent ID never links.
+fn descends(procs: &[Proc], p: &Proc, gateway: u32) -> bool {
+    let mut cur = p;
+    for _ in 0..8 {
+        let Some(up) = procs
+            .iter()
+            .find(|q| q.pid == cur.parent && q.created <= cur.created)
+        else {
+            return false;
+        };
+        if up.pid == gateway {
+            return true;
+        }
+        cur = up;
+    }
+    false
+}
+
+/// R15: the sample's Worker (PID, creation time) when the query shows this Gateway's own synth child and a Worker,
+/// absent `before`, that descends from the Gateway. Process presence only: it is not evidence of the downstream send.
+fn sample_worker(
+    procs: &[Proc],
+    gateway: u32,
+    before: &BTreeSet<(u32, String)>,
+) -> Option<(u32, u64)> {
+    let synth = procs
+        .iter()
+        .any(|p| p.name.eq_ignore_ascii_case("codemode-synth-server.exe") && p.parent == gateway);
+    let worker = procs.iter().find(|p| {
+        p.name.eq_ignore_ascii_case("codemode-worker.exe")
+            && !before.contains(&(p.pid, p.created.to_string()))
+            && descends(procs, p, gateway)
+    })?;
+    synth.then_some((worker.pid, worker.created))
+}
+
+/// How a bounded observer ended.
+#[derive(Debug, PartialEq)]
+enum Bounded {
+    /// Exited with success, its whole stdout read, all within the deadline.
+    Output(String),
+    /// No observation: failed, late, unreadable, or killed with its exit observed.
+    Failed,
+    /// Killed but its exit was not observed in time (PID): the observer may still run, the caller blocks.
+    Unproven(u32),
+}
+
+/// Whether `exited` turns true within `bound` (polled; the bound is finite).
+fn observe_exit(mut exited: impl FnMut() -> bool, bound: Duration) -> bool {
+    let until = Instant::now() + bound;
+    loop {
+        if exited() {
+            return true;
+        }
+        if Instant::now() >= until {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The verdict on an observer that has exited: only success, in time, with its whole stdout read as UTF-8 counts. `now`
+/// is taken after the output was received.
+fn judge(
+    now: Instant,
+    until: Instant,
+    success: bool,
+    read: Option<std::io::Result<Vec<u8>>>,
+) -> Bounded {
+    match read {
+        Some(Ok(bytes)) if success && now < until => {
+            String::from_utf8(bytes).map_or(Bounded::Failed, Bounded::Output)
+        }
+        _ => Bounded::Failed,
+    }
+}
+
+/// Runs `cmd` under one absolute deadline set before it starts; see [`Bounded`]. On expiry or a wait error only that
+/// child is killed, and its exit is then polled for a short bound, never waited for without one. stdout is read on a
+/// thread so a full pipe cannot stall the child, and the wait for it counts against the same deadline.
+fn bounded_output(mut cmd: Command, budget: Duration) -> Bounded {
+    let until = Instant::now() + budget;
+    let Ok(mut child) = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return Bounded::Failed;
+    };
+    let pid = child.id();
+    let reap = |child: &mut Child| {
+        let _ = child.kill();
+        let gone = observe_exit(
+            || matches!(child.try_wait(), Ok(Some(_))),
+            Duration::from_secs(2),
+        );
+        if gone {
+            Bounded::Failed
+        } else {
+            Bounded::Unproven(pid)
+        }
+    };
+    let Some(out) = child.stdout.take() else {
+        return reap(&mut child);
+    };
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = tx.send(read_all(out));
+    });
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < until => thread::sleep(Duration::from_millis(20)),
+            _ => return reap(&mut child),
+        }
+    };
+    let read = rx
+        .recv_timeout(until.saturating_duration_since(Instant::now()))
+        .ok();
+    judge(Instant::now(), until, status.success(), read)
+}
+
+/// One independent query of every process, errors terminating, within `budget`: Ok(None) is no observation, Err(PID)
+/// an observer whose end is unproven.
+fn query_procs(budget: Duration) -> Result<Option<Vec<Proc>>, u32> {
+    let script = "$ErrorActionPreference = 'Stop'; Get-CimInstance Win32_Process | ForEach-Object { $c = if ($_.CreationDate) { $_.CreationDate.ToFileTimeUtc() } else { 0 }; \"$($_.ProcessId) $c $($_.ParentProcessId) $($_.Name)\" }";
+    let mut cmd = Command::new("pwsh");
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", script]);
+    match bounded_output(cmd, budget) {
+        Bounded::Output(text) => Ok(parse_procs(&text)),
+        Bounded::Failed => Ok(None),
+        Bounded::Unproven(pid) => Err(pid),
+    }
+}
+
+/// Waits within the preparation bound (10 s, one deadline also bounding each query) for [`sample_worker`], then
+/// settles 1 s and requires the same Worker to be present again (that query bounded to 5 s). An observer whose end is
+/// unproven is not observed. Process-presence evidence only (shortcut: no output shows that synth received the slow
+/// call, so Native dispatch-before-cancel stays unproven; upgrade when one exists).
+fn wait_slow_in_flight(gateway: u32, before: &BTreeSet<(u32, String)>) -> bool {
+    let until = Instant::now() + Duration::from_secs(10);
+    let worker_in = |budget| match query_procs(budget) {
+        Ok(procs) => Some(procs.and_then(|p| sample_worker(&p, gateway, before))),
+        Err(pid) => {
+            eprintln!("blocked: observer {pid} could not be confirmed ended");
+            None
+        }
+    };
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        let Some(seen) = worker_in(left) else {
+            return false;
+        };
+        // The deadline is checked again before a match is accepted.
+        if Instant::now() >= until {
+            return false;
+        }
+        if let Some(worker) = seen {
+            thread::sleep(Duration::from_secs(1));
+            return worker_in(Duration::from_secs(5)) == Some(Some(worker));
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+}
+
 /// R14: before the row, a listed fixture is refused at probe with no Worker.
 #[test]
 #[ignore = "Native: regate cases step only (m2-run-code R14)"]
@@ -286,17 +613,8 @@ fn fixed_fixtures_end_to_end() {
     let r = gw.run(&fixture("relay", "g-blocks"));
     let (value, _) = ok(&r);
     assert_eq!(value, Value::Null);
-    let kinds: Vec<&Value> = r["content"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|b| &b["_meta"]["synth/block"])
-        .collect();
-    assert_eq!(
-        kinds,
-        ["text", "image", "audio", "resource_link", "resource"]
-    );
-    assert_eq!(r["content"][0]["text"], "synth blocks");
+    // The whole array against the fixed oracle: types, order, payloads, annotations and `_meta` (review of PR #8).
+    assert_eq!(r["content"], blocks(), "{r}");
 
     let (value, calls) = ok(&gw.run(&fixture("relay", "g-deny")));
     assert_eq!(
@@ -348,7 +666,16 @@ fn fixed_fixtures_end_to_end() {
         (&json!("tool"), &json!(1))
     );
 
-    let r = gw.run(&fixture("relay", "g-slow"));
+    // g-slow on its own Gateway with a record (profile native-g keeps none): one tool send and, after synth's 7 s
+    // delay has passed, no late reply. rmcp in synth drops the reply of a cancelled request, and no Native output
+    // counts cancel notifications, so neither is claimed here (spec R1, R15).
+    let known = record_names_before();
+    let mut slow = Gw::start_capturing(
+        Path::new(env!("CARGO_BIN_EXE_codemode-gateway")),
+        REC_PROFILE,
+    );
+    let slow_pid = slow.child.id();
+    let r = slow.run(&fixture("relay", "g-slow"));
     let run = &codemode(&r)["run"];
     assert_eq!(codemode(&r)["error"], "Timeout");
     assert_eq!(
@@ -362,6 +689,26 @@ fn fixed_fixtures_end_to_end() {
         ),
         (&json!("cancel_requested"), &json!("outcome_unknown"))
     );
+    assert_eq!(run["calls"].as_array().unwrap().len(), 1, "{r}");
+    assert_eq!(
+        run["calls"][0]["tool_sends"], 1,
+        "one tool send, no retry: {r}"
+    );
+    // The call was sent before the result, so synth's reply (7 s) would be due within 7 s of it.
+    thread::sleep(Duration::from_secs(8));
+    let (exit, stderr) = slow.close_stderr(Duration::from_secs(5));
+    // The product keeps its last good version when the final publication fails, and says so on stderr; a Gateway that
+    // did not exit with success may never have reached the final publication.
+    assert!(
+        record_is_final(exit.success(), &stderr),
+        "blocked: the final record version is unproven ({exit})"
+    );
+    let rec = record_of(slow_pid, &known);
+    assert_eq!(
+        (rec.profile.as_str(), rec.methods.tools_call),
+        (REC_PROFILE, 1)
+    );
+    assert_eq!(rec.late_replies, 0, "no late reply reached the Gateway");
 
     let r = gw.run(&fixture("run-code", "throw"));
     assert_eq!(codemode(&r)["error"], "RuntimeError");
@@ -397,7 +744,12 @@ fn cooperative_ends_during_g_slow() {
         let procs = processes().expect("blocked: the process query failed");
         let mut gw = gateway();
         let id = gw.start_run(&fixture("relay", "g-slow"));
-        thread::sleep(Duration::from_secs(1));
+        // Finding 4: cancel or close only after process presence of this sample's synth and Worker (a proxy for the
+        // slow call, not proof of its send), else the sample is blocked.
+        if !wait_slow_in_flight(gw.child.id(), &procs) {
+            gw.close(Duration::from_secs(31));
+            panic!("blocked: the slow call was not observed in flight in time");
+        }
         if eof {
             gw.close(Duration::from_secs(31));
         } else {
@@ -714,6 +1066,184 @@ fn only_a_deny_list_file_is_expected() {
     assert!(!holds_only_deny_list(&extra));
     assert!(!holds_only_deny_list(&base.join("missing")));
     std::fs::remove_dir_all(&base).unwrap();
+}
+
+/// R15 (finding 1): a record counts only as a new file of this Gateway process; every other case is an error.
+#[test]
+fn record_selection_needs_exactly_one_new_file() {
+    let set = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<BTreeSet<_>>();
+    let old = set(&["20260101T000000000Z-5.json"]);
+    let both = set(&["20260101T000000000Z-5.json", "20261211T000000000Z-5.json"]);
+    // An older file with the same ID is ignored.
+    assert_eq!(
+        pick_new(&old, &both, 5),
+        Ok("20261211T000000000Z-5.json".to_owned())
+    );
+    // No new file: the old one is never taken.
+    assert!(pick_new(&old, &old, 5).is_err());
+    // Two new files for the ID; a new file of another process does not count.
+    let two = set(&["a-5.json", "b-5.json"]);
+    assert!(pick_new(&BTreeSet::new(), &two, 5).is_err());
+    assert!(pick_new(&BTreeSet::new(), &set(&["a-6.json", "b-5.json.tmp"]), 5).is_err());
+    // An enumeration failure is an error.
+    assert!(list_names(&std::env::temp_dir().join("ng-no-such-records-dir")).is_err());
+}
+
+/// R15 (RR2-2): a new matching record is final only after a successful exit and a stderr without the failure line;
+/// the exit status is a real one here (no process is started for the failing case's decision).
+#[test]
+fn a_record_is_final_only_after_a_clean_successful_exit() {
+    let old = BTreeSet::new();
+    let new: BTreeSet<String> = ["a-5.json".to_owned()].into();
+    // A matching new record exists, but the Gateway did not exit with success: not final.
+    assert!(pick_new(&old, &new, 5).is_ok());
+    assert!(!record_is_final(false, ""));
+    assert!(record_is_final(true, ""));
+    let line = format!("x\n{}\n", record::WRITE_FAILED_LINE);
+    assert!(!record_is_final(true, &line));
+}
+
+/// Reads valid-looking rows, then fails.
+struct PartialThenError(bool);
+
+impl Read for PartialThenError {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.0 {
+            return Err(std::io::Error::other("read failed"));
+        }
+        self.0 = true;
+        let rows = b"5 10 1 g.exe\n11 30 5 codemode-synth-server.exe\n";
+        let n = rows.len().min(buf.len());
+        buf[..n].copy_from_slice(&rows[..n]);
+        Ok(n)
+    }
+}
+
+/// R15 (RR2-1): a read error after valid-looking partial data is no evidence: not stderr, not an observation.
+#[test]
+fn a_read_error_is_never_evidence() {
+    assert!(read_all(PartialThenError(false)).is_err());
+    let partial = Some(read_all(PartialThenError(false)));
+    assert!(captured(partial).is_err());
+    assert!(captured(None).is_err());
+    assert_eq!(captured(Some(Ok(b"ok".to_vec()))), Ok("ok".to_owned()));
+    let (now, until) = (Instant::now(), Instant::now() + Duration::from_secs(10));
+    let partial = Some(read_all(PartialThenError(false)));
+    assert_eq!(judge(now, until, true, partial), Bounded::Failed);
+}
+
+/// R15 (RR2-3): only success, in time, with the whole output counts; a late completion is refused, and an exit that is
+/// never observed is a bounded negative, not a wait.
+#[test]
+fn a_late_or_unreaped_observer_is_never_credited() {
+    let until = Instant::now() + Duration::from_secs(10);
+    let out = || Some(Ok(b"5 10 1 g.exe\n".to_vec()));
+    let early = until - Duration::from_secs(1);
+    assert_eq!(
+        judge(early, until, true, out()),
+        Bounded::Output("5 10 1 g.exe\n".to_owned())
+    );
+    assert_eq!(
+        judge(until, until, true, out()),
+        Bounded::Failed,
+        "at the deadline"
+    );
+    assert_eq!(
+        judge(until + Duration::from_secs(1), until, true, out()),
+        Bounded::Failed,
+        "late"
+    );
+    assert_eq!(judge(early, until, false, out()), Bounded::Failed);
+    assert_eq!(judge(early, until, true, None), Bounded::Failed);
+    assert_eq!(
+        judge(early, until, true, Some(Ok(vec![0xff]))),
+        Bounded::Failed
+    );
+    let started = Instant::now();
+    assert!(!observe_exit(|| false, Duration::from_millis(100)));
+    assert!(started.elapsed() < Duration::from_secs(2));
+    let mut polls = 0;
+    assert!(observe_exit(
+        || {
+            polls += 1;
+            polls == 3
+        },
+        Duration::from_secs(2)
+    ));
+}
+
+/// R15 (finding 2): the slow call shows as process presence only with this Gateway's own synth child and a new Worker
+/// that descends from the Gateway.
+#[test]
+fn sample_worker_needs_own_synth_and_a_descendant_worker() {
+    let before: BTreeSet<(u32, String)> = [(7, "70".to_owned())].into();
+    let table = |text: &str| parse_procs(text).unwrap();
+    // 5 Gateway, 6 core under it, 11 its synth, 12 a Worker under the core.
+    let full = table(
+        "5 10 1 codemode-gateway.exe\n6 20 5 codemode.exe\n11 30 5 codemode-synth-server.exe\n12 40 6 codemode-worker.exe",
+    );
+    assert_eq!(sample_worker(&full, 5, &before), Some((12, 40)));
+    assert_eq!(
+        sample_worker(&full, 6, &before),
+        None,
+        "synth is not 6's child"
+    );
+    // An unrelated new Worker is rejected.
+    let stray = table(
+        "5 10 1 codemode-gateway.exe\n11 30 5 codemode-synth-server.exe\n13 40 99 codemode-worker.exe\n99 1 1 other.exe",
+    );
+    assert_eq!(sample_worker(&stray, 5, &before), None);
+    // No Worker yet, no synth yet, and a Worker present before the sample.
+    assert_eq!(sample_worker(&full[..3], 5, &before), None);
+    let no_synth = table("5 10 1 g.exe\n6 20 5 codemode.exe\n12 40 6 codemode-worker.exe");
+    assert_eq!(sample_worker(&no_synth, 5, &before), None);
+    let old = table("5 10 1 g.exe\n11 30 5 codemode-synth-server.exe\n7 70 5 codemode-worker.exe");
+    assert_eq!(
+        sample_worker(&old, 5, &before),
+        None,
+        "a Worker from before"
+    );
+    // A parent created after its child is a reused ID, not a link.
+    let reused = table(
+        "5 10 1 g.exe\n11 30 5 codemode-synth-server.exe\n12 40 6 codemode-worker.exe\n6 50 5 codemode.exe",
+    );
+    assert_eq!(sample_worker(&reused, 5, &before), None);
+}
+
+/// R15 (finding 3): the query output is all-or-nothing: empty, partial or malformed output is no observation.
+#[test]
+fn query_output_is_all_or_nothing() {
+    assert!(parse_procs("5 10 1 codemode-gateway.exe\n9 0 0 Memory Compression").is_some());
+    assert_eq!(parse_procs(""), None);
+    assert_eq!(parse_procs("5 10 1 ok.exe\nbroken line"), None);
+    assert_eq!(parse_procs("5 10 1 ok.exe\n6 x 1 bad.exe"), None);
+    assert_eq!(parse_procs("5 10 1"), None);
+    assert_eq!(parse_procs("5 10 1 ok.exe\n\n6 11 1 b.exe"), None);
+}
+
+/// R15 (finding 3): a command's output counts only when it exits with success within its budget; on expiry only the
+/// observer is killed. ping stands in for a stalled query.
+#[test]
+fn bounded_output_is_finite_and_needs_success() {
+    let cmd = |args: &[&str]| {
+        let mut c = Command::new("cmd");
+        c.args(["/C"]).args(args);
+        c
+    };
+    let ok = bounded_output(cmd(&["echo", "hi"]), Duration::from_secs(10));
+    assert!(matches!(ok, Bounded::Output(t) if t.trim() == "hi"));
+    assert_eq!(
+        bounded_output(cmd(&["exit", "3"]), Duration::from_secs(10)),
+        Bounded::Failed
+    );
+    let started = Instant::now();
+    let mut stalled = Command::new("ping");
+    stalled.args(["-n", "30", "127.0.0.1"]);
+    assert_eq!(
+        bounded_output(stalled, Duration::from_millis(300)),
+        Bounded::Failed
+    );
+    assert!(started.elapsed() < Duration::from_secs(5));
 }
 
 /// R15 pair (a): the cooperative outcome expects only the guard; every other case expects the run lock and directory.
