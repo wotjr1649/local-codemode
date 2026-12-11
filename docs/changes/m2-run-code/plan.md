@@ -1,6 +1,6 @@
 # Plan: M2 synthetic Gateway, second change (run_code relay, IPC version and regate)
 
-Status: approved 2026-12-11 by owner (chat); sha256 ca7bf066e64de775f2d6a32b139a1dac3341d2218cff58eff4fbf38d9d14cd3f
+Status: draft
 
 ## Goal
 
@@ -140,8 +140,8 @@ Owner-only steps are marked **(owner)**. Nothing in a task runs before its appro
 | AC-9 | Core `relay::` and `run_code::` with `gate_row` none; regate `cases` | `MissingCapability` `Probed` with 0 `spawn` on both paths |
 | AC-10 | The three AGENTS.md commands for each workspace; C-02–C-07, C-10–C-13, C-16, C-18, C-20; the C-09 regression set | Every `test result` line shows `0 failed`; Native tests listed as ignored; the frozen set `matched` |
 | AC-11 | C-24 after the task 13 change; `scripts/regate.ps1 -Step <step>` in the task 16 order; the wrong-hash `apply` | Each mandatory step PASS in `state.json` in order; `pre_row_refusal` exit 0 with `1 passed`; the wrong-hash `apply` exits nonzero with the table SHA-256 unchanged; C-08 Ready and `row_matched` after the approved `apply`; `post` PASS |
-| AC-12 | **(owner)** `jobrun --timeout 900 -- cargo test --locked @gw --release --test native_g -- --ignored --exact fixed_fixtures_end_to_end` | Each R1 row as specified |
-| AC-13 | `--test lifecycle`, `--test run_code`; core `relay::` cause tests; core `latch::relay_owner_state`; `relay_exe` `run_lock_refuses_after_restart` with `--ignored`; **(owner)** the `native_g` lifecycle and kill cases with `residue-snapshot.ps1` before and after | No remaining task process; the R10 cause table; console Ctrl-C unchanged; the run lock survives a restart and refuses both paths with `CleanupFailed`; an active or unproven owner is never reported `ended`; Host shutdown pair (b) takes the Gateway-death path and pair (a) that path or R15's cooperative outcome; no retry |
+| AC-12 | **(owner)** `jobrun --timeout 900 -- cargo test --locked @gw --release --test native_g -- --ignored --exact fixed_fixtures_end_to_end` | Each R1 row as specified; `g-blocks` compared as a whole `content` array; `g-slow` counts from the R15 sources |
+| AC-13 | `--test lifecycle`, `--test run_code`; core `relay::` cause tests; core `latch::relay_owner_state`; `relay_exe` `run_lock_refuses_after_restart` with `--ignored`; **(owner)** the `native_g` lifecycle and kill cases with `residue-snapshot.ps1` before and after (the cooperative case first observes process presence of the sample's synth and Worker, else blocked; the send itself stays unproven in Native) | No remaining task process; the R10 cause table; console Ctrl-C unchanged; the run lock survives a restart and refuses both paths with `CleanupFailed`; an active or unproven owner is never reported `ended`; Host shutdown pair (b) takes the Gateway-death path and pair (a) that path or R15's cooperative outcome; no retry |
 | AC-14 | **(owner)** Host smoke per R15 | Observations recorded; no claim beyond them |
 | AC-15 | `node .work/devflow/linkcheck.mjs` on changed documents; `node .work/devflow/doc-tokens.mjs defined docs/specs`; `scripts/privacy-check.ps1` | 0 link failures; all used IDs defined; privacy check exit 0 |
 | AC-16 | `cargo test --locked @gw --test record`, `--test doctor`, `--test lifecycle` | Records written and read only under `.local/gateway/records/`; a record planted under `.local/runs/gateway/` neither read, moved nor deleted; the moved lifecycle failure prints the fixed line once and recovers |
