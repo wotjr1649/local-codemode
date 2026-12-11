@@ -1,6 +1,6 @@
 # Spec: M2 synthetic Gateway, first change
 
-Status: approved 2026-12-11 by owner (chat); sha256 56e5d187227aad990f887ffb70223e5ef976fbeec90b710d654342edcdf82d46
+Status: approved 2026-12-11 by owner (chat); sha256 a17003a16c3f643495a0e2e96d54783d880212f6bb952936273ab8a708790089
 
 ## Goal
 
@@ -165,7 +165,7 @@ Denial is indistinguishable per route (no existence oracle):
 - Closed latch: a connection that closes, breaks R7's I/O rules or fails negotiation is closed for the rest of the
   process and is not restarted; later requests that need it get `ServerUnavailable`.
 - Shutdown: on Host EOF, a session-ending R7 violation or a fatal error, the Gateway kills synth through its own child
-  handle and waits at most 1 s for it, writes the record (R11) within 1 s, flushes stdout and stderr, and exits through
+  handle and waits at most 1 s for it, writes the final record version (R11) within 1 s, flushes stdout and stderr, and exits through
   process exit within 5 s in total, without waiting for the blocked stdin reader thread (a known Tokio limit). Closing the
   Job handle at process exit then ends anything left in the Job.
 - Only `serve` assigns a process to a Job. doctor and in-process tests never do: tests use a Job provider seam, and the
@@ -280,24 +280,36 @@ kill-on-close Job can be created and configured (doctor assigns no process to it
 reported only through the records below); synth executable present and not a link; rmcp version; supported
 revisions; and, separately, the historical observation: the newest record whose profile, Host and mode equal the
 requested profile's and whose Host revision is not `none`, reported with its revisions, Job result and time, or
-`UNVERIFIED` when there is none. doctor reads at most the 100 newest files of `<root>/.local/runs/gateway/` by name, each
+`UNVERIFIED` when there is none. "Newest" is by name, whose time is the first publication of that process's record
+(R11), not its last update; an observation is a negotiated snapshot and can belong to a process still running. doctor reads at most the 100 newest files of `<root>/.local/runs/gateway/` by name, each
 at most 16 KiB, not a link or reparse point, parsed against the R11 schema; any other file is skipped and only counted
 as `invalid_records`, and no text from it is printed. It reads no Host settings file. Detecting a duplicate Host registration of the same server
 ([gateway §7](../../specs/gateway.md#7-m2-design-inputs) item 11) moves to change 2.
 
 ### R11. Local records and the Host smoke
 
-- With `record: true`, at shutdown the Gateway writes one JSON file of at most 16 KiB to
-  `<root>/.local/runs/gateway/<UTC time>-<pid>.json` (directory created when absent, no link or reparse point, written to
-  a temporary name and renamed). Fields, all from closed sets or validated forms: profile name (R2 form), mode, Host
-  category (`claude-code`, `codex`, `other` or `absent`), client version when it matches `[0-9][0-9A-Za-z.+-]{0,31}` else
-  `invalid`, negotiated Host and synth revisions (one of the two or `none`), hint result, Job result, and counters per
-  method (`initialize`, `ping`, `tools/list`, `tools/call`, `other`), per R8 code, of late replies and of tools left out as
-  unexpressible (R4). Never arguments, results,
-  descriptions, peer messages, environment values or raw client strings. A failed write prints one fixed stderr line and
-  changes nothing else.
+- With `record: true`, the Gateway keeps one JSON file of at most 16 KiB at
+  `<root>/.local/runs/gateway/<UTC time>-<pid>.json`, the time taken once, at the first publication. It publishes a
+  version whenever the content changes, starting with the first Host request it answers, and the final version at
+  shutdown (R6). A Host may terminate the Gateway before or without closing stdin (the reviewed Codex source,
+  rust-v0.175.0, does so on Windows); a hard termination leaves the last successfully published version, if any, which
+  can omit changes from requests already answered. Each version is written to `<name>.tmp` and renamed over the file;
+  every attempt checks the directory chain (created when absent) and the target for links and reparse points; the first
+  publication requires the target to be absent, a later one a regular file this writer published. Writes never run on
+  the Host request path and never overlap; changes made during a write go into the next version, and a change from any
+  producer (a handler, the guard, a late downstream reply, synth negotiation) leads to a later version. Counters contain
+  the accounting events observed when the snapshot is taken: they may include requests still in progress and omit later
+  changes. Fields, all from closed sets or validated forms: profile name (R2 form), mode, Host category (`claude-code`,
+  `codex`, `other` or `absent`), client version when it matches `[0-9][0-9A-Za-z.+-]{0,31}` else `invalid`, negotiated
+  Host and synth revisions (one of the two or `none`), hint result, Job result, and counters per method (`initialize`,
+  `ping`, `tools/list`, `tools/call`, `other`), per R8 code, of late replies and of tools left out as unexpressible
+  (R4). Never arguments, results, descriptions, peer messages, environment values or raw client strings. A failed write
+  prints one fixed stderr line, at most once per process, keeps the last good version and changes nothing else; later
+  versions are still attempted. At shutdown, waiting for a write in progress and writing the final version share the
+  single 1 s record budget of R6.
 - Smoke (owner-run, synthetic only): each Host in G and in H with a session-scoped registration (Claude Code
-  `--mcp-config <file> --strict-mcp-config`; Codex `-c mcp_servers.<id>...` overrides), files under `.local/`, no change
+  `--mcp-config <file> --strict-mcp-config`, and `--settings <file>` for the hint, since settings `env` overrides
+  the launching shell; Codex `-c mcp_servers.<id>...` overrides), files under `.local/`, no change
   to global Host settings. Tasks: list tools; G search, definition and `run_code`; H `echo`, `blocks`, `fail`, `medium`.
   Redacted observations go to `artifacts/m2-synthetic-gateway/verification.md`; nothing is claimed for unobserved
   combinations. A client name or revision that contradicts R3 or R9 stops the change for a spec revision.
@@ -325,14 +337,14 @@ child supervision R6 requires. Each test uses only the fixed synth catalog and f
 |---|---|---|---|---|
 | AC-1 Trust review | lock and feature comparison helpers; `cargo deny` on the Gateway lock | Gateway `Cargo.lock` and its resolved Windows graph | Equal to the approved record (registry packages, sources, features); only the two local packages besides; no unresolved advisory or yank | Compiling a package set that differs |
 | AC-2 Image isolation | Independent Release rebuilds at the final candidate (plan) | Base `3f7bff4` and the final commit | `codemode.exe` and `codemode-worker.exe` SHA-256 equal; no diff in the core paths | Comparing a reused artifact; running either image; hashes in tracked files |
-| AC-3 Mode, profile, identity, doctor | `settings.rs`, `modes.rs`, `doctor.rs` | Valid and invalid settings; G and H profiles; the env table of R3; client name match, mismatch on the first and on a later request, absent where allowed, missing where required, both revisions; doctor with a newer record of another profile, no matching record, a matching record with no negotiation, and malformed, oversized and reparse-point record files | G lists the three tools, H only allowed tools; refusals and `UNVERIFIED` as R3; doctor reports only the matching negotiated observation or `UNVERIFIED`, and counts the bad files without printing their text | Mode, Host or allow taken from arguments, env or cwd |
+| AC-3 Mode, profile, identity, doctor | `settings.rs`, `modes.rs`, `doctor.rs` | Valid and invalid settings; G and H profiles; the env table of R3; client name match, mismatch on the first and on a later request, absent where allowed, missing where required, both revisions; doctor with a newer record of another profile, no matching record, a matching record with no negotiation, malformed, oversized and reparse-point record files, a record rewritten under the same name, and an older session's record updated after a newer session's | G lists the three tools, H only allowed tools; refusals and `UNVERIFIED` as R3; doctor reports only the matching negotiated observation or `UNVERIFIED`, still newest by name with `time` the first publication, and counts the bad files without printing their text | Mode, Host or allow taken from arguments, env or cwd |
 | AC-4 Authorization | `broker.rs` | No servers; empty allow; unknown and denied tools on every R4 route | R4 denial table; synth start count and downstream list and call counts 0 where R5 says so | Any synth start or downstream message without `Allow`; a response that differs between unknown and denied |
 | AC-5 Bounds | `guard.rs`, `budgets.rs` | Oversize, incomplete, unparsable lines on each pipe; every Host message class of R7 and a Host response; a request from synth; 33 and 34 concurrent requests; all slots full with repeated refusals and a stopped stdout reader; cancels for waiting, active and delivering requests and repeated cancels; 33 control messages in a window; `slow`, `big`, `notify`, `notify-during` at 1 MiB and above, `notify-after` 32 and 33; 32 and 33 queued outside-request notifications with rmcp's reader paused across a window boundary; 32 and 33 downstream messages | Session end or synth closed latch per R7; `Busy`; `-32601` from the guard; retained messages never above the R7 capacities; `Timeout` with `outcome_unknown`; `ResourceLimitExceeded`; `MetadataChanged`; exact boundaries pass | Truncated success; retry; synth restart; a second fetch hidden by a cache |
 | AC-6 Preservation and generations | `results.rs`, `generations.rs`, approved vectors | `blocks`, `fail`, `rpc-error` with `-32000` and `-32002`, `scalar`, `forge`, `input-required`, `task` (and a scripted peer sending a task reply and an undecodable complete reply), a tool with a non-object `outputSchema` for a 2025-11-25 Host (scripted peer), `slow` with a deadline and with a Host cancel followed by its late reply, absent and null fields; four revision combinations; a third revision; synth TTL 3,600 and a second search after the connection closed | JSON-equal pass-through within R8; R8 error shapes and states, one downstream send per call and no follow-up; late replies discarded and counted; vector hashes equal the approved list; unsupported revision refused; second search sends again or fails | Downstream messages or canaries in Gateway output, records or stderr; silent conversion; stale metadata |
 | AC-7 `run_code` unavailable | `modes.rs` | `run_code` in G, before and after synth started | `UnsupportedFeature` | Worker, child process or downstream message |
 | AC-8 Host smoke | Owner-run R11 smoke | Both Hosts, G and H | Observations recorded in ignored evidence | Real servers, credentials or global Host settings changes |
 | AC-9 Checks | AGENTS.md commands; the same three for the Gateway workspace; pre-commit hook | Branch head | All exit 0 | `--no-verify` |
-| AC-10 Child supervision | `lifecycle.rs` (runs the built executables, finite waits, process-identity checks) | A test root `target/gateway/test-roots/<case>/` holding `Cargo.toml`, `.local/config/gateway.json` and copies of both built executables at `target/gateway/x86_64-pc-windows-msvc/debug/` under it, so R2 resolves it with no bypass; Host EOF; Gateway killed while synth runs; Gateway killed during synth start; stdin kept open while killing; in-process, a Job provider that fails (a library seam the executable cannot reach) | synth gone within 6 s in every case; with no Job, no synth start and `ServerUnavailable`; after EOF the record exists; doctor prints complete JSON; the test runner survives | A remaining synth process; a synth started outside the Job |
+| AC-10 Child supervision | `lifecycle.rs` (runs the built executables, finite waits, process-identity checks) | A test root `target/gateway/test-roots/<case>/` holding `Cargo.toml`, `.local/config/gateway.json` and copies of both built executables at `target/gateway/x86_64-pc-windows-msvc/debug/` under it, so R2 resolves it with no bypass; Host EOF; Gateway killed while synth runs; Gateway killed during synth start; stdin kept open while killing; in-process, a Job provider that fails (a library seam the executable cannot reach) | synth gone within 6 s in every case; with no Job, no synth start and `ServerUnavailable`; after an ordinary EOF exactly one record file and no `.tmp` file remain; once a published version shows both negotiated revisions and a completed call (awaited with a finite deadline, no fixed sleep), a kill with stdin open leaves that complete version; rewrites replace the same file, refuse a link or reparse-point target substituted after the first publication, and leave complete JSON under a concurrent read; writes never overlap, coalesce, follow idle producers (late reply, guard `-32601`) without double counting, and an older version never overwrites the final one; a write blocked at shutdown stays within the 1 s record budget; repeated failures print at most one line, keep the last good version, and a later version recovers (`record.rs`, a writer seam in `server.rs`); doctor prints complete JSON; the test runner survives | A remaining synth process; a synth started outside the Job |
 
 ## Contracts changed
 

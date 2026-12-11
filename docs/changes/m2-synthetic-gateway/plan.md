@@ -1,6 +1,6 @@
 # Plan: M2 synthetic Gateway, first change
 
-Status: approved 2026-12-11 by owner (chat); sha256 9403f99a4491c8fdd785541a630618df1664a5a5ec477ca12d62baf634b81ddb
+Status: approved 2026-12-11 by owner (chat); sha256 d9da5e43a9d3e335747ee84e2c6160bf737f1d8b77795ddef644d0677d18d715
 
 ## Goal
 
@@ -48,6 +48,23 @@ exit 0; no test reads a golden vector before task 11 records the owner's approva
 15. Review: Codex reviews the branch diff against the spec; fixes, then a bounded recheck. A code change after step 14
     repeats step 14.
 16. Smoke (AC-8): the owner runs R11 with both Hosts; redacted observations into
+    `artifacts/m2-synthetic-gateway/verification.md`.
+16a. Record versions (R11 revision after the smoke): `record.rs` (name fixed at the first publication, rewrite over the
+    writer's own file, checks at every attempt, one failure line per process), `server.rs` and `main.rs` (one serial
+    writer off the request path, coalesced, derived values taken at write time without mutating their base totals,
+    every producer leading to a later version, final version inside the 1 s record budget). Tests per AC-10 and AC-3:
+    a paused write with several changes (no overlap, coalescing, fresh next snapshot, final not overwritten, responses
+    independent of the paused write); shutdown with a blocked write; synth revision, an idle late reply and a guard-only
+    `-32601` in new snapshots without double counting; repeated failures then recovery (one line, last good version
+    kept, same name; first-publication collision refusal and `record: false` kept; size, schema and canary checks on
+    the new entry point); a rewrite under a concurrent read handle; a reparse target substituted after the first
+    publication; a kill after a published version shows the completed call; a snapshot during an active call; doctor
+    on a live record, a same-name rewrite and an older session updated after a newer one. Then the Gateway three
+    checks, step 14, and a bounded Codex review of this diff.
+16b. Docs: gateway §1 hint rows from the smoke, §10.6 shutdown, §10.10 doctor selection and time, §10.11 record
+    versions, a short hint note in README.md and README.ko.md.
+16c. Codex smoke again in G and H (sessions resumed); doctor must report the Codex observation from a record this run
+    created (new name after the run started); observations appended to
     `artifacts/m2-synthetic-gateway/verification.md`.
 17. Close: move this folder to `docs/changes/archive/m2-synthetic-gateway/`; push and PR only on the owner's request.
 
