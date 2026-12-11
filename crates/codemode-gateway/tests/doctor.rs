@@ -7,7 +7,9 @@ use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use codemode_gateway::doctor::{Inputs, RMCP_VERSION, SynthCheck, build, check_synth, scan};
-use codemode_gateway::record::{HostCategory, JobResult, Record, Revision, runs_dir, write_at};
+use codemode_gateway::record::{
+    HostCategory, JobResult, Record, Revision, Writer, runs_dir, write_at,
+};
 use codemode_gateway::settings::{Host, Mode, Profile};
 use codemode_gateway::start::{HintResult, StartError};
 
@@ -364,4 +366,74 @@ fn synth_check_rows() {
     junction(&link, &real);
     assert_eq!(check_synth(&link), SynthCheck::Link);
     fs::remove_dir(&link).unwrap();
+}
+
+#[test]
+fn live_records_rewritten_under_their_names_keep_newest_by_name() {
+    let t = TestRoot::new("doctor-live");
+    let observed = |t: &TestRoot| {
+        let o = scan_cc_g(t).observation.unwrap();
+        (o.time, o.synth_revision)
+    };
+    // A live record: a session still running has published only its first version.
+    let mut older = Writer::new(&t.0, 1);
+    let mut first = cc_g_matching();
+    first.synth_revision = Revision::None;
+    older.publish_at(&first, at(1_000)).unwrap();
+    assert_eq!(
+        observed(&t),
+        ("1970-01-01T00:16:40.000Z".into(), Revision::None)
+    );
+
+    // A same-name rewrite is read, and its time stays the first publication's.
+    let mut later = cc_g_matching();
+    later.synth_revision = Revision::V20260728;
+    older.publish_at(&later, at(1_500)).unwrap();
+    assert_eq!(
+        observed(&t),
+        ("1970-01-01T00:16:40.000Z".into(), Revision::V20260728)
+    );
+
+    // A newer session's record wins, also after the older session updates its own.
+    let mut newer = Writer::new(&t.0, 2);
+    newer.publish_at(&cc_g_matching(), at(2_000)).unwrap();
+    let mut updated = later.clone();
+    updated.synth_revision = Revision::None;
+    older.publish_at(&updated, at(3_000)).unwrap();
+    assert_eq!(
+        observed(&t),
+        ("1970-01-01T00:33:20.000Z".into(), Revision::V20251125)
+    );
+    assert_eq!(fs::read_dir(t.runs()).unwrap().count(), 2);
+    assert_eq!(scan_cc_g(&t).invalid_records, 0);
+}
+
+#[test]
+fn a_failed_first_attempt_does_not_fix_the_name() {
+    let t = TestRoot::new("doctor-first-success-time");
+    // The attempt at t=1000 is blocked by a temporary file that is not this writer's.
+    let blocker = t.runs().join("19700101T001640000Z-1.json.tmp");
+    fs::create_dir_all(t.runs()).unwrap();
+    fs::write(&blocker, "not ours").unwrap();
+    let mut w = Writer::new(&t.0, 1);
+    let mut first = cc_g_matching();
+    first.synth_revision = Revision::None;
+    assert!(w.publish_at(&first, at(1_000)).is_err());
+    fs::remove_file(&blocker).unwrap();
+    // Another session publishes at t=2000, then the first succeeds at t=3000: its name carries t=3000.
+    Writer::new(&t.0, 2)
+        .publish_at(&cc_g_matching(), at(2_000))
+        .unwrap();
+    let p = w.publish_at(&first, at(3_000)).unwrap();
+    assert_eq!(p, t.runs().join("19700101T005000000Z-1.json"));
+    // A rewrite keeps that name.
+    let mut later = cc_g_matching();
+    later.synth_revision = Revision::V20260728;
+    assert_eq!(w.publish_at(&later, at(4_000)).unwrap(), p);
+    let o = scan_cc_g(&t).observation.unwrap();
+    assert_eq!(
+        (o.time.as_str(), o.synth_revision),
+        ("1970-01-01T00:50:00.000Z", Revision::V20260728)
+    );
+    assert_eq!(fs::read_dir(t.runs()).unwrap().count(), 2);
 }

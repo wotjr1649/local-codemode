@@ -1,8 +1,10 @@
-//! R11 local records: closed-value run records written at shutdown and read back strictly by doctor.
+//! R11 local records: closed-value run records, published as versions of one file per process and read back strictly
+//! by doctor.
 
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -14,7 +16,14 @@ use crate::start::{HintResult, expected_client_name};
 pub const MAX_RECORD_BYTES: usize = 16 * 1024;
 pub const INVALID_VERSION: &str = "invalid";
 /// The one stderr line a failed record write may print (R11); it never echoes a path or an OS message.
-pub const WRITE_FAILED_LINE: &str = "codemode-gateway: could not write the run record under .local/runs/gateway; shutdown continues without it";
+pub const WRITE_FAILED_LINE: &str = "codemode-gateway: could not write a run record version under .local/runs/gateway; the last written version, if any, is kept";
+
+static FAILURE_REPORTED: AtomicBool = AtomicBool::new(false);
+
+/// [`WRITE_FAILED_LINE`] the first time this process asks, then None: a process prints it at most once (R11).
+pub fn failure_line() -> Option<&'static str> {
+    (!FAILURE_REPORTED.swap(true, Ordering::Relaxed)).then_some(WRITE_FAILED_LINE)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HostCategory {
@@ -374,8 +383,8 @@ impl Record {
     }
 }
 
-/// Reads one record file: not a link or reparse point, a regular file, at most 16 KiB, exact schema.
-pub fn read(path: &Path) -> Option<Record> {
+/// The bytes of a regular file that is not a link or reparse point, when at most 16 KiB.
+fn read_capped(path: &Path) -> Option<Vec<u8>> {
     let meta = fs::symlink_metadata(path).ok()?;
     if is_link(&meta) || !meta.is_file() {
         return None;
@@ -387,10 +396,12 @@ pub fn read(path: &Path) -> Option<Record> {
         .take(MAX_RECORD_BYTES as u64 + 1)
         .read_to_end(&mut buf)
         .ok()?;
-    if buf.len() > MAX_RECORD_BYTES {
-        return None;
-    }
-    Record::parse(&buf)
+    (buf.len() <= MAX_RECORD_BYTES).then_some(buf)
+}
+
+/// Reads one record file: not a link or reparse point, a regular file, at most 16 KiB, exact schema.
+pub fn read(path: &Path) -> Option<Record> {
+    Record::parse(&read_capped(path)?)
 }
 
 pub fn runs_dir(root: &Path) -> PathBuf {
@@ -433,54 +444,89 @@ fn stamp(t: SystemTime) -> String {
     )
 }
 
-/// Writes <root>/.local/runs/gateway/<UTC time>-<pid>.json now, for this process.
-pub fn write(root: &Path, rec: &Record) -> Result<PathBuf, RecordError> {
-    write_at(root, rec, SystemTime::now(), std::process::id())
+/// One process's record file (R11). Its name, with its time, is fixed at the first successful publication; the first
+/// publication requires the target to be absent, a later one the regular file holding exactly what this writer last
+/// published. Every attempt rechecks the directory chain (created when absent) and the target for links and reparse
+/// points, and a version appears by renaming a temporary file over the target, so a failure keeps the last good one.
+#[derive(Debug)]
+pub struct Writer {
+    root: PathBuf,
+    pid: u32,
+    name: Option<String>,
+    published: Option<Vec<u8>>,
 }
 
-/// write with the time and pid injected. The directory is created when absent; a link or reparse point on
-/// it, or an existing file of the same name, is refused; the file appears by renaming a temporary one.
+impl Writer {
+    pub fn new(root: &Path, pid: u32) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            pid,
+            name: None,
+            published: None,
+        }
+    }
+
+    /// Publishes `rec` as the next version of this process's file.
+    pub fn publish(&mut self, rec: &Record) -> Result<PathBuf, RecordError> {
+        self.publish_at(rec, SystemTime::now())
+    }
+
+    /// publish with the time injected; `now` names the file only until a publication has succeeded.
+    pub fn publish_at(&mut self, rec: &Record, now: SystemTime) -> Result<PathBuf, RecordError> {
+        if !rec.is_valid() {
+            return Err(RecordError::Invalid);
+        }
+        let body = serde_json::to_vec(&rec.to_wire()).map_err(|_| RecordError::Io)?;
+        if body.len() > MAX_RECORD_BYTES {
+            return Err(RecordError::TooLarge);
+        }
+        let mut dir = self.root.clone();
+        for part in [".local", "runs", "gateway"] {
+            dir.push(part);
+            match fs::symlink_metadata(&dir) {
+                Ok(m) if is_link(&m) => return Err(RecordError::Link),
+                Ok(m) if m.is_dir() => {}
+                Ok(_) => return Err(RecordError::Io),
+                Err(_) => fs::create_dir(&dir).map_err(|_| RecordError::Io)?,
+            }
+        }
+        // The name and its time become this writer's only with the first successful publication.
+        let name = self
+            .name
+            .clone()
+            .unwrap_or_else(|| format!("{}-{}.json", stamp(now), self.pid));
+        let target = dir.join(&name);
+        match (&self.published, fs::symlink_metadata(&target)) {
+            (_, Ok(m)) if is_link(&m) => return Err(RecordError::Link),
+            (None, Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+            (Some(last), Ok(m)) if m.is_file() && read_capped(&target).as_ref() == Some(last) => {}
+            _ => return Err(RecordError::Io),
+        }
+        let tmp = dir.join(format!("{name}.tmp"));
+        // An existing temporary file is not this attempt's, so it is left alone.
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|_| RecordError::Io)?;
+        let written = f.write_all(&body).and_then(|()| f.sync_all());
+        drop(f);
+        if written.and_then(|()| fs::rename(&tmp, &target)).is_err() {
+            let _ = fs::remove_file(&tmp);
+            return Err(RecordError::Io);
+        }
+        self.name = Some(name);
+        self.published = Some(body);
+        Ok(target)
+    }
+}
+
+/// The first publication of a new writer with the time and pid injected: the file must not exist yet.
 pub fn write_at(
     root: &Path,
     rec: &Record,
     now: SystemTime,
     pid: u32,
 ) -> Result<PathBuf, RecordError> {
-    if !rec.is_valid() {
-        return Err(RecordError::Invalid);
-    }
-    let body = serde_json::to_vec(&rec.to_wire()).map_err(|_| RecordError::Io)?;
-    if body.len() > MAX_RECORD_BYTES {
-        return Err(RecordError::TooLarge);
-    }
-    let mut dir = root.to_path_buf();
-    for part in [".local", "runs", "gateway"] {
-        dir.push(part);
-        match fs::symlink_metadata(&dir) {
-            Ok(m) if is_link(&m) => return Err(RecordError::Link),
-            Ok(m) if m.is_dir() => {}
-            Ok(_) => return Err(RecordError::Io),
-            Err(_) => fs::create_dir(&dir).map_err(|_| RecordError::Io)?,
-        }
-    }
-    let name = format!("{}-{pid}.json", stamp(now));
-    let target = dir.join(&name);
-    if target.symlink_metadata().is_ok() {
-        return Err(RecordError::Io);
-    }
-    let tmp = dir.join(format!("{name}.tmp"));
-    let written = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)
-        .and_then(|mut f| {
-            f.write_all(&body)?;
-            f.sync_all()
-        })
-        .and_then(|()| fs::rename(&tmp, &target));
-    if written.is_err() {
-        let _ = fs::remove_file(&tmp);
-        return Err(RecordError::Io);
-    }
-    Ok(target)
+    Writer::new(root, pid).publish_at(rec, now)
 }

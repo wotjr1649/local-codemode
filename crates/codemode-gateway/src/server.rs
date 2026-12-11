@@ -3,7 +3,12 @@
 
 use std::borrow::Cow;
 use std::collections::VecDeque;
+use std::io::Write;
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::thread;
+use std::time::Duration;
 
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, DiscoverResult, ErrorData, Implementation,
@@ -38,6 +43,29 @@ pub const INVALID_ARGUMENTS: &str = "invalid arguments";
 
 /// H tools/call terminal states the Gateway keeps in memory, the most recent first to go.
 pub const CALL_STATES: usize = 64;
+
+/// R6: at shutdown, waiting for a record write in progress and writing the final version share this budget.
+pub const RECORD_WAIT: Duration = Duration::from_secs(1);
+/// How long a change waits before the record writer looks for it.
+// shortcut: polling also catches producers that never pass through the Sink (guard -32601, late replies, synth
+// negotiation) at the cost of idle wakeups; switch to notifications from those producers if the wakeups matter.
+const RECORD_TICK: Duration = Duration::from_millis(100);
+
+/// R11: where record versions go, returning whether the version was published. The executable passes a
+/// [`crate::record::Writer`] through [`reporting`]; tests pass a seam that can pause or fail.
+pub type Publish = Box<dyn FnMut(&Record) -> bool + Send>;
+
+/// `publish` with its first failure in this process printed to `err` as the fixed R11 line, shared with the final
+/// line [`run`] returns. It runs on the writer's thread, so a blocked `err` holds up neither requests nor exit.
+pub fn reporting(mut publish: Publish, mut err: impl Write + Send + 'static) -> Publish {
+    Box::new(move |record| {
+        let ok = publish(record);
+        if !ok && let Some(line) = crate::record::failure_line() {
+            let _ = writeln!(err, "{line}");
+        }
+        ok
+    })
+}
 
 /// What one session observed, for the R11 record, and the in-process observation seam of the terminal `call_state`
 /// of recent H tools/call requests by Host id (never written to the record or any output).
@@ -163,9 +191,66 @@ pub fn guard_answer(principal: Principal, sink: Arc<Sink>) -> Answer {
     })
 }
 
-/// `serve` from the Job step (R6) on: one Host session over `input` and `output` through the guard, then synth killed
-/// through its handle (at most 1 s). Returns how the session ended and the completed record; the caller writes the
-/// record and exits. `job` is the seam: `SelfJob` in the executable, a fake in tests.
+/// The record as it stands. Values other parts own are added at snapshot time and never moved into the Sink, so no
+/// snapshot counts them twice.
+fn current(sink: &Sink, downstream: &Downstream, host: &HostHandle) -> Record {
+    let mut record = sink.snapshot();
+    record.synth_revision = downstream
+        .negotiated()
+        .map_or(Revision::None, |v| Revision::from_negotiated(v.as_str()));
+    record.late_replies = downstream.late();
+    // Requests the guard answered with -32601 never reached a handler.
+    let unrouted = host.stats().method_not_found.load(Ordering::Relaxed);
+    record.methods.other = record.methods.other.saturating_add(unrouted);
+    record
+}
+
+/// The one serial record writer (R11), on its own thread so no request waits for disk. Each tick it publishes the
+/// current record when that differs from the version it last attempted, starting from `baseline` (taken before any
+/// producer could change the record, so nothing is published before the first change), so changes made during a
+/// write go into the next one. The final version sent on the returned channel comes after any earlier write and ends
+/// the thread; the receiver says whether it is published.
+pub fn spawn_writer(
+    mut publish: Publish,
+    baseline: Record,
+    now: impl Fn() -> Record + Send + 'static,
+) -> (mpsc::Sender<Record>, tokio::sync::oneshot::Receiver<bool>) {
+    let (last, final_version) = mpsc::channel::<Record>();
+    let (done, published) = tokio::sync::oneshot::channel();
+    // A thread that cannot start drops `done`, which reads as an unpublished final version.
+    let _ = thread::Builder::new()
+        .name("record-writer".into())
+        .spawn(move || {
+            let mut attempted = Some(baseline);
+            let mut good: Option<Record> = None;
+            loop {
+                match final_version.recv_timeout(RECORD_TICK) {
+                    Ok(record) => {
+                        let ok = good.as_ref() == Some(&record) || publish(&record);
+                        let _ = done.send(ok);
+                        return;
+                    }
+                    Err(RecvTimeoutError::Disconnected) => return,
+                    Err(RecvTimeoutError::Timeout) => {}
+                }
+                let record = now();
+                if attempted.as_ref() != Some(&record) {
+                    if publish(&record) {
+                        good = Some(record.clone());
+                    }
+                    attempted = Some(record);
+                }
+            }
+        });
+    (last, published)
+}
+
+/// `serve` from the Job step (R6) on: one Host session over `input` and `output` through the guard, with record
+/// versions going to `publish` while it runs (None when the profile keeps no record), then synth killed through its
+/// handle (at most 1 s) and the final version published within [`RECORD_WAIT`]. Returns how the session ended, the
+/// final record, and the fixed R11 line still to print when that version failed or ran out of time (None when it
+/// was published, nothing records, or this process already printed the line); the caller exits. `job` is the seam:
+/// `SelfJob` in the executable, a fake in tests.
 #[allow(clippy::too_many_arguments)]
 pub async fn run<R, W>(
     settings: &Settings,
@@ -174,9 +259,10 @@ pub async fn run<R, W>(
     hint: HintResult,
     job: Arc<dyn JobProvider + Send + Sync>,
     launch: Launch,
+    publish: Option<Publish>,
     input: R,
     output: W,
-) -> (SessionEnd, Record)
+) -> (SessionEnd, Record, Option<&'static str>)
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -198,24 +284,32 @@ where
         JobResult::Failed
     };
     let sink = Sink::new(Record::new(name, profile.mode, hint, job_result));
+    // Before the guard exists no producer has run: no request, guard answer, synth start or late reply.
+    let baseline = sink.snapshot();
     let guard = HostGuard::spawn(input, output, guard_answer(principal, sink.clone()));
-    let host = guard.handle.clone();
+    let now = {
+        let (sink, downstream, host) = (sink.clone(), downstream.clone(), guard.handle.clone());
+        move || current(&sink, &downstream, &host)
+    };
+    let writer = publish.map(|p| spawn_writer(p, baseline, now.clone()));
     let end = Gateway::new(registration, principal, downstream.clone(), sink.clone())
         .serve(guard)
         .await;
     downstream.shutdown().await;
-    let mut record = sink.snapshot();
-    record.synth_revision = downstream
-        .negotiated()
-        .map_or(Revision::None, |v| Revision::from_negotiated(v.as_str()));
-    record.late_replies = downstream.late();
-    // Requests the guard answered with -32601 never reached a handler.
-    let unrouted = host
-        .stats()
-        .method_not_found
-        .load(std::sync::atomic::Ordering::Relaxed);
-    record.methods.other = record.methods.other.saturating_add(unrouted);
-    (end, record)
+    let record = now();
+    let line = match writer {
+        None => None,
+        Some((last, done)) => {
+            let _ = last.send(record.clone());
+            let published = matches!(tokio::time::timeout(RECORD_WAIT, done).await, Ok(Ok(true)));
+            if published {
+                None
+            } else {
+                crate::record::failure_line()
+            }
+        }
+    };
+    (end, record, line)
 }
 
 /// The Host-facing MCP server of one Gateway process.

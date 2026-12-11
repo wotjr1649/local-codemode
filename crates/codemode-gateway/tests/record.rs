@@ -7,7 +7,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use codemode_gateway::record::{
     Code, CodeCounts, HostCategory, JobResult, Method, MethodCounts, Record, RecordError, Revision,
-    WRITE_FAILED_LINE, client_version, read, runs_dir, valid_version, write_at,
+    WRITE_FAILED_LINE, Writer, client_version, failure_line, read, runs_dir, valid_version,
+    write_at,
 };
 use codemode_gateway::settings::Mode;
 use codemode_gateway::start::HintResult;
@@ -183,7 +184,11 @@ fn canaries_and_raw_client_strings_never_reach_the_file() {
     r.set_client(Some("fake-client-ZZ"), Some("9 SYNTH-CANARY-RPC"));
     r.count_method(Method::from_name("SYNTH-CANARY-RPC/method"));
     r.host_revision = Revision::from_negotiated("SYNTH-CANARY-RPC");
-    let p = write_at(&t.0, &r, at(5), 1).unwrap();
+    let mut w = Writer::new(&t.0, 1);
+    w.publish_at(&base(), at(5)).unwrap();
+    // A later version goes through the same closed forms.
+    let p = w.publish_at(&r, at(6)).unwrap();
+    assert_eq!(p, t.runs().join("19700101T000005000Z-1.json"));
     let text = fs::read_to_string(&p).unwrap();
     for banned in ["SYNTH-CANARY-RPC", "fake-client-ZZ"] {
         assert!(!text.contains(banned), "{banned}");
@@ -222,7 +227,9 @@ fn size_cap_is_16_kib_and_the_largest_record_fits() {
     };
     r.late_replies = u64::MAX;
     r.unexpressible_tools = u64::MAX;
-    let p = write_at(&t.0, &r, at(1), u32::MAX).unwrap();
+    let mut w = Writer::new(&t.0, u32::MAX);
+    w.publish_at(&base(), at(1)).unwrap();
+    let p = w.publish_at(&r, at(1)).unwrap();
     assert!(fs::metadata(&p).unwrap().len() < 16 * 1024);
     assert_eq!(read(&p), Some(r));
     // A file one byte over the cap is not read, even when it is otherwise a valid record.
@@ -310,4 +317,131 @@ fn directory_is_created_when_absent() {
     assert!(!t.runs().exists());
     write_at(&t.0, &base(), at(1), 7).unwrap();
     assert!(t.runs().is_dir());
+}
+
+#[test]
+fn writer_rewrites_its_own_file_keeps_the_last_good_version_and_recovers() {
+    let t = TestRoot::new("record-versions");
+    let mut w = Writer::new(&t.0, 9);
+    let first = w.publish_at(&base(), at(1)).unwrap();
+    let mut r = base();
+    r.count_method(Method::Ping);
+    // The name is fixed at the first publication: a later time does not rename the file.
+    assert_eq!(w.publish_at(&r, at(2)).unwrap(), first);
+    assert_eq!(read(&first), Some(r.clone()));
+
+    // A temporary file this writer did not create blocks every attempt and is left alone.
+    let blocker = t.runs().join(format!(
+        "{}.tmp",
+        first.file_name().unwrap().to_str().unwrap()
+    ));
+    fs::write(&blocker, "not ours").unwrap();
+    let mut newer = r.clone();
+    for _ in 0..3 {
+        newer.count_method(Method::ToolsCall);
+        assert_eq!(w.publish_at(&newer, at(3)), Err(RecordError::Io));
+        assert_eq!(
+            read(&first),
+            Some(r.clone()),
+            "the last good version is kept"
+        );
+    }
+    assert_eq!(fs::read_to_string(&blocker).unwrap(), "not ours");
+
+    // Once the blocker is gone, the next version recovers under the same name.
+    fs::remove_file(&blocker).unwrap();
+    assert_eq!(w.publish_at(&newer, at(4)).unwrap(), first);
+    assert_eq!(read(&first), Some(newer));
+    assert_eq!(fs::read_dir(t.runs()).unwrap().count(), 1);
+
+    // The failure line is handed out once per process.
+    assert_eq!(failure_line(), Some(WRITE_FAILED_LINE));
+    assert_eq!(failure_line(), None);
+}
+
+#[test]
+fn rewrite_under_a_concurrent_read_handle_leaves_complete_json() {
+    let t = TestRoot::new("record-concurrent-read");
+    let mut w = Writer::new(&t.0, 3);
+    let p = w.publish_at(&base(), at(1)).unwrap();
+    let mut r = base();
+    r.count_method(Method::Ping);
+    // Opened as doctor opens it (the default sharing).
+    let mut held = fs::File::open(&p).unwrap();
+    let rewrite = w.publish_at(&r, at(1));
+    assert!(read(&p).is_some_and(|got| got == r || got == base()));
+    let mut seen = Vec::new();
+    std::io::Read::read_to_end(&mut held, &mut seen).unwrap();
+    assert_eq!(
+        Record::parse(&seen),
+        Some(base()),
+        "the open handle reads the old version whole"
+    );
+    drop(held);
+    if rewrite.is_err() {
+        // The allowed failure path: the old version stays, and the next attempt recovers.
+        assert_eq!(read(&p), Some(base()));
+        assert_eq!(w.publish_at(&r, at(1)).unwrap(), p);
+    }
+    assert_eq!(read(&p), Some(r.clone()));
+    r.count_method(Method::Ping);
+    assert_eq!(w.publish_at(&r, at(1)).unwrap(), p);
+    assert_eq!(read(&p), Some(r));
+    assert_eq!(fs::read_dir(t.runs()).unwrap().count(), 1);
+}
+
+#[test]
+fn a_target_substituted_after_the_first_publication_is_refused() {
+    // A junction (reparse point) in place of the published file.
+    let t = TestRoot::new("record-substituted-junction");
+    let mut w = Writer::new(&t.0, 5);
+    let p = w.publish_at(&base(), at(1)).unwrap();
+    fs::remove_file(&p).unwrap();
+    let real = t.0.join("real");
+    fs::create_dir_all(&real).unwrap();
+    junction(&p, &real);
+    assert_eq!(w.publish_at(&base(), at(1)), Err(RecordError::Link));
+    assert_eq!(fs::read_dir(&real).unwrap().count(), 0);
+    assert!(
+        fs::symlink_metadata(&p).is_ok(),
+        "the junction is left in place"
+    );
+    fs::remove_dir(&p).unwrap();
+
+    // A regular file this writer did not publish, and a missing one, are refused as well.
+    let t = TestRoot::new("record-substituted-file");
+    let mut w = Writer::new(&t.0, 6);
+    let p = w.publish_at(&base(), at(1)).unwrap();
+    fs::write(&p, "someone else's").unwrap();
+    assert_eq!(w.publish_at(&base(), at(1)), Err(RecordError::Io));
+    assert_eq!(fs::read_to_string(&p).unwrap(), "someone else's");
+    fs::remove_file(&p).unwrap();
+    assert_eq!(w.publish_at(&base(), at(1)), Err(RecordError::Io));
+    assert!(!p.exists());
+}
+
+#[test]
+fn a_failure_after_the_writer_created_its_temporary_file_removes_only_that_file() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let t = TestRoot::new("record-own-tmp");
+    let mut w = Writer::new(&t.0, 4);
+    let p = w.publish_at(&base(), at(1)).unwrap();
+    let tmp = t
+        .runs()
+        .join(format!("{}.tmp", p.file_name().unwrap().to_str().unwrap()));
+    let mut r = base();
+    r.count_method(Method::Ping);
+    // A reader that shares only reading: the writer creates and fills its temporary file, then the rename fails.
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1) // FILE_SHARE_READ
+        .open(&p)
+        .unwrap();
+    assert_eq!(w.publish_at(&r, at(2)), Err(RecordError::Io));
+    assert!(!tmp.exists(), "the writer's own temporary file is removed");
+    drop(held);
+    assert_eq!(read(&p), Some(base()), "the last good version is kept");
+    assert_eq!(w.publish_at(&r, at(3)).unwrap(), p);
+    assert_eq!(read(&p), Some(r));
+    assert_eq!(fs::read_dir(t.runs()).unwrap().count(), 1);
 }

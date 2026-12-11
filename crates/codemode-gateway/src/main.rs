@@ -10,14 +10,12 @@ use codemode_gateway::doctor::{self, Inputs};
 use codemode_gateway::downstream::{Launch, REVISIONS, SYNTH_EXE};
 use codemode_gateway::guard::SessionEnd;
 use codemode_gateway::job::{self, SelfJob};
-use codemode_gateway::record::{self, JobResult, WRITE_FAILED_LINE};
+use codemode_gateway::record::{self, JobResult, Record};
 use codemode_gateway::root::root_from_current_exe;
 use codemode_gateway::server;
 use codemode_gateway::settings::Settings;
 use codemode_gateway::start::{self, Command, HINT_VAR, StartError};
 
-/// R6: the record write gets at most this long.
-const RECORD_WAIT: Duration = Duration::from_secs(1);
 /// R6: the final stderr line and flushes get at most this long, so exit stays within 5 s of the session end.
 const FLUSH_WAIT: Duration = Duration::from_secs(1);
 
@@ -78,26 +76,24 @@ fn serve(name: &str) -> Result<Finish, StartError> {
     else {
         return Ok((1, None));
     };
-    let (end, rec) = runtime.block_on(server::run(
+    let publish = profile.record.then(|| {
+        let mut writer = record::Writer::new(&root, std::process::id());
+        server::reporting(
+            Box::new(move |rec: &Record| writer.publish(rec).is_ok()),
+            std::io::stderr(),
+        )
+    });
+    let (end, _, line) = runtime.block_on(server::run(
         &settings,
         name,
         profile,
         hint,
         Arc::new(SelfJob),
         Launch::Exe(dir),
+        publish,
         tokio::io::stdin(),
         tokio::io::stdout(),
     ));
-    let mut line = None;
-    if profile.record {
-        let (done, wait) = mpsc::channel();
-        thread::spawn(move || {
-            let _ = done.send(record::write(&root, &rec).is_ok());
-        });
-        if wait.recv_timeout(RECORD_WAIT) != Ok(true) {
-            line = Some(WRITE_FAILED_LINE);
-        }
-    }
     // The runtime is never dropped: dropping it would wait for the blocked stdin reader.
     std::mem::forget(runtime);
     Ok((if end == SessionEnd::Eof { 0 } else { 1 }, line))
