@@ -6,8 +6,7 @@ A local Code Mode Gateway developed in Rust. In Claude Code and Codex it explore
 
 ## Current status
 
-- Closed changes: native-gate (Windows Native gate), run-code-slice (P0 `run-code`), run-code-fixes (defect fixes and gate row recollection), maint-2026-12 (dependency updates and regate automation), m2-synthetic-gateway (the first M2 change: the stdio MCP Gateway `codemode-gateway.exe` in its own Cargo workspace, a fixed synthetic MCP server, mode G discovery tools and mode H Broker-direct tools).
-- In progress: the second M2 change (m2-run-code). In mode G, `run_code` starts `codemode.exe relay` once per call; the core runs the code in a fresh gate-verified Worker, and the Worker reaches the allowed synthetic tools through the Gateway's Broker decision. It adds internal IPC version 2, in-code discovery (`tools.search`, `tools.describe`), TS declarations in `get_tool_definition` results and explicit content blocks (`tools.result`). The new core and Worker images need the full regate (its approved conformance runs come before the row) and a new gate row before any production Native G run.
+- Closed changes: native-gate (Windows Native gate), run-code-slice (P0 `run-code`), run-code-fixes (defect fixes and gate row recollection), maint-2026-12 (dependency updates and regate automation), m2-synthetic-gateway (the first M2 change: the stdio MCP Gateway `codemode-gateway.exe` in its own Cargo workspace, a fixed synthetic MCP server, mode G discovery tools and mode H Broker-direct tools), m2-run-code (the second M2 change: in mode G, `run_code` relays only the reviewed fixed fixtures through `codemode.exe relay` into a fresh gate-verified Worker, which reaches the allowed synthetic tools through the Gateway's Broker decision; internal IPC version 2, in-code discovery (`tools.search`, `tools.describe`), TS declarations in `get_tool_definition` results and explicit content blocks (`tools.result`)).
 - What exists: a 4-crate core on Rust 1.100.1 (protocol, sandbox, worker, cli), an rquickjs-based Worker JS runtime, Mock Broker authorization for `codemode run-code`, gate acceptance table row matching, doctor and conformance, and the Gateway workspace.
 - What does not exist: real MCP servers, authentication or a real Broker connection. The only tools that can run are synthetic: the Mock Broker tools and the synthetic server's tools.
 - Gate acceptance table rows live in a git-excluded location on each PC, and without a matching row execution is refused (fail-closed). Checks and limits follow the local evidence record of each change (git-excluded `artifacts/<id>/verification.md`).
@@ -32,7 +31,7 @@ Details: [gateway §11.10](docs/specs/gateway.md#1110-lifecycle-stop-causes-and-
 
 ## Direction
 
-[product](docs/specs/product.md) owns goals, non-goals, stages, deferral conditions and development operations. The current stage is the synthetic MCP Gateway (M2), delivered in two changes: the first (closed) is the Gateway and synthetic server, the second (in progress) the `run_code` relay.
+[product](docs/specs/product.md) owns goals, non-goals, stages, deferral conditions and development operations. The current stage is the synthetic MCP Gateway (M2), delivered in two changes: the first (closed) is the Gateway and synthetic server, the second (closed) the `run_code` relay.
 
 ## Troubleshooting
 
