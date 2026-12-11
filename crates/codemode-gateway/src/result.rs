@@ -178,6 +178,24 @@ pub fn result_code(result: &CallToolResult) -> Option<Code> {
         .flatten()
 }
 
+/// The R8 `call_state` an H tools/call ended in: a Gateway result or error carries it, a downstream result is
+/// `response_received`, and a refusal without one (identity, unknown tool, malformed input) was never dispatched.
+pub fn call_state(out: &Result<CallToolResult, ErrorData>) -> &'static str {
+    let data = match out {
+        Ok(r) if result_code(r).is_none() => return RESPONSE_RECEIVED,
+        Ok(r) => r.structured_content.as_ref(),
+        Err(e) => e.data.as_ref(),
+    };
+    match data
+        .and_then(|d| d.pointer("/codemode/call_state"))
+        .and_then(Value::as_str)
+    {
+        Some(RESPONSE_RECEIVED) => RESPONSE_RECEIVED,
+        Some(OUTCOME_UNKNOWN) => OUTCOME_UNKNOWN,
+        _ => NOT_DISPATCHED,
+    }
+}
+
 /// The R8 code of a Gateway or downstream JSON-RPC error; None for SDK or routing errors.
 pub fn error_code(error: &ErrorData) -> Option<Code> {
     code_in(error.data.as_ref())

@@ -2,6 +2,7 @@
 //! every request, the tools capability only (`listChanged: false`), and one session served over the I/O guard.
 
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use rmcp::model::{
@@ -17,7 +18,7 @@ use serde_json::{Value, json};
 use crate::broker::{Principal, Registration};
 use crate::budget;
 use crate::downstream::{Downstream, Launch, REVISIONS};
-use crate::guard::{BusyAnswer, HostGuard, HostHandle, InvalidAnswer, LINE_CAP, SessionEnd};
+use crate::guard::{Answer, HostGuard, HostHandle, LINE_CAP, Refusal, SessionEnd};
 use crate::job::JobProvider;
 use crate::record::{Code, JobResult, Method, Record, Revision};
 use crate::result::{self, NOT_DISPATCHED};
@@ -32,20 +33,41 @@ pub const CLIENT_INFO_KEY: &str = "io.modelcontextprotocol/clientInfo";
 /// Request `_meta` key of the 2026-07-28 revision.
 pub const PROTOCOL_VERSION_KEY: &str = "io.modelcontextprotocol/protocolVersion";
 pub const IDENTITY_REFUSED: &str = "client identity does not match this Gateway profile";
-/// R4: the H answer to malformed tools/call input.
+/// R4: the answer to malformed tools/call input outside G's own tools (and to a malformed tools/list).
 pub const INVALID_ARGUMENTS: &str = "invalid arguments";
 
-/// What one session observed, for the R11 record.
+/// H tools/call terminal states the Gateway keeps in memory, the most recent first to go.
+pub const CALL_STATES: usize = 64;
+
+/// What one session observed, for the R11 record, and the in-process observation seam of the terminal `call_state`
+/// of recent H tools/call requests by Host id (never written to the record or any output).
 #[derive(Debug)]
 pub struct Sink {
     pub record: Mutex<Record>,
+    call_states: Mutex<VecDeque<(Value, &'static str)>>,
 }
 
 impl Sink {
     pub fn new(record: Record) -> Arc<Self> {
         Arc::new(Self {
             record: Mutex::new(record),
+            call_states: Mutex::new(VecDeque::new()),
         })
+    }
+
+    /// The terminal `call_state` of the H tools/call request with this Host id, while it is among the most recent
+    /// [`CALL_STATES`].
+    pub fn call_state(&self, id: &Value) -> Option<&'static str> {
+        let states = self.call_states.lock().unwrap_or_else(|e| e.into_inner());
+        states.iter().rev().find(|(i, _)| i == id).map(|(_, s)| *s)
+    }
+
+    fn end_call(&self, id: Value, state: &'static str) {
+        let mut states = self.call_states.lock().unwrap_or_else(|e| e.into_inner());
+        if states.len() == CALL_STATES {
+            states.pop_front();
+        }
+        states.push_back((id, state));
     }
 
     /// A copy of the record as it stands.
@@ -58,59 +80,84 @@ impl Sink {
     }
 }
 
-/// The guard's `Busy` answer in the R8 shape: a Gateway result for tools/call (`not_dispatched` in H) and a
-/// Gateway JSON-RPC error for tools/list. It counts the request and the code in the record.
-pub fn busy_answer(mode: Mode, sink: Arc<Sink>) -> BusyAnswer {
-    Arc::new(move |id: &Value, method: &str| {
-        let modern = sink.with(|r| {
-            r.count_method(Method::from_name(method));
-            r.count_code(Code::Busy);
-            r.host_revision == Revision::V20260728
-        });
-        let body = if method == "tools/call" {
-            let mut busy =
-                result::gateway_result(Code::Busy, (mode == Mode::H).then_some(NOT_DISPATCHED));
-            result::shape(&mut busy, modern);
-            json!({"jsonrpc": "2.0", "id": id, "result": busy})
-        } else {
-            json!({"jsonrpc": "2.0", "id": id, "error": result::gateway_rpc_error(Code::Busy, None)})
-        };
-        serde_json::to_vec(&body).unwrap_or_default()
-    })
-}
-
-/// The guard's answer to a malformed tools/call, which never reaches rmcp: JSON-RPC `-32602` "invalid arguments" in H
-/// and the `InvalidRequest` result in G (R4), echoing no input. A present per-request identity is still checked first
-/// (R3); a 2025-11-25 session's identity was checked at initialize. It counts the request and the G code.
-pub fn invalid_answer(principal: Principal, sink: Arc<Sink>) -> InvalidAnswer {
-    Arc::new(move |id: &Value, message: &Value| {
-        let meta = message.pointer("/params/_meta");
-        let identity = meta.and_then(|m| m.get(CLIENT_INFO_KEY));
-        // A 2026-07-28 request names its revision; a 2025-11-25 session's was recorded at initialize.
+/// The guard's own answer to a work request it refuses (R7), echoing no input. A present per-request identity is
+/// checked first (R3; a 2025-11-25 session's was checked at initialize). Then `Busy` is the R8 Gateway JSON-RPC error
+/// on every route (`not_dispatched` for an H tools/call only), and the input cap the R8 Gateway result for tools/call (`not_dispatched` in
+/// H) and the Gateway JSON-RPC error for tools/list; malformed input
+/// is R4's `InvalidRequest` result for G's own tools in G and JSON-RPC `-32602` "invalid arguments" otherwise. The
+/// request's revision is its inline one, else the session's. It counts the request and its code in the record.
+pub fn guard_answer(principal: Principal, sink: Arc<Sink>) -> Answer {
+    Arc::new(move |why: Refusal, message: &Value| {
+        let id = message.get("id").cloned().unwrap_or(Value::Null);
+        let method = message
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let call = method == "tools/call";
+        let meta = message.pointer("/params/_meta").filter(|m| m.is_object());
+        let refused = why == Refusal::Identity
+            || meta
+                .and_then(|m| m.get(CLIENT_INFO_KEY))
+                .is_some_and(|info| {
+                    let info = serde_json::from_value::<Implementation>(info.clone()).ok();
+                    let name = info.as_ref().map(|i| i.name.as_str());
+                    check_client_identity(principal.host, true, name) != IdentityCheck::Accept
+                });
         let inline = meta
             .and_then(|m| m.get(PROTOCOL_VERSION_KEY))
             .and_then(Value::as_str)
             .map(Revision::from_negotiated);
-        let refused = identity.is_some_and(|i| {
-            let name = i.get("name").and_then(Value::as_str);
-            check_client_identity(principal.host, true, name) != IdentityCheck::Accept
-        });
-        let g = principal.mode == Mode::G && !refused;
+        let g_tool = message
+            .pointer("/params/name")
+            .and_then(Value::as_str)
+            .is_some_and(|n| {
+                [
+                    tools::SEARCH_TOOLS,
+                    tools::GET_TOOL_DEFINITION,
+                    tools::RUN_CODE,
+                ]
+                .contains(&n)
+            });
+        let code = match why {
+            _ if refused => None,
+            Refusal::Identity => None,
+            Refusal::Busy => Some(Code::Busy),
+            Refusal::InputTooLarge => Some(Code::ResourceLimitExceeded),
+            Refusal::Invalid => {
+                (call && g_tool && principal.mode == Mode::G).then_some(Code::InvalidRequest)
+            }
+        };
         let modern = sink.with(|r| {
-            r.count_method(Method::ToolsCall);
-            if g {
-                r.count_code(Code::InvalidRequest);
+            r.count_method(Method::from_name(method));
+            if let Some(code) = code {
+                r.count_code(code);
             }
             inline.unwrap_or(r.host_revision) == Revision::V20260728
         });
-        let body = if refused {
-            json!({"jsonrpc": "2.0", "id": id, "error": ErrorData::invalid_params(IDENTITY_REFUSED, None)})
-        } else if g {
-            let mut invalid = result::gateway_result(Code::InvalidRequest, None);
-            result::shape(&mut invalid, modern);
-            json!({"jsonrpc": "2.0", "id": id, "result": invalid})
-        } else {
-            json!({"jsonrpc": "2.0", "id": id, "error": ErrorData::invalid_params(INVALID_ARGUMENTS, None)})
+        let body = match code {
+            None => {
+                let text = if refused {
+                    IDENTITY_REFUSED
+                } else {
+                    INVALID_ARGUMENTS
+                };
+                json!({"jsonrpc": "2.0", "id": id, "error": ErrorData::invalid_params(text, None)})
+            }
+            // R8: Busy is the Gateway JSON-RPC error on every work route; only an H call carries its call state.
+            Some(Code::Busy) => {
+                let state = (call && principal.mode == Mode::H).then_some(NOT_DISPATCHED);
+                json!({"jsonrpc": "2.0", "id": id, "error": result::gateway_rpc_error(Code::Busy, state)})
+            }
+            Some(code) if call => {
+                let state = (principal.mode == Mode::H && code != Code::InvalidRequest)
+                    .then_some(NOT_DISPATCHED);
+                let mut result = result::gateway_result(code, state);
+                result::shape(&mut result, modern);
+                json!({"jsonrpc": "2.0", "id": id, "result": result})
+            }
+            Some(code) => {
+                json!({"jsonrpc": "2.0", "id": id, "error": result::gateway_rpc_error(code, None)})
+            }
         };
         serde_json::to_vec(&body).unwrap_or_default()
     })
@@ -125,7 +172,7 @@ pub async fn run<R, W>(
     name: &str,
     profile: Profile,
     hint: HintResult,
-    job: &dyn JobProvider,
+    job: Arc<dyn JobProvider + Send + Sync>,
     launch: Launch,
     input: R,
     output: W,
@@ -134,7 +181,6 @@ where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let job_in_place = job.contain_self().is_ok();
     let principal = Principal {
         mode: profile.mode,
         host: profile.host,
@@ -143,21 +189,16 @@ where
     let downstream = Arc::new(Downstream::new(
         registration.clone(),
         principal,
-        job_in_place,
+        job,
         launch,
     ));
-    let job_result = if job_in_place {
+    let job_result = if downstream.job_in_place() {
         JobResult::Ok
     } else {
         JobResult::Failed
     };
     let sink = Sink::new(Record::new(name, profile.mode, hint, job_result));
-    let guard = HostGuard::spawn(
-        input,
-        output,
-        busy_answer(profile.mode, sink.clone()),
-        invalid_answer(principal, sink.clone()),
-    );
+    let guard = HostGuard::spawn(input, output, guard_answer(principal, sink.clone()));
     let host = guard.handle.clone();
     let end = Gateway::new(registration, principal, downstream.clone(), sink.clone())
         .serve(guard)
@@ -209,17 +250,9 @@ fn modern(context: &RequestContext<RoleServer>) -> bool {
 }
 
 impl Inner {
-    /// Counts one request and records the Host revision it runs under.
-    fn begin(&self, method: Method, context: &RequestContext<RoleServer>) {
-        let revision = context
-            .protocol_version()
-            .map_or(Revision::None, |v| Revision::from_negotiated(v.as_str()));
-        self.sink.with(|r| {
-            r.count_method(method);
-            if revision != Revision::None {
-                r.host_revision = revision;
-            }
-        });
+    /// Counts one request.
+    fn begin(&self, method: Method, _context: &RequestContext<RoleServer>) {
+        self.sink.with(|r| r.count_method(method));
     }
 
     fn count(&self, code: Option<Code>) {
@@ -230,7 +263,23 @@ impl Inner {
 
     /// R3 on one request. A present per-request identity must be well formed and match; initialize carries a
     /// required one; a legacy session keeps its initialize identity; a 2026-07-28 request may omit it (UNVERIFIED).
+    /// Only a request that passed it records the Host revision it runs under (a refused initialize leaves none).
     fn identity(
+        &self,
+        context: &RequestContext<RoleServer>,
+        initialize: Option<&Implementation>,
+    ) -> Result<(), ErrorData> {
+        self.check_identity(context, initialize)?;
+        let revision = context
+            .protocol_version()
+            .map_or(Revision::None, |v| Revision::from_negotiated(v.as_str()));
+        if revision != Revision::None {
+            self.sink.with(|r| r.host_revision = revision);
+        }
+        Ok(())
+    }
+
+    fn check_identity(
         &self,
         context: &RequestContext<RoleServer>,
         initialize: Option<&Implementation>,
@@ -403,7 +452,13 @@ impl ServerHandler for Gateway {
         let id = request_id(&context);
         let _ended = Ended(g, id.clone());
         g.begin(Method::ToolsCall, &context);
-        g.identity(&context, None)?;
+        let h = g.principal.mode == Mode::H;
+        if let Err(e) = g.identity(&context, None) {
+            if h {
+                g.sink.end_call(id, NOT_DISPATCHED);
+            }
+            return Err(e);
+        }
         let modern = modern(&context);
         let scope = budget::begin(&g.downstream);
         let (reg, principal) = (&g.registration, &g.principal);
@@ -415,8 +470,19 @@ impl ServerHandler for Gateway {
         };
         // Dropping the work on a Host cancel sends notifications/cancelled downstream when a call is in flight.
         let out = tokio::select! {
-            () = context.ct.cancelled() => return Err(ErrorData::internal_error("cancelled", None)),
-            out = work => out,
+            () = context.ct.cancelled() => None,
+            out = work => Some(out),
+        };
+        if h {
+            let state = match &out {
+                Some(out) => result::call_state(out),
+                None => scope.abandon(),
+            };
+            g.sink.end_call(id.clone(), state);
+        }
+        // rmcp discards the response of a cancelled request.
+        let Some(out) = out else {
+            return Err(ErrorData::internal_error("cancelled", None));
         };
         g.count(match &out {
             Ok(r) => result::result_code(r),

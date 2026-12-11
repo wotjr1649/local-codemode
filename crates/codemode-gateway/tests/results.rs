@@ -369,9 +369,10 @@ mod harness {
     use codemode_gateway::broker::{Principal, Registration};
     use codemode_gateway::downstream::{Downstream, Launch, Pipes, SYNTH_EXE};
     use codemode_gateway::guard::{HostGuard, SessionEnd};
+    use codemode_gateway::job::FakeJob;
     use codemode_gateway::record::{JobResult, Record};
     use codemode_gateway::result::ORIGIN_KEY;
-    use codemode_gateway::server::{Gateway, Sink, busy_answer, invalid_answer};
+    use codemode_gateway::server::{Gateway, Sink, guard_answer};
     use codemode_gateway::settings::{Host, Mode, ServerEntry, Settings};
     use codemode_gateway::start::HintResult;
     use serde_json::{Value, json};
@@ -550,7 +551,7 @@ mod harness {
         let ds = Arc::new(Downstream::new(
             registration.clone(),
             principal,
-            true,
+            Arc::new(FakeJob(Ok(()))),
             launch,
         ));
         let sink = Sink::new(Record::new(
@@ -561,12 +562,7 @@ mod harness {
         ));
         let (host_in, guard_in) = duplex(4 * MIB);
         let (guard_out, host_out) = duplex(4 * MIB);
-        let guard = HostGuard::spawn(
-            guard_in,
-            guard_out,
-            busy_answer(mode, sink.clone()),
-            invalid_answer(principal, sink.clone()),
-        );
+        let guard = HostGuard::spawn(guard_in, guard_out, guard_answer(principal, sink.clone()));
         let gateway = Gateway::new(registration, principal, ds.clone(), sink.clone());
         let serve = tokio::spawn(gateway.serve(guard));
         let name = match host {
@@ -705,6 +701,15 @@ mod harness {
             let c = self.ds.counters();
             [&c.tools_list, &c.tools_call, &c.cancelled]
                 .map(|a| a.load(std::sync::atomic::Ordering::Relaxed))
+        }
+
+        /// Every downstream message sent, of any method (negotiation included).
+        pub fn all_sent(&self) -> u64 {
+            let c = self.ds.counters();
+            [&c.tools_list, &c.tools_call, &c.cancelled, &c.other]
+                .map(|a| a.load(std::sync::atomic::Ordering::Relaxed))
+                .iter()
+                .sum()
         }
 
         pub fn record(&self) -> Record {

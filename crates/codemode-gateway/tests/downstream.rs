@@ -12,7 +12,7 @@ use std::time::Duration;
 use codemode_gateway::broker::{Principal, Registration, Target};
 use codemode_gateway::downstream::{Downstream, Launch, Pipes, SYNTH_EXE, SendError};
 use codemode_gateway::guard::{Reply, SynthClose};
-use codemode_gateway::job::{FakeJob, JobError, JobProvider};
+use codemode_gateway::job::{FakeJob, JobError, UncontainedJob};
 use codemode_gateway::settings::{Host, Mode, ServerEntry, Settings};
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ErrorCode,
@@ -180,11 +180,10 @@ fn ok_call(m: &Value) -> String {
 #[tokio::test]
 async fn no_job_means_no_start_and_server_unavailable() {
     let opened = Arc::new(AtomicU64::new(0));
-    let job = FakeJob(Err(JobError::Assign)).contain_self();
     let ds = Downstream::new(
         registration(&["echo"]),
         PRINCIPAL,
-        job.is_ok(),
+        Arc::new(FakeJob(Err(JobError::Assign))),
         pipes_launch(opened.clone(), rmcp_peer(BOTH)),
     );
     let scope = ds.begin(soon());
@@ -210,7 +209,7 @@ async fn denied_targets_start_and_send_nothing() {
         let ds = Downstream::new(
             registration(allow),
             PRINCIPAL,
-            true,
+            Arc::new(FakeJob(Ok(()))),
             pipes_launch(opened.clone(), rmcp_peer(BOTH)),
         );
         let scope = ds.begin(soon());
@@ -259,7 +258,7 @@ async fn modern_peer_no_cache_and_variants() {
     let ds = Downstream::new(
         registration(&["echo", "rpc-error", "input-required"]),
         PRINCIPAL,
-        true,
+        Arc::new(FakeJob(Ok(()))),
         pipes_launch(opened.clone(), rmcp_peer(BOTH)),
     );
     let scope = ds.begin(soon());
@@ -292,9 +291,10 @@ async fn modern_peer_no_cache_and_variants() {
         (err.code(), err.call_state()),
         ("DownstreamError", "response_received")
     );
-    assert_eq!(scope.sent(), 5);
     let c = ds.counters();
     assert_eq!(c.tools_call.load(Ordering::Relaxed), 3);
+    // The scope's count is every message it sent, server/discover included.
+    assert_eq!(u64::from(scope.sent()), all_sent(&ds));
     assert!(
         c.other.load(Ordering::Relaxed) >= 1,
         "server/discover counts as other"
@@ -307,7 +307,7 @@ async fn legacy_peer_falls_back_to_2025_11_25() {
     let ds = Downstream::new(
         registration(&["echo"]),
         PRINCIPAL,
-        true,
+        Arc::new(FakeJob(Ok(()))),
         pipes_launch(
             Arc::default(),
             scripted("2025-11-25", |m| match m["method"].as_str() {
@@ -334,7 +334,7 @@ async fn other_revision_is_refused_and_latched() {
     let ds = Downstream::new(
         registration(&["echo"]),
         PRINCIPAL,
-        true,
+        Arc::new(FakeJob(Ok(()))),
         pipes_launch(
             opened.clone(),
             scripted("2025-06-18", |m| vec![tools_reply(m)]),
@@ -362,7 +362,7 @@ async fn closed_connection_is_never_restarted() {
     let ds = Downstream::new(
         registration(&["echo"]),
         PRINCIPAL,
-        true,
+        Arc::new(FakeJob(Ok(()))),
         pipes_launch(
             opened.clone(),
             scripted("2025-11-25", |m| match m["method"].as_str() {
@@ -396,7 +396,7 @@ async fn synth_request_closes_and_ends_the_call() {
     let ds = Downstream::new(
         registration(&["echo"]),
         PRINCIPAL,
-        true,
+        Arc::new(FakeJob(Ok(()))),
         pipes_launch(
             Arc::default(),
             scripted("2025-11-25", |m| match m["method"].as_str() {
@@ -423,7 +423,7 @@ async fn deadline_cancels_and_the_late_reply_is_discarded() {
     let ds = Downstream::new(
         registration(&["echo", "slow"]),
         PRINCIPAL,
-        true,
+        Arc::new(FakeJob(Ok(()))),
         pipes_launch(
             Arc::default(),
             scripted("2025-11-25", |m| {
@@ -464,6 +464,61 @@ async fn deadline_cancels_and_the_late_reply_is_discarded() {
     assert_eq!(err, SendError::Timeout { dispatched: false });
 }
 
+/// A log notification padded with `pad` bytes of data.
+fn note(pad: usize) -> String {
+    json!({"jsonrpc": "2.0", "method": "notifications/message", "params": {"level": "info", "data": "d".repeat(pad)}}).to_string()
+}
+
+#[tokio::test]
+async fn receive_trip_after_send_cancels_once_and_the_reply_is_late() {
+    // R8: notifications push "slow" past its receive budget while the reply is withheld until the cancel.
+    let ds = Downstream::new(
+        registration(&["echo", "slow"]),
+        PRINCIPAL,
+        Arc::new(FakeJob(Ok(()))),
+        pipes_launch(
+            Arc::default(),
+            scripted("2025-11-25", |m| {
+                match (m["method"].as_str(), m["params"]["name"].as_str()) {
+                    (Some("tools/call"), Some("slow")) => vec![note(600_000), note(600_000)],
+                    (Some("notifications/cancelled"), _) => vec![json!({"jsonrpc": "2.0", "id": m["params"]["requestId"], "result": {"content": []}}).to_string()],
+                    _ => vec![ok_call(m)],
+                }
+            }),
+        ),
+    );
+    let scope = ds.begin(soon());
+    let err = scope
+        .call_tool(&tool("slow"), params("slow"))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (err.code(), err.call_state()),
+        ("ResourceLimitExceeded", "outcome_unknown")
+    );
+    drop(scope);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while ds.late() == 0 && Instant::now() < deadline {
+        sleep(Duration::from_millis(20)).await;
+    }
+    let c = ds.counters();
+    // One call, no retry, exactly one cancel, and only the reply is late.
+    assert_eq!(
+        (
+            c.tools_call.load(Ordering::Relaxed),
+            c.cancelled.load(Ordering::Relaxed),
+            ds.late()
+        ),
+        (1, 1, 1)
+    );
+    assert_eq!(ds.closed(), None);
+    let scope = ds.begin(soon());
+    assert!(matches!(
+        scope.call_tool(&tool("echo"), params("echo")).await,
+        Ok(CallToolResponse::Complete(_))
+    ));
+}
+
 /// A call whose reply is preceded by a log notification padded so the request receives exactly `total` bytes.
 fn receive_exactly(total: usize) -> impl Fn(&Value) -> Vec<String> + Send + Sync + Clone {
     move |m: &Value| {
@@ -484,7 +539,7 @@ async fn receive_cap_boundary() {
         let ds = Downstream::new(
             registration(&["echo"]),
             PRINCIPAL,
-            true,
+            Arc::new(FakeJob(Ok(()))),
             pipes_launch(
                 Arc::default(),
                 scripted("2025-11-25", receive_exactly(total)),
@@ -506,7 +561,75 @@ async fn receive_cap_boundary() {
                 ("ResourceLimitExceeded", "outcome_unknown")
             );
         }
+        // The reply that crosses the cap is complete, so only the owed cancel shows the call was abandoned.
+        let cancels = u64::from(!ok);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while ds.counters().cancelled.load(Ordering::Relaxed) < cancels && Instant::now() < deadline
+        {
+            sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(ds.counters().cancelled.load(Ordering::Relaxed), cancels);
+        assert_eq!(ds.closed(), None);
     }
+}
+
+#[tokio::test]
+async fn over_cap_complete_reply_cancels_once_on_an_open_connection() {
+    let ds = Downstream::new(
+        registration(&["echo", "big"]),
+        PRINCIPAL,
+        Arc::new(FakeJob(Ok(()))),
+        pipes_launch(
+            Arc::default(),
+            scripted("2025-11-25", |m| {
+                match (m["method"].as_str(), m["params"]["name"].as_str()) {
+                    (Some("tools/call"), Some("big")) => vec![reply(
+                        m,
+                        json!({"content": [{"type": "text", "text": "b".repeat(1024 * 1024 + 1024)}]}),
+                    )],
+                    (Some("notifications/cancelled"), _) => vec![],
+                    (Some("tools/list"), _) => vec![tools_reply(m)],
+                    _ => vec![ok_call(m)],
+                }
+            }),
+        ),
+    );
+    let warmup = ds.begin(soon());
+    warmup.list_tools(&server(), None).await.unwrap();
+    drop(warmup);
+    let scope = ds.begin(soon());
+    let err = scope
+        .call_tool(&tool("big"), params("big"))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (err.code(), err.call_state()),
+        ("ResourceLimitExceeded", "outcome_unknown")
+    );
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while ds.counters().cancelled.load(Ordering::Relaxed) == 0 && Instant::now() < deadline {
+        sleep(Duration::from_millis(20)).await;
+    }
+    sleep(Duration::from_millis(200)).await;
+    let c = ds.counters();
+    // One call and one cancel, both paid by the call's own scope, and no retry.
+    assert_eq!(
+        (
+            c.tools_call.load(Ordering::Relaxed),
+            c.cancelled.load(Ordering::Relaxed),
+            scope.sent()
+        ),
+        (1, 1, 2)
+    );
+    assert_eq!(ds.closed(), None);
+    drop(scope);
+    let next = ds.begin(soon());
+    assert!(matches!(
+        next.call_tool(&tool("echo"), params("echo")).await,
+        Ok(CallToolResponse::Complete(_))
+    ));
+    assert_eq!(next.sent(), 1);
+    assert_eq!(c.cancelled.load(Ordering::Relaxed), 1);
 }
 
 #[tokio::test]
@@ -514,7 +637,7 @@ async fn list_changed_during_a_request_is_metadata_changed() {
     let ds = Downstream::new(
         registration(&["echo"]),
         PRINCIPAL,
-        true,
+        Arc::new(FakeJob(Ok(()))),
         pipes_launch(
             Arc::default(),
             scripted("2025-11-25", |m| match m["method"].as_str() {
@@ -543,36 +666,178 @@ async fn list_changed_during_a_request_is_metadata_changed() {
     );
 }
 
+/// Every message the send function sent, of any method.
+fn all_sent(ds: &Downstream) -> u64 {
+    let c = ds.counters();
+    [&c.tools_list, &c.tools_call, &c.cancelled, &c.other]
+        .map(|a| a.load(Ordering::Relaxed))
+        .iter()
+        .sum()
+}
+
 #[tokio::test]
-async fn thirty_two_sends_per_request() {
+async fn thirty_two_messages_per_request_cold_and_warm() {
     let ds = Downstream::new(
         registration(&["echo"]),
         PRINCIPAL,
-        true,
+        Arc::new(FakeJob(Ok(()))),
         pipes_launch(
             Arc::default(),
             scripted("2025-11-25", |m| vec![tools_reply(m)]),
         ),
     );
+    let over = |e: SendError| (e.code(), e.call_state());
+    // Cold: negotiation (server/discover, initialize, notifications/initialized) is part of the 32.
+    let scope = ds.begin(soon());
+    let mut lists = 0;
+    let err = loop {
+        match scope.list_tools(&server(), None).await {
+            Ok(_) => lists += 1,
+            Err(e) => break e,
+        }
+    };
+    assert_eq!(over(err), ("ResourceLimitExceeded", "not_dispatched"));
+    assert_eq!((scope.sent(), all_sent(&ds)), (32, 32));
+    assert_eq!(lists, 32 - ds.counters().other.load(Ordering::Relaxed));
+    drop(scope);
+    // Warm: 32 lists, then the 33rd is refused without a send.
     let scope = ds.begin(soon());
     for _ in 0..32 {
         scope.list_tools(&server(), None).await.unwrap();
     }
     let err = scope.list_tools(&server(), None).await.unwrap_err();
+    assert_eq!(over(err), ("ResourceLimitExceeded", "not_dispatched"));
+    assert_eq!((scope.sent(), all_sent(&ds)), (32, 64));
+    drop(scope);
+    ds.begin(soon()).list_tools(&server(), None).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_call_at_the_boundary_is_refused_and_a_timed_out_call_sends_its_cancel() {
+    // Lists are answered; "slow" never is.
+    let ds = Downstream::new(
+        registration(&["echo", "slow"]),
+        PRINCIPAL,
+        Arc::new(FakeJob(Ok(()))),
+        pipes_launch(
+            Arc::default(),
+            scripted("2025-11-25", |m| {
+                match (m["method"].as_str(), m["params"]["name"].as_str()) {
+                    (Some("tools/list"), _) => vec![tools_reply(m)],
+                    (Some("tools/call"), Some("slow")) => vec![],
+                    _ => vec![ok_call(m)],
+                }
+            }),
+        ),
+    );
+    ds.begin(soon()).list_tools(&server(), None).await.unwrap();
+    // Warm, 31 messages sent: one left is no room for a call and its cancellation.
+    let scope = ds.begin(soon());
+    for _ in 0..31 {
+        scope.list_tools(&server(), None).await.unwrap();
+    }
+    let err = scope
+        .call_tool(&tool("echo"), params("echo"))
+        .await
+        .unwrap_err();
     assert_eq!(
         (err.code(), err.call_state()),
         ("ResourceLimitExceeded", "not_dispatched")
     );
-    assert_eq!(ds.counters().tools_list.load(Ordering::Relaxed), 32);
+    assert_eq!(ds.counters().tools_call.load(Ordering::Relaxed), 0);
     drop(scope);
-    ds.begin(soon()).list_tools(&server(), None).await.unwrap();
+    // 30 sent: the call goes out, times out, and its cancellation is the 32nd message.
+    let scope = ds.begin(Instant::now() + Duration::from_millis(1_500));
+    for _ in 0..30 {
+        scope.list_tools(&server(), None).await.unwrap();
+    }
+    let err = scope
+        .call_tool(&tool("slow"), params("slow"))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (err.code(), err.call_state()),
+        ("Timeout", "outcome_unknown")
+    );
+    let end = Instant::now() + Duration::from_secs(3);
+    while ds.counters().cancelled.load(Ordering::Relaxed) == 0 {
+        assert!(Instant::now() < end, "the cancellation is sent");
+        sleep(Duration::from_millis(20)).await;
+    }
+    sleep(Duration::from_millis(200)).await;
+    assert_eq!(scope.sent(), 32);
+    assert_eq!(ds.counters().cancelled.load(Ordering::Relaxed), 1);
+    // The only message ever withheld is the second of the explicit and the SDK's cancel for the same call.
+    assert!(ds.counters().withheld.load(Ordering::Relaxed) <= 1);
+}
+
+/// A legacy peer over pipes holding `buf` bytes that negotiates and then never reads again.
+fn stalled_launch(buf: usize, opened: Arc<AtomicU64>) -> Launch {
+    Launch::Pipes(Box::new(move || {
+        opened.fetch_add(1, Ordering::Relaxed);
+        let (ours, theirs) = duplex(buf);
+        tokio::spawn(async move {
+            let (r, mut w) = split(theirs);
+            let mut lines = BufReader::new(r).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let m: Value = serde_json::from_str(&line).unwrap();
+                let out = match m["method"].as_str() {
+                    Some("server/discover") => {
+                        json!({"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32601, "message": "Method not found"}})
+                    }
+                    Some("initialize") => json!({"jsonrpc": "2.0", "id": m["id"], "result": {
+                        "protocolVersion": "2025-11-25", "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "stalled", "version": "1"}}}),
+                    _ => break,
+                };
+                w.write_all(format!("{out}\n").as_bytes()).await.unwrap();
+            }
+            // Keep both pipe ends open without reading.
+            std::future::pending::<()>().await;
+        });
+        let (r, w) = split(ours);
+        Ok::<Pipes, std::io::Error>((Box::new(r), Box::new(w)))
+    }))
+}
+
+#[tokio::test]
+async fn stalled_downstream_writes_latch_the_connection() {
+    let opened = Arc::new(AtomicU64::new(0));
+    let ds = Downstream::new(
+        registration(&["echo"]),
+        PRINCIPAL,
+        Arc::new(FakeJob(Ok(()))),
+        stalled_launch(16 * 1024, opened.clone()),
+    );
+    let mut args = JsonObject::new();
+    args.insert("pad".into(), json!("p".repeat(6 * 1024)));
+    let mut outcomes = Vec::new();
+    for _ in 0..6 {
+        let scope = ds.begin(Instant::now() + Duration::from_millis(600));
+        let mut p = params("echo");
+        p.arguments = Some(args.clone());
+        let started = Instant::now();
+        let err = scope.call_tool(&tool("echo"), p).await.unwrap_err();
+        outcomes.push((err, started.elapsed()));
+    }
+    // The third call's write stalls past its deadline: the connection is closed and latched, and the client with
+    // the sends queued in it is ended. Later calls are refused at once, so nothing accumulates across timeouts.
+    assert_eq!(ds.closed(), Some(SynthClose::WriteStalled));
+    let timeouts: Vec<_> = outcomes.iter().take(3).map(|(e, _)| e.clone()).collect();
+    assert_eq!(timeouts, vec![SendError::Timeout { dispatched: true }; 3]);
+    for (err, took) in &outcomes[3..] {
+        assert_eq!(*err, SendError::Unavailable);
+        assert!(*took < Duration::from_millis(100), "{took:?}");
+    }
+    assert_eq!(ds.counters().tools_call.load(Ordering::Relaxed), 3);
+    assert_eq!((ds.synth_starts(), opened.load(Ordering::Relaxed)), (1, 1));
 }
 
 fn reply_call(result: Value) -> Downstream {
     Downstream::new(
         registration(&["echo"]),
         PRINCIPAL,
-        true,
+        Arc::new(FakeJob(Ok(()))),
         pipes_launch(
             Arc::default(),
             scripted("2025-11-25", move |m| match m["method"].as_str() {
@@ -633,7 +898,7 @@ async fn reply_evidence_is_per_send() {
     let slow = Downstream::new(
         registration(&["echo"]),
         PRINCIPAL,
-        true,
+        Arc::new(FakeJob(Ok(()))),
         pipes_launch(
             Arc::default(),
             scripted("2025-11-25", |m| match m["method"].as_str() {
@@ -680,12 +945,58 @@ fn test_root(case: &str) -> PathBuf {
 }
 
 #[tokio::test]
+async fn a_child_outside_the_job_is_killed_and_never_used() {
+    let dir = test_root("downstream-uncontained");
+    let ds = Downstream::new(
+        registration(&["echo"]),
+        PRINCIPAL,
+        Arc::new(UncontainedJob),
+        Launch::Exe(dir.clone()),
+    );
+    assert!(ds.job_in_place());
+    let err = ds
+        .begin(soon())
+        .call_tool(&tool("echo"), params("echo"))
+        .await
+        .unwrap_err();
+    assert_eq!(err, SendError::Unavailable);
+    assert_eq!(
+        (err.code(), err.call_state()),
+        ("ServerUnavailable", "not_dispatched")
+    );
+    assert_eq!(ds.synth_starts(), 1);
+    assert_eq!(ds.closed(), Some(SynthClose::Exited));
+    let c = ds.counters();
+    let sent =
+        [&c.tools_list, &c.tools_call, &c.cancelled, &c.other].map(|a| a.load(Ordering::Relaxed));
+    assert_eq!(sent, [0; 4]);
+    // Latched: no second start.
+    assert_eq!(
+        ds.begin(soon())
+            .list_tools(&server(), None)
+            .await
+            .unwrap_err(),
+        SendError::Unavailable
+    );
+    assert_eq!(ds.synth_starts(), 1);
+    ds.shutdown().await;
+    timeout(Duration::from_secs(2), async {
+        while std::fs::remove_file(dir.join(SYNTH_EXE)).is_err() {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("synth exited");
+    let _ = std::fs::remove_dir_all(dir.ancestors().nth(4).unwrap());
+}
+
+#[tokio::test]
 async fn real_synth_starts_once_and_shutdown_ends_it() {
     let dir = test_root("downstream-real-synth");
     let ds = Downstream::new(
         registration(&["echo"]),
         PRINCIPAL,
-        true,
+        Arc::new(FakeJob(Ok(()))),
         Launch::Exe(dir.clone()),
     );
     let scope = ds.begin(soon());

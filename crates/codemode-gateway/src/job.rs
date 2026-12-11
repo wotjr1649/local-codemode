@@ -5,16 +5,17 @@
 //! [`probe`] and [`FakeJob`].
 #![allow(unsafe_code)]
 
+use std::os::windows::io::RawHandle;
 use std::sync::OnceLock;
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
     SetInformationJobObject,
 };
 use windows::Win32::System::Threading::GetCurrentProcess;
-use windows::core::PCWSTR;
+use windows::core::{BOOL, PCWSTR};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JobError {
@@ -27,6 +28,10 @@ pub enum JobError {
 pub trait JobProvider {
     /// Puts the current process in a kill-on-close Job, once per process.
     fn contain_self(&self) -> Result<(), JobError>;
+
+    /// Whether the live process behind `process` (a child's handle) is in the Job [`Self::contain_self`] set up.
+    /// False when there is no Job or the check fails, so a caller fails closed.
+    fn holds(&self, process: RawHandle) -> bool;
 }
 
 /// The real Job, for `serve` only.
@@ -50,6 +55,13 @@ impl JobProvider for SelfJob {
             })
             .map(|_| ())
     }
+
+    fn holds(&self, process: RawHandle) -> bool {
+        match SELF_JOB.get() {
+            Some(Ok(job)) => in_job(HANDLE(process), HANDLE(*job as RawHandle)),
+            _ => false,
+        }
+    }
 }
 
 /// A Job provider for tests: returns the configured result and touches no OS object.
@@ -59,6 +71,25 @@ pub struct FakeJob(pub Result<(), JobError>);
 impl JobProvider for FakeJob {
     fn contain_self(&self) -> Result<(), JobError> {
         self.0
+    }
+
+    /// A child counts as contained exactly when the fake Job step succeeded.
+    fn holds(&self, _process: RawHandle) -> bool {
+        self.0.is_ok()
+    }
+}
+
+/// A negative control for tests: the Job step succeeds, but no child is ever in the Job.
+#[derive(Clone, Copy, Debug)]
+pub struct UncontainedJob;
+
+impl JobProvider for UncontainedJob {
+    fn contain_self(&self) -> Result<(), JobError> {
+        Ok(())
+    }
+
+    fn holds(&self, _process: RawHandle) -> bool {
+        false
     }
 }
 
@@ -90,6 +121,14 @@ fn create_kill_on_close() -> Result<HANDLE, JobError> {
     Ok(job)
 }
 
+/// True only when the OS confirms `process` is in `job`; any failure reads as not contained.
+fn in_job(process: HANDLE, job: HANDLE) -> bool {
+    let mut result = BOOL::default();
+    // SAFETY: both handles are live for the call and result is a valid out pointer.
+    let ok = unsafe { IsProcessInJob(process, Some(job), &mut result) };
+    ok.is_ok() && result.as_bool()
+}
+
 /// Closes a Job handle that contains no process of ours (a failed setup or the probe).
 fn close(job: HANDLE) {
     // SAFETY: job was created by this module, is still open and is closed exactly once here.
@@ -104,6 +143,20 @@ mod tests {
     fn probe_creates_and_closes_without_assigning() {
         assert_eq!(probe(), Ok(()));
         assert_eq!(probe(), Ok(()));
+    }
+
+    #[test]
+    fn a_process_outside_the_job_is_not_held() {
+        // The test process is never assigned, so neither a fresh Job nor the unset self-Job holds it.
+        let job = create_kill_on_close().unwrap();
+        // SAFETY: the pseudo handle needs no closing.
+        let me = unsafe { GetCurrentProcess() };
+        assert!(!in_job(me, job));
+        close(job);
+        assert!(!SelfJob.holds(me.0));
+        assert!(!UncontainedJob.holds(me.0));
+        assert!(FakeJob(Ok(())).holds(me.0));
+        assert!(!FakeJob(Err(JobError::Assign)).holds(me.0));
     }
 
     #[test]

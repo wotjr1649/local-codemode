@@ -5,14 +5,15 @@ use std::future::Future;
 use std::io;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rmcp::RoleClient;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, ClientCapabilities, ClientConfig, ErrorData,
-    Implementation, ListToolsResult, PaginatedRequestParams, ProtocolVersion,
+    CallToolRequestParams, CallToolResponse, CancelledNotificationParam, ClientCapabilities,
+    ClientConfig, ErrorData, Implementation, ListToolsResult, PaginatedRequestParams,
+    ProtocolVersion, RequestMetaObject,
 };
 use rmcp::service::{
     ClientCacheConfig, ClientInitializeError, ClientLifecycleMode, ClientServiceExt, Peer,
@@ -24,12 +25,12 @@ use tokio::process::{Child, Command};
 use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 
 use crate::broker::{Decision, Principal, Registration, Target, decide};
+pub use crate::guard::REQUEST_MESSAGES;
 use crate::guard::{self, LINE_CAP, Reply, RequestReceive, SendCounters, SynthClose, SynthState};
+use crate::job::JobProvider;
 use crate::root::is_link;
 
 pub const SYNTH_EXE: &str = "codemode-synth-server.exe";
-/// Downstream sends one request may start.
-pub const REQUEST_MESSAGES: u32 = 32;
 pub const KILL_WAIT: Duration = Duration::from_secs(1);
 /// The two revisions this change supports; any other negotiated revision is refused.
 pub const REVISIONS: [ProtocolVersion; 2] =
@@ -112,6 +113,7 @@ enum Conn {
 pub struct Downstream {
     registration: Registration,
     principal: Principal,
+    job: Arc<dyn JobProvider + Send + Sync>,
     job_in_place: bool,
     launch: Launch,
     state: Arc<SynthState>,
@@ -122,16 +124,19 @@ pub struct Downstream {
 }
 
 impl Downstream {
-    /// `job_in_place` is the result of the Job step; without it synth is never started.
+    /// Runs the Job step (R6) through `job` before any child exists; without a Job synth is never started, and a
+    /// started child the Job does not hold is killed and never used.
     pub fn new(
         registration: Registration,
         principal: Principal,
-        job_in_place: bool,
+        job: Arc<dyn JobProvider + Send + Sync>,
         launch: Launch,
     ) -> Self {
+        let job_in_place = job.contain_self().is_ok();
         Self {
             registration,
             principal,
+            job,
             job_in_place,
             launch,
             state: SynthState::new(),
@@ -140,6 +145,11 @@ impl Downstream {
             conn: tokio::sync::Mutex::new(Conn::Idle),
             revision: Mutex::new(None),
         }
+    }
+
+    /// The Job step's result.
+    pub fn job_in_place(&self) -> bool {
+        self.job_in_place
     }
 
     pub fn counters(&self) -> &SendCounters {
@@ -162,13 +172,12 @@ impl Downstream {
         self.revision.lock().unwrap().clone()
     }
 
-    /// Starts a request's downstream accounting: its deadline, its send count and its receive bytes.
+    /// Starts a request's downstream accounting: its deadline, its message budget and its receive bytes.
     pub fn begin(&self, deadline: Instant) -> RequestScope<'_> {
         RequestScope {
             downstream: self,
             deadline,
-            sent: AtomicU32::new(0),
-            receive: self.state.begin_request(),
+            receive: self.state.begin_request(deadline),
         }
     }
 
@@ -187,7 +196,7 @@ impl Downstream {
     }
 
     /// The connected peer, starting synth on first use (once per process).
-    async fn peer(&self, deadline: Instant) -> Result<Peer<RoleClient>, SendError> {
+    async fn peer(&self, owner: &Arc<RequestReceive>) -> Result<Peer<RoleClient>, SendError> {
         let mut conn = self.conn.lock().await;
         if self.state.closed().is_some() {
             *conn = Conn::Closed;
@@ -200,7 +209,7 @@ impl Downstream {
         }
         // Latched before the attempt: a failed start is never retried.
         *conn = Conn::Closed;
-        let client = self.start(deadline).await?;
+        let client = self.start(owner).await?;
         let peer = client.peer().clone();
         *conn = Conn::Ready(client);
         Ok(peer)
@@ -208,9 +217,11 @@ impl Downstream {
 
     async fn start(
         &self,
-        deadline: Instant,
+        owner: &Arc<RequestReceive>,
     ) -> Result<RunningService<RoleClient, ClientConfig>, SendError> {
+        let deadline = owner.deadline();
         self.starts.fetch_add(1, Ordering::Relaxed);
+        self.state.set_negotiator(owner);
         let (from_synth, to_synth) = self.spawn().map_err(|_| {
             self.state.close(SynthClose::Exited);
             SendError::Unavailable
@@ -259,6 +270,13 @@ impl Downstream {
             .peer()
             .set_response_cache_config(ClientCacheConfig::disabled())
             .await;
+        // A closed connection also ends the client, which drops the sends still queued inside it.
+        let service = client.cancellation_token();
+        let mut closed = self.state.watch_closed();
+        tokio::spawn(async move {
+            let _ = closed.wait_for(Option::is_some).await;
+            service.cancel();
+        });
         Ok(client)
     }
 
@@ -284,6 +302,13 @@ impl Downstream {
             command.env("SystemRoot", root);
         }
         let mut child = command.spawn()?;
+        let held = child.raw_handle().is_some_and(|h| self.job.holds(h));
+        if !held {
+            // Fail closed: killed through its own handle and kept for shutdown's bounded wait; nothing is sent.
+            let _ = child.start_kill();
+            *self.child.lock().unwrap() = Some(child);
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         let (Some(stdout), Some(stdin)) = (child.stdout.take(), child.stdin.take()) else {
             return Err(io::ErrorKind::BrokenPipe.into());
         };
@@ -292,17 +317,17 @@ impl Downstream {
     }
 }
 
-/// One request's downstream budget hooks: the deadline, sends counted at send start and receive accounting.
+/// One request's downstream budget hooks: the deadline, messages counted at the guard's send boundary and receive
+/// accounting.
 pub struct RequestScope<'a> {
     downstream: &'a Downstream,
     deadline: Instant,
-    sent: AtomicU32,
     receive: Arc<RequestReceive>,
 }
 
 impl Drop for RequestScope<'_> {
     fn drop(&mut self) {
-        self.downstream.state.end_request();
+        self.downstream.state.end_request(&self.receive);
     }
 }
 
@@ -311,14 +336,19 @@ impl RequestScope<'_> {
         self.deadline
     }
 
-    /// Downstream requests started in this scope.
+    /// Downstream messages sent in this scope at the send boundary, negotiation and cancellations included.
     pub fn sent(&self) -> u32 {
-        self.sent.load(Ordering::Relaxed)
+        self.receive.messages()
     }
 
     /// The guard's raw evidence of a complete reply to this scope's most recent send, independent of SDK decoding.
     pub fn reply(&self) -> Option<Reply> {
         self.receive.reply()
+    }
+
+    /// The Host cancelled this request: its R8 `call_state` from the guard's raw evidence ([`SynthState::abandon`]).
+    pub fn abandon(&self) -> &'static str {
+        self.downstream.state.abandon(&self.receive)
     }
 
     /// Bytes received from synth while this scope was active.
@@ -336,8 +366,10 @@ impl RequestScope<'_> {
         if !matches!(target, Target::Server(_)) || !ds.allowed(target) {
             return Err(SendError::Denied);
         }
-        let peer = self.prepare().await?;
-        self.race(peer.list_tools(params)).await
+        let peer = self.prepare(1).await?;
+        let mut params = params.unwrap_or_default();
+        self.tag(&mut params.meta);
+        self.race(&peer, peer.list_tools(Some(params))).await
     }
 
     /// One downstream tools/call through rmcp's variant-preserving call; needs `Target::Tool` allowed for this name.
@@ -351,27 +383,44 @@ impl RequestScope<'_> {
         if !named || !ds.allowed(target) {
             return Err(SendError::Denied);
         }
-        let peer = self.prepare().await?;
-        self.race(peer.call_tool_once(params)).await
+        // The call and its possible cancellation.
+        let peer = self.prepare(2).await?;
+        let mut params = params;
+        // Absent arguments are {} (R4); explicit null never reaches here.
+        params.arguments.get_or_insert_default();
+        self.tag(&mut params.meta);
+        self.race(&peer, peer.call_tool_once(params)).await
     }
 
-    async fn prepare(&self) -> Result<Peer<RoleClient>, SendError> {
+    /// Binds the request to this scope before the SDK can queue it; the send boundary removes the tag.
+    fn tag(&self, meta: &mut Option<RequestMetaObject>) {
+        let serial = self.receive.serial();
+        meta.get_or_insert_default()
+            .0
+            .insert(guard::SCOPE_KEY.into(), serial.into());
+    }
+
+    async fn prepare(&self, need: u32) -> Result<Peer<RoleClient>, SendError> {
         if Instant::now() >= self.deadline {
             return Err(SendError::Timeout { dispatched: false });
         }
-        let peer = self.downstream.peer(self.deadline).await?;
-        if self.sent.load(Ordering::Relaxed) >= REQUEST_MESSAGES {
+        let peer = self.downstream.peer(&self.receive).await?;
+        // The send boundary enforces the budget; this only skips a send it would withhold.
+        if self.receive.room() < need {
             return Err(SendError::ResourceLimit { dispatched: false });
         }
-        self.sent.fetch_add(1, Ordering::Relaxed);
         Ok(peer)
     }
 
-    /// Dropping the rmcp future on a limit makes rmcp send notifications/cancelled while the connection is open.
+    /// A call ended by a deadline or limit after send start owes one cancellation while the connection is open. The
+    /// guard keeps that obligation until its send boundary consumes it once, so this explicit cancel and the SDK's
+    /// best-effort one on drop never both reach synth.
     async fn race<T>(
         &self,
+        peer: &Peer<RoleClient>,
         call: impl Future<Output = Result<T, ServiceError>>,
     ) -> Result<T, SendError> {
+        let before = self.receive.requests();
         let result = tokio::select! {
             biased;
             _ = self.receive.wait_tripped() => Err(if self.receive.list_changed.load(Ordering::Relaxed) {
@@ -386,13 +435,36 @@ impl RequestScope<'_> {
                 _ => SendError::Closed,
             }),
         };
-        // Receipt is the guard's view (R8): a complete reply the SDK failed to deliver is response_received.
+        // Send start and receipt are the guard's view (R8): the call passed its send boundary, and a complete reply
+        // the SDK failed to deliver is response_received.
+        let dispatched = self.receive.requests() > before;
+        if matches!(
+            result,
+            Err(SendError::Timeout { .. }
+                | SendError::ResourceLimit { .. }
+                | SendError::MetadataChanged)
+        ) && let Some(cancel) = self
+            .downstream
+            .state
+            .owed_cancel(&self.receive)
+            .and_then(|id| {
+                serde_json::from_value::<CancelledNotificationParam>(
+                    serde_json::json!({"requestId": id}),
+                )
+                .ok()
+            })
+        {
+            let _ = timeout(guard::WRITE_DEADLINE, peer.notify_cancelled(cancel)).await;
+        }
         match result {
-            Err(SendError::Timeout { dispatched: true } | SendError::Closed)
-                if self.receive.reply().is_some() =>
+            Err(SendError::Timeout { .. } | SendError::Closed)
+                if dispatched && self.receive.reply().is_some() =>
             {
                 Err(SendError::Unsupported)
             }
+            Err(SendError::Timeout { .. }) => Err(SendError::Timeout { dispatched }),
+            Err(SendError::ResourceLimit { .. }) => Err(SendError::ResourceLimit { dispatched }),
+            Err(SendError::Closed) if !dispatched => Err(SendError::Unavailable),
             other => other,
         }
     }

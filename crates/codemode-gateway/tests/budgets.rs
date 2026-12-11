@@ -1,15 +1,17 @@
 //! AC-5 rows that go through the server routes: the request deadline with its late reply, the downstream receive
 //! cap, `MetadataChanged`, the outside-request window, the Host input cap, the 32 downstream messages, the output cap
-//! and the guard's `Busy` answer in the R8 shape.
+//! and the guard's own answers in the R4 and R8 shapes.
 
 use std::time::Duration;
 
+use codemode_gateway::broker::Principal;
 use codemode_gateway::budget::INPUT_CAP;
-use codemode_gateway::guard::SynthClose;
+use codemode_gateway::guard::{Refusal, SynthClose};
 use codemode_gateway::record::{JobResult, Record, Revision};
-use codemode_gateway::result::ORIGIN_KEY;
-use codemode_gateway::server::{Sink, busy_answer};
-use codemode_gateway::settings::Mode;
+use codemode_gateway::server::{
+    CLIENT_INFO_KEY, IDENTITY_REFUSED, INVALID_ARGUMENTS, Sink, guard_answer,
+};
+use codemode_gateway::settings::{Host, Mode};
 use codemode_gateway::start::HintResult;
 use serde_json::{Value, json};
 use tokio::time::{Instant, sleep};
@@ -85,6 +87,12 @@ async fn receive_cap_and_metadata_changed() {
             lists,
             "nothing is fetched again inside the request"
         );
+        // A deadline or limit after send start on an open connection owes exactly one cancel.
+        let cancels = u64::from(!code.is_empty());
+        wait_for("the owed cancel", || h.sent()[2] >= cancels).await;
+        sleep(Duration::from_millis(200)).await;
+        assert_eq!(h.sent()[1..], [1, cancels], "{name}");
+        assert_eq!(h.ds.closed(), None);
         h.close().await;
     }
     synth.remove().await;
@@ -139,13 +147,8 @@ fn echo_peer() -> codemode_gateway::downstream::Launch {
     })
 }
 
-/// Arguments whose serialized form is exactly `len` bytes.
-fn args_of(len: usize) -> Value {
-    json!({"a": "x".repeat(len - 8)})
-}
-
 #[tokio::test]
-async fn host_input_cap_boundary() {
+async fn host_input_cap_is_the_whole_work_line() {
     for mode in [Mode::H, Mode::G] {
         let mut s = session(mode, Rev::Modern, registration(&["echo"]), echo_peer()).await;
         let name = if mode == Mode::H {
@@ -153,25 +156,58 @@ async fn host_input_cap_boundary() {
         } else {
             "run_code"
         };
+        let meta = s.meta();
+        // A tools/call line of exactly `len` bytes, newline excluded; the envelope and metadata count too.
+        let call = |id: u64, len: usize| {
+            let at = |pad: usize| {
+                json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+                    "params": {"name": name, "arguments": {"a": "x".repeat(pad)}, "_meta": meta}})
+            };
+            let v = at(len - at(0).to_string().len());
+            assert_eq!(v.to_string().len(), len);
+            v
+        };
         let state = (mode == Mode::H).then_some("not_dispatched");
-        let over = s.call(name, args_of(INPUT_CAP + 1)).await;
+        s.send(&call(1001, INPUT_CAP + 1)).await;
+        let over = s.recv().await;
+        assert_eq!(over["id"], 1001);
         assert!(is_state(&over, "ResourceLimitExceeded", state), "{over}");
-        assert_eq!(s.sent(), [0, 0, 0]);
-        let exact = s.call(name, args_of(INPUT_CAP)).await;
+        assert_eq!(over["result"]["resultType"], "complete");
+        assert_eq!((s.starts(), s.all_sent()), (0, 0));
+        s.send(&call(1002, INPUT_CAP)).await;
+        let exact = s.recv().await;
         match mode {
             Mode::H => assert_eq!(exact["result"]["content"][0]["text"], "ok"),
             // run_code wants a code string: the cap passed, then the arguments were checked.
             Mode::G => assert!(is_state(&exact, "InvalidRequest", None)),
         }
+        // A tools/list has no tool-result form: the fixed Gateway JSON-RPC error.
+        let list = json!({"jsonrpc": "2.0", "id": 1003, "method": "tools/list",
+            "params": {"_meta": meta, "cursor": "c".repeat(INPUT_CAP)}});
+        s.send(&list).await;
+        let r = s.recv().await;
+        assert_eq!(
+            (r["error"]["code"].clone(), r["error"]["data"].clone()),
+            (
+                json!(-32000),
+                json!({"codemode": {"error": "ResourceLimitExceeded"}})
+            ),
+            "{r}"
+        );
+        assert_eq!(s.record().codes.resource_limit_exceeded, 2);
         s.close().await;
     }
 }
 
-/// A peer that offers another page on every tools/list until `pages` lists were answered.
+/// A peer that pages each tools/list walk: the page after cursor "p{n}" offers "p{n+1}" until `pages` pages.
 fn paging_peer(pages: u64) -> codemode_gateway::downstream::Launch {
-    let seen = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     scripted(move |m| {
-        let n = seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let n = m["params"]["cursor"]
+            .as_str()
+            .and_then(|c| c.strip_prefix('p'))
+            .and_then(|c| c.parse::<u64>().ok())
+            .unwrap_or(0)
+            + 1;
         let mut result = json!({"tools": [{"name": "echo", "inputSchema": {"type": "object"}}]});
         if n < pages {
             result["nextCursor"] = json!(format!("p{n}"));
@@ -180,37 +216,48 @@ fn paging_peer(pages: u64) -> codemode_gateway::downstream::Launch {
     })
 }
 
+fn items(r: &Value) -> usize {
+    r["result"]["structuredContent"]["items"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{r}"))
+        .len()
+}
+
 #[tokio::test]
-async fn thirty_two_downstream_messages_per_request() {
-    let mut ok = session(
+async fn thirty_two_downstream_messages_per_request_cold_and_warm() {
+    let search = json!({"query": "echo"});
+    // Cold: the legacy negotiation (server/discover, initialize, notifications/initialized) is part of the 32.
+    let mut cold = session(
         Mode::G,
         Rev::Legacy,
         registration(&["echo"]),
-        paging_peer(32),
+        paging_peer(29),
     )
     .await;
-    let r = ok.call("search_tools", json!({"query": "echo"})).await;
-    assert_eq!(
-        r["result"]["structuredContent"]["items"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1,
-        "{r}"
-    );
-    assert_eq!(ok.sent()[0], 32);
-    ok.close().await;
-    let mut over = session(
-        Mode::G,
-        Rev::Legacy,
-        registration(&["echo"]),
-        paging_peer(u64::MAX),
-    )
-    .await;
-    let r = over.call("search_tools", json!({"query": "echo"})).await;
-    assert!(is_state(&r, "ResourceLimitExceeded", None), "{r}");
-    assert_eq!(over.sent()[0], 32, "the 33rd message is never sent");
-    over.close().await;
+    assert_eq!(items(&cold.call("search_tools", search.clone()).await), 1);
+    assert_eq!((cold.sent()[0], cold.all_sent()), (29, 32));
+    cold.close().await;
+    // 32 pages are over the budget cold and within it warm; 33 are over it warm too. The 33rd message is never sent.
+    for (pages, warm_fits) in [(32, true), (33, false)] {
+        let mut s = session(
+            Mode::G,
+            Rev::Legacy,
+            registration(&["echo"]),
+            paging_peer(pages),
+        )
+        .await;
+        let r = s.call("search_tools", search.clone()).await;
+        assert!(is_state(&r, "ResourceLimitExceeded", None), "{r}");
+        assert_eq!(s.all_sent(), 32);
+        let r = s.call("search_tools", search.clone()).await;
+        if warm_fits {
+            assert_eq!(items(&r), 1);
+        } else {
+            assert!(is_state(&r, "ResourceLimitExceeded", None), "{r}");
+        }
+        assert_eq!(s.all_sent(), 64, "{pages} pages");
+        s.close().await;
+    }
 }
 
 #[tokio::test]
@@ -236,41 +283,92 @@ async fn oversized_result_becomes_resource_limit_exceeded() {
 }
 
 #[test]
-fn busy_answer_has_the_r8_shape() {
+fn guard_answers_have_the_r4_and_r8_shapes() {
     let sink = Sink::new(Record::new("p", Mode::H, HintResult::Match, JobResult::Ok));
-    let line = |mode, method: &str, sink: &std::sync::Arc<Sink>| -> Value {
-        serde_json::from_slice(&busy_answer(mode, sink.clone())(&json!(9), method)).unwrap()
+    let line = |mode, why, message: &Value| -> Value {
+        let principal = Principal {
+            mode,
+            host: Host::ClaudeCode,
+        };
+        serde_json::from_slice(&guard_answer(principal, sink.clone())(why, message)).unwrap()
     };
-    let legacy = line(Mode::H, "tools/call", &sink);
-    assert_eq!(
-        legacy,
-        json!({"jsonrpc": "2.0", "id": 9, "result": {
-        "content": [{"type": "text", "text": "The Gateway is busy; try again later."}],
-        "isError": true,
-        "structuredContent": {"codemode": {"error": "Busy", "call_state": "not_dispatched"}},
-        "_meta": {ORIGIN_KEY: "gateway"}}})
-    );
+    let call = |name: &str| json!({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": name, "arguments": "SECRET-INPUT"}});
+    let list = json!({"jsonrpc": "2.0", "id": 9, "method": "tools/list"});
+    // R8: Busy is the Gateway JSON-RPC error on every route; only an H call carries not_dispatched.
+    let busy = |data: Value| {
+        json!({"jsonrpc": "2.0", "id": 9, "error": {"code": -32000,
+        "message": "The Gateway is busy; try again later.", "data": {"codemode": data}}})
+    };
+    let h_call = busy(json!({"error": "Busy", "call_state": "not_dispatched"}));
+    let other = busy(json!({"error": "Busy"}));
+    let mut inline = call("synth__echo");
+    inline["params"]["_meta"] = json!({"io.modelcontextprotocol/protocolVersion": "2026-07-28"});
+    assert_eq!(line(Mode::H, Refusal::Busy, &call("synth__echo")), h_call);
+    assert_eq!(line(Mode::H, Refusal::Busy, &inline), h_call);
+    assert_eq!(line(Mode::H, Refusal::Busy, &list), other);
     sink.record.lock().unwrap().host_revision = Revision::V20260728;
-    let modern = line(Mode::G, "tools/call", &sink);
-    assert_eq!(modern["result"]["resultType"], "complete");
+    for name in ["search_tools", "get_tool_definition", "run_code"] {
+        assert_eq!(line(Mode::G, Refusal::Busy, &call(name)), other, "{name}");
+    }
+    assert_eq!(line(Mode::G, Refusal::Busy, &list), other);
+    // The input cap: R8's not_dispatched result for an H call, none in G, the JSON-RPC error for a list.
+    let big = line(Mode::H, Refusal::InputTooLarge, &call("synth__echo"));
+    assert!(is_state(
+        &big,
+        "ResourceLimitExceeded",
+        Some("not_dispatched")
+    ));
+    let big = line(Mode::G, Refusal::InputTooLarge, &call("search_tools"));
+    assert!(is_state(&big, "ResourceLimitExceeded", None));
+    let big_list = line(Mode::H, Refusal::InputTooLarge, &list);
     assert_eq!(
-        modern["result"]["structuredContent"],
-        json!({"codemode": {"error": "Busy"}})
+        big_list["error"]["data"],
+        json!({"codemode": {"error": "ResourceLimitExceeded"}})
     );
-    let list = line(Mode::H, "tools/list", &sink);
-    assert_eq!(
-        list["error"]["data"],
-        json!({"codemode": {"error": "Busy"}})
-    );
-    assert_eq!(list["error"]["code"], -32000);
+    // Malformed input (R4): G's own tools in G get InvalidRequest; any other name, H and tools/list get -32602.
+    assert!(is_state(
+        &line(Mode::G, Refusal::Invalid, &call("search_tools")),
+        "InvalidRequest",
+        None
+    ));
+    let invalid = json!({"code": -32602, "message": INVALID_ARGUMENTS});
+    for (mode, message) in [
+        (Mode::G, call("synth__echo")),
+        (Mode::G, call("nope")),
+        (Mode::H, call("search_tools")),
+        (Mode::H, call("synth__echo")),
+        (Mode::H, list.clone()),
+    ] {
+        assert_eq!(line(mode, Refusal::Invalid, &message)["error"], invalid);
+    }
+    // A contradictory or malformed identity is refused first, whatever the guard's reason (R3).
+    for info in [
+        json!({"name": "SECRET-other", "version": "1"}),
+        json!({"name": "claude-code"}),
+    ] {
+        let mut wrong = call("search_tools");
+        wrong["params"]["_meta"] = json!({CLIENT_INFO_KEY: info});
+        for why in [Refusal::Busy, Refusal::Invalid, Refusal::InputTooLarge] {
+            for mode in [Mode::G, Mode::H] {
+                let r = line(mode, why, &wrong);
+                assert_eq!(
+                    r["error"],
+                    json!({"code": -32602, "message": IDENTITY_REFUSED})
+                );
+                assert!(!r.to_string().contains("SECRET"), "{r}");
+            }
+        }
+    }
     let record = sink.record.lock().unwrap().clone();
     assert_eq!(
         (
             record.codes.busy,
+            record.codes.resource_limit_exceeded,
+            record.codes.invalid_request,
             record.methods.tools_call,
-            record.methods.tools_list
+            record.methods.tools_list,
         ),
-        (3, 2, 1)
+        (7, 3, 1, 5 + 2 + 1 + 4 + 12, 4)
     );
 }
 
@@ -287,9 +385,10 @@ mod harness {
     use codemode_gateway::broker::{Principal, Registration};
     use codemode_gateway::downstream::{Downstream, Launch, Pipes, SYNTH_EXE};
     use codemode_gateway::guard::{HostGuard, SessionEnd};
+    use codemode_gateway::job::FakeJob;
     use codemode_gateway::record::{JobResult, Record};
     use codemode_gateway::result::ORIGIN_KEY;
-    use codemode_gateway::server::{Gateway, Sink, busy_answer, invalid_answer};
+    use codemode_gateway::server::{Gateway, Sink, guard_answer};
     use codemode_gateway::settings::{Host, Mode, ServerEntry, Settings};
     use codemode_gateway::start::HintResult;
     use serde_json::{Value, json};
@@ -468,7 +567,7 @@ mod harness {
         let ds = Arc::new(Downstream::new(
             registration.clone(),
             principal,
-            true,
+            Arc::new(FakeJob(Ok(()))),
             launch,
         ));
         let sink = Sink::new(Record::new(
@@ -479,12 +578,7 @@ mod harness {
         ));
         let (host_in, guard_in) = duplex(4 * MIB);
         let (guard_out, host_out) = duplex(4 * MIB);
-        let guard = HostGuard::spawn(
-            guard_in,
-            guard_out,
-            busy_answer(mode, sink.clone()),
-            invalid_answer(principal, sink.clone()),
-        );
+        let guard = HostGuard::spawn(guard_in, guard_out, guard_answer(principal, sink.clone()));
         let gateway = Gateway::new(registration, principal, ds.clone(), sink.clone());
         let serve = tokio::spawn(gateway.serve(guard));
         let name = match host {
@@ -623,6 +717,15 @@ mod harness {
             let c = self.ds.counters();
             [&c.tools_list, &c.tools_call, &c.cancelled]
                 .map(|a| a.load(std::sync::atomic::Ordering::Relaxed))
+        }
+
+        /// Every downstream message sent, of any method (negotiation included).
+        pub fn all_sent(&self) -> u64 {
+            let c = self.ds.counters();
+            [&c.tools_list, &c.tools_call, &c.cancelled, &c.other]
+                .map(|a| a.load(std::sync::atomic::Ordering::Relaxed))
+                .iter()
+                .sum()
         }
 
         pub fn record(&self) -> Record {

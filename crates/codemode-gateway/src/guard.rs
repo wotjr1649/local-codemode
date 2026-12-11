@@ -2,14 +2,15 @@
 //!
 //! Host pipe: framing, the message-class table, admission (1 active + 32 waiting), the control window and the
 //! single stdout writer. Synth pipe: framing, reply matching, late replies, the outside-request window and the one
-//! send function every downstream message passes. rmcp only sees lines the guard passed on, through in-memory
+//! send function every downstream message passes, where each request's message budget and write deadline apply. rmcp only sees lines the guard passed on, through in-memory
 //! pipes of at most [`PIPE_CAP`] bytes each way.
 
-use std::collections::{HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use rmcp::model::{ClientJsonRpcMessage, ClientRequest, Implementation, JsonRpcMessage};
 use serde_json::{Value, json};
 use tokio::io::{
     AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadHalf, SimplexStream,
@@ -36,6 +37,13 @@ pub const WINDOW_MESSAGES: u32 = 32;
 pub const WINDOW_BYTES: u64 = MIB as u64;
 /// Cumulative bytes received from synth while one request is active.
 pub const REQUEST_RECEIVE_CAP: u64 = MIB as u64;
+/// Downstream messages one request may send, counted at the send boundary: negotiation and cancellations included.
+pub const REQUEST_MESSAGES: u32 = 32;
+/// Request `_meta` key carrying [`RequestReceive::serial`] from the Gateway's own downstream requests to the send
+/// boundary, which removes it before synth sees the line.
+pub const SCOPE_KEY: &str = "io.github.wotjr1649.local-codemode/scope";
+/// The Host input cap: the bytes of one Host work line, newline excluded.
+pub const INPUT_CAP: usize = MIB;
 /// Outside-request notifications the synth guard may hold before writing them into the pipe to rmcp.
 pub const OUTSIDE_QUEUE: usize = 32;
 /// Lines admitted from synth and not yet written toward rmcp; a full queue stops reading synth.
@@ -189,21 +197,67 @@ pub enum SessionEnd {
     RmcpClosed,
 }
 
-/// Builds the guard's own `Busy` answer line for a work request (id, method); its shape is R8's, owned by the caller.
-pub type BusyAnswer = Arc<dyn Fn(&Value, &str) -> Vec<u8> + Send + Sync>;
+/// Why the guard answers a work request, or a malformed control request, itself; rmcp never sees that request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// No free slot on arrival, or a waiting request that could not start within [`WAIT_LIMIT`].
+    Busy,
+    /// rmcp would not decode the line as its method's request (see [`well_formed`] and [`control_well_formed`]).
+    Invalid,
+    /// The line is over [`INPUT_CAP`].
+    InputTooLarge,
+    /// An `initialize` whose required `clientInfo` is missing or malformed, which rmcp would misread (R3).
+    Identity,
+}
 
-/// Builds the guard's own answer line to a malformed tools/call from its id and the whole message.
-pub type InvalidAnswer = Arc<dyn Fn(&Value, &Value) -> Vec<u8> + Send + Sync>;
+/// Builds the guard's own answer line to a work request from the reason and the complete Host message; its R3, R4 and
+/// R8 shape is the caller's.
+pub type Answer = Arc<dyn Fn(Refusal, &Value) -> Vec<u8> + Send + Sync>;
 
-/// A tools/call rmcp would refuse itself (echoing parts of the input): params not an object, a name that is not a
-/// string, or arguments present and not an object.
-pub fn malformed_call(message: &Value) -> bool {
+/// Whether rmcp decodes the line as the typed request of its work method, so that a handler runs and answers it,
+/// and its raw params have the protocol's shape. A failed decode would get an SDK error carrying decoder text, or a
+/// null-id error that no slot can be matched to; the raw check catches what rmcp would silently read as absent.
+pub fn well_formed(line: &[u8], message: &Value) -> bool {
+    raw_params(message)
+        && matches!(
+            serde_json::from_slice::<ClientJsonRpcMessage>(line),
+            Ok(JsonRpcMessage::Request(r))
+                if matches!(r.request, ClientRequest::ListToolsRequest(_) | ClientRequest::CallToolRequest(_))
+        )
+}
+
+/// Whether rmcp's transport decodes the control line as a request (typed, or its custom fallback), so that rmcp answers
+/// with the request's ID. Otherwise it would answer with a null ID that no open control request can be matched to.
+pub fn control_well_formed(line: &[u8], message: &Value) -> bool {
+    let raw = match message.get("params") {
+        None => true,
+        Some(Value::Object(p)) => p.get("_meta").is_none_or(Value::is_object),
+        Some(_) => false,
+    };
+    raw && matches!(
+        serde_json::from_slice::<ClientJsonRpcMessage>(line),
+        Ok(JsonRpcMessage::Request(_))
+    )
+}
+
+/// Optional params members rmcp drops when null or of another type (a flattened optional, a defaulted `_meta`) must
+/// be absent or of their own type; tools/list params themselves are absent or an object.
+fn raw_params(message: &Value) -> bool {
+    let list = message.get("method").and_then(Value::as_str) == Some("tools/list");
     match message.get("params") {
+        None => list,
         Some(Value::Object(p)) => {
-            !p.get("name").is_some_and(Value::is_string)
-                || p.get("arguments").is_some_and(|a| !a.is_object())
+            let ok = |key: &str, shape: fn(&Value) -> bool| p.get(key).is_none_or(shape);
+            ok("_meta", Value::is_object)
+                && if list {
+                    ok("cursor", Value::is_string)
+                } else {
+                    ok("arguments", Value::is_object)
+                        && ok("inputResponses", Value::is_object)
+                        && ok("requestState", Value::is_string)
+                }
         }
-        _ => true,
+        Some(_) => false,
     }
 }
 
@@ -214,6 +268,8 @@ pub struct HostStats {
     pub busy: AtomicU64,
     pub method_not_found: AtomicU64,
     pub invalid_calls: AtomicU64,
+    pub too_large: AtomicU64,
+    pub identity: AtomicU64,
     pub dropped: AtomicU64,
     pub peak_waiting: AtomicU64,
 }
@@ -230,6 +286,14 @@ struct HostShared {
     active: Mutex<Option<Slot>>,
     slot_freed: Notify,
     stats: HostStats,
+    /// For [`HostHandle::settled`]: Host bytes framed, frames framed and fully handled, the waiting count after the
+    /// last handled frame, control requests passed to rmcp and not yet answered, and lines queued for the writer.
+    framed_bytes: AtomicU64,
+    frames_in: AtomicU64,
+    frames_done: AtomicU64,
+    waiting: AtomicUsize,
+    open_control: Mutex<Vec<Value>>,
+    out_pending: AtomicUsize,
 }
 
 impl HostShared {
@@ -272,6 +336,19 @@ impl HostHandle {
         &self.shared.stats
     }
 
+    /// Whether the guard is at rest after `host_bytes` bytes of Host input (lines with their newlines): every line
+    /// framed and handled, no work active or waiting (a cancelled one counts until its handler has ended), every
+    /// control request rmcp got answered and every queued line written. An in-process observation seam for tests.
+    pub fn settled(&self, host_bytes: u64) -> bool {
+        let s = &self.shared;
+        s.framed_bytes.load(Ordering::SeqCst) >= host_bytes
+            && s.frames_in.load(Ordering::SeqCst) == s.frames_done.load(Ordering::SeqCst)
+            && s.waiting.load(Ordering::SeqCst) == 0
+            && s.active.lock().unwrap().as_ref().is_none_or(|a| a.freed)
+            && s.open_control.lock().unwrap().is_empty()
+            && s.out_pending.load(Ordering::SeqCst) == 0
+    }
+
     /// The session end, once the guard has decided one.
     pub fn ended(&self) -> Option<SessionEnd> {
         *self.shared.end.borrow()
@@ -298,16 +375,42 @@ struct Out {
     id: Option<Value>,
 }
 
+/// The output queue's sender, counting each line until the writer has handled it.
+#[derive(Clone)]
+struct OutTx {
+    tx: mpsc::Sender<Out>,
+    shared: Arc<HostShared>,
+}
+
+impl OutTx {
+    async fn send(&self, out: Out) -> Result<(), mpsc::error::SendError<Out>> {
+        self.shared.out_pending.fetch_add(1, Ordering::SeqCst);
+        let sent = self.tx.send(out).await;
+        if sent.is_err() {
+            self.shared.out_pending.fetch_sub(1, Ordering::SeqCst);
+        }
+        sent
+    }
+
+    fn capacity(&self) -> usize {
+        self.tx.capacity()
+    }
+
+    async fn reserve(&self) {
+        let _ = self.tx.reserve().await;
+    }
+}
+
 struct Waiting {
     id: Value,
-    method: String,
     line: Vec<u8>,
     accepted: Instant,
+    refusal: Option<Refusal>,
 }
 
 impl HostGuard {
     /// Starts the Host guard on the Host's input and output (stdin and stdout in `serve`).
-    pub fn spawn<R, W>(input: R, output: W, busy: BusyAnswer, invalid: InvalidAnswer) -> Self
+    pub fn spawn<R, W>(input: R, output: W, answer: Answer) -> Self
     where
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
@@ -317,19 +420,28 @@ impl HostGuard {
             active: Mutex::new(None),
             slot_freed: Notify::new(),
             stats: HostStats::default(),
+            framed_bytes: AtomicU64::new(0),
+            frames_in: AtomicU64::new(0),
+            frames_done: AtomicU64::new(0),
+            waiting: AtomicUsize::new(0),
+            open_control: Mutex::new(Vec::new()),
+            out_pending: AtomicUsize::new(0),
         });
         let (rmcp_input, to_rmcp) = pipe();
         let (from_rmcp, rmcp_output) = pipe();
         let (frame_tx, frame_rx) = mpsc::channel(1);
         let (out_tx, out_rx) = mpsc::channel(OUTPUT_QUEUE);
+        let out_tx = OutTx {
+            tx: out_tx,
+            shared: shared.clone(),
+        };
         tokio::spawn(host_framer(shared.clone(), input, frame_tx));
         tokio::spawn(host_dispatch(
             shared.clone(),
             frame_rx,
             to_rmcp,
             out_tx.clone(),
-            busy,
-            invalid,
+            answer,
         ));
         tokio::spawn(host_responses(shared.clone(), from_rmcp, out_tx));
         tokio::spawn(host_writer(shared.clone(), output, out_rx));
@@ -362,6 +474,10 @@ async fn host_framer<R: AsyncRead + Unpin>(
         };
         match classify(&line) {
             Ok((m, v)) => {
+                shared.frames_in.fetch_add(1, Ordering::SeqCst);
+                shared
+                    .framed_bytes
+                    .fetch_add(line.len() as u64 + 1, Ordering::SeqCst);
                 if frames.send((m, v, line)).await.is_err() {
                     return;
                 }
@@ -369,6 +485,37 @@ async fn host_framer<R: AsyncRead + Unpin>(
             Err(v) => return shared.end(SessionEnd::Framing(v)),
         }
     }
+}
+
+fn method_is(value: &Value, method: &str) -> bool {
+    value.get("method").and_then(Value::as_str) == Some(method)
+}
+
+/// rmcp's refusal of missing or malformed required 2026-07-28 request metadata, replaced by the Gateway's own with the
+/// key names (a fixed set) in lexicographic order; rmcp's text is never passed on.
+fn own_meta_refusal(value: &Value) -> Option<Vec<u8>> {
+    const REFUSAL: &str = "request _meta is missing or has malformed required fields: ";
+    const KEYS: [&str; 2] = [
+        "io.modelcontextprotocol/clientCapabilities",
+        "io.modelcontextprotocol/protocolVersion",
+    ];
+    let listed = value
+        .pointer("/error/message")?
+        .as_str()?
+        .strip_prefix(REFUSAL)?;
+    let names: Vec<&str> = KEYS
+        .into_iter()
+        .filter(|k| listed.split(", ").any(|n| n == *k))
+        .collect();
+    let message = format!("{REFUSAL}{}", names.join(", "));
+    serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": value["id"], "error": {"code": -32602, "message": message}})).ok()
+}
+
+fn inline_2026(value: &Value) -> bool {
+    value
+        .pointer("/params/_meta")
+        .and_then(|m| m.get(crate::server::PROTOCOL_VERSION_KEY))
+        .is_some_and(|v| v == "2026-07-28")
 }
 
 fn method_not_found(id: &Value) -> Vec<u8> {
@@ -380,44 +527,97 @@ fn method_not_found(id: &Value) -> Vec<u8> {
     .unwrap_or_default()
 }
 
+/// The guard's own answer to a work request; it frees no slot, as the request never held one.
+fn refusal(shared: &HostShared, answer: &Answer, why: Refusal, message: &Value) -> Out {
+    let stats = &shared.stats;
+    match why {
+        Refusal::Busy => &stats.busy,
+        Refusal::Invalid => &stats.invalid_calls,
+        Refusal::InputTooLarge => &stats.too_large,
+        Refusal::Identity => &stats.identity,
+    }
+    .fetch_add(1, Ordering::Relaxed);
+    Out {
+        line: answer(why, message),
+        id: None,
+    }
+}
+
+/// Makes a work request the active one and passes it to rmcp.
+async fn start(
+    shared: &HostShared,
+    to_rmcp: &mut WriteHalf<SimplexStream>,
+    id: Value,
+    line: &[u8],
+) -> bool {
+    *shared.active.lock().unwrap() = Some(Slot {
+        id,
+        cancelled: false,
+        freed: false,
+    });
+    let ok = write_line(to_rmcp, line).await.is_ok();
+    if !ok {
+        shared.end(SessionEnd::RmcpClosed);
+    }
+    ok
+}
+
 async fn host_dispatch(
     shared: Arc<HostShared>,
     mut frames: mpsc::Receiver<(Message, Value, Vec<u8>)>,
     mut to_rmcp: WriteHalf<SimplexStream>,
-    out: mpsc::Sender<Out>,
-    busy: BusyAnswer,
-    invalid: InvalidAnswer,
+    out: OutTx,
+    answer: Answer,
 ) {
     let mut waiting: VecDeque<Waiting> = VecDeque::new();
+    let mut took_frame = false;
     let mut window = Window::new();
-    let answer = |line: Vec<u8>, id: Value| Out { line, id: Some(id) };
+    let refuse_waiting = |w: Waiting, why: Refusal| {
+        let message = serde_json::from_slice(&w.line).unwrap_or(Value::Null);
+        refusal(&shared, &answer, why, &message)
+    };
     loop {
-        // Free a finished active slot and promote the oldest waiting request.
-        let promote = {
-            let mut active = shared.active.lock().unwrap();
-            if active.as_ref().is_some_and(|s| s.freed) {
-                *active = None;
-            }
-            if active.is_none()
-                && let Some(next) = waiting.pop_front()
-            {
-                *active = Some(Slot {
-                    id: next.id,
-                    cancelled: false,
-                    freed: false,
-                });
-                Some(next.line)
+        // Free a finished active slot, then start the oldest waiting request. One past its wait limit gets Busy and a
+        // refused one the guard's answer, decided here so neither reaches rmcp; then the next one is tried.
+        loop {
+            let next = {
+                let mut active = shared.active.lock().unwrap();
+                if active.as_ref().is_some_and(|s| s.freed) {
+                    *active = None;
+                }
+                if active.is_some() {
+                    None
+                } else {
+                    waiting.pop_front()
+                }
+            };
+            let Some(w) = next else { break };
+            let why = if Instant::now() >= w.accepted + WAIT_LIMIT {
+                Some(Refusal::Busy)
             } else {
-                None
+                w.refusal
+            };
+            match why {
+                None => {
+                    if !start(&shared, &mut to_rmcp, w.id, &w.line).await {
+                        return;
+                    }
+                    break;
+                }
+                Some(why) => {
+                    if out.send(refuse_waiting(w, why)).await.is_err() {
+                        return;
+                    }
+                }
             }
-        };
-        if let Some(line) = promote
-            && write_line(&mut to_rmcp, &line).await.is_err()
-        {
-            return shared.end(SessionEnd::RmcpClosed);
         }
         if shared.end.borrow().is_some() {
             return;
+        }
+        // Published after the frame's effects and any promotion, so a settled observer sees them first.
+        shared.waiting.store(waiting.len(), Ordering::SeqCst);
+        if std::mem::take(&mut took_frame) {
+            shared.frames_done.fetch_add(1, Ordering::SeqCst);
         }
         let expiry = waiting.front().map(|w| w.accepted + WAIT_LIMIT);
         let has_room = out.capacity() > 0;
@@ -425,17 +625,17 @@ async fn host_dispatch(
             biased;
             _ = shared.slot_freed.notified() => {}
             _ = async { sleep_until(expiry.unwrap_or_else(Instant::now)).await }, if expiry.is_some() => {
-                if let Some(w) = waiting.pop_front() {
-                    shared.stats.busy.fetch_add(1, Ordering::Relaxed);
-                    if out.send(answer(busy(&w.id, &w.method), w.id)).await.is_err() {
-                        return;
-                    }
+                if let Some(w) = waiting.pop_front()
+                    && out.send(refuse_waiting(w, Refusal::Busy)).await.is_err()
+                {
+                    return;
                 }
             }
             // A full output queue stops stdin reading until there is room again.
             _ = out.reserve(), if !has_room => {}
             frame = frames.recv(), if has_room => {
                 let Some((message, value, line)) = frame else { return };
+                took_frame = true;
                 let bytes = line.len();
                 let mut control = || {
                     let ok = window.charge(bytes);
@@ -444,39 +644,86 @@ async fn host_dispatch(
                     }
                     ok
                 };
+                // R7 keeps the request and notification sets apart.
+                let passed = match &message {
+                    Message::Request { method, .. } => {
+                        matches!(method.as_str(), "initialize" | "ping" | "server/discover")
+                    }
+                    Message::Notification { method } => method == "notifications/initialized",
+                    Message::Response { .. } => false,
+                };
                 match message {
-                    // Answered here like a -32601: never passed to rmcp, no admission slot.
-                    Message::Request { id, method } if method == "tools/call" && malformed_call(&value) => {
-                        if !control() {
-                            return;
-                        }
-                        shared.stats.invalid_calls.fetch_add(1, Ordering::Relaxed);
-                        if out.send(answer(invalid(&id, &value), id)).await.is_err() {
-                            return;
-                        }
-                    }
+                    // Every work request goes through admission, also one the guard will refuse when its turn comes.
                     Message::Request { id, method } if method == "tools/list" || method == "tools/call" => {
-                        let start_now = shared.active.lock().unwrap().is_none() && waiting.is_empty();
-                        if start_now {
-                            *shared.active.lock().unwrap() = Some(Slot { id, cancelled: false, freed: false });
-                            if write_line(&mut to_rmcp, &line).await.is_err() {
-                                return shared.end(SessionEnd::RmcpClosed);
-                            }
-                        } else if waiting.len() < WAITING_SLOTS {
-                            waiting.push_back(Waiting { id, method, line, accepted: Instant::now() });
-                            shared.stats.peak_waiting.fetch_max(waiting.len() as u64, Ordering::Relaxed);
+                        let why = if line.len() > INPUT_CAP {
+                            Some(Refusal::InputTooLarge)
+                        } else if !well_formed(&line, &value) {
+                            Some(Refusal::Invalid)
                         } else {
-                            shared.stats.busy.fetch_add(1, Ordering::Relaxed);
-                            if out.send(answer(busy(&id, &method), id)).await.is_err() {
-                                return;
+                            None
+                        };
+                        let idle = shared.active.lock().unwrap().is_none() && waiting.is_empty();
+                        match (idle, why) {
+                            (true, None) => {
+                                if !start(&shared, &mut to_rmcp, id, &line).await {
+                                    return;
+                                }
+                            }
+                            (false, _) if waiting.len() < WAITING_SLOTS => {
+                                waiting.push_back(Waiting { id, line, accepted: Instant::now(), refusal: why });
+                                shared.stats.peak_waiting.fetch_max(waiting.len() as u64, Ordering::Relaxed);
+                            }
+                            (idle, why) => {
+                                let why = if idle { why.unwrap_or(Refusal::Busy) } else { Refusal::Busy };
+                                if out.send(refusal(&shared, &answer, why, &value)).await.is_err() {
+                                    return;
+                                }
                             }
                         }
                     }
-                    Message::Request { method, .. } | Message::Notification { method }
-                        if matches!(method.as_str(), "initialize" | "ping" | "server/discover" | "notifications/initialized") =>
+                    Message::Request { .. }
+                        if method_is(&value, "initialize")
+                            && value
+                                .pointer("/params/clientInfo")
+                                .is_none_or(|info| serde_json::from_value::<Implementation>(info.clone()).is_err()) =>
                     {
                         if !control() {
                             return;
+                        }
+                        if out.send(refusal(&shared, &answer, Refusal::Identity, &value)).await.is_err() {
+                            return;
+                        }
+                    }
+                    // 2026-07-28 has no ping; before the first lifecycle request rmcp would still answer one with {}.
+                    Message::Request { id, method } if method == "ping" && inline_2026(&value) => {
+                        if !control() {
+                            return;
+                        }
+                        shared.stats.method_not_found.fetch_add(1, Ordering::Relaxed);
+                        if out.send(Out { line: method_not_found(&id), id: None }).await.is_err() {
+                            return;
+                        }
+                    }
+                    Message::Request { .. } if passed && !control_well_formed(&line, &value) => {
+                        if !control() {
+                            return;
+                        }
+                        if out.send(refusal(&shared, &answer, Refusal::Invalid, &value)).await.is_err() {
+                            return;
+                        }
+                    }
+                    _ if passed => {
+                        if !control() {
+                            return;
+                        }
+                        if let Message::Request { id, .. } = &message {
+                            let mut open = shared.open_control.lock().unwrap();
+                            // As many unanswered control requests as one window admits; one more ends the session.
+                            if open.len() >= WINDOW_MESSAGES as usize {
+                                drop(open);
+                                return shared.end(SessionEnd::ControlWindow);
+                            }
+                            open.push(id.clone());
                         }
                         if write_line(&mut to_rmcp, &line).await.is_err() {
                             return shared.end(SessionEnd::RmcpClosed);
@@ -486,7 +733,11 @@ async fn host_dispatch(
                         if !control() {
                             return;
                         }
-                        let target = value.pointer("/params/requestId").cloned().unwrap_or(Value::Null);
+                        let Some(target) = value.pointer("/params/requestId").filter(|t| !t.is_null()).cloned() else {
+                            // No request to cancel: dropped in both revisions.
+                            shared.stats.dropped.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        };
                         if let Some(i) = waiting.iter().position(|w| w.id == target) {
                             waiting.remove(i);
                             continue;
@@ -510,7 +761,7 @@ async fn host_dispatch(
                             return;
                         }
                         shared.stats.method_not_found.fetch_add(1, Ordering::Relaxed);
-                        if out.send(answer(method_not_found(&id), id)).await.is_err() {
+                        if out.send(Out { line: method_not_found(&id), id: None }).await.is_err() {
                             return;
                         }
                     }
@@ -527,11 +778,7 @@ async fn host_dispatch(
     }
 }
 
-async fn host_responses(
-    shared: Arc<HostShared>,
-    from_rmcp: ReadHalf<SimplexStream>,
-    out: mpsc::Sender<Out>,
-) {
+async fn host_responses(shared: Arc<HostShared>, from_rmcp: ReadHalf<SimplexStream>, out: OutTx) {
     let mut reader = BufReader::new(from_rmcp);
     loop {
         let line = match read_line(&mut reader, RESPONSE_CAP, None, |_| {}).await {
@@ -539,12 +786,21 @@ async fn host_responses(
             Read::Bad(Violation::Oversize) => return shared.end(SessionEnd::OutputTooLarge),
             Read::Eof | Read::Bad(_) => return shared.end(SessionEnd::RmcpClosed),
         };
-        let id = match classify(&line) {
-            Ok((Message::Response { id }, _)) => Some(id),
-            _ => None,
+        let (line, id) = match classify(&line) {
+            Ok((Message::Response { id }, value)) => {
+                (own_meta_refusal(&value).unwrap_or(line), Some(id))
+            }
+            _ => (line, None),
         };
+        let answered = id.clone();
         if out.send(Out { line, id }).await.is_err() {
             return;
+        }
+        if let Some(id) = answered {
+            let mut open = shared.open_control.lock().unwrap();
+            if let Some(i) = open.iter().position(|o| *o == id) {
+                open.remove(i);
+            }
         }
     }
 }
@@ -554,10 +810,15 @@ async fn host_writer<W: AsyncWrite + Unpin>(
     mut output: W,
     mut queue: mpsc::Receiver<Out>,
 ) {
-    while let Some(out) = queue.recv().await {
-        if shared.end.borrow().is_some() {
-            return;
-        }
+    let mut end = shared.end.subscribe();
+    loop {
+        // The writer stops, closing the Host output, as soon as the session has ended.
+        let next = tokio::select! {
+            biased;
+            _ = end.wait_for(Option::is_some) => return,
+            next = queue.recv() => next,
+        };
+        let Some(out) = next else { return };
         if out.line.len() > RESPONSE_CAP {
             return shared.end(SessionEnd::OutputTooLarge);
         }
@@ -570,6 +831,7 @@ async fn host_writer<W: AsyncWrite + Unpin>(
         if let Some(id) = out.id {
             shared.free_if(&id, false);
         }
+        shared.out_pending.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -585,23 +847,42 @@ pub enum SynthClose {
     Exited,
     Negotiation,
     Shutdown,
+    /// A write to synth did not finish by its deadline; a partly written line cannot be taken back.
+    WriteStalled,
 }
 
-/// Downstream messages per method, counted by the send function at send start.
+/// Downstream messages per method, counted by the send function at send start, and the messages it never sent.
 #[derive(Debug, Default)]
 pub struct SendCounters {
     pub tools_list: AtomicU64,
     pub tools_call: AtomicU64,
     pub cancelled: AtomicU64,
     pub other: AtomicU64,
+    pub withheld: AtomicU64,
 }
 
-/// Receive accounting of the active request: every byte from synth while it is active, and whether
-/// tools/list_changed arrived meanwhile.
-#[derive(Debug, Default)]
+/// One request's downstream accounting: its deadline, the messages sent for it, every byte received from synth for it
+/// and whether tools/list_changed arrived meanwhile.
+#[derive(Debug)]
 pub struct RequestReceive {
     pub bytes: AtomicU64,
     pub list_changed: AtomicBool,
+    deadline: Instant,
+    /// Messages sent for this request at the send boundary, negotiation and cancellations included.
+    messages: AtomicU32,
+    /// Requests among them: the guard's evidence that a call reached send start.
+    requests: AtomicU32,
+    /// tools/call requests among them.
+    calls: AtomicU32,
+    /// Messages held back for the cancellation of each tools/call of this request still in flight.
+    reserved: AtomicU32,
+    /// Identifies this request's own downstream requests at the send boundary ([`SCOPE_KEY`]).
+    serial: u64,
+    ended: AtomicBool,
+    /// The Host cancelled this request ([`SynthState::abandon`]).
+    abandoned: AtomicBool,
+    /// A message was withheld because [`REQUEST_MESSAGES`] were spent.
+    over_budget: AtomicBool,
     wake: Notify,
     /// The id of the request most recently sent in this scope, and the raw evidence of its reply.
     current: Mutex<Option<String>>,
@@ -618,6 +899,69 @@ pub struct Reply {
 }
 
 impl RequestReceive {
+    fn new(deadline: Instant, serial: u64) -> Self {
+        Self {
+            serial,
+            ended: AtomicBool::new(false),
+            abandoned: AtomicBool::new(false),
+            bytes: AtomicU64::new(0),
+            list_changed: AtomicBool::new(false),
+            deadline,
+            messages: AtomicU32::new(0),
+            requests: AtomicU32::new(0),
+            calls: AtomicU32::new(0),
+            reserved: AtomicU32::new(0),
+            over_budget: AtomicBool::new(false),
+            wake: Notify::new(),
+            current: Mutex::new(None),
+            reply: Mutex::new(None),
+        }
+    }
+
+    pub fn deadline(&self) -> Instant {
+        self.deadline
+    }
+
+    /// The value of [`SCOPE_KEY`] that marks this request's downstream requests.
+    pub fn serial(&self) -> u64 {
+        self.serial
+    }
+
+    /// Messages sent for this request at the send boundary.
+    pub fn messages(&self) -> u32 {
+        self.messages.load(Ordering::Relaxed)
+    }
+
+    /// Requests sent for this request at the send boundary.
+    pub fn requests(&self) -> u32 {
+        self.requests.load(Ordering::Relaxed)
+    }
+
+    /// tools/call requests sent for this request at the send boundary.
+    pub fn calls(&self) -> u32 {
+        self.calls.load(Ordering::Relaxed)
+    }
+
+    /// Messages this request may still send, the reserved cancellations excluded.
+    pub fn room(&self) -> u32 {
+        REQUEST_MESSAGES.saturating_sub(self.messages() + self.reserved.load(Ordering::Relaxed))
+    }
+
+    pub fn abandoned(&self) -> bool {
+        self.abandoned.load(Ordering::Relaxed)
+    }
+
+    pub fn over_budget(&self) -> bool {
+        self.over_budget.load(Ordering::Relaxed)
+    }
+
+    fn charge(&self, bytes: usize) {
+        self.bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+        if self.over_cap() {
+            self.wake.notify_one();
+        }
+    }
+
     /// The reply of the request most recently sent in this scope, once a complete line with its id arrived.
     pub fn reply(&self) -> Option<Reply> {
         *self.reply.lock().unwrap()
@@ -628,10 +972,10 @@ impl RequestReceive {
     }
 
     pub fn tripped(&self) -> bool {
-        self.over_cap() || self.list_changed.load(Ordering::Relaxed)
+        self.over_cap() || self.list_changed.load(Ordering::Relaxed) || self.over_budget()
     }
 
-    /// Resolves once the receive cap is exceeded or the tool list changed.
+    /// Resolves once the receive cap is exceeded, the tool list changed or the message budget is spent.
     pub async fn wait_tripped(&self) {
         while !self.tripped() {
             self.wake.notified().await;
@@ -648,8 +992,15 @@ pub struct SynthState {
     /// Outside-request notifications in the guard's queue, not yet written into the pipe to rmcp.
     pub held_outside: AtomicUsize,
     closed: watch::Sender<Option<SynthClose>>,
-    in_flight: Mutex<HashSet<String>>,
+    /// Requests sent and not yet answered or cancelled: the request scope that sent each, and whether it holds a
+    /// reserved message for its cancellation.
+    in_flight: Mutex<HashMap<String, (Arc<RequestReceive>, bool)>>,
     request: Mutex<Option<Arc<RequestReceive>>>,
+    /// Requests not yet ended, by serial: the only owners a tagged downstream request can have.
+    scopes: Mutex<HashMap<u64, Arc<RequestReceive>>>,
+    serials: AtomicU64,
+    /// The request that started the connection, which owns the SDK's untagged negotiation messages.
+    negotiator: Mutex<Option<Arc<RequestReceive>>>,
     window: Mutex<Window>,
 }
 
@@ -661,8 +1012,11 @@ impl SynthState {
             received_bytes: AtomicU64::new(0),
             held_outside: AtomicUsize::new(0),
             closed: watch::channel(None).0,
-            in_flight: Mutex::new(HashSet::new()),
+            in_flight: Mutex::new(HashMap::new()),
             request: Mutex::new(None),
+            scopes: Mutex::new(HashMap::new()),
+            serials: AtomicU64::new(0),
+            negotiator: Mutex::new(None),
             window: Mutex::new(Window::new()),
         })
     }
@@ -686,66 +1040,177 @@ impl SynthState {
         self.closed.subscribe()
     }
 
-    /// Makes a request the active one for receive accounting until [`Self::end_request`].
-    pub fn begin_request(&self) -> Arc<RequestReceive> {
-        let receive = Arc::new(RequestReceive::default());
+    /// Makes a request the active one, with its deadline, until [`Self::end_request`].
+    pub fn begin_request(&self, deadline: Instant) -> Arc<RequestReceive> {
+        let serial = self.serials.fetch_add(1, Ordering::Relaxed);
+        let receive = Arc::new(RequestReceive::new(deadline, serial));
+        self.scopes.lock().unwrap().insert(serial, receive.clone());
         *self.request.lock().unwrap() = Some(receive.clone());
         receive
     }
 
-    pub fn end_request(&self) {
-        *self.request.lock().unwrap() = None;
+    /// Ends a request: a downstream message of it the SDK still had queued is withheld when it reaches the guard.
+    pub fn end_request(&self, receive: &RequestReceive) {
+        receive.ended.store(true, Ordering::Relaxed);
+        self.scopes.lock().unwrap().remove(&receive.serial);
+        let mut active = self.request.lock().unwrap();
+        if active.as_ref().is_some_and(|a| a.serial == receive.serial) {
+            *active = None;
+        }
+    }
+
+    /// Marks `receive` abandoned by the Host's cancellation and returns its R8 `call_state`, decided in the same
+    /// in_flight section as send start and reply acceptance: a call whose complete reply was accepted before is
+    /// `response_received`, one sent and not yet answered `outcome_unknown`, and with no call sent `not_dispatched`.
+    /// Its later downstream lines (except cancellations) are withheld and later replies discarded.
+    pub fn abandon(&self, receive: &RequestReceive) -> &'static str {
+        let _flight = self.in_flight.lock().unwrap();
+        receive.abandoned.store(true, Ordering::Relaxed);
+        if receive.calls() == 0 {
+            crate::result::NOT_DISPATCHED
+        } else if receive.reply().is_some() {
+            crate::result::RESPONSE_RECEIVED
+        } else {
+            crate::result::OUTCOME_UNKNOWN
+        }
+    }
+
+    /// The id of a tools/call of `receive` still in flight, whose cancellation it owes after a deadline or limit.
+    pub fn owed_cancel(&self, receive: &RequestReceive) -> Option<Value> {
+        self.in_flight
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(_, (owner, reserved))| *reserved && owner.serial == receive.serial)
+            .and_then(|(key, _)| serde_json::from_str(key).ok())
+    }
+
+    /// Makes `receive` the owner of the connection's negotiation messages, which the SDK sends untagged.
+    pub fn set_negotiator(&self, receive: &Arc<RequestReceive>) {
+        *self.negotiator.lock().unwrap() = Some(receive.clone());
     }
 
     fn active(&self) -> Option<Arc<RequestReceive>> {
         self.request.lock().unwrap().clone()
     }
 
-    fn charge_bytes(&self, n: usize) {
-        self.received_bytes.fetch_add(n as u64, Ordering::Relaxed);
-        if let Some(r) = self.active() {
-            r.bytes.fetch_add(n as u64, Ordering::Relaxed);
-            if r.over_cap() {
-                r.wake.notify_one();
-            }
-        }
-    }
-
     fn charge_outside(&self, bytes: usize) -> bool {
         self.window.lock().unwrap().charge(bytes)
     }
 
-    /// The one send function: every message to synth passes here at send start, where it is counted per method
-    /// and its request id becomes the in-flight id a reply must match.
-    fn send(&self, line: &[u8]) -> bool {
-        let Ok((message, value)) = classify(line) else {
-            return false;
+    /// The one send function: every message to synth passes here at send start. A message belongs to the active request,
+    /// a cancellation to the request that sent the cancelled call; it is charged to that request's
+    /// [`REQUEST_MESSAGES`] and counted per method. Each tools/call in flight holds one of them for its cancellation. A message outside any request, over the budget, or (except a
+    /// cancellation) past its request's deadline or limit is withheld: never sent. A request's id becomes the in-flight
+    /// id a reply must match. `None` for a line that is not one JSON-RPC message.
+    fn send(&self, line: &[u8]) -> Option<Outbound> {
+        let (message, mut value) = classify(line).ok()?;
+        let tag = value
+            .pointer_mut("/params/_meta")
+            .and_then(Value::as_object_mut)
+            .and_then(|meta| meta.remove(SCOPE_KEY));
+        if tag.is_some() {
+            strip_empty(&mut value);
+        }
+        let cancel = matches!(&message, Message::Notification { method } if method == "notifications/cancelled");
+        // One in_flight section orders this send against reply acceptance and against `abandon`.
+        let mut flight = self.in_flight.lock().unwrap();
+        let (owner, reserved) = if cancel {
+            let target = value.pointer("/params/requestId").map(Value::to_string);
+            match target.and_then(|t| flight.remove(&t)) {
+                Some((owner, reserved)) => (Some(owner), reserved),
+                None => (None, false),
+            }
+        } else if let Some(tag) = &tag {
+            // The request's own scope, never the one active now: an ended request's queued line is withheld.
+            let owner = tag
+                .as_u64()
+                .and_then(|s| self.scopes.lock().unwrap().get(&s).cloned());
+            (owner, false)
+        } else {
+            let owner = self.negotiator.lock().unwrap().clone();
+            (owner.filter(|o| !o.ended.load(Ordering::Relaxed)), false)
         };
+        let call = matches!(&message, Message::Request { method, .. } if method == "tools/call");
+        let now = Instant::now();
+        let charged = owner.filter(|o| {
+            let ended = !cancel && (now >= o.deadline || o.tripped() || o.abandoned());
+            // A tools/call needs room for itself and its possible cancellation, which then always fits.
+            let fits = reserved || o.room() >= if call { 2 } else { 1 };
+            if !ended && !fits {
+                o.over_budget.store(true, Ordering::Relaxed);
+                o.wake.notify_one();
+            }
+            !ended && fits
+        });
+        let Some(owner) = charged else {
+            self.sent.withheld.fetch_add(1, Ordering::Relaxed);
+            return Some(Outbound::Withhold);
+        };
+        // Only this task sends; a reply may release a reservation meanwhile, which only adds room.
+        owner.messages.fetch_add(1, Ordering::Relaxed);
+        if reserved {
+            owner.reserved.fetch_sub(1, Ordering::Relaxed);
+        }
         let c = &self.sent;
         match message {
             Message::Request { id, method } => {
-                self.in_flight.lock().unwrap().insert(id.to_string());
-                if let Some(r) = self.active() {
-                    *r.current.lock().unwrap() = Some(id.to_string());
-                    *r.reply.lock().unwrap() = None;
+                let key = id.to_string();
+                *owner.current.lock().unwrap() = Some(key.clone());
+                *owner.reply.lock().unwrap() = None;
+                owner.requests.fetch_add(1, Ordering::Relaxed);
+                if call {
+                    owner.reserved.fetch_add(1, Ordering::Relaxed);
+                    owner.calls.fetch_add(1, Ordering::Relaxed);
                 }
+                flight.insert(key, (owner.clone(), call));
                 match method.as_str() {
                     "tools/list" => &c.tools_list,
                     "tools/call" => &c.tools_call,
                     _ => &c.other,
                 }
             }
-            Message::Notification { method } if method == "notifications/cancelled" => {
-                if let Some(id) = value.pointer("/params/requestId") {
-                    self.in_flight.lock().unwrap().remove(&id.to_string());
-                }
-                &c.cancelled
-            }
+            _ if cancel => &c.cancelled,
             _ => &c.other,
         }
         .fetch_add(1, Ordering::Relaxed);
-        true
+        // A cancellation usually follows its request's deadline; it gets a bounded write of its own.
+        let deadline = if cancel {
+            now + WRITE_DEADLINE
+        } else {
+            owner.deadline
+        };
+        let line = match tag {
+            Some(_) => serde_json::to_vec(&value).ok()?,
+            None => line.to_vec(),
+        };
+        Some(Outbound::Write(deadline, line))
     }
+}
+
+/// Removes the `_meta` and `params` objects the tag removal left empty, so synth sees what the SDK wrote.
+fn strip_empty(value: &mut Value) {
+    let Some(params) = value.get_mut("params").and_then(Value::as_object_mut) else {
+        return;
+    };
+    if params
+        .get("_meta")
+        .is_some_and(|m| m.as_object().is_some_and(|m| m.is_empty()))
+    {
+        params.remove("_meta");
+    }
+    if params.is_empty()
+        && let Some(v) = value.as_object_mut()
+    {
+        v.remove("params");
+    }
+}
+
+/// What the send function decided for one line rmcp wrote.
+enum Outbound {
+    /// Write this line to synth by this deadline.
+    Write(Instant, Vec<u8>),
+    Withhold,
 }
 
 /// The synth guard's pipes toward the rmcp client: rmcp reads `rmcp_input` and writes `rmcp_output`.
@@ -795,7 +1260,9 @@ async fn synth_inbound_lines<R: AsyncRead + Unpin>(
     let mut closed = state.watch_closed();
     loop {
         let read = tokio::select! {
-            r = read_line(&mut reader, LINE_CAP, Some(SYNTH_LINE_DEADLINE), |n| state.charge_bytes(n)) => r,
+            r = read_line(&mut reader, LINE_CAP, Some(SYNTH_LINE_DEADLINE), |n| {
+                state.received_bytes.fetch_add(n as u64, Ordering::Relaxed);
+            }) => r,
             _ = closed.wait_for(Option::is_some) => return None,
         };
         let line = match read {
@@ -808,28 +1275,60 @@ async fn synth_inbound_lines<R: AsyncRead + Unpin>(
             Err(v) => return Some(SynthClose::Framing(v)),
         };
         let mut outside = false;
+        // Every byte was counted on arrival; the line is attributed to a request only once its id is known, so a late
+        // reply never charges, trips or completes the request active now. The newline counts too.
+        let bytes = line.len() + 1;
         match message {
             Message::Response { id } => {
                 let key = id.to_string();
-                if !state.in_flight.lock().unwrap().remove(&key) {
-                    // Late or unknown: never completes or changes another request.
+                // One in_flight section decides acceptance, ordered against send start and `abandon`. Only an accepted
+                // completion releases the id and its reserved cancellation. A reply to a request past its deadline or
+                // limit, or abandoned, is discarded and the call's owed cancellation stays for the send boundary.
+                let discarded = {
+                    let mut flight = state.in_flight.lock().unwrap();
+                    let entry = flight.get(&key).cloned();
+                    let active = state
+                        .active()
+                        .filter(|a| entry.as_ref().is_some_and(|(o, _)| Arc::ptr_eq(o, a)));
+                    if let Some(r) = &active {
+                        r.charge(bytes);
+                    }
+                    let accepted = active
+                        .clone()
+                        .filter(|r| Instant::now() < r.deadline && !r.tripped() && !r.abandoned());
+                    match accepted {
+                        Some(r) => {
+                            if let Some((_, true)) = flight.remove(&key) {
+                                r.reserved.fetch_sub(1, Ordering::Relaxed);
+                            }
+                            if r.current.lock().unwrap().as_deref() == Some(key.as_str()) {
+                                *r.reply.lock().unwrap() = Some(Reply {
+                                    error: value.get("error").is_some(),
+                                    bytes: line.len(),
+                                });
+                            }
+                            None
+                        }
+                        None => {
+                            if let Some((_, false)) = entry {
+                                flight.remove(&key);
+                            }
+                            Some(active.is_some())
+                        }
+                    }
+                };
+                if let Some(charged) = discarded {
                     state.late.fetch_add(1, Ordering::Relaxed);
-                    if !state.charge_outside(line.len()) {
+                    // Late or unknown: never completes or changes another request.
+                    if !charged && !state.charge_outside(line.len()) {
                         return Some(SynthClose::OutsideWindow);
                     }
                     continue;
                 }
-                if let Some(r) = state.active()
-                    && r.current.lock().unwrap().as_deref() == Some(key.as_str())
-                {
-                    *r.reply.lock().unwrap() = Some(Reply {
-                        error: value.get("error").is_some(),
-                        bytes: line.len(),
-                    });
-                }
             }
             Message::Notification { method } => match state.active() {
                 Some(r) => {
+                    r.charge(bytes);
                     if method == "notifications/tools/list_changed" {
                         r.list_changed.store(true, Ordering::Relaxed);
                         r.wake.notify_one();
@@ -907,15 +1406,20 @@ async fn synth_outbound<W: AsyncWrite + Unpin>(
         let Read::Line(line) = read else {
             return state.close(SynthClose::Shutdown);
         };
-        if !state.send(&line) {
-            return state.close(SynthClose::Shutdown);
-        }
+        let (deadline, line) = match state.send(&line) {
+            Some(Outbound::Write(deadline, line)) => (deadline, line),
+            Some(Outbound::Withhold) => continue,
+            None => return state.close(SynthClose::Shutdown),
+        };
         let written = tokio::select! {
-            r = write_line(&mut to_synth, &line) => r.is_ok(),
+            r = timeout_at(deadline, write_line(&mut to_synth, &line)) => r,
             _ = closed.wait_for(Option::is_some) => return,
         };
-        if !written {
-            return state.close(SynthClose::Exited);
+        match written {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => return state.close(SynthClose::Exited),
+            // Closing releases every send queued behind this one: the owner tears down the client and synth.
+            Err(_) => return state.close(SynthClose::WriteStalled),
         }
     }
 }

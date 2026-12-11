@@ -396,17 +396,16 @@ async fn malformed_arguments_are_answered_without_echo() {
                     bodies.push(body(&r));
                 }
             }
-            assert!(bodies.windows(2).all(|w| w[0] == w[1]), "{bodies:?}");
-            match mode {
-                Mode::H => assert_eq!(
-                    bodies[0],
-                    json!({"jsonrpc": "2.0", "error": {"code": -32602, "message": "invalid arguments"}})
-                ),
-                Mode::G => {
-                    assert!(is_state(&bodies[0], "InvalidRequest", None));
-                    let complete = bodies[0]["result"].get("resultType").cloned();
+            // R4: G's own tools in G answer with InvalidRequest; any other name, and every name in H, with -32602.
+            let invalid = json!({"jsonrpc": "2.0", "error": {"code": -32602, "message": "invalid arguments"}});
+            for (i, b) in bodies.iter().enumerate() {
+                if mode == Mode::G && (6..9).contains(&i) {
+                    assert!(is_state(b, "InvalidRequest", None), "{b}");
+                    let complete = b["result"].get("resultType").cloned();
                     let want = (rev == Rev::Modern).then(|| json!("complete"));
                     assert_eq!(complete, want);
+                } else {
+                    assert_eq!(*b, invalid, "row {i}");
                 }
             }
             if rev == Rev::Modern {
@@ -425,7 +424,7 @@ async fn malformed_arguments_are_answered_without_echo() {
             let rec = s.record();
             let calls = if rev == Rev::Modern { 13 } else { 12 };
             assert_eq!(rec.methods.tools_call, calls);
-            let invalid = if mode == Mode::G { 12 } else { 0 };
+            let invalid = if mode == Mode::G { 3 } else { 0 };
             assert_eq!(rec.codes.invalid_request, invalid);
             assert_eq!(
                 (s.starts(), opened.load(Ordering::Relaxed), s.sent()),
@@ -434,6 +433,109 @@ async fn malformed_arguments_are_answered_without_echo() {
             s.close().await;
         }
     }
+}
+
+#[tokio::test]
+async fn ping_is_method_not_found_only_in_2026_07_28() {
+    for rev in [Rev::Legacy, Rev::Modern] {
+        let mut s = session(Mode::H, rev, registration(&["echo"]), catalog_peer()).await;
+        // Before and after the first work request, which selects rmcp's 2026-07-28 lifecycle.
+        for _ in 0..2 {
+            let r = s.request("ping", json!({})).await;
+            let want = if rev == Rev::Modern {
+                json!({"jsonrpc": "2.0", "error": {"code": -32601, "message": "Method not found"}})
+            } else {
+                json!({"jsonrpc": "2.0", "result": {}})
+            };
+            assert_eq!(body(&r), want);
+            s.list().await;
+        }
+        s.close().await;
+    }
+}
+
+#[tokio::test]
+async fn absent_arguments_are_an_empty_object_and_null_is_invalid() {
+    let peer = || {
+        scripted(|m| match m["method"].as_str() {
+            Some("tools/list") => vec![tools_reply(
+                m,
+                &json!([{"name": "echo", "inputSchema": {"type": "object"}}]),
+            )],
+            _ => vec![reply(
+                m,
+                json!({"content": [], "structuredContent": {"seen": m["params"]["arguments"]}}),
+            )],
+        })
+    };
+    for mode in [Mode::G, Mode::H] {
+        for rev in [Rev::Legacy, Rev::Modern] {
+            let mut s = session(mode, rev, registration(&["echo"]), peer()).await;
+            let names: &[&str] = if mode == Mode::G {
+                &["search_tools", "get_tool_definition", "run_code"]
+            } else {
+                &["synth__echo"]
+            };
+            for name in names {
+                let absent = s.request("tools/call", json!({"name": name})).await;
+                let empty = s.call(name, json!({})).await;
+                assert_eq!(body(&absent), body(&empty), "{name}");
+                let null = s.call(name, Value::Null).await;
+                if mode == Mode::G {
+                    assert!(is_state(&null, "InvalidRequest", None), "{null}");
+                } else {
+                    assert_eq!(
+                        body(&null),
+                        json!({"jsonrpc": "2.0", "error": {"code": -32602, "message": "invalid arguments"}})
+                    );
+                    // Downstream sees {} for absent arguments.
+                    assert_eq!(
+                        absent["result"]["structuredContent"]["seen"],
+                        json!({}),
+                        "{absent}"
+                    );
+                }
+            }
+            s.close().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn identity_is_checked_before_the_guards_busy() {
+    // "slow" holds the only active slot; 32 requests wait; then every slot is taken.
+    let peer = scripted(|m| match m["params"]["name"].as_str() {
+        Some("slow") => vec![],
+        _ => vec![tools_reply(m, &json!([]))],
+    });
+    let mut h = session(Mode::H, Rev::Modern, registration(&["slow"]), peer).await;
+    let meta = h.meta();
+    let mut wrong = meta.clone();
+    wrong[META_INFO] = json!({"name": "other", "version": "1"});
+    let call = |id: u64, meta: &Value| {
+        json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": "synth__slow", "arguments": {}, "_meta": meta}})
+    };
+    for id in 100..133 {
+        h.send(&call(id, &meta)).await;
+    }
+    h.send(&call(133, &wrong)).await;
+    let refused = h.recv().await;
+    assert_eq!(refused["id"], 133);
+    assert_eq!(refused["error"]["message"], IDENTITY_REFUSED, "{refused}");
+    assert!(!refused.to_string().contains("other"));
+    h.send(&call(134, &meta)).await;
+    let busy = h.recv().await;
+    assert_eq!(busy["id"], 134);
+    assert_eq!(
+        (busy["error"]["code"].clone(), busy["error"]["data"].clone()),
+        (
+            json!(-32000),
+            json!({"codemode": {"error": "Busy", "call_state": "not_dispatched"}})
+        ),
+        "{busy}"
+    );
+    h.close().await;
 }
 
 #[tokio::test]
@@ -571,9 +673,10 @@ mod harness {
     use codemode_gateway::broker::{Principal, Registration};
     use codemode_gateway::downstream::{Downstream, Launch, Pipes, SYNTH_EXE};
     use codemode_gateway::guard::{HostGuard, SessionEnd};
+    use codemode_gateway::job::FakeJob;
     use codemode_gateway::record::{JobResult, Record};
     use codemode_gateway::result::ORIGIN_KEY;
-    use codemode_gateway::server::{Gateway, Sink, busy_answer, invalid_answer};
+    use codemode_gateway::server::{Gateway, Sink, guard_answer};
     use codemode_gateway::settings::{Host, Mode, ServerEntry, Settings};
     use codemode_gateway::start::HintResult;
     use serde_json::{Value, json};
@@ -752,7 +855,7 @@ mod harness {
         let ds = Arc::new(Downstream::new(
             registration.clone(),
             principal,
-            true,
+            Arc::new(FakeJob(Ok(()))),
             launch,
         ));
         let sink = Sink::new(Record::new(
@@ -763,12 +866,7 @@ mod harness {
         ));
         let (host_in, guard_in) = duplex(4 * MIB);
         let (guard_out, host_out) = duplex(4 * MIB);
-        let guard = HostGuard::spawn(
-            guard_in,
-            guard_out,
-            busy_answer(mode, sink.clone()),
-            invalid_answer(principal, sink.clone()),
-        );
+        let guard = HostGuard::spawn(guard_in, guard_out, guard_answer(principal, sink.clone()));
         let gateway = Gateway::new(registration, principal, ds.clone(), sink.clone());
         let serve = tokio::spawn(gateway.serve(guard));
         let name = match host {
@@ -907,6 +1005,15 @@ mod harness {
             let c = self.ds.counters();
             [&c.tools_list, &c.tools_call, &c.cancelled]
                 .map(|a| a.load(std::sync::atomic::Ordering::Relaxed))
+        }
+
+        /// Every downstream message sent, of any method (negotiation included).
+        pub fn all_sent(&self) -> u64 {
+            let c = self.ds.counters();
+            [&c.tools_list, &c.tools_call, &c.cancelled, &c.other]
+                .map(|a| a.load(std::sync::atomic::Ordering::Relaxed))
+                .iter()
+                .sum()
         }
 
         pub fn record(&self) -> Record {

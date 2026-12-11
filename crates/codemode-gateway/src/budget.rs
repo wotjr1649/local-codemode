@@ -1,8 +1,9 @@
 //! R7 per-request budgets.
 //!
-//! The downstream receive cap (1 MiB), the 32 downstream messages, the deadline on every downstream wait and
-//! `MetadataChanged` on tools/list_changed are enforced by [`RequestScope`] and the synth guard. This module starts
-//! each work request's scope with its 5 s deadline and checks the Host input cap.
+//! The Host input cap (the whole work line), the downstream receive cap (1 MiB), the 32 downstream messages, the
+//! deadline on every downstream wait and `MetadataChanged` on tools/list_changed are enforced by the guard and
+//! [`RequestScope`]. This module starts each work request's scope with its 5 s deadline; [`input_fits`] is the
+//! handlers' second check on the reserialized arguments alone.
 
 use std::time::Duration;
 
@@ -13,8 +14,7 @@ use crate::downstream::{Downstream, RequestScope};
 
 /// Time from processing start to the end of a work request.
 pub const DEADLINE: Duration = Duration::from_secs(5);
-/// The serialized tool arguments of one Host request.
-pub const INPUT_CAP: usize = 1024 * 1024;
+pub use crate::guard::INPUT_CAP;
 
 /// Starts a work request's downstream accounting now, with its deadline.
 pub fn begin(downstream: &Downstream) -> RequestScope<'_> {

@@ -2,7 +2,8 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
+use std::thread;
 use std::time::Duration;
 
 use codemode_gateway::doctor::{self, Inputs};
@@ -17,6 +18,8 @@ use codemode_gateway::start::{self, Command, HINT_VAR, StartError};
 
 /// R6: the record write gets at most this long.
 const RECORD_WAIT: Duration = Duration::from_secs(1);
+/// R6: the final stderr line and flushes get at most this long, so exit stays within 5 s of the session end.
+const FLUSH_WAIT: Duration = Duration::from_secs(1);
 
 fn main() {
     let args: Option<Vec<String>> = std::env::args_os()
@@ -31,13 +34,20 @@ fn main() {
         Ok(a) => doctor(&a.profile),
         Err(e) => Err(e),
     };
-    let code = code.unwrap_or_else(|e| {
-        eprintln!("{e}");
-        2
+    let (code, line) = code.unwrap_or_else(|e| (2, Some(e.message())));
+    // A Host that stops reading can leave a blocking stdout write holding the stdout lock, so the last line and the
+    // flushes run on their own thread and are waited for only a bounded time.
+    let (done, wait) = mpsc::channel();
+    thread::spawn(move || {
+        if let Some(line) = line {
+            eprintln!("{line}");
+        }
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().flush();
+        let _ = done.send(());
     });
-    let _ = std::io::stdout().flush();
-    let _ = std::io::stderr().flush();
-    // Process exit, so the blocked stdin reader thread is never waited for (R6).
+    let _ = wait.recv_timeout(FLUSH_WAIT);
+    // Process exit, so neither the blocked stdin reader nor a blocked stdout write is waited for (R6).
     std::process::exit(code)
 }
 
@@ -53,7 +63,10 @@ fn exe_dir(root: &Path) -> Option<PathBuf> {
     )
 }
 
-fn serve(name: &str) -> Result<i32, StartError> {
+/// Exit code and an optional final stderr line.
+type Finish = (i32, Option<&'static str>);
+
+fn serve(name: &str) -> Result<Finish, StartError> {
     let root = root_from_current_exe()?;
     let dir = exe_dir(&root).ok_or(StartError::RootLayout)?;
     let settings = Settings::load(&root)?;
@@ -63,33 +76,34 @@ fn serve(name: &str) -> Result<i32, StartError> {
         .enable_all()
         .build()
     else {
-        return Ok(1);
+        return Ok((1, None));
     };
     let (end, rec) = runtime.block_on(server::run(
         &settings,
         name,
         profile,
         hint,
-        &SelfJob,
+        Arc::new(SelfJob),
         Launch::Exe(dir),
         tokio::io::stdin(),
         tokio::io::stdout(),
     ));
+    let mut line = None;
     if profile.record {
         let (done, wait) = mpsc::channel();
-        std::thread::spawn(move || {
+        thread::spawn(move || {
             let _ = done.send(record::write(&root, &rec).is_ok());
         });
         if wait.recv_timeout(RECORD_WAIT) != Ok(true) {
-            eprintln!("{WRITE_FAILED_LINE}");
+            line = Some(WRITE_FAILED_LINE);
         }
     }
     // The runtime is never dropped: dropping it would wait for the blocked stdin reader.
     std::mem::forget(runtime);
-    Ok(if end == SessionEnd::Eof { 0 } else { 1 })
+    Ok((if end == SessionEnd::Eof { 0 } else { 1 }, line))
 }
 
-fn doctor(name: &str) -> Result<i32, StartError> {
+fn doctor(name: &str) -> Result<Finish, StartError> {
     let root = root_from_current_exe();
     let settings = root.as_deref().map_err(|e| *e).and_then(Settings::load);
     let profile = settings
@@ -119,5 +133,5 @@ fn doctor(name: &str) -> Result<i32, StartError> {
     };
     let mut out = std::io::stdout().lock();
     let _ = writeln!(out, "{}", doctor::build(&inputs));
-    Ok(0)
+    Ok((0, None))
 }

@@ -5,14 +5,15 @@
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use codemode_gateway::downstream::{Launch, SYNTH_EXE};
 use codemode_gateway::guard::SessionEnd;
-use codemode_gateway::job::{FakeJob, JobError};
-use codemode_gateway::record::{self, HostCategory, JobResult, Revision};
+use codemode_gateway::job::{FakeJob, JobError, JobProvider, UncontainedJob};
+use codemode_gateway::record::{self, HostCategory, JobResult, Record, Revision};
 use codemode_gateway::server;
 use codemode_gateway::settings::{Mode, Settings};
 use codemode_gateway::start::{HINT_VAR, HintResult, StartError};
@@ -193,6 +194,8 @@ impl Drop for Gw {
     }
 }
 
+/// A successful echo from the executable is also the positive containment evidence: serve uses SelfJob, whose check
+/// (IsProcessInJob on the Gateway's own Job handle) must hold the child, or the call fails closed.
 fn echoed(r: &Value) {
     assert_eq!(r["result"]["structuredContent"], json!({"n": 2}), "{r}");
 }
@@ -273,7 +276,7 @@ fn gateway_killed_while_synth_runs() {
     gw.initialize();
     echoed(&gw.call(2));
     assert_eq!(root.synth_pids().len(), 1);
-    // A hard kill with stdin open: only the kill-on-close Job can end synth.
+    // A hard kill with stdin open. synth also ends on its stdin EOF, so this alone does not prove the Job.
     gw.child.kill().unwrap();
     gw.child.wait().unwrap();
     root.assert_synth_gone();
@@ -281,15 +284,68 @@ fn gateway_killed_while_synth_runs() {
 }
 
 #[test]
-fn gateway_killed_during_synth_start() {
+fn gateway_killed_after_observed_child_creation() {
     let root = Root::new("lc-killed-start");
     let mut gw = Gw::serve(&root);
     gw.initialize();
     gw.send(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
         "params": {"name": "synth__echo", "arguments": {}}}));
+    // Killed after the child's creation was observed. Startup may or may not have finished by then; this case does
+    // not claim to cover the interval before negotiation completes.
+    let until = Instant::now() + Duration::from_secs(10);
+    while root.synth_pids().is_empty() {
+        assert!(Instant::now() < until, "synth was never created");
+    }
     gw.child.kill().unwrap();
     gw.child.wait().unwrap();
     root.assert_synth_gone();
+}
+
+#[test]
+fn stopped_stdout_reader_with_stdin_open_still_exits() {
+    let root = Root::new("lc-stdout-stopped");
+    let mut child = root
+        .command(&["serve", "--profile", "cc-h"])
+        .spawn()
+        .unwrap();
+    // stdout is held open and never read; stdin stays open.
+    let _stdout = child.stdout.take().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut send = |v: Value| {
+        writeln!(stdin, "{v}").unwrap();
+        stdin.flush().unwrap();
+    };
+    send(
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+        "protocolVersion": "2025-11-25", "capabilities": {},
+        "clientInfo": {"name": "claude-code", "version": "2.0.0"}}}),
+    );
+    send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    // Each echo answer is about 600 KB, far beyond what the pipe holds unread.
+    let big = "x".repeat(300_000);
+    let sent = Instant::now();
+    for id in [2, 3] {
+        send(json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": "synth__echo", "arguments": {"s": big}}}));
+    }
+    // Gw only for its kill on drop.
+    let mut gw = Gw {
+        child,
+        stdin: None,
+        lines: mpsc::channel().1,
+    };
+    // The guard's 5 s write deadline ends the session; R6 then exits within 5 s.
+    let until = sent + Duration::from_secs(15);
+    let code = loop {
+        if let Some(status) = gw.child.try_wait().unwrap() {
+            break status.code().unwrap();
+        }
+        assert!(Instant::now() < until, "the Gateway did not exit");
+        thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(code, 1);
+    root.assert_synth_gone();
+    drop(stdin);
 }
 
 #[test]
@@ -337,14 +393,15 @@ fn refused_start_writes_one_line_and_nothing_on_stdout() {
     assert!(root.synth_pids().is_empty());
 }
 
-#[tokio::test]
-async fn failed_job_serves_without_synth() {
-    let root = Root::new("lc-no-job");
+/// One H echo call through `server::run` with the given Job provider, then Host EOF.
+async fn one_call(
+    root: &Root,
+    job: Arc<dyn JobProvider + Send + Sync>,
+) -> (SessionEnd, Record, Value) {
     let settings = Settings::parse(SETTINGS.as_bytes()).unwrap();
     let profile = *settings.profile("cc-h").unwrap();
     let (mut host_in, guard_in) = duplex(1 << 20);
     let (guard_out, host_out) = duplex(1 << 20);
-    let job = FakeJob(Err(JobError::Assign));
     let host = async {
         let mut lines = tokio::io::BufReader::new(host_out).lines();
         let mut exchange = async |v: Value| -> Value {
@@ -378,20 +435,47 @@ async fn failed_job_serves_without_synth() {
             "cc-h",
             profile,
             HintResult::Unverified,
-            &job,
+            job,
             Launch::Exe(root.dir.clone()),
             guard_in,
             guard_out,
         ),
         host
     );
+    (end, rec, r)
+}
+
+fn unavailable(r: &Value) {
     assert_eq!(
-        r["result"]["structuredContent"]["codemode"]["error"], "ServerUnavailable",
+        r["result"]["structuredContent"]["codemode"],
+        json!({"error": "ServerUnavailable", "call_state": "not_dispatched"}),
         "{r}"
     );
+}
+
+#[tokio::test]
+async fn failed_job_serves_without_synth() {
+    let root = Root::new("lc-no-job");
+    let (end, rec, r) = one_call(&root, Arc::new(FakeJob(Err(JobError::Assign)))).await;
+    unavailable(&r);
     assert_eq!(end, SessionEnd::Eof);
     assert_eq!(rec.job, JobResult::Failed);
     assert_eq!(rec.synth_revision, Revision::None);
     assert_eq!(rec.codes.server_unavailable, 1);
+    assert!(root.synth_pids().is_empty());
+}
+
+/// Negative control for the containment check: the Job step succeeds, but the started child is not in the Job, so
+/// it is killed and never used.
+#[tokio::test]
+async fn a_child_outside_the_job_fails_closed() {
+    let root = Root::new("lc-uncontained");
+    let (end, rec, r) = one_call(&root, Arc::new(UncontainedJob)).await;
+    unavailable(&r);
+    assert_eq!(end, SessionEnd::Eof);
+    assert_eq!(rec.job, JobResult::Ok);
+    assert_eq!(rec.synth_revision, Revision::None);
+    assert_eq!(rec.codes.server_unavailable, 1);
+    // run's shutdown waited for the killed child.
     assert!(root.synth_pids().is_empty());
 }

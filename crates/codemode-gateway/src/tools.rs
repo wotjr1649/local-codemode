@@ -299,6 +299,17 @@ async fn search(
         })
         .collect();
     items.sort_by(|a, b| a.0.cmp(&b.0));
+    match page(&items, offset) {
+        Some(out) => data_result(out),
+        None => invalid(),
+    }
+}
+
+/// One search page at `offset`; None for a cursor offset outside this freshly matched set (no page could return it).
+fn page(items: &[(String, Value)], offset: usize) -> Option<Value> {
+    if offset > 0 && offset >= items.len() {
+        return None;
+    }
     let page: Vec<Value> = items
         .iter()
         .skip(offset)
@@ -310,7 +321,7 @@ async fn search(
     if offset + PAGE < items.len() {
         out.insert("next_cursor".into(), json!((offset + PAGE).to_string()));
     }
-    data_result(Value::Object(out))
+    Some(Value::Object(out))
 }
 
 async fn definition(
@@ -379,6 +390,22 @@ mod tests {
         // Control characters do not count toward the cap.
         let padded = format!("{}\u{1}", "x".repeat(TEXT_CHARS));
         assert_eq!(sanitize(&padded), "x".repeat(TEXT_CHARS));
+    }
+
+    #[test]
+    fn cursor_offset_must_be_inside_the_matched_set() {
+        let items = |n: usize| -> Vec<(String, Value)> {
+            (0..n).map(|i| (format!("t{i:02}"), json!(i))).collect()
+        };
+        assert_eq!(page(&items(0), 0), Some(json!({"items": []})));
+        assert_eq!(page(&items(15), 20), None);
+        assert_eq!(page(&items(20), 20), None);
+        let p = page(&items(21), 20).unwrap();
+        assert_eq!(p, json!({"items": [20]}));
+        let p = page(&items(41), 0).unwrap();
+        assert_eq!(p["next_cursor"], "20");
+        assert_eq!(p["items"].as_array().unwrap().len(), 20);
+        assert_eq!(page(&items(41), 40).unwrap(), json!({"items": [40]}));
     }
 
     #[test]
