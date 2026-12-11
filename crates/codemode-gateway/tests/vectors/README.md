@@ -3,7 +3,7 @@
 Status: R9 steps 1–5 done: the owner approved these vectors on 2026-12-11 after an independent static review, and
 section 7 records the SHA-256 of each approved file. `tests/generations.rs` verifies that list before reading any vector.
 
-Every expected value comes from the approved spec (`docs/changes/m2-synthetic-gateway/spec.md`, R3–R9), the pinned
+Every expected value comes from the approved spec (`docs/changes/archive/m2-synthetic-gateway/spec.md`, R3–R9), the pinned
 schemas and the owner decisions recorded in section 5. No vector was produced by running the Gateway.
 
 ## 1. Pinned official schema (R9 step 1)
