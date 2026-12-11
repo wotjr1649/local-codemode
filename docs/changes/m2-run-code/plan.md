@@ -1,6 +1,6 @@
 # Plan: M2 synthetic Gateway, second change (run_code relay, IPC version and regate)
 
-Status: draft
+Status: approved 2026-12-11 by owner (chat); sha256 ca7bf066e64de775f2d6a32b139a1dac3341d2218cff58eff4fbf38d9d14cd3f
 
 ## Goal
 
