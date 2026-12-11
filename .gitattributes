@@ -10,3 +10,4 @@ CLAUDE.md text eol=lf
 docs/conversations/** -text
 docs/changes/** -text
 docs/specs/** -text
+crates/codemode-gateway/tests/vectors/** -text

@@ -1,0 +1,216 @@
+{
+  "name": "h-legacy-scripted-peer",
+  "purpose": "Legacy scripted peer: a downstream JSON-RPC error behind an H tools/list stays a JSON-RPC error with its code (-32002 mapped for 2026-07-28), a fixed message and no call_state; a legacy wrapped task reply is UnsupportedFeature with no follow-up.",
+  "host_revision": "2026-07-28",
+  "synth": {
+    "kind": "scripted",
+    "revision": "2025-11-25",
+    "on": {
+      "server/discover": [
+        [
+          {
+            "jsonrpc": "2.0",
+            "id": "$id",
+            "error": {
+              "code": -32601,
+              "message": "Method not found"
+            }
+          }
+        ]
+      ],
+      "initialize": [
+        [
+          {
+            "jsonrpc": "2.0",
+            "id": "$id",
+            "result": {
+              "protocolVersion": "2025-11-25",
+              "capabilities": {
+                "tools": {}
+              },
+              "serverInfo": {
+                "name": "scripted",
+                "version": "1"
+              }
+            }
+          }
+        ]
+      ],
+      "tools/list": [
+        [
+          {
+            "jsonrpc": "2.0",
+            "id": "$id",
+            "error": {
+              "code": -32603,
+              "message": "SYNTH-CANARY-RPC",
+              "data": "SYNTH-CANARY-RPC"
+            }
+          }
+        ],
+        [
+          {
+            "jsonrpc": "2.0",
+            "id": "$id",
+            "error": {
+              "code": -32002,
+              "message": "SYNTH-CANARY-RPC"
+            }
+          }
+        ]
+      ],
+      "tools/call": [
+        [
+          {
+            "jsonrpc": "2.0",
+            "id": "$id",
+            "result": {
+              "task": {
+                "taskId": "synth-task",
+                "status": "working",
+                "createdAt": "2026-01-01T00:00:00Z",
+                "lastUpdatedAt": "2026-01-01T00:00:00Z",
+                "ttl": 60000,
+                "pollInterval": 1000
+              }
+            }
+          }
+        ]
+      ]
+    }
+  },
+  "profile": {
+    "mode": "H",
+    "host": "claude-code",
+    "record": false,
+    "servers": [
+      {
+        "server_id": "synth",
+        "allow": [
+          "echo"
+        ]
+      }
+    ]
+  },
+  "host": [
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/list",
+        "params": {
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {
+              "name": "claude-code",
+              "version": "1.0.0"
+            }
+          }
+        }
+      }
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/list",
+        "params": {
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {
+              "name": "claude-code",
+              "version": "1.0.0"
+            }
+          }
+        }
+      }
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+          "name": "synth__echo",
+          "arguments": {},
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {
+              "name": "claude-code",
+              "version": "1.0.0"
+            }
+          }
+        }
+      }
+    }
+  ],
+  "expected": {
+    "responses": [
+      {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "error": {
+          "code": -32603,
+          "message": "downstream error",
+          "data": {
+            "codemode": {
+              "error": "DownstreamError"
+            }
+          }
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "error": {
+          "code": -32602,
+          "message": "downstream error",
+          "data": {
+            "codemode": {
+              "error": "DownstreamError"
+            }
+          }
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "result": {
+          "resultType": "complete",
+          "content": [
+            {
+              "type": "text",
+              "text": "The Gateway does not support this feature."
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "codemode": {
+              "error": "UnsupportedFeature",
+              "call_state": "response_received"
+            }
+          },
+          "_meta": {
+            "io.github.wotjr1649.local-codemode/origin": "gateway"
+          }
+        }
+      }
+    ],
+    "no_response": [],
+    "downstream_sends": {
+      "tools/list": 2,
+      "tools/call": 1,
+      "notifications/cancelled": 0
+    },
+    "synth_starts": 1,
+    "record": {
+      "host_revision": "2026-07-28",
+      "synth_revision": "2025-11-25",
+      "late_replies": 0,
+      "unexpressible_tools": 0
+    }
+  }
+}

@@ -1,0 +1,330 @@
+{
+  "name": "g-list-downstream-error",
+  "purpose": "G list with 2026-07-28 hints; a successful search, then a downstream JSON-RPC error on the same route (no stale fallback) and on definition lookup, each a DownstreamError result without call_state.",
+  "host_revision": "2026-07-28",
+  "synth": {
+    "kind": "scripted",
+    "revision": "2025-11-25",
+    "on": {
+      "server/discover": [
+        [
+          {
+            "jsonrpc": "2.0",
+            "id": "$id",
+            "error": {
+              "code": -32601,
+              "message": "Method not found"
+            }
+          }
+        ]
+      ],
+      "initialize": [
+        [
+          {
+            "jsonrpc": "2.0",
+            "id": "$id",
+            "result": {
+              "protocolVersion": "2025-11-25",
+              "capabilities": {
+                "tools": {}
+              },
+              "serverInfo": {
+                "name": "scripted",
+                "version": "1"
+              }
+            }
+          }
+        ]
+      ],
+      "tools/list": [
+        [
+          {
+            "jsonrpc": "2.0",
+            "id": "$id",
+            "result": {
+              "tools": [
+                {
+                  "name": "echo",
+                  "description": "Echo.",
+                  "inputSchema": {
+                    "type": "object"
+                  }
+                }
+              ]
+            }
+          }
+        ],
+        [
+          {
+            "jsonrpc": "2.0",
+            "id": "$id",
+            "error": {
+              "code": -32603,
+              "message": "SYNTH-CANARY-RPC",
+              "data": "SYNTH-CANARY-RPC"
+            }
+          }
+        ],
+        [
+          {
+            "jsonrpc": "2.0",
+            "id": "$id",
+            "error": {
+              "code": -32000,
+              "message": "SYNTH-CANARY-RPC"
+            }
+          }
+        ]
+      ]
+    }
+  },
+  "profile": {
+    "mode": "G",
+    "host": "claude-code",
+    "record": false,
+    "servers": [
+      {
+        "server_id": "synth",
+        "allow": [
+          "echo"
+        ]
+      }
+    ]
+  },
+  "host": [
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/list",
+        "params": {
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {
+              "name": "claude-code",
+              "version": "1.0.0"
+            }
+          }
+        }
+      }
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+          "name": "search_tools",
+          "arguments": {
+            "query": "echo"
+          },
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {
+              "name": "claude-code",
+              "version": "1.0.0"
+            }
+          }
+        }
+      }
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+          "name": "search_tools",
+          "arguments": {
+            "query": "echo"
+          },
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {
+              "name": "claude-code",
+              "version": "1.0.0"
+            }
+          }
+        }
+      }
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": {
+          "name": "get_tool_definition",
+          "arguments": {
+            "server_id": "synth",
+            "tool_id": "echo"
+          },
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {
+              "name": "claude-code",
+              "version": "1.0.0"
+            }
+          }
+        }
+      }
+    }
+  ],
+  "expected": {
+    "responses": [
+      {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "resultType": "complete",
+          "tools": [
+            {
+              "name": "search_tools",
+              "description": "Searches the allowed tools by tool_id, title and description (case-insensitive), 20 per page.",
+              "inputSchema": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 256
+                  },
+                  "cursor": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "query"
+                ],
+                "additionalProperties": false
+              }
+            },
+            {
+              "name": "get_tool_definition",
+              "description": "Returns the definition of one allowed tool.",
+              "inputSchema": {
+                "type": "object",
+                "properties": {
+                  "server_id": {
+                    "type": "string"
+                  },
+                  "tool_id": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "server_id",
+                  "tool_id"
+                ],
+                "additionalProperties": false
+              }
+            },
+            {
+              "name": "run_code",
+              "description": "Runs code over the allowed tools. Not available in this version.",
+              "inputSchema": {
+                "type": "object",
+                "properties": {
+                  "code": {
+                    "type": "string"
+                  },
+                  "input": {}
+                },
+                "required": [
+                  "code"
+                ],
+                "additionalProperties": false
+              }
+            }
+          ],
+          "ttlMs": 0,
+          "cacheScope": "private"
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "result": {
+          "resultType": "complete",
+          "content": [
+            {
+              "type": "text",
+              "text": "{\"items\":[{\"description\":\"Echo.\",\"server_id\":\"synth\",\"tool_id\":\"echo\"}]}"
+            }
+          ],
+          "isError": false,
+          "structuredContent": {
+            "items": [
+              {
+                "server_id": "synth",
+                "tool_id": "echo",
+                "description": "Echo."
+              }
+            ]
+          }
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "result": {
+          "resultType": "complete",
+          "content": [
+            {
+              "type": "text",
+              "text": "The tool server returned an error."
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "codemode": {
+              "error": "DownstreamError"
+            }
+          },
+          "_meta": {
+            "io.github.wotjr1649.local-codemode/origin": "gateway"
+          }
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 4,
+        "result": {
+          "resultType": "complete",
+          "content": [
+            {
+              "type": "text",
+              "text": "The tool server returned an error."
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "codemode": {
+              "error": "DownstreamError"
+            }
+          },
+          "_meta": {
+            "io.github.wotjr1649.local-codemode/origin": "gateway"
+          }
+        }
+      }
+    ],
+    "no_response": [],
+    "downstream_sends": {
+      "tools/list": 3,
+      "tools/call": 0,
+      "notifications/cancelled": 0
+    },
+    "synth_starts": 1,
+    "record": {
+      "host_revision": "2026-07-28",
+      "synth_revision": "2025-11-25",
+      "late_replies": 0,
+      "unexpressible_tools": 0
+    }
+  }
+}

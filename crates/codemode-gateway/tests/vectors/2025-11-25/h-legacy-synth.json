@@ -1,0 +1,593 @@
+{
+  "name": "h-legacy-synth",
+  "purpose": "H list and calls, 2025-11-25 Host over a --legacy-only synth: pass-through (scalar as the legacy wire carries it), legacy fixed tool errors, absent vs null arguments, every H denial, malformed tools/call and tools/list.",
+  "host_revision": "2025-11-25",
+  "synth": {
+    "kind": "legacy-only"
+  },
+  "profile": {
+    "mode": "H",
+    "host": "claude-code",
+    "record": false,
+    "servers": [
+      {
+        "server_id": "synth",
+        "allow": [
+          "annotated",
+          "blocks",
+          "echo",
+          "fail",
+          "input-required",
+          "scalar",
+          "task"
+        ]
+      }
+    ]
+  },
+  "host": [
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 0,
+        "method": "initialize",
+        "params": {
+          "protocolVersion": "2025-11-25",
+          "capabilities": {},
+          "clientInfo": {
+            "name": "claude-code",
+            "version": "1.0.0"
+          }
+        }
+      }
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "method": "notifications/initialized"
+      }
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/list"
+      }
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+          "name": "synth__echo",
+          "arguments": {
+            "a": 1,
+            "b": [
+              true,
+              null
+            ],
+            "c": "é"
+          }
+        }
+      }
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+          "name": "synth__blocks",
+          "arguments": {}
+        }
+      }
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": {
+          "name": "synth__fail",
+          "arguments": {}
+        }
+      }
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "tools/call",
+        "params": {
+          "name": "synth__scalar",
+          "arguments": {}
+        }
+      }
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 6,
+        "method": "tools/call",
+        "params": {
+          "name": "synth__input-required",
+          "arguments": {}
+        }
+      }
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "tools/call",
+        "params": {
+          "name": "synth__task",
+          "arguments": {}
+        }
+      }
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 8,
+        "method": "tools/call",
+        "params": {
+          "name": "synth__annotated",
+          "arguments": {}
+        }
+      }
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 9,
+        "method": "tools/call",
+        "params": {
+          "name": "search_tools",
+          "arguments": {
+            "query": "echo"
+          }
+        }
+      }
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 10,
+        "method": "tools/call",
+        "params": {
+          "name": "synth__rpc-error",
+          "arguments": {}
+        }
+      }
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 11,
+        "method": "tools/call",
+        "params": {
+          "name": "synth__no-such-tool",
+          "arguments": {}
+        }
+      }
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 12,
+        "method": "tools/call",
+        "params": {
+          "name": "other__echo",
+          "arguments": {}
+        }
+      }
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 13,
+        "method": "tools/call",
+        "params": {
+          "name": "echo",
+          "arguments": {}
+        }
+      }
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 14,
+        "method": "tools/call",
+        "params": {
+          "name": "synth__echo",
+          "arguments": [
+            1
+          ]
+        }
+      }
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 15,
+        "method": "tools/call",
+        "params": {
+          "name": "synth__echo",
+          "arguments": null
+        }
+      }
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 16,
+        "method": "tools/call",
+        "params": {
+          "name": "search_tools",
+          "arguments": [
+            1
+          ]
+        }
+      }
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 17,
+        "method": "tools/call",
+        "params": {
+          "name": "synth__echo"
+        }
+      }
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 18,
+        "method": "tools/list",
+        "params": [
+          1
+        ]
+      }
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 19,
+        "method": "tools/list",
+        "params": {
+          "cursor": null
+        }
+      }
+    }
+  ],
+  "expected": {
+    "responses": [
+      {
+        "jsonrpc": "2.0",
+        "id": 0,
+        "result": {
+          "protocolVersion": "2025-11-25",
+          "capabilities": {
+            "tools": {
+              "listChanged": false
+            }
+          },
+          "serverInfo": {
+            "name": "codemode-gateway",
+            "version": "0.1.0"
+          }
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "tools": [
+            {
+              "name": "synth__echo",
+              "description": "Returns the arguments as JSON text and as structuredContent.",
+              "inputSchema": {
+                "type": "object"
+              }
+            },
+            {
+              "name": "synth__annotated",
+              "description": "As echo, annotated readOnlyHint.",
+              "inputSchema": {
+                "type": "object"
+              }
+            },
+            {
+              "name": "synth__blocks",
+              "description": "Returns text, image, audio, resource link and embedded resource blocks.",
+              "inputSchema": {
+                "type": "object",
+                "additionalProperties": false
+              }
+            },
+            {
+              "name": "synth__fail",
+              "description": "Returns a tool error.",
+              "inputSchema": {
+                "type": "object",
+                "additionalProperties": false
+              }
+            },
+            {
+              "name": "synth__scalar",
+              "description": "Returns a number as structuredContent.",
+              "inputSchema": {
+                "type": "object",
+                "additionalProperties": false
+              }
+            },
+            {
+              "name": "synth__input-required",
+              "description": "Answers with an additional-input reply (2026-07-28).",
+              "inputSchema": {
+                "type": "object",
+                "additionalProperties": false
+              }
+            },
+            {
+              "name": "synth__task",
+              "description": "Answers with a task reply (2026-07-28).",
+              "inputSchema": {
+                "type": "object",
+                "additionalProperties": false
+              }
+            }
+          ]
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\"a\":1,\"b\":[true,null],\"c\":\"é\"}"
+            }
+          ],
+          "isError": false,
+          "structuredContent": {
+            "a": 1,
+            "b": [
+              true,
+              null
+            ],
+            "c": "é"
+          }
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "synth blocks",
+              "_meta": {
+                "synth/block": "text"
+              }
+            },
+            {
+              "type": "image",
+              "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==",
+              "mimeType": "image/png",
+              "_meta": {
+                "synth/block": "image"
+              }
+            },
+            {
+              "type": "audio",
+              "data": "UklGRiYAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQIAAACAgA==",
+              "mimeType": "audio/wav",
+              "_meta": {
+                "synth/block": "audio"
+              }
+            },
+            {
+              "type": "resource_link",
+              "uri": "synth://blocks/link",
+              "name": "link",
+              "mimeType": "text/plain",
+              "_meta": {
+                "synth/block": "resource_link"
+              }
+            },
+            {
+              "type": "resource",
+              "resource": {
+                "uri": "synth://blocks/embedded",
+                "mimeType": "text/plain",
+                "text": "embedded"
+              },
+              "_meta": {
+                "synth/block": "resource"
+              }
+            }
+          ],
+          "isError": false
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 4,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "synth fail"
+            }
+          ],
+          "isError": true
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 5,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "42"
+            }
+          ],
+          "isError": false
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 6,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "not available under MCP revision 2025-11-25"
+            }
+          ],
+          "isError": true
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 7,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "not available under MCP revision 2025-11-25"
+            }
+          ],
+          "isError": true
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 8,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{}"
+            }
+          ],
+          "isError": false,
+          "structuredContent": {}
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 9,
+        "error": {
+          "code": -32602,
+          "message": "unknown tool"
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 10,
+        "error": {
+          "code": -32602,
+          "message": "unknown tool"
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 11,
+        "error": {
+          "code": -32602,
+          "message": "unknown tool"
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 12,
+        "error": {
+          "code": -32602,
+          "message": "unknown tool"
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 13,
+        "error": {
+          "code": -32602,
+          "message": "unknown tool"
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 14,
+        "error": {
+          "code": -32602,
+          "message": "invalid arguments"
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 15,
+        "error": {
+          "code": -32602,
+          "message": "invalid arguments"
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 16,
+        "error": {
+          "code": -32602,
+          "message": "invalid arguments"
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 17,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{}"
+            }
+          ],
+          "isError": false,
+          "structuredContent": {}
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 18,
+        "error": {
+          "code": -32602,
+          "message": "invalid arguments"
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 19,
+        "error": {
+          "code": -32602,
+          "message": "invalid arguments"
+        }
+      }
+    ],
+    "no_response": [],
+    "downstream_sends": {
+      "tools/list": 1,
+      "tools/call": 8,
+      "notifications/cancelled": 0
+    },
+    "synth_starts": 1,
+    "record": {
+      "host_revision": "2025-11-25",
+      "synth_revision": "2025-11-25",
+      "late_replies": 0,
+      "unexpressible_tools": 0
+    }
+  }
+}

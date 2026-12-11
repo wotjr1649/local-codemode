@@ -10,6 +10,7 @@ Lasting contracts live in docs/specs/, one flat file per contract.
 | Crates, dependencies, Git, evidence | [workspace](docs/specs/workspace.md) |
 | Windows isolation, gate rows, regate | [native-gate](docs/specs/native-gate.md), [conformance](docs/specs/conformance.md), [regate](docs/specs/regate.md) |
 | `run-code`, Broker, IPC | [run-code](docs/specs/run-code.md), [ipc-protocol](docs/specs/ipc-protocol.md); Gateway and Broker design input for M2 and later: [gateway](docs/specs/gateway.md) |
+| Gateway (`crates/codemode-gateway`), synth server, MCP surface | [gateway](docs/specs/gateway.md) (§10 binds the implemented part), [workspace](docs/specs/workspace.md) |
 | Scope, stages, decisions | [product](docs/specs/product.md), [decisions](docs/specs/decisions.md) |
 
 ## Commands
@@ -20,6 +21,15 @@ Use pwsh 7. After Rust, Cargo or `.cargo` changes, each must exit 0 (Native conf
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace --no-fail-fast
+```
+
+After changes under `crates/codemode-gateway`, run the same three for the Gateway workspace (its own lock and target; see [workspace](docs/specs/workspace.md)), each exiting 0:
+
+```text
+$gw = @('--manifest-path','crates/codemode-gateway/Cargo.toml','--target','x86_64-pc-windows-msvc','--target-dir','target/gateway')
+cargo fmt --manifest-path crates/codemode-gateway/Cargo.toml --all -- --check
+cargo clippy --locked @gw --workspace --all-targets -- -D warnings
+cargo test --locked @gw --workspace --no-fail-fast
 ```
 
 Healthy output looks like this (illustrative, counts vary):

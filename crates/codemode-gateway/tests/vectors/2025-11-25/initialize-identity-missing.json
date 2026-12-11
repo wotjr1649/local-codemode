@@ -1,0 +1,59 @@
+{
+  "name": "initialize-identity-missing",
+  "purpose": "A 2025-11-25 initialize without the required clientInfo is refused.",
+  "host_revision": "2025-11-25",
+  "synth": {
+    "kind": "normal"
+  },
+  "profile": {
+    "mode": "H",
+    "host": "codex",
+    "record": false,
+    "servers": [
+      {
+        "server_id": "synth",
+        "allow": [
+          "echo"
+        ]
+      }
+    ]
+  },
+  "host": [
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 0,
+        "method": "initialize",
+        "params": {
+          "protocolVersion": "2025-11-25",
+          "capabilities": {}
+        }
+      }
+    }
+  ],
+  "expected": {
+    "responses": [
+      {
+        "jsonrpc": "2.0",
+        "id": 0,
+        "error": {
+          "code": -32602,
+          "message": "client identity does not match this Gateway profile"
+        }
+      }
+    ],
+    "no_response": [],
+    "downstream_sends": {
+      "tools/list": 0,
+      "tools/call": 0,
+      "notifications/cancelled": 0
+    },
+    "synth_starts": 0,
+    "record": {
+      "host_revision": "none",
+      "synth_revision": "none",
+      "late_replies": 0,
+      "unexpressible_tools": 0
+    }
+  }
+}
