@@ -6,6 +6,7 @@ use std::io::{self, Read, Write};
 
 use crate::ErrorCode;
 use crate::limits::MAX_DEPTH;
+use crate::message::{Limit, LimitKind};
 
 /// 파싱한 JSON 값. 객체는 원래 순서를 유지하고, 숫자는 정밀도를 잃지 않도록 검증한 원문을 보존한다.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -106,6 +107,10 @@ pub struct FrameReader<R> {
     max_frame: u32,
     remaining: u64,
     failed: Option<WireError>,
+    /// Bytes actually read from `inner`; a refused body is never read.
+    read: u64,
+    /// Declared length of the frame refused by its header.
+    refused: Option<u32>,
 }
 
 impl<R: Read> FrameReader<R> {
@@ -115,7 +120,25 @@ impl<R: Read> FrameReader<R> {
             max_frame,
             remaining: max_total,
             failed: None,
+            read: 0,
+            refused: None,
         }
+    }
+
+    pub fn bytes_read(&self) -> u64 {
+        self.read
+    }
+
+    /// The R4 limit detail of a header refusal, named for the Worker output channel this reader guards: the declared
+    /// frame length, or the declared budget charge (bytes read so far plus the refused body length).
+    pub fn limit(&self) -> Option<Limit> {
+        let len = u64::from(self.refused?);
+        let (kind, observed) = match self.failed? {
+            WireError::FrameTooLarge => (LimitKind::WorkerFrameBytes, len),
+            WireError::BudgetExceeded => (LimitKind::WorkerStdoutDeclaredBytes, self.read + len),
+            _ => return None,
+        };
+        Some(Limit { kind, observed })
     }
 
     /// 프레임 경계의 EOF는 `Ok(None)`, 잘린 헤더/본문은 `Truncated`.
@@ -138,28 +161,41 @@ impl<R: Read> FrameReader<R> {
             match self.inner.read(&mut header[got..]) {
                 Ok(0) if got == 0 => return Ok(None),
                 Ok(0) => return Err(WireError::Truncated),
-                Ok(n) => got += n,
+                Ok(n) => {
+                    got += n;
+                    self.read += n as u64;
+                }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(e) => return Err(WireError::Io(e.kind())),
             }
         }
         let len = u32::from_be_bytes(header);
         if len > self.max_frame {
+            self.refused = Some(len);
             return Err(WireError::FrameTooLarge);
         }
         let cost = 4 + u64::from(len);
         if cost > self.remaining {
+            self.refused = Some(len);
             return Err(WireError::BudgetExceeded);
         }
         self.remaining -= cost;
         let mut body = vec![0; len as usize];
-        self.inner.read_exact(&mut body).map_err(|e| {
-            if e.kind() == io::ErrorKind::UnexpectedEof {
-                WireError::Truncated
-            } else {
-                WireError::Io(e.kind())
+        let mut got = 0;
+        while got < body.len() {
+            match self.inner.read(&mut body[got..]) {
+                Ok(0) => return Err(WireError::Truncated),
+                Ok(n) => {
+                    got += n;
+                    self.read += n as u64;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                    return Err(WireError::Truncated);
+                }
+                Err(e) => return Err(WireError::Io(e.kind())),
             }
-        })?;
+        }
         Ok(Some(body))
     }
 }
@@ -461,4 +497,62 @@ fn write_string(text: &str, out: &mut String) {
         }
     }
     out.push('"');
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// m2-run-code spec R4: a valid header whose declared cost exceeds the remaining budget is refused before any body
+    /// byte is read (none is supplied); the detail is the declared charge, kept apart from the bytes read.
+    #[test]
+    fn declared_cost_refusal_reads_no_body() {
+        let mut wire = Vec::new();
+        write_frame(&mut wire, b"[1]", 1024).unwrap();
+        wire.extend(100u32.to_be_bytes());
+        let mut r = FrameReader::new(io::Cursor::new(wire), 1024, 10);
+        assert_eq!(r.read_frame(), Ok(Some(b"[1]".to_vec())));
+        assert_eq!(r.limit(), None);
+        assert_eq!(r.read_frame(), Err(WireError::BudgetExceeded));
+        assert_eq!(r.bytes_read(), 7 + 4);
+        assert_eq!(
+            r.limit(),
+            Some(Limit {
+                kind: LimitKind::WorkerStdoutDeclaredBytes,
+                observed: 7 + 4 + 100,
+            })
+        );
+        // A header over the frame cap reports its declared length, not received bytes.
+        let mut r = FrameReader::new(io::Cursor::new(2000u32.to_be_bytes()), 1024, u64::MAX);
+        assert_eq!(r.read_frame(), Err(WireError::FrameTooLarge));
+        assert_eq!(
+            r.limit(),
+            Some(Limit {
+                kind: LimitKind::WorkerFrameBytes,
+                observed: 2000,
+            })
+        );
+    }
+
+    /// Review F2: body bytes consumed before EOF or an I/O error count as read; the failure stays sticky.
+    #[test]
+    fn partial_body_reads_are_counted() {
+        let mut wire = 100u32.to_be_bytes().to_vec();
+        wire.extend(b"abc");
+        let mut r = FrameReader::new(io::Cursor::new(wire.clone()), 1024, u64::MAX);
+        assert_eq!(r.read_frame(), Err(WireError::Truncated));
+        assert_eq!(r.bytes_read(), 4 + 3);
+        assert_eq!(r.read_frame(), Err(WireError::Truncated));
+
+        struct Fails;
+        impl Read for Fails {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::TimedOut.into())
+            }
+        }
+        let mut r = FrameReader::new(io::Cursor::new(wire).chain(Fails), 1024, u64::MAX);
+        assert_eq!(r.read_frame(), Err(WireError::Io(io::ErrorKind::TimedOut)));
+        assert_eq!(r.bytes_read(), 4 + 3);
+        assert_eq!(r.limit(), None);
+    }
 }

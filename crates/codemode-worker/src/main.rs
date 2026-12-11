@@ -482,6 +482,7 @@ fn body(code: ErrorCode, stage: Stage, message: &str) -> ErrorBody {
         code,
         stage,
         message: message.to_owned(),
+        limit: None,
     }
 }
 

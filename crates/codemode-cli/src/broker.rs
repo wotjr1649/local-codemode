@@ -5,6 +5,7 @@ use std::fs::OpenOptions;
 use std::io::{self, Read};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
+use std::time::Duration;
 
 use codemode_protocol::{CallOutcome, Json, parse};
 use codemode_sandbox::Broker;
@@ -142,12 +143,20 @@ fn mock(arguments: &Json) -> CallOutcome {
 pub struct MockBroker(pub Registration);
 
 impl Broker for MockBroker {
+    const FORWARDS: bool = false;
+
     fn authorize(&self, server_id: &str, tool_id: &str) -> bool {
         authorize(&self.0, server_id, tool_id)
     }
 
-    fn dispatch(&mut self, _server_id: &str, _tool_id: &str, arguments: &Json) -> CallOutcome {
-        mock(arguments)
+    fn dispatch(
+        &mut self,
+        _server_id: &str,
+        _tool_id: &str,
+        arguments: &Json,
+        _remaining: Duration,
+    ) -> Option<CallOutcome> {
+        Some(mock(arguments))
     }
 }
 

@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 
 use crate::codec::WireError;
 use crate::message::{
-    CallOutcome, CancelReason, Envelope, ErrorBody, Message, Output, Payload, ProfileId, RunId,
-    Side, Stage, encode,
+    CallOutcome, CancelReason, Envelope, ErrorBody, Limit, LimitKind, Message, Output, Payload,
+    ProfileId, RunId, Side, Stage, encode,
 };
 use crate::{ErrorCode, limits};
 
@@ -111,6 +111,8 @@ impl Phase {
 
 struct Call {
     state: CallState,
+    /// Internal `forwarded` state (m2-run-code spec R6): dispatched to a relay that may still report not_dispatched.
+    forwarded: bool,
     done: bool,
     rpc_error_code: Option<i64>,
     error: Option<ErrorBody>,
@@ -174,10 +176,20 @@ impl HostSession {
 
     fn violate(&mut self, e: WireError) {
         let stage = self.phase.stage();
+        let limit = match e {
+            WireError::Limit("tool calls") => {
+                Some((LimitKind::ToolCalls, u64::from(self.next_call) + 1))
+            }
+            WireError::Limit("bridge bytes") => {
+                Some((LimitKind::BridgeBytes, self.bridge_bytes as u64))
+            }
+            _ => None,
+        };
         self.error.get_or_insert(ErrorBody {
             code: e.code(),
             stage,
             message: e.to_string(),
+            limit: limit.map(|(kind, observed)| Limit { kind, observed }),
         });
         self.violated = true;
         self.stop();
@@ -222,6 +234,10 @@ impl HostSession {
                 if call_id >= self.profile.tool_calls {
                     return Err(WireError::Limit("tool calls"));
                 }
+                // One in flight (m2-run-code spec R4, decision 7).
+                if self.calls.values().any(|call| !call.done) {
+                    return Err(WireError::Order("call in flight"));
+                }
                 if self.cancel.is_some() {
                     self.next_call += 1;
                     return Ok(());
@@ -230,6 +246,7 @@ impl HostSession {
                     call_id,
                     Call {
                         state: CallState::NotDispatched,
+                        forwarded: false,
                         done: false,
                         rpc_error_code: None,
                         error: None,
@@ -287,6 +304,16 @@ impl HostSession {
 
     /// Broker가 실제 전송을 시작하기 직전에 부른다. 중지 단계에서는 새 전송을 허용하지 않는다.
     pub fn mark_dispatched(&mut self, call_id: u32) -> Result<(), WireError> {
+        self.mark(call_id, false)
+    }
+
+    /// Called right before a forwarding Broker writes the call to its relay (m2-run-code spec R6). Unlike a dispatched
+    /// call, a forwarded call may still complete as not_dispatched, which only the relay peer can know.
+    pub fn mark_forwarded(&mut self, call_id: u32) -> Result<(), WireError> {
+        self.mark(call_id, true)
+    }
+
+    fn mark(&mut self, call_id: u32, forwarded: bool) -> Result<(), WireError> {
         match self.calls.get_mut(&call_id) {
             Some(call)
                 if self.phase == Phase::Running
@@ -294,6 +321,7 @@ impl HostSession {
                     && call.state == CallState::NotDispatched =>
             {
                 call.state = CallState::Dispatched;
+                call.forwarded = forwarded;
                 Ok(())
             }
             _ => Err(WireError::Order("dispatch")),
@@ -315,8 +343,9 @@ impl HostSession {
             return Err(WireError::Order("duplicate completion"));
         }
         let undispatched = call.state == CallState::NotDispatched;
+        let forwarded = call.forwarded;
         let (state, rpc_error_code, error) = match &outcome {
-            CallOutcome::NotDispatched(_) if !undispatched => {
+            CallOutcome::NotDispatched(_) if !undispatched && !forwarded => {
                 return Err(WireError::Order("dispatched call reported not_dispatched"));
             }
             CallOutcome::OutcomeUnknown(_) if undispatched => {
@@ -332,6 +361,9 @@ impl HostSession {
             }
             CallOutcome::RpcError { code, .. } => (CallState::ResponseReceived, Some(*code), None),
             CallOutcome::Response(_) => (CallState::ResponseReceived, None, None),
+            CallOutcome::ResponseError(body) => {
+                (CallState::ResponseReceived, None, Some(body.clone()))
+            }
         };
         let frame = if self.phase == Phase::Running {
             Some(self.encode_next(Message::ToolResult { call_id, outcome })?)
@@ -341,6 +373,7 @@ impl HostSession {
         if let Some(call) = self.calls.get_mut(&call_id) {
             *call = Call {
                 state,
+                forwarded,
                 done: true,
                 rpc_error_code,
                 error,
@@ -375,6 +408,15 @@ impl HostSession {
         Ok(frame)
     }
 
+    /// Records the run's stop cause (m2-run-code spec R10) when a Cancel frame can no longer be produced, such as after
+    /// a terminal message. A cause recorded earlier, an earlier failure and the closed message acceptance are kept.
+    pub fn stopped(&mut self, reason: CancelReason) {
+        if self.started && self.error.is_none() {
+            self.cancel.get_or_insert(reason);
+        }
+        self.stop();
+    }
+
     /// Host 쪽 실패(probe·정책·감독 등). 다른 원인보다 먼저 일어났고 Start 전이면 rejected로 끝난다.
     pub fn fail(&mut self, error: ErrorBody) {
         if self.error.is_none() {
@@ -393,6 +435,7 @@ impl HostSession {
                 code: ErrorCode::WorkerTerminated,
                 stage,
                 message: "channel closed before a terminal message".to_owned(),
+                limit: None,
             });
         }
         self.phase = Phase::Closed;
@@ -416,6 +459,18 @@ impl HostSession {
         let stage = self.phase.stage();
         let (status, error, output) = match (self.cancel, self.error, self.output) {
             (Some(CancelReason::Deadline), error, _) => (RunStatus::TimedOut, error, None),
+            // m2-run-code spec R10: a violation stop fails the run with the recorded protocol cause.
+            (Some(CancelReason::Violation), error, _) => (
+                RunStatus::Failed,
+                error.or_else(|| {
+                    Some(host_error(
+                        ErrorCode::VerificationFailed,
+                        stage,
+                        "relay violation",
+                    ))
+                }),
+                None,
+            ),
             (Some(_), error, _) => (RunStatus::Cancelled, error, None),
             (None, Some(error), _) if self.rejected => (RunStatus::Rejected, Some(error), None),
             (None, Some(error), _) => (RunStatus::Failed, Some(error), None),
@@ -470,5 +525,127 @@ fn host_error(code: ErrorCode, stage: Stage, message: &str) -> ErrorBody {
         code,
         stage,
         message: message.to_owned(),
+        limit: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codec::{Json, parse};
+
+    const RUN: &str = "0123456789abcdef0123456789abcdef";
+
+    /// A P0 session past Start whose Worker has issued call 0.
+    fn issued() -> HostSession {
+        let run_id = RunId::parse(RUN).unwrap();
+        let mut s = HostSession::new(run_id.clone(), Profile::P0);
+        let envelope = |seq, message| Envelope {
+            run_id: run_id.clone(),
+            seq,
+            message,
+        };
+        let hello = Message::Hello {
+            worker_build_id: "w".into(),
+        };
+        s.receive(envelope(0, hello)).unwrap();
+        s.mark_ready().unwrap();
+        let code = Payload::Javascript {
+            code: "1".into(),
+            input: Json::Null,
+        };
+        s.start(code).unwrap();
+        let call = Message::ToolCall {
+            call_id: 0,
+            server_id: "srv".into(),
+            tool_id: "read".into(),
+            arguments: Json::Object(vec![]),
+        };
+        s.receive(envelope(1, call)).unwrap();
+        s
+    }
+
+    fn body(code: ErrorCode) -> ErrorBody {
+        host_error(code, Stage::Running, "x")
+    }
+
+    fn response() -> CallOutcome {
+        CallOutcome::Response(parse(br#"{"content":[]}"#).unwrap())
+    }
+
+    #[test]
+    fn forwarded_call_accepts_not_dispatched() {
+        let mut s = issued();
+        s.mark_forwarded(0).unwrap();
+        let refused = CallOutcome::NotDispatched(body(ErrorCode::ServerUnavailable));
+        assert!(s.tool_result(0, refused).unwrap().is_some());
+        let call = &s.finish(Cleanup::Verified).calls[0];
+        assert_eq!(call.state, CallState::NotDispatched);
+        assert_eq!(
+            call.error.as_ref().map(|e| e.code),
+            Some(ErrorCode::ServerUnavailable)
+        );
+    }
+
+    #[test]
+    fn dispatched_call_still_rejects_not_dispatched() {
+        let mut s = issued();
+        s.mark_dispatched(0).unwrap();
+        let refused = CallOutcome::NotDispatched(body(ErrorCode::AuthorizationDenied));
+        assert_eq!(
+            s.tool_result(0, refused),
+            Err(WireError::Order("dispatched call reported not_dispatched"))
+        );
+        // The refusal leaves the call open; it still completes once.
+        assert!(s.tool_result(0, response()).unwrap().is_some());
+    }
+
+    /// m2-run-code spec R6: the completion branches of a forwarded call, and a stop with and without a Worker Cancel.
+    #[test]
+    fn forwarded_call_follows_the_r6_transitions() {
+        for (outcome, state) in [
+            (response(), CallState::ResponseReceived),
+            (
+                CallOutcome::ResponseError(body(ErrorCode::ProtocolError)),
+                CallState::ResponseReceived,
+            ),
+            (
+                CallOutcome::OutcomeUnknown(body(ErrorCode::Timeout)),
+                CallState::OutcomeUnknown,
+            ),
+        ] {
+            let mut s = issued();
+            s.mark_forwarded(0).unwrap();
+            s.tool_result(0, outcome).unwrap();
+            assert_eq!(s.finish(Cleanup::Verified).calls[0].state, state);
+        }
+        let mut s = issued();
+        s.mark_forwarded(0).unwrap();
+        s.cancel(CancelReason::User).unwrap();
+        assert_eq!(
+            s.finish(Cleanup::Verified).calls[0].state,
+            CallState::CancelRequested
+        );
+        let mut s = issued();
+        s.mark_forwarded(0).unwrap();
+        s.eof();
+        assert_eq!(
+            s.finish(Cleanup::Verified).calls[0].state,
+            CallState::OutcomeUnknown
+        );
+    }
+
+    /// m2-run-code spec R10: a violation stop is `failed` with the recorded cause, never `cancelled`.
+    #[test]
+    fn violation_cancel_fails_with_the_recorded_cause() {
+        let mut s = issued();
+        s.cancel(CancelReason::Violation).unwrap();
+        s.fail(body(ErrorCode::VerificationFailed));
+        let result = s.finish(Cleanup::Verified);
+        assert_eq!(result.status, RunStatus::Failed);
+        assert_eq!(
+            result.error.map(|e| e.code),
+            Some(ErrorCode::VerificationFailed)
+        );
     }
 }

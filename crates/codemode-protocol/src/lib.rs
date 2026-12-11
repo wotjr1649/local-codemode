@@ -7,14 +7,14 @@ pub mod session;
 
 pub use codec::{FrameReader, Json, WireError, parse, write_frame};
 pub use message::{
-    CallOutcome, CancelReason, Envelope, ErrorBody, Message, Output, Payload, ProfileId, RunId,
-    Side, Stage, decode, encode,
+    CallOutcome, CancelReason, Envelope, ErrorBody, Limit, LimitKind, Message, Output, Payload,
+    ProfileId, RunId, Side, Stage, decode, encode,
 };
 pub use session::{
     CallReport, CallState, Cleanup, ExecutionResult, HostSession, Profile, RunStatus,
 };
 
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Worker에 컴파일된 native fixture ID(plan §7). conformance 진입점과 Worker는 이 목록 밖의 ID를 받지 않는다.
 pub const NATIVE_FIXTURES: [&str; 20] = [
@@ -285,10 +285,14 @@ pub enum ErrorCode {
     InvalidRequest,
     UnsupportedFeature,
     RuntimeError,
+    Timeout,
+    MetadataChanged,
+    ServerUnavailable,
+    ProtocolError,
 }
 
 impl ErrorCode {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 16] = [
         Self::UnsupportedHost,
         Self::MissingCapability,
         Self::PolicyNotEnforceable,
@@ -301,6 +305,10 @@ impl ErrorCode {
         Self::InvalidRequest,
         Self::UnsupportedFeature,
         Self::RuntimeError,
+        Self::Timeout,
+        Self::MetadataChanged,
+        Self::ServerUnavailable,
+        Self::ProtocolError,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -317,6 +325,10 @@ impl ErrorCode {
             Self::InvalidRequest => "InvalidRequest",
             Self::UnsupportedFeature => "UnsupportedFeature",
             Self::RuntimeError => "RuntimeError",
+            Self::Timeout => "Timeout",
+            Self::MetadataChanged => "MetadataChanged",
+            Self::ServerUnavailable => "ServerUnavailable",
+            Self::ProtocolError => "ProtocolError",
         }
     }
 
@@ -332,6 +344,14 @@ impl ErrorCode {
                 | Self::VerificationFailed
                 | Self::ResourceLimitExceeded
                 | Self::RuntimeError
+        )
+    }
+
+    /// Call error codes appear only in ToolResult error bodies, never in an Error message or as a run error.
+    pub fn call_only(self) -> bool {
+        matches!(
+            self,
+            Self::Timeout | Self::MetadataChanged | Self::ServerUnavailable | Self::ProtocolError
         )
     }
 }

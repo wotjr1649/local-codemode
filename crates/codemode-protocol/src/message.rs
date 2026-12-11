@@ -1,4 +1,5 @@
-//! IPC v1 envelope와 spec §6.1의 닫힌 메시지 union. 모든 필드는 필수이고 추가 필드는 거부한다.
+//! The IPC v2 envelope and the closed message union of spec §6.1. Fields are required unless stated optional, and
+//! extra fields are refused.
 
 use crate::codec::{Json, WireError, parse};
 use crate::{ErrorCode, PROTOCOL_VERSION, limits};
@@ -87,6 +88,89 @@ pub struct ErrorBody {
     pub stage: Stage,
     /// 가린 UTF-8, 최대 1 KiB.
     pub message: String,
+    /// The cap that was crossed (m2-run-code spec R4). Allowed with ResourceLimitExceeded, and with InvalidRequest only
+    /// for the request-validation kinds.
+    pub limit: Option<Limit>,
+}
+
+/// The limit detail kinds that may cross IPC in an ErrorBody (m2-run-code spec R4).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LimitKind {
+    ArgumentBytes,
+    ToolCalls,
+    BridgeBytes,
+    WorkerResultBytes,
+    WorkerFrameBytes,
+    WorkerStdoutDeclaredBytes,
+    WorkerStdoutBytes,
+    WorkerStderrBytes,
+    CodeBytes,
+    RequestBytes,
+    PrepareTime,
+    JsHeap,
+    JsTime,
+    DownstreamSends,
+    DownstreamReceiveBytes,
+}
+
+impl LimitKind {
+    const ALL: [Self; 15] = [
+        Self::ArgumentBytes,
+        Self::ToolCalls,
+        Self::BridgeBytes,
+        Self::WorkerResultBytes,
+        Self::WorkerFrameBytes,
+        Self::WorkerStdoutDeclaredBytes,
+        Self::WorkerStdoutBytes,
+        Self::WorkerStderrBytes,
+        Self::CodeBytes,
+        Self::RequestBytes,
+        Self::PrepareTime,
+        Self::JsHeap,
+        Self::JsTime,
+        Self::DownstreamSends,
+        Self::DownstreamReceiveBytes,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ArgumentBytes => "argument_bytes",
+            Self::ToolCalls => "tool_calls",
+            Self::BridgeBytes => "bridge_bytes",
+            Self::WorkerResultBytes => "worker_result_bytes",
+            Self::WorkerFrameBytes => "worker_frame_bytes",
+            Self::WorkerStdoutDeclaredBytes => "worker_stdout_declared_bytes",
+            Self::WorkerStdoutBytes => "worker_stdout_bytes",
+            Self::WorkerStderrBytes => "worker_stderr_bytes",
+            Self::CodeBytes => "code_bytes",
+            Self::RequestBytes => "request_bytes",
+            Self::PrepareTime => "prepare_time",
+            Self::JsHeap => "js_heap",
+            Self::JsTime => "js_time",
+            Self::DownstreamSends => "downstream_sends",
+            Self::DownstreamReceiveBytes => "downstream_receive_bytes",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.as_str() == name)
+    }
+
+    /// The two request-validation kinds, whose code stays InvalidRequest.
+    pub fn request(self) -> bool {
+        matches!(self, Self::CodeBytes | Self::RequestBytes)
+    }
+}
+
+/// `observed` is a JSON integer `0..2^53-1` in the unit of its kind.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Limit {
+    pub kind: LimitKind,
+    pub observed: u64,
+}
+
+impl Limit {
+    pub const MAX_OBSERVED: u64 = (1 << 53) - 1;
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -144,6 +228,8 @@ pub enum CallOutcome {
     },
     NotDispatched(ErrorBody),
     OutcomeUnknown(ErrorBody),
+    /// A complete reply that cannot be presented: `{status:"response_received", error:ErrorBody}`.
+    ResponseError(ErrorBody),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -230,6 +316,7 @@ pub fn decode(frame: &[u8], from: Side) -> Result<Envelope, WireError> {
         Message::Error(body) if from == Side::Worker && !body.code.worker_may_send() => {
             Err(WireError::Schema("worker error code"))
         }
+        Message::Error(body) if body.code.call_only() => Err(WireError::Schema("error.code")),
         _ => Ok(Envelope {
             run_id,
             seq,
@@ -299,6 +386,17 @@ fn as_u32(value: &Json, what: &'static str) -> Result<u32, WireError> {
         Json::Number(n) if n.bytes().all(|b| b.is_ascii_digit()) => {
             n.parse().map_err(|_| WireError::Schema(what))
         }
+        _ => Err(WireError::Schema(what)),
+    }
+}
+
+fn as_u53(value: &Json, what: &'static str) -> Result<u64, WireError> {
+    match value {
+        Json::Number(n) if n.bytes().all(|b| b.is_ascii_digit()) => n
+            .parse()
+            .ok()
+            .filter(|n| *n <= Limit::MAX_OBSERVED)
+            .ok_or(WireError::Schema(what)),
         _ => Err(WireError::Schema(what)),
     }
 }
@@ -445,6 +543,10 @@ fn outcome_from(value: &Json) -> Result<CallOutcome, WireError> {
             let p = fields(value, "outcome", &["status", "result"], &[])?;
             Ok(CallOutcome::Response(tool_result(req(p, "result")?)?))
         }
+        "response_received" if field(p, "error").is_some() => {
+            let p = fields(value, "outcome", &["status", "error"], &[])?;
+            Ok(CallOutcome::ResponseError(error_body(req(p, "error")?)?))
+        }
         "response_received" => {
             let p = fields(value, "outcome", &["status", "rpc_error"], &[])?;
             let e = fields(
@@ -480,9 +582,9 @@ fn tool_result(value: &Json) -> Result<Json, WireError> {
         &["structuredContent", "isError", "_meta"],
     )?;
     content_blocks(req(p, "content")?)?;
+    // structuredContent is any JSON value, null included.
     let typed = |key, ok: fn(&Json) -> bool| field(p, key).is_none_or(ok);
-    if !typed("structuredContent", |v| matches!(v, Json::Object(_)))
-        || !typed("isError", |v| matches!(v, Json::Bool(_)))
+    if !typed("isError", |v| matches!(v, Json::Bool(_)))
         || !typed("_meta", |v| matches!(v, Json::Object(_)))
     {
         return Err(WireError::Schema("result"));
@@ -525,12 +627,28 @@ fn content_blocks(value: &Json) -> Result<Vec<Json>, WireError> {
         for key in strings {
             as_str(req(p, key)?, "content block")?;
         }
+        if strings.contains(&"data") && !is_base64(as_str(req(p, "data")?, "content block")?) {
+            return Err(WireError::Schema("content block"));
+        }
     }
     Ok(blocks.clone())
 }
 
+/// Standard base64 alphabet with padding.
+fn is_base64(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let body = bytes
+        .strip_suffix(b"==")
+        .or_else(|| bytes.strip_suffix(b"="))
+        .unwrap_or(bytes);
+    bytes.len().is_multiple_of(4)
+        && body
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
+}
+
 fn error_body(value: &Json) -> Result<ErrorBody, WireError> {
-    let p = fields(value, "error", &["code", "stage", "message"], &[])?;
+    let p = fields(value, "error", &["code", "stage", "message"], &["limit"])?;
     let code = ErrorCode::from_name(as_str(req(p, "code")?, "error.code")?)
         .ok_or(WireError::Schema("error.code"))?;
     let stage = Stage::from_name(as_str(req(p, "stage")?, "error.stage")?)
@@ -539,10 +657,29 @@ fn error_body(value: &Json) -> Result<ErrorBody, WireError> {
     if message.len() > limits::MAX_ERROR_MESSAGE {
         return Err(WireError::Schema("error.message"));
     }
+    let limit = field(p, "limit").map(limit_from).transpose()?;
+    let allowed = |limit: Limit| match code {
+        ErrorCode::ResourceLimitExceeded => !limit.kind.request(),
+        ErrorCode::InvalidRequest => limit.kind.request(),
+        _ => false,
+    };
+    if limit.is_some_and(|limit| !allowed(limit)) {
+        return Err(WireError::Schema("error.limit"));
+    }
     Ok(ErrorBody {
         code,
         stage,
         message: message.to_owned(),
+        limit,
+    })
+}
+
+fn limit_from(value: &Json) -> Result<Limit, WireError> {
+    let p = fields(value, "limit", &["kind", "observed"], &[])?;
+    Ok(Limit {
+        kind: LimitKind::from_name(as_str(req(p, "kind")?, "limit.kind")?)
+            .ok_or(WireError::Schema("limit.kind"))?,
+        observed: as_u53(req(p, "observed")?, "limit.observed")?,
     })
 }
 
@@ -559,11 +696,21 @@ fn text(s: &str) -> Json {
 }
 
 fn error_json(body: &ErrorBody) -> Json {
-    obj(vec![
+    let mut pairs = vec![
         ("code", text(body.code.as_str())),
         ("stage", text(body.stage.as_str())),
         ("message", text(&body.message)),
-    ])
+    ];
+    if let Some(limit) = body.limit {
+        pairs.push((
+            "limit",
+            obj(vec![
+                ("kind", text(limit.kind.as_str())),
+                ("observed", num(limit.observed)),
+            ]),
+        ));
+    }
+    obj(pairs)
 }
 
 /// 직렬화는 clone과 재귀를 쓰므로, 파서를 거치지 않은 Host 값은 그 전에 반복문으로 깊이를 확인한다.
@@ -651,6 +798,10 @@ fn message_json(message: &Message) -> Json {
                 ]),
                 CallOutcome::OutcomeUnknown(body) => obj(vec![
                     ("status", text("outcome_unknown")),
+                    ("error", error_json(body)),
+                ]),
+                CallOutcome::ResponseError(body) => obj(vec![
+                    ("status", text("response_received")),
                     ("error", error_json(body)),
                 ]),
             };

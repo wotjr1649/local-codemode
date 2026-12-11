@@ -139,9 +139,9 @@ fn reply<'js>(ctx: &Ctx<'js>, outcome: CallOutcome) -> rquickjs::Result<Value<'j
         }
         CallOutcome::Response(_) => ("InvalidRequest", "tool result".to_owned()),
         CallOutcome::RpcError { message, .. } => ("RpcError", message),
-        CallOutcome::NotDispatched(body) | CallOutcome::OutcomeUnknown(body) => {
-            (body.code.as_str(), body.message)
-        }
+        CallOutcome::NotDispatched(body)
+        | CallOutcome::OutcomeUnknown(body)
+        | CallOutcome::ResponseError(body) => (body.code.as_str(), body.message),
     };
     Err(tool_error(ctx, code, &message))
 }
@@ -222,6 +222,7 @@ fn fail(code: ErrorCode, message: &str) -> ErrorBody {
         code,
         stage: Stage::Running,
         message: message[..end].to_owned(),
+        limit: None,
     }
 }
 
@@ -380,6 +381,7 @@ mod tests {
             code: ErrorCode::AuthorizationDenied,
             stage: Stage::Running,
             message: "tool not authorized".to_owned(),
+            limit: None,
         };
         let probe =
             "try { tools.call('mock', 'x', {}); 'sent' } catch (e) { e.name + ':' + e.code }";
@@ -426,6 +428,7 @@ mod tests {
                     code: ErrorCode::AuthorizationDenied,
                     stage: Stage::Running,
                     message: "tool not authorized".to_owned(),
+                    limit: None,
                 }),
             }
         };

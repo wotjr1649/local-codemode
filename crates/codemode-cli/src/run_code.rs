@@ -220,6 +220,7 @@ fn body(code: ErrorCode, stage: Stage, message: &str) -> ErrorBody {
         code,
         stage,
         message: message.to_owned(),
+        limit: None,
     }
 }
 
@@ -229,7 +230,10 @@ fn refused(session: &mut HostSession, code: ErrorCode, stage: Stage, reason: &st
 }
 
 fn refuse(session: &mut HostSession, e: SandboxError) {
-    session.fail(body(e.code, e.stage, "sandbox refused"));
+    session.fail(ErrorBody {
+        limit: e.limit,
+        ..body(e.code, e.stage, "sandbox refused")
+    });
 }
 
 /// 회수가 Verified가 아니면 지속 잠금에 덧붙인다(plan §2-22 a). 쓰지 못하면 그 원인을 남긴다.

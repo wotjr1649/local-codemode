@@ -14,12 +14,14 @@ pub use supervisor::{
     StartedRun, StopSteps, Stopped, launcher_kill_window, rank, stop,
 };
 
-use codemode_protocol::{ErrorCode, Stage};
+use codemode_protocol::{ErrorCode, Limit, Stage};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SandboxError {
     pub code: ErrorCode,
     pub stage: Stage,
+    /// The crossed cap (m2-run-code spec R4), such as `prepare_time`.
+    pub limit: Option<Limit>,
 }
 
 pub fn unavailable_reason() -> ErrorCode {

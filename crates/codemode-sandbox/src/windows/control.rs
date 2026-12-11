@@ -50,6 +50,8 @@ struct State {
     close: Vec<(String, bool)>,
     /// 주 스레드가 안전 지점에서 끝내기로 했다. CTRL_CLOSE 처리기는 이때까지 막힌다.
     exiting: bool,
+    /// Relay-stop flag (m2-run-code spec R10): refuses Starting and Running like a signal, but never exits the process.
+    relay_stop: bool,
 }
 
 impl State {
@@ -60,6 +62,7 @@ impl State {
             close_seen: false,
             close: Vec::new(),
             exiting: false,
+            relay_stop: false,
         }
     }
 
@@ -81,7 +84,7 @@ impl State {
     /// 상태 전이. starting·running은 신호가 이미 있으면 들어가지 않고 거짓이다(새 Worker 없음·payload 전 중단). 같은
     /// 잠금 아래라 전이 직전 신호는 여기서, 직후 신호는 그 상태의 처리로 갈린다. reaping은 늘 들어간다(회수 계속).
     fn enter(&mut self, run: &str, phase: Phase) -> bool {
-        if phase != Phase::Reaping && self.signal.is_some() {
+        if phase != Phase::Reaping && (self.signal.is_some() || self.relay_stop) {
             return false;
         }
         match self.runs.iter_mut().find(|(r, _)| r == run) {
@@ -186,6 +189,18 @@ impl Control {
         entered
     }
 
+    /// Sets the relay-stop flag and wakes blocked waits, under the same lock as the console signal.
+    fn request_cancel(&self, notify: impl FnOnce()) {
+        let mut state = self.lock();
+        state.relay_stop = true;
+        notify();
+    }
+
+    fn stop_requested(&self) -> bool {
+        let state = self.lock();
+        state.signal.is_some() || state.relay_stop
+    }
+
     /// 주 스레드 안전 지점. 끝내야 하면 막힌 처리기를 풀고 참이다.
     fn exit_now(&self) -> bool {
         let mut state = self.lock();
@@ -263,9 +278,21 @@ pub fn enter(run: &RunId, phase: Phase) -> bool {
     CONTROL.enter(run.as_str(), phase, write_close)
 }
 
-/// 신호가 왔다.
+/// A console signal arrived. Console only: a relay stop request does not count.
 pub fn signalled() -> bool {
     CONTROL.lock().signal.is_some()
+}
+
+/// m2-run-code spec R10: the relay core asks the run to stop after recording its typed cause. New Workers and Start are
+/// refused as after a console signal and blocked waits wake, while `signalled` and `exit_if_signalled` stay
+/// console-only.
+pub fn request_cancel() {
+    CONTROL.request_cancel(set_event);
+}
+
+/// A console signal or a relay stop request is present; supervision and bridged reads wake on either.
+pub fn stop_requested() -> bool {
+    CONTROL.stop_requested()
 }
 
 /// 회수 판정 뒤(Backend 훅). close 잠금은 상태 잠금을 놓은 뒤에 지운다. 지우지 못하면 남아 막는다(fail-closed).
@@ -557,6 +584,35 @@ pub(crate) mod tests {
             control.lock().reaped(RUN, Cleanup::Verified),
             (Cleanup::Verified, Some(close_name(RUN)))
         );
+    }
+
+    /// m2-run-code spec R10: a relay stop request refuses Starting and Running exactly like a console signal and wakes
+    /// waits, but leaves the console paths alone: it is not a signal and never makes an exit point.
+    #[test]
+    fn relay_stop_refuses_new_phases_but_stays_off_the_console_paths() {
+        for phase in [Phase::Starting, Phase::Running] {
+            let control = Control::new();
+            let mut notified = 0;
+            control.request_cancel(|| notified += 1);
+            assert_eq!(notified, 1);
+            assert!(control.stop_requested());
+            assert!(!control.lock().enter(RUN, phase), "{phase:?}");
+            assert!(control.lock().signal.is_none());
+            assert!(!control.exit_now(), "no console exit without a signal");
+            assert!(control.lock().enter(RUN, Phase::Reaping));
+        }
+        // Already running: the flag does not change the phase; the supervisor sees it and stops the run.
+        let control = Control::new();
+        assert!(control.lock().enter(RUN, Phase::Running));
+        assert!(!control.stop_requested());
+        control.request_cancel(|| {});
+        assert!(control.stop_requested());
+        assert!(!control.exit_now());
+        // A console signal still exits at the safe point as before.
+        let control = Control::new();
+        control.request_cancel(|| {});
+        control.on_signal(CTRL_C_EVENT, no_write, || {});
+        assert!(control.exit_now());
     }
 
     /// 정지 순서 대기는 신호 event에 깨고, 회수를 계속하도록 남은 시간 동안 대상만 다시 기다린다.
