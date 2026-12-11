@@ -16,6 +16,10 @@ Rust로 개발하는 로컬 Code Mode Gateway다. Claude Code와 Codex에서 기
 
 목표·비목표·단계·보류 조건·개발 운영은 [product](docs/specs/product.md)가 소유한다. 현재 단계는 합성 MCP Gateway(M2)이며 두 change로 나눠 낸다. 첫 번째는 Gateway와 합성 서버, 두 번째는 `run_code` 중계다.
 
+## 문제 해결
+
+- Claude Code의 G 모드: Claude Code가 Gateway에 `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1`을 넘기면 Gateway가 시작을 거부한다(그 밖에는 진행하며, `0`일 때만 일치로 보고한다). 설정 `env` 값이 셸 값을 대체하고, 프로젝트 `.claude/settings.local.json` 값은 이 변수에 대해 Gateway에 전달되지 않는다. `{"env": {"CLAUDE_CODE_EXPERIMENTAL_CODE_MODE": "0"}}`을 담은 파일로 `--settings <file>`을 주어 세션을 시작한다. 자세한 내용은 [gateway §1](docs/specs/gateway.md#1-execution-modes)을 본다.
+
 ## 개발 문서
 
 | 문서 | 역할 |

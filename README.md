@@ -16,6 +16,10 @@ A local Code Mode Gateway developed in Rust. In Claude Code and Codex it explore
 
 [product](docs/specs/product.md) owns goals, non-goals, stages, deferral conditions and development operations. The current stage is the synthetic MCP Gateway (M2), delivered in two changes: the first is the Gateway and synthetic server, the second the `run_code` relay.
 
+## Troubleshooting
+
+- Claude Code in mode G: the Gateway refuses to start when Claude Code passes `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1` to it (otherwise it proceeds; only `0` is reported as a match). A settings `env` value replaces the shell value, and a project `.claude/settings.local.json` value does not reach the Gateway for this variable. Start the session with `--settings <file>` holding `{"env": {"CLAUDE_CODE_EXPERIMENTAL_CODE_MODE": "0"}}`. Details: [gateway §1](docs/specs/gateway.md#1-execution-modes).
+
 ## Development documents
 
 | Document | Role |

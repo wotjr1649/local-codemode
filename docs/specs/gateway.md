@@ -34,8 +34,8 @@
 
 | Host | Visible hints | Known false positives and false negatives |
 |---|---|---|
-| Claude Code | It passes the user's shell environment to stdio MCP servers by default, so `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE` and `CLAUDECODE` can be visible. clientInfo is a value the Host reports about itself | False positives (Host Code Mode is off even though the value is `1`): managed settings `0` together with shell `1`; a `REPL` deny rule, `--disallowedTools REPL`, `--restricted`; an unsupported model or surface (VS Code panel, Desktop app, non-interactive run). False negatives: a value turned on only in the env of `~/.claude/settings.json` (whether it reaches MCP child processes is UNVERIFIED); `CLAUDE_CODE_MCP_ALLOWLIST_ENV=1` filters that variable out |
-| Codex | Based on analysis of the public source rust-v0.174.0: it clears the stdio server environment, then adds only the `DEFAULT_ENV_VARS` allowlist, the variables named in `mcp_servers.<id>.env_vars`, the values of `mcp_servers.<id>.env` and CA-related variables, and removes non-inheritable variables, so there is no mode hint. clientInfo reports `codex-mcp-client` | No environment-variable hint. The actual behavior is observed in §9 |
+| Claude Code | It passes the user's shell environment to stdio MCP servers by default, so `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE` and `CLAUDECODE` can be visible. clientInfo is a value the Host reports about itself | False positives (Host Code Mode is off even though the value is `1`): managed settings `0` together with shell `1`; user settings `env` `1` with the shell at `0` (observed in the M2 synthetic smoke, with project local settings also at `0`: the Gateway sees `1` and refuses G while Host Code Mode is off); a `REPL` deny rule, `--disallowedTools REPL`, `--restricted`; an unsupported model or surface (VS Code panel, Desktop app, non-interactive run). False negatives: `CLAUDE_CODE_MCP_ALLOWLIST_ENV=1` filters that variable out. Observed in the M2 synthetic smoke: a settings `env` value (user settings or a `--settings` file) replaces the value inherited from the launching shell for stdio MCP children, so it is not a false negative; a project `.claude/settings.local.json` value for `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE` did not reach the Gateway |
+| Codex | Based on analysis of the public source rust-v0.174.0: it clears the stdio server environment, then adds only the `DEFAULT_ENV_VARS` allowlist, the variables named in `mcp_servers.<id>.env_vars`, the values of `mcp_servers.<id>.env` and CA-related variables, and removes non-inheritable variables, so there is no mode hint. clientInfo reports `codex-mcp-client` | No environment-variable hint. The actual behavior is observed in §9. On Windows the reviewed source (rust-v0.175.0) terminates the stdio server's Job (or process) before closing stdin, so only record versions published during the session survive ([§10.11](#1011-local-records-and-the-host-smoke)) |
 
 ## 2. Server registration and authorization
 
@@ -296,7 +296,7 @@ Denial is indistinguishable per route (no existence oracle):
 - Closed latch: a connection that closes, breaks §10.7's I/O rules or fails negotiation is closed for the rest of the
   process and is not restarted; later requests that need it get `ServerUnavailable`.
 - Shutdown: on Host EOF, a session-ending §10.7 violation or a fatal error, the Gateway kills synth through its own child
-  handle and waits at most 1 s for it, writes the record (§10.11) within 1 s, flushes stdout and stderr, and exits through
+  handle and waits at most 1 s for it, writes the final record version (§10.11) within 1 s (sharing that budget with a write in progress), flushes stdout and stderr, and exits through
   process exit within 5 s in total, without waiting for the blocked stdin reader thread (a known Tokio limit). Closing the
   Job handle at process exit then ends anything left in the Job.
 - Only `serve` assigns a process to a Job. doctor and in-process tests never do: tests use a Job provider seam, and the
@@ -402,20 +402,31 @@ kill-on-close Job can be created and configured (doctor assigns no process to it
 reported only through the records below); synth executable present and not a link; rmcp version; supported
 revisions; and, separately, the historical observation: the newest record whose profile, Host and mode equal the
 requested profile's and whose Host revision is not `none`, reported with its revisions, Job result and time, or
-`UNVERIFIED` when there is none. doctor reads at most the 100 newest files of `<root>/.local/runs/gateway/` by name, each
+`UNVERIFIED` when there is none. "Newest" is by name, whose time is the first publication of that process's record (§10.11), not its last update; an observation is a negotiated snapshot and can belong to a process still running. doctor reads at most the 100 newest files of `<root>/.local/runs/gateway/` by name, each
 at most 16 KiB, not a link or reparse point, parsed against the §10.11 schema; any other file is skipped and only counted
 as `invalid_records`, and no text from it is printed. It reads no Host settings file. Detecting a duplicate Host registration of the same server
 ([§7](#7-m2-design-inputs) item 11) is left to the second M2 change.
 
 ### 10.11 Local records and the Host smoke
 
-- With `record: true`, at shutdown the Gateway writes one JSON file of at most 16 KiB to
-  `<root>/.local/runs/gateway/<UTC time>-<pid>.json` (directory created when absent, no link or reparse point, written to
-  a temporary name and renamed). Fields, all from closed sets or validated forms: profile name (§10.2 form), mode, Host
-  category (`claude-code`, `codex`, `other` or `absent`), client version when it matches `[0-9][0-9A-Za-z.+-]{0,31}` else
+- With `record: true`, the Gateway keeps one JSON file of at most 16 KiB at
+  `<root>/.local/runs/gateway/<UTC time>-<pid>.json`, the time taken once, at the first publication. It publishes a
+  version whenever the content changes, starting with the first Host request it answers, and the final version at
+  shutdown (§10.6). A Host may terminate the Gateway before or without closing stdin (the reviewed Codex source,
+  rust-v0.175.0, does so on Windows); a hard termination leaves the last successfully published version, if any, which
+  can omit changes from requests already answered. Each version is written to `<name>.tmp` and renamed over the file;
+  every attempt checks the directory chain (created when absent) and the target for links and reparse points; the first
+  publication requires the target to be absent, a later one a regular file this writer published. Writes never run on
+  the Host request path and never overlap; changes made during a write go into the next version, and a change from any
+  producer (a handler, the guard, a late downstream reply, synth negotiation) leads to a later version. Counters contain
+  the accounting events observed when the snapshot is taken: they may include requests still in progress and omit later
+  changes. Fields, all from closed sets or validated forms: profile name (§10.2 form), mode, Host category
+  (`claude-code`, `codex`, `other` or `absent`), client version when it matches `[0-9][0-9A-Za-z.+-]{0,31}` else
   `invalid`, negotiated Host and synth revisions (one of the two or `none`), hint result, Job result, and counters per
   method (`initialize`, `ping`, `tools/list`, `tools/call`, `other`), per §10.8 code, of late replies and of tools left out as
   unexpressible (§10.4). Never arguments, results,
-  descriptions, peer messages, environment values or raw client strings. A failed write prints one fixed stderr line and
-  changes nothing else.
-- Host smoke observations (negotiated revisions, client names, visible hints, and the Host output-limit behavior seen with the `medium` tool) are recorded in ignored evidence only, from session-scoped Host registrations under `.local/` that never change global Host settings, using synthetic tools only. Nothing is claimed for unobserved Host and mode combinations. A client name or revision that contradicts §10.3 or §10.9 stops the work for a contract revision.
+  descriptions, peer messages, environment values or raw client strings. A failed write
+  prints one fixed stderr line, at most once per process, keeps the last good version and changes nothing else; later
+  versions are still attempted. At shutdown, waiting for a write in progress and writing the final version share the
+  single 1 s record budget of §10.6.
+- Host smoke observations (negotiated revisions, client names, visible hints, and the Host output-limit behavior seen with the `medium` tool) are recorded in ignored evidence only, from session-scoped Host registrations under `.local/` (for Claude Code, `--settings <file>` carries the hint, since settings `env` overrides the launching shell) that never change global Host settings, using synthetic tools only. Nothing is claimed for unobserved Host and mode combinations. A client name or revision that contradicts §10.3 or §10.9 stops the work for a contract revision.
