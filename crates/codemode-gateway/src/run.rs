@@ -524,15 +524,12 @@ fn carriable_result(v: &Value) -> bool {
 fn within_depth(v: &Value, max: usize) -> bool {
     let mut stack = vec![(v, 1)];
     while let Some((value, depth)) = stack.pop() {
-        let children: Vec<&Value> = match value {
-            Value::Array(items) => items.iter().collect(),
-            Value::Object(members) => members.values().collect(),
-            _ => continue,
-        };
-        if depth > max {
-            return false;
+        match value {
+            Value::Array(_) | Value::Object(_) if depth > max => return false,
+            Value::Array(items) => stack.extend(items.iter().map(|c| (c, depth + 1))),
+            Value::Object(members) => stack.extend(members.values().map(|c| (c, depth + 1))),
+            _ => {}
         }
-        stack.extend(children.into_iter().map(|c| (c, depth + 1)));
     }
     true
 }
@@ -1256,6 +1253,20 @@ mod tests {
         (0..containers).fold(json!(0), |v, _| Value::Array(vec![v]))
     }
 
+    /// Releases a value without recursion: dropping a deeply nested `Value` recurses once per level.
+    fn dismantle(v: Value) {
+        let mut stack = vec![v];
+        while let Some(mut value) = stack.pop() {
+            match &mut value {
+                Value::Array(items) => stack.append(items),
+                Value::Object(members) => {
+                    stack.extend(std::mem::take(members).into_iter().map(|(_, c)| c));
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// R2 (L1): the validator is a pure mirror of the core's `tool_result` parser over raw JSON, unknown top-level
     /// member included (rmcp's typed result cannot produce one on the integration path).
     #[test]
@@ -1301,14 +1312,58 @@ mod tests {
         };
         assert!(carriable_result(&at(28)), "depth 29");
         assert!(!carriable_result(&at(29)), "depth 30");
-        // Far past any recursion limit; leaked because dropping a Value this deep recurses.
+        // Far past any recursion limit; evaluated and released iteratively before asserting, so a failure cannot
+        // drop it recursively.
         let deepest = at(100_000);
-        assert!(!carriable_result(&deepest));
-        std::mem::forget(deepest);
+        let carried = carriable_result(&deepest);
+        dismantle(deepest);
+        assert!(!carried);
         let wide: Vec<Value> = (0..1000).map(|_| nested(5)).collect();
         assert!(carriable_result(
             &json!({"content": [], "structuredContent": wide})
         ));
+    }
+
+    /// R2 (L1): the walk counts containers only (scalars, empty, mixed and wide shapes).
+    #[test]
+    fn the_depth_walk_counts_containers_only() {
+        let arr = |v: Value| Value::Array(vec![v]);
+        let obj = |v: Value| Value::Object(Map::from_iter([("k".to_string(), v)]));
+        for s in [json!(null), json!(true), json!(1), json!("s")] {
+            assert!(within_depth(&s, 0), "a scalar is no container");
+            assert!(
+                within_depth(&arr(s.clone()), 1),
+                "a scalar leaf adds no depth"
+            );
+            assert!(!within_depth(&arr(s), 0));
+        }
+        for e in [json!([]), json!({})] {
+            assert!(within_depth(&e, 1) && !within_depth(&e, 0));
+            assert!(within_depth(&arr(e.clone()), 2) && !within_depth(&arr(e), 1));
+        }
+        let mixed = obj(arr(obj(json!("leaf"))));
+        assert!(within_depth(&mixed, 3) && !within_depth(&mixed, 2));
+        // Only the deepest sibling decides, wherever it sits (first, middle, last), in arrays and in objects.
+        for at in [0, 4, 9] {
+            let shape = |deepest: usize, object: bool| {
+                let child = |i: usize| nested(if i == at { deepest } else { 1 });
+                if object {
+                    Value::Object((0..10).map(|i| (format!("m{i}"), child(i))).collect())
+                } else {
+                    Value::Array((0..10).map(child).collect())
+                }
+            };
+            for object in [false, true] {
+                assert!(
+                    within_depth(&shape(2, object), 3),
+                    "at {at}, object {object}"
+                );
+                assert!(
+                    !within_depth(&shape(3, object), 3),
+                    "at {at}, object {object}"
+                );
+            }
+        }
     }
 
     #[test]

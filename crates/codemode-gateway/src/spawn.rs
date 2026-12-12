@@ -199,43 +199,38 @@ fn lock(slots: &Mutex<Slots>) -> MutexGuard<'_, Slots> {
     slots.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Runs `f` with the Win32 seam and the slots of this process.
 #[cfg(not(test))]
-fn slots() -> &'static Mutex<Slots> {
+fn with_os<R>(f: impl FnOnce(&dyn Os, &Mutex<Slots>) -> R) -> R {
     static SLOTS: Mutex<Slots> = Mutex::new(Slots {
         core: None,
         synth: None,
     });
-    &SLOTS
+    f(&Real, &SLOTS)
 }
 
-#[cfg(not(test))]
-fn with_os<R>(f: impl FnOnce(&dyn Os) -> R) -> R {
-    f(&Real)
-}
-
-/// Unit tests get their own slots and Win32 seam per test thread, so parallel tests never share an owner.
-#[cfg(test)]
-fn slots() -> &'static Mutex<Slots> {
-    thread_local!(static SLOTS: &'static Mutex<Slots> = Box::leak(Box::default()));
-    SLOTS.with(|s| *s)
-}
-
+// Unit tests get their own slots and Win32 seam per test thread, so parallel tests never share an owner.
 #[cfg(test)]
 thread_local!(static OS: std::cell::RefCell<Option<std::rc::Rc<dyn Os>>> = const { std::cell::RefCell::new(None) });
 
+// The slots are borrowed for the call only, so no allocation is leaked. A slot still occupied when its thread ends is
+// dropped there, which closes the handle but is not an observed exit: tests empty them with a real `reap`.
 #[cfg(test)]
-fn with_os<R>(f: impl FnOnce(&dyn Os) -> R) -> R {
+thread_local!(static SLOTS: Mutex<Slots> = const { Mutex::new(Slots { core: None, synth: None }) });
+
+#[cfg(test)]
+fn with_os<R>(f: impl FnOnce(&dyn Os, &Mutex<Slots>) -> R) -> R {
     let fake = OS.with(|o| o.borrow().clone());
-    match fake {
-        Some(os) => f(&*os),
-        None => f(&Real),
-    }
+    SLOTS.with(|slots| match fake {
+        Some(os) => f(&*os, slots),
+        None => f(&Real, slots),
+    })
 }
 
 /// Whether the slot of `kind` holds an unreaped startup child, and if so whether its Job membership was proven (the Job
 /// check passed before the failure) or not.
 pub fn occupied(kind: Kind) -> Option<bool> {
-    lock(slots()).of(kind).as_ref().map(|c| c.proven)
+    with_os(|_, slots| lock(slots).of(kind).as_ref().map(|c| c.proven))
 }
 
 /// Starts a child. `holds` is the Job check, run on the still-suspended process; only a child it accepts is resumed.
@@ -244,13 +239,13 @@ pub fn start(
     spec: &Spec<'_>,
     holds: impl FnOnce(RawHandle) -> bool,
 ) -> Result<Spawned, Failure> {
-    with_os(|os| start_with(os, slots(), kind, spec, holds))
+    with_os(|os, slots| start_with(os, slots, kind, spec, holds))
 }
 
 /// Requests termination of every occupied slot and observes the process objects against one deadline of `total` from
 /// the call (the lock acquisition and each wait draw on the same budget); only a signaled object empties its slot.
 pub fn reap(total: Duration) {
-    with_os(|os| reap_with(os, slots(), total));
+    with_os(|os, slots| reap_with(os, slots, total));
 }
 
 fn start_with(
@@ -776,6 +771,28 @@ mod tests {
         assert!(
             occupied_in(slots, Kind::Core).is_none() && occupied_in(slots, Kind::Synth).is_none()
         );
+    }
+
+    /// Each thread borrows its own slots (no real child needed): live borrows of overlapping scopes differ, and a
+    /// thread sees the same slots on every call.
+    #[test]
+    fn test_slots_are_per_thread_and_borrowed() {
+        let addr = || with_os(|_, slots| std::ptr::from_ref(slots) as usize);
+        with_os(|_, parent| {
+            let parent_addr = std::ptr::from_ref(parent) as usize;
+            let child_addr = std::thread::scope(|s| {
+                s.spawn(|| {
+                    let first = addr();
+                    assert_eq!(first, addr());
+                    assert!(occupied(Kind::Core).is_none() && occupied(Kind::Synth).is_none());
+                    first
+                })
+                .join()
+                .unwrap()
+            });
+            assert_ne!(parent_addr, child_addr);
+            assert_eq!(parent_addr, addr());
+        });
     }
 
     #[test]
