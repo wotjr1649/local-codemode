@@ -306,6 +306,9 @@ mod tests {
         store
             .append("cleanup-uncertain.relay-bad", "garbage\n")
             .unwrap();
+        // A valid line whose ID equals a suffix that is not a run ID: unproven, never ended.
+        let upper = live.to_uppercase();
+        write_run_lock(&mut store, &upper, 30, 300).unwrap();
         store.append("cleanup-uncertain", "x\n").unwrap();
         let before = store.files.clone();
         let report = run_locks(&store, |pid| match pid {
@@ -313,7 +316,7 @@ mod tests {
             _ => Ok(None),
         });
         let want = format!(
-            r#"[{{"name":"cleanup-uncertain.relay-{live}","owner":"live"}},{{"name":"cleanup-uncertain.relay-bad","owner":"unproven"}},{{"name":"cleanup-uncertain.relay-{ended}","owner":"ended"}}]"#
+            r#"[{{"name":"cleanup-uncertain.relay-{upper}","owner":"unproven"}},{{"name":"cleanup-uncertain.relay-{live}","owner":"live"}},{{"name":"cleanup-uncertain.relay-bad","owner":"unproven"}},{{"name":"cleanup-uncertain.relay-{ended}","owner":"ended"}}]"#
         );
         assert_eq!(String::from_utf8(report.to_bytes().unwrap()).unwrap(), want);
         assert_eq!(store.files, before);
