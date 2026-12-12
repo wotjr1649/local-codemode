@@ -605,7 +605,16 @@ impl<S: Store, W: Write> Steps for Relay<S, W> {
         false
     }
 
-    /// Only this core deletes its run lock, and only after a verified cleanup; otherwise it stays for the owner.
+    /// Removes the lock this core wrote for this run when the sandbox proved that no Worker creation was attempted; a
+    /// failed removal leaves it for the owner.
+    fn entry_not_reached(&mut self) {
+        if let (true, Ok(store)) = (self.locked, &mut self.store) {
+            let _ = store.remove(&latch::run_lock_name(&self.run_id));
+        }
+    }
+
+    /// Only this core deletes its run lock, after a verified cleanup or a proven non-entry; otherwise it stays for
+    /// the owner.
     fn settled(&mut self, cleanup: Cleanup) {
         if let (true, Cleanup::Verified, Ok(store)) = (self.locked, cleanup, &mut self.store) {
             let _ = store.remove(&latch::run_lock_name(&self.run_id));
@@ -1259,19 +1268,40 @@ mod tests {
 
     /// A store shared with the scripted backend, so one event list shows the lock, spawn and reap order.
     #[derive(Clone, Default)]
-    struct Log(Rc<RefCell<Mem>>);
+    struct Log(
+        Rc<RefCell<Mem>>,
+        Rc<RefCell<Option<AppendHook>>>,
+        Rc<Cell<bool>>,
+    );
+
+    // Log.0 is the store, Log.1 a hook called around each append and Log.2 a switch that makes every remove fail
+    // with PermissionDenied and keep the file.
+    /// Called around each append with whether the write is done, and the store.
+    type AppendHook = Box<dyn FnMut(bool, &mut Mem)>;
 
     impl Store for Log {
         fn names(&self) -> io::Result<Vec<String>> {
             self.0.borrow().names()
         }
         fn append(&mut self, name: &str, text: &str) -> io::Result<()> {
-            self.0.borrow_mut().append(name, text)
+            for done in [false, true] {
+                if done {
+                    self.0.borrow_mut().append(name, text)?;
+                }
+                if let Some(hook) = self.1.borrow_mut().as_mut() {
+                    hook(done, &mut self.0.borrow_mut());
+                }
+            }
+            Ok(())
         }
         fn read(&self, name: &str) -> io::Result<String> {
             self.0.borrow().read(name)
         }
         fn remove(&mut self, name: &str) -> io::Result<()> {
+            if self.2.get() {
+                self.0.borrow_mut().events.push(format!("remove {name}"));
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
             self.0.borrow_mut().remove(name)
         }
     }
@@ -1283,6 +1313,33 @@ mod tests {
         worker: Option<Box<dyn Read>>,
         /// Called with "prepare", "send", "cancel" and "terminate" as the run reaches them.
         hook: Box<dyn FnMut(&str)>,
+        wiring: Wiring,
+    }
+
+    /// How a scripted run reaches its stop causes and backend entry (m2-followups spec R3).
+    #[derive(Default)]
+    struct Wiring {
+        shared: Option<Arc<Shared>>,
+        /// Refuse `enter(Starting)` once a cause is recorded, as a console or relay stop does.
+        gate: bool,
+        /// Record a cause when the run reaches "enter", "spawn" (inside the backend call) or "reaped".
+        at: Option<(&'static str, CancelReason)>,
+        /// `spawn_fixed_worker` fails.
+        spawn_fault: bool,
+        /// The scripted backend clock; the preparation deadline is judged against it.
+        clock: Rc<Cell<Duration>>,
+        /// The clock once the run lock has been written: the preparation time expires after the write.
+        after_lock: Option<Duration>,
+    }
+
+    impl Scripted {
+        fn mark(&self, point: &str) {
+            if let (Some(shared), Some((at, cause))) = (&self.wiring.shared, self.wiring.at)
+                && at == point
+            {
+                shared.stop(cause);
+            }
+        }
     }
 
     impl Backend for Scripted {
@@ -1290,7 +1347,11 @@ mod tests {
         type Output = Box<dyn Read>;
 
         fn now(&mut self) -> Duration {
-            Duration::ZERO
+            let written = !self.log.0.borrow().events.is_empty();
+            match self.wiring.after_lock {
+                Some(time) if written => time,
+                _ => self.wiring.clock.get(),
+            }
         }
         fn host_info(&mut self) -> codemode_sandbox::HostInfo {
             codemode_sandbox::HostInfo {
@@ -1316,7 +1377,27 @@ mod tests {
             _: &RunId,
         ) -> Result<(), codemode_sandbox::Fault> {
             self.log.0.borrow_mut().events.push("spawn".to_owned());
-            Ok(())
+            self.mark("spawn");
+            match self.wiring.spawn_fault {
+                true => Err(codemode_sandbox::Fault::SetupFailed),
+                false => Ok(()),
+            }
+        }
+        fn enter(&mut self, _: &RunId, phase: codemode_sandbox::Phase) -> bool {
+            if phase != codemode_sandbox::Phase::Starting {
+                return true;
+            }
+            self.mark("enter");
+            let stopped = self
+                .wiring
+                .shared
+                .as_ref()
+                .is_some_and(|s| s.cause().is_some());
+            !(self.wiring.gate && stopped)
+        }
+        fn reaped(&mut self, _: &RunId, cleanup: Cleanup) -> Cleanup {
+            self.mark("reaped");
+            cleanup
         }
         fn observe(&mut self, _: &()) -> Observation {
             Observation {
@@ -1427,10 +1508,20 @@ mod tests {
         worker: Box<dyn Read>,
         hook: Box<dyn FnMut(&str)>,
     ) -> Seams<impl FnOnce(&mut HostSession) -> bool, impl FnOnce() -> Scripted, Log> {
+        scripted_seams_with(log, worker, hook, Wiring::default())
+    }
+
+    fn scripted_seams_with(
+        log: &Log,
+        worker: Box<dyn Read>,
+        hook: Box<dyn FnMut(&str)>,
+        wiring: Wiring,
+    ) -> Seams<impl FnOnce(&mut HostSession) -> bool, impl FnOnce() -> Scripted, Log> {
         let backend = Scripted {
             log: log.clone(),
             worker: Some(worker),
             hook,
+            wiring,
         };
         Seams {
             admit: |_: &mut HostSession| true,
@@ -1506,6 +1597,24 @@ mod tests {
         hook: Box<dyn FnMut(&str)>,
         shared: Arc<Shared>,
     ) -> (ExecutionResult, Vec<String>, Log) {
+        relayed_on(
+            Log::default(),
+            Wiring::default(),
+            worker,
+            reply,
+            hook,
+            shared,
+        )
+    }
+
+    fn relayed_on(
+        log: Log,
+        wiring: Wiring,
+        worker: Box<dyn Read>,
+        reply: impl Fn(&str) -> String + Send + 'static,
+        hook: Box<dyn FnMut(&str)>,
+        shared: Arc<Shared>,
+    ) -> (ExecutionResult, Vec<String>, Log) {
         let (to_core, core_in) = pipe();
         let (core_out, from_core) = pipe();
         let run = run_frame(&fixture("relay", "g-echo"), "");
@@ -1536,8 +1645,7 @@ mod tests {
             }
             seen
         });
-        let log = Log::default();
-        let seams = scripted_seams(&log, worker, hook);
+        let seams = scripted_seams_with(&log, worker, hook, wiring);
         let result = serve(core_in, core_out, session(), shared, seams).unwrap();
         (result, gateway.join().unwrap(), log)
     }
@@ -1734,6 +1842,378 @@ mod tests {
             let count = |step: &str| steps.iter().filter(|s| *s == step).count();
             assert_eq!((count("send"), count("cancel")), (1, cancels), "{i}");
         }
+    }
+
+    const OTHER: &str = "fedcba9876543210fedcba9876543210";
+    const EXPIRED: Duration = Duration::from_secs(11);
+
+    /// What stops a run before backend entry: a real preparation expiry on the scripted clock, or a recorded cause.
+    #[derive(Clone, Copy, Debug)]
+    enum Trigger {
+        Expiry,
+        Cause(CancelReason),
+    }
+
+    type Fields = Option<(ErrorCode, Stage, Option<LimitKind>)>;
+
+    /// Records the order of the `Steps` calls around the refusal.
+    struct Recording<S>(S, Rc<RefCell<Vec<&'static str>>>);
+
+    impl<S: Steps> Steps for Recording<S> {
+        fn before_spawn(&mut self, session: &mut HostSession) -> bool {
+            self.1.borrow_mut().push("before_spawn");
+            self.0.before_spawn(session)
+        }
+        fn refused(
+            &mut self,
+            session: &mut HostSession,
+            error: &codemode_sandbox::SandboxError,
+        ) -> bool {
+            self.1.borrow_mut().push("refused");
+            self.0.refused(session, error)
+        }
+        fn settled(&mut self, cleanup: Cleanup) {
+            self.1.borrow_mut().push("settled");
+            self.0.settled(cleanup);
+        }
+        fn entry_not_reached(&mut self) {
+            self.1.borrow_mut().push("entry_not_reached");
+            self.0.entry_not_reached();
+        }
+    }
+
+    /// A broker for runs that stop before any Worker exists.
+    struct Idle;
+
+    impl Broker for Idle {
+        const FORWARDS: bool = true;
+        fn authorize(&self, _: &str, _: &str) -> bool {
+            false
+        }
+        fn dispatch(&mut self, _: &str, _: &str, _: &Json, _: Duration) -> Option<CallOutcome> {
+            None
+        }
+    }
+
+    /// One relay launch against the scripted backend with the main latch routed to `log`: the result and the order
+    /// of the `Steps` calls the relay saw.
+    fn launched(
+        log: &Log,
+        wiring: Wiring,
+        shared: &Arc<Shared>,
+    ) -> (ExecutionResult, Vec<&'static str>) {
+        let route = log.clone();
+        let _seam = crate::run_code::tests::LatchSeam::route(Rc::new(move |id, rank| {
+            latch::record(&mut route.clone(), latch::LATCH, id, rank)
+        }));
+        let seams = scripted_seams_with(log, worker_script(&[]), Box::new(|_| {}), wiring);
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let mut steps = Recording(
+            Relay {
+                shared: shared.clone(),
+                out: Rc::new(RefCell::new(Out {
+                    w: Vec::new(),
+                    written: 0,
+                })),
+                store: seams.store,
+                identity: seams.identity,
+                validated: Instant::now(),
+                locked: false,
+                run_id: RUN.to_owned(),
+            },
+            events.clone(),
+        );
+        let mut session = session();
+        let cleanup = launch(
+            &mut session,
+            "1".to_owned(),
+            Json::Null,
+            Idle,
+            seams.admit,
+            seams.backend,
+            &mut steps,
+        );
+        let result = session.finish(cleanup);
+        let order = events.borrow().clone();
+        (result, order)
+    }
+
+    /// A following run on the same store with the relay's latch check: the result and the backend calls it made.
+    fn following_run(log: &Log) -> (ExecutionResult, usize) {
+        let counts = Rc::new(RefCell::new(Counts::default()));
+        let mut session = session();
+        let seen = log.clone();
+        let admit = move |session: &mut HostSession| {
+            crate::run_code::admit_on(session, latch::latched(&seen), || false)
+        };
+        let backend = counts.clone();
+        let cleanup = launch(
+            &mut session,
+            "1".to_owned(),
+            Json::Null,
+            Idle,
+            admit,
+            move || Counting(backend),
+            &mut (),
+        );
+        let result = session.finish(cleanup);
+        let calls = counts.borrow().calls;
+        (result, calls)
+    }
+
+    fn fields(result: &ExecutionResult) -> Fields {
+        let error = result.error.as_ref()?;
+        Some((error.code, error.stage, error.limit.map(|l| l.kind)))
+    }
+
+    /// The Host-visible result of a stop before backend entry (the R10 table): a recorded cause sets the status; an
+    /// expiry that only the sandbox judged is a refused preparation.
+    fn expected_stop(trigger: Trigger) -> (RunStatus, Fields) {
+        let prepare = Some((
+            ErrorCode::ResourceLimitExceeded,
+            Stage::Bootstrapping,
+            Some(LimitKind::PrepareTime),
+        ));
+        match trigger {
+            Trigger::Expiry => (RunStatus::Rejected, prepare),
+            Trigger::Cause(CancelReason::Deadline) => (RunStatus::TimedOut, prepare),
+            Trigger::Cause(_) => (RunStatus::Cancelled, None),
+        }
+    }
+
+    /// The store and wiring of a run that stops at `point`: before the lock write (after the stop check), during the
+    /// synced write, or after the write and before backend entry. The hook plants the lock of another run.
+    fn stop_before_entry(
+        trigger: Trigger,
+        point: &str,
+        shared: &Arc<Shared>,
+        deny_remove: bool,
+    ) -> (Log, Wiring) {
+        let log = Log::default();
+        log.2.set(deny_remove);
+        let clock = Rc::new(Cell::new(Duration::ZERO));
+        let (stop, ticks) = (shared.clone(), clock.clone());
+        let (planted, point_now) = (latch::run_lock_name(OTHER), point.to_owned());
+        *log.1.borrow_mut() = Some(Box::new(move |done: bool, mem: &mut Mem| {
+            if !done {
+                mem.files.insert(planted.clone(), "x\n".to_owned());
+            }
+            let at = match point_now.as_str() {
+                "before write" => !done,
+                "during write" => done,
+                _ => false,
+            };
+            match (at, trigger) {
+                (true, Trigger::Expiry) => ticks.set(EXPIRED),
+                (true, Trigger::Cause(cause)) => stop.stop(cause),
+                _ => {}
+            }
+        }));
+        let after = point == "after write";
+        let wiring = Wiring {
+            shared: Some(shared.clone()),
+            gate: true,
+            at: match trigger {
+                Trigger::Cause(cause) if after => Some(("enter", cause)),
+                _ => None,
+            },
+            clock,
+            after_lock: (after && matches!(trigger, Trigger::Expiry)).then_some(EXPIRED),
+            ..Wiring::default()
+        };
+        (log, wiring)
+    }
+
+    const POINTS: [&str; 3] = ["before write", "during write", "after write"];
+
+    fn triggers() -> [Trigger; 4] {
+        [
+            Trigger::Expiry,
+            Trigger::Cause(CancelReason::User),
+            Trigger::Cause(CancelReason::Shutdown),
+            Trigger::Cause(CancelReason::Deadline),
+        ]
+    }
+
+    /// m2-followups spec R3, AC-3 positive: a real preparation expiry or a recorded cause (user cancel, relay EOF,
+    /// deadline) at each of three points before backend entry. The Worker is never created, the hook runs once after the
+    /// refusal, only the core's own lock is removed, the cleanup stays Unknown and the Host-visible error fields are
+    /// those of the R10 table.
+    #[test]
+    fn a_stop_before_backend_entry_removes_the_own_run_lock() {
+        let (name, other) = (latch::run_lock_name(RUN), latch::run_lock_name(OTHER));
+        for trigger in triggers() {
+            for point in POINTS {
+                let case = format!("{trigger:?} {point}");
+                let shared = Arc::new(Shared::new(quiet, nothing));
+                let (log, wiring) = stop_before_entry(trigger, point, &shared, false);
+                let (result, order) = launched(&log, wiring, &shared);
+                // The hook runs only for a false `backend_entered`, after `refused`, once, and nothing settles.
+                assert_eq!(
+                    order,
+                    ["before_spawn", "refused", "entry_not_reached"],
+                    "{case}"
+                );
+                assert_eq!(result.cleanup, Cleanup::Unknown, "{case}");
+                assert!(result.output.is_none(), "{case}");
+                let (status, want) = expected_stop(trigger);
+                assert_eq!((result.status, fields(&result)), (status, want), "{case}");
+                if let Some(limit) = result.error.as_ref().and_then(|e| e.limit) {
+                    match trigger {
+                        Trigger::Expiry => assert_eq!(limit.observed, 11_000, "{case}"),
+                        Trigger::Cause(_) => assert!(limit.observed < 10_000, "{case}"),
+                    }
+                }
+                // No Worker spawn; the lock was written then removed once; the lock of another run stays.
+                let mut mem = log.0.borrow_mut();
+                assert_eq!(
+                    mem.events,
+                    [format!("append {name}"), format!("remove {name}")],
+                    "{case}"
+                );
+                assert_eq!(mem.files.keys().collect::<Vec<_>>(), [&other], "{case}");
+                mem.files.clear();
+                drop(mem);
+                // Nothing else blocks a following run, which reaches its backend.
+                let (_, calls) = following_run(&log);
+                assert!(calls > 0, "{case}");
+            }
+        }
+    }
+
+    /// AC-3 negative: a backend entry error is a possible entry, so the hook never runs and the lock stays whatever
+    /// cause was recorded before, inside or after the backend call, relay EOF included. The first run keeps its own
+    /// Host-visible result, and a following run on the same store is refused with CleanupFailed before any probe.
+    #[test]
+    fn a_backend_entry_error_keeps_the_run_lock() {
+        let name = latch::run_lock_name(RUN);
+        let causes = [
+            None,
+            Some(CancelReason::User),
+            Some(CancelReason::Shutdown),
+            Some(CancelReason::Deadline),
+        ];
+        for cause in causes {
+            for point in ["enter", "spawn", "reaped"] {
+                let case = format!("{cause:?} {point}");
+                let shared = Arc::new(Shared::new(quiet, nothing));
+                let wiring = Wiring {
+                    shared: Some(shared.clone()),
+                    at: cause.map(|c| (point, c)),
+                    spawn_fault: true,
+                    ..Wiring::default()
+                };
+                let log = Log::default();
+                let (result, order) = launched(&log, wiring, &shared);
+                assert_eq!(order, ["before_spawn", "refused"], "{case}");
+                assert_eq!(result.cleanup, Cleanup::Unknown, "{case}");
+                let (status, want) = match cause {
+                    None => (
+                        RunStatus::Rejected,
+                        Some((ErrorCode::IsolationSetupFailed, Stage::Bootstrapping, None)),
+                    ),
+                    Some(cause) => expected_stop(Trigger::Cause(cause)),
+                };
+                assert_eq!((result.status, fields(&result)), (status, want), "{case}");
+                // The lock was written, the Worker spawn was attempted once, and the main latch got the line.
+                let mut mem = log.0.borrow_mut();
+                assert_eq!(
+                    mem.events,
+                    [
+                        format!("append {name}"),
+                        "spawn".to_owned(),
+                        format!("append {}", latch::LATCH)
+                    ],
+                    "{case}"
+                );
+                // The run lock alone refuses a following run, with no probe or backend call.
+                mem.files.remove(latch::LATCH);
+                assert_eq!(latch::latched(&*mem), Some(vec![name.clone()]), "{case}");
+                drop(mem);
+                let (next, calls) = following_run(&log);
+                assert_eq!(calls, 0, "{case}");
+                assert_eq!(next.status, RunStatus::Rejected, "{case}");
+                assert_eq!(
+                    fields(&next),
+                    Some((ErrorCode::CleanupFailed, Stage::Probed, None)),
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    /// AC-3 negative, failed removal: a store whose remove fails with PermissionDenied and keeps the file. A real
+    /// non-entry launch tries once, keeps its own and the other run's lock, gives the Host the same result and
+    /// order as the successful removal, and the next run is refused with CleanupFailed.
+    #[test]
+    fn a_failed_lock_removal_keeps_the_lock_and_the_result() {
+        let (name, other) = (latch::run_lock_name(RUN), latch::run_lock_name(OTHER));
+        let trigger = Trigger::Cause(CancelReason::User);
+        let run = |deny: bool| {
+            let shared = Arc::new(Shared::new(quiet, nothing));
+            let (log, wiring) = stop_before_entry(trigger, "after write", &shared, deny);
+            let (result, order) = launched(&log, wiring, &shared);
+            (log, result, order)
+        };
+        let (removed_log, removed, removed_order) = run(false);
+        let (kept_log, kept, kept_order) = run(true);
+        assert_eq!(
+            removed_order,
+            ["before_spawn", "refused", "entry_not_reached"]
+        );
+        assert_eq!(kept_order, removed_order);
+        let json =
+            |r: &ExecutionResult| String::from_utf8(result_json(r).to_bytes().unwrap()).unwrap();
+        assert_eq!(json(&kept), json(&removed));
+        assert_eq!(
+            (kept.status, kept.cleanup),
+            (RunStatus::Cancelled, Cleanup::Unknown)
+        );
+        let want = [format!("append {name}"), format!("remove {name}")];
+        assert_eq!(removed_log.0.borrow().events, want);
+        let mem = kept_log.0.borrow();
+        assert_eq!(mem.events, want, "one remove attempt");
+        assert_eq!(mem.files.keys().collect::<Vec<_>>(), [&name, &other]);
+        drop(mem);
+        let (next, calls) = following_run(&kept_log);
+        assert_eq!(calls, 0);
+        assert_eq!(
+            fields(&next),
+            Some((ErrorCode::CleanupFailed, Stage::Probed, None))
+        );
+    }
+
+    /// The hook removes only a lock this core wrote: nothing without a written lock, and a failing removal leaves it.
+    #[test]
+    fn entry_not_reached_removes_only_its_own_written_lock() {
+        let (name, other) = (latch::run_lock_name(RUN), latch::run_lock_name(OTHER));
+        let mut mem = Mem::default();
+        mem.files.insert(other.clone(), "x\n".to_owned());
+        mem.files.insert(name.clone(), "x\n".to_owned());
+        let mut steps = relay_steps(Ok(mem), Arc::new(Shared::new(quiet, nothing)));
+        // locked is false: this core wrote nothing, so it removes nothing.
+        steps.entry_not_reached();
+        assert_eq!(steps.store.as_ref().unwrap().files.len(), 2);
+        steps.locked = true;
+        steps.entry_not_reached();
+        assert_eq!(
+            steps
+                .store
+                .as_ref()
+                .unwrap()
+                .files
+                .keys()
+                .collect::<Vec<_>>(),
+            [&other]
+        );
+        // A store that cannot be used and a lock that is already gone change nothing and do not panic.
+        steps.entry_not_reached();
+        let mut steps = relay_steps(
+            Err(io::ErrorKind::PermissionDenied.into()),
+            Arc::new(Shared::new(quiet, nothing)),
+        );
+        steps.locked = true;
+        steps.entry_not_reached();
     }
 
     /// Review F4: relay EOF after run and before spawn cancels with no Worker and no run lock, on an explicit schedule:

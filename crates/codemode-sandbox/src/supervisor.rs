@@ -421,6 +421,9 @@ pub struct Sandbox<B> {
     cap: u32,
     /// 한 번이라도 회수가 Verified가 아니었으면 이 Sandbox는 새 실행을 CleanupFailed로 거부한다(spec §6).
     cleanup_uncertain: bool,
+    /// Whether the last `spawn` reached the backend's `spawn_fixed_worker`, the first point at which a Worker may exist
+    /// (m2-followups spec R3). Per call: false at its start, true right before that call.
+    backend_entered: bool,
 }
 
 fn error(code: ErrorCode, stage: Stage) -> SandboxError {
@@ -480,7 +483,14 @@ impl<B: Backend> Sandbox<B> {
             active: 0,
             cap: 1,
             cleanup_uncertain: false,
+            backend_entered: false,
         }
+    }
+
+    /// True when the last `spawn` called the backend's `spawn_fixed_worker`. False proves that no Worker creation was
+    /// attempted by that call; no other evidence (stage, code, stop cause) does.
+    pub fn backend_entered(&self) -> bool {
+        self.backend_entered
     }
 
     pub fn backend(&self) -> &B {
@@ -587,6 +597,7 @@ impl<B: Backend> Sandbox<B> {
         &mut self,
         prepared: PreparedSandbox,
     ) -> Result<IsolatedWorker<B::Process>, SandboxError> {
+        self.backend_entered = false;
         // 둘 이상 준비한 경우에도 살아 있는 Worker가 한도면 Worker를 만들기 전에 거부한다.
         self.admit_worker(&prepared.policy, Stage::Bootstrapping)?;
         self.prepare_expired(prepared.validated_at, prepared.policy, Stage::Bootstrapping)?;
@@ -594,6 +605,8 @@ impl<B: Backend> Sandbox<B> {
         if !self.backend.enter(&prepared.run_id, Phase::Starting) {
             return Err(error(SIGNAL_ABORT, Stage::Bootstrapping));
         }
+        // Set before the call so that no error, unwind or later edit can leave a possible entry unmarked.
+        self.backend_entered = true;
         let process = self
             .backend
             .spawn_fixed_worker(&prepared.policy, &prepared.run_id)
