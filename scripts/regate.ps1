@@ -1,5 +1,5 @@
-# regate.ps1: 재관문 절차(docs/specs/regate.md)의 도구다. 이미지 해시나 OS 키(UBR 포함)가 바뀌어 관문 인정표 행을 다시 얻을 때,
-# 단계마다 고정 명령을 jobrun 감독 아래 실행하고 판정을 .local/proofs/regate/<ID>/state.json에 덧붙인다.
+# regate.ps1: the tool of the regate procedure (docs/specs/regate.md). When an image hash or the OS key (UBR included) changes and the gate row has to be obtained again,
+# it runs each step's fixed commands under tether supervision and appends the verdict to .local/proofs/regate/<ID>/state.json.
 # 하는 일: 단계 실행과 판정, 행 초안 작성, 승인된 초안으로 표 교체(apply).
 # 하지 않는 일: 상승 실행, 잠금(cleanup-uncertain*·stale-gate-row)·.local/runs 항목 삭제, 행 승인, 온라인 업데이트 조회.
 # 쓰는 곳: .local/proofs/regate/<ID>/, .local/config/native-fixtures.json(build), .local/config/gate-table.json(apply),
@@ -49,6 +49,13 @@ $Cases = @(
     @('capability-grants', 420), @('child-deny-launcher-exit', 60)
 )
 $LifecycleSeconds = 420
+# Supervisor (spec R9). tether's own exit codes: 124 deadline, 125 launching chain gone, 126 setup/usage/start failure, 137 stop by --stop.
+$SupervisorMaxSeconds = 10800
+# n08-observe.ps1 has no exit statement, so a normal run under pwsh -File ends with 0 and any terminating error ends with 1.
+$N08NormalExit = 0
+# Preflight's synthetic supervisor checks: fixed commands with no spaces in any argument.
+$PreflightExit7 = @('pwsh', '-NoProfile', '-Command', 'exit', '7')
+$PreflightSleep = @('pwsh', '-NoProfile', '-Command', 'Start-Sleep', '30')
 $Fixtures7 = @('echo', 'deny', 'memory', 'cpu', 'surface', 'throw', 'wait')
 $Prereq = @{
     build = @('preflight'); static = @('build'); cases = @('static'); lifecycle = @('cases'); n08 = @('lifecycle')
@@ -175,14 +182,51 @@ if ($Token.Elevated -or $Token.Admin -or $Token.Rid -gt 0x2000) {
     exit 2
 }
 
-# ---- 외부 명령: 모두 jobrun --timeout N --으로 감독하고 stdout은 OutFile, stderr는 OutFile.err에 둔다 ----
+# ---- External commands: all run under tether --timeout N --; stdout goes to OutFile and stderr to OutFile.err ----
+# The one place that builds the supervisor argument list: a limit below 1 s or above 10800 s and an empty command are refused.
+# (--timeout 0 means no limit and is for the owner's terminal only.)
+function Get-SupervisorArgv([int]$Seconds, [string[]]$Cmd) {
+    if ($Seconds -lt 1 -or $Seconds -gt $SupervisorMaxSeconds) { throw "supervisor limit must be 1..$SupervisorMaxSeconds s, got $Seconds" }
+    if (-not $Cmd -or [string]::IsNullOrWhiteSpace($Cmd[0])) { throw 'supervisor command is empty' }
+    @('--timeout', "$Seconds", '--') + $Cmd
+}
 function Invoke-Job([int]$Seconds, [string[]]$Cmd, [string]$OutFile) {
-    $a = @('--timeout', "$Seconds", '--') + $Cmd
-    if ($OutFile) { $out = & jobrun @a 2>"$OutFile.err" } else { $out = & jobrun @a 2>$null }
+    $a = Get-SupervisorArgv $Seconds $Cmd
+    if ($OutFile) { $out = & tether @a 2>"$OutFile.err" } else { $out = & tether @a 2>$null }
     $code = $LASTEXITCODE
     $text = (@($out | ForEach-Object { "$_" })) -join $LF
     if ($OutFile) { Write-Text $OutFile ($text + $LF) }
     [pscustomobject]@{ Code = $code; Text = $text }
+}
+function Get-OwnerEchoText([string]$RunId) {
+    $c = 'tether ' + ((Get-SupervisorArgv 60 @($CliRel, 'run-code', '--code', "$Fixtures/run-code/echo.js")) -join ' ')
+    "owner command (administrator terminal, repository root, pwsh): $c > .local/proofs/regate/$RunId/elevated-echo.json"
+}
+# Return-status boundary of one n08 attempt (spec R9). The observer's evidence counts only after the observer's own normal exit:
+# any other code (the supervisor's 124, 125, 126 and 137 included, or no integer at all) is a supervisor failure, never "pass" or "not pass".
+# Test-N08Admissible is the one predicate: the guarded reader and the pure classifier both use it.
+function Test-N08Admissible($Code) { $Code -is [int] -and $Code -eq $N08NormalExit }
+function Test-N08Summary($Sum) {
+    [bool]($Sum -and ([string](Get-Path $Sum 'verdict_hint')).StartsWith('review:') -and (Get-Path $Sum 'gap_count') -eq 0 -and (Get-Path $Sum 'product_sockets') -eq 0 -and (Get-Path $Sum 'unexpected_product_processes') -eq 0)
+}
+# Pure: the supervisor code and the already read summary value in, the attempt label out.
+function Get-N08Attempt($Code, $Summary) {
+    if (-not (Test-N08Admissible $Code)) { return 'supervisor-failed:' + $(if ($Code -is [int]) { $Code } else { 'unknown' }) }
+    if (Test-N08Summary $Summary) { 'pass' } else { 'not pass' }
+}
+# Guarded I/O: for a code that is not admissible nothing is listed or read (empty result). Otherwise it lists the files the observer
+# newly wrote (names not in Before) and reads the summary line of the single observer jsonl.
+function Read-N08Evidence($Code, [string]$Dir, [string[]]$Before) {
+    $res = [pscustomobject]@{ New = @(); Summary = $null }
+    if (-not (Test-N08Admissible $Code)) { return $res }
+    $res.New = @(Get-ChildItem -LiteralPath $Dir -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -cnotin $Before } | Sort-Object Name)
+    $obs = @($res.New | Where-Object { $_.Name -cmatch '^observer-.*\.jsonl\z' })
+    if ($obs.Count -eq 1) {
+        foreach ($l in [IO.File]::ReadLines($obs[0].FullName)) {
+            if ($l -like '*"kind":"summary"*') { $o = $l | ConvertFrom-Json; if ($o.kind -ceq 'summary') { $res.Summary = $o } }
+        }
+    }
+    $res
 }
 
 # ---- 단계 상태: 점검 목록·증거 파일·기록 ----
@@ -470,6 +514,13 @@ function Test-C17([string]$Id, $R, [int]$Code) {
 
 # ---- 단계 ----
 function Step-Preflight {
+    $tether = Get-Command tether -CommandType Application -ErrorAction SilentlyContinue
+    Add-Check 'tether resolves' ([bool]$tether)
+    if (-not $tether) { return }
+    $e7 = Invoke-Job 60 $PreflightExit7 (StepFile 'tether-exit7.txt')
+    Add-Check 'tether returns the command exit code (synthetic exit 7)' ($e7.Code -eq 7) "code=$($e7.Code)"
+    $dl = Invoke-Job 1 $PreflightSleep (StepFile 'tether-deadline.txt')
+    Add-Check 'tether 1 s limit on a fixed sleeping command returns 124' ($dl.Code -eq 124) "code=$($dl.Code)"
     Add-Check 'non-elevated, Medium integrity' ((-not $Token.Elevated) -and $Token.Rid -eq 0x2000)
     $g = Invoke-Job 60 @('git', 'status', '--porcelain') (StepFile 'git-status.txt')
     Add-Check 'git status --porcelain is empty' ($g.Code -eq 0 -and $g.Text.Trim() -eq '')
@@ -679,26 +730,22 @@ function Step-Lifecycle {
 function Step-N08 {
     $dir = Join-Path $Root $N08Rel
     $passed = 0
+    $attempts = [Collections.Generic.List[string]]::new()
     for ($i = 1; $i -le 3 -and $passed -lt 2; $i++) {
         $before = @(Get-ChildItem -LiteralPath $dir -File -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
-        [void](Invoke-Job 360 @([Environment]::ProcessPath, '-NoProfile', '-File', (Join-Path $Root "$Fixtures\n08-observe.ps1")) (StepFile "n08-run-$i.txt"))
-        $new = @(Get-ChildItem -LiteralPath $dir -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -cnotin $before } | Sort-Object Name)
-        $obs = @($new | Where-Object { $_.Name -cmatch '^observer-.*\.jsonl\z' })
-        $sum = $null
-        if ($obs.Count -eq 1) {
-            foreach ($l in [IO.File]::ReadLines($obs[0].FullName)) {
-                if ($l -like '*"kind":"summary"*') { $o = $l | ConvertFrom-Json; if ($o.kind -ceq 'summary') { $sum = $o } }
-            }
-        }
-        $ok = $sum -and ([string](Get-Path $sum 'verdict_hint')).StartsWith('review:') -and (Get-Path $sum 'gap_count') -eq 0 -and (Get-Path $sum 'product_sockets') -eq 0 -and (Get-Path $sum 'unexpected_product_processes') -eq 0
-        $script:Data["run$i"] = if ($ok) { 'pass' } else { 'not pass' }
-        if ($ok) { $passed++; foreach ($f in $new) { $script:Files.Add((Get-Rel $f.FullName)) } }
+        $r = Invoke-Job 360 @([Environment]::ProcessPath, '-NoProfile', '-File', (Join-Path $Root "$Fixtures\n08-observe.ps1")) (StepFile "n08-run-$i.txt")
+        # After a supervisor failure nothing the observer wrote is listed or read (guarded reader); the classifier is pure.
+        $ev = Read-N08Evidence $r.Code $dir $before
+        $attempt = Get-N08Attempt $r.Code $ev.Summary
+        $script:Data["run$i"] = $attempt
+        $attempts.Add($attempt)
+        if ($attempt -ceq 'pass') { $passed++; foreach ($f in $ev.New) { $script:Files.Add((Get-Rel $f.FullName)) } }
     }
-    Add-Check 'two passing observer runs (at most three attempts)' ($passed -ge 2) "passed=$passed"
+    Add-Check 'two passing observer runs (at most three attempts)' ($passed -ge 2) "passed=$passed attempts=$($attempts -join ',')"
 }
 
 # Host 앱의 셸에서 직접 실행한다(바깥 감독 도구를 더하지 않는다: 계보의 Job 소속이 Host 앱 자신의 상태여야 한다).
-# fixture가 같은 프로세스에서 돌아야 계보가 이전 기록과 같다. fixture 안의 제품 명령은 fixture가 jobrun으로 감독한다.
+# The fixture must run in this same process so the lineage matches the earlier records; the fixture supervises its own product command with tether.
 function Step-HostNested {
     Initialize-BuildKey
     $fx = Join-Path $Root "$Fixtures\host-nested.ps1"
@@ -726,8 +773,8 @@ function Step-Ctrlc {
     Initialize-BuildKey
     $reportFile = StepFile 'ctrlc.report.json'
     $null = Read-Host 'Press Enter to start cancel-timeout, wait about 2 seconds, then press Ctrl-C once (within 5 seconds)'
-    $a = @('--timeout', '180', '--', $CliRel, 'conformance', '--case', 'cancel-timeout', '--manifest', $ManifestRel)
-    $proc = Start-Process -FilePath 'jobrun' -ArgumentList $a -NoNewWindow -PassThru -RedirectStandardOutput $reportFile
+    $a = Get-SupervisorArgv 180 @($CliRel, 'conformance', '--case', 'cancel-timeout', '--manifest', $ManifestRel)
+    $proc = Start-Process -FilePath 'tether' -ArgumentList $a -NoNewWindow -PassThru -RedirectStandardOutput $reportFile
     $null = $proc.Handle
     try {
         $proc.WaitForExit()
@@ -842,12 +889,12 @@ function Step-Apply {
     Add-Check 'doctor reports no stale-gate-row' ($doc.Json -and (Get-Path $doc.Json 'staleGateRow') -eq $false)
     Add-Check 'doctor table SHA-256 equals the written table' ($doc.Json -and (Get-Path $doc.Json 'probe', 'gate_table_sha256') -ceq $sha)
     if (Test-AnyFail) { Say 'stop and ask the owner: the table was replaced (the old one is kept in the step directory)' }
-    else { Say "owner command (administrator terminal, repository root, pwsh): jobrun --timeout 60 -- $CliRel run-code --code $Fixtures/run-code/echo.js > .local/proofs/regate/$Run/elevated-echo.json" }
+    else { Say (Get-OwnerEchoText $Run) }
 }
 
 function Step-Post {
     $echoOut = Join-Path $script:RunDir 'elevated-echo.json'
-    if (-not (Test-Path -LiteralPath $echoOut)) { Say "owner command (administrator terminal, repository root, pwsh): jobrun --timeout 60 -- $CliRel run-code --code $Fixtures/run-code/echo.js > .local/proofs/regate/$Run/elevated-echo.json" }
+    if (-not (Test-Path -LiteralPath $echoOut)) { Say (Get-OwnerEchoText $Run) }
     foreach ($id in $Fixtures7) {
         $js = "$Fixtures/run-code/$id.js"
         $script:Data["sha256_$id"] = Get-FileSha (Join-Path $Root $js)
@@ -895,7 +942,7 @@ function Step-DriveChange {
     try {
         Add-Check 'target has no ACE for application packages or capability SIDs' (Test-NoPackageAce $mount) -Block
         if (Test-AnyFail) { return }
-        $p = Start-Process -FilePath 'jobrun' -ArgumentList @('--timeout', '60', '--', $CliRel, 'run-code', '--code', "$Fixtures/run-code/wait.js") -NoNewWindow -PassThru -RedirectStandardOutput $out -RedirectStandardError "$out.err"
+        $p = Start-Process -FilePath 'tether' -ArgumentList (Get-SupervisorArgv 60 @($CliRel, 'run-code', '--code', "$Fixtures/run-code/wait.js")) -NoNewWindow -PassThru -RedirectStandardOutput $out -RedirectStandardError "$out.err"
         $null = $p.Handle
         $seen = $false
         $deadline = [DateTime]::UtcNow.AddSeconds(10)
@@ -1175,6 +1222,94 @@ function Invoke-SelfTest {
         Assert-That 'C-17: surface plain object, all undefined passes' (Test-C17 'surface' (Find-Json '{"status":"completed","output":{"value":{"a":"undefined"},"content":[]},"error":null,"cleanup":"verified","calls":[]}' 'status') 0)
         Assert-That 'C-17: surface with an empty value fails' (-not (Test-C17 'surface' (Find-Json '{"status":"completed","output":{"value":{},"content":[]},"error":null,"cleanup":"verified","calls":[]}' 'status') 0))
         Assert-That 'C-17: echo needs one response_received call' (-not (Test-C17 'echo' (& $j '{"status":"completed","output":{"value":{"x":"synthetic"},"content":[]},"error":null,"cleanup":"verified","calls":[]}') 0))
+        # Supervisor (spec R9): argument shape and bounds, the n08 attempt boundary, the owner texts and the changed files
+        $throws = { param($b) try { [void](& $b); $false } catch { $true } }
+        Assert-That 'supervisor argv: shape' (((Get-SupervisorArgv 60 @('git', 'status')) -join '|') -ceq '--timeout|60|--|git|status')
+        Assert-That 'supervisor argv: the 1 s lower bound is accepted' (((Get-SupervisorArgv 1 @('x')) -join '|') -ceq '--timeout|1|--|x')
+        Assert-That 'supervisor argv: the 10800 s upper bound is accepted' (((Get-SupervisorArgv 10800 @('x')) -join '|') -ceq '--timeout|10800|--|x')
+        foreach ($bad in 0, -1, 10801) { Assert-That "supervisor argv: a limit of $bad s is refused" (& $throws { Get-SupervisorArgv $bad @('x') }) }
+        Assert-That 'supervisor argv: an empty command is refused' (& $throws { Get-SupervisorArgv 60 @() })
+        Assert-That 'supervisor argv: a null command is refused' (& $throws { Get-SupervisorArgv 60 $null })
+        Assert-That 'supervisor argv: a blank first element is refused' (& $throws { Get-SupervisorArgv 60 @(' ') })
+        Assert-That 'supervisor argv: the preflight synthetic commands are admissible' (((Get-SupervisorArgv 60 $PreflightExit7) -join '|') -ceq '--timeout|60|--|pwsh|-NoProfile|-Command|exit|7' -and ((Get-SupervisorArgv 1 $PreflightSleep) -join '|') -ceq '--timeout|1|--|pwsh|-NoProfile|-Command|Start-Sleep|30')
+        $n8 = { param($hint, $gap, $sock, $unx) [pscustomobject]@{ kind = 'summary'; verdict_hint = $hint; gap_count = $gap; product_sockets = $sock; unexpected_product_processes = $unx } }
+        $n8good = & $n8 'review: all controls met the plan threshold (9/10)' 0 0 0
+        $n8run = { param($code, $sum) Get-N08Attempt $code $sum }
+        foreach ($c in 124, 125, 126, 137, 1, 2, -1) {
+            Assert-That "n08 attempt: a passing-looking summary with code $c is supervisor-failed:$c" ((& $n8run $c $n8good) -ceq "supervisor-failed:$c")
+            Assert-That "n08 attempt: code $c is not admissible" (-not (Test-N08Admissible $c))
+        }
+        Assert-That 'n08 attempt: no integer code is supervisor-failed:unknown' ((& $n8run $null $n8good) -ceq 'supervisor-failed:unknown' -and -not (Test-N08Admissible $null))
+        Assert-That 'n08 attempt: a text "0" is not the normal exit code' ((& $n8run '0' $n8good) -ceq 'supervisor-failed:unknown' -and -not (Test-N08Admissible '0'))
+        Assert-That 'n08 attempt: code 0 is admissible' (Test-N08Admissible 0)
+        Assert-That 'n08 attempt: code 0 with the passing summary is pass' ((& $n8run 0 $n8good) -ceq 'pass')
+        # Guarded reader: a directory holding a passing-looking observer file is neither listed nor read for a code that is not admissible.
+        $evDir = Join-Path $tmp 'n08-evidence'
+        [void](New-Item -ItemType Directory -Path $evDir -Force)
+        Write-Text (Join-Path $evDir 'observer-x.jsonl') ('{"kind":"summary","verdict_hint":"review: ok","gap_count":0,"product_sockets":0,"unexpected_product_processes":0}' + $LF)
+        foreach ($c in 124, 125, 126, 137, 1, $null, '0') {
+            $e = Read-N08Evidence $c $evDir @()
+            Assert-That "n08 reader: nothing is listed or read for code '$c'" (@($e.New).Count -eq 0 -and $null -eq $e.Summary)
+        }
+        $e0 = Read-N08Evidence 0 $evDir @()
+        Assert-That 'n08 reader: code 0 lists the new file and reads its summary' (@($e0.New).Count -eq 1 -and (Test-N08Summary $e0.Summary) -and (Get-N08Attempt 0 $e0.Summary) -ceq 'pass')
+        $e1 = Read-N08Evidence 0 $evDir @('observer-x.jsonl')
+        Assert-That 'n08 reader: a file that existed before the attempt is not new evidence' (@($e1.New).Count -eq 0 -and $null -eq $e1.Summary -and (Get-N08Attempt 0 $e1.Summary) -ceq 'not pass')
+        Assert-That 'n08 attempt: code 0 with a missing summary is not pass' ((& $n8run 0 $null) -ceq 'not pass')
+        Assert-That 'n08 attempt: code 0 with an empty summary object is not pass' ((& $n8run 0 ([pscustomobject]@{ kind = 'summary' })) -ceq 'not pass')
+        Assert-That 'n08 attempt: code 0 with a blocked hint is not pass' ((& $n8run 0 (& $n8 'blocked: x' 0 0 0)) -ceq 'not pass')
+        Assert-That 'n08 attempt: code 0 with a fail hint is not pass' ((& $n8run 0 (& $n8 'fail' 0 0 0)) -ceq 'not pass')
+        Assert-That 'n08 attempt: code 0 with a gap is not pass' ((& $n8run 0 (& $n8 'review: ok' 1 0 0)) -ceq 'not pass')
+        Assert-That 'n08 attempt: code 0 with a product socket is not pass' ((& $n8run 0 (& $n8 'review: ok' 0 1 0)) -ceq 'not pass')
+        Assert-That 'n08 attempt: code 0 with an unexpected product process is not pass' ((& $n8run 0 (& $n8 'review: ok' 0 0 1)) -ceq 'not pass')
+        Assert-That 'n08 attempt: a supervisor failure is never merged into not pass' ((& $n8run 137 $null) -cne 'not pass' -and (& $n8run 137 $null) -cne 'pass')
+        $echoText = Get-OwnerEchoText '20261210T051234Z-abc1234'
+        Assert-That 'owner text: the elevated echo command names tether with a 60 s limit' ($echoText -cmatch '^owner command \(administrator terminal, repository root, pwsh\): tether --timeout 60 -- \S+codemode\.exe run-code --code \S+/echo\.js > \.local/proofs/regate/20261210T051234Z-abc1234/elevated-echo\.json\z')
+        $old = 'job' + 'run'
+        $selfFns = @()
+        $fixtureNames = @('host-nested.ps1', 'elevated-host.ps1', 'ctrlc-probe.ps1')
+        foreach ($f in @($PSCommandPath) + @($fixtureNames | ForEach-Object { Join-Path $Root "$Fixtures\$_" })) {
+            $leaf = [IO.Path]::GetFileName($f)
+            $text = [IO.File]::ReadAllText($f)
+            $te = $null
+            $tt = $null
+            $ast = [Management.Automation.Language.Parser]::ParseInput($text, [ref]$tt, [ref]$te)
+            Assert-That "supervisor: $leaf parses and does not name the old supervisor" ($te.Count -eq 0 -and $text.IndexOf($old, [StringComparison]::OrdinalIgnoreCase) -lt 0)
+            $cmds = @($ast.FindAll({ param($n) $n -is [Management.Automation.Language.CommandAst] }, $true))
+            $sp = @($cmds | Where-Object { $_.GetCommandName() -ieq 'Start-Process' })
+            $want = switch ($leaf) { 'regate.ps1' { 2 } 'elevated-host.ps1' { 1 } default { 0 } }
+            $viaTether = @($sp | Where-Object {
+                    $els = @($_.CommandElements)
+                    $hit = $false
+                    for ($k = 0; $k -lt $els.Count - 1; $k++) {
+                        if ($els[$k] -is [Management.Automation.Language.CommandParameterAst] -and $els[$k].ParameterName -ieq 'FilePath' -and $els[$k + 1] -is [Management.Automation.Language.StringConstantExpressionAst] -and $els[$k + 1].Value -ceq 'tether') { $hit = $true }
+                    }
+                    $hit
+                })
+            Assert-That "supervisor: every Start-Process of $leaf starts tether ($want expected)" ($sp.Count -eq $want -and $viaTether.Count -eq $want)
+            if ($leaf -in @('host-nested.ps1', 'elevated-host.ps1')) {
+                $calls = @($cmds | Where-Object { $_.InvocationOperator -eq 'Ampersand' -and $_.CommandElements[0] -is [Management.Automation.Language.StringConstantExpressionAst] -and $_.CommandElements[0].Value -ceq 'tether' })
+                Assert-That "supervisor: $leaf calls tether for its fixed command" ($calls.Count -eq 1)
+            }
+            if ($leaf -ceq 'regate.ps1') { $selfFns = @($ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] }, $true)) }
+        }
+        foreach ($fn in 'Invoke-Job', 'Get-OwnerEchoText', 'Step-Ctrlc', 'Step-DriveChange') {
+            $def = @($selfFns | Where-Object { $_.Name -ceq $fn })
+            Assert-That "supervisor: $fn builds its supervisor arguments through Get-SupervisorArgv" ($def.Count -eq 1 -and @($def[0].Body.FindAll({ param($n) $n -is [Management.Automation.Language.CommandAst] -and $n.GetCommandName() -ceq 'Get-SupervisorArgv' }, $true)).Count -eq 1)
+        }
+        $probe = [IO.File]::ReadAllText((Join-Path $Root "$Fixtures\ctrlc-probe.ps1"))
+        $pt = $null
+        $pe = $null
+        $pastAst = [Management.Automation.Language.Parser]::ParseInput($probe, [ref]$pt, [ref]$pe)
+        $pcmds = @($pastAst.FindAll({ param($n) $n -is [Management.Automation.Language.CommandAst] }, $true))
+        Assert-That 'ctrlc-probe: no call operator, dot-sourcing or process-creating command' (@($pcmds | Where-Object { $_.InvocationOperator -ne 'Unknown' -or $_.GetCommandName() -iin @('Start-Process', 'Start-Job', 'Start-ThreadJob', 'Invoke-Expression', 'iex', 'Invoke-Command', 'Invoke-CimMethod', 'Invoke-WmiMethod') }).Count -eq 0)
+        Assert-That 'ctrlc-probe: no process-creating API name in the script or its C# text' ($probe -cnotmatch '(?i)Diagnostics\.Process|ProcessStartInfo|CreateProcess|Process\]::Start|Win32_Process|ShellExecute')
+        Assert-That 'ctrlc-probe: the Ctrl-C flag is volatile and no script block handles the event' ($probe -cmatch 'static volatile bool' -and $probe -cmatch 'CancelKeyPress \+=' -and $probe -cnotmatch 'Register-ObjectEvent|add_CancelKeyPress')
+        Assert-That 'ctrlc-probe: one cleanup function with one resource deletion' (([regex]::Matches($probe, 'function Complete-Probe')).Count -eq 1 -and ([regex]::Matches($probe, [regex]::Escape('[IO.File]::Delete('))).Count -eq 1)
+        Assert-That 'ctrlc-probe: the process ends through Environment.Exit on the cleanup path' ($probe -cmatch [regex]::Escape('[Environment]::Exit('))
+        $codes = @('CodeCtrlC', 'CodeExpired', 'CodeFailed' | ForEach-Object { $m = [regex]::Match($probe, '\$' + $_ + '\s*=\s*(\d+)'); if ($m.Success) { [int64]$m.Groups[1].Value } else { -1 } })
+        Assert-That 'ctrlc-probe: three distinct dedicated exit codes outside {0, 1, 124, 125, 126, 137, 0xC000013A}' ($codes.Count -eq 3 -and @($codes | Select-Object -Unique).Count -eq 3 -and @($codes | Where-Object { $_ -in @(-1, 0, 1, 124, 125, 126, 137, 3221225786) }).Count -eq 0)
+        Assert-That 'ctrlc-probe: the marker prefix is fixed' ($probe -cmatch '\$Prefix = ''ctrlc-probe-''')
     } finally {
         $full = [IO.Path]::GetFullPath($tmp)
         if ($full.StartsWith([IO.Path]::GetFullPath($tmpRoot) + '\', [StringComparison]::OrdinalIgnoreCase)) { Remove-Item -LiteralPath $full -Recurse -Force -ErrorAction SilentlyContinue }
