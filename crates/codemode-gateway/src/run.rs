@@ -500,6 +500,44 @@ fn content_blocks(v: &Value) -> bool {
     })
 }
 
+/// The deepest result the core can carry on every path it takes: the core's parser allows 32 containers per frame
+/// (`MAX_DEPTH`), and the Worker's ToolResult envelope wraps the result in 3 (envelope, body, outcome), so 32 - 3.
+/// The relay frame wraps it in only 2 and would pass 30; the first core-side failure is at 30. Mirrored by the core's
+/// boundary test `result_depth_boundary_matches_the_gateway_validator` in `codemode-cli` `relay.rs`.
+const MAX_RESULT_DEPTH: usize = 29;
+
+/// Whether the core can carry a downstream `CallToolResult` (as `response` serializes it, `resultType` removed):
+/// the core's `tool_result` member set, `content_blocks`, and `MAX_RESULT_DEPTH`.
+fn carriable_result(v: &Value) -> bool {
+    v.as_object().is_some_and(|o| {
+        o.keys().all(|k| {
+            matches!(
+                k.as_str(),
+                "content" | "structuredContent" | "isError" | "_meta"
+            )
+        }) && content_blocks(o.get("content").unwrap_or(&Value::Null))
+            && o.get("isError").is_none_or(Value::is_boolean)
+            && o.get("_meta").is_none_or(Value::is_object)
+    }) && within_depth(v, MAX_RESULT_DEPTH)
+}
+
+/// Whether containers nest at most `max` deep (the value itself counts as 1); iterative, as the core's own walk is.
+fn within_depth(v: &Value, max: usize) -> bool {
+    let mut stack = vec![(v, 1)];
+    while let Some((value, depth)) = stack.pop() {
+        let children: Vec<&Value> = match value {
+            Value::Array(items) => items.iter().collect(),
+            Value::Object(members) => members.values().collect(),
+            _ => continue,
+        };
+        if depth > max {
+            return false;
+        }
+        stack.extend(children.into_iter().map(|c| (c, depth + 1)));
+    }
+    true
+}
+
 /// The ExecutionResult JSON of the core's `result_json`, with R4's error fields.
 fn execution(v: &Value) -> bool {
     let Some(o) = v.as_object() else {
@@ -576,7 +614,15 @@ fn tool_outcome(
         {
             (received(Code::ProtocolError), RESPONSE_RECEIVED)
         }
-        Ok(CallToolResponse::Complete(r)) => (response(r), RESPONSE_RECEIVED),
+        // R2 (L1): a reply the core cannot carry is this call's UnsupportedFeature; the run continues.
+        Ok(CallToolResponse::Complete(r)) => {
+            let out = response(r);
+            if carriable_result(&out["result"]) {
+                (out, RESPONSE_RECEIVED)
+            } else {
+                (received(Code::UnsupportedFeature), RESPONSE_RECEIVED)
+            }
+        }
         Ok(_) | Err(SendError::Unsupported) => {
             (received(Code::UnsupportedFeature), RESPONSE_RECEIVED)
         }
@@ -1097,6 +1143,66 @@ mod tests {
             tokio::task::yield_now().await;
         }
         assert_eq!(kills.load(Ordering::SeqCst), 1);
+    }
+
+    /// `containers` arrays nested around one scalar.
+    fn nested(containers: usize) -> Value {
+        (0..containers).fold(json!(0), |v, _| Value::Array(vec![v]))
+    }
+
+    /// R2 (L1): the validator is a pure mirror of the core's `tool_result` parser over raw JSON, unknown top-level
+    /// member included (rmcp's typed result cannot produce one on the integration path).
+    #[test]
+    fn the_result_validator_mirrors_the_core_parser() {
+        let ok = [
+            json!({"content": []}),
+            json!({"content": [{"type": "text", "text": "t"}], "structuredContent": null, "isError": false, "_meta": {}}),
+            json!({"content": [{"type": "image", "data": "AAAA", "mimeType": "image/png"},
+                {"type": "audio", "data": "QQ==", "mimeType": "audio/wav"}]}),
+            json!({"content": [], "structuredContent": nested(28)}),
+        ];
+        for v in &ok {
+            assert!(carriable_result(v), "{v}");
+        }
+        let bad = [
+            json!([]),
+            json!({}),
+            json!({"content": [], "extra": 1}),
+            json!({"content": [], "resultType": "complete"}),
+            json!({"content": {}}),
+            json!({"content": [], "isError": "no"}),
+            json!({"content": [], "_meta": []}),
+            json!({"content": [{"type": "image", "data": "not base64!", "mimeType": "image/png"}]}),
+            json!({"content": [{"type": "audio", "data": "AAA", "mimeType": "audio/wav"}]}),
+            json!({"content": [{"type": "resource", "resource": {"uri": "u", "text": "t", "blob": "b"}}]}),
+            json!({"content": [{"type": "unknown"}]}),
+        ];
+        for v in &bad {
+            assert!(!carriable_result(v), "{v}");
+        }
+    }
+
+    /// R2 (L1): the bound is 29 containers with the result object as 1; the walk is iterative, so a nesting far past
+    /// the stack's reach is only refused. The core side is `result_depth_boundary_matches_the_gateway_validator`.
+    #[test]
+    fn the_result_validator_bounds_depth_at_29() {
+        // Built by hand: `json!` serializes its operands recursively.
+        let at = |containers| {
+            let mut o = Map::new();
+            o.insert("content".into(), json!([]));
+            o.insert("structuredContent".into(), nested(containers));
+            Value::Object(o)
+        };
+        assert!(carriable_result(&at(28)), "depth 29");
+        assert!(!carriable_result(&at(29)), "depth 30");
+        // Far past any recursion limit; leaked because dropping a Value this deep recurses.
+        let deepest = at(100_000);
+        assert!(!carriable_result(&deepest));
+        std::mem::forget(deepest);
+        let wide: Vec<Value> = (0..1000).map(|_| nested(5)).collect();
+        assert!(carriable_result(
+            &json!({"content": [], "structuredContent": wide})
+        ));
     }
 
     #[test]

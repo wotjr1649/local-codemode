@@ -850,6 +850,99 @@ async fn tool_call_outcomes_follow_the_r6_table() {
     s.close().await;
 }
 
+/// L1 (m2-followups R2): a complete reply the core cannot carry (non-base64 media, nesting past 29 containers) ends its
+/// own call `response_received` `UnsupportedFeature` with no result relayed; the run continues, reaches its result and
+/// sees no cancel or violation. Depth 29 is relayed. The core side of the bound is the relay test
+/// `result_depth_boundary_matches_the_gateway_validator` in `codemode-cli`.
+#[tokio::test(start_paused = true)]
+async fn a_reply_the_core_cannot_carry_ends_its_call_unsupported() {
+    let nested = |containers: usize| (0..containers).fold(json!(0), |v, _| json!([v]));
+    let synth = scripted(move |m| match m["method"].as_str() {
+        Some("tools/list") => vec![tools_reply(
+            m,
+            &json!([
+                tool("echo"),
+                tool("bad-image"),
+                tool("bad-audio"),
+                tool("depth-29"),
+                tool("depth-30"),
+                tool("depth-60")
+            ]),
+        )],
+        Some("tools/call") => {
+            let result = match m["params"]["name"].as_str() {
+                Some("bad-image") => {
+                    json!({"content": [{"type": "image", "data": "not base64!", "mimeType": "image/png"}]})
+                }
+                Some("bad-audio") => {
+                    json!({"content": [{"type": "audio", "data": "AAA", "mimeType": "audio/wav"}]})
+                }
+                Some("depth-29") => json!({"content": [], "structuredContent": nested(28)}),
+                Some("depth-30") => json!({"content": [], "structuredContent": nested(29)}),
+                Some("depth-60") => json!({"content": [], "structuredContent": nested(59)}),
+                _ => json!({"content": [{"type": "text", "text": "echo"}]}),
+            };
+            vec![reply(m, result)]
+        }
+        _ => vec![],
+    });
+    let allow = [
+        "echo",
+        "bad-image",
+        "bad-audio",
+        "depth-29",
+        "depth-30",
+        "depth-60",
+    ];
+    let (launch, mut cores) = cores();
+    let mut s = session(Mode::G, Rev::Modern, registration(&allow), synth, launch).await;
+    s.start_call("run_code", json!({"code": "g"})).await;
+    let mut core = cores.next().await;
+    core.open().await;
+    core.started().await;
+    let refused = json!({"status": "response_received", "error": gw_body("UnsupportedFeature")});
+    for (id, name) in [(0, "bad-image"), (1, "bad-audio")] {
+        assert_eq!(
+            core.call(id, "synth", name, json!({})).await,
+            refused,
+            "{name}"
+        );
+    }
+    let deep = core.call(2, "synth", "depth-29", json!({})).await;
+    assert_eq!(deep["status"], "response_received", "{deep}");
+    assert_eq!(deep["result"]["structuredContent"], nested(28));
+    for (id, name) in [(3, "depth-30"), (4, "depth-60")] {
+        assert_eq!(
+            core.call(id, "synth", name, json!({})).await,
+            refused,
+            "{name}"
+        );
+    }
+    let after = core.call(5, "synth", "echo", json!({})).await;
+    assert_eq!(
+        after["result"]["content"][0]["text"], "echo",
+        "the run continues"
+    );
+    let calls: Vec<Value> = (0..6)
+        .map(|id| call_entry(id, "response_received"))
+        .collect();
+    core.result(completed(json!(0), json!([]), json!(calls)))
+        .await;
+    let r = s.recv().await;
+    assert!(r["result"].get("isError").is_none(), "{r}");
+    for (id, call) in r["result"]["structuredContent"]["codemode"]["run"]["calls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .enumerate()
+    {
+        assert_eq!(call["downstream_state"], "response_received", "call {id}");
+    }
+    assert_eq!(cores.killed(), 0, "no violation, no termination");
+    assert_eq!(core.recv().await, None, "no cancel frame");
+    s.close().await;
+}
+
 /// AC-7, AC-8: discovery send exhaustion (endless pagination) and receive overflow give the same Gateway result with
 /// codemode.limit on the Host and in-code; the sends made stay at most 32.
 #[tokio::test(start_paused = true)]

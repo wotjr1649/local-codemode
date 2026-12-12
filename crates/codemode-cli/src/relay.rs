@@ -1112,6 +1112,45 @@ mod tests {
         assert_eq!(console.cause(), Some(CancelReason::Violation));
     }
 
+    /// L1 (m2-followups R2): a result at depth 29 (the result object as 1) passes `gateway_frame` and the core's
+    /// `encode` of the Worker's ToolResult; at 30 the relay frame still parses and `encode` refuses, which is why the
+    /// Gateway bounds at 29; at 31 the relay frame itself is refused. The Gateway side is `MAX_RESULT_DEPTH` and the
+    /// test `a_reply_the_core_cannot_carry_ends_its_call_unsupported` in `codemode-gateway`.
+    #[test]
+    fn result_depth_boundary_matches_the_gateway_validator() {
+        let frame = |depth: usize| {
+            let inner = depth - 1;
+            let result = format!(
+                r#"{{"content":[],"structuredContent":{}0{}}}"#,
+                "[".repeat(inner),
+                "]".repeat(inner)
+            );
+            format!(
+                r#"{{"type":"tool_result","call_id":0,"outcome":{{"status":"response_received","result":{result}}}}}"#
+            )
+        };
+        let encoded = |depth: usize| {
+            let Some(Gateway::ToolResult(call_id, outcome)) =
+                gateway_frame(frame(depth).as_bytes())
+            else {
+                return None;
+            };
+            let envelope = Envelope {
+                run_id: RunId::parse(RUN).unwrap(),
+                seq: 1,
+                message: Message::ToolResult { call_id, outcome },
+            };
+            Some(encode(&envelope, Side::Host).is_ok())
+        };
+        assert_eq!(encoded(29), Some(true));
+        assert_eq!(
+            encoded(30),
+            Some(false),
+            "parsed by the relay, refused by encode"
+        );
+        assert_eq!(encoded(31), None, "refused by the relay frame");
+    }
+
     /// Only the awaited call's reply is taken; the abandoned call's one late reply is discarded.
     #[test]
     fn replies_match_the_awaited_or_abandoned_call() {
