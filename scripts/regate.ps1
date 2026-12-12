@@ -390,7 +390,7 @@ function New-Draft($Build, $Doctor, $Prev, $Entries) {
     }
     if ($unmet.Count) { return [pscustomobject]@{ Unmet = $unmet.ToArray(); Row = $null; Lists = $lists; Compare = $null } }
     $row = [ordered]@{
-        key = [ordered]@{ cli_sha256 = $key.cli_sha256; worker_sha256 = $key.worker_sha256; release = $key.release; build = [int]$key.build; revision = [int]$key.revision; arch = $key.arch }
+        key = [ordered]@{ cli_sha256 = $key.cli_sha256; worker_sha256 = $key.worker_sha256; release = $key.release; build = [int]$key.build; revision = [uint32]$key.revision; arch = $key.arch }
         edition = $edition
         drive_types = @(Sort-Utf8 $drives)
         worker_token = @($tokens)
@@ -1038,6 +1038,76 @@ function Invoke-SelfTest {
         $rH = New-Fake 'x' @('N-01') $tokUnsorted $h $null $key $mod $unr
         $d8 = New-Draft $build $doctor $prev @((New-Ent 'cases/z.json' '3' @('N-01') $rH), $entries[3], $entries[4])
         Assert-That 'draft: no Host token kind at all is unmet' ((@($d8.Unmet) -join ';') -match 'no Host token kind')
+
+        # Five-digit revision (m2-followups AC-5): the key survives the draft unchanged and compares by exact text.
+        $key5 = $key.PSObject.Copy()
+        $key5.revision = 54321
+        $rA5 = New-Fake 'smoke' @('N-01', 'N-02', 'N-03', 'N-04', 'N-05', 'N-06', 'N-07') $tokUnsorted $h 'limited' $key5 $mod $unr
+        $rB5 = New-Fake 'host-nested' @('N-09') $tokUnsorted $h 'demoted' $key5 $mod $unr
+        $rC5 = New-Fake 'lifecycle-fault' @('N-05') $null '' $null $key5 @() @()
+        $rC5.subtree_dacl = $null
+        $entries5 = @(
+            (New-Ent 'cases/z.json' '3' @('N-01', 'N-02', 'N-03', 'N-04', 'N-05', 'N-06', 'N-07') $rA5)
+            (New-Ent 'hn.txt' '5' @('N-09') $rB5)
+            (New-Ent 'lc.json' '6' @('N-05') $rC5)
+            (New-Ent 'n08/observer.jsonl' '7' @('N-08') $null)
+        )
+        $doctor5 = [pscustomobject]@{ host = [pscustomobject]@{ edition = 'Ed' }; probe = [pscustomobject]@{ key = $key5; drive_types = @('fixed'); row_matched = $false } }
+        $prev5 = $prev.PSObject.Copy()
+        $prev5.key = $key5
+        $dk = New-Draft $build $doctor5 $prev5 $entries5
+        Assert-That 'five-digit key: the draft is complete and keeps the revision' ($dk.Unmet.Count -eq 0 -and $dk.Row.key.revision -eq 54321 -and $dk.Compare.key -ceq 'same')
+        Assert-That 'five-digit key: the draft row text holds "revision":54321' ((ConvertTo-Json $dk.Row.key -Compress) -cmatch '"revision":54321[,}]')
+        $dk2 = New-Draft $build $doctor5 $prev $entries5
+        Assert-That 'five-digit key: the previous key with revision 7 is different' ($dk2.Compare.key -ceq 'different')
+        $key6 = $key5.PSObject.Copy()
+        $key6.revision = 54322
+        $key7 = $key5.PSObject.Copy()
+        $key7.revision = 10000
+        $key8 = $key5.PSObject.Copy()
+        $key8.revision = 1000
+        Assert-That 'five-digit key: equal keys are the same' (Test-SameKey $key5 ($key5.PSObject.Copy()))
+        Assert-That 'five-digit key: 54321 vs 54322 differ' (-not (Test-SameKey $key5 $key6))
+        Assert-That 'five-digit key: 10000 vs 1000 differ' (-not (Test-SameKey $key7 $key8))
+        $dk3 = New-Draft $build $doctor5 $prev5 ($entries5 + (New-Ent 'e5.json' '2' @('N-01') (New-Fake 'x' @('N-01') $tokUnsorted $h 'limited' $key6 $mod $unr)))
+        Assert-That 'five-digit key: a report key off by one in the revision is unmet' ((@($dk3.Unmet) -join ';') -match 'key differs')
+
+        # Full u32 range: signed Int32 boundaries and u32::MAX survive the draft; a value above u32::MAX is refused.
+        foreach ($rv in 2147483647, 2147483648, 4294967295) {
+            $kb = $key.PSObject.Copy()
+            $kb.revision = $rv
+            $docB = [pscustomobject]@{ host = [pscustomobject]@{ edition = 'Ed' }; probe = [pscustomobject]@{ key = $kb; drive_types = @('fixed'); row_matched = $false } }
+            $prevB = $prev.PSObject.Copy()
+            $prevB.key = $kb
+            $rCb = New-Fake 'lifecycle-fault' @('N-05') $null '' $null $kb @() @()
+            $rCb.subtree_dacl = $null
+            $entB = @(
+                (New-Ent 'cases/z.json' '3' @('N-01', 'N-02', 'N-03', 'N-04', 'N-05', 'N-06', 'N-07') (New-Fake 'smoke' @('N-01', 'N-02', 'N-03', 'N-04', 'N-05', 'N-06', 'N-07') $tokUnsorted $h 'limited' $kb $mod $unr))
+                (New-Ent 'hn.txt' '5' @('N-09') (New-Fake 'host-nested' @('N-09') $tokUnsorted $h 'demoted' $kb $mod $unr))
+                (New-Ent 'lc.json' '6' @('N-05') $rCb)
+                (New-Ent 'n08/observer.jsonl' '7' @('N-08') $null)
+            )
+            $dB = $null
+            try { $dB = New-Draft $build $docB $prevB $entB } catch { }
+            Assert-That "u32 range: revision $rv survives the draft" ($dB -and $dB.Unmet.Count -eq 0 -and (ConvertTo-Json $dB.Row.key -Compress) -cmatch ('"revision":' + $rv + '[,}]'))
+        }
+        $kx = $key.PSObject.Copy()
+        $kx.revision = 4294967296
+        $docX = [pscustomobject]@{ host = [pscustomobject]@{ edition = 'Ed' }; probe = [pscustomobject]@{ key = $kx; drive_types = @('fixed'); row_matched = $false } }
+        $prevX = $prev.PSObject.Copy()
+        $prevX.key = $kx
+        $rCx = New-Fake 'lifecycle-fault' @('N-05') $null '' $null $kx @() @()
+        $rCx.subtree_dacl = $null
+        $entX = @(
+            (New-Ent 'cases/z.json' '3' @('N-01', 'N-02', 'N-03', 'N-04', 'N-05', 'N-06', 'N-07') (New-Fake 'smoke' @('N-01', 'N-02', 'N-03', 'N-04', 'N-05', 'N-06', 'N-07') $tokUnsorted $h 'limited' $kx $mod $unr))
+            (New-Ent 'hn.txt' '5' @('N-09') (New-Fake 'host-nested' @('N-09') $tokUnsorted $h 'demoted' $kx $mod $unr))
+            (New-Ent 'lc.json' '6' @('N-05') $rCx)
+            (New-Ent 'n08/observer.jsonl' '7' @('N-08') $null)
+        )
+        # Every input key carries the same out-of-range value, so only the UInt32 conversion can refuse it.
+        $dX = $null
+        try { $dX = New-Draft $build $docX $prevX $entX } catch { }
+        Assert-That 'u32 range: a revision above u32::MAX is refused' ($null -eq $dX -or $dX.Unmet.Count -gt 0)
 
         # apply 전 입력 대조(초안·증거 SHA-256 불일치 거부)
         $ev = Join-Path $tmp 'ev'

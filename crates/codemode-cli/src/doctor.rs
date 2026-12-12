@@ -72,18 +72,7 @@ pub fn run() -> ExitCode {
     });
     let verdict = stale_verdict(verdict, stale.as_ref());
     let report = obj(vec![
-        (
-            "host",
-            obj(vec![
-                ("release", text(format!("{:?}", host.info.release))),
-                ("displayVersion", opt(host.display_version)),
-                ("build", Json::Number(host.info.build.to_string())),
-                ("revision", Json::Number(host.info.revision.to_string())),
-                ("arch", text(format!("{:?}", host.info.arch))),
-                ("edition", opt(host.edition)),
-                ("supported", Json::Bool(host.info.is_supported())),
-            ]),
-        ),
+        ("host", host_json(&host)),
         ("mxc", mxc_json(&mxc)),
         ("probe", probe),
         ("required", names(required)),
@@ -238,6 +227,20 @@ pub(crate) fn mxc_json(mxc: &codemode_sandbox::windows::MxcFacts) -> Json {
     ])
 }
 
+/// The report's "host" object: the revision is the registry DWORD printed as a plain decimal.
+#[cfg(windows)]
+pub(crate) fn host_json(host: &codemode_sandbox::windows::HostFacts) -> Json {
+    obj(vec![
+        ("release", text(format!("{:?}", host.info.release))),
+        ("displayVersion", opt(host.display_version.clone())),
+        ("build", Json::Number(host.info.build.to_string())),
+        ("revision", Json::Number(host.info.revision.to_string())),
+        ("arch", text(format!("{:?}", host.info.arch))),
+        ("edition", opt(host.edition.clone())),
+        ("supported", Json::Bool(host.info.is_supported())),
+    ])
+}
+
 /// probe 관측: 키(인정표 행 key와 같은 형식)·이미지 해시·문자 드라이브·표 SHA-256·행 일치와 불일치 이유.
 #[cfg(windows)]
 pub(crate) fn probe_json(facts: Option<&codemode_sandbox::windows::ProbeFacts>) -> Json {
@@ -320,6 +323,64 @@ mod tests {
         );
         assert_eq!(String::from_utf8(report.to_bytes().unwrap()).unwrap(), want);
         assert_eq!(store.files, before);
+    }
+
+    /// m2-followups AC-5: the key object of the doctor report (and of the conformance report that reuses it) prints
+    /// the revision as a plain decimal of any length.
+    #[test]
+    fn the_report_key_prints_a_five_digit_revision_exactly() {
+        use codemode_sandbox::windows::{Key, ProbeFacts};
+        for revision in [9999u32, 10000, 54321] {
+            let facts = ProbeFacts {
+                key: Some(Key {
+                    cli_sha256: "a".repeat(64),
+                    worker_sha256: "b".repeat(64),
+                    release: "25H2".into(),
+                    build: 26200,
+                    revision,
+                    arch: "x64".into(),
+                }),
+                ..ProbeFacts::default()
+            };
+            let json = String::from_utf8(probe_json(Some(&facts)).to_bytes().unwrap()).unwrap();
+            assert!(
+                json.contains(&format!(
+                    r#""build":26200,"revision":{revision},"arch":"x64""#
+                )),
+                "{revision}"
+            );
+        }
+    }
+
+    /// m2-followups AC-5 (review F3): the real host serializer prints the revision exactly, next to the key object.
+    #[test]
+    fn the_report_host_prints_a_five_digit_revision_exactly() {
+        use codemode_sandbox::windows::HostFacts;
+        use codemode_sandbox::{Arch, HostInfo, WindowsRelease};
+        for revision in [9999u32, 10000, 54321, u32::MAX] {
+            let host = HostFacts {
+                info: HostInfo {
+                    release: WindowsRelease::H25H2,
+                    build: 26200,
+                    revision,
+                    arch: Arch::X64,
+                },
+                display_version: Some("25H2".into()),
+                edition: Some("Professional".into()),
+            };
+            let json = String::from_utf8(host_json(&host).to_bytes().unwrap()).unwrap();
+            assert!(
+                json.contains(&format!(
+                    r#""build":26200,"revision":{revision},"arch":"X64""#
+                )),
+                "{json}"
+            );
+            assert!(
+                json.contains(r#""displayVersion":"25H2""#)
+                    && json.contains(r#""edition":"Professional""#)
+            );
+            assert!(json.contains(r#""supported":true"#), "{json}");
+        }
     }
 
     /// plan §2-22 a: 잠금이 있으면 probe 판정과 무관하게 CleanupFailed다.

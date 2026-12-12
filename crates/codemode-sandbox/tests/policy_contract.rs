@@ -83,6 +83,32 @@ fn release_rule_covers_26h2_and_per_release_floors() {
     }
 }
 
+/// m2-followups AC-5: a revision is a full u32; five digits are judged by the floor only, on the release's own build.
+#[test]
+fn five_digit_revisions_are_judged_by_the_floor_only() {
+    let host = |release, build, revision, arch| HostInfo {
+        release,
+        build,
+        revision,
+        arch,
+    };
+    for revision in [9999, 10000, 54321, u32::MAX] {
+        for (release, build) in [
+            (WindowsRelease::H24H2, 26100),
+            (WindowsRelease::H25H2, 26200),
+            (WindowsRelease::H26H2, 26300),
+        ] {
+            let ok = host(release, build, revision, Arch::X64);
+            assert!(ok.is_supported(), "{ok:?}");
+            assert!(!host(release, build, revision, Arch::Arm64).is_supported());
+            assert!(!host(release, build + 100, revision, Arch::X64).is_supported());
+            assert!(!host(WindowsRelease::Other, build, revision, Arch::X64).is_supported());
+        }
+    }
+    // One digit fewer than a five-digit value is a different, lower revision.
+    assert!(!host(WindowsRelease::H26H2, 26300, 1000, Arch::X64).is_supported());
+}
+
 struct Fake {
     host: HostInfo,
     caps: Vec<Capability>,
