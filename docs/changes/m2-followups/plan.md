@@ -77,13 +77,21 @@ Worker-creating step runs before the `preflight` checks and the tether probe of 
    (`tether --timeout 900 -- cargo +1.100.1 build --locked --release --target x86_64-pc-windows-msvc -p codemode-worker
    --target-dir target/hashcheck`, which leaves the images of the current row alone), then the comment edits, then the
    same build in the same directory and the comparison; `git diff --numstat` on the two files shows one changed line
-   each. A static review of the script and helper diff, covering the implementation-review items of spec R9 (the `CancelKeyPress` flag and the PowerShell unwind control flow, the owner command's `finally`, no process creation in the helper), then C-24 (`-SelfTest`), before any step or the owner probe runs them.
-   **(owner)** Ctrl-C probe, no Worker, by the single pass rule of spec R9, at the owner checkpoint (the owner confirms there is no
-   leftover process and starts it). In the owner's pwsh terminal, per control: make a fresh marker directory under
+   each. A static review of the script and helper diff, covering the implementation-review items of spec R9 (the `CancelKeyPress` flag and the PowerShell unwind control flow, the probe command's `finally`, no process creation in the helper), then C-24 (`-SelfTest`), before any step or the probe runs them.
+   **Non-elevated Ctrl-C probe** (no Worker, spec R9). The owner runs it manually or authorizes the lead to run one
+   pair in a dedicated PTY. Before launch, verify the reviewed helper and control commands by hash and check
+   `tether --list .` and the process list for leftovers. Stop on a mismatch or uncertainty.
+   For the delegated path, use one fresh, attached `tether --timeout 420 -- pwsh -NoLogo -NoProfile -NoExit` session
+   with terminal input and output. The outer tether bounds the whole session. Allow at least 120 s of remaining
+   outer time before each launch so the inner 60 s limit is preserved. Load only the reviewed function definitions.
+   For either path, start a fresh in-memory attempt and continue to the second control only after the first passes.
+   Compare in the same session and check for leftover processes again. For the PTY, exit the session before that
+   check. Record the execution mode, both results, comparison and any outer exit. Apply R9's stop rule on any failure.
+   For each control, make a fresh marker directory under
    `.local/tmp/` with the fixed prefix; start the control with `Start-Process -NoNewWindow -PassThru`, holding the
    process object, directly (`pwsh -NoProfile -File ctrlc-probe.ps1 <dir>`) and then as `tether --timeout 60 -- pwsh
    -NoProfile -File ctrlc-probe.ps1 <dir>` (stderr kept to read tether's `status=` line); wait on the object (50 s
-   deadline, stop the object only afterwards); press Ctrl-C once when `ready` exists; then read the markers, the exit
+   deadline, stop the object only afterwards). On that control's `ready` prompt, send one Ctrl-C. Read the markers, the exit
    code and the exit observation of spec R9. Pass only by that rule: `received`, `cleaned`, the resource gone, the
    dedicated code, the helper's and (tether path) the wrapper's exit observed, direct equal to tether, and the supervisor
    status recorded (124, 125, 126 and 137 never count). The outcome goes, redacted, into the verification summary; the
@@ -118,7 +126,7 @@ Worker-creating step runs before the `preflight` checks and the tether probe of 
        refused, then the Gateway `pre_row_refusal` with exit 0 and `1 passed`), then the fixed cases from `smoke`.
     3. **(owner checkpoint)** `lifecycle`, after the owner checks snapshots and deletes any lock; **(owner
        checkpoint)** `n08`.
-    4. **(owner checkpoint)** The Ctrl-C probe of task 8 (same pass rule, no Worker) again in an administrator terminal, then **(owner checkpoint)**
+    4. **(owner checkpoint)** The owner repeats the Ctrl-C probe of task 8 (same pass rule, no Worker) in an administrator terminal, then **(owner checkpoint)**
        `host-nested` for each Host in that Host's shell with no outer wrapper; **(owner checkpoint)**
        `elevated-host.ps1` with the two-stage Ctrl-C and the `ctrlc` step.
     5. `draft`; independent review of the draft and its evidence lists by someone other than the lead; **(owner)** UI
@@ -171,7 +179,7 @@ Worker-creating step runs before the `preflight` checks and the tether probe of 
 | AC-10 | `scripts/regate.ps1 -Step <step>` in the task 14 order, each Worker-creating step after its owner checkpoint | Each mandatory step PASS in `state.json`; `pre_row_refusal` exit 0 with `1 passed`; wrong-hash `apply` non-zero with the table hash unchanged; C-08 Ready with `row_matched`; `post` PASS |
 | AC-11 | **(owner)** `tether --timeout 900 -- cargo test --locked @gw --release --test native_g -- --ignored --exact fixed_fixtures_end_to_end`, then the same with `cooperative_ends_during_g_slow` | Each passes with `1 passed`; the archived R15 observations hold; no lock left after the cooperative case |
 | AC-12 | Document review; `linkcheck`; `doc-tokens`; `privacy-check` | Contracts and both READMEs match what was built; workspace §2 and gateway §11.10 amended as listed |
-| AC-13 | `pwsh -NoProfile -File scripts/regate.ps1 -SelfTest`; `regate.ps1 -Step preflight`; the owner probe of task 8 (and again in task 14); `git grep -n -i jobrun -- . ':!docs/changes/archive' ':!docs/conversations' ':!docs/changes/m2-followups'` | Self-test exit 0 (`Get-SupervisorArgv` cases; `Get-N08Attempt`: a passing-looking summary with 124, 125, 126 or 137 is `supervisor-failed`, never `pass`); preflight's two synthetic supervisor checks true; the probe passes by the spec R9 rule (`received` and `cleaned`, the resource gone, the dedicated code, the observed exit of the helper and, on its path, of tether, direct equal to tether, supervisor status recorded, reserved codes never success) or is reported to the owner; the search lists nothing |
+| AC-13 | `pwsh -NoProfile -File scripts/regate.ps1 -SelfTest`; `regate.ps1 -Step preflight`; the non-elevated probe of task 8 and the owner's administrator repeat in task 14; `git grep -n -i jobrun -- . ':!docs/changes/archive' ':!docs/conversations' ':!docs/changes/m2-followups'` | Self-test exit 0 (`Get-SupervisorArgv` cases; `Get-N08Attempt`: a passing-looking summary with 124, 125, 126 or 137 is `supervisor-failed`, never `pass`); preflight's two synthetic supervisor checks true; the probe passes by the spec R9 rule (`received` and `cleaned`, the resource gone, the dedicated code, the observed exit of the helper and, on its path, of tether, direct equal to tether, supervisor status recorded, reserved codes never success) or is reported to the owner; the search lists nothing |
 
 ## CI
 
@@ -209,7 +217,8 @@ regate and Native rules apply).
 ## Dependencies
 
 - Owner: approval of the intent, spec and plan; each commit; the OS update and restart; every regate owner step and
-  checkpoint and the row approval; each Native run; the Ctrl-C probes; push, PR and merge.
+  checkpoint and the row approval; each Native run; running or delegating the task 8 probe and performing the task 14
+  administrator repeat; push, PR and merge.
 - A reviewer other than the lead for tasks 12 and 14.
 - Network access for C-23. The pinned toolchain and crates as they are; `tether` installed on this PC.
 

@@ -400,7 +400,7 @@ Terms are those of [gateway §10.1](../../specs/gateway.md#101-terms-and-boundar
 |---|---|---|---|
 | `regate.ps1` `Invoke-Job` callers that test the code (`-eq 0`, `-eq 1`, `-ne 0`; every step except the next row) | The command's own exit code, stdout in the out file, stderr in `.err` or discarded | The code is the command's own; 124, 125, 126 and 137 are non-zero and never 1, so these comparisons reject them; tether's status line goes to stderr only. The argument list comes from one function, `Get-SupervisorArgv`, that refuses a limit below 1 s or above 10800 s (`--timeout 0` is for the owner's terminal only) | `-SelfTest`: the argument shape, both refusals; `preflight` gets two synthetic checks: `tether` resolves, and a fixed synthetic command (`pwsh -NoProfile -Command exit 7`) returns 7 while a 1 s limit on a fixed sleeping command returns 124 |
 | `regate.ps1` `Step-N08` (about lines 684-695), which discards the `Invoke-Job` result and counts an attempt from the observer's newly written summary alone | An admissible invocation, then the observer's summary | Corrected here, because a summary file that looks passing is not proof that the supervised invocation completed (the observer may have written it and the supervisor still returned 124, 125 or 137). The step keeps the result and passes it with the summary to one pure function, `Get-N08Attempt`: an attempt whose code is a supervisor reserved code (124, 125, 126, 137), or is not the observer's own normal exit code (pinned from `n08-observe.ps1` in the task; expected 0), is `supervisor-failed:<code>`, never `pass` and never merged into `not pass`; the summary is read only for an admissible code; the step records the supervisor failure separately from the observer content and the check fails when fewer than two attempts pass. This is the return-status boundary only: the observation thresholds, the attempt count and the excluded n08 robustness item are unchanged | `-SelfTest`: a passing-looking synthetic summary with each of 124, 125, 126 and 137 gives `supervisor-failed` (not `pass`); code 0 with the passing summary gives `pass`; code 0 with a failing summary gives `not pass`; a missing summary with code 0 gives `not pass`; the table lists every attempt outcome |
-| `regate.ps1` `Step-Ctrlc` (`Start-Process`, about line 730) | One owner Ctrl-C reaches the supervised command and its exit `0xC000013A` is the process exit code | Unproven until the Ctrl-C probe below passes; the `ctrlc` step keeps its expectation unchanged and records its result as before | The probe (plan task 8, owner, no Worker); then the `ctrlc` step itself |
+| `regate.ps1` `Step-Ctrlc` (`Start-Process`, about line 730) | One owner Ctrl-C reaches the supervised command and its exit `0xC000013A` is the process exit code | Unproven until the Ctrl-C probe below passes; the `ctrlc` step keeps its expectation unchanged and records its result as before | The non-elevated probe (plan task 8, no Worker); then the `ctrlc` step itself |
 | `elevated-host.ps1` (`& jobrun` about line 91; `Start-Process` about line 120; the two-stage Ctrl-C) | The command's code in `$LASTEXITCODE`; the same Ctrl-C reaching the command from an administrator terminal | Same as above; its comment that a supervisor that ends its Job on Ctrl-C would end the Host before reclamation applies to tether and is kept. Runs only from the owner's administrator terminal | The probe is repeated once in an administrator terminal before the `elevated-host` step (plan task 14); the step records its own result |
 | `regate.ps1` `drive-change` (`Start-Process`, about line 898) | `$p.ExitCode` of the supervised `run-code` and a redirected output | Same `Start-Process` pattern; tether returns the command's code | `drive-change` runs only with its own owner approval; argument building shares `Get-SupervisorArgv` |
 | `host-nested.ps1` (`& jobrun`, line 74) | The Host app's own shell with no outer supervisor, so the recorded Job lineage is the Host's; the command's code in `$LASTEXITCODE` | Unchanged; the supervisor is the innermost layer only. The recorded lineage shows tether's Job instead of jobrun's, which is evidence, not a gate condition | The `host-nested` owner step (plan task 14) |
@@ -410,7 +410,14 @@ Terms are those of [gateway §10.1](../../specs/gateway.md#101-terms-and-boundar
 - **Ctrl-C probe (one pass rule; re-audit N3, R2-2 and R3; simplified by [Decisions](#decisions) 5).** The probe decides
   whether tether can stand where `jobrun` stood for the `ctrlc` and `elevated-host` steps before any Worker-creating
   step. It is one reviewed fixed synthetic helper, `ctrlc-probe.ps1`, which creates no process and runs nothing it is
-  given, started twice by the owner from the commands of plan task 8. The gate before the administrator-terminal run and before any Native step is the owner checkpoint of R8, at which the owner confirms the probe's outcome and that no probe process is left.
+  given. Each run uses the two reviewed commands of plan task 8. The owner still confirms the outcome and absence of
+  leftover probe processes before the administrator repeat and before any Native step (R8).
+  - **Who runs the probe.** For task 8 only, the owner may delegate one non-elevated attempt to the lead in a fresh
+    pseudoterminal (PTY) dedicated to that attempt. Both controls use the same PowerShell 7 session and the same
+    reviewed commands as the manual run. The lead sends one Ctrl-C through that PTY only after the current control
+    reports ready. Never signal a shared console or substitute Ctrl-Break, cancellation or a forced stop for Ctrl-C.
+    The owner retains the manual path and runs the administrator repeat in task 14. No regate or Native step is delegated
+    by this provision.
   - **Helper.** It takes one argument, a marker directory, and refuses (nothing created, the failure code) a directory
     that is not a fresh, empty directory directly under `.local/tmp/` with the fixed name prefix. Otherwise it creates a
     synthetic resource file `resource.tmp` in that directory, writes `self.json` (its own process ID and creation time)
@@ -430,13 +437,12 @@ Terms are those of [gateway §10.1](../../specs/gateway.md#101-terms-and-boundar
     outcome goes, redacted, into the verification summary by hand.
   - **Controls.** Two, each with a marker directory of its own made fresh for it (so a marker of an earlier attempt can
     never satisfy a later control): direct, and under `tether --timeout 60 --`. Each is started with the
-    `Start-Process` form of `Step-Ctrlc` (`-NoNewWindow -PassThru`), and the owner's command holds the original
+    `Start-Process` form of `Step-Ctrlc` (`-NoNewWindow -PassThru`), and the probe command holds the original
     `System.Diagnostics.Process` object of what it started (the helper on the direct path, tether on the other). Finite
     limits: the helper's 30 s, tether's 60 s and a 50 s deadline of the command. The independent stop means is that
     command: on the deadline or on any exception it stops the held object (never a bare process ID), and killing tether
     ends the helper through tether's Job. It never stops the held object before its wait has ended by exit, deadline or
-    exception, so a cooperative cleanup is not cut off by the probe itself. The owner presses Ctrl-C once when `ready`
-    exists.
+    exception, so a cooperative cleanup is not cut off by the probe itself. Each control receives one Ctrl-C after its own `ready` marker appears.
   - **Exit observation (exact).** After each control the held object's exit and exit code are read (tether on its path)
     and the helper's own exit is read from its identity: the command opens the process whose ID and creation time are in
     `self.json`; absent, or present with a different creation time (ID reused), is exited; present with the same
@@ -453,14 +459,18 @@ Terms are those of [gateway §10.1](../../specs/gateway.md#101-terms-and-boundar
     the observed exits are required. Any mismatch stops work for the owner; nothing is relaxed and no expectation is
     edited to fit tether. The actual Native expectations (`0xC000013A` for `ctrlc` and `elevated-host`) are unchanged;
     the probe is a necessary precondition, and those steps remain the evidence for Worker and tree reclamation. It is
-    repeated once in the administrator terminal before the `elevated-host` step.
-  - **Implementation-review items (re-audit 3; the owner probe is the runtime evidence, these are checked in the static
-    review of the script and the owner's command).** (a) The `CancelKeyPress` event runs on a thread-pool thread: the
+    repeated once by the owner in the administrator terminal before the `elevated-host` step.
+    For a PTY attempt, record the common outer supervisor separately from the inner tether under test. Require the
+    current session's final comparison and confirmed exit of the PTY shell and its outer supervisor. Loss of the
+    session, uncertain input delivery, an outer supervisor intervention or an unproven exit stops the attempt for the
+    owner. Never combine attempts, recover a pass from saved files or retry automatically.
+  - **Implementation-review items (re-audit 3; the probe is the runtime evidence, these are checked in the static
+    review of the script and the probe command).** (a) The `CancelKeyPress` event runs on a thread-pool thread: the
     flag is `volatile` (or set through `Interlocked`) and no PowerShell script block is the handler. (b) PowerShell
     also processes the same console Ctrl-C and can unwind its pipeline: the review states the control flow explicitly,
     that is, that every way the flag can be seen (the poll, or an unwind into `finally`) reaches `received`, the
     cleanup and the dedicated exit, and `Cancel` true alone is not assumed to settle the host's behavior; a path that
-    misses fails the probe. (c) The owner's command waits on the held object first and its `finally` stops the object only
+    misses fails the probe. (c) The probe command waits on the held object first and its `finally` stops the object only
     after that wait ended, so the helper's 1 s cleanup is never cut off by the probe. (d) The script contains no process
     creation (no `Start-Process`, call operator, `System.Diagnostics.Process` or API call that creates one).
 - Nothing else changes: the regate state, evidence and verdict rules, the C-09 time caps and the fixed commands keep
@@ -580,7 +590,7 @@ Synthetic UBR values are 9999, 10000 and 54321; no value of this PC enters a tra
 | AC-10 Regate | `scripts/regate.ps1` steps in [regate §3](../../specs/regate.md#3-steps) order (C-24, C-25) | Final Release candidate after the owner's OS update, each Worker-creating step after its owner checkpoint (R8) | Every mandatory step PASS in order; draft reviewed by someone other than the lead; owner approval naming the draft hash; a wrong-hash `apply` refused; correct `apply`; C-08 Ready with `row_matched`; `post` PASS | A hand-edited row; a key without the UBR; a regate on a non-final candidate |
 | AC-11 Native | **(owner)** `native_g` `fixed_fixtures_end_to_end` and `cooperative_ends_during_g_slow` (each `--ignored --exact`, Release) on the new row | Fixed fixtures through the Release Gateway | Each as the R15 evidence of the archived change requires; cleanup `verified` where it says so; no lock left after the cooperative case | A claim for an unrun test |
 | AC-12 Contracts | Document review; `linkcheck`; `doc-tokens`; privacy check | The list below, both READMEs and the `jobrun`-to-`tether` text edits | Each changed contract and both READMEs state what was built; README.md and README.ko.md change together | Machine data in tracked text |
-| AC-13 Supervisor | `regate.ps1 -SelfTest` (C-24); `regate.ps1 -Step preflight`; the owner's Ctrl-C probe (plan task 8) with `ctrlc-probe.ps1`; `git grep -n -i jobrun`; `linkcheck` | The self-test cases for `Get-SupervisorArgv` (the argument shape, a limit below 1 s refused, a limit above 10800 s refused) and for `Get-N08Attempt` (a passing-looking summary with each of 124, 125, 126 and 137 is `supervisor-failed`, never `pass`; code 0 with a passing summary is `pass`; code 0 with a failing or missing summary is `not pass`); preflight's two synthetic checks (`tether` resolves; the fixed command `pwsh -NoProfile -Command exit 7` returns 7 and a 1 s limit on a fixed sleeping command returns 124); the probe of R9 (direct and under tether, one owner Ctrl-C each, normal terminal, and again in an administrator terminal before `elevated-host`); the search outside `docs/changes/archive/`, `docs/conversations/` and `docs/changes/m2-followups/` | Self-test exit 0; preflight checks true; the probe passes by the R9 rule (`received` and `cleaned` markers, the cleanup resource gone, the helper's dedicated Ctrl-C code, the exit of the helper and, on its path, of tether observed from the held object and the helper's identity record, direct equal to tether, supervisor status recorded and never 124, 125, 126 or 137 as success) or the mismatch is reported to the owner before any Worker-creating step; the search lists nothing; the changed documents and scripts read `tether` | A Worker-creating step before the probe and preflight pass; an accepted n08 attempt with a reserved supervisor code; a relaxed check or an edited expectation to fit tether; a probe helper that creates a process |
+| AC-13 Supervisor | `regate.ps1 -SelfTest` (C-24); `regate.ps1 -Step preflight`; the Ctrl-C probe (plan tasks 8 and 14) with `ctrlc-probe.ps1`; `git grep -n -i jobrun`; `linkcheck` | The self-test cases for `Get-SupervisorArgv` (the argument shape, a limit below 1 s refused, a limit above 10800 s refused) and for `Get-N08Attempt` (a passing-looking summary with each of 124, 125, 126 and 137 is `supervisor-failed`, never `pass`; code 0 with a passing summary is `pass`; code 0 with a failing or missing summary is `not pass`); preflight's two synthetic checks (`tether` resolves; the fixed command `pwsh -NoProfile -Command exit 7` returns 7 and a 1 s limit on a fixed sleeping command returns 124); the probe of R9 (direct and under tether, one Ctrl-C each, non-elevated manual or delegated PTY run, then the owner repeats it in an administrator terminal before `elevated-host`); the search outside `docs/changes/archive/`, `docs/conversations/` and `docs/changes/m2-followups/` | Self-test exit 0; preflight checks true; the probe passes by the R9 rule (`received` and `cleaned` markers, the cleanup resource gone, the helper's dedicated Ctrl-C code, the exit of the helper and, on its path, of tether observed from the held object and the helper's identity record, direct equal to tether, supervisor status recorded and never 124, 125, 126 or 137 as success) or the mismatch is reported to the owner before any Worker-creating step; the search lists nothing; the changed documents and scripts read `tether` | A Worker-creating step before the probe and preflight pass; an accepted n08 attempt with a reserved supervisor code; a relaxed check or an edited expectation to fit tether; a probe helper that creates a process |
 
 ## Contracts changed
 
@@ -653,6 +663,8 @@ R6 and R9.
    under tether, with no separate driver script, no self-check mode and no persistent attempt record (the existing owner
    checkpoint is the gate); the Gateway keeps an unreaped startup child in two fixed slots, core and synth, instead of a
    process-wide growable registry (R4, R9).
+6. For the non-elevated task 8 probe, allow a dedicated PTY to reduce manual input. This tests the supervised command
+   in that session only. The administrator repeat and the actual owner-operated console steps remain mandatory (R9).
 
 ## Open decisions
 
