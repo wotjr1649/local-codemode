@@ -20,10 +20,10 @@ Rust로 개발하는 로컬 Code Mode Gateway다. Claude Code와 Codex에서 기
 
 ## 실행 잠금과 소유자 복구
 
-중계 코어는 Worker를 만들기 전에 실행 잠금 `.local/runs/cleanup-uncertain.relay-<RUN_ID>`를 쓰고, 정리가 확인된(verified) 뒤에만 지운다. 실행이 그렇게 끝나지 않으면(예: Host가 실행 중에 Gateway 프로세스 트리를 끝낼 때. Host는 종료하면서 그럴 수 있다. 또는 코어가 강제 종료될 때) 잠금이 남고, 소유자가 복구할 때까지 그 루트의 이후 `run_code`와 `codemode run-code`는 모두 `CleanupFailed`로 거부된다.
+중계 코어는 Worker 생성을 시도하기 전에 `.local/runs/cleanup-uncertain.relay-<RUN_ID>`에 실행 잠금을 기록한다. 잠금을 쓴 코어만 정리 결과가 `verified`이거나 Sandbox가 백엔드를 호출하지 않았음을 입증한 경우에 잠금을 자동으로 지울 수 있다. Host 종료, 코어 중단, 삭제 실패로 Worker가 시작되지 않아도 잠금이 남을 수 있다. 잠금이 남아 있는 동안 해당 루트의 `run_code`와 `codemode run-code` 요청은 `CleanupFailed`로 거부된다. 남은 잠금은 소유자만 복구할 수 있다.
 
-1. 루트를 멈춘다: 그 루트를 쓰는 Gateway의 Host 세션을 끝내고, 그곳에서 `codemode` 명령을 시작하지 않으며, `jobrun --list`와 프로세스 목록에서 그 루트의 `codemode`·`codemode-gateway` 프로세스를 확인한다.
-2. `codemode doctor --json`을 실행한다. 실행 잠금마다 `live`(소유 프로세스가 아직 있음), `ended`(없고, 조회가 성공함), `unproven`(그 밖의 모든 경우)을 보고하며 아무것도 지우지 않는다.
+1. 이 루트에서 Gateway를 사용하는 Host 세션을 종료한다. 해당 루트에서 `codemode` 명령을 새로 실행하지 않는다. 루트에서 `tether --list .`를 실행하고 프로세스 목록도 살펴 이 루트의 `codemode` 및 `codemode-gateway` 프로세스가 남아 있는지 확인한다.
+2. `codemode doctor --json`을 실행한다. 소유 프로세스가 실행 중이면 `live`, 조회에 성공해 종료를 확인했으면 `ended`, 그 밖의 경우에는 `unproven`으로 표시된다. 실행 ID가 정확히 32자리 소문자 16진수가 아니면 항상 `unproven`이다. 이 명령은 잠금을 지우지 않는다.
 3. `residue-snapshot.ps1`로 관측하고, 실행 전 마지막 스냅숏이 있으면 그것과 비교한다. 읽기 실패는 깨끗함이 아니라 미증명으로 본다.
 4. 2단계가 `ended`이고 3단계에 잔여물이 없을 때만, 확인한 그 `cleanup-uncertain.relay-<RUN_ID>` 파일 하나만 지운다. `live`·`unproven`·식별되지 않은 잠금은 그대로 둔다. 경과 시간, 실패한 요청, Worker가 없다는 사실은 삭제 근거가 아니다. 다른 `cleanup-uncertain*` 잠금은 각자의 규칙을 따른다.
 

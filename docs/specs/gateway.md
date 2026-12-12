@@ -296,14 +296,42 @@ Denial is indistinguishable per route (no existence oracle):
   `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, holds its only handle (not inheritable) until process exit and assigns its own
   process to it. The Gateway never terminates that Job and never closes the handle itself; it is parent-death containment
   only. If that fails, the Gateway serves but never starts synth; requests that need synth get `ServerUnavailable`, and doctor reports
-  the failure. A child created afterwards is in the Job from creation, so the Gateway's death at any moment ends synth.
+  the failure. A child created afterwards is in the Job from creation. It is created suspended and resumed only after the
+  check that its process is in the Job passes (Child start below), so a child that fails the check never runs. The
+  Gateway's death at any moment ends a child that is in the Job.
 - Start: on the first request that needs synth and is allowed by `Server`, once per Gateway process, from the canonical
   path `codemode-synth-server.exe` in the Gateway executable's directory (no link or reparse point), no arguments, cwd =
   that directory, environment cleared except `SystemRoot`, stdin and stdout piped through the I/O guard (§10.7), stderr
-  discarded. The Gateway starts it with Tokio's process API and hands rmcp the guarded pipes; rmcp's child transport is
-  not used. The core is started per `run_code` from its own path under the root, after the self-Job assignment, and
+  discarded. The Gateway starts synth through `spawn.rs` with an explicit handle list (Child start below)
+  and hands rmcp the guarded pipes. rmcp's child transport is not used, because it cannot take a process created
+  that way. The core is started per `run_code` from its own path under the root, after the self-Job assignment, and
   `run_code` is refused with `PolicyNotEnforceable` before any core start when the self-Job is not in place
   ([§11.2](#112-process-chain-and-relay-transport)).
+- Child start: `spawn.rs` is the only place the Gateway's product code creates a child process, for the core and for
+  synth alike (the test-only junction helper of `src/root.rs`, compiled only under `#[cfg(test)]`, still starts `cmd`
+  in unit tests and is not a Gateway child). One start runs under a process-wide mutex that is held across no `await`.
+  1. If the startup slot of the child's kind is occupied, the start fails before anything is created.
+  2. It creates the stdin and stdout pipes, whose ends are not inheritable, and opens `NUL` for stderr. Only these three
+     child-side ends are made inheritable.
+  3. It calls `CreateProcessW` suspended, with `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` naming exactly those three handles
+     and no breakaway flag. The child inherits those three handles and no other handle of the Gateway, whatever other
+     threads do at that moment. A failure up to this step creates nothing.
+  4. From here a guard owns the created process. It wraps the parent-side ends and runs the Job check (`IsProcessInJob`
+     on the self-Job) on the suspended process. Only a process that passes is resumed and handed over, and a process that
+     fails the check never runs.
+
+  If the wrapping fails, the check refuses, the resume fails or an unwind starts, the guard requests termination and
+  observes the process object for at most 1 s. An observed exit closes the handles and the start fails. Otherwise the guard
+  moves the process into the fixed slot of its kind (`core` or `synth`). A failed start returns no child, so the slot is
+  its only owner. For the core, a refused check or a failed resume is `PolicyNotEnforceable` and every other failure
+  (an occupied slot, creation, wrapping) is `VerificationFailed`, with no calls and no Worker. For synth, any failed
+  start closes the latch, so requests that need synth get `ServerUnavailable`. While a slot is occupied, a start of that
+  kind fails before anything is created. Shutdown calls `reap` last. It requests termination again for each occupied
+  slot and observes the process objects against one shared 1 s deadline, and only a process object seen signaled empties
+  its slot. A kill request alone never does. For a child still in a slot, the Gateway can rely on the self-Job to end it at
+  process exit only if its Job check passed. If the check failed or never ran, the child remains suspended. The owner
+  checks `tether --list` and the process list and ends any such child still present. No run lock, cleanup verdict or `Cleanup` value
+  changes.
 - Client lifecycle: prefer 2026-07-28 with 2025-11-25 as the legacy fallback; the downstream peer's SDK list cache is
   disabled before its first request, with no stale fallback. A negotiated revision outside the two closes the connection
   with `ProtocolError`. Start and negotiation count against the requesting request's deadline.
@@ -507,11 +535,13 @@ ID" is the server ID of §11.6.
 - On each `run_code` that passes §11.9's Gateway checks, the Gateway starts the core once, as its child, from
   `<root>\target\x86_64-pc-windows-msvc\release\codemode.exe` (the canonical path, no link or reparse point on it, the
   same checks as for synth), with exactly one argument `relay`, cwd = that directory, environment cleared except
-  `SystemRoot`, stdin and stdout piped, stderr discarded. Neither process stays resident; a core serves one run and
-  exits.
+  `SystemRoot`, stdin and stdout piped, stderr discarded. Each core serves one run and exits. The Gateway may reuse
+  synth across requests. As described in [§10.6](#106-synthetic-server-child-supervision-and-the-downstream-connection),
+  `spawn.rs` creates each child suspended with an explicit list of its three standard handles and resumes it only
+  after the Job check passes.
 - The core is created after the Gateway's self-Job assignment ([§10.6](#106-synthetic-server-child-supervision-and-the-downstream-connection)),
-  so it is in that Job from creation. The self-Job keeps exactly `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` and no other
-  limit, so the core's outer Job, the launcher and the Worker nest under it unchanged. If the self-Job is not in place,
+  and must belong to that Job from creation. Its only limit is `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, so the core's
+  outer Job, the launcher and the Worker nest under it unchanged. If the self-Job is not in place,
   `run_code` is refused with `PolicyNotEnforceable` before any core starts. The Gateway never leaves, breaks away from
   or weakens an enclosing Job ([native-gate §2](native-gate.md#2-support-and-refusal)).
 - An elevated core demotes itself as before ([native-gate §3](native-gate.md#3-host-token)); the
@@ -710,11 +740,33 @@ message kind was added; version 2 differs from version 1 only in bodies and chec
 |---|---|
 | `decide` denial, unknown reserved name | `not_dispatched`, `AuthorizationDenied` |
 | Sends exhausted, closed latch, synth start or negotiation failure, deadline before send | `not_dispatched`, `ResourceLimitExceeded` (`limit: downstream_sends`), `ServerUnavailable`, `ProtocolError` or `Timeout` |
-| Complete tool result | `response_received` with the result, JSON-equal except `resultType` removed |
+| Complete tool result the core can carry | `response_received` with the result, JSON-equal except `resultType` removed |
+| Complete tool result the core cannot carry (below) | `response_received` with `error` `UnsupportedFeature`, no result |
 | Forged origin key; additional-input, task or undecodable reply | `response_received` with `error` `ProtocolError` or `UnsupportedFeature` |
 | Downstream JSON-RPC error | `response_received` with `rpc_error`: same code, message `downstream error`, no `data` |
 | After send start: deadline, receive cap, I/O violation or exit, `tools/list_changed` | `outcome_unknown` with `Timeout`, `ResourceLimitExceeded` (`limit: downstream_receive_bytes`), `ProtocolError` or `ServerUnavailable`, or `MetadataChanged`; a cancel notification goes to synth first when open |
 | Host cancellation or shutdown during a call | No `tool_result`; the Gateway sends `cancel` and the core records `cancel_requested` |
+
+- A complete reply the core cannot carry. After the forged-origin check and before the reply is relayed, the Gateway
+  checks the JSON that the relay would send (the typed result serialized with `resultType` removed). A reply that fails
+  the check becomes that call's `response_received` with `error` `UnsupportedFeature` and the usual fixed message, and
+  nothing of it is relayed. The run continues as for any per-call error, with no relay violation, no `cancel{violation}` and
+  no ledger change beyond the call's own state. The check mirrors what the core's parsers refuse, in three rules.
+  1. The member set is closed to `content`, `structuredContent`, `isError` and `_meta`, with `isError` a boolean and
+     `_meta` an object when present. The validator is a pure function over a `serde_json::Value`, and this rule is
+     tested at that raw-JSON seam. On the integration path rmcp's typed result has already dropped any unknown
+     top-level member of the downstream reply, and its serialization emits only these four, so the rule is the mirror of
+     the core's parser and fails closed should a later rmcp version serialize another member. It does not reject an
+     unknown member of the raw downstream reply, which would need interception before rmcp's typing.
+  2. `content` passes the closed block union of §11.4: required
+     strings, image and audio `data` in standard base64 with padding, and exactly one of `text` or `blob` for an
+     embedded resource.
+  3. The result, counting the result object itself as 1 and every nested array or object as one more, is at most 29
+     containers deep. The core's parser allows 32 containers per frame, the relay frame wraps the result in 2 and the
+     Worker ToolResult envelope in 3, so the Worker path (32 - 3 = 29) binds first. A result at depth 30 would pass the
+     relay parse and fail when the core encodes it for the Worker. The walk is iterative. Size is not part of this rule,
+     because the 1 MiB response cap sits below the relay frame cap.
+  A reply the core can carry is relayed unchanged.
 
 - Accounting, all in the one run: every discovery invocation is one core ToolCall (local and refused ones included);
   every downstream tools/list page and tools/call is one of the run's 32 downstream sends at send start; every
@@ -819,7 +871,9 @@ Values are those of [§3](#3-budgets), [ipc-protocol §3](ipc-protocol.md#3-p0-l
   `host_response_bytes`, and the same `run` without value or content; a completed run keeps `run.error` absent. All blocks of the §11.4 union are expressible in both Host revisions; `structuredContent` is always an object.
 - Relay without a `result`: in the pre-run phase (§11.3), `VerificationFailed`; in the active phase, `CleanupFailed`,
   even if no Worker was created (the Gateway cannot tell). Neither has a `run` object. The persistent refusal comes from
-  the core's run lock (§11.10), which exists exactly when a Worker may have been created.
+  the core's run lock (§11.10). It is written before backend entry and removed again after `verified` or on a proven
+  non-entry, so it normally stays only when a Worker may have been created. It can also stay without a Worker, when the
+  core dies between the write and the backend call or a removal fails, and only the owner recovery clears it.
 - The Gateway closed code list ([§10.8](#108-results-errors-and-effect-state)) adds, for
   `run_code` only: `UnsupportedHost`, `MissingCapability`, `PolicyNotEnforceable`, `IsolationSetupFailed`,
   `VerificationFailed`, `WorkerTerminated`, `CleanupFailed`, `RuntimeError` and `Cancelled`, each with a fixed
@@ -837,12 +891,21 @@ refusal rule ([native-gate §9](native-gate.md#9-implementation-and-preservation
   creation time as its bound identity, no path, account or SID, synced) after the latch check, probe and prepare and before `spawn`, the first
   point at which a Worker may exist. If it cannot write it, the run is refused before Worker creation with
   `CleanupFailed`, stage `Prepared`.
-- Clearing: only the core that wrote it, and only after the run's cleanup verdict is `verified` and the existing lock
-  rules (`record_latch`, the CTRL_CLOSE close lock) have run. A non-verified verdict appends to the main lock as for any run
-  and leaves the run lock; a failed deletion leaves it. Otherwise only the owner deletes it, by the recovery procedure
-  below.
+- Clearing: only the core that wrote it, for its own run, and only in one of two cases. The first is after the run's
+  cleanup verdict is `verified` and the existing lock rules (`record_latch`, the CTRL_CLOSE close lock) have run. After
+  backend entry, a verdict that is not `verified` leaves the run lock, and the existing rules decide what is appended
+  to the main lock. The second is when the Sandbox
+  reports that backend entry was not reached. Its per-call flag `backend_entered` is false, because `spawn` returned
+  before the statement that sets the flag immediately before the call of `Backend::spawn_fixed_worker`. The core then
+  removes the lock after the refusal is recorded. Only that flag proves non-entry. An error stage, an error code, a
+  recorded stop cause or the absence of a Worker is never evidence. This is a named deletion exception and not a `verified` verdict. The returned
+  cleanup stays `Unknown`, every Host-visible field of the refusal is unchanged, and `verified` keeps meaning that
+  reclamation of a created Worker was observed. A failed deletion leaves the lock. Otherwise only the owner deletes it,
+  by the recovery procedure below.
 - What remains: Gateway death, core death and core termination at the backstop leave the run lock whenever a Worker
-  may have existed. Every later relay run, `codemode run-code`, conformance call and lifecycle-fault Host then refuses
+  may have existed. The lock can also stay without a Worker, when the core dies after writing it and before the backend
+  call, or when a removal fails. While that lock remains, each later relay run, `codemode run-code`, conformance
+  call and lifecycle-fault Host that sees it refuses
   with `CleanupFailed` before the probe, and doctor reports it. If the core dies before writing it, no Worker existed.
 - Limit: while a relay run's lock exists, a run from another Gateway or from `codemode run-code` on the same root whose
   latch check observes the file is refused with `CleanupFailed`, since a live run's lock cannot be told from a dead
@@ -852,13 +915,18 @@ refusal rule ([native-gate §9](native-gate.md#9-implementation-and-preservation
   its C-17 behavior when no lock is present.
 
 **Owner recovery of a run lock** (owner only; native-gate §9 states it next to the exception, and both READMEs repeat
-it). Nothing in the product or tests deletes a run lock except its own core after `verified`.
+it). Nothing in the product or tests deletes a run lock except its own core, after `verified` or after the Sandbox
+reports that backend entry was not reached.
 
 1. Quiesce the root: end the Host sessions whose Gateway serves it and start no `codemode` command there; check
-   `jobrun --list` and the process list for that root's `codemode` and `codemode-gateway` processes.
+   `tether --list` with the root as its directory and the process list for that root's `codemode` and
+   `codemode-gateway` processes.
 2. Identify the owner: run `codemode doctor --json`, which reports each run lock as `live` (a process with the lock's process
-   ID and creation time exists), `ended` (none does, and the lookup succeeded) or `unproven` (a malformed or unreadable
-   line, a lookup error, or anything else). doctor never deletes.
+   ID and creation time exists), `ended` (none does, and the lookup succeeded) or `unproven` (anything else).
+   doctor reads the lock text and lists the lock, matching the `cleanup-uncertain.relay-` prefix without regard to case.
+   `relay_owner_state` then parses the name's suffix first, before it examines the supplied line or looks up the process.
+   A suffix that is not exactly 32 lowercase hex digits is `unproven`, as are a malformed or unreadable line, a line whose
+   ID differs from the suffix, and a lookup error. doctor never deletes.
 3. Establish that the task-owned descendants ended: the launcher and Worker live in the core's kill-on-close outer Job,
    so an `ended` core leaves none by contract; the owner confirms with a `residue-snapshot.ps1` observation compared
    with the last snapshot before the run when one exists, reading every read failure as unproven, not as clean.

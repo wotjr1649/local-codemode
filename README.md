@@ -20,10 +20,10 @@ A local Code Mode Gateway developed in Rust. In Claude Code and Codex it explore
 
 ## Run lock and owner recovery
 
-The relay core writes a run lock `.local/runs/cleanup-uncertain.relay-<RUN_ID>` before it creates a Worker and deletes it only after cleanup is verified. If the run does not end that way (for example when a Host ends the Gateway's process tree during a run, which Hosts can do when they shut down, or when the core is killed), the lock stays and every later `run_code` and `codemode run-code` on that root is refused with `CleanupFailed` until the owner recovers it:
+Before attempting to create a Worker, the relay core writes `.local/runs/cleanup-uncertain.relay-<RUN_ID>`. Only the core that wrote the lock can remove it automatically, after verified cleanup or when the Sandbox proves that the backend was never called. A Host shutdown, an interrupted core or a failed deletion can leave a lock even if no Worker started. While the lock remains, later `run_code` and `codemode run-code` requests on that root fail with `CleanupFailed`. Only the owner may recover a leftover lock.
 
-1. Quiesce the root: end the Host sessions whose Gateway serves it, start no `codemode` command there, and check `jobrun --list` and the process list for that root's `codemode` and `codemode-gateway` processes.
-2. Run `codemode doctor --json`. It reports each run lock as `live` (its owner process still exists), `ended` (it does not, and the lookup succeeded) or `unproven` (anything else), and never deletes.
+1. End the Host sessions whose Gateway serves this root. Start no `codemode` command there. Run `tether --list .` from the root and check the process list for `codemode` and `codemode-gateway` processes belonging to it.
+2. Run `codemode doctor --json`. It reports `live` if the owner process still exists, `ended` if a successful lookup confirms it has exited, and `unproven` otherwise. A run ID other than exactly 32 lowercase hexadecimal digits always yields `unproven`. The command never deletes a lock.
 3. Take a `residue-snapshot.ps1` observation and compare it with the last snapshot before the run when one exists; a read failure counts as unproven, not clean.
 4. Delete only that `cleanup-uncertain.relay-<RUN_ID>` file, and only when step 2 says `ended` and step 3 shows no residue. A `live`, `unproven` or unidentified lock stays; age, a failed request or a missing Worker never justifies deletion. Other `cleanup-uncertain*` locks keep their own rules.
 
