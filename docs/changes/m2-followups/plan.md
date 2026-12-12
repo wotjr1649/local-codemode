@@ -98,9 +98,16 @@ Worker-creating step runs before the `preflight` checks and the tether probe of 
    marker directories stay as raw evidence. A mismatch or an unproven exit stops work for the owner (nothing is relaxed
    or edited to fit; the owner ends any leftover it names). AC-13, AC-9.
 9. chrono. Decision D-15 in `docs/specs/decisions.md` and the C-23 sentence in `conformance.md`. **(owner)**
-   authorizes the network run of C-23 on both locks (the advisory database is downloaded); its output goes to
-   `.local/` and the advisory line to the verification summary. A non-zero exit stops for an owner decision (spec R7).
-   AC-7.
+   authorizes the network run of C-23 on both locks. Follow it with the separate offline core check in spec R7.
+   Keep the original outputs and the JSON separately under `.local/` and quote the warning ID and title in the
+   verification summary and PR text. A nonzero exit stops for an owner decision. AC-7.
+
+   **9a. Gateway quality follow-up to tasks 4 and 5** (separate commit). In `crates/codemode-gateway/src/run.rs`,
+   remove the temporary child vectors in the iterative depth check and release the deep test value iteratively.
+   In `src/spawn.rs` of that workspace, scope the test slots to their thread without leaking the allocation. Preserve
+   the production slots, termination authority and explicit exit checks. Cover empty and wide values, the 29/30
+   boundary, the very deep test and per-thread isolation. Check allocations by inspection and exercise the existing
+   deadline and cleanup tests. No new dependency, protocol or timeout change. AC-2, AC-4, AC-8.
 10. Contracts and READMEs: the spec's "Contracts changed" list, including the workspace §2 unsafe sentence, the gateway
     §11.10 recovery introduction, the `jobrun`-to-`tether` text edits and recovery step 1, `README.md` and
     `README.ko.md` together. AC-12, AC-13.
@@ -120,8 +127,9 @@ Worker-creating step runs before the `preflight` checks and the tether probe of 
     limits read from the script plus 120 s (inner limits shrink to the outer deadline minus 60 s); steps run from the
     owner's terminal need no outer wrapper.
     1. `preflight` (clean tree, no locks, no restart pending, `tether` resolves and passes a synthetic exit code through, a 1 s limit returns 124), `build` (do not rebuild Release images before this step: a rebuild changes the
-       CLI hash and the current row stops matching), `static` (C-23 with the chrono advisory in its output; the
-       advisory download needs the owner's go-ahead at the step). No Worker is created by these three.
+       CLI hash and the current row stops matching), `static` (the core C-23 download needs the owner's go-ahead
+       at this step). Immediately after `static`, run the separate offline core check of R7. Require its exit and
+       warning evidence before `cases`. None of these checks creates a Worker.
     2. **(owner checkpoint)** `cases`: both pre-row refusals first (C-08 not Ready and `row_matched` false, C-17 `echo`
        refused, then the Gateway `pre_row_refusal` with exit 0 and `1 passed`), then the fixed cases from `smoke`.
     3. **(owner checkpoint)** `lifecycle`, after the owner checks snapshots and deletes any lock; **(owner
@@ -173,7 +181,7 @@ Worker-creating step runs before the `preflight` checks and the tether probe of 
 | AC-4 | `cargo test --locked @gw --lib spawn::`; `cargo test --locked @gw --test spawn_handles` (under `tether --timeout 120`); `rg -n "Command::new\|CreateProcessW" crates/codemode-gateway/src`; `cargo test --locked @gw --test downstream --test lifecycle`; C-04 | The probe finds no planted token in the children of the shared function and finds A and B in the control child; stdin and stdout work; marker present with the check passing, absent with it refusing, with the exit separately confirmed by the process object and the slot empty; failed resume the same; failed termination and unconfirmed exit leave the child in its slot with the authority kept and the failure carrying no `Child`; a caught panic leaves one termination request and one bounded observation and the child in its slot; through the core and synth callers an occupied slot stays occupied across a second wait or termination failure, a shutdown whose reap times out and an unwind, later starts of that kind are refused (core with `VerificationFailed`, synth `ServerUnavailable`), `reap` stays inside one `KILL_WAIT` with both slots occupied, a wrapper failure before `holds` is classed not proven, only an observed exit empties a slot; a missing executable creates nothing; the search lists only `spawn.rs` and the pre-existing `#[cfg(test)]` junction helper in `src/root.rs`; Job, shutdown and Worker handle tests pass; `featcmp` shows no feature change |
 | AC-5 | `cargo test --locked -p codemode-sandbox --test policy_contract` and `--lib windows::gate`; `cargo test --locked -p codemode-cli --bins -- doctor::`; `pwsh -NoProfile -File scripts/regate.ps1 -SelfTest` (C-24) | Each synthetic revision round-trips exactly; exit 0 with every self-test item true |
 | AC-6 | `pwsh -NoProfile -File scripts/privacy-check.ps1 -SelfTest` (C-28); `pwsh -NoProfile -File scripts/privacy-check.ps1` before task 13 and again after it | Self-test exit 0 with every case as in spec R6 and no number, git message or path printed; the real run exit 0; the review of task 12 finds nothing |
-| AC-7 | `tether --timeout 300 -- cargo deny check -D yanked advisories` and the same with `--manifest-path crates/codemode-gateway/Cargo.toml` | Exit 0 with the chrono advisory visible as a warning in the core output; D-15 present; no ignore entry |
+| AC-7 | `tether --timeout 300 -- cargo deny check -D yanked advisories` and the same with `--manifest-path crates/codemode-gateway/Cargo.toml` and the separate offline core command of spec R7 | All exit 0. Keep the unfiltered outputs and the matching chrono warning in the separate core JSON. D-15 is present and no ignore entry is added. |
 | AC-8 | `cargo fmt --all -- --check`; `cargo clippy --locked --workspace --all-targets -- -D warnings`; `cargo test --locked --workspace --no-fail-fast`; the three Gateway commands of AGENTS.md; `node .work/devflow/linkcheck.mjs` on the changed documents; `node .work/devflow/doc-tokens.mjs defined docs/specs` | All exit 0; every `test result` line shows `0 failed`; Native tests ignored; 0 link failures; all IDs defined |
 | AC-9 | `node .work/devflow/lockcmp.mjs` and `featcmp.mjs` against `135cf3b`; C-06; `git diff --stat 135cf3b -- Cargo.lock crates/codemode-gateway/Cargo.lock .cargo rust-toolchain.toml`; `git diff --numstat 135cf3b -- crates/codemode-worker crates/codemode-protocol`; the scratch Worker builds of task 8 | No third-party difference and no feature difference (the Gateway manifest gains only a `[[test]]` entry); Worker dependency set unchanged; the Worker and protocol diff is one changed line per file (same line count); the two scratch Worker hashes are equal, or the difference is recorded with its cause in the verification summary; no equality with the current row is claimed; the regate `build` records the final hashes |
 | AC-10 | `scripts/regate.ps1 -Step <step>` in the task 14 order, each Worker-creating step after its owner checkpoint | Each mandatory step PASS in `state.json`; `pre_row_refusal` exit 0 with `1 passed`; wrong-hash `apply` non-zero with the table hash unchanged; C-08 Ready with `row_matched`; `post` PASS |
