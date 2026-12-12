@@ -45,3 +45,8 @@ tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true
+
+# Harness-free: the test re-runs its own executable as a single-threaded handle-scanning probe (AC-4).
+[[test]]
+name = "spawn_handles"
+harness = false

@@ -4,7 +4,6 @@
 use std::future::Future;
 use std::io;
 use std::path::PathBuf;
-use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -21,7 +20,6 @@ use rmcp::service::{
 };
 use rmcp::transport::async_rw::AsyncRwTransport;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::process::{Child, Command};
 use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 
 use crate::broker::{Decision, Principal, Registration, Target, decide};
@@ -29,6 +27,7 @@ pub use crate::guard::REQUEST_MESSAGES;
 use crate::guard::{self, LINE_CAP, Reply, RequestReceive, SendCounters, SynthClose, SynthState};
 use crate::job::JobProvider;
 use crate::root::is_link;
+use crate::spawn::{self, Child};
 
 pub const SYNTH_EXE: &str = "codemode-synth-server.exe";
 pub const KILL_WAIT: Duration = Duration::from_secs(1);
@@ -190,9 +189,12 @@ impl Downstream {
         self.state.close(SynthClose::Shutdown);
         let child = self.child.lock().unwrap().take();
         if let Some(mut child) = child {
-            let _ = child.start_kill();
+            child.start_kill();
             let _ = timeout(KILL_WAIT, child.wait()).await;
         }
+        // Last: a startup child whose exit was never observed gets one more termination request and one shared
+        // KILL_WAIT of observation, whatever the slot count.
+        spawn::reap(KILL_WAIT);
     }
 
     fn allowed(&self, target: &Target) -> bool {
@@ -235,7 +237,7 @@ impl Downstream {
         tokio::spawn(async move {
             let _ = closed.wait_for(Option::is_some).await;
             if let Some(c) = child.lock().unwrap().as_mut() {
-                let _ = c.start_kill();
+                c.start_kill();
             }
         });
         let pipes = guard::spawn_synth_guard(self.state.clone(), from_synth, to_synth);
@@ -294,28 +296,27 @@ impl Downstream {
         if is_link(&meta) || !meta.is_file() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let mut command = Command::new(&exe);
-        command
-            .current_dir(dir)
-            .env_clear()
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        if let Some(root) = std::env::var_os("SystemRoot") {
-            command.env("SystemRoot", root);
-        }
-        let mut child = command.spawn()?;
-        let held = child.raw_handle().is_some_and(|h| self.job.holds(h));
-        if !held {
-            // Fail closed: killed through its own handle and kept for shutdown's bounded wait; nothing is sent.
-            let _ = child.start_kill();
-            *self.child.lock().unwrap() = Some(child);
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
-        let (Some(stdout), Some(stdin)) = (child.stdout.take(), child.stdin.take()) else {
-            return Err(io::ErrorKind::BrokenPipe.into());
+        let system_root = std::env::var_os("SystemRoot");
+        let spec = spawn::Spec {
+            exe: &exe,
+            args: &[],
+            cwd: dir,
+            system_root: system_root.as_deref(),
+            kill_on_drop: true,
         };
+        // Created suspended and resumed only when the Job holds it; a refused child is ended before it runs.
+        let spawn::Spawned {
+            child,
+            stdin,
+            stdout,
+        } = spawn::start(spawn::Kind::Synth, &spec, |h| self.job.holds(h)).map_err(|failure| {
+            match failure {
+                spawn::Failure::Job | spawn::Failure::Resume => {
+                    io::Error::from(io::ErrorKind::PermissionDenied)
+                }
+                spawn::Failure::Failed => io::Error::from(io::ErrorKind::Other),
+            }
+        })?;
         *self.child.lock().unwrap() = Some(child);
         Ok((Box::new(stdout), Box::new(stdin)))
     }
@@ -480,5 +481,130 @@ impl RequestScope<'_> {
             Err(SendError::Closed) if !dispatched => Err(SendError::Unavailable),
             other => other,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::rc::Rc;
+    use std::sync::atomic::Ordering as AtomicOrdering;
+
+    use super::*;
+    use crate::job::{FakeJob, UncontainedJob};
+    use crate::settings::{Host, Mode, ServerEntry, Settings};
+    use crate::spawn::testing::{Fake, Observe, cmd_exe, fixture, install};
+    use crate::spawn::{Failure, Kind, Spec, occupied, reap};
+
+    fn downstream(job: Arc<dyn JobProvider + Send + Sync>, dir: PathBuf) -> Downstream {
+        Downstream::new(
+            Registration::from_settings(&Settings {
+                profiles: BTreeMap::new(),
+                servers: vec![ServerEntry {
+                    server_id: "synth".into(),
+                    allow: vec!["echo".into()],
+                }],
+            }),
+            Principal {
+                mode: Mode::H,
+                host: Host::Codex,
+            },
+            job,
+            Launch::Exe(dir),
+        )
+    }
+
+    fn reap_for_real(kind: Kind) {
+        reap(Duration::from_secs(5));
+        assert_eq!(
+            occupied(kind),
+            None,
+            "only a real termination observed signaled empties a slot"
+        );
+    }
+
+    /// AC-4, synth caller: a refused or failed start maps to the existing PermissionDenied or other failure, the
+    /// child sits in the synth slot (nothing in the Downstream's own child field), every later synth start is refused
+    /// before creation, and through the Host path that is ServerUnavailable, not_dispatched. A caught unwind deposits
+    /// the child as well.
+    #[tokio::test]
+    async fn the_synth_caller_keeps_an_unreaped_start_failure_in_its_slot() {
+        let root = fixture("ds-synth-slot", r"exe\codemode-synth-server.exe");
+        let dir = root.join("exe");
+        let fake = Rc::new(Fake::new(Observe::Never));
+        let installed = install(fake.clone());
+        let uncontained = downstream(Arc::new(UncontainedJob), dir.clone());
+        let kind = |d: &Downstream| d.spawn().err().map(|e| e.kind());
+
+        assert_eq!(kind(&uncontained), Some(io::ErrorKind::PermissionDenied));
+        assert!(uncontained.child.lock().unwrap().is_none());
+        assert_eq!(occupied(Kind::Synth), Some(false));
+        let wraps = fake.wraps();
+        assert_eq!(
+            kind(&uncontained),
+            Some(io::ErrorKind::Other),
+            "refused before creation"
+        );
+        assert_eq!(fake.wraps(), wraps);
+
+        // Through the Host path a fresh connection is refused by the slot: ServerUnavailable, not_dispatched.
+        let fresh = downstream(Arc::new(FakeJob(Ok(()))), dir.clone());
+        let err = fresh
+            .begin(Instant::now() + Duration::from_secs(5))
+            .call_tool(
+                &Target::Tool("synth".into(), "echo".into()),
+                CallToolRequestParams::new("echo".to_owned()),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err, SendError::Unavailable);
+        assert_eq!(
+            (err.code(), err.call_state()),
+            ("ServerUnavailable", "not_dispatched")
+        );
+        assert_eq!((fresh.synth_starts(), fake.wraps()), (1, wraps));
+
+        // Shutdown ends with the reap inside one total KILL_WAIT, whatever the slot count and a stalled wait.
+        let cmd = cmd_exe();
+        let core = Spec {
+            exe: &cmd,
+            args: &[],
+            cwd: cmd.parent().unwrap(),
+            system_root: None,
+            kill_on_drop: false,
+        };
+        let core_fail = crate::spawn::start(Kind::Core, &core, |_| false);
+        assert_eq!(core_fail.err(), Some(Failure::Job));
+        assert_eq!(
+            (occupied(Kind::Core), occupied(Kind::Synth)),
+            (Some(false), Some(false))
+        );
+        drop(installed);
+        let stall = Rc::new(Fake::new(Observe::Stall));
+        let installed = install(stall.clone());
+        let started = Instant::now();
+        uncontained.shutdown().await;
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(900) && elapsed < Duration::from_millis(1500),
+            "{elapsed:?}"
+        );
+        assert_eq!(stall.terminates(), 2);
+        assert!((occupied(Kind::Core).is_some()) && occupied(Kind::Synth).is_some());
+        drop(installed);
+        reap_for_real(Kind::Core);
+        reap_for_real(Kind::Synth);
+
+        // A caught unwind deposits the synth child, membership proven.
+        let fake = Rc::new(Fake::new(Observe::Never));
+        fake.panic_resume.store(true, AtomicOrdering::SeqCst);
+        let installed = install(fake.clone());
+        let held = downstream(Arc::new(FakeJob(Ok(()))), dir);
+        let caught =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| held.spawn().is_err()));
+        assert!(caught.is_err());
+        assert_eq!((fake.terminates(), occupied(Kind::Synth)), (1, Some(true)));
+        drop(installed);
+        reap_for_real(Kind::Synth);
     }
 }

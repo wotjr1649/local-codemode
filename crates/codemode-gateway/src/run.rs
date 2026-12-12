@@ -8,7 +8,6 @@ use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::process::Stdio;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -24,6 +23,7 @@ use crate::downstream::{Downstream, RequestScope, SendError};
 use crate::record::Code;
 use crate::result::{self, NOT_DISPATCHED, ORIGIN_KEY, OUTCOME_UNKNOWN, RESPONSE_RECEIVED};
 use crate::settings::{RESERVED_ID, strict_json};
+use crate::spawn;
 use crate::tools::{self, GET_TOOL_DEFINITION, SEARCH_TOOLS};
 
 pub const CORE_EXE: &str = "codemode.exe";
@@ -84,26 +84,25 @@ impl CoreLaunch {
             return Err(StartError::Failed);
         }
         let exe = core_path(root);
-        let mut command = tokio::process::Command::new(&exe);
-        command
-            .arg("relay")
-            .current_dir(exe.parent().unwrap_or(root))
-            .env_clear()
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        if let Some(system_root) = std::env::var_os("SystemRoot") {
-            command.env("SystemRoot", system_root);
-        }
-        let mut child = command.spawn().map_err(|_| StartError::Failed)?;
-        if !child.raw_handle().is_some_and(|h| downstream.job_holds(h)) {
-            let _ = child.start_kill();
-            return Err(StartError::Job);
-        }
-        let (Some(output), Some(input)) = (child.stdout.take(), child.stdin.take()) else {
-            let _ = child.start_kill();
-            return Err(StartError::Failed);
+        let system_root = std::env::var_os("SystemRoot");
+        let spec = spawn::Spec {
+            exe: &exe,
+            args: &["relay"],
+            cwd: exe.parent().unwrap_or(root),
+            system_root: system_root.as_deref(),
+            kill_on_drop: false,
         };
+        // Created suspended, resumed only after the Job check; a failed start keeps no child but the slot's.
+        let spawn::Spawned {
+            child,
+            stdin: input,
+            stdout: output,
+        } = spawn::start(spawn::Kind::Core, &spec, |h| downstream.job_holds(h)).map_err(
+            |failure| match failure {
+                spawn::Failure::Job | spawn::Failure::Resume => StartError::Job,
+                spawn::Failure::Failed => StartError::Failed,
+            },
+        )?;
         let kill = Arc::new(Notify::new());
         let (exited, exit) = oneshot::channel::<bool>();
         tokio::spawn(supervise(child, kill.clone(), exited));
@@ -124,13 +123,13 @@ trait Supervised: Send {
     fn start_kill(&mut self);
 }
 
-impl Supervised for tokio::process::Child {
+impl Supervised for spawn::Child {
     async fn wait(&mut self) -> bool {
-        tokio::process::Child::wait(self).await.is_ok()
+        spawn::Child::wait(self).await.is_ok()
     }
 
     fn start_kill(&mut self) {
-        let _ = tokio::process::Child::start_kill(self);
+        spawn::Child::start_kill(self);
     }
 }
 
@@ -1143,6 +1142,113 @@ mod tests {
             tokio::task::yield_now().await;
         }
         assert_eq!(kills.load(Ordering::SeqCst), 1);
+    }
+
+    fn core_downstream(job: Arc<dyn crate::job::JobProvider + Send + Sync>) -> Downstream {
+        use crate::settings::{Host, Mode, Settings};
+        Downstream::new(
+            Registration::from_settings(&Settings {
+                profiles: BTreeMap::new(),
+                servers: vec![],
+            }),
+            Principal {
+                mode: Mode::H,
+                host: Host::Codex,
+            },
+            job,
+            crate::downstream::Launch::Pipes(Box::new(|| Err(io::ErrorKind::Unsupported.into()))),
+        )
+    }
+
+    /// The caller's mapping of `CoreLaunch::start`: Job and resume failures are `Job`, anything else and an occupied
+    /// slot are `Failed`.
+    fn start_kind(launch: &CoreLaunch, downstream: &Downstream) -> &'static str {
+        match launch.start(downstream) {
+            Ok(_) => "started",
+            Err(StartError::Job) => "job",
+            Err(StartError::Failed) => "failed",
+        }
+    }
+
+    /// AC-4, core caller: a failed start maps as before, the unreaped child stays in the core slot (membership
+    /// classified by whether the Job check passed), every later core start is refused before creation with
+    /// `Failed` (VerificationFailed), another observation or termination failure and a reap that times out leave it in
+    /// place, a caught unwind deposits it, and only a real termination observed signaled empties the slot.
+    #[test]
+    fn the_core_caller_keeps_an_unreaped_start_failure_in_its_slot() {
+        use crate::job::{FakeJob, UncontainedJob};
+        use crate::spawn::testing::{Fake, Observe, fixture, install};
+        use crate::spawn::{Kind, occupied, reap};
+        use std::rc::Rc;
+
+        let root = fixture(
+            "run-core-slot",
+            r"target\x86_64-pc-windows-msvc\release\codemode.exe",
+        );
+        let launch = CoreLaunch::Exe(root);
+        let (held, uncontained) = (
+            core_downstream(Arc::new(FakeJob(Ok(())))),
+            core_downstream(Arc::new(UncontainedJob)),
+        );
+        let reap_for_real = || {
+            reap(Duration::from_secs(5));
+            assert_eq!(
+                occupied(Kind::Core),
+                None,
+                "only a real termination observed signaled empties the slot"
+            );
+        };
+
+        // A refused check whose exit is not observed: Job, the child in its slot, not proven.
+        let fake = Rc::new(Fake::new(Observe::Never));
+        let installed = install(fake.clone());
+        assert_eq!(start_kind(&launch, &uncontained), "job");
+        assert_eq!(occupied(Kind::Core), Some(false));
+        // Later starts are refused before anything is created, even with a Job that would hold the child.
+        let wraps = fake.wraps();
+        assert_eq!(start_kind(&launch, &held), "failed");
+        assert_eq!(start_kind(&launch, &uncontained), "failed");
+        assert_eq!(fake.wraps(), wraps, "nothing was created");
+        // Another failed observation and a reap that times out leave it in place.
+        reap(Duration::from_millis(50));
+        reap(Duration::from_millis(50));
+        assert_eq!(occupied(Kind::Core), Some(false));
+        drop(installed);
+        reap_for_real();
+
+        // A failure of the wrapper step before the check: not proven, mapped to Failed.
+        let fake = Rc::new(Fake {
+            fail_wrap: true,
+            ..Fake::new(Observe::Never)
+        });
+        let installed = install(fake.clone());
+        assert_eq!(start_kind(&launch, &held), "failed");
+        assert_eq!(occupied(Kind::Core), Some(false));
+        drop(installed);
+        reap_for_real();
+
+        // A failed resume after a passing check: Job, membership proven.
+        let fake = Rc::new(Fake {
+            fail_resume: true,
+            ..Fake::new(Observe::Never)
+        });
+        let installed = install(fake.clone());
+        assert_eq!(start_kind(&launch, &held), "job");
+        assert_eq!(occupied(Kind::Core), Some(true));
+        drop(installed);
+        reap_for_real();
+
+        // A caught unwind deposits the child too.
+        let fake = Rc::new(Fake::new(Observe::Never));
+        fake.panic_resume
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let installed = install(fake.clone());
+        let caught =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| start_kind(&launch, &held)));
+        assert!(caught.is_err());
+        assert_eq!((fake.terminates(), occupied(Kind::Core)), (1, Some(true)));
+        drop(installed);
+        reap_for_real();
     }
 
     /// `containers` arrays nested around one scalar.
