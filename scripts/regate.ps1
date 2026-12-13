@@ -513,22 +513,75 @@ function Test-SnapshotText([string]$Text, [bool]$AllowLock) {
 }
 # How many members of a JSON object are named $Name when case and NUL characters are ignored (the exact name and every variant of it).
 function Get-JsonNameCount($Obj, [string]$Name) {
-    if (-not (Test-JsonKind $Obj 'Object')) { return 0 }
-    $n = 0
-    foreach ($p in $Obj.EnumerateObject()) { if ($p.Name.Replace([string][char]0, '').Equals($Name, [StringComparison]::OrdinalIgnoreCase)) { $n++ } }
-    $n
+    if ($Obj -isnot [Text.Json.JsonElement]) { return 0 }
+    try {
+        $kind = $Obj.ValueKind
+        if ($null -eq $kind -or $kind -eq [Text.Json.JsonValueKind]::Undefined) { throw 'invalid element' }
+        if ($kind -ne [Text.Json.JsonValueKind]::Object) { return 0 }
+        $n = 0
+        foreach ($p in $Obj.EnumerateObject()) {
+            # This is the first name scan for both line selection and the retained report key.
+            $member = $p.Name
+            if ($member -isnot [string]) { throw 'invalid name' }
+            if ($member.Replace([string][char]0, '').Equals($Name, [StringComparison]::OrdinalIgnoreCase)) { $n++ }
+        }
+        $n
+    } catch { throw 'cannot inspect report member names' }
 }
 # The one member named $Name (ordinal), and only when no other member of the object has a name that equals it ignoring case and NUL characters.
 function Get-JsonOnly($Obj, [string]$Name) { if ((Get-JsonNameCount $Obj $Name) -eq 1) { Get-JsonMember $Obj $Name } }
 # True when no object anywhere in the element repeats a member name (ordinal). A repeated name would let the last value win in a converter.
 function Test-NoRepeatedNames($E) {
-    if (Test-JsonKind $E 'Object') {
-        $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-        foreach ($p in $E.EnumerateObject()) { if (-not $seen.Add($p.Name) -or -not (Test-NoRepeatedNames $p.Value)) { return $false } }
-    } elseif (Test-JsonKind $E 'Array') {
-        foreach ($x in $E.EnumerateArray()) { if (-not (Test-NoRepeatedNames $x)) { return $false } }
-    }
-    $true
+    if ($E -isnot [Text.Json.JsonElement]) { throw 'cannot inspect report member names' }
+    # Save just the open ancestors, indexed by depth. The cursor and name set resume together.
+    # Indexed access avoids per-item generic method calls in PowerShell. A null set marks an array.
+    $parents = @{}
+    $scopes = @{}
+    $depth = 0
+    $cursor = $null
+    $seen = $null
+    try {
+        while ($true) {
+            $kind = $E.ValueKind
+            if ($null -eq $kind -or $kind -eq [Text.Json.JsonValueKind]::Undefined) { throw 'invalid element' }
+            if ($kind -eq [Text.Json.JsonValueKind]::Object -or $kind -eq [Text.Json.JsonValueKind]::Array) {
+                if ($null -ne $cursor) {
+                    $parents[$depth] = $cursor
+                    $scopes[$depth] = $seen
+                    $depth++
+                }
+                if ($kind -eq [Text.Json.JsonValueKind]::Object) {
+                    $cursor = $E.EnumerateObject()
+                    $seen = [hashtable]::new([StringComparer]::Ordinal)
+                } else {
+                    $cursor = $E.EnumerateArray()
+                    $seen = $null
+                }
+            } elseif ($null -eq $cursor) { return $true } # Scalar root.
+
+            # Advance the local struct enumerator. Reading an ancestor by index can copy it.
+            while (-not $cursor.MoveNext()) {
+                if ($depth -eq 0) { return $true }
+                $depth--
+                $cursor = $parents[$depth]
+                $seen = $scopes[$depth]
+                $parents[$depth] = $null
+                $scopes[$depth] = $null
+            }
+            if ($null -eq $seen) {
+                $E = $cursor.Current
+            } else {
+                $property = $cursor.Current
+                $name = $property.Name
+                # A failed getter can yield null. An empty string remains valid.
+                if ($name -isnot [string]) { throw 'invalid name' }
+                # Values are always true, so a missing key is unambiguous, even for the empty name.
+                if ($seen[$name]) { return $false }
+                $seen[$name] = $true
+                $E = $property.Value
+            }
+        }
+    } catch { throw 'cannot inspect report member names' }
 }
 # The one stdout line that is a JSON object with a case member: the single source of the report for the validator and every consumer.
 # $null when there is none or when the choice is ambiguous: a second such line, or any line (this one included) with a member whose name
@@ -2178,6 +2231,57 @@ function Invoke-SelfTest {
         Assert-That ('R9 key: a missing or mistyped expected build key refuses the report (fail closed)' + $(if ($r9Wrong.Count) { ': ' + ($r9Wrong -join '; ') })) ($r9Wrong.Count -eq 0)
         $r9Leak = @(Test-CaseReport 0 $r9Smoke.Replace('"release":"R1"', '"release":"SECRETREL"').Replace(('"worker_sha256":"' + $hw + '"'), '"worker_sha256":"SECRETHASH"') 'smoke' $r9Exp) -join ';'
         Assert-That 'R9 key: a refusal names no key value and the draft wrapper agrees with the report check' ($r9Leak.Length -gt 0 -and $r9Leak -cnotmatch 'SECRETREL|SECRETHASH' -and (@(Test-LineKey $r9Smoke $r9Exp).Count -eq 0) -and (@(Test-LineKey $r9Smoke.Replace('"revision":7', '"revision":"7"') $r9Exp).Count -gt 0) -and (@(Test-LineKey 'not json' $r9Exp).Count -gt 0) -and (@(Test-LineKey $r9Smoke $null).Count -gt 0))
+        # Keep the exact duplicate reason separate from inspection failures. Exercise the original, unconverted report.
+        $namePrefix = '{"metadata":'
+        $nameSuffix = ',' + $r9Smoke.Substring(1)
+        $deepPrefix = '[' * 62
+        $deepSuffix = ']' * 62
+        $widePrefix = '[' + ('{"item":0},' * 256)
+        $readableNames = [ordered]@{
+            'empty and mixed containers' = '[{},[],null,true,false,42,"x",{"":null}]'
+            'sibling scopes' = '{"a":[{"a":[{"a":1}]},{"a":2}],"b":{"a":3}}'
+            'ordinal metadata' = '{"A":1,"a":2,"a\u0000":3,"\u00e9":4,"e\u0301":5}'
+            'deepest object' = $deepPrefix + '{"x":0}' + $deepSuffix
+            'wide array' = $widePrefix + '{"item":1}]'
+        }
+        $duplicateNames = [ordered]@{
+            'empty names' = '{"":false,"":true}'
+            'decoded escapes' = '[{"x":1,"\u0078":null}]'
+            'NUL in both names' = '{"z\u0000":1,"\u007a\u0000":2}'
+            'outer scope after a child' = '{"x":[{"x":1}],"x":3}'
+            'deepest object' = $deepPrefix + '{"x":1,"x":2}' + $deepSuffix
+            'late in a wide array' = $widePrefix + '{"item":1,"\u0069tem":2}]'
+        }
+        foreach ($n in $readableNames.Keys) {
+            $line = $namePrefix + $readableNames[$n] + $nameSuffix
+            Assert-That "names: accept $n" (@(Test-CaseReport 0 $line 'smoke' $r9Exp).Count -eq 0)
+        }
+        foreach ($n in $duplicateNames.Keys) {
+            $line = $namePrefix + $duplicateNames[$n] + $nameSuffix
+            $issues = @(Test-CaseReport 0 $line 'smoke' $r9Exp)
+            Assert-That "names: reject duplicate $n" ($issues.Count -eq 1 -and (Test-Ord $issues[0] 'the report repeats no member name at any depth'))
+        }
+        function Test-NameInspectionError([scriptblock]$Action) {
+            $emitted = [Collections.Generic.List[object]]::new()
+            try { & $Action *>&1 | ForEach-Object { $emitted.Add($_) } }
+            catch { return $emitted.Count -eq 0 -and (Test-Ord $_.Exception.Message 'cannot inspect report member names') }
+            $false
+        }
+        # The property getter can yield null for an undecodable escape without throwing.
+        $badName = '"inspect-marker\uD834":0'
+        $badOuter = '{' + $badName + ',' + $r9Smoke.Substring(1)
+        $badInner = $namePrefix + '{' + $badName + '}' + $nameSuffix
+        $badKey = $r9Smoke.Replace('"key":{', ('"key":{' + $badName + ','))
+        $mixedNames = $namePrefix + '{"x":0,"x":1},' + $badKey.Substring(1)
+        Assert-That 'names: unreadable top-level name stops selection' (Test-NameInspectionError { Get-CaseReportLine $badOuter })
+        Assert-That 'names: unreadable nested name stops validation' (Test-NameInspectionError { Test-CaseReport 0 $badInner 'smoke' $r9Exp })
+        Assert-That 'names: unreadable key after a duplicate stops validation' (Test-NameInspectionError { Test-CaseReport 0 $mixedNames 'smoke' $r9Exp })
+        Assert-That 'names: unreadable key stops the retained key check' (Test-NameInspectionError { Test-LineKey $badKey $r9Exp })
+        $deadDoc = [Text.Json.JsonDocument]::Parse('{"x":0}')
+        try { $deadElement = $deadDoc.RootElement } finally { $deadDoc.Dispose() }
+        Assert-That 'names: disposed element stops inspection' (Test-NameInspectionError { Test-NoRepeatedNames $deadElement })
+        Assert-That 'names: undefined element stops inspection' (Test-NameInspectionError { Test-NoRepeatedNames ([Text.Json.JsonElement]::new()) })
+        Assert-That 'names: non-element stops inspection' (Test-NameInspectionError { Test-NoRepeatedNames 'x' })
         # One selection: a Case-only or NUL-named object line is ambiguous, whether it sits before or after the report or inside it. The old
         # lossy reader picked the last such line by its case-insensitive property lookup while the validator looked at another one.
         $r9Alt = '{"Case":"smoke","probe":{' + $r9KeyText + '}}'
