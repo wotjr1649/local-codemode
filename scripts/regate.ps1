@@ -155,6 +155,12 @@ Add-Type -Namespace Regate -Name Tok -MemberDefinition @'
 [System.Runtime.InteropServices.DllImport("advapi32.dll")] public static extern System.IntPtr GetSidSubAuthorityCount(System.IntPtr sid);
 [System.Runtime.InteropServices.DllImport("advapi32.dll")] public static extern System.IntPtr GetSidSubAuthority(System.IntPtr sid, uint n);
 '@
+# Narrow no-follow open for the table read (R8): CreateFileW with FILE_FLAG_OPEN_REPARSE_POINT and the attribute read of the same handle,
+# both typed with SafeFileHandle so no raw handle value is ever held in a script variable.
+Add-Type -Namespace Regate -Name Fs -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet=System.Runtime.InteropServices.CharSet.Unicode, SetLastError=true)] public static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFileW(string name, uint access, uint share, System.IntPtr security, uint disposition, uint flags, System.IntPtr template);
+[System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError=true)] public static extern bool GetFileInformationByHandle(Microsoft.Win32.SafeHandles.SafeFileHandle file, [System.Runtime.InteropServices.Out] byte[] info);
+'@
 # 읽지 못하면 상승·최고 무결성으로 본다(닫힌 방향). 정보 클래스: 20 TokenElevation, 25 TokenIntegrityLevel.
 function Get-TokenState {
     $id = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -315,7 +321,135 @@ function Initialize-BuildKey {
 }
 function Get-Doctor([string]$Name) {
     $r = Invoke-Job 60 @($CliRel, 'doctor', '--json') (StepFile $Name)
-    [pscustomobject]@{ Code = $r.Code; Json = (Find-Json $r.Text 'verdict') }
+    [pscustomobject]@{ Code = $r.Code; Json = (Find-Json $r.Text 'verdict'); Text = $r.Text }
+}
+
+# ---- R8: the pre-row doctor report guard (pure apart from the injected table reader) ----
+# Strict ordinal text equality. -ceq compares with the invariant culture and can ignore characters such as an embedded NUL, so it is
+# never used for report or record text. Both sides must be real strings (a one-element array is not a string).
+function Test-Ord($A, $B) { $A -is [string] -and $B -is [string] -and [string]::Equals($A, $B, [StringComparison]::Ordinal) }
+function Test-JsonKind($E, [string]$Kind) { $E -is [Text.Json.JsonElement] -and [string]::Equals($E.ValueKind.ToString(), $Kind, [StringComparison]::Ordinal) }
+# The one member named $Name of a JSON object element; $null when it is absent or repeated (ordinal name compare, no coercion).
+function Get-JsonMember($Obj, [string]$Name) {
+    if (-not (Test-JsonKind $Obj 'Object')) { return $null }
+    $hits = [Collections.Generic.List[Text.Json.JsonElement]]::new()
+    foreach ($p in $Obj.EnumerateObject()) { if ([string]::Equals($p.Name, $Name, [StringComparison]::Ordinal)) { $hits.Add($p.Value) } }
+    if ($hits.Count -eq 1) { return $hits[0] }
+    $null
+}
+function Get-JsonString($E) { if (Test-JsonKind $E 'String') { return $E.GetString() }; $null }
+# A JSON number written as a plain unsigned decimal integer within u32 (no sign, fraction, exponent or leading zero); else $null.
+function Get-JsonU32($E) {
+    if (-not (Test-JsonKind $E 'Number')) { return $null }
+    $t = $E.GetRawText()
+    $v = [uint32]0
+    if ($t -cmatch '^(0|[1-9][0-9]{0,9})\z' -and [uint32]::TryParse($t, [Globalization.NumberStyles]::None, [Globalization.CultureInfo]::InvariantCulture, [ref]$v)) { return [int64]$v }
+    $null
+}
+# A hash property of the build record or of the fresh image record as an exact scalar lower-case SHA-256 string. The property value is read
+# without enumeration (Get-Path would unroll a one-element array into its element); any other type or shape, a missing property and a
+# property name that differs in case give $null.
+function Get-HashProp($Obj, [string]$Name) {
+    if ($Obj -isnot [pscustomobject]) { return $null }
+    $p = $Obj.PSObject.Properties[$Name]
+    if ($null -eq $p -or -not [string]::Equals($p.Name, $Name, [StringComparison]::Ordinal)) { return $null }
+    $v = $p.Value
+    if ($v -is [string] -and $v -cmatch '^[0-9a-f]{64}\z') { return $v }
+    $null
+}
+# The whole stdout of the pre-row doctor must be one strict single-line JSON report that proves "no row for this key" for exactly this
+# build on a supported host (spec R8). Returns the failed conditions (fixed texts, no report content); empty means every one holds.
+# $Build is the recorded build data (cli, worker), $Fresh the freshly read images (Cli, Worker), $TableRead a script block that returns the
+# SHA-256 of the table file or $null; it runs only after every other condition holds, so a rejected report causes no table I/O.
+# $Locks are the persistent lock names. The release, build and UBR against the operator's baseline are not judged here: the operator
+# compares them (R8); this only proves the report is consistent with itself, the images, the table and the locks, as read one after the other.
+function Test-PreRowDoctor($Code, [string]$Text, $Build, $Fresh, $TableRead, $Locks) {
+    $errs = [Collections.Generic.List[string]]::new()
+    $need = { param([string]$What, $Ok) if (-not $Ok) { $errs.Add($What) } }
+    $sha = { param($S) $S -is [string] -and $S -cmatch '^[0-9a-f]{64}\z' }
+    & $need 'doctor exit code is exactly 3' ($Code -is [int] -and $Code -eq 3)
+    $t = $Text.Trim()
+    $doc = $null
+    if ($t -cmatch '^\{[^\r\n]*\}\z') { try { $doc = [Text.Json.JsonDocument]::Parse($t) } catch { $doc = $null } }
+    & $need 'stdout is exactly one single-line JSON object' ($null -ne $doc)
+    if ($null -eq $doc) { return $errs.ToArray() }
+    try {
+        $r = $doc.RootElement
+        $hostObj = Get-JsonMember $r 'host'
+        $probe = Get-JsonMember $r 'probe'
+        $key = Get-JsonMember $probe 'key'
+        & $need 'verdict is MissingCapability' (Test-Ord (Get-JsonString (Get-JsonMember $r 'verdict')) 'MissingCapability')
+        & $need 'host.supported is true' (Test-JsonKind (Get-JsonMember $hostObj 'supported') 'True')
+        & $need 'host.arch is X64 and key.arch is x64' ((Test-Ord (Get-JsonString (Get-JsonMember $hostObj 'arch')) 'X64') -and (Test-Ord (Get-JsonString (Get-JsonMember $key 'arch')) 'x64'))
+        $disp = Get-JsonString (Get-JsonMember $hostObj 'displayVersion')
+        $hb = Get-JsonU32 (Get-JsonMember $hostObj 'build')
+        $hr = Get-JsonU32 (Get-JsonMember $hostObj 'revision')
+        $kb = Get-JsonU32 (Get-JsonMember $key 'build')
+        $kr = Get-JsonU32 (Get-JsonMember $key 'revision')
+        & $need 'key release equals host displayVersion' (-not [string]::IsNullOrEmpty($disp) -and (Test-Ord (Get-JsonString (Get-JsonMember $key 'release')) $disp))
+        & $need 'key build equals host build (plain u32 numbers)' ($null -ne $hb -and $null -ne $kb -and $hb -eq $kb)
+        & $need 'key revision equals host revision (plain u32 numbers)' ($null -ne $hr -and $null -ne $kr -and $hr -eq $kr)
+        $kc = Get-JsonString (Get-JsonMember $key 'cli_sha256')
+        $kw = Get-JsonString (Get-JsonMember $key 'worker_sha256')
+        $pc = Get-JsonString (Get-JsonMember $probe 'cli_sha256')
+        $pw = Get-JsonString (Get-JsonMember $probe 'worker_sha256')
+        $bc = Get-HashProp $Build 'cli'
+        $bw = Get-HashProp $Build 'worker'
+        $fc = Get-HashProp $Fresh 'Cli'
+        $fw = Get-HashProp $Fresh 'Worker'
+        & $need 'recorded build and fresh image hashes are exact scalar lower-case SHA-256 strings' ($null -ne $bc -and $null -ne $bw -and $null -ne $fc -and $null -ne $fw)
+        & $need 'CLI hash: key, probe, recorded build and fresh image agree (lower-case SHA-256 text)' ((& $sha $kc) -and (Test-Ord $kc $pc) -and (Test-Ord $kc $bc) -and (Test-Ord $kc $fc))
+        & $need 'Worker hash: key, probe, recorded build and fresh image agree (lower-case SHA-256 text)' ((& $sha $kw) -and (Test-Ord $kw $pw) -and (Test-Ord $kw $bw) -and (Test-Ord $kw $fw))
+        $tb = Get-JsonString (Get-JsonMember $probe 'gate_table_sha256')
+        & $need 'probe.gate_table_sha256 is lower-case SHA-256 text' (& $sha $tb)
+        & $need 'probe.row_matched is false' (Test-JsonKind (Get-JsonMember $probe 'row_matched') 'False')
+        & $need 'probe.reason is exactly "no row for this key"' (Test-Ord (Get-JsonString (Get-JsonMember $probe 'reason')) 'no row for this key')
+        & $need 'cleanupLatch is present and null' (Test-JsonKind (Get-JsonMember $r 'cleanupLatch') 'Null')
+        & $need 'staleGateRow is false' (Test-JsonKind (Get-JsonMember $r 'staleGateRow') 'False')
+        $rl = Get-JsonMember $r 'runLocks'
+        & $need 'runLocks is an empty array' ((Test-JsonKind $rl 'Array') -and $rl.GetArrayLength() -eq 0)
+        & $need 'no persistent lock file under .local/runs' (@($Locks).Count -eq 0)
+        if ($errs.Count -eq 0) {
+            $ts = $null
+            if ($TableRead -is [scriptblock]) { try { $ts = & $TableRead } catch { $ts = $null } }
+            & $need 'probe.gate_table_sha256 equals the SHA-256 of the bounded, plain, non-reparse table file' (Test-Ord $tb $ts)
+        }
+    } finally { $doc.Dispose() }
+    $errs.ToArray()
+}
+# Plain-file rule of gate.rs: neither a directory (0x10) nor a reparse point (0x400). Test-NoReparse is the same rule for a parent directory.
+function Test-PlainAttr([int64]$Attr) { ($Attr -band 0x410) -eq 0 }
+function Test-NoReparse([int64]$Attr) { ($Attr -band 0x400) -eq 0 }
+# SHA-256 of the gate table, mirroring gate.rs load_table: the parent directories are not reparse points; the file is opened read-only with
+# read sharing only and without following a link (FILE_FLAG_OPEN_REPARSE_POINT); the same handle is checked to be a plain file and is read
+# for at most $Max + 1 bytes, with more than $Max bytes refused. $null on any refusal, with no detail. Every handle is released on all exits.
+function Get-BoundedFileSha([string]$Path, [int]$Max, [string[]]$Parents) {
+    $fs = $null
+    $h = $null
+    try {
+        foreach ($d in $Parents) { if (-not (Test-NoReparse ([int64][IO.File]::GetAttributes($d)))) { return $null } }
+        # The marshaller returns the native handle already owned by a SafeFileHandle, straight into $h that the finally block disposes.
+        $h = [Regate.Fs]::CreateFileW($Path, [uint32]2147483648, 1, [IntPtr]::Zero, 3, 0x00200000, [IntPtr]::Zero)
+        if ($h.IsInvalid) { return $null }
+        $info = [byte[]]::new(52)
+        if (-not [Regate.Fs]::GetFileInformationByHandle($h, $info)) { return $null }
+        if (-not (Test-PlainAttr ([BitConverter]::ToUInt32($info, 0)))) { return $null }
+        $fs = [IO.FileStream]::new($h, [IO.FileAccess]::Read, 1, $false)
+        $buf = [byte[]]::new($Max + 1)
+        $n = 0
+        while ($n -lt $buf.Length) {
+            $got = $fs.Read($buf, $n, $buf.Length - $n)
+            if ($got -le 0) { break }
+            $n += $got
+        }
+        if ($n -gt $Max) { return $null }
+        $data = [byte[]]::new($n)
+        [Array]::Copy($buf, $data, $n)
+        return (Get-Sha256 $data)
+    } catch { return $null } finally {
+        if ($null -ne $fs) { $fs.Dispose() }
+        if ($null -ne $h) { $h.Dispose() }
+    }
 }
 
 # ---- 잔여물 snapshot 비교: 시각 필드(at)를 뺀 모든 필드가 같아야 한다. 목록은 순서 없이 비교하고, DropLocks면 B의 runs에서
@@ -695,9 +829,17 @@ function Step-Cases {
     $doc = Get-Doctor 'doctor-prerow.json'
     $key = Get-Path $doc.Json 'probe', 'key'
     $img = Get-Images
+    # R8: validate the whole doctor stdout before the lossy Find-Json selection above is trusted, and stop before echo on any failure.
+    # The table is read (bounded, no-follow, like gate.rs) only inside the guard and only after every other doctor condition holds.
+    $tableFile = [IO.Path]::GetFullPath((Join-Path $Root $TableRel))
+    $readTable = { Get-BoundedFileSha $tableFile $TableMax @((Join-Path $Root '.local'), (Join-Path $Root '.local\config')) }
+    $r8 = @(Test-PreRowDoctor $doc.Code $doc.Text (Get-Pass 'build').data $img $readTable @(Get-Locks))
+    Add-Check 'R8 pre-row doctor report: one report, exit 3, MissingCapability, no row for this key, matching host, key, images, table and no lock' ($r8.Count -eq 0) ($r8 -join '; ')
     Add-Check 'C-08 before the row: not Ready and row_matched false' ($doc.Json -and $doc.Json.verdict -cne 'Ready' -and (Get-Path $doc.Json 'probe', 'row_matched') -eq $false)
     Add-Check 'doctor key hashes equal the build images' ($key -and $key.cli_sha256 -ceq $img.Cli -and $key.worker_sha256 -ceq $img.Worker)
     $script:Data['doctor'] = Get-Rel (StepFile 'doctor-prerow.json')
+    # R8: no Worker-creating command (echo) unless every pre-row condition above holds.
+    if (Test-AnyFail) { return }
     $echo = Invoke-Job 60 @($CliRel, 'run-code', '--code', "$Fixtures/run-code/echo.js") (StepFile 'c17-echo-prerow.json')
     $e = Find-Json $echo.Text 'status'
     Add-Check 'C-17 echo before the row: rejected MissingCapability Probed, exit 1' ($e -and $echo.Code -eq 1 -and $e.status -ceq 'rejected' -and (Get-Path $e 'error', 'code') -ceq 'MissingCapability' -and (Get-Path $e 'error', 'stage') -ceq 'Probed')
@@ -1263,6 +1405,243 @@ function Invoke-SelfTest {
         Assert-That 'n08 attempt: code 0 with a product socket is not pass' ((& $n8run 0 (& $n8 'review: ok' 0 1 0)) -ceq 'not pass')
         Assert-That 'n08 attempt: code 0 with an unexpected product process is not pass' ((& $n8run 0 (& $n8 'review: ok' 0 0 1)) -ceq 'not pass')
         Assert-That 'n08 attempt: a supervisor failure is never merged into not pass' ((& $n8run 137 $null) -cne 'not pass' -and (& $n8run 137 $null) -cne 'pass')
+        # R8 pre-row doctor guard (C-24 regression): synthetic reports and hashes only, no product and no machine value.
+        $hc = 'a' * 64
+        $hw = 'b' * 64
+        $ht = 'c' * 64
+        $hx = 'd' * 64
+        $tpl = '{"host":{"release":"H0","displayVersion":"99H9","build":12345,"revision":54321,"arch":"X64","edition":null,"supported":true},"mxc":{"tier":null},"probe":{"key":{"cli_sha256":"KCLI","worker_sha256":"KWRK","release":"99H9","build":12345,"revision":54321,"arch":"x64"},"cli_sha256":"PCLI","worker_sha256":"PWRK","drives":[],"drive_types":[],"gate_table_sha256":"TBL","row_matched":false,"reason":"no row for this key"},"required":[],"observedPerRun":[],"missing":[],"cleanupLatch":null,"staleGateRow":false,"subtreeRecheck":null,"runLocks":[],"verdict":"MissingCapability"}'
+        $mk = { param($Kc = $hc, $Kw = $hw, $Pc = $hc, $Pw = $hw, $Tb = $ht) $tpl.Replace('KCLI', $Kc).Replace('KWRK', $Kw).Replace('PCLI', $Pc).Replace('PWRK', $Pw).Replace('TBL', $Tb) }
+        $good = & $mk
+        $bld = [pscustomobject]@{ cli = $hc; worker = $hw }
+        $img0 = [pscustomobject]@{ Cli = $hc; Worker = $hw }
+        # $reads counts the table reads of the guard; $tr stands for the production reader (a bounded read of the real table file).
+        $reads = [pscustomobject]@{ N = 0 }
+        $chk = {
+            param($Text, $Code = 3, $Table = $ht, $Locks = @(), $Build = $bld, $Img = $img0, $Reader = $null)
+            $tr = { $reads.N = $reads.N + 1; $Table }
+            if ($null -ne $Reader) { $tr = $Reader }
+            @(Test-PreRowDoctor $Code $Text $Build $Img $tr $Locks)
+        }
+        Assert-That 'R8 doctor: the valid no-row report is accepted' (@(& $chk -Text $good).Count -eq 0)
+        Assert-That 'R8 doctor: surrounding whitespace and a trailing newline are accepted' (@(& $chk -Text (" $good" + $LF)).Count -eq 0)
+        Assert-That 'R8 doctor: a five-digit revision and the u32 maximum are accepted when host and key agree' (@(& $chk -Text $good.Replace('"revision":54321', '"revision":4294967295')).Count -eq 0)
+        $kTail = '"release":"99H9","build":12345,"revision":54321,"arch":"x64"'
+        $hHead = '"displayVersion":"99H9","build":12345,"revision":54321,"arch":"X64"'
+        $neg = [ordered]@{
+            'verdict Ready' = $good.Replace('"verdict":"MissingCapability"', '"verdict":"Ready"')
+            'verdict PolicyNotEnforceable' = $good.Replace('"verdict":"MissingCapability"', '"verdict":"PolicyNotEnforceable"')
+            'verdict CleanupFailed' = $good.Replace('"verdict":"MissingCapability"', '"verdict":"CleanupFailed"')
+            'verdict UnsupportedHost' = $good.Replace('"verdict":"MissingCapability"', '"verdict":"UnsupportedHost"')
+            'verdict in another case' = $good.Replace('"verdict":"MissingCapability"', '"verdict":"missingcapability"')
+            'verdict null' = $good.Replace('"verdict":"MissingCapability"', '"verdict":null')
+            'verdict one-element array' = $good.Replace('"verdict":"MissingCapability"', '"verdict":["MissingCapability"]')
+            'verdict duplicated' = $good.Substring(0, $good.Length - 1) + ',"verdict":"MissingCapability"}'
+            'verdict absent' = $good.Replace(',"verdict":"MissingCapability"', '')
+            'host.supported false' = $good.Replace('"supported":true', '"supported":false')
+            'host.supported text' = $good.Replace('"supported":true', '"supported":"true"')
+            'host.supported absent' = $good.Replace(',"supported":true', '')
+            'host.supported duplicated' = $good.Replace('"supported":true', '"supported":true,"supported":true')
+            'row_matched true' = $good.Replace('"row_matched":false', '"row_matched":true')
+            'row_matched text' = $good.Replace('"row_matched":false', '"row_matched":"false"')
+            'row_matched null' = $good.Replace('"row_matched":false', '"row_matched":null')
+            'row_matched absent' = $good.Replace('"row_matched":false,', '')
+            'row_matched duplicated' = $good.Replace('"row_matched":false', '"row_matched":false,"row_matched":false')
+            'reason: drive types outside the row' = $good.Replace('no row for this key', 'lettered drive types outside the row')
+            'reason: images not locked' = $good.Replace('no row for this key', 'images could not be locked and hashed')
+            'reason: table absent' = $good.Replace('no row for this key', 'gate table absent')
+            'reason: stale latch' = $good.Replace('no row for this key', 'stale gate row latch present')
+            'reason null' = $good.Replace('"reason":"no row for this key"', '"reason":null')
+            'reason in another case' = $good.Replace('no row for this key', 'No row for this key')
+            'reason with a suffix' = $good.Replace('no row for this key', 'no row for this key.')
+            'reason absent' = $good.Replace(',"reason":"no row for this key"', '')
+            'reason duplicated' = $good.Replace('"reason":"no row for this key"', '"reason":"no row for this key","reason":"no row for this key"')
+            'cleanupLatch one-element array' = $good.Replace('"cleanupLatch":null', '"cleanupLatch":["x"]')
+            'cleanupLatch empty array' = $good.Replace('"cleanupLatch":null', '"cleanupLatch":[]')
+            'cleanupLatch empty text' = $good.Replace('"cleanupLatch":null', '"cleanupLatch":""')
+            'cleanupLatch absent' = $good.Replace('"cleanupLatch":null,', '')
+            'cleanupLatch duplicated' = $good.Replace('"cleanupLatch":null', '"cleanupLatch":null,"cleanupLatch":null')
+            'staleGateRow true' = $good.Replace('"staleGateRow":false', '"staleGateRow":true')
+            'staleGateRow null' = $good.Replace('"staleGateRow":false', '"staleGateRow":null')
+            'staleGateRow text' = $good.Replace('"staleGateRow":false', '"staleGateRow":"false"')
+            'staleGateRow absent' = $good.Replace('"staleGateRow":false,', '')
+            'runLocks with an entry' = $good.Replace('"runLocks":[]', '"runLocks":[{"name":"x","owner":"live"}]')
+            'runLocks null' = $good.Replace('"runLocks":[]', '"runLocks":null')
+            'runLocks absent' = $good.Replace('"runLocks":[],', '')
+            'host arch in key case' = $good.Replace('"arch":"X64"', '"arch":"x64"')
+            'host arch other' = $good.Replace('"arch":"X64"', '"arch":"Arm64"')
+            'key arch in host case' = $good.Replace('"arch":"x64"', '"arch":"X64"')
+            'key release differs from displayVersion' = $good.Replace('"release":"99H9"', '"release":"98H9"')
+            'key release null' = $good.Replace('"release":"99H9"', '"release":null')
+            'displayVersion null' = $good.Replace('"displayVersion":"99H9"', '"displayVersion":null')
+            'displayVersion differs from key release' = $good.Replace('"displayVersion":"99H9"', '"displayVersion":"98H9"')
+            'key build differs' = $good.Replace($kTail, $kTail.Replace('"build":12345', '"build":12346'))
+            'host build differs' = $good.Replace($hHead, $hHead.Replace('"build":12345', '"build":12346'))
+            'key build text' = $good.Replace($kTail, $kTail.Replace('"build":12345', '"build":"12345"'))
+            'key build with a fraction' = $good.Replace($kTail, $kTail.Replace('"build":12345', '"build":12345.0'))
+            'key revision off by one' = $good.Replace($kTail, $kTail.Replace('"revision":54321', '"revision":54322'))
+            'host revision off by one' = $good.Replace($hHead, $hHead.Replace('"revision":54321', '"revision":54322'))
+            'key revision 10000 against host 1000' = $good.Replace($kTail, $kTail.Replace('"revision":54321', '"revision":10000')).Replace($hHead, $hHead.Replace('"revision":54321', '"revision":1000'))
+            'key revision text' = $good.Replace($kTail, $kTail.Replace('"revision":54321', '"revision":"54321"'))
+            'key revision with a fraction' = $good.Replace($kTail, $kTail.Replace('"revision":54321', '"revision":54321.0'))
+            'key revision with an exponent' = $good.Replace($kTail, $kTail.Replace('"revision":54321', '"revision":5.4321e4'))
+            'key revision null' = $good.Replace($kTail, $kTail.Replace('"revision":54321', '"revision":null'))
+            'revision above u32 on both sides' = $good.Replace('"revision":54321', '"revision":4294967296')
+            'key duplicated field' = $good.Replace('"arch":"x64"', '"arch":"x64","arch":"x64"')
+            'probe duplicated' = $good.Replace(',"required":[]', ',"probe":{},"required":[]')
+            'key absent' = $tpl.Replace('"key":{"cli_sha256":"KCLI","worker_sha256":"KWRK","release":"99H9","build":12345,"revision":54321,"arch":"x64"},', '').Replace('PCLI', $hc).Replace('PWRK', $hw).Replace('TBL', $ht)
+            'key null' = $tpl.Replace('{"cli_sha256":"KCLI","worker_sha256":"KWRK","release":"99H9","build":12345,"revision":54321,"arch":"x64"}', 'null').Replace('PCLI', $hc).Replace('PWRK', $hw).Replace('TBL', $ht)
+            'key CLI hash null' = $tpl.Replace('"KCLI"', 'null').Replace('KWRK', $hw).Replace('PCLI', $hc).Replace('PWRK', $hw).Replace('TBL', $ht)
+            'table hash null' = $tpl.Replace('"TBL"', 'null').Replace('KCLI', $hc).Replace('KWRK', $hw).Replace('PCLI', $hc).Replace('PWRK', $hw)
+            'key CLI differs from probe CLI' = & $mk -Kc $hx
+            'key Worker differs from probe Worker' = & $mk -Kw $hx
+            'probe CLI differs from key CLI' = & $mk -Pc $hx
+            'probe Worker differs from key Worker' = & $mk -Pw $hx
+            'CLI differs from the recorded and fresh pair' = & $mk -Kc $hx -Pc $hx
+            'Worker differs from the recorded and fresh pair' = & $mk -Kw $hx -Pw $hx
+            'upper-case hash text' = & $mk -Kc $hc.ToUpperInvariant() -Pc $hc.ToUpperInvariant()
+            'short hash text' = & $mk -Kc $hc.Substring(1) -Pc $hc.Substring(1)
+            'non-hex hash text' = & $mk -Kw ('g' * 64) -Pw ('g' * 64)
+            'table hash differs from the file' = & $mk -Tb $hx
+            'extra text before the report' = ('note' + $LF + $good)
+            'second line of text after the report' = ($good + $LF + 'note')
+            'two reports on two lines' = ($good + $LF + $good)
+            'two reports on one line' = ($good + $good)
+            'text after the report' = ($good + ' note')
+            'pretty-printed report' = ('{' + $LF + $good.Substring(1))
+            'truncated report' = $good.Substring(0, $good.Length - 1)
+            'trailing comma' = $good.Substring(0, $good.Length - 1) + ',}'
+            'array root' = ('[' + $good + ']')
+            'empty output' = ''
+            'not JSON' = 'regate'
+        }
+        foreach ($n in $neg.Keys) { Assert-That "R8 doctor: refused: $n" ($neg[$n] -cne $good -and @(& $chk -Text $neg[$n]).Count -gt 0) }
+        $matched = $good.Replace('"row_matched":false', '"row_matched":true').Replace('"reason":"no row for this key"', '"reason":null').Replace('"verdict":"MissingCapability"', '"verdict":"Ready"')
+        Assert-That 'R8 doctor: a Ready report with a matched row is refused with exit 0 and with exit 3' ($matched -cne $good -and @(& $chk -Text $matched -Code 0).Count -gt 0 -and @(& $chk -Text $matched).Count -gt 0)
+        $unsupported = $good.Replace('"supported":true', '"supported":false').Replace('"verdict":"MissingCapability"', '"verdict":"UnsupportedHost"')
+        Assert-That 'R8 doctor: an unsupported host is refused' ($unsupported -cne $good -and @(& $chk -Text $unsupported).Count -gt 0)
+        foreach ($c in 0, 1, 2, 124, 125, 126, 137, $null, '3') { Assert-That "R8 doctor: a valid report with exit code '$c' is refused" (@(& $chk -Text $good -Code $c).Count -gt 0) }
+        Assert-That 'R8 doctor: a table SHA-256 that differs from the file is refused' (@(& $chk -Text $good -Table $hx).Count -gt 0)
+        Assert-That 'R8 doctor: no table file is refused' (@(& $chk -Text $good -Table $null).Count -gt 0)
+        Assert-That 'R8 doctor: a fresh image that differs is refused' (@(& $chk -Text $good -Img ([pscustomobject]@{ Cli = $hx; Worker = $hw })).Count -gt 0 -and @(& $chk -Text $good -Img ([pscustomobject]@{ Cli = $hc; Worker = $hx })).Count -gt 0)
+        Assert-That 'R8 doctor: a recorded build that differs or is incomplete is refused' (@(& $chk -Text $good -Build ([pscustomobject]@{ cli = $hx; worker = $hw })).Count -gt 0 -and @(& $chk -Text $good -Build ([pscustomobject]@{ cli = $hc })).Count -gt 0 -and @(& $chk -Text $good -Build $null).Count -gt 0)
+        Assert-That 'R8 doctor: a cleanup latch file or a stale-gate-row file is refused' (@(& $chk -Text $good -Locks @('cleanup-uncertain-x')).Count -gt 0 -and @(& $chk -Text $good -Locks @('stale-gate-row')).Count -gt 0 -and @(& $chk -Text $good -Locks $null).Count -gt 0)
+        Assert-That 'R8 doctor: a refusal names no hash value' ((@(& $chk -Text $good -Table $hx) -join ';') -cnotmatch '[0-9a-f]{64}')
+        # Fix 1 (review P2): strict ordinal text, scalar string hashes and the bounded table read. Synthetic values and the self-test directory only.
+        # -ceq is culture-aware and can ignore an embedded NUL, so ordinal comparisons are asserted with Test-Ord, never with -cne.
+        $nul = '\u0000'
+        $neg2 = [ordered]@{
+            'verdict with an embedded NUL' = $good.Replace('"verdict":"MissingCapability"', '"verdict":"Missing' + $nul + 'Capability"')
+            'verdict with a trailing NUL' = $good.Replace('"verdict":"MissingCapability"', '"verdict":"MissingCapability' + $nul + '"')
+            'reason with an embedded NUL' = $good.Replace('no row for this key', 'no row' + $nul + ' for this key')
+            'reason with a trailing NUL' = $good.Replace('no row for this key', 'no row for this key' + $nul)
+            'verdict member name with an embedded NUL' = $good.Replace('"verdict":', '"verd' + $nul + 'ict":')
+            'reason member name with an embedded NUL' = $good.Replace('"reason":', '"rea' + $nul + 'son":')
+            'row_matched member name with an embedded NUL' = $good.Replace('"row_matched":', '"row_' + $nul + 'matched":')
+            'cleanupLatch member name with an embedded NUL' = $good.Replace('"cleanupLatch":', '"cleanup' + $nul + 'Latch":')
+            'key release with a trailing NUL' = $good.Replace('"release":"99H9"', '"release":"99H9' + $nul + '"')
+            'displayVersion with a trailing NUL' = $good.Replace('"displayVersion":"99H9"', '"displayVersion":"99H9' + $nul + '"')
+            'host arch with a trailing NUL' = $good.Replace('"arch":"X64"', '"arch":"X64' + $nul + '"')
+            'key arch with a trailing NUL' = $good.Replace('"arch":"x64"', '"arch":"x64' + $nul + '"')
+        }
+        foreach ($n in $neg2.Keys) { Assert-That "R8 doctor: refused (ordinal): $n" (-not (Test-Ord $neg2[$n] $good) -and @(& $chk -Text $neg2[$n]).Count -gt 0) }
+        Assert-That 'R8 ordinal: Test-Ord tells apart strings that differ only by an embedded NUL and refuses non-strings' ((Test-Ord 'ab' 'ab') -and -not (Test-Ord ('a' + [string][char]0 + 'b') 'ab') -and -not (Test-Ord 'ab' @('ab')) -and -not (Test-Ord $null $null))
+        # Recorded and fresh records come from ConvertFrom-Json like the real build record; Get-Path would unroll a one-element array.
+        $shapes = [ordered]@{
+            'an empty array' = '[]'
+            'a singleton array' = '["HASH"]'
+            'a nested singleton array' = '[["HASH"]]'
+            'a two-element array' = '["HASH","HASH"]'
+            'an empty string' = '""'
+            'a number' = '7'
+            'a boolean' = 'true'
+            'null' = 'null'
+            'an object' = '{"v":"HASH"}'
+            'upper-case text' = '"UPPER"'
+            'text with a trailing NUL' = '"HASH\u0000"'
+            'short text' = '"abc"'
+        }
+        $jb = { param($Cli, $Worker, [string]$CliName = 'cli', [string]$WorkerName = 'worker') ('{"' + $CliName + '":' + $Cli + ',"' + $WorkerName + '":' + $Worker + '}') | ConvertFrom-Json }
+        $qc = '"' + $hc + '"'
+        $qw = '"' + $hw + '"'
+        Assert-That 'R8 hashes: a recorded and a fresh record read from JSON text are accepted' (@(& $chk -Text $good -Build (& $jb $qc $qw) -Img (& $jb $qc $qw 'Cli' 'Worker')).Count -eq 0)
+        foreach ($n in $shapes.Keys) {
+            $sc1 = $shapes[$n].Replace('HASH', $hc).Replace('UPPER', $hc.ToUpperInvariant())
+            $sw1 = $shapes[$n].Replace('HASH', $hw).Replace('UPPER', $hw.ToUpperInvariant())
+            Assert-That "R8 hashes: a recorded CLI hash as $n is refused" (@(& $chk -Text $good -Build (& $jb $sc1 $qw)).Count -gt 0)
+            Assert-That "R8 hashes: a recorded Worker hash as $n is refused" (@(& $chk -Text $good -Build (& $jb $qc $sw1)).Count -gt 0)
+            Assert-That "R8 hashes: a fresh CLI hash as $n is refused" (@(& $chk -Text $good -Img (& $jb $sc1 $qw 'Cli' 'Worker')).Count -gt 0)
+            Assert-That "R8 hashes: a fresh Worker hash as $n is refused" (@(& $chk -Text $good -Img (& $jb $qc $sw1 'Cli' 'Worker')).Count -gt 0)
+        }
+        Assert-That 'R8 hashes: a property name that differs in case is refused' (@(& $chk -Text $good -Build (& $jb $qc $qw 'CLI' 'worker')).Count -gt 0 -and @(& $chk -Text $good -Img (& $jb $qc $qw 'cli' 'Worker')).Count -gt 0)
+        Assert-That 'R8 hashes: a missing recorded or fresh property is refused' (@(& $chk -Text $good -Build ('{"cli":' + $qc + '}' | ConvertFrom-Json)).Count -gt 0 -and @(& $chk -Text $good -Img ('{"Cli":' + $qc + '}' | ConvertFrom-Json)).Count -gt 0)
+        Assert-That 'R8 hashes: a recorded or fresh hashtable is refused' (@(& $chk -Text $good -Build @{ cli = $hc; worker = $hw }).Count -gt 0 -and @(& $chk -Text $good -Img @{ Cli = $hc; Worker = $hw }).Count -gt 0)
+        # The table is read only after every other condition holds, so a rejected report causes no table I/O.
+        $readsFor = { param($Text, $Code = 3, $Locks = @()) $reads.N = 0; [void]@(& $chk -Text $Text -Code $Code -Locks $Locks); $reads.N }
+        Assert-That 'R8 table: a valid report reads the table exactly once' ((& $readsFor $good) -eq 1)
+        Assert-That 'R8 table: a report with a different table hash still reads the table once' ((& $readsFor (& $mk -Tb $hx)) -eq 1)
+        Assert-That 'R8 table: a bad exit code reads no table' ((& $readsFor $good 1) -eq 0 -and (& $readsFor $good 124) -eq 0 -and (& $readsFor $good $null) -eq 0)
+        Assert-That 'R8 table: extra text, a second report and a non-report read no table' ((& $readsFor ('note' + $LF + $good)) -eq 0 -and (& $readsFor ($good + $LF + $good)) -eq 0 -and (& $readsFor 'regate') -eq 0 -and (& $readsFor '') -eq 0)
+        Assert-That 'R8 table: a refused verdict, row, reason, latch and lock read no table' ((& $readsFor $neg['verdict Ready']) -eq 0 -and (& $readsFor $neg['row_matched true']) -eq 0 -and (& $readsFor $neg['reason: table absent']) -eq 0 -and (& $readsFor $neg['cleanupLatch one-element array']) -eq 0 -and (& $readsFor $good 3 @('stale-gate-row')) -eq 0)
+        Assert-That 'R8 table: a key, host or hash disagreement reads no table' ((& $readsFor $neg['key build differs']) -eq 0 -and (& $readsFor $neg['key release differs from displayVersion']) -eq 0 -and (& $readsFor $neg['key CLI differs from probe CLI']) -eq 0 -and (& $readsFor $neg2['verdict member name with an embedded NUL']) -eq 0)
+        $reads.N = 0
+        [void]@(& $chk -Text $good -Build ([pscustomobject]@{ cli = $hx; worker = $hw }))
+        $r1 = $reads.N
+        $reads.N = 0
+        [void]@(& $chk -Text $good -Img ([pscustomobject]@{ Cli = $hc; Worker = $hx }))
+        Assert-That 'R8 table: a recorded or fresh image disagreement reads no table' ($r1 -eq 0 -and $reads.N -eq 0)
+        Assert-That 'R8 table: a reader that throws or returns several values is refused without escaping' (@(& $chk -Text $good -Reader { throw 'synthetic' }).Count -gt 0 -and @(& $chk -Text $good -Reader { $ht; $ht }).Count -gt 0 -and @(& $chk -Text $good -Reader { , @($ht) }).Count -gt 0 -and @(& $chk -Text $good -Reader { '' }).Count -gt 0)
+        # Fix 2: the P/Invoke boundary hands the native handle straight to a SafeFileHandle (reflection only; nothing is opened here).
+        $fsT = [Regate.Fs]
+        $mc = $fsT.GetMethod('CreateFileW')
+        $mi = $fsT.GetMethod('GetFileInformationByHandle')
+        Assert-That 'table read: CreateFileW returns a SafeFileHandle directly (no raw IntPtr interval)' ($null -ne $mc -and $mc.ReturnType -eq [Microsoft.Win32.SafeHandles.SafeFileHandle])
+        Assert-That 'table read: the attribute query takes the SafeFileHandle and an out byte buffer' ($null -ne $mi -and $mi.GetParameters().Count -eq 2 -and $mi.GetParameters()[0].ParameterType -eq [Microsoft.Win32.SafeHandles.SafeFileHandle] -and $mi.GetParameters()[1].ParameterType -eq [byte[]] -and $mi.GetParameters()[1].IsOut)
+        Assert-That 'table read: no Regate.Fs method returns or takes a raw IntPtr handle' (@($fsT.GetMethods([Reflection.BindingFlags]'Public,Static,DeclaredOnly') | Where-Object { $_.ReturnType -eq [IntPtr] -or @($_.GetParameters() | Where-Object { $_.Name -in 'file', 'handle' -and $_.ParameterType -eq [IntPtr] }).Count -gt 0 }).Count -eq 0)
+        # The bounded table read on synthetic temporary files; the reparse rule is checked on synthetic attribute bits (no link is created).
+        $tdir = Join-Path $tmp 'tbl'
+        [void](New-Item -ItemType Directory -Path $tdir)
+        $tf = Join-Path $tdir 'gate-table.json'
+        $free = { param($p) try { [IO.File]::Open($p, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None).Dispose(); $true } catch { $false } }
+        $atCap = [byte[]]::new($TableMax)
+        [IO.File]::WriteAllBytes($tf, $atCap)
+        Assert-That 'table read: a file exactly at the cap is hashed' (Test-Ord (Get-BoundedFileSha $tf $TableMax @($tdir)) (Get-Sha256 $atCap))
+        Assert-That 'table read: the file handle is released after an accepted read' (& $free $tf)
+        $small = [byte[]]::new(7)
+        [IO.File]::WriteAllBytes($tf, $small)
+        Assert-That 'table read: a small file is hashed' (Test-Ord (Get-BoundedFileSha $tf $TableMax @($tdir)) (Get-Sha256 $small))
+        [IO.File]::WriteAllBytes($tf, [byte[]]::new($TableMax + 1))
+        Assert-That 'table read: a file one byte over the cap is refused' ($null -eq (Get-BoundedFileSha $tf $TableMax @($tdir)))
+        Assert-That 'table read: the file handle is released after an over-cap refusal' (& $free $tf)
+        [IO.File]::WriteAllBytes($tf, [byte[]]::new(3 * $TableMax))
+        Assert-That 'table read: a file far over the cap is refused' ($null -eq (Get-BoundedFileSha $tf $TableMax @($tdir)))
+        Assert-That 'table read: an absent file is refused' ($null -eq (Get-BoundedFileSha (Join-Path $tdir 'absent.json') $TableMax @($tdir)))
+        Assert-That 'table read: a directory in place of the file is refused' ($null -eq (Get-BoundedFileSha $tdir $TableMax @($tdir)))
+        Assert-That 'table read: an absent parent directory is refused' ($null -eq (Get-BoundedFileSha $tf $TableMax @((Join-Path $tdir 'missing'))))
+        Assert-That 'table read: the plain-file rule refuses a directory or reparse bit (synthetic attribute values)' ((Test-PlainAttr 0x20) -and (Test-PlainAttr 0x80) -and -not (Test-PlainAttr 0x400) -and -not (Test-PlainAttr 0x10) -and -not (Test-PlainAttr 0x430) -and (Test-NoReparse 0x10) -and -not (Test-NoReparse 0x400) -and -not (Test-NoReparse 0x410))
+        # R8 call order by static inspection of this script (Step-Cases is never called): a stop that returns must sit between the doctor checks and echo.
+        $oe = $null
+        $ot = $null
+        $oast = [Management.Automation.Language.Parser]::ParseFile($PSCommandPath, [ref]$ot, [ref]$oe)
+        $sc = @($oast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Step-Cases' }, $true))
+        $st = if ($sc.Count -eq 1) { @($sc[0].Body.EndBlock.Statements) } else { @() }
+        $at = { param($Pattern) for ($i = 0; $i -lt $st.Count; $i++) { if ($st[$i].Extent.Text -cmatch $Pattern) { return $i } }; -1 }
+        $isStop = { param($S) $S -is [Management.Automation.Language.IfStatementAst] -and $S.Clauses.Count -eq 1 -and $null -eq $S.ElseClause -and $S.Clauses[0].Item1.Extent.Text -ceq 'Test-AnyFail' -and $S.Clauses[0].Item2.Statements.Count -eq 1 -and $S.Clauses[0].Item2.Statements[0] -is [Management.Automation.Language.ReturnStatementAst] -and $null -eq $S.Clauses[0].Item2.Statements[0].Pipeline }
+        $stops = @(for ($i = 0; $i -lt $st.Count; $i++) { if (& $isStop $st[$i]) { $i } })
+        $iDoc = & $at 'doctor-prerow\.json'
+        $iCall = & $at 'Test-PreRowDoctor \$doc\.Code \$doc\.Text'
+        $iRec = & $at '^Add-Check ''R8 '
+        $iEcho = & $at 'run-code/echo\.js'
+        $iGw = & $at 'pre_row_refusal'
+        $iCases = & $at '^foreach \(\$c in \$Cases\)'
+        Assert-That 'R8 order: Step-Cases runs the doctor, validates its whole stdout and records the check before echo' ($sc.Count -eq 1 -and $iDoc -ge 0 -and $iDoc -lt $iCall -and $iCall -lt $iRec -and $iRec -lt $iEcho)
+        Assert-That 'R8 order: an unconditional "if (Test-AnyFail) { return }" sits between the recorded check and echo' ($iRec -ge 0 -and $iEcho -gt $iRec -and @($stops | Where-Object { $_ -gt $iRec -and $_ -lt $iEcho }).Count -ge 1)
+        Assert-That 'R8 order: the stops after echo and after the Gateway check are preserved' ($iGw -gt $iEcho -and $iCases -gt $iGw -and @($stops | Where-Object { $_ -gt $iEcho -and $_ -lt $iGw }).Count -ge 1 -and @($stops | Where-Object { $_ -gt $iGw -and $_ -lt $iCases }).Count -ge 1)
+        # Static shape of the reader and of its use (nothing is executed).
+        $bf = @($oast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Get-BoundedFileSha' }, $true))
+        Assert-That 'table read: the reader never uses a ReadAll call, bounds its buffer by the cap plus one and applies the plain-file rule' ($bf.Count -eq 1 -and $bf[0].Body.Extent.Text -cnotmatch 'ReadAll|Get-FileSha' -and $bf[0].Body.Extent.Text -cmatch '\$Max \+ 1' -and $bf[0].Body.Extent.Text -cmatch 'Test-PlainAttr' -and $bf[0].Body.Extent.Text -cmatch 'Test-NoReparse')
+        Assert-That 'table read: the reader receives the SafeFileHandle straight from CreateFileW into the variable owned by finally, with no raw handle' ($bf.Count -eq 1 -and $bf[0].Body.Extent.Text -cmatch '\$h = \[Regate\.Fs\]::CreateFileW\(' -and $bf[0].Body.Extent.Text -cnotmatch '\$raw|IntPtr\]::new|DangerousGetHandle|SafeFileHandle\]::new|GetFileInformationByHandle\(\$raw')
+        Assert-That 'table read: Step-Cases reads the table only through the bounded reader handed to the guard' (@($st | Where-Object { $_.Extent.Text -cmatch 'Get-FileSha|ReadAll|File\]::Exists' }).Count -eq 0 -and @($st | Where-Object { $_.Extent.Text -cmatch 'Get-BoundedFileSha' }).Count -eq 1 -and $iCall -ge 0 -and $st[$iCall].Extent.Text -cmatch 'Test-PreRowDoctor \$doc\.Code \$doc\.Text \(Get-Pass ''build''\)\.data \$img \$readTable ')
         $echoText = Get-OwnerEchoText '20261210T051234Z-abc1234'
         Assert-That 'owner text: the elevated echo command names tether with a 60 s limit' ($echoText -cmatch '^owner command \(administrator terminal, repository root, pwsh\): tether --timeout 60 -- \S+codemode\.exe run-code --code \S+/echo\.js > \.local/proofs/regate/20261210T051234Z-abc1234/elevated-echo\.json\z')
         $old = 'job' + 'run'
