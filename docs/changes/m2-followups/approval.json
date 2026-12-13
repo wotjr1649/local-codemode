@@ -2,24 +2,24 @@
   "version": 1,
   "gates": {
     "intent": {
-      "id": "1b150e0e5b91aab2",
+      "id": "3bf6bb40d037a54f",
       "files": [
         "intent.md"
       ],
-      "digest": "0ac6199a264a3c4849202ba8ff925cfa3c6e8f002f4000b4ccaf2df57d7a9b30",
-      "date": "2026-12-12",
+      "digest": "27bda31438e052a0b6ca6e1a63bf704aa5445e6606bbe3829a42eb90c4c7e54d",
+      "date": "2026-12-13",
       "by": "owner",
       "source": "chat"
     },
     "design": {
-      "id": "e1e4d059a393d170",
+      "id": "a301d5c94664d316",
       "files": [
         "intent.md",
         "plan.md",
         "spec.md"
       ],
-      "digest": "770817add1d1d38ae6f9349f3382b0a7ca7b656460d7439de6b8e53400246a70",
-      "date": "2026-12-12",
+      "digest": "1f0ceb719314ac5de63d32a91cd2800fca4c43714e92628f11a5b48f81a241d1",
+      "date": "2026-12-13",
       "by": "owner",
       "source": "chat"
     }
