@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "gates": {
+    "intent": {
+      "id": "ebcb2de1d6b3ab4f",
+      "files": [
+        "intent.md"
+      ],
+      "digest": "2c5b7684dbb6150f24b44a38b6f621ca88fae95d87516b861bc59fbcddba749d",
+      "date": "2026-12-14",
+      "by": "owner",
+      "source": "chat"
+    },
+    "design": {
+      "id": "cc5791f8fcb1394f",
+      "files": [
+        "intent.md",
+        "plan.md",
+        "spec.md"
+      ],
+      "digest": "0fe77b61fc1970bb68107fdfdd3adc33e11222b0c85c5919eb56e9297ac88607",
+      "date": "2026-12-14",
+      "by": "owner",
+      "source": "chat"
+    }
+  }
+}
