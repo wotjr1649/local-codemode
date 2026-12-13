@@ -49,6 +49,13 @@ $Cases = @(
     @('capability-grants', 420), @('child-deny-launcher-exit', 60)
 )
 $LifecycleSeconds = 420
+# R9 case observations and exits. The CLI owns the row exception list and its conditions; only these case sets are fixed here:
+# top-level mismatched with exit 1 is eligible for the first set, top-level blocked with exit 3 (always-blocked cases) for the second.
+$MismatchedExcepted = @('file-canary', 'ipc-handles', 'network-loopback')
+$BlockedExcepted = @('child-deny-launcher-exit', 'lifecycle-fault')
+# Residue snapshot (residue-snapshot.ps1): the fixed ACL paths and the status of a complete AppContainerNamedObjects enumeration.
+$SnapshotAclPaths = @('.', '.local', '.local\runs', "target\$Triple\release", "target\$Triple\release\codemode.exe", "target\$Triple\release\codemode-worker.exe")
+$SnapshotAcnoDone = '0x8000001A'
 # Supervisor (spec R9). tether's own exit codes: 124 deadline, 125 launching chain gone, 126 setup/usage/start failure, 137 stop by --stop.
 $SupervisorMaxSeconds = 10800
 # n08-observe.ps1 has no exit statement, so a normal run under pwsh -File ends with 0 and any terminating error ends with 1.
@@ -452,6 +459,214 @@ function Get-BoundedFileSha([string]$Path, [int]$Max, [string[]]$Parents) {
     }
 }
 
+# ---- R9: case observations and command exits (pure; failure texts are fixed and never carry report or snapshot content) ----
+# The number of members named $Name in a JSON object element (ordinal name compare); 0 for anything that is not an object.
+function Get-JsonMemberCount($Obj, [string]$Name) {
+    $n = 0
+    if (Test-JsonKind $Obj 'Object') { foreach ($p in $Obj.EnumerateObject()) { if ([string]::Equals($p.Name, $Name, [StringComparison]::Ordinal)) { $n++ } } }
+    $n
+}
+# A residue snapshot file as text: the failed conditions, empty when it is a complete observation. Reap locks are accepted only with
+# $AllowLock (the launcher-exit case); stale-gate-row, every other persistent lock and any product process are refused.
+function Test-SnapshotText([string]$Text, [bool]$AllowLock) {
+    $errs = [Collections.Generic.List[string]]::new()
+    $need = { param([string]$What, $Ok) if (-not $Ok) { $errs.Add($What) } }
+    $doc = $null
+    try { $doc = [Text.Json.JsonDocument]::Parse($Text) } catch { $doc = $null }
+    if ($null -eq $doc) { return @('snapshot is not one readable JSON value') }
+    try {
+        $r = $doc.RootElement
+        & $need 'snapshot is one JSON object' (Test-JsonKind $r 'Object')
+        if ($errs.Count -gt 0) { return $errs.ToArray() }
+        foreach ($n in 'mappings', 'storage', 'packages', 'acno', 'acl', 'runs', 'procs') { & $need "$n is an array" (Test-JsonKind (Get-JsonMember $r $n) 'Array') }
+        & $need 'read_errors is the integer 0' ((Get-JsonU32 (Get-JsonMember $r 'read_errors')) -eq 0)
+        & $need 'acno_last_status reports a complete enumeration' (Test-Ord (Get-JsonString (Get-JsonMember $r 'acno_last_status')) $SnapshotAcnoDone)
+        $acl = Get-JsonMember $r 'acl'
+        $seen = [Collections.Generic.List[string]]::new()
+        $aclOk = Test-JsonKind $acl 'Array'
+        if ($aclOk) {
+            foreach ($a in $acl.EnumerateArray()) {
+                $p = Get-JsonString (Get-JsonMember $a 'path')
+                $s = Get-JsonString (Get-JsonMember $a 'sddl')
+                if ($null -eq $p -or [string]::IsNullOrEmpty($s)) { $aclOk = $false } else { $seen.Add($p) }
+            }
+        }
+        if ($aclOk) { foreach ($w in $SnapshotAclPaths) { if (-not $seen.Contains($w)) { $aclOk = $false } } }
+        & $need 'acl holds exactly the six fixed paths, each once, each with a non-empty SDDL' ($aclOk -and $seen.Count -eq $SnapshotAclPaths.Count)
+        $pr = Get-JsonMember $r 'procs'
+        & $need 'no product process is listed' ((Test-JsonKind $pr 'Array') -and $pr.GetArrayLength() -eq 0)
+        $runs = Get-JsonMember $r 'runs'
+        if (Test-JsonKind $runs 'Array') {
+            $names = $true
+            $lock = $false
+            foreach ($e in $runs.EnumerateArray()) {
+                $name = Get-JsonString $e
+                if ($null -eq $name) { $names = $false; continue }
+                $reap = $name.StartsWith('cleanup-uncertain', [StringComparison]::OrdinalIgnoreCase)
+                if ([string]::Equals($name, 'stale-gate-row', [StringComparison]::OrdinalIgnoreCase) -or ($reap -and -not $AllowLock)) { $lock = $true }
+            }
+            & $need 'runs holds only names' $names
+            & $need 'no persistent lock is listed here' (-not $lock)
+        }
+    } finally { $doc.Dispose() }
+    $errs.ToArray()
+}
+# How many members of a JSON object are named $Name when case and NUL characters are ignored (the exact name and every variant of it).
+function Get-JsonNameCount($Obj, [string]$Name) {
+    if (-not (Test-JsonKind $Obj 'Object')) { return 0 }
+    $n = 0
+    foreach ($p in $Obj.EnumerateObject()) { if ($p.Name.Replace([string][char]0, '').Equals($Name, [StringComparison]::OrdinalIgnoreCase)) { $n++ } }
+    $n
+}
+# The one member named $Name (ordinal), and only when no other member of the object has a name that equals it ignoring case and NUL characters.
+function Get-JsonOnly($Obj, [string]$Name) { if ((Get-JsonNameCount $Obj $Name) -eq 1) { Get-JsonMember $Obj $Name } }
+# True when no object anywhere in the element repeats a member name (ordinal). A repeated name would let the last value win in a converter.
+function Test-NoRepeatedNames($E) {
+    if (Test-JsonKind $E 'Object') {
+        $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        foreach ($p in $E.EnumerateObject()) { if (-not $seen.Add($p.Name) -or -not (Test-NoRepeatedNames $p.Value)) { return $false } }
+    } elseif (Test-JsonKind $E 'Array') {
+        foreach ($x in $E.EnumerateArray()) { if (-not (Test-NoRepeatedNames $x)) { return $false } }
+    }
+    $true
+}
+# The one stdout line that is a JSON object with a case member: the single source of the report for the validator and every consumer.
+# $null when there is none or when the choice is ambiguous: a second such line, or any line (this one included) with a member whose name
+# is not exactly case but equals it ignoring case and NUL characters, or a repeated case member. Lines that are not JSON objects, such as
+# the host-nested chain line, are ignored. Only top-level names count, so nested metadata is never affected.
+function Get-CaseReportLine([string]$Text) {
+    $found = $null
+    foreach ($line in ($Text -split '\r?\n')) {
+        $t = $line.Trim()
+        if (-not $t.StartsWith('{', [StringComparison]::Ordinal)) { continue }
+        $d = $null
+        try { $d = [Text.Json.JsonDocument]::Parse($t) } catch { continue }
+        try {
+            $like = Get-JsonNameCount $d.RootElement 'case'
+            $exact = Get-JsonMemberCount $d.RootElement 'case'
+        } finally { $d.Dispose() }
+        if ($like -eq 0) { continue }
+        if ($like -ne 1 -or $exact -ne 1 -or $null -ne $found) { return $null }
+        $found = $t
+    }
+    $found
+}
+# The selected line as a JsonDocument the caller disposes, or $null.
+function Get-CaseReportDoc([string]$Text) {
+    $line = Get-CaseReportLine $Text
+    if ($null -eq $line) { return $null }
+    try { [Text.Json.JsonDocument]::Parse($line) } catch { $null }
+}
+# The selected line as an object for the consumers (key, row verdict, run and snapshot evidence), converted like Find-Json does; or $null.
+function Get-CaseReport([string]$Text) {
+    $line = Get-CaseReportLine $Text
+    if ($null -eq $line) { return }
+    try { $line | ConvertFrom-Json -ErrorAction Stop } catch { try { [pscustomobject]($line | ConvertFrom-Json -AsHashtable -ErrorAction Stop) } catch { } }
+}
+# The six-field key of the report ($Rep is the report's JSON element) against the expected build key record, read from the original JSON
+# before any conversion: probe and key exactly once, every field exactly once with its exact name, strings and plain u32 numbers of the
+# exact JSON type, ordinal string agreement. Fixed texts only; no value is echoed.
+function Test-ReportKey($Rep, $Exp) {
+    $errs = [Collections.Generic.List[string]]::new()
+    $need = { param([string]$What, $Ok) if (-not $Ok) { $errs.Add($What) } }
+    $key = Get-JsonOnly (Get-JsonOnly $Rep 'probe') 'key'
+    & $need 'the report has exactly one probe.key object' (Test-JsonKind $key 'Object')
+    & $need 'the expected build key is a record' ($Exp -is [pscustomobject])
+    if ($errs.Count -gt 0) { return $errs.ToArray() }
+    foreach ($n in 'cli_sha256', 'worker_sha256', 'release', 'arch') {
+        $v = Get-JsonString (Get-JsonOnly $key $n)
+        $p = $Exp.PSObject.Properties[$n]
+        $ok = $null -ne $p -and -not [string]::IsNullOrEmpty($v) -and (Test-Ord $v $p.Value)
+        if ($n.EndsWith('_sha256', [StringComparison]::Ordinal)) { $ok = $ok -and $v -cmatch '^[0-9a-f]{64}\z' }
+        & $need "probe.key.$n is the expected exact string" $ok
+    }
+    foreach ($n in 'build', 'revision') {
+        $v = Get-JsonU32 (Get-JsonOnly $key $n)
+        $p = $Exp.PSObject.Properties[$n]
+        & $need "probe.key.$n is the expected plain u32 number" ($null -ne $v -and $null -ne $p -and ($p.Value -is [int] -or $p.Value -is [long]) -and [int64]$p.Value -eq $v)
+    }
+    $errs.ToArray()
+}
+# The same key check for one report line read back from a retained file (the draft step).
+function Test-LineKey([string]$Line, $Exp) {
+    $d = $null
+    try { $d = [Text.Json.JsonDocument]::Parse($Line) } catch { return @('the report line is not JSON') }
+    try { @(Test-ReportKey $d.RootElement $Exp) } finally { $d.Dispose() }
+}
+# The top-level verdict and the integer exit of one case: 'plain' for matched with 0, 'excepted' for the nonzero pairs the row exceptions must
+# justify, $null for every other pair (refused, a missing or non-integer code and the supervisor codes 124, 125, 126 and 137 included).
+function Get-CaseAdmission([string]$Id, $Verdict, $Code) {
+    if ($Code -isnot [int]) { return $null }
+    if ((Test-Ord $Verdict 'matched') -and $Code -eq 0 -and $Id -cnotin $BlockedExcepted) { return 'plain' }
+    if ((Test-Ord $Verdict 'mismatched') -and $Code -eq 1 -and $Id -cin $MismatchedExcepted) { return 'excepted' }
+    if ((Test-Ord $Verdict 'blocked') -and $Code -eq 3 -and $Id -cin $BlockedExcepted) { return 'excepted' }
+    $null
+}
+# The whole stdout and the actual exit of one case command: the failed conditions, empty when one report for $Id agrees with the exit. Three
+# shapes: the report-only capability-grants (no row, no latch field), the lifecycle-fault controller (cleanup_latch.cleanup_failed) and the
+# ordinary report (cleanup_latch_write_failed). The one report is chosen by Get-CaseReportLine, every field the checks read must be the only
+# member of its name (ignoring case and NUL characters) and no name may repeat anywhere. When $ExpectedKey is passed (also $null, which
+# fails), the report key must equal it exactly (Test-ReportKey). The report text is never altered.
+function Test-CaseReport($Code, [string]$Text, [string]$Id, $ExpectedKey = $null) {
+    $errs = [Collections.Generic.List[string]]::new()
+    $need = { param([string]$What, $Ok) if (-not $Ok) { $errs.Add($What) } }
+    $doc = Get-CaseReportDoc $Text
+    & $need 'stdout holds exactly one single-line JSON report with a case member' ($null -ne $doc)
+    if ($null -eq $doc) { return $errs.ToArray() }
+    try {
+        $r = $doc.RootElement
+        & $need 'the report repeats no member name at any depth' (Test-NoRepeatedNames $r)
+        & $need 'the report names this case' (Test-Ord (Get-JsonString (Get-JsonOnly $r 'case')) $Id)
+        $admit = Get-CaseAdmission $Id (Get-JsonString (Get-JsonOnly $r 'verdict')) $Code
+        & $need 'the exit code and the top-level verdict are an admissible pair for this case' ($null -ne $admit)
+        if ($PSBoundParameters.ContainsKey('ExpectedKey')) { foreach ($m in @(Test-ReportKey $r $ExpectedKey)) { $errs.Add($m) } }
+        if ($Id -ceq 'capability-grants') {
+            & $need 'a report-only case has neither a row nor a latch field' ((Get-JsonNameCount $r 'row') -eq 0 -and (Get-JsonNameCount $r 'cleanup_latch_write_failed') -eq 0 -and (Get-JsonNameCount $r 'cleanup_latch') -eq 0)
+            $gr = Get-JsonOnly $r 'grants'
+            & $need 'grants is an object' (Test-JsonKind $gr 'Object')
+            & $need 'grants.truncated is false' (Test-JsonKind (Get-JsonOnly $gr 'truncated') 'False')
+            $sha = Get-JsonString (Get-JsonOnly $gr 'sha256')
+            & $need 'grants.sha256 is lower-case SHA-256 text' ($null -ne $sha -and $sha -cmatch '^[0-9a-f]{64}\z')
+            foreach ($pair in @(@('matches', 'match_count'), @('unreadable', 'unreadable_count'), @('pipes_dacl_unchecked', 'pipe_count'))) {
+                $list = Get-JsonOnly $gr $pair[0]
+                $count = Get-JsonU32 (Get-JsonOnly $gr $pair[1])
+                & $need "grants.$($pair[0]) is an array whose length equals the integer grants.$($pair[1])" ((Test-JsonKind $list 'Array') -and $null -ne $count -and $list.GetArrayLength() -eq $count)
+            }
+        } else {
+            $row = Get-JsonOnly $r 'row'
+            & $need 'row is an object' (Test-JsonKind $row 'Object')
+            & $need 'row.verdict is matched' (Test-Ord (Get-JsonString (Get-JsonOnly $row 'verdict')) 'matched')
+            $ex = Get-JsonOnly $row 'exceptions'
+            $exOk = Test-JsonKind $ex 'Array'
+            $exN = 0
+            if ($exOk) { foreach ($x in $ex.EnumerateArray()) { $exN++; if ([string]::IsNullOrEmpty((Get-JsonString $x))) { $exOk = $false } } }
+            & $need 'row.exceptions is an array of names' $exOk
+            & $need 'a nonzero pair needs a non-empty row.exceptions' ($admit -cne 'excepted' -or $exN -gt 0)
+            if ($Id -ceq 'lifecycle-fault') {
+                $cl = Get-JsonOnly $r 'cleanup_latch'
+                & $need 'cleanup_latch.cleanup_failed is an explicit null' ((Test-JsonKind $cl 'Object') -and (Test-JsonKind (Get-JsonOnly $cl 'cleanup_failed') 'Null'))
+            } else {
+                & $need 'cleanup_latch_write_failed is an explicit null' (Test-JsonKind (Get-JsonOnly $r 'cleanup_latch_write_failed') 'Null')
+            }
+        }
+    } finally { $doc.Dispose() }
+    $errs.ToArray()
+}
+# The verdict word for a diagnostic: only the product's own words are echoed, anything else is shown as "unrecognized".
+function Get-VerdictWord($V) { if ($V -is [string] -and $V -cin @('matched', 'mismatched', 'blocked', 'refused', 'invalid')) { $V } else { 'unrecognized' } }
+# The follow-on smoke's fresh before snapshot: equal to the saved baseline outside time fields, except that runs gained exactly the one expected
+# directory and lost none.
+function Test-AddedRunOnly($Base, $Fresh, [string]$Run) {
+    if (-not $Base -or -not $Fresh -or [string]::IsNullOrEmpty($Run)) { return $false }
+    $d = @(Compare-Snapshot $Base $Fresh)
+    if ($d.Count -ne 1 -or $d[0] -cne 'runs') { return $false }
+    $b = [Collections.Generic.HashSet[string]]::new([string[]]@(Get-Path $Base 'runs'), [StringComparer]::Ordinal)
+    $a = [Collections.Generic.HashSet[string]]::new([string[]]@(Get-Path $Fresh 'runs'), [StringComparer]::Ordinal)
+    $added = @($a | Where-Object { -not $b.Contains($_) })
+    $gone = @($b | Where-Object { -not $a.Contains($_) })
+    $gone.Count -eq 0 -and $added.Count -eq 1 -and [string]::Equals($added[0], $Run, [StringComparison]::Ordinal)
+}
+
 # ---- 잔여물 snapshot 비교: 시각 필드(at)를 뺀 모든 필드가 같아야 한다. 목록은 순서 없이 비교하고, DropLocks면 B의 runs에서
 # cleanup-uncertain* 항목만 뺀다(child-deny-launcher-exit가 남기는 회수 잠금) ----
 function Get-SnapValue($S, [string]$Name, [bool]$Drop) {
@@ -771,31 +986,51 @@ function Step-Static {
     Add-Check 'C-20 at least 5 js::edge tests passed' ($e.Code -eq 0 -and $n -ge 5) "passed=$n"
 }
 
-# case 하나: 전후 snapshot(launcher-exit는 10초 뒤 한 번 더), 실행, 판정·키·snapshot 대조.
-function Get-Snapshot([string]$Tag) {
+# One validated residue snapshot (spec R9): the observer must exit 0 and its file must be a complete observation. Every outcome is recorded as a
+# check, so a failed sample can never be erased by a later one. $AllowLock admits reap locks (the launcher-exit case only). Returns the
+# snapshot object, or $null when the sample is not usable.
+function Get-Snapshot([string]$Tag, [bool]$AllowLock = $false) {
     $dir = Join-Path $script:StepDir 'snap'
     if (-not (Test-Path -LiteralPath $dir)) { [void](New-Item -ItemType Directory -Path $dir) }
     $file = Join-Path $dir "$Tag.json"
     $r = Invoke-Job 60 @([Environment]::ProcessPath, '-NoProfile', '-File', (Join-Path $Root "$Fixtures\residue-snapshot.ps1"), '-Out', $file) (StepFile "$Tag.snap.txt")
-    if ($r.Code -eq 0 -and (Test-Path -LiteralPath $file)) { Read-Json $file }
+    $snap = $null
+    if ($r.Code -isnot [int] -or $r.Code -ne 0) { $why = @('observer exit code is not 0') }
+    else {
+        $text = try { [IO.File]::ReadAllText($file) } catch { $null }
+        $why = @(Test-SnapshotText $text $AllowLock)
+        if ($why.Count -eq 0) { try { $snap = $text | ConvertFrom-Json -ErrorAction Stop } catch { $snap = $null; $why = @('snapshot could not be converted') } }
+    }
+    Add-Check "snapshot $Tag is a complete observation" ($why.Count -eq 0) ($why -join '; ')
+    $snap
 }
-# $Base: 이 case의 before 대신 비교할 snapshot. $Removed: 보고서 stale_runs_removed가 정확히 이 run ID여야 한다.
+# One case (spec R9): a usable before snapshot, the C-09 command, the after snapshots (the launcher-exit case once more 10 s later), then the exit,
+# report, key and snapshot checks. Nothing starts without a usable before snapshot, and the after observations are always attempted.
+# $Base: the snapshot compared instead of this case's own before one; the follow-on smoke also needs its fresh before snapshot to be $Base plus
+# exactly the one run directory $Removed. $Removed: the report's stale_runs_removed must be exactly this run ID.
 function Invoke-Case([string]$Id, [int]$Seconds, [bool]$Launcher, $Base = $null, [string]$Removed = '') {
-    $before = Get-Snapshot "$Id-before"
-    if ($Base) { $before = $Base }
+    $script:CaseBefore = $null; $script:LeftRun = ''
+    $fresh = Get-Snapshot "$Id-before"
+    if ($Base) { Add-Check "$Id fresh before snapshot is the saved baseline plus the one expected run directory" (Test-AddedRunOnly $Base $fresh $Removed) }
+    if (Test-AnyFail) { return }
+    $before = if ($Base) { $Base } else { $fresh }
     $file = StepFile "$Id.json"
     $r = Invoke-Job $Seconds @($CliRel, 'conformance', '--case', $Id, '--manifest', $ManifestRel) $file
-    $after = Get-Snapshot "$Id-after"
+    $code = $r.Code
+    $after = Get-Snapshot "$Id-after" $Launcher
     $late = $null
-    if ($Launcher) { Start-Sleep -Seconds 10; $late = Get-Snapshot "$Id-after10s" }
+    if ($Launcher) { Start-Sleep -Seconds 10; $late = Get-Snapshot "$Id-after10s" $true }
     $script:Files.Add((Get-Rel $file))
-    $rep = Get-Report $r.Text
+    $script:Data["$Id-exit_code"] = $code
+    $bad = @(Test-CaseReport $code $r.Text $Id $script:BuildKey)
+    Add-Check "$Id exit code and report: one report for this case, an admissible exit and verdict pair, a matched row and no cleanup failure" ($bad.Count -eq 0) ($bad -join '; ')
+    $rep = Get-CaseReport $r.Text
     Add-Check "$Id report parsed" ($rep -and $rep.case -ceq $Id)
     if (-not $rep) { return }
-    Add-Check "$Id verdict matched" ((Get-CaseVerdict $rep) -ceq 'matched') ([string](Get-CaseVerdict $rep))
+    Add-Check "$Id verdict matched" ((Get-CaseVerdict $rep) -ceq 'matched') (Get-VerdictWord (Get-CaseVerdict $rep))
     Add-Check "$Id report key equals the build key" (Test-SameKey (Get-Path $rep 'probe', 'key') $script:BuildKey)
     if ($Removed) { Add-Check "$Id Host start removed the left run directory" ((@(Get-Path $rep 'stale_runs_removed') -join ',') -ceq $Removed) }
-    $script:CaseBefore = $before; $script:LeftRun = ''
+    $script:CaseBefore = $before
     foreach ($s in @(@('after', $after), @('after10s', $late))) {
         if ($s[0] -ceq 'after10s' -and -not $Launcher) { continue }
         # if 문 출력은 빈 배열을 $null로 풀므로 바깥에서 @()로 감싼다(StrictMode의 .Count).
@@ -804,8 +1039,9 @@ function Invoke-Case([string]$Id, [int]$Seconds, [bool]$Launcher, $Base = $null,
             $waited = $null
             for ($k = 1; $k -le 6 -and $null -eq $waited; $k++) {
                 Start-Sleep -Seconds 5
-                $again = Get-Snapshot "$Id-settle-$k"
-                if ($again -and @(Compare-Snapshot $before $again -DropLocks:$Launcher).Count -eq 0) { $waited = 5 * $k }
+                $again = Get-Snapshot "$Id-settle-$k" $Launcher
+                if ($null -eq $again) { break }
+                if (@(Compare-Snapshot $before $again -DropLocks:$Launcher).Count -eq 0) { $waited = 5 * $k }
             }
             $script:Data["$Id-acno-settle-seconds"] = $waited
             Add-Check "$Id own container named-object directory cleared within 30 s" ($null -ne $waited) "after=$($d -join ','); seconds=$waited"
@@ -893,19 +1129,25 @@ function Step-HostNested {
     $fx = Join-Path $Root "$Fixtures\host-nested.ps1"
     $prev = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
-    try { $lines = @(& $fx *>&1) } finally { $ErrorActionPreference = $prev }
+    # R9: the fixture ends with the exit code of its own tether call. Clear the global first so no earlier command's value can be read, and read
+    # it in the statement right after the call (nothing runs in between; no wrapper is added around the fixture).
+    $global:LASTEXITCODE = $null
+    try { $lines = @(& $fx *>&1); $code = $LASTEXITCODE } finally { $ErrorActionPreference = $prev }
     $text = (@($lines | ForEach-Object { "$_" })) -join $LF
     $file = StepFile "host-nested-$HostName.txt"
     Write-Text $file ($text + $LF)
     $script:Files.Add((Get-Rel $file))
+    $script:Data['exit_code'] = $code
     $chain = Find-Json $text 'chain'
     $names = @(@(Get-Path $chain 'chain') | ForEach-Object { [string](Get-Path $_ 'name') })
     Add-Check "process chain contains the $HostName Host app" (@($names | Where-Object { $_ -match "^$HostName(\.exe)?\z" }).Count -gt 0)
     $script:Data['in_job'] = @(@(Get-Path $chain 'chain') | ForEach-Object { Get-Path $_ 'in_job' })
-    $rep = Get-Report $text
+    $bad = @(Test-CaseReport $code $text 'host-nested' $script:BuildKey)
+    Add-Check 'host-nested exit code and report: one report for this case, exit 0 with a matched top-level verdict, a matched row and no cleanup failure' ($bad.Count -eq 0) ($bad -join '; ')
+    $rep = Get-CaseReport $text
     Add-Check 'host-nested report parsed' ($rep -and $rep.case -ceq 'host-nested')
     if (-not $rep) { return }
-    Add-Check 'host-nested verdict matched' ((Get-CaseVerdict $rep) -ceq 'matched') ([string](Get-CaseVerdict $rep))
+    Add-Check 'host-nested verdict matched' ((Get-CaseVerdict $rep) -ceq 'matched') (Get-VerdictWord (Get-CaseVerdict $rep))
     Add-Check 'report key equals the build key' (Test-SameKey (Get-Path $rep 'probe', 'key') $script:BuildKey)
 }
 
@@ -937,12 +1179,14 @@ function Step-Ctrlc {
 }
 
 # 증거 항목 하나: 보고서가 있으면 그 gates가, 없으면(n08 기록) 인자 Gates가 그 파일이 증거인 관문이다.
-function New-Entry([string]$Rel, [string[]]$Gates, [switch]$NoReport) {
+function New-Entry([string]$Rel, [string[]]$Gates, [switch]$NoReport, [switch]$Strict) {
     $full = Join-Path $Root $Rel
     $text = [IO.File]::ReadAllText($full)
-    $rep = if ($NoReport) { $null } else { Get-Report $text }
+    # -Strict: the retained case output is read with the same single-line selection as the live checks (Get-CaseReportLine); Line is that line.
+    $line = if ($Strict) { Get-CaseReportLine $text }
+    $rep = if ($NoReport) { $null } elseif ($Strict) { Get-CaseReport $text } else { Get-Report $text }
     if ($rep) { $Gates = @(Get-Path $rep 'gates' | ForEach-Object { [string]$_ }) }
-    [pscustomobject]@{ Path = $Rel.Replace('\', '/'); Sha = (Get-FileSha $full); Gates = @($Gates); Report = $rep }
+    [pscustomobject]@{ Path = $Rel.Replace('\', '/'); Sha = (Get-FileSha $full); Gates = @($Gates); Report = $rep; Line = $line }
 }
 # build 뒤 소유자가 만든 elevated-host 기록(<stamp>.json)과 같은 stamp의 cancel-timeout 기록 두 개 중 가장 늦은 것.
 function Find-Elevated([string]$After) {
@@ -961,8 +1205,15 @@ function Step-Draft {
     $build = Get-Pass 'build'
     $doctor = Read-Json (Join-Path $Root (Get-Pass 'cases').data.doctor)
     $entries = [Collections.Generic.List[object]]::new()
+    $pre = [Collections.Generic.List[string]]::new()
+    $dkey = Get-Path $doctor 'probe', 'key'
     foreach ($k in 'cases', 'lifecycle', 'host-nested:claude', 'host-nested:codex') {
-        foreach ($f in @((Get-Pass $k).files)) { $entries.Add((New-Entry $f)) }
+        foreach ($f in @((Get-Pass $k).files)) {
+            $e = New-Entry $f -Strict
+            $entries.Add($e)
+            if ($null -eq $e.Line) { $pre.Add("$($e.Path): no single unambiguous case report") }
+            elseif (@(Test-LineKey $e.Line $dkey).Count -gt 0) { $pre.Add("$($e.Path): the report key is not exactly the build key") }
+        }
     }
     # Ctrl-C 종료 기록은 보고서가 없으므로 짝 보고서의 관문에 넣는다(apply 때 함께 다시 해시한다).
     $ct = Get-Pass 'ctrlc'
@@ -970,7 +1221,6 @@ function Step-Draft {
     $entries.Add($ctr)
     $entries.Add((New-Entry $ct.data.exit $ctr.Gates -NoReport))
     foreach ($f in @((Get-Pass 'n08').files)) { $entries.Add((New-Entry $f @('N-08') -NoReport)) }
-    $pre = [Collections.Generic.List[string]]::new()
     $ev = Find-Elevated $build.data.at
     if (-not $ev) { $pre.Add('no elevated-host record made after the build (with its cancel-timeout pair)') }
     else {
@@ -1642,6 +1892,393 @@ function Invoke-SelfTest {
         Assert-That 'table read: the reader never uses a ReadAll call, bounds its buffer by the cap plus one and applies the plain-file rule' ($bf.Count -eq 1 -and $bf[0].Body.Extent.Text -cnotmatch 'ReadAll|Get-FileSha' -and $bf[0].Body.Extent.Text -cmatch '\$Max \+ 1' -and $bf[0].Body.Extent.Text -cmatch 'Test-PlainAttr' -and $bf[0].Body.Extent.Text -cmatch 'Test-NoReparse')
         Assert-That 'table read: the reader receives the SafeFileHandle straight from CreateFileW into the variable owned by finally, with no raw handle' ($bf.Count -eq 1 -and $bf[0].Body.Extent.Text -cmatch '\$h = \[Regate\.Fs\]::CreateFileW\(' -and $bf[0].Body.Extent.Text -cnotmatch '\$raw|IntPtr\]::new|DangerousGetHandle|SafeFileHandle\]::new|GetFileInformationByHandle\(\$raw')
         Assert-That 'table read: Step-Cases reads the table only through the bounded reader handed to the guard' (@($st | Where-Object { $_.Extent.Text -cmatch 'Get-FileSha|ReadAll|File\]::Exists' }).Count -eq 0 -and @($st | Where-Object { $_.Extent.Text -cmatch 'Get-BoundedFileSha' }).Count -eq 1 -and $iCall -ge 0 -and $st[$iCall].Extent.Text -cmatch 'Test-PreRowDoctor \$doc\.Code \$doc\.Text \(Get-Pass ''build''\)\.data \$img \$readTable ')
+        # R9 case observations and command exits (C-24 regression). Synthetic snapshots and reports only: no fixture, observer, Host or product is run,
+        # and Invoke-Case and Step-HostNested are inspected as syntax trees, never called.
+        $r9Acl = @($SnapshotAclPaths | ForEach-Object { [pscustomobject]@{ path = $_; sddl = 'D:S' } })
+        $r9Nul = [string][char]0
+        $mkSnap = {
+            param([hashtable]$Set = @{}, [string[]]$Drop = @())
+            $o = [ordered]@{ at = 't'; mappings = @(); storage = @(); packages = @(); acno = @(); acno_last_status = $SnapshotAcnoDone; acl = $r9Acl; runs = @(); procs = @(); read_errors = 0 }
+            foreach ($k in $Set.Keys) { $o[$k] = $Set[$k] }
+            foreach ($k in $Drop) { $o.Remove($k) }
+            ConvertTo-Json $o -Compress -Depth 6
+        }
+        $snapErr = { param($Text, [bool]$Allow = $false) Test-SnapshotText $Text $Allow }
+        $r9Snap = & $mkSnap
+        Assert-That 'R9 snapshot: a complete observation is accepted' (@(& $snapErr $r9Snap).Count -eq 0)
+        $r9Wrong = [Collections.Generic.List[string]]::new()
+        foreach ($n in 'mappings', 'storage', 'packages', 'acno', 'acl', 'runs', 'procs', 'acno_last_status', 'read_errors') {
+            if (@(& $snapErr (& $mkSnap @{} @($n))).Count -eq 0) { $r9Wrong.Add("$n missing") }
+        }
+        foreach ($n in 'mappings', 'storage', 'packages', 'acno', 'acl', 'runs', 'procs') {
+            foreach ($v in @($null, 'x', 7, @{ x = 1 })) {
+                if (@(& $snapErr (& $mkSnap @{ $n = $v })).Count -eq 0) { $r9Wrong.Add("$n as $(if ($null -eq $v) { 'null' } else { $v.GetType().Name })") }
+            }
+        }
+        $r9Vals = [ordered]@{
+            'read_errors 1' = @{ read_errors = 1 }
+            'read_errors 2' = @{ read_errors = 2 }
+            'read_errors -1' = @{ read_errors = -1 }
+            'read_errors as text 0' = @{ read_errors = '0' }
+            'read_errors null' = @{ read_errors = $null }
+            'read_errors true' = @{ read_errors = $true }
+            'read_errors 1.5' = @{ read_errors = 1.5 }
+            'acno status zero' = @{ acno_last_status = '0x00000000' }
+            'acno status in lower case' = @{ acno_last_status = '0x8000001a' }
+            'acno status with a trailing space' = @{ acno_last_status = '0x8000001A ' }
+            'acno status with a trailing NUL' = @{ acno_last_status = '0x8000001A' + $r9Nul }
+            'acno status null' = @{ acno_last_status = $null }
+            'acno status as a number' = @{ acno_last_status = 2147483674 }
+            'a product process' = @{ procs = @([pscustomobject]@{ name = 'codemode'; pid = 1 }) }
+            'a reap lock' = @{ runs = @('cleanup-uncertain-1') }
+            'a reap lock in upper case' = @{ runs = @('CLEANUP-UNCERTAIN') }
+            'a stale-gate-row lock' = @{ runs = @('stale-gate-row') }
+            'a stale-gate-row lock in other case' = @{ runs = @('Stale-Gate-Row') }
+            'a run entry that is not text' = @{ runs = @(1) }
+            'a null run entry' = @{ runs = @($null) }
+            'one acl path short' = @{ acl = @($r9Acl[0..4]) }
+            'one acl entry too many' = @{ acl = @($r9Acl) + [pscustomobject]@{ path = 'extra'; sddl = 'D:S' } }
+            'an acl path that is not fixed' = @{ acl = @($r9Acl[0..4]) + [pscustomobject]@{ path = 'other'; sddl = 'D:S' } }
+            'a duplicated acl path' = @{ acl = @($r9Acl[0..4]) + $r9Acl[0] }
+            'an empty SDDL' = @{ acl = @($r9Acl[0..4]) + [pscustomobject]@{ path = $r9Acl[5].path; sddl = '' } }
+            'a null SDDL' = @{ acl = @($r9Acl[0..4]) + [pscustomobject]@{ path = $r9Acl[5].path; sddl = $null } }
+            'a numeric SDDL' = @{ acl = @($r9Acl[0..4]) + [pscustomobject]@{ path = $r9Acl[5].path; sddl = 5 } }
+            'a missing SDDL' = @{ acl = @($r9Acl[0..4]) + [pscustomobject]@{ path = $r9Acl[5].path } }
+            'an acl entry that is not an object' = @{ acl = @($r9Acl[0..4]) + 'text' }
+            'an empty acl list' = @{ acl = @() }
+        }
+        foreach ($n in $r9Vals.Keys) { if (@(& $snapErr (& $mkSnap $r9Vals[$n])).Count -eq 0) { $r9Wrong.Add($n) } }
+        $r9Raw = [ordered]@{
+            'empty text' = ''
+            'an array' = '[]'
+            'null' = 'null'
+            'a string' = '"text"'
+            'two objects' = $r9Snap + $r9Snap
+            'a truncated object' = $r9Snap.Substring(0, $r9Snap.Length - 1)
+            'a repeated read_errors member' = $r9Snap.Replace('"read_errors":0', '"read_errors":0,"read_errors":0')
+            'a repeated procs member' = $r9Snap.Replace('"procs":[]', '"procs":[],"procs":[]')
+        }
+        foreach ($n in $r9Raw.Keys) { if (@(& $snapErr $r9Raw[$n]).Count -eq 0) { $r9Wrong.Add($n) } }
+        Assert-That ('R9 snapshot: every incomplete, repeated or unexpected observation is refused' + $(if ($r9Wrong.Count) { ': ' + ($r9Wrong -join '; ') })) ($r9Wrong.Count -eq 0 -and $r9Snap.Contains('"read_errors":0') -and $r9Snap.Contains('"procs":[]'))
+        $r9Lock = & $mkSnap @{ runs = @('cleanup-uncertain-1', '0123456789abcdef0123456789abcdef') }
+        Assert-That 'R9 snapshot: a reap lock is accepted only when the launcher-exit case allows it' (@(& $snapErr $r9Lock $true).Count -eq 0 -and @(& $snapErr $r9Lock $false).Count -gt 0)
+        Assert-That 'R9 snapshot: a stale-gate-row lock is refused even when reap locks are allowed' (@(& $snapErr (& $mkSnap @{ runs = @('stale-gate-row') }) $true).Count -gt 0)
+        Assert-That 'R9 snapshot: ordinary run entries are accepted' (@(& $snapErr (& $mkSnap @{ runs = @('0123456789abcdef0123456789abcdef', 'readonly0') })).Count -eq 0)
+        Assert-That 'R9 snapshot: a refusal names no snapshot content' ((@(& $snapErr (& $mkSnap @{ runs = @('cleanup-uncertain-SECRETNAME') })) -join ';') -cnotmatch 'SECRETNAME' -and (@(& $snapErr (& $mkSnap @{ procs = @([pscustomobject]@{ name = 'SECRETPROC'; pid = 1 }) })) -join ';') -cnotmatch 'SECRETPROC')
+        # The follow-on smoke's fresh before snapshot: the saved baseline plus exactly the one expected run directory.
+        $r9IdN = 'a' * 32
+        $r9IdM = 'b' * 32
+        $sObj = { param([hashtable]$Set = @{}) (& $mkSnap $Set) | ConvertFrom-Json }
+        $r9Base = & $sObj
+        $r9Add = & $sObj @{ runs = @($r9IdN) }
+        Assert-That 'R9 follow-on: the baseline plus exactly the expected run directory is accepted' (Test-AddedRunOnly $r9Base $r9Add $r9IdN)
+        Assert-That 'R9 follow-on: no addition, another or an extra directory, a removed entry, another field, no expected ID and a missing snapshot are refused' ((-not (Test-AddedRunOnly $r9Base (& $sObj) $r9IdN)) -and (-not (Test-AddedRunOnly $r9Base $r9Add $r9IdM)) -and (-not (Test-AddedRunOnly $r9Base (& $sObj @{ runs = @($r9IdN, $r9IdM) }) $r9IdN)) -and (-not (Test-AddedRunOnly (& $sObj @{ runs = @($r9IdM) }) $r9Add $r9IdN)) -and (-not (Test-AddedRunOnly $r9Base (& $sObj @{ runs = @($r9IdN); acno = @('x') }) $r9IdN)) -and (-not (Test-AddedRunOnly $r9Base $r9Add '')) -and (-not (Test-AddedRunOnly $r9Base $null $r9IdN)) -and (-not (Test-AddedRunOnly $null $r9Add $r9IdN)))
+        # Report shapes. The expected pairs are written out here from the spec, independently of the script's own case sets.
+        $r9Key = [ordered]@{ cli_sha256 = $hc; worker_sha256 = $hw; release = 'R1'; build = 100; revision = 7; arch = 'x64' }
+        $mkRep = {
+            param([string]$Id, [string]$Verdict, $Mut = $null)
+            $o = [ordered]@{ case = $Id; gates = @('N-01'); verdict = $Verdict; probe = [ordered]@{ key = $r9Key }; runs = @() }
+            if ($Id -ceq 'capability-grants') {
+                $o['grants'] = [ordered]@{ capability_sid = 'S'; sha256 = ('a' * 64); truncated = $false; matches = @(); unreadable = @(); pipes_dacl_unchecked = @(); match_count = 0; unreadable_count = 0; pipe_count = 0 }
+            } else {
+                $o['row'] = [ordered]@{ verdict = 'matched'; exceptions = @('X') }
+                if ($Id -ceq 'lifecycle-fault') { $o['cleanup_latch'] = [ordered]@{ folded = 0; cleanup_failed = $null } } else { $o['cleanup_latch_write_failed'] = $null }
+            }
+            if ($Mut) { & $Mut $o }
+            ConvertTo-Json $o -Compress -Depth 8
+        }
+        $r9Pairs = @(@('matched', 0), @('mismatched', 1), @('blocked', 3), @('refused', 3), @('invalid', 2), @('matched', 1), @('matched', 3), @('mismatched', 0), @('mismatched', 3), @('blocked', 0), @('blocked', 1), @('matched', 124), @('matched', 125), @('matched', 126), @('matched', 137), @('mismatched', 124), @('blocked', 137), @('matched', $null), @('matched', '0'), @('mismatched', '1'), @('blocked', '3'), @('MATCHED', 0))
+        $r9Ids = @($Cases | ForEach-Object { $_[0] }) + 'lifecycle-fault' + 'host-nested'
+        foreach ($id in $r9Ids) {
+            $r9Wrong = [Collections.Generic.List[string]]::new()
+            foreach ($pr in $r9Pairs) {
+                $want = ($pr[0] -ceq 'matched' -and $pr[1] -is [int] -and $pr[1] -eq 0 -and $id -notin @('child-deny-launcher-exit', 'lifecycle-fault')) -or
+                    ($pr[0] -ceq 'mismatched' -and $pr[1] -is [int] -and $pr[1] -eq 1 -and $id -in @('file-canary', 'ipc-handles', 'network-loopback')) -or
+                    ($pr[0] -ceq 'blocked' -and $pr[1] -is [int] -and $pr[1] -eq 3 -and $id -in @('child-deny-launcher-exit', 'lifecycle-fault'))
+                if ((@(Test-CaseReport $pr[1] (& $mkRep $id $pr[0]) $id).Count -eq 0) -ne $want) { $r9Wrong.Add("$($pr[0])/$($pr[1])") }
+            }
+            Assert-That ("R9 pairs: $id admits exactly its admissible top-level verdict and exit pairs" + $(if ($r9Wrong.Count) { ': ' + ($r9Wrong -join '; ') })) ($r9Wrong.Count -eq 0)
+        }
+        $r9NoEx = { param($o) $o['row'] = [ordered]@{ verdict = 'matched'; exceptions = @() } }
+        Assert-That 'R9 report: a matched pair accepts an empty row.exceptions, a nonzero pair needs a name' ((@(Test-CaseReport 0 (& $mkRep 'smoke' 'matched' $r9NoEx) 'smoke').Count -eq 0) -and (@(Test-CaseReport 1 (& $mkRep 'network-loopback' 'mismatched' $r9NoEx) 'network-loopback').Count -gt 0) -and (@(Test-CaseReport 3 (& $mkRep 'lifecycle-fault' 'blocked' $r9NoEx) 'lifecycle-fault').Count -gt 0) -and (@(Test-CaseReport 3 (& $mkRep 'child-deny-launcher-exit' 'blocked' $r9NoEx) 'child-deny-launcher-exit').Count -gt 0))
+        $repMut = [ordered]@{
+            'the case names another case' = { param($o) $o['case'] = 'budget' }
+            'the case is not text' = { param($o) $o['case'] = 5 }
+            'no case member' = { param($o) $o.Remove('case') }
+            'no top-level verdict' = { param($o) $o.Remove('verdict') }
+            'the top-level verdict is not text' = { param($o) $o['verdict'] = 0 }
+            'the top-level verdict has a trailing NUL' = { param($o) $o['verdict'] = $o['verdict'] + [string][char]0 }
+            'no row' = { param($o) $o.Remove('row') }
+            'the row is text' = { param($o) $o['row'] = 'matched' }
+            'row.verdict is mismatched' = { param($o) $o['row'] = [ordered]@{ verdict = 'mismatched'; exceptions = @('X') } }
+            'row.verdict is blocked' = { param($o) $o['row'] = [ordered]@{ verdict = 'blocked'; exceptions = @('X') } }
+            'no row.verdict' = { param($o) $o['row'] = [ordered]@{ exceptions = @('X') } }
+            'row.verdict is not text' = { param($o) $o['row'] = [ordered]@{ verdict = 1; exceptions = @('X') } }
+            'row.verdict in upper case' = { param($o) $o['row'] = [ordered]@{ verdict = 'MATCHED'; exceptions = @('X') } }
+            'row.verdict has a trailing NUL' = { param($o) $o['row'] = [ordered]@{ verdict = ('matched' + [string][char]0); exceptions = @('X') } }
+            'no row.exceptions' = { param($o) $o['row'] = [ordered]@{ verdict = 'matched' } }
+            'row.exceptions is text' = { param($o) $o['row'] = [ordered]@{ verdict = 'matched'; exceptions = 'X' } }
+            'row.exceptions holds a number' = { param($o) $o['row'] = [ordered]@{ verdict = 'matched'; exceptions = @(1) } }
+            'row.exceptions holds an empty name' = { param($o) $o['row'] = [ordered]@{ verdict = 'matched'; exceptions = @('') } }
+        }
+        $latchMut = [ordered]@{
+            'no cleanup_latch_write_failed' = { param($o) $o.Remove('cleanup_latch_write_failed') }
+            'cleanup_latch_write_failed is CleanupFailed' = { param($o) $o['cleanup_latch_write_failed'] = 'CleanupFailed' }
+            'cleanup_latch_write_failed is false' = { param($o) $o['cleanup_latch_write_failed'] = $false }
+            'cleanup_latch_write_failed is an empty array' = { param($o) $o['cleanup_latch_write_failed'] = @() }
+            'only a controller-style cleanup_latch' = { param($o) $o.Remove('cleanup_latch_write_failed'); $o['cleanup_latch'] = [ordered]@{ cleanup_failed = $null } }
+        }
+        $ctlMut = [ordered]@{
+            'no cleanup_latch' = { param($o) $o.Remove('cleanup_latch') }
+            'cleanup_latch is text' = { param($o) $o['cleanup_latch'] = 'x' }
+            'cleanup_latch has no cleanup_failed' = { param($o) $o['cleanup_latch'] = [ordered]@{ folded = 0 } }
+            'cleanup_failed is CleanupFailed' = { param($o) $o['cleanup_latch'] = [ordered]@{ folded = 0; cleanup_failed = 'CleanupFailed' } }
+            'cleanup_failed is false' = { param($o) $o['cleanup_latch'] = [ordered]@{ folded = 0; cleanup_failed = $false } }
+            'only an ordinary cleanup_latch_write_failed' = { param($o) $o.Remove('cleanup_latch'); $o['cleanup_latch_write_failed'] = $null }
+        }
+        foreach ($s in @(@('smoke', 'matched', 0), @('network-loopback', 'mismatched', 1), @('child-deny-launcher-exit', 'blocked', 3), @('lifecycle-fault', 'blocked', 3), @('host-nested', 'matched', 0))) {
+            $r9Good = & $mkRep $s[0] $s[1]
+            if ($s[0] -ceq 'lifecycle-fault') { $latch = $ctlMut } else { $latch = $latchMut }
+            $r9Wrong = [Collections.Generic.List[string]]::new()
+            foreach ($tbl in @($repMut, $latch)) {
+                foreach ($k in $tbl.Keys) { if (@(Test-CaseReport $s[2] (& $mkRep $s[0] $s[1] $tbl[$k]) $s[0]).Count -eq 0) { $r9Wrong.Add($k) } }
+            }
+            Assert-That "R9 report ($($s[0])): the complete report with its own pair is accepted" (@(Test-CaseReport $s[2] $r9Good $s[0]).Count -eq 0)
+            Assert-That ("R9 report ($($s[0])): every malformed variant is refused" + $(if ($r9Wrong.Count) { ': ' + ($r9Wrong -join '; ') })) ($r9Wrong.Count -eq 0)
+        }
+        $r9Smoke = & $mkRep 'smoke' 'matched'
+        Assert-That 'R9 report: other lines, a CRLF ending and the host-nested chain line around the one report line are ignored' ((@(Test-CaseReport 0 ('note' + $LF + '{"chain":[]}' + $LF + $r9Smoke + [string][char]13 + $LF) 'smoke').Count -eq 0))
+        $r9Layout = [ordered]@{
+            'a second identical report line' = $r9Smoke + $LF + $r9Smoke
+            'a second report for another case' = $r9Smoke + $LF + (& $mkRep 'budget' 'matched')
+            'no report line' = 'tether: status=124'
+            'empty output' = ''
+            'a truncated report line' = $r9Smoke.Substring(0, $r9Smoke.Length - 1)
+            'a pretty-printed report' = ($r9Smoke | ConvertFrom-Json | ConvertTo-Json -Depth 8)
+            'a repeated case member' = $r9Smoke.Replace('"case":"smoke"', '"case":"smoke","case":"smoke"')
+            'a case member only inside a nested object' = '{"runs":[{"case":"smoke"}]}'
+            'a repeated verdict member' = $r9Smoke.Replace('"verdict":"matched"', '"verdict":"matched","verdict":"matched"')
+        }
+        $r9Wrong = [Collections.Generic.List[string]]::new()
+        foreach ($n in $r9Layout.Keys) { if (@(Test-CaseReport 0 $r9Layout[$n] 'smoke').Count -eq 0) { $r9Wrong.Add($n) } }
+        Assert-That ('R9 report: ambiguous, missing or malformed report output is refused' + $(if ($r9Wrong.Count) { ': ' + ($r9Wrong -join '; ') })) ($r9Wrong.Count -eq 0 -and $r9Smoke.Contains('"case":"smoke"') -and $r9Smoke.Contains('"verdict":"matched"'))
+        Assert-That 'R9 report: a refusal names no report content' ((@(Test-CaseReport 0 (& $mkRep 'smoke' 'SECRETVERDICT') 'smoke') -join ';') -cnotmatch 'SECRETVERDICT')
+        # Report-only capability-grants shape (spec R9, C-25): no row and no latch field; the grants evidence must be complete and consistent.
+        $grMut = [ordered]@{
+            'a row' = { param($o) $o['row'] = [ordered]@{ verdict = 'matched'; exceptions = @() } }
+            'a cleanup_latch_write_failed field' = { param($o) $o['cleanup_latch_write_failed'] = $null }
+            'a cleanup_latch field' = { param($o) $o['cleanup_latch'] = [ordered]@{ cleanup_failed = $null } }
+            'no grants' = { param($o) $o.Remove('grants') }
+            'grants is text' = { param($o) $o['grants'] = 'x' }
+            'truncated is true' = { param($o) $o['grants']['truncated'] = $true }
+            'no truncated' = { param($o) $o['grants'].Remove('truncated') }
+            'truncated is text' = { param($o) $o['grants']['truncated'] = 'false' }
+            'truncated is null' = { param($o) $o['grants']['truncated'] = $null }
+            'no sha256' = { param($o) $o['grants'].Remove('sha256') }
+            'sha256 is null' = { param($o) $o['grants']['sha256'] = $null }
+            'sha256 in upper case' = { param($o) $o['grants']['sha256'] = ('A' * 64) }
+            'sha256 of 63 characters' = { param($o) $o['grants']['sha256'] = ('a' * 63) }
+            'sha256 of 65 characters' = { param($o) $o['grants']['sha256'] = ('a' * 65) }
+            'sha256 is a number' = { param($o) $o['grants']['sha256'] = 5 }
+            'sha256 with a trailing NUL' = { param($o) $o['grants']['sha256'] = (('a' * 64) + [string][char]0) }
+        }
+        $r9Wrong = [Collections.Generic.List[string]]::new()
+        foreach ($k in $grMut.Keys) { if (@(Test-CaseReport 0 (& $mkRep 'capability-grants' 'matched' $grMut[$k]) 'capability-grants').Count -eq 0) { $r9Wrong.Add($k) } }
+        foreach ($pair in @(@('matches', 'match_count'), @('unreadable', 'unreadable_count'), @('pipes_dacl_unchecked', 'pipe_count'))) {
+            $gm = [ordered]@{
+                "$($pair[0]) is missing" = { param($o) $o['grants'].Remove($pair[0]) }
+                "$($pair[0]) is text" = { param($o) $o['grants'][$pair[0]] = 'x' }
+                "$($pair[0]) is null" = { param($o) $o['grants'][$pair[0]] = $null }
+                "$($pair[1]) is missing" = { param($o) $o['grants'].Remove($pair[1]) }
+                "$($pair[1]) is text" = { param($o) $o['grants'][$pair[1]] = '0' }
+                "$($pair[1]) is negative" = { param($o) $o['grants'][$pair[1]] = -1 }
+                "$($pair[1]) is fractional" = { param($o) $o['grants'][$pair[1]] = 1.5 }
+                "$($pair[1]) is 1 for an empty list" = { param($o) $o['grants'][$pair[1]] = 1 }
+                "$($pair[0]) has an item for a zero count" = { param($o) $o['grants'][$pair[0]] = @('SECRETITEM') }
+            }
+            foreach ($k in $gm.Keys) { if (@(Test-CaseReport 0 (& $mkRep 'capability-grants' 'matched' $gm[$k]) 'capability-grants').Count -eq 0) { $r9Wrong.Add($k) } }
+        }
+        Assert-That ('R9 grants: incomplete, truncated, mismatched-count or row-carrying reports are refused' + $(if ($r9Wrong.Count) { ': ' + ($r9Wrong -join '; ') })) ($r9Wrong.Count -eq 0)
+        $r9Full = { param($o) $g = $o['grants']; $g['matches'] = @([ordered]@{ item = 'i'; aces = 'a' }); $g['match_count'] = 1; $g['unreadable'] = @([ordered]@{ item = 'i'; error = 'e' }, [ordered]@{ item = 'j'; error = 'e' }); $g['unreadable_count'] = 2; $g['pipes_dacl_unchecked'] = @('p'); $g['pipe_count'] = 1 }
+        Assert-That 'R9 grants: the complete report-only shape is accepted, also with non-empty lists whose counts match (left for owner review)' ((@(Test-CaseReport 0 (& $mkRep 'capability-grants' 'matched') 'capability-grants').Count -eq 0) -and (@(Test-CaseReport 0 (& $mkRep 'capability-grants' 'matched' $r9Full) 'capability-grants').Count -eq 0))
+        Assert-That 'R9 grants: blocked with exit 3, a truncated scan, another case ID and an ordinary-shaped report are refused' ((@(Test-CaseReport 3 (& $mkRep 'capability-grants' 'blocked' { param($o) $o['grants']['truncated'] = $true }) 'capability-grants').Count -gt 0) -and (@(Test-CaseReport 0 (& $mkRep 'budget' 'matched') 'capability-grants').Count -gt 0) -and (@(Test-CaseReport 0 (& $mkRep 'smoke' 'matched') 'capability-grants').Count -gt 0) -and (@(Test-CaseReport 0 (& $mkRep 'capability-grants' 'matched') 'smoke').Count -gt 0))
+        Assert-That 'R9 grants: a refusal names no list content' ((@(Test-CaseReport 0 (& $mkRep 'capability-grants' 'matched' { param($o) $o['grants']['matches'] = @([ordered]@{ item = 'SECRETITEM'; aces = 'a' }) }) 'capability-grants') -join ';') -cnotmatch 'SECRETITEM')
+        # The build key is compared separately and keeps its own rule (also for the report-only shape).
+        $r9Obj = Find-Json $r9Smoke 'case'
+        $r9Key2 = [pscustomobject]$r9Key
+        $r9KeyBad = [pscustomobject]$r9Key
+        $r9KeyBad.revision = 8
+        Assert-That 'R9 key: the report key must equal the build key (one differing field is refused, a missing key is refused)' ((Test-SameKey (Get-Path $r9Obj 'probe', 'key') $r9Key2) -and -not (Test-SameKey (Get-Path $r9Obj 'probe', 'key') $r9KeyBad) -and -not (Test-SameKey (Get-Path (Find-Json (& $mkRep 'capability-grants' 'matched') 'case') 'probe', 'key') $r9KeyBad) -and -not (Test-SameKey $null $r9Key2))
+        # Fix 1 (F1, F2): one strict report selection, and the exact build key read from the original JSON of every shape.
+        $r9Exp = [pscustomobject][ordered]@{ cli_sha256 = $hc; worker_sha256 = $hw; release = 'R1'; build = 100; revision = 7; arch = 'x64' }
+        $r9KeyText = '"key":{"cli_sha256":"' + $hc + '","worker_sha256":"' + $hw + '","release":"R1","build":100,"revision":7,"arch":"x64"}'
+        $r9Shapes = @(@('smoke', 'matched', 0), @('network-loopback', 'mismatched', 1), @('child-deny-launcher-exit', 'blocked', 3), @('lifecycle-fault', 'blocked', 3), @('host-nested', 'matched', 0), @('capability-grants', 'matched', 0))
+        $keyRepl = [ordered]@{
+            'revision is a string' = @('"revision":7', '"revision":"7"')
+            'build is a string' = @('"build":100', '"build":"100"')
+            'revision with a fraction' = @('"revision":7', '"revision":7.0')
+            'revision with an exponent' = @('"revision":7', '"revision":7e0')
+            'build with an exponent' = @('"build":100', '"build":1e2')
+            'revision is negative' = @('"revision":7', '"revision":-7')
+            'revision above u32' = @('"revision":7', '"revision":4294967296')
+            'revision is a one-element array' = @('"revision":7', '"revision":[7]')
+            'build is a one-element array' = @('"build":100', '"build":[100]')
+            'build is null' = @('"build":100', '"build":null')
+            'revision differs' = @('"revision":7', '"revision":8')
+            'build differs' = @('"build":100', '"build":101')
+            'release is a one-element array' = @('"release":"R1"', '"release":["R1"]')
+            'release is a number' = @('"release":"R1"', '"release":1')
+            'release differs' = @('"release":"R1"', '"release":"R2"')
+            'release has a trailing NUL' = @('"release":"R1"', '"release":"R1\u0000"')
+            'arch differs in case' = @('"arch":"x64"', '"arch":"X64"')
+            'arch has a trailing NUL' = @('"arch":"x64"', '"arch":"x64\u0000"')
+            'cli_sha256 is a one-element array' = @(('"cli_sha256":"' + $hc + '"'), ('"cli_sha256":["' + $hc + '"]'))
+            'cli_sha256 in upper case' = @(('"cli_sha256":"' + $hc + '"'), ('"cli_sha256":"' + $hc.ToUpperInvariant() + '"'))
+            'cli_sha256 of 63 characters' = @(('"cli_sha256":"' + $hc + '"'), ('"cli_sha256":"' + $hc.Substring(1) + '"'))
+            'cli_sha256 differs' = @(('"cli_sha256":"' + $hc + '"'), ('"cli_sha256":"' + $hw + '"'))
+            'cli_sha256 has a trailing NUL' = @(('"cli_sha256":"' + $hc + '"'), ('"cli_sha256":"' + $hc + '\u0000"'))
+            'worker_sha256 differs' = @(('"worker_sha256":"' + $hw + '"'), ('"worker_sha256":"' + $hc + '"'))
+            'worker_sha256 is null' = @(('"worker_sha256":"' + $hw + '"'), '"worker_sha256":null')
+            'key is null' = @($r9KeyText, '"key":null')
+            'key is text' = @($r9KeyText, '"key":"x"')
+            'key is a one-element array' = @($r9KeyText, ('"key":[' + $r9KeyText.Substring(6) + ']'))
+            'key is missing' = @($r9KeyText, '')
+            'probe is missing' = @(('"probe":{' + $r9KeyText + '},'), '')
+            'probe is a one-element array' = @(('"probe":{' + $r9KeyText + '}'), ('"probe":[{' + $r9KeyText + '}]'))
+            'probe is repeated' = @('"probe":{', '"probe":{},"probe":{')
+            'key is repeated' = @('"probe":{', '"probe":{"key":null,')
+            'a key field is repeated' = @('"arch":"x64"', '"arch":"x64","arch":"x64"')
+            'build is repeated with the same value' = @('"build":100', '"build":100,"build":100')
+            'a key field name differs only in case' = @('"build":100', '"Build":100')
+            'a key field also has a case variant' = @('"build":100', '"build":100,"BUILD":100')
+            'a key field also has a NUL variant' = @('"build":100', '"build":100,"build\u0000":100')
+            'probe also has a case variant' = @('"probe":{', '"Probe":{},"probe":{')
+        }
+        foreach ($s in $r9Shapes) {
+            $t0 = & $mkRep $s[0] $s[1]
+            $r9Wrong = [Collections.Generic.List[string]]::new()
+            foreach ($k in $keyRepl.Keys) {
+                if (-not $t0.Contains($keyRepl[$k][0])) { $r9Wrong.Add("$k (the fixture text is missing)"); continue }
+                if (@(Test-CaseReport $s[2] $t0.Replace($keyRepl[$k][0], $keyRepl[$k][1]) $s[0] $r9Exp).Count -eq 0) { $r9Wrong.Add($k) }
+            }
+            Assert-That "R9 key ($($s[0])): the complete report with the expected key is accepted" (@(Test-CaseReport $s[2] $t0 $s[0] $r9Exp).Count -eq 0)
+            Assert-That ("R9 key ($($s[0])): every mistyped, repeated, ambiguous or different key field is refused" + $(if ($r9Wrong.Count) { ': ' + ($r9Wrong -join '; ') })) ($r9Wrong.Count -eq 0)
+        }
+        $r9ExpBad = [ordered]@{
+            'no expected key' = $null
+            'expected revision is text' = [pscustomobject][ordered]@{ cli_sha256 = $hc; worker_sha256 = $hw; release = 'R1'; build = 100; revision = '7'; arch = 'x64' }
+            'expected build is text' = [pscustomobject][ordered]@{ cli_sha256 = $hc; worker_sha256 = $hw; release = 'R1'; build = '100'; revision = 7; arch = 'x64' }
+            'expected release is a number' = [pscustomobject][ordered]@{ cli_sha256 = $hc; worker_sha256 = $hw; release = 1; build = 100; revision = 7; arch = 'x64' }
+            'expected hash is an array' = [pscustomobject][ordered]@{ cli_sha256 = @($hc); worker_sha256 = $hw; release = 'R1'; build = 100; revision = 7; arch = 'x64' }
+            'expected arch differs' = [pscustomobject][ordered]@{ cli_sha256 = $hc; worker_sha256 = $hw; release = 'R1'; build = 100; revision = 7; arch = 'arm64' }
+            'expected key is text' = 'x'
+        }
+        $r9Wrong = [Collections.Generic.List[string]]::new()
+        foreach ($k in $r9ExpBad.Keys) { if (@(Test-CaseReport 0 $r9Smoke 'smoke' $r9ExpBad[$k]).Count -eq 0) { $r9Wrong.Add($k) } }
+        Assert-That ('R9 key: a missing or mistyped expected build key refuses the report (fail closed)' + $(if ($r9Wrong.Count) { ': ' + ($r9Wrong -join '; ') })) ($r9Wrong.Count -eq 0)
+        $r9Leak = @(Test-CaseReport 0 $r9Smoke.Replace('"release":"R1"', '"release":"SECRETREL"').Replace(('"worker_sha256":"' + $hw + '"'), '"worker_sha256":"SECRETHASH"') 'smoke' $r9Exp) -join ';'
+        Assert-That 'R9 key: a refusal names no key value and the draft wrapper agrees with the report check' ($r9Leak.Length -gt 0 -and $r9Leak -cnotmatch 'SECRETREL|SECRETHASH' -and (@(Test-LineKey $r9Smoke $r9Exp).Count -eq 0) -and (@(Test-LineKey $r9Smoke.Replace('"revision":7', '"revision":"7"') $r9Exp).Count -gt 0) -and (@(Test-LineKey 'not json' $r9Exp).Count -gt 0) -and (@(Test-LineKey $r9Smoke $null).Count -gt 0))
+        # One selection: a Case-only or NUL-named object line is ambiguous, whether it sits before or after the report or inside it. The old
+        # lossy reader picked the last such line by its case-insensitive property lookup while the validator looked at another one.
+        $r9Alt = '{"Case":"smoke","probe":{' + $r9KeyText + '}}'
+        $r9SelNull = [ordered]@{
+            'a Case-only object line after the report' = $r9Smoke + $LF + $r9Alt
+            'a Case-only object line before the report' = $r9Alt + $LF + $r9Smoke
+            'an all-capitals name on an object line after the report' = $r9Smoke + $LF + '{"CASE":"smoke"}'
+            'a NUL-named object line after the report' = $r9Smoke + $LF + '{"case\u0000":"smoke"}'
+            'the report line also has a Case member' = $r9Smoke.Replace('"case":"smoke"', '"case":"smoke","Case":"smoke"')
+            'the report line also has a NUL-named member' = $r9Smoke.Replace('"case":"smoke"', '"case":"smoke","case\u0000":"smoke"')
+            'only a Case member and no case member' = $r9Smoke.Replace('"case":"smoke"', '"Case":"smoke"')
+            'only a NUL-named member and no case member' = $r9Smoke.Replace('"case":"smoke"', '"case\u0000":"smoke"')
+            'a repeated case member' = $r9Smoke.Replace('"case":"smoke"', '"case":"smoke","case":"smoke"')
+            'two exact report lines' = $r9Smoke + $LF + $r9Smoke
+        }
+        $r9Wrong = [Collections.Generic.List[string]]::new()
+        foreach ($k in $r9SelNull.Keys) {
+            $x = $r9SelNull[$k]
+            $dd = Get-CaseReportDoc $x
+            if ($dd) { $dd.Dispose() }
+            if ($null -ne (Get-CaseReportLine $x) -or $null -ne $dd -or $null -ne (Get-CaseReport $x) -or @(Test-CaseReport 0 $x 'smoke' $r9Exp).Count -eq 0) { $r9Wrong.Add($k) }
+        }
+        Assert-That ('R9 single report: ambiguous case-like lines or member names leave no report for the validator and no object for any consumer' + $(if ($r9Wrong.Count) { ': ' + ($r9Wrong -join '; ') })) ($r9Wrong.Count -eq 0)
+        $r9SelMem = [ordered]@{
+            'a repeated name deeper in the report' = $r9Smoke.Replace('"runs":[]', '"runs":[{"host":{"container_sid":"a","container_sid":"b"}}]')
+            'a repeated row.verdict member' = $r9Smoke.Replace('"row":{', '"row":{"verdict":"matched",')
+            'a Row member besides row' = $r9Smoke.Replace('"row":{', '"Row":{},"row":{')
+            'a Verdict member besides verdict' = $r9Smoke.Replace('"verdict":"matched","probe"', '"verdict":"matched","Verdict":"mismatched","probe"')
+            'a NUL-named verdict member besides verdict' = $r9Smoke.Replace('"verdict":"matched","probe"', '"verdict":"matched","verdict\u0000":"matched","probe"')
+        }
+        $r9Wrong = [Collections.Generic.List[string]]::new()
+        foreach ($k in $r9SelMem.Keys) { if ($r9SelMem[$k] -ceq $r9Smoke -or @(Test-CaseReport 0 $r9SelMem[$k] 'smoke' $r9Exp).Count -eq 0) { $r9Wrong.Add($k) } }
+        Assert-That ('R9 single report: repeated or case-variant member names in the fields the checks read are refused' + $(if ($r9Wrong.Count) { ': ' + ($r9Wrong -join '; ') })) ($r9Wrong.Count -eq 0)
+        $r9Nest = $r9Smoke.Replace('"runs":[]', '"runs":[{"host":{"case":"smoke"},"surface":{"FFI":1,"ffi":2}}]')
+        $r9Pos = [ordered]@{
+            'only the report line' = @($r9Smoke, $r9Smoke)
+            'other lines and a CRLF ending around the report' = @(('note' + $LF + '{"chain":[{"name":"x","in_job":true}]}' + $LF + $r9Smoke + [string][char]13 + $LF + 'tail'), $r9Smoke)
+            'a nested case member and nested names that differ only in case' = @($r9Nest, $r9Nest)
+        }
+        $r9Wrong = [Collections.Generic.List[string]]::new()
+        foreach ($k in $r9Pos.Keys) {
+            $want = $r9Pos[$k][1]
+            $dd = Get-CaseReportDoc $r9Pos[$k][0]
+            $same = $false
+            if ($dd) { $same = [string]::Equals($dd.RootElement.GetRawText(), $want, [StringComparison]::Ordinal); $dd.Dispose() }
+            $obj = Get-CaseReport $r9Pos[$k][0]
+            if (-not ([string]::Equals((Get-CaseReportLine $r9Pos[$k][0]), $want, [StringComparison]::Ordinal) -and $same -and $obj -and $obj.case -ceq 'smoke' -and @(Test-CaseReport 0 $r9Pos[$k][0] 'smoke' $r9Exp).Count -eq 0)) { $r9Wrong.Add($k) }
+        }
+        Assert-That ('R9 single report: the validator document and the consumer object come from the same single line, also with other lines around it and genuine nested names' + $(if ($r9Wrong.Count) { ': ' + ($r9Wrong -join '; ') })) ($r9Wrong.Count -eq 0)
+        Assert-That 'R9 diagnostics: a verdict detail echoes only the product words' ((Get-VerdictWord 'matched') -ceq 'matched' -and (Get-VerdictWord 'blocked') -ceq 'blocked' -and (Get-VerdictWord 'SECRETVERDICT') -ceq 'unrecognized' -and (Get-VerdictWord 'MATCHED') -ceq 'unrecognized' -and (Get-VerdictWord $null) -ceq 'unrecognized' -and (Get-VerdictWord 1) -ceq 'unrecognized')
+        Assert-That 'R9 exceptions: only the existing case sets are eligible for a nonzero pair' ((($MismatchedExcepted -join ',') -ceq 'file-canary,ipc-handles,network-loopback') -and (($BlockedExcepted -join ',') -ceq 'child-deny-launcher-exit,lifecycle-fault'))
+        # R9 call order by static inspection of this script (Invoke-Case and Step-HostNested are never called).
+        $r9Fns = @($oast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] }, $true))
+        $r9Fn = { param([string]$Name) @($r9Fns | Where-Object { $_.Name -ceq $Name }) }
+        $ic = @(& $r9Fn 'Invoke-Case')
+        $ics = if ($ic.Count -eq 1) { @($ic[0].Body.EndBlock.Statements) } else { @() }
+        $r9At = { param($Pattern) for ($i = 0; $i -lt $ics.Count; $i++) { if ($ics[$i].Extent.Text -cmatch $Pattern) { return $i } }; -1 }
+        $r9Stops = @(for ($i = 0; $i -lt $ics.Count; $i++) { if (& $isStop $ics[$i]) { $i } })
+        $iFresh = & $r9At '^\$fresh = Get-Snapshot "\$Id-before"\z'
+        $iFollow = & $r9At 'Test-AddedRunOnly \$Base \$fresh \$Removed'
+        $iJob = & $r9At '^\$r = Invoke-Job \$Seconds '
+        $iCode = & $r9At '^\$code = \$r\.Code\z'
+        $iAfter = & $r9At '^\$after = Get-Snapshot "\$Id-after" \$Launcher\z'
+        $iLate = & $r9At 'Get-Snapshot "\$Id-after10s" \$true'
+        $iChk = & $r9At 'Test-CaseReport \$code \$r\.Text \$Id'
+        $iRep = & $r9At '^\$rep = Get-CaseReport \$r\.Text\z'
+        Assert-That 'R9 order: Invoke-Case takes the before snapshot, checks a follow-on baseline and stops with a bare return before the command starts' ($ic.Count -eq 1 -and $iFresh -ge 0 -and $iFollow -gt $iFresh -and $iJob -gt $iFollow -and @($r9Stops | Where-Object { $_ -gt $iFollow -and $_ -lt $iJob }).Count -ge 1)
+        Assert-That 'R9 order: the exit is read from the job result in the statement right after the command' ($iJob -ge 0 -and $iCode -eq $iJob + 1)
+        Assert-That 'R9 order: no stop sits between the command and the report check, so the after and delayed observations are attempted after a failure code too' ($iAfter -gt $iCode -and $iLate -gt $iAfter -and $iChk -gt $iLate -and $iRep -gt $iChk -and @($r9Stops | Where-Object { $_ -gt $iJob -and $_ -lt $iRep }).Count -eq 0)
+        Assert-That 'R9 order: the settlement loop ends at an unusable sample and never accepts a later one' ($ic.Count -eq 1 -and $ic[0].Body.Extent.Text -cmatch '\$again = Get-Snapshot "\$Id-settle-\$k" \$Launcher\s+if \(\$null -eq \$again\) \{ break \}\s+if \(@\(Compare-Snapshot')
+        Assert-That 'R9 order: the key, row verdict and removal checks of Invoke-Case are preserved' ($ic.Count -eq 1 -and $ic[0].Body.Extent.Text -cmatch 'Test-SameKey \(Get-Path \$rep ''probe'', ''key''\) \$script:BuildKey' -and $ic[0].Body.Extent.Text -cmatch '\$Id verdict matched' -and $ic[0].Body.Extent.Text -cmatch 'stale_runs_removed')
+        $gs = @(& $r9Fn 'Get-Snapshot')
+        $gsText = if ($gs.Count -eq 1) { $gs[0].Body.Extent.Text } else { '' }
+        Assert-That 'R9 order: Get-Snapshot validates the file text before converting it and records every outcome as a check' ($gs.Count -eq 1 -and $gsText.IndexOf('Test-SnapshotText', [StringComparison]::Ordinal) -ge 0 -and $gsText.IndexOf('Test-SnapshotText', [StringComparison]::Ordinal) -lt $gsText.IndexOf('ConvertFrom-Json', [StringComparison]::Ordinal) -and $gsText -cmatch 'Add-Check "snapshot \$Tag is a complete observation"')
+        $hn = @(& $r9Fn 'Step-HostNested')
+        $hnBody = if ($hn.Count -eq 1) { $hn[0].Body } else { $null }
+        $hnCalls = if ($hnBody) { @($hnBody.FindAll({ param($n) $n -is [Management.Automation.Language.CommandAst] }, $true)) } else { @() }
+        $hnInv = @($hnCalls | Where-Object { $_.InvocationOperator -eq 'Ampersand' })
+        $hnVars = if ($hnBody) { @($hnBody.FindAll({ param($n) $n -is [Management.Automation.Language.VariableExpressionAst] -and $n.VariablePath.UserPath -cmatch '^(global:)?LASTEXITCODE\z' }, $true)) } else { @() }
+        $hnReads = @($hnVars | Where-Object { -not ($_.Parent -is [Management.Automation.Language.AssignmentStatementAst] -and [object]::ReferenceEquals($_.Parent.Left, $_)) })
+        $hnResets = @($hnVars | Where-Object { $_.Parent -is [Management.Automation.Language.AssignmentStatementAst] -and [object]::ReferenceEquals($_.Parent.Left, $_) -and $_.Parent.Right.Extent.Text -ceq '$null' })
+        $hnAssign = if ($hnReads.Count -eq 1) { $hnReads[0].Parent } else { $null }
+        while ($hnAssign -and $hnAssign -isnot [Management.Automation.Language.AssignmentStatementAst]) { $hnAssign = $hnAssign.Parent }
+        Assert-That 'R9 order: Step-HostNested clears the global exit code before the one direct fixture call and reads it in the very next statement' ($hnInv.Count -eq 1 -and $hnReads.Count -eq 1 -and $hnResets.Count -eq 1 -and $hnResets[0].Extent.StartOffset -lt $hnInv[0].Extent.StartOffset -and $hnReads[0].Extent.StartOffset -gt $hnInv[0].Extent.EndOffset -and $null -ne $hnAssign -and $hnAssign.Extent.Text -ceq '$code = $LASTEXITCODE' -and @($hnCalls | Where-Object { $_.Extent.StartOffset -gt $hnInv[0].Extent.EndOffset -and $_.Extent.StartOffset -lt $hnReads[0].Extent.StartOffset }).Count -eq 0)
+        Assert-That 'R9 order: Step-HostNested adds no outer wrapper, checks the report with the captured exit and keeps the key and Host lineage checks' ($hn.Count -eq 1 -and @($hnCalls | Where-Object { $_.GetCommandName() -iin @('Invoke-Job', 'Start-Process', 'tether') }).Count -eq 0 -and $hnBody.Extent.Text -cmatch 'Test-CaseReport \$code \$text ''host-nested''' -and $hnBody.Extent.Text -cmatch 'Test-SameKey' -and $hnBody.Extent.Text -cmatch 'in_job')
+        # Fix 1: one strict report selection feeds the validator and every consumer, and the key is checked from the original JSON.
+        $r9Calls = { param([string]$Name) $b = @(& $r9Fn $Name); if ($b.Count -eq 1) { @($b[0].Body.FindAll({ param($n) $n -is [Management.Automation.Language.CommandAst] }, $true) | ForEach-Object { $_.GetCommandName() }) } else { @('<missing>') } }
+        $r9DocCmds = @(& $r9Calls 'Get-CaseReportDoc')
+        $r9RepCmds = @(& $r9Calls 'Get-CaseReport')
+        Assert-That 'R9 single report: one function selects the report line, and the validator document and the consumer object both come from it, not from Find-Json or Get-Report' (@(& $r9Fn 'Get-CaseReportLine').Count -eq 1 -and $r9DocCmds -ccontains 'Get-CaseReportLine' -and $r9DocCmds -cnotcontains 'Find-Json' -and $r9DocCmds -cnotcontains 'Get-Report' -and $r9RepCmds -ccontains 'Get-CaseReportLine' -and $r9RepCmds -cnotcontains 'Find-Json' -and $r9RepCmds -cnotcontains 'Get-Report')
+        $icCmds = @(& $r9Calls 'Invoke-Case')
+        $hnCmds = @(& $r9Calls 'Step-HostNested')
+        # The outer @() keeps an empty result an array (an if expression writes none as $null, which fails .Count in strict mode).
+        $hnFind = @(if ($hnBody) { @($hnCalls | Where-Object { $_.GetCommandName() -ceq 'Find-Json' -and -not ($_.CommandElements.Count -eq 3 -and $_.CommandElements[2].Extent.Text -ceq "'chain'") }) } else { @('<missing>') })
+        Assert-That 'R9 single report: Invoke-Case and Step-HostNested read the report object with Get-CaseReport, never with Get-Report, and pass the expected build key to Test-CaseReport' ($icCmds -ccontains 'Get-CaseReport' -and $icCmds -cnotcontains 'Get-Report' -and $icCmds -cnotcontains 'Find-Json' -and $hnCmds -ccontains 'Get-CaseReport' -and $hnCmds -cnotcontains 'Get-Report' -and $hnFind.Count -eq 0 -and $ic.Count -eq 1 -and $ic[0].Body.Extent.Text -cmatch 'Test-CaseReport \$code \$r\.Text \$Id \$script:BuildKey' -and $hn.Count -eq 1 -and $hnBody.Extent.Text -cmatch 'Test-CaseReport \$code \$text ''host-nested'' \$script:BuildKey')
+        $neCmds = @(& $r9Calls 'New-Entry')
+        $sdr = @(& $r9Fn 'Step-Draft')
+        Assert-That 'R9 single report: Step-Draft re-reads the retained case, lifecycle and Host reports with the same selection and the exact key check, and a missing or ambiguous report is an unmet condition' (@(& $r9Fn 'New-Entry').Count -eq 1 -and $neCmds -ccontains 'Get-CaseReport' -and $sdr.Count -eq 1 -and $sdr[0].Body.Extent.Text -cmatch 'New-Entry \$f -Strict' -and $sdr[0].Body.Extent.Text -cmatch 'Test-LineKey' -and $sdr[0].Body.Extent.Text -cmatch 'no single unambiguous case report')
+        Assert-That 'R9 key: Test-CaseReport and Test-LineKey both check the key with Test-ReportKey, from the original JSON element' ((@(& $r9Calls 'Test-CaseReport') -ccontains 'Test-ReportKey') -and (@(& $r9Calls 'Test-LineKey') -ccontains 'Test-ReportKey') -and (@(& $r9Calls 'Test-ReportKey') -cnotcontains 'ConvertFrom-Json'))
+        $r9Max = @($oast.FindAll({ param($n) $n -is [Management.Automation.Language.VariableExpressionAst] -and $n.VariablePath.UserPath -ceq 'SnapshotMax' }, $true))
+        Assert-That 'R9 snapshots: there is no invented size cap on the observation file (the observer keeps its own fixed limits)' ($r9Max.Count -eq 0 -and $gs.Count -eq 1 -and $gsText -cnotmatch 'FileInfo|\.Length')
         $echoText = Get-OwnerEchoText '20261210T051234Z-abc1234'
         Assert-That 'owner text: the elevated echo command names tether with a 60 s limit' ($echoText -cmatch '^owner command \(administrator terminal, repository root, pwsh\): tether --timeout 60 -- \S+codemode\.exe run-code --code \S+/echo\.js > \.local/proofs/regate/20261210T051234Z-abc1234/elevated-echo\.json\z')
         $old = 'job' + 'run'
