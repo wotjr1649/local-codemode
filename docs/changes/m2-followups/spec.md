@@ -6,9 +6,8 @@ Status: draft
 
 Close the four known issues deferred from PR #8 (finding 1, L1, L2, L3), show that every path that reads, stores,
 compares or prints the OS revision handles a five-digit UBR, record the chrono disposition, move the repository's own
-supervisor from `jobrun` to `tether`, and obtain one new gate row on the final Release candidate after the owner
-installs the December OS update ([intent](intent.md)). Nothing here widens the execution scope: fixed fixtures and the
-synthetic server only.
+supervisor from `jobrun` to `tether`, and obtain one new gate row on the final Release candidate on the current
+supported host ([intent](intent.md)). Execution stays limited to fixed fixtures and the synthetic server.
 
 ## Rules
 
@@ -251,7 +250,7 @@ Terms are those of [gateway §10.1](../../specs/gateway.md#101-terms-and-boundar
 | conformance report key | The same doctor key serializer | The report key object holds `54321` (C-25 field check unchanged) |
 | `scripts/regate.ps1` key compare, draft row, evidence list | `Test-SameKey` compares the text of each field; `[int]`; `ConvertTo-Json -Compress` | `-SelfTest` gets a five-digit key: a draft keeps it, same and different keys compare right (54321 vs 54322, 10000 vs 1000), the draft row text holds `"revision":54321` |
 | Gateway workspace | Reads no OS revision | None (checked by search; the word there means the MCP revision) |
-| Existing tracked fixtures | Values named `recorded_pc` and the floors in tests | R6 fires only on a tracked pair equal to this PC's; its first run (before the OS update) and its rerun after it show whether any is, and a hit goes to the owner (R6 consequence) |
+| Existing tracked fixtures | Values named `recorded_pc` and the floors in tests | R6 checks both scopes for this PC's pair, including at the final host check even if the OS is unchanged. A hit goes to the owner (R6 consequence) |
 
 - [native-gate §2](../../specs/native-gate.md#2-support-and-refusal) C-04 table gets one row (**[proposed]**): a
   revision above 9999 on a release's own build is judged by the floor only, so it is allowed.
@@ -339,19 +338,38 @@ Terms are those of [gateway §10.1](../../specs/gateway.md#101-terms-and-boundar
 ### R8. Images, regate and Native scope
 
 - The change touches `codemode-cli` (latch, doctor, run_code, relay) and `codemode-sandbox` (supervisor), so the CLI
-  image hash changes. It changes no code under `codemode-protocol` or `codemode-worker`: R9 edits one comment line in
+  image is expected to change. It changes no code under `codemode-protocol` or `codemode-worker`: R9 edits one comment line in
   each, within the existing line (same line count, so no code or panic location moves), and the Worker image is
   expected unchanged. Evidence is in R9 ("Worker hash evidence"); the regate `build` records both final hashes in any
   case. The Gateway, the scripts, the fixtures and the test files R9 changes are not part of the key.
-- The OS update changes the OS part of the key. One regate runs on the final candidate after the update
-  ([regate](../../specs/regate.md)); the current row stays valid until then and never matches afterwards.
+- Run one milestone [regate](../../specs/regate.md) on a stable host supported under
+  [native-gate §2](../../specs/native-gate.md#2-support-and-refusal). No online update check, installation or restart
+  belongs to this procedure. A pending restart or uncertain support blocks it. The old Release images may still match
+  the old row. Only the final build and actual host determine the candidate key.
+- At each checkpoint the operator verifies the reviewed commit and clean tree, unchanged release, build, exact UBR
+  and architecture, and absence of both pending-restart markers from regate preflight. Keep the table unchanged until
+  the approved replacement and both Release SHA-256 values fixed after `build`. Stop for the owner on drift, an
+  unexpected lock, residue or uncertain evidence. A changed key needs a fresh run from host verification, including
+  new preflight and new evidence. Never carry a row, draft approval or PASS across keys.
+- In `cases`, save the C-08 evidence and stop **before** C-17 `echo` unless all the following hold together.
+  - The one doctor report is unambiguous, exit 3, verdict `MissingCapability`, `host.supported` true,
+    `probe.row_matched` false, `probe.reason` exactly `no row for this key`, `staleGateRow` false and
+    `cleanupLatch` present and null. Reject missing or mistyped evidence without PowerShell coercion.
+  - The key's release, build, revision and architecture agree with the reported host (display version and x64),
+    its CLI and Worker hashes match both the recorded build and a fresh reading of the images, and the reported
+    table hash matches the file. No lock may be present.
+  - C-24 covers the valid no-row case, Ready and an already matched row, other refusal reasons, unsupported host,
+    bad exit including supervisor failure, malformed or ambiguous evidence, locks and mismatched key, image or table.
+    Verify the stop precedes `echo` without running the product. Only the expected C-17 refusal permits the
+    Gateway refusal test. Only both fixture refusals permit smoke. A matching key stops for owner review.
+    Never remove a row, change a key or skip a refusal to proceed.
 - **Native execution has two kinds, and one rule for both.** (a) *Pre-row conformance*, the owner-approved procedure of
   [regate §3](../../specs/regate.md#3-steps): the `cases` step (its pre-row refusals and the fixed cases, which create
   Workers by design), `lifecycle`, `n08`, `host-nested`, the owner's elevated and `ctrlc` steps, and the Gateway
   `pre_row_refusal` test (which expects a refusal before any Worker). These are the only Native runs before the new row
   exists, and only through `regate.ps1` steps on the final candidate. (b) *Post-row Native G*: the checks below, only
   after `apply`. Before every step of kind (a) the owner checkpoint holds: the owner starts or names that step, this
-  PC's support conditions were rechecked (the step's own C-08 refusal confirmation, which creates no Worker), the
+  PC's support conditions were rechecked by the operator (the C-08 check inside `cases` creates no Worker), the
   synthetic smoke Worker is the first Worker (the `cases` order starts with `smoke`), independent observation runs
   (residue snapshots before and after each case, the n08 observer, the lock listing) and the step's stop conditions
   apply (first mismatch, any lock or residue stops for the owner). Before every run of kind (b) the owner approves that
@@ -478,8 +496,8 @@ Terms are those of [gateway §10.1](../../specs/gateway.md#101-terms-and-boundar
     misses fails the probe. (c) The probe command waits on the held object first and its `finally` stops the object only
     after that wait ended, so the helper's 1 s cleanup is never cut off by the probe. (d) The script contains no process
     creation (no `Start-Process`, call operator, `System.Diagnostics.Process` or API call that creates one).
-- Nothing else changes: the regate state, evidence and verdict rules, the C-09 time caps and the fixed commands keep
-  their text apart from the tool name.
+- Apart from the R8 pre-row check, preserve the remaining regate state, evidence and verdict rules, C-09 time caps
+  and fixed commands when changing the supervisor.
 
 ### Reuse
 
@@ -592,7 +610,7 @@ Synthetic UBR values are 9999, 10000 and 54321; no value of this PC enters a tra
 | AC-7 chrono | C-23 on both locks; D-15 text | C-23 on both locks plus the separate offline core check in R7 | All commands exit 0. D-15 is recorded. The core JSON warning is saved and its ID and title appear in the verification summary and PR text. Both locks stay unchanged. | A missing warning, an ignore entry, a hiding config or a dependency change |
 | AC-8 Checks | AGENTS.md fmt, clippy and test commands for the core and the Gateway workspace; `linkcheck`, `doc-tokens`, `privacy-check` | Branch head and the final candidate | Every command exits 0; no failed test; Native tests listed as ignored | Weakened or deleted tests; `--no-verify` |
 | AC-9 Inputs | `lockcmp`, `featcmp`, C-06, C-23 and `git diff --stat` against `135cf3b`; the Worker hash check of R9 | Both locks, resolved features, `.cargo`, `rust-toolchain.toml`; the two Worker builds in the scratch target directory before and after the comment edits; the current row's build commit read from the ignored verification summary | No third-party difference and no feature difference; Worker dependency set unchanged; the diff of `crates/codemode-worker` and `crates/codemode-protocol` against `135cf3b` is the two comment lines and nothing else (same line count); the two scratch Worker hashes are equal, or the difference is recorded with its cause in the verification summary (no equality with the current row's Worker hash is claimed) | A dependency, feature or build-input change; a hidden hash difference |
-| AC-10 Regate | `scripts/regate.ps1` steps in [regate §3](../../specs/regate.md#3-steps) order (C-24, C-25) | Final Release candidate after the owner's OS update, each Worker-creating step after its owner checkpoint (R8) | Every mandatory step PASS in order; draft reviewed by someone other than the lead; owner approval naming the draft hash; a wrong-hash `apply` refused; correct `apply`; C-08 Ready with `row_matched`; `post` PASS | A hand-edited row; a key without the UBR; a regate on a non-final candidate |
+| AC-10 Regate | C-24 synthetic checks and C-25 steps in [regate §3](../../specs/regate.md#3-steps) order | Stable supported host and reviewed final Release candidate, each Worker-creating step after its owner checkpoint (R8) | R8 stops failed preconditions before `echo`. Every mandatory step passes in order. Independent draft review, owner approval naming the draft hash, wrong-hash `apply` refused, correct `apply`, C-08 Ready with `row_matched` and `post` PASS | A hand-edited row, missing UBR, premature fixture, mixed-key evidence or non-final candidate |
 | AC-11 Native | **(owner)** `native_g` `fixed_fixtures_end_to_end` and `cooperative_ends_during_g_slow` (each `--ignored --exact`, Release) on the new row | Fixed fixtures through the Release Gateway | Each as the R15 evidence of the archived change requires; cleanup `verified` where it says so; no lock left after the cooperative case | A claim for an unrun test |
 | AC-12 Contracts | Document review; `linkcheck`; `doc-tokens`; privacy check | The list below, both READMEs and the `jobrun`-to-`tether` text edits | Each changed contract and both READMEs state what was built; README.md and README.ko.md change together | Machine data in tracked text |
 | AC-13 Supervisor | `regate.ps1 -SelfTest` (C-24); `regate.ps1 -Step preflight`; the Ctrl-C probe (plan tasks 8 and 14) with `ctrlc-probe.ps1`; `git grep -n -i jobrun`; `linkcheck` | The self-test cases for `Get-SupervisorArgv` (the argument shape, a limit below 1 s refused, a limit above 10800 s refused) and for `Get-N08Attempt` (a passing-looking summary with each of 124, 125, 126 and 137 is `supervisor-failed`, never `pass`; code 0 with a passing summary is `pass`; code 0 with a failing or missing summary is `not pass`); preflight's two synthetic checks (`tether` resolves; the fixed command `pwsh -NoProfile -Command exit 7` returns 7 and a 1 s limit on a fixed sleeping command returns 124); the probe of R9 (direct and under tether, one Ctrl-C each, non-elevated manual or delegated PTY run, then the owner repeats it in an administrator terminal before `elevated-host`); the search outside `docs/changes/archive/`, `docs/conversations/` and `docs/changes/m2-followups/` | Self-test exit 0; preflight checks true; the probe passes by the R9 rule (`received` and `cleaned` markers, the cleanup resource gone, the helper's dedicated Ctrl-C code, the exit of the helper and, on its path, of tether observed from the held object and the helper's identity record, direct equal to tether, supervisor status recorded and never 124, 125, 126 or 137 as success) or the mismatch is reported to the owner before any Worker-creating step; the search lists nothing; the changed documents and scripts read `tether` | A Worker-creating step before the probe and preflight pass; an accepted n08 attempt with a reserved supervisor code; a relaxed check or an edited expectation to fit tether; a probe helper that creates a process |
@@ -620,12 +638,12 @@ All entries are **[proposed]** until the owner approves this spec.
   `jobrun`, R9); §3 privacy check bullets (the `os-build` kind, its policy, two scopes, fail-closed rule and limits;
   R6).
 - [regate](../../specs/regate.md): §2 common rule (every external command is supervised with `tether --timeout N --`),
-  §3 `cases` and `n08` text (R9), `preflight` (the two synthetic supervisor checks), and the §5 self-test list (the
-  five-digit key, R5, and `Get-SupervisorArgv`, R9).
+  §3 `cases` (R8 pre-row checks and R9), `n08` (R9), `preflight` (the two synthetic supervisor checks), and the §5
+  self-test list (the five-digit key, R5, pre-row checks, R8, and `Get-SupervisorArgv`, R9).
 - [conformance](../../specs/conformance.md): the required-tool and supervision sentences and every command text that
   names `jobrun` (C-02 to C-23, the controller and time sentences, the N-08 and host-nested rows; R9); C-04 (seam
-  assertions), C-12 (relay lock release and L1 boundary), C-23 (the accepted advisory sentence), C-24 (five-digit key
-  and supervisor argv), new C-28 (privacy self-test).
+  assertions), C-12 (relay lock release and L1 boundary), C-23 (the accepted advisory sentence), C-24 (five-digit key,
+  pre-row checks and supervisor argv), C-25 (pre-row order), new C-28 (privacy self-test).
 - [decisions](../../specs/decisions.md): D-15 (R7); D-14's run-lock item is referenced, not rewritten.
 - README.md and README.ko.md: the run-lock paragraph (the lock is also removed when no Worker creation was attempted),
   recovery step 1 (`tether --list`) and, if the status line changes, the status line; both in one commit.

@@ -1,4 +1,4 @@
-# Intent: M2 follow-ups (deferred PR #8 issues, five-digit UBR and the December OS window)
+# Intent: M2 follow-ups (deferred PR #8 issues, five-digit UBR and final candidate verification)
 
 ## Problem
 
@@ -24,10 +24,8 @@ progress record of the archived change ([archived spec](../archive/m2-run-code/s
 Two external facts from the December window (primary sources: Microsoft's Windows release information and KB pages,
 and the RustSec advisory database):
 
-- The December security update and its out-of-band follow-up move the supported 26H2, 25H2 and 24H2 families to
-  five-digit revisions (above 9999) in the security servicing channel. Installing them changes the OS part of the gate key, so the current row
-  stops matching and a regate is needed. Whether every gate, doctor, regate and privacy path handles a five-digit UBR
-  is unverified.
+- Windows servicing can take supported release families past revision 9999. Even a change in UBR alone invalidates
+  a match with the old gate key. Five-digit support needs testing regardless of the revision on the verification PC.
 - RUSTSEC-2026-0543 marks `chrono` (all versions) unmaintained. It reaches the core lock only through `mxc-sdk`; it has
   no patched version and no exploitable vulnerability is claimed.
 
@@ -51,8 +49,8 @@ registration and authorization, which makes L1 reachable and builds on the run-l
 - Every product and tooling path that reads, stores, compares or prints the OS revision handles a five-digit UBR, shown
   by tests.
 - The chrono advisory has a recorded disposition, and the cargo deny result for it stays visible.
-- After the owner installs the December OS update, one regate on the final Release candidate yields a new gate row; the
-  Native G checks the spec names pass on that row.
+- One regate on the final Release candidate on a stable, supported Windows host yields a new gate row. The Native G
+  checks the spec names pass on that row. Host maintenance stays outside this change.
 
 ## Affected users and systems
 
@@ -70,8 +68,8 @@ registration and authorization, which makes L1 reachable and builds on the run-l
   and keeps both contracts consistent; any five-digit change), [decisions](../../specs/decisions.md) for the chrono disposition, [conformance](../../specs/conformance.md),
   [regate](../../specs/regate.md) and [workspace](../../specs/workspace.md) for the supervisor change, both READMEs
   (their recovery step names `jobrun --list`, and their status lines if they change).
-- Local state: the owner's OS update; the gate acceptance table gets a new row through the owner-approved regate; the
-  current row stops matching.
+- Local state changes only through the approved procedure. Preserve the old table until the owner approves a draft
+  and authorizes replacement. Prove the final key has no row before attempting the pre-row fixture refusals.
 
 ## Constraints
 
@@ -89,12 +87,12 @@ registration and authorization, which makes L1 reachable and builds on the run-l
 
 ## Decisions
 
-- Owner (UI, 2026-12-12): do this maintenance change with one regate before M3; scope is finding 1, L1, L2, L3, the
-  five-digit UBR check, the chrono disposition and the December OS window. Reason: clear known debt and the OS window
-  in one regate before M3 widens inputs.
-- Owner (UI, 2026-12-12, at the PR #8 merge): L1–L3 and finding 1 are deferred to this change and disclosed in PR #8.
-- Owner (UI, 2026-12-12): the owner installs the December OS update (with its out-of-band follow-up) after the code
-  tasks and before the regate, so the single regate runs on the new OS key; until then the current row stays valid.
+- Owner (UI, 2026-12-12) grouped finding 1, L1–L3, five-digit UBR coverage and the chrono disposition in one
+  maintenance change before M3. The PR #8 merge disclosed the deferrals. The original schedule tied verification to
+  December servicing.
+- Owner (2026-12-13) superseded that schedule for this milestone under [D-12](../../specs/decisions.md#d-12).
+  Verify the final candidate on the current supported host once stable. A future key change requires fresh evidence
+  before use. This decision changes neither monthly maintenance policy nor support criteria.
 - Owner (UI, 2026-12-12): chrono is recorded as an accepted maintenance warning owned upstream by mxc-sdk (no fork, no
   replacement in this change), with a recheck in each monthly window; a patched or replacement release upstream reopens
   it. Reason: no patched version exists and no vulnerability is claimed.
@@ -140,8 +138,8 @@ None
   status or stops a supervised run is shown to handle `tether`'s codes and stop behaviour.
 - chrono: the disposition is recorded in decisions; cargo deny output for it is shown, not hidden.
 - Both workspaces: the AGENTS.md fmt, clippy and test commands exit 0; linkcheck, doc-tokens and privacy-check pass.
-- Regate: every mandatory step PASS in order on the final candidate after the OS update, independent review, owner row
-  approval, apply, doctor Ready with `row_matched`.
+- Regate on the final candidate requires host and key checks, pre-row refusal evidence, all mandatory steps passing
+  in order, independent review, owner row approval, apply and doctor Ready with `row_matched`.
 - Native: the Native G tests the spec names pass on the new row.
 
 ## Scope, exclusions, dependencies and permissions
@@ -149,6 +147,7 @@ None
 - In scope: the items above, their contracts and tests, and the regate.
 - Out of scope: M3 work, dependency updates, new fixtures or a wider execution scope, the maint-2026-12 nits, n08
   robustness, legacy cleanup, Host smoke (unless the spec shows the Host-facing result changes).
-- Depends on: the owner's OS update; the pinned toolchain and crates as they are; `tether` installed on this PC.
-- Needs the owner's authority: approving this intent and the spec and plan, installing the OS update, every regate owner
-  step and the row approval, each Native run, every commit, push and the merge.
+- Windows servicing, installing updates and restarting the PC are out of scope.
+- This needs a stable supported host, the pinned toolchain and crates as they are, and `tether` installed on this PC.
+- The owner approves this intent, the spec and plan, every regate owner step, the row, each Native run, every commit,
+  push, PR and merge.

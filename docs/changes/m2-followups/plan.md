@@ -5,8 +5,8 @@ Status: draft
 ## Goal
 
 Implement [spec](spec.md) R1-R9 on branch `m2-followups` so that AC-1 to AC-13 hold: the code and tests first, the
-contracts and READMEs with them, then, after the owner installs the December OS update, one regate on the final
-Release candidate and the two named Native G checks on the new row.
+contracts and READMEs with them, then one regate on the final Release candidate on the current stable, supported
+host and the two named Native G checks on the new row.
 
 ## Files and order
 
@@ -63,7 +63,7 @@ Worker-creating step runs before the `preflight` checks and the tether probe of 
    then C-24 before any step runs it. AC-5.
 7. Public-text check. `scripts/privacy-check.ps1`: the shared scan function with the fail-closed rule for every kind,
    the `os-build` kind with both scopes, and `-SelfTest` (dotted and JSON-member pairs, collisions, boundaries,
-   registry-read and per-scope git failures, sanitized output). Before the OS update, its first run over the current
+   registry-read and per-scope git failures, sanitized output). Its first run over the current
    index and tracked tree records only kind, scope, file and count; a hit on a tracked value of this PC (the fixtures
    named in spec R5 are the first suspects) is remediated as spec R6 says (a different synthetic pair, or prose
    reworded so it no longer discloses the pair, never split or adjacent numbers; content that cannot be expressed goes
@@ -110,7 +110,14 @@ Worker-creating step runs before the `preflight` checks and the tether probe of 
    deadline and cleanup tests. No new dependency, protocol or timeout change. AC-2, AC-4, AC-8.
 10. Contracts and READMEs: the spec's "Contracts changed" list, including the workspace §2 unsafe sentence, the gateway
     §11.10 recovery introduction, the `jobrun`-to-`tether` text edits and recovery step 1, `README.md` and
-    `README.ko.md` together. AC-12, AC-13.
+    `README.ko.md` in the same commit. AC-12, AC-13.
+
+    **10a. Pre-row refusal guard** (separate commit). In `scripts/regate.ps1`, record the old control flow and add
+    synthetic C-24 regression checks first. Implement the R8 check in `Step-Cases` before `echo` and preserve both
+    subsequent refusal checks. Update only the relevant parts of `docs/specs/regate.md` and
+    `docs/specs/conformance.md`. Independently review the script diff and call order statically before running the
+    changed script, including `-SelfTest`. Run C-24 without the product or config writes. Repeat tasks 11 and 12 for
+    the amended candidate. AC-10.
 11. Branch checks: the AGENTS.md commands for both workspaces, conformance rows C-04 and C-12, `linkcheck`,
     `doc-tokens`, `privacy-check` (both scopes) and its `-SelfTest`, `regate.ps1 -SelfTest`, and the `jobrun` search.
     AC-8.
@@ -118,29 +125,35 @@ Worker-creating step runs before the `preflight` checks and the tether probe of 
     by someone other than the lead, including the public-text review (the new check on index and tracked tree, the
     commit messages, the drafted PR text). Task 1's comparison repeats; the reviewed commit is recorded. Any later
     change to the core, Worker, fixtures, regate script or contracts returns to this task. AC-6, AC-8, AC-9.
-13. **(owner)** OS update: install the December security update with its out-of-band follow-up and restart. Then: no
-    pending-restart key; `doctor` shows the host supported and the row not matched (it creates no Worker). The
-    public-text check runs again, because this PC's value changed; a hit returns to task 12 and is remediated as spec R6
-    says (a different synthetic pair or reworded prose, never split numbers; inexpressible content goes to the owner).
+13. Read-only host verification. For the task 12 commit verify the clean tree and record the current release, full
+    build including UBR, architecture, edition, Host and support lifecycle per [conformance](../../specs/conformance.md)
+    and [native-gate §2](../../specs/native-gate.md#2-support-and-refusal). Check both preflight restart markers,
+    locks, running product processes and the existing table hash. Keep raw values local. Rerun the public-text check
+    on index and tracked tree even on an unchanged OS. A hit returns to task 12 under R6. Do not run the old CLI,
+    install updates or restart. Stop for the owner on pending restart, unsupported or uncertain state, or a conflict.
+    Repeat these host and input checks at each task 14 and 15 checkpoint under R8, with the documented lock handling
+    and approved manifest and table transitions. No evidence from a different key counts.
 14. Regate on the final candidate, in this order ([regate §3](../../specs/regate.md#3-steps), C-25), under the Native
     execution rule above. When a step is wrapped in an outer `tether --timeout N`, N exceeds the sum of that step's own
     limits read from the script plus 120 s (inner limits shrink to the outer deadline minus 60 s); steps run from the
     owner's terminal need no outer wrapper.
-    1. `preflight` (clean tree, no locks, no restart pending, `tether` resolves and passes a synthetic exit code through, a 1 s limit returns 124), `build` (do not rebuild Release images before this step: a rebuild changes the
-       CLI hash and the current row stops matching), `static` (the core C-23 download needs the owner's go-ahead
-       at this step). Immediately after `static`, run the separate offline core check of R7. Require its exit and
-       warning evidence before `cases`. None of these checks creates a Worker.
-    2. **(owner checkpoint)** `cases`: both pre-row refusals first (C-08 not Ready and `row_matched` false, C-17 `echo`
-       refused, then the Gateway `pre_row_refusal` with exit 0 and `1 passed`), then the fixed cases from `smoke`.
+    1. **(owner checkpoint for each step)** `preflight` (clean tree, no locks, no restart pending, `tether` resolves
+       and passes a synthetic exit code through, a 1 s limit returns 124), `build` (first Release rebuild in the
+       normal target, including the scoped clean, repeated hashes and manifest update), `static` (the core C-23
+       download needs the owner's explicit go-ahead at this step). Immediately after `static`, run the separate
+       offline core check of R7. Require its exit and warning evidence before `cases`. None creates a Worker.
+    2. **(owner checkpoint)** `cases`. Confirm the candidate key has no matching row. Enforce the full R8 C-08
+       guard before C-17 `echo`. Its required refusal precedes the Gateway `pre_row_refusal` with exit 0 and
+       `1 passed`. Only then run the fixed cases from `smoke`.
     3. **(owner checkpoint)** `lifecycle`, after the owner checks snapshots and deletes any lock; **(owner
        checkpoint)** `n08`.
     4. **(owner checkpoint)** The owner repeats the Ctrl-C probe of task 8 (same pass rule, no Worker) in an administrator terminal, then **(owner checkpoint)**
        `host-nested` for each Host in that Host's shell with no outer wrapper; **(owner checkpoint)**
        `elevated-host.ps1` with the two-stage Ctrl-C and the `ctrlc` step.
-    5. `draft`; independent review of the draft and its evidence lists by someone other than the lead; **(owner)** UI
-       approval naming the draft SHA-256.
-    6. `apply` with one wrong hash (non-zero exit, table hash unchanged), then with the approved hash (C-08 Ready with
-       `row_matched`).
+    5. **(owner checkpoint)** `draft`, independent review of the draft and its evidence lists by someone other than
+       the lead, then **(owner)** UI approval naming the draft SHA-256.
+    6. **(owner checkpoint)** `apply` with one wrong hash (non-zero exit, table hash unchanged), then with the
+       approved hash (C-08 Ready with `row_matched`).
     7. **(owner)** the elevated C-17 `echo` the script shows; `post`; `drive-change` only with its own approval.
     AC-10.
 15. **(owner)** Native G on the new row (post-row, each run approved by name), with this PC's support conditions
@@ -152,10 +165,10 @@ Worker-creating step runs before the `preflight` checks and the tether probe of 
 ## Git
 
 - Base `135cf3b` (the merged PR #8); branch `m2-followups` in the main checkout, no worktree; the intent is committed.
-- One commit per task 2-10 (docs of task 10 may go with their task when the owner prefers), each after **(owner)**
+- One commit per task 2–10a (docs of task 10 may go with their task when the owner prefers), each after **(owner)**
   approval of that commit; commit messages in English with the `m2-followups:` prefix. The privacy hook runs on every
-  commit and `--no-verify` is never used. The agent stages and commits nothing. Push, PR and merge are **(owner)**.
-- The regate needs a clean tree, so the commits of tasks 2-10 land before task 14; the candidate commit is the one
+  commit and `--no-verify` is never used. No automatic staging or commit. Push, PR and merge are **(owner)**.
+- The regate needs a clean tree, so the commits of tasks 2–10a land before task 14; the candidate commit is the one
   recorded in task 12.
 
 ## Inputs and conditions
@@ -165,8 +178,8 @@ Worker-creating step runs before the `preflight` checks and the tether probe of 
   cargo-deny 0.22.1 (network for C-23) and `tether` for long commands and the repository's supervised commands.
 - Tests use only self-written data, the fixed fixtures, the synthetic server, fake seams and synthetic probe commands.
   Synthetic UBR values are 9999, 10000 and 54321.
-- Until task 14 `build` the Release images on disk are the old ones, so the current row matches them on the old OS;
-  after task 13 no Worker-creating step runs until its checkpoint in task 14.
+- Leave the existing Release images alone until task 14 `build`. Do not assume a row match or mismatch before or
+  after building. Prove the final key and both refusal paths before the first smoke Worker.
 
 ## Commands and expected assertions
 
@@ -180,11 +193,11 @@ Worker-creating step runs before the `preflight` checks and the tether probe of 
 | AC-3 | `cargo test --locked -p codemode-sandbox --test policy_contract`; `cargo test --locked -p codemode-cli --bins -- relay:: run_code::` | Every schedule and cause: spawn count 0, flag false, `entry_not_reached` once, no lock; negative cases keep the lock, never call the hook and the later run gets `CleanupFailed`; existing lock tests pass |
 | AC-4 | `cargo test --locked @gw --lib spawn::`; `cargo test --locked @gw --test spawn_handles` (under `tether --timeout 120`); `rg -n "Command::new\|CreateProcessW" crates/codemode-gateway/src`; `cargo test --locked @gw --test downstream --test lifecycle`; C-04 | The probe finds no planted token in the children of the shared function and finds A and B in the control child; stdin and stdout work; marker present with the check passing, absent with it refusing, with the exit separately confirmed by the process object and the slot empty; failed resume the same; failed termination and unconfirmed exit leave the child in its slot with the authority kept and the failure carrying no `Child`; a caught panic leaves one termination request and one bounded observation and the child in its slot; through the core and synth callers an occupied slot stays occupied across a second wait or termination failure, a shutdown whose reap times out and an unwind, later starts of that kind are refused (core with `VerificationFailed`, synth `ServerUnavailable`), `reap` stays inside one `KILL_WAIT` with both slots occupied, a wrapper failure before `holds` is classed not proven, only an observed exit empties a slot; a missing executable creates nothing; the search lists only `spawn.rs` and the pre-existing `#[cfg(test)]` junction helper in `src/root.rs`; Job, shutdown and Worker handle tests pass; `featcmp` shows no feature change |
 | AC-5 | `cargo test --locked -p codemode-sandbox --test policy_contract` and `--lib windows::gate`; `cargo test --locked -p codemode-cli --bins -- doctor::`; `pwsh -NoProfile -File scripts/regate.ps1 -SelfTest` (C-24) | Each synthetic revision round-trips exactly; exit 0 with every self-test item true |
-| AC-6 | `pwsh -NoProfile -File scripts/privacy-check.ps1 -SelfTest` (C-28); `pwsh -NoProfile -File scripts/privacy-check.ps1` before task 13 and again after it | Self-test exit 0 with every case as in spec R6 and no number, git message or path printed; the real run exit 0; the review of task 12 finds nothing |
+| AC-6 | `pwsh -NoProfile -File scripts/privacy-check.ps1 -SelfTest` (C-28) and `pwsh -NoProfile -File scripts/privacy-check.ps1` in tasks 11 and 13 | Self-test exit 0 with every case as in spec R6 and no number, git message or path printed. The real run exits 0 and the review of task 12 finds nothing |
 | AC-7 | `tether --timeout 300 -- cargo deny check -D yanked advisories` and the same with `--manifest-path crates/codemode-gateway/Cargo.toml` and the separate offline core command of spec R7 | All exit 0. Keep the unfiltered outputs and the matching chrono warning in the separate core JSON. D-15 is present and no ignore entry is added. |
 | AC-8 | `cargo fmt --all -- --check`; `cargo clippy --locked --workspace --all-targets -- -D warnings`; `cargo test --locked --workspace --no-fail-fast`; the three Gateway commands of AGENTS.md; `node .work/devflow/linkcheck.mjs` on the changed documents; `node .work/devflow/doc-tokens.mjs defined docs/specs` | All exit 0; every `test result` line shows `0 failed`; Native tests ignored; 0 link failures; all IDs defined |
 | AC-9 | `node .work/devflow/lockcmp.mjs` and `featcmp.mjs` against `135cf3b`; C-06; `git diff --stat 135cf3b -- Cargo.lock crates/codemode-gateway/Cargo.lock .cargo rust-toolchain.toml`; `git diff --numstat 135cf3b -- crates/codemode-worker crates/codemode-protocol`; the scratch Worker builds of task 8 | No third-party difference and no feature difference (the Gateway manifest gains only a `[[test]]` entry); Worker dependency set unchanged; the Worker and protocol diff is one changed line per file (same line count); the two scratch Worker hashes are equal, or the difference is recorded with its cause in the verification summary; no equality with the current row is claimed; the regate `build` records the final hashes |
-| AC-10 | `scripts/regate.ps1 -Step <step>` in the task 14 order, each Worker-creating step after its owner checkpoint | Each mandatory step PASS in `state.json`; `pre_row_refusal` exit 0 with `1 passed`; wrong-hash `apply` non-zero with the table hash unchanged; C-08 Ready with `row_matched`; `post` PASS |
+| AC-10 | C-24 then `scripts/regate.ps1 -Step <step>` in the task 14 order with owner checkpoints | R8 synthetic assertions pass and failed preconditions prevent `echo`. Each mandatory step PASS in `state.json`, `pre_row_refusal` exit 0 with `1 passed`, wrong-hash `apply` non-zero with the table hash unchanged, C-08 Ready with `row_matched`, `post` PASS |
 | AC-11 | **(owner)** `tether --timeout 900 -- cargo test --locked @gw --release --test native_g -- --ignored --exact fixed_fixtures_end_to_end`, then the same with `cooperative_ends_during_g_slow` | Each passes with `1 passed`; the archived R15 observations hold; no lock left after the cooperative case |
 | AC-12 | Document review; `linkcheck`; `doc-tokens`; `privacy-check` | Contracts and both READMEs match what was built; workspace §2 and gateway §11.10 amended as listed |
 | AC-13 | `pwsh -NoProfile -File scripts/regate.ps1 -SelfTest`; `regate.ps1 -Step preflight`; the non-elevated probe of task 8 and the owner's administrator repeat in task 14; `git grep -n -i jobrun -- . ':!docs/changes/archive' ':!docs/conversations' ':!docs/changes/m2-followups'` | Self-test exit 0 (`Get-SupervisorArgv` cases; `Get-N08Attempt`: a passing-looking summary with 124, 125, 126 or 137 is `supervisor-failed`, never `pass`); preflight's two synthetic supervisor checks true; the probe passes by the spec R9 rule (`received` and `cleaned`, the resource gone, the dedicated code, the observed exit of the helper and, on its path, of tether, direct equal to tether, supervisor status recorded, reserved codes never success) or is reported to the owner; the search lists nothing |
@@ -207,27 +220,26 @@ No CI runs for this repository; the commands above run locally. Native, regate a
 | A supervisor failure hides behind a passing-looking n08 summary | `Get-N08Attempt` keeps the invocation result; `supervisor-failed` is never `pass`; self-test shows it for each reserved code |
 | A suspended child is terminated but its exit never observed | The guard observes within `CLEANUP_WAIT` and, when it cannot, moves the child into its slot (core or synth; handle open, one owner) until an observed exit; that kind is closed to later starts and the slot is reaped again at shutdown under one shared deadline; a membership-proven child is also ended by the kill-on-close self-Job at Gateway exit, a not-proven one (refused `holds`, or any failure before the check) is a never-resumed process that the owner ends; seam and caller-level tests cover refused `holds`, failed wrapper step, failed resume, failed termination, unconfirmed exit, second failures, shutdown timeout and unwind |
 | The Ctrl-C probe leaves a stray process (no signal, early failure, forced stop) | The helper creates no process and has a 30 s self-limit; each control has a fresh marker directory, a 60 s tether limit, a 50 s held-object deadline and the exact exit observation of spec R9; an unproven exit stops work at the owner checkpoint, which also precedes the administrator run and every Native step |
-| The two comment edits move the Worker hash | Same line count and comment-only; shown by the scratch before and after builds; a difference is recorded with its cause, not hidden; the regate `build` writes a new row anyway |
+| The two comment edits move the Worker hash | Same line count and comment-only. Record the scratch comparison and explain any difference. The regate `build` records the final hashes and only `apply` replaces the table |
 | Tether's Job differs from jobrun's, so recorded lineages (`host-nested`, `elevated-host`) or the nesting check behave differently | The evidence records the supervisor; a refusal by the product is a regate FAIL for the owner, with no fallback or relaxed isolation |
 | An outer `tether` wrapper shortens the inner step limits | Task 14 sets N by the rule above; `preflight` shows the deadline code 124 is recognised |
-| The OS update changes more than the key (policy refusals, a new Host behavior) | No fallback and no relaxation: a refusal stays a refusal and goes to the owner; the regate steps record it |
+| A pending restart, host drift or unexpected row match invalidates the run | Stop at R8. Preserve the table and evidence for the owner. Require fresh verification on a changed key |
 | A Release rebuild before `build` invalidates the current row early | Not done before task 14; the old images stay on disk until `build` |
 | `tether` is gone when the regate runs | `preflight` fails; no script is edited ad hoc; the owner decides |
 | `cargo deny` exits non-zero on the chrono advisory | Stop for the owner (spec R7); nothing is suppressed |
-| A tracked value of this PC exists already (task 7 first run), or a public release number or synthetic value equals this PC's pair (before or after the OS update) | The check rejects it. Remediation is a genuinely different synthetic pair for fixtures, reworded prose that no longer discloses the pair, or, for content that cannot be expressed (a support-floor statement), an owner content decision; never split, adjacent or recombinable numbers; the check is not loosened and the review rejects what the scan misses |
+| A tracked value of this PC exists already (task 7 first run), or a public release number or synthetic value equals this PC's pair at any checkpoint | The check rejects it. Remediation is a genuinely different synthetic pair for fixtures, reworded prose that no longer discloses the pair, or, for content that cannot be expressed (a support-floor statement), an owner content decision; never split, adjacent or recombinable numbers; the check is not loosened and the review rejects what the scan misses |
 | A privacy scan failure (git error, unreadable registry value) blocks a commit | Intended: the output names only kind, scope and exit number; fix the cause and rerun, never `--no-verify` |
 | Public history gets machine data | The `os-build` check, the task 12 review and the hook; the PR text and verification summary keep numbers out |
 
-Cannot be undone by reverting commits: the OS update itself, the row written by `apply` (the table before it is kept
-in the run directory; a new regate replaces it), the downloaded advisory database and any Native run's effects (the
-regate and Native rules apply).
+Reverting commits cannot undo a table replacement, the advisory database download or Native effects. The run
+directory retains the previous table. Only another approved regate may replace the active table.
 
 ## Dependencies
 
-- Owner: approval of the intent, spec and plan; each commit; the OS update and restart; every regate owner step and
-  checkpoint and the row approval; each Native run; running or delegating the task 8 probe and performing the task 14
-  administrator repeat; push, PR and merge.
-- A reviewer other than the lead for tasks 12 and 14.
+- Owner approval is required for the intent, spec and plan, each commit, every regate owner step and checkpoint,
+  the row, each Native run, push, PR and merge. The owner runs or delegates the task 8 probe and performs the
+  task 14 administrator repeat.
+- A reviewer other than the lead for tasks 10a, 12 and 14.
 - Network access for C-23. The pinned toolchain and crates as they are; `tether` installed on this PC.
 
 ## Evidence links
@@ -237,10 +249,11 @@ regate and Native rules apply).
 
 ## Decided
 
-- Owner (UI, 2026-12-12): one maintenance change with one regate before M3; scope is finding 1, L1, L2, L3, the
-  five-digit check, the chrono disposition and the December OS window; L1-L3 and finding 1 were deferred to it at the
-  PR #8 merge; the owner installs the OS update after the code tasks and before the regate; chrono is an accepted
-  upstream-owned maintenance warning, rechecked monthly, no fork or replacement.
+- Owner (UI, 2026-12-12) grouped the PR #8 deferrals, five-digit check and accepted upstream-owned chrono
+  warning in one maintenance change before M3. Recheck chrono monthly, with no fork or replacement.
+- Owner (2026-12-13) chose one milestone regate on the current stable supported host under
+  [D-12](../../specs/decisions.md#d-12), superseding the December servicing schedule. Windows maintenance is
+  outside the project. Any later change in the gate key requires fresh verification.
 - Owner (UI, 2026-12-12, after the design audit): L3 for both children by an explicit handle list (`CreateProcessW`
   with `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`); the public-text check rejects every occurrence of this PC's exact pair, no
   allowlist; the repository's supervisor changes from `jobrun` to `tether` in this change.
@@ -263,7 +276,7 @@ Per-choice alternatives are in the spec's "Choices and alternatives". At plan le
   process-wide growable registry for unreaped startup children: replaced by the childless helper and two fixed slots
   (owner, spec Decisions 5).
 
-- Two regates (one before and one after the OS update): the owner chose one, after the update.
+- Waiting for a Windows update to force a mismatch would couple the milestone to external maintenance. R8 checks the actual key on the supported host.
 - Splitting L1-L3 across separate changes: shared files (`run.rs`, `relay.rs`, `run_code.rs`) and one regate make one
   change cheaper and the review easier.
 - Selecting all four kill samples: they cannot reach the code R3 adds (spec Choices).
