@@ -6,7 +6,7 @@ A local Code Mode Gateway developed in Rust. In Claude Code and Codex it explore
 
 ## Current status
 
-- Closed changes: native-gate (Windows Native gate), run-code-slice (P0 `run-code`), run-code-fixes (defect fixes and gate row recollection), maint-2026-12 (dependency updates and regate automation), m2-synthetic-gateway (the first M2 change: the stdio MCP Gateway `codemode-gateway.exe` in its own Cargo workspace, a fixed synthetic MCP server, mode G discovery tools and mode H Broker-direct tools), m2-run-code (the second M2 change: in mode G, `run_code` relays only the reviewed fixed fixtures through `codemode.exe relay` into a fresh gate-verified Worker, which reaches the allowed synthetic tools through the Gateway's Broker decision; internal IPC version 2, in-code discovery (`tools.search`, `tools.describe`), TS declarations in `get_tool_definition` results and explicit content blocks (`tools.result`)).
+- Closed changes: native-gate (Windows Native gate), run-code-slice (P0 `run-code`), run-code-fixes (defect fixes and gate row recollection), maint-2026-12 (dependency updates and regate automation), m2-synthetic-gateway (the first M2 change: the stdio MCP Gateway `codemode-gateway.exe` in its own Cargo workspace, a fixed synthetic MCP server, mode G discovery tools and mode H Broker-direct tools), m2-run-code (the second M2 change: in mode G, `run_code` relays only the reviewed fixed fixtures through `codemode.exe relay` into a fresh gate-verified Worker, which reaches the allowed synthetic tools through the Gateway's Broker decision; internal IPC version 2, in-code discovery (`tools.search`, `tools.describe`), TS declarations in `get_tool_definition` results and explicit content blocks (`tools.result`)), m2-followups (M2 follow-ups: run-ID check, relay result validation, pre-Worker run-lock release, explicit child handle list and supervised regate and fixture commands), m2-resource-checks (resource use and evidence quality), m3-authorization (the M3 server registration and authorization change: an explicit settings version 2 with exact synthetic grants, a settings-origin proof for both versions, a separate local grant for the fixed `run_code` entry and synthetic evidence rows for N-10; it authorizes nothing real) and its six test-only evidence amendments m3-pressure-observation, m3-pipe-closure, m3-b4-order, m3-closed-order, m3-p6-teardown and m3-peer-death.
 - What exists: a 4-crate core on Rust 1.100.1 (protocol, sandbox, worker, cli), an rquickjs-based Worker JS runtime, Mock Broker authorization for `codemode run-code`, gate acceptance table row matching, doctor and conformance, and the Gateway workspace.
 - What does not exist: real MCP servers, authentication or a real Broker connection. The only tools that can run are synthetic: the Mock Broker tools and the synthetic server's tools.
 - Gate acceptance table rows live in a git-excluded location on each PC, and without a matching row execution is refused (fail-closed). Checks and limits follow the local evidence record of each change (git-excluded `artifacts/<id>/verification.md`).
@@ -18,12 +18,19 @@ A local Code Mode Gateway developed in Rust. In Claude Code and Codex it explore
 - A run holds the Gateway's single active slot for up to about 26 seconds (preparation, execution, reaping and inspection). Other tool calls from the Host wait in the queue and get `Busy` when they cannot start within 5 seconds.
 - No token, round-trip or latency gain is claimed: with fixed fixtures only, nothing about model-written code is measured.
 
+## Operator requirements and current limits
+
+- The Gateway is a stdio server started by a Host application. It reads one settings file, `.local/config/gateway.json`, from a private local installation and cannot be pointed at another file. Before it reads the file it proves that the file and every directory above it are on a fixed local NTFS volume, are not links, belong to the current user or a trusted system principal and cannot be changed by other principals; otherwise it refuses to start, for settings version 1 as well as version 2. It never retries, falls back or changes permissions.
+- The operator fixes the launch (the Gateway executable, one `--profile` name and both stdio endpoints) in user-controlled Host settings. A profile name and a client hint do not authenticate a caller, and a party that controls the launch as the same user can choose any configured profile. A project-controlled launch is not a supported deployment.
+- Settings version 1 keeps the fixed synthetic catalog. Version 2 must be selected explicitly in the file; it inherits nothing from version 1, never falls back to it, and allows only exact synthetic operations (`echo` with one of two fixed messages, `slow` with no arguments and the fixed `run_code` entry). The settings and the selected profile are read once at start; changing them needs a new process.
+- Limits: one active request at a time; a list change on a version 2 connection blocks that connection for the rest of the process; no real MCP server, account, credential, URL or arbitrary code is accepted; the gate acceptance table, the unproved N-10 rows and the Native sustained-use hold remain in force. Refusals print one fixed line without machine-specific paths or settings content.
+
 ## Run lock and owner recovery
 
-The relay core writes a run lock `.local/runs/cleanup-uncertain.relay-<RUN_ID>` before it creates a Worker and deletes it only after cleanup is verified. If the run does not end that way (for example when a Host ends the Gateway's process tree during a run, which Hosts can do when they shut down, or when the core is killed), the lock stays and every later `run_code` and `codemode run-code` on that root is refused with `CleanupFailed` until the owner recovers it:
+Before attempting to create a Worker, the relay core writes `.local/runs/cleanup-uncertain.relay-<RUN_ID>`. Only the core that wrote the lock can remove it automatically, after verified cleanup or when the Sandbox proves that the backend was never called. A Host shutdown, an interrupted core or a failed deletion can leave a lock even if no Worker started. While the lock remains, later `run_code` and `codemode run-code` requests on that root fail with `CleanupFailed`. Only the owner may recover a leftover lock.
 
-1. Quiesce the root: end the Host sessions whose Gateway serves it, start no `codemode` command there, and check `jobrun --list` and the process list for that root's `codemode` and `codemode-gateway` processes.
-2. Run `codemode doctor --json`. It reports each run lock as `live` (its owner process still exists), `ended` (it does not, and the lookup succeeded) or `unproven` (anything else), and never deletes.
+1. End the Host sessions whose Gateway serves this root. Start no `codemode` command there. Run `tether --list .` from the root and check the process list for `codemode` and `codemode-gateway` processes belonging to it.
+2. Run `codemode doctor --json`. It reports `live` if the owner process still exists, `ended` if a successful lookup confirms it has exited, and `unproven` otherwise. A run ID other than exactly 32 lowercase hexadecimal digits always yields `unproven`. The command never deletes a lock.
 3. Take a `residue-snapshot.ps1` observation and compare it with the last snapshot before the run when one exists; a read failure counts as unproven, not clean.
 4. Delete only that `cleanup-uncertain.relay-<RUN_ID>` file, and only when step 2 says `ended` and step 3 shows no residue. A `live`, `unproven` or unidentified lock stays; age, a failed request or a missing Worker never justifies deletion. Other `cleanup-uncertain*` locks keep their own rules.
 
@@ -31,7 +38,7 @@ Details: [gateway §11.10](docs/specs/gateway.md#1110-lifecycle-stop-causes-and-
 
 ## Direction
 
-[product](docs/specs/product.md) owns goals, non-goals, stages, deferral conditions and development operations. The current stage is the synthetic MCP Gateway (M2), delivered in two changes: the first (closed) is the Gateway and synthetic server, the second (closed) the `run_code` relay.
+[product](docs/specs/product.md) owns goals, non-goals, stages, deferral conditions and development operations. The current stage is the synthetic MCP Gateway: M2 was delivered in two changes, the first (closed) the Gateway and synthetic server, the second (closed) the `run_code` relay, and M3 (server registration and authorization, still synthetic) was delivered in one change plus six test-only amendments (closed).
 
 ## Troubleshooting
 
@@ -45,9 +52,9 @@ Details: [gateway §11.10](docs/specs/gateway.md#1110-lifecycle-stop-causes-and-
 | [workspace](docs/specs/workspace.md) | Rust packages, build, Git, Host instruction wiring |
 | [ipc-protocol](docs/specs/ipc-protocol.md) | IPC v2, run state, P0 limits, error contract |
 | [native-gate](docs/specs/native-gate.md) | Windows Native gate: support conditions, gate acceptance table rows, Host demotion, Worker isolation, residual risks |
-| [conformance](docs/specs/conformance.md) | Native conformance cases, commands (C-nn), verdicts, N-08 observer, regression rules |
+| [conformance](docs/specs/conformance.md) | Native conformance cases, commands (C-nn), verdicts, N-08 observer, regression rules, synthetic N-10 evidence rows |
 | [run-code](docs/specs/run-code.md) | `run-code` and `relay` execution paths, Worker JS surface, Mock Broker authorization, Host relay, fixed and relay fixture expectations, known limitations |
-| [gateway](docs/specs/gateway.md) | Gateway and Broker design inputs (no authority to run; §10 and §11 are the binding contracts of the two M2 changes, §11 the `run_code` relay): execution modes G/H/X, authorization, budgets, staged MCP capabilities, gates N-10–N-12, Host support table |
+| [gateway](docs/specs/gateway.md) | Gateway and Broker design inputs (no authority to run; §10 and §11 are the binding contracts of the two M2 changes, §11 the `run_code` relay, and §12 the synthetic exact-authorization contract of M3): execution modes G/H/X, authorization, budgets, staged MCP capabilities, gates N-10–N-12, Host support table |
 | [regate](docs/specs/regate.md) | Regate procedure, `scripts/regate.ps1` steps, row draft rules, drive-change test |
 | [decisions](docs/specs/decisions.md) | User design decisions D-1–D-14 |
 

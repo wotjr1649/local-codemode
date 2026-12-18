@@ -1,7 +1,7 @@
 # Gateway and Broker design inputs
 
-- This document is design input for the Gateway and Broker (M2 and later), except §10 and §11, which are the binding contract of the implemented part of M2 (§10 the first M2 change: synthetic Gateway; §11 the second: the `run_code` relay for reviewed fixed fixtures) and settle the §7 inputs listed in its disposition tables. Everything else stays design input and grants no authority to run anything. The owning M2 or M3 change spec restates and approves it (the change spec of that stage restates M4 and M5 inputs). This document alone does not widen implementation, real MCP connections or execution scope.
-- Current decisions and contracts take precedence over this document: [D-5](decisions.md#d-5), [D-9](decisions.md#d-9)–[D-13](decisions.md#d-13), [product §3–§6](product.md#3-stages). The second M2 change raised the internal IPC to version 2 ([ipc-protocol](ipc-protocol.md)); the Mock Broker inside cli ([run-code §4](run-code.md#4-mock-broker-registration-and-authorization)) stays for `codemode run-code` only, and the relay path uses the Gateway Broker (§11). The Gateway is a separate executable `codemode-gateway.exe` of the library crate `codemode-gateway`, and it communicates with the gate core `codemode.exe` only through a narrow, versioned relay contract ([D-11](decisions.md#d-11)).
+- This document is design input for the Gateway and Broker (M2 and later), except §10, §11 and §12, which are the binding contract of the implemented part of M2 (§10 the first M2 change: synthetic Gateway; §11 the second: the `run_code` relay for reviewed fixed fixtures) and of the synthetic part of M3 (§12: exact synthetic authorization). §10 and §11 settle the §7 inputs listed in its disposition tables. Everything else stays design input and grants no authority to run anything. The owning M2 or M3 change spec restates and approves it (the change spec of that stage restates M4 and M5 inputs). This document alone does not widen implementation, real MCP connections or execution scope.
+- Current decisions and contracts take precedence over this document: [D-5](decisions.md#d-5), [D-9](decisions.md#d-9)–[D-13](decisions.md#d-13), [product §3–§6](product.md#3-stages). The second M2 change raised the internal IPC to version 2 ([ipc-protocol](ipc-protocol.md)); the Mock Broker inside cli ([run-code §4](run-code.md#4-mock-broker-registration-and-authorization)) stays for `codemode run-code` only, and the relay path uses the Gateway Broker (§11). The Gateway is a separate executable `codemode-gateway.exe` of the library crate `codemode-gateway`, and it communicates with the gate core `codemode.exe` only through a narrow, versioned relay contract ([D-11](decisions.md#d-11)). Within this document §12 binds over §10 and §11 wherever they differ ([§12.1](#121-scope-precedence-and-versions)); the version 1 behavior of §10 and §11 is otherwise unchanged.
 
 ## 1. Execution modes
 
@@ -41,7 +41,7 @@
 
 - **Registration:** Server IDs, launch images/arguments or remote origins/allowed redirects, account/tenant/credential scope and per-tool allowed targets are registered only in trusted user/Host settings. The repository, the Worker and MCP responses cannot override a server or add permissions ([R-08](product.md#r-08)). The Gateway does not search for and run arbitrary project configuration files, and does not follow endpoints or commands in tool results. Starting an existing MCP process is itself an execution with user privileges, so the origin and approved scope of the configuration are verified before start. Synthetic servers also go through fixed local registration and allowlist authorization ([product §3](product.md#3-stages)).
 - **Credentials:** Only the Gateway owns them ([D-11](decisions.md#d-11)); they are not put into the Worker, code, dynamic definitions or logs.
-- **Intersection rule:** Every call is the intersection of `user ∩ Host ∩ session ∩ server ∩ tool` with meaning, arguments, path/remote target and budget. The same decision function applies to search, definition lookup, direct tool paths (including H Broker-direct), the Worker and resource/prompt routing. Worker requests are judged only when received on the real dedicated IPC bound to the run. Tools that a request can discover must also be within the authorized scope.
+- **Intersection rule:** Every call is the intersection of `user ∩ Host ∩ session ∩ server ∩ tool` with meaning, arguments, path/remote target and budget. The same decision function applies to search, definition lookup, direct tool paths (including H Broker-direct), the Worker and resource/prompt routing. Worker requests are judged only when received on the real dedicated IPC bound to the run. Tools that a request can discover must also be within the authorized scope. The exact synthetic form of this rule is bound by [§12](#12-m3-exact-synthetic-authorization-contract).
   - MCP annotations/descriptions, approval marks from the Worker and Host name strings grant no permission. That the Host approved a script or `run_code`, or that a Host permission rule (per tool name) allowed it, also does not replace or widen the Broker decision on each call (the same principle as "Approving the script does not grant blanket approval for every tool call" in MCP client best-practices (2026-07-28)). Schema checks do not replace meaning checks.
   - Even when the core refuses a ToolCall outside the allowed call set the Gateway announced, that set is for comparison only and is not a basis for permission ([D-11](decisions.md#d-11)).
 - **First real connection:** Only lookup servers/accounts/targets/tools/arguments reviewed in advance are allowed (an explicitly allowed read-only scope, [R-09](product.md#r-09)).
@@ -149,7 +149,7 @@ These are the M2 design inputs of user decision round 14. This list does not aut
 
 | Test | Path and input → effect/verdict | Required evidence |
 |---|---|---|
-| <a id="n-10"></a>N-10 Authorization | Registration/start/authentication/discovery/tools (including H Broker-direct)/cancellation and the origin of the mode setting → permission intersection, blocking of forgery and out-of-scope requests, preservation of unknown state, no union of G/H tools, start refused on a definite contradiction, proceeding as UNVERIFIED when there is no hint, mode fixed during a session (no listChanged for the mode) | synthetic Mock responses/authentication/path races, call counts per path, 0 duplicate side effects, tools/list per mode |
+| <a id="n-10"></a>N-10 Authorization | Registration/start/authentication/discovery/tools (including H Broker-direct)/cancellation and the origin of the mode setting → permission intersection, blocking of forgery and out-of-scope requests, preservation of unknown state, no union of G/H tools, start refused on a definite contradiction, proceeding as UNVERIFIED when there is no hint, mode fixed during a session (no listChanged for the mode) | synthetic Mock responses/authentication/path races, call counts per path, 0 duplicate side effects, tools/list per mode; the synthetic rows, commands and limits are in [conformance §8](conformance.md#8-n-10-synthetic-authorization-matrix) |
 | <a id="n-11"></a>N-11 MCP preservation | Each transport/negotiation/block/error/progress/cancellation/change notification → exact conversion or explicit non-support | Comparison of frames and redacted results on both sides, conformance of the two real Hosts |
 | <a id="n-12"></a>N-12 Distribution/measurement | The same candidate ([D-6](decisions.md#d-6)) in a clean standard user environment, both Hosts, repetition/load, comparison with plain MCP and Host built-in Code Mode (per G/H mode) → support table/cost/accuracy | lock/commit/features/build/binary hashes, real installation requirements, fixed Host version/model, pre-approved margin, total tokens/cache, latency/memory |
 
@@ -186,7 +186,7 @@ This section is the binding contract of the first M2 change: the stdio MCP serve
   `<root>\target\gateway\x86_64-pc-windows-msvc\(release|debug)\`, with `Cargo.toml` and `.local` in `<root>`. Links and
   reparse points on the path are refused. cwd, environment variables and project content are not used (the gate table
   rule of [native-gate §4](native-gate.md#4-capability-acceptance)).
-- File: git-ignored `<root>/.local/config/gateway.json`, at most 64 KiB, read once at start and then fixed.
+- File: git-ignored `<root>/.local/config/gateway.json`, at most 64 KiB, read once at start and then fixed. Since M3 its origin is proven before it is read and the selector may also name version 2 ([§12.2](#122-settings-origin-and-format-selection)); the format below is the exact version 1 schema.
 - Format:
   `{"version":1,"profiles":{"<name>":{"mode":"G"|"H","host":"claude-code"|"codex","record":true|false}},
   "servers":[{"server_id":"synth","allow":["<tool_id>", ...]}]}`.
@@ -200,7 +200,7 @@ This section is the binding contract of the first M2 change: the stdio MCP serve
 
 - Commands: `codemode-gateway serve --profile <name>` and `codemode-gateway doctor --profile <name>`. Any other argument,
   or an unknown profile, refuses the start.
-- `serve` order: root, settings, profile, environment hint check, Job (§10.6), then MCP on stdin and stdout through the I/O
+- `serve` order: root, settings (origin proof, bounded read, then format selection, [§12.2](#122-settings-origin-and-format-selection)), profile, environment hint check, Job (§10.6), then MCP on stdin and stdout through the I/O
   guard (§10.7). A refused start writes one fixed line to stderr naming the cause and the fix, writes nothing to stdout and
   exits non-zero.
 - Environment hint, read once at start from `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE`:
@@ -264,8 +264,7 @@ Denial is indistinguishable per route (no existence oracle):
   denied, all with no synth start and no downstream message.
 - All downstream messages pass one send function, which counts per method at send start. Tests read these counters and
   the synth start counter; no path writes to synth without going through it.
-- Arguments must be a JSON object within the input cap. Per-argument and target semantics are M3
-  ([§2](#2-server-registration-and-authorization)); synth tools have no targets.
+- Arguments must be a JSON object within the input cap. This is the version 1 compatibility decision. Per-argument and target semantics are bound for version 2 by [§12.3](#123-version-1-compatibility-and-version-2) and [§12.5](#125-the-decision); synth tools have no targets.
 
 ### 10.6 Synthetic server, child supervision and the downstream connection
 
@@ -296,14 +295,42 @@ Denial is indistinguishable per route (no existence oracle):
   `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, holds its only handle (not inheritable) until process exit and assigns its own
   process to it. The Gateway never terminates that Job and never closes the handle itself; it is parent-death containment
   only. If that fails, the Gateway serves but never starts synth; requests that need synth get `ServerUnavailable`, and doctor reports
-  the failure. A child created afterwards is in the Job from creation, so the Gateway's death at any moment ends synth.
+  the failure. A child created afterwards is in the Job from creation. It is created suspended and resumed only after the
+  check that its process is in the Job passes (Child start below), so a child that fails the check never runs. The
+  Gateway's death at any moment ends a child that is in the Job.
 - Start: on the first request that needs synth and is allowed by `Server`, once per Gateway process, from the canonical
   path `codemode-synth-server.exe` in the Gateway executable's directory (no link or reparse point), no arguments, cwd =
   that directory, environment cleared except `SystemRoot`, stdin and stdout piped through the I/O guard (§10.7), stderr
-  discarded. The Gateway starts it with Tokio's process API and hands rmcp the guarded pipes; rmcp's child transport is
-  not used. The core is started per `run_code` from its own path under the root, after the self-Job assignment, and
+  discarded. The Gateway starts synth through `spawn.rs` with an explicit handle list (Child start below)
+  and hands rmcp the guarded pipes. rmcp's child transport is not used, because it cannot take a process created
+  that way. The core is started per `run_code` from its own path under the root, after the self-Job assignment, and
   `run_code` is refused with `PolicyNotEnforceable` before any core start when the self-Job is not in place
   ([§11.2](#112-process-chain-and-relay-transport)).
+- Child start: `spawn.rs` is the only place the Gateway's product code creates a child process, for the core and for
+  synth alike (the test-only junction helper of `src/root.rs`, compiled only under `#[cfg(test)]`, still starts `cmd`
+  in unit tests and is not a Gateway child). One start runs under a process-wide mutex that is held across no `await`.
+  1. If the startup slot of the child's kind is occupied, the start fails before anything is created.
+  2. It creates the stdin and stdout pipes, whose ends are not inheritable, and opens `NUL` for stderr. Only these three
+     child-side ends are made inheritable.
+  3. It calls `CreateProcessW` suspended, with `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` naming exactly those three handles
+     and no breakaway flag. The child inherits those three handles and no other handle of the Gateway, whatever other
+     threads do at that moment. A failure up to this step creates nothing.
+  4. From here a guard owns the created process. It wraps the parent-side ends and runs the Job check (`IsProcessInJob`
+     on the self-Job) on the suspended process. Only a process that passes is resumed and handed over, and a process that
+     fails the check never runs.
+
+  If the wrapping fails, the check refuses, the resume fails or an unwind starts, the guard requests termination and
+  observes the process object for at most 1 s. An observed exit closes the handles and the start fails. Otherwise the guard
+  moves the process into the fixed slot of its kind (`core` or `synth`). A failed start returns no child, so the slot is
+  its only owner. For the core, a refused check or a failed resume is `PolicyNotEnforceable` and every other failure
+  (an occupied slot, creation, wrapping) is `VerificationFailed`, with no calls and no Worker. For synth, any failed
+  start closes the latch, so requests that need synth get `ServerUnavailable`. While a slot is occupied, a start of that
+  kind fails before anything is created. Shutdown calls `reap` last. It requests termination again for each occupied
+  slot and observes the process objects against one shared 1 s deadline, and only a process object seen signaled empties
+  its slot. A kill request alone never does. For a child still in a slot, the Gateway can rely on the self-Job to end it at
+  process exit only if its Job check passed. If the check failed or never ran, the child remains suspended. The owner
+  checks `tether --list` and the process list and ends any such child still present. No run lock, cleanup verdict or `Cleanup` value
+  changes. Under a version 2 policy the image proof of [§12.8](#128-child-launch-and-image-proof) runs before create and before resume.
 - Client lifecycle: prefer 2026-07-28 with 2025-11-25 as the legacy fallback; the downstream peer's SDK list cache is
   disabled before its first request, with no stale fallback. A negotiated revision outside the two closes the connection
   with `ProtocolError`. Start and negotiation count against the requesting request's deadline.
@@ -412,6 +439,8 @@ what the guard admits. The SDK line limits are set as well but are not the enfor
 | Complete reply of any variant or JSON-RPC error received, including when presenting it fails (output cap, `forge`, additional-input or task reply, `UnsupportedFeature`) | `response_received` |
 | After send start and before a complete response: deadline, receive cap, synth I/O violation or exit, `MetadataChanged`, Host cancellation | `outcome_unknown` (a cancel notification is sent to synth first when its connection is still open). A reply arriving later is discarded as `late` (§10.7) and does not change this state |
 
+A cancel notification is never sent for an ID whose line was proved never handed off, and send, receipt and publication ordering follows [§12.9](#129-ordering-writers-receipts-and-cancellation) for both settings versions.
+
 
 ### 10.9 MCP generations and golden vectors
 
@@ -431,7 +460,7 @@ requested profile's and whose Host revision is not `none`, reported with its rev
 `UNVERIFIED` when there is none. "Newest" is by name, whose time is the first publication of that process's record (§10.11), not its last update; an observation is a negotiated snapshot and can belong to a process still running. doctor reads at most the 100 newest files of `<root>/.local/gateway/records/` by name, each
 at most 16 KiB, not a link or reparse point, parsed against the §10.11 schema; any other file is skipped and only counted
 as `invalid_records`, and no text from it is printed. It reads no Host settings file and only this location: a record left under the former `.local/runs/gateway/` is neither read, moved nor deleted, and nothing is created under `.local/runs/` for records. Detecting a duplicate Host registration of the same server
-([§7](#7-m2-design-inputs) item 11) is deferred to M4 and unresolved (the second-change disposition there).
+([§7](#7-m2-design-inputs) item 11) is deferred to M4 and unresolved (the second-change disposition there). "Settings valid" is judged by the loader and origin proof of [§12.2](#122-settings-origin-and-format-selection); with a version 2 policy no record is read and the observation stays UNVERIFIED.
 
 ### 10.11 Local records and the Host smoke
 
@@ -507,11 +536,13 @@ ID" is the server ID of §11.6.
 - On each `run_code` that passes §11.9's Gateway checks, the Gateway starts the core once, as its child, from
   `<root>\target\x86_64-pc-windows-msvc\release\codemode.exe` (the canonical path, no link or reparse point on it, the
   same checks as for synth), with exactly one argument `relay`, cwd = that directory, environment cleared except
-  `SystemRoot`, stdin and stdout piped, stderr discarded. Neither process stays resident; a core serves one run and
-  exits.
+  `SystemRoot`, stdin and stdout piped, stderr discarded. Each core serves one run and exits. The Gateway may reuse
+  synth across requests. As described in [§10.6](#106-synthetic-server-child-supervision-and-the-downstream-connection),
+  `spawn.rs` creates each child suspended with an explicit list of its three standard handles and resumes it only
+  after the Job check passes.
 - The core is created after the Gateway's self-Job assignment ([§10.6](#106-synthetic-server-child-supervision-and-the-downstream-connection)),
-  so it is in that Job from creation. The self-Job keeps exactly `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` and no other
-  limit, so the core's outer Job, the launcher and the Worker nest under it unchanged. If the self-Job is not in place,
+  and must belong to that Job from creation. Its only limit is `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, so the core's
+  outer Job, the launcher and the Worker nest under it unchanged. If the self-Job is not in place,
   `run_code` is refused with `PolicyNotEnforceable` before any core starts. The Gateway never leaves, breaks away from
   or weakens an enclosing Job ([native-gate §2](native-gate.md#2-support-and-refusal)).
 - An elevated core demotes itself as before ([native-gate §3](native-gate.md#3-host-token)); the
@@ -526,7 +557,7 @@ ID" is the server ID of §11.6.
 ### 11.3 Relay frames, phases, handshake and versioning
 
 Each side defines these frames in its own code ([D-14](decisions.md#d-14) item 9): the core in `codemode-cli` with the protocol codec, the
-Gateway in `codemode-gateway` with serde. Shared golden vectors (§11.12) prove they agree. `relay_version` is 1.
+Gateway in `codemode-gateway` with serde. Shared golden vectors (§11.12) prove they agree. `relay_version` is 1. The relay writer and call-order rules are qualified by [§12.9](#129-ordering-writers-receipts-and-cancellation) for both settings versions.
 
 | Frame | Direction | Body |
 |---|---|---|
@@ -710,11 +741,33 @@ message kind was added; version 2 differs from version 1 only in bodies and chec
 |---|---|
 | `decide` denial, unknown reserved name | `not_dispatched`, `AuthorizationDenied` |
 | Sends exhausted, closed latch, synth start or negotiation failure, deadline before send | `not_dispatched`, `ResourceLimitExceeded` (`limit: downstream_sends`), `ServerUnavailable`, `ProtocolError` or `Timeout` |
-| Complete tool result | `response_received` with the result, JSON-equal except `resultType` removed |
+| Complete tool result the core can carry | `response_received` with the result, JSON-equal except `resultType` removed |
+| Complete tool result the core cannot carry (below) | `response_received` with `error` `UnsupportedFeature`, no result |
 | Forged origin key; additional-input, task or undecodable reply | `response_received` with `error` `ProtocolError` or `UnsupportedFeature` |
 | Downstream JSON-RPC error | `response_received` with `rpc_error`: same code, message `downstream error`, no `data` |
 | After send start: deadline, receive cap, I/O violation or exit, `tools/list_changed` | `outcome_unknown` with `Timeout`, `ResourceLimitExceeded` (`limit: downstream_receive_bytes`), `ProtocolError` or `ServerUnavailable`, or `MetadataChanged`; a cancel notification goes to synth first when open |
 | Host cancellation or shutdown during a call | No `tool_result`; the Gateway sends `cancel` and the core records `cancel_requested` |
+
+- A complete reply the core cannot carry. After the forged-origin check and before the reply is relayed, the Gateway
+  checks the JSON that the relay would send (the typed result serialized with `resultType` removed). A reply that fails
+  the check becomes that call's `response_received` with `error` `UnsupportedFeature` and the usual fixed message, and
+  nothing of it is relayed. The run continues as for any per-call error, with no relay violation, no `cancel{violation}` and
+  no ledger change beyond the call's own state. The check mirrors what the core's parsers refuse, in three rules.
+  1. The member set is closed to `content`, `structuredContent`, `isError` and `_meta`, with `isError` a boolean and
+     `_meta` an object when present. The validator is a pure function over a `serde_json::Value`, and this rule is
+     tested at that raw-JSON seam. On the integration path rmcp's typed result has already dropped any unknown
+     top-level member of the downstream reply, and its serialization emits only these four, so the rule is the mirror of
+     the core's parser and fails closed should a later rmcp version serialize another member. It does not reject an
+     unknown member of the raw downstream reply, which would need interception before rmcp's typing.
+  2. `content` passes the closed block union of §11.4: required
+     strings, image and audio `data` in standard base64 with padding, and exactly one of `text` or `blob` for an
+     embedded resource.
+  3. The result, counting the result object itself as 1 and every nested array or object as one more, is at most 29
+     containers deep. The core's parser allows 32 containers per frame, the relay frame wraps the result in 2 and the
+     Worker ToolResult envelope in 3, so the Worker path (32 - 3 = 29) binds first. A result at depth 30 would pass the
+     relay parse and fail when the core encodes it for the Worker. The walk is iterative. Size is not part of this rule,
+     because the 1 MiB response cap sits below the relay frame cap.
+  A reply the core can carry is relayed unchanged.
 
 - Accounting, all in the one run: every discovery invocation is one core ToolCall (local and refused ones included);
   every downstream tools/list page and tools/call is one of the run's 32 downstream sends at send start; every
@@ -798,7 +851,7 @@ Values are those of [§3](#3-budgets), [ipc-protocol §3](ipc-protocol.md#3-p0-l
 ### 11.9 The `run_code` Host result
 
 - Gateway checks before any core start: the §11.4 schema of [§10.4](#104-tools-per-mode)
-  (`code` a string, optional `input`), the input cap, and the self-Job (§11.2). Their refusals are
+  (`code` a string, optional `input`), the input cap, the self-Job (§11.2) and, under a version 2 policy, the local `run-fixed` grant ([§12.5](#125-the-decision)). Their refusals are
   the §10.8 Gateway results `{"codemode": {"error": <code>}}` with no `run` object.
 - With a `result` frame, `run` is `{run_id, status, cleanup, error?, calls}`: `error` is the ExecutionResult error
   (`{code, stage, message, limit?}`), and each `calls` entry is the core's `{call_id, state, rpc_error_code?, error?}`
@@ -819,7 +872,9 @@ Values are those of [§3](#3-budgets), [ipc-protocol §3](ipc-protocol.md#3-p0-l
   `host_response_bytes`, and the same `run` without value or content; a completed run keeps `run.error` absent. All blocks of the §11.4 union are expressible in both Host revisions; `structuredContent` is always an object.
 - Relay without a `result`: in the pre-run phase (§11.3), `VerificationFailed`; in the active phase, `CleanupFailed`,
   even if no Worker was created (the Gateway cannot tell). Neither has a `run` object. The persistent refusal comes from
-  the core's run lock (§11.10), which exists exactly when a Worker may have been created.
+  the core's run lock (§11.10). It is written before backend entry and removed again after `verified` or on a proven
+  non-entry, so it normally stays only when a Worker may have been created. It can also stay without a Worker, when the
+  core dies between the write and the backend call or a removal fails, and only the owner recovery clears it.
 - The Gateway closed code list ([§10.8](#108-results-errors-and-effect-state)) adds, for
   `run_code` only: `UnsupportedHost`, `MissingCapability`, `PolicyNotEnforceable`, `IsolationSetupFailed`,
   `VerificationFailed`, `WorkerTerminated`, `CleanupFailed`, `RuntimeError` and `Cancelled`, each with a fixed
@@ -837,12 +892,21 @@ refusal rule ([native-gate §9](native-gate.md#9-implementation-and-preservation
   creation time as its bound identity, no path, account or SID, synced) after the latch check, probe and prepare and before `spawn`, the first
   point at which a Worker may exist. If it cannot write it, the run is refused before Worker creation with
   `CleanupFailed`, stage `Prepared`.
-- Clearing: only the core that wrote it, and only after the run's cleanup verdict is `verified` and the existing lock
-  rules (`record_latch`, the CTRL_CLOSE close lock) have run. A non-verified verdict appends to the main lock as for any run
-  and leaves the run lock; a failed deletion leaves it. Otherwise only the owner deletes it, by the recovery procedure
-  below.
+- Clearing: only the core that wrote it, for its own run, and only in one of two cases. The first is after the run's
+  cleanup verdict is `verified` and the existing lock rules (`record_latch`, the CTRL_CLOSE close lock) have run. After
+  backend entry, a verdict that is not `verified` leaves the run lock, and the existing rules decide what is appended
+  to the main lock. The second is when the Sandbox
+  reports that backend entry was not reached. Its per-call flag `backend_entered` is false, because `spawn` returned
+  before the statement that sets the flag immediately before the call of `Backend::spawn_fixed_worker`. The core then
+  removes the lock after the refusal is recorded. Only that flag proves non-entry. An error stage, an error code, a
+  recorded stop cause or the absence of a Worker is never evidence. This is a named deletion exception and not a `verified` verdict. The returned
+  cleanup stays `Unknown`, every Host-visible field of the refusal is unchanged, and `verified` keeps meaning that
+  reclamation of a created Worker was observed. A failed deletion leaves the lock. Otherwise only the owner deletes it,
+  by the recovery procedure below.
 - What remains: Gateway death, core death and core termination at the backstop leave the run lock whenever a Worker
-  may have existed. Every later relay run, `codemode run-code`, conformance call and lifecycle-fault Host then refuses
+  may have existed. The lock can also stay without a Worker, when the core dies after writing it and before the backend
+  call, or when a removal fails. While that lock remains, each later relay run, `codemode run-code`, conformance
+  call and lifecycle-fault Host that sees it refuses
   with `CleanupFailed` before the probe, and doctor reports it. If the core dies before writing it, no Worker existed.
 - Limit: while a relay run's lock exists, a run from another Gateway or from `codemode run-code` on the same root whose
   latch check observes the file is refused with `CleanupFailed`, since a live run's lock cannot be told from a dead
@@ -852,13 +916,18 @@ refusal rule ([native-gate §9](native-gate.md#9-implementation-and-preservation
   its C-17 behavior when no lock is present.
 
 **Owner recovery of a run lock** (owner only; native-gate §9 states it next to the exception, and both READMEs repeat
-it). Nothing in the product or tests deletes a run lock except its own core after `verified`.
+it). Nothing in the product or tests deletes a run lock except its own core, after `verified` or after the Sandbox
+reports that backend entry was not reached.
 
 1. Quiesce the root: end the Host sessions whose Gateway serves it and start no `codemode` command there; check
-   `jobrun --list` and the process list for that root's `codemode` and `codemode-gateway` processes.
+   `tether --list` with the root as its directory and the process list for that root's `codemode` and
+   `codemode-gateway` processes.
 2. Identify the owner: run `codemode doctor --json`, which reports each run lock as `live` (a process with the lock's process
-   ID and creation time exists), `ended` (none does, and the lookup succeeded) or `unproven` (a malformed or unreadable
-   line, a lookup error, or anything else). doctor never deletes.
+   ID and creation time exists), `ended` (none does, and the lookup succeeded) or `unproven` (anything else).
+   doctor reads the lock text and lists the lock, matching the `cleanup-uncertain.relay-` prefix without regard to case.
+   `relay_owner_state` then parses the name's suffix first, before it examines the supplied line or looks up the process.
+   A suffix that is not exactly 32 lowercase hex digits is `unproven`, as are a malformed or unreadable line, a line whose
+   ID differs from the suffix, and a lookup error. doctor never deletes.
 3. Establish that the task-owned descendants ended: the launcher and Worker live in the core's kill-on-close outer Job,
    so an `ended` core leaves none by contract; the owner confirms with a `residue-snapshot.ps1` observation compared
    with the last snapshot before the run when one exists, reading every read failure as unproven, not as clean.
@@ -925,3 +994,170 @@ Downstream unknown states stay `outcome_unknown` without retry in every row.
 - The vectors README records the SHA-256 of each approved file; changed and new files need the owner's approval before any test
   reads them, as [§10.9](#109-mcp-generations-and-golden-vectors) requires; the 25 changed and new vector files of the second change were approved
   on 2026-12-11.
+
+## 12. M3: exact synthetic authorization contract
+
+This section is the binding contract of the M3 change for synthetic data only: a common settings-origin proof, a strict settings version 2 with exact synthetic grants, one typed permission decision at every effect boundary, and the ordering of sends, receipts and cancellation. It settles the synthetic part of the [§2](#2-server-registration-and-authorization) intersection rule and the N-10 inputs of §8. It grants no real connection, account, credential, target or execution scope: real servers, authentication and the M4 policy stay design input. It records no result. [N-10](#n-10) stays unproved until each row of [conformance §8](conformance.md#8-n-10-synthetic-authorization-matrix) is met with its own independent evidence.
+
+### 12.1 Scope, precedence and versions
+
+- Precedence: where this section and §10 or §11 differ, this section binds. That covers the settings-origin proof (§12.2), v2 policy (§12.3–§12.5) and the send, receipt, cancellation and publication ordering of §12.9, which applies to both settings versions. Everything else in §10 and §11 stands for v1 unchanged, with its caps, error forms, fixed fixtures and golden vectors. The settings version is independent of the two MCP revisions of §10.9, and neither selects the other.
+- Unchanged by M3: the standalone Mock Broker, the relay and IPC wire contracts, the core's fixture list and validation, the Worker, the synth catalog and executable, the Job, the executable layout, the fixed mode of a profile and the local records format.
+- The only settings versions are 1 and 2. A profile is one trusted mode decision for one Host ([D-13](decisions.md#d-13) item 3). Mode, expected Host and the selected policy are frozen before any stdio is read and never change in a process.
+
+### 12.2 Settings origin and format selection
+
+- Commands: exactly `codemode-gateway serve --profile NAME` and `codemode-gateway doctor --profile NAME`, as in §10.3. No other launch form, argument, environment variable, working directory, second file, project content, tool output or `serverInfo` selects a policy or a version. No input on stdio can select another profile.
+- Order, for both commands and both versions:
+  1. Establish the origin **before reading a selector**: starting from the running executable (§10.2), hold the directory chain and the settings file under the proof below. Missing, ambiguous or conflicting proof refuses both versions before any settings byte is interpreted and before any peer starts.
+  2. Read one bounded snapshot (at most 64 KiB, with a one-byte oversize probe) from the same held handle, then verify again that identities, content-change facts, owners and permissions are unchanged. On any change discard the snapshot without inspecting its version.
+  3. Parse the original bytes once with the strict visitor (UTF-8, one complete object, exact fields and types, unique decoded names at every depth) and select exactly one schema by the required top-level integer `version`: 1 or 2. A signed, fractional, exponential, string, Boolean or null selector, any other number or a missing selector refuses the start. No loader retries after an error.
+- Proof as implemented (static review of the current code; each failure is a fixed, data-free refusal):
+  - The path is an absolute drive-letter path of at most 64 levels without alternate-stream syntax, on a fixed local NTFS volume. Every component is on that one volume. Network, removable, UNC and other file systems are refused.
+  - Every component is opened read-only, without inheritance and without following a reparse point (a link is `SettingsLink`). A handle must report a disk object that is not delete-pending, whose final path name equals the expected path and whose file ID is nonzero. The settings file must be a regular file with exactly one link. Directories are held so that they cannot be deleted or renamed during the check; the file is also held against other writers.
+  - Owner: the settings file and its directory must belong to the current user. Every other directory must belong to the current user, SYSTEM, built-in Administrators or the operating-system installer service. Principals are compared by exact SID, with no group expansion.
+  - Permissions: the DACL must be present and valid, with at most 4096 entries, all plain allow or deny entries. An allow entry for any other principal is accepted only for read and execute rights, or for create-file and append on ancestor directories above the settings and image directories, or when it is inherit-only. Delete, delete-child, attribute writes, ownership and permission changes, or any other right for an untrusted principal, refuse the proof.
+  - The same facts are compared again after the read. A failed comparison never reaches version selection.
+- A missing, unsupported or unprovable object is `SettingsOrigin` ("cannot verify settings origin"; a missing path is `SettingsMissing`). This stricter common check can refuse a location the M2 loader accepted. That is a refusal of both versions; never retry, never adjust permissions and never fall back.
+- The trusted operator and system administrators are outside the adversary model. The proof is a point-in-time check of the objects held. It does not detect a change made after it by a principal that is trusted, and it does not authenticate any caller.
+- All profiles and registrations, selected or not, are validated before an immutable process snapshot is built. A change needs a deliberate new launch. No file watcher, reload or merged source exists. Editing the file does not revoke a running snapshot; to withdraw a profile, stop its session and start a new process.
+- `doctor` uses the same loader and proof, never launches a peer, never authenticates, issues no grant and prints no list, argument, target, object identity or proof material. With a v2 snapshot it reads no historical record: the observation of §10.10 stays UNVERIFIED and no record is counted, because a record says nothing about a v2 policy.
+
+### 12.3 Version 1 compatibility and version 2
+
+- **Version 1** keeps the exact schema of §10.2, the fixed `synth` catalog of §10.6, object arguments, tool behavior and wire behavior. It runs as a distinct compatibility policy inside the same decision engine: only explicitly registered pairs are effective, bounded by the compiled catalog. It cannot mint a v2 operation, supply a default to v2, authorize a real action or turn a v1 list into a v2 grant. The schema, catalog, argument behavior and caps stay as in M2, but it is subject to the common origin proof of §12.2 and the common ordering rules of §12.9.
+- **Version 2** is selected only by the file. Missing, ambiguous, malformed, unreadable, unsupported or failed v2 settings prevent startup. Parsing is never retried as v1, and nothing is inherited from a v1 list. A later explicit v1 selection in a new process is a new compatibility session. There is no downgrade within a session.
+- A v2 file has exactly the five members shown. This minimal example is synthetic illustration only and is never installed by the product:
+
+```json
+{
+  "version": 2,
+  "user": ["echo-found"],
+  "hosts": {"codex": [], "claude-code": ["echo-found"]},
+  "profiles": {"example-h": {"host": "claude-code", "mode": "H", "record": false, "allow": ["echo-found"]}},
+  "servers": [{"server_id": "synth", "allow": ["echo-found"]}]
+}
+```
+
+- Grammar. A name matches `[a-z0-9-]{1,32}`. `user` is the operator ceiling. `hosts` has exactly the keys `codex` and `claude-code`, each present even when its list is empty. `profiles` is a nonempty map whose entries have exactly `host`, `mode` (G or H), `record` (Boolean) and `allow`. `servers` is empty or holds one entry with exactly `server_id` equal to `synth` and `allow`. A missing required list is not an empty list; an empty list grants nothing at its layer.
+- Grants are arrays of distinct strings from this closed table. Each ID binds one immutable tuple of server, tool, complete arguments and meaning:
+
+| Grant | Server and tool | Complete allowed arguments | Semantic target |
+|---|---|---|---|
+| `run-fixed` | Local G entry `run_code` | The bounded request of §11.9 | Submission to the core for its own fixture validation only |
+| `echo-synthetic` | `synth/echo` | `{"message":"synthetic"}` | One fixed echo value |
+| `echo-found` | `synth/echo` | `{"message":"found"}` | The other fixed echo value |
+| `slow-empty` | `synth/slow` | `{}` | The bounded-delay fixture of §10.6 |
+
+- `run-fixed` is valid only in `user`, either Host list and G profile lists; it is invalid in a server list or an H profile list. Unknown grants, wildcards, aliases, extra fields, duplicate names or items, other servers, executable paths, flags, environment maps, endpoint or redirect fields, authentication material and the reserved discovery ID invalidate the whole file. Identifiers and decoded values compare by exact UTF-8 string equality.
+- The two echo messages match the existing `g-echo` and `g-discover` fixtures. Neither downstream tool addresses a file, remote resource or account. Arbitrary strings, alternate keys and extra members are never accepted. Absent H arguments become the empty object only where M2 already supplies that default; an explicit null is invalid.
+
+### 12.4 Launch trust, profile and hint authority
+
+- The trusted operator fixes the executable, the argument vector including the one profile name and both stdio endpoints in user-controlled launch settings. A profile selects a preapproved entry. Neither a profile name, a client name, a version nor a matching hint authenticates a caller, and a party that controls the launch as the same user can select any other configured profile. No separation from such a party is claimed.
+- A project-controlled launch (a project-selected argument, an unknown source or an unverified endpoint) is ineligible for deployment and for N-10 profile-isolation evidence. Provenance is never inferred from argv; launch control is recorded separately in the evidence ([conformance §8](conformance.md#8-n-10-synthetic-authorization-matrix)).
+- Hints keep the rules of §10.3: a definite environment contradiction refuses the start, an expected Host name is checked wherever the negotiated generation carries it on every request, missing required identity is refused, and optional unknown hints proceed as UNVERIFIED with no new grant. Client metadata, application versions, script approval, a discovered tool, earlier output and an announcement never authorize a later call.
+
+### 12.5 The decision
+
+- One policy function decides on typed operation inputs and an immutable session. The selected profile, Host, mode, protocol context, server binding, connection generation, current request and optional run identity stay inside the Gateway. No permission flag, rule string, SDK metadata or cancellation identity supplied by a peer is an authority.
+- In v2 the effective set is the intersection on **complete grant IDs**: the user list, the selected Host list, the selected profile list and, for downstream grants, the registered server list; then the named tool and its exact arguments and target semantics must match that one tuple. `run-fixed` is local: it has no server layer and exists only in mode G. A session can narrow further (route, budget, termination, invalidation, run state). Intersect before projecting to a server, tool name or schema. Example: a user list that allows only `echo-found` and a Host list that allows only `echo-synthetic` intersect to the empty set although both mention `echo`. An argument cannot restore a missing grant, and a name from one layer is never combined with a target from another.
+- The same decision covers admission, startup eligibility, negotiation, simulated authentication, list pages, visibility, definitions, invocation and owned cancellation. Policies are never united across Hosts, sessions, servers, accounts, targets or operations; a denial at any required layer wins. An empty intersection creates no start, no list and no downstream traffic. Read-only annotations, descriptions, a Host permission prompt, a server's claimed name, a previous response and the core's announced pair list add no authority.
+- **Local run grant.** The G entry `run_code` needs `run-fixed` at the user, selected Host and G profile layers. It authorizes only submitting the bounded §11.9 input to the core **for validation**. It cannot permit a server start, discovery, a tool effect or broader code. A well-formed v2 G request without it ends with `AuthorizationDenied` before core creation and has no `run` object. With the grant, or in v1, only the core decides fixture membership: a well-formed in-limit unlisted input reaches one core unchanged and returns `rejected`, `InvalidRequest`, stage `Validated`, with no latch, probe, preparation, Worker or synth effect. The hash allowlist is never copied into the Gateway and local admission is never execution permission. With the grant but no effective downstream grant only the two reserved discovery pairs are announced and no downstream permission exists.
+- **Identity.** The shipped Gateway has no credentials, accounts, tenants or audiences. For tests only, a typed supplier inside the test build binds one principal, tenant, server, audience, tool, operation, target identity and generation together; a distinct server with the same tool name, or a mismatched or missing proof, cannot consume a decision. These labels are closed in-memory values, are excluded from production inputs and shipped builds, and prove the policy contract, not a real server's path, OAuth or account enforcement. An unverifiable real tool stays excluded.
+- **Target.** A simulated target is an immutable identity plus generation. A decision authorizes and consumes the same binding; a changed identity, link, alias, case ambiguity, unexpected destination or unavailable inspection withholds the effect. A lexical match or a later return to the same name never suffices.
+
+### 12.6 Routes and effect boundaries
+
+Each row needs its decision before its effect, and an expected denial alone never proves a working path: the positive counterpart runs through the same route.
+
+| Operation | Required decision before effect | Observable |
+|---|---|---|
+| Registration and profile | Origin, strict settings, profile, mode and hint checks | Refusal before any child, negotiation or tool traffic |
+| Start or reuse synth | At least one effective downstream grant, valid launch binding, live scope and Job | At most one launch per process, no retry after a failure. A run grant alone never starts synth |
+| Negotiate | The startup decision, permitted phase, live deadline and budget | Each attempt is accounted; negotiation never changes policy |
+| Authenticate | No credentials exist; test identities follow §12.5 | No authentication exchange in the shipped Gateway |
+| G public list | Fixed G surface | Exactly the three wrappers of §10.4; listing grants no right to invoke |
+| G search, H list | Effective server before every page, then effective tool and compatible presentation | An empty projection means no start, list or call; no hidden entry, count, cursor or schema |
+| G definition | Authorized pair before metadata lookup, and the same projection at publication | Denied or unknown gives the existing indistinguishable denial, no metadata send on a policy denial |
+| G run entry | Local grant (v2), fixed mode, original input, Job and readiness | Denial gives `AuthorizationDenied` with no core |
+| Core create, resume, first `run` handoff | The same G permission, run owner, stop and deadline, rechecked at each §12.9 boundary | Creates, resumes, handed-off bytes and waits are counted independently |
+| Announce to core | Unique effective downstream pairs, then the two reserved discovery pairs | No grant IDs or labels on the wire; an announcement is no authority |
+| In-code discovery | Current owned run, reserved pair, same search or definition decision | Existing discovery mapping and accounting of §11.6; unknown reserved names never dispatch |
+| Relayed tool | Current owned run and call, exact effective tuple and arguments | Denial before send is `not_dispatched` with `AuthorizationDenied`; a pair blocked in the core is never forwarded |
+| H direct call | The exact H name mapped to the registered pair, live session, matching tuple and arguments | An unauthorized well-formed request and an unknown tool give the same `-32602` unknown-tool error, with no downstream effect |
+| Final send or cancel | §12.9, including inside the asynchronous writer | No duplicate effect, stale owner or new authority at the queue boundary |
+| Publish a result | The same owner and the §12.9 final check at the Host or relay writer | An unpublished success can be suppressed or replaced; a committed frame is never retracted |
+| Resources, prompts, unknown methods | Existing non-support | No capability advertised, no forwarding |
+
+- Strict decoding of the original bytes applies to v2 settings and to authorization-bearing Host, relay and synth messages, including nested duplicate decoded names; ambiguity is rejected before conversion to a map. A malformed Host envelope follows the existing guard path, a malformed relay frame is a relay violation, and a malformed downstream line closes the connection and keeps any send already started. A malformed argument is distinct from an unauthorized well-formed operation. For H, a structurally invalid argument keeps the existing invalid-argument error and a valid object that does not match the permitted tuple is a policy denial. Raw byte, depth and admission limits apply to the original messages. No peer scope marker survives ingress. v1 keeps its M2 wire behavior.
+
+### 12.7 Catalog, projection and metadata
+
+- The reviewed executable and the compiled catalog define meanings. In v2 a list can only subtract. Validate the authorized subset against the reviewed synth schema, reject duplicate returned identities across pages, and never read annotations, result links or text as destinations. Authorize each bounded continuation separately and filter before matching, counting, sorting or building a cursor. Keep the page size of 20 and the private zero-TTL hints, and cache nothing across requests.
+- Publish only the permitted projection from the fixed compiled descriptor of each eligible entry. For `echo` constrain the input schema to one required string `message` whose enumerated values are the currently allowed ones in stable order, with no extra properties. For `slow` require an empty object. Generate TS only from the projected schema under the original caps. Do not expose, search or incorporate unrelated untrusted metadata. H name encoding, metadata sanitation and per-generation result handling are unchanged.
+- A direct H or relay call acquires no permission from a list and needs no prior lookup; its authority is the fixed reviewed binding and the current exact decision.
+- In v2 a catalog mismatch for an effective entry, a duplicate identity, a tools change or an uncertain binding stops new sends on that binding and invalidates pending metadata, latched for the life of the process. A definition missing from the returned catalog keeps the existing `AuthorizationDenied` result and its permitted metadata sends still count. Stale metadata is never published, and nothing is rediscovered, restarted or retried. A tools change uses the existing `MetadataChanged` outcome. In v1 a `tools/list_changed` notification invalidates only the affected request and its pending publication, and a later independently authorized request may reuse an intact connection. An idle notification grants nothing. A new session must establish a binding from scratch; no mode-driven list change exists.
+
+### 12.8 Child launch and image proof
+
+- Both versions keep the launcher contract of §10.6 and the core boundary of §11.2: one fixed synth executable without arguments, the minimal environment and the exact handle list, created suspended, checked against the Job, then resumed. Nothing from settings, protocol input or test metadata names an executable, and nothing changes permissions or elevates.
+- Version 2 additionally proves the fixed image of **both** the core and synth with the object proof of §12.2 (read-only, non-inheritable handles, pinned ancestors, no reparse points, single link, final path, volume and file ID, owner and permissions). The image is held through suspended creation, the actual suspended process image name is compared to the held object's final native path and not to a second lookup, and the held facts are verified once more before resume. A discrepancy before create gives zero launches; a failed proof after create gives zero resumes and zero peer messages. Termination requests and observed exits are recorded separately, and the retained startup slots of §10.6 keep their meaning.
+- The proof establishes local launch identity only. It does not sandbox synth, and v1 launches are unchanged.
+
+### 12.9 Ordering, writers, receipts and cancellation
+
+These rules apply to both settings versions. The v1 tool contract and budgets are unchanged.
+
+- **Decision binding.** Keep a small single-use decision for the exact next work message, bound to the method, normalized arguments or list cursor, policy, Host and route, connection generation, scope serial, optional run and relay call, and the expected operation. Rights are never attached to a bare request ID or user metadata, internal correlation data is stripped before sending, and a stale, repeated or mismatched binding cannot substitute another owner. Revocation means binding invalidation, scope abandonment or termination; editing the file revokes nothing in a running snapshot.
+- **Where work starts.** Validate input, operation, profile, mode and budget before lazy startup; a refusal there creates no child or protocol message. Consult stop state at each boundary even before a handler runs, and recheck owner, authority, invalidation, time and budget after every wait. Use one ordering per competing decision and effect, add no await or queue hop after the final check and never hold a synchronous lock across an await. A blocked writer must not delay a stop decision.
+- **Children.** Check before each suspended create and again before each resume, bound to the selected profile, current request, run or startup owner, and approved image. A stop that wins before create means zero creates. After create and before resume, never resume or send: terminate and observe the child under §10.6 and keep its slot if the exit is uncertain. A failed synth start closes the latch.
+- **What the Windows writer knows.** The pinned adapter can copy bytes and schedule a blocking write before it returns a positive count. Decide at the last point where the Gateway can still withhold the bytes and keep these observations apart:
+
+| Observation | Meaning |
+|---|---|
+| First nonempty write poll | One attempted write. A pending poll adds no bytes from that buffer |
+| Positive write return | Irrevocable handoff of that prefix to the adapter; advance the offset once |
+| Successful flush after full handoff | Completion reported by the adapter for that frame |
+| Matching raw reply or independent test receipt | Separate evidence of the peer's behavior |
+
+  Bytes already handed off may reach the pipe after a stop. A later pending poll or a dropped future cannot recall them or prove a handle closed, so physical delivery, non-delivery, EOF and child exit are never inferred from a poll, flush, drop or cancel. After a stop submit no further work bytes. Keep one bounded writer owner per child kind until its pending writes settle; a closed binding rejects new work at once; a failed or unobserved drain forbids binding reuse; while an earlier writer may still hold pending bytes refuse another start of that kind (`VerificationFailed` for the core, `ServerUnavailable` for synth). Do not accumulate orphan tasks or wait past the existing shutdown bounds.
+
+- **Core transport.** Resume, valid `hello` and the queued `run` are pre-run. Recheck the G decision, run owner, stop, deadline and frozen frame at the relay writer, ordered with the poll and progress update. With proven zero handoff of `run` a stop, expiry or failure discards the frame: after resume terminate and observe the core under the pre-run rules, with zero `run` bytes and zero relay cancels. The first handoff, even of one length-prefix byte, makes the run active, and uncertain progress counts as active. If a stop wins before full handoff, withhold the rest and request closure of relay input without depending on immediate EOF, never splicing a cancel behind an incomplete frame. After full handoff let the pending flush finish and send the one applicable cancel in order on a usable relay. In every active case the possible-Worker assumption, process supervision, wait and §11.8 backstop remain, with no early kill, replay or reset.
+- **Relay call order.** Keep the one-call rule of [D-14](decisions.md#d-14) distinct from admission, receipt and publication. Require a fully handed-off `run` and the §11.3 frame order before `started` or bridge work. Reserve the bridge slot at ingress of the first valid `tool_call` and keep it through dispatch, enqueue and partial publication until the last byte of that `tool_result` is irrevocably handed off; flush observation does not hold it. A second call before that point is a relay violation even with a larger ID: never start it, abandon pending work and follow §11.3 with `VerificationFailed` and the one `cancel{violation}` on a usable relay. An unpublished first result is discarded; a partially published one is finished within the existing bounds before the cancel. A stalled consumer cannot turn an early second call into a valid one, and a stopped or abandoned slot never passes to another call or run.
+- **Synth transport.** Prepare the complete bounded line with its delimiter, compare the actual message with the single-use decision at the final writer, and serialize that check, the first nonempty poll, accounting and progress with invalidation, stop and guard receipt.
+  - Before the first poll, loss of authority gives zero charges and zero handoff. The first poll counts as a §10.6 send start even when it is pending, zero or an error: bind the wire ID, consume the decision, charge once and reserve one cancellation for a tool call.
+  - If authority is lost after only pending polls and zero handoff is proved for the whole line, discard the line atomically, retire the ID, keep the charge and the conservative `outcome_unknown`, release the reservation once and send **no** cancel for an ID never handed off. This qualifies the cancel rule of §10.8. The connection stays framed; v1 allows a fresh request afterwards, v2 keeps its binding block after a tools change.
+  - A zero-byte completion on a nonempty write, an I/O error, uncertain progress, or interruption after a positive prefix closes the transport, with no refund, replay, following line or cancel; release the reservation once. A pending poll after a prefix is still partial.
+  - After full handoff an interrupted tool call owes one cancel against its original reservation on a usable channel, even after expiry or invalidation, after any pending flush. Drain and cancel share the existing bounded cancel window; a failed or stalled drain or a broken cancel closes the binding, and neither frame is replayed. Check session, connection, generation, operation, ID and reservation at the cancel writer; suppress duplicate, unknown or completed targets. The work deadline never revives work or erases the cancel obligation, and a waiting Host cancel frees its slot without a send.
+- **Receipts.** Keep a bounded receipt per session, connection generation, scope serial, operation, run and call, and wire ID. At the guard accept only a complete matching reply or error to a fully handed-off request within the receive cap and deadline, and record it before SDK decoding or waking the consumer. It survives abandonment and a failed flush until the operation settles. A negotiation, page or earlier call cannot supply a tool receipt, and the state is never reconstructed from aggregate sends or an SDK error.
+
+| First decisive event for a downstream tool call | H and G state | Consequence |
+|---|---|---|
+| Refusal or stop before send start | `not_dispatched` | Zero tool sends, no cancel |
+| Interruption after send start, before acceptance | `outcome_unknown` | No retry; a late reply is discarded without rewriting the state |
+| Complete accepted reply before interruption | `response_received` | No cancel for that call; the receipt survives consumer abandonment, decode or presentation failure, expiry and list changes |
+
+- **Which result to publish.** A live Host or relay owner may still receive a bounded terminal error after loss of downstream permission, a closed binding or an expired deadline: this needs the original owner, correlation, an open output route and the existing frame, byte and write limits, not a new synth grant.
+
+| Ordered event before publication | Disposition for that owner |
+|---|---|
+| Host cancel or session end, or an actual run stop for the relay | Suppress the unsent reply. Keep the ledger, run cleanup and the applicable stop path |
+| No accepted receipt when a downstream deadline, cap or tools change wins | `Timeout`, `ResourceLimitExceeded` or `MetadataChanged` |
+| No receipt when the synth pipe closes or its write or flush fails | `ServerUnavailable`; `ProtocolError` stays for incompatible negotiation or a separately classified refusal |
+| Complete tool receipt, then SDK timeout or closure before it delivers a variant (including closure from a failed flush) | `UnsupportedFeature` with `response_received` |
+| Complete tool receipt, then a delivered variant | The existing supported result, sanitized JSON-RPC error or fixed presentation error. Connection loss or a failed flush after delivery closes the binding for future work and does not retract the reply |
+| A tools change or cap trip after receipt, before SDK delivery or while success awaits publication | `MetadataChanged` or `ResourceLimitExceeded` ends that operation; `response_received` stays |
+| A discovery fetch loses its binding before publication | Discard stale metadata: `MetadataChanged`, `ServerUnavailable` or the classified fetch error; a metadata deadline gives `Timeout` |
+
+  The first classified error stands, but a later owner stop before publication still suppresses output. On simultaneous events keep tools change first, then limits, then the work timeout. A valid complete reply the SDK cannot decode keeps `UnsupportedFeature`. The work deadline governs acquisition and preparation and is never extended; once a result is prepared in time, the separate output budgets and publication checks govern delivery. For G a narrowed downstream deadline can produce a `Timeout` tool result while the relay is live. It is distinct from a run stop, the core's decision and the §11.8 backstop, and a per-call code is never promoted to a run error.
+
+- **Publication.** Guard receipt and publication are different decisions. Carry bounded ownership through the SDK and output queue to the actual Host writer, and through the relay queue to the `tool_result` writer. Check operation serial, binding generation, stop and invalidation at the first irrevocable handoff of that result, including a delimiter or frame prefix; a queued response, SDK completion or initial pending poll has published nothing. Never bind a stale response to a later use of a Host ID, keep downstream IDs unique for the process and keep no history of Host IDs.
+  - The first positive handoff commits the result; nothing later replaces it. A list change alone finishes the same frame within bounds. A Host cancel after commitment is a completed-request cancel, and session end stops Host output.
+  - For a user, deadline or shutdown stop during relay publication apply the active `run` rule: with a partial handoff withhold the rest, request closure of relay input and keep the active wait; with full handoff flush, then send the applicable cancel on the usable relay. A broken writer or uncertain progress closes the affected output without appending a frame. Never replay, expose a second result or assume complete reception, and free each admission slot once the handler and its output disposition have both settled.
+
+### 12.10 Limits and evidence
+
+- Caps and budgets are those of §10.7 and §11.8: one active request, 32 waiting, one owned downstream operation at a time, at most one synth connection and the 32-message downstream cap including reservations. Every discovery page is charged, and there is no separate authorization queue, nested quota, reset, definition cache across requests or lifetime history. Count all bytes before conversion so a budget failure never leaves partial success. No policy permits a retry of an unknown result.
+- No new production backend, endpoint, connection protocol, path tool or credential exists. Diagnostics, denials and records contain no argument, target, permission list, raw exception, identity label or path; test counters use closed categories. Nothing leaves the machine.
+- The evidence rows, commands and what each may and may not prove are in [conformance §8](conformance.md#8-n-10-synthetic-authorization-matrix). A fixture's own cap, a scripted peer, a simulator or a poll never proves OS behavior; a missing fixture, absent positive control, contradictory or uncertain observation or an unexercised mandatory path leaves the area BLOCKED. An expected `outcome_unknown` qualifies only with independent evidence of what the mock received and no retry. Evidence for one revision, profile, policy or launch record never stands in for another, and a pass of the synthetic rows authorizes neither a real connection nor M4: that needs a separately approved policy ([§2](#2-server-registration-and-authorization)).

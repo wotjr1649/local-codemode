@@ -1,5 +1,5 @@
 # N-09 host-nested(plan §4 B-05): 설치된 Host(Claude Code·Codex)의 셸에서 사용자가 직접 실행하는 고정 명령이다.
-# 하는 일: 상위 프로세스 계보와 각 프로세스의 Job 소속 여부를 기록하고, 고정 C-09 형식 명령 하나를 jobrun으로 실행한다.
+# What it does: records the parent process lineage and each process's Job membership, and runs one fixed C-09 form command under tether.
 # 하지 않는 일: 자격 증명 접근, Host 설정 변경, 인자로 받은 명령 실행. 인자는 받지 않는다.
 #Requires -Version 7
 Set-StrictMode -Version Latest
@@ -71,5 +71,5 @@ $mods = @((Get-Process -Id $PID).Modules | ForEach-Object { $_.ModuleName.ToLowe
 $modHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($mods -join "`n"))).ToLowerInvariant()
 [pscustomobject]@{ pwsh = "$($PSVersionTable.PSVersion)"; chain = $chain; modules = [pscustomobject]@{ count = $mods.Count; sha256 = $modHash } } | ConvertTo-Json -Compress -Depth 5
 $cmd = @('--timeout', '60', '--', 'target/x86_64-pc-windows-msvc/release/codemode.exe', 'conformance', '--case', 'host-nested', '--manifest', '.local/config/native-fixtures.json')
-& jobrun @cmd
+& tether @cmd
 exit $LASTEXITCODE

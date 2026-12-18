@@ -16,6 +16,7 @@ pub enum StartError {
     RootLink,
     SettingsMissing,
     SettingsLink,
+    SettingsOrigin,
     SettingsTooLarge,
     SettingsMalformed,
     SettingsDuplicate,
@@ -44,6 +45,9 @@ impl StartError {
             Self::SettingsLink => {
                 "codemode-gateway: .local/config/gateway.json or its directory is a link or reparse point; replace it with a plain file"
             }
+            Self::SettingsOrigin => {
+                "codemode-gateway: cannot verify settings origin. Use a private, operator-controlled local installation"
+            }
             Self::SettingsTooLarge => {
                 "codemode-gateway: gateway.json is larger than 64 KiB; shorten it"
             }
@@ -54,7 +58,7 @@ impl StartError {
                 "codemode-gateway: gateway.json has a duplicate key or entry; remove the duplicate"
             }
             Self::SettingsInvalid => {
-                "codemode-gateway: gateway.json does not match the version 1 schema; fix the file"
+                "codemode-gateway: gateway.json does not match the selected settings schema. Check the version and fields"
             }
             Self::HintContradiction => {
                 "codemode-gateway: profile mode G contradicts CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1; remove that variable from the shell environment or the Claude Code user settings, or change the profile to mode H"
@@ -257,6 +261,7 @@ mod tests {
             StartError::RootLink,
             StartError::SettingsMissing,
             StartError::SettingsLink,
+            StartError::SettingsOrigin,
             StartError::SettingsTooLarge,
             StartError::SettingsMalformed,
             StartError::SettingsDuplicate,

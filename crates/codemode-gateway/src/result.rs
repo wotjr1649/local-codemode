@@ -7,7 +7,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::downstream::{RequestScope, SendError};
-use crate::guard::RESPONSE_CAP;
+use crate::guard::{RESPONSE_CAP, RequestReceive, Trip};
 use crate::record::Code;
 
 /// The `_meta` key that marks a Gateway-originated result.
@@ -158,7 +158,7 @@ pub fn set_limit(result: &mut CallToolResult, kind: &str, observed: u64) {
 /// The limit detail of a downstream limit refusal: sends exhausted, or the receive cap with the bytes read.
 pub fn send_limit(error: &SendError, scope: &RequestScope<'_>) -> Option<(&'static str, u64)> {
     match error {
-        SendError::ResourceLimit { dispatched } if *dispatched && scope.over_receive_cap() => {
+        SendError::ResourceLimit { dispatched, .. } if *dispatched && scope.over_receive_cap() => {
             Some((DOWNSTREAM_RECEIVE_BYTES, scope.received()))
         }
         SendError::ResourceLimit { .. } => Some((DOWNSTREAM_SENDS, SENDS_OBSERVED)),
@@ -219,6 +219,49 @@ pub fn discovery_error(error: &SendError, scope: &RequestScope<'_>) -> CallToolR
     result
 }
 
+fn trip_code(trip: Trip) -> Code {
+    match trip {
+        Trip::MetadataChanged => Code::MetadataChanged,
+        Trip::Limit => Code::ResourceLimitExceeded,
+        Trip::Unavailable => Code::ServerUnavailable,
+    }
+}
+
+/// The Host line (no delimiter) that goes instead of a prepared tools/call success a tools change or a cap trip beat
+/// to its first byte: the classified result (with the received call's own state for an H call, and the limit detail
+/// of a limit).
+pub(crate) fn result_trip_line(
+    id: &Value,
+    modern_host: bool,
+    trip: Trip,
+    owner: &RequestReceive,
+    call_state: Option<&str>,
+) -> Vec<u8> {
+    let mut result = gateway_result(trip_code(trip), call_state);
+    // The limit detail belongs to G only; an H tools/call (it carries a call state) never has it.
+    if trip == Trip::Limit && call_state.is_none() {
+        let (kind, observed) = if owner.over_cap() {
+            (
+                DOWNSTREAM_RECEIVE_BYTES,
+                owner.bytes.load(std::sync::atomic::Ordering::Relaxed),
+            )
+        } else {
+            (DOWNSTREAM_SENDS, SENDS_OBSERVED)
+        };
+        set_limit(&mut result, kind, observed);
+    }
+    shape(&mut result, modern_host);
+    serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": id, "result": result})).unwrap_or_default()
+}
+
+/// As [`result_trip_line`] for an H tools/list: the Gateway JSON-RPC error.
+pub(crate) fn list_trip_line(id: &Value, trip: Trip) -> Vec<u8> {
+    serde_json::to_vec(
+        &json!({"jsonrpc": "2.0", "id": id, "error": gateway_rpc_error(trip_code(trip), None)}),
+    )
+    .unwrap_or_default()
+}
+
 /// A failed downstream tools/list behind an H tools/list.
 pub fn list_error(error: &SendError, modern_host: bool) -> ErrorData {
     match error {
@@ -265,6 +308,72 @@ pub fn error_code(error: &ErrorData) -> Option<Code> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// B3B-F6. A late limit replacement keeps the H/G distinction: no `codemode.limit` in H, the detail in G, in
+    /// both Host envelopes.
+    #[test]
+    fn a_late_limit_replacement_has_no_limit_detail_in_h_and_keeps_it_in_g() {
+        let owner = crate::guard::SynthState::new()
+            .begin_request(tokio::time::Instant::now() + std::time::Duration::from_secs(5));
+        owner.bytes.store(
+            crate::guard::REQUEST_RECEIVE_CAP + 1,
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        for modern in [false, true] {
+            let h: Value = serde_json::from_slice(&result_trip_line(
+                &json!(1),
+                modern,
+                Trip::Limit,
+                &owner,
+                Some(RESPONSE_RECEIVED),
+            ))
+            .unwrap();
+            let codemode = &h["result"]["structuredContent"]["codemode"];
+            assert_eq!(
+                codemode["error"],
+                json!("ResourceLimitExceeded"),
+                "{modern}"
+            );
+            assert_eq!(
+                codemode["call_state"],
+                json!("response_received"),
+                "{modern}"
+            );
+            assert!(codemode.get("limit").is_none(), "{modern}");
+            assert_eq!(h["result"].get("resultType").is_some(), modern, "{modern}");
+            let g: Value = serde_json::from_slice(&result_trip_line(
+                &json!(1),
+                modern,
+                Trip::Limit,
+                &owner,
+                None,
+            ))
+            .unwrap();
+            let codemode = &g["result"]["structuredContent"]["codemode"];
+            assert_eq!(
+                codemode["limit"]["kind"],
+                json!(DOWNSTREAM_RECEIVE_BYTES),
+                "{modern}"
+            );
+            assert!(codemode.get("call_state").is_none(), "{modern}");
+        }
+    }
+
+    #[test]
+    fn a_list_trip_line_is_the_classified_rpc_error_for_its_own_id() {
+        for (trip, code) in [
+            (Trip::MetadataChanged, Code::MetadataChanged),
+            (Trip::Limit, Code::ResourceLimitExceeded),
+        ] {
+            let line: Value = serde_json::from_slice(&list_trip_line(&json!("a"), trip)).unwrap();
+            assert_eq!(line["id"], json!("a"));
+            assert_eq!(line.get("result"), None);
+            assert_eq!(
+                line["error"]["data"]["codemode"]["error"],
+                json!(name(code))
+            );
+        }
+    }
 
     #[test]
     fn gateway_result_shape() {
@@ -323,14 +432,52 @@ mod tests {
                 OUTCOME_UNKNOWN,
             ),
             (
-                SendError::ResourceLimit { dispatched: true },
+                SendError::ResourceLimit {
+                    dispatched: true,
+                    received: false,
+                },
                 Code::ResourceLimitExceeded,
                 OUTCOME_UNKNOWN,
             ),
             (
-                SendError::MetadataChanged,
+                SendError::ResourceLimit {
+                    dispatched: false,
+                    received: false,
+                },
+                Code::ResourceLimitExceeded,
+                NOT_DISPATCHED,
+            ),
+            (
+                SendError::ResourceLimit {
+                    dispatched: true,
+                    received: true,
+                },
+                Code::ResourceLimitExceeded,
+                RESPONSE_RECEIVED,
+            ),
+            (
+                SendError::MetadataChanged {
+                    dispatched: true,
+                    received: false,
+                },
                 Code::MetadataChanged,
                 OUTCOME_UNKNOWN,
+            ),
+            (
+                SendError::MetadataChanged {
+                    dispatched: false,
+                    received: false,
+                },
+                Code::MetadataChanged,
+                NOT_DISPATCHED,
+            ),
+            (
+                SendError::MetadataChanged {
+                    dispatched: true,
+                    received: true,
+                },
+                Code::MetadataChanged,
+                RESPONSE_RECEIVED,
             ),
             (SendError::Closed, Code::ServerUnavailable, OUTCOME_UNKNOWN),
             (

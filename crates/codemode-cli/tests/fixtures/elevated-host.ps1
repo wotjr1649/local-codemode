@@ -1,7 +1,7 @@
 # elevated-host(plan §4 B-05·B-06, §2-25 b): 소유자가 관리자(상승) 터미널에서 직접 실행하는 고정 명령이다.
-# 하는 일: 이 셸과 상위 프로세스의 토큰 모드(무결성·상승 여부·상승 종류·제한·AppContainer)를 기록하고, 고정 C-09 형식
-# 명령(case elevated-host, smoke 하나)을 jobrun으로 실행하는 동안 codemode.exe 사슬(상승 부모·강등한 자식 Host·launcher)의
-# 토큰 모드를 같은 방식으로 표본 기록한다. 기록은 .local/proofs/elevated-host/ 아래 파일 하나에만 쓴다.
+# What it does: records the token mode (integrity, elevation, elevation type, restriction, AppContainer) of this shell and its parent processes, and runs a fixed
+# C-09 form command (case elevated-host, one smoke) under tether while sampling the token mode of the codemode.exe chain (elevated parent, demoted
+# child Host, launcher) the same way. The record goes to one file under .local/proofs/elevated-host/ only.
 # 하지 않는 일: 자격 증명 접근, OS·Host 설정 변경, 인자로 받은 명령 실행, 콘솔 제어 이벤트 생성(GenerateConsoleCtrlEvent).
 # 인자는 받지 않는다. 상승 셸이 아니면 아무것도 실행하지 않고 끝난다.
 # 2단계(plan §2-26 a): 같은 상승 터미널에서 C-09 cancel-timeout을 실행하고, 첫 fixture cancel-timeout이 도는 동안
@@ -88,7 +88,7 @@ $sampler = Start-ThreadJob -ArgumentList $state, $TokenMode.ToString() -ScriptBl
 }
 $cmd = @('--timeout', '60', '--', 'target/x86_64-pc-windows-msvc/release/codemode.exe', 'conformance', '--case', 'elevated-host', '--manifest', '.local/config/native-fixtures.json')
 try {
-    $out = @(& jobrun @cmd)
+    $out = @(& tether @cmd)
     $code = $LASTEXITCODE
 } finally {
     $state.stop = $true
@@ -111,13 +111,13 @@ $out
 Write-Host "elevated-host record: $([IO.Path]::GetRelativePath($Root, $file))"
 # 2단계. 기대: host.cancel 사유 user, status cancelled, host.worker_exit 16, Verified 회수, 그 뒤 새 Worker 없음(남은 fixture는
 # blocked), 종료 코드 0xC000013A. deadline 전에 누르지 못해 timed_out이면 그 단계는 blocked이고 다시 한다.
-# 주의: jobrun이 Ctrl-C에 자기 Job을 끝내면 Host가 회수 전에 끝나 기대가 성립하지 않는다. 그 결과도 그대로 기록한다.
+# Note: if tether ends its own Job on Ctrl-C, the Host ends before reclamation and the expectation does not hold. Record that result as it is.
 # 보고서는 Ctrl-C로 셸 파이프라인이 멈춰도 남도록 파일로 바로 받고, 종료 기록은 finally에서 쓴다.
 $answer = Read-Host 'Ctrl-C step: press Enter to start cancel-timeout, then press Ctrl-C once within 5 seconds (type skip to end)'
 if ($answer -eq 'skip') { exit $code }
 $reportFile = Join-Path $dir "$stamp.cancel-timeout.report.json"
 $cancelArgs = @('--timeout', '180', '--', 'target/x86_64-pc-windows-msvc/release/codemode.exe', 'conformance', '--case', 'cancel-timeout', '--manifest', '.local/config/native-fixtures.json')
-$proc = Start-Process -FilePath 'jobrun' -ArgumentList $cancelArgs -NoNewWindow -PassThru -RedirectStandardOutput $reportFile
+$proc = Start-Process -FilePath 'tether' -ArgumentList $cancelArgs -NoNewWindow -PassThru -RedirectStandardOutput $reportFile
 try {
     $proc.WaitForExit()
 } finally {

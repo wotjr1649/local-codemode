@@ -5,6 +5,7 @@
 //! 지우고, Host는 CTRL_CLOSE로 쓴 자기 실행의 `cleanup-uncertain.close-<RUN_ID>`를 Verified 뒤에만 지운다(plan §2-26 a,
 //! sandbox `windows::control`).
 
+use codemode_protocol::RunId;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
@@ -103,6 +104,10 @@ pub fn relay_owner_state(
     text: &str,
     lookup: impl FnOnce(u32) -> io::Result<Option<u64>>,
 ) -> OwnerState {
+    // The suffix must be a run ID before anything else is read or looked up; doctor keeps listing such a lock.
+    if RunId::parse(run_id).is_err() {
+        return OwnerState::Unproven;
+    }
     let fields: Vec<&str> = text
         .strip_suffix('\n')
         .unwrap_or("\n")
@@ -401,6 +406,33 @@ pub mod tests {
                 "{bad:?}"
             );
         }
+    }
+
+    /// Finding 1: a lock-name suffix that is not a run ID is unproven, and the lookup is never consulted, even for an
+    /// otherwise valid line whose ID equals the suffix.
+    #[test]
+    fn relay_owner_state_refuses_a_malformed_suffix_before_lookup() {
+        let calls = std::cell::Cell::new(0);
+        for suffix in [
+            "bad",
+            "",
+            &RUN[..31],
+            &format!("{RUN}0"),
+            &RUN.replace('a', "A"),
+            &format!("{}g", &RUN[..31]),
+        ] {
+            let line = format!("{suffix}\tUnknown\t5\t1234\t5678\n");
+            let counted = |_| {
+                calls.set(calls.get() + 1);
+                Ok(None)
+            };
+            assert_eq!(
+                relay_owner_state(suffix, &line, counted),
+                OwnerState::Unproven,
+                "{suffix:?}"
+            );
+        }
+        assert_eq!(calls.get(), 0);
     }
 
     /// 주 잠금 덧붙이기가 성공한 뒤에만 표본 잠금을 지운다. 실패하면 아무것도 지우지 않는다.

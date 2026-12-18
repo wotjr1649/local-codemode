@@ -15,7 +15,7 @@ rmcp = { version = "=3.13.0", default-features = false, features = ["server", "t
 tokio = { version = "=1.54.1", default-features = false, features = ["rt", "io-std", "io-util", "process", "sync", "time", "macros"] }
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.157"
-windows = { version = "=0.101.0", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+windows = { version = "=0.101.0", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Threading"] }
 
 [workspace.lints.rust]
 unsafe_code = "deny"
@@ -45,3 +45,8 @@ tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true
+
+# Harness-free: the test re-runs its own executable as a single-threaded handle-scanning probe (AC-4).
+[[test]]
+name = "spawn_handles"
+harness = false

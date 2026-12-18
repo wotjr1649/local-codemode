@@ -15,20 +15,21 @@ use rmcp::model::{
     InitializeRequestParams, InitializeResult, ListToolsResult, PaginatedRequestParams,
     ProtocolVersion, ServerCapabilities, ServerConfig, ToolsCapability,
 };
-use rmcp::service::RequestContext;
+use rmcp::service::{RequestContext, ServerInitializeError};
 use rmcp::transport::async_rw::AsyncRwTransport;
 use rmcp::{RoleServer, ServerHandler, ServiceExt};
 use serde_json::{Value, json};
+use tokio::time::{Instant, timeout_at};
 
-use crate::broker::{Principal, Registration};
+use crate::broker::{Decision, Principal, Registration, Target, decide};
 use crate::budget;
-use crate::downstream::{Downstream, Launch, REVISIONS};
-use crate::guard::{Answer, HostGuard, HostHandle, LINE_CAP, Refusal, SessionEnd};
+use crate::downstream::{Downstream, KILL_WAIT, Launch, REVISIONS, RequestScope};
+use crate::guard::{Answer, HostGuard, HostHandle, LINE_CAP, Refusal, Replace, SessionEnd};
 use crate::job::JobProvider;
 use crate::record::{Code, JobResult, Method, Record, Revision};
 use crate::result::{self, NOT_DISPATCHED};
 use crate::run::{self, CoreLaunch, RunCtl, Stop};
-use crate::settings::{Mode, Profile, Settings};
+use crate::settings::{Mode, Profile};
 use crate::start::{HintResult, IdentityCheck, check_client_identity};
 use crate::tools;
 
@@ -47,6 +48,16 @@ pub const CALL_STATES: usize = 64;
 
 /// R6: at shutdown, waiting for a record write in progress and writing the final version share this budget.
 pub const RECORD_WAIT: Duration = Duration::from_secs(1);
+/// R6: the final stderr line and flushes get at most this long, the last stage of the shutdown (the executable's).
+pub const FLUSH_WAIT: Duration = Duration::from_secs(1);
+
+/// Where one stage of the shutdown ends: its own maximum from `now`, but never into the `later` time reserved for the
+/// stages after it, and so never past the one absolute `deadline` the whole shutdown shares. A stage whose time is
+/// already gone ends in the past: it is still initiated (a termination is requested) but waits for nothing, and expired
+/// time is never extended.
+pub fn stage_end(now: Instant, deadline: Instant, own: Duration, later: Duration) -> Instant {
+    (now + own).min(deadline.checked_sub(later).unwrap_or(now))
+}
 /// How long a change waits before the record writer looks for it.
 // shortcut: polling also catches producers that never pass through the Sink (guard -32601, late replies, synth
 // negotiation) at the cost of idle wakeups; switch to notifications from those producers if the wakeups matter.
@@ -66,6 +77,14 @@ pub fn reporting(mut publish: Publish, mut err: impl Write + Send + 'static) -> 
         }
         ok
     })
+}
+
+// Test-only capture of every H tools/call ending the Sink recorded on the current thread: the Host id and the terminal
+// call state. Nothing reads it in production (it is compiled out).
+#[cfg(test)]
+thread_local! {
+    static ENDED: std::cell::RefCell<Vec<(Value, &'static str)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// What one session observed, for the R11 record, and the in-process observation seam of the terminal `call_state`
@@ -92,6 +111,8 @@ impl Sink {
     }
 
     fn end_call(&self, id: Value, state: &'static str) {
+        #[cfg(test)]
+        ENDED.with(|e| e.borrow_mut().push((id.clone(), state)));
         let mut states = self.call_states.lock().unwrap_or_else(|e| e.into_inner());
         if states.len() == CALL_STATES {
             states.pop_front();
@@ -246,6 +267,15 @@ pub fn spawn_writer(
     (last, published)
 }
 
+/// [`run_until`]'s answer: how the session ended, the final record, the fixed R11 line still to print, and the one
+/// absolute end of the whole shutdown (the caller's final flush ends there at the latest).
+pub struct Finished {
+    pub end: SessionEnd,
+    pub record: Record,
+    pub line: Option<&'static str>,
+    pub deadline: Instant,
+}
+
 /// `serve` from the Job step (R6) on: one Host session over `input` and `output` through the guard, with record
 /// versions going to `publish` while it runs (None when the profile keeps no record), then synth killed through its
 /// handle (at most 1 s) and the final version published within [`RECORD_WAIT`]. Returns how the session ended, the
@@ -254,7 +284,7 @@ pub fn spawn_writer(
 /// `SelfJob` in the executable, a fake in tests.
 #[allow(clippy::too_many_arguments)]
 pub async fn run<R, W, S>(
-    settings: &Settings,
+    settings: impl Into<Registration>,
     name: &str,
     profile: Profile,
     hint: HintResult,
@@ -271,11 +301,50 @@ where
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
     S: std::future::Future<Output = ()>,
 {
+    let done = run_until(
+        settings, name, profile, hint, job, launch, core, publish, input, output, console,
+    )
+    .await;
+    (done.end, done.record, done.line)
+}
+
+/// [`run`] with its shutdown carried by one absolute deadline: the first accepted end event (the Host guard's own
+/// acceptance of the end, not a later observation of it) plus five seconds when no run was active, or the run's
+/// original backstop plus at most five seconds of cleanup when one was. The run's wait, synth's shutdown, the final
+/// record and the caller's flush each take their own maximum, never into the time the later stages need and never
+/// past that deadline.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_until<R, W, S>(
+    settings: impl Into<Registration>,
+    name: &str,
+    profile: Profile,
+    hint: HintResult,
+    job: Arc<dyn JobProvider + Send + Sync>,
+    launch: Launch,
+    core: CoreLaunch,
+    publish: Option<Publish>,
+    input: R,
+    output: W,
+    console: S,
+) -> Finished
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+    S: std::future::Future<Output = ()>,
+{
     let principal = Principal {
         mode: profile.mode,
         host: profile.host,
     };
-    let registration = Registration::from_settings(settings);
+    let registration = settings.into();
+    if !registration.matches_profile(name, profile) {
+        return Finished {
+            end: SessionEnd::RmcpClosed,
+            record: Record::new(name, profile.mode, hint, JobResult::Failed),
+            line: None,
+            deadline: Instant::now() + run::PRERUN_END,
+        };
+    }
     let downstream = Arc::new(Downstream::new(
         registration.clone(),
         principal,
@@ -290,7 +359,12 @@ where
     let sink = Sink::new(Record::new(name, profile.mode, hint, job_result));
     // Before the guard exists no producer has run: no request, guard answer, synth start or late reply.
     let baseline = sink.snapshot();
-    let guard = HostGuard::spawn(input, output, guard_answer(principal, sink.clone()));
+    let guard = HostGuard::for_policy(
+        input,
+        output,
+        guard_answer(principal, sink.clone()),
+        registration.v2(),
+    );
     let now = {
         let (sink, downstream, host) = (sink.clone(), downstream.clone(), guard.handle.clone());
         move || current(&sink, &downstream, &host)
@@ -316,14 +390,42 @@ where
         }
     };
     // m2-run-code R8: an active run gets cancel{shutdown} and is waited for until its backstop before synth goes.
-    gateway.end_run().await;
-    downstream.shutdown().await;
+    // One absolute deadline from the guard's own acceptance of the end carries every stage that follows.
+    let event = host.ended_at().unwrap_or_else(Instant::now);
+    let (record, line, deadline) = shut_down(&gateway, &downstream, event, writer, &now).await;
+    Finished {
+        end,
+        record,
+        line,
+        deadline,
+    }
+}
+
+/// The record writer's two ends: the channel for the final version and the answer whether it is published.
+pub type Writer = (mpsc::Sender<Record>, tokio::sync::oneshot::Receiver<bool>);
+
+/// Every stage after the session's end, in order, inside the one absolute deadline the active run's wait yields: the
+/// run's end, synth, the final record. Shared by [`run_until`] and the control that drives this very sequence.
+/// Returns the final record, the fixed line still to print and the deadline the caller's final flush must keep.
+pub(crate) async fn shut_down(
+    gateway: &Gateway,
+    downstream: &Downstream,
+    event: Instant,
+    writer: Option<Writer>,
+    now: &(impl Fn() -> Record + ?Sized),
+) -> (Record, Option<&'static str>, Instant) {
+    let deadline = gateway.end_run_by(event).await;
+    let later = RECORD_WAIT + FLUSH_WAIT;
+    downstream
+        .shutdown_until(stage_end(Instant::now(), deadline, KILL_WAIT * 2, later))
+        .await;
     let record = now();
     let line = match writer {
         None => None,
         Some((last, done)) => {
             let _ = last.send(record.clone());
-            let published = matches!(tokio::time::timeout(RECORD_WAIT, done).await, Ok(Ok(true)));
+            let until = stage_end(Instant::now(), deadline, RECORD_WAIT, FLUSH_WAIT);
+            let published = matches!(timeout_at(until, done).await, Ok(Ok(true)));
             if published {
                 None
             } else {
@@ -331,7 +433,48 @@ where
             }
         }
     };
-    (end, record, line)
+    (record, line, deadline)
+}
+
+/// How long the final flush may still be waited for at `now`: at most [`FLUSH_WAIT`] and never past the shutdown's
+/// one absolute `deadline`; an expired one leaves nothing to wait.
+pub fn flush_budget(deadline: Option<std::time::Instant>, now: std::time::Instant) -> Duration {
+    deadline.map_or(FLUSH_WAIT, |end| {
+        FLUSH_WAIT.min(end.saturating_duration_since(now))
+    })
+}
+
+/// Runs `flush` on its own thread (a Host that stops reading can leave a blocking write holding the stdout lock) and
+/// waits for it within [`flush_budget`], taken at the receive itself, after the thread exists: the time spent
+/// starting it is spent. The flush is started whatever time is left. True when it finished in time.
+pub fn flush_within(
+    deadline: Option<std::time::Instant>,
+    flush: impl FnOnce() + Send + 'static,
+) -> bool {
+    flush_via(
+        deadline,
+        move |done| {
+            thread::spawn(move || {
+                flush();
+                let _ = done.send(());
+            });
+        },
+        std::time::Instant::now,
+        |wait, budget| wait.recv_timeout(budget).is_ok(),
+    )
+}
+
+/// [`flush_within`] with its three effects supplied: the thread's start, the clock read at the receive and the wait
+/// itself. The seam of the control that orders them explicitly instead of sleeping.
+fn flush_via(
+    deadline: Option<std::time::Instant>,
+    start: impl FnOnce(mpsc::Sender<()>),
+    clock: impl FnOnce() -> std::time::Instant,
+    wait: impl FnOnce(mpsc::Receiver<()>, Duration) -> bool,
+) -> bool {
+    let (done, finished) = mpsc::channel();
+    start(done);
+    wait(finished, flush_budget(deadline, clock()))
 }
 
 /// The Host-facing MCP server of one Gateway process.
@@ -349,13 +492,44 @@ struct Inner {
     run: Mutex<Option<Arc<RunCtl>>>,
 }
 
-/// Frees a cancelled active admission slot once the handler has ended, however it ends.
+/// The handler half of an admission: it began with the handler and ends, however the handler ends, so a cancelled
+/// active slot is retired only once the handler is done.
 struct Ended<'a>(&'a Inner, Value);
+
+/// What the Host guard admitted this handler callback to: its entry ticket (none without a guard) and the Host's own id.
+type Admission = (Option<u64>, Value);
+
+impl<'a> Ended<'a> {
+    /// The callback enters: the guard says, in its own order, whether this callback is the one its admission was
+    /// scheduled for. A refused callback (cancelled before it entered, or an earlier admission's) must do no work and
+    /// take no scope, yet it still ends its own obligation when dropped.
+    fn enter(inner: &'a Inner, sdk: &Value) -> (Self, Option<Admission>) {
+        let admission = match inner.host.get() {
+            Some(host) => host
+                .handler_began(sdk)
+                .map(|(ticket, id)| (Some(ticket), id)),
+            None => Some((None, sdk.clone())),
+        };
+        (Self(inner, sdk.clone()), admission)
+    }
+}
+
+impl Inner {
+    /// The scope of the admitted handler: bound to its own admission when there is a guard.
+    fn scope(&self, ticket: Option<u64>) -> RequestScope<'_> {
+        match ticket {
+            Some(ticket) => self
+                .downstream
+                .begin_for(tokio::time::Instant::now() + budget::DEADLINE, ticket),
+            None => budget::begin(&self.downstream),
+        }
+    }
+}
 
 impl Drop for Ended<'_> {
     fn drop(&mut self) {
         if let Some(host) = self.0.host.get() {
-            host.handler_ended(&self.1);
+            host.handler_exit(&self.1);
         }
     }
 }
@@ -377,6 +551,7 @@ impl Inner {
         context: &RequestContext<RoleServer>,
         modern: bool,
         id: Value,
+        ticket: Option<u64>,
     ) -> Result<CallToolResponse, ErrorData> {
         let args = request.arguments.unwrap_or_default();
         let checked = if !budget::input_fits(Some(&args)) {
@@ -384,6 +559,12 @@ impl Inner {
         } else {
             match tools::run_code_args(&args) {
                 None => Err(Code::InvalidRequest),
+                Some(_)
+                    if decide(&self.registration, &self.principal, &Target::Run)
+                        != Decision::Allow =>
+                {
+                    Err(Code::AuthorizationDenied)
+                }
                 Some(_) if !self.downstream.job_in_place() => Err(Code::PolicyNotEnforceable),
                 Some(parsed) => Ok(parsed),
             }
@@ -398,24 +579,18 @@ impl Inner {
             }
         };
         let ctl = Arc::new(RunCtl::default());
-        *self.run.lock().unwrap() = Some(ctl.clone());
-        let env = run::Env {
-            registration: self.registration.clone(),
-            principal: self.principal,
-            downstream: self.downstream.clone(),
-            core: self.core.clone(),
+        // The run's own scope is created later, in its task: it is bound to this admission, or to nothing.
+        if let Some(ticket) = ticket {
+            ctl.bind_ticket(ticket);
+        }
+        let Some(mut task) = self.launch_run(&ctl, code, input, modern, id) else {
+            // An earlier run is still held by its lifecycle owner: this request is refused before anything starts.
+            let code = Code::VerificationFailed;
+            let mut out = result::gateway_result(code, None);
+            result::shape(&mut out, modern);
+            self.count(Some(code));
+            return Ok(out.into());
         };
-        let sink = self.sink.clone();
-        let task_ctl = ctl.clone();
-        let mut task = tokio::spawn(async move {
-            let out = run::run(env, code, input, modern, id, task_ctl.clone()).await;
-            // Counted here, so a result discarded after a session end still counts (R8, R11).
-            if let Some(code) = result::result_code(&out) {
-                sink.with(|r| r.count_code(code));
-            }
-            task_ctl.ended();
-            out
-        });
         let out = tokio::select! {
             () = context.ct.cancelled() => None,
             out = &mut task => Some(out),
@@ -429,11 +604,7 @@ impl Inner {
                 None
             }
         };
-        let mut active = self.run.lock().unwrap();
-        if active.as_ref().is_some_and(|a| Arc::ptr_eq(a, &ctl)) {
-            *active = None;
-        }
-        drop(active);
+        self.retire_run(&ctl);
         match out {
             Some(Ok(out)) => Ok(out.into()),
             Some(Err(_)) => {
@@ -443,6 +614,58 @@ impl Inner {
             }
             // rmcp discards the response of a cancelled request.
             None => Err(ErrorData::internal_error("cancelled", None)),
+        }
+    }
+
+    /// Registers `ctl` as the one active run and starts its task. However the task ends, `ctl` is told unless the core's
+    /// own lifecycle owner tells it later: a task that failed or was lost after a core exists has not ended that
+    /// core, whose original deadline the independent owner still holds.
+    fn launch_run(
+        &self,
+        ctl: &Arc<RunCtl>,
+        code: String,
+        input: Option<Value>,
+        modern: bool,
+        id: Value,
+    ) -> Option<tokio::task::JoinHandle<rmcp::model::CallToolResult>> {
+        // One authoritative registration: checked and installed under this one lock. An earlier run whose lifecycle is
+        // not settled (its task failed or was lost with its core still owned) is never replaced; the request is
+        // refused instead and can neither retire nor stop that run.
+        {
+            let mut active = self.run.lock().unwrap();
+            if active.as_ref().is_some_and(|earlier| !earlier.is_done()) {
+                return None;
+            }
+            *active = Some(ctl.clone());
+        }
+        let env = run::Env {
+            registration: self.registration.clone(),
+            principal: self.principal,
+            downstream: self.downstream.clone(),
+            core: self.core.clone(),
+        };
+        let sink = self.sink.clone();
+        let task_ctl = ctl.clone();
+        // Built here and moved in: a task aborted before its first poll still drops it.
+        let settle = run::SettleOnDrop(task_ctl.clone());
+        Some(tokio::spawn(async move {
+            let _settle = settle;
+            let out = run::run(env, code, input, modern, id, task_ctl.clone()).await;
+            // Counted here, so a result discarded after a session end still counts (R8, R11).
+            if let Some(code) = result::result_code(&out) {
+                sink.with(|r| r.count_code(code));
+            }
+            task_ctl.ended();
+            out
+        }))
+    }
+
+    /// Drops the active-run registration once the run's lifecycle is settled. A task that failed with its core still
+    /// owned by the independent lifecycle owner stays registered, so a session end still waits for that core.
+    fn retire_run(&self, ctl: &Arc<RunCtl>) {
+        let mut active = self.run.lock().unwrap();
+        if ctl.is_done() && active.as_ref().is_some_and(|a| Arc::ptr_eq(a, ctl)) {
+            *active = None;
         }
     }
 
@@ -545,13 +768,47 @@ impl Gateway {
         }))
     }
 
+    /// Starts the one active run's task through the handler's own path (the seam of the lifecycle controls).
+    #[cfg(test)]
+    pub(crate) fn launch_run(
+        &self,
+        ctl: &Arc<RunCtl>,
+        code: String,
+        input: Option<Value>,
+        modern: bool,
+        id: Value,
+    ) -> Option<tokio::task::JoinHandle<rmcp::model::CallToolResult>> {
+        self.0.launch_run(ctl, code, input, modern, id)
+    }
+
+    /// The one active run's start control, as the handler registered it (a passive read for the stop controls).
+    #[cfg(test)]
+    pub(crate) fn active_ctl(&self) -> Option<Arc<RunCtl>> {
+        self.0.run.lock().unwrap().clone()
+    }
+
+    /// The handler's own registration cleanup after its run task ended (the seam of the lifecycle controls).
+    #[cfg(test)]
+    pub(crate) fn retire_run(&self, ctl: &Arc<RunCtl>) {
+        self.0.retire_run(ctl);
+    }
+
     /// R8 session end with an active run: `cancel{shutdown}`, then wait for its result, core exit or backstop.
     pub async fn end_run(&self) {
+        let _ = self.end_run_by(Instant::now()).await;
+    }
+
+    /// [`Self::end_run`] for a session end accepted at `event`. The wait for the run is bounded (its own bounds end
+    /// it; this one also covers a run task that vanished without reporting its end). Returns the absolute end of the
+    /// whole shutdown ([`RunCtl::shutdown_deadline`]) for the stages that follow.
+    pub async fn end_run_by(&self, event: Instant) -> Instant {
         let active = self.0.run.lock().unwrap().clone();
-        if let Some(ctl) = active {
-            ctl.stop(Stop::Shutdown);
-            ctl.finished().await;
-        }
+        let Some(ctl) = active else {
+            return event + run::PRERUN_END;
+        };
+        ctl.stop(Stop::Shutdown);
+        let _ = timeout_at(ctl.wait_bound(event), ctl.finished()).await;
+        ctl.shutdown_deadline(event)
     }
 
     /// Serves one Host session through the guard's pipes until the guard or rmcp ends it. The caller then takes the
@@ -562,17 +819,32 @@ impl Gateway {
             rmcp_output,
             handle,
         } = guard;
-        let _ = self.0.host.set(handle.clone());
+        if !self.0.downstream.attach(&handle) || self.0.host.set(handle.clone()).is_err() {
+            handle.end(SessionEnd::RmcpClosed);
+            return SessionEnd::RmcpClosed;
+        }
         let transport =
             AsyncRwTransport::new_server(rmcp_input, rmcp_output).with_max_line_length(LINE_CAP);
+        // True only when the SDK refused the handshake and has written that refusal to the Host's pipe.
         let rmcp = async {
-            if let Ok(running) = ServiceExt::serve(self, transport).await {
-                let _ = running.waiting().await;
+            match ServiceExt::serve(self, transport).await {
+                Ok(running) => {
+                    let _ = running.waiting().await;
+                    false
+                }
+                Err(ServerInitializeError::InitializeFailed(_)) => true,
+                Err(_) => false,
             }
         };
         tokio::select! {
             end = handle.wait_end() => end,
-            () = rmcp => handle.ended().unwrap_or(SessionEnd::RmcpClosed),
+            refused = rmcp => {
+                // The refusal reaches the Host before the session is wound down; any end accepted meanwhile wins.
+                if refused {
+                    handle.initialize_published().await;
+                }
+                handle.ended().unwrap_or(SessionEnd::RmcpClosed)
+            }
         }
     }
 }
@@ -632,12 +904,15 @@ impl ServerHandler for Gateway {
         context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
         let g = &*self.0;
-        let id = request_id(&context);
-        let _ended = Ended(g, id.clone());
+        let sdk = request_id(&context);
+        let (_ended, admission) = Ended::enter(g, &sdk);
+        let Some((ticket, id)) = admission else {
+            return Err(ErrorData::internal_error("cancelled", None));
+        };
         g.begin(Method::ToolsList, &context);
         g.identity(&context, None)?;
         let modern = modern(&context);
-        let scope = budget::begin(&g.downstream);
+        let scope = g.scope(ticket);
         let work = async {
             match g.principal.mode {
                 Mode::G => Ok(tools::list_result(tools::g_tools(), modern)),
@@ -663,7 +938,24 @@ impl ServerHandler for Gateway {
                 Err(result::gateway_rpc_error(Code::ResourceLimitExceeded, None))
             }
         });
+        // The work deadline governs preparation: a listing found past it is a Timeout (R6), below a tools change or cap trip.
+        let out = match out {
+            Ok(_) if g.principal.mode == Mode::H && scope.owner().expired() => {
+                Err(result::gateway_rpc_error(Code::Timeout, None))
+            }
+            out => out,
+        };
         g.count(out.as_ref().err().and_then(result::error_code));
+        // A listing that reached the Host queue as a success is replaced by the classified error when a tools change
+        // is accepted before its first byte (R6). The static G list has no downstream state to go stale.
+        if out.is_ok()
+            && g.principal.mode == Mode::H
+            && let Some(host) = g.host.get()
+        {
+            let line_id = id.clone();
+            let replace: Replace = Arc::new(move |trip| result::list_trip_line(&line_id, trip));
+            host.prepare_replacement(&sdk, replace, true);
+        }
         out
     }
 
@@ -673,8 +965,11 @@ impl ServerHandler for Gateway {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let g = &*self.0;
-        let id = request_id(&context);
-        let _ended = Ended(g, id.clone());
+        let sdk = request_id(&context);
+        let (_ended, admission) = Ended::enter(g, &sdk);
+        let Some((ticket, id)) = admission else {
+            return Err(ErrorData::internal_error("cancelled", None));
+        };
         g.begin(Method::ToolsCall, &context);
         let h = g.principal.mode == Mode::H;
         if let Err(e) = g.identity(&context, None) {
@@ -685,25 +980,28 @@ impl ServerHandler for Gateway {
         }
         let modern = modern(&context);
         if !h && request.name == tools::RUN_CODE {
-            return g.run_code(request, &context, modern, id).await;
+            return g.run_code(request, &context, modern, id, ticket).await;
         }
-        let scope = budget::begin(&g.downstream);
+        let scope = g.scope(ticket);
         let (reg, principal) = (&g.registration, &g.principal);
-        let work = async {
+        let mut work = Box::pin(async {
             match principal.mode {
                 Mode::G => tools::g_call(reg, principal, &scope, request, modern, &id).await,
                 Mode::H => tools::h_call(reg, principal, &scope, request, modern, &id).await,
             }
-        };
-        // Dropping the work on a Host cancel sends notifications/cancelled downstream when a call is in flight.
+        });
+        // On a Host cancel the scope loses its authority first, ordered with the guard's acceptance and handoff;
+        // dropping the work then sends notifications/cancelled downstream when a call is in flight.
         let out = tokio::select! {
             () = context.ct.cancelled() => None,
-            out = work => Some(out),
+            out = &mut work => Some(out),
         };
+        let abandoned = out.is_none().then(|| scope.abandon());
+        drop(work);
         if h {
-            let state = match &out {
-                Some(out) => result::call_state(out),
-                None => scope.abandon(),
+            let state = match (&out, abandoned) {
+                (Some(out), _) => result::call_state(out),
+                (None, state) => state.unwrap_or(NOT_DISPATCHED),
             };
             g.sink.end_call(id.clone(), state);
         }
@@ -711,10 +1009,832 @@ impl ServerHandler for Gateway {
         let Some(out) = out else {
             return Err(ErrorData::internal_error("cancelled", None));
         };
+        // The work deadline governs preparation: a result found past it is a Timeout that keeps the received state.
+        let out = match out {
+            Ok(r) if result::result_code(&r).is_none() && scope.owner().expired() => {
+                let mut late =
+                    result::gateway_result(Code::Timeout, h.then_some(result::RESPONSE_RECEIVED));
+                result::shape(&mut late, modern);
+                Ok(late)
+            }
+            out => out,
+        };
         g.count(match &out {
             Ok(r) => result::result_code(r),
             Err(e) => result::error_code(e),
         });
+        // A downstream result (not a Gateway-classified one) prepared for the Host is replaced by the classified
+        // error when a tools change or a cap trip is accepted before its first byte (R6).
+        if let Ok(r) = &out
+            && result::result_code(r).is_none()
+            && let Some(host) = g.host.get()
+        {
+            let line_id = id.clone();
+            let owner = scope.owner().clone();
+            let state = h.then_some(result::RESPONSE_RECEIVED);
+            let replace: Replace = Arc::new(move |trip| {
+                result::result_trip_line(&line_id, modern, trip, &owner, state)
+            });
+            // A discovery tool (G) is metadata; an H tools/call result is a delivered tool reply.
+            host.prepare_replacement(&sdk, replace, !h);
+        }
         out.map(CallToolResponse::from)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::duplex;
+    use tokio::time::sleep_until;
+
+    use super::*;
+    use crate::run::PRERUN_CORE_WAIT;
+
+    /// L-F1: one deadline carries the whole shutdown. The guard accepts the session end (the earlier event), the
+    /// observation of it is delayed by a varying time, and then every stage runs as slow as its own maximum allows, by the
+    /// production budget paths: the run's deadline from the accepted instant, the core's wait, synth's shutdown, the
+    /// record and the flush, each ending at [stage_end]. Nothing lasts past five seconds from the accepted end,
+    /// however late the first look came; when the time is gone a stage waits for nothing; and with no delay every stage
+    /// keeps its own maximum (none is starved to make room for another).
+    #[tokio::test(start_paused = true)]
+    async fn the_whole_shutdown_stays_within_five_seconds_of_the_accepted_end() {
+        for delay in [0, 400, 1500, 2500, 4200, 6000].map(Duration::from_millis) {
+            let (_host_in, guard_in) = duplex(1 << 16);
+            let (guard_out, _host_out) = duplex(1 << 16);
+            let answer: Answer = Arc::new(|_, _| b"{}\n".to_vec());
+            let handle = HostGuard::spawn(guard_in, guard_out, answer).handle;
+            handle.end(SessionEnd::Eof);
+            let event = handle.ended_at().expect("the accepted end");
+            tokio::time::sleep(delay).await;
+            let looked = Instant::now();
+            // No run was active: the whole shutdown is five seconds from the accepted end.
+            let deadline = RunCtl::default().shutdown_deadline(event);
+            assert_eq!(deadline, event + run::PRERUN_END, "{delay:?}");
+            sleep_until(event + PRERUN_CORE_WAIT).await;
+            let synth = stage_end(
+                Instant::now(),
+                deadline,
+                KILL_WAIT * 2,
+                RECORD_WAIT + FLUSH_WAIT,
+            );
+            sleep_until(synth).await;
+            let record = stage_end(Instant::now(), deadline, RECORD_WAIT, FLUSH_WAIT);
+            sleep_until(record).await;
+            let flush = FLUSH_WAIT.min(deadline.saturating_duration_since(Instant::now()));
+            tokio::time::sleep(flush).await;
+            let finished = Instant::now();
+            assert!(
+                finished <= deadline.max(looked),
+                "{delay:?}: ended {:?} after the accepted end",
+                finished.saturating_duration_since(event)
+            );
+            if delay.is_zero() {
+                assert_eq!(finished, deadline, "every stage kept its own maximum");
+            }
+        }
+    }
+
+    /// An expired stage ends in the past, and a reserve larger than the whole deadline never panics.
+    #[tokio::test(start_paused = true)]
+    async fn a_stage_without_time_left_ends_at_once() {
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(1);
+        assert!(
+            stage_end(
+                now,
+                deadline,
+                Duration::from_secs(2),
+                Duration::from_secs(2)
+            ) < now
+        );
+        assert!(
+            stage_end(
+                now,
+                deadline,
+                Duration::from_secs(2),
+                Duration::from_secs(60)
+            ) <= now
+        );
+        assert_eq!(
+            stage_end(now, deadline, Duration::from_millis(300), Duration::ZERO),
+            now + Duration::from_millis(300)
+        );
+    }
+
+    /// O-F2: the final wait takes its remaining time at the receive, after the flush thread exists, with the order of
+    /// the three effects observed explicitly (no sleep, no real wait): starting the flush spends 500 ms of a 600 ms
+    /// end on a test clock, and only then is the clock read and the wait given the 100 ms that are left, not the
+    /// 600 ms sampled before the start.
+    #[test]
+    fn the_final_wait_counts_the_time_spent_starting_the_flush() {
+        let base = std::time::Instant::now();
+        let spent = std::cell::Cell::new(Duration::ZERO);
+        let order = std::cell::RefCell::new(Vec::new());
+        let in_time = flush_via(
+            Some(base + Duration::from_millis(600)),
+            |_done| {
+                spent.set(Duration::from_millis(500));
+                order.borrow_mut().push("start");
+            },
+            || {
+                order.borrow_mut().push("clock");
+                base + spent.get()
+            },
+            |_finished, budget| {
+                order.borrow_mut().push("wait");
+                assert_eq!(budget, Duration::from_millis(100));
+                false
+            },
+        );
+        assert!(!in_time);
+        assert_eq!(*order.borrow(), ["start", "clock", "wait"]);
+    }
+
+    /// A finite helper thread whose end is observed with a bound before it is joined, also while a failed assertion
+    /// unwinds: a thread that never reports is left detached, never joined.
+    struct Finite {
+        thread: Option<thread::JoinHandle<()>>,
+        ended: Option<mpsc::Receiver<()>>,
+    }
+
+    impl Finite {
+        /// The bounded observation first, then the join of a thread that has reported.
+        fn join(&mut self) -> bool {
+            let reported = self
+                .ended
+                .take()
+                .is_some_and(|ended| ended.recv_timeout(Duration::from_secs(5)).is_ok());
+            if reported && let Some(thread) = self.thread.take() {
+                return thread.join().is_ok();
+            }
+            false
+        }
+    }
+
+    impl Drop for Finite {
+        fn drop(&mut self) {
+            self.join();
+        }
+    }
+
+    /// O-F2: a budget already spent still starts the flush (it is never skipped), waits for nothing, and the flush
+    /// itself runs to its end on its own thread. Its end is observed by a bounded wait on its own report before the
+    /// thread is joined, and the same observation runs if an assertion fails first.
+    #[test]
+    fn a_spent_budget_still_starts_the_flush_and_waits_for_nothing() {
+        let base = std::time::Instant::now();
+        let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = ran.clone();
+        let (reported, ended) = mpsc::channel();
+        let mut flush = Finite {
+            thread: None,
+            ended: Some(ended),
+        };
+        let in_time = flush_via(
+            Some(base),
+            |done| {
+                flush.thread = Some(thread::spawn(move || {
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let _ = done.send(());
+                    let _ = reported.send(());
+                }));
+            },
+            || base + Duration::from_secs(1),
+            |_finished, budget| {
+                assert_eq!(
+                    budget,
+                    Duration::ZERO,
+                    "an expired end leaves nothing to wait"
+                );
+                false
+            },
+        );
+        assert!(!in_time);
+        assert!(flush.thread.is_some(), "the flush was started");
+        assert!(flush.join(), "the flush ended and was joined");
+        assert!(ran.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    /// The remaining final wait is capped by the flush's own limit and by the absolute end.
+    #[test]
+    fn the_flush_budget_is_capped_by_its_own_limit_and_the_absolute_end() {
+        let now = std::time::Instant::now();
+        assert_eq!(flush_budget(None, now), FLUSH_WAIT);
+        assert_eq!(
+            flush_budget(Some(now + Duration::from_secs(60)), now),
+            FLUSH_WAIT
+        );
+        assert_eq!(
+            flush_budget(Some(now + Duration::from_millis(300)), now),
+            Duration::from_millis(300)
+        );
+    }
+
+    use std::collections::BTreeMap;
+    use std::sync::atomic::AtomicUsize;
+
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, split};
+    use tokio::time::timeout;
+
+    use crate::downstream::Pipes;
+    use crate::guard::test_clock;
+    use crate::job::FakeJob;
+    use crate::settings::{Host, ServerEntry, Settings};
+    use crate::start::expected_client_name;
+
+    /// A 2025-11-25 recipient over in-memory pipes: it refuses server/discover, answers initialize, lists echo and
+    /// answers every tools/call at once. `calls` counts what reached it, independently of the Gateway's counters.
+    fn recipient(calls: Arc<AtomicUsize>) -> Launch {
+        Launch::Pipes(Box::new(move || {
+            let (ours, theirs) = duplex(1 << 20);
+            let calls = calls.clone();
+            tokio::spawn(async move {
+                let (r, mut w) = split(theirs);
+                let mut lines = BufReader::new(r).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let m: Value = serde_json::from_str(&line).unwrap();
+                    let id = m["id"].clone();
+                    let out = match m["method"].as_str() {
+                        Some("server/discover") => Some(json!({"jsonrpc": "2.0", "id": id,
+                            "error": {"code": -32601, "message": "Method not found"}})),
+                        Some("initialize") => Some(json!({"jsonrpc": "2.0", "id": id, "result": {
+                            "protocolVersion": "2025-11-25", "capabilities": {"tools": {}},
+                            "serverInfo": {"name": "scripted", "version": "1"}}})),
+                        Some("tools/list") => Some(json!({"jsonrpc": "2.0", "id": id, "result": {
+                            "tools": [{"name": "echo", "inputSchema": {"type": "object"}}]}})),
+                        Some("tools/call") => {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            Some(json!({"jsonrpc": "2.0", "id": id, "result": {
+                                "content": [{"type": "text", "text": "echo"}]}}))
+                        }
+                        _ => None,
+                    };
+                    if let Some(out) = out
+                        && w.write_all(format!("{out}\n").as_bytes()).await.is_err()
+                    {
+                        return;
+                    }
+                }
+            });
+            let (r, w) = split(ours);
+            Ok::<Pipes, std::io::Error>((Box::new(r), Box::new(w)))
+        }))
+    }
+
+    /// The Host's end of one session.
+    struct HostWire {
+        to: DuplexStream,
+        from: BufReader<DuplexStream>,
+        next: u64,
+        modern: bool,
+        name: &'static str,
+    }
+
+    impl HostWire {
+        async fn send(&mut self, v: Value) {
+            let mut line = serde_json::to_vec(&v).unwrap();
+            line.push(b'\n');
+            timeout(Duration::from_secs(15), self.to.write_all(&line))
+                .await
+                .expect("a Host write in time")
+                .expect("an open Gateway input");
+        }
+
+        async fn recv(&mut self) -> Value {
+            let mut line = String::new();
+            timeout(Duration::from_secs(15), self.from.read_line(&mut line))
+                .await
+                .expect("a Gateway line in time")
+                .unwrap();
+            serde_json::from_str(&line).expect("one JSON line")
+        }
+
+        /// The 2025-11-25 handshake; nothing for 2026-07-28.
+        async fn ready(&mut self) {
+            if self.modern {
+                return;
+            }
+            let name = self.name;
+            let id = self.next;
+            self.next += 1;
+            self.send(
+                json!({"jsonrpc": "2.0", "id": id, "method": "initialize", "params": {
+                "protocolVersion": "2025-11-25", "capabilities": {},
+                "clientInfo": {"name": name, "version": "1.0.0"}}}),
+            )
+            .await;
+            assert!(
+                self.recv().await.get("result").is_some(),
+                "the handshake is accepted"
+            );
+            self.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+                .await;
+        }
+
+        /// One request, answered; a 2026-07-28 request carries its own _meta. Returns the response and its id.
+        async fn request(&mut self, method: &str, mut params: Value) -> (Value, u64) {
+            let id = self.next;
+            self.next += 1;
+            if self.modern {
+                params["_meta"] = json!({
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {},
+                    "io.modelcontextprotocol/clientInfo": {"name": self.name, "version": "1.0.0"}});
+            }
+            self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
+                .await;
+            let r = self.recv().await;
+            assert_eq!(r["id"], json!(id), "the answer carries the request id");
+            (r, id)
+        }
+    }
+
+    /// One production session (`run`) between a scripted Host and the in-memory recipient, no core.
+    async fn session<F, Fut>(
+        mode: Mode,
+        modern: bool,
+        calls: Arc<AtomicUsize>,
+        script: F,
+    ) -> SessionEnd
+    where
+        F: FnOnce(HostWire) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let profile = Profile {
+            mode,
+            host: Host::Codex,
+            record: false,
+        };
+        let registration = Registration::from_settings(&Settings {
+            profiles: BTreeMap::new(),
+            servers: vec![ServerEntry {
+                server_id: "synth".into(),
+                allow: vec!["echo".into()],
+            }],
+        });
+        let (host_in, guard_in) = duplex(1 << 20);
+        let (guard_out, host_out) = duplex(1 << 20);
+        let wire = HostWire {
+            to: host_in,
+            from: BufReader::new(host_out),
+            next: 1,
+            modern,
+            name: expected_client_name(Host::Codex),
+        };
+        let ((end, _record, _), ()) = timeout(Duration::from_secs(300), async move {
+            tokio::join!(
+                run(
+                    registration,
+                    "session",
+                    profile,
+                    HintResult::Unverified,
+                    Arc::new(FakeJob(Ok(()))),
+                    recipient(calls),
+                    CoreLaunch::unavailable(),
+                    None,
+                    guard_in,
+                    guard_out,
+                    std::future::pending::<()>(),
+                ),
+                script(wire)
+            )
+        })
+        .await
+        .expect("the session ends within the bound");
+        end
+    }
+
+    /// B3B-F5, the handlers. The recipient answers in time; the check that prepares the reply for the Host then reads
+    /// the clock past the work deadline. The check is controlled, not timed: the scripted read (in time / past the
+    /// deadline) is consumed by the very preparation check of the handler, and the other facts are independent: the
+    /// recipient's own call count, the Host's response, and the Sink's per-call ending (cfg(test) capture). Both
+    /// policies (H, G), both Host revisions, and each handler that checks: H tools/call (a delivered tool reply keeps
+    /// its received state), H tools/list, G discovery.
+    #[tokio::test(start_paused = true)]
+    async fn a_handler_prepares_past_the_work_deadline_as_a_timeout_that_keeps_the_received_state()
+    {
+        for (mode, route) in [(Mode::H, "call"), (Mode::H, "list"), (Mode::G, "discover")] {
+            for modern in [false, true] {
+                for late in [false, true] {
+                    let label = format!("{mode:?} {route} modern={modern} late={late}");
+                    ENDED.with(|e| e.borrow_mut().clear());
+                    test_clock::clear();
+                    let calls = Arc::new(AtomicUsize::new(0));
+                    let tag = label.clone();
+                    let end = session(mode, modern, calls.clone(), |mut host| async move {
+                        host.ready().await;
+                        let now = Instant::now();
+                        test_clock::script([if late {
+                            now + Duration::from_secs(24 * 3600)
+                        } else {
+                            now
+                        }]);
+                        let (r, id) = match route {
+                            "call" => {
+                                host.request(
+                                    "tools/call",
+                                    json!({"name": "synth__echo",
+                                    "arguments": {"message": "synthetic"}}),
+                                )
+                                .await
+                            }
+                            "list" => host.request("tools/list", json!({})).await,
+                            _ => {
+                                host.request(
+                                    "tools/call",
+                                    json!({"name": "search_tools",
+                                    "arguments": {"query": "echo"}}),
+                                )
+                                .await
+                            }
+                        };
+                        if late {
+                            if route == "list" {
+                                assert!(
+                                    r.get("error").is_some() && r.get("result").is_none(),
+                                    "{tag}: {r}"
+                                );
+                            } else {
+                                let c = &r["result"]["structuredContent"]["codemode"];
+                                assert_eq!(r["result"]["isError"], json!(true), "{tag}: {r}");
+                                assert_eq!(c["error"], json!("Timeout"), "{tag}: {r}");
+                                let state = if mode == Mode::H {
+                                    json!("response_received")
+                                } else {
+                                    Value::Null
+                                };
+                                assert_eq!(c["call_state"], state, "{tag}: {r}");
+                            }
+                        } else if route == "list" {
+                            assert!(r["result"]["tools"].is_array(), "{tag}: {r}");
+                        } else {
+                            assert!(r.get("error").is_none(), "{tag}: {r}");
+                            assert_ne!(r["result"]["isError"], json!(true), "{tag}: {r}");
+                        }
+                        // The Sink's per-call ending for an H call: the received state, late or not.
+                        let ended = ENDED.with(|e| e.borrow().clone());
+                        if mode == Mode::H && route == "call" {
+                            assert_eq!(ended, [(json!(id), "response_received")], "{tag}");
+                        } else {
+                            assert!(ended.is_empty(), "{tag}: {ended:?}");
+                        }
+                    })
+                    .await;
+                    assert_eq!(end, SessionEnd::Eof, "{label}");
+                    assert_eq!(
+                        test_clock::left(),
+                        0,
+                        "{label}: the preparation check consumed the read"
+                    );
+                    assert_eq!(
+                        calls.load(Ordering::SeqCst),
+                        usize::from(route == "call"),
+                        "{label}: the recipient saw exactly the one call, or none for a listing"
+                    );
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------- F7-O1: an active H receive cap, before the SDK release
+
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+
+    use crate::guard::{REQUEST_RECEIVE_CAP, test_tap};
+
+    /// The scripted recipient of the H cap controls and its own, independent record of what reached it and what it
+    /// wrote. The call it is armed for is answered whole and small, and a notification that alone passes the
+    /// receive cap is written right behind it.
+    #[derive(Default)]
+    struct CapPeer {
+        /// The peer speaks 2026-07-28 (it answers server/discover and marks every result complete) instead of
+        /// 2025-11-25.
+        modern: bool,
+        calls: AtomicUsize,
+        cancels: AtomicUsize,
+        /// The next tools/call is followed by the notification past the cap.
+        trip: AtomicBool,
+        /// The bytes written for tools/call answers and for the notification behind one, delimiters included, counted
+        /// before each write.
+        wrote: AtomicU64,
+        /// The tools/call lines whose write has completed.
+        written: AtomicUsize,
+    }
+
+    /// The reviewed synth catalog of the integration peer, so a v2 projection finds what it expects.
+    fn cap_catalog() -> Value {
+        json!([
+            {"name": "echo", "description": "Returns the arguments as JSON text and as structuredContent.",
+             "inputSchema": {"type": "object"}},
+            {"name": "fail", "description": "Returns a tool error.",
+             "inputSchema": {"type": "object", "additionalProperties": false}},
+            {"name": "slow", "description": "Answers after 7 seconds.",
+             "inputSchema": {"type": "object", "additionalProperties": false}}
+        ])
+    }
+
+    fn cap_recipient(peer: Arc<CapPeer>) -> Launch {
+        Launch::Pipes(Box::new(move || {
+            let (ours, theirs) = duplex(1 << 22);
+            let peer = peer.clone();
+            tokio::spawn(async move {
+                let (r, mut w) = split(theirs);
+                let mut lines = BufReader::new(r).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let m: Value = serde_json::from_str(&line).unwrap();
+                    let id = m["id"].clone();
+                    let call = m["method"] == "tools/call";
+                    // A 2026-07-28 result says it is complete, and a list carries its cache fields.
+                    let result = |mut v: Value| {
+                        if peer.modern {
+                            v["resultType"] = json!("complete");
+                            if m["method"] == "tools/list" {
+                                v["ttlMs"] = json!(0);
+                                v["cacheScope"] = json!("private");
+                            }
+                        }
+                        json!({"jsonrpc": "2.0", "id": id, "result": v}).to_string()
+                    };
+                    let out: Vec<String> = match m["method"].as_str() {
+                        Some("server/discover") if peer.modern => vec![result(json!({
+                            "supportedVersions": ["2026-07-28", "2025-11-25"],
+                            "capabilities": {"tools": {}}, "ttlMs": 0, "cacheScope": "private",
+                            "_meta": {"io.modelcontextprotocol/serverInfo":
+                                {"name": "scripted", "version": "1"}}}))],
+                        Some("server/discover") => vec![
+                            json!({"jsonrpc": "2.0", "id": id,
+                            "error": {"code": -32601, "message": "Method not found"}})
+                            .to_string(),
+                        ],
+                        Some("initialize") => vec![result(json!({
+                            "protocolVersion": "2025-11-25", "capabilities": {"tools": {}},
+                            "serverInfo": {"name": "scripted", "version": "1"}}))],
+                        Some("tools/list") => vec![result(json!({"tools": cap_catalog()}))],
+                        Some("tools/call") => {
+                            peer.calls.fetch_add(1, Ordering::SeqCst);
+                            let mut out = vec![result(json!({
+                                "content": [{"type": "text", "text": "echo"}],
+                                "structuredContent": m["params"]["arguments"]}))];
+                            if peer.trip.swap(false, Ordering::SeqCst) {
+                                out.push(
+                                    json!({"jsonrpc": "2.0", "method": "notifications/message",
+                                        "params": {"pad": "p".repeat(REQUEST_RECEIVE_CAP as usize)}})
+                                    .to_string(),
+                                );
+                            }
+                            out
+                        }
+                        Some("notifications/cancelled") => {
+                            peer.cancels.fetch_add(1, Ordering::SeqCst);
+                            vec![]
+                        }
+                        _ => vec![],
+                    };
+                    for l in out {
+                        let bytes = format!("{l}\n");
+                        if call {
+                            peer.wrote.fetch_add(bytes.len() as u64, Ordering::SeqCst);
+                        }
+                        let written =
+                            timeout(Duration::from_secs(15), w.write_all(bytes.as_bytes()));
+                        if !matches!(written.await, Ok(Ok(()))) {
+                            return;
+                        }
+                        if call {
+                            peer.written.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                }
+            });
+            let (r, w) = split(ours);
+            Ok::<Pipes, std::io::Error>((Box::new(r), Box::new(w)))
+        }))
+    }
+
+    /// The H profile's registration of one policy format: the v1 compatibility list, or an exact v2 selection that
+    /// grants the synthetic echo.
+    fn cap_registration(v2: bool, profile: Profile) -> Registration {
+        if v2 {
+            let mut grants = crate::broker::Grants::default();
+            grants.insert(crate::broker::Grant::EchoSynthetic);
+            Registration::selected("session", profile, grants)
+        } else {
+            Registration::from_settings(&Settings {
+                profiles: BTreeMap::new(),
+                servers: vec![ServerEntry {
+                    server_id: "synth".into(),
+                    allow: vec!["echo".into()],
+                }],
+            })
+        }
+    }
+
+    /// One production session ([run]) between a scripted Host and the cap recipient, no core.
+    async fn cap_session<F, Fut>(
+        v2: bool,
+        modern: bool,
+        peer: Arc<CapPeer>,
+        script: F,
+    ) -> SessionEnd
+    where
+        F: FnOnce(HostWire) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let profile = Profile {
+            mode: Mode::H,
+            host: Host::Codex,
+            record: false,
+        };
+        let registration = cap_registration(v2, profile);
+        let (host_in, guard_in) = duplex(1 << 20);
+        let (guard_out, host_out) = duplex(1 << 20);
+        let wire = HostWire {
+            to: host_in,
+            from: BufReader::new(host_out),
+            next: 1,
+            modern,
+            name: expected_client_name(Host::Codex),
+        };
+        let ((end, _record, _), ()) = timeout(Duration::from_secs(300), async move {
+            tokio::join!(
+                run(
+                    registration,
+                    "session",
+                    profile,
+                    HintResult::Unverified,
+                    Arc::new(FakeJob(Ok(()))),
+                    cap_recipient(peer),
+                    CoreLaunch::unavailable(),
+                    None,
+                    guard_in,
+                    guard_out,
+                    std::future::pending::<()>(),
+                ),
+                script(wire)
+            )
+        })
+        .await
+        .expect("the session ends within the bound");
+        end
+    }
+
+    /// A tools/call request sent without waiting; its id.
+    async fn start_echo(host: &mut HostWire) -> u64 {
+        let id = host.next;
+        host.next += 1;
+        let mut params = json!({"name": "synth__echo", "arguments": {"message": "synthetic"}});
+        if host.modern {
+            params["_meta"] = json!({
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {},
+                "io.modelcontextprotocol/clientInfo": {"name": host.name, "version": "1.0.0"}});
+        }
+        host.send(json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": params}))
+            .await;
+        id
+    }
+
+    /// A complete, plain H reply: no Gateway error of any kind.
+    fn plain_reply(r: &Value, id: u64) -> bool {
+        r["id"] == json!(id)
+            && r.get("error").is_none()
+            && r["result"]["isError"] != json!(true)
+            && r["result"]["structuredContent"] == json!({"message": "synthetic"})
+    }
+
+    /// One cell: an H tools/call whose complete small reply and a receive-cap trip are both accepted by the guard
+    /// while the SDK delivery is held (the private forwarder gate, acknowledged by the forwarder having taken the
+    /// reply line). The request's scope is still active, so the cap is charged to it. Released only afterwards.
+    async fn h_active_cap_cell(v2: bool, modern: bool, down_modern: bool) {
+        let label = format!("v2={v2} host_modern={modern} peer_modern={down_modern}");
+        let tag = label.clone();
+        ENDED.with(|e| e.borrow_mut().clear());
+        test_tap::clear();
+        let peer = Arc::new(CapPeer {
+            modern: down_modern,
+            ..CapPeer::default()
+        });
+        let probe = peer.clone();
+        let end = cap_session(v2, modern, peer, |mut host| async move {
+            host.ready().await;
+            // A plain call first: it starts the connection, so the held delivery below carries only this request.
+            let warm = start_echo(&mut host).await;
+            let r = host.recv().await;
+            assert!(plain_reply(&r, warm), "{label}: the warm-up call: {r}");
+            let tap = test_tap::last().expect("the session's guard");
+            assert_eq!(probe.calls.load(Ordering::SeqCst), 1, "{label}");
+
+            tap.hold.forward.send_replace(true);
+            let entered = tap.hold.forward_entered.load(Ordering::SeqCst);
+            let base = tap.received_bytes.load(Ordering::Relaxed);
+            let wrote0 = probe.wrote.load(Ordering::SeqCst);
+            let written0 = probe.written.load(Ordering::SeqCst);
+            let sends0 = tap.sent.tools_call.load(Ordering::Relaxed);
+            probe.trip.store(true, Ordering::SeqCst);
+            let id = start_echo(&mut host).await;
+
+            // The positive barrier: the recipient wrote the reply and the trip whole, the guard read every one of
+            // those bytes, and its forwarder took the reply line and is parked at the held SDK delivery.
+            for _ in 0..1500 {
+                if probe.written.load(Ordering::SeqCst) == written0 + 2
+                    && tap.received_bytes.load(Ordering::Relaxed) - base
+                        == probe.wrote.load(Ordering::SeqCst) - wrote0
+                    && tap.hold.forward_entered.load(Ordering::SeqCst) > entered
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let observed = probe.wrote.load(Ordering::SeqCst) - wrote0;
+            assert_eq!(
+                probe.written.load(Ordering::SeqCst),
+                written0 + 2,
+                "{label}: both lines written"
+            );
+            assert_eq!(
+                tap.received_bytes.load(Ordering::Relaxed) - base,
+                observed,
+                "{label}: the guard read exactly the bytes the recipient wrote"
+            );
+            assert!(
+                observed > REQUEST_RECEIVE_CAP,
+                "{label}: the bytes read are past the receive cap"
+            );
+            assert!(
+                tap.hold.forward_entered.load(Ordering::SeqCst) > entered,
+                "{label}: the forwarder took the reply line and is parked before SDK delivery"
+            );
+
+            // The classified reply is the whole H envelope: no limit detail (G only), the received call's own state.
+            let r = host.recv().await;
+            assert_eq!(r["id"], json!(id), "{label}");
+            let mut keys: Vec<String> = r.as_object().unwrap().keys().cloned().collect();
+            keys.sort();
+            assert_eq!(keys, ["id", "jsonrpc", "result"], "{label}: {r}");
+            let mut want = json!({
+                "content": [{"type": "text", "text": result::message(Code::ResourceLimitExceeded)}],
+                "structuredContent": {"codemode": {"error": "ResourceLimitExceeded",
+                    "call_state": "response_received"}},
+                "isError": true,
+                "_meta": {result::ORIGIN_KEY: "gateway"}});
+            if modern {
+                want["resultType"] = json!("complete");
+            }
+            assert_eq!(r["result"], want, "{label}: the exact H cap envelope");
+
+            // The original receipt: one more call reached the recipient and was counted as a send, its state is
+            // the received one, and nothing was cancelled or retried while the delivery was held.
+            assert_eq!(probe.calls.load(Ordering::SeqCst), 2, "{label}: no retry");
+            assert_eq!(
+                tap.sent.tools_call.load(Ordering::Relaxed),
+                sends0 + 1,
+                "{label}: the guard's one send"
+            );
+            assert_eq!(
+                probe.cancels.load(Ordering::SeqCst),
+                0,
+                "{label}: no cancel"
+            );
+            let ended = ENDED.with(|e| e.borrow().clone());
+            assert_eq!(
+                ended,
+                [
+                    (json!(warm), "response_received"),
+                    (json!(id), "response_received")
+                ],
+                "{label}: the receipts"
+            );
+
+            // Released only now; the next operation of the same connection is served and nothing else moved.
+            tap.hold.forward.send_replace(false);
+            let next = start_echo(&mut host).await;
+            let r = host.recv().await;
+            assert!(plain_reply(&r, next), "{label}: the next admission: {r}");
+            assert_eq!(probe.calls.load(Ordering::SeqCst), 3, "{label}");
+            assert_eq!(
+                probe.cancels.load(Ordering::SeqCst),
+                0,
+                "{label}: still no cancel"
+            );
+            let ended = ENDED.with(|e| e.borrow().clone());
+            assert_eq!(ended.len(), 3, "{label}: the next call's receipt");
+            assert_eq!(ended[2], (json!(next), "response_received"), "{label}");
+        })
+        .await;
+        assert_eq!(end, SessionEnd::Eof, "{tag}: the session's bounded end");
+    }
+
+    /// F7-O1. The H tools/call route, in both policy formats and with both Host and peer revisions (2 x 2 x 2 cells): a
+    /// receive-cap trip accepted in the request's ACTIVE scope, behind a complete small reply, before the SDK delivery
+    /// is released.
+    #[tokio::test(start_paused = true)]
+    async fn controls_rr2_f7_h_active_receive_cap_before_the_sdk_release() {
+        for v2 in [false, true] {
+            for modern in [false, true] {
+                for down_modern in [false, true] {
+                    h_active_cap_cell(v2, modern, down_modern).await;
+                }
+            }
+        }
     }
 }

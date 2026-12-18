@@ -633,7 +633,7 @@ mod tests {
     #[test]
     fn hard_stop_cap_outlives_host_deadlines_and_ends_before_the_harness() {
         use codemode_protocol::{fixture_caps, launcher_exit};
-        // plan §4: P0 준비 10초 + 실행 5초 + 회수 5초, cancel-timeout 자체 종료 25초, harness 30초(jobrun 60초).
+        // plan §4: P0 준비 10초 + 실행 5초 + 회수 5초, cancel-timeout 자체 종료 25초, harness 30초.
         assert!(HARD_STOP > Duration::from_secs(10 + 5 + 5));
         assert!(HARD_STOP > Duration::from_millis(fixture_caps::CANCEL_SELF_EXIT_MS));
         assert!(HARD_STOP < Duration::from_secs(30));

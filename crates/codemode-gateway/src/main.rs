@@ -2,9 +2,7 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, mpsc};
-use std::thread;
-use std::time::Duration;
+use std::sync::Arc;
 
 use codemode_gateway::doctor::{self, Inputs};
 use codemode_gateway::downstream::{Launch, REVISIONS, SYNTH_EXE};
@@ -14,11 +12,8 @@ use codemode_gateway::record::{self, JobResult, Record};
 use codemode_gateway::root::root_from_current_exe;
 use codemode_gateway::run::CoreLaunch;
 use codemode_gateway::server;
-use codemode_gateway::settings::Settings;
+use codemode_gateway::settings::Configuration;
 use codemode_gateway::start::{self, Command, HINT_VAR, StartError};
-
-/// R6: the final stderr line and flushes get at most this long, so exit stays within 5 s of the session end.
-const FLUSH_WAIT: Duration = Duration::from_secs(1);
 
 fn main() {
     let args: Option<Vec<String>> = std::env::args_os()
@@ -33,19 +28,17 @@ fn main() {
         Ok(a) => doctor(&a.profile),
         Err(e) => Err(e),
     };
-    let (code, line) = code.unwrap_or_else(|e| (2, Some(e.message())));
+    let (code, line, deadline) = code.unwrap_or_else(|e| (2, Some(e.message()), None));
     // A Host that stops reading can leave a blocking stdout write holding the stdout lock, so the last line and the
-    // flushes run on their own thread and are waited for only a bounded time.
-    let (done, wait) = mpsc::channel();
-    thread::spawn(move || {
+    // flushes run on their own thread and are waited for only a bounded time: at most `FLUSH_WAIT`, and never past
+    // the one absolute deadline the whole shutdown shares. The remaining time is taken at the receive itself.
+    let _ = server::flush_within(deadline, move || {
         if let Some(line) = line {
             eprintln!("{line}");
         }
         let _ = std::io::stdout().flush();
         let _ = std::io::stderr().flush();
-        let _ = done.send(());
     });
-    let _ = wait.recv_timeout(FLUSH_WAIT);
     // Process exit, so neither the blocked stdin reader nor a blocked stdout write is waited for (R6).
     std::process::exit(code)
 }
@@ -62,20 +55,20 @@ fn exe_dir(root: &Path) -> Option<PathBuf> {
     )
 }
 
-/// Exit code and an optional final stderr line.
-type Finish = (i32, Option<&'static str>);
+/// Exit code, an optional final stderr line and the shutdown's absolute end (when it had one).
+type Finish = (i32, Option<&'static str>, Option<std::time::Instant>);
 
 fn serve(name: &str) -> Result<Finish, StartError> {
     let root = root_from_current_exe()?;
     let dir = exe_dir(&root).ok_or(StartError::RootLayout)?;
-    let settings = Settings::load(&root)?;
+    let settings = Configuration::load(&root)?;
     let profile = *settings.profile(name)?;
     let hint = start::enforce_hint(profile.mode, std::env::var(HINT_VAR).ok().as_deref())?;
     let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
     else {
-        return Ok((1, None));
+        return Ok((1, None, None));
     };
     let publish = profile.record.then(|| {
         let mut writer = record::Writer::new(&root, std::process::id());
@@ -84,8 +77,8 @@ fn serve(name: &str) -> Result<Finish, StartError> {
             std::io::stderr(),
         )
     });
-    let (end, _, line) = runtime.block_on(server::run(
-        &settings,
+    let done = runtime.block_on(server::run_until(
+        settings.registration(name)?,
         name,
         profile,
         hint,
@@ -99,7 +92,11 @@ fn serve(name: &str) -> Result<Finish, StartError> {
     ));
     // The runtime is never dropped: dropping it would wait for the blocked stdin reader.
     std::mem::forget(runtime);
-    Ok((if end == SessionEnd::Eof { 0 } else { 1 }, line))
+    Ok((
+        if done.end == SessionEnd::Eof { 0 } else { 1 },
+        done.line,
+        Some(done.deadline.into_std()),
+    ))
 }
 
 /// The cooperative console events (m2-run-code R8): Ctrl-C or Ctrl-Break. Without the handlers the default handling
@@ -117,7 +114,10 @@ async fn console() {
 
 fn doctor(name: &str) -> Result<Finish, StartError> {
     let root = root_from_current_exe();
-    let settings = root.as_deref().map_err(|e| *e).and_then(Settings::load);
+    let settings = root
+        .as_deref()
+        .map_err(|e| *e)
+        .and_then(Configuration::load);
     let profile = settings
         .as_ref()
         .ok()
@@ -147,7 +147,8 @@ fn doctor(name: &str) -> Result<Finish, StartError> {
         core,
         supported_revisions: &revisions,
     };
+    let exact = settings.as_ref().is_ok_and(|s| s.v2());
     let mut out = std::io::stdout().lock();
-    let _ = writeln!(out, "{}", doctor::build(&inputs));
-    Ok((0, None))
+    let _ = writeln!(out, "{}", doctor::build_for(&inputs, exact));
+    Ok((0, None, None))
 }

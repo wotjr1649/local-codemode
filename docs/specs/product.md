@@ -76,7 +76,7 @@ Each stage proceeds only on the approval of its own change, and only an owner de
 - Regate cost is reduced as follows.
   - Regate automation ([regate](regate.md)). Elevated runs and row approval are the owner's part.
   - Everyday development uses Debug and the fake Backend; Release and regate are done only for a stable final candidate.
-  - General dependency updates are bundled into the monthly maintenance window after Windows cumulative updates.
+  - Group routine dependency updates in the [monthly maintenance window](decisions.md#d-12). A Windows update or restart is outside the project and is never a prerequisite for the monthly review. If the host key changes, the existing gate and revalidation rules still apply.
 - A regate outside the cycle happens only for a security advisory, an urgent OS update that changes the key, a fix of an important core defect, an error in gate evidence, or an owner decision recorded for a milestone change ([D-12](decisions.md#d-12), [D-14](decisions.md#d-14) item 10).
 - Dependencies are updated only after trust review (public advisories, source, build scripts, proc macros, native libraries). windows-sys (FFI), mxc-sdk (PSEC SDK, pinned to a reviewed release commit, never an unreleased commit on main), rquickjs (engine) and rmcp (MCP SDK) are reviewed separately.
 - Dependabot ([.github/dependabot.yml](../../.github/dependabot.yml); that file owns the settings) is weekly candidate discovery. Its PRs, grouped PRs included, are not trust approval, and there is no automatic merge. Dependabot alerts and security updates stay on.

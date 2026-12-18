@@ -4,7 +4,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex};
@@ -30,9 +30,44 @@ const SETTINGS: &str = r#"{"version":1,"profiles":{"cc-h":{"mode":"H","host":"cl
 const EXIT_LIMIT: Duration = Duration::from_secs(5);
 const SYNTH_GONE: Duration = Duration::from_secs(6);
 
-/// target/gateway/test-roots/<case>/ holding Cargo.toml, .local/config/gateway.json and both executables.
+use codemode_gateway::spawn::HoldDirectory;
+#[path = "support/private_root.rs"]
+mod private_root;
+use private_root::PrivateRoot;
+#[path = "support/bounded.rs"]
+mod bounded;
+use bounded::ChildOwner;
+
+/// The installed PowerShell 7 with no module search in the child: its module path is only the installed
+/// PSHOME modules and `pwsh_script` turns autoload off. Nothing here changes the machine or the parent.
+fn pwsh() -> Command {
+    let home = PathBuf::from(env!("ProgramFiles")).join(r"PowerShell\7");
+    assert!(home.is_absolute());
+    let mut command = Command::new(home.join("pwsh.exe"));
+    command
+        .env("PSModulePath", home.join("Modules"))
+        .env("CM_TEST_PSHOME", &home);
+    command
+}
+
+/// Fixed script text. The child proves its own PSHOME, disables module autoload, then imports only the
+/// named installed manifests by absolute path. A command from any other module cannot resolve.
+fn pwsh_script(modules: &[&str], body: &str) -> String {
+    let mut script = String::from(
+        "$PSModuleAutoLoadingPreference='None'; $ErrorActionPreference='Stop'; if ($PSHOME -ine $env:CM_TEST_PSHOME) {exit 4}; ",
+    );
+    for module in modules {
+        script.push_str(&format!(
+            "Import-Module -Name \"$PSHOME\\Modules\\{module}\\{module}.psd1\" -ErrorAction Stop; "
+        ));
+    }
+    script.push_str(body);
+    script
+}
+
+/// A disposable root holding Cargo.toml, .local/config/gateway.json and both executables.
 struct Root {
-    root: PathBuf,
+    root: PrivateRoot,
     dir: PathBuf,
 }
 
@@ -41,14 +76,13 @@ impl Root {
         let gateway = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/gateway");
         let built_synth = gateway.join("x86_64-pc-windows-msvc/debug").join(SYNTH_EXE);
         assert!(built_synth.is_file(), "build the workspace first");
-        let base = std::fs::canonicalize(&gateway).unwrap().join("test-roots");
-        let root = PathBuf::from(base.to_str().unwrap().trim_start_matches(r"\\?\")).join(case);
-        let _ = std::fs::remove_dir_all(&root);
+        let root = PrivateRoot::new(case);
         let dir = root.join(r"target\gateway\x86_64-pc-windows-msvc\debug");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::create_dir_all(root.join(r".local\config")).unwrap();
         std::fs::write(root.join("Cargo.toml"), "").unwrap();
         std::fs::write(root.join(r".local\config\gateway.json"), SETTINGS).unwrap();
+        Settings::load(&root).expect("private settings proof");
         std::fs::copy(
             env!("CARGO_BIN_EXE_codemode-gateway"),
             dir.join(GATEWAY_EXE),
@@ -70,17 +104,27 @@ impl Root {
 
     /// PIDs of running synth processes started from this root's copy (process identity by executable path).
     fn synth_pids(&self) -> Vec<u32> {
+        self.synth_pids_until(Instant::now() + SYNTH_GONE)
+    }
+    fn synth_pids_until(&self, end: Instant) -> Vec<u32> {
         let exe = self.dir.join(SYNTH_EXE);
-        let script = format!(
-            "Get-CimInstance Win32_Process -Filter \"Name='{SYNTH_EXE}'\" | Where-Object {{ $_.ExecutablePath -eq '{}' }} | ForEach-Object {{ $_.ProcessId }}",
-            exe.display()
+        let script = pwsh_script(
+            &["CimCmdlets"],
+            &format!(
+                "Get-CimInstance Win32_Process -ErrorAction Stop -Filter \"Name='{SYNTH_EXE}'\" | Where-Object {{ $_.ExecutablePath -eq $env:CM_TEST_SYNTH }} | ForEach-Object {{ $_.ProcessId }}"
+            ),
         );
-        let out = Command::new("pwsh")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-            .stdin(Stdio::null())
-            .output()
-            .expect("pwsh runs");
-        assert!(out.status.success(), "process query failed");
+        let out = bounded::run(
+            &self.root,
+            pwsh()
+                .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+                .env("CM_TEST_SYNTH", exe),
+            end,
+        );
+        assert!(
+            out.status.success() && out.stderr.is_empty(),
+            "process query failed"
+        );
         String::from_utf8_lossy(&out.stdout)
             .split_whitespace()
             .map(|p| p.parse().unwrap())
@@ -89,7 +133,7 @@ impl Root {
 
     fn assert_synth_gone(&self) {
         let until = Instant::now() + SYNTH_GONE;
-        while !self.synth_pids().is_empty() {
+        while !self.synth_pids_until(until).is_empty() {
             assert!(Instant::now() < until, "synth still runs after 6 s");
             thread::sleep(Duration::from_millis(200));
         }
@@ -127,11 +171,11 @@ impl Root {
 
     /// doctor's one JSON object for cc-h.
     fn doctor(&self) -> Value {
-        let out = self
-            .command(&["doctor", "--profile", "cc-h"])
-            .stdin(Stdio::null())
-            .output()
-            .unwrap();
+        let out = bounded::run(
+            &self.root,
+            &mut self.command(&["doctor", "--profile", "cc-h"]),
+            Instant::now() + Duration::from_secs(10),
+        );
         assert_eq!(out.status.code(), Some(0));
         assert!(out.stderr.is_empty());
         let text = String::from_utf8(out.stdout).unwrap();
@@ -140,20 +184,9 @@ impl Root {
     }
 }
 
-impl Drop for Root {
-    fn drop(&mut self) {
-        for _ in 0..50 {
-            if std::fs::remove_dir_all(&self.root).is_ok() || !self.root.exists() {
-                return;
-            }
-            thread::sleep(Duration::from_millis(100));
-        }
-    }
-}
-
 /// A running Gateway process playing the Host side over its stdin and stdout.
 struct Gw {
-    child: Child,
+    child: ChildOwner,
     stdin: Option<ChildStdin>,
     lines: Receiver<String>,
 }
@@ -164,15 +197,19 @@ impl Gw {
     }
 
     fn serve_as(root: &Root, profile: &str) -> Self {
-        let mut child = root
-            .command(&["serve", "--profile", profile])
-            .spawn()
-            .unwrap();
+        let mut child = ChildOwner(
+            root.command(&["serve", "--profile", profile])
+                .spawn()
+                .unwrap(),
+        );
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().unwrap();
         let (tx, lines) = mpsc::channel();
         thread::spawn(move || {
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            for line in BufReader::new(stdout.take(8 * 1024 * 1024))
+                .lines()
+                .map_while(Result::ok)
+            {
                 if tx.send(line).is_err() {
                     return;
                 }
@@ -186,9 +223,18 @@ impl Gw {
     }
 
     fn send(&mut self, v: Value) {
-        let w = self.stdin.as_mut().unwrap();
-        writeln!(w, "{v}").unwrap();
-        w.flush().unwrap();
+        // Backpressure must not bypass the wait bound or the child owner.
+        let mut w = self.stdin.take().unwrap();
+        let (tx, done) = mpsc::sync_channel(1);
+        thread::spawn(move || {
+            let written = writeln!(w, "{v}").and_then(|()| w.flush());
+            let _ = tx.send((w, written));
+        });
+        let (w, written) = done
+            .recv_timeout(Duration::from_secs(10))
+            .expect("bounded Host write");
+        written.expect("write fixed Host input");
+        self.stdin = Some(w);
     }
 
     fn recv(&self) -> Value {
@@ -238,13 +284,6 @@ impl Gw {
     }
 }
 
-impl Drop for Gw {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
 /// A successful echo from the executable is also the positive containment evidence: serve uses SelfJob, whose check
 /// (IsProcessInJob on the Gateway's own Job handle) must hold the child, or the call fails closed.
 fn echoed(r: &Value) {
@@ -275,11 +314,11 @@ fn host_eof_shuts_down_writes_the_record_and_doctor_reads_it() {
     assert_eq!(rec.synth_revision, Revision::V20260728);
     assert_eq!((rec.methods.initialize, rec.methods.tools_call), (1, 1));
 
-    let out = root
-        .command(&["doctor", "--profile", "cc-h"])
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
+    let out = bounded::run(
+        &root.root,
+        &mut root.command(&["doctor", "--profile", "cc-h"]),
+        Instant::now() + Duration::from_secs(10),
+    );
     assert_eq!(out.status.code(), Some(0));
     assert!(out.stderr.is_empty());
     let text = String::from_utf8(out.stdout).unwrap();
@@ -342,7 +381,9 @@ fn gateway_killed_while_synth_runs() {
     assert_eq!(d["observation"]["synth_revision"], "2026-07-28");
     // A hard kill with stdin open. synth also ends on its stdin EOF, so this alone does not prove the Job.
     gw.child.kill().unwrap();
-    gw.child.wait().unwrap();
+    gw.child
+        .wait_until(Instant::now() + EXIT_LIMIT)
+        .expect("killed child exit");
     root.assert_synth_gone();
     let records = root.records();
     assert_eq!(records.len(), 1, "one file, no temporary one");
@@ -359,7 +400,10 @@ fn record_failures_print_one_line_and_a_later_version_recovers() {
     let stderr = gw.child.stderr.take().unwrap();
     let (tx, err_lines) = mpsc::channel();
     thread::spawn(move || {
-        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+        for line in BufReader::new(stderr.take(65536))
+            .lines()
+            .map_while(Result::ok)
+        {
             let _ = tx.send(line);
         }
     });
@@ -377,7 +421,10 @@ fn record_failures_print_one_line_and_a_later_version_recovers() {
     assert_eq!(gw.exit_within_limit(), 0);
     root.assert_synth_gone();
     // The reader ends at the Gateway's exit; no second line came.
-    assert!(err_lines.recv_timeout(Duration::from_secs(5)).is_err());
+    assert!(matches!(
+        err_lines.recv_timeout(Duration::from_secs(5)),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    ));
     let records = root.records();
     assert_eq!(records.len(), 1);
     let rec = record::read(&records[0]).unwrap();
@@ -393,14 +440,15 @@ fn record_false_writes_nothing() {
     drop(gw.stdin.take());
     assert_eq!(gw.exit_within_limit(), 0);
     root.assert_synth_gone();
-    let mut stderr = String::new();
-    gw.child
-        .stderr
-        .take()
-        .unwrap()
-        .read_to_string(&mut stderr)
-        .unwrap();
-    assert!(stderr.is_empty());
+    let mut stderr = gw.child.stderr.take().unwrap();
+    let (tx, seen) = mpsc::sync_channel(1);
+    thread::spawn(move || {
+        let _ = tx.send(stderr.read(&mut [0u8; 1]));
+    });
+    assert!(
+        matches!(seen.recv_timeout(EXIT_LIMIT), Ok(Ok(0))),
+        "expected bounded empty stderr"
+    );
     assert!(!record::records_dir(&root.root).exists());
 }
 
@@ -418,43 +466,40 @@ fn gateway_killed_after_observed_child_creation() {
         assert!(Instant::now() < until, "synth was never created");
     }
     gw.child.kill().unwrap();
-    gw.child.wait().unwrap();
+    gw.child
+        .wait_until(Instant::now() + EXIT_LIMIT)
+        .expect("killed child exit");
     root.assert_synth_gone();
 }
 
 #[test]
 fn stopped_stdout_reader_with_stdin_open_still_exits() {
     let root = Root::new("lc-stdout-stopped");
-    let mut child = root
-        .command(&["serve", "--profile", "cc-h"])
-        .spawn()
-        .unwrap();
+    let mut child = ChildOwner(
+        root.command(&["serve", "--profile", "cc-h"])
+            .spawn()
+            .unwrap(),
+    );
     // stdout is held open and never read; stdin stays open.
     let _stdout = child.stdout.take().unwrap();
-    let mut stdin = child.stdin.take().unwrap();
-    let mut send = |v: Value| {
-        writeln!(stdin, "{v}").unwrap();
-        stdin.flush().unwrap();
+    let mut gw = Gw {
+        stdin: child.stdin.take(),
+        child,
+        lines: mpsc::channel().1,
     };
-    send(
+    gw.send(
         json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
         "protocolVersion": "2025-11-25", "capabilities": {},
         "clientInfo": {"name": "claude-code", "version": "2.0.0"}}}),
     );
-    send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    gw.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
     // Each echo answer is about 600 KB, far beyond what the pipe holds unread.
     let big = "x".repeat(300_000);
     let sent = Instant::now();
     for id in [2, 3] {
-        send(json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+        gw.send(json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
             "params": {"name": "synth__echo", "arguments": {"s": big}}}));
     }
-    // Gw only for its kill on drop.
-    let mut gw = Gw {
-        child,
-        stdin: None,
-        lines: mpsc::channel().1,
-    };
     // The guard's 5 s write deadline ends the session; R6 then exits within 5 s.
     let until = sent + Duration::from_secs(15);
     let code = loop {
@@ -466,7 +511,7 @@ fn stopped_stdout_reader_with_stdin_open_still_exits() {
     };
     assert_eq!(code, 1);
     root.assert_synth_gone();
-    drop(stdin);
+    drop(gw.stdin.take());
 }
 
 #[test]
@@ -477,11 +522,27 @@ fn synth_crash_latches_server_unavailable() {
     echoed(&gw.call(2));
     let pids = root.synth_pids();
     assert_eq!(pids.len(), 1);
-    let killed = Command::new("taskkill")
-        .args(["/F", "/PID", &pids[0].to_string()])
-        .output()
-        .unwrap();
-    assert!(killed.status.success());
+    // Keep the queried process handle open through the identity check and stop.
+    // A reused PID cannot direct termination at another program.
+    let stop = pwsh_script(
+        &["Microsoft.PowerShell.Management"],
+        r#"$p=Get-Process -Id ([int]$env:CM_FIXTURE_PID) -ErrorAction Stop
+        try {
+            $handle=$p.SafeHandle
+            if ($handle.IsInvalid -or $p.HasExited -or $p.Path -ine $env:CM_TEST_SYNTH) {exit 2}
+            $p.Kill()
+            if (!$p.WaitForExit(3000)){exit 3}
+        } finally { $p.Dispose() }"#,
+    );
+    let killed = bounded::run(
+        &root.root,
+        pwsh()
+            .args(["-NoProfile", "-NonInteractive", "-Command", &stop])
+            .env("CM_TEST_SYNTH", root.dir.join(SYNTH_EXE))
+            .env("CM_FIXTURE_PID", pids[0].to_string()),
+        Instant::now() + Duration::from_secs(10),
+    );
+    assert!(killed.status.success() && killed.stderr.is_empty());
     root.assert_synth_gone();
     thread::sleep(Duration::from_millis(300));
     let r = gw.call(3);
@@ -500,16 +561,15 @@ fn synth_crash_latches_server_unavailable() {
 #[test]
 fn refused_start_writes_one_line_and_nothing_on_stdout() {
     let root = Root::new("lc-refused");
-    let out = root
-        .command(&["serve", "--profile", "nope"])
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
+    let out = bounded::run(
+        &root.root,
+        &mut root.command(&["serve", "--profile", "nope"]),
+        Instant::now() + Duration::from_secs(10),
+    );
     assert_ne!(out.status.code(), Some(0));
     assert!(out.stdout.is_empty());
-    assert_eq!(
-        String::from_utf8(out.stderr).unwrap().trim_end(),
-        StartError::UnknownProfile.message()
+    assert!(
+        String::from_utf8(out.stderr).unwrap().trim_end() == StartError::UnknownProfile.message()
     );
     assert!(root.synth_pids().is_empty());
 }
@@ -859,28 +919,35 @@ fn mark_eof() {
 /// observer: the process gets a generous overall deadline, and once it reports its Host EOF ([`EOF_MARKER`]) it must
 /// terminate within R6's 5 s; otherwise it is killed and the case fails.
 fn in_child(name: &str) -> String {
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args([name, "--exact", "--test-threads=1", "--nocapture"])
-        .env(CHILD_VAR, "1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = ChildOwner(
+        Command::new(std::env::current_exe().unwrap())
+            .args([name, "--exact", "--test-threads=1", "--nocapture"])
+            .env(CHILD_VAR, "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
     let stdout = child.stdout.take().unwrap();
     let (tx, out_lines) = mpsc::channel();
     thread::spawn(move || {
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+        for line in BufReader::new(stdout.take(8 * 1024 * 1024))
+            .lines()
+            .map_while(Result::ok)
+        {
             if tx.send(line).is_err() {
                 return;
             }
         }
     });
-    let mut stderr = child.stderr.take().unwrap();
-    let reader = thread::spawn(move || {
+    let mut stderr = child.stderr.take().unwrap().take(65537);
+    let (report, diagnostic) = mpsc::sync_channel(1);
+    thread::spawn(move || {
         let mut s = String::new();
-        let _ = stderr.read_to_string(&mut s);
-        s
+        if stderr.read_to_string(&mut s).is_ok() && s.len() <= 65536 {
+            let _ = report.send(s);
+        }
     });
     let mut out = Vec::new();
     let setup = Instant::now() + Duration::from_secs(30);
@@ -900,8 +967,6 @@ fn in_child(name: &str) -> String {
             None => Instant::now() >= setup,
         };
         if late {
-            let _ = child.kill();
-            let _ = child.wait();
             panic!(
                 "the disposable test process did not exit in time (Host EOF seen: {})",
                 exit_by.is_some()
@@ -909,17 +974,26 @@ fn in_child(name: &str) -> String {
         }
         thread::sleep(Duration::from_millis(20));
     };
-    let err = reader.join().unwrap();
-    assert!(status.success(), "{err}");
-    // The reader ends with the process; collect what it read after the last poll.
-    out.extend(out_lines.iter());
+    let err = diagnostic
+        .recv_timeout(EXIT_LIMIT)
+        .expect("bounded child diagnostic");
+    assert!(status.success(), "disposable control failed");
+    // Collect all output through observed EOF, with a finite deadline.
+    let until = Instant::now() + EXIT_LIMIT;
+    loop {
+        match out_lines.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            Ok(line) => out.push(line),
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(_) => panic!("missing bounded child EOF"),
+        }
+    }
     assert!(
         exit_by.is_some() || out.iter().any(|l| l == EOF_MARKER),
-        "no Host EOF marker: {out:?}"
+        "no Host EOF marker"
     );
     assert!(
         out.iter().any(|l| l.contains("test result: ok. 1 passed")),
-        "the case did not run: {out:?}"
+        "the case did not run"
     );
     err
 }

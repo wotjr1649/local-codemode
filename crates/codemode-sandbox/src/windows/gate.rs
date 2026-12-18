@@ -676,6 +676,57 @@ mod tests {
         );
     }
 
+    /// m2-followups AC-5: the revision is a full u32 end to end (parse, exact match, stale line); no digit is cut,
+    /// padded or re-formatted, and a value above u32::MAX is refused.
+    #[test]
+    fn five_digit_revisions_round_trip_exactly() {
+        for revision in [9999u32, 10000, 54321] {
+            let rows = parse_table(&table(|t| {
+                *t = t.replacen(
+                    r#""revision":9300"#,
+                    &format!(r#""revision":{revision}"#),
+                    1,
+                )
+            }))
+            .unwrap();
+            let key = Key {
+                revision,
+                ..current()
+            };
+            assert_eq!(rows[0].key, key);
+            assert!(find(&rows, &key, &["fixed"]).is_ok(), "{revision}");
+            for other in [revision + 1, revision / 10] {
+                let key = Key {
+                    revision: other,
+                    ..current()
+                };
+                assert_eq!(
+                    find(&rows, &key, &["fixed"]).unwrap_err(),
+                    "no row for this key",
+                    "{revision} vs {other}"
+                );
+            }
+            assert_eq!(
+                stale_line(&key, "r", "f", 7),
+                format!("{H1}:{H2}:25H2:26200.{revision}:x64\tr\tf\t7\n")
+            );
+        }
+        for bad in [
+            "4294967296",
+            "99999999999999999999",
+            "-1",
+            "10000.0",
+            "+10000",
+        ] {
+            let table = table(|t| {
+                *t = t.replacen(r#""revision":9300"#, &format!(r#""revision":{bad}"#), 1)
+            });
+            assert!(parse_table(&table).is_err(), "{bad}");
+        }
+        let max = table(|t| *t = t.replacen("9300", "4294967295", 1));
+        assert_eq!(parse_table(&max).unwrap()[0].key.revision, u32::MAX);
+    }
+
     /// plan §2-14: 에디션은 키가 아니라 기록 속성이다. 값이 달라도 대조는 같고, 키 안의 edition은 schema 위반이다.
     #[test]
     fn edition_is_a_recorded_attribute_not_a_key() {

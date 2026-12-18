@@ -51,7 +51,16 @@ fn execute(session: &mut HostSession, path: &str) -> Cleanup {
 
 /// Probed: 잠금이 있으면 무엇이든 만들기 전에 거부한다(conformance와 같은 코드).
 pub(crate) fn admitted(session: &mut HostSession) -> bool {
-    if latch::current().is_some() {
+    admit_on(session, latch::current(), stale_latched)
+}
+
+/// [`admitted`] over the lock names it found; a seam for tests.
+pub(crate) fn admit_on(
+    session: &mut HostSession,
+    latched: Option<Vec<String>>,
+    stale: impl FnOnce() -> bool,
+) -> bool {
+    if latched.is_some() {
         refused(
             session,
             ErrorCode::CleanupFailed,
@@ -60,7 +69,7 @@ pub(crate) fn admitted(session: &mut HostSession) -> bool {
         );
         return false;
     }
-    if stale_latched() {
+    if stale() {
         refused(
             session,
             ErrorCode::MissingCapability,
@@ -117,6 +126,9 @@ pub(crate) trait Steps {
     }
     /// After the cleanup verdict and the existing lock rules (`record_latch`, the CTRL_CLOSE close lock).
     fn settled(&mut self, _cleanup: Cleanup) {}
+    /// A spawn refusal recorded when the sandbox proves that backend entry was not reached: no Worker creation was
+    /// attempted. Only that proof calls it.
+    fn entry_not_reached(&mut self) {}
 }
 
 impl Steps for () {}
@@ -157,6 +169,10 @@ pub(crate) fn launch<B: Backend>(
                 record_latch(session, Cleanup::Unknown);
             }
             refuse_with(session, e, steps);
+            // Only the sandbox's own flag proves that no Worker creation was attempted.
+            if !sandbox.backend_entered() {
+                steps.entry_not_reached();
+            }
             return Cleanup::Unknown;
         }
     };
@@ -305,6 +321,14 @@ fn refuse(session: &mut HostSession, e: SandboxError) {
     });
 }
 
+fn write_latch(id: &str, rank: &str) -> std::io::Result<()> {
+    #[cfg(test)]
+    if let Some(write) = tests::LATCH_SEAM.with(|seam| seam.borrow().clone()) {
+        return write(id, rank);
+    }
+    latch::Dir::runs().and_then(|mut dir| latch::record(&mut dir, latch::LATCH, id, rank))
+}
+
 /// 회수가 Verified가 아니면 지속 잠금에 덧붙인다(plan §2-22 a). 쓰지 못하면 그 원인을 남긴다.
 fn record_latch(session: &mut HostSession, cleanup: Cleanup) {
     let rank = match cleanup {
@@ -313,9 +337,7 @@ fn record_latch(session: &mut HostSession, cleanup: Cleanup) {
         Cleanup::Unknown => "Unknown",
     };
     let id = session.run_id().as_str().to_owned();
-    let written =
-        latch::Dir::runs().and_then(|mut dir| latch::record(&mut dir, latch::LATCH, &id, rank));
-    if let Err(e) = written {
+    if let Err(e) = write_latch(&id, rank) {
         let message = format!("cleanup latch not written: {}", redact_io(&e));
         session.fail(body(ErrorCode::CleanupFailed, Stage::Reaped, &message));
     }
@@ -398,6 +420,30 @@ pub(crate) fn result_json(result: &ExecutionResult) -> Json {
 pub(crate) mod tests {
     use super::*;
     use codemode_protocol::{CancelReason, Envelope, Message, Output, RunId};
+
+    type LatchWrite = std::rc::Rc<dyn Fn(&str, &str) -> std::io::Result<()>>;
+
+    thread_local! {
+        /// Routes the main-latch write of `record_latch` to a test store on this thread; None uses the real path.
+        pub(crate) static LATCH_SEAM: std::cell::RefCell<Option<LatchWrite>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Sets the main-latch seam until the guard drops.
+    pub(crate) struct LatchSeam;
+
+    impl LatchSeam {
+        pub(crate) fn route(write: LatchWrite) -> Self {
+            LATCH_SEAM.with(|seam| *seam.borrow_mut() = Some(write));
+            Self
+        }
+    }
+
+    impl Drop for LatchSeam {
+        fn drop(&mut self) {
+            LATCH_SEAM.with(|seam| *seam.borrow_mut() = None);
+        }
+    }
 
     /// 입력 검증은 Sandbox를 만들기 전이라 실패하면 backend prepare·spawn에 닿지 않는다.
     #[test]

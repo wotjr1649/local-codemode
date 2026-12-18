@@ -200,7 +200,7 @@ pub mod launcher_exit {
 /// 증거가 아니다.
 pub mod fixture_caps {
     /// 고정 Worker 전체 수명의 자체 상한(hard stop, plan §2-8). P0 준비 10초 + 실행 5초 + 회수 5초와 cancel-timeout
-    /// 자체 종료 25초보다 길고 harness 30초(jobrun 60초)보다 짧다. lifecycle-fault에서 Host가 죽어도 Worker는 이 안에
+    /// 자체 종료 25초보다 길고 harness 30초보다 짧다. lifecycle-fault에서 Host가 죽어도 Worker는 이 안에
     /// 스스로 끝나며, harness의 회수 관측(Host 종료 뒤 5초)이 이보다 먼저 끝나므로 감독 실패를 가리지 않는다.
     pub const WORKER_HARD_STOP_MS: u64 = 27_000;
     /// hard stop으로 끝난 Worker의 종료 코드. [`super::launcher_exit`] 값과 겹치지 않는다.

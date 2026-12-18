@@ -83,6 +83,32 @@ fn release_rule_covers_26h2_and_per_release_floors() {
     }
 }
 
+/// m2-followups AC-5: a revision is a full u32; five digits are judged by the floor only, on the release's own build.
+#[test]
+fn five_digit_revisions_are_judged_by_the_floor_only() {
+    let host = |release, build, revision, arch| HostInfo {
+        release,
+        build,
+        revision,
+        arch,
+    };
+    for revision in [9999, 10000, 54321, u32::MAX] {
+        for (release, build) in [
+            (WindowsRelease::H24H2, 26100),
+            (WindowsRelease::H25H2, 26200),
+            (WindowsRelease::H26H2, 26300),
+        ] {
+            let ok = host(release, build, revision, Arch::X64);
+            assert!(ok.is_supported(), "{ok:?}");
+            assert!(!host(release, build, revision, Arch::Arm64).is_supported());
+            assert!(!host(release, build + 100, revision, Arch::X64).is_supported());
+            assert!(!host(WindowsRelease::Other, build, revision, Arch::X64).is_supported());
+        }
+    }
+    // One digit fewer than a five-digit value is a different, lower revision.
+    assert!(!host(WindowsRelease::H26H2, 26300, 1000, Arch::X64).is_supported());
+}
+
 struct Fake {
     host: HostInfo,
     caps: Vec<Capability>,
@@ -2548,4 +2574,67 @@ fn fake_cause_recorded_as_supervision_returns_still_applies() {
     let o = after_result(RunOutcome::Finished, None, None);
     assert_eq!(o.finished.status, RunStatus::Completed);
     assert!(o.finished.output.is_some());
+}
+
+/// m2-followups spec R3: `backend_entered` is per call and true only once `spawn_fixed_worker` is about to be
+/// called; every refusal before that statement leaves it false, a backend error and a success leave it true.
+#[test]
+fn fake_backend_entered_is_a_per_call_flag_set_only_at_backend_entry() {
+    let run = || RunId::parse(RUN).unwrap();
+    let ready = |sandbox: &mut Sandbox<Fake>| {
+        let caps = sandbox.probe(Policy::P0.required()).unwrap();
+        sandbox.prepare(caps, Policy::P0, run()).unwrap()
+    };
+    // Before any spawn the flag is false.
+    assert!(!Sandbox::new(Fake::healthy()).backend_entered());
+
+    // Preparation expiry, then a backend error, then an admission refusal after the uncertain run, in one Sandbox.
+    let mut sandbox = Sandbox::new(Fake::healthy());
+    let expired = ready(&mut sandbox);
+    let failing = ready(&mut sandbox);
+    let refused = ready(&mut sandbox);
+    sandbox.backend_mut().clock = Duration::from_secs(30);
+    assert_eq!(
+        sandbox.spawn(expired).err(),
+        Some(prepare_time(Stage::Bootstrapping, 30_000))
+    );
+    assert!(!sandbox.backend_entered());
+    sandbox.backend_mut().clock = Duration::from_secs(1);
+    sandbox.backend_mut().spawn = Err(Fault::SetupFailed);
+    assert_eq!(
+        sandbox.spawn(failing).err(),
+        Some(err(ErrorCode::IsolationSetupFailed, Stage::Bootstrapping))
+    );
+    assert!(sandbox.backend_entered(), "a backend error is an entry");
+    assert_eq!(
+        sandbox.spawn(refused).err(),
+        Some(err(ErrorCode::CleanupFailed, Stage::Bootstrapping))
+    );
+    assert!(!sandbox.backend_entered(), "the flag is per call");
+    assert_eq!(sandbox.backend().spawned, 0);
+
+    // A console stop refuses enter(Starting) before the backend call.
+    let mut sandbox = Sandbox::new(Fake {
+        signal: Some("starting"),
+        ..Fake::healthy()
+    });
+    let prepared = ready(&mut sandbox);
+    assert_eq!(
+        sandbox.spawn(prepared).err(),
+        Some(err(SIGNAL_ABORT, Stage::Bootstrapping))
+    );
+    assert!(!sandbox.backend_entered());
+    assert_eq!(sandbox.backend().spawned, 0);
+
+    // A success is an entry, and the next refused call clears the flag again.
+    let mut sandbox = Sandbox::new(Fake::healthy());
+    let prepared = ready(&mut sandbox);
+    let worker = sandbox.spawn(prepared).unwrap();
+    assert!(sandbox.backend_entered());
+    assert_eq!(sandbox.backend().spawned, 1);
+    sandbox.terminate_and_collect(worker);
+    let prepared = ready(&mut sandbox);
+    sandbox.backend_mut().clock = Duration::from_secs(60);
+    assert!(sandbox.spawn(prepared).is_err());
+    assert!(!sandbox.backend_entered());
 }
