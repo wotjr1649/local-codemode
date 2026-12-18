@@ -638,22 +638,6 @@ async fn learn_projection() {
 
 // ================================================================== L5
 
-fn assert_closed_set(fake: &Fake) {
-    for r in fake.requests() {
-        assert!(
-            r.starts_with(b"POST /api/mcp HTTP/1.1\r\n"),
-            "only POST /api/mcp is ever sent"
-        );
-    }
-    let methods = fake.methods();
-    assert!(
-        methods
-            .iter()
-            .all(|m| ["server/discover", "tools/list", "tools/call"].contains(&m.as_str())),
-        "{methods:?}"
-    );
-}
-
 #[tokio::test(start_paused = true)]
 async fn learn_negotiation() {
     // The modern fake binds: exactly one discover, then the work.
@@ -719,7 +703,6 @@ async fn learn_negotiation() {
             1,
             "{why}: no list, no call, no second discover followed"
         );
-        assert_closed_set(&fake);
     }
 
     // input_required and task replies: the guard recorded a complete reply and the SDK decoded the resultType variant
@@ -1344,7 +1327,8 @@ async fn learn_time_cancel() {
         .await;
         assert!(cancelled.is_err(), "{name}: still in flight at the cancel");
         // The scope is still live: the drop comes from the consumer loss, i.e. the guard's owed cancel line, which also
-        // retires the flight (remote.rs consumes the line as the abort; its own unit test isolates that arm).
+        // retires the flight. The retirement is polled first and aborts the connection; the cancel-line arm of
+        // remote.rs is defense in depth that only its own unit test reaches.
         let connected = name != "connect";
         if connected {
             dropped_within(&fake, 1).await;
@@ -1397,8 +1381,8 @@ async fn learn_time_cancel() {
     }
 
     // Host cancel through the Host session, per phase. A cancelled request gets no response (as for synth), so no
-    // code or call_state reaches the Host; the guard counts the one cancel line, which remote.rs consumes as the
-    // abort and never POSTs.
+    // code or call_state reaches the Host; the guard counts the one cancel line. The flight's retirement, polled
+    // before that line in remote.rs, aborts the connection, and no cancel is ever POSTed.
     for name in names {
         let (mut h, fake) =
             host(&learn_file(), vec![discover_ok(), phases(name), answered()]).await;

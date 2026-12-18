@@ -1,7 +1,7 @@
 # Golden vectors of the M4 Learn leg (m4-learn-readonly)
 
-Status: draft, not yet approved. The owner approves the SHA-256 of every file below before any test reads one; the
-approved list then lives in `tests/learn.rs` and is checked before the first read. Synthetic content only: nothing here
+Status: approved. The owner approved the SHA-256 of every file below before any test read one; the approved list
+lives in `tests/support/learn_fake.rs` and is checked before the first read. Synthetic content only: nothing here
 is copied from a Microsoft page, and no personal or machine data is in any file. `example.invalid` is the reserved
 non-resolving test domain. Files are byte-exact (`-text`): CRLF stays CRLF.
 
