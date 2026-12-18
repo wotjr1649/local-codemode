@@ -15,9 +15,7 @@ mod runs;
 mod volumes;
 
 pub use canary::{IpcCanary, RegistryCanary, UncCanary, open_event_control, open_process_control};
-pub use gate::{
-    Key, ProbeFacts, STALE_LATCH, append_stale, hex, repo_root, sha256, stale_latched, stale_line,
-};
+pub use gate::{ProbeFacts, TESTED_DRIVE_KINDS, hex, sha256};
 pub use grants::{
     GrantScan, MAX_DEPTH, MAX_KEYS, MAX_SERVICES, SERVICE_TOTAL, TOTAL, USER_SID,
     capability_grants, redact_user_sids,
@@ -27,8 +25,9 @@ pub use policy::{
     LONG_GRANTED_CANARY, PROTECTED_CANARY, SHARED_ACL_CANARY, SubtreeScan, VOLUME_JUNCTION,
     container_aces, create_app_writable_dir, create_granted_canary, create_junction,
     create_protected_canary, create_shared_acl_canary, create_volume_junction, dacl_entries,
-    file_canary_deny_list, listed_scan, reopened_roots, restrict_app_writable_dir,
-    subtree_dacl_scan, subtree_dacl_scan_until, subtree_scan_dir, windows_dir, worker_image,
+    file_canary_deny_list, reopened_roots, restrict_app_writable_dir, scan_failure,
+    state_root_clear, state_root_ok, subtree_dacl_scan, subtree_dacl_scan_until, subtree_scan_dir,
+    windows_dir, worker_image,
 };
 pub use process::{
     HandleEntry, HandleProbe, TokenDetail, agentic_capability_sid, observe_process,
@@ -162,6 +161,46 @@ pub fn mxc_facts() -> MxcFacts {
     }
 }
 
+/// The install directory (K1): the canonical parent directory of the running image, verbatim prefix dropped. It comes
+/// from the process image path only, never from an environment variable, the working directory or a project file.
+pub fn install_dir() -> Result<PathBuf, &'static str> {
+    // SAFETY: 현재 프로세스 의사 핸들은 닫을 필요가 없다.
+    let exe = process::image_path(unsafe { GetCurrentProcess() })
+        .map_err(|_| "current image path unavailable")?;
+    install_dir_of(&exe)
+}
+
+fn install_dir_of(exe: &std::path::Path) -> Result<PathBuf, &'static str> {
+    let canonical = std::fs::canonicalize(exe).map_err(|_| "image path cannot be canonicalized")?;
+    // std returns the verbatim form; drop the prefix for a drive path so later joins stay plain.
+    let plain = match canonical.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+        _ => canonical,
+    };
+    plain
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .ok_or("image has no directory")
+}
+
+/// The state root (K1): the parent of the install directory when its final name is `bin` (ASCII case-insensitive),
+/// else the install directory itself. A pure function of the path.
+fn state_root_of(install: &std::path::Path) -> PathBuf {
+    let bin = install
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("bin"));
+    match install.parent() {
+        Some(parent) if bin => parent.to_path_buf(),
+        _ => install.to_path_buf(),
+    }
+}
+
+/// The state root of the running image: run directories, locks and other state live below it (K2).
+pub fn state_root() -> Result<PathBuf, &'static str> {
+    install_dir().map(|dir| state_root_of(&dir))
+}
+
 /// 감독 대기 간격. 출력 예산 위반 표시를 이 간격으로 확인한다.
 const POLL: Duration = Duration::from_millis(20);
 
@@ -198,10 +237,8 @@ pub struct WindowsBackend {
     started: Instant,
     /// prepare가 만든 (외부 Job, Worker 전용 Job). spawn이 가져간다.
     jobs: Option<(Job, Job)>,
-    /// probe(gate_row)가 잠근 CLI·Worker 이미지. spawn이 가져가 회수 때까지 쥔다.
+    /// The CLI and Worker images locked at probe; spawn takes them and holds them until the reap.
     images: Option<gate::Images>,
-    /// probe에서 일치한 관문 인정표 행. P0 Worker의 Ready 대조에 쓴다.
-    row: Option<gate::Row>,
     probe: Option<ProbeFacts>,
     /// probe 때 MXC가 PSEC와 deny 경로 지원을 보고했다.
     mxc_ok: bool,
@@ -211,12 +248,12 @@ pub struct WindowsBackend {
     last_reap: Option<ReapDetail>,
     /// 시험 정책의 deny 목록: 같은 conformance 호출이 Worker 생성 전에 한 하위 트리 검사에서 온다(plan §2-23 a).
     test_deny: Option<Vec<String>>,
-    /// P0 준비가 행 대조를 마친 deny 목록. spawn이 가져간다.
+    /// The P0 deny list of this run's scan (K6); spawn takes it.
     deny: Option<Vec<String>>,
-    /// 마지막 P0 준비의 목록 재읽기 소요 시간(보고용).
-    reread: Option<Duration>,
-    /// P0 재읽기 차이를 `stale-gate-row`에 덧붙이지 못했다(plan §2-23 h `stale_latch_write_failed`).
-    stale_latch_write_failed: bool,
+    /// Conformance only: hash both images when locking them (K10, K11). The product path never hashes.
+    hash_images: bool,
+    /// The time the probe began (`now()` of this backend); the P0 scan deadline is this plus the preparation deadline.
+    probe_at: Option<Duration>,
 }
 
 impl WindowsBackend {
@@ -225,15 +262,14 @@ impl WindowsBackend {
             started: Instant::now(),
             jobs: None,
             images: None,
-            row: None,
             probe: None,
             mxc_ok: false,
             stages: false,
             last_reap: None,
             test_deny: None,
             deny: None,
-            reread: None,
-            stale_latch_write_failed: false,
+            hash_images: false,
+            probe_at: None,
         }
     }
 
@@ -241,11 +277,12 @@ impl WindowsBackend {
     pub fn conformance() -> Self {
         Self {
             stages: true,
+            hash_images: true,
             ..Self::new()
         }
     }
 
-    /// 마지막 probe의 관측(키·이미지 해시·문자 드라이브·인정표 판정). probe 전이면 None.
+    /// 마지막 probe의 관측(이미지 해시·문자 드라이브). probe 전이면 None.
     pub fn probe_facts(&self) -> Option<&ProbeFacts> {
         self.probe.as_ref()
     }
@@ -264,58 +301,6 @@ impl WindowsBackend {
     pub fn test_deny_list(&self) -> Option<&[String]> {
         self.test_deny.as_deref()
     }
-
-    /// probe에서 일치한 행의 하위 트리 판정 해시(doctor의 새 검사 대조용). 행이 없으면 None.
-    pub fn row_verdict_sha256(&self) -> Option<&str> {
-        self.row.as_ref().map(|r| r.subtree_dacl_sha256.as_str())
-    }
-
-    /// 마지막 P0 준비의 목록 재읽기 소요 시간. 하지 않았으면 None.
-    pub fn reread_took(&self) -> Option<Duration> {
-        self.reread
-    }
-
-    /// P0 재읽기 차이를 `stale-gate-row`에 덧붙이지 못했다. 그 실행은 PolicyNotEnforceable이고 비0으로 끝내야 한다.
-    pub fn stale_latch_write_failed(&self) -> bool {
-        self.stale_latch_write_failed
-    }
-}
-
-/// P0 목록 재읽기 예산(plan §2-23 a): 준비 deadline 10초 안에서 2초.
-pub const REREAD_BUDGET: Duration = Duration::from_secs(2);
-
-/// P0 목록 재읽기의 판정(plan §2-23 h). Use는 행 목록을 쓴다. Refuse는 잠금 없이 PolicyNotEnforceable, Stale은
-/// PolicyNotEnforceable과 `stale-gate-row` 덧붙이기다. 예산 초과·재읽기 불가는 차이가 아니라 증명 실패다.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Reread {
-    Use,
-    Refuse,
-    Stale,
-}
-
-/// 다시 읽은 판정 해시가 행의 판정 해시와 같고 예산 안이면 Use다. 행 목록 자체가 판정 해시와 맞지 않아도(행 손상)
-/// 다시 계산한 값이 다르므로 Stale이다.
-pub fn reread_verdict(fresh: &io::Result<String>, row: &str, took: Duration) -> Reread {
-    match fresh {
-        _ if took > REREAD_BUDGET => Reread::Refuse,
-        Ok(hash) if hash == row => Reread::Use,
-        Ok(_) => Reread::Stale,
-        Err(_) => Reread::Refuse,
-    }
-}
-
-/// Stale이면 잠금 한 줄을 한 번만 덧붙인다(재시도 없음). 덧붙이기에 실패했으면 참이다.
-fn record_stale(row: &gate::Row, fresh: &str, append: impl FnOnce(&str) -> io::Result<()>) -> bool {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    append(&gate::stale_line(
-        &row.key,
-        &row.subtree_dacl_sha256,
-        fresh,
-        now,
-    ))
-    .is_err()
 }
 
 /// 회수 세부(spec §9 conformance 실행 보고).
@@ -392,8 +377,6 @@ pub struct WindowsWorker {
     images: gate::Images,
     /// probe 때의 문자 드라이브(루트, 종류). 회수 때 다시 읽어 대조한다.
     drives: Vec<(String, &'static str)>,
-    /// P0이면 대조할 행. 시험 정책은 None.
-    row: Option<gate::Row>,
     /// Ready 관측에서 읽은 Worker 토큰 집합(보고용).
     token: OnceCell<Vec<String>>,
     mxc_ok: bool,
@@ -782,24 +765,26 @@ impl Backend for WindowsBackend {
         host_facts().info
     }
 
-    /// 지원 Host이고 MXC가 PSEC와 deny 경로 지원을 보고할 때 observe가 실행마다 확인하는 기능만 보고한다(D-4).
-    /// PSEC 적용·파일·네트워크 차단·전용 IPC·핸들 미상속은 여기서 보고하지 않고 관문 인정표 행으로만 인정한다.
+    /// When MXC reports PSEC and deny-path support, reports the capabilities that `observe` checks on every run (K4, K5).
+    /// The host build is no longer checked here: `doctor` and the conformance probe do that.
     fn capabilities(&mut self) -> Vec<Capability> {
+        self.probe_at = Some(self.started.elapsed());
         let mxc = mxc_facts();
         self.mxc_ok = mxc.psec_api_present && mxc.deny_paths;
-        if host_facts().info.is_supported() && self.mxc_ok {
+        if self.mxc_ok {
             crate::policy::PER_RUN.to_vec()
         } else {
             Vec::new()
         }
     }
 
-    fn gate_row(&mut self) -> Option<bool> {
-        let (facts, images, row) = gate::probe(&host_facts());
-        (self.probe, self.images, self.row) = (Some(facts), images, row);
-        // 이미지를 잠그지 못했거나 드라이브를 읽지 못했으면 두 정책 모두 probe에서 거부한다(D-4).
-        self.images.as_ref()?;
-        Some(self.row.is_some())
+    fn observe_probe(&mut self, tested_kinds_only: bool) -> bool {
+        let (facts, images) = gate::probe(self.hash_images);
+        let kinds_ok =
+            !tested_kinds_only || gate::drive_kinds_ok(&facts.drives, TESTED_DRIVE_KINDS);
+        (self.probe, self.images) = (Some(facts), images);
+        // A failed image lock, an unreadable drive list or an untested drive kind refuses the probe (K4, K11, P2-11).
+        self.images.is_some() && kinds_ok
     }
 
     fn prepare(&mut self, policy: &Policy, run_id: &RunId) -> Result<(), Fault> {
@@ -807,31 +792,23 @@ impl Backend for WindowsBackend {
         if self.images.is_none() {
             return Err(Fault::SetupFailed);
         }
+        // K3: the state root must not be a reopened path or inside one. Checked before a run directory, a lock or a
+        // file is created.
+        if !policy::state_root_ok() {
+            return Err(Fault::NotEnforceable);
+        }
         // spec §5·plan §2-23 c: 실행 디렉터리(없으면 그것이 상속할 상위)가 앱 패키지 그룹·ALL RESTRICTED·capability SID에
         // 허용을 주면 Worker를 만들지 않는다. 아무것도 만들기 전이라 회수 잠금 대상이 아니다.
         if policy::run_dir_grants_ok(run_id, policy.readonly_test()).is_err() {
             return Err(Fault::NotEnforceable);
         }
-        // plan §2-23 a·h: P0는 행의 deny_list를 쓰되, 목록 항목의 판정 투영을 다시 읽어 다시 계산한 판정 해시가 행과
-        // 같을 때만 쓴다(예산 2초). 다르면 거부하고 stale-gate-row에 덧붙인다.
+        // K6: P0 scans the reopened roots now and uses the resulting deny list; an incomplete scan refuses. The scan
+        // deadline is the probe time plus the preparation deadline, the instant `prepare_expired` checks at spawn.
         self.deny = None;
         if policy.fixture().is_none() {
-            let row = self.row.as_ref().ok_or(Fault::NotEnforceable)?;
-            let started = Instant::now();
-            let fresh = policy::reopened_roots(None)
-                .and_then(|roots| policy::listed_scan(&row.deny_list, &roots))
-                .and_then(|scan| scan.verdict_sha256());
-            let took = started.elapsed();
-            self.reread = Some(took);
-            match reread_verdict(&fresh, &row.subtree_dacl_sha256, took) {
-                Reread::Use => self.deny = Some(row.deny_list.clone()),
-                Reread::Refuse => return Err(Fault::NotEnforceable),
-                Reread::Stale => {
-                    let fresh = fresh.as_deref().unwrap_or_default();
-                    self.stale_latch_write_failed = record_stale(row, fresh, gate::append_stale);
-                    return Err(Fault::NotEnforceable);
-                }
-            }
+            let probe_at = self.probe_at.ok_or(Fault::SetupFailed)?;
+            let until = self.started + probe_at + policy.deadlines().prepare;
+            self.deny = Some(scan_verdict(policy::subtree_dacl_scan_until(Some(until)))?);
         }
         let outer = Job::create(Limits::outer(policy)).map_err(|_| Fault::SetupFailed)?;
         let worker = Job::create(Limits::worker_only(policy)).map_err(|_| Fault::SetupFailed)?;
@@ -852,8 +829,6 @@ impl Backend for WindowsBackend {
             .ok_or(Fault::SetupFailed)?
             .drives
             .clone();
-        // 시험 정책은 행을 쓰지 않는다. P0는 probe에서 행이 일치해야 여기까지 온다.
-        let row = self.row.clone().filter(|_| policy.fixture().is_none());
         let deadlines = policy.deadlines();
         // plan §2-23 h: deny 목록을 launcher 생성 전에 보호된 소유자 전용 파일로 쓰고 그 SHA-256만 넘긴다. 목록이
         // 없거나 쓰지 못하면 넣지 못한 것이므로 PolicyNotEnforceable이다.
@@ -972,7 +947,6 @@ impl Backend for WindowsBackend {
             policy: *policy,
             images,
             drives,
-            row,
             token: OnceCell::new(),
             mxc_ok: self.mxc_ok,
             denied,
@@ -1072,12 +1046,7 @@ impl Backend for WindowsBackend {
         );
         let _ = p.checks.set(checks);
         let supervised = checks.supervised == Some(true);
-        let enforced = credit(
-            supervised,
-            p.row.as_ref().map(|row| row.worker_token.as_slice()),
-            p.token.get().map(Vec::as_slice),
-            p.mxc_ok,
-        );
+        let enforced = credit(&p.policy, supervised, p.mxc_ok);
         Observation {
             alive: checks.alive == Some(true),
             supervised,
@@ -1250,20 +1219,22 @@ fn hold_output(read_until: &Mutex<Instant>, until: Instant) {
     *read_until.lock().unwrap_or_else(|e| e.into_inner()) = until;
 }
 
-/// [D-4] 기능 인정. Host 감독 관측이 모두 성립하고 probe 때 MXC가 PSEC·deny 경로를 보고했어야 실행별 관측분을
-/// 인정하고, 그 위에 P0 행의 Worker 토큰 집합이 이번 Worker와 같을 때만 조합 관문 기능까지 인정한다.
-/// 토큰 관측만으로는 PSEC·차단·IPC·상속을 인정하지 않는다.
-fn credit(
-    supervised: bool,
-    row_token: Option<&[String]>,
-    token: Option<&[String]>,
-    mxc_ok: bool,
-) -> Vec<Capability> {
-    match (supervised && mxc_ok, row_token, token) {
-        (false, _, _) => Vec::new(),
-        (true, Some(row), Some(seen)) if row == seen => Policy::P0.required().to_vec(),
-        (true, _, _) => crate::policy::PER_RUN.to_vec(),
+/// Capability credit (K4). Only when every supervision observation held and MXC reported PSEC and deny-path support at
+/// probe is anything credited: the nine required capabilities for the P0 policy, the per-run four for the conformance
+/// policy. The token set is observed against the fixed allow lists in `supervised`, not compared with a row.
+fn credit(policy: &Policy, supervised: bool, mxc_ok: bool) -> Vec<Capability> {
+    if supervised && mxc_ok {
+        policy.required().to_vec()
+    } else {
+        Vec::new()
     }
+}
+
+/// K6: a scan that did not finish (over a cap, past the deadline, an unlistable top-level root, an underivable capability
+/// SID) refuses with no partial list; a complete scan gives the deny list whatever number of entries it lists.
+fn scan_verdict(scan: io::Result<SubtreeScan>) -> Result<Vec<String>, Fault> {
+    scan.map(|scan| scan.deny_list())
+        .map_err(|_| Fault::NotEnforceable)
 }
 
 /// launcher가 보고한 거부 루트와 probe 때 문자 드라이브 루트가 집합으로 같다.
@@ -1493,15 +1464,11 @@ fn aces_released(found: Option<[io::Result<bool>; 3]>) -> Option<bool> {
     rank(&found?.map(|has| has.ok().map(|has| !has)))
 }
 
-/// (3)을 보는 경로: 이미지 디렉터리, Worker 이미지, 이 실행의 `.local\runs\RUN_ID`. 정하지 못하면 None.
+/// The paths of (3): the image directory, the Worker image and this run's `<root>\runs\RUN_ID`; None when unresolved.
 fn ace_paths(run_id: &RunId) -> Option<[PathBuf; 3]> {
     let image = policy::worker_image().ok()?;
     let dir = image.parent()?.to_path_buf();
-    let run = gate::repo_root()
-        .ok()?
-        .join(".local")
-        .join("runs")
-        .join(run_id.as_str());
+    let run = state_root().ok()?.join("runs").join(run_id.as_str());
     Some([dir, image, run])
 }
 
@@ -1882,8 +1849,9 @@ mod tests {
         ] {
             assert!(!crate::policy::PER_RUN.contains(&c), "{c:?}");
         }
-        // 행이 없으면 아무 기능도 P0에 인정되지 않는다.
-        assert!(crate::credited(&crate::policy::PER_RUN, false).is_empty());
+        // Nothing observed per run credits none of the per-run four; the four observed credit all nine.
+        assert!(crate::credited(&[]).iter().all(|c| !c.observed_per_run()));
+        assert_eq!(crate::credited(&crate::policy::PER_RUN).len(), 9);
     }
 
     fn set(items: &[&str]) -> Vec<String> {
@@ -1891,26 +1859,87 @@ mod tests {
     }
 
     #[test]
-    fn credit_needs_supervision_mxc_and_the_row_token_set() {
-        let row = set(&["group:S-1-1-0:0x00000007"]);
-        let other = set(&["group:S-1-1-0:0x00000003"]);
-        let p0 = |c: &[Capability]| Policy::P0.required().iter().all(|r| c.contains(r));
-        let per_run = crate::policy::PER_RUN.to_vec();
-        // 일치: 9개 모두.
-        assert!(p0(&credit(true, Some(&row), Some(&row), true)));
-        // 토큰 불일치·토큰 미관측·행 없음: 실행별 관측분만이라 P0는 성립하지 않는다.
-        for (row_token, token) in [
-            (Some(row.as_slice()), Some(other.as_slice())),
-            (Some(row.as_slice()), None),
-            (None, Some(row.as_slice())),
-        ] {
-            let got = credit(true, row_token, token, true);
-            assert_eq!(got, per_run, "{row_token:?} {token:?}");
-            assert!(!p0(&got));
+    fn credit_needs_supervision_and_mxc_and_follows_the_policy() {
+        let conformance = Policy::conformance("smoke");
+        // Supervision and MXC support credit the policy's required set: nine for P0, the per-run four otherwise.
+        assert_eq!(credit(&Policy::P0, true, true), Policy::P0.required());
+        assert_eq!(credit(&Policy::P0, true, true).len(), 9);
+        assert_eq!(
+            credit(&conformance, true, true),
+            crate::policy::PER_RUN.to_vec()
+        );
+        // Without MXC PSEC and deny-path support or with a broken supervision observation nothing is credited.
+        for policy in [Policy::P0, conformance] {
+            assert!(credit(&policy, true, false).is_empty());
+            assert!(credit(&policy, false, true).is_empty());
         }
-        // MXC가 PSEC·deny 경로를 보고하지 않았거나 감독 관측이 깨졌으면 아무것도 인정하지 않는다.
-        assert!(credit(true, Some(&row), Some(&row), false).is_empty());
-        assert!(credit(false, Some(&row), Some(&row), true).is_empty());
+    }
+
+    #[test]
+    fn scan_verdict_rows() {
+        let one = SubtreeScan {
+            modifiable_entries: vec![("readonly0\\a".to_owned(), "x".to_owned())],
+            ..SubtreeScan::default()
+        };
+        // A complete scan gives its deny list, however many entries it lists; an empty list is still complete.
+        assert_eq!(scan_verdict(Ok(one)), Ok(vec!["readonly0\\a".to_owned()]));
+        assert_eq!(scan_verdict(Ok(SubtreeScan::default())), Ok(Vec::new()));
+        // Every incomplete outcome refuses: over the entry or depth cap, past the deadline, an unlistable top-level
+        // root, an underivable capability SID.
+        for error in [
+            io::Error::new(
+                io::ErrorKind::QuotaExceeded,
+                "subtree larger than the scan limit",
+            ),
+            io::Error::new(
+                io::ErrorKind::QuotaExceeded,
+                "subtree deeper than the scan limit",
+            ),
+            io::Error::new(io::ErrorKind::TimedOut, "subtree scan over budget"),
+            io::Error::from_raw_os_error(5),
+            io::Error::new(
+                io::ErrorKind::Unsupported,
+                "capability SID cannot be derived",
+            ),
+        ] {
+            assert_eq!(scan_verdict(Err(error)), Err(Fault::NotEnforceable));
+        }
+    }
+
+    #[test]
+    fn state_root_clear_rows() {
+        let reopened = [r"C:\t\bin".to_owned(), r"C:\Windows\System32".to_owned()];
+        let clear = |root: &str| policy::state_root_clear(std::path::Path::new(root), &reopened);
+        // The root of an install directory named bin is its parent: clear.
+        assert!(clear(r"C:\t"));
+        // A sibling directory is clear.
+        assert!(clear(r"C:\t\state"));
+        assert!(clear(r"C:\t\bin2"));
+        // Equal to the install directory, below it, equal to System32 or below it (ASCII case-insensitive): refused.
+        assert!(!clear(r"C:\t\bin"));
+        assert!(!clear(r"C:\T\BIN"));
+        assert!(!clear(r"C:\t\bin\state"));
+        assert!(!clear(r"C:\Windows\System32"));
+        assert!(!clear(r"c:\windows\system32\drivers"));
+        // A root above a reopened path is not inside it.
+        assert!(clear(r"C:\Windows"));
+    }
+
+    #[test]
+    fn state_root_rows() {
+        for (install, root) in [
+            (r"C:\t\bin", r"C:\t"),
+            (r"C:\t\BIN", r"C:\t"),
+            (r"C:\t\bin\bin", r"C:\t\bin"),
+            (r"C:\t\other", r"C:\t\other"),
+        ] {
+            let root_of = state_root_of(std::path::Path::new(install));
+            assert_eq!(root_of, std::path::Path::new(root), "{install}");
+        }
+        // The running test image is a real file: its install directory is its canonical parent without the verbatim prefix.
+        let dir = install_dir().unwrap();
+        assert!(dir.is_absolute() && !dir.to_string_lossy().starts_with(r"\\?\"));
+        assert_eq!(state_root().unwrap(), state_root_of(&dir));
     }
 
     #[test]
@@ -1975,7 +2004,7 @@ mod tests {
             r"readonly1\drivers".to_owned(),
         ];
         let run = RunId::parse("0123456789abcdef0123456789abcdef").unwrap();
-        let test = r"D:\r\.local\runs\0123456789abcdef0123456789abcdef\ro";
+        let test = r"D:\r\runs\0123456789abcdef0123456789abcdef\ro";
         let build = |policy: &Policy| {
             policy::request(
                 std::path::Path::new(r"D:\app\bin\codemode-worker.exe"),
@@ -2007,68 +2036,6 @@ mod tests {
             }
             assert_eq!(format!("{request:?}"), format!("{p0:?}"), "{fixture}");
         }
-    }
-
-    /// plan §2-23 a·h: P0 재읽기 판정. 예산(2초) 안에서 다시 계산한 판정 해시가 행과 같을 때만 행 목록을 쓴다. 다르면
-    /// 거부와 잠금 덧붙이기, 예산 초과·재읽기 불가는 잠금 없는 거부다(예산이 먼저다).
-    #[test]
-    fn p0_reread_uses_the_row_list_only_when_the_recomputed_hash_matches() {
-        assert_eq!(REREAD_BUDGET, Duration::from_secs(2));
-        let ok = |h: &str| -> io::Result<String> { Ok(h.to_owned()) };
-        let fast = Duration::from_millis(5);
-        assert_eq!(reread_verdict(&ok("h"), "h", fast), Reread::Use);
-        assert_eq!(reread_verdict(&ok("h"), "h", REREAD_BUDGET), Reread::Use);
-        assert_eq!(reread_verdict(&ok("i"), "h", fast), Reread::Stale);
-        let slow = REREAD_BUDGET + Duration::from_millis(1);
-        assert_eq!(reread_verdict(&ok("h"), "h", slow), Reread::Refuse);
-        assert_eq!(reread_verdict(&ok("i"), "h", slow), Reread::Refuse);
-        let failed: io::Result<String> = Err(io::Error::other("capability"));
-        assert_eq!(reread_verdict(&failed, "h", fast), Reread::Refuse);
-    }
-
-    /// plan §2-23 h (4): 차이는 행 키·두 해시·시각 한 줄을 한 번만 덧붙인다. 실패해도 재시도하지 않고
-    /// stale_latch_write_failed가 된다.
-    #[test]
-    fn a_stale_reread_appends_one_line_once_and_reports_a_failed_append() {
-        let row = gate::Row {
-            key: Key {
-                cli_sha256: "c".repeat(64),
-                worker_sha256: "w".repeat(64),
-                release: "26H2".into(),
-                build: 26300,
-                revision: 9550,
-                arch: "x64".into(),
-            },
-            drive_types: vec!["fixed".into()],
-            worker_token: Vec::new(),
-            subtree_dacl_sha256: "r".repeat(64),
-            deny_list: vec![r"readonly1\x".into()],
-        };
-        let mut calls = Vec::new();
-        let failed = record_stale(&row, &"f".repeat(64), |line| {
-            calls.push(line.to_owned());
-            Ok(())
-        });
-        assert!(!failed);
-        assert_eq!(calls.len(), 1);
-        let fields: Vec<&str> = calls[0].trim_end_matches('\n').split('\t').collect();
-        assert_eq!(fields.len(), 4);
-        assert_eq!(
-            fields[0],
-            format!("{}:{}:26H2:26300.9550:x64", "c".repeat(64), "w".repeat(64))
-        );
-        assert_eq!(
-            (fields[1], fields[2]),
-            ("r".repeat(64).as_str(), "f".repeat(64).as_str())
-        );
-        assert!(!calls[0].contains(r"readonly1\x") && !calls[0].contains(":\\"));
-        let mut tries = 0;
-        let failed = record_stale(&row, "f", |_| {
-            tries += 1;
-            Err(io::Error::other("disk"))
-        });
-        assert!(failed);
-        assert_eq!(tries, 1);
     }
 
     /// plan §2-13: launcher 실패 줄이 Host의 stderr 첫 줄 해석을 통과해도 상세가 남지 않고, 출력용 요약에는 원문이 없다.

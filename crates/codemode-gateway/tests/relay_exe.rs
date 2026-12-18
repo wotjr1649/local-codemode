@@ -1,6 +1,7 @@
-//! m2-run-code AC-3, AC-13: the Gateway executable and the Release core in one test root (R2 layouts), with synthetic
-//! settings. Ignored: run only on the owner's instruction, one test at a time with --exact; it starts the real core,
-//! which refuses a non-fixture before any latch, probe or spawn and refuses every run while a run lock exists.
+//! m2-run-code AC-3, AC-13 and p2-core-install K7: the Gateway executable, the Release core and the Release Worker in
+//! one test root (R2 layouts), with synthetic settings. Ignored: run only on the owner's instruction, one test at a
+//! time with --exact; it starts the real core, which refuses a non-fixture before any latch, probe or spawn, refuses
+//! every run while a blocking run lock exists and releases an ended lock whose run directory is absent.
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -22,6 +23,7 @@ use install::Install;
 
 const SETTINGS: &str = r#"{"version":1,"profiles":{"cc-g":{"mode":"G","host":"claude-code","record":false}},"servers":[{"server_id":"synth","allow":["echo"]}]}"#;
 const RUN: &str = "0123456789abcdef0123456789abcdef";
+const WORKER_EXE: &str = "codemode-worker.exe";
 
 fn repo_root() -> PathBuf {
     let root = std::fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")).unwrap();
@@ -123,25 +125,36 @@ fn codemode(result: &Value) -> &Value {
     &result["structuredContent"]["codemode"]
 }
 
-/// The Release core Cargo built, at the repository's own target directory.
-fn built_core() -> PathBuf {
-    repo_root()
+/// A Release executable Cargo built, at the repository's own target directory.
+fn built(name: &str) -> PathBuf {
+    let path = repo_root()
         .join(r"target\x86_64-pc-windows-msvc\release")
-        .join(CORE_EXE)
+        .join(name);
+    assert!(path.is_file(), "build the Release {name} first");
+    path
 }
 
-/// An `Install` holding the synthetic settings and the Release core copied next to the Gateway; returns it with the
-/// Gateway copy's path. The real core still derives the repository root from its own path until P2.
+/// An `Install` holding the synthetic settings and the Release core and Worker copied next to the Gateway; returns it
+/// with the Gateway copy's path. The core and the Worker derive their state root (`install.root`) from `bin`.
 fn test_root(case: &str) -> (Install, PathBuf) {
-    let built_core = built_core();
-    assert!(built_core.is_file(), "build the Release core first");
     let install = Install::new(case);
     install.write_settings(SETTINGS);
     let core = core_path(&install.bin);
-    std::fs::copy(&built_core, &core).unwrap();
+    std::fs::copy(built(CORE_EXE), &core).unwrap();
     assert!(core.ends_with(CORE_EXE));
+    std::fs::copy(built(WORKER_EXE), install.bin.join(WORKER_EXE)).unwrap();
     let gateway = install.gateway();
     (install, gateway)
+}
+
+/// Plants the relay run lock of a synthetic ended owner (no process has this ID and creation time) in the install's
+/// `runs`, creating it; returns the lock path.
+fn plant_ended_lock(install: &Install) -> PathBuf {
+    let runs = install.root.join("runs");
+    std::fs::create_dir_all(&runs).unwrap();
+    let lock = runs.join(format!("cleanup-uncertain.relay-{RUN}"));
+    std::fs::write(&lock, format!("{RUN}\tUnknown\t1\t4294967294\t1\n")).unwrap();
+    lock
 }
 
 /// AC-3: hello and run between the executables; a non-fixture is the core's `rejected` result with no call.
@@ -164,16 +177,46 @@ fn handshake_between_executables() {
     drop(root);
 }
 
-/// AC-13: a planted run lock (a synthetic ended owner) refuses a fresh Gateway `run_code` and `codemode run-code`
-/// with CleanupFailed before any probe, and the lock stays.
+/// K7: a planted relay run lock whose owner has ended and whose `<root>\runs\<RUN_ID>` directory is absent is released
+/// at the next run: the run completes with cleanup `verified` and no lock name is left.
 #[test]
-#[ignore = "starts the real core executable; owner instruction only (m2-run-code AC-13)"]
-fn run_lock_refuses_after_restart() {
-    let (root, gateway) = test_root("relay-exe-run-lock");
-    let runs = root.root.join("runs");
-    std::fs::create_dir_all(&runs).unwrap();
-    let lock = runs.join(format!("cleanup-uncertain.relay-{RUN}"));
-    std::fs::write(&lock, format!("{RUN}\tUnknown\t1\t4294967294\t1\n")).unwrap();
+#[ignore = "starts the real core and Worker; owner instruction only (p2-core-install K7)"]
+fn ended_lock_without_run_dir_is_released() {
+    let (root, gateway) = test_root("relay-exe-lock-free");
+    let lock = plant_ended_lock(&root);
+    let mut gw = Gw::start(&gateway, "cc-g");
+    let r = gw.run(&fixture("relay", "g-echo"));
+    assert!(r.get("isError").is_none(), "{r}");
+    let run = &codemode(&r)["run"];
+    assert_eq!(
+        (&run["status"], &run["cleanup"]),
+        (&json!("completed"), &json!("verified")),
+        "{r}"
+    );
+    gw.close(Duration::from_secs(5));
+    assert!(
+        !lock.exists(),
+        "the ended lock without a directory is released"
+    );
+    let left: Vec<String> = std::fs::read_dir(root.root.join("runs"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n.starts_with("cleanup-uncertain"))
+        .collect();
+    assert!(left.is_empty(), "no lock name is left: {left:?}");
+}
+
+/// K7 (AC-13): a planted relay run lock whose owner has ended and whose run directory is present stays, and a fresh
+/// Gateway `run_code` and `codemode run-code` refuse with CleanupFailed before any probe. The directory holds a file
+/// besides a deny list, so the start's orphan cleanup keeps it.
+#[test]
+#[ignore = "starts the real core executable; owner instruction only (p2-core-install K7, m2-run-code AC-13)"]
+fn ended_lock_with_run_dir_stays_and_refuses() {
+    let (root, gateway) = test_root("relay-exe-lock-stays");
+    let lock = plant_ended_lock(&root);
+    let run_dir = root.root.join("runs").join(RUN);
+    std::fs::create_dir(&run_dir).unwrap();
+    std::fs::write(run_dir.join("keep.txt"), "x").unwrap();
     for _ in 0..2 {
         let mut gw = Gw::start(&gateway, "cc-g");
         let r = gw.run(&fixture("relay", "g-echo"));
@@ -190,5 +233,12 @@ fn run_lock_refuses_after_restart() {
         .unwrap();
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stdout).contains("CleanupFailed"));
-    assert!(lock.is_file(), "only the owner removes a run lock");
+    assert!(lock.is_file(), "only the owner removes a blocking run lock");
+    assert!(
+        run_dir.is_dir(),
+        "the run directory is not deleted by the rule"
+    );
+    // The planted state is this test's own: remove it so the root can be removed. A failed assertion above keeps it.
+    std::fs::remove_dir_all(&run_dir).unwrap();
+    std::fs::remove_file(&lock).unwrap();
 }

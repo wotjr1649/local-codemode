@@ -234,9 +234,10 @@ pub trait Backend {
     fn host_info(&mut self) -> HostInfo;
     /// 이 Backend가 실행마다 Host 관측으로 확인하는 기능([D-4] 실행별 관측분)만.
     fn capabilities(&mut self) -> Vec<Capability>;
-    /// probe 단계 관측(이미지 잠금·해시, 문자 드라이브)을 하고, 그 결과가 [D-4] 관문 인정표의 행과 일치하는지.
-    /// None은 관측 실패이며 두 정책 모두 거부된다. 시험 정책은 행 일치를 요구하지 않는다.
-    fn gate_row(&mut self) -> Option<bool>;
+    /// Probe-stage observation (K4, K11, P2-11): lock the images and read the lettered drives. False refuses the
+    /// probe for both policies. `tested_kinds_only` is true for the product probe: a lettered drive of a kind outside
+    /// the compiled tested set also refuses; the conformance probe passes false and gathers the evidence instead.
+    fn observe_probe(&mut self, tested_kinds_only: bool) -> bool;
     /// run_id는 Worker 생성 전 실행 디렉터리 확인(spec §5)에만 쓴다.
     fn prepare(&mut self, policy: &Policy, run_id: &RunId) -> Result<(), Fault>;
     /// 고정 Worker 이미지만 payload 없이 생성한다. run_id는 Worker Hello의 귀속에만 쓴다.
@@ -502,37 +503,40 @@ impl<B: Backend> Sandbox<B> {
         &mut self.backend
     }
 
-    /// 지원 Host와 required 기능을 확인한다. 기능은 [D-4]대로 관문 인정표 행과 실행별 관측으로만 인정하며
-    /// 하나라도 없으면 Worker를 만들지 않는다.
+    /// Checks the required capabilities (K4); a missing one means no Worker is created. The product probe does not check
+    /// the host build (K5).
     pub fn probe(&mut self, required: &[Capability]) -> Result<Capabilities, SandboxError> {
-        self.probe_with(required, true)
+        self.probe_with(required, false)
     }
 
-    /// [D-4] 시험 정책 probe. CLI `conformance` 명령만 부른다. 행을 요구하지 않고 실행별 관측 기능만 확인한다. 결과로는 P0를 준비할 수 없다.
+    /// [D-4] 시험 정책 probe. CLI `conformance` 명령만 부른다. 실행별 관측 기능만 확인한다. 결과로는 P0를 준비할 수 없다.
     pub fn probe_conformance(
         &mut self,
         _entry: &ConformanceEntry,
     ) -> Result<Capabilities, SandboxError> {
-        self.probe_with(&crate::policy::PER_RUN, false)
+        self.probe_with(&crate::policy::PER_RUN, true)
     }
 
     fn probe_with(
         &mut self,
         required: &[Capability],
-        needs_row: bool,
+        conformance: bool,
     ) -> Result<Capabilities, SandboxError> {
         // 회수가 불확실하면 이후 probe 거부가 case를 refused로 바꾸지 못하게 기능 확인보다 먼저 거부한다.
         if self.cleanup_uncertain {
             return Err(error(ErrorCode::CleanupFailed, Stage::Probed));
         }
         let validated_at = self.backend.now();
-        if !self.backend.host_info().is_supported() {
+        // K5: only the conformance probe checks the host build (E-02); the product probe leaves it to `doctor`.
+        if conformance && !self.backend.host_info().is_supported() {
             return Err(error(ErrorCode::UnsupportedHost, Stage::Probed));
         }
         let observed = self.backend.capabilities();
-        // 이미지 잠금·드라이브 관측은 두 정책 모두 하고, 행 일치는 P0만 요구한다.
-        let row = self.backend.gate_row();
-        admit(true, &observed, row, required, needs_row).map_err(|c| error(c, Stage::Probed))?;
+        // The image lock and the drive observation run for both policies; the tested drive kinds bind the product probe.
+        if !self.backend.observe_probe(!conformance) {
+            return Err(error(ErrorCode::MissingCapability, Stage::Probed));
+        }
+        admit(true, &observed, required).map_err(|c| error(c, Stage::Probed))?;
         Ok(Capabilities {
             verified: required.to_vec(),
             validated_at,

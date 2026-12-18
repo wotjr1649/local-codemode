@@ -102,16 +102,15 @@ pub(super) fn failure_line(failure: Failure) -> String {
     format!("{ERROR_PREFIX}{}\n", failure.code())
 }
 
-/// 실행별 진단 파일 `<root>/.local/runs/RUN_ID/launcher-diagnostic.txt`. conformance harness가 회수해 옮기고 지운다(plan §2-16).
+/// The per-run diagnostic file `<root>/runs/RUN_ID/launcher-diagnostic.txt`. The conformance harness collects and removes it.
 pub(super) fn diagnostic_path(root: &Path, run_id: &RunId) -> PathBuf {
-    root.join(".local")
-        .join("runs")
+    root.join("runs")
         .join(run_id.as_str())
         .join("launcher-diagnostic.txt")
 }
 
 /// 상세를 기록하는 유일한 경로. 새 파일만 만들고(기존 파일을 덮지 않는다) 상한까지만 쓴다.
-/// shortcut: `.local/runs` 자체의 link·reparse 검사는 하지 않는다. conformance harness가 run 디렉터리를 만들 때 검사한다.
+/// shortcut: `<root>/runs` 자체의 link·reparse 검사는 하지 않는다. conformance harness가 run 디렉터리를 만들 때 검사한다.
 fn write_diagnostic(root: &Path, run_id: &RunId, detail: &str) -> io::Result<()> {
     let path = diagnostic_path(root, run_id);
     if let Some(dir) = path.parent() {
@@ -140,7 +139,7 @@ pub(super) fn report(
 /// 실패 코드 줄을 stderr에, 상세를 진단 파일에 쓰고 종료 코드를 돌려준다.
 fn fail(run_id: &RunId, failure: Failure, detail: &str, exit: u8) -> ExitCode {
     let line = report(failure, detail, |d| {
-        let root = super::repo_root().map_err(io::Error::other)?;
+        let root = super::state_root().map_err(io::Error::other)?;
         write_diagnostic(&root, run_id, d)
     });
     let mut diag = io::stderr();
@@ -803,9 +802,7 @@ mod tests {
         let path = diagnostic_path(Path::new(r"D:\repo"), &run);
         assert_eq!(
             path,
-            Path::new(
-                r"D:\repo\.local\runs\0123456789abcdef0123456789abcdef\launcher-diagnostic.txt"
-            )
+            Path::new(r"D:\repo\runs\0123456789abcdef0123456789abcdef\launcher-diagnostic.txt")
         );
     }
 

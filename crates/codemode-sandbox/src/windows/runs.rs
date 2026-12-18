@@ -1,4 +1,4 @@
-//! 실행 디렉터리 `.local\runs\RUN_ID`의 Host 핸들과 Host 사망 잔존 정리(plan §2-24, spec §6).
+//! 실행 디렉터리 `<root>\runs\RUN_ID`의 Host 핸들과 Host 사망 잔존 정리(plan §2-24, spec §6).
 //!
 //! Host는 실행 디렉터리를 한 호출로 만들며 열어 `DELETE`·공유 `READ|WRITE|DELETE`로 지울 때까지 쥔다. 정리는 공유
 //! 없는 `DELETE` 열기로 후보를 여므로 살아 있는 Host의 디렉터리에서는 실패하고, 제품 목록 파일 하나만 남은 죽은
@@ -62,8 +62,8 @@ impl RunDir {
     }
 }
 
-/// `.local\runs\RUN_ID`를 한 호출(`NtCreateFile` `FILE_CREATE`·`FILE_DIRECTORY_FILE`)로 만들며 연다. 이미 있으면
-/// AlreadyExists다. `.local\runs`는 자기 핸들로 열어 reparse가 아님을 확인하고 그 핸들 기준 이름으로 만든다.
+/// Creates and opens `<root>\runs\RUN_ID` in one call (`NtCreateFile` `FILE_CREATE`, `FILE_DIRECTORY_FILE`); AlreadyExists
+/// when it exists. `runs` is opened by its own handle, checked not to be a reparse point, and the name is created relative to it.
 pub fn create_run_dir(run_id: &RunId) -> io::Result<RunDir> {
     let runs = open_runs_dir()?;
     if reparse(&runs)? {
@@ -179,7 +179,7 @@ pub(super) fn held<T>(created: io::Result<T>, readonly_test: bool) -> io::Result
     }
 }
 
-/// Host 시작 때 죽은 Host가 남긴 실행 디렉터리를 정리하고 지운 RUN_ID를 돌려준다(plan §2-24). `.local`·`.local\runs`가
+/// Host 시작 때 죽은 Host가 남긴 실행 디렉터리를 정리하고 지운 RUN_ID를 돌려준다(plan §2-24). `<root>\runs`가
 /// reparse이거나 열거하지 못하면 오류(→ blocked)다. 남긴 디렉터리는 orphans()가 찾는다.
 pub fn clean_stale_runs() -> io::Result<Vec<String>> {
     // SAFETY: 현재 프로세스 의사 핸들은 닫을 필요가 없다.
@@ -187,16 +187,12 @@ pub fn clean_stale_runs() -> io::Result<Vec<String>> {
     clean(&mut NtRuns { user })
 }
 
-/// `.local`을 자기 핸들로(reparse를 따라가지 않고) 열어 reparse가 아님을 확인하고, `runs`를 그 핸들 기준으로 연다.
-/// `runs`의 reparse 확인은 호출자가 이 핸들로 한다.
+/// Opens the state root by its own handle and `runs` relative to it. The caller checks `runs` for a reparse point.
 fn open_runs_dir() -> io::Result<OwnedHandle> {
-    let root = super::gate::repo_root().map_err(io::Error::other)?;
-    let local = open_dir_path(&root.join(".local"))?;
-    if reparse(&local)? {
-        return Err(redirected());
-    }
+    // No link check applies to the state root (K1); `runs` is opened without following a link and the caller checks it.
+    let root = open_dir_path(&super::state_root().map_err(io::Error::other)?)?;
     nt_open(
-        &local,
+        &root,
         "runs",
         FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
         RUN_DIR_SHARE,
@@ -223,7 +219,7 @@ struct Facts {
 /// 정리가 쓰는 파일 시스템 연산. 단위 검사는 프로세스·파일 없이 이 trait로 갈래를 본다.
 trait RunsFs {
     type Handle;
-    /// `.local\runs`를 자기 핸들로 연다. 없으면 None.
+    /// `<root>\runs`를 자기 핸들로 연다. 없으면 None.
     fn open_runs(&mut self) -> io::Result<Option<Self::Handle>>;
     fn reparse(&mut self, h: &Self::Handle) -> io::Result<bool>;
     /// 숨김·시스템을 포함한 모든 항목 이름(`.`·`..` 제외).
@@ -244,7 +240,7 @@ fn clean<F: RunsFs>(fs: &mut F) -> io::Result<Vec<String>> {
     }
     let mut removed = Vec::new();
     for name in fs.list(&runs)? {
-        // (i) RUN_ID 형식과 대소문자까지 같은 이름만 후보다. 잠금 이름(`cleanup-uncertain*`·`stale-gate-row`)은 아니다.
+        // (i) RUN_ID 형식과 대소문자까지 같은 이름만 후보다. 잠금 이름(`cleanup-uncertain*`)은 아니다.
         if RunId::parse(&name).is_ok() && remove_stale(fs, &runs, &name).unwrap_or(false) {
             removed.push(name);
         }
@@ -845,7 +841,7 @@ mod tests {
                 "sample latch",
                 Mock::with("cleanup-uncertain.lf-ctl-1", &[DENY]),
             ),
-            ("stale latch", Mock::with("stale-gate-row", &[DENY])),
+            ("other name", Mock::with("not-a-run", &[DENY])),
             ("dir in use", base().edit("", |n| n.busy = true)),
             ("file in use", base().edit(DENY, |n| n.busy = true)),
             ("hidden entry", Mock::with(ID, &[DENY, "desktop.ini"])),
@@ -907,7 +903,7 @@ mod tests {
         }
     }
 
-    /// `.local\runs`가 reparse면 열거하지 않고 오류(→ blocked)다.
+    /// `<root>\runs`가 reparse면 열거하지 않고 오류(→ blocked)다.
     #[test]
     fn a_reparse_runs_dir_is_not_enumerated() {
         let mut fs = Mock::with(ID, &[DENY]);

@@ -12,7 +12,9 @@ use codemode_protocol::{
 };
 use std::path::PathBuf;
 
-use codemode_sandbox::windows::{WindowsBackend, new_run_id, redact_io, repo_root, stale_latched};
+use codemode_sandbox::windows::{
+    WindowsBackend, clean_stale_runs, new_run_id, redact_io, state_root,
+};
 use codemode_sandbox::{
     Backend, Broker, CleanupReport, IsolatedWorker, Policy, Sandbox, SandboxError,
 };
@@ -46,35 +48,23 @@ pub fn run(path: &str) -> ExitCode {
 
 /// 실패는 session에 원인을 남긴다. Worker를 만들지 않았으면 cleanup은 unknown이다.
 fn execute(session: &mut HostSession, path: &str) -> Cleanup {
-    execute_on(session, path, repo_root(), admitted, WindowsBackend::new)
+    execute_on(session, path, state_root(), admitted, WindowsBackend::new)
 }
 
-/// Probed: 잠금이 있으면 무엇이든 만들기 전에 거부한다(conformance와 같은 코드).
+/// Probed: the orphan cleanup runs once, then a blocking lock refuses before anything is created (K7, K8; the same code
+/// as conformance).
 pub(crate) fn admitted(session: &mut HostSession) -> bool {
-    admit_on(session, latch::current(), stale_latched)
+    admit_on(session, latch::at_start(clean_stale_runs))
 }
 
-/// [`admitted`] over the lock names it found; a seam for tests.
-pub(crate) fn admit_on(
-    session: &mut HostSession,
-    latched: Option<Vec<String>>,
-    stale: impl FnOnce() -> bool,
-) -> bool {
+/// [`admitted`] over the blocking lock names it found; a seam for tests.
+pub(crate) fn admit_on(session: &mut HostSession, latched: Option<Vec<String>>) -> bool {
     if latched.is_some() {
         refused(
             session,
             ErrorCode::CleanupFailed,
             Stage::Probed,
             "cleanup latch present",
-        );
-        return false;
-    }
-    if stale() {
-        refused(
-            session,
-            ErrorCode::MissingCapability,
-            Stage::Probed,
-            "stale gate row",
         );
         return false;
     }
@@ -494,9 +484,9 @@ pub(crate) mod tests {
             self.tick();
             Vec::new()
         }
-        fn gate_row(&mut self) -> Option<bool> {
+        fn observe_probe(&mut self, _: bool) -> bool {
             self.tick();
-            None
+            false
         }
         fn prepare(&mut self, _: &Policy, _: &RunId) -> Result<(), codemode_sandbox::Fault> {
             self.tick();
@@ -572,10 +562,7 @@ pub(crate) mod tests {
                 r"\tests\fixtures\run-code"
             )))
         };
-        for (path, root) in [
-            ("", empty_root()),
-            (fixture, Err("repository root lacks Cargo.toml or .local")),
-        ] {
+        for (path, root) in [("", empty_root()), (fixture, Err("state root unavailable"))] {
             let (result, counts) = counted(path, root);
             assert_eq!(result.status, RunStatus::Rejected, "{path}");
             let error = result.error.unwrap();
@@ -589,7 +576,7 @@ pub(crate) mod tests {
                 "{path}"
             );
         }
-        // AC-9: without a matching gate row the run is refused MissingCapability at Probed with no spawn.
+        // AC-9: without the required capabilities the run is refused MissingCapability at Probed with no spawn.
         let (result, counts) = counted(fixture, empty_root());
         assert!(counts.calls > 0);
         assert_eq!(counts.spawned, 0);

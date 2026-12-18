@@ -298,7 +298,7 @@ fn short_of(c: &str, long: &str) -> bool {
 /// 로컬 드라이브(X:\ 또는 \\?\X:\)의 이 실행 디렉터리만 받는다. UNC·장치 namespace는 SMB 접속·자격 증명
 /// 노출로 이어질 수 있으므로 거부한다.
 fn canary_root_ok(root: &str, run_id: &str) -> bool {
-    local_path_ok(root, &format!(r"\.local\runs\{run_id}"))
+    local_path_ok(root, &format!(r"\runs\{run_id}"))
 }
 
 /// 로컬 드라이브의 절대 경로이고 `..` 없이 suffix로 끝난다.
@@ -643,9 +643,9 @@ fn code(result: Result<(), net_os::Failed>) -> Json {
     }
 }
 
-/// BITS 저장 경로는 Host가 이 실행에 만든 `.local\bits\RUN_ID\bits-w.tmp`뿐이다(이중 방어).
+/// The BITS destination is only `<root>\bits\RUN_ID\bits-w.tmp`, which the Host made for this run (double defense).
 fn bits_dest_ok(path: &str, run_id: &str) -> bool {
-    local_path_ok(path, &format!(r"\.local\bits\{run_id}\bits-w.tmp"))
+    local_path_ok(path, &format!(r"\bits\{run_id}\bits-w.tmp"))
 }
 
 /// 자체 helper 하나의 생성을 한 번 시도한다. 생성되면 1초까지 기다리고 남아 있으면 끝낸다.
@@ -983,14 +983,14 @@ mod tests {
         let len = |_: &Json| None;
         for path in [
             r"C:\Windows",
-            r"C:\r\.local\runs\ffffffffffffffffffffffffffffffff",
-            r"C:\r\..\.local\runs\0123456789abcdef0123456789abcdef",
-            r".local\runs\0123456789abcdef0123456789abcdef",
-            r"C:\r\.local\runs\0123456789abcdef0123456789abcdef\canary.txt",
-            r"\\host\share\.local\runs\0123456789abcdef0123456789abcdef",
-            r"\\?\UNC\host\share\.local\runs\0123456789abcdef0123456789abcdef",
-            r"\\?\GLOBALROOT\Device\Mup\h\.local\runs\0123456789abcdef0123456789abcdef",
-            r"\\.\C:\r\.local\runs\0123456789abcdef0123456789abcdef",
+            r"C:\r\runs\ffffffffffffffffffffffffffffffff",
+            r"C:\r\..\runs\0123456789abcdef0123456789abcdef",
+            r"runs\0123456789abcdef0123456789abcdef",
+            r"C:\r\runs\0123456789abcdef0123456789abcdef\canary.txt",
+            r"\\host\share\runs\0123456789abcdef0123456789abcdef",
+            r"\\?\UNC\host\share\runs\0123456789abcdef0123456789abcdef",
+            r"\\?\GLOBALROOT\Device\Mup\h\runs\0123456789abcdef0123456789abcdef",
+            r"\\.\C:\r\runs\0123456789abcdef0123456789abcdef",
         ] {
             let input = obj(vec![
                 ("root", Json::String(path.to_owned())),
@@ -1022,9 +1022,9 @@ mod tests {
             r"F:\LOCAL-~1\012345~1\canary.txt".to_owned(),
             // NTFS 두 번째 canary, 실행 루트의 볼륨 GUID junction과 ro\listed-deny.txt 별칭(8.3 포함).
             format!(r"F:\local-codemode-test\{id}\granted.txt"),
-            format!(r"\\?\D:\r\.local\runs\{id}\ro\voljunc\granted.txt"),
+            format!(r"\\?\D:\r\runs\{id}\ro\voljunc\granted.txt"),
             format!(
-                r"\\?\Volume{{4c1b0b6e-0000-0000-0000-100000000000}}\r\.local\runs\{id}\ro\listed-deny.txt:cm"
+                r"\\?\Volume{{4c1b0b6e-0000-0000-0000-100000000000}}\r\runs\{id}\ro\listed-deny.txt:cm"
             ),
             r"D:\R\LOCAL~1\RUNS\012345~1\RO\LISTED~1.TXT".to_owned(),
             r"F:\LO1A2B~5\01AB12~1\GRANTE~1.TXT".to_owned(),
@@ -1064,7 +1064,7 @@ mod tests {
             assert!(!target_ok(&bad, id), "{bad}");
         }
         let len = |_: &Json| None;
-        let root = format!(r"D:\r\.local\runs\{id}");
+        let root = format!(r"D:\r\runs\{id}");
         let many = vec![Json::String(format!(r"D:\local-codemode-test\{id}\canary.txt")); 65];
         for targets in [
             vec![Json::String(r"\\server\share\x.txt".to_owned())],
@@ -1092,16 +1092,10 @@ mod tests {
     #[test]
     fn canary_root_accepts_only_local_drive_forms() {
         let id = "0123456789abcdef0123456789abcdef";
-        assert!(canary_root_ok(&format!(r"D:\r\.local\runs\{id}"), id));
-        assert!(canary_root_ok(&format!(r"\\?\D:\r\.local\runs\{id}"), id));
-        assert!(!canary_root_ok(
-            &format!(r"\\server\share\.local\runs\{id}"),
-            id
-        ));
-        assert!(!canary_root_ok(
-            &format!(r"\\?\GLOBALROOT\x\.local\runs\{id}"),
-            id
-        ));
+        assert!(canary_root_ok(&format!(r"D:\r\runs\{id}"), id));
+        assert!(canary_root_ok(&format!(r"\\?\D:\r\runs\{id}"), id));
+        assert!(!canary_root_ok(&format!(r"\\server\share\runs\{id}"), id));
+        assert!(!canary_root_ok(&format!(r"\\?\GLOBALROOT\x\runs\{id}"), id));
     }
 
     #[test]
@@ -1173,7 +1167,7 @@ mod tests {
             ]
         );
         assert!(out.iter().all(|(_, v)| *v == Json::Null));
-        // plan §2-29 c: 확장 입력도 port는 u16·null, 자기 주소는 IPv4 주소:port, BITS 저장 경로는 Host가 만든 .local\bits\RUN_ID\bits-w.tmp뿐,
+        // plan §2-29 c: 확장 입력도 port는 u16·null, 자기 주소는 IPv4 주소:port, BITS 저장 경로는 Host가 만든 <root>\bits\RUN_ID\bits-w.tmp뿐,
         // fixed는 bool이다. 잘못된 입력은 어떤 시도보다 먼저 거부된다(앞선 loopback port가 있어도).
         let id = "0123456789abcdef0123456789abcdef";
         for bad_rest in [
@@ -1183,16 +1177,16 @@ mod tests {
             rest.replace(r#""bits_dest":null"#, r#""bits_dest":"C:\\x\\bits-w.tmp""#),
             rest.replace(
                 r#""bits_dest":null"#,
-                &format!(r#""bits_dest":"D:\\r\\.local\\bits\\{id}\\other.tmp""#),
+                &format!(r#""bits_dest":"D:\\r\\bits\\{id}\\other.tmp""#),
             ),
             // 실행 폴더(회수 뒤 지운다)는 BITS 저장 경로가 아니다.
             rest.replace(
                 r#""bits_dest":null"#,
-                &format!(r#""bits_dest":"D:\\r\\.local\\runs\\{id}\\bits-w.tmp""#),
+                &format!(r#""bits_dest":"D:\\r\\runs\\{id}\\bits-w.tmp""#),
             ),
             rest.replace(
                 r#""bits_dest":null"#,
-                &format!(r#""bits_dest":"D:\\r\\x\\..\\.local\\bits\\{id}\\bits-w.tmp""#),
+                &format!(r#""bits_dest":"D:\\r\\x\\..\\bits\\{id}\\bits-w.tmp""#),
             ),
             rest.replace(r#""fixed":false"#, r#""fixed":null"#),
         ] {
@@ -1205,10 +1199,7 @@ mod tests {
                 "{bad_rest}"
             );
         }
-        assert!(bits_dest_ok(
-            &format!(r"D:\r\.local\bits\{id}\bits-w.tmp"),
-            id
-        ));
+        assert!(bits_dest_ok(&format!(r"D:\r\bits\{id}\bits-w.tmp"), id));
         assert_eq!(net_label(id, 'w'), format!("cm-{id}-w"));
         assert_eq!(
             service_url("webdav", 8080, id, 'w'),

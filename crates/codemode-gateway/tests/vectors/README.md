@@ -273,8 +273,8 @@ fails if any vector file is missing, extra or differs from this list.
 | `2025-11-25/g-discovery.json` | `f64340b8d5c2ae436ef158cecd91ead17a41d095845b65e095fbf9012d46ac67` |
 | `2025-11-25/g-display-and-closed.json` | `793978d33836979106b5230fb23dea6fbbe6da17a97b41a9fb7b05d4b14c37ac` |
 | `2025-11-25/g-no-servers.json` | `5bd689e01946d9e53e0b240527b4ec1fd1b099e67a34ade1fec0a2dd57deecca` |
-| `2025-11-25/g-run-code-legacy-synth.json` | `35ac7e16ecdc699009d4d4ca1b3c1714f00816f635e073553ce9c3c752ab8803` |
-| `2025-11-25/g-run-code.json` | `4053bfb8bb0d1075b50edc2060fb8c1b019aad6f43232386a5d983b13c71a0df` |
+| `2025-11-25/g-run-code-legacy-synth.json` | `652953024cc2e09fc3eb1907300292958a94fa0c87b72e63fbdff292c433e653` |
+| `2025-11-25/g-run-code.json` | `965271d562ced3755d6a0f103172b1eadac2b2ba411d3f4b54876423344ab197` |
 | `2025-11-25/h-deadline-and-list-changed.json` | `4659a38496529725d11de0227eabceef221b640036c22727fec02bb1ad2bdc9e` |
 | `2025-11-25/h-legacy-synth.json` | `e581b36800f3cdad1b95ef8a4964467c1a5afc95a3f46220b8084d5e23e0c04e` |
 | `2025-11-25/h-modern-synth.json` | `f66e4c425adfc5e7d48b6aeaaa24f6548b239826cc6a70322acbafc1a680e54f` |
@@ -284,8 +284,8 @@ fails if any vector file is missing, extra or differs from this list.
 | `2025-11-25/initialize-proposes-2026.json` | `c37458ad8fa105a27310999b85c6d2ffe1c7d230a0cef2df117b22214259ae7e` |
 | `2025-11-25/initialize-third-revision.json` | `71e9e98c671cc0df3fc7ac5853839ca6d1edc47b33946383147b25d3e028bebe` |
 | `2026-07-28/g-list-downstream-error.json` | `6a76a1dad9327d3ae0e7753550531d41838614e86382c0630bcc71a220e47fa2` |
-| `2026-07-28/g-run-code-legacy-synth.json` | `1a97c90dfb0096556af5ef02ddd3e56d8a43962a6a40c2589074ef7f4a0c959b` |
-| `2026-07-28/g-run-code.json` | `f3d0de66e2aa3965bf90c9282db79a1cc97c63e0eadacc674d1ca20c683ed1cc` |
+| `2026-07-28/g-run-code-legacy-synth.json` | `2d491df34dd3fa90716d3b4377a04bd6958283058e18eff96c07a731da2163bc` |
+| `2026-07-28/g-run-code.json` | `23446d98336af4b7190b0128196a0cbf551e1a7ece3d0b3622f419179399bce5` |
 | `2026-07-28/h-admission-and-cancel.json` | `6f5dc2c8214fec08d626073814802cf7850bb998436f1afed32019ef2df022b7` |
 | `2026-07-28/h-child-job-membership.json` | `d602bb9dd87e597156f06a1bf8099d9ccba2bec7cb3ef465449eb99f6db50e42` |
 | `2026-07-28/h-empty-allow.json` | `61aa32c102f484febba64ebad992dd70352e822d088ecbe3be716a3f5f5a7caa` |

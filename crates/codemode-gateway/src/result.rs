@@ -65,9 +65,7 @@ pub const fn message(code: Code) -> &'static str {
         Code::DownstreamError => "The tool server returned an error.",
         Code::UnsupportedFeature => "The Gateway does not support this feature.",
         Code::UnsupportedHost => "This system is not supported for isolated runs.",
-        Code::MissingCapability => {
-            "A required isolation capability or gate row is missing on this system."
-        }
+        Code::MissingCapability => "A required isolation capability is missing on this system.",
         Code::PolicyNotEnforceable => "The isolation policy cannot be enforced here.",
         Code::IsolationSetupFailed => "The isolated Worker could not be set up.",
         Code::VerificationFailed => "The run could not be verified.",

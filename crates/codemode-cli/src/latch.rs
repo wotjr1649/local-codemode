@@ -1,4 +1,4 @@
-//! 지속 회수 잠금(spec §9, plan §2-22 a). 회수가 Verified가 아닌 실행은 `.local/runs/cleanup-uncertain`에 run ID·판정
+//! 지속 회수 잠금(spec §9, plan §2-22 a). 회수가 Verified가 아닌 실행은 `<root>/runs/cleanup-uncertain`에 run ID·판정
 //! 순위·시각 한 줄만 덧붙인다(덮어쓰지 않음, 경로·SID 없음). `cleanup-uncertain*` 이름이 하나라도 있으면(파일·디렉터리·
 //! reparse·읽지 못함 모두) 모든 실행·conformance 호출은 Worker 생성 전 `CleanupFailed`로 거부하고 doctor가 보고한다.
 //! 지우는 것은 소유자뿐이고 우회 플래그는 없다. 이름 붙은 예외는 둘이다: lifecycle-fault controller는 자기 표본 잠금만
@@ -25,7 +25,7 @@ pub const RELAY_PREFIX: &str = "cleanup-uncertain.relay-";
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
-/// 잠금 저장소. 실제는 `.local/runs` 디렉터리([`Dir`]), C-12는 메모리 안 가짜다.
+/// 잠금 저장소. 실제는 `<root>/runs` 디렉터리([`Dir`]), C-12는 메모리 안 가짜다.
 pub trait Store {
     /// 디렉터리 안의 모든 이름. 읽지 못하면 오류다.
     fn names(&self) -> io::Result<Vec<String>>;
@@ -52,12 +52,122 @@ pub fn latched(store: &impl Store) -> Option<Vec<String>> {
     }
 }
 
-/// 지금 `.local/runs`의 잠금(plan §2-22 a). 저장소 위치를 정하지 못해도 있는 것으로 본다.
+/// The lock names in `<root>\runs` now (plan §2-22 a): every `cleanup-uncertain*` name blocks. An unresolved location counts
+/// as a lock present. Conformance uses this rule; the relay and `run-code` admission uses [`admission`] (K7).
 pub fn current() -> Option<Vec<String>> {
     Dir::runs().map_or_else(
         |e| Some(vec![format!("unreadable:{:?}", e.kind())]),
         |dir| latched(&dir),
     )
+}
+
+/// The relay lock names are `cleanup-uncertain.relay-<RUN_ID>`; the part after the prefix, any case of the prefix.
+fn relay_run_id(name: &str) -> Option<&str> {
+    let (prefix, rest) = (
+        name.get(..RELAY_PREFIX.len())?,
+        name.get(RELAY_PREFIX.len()..)?,
+    );
+    prefix.eq_ignore_ascii_case(RELAY_PREFIX).then_some(rest)
+}
+
+/// The names that block admission and the ended relay locks to release (K7, K8).
+#[derive(Debug, Default, Eq, PartialEq)]
+pub struct Admission {
+    pub blocking: Vec<String>,
+    pub release: Vec<String>,
+}
+
+/// Admission over the lock names (K7, K8). Every `cleanup-uncertain*` name blocks except a relay run lock: one whose
+/// owner is live does not block; one whose owner is ended and whose run directory is absent (`dir_exists(run_id)` is
+/// `Ok(false)`) is to be released and does not block; any other (an unproven owner, an ended owner with its directory
+/// present or not examinable) blocks. An unreadable store blocks. Reading never deletes anything.
+pub fn admission(
+    store: &impl Store,
+    lookup: impl Fn(u32) -> io::Result<Option<u64>>,
+    dir_exists: impl Fn(&str) -> io::Result<bool>,
+) -> Admission {
+    let mut out = Admission::default();
+    for name in latched(store).unwrap_or_default() {
+        let Some(run_id) = relay_run_id(&name) else {
+            out.blocking.push(name);
+            continue;
+        };
+        let state = store.read(&name).map_or(OwnerState::Unproven, |text| {
+            relay_owner_state(run_id, &text, &lookup)
+        });
+        match state {
+            OwnerState::Live => {}
+            OwnerState::Ended if matches!(dir_exists(run_id), Ok(false)) => out.release.push(name),
+            OwnerState::Ended | OwnerState::Unproven => out.blocking.push(name),
+        }
+    }
+    out
+}
+
+/// The start-of-run decision of `relay` and `run-code` (K7): the orphan cleanup runs once first, then admission over
+/// the store, then the ended locks without a run directory are removed. A failed cleanup refuses nothing by itself and
+/// releases nothing: the directories are then not examinable, so an ended lock stays blocking. A lock whose removal
+/// fails stays and blocks until the next start. None when nothing blocks.
+pub fn admit_after_cleanup<S: Store>(
+    store: &mut S,
+    cleanup: impl FnOnce() -> io::Result<Vec<String>>,
+    lookup: impl Fn(u32) -> io::Result<Option<u64>>,
+    dir_exists: impl Fn(&str) -> io::Result<bool>,
+) -> Option<Vec<String>> {
+    let cleaned = cleanup().is_ok();
+    let exists = |run_id: &str| {
+        if cleaned {
+            dir_exists(run_id)
+        } else {
+            Err(io::Error::other("run directories not examinable"))
+        }
+    };
+    let Admission {
+        mut blocking,
+        release,
+    } = admission(&*store, lookup, exists);
+    for name in release {
+        if store.remove(&name).is_err() {
+            blocking.push(name);
+        }
+    }
+    (!blocking.is_empty()).then_some(blocking)
+}
+
+/// `doctor`: the blocking names now, by the same rule and read only (K9). None when nothing blocks.
+pub fn blocking() -> Option<Vec<String>> {
+    match Dir::runs() {
+        Err(e) => Some(vec![format!("unreadable:{:?}", e.kind())]),
+        Ok(dir) => {
+            let found = admission(&dir, running_since, |id| dir.run_dir_exists(id)).blocking;
+            (!found.is_empty()).then_some(found)
+        }
+    }
+}
+
+/// The start of `relay` and `run-code` on the real store (K7); see [`admit_after_cleanup`].
+pub fn at_start(cleanup: impl FnOnce() -> io::Result<Vec<String>>) -> Option<Vec<String>> {
+    match Dir::runs() {
+        Err(e) => Some(vec![format!("unreadable:{:?}", e.kind())]),
+        Ok(mut dir) => {
+            let probe = Dir(dir.0.clone());
+            admit_after_cleanup(&mut dir, cleanup, running_since, |id| {
+                probe.run_dir_exists(id)
+            })
+        }
+    }
+}
+
+/// The creation time of the running process with pid; None when none runs.
+pub fn running_since(pid: u32) -> io::Result<Option<u64>> {
+    use codemode_sandbox::windows::{observe_process, process_state};
+    let Some(process) = observe_process(pid)? else {
+        return Ok(None);
+    };
+    Ok(match process_state(&process)? {
+        (created, None) => Some(created),
+        (_, Some(_)) => None,
+    })
 }
 
 pub fn run_lock_name(run_id: &str) -> String {
@@ -181,13 +291,22 @@ pub fn fold(
     Ok(())
 }
 
-/// `.local/runs` 디렉터리 저장소.
+/// The `<state root>/runs` directory store.
 pub struct Dir(PathBuf);
 
 impl Dir {
     pub fn runs() -> io::Result<Self> {
-        let root = codemode_sandbox::windows::repo_root().map_err(io::Error::other)?;
-        Ok(Self(root.join(".local").join("runs")))
+        let root = codemode_sandbox::windows::state_root().map_err(io::Error::other)?;
+        Ok(Self(root.join("runs")))
+    }
+
+    /// Whether `<runs>\RUN_ID` exists (a link counts as existing). Any error other than not found is an error.
+    fn run_dir_exists(&self, run_id: &str) -> io::Result<bool> {
+        match fs::symlink_metadata(self.0.join(run_id)) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     /// reparse를 따라가지 않고 열어 보통 파일인지 확인한다.
@@ -300,6 +419,74 @@ pub mod tests {
                 "{l}"
             );
         }
+    }
+
+    /// K7, K8: admission by owner state. Live and ended-with-no-directory relay locks do not block (the latter is
+    /// released); everything else blocks, and reading deletes nothing.
+    #[test]
+    fn admission_by_owner_state() {
+        const ENDED_FREE: &str = "1111111111111111111111111111111a";
+        const ENDED_DIR: &str = "2222222222222222222222222222222b";
+        const BAD_LINE: &str = "3333333333333333333333333333333c";
+        const LOOKUP_ERROR: &str = "4444444444444444444444444444444d";
+        let mut store = Mem::default();
+        write_run_lock(&mut store, RUN, 10, 100).unwrap();
+        write_run_lock(&mut store, ENDED_FREE, 20, 200).unwrap();
+        write_run_lock(&mut store, ENDED_DIR, 21, 210).unwrap();
+        write_run_lock(&mut store, LOOKUP_ERROR, 30, 300).unwrap();
+        store.append(&run_lock_name(BAD_LINE), "garbage\n").unwrap();
+        store
+            .append("cleanup-uncertain.relay-bad", "garbage\n")
+            .unwrap();
+        for name in [
+            LATCH.to_owned(),
+            format!("cleanup-uncertain.close-{RUN}"),
+            sample_name(RUN),
+            "cleanup-uncertain.lf-ctl-3".to_owned(),
+            "cleanup-uncertain.other".to_owned(),
+        ] {
+            store.append(&name, "x\n").unwrap();
+        }
+        let before = store.files.clone();
+        let lookup = |pid: u32| match pid {
+            10 => Ok(Some(100)),
+            30 => Err(io::Error::other("lookup")),
+            _ => Ok(None),
+        };
+        let found = admission(&store, lookup, |id| Ok(id == ENDED_DIR));
+        let mut blocking = found.blocking;
+        blocking.sort();
+        let mut want: Vec<String> = [
+            LATCH.to_owned(),
+            format!("cleanup-uncertain.close-{RUN}"),
+            sample_name(RUN),
+            "cleanup-uncertain.lf-ctl-3".to_owned(),
+            "cleanup-uncertain.other".to_owned(),
+            run_lock_name(ENDED_DIR),
+            run_lock_name(BAD_LINE),
+            run_lock_name(LOOKUP_ERROR),
+            "cleanup-uncertain.relay-bad".to_owned(),
+        ]
+        .into();
+        want.sort();
+        assert_eq!(blocking, want);
+        assert_eq!(found.release, [run_lock_name(ENDED_FREE)]);
+        assert_eq!(store.files, before);
+        // A directory that cannot be examined keeps an ended lock blocking.
+        let found = admission(&store, lookup, |_| Err(io::Error::other("examine")));
+        assert!(found.release.is_empty());
+        assert!(found.blocking.contains(&run_lock_name(ENDED_FREE)));
+        // An unreadable store blocks.
+        let unreadable = Mem {
+            unreadable: true,
+            ..Mem::default()
+        };
+        let found = admission(&unreadable, lookup, |_| Ok(false));
+        assert_eq!(found.blocking.len(), 1);
+        assert_eq!(
+            admission(&Mem::default(), lookup, |_| Ok(false)),
+            Admission::default()
+        );
     }
 
     /// 주 잠금·표본 잠금·같은 이름의 디렉터리(reparse 포함)·읽지 못한 목록은 모두 막고, 다른 이름은 막지 않는다.

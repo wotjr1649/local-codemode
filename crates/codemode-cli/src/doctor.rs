@@ -40,59 +40,103 @@ fn emit(report: Json, ok: bool) -> ExitCode {
 #[cfg(windows)]
 pub fn run() -> ExitCode {
     use codemode_sandbox::Backend;
-    use codemode_sandbox::windows::{WindowsBackend, host_facts, mxc_facts};
+    use codemode_sandbox::windows::{
+        WindowsBackend, host_facts, mxc_facts, state_root, state_root_ok, subtree_dacl_scan_until,
+    };
 
-    let host = host_facts();
-    let mxc = mxc_facts();
-    let required = Policy::P0.required();
     let mut backend = WindowsBackend::new();
-    // D-4: 실행별 관측분과 관문 인정표 행을 함께 봐야 기능을 인정한다.
+    // K6, K9: the deadline is the probe time plus the prepare deadline, as a run's scan has it.
+    let started = std::time::Instant::now();
     let observed = backend.capabilities();
-    let row = backend.gate_row();
-    let probe = probe_json(backend.probe_facts());
-    let credited = codemode_sandbox::credited(&observed, row == Some(true));
+    // K4, K11, P2-11: the product probe's observation, the image lock and the compiled tested drive kinds.
+    let probe_ok = backend.observe_probe(true);
+    // K6, K9: the same read-only scan as a run does, with the same deadline.
+    let scan = subtree_dacl_scan_until(Some(started + Policy::P0.deadlines().prepare));
+    let took_ms = started.elapsed().as_millis();
+    let seen = Seen {
+        host: host_facts(),
+        mxc: mxc_facts(),
+        probe: backend.probe_facts().cloned(),
+        observed,
+        probe_ok,
+        state_root: state_root().ok(),
+        state_root_ok: state_root_ok(),
+        scan,
+        took_ms,
+        blocking: crate::latch::blocking(),
+        run_locks: crate::latch::Dir::runs().map_or(Json::Null, |store| {
+            run_locks(&store, crate::latch::running_since)
+        }),
+    };
+    let (report, verdict) = report(&seen);
+    emit(report, verdict.is_ok())
+}
+
+/// What one doctor run observed; the report and the verdict are pure functions of it.
+#[cfg(windows)]
+struct Seen {
+    host: codemode_sandbox::windows::HostFacts,
+    mxc: codemode_sandbox::windows::MxcFacts,
+    probe: Option<codemode_sandbox::windows::ProbeFacts>,
+    observed: Vec<codemode_sandbox::Capability>,
+    /// The image lock held and every lettered drive is of a tested kind.
+    probe_ok: bool,
+    state_root: Option<std::path::PathBuf>,
+    state_root_ok: bool,
+    scan: std::io::Result<codemode_sandbox::windows::SubtreeScan>,
+    took_ms: u128,
+    /// The lock names that block admission (K7, K8); None when nothing blocks.
+    blocking: Option<Vec<String>>,
+    run_locks: Json,
+}
+
+/// The report and the verdict (K9): Ready only when the host is supported, the required capabilities are credited,
+/// every lettered drive kind is tested, no lock blocks, the state root is clear of the reopened paths and the scan
+/// completed; otherwise the first failing closed code in that order.
+#[cfg(windows)]
+fn report(seen: &Seen) -> (Json, Result<(), codemode_protocol::ErrorCode>) {
+    use codemode_protocol::ErrorCode;
+    let required = Policy::P0.required();
+    let credited = codemode_sandbox::credited(&seen.observed);
     let missing: Vec<_> = required.iter().filter(|c| !credited.contains(c)).collect();
-    // Sandbox::probe와 같은 판정을 쓰되 이미지를 다시 잠가 해시하지 않는다.
-    let supported = host.info.is_supported();
-    let verdict = codemode_sandbox::admit(supported, &observed, row, required, true);
-    let latch = crate::latch::current();
-    let verdict = latch_verdict(verdict, latch.is_some());
-    // plan §2-23 a·h: 행이 일치했으면 새 읽기 전용 하위 트리 검사의 판정 해시를 행과 비교하고, 다르면 stale-gate-row에
-    // 한 번 덧붙인다(재시도 없음). 쓰지 못하면 비0으로 끝난다. 잠금이 이미 있으면 probe가 행을 쓰지 않는다.
-    let stale = backend.row_verdict_sha256().map(|row| {
-        let fresh = codemode_sandbox::windows::subtree_dacl_scan().and_then(|s| s.verdict_sha256());
-        let key = backend.probe_facts().and_then(|f| f.key.clone());
-        recheck(row, fresh, |row, fresh| {
-            let key = key
-                .as_ref()
-                .ok_or_else(|| std::io::Error::other("no key"))?;
-            let line = codemode_sandbox::windows::stale_line(key, row, fresh, crate::latch::now());
-            codemode_sandbox::windows::append_stale(&line)
+    let verdict = codemode_sandbox::admit(seen.host.info.is_supported(), &seen.observed, required)
+        .and(
+            seen.probe_ok
+                .then_some(())
+                .ok_or(ErrorCode::MissingCapability),
+        )
+        .and(match seen.blocking {
+            Some(_) => Err(ErrorCode::CleanupFailed),
+            None => Ok(()),
         })
-    });
-    let verdict = stale_verdict(verdict, stale.as_ref());
+        .and(
+            (seen.state_root_ok && seen.scan.is_ok())
+                .then_some(())
+                .ok_or(ErrorCode::PolicyNotEnforceable),
+        );
     let report = obj(vec![
-        ("host", host_json(&host)),
-        ("mxc", mxc_json(&mxc)),
-        ("probe", probe),
+        ("host", host_json(&seen.host)),
+        ("mxc", mxc_json(&seen.mxc)),
+        ("probe", probe_json(seen.probe.as_ref())),
         ("required", names(required)),
-        ("observedPerRun", names(&observed)),
+        ("observedPerRun", names(&seen.observed)),
         ("missing", names(&missing)),
         (
             "cleanupLatch",
-            latch.map_or(Json::Null, |found| {
+            seen.blocking.clone().map_or(Json::Null, |found| {
                 Json::Array(found.into_iter().map(text).collect())
             }),
         ),
+        ("runLocks", seen.run_locks.clone()),
         (
-            "staleGateRow",
-            Json::Bool(codemode_sandbox::windows::stale_latched()),
+            "stateRoot",
+            opt(seen
+                .state_root
+                .as_ref()
+                .map(|root| root.to_string_lossy().into_owned())),
         ),
-        ("subtreeRecheck", stale.map_or(Json::Null, |r| r.json())),
-        (
-            "runLocks",
-            crate::latch::Dir::runs().map_or(Json::Null, |store| run_locks(&store, running_since)),
-        ),
+        ("stateRootOk", Json::Bool(seen.state_root_ok)),
+        ("denyScan", deny_scan_json(&seen.scan, seen.took_ms)),
         (
             "verdict",
             text(match &verdict {
@@ -101,7 +145,32 @@ pub fn run() -> ExitCode {
             }),
         ),
     ]);
-    emit(report, verdict.is_ok())
+    (report, verdict)
+}
+
+/// The K6 scan as the report shows it: counts and time when complete, else the closed reason.
+#[cfg(windows)]
+fn deny_scan_json(
+    scan: &std::io::Result<codemode_sandbox::windows::SubtreeScan>,
+    took_ms: u128,
+) -> Json {
+    let number = |n: u64| Json::Number(n.to_string());
+    match scan {
+        Ok(scan) => obj(vec![
+            ("ok", Json::Bool(true)),
+            ("entries", number(scan.entries)),
+            ("denied", number(scan.deny_list().len() as u64)),
+            ("reparse", number(scan.reparse_skipped)),
+            ("took_ms", Json::Number(took_ms.to_string())),
+        ]),
+        Err(error) => obj(vec![
+            ("ok", Json::Bool(false)),
+            (
+                "reason",
+                text(codemode_sandbox::windows::scan_failure(error)),
+            ),
+        ]),
+    }
 }
 
 /// m2-run-code spec R10: each relay run lock with its owner state (live, ended or unproven). Doctor only reads; it
@@ -131,91 +200,6 @@ fn run_locks(
     Json::Array(locks.collect())
 }
 
-/// The creation time of the running process with pid; None when none runs.
-#[cfg(windows)]
-fn running_since(pid: u32) -> std::io::Result<Option<u64>> {
-    use codemode_sandbox::windows::{observe_process, process_state};
-    let Some(process) = observe_process(pid)? else {
-        return Ok(None);
-    };
-    Ok(match process_state(&process)? {
-        (created, None) => Some(created),
-        (_, Some(_)) => None,
-    })
-}
-
-/// doctor의 행 재검사 결과(plan §2-23 a·h).
-#[cfg(windows)]
-#[derive(Debug, PartialEq)]
-enum Recheck {
-    /// 새 검사의 판정 해시가 행과 같다.
-    Same,
-    /// 새 검사가 실패해 비교하지 못했다(차이가 아니다).
-    Unproven,
-    /// 다르다. written은 stale-gate-row 덧붙이기 성공 여부다.
-    Stale { written: bool },
-}
-
-#[cfg(windows)]
-impl Recheck {
-    fn json(&self) -> Json {
-        match self {
-            Recheck::Same => obj(vec![("same", Json::Bool(true))]),
-            Recheck::Unproven => obj(vec![("same", Json::Null)]),
-            Recheck::Stale { written } => obj(vec![
-                ("same", Json::Bool(false)),
-                ("stale_latch_written", Json::Bool(*written)),
-                ("stale_latch_write_failed", Json::Bool(!written)),
-            ]),
-        }
-    }
-}
-
-/// 차이가 있으면(잠금을 썼든 못 썼든) 이후 실행이 모두 거부되므로 MissingCapability로 비0 종료한다. 새 검사가 실패해
-/// 비교하지 못했으면 행이 아직 맞는지 증명하지 못했으므로 Ready가 아니다(PolicyNotEnforceable, 잠금 없음).
-#[cfg(windows)]
-fn stale_verdict(
-    verdict: Result<(), codemode_protocol::ErrorCode>,
-    stale: Option<&Recheck>,
-) -> Result<(), codemode_protocol::ErrorCode> {
-    match stale {
-        Some(Recheck::Stale { .. }) => Err(codemode_protocol::ErrorCode::MissingCapability),
-        Some(Recheck::Unproven) => {
-            verdict.and(Err(codemode_protocol::ErrorCode::PolicyNotEnforceable))
-        }
-        _ => verdict,
-    }
-}
-
-/// 행 판정 해시와 새 검사 판정 해시를 비교한다. 다르면 append를 한 번만 부른다.
-#[cfg(windows)]
-fn recheck(
-    row: &str,
-    fresh: std::io::Result<String>,
-    append: impl FnOnce(&str, &str) -> std::io::Result<()>,
-) -> Recheck {
-    match fresh {
-        Ok(fresh) if fresh == row => Recheck::Same,
-        Ok(fresh) => Recheck::Stale {
-            written: append(row, &fresh).is_ok(),
-        },
-        Err(_) => Recheck::Unproven,
-    }
-}
-
-/// plan §2-22 a: 회수 잠금이 있으면 모든 실행이 생성 전 CleanupFailed로 거부되므로 doctor도 그 판정을 보고한다.
-#[cfg(windows)]
-fn latch_verdict(
-    verdict: Result<(), codemode_protocol::ErrorCode>,
-    latched: bool,
-) -> Result<(), codemode_protocol::ErrorCode> {
-    if latched {
-        Err(codemode_protocol::ErrorCode::CleanupFailed)
-    } else {
-        verdict
-    }
-}
-
 /// MXC probe 요약. 오류는 가린 요약 코드만 싣는다(native-gate spec §7).
 #[cfg(windows)]
 pub(crate) fn mxc_json(mxc: &codemode_sandbox::windows::MxcFacts) -> Json {
@@ -241,23 +225,12 @@ pub(crate) fn host_json(host: &codemode_sandbox::windows::HostFacts) -> Json {
     ])
 }
 
-/// probe 관측: 키(인정표 행 key와 같은 형식)·이미지 해시·문자 드라이브·표 SHA-256·행 일치와 불일치 이유.
+/// The probe observation (K9): the lettered drives with their kinds, which the compiled tested set is checked against.
 #[cfg(windows)]
 pub(crate) fn probe_json(facts: Option<&codemode_sandbox::windows::ProbeFacts>) -> Json {
     let Some(f) = facts else {
         return Json::Null;
     };
-    let number = |n: u32| Json::Number(n.to_string());
-    let key = f.key.as_ref().map_or(Json::Null, |k| {
-        obj(vec![
-            ("cli_sha256", text(k.cli_sha256.as_str())),
-            ("worker_sha256", text(k.worker_sha256.as_str())),
-            ("release", text(k.release.as_str())),
-            ("build", number(k.build)),
-            ("revision", number(k.revision)),
-            ("arch", text(k.arch.as_str())),
-        ])
-    });
     let drives = f
         .drives
         .iter()
@@ -266,14 +239,8 @@ pub(crate) fn probe_json(facts: Option<&codemode_sandbox::windows::ProbeFacts>) 
     types.sort_unstable();
     types.dedup();
     obj(vec![
-        ("key", key),
-        ("cli_sha256", opt(f.cli_sha256.clone())),
-        ("worker_sha256", opt(f.worker_sha256.clone())),
         ("drives", Json::Array(drives.collect())),
         ("drive_types", names_of(&types)),
-        ("gate_table_sha256", opt(f.table_sha256.clone())),
-        ("row_matched", Json::Bool(f.row_matched)),
-        ("reason", opt(f.reason)),
     ])
 }
 
@@ -295,6 +262,8 @@ pub fn run() -> ExitCode {
 mod tests {
     use super::*;
     use codemode_protocol::ErrorCode;
+    use codemode_sandbox::windows::{HostFacts, MxcFacts, ProbeFacts, SubtreeScan};
+    use codemode_sandbox::{Arch, Capability, HostInfo, WindowsRelease};
 
     /// AC-13: doctor reports each relay run lock's owner state and deletes nothing; other names are not listed.
     #[test]
@@ -323,33 +292,6 @@ mod tests {
         );
         assert_eq!(String::from_utf8(report.to_bytes().unwrap()).unwrap(), want);
         assert_eq!(store.files, before);
-    }
-
-    /// m2-followups AC-5: the key object of the doctor report (and of the conformance report that reuses it) prints
-    /// the revision as a plain decimal of any length.
-    #[test]
-    fn the_report_key_prints_a_five_digit_revision_exactly() {
-        use codemode_sandbox::windows::{Key, ProbeFacts};
-        for revision in [9999u32, 10000, 54321] {
-            let facts = ProbeFacts {
-                key: Some(Key {
-                    cli_sha256: "a".repeat(64),
-                    worker_sha256: "b".repeat(64),
-                    release: "25H2".into(),
-                    build: 26200,
-                    revision,
-                    arch: "x64".into(),
-                }),
-                ..ProbeFacts::default()
-            };
-            let json = String::from_utf8(probe_json(Some(&facts)).to_bytes().unwrap()).unwrap();
-            assert!(
-                json.contains(&format!(
-                    r#""build":26200,"revision":{revision},"arch":"x64""#
-                )),
-                "{revision}"
-            );
-        }
     }
 
     /// m2-followups AC-5 (review F3): the real host serializer prints the revision exactly, next to the key object.
@@ -383,72 +325,204 @@ mod tests {
         }
     }
 
-    /// plan §2-22 a: 잠금이 있으면 probe 판정과 무관하게 CleanupFailed다.
-    #[test]
-    fn a_cleanup_latch_turns_the_doctor_verdict_into_cleanup_failed() {
-        assert_eq!(latch_verdict(Ok(()), true), Err(ErrorCode::CleanupFailed));
-        assert_eq!(
-            latch_verdict(Err(ErrorCode::UnsupportedHost), true),
-            Err(ErrorCode::CleanupFailed)
-        );
-        assert_eq!(latch_verdict(Ok(()), false), Ok(()));
-        assert_eq!(
-            latch_verdict(Err(ErrorCode::MissingCapability), false),
-            Err(ErrorCode::MissingCapability)
-        );
+    fn info(release: WindowsRelease, build: u32, revision: u32, arch: Arch) -> HostFacts {
+        HostFacts {
+            info: HostInfo {
+                release,
+                build,
+                revision,
+                arch,
+            },
+            display_version: None,
+            edition: None,
+        }
     }
 
-    /// plan §2-23 a·h: doctor는 새 검사 판정 해시가 행과 다르면 잠금을 한 번 덧붙이고(재시도 없음) 비0으로 끝난다.
-    /// 쓰기 실패는 stale_latch_write_failed로 보고한다. 같거나 검사하지 못했으면 덧붙이지 않는다.
+    /// K5: the report's host.supported is the native-gate §2 rule: the release family and build must match one listed
+    /// floor and the revision must reach it; a later family, another architecture or another family's build is not.
     #[test]
-    fn a_doctor_recheck_mismatch_appends_the_stale_latch_once() {
-        let mut calls = Vec::new();
-        let same = recheck("h", Ok("h".into()), |_, _| {
-            calls.push(());
-            Ok(())
-        });
-        assert_eq!(same, Recheck::Same);
-        let unproven = recheck("h", Err(std::io::Error::other("scan")), |_, _| {
-            calls.push(());
-            Ok(())
-        });
-        assert_eq!(unproven, Recheck::Unproven);
-        assert!(calls.is_empty());
-        let mut seen = Vec::new();
-        let written = recheck("h", Ok("i".into()), |row, fresh| {
-            seen.push((row.to_owned(), fresh.to_owned()));
-            Ok(())
-        });
-        assert_eq!(written, Recheck::Stale { written: true });
-        assert_eq!(seen, [("h".to_owned(), "i".to_owned())]);
-        let mut tries = 0;
-        let failed = recheck("h", Ok("i".into()), |_, _| {
-            tries += 1;
-            Err(std::io::Error::other("disk"))
-        });
-        assert_eq!(failed, Recheck::Stale { written: false });
-        assert_eq!(tries, 1);
-        let report = failed.json();
-        assert_eq!(
-            report.to_bytes().unwrap(),
-            br#"{"same":false,"stale_latch_written":false,"stale_latch_write_failed":true}"#
-        );
-        for stale in [&failed, &written] {
-            assert_eq!(
-                stale_verdict(Ok(()), Some(stale)),
-                Err(ErrorCode::MissingCapability)
+    fn host_support_rows() {
+        let supported = |h: &HostFacts| {
+            String::from_utf8(host_json(h).to_bytes().unwrap())
+                .unwrap()
+                .contains(r#""supported":true"#)
+        };
+        for (release, build, floor) in [
+            (WindowsRelease::H24H2, 26100, 9278),
+            (WindowsRelease::H25H2, 26200, 9278),
+            (WindowsRelease::H26H2, 26300, 9550),
+        ] {
+            assert!(
+                supported(&info(release, build, floor, Arch::X64)),
+                "{release:?}"
+            );
+            assert!(
+                !supported(&info(release, build, floor - 1, Arch::X64)),
+                "{release:?}"
+            );
+            for revision in [9999, 10000, 54321] {
+                let host = info(release, build, revision.max(floor), Arch::X64);
+                assert!(supported(&host), "{release:?} {revision}");
+            }
+            assert!(
+                !supported(&info(release, build, floor, Arch::Arm64)),
+                "{release:?}"
+            );
+            assert!(
+                !supported(&info(release, build + 100, floor, Arch::X64)),
+                "{release:?}"
             );
         }
-        assert_eq!(stale_verdict(Ok(()), Some(&Recheck::Same)), Ok(()));
-        // 리뷰: 재검사 실패는 Ready를 남기지 않는다(비0 종료). 이미 거부된 판정은 그대로 둔다.
+        // A later release family is not supported, whatever its revision.
+        assert!(!supported(&info(
+            WindowsRelease::Other,
+            26400,
+            60000,
+            Arch::X64
+        )));
+        assert!(!supported(&info(WindowsRelease::Other, 0, 0, Arch::Other)));
+    }
+
+    fn seen() -> Seen {
+        Seen {
+            host: info(WindowsRelease::H25H2, 26200, 9278, Arch::X64),
+            mxc: MxcFacts {
+                psec_api_present: true,
+                deny_paths: true,
+                tier: None,
+                error: None,
+            },
+            probe: Some(ProbeFacts {
+                drives: vec![(r"C:\".to_owned(), "fixed")],
+                ..ProbeFacts::default()
+            }),
+            observed: vec![
+                Capability::ChildProcessDeny,
+                Capability::ProcessMemoryLimit,
+                Capability::KillOnHostExit,
+                Capability::SafeImageLoading,
+            ],
+            probe_ok: true,
+            state_root: Some(std::path::PathBuf::from(r"C:\t")),
+            state_root_ok: true,
+            scan: Ok(SubtreeScan {
+                entries: 7,
+                reparse_skipped: 1,
+                reparse_entries: vec![(r"readonly0\l".to_owned(), String::new())],
+                modifiable_entries: vec![(r"readonly1\m".to_owned(), String::new())],
+                ..SubtreeScan::default()
+            }),
+            took_ms: 12,
+            blocking: None,
+            run_locks: Json::Array(Vec::new()),
+        }
+    }
+
+    fn text_of(json: &Json) -> String {
+        String::from_utf8(json.to_bytes().unwrap()).unwrap()
+    }
+
+    /// K9: the members of the report, the removed ones absent, and the verdict order of the first failing closed code.
+    #[test]
+    fn report_members() {
+        let (json, verdict) = report(&seen());
+        assert_eq!(verdict, Ok(()));
+        let Json::Object(pairs) = &json else {
+            panic!("{json:?}")
+        };
+        let keys: Vec<&str> = pairs.iter().map(|(k, _)| k.as_str()).collect();
         assert_eq!(
-            stale_verdict(Ok(()), Some(&Recheck::Unproven)),
-            Err(ErrorCode::PolicyNotEnforceable)
+            keys,
+            [
+                "host",
+                "mxc",
+                "probe",
+                "required",
+                "observedPerRun",
+                "missing",
+                "cleanupLatch",
+                "runLocks",
+                "stateRoot",
+                "stateRootOk",
+                "denyScan",
+                "verdict"
+            ]
         );
-        assert_eq!(
-            stale_verdict(Err(ErrorCode::CleanupFailed), Some(&Recheck::Unproven)),
-            Err(ErrorCode::CleanupFailed)
+        let json = text_of(&json);
+        for removed in [
+            "staleGateRow",
+            "subtreeRecheck",
+            "key",
+            "gate_table",
+            "sha256",
+            "reason\":null",
+        ] {
+            assert!(!json.contains(removed), "{removed}");
+        }
+        assert!(json.contains(r#""verdict":"Ready""#));
+        assert!(json.contains(r#""stateRoot":"C:\\t","stateRootOk":true"#));
+        assert!(
+            json.contains(
+                r#""denyScan":{"ok":true,"entries":7,"denied":2,"reparse":1,"took_ms":12}"#
+            )
         );
-        assert_eq!(stale_verdict(Ok(()), None), Ok(()));
+        assert!(
+            json.contains(r#""drives":[{"root":"C:\\","type":"fixed"}],"drive_types":["fixed"]"#)
+        );
+
+        // An unresolved state root is null and not ok; the scan reasons map to the closed names.
+        let mut s = seen();
+        s.state_root = None;
+        s.state_root_ok = false;
+        let (json, verdict) = report(&s);
+        assert!(text_of(&json).contains(r#""stateRoot":null,"stateRootOk":false"#));
+        assert_eq!(verdict, Err(ErrorCode::PolicyNotEnforceable));
+        for (error, reason) in [
+            (
+                std::io::Error::from(std::io::ErrorKind::TimedOut),
+                "TimedOut",
+            ),
+            (
+                std::io::Error::from(std::io::ErrorKind::QuotaExceeded),
+                "TooLarge",
+            ),
+            (std::io::Error::from_raw_os_error(5), "Unreadable"),
+        ] {
+            let mut s = seen();
+            s.scan = Err(error);
+            let (json, verdict) = report(&s);
+            assert!(
+                text_of(&json)
+                    .contains(&format!(r#""denyScan":{{"ok":false,"reason":"{reason}"}}"#)),
+                "{reason}"
+            );
+            assert_eq!(verdict, Err(ErrorCode::PolicyNotEnforceable));
+        }
+
+        // The first failing code: host, capabilities (or the probe observation), locks, then the state and the scan.
+        let mut worst = seen();
+        worst.host = info(WindowsRelease::Other, 0, 0, Arch::Other);
+        worst.observed.clear();
+        worst.probe_ok = false;
+        worst.blocking = Some(vec!["cleanup-uncertain".to_owned()]);
+        worst.state_root_ok = false;
+        worst.scan = Err(std::io::ErrorKind::TimedOut.into());
+        let code = |s: &Seen| report(s).1;
+        assert_eq!(code(&worst), Err(ErrorCode::UnsupportedHost));
+        worst.host = seen().host;
+        assert_eq!(code(&worst), Err(ErrorCode::MissingCapability));
+        worst.observed = seen().observed;
+        assert_eq!(code(&worst), Err(ErrorCode::MissingCapability));
+        worst.probe_ok = true;
+        assert_eq!(code(&worst), Err(ErrorCode::CleanupFailed));
+        worst.blocking = None;
+        assert_eq!(code(&worst), Err(ErrorCode::PolicyNotEnforceable));
+        let (json, _) = report(&worst);
+        assert!(text_of(&json).contains(r#""cleanupLatch":null"#));
+
+        // A tested-kind or image-lock refusal is a missing capability even when every capability is observed.
+        let mut s = seen();
+        s.probe_ok = false;
+        assert_eq!(code(&s), Err(ErrorCode::MissingCapability));
     }
 }

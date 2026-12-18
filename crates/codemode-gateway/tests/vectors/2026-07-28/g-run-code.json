@@ -249,7 +249,7 @@
             "error": {
               "code": "MissingCapability",
               "stage": "Probed",
-              "message": "no gate row"
+              "message": "missing capability"
             },
             "cleanup": "unknown",
             "calls": []
@@ -1156,7 +1156,7 @@
           "content": [
             {
               "type": "text",
-              "text": "A required isolation capability or gate row is missing on this system."
+              "text": "A required isolation capability is missing on this system."
             }
           ],
           "isError": true,
@@ -1170,7 +1170,7 @@
                 "error": {
                   "code": "MissingCapability",
                   "stage": "Probed",
-                  "message": "no gate row"
+                  "message": "missing capability"
                 },
                 "calls": []
               }

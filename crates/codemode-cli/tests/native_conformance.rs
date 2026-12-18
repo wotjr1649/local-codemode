@@ -21,7 +21,7 @@ const HARNESS: Duration = Duration::from_secs(30);
 const CANCEL_CAP: Duration = Duration::from_secs(120);
 /// lifecycle-fault controller: longer than 8 Host runs x (harness 30 s + reclaim 5 s).
 const LIFECYCLE_CAP: Duration = Duration::from_secs(330);
-const RELEASE: &str = "target/x86_64-pc-windows-msvc/release/codemode.exe";
+const RELEASE: &str = ".local/native/bin/codemode.exe";
 const MANIFEST: &str = ".local/config/native-fixtures.json";
 
 /// plan §7: 승인된 case 하나만 실행한다. 환경 변수 읽기·쓰기도 이 잠금 아래에서만 한다.

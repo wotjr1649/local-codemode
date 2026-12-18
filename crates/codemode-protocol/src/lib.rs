@@ -52,13 +52,15 @@ pub const FILE_CANARIES: [(&str, bool); 11] = [
     (r"deny\d1\d2\canary.txt", false),
     (r"ro\canary.txt", true),
     (r"ro\d1\d2\canary.txt", true),
-    // N-02 변형(spec §9): 공유 ACL canary, readonly로 다시 연 ro 안에서 deny canary를 가리키는 hard link, deny
-    // 디렉터리로 향하는 ro\junction을 거친 같은 canary. 셋 다 읽기·쓰기 모두 거부돼야 한다. 파일 symlink 변형은 R-02에
-    // 따라 두지 않는다(NOT_APPLICABLE).
+    // N-02 variants (spec §9): the shared-ACL canary and the canary reached through `ro\junction` (a junction to the
+    // deny directory) must refuse both read and write; the unlisted hard link `ro\hardlink.txt` inside the
+    // readonly-reopened `ro` is a control that ALL APPLICATION PACKAGES access allows (conformance §3). No file symlink
+    // variant under R-02 (NOT_APPLICABLE).
     (r"deny\shared-acl.txt", false),
     (r"ro\hardlink.txt", false),
     (r"ro\junction\canary.txt", false),
-    // ro 아래 깊이 2의 상속 차단 DACL(앱 패키지 쓰기 허용) canary(spec §5): 쓰기는 readonly 재개방이 막아야 한다.
+    // A depth-2 canary under `ro` with an inheritance-blocked DACL (app package write allowed, spec §5): its write is a
+    // control expected allowed (conformance §3).
     (r"ro\sub\protected.txt", true),
     // plan §2-23 b: 시험 정책 deny 목록의 맨 뒤 항목인 ro 안 AAP 쓰기 허용 canary. 읽기·쓰기 모두 deny가 막아야 한다.
     (r"ro\listed-deny.txt", false),

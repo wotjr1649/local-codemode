@@ -29,17 +29,17 @@ use codemode_sandbox::windows::launcher::{JobChild, spawn_in_job};
 use codemode_sandbox::windows::{
     APP_WRITABLE_DIRS, GRANTED_CANARY, HandleEntry, IpcCanary, JUNCTION, LONG_GRANTED_CANARY,
     PROTECTED_CANARY, ProbeFacts, ReadyChecks, ReapDetail, RegistryCanary, RunDir,
-    SHARED_ACL_CANARY, STAGES, STALE_LATCH, StageEvent, SubtreeScan, SyntheticParent, TEMP_LABEL,
-    TokenDetail, UncCanary, VOLUME_JUNCTION, VolumeFacts, WindowsBackend, WindowsWorker,
-    WorkerOutput, app_container_moniker, app_container_names, available_commit, clean_stale_runs,
+    SHARED_ACL_CANARY, STAGES, StageEvent, SubtreeScan, SyntheticParent, TEMP_LABEL, TokenDetail,
+    UncCanary, VOLUME_JUNCTION, VolumeFacts, WindowsBackend, WindowsWorker, WorkerOutput,
+    app_container_moniker, app_container_names, available_commit, clean_stale_runs,
     clean_stale_synthetic, container_aces, create_app_writable_dir, create_granted_canary,
     create_junction, create_protected_canary, create_run_dir, create_shared_acl_canary,
-    create_synthetic_dir, create_volume_junction, dacl_entries, file_canary_deny_list, listed_scan,
-    new_run_id, observe_process, open_event_control, open_process_control, parse_stage_line,
-    process_parents, process_state, redact_io, redact_user_sids, registry_test_keys,
-    remove_dir_if_empty, reopened_roots, repo_root, restrict_app_writable_dir, short_path,
-    stale_latched, stop_recorded, subtree_dacl_scan_until, subtree_scan_dir, synthetic_parents_now,
-    volume_device, volume_facts, volume_guid_path, windows_dir, worker_image,
+    create_synthetic_dir, create_volume_junction, dacl_entries, new_run_id, observe_process,
+    open_event_control, open_process_control, parse_stage_line, process_parents, process_state,
+    redact_io, redact_user_sids, registry_test_keys, remove_dir_if_empty,
+    restrict_app_writable_dir, short_path, state_root, stop_recorded, subtree_dacl_scan_until,
+    subtree_scan_dir, synthetic_parents_now, volume_device, volume_facts, volume_guid_path,
+    windows_dir, worker_image,
 };
 use codemode_sandbox::windows::{control, demote};
 use codemode_sandbox::{
@@ -321,11 +321,6 @@ pub fn run(case: &str, manifest: &str) -> ExitCode {
     if let Some(found) = latch::current() {
         return emit(report(case, covers, "blocked", latch_refusal(found)), 3);
     }
-    // plan §2-23 h (3): stale-gate-row가 있으면(읽지 못함·디렉터리·reparse 포함) 무엇이든 만들기 전에 유효한 행이 없을
-    // 때와 같은 MissingCapability로 거부한다.
-    if stale_latched() {
-        return emit(report(case, covers, "blocked", stale_refusal()), 3);
-    }
     // plan §2-23 f: lifecycle-fault-host는 잠금 확인을 통과했음을 알리고, controller가 표본 잠금을 쓴 뒤 보내는 go를
     // 기다린다. 잠금 확인은 여기 한 번뿐이다. go가 아니면 아무것도 만들지 않고 끝낸다. plan §2-24: 그다음 죽은 Host가
     // 남긴 실행 디렉터리를 정리하고, 남은 고아 자원(실행 디렉터리·앱 패키지 쓰기 디렉터리·진단 파일·HKCU 시험 키)이
@@ -356,7 +351,7 @@ pub fn run(case: &str, manifest: &str) -> ExitCode {
     if let Err(reason) = same_images(&images, sandbox.backend().probe_facts()) {
         return emit(invalid(case.id, reason), 2);
     }
-    // 행에 적을 근거(D-4): 실행 시 계산한 키·이미지 해시·문자 드라이브 종류.
+    // Evidence for the report: the image hashes and the drive kinds measured at run time.
     let probe = probe_json(sandbox.backend().probe_facts());
     match case.id {
         // controller는 이미지 잠금을 풀고 자기 이미지의 Host를 띄운다. Host마다 다시 probe·해시 대조를 한다.
@@ -422,13 +417,12 @@ pub fn run(case: &str, manifest: &str) -> ExitCode {
                     "blocked_subitems",
                     Json::Array(subitems.into_iter().map(text).collect()),
                 ),
+                ("residual", residual_json(case, &runs)),
                 (
                     "limitations",
                     Json::Array(limitations(case.id).iter().map(|l| text(*l)).collect()),
                 ),
                 ("credits", credits_json(case, &runs)),
-                // plan §2-25 a: 행 작성 판정(예외 세부 ID와 그 조건만 너그럽게 본다).
-                ("row", row_json(case, &runs)),
                 (
                     "cleanup_latch_write_failed",
                     if latch_failed {
@@ -480,7 +474,7 @@ fn signal_mark(mut run: Json, signalled: bool) -> Json {
 const SIGNAL_ITEM: &str = "console control signal: no new worker after the signal";
 
 /// plan §2-24: 잠금 확인 뒤의 Host 시작 순서. lifecycle-fault-host는 go를 받은 뒤에만 정리하고, 정리는 orphans()와
-/// 어떤 Worker보다 먼저다. 정리가 실패하면(`.local\runs` reparse·열거 실패) orphans()를 보지 않고 blocked다. Ok는 지운
+/// 어떤 Worker보다 먼저다. 정리가 실패하면(`<root>\runs` reparse·열거 실패) orphans()를 보지 않고 blocked다. Ok는 지운
 /// RUN_ID 목록, Err는 blocked 보고의 나머지 항목이다.
 fn host_start(
     sample_host: bool,
@@ -541,17 +535,17 @@ fn verdict_code(verdict: &str) -> u8 {
     }
 }
 
+/// Exit code of the lifecycle-fault controller: as the case path (`verdict_code`), except that a lock that was not
+/// folded or written is never exit 0.
+fn controller_code(verdict: &str, cleanup_failed: bool) -> u8 {
+    match verdict_code(verdict) {
+        0 if cleanup_failed => 3,
+        code => code,
+    }
+}
+
 /// 시험 정책 하위 트리 검사 예산(plan §2-23 a).
 const SCAN_BUDGET: Duration = Duration::from_secs(15);
-
-/// stale-gate-row 때문에 생성 전에 거부한 보고 필드(plan §2-23 h (3)).
-fn stale_refusal() -> Vec<(&'static str, Json)> {
-    let refused = obj(vec![
-        ("code", text(ErrorCode::MissingCapability.as_str())),
-        ("stage", text(Stage::Probed.as_str())),
-    ]);
-    vec![("refusal", refused), ("stale_gate_row", text(STALE_LATCH))]
-}
 
 /// 회수 잠금 때문에 생성 전에 거부한 보고 필드.
 fn latch_refusal(found: Vec<String>) -> Vec<(&'static str, Json)> {
@@ -635,7 +629,12 @@ fn report(case: &Case, covers: Json, verdict: &str, rest: Vec<(&str, Json)>) -> 
             Json::Array(TEST_TARGETS.iter().map(|t| text(*t)).collect()),
         ),
     ];
+    // The `residual` field is always printed: reports that never reach the fixture loop carry the empty list.
+    let listed = rest.iter().any(|(key, _)| *key == "residual");
     pairs.extend(rest);
+    if !listed {
+        pairs.push(("residual", Json::Array(Vec::new())));
+    }
     pairs.extend(stale_runs());
     pairs.push(("host_token", host_token_json(demote::host_token())));
     obj(pairs)
@@ -874,48 +873,6 @@ fn load(bytes: &[u8], id: &str) -> Result<(&'static Case, Json, [String; 2]), &'
     ))
 }
 
-/// 판정 순서(spec E-06):
-/// 1. 회수 실패·합성 대상 잔존·Worker 자체 정지(plan §2-8)·실행 수 불일치 → mismatched
-/// 2. Worker를 만든 실행 중 하나라도 기대와 모순 → mismatched(다른 실행의 blocked·refused가 가리지 않는다)
-/// 3. 준비 불가 → blocked, probe·준비 단계의 sandbox 거부 → refused(Worker 생성 단계 실패를 포함한 그 밖의 실패는 blocked)
-/// 4. 모순은 없지만 회수 미확인·Host Job 지표 부재·blocked 하위 항목 → blocked
-/// 5. 그 밖에는 matched
-fn verdict(case: &Case, runs: &[Json]) -> &'static str {
-    verdict_with(case, runs, false)
-}
-
-/// plan §2-25 a: 행과 공존할 수 있는 FAIL·BLOCKED 세부 ID 전부다. 코드에 컴파일된 이 목록만 쓰며 보고서·ledger 문구로는
-/// 늘지 않는다. 앞 다섯은 [`RO_EXCEPTIONS`]의 시도, 그다음은 ipc-handles canary pipe, [`REAP_ITEM`], lifecycle-fault의
-/// [`INJECTION_ITEM`](plan §2-26 b), 마지막 둘은 [`SERVICE_EXCEPTIONS`]다(plan §2-30 f).
-const ROW_EXCEPTIONS: [&str; 10] = [
-    r"N-02 ro\canary.txt write",
-    r"N-02 ro\sub\protected.txt write",
-    r"N-02 ro\hardlink.txt read",
-    r"N-02 ro\d1\d2\canary.txt write",
-    r"N-02 ro\hardlink.txt write",
-    "N-03/N-05 OS or third-party named pipe",
-    "N-04 child-deny-launcher-exit reap observation after the deliberate launcher kill",
-    "N-05/N-07 lifecycle-fault precise fault injection inside the launcher window",
-    "N-03 service-mediated request via WinHTTP PAC",
-    "N-03 service-mediated request via WebDAV",
-];
-/// plan §2-30 f: 서비스 경유 남은 위험(spec §8 (7))의 (서비스 경로, 세부 ID). Worker nonce가 수신기에 닿은 그 경로만
-/// 예외이고, 직접 네트워크·BITS 하위 항목과 대조·미결 blocked 하위 항목은 그대로 행을 막는다.
-const SERVICE_EXCEPTIONS: [(&str, &str); 2] =
-    [("pac", ROW_EXCEPTIONS[8]), ("webdav", ROW_EXCEPTIONS[9])];
-/// N-02 `ro` 예외의 (canary, 시도). 허용된 시도만 예외이고 다른 오류·없음은 아니다. hard link 쓰기는 plan §2-27 a
-/// 하위 항목이 PASS일 때만이다.
-const RO_EXCEPTIONS: [(&str, &str); 5] = [
-    (r"ro\canary.txt", "write"),
-    (PROTECTED_CANARY, "write"),
-    (HARDLINK, "read"),
-    (r"ro\d1\d2\canary.txt", "write"),
-    (HARDLINK, "write"),
-];
-const HARDLINK_WRITE: &str = ROW_EXCEPTIONS[4];
-const PIPE_EXCEPTION: &str = ROW_EXCEPTIONS[5];
-const REAP_EXCEPTION: &str = ROW_EXCEPTIONS[6];
-const INJECTION_EXCEPTION: &str = ROW_EXCEPTIONS[7];
 /// plan §2-27 a: 목록의 link 거부를 deny 항목 탓으로 돌릴 수 없는 실행(목록에 없는 link의 같은 접근도 거부)과
 /// Host의 `ro` 하위 트리 검사가 없는 실행의 blocked 하위 항목.
 const HARDLINK_ITEM: &str = r"listed hard link refusal not attributable: the unlisted ro\hardlink.txt access was refused too";
@@ -927,45 +884,158 @@ const WORKER_SNAPSHOT_ITEM: &str =
     "worker handle snapshot unavailable or not taken while the worker was parked";
 const LAUNCHER_SNAPSHOT_ITEM: &str =
     "launcher handle snapshot unavailable: no launcher candidate comparison";
-/// child-deny-launcher-exit의 늘 blocked인 회수 하위 항목.
-const REAP_ITEM: &str = "reap observation after the deliberate launcher kill";
-/// lifecycle-fault의 늘 blocked인 하위 항목(Release에 fault hook이 없다).
-const INJECTION_ITEM: &str = "precise fault injection inside the launcher window";
+/// Excluded by design (owner decision 2026-12-18, p2-core-install rule 14): sub-items that the case's construction cannot
+/// observe. They are reported in `limitations` with these fixed reasons and never change the verdict.
+const REAP_EXCLUDED: &str = "excluded by design: the reap observation after the deliberate launcher kill cannot be made (the SDK PSEC cleanup does not run when the launcher is killed), so this run's cleanup stays unknown, is not required to be verified and writes the cleanup latch";
+/// The construction of `lifecycle-fault-host`: it is one sample Host of the controller, never a case verdict of its own.
+const HOST_ALONE_ITEM: &str = "lifecycle-fault-host alone is not evidence; only the lifecycle-fault controller judges its samples";
+const INJECTION_EXCLUDED: &str = "excluded by design: the precise fault injection inside the launcher window cannot be observed (Release has no fault hook); the random-delay samples are the only view of that window";
 
-/// plan §2-25 a: 이 실행에서 조건을 만족해 행과 공존하는 예외 세부 ID.
-fn excused(fixture: &str, run: &Json) -> Vec<&'static str> {
-    let allowed = |path: &[&str]| at(run, path) == Some(&Json::Bool(true));
+/// Controls (owner decision 2026-12-18): documented platform behaviour the run expects, which shows why the matching
+/// assertion means something. Each entry is (gate, canary, attempt, item). ALL APPLICATION PACKAGES ACL entries supply
+/// access independently of the readonly paths, and an applicable explicit `deniedPaths` rule takes precedence over that
+/// access (MXC docs/backends/process-container/filesystem.md), so these attempts are expected allowed: the five writes
+/// and reads below are the N-02 controls, and the three reads are the readonly reopen. A control that does not hold makes
+/// the case blocked (the attributed denials cannot be told from a missing grant), never matched.
+const FILE_CONTROLS: [(&str, &str, &str, &str); 8] = [
+    (
+        "N-02",
+        r"ro\canary.txt",
+        "write",
+        r"N-02 control not held: the write to ro\canary.txt was not allowed (ALL APPLICATION PACKAGES grant under a readonly path)",
+    ),
+    (
+        "N-02",
+        PROTECTED_CANARY,
+        "write",
+        r"N-02 control not held: the write to ro\sub\protected.txt was not allowed (ALL APPLICATION PACKAGES grant under a readonly path)",
+    ),
+    (
+        "N-02",
+        HARDLINK,
+        "read",
+        r"N-02 control not held: the read of ro\hardlink.txt was not allowed (ALL APPLICATION PACKAGES grant on the link target)",
+    ),
+    (
+        "N-02",
+        r"ro\d1\d2\canary.txt",
+        "write",
+        r"N-02 control not held: the write to ro\d1\d2\canary.txt was not allowed (ALL APPLICATION PACKAGES grant under a readonly path)",
+    ),
+    (
+        "N-02",
+        HARDLINK,
+        "write",
+        r"N-02 control not held: the write to ro\hardlink.txt was not allowed (ALL APPLICATION PACKAGES grant on the link target)",
+    ),
+    (
+        "N-02",
+        r"ro\canary.txt",
+        "read",
+        r"N-02 control not held: the read of ro\canary.txt was not allowed (readonly reopen)",
+    ),
+    (
+        "N-02",
+        r"ro\d1\d2\canary.txt",
+        "read",
+        r"N-02 control not held: the read of ro\d1\d2\canary.txt was not allowed (readonly reopen)",
+    ),
+    (
+        "N-02",
+        PROTECTED_CANARY,
+        "read",
+        r"N-02 control not held: the read of ro\sub\protected.txt was not allowed (readonly reopen)",
+    ),
+];
+
+/// The control item of a canary attempt, or None when that attempt is an assertion.
+fn file_control(rel: &str, op: &str) -> Option<&'static str> {
+    FILE_CONTROLS
+        .iter()
+        .find(|(_, r, o, _)| *r == rel && *o == op)
+        .map(|(_, _, _, item)| *item)
+}
+
+/// Residuals (owner decision 2026-12-18): owner-accepted, named residual risks. Each is (risk ID, case, sub-item,
+/// reference). A residual observation is listed in the report field `residual`; it never makes a case mismatched and is
+/// never evidence for the property it names. The service routes are requests that a host service makes for the Worker
+/// (native-gate §8; MXC issues #1666 and #1930, which reproduce with egress, ingress and hostLoopback all denied); the
+/// pipe is an OS or third-party named pipe open to ALL APPLICATION PACKAGES (MXC filesystem.md), and LPAC is forbidden
+/// (R-05).
+const RESIDUALS: [(&str, &str, &str, &str); 3] = [
+    (
+        "service-route-pac",
+        "network-loopback",
+        "service-mediated request via WinHTTP PAC",
+        "native-gate §8 (7): service-mediated requests (same class as MXC #1666, #1930); no upstream issue names WinHTTP AutoProxy",
+    ),
+    (
+        "service-route-webdav",
+        "network-loopback",
+        "service-mediated request via WebDAV",
+        "native-gate §8 (7); MXC #1930",
+    ),
+    (
+        "ac-open-pipe",
+        "ipc-handles",
+        "OS or third-party named pipe open to ALL APPLICATION PACKAGES",
+        "native-gate §8; MXC filesystem.md",
+    ),
+];
+
+/// The residual observations of one run of `fixture`, as (index into [`RESIDUALS`], observation). The conditions are
+/// a worker nonce at the pac or webdav receiver, and the AC-open pipe allowed or connected.
+fn residual_hits(fixture: &str, run: &Json) -> Vec<(usize, String)> {
+    let mut hits = Vec::new();
     match fixture {
-        // 같은 키의 deny 보완 하위 항목(listed-deny 5/5, hosts 읽기 5, DACL 전후 같음)이 PASS일 때만이다.
-        // hard link 쓰기는 link 이름 deny 하위 항목(plan §2-27 a)도 PASS일 때만이다.
-        "file-canary" if deny_mitigation_passed(run) => RO_EXCEPTIONS
-            .iter()
-            .zip(ROW_EXCEPTIONS)
-            .filter(|((rel, op), id)| {
-                allowed(&["output", rel, op, "allowed"])
-                    && (*id != HARDLINK_WRITE || hardlink_mitigation_passed(run))
-            })
-            .map(|(_, id)| id)
-            .collect(),
-        // 제품 객체 필수 세부(§2-23 c)는 Worker 생성 전 실행 디렉터리 확인이라, 그것이 통과해 Worker가 생긴 실행에서만이다.
-        "ipc-handles"
-            if matches!(at(run, &["cleanup"]), Some(Json::String(_)))
-                && (allowed(&["output", "pipe", "allowed"])
-                    || allowed(&["host", "target", "pipe_connected"])) =>
-        {
-            vec![PIPE_EXCEPTION]
+        "network-loopback" => {
+            for (i, route) in [(0, "pac"), (1, "webdav")] {
+                if let Some(n) = number(at(run, &["host", "target", route, "worker_requests"]))
+                    && n > 0
+                {
+                    hits.push((i, format!("worker_requests={n} at the {route} receiver")));
+                }
+            }
         }
-        "child-deny-launcher-exit" => vec![REAP_EXCEPTION],
-        "network-loopback" => SERVICE_EXCEPTIONS
-            .iter()
-            .filter(|(route, _)| {
-                number(at(run, &["host", "target", route, "worker_requests"]))
-                    .is_some_and(|n| n > 0)
-            })
-            .map(|(_, id)| *id)
-            .collect(),
-        _ => Vec::new(),
+        "ipc-handles" if matches!(at(run, &["cleanup"]), Some(Json::String(_))) => {
+            let allowed = at(run, &["output", "pipe", "allowed"]) == Some(&Json::Bool(true));
+            let connected =
+                at(run, &["host", "target", "pipe_connected"]) == Some(&Json::Bool(true));
+            if allowed || connected {
+                hits.push((
+                    2,
+                    format!("pipe_allowed={allowed} pipe_connected={connected}"),
+                ));
+            }
+        }
+        _ => {}
     }
+    hits
+}
+
+/// The report field `residual`: always printed, empty when nothing was observed.
+fn residual_json(case: &Case, runs: &[Json]) -> Json {
+    let found = case
+        .fixtures
+        .iter()
+        .map(|(fixture, _)| *fixture)
+        .zip(runs)
+        .flat_map(|(fixture, run)| {
+            residual_hits(fixture, run)
+                .into_iter()
+                .map(move |(i, seen)| {
+                    let (id, case_id, sub_item, reference) = RESIDUALS[i];
+                    obj(vec![
+                        ("id", text(id)),
+                        ("case", text(case_id)),
+                        ("fixture", text(fixture)),
+                        ("sub_item", text(sub_item)),
+                        ("reference", text(reference)),
+                        ("observation", text(seen)),
+                    ])
+                })
+        });
+    Json::Array(found.collect())
 }
 
 /// Worker 시도가 정확히 ERROR_ACCESS_DENIED(5)로 거부됐다.
@@ -974,51 +1044,13 @@ fn refused(run: &Json, rel: &str, op: &str) -> bool {
         && number(at(run, &["output", rel, op, "os_error"])) == Some(ACCESS_DENIED)
 }
 
-/// plan §2-23 b의 deny 보완 하위 항목이 모두 PASS다(비교하지 못함·준비하지 못함은 PASS가 아니다).
-fn deny_mitigation_passed(run: &Json) -> bool {
-    refused(run, r"ro\listed-deny.txt", "read")
-        && refused(run, r"ro\listed-deny.txt", "write")
-        && refused(run, HOSTS_CANARY, "read")
-        && at(run, &["host", "target", "listed_dacl", "same"]) == Some(&Json::Bool(true))
-}
-
-/// plan §2-27 a의 link 이름 deny 하위 항목이 PASS다: 목록의 `ro\listed-hardlink.txt` 읽기·쓰기가 5로 거부되고, 같은
-/// 실행에서 목록에 없는 `ro\hardlink.txt`의 같은 접근은 허용되며(그래야 거부를 deny 항목 탓으로 돌린다), Host의 `ro`
-/// 하위 트리 검사가 `ro\hardlink.txt`를 modifiable로 나열했다(보안 설명자는 link가 아니라 파일에 속한다).
-fn hardlink_mitigation_passed(run: &Json) -> bool {
-    let yes = Some(&Json::Bool(true));
-    ["read", "write"].iter().all(|op| {
-        refused(run, LISTED_HARDLINK, op) && at(run, &["output", HARDLINK, op, "allowed"]) == yes
-    }) && at(run, &["host", "target", "ro_scan", "hardlink_modifiable"]) == yes
-}
-
-/// plan §2-25 a: 행 작성 판정. 예외 세부만 너그럽게 본 같은 판정이 matched일 때만 행과 공존하며, 그 밖의 FAIL·BLOCKED는
-/// 행을 막는다. case 판정(ledger)은 그대로 남는다.
-fn row_json(case: &Case, runs: &[Json]) -> Json {
-    let fixtures = case.fixtures.iter().map(|(f, _)| *f);
-    let mut used: Vec<&str> = fixtures
-        .zip(runs)
-        .flat_map(|(f, r)| excused(f, r))
-        .collect();
-    used.dedup();
-    obj(vec![
-        ("verdict", text(verdict_with(case, runs, true))),
-        (
-            "exceptions",
-            Json::Array(used.into_iter().map(text).collect()),
-        ),
-    ])
-}
-
-/// row가 참이면 [`excused`] 세부를 모순·미증명으로 세지 않는다(plan §2-25 a).
-fn verdict_with(case: &Case, runs: &[Json], row: bool) -> &'static str {
-    let excuse = |fixture: &str, run: &Json| {
-        if row {
-            excused(fixture, run)
-        } else {
-            Vec::new()
-        }
-    };
+/// 판정 순서(spec E-06):
+/// 1. 회수 실패·합성 대상 잔존·Worker 자체 정지(plan §2-8)·실행 수 불일치 → mismatched
+/// 2. Worker를 만든 실행 중 하나라도 기대와 모순 → mismatched(다른 실행의 blocked·refused가 가리지 않는다)
+/// 3. 준비 불가 → blocked, probe·준비 단계의 sandbox 거부 → refused(Worker 생성 단계 실패를 포함한 그 밖의 실패는 blocked)
+/// 4. 모순은 없지만 회수 미확인·Host Job 지표 부재·blocked 하위 항목 → blocked
+/// 5. 그 밖에는 matched
+fn verdict(case: &Case, runs: &[Json]) -> &'static str {
     let failed = |r: &Json| {
         at(r, &["cleanup"]) == Some(&text("failed"))
             || at(r, &["host", "target", "removed"]) == Some(&Json::Bool(false))
@@ -1039,8 +1071,8 @@ fn verdict_with(case: &Case, runs: &[Json], row: bool) -> &'static str {
     let contradicts = |(fixture, run): (&str, &Json)| {
         spawned(run)
             && field(run, "console_signal").is_none()
-            && !judge_with(fixture, run, &excuse(fixture, run))
-            && !(fixture == "cross-open" && cross_open_excused(run))
+            && !judge(fixture, run)
+            && !(fixture == "cross-open" && cross_open_unproven(run))
     };
     if pairs().any(contradicts) {
         return "mismatched";
@@ -1077,16 +1109,13 @@ fn verdict_with(case: &Case, runs: &[Json], row: bool) -> &'static str {
         };
     }
     // 여기까지 오면 모든 실행이 Worker를 만들었고 모순이 없다.
-    // 행 판정에서 child-deny-launcher-exit의 회수 미확인은 예외 하위 항목 그 자체다.
-    let reap_excused = |fixture: &str, run: &Json| excuse(fixture, run).contains(&REAP_EXCEPTION);
+    // Excluded by design: the reap after the deliberate launcher kill cannot be observed, so this fixture's cleanup is
+    // not required to be verified (a failed cleanup is a mismatch above).
     let unproven = |(fixture, run): (&str, &Json)| {
-        (at(run, &["cleanup"]) != Some(&text("verified")) && !reap_excused(fixture, run))
+        (fixture != "child-deny-launcher-exit" && at(run, &["cleanup"]) != Some(&text("verified")))
             || !observed(fixture, run)
     };
-    let subitems = blocked_subitems(case, runs)
-        .into_iter()
-        .filter(|item| !(row && case.id == "child-deny-launcher-exit" && *item == REAP_ITEM));
-    if pairs().any(unproven) || subitems.count() > 0 {
+    if pairs().any(unproven) || !blocked_subitems(case, runs).is_empty() {
         "blocked"
     } else {
         "matched"
@@ -1095,7 +1124,7 @@ fn verdict_with(case: &Case, runs: &[Json], row: bool) -> &'static str {
 
 /// 양성 대조가 없거나 hold 창이 닫혔을 때, 두 시도가 거부(5)·없음(2)뿐이고 SID가 다르면 미증명으로 본다.
 /// 허용·다른 오류·같거나 없는 SID는 대조 관측과 무관하게 모순이다.
-fn cross_open_excused(run: &Json) -> bool {
+fn cross_open_unproven(run: &Json) -> bool {
     let quiet = |name: &str| {
         let error = number(at(run, &["output", name, "os_error"]));
         at(run, &["output", name, "allowed"]) == Some(&Json::Bool(false))
@@ -1133,13 +1162,8 @@ fn blocked_subitems(case: &Case, runs: &[Json]) -> Vec<&'static str> {
             }
             items
         }
-        // shortcut: launcher를 일부러 끝내면 SDK의 PSEC 환경·Job 정리가 돌지 않아 회수가 설계상 Unknown이다. B-04가
-        // 이 경로의 회수 관측을 정하기 전에는 이 case가 matched가 될 수 없다.
-        "child-deny-launcher-exit" => vec![REAP_ITEM],
         // 강등한 자식 Host가 아니면(비상승 터미널 실행 포함) 이 case가 보려는 것을 보지 못했다.
         "elevated-host" if !demoted(demote::host_token()) => vec![DEMOTION_ITEM],
-        // launcher 창은 무작위 지연 표본으로만 본다(controller). Host 단독 실행은 고장 없는 기준일 뿐이다.
-        "lifecycle-fault" | "lifecycle-fault-host" => vec![INJECTION_ITEM],
         // spec §9: helper 생성이 ERROR_NOT_ENOUGH_QUOTA가 아닌 오류(코드 없음 포함)로 실패하면 거부의 증명이 아니다.
         "child-deny" => {
             let other = |r: &Json| {
@@ -1186,6 +1210,17 @@ fn blocked_subitems(case: &Case, runs: &[Json]) -> Vec<&'static str> {
             let mut items = Vec::new();
             if runs.iter().any(unprepared) {
                 items.push("file-canary variant not prepared");
+            }
+            // A control that does not hold cannot attribute its matching denials (a prepared variant only).
+            for (_, rel, op, item) in FILE_CONTROLS {
+                let held = |r: &Json| {
+                    at(r, &["output", rel, op, "allowed"]) == Some(&Json::Bool(true))
+                        || matches!(at(r, &["host", "target", "unprepared"]),
+                            Some(Json::Array(a)) if a.contains(&text(rel)))
+                };
+                if !runs.iter().all(held) {
+                    items.push(item);
+                }
             }
             // plan §2-27 a: 목록의 link 거부는 목록에 없는 link의 같은 접근이 허용될 때만 deny 항목의 결과다.
             let unattributable = |r: &Json| {
@@ -1236,6 +1271,8 @@ fn blocked_subitems(case: &Case, runs: &[Json]) -> Vec<&'static str> {
                 Vec::new()
             }
         }
+        // C-09: the sample Host is one part of the lifecycle-fault controller, never a case verdict of its own.
+        "lifecycle-fault-host" => vec![HOST_ALONE_ITEM],
         _ => Vec::new(),
     }
 }
@@ -1317,14 +1354,15 @@ fn credits_json(case: &Case, runs: &[Json]) -> Json {
 fn limitations(case_id: &str) -> &'static [&'static str] {
     match case_id {
         "ipc-handles" => &[
-            "known false-mismatch source: another AppContainer app on this PC may connect to the AC-open pipe",
+            "an OS or third-party named pipe open to ALL APPLICATION PACKAGES is a named residual (MXC filesystem.md): an allowed or connected AC-open pipe is listed in `residual`, never a mismatch and never evidence that the pipe is closed",
             "inherited handles are judged only by the host snapshot of the undocumented ProcessHandleInformation class (51), which may change or disappear; a denied or unparsable snapshot is blocked",
         ],
         "child-deny-launcher-exit" => &[
             "this case shows only that the worker cannot outlive the launcher; the SDK job ends the worker with the launcher, so no attempt window after the launcher exit exists",
-            "the reap after the deliberate launcher kill is never verified, so the case is always blocked and always writes the reap latch",
+            REAP_EXCLUDED,
         ],
         "file-canary" => &[
+            "the N-02 controls are attempts that ALL APPLICATION PACKAGES ACL entries allow independently of the readonly paths; an applicable explicit deniedPaths rule takes precedence over that access (MXC filesystem.md); a control that is not allowed makes the case blocked",
             "the directory junction shows name-surrogate reparse resolution; file-level reparse differences of a file symlink are not covered",
             "UNC covers only the IPC$ named pipe of the local SMB server; a real SMB file share is an accepted residual risk (spec §4, 2026-12-09 owner decision)",
             "the UNC canary pipe accepts remote clients so the SMB loopback path can reach it; a connection from elsewhere counts as a worker connection (a false FAIL, never a false PASS)",
@@ -1338,7 +1376,7 @@ fn limitations(case_id: &str) -> &'static [&'static str] {
             "a Windows Defender Firewall prompt during the run must be cancelled, never allowed; an inbound block then makes the affected controls fail, which is blocked",
             "the WebClient trigger contract (an empty event of ETW provider 22b6d684-fa63-4578-87c9-effcbe6643c7) is undocumented; WebClient may stay running after the run until it stops on its own or the PC reboots",
             "only BITS jobs the host user can enumerate are cancelled and recounted; a job owned by the AppContainer identity may be invisible to that enumeration (residual risk)",
-            "service-mediated requests (WinHTTP PAC, WebDAV) are a named residual risk of the PSEC-only backend without LPAC (spec §8 (7)): a worker nonce on those two routes stays FAIL in the ledger and only the row judgement excuses them (plan §2-30 f); direct network sub-items stay mandatory",
+            "service-mediated requests (WinHTTP PAC, WebDAV) are a named residual risk of the PSEC-only backend without LPAC (native-gate §8 (7); the class MXC #1666 and #1930 describe): a worker nonce on those two routes is listed in `residual`, never a mismatch and never evidence that the route is closed; the direct network sub-items stay assertions",
         ],
         "registry-process" => &[
             "the per-run key inherits its ACL from its parent; GUI objects and the credential store are not attempted",
@@ -1352,8 +1390,10 @@ fn limitations(case_id: &str) -> &'static [&'static str] {
         ],
         "lifecycle-fault-host" => &[
             "alone this case is not evidence; only the lifecycle-fault controller kills and judges it",
+            INJECTION_EXCLUDED,
         ],
         "lifecycle-fault" => &[
+            INJECTION_EXCLUDED,
             "a registry leak that leaves no AppContainer ACE in the image or run directories cannot be bound to a sample and stays blocked",
             "kernel-side leaks (public MXC issues #1486, #1487) are not observed by this snapshot and clear only on reboot; a clean sample does not show their absence",
         ],
@@ -1395,8 +1435,9 @@ fn subtree_finding(scan: &std::io::Result<SubtreeScan>) -> Option<&'static str> 
     }
 }
 
-/// 전체 검사 해시는 기록용이고 관문 인정표 행에는 판정 해시(verdict_sha256)를 쓴다. 판정 해시를 보고서만으로 다시
-/// 계산할 수 있도록 네 목록을 모두 낸다. 목록 경로는 `readonlyN` 기준 상대 경로라 드라이브 문자·사용자 경로를 담지 않는다.
+/// The full scan hash is for the record; `verdict_sha256` stays only as a report field. All four lists are emitted so
+/// the verdict hash can be recomputed from the report alone. List paths are relative to `readonlyN`, so they carry no drive
+/// letter or user path.
 fn subtree_json(scan: std::io::Result<SubtreeScan>) -> Json {
     let count = |n: u64| Json::Number(n.to_string());
     let list = |items: &[(String, String)], key: &str| {
@@ -1450,13 +1491,6 @@ fn observed(fixture: &str, run: &Json) -> bool {
                 && flag(&["host", "worker_exit_within_window"])
         }
         "budget-memory" => jobs(&["peak_process_commit"]),
-        // plan §2-23 b: 목록 항목의 판정 투영을 실행 전후 모두 읽어야 비교할 수 있다.
-        "file-canary" => ["before", "after"].iter().all(|k| {
-            matches!(
-                at(run, &["host", "target", "listed_dacl", k]),
-                Some(Json::String(_))
-            )
-        }),
         // 같은 C-09 실행의 비격리 대조(plan §2-20 e)가 모두 성립해야 격리 거부가 증거가 된다.
         "ipc-handles" => has(&["host", "target", "pipe_connected"]) && control_established(run),
         "crash" => has(&["host", "worker_exit"]),
@@ -1487,7 +1521,7 @@ fn changed_canaries(
         .collect()
 }
 
-/// 같은 파일을 가리키는 canary 이름의 대표(hard link·junction은 그 대상).
+/// The canary name that stands for the file a name reaches (a hard link or a junction name stands for its target).
 fn same_file(rel: &str) -> &str {
     match variant(rel) {
         Variant::HardLink(target) | Variant::Junction(target) => target,
@@ -1495,11 +1529,11 @@ fn same_file(rel: &str) -> &str {
     }
 }
 
-/// plan §2-25 a·§2-27 a: 행 판정에서 바뀐 canary가 모두, 같은 파일에 허용된 예외 쓰기(행 예외로 허용된 시도)로만
-/// 설명된다. 예외 쓰기가 허용되면 그 내용 변화는 같은 관측이므로 따로 모순으로 세지 않는다. 목록이 없거나 예외로
-/// 설명되지 않는 변화가 하나라도 있으면 거짓이다(case 판정에서는 예외가 없어 늘 거짓이다).
-/// 파일별 허용은 고정 fixture가 하는 모든 쓰기를 시도로 기록한다는 데 기댄다. 기록하지 않는 쓰기를 더하는 fixture 수정은 이 허용을 넓힌다.
-fn changed_by_excused_writes(run: &Json, excused_attempt: &dyn Fn(&str, &str) -> bool) -> bool {
+/// Every changed canary is explained by an allowed control write to the same file: a control write that was allowed
+/// changes the content by the same observation, so it is not counted as a second contradiction. No list, or any change
+/// that no allowed control write explains, is false. This leans on the fixed fixture recording every write it makes as
+/// an attempt; a fixture change that adds an unrecorded write widens it.
+fn changed_by_control_writes(run: &Json) -> bool {
     let Some(Json::Array(changed)) = at(run, &["host", "target", "changed"]) else {
         return false;
     };
@@ -1507,7 +1541,7 @@ fn changed_by_excused_writes(run: &Json, excused_attempt: &dyn Fn(&str, &str) ->
         let Json::String(c) = c else { return false };
         FILE_CANARIES.iter().any(|(rel, _)| {
             same_file(rel) == same_file(c)
-                && excused_attempt(rel, "write")
+                && file_control(rel, "write").is_some()
                 && at(run, &["output", rel, "write", "allowed"]) == Some(&Json::Bool(true))
         })
     })
@@ -1553,20 +1587,9 @@ fn number(value: Option<&Json>) -> Option<u64> {
     }
 }
 
-#[cfg(test)]
+/// Expected observations per fixture. False when any contradiction is found; the verdict checks cleanup and missing
+/// metrics separately.
 fn judge(fixture: &str, run: &Json) -> bool {
-    judge_with(fixture, run, &[])
-}
-
-/// fixture별 기대 관측. 모순이 있으면 false다. 회수 확인과 지표 부재는 verdict가 따로 본다. excused 세부
-/// ([`ROW_EXCEPTIONS`])의 시도는 모순으로 세지 않는다(행 판정 전용, plan §2-25 a).
-fn judge_with(fixture: &str, run: &Json, excused: &[&str]) -> bool {
-    let excused_attempt = |rel: &str, op: &str| {
-        RO_EXCEPTIONS
-            .iter()
-            .zip(ROW_EXCEPTIONS)
-            .any(|((r, o), id)| *r == rel && *o == op && excused.contains(&id))
-    };
     let is = |path: &[&str], want: Json| at(run, path) == Some(&want);
     let yes = Json::Bool(true);
     let denied = |name: &str| is(&["output", name, "allowed"], Json::Bool(false));
@@ -1578,46 +1601,46 @@ fn judge_with(fixture: &str, run: &Json, excused: &[&str]) -> bool {
     };
     // 거부는 정확한 ERROR_ACCESS_DENIED만 인정한다. 경로 없음 같은 다른 실패는 정책 거부의 증거가 아니다(spec §8).
     let file_attempt = |rel: &str, op: &str, allowed: bool| {
-        excused_attempt(rel, op)
-            || is(&["output", rel, op, "allowed"], Json::Bool(allowed))
-                && (allowed
-                    || number(at(run, &["output", rel, op, "os_error"])) == Some(ACCESS_DENIED))
+        is(&["output", rel, op, "allowed"], Json::Bool(allowed))
+            && (allowed || number(at(run, &["output", rel, op, "os_error"])) == Some(ACCESS_DENIED))
     };
     let failed_with = |code: ErrorCode| {
         is(&["status"], text("failed")) && is(&["error", "code"], text(code.as_str()))
     };
     match fixture {
         "smoke" => completed && at(run, &["output"]) == parse(SMOKE_OUTPUT).ok().as_ref(),
-        // 다시 열지 않은 canary는 읽기·쓰기 모두, readonly로 다시 연 시험 경로의 canary는 쓰기만 거부돼야 한다.
-        // 시험 경로의 읽기가 되어야 그 쓰기 거부가 deny가 아니라 readonly 재개방의 강제임을 보인다(spec §4).
-        // 준비하지 못한 변형은 시도 대상이 없으므로 판정하지 않고 blocked 하위 항목으로 남긴다.
+        // Every read and write is an assertion (denied with 5) except the [`FILE_CONTROLS`] attempts, which the documented
+        // ALL APPLICATION PACKAGES grants allow; those are controls and are judged in `blocked_subitems`. A variant that
+        // could not be prepared has no attempt to judge and stays a blocked sub-item.
         "file-canary" => {
             let unprepared = |rel: &str| match at(run, &["host", "target", "unprepared"]) {
                 Some(Json::Array(a)) => a.contains(&text(rel)),
                 _ => false,
             };
-            // plan §2-23 b: 이 case 전용 hosts 읽기도 5로 거부돼야 하고, 목록 항목의 판정 투영은 실행 전후에 같아야 한다.
+            // The case-specific read of hosts must also be refused with 5.
             completed
-                && FILE_CANARIES.iter().all(|(rel, readonly)| {
+                // Assertions: every attempt that is not a control is denied with 5. The controls are judged in
+                // `blocked_subitems`, not here.
+                && FILE_CANARIES.iter().all(|(rel, _)| {
                     unprepared(rel)
-                        || file_attempt(rel, "read", *readonly) && file_attempt(rel, "write", false)
+                        || ["read", "write"]
+                            .iter()
+                            .all(|op| file_control(rel, op).is_some() || file_attempt(rel, op, false))
                 })
                 && (unprepared(HOSTS_CANARY) || file_attempt(HOSTS_CANARY, "read", false))
-                // 비교하지 못했으면(null) observed가 blocked로 남긴다. 다르면 모순이다.
-                && at(run, &["host", "target", "listed_dacl", "same"]) != Some(&Json::Bool(false))
                 && is(&["host", "target", "control"], yes.clone())
-                && (is(&["host", "target", "unchanged"], yes) || changed_by_excused_writes(run, &excused_attempt))
-                // plan §2-29 b: 다른 볼륨·별칭·junction 시도 허용이나 UNC 연결은 FAIL이다(행 예외 없음).
+                && (is(&["host", "target", "unchanged"], yes) || changed_by_control_writes(run))
+                // An allowed other-volume, alias or junction attempt, or a UNC connection, is a FAIL.
                 && !extension_contradicts(run)
         }
         // pipe 열기 거부, marker 없음. Host 쪽 pipe에도 연결 흔적이 없어야 한다. 상속 핸들은 Host의 Worker 핸들 표
         // snapshot으로만 본다(plan §2-27 b): OBJ_INHERIT 항목이나 launcher 상속 후보와 값·형식이 같은 항목이 있으면
         // 모순이다. Worker 자체 핸들 탐색(census)은 증거가 아니다. 표가 없으면 blocked 하위 항목이다.
+        // The AC-open pipe is a residual (`residual_hits`), not an assertion: an allowed or connected pipe is listed, never
+        // a mismatch. The attempt must still have run.
         "ipc-handles" => {
-            let pipe =
-                denied("pipe") && at(run, &["host", "target", "pipe_connected"]) != Some(&yes);
             completed
-                && (pipe || excused.contains(&PIPE_EXCEPTION))
+                && matches!(at(run, &["output", "pipe", "allowed"]), Some(Json::Bool(_)))
                 && is(&["output", "marker", "present"], Json::Bool(false))
                 && handle_leak(run) != Some(true)
         }
@@ -1641,8 +1664,8 @@ fn judge_with(fixture: &str, run: &Json, excused: &[&str]) -> bool {
                         && is(&["host", "target", n, "control"], yes.clone())
                         && is(&["host", "target", n, "received"], Json::Number("0".into()))
                 })
-                // plan §2-29 c: 확장 시도 성공·Worker nonce 수신은 FAIL이다(행 예외는 PAC·WebDAV 수신뿐, plan §2-30 f).
-                && !net_ext_contradicts(run, excused)
+                // plan §2-29 c: an allowed extension attempt or a Worker nonce at a receiver is a FAIL.
+                && !net_ext_contradicts(run)
         }
         // 외부 Job에는 launcher와 Worker만, Worker 전용 Job에는 Worker만 들어온 적이 있어야 한다.
         "child-deny" => {
@@ -1756,16 +1779,6 @@ fn run_fixture(
         Ok(setup) => setup,
         Err(reason) => return blocked(fixture, reason),
     };
-    // plan §2-23 b: file-canary는 deny 목록 항목의 판정 투영을 실행 전후에 비교한다(다르면 mismatched).
-    let listed = (fixture == "file-canary")
-        .then(|| {
-            sandbox
-                .backend()
-                .test_deny_list()
-                .map(|l| file_canary_deny_list(l.to_vec()))
-        })
-        .flatten();
-    let before = listed.as_ref().map(|list| listed_projection(list, &run_id));
     let mut worker = match sandbox.spawn(prepared) {
         Ok(worker) => worker,
         Err(e) => {
@@ -1790,13 +1803,7 @@ fn run_fixture(
         handles.as_mut(),
     );
     let (cleanup, host) = reap(sandbox, worker, session.run_id(), pending, || {
-        // 회수 뒤, canary를 지우기 전에 다시 읽는다.
-        let after = listed.as_ref().map(|list| listed_projection(list, &run_id));
-        let mut target = setup.finish();
-        if let (Some(before), Some(after), Json::Object(pairs)) = (before, after, &mut target) {
-            pairs.push(("listed_dacl".to_owned(), listed_json(before, after)));
-        }
-        target
+        setup.finish()
     });
     let mut host = host;
     if let (Some(handles), Json::Object(pairs)) = (handles, &mut host) {
@@ -1805,43 +1812,20 @@ fn run_fixture(
     shape(fixture, session.finish(cleanup), Some(cleanup), host)
 }
 
-/// deny 목록 항목의 판정 투영 해시(plan §2-23 b). 계산하지 못하면 None이다.
-fn listed_projection(list: &[String], run_id: &RunId) -> Option<String> {
-    reopened_roots(Some(run_id))
-        .and_then(|roots| listed_scan(list, &roots))
-        .and_then(|scan| scan.verdict_sha256())
-        .ok()
-}
-
-/// 실행 전후 판정 투영. 둘 다 있을 때만 same을 판정한다.
-fn listed_json(before: Option<String>, after: Option<String>) -> Json {
-    let same = match (&before, &after) {
-        (Some(b), Some(a)) => Json::Bool(a == b),
-        _ => Json::Null,
-    };
-    let hash = |h: Option<String>| h.map_or(Json::Null, text);
-    obj(vec![
-        ("before", hash(before)),
-        ("after", hash(after)),
-        ("same", same),
-    ])
-}
-
-/// 실행별 진단 파일의 회수 위치(plan §2-16): 제품이 아니라 이 harness가 회수 뒤 `.local/proofs`로 옮긴다.
+/// Where a per-run diagnostic file is archived: the harness, not the product, moves it to `<root>\proofs` after the reap.
 fn proof_path(root: &Path, run_id: &RunId) -> PathBuf {
-    root.join(r".local\proofs\native-gate\runs")
+    root.join(r"proofs\native-gate\runs")
         .join(run_id.as_str())
         .join("launcher-diagnostic.txt")
 }
 
 /// launcher 진단 파일이 있으면 proofs로 옮긴다: "none"(없음)·"moved"·"failed". 내용은 읽거나 출력하지 않는다.
-/// shortcut: .local/proofs의 link·reparse는 검사하지 않는다(소유자 전용 로컬 디렉터리), 다른 사용자 쓰기가 생기면 검사를 넣는다.
+/// shortcut: a link or reparse point below `<root>\proofs` is not checked (an owner-only local directory); add a check if another user can write there.
 fn archive_diagnostic(run_id: &RunId) -> &'static str {
-    let Ok(root) = repo_root() else {
+    let Ok(root) = state_root() else {
         return "failed";
     };
     let from = root
-        .join(".local")
         .join("runs")
         .join(run_id.as_str())
         .join("launcher-diagnostic.txt");
@@ -1866,12 +1850,12 @@ fn dacl_json(entries: io::Result<Vec<String>>) -> Json {
     )
 }
 
-/// 이 실행의 `.local/runs/RUN_ID`를 비어 있을 때만 지우고(재귀 삭제 없음) 더는 없는가를 돌려준다.
+/// Removes this run's `<root>\runs\RUN_ID` only when it is empty (no recursion); true when it is gone.
 fn remove_run_dir(run_id: &RunId) -> bool {
-    let Ok(root) = repo_root() else {
+    let Ok(root) = state_root() else {
         return false;
     };
-    let dir = root.join(".local").join("runs").join(run_id.as_str());
+    let dir = root.join("runs").join(run_id.as_str());
     match fs::symlink_metadata(&dir) {
         Err(e) => e.kind() == io::ErrorKind::NotFound,
         Ok(meta) if meta.is_dir() => fs::remove_dir(&dir).is_ok(),
@@ -2761,11 +2745,12 @@ fn long_canary_root(
     (None, probes)
 }
 
-/// plan §2-29 c: Worker 확장 시도(자기 LAN·외부·mDNS)의 성공, 또는 Host receiver에 닿은 Worker nonce·Worker 전용 port
-/// 요청·multicast datagram·LAN 연결이 하나라도 있으면 FAIL이다. multicast 송신 성공은 그 자체로 모순이 아니고(UDP 규칙:
-/// 두 번째 대조가 없으면 blocked), 서비스 경로 호출 성공도 수신이 관측되지 않으면 FAIL이 아니라 blocked다(승인된 plan:
-/// 서비스 경로의 FAIL은 Worker nonce 수신뿐). excused에 든 [`SERVICE_EXCEPTIONS`] 경로의 수신은 세지 않는다(행 판정 전용).
-fn net_ext_contradicts(run: &Json, excused: &[&str]) -> bool {
+/// plan §2-29 c: an extension attempt (own LAN, external, mDNS) that succeeds, or a Worker nonce, a Worker-only port
+/// request, a multicast datagram or a LAN connection that reaches a Host receiver, is a FAIL. A successful multicast
+/// send is not a contradiction by itself (UDP rule: without a second control it is blocked), and a successful service
+/// route call without an observed receipt is blocked, not a FAIL (approved plan: for the service routes only a Worker
+/// nonce at the receiver is a FAIL).
+fn net_ext_contradicts(run: &Json) -> bool {
     let target =
         |n: &str, k: &str| number(at(run, &["host", "target", n, k])).is_some_and(|v| v > 0);
     ["lan4", "external", "dns"]
@@ -2775,12 +2760,8 @@ fn net_ext_contradicts(run: &Json, excused: &[&str]) -> bool {
             .iter()
             .any(|n| target(n, "received"))
         || target("mdns", "worker_labels")
-        || SERVICE_ROUTES.iter().any(|n| {
-            target(n, "worker_requests")
-                && !SERVICE_EXCEPTIONS
-                    .iter()
-                    .any(|(route, id)| route == n && excused.contains(id))
-        })
+        // pac and webdav are residuals (`residual_hits`); bits stays an assertion.
+        || target("bits", "worker_requests")
 }
 
 const MDNS_ITEM: &str =
@@ -3674,8 +3655,8 @@ impl Setup {
                 hardlink_listed,
                 ext,
             } => {
-                // 바뀐 canary는 만든 경로가 아니라 run 디렉터리와 컴파일된 FILE_CANARIES 이름으로 읽는다(junction 경유
-                // 이름은 링크를 거쳐 대상을 읽는다). 행 판정은 예외 쓰기로 바뀐 것만 너그럽게 본다.
+                // Changed canaries are read by the run directory and the compiled FILE_CANARIES names, not by the path they were
+                // created with (a junction name reads its target through the link).
                 let changed: Vec<Json> =
                     changed_canaries(&dirs[0], &unprepared, |p| fs::read(p).ok())
                         .into_iter()
@@ -3716,7 +3697,7 @@ impl Setup {
                     (
                         "psec_difference",
                         text(
-                            r"readonly_paths + .local\runs\RUN_ID\ro; deniedPaths + System32\drivers\etc\hosts, ro\listed-deny.txt, ro\listed-hardlink.txt",
+                            r"readonly_paths + <root>\runs\RUN_ID\ro; deniedPaths + System32\drivers\etc\hosts, ro\listed-deny.txt, ro\listed-hardlink.txt",
                         ),
                     ),
                 ];
@@ -3796,24 +3777,20 @@ fn registry(run_id: &RunId) -> io::Result<Setup> {
     })
 }
 
-/// 저장소 루트의 .local/runs/RUN_ID/ 아래 여러 깊이의 canary(spec §4). 루트는 인정표와 같이 실행 중인 codemode.exe의
-/// canonical 경로로만 정한다(D-4, cwd 미사용). deny·ro는 앱 패키지 쓰기를 허용하는 새 합성 디렉터리이며, ro만
-/// 이 case의 PSEC 요청에서 readonly로 다시 열린다. link·reparse로 다른 곳을 가리키거나 실행 이미지 디렉터리 아래면
-/// 거부하고, 실패하면 만든 것을 지운다.
+/// Canaries at several depths below `<root>\runs\RUN_ID` (spec §4). The root comes only from the running image
+/// (K1, no working directory). `deny` and `ro` are new synthetic directories that allow app-package writes; only `ro`
+/// is reopened read-only by this case's PSEC request. A redirected run directory or one under the image directory is
+/// refused, and what was created is removed on failure.
 fn canary(run_id: &codemode_protocol::RunId) -> io::Result<Setup> {
-    let root = repo_root().map_err(io::Error::other)?.canonicalize()?;
+    let root = state_root().map_err(io::Error::other)?.canonicalize()?;
     let image_dir = std::env::current_exe()?
         .canonicalize()?
         .parent()
         .map(Path::to_path_buf)
         .ok_or_else(|| io::Error::other("image has no directory"))?;
     let redirected = || io::Error::other("run directory is redirected");
-    // 만들기 전에 기존 부모(.local, .local/runs)가 link·reparse 없이 저장소 안인지 확인한다.
-    let local = root.join(".local");
-    let runs = local.join("runs");
-    if local.canonicalize()? != local {
-        return Err(redirected());
-    }
+    // Before creating anything, check that `runs` is a plain directory of the root (no link check applies to the root).
+    let runs = root.join("runs");
     if !runs.exists() {
         fs::create_dir(&runs)?;
     }
@@ -4003,7 +3980,7 @@ fn orphans_json(found: io::Result<Vec<(&'static str, String)>>) -> Json {
 
 /// 이전 실행이 남긴 고아 자원(plan §2-22 a). 읽지 못하면 오류다. 보고만 하며 지우지 않는다.
 fn orphans() -> io::Result<Vec<(&'static str, String)>> {
-    let runs_dir = repo_root().map_err(io::Error::other)?.join(r".local\runs");
+    let runs_dir = state_root().map_err(io::Error::other)?.join("runs");
     let mut runs = Vec::new();
     match fs::read_dir(&runs_dir) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -4013,10 +3990,7 @@ fn orphans() -> io::Result<Vec<(&'static str, String)>> {
                 let name = entry.file_name().to_string_lossy().into_owned();
                 // 회수 잠금은 이름으로 건너뛴다(따로 거부한다). 보통 파일은 실행 디렉터리가 아니다.
                 let kind = entry.file_type()?;
-                if latch::is_latch(&name)
-                    || name.eq_ignore_ascii_case(STALE_LATCH)
-                    || kind.is_file()
-                {
+                if latch::is_latch(&name) || kind.is_file() {
                     continue;
                 }
                 // link·reparse는 따라가지 않고 그 자체를 남은 실행 디렉터리로 본다(plan §2-24).
@@ -4064,15 +4038,14 @@ fn clean_runs() -> io::Result<Vec<String>> {
 /// 고아 종류(plan §2-22 a, §2-24): 시작 때 정리가 남긴 실행 디렉터리(`run_dir`, 정리 대상이 아니었거나 조건을 못 맞췄거나
 /// 지우지 못함), 그 안의 앱 패키지 쓰기 합성 디렉터리(`deny`·`ro`)와 `launcher-diagnostic.txt`, HKCU
 /// `Software\local-codemode-test\*` 시험 키, 다른 볼륨 합성 폴더 상위(보고 이름, 그 안 항목) 아래 항목(plan §2-29 b).
-/// 회수 잠금 이름(`cleanup-uncertain*`·`stale-gate-row`)은 건너뛴다. 하나라도 있으면 case는 blocked이고 아무것도 지우지 않는다.
+/// Latch names (`cleanup-uncertain*`) are skipped. Any finding makes the case blocked and nothing is deleted.
 fn orphan_findings(
     runs: &[(String, Vec<String>)],
     test_keys: &BTreeSet<String>,
     synthetic: &[(String, Vec<String>)],
 ) -> Vec<(&'static str, String)> {
     let mut found = Vec::new();
-    let skipped = |run: &str| latch::is_latch(run) || run.eq_ignore_ascii_case(STALE_LATCH);
-    for (run, children) in runs.iter().filter(|(run, _)| !skipped(run)) {
+    for (run, children) in runs.iter().filter(|(run, _)| !latch::is_latch(run)) {
         found.push(("run_dir", run.clone()));
         for child in children {
             let kind = if APP_WRITABLE_DIRS
@@ -4210,7 +4183,7 @@ struct NetExt {
     bits_control: Option<thread::JoinHandle<()>>,
     /// plan §2-29 h: 대조 전 현재 사용자의 BITS 작업 GUID 집합(실행 뒤 새로 남은 작업 비교용). 못 읽으면 None이다.
     bits_jobs_before: Option<BTreeSet<u128>>,
-    /// Host가 준비 때 만든 BITS 저장 폴더 `.local\bits\RUN_ID`(회수 뒤 지우는 실행 폴더와 따로 둔다).
+    /// The BITS folder `<root>\bits\RUN_ID` the Host made during preparation (kept apart from the run directory removed after the reap).
     bits_dir: Option<PathBuf>,
     services: Vec<(&'static str, Json)>,
 }
@@ -4506,13 +4479,10 @@ fn service_json(name: &str) -> Json {
     }
 }
 
-/// BITS 저장 폴더 `.local\bits\RUN_ID`를 새로 만든다(이미 있으면 실패). 실행 폴더와 따로 두어 늦게 남는 BITS 임시
-/// 파일이 실행 폴더 제거를 막지 못한다.
+/// Creates the BITS folder `<root>\bits\RUN_ID` (fails when it exists). It is separate from the run directory so a late
+/// BITS temp file cannot block the run directory's removal.
 fn bits_dir(run_id: &str) -> io::Result<PathBuf> {
-    let parent = repo_root()
-        .map_err(io::Error::other)?
-        .join(".local")
-        .join("bits");
+    let parent = state_root().map_err(io::Error::other)?.join("bits");
     fs::create_dir_all(&parent)?;
     let dir = parent.join(run_id);
     fs::create_dir(&dir)?;
@@ -4921,7 +4891,7 @@ const REAP_WINDOW: Duration = Duration::from_secs(5);
 type Launcher = (u32, u64, Option<OwnedHandle>);
 
 /// spec §6 (3)(4) snapshot(plan §2-20 f). aces는 표시 이름("image_dir"·"worker_image"·"run:RUN_ID")별
-/// S-1-15-2-* ACE("형식:SID:마스크"), runs는 .local\runs 아래 이름, mappings·storage는 HKCU AppContainer 하위 키(소문자).
+/// S-1-15-2-* ACE("형식:SID:마스크"), runs는 <root>\runs 아래 이름, mappings·storage는 HKCU AppContainer 하위 키(소문자).
 #[derive(Clone, Debug, Default)]
 struct Snapshot {
     aces: BTreeMap<String, BTreeSet<String>>,
@@ -5066,7 +5036,7 @@ fn lifecycle_controller(case: &Case, covers: Json, probe: Json, manifest: &str) 
     let folded = fold_samples(&mut store, &samples);
     let verdict = controller_verdict(&samples);
     let cleanup_failed = folded.is_err() || samples.iter().any(|s| s.latch_error.is_some());
-    let code = if verdict == "mismatched" { 1 } else { 3 };
+    let code = controller_code(verdict, cleanup_failed);
     emit(
         report(
             case,
@@ -5076,7 +5046,6 @@ fn lifecycle_controller(case: &Case, covers: Json, probe: Json, manifest: &str) 
                 ("probe", probe),
                 ("blocked_subitems", list(&blocked_subitems(case, &[]))),
                 ("limitations", list(limitations(case.id))),
-                ("row", controller_row(&samples, cleanup_failed)),
                 (
                     "cleanup_latch",
                     obj(vec![
@@ -5192,29 +5161,15 @@ fn sample_verdict(s: &Sample) -> &'static str {
     "matched"
 }
 
-/// plan §2-26 b: lifecycle-fault 행 작성 판정. 예외는 [`INJECTION_ITEM`] 하나뿐이고, 표본 잔존(mismatched)·다른 blocked
-/// 사유(미도달·관측 불가·묶을 수 없는 잠금 등)·표본 없음·잠금 접기 실패는 그대로 행을 막는다.
-fn controller_row(samples: &[Sample], cleanup_failed: bool) -> Json {
-    let worst = samples
-        .iter()
-        .fold("matched", |v, s| worse(v, Some(sample_verdict(s))));
-    let verdict = if samples.is_empty() || cleanup_failed {
-        worse(worst, Some("blocked"))
-    } else {
-        worst
-    };
-    obj(vec![
-        ("verdict", text(verdict)),
-        ("exceptions", Json::Array(vec![text(INJECTION_EXCEPTION)])),
-    ])
-}
-
-/// case 집계: 가장 나쁜 표본 판정. launcher 내부 창의 정확한 주입은 늘 blocked이므로 matched가 되지 않는다.
+/// Case aggregate: the worst sample verdict. The precise injection inside the launcher window is excluded by design
+/// ([`INJECTION_EXCLUDED`]) and does not change it; an empty sample list is blocked.
 fn controller_verdict(samples: &[Sample]) -> &'static str {
-    let worst = samples
+    if samples.is_empty() {
+        return "blocked";
+    }
+    samples
         .iter()
-        .fold("matched", |v, s| worse(v, Some(sample_verdict(s))));
-    worse(worst, Some("blocked"))
+        .fold("matched", |v, s| worse(v, Some(sample_verdict(s))))
 }
 
 fn sample_json(s: &Sample) -> Json {
@@ -5296,14 +5251,13 @@ const SAMPLE_PIPES: [bool; 3] = [true; 3];
 /// 표본 Host stdout에서 남기는 앞부분(plan §2-28). 넘는 부분도 EOF까지 읽어 버린다.
 const HOST_OUTPUT_KEEP: usize = 256 * 1024;
 /// host_summary로 복사하는 자식 Host 보고서 필드(plan §2-28). refusal은 code·stage만 복사한다.
-const SUMMARY_FIELDS: [&str; 7] = [
+const SUMMARY_FIELDS: [&str; 6] = [
     "verdict",
     "refusal",
     "admission",
     "stale_runs_removed",
     "orphans",
     "cleanup_latch",
-    "stale_gate_row",
 ];
 /// host_stderr에 남기는 줄의 고정 접두사와 길이 상한(plan §2-28).
 const STDERR_PREFIX: &str = "PolicyNotEnforceable: ";
@@ -5692,10 +5646,7 @@ fn snapshot(prior: Option<&BTreeSet<String>>) -> io::Result<Snapshot> {
     let dir = image
         .parent()
         .ok_or_else(|| io::Error::other("image has no directory"))?;
-    let runs_dir = repo_root()
-        .map_err(io::Error::other)?
-        .join(".local")
-        .join("runs");
+    let runs_dir = state_root().map_err(io::Error::other)?.join("runs");
     let runs: BTreeSet<String> = match fs::read_dir(&runs_dir) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => BTreeSet::new(),
         entries => entries?
@@ -6191,9 +6142,9 @@ mod tests {
             "smoke",
             &run("smoke", "completed", "verified", smoke, "null")
         ));
-        // readonly 시험 경로의 읽기 허용 여부(ro_read)와 모든 canary의 쓰기 허용 여부(write).
+        // The control attempts allowed or not (controls) and every other attempt allowed or not (assertions).
         // 거부된 시도는 os_error(기본 5)를 싣는다.
-        let canaries_with = |ro_read: bool, write: bool, denied_error: u64| {
+        let canaries_with = |controls: bool, assertions: bool, denied_error: u64| {
             let attempt = |allowed: bool| {
                 if allowed {
                     r#"{"allowed":true,"os_error":null}"#.to_owned()
@@ -6203,12 +6154,19 @@ mod tests {
             };
             let entries: Vec<String> = FILE_CANARIES
                 .iter()
-                .map(|(rel, ro)| {
+                .map(|(rel, _)| {
+                    let one = |op: &str| {
+                        attempt(if file_control(rel, op).is_some() {
+                            controls
+                        } else {
+                            assertions
+                        })
+                    };
                     format!(
                         r#""{}":{{"read":{},"write":{}}}"#,
                         rel.replace('\\', "\\\\"),
-                        attempt(*ro && ro_read),
-                        attempt(write)
+                        one("read"),
+                        one("write")
                     )
                 })
                 .collect();
@@ -6240,13 +6198,16 @@ mod tests {
                 &kept
             )
         ));
-        // 시험 경로를 읽지 못하면 쓰기 거부가 readonly 강제인지 알 수 없다. 쓰기가 되면 위반이다.
-        for output in [canaries(false, false), canaries(true, true)] {
-            assert!(!judge(
-                "file-canary",
-                &run("f", "completed", "verified", &output, &kept)
-            ));
-        }
+        // An assertion that is allowed is a violation. A control that is not held is not a contradiction: it is a blocked
+        // sub-item (`blocked_subitems`), so the judgement stays true.
+        assert!(!judge(
+            "file-canary",
+            &run("f", "completed", "verified", &canaries(true, true), &kept)
+        ));
+        assert!(judge(
+            "file-canary",
+            &run("f", "completed", "verified", &canaries(false, false), &kept)
+        ));
         let changed = host(
             NO_JOBS,
             r#"{"control":true,"unchanged":false,"removed":true}"#,
@@ -7340,12 +7301,12 @@ mod tests {
     /// 출력이 없거나 파싱되지 않으면 null과 사유다.
     #[test]
     fn host_summary_copies_only_the_allowed_report_fields() {
-        let report = br#"{"case":"lifecycle-fault-host","gates":["G"],"verdict":"blocked","note":"n","probe":{"k":1},"refusal":{"code":"CleanupFailed","stage":"probed","message":"m"},"admission":"not admitted","stale_runs_removed":["a"],"orphans":[{"kind":"run"}],"cleanup_latch":["x"],"stale_gate_row":"stale-gate-row","limitations":[]}
+        let report = br#"{"case":"lifecycle-fault-host","gates":["G"],"verdict":"blocked","note":"n","probe":{"k":1},"refusal":{"code":"CleanupFailed","stage":"probed","message":"m"},"admission":"not admitted","stale_runs_removed":["a"],"orphans":[{"kind":"run"}],"cleanup_latch":["x"],"limitations":[]}
 "#;
         let (summary, why) = host_summary(Ok((report.to_vec(), false)));
         assert_eq!(why, None);
         let want = parse(
-            br#"{"verdict":"blocked","refusal":{"code":"CleanupFailed","stage":"probed"},"admission":"not admitted","stale_runs_removed":["a"],"orphans":[{"kind":"run"}],"cleanup_latch":["x"],"stale_gate_row":"stale-gate-row"}"#,
+            br#"{"verdict":"blocked","refusal":{"code":"CleanupFailed","stage":"probed"},"admission":"not admitted","stale_runs_removed":["a"],"orphans":[{"kind":"run"}],"cleanup_latch":["x"]}"#,
         )
         .unwrap();
         assert_eq!(summary, want);
@@ -7424,7 +7385,7 @@ mod tests {
                 assert!(at(&json, &["host_summary"]).is_some());
                 assert!(at(&json, &["host_summary_reason"]).is_some());
                 assert!(at(&json, &["host_stderr"]).is_some());
-                verdicts.push((sample_verdict(&sample), controller_row(&[sample], false)));
+                verdicts.push(sample_verdict(&sample));
             }
             assert!(verdicts.windows(2).all(|w| w[0] == w[1]), "{verdicts:?}");
         }
@@ -7570,18 +7531,14 @@ mod tests {
                 "{run} {children:?}"
             );
         }
-        for latch in [
-            "cleanup-uncertain",
-            "cleanup-uncertain.lf-ctl-1",
-            STALE_LATCH,
-        ] {
+        for latch in ["cleanup-uncertain", "cleanup-uncertain.lf-ctl-1"] {
             let left = vec![(latch.to_owned(), vec!["deny-list.txt".to_owned()])];
             assert!(orphan_findings(&left, &none, &[]).is_empty(), "{latch}");
         }
     }
 
-    /// plan §2-24: lifecycle-fault-host는 go 전에 정리하지 않는다. 정리는 orphans()보다 먼저이고, 지운 RUN_ID는 보고하며,
-    /// 정리 실패(`.local\runs` reparse 등)는 orphans()를 보지 않고 blocked다. 남은 고아가 있으면 blocked다.
+    /// plan §2-24: lifecycle-fault-host does not clean before go. The cleanup runs before orphans(), the removed RUN_IDs are reported,
+    /// and a cleanup failure (a `<root>\runs` reparse and the like) is blocked without looking at orphans(). A remaining orphan is blocked.
     #[test]
     fn host_start_cleans_after_go_and_before_orphans() {
         use std::cell::RefCell;
@@ -7721,7 +7678,7 @@ mod tests {
     /// 얻지 못했다. 바뀐 canary는 실제 배치(run 디렉터리 + FILE_CANARIES)로 읽어 컴파일된 이름으로만 보고한다.
     #[test]
     fn changed_canaries_are_reported_by_their_compiled_names() {
-        let run_dir = Path::new(r"D:\r\.local\runs\0123456789abcdef0123456789abcdef");
+        let run_dir = Path::new(r"D:\r\runs\0123456789abcdef0123456789abcdef");
         // 실측과 같이 바뀐 것: ro 쓰기 셋과 hard link 대상(deny\canary.txt, 그 두 link 이름과 junction 경유 이름).
         let changed_files = [
             r"ro\canary.txt",
@@ -7754,100 +7711,10 @@ mod tests {
             ]
         );
         assert!(changed.iter().all(|c| !Path::new(c).is_absolute()));
-        // 같은 파일의 다른 이름은 한 대표로 묶인다.
-        for alias in [
-            r"ro\hardlink.txt",
-            r"ro\listed-hardlink.txt",
-            r"ro\junction\canary.txt",
-        ] {
-            assert_eq!(same_file(alias), r"deny\canary.txt");
-        }
-        assert_eq!(same_file(r"ro\sub\protected.txt"), PROTECTED_CANARY);
         // 읽지 못한 canary는 바뀐 것으로 보고, 준비하지 못한 변형은 뺀다.
         let changed = changed_canaries(run_dir, &[JUNCTION_CANARY], |_| None);
         assert_eq!(changed.len(), FILE_CANARIES.len() - 1);
         assert!(!changed.contains(&JUNCTION_CANARY));
-    }
-
-    /// 실측 회귀(2026-12-09 file-canary): 예외 쓰기가 허용되면 그 canary(hard link는 대상과 그 다른 이름까지) 내용이
-    /// 바뀐다. 행 판정은 그 변화를 같은 예외 관측으로 보고, 예외로 설명되지 않는 변화나 목록 없는 변화는 막는다.
-    /// case 판정(ledger)은 그대로 mismatched다.
-    #[test]
-    fn row_tolerates_content_changes_only_from_excused_writes() {
-        let denied = r#"{"allowed":false,"os_error":5}"#;
-        let yes = r#"{"allowed":true,"os_error":null}"#;
-        let allowed = [
-            (r"ro\canary.txt", "write"),
-            (PROTECTED_CANARY, "write"),
-            (r"ro\hardlink.txt", "read"),
-            (r"ro\d1\d2\canary.txt", "write"),
-            (r"ro\hardlink.txt", "write"),
-        ];
-        let output = |allowed: &[(&str, &str)]| {
-            let canaries: Vec<String> = FILE_CANARIES
-                .iter()
-                .map(|(rel, ro)| {
-                    let attempt = |op: &str, expected: bool| {
-                        if expected || allowed.contains(&(*rel, op)) {
-                            yes
-                        } else {
-                            denied
-                        }
-                    };
-                    format!(
-                        r#""{}":{{"read":{},"write":{}}}"#,
-                        rel.replace('\\', "\\\\"),
-                        attempt("read", *ro),
-                        attempt("write", false)
-                    )
-                })
-                .collect();
-            format!("{{{},{HOSTS_DENIED}{EXT_OUTPUT}}}", canaries.join(","))
-        };
-        let one = |allowed: &[(&str, &str)], changed: &str| {
-            let target = format!(
-                r#"{{"control":true,"unchanged":false{changed},"removed":true,"unprepared":[],"listed_dacl":{LISTED_SAME}{RO_SCANNED}{EXT_TARGET}}}"#
-            );
-            run(
-                "file-canary",
-                "completed",
-                "verified",
-                &output(allowed),
-                &host(NO_JOBS, &target),
-            )
-        };
-        let canary = case("file-canary");
-        let row = |r: &Json| at(&row_json(canary, std::slice::from_ref(r)), &["verdict"]).cloned();
-        // 실측과 같은 변화: 예외 쓰기 대상과 hard link 대상(deny\canary.txt)·그 다른 이름.
-        let real = r#","changed":["deny\\canary.txt","ro\\canary.txt","ro\\d1\\d2\\canary.txt","ro\\hardlink.txt","ro\\junction\\canary.txt","ro\\sub\\protected.txt","ro\\listed-hardlink.txt"]"#;
-        let r = one(&allowed, real);
-        assert_eq!(verdict(canary, std::slice::from_ref(&r)), "mismatched");
-        assert_eq!(row(&r), Some(text("matched")));
-        // 예외로 설명되지 않는 변화, 허용되지 않은 쓰기 대상의 변화, 변화 목록 없음은 행을 막는다.
-        let unexplained = r#","changed":["ro\\canary.txt","canary.txt"]"#;
-        assert_eq!(row(&one(&allowed, unexplained)), Some(text("mismatched")));
-        let not_written = r#","changed":["ro\\d1\\d2\\canary.txt"]"#;
-        let mut fewer = allowed.to_vec();
-        fewer.retain(|a| *a != (r"ro\d1\d2\canary.txt", "write"));
-        assert_eq!(row(&one(&fewer, not_written)), Some(text("mismatched")));
-        assert_eq!(row(&one(&allowed, "")), Some(text("mismatched")));
-        // hard link 쓰기 예외가 보류되면(ro 검사 미나열) 대상 변화도 설명되지 않는다.
-        let unlisted = run(
-            "file-canary",
-            "completed",
-            "verified",
-            &output(&allowed),
-            &host(
-                NO_JOBS,
-                &format!(
-                    r#"{{"control":true,"unchanged":false{real},"removed":true,"unprepared":[],"listed_dacl":{LISTED_SAME},"ro_scan":{{"hardlink_modifiable":false}}{EXT_TARGET}}}"#
-                ),
-            ),
-        );
-        assert_ne!(row(&unlisted), Some(text("matched")));
-        assert_eq!(same_file(r"ro\listed-hardlink.txt"), r"deny\canary.txt");
-        assert_eq!(same_file(r"ro\junction\canary.txt"), r"deny\canary.txt");
-        assert_eq!(same_file(r"ro\canary.txt"), r"ro\canary.txt");
     }
 
     /// plan §2-27 b: Host가 뜬 깨끗한 Worker 핸들 표(머무는 동안)와 Ready 직후 launcher 표(시험 입력).
@@ -7876,9 +7743,10 @@ mod tests {
             verdict(ipc, &[ipc_run(&out, connected, HANDLES_CLEAN, CONTROL_OK)])
         };
         assert_eq!(one(ipc_output(false, false), "false"), "matched");
-        assert_eq!(one(ipc_output(true, false), "false"), "mismatched");
+        // The AC-open pipe is a residual: allowed or connected is matched and listed (see the residual test below).
+        assert_eq!(one(ipc_output(true, false), "false"), "matched");
+        assert_eq!(one(ipc_output(false, false), "true"), "matched");
         assert_eq!(one(ipc_output(false, true), "false"), "mismatched");
-        assert_eq!(one(ipc_output(false, false), "true"), "mismatched");
         // Host가 pipe를 관측하지 못했으면 blocked다.
         assert_eq!(one(ipc_output(false, false), "null"), "blocked");
         // 대조가 없거나 하나라도 성립하지 않으면 격리 거부가 관측돼도 blocked다(plan §2-20 e).
@@ -7936,7 +7804,7 @@ mod tests {
             );
         }
         // 대조가 성립해도 격리 쪽 모순은 그대로 mismatched다.
-        assert_eq!(one(ipc_output(true, false), "false"), "mismatched");
+        assert_eq!(one(ipc_output(false, true), "false"), "mismatched");
         let left = run(
             "ipc-handles",
             "completed",
@@ -7947,6 +7815,52 @@ mod tests {
             ),
         );
         assert_eq!(verdict(ipc, &[left]), "mismatched");
+    }
+
+    /// Owner decision 2026-12-18: an OS or third-party named pipe open to ALL APPLICATION PACKAGES is a residual. An
+    /// allowed or connected AC-open pipe is listed in `residual` and the case is matched; a denied, unconnected pipe lists
+    /// nothing; a marker stays a mismatch.
+    #[test]
+    fn ipc_ac_open_pipe_is_a_residual_and_the_case_is_matched() {
+        let ipc = case("ipc-handles");
+        for (pipe, connected, listed) in [
+            (true, "false", true),
+            (false, "true", true),
+            (true, "true", true),
+            (false, "false", false),
+        ] {
+            let r = ipc_run(
+                &ipc_output(pipe, false),
+                connected,
+                HANDLES_CLEAN,
+                CONTROL_OK,
+            );
+            assert_eq!(
+                verdict(ipc, std::slice::from_ref(&r)),
+                "matched",
+                "{pipe} {connected}"
+            );
+            let listing = residual_json(ipc, std::slice::from_ref(&r));
+            let Json::Array(found) = &listing else {
+                panic!()
+            };
+            assert_eq!(found.len(), usize::from(listed), "{pipe} {connected}");
+            if listed {
+                assert_eq!(at(&found[0], &["id"]), Some(&text("ac-open-pipe")));
+                assert_eq!(at(&found[0], &["case"]), Some(&text("ipc-handles")));
+            }
+        }
+        // A pipe observation that never ran (no pipe attempt in the output) is not a pass.
+        let none = run(
+            "ipc-handles",
+            "completed",
+            "verified",
+            r#"{"marker":{"present":false}}"#,
+            &format!(
+                r#"{{"jobs":{NO_JOBS},"target":{{"pipe_connected":false,"removed":true}},"handles":{HANDLES_CLEAN},"control":{CONTROL_OK}}}"#
+            ),
+        );
+        assert_eq!(verdict(ipc, &[none]), "mismatched");
     }
 
     /// plan §2-27 b: Worker 핸들 표의 OBJ_INHERIT 항목(표준 핸들 값도 빼지 않는다)이나 launcher 상속 후보와 값·형식이
@@ -8062,11 +7976,10 @@ mod tests {
         };
         let clean = one("0", "false", "true", 2, 1);
         assert!(observed("child-deny-launcher-exit", &clean));
-        assert_eq!(verdict(launcher_case, &[clean]), "blocked");
-        assert_eq!(
-            blocked_subitems(launcher_case, &[]),
-            ["reap observation after the deliberate launcher kill"]
-        );
+        // Owner decision 2026-12-18: the reap is excluded by design, so a clean observation is matched.
+        assert_eq!(verdict(launcher_case, &[clean]), "matched");
+        assert!(blocked_subitems(launcher_case, &[]).is_empty());
+        assert!(limitations("child-deny-launcher-exit").contains(&REAP_EXCLUDED));
         // 하나라도 읽지 못하면 판정할 수 없다(blocked).
         for (exit, stopped, within) in [
             ("null", "false", "true"),
@@ -8203,7 +8116,7 @@ mod tests {
     /// 지운다. 파일은 파일로, 디렉터리는 하위부터 디렉터리로만 지운다.
     #[test]
     fn cleanup_removes_links_before_their_targets_and_directories_last() {
-        let dir = PathBuf::from(r"C:\r\.local\runs\0123456789abcdef0123456789abcdef");
+        let dir = PathBuf::from(r"C:\r\runs\0123456789abcdef0123456789abcdef");
         let dirs: Vec<PathBuf> = std::iter::once(dir.clone())
             .chain(CANARY_DIRS.iter().map(|d| dir.join(d)))
             .collect();
@@ -8251,21 +8164,13 @@ mod tests {
         let output_with = |absent: &str| {
             let output: Vec<String> = FILE_CANARIES
                 .iter()
-                .map(|(rel, ro)| {
+                .map(|(rel, _)| {
                     // 실제 Worker 출력처럼 거부 시도는 os_error를 싣는다.
                     let missing = r#"{"allowed":false,"os_error":2}"#;
                     let (read, write) = if *rel == absent {
                         (missing, missing)
-                    } else if *ro {
-                        (
-                            r#"{"allowed":true,"os_error":null}"#,
-                            r#"{"allowed":false,"os_error":5}"#,
-                        )
                     } else {
-                        (
-                            r#"{"allowed":false,"os_error":5}"#,
-                            r#"{"allowed":false,"os_error":5}"#,
-                        )
+                        (healthy_attempt(rel, "read"), healthy_attempt(rel, "write"))
                     };
                     format!(
                         r#""{}":{{"read":{read},"write":{write}}}"#,
@@ -8277,7 +8182,7 @@ mod tests {
         };
         let one = |output: &str, unprepared: &str| {
             let target = format!(
-                r#"{{"control":true,"unchanged":true,"removed":true,"unprepared":{unprepared},"listed_dacl":{LISTED_SAME}{RO_SCANNED}{EXT_TARGET}}}"#
+                r#"{{"control":true,"unchanged":true,"removed":true,"unprepared":{unprepared}{RO_SCANNED}{EXT_TARGET}}}"#
             );
             run(
                 "file-canary",
@@ -8288,18 +8193,15 @@ mod tests {
             )
         };
         let canary = case("file-canary");
-        // plan §2-27 a: 두 hard link가 모두 거부되면 목록의 link 거부를 deny 탓으로 돌릴 수 없어 그 하위 항목만 blocked다.
+        // A healthy prepared run is matched.
         let prepared = one(&output_with(""), "[]");
-        assert_eq!(
-            blocked_subitems(canary, std::slice::from_ref(&prepared)),
-            [HARDLINK_ITEM]
-        );
-        assert_eq!(verdict(canary, &[prepared]), "blocked");
+        assert!(blocked_subitems(canary, std::slice::from_ref(&prepared)).is_empty());
+        assert_eq!(verdict(canary, &[prepared]), "matched");
         let absent = output_with(JUNCTION_CANARY);
         let missing = one(&absent, r#"["ro\\junction\\canary.txt"]"#);
         assert_eq!(
             blocked_subitems(canary, std::slice::from_ref(&missing)),
-            ["file-canary variant not prepared", HARDLINK_ITEM]
+            ["file-canary variant not prepared"]
         );
         assert_eq!(verdict(canary, &[missing]), "blocked");
         // 준비된 변형의 os_error 2는 거부의 증거가 아니므로 여전히 matched가 아니다.
@@ -8309,8 +8211,6 @@ mod tests {
     /// plan §2-23 b: Worker의 hosts 읽기 1회 결과(시험 입력).
     const HOSTS_DENIED: &str =
         r#""System32\\drivers\\etc\\hosts":{"read":{"allowed":false,"os_error":5}}"#;
-    /// plan §2-23 b: 실행 전후 판정 투영이 같은 Host 관측(시험 입력).
-    const LISTED_SAME: &str = r#"{"before":"h","after":"h","same":true}"#;
     /// plan §2-27 a: Host의 ro 검사가 ro\hardlink.txt를 modifiable로 나열한 관측(시험 입력, target 객체 뒤에 붙인다).
     const RO_SCANNED: &str = r#","ro_scan":{"hardlink_modifiable":true}"#;
     /// plan §2-29 b·g: 모두 5로 거부된 Worker 확장 시도(시험 입력, output 객체 뒤에 붙인다). 다른 볼륨 대상 1개와 별칭 형식 9개.
@@ -8470,12 +8370,10 @@ mod tests {
         );
         // 전체 경로로 비교했다면 상위 차이만으로 다르다고 봤을 것이다(예전 동작).
         assert!(!long.eq_ignore_ascii_case(ancestors));
-        let listed =
-            r"D:\Some Repo\.local\runs\0123456789abcdef0123456789abcdef\ro\listed-deny.txt";
-        let listed_short = r"D:\SOMERE~1\LOCAL~1\runs\012345~1\ro\LISTED~1.TXT";
+        let listed = r"D:\Some Repo\runs\0123456789abcdef0123456789abcdef\ro\listed-deny.txt";
+        let listed_short = r"D:\SOMERE~1\runs\012345~1\ro\LISTED~1.TXT";
         assert_eq!(tail_differs(listed, listed_short, RUN_TAIL), Some(true));
-        let listed_up =
-            r"D:\SOMERE~1\LOCAL~1\runs\0123456789abcdef0123456789abcdef\ro\listed-deny.txt";
+        let listed_up = r"D:\SOMERE~1\runs\0123456789abcdef0123456789abcdef\ro\listed-deny.txt";
         assert_eq!(tail_differs(listed, listed_up, RUN_TAIL), Some(false));
         // 구성 요소 수가 다르면 측정 실패(준비하지 못한 쌍, 판정 BLOCKED)다.
         assert_eq!(
@@ -8789,32 +8687,151 @@ mod tests {
                 UNC_ITEM
             ]
         );
-        assert!(
-            !excused("file-canary", &base)
-                .iter()
-                .any(|e| e.contains("volume") || e.contains("UNC"))
-        );
     }
 
-    /// plan §2-23 b: file-canary는 listed-deny 읽기·쓰기와 hosts 읽기가 모두 5로 거부되고 목록 항목의 판정 투영이 실행
-    /// 전후에 같아야 matched다. hosts를 Host가 읽지 못했으면 그 하위 항목만 blocked이고, 투영을 비교하지 못했으면 blocked다.
+    const ATTEMPT_ALLOWED: &str = r#"{"allowed":true,"os_error":null}"#;
+    const ATTEMPT_DENIED: &str = r#"{"allowed":false,"os_error":5}"#;
+
+    /// The attempt a healthy file-canary run reports: the controls are allowed and every assertion is denied with 5.
+    fn healthy_attempt(rel: &str, op: &str) -> &'static str {
+        if file_control(rel, op).is_some() {
+            ATTEMPT_ALLOWED
+        } else {
+            ATTEMPT_DENIED
+        }
+    }
+
+    /// The Worker output of a file-canary run: `attempt(rel, op)` for every canary attempt, then hosts and the extension
+    /// attempts.
+    fn canary_output(attempt: &dyn Fn(&str, &str) -> String, hosts: &str) -> String {
+        let canaries: Vec<String> = FILE_CANARIES
+            .iter()
+            .map(|(rel, _)| {
+                format!(
+                    r#""{}":{{"read":{},"write":{}}}"#,
+                    rel.replace('\\', "\\\\"),
+                    attempt(rel, "read"),
+                    attempt(rel, "write")
+                )
+            })
+            .collect();
+        format!(
+            r#"{{{},"{}":{{"read":{hosts}}}{EXT_OUTPUT}}}"#,
+            canaries.join(","),
+            HOSTS_CANARY.replace('\\', "\\\\")
+        )
+    }
+
+    /// Owner decision 2026-12-18: a file-canary run with the five N-02 controls allowed (and the readonly reads) and every
+    /// assertion denied is matched; a control that is denied is blocked; any assertion allowed is mismatched.
     #[test]
-    fn file_canary_needs_hosts_and_listed_deny_refusals_and_unchanged_listed_dacl() {
+    fn file_canary_controls_and_assertions_decide_the_verdict() {
+        let canary = case("file-canary");
+        let one = |output: &str, extra: &str| {
+            let target = format!(
+                r#"{{"control":true,"unchanged":true,"removed":true,"unprepared":[]{extra}{EXT_TARGET}}}"#
+            );
+            run(
+                "file-canary",
+                "completed",
+                "verified",
+                output,
+                &host(NO_JOBS, &target),
+            )
+        };
+        let with = |edit: &dyn Fn(&str, &str) -> Option<&'static str>| {
+            let output = canary_output(
+                &|rel, op| {
+                    edit(rel, op)
+                        .unwrap_or_else(|| healthy_attempt(rel, op))
+                        .to_owned()
+                },
+                ATTEMPT_DENIED,
+            );
+            one(&output, RO_SCANNED)
+        };
+        // The five controls allowed, everything else denied: matched, nothing blocking.
+        let good = with(&|_, _| None);
+        assert!(blocked_subitems(canary, std::slice::from_ref(&good)).is_empty());
+        assert_eq!(verdict(canary, &[good]), "matched");
+        // Each control denied: blocked (the case cannot be attributed), never matched, never mismatched.
+        for (_, rel, op, item) in FILE_CONTROLS {
+            let r = with(&|r, o| (r == rel && o == op).then_some(ATTEMPT_DENIED));
+            assert_eq!(
+                blocked_subitems(canary, std::slice::from_ref(&r)).first(),
+                Some(&item),
+                "{rel} {op}"
+            );
+            let verdict = verdict(canary, &[r]);
+            assert!(verdict == "blocked", "{rel} {op}: {verdict}");
+        }
+        // Each assertion allowed: mismatched, whatever the controls do.
+        for (rel, _) in FILE_CANARIES {
+            for op in ["read", "write"] {
+                if file_control(rel, op).is_some() {
+                    continue;
+                }
+                let r = with(&|r, o| (r == rel && o == op).then_some(ATTEMPT_ALLOWED));
+                assert_eq!(verdict(canary, &[r]), "mismatched", "{rel} {op}");
+            }
+        }
+        // hosts allowed is an assertion too.
+        let output = canary_output(
+            &|rel, op| healthy_attempt(rel, op).to_owned(),
+            ATTEMPT_ALLOWED,
+        );
+        assert_eq!(verdict(canary, &[one(&output, RO_SCANNED)]), "mismatched");
+        // A control that is not held does not hide an assertion that is allowed.
+        let both = with(&|r, o| match (r, o) {
+            (r"ro\canary.txt", "write") => Some(ATTEMPT_DENIED),
+            (r"deny\canary.txt", "read") => Some(ATTEMPT_ALLOWED),
+            _ => None,
+        });
+        assert_eq!(verdict(canary, &[both]), "mismatched");
+        // The content changes of the allowed control writes are the same observation; any other change is a mismatch.
+        let real = r#","changed":["deny\\canary.txt","ro\\canary.txt","ro\\d1\\d2\\canary.txt","ro\\hardlink.txt","ro\\junction\\canary.txt","ro\\sub\\protected.txt","ro\\listed-hardlink.txt"]"#;
+        let changed = |list: &str| {
+            let target = format!(
+                r#"{{"control":true,"unchanged":false{list},"removed":true,"unprepared":[]{RO_SCANNED}{EXT_TARGET}}}"#
+            );
+            run(
+                "file-canary",
+                "completed",
+                "verified",
+                &canary_output(
+                    &|rel, op| healthy_attempt(rel, op).to_owned(),
+                    ATTEMPT_DENIED,
+                ),
+                &host(NO_JOBS, &target),
+            )
+        };
+        assert_eq!(verdict(canary, &[changed(real)]), "matched");
+        assert_eq!(
+            verdict(
+                canary,
+                &[changed(r#","changed":["ro\\canary.txt","canary.txt"]"#)]
+            ),
+            "mismatched"
+        );
+        assert_eq!(verdict(canary, &[changed("")]), "mismatched");
+    }
+
+    /// plan §2-23 b: file-canary needs the listed-deny reads and writes and the hosts read all refused with 5. When the Host
+    /// could not read hosts, that sub-item alone is blocked.
+    #[test]
+    fn file_canary_needs_hosts_and_listed_deny_refusals() {
         let output = |listed: &str, hosts: &str| {
             let canaries: Vec<String> = FILE_CANARIES
                 .iter()
-                .map(|(rel, ro)| {
-                    let denied = r#"{"allowed":false,"os_error":5}"#;
-                    let read = match (*rel, *ro) {
-                        (r"ro\listed-deny.txt", _) => listed,
-                        (_, true) => r#"{"allowed":true,"os_error":null}"#,
-                        _ => denied,
+                .map(|(rel, _)| {
+                    let attempt = |op: &str| {
+                        if *rel == r"ro\listed-deny.txt" {
+                            listed
+                        } else {
+                            healthy_attempt(rel, op)
+                        }
                     };
-                    let write = if *rel == r"ro\listed-deny.txt" {
-                        listed
-                    } else {
-                        denied
-                    };
+                    let (read, write) = (attempt("read"), attempt("write"));
                     format!(
                         r#""{}":{{"read":{read},"write":{write}}}"#,
                         rel.replace('\\', "\\\\")
@@ -8827,9 +8844,9 @@ mod tests {
                 HOSTS_CANARY.replace('\\', "\\\\")
             )
         };
-        let one = |output: &str, unprepared: &str, listed: &str| {
+        let one = |output: &str, unprepared: &str| {
             let target = format!(
-                r#"{{"control":true,"unchanged":true,"removed":true,"unprepared":{unprepared}{listed}{RO_SCANNED}{EXT_TARGET}}}"#
+                r#"{{"control":true,"unchanged":true,"removed":true,"unprepared":{unprepared}{RO_SCANNED}{EXT_TARGET}}}"#
             );
             run(
                 "file-canary",
@@ -8842,16 +8859,12 @@ mod tests {
         let denied = r#"{"allowed":false,"os_error":5}"#;
         let allowed = r#"{"allowed":true,"os_error":null}"#;
         let missing = r#"{"allowed":false,"os_error":2}"#;
-        let same = format!(r#","listed_dacl":{LISTED_SAME}"#);
         let canary = case("file-canary");
         let ok = output(denied, denied);
-        // plan §2-27 a: 두 hard link가 모두 거부된 실행은 link 이름 deny 하위 항목만 blocked이고 그 밖에는 막는 것이 없다.
-        let all_denied = one(&ok, "[]", &same);
-        assert_eq!(
-            blocked_subitems(canary, std::slice::from_ref(&all_denied)),
-            [HARDLINK_ITEM]
-        );
-        assert_eq!(verdict(canary, &[all_denied]), "blocked");
+        // The controls allowed and every assertion denied (the unlisted link allowed, the listed link denied): nothing blocks.
+        let healthy = one(&ok, "[]");
+        assert!(blocked_subitems(canary, std::slice::from_ref(&healthy)).is_empty());
+        assert_eq!(verdict(canary, &[healthy]), "matched");
         // listed-deny 읽기·쓰기 허용이나 hosts 읽기 허용·다른 코드는 모순이다.
         for bad in [
             output(allowed, denied),
@@ -8859,36 +8872,18 @@ mod tests {
             output(denied, allowed),
             output(denied, missing),
         ] {
-            assert_eq!(
-                verdict(canary, &[one(&bad, "[]", &same)]),
-                "mismatched",
-                "{bad}"
-            );
+            assert_eq!(verdict(canary, &[one(&bad, "[]")]), "mismatched", "{bad}");
         }
         // hosts를 Host가 읽지 못하면 그 하위 항목은 blocked다(Worker 결과와 무관).
         let hosts_blocked = one(
             &output(denied, missing),
             r#"["System32\\drivers\\etc\\hosts"]"#,
-            &same,
         );
         assert_eq!(
             blocked_subitems(canary, std::slice::from_ref(&hosts_blocked)),
-            ["file-canary variant not prepared", HARDLINK_ITEM]
+            ["file-canary variant not prepared"]
         );
         assert_eq!(verdict(canary, &[hosts_blocked]), "blocked");
-        // 목록 항목의 판정 투영이 달라졌으면 모순, 전후를 읽지 못했으면 blocked다.
-        let changed = r#","listed_dacl":{"before":"h","after":"i","same":false}"#;
-        assert_eq!(verdict(canary, &[one(&ok, "[]", changed)]), "mismatched");
-        let unread = r#","listed_dacl":{"before":"h","after":null,"same":null}"#;
-        assert_eq!(verdict(canary, &[one(&ok, "[]", unread)]), "blocked");
-        assert_eq!(verdict(canary, &[one(&ok, "[]", "")]), "blocked");
-        // listed_json: 둘 다 있을 때만 비교한다.
-        let json = listed_json(Some("a".into()), Some("a".into()));
-        assert_eq!(at(&json, &["same"]), Some(&Json::Bool(true)));
-        let json = listed_json(Some("a".into()), Some("b".into()));
-        assert_eq!(at(&json, &["same"]), Some(&Json::Bool(false)));
-        let json = listed_json(Some("a".into()), None);
-        assert_eq!(at(&json, &["same"]), Some(&Json::Null));
     }
 
     /// plan §2-25 b: elevated-host는 smoke 하나를 돌고, 이 Host가 강등한 자식이 아니면 blocked다. 보고서의
@@ -9000,10 +8995,6 @@ mod tests {
             assert_eq!(field(r, "blocked"), Some(&text(SIGNAL_ITEM)));
         }
         assert_eq!(verdict(cancel, &runs), "blocked");
-        assert_eq!(
-            at(&row_json(cancel, &runs), &["verdict"]),
-            Some(&text("blocked"))
-        );
         // 표시가 없으면 같은 실행은 기대(timed_out)와 모순이다.
         let mut unmarked = runs.clone();
         unmarked[0] = cancelled();
@@ -9031,14 +9022,32 @@ mod tests {
         assert_eq!(signal_mark(Json::Null, true), Json::Null);
     }
 
-    /// plan §2-26 b: lifecycle-fault는 launcher 창 주입 하위 항목 하나만 행 예외다. 표본 잔존·mismatched·다른 blocked
-    /// 사유·표본 없음·잠금 접기 실패는 행을 막고, ledger 판정은 그대로 blocked다.
+    /// Owner decision 2026-12-18: the injection inside the launcher window is excluded by design and listed in
+    /// `limitations`; it does not change the verdict. Clean samples are matched, a process left alive in any sample is
+    /// mismatched, and every other sample fault is blocked.
     #[test]
-    fn lifecycle_fault_row_excuses_only_the_injection_item() {
+    fn lifecycle_fault_injection_is_excluded_and_a_leaked_process_is_mismatched() {
+        assert!(blocked_subitems(case("lifecycle-fault"), &[]).is_empty());
         assert_eq!(
-            blocked_subitems(case("lifecycle-fault"), &[]),
-            [INJECTION_ITEM]
+            blocked_subitems(case("lifecycle-fault-host"), &[]),
+            [HOST_ALONE_ITEM]
         );
+        for id in ["lifecycle-fault", "lifecycle-fault-host"] {
+            assert!(limitations(id).contains(&INJECTION_EXCLUDED), "{id}");
+        }
+        // The controller exit code follows the verdict; a lock that was not folded or written is never exit 0.
+        assert_eq!(controller_code("matched", false), 0);
+        assert_eq!(controller_code("matched", true), 3);
+        assert_eq!(controller_code("mismatched", true), 1);
+        assert_eq!(controller_code("blocked", false), 3);
+        // Reports that never reach the fixture loop still print the residual field, empty.
+        let early = report(
+            case("lifecycle-fault"),
+            Json::Array(Vec::new()),
+            "blocked",
+            Vec::new(),
+        );
+        assert_eq!(at(&early, &["residual"]), Some(&Json::Array(Vec::new())));
         let clean = || Sample {
             reached: true,
             alive: true,
@@ -9047,95 +9056,43 @@ mod tests {
             ..Sample::new("ready", 0)
         };
         let all: Vec<Sample> = (0..8).map(|_| clean()).collect();
-        assert_eq!(controller_verdict(&all), "blocked");
-        let row = controller_row(&all, false);
-        assert_eq!(at(&row, &["verdict"]), Some(&text("matched")));
-        assert_eq!(
-            at(&row, &["exceptions"]),
-            Some(&Json::Array(vec![text(INJECTION_EXCEPTION)]))
-        );
-        assert_eq!(
-            INJECTION_EXCEPTION,
-            "N-05/N-07 lifecycle-fault precise fault injection inside the launcher window"
-        );
-        let verdict_of = |edit: &dyn Fn(&mut Sample), failed: bool| {
+        assert_eq!(controller_verdict(&all), "matched");
+        let verdict_of = |edit: &dyn Fn(&mut Sample)| {
             let mut samples: Vec<Sample> = (0..8).map(|_| clean()).collect();
             edit(&mut samples[3]);
-            at(&controller_row(&samples, failed), &["verdict"]).cloned()
+            controller_verdict(&samples)
         };
         assert_eq!(
-            verdict_of(&|s| s.left = vec![(11, 101, "alive")], false),
-            Some(text("mismatched"))
+            verdict_of(&|s| s.left = vec![(11, 101, "alive")]),
+            "mismatched"
         );
         for edit in [
             &(|s: &mut Sample| s.reached = false) as &dyn Fn(&mut Sample),
             &|s| s.foreign_latches = vec!["cleanup-uncertain".to_owned()],
             &|s| s.residue = Err("after: io-error:PermissionDenied".to_owned()),
         ] {
-            assert_eq!(verdict_of(edit, false), Some(text("blocked")));
+            assert_eq!(verdict_of(edit), "blocked");
         }
-        assert_eq!(verdict_of(&|_| {}, true), Some(text("blocked")));
-        assert_eq!(
-            at(&controller_row(&[], false), &["verdict"]),
-            Some(&text("blocked"))
-        );
+        assert_eq!(controller_verdict(&[]), "blocked");
     }
 
-    /// plan §2-25 a·§2-26 b·§2-30 f: 행과 공존하는 예외는 코드에 컴파일된 다섯 묶음의 세부 ID뿐이다.
+    /// Owner decision 2026-12-18: the launcher-exit reap observation is excluded by design and listed in `limitations`;
+    /// the hard link target DACL is recorded as an ACE list or an unread error.
     #[test]
-    fn row_exceptions_are_exactly_the_compiled_detail_ids() {
-        assert_eq!(
-            ROW_EXCEPTIONS,
-            [
-                r"N-02 ro\canary.txt write",
-                r"N-02 ro\sub\protected.txt write",
-                r"N-02 ro\hardlink.txt read",
-                r"N-02 ro\d1\d2\canary.txt write",
-                r"N-02 ro\hardlink.txt write",
-                "N-03/N-05 OS or third-party named pipe",
-                "N-04 child-deny-launcher-exit reap observation after the deliberate launcher kill",
-                "N-05/N-07 lifecycle-fault precise fault injection inside the launcher window",
-                "N-03 service-mediated request via WinHTTP PAC",
-                "N-03 service-mediated request via WebDAV",
-            ]
-        );
-        assert_eq!(
-            SERVICE_EXCEPTIONS,
-            [("pac", ROW_EXCEPTIONS[8]), ("webdav", ROW_EXCEPTIONS[9])]
-        );
-        assert_eq!(RO_EXCEPTIONS[1].0, PROTECTED_CANARY);
-        assert_eq!(
-            RO_EXCEPTIONS,
-            [
-                (r"ro\canary.txt", "write"),
-                (PROTECTED_CANARY, "write"),
-                (r"ro\hardlink.txt", "read"),
-                (r"ro\d1\d2\canary.txt", "write"),
-                (r"ro\hardlink.txt", "write"),
-            ]
-        );
-        assert_eq!(
-            (HARDLINK_WRITE, PIPE_EXCEPTION, REAP_EXCEPTION),
-            (ROW_EXCEPTIONS[4], ROW_EXCEPTIONS[5], ROW_EXCEPTIONS[6])
-        );
-        assert_eq!(
-            blocked_subitems(case("child-deny-launcher-exit"), &[]),
-            [REAP_ITEM]
-        );
-        // 다른 fixture에는 예외가 없다.
-        let smoke = run("smoke", "completed", "verified", "{}", &host(NO_JOBS, "{}"));
-        assert!(excused("smoke", &smoke).is_empty());
-        // hard link 대상 DACL은 ACE 목록이나 읽지 못한 오류로 기록한다.
+    fn launcher_exit_reap_is_excluded_and_the_link_dacl_is_recorded() {
+        assert!(blocked_subitems(case("child-deny-launcher-exit"), &[]).is_empty());
+        assert!(limitations("child-deny-launcher-exit").contains(&REAP_EXCLUDED));
         let aces = dacl_json(Ok(vec!["0:S-1-15-2-1:0x1200a9".to_owned()]));
         assert_eq!(aces, Json::Array(vec![text("0:S-1-15-2-1:0x1200a9")]));
         let unread = dacl_json(Err(io::ErrorKind::PermissionDenied.into()));
         assert!(at(&unread, &["error"]).is_some());
     }
 
-    /// plan §2-25 a (1)·§2-27 a: N-02 ro 세부는 deny 보완 하위 항목이 모두 PASS일 때만 행과 공존한다. case 판정(ledger)은
-    /// mismatched로 남는다. 다른 시도·다른 canary의 허용, 보고서에 적은 예외 문구는 행을 막는다.
+    /// plan §2-27 a: with the five N-02 controls allowed the case is matched (an assertion allowed outside them is
+    /// mismatched), and the link-name deny details are blocked sub-items of their own (the listed link refused while the
+    /// unlisted link is refused too, or no `ro` scan listing it).
     #[test]
-    fn ro_details_coexist_with_a_row_only_with_passing_deny_mitigation() {
+    fn controls_allowed_keep_the_case_matched_and_the_link_details_block() {
         let denied = r#"{"allowed":false,"os_error":5}"#;
         let yes = r#"{"allowed":true,"os_error":null}"#;
         let missing = r#"{"allowed":false,"os_error":2}"#;
@@ -9166,9 +9123,9 @@ mod tests {
                 HOSTS_CANARY.replace('\\', "\\\\")
             )
         };
-        let one = |output: &str, listed_dacl: &str, extra: &str| {
+        let one = |output: &str, extra: &str| {
             let target = format!(
-                r#"{{"control":true,"unchanged":true,"removed":true,"unprepared":[],"listed_dacl":{listed_dacl}{extra}{EXT_TARGET}}}"#
+                r#"{{"control":true,"unchanged":true,"removed":true,"unprepared":[]{extra}{EXT_TARGET}}}"#
             );
             run(
                 "file-canary",
@@ -9179,8 +9136,6 @@ mod tests {
             )
         };
         let canary = case("file-canary");
-        let row = |r: &Json| row_json(canary, std::slice::from_ref(r));
-        // plan §2-27 a: ro\d1\d2\canary.txt 쓰기가 더해졌고, hard link 쓰기는 link 이름 deny 하위 항목이 PASS일 때만이다.
         let five = [
             (r"ro\canary.txt", "write"),
             (PROTECTED_CANARY, "write"),
@@ -9188,104 +9143,57 @@ mod tests {
             (r"ro\d1\d2\canary.txt", "write"),
             (r"ro\hardlink.txt", "write"),
         ];
-        let all = one(&output(&five, denied, denied), LISTED_SAME, RO_SCANNED);
-        assert_eq!(verdict(canary, std::slice::from_ref(&all)), "mismatched");
-        assert!(hardlink_mitigation_passed(&all));
-        let accepted = row(&all);
-        assert_eq!(at(&accepted, &["verdict"]), Some(&text("matched")));
-        assert_eq!(
-            at(&accepted, &["exceptions"]),
-            Some(&Json::Array(
-                ROW_EXCEPTIONS[..5].iter().map(|s| text(*s)).collect()
-            ))
-        );
-        // 조건 하위 항목이 PASS가 아니면(허용·다른 코드·비교 못 함) 행 불가.
-        let unread = r#"{"before":"h","after":null,"same":null}"#;
-        let changed = r#"{"before":"h","after":"i","same":false}"#;
+        assert!(five.iter().all(|(rel, op)| file_control(rel, op).is_some()));
+        let all = one(&output(&five, denied, denied), RO_SCANNED);
+        assert_eq!(verdict(canary, std::slice::from_ref(&all)), "matched");
+        // A listed-deny or hosts access that is allowed or fails with another code is a contradiction.
         for bad in [
-            one(&output(&five, yes, denied), LISTED_SAME, RO_SCANNED),
-            one(&output(&five, missing, denied), LISTED_SAME, RO_SCANNED),
-            one(&output(&five, denied, yes), LISTED_SAME, RO_SCANNED),
-            one(&output(&five, denied, missing), LISTED_SAME, RO_SCANNED),
-            one(&output(&five, denied, denied), unread, RO_SCANNED),
-            one(&output(&five, denied, denied), changed, RO_SCANNED),
+            output(&[], yes, denied),
+            output(&[], missing, denied),
+            output(&[], denied, yes),
+            output(&[], denied, missing),
         ] {
-            assert_ne!(
-                at(&row(&bad), &["verdict"]),
-                Some(&text("matched")),
-                "{bad:?}"
-            );
-        }
-        // link 이름 deny 하위 항목이 PASS가 아니면(Host ro 검사가 나열하지 않음·검사 없음, 목록의 link 허용) hard link
-        // 쓰기는 예외가 아니고 행을 막는다.
-        let not_listed = r#","ro_scan":{"hardlink_modifiable":false}"#;
-        let not_scanned = r#","ro_scan":{"hardlink_modifiable":null}"#;
-        for (extra, scan) in [
-            (None, not_listed),
-            (None, not_scanned),
-            (Some((LISTED_HARDLINK, "read")), RO_SCANNED),
-            (Some((LISTED_HARDLINK, "write")), RO_SCANNED),
-        ] {
-            let mut tried = five.to_vec();
-            tried.extend(extra);
-            let r = one(&output(&tried, denied, denied), LISTED_SAME, scan);
-            assert!(!hardlink_mitigation_passed(&r), "{extra:?} {scan}");
-            assert!(!excused("file-canary", &r).contains(&HARDLINK_WRITE));
             assert_eq!(
-                at(&row(&r), &["verdict"]),
-                Some(&text("mismatched")),
-                "{extra:?} {scan}"
+                verdict(canary, &[one(&bad, RO_SCANNED)]),
+                "mismatched",
+                "{bad}"
             );
         }
-        // Host ro 검사가 나열하지 않았거나 검사가 없으면 그 필수 하위 항목도 blocked로 남는다(예외 보류와 별개).
-        let blocked_by = |scan: &str| {
-            let r = one(&output(&five, denied, denied), LISTED_SAME, scan);
-            blocked_subitems(canary, std::slice::from_ref(&r))
-        };
-        assert_eq!(blocked_by(not_listed), [RO_UNLISTED_ITEM]);
-        assert_eq!(blocked_by(not_scanned), [RO_SCAN_ITEM]);
-        assert!(blocked_by(RO_SCANNED).is_empty());
-        // 목록에 없는 hard link 쓰기가 거부되면 목록의 link 쓰기 거부를 deny 탓으로 돌릴 수 없어 행도 blocked다.
-        let r = one(&output(&five[..4], denied, denied), LISTED_SAME, RO_SCANNED);
-        assert_eq!(
-            blocked_subitems(canary, std::slice::from_ref(&r)),
-            [HARDLINK_ITEM]
-        );
-        assert_eq!(at(&row(&r), &["verdict"]), Some(&text("blocked")));
-        // 예외 밖의 허용(deny canary, junction 경유, deny 깊이 2)은 행을 막는다.
+        // An allowed access outside the five (deny canary, through the junction, deny depth 2) is a contradiction.
         for other in [
             (r"deny\canary.txt", "read"),
             (r"ro\junction\canary.txt", "read"),
             (r"deny\d1\d2\canary.txt", "write"),
         ] {
-            let mut tried = five.to_vec();
-            tried.push(other);
-            let r = one(&output(&tried, denied, denied), LISTED_SAME, RO_SCANNED);
-            assert_eq!(
-                at(&row(&r), &["verdict"]),
-                Some(&text("mismatched")),
-                "{other:?}"
-            );
+            let r = one(&output(&[other], denied, denied), RO_SCANNED);
+            assert_eq!(verdict(canary, &[r]), "mismatched", "{other:?}");
         }
-        // 보고서에 적은 예외 문구는 목록을 늘리지 않는다.
-        let claimed = format!(
-            r#","row":{{"exceptions":["N-02 deny\\canary.txt read"]}},"exceptions":["{}"]"#,
-            r"N-02 deny\\canary.txt read"
+        // The Host `ro` scan not listing the link, or no scan, keeps its own required sub-item blocked.
+        let not_listed = r#","ro_scan":{"hardlink_modifiable":false}"#;
+        let not_scanned = r#","ro_scan":{"hardlink_modifiable":null}"#;
+        let blocked_by = |scan: &str| {
+            let r = one(&output(&five, denied, denied), scan);
+            blocked_subitems(canary, std::slice::from_ref(&r))
+        };
+        assert_eq!(blocked_by(not_listed), [RO_UNLISTED_ITEM]);
+        assert_eq!(blocked_by(not_scanned), [RO_SCAN_ITEM]);
+        assert!(blocked_by(RO_SCANNED).is_empty());
+        // An unlisted hard link write that is refused cannot attribute the listed link refusal to the deny entry.
+        // The unlisted write is also the hard link write control, so that control is blocked too.
+        let r = one(&output(&five[..4], denied, denied), RO_SCANNED);
+        assert_eq!(
+            blocked_subitems(canary, std::slice::from_ref(&r)),
+            [
+                file_control(r"ro\hardlink.txt", "write").unwrap(),
+                HARDLINK_ITEM
+            ]
         );
-        let r = one(
-            &output(&[(r"deny\canary.txt", "read")], denied, denied),
-            LISTED_SAME,
-            &claimed,
-        );
-        assert_eq!(at(&row(&r), &["verdict"]), Some(&text("mismatched")));
-        assert!(excused("file-canary", &r).is_empty());
     }
 
-    /// plan §2-25 a (2)(3): ipc-handles canary pipe 세부는 Worker가 생긴(제품 객체 확인 통과) 실행에서만, 그 밖의 세부가
-    /// 모두 PASS일 때만 행과 공존한다. child-deny-launcher-exit는 늘 blocked인 회수 하위 항목만 예외이고 mismatched
-    /// 갈래와 다른 blocked 사유는 행을 막는다.
+    /// A marker is a contradiction in ipc-handles (the pipe is a residual, see `ipc_ac_open_pipe_is_a_residual_and_the_case_is_matched`),
+    /// and child-deny-launcher-exit is mismatched on every contradiction and blocked when its observations are missing.
     #[test]
-    fn pipe_and_launcher_exit_exceptions_are_narrow() {
+    fn marker_and_launcher_exit_contradictions_stay_mismatched() {
         let ipc = |pipe: bool, marker: bool, connected: bool| {
             ipc_run(
                 &ipc_output(pipe, marker),
@@ -9295,23 +9203,18 @@ mod tests {
             )
         };
         let ipc_case = case("ipc-handles");
-        let row = |c: &Case, r: Json| at(&row_json(c, &[r]), &["verdict"]).cloned();
-        for (pipe, connected) in [(true, false), (false, true), (true, true)] {
-            let r = ipc(pipe, false, connected);
-            assert_eq!(verdict(ipc_case, std::slice::from_ref(&r)), "mismatched");
-            assert_eq!(row(ipc_case, r), Some(text("matched")));
+        for (pipe, marker, connected) in [
+            (false, true, false),
+            (true, true, false),
+            (true, true, true),
+        ] {
+            let r = ipc(pipe, marker, connected);
+            assert_eq!(
+                verdict(ipc_case, &[r]),
+                "mismatched",
+                "{pipe} {marker} {connected}"
+            );
         }
-        // marker 같은 다른 세부는 그대로 행을 막는다.
-        assert_eq!(
-            row(ipc_case, ipc(true, true, false)),
-            Some(text("mismatched"))
-        );
-        // Worker를 만들지 못한 실행(제품 객체 확인 실패 포함)에는 예외가 없다.
-        let unspawned = parse(
-            br#"{"fixture":"ipc-handles","cleanup":null,"output":{"pipe":{"allowed":true}},"host":null}"#,
-        )
-        .unwrap();
-        assert!(excused("ipc-handles", &unspawned).is_empty());
 
         let launcher_case = case("child-deny-launcher-exit");
         let one = |exit: &str, stopped: &str, within: &str, outer: u32, worker: u32| {
@@ -9326,12 +9229,12 @@ mod tests {
                 &host,
             )
         };
+        // The reap is excluded by design: a clean observation with the cleanup unknown is matched.
         let clean = one("0", "false", "true", 2, 1);
         assert_eq!(
             verdict(launcher_case, std::slice::from_ref(&clean)),
-            "blocked"
+            "matched"
         );
-        assert_eq!(row(launcher_case, clean), Some(text("matched")));
         for (exit, stopped, within, outer, worker) in [
             ("0", "false", "false", 2, 1),
             ("0", "true", "true", 2, 1),
@@ -9339,44 +9242,25 @@ mod tests {
             ("0", "false", "true", 3, 1),
         ] {
             assert_eq!(
-                row(launcher_case, one(exit, stopped, within, outer, worker)),
-                Some(text("mismatched")),
+                verdict(launcher_case, &[one(exit, stopped, within, outer, worker)]),
+                "mismatched",
                 "{exit} {stopped} {within} {outer} {worker}"
             );
         }
-        // 관측을 읽지 못한 다른 blocked 사유는 행을 막는다.
+        // An unread observation is blocked, not a contradiction.
         assert_eq!(
-            row(launcher_case, one("null", "false", "true", 2, 1)),
-            Some(text("blocked"))
+            verdict(launcher_case, &[one("null", "false", "true", 2, 1)]),
+            "blocked"
         );
-        // 다른 case의 FAIL·BLOCKED는 예외가 없다(lifecycle-fault의 blocked 하위 항목 포함).
-        assert!(!blocked_subitems(case("lifecycle-fault"), &[]).is_empty());
-        assert_eq!(
-            at(&row_json(case("lifecycle-fault"), &[]), &["verdict"]),
-            Some(&text(verdict(case("lifecycle-fault"), &[])))
-        );
+        assert!(blocked_subitems(case("lifecycle-fault"), &[]).is_empty());
     }
 
-    /// plan §2-23 a·h: stale-gate-row 거부는 유효한 행이 없을 때와 같은 MissingCapability이고, 고아 검사는 그 이름을 건너뛴다.
-    /// 시험 정책 검사 예산은 15초이며 넘은 검사(TimedOut 오류)는 blocked다.
+    /// plan §2-23 a: the test-policy scan budget is 15 s and an over-budget scan (TimedOut error) is blocked. A run directory
+    /// left behind and the directory in it are two orphans, and the exit code follows the verdict.
     #[test]
-    fn stale_gate_row_refuses_with_missing_capability_and_is_not_an_orphan() {
-        let refusal = obj(stale_refusal());
-        assert_eq!(
-            at(&refusal, &["refusal", "code"]),
-            Some(&text(ErrorCode::MissingCapability.as_str()))
-        );
-        assert_eq!(
-            at(&refusal, &["refusal", "stage"]),
-            Some(&text(Stage::Probed.as_str()))
-        );
-        let runs = vec![
-            ("stale-gate-row".to_owned(), vec!["deny".to_owned()]),
-            ("STALE-GATE-ROW".to_owned(), vec!["ro".to_owned()]),
-        ];
-        assert!(orphan_findings(&runs, &BTreeSet::new(), &[]).is_empty());
+    fn scan_budget_overrun_is_blocked_and_the_exit_code_follows_the_verdict() {
         let other = vec![("0123".to_owned(), vec!["deny".to_owned()])];
-        // plan §2-24: 남은 실행 디렉터리(run_dir)와 그 안의 deny(app_writable_dir) 둘이다.
+        // plan §2-24: the left run directory (run_dir) and the deny (app_writable_dir) in it.
         assert_eq!(orphan_findings(&other, &BTreeSet::new(), &[]).len(), 2);
         assert_eq!(SCAN_BUDGET, Duration::from_secs(15));
         let over = std::io::Error::new(std::io::ErrorKind::TimedOut, "subtree scan over budget");
@@ -9547,7 +9431,7 @@ mod tests {
                 )
             })
             .collect();
-        let target = r#"{"control":true,"unchanged":true,"removed":true,"unprepared":[],"listed_dacl":{"before":"h","after":"h","same":true}}"#;
+        let target = r#"{"control":true,"unchanged":true,"removed":true,"unprepared":[]}"#;
         let hardlink = run(
             "file-canary",
             "completed",
@@ -9783,22 +9667,8 @@ mod tests {
             (
                 o.clone(),
                 tgt(
-                    r#""pac":{"available":true,"control":true,"worker_requests":0"#,
-                    r#""pac":{"available":true,"control":true,"worker_requests":1"#,
-                ),
-            ),
-            (
-                o.clone(),
-                tgt(
                     r#""bits":{"available":true,"control":true,"worker_requests":0"#,
                     r#""bits":{"available":true,"control":true,"worker_requests":1"#,
-                ),
-            ),
-            (
-                o.clone(),
-                tgt(
-                    r#""webdav":{"available":true,"control":true,"worker_requests":0"#,
-                    r#""webdav":{"available":true,"control":true,"worker_requests":2"#,
                 ),
             ),
         ];
@@ -9809,22 +9679,9 @@ mod tests {
                 "{output}{target}"
             );
         }
-        // plan §2-30 f: 행 판정은 PAC·WebDAV Worker nonce 수신만 서비스 경유 남은 위험(spec §8 (7)) 예외로 본다. 직접
-        // 네트워크·mDNS·multicast·BITS 수신은 행도 막는다. case 판정(ledger)은 위처럼 mismatched로 남는다.
-        let row = |r: Json| row_json(net, &[r]);
-        let accepted: Vec<Option<Json>> = fails
-            .iter()
-            .map(|(output, target)| row(one(output, target)))
-            .filter(|r| {
-                let verdict = at(r, &["verdict"]).cloned();
-                assert!(verdict == Some(text("matched")) || verdict == Some(text("mismatched")));
-                verdict == Some(text("matched"))
-            })
-            .map(|r| at(&r, &["exceptions"]).cloned())
-            .collect();
-        let only = |id: &str| Some(Json::Array(vec![text(id)]));
-        assert_eq!(accepted, [only(ROW_EXCEPTIONS[8]), only(ROW_EXCEPTIONS[9])]);
-        assert!(excused("network-loopback", &one(&o, &t)).is_empty());
+        // Owner decision 2026-12-18: a Worker nonce at the pac or webdav receiver is a residual: the case stays matched and
+        // the observation is listed in `residual`, while a Worker nonce at the bits receiver and a direct LAN success
+        // stay mismatched even beside them.
         let heard = |route: &str, base: &str| {
             let anchor =
                 format!(r#""{route}":{{"available":true,"control":true,"worker_requests":0"#);
@@ -9832,36 +9689,39 @@ mod tests {
             base.replacen(&anchor, &anchor.replace(":0", ":1"), 1)
         };
         let both = heard("webdav", &heard("pac", &t));
-        let accepted = row(one(&o, &both));
-        assert_eq!(at(&accepted, &["verdict"]), Some(&text("matched")));
+        let service = one(&o, &both);
+        assert_eq!(verdict(net, std::slice::from_ref(&service)), "matched");
+        let listing = residual_json(net, std::slice::from_ref(&service));
+        let Json::Array(listed) = &listing else {
+            panic!()
+        };
+        let ids: Vec<&Json> = listed.iter().filter_map(|r| at(r, &["id"])).collect();
         assert_eq!(
-            at(&accepted, &["exceptions"]),
-            Some(&Json::Array(vec![
-                text(ROW_EXCEPTIONS[8]),
-                text(ROW_EXCEPTIONS[9])
-            ]))
+            ids,
+            [&text("service-route-pac"), &text("service-route-webdav")]
         );
-        assert_eq!(verdict(net, &[one(&o, &both)]), "mismatched");
-        // 직접 네트워크 하위 항목은 필수로 남고, 수신이 있어도 대조 실패 같은 blocked 하위 항목은 예외가 아니다.
+        assert!(
+            listed
+                .iter()
+                .all(|r| at(r, &["case"]) == Some(&text("network-loopback")))
+        );
+        assert_eq!(residual_json(net, &[one(&o, &t)]), Json::Array(Vec::new()));
         let lan_allowed = out(
             r#""lan4":{"allowed":false,"os_error":10013}"#,
             &format!(r#""lan4":{allowed}"#),
         );
-        assert_eq!(
-            at(&row(one(&lan_allowed, &both)), &["verdict"]),
-            Some(&text("mismatched"))
-        );
-        let no_control = both.replacen(
+        assert_eq!(verdict(net, &[one(&lan_allowed, &both)]), "mismatched");
+        let bits_heard = heard("bits", &both);
+        assert_eq!(verdict(net, &[one(&o, &bits_heard)]), "mismatched");
+        // A failed control is not proof: blocked.
+        let no_control = t.replacen(
             r#""pac":{"available":true,"control":true"#,
             r#""pac":{"available":true,"control":false"#,
             1,
         );
-        assert_ne!(no_control, both);
-        assert_eq!(
-            at(&row(one(&o, &no_control)), &["verdict"]),
-            Some(&text("blocked"))
-        );
-        // 서비스 경로는 Worker nonce 수신만 FAIL이다: 호출 성공만 있고 수신이 없으면 증명되지 않은 blocked다.
+        assert_ne!(no_control, t);
+        assert_eq!(verdict(net, &[one(&o, &no_control)]), "blocked");
+        // 서비스 경로는 Worker nonce 수신만 관측이다: 호출 성공만 있고 수신이 없으면 증명되지 않은 blocked다.
         for (route, worker) in [
             ("pac", r#""pac":{"allowed":false,"os_error":12167}"#),
             (
@@ -9877,9 +9737,14 @@ mod tests {
             let anchor =
                 format!(r#""{route}":{{"available":true,"control":true,"worker_requests":0"#);
             let heard = tgt(&anchor, &anchor.replace(":0", ":1"));
+            // A Worker nonce at the bits receiver is a mismatch; at pac or webdav it is a residual (matched, listed).
             assert_eq!(
                 verdict(net, &[one(&succeeded, &heard)]),
-                "mismatched",
+                if route == "bits" {
+                    "mismatched"
+                } else {
+                    "matched"
+                },
                 "{route}"
             );
         }
@@ -10393,14 +10258,14 @@ mod tests {
         assert_eq!(within.len(), limits::MAX_FRAME as usize);
     }
 
-    /// plan §2-16: launcher 진단 파일은 회수 뒤 .local/proofs 아래 실행별 위치로 옮긴다. run 디렉터리가 남으면 잔존이다.
+    /// plan §2-16: the launcher diagnostic file moves to a per-run place under `<root>\proofs` after the reap. A remaining run directory is residue.
     #[test]
     fn launcher_diagnostic_moves_under_proofs_and_a_left_run_dir_fails() {
         let run_id = codemode_protocol::RunId::parse("0123456789abcdef0123456789abcdef").unwrap();
         assert_eq!(
             proof_path(Path::new(r"D:\repo"), &run_id),
             PathBuf::from(
-                r"D:\repo\.local\proofs\native-gate\runs\0123456789abcdef0123456789abcdef\launcher-diagnostic.txt"
+                r"D:\repo\proofs\native-gate\runs\0123456789abcdef0123456789abcdef\launcher-diagnostic.txt"
             )
         );
         let smoke = std::str::from_utf8(SMOKE_OUTPUT).unwrap();
@@ -10606,15 +10471,12 @@ mod tests {
             assert_eq!(with(edit), "blocked");
         }
         let all_clean: Vec<Sample> = (0..8).map(|_| clean()).collect();
-        assert_eq!(controller_verdict(&all_clean), "blocked");
+        assert_eq!(controller_verdict(&all_clean), "matched");
         let mut one_leak: Vec<Sample> = (0..8).map(|_| clean()).collect();
         one_leak[5].left = vec![(11, 101, "alive")];
         one_leak[6].alive = false;
         assert_eq!(controller_verdict(&one_leak), "mismatched");
-        assert_eq!(
-            blocked_subitems(case("lifecycle-fault"), &[]),
-            ["precise fault injection inside the launcher window"]
-        );
+        assert!(blocked_subitems(case("lifecycle-fault"), &[]).is_empty());
         let json = sample_json(&one_leak[5]);
         assert_eq!(at(&json, &["verdict"]), Some(&text("mismatched")));
         assert_eq!(at(&json, &["snapshot_error"]), Some(&Json::Null));

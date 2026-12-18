@@ -35,7 +35,7 @@ const MAX_REQUEST: usize = 1024 * 1024;
 const CONSOLE_POLL: Duration = Duration::from_millis(100);
 
 /// The reviewed fixtures the relay runs (spec R1): SHA-256 of the fixture text as stored in Git (LF line endings).
-/// Changing a fixture or this list changes the core image and needs the regate.
+/// Changing a fixture or this list changes the core image and needs a new conformance run.
 pub const RELAY_FIXTURES: [(&str, &str); 7] = [
     (
         "g-echo",
@@ -708,7 +708,7 @@ mod tests {
         )
     }
 
-    /// One relay run over scripted input with the counting backend (no capabilities, no gate row). The Gateway
+    /// One relay run over scripted input with the counting backend (no capabilities). The Gateway
     /// writer stays open until serve returns unless eof closes it first, so no reader EOF races the verdict.
     fn counted(input: Vec<u8>, eof: bool) -> (Option<ExecutionResult>, Vec<String>, Counts, bool) {
         let counts = Rc::new(RefCell::new(Counts::default()));
@@ -1077,9 +1077,9 @@ mod tests {
         }
     }
 
-    /// AC-9: a listed fixture without a matching gate row is refused MissingCapability at Probed with no Worker.
+    /// AC-9: a listed fixture without the required capabilities is refused MissingCapability at Probed with no Worker.
     #[test]
-    fn a_listed_fixture_without_a_row_is_missing_capability() {
+    fn a_listed_fixture_without_capabilities_is_missing_capability() {
         let (result, frames, counts, admitted) =
             counted(run_frame(&fixture("relay", "g-echo"), ""), false);
         let result = result.unwrap();
@@ -1345,7 +1345,7 @@ mod tests {
         }
     }
 
-    /// A backend with every capability and a matching row whose Worker output is scripted IPC frames; cleanup is
+    /// A backend with every capability whose Worker output is scripted IPC frames; cleanup is
     /// verified.
     struct Scripted {
         log: Log,
@@ -1403,8 +1403,8 @@ mod tests {
         fn capabilities(&mut self) -> Vec<codemode_sandbox::Capability> {
             Policy::P0.required().to_vec()
         }
-        fn gate_row(&mut self) -> Option<bool> {
-            Some(true)
+        fn observe_probe(&mut self, _: bool) -> bool {
+            true
         }
         fn prepare(&mut self, _: &Policy, _: &RunId) -> Result<(), codemode_sandbox::Fault> {
             (self.hook)("prepare");
@@ -1983,7 +1983,7 @@ mod tests {
         let mut session = session();
         let seen = log.clone();
         let admit = move |session: &mut HostSession| {
-            crate::run_code::admit_on(session, latch::latched(&seen), || false)
+            crate::run_code::admit_on(session, latch::latched(&seen))
         };
         let backend = counts.clone();
         let cleanup = launch(
@@ -2253,6 +2253,74 @@ mod tests {
         );
         steps.locked = true;
         steps.entry_not_reached();
+    }
+
+    /// K7: the orphan cleanup runs before the lock decision, so the lock of a run directory it removed is released at the
+    /// same start. A failed cleanup releases nothing: the directories are not examinable and the ended lock keeps blocking.
+    #[test]
+    fn cleanup_runs_before_admission() {
+        let name = latch::run_lock_name(RUN);
+        let ended = |_: u32| -> io::Result<Option<u64>> { Ok(None) };
+        let planted = || {
+            let mut mem = Mem::default();
+            latch::write_run_lock(&mut mem, RUN, 20, 200).unwrap();
+            mem
+        };
+        let steps = RefCell::new(Vec::new());
+        let present = Cell::new(true);
+        let mut mem = planted();
+        let found = latch::admit_after_cleanup(
+            &mut mem,
+            || {
+                steps.borrow_mut().push("cleanup");
+                present.set(false);
+                Ok(vec![RUN.to_owned()])
+            },
+            ended,
+            |_| {
+                steps.borrow_mut().push("examine");
+                Ok(present.get())
+            },
+        );
+        assert_eq!(found, None);
+        assert!(!mem.files.contains_key(&name));
+        assert_eq!(*steps.borrow(), ["cleanup", "examine"]);
+
+        let mut mem = planted();
+        let found = latch::admit_after_cleanup(
+            &mut mem,
+            || Err(io::Error::other("cleanup")),
+            ended,
+            |_| Ok(false),
+        );
+        assert_eq!(found, Some(vec![name.clone()]));
+        assert!(mem.files.contains_key(&name));
+
+        // A run directory the cleanup left keeps its ended lock.
+        let mut mem = planted();
+        let found = latch::admit_after_cleanup(&mut mem, || Ok(Vec::new()), ended, |_| Ok(true));
+        assert_eq!(found, Some(vec![name.clone()]));
+
+        // A failed removal leaves the lock and blocks until the next start.
+        struct NoRemove(Mem);
+        impl Store for NoRemove {
+            fn names(&self) -> io::Result<Vec<String>> {
+                self.0.names()
+            }
+            fn append(&mut self, name: &str, text: &str) -> io::Result<()> {
+                self.0.append(name, text)
+            }
+            fn read(&self, name: &str) -> io::Result<String> {
+                self.0.read(name)
+            }
+            fn remove(&mut self, _: &str) -> io::Result<()> {
+                Err(io::ErrorKind::PermissionDenied.into())
+            }
+        }
+        let mut store = NoRemove(planted());
+        let found = latch::admit_after_cleanup(&mut store, || Ok(Vec::new()), ended, |_| Ok(false));
+        assert_eq!(found, Some(vec![name.clone()]));
+        assert!(store.0.files.contains_key(&name));
     }
 
     /// Review F4: relay EOF after run and before spawn cancels with no Worker and no run lock, on an explicit schedule:

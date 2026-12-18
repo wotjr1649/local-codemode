@@ -1,16 +1,23 @@
 #Requires -Version 7
 # residue-snapshot.ps1 (plan §2-16, spec §6): B-04 smoke 재관측의 읽기 전용 전후 snapshot. 실행 전 정적 검토 대상이다.
 # 읽는 것: HKCU AppContainer Mappings(+Moniker)·Storage 하위 키 이름, %LOCALAPPDATA%\Packages 디렉터리 이름, 이 세션의
-#   AppContainerNamedObjects 이름(NtOpenDirectoryObject DIRECTORY_QUERY), 저장소 고정 경로의 SDDL, .local\runs 이름,
-#   codemode* 프로세스 이름·PID.
+#   AppContainerNamedObjects 이름(NtOpenDirectoryObject DIRECTORY_QUERY), codemode* 프로세스 이름·PID,
+#   and, under the state root given by -StateRoot (K12), the SDDL of the root, runs, bin, bin\codemode.exe and
+#   bin\codemode-worker.exe and the names under runs. No fixed repository path is read.
 # 쓰는 것: -Out 으로 받은, 저장소 .local\ 아래의 새 .json 파일 하나뿐(덮어쓰지 않는다). stdout에는 아무것도 내지 않고,
 #   오류 메시지에는 경로·SID를 넣지 않는다. 개인 경로·SID는 .local\ 의 그 파일에만 남는다.
+#   The report names the state-root paths by their relative labels only, never by the absolute root.
 # 하지 않는 일: 레지스트리·파일·ACL·프로세스·서비스 변경, 네트워크, -Out 밖 쓰기, 작업 디렉터리 의존.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)]
     [ValidateNotNullOrEmpty()]
-    [string]$Out
+    [string]$Out,
+    # The state root to observe (the install root of the product: it holds runs and bin). It must exist; a relative
+    # value is resolved against the repository root, never the working directory.
+    [Parameter(Mandatory)]
+    [ValidateNotNullOrEmpty()]
+    [string]$StateRoot
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -18,6 +25,7 @@ $ErrorActionPreference = 'Stop'
 try {
 
     # 저장소 루트는 이 스크립트 위치(crates\codemode-cli\tests\fixtures)에서 네 단계 위다. cwd를 쓰지 않는다.
+    # It only bounds -Out; no repository path is observed.
     $Root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\..\..'))
     $Local = Join-Path $Root '.local'
     $Target = [IO.Path]::GetFullPath($Out, $Root)
@@ -27,6 +35,13 @@ try {
     }
     if (Test-Path -LiteralPath $Target) {
         throw 'Out already exists; snapshots are never overwritten'
+    }
+    $State = [IO.Path]::GetFullPath($StateRoot, $Root)
+    if (-not (Test-Path -LiteralPath $State -PathType Container)) {
+        throw 'the StateRoot directory must already exist'
+    }
+    if ((Get-Item -LiteralPath $State -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw 'the StateRoot must not be a reparse point'
     }
     $OutDir = [IO.Path]::GetDirectoryName($Target)
     if (-not (Test-Path -LiteralPath $OutDir -PathType Container)) {
@@ -91,14 +106,10 @@ public static class ObjDir {
     $session = [System.Diagnostics.Process]::GetCurrentProcess().SessionId
     $acno = [ObjDir]::List("\Sessions\$session\AppContainerNamedObjects")
     $acnoStatus = '0x{0:X8}' -f [ObjDir]::LastStatus
-    # 고정 경로만 본다. 보고서에는 저장소 상대 이름만 남긴다.
-    $paths = @(
-        '.', '.local', '.local\runs', 'target\x86_64-pc-windows-msvc\release',
-        'target\x86_64-pc-windows-msvc\release\codemode.exe',
-        'target\x86_64-pc-windows-msvc\release\codemode-worker.exe'
-    )
+    # Only these five paths under the state root are read; the report keeps their labels relative to it.
+    $paths = @('.', 'runs', 'bin', 'bin\codemode.exe', 'bin\codemode-worker.exe')
     $acl = foreach ($p in $paths) {
-        $full = Join-Path $Root $p
+        $full = Join-Path $State $p
         $sddl = $null
         if (Test-Path -LiteralPath $full) {
             $found = Get-Acl -LiteralPath $full -ErrorAction SilentlyContinue -ErrorVariable +readErrors
@@ -106,8 +117,14 @@ public static class ObjDir {
         }
         [pscustomobject]@{ path = $p; sddl = $sddl }
     }
-    $runs = @(Get-ChildItem -LiteralPath (Join-Path $Root '.local\runs') -Force -ErrorAction SilentlyContinue -ErrorVariable +readErrors |
-        ForEach-Object { $_.Name })
+    # A state root that has no runs yet (nothing has created it) has no names; a runs directory that cannot be listed
+    # counts as a read error.
+    $runsDir = Join-Path $State 'runs'
+    $runs = @()
+    if (Test-Path -LiteralPath $runsDir -PathType Container) {
+        $runs = @(Get-ChildItem -LiteralPath $runsDir -Force -ErrorAction SilentlyContinue -ErrorVariable +readErrors |
+            ForEach-Object { $_.Name })
+    }
     $procs = @(Get-Process -Name 'codemode*' -ErrorAction SilentlyContinue |
         ForEach-Object { [pscustomobject]@{ name = $_.ProcessName; pid = $_.Id } })
 

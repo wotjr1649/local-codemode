@@ -18,7 +18,8 @@ pub enum Capability {
 }
 
 impl Capability {
-    /// [D-4] 실행마다 Host가 OS에서 직접 관측하는 부분이 있는 기능. 나머지는 관문 인정표 행으로만 인정한다.
+    /// A capability the Host observes on the OS on every run. The others are credited from MXC's PSEC and deny-path
+    /// support and full conformance (K4), not observed per run.
     pub fn observed_per_run(self) -> bool {
         PER_RUN.contains(&self)
     }
@@ -32,32 +33,27 @@ pub(crate) static PER_RUN: [Capability; 4] = [
     Capability::SafeImageLoading,
 ];
 
-/// [D-4] 기능 인정. 9개 모두 관문 인정표 행(row)이 있어야 하고, 실행별 관측 부분이 있는 기능은 이 실행에서
-/// 관측(observed)돼야 한다.
-pub fn credited(observed: &[Capability], row: bool) -> Vec<Capability> {
+/// Capability credit (K4): a capability observed per run counts only when this run observed it; the other required
+/// capabilities count whenever the per-run ones are observed, because MXC support is a condition of observing them.
+pub fn credited(observed: &[Capability]) -> Vec<Capability> {
     REQUIRED
         .iter()
         .copied()
-        .filter(|c| row && (!c.observed_per_run() || observed.contains(c)))
+        .filter(|c| !c.observed_per_run() || observed.contains(c))
         .collect()
 }
 
-/// probe 판정(D-4). row가 None이면 probe 관측(이미지 잠금·해시, 문자 드라이브)이 실패한 것이며 두 정책 모두
-/// 거부한다. needs_row는 P0에만 참이다. doctor와 Sandbox::probe가 같은 판정을 쓴다.
+/// The probe verdict (K4). `doctor` and `Sandbox::probe` use the same one; `supported` is the host-build condition of
+/// the caller (the product probe passes true and leaves the build to `doctor`, K5).
 pub fn admit(
     supported: bool,
     observed: &[Capability],
-    row: Option<bool>,
     required: &[Capability],
-    needs_row: bool,
 ) -> Result<(), ErrorCode> {
     if !supported {
         return Err(ErrorCode::UnsupportedHost);
     }
-    let Some(row) = row else {
-        return Err(ErrorCode::MissingCapability);
-    };
-    let available = credited(observed, row || !needs_row);
+    let available = credited(observed);
     if required.iter().any(|c| !available.contains(c)) {
         return Err(ErrorCode::MissingCapability);
     }
@@ -167,7 +163,7 @@ impl Policy {
         (self.fixture == Some("cancel-user")).then_some(Duration::from_secs(1))
     }
 
-    /// spec §4: file-canary 시험 정책에서만 `.local\runs\RUN_ID\ro`를 readonly로 다시 연다. PSEC 요청의 유일한 차이다.
+    /// spec §4: file-canary 시험 정책에서만 `<root>\runs\RUN_ID\ro`를 readonly로 다시 연다. PSEC 요청의 유일한 차이다.
     pub(crate) fn readonly_test(&self) -> bool {
         self.fixture == Some("file-canary")
     }
