@@ -32,7 +32,7 @@ Not built now. Reopening one needs an owner decision, and an item listed in §5 
 2. Maintenance: dependency updates (§7), regate automation, the subst drive-change Native test, n08 observation warm-up.
 3. M2 synthetic Gateway: a fixed synthetic MCP server, `search_tools`, `get_tool_definition` and `run_code` of the stdio Gateway, H Broker direct (mock), contract tests for two generations, a Host app smoke that uses only synthetic tools. No real server or authentication. The synthetic server also goes through fixed local registration and allowlist authorization. M2 is delivered in two changes ([D-13](decisions.md#d-13)). The first covers the Gateway, the synthetic server, `search_tools`, `get_tool_definition`, H Broker direct and the smoke, with `run_code` listed but unavailable; it changes no core or Worker image and needs no regate ([gateway §10](gateway.md#10-m2-first-change-synthetic-gateway-contract)). The second adds the `run_code` relay for reviewed fixed fixtures only, the raised internal IPC version (2), Worker-side result conversion, in-code discovery and TS declarations, and the regate of the new core and Worker images ([gateway §11](gateway.md#11-m2-second-change-run_code-relay-contract), [D-14](decisions.md#d-14)). It claims no token or round-trip gain.
 4. M3: server registration and authorization.
-5. M4: connect one real read-only MCP server and run the comparison of §6.
+5. M4: connect one real read-only MCP server and run the comparison of §6. M4 is delivered in several changes. The first (m4-learn-readonly, [D-16](decisions.md#d-16)) adds the Gateway's connection to one fixed read-only server (Microsoft Learn: `server/discover`, `tools/list` and four exact calls) in H mode, proved against a synthetic fake only, with no real contact; it changes no core or Worker image and needs no regate ([gateway §13](gateway.md#13-m4-first-change-microsoft-learn-read-only-connection)). The comparison, including its G column (new fixtures, a core change and a regate), and the live connection follow in later changes with their own approvals.
 
 Each stage proceeds only on the approval of its own change, and only an owner decision changes the order. The design input for the Gateway and Broker stages (M2–M5) is [gateway](gateway.md), and each change spec restates it.
 
@@ -47,6 +47,7 @@ Each stage proceeds only on the approval of its own change, and only an owner de
 - Cache hints stay conservative (list TTL 0, private). The SDK's implicit cache is turned off.
 - The generation a Host app connected with is judged only by actual observation, and doctor reports it. If the previous generation is observed, only manual setup guidance based on the Host app documentation is shown, and a feature still in development is marked as such. The product does not change Host app settings.
 - Removing previous-generation support is a separate decision.
+- The Learn leg of the first M4 change speaks 2026-07-28 only (owner decision Q1 of [D-16](decisions.md#d-16)): any other era is refused before tool traffic. This narrows the dual-era rule above for that leg only; the Host side keeps both generations.
 
 ## 5. Deferred items and release conditions
 
