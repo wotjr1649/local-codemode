@@ -2764,9 +2764,34 @@ fn run_object(execution: &Value, ledger: &BTreeMap<u64, Value>) -> Value {
     run
 }
 
-/// The failure form: `isError`, the code's fixed message, `{"codemode": {"error", "run"}}` and no output.
+/// The text block of a failed run (spec J11): the code's fixed message, then the core's error and the cleanup state as
+/// received, one line each. Each value is untrusted text: sanitized, and newlines and Unicode line separators become
+/// spaces so no value adds or imitates a line.
+fn failure_text(code: Code, run: &Value) -> String {
+    let line = |v: &Value| {
+        tools::sanitize(v.as_str().unwrap_or_default()).replace(['\n', '\u{2028}', '\u{2029}'], " ")
+    };
+    let mut text = result::message(code).to_owned();
+    let error = &run["error"];
+    if error.is_object() {
+        text.push_str(&format!(
+            "\nerror: {} at {}",
+            line(&error["code"]),
+            line(&error["stage"])
+        ));
+        let message = line(&error["message"]);
+        if !message.is_empty() {
+            text.push_str(&format!(": {message}"));
+        }
+    }
+    text.push_str(&format!("\ncleanup: {}", line(&run["cleanup"])));
+    text
+}
+
+/// The failure form: `isError`, the J11 text block, `{"codemode": {"error", "run"}}` and no output.
 fn failure(code: Code, run: Value, modern: bool) -> CallToolResult {
     let mut r = gateway(code, modern);
+    r.content = vec![rmcp::model::ContentBlock::text(failure_text(code, &run))];
     if let Some(Value::Object(codemode)) = r
         .structured_content
         .as_mut()
@@ -2830,6 +2855,121 @@ pub fn present(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// J11: a failed run's text block is the fixed message, the core's error line and the cleanup line, one line each;
+    /// the rest of the result is unchanged.
+    #[test]
+    fn failure_text_carries_the_core_error() {
+        let text = |r: &CallToolResult| {
+            let blocks = serde_json::to_value(&r.content).unwrap();
+            assert_eq!(blocks.as_array().unwrap().len(), 1, "one block");
+            blocks[0]["text"].as_str().unwrap().to_owned()
+        };
+        let failed = |error: Value, cleanup: &str| {
+            let mut execution = json!({
+                "run_id": "0123456789abcdef0123456789abcdef",
+                "status": "failed",
+                "output": null,
+                "cleanup": cleanup,
+                "calls": [],
+            });
+            if !error.is_null() {
+                execution["error"] = error;
+            }
+            execution
+        };
+        let present = |execution: &Value| present(execution, &BTreeMap::new(), false, &json!(1));
+        let fixed = result::message(Code::RuntimeError);
+        let error = |message: Value| json!({"code": "RuntimeError", "stage": "Running", "message": message});
+
+        // A Worker exception text, and a fixed core literal.
+        let r = present(&failed(
+            error(json!("TypeError: x is not a function")),
+            "verified",
+        ));
+        assert_eq!(
+            text(&r),
+            format!(
+                "{fixed}\nerror: RuntimeError at Running: TypeError: x is not a function\ncleanup: verified"
+            )
+        );
+        let literal =
+            json!({"code": "RuntimeError", "stage": "Running", "message": "result not encodable"});
+        assert_eq!(
+            text(&present(&failed(literal, "verified"))),
+            format!(
+                "{fixed}\nerror: RuntimeError at Running: result not encodable\ncleanup: verified"
+            )
+        );
+        // No error (a timed-out run) leaves the error line out; an empty or absent message leaves its part out.
+        let mut timed_out = failed(Value::Null, "verified");
+        timed_out["status"] = json!("timed_out");
+        assert_eq!(
+            text(&present(&timed_out)),
+            format!("{}\ncleanup: verified", result::message(Code::Timeout))
+        );
+        for message in [json!(""), Value::Null] {
+            assert_eq!(
+                text(&present(&failed(error(message), "unknown"))),
+                format!("{fixed}\nerror: RuntimeError at Running\ncleanup: unknown")
+            );
+        }
+        // Control characters go; a newline and the Unicode line separators become spaces: one line each.
+        let r = present(&failed(
+            error(json!("a\nb\u{2028}c\u{2029}d\u{1}e\r\tf")),
+            "verified",
+        ));
+        assert_eq!(
+            text(&r),
+            format!("{fixed}\nerror: RuntimeError at Running: a b c def\ncleanup: verified")
+        );
+        // Over 1 KiB: cut with the marker.
+        let long = text(&present(&failed(
+            error(json!("é".repeat(5000))),
+            "verified",
+        )));
+        let line = long.lines().nth(1).unwrap();
+        let cut = line
+            .strip_prefix("error: RuntimeError at Running: ")
+            .unwrap();
+        assert_eq!(cut.chars().count(), tools::TEXT_CHARS);
+        assert!(cut.ends_with(tools::TRUNCATED));
+        // Where the Gateway overrides the core's verdict, the first line is the Gateway's and the rest the core's.
+        let run = json!({"status": "completed", "cleanup": "verified",
+            "error": {"code": "RuntimeError", "stage": "Running", "message": "m"}});
+        for code in [
+            Code::CleanupFailed,
+            Code::VerificationFailed,
+            Code::ResourceLimitExceeded,
+        ] {
+            let r = failure(code, run.clone(), false);
+            assert_eq!(
+                text(&r),
+                format!(
+                    "{}\nerror: RuntimeError at Running: m\ncleanup: verified",
+                    result::message(code)
+                )
+            );
+        }
+        // structuredContent keeps the core's message exactly, and nothing else of the result changes.
+        let raw = "x\ny\u{1}";
+        let r = present(&failed(error(json!(raw)), "verified"));
+        let structured = r.structured_content.as_ref().unwrap();
+        assert_eq!(structured["codemode"]["run"]["error"]["message"], raw);
+        assert_eq!(structured["codemode"]["error"], "RuntimeError");
+        assert_eq!(r.is_error, Some(true));
+        assert!(r.meta.as_ref().unwrap().contains_key(ORIGIN_KEY));
+        // A Gateway-owned result with no run object keeps its fixed text, and a completed run is unchanged.
+        assert_eq!(
+            text(&gateway(Code::Busy, false)),
+            result::message(Code::Busy)
+        );
+        let done = json!({"run_id": "0123456789abcdef0123456789abcdef", "status": "completed",
+            "output": {"value": 2, "content": []}, "cleanup": "verified", "calls": []});
+        let r = present(&done);
+        assert_eq!(r.is_error, None);
+        assert_eq!(text(&r), "2");
+    }
 
     /// The work deadline governs preparation: a prepared result found past it is a Timeout that keeps the received
     /// state, unless a tools change or a cap trip (which rank above it) already applies.

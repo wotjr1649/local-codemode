@@ -1119,7 +1119,7 @@
           "content": [
             {
               "type": "text",
-              "text": "The arguments do not match the tool's input rules."
+              "text": "The arguments do not match the tool's input rules.\nerror: InvalidRequest at Validated: code over 64 KiB\ncleanup: unknown"
             }
           ],
           "isError": true,
@@ -1156,7 +1156,7 @@
           "content": [
             {
               "type": "text",
-              "text": "A required isolation capability is missing on this system."
+              "text": "A required isolation capability is missing on this system.\nerror: MissingCapability at Probed: missing capability\ncleanup: unknown"
             }
           ],
           "isError": true,
@@ -1189,7 +1189,7 @@
           "content": [
             {
               "type": "text",
-              "text": "The request did not finish within its deadline."
+              "text": "The request did not finish within its deadline.\ncleanup: verified"
             }
           ],
           "isError": true,
@@ -1217,7 +1217,7 @@
           "content": [
             {
               "type": "text",
-              "text": "The run was cancelled."
+              "text": "The run was cancelled.\ncleanup: verified"
             }
           ],
           "isError": true,
@@ -1245,7 +1245,7 @@
           "content": [
             {
               "type": "text",
-              "text": "The script failed with a runtime error."
+              "text": "The script failed with a runtime error.\nerror: RuntimeError at Running: Error: synthetic\ncleanup: verified"
             }
           ],
           "isError": true,
@@ -1278,7 +1278,7 @@
           "content": [
             {
               "type": "text",
-              "text": "The Worker ended before the run finished."
+              "text": "The Worker ended before the run finished.\nerror: WorkerTerminated at Running: worker exit\ncleanup: verified"
             }
           ],
           "isError": true,
@@ -1311,7 +1311,7 @@
           "content": [
             {
               "type": "text",
-              "text": "Cleanup after the run could not be verified; later runs are refused until the owner recovers."
+              "text": "Cleanup after the run could not be verified; later runs are refused until the owner recovers.\nerror: CleanupFailed at Reaped: reap not verified\ncleanup: failed"
             }
           ],
           "isError": true,
@@ -1344,7 +1344,7 @@
           "content": [
             {
               "type": "text",
-              "text": "The request exceeded a Gateway resource limit."
+              "text": "The request exceeded a Gateway resource limit.\nerror: ResourceLimitExceeded at Running: bridge\ncleanup: verified"
             }
           ],
           "isError": true,
@@ -1381,7 +1381,7 @@
           "content": [
             {
               "type": "text",
-              "text": "The request exceeded a Gateway resource limit."
+              "text": "The request exceeded a Gateway resource limit.\ncleanup: verified"
             }
           ],
           "isError": true,

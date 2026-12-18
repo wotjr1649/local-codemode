@@ -197,6 +197,11 @@ values the spec left open; they are now fixed for these vectors.
    MetadataChanged "The tool list changed during the request; list the tools again."; ServerUnavailable "The tool server
    is unavailable."; ProtocolError "The tool server broke the protocol."; DownstreamError "The tool server returned an
    error."; UnsupportedFeature "The Gateway does not support this feature."
+   A failed `run_code` result that carries a `run` object (P3-9) keeps the fixed message of its code on the first line and
+   adds `error: <code> at <stage>: <message>` (left out without `run.error`; `: <message>` left out when empty) and
+   `cleanup: <cleanup>` from the core's report, one line each, joined by a newline with none at the end. Each value is
+   sanitized as in item 7 and each newline, U+2028 and U+2029 becomes a space. A Gateway result with no `run` object keeps
+   the fixed message alone.
 5. The text block holding G application JSON: compact JSON, object keys in lexicographic order, no whitespace; this
    string is compared exactly.
 6. H tools/list order: synth's downstream order.
@@ -270,11 +275,11 @@ fails if any vector file is missing, extra or differs from this list.
 
 | Vector | SHA-256 |
 |---|---|
-| `2025-11-25/g-discovery.json` | `3c2a0796768e2198153704e9d40c68e7f25c343e011a6a568dfe8a9b9dafe657` |
+| `2025-11-25/g-discovery.json` | `89ccfb061882552069be1dedb5c1749a995cb4dae649a04e52f8b757cbea7452` |
 | `2025-11-25/g-display-and-closed.json` | `793978d33836979106b5230fb23dea6fbbe6da17a97b41a9fb7b05d4b14c37ac` |
-| `2025-11-25/g-no-servers.json` | `59d47eee9fe9e83a44f16c1c955e695ce4859012b72c12487c4fb9d2bc814874` |
-| `2025-11-25/g-run-code-legacy-synth.json` | `652953024cc2e09fc3eb1907300292958a94fa0c87b72e63fbdff292c433e653` |
-| `2025-11-25/g-run-code.json` | `965271d562ced3755d6a0f103172b1eadac2b2ba411d3f4b54876423344ab197` |
+| `2025-11-25/g-no-servers.json` | `a903ffa9ef9b828052b75cd6adca890b2a546693dac3505a59ae1024a83345ea` |
+| `2025-11-25/g-run-code-legacy-synth.json` | `2cddf20bb90c6e1e4d95f84632fce7fa79119886812b69cd804faead6f880c42` |
+| `2025-11-25/g-run-code.json` | `20fbf44cba0d44740852d8f3c63c13a31f37371776ab574a4161b2d49701006d` |
 | `2025-11-25/h-deadline-and-list-changed.json` | `4659a38496529725d11de0227eabceef221b640036c22727fec02bb1ad2bdc9e` |
 | `2025-11-25/h-legacy-synth.json` | `e581b36800f3cdad1b95ef8a4964467c1a5afc95a3f46220b8084d5e23e0c04e` |
 | `2025-11-25/h-modern-synth.json` | `f66e4c425adfc5e7d48b6aeaaa24f6548b239826cc6a70322acbafc1a680e54f` |
@@ -284,8 +289,8 @@ fails if any vector file is missing, extra or differs from this list.
 | `2025-11-25/initialize-proposes-2026.json` | `c37458ad8fa105a27310999b85c6d2ffe1c7d230a0cef2df117b22214259ae7e` |
 | `2025-11-25/initialize-third-revision.json` | `71e9e98c671cc0df3fc7ac5853839ca6d1edc47b33946383147b25d3e028bebe` |
 | `2026-07-28/g-list-downstream-error.json` | `9ece778fe433b6092d1792b365a0d26c83678d3bb4d6dae80a48d51a6c2ad100` |
-| `2026-07-28/g-run-code-legacy-synth.json` | `2d491df34dd3fa90716d3b4377a04bd6958283058e18eff96c07a731da2163bc` |
-| `2026-07-28/g-run-code.json` | `23446d98336af4b7190b0128196a0cbf551e1a7ece3d0b3622f419179399bce5` |
+| `2026-07-28/g-run-code-legacy-synth.json` | `ab27746374347686631038fa9cc60817fcef5e14a5082a4ae940c25b1bbe67fe` |
+| `2026-07-28/g-run-code.json` | `e116e2eadf40e70df8f12ababd590770814f75662371c7e062cdbad887b590a7` |
 | `2026-07-28/h-admission-and-cancel.json` | `6f5dc2c8214fec08d626073814802cf7850bb998436f1afed32019ef2df022b7` |
 | `2026-07-28/h-child-job-membership.json` | `d602bb9dd87e597156f06a1bf8099d9ccba2bec7cb3ef465449eb99f6db50e42` |
 | `2026-07-28/h-empty-allow.json` | `61aa32c102f484febba64ebad992dd70352e822d088ecbe3be716a3f5f5a7caa` |

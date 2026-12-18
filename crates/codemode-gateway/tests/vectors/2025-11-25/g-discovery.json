@@ -648,7 +648,7 @@
           "content": [
             {
               "type": "text",
-              "text": "The arguments do not match the tool's input rules."
+              "text": "The arguments do not match the tool's input rules.\nerror: InvalidRequest at Validated: announced pair repeated\ncleanup: unknown"
             }
           ],
           "isError": true,

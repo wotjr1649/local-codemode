@@ -852,10 +852,17 @@ Values are those of [§3](#3-budgets), [ipc-protocol §3](ipc-protocol.md#3-p0-l
 - Completed with cleanup `verified`: `isError` absent; `structuredContent` = `{"value": <output.value>, "codemode":
   {"run": run}}`; `content` = output.content when it is non-empty (§11.5 explicit form), else one text block holding
   output.value as compact JSON; `_meta` = the Gateway origin key.
-- Every other ExecutionResult: `isError: true`; one text block with the fixed message of the code;
-  `structuredContent` = `{"codemode": {"error": <code>, "run": run}}`; `_meta` = the origin key. The code is
-  `error.code` when present, else `Timeout` for `timed_out` and `Cancelled` for `cancelled`. No output is shown on
-  failure ([ipc-protocol §4](ipc-protocol.md#4-message-bodies-and-correlation)).
+- Every other ExecutionResult: `isError: true`; one text block of up to three lines, `<fixed message of the code>`,
+  `error: <code> at <stage>: <message>` and `cleanup: <cleanup>`, joined by a newline with none at the end, where
+  `<code>`, `<stage>`, `<message>` and `<cleanup>` are `run.error` and `run.cleanup` as the core reported them: the
+  `error:` line is left out without `run.error` and `: <message>` when it is empty, and each value goes through the
+  existing `sanitize` (control characters removed, 1,024 characters at most, §11.7) and has each newline, U+2028 and
+  U+2029 replaced by a space, so a script cannot add or imitate a line. The first line is the Gateway's verdict and the
+  other two are the core's report, which the Gateway does not rewrite (a Gateway override such as `CleanupFailed` can
+  sit above `cleanup: verified`). The message is script-controlled text, untrusted data for the Host's model. A Gateway
+  result with no `run` object keeps the fixed message alone. `structuredContent` = `{"codemode": {"error": <code>,
+  "run": run}}`; `_meta` = the origin key. The code is `error.code` when present, else `Timeout` for `timed_out` and
+  `Cancelled` for `cancelled`. No output is shown on failure ([ipc-protocol §4](ipc-protocol.md#4-message-bodies-and-correlation)).
 - Gateway-owned limit detail: a Gateway result with `ResourceLimitExceeded` carries `codemode.limit` =
   `{kind, observed}` with exactly those two fields, `kind` from the Gateway rows of §11.4 and `observed` a JSON integer
   `0..2^53-1`. It is the Gateway's field, separate from the core's `run.error`, which it never sets or overwrites. It
