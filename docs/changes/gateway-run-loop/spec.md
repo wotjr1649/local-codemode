@@ -17,7 +17,11 @@ Make the four fixes of the [intent](intent.md) and nothing else. Line references
   stopped the run, that is `ctl.stop` is set or the guard's first accepted end cause is `EndCause::User` or
   `EndCause::Session` (the causes `RunCtl::stop` itself maps, `run.rs:333-337`), and `Code::VerificationFailed`
   otherwise. `start_checked` has already terminated any core it created, so nothing else changes. `StartError::Job`
-  is unchanged.
+  is unchanged. The existing `send_order` test in `crates/codemode-gateway/tests/authorization.rs` (case `BeforeStart`,
+  the stop recorded before the start) asserted `VerificationFailed`; its expectation changes to `Cancelled` for all four
+  rows (policy v1 and v2, both Host revisions), consistent with [gateway §11.10](../../specs/gateway.md#1110-lifecycle-stop-causes-and-the-run-lock)
+  (user stop: `cancelled`). Its zero-core-start and empty-adapter checks stay, and the failure message text may be
+  adjusted to match. No other assertion of that file changes. Earlier `send_order` results do not carry over to the four BeforeStart rows.
 - **G4 Mechanical hold.** Add `#[ignore = "held under B-4 (conformance 8.3.1)"]` to exactly these selectors in
   `run.rs`: `controls_b4_pipes_v2_synth_delayed_read`, `controls_b4_pipes_v2_synth_reader_closed`,
   `controls_b4_pipes_synth_reader_closed_before_the_line_is_read`,

@@ -10,7 +10,8 @@ commit or push authority.
 
 1. These three drafts; check links, language and privacy. 2. Owner approval of the design. 3. Later, on owner
 authority, in this order: G4 marker and the §8.3.1 edit; each of G1 to G3 as its failing test, then its fix. Files:
-`crates/codemode-gateway/src/run.rs`, `crates/codemode-gateway/src/server.rs`, `docs/specs/conformance.md`.
+`crates/codemode-gateway/src/run.rs`, `crates/codemode-gateway/src/server.rs`, `crates/codemode-gateway/tests/authorization.rs`
+(only the `send_order` `BeforeStart` expectation of G3), `docs/specs/conformance.md`.
 
 ## Git
 
