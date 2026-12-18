@@ -42,14 +42,12 @@ listed in the [plan](plan.md) *Decided*, and approved with the design: additive 
 crates with bundled roots, an object-rooted schema check, no Gateway provenance key, owner attestation for duplicate registration, `doctor` never connecting, and a fixed
 closed header list. This change contains no O/Native/G/H comparison trial.
 
-## Open questions
+## Owner decisions
 
-Two owner decisions remain; the [spec](spec.md) is written under the recommended option of each.
+Decided by the owner on 2026-12-18; the [spec](spec.md) is written under both.
 
-| # | Question | Options (recommended first) |
-|---|---|---|
-| Q1 | Accept 2025-11-25 on the Learn leg? It narrows the dual-era rule of [product §4](../../specs/product.md#4-mcp-version-principles) and [D-10](../../specs/decisions.md#d-10) for this leg. | **(a) No: 2026-07-28 only; any other era is a refusal before any tool traffic.** The endpoint moved to 2026-07-28 on 2026-12-15, the legacy leg adds session state, `initialize`, GET and DELETE to the closed set, and older-client behavior is undocumented. (b) Yes, a measured subset; needs a larger closed set and a session-expiry design. |
-| Q4 | When does the comparison's G column (G `run_code` calling Learn) happen? `run_code` runs only compiled fixtures, so a G call needs three new fixtures, a core change and a regate. | **(a) In a later change; here Learn grants are valid in H profiles only and G cannot call Learn.** (b) Add the fixtures, core change and regate to this change. |
+- Q1: the Learn leg accepts 2026-07-28 only; any other era is a refusal before any tool traffic. This narrows the dual-era rule of [product §4](../../specs/product.md#4-mcp-version-principles) and [D-10](../../specs/decisions.md#d-10) for this leg only.
+- Q4: the comparison's G column (G `run_code` calling Learn) is a later change. Here Learn grants are valid in H profiles only and G cannot call Learn; no core change and no regate.
 
 ## Acceptance criteria
 
@@ -68,5 +66,5 @@ Out of scope: any real endpoint, DNS or TLS contact; the O/Native/G/H comparison
 OAuth, `microsoft_code_sample_search`, `subscriptions/listen`, resources, prompts, other servers; a response cache; Host settings;
 the core, Worker and `sanitize` (no remote text enters a definition, see the spec).
 
-Needs separate owner authority: design approval (with Q1 and Q4); the dependency review result before `cargo fetch` and again before the first build;
+Needs separate owner authority: design approval; the dependency review result before `cargo fetch` and again before the first build;
 Build; commit and push; and the live connection. This change grants none of them.

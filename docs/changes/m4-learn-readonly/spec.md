@@ -4,7 +4,7 @@ Status: draft
 ## Goal
 
 Define the smallest complete M4 of the [intent](intent.md): one remote downstream, a closed request set, and synthetic proof only. The rules
-assume the recommended option of the two open questions (Q1, Q4); the other choices are folded in as decided positions (plan, *Decided*). Section numbers
+follow the owner's decisions Q1 and Q4 (intent); the other choices are folded in as decided positions (plan, *Decided*). Section numbers
 are of [gateway](../../specs/gateway.md). Code references are to base `3595ee8`.
 
 ## Rules
