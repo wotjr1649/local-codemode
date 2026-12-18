@@ -11779,6 +11779,11 @@ mod relay_order {
                     move || parked.get() == Fate::Parked,
                 )
                 .await;
+                let flush = core.tally.clone();
+                pipe_wait("the result's flush observation is held", move || {
+                    flush.lock().unwrap().held >= 1
+                })
+                .await;
                 let (frames, used, total) = core.taking.frames();
                 assert_eq!(kinds(&frames), ["run", "tool_result"], "{label}");
                 assert_eq!(used, total, "{label}: no partial frame");

@@ -278,8 +278,6 @@ enum Done {
     Reply,
     /// The guard no longer wants the request: nothing was written, nothing is reported, the connection is dropped.
     Abort,
-    /// A line the guard must classify was handed over; nothing more is read or sent.
-    Stop,
 }
 
 struct Peer {
@@ -368,7 +366,6 @@ impl Peer {
     fn finish(&self, req: &Request, done: Result<Done, Fail>) -> bool {
         match done {
             Ok(Done::Reply | Done::Abort) => true,
-            Ok(Done::Stop) => false,
             // A failed `server/discover` leaves no negotiated binding: the start ends with the binding.
             Err(Fail::Io) if req.method == DISCOVER => {
                 self.report.close(SynthClose::Transport);
@@ -443,10 +440,6 @@ async fn exchange(
                     hand(raw).await?;
                     Ok(Done::Reply)
                 }
-                Kind::Unparsable => {
-                    hand(raw).await?;
-                    Ok(Done::Stop)
-                }
                 _ => Err(Fail::Violation),
             }
         }
@@ -459,10 +452,6 @@ async fn exchange(
                         Kind::Final => {
                             hand(event).await?;
                             return Ok(Done::Reply);
-                        }
-                        Kind::Unparsable => {
-                            hand(event).await?;
-                            return Ok(Done::Stop);
                         }
                         Kind::Bad => return Err(Fail::Violation),
                     }
@@ -490,15 +479,14 @@ fn to_line(mut raw: Vec<u8>) -> Vec<u8> {
 enum Kind {
     Notification,
     Final,
-    /// A server request, another id, or not an object: the operation ends and the binding closes.
+    /// Not JSON (invalid UTF-8 included), a server request, another id, or not an object: the operation ends and
+    /// the binding closes, and nothing is handed to the guard.
     Bad,
-    /// Not JSON: handed over unvalidated, so the guard classifies and closes.
-    Unparsable,
 }
 
 fn kind(raw: &[u8], id: &Value) -> Kind {
     let Ok(value) = serde_json::from_slice::<Value>(raw) else {
-        return Kind::Unparsable;
+        return Kind::Bad;
     };
     let Some(obj) = value.as_object() else {
         return Kind::Bad;
@@ -739,7 +727,7 @@ impl Body {
 }
 
 /// Server-sent events: only `data` fields count; `id`, `event`, `retry` and comments are discarded. An event is
-/// its data lines joined by a space; one event is at most [`LINE_CAP`] bytes.
+/// its data lines joined by LF, and an event with no data is not dispatched; one event is at most [`LINE_CAP`] bytes.
 #[derive(Default)]
 struct Sse {
     line: Vec<u8>,
@@ -767,8 +755,10 @@ impl Sse {
             }
             let line = std::mem::take(&mut self.line);
             if line.is_empty() {
-                if std::mem::take(&mut self.has_data) {
-                    events.push(std::mem::take(&mut self.data));
+                self.has_data = false;
+                let data = std::mem::take(&mut self.data);
+                if !data.is_empty() {
+                    events.push(data);
                 }
                 continue;
             }
@@ -778,7 +768,7 @@ impl Sse {
             };
             if field == b"data" {
                 if self.has_data {
-                    self.data.push(b' ');
+                    self.data.push(b'\n');
                 }
                 self.has_data = true;
                 self.data
@@ -830,15 +820,20 @@ fn provider() -> rustls::crypto::CryptoProvider {
     rustls::crypto::ring::default_provider()
 }
 
+/// The roots `tls_config` trusts: the locked webpki-roots anchors.
+pub(crate) fn root_store() -> rustls::RootCertStore {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    roots
+}
+
 /// TLS 1.3 only, the pinned root set, the compiled name, no client authentication, no ALPN, no resumption and no
 /// early data.
 pub(crate) fn tls_config() -> io::Result<Arc<rustls::ClientConfig>> {
-    let mut roots = rustls::RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(provider()))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(io::Error::other)?
-        .with_root_certificates(roots)
+        .with_root_certificates(root_store())
         .with_no_client_auth();
     config.resumption = rustls::client::Resumption::disabled();
     config.alpn_protocols = Vec::new();
@@ -1508,6 +1503,70 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_priming_event_before_the_reply_changes_nothing() {
+        let events = format!(
+            "id: 1\r\nretry: 5\r\ndata:\r\n\r\nid: 2\r\n\r\ndata\r\n\r\ndata: {}\r\n\r\n",
+            result(1)
+        );
+        let mut rig = rig(vec![
+            Script::Reply(sse_reply(&events)),
+            Script::Reply(json_reply(&result(2))),
+        ]);
+        rig.send(&list(1)).await;
+        assert_eq!(
+            rig.line().await,
+            Some(format!("{}\n", result(1))),
+            "only the reply is handed over"
+        );
+        assert_eq!(rig.line().await, None);
+        assert_eq!(rig.rec.events(), ["started 1"], "the binding stays open");
+        rig.send(&list(2)).await;
+        assert_eq!(rig.line().await, Some(format!("{}\n", result(2))));
+        assert_eq!(rig.dials(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_json_body_that_does_not_parse_is_a_violation_and_never_repaired() {
+        let bodies: [(&str, Vec<u8>); 2] = [
+            (
+                "raw LF inside a string",
+                b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"a\":\"x\ny\"}}".to_vec(),
+            ),
+            (
+                "invalid UTF-8",
+                b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"a\":\"\xff\"}}".to_vec(),
+            ),
+        ];
+        for (name, body) in bodies {
+            let len = format!("Content-Length: {}", body.len());
+            let mut rig = rig(vec![Script::Reply(http(
+                "200 OK",
+                &["Content-Type: application/json", &len],
+                &body,
+            ))]);
+            rig.send(&list(1)).await;
+            assert_eq!(rig.line().await, None, "{name}: nothing reaches the guard");
+            assert_eq!(
+                close_events(&rig),
+                ["started 1", "close Transport"],
+                "{name}"
+            );
+            assert_eq!(rig.dials(), 1, "{name}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_event_split_inside_a_string_is_a_violation_and_never_repaired() {
+        let events =
+            "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"a\":\"x\r\ndata: y\"}}\r\n\r\n";
+        let mut rig = rig(vec![Script::Reply(sse_reply(events))]);
+        rig.send(&list(1)).await;
+        assert_eq!(rig.line().await, None, "nothing reaches the guard");
+        assert_eq!(close_events(&rig), ["started 1", "close Transport"]);
+        assert_eq!(rig.dials(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_connect_failure_ends_only_its_request_and_a_discover_failure_ends_the_binding() {
         let mut rig = rig(vec![Script::Refuse, Script::Reply(json_reply(&result(2)))]);
         rig.send(&list(1)).await;
@@ -1982,17 +2041,26 @@ mod tests {
         ] {
             assert_eq!(get(kind), None, "{what}");
         }
-        // No key log and no client authentication.
+        // The configuration itself: early data off, SNI on, no ALPN, resumption disabled, no key log, no client
+        // authentication.
         let config = tls_config().unwrap();
-        assert!(!config.key_log.will_log("CLIENT_RANDOM"));
-        assert!(!config.client_auth_cert_resolver.has_certs());
+        assert!(!config.enable_early_data, "early data");
+        assert!(config.enable_sni, "sni");
+        assert!(config.alpn_protocols.is_empty(), "alpn");
+        assert_eq!(
+            format!("{:?}", config.resumption),
+            format!("{:?}", rustls::client::Resumption::disabled()),
+            "resumption"
+        );
+        assert!(!config.key_log.will_log("CLIENT_RANDOM"), "key log");
+        assert!(!config.client_auth_cert_resolver.has_certs(), "client auth");
         // A drift detector of the locked webpki-roots crate: its count and hash are what the lock gave when this
         // test was written, not independently reviewed values.
-        let roots = webpki_roots::TLS_SERVER_ROOTS;
+        let roots = root_store().roots;
         let suite = rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256;
         let hash = suite.tls13().unwrap().common.hash_provider;
         let mut all = Vec::new();
-        for anchor in roots {
+        for anchor in &roots {
             for part in [
                 anchor.subject.as_ref(),
                 anchor.subject_public_key_info.as_ref(),

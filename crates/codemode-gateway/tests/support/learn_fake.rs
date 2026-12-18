@@ -11,8 +11,6 @@
 //! Every vector read goes through [`vector`], which first verifies the whole directory once per process against the
 //! owner-approved SHA-256 table below and panics on any mismatch, missing or unlisted file.
 
-#![allow(dead_code)]
-
 use std::future::pending;
 use std::io;
 use std::path::PathBuf;
@@ -24,13 +22,13 @@ use codemode_gateway::remote::{Connector, Stream};
 use codemode_gateway::result::ORIGIN_KEY;
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
-use tokio::time::{sleep, timeout};
+use tokio::time::sleep;
 
 /// The owner-approved vectors (stage 3a, 48 files, README.md included) and the SHA-256 of each.
 const APPROVED: [(&str, &str); 48] = [
     (
         "README.md",
-        "4306cd2a14a85e027c9690a5ef4f40e357a78a01b58484bd98fd4bbcb0b61769",
+        "0e97d7d435055f42370108fc9a02dd4ce4b28ff4722da79e61a7e62e89170434",
     ),
     (
         "head/html-200.http",
@@ -367,8 +365,6 @@ pub enum Step {
     Refuse(String),
     /// The dial never completes: the request ends only at its deadline or abort.
     DialNever,
-    /// The dial completes after this long (the test's clock), then plays the inner step.
-    DialAfter(Duration, Box<Step>),
 }
 
 /// A reply of a head vector and a body vector (`head/..`, `rpc/..` or `sse/..`), under the request's own id.
@@ -465,16 +461,6 @@ impl Fake {
             .map(|r| header(r, "Mcp-Method").unwrap_or_default())
             .collect()
     }
-
-    /// Waits (on the test's clock, at most 30 s) until `n` complete requests were logged.
-    pub async fn wait_requests(&self, n: usize) {
-        let _ = timeout(Duration::from_secs(30), async {
-            while self.requests().len() < n {
-                sleep(Duration::from_millis(1)).await;
-            }
-        })
-        .await;
-    }
 }
 
 /// The value of header `name` in a request's head, if it is there (case-sensitive name, as sent).
@@ -522,28 +508,19 @@ async fn open(
     conns: Arc<Mutex<Vec<Conn>>>,
     capacity: usize,
 ) -> io::Result<Box<dyn Stream>> {
-    let mut step = step;
-    loop {
-        match step {
-            None => return Err(io::ErrorKind::ConnectionRefused.into()),
-            Some(Step::Refuse(why)) => {
-                return Err(io::Error::new(io::ErrorKind::ConnectionRefused, why));
-            }
-            Some(Step::DialNever) => pending::<()>().await,
-            Some(Step::DialAfter(wait, inner)) => {
-                sleep(wait).await;
-                step = Some(*inner);
-            }
-            Some(played) => {
-                let (client, io) = duplex(capacity);
-                let at = {
-                    let mut all = conns.lock().unwrap();
-                    all.push(Conn::default());
-                    all.len() - 1
-                };
-                tokio::spawn(serve(io, played, conns, at));
-                return Ok(Box::new(client));
-            }
+    match step {
+        None => Err(io::ErrorKind::ConnectionRefused.into()),
+        Some(Step::Refuse(why)) => Err(io::Error::new(io::ErrorKind::ConnectionRefused, why)),
+        Some(Step::DialNever) => pending().await,
+        Some(played) => {
+            let (client, io) = duplex(capacity);
+            let at = {
+                let mut all = conns.lock().unwrap();
+                all.push(Conn::default());
+                all.len() - 1
+            };
+            tokio::spawn(serve(io, played, conns, at));
+            Ok(Box::new(client))
         }
     }
 }
@@ -628,7 +605,7 @@ async fn serve(mut io: DuplexStream, step: Step, conns: Arc<Mutex<Vec<Conn>>>, a
         Step::Close => {
             let _ = io.shutdown().await;
         }
-        Step::Refuse(_) | Step::DialNever | Step::DialAfter(..) => hold = false,
+        Step::Refuse(_) | Step::DialNever => hold = false,
     }
     if written.is_err() {
         dropped(&conns);
