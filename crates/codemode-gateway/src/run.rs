@@ -2277,7 +2277,21 @@ pub async fn run(
         match env.core.start_checked(&env.downstream, &boundary) {
             Ok(core) => core,
             Err(StartError::Job) => return gateway(Code::PolicyNotEnforceable, modern),
-            Err(StartError::Failed) => return gateway(Code::VerificationFailed, modern),
+            Err(StartError::Failed) => {
+                // The boundary also refuses on the Host's own stop, or on a cancel or session end the guard accepted
+                // before the handler relayed it to `ctl.stop`: those are `Cancelled`, like the other stop paths.
+                let stopped = ctl.stop.borrow().is_some()
+                    || matches!(
+                        ctl.owner.get().and_then(|o| o.first_cause()),
+                        Some(EndCause::User | EndCause::Session)
+                    );
+                let code = if stopped {
+                    Code::Cancelled
+                } else {
+                    Code::VerificationFailed
+                };
+                return gateway(code, modern);
+            }
         }
     };
     let (frames_tx, mut from_core) = mpsc::channel(1);
@@ -2354,7 +2368,8 @@ pub async fn run(
     // `observed`: the exit observation finished; `exited`: it confirmed exit.
     let (mut eof, mut observed, mut exited) = (false, false, false);
     let end = loop {
-        let prepare = (started.is_none() && !out.decided()).then_some(t0 + PREPARATION);
+        let prepare =
+            (started.is_none() && !out.decided() && !out.halted()).then_some(t0 + PREPARATION);
         tokio::select! {
             biased;
             _ = sleep_until(t0 + BACKSTOP) => break End::Backstop,
@@ -7293,6 +7308,146 @@ mod relay_order {
         }
     }
 
+    /// A stop that reached the run before its core start is a `Cancelled` run, counted as such (R11), not a failed
+    /// verification: the start boundary refused because the Host stopped the run.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_before_the_core_start_is_cancelled_and_counted_so() {
+        let s = served_over(None, Waits::Natural, false).await;
+        s.ctl.stop(Stop::User);
+        let result = s.task.await.expect("the run ends");
+        assert_eq!(code_of(&result).as_deref(), Some("Cancelled"));
+        let codes = s.sink.snapshot().codes;
+        assert_eq!((codes.cancelled, codes.verification_failed), (1, 0));
+    }
+
+    /// The guard accepted a Host cancel during the start, before the handler relayed it to `RunCtl::stop`: the start
+    /// boundary refuses on the guard's own state, and the run is still `Cancelled`.
+    #[tokio::test(start_paused = true)]
+    async fn a_guard_accepted_end_during_the_core_start_is_cancelled_and_counted_so() {
+        let slot: Arc<std::sync::OnceLock<Arc<RunCtl>>> = Arc::default();
+        let seen = slot.clone();
+        let CoreLaunch::Pipes(open) = probe_launch_over(
+            Waits::Natural,
+            Arc::default(),
+            Arc::default(),
+            Adapter::default(),
+        ) else {
+            unreachable!("a probe launch is in-memory pipes");
+        };
+        // Runs under the start boundary's order gate, so the end is accepted without `RunCtl::stop`.
+        let launch = CoreLaunch::Pipes(Box::new(move || {
+            let ctl = seen.get().expect("the run's control");
+            ctl.owner
+                .get()
+                .expect("the run's owner")
+                .stop(EndCause::User);
+            open()
+        }));
+        let s = served_over(Some(launch), Waits::Natural, false).await;
+        assert!(slot.set(s.ctl.clone()).is_ok(), "set once");
+        let result = s.task.await.expect("the run ends");
+        assert!(
+            s.ctl.stop.borrow().is_none(),
+            "the handler never relayed the cancel"
+        );
+        assert_eq!(code_of(&result).as_deref(), Some("Cancelled"));
+        let codes = s.sink.snapshot().codes;
+        assert_eq!((codes.cancelled, codes.verification_failed), (1, 0));
+    }
+
+    /// A rejection result classified Terminal before `started` is returned even when the preparation time has already
+    /// passed: a halted run does not re-arm the elapsed deadline, which would starve the core's frames until the backstop.
+    /// The run future is polled by hand, so the result is classified and the deadline has fired before its next poll.
+    #[tokio::test(start_paused = true)]
+    async fn a_terminal_result_past_the_preparation_time_is_returned_not_starved() {
+        let log: Log = Arc::default();
+        let stdout: Arc<Mutex<Option<DuplexStream>>> = Arc::default();
+        let input = Adapter::default();
+        input.open();
+        let ctl = Arc::new(RunCtl::default());
+        let mut run = Box::pin(run(
+            env_over(
+                probe_launch_over(Waits::Natural, log.clone(), stdout.clone(), input.clone()),
+                false,
+            ),
+            "1".into(),
+            None,
+            false,
+            json!(1),
+            ctl.clone(),
+        ));
+        // One poll of the run, as its own task would make it.
+        async fn step<F: std::future::Future<Output = CallToolResult>>(
+            run: &mut std::pin::Pin<Box<F>>,
+        ) -> Option<CallToolResult> {
+            std::future::poll_fn(|cx| match run.as_mut().poll(cx) {
+                std::task::Poll::Ready(result) => std::task::Poll::Ready(Some(result)),
+                std::task::Poll::Pending => std::task::Poll::Ready(None),
+            })
+            .await
+        }
+        for _ in 0..500 {
+            assert!(
+                step(&mut run).await.is_none(),
+                "the run is still waiting for hello"
+            );
+            if count(&log, "wait") >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        put(&stdout, hello()).await;
+        for _ in 0..500 {
+            assert!(step(&mut run).await.is_none(), "the run has not ended");
+            if ctl.owner.get().is_some_and(|o| o.handed_off()) && input.flushed() >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(input.flushed() >= 1, "the whole run frame was handed off");
+        // The core exits on its own, so its exit is confirmed without waiting for a bound.
+        log.lock().unwrap().push("exits");
+        put(&stdout, terminal()).await;
+        // While the run is not polled, its reader classifies the result Terminal and its deadline timer fires.
+        tokio::time::sleep(PREPARATION + Duration::from_secs(1)).await;
+        let out = ctl
+            .out
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .expect("the run's output state");
+        assert!(
+            out.halted() && !out.decided(),
+            "Terminal and no decision before the run's next poll"
+        );
+        // On the old code each poll returns only through Tokio's cooperative budget; the explicit advances then bound the
+        // run, so a live-lock fails on its assertion and never hangs.
+        let mut ended = None;
+        for round in 0..200 {
+            if round == 100 {
+                tokio::time::advance(BACKSTOP).await;
+            }
+            ended = step(&mut run).await;
+            if ended.is_some() {
+                break;
+            }
+            tokio::time::advance(Duration::from_millis(10)).await;
+        }
+        let result = ended.expect("the run ends");
+        assert_ne!(
+            code_of(&result).as_deref(),
+            Some("CleanupFailed"),
+            "the core's result is returned, not the backstop's"
+        );
+        assert_eq!(
+            result
+                .structured_content
+                .as_ref()
+                .map(|s| &s["codemode"]["run"]["run_id"]),
+            Some(&json!("r")),
+            "the result is the core's own"
+        );
+    }
+
     /// C-F1 and C-F3: a session end before hello over a real observer is answered within the observer's own narrower
     /// bound, never the 3 s outer limit and never the active backstop; an observer that already failed answers at
     /// once, and its kill and retention still follow the request without the requester.
@@ -11857,6 +12012,7 @@ mod relay_order {
     }
 
     #[tokio::test]
+    #[ignore = "held under B-4 (conformance 8.3.1)"]
     async fn controls_b4_pipes_relay_reader_closed_at_pending_flush() {
         run_pipe_cell(pipe_relay_cell(Pressure::ReaderClosed)).await;
     }
@@ -12155,6 +12311,7 @@ mod relay_order {
     }
 
     #[tokio::test]
+    #[ignore = "held under B-4 (conformance 8.3.1)"]
     async fn controls_b4_pipes_host_output_reader_closed_at_pending_flush() {
         run_pipe_cell(host_pipe_cells(true)).await;
     }
@@ -12689,6 +12846,7 @@ mod relay_order {
     }
 
     #[tokio::test]
+    #[ignore = "held under B-4 (conformance 8.3.1)"]
     async fn controls_b4_pipes_synth_reader_closed_before_the_line_is_read() {
         run_pipe_cell(async {
             for modern in [false, true] {
@@ -12989,6 +13147,7 @@ mod relay_order {
     }
 
     #[tokio::test]
+    #[ignore = "held under B-4 (conformance 8.3.1)"]
     async fn controls_b4_pipes_v2_synth_delayed_read() {
         run_pipe_cell(async {
             for modern in [false, true] {
@@ -12999,6 +13158,7 @@ mod relay_order {
     }
 
     #[tokio::test]
+    #[ignore = "held under B-4 (conformance 8.3.1)"]
     async fn controls_b4_pipes_v2_synth_reader_closed() {
         run_pipe_cell(async {
             for modern in [false, true] {

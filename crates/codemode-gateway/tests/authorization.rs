@@ -7853,8 +7853,8 @@ mod ordered {
         if matches!(case, Case::BeforeStart) {
             let r = d.join(Instant::now() + WITHIN).await?;
             need!(
-                failed_with(&r, "VerificationFailed", modern),
-                "the stopped run did not end as a refused start"
+                failed_with(&r, "Cancelled", modern),
+                "the stopped run did not end as a cancelled start"
             );
             need!(
                 cores.starts() == 0 && gate.adapter_len() == 0,
