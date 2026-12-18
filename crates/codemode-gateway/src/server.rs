@@ -608,8 +608,10 @@ impl Inner {
         match out {
             Some(Ok(out)) => Ok(out.into()),
             Some(Err(_)) => {
-                let mut out = result::gateway_result(Code::VerificationFailed, None);
+                let code = Code::VerificationFailed;
+                let mut out = result::gateway_result(code, None);
                 result::shape(&mut out, modern);
+                self.count(Some(code));
                 Ok(out.into())
             }
             // rmcp discards the response of a cancelled request.
@@ -1360,6 +1362,23 @@ mod tests {
         F: FnOnce(HostWire) -> Fut,
         Fut: std::future::Future<Output = ()>,
     {
+        session_over(mode, modern, calls, CoreLaunch::unavailable(), script)
+            .await
+            .0
+    }
+
+    /// As [session] over `launch`, also returning the session's final record.
+    async fn session_over<F, Fut>(
+        mode: Mode,
+        modern: bool,
+        calls: Arc<AtomicUsize>,
+        launch: CoreLaunch,
+        script: F,
+    ) -> (SessionEnd, Record)
+    where
+        F: FnOnce(HostWire) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
         let profile = Profile {
             mode,
             host: Host::Codex,
@@ -1381,7 +1400,7 @@ mod tests {
             modern,
             name: expected_client_name(Host::Codex),
         };
-        let ((end, _record, _), ()) = timeout(Duration::from_secs(300), async move {
+        let ((end, record, _), ()) = timeout(Duration::from_secs(300), async move {
             tokio::join!(
                 run(
                     registration,
@@ -1390,7 +1409,7 @@ mod tests {
                     HintResult::Unverified,
                     Arc::new(FakeJob(Ok(()))),
                     recipient(calls),
-                    CoreLaunch::unavailable(),
+                    launch,
                     None,
                     guard_in,
                     guard_out,
@@ -1401,7 +1420,39 @@ mod tests {
         })
         .await
         .expect("the session ends within the bound");
-        end
+        (end, record)
+    }
+
+    /// R11: a run task that panics answers `VerificationFailed` and counts it once, like every other result.
+    #[tokio::test(start_paused = true)]
+    async fn a_run_task_panic_is_counted_as_a_failed_verification() {
+        let (_, record) = session_over(
+            Mode::G,
+            false,
+            Arc::new(AtomicUsize::new(0)),
+            CoreLaunch::PanicsBeforeStart,
+            |mut host| async move {
+                host.ready().await;
+                let (r, _) = host
+                    .request(
+                        "tools/call",
+                        json!({"name": "run_code", "arguments": {"code": "1+1"}}),
+                    )
+                    .await;
+                assert_eq!(r["result"]["isError"], json!(true), "{r}");
+                assert_eq!(
+                    r["result"]["structuredContent"]["codemode"]["error"],
+                    json!("VerificationFailed"),
+                    "{r}"
+                );
+            },
+        )
+        .await;
+        let expected = crate::record::CodeCounts {
+            verification_failed: 1,
+            ..Default::default()
+        };
+        assert_eq!(record.codes, expected, "counted once, no other code");
     }
 
     /// B3B-F5, the handlers. The recipient answers in time; the check that prepares the reply for the Host then reads
