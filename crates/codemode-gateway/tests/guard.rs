@@ -1,21 +1,27 @@
 //! AC-5 guard rows: framing, the Host message-class table, admission, cancellation, the control window, output
 //! capacity and the synth-side classes. In-process over Tokio in-memory pipes; the test plays Host, rmcp and synth.
 
+use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use codemode_gateway::guard::RequestReceive;
 use codemode_gateway::guard::{
     Answer, HostGuard, INPUT_CAP, LINE_CAP, OUTPUT_QUEUE, OUTSIDE_QUEUE, REQUEST_MESSAGES,
     RESPONSE_CAP, Refusal, SCOPE_KEY, SessionEnd, SynthClose, SynthState, Violation, WAIT_LIMIT,
-    WAITING_SLOTS, control_well_formed, spawn_synth_guard, well_formed,
+    WAITING_SLOTS, WINDOW, WINDOW_MESSAGES, WRITE_DEADLINE, control_well_formed, spawn_synth_guard,
+    well_formed,
 };
 use serde_json::{Value, json};
 use tokio::io::{
     AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, DuplexStream, duplex,
 };
 use tokio::time::{Instant, sleep, timeout};
+
+#[path = "support/close.rs"]
+mod close;
 
 const BIG: usize = 4 * 1024 * 1024;
 
@@ -51,6 +57,16 @@ async fn silent<R: AsyncRead + Unpin>(r: &mut BufReader<R>) {
             .is_err(),
         "unexpected line: {line}"
     );
+}
+
+/// After the session ended the guard closes its input to rmcp: end of file, nothing buffered.
+async fn closed<R: AsyncRead + Unpin>(r: &mut BufReader<R>) {
+    let mut line = String::new();
+    let n = timeout(Duration::from_millis(300), r.read_line(&mut line))
+        .await
+        .expect("rmcp input was not closed")
+        .unwrap();
+    assert!(n == 0 && line.is_empty(), "unexpected line: {line}");
 }
 
 fn call(id: u64) -> Value {
@@ -337,7 +353,7 @@ async fn host_response_or_error_ends_the_session() {
         let mut h = host();
         send(&mut h.input, m).await;
         assert_eq!(end_of(&h).await, SessionEnd::HostResponse);
-        silent(&mut h.rmcp_in).await;
+        closed(&mut h.rmcp_in).await;
     }
 }
 
@@ -536,7 +552,8 @@ async fn cancels_for_waiting_active_delivered_and_repeated() {
     for id in 1..=3 {
         send(&mut h.input, call(id)).await;
     }
-    assert_eq!(recv(&mut h.rmcp_in).await["id"], json!(1));
+    let one = recv(&mut h.rmcp_in).await["id"].clone();
+    assert_eq!(one, json!(1));
     // Waiting: removed with no response and never passed on.
     send(&mut h.input, cancel(2)).await;
     silent(&mut h.output).await;
@@ -546,19 +563,20 @@ async fn cancels_for_waiting_active_delivered_and_repeated() {
     assert_eq!(recv(&mut h.rmcp_in).await, cancel(1));
     send(&mut h.input, cancel(1)).await;
     silent(&mut h.rmcp_in).await;
-    // rmcp writes nothing for a cancelled request; the handler's end frees the slot.
-    h.guard.handler_ended(&json!(1));
-    assert_eq!(recv(&mut h.rmcp_in).await["id"], json!(3));
+    // rmcp writes nothing for a cancelled request; the handler's end, under the id the SDK received, frees the slot.
+    h.guard.handler_ended(&one);
+    // From the first retirement of an unanswered request on, the SDK knows each request under an id of the guard's own.
+    let three = recv(&mut h.rmcp_in).await["id"].clone();
     // Delivered: a cancel after the response was written is a no-op.
-    send(&mut h.rmcp_out, response(&json!(3))).await;
+    send(&mut h.rmcp_out, response(&three)).await;
     assert_eq!(recv(&mut h.output).await["id"], json!(3));
     send(&mut h.input, cancel(3)).await;
     silent(&mut h.rmcp_in).await;
     // An uncancelled request is not freed by the handler signal alone.
     send(&mut h.input, call(4)).await;
     send(&mut h.input, call(5)).await;
-    assert_eq!(recv(&mut h.rmcp_in).await["id"], json!(4));
-    h.guard.handler_ended(&json!(4));
+    let four = recv(&mut h.rmcp_in).await["id"].clone();
+    h.guard.handler_ended(&four);
     silent(&mut h.rmcp_in).await;
     assert_eq!(h.guard.ended(), None);
 }
@@ -628,7 +646,7 @@ async fn control_window_messages_and_bytes() {
     )
     .await;
     assert_eq!(end_of(&h).await, SessionEnd::ControlWindow);
-    silent(&mut h.rmcp_in).await;
+    closed(&mut h.rmcp_in).await;
 
     // Repeated cancels count too.
     let mut h = host();
@@ -730,7 +748,7 @@ async fn malformed_control_is_refused_and_open_control_stays_bounded() {
     assert_eq!(h.guard.ended(), None);
     sent(&mut h, ping("over")).await;
     assert_eq!(end_of(&h).await, SessionEnd::ControlWindow);
-    silent(&mut h.rmcp_in).await;
+    closed(&mut h.rmcp_in).await;
     assert_eq!(h.guard.stats().invalid_calls.load(Ordering::Relaxed), 5);
 }
 
@@ -1261,20 +1279,86 @@ async fn a_call_keeps_room_for_its_cancel() {
     assert_eq!(r.room(), REQUEST_MESSAGES - 1);
 }
 
+/// An adapter that takes every byte offered at once and holds its flush until released: a line handed off whole
+/// whose flush is still pending.
+struct HeldFlush {
+    inner: DuplexStream,
+    held: Arc<AtomicBool>,
+    waker: Arc<std::sync::Mutex<Option<Waker>>>,
+}
+
+impl AsyncWrite for HeldFlush {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        *self.waker.lock().unwrap() = Some(cx.waker().clone());
+        if self.held.load(Ordering::SeqCst) {
+            return Poll::Pending;
+        }
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// A synth whose pipe is a [`HeldFlush`] over a buffer of `buf` bytes; the returned closure releases the flush.
+fn synth_held(buf: usize) -> (Synth, impl Fn()) {
+    let (synth_out, guard_from) = duplex(BIG);
+    let (guard_to, synth_in) = duplex(buf);
+    let held = Arc::new(AtomicBool::new(true));
+    let waker = Arc::new(std::sync::Mutex::new(None::<Waker>));
+    let state = SynthState::new();
+    let p = spawn_synth_guard(
+        state.clone(),
+        guard_from,
+        HeldFlush {
+            inner: guard_to,
+            held: held.clone(),
+            waker: waker.clone(),
+        },
+    );
+    let release = move || {
+        held.store(false, Ordering::SeqCst);
+        if let Some(w) = waker.lock().unwrap().take() {
+            w.wake();
+        }
+    };
+    (
+        Synth {
+            state,
+            synth_in: BufReader::new(synth_in),
+            synth_out,
+            rmcp_in: BufReader::new(p.rmcp_input),
+            rmcp_out: p.rmcp_output,
+        },
+        release,
+    )
+}
+
 #[tokio::test]
 async fn queued_line_of_an_ended_request_is_withheld_not_sent_under_the_next() {
-    // synth's pipe holds 1 KiB and synth reads nothing yet, so A's first line blocks the outbound task and A's
-    // second line is serialized into the pipe from rmcp but not consumed.
-    let mut s = synth_with(1024);
+    // A's first line is handed to the adapter whole, but the adapter's flush is still pending, so the writer is busy
+    // and A's second line is serialized into the pipe from rmcp but not consumed.
+    let (mut s, release) = synth_held(16 * 1024);
     let a = s.state.begin_request(far());
     let big = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
         "params": {"name": "echo", "arguments": {"pad": "p".repeat(8 * 1024)}}});
     send(&mut s.rmcp_out, owned(big, &a)).await;
     send(&mut s.rmcp_out, owned(call(2), &a)).await;
     sleep(Duration::from_millis(100)).await;
-    // A ends; B becomes active with its own budget and deadline; then synth reads and the guard consumes A's line.
+    // A ends; B becomes active with its own budget and deadline; then the flush completes and the guard consumes
+    // A's line.
     s.state.end_request(&a);
     let b = s.state.begin_request(far());
+    release();
     assert_eq!(recv(&mut s.synth_in).await["id"], json!(1));
     silent(&mut s.synth_in).await;
     assert_eq!(s.state.sent.withheld.load(Ordering::Relaxed), 1);
@@ -1296,6 +1380,39 @@ async fn queued_line_of_an_ended_request_is_withheld_not_sent_under_the_next() {
     );
     assert_eq!(b.messages(), 1);
     assert_eq!(s.state.closed(), None);
+}
+
+/// A real partial line: synth's pipe holds 1 KiB and synth reads nothing yet, so only a prefix of A's first line
+/// is handed off. When A ends, the rest is withheld and the connection closes: nothing follows the prefix, no cancel
+/// and no later line.
+#[tokio::test]
+async fn partial_line_of_an_ended_request_closes_the_connection() {
+    let mut s = synth_with(1024);
+    let a = s.state.begin_request(far());
+    let big = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "echo", "arguments": {"pad": "p".repeat(8 * 1024)}}});
+    send(&mut s.rmcp_out, owned(big, &a)).await;
+    send(&mut s.rmcp_out, owned(call(2), &a)).await;
+    sleep(Duration::from_millis(100)).await;
+    s.state.end_request(&a);
+    assert_eq!(closed_of(&s).await, SynthClose::WriteStalled);
+    // Only the prefix reached synth: no complete line, then end of input.
+    let mut seen = Vec::new();
+    timeout(
+        Duration::from_secs(3),
+        s.synth_in.read_until(b'\n', &mut seen),
+    )
+    .await
+    .expect("the pipe ends")
+    .unwrap();
+    assert!(seen.len() <= 1024 && seen.last() != Some(&b'\n'));
+    let c = &s.state.sent;
+    assert_eq!(
+        [&c.tools_call, &c.cancelled].map(|n| n.load(Ordering::Relaxed)),
+        [1, 0]
+    );
+    assert_eq!(a.requests(), 1);
+    assert_eq!(s.state.owed_cancel(&a), None);
 }
 
 /// Through the server route: a malformed tools/list keeps admission and gets the fixed answer with no synth start or
@@ -1369,7 +1486,8 @@ async fn malformed_list_at_the_route_then_a_valid_list() {
     let (guard_out, output) = duplex(BIG);
     let mut output = BufReader::new(output);
     let guard = HostGuard::spawn(guard_in, guard_out, guard_answer(principal, sink.clone()));
-    let serve = tokio::spawn(Gateway::new(registration, principal, ds.clone(), sink).serve(guard));
+    let mut serve =
+        tokio::spawn(Gateway::new(registration, principal, ds.clone(), sink).serve(guard));
     let meta = json!({"io.modelcontextprotocol/protocolVersion": "2026-07-28",
         "io.modelcontextprotocol/clientCapabilities": {},
         "io.modelcontextprotocol/clientInfo": {"name": "claude-code", "version": "1"}});
@@ -1411,6 +1529,1045 @@ async fn malformed_list_at_the_route_then_a_valid_list() {
         (1, 1)
     );
     drop(input);
-    let _ = timeout(Duration::from_secs(3), serve).await;
+    // Downstream cleanup runs before a serve task that did not end cleanly within 3 s fails the test.
+    let ended = close::serve_ended(&mut serve).await;
     ds.shutdown().await;
+    if let Err(why) = ended {
+        panic!("{why}");
+    }
+}
+
+fn padded(id: &Value, bytes: usize) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "result": {"pad": "x".repeat(bytes)}})
+}
+
+/// A Host output the test meters byte by byte: nothing is taken until released, so a positive count of pending polls
+/// is the acknowledgement that the writer reached a line and is parked at the offset the taken bytes show.
+#[derive(Default)]
+struct Wire {
+    taken: Vec<u8>,
+    budget: usize,
+    pending: usize,
+    waker: Option<Waker>,
+    dropped: bool,
+    flush: Flush,
+    flush_polls: usize,
+    flush_waker: Option<Waker>,
+}
+
+/// What the metered Host output does at a flush: completes, parks until told otherwise, or fails.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Flush {
+    #[default]
+    Ready,
+    Pending,
+    Fail,
+}
+
+#[derive(Clone, Default)]
+struct Scripted(Arc<std::sync::Mutex<Wire>>);
+
+impl Scripted {
+    fn release(&self, n: usize) {
+        let waker = {
+            let mut w = self.0.lock().unwrap();
+            w.budget = w.budget.saturating_add(n);
+            w.waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    /// Sets the flush behaviour and wakes a parked flush so it looks again.
+    fn set_flush(&self, flush: Flush) {
+        let waker = {
+            let mut w = self.0.lock().unwrap();
+            w.flush = flush;
+            w.flush_waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    /// How many times the writer polled the flush: the acknowledgement that it reached it.
+    fn flush_polls(&self) -> usize {
+        self.0.lock().unwrap().flush_polls
+    }
+
+    fn taken(&self) -> Vec<u8> {
+        self.0.lock().unwrap().taken.clone()
+    }
+
+    fn pending(&self) -> usize {
+        self.0.lock().unwrap().pending
+    }
+
+    fn dropped(&self) -> bool {
+        self.0.lock().unwrap().dropped
+    }
+
+    /// The complete lines taken, parsed.
+    fn lines(&self) -> Vec<Value> {
+        let bytes = self.taken();
+        let mut parts: Vec<&[u8]> = bytes.split(|b| *b == b'\n').collect();
+        parts.pop();
+        parts
+            .into_iter()
+            .map(|l| serde_json::from_slice(l).unwrap())
+            .collect()
+    }
+}
+
+/// What the writer owns: dropping it is the writer's exit.
+struct WireHandle(Scripted);
+
+impl Drop for WireHandle {
+    fn drop(&mut self) {
+        self.0.0.lock().unwrap().dropped = true;
+    }
+}
+
+impl AsyncWrite for WireHandle {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let mut w = self.0.0.lock().unwrap();
+        if w.budget == 0 {
+            w.pending += 1;
+            w.waker = Some(cx.waker().clone());
+            return Poll::Pending;
+        }
+        let n = w.budget.min(buf.len());
+        w.taken.extend_from_slice(&buf[..n]);
+        w.budget -= n;
+        Poll::Ready(Ok(n))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let mut w = self.0.0.lock().unwrap();
+        w.flush_polls += 1;
+        match w.flush {
+            Flush::Ready => Poll::Ready(Ok(())),
+            Flush::Pending => {
+                w.flush_waker = Some(cx.waker().clone());
+                Poll::Pending
+            }
+            Flush::Fail => Poll::Ready(Err(std::io::Error::other("the flush failed"))),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+struct Held {
+    input: DuplexStream,
+    wire: Scripted,
+    rmcp_in: BufReader<tokio::io::ReadHalf<tokio::io::SimplexStream>>,
+    rmcp_out: tokio::io::WriteHalf<tokio::io::SimplexStream>,
+    guard: codemode_gateway::guard::HostHandle,
+}
+
+fn held() -> Held {
+    let (input, guard_in) = duplex(BIG);
+    let wire = Scripted::default();
+    let g = HostGuard::spawn(guard_in, WireHandle(wire.clone()), answer());
+    Held {
+        input,
+        wire,
+        rmcp_in: BufReader::new(g.rmcp_input),
+        rmcp_out: g.rmcp_output,
+        guard: g.handle,
+    }
+}
+
+async fn end_of_held(h: &Held) -> SessionEnd {
+    timeout(Duration::from_secs(3), h.guard.wait_end())
+        .await
+        .expect("session end in time")
+}
+
+/// A finite wait on an observation: true within the bound, or the test fails with what was awaited.
+async fn until(what: &str, cond: impl Fn() -> bool) {
+    for _ in 0..1000 {
+        if cond() {
+            return;
+        }
+        sleep(Duration::from_millis(2)).await;
+    }
+    panic!("not reached: {what}");
+}
+
+/// The first tools/call line the SDK side receives; the id it carries is the id the SDK knows.
+async fn next_call(r: &mut BufReader<tokio::io::ReadHalf<tokio::io::SimplexStream>>) -> Value {
+    for _ in 0..8 {
+        let line = recv(r).await;
+        if line["method"] == json!("tools/call") {
+            return line;
+        }
+    }
+    panic!("no call reached the SDK");
+}
+
+/// One unanswered request, then the SDK's replies to it and a probe: the probe is dropped as a reply nothing owns,
+/// which proves every reply before it was read and bound. `unowned` is how many of `replies` are themselves dropped
+/// as owned by no admission: the probe is the last drop, so the count reaches `before + unowned + 1` only when it was
+/// read, whatever the replies did.
+async fn reply_and_probe(h: &mut Held, replies: &[Value], unowned: u64) {
+    let before = h.guard.stats().dropped.load(Ordering::Relaxed);
+    for reply in replies {
+        send(&mut h.rmcp_out, reply.clone()).await;
+    }
+    send(&mut h.rmcp_out, response(&json!("probe"))).await;
+    let guard = h.guard.clone();
+    until("the probe was read", move || {
+        guard.stats().dropped.load(Ordering::Relaxed) == before + unowned + 1
+    })
+    .await;
+}
+
+/// A Host cancel the dispatcher is known to have accepted. The dispatcher handles Host lines in order, so a ping sent
+/// right behind the cancel reaches rmcp only after the cancel's effect on the admission (and on the parked writer) is
+/// in place. The ping is never answered: it stays one open control request and writes nothing to the Host. Returns
+/// every line that reached rmcp ahead of the ping, which is exactly what the guard forwarded for the cancel (the
+/// dispatcher is in order), so each caller asserts the count its cell owes: zero for a bound or committed reply, the
+/// one owned cancel for an unanswered request.
+async fn cancel_accepted(h: &mut Held, id: u64, barrier: &str) -> Vec<Value> {
+    send(&mut h.input, cancel(id)).await;
+    send(
+        &mut h.input,
+        json!({"jsonrpc": "2.0", "id": barrier, "method": "ping"}),
+    )
+    .await;
+    let mut ahead = Vec::new();
+    for _ in 0..4 {
+        let line = recv(&mut h.rmcp_in).await;
+        if line["method"] == json!("ping") && line["id"] == json!(barrier) {
+            return ahead;
+        }
+        ahead.push(line);
+    }
+    panic!("the ping behind the cancel never reached rmcp");
+}
+
+/// One typed table: what a Host cancel or the session's end does to one reply at each phase of its publication,
+/// observed on the metered Host output (bytes and lines, writer parked or gone) and on the next admission.
+#[tokio::test]
+async fn host_publication_matrix_cancel_and_end_at_each_phase() {
+    struct Cell {
+        phase: &'static str,
+        event: &'static str,
+        /// The ids of the lines that reach the Host whole before call 2's own reply (a cancel only).
+        lines: &'static [&'static str],
+        /// The bytes of a line the writer had already handed off when the session ended.
+        prefix: usize,
+    }
+    let cells = [
+        Cell {
+            phase: "before_reply",
+            event: "cancel",
+            lines: &[],
+            prefix: 0,
+        },
+        Cell {
+            phase: "queued",
+            event: "cancel",
+            lines: &["p"],
+            prefix: 0,
+        },
+        Cell {
+            phase: "first_byte",
+            event: "cancel",
+            lines: &["1"],
+            prefix: 0,
+        },
+        Cell {
+            phase: "before_reply",
+            event: "end",
+            lines: &[],
+            prefix: 0,
+        },
+        Cell {
+            phase: "queued",
+            event: "end",
+            lines: &[],
+            prefix: 0,
+        },
+        Cell {
+            phase: "first_byte",
+            event: "end",
+            lines: &[],
+            prefix: 3,
+        },
+    ];
+    for cell in cells {
+        let tag = format!("{} / {}", cell.phase, cell.event);
+        let mut h = held();
+        let before_pending = h.wire.pending();
+        match cell.phase {
+            "before_reply" => {
+                send(&mut h.input, call(1)).await;
+                assert_eq!(recv(&mut h.rmcp_in).await["id"], json!(1), "{tag}");
+            }
+            "queued" => {
+                send(
+                    &mut h.input,
+                    json!({"jsonrpc": "2.0", "id": "p", "method": "ping"}),
+                )
+                .await;
+                send(&mut h.input, call(1)).await;
+                assert_eq!(recv(&mut h.rmcp_in).await["id"], json!("p"), "{tag}");
+                assert_eq!(recv(&mut h.rmcp_in).await["id"], json!(1), "{tag}");
+                reply_and_probe(&mut h, &[padded(&json!("p"), 300), response(&json!(1))], 0).await;
+                // The writer holds the control line at offset zero; the reply of 1 is queued behind it.
+                let wire = h.wire.clone();
+                until("the writer is parked at the control line", move || {
+                    wire.pending() > before_pending
+                })
+                .await;
+                assert!(h.wire.taken().is_empty(), "{tag}");
+            }
+            _ => {
+                send(&mut h.input, call(1)).await;
+                assert_eq!(recv(&mut h.rmcp_in).await["id"], json!(1), "{tag}");
+                h.wire.release(3);
+                reply_and_probe(&mut h, &[padded(&json!(1), 300)], 0).await;
+                let wire = h.wire.clone();
+                until("three bytes handed off", move || wire.taken().len() == 3).await;
+                // The release came before the reply, so any pending poll is the one after the prefix.
+                let wire = h.wire.clone();
+                until("the writer is parked after them", move || {
+                    wire.pending() >= 1
+                })
+                .await;
+            }
+        }
+        if cell.event == "cancel" {
+            if cell.phase == "before_reply" {
+                // The SDK's late reply to the cancelled request arrives after the cancellation was accepted: the
+                // cancel passed on to rmcp is the acceptance.
+                send(&mut h.input, cancel(1)).await;
+                let c = recv(&mut h.rmcp_in).await;
+                assert_eq!(
+                    c,
+                    cancel(1),
+                    "{tag}: the one owned cancel, naming the unanswered request"
+                );
+                reply_and_probe(&mut h, &[padded(&json!(1), 300)], 1).await;
+            } else {
+                // The writer is released only after the cancel was accepted: nothing of the reply is out yet (the
+                // queued line) or only its committed prefix (the first byte), whichever way the cancel is not passed on.
+                let forwarded = cancel_accepted(&mut h, 1, "accepted").await;
+                assert!(
+                    forwarded.is_empty(),
+                    "{tag}: a cancel of a bound or committed reply is never forwarded"
+                );
+            }
+            h.wire.release(usize::MAX / 2);
+            // The next admission goes through and publishes: that is the positive proof the slot retired once.
+            send(&mut h.input, call(2)).await;
+            let two = next_call(&mut h.rmcp_in).await["id"].clone();
+            send(&mut h.rmcp_out, response(&two)).await;
+            let wire = h.wire.clone();
+            let want = cell.lines.len() + 1;
+            until("call 2's own line", move || wire.lines().len() == want).await;
+            let ids: Vec<String> = h
+                .wire
+                .lines()
+                .iter()
+                .map(|l| l["id"].to_string().trim_matches('"').to_string())
+                .collect();
+            let mut expected: Vec<String> = cell.lines.iter().map(|s| s.to_string()).collect();
+            expected.push("2".into());
+            assert_eq!(ids, expected, "{tag}");
+        } else {
+            h.guard.end(SessionEnd::Eof);
+            assert_eq!(end_of_held(&h).await, SessionEnd::Eof, "{tag}");
+            let wire = h.wire.clone();
+            until("the writer is gone", move || wire.dropped()).await;
+            // Nothing more is handed off, however much the output would now take.
+            h.wire.release(usize::MAX / 2);
+            assert_eq!(h.wire.taken().len(), cell.prefix, "{tag}");
+            assert!(!h.wire.taken().contains(&b'\n'), "{tag}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_cancel_before_the_first_byte_suppresses_the_queued_reply_and_retires_once() {
+    let mut h = held();
+    send(
+        &mut h.input,
+        json!({"jsonrpc": "2.0", "id": "p", "method": "ping"}),
+    )
+    .await;
+    send(&mut h.input, call(1)).await;
+    assert_eq!(recv(&mut h.rmcp_in).await["id"], json!("p"));
+    assert_eq!(recv(&mut h.rmcp_in).await["id"], json!(1));
+    reply_and_probe(&mut h, &[padded(&json!("p"), 300), response(&json!(1))], 0).await;
+    let wire = h.wire.clone();
+    until("the writer is parked at the control line", move || {
+        wire.pending() > 0
+    })
+    .await;
+    // The reply of 1 is bound and queued, not one byte of it out: the cancel is accepted (the ping behind it reached
+    // rmcp) and not passed on, and only then is the writer released.
+    let forwarded = cancel_accepted(&mut h, 1, "accepted").await;
+    assert!(
+        forwarded.is_empty(),
+        "a cancel of a bound reply is never forwarded"
+    );
+    send(&mut h.input, call(2)).await;
+    h.wire.release(usize::MAX / 2);
+    let two = next_call(&mut h.rmcp_in).await["id"].clone();
+    send(&mut h.rmcp_out, response(&two)).await;
+    let wire = h.wire.clone();
+    until("both lines", move || wire.lines().len() == 2).await;
+    let ids: Vec<Value> = h.wire.lines().iter().map(|l| l["id"].clone()).collect();
+    assert_eq!(ids, [json!("p"), json!(2)]);
+    assert_eq!(h.guard.ended(), None);
+}
+
+/// The opposite order of the queued cancel: the writer is released first and the reply of 1 is handed off whole
+/// behind the control line; only then is the cancel sent, and it is a completed-request cancel that changes nothing.
+#[tokio::test]
+async fn a_cancel_after_a_queued_reply_was_handed_off_whole_is_a_completed_request_cancel() {
+    let mut h = held();
+    send(
+        &mut h.input,
+        json!({"jsonrpc": "2.0", "id": "p", "method": "ping"}),
+    )
+    .await;
+    send(&mut h.input, call(1)).await;
+    assert_eq!(recv(&mut h.rmcp_in).await["id"], json!("p"));
+    assert_eq!(recv(&mut h.rmcp_in).await["id"], json!(1));
+    reply_and_probe(&mut h, &[padded(&json!("p"), 300), response(&json!(1))], 0).await;
+    let wire = h.wire.clone();
+    until("the writer is parked at the control line", move || {
+        wire.pending() > 0
+    })
+    .await;
+    h.wire.release(usize::MAX / 2);
+    let wire = h.wire.clone();
+    until("both lines are out whole", move || wire.lines().len() == 2).await;
+    let forwarded = cancel_accepted(&mut h, 1, "accepted").await;
+    assert!(
+        forwarded.is_empty(),
+        "a cancel of a completed request is never forwarded"
+    );
+    send(&mut h.input, call(2)).await;
+    let two = next_call(&mut h.rmcp_in).await["id"].clone();
+    send(&mut h.rmcp_out, response(&two)).await;
+    let wire = h.wire.clone();
+    until("call 2's own line", move || wire.lines().len() == 3).await;
+    let ids: Vec<Value> = h.wire.lines().iter().map(|l| l["id"].clone()).collect();
+    assert_eq!(ids, [json!("p"), json!(1), json!(2)]);
+    assert_eq!(h.guard.ended(), None);
+}
+
+#[tokio::test]
+async fn a_cancel_after_the_first_byte_is_a_completed_request_cancel() {
+    let mut h = held();
+    send(&mut h.input, call(1)).await;
+    assert_eq!(recv(&mut h.rmcp_in).await["id"], json!(1));
+    h.wire.release(3);
+    reply_and_probe(&mut h, &[padded(&json!(1), 300)], 0).await;
+    let wire = h.wire.clone();
+    until("three bytes handed off", move || wire.taken().len() == 3).await;
+    // The committed reply is final: the cancel is accepted as a no-op and is not passed to the SDK. It is accepted
+    // before the writer is released, so it cannot be the release that makes the line whole.
+    let forwarded = cancel_accepted(&mut h, 1, "accepted").await;
+    assert!(
+        forwarded.is_empty(),
+        "a cancel of a committed reply is never forwarded"
+    );
+    send(&mut h.input, call(2)).await;
+    h.wire.release(usize::MAX / 2);
+    let two = next_call(&mut h.rmcp_in).await;
+    assert_eq!(two["method"], json!("tools/call"));
+    send(&mut h.rmcp_out, response(&two["id"])).await;
+    let wire = h.wire.clone();
+    until("both lines", move || wire.lines().len() == 2).await;
+    let lines = h.wire.lines();
+    assert_eq!(
+        (
+            lines[0]["id"].clone(),
+            lines[0]["result"]["pad"].as_str().map(str::len)
+        ),
+        (json!(1), Some(300))
+    );
+    assert_eq!(lines[1]["id"], json!(2));
+}
+
+#[tokio::test]
+async fn a_session_end_after_a_committed_first_byte_writes_nothing_more() {
+    let mut h = held();
+    send(&mut h.input, call(1)).await;
+    assert_eq!(recv(&mut h.rmcp_in).await["id"], json!(1));
+    h.wire.release(3);
+    reply_and_probe(&mut h, &[padded(&json!(1), 300)], 0).await;
+    let wire = h.wire.clone();
+    until("three bytes handed off", move || wire.taken().len() == 3).await;
+    h.guard.end(SessionEnd::Eof);
+    assert_eq!(end_of_held(&h).await, SessionEnd::Eof);
+    let wire = h.wire.clone();
+    until("the writer is gone", move || wire.dropped()).await;
+    h.wire.release(usize::MAX / 2);
+    assert_eq!(
+        h.wire.taken().len(),
+        3,
+        "only the committed prefix, no completion, no later line"
+    );
+}
+
+#[tokio::test]
+async fn a_reply_no_admission_owns_is_dropped_and_never_bound_to_a_reused_id() {
+    let mut h = held();
+    h.wire.release(usize::MAX / 2);
+    send(&mut h.input, call(1)).await;
+    let first = recv(&mut h.rmcp_in).await["id"].clone();
+    assert_eq!(first, json!(1));
+    send(&mut h.input, cancel(1)).await;
+    assert_eq!(recv(&mut h.rmcp_in).await, cancel(1));
+    h.guard.handler_ended(&first);
+    // The retired request's id has no owner: a late reply for it is dropped, not written. The probe is the second drop.
+    let dropped = h.guard.stats().dropped.load(Ordering::Relaxed);
+    reply_and_probe(&mut h, &[response(&first)], 1).await;
+    assert_eq!(
+        h.guard.stats().dropped.load(Ordering::Relaxed),
+        dropped + 2,
+        "the late reply and the probe"
+    );
+    assert!(h.wire.taken().is_empty());
+    // The id is reusable, and its own reply goes out once, under the Host's id.
+    send(&mut h.input, call(1)).await;
+    let sdk = next_call(&mut h.rmcp_in).await["id"].clone();
+    send(&mut h.rmcp_out, response(&sdk)).await;
+    let wire = h.wire.clone();
+    until("the reply", move || wire.lines().len() == 1).await;
+    assert_eq!(h.wire.lines()[0]["id"], json!(1));
+}
+
+#[tokio::test]
+async fn an_id_already_outstanding_is_refused_not_admitted() {
+    let mut h = host();
+    send(&mut h.input, call(1)).await;
+    send(&mut h.input, call(1)).await;
+    assert_eq!(recv(&mut h.rmcp_in).await["id"], json!(1));
+    send(&mut h.rmcp_out, response(&json!(1))).await;
+    assert_eq!(recv(&mut h.output).await["result"], json!({"content": []}));
+    assert_eq!(
+        recv(&mut h.output).await["error"]["message"],
+        json!("Invalid")
+    );
+    silent(&mut h.rmcp_in).await;
+}
+
+/// Modern id reuse after a cancel, repeated well past any bound: every use travels under an id the SDK has never
+/// seen, a stale reply or handler callback of any earlier use (the first and the last included) is never bound to
+/// the current one, and the current use's reply keeps the Host's own id. Every cancel is a control message charged to
+/// the control window, so the rounds run in successive legal windows on the paused clock: a batch never exceeds the
+/// window's message count, each of its cancels was seen at rmcp (so charged) before the window is left, and the
+/// window is left only by moving the paused clock past it. No quota is raised or reset (the cap and its negative
+/// control are in `control_window_messages_and_bytes`).
+#[tokio::test(start_paused = true)]
+async fn a_reused_id_after_a_cancel_never_takes_a_stale_reply() {
+    // A whole batch of cancels plus the two later ones stays under the cap of one window.
+    const BATCH: u32 = WINDOW_MESSAGES - 2;
+    let mut h = host();
+    let mut seen: Vec<Value> = Vec::new();
+    let mut charged = 0u32;
+    for round in 0..70 {
+        send(&mut h.input, call(1)).await;
+        let sdk = next_call(&mut h.rmcp_in).await["id"].clone();
+        assert!(
+            !seen.contains(&sdk),
+            "round {round}: an SDK id is never recycled"
+        );
+        send(&mut h.input, json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}})).await;
+        charged += 1;
+        let c = recv(&mut h.rmcp_in).await;
+        assert_eq!(
+            c["params"]["requestId"], sdk,
+            "round {round}: the cancel names the SDK's id"
+        );
+        h.guard.handler_ended(&sdk);
+        seen.push(sdk);
+        assert!(charged <= WINDOW_MESSAGES, "round {round}: a legal window");
+        if charged == BATCH {
+            // The batch's last cancel was read at rmcp, so it is charged; the next window starts only now.
+            assert_eq!(h.guard.ended(), None, "round {round}");
+            sleep(WINDOW + Duration::from_millis(1)).await;
+            charged = 0;
+        }
+    }
+    // The current use, then the stale replies of the first and the last earlier use arrive before its own reply.
+    send(&mut h.input, call(1)).await;
+    let current = next_call(&mut h.rmcp_in).await["id"].clone();
+    assert!(!seen.contains(&current));
+    let dropped = h.guard.stats().dropped.load(Ordering::Relaxed);
+    send(&mut h.rmcp_out, response(&seen[0])).await;
+    send(&mut h.rmcp_out, response(&seen[69])).await;
+    let guard = h.guard.clone();
+    until("both stale replies read", move || {
+        guard.stats().dropped.load(Ordering::Relaxed) == dropped + 2
+    })
+    .await;
+    silent(&mut h.output).await;
+    // A delayed handler callback of an earlier use enters nothing and retires nothing.
+    assert!(h.guard.handler_began(&seen[0]).is_none());
+    h.guard.handler_ended(&seen[0]);
+    send(&mut h.rmcp_out, response(&current)).await;
+    let line = recv(&mut h.output).await;
+    assert_eq!(
+        (line["id"].clone(), line["result"].clone()),
+        (json!(1), json!({"content": []}))
+    );
+    silent(&mut h.output).await;
+    // The next use waits behind a second admission; every earlier use's callback, repeated, frees nothing of it.
+    send(&mut h.input, call(1)).await;
+    send(&mut h.input, call(2)).await;
+    let last = next_call(&mut h.rmcp_in).await["id"].clone();
+    assert!(!seen.contains(&last) && last != current);
+    send(&mut h.input, cancel(1)).await;
+    charged += 1;
+    assert!(charged <= WINDOW_MESSAGES);
+    let c = recv(&mut h.rmcp_in).await;
+    assert_eq!(c["params"]["requestId"], last);
+    for stale in seen.iter().chain([&current]) {
+        h.guard.handler_ended(stale);
+    }
+    silent(&mut h.rmcp_in).await;
+    h.guard.handler_ended(&last);
+    let two = next_call(&mut h.rmcp_in).await["id"].clone();
+    send(&mut h.rmcp_out, response(&two)).await;
+    assert_eq!(recv(&mut h.output).await["id"], json!(2));
+    assert_eq!(h.guard.ended(), None);
+}
+
+/// RR1-F2. After an unanswered retirement the Host reuses its id: the old SDK id of the earlier use is a completion
+/// the current use does not own. Repeated, it leaves the current use's handler half untouched (its cancel does not free
+/// the slot, so the next admission stays blocked) and the current use's own SDK completion ends it exactly once (a
+/// repeat of that completion does not touch the next use either). A Host id is never a completion.
+#[tokio::test]
+async fn a_completion_under_an_old_sdk_id_after_host_id_reuse_ends_nothing_of_the_current_use() {
+    let mut h = host();
+    send(&mut h.input, call(1)).await;
+    let old = recv(&mut h.rmcp_in).await["id"].clone();
+    send(&mut h.input, cancel(1)).await;
+    assert_eq!(recv(&mut h.rmcp_in).await, cancel(1));
+    h.guard.handler_ended(&old);
+    // The same Host id again, with another request queued behind it.
+    send(&mut h.input, call(1)).await;
+    send(&mut h.input, call(2)).await;
+    let current = next_call(&mut h.rmcp_in).await["id"].clone();
+    assert_ne!(current, old);
+    // The old id, and the Host's id as such, complete nothing of the current use.
+    h.guard.handler_ended(&old);
+    h.guard.handler_ended(&json!(1));
+    send(&mut h.input, cancel(1)).await;
+    let c = recv(&mut h.rmcp_in).await;
+    assert_eq!(c["params"]["requestId"], current);
+    h.guard.handler_ended(&old);
+    silent(&mut h.rmcp_in).await;
+    // Its own SDK id ends it, and call 2 starts once.
+    h.guard.handler_ended(&current);
+    let two = next_call(&mut h.rmcp_in).await["id"].clone();
+    assert!(two != old && two != current);
+    // A repeat of the finished use's completion does not end the use that now holds the slot.
+    h.guard.handler_ended(&current);
+    h.guard.handler_ended(&old);
+    send(&mut h.input, call(3)).await;
+    send(&mut h.input, cancel(2)).await;
+    let c = recv(&mut h.rmcp_in).await;
+    assert_eq!(c["params"]["requestId"], two);
+    silent(&mut h.rmcp_in).await;
+    h.guard.handler_ended(&two);
+    assert_eq!(
+        next_call(&mut h.rmcp_in).await["method"],
+        json!("tools/call")
+    );
+}
+
+/// A control request that reuses an id a retired work request carried gets an id of its own: the stale work reply
+/// can never be taken for the control reply, and the control reply reaches the Host under its own id.
+#[tokio::test]
+async fn a_control_id_that_a_stale_work_reply_could_carry_is_refused() {
+    let mut h = host();
+    send(&mut h.input, call(1)).await;
+    let first = recv(&mut h.rmcp_in).await["id"].clone();
+    assert_eq!(first, json!(1));
+    send(&mut h.input, cancel(1)).await;
+    assert_eq!(recv(&mut h.rmcp_in).await, cancel(1));
+    h.guard.handler_ended(&first);
+    send(
+        &mut h.input,
+        json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}),
+    )
+    .await;
+    let ping = recv(&mut h.rmcp_in).await;
+    assert_eq!(ping["method"], json!("ping"));
+    let sdk = ping["id"].clone();
+    assert_ne!(
+        sdk,
+        json!(1),
+        "the control request does not reuse the retired id"
+    );
+    let dropped = h.guard.stats().dropped.load(Ordering::Relaxed);
+    send(&mut h.rmcp_out, response(&json!(1))).await;
+    send(&mut h.rmcp_out, response(&json!("probe"))).await;
+    let guard = h.guard.clone();
+    until("stale reply and probe read", move || {
+        guard.stats().dropped.load(Ordering::Relaxed) == dropped + 2
+    })
+    .await;
+    silent(&mut h.output).await;
+    send(
+        &mut h.rmcp_out,
+        json!({"jsonrpc": "2.0", "id": sdk, "result": {}}),
+    )
+    .await;
+    let reply = recv(&mut h.output).await;
+    assert_eq!(
+        (reply["id"].clone(), reply["result"].clone()),
+        (json!(1), json!({}))
+    );
+}
+
+/// The id the SDK actually received for the next work request, after its line was read.
+fn gw(n: u64) -> Value {
+    json!(format!("codemode-gw-{n}"))
+}
+
+fn call_id(id: &Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "echo"}})
+}
+
+fn is_guard_id(id: &Value) -> bool {
+    id.as_str().is_some_and(|s| s.starts_with("codemode-gw-"))
+}
+
+/// A Host id inside the guard's own namespace is an ordinary Host id: admitted, never refused. It always travels under
+/// a fresh SDK id that is neither the Host's text nor one used before, in the raw mode before any unanswered
+/// retirement and after it, and its reply reaches the Host under the id the Host chose.
+#[tokio::test]
+async fn a_host_id_in_the_guards_namespace_is_remapped_and_answered_under_its_own_id() {
+    let mut h = host();
+    let mut used: Vec<Value> = Vec::new();
+    // Raw mode (no retirement yet): the namespace id is still remapped, a plain id still is not.
+    send(&mut h.input, call_id(&gw(7))).await;
+    let first = next_call(&mut h.rmcp_in).await["id"].clone();
+    assert!(is_guard_id(&first) && first != gw(7), "{first}");
+    send(&mut h.rmcp_out, response(&first)).await;
+    assert_eq!(recv(&mut h.output).await["id"], gw(7));
+    used.push(first);
+    send(&mut h.input, call(5)).await;
+    let five = recv(&mut h.rmcp_in).await["id"].clone();
+    assert_eq!(five, json!(5), "a plain id is untouched");
+    // One unanswered retirement switches to internal ids for everything.
+    send(&mut h.input, cancel(5)).await;
+    assert_eq!(recv(&mut h.rmcp_in).await, cancel(5));
+    h.guard.handler_ended(&five);
+    for round in 0..3u64 {
+        let id = if round == 1 { json!(6) } else { gw(round + 1) };
+        send(&mut h.input, call_id(&id)).await;
+        let sdk = next_call(&mut h.rmcp_in).await["id"].clone();
+        assert!(is_guard_id(&sdk) && sdk != id, "round {round}: {sdk}");
+        assert!(!used.contains(&sdk), "round {round}: no serial is reused");
+        send(&mut h.rmcp_out, response(&sdk)).await;
+        let line = recv(&mut h.output).await;
+        assert_eq!(line["id"], id, "round {round}: the Host's own id");
+        used.push(sdk);
+    }
+}
+
+/// A Host id that equals the SDK id another request travels under is a different request: it is admitted (queued or
+/// active), never refused as a duplicate, and neither the stale reply of the earlier use of that text nor the
+/// cancel of the other request is ever taken for it.
+#[tokio::test]
+async fn a_host_id_equal_to_an_outstanding_sdk_id_is_admitted_and_never_confused() {
+    let mut h = host();
+    // The first namespace admission travels as "codemode-gw-1".
+    send(&mut h.input, call_id(&gw(20))).await;
+    let active = next_call(&mut h.rmcp_in).await["id"].clone();
+    assert_eq!(active, gw(1));
+    // Queued behind it: a Host id equal to the active request's SDK id, and another plain id.
+    send(&mut h.input, call_id(&active)).await;
+    send(&mut h.input, call(3)).await;
+    silent(&mut h.rmcp_in).await;
+    // The Host cancels the active one by the Host's id: the SDK is told the id it knows.
+    send(&mut h.input, json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": "codemode-gw-20"}})).await;
+    let c = recv(&mut h.rmcp_in).await;
+    assert_eq!(c["params"]["requestId"], active);
+    h.guard.handler_ended(&active);
+    // The queued request whose Host id looks like an SDK id now runs under its own fresh id.
+    let second = next_call(&mut h.rmcp_in).await["id"].clone();
+    assert!(is_guard_id(&second) && second != active, "{second}");
+    // A stale reply under the old SDK id is dropped; the request's own reply is restored to the Host's text.
+    let dropped = h.guard.stats().dropped.load(Ordering::Relaxed);
+    reply_and_probe_plain(&mut h, &[response(&active)]).await;
+    assert_eq!(h.guard.stats().dropped.load(Ordering::Relaxed), dropped + 2);
+    silent(&mut h.output).await;
+    send(&mut h.rmcp_out, response(&second)).await;
+    let line = recv(&mut h.output).await;
+    assert_eq!(
+        line["id"], active,
+        "the Host's id is the one the Host sent, whatever the SDK saw"
+    );
+    h.guard.handler_ended(&second);
+    let third = next_call(&mut h.rmcp_in).await["id"].clone();
+    assert!(!is_guard_id(&third) || (third != active && third != second));
+    send(&mut h.rmcp_out, response(&third)).await;
+    assert_eq!(recv(&mut h.output).await["id"], json!(3));
+}
+
+/// As [reply_and_probe] over the plain Host rig: the probe is dropped as a reply nothing owns, which proves every
+/// reply before it was read and bound.
+async fn reply_and_probe_plain(h: &mut Host, replies: &[Value]) {
+    let before = h.guard.stats().dropped.load(Ordering::Relaxed);
+    for reply in replies {
+        send(&mut h.rmcp_out, reply.clone()).await;
+    }
+    send(&mut h.rmcp_out, response(&json!("probe"))).await;
+    let guard = h.guard.clone();
+    until("the probe was read", move || {
+        guard.stats().dropped.load(Ordering::Relaxed) > before
+    })
+    .await;
+}
+
+/// A control request whose Host id is in the guard's namespace is admitted and remapped like a work request: the SDK
+/// sees an id of its own, a stale reply under the text the Host chose is never its reply, and the answer reaches the
+/// Host under the Host's id.
+#[tokio::test]
+async fn a_control_id_in_the_guards_namespace_is_remapped_and_answered_under_its_own_id() {
+    let mut h = host();
+    // Use up codemode-gw-1 on a work request first, so the Host's control id collides with a used SDK id.
+    send(&mut h.input, call_id(&gw(30))).await;
+    let work = next_call(&mut h.rmcp_in).await["id"].clone();
+    assert_eq!(work, gw(1));
+    send(&mut h.rmcp_out, response(&work)).await;
+    assert_eq!(recv(&mut h.output).await["id"], gw(30));
+    send(
+        &mut h.input,
+        json!({"jsonrpc": "2.0", "id": gw(1), "method": "ping"}),
+    )
+    .await;
+    let ping = recv(&mut h.rmcp_in).await;
+    assert_eq!(ping["method"], json!("ping"));
+    let sdk = ping["id"].clone();
+    assert!(is_guard_id(&sdk) && sdk != work, "{sdk}");
+    let dropped = h.guard.stats().dropped.load(Ordering::Relaxed);
+    reply_and_probe_plain(
+        &mut h,
+        &[json!({"jsonrpc": "2.0", "id": gw(1), "result": {}})],
+    )
+    .await;
+    assert_eq!(
+        h.guard.stats().dropped.load(Ordering::Relaxed),
+        dropped + 2,
+        "a reply under the Host's text is nobody's"
+    );
+    silent(&mut h.output).await;
+    send(
+        &mut h.rmcp_out,
+        json!({"jsonrpc": "2.0", "id": sdk, "result": {}}),
+    )
+    .await;
+    let reply = recv(&mut h.output).await;
+    assert_eq!(
+        (reply["id"].clone(), reply["result"].clone()),
+        (gw(1), json!({}))
+    );
+}
+
+/// A reply already handed off but not flushed keeps its admission unsettled: the next request is not started while
+/// the flush is parked, a cancel of the delivered reply is a completed-request cancel that goes nowhere, and the
+/// flush's completion is what settles the slot.
+#[tokio::test]
+async fn a_pending_flush_keeps_the_slot_unsettled_until_the_flush_completes() {
+    let mut h = held();
+    h.wire.release(usize::MAX / 2);
+    h.wire.set_flush(Flush::Pending);
+    send(&mut h.input, call(1)).await;
+    send(&mut h.input, call(2)).await;
+    let first = recv(&mut h.rmcp_in).await["id"].clone();
+    assert_eq!(first, json!(1));
+    send(&mut h.rmcp_out, response(&first)).await;
+    let wire = h.wire.clone();
+    until(
+        "the whole line was handed off and its flush polled",
+        move || wire.lines().len() == 1 && wire.flush_polls() >= 1,
+    )
+    .await;
+    h.guard.handler_ended(&first);
+    silent(&mut h.rmcp_in).await;
+    send(&mut h.input, cancel(1)).await;
+    silent(&mut h.rmcp_in).await;
+    h.wire.set_flush(Flush::Ready);
+    assert_eq!(recv(&mut h.rmcp_in).await["id"], json!(2));
+    assert_eq!(h.wire.lines().len(), 1, "nothing was written twice");
+}
+
+/// A failed flush of handed-off bytes ends the session as a blocked write: the bytes stay, nothing follows, and the
+/// next request is never started.
+#[tokio::test]
+async fn a_failed_flush_ends_the_session_as_a_blocked_write() {
+    let mut h = held();
+    h.wire.release(usize::MAX / 2);
+    h.wire.set_flush(Flush::Fail);
+    send(&mut h.input, call(1)).await;
+    send(&mut h.input, call(2)).await;
+    assert_eq!(recv(&mut h.rmcp_in).await["id"], json!(1));
+    send(&mut h.rmcp_out, response(&json!(1))).await;
+    assert_eq!(end_of_held(&h).await, SessionEnd::WriteBlocked);
+    let wire = h.wire.clone();
+    until("the writer is gone", move || wire.dropped()).await;
+    assert_eq!(h.wire.lines().len(), 1, "the handed-off line stays");
+    // The bare guard only publishes the end reason; the dispatcher parked on its select looks at it again at its next
+    // wake. The normal teardown that follows is the Host's input closing, which is what shows rmcp its end of input
+    // (the dropped output adapter above is not that observation): call 2 was never started.
+    drop(h.input);
+    let mut rest = String::new();
+    timeout(Duration::from_secs(3), h.rmcp_in.read_line(&mut rest))
+        .await
+        .expect("rmcp sees the end in time")
+        .unwrap();
+    assert!(rest.is_empty(), "no further request reached rmcp: {rest}");
+}
+
+/// A flush that never completes is bounded: at the write deadline the session ends as a blocked write, whatever was
+/// handed off stays and no later line goes out. Virtual time, driven only by the runtime's own idle advance.
+#[tokio::test(start_paused = true)]
+async fn a_flush_that_never_completes_ends_the_session_at_the_write_deadline() {
+    let mut h = held();
+    h.wire.release(usize::MAX / 2);
+    h.wire.set_flush(Flush::Pending);
+    send(&mut h.input, call(1)).await;
+    assert_eq!(recv(&mut h.rmcp_in).await["id"], json!(1));
+    send(&mut h.rmcp_out, response(&json!(1))).await;
+    let wire = h.wire.clone();
+    until("the flush was reached", move || wire.flush_polls() >= 1).await;
+    let ended = timeout(WRITE_DEADLINE + Duration::from_secs(2), h.guard.wait_end())
+        .await
+        .expect("the write deadline ends the session");
+    assert_eq!(ended, SessionEnd::WriteBlocked);
+    assert_eq!(h.wire.lines().len(), 1);
+}
+
+/// A late SDK rejection of a cancelled request, in both orders of the reply and the handler's end: the slot retires
+/// once, the late reply is never written, and the next admission is not held.
+#[tokio::test]
+async fn a_late_sdk_rejection_of_a_cancelled_request_retires_once_in_both_orders() {
+    for order in ["reply_first", "handler_first"] {
+        let mut h = host();
+        send(&mut h.input, call(1)).await;
+        let first = recv(&mut h.rmcp_in).await["id"].clone();
+        assert_eq!(first, json!(1), "{order}");
+        send(&mut h.input, cancel(1)).await;
+        assert_eq!(recv(&mut h.rmcp_in).await, cancel(1), "{order}");
+        let rejection =
+            json!({"jsonrpc": "2.0", "id": 1, "error": {"code": -32601, "message": "rejected"}});
+        let dropped = h.guard.stats().dropped.load(Ordering::Relaxed);
+        if order == "reply_first" {
+            send(&mut h.rmcp_out, rejection.clone()).await;
+            let guard = h.guard.clone();
+            until("the rejection was bound and dropped", move || {
+                guard.stats().dropped.load(Ordering::Relaxed) == dropped + 1
+            })
+            .await;
+        } else {
+            h.guard.handler_ended(&first);
+        }
+        send(&mut h.input, call(2)).await;
+        let two = next_call(&mut h.rmcp_in).await["id"].clone();
+        if order == "handler_first" {
+            send(&mut h.rmcp_out, rejection).await;
+            let guard = h.guard.clone();
+            until("the late rejection was dropped", move || {
+                guard.stats().dropped.load(Ordering::Relaxed) == dropped + 1
+            })
+            .await;
+        }
+        silent(&mut h.output).await;
+        send(&mut h.rmcp_out, response(&two)).await;
+        assert_eq!(recv(&mut h.output).await["id"], json!(2), "{order}");
+    }
+}
+
+/// A cancelled request is held until its handler or the SDK's own reply ends it: no elapsed time retires it, so a
+/// waiting request is refused (Busy) rather than admitted under an unresolved obligation, and the handler's end
+/// then frees the slot for the next admission.
+#[tokio::test(start_paused = true)]
+async fn a_cancelled_request_is_held_until_its_handler_or_the_sdk_reply_ends_it() {
+    let mut h = host();
+    send(&mut h.input, call(1)).await;
+    send(&mut h.input, call(2)).await;
+    let first = recv(&mut h.rmcp_in).await["id"].clone();
+    assert_eq!(first, json!(1));
+    send(&mut h.input, cancel(1)).await;
+    assert_eq!(recv(&mut h.rmcp_in).await, cancel(1));
+    sleep(WAIT_LIMIT + Duration::from_secs(10)).await;
+    let busy = recv(&mut h.output).await;
+    assert_eq!(
+        (busy["id"].clone(), busy["error"]["message"].clone()),
+        (json!(2), json!("Busy"))
+    );
+    send(&mut h.input, call(3)).await;
+    sleep(WAIT_LIMIT + Duration::from_secs(1)).await;
+    let busy = recv(&mut h.output).await;
+    assert_eq!(
+        (busy["id"].clone(), busy["error"]["message"].clone()),
+        (json!(3), json!("Busy"))
+    );
+    silent(&mut h.rmcp_in).await;
+    h.guard.handler_ended(&first);
+    send(&mut h.input, call(4)).await;
+    assert_eq!(
+        next_call(&mut h.rmcp_in).await["method"],
+        json!("tools/call")
+    );
+}
+
+/// The entry ticket of a request cancelled before its handler began is revoked: the delayed callback gets no
+/// admission, does no work and, when it ends, frees exactly its own slot; a callback of an earlier admission can
+/// neither enter nor retire a later one.
+#[tokio::test]
+async fn an_orphan_handler_callback_cannot_enter_retire_or_attach_to_a_later_admission() {
+    let mut h = host();
+    send(&mut h.input, call(1)).await;
+    send(&mut h.input, call(2)).await;
+    let first = recv(&mut h.rmcp_in).await["id"].clone();
+    assert_eq!(first, json!(1));
+    send(&mut h.input, cancel(1)).await;
+    assert_eq!(recv(&mut h.rmcp_in).await, cancel(1));
+    // Cancelled before entry: the delayed callback is refused, yet it is the obligation that ends the slot.
+    assert!(h.guard.handler_began(&first).is_none());
+    silent(&mut h.rmcp_in).await;
+    h.guard.handler_ended(&first);
+    let two = next_call(&mut h.rmcp_in).await["id"].clone();
+    // The earlier admission's callback arrives again, late: no entry, no retirement of the later slot.
+    assert!(h.guard.handler_began(&first).is_none());
+    h.guard.handler_ended(&first);
+    send(&mut h.input, call(3)).await;
+    silent(&mut h.rmcp_in).await;
+    // The later admission's own handler enters, keeps its slot to its end, and the Host id comes back with its ticket.
+    let (_, host_id) = h
+        .guard
+        .handler_began(&two)
+        .expect("the later admission's own handler");
+    assert_eq!(host_id, json!(2));
+    send(&mut h.rmcp_out, response(&two)).await;
+    assert_eq!(recv(&mut h.output).await["id"], json!(2));
+    silent(&mut h.rmcp_in).await;
+    h.guard.handler_ended(&two);
+    assert_eq!(
+        next_call(&mut h.rmcp_in).await["method"],
+        json!("tools/call")
+    );
 }

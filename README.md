@@ -8,6 +8,7 @@ A local Code Mode Gateway developed in Rust. In Claude Code and Codex it explore
 
 - Closed changes: native-gate (Windows Native gate), run-code-slice (P0 `run-code`), run-code-fixes (defect fixes and gate row recollection), maint-2026-12 (dependency updates and regate automation), m2-synthetic-gateway (the first M2 change: the stdio MCP Gateway `codemode-gateway.exe` in its own Cargo workspace, a fixed synthetic MCP server, mode G discovery tools and mode H Broker-direct tools), m2-run-code (the second M2 change: in mode G, `run_code` relays only the reviewed fixed fixtures through `codemode.exe relay` into a fresh gate-verified Worker, which reaches the allowed synthetic tools through the Gateway's Broker decision; internal IPC version 2, in-code discovery (`tools.search`, `tools.describe`), TS declarations in `get_tool_definition` results and explicit content blocks (`tools.result`)).
 - What exists: a 4-crate core on Rust 1.100.1 (protocol, sandbox, worker, cli), an rquickjs-based Worker JS runtime, Mock Broker authorization for `codemode run-code`, gate acceptance table row matching, doctor and conformance, and the Gateway workspace.
+- Open change: m3-authorization (the M3 server registration and authorization change). It adds an explicit settings version 2 with exact synthetic grants, a settings-origin proof for both versions, a separate local grant for the fixed `run_code` entry, and synthetic evidence rows for N-10. N-10 is not claimed as passed, and the change authorizes nothing real.
 - What does not exist: real MCP servers, authentication or a real Broker connection. The only tools that can run are synthetic: the Mock Broker tools and the synthetic server's tools.
 - Gate acceptance table rows live in a git-excluded location on each PC, and without a matching row execution is refused (fail-closed). Checks and limits follow the local evidence record of each change (git-excluded `artifacts/<id>/verification.md`).
 
@@ -17,6 +18,13 @@ A local Code Mode Gateway developed in Rust. In Claude Code and Codex it explore
 - Without a gate row that matches this PC and the current images, a listed fixture is refused with `MissingCapability` at stage `Probed`, and no Worker is created.
 - A run holds the Gateway's single active slot for up to about 26 seconds (preparation, execution, reaping and inspection). Other tool calls from the Host wait in the queue and get `Busy` when they cannot start within 5 seconds.
 - No token, round-trip or latency gain is claimed: with fixed fixtures only, nothing about model-written code is measured.
+
+## Operator requirements and current limits
+
+- The Gateway is a stdio server started by a Host application. It reads one settings file, `.local/config/gateway.json`, from a private local installation and cannot be pointed at another file. Before it reads the file it proves that the file and every directory above it are on a fixed local NTFS volume, are not links, belong to the current user or a trusted system principal and cannot be changed by other principals; otherwise it refuses to start, for settings version 1 as well as version 2. It never retries, falls back or changes permissions.
+- The operator fixes the launch (the Gateway executable, one `--profile` name and both stdio endpoints) in user-controlled Host settings. A profile name and a client hint do not authenticate a caller, and a party that controls the launch as the same user can choose any configured profile. A project-controlled launch is not a supported deployment.
+- Settings version 1 keeps the fixed synthetic catalog. Version 2 must be selected explicitly in the file; it inherits nothing from version 1, never falls back to it, and allows only exact synthetic operations (`echo` with one of two fixed messages, `slow` with no arguments and the fixed `run_code` entry). The settings and the selected profile are read once at start; changing them needs a new process.
+- Limits: one active request at a time; a list change on a version 2 connection blocks that connection for the rest of the process; no real MCP server, account, credential, URL or arbitrary code is accepted; the gate acceptance table, the unproved N-10 rows and the Native sustained-use hold remain in force. Refusals print one fixed line without machine-specific paths or settings content.
 
 ## Run lock and owner recovery
 
@@ -31,7 +39,7 @@ Details: [gateway §11.10](docs/specs/gateway.md#1110-lifecycle-stop-causes-and-
 
 ## Direction
 
-[product](docs/specs/product.md) owns goals, non-goals, stages, deferral conditions and development operations. The current stage is the synthetic MCP Gateway (M2), delivered in two changes: the first (closed) is the Gateway and synthetic server, the second (closed) the `run_code` relay.
+[product](docs/specs/product.md) owns goals, non-goals, stages, deferral conditions and development operations. The current stage is the synthetic MCP Gateway: M2 was delivered in two changes, the first (closed) the Gateway and synthetic server, the second (closed) the `run_code` relay, and M3 (server registration and authorization, still synthetic) is open.
 
 ## Troubleshooting
 
@@ -45,9 +53,9 @@ Details: [gateway §11.10](docs/specs/gateway.md#1110-lifecycle-stop-causes-and-
 | [workspace](docs/specs/workspace.md) | Rust packages, build, Git, Host instruction wiring |
 | [ipc-protocol](docs/specs/ipc-protocol.md) | IPC v2, run state, P0 limits, error contract |
 | [native-gate](docs/specs/native-gate.md) | Windows Native gate: support conditions, gate acceptance table rows, Host demotion, Worker isolation, residual risks |
-| [conformance](docs/specs/conformance.md) | Native conformance cases, commands (C-nn), verdicts, N-08 observer, regression rules |
+| [conformance](docs/specs/conformance.md) | Native conformance cases, commands (C-nn), verdicts, N-08 observer, regression rules, synthetic N-10 evidence rows |
 | [run-code](docs/specs/run-code.md) | `run-code` and `relay` execution paths, Worker JS surface, Mock Broker authorization, Host relay, fixed and relay fixture expectations, known limitations |
-| [gateway](docs/specs/gateway.md) | Gateway and Broker design inputs (no authority to run; §10 and §11 are the binding contracts of the two M2 changes, §11 the `run_code` relay): execution modes G/H/X, authorization, budgets, staged MCP capabilities, gates N-10–N-12, Host support table |
+| [gateway](docs/specs/gateway.md) | Gateway and Broker design inputs (no authority to run; §10 and §11 are the binding contracts of the two M2 changes, §11 the `run_code` relay, and §12 the synthetic exact-authorization contract of M3): execution modes G/H/X, authorization, budgets, staged MCP capabilities, gates N-10–N-12, Host support table |
 | [regate](docs/specs/regate.md) | Regate procedure, `scripts/regate.ps1` steps, row draft rules, drive-change test |
 | [decisions](docs/specs/decisions.md) | User design decisions D-1–D-14 |
 

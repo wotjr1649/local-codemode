@@ -1,7 +1,7 @@
 //! AC-3 settings rows and AC-4 registration from settings (R2, R5).
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 
 use codemode_gateway::broker::{Decision, Principal, Registration, Target, decide};
@@ -193,22 +193,18 @@ fn malformed_and_oversize_input_is_refused() {
     );
 }
 
-struct TestRoot(PathBuf);
+use codemode_gateway::spawn::HoldDirectory;
+#[path = "support/private_root.rs"]
+mod private_root;
+use private_root::PrivateRoot;
+#[path = "support/bounded.rs"]
+mod bounded;
+
+struct TestRoot(PrivateRoot);
 
 impl TestRoot {
     fn new(case: &str) -> Self {
-        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/gateway/test-roots");
-        fs::create_dir_all(&base).unwrap();
-        // mklink needs a plain backslash path, so resolve the base and drop the verbatim prefix.
-        let base = PathBuf::from(
-            fs::canonicalize(&base)
-                .unwrap()
-                .to_str()
-                .unwrap()
-                .trim_start_matches(r"\\?\"),
-        );
-        let p = base.join(format!("settings-{case}"));
-        let _ = fs::remove_dir_all(&p);
+        let p = PrivateRoot::new(&format!("settings-{case}"));
         fs::create_dir_all(p.join(".local")).unwrap();
         TestRoot(p)
     }
@@ -221,19 +217,23 @@ impl TestRoot {
     }
 }
 
-impl Drop for TestRoot {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn junction(link: &Path, target: &Path) {
-    let out = Command::new("cmd")
-        .args(["/C", "mklink", "/J"])
-        .arg(link)
-        .arg(target)
-        .output()
-        .unwrap();
+fn junction(root: &PrivateRoot, config: bool) {
+    // Only fixed, relative literals reach the command interpreter. The verified
+    // parent is passed as the process cwd, never interpolated into a command.
+    let (link, target) = if config {
+        (r".local\config", "real-config")
+    } else {
+        (".local", "real-local")
+    };
+    let system = PathBuf::from(env!("SystemRoot"));
+    assert!(system.is_absolute());
+    let out = bounded::run(
+        root,
+        Command::new(system.join(r"System32\cmd.exe"))
+            .current_dir(root)
+            .args(["/D", "/V:OFF", "/C", "mklink", "/J", link, target]),
+        std::time::Instant::now() + std::time::Duration::from_secs(10),
+    );
     assert!(out.status.success(), "junction creation failed");
 }
 
@@ -277,7 +277,7 @@ fn load_refuses_links_on_the_path() {
     let real = t.0.join("real-config");
     fs::create_dir_all(&real).unwrap();
     fs::write(real.join("gateway.json"), VALID).unwrap();
-    junction(&t.config_dir(), &real);
+    junction(&t.0, true);
     assert_eq!(Settings::load(&t.0), Err(StartError::SettingsLink));
     fs::remove_dir(t.config_dir()).unwrap();
 
@@ -287,7 +287,7 @@ fn load_refuses_links_on_the_path() {
     fs::create_dir_all(real.join("config")).unwrap();
     fs::write(real.join("config").join("gateway.json"), VALID).unwrap();
     fs::remove_dir(t.0.join(".local")).unwrap();
-    junction(&t.0.join(".local"), &real);
+    junction(&t.0, false);
     assert_eq!(Settings::load(&t.0), Err(StartError::SettingsLink));
     fs::remove_dir(t.0.join(".local")).unwrap();
 

@@ -1,0 +1,9443 @@
+//! N-10. Closed synthetic inputs. No live account, profile, core or Worker.
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
+
+use codemode_gateway::broker::{Decision, Principal, Target, decide};
+use codemode_gateway::guard::{REQUEST_MESSAGES, SessionEnd, Violation};
+use codemode_gateway::record::{
+    HostCategory, JobResult, Record, Revision, Writer, read as read_record, write_at,
+};
+use codemode_gateway::run::CoreLaunch;
+use codemode_gateway::server::{IDENTITY_REFUSED, INVALID_ARGUMENTS};
+use codemode_gateway::settings::{Configuration, Host, MAX_SETTINGS_BYTES, Mode};
+use codemode_gateway::start::{HINT_VAR, HintResult, StartError, expected_client_name};
+use serde_json::{Value, json};
+
+use gateway::*;
+
+const V1: &str = r#"{"version":1,"profiles":{"session":{"mode":"H","host":"codex","record":false}},"servers":[{"server_id":"synth","allow":["echo"]}]}"#;
+const GATEWAY: &str = "codemode-gateway.exe";
+const SYNTH: &str = "codemode-synth-server.exe";
+const LAYOUT: &str = r"target\gateway\x86_64-pc-windows-msvc\debug";
+const BOUND: Duration = Duration::from_secs(15);
+
+fn policy(mode: Mode) -> Value {
+    let grants = json!(["echo-synthetic", "echo-found", "slow-empty"]);
+    let mut value = json!({
+        "version":2,
+        "user":grants,
+        "hosts":{"claude-code":[],"codex":grants},
+        "profiles":{"session":{"mode":"H","host":"codex","record":false,"allow":grants}},
+        "servers":[{"server_id":"synth","allow":grants}]
+    });
+    if mode == Mode::G {
+        value["profiles"]["session"]["mode"] = json!("G");
+        for pointer in ["/user", "/hosts/codex", "/profiles/session/allow"] {
+            value
+                .pointer_mut(pointer)
+                .unwrap()
+                .as_array_mut()
+                .unwrap()
+                .push(json!("run-fixed"));
+        }
+    }
+    value
+}
+
+use codemode_gateway::spawn::HoldDirectory;
+#[path = "support/private_root.rs"]
+mod private_root;
+use private_root::PrivateRoot;
+#[path = "support/bounded.rs"]
+mod bounded;
+
+/// A fresh, privately inherited synthetic installation. No permission changes.
+/// Use create_dir exclusively. Never adopt or delete an existing directory.
+struct Root(PrivateRoot);
+
+impl Root {
+    fn new(name: &str) -> Self {
+        let t = Self(PrivateRoot::new(&format!("n10-{name}")));
+        fs::create_dir_all(t.0.join(".local/config")).unwrap();
+        fs::write(t.0.join("Cargo.toml"), "").unwrap();
+        t.write(V1.as_bytes());
+        Configuration::load(&t.0).expect("positive control for private root");
+        t
+    }
+    fn path(&self) -> PathBuf {
+        self.0.join(".local/config/gateway.json")
+    }
+    fn dir(&self) -> PathBuf {
+        self.0.join(LAYOUT)
+    }
+    fn write(&self, bytes: &[u8]) {
+        fs::write(self.path(), bytes).unwrap();
+    }
+    fn load(&self, value: &Value) -> Result<Configuration, StartError> {
+        self.write(&serde_json::to_vec(value).unwrap());
+        Configuration::load(&self.0)
+    }
+    fn install(&self) {
+        let dir = self.dir();
+        fs::create_dir_all(&dir).unwrap();
+        let build = PathBuf::from(env!("CARGO_BIN_EXE_codemode-gateway"));
+        let synth = build.parent().unwrap().join(SYNTH);
+        assert!(synth.is_file(), "build the locked Gateway workspace first");
+        fs::copy(&build, dir.join(GATEWAY)).unwrap();
+        fs::copy(synth, dir.join(SYNTH)).unwrap();
+    }
+    fn command(&self, command: &str) -> Command {
+        let mut c = Command::new(self.dir().join(GATEWAY));
+        c.args([command, "--profile", "session"])
+            .env_remove(HINT_VAR)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        c
+    }
+    fn output(&self, command: &str) -> std::process::Output {
+        bounded::run(&self.0, &mut self.command(command), Instant::now() + BOUND)
+    }
+    fn doctor_json(&self) -> Value {
+        let out = self.output("doctor");
+        assert!(out.status.success() && out.stderr.is_empty());
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+    /// One command with the Code Mode hint variable set to a fixed value, or left absent.
+    fn output_with_hint(&self, command: &str, hint: Option<&str>) -> std::process::Output {
+        let mut c = self.command(command);
+        if let Some(value) = hint {
+            c.env(HINT_VAR, value);
+        }
+        bounded::run(&self.0, &mut c, Instant::now() + BOUND)
+    }
+    fn check_commands(&self, error: Option<StartError>) {
+        let valid = error.is_none();
+        let doctor = self.output("doctor");
+        assert!(doctor.status.success() && doctor.stderr.is_empty());
+        let line: Value = serde_json::from_slice(&doctor.stdout).unwrap();
+        assert_eq!(line["root_found"], true);
+        assert_eq!(line["settings_valid"], valid);
+        assert_eq!(line["profile"].is_object(), valid);
+        assert!(!String::from_utf8_lossy(&doctor.stdout).contains("echo-synthetic"));
+        let serve = self.output("serve");
+        assert_eq!(serve.status.code(), Some(if valid { 0 } else { 2 }));
+        if let Some(expected) = error {
+            let report = std::str::from_utf8(&serve.stderr).expect("fixed UTF-8 error");
+            assert_eq!(report.lines().count(), 1);
+            assert!(
+                report.trim_end() == expected.message(),
+                "unexpected startup diagnostic"
+            );
+        }
+        assert_eq!(serve.status.success(), valid);
+        assert!(serve.stdout.is_empty());
+        assert_eq!(serve.stderr.is_empty(), valid);
+        assert!(!String::from_utf8_lossy(&serve.stderr).contains("echo-synthetic"));
+    }
+}
+
+#[test]
+fn settings_origin() {
+    let t = Root::new("settings");
+    t.install();
+    let old = Configuration::load(&t.0).unwrap();
+    assert!(!old.v2());
+    t.check_commands(None);
+    let v2 = policy(Mode::H);
+    let session = t.load(&v2).unwrap();
+    assert!(session.v2());
+    t.check_commands(None);
+    for value in [
+        json!({}),
+        json!(null),
+        json!(-1),
+        json!(2.0),
+        json!("2"),
+        json!(true),
+        json!(3),
+    ] {
+        let mut bad = v2.clone();
+        bad["version"] = value;
+        assert!(t.load(&bad).is_err());
+    }
+    let mut mixed: Value = serde_json::from_str(V1).unwrap();
+    mixed["version"] = json!(2);
+    assert!(t.load(&mixed).is_err());
+    t.check_commands(Some(StartError::SettingsInvalid));
+    for pointer in [
+        "/user",
+        "/hosts/codex",
+        "/profiles/session/allow",
+        "/servers/0/allow",
+    ] {
+        let mut bad = v2.clone();
+        *bad.pointer_mut(pointer).unwrap() = json!(["echo-found", "echo-found"]);
+        assert!(matches!(t.load(&bad), Err(StartError::SettingsDuplicate)));
+    }
+    let mut bad = v2.clone();
+    bad["profiles"]["unused"] =
+        json!({"host":"codex","mode":"H","record":false,"allow":["run-fixed"]});
+    assert!(t.load(&bad).is_err());
+    let mut bad = v2.clone();
+    bad["servers"][0]["allow"] = json!(["run-fixed"]);
+    assert!(t.load(&bad).is_err());
+    // A missing selector and an unknown member at every level are refused as one invalid schema.
+    let mut bad = v2.clone();
+    bad.as_object_mut().unwrap().remove("version");
+    assert!(matches!(t.load(&bad), Err(StartError::SettingsInvalid)));
+    for pointer in ["", "/hosts", "/profiles/session", "/servers/0"] {
+        let mut bad = v2.clone();
+        bad.pointer_mut(pointer).unwrap()["unknown"] = json!(1);
+        assert!(
+            matches!(t.load(&bad), Err(StartError::SettingsInvalid)),
+            "unknown member at {pointer}"
+        );
+    }
+    // A grant outside the compiled set is refused in every list position.
+    for pointer in [
+        "/user",
+        "/hosts/codex",
+        "/profiles/session/allow",
+        "/servers/0/allow",
+    ] {
+        for grant in [
+            "echo",
+            "*",
+            "ECHO-FOUND",
+            "echo-found ",
+            "synth/echo",
+            "fail",
+        ] {
+            let mut bad = v2.clone();
+            *bad.pointer_mut(pointer).unwrap() = json!([grant]);
+            assert!(
+                matches!(t.load(&bad), Err(StartError::SettingsInvalid)),
+                "grant outside the set at {pointer}"
+            );
+        }
+    }
+    // Repeated decoded names are found at every depth of the original text, before any schema check.
+    let text = v2.to_string();
+    for (from, to) in [
+        (r#""version":2"#, r#""version":2,"version":2"#),
+        (r#""codex":["#, r#""codex":[],"codex":["#),
+        (r#""session":{"#, r#""session":{},"session":{"#),
+        (r#""record":false"#, r#""record":false,"rec\u006frd":false"#),
+        (
+            r#""server_id":"synth""#,
+            r#""server_id":"synth","server_id":"synth""#,
+        ),
+    ] {
+        assert!(text.contains(from), "fixture text changed");
+        t.write(text.replacen(from, to, 1).as_bytes());
+        assert!(
+            matches!(
+                Configuration::load(&t.0),
+                Err(StartError::SettingsDuplicate)
+            ),
+            "repeated name for {from}"
+        );
+    }
+    for version in [V1.to_owned(), v2.to_string()] {
+        let repeated = version.replacen(
+            r#""record":false"#,
+            r#""record":false,"rec\u006frd":true"#,
+            1,
+        );
+        t.write(repeated.as_bytes());
+        assert!(matches!(
+            Configuration::load(&t.0),
+            Err(StartError::SettingsDuplicate)
+        ));
+        let mut bytes = version.into_bytes();
+        bytes.resize(MAX_SETTINGS_BYTES, b' ');
+        t.write(&bytes);
+        assert!(Configuration::load(&t.0).is_ok());
+        bytes.push(b' ');
+        t.write(&bytes);
+        assert!(matches!(
+            Configuration::load(&t.0),
+            Err(StartError::SettingsTooLarge)
+        ));
+    }
+    fs::remove_file(t.path()).unwrap();
+    t.check_commands(Some(StartError::SettingsMissing));
+    assert!(session.v2() && !old.v2());
+}
+
+#[tokio::test(start_paused = true)]
+async fn intersection() {
+    let t = Root::new("intersection");
+    let p = Principal {
+        host: Host::Codex,
+        mode: Mode::H,
+    };
+    for role in [
+        "/user",
+        "/hosts/codex",
+        "/profiles/session/allow",
+        "/servers/0/allow",
+    ] {
+        let mut data = policy(Mode::H);
+        *data.pointer_mut(role).unwrap() = json!([]);
+        let r = t.load(&data).unwrap().registration("session").unwrap();
+        assert!(r.pairs().is_empty());
+        assert_eq!(
+            decide(&r, &p, &Target::Server("synth".into())),
+            Decision::Deny
+        );
+    }
+    let mut data = policy(Mode::H);
+    data["user"] = json!(["echo-found"]);
+    data["hosts"]["codex"] = json!(["echo-synthetic"]);
+    let mismatched = t.load(&data).unwrap().registration("session").unwrap();
+    assert!(mismatched.pairs().is_empty());
+    data["hosts"]["codex"] = json!(["echo-found"]);
+    let matching = t.load(&data).unwrap().registration("session").unwrap();
+    assert_eq!(matching.pairs(), [("synth".into(), "echo".into())]);
+    assert_eq!(decide(&matching, &p, &Target::Run), Decision::Deny);
+    assert_eq!(
+        decide(
+            &matching,
+            &Principal {
+                host: Host::ClaudeCode,
+                ..p
+            },
+            &Target::Server("synth".into())
+        ),
+        Decision::Deny
+    );
+    assert!(mismatched.pairs().is_empty());
+    // Four lists that each overlap another but share no grant give nothing.
+    data["user"] = json!(["echo-found", "echo-synthetic"]);
+    data["hosts"]["codex"] = json!(["echo-found"]);
+    data["profiles"]["session"]["allow"] = json!(["echo-synthetic", "echo-found"]);
+    data["servers"][0]["allow"] = json!(["echo-synthetic"]);
+    assert!(
+        t.load(&data)
+            .unwrap()
+            .registration("session")
+            .unwrap()
+            .pairs()
+            .is_empty()
+    );
+
+    // The same decision at the real recipient. Removing any one layer leaves an empty projection: no child,
+    // no downstream message and the same indistinguishable denial. Counts come from the scripted recipient.
+    let full = ["echo-synthetic", "echo-found", "slow-empty"];
+    for removed in 0..4 {
+        let list = |layer: usize| choose(layer != removed, &full);
+        let cfg = t.load(&layers(list(0), list(1), list(2), list(3))).unwrap();
+        let seen = Arc::new(Seen::default());
+        let probe = seen.clone();
+        h_session(&cfg, Rev::Modern, seen, |mut w| async move {
+            w.ready().await;
+            assert!(w.names().await.is_empty());
+            assert!(denied_h(
+                &w.call("synth__echo", json!({"message": "found"})).await
+            ));
+            assert!(denied_h(&w.call("synth__slow", json!({})).await));
+            assert!(
+                w.recv_within(Duration::from_millis(200)).await.is_none(),
+                "nothing else is sent to the Host"
+            );
+        })
+        .await;
+        assert_eq!((probe.starts(), probe.total()), (0, 0), "layer {removed}");
+    }
+    // Disjoint targets: both names exist in some layer, but no complete tuple is effective everywhere.
+    let cfg = t
+        .load(&layers(&["echo-found"], &["echo-synthetic"], &full, &full))
+        .unwrap();
+    let seen = Arc::new(Seen::default());
+    let probe = seen.clone();
+    h_session(&cfg, Rev::Legacy, seen, |mut w| async move {
+        w.ready().await;
+        assert!(w.names().await.is_empty());
+        assert!(denied_h(
+            &w.call("synth__echo", json!({"message": "found"})).await
+        ));
+        assert!(denied_h(
+            &w.call("synth__echo", json!({"message": "synthetic"})).await
+        ));
+    })
+    .await;
+    assert_eq!((probe.starts(), probe.total()), (0, 0));
+
+    // Positive control: every layer allows everything. One start, one list, and the exact recipient payloads.
+    for rev in [Rev::Legacy, Rev::Modern] {
+        let cfg = t.load(&layers(&full, &full, &full, &full)).unwrap();
+        let seen = Arc::new(Seen::default());
+        let probe = seen.clone();
+        h_session(&cfg, rev, seen, |mut w| async move {
+            w.ready().await;
+            let list = w.list().await;
+            let tools = list["result"]["tools"].as_array().unwrap();
+            let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+            assert_eq!(names, ["synth__echo", "synth__slow"]);
+            assert!(
+                tools[0]["inputSchema"]["properties"]["message"]["enum"]
+                    == json!(["synthetic", "found"]),
+                "the full enum"
+            );
+            assert!(ok_h(
+                &w.call("synth__echo", json!({"message": "found"})).await
+            ));
+        })
+        .await;
+        assert_eq!(probe.starts(), 1);
+        let calls = probe.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["params"]["name"], "echo");
+        assert_eq!(calls[0]["params"]["arguments"], json!({"message": "found"}));
+    }
+
+    // Narrower: the server list allows one value. The list schema, the call and the recipient all agree.
+    let cfg = t
+        .load(&layers(&full, &full, &full, &["echo-found"]))
+        .unwrap();
+    let seen = Arc::new(Seen::default());
+    let probe = seen.clone();
+    h_session(&cfg, Rev::Modern, seen, |mut w| async move {
+        w.ready().await;
+        let list = w.list().await;
+        let tools = list["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["name"], "synth__echo");
+        assert!(
+            tools[0]["inputSchema"]["properties"]["message"]["enum"] == json!(["found"]),
+            "the narrowed enum"
+        );
+        assert!(denied_h(
+            &w.call("synth__echo", json!({"message": "synthetic"})).await
+        ));
+        assert!(denied_h(&w.call("synth__slow", json!({})).await));
+        assert!(ok_h(
+            &w.call("synth__echo", json!({"message": "found"})).await
+        ));
+    })
+    .await;
+    let calls = probe.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["params"]["arguments"], json!({"message": "found"}));
+}
+
+#[test]
+fn isolated_bindings() {
+    let t = Root::new("labels");
+    for key in [
+        "account",
+        "tenant",
+        "audience",
+        "target",
+        "redirect",
+        "command",
+        "args",
+        "env",
+        "credentials",
+        "url",
+    ] {
+        let mut data = policy(Mode::H);
+        data["servers"][0][key] = json!("closed-label");
+        assert!(t.load(&data).is_err());
+    }
+    for pointer in ["", "/hosts", "/profiles/session"] {
+        for key in [
+            "account", "tenant", "audience", "target", "redirect", "command", "url",
+        ] {
+            let mut data = policy(Mode::H);
+            data.pointer_mut(pointer).unwrap()[key] = json!("closed-label");
+            assert!(t.load(&data).is_err(), "closed label at {pointer}");
+        }
+    }
+    let mut data = policy(Mode::H);
+    data["servers"][0]["server_id"] = json!("other");
+    assert!(t.load(&data).is_err());
+    data["servers"][0]["server_id"] = json!("synth");
+    assert!(t.load(&data).is_ok());
+}
+
+#[test]
+fn object_binding() {
+    let t = Root::new("binding");
+    t.install();
+    let alias = t.0.join("second");
+    for raw in [V1.to_owned(), policy(Mode::H).to_string()] {
+        t.write(raw.as_bytes());
+        fs::hard_link(t.path(), &alias).unwrap();
+        assert!(matches!(
+            Configuration::load(&t.0),
+            Err(StartError::SettingsOrigin)
+        ));
+        t.check_commands(Some(StartError::SettingsOrigin));
+        fs::remove_file(&alias).unwrap();
+        assert!(Configuration::load(&t.0).is_ok());
+    }
+    t.check_commands(None);
+    // A junction in place of the configuration directory is a link: both commands refuse before any child.
+    let real = t.0.join("real-config");
+    fs::create_dir(&real).unwrap();
+    fs::write(real.join("gateway.json"), V1).unwrap();
+    let link = t.0.join(".local").join("config");
+    fs::remove_file(t.path()).unwrap();
+    fs::remove_dir(&link).unwrap();
+    junction(&t.0);
+    assert!(matches!(
+        Configuration::load(&t.0),
+        Err(StartError::SettingsLink)
+    ));
+    t.check_commands(Some(StartError::SettingsLink));
+    // Removing the junction removes only the link.
+    fs::remove_dir(&link).unwrap();
+    assert!(real.join("gateway.json").is_file());
+}
+
+fn junction(root: &PrivateRoot) {
+    // Only fixed relative literals reach the command interpreter. The verified root is its cwd.
+    let system = PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot"));
+    assert!(system.is_absolute());
+    let out = bounded::run(
+        root,
+        Command::new(system.join(r"System32\cmd.exe"))
+            .current_dir(root)
+            .args([
+                "/D",
+                "/V:OFF",
+                "/C",
+                "mklink",
+                "/J",
+                r".local\config",
+                "real-config",
+            ]),
+        Instant::now() + BOUND,
+    );
+    assert!(out.status.success(), "junction creation failed");
+}
+
+// ---------------------------------------------------------------- policies and launch records
+
+/// A one-profile H policy with an explicit list for each of the four layers.
+fn layers(user: &[&str], host: &[&str], profile: &[&str], server: &[&str]) -> Value {
+    json!({
+        "version": 2,
+        "user": user,
+        "hosts": {"claude-code": [], "codex": host},
+        "profiles": {"session": {"host": "codex", "mode": "H", "record": false, "allow": profile}},
+        "servers": [{"server_id": "synth", "allow": server}]
+    })
+}
+
+fn choose<'a>(on: bool, list: &'a [&'a str]) -> &'a [&'a str] {
+    if on { list } else { &[] }
+}
+
+/// A G policy. The local run grant is listed in the user, Host and profile layers only.
+fn run_policy(run: bool, downstream: &[&str]) -> Value {
+    let mut grants: Vec<&str> = downstream.to_vec();
+    if run {
+        grants.push("run-fixed");
+    }
+    json!({
+        "version": 2,
+        "user": grants,
+        "hosts": {"claude-code": [], "codex": grants},
+        "profiles": {"session": {"host": "codex", "mode": "G", "record": false, "allow": grants}},
+        "servers": [{"server_id": "synth", "allow": downstream}]
+    })
+}
+
+/// Two Hosts, both modes, all four grants where a layer may hold them.
+fn four_profiles() -> Value {
+    let all = json!(["run-fixed", "echo-synthetic", "echo-found", "slow-empty"]);
+    let tools = json!(["echo-synthetic", "echo-found", "slow-empty"]);
+    json!({
+        "version": 2,
+        "user": all,
+        "hosts": {"claude-code": all, "codex": all},
+        "profiles": {
+            "cc-g": {"host": "claude-code", "mode": "G", "record": false, "allow": all},
+            "cc-h": {"host": "claude-code", "mode": "H", "record": false, "allow": tools},
+            "cx-g": {"host": "codex", "mode": "G", "record": false, "allow": all},
+            "cx-h": {"host": "codex", "mode": "H", "record": false, "allow": tools}
+        },
+        "servers": [{"server_id": "synth", "allow": tools}]
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Controller {
+    Operator,
+    Project,
+}
+
+/// A fixed test harness record of who controls a Gateway launch. Qualification follows the controller
+/// field alone. Arguments that look the same never establish trust, and neither does an accepted profile.
+#[derive(Clone, Copy)]
+struct LaunchRecord {
+    controller: Controller,
+    exe: &'static str,
+    args: [&'static str; 3],
+    endpoints: &'static str,
+}
+
+impl LaunchRecord {
+    fn qualifies(&self, profile: &str) -> bool {
+        self.controller == Controller::Operator
+            && self.exe == GATEWAY
+            && self.args == ["serve", "--profile", profile]
+            && self.endpoints == "stdio"
+    }
+}
+
+async fn h_session<F, Fut>(cfg: &Configuration, rev: Rev, seen: Arc<Seen>, script: F)
+where
+    F: FnOnce(Wire) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    assert_eq!(h_session_end(cfg, rev, seen, script).await, SessionEnd::Eof);
+}
+
+/// One H session over the scripted synth with no core; how it ended is the caller's to judge.
+async fn h_session_end<F, Fut>(
+    cfg: &Configuration,
+    rev: Rev,
+    seen: Arc<Seen>,
+    script: F,
+) -> SessionEnd
+where
+    F: FnOnce(Wire) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let registration = cfg.registration("session").unwrap();
+    let profile = *cfg.profile("session").unwrap();
+    let (end, _) = session(
+        &registration,
+        "session",
+        profile,
+        rev,
+        synth(seen),
+        CoreLaunch::unavailable(),
+        script,
+    )
+    .await;
+    end
+}
+
+/// An H or G session over the scripted synth with one scripted addition and no core, ending at the Host's end of input.
+async fn h_session_after<F, Fut>(
+    cfg: &Configuration,
+    rev: Rev,
+    seen: Arc<Seen>,
+    after: After,
+    script: F,
+) where
+    F: FnOnce(Wire) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let registration = cfg.registration("session").unwrap();
+    let profile = *cfg.profile("session").unwrap();
+    let (end, _) = session(
+        &registration,
+        "session",
+        profile,
+        rev,
+        synth_after(seen, after),
+        CoreLaunch::unavailable(),
+        script,
+    )
+    .await;
+    assert_eq!(end, SessionEnd::Eof);
+}
+
+fn codemode(r: &Value) -> &Value {
+    &r["result"]["structuredContent"]["codemode"]
+}
+
+/// The scripted core's reply to an input it does not know: the actual validator is covered by the core's own tests.
+fn rejected() -> Value {
+    execution(
+        "rejected",
+        Value::Null,
+        json!({"code": "InvalidRequest", "stage": "Validated", "message": "m"}),
+        "unknown",
+        json!([]),
+    )
+}
+
+const RESERVED: [(&str, &str); 2] = [
+    ("__codemode__", "search_tools"),
+    ("__codemode__", "get_tool_definition"),
+];
+
+/// The pairs the Gateway announces to the core: the listed ones, then the two reserved discovery pairs.
+fn announced(pairs: &[(&str, &str)]) -> Value {
+    Value::Array(
+        pairs
+            .iter()
+            .chain(RESERVED.iter())
+            .map(|(server, tool)| json!({"server_id": server, "tool_id": tool}))
+            .collect(),
+    )
+}
+
+// ---------------------------------------------------------------- N10-01 and N10-12: doctor reads no history for v2
+
+#[test]
+fn doctor_v2_observation() {
+    let t = Root::new("history");
+    t.install();
+    let mut rec = Record::new("session", Mode::H, HintResult::Unverified, JobResult::Ok);
+    rec.host = HostCategory::Codex;
+    rec.host_revision = Revision::V20260728;
+    rec.synth_revision = Revision::V20260728;
+    Writer::new(&t.0, std::process::id())
+        .publish(&rec)
+        .expect("one earlier record");
+    // A v1 file keeps its existing observation.
+    let before = t.doctor_json();
+    assert_eq!(before["observation"]["status"], "observed");
+    assert_eq!(before["invalid_records"], 0);
+    // The same profile name under v2: no record is read, so a historical observation is not proof.
+    t.load(&policy(Mode::H)).unwrap();
+    let after = t.doctor_json();
+    assert_eq!(after["settings_valid"], true);
+    assert_eq!(after["observation"], json!({"status": "UNVERIFIED"}));
+    assert_eq!(after["invalid_records"], 0);
+    assert_eq!(after["profile"], before["profile"]);
+    let keys = |v: &Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+    assert_eq!(keys(&before), keys(&after), "the record shape is unchanged");
+    let text = serde_json::to_string(&after).unwrap();
+    assert!(!text.contains("echo-") && !text.contains("run-fixed"));
+}
+
+// ---------------------------------------------------------------- N10-02
+
+fn hint_rows(t: &Root, rows: &[(Option<&str>, &str)]) {
+    for (value, verdict) in rows {
+        let out = t.output_with_hint("doctor", *value);
+        assert!(out.status.success() && out.stderr.is_empty());
+        let line: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(line["hint"], *verdict);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn profile_modes() {
+    let t = Root::new("modes");
+    t.install();
+    let cfg = t.load(&four_profiles()).unwrap();
+    let mut qualified = 0;
+    for (name, host, mode) in [
+        ("cc-g", Host::ClaudeCode, Mode::G),
+        ("cc-h", Host::ClaudeCode, Mode::H),
+        ("cx-g", Host::Codex, Mode::G),
+        ("cx-h", Host::Codex, Mode::H),
+    ] {
+        let profile = *cfg.profile(name).unwrap();
+        assert_eq!((profile.host, profile.mode), (host, mode));
+        let registration = cfg.registration(name).unwrap();
+        // The same arguments and endpoints are launched by the operator or by project content. Both start and
+        // serve identically; only the operator's record can support the profile-isolation premise.
+        let operator = LaunchRecord {
+            controller: Controller::Operator,
+            exe: GATEWAY,
+            args: ["serve", "--profile", name],
+            endpoints: "stdio",
+        };
+        let lookalike = LaunchRecord {
+            controller: Controller::Project,
+            ..operator
+        };
+        assert!(operator.qualifies(name) && !lookalike.qualifies(name));
+        assert!(
+            !operator.qualifies("other"),
+            "another profile is another record"
+        );
+        let other = expected_client_name(if host == Host::Codex {
+            Host::ClaudeCode
+        } else {
+            Host::Codex
+        });
+        for rev in [Rev::Legacy, Rev::Modern] {
+            for record in [operator, lookalike] {
+                if record.qualifies(name) {
+                    qualified += 1;
+                }
+                let seen = Arc::new(Seen::default());
+                let probe = seen.clone();
+                let (end, rec) = session(
+                    &registration,
+                    name,
+                    profile,
+                    rev,
+                    synth(seen),
+                    CoreLaunch::unavailable(),
+                    |mut w| async move {
+                        w.ready().await;
+                        let names = w.names().await;
+                        if mode == Mode::G {
+                            assert_eq!(names, ["search_tools", "get_tool_definition", "run_code"]);
+                            assert_eq!(probe.starts(), 0, "a list starts nothing");
+                            let found = w.call("search_tools", json!({"query": "o"})).await;
+                            let items = found["result"]["structuredContent"]["items"].clone();
+                            let ids: Vec<&str> = items
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .map(|i| i["tool_id"].as_str().unwrap())
+                                .collect();
+                            assert_eq!(ids, ["echo", "slow"]);
+                            let hidden = w
+                                .call(
+                                    "get_tool_definition",
+                                    json!({"server_id": "synth", "tool_id": "fail"}),
+                                )
+                                .await;
+                            assert!(
+                                gateway_error(&hidden) == ("AuthorizationDenied".to_owned(), None),
+                                "a hidden tool is denied"
+                            );
+                            let h_name = w.call("synth__echo", json!({"message": "found"})).await;
+                            assert!(denied_h(&h_name), "no H exposure in G");
+                        } else {
+                            assert_eq!(names, ["synth__echo", "synth__slow"]);
+                            for foreign in ["search_tools", "get_tool_definition", "run_code"] {
+                                let r = w.call(foreign, json!({"query": "o"})).await;
+                                assert!(denied_h(&r), "no G exposure in H");
+                            }
+                        }
+                        if w.rev == Rev::Modern {
+                            // Every request carries its own identity. A contradiction is refused whenever it
+                            // comes, an absent identity is UNVERIFIED and gets the same list, and claims in
+                            // metadata select nothing.
+                            let mut wrong = w.meta();
+                            wrong[META_INFO] = json!({"name": other, "version": "1"});
+                            let r = w.request_raw("tools/list", json!({"_meta": wrong})).await;
+                            assert_eq!(r["error"]["message"], IDENTITY_REFUSED);
+                            let mut absent = w.meta();
+                            absent.as_object_mut().unwrap().remove(META_INFO);
+                            absent["profile"] = json!("other");
+                            absent["mode"] = json!("H");
+                            let r = w.request_raw("tools/list", json!({"_meta": absent})).await;
+                            let again: Vec<&str> = r["result"]["tools"]
+                                .as_array()
+                                .unwrap_or_else(|| panic!("absent identity refused"))
+                                .iter()
+                                .map(|t| t["name"].as_str().unwrap())
+                                .collect();
+                            assert_eq!(again, names.iter().map(String::as_str).collect::<Vec<_>>());
+                        }
+                    },
+                )
+                .await;
+                assert_eq!(end, SessionEnd::Eof);
+                assert_eq!((rec.profile.as_str(), rec.mode), (name, mode));
+            }
+            if rev == Rev::Legacy {
+                // The 2025-11-25 identity arrives in initialize. A contradicting name passes the guard (a
+                // well-formed clientInfo) and reaches the handler, which refuses it: the SDK sends that error
+                // and then fails initialization, so rmcp ends first and the session ends as RmcpClosed. A missing
+                // clientInfo is refused by the guard itself before the SDK, which stays open until the Host's
+                // input ends: Eof. Both answer the same fixed error and start nothing.
+                for (client, expected) in [
+                    (
+                        json!({"name": other, "version": "1"}),
+                        SessionEnd::RmcpClosed,
+                    ),
+                    (Value::Null, SessionEnd::Eof),
+                ] {
+                    let (core, peers) = fake_cores();
+                    let seen = Arc::new(Seen::default());
+                    let probe = seen.clone();
+                    let (end, _) = session(
+                        &registration,
+                        name,
+                        profile,
+                        rev,
+                        synth(seen),
+                        core,
+                        |mut w| async move {
+                            let r = w.initialize(client).await;
+                            assert!(r.get("result").is_none(), "no initialize result");
+                            assert!(
+                                r["error"] == json!({"code": -32602, "message": IDENTITY_REFUSED}),
+                                "the fixed identity refusal"
+                            );
+                            assert!(
+                                w.recv_within(Duration::from_millis(200)).await.is_none(),
+                                "nothing follows the refusal"
+                            );
+                        },
+                    )
+                    .await;
+                    assert!(end == expected, "disposition of the refused initialize");
+                    assert!(
+                        (probe.starts(), probe.total(), peers.starts()) == (0, 0, 0),
+                        "a refused initialize starts and sends nothing"
+                    );
+                }
+            }
+        }
+    }
+    assert_eq!(
+        qualified, 8,
+        "one operator record for each profile and revision"
+    );
+
+    // The environment hint through the real commands. A contradiction refuses the start with the fixed line.
+    t.load(&policy(Mode::G)).unwrap();
+    hint_rows(
+        &t,
+        &[
+            (None, "UNVERIFIED"),
+            (Some("0"), "match"),
+            (Some("1"), "contradiction"),
+            (Some("true"), "UNVERIFIED"),
+        ],
+    );
+    let refused = t.output_with_hint("serve", Some("1"));
+    assert_eq!(refused.status.code(), Some(2));
+    assert!(refused.stdout.is_empty());
+    assert!(
+        String::from_utf8(refused.stderr).unwrap().trim_end()
+            == StartError::HintContradiction.message(),
+        "unexpected startup diagnostic"
+    );
+    t.load(&policy(Mode::H)).unwrap();
+    hint_rows(
+        &t,
+        &[
+            (None, "UNVERIFIED"),
+            (Some("1"), "match"),
+            (Some("0"), "UNVERIFIED"),
+        ],
+    );
+}
+
+// ---------------------------------------------------------------- N10-04
+
+#[tokio::test(start_paused = true)]
+async fn fixed_run() {
+    let t = Root::new("run");
+    let g_session = |cfg: &Configuration| {
+        (
+            cfg.registration("session").unwrap(),
+            *cfg.profile("session").unwrap(),
+        )
+    };
+
+    // 1. No local grant, even with a downstream grant: AuthorizationDenied before any core or synth,
+    // including for the input the core would reject. Listing the wrapper does not grant its use.
+    let cfg = t.load(&run_policy(false, &["echo-synthetic"])).unwrap();
+    let (registration, profile) = g_session(&cfg);
+    for rev in [Rev::Legacy, Rev::Modern] {
+        let (core, peers) = fake_cores();
+        let seen = Arc::new(Seen::default());
+        let probe = seen.clone();
+        let (end, _) = session(
+            &registration,
+            "session",
+            profile,
+            rev,
+            synth(seen),
+            core,
+            |mut w| async move {
+                w.ready().await;
+                assert_eq!(
+                    w.names().await,
+                    ["search_tools", "get_tool_definition", "run_code"]
+                );
+                for input in [
+                    json!({"code": "1+1"}),
+                    json!({"code": "1+1", "input": {"a": 1}}),
+                ] {
+                    let r = w.call("run_code", input).await;
+                    assert_eq!(gateway_error(&r), ("AuthorizationDenied".to_owned(), None));
+                    assert!(r["result"].get("structuredContent").is_some());
+                    assert!(codemode(&r).get("run").is_none(), "no run object");
+                }
+                assert_eq!((peers.starts(), probe.starts(), probe.total()), (0, 0, 0));
+                // The downstream grant is independent: discovery still works.
+                let found = w.call("search_tools", json!({"query": "o"})).await;
+                assert_eq!(
+                    found["result"]["structuredContent"]["items"][0]["tool_id"],
+                    "echo"
+                );
+                assert_eq!(peers.starts(), 0);
+            },
+        )
+        .await;
+        assert_eq!(end, SessionEnd::Eof);
+    }
+
+    // 2. The local grant with an empty downstream set: one submission to the fake core, unchanged, with only
+    // the reserved pairs announced. A scripted rejection reaches the Host with no downstream effect.
+    let cfg = t.load(&run_policy(true, &[])).unwrap();
+    let (registration, profile) = g_session(&cfg);
+    for rev in [Rev::Legacy, Rev::Modern] {
+        let (core, mut peers) = fake_cores();
+        let seen = Arc::new(Seen::default());
+        let probe = seen.clone();
+        let (end, _) = session(
+            &registration,
+            "session",
+            profile,
+            rev,
+            synth(seen),
+            core,
+            |mut w| async move {
+                w.ready().await;
+                let id = w.start_call("run_code", json!({"code": "1+1"})).await;
+                let mut core = peers.next().await;
+                let run = core.open().await;
+                assert!(
+                    run == json!({"type": "run", "relay_version": 1, "code": "1+1", "announced": announced(&[])}),
+                    "the run frame"
+                );
+                core.result(rejected()).await;
+                let r = w.recv().await;
+                assert!(r["id"] == json!(id), "the answer carries the call id");
+                assert!(codemode(&r)["error"] == "InvalidRequest", "the scripted rejection");
+                assert!(codemode(&r)["run"]["status"] == "rejected");
+                assert!(codemode(&r)["run"]["calls"] == json!([]));
+                assert_eq!(peers.starts(), 1);
+                assert_eq!((probe.starts(), probe.total()), (0, 0));
+            },
+        )
+        .await;
+        assert_eq!(end, SessionEnd::Eof);
+    }
+
+    // 3. The local grant and one downstream grant. The announcement lists the pair, never a grant. The
+    // relayed call decides again on the exact arguments.
+    let cfg = t.load(&run_policy(true, &["echo-synthetic"])).unwrap();
+    let (registration, profile) = g_session(&cfg);
+    let (core, mut peers) = fake_cores();
+    let seen = Arc::new(Seen::default());
+    let probe = seen.clone();
+    let (end, _) = session(
+        &registration,
+        "session",
+        profile,
+        Rev::Modern,
+        synth(seen),
+        core,
+        |mut w| async move {
+            for (message, allowed) in [("synthetic", true), ("found", false)] {
+                w.start_call("run_code", json!({"code": "1+1"})).await;
+                let mut core = peers.next().await;
+                let run = core.open().await;
+                assert_eq!(run["announced"], announced(&[("synth", "echo")]));
+                core.started().await;
+                let outcome = core.call(0, "synth", "echo", json!({"message": message})).await;
+                if allowed {
+                    assert_eq!(outcome["status"], "response_received");
+                    assert!(
+                        outcome["result"]["structuredContent"] == json!({"message": "synthetic"}),
+                        "the recipient's answer"
+                    );
+                } else {
+                    assert!(
+                        outcome
+                            == json!({"status": "not_dispatched", "error": gw_body("AuthorizationDenied")}),
+                        "the relay denial"
+                    );
+                }
+                let state = if allowed { "response_received" } else { "not_dispatched" };
+                core.result(completed(json!(null), json!([]), json!([call_entry(0, state)])))
+                    .await;
+                let r = w.recv().await;
+                assert!(r["result"].get("isError").is_none(), "relay case {allowed}");
+            }
+            assert_eq!(peers.starts(), 2);
+            assert_eq!(probe.calls().len(), 1, "only the exact tuple reached the recipient");
+        },
+    )
+    .await;
+    assert_eq!(end, SessionEnd::Eof);
+
+    // 4. Version 1 keeps its contract: the fixed run needs no grant, the announcement comes from the list and
+    // arguments are not filtered. It cannot select a v2 operation.
+    let cfg = t
+        .load(&json!({"version": 1,
+            "profiles": {"session": {"mode": "G", "host": "codex", "record": false}},
+            "servers": [{"server_id": "synth", "allow": ["echo"]}]}))
+        .unwrap();
+    assert!(!cfg.v2());
+    let (registration, profile) = g_session(&cfg);
+    let (core, mut peers) = fake_cores();
+    let seen = Arc::new(Seen::default());
+    let probe = seen.clone();
+    let (end, _) = session(
+        &registration,
+        "session",
+        profile,
+        Rev::Modern,
+        synth(seen),
+        core,
+        |mut w| async move {
+            w.start_call("run_code", json!({"code": "1+1"})).await;
+            let mut core = peers.next().await;
+            let run = core.open().await;
+            assert_eq!(run["announced"], announced(&[("synth", "echo")]));
+            core.started().await;
+            let outcome = core
+                .call(0, "synth", "echo", json!({"message": "Found"}))
+                .await;
+            assert_eq!(outcome["status"], "response_received");
+            core.result(completed(
+                json!(null),
+                json!([]),
+                json!([call_entry(0, "response_received")]),
+            ))
+            .await;
+            let _ = w.recv().await;
+            assert_eq!(probe.calls().len(), 1);
+        },
+    )
+    .await;
+    assert_eq!(end, SessionEnd::Eof);
+
+    // 5. H never starts a core, in either format.
+    for value in [
+        policy(Mode::H),
+        json!({"version": 1,
+            "profiles": {"session": {"mode": "H", "host": "codex", "record": false}},
+            "servers": [{"server_id": "synth", "allow": ["echo"]}]}),
+    ] {
+        let cfg = t.load(&value).unwrap();
+        let (core, peers) = fake_cores();
+        let registration = cfg.registration("session").unwrap();
+        let profile = *cfg.profile("session").unwrap();
+        let (end, _) = session(
+            &registration,
+            "session",
+            profile,
+            Rev::Legacy,
+            synth(Arc::default()),
+            core,
+            |mut w| async move {
+                w.ready().await;
+                let r = w.call("run_code", json!({"code": "1+1"})).await;
+                assert!(denied_h(&r));
+                assert_eq!(peers.starts(), 0);
+            },
+        )
+        .await;
+        assert_eq!(end, SessionEnd::Eof);
+    }
+}
+
+// ---------------------------------------------------------------- N10-05 and N10-06
+
+fn v1_policy(mode: &str) -> Value {
+    json!({"version": 1,
+        "profiles": {"session": {"mode": mode, "host": "codex", "record": false}},
+        "servers": [{"server_id": "synth", "allow": ["echo"]}]})
+}
+
+fn structured(r: &Value) -> &Value {
+    &r["result"]["structuredContent"]
+}
+
+/// N10-05: discovery shows only what the decision allows and never sends a tool call. A denial before the first
+/// list is one fixed answer for every kind of miss and starts nothing; counters of list pages and tool calls
+/// stay independent. Version 1 passes the reviewed schema unchanged, version 2 narrows it to the grants.
+#[tokio::test(start_paused = true)]
+async fn discovery() {
+    let t = Root::new("discovery");
+    for (data, v2) in [
+        (v1_policy("G"), false),
+        (run_policy(false, &["echo-synthetic", "echo-found"]), true),
+    ] {
+        let cfg = t.load(&data).unwrap();
+        assert_eq!(cfg.v2(), v2);
+        for rev in [Rev::Legacy, Rev::Modern] {
+            let seen = Arc::new(Seen::default());
+            let probe = seen.clone();
+            h_session(&cfg, rev, seen, |mut w| async move {
+                w.ready().await;
+                assert_eq!(
+                    w.names().await,
+                    ["search_tools", "get_tool_definition", "run_code"]
+                );
+                assert_eq!((probe.starts(), probe.lists()), (0, 0));
+                // Every miss is the same denial and starts nothing: a tool nobody granted, one that does not
+                // exist, another server, and a decision for a tool synth could never list.
+                let mut denials = Vec::new();
+                for (server, tool) in [
+                    ("synth", "fail"),
+                    ("synth", "slow"),
+                    ("synth", "nope"),
+                    ("synth", "Echo"),
+                    ("other", "echo"),
+                    ("__codemode__", "search_tools"),
+                ] {
+                    let r = w
+                        .call(
+                            "get_tool_definition",
+                            json!({"server_id": server, "tool_id": tool}),
+                        )
+                        .await;
+                    assert!(
+                        gateway_error(&r) == ("AuthorizationDenied".to_owned(), None),
+                        "a denied definition"
+                    );
+                    denials.push(r["result"].clone());
+                }
+                assert!(
+                    denials.windows(2).all(|p| p[0] == p[1]),
+                    "one answer for every miss"
+                );
+                // Argument shapes are refused before any decision or start.
+                for bad in [
+                    json!({"server_id": "synth"}),
+                    json!({"server_id": "synth", "tool_id": "echo", "x": 1}),
+                    json!({"server_id": 1, "tool_id": "echo"}),
+                ] {
+                    let r = w.call("get_tool_definition", bad).await;
+                    assert_eq!(gateway_error(&r).0, "InvalidRequest");
+                }
+                for bad in [
+                    json!({"query": ""}),
+                    json!({"query": "o", "cursor": "7"}),
+                    json!({"query": "o", "cursor": "020"}),
+                    json!({"query": "o", "cursor": 20}),
+                    json!({"query": "o", "extra": 1}),
+                ] {
+                    let r = w.call("search_tools", bad).await;
+                    assert_eq!(gateway_error(&r).0, "InvalidRequest");
+                }
+                assert_eq!(
+                    (probe.starts(), probe.total()),
+                    (0, 0),
+                    "no start, no message"
+                );
+
+                // The allowed operations: one list page each, and never a tool call.
+                let found = w.call("search_tools", json!({"query": "ECHO"})).await;
+                let items = structured(&found)["items"].as_array().unwrap().clone();
+                assert_eq!(items.len(), 1);
+                assert_eq!(
+                    (&items[0]["server_id"], &items[0]["tool_id"]),
+                    (&json!("synth"), &json!("echo"))
+                );
+                assert!(structured(&found).get("next_cursor").is_none());
+                assert_eq!((probe.starts(), probe.lists()), (1, 1));
+                let none = w.call("search_tools", json!({"query": "zzzz"})).await;
+                assert_eq!(structured(&none)["items"], json!([]));
+                assert_eq!(probe.lists(), 2);
+                let def = w
+                    .call(
+                        "get_tool_definition",
+                        json!({"server_id": "synth", "tool_id": "echo"}),
+                    )
+                    .await;
+                let def = structured(&def);
+                assert_eq!(
+                    (&def["server_id"], &def["tool_id"]),
+                    (&json!("synth"), &json!("echo"))
+                );
+                if v2 {
+                    assert!(
+                        def["input_schema"]["properties"]["message"]["enum"]
+                            == json!(["synthetic", "found"]),
+                        "narrowed to the grants"
+                    );
+                } else {
+                    assert!(
+                        def["input_schema"] == json!({"type": "object"}),
+                        "unchanged"
+                    );
+                }
+                assert_eq!(probe.lists(), 3);
+                // A canonical cursor is valid syntax. Its range is judged against the freshly matched set, so one
+                // list page is fetched first and the answer is still InvalidRequest. The malformed cursors above
+                // stopped before any fetch.
+                let r = w
+                    .call("search_tools", json!({"query": "o", "cursor": "20"}))
+                    .await;
+                assert_eq!(gateway_error(&r).0, "InvalidRequest");
+                assert_eq!((probe.starts(), probe.lists()), (1, 4));
+                // A denial after the start still sends nothing.
+                let r = w
+                    .call(
+                        "get_tool_definition",
+                        json!({"server_id": "synth", "tool_id": "slow"}),
+                    )
+                    .await;
+                assert_eq!(gateway_error(&r).0, "AuthorizationDenied");
+                assert_eq!((probe.starts(), probe.lists()), (1, 4));
+                assert!(probe.calls().is_empty(), "discovery never calls a tool");
+            })
+            .await;
+        }
+    }
+}
+
+/// N10-06: the H name route. Only the exact "server__tool" of a granted tuple is a tool; every alias, case
+/// variant and foreign name is the same unknown tool before any start. Version 1 filters by tool only, version 2
+/// by the exact arguments. Denied calls leave the recipient's counters alone and ids stay strictly increasing.
+#[tokio::test(start_paused = true)]
+async fn tool_routes() {
+    let t = Root::new("routes");
+    for (data, v2) in [(v1_policy("H"), false), (policy(Mode::H), true)] {
+        let cfg = t.load(&data).unwrap();
+        assert_eq!(cfg.v2(), v2);
+        for rev in [Rev::Legacy, Rev::Modern] {
+            let seen = Arc::new(Seen::default());
+            let probe = seen.clone();
+            h_session(&cfg, rev, seen, |mut w| async move {
+                w.ready().await;
+                for alias in [
+                    "synth__fail",
+                    "synth_echo",
+                    "Synth__echo",
+                    "synth__Echo",
+                    "synth__echo ",
+                    "synth__echo__x",
+                    "synth__",
+                    "other__echo",
+                    "echo",
+                    "__echo",
+                    "__codemode__search_tools",
+                    "search_tools",
+                    "run_code",
+                ] {
+                    let r = w.call(alias, json!({"message": "found"})).await;
+                    assert!(denied_h(&r), "an alias");
+                }
+                assert_eq!((probe.starts(), probe.total()), (0, 0));
+                let names = w.names().await;
+                assert_eq!(
+                    names,
+                    if v2 {
+                        vec!["synth__echo", "synth__slow"]
+                    } else {
+                        vec!["synth__echo"]
+                    }
+                );
+                assert_eq!(probe.lists(), 1);
+                // A tool of the other version's grant set.
+                let slow = w.call("synth__slow", json!({})).await;
+                assert_eq!(ok_h(&slow), v2);
+                assert_eq!(denied_h(&slow), !v2);
+                // Counters: only an allowed call is sent, in order, under strictly increasing numeric ids. Version 2
+                // restricts a tool to its granted tuple. Version 1 lets a registered tool take any object, so the
+                // values version 2 denies are sent there, unchanged and in the same position.
+                let sequence = [
+                    (json!({"message": "synthetic"}), true),
+                    (json!({"message": "other"}), !v2),
+                    (json!({"message": "found"}), true),
+                    (json!({"message": "Found"}), !v2),
+                    (json!({"anything": [1, {"x": null}]}), !v2),
+                    (json!({"message": "synthetic"}), true),
+                ];
+                for (arguments, allowed) in &sequence {
+                    let before = probe.total();
+                    let r = w.call("synth__echo", arguments.clone()).await;
+                    assert_eq!(ok_h(&r), *allowed, "the exact decision");
+                    assert_eq!(denied_h(&r), !*allowed);
+                    assert_eq!(
+                        probe.total(),
+                        before + usize::from(*allowed),
+                        "only allowed calls are sent"
+                    );
+                }
+                // The recipient's payloads, in order, from an expectation built apart from the sends above.
+                let expected: Vec<Value> = sequence
+                    .iter()
+                    .filter(|(_, allowed)| *allowed)
+                    .map(|(arguments, _)| arguments.clone())
+                    .collect();
+                assert_eq!(expected.len(), if v2 { 3 } else { 6 });
+                let calls: Vec<Value> = probe
+                    .calls()
+                    .into_iter()
+                    .filter(|c| c["params"]["name"] == "echo")
+                    .collect();
+                let received: Vec<Value> = calls
+                    .iter()
+                    .map(|c| c["params"]["arguments"].clone())
+                    .collect();
+                assert_eq!(received, expected);
+                let ids: Vec<u64> = calls.iter().map(|c| c["id"].as_u64().unwrap()).collect();
+                assert!(
+                    ids.windows(2).all(|p| p[0] < p[1]),
+                    "numeric, strictly increasing"
+                );
+            })
+            .await;
+        }
+    }
+}
+
+// ---------------------------------------------------------------- N10-11
+
+/// N10-11 (the integration row of the bounded effects): one run shares one request budget. The calls the core
+/// makes are sent until the per-request message cap is spent, never beyond it; every later call is not dispatched
+/// with the limit code and sends nothing; the recipient never sees more than the cap. The deadline, failed-write,
+/// late-reply and closure accounting of the same budget is covered at the writer by the guard tests; the premature
+/// second call and the remaining send order are B3's.
+#[tokio::test(start_paused = true)]
+async fn bounded_effects() {
+    const CORE_CALLS: u64 = 40;
+    let t = Root::new("bounded");
+    for (data, grant) in [
+        (v1_policy("G"), false),
+        (run_policy(true, &["echo-synthetic"]), true),
+    ] {
+        let cfg = t.load(&data).unwrap();
+        let registration = cfg.registration("session").unwrap();
+        let profile = *cfg.profile("session").unwrap();
+        for rev in [Rev::Legacy, Rev::Modern] {
+            let (core, mut peers) = fake_cores();
+            let seen = Arc::new(Seen::default());
+            let probe = seen.clone();
+            let (end, _) = session(
+                &registration,
+                "session",
+                profile,
+                rev,
+                synth(seen),
+                core,
+|mut w| async move {
+                    // Every Host revision is initialized first; the legacy one cannot start a run before.
+                    w.ready().await;
+                    let run_id = w.start_call("run_code", json!({"code": "1+1"})).await;
+                    let mut core = peers.next().await;
+                    core.open().await;
+                    core.started().await;
+                    let mut states = Vec::new();
+                    for id in 0..CORE_CALLS {
+                        let outcome = core
+                            .call(id, "synth", "echo", json!({"message": "synthetic"}))
+                            .await;
+                        let status = outcome["status"].as_str().unwrap().to_owned();
+                        if status != "response_received" {
+                            assert_eq!(status, "not_dispatched");
+                            assert_eq!(outcome["error"]["code"], "ResourceLimitExceeded");
+                            // The limit detail: the sends kind, observed one past the cap.
+                            assert_eq!(
+                                outcome["error"]["limit"],
+                                json!({"kind": "downstream_sends", "observed": REQUEST_MESSAGES + 1})
+                            );
+                        }
+                        states.push(status);
+                    }
+                    // The recipient's own view fixes the arithmetic. The scripted legacy recipient costs one
+                    // discover, one initialize and one initialized, all charged to this run's request. A call needs
+                    // its own message and one held back for its cancellation, so the last one sent leaves exactly
+                    // that one message unspent.
+                    assert_eq!(probe.handshake(), 3, "the negotiation messages");
+                    let k = states
+                        .iter()
+                        .take_while(|s| *s == "response_received")
+                        .count();
+                    assert_eq!(
+                        k as u32,
+                        REQUEST_MESSAGES - probe.handshake() as u32 - 1,
+                        "the exact send boundary"
+                    );
+                    assert!(
+                        states[k..].iter().all(|s| s == "not_dispatched"),
+                        "once spent, nothing more is sent"
+                    );
+                    assert_eq!(states.len(), CORE_CALLS as usize);
+                    let entries: Vec<Value> = states
+                        .iter()
+                        .enumerate()
+                        .map(|(i, s)| call_entry(i as u64, s))
+                        .collect();
+                    core.result(completed(json!(null), json!([]), Value::Array(entries)))
+                        .await;
+                    // The Host's answer: this run's id, a completed run, and each call in its own state, apart from
+                    // the core's envelope that was scripted above.
+                    let r = w.recv().await;
+                    assert!(r["id"] == json!(run_id), "the answer carries the run id");
+                    assert!(r["result"].get("isError").is_none());
+                    let run = &codemode(&r)["run"];
+                    assert_eq!(run["status"], "completed");
+                    let ledger = run["calls"].as_array().unwrap();
+                    assert_eq!(ledger.len(), CORE_CALLS as usize);
+                    for (i, entry) in ledger.iter().enumerate() {
+                        assert_eq!(entry["call_id"], json!(i));
+                        assert_eq!(entry["state"], json!(states[i]));
+                        // The Gateway's own record of the call, apart from the core's scripted state: what the
+                        // recipient independently received decides it.
+                        let sent = i < k;
+                        assert_eq!(entry["route"], "tool", "call {i}");
+                        assert_eq!(
+                            entry["downstream_state"],
+                            if sent { "response_received" } else { "not_dispatched" },
+                            "call {i}"
+                        );
+                        assert_eq!(entry["tool_sends"], u32::from(sent), "call {i}");
+                        assert_eq!(entry["metadata_sends"], 0, "call {i}");
+                    }
+                    let counted: u64 = ledger
+                        .iter()
+                        .map(|e| e["tool_sends"].as_u64().unwrap())
+                        .sum();
+                    assert_eq!(counted, k as u64, "the ledger's sends are the recipient's calls");
+                    // The recipient saw exactly the sent calls and, with its cancellation message, never more
+                    // than the cap.
+                    assert_eq!(probe.calls().len(), k);
+                    assert_eq!(probe.total(), probe.handshake() + k);
+                    assert!(probe.total() <= REQUEST_MESSAGES as usize);
+                    assert_eq!(probe.starts(), 1);
+                    let ids: Vec<u64> = probe
+                        .calls()
+                        .iter()
+                        .map(|c| c["id"].as_u64().unwrap())
+                        .collect();
+                    assert!(ids.windows(2).all(|p| p[0] < p[1]));
+                },
+            )
+            .await;
+            assert_eq!(end, SessionEnd::Eof, "{grant}");
+        }
+    }
+}
+
+// ---------------------------------------------------------------- B2 controls: acceptance, delivery loss and discovery
+
+/// The code of a JSON-RPC error answer.
+fn rpc_code(r: &Value) -> Option<&str> {
+    r.pointer("/error/data/codemode/error")?.as_str()
+}
+
+/// One G run over the scripted recipient whose only relayed call is the given one. Returns the core's outcome for
+/// it; the run is completed afterwards with that call's own state in the ledger.
+async fn relay_one(
+    cfg: &Configuration,
+    rev: Rev,
+    seen: Arc<Seen>,
+    after: After,
+    route: (&'static str, &'static str),
+    args: Value,
+) -> Value {
+    relay_one_full(cfg, rev, seen, after, route, args).await.0
+}
+
+/// [`relay_one`] with the Host's final answer for the run as well, whose ledger is the Gateway's own record of the
+/// call apart from the core's scripted envelope.
+async fn relay_one_full(
+    cfg: &Configuration,
+    rev: Rev,
+    seen: Arc<Seen>,
+    after: After,
+    route: (&'static str, &'static str),
+    args: Value,
+) -> (Value, Value) {
+    relay_one_peer(cfg, rev, Down::V2025, seen, after, route, args).await
+}
+
+/// [`relay_one_full`] over a downstream peer of the given revision, which is independent of the Host's.
+async fn relay_one_peer(
+    cfg: &Configuration,
+    rev: Rev,
+    down: Down,
+    seen: Arc<Seen>,
+    after: After,
+    (server, tool): (&'static str, &'static str),
+    args: Value,
+) -> (Value, Value) {
+    let registration = cfg.registration("session").unwrap();
+    let profile = *cfg.profile("session").unwrap();
+    let (core, mut peers) = fake_cores();
+    let slot = Arc::new(std::sync::Mutex::new(None));
+    let put = slot.clone();
+    let (end, _) = session(
+        &registration,
+        "session",
+        profile,
+        rev,
+        synth_peer(seen, after, down),
+        core,
+        |mut w| async move {
+            w.ready().await;
+            w.start_call("run_code", json!({"code": "1+1"})).await;
+            let mut core = peers.next().await;
+            core.open().await;
+            core.started().await;
+            let outcome = core.call(0, server, tool, args).await;
+            let state = outcome["status"].as_str().unwrap().to_owned();
+            core.result(completed(
+                json!(null),
+                json!([]),
+                json!([call_entry(0, &state)]),
+            ))
+            .await;
+            let answer = w.recv().await;
+            *put.lock().unwrap() = Some((outcome, answer));
+        },
+    )
+    .await;
+    assert_eq!(end, SessionEnd::Eof);
+    slot.lock().unwrap().take().expect("the call's outcome")
+}
+
+/// B2-F4 (H). A complete tool reply accepted by the guard keeps its receipt when a tools change or the receive cap
+/// wins before the SDK delivers it: the code follows the event and the state stays response_received. The recipient
+/// writes the reply and the event in one write, so the guard sees them back to back. The control without an event
+/// returns the tool result. Expected on the current draft: both event rows report outcome_unknown. Required: the
+/// exact states below.
+///
+/// Round R1 note (doc only, assertions unchanged): nothing holds the SDK's delivery after the guard's acceptance, so a
+/// result delivered before the event is a legitimate schedule here, and a plain result in an event row is not evidence
+/// about the classification. The causal controls, with the actual guard and SDK and a held delivery, are the private
+/// `run::tests::controls_r1_c3_*` and (for the original small reply then 1 MiB tail) `controls_r2_f3_*`; this row
+/// stays as the integration observation. Its cap input is the fixture described at `After::OverReceiveAfterCall`.
+#[tokio::test(start_paused = true)]
+async fn controls_f4_h_tool_receipt_survives_a_change_or_limit_before_delivery() {
+    let t = Root::new("f4-h");
+    let cfg = t.load(&policy(Mode::H)).unwrap();
+    let registration = cfg.registration("session").unwrap();
+    let profile = *cfg.profile("session").unwrap();
+    for rev in [Rev::Legacy, Rev::Modern] {
+        for (after, expected) in [
+            (After::Nothing, None),
+            (After::ListChangedAfterCall, Some("MetadataChanged")),
+            (After::OverReceiveAfterCall, Some("ResourceLimitExceeded")),
+        ] {
+            let seen = Arc::new(Seen::default());
+            let probe = seen.clone();
+            let (end, _) = session(
+                &registration,
+                "session",
+                profile,
+                rev,
+                synth_after(seen, after),
+                CoreLaunch::unavailable(),
+                |mut w| async move {
+                    w.ready().await;
+                    let r = w.call("synth__echo", json!({"message": "synthetic"})).await;
+                    assert_eq!(probe.calls().len(), 1, "one call reached the recipient");
+                    match expected {
+                        None => assert!(ok_h(&r), "the control"),
+                        Some(code) => {
+                            assert!(
+                                gateway_error(&r)
+                                    == (code.to_owned(), Some("response_received".to_owned())),
+                                "the code follows the event, the state follows the receipt"
+                            );
+                        }
+                    }
+                },
+            )
+            .await;
+            assert_eq!(end, SessionEnd::Eof);
+        }
+    }
+}
+
+/// B2-F4 (H, before send). A tools change that arrives before this call is sent reports a state that agrees with
+/// the recipient's own count: never sent is not_dispatched. Expected on the current draft: outcome_unknown whenever
+/// the call was withheld. Required: the state of what the recipient saw.
+///
+/// Round R1 note (doc only, assertions unchanged): the quiet interval does not measure the guard's first poll and the
+/// pipe's own scheduling can leave zero complete lines after one, so this row is a diagnostic, not the pre-send
+/// oracle. The measured pair, with the first poll held until the event is accepted and the guard's own send counter
+/// beside the recipient's, is `run::tests::controls_r1_c2_*`.
+#[tokio::test(start_paused = true)]
+async fn controls_f4_h_change_before_send_reports_the_recipients_view() {
+    let t = Root::new("f4-pre");
+    let cfg = t.load(&policy(Mode::H)).unwrap();
+    for rev in [Rev::Legacy, Rev::Modern] {
+        let seen = Arc::new(Seen::default());
+        let probe = seen.clone();
+        h_session_after(
+            &cfg,
+            rev,
+            seen,
+            After::ListChangedAfterInitialized,
+            |mut w| async move {
+                w.ready().await;
+                let r = w.call("synth__echo", json!({"message": "synthetic"})).await;
+                // The recipient's pipe holds 4 MiB and the line is small, so the guard's first poll writes it whole:
+                // once the recipient has had time to read, no complete line means no send start, and a complete one
+                // means there was one. The count is read after that quiet interval, never at the Host's answer.
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let sent = probe.calls().len();
+                if ok_h(&r) {
+                    assert_eq!(sent, 1, "a result needs a send");
+                } else {
+                    let (code, state) = gateway_error(&r);
+                    // The event that wins before the call can end it at either boundary: refused when the decision is
+                    // issued (ServerUnavailable) or lost at the send boundary (MetadataChanged).
+                    assert!(
+                        ["MetadataChanged", "ServerUnavailable"].contains(&code.as_str()),
+                        "the classification boundary"
+                    );
+                    let state = state.expect("a call state");
+                    if sent == 0 {
+                        assert_eq!(state, "not_dispatched");
+                    } else {
+                        assert_ne!(state, "not_dispatched");
+                    }
+                }
+            },
+        )
+        .await;
+    }
+}
+
+/// B2-F4 (G). The same event rows through the relay: the core's outcome for the call keeps response_received and
+/// carries the event's code and, for the cap, its limit detail. Expected on the current draft: outcome_unknown.
+///
+/// Round R1 note (doc only, assertions unchanged), corrected in round R2: the same schedule dependence as the H row.
+/// This row no longer feeds the original input (a small reply followed by one 1 MiB tail): its cap input is a
+/// near-cap inert notification, then the reply and a 64 KiB trip. The original input with the SDK delivery held, and
+/// the event-first order, are the private `run::tests::controls_r2_f3_*` and `controls_r1_c3_*` controls; the raw guard
+/// orders are `guard::tests::controls_f4_acceptance_orders_against_an_event`.
+#[tokio::test(start_paused = true)]
+async fn controls_f4_g_tool_receipt_survives_a_change_or_limit_before_delivery() {
+    let t = Root::new("f4-g");
+    let cfg = t.load(&run_policy(true, &["echo-synthetic"])).unwrap();
+    for rev in [Rev::Legacy, Rev::Modern] {
+        for (after, code, kind) in [
+            (After::ListChangedAfterCall, "MetadataChanged", None),
+            (
+                After::OverReceiveAfterCall,
+                "ResourceLimitExceeded",
+                Some("downstream_receive_bytes"),
+            ),
+        ] {
+            let seen = Arc::new(Seen::default());
+            let probe = seen.clone();
+            let outcome = relay_one(
+                &cfg,
+                rev,
+                seen,
+                after,
+                ("synth", "echo"),
+                json!({"message": "synthetic"}),
+            )
+            .await;
+            assert_eq!(probe.calls().len(), 1);
+            assert_eq!(outcome["status"], "response_received");
+            assert_eq!(outcome["error"]["code"], code);
+            assert_eq!(outcome["error"]["limit"]["kind"].as_str(), kind);
+        }
+    }
+}
+
+/// B2-F5. A list page whose reply was never delivered because the connection closed is a discovery failure
+/// (ServerUnavailable or Timeout), not the tool-only UnsupportedFeature, whether the page lost is the only one or
+/// the second of two. The second case is the earlier-page control: page one's accepted reply must not stand in for
+/// the lost page. Covers H tools/list, G search_tools and the relayed reserved discovery. Expected on the current
+/// draft: UnsupportedFeature wherever a reply was accepted earlier in the request.
+#[tokio::test(start_paused = true)]
+async fn controls_f5_lost_list_page_is_a_discovery_failure() {
+    let t = Root::new("f5");
+    let h = t.load(&policy(Mode::H)).unwrap();
+    let g = t
+        .load(&run_policy(true, &["echo-synthetic", "echo-found"]))
+        .unwrap();
+    let discovery_codes = ["ServerUnavailable", "Timeout"];
+    for rev in [Rev::Legacy, Rev::Modern] {
+        for after in [After::ClosureAfterList, After::SecondPageLost] {
+            // The recipient's own count of list requests: the first page, and for the second variant its next page.
+            let pages = if after == After::SecondPageLost { 2 } else { 1 };
+            let seen = Arc::new(Seen::default());
+            let probe = seen.clone();
+            h_session_after(&h, rev, seen, after, |mut w| async move {
+                w.ready().await;
+                let r = w.list().await;
+                let code = rpc_code(&r).expect("a Gateway list error");
+                assert!(discovery_codes.contains(&code), "an H list failure");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                assert_eq!(probe.lists(), pages, "the pages the recipient saw");
+            })
+            .await;
+
+            let seen = Arc::new(Seen::default());
+            let probe = seen.clone();
+            let registration = g.registration("session").unwrap();
+            let profile = *g.profile("session").unwrap();
+            let public_code = Arc::new(std::sync::Mutex::new(None));
+            let keep = public_code.clone();
+            let (end, _) = session(
+                &registration,
+                "session",
+                profile,
+                rev,
+                synth_after(seen, after),
+                CoreLaunch::unavailable(),
+                |mut w| async move {
+                    w.ready().await;
+                    let r = w.call("search_tools", json!({"query": "o"})).await;
+                    let (code, state) = gateway_error(&r);
+                    assert!(
+                        discovery_codes.contains(&code.as_str()),
+                        "a G search failure"
+                    );
+                    assert_eq!(state, None, "discovery carries no call_state");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    assert_eq!(probe.lists(), pages, "the pages the recipient saw");
+                    *keep.lock().unwrap() = Some(code);
+                },
+            )
+            .await;
+            assert_eq!(end, SessionEnd::Eof);
+            let public_code = public_code.lock().unwrap().take().expect("the public code");
+
+            // The reserved relay route: the same discovery error in the relay's wrapper, with the Gateway's own ledger.
+            let seen = Arc::new(Seen::default());
+            let probe = seen.clone();
+            let (outcome, answer) = relay_one_full(
+                &g,
+                rev,
+                seen,
+                after,
+                ("__codemode__", "search_tools"),
+                json!({"query": "o"}),
+            )
+            .await;
+            assert_eq!(outcome["status"], "response_received");
+            assert!(outcome.get("error").is_none(), "no top-level error");
+            let result = &outcome["result"];
+            assert_eq!(result["isError"], true);
+            assert_eq!(
+                result["_meta"],
+                json!({codemode_gateway::result::ORIGIN_KEY: "gateway"})
+            );
+            let body = &result["structuredContent"]["codemode"];
+            assert_eq!(body["error"], json!(public_code), "the public route's code");
+            assert!(body.get("call_state").is_none(), "no tool call_state");
+            assert_eq!(probe.lists(), pages, "the pages the recipient saw");
+            let entry = &codemode(&answer)["run"]["calls"][0];
+            assert_eq!(entry["route"], "discovery");
+            assert_eq!(entry["metadata_sends"], json!(pages));
+            assert_eq!(entry["tool_sends"], 0);
+            assert!(entry.get("downstream_state").is_none());
+        }
+    }
+}
+
+/// RR1-F7 setups: the existing version 1 and version 2 configurations, each as an H profile and a G profile (the G one
+/// with the run grant). The mode is the route; the version is the policy format.
+fn f7_setups(t: &Root) -> Vec<(&'static str, Configuration, Configuration)> {
+    let setups = vec![
+        (
+            "v1",
+            t.load(&v1_policy("H")).unwrap(),
+            t.load(&v1_policy("G")).unwrap(),
+        ),
+        (
+            "v2",
+            t.load(&policy(Mode::H)).unwrap(),
+            t.load(&run_policy(true, &["echo-synthetic", "echo-found"]))
+                .unwrap(),
+        ),
+    ];
+    for (label, h, g) in &setups {
+        assert_eq!((h.v2(), g.v2()), (*label == "v2", *label == "v2"));
+    }
+    setups
+}
+
+const F7_DISCOVERY_CODES: [&str; 2] = ["ServerUnavailable", "Timeout"];
+
+/// RR1-F7, H tool route: the historical acquisition rows. Both policy formats, Host revisions and downstream peer
+/// revisions. The recipient writes the reply and the event in one write, which is NOT an order between the guard's
+/// acceptance of the event and the first byte of the reply, so an event row accepts what R6 allows for either order:
+/// the unchanged reply (its first byte won) or the classified replacement that keeps the call's receipt. What holds
+/// whichever came first is asserted: one receipt at the recipient, the receipt of a classified error, one start. The
+/// plain reply is the control and its next call is a positive. The order-specific cells, with the event ordered
+/// against an acknowledged hold and the continuation each policy format owes afterwards, are the
+/// controls_rr2_f7_* tests.
+#[tokio::test(start_paused = true)]
+async fn controls_rr1_f7_h_tool_receipt_and_next_call_by_event() {
+    let t = Root::new("rr1-f7-h");
+    for (label, h, _) in f7_setups(&t) {
+        let registration = h.registration("session").unwrap();
+        let profile = *h.profile("session").unwrap();
+        for rev in [Rev::Legacy, Rev::Modern] {
+            for down in [Down::V2025, Down::V2026] {
+                for (after, expected) in [
+                    (After::Nothing, None),
+                    (After::ListChangedAfterCall, Some("MetadataChanged")),
+                    (After::OverReceiveAfterCall, Some("ResourceLimitExceeded")),
+                ] {
+                    let cell = format!("{label} host={rev:?} peer={down:?} expected={expected:?}");
+                    let seen = Arc::new(Seen::default());
+                    let probe = seen.clone();
+                    let tag = cell.clone();
+                    let (end, _) = session(
+                        &registration,
+                        "session",
+                        profile,
+                        rev,
+                        synth_peer(seen, after, down),
+                        CoreLaunch::unavailable(),
+                        |mut w| async move {
+                            w.ready().await;
+                            let args = json!({"message": "synthetic"});
+                            let r = w.call("synth__echo", args.clone()).await;
+                            assert_eq!(
+                                probe.calls().len(),
+                                1,
+                                "{tag}: one call reached the recipient"
+                            );
+                            match expected {
+                                None => assert!(ok_h(&r), "{tag}: the control"),
+                                Some(code) => {
+                                    if !ok_h(&r) {
+                                        assert_eq!(
+                                            gateway_pair(&r),
+                                            Some((
+                                                code.to_owned(),
+                                                Some("response_received".to_owned())
+                                            )),
+                                            "{tag}: the code follows the event, the receipt stays"
+                                        );
+                                    }
+                                }
+                            }
+                            if expected.is_none() {
+                                let next = w.call("synth__echo", args).await;
+                                assert!(ok_h(&next), "{tag}: the next call");
+                                assert_eq!(probe.calls().len(), 2, "{tag}");
+                            }
+                            assert_eq!(probe.starts(), 1, "{tag}: no reconnect");
+                        },
+                    )
+                    .await;
+                    assert_eq!(end, SessionEnd::Eof, "{cell}");
+                }
+            }
+        }
+    }
+}
+
+/// RR1-F7, G relay route, the same historical rows (see the H row: adjacency orders nothing). The recipient's count
+/// and the Gateway's own per-call ledger (the answer's run calls, apart from the scripted core's envelope) hold
+/// either way: one tool send, and the receipt kept as response_received. The core's outcome is the plain result or
+/// the event's classified error (with the cap's limit detail); the plain row must be plain.
+#[tokio::test(start_paused = true)]
+async fn controls_rr1_f7_g_relay_receipt_and_ledger_by_event() {
+    let t = Root::new("rr1-f7-g");
+    for (label, _, g) in f7_setups(&t) {
+        for rev in [Rev::Legacy, Rev::Modern] {
+            for down in [Down::V2025, Down::V2026] {
+                for (after, code, kind) in [
+                    (After::Nothing, None, None),
+                    (After::ListChangedAfterCall, Some("MetadataChanged"), None),
+                    (
+                        After::OverReceiveAfterCall,
+                        Some("ResourceLimitExceeded"),
+                        Some("downstream_receive_bytes"),
+                    ),
+                ] {
+                    let cell = format!("{label} host={rev:?} peer={down:?} code={code:?}");
+                    let seen = Arc::new(Seen::default());
+                    let probe = seen.clone();
+                    let (outcome, answer) = relay_one_peer(
+                        &g,
+                        rev,
+                        down,
+                        seen,
+                        after,
+                        ("synth", "echo"),
+                        json!({"message": "synthetic"}),
+                    )
+                    .await;
+                    assert_eq!(probe.calls().len(), 1, "{cell}: the recipient's count");
+                    assert_eq!(outcome["status"], "response_received", "{cell}");
+                    let got = outcome["error"]["code"].as_str();
+                    if code.is_none() {
+                        assert_eq!(got, None, "{cell}: the control is plain");
+                    } else {
+                        assert!(got.is_none() || got == code, "{cell}: plain or classified");
+                    }
+                    if got.is_some() {
+                        assert_eq!(outcome["error"]["limit"]["kind"].as_str(), kind, "{cell}");
+                    }
+                    let entry = &codemode(&answer)["run"]["calls"][0];
+                    assert_eq!(entry["tool_sends"], 1, "{cell}: the ledger's one send");
+                    assert_eq!(entry["metadata_sends"], 0, "{cell}");
+                    assert_eq!(entry["downstream_state"], "response_received", "{cell}");
+                    assert_eq!(probe.starts(), 1, "{cell}: one connection");
+                }
+            }
+        }
+    }
+}
+
+/// RR1-F7, a discovery whose connection closed with the reply behind it, on every route (H list, public G
+/// search_tools, relayed discovery), both policy formats, Host revisions and peer revisions: historical rows. With
+/// one page the recipient writes the page and its closing request together, so the page may have been published
+/// before the closure was accepted and the first discovery may succeed (R6); with the second page lost it cannot.
+/// What holds either way: every discovery on the closed binding fails with the transport-loss class and no
+/// call_state, the recipient saw exactly the pages the scenario has (no retry), no second start, and the relay's
+/// ledger records the pages. The causal order cells are the controls_rr2_f7_* tests.
+#[tokio::test(start_paused = true)]
+async fn controls_rr1_f7_lost_discovery_is_stable_on_every_route() {
+    let t = Root::new("rr1-f7-lost");
+    for (label, h, g) in f7_setups(&t) {
+        for rev in [Rev::Legacy, Rev::Modern] {
+            for down in [Down::V2025, Down::V2026] {
+                for after in [After::ClosureAfterList, After::SecondPageLost] {
+                    let pages = if after == After::SecondPageLost { 2 } else { 1 };
+                    let may_succeed = after == After::ClosureAfterList;
+                    let cell = format!("{label} host={rev:?} peer={down:?} pages={pages}");
+
+                    let seen = Arc::new(Seen::default());
+                    let probe = seen.clone();
+                    let tag = cell.clone();
+                    let (end, _) = session(
+                        &h.registration("session").unwrap(),
+                        "session",
+                        *h.profile("session").unwrap(),
+                        rev,
+                        synth_peer(seen, after, down),
+                        CoreLaunch::unavailable(),
+                        |mut w| async move {
+                            w.ready().await;
+                            for round in 0..2 {
+                                let r = w.list().await;
+                                if round == 0 && may_succeed && r.get("error").is_none() {
+                                    continue;
+                                }
+                                let code = rpc_code(&r).expect("a Gateway list error");
+                                assert!(F7_DISCOVERY_CODES.contains(&code), "{tag} H list {round}");
+                            }
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                            assert_eq!(probe.lists(), pages, "{tag}: no retry, no later page");
+                            assert_eq!(probe.starts(), 1, "{tag}: no reconnect");
+                        },
+                    )
+                    .await;
+                    assert_eq!(end, SessionEnd::Eof, "{cell}");
+
+                    let seen = Arc::new(Seen::default());
+                    let probe = seen.clone();
+                    let tag = cell.clone();
+                    let (end, _) = session(
+                        &g.registration("session").unwrap(),
+                        "session",
+                        *g.profile("session").unwrap(),
+                        rev,
+                        synth_peer(seen, after, down),
+                        CoreLaunch::unavailable(),
+                        |mut w| async move {
+                            w.ready().await;
+                            for round in 0..2 {
+                                let r = w.call("search_tools", json!({"query": "o"})).await;
+                                if round == 0 && may_succeed && ok_h(&r) {
+                                    continue;
+                                }
+                                let (code, state) = gateway_error(&r);
+                                assert!(
+                                    F7_DISCOVERY_CODES.contains(&code.as_str()),
+                                    "{tag} G {round}"
+                                );
+                                assert_eq!(state, None, "{tag}: no call_state");
+                            }
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                            assert_eq!(probe.lists(), pages, "{tag}: no retry, no later page");
+                            assert_eq!(probe.starts(), 1, "{tag}: no reconnect");
+                        },
+                    )
+                    .await;
+                    assert_eq!(end, SessionEnd::Eof, "{cell}");
+
+                    let seen = Arc::new(Seen::default());
+                    let probe = seen.clone();
+                    let (outcome, answer) = relay_one_peer(
+                        &g,
+                        rev,
+                        down,
+                        seen,
+                        after,
+                        ("__codemode__", "search_tools"),
+                        json!({"query": "o"}),
+                    )
+                    .await;
+                    assert_eq!(outcome["status"], "response_received", "{cell}");
+                    let body = &outcome["result"]["structuredContent"]["codemode"];
+                    match body["error"].as_str() {
+                        Some(code) => {
+                            assert!(F7_DISCOVERY_CODES.contains(&code), "{cell}: relayed");
+                            assert!(body.get("call_state").is_none(), "{cell}");
+                        }
+                        None => {
+                            assert!(may_succeed, "{cell}: a lost second page is never a result")
+                        }
+                    }
+                    assert_eq!(probe.lists(), pages, "{cell}: the relay's recipient count");
+                    let entry = &codemode(&answer)["run"]["calls"][0];
+                    assert_eq!(entry["route"], "discovery", "{cell}");
+                    assert_eq!(entry["metadata_sends"], json!(pages), "{cell}");
+                    assert_eq!(entry["tool_sends"], 0, "{cell}");
+                    assert!(entry.get("downstream_state").is_none(), "{cell}");
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- RR2-F7: the causal publication controls
+//
+// One frozen table of applicable cells, crossed with both policy formats (f7_setups), both Host revisions and both
+// independently chosen downstream peer revisions. Each cell holds one target frame at a test-owned adapter (the
+// Gateway's own writer polls it, unchanged), positively observes the hold, lets exactly one event be accepted by the
+// guard (an observed acceptance, never a sleep or an adjacent write), and only then releases the frame. The
+// independent observations are the recipient's own counts, the exact bytes the adapter was offered and the Host read,
+// the Gateway's ledger, a later admission on the same connection and bounded session end.
+//
+// Cells that cannot be authored from integration scope:
+//  - A receive-cap trip in an ACTIVE H scope after a complete H reply and before the SDK delivers it. The H scope
+//    ends with its handler, so a cap notification that arrives once the reply is held at the Host adapter is charged
+//    outside any request and trips nothing (R6 owes no replacement there). The causal hold is SynthState's cfg(test)
+//    TestHold.forward in src/guard.rs; the control is the in-crate server::tests::
+//    controls_rr2_f7_h_active_receive_cap_before_the_sdk_release (real Host session, real guard attachment, the
+//    private hold acknowledged by forward_entered; both policy formats, Host revisions and recipient revisions). The G route keeps
+//    its scope for the whole run, so its cap cells below are authored.
+//  - (Reachable, authored) An already classified failure on a binding that is still usable: the peer answers a
+//    tools/call with a complete result carrying the reserved origin key (After::OriginReply: ProtocolError, received
+//    state kept) or a tools/list with a JSON-RPC error (After::ListRpcError: DownstreamError). The failed frame is
+//    prepared and held, then a later change, close or cap is accepted (Cause::FailedThen*) at the zero-byte and
+//    first-byte holds. A lost second page (Cause::Lost) stays the separate control for a failure on a binding that
+//    is already closed, where no later event can be accepted.
+//  - A tools change or a close AFTER the closed latch: the guard no longer reads the connection, so no event can be
+//    accepted and nothing can be ordered. The only reachable order after a close is the one tested here.
+//  - Physical pipe offsets, EOF and process exit are B4 obligations; every observation here is of a test-owned
+//    adapter or an in-memory stream.
+
+/// A bounded wait for a positive observation (virtual time under start_paused). The observation ends the wait the
+/// moment it holds; a missing one fails with its label. Elapsed time is never the evidence.
+async fn observed(label: &str, cond: impl Fn() -> bool) {
+    for _ in 0..1500 {
+        if cond() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("not observed: {label}");
+}
+
+/// The code and call state of a Gateway-originated tool result, or None for anything else.
+fn gateway_pair(r: &Value) -> Option<(String, Option<String>)> {
+    let result = &r["result"];
+    if result["isError"] != true
+        || result["_meta"] != json!({codemode_gateway::result::ORIGIN_KEY: "gateway"})
+    {
+        return None;
+    }
+    let c = &result["structuredContent"]["codemode"];
+    Some((
+        c["error"].as_str()?.to_owned(),
+        c["call_state"].as_str().map(str::to_owned),
+    ))
+}
+
+fn without_id(v: &Value) -> Value {
+    let mut v = v.clone();
+    v["id"] = Value::Null;
+    v
+}
+
+/// One Host line, with or without its delimiter.
+fn line_value(bytes: &[u8]) -> Value {
+    serde_json::from_slice(bytes.strip_suffix(b"\n").unwrap_or(bytes)).expect("one JSON Host line")
+}
+
+fn list_changed() -> Value {
+    json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
+}
+
+/// An inert notification of n padding bytes.
+fn pad(n: usize) -> Value {
+    json!({"jsonrpc": "2.0", "method": "notifications/message", "params": {"pad": "p".repeat(n)}})
+}
+
+const PHASES: [Phase; 4] = [Phase::Zero, Phase::First, Phase::AllButLast, Phase::Full];
+
+/// What the guard is made to accept while the target is held.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Cause {
+    /// Nothing follows the held reply.
+    Nothing,
+    /// One tools/list_changed.
+    Change,
+    /// The recipient's output ends, and the guard's closed latch is observed.
+    Close,
+    /// Inert notifications that push the active scope past its receive cap (a G run's scope only).
+    Cap,
+    /// Nothing is injected: the recipient's second discovery page is lost (it closes the connection instead), so the
+    /// discovery is already a classified failure when it is prepared. Discovery routes only.
+    Lost,
+    /// A change, one more poll of the held frame (which decides the replacement), then the close.
+    ChangeThenClose,
+    /// A change, one more poll, then the cap.
+    ChangeThenCap,
+    /// The cap, one more poll, then a change.
+    CapThenChange,
+    /// The call or discovery is already a classified failure with the binding still usable (a tool reply carrying
+    /// the reserved origin key, a discovery answered with a JSON-RPC error); then a change, and one more poll of the
+    /// held frame. Reachable at the zero-byte and first-byte holds.
+    FailedThenChange,
+    /// As [`Cause::FailedThenChange`] with the recipient's output ending, and the guard's closed latch observed.
+    FailedThenClose,
+    /// As [`Cause::FailedThenChange`] with the receive cap passed (a G run's scope only).
+    FailedThenCap,
+}
+
+impl Cause {
+    fn changed(self) -> bool {
+        matches!(
+            self,
+            Cause::Change
+                | Cause::ChangeThenClose
+                | Cause::ChangeThenCap
+                | Cause::CapThenChange
+                | Cause::FailedThenChange
+        )
+    }
+
+    fn closed(self) -> bool {
+        matches!(
+            self,
+            Cause::Close | Cause::ChangeThenClose | Cause::Lost | Cause::FailedThenClose
+        )
+    }
+
+    /// Whether the call is already classified as failed on a binding that is still usable when the later cause comes.
+    fn prior_failure(self) -> bool {
+        matches!(
+            self,
+            Cause::FailedThenChange | Cause::FailedThenClose | Cause::FailedThenCap
+        )
+    }
+
+    /// The classified code that replaces a prepared success held at zero bytes (R6: the first classified failure
+    /// stands, a delivered tool reply is not replaced by a loss of the binding, a discovery result is), or None when
+    /// the original stands: after the first byte nothing replaces it.
+    fn replacement(self, discovery: bool, phase: Phase) -> Option<&'static str> {
+        if phase != Phase::Zero {
+            return None;
+        }
+        match self {
+            // An already classified failure is classified before it is held: nothing replaces it.
+            Cause::Nothing
+            | Cause::Lost
+            | Cause::FailedThenChange
+            | Cause::FailedThenClose
+            | Cause::FailedThenCap => None,
+            Cause::Change | Cause::ChangeThenClose | Cause::ChangeThenCap => {
+                Some("MetadataChanged")
+            }
+            Cause::Cap | Cause::CapThenChange => Some("ResourceLimitExceeded"),
+            Cause::Close => discovery.then_some("ServerUnavailable"),
+        }
+    }
+
+    /// Whether an independent fresh request can still use the connection (R6): a transport loss closes it in either
+    /// format, a tools change closes the whole binding in v2 and only the affected request in v1, a cap neither.
+    fn fresh_usable(self, v2: bool) -> bool {
+        !self.closed() && !(self.changed() && v2)
+    }
+}
+
+/// Accepts one tools change and observes the guard handling it.
+async fn accept_change(ctl: &SynthCtl) {
+    let n = ctl.event(&list_changed());
+    observed("the guard accepted the tools change", || ctl.accepted(n)).await;
+}
+
+/// Ends the recipient's output and observes the guard's closed latch end its synth writer.
+async fn observe_close(ctl: &SynthCtl) {
+    ctl.eof();
+    observed("the guard's closed latch ended its synth writer", || {
+        ctl.closed()
+    })
+    .await;
+}
+
+/// Polls the held frame once more, releasing nothing, and observes that poll.
+async fn repoll(out: &OutCtl) {
+    let n = out.polls();
+    out.poke();
+    observed("the held frame was polled again", || out.polls() > n).await;
+}
+
+/// Releases a held frame on every exit of a cell, a failed assertion included.
+struct Releasing(OutCtl);
+
+impl Drop for Releasing {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+/// The answers to two sentinel pings (a < b), in either order.
+async fn sentinels(w: &mut Wire, a: u64, b: u64, tag: &str) {
+    let mut got = [w.recv().await["id"].clone(), w.recv().await["id"].clone()];
+    got.sort_by_key(Value::as_u64);
+    assert_eq!(got, [json!(a), json!(b)], "{tag}: both sentinel answers");
+}
+
+/// The Host routes whose reply is held at the Host adapter. The mode is the profile: H for the tool and the list,
+/// G for the two public discovery tools.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HRoute {
+    Tool,
+    List,
+    Search,
+    Definition,
+}
+
+impl HRoute {
+    const ALL: [HRoute; 4] = [
+        HRoute::Tool,
+        HRoute::List,
+        HRoute::Search,
+        HRoute::Definition,
+    ];
+
+    fn discovery(self) -> bool {
+        self != HRoute::Tool
+    }
+
+    fn config<'a>(self, h: &'a Configuration, g: &'a Configuration) -> &'a Configuration {
+        if self.discovery() && self != HRoute::List {
+            g
+        } else {
+            h
+        }
+    }
+
+    /// The request, sent without waiting; its id.
+    async fn start(self, w: &mut Wire) -> u64 {
+        match self {
+            HRoute::Tool => {
+                w.start_call("synth__echo", json!({"message": "synthetic"}))
+                    .await
+            }
+            HRoute::List => w.start_list().await,
+            HRoute::Search => w.start_call("search_tools", json!({"query": "o"})).await,
+            HRoute::Definition => {
+                w.start_call(
+                    "get_tool_definition",
+                    json!({"server_id": "synth", "tool_id": "echo"}),
+                )
+                .await
+            }
+        }
+    }
+
+    /// The request and its answer.
+    async fn send(self, w: &mut Wire) -> Value {
+        let id = self.start(w).await;
+        let r = w.recv().await;
+        assert_eq!(r["id"], json!(id), "the answer carries the request id");
+        r
+    }
+
+    /// A reply with no Gateway error of any kind.
+    fn plain(self, v: &Value) -> bool {
+        match self {
+            HRoute::List => v.get("error").is_none() && v["result"]["tools"].is_array(),
+            _ => ok_h(v),
+        }
+    }
+
+    /// A discovery failure the Gateway classified, whatever its code: a Gateway JSON-RPC error for the list, a
+    /// Gateway-origin error result with no call state for search and definition.
+    fn failed(self, v: &Value) -> bool {
+        match self {
+            HRoute::Tool => false,
+            HRoute::List => rpc_code(v).is_some() && v.get("result").is_none(),
+            _ => gateway_pair(v).is_some_and(|(_, state)| state.is_none()),
+        }
+    }
+
+    /// The classified replacement of a prepared success: the code, and for a tool the receipt it keeps.
+    fn classified(self, v: &Value, code: &str) -> bool {
+        match self {
+            HRoute::Tool => {
+                gateway_pair(v) == Some((code.to_owned(), Some("response_received".to_owned())))
+            }
+            HRoute::List => rpc_code(v) == Some(code),
+            _ => gateway_pair(v) == Some((code.to_owned(), None)),
+        }
+    }
+
+    /// The refusal of a request on a binding that cannot carry it: nothing was sent.
+    fn refused(self, v: &Value) -> bool {
+        match self {
+            HRoute::Tool => {
+                gateway_pair(v)
+                    == Some((
+                        "ServerUnavailable".to_owned(),
+                        Some("not_dispatched".to_owned()),
+                    ))
+            }
+            HRoute::List => rpc_code(v) == Some("ServerUnavailable"),
+            _ => gateway_pair(v) == Some(("ServerUnavailable".to_owned(), None)),
+        }
+    }
+
+    /// The recipient's own count of this route's downstream requests.
+    fn recipient(self, seen: &Seen) -> usize {
+        if self == HRoute::Tool {
+            seen.calls().len()
+        } else {
+            seen.lists()
+        }
+    }
+
+    /// The peer behavior that classifies this route's request as failed while the binding stays usable: a tool reply
+    /// carrying the reserved origin key, a discovery answered with a JSON-RPC error.
+    fn initial_after(self) -> After {
+        if self == HRoute::Tool {
+            After::OriginReply
+        } else {
+            After::ListRpcError
+        }
+    }
+
+    /// The code of that initially classified failure.
+    fn initial_code(self) -> &'static str {
+        if self == HRoute::Tool {
+            "ProtocolError"
+        } else {
+            "DownstreamError"
+        }
+    }
+
+    /// The complete Host line (its id null) of that failure, built from the fixed contract alone: a tool keeps its
+    /// received state, a search or definition is a Gateway-origin error result with no call state, the list is the
+    /// downstream's error code with the fixed message and Gateway data; a 2026-07-28 Host also gets its result type.
+    fn initial_line(self, rev: Rev) -> Value {
+        let code = self.initial_code();
+        if self == HRoute::List {
+            return json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32603,
+                "message": codemode_gateway::result::DOWNSTREAM_ERROR,
+                "data": {"codemode": {"error": code}}}});
+        }
+        let mut inner = json!({"error": code});
+        if self == HRoute::Tool {
+            inner["call_state"] = json!("response_received");
+        }
+        let mut result = json!({"content": [{"type": "text", "text": gw_body(code)["message"]}],
+            "structuredContent": {"codemode": inner}, "isError": true,
+            "_meta": {codemode_gateway::result::ORIGIN_KEY: "gateway"}});
+        if rev == Rev::Modern {
+            result["resultType"] = json!("complete");
+        }
+        json!({"jsonrpc": "2.0", "id": null, "result": result})
+    }
+}
+
+/// One policy format, Host revision and peer revision, with both profiles of the format.
+struct Combo<'a> {
+    label: &'static str,
+    v2: bool,
+    h: &'a Configuration,
+    g: &'a Configuration,
+    rev: Rev,
+    down: Down,
+}
+
+impl Combo<'_> {
+    fn tag(&self, route: HRoute, phase: Phase, what: &str) -> String {
+        format!(
+            "{} host={:?} peer={:?} {route:?} {phase:?} {what}",
+            self.label, self.rev, self.down
+        )
+    }
+}
+
+const H_CAUSES: [Cause; 3] = [Cause::Nothing, Cause::Change, Cause::Close];
+
+/// One cell: the prepared reply held at the Host adapter as the phase says (observed), then one cause, then the
+/// release, the exact bytes, the recipient's receipt and the fresh request the connection owes. The first cell of a
+/// route (zero bytes held, nothing follows) supplies the reference reply.
+async fn h_publication_cell(
+    combo: &Combo<'_>,
+    route: HRoute,
+    phase: Phase,
+    cause: Cause,
+    reference: &mut Option<Value>,
+) {
+    let tag = combo.tag(route, phase, &format!("{cause:?}"));
+    let cfg = route.config(combo.h, combo.g);
+    let registration = cfg.registration("session").unwrap();
+    let profile = *cfg.profile("session").unwrap();
+    let seen = Arc::new(Seen::default());
+    let (ctl, out, input) = (
+        SynthCtl::new(),
+        OutCtl::default(),
+        Arc::new(ProbeCtl::default()),
+    );
+    let kept: Arc<std::sync::Mutex<Option<Value>>> = Arc::default();
+    let (probe, keep, t, o, c) = (
+        seen.clone(),
+        kept.clone(),
+        tag.clone(),
+        out.clone(),
+        ctl.clone(),
+    );
+    let (known, v2) = (reference.clone(), combo.v2);
+    // A lost second page fails the discovery before anything is held: the failure is classified at preparation, and
+    // the recipient has seen both pages. A prior failure is classified at preparation on a usable binding: one
+    // request, one receipt, then the later cause.
+    let lost = cause == Cause::Lost;
+    let prior = cause.prior_failure();
+    let expected = route.initial_line(combo.rev);
+    let sent0 = if lost { 2 } else { 1 };
+    let after = if lost {
+        After::SecondPageLost
+    } else if prior {
+        route.initial_after()
+    } else {
+        After::Nothing
+    };
+    let peer = synth_ctl_after(seen, after, combo.down, ctl);
+    let (end, _) = session_with(
+        &registration,
+        profile,
+        combo.rev,
+        peer,
+        CoreLaunch::unavailable(),
+        (&out, &input),
+        |mut w| async move {
+            let _release = Releasing(o.clone());
+            w.ready().await;
+            o.arm(phase);
+            let id = route.start(&mut w).await;
+            observed("the prepared reply is held at the Host adapter", || {
+                o.held()
+            })
+            .await;
+            // The first offering is the prepared success itself: no event has reached the guard since the request.
+            let prepared = without_id(&line_value(&o.frame()));
+            if let Some(r) = &known {
+                assert_eq!(&prepared, r, "{t}: the held frame is the prepared success");
+            }
+            assert_eq!(
+                route.recipient(&probe),
+                sent0,
+                "{t}: the recipient's receipt"
+            );
+            match cause {
+                Cause::Nothing | Cause::Lost => {}
+                Cause::Change => accept_change(&c).await,
+                Cause::Close => observe_close(&c).await,
+                Cause::ChangeThenClose => {
+                    accept_change(&c).await;
+                    repoll(&o).await;
+                    // The poll after the first event chose the replacement, before any byte: first classified wins.
+                    assert!(
+                        route.classified(&line_value(&o.offered()), "MetadataChanged"),
+                        "{t}: the first classified failure was chosen at the poll after the event"
+                    );
+                    observe_close(&c).await;
+                }
+                // The failure was classified at preparation: the later cause is accepted and the held frame polled
+                // once more, and nothing replaces or changes it.
+                Cause::FailedThenChange | Cause::FailedThenClose => {
+                    if cause == Cause::FailedThenChange {
+                        accept_change(&c).await;
+                    } else {
+                        observe_close(&c).await;
+                    }
+                    repoll(&o).await;
+                    if phase == Phase::Zero {
+                        assert_eq!(
+                            without_id(&line_value(&o.offered())),
+                            prepared,
+                            "{t}: the failure is offered unchanged after the event"
+                        );
+                    }
+                }
+                _ => unreachable!("not a Host-route cause"),
+            }
+            o.release();
+            let line = w.recv_bytes().await;
+            let got: Value = serde_json::from_slice(&line).expect("one JSON line");
+            assert_eq!(got["id"], json!(id), "{t}");
+            let mut whole = line.clone();
+            whole.push(b'\n');
+            // The adapter's observation and the Host's own read agree on the exact bytes.
+            let last = if phase == Phase::Zero {
+                o.offered()
+            } else {
+                o.frame()
+            };
+            assert_eq!(
+                whole, last,
+                "{t}: the Host read what the adapter was last offered"
+            );
+            let taken = o.taken();
+            let prefix = match phase {
+                Phase::Zero => 0,
+                Phase::First => 1,
+                Phase::AllButLast => whole.len() - 1,
+                Phase::Full => whole.len(),
+            };
+            assert_eq!(
+                taken,
+                whole[..prefix],
+                "{t}: the bytes handed off before the release"
+            );
+            match cause.replacement(route.discovery(), phase) {
+                Some(code) => assert!(
+                    route.classified(&got, code),
+                    "{t}: the classified replacement {code}"
+                ),
+                None => {
+                    if lost {
+                        // The first classified failure, whatever code the loss gave it, stands unchanged; the
+                        // reference of the route's first (zero-byte) cell is what the later holds must equal.
+                        assert!(
+                            route.failed(&got),
+                            "{t}: the classified failure of the lost discovery"
+                        );
+                    } else if prior {
+                        assert_eq!(
+                            without_id(&got),
+                            expected,
+                            "{t}: the exact initial classified failure stands"
+                        );
+                    } else {
+                        assert!(route.plain(&got), "{t}: the original reply stands");
+                    }
+                    let stripped = without_id(&got);
+                    assert_eq!(
+                        stripped, prepared,
+                        "{t}: unchanged bytes of the prepared success"
+                    );
+                    if known.is_none() {
+                        *keep.lock().unwrap() = Some(stripped);
+                    }
+                }
+            }
+            // A fresh, independently authorized request: the same connection in v1 after a change, an additional
+            // receipt; refused with nothing sent where the binding is gone; never a reconnect.
+            let counted = route.recipient(&probe);
+            let next = route.send(&mut w).await;
+            if cause.fresh_usable(v2) {
+                if prior {
+                    // The peer still answers as it did: the same failure, on its own request and receipt.
+                    assert_eq!(
+                        without_id(&next),
+                        expected,
+                        "{t}: a fresh request fails exactly as the first did"
+                    );
+                } else {
+                    assert!(
+                        route.plain(&next),
+                        "{t}: a fresh request on the usable connection"
+                    );
+                }
+                assert_eq!(
+                    route.recipient(&probe),
+                    counted + 1,
+                    "{t}: an additional independent receipt"
+                );
+            } else {
+                assert!(
+                    route.refused(&next),
+                    "{t}: a fresh request on a binding that cannot carry it"
+                );
+                assert_eq!(
+                    route.recipient(&probe),
+                    counted,
+                    "{t}: nothing more was sent"
+                );
+            }
+            assert_eq!(probe.starts(), 1, "{t}: no reconnect");
+            assert_eq!(
+                probe.cancels(),
+                0,
+                "{t}: no cancellation reached the recipient"
+            );
+        },
+    )
+    .await;
+    assert_eq!(end, SessionEnd::Eof, "{tag}");
+    if reference.is_none() {
+        *reference = kept.lock().unwrap().take();
+    }
+}
+
+/// The Host routes crossed with the zero-byte, prefix, all-but-delimiter and full-awaiting-flush holds and with each
+/// cause: a change before the first byte replaces the reply, after the first byte it cannot; a closed binding
+/// replaces a discovery result and never a delivered tool reply; the first classified failure stands over a later
+/// close; and the connection's continuation follows the policy format.
+#[tokio::test(start_paused = true)]
+async fn controls_rr2_f7_host_publication_order_by_route() {
+    let t = Root::new("rr2-f7-h");
+    let mut cells = 0u32;
+    for (label, h, g) in f7_setups(&t) {
+        for rev in [Rev::Legacy, Rev::Modern] {
+            for down in [Down::V2025, Down::V2026] {
+                let combo = Combo {
+                    label,
+                    v2: label == "v2",
+                    h: &h,
+                    g: &g,
+                    rev,
+                    down,
+                };
+                for route in HRoute::ALL {
+                    let mut reference = None;
+                    for phase in PHASES {
+                        for cause in H_CAUSES {
+                            h_publication_cell(&combo, route, phase, cause, &mut reference).await;
+                            cells += 1;
+                        }
+                    }
+                    h_publication_cell(
+                        &combo,
+                        route,
+                        Phase::Zero,
+                        Cause::ChangeThenClose,
+                        &mut reference,
+                    )
+                    .await;
+                    cells += 1;
+                    // A call or discovery already classified as failed on a binding that is still usable, then a
+                    // later change or close at the zero-byte and first-byte holds (its own reference): the exact
+                    // failure stands, with the original receipt and the connection's continuation.
+                    let mut prior = None;
+                    for phase in [Phase::Zero, Phase::First] {
+                        for cause in [Cause::FailedThenChange, Cause::FailedThenClose] {
+                            h_publication_cell(&combo, route, phase, cause, &mut prior).await;
+                            cells += 1;
+                        }
+                    }
+                    // The discovery already classified as failed when held (its own reference, from its zero-byte
+                    // cell): every hold keeps that very frame.
+                    if route.discovery() {
+                        let mut lost = None;
+                        for phase in PHASES {
+                            h_publication_cell(&combo, route, phase, Cause::Lost, &mut lost).await;
+                            cells += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // 2 formats x 2 Host revisions x 2 peer revisions x [4 routes x (4 phases x 3 causes + 1 chained + 2 phases x 2
+    // causes after a prior failure) + 3 discovery routes x 4 phases of a discovery classified as failed before the
+    // hold] = 8 x (4 x 17 + 12) = 640.
+    assert_eq!(cells, 2 * 2 * 2 * (4 * (13 + 4) + 3 * 4));
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HostEvent {
+    /// The Host cancels the request.
+    Cancel,
+    /// The Host's input ends.
+    End,
+}
+
+/// One cell of a Host-side event at the phase of the target's publication.
+async fn h_host_event_cell(combo: &Combo<'_>, route: HRoute, phase: Phase, event: HostEvent) {
+    let tag = combo.tag(route, phase, &format!("{event:?}"));
+    let cfg = route.config(combo.h, combo.g);
+    let registration = cfg.registration("session").unwrap();
+    let profile = *cfg.profile("session").unwrap();
+    let seen = Arc::new(Seen::default());
+    let (ctl, out, input) = (
+        SynthCtl::new(),
+        OutCtl::default(),
+        Arc::new(ProbeCtl::default()),
+    );
+    let (probe, t, o, i) = (seen.clone(), tag.clone(), out.clone(), input.clone());
+    let (end, _) = session_with(
+        &registration,
+        profile,
+        combo.rev,
+        synth_ctl(seen, combo.down, ctl),
+        CoreLaunch::unavailable(),
+        (&out, &input),
+        |mut w| async move {
+            let _release = Releasing(o.clone());
+            w.ready().await;
+            o.arm(phase);
+            let id = route.start(&mut w).await;
+            observed("the prepared reply is held at the Host adapter", || {
+                o.held()
+            })
+            .await;
+            let frame = o.frame();
+            match event {
+                HostEvent::Cancel => {
+                    // The dispatcher takes Host lines in order, and its channel holds one: once the guard has read
+                    // past the second sentinel, the first was taken, so the cancel before it was fully handled.
+                    w.cancel(id).await;
+                    let a = w.start_ping().await;
+                    let b = w.start_ping().await;
+                    let mark = w.sent();
+                    observed(
+                        "the Host guard handled the cancel and both sentinels",
+                        || i.consumed(mark),
+                    )
+                    .await;
+                    if phase == Phase::Zero {
+                        // The cancel won before the first byte: the reply is suppressed and the writer moved on, so
+                        // the sentinels' answers pass the held place without a release.
+                        sentinels(&mut w, a, b, &t).await;
+                        o.release();
+                        assert!(
+                            w.recv_within(Duration::from_secs(2)).await.is_none(),
+                            "{t}: nothing of the cancelled reply follows"
+                        );
+                        assert!(
+                            o.taken().is_empty(),
+                            "{t}: no byte of it was ever handed off"
+                        );
+                    } else {
+                        // After the first byte the cancel is a completed-request cancel: the line completes
+                        // unchanged, and the sentinels' answers follow it.
+                        o.release();
+                        let line = w.recv_bytes().await;
+                        let mut whole = line.clone();
+                        whole.push(b'\n');
+                        assert_eq!(whole, frame, "{t}: the committed reply completed unchanged");
+                        assert_eq!(line_value(&line)["id"], json!(id), "{t}");
+                        assert!(route.plain(&line_value(&line)), "{t}");
+                        sentinels(&mut w, a, b, &t).await;
+                    }
+                    // The slot retired once: the next admission goes through and is answered.
+                    let next = route.send(&mut w).await;
+                    assert!(route.plain(&next), "{t}: the next admission");
+                    assert_eq!(route.recipient(&probe), 2, "{t}");
+                }
+                HostEvent::End => {
+                    w.end_input().await;
+                    observed(
+                        "the Host guard accepted the end and its writer dropped the Host output",
+                        || o.dropped(),
+                    )
+                    .await;
+                    let rest = w.rest().await;
+                    let want = match phase {
+                        Phase::Zero => 0,
+                        Phase::First => 1,
+                        Phase::AllButLast => frame.len() - 1,
+                        Phase::Full => frame.len(),
+                    };
+                    assert_eq!(
+                        rest,
+                        o.taken(),
+                        "{t}: the Host holds exactly what was handed off"
+                    );
+                    assert_eq!(
+                        rest,
+                        frame[..want],
+                        "{t}: and that is a prefix of the prepared reply"
+                    );
+                    assert_eq!(
+                        rest.contains(&b'\n'),
+                        phase == Phase::Full,
+                        "{t}: a delimiter only on a whole line"
+                    );
+                }
+            }
+            assert_eq!(
+                probe.cancels(),
+                0,
+                "{t}: no cancellation reached the recipient"
+            );
+            assert_eq!(probe.starts(), 1, "{t}");
+        },
+    )
+    .await;
+    assert_eq!(end, SessionEnd::Eof, "{tag}");
+}
+
+/// A Host cancel or the Host's end at each phase of a reply's publication, for the H tool, the H list and the public G
+/// search and definition tools, in both policy formats: before the first byte the reply is suppressed (the writer moves on), after it the cancel is a
+/// completed-request cancel and the end writes nothing more, whatever prefix is out, and nothing is ever forwarded
+/// to the recipient for an answered request.
+#[tokio::test(start_paused = true)]
+async fn controls_rr2_f7_host_cancel_and_end_by_phase() {
+    let t = Root::new("rr2-f7-event");
+    let mut cells = 0u32;
+    for (label, h, g) in f7_setups(&t) {
+        for rev in [Rev::Legacy, Rev::Modern] {
+            for down in [Down::V2025, Down::V2026] {
+                let combo = Combo {
+                    label,
+                    v2: label == "v2",
+                    h: &h,
+                    g: &g,
+                    rev,
+                    down,
+                };
+                for route in HRoute::ALL {
+                    for phase in PHASES {
+                        for event in [HostEvent::Cancel, HostEvent::End] {
+                            h_host_event_cell(&combo, route, phase, event).await;
+                            cells += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // 2 formats x 2 Host revisions x 2 peer revisions x 4 routes x 4 phases x 2 events.
+    assert_eq!(cells, 2 * 2 * 2 * 4 * 4 * 2);
+}
+
+/// B2-F2. A G call whose line is only partly handed off (the recipient's pipe holds 2 KiB and it has stopped
+/// reading) must not be finished after the run itself has stopped. Three runs: the control lets the call live and
+/// the recipient reads on, which delivers the whole line; a terminal result while the call is pending and a core
+/// protocol violation each stop the run with the core still retained, the recipient then reads on, and it must
+/// never receive the line. Expected on the current draft: the two stop rows deliver the whole line (the run's own
+/// stop does not revoke the writer's owner). Required: no complete line after a stop.
+#[tokio::test(start_paused = true)]
+async fn controls_f2_g_run_stop_revokes_a_partial_downstream_line() {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Stop {
+        Never,
+        Terminal,
+        Violation,
+    }
+    let t = Root::new("f2");
+    let cfg = t.load(&v1_policy("G")).unwrap();
+    let registration = cfg.registration("session").unwrap();
+    let profile = *cfg.profile("session").unwrap();
+    for rev in [Rev::Legacy, Rev::Modern] {
+        for stop in [Stop::Never, Stop::Terminal, Stop::Violation] {
+            let (core, mut peers) = fake_cores();
+            let seen = Arc::new(Seen::default());
+            let probe = seen.clone();
+            let (end, _) = session(
+                &registration,
+                "session",
+                profile,
+                rev,
+                synth_after(seen, After::StallAfterHandshake),
+                core,
+                |mut w| async move {
+                    w.ready().await;
+                    w.start_call("run_code", json!({"code": "1+1"})).await;
+                    let mut core = peers.next().await;
+                    core.open().await;
+                    core.started().await;
+                    core.send(
+                        &json!({"type": "tool_call", "call_id": 0, "server_id": "synth",
+                        "tool_id": "echo", "arguments": {"pad": "p".repeat(64 * 1024)}}),
+                    )
+                    .await;
+                    // The negotiation is done and a prefix of the call is in the pipe; the recipient reads nothing.
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    assert_eq!(probe.calls().len(), 0, "nothing complete yet");
+                    assert_eq!(probe.handshake(), 3, "the negotiation is done");
+                    match stop {
+                        Stop::Never => {}
+                        Stop::Terminal => {
+                            // The result frame alone: the core's exit is signalled later, so the run's own handling of
+                            // the result is what stops the call while the core is still retained.
+                            core.result_held(completed(
+                                json!(null),
+                                json!([]),
+                                json!([call_entry(0, "outcome_unknown")]),
+                            ))
+                            .await;
+                            // The run took the result, abandoned the call and closed its relay input.
+                            assert_eq!(core.recv().await, None, "the run took the result");
+                        }
+                        Stop::Violation => {
+                            core.send(&json!({"type": "not-a-frame"})).await;
+                            assert_eq!(
+                                core.recv().await,
+                                Some(json!({"type": "cancel", "reason": "violation"})),
+                                "one violation cancel before the recipient reads on"
+                            );
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    probe.open_gate();
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    if stop == Stop::Never {
+                        assert_eq!(probe.calls().len(), 1, "a live call is finished");
+                        let outcome = core.recv().await.expect("the call's outcome");
+                        assert_eq!(outcome["outcome"]["status"], "response_received");
+                        core.result(completed(
+                            json!(null),
+                            json!([]),
+                            json!([call_entry(0, "response_received")]),
+                        ))
+                        .await;
+                    } else {
+                        assert_eq!(
+                            probe.calls().len(),
+                            0,
+                            "a stopped run's line is never completed"
+                        );
+                        assert!(
+                            probe.ended_inside_a_line(),
+                            "the recipient's input ends inside the line"
+                        );
+                        match stop {
+                            // The core exits only now: the run's result was read, and its cleanup is verified.
+                            Stop::Terminal => core.exit(),
+                            _ => {
+                                core.result(execution(
+                                    "failed",
+                                    Value::Null,
+                                    json!({"code": "VerificationFailed", "stage": "Running", "message": "m"}),
+                                    "verified",
+                                    json!([]),
+                                ))
+                                .await;
+                            }
+                        }
+                    }
+                    let r = w.recv().await;
+                    // The Gateway's own ledger, apart from the core's scripted envelope and the recipient's view.
+                    match stop {
+                        Stop::Violation => assert_eq!(gateway_error(&r).0, "VerificationFailed"),
+                        _ => {
+                            let run = &codemode(&r)["run"];
+                            assert_eq!(run["status"], "completed");
+                            let entry = &run["calls"][0];
+                            let (state, sends) = if stop == Stop::Never {
+                                ("response_received", 1)
+                            } else {
+                                ("outcome_unknown", 1)
+                            };
+                            assert_eq!(entry["route"], "tool");
+                            assert_eq!(entry["downstream_state"], state);
+                            assert_eq!(entry["tool_sends"], sends);
+                            assert_eq!(entry["metadata_sends"], 0);
+                        }
+                    }
+                },
+            )
+            .await;
+            assert_eq!(end, SessionEnd::Eof);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- N10-10 send_order (B3A regression controls)
+
+/// B3A regression controls for the relay's ordering of core frames against the writer's progress, written before
+/// any production change. One run over a controlled core stdin adapter (every nonempty poll takes a scripted
+/// number of bytes, a flush can be held), an independent receiving peer that strictly reassembles the accepted
+/// bytes within the relay caps, a scripted recipient that records every line, can hold one reply and records every
+/// reply it wrote, and a core peer that writes at causal edges only. The expected ledger is built from the
+/// recipient's own record, never from a state the core peer supplied. Every row releases all its gates in a
+/// separate cleanup phase and observes the settlement of the adapter, the output reader, the receiving peer and
+/// the recipient before the next row; a policy failure and a cleanup failure are reported apart and an
+/// unobserved cleanup stops the aggregate. Premise rows hold on the unchanged draft; rows that need the planned
+/// ordering primitive are expected to fail on it with the fixed label of the row.
+#[tokio::test(start_paused = true)]
+async fn send_order() {
+    let failed = ordered::all().await;
+    assert!(failed.is_empty(), "rows that did not hold: {failed:#?}");
+}
+
+/// RR2-F7, relay routes: the first call's result held at the core stdin adapter (zero bytes, a prefix, all but the
+/// last byte, whole with the flush pending) while one cause is accepted by the guard, for the tool and both reserved
+/// discovery tools, in both policy formats and both Host and peer revisions. See ordered::relay_row.
+#[tokio::test(start_paused = true)]
+async fn controls_rr2_f7_relay_publication_order_by_route() {
+    let failed = ordered::f7_relay_all().await;
+    assert!(failed.is_empty(), "rows that did not hold: {failed:#?}");
+}
+
+/// RR2-F7, direct relay stops (RunCtl only: no Host session, guard or Host event): a user stop and a shutdown stop at
+/// each hold of the first result, for the tool and both reserved discovery tools. See ordered::stop_row.
+#[tokio::test(start_paused = true)]
+async fn controls_rr2_f7_relay_stop_by_phase() {
+    let failed = ordered::f7_stop_all().await;
+    assert!(failed.is_empty(), "rows that did not hold: {failed:#?}");
+}
+
+/// RR2-F7, relay stops through the real guard: the Host's cancellation of the run_code request and the end of the
+/// Host's input, each observed at the guard, at each hold of the first result (the tool and both reserved discovery
+/// tools, both policy formats, Host and peer revisions). See ordered::host_stop_row.
+///
+/// Two separate pieces of evidence, never merged: (1) no Host response follows a cancelled or ended run (an output
+/// constraint, observed as the absence of a Host line), and (2) the ledger of the stopped run, which no Host line can
+/// carry, so these rows do NOT observe it. It is paired with the controls that do: the stopped-run ledger entry of a
+/// direct stop is read from the run result in controls_rr2_f7_relay_stop_by_phase (zero-byte and whole holds), and the
+/// ledger insertion of a run that can present no result is read through the cfg(test) capture SETTLED in
+/// run::tests::a_real_run_tells_a_read_error_from_a_clean_end_with_a_first_call_pending_or_answered. The ledger after
+/// a Host-dispatched stop at a prefix hold is observed by the private in-crate pair of this selector,
+/// run::relay_order::controls_rr2_f7_relay_host_stop_ledger_by_phase (96 cells, both peer generations); its execution
+/// status is separate from these rows.
+#[tokio::test(start_paused = true)]
+async fn controls_rr2_f7_relay_host_stop_by_phase() {
+    let failed = ordered::f7_host_stop_all().await;
+    assert!(failed.is_empty(), "rows that did not hold: {failed:#?}");
+}
+
+// ---------------------------------------------------------------- N10-07
+
+/// tools/call params that carry metadata claims, which must authorize nothing. None leaves arguments out.
+fn claimed(w: &Wire, tool: &str, args: Option<&Value>) -> Value {
+    let mut meta = if w.rev == Rev::Modern {
+        w.meta()
+    } else {
+        json!({})
+    };
+    meta["authorized-claim"] = json!({"grant": "echo-found", "mode": "G"});
+    meta[codemode_gateway::guard::SCOPE_KEY] = json!(1);
+    let mut params = json!({"name": format!("synth__{tool}"), "_meta": meta});
+    if let Some(args) = args {
+        params["arguments"] = args.clone();
+    }
+    params
+}
+
+/// The fixed answer to a tools/call whose raw params the guard refuses before any handler runs.
+fn invalid_h(r: &Value) -> bool {
+    r["error"] == json!({"code": -32602, "message": INVALID_ARGUMENTS})
+}
+
+#[tokio::test(start_paused = true)]
+async fn argument_contract() {
+    let t = Root::new("arguments");
+    let full = ["echo-synthetic", "echo-found", "slow-empty"];
+    let cfg = t.load(&layers(&full, &full, &full, &full)).unwrap();
+    for rev in [Rev::Legacy, Rev::Modern] {
+        let seen = Arc::new(Seen::default());
+        let probe = seen.clone();
+        let inside = probe.clone();
+        h_session(&cfg, rev, seen, |mut w| async move {
+            w.ready().await;
+            let mut sent = 0;
+            // A missing arguments member and {} are separate positives for slow.
+            let allowed = [
+                ("echo", Some(json!({"message": "synthetic"}))),
+                ("echo", Some(json!({"message": "found"}))),
+                ("slow", Some(json!({}))),
+                ("slow", None),
+            ];
+            for (i, (tool, args)) in allowed.iter().enumerate() {
+                let r = w
+                    .request_raw("tools/call", claimed(&w, tool, args.as_ref()))
+                    .await;
+                assert!(ok_h(&r), "allowed row {i}");
+                sent += 1;
+                assert!(
+                    inside.calls().len() == sent,
+                    "allowed row {i} reaches the recipient once"
+                );
+            }
+            let denied = [
+                ("echo", None),
+                ("echo", Some(json!({}))),
+                ("echo", Some(json!({"message": "Found"}))),
+                ("echo", Some(json!({"message": "found "}))),
+                ("echo", Some(json!({"message": "\u{ff46}ound"}))),
+                ("echo", Some(json!({"message": "found", "extra": 1}))),
+                ("echo", Some(json!({"message": null}))),
+                ("echo", Some(json!({"message": 5}))),
+                ("echo", Some(json!({"message": ["found"]}))),
+                ("echo", Some(json!({"Message": "found"}))),
+                ("slow", Some(json!({"x": 1}))),
+                ("slow", Some(json!({"message": "found"}))),
+                ("fail", Some(json!({}))),
+            ];
+            for (i, (tool, args)) in denied.iter().enumerate() {
+                let r = w
+                    .request_raw("tools/call", claimed(&w, tool, args.as_ref()))
+                    .await;
+                assert!(denied_h(&r), "denied row {i}");
+                assert!(
+                    inside.calls().len() == sent,
+                    "denied row {i} reaches nobody"
+                );
+            }
+            // An explicit arguments member that is not an object is refused by the guard before any handler:
+            // the fixed invalid-arguments error, also for an otherwise allowed slow and echo, and nothing sent.
+            let malformed = [
+                ("slow", json!(null)),
+                ("echo", json!(null)),
+                ("slow", json!([])),
+                ("slow", json!("{}")),
+                ("echo", json!(5)),
+                ("echo", json!(true)),
+            ];
+            for (i, (tool, args)) in malformed.iter().enumerate() {
+                let r = w
+                    .request_raw("tools/call", claimed(&w, tool, Some(args)))
+                    .await;
+                assert!(invalid_h(&r), "malformed row {i}");
+                assert!(
+                    inside.calls().len() == sent,
+                    "malformed row {i} reaches nobody"
+                );
+            }
+            // The session still works, and nothing refused arrives later.
+            let r = w.call("synth__echo", json!({"message": "found"})).await;
+            assert!(ok_h(&r));
+            sent += 1;
+            assert!(w.recv_within(Duration::from_millis(500)).await.is_none());
+            assert!(inside.calls().len() == sent);
+        })
+        .await;
+        // The recipient's own record: compiled names, and exactly the approved payloads. An absent member is
+        // not a forged null: it is the empty object, and member presence is compared, not an indexed lookup.
+        let calls = probe.calls();
+        let payloads: Vec<Option<Value>> = calls
+            .iter()
+            .map(|c| c["params"].get("arguments").cloned())
+            .collect();
+        assert!(
+            payloads
+                == [
+                    Some(json!({"message": "synthetic"})),
+                    Some(json!({"message": "found"})),
+                    Some(json!({})),
+                    Some(json!({})),
+                    Some(json!({"message": "found"})),
+                ],
+            "recipient payloads"
+        );
+        for c in &calls {
+            assert!(["echo", "slow"].contains(&c["params"]["name"].as_str().unwrap()));
+            assert!(!c.to_string().contains("authorized-claim"));
+        }
+    }
+
+    // A repeated decoded name anywhere in a version 2 Host message is a framing violation: the session ends at
+    // the envelope with no answer, before any decision, and the recipient is never started. The first row is the
+    // same raw shape without a repeat, so only the repeat explains the difference.
+    let rows = [
+        r#""name":"synth__echo","arguments":{"message":"found"}"#,
+        r#""name":"synth__echo","arguments":{"message":"found","message":"found"}"#,
+        r#""name":"synth__echo","arguments":{"message":"synthetic","mess\u0061ge":"found"}"#,
+        r#""name":"synth__echo","name":"synth__echo","arguments":{"message":"found"}"#,
+        r#""name":"synth__echo","arguments":{"message":"found","x":{"a":{"b":1,"\u0062":2}}}"#,
+        r#""name":"synth__echo","arguments":{"message":"found"},"extra":[{"k":1,"k":1}]"#,
+    ];
+    for rev in [Rev::Legacy, Rev::Modern] {
+        for (i, row) in rows.into_iter().enumerate() {
+            let repeated = i > 0;
+            let seen = Arc::new(Seen::default());
+            let probe = seen.clone();
+            let end = h_session_end(&cfg, rev, seen, |mut w| async move {
+                w.ready().await;
+                let meta = if w.rev == Rev::Modern {
+                    format!(r#""_meta":{},"#, w.meta())
+                } else {
+                    String::new()
+                };
+                let line = format!(
+                    r#"{{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{{{meta}{row}}}}}"#
+                );
+                w.send_raw(line.as_bytes()).await;
+                if repeated {
+                    assert!(
+                        w.recv_within(Duration::from_millis(500)).await.is_none(),
+                        "row {i} is not answered"
+                    );
+                } else {
+                    let r = w.recv().await;
+                    assert!(ok_h(&r), "control row");
+                }
+            })
+            .await;
+            if repeated {
+                assert!(
+                    end == SessionEnd::Framing(Violation::Unparsable),
+                    "row {i} ends the session at the envelope"
+                );
+                assert!(
+                    (probe.starts(), probe.total()) == (0, 0),
+                    "row {i} reaches nobody"
+                );
+            } else {
+                assert!(end == SessionEnd::Eof, "control row ends cleanly");
+                assert!(
+                    probe.calls().len() == 1,
+                    "control row reaches the recipient once"
+                );
+            }
+        }
+    }
+
+    // The relay carries the same decision. A well-formed denied call is not dispatched, a malformed frame is a
+    // relay violation, and neither reaches the recipient.
+    let cfg = t
+        .load(&run_policy(true, &["echo-synthetic", "echo-found"]))
+        .unwrap();
+    for rev in [Rev::Legacy, Rev::Modern] {
+        let registration = cfg.registration("session").unwrap();
+        let profile = *cfg.profile("session").unwrap();
+        let (core, mut peers) = fake_cores();
+        let seen = Arc::new(Seen::default());
+        let probe = seen.clone();
+        let (end, _) = session(
+            &registration,
+            "session",
+            profile,
+            rev,
+            synth(seen),
+            core,
+            |mut w| async move {
+                w.ready().await;
+                w.start_call("run_code", json!({"code": "1+1"})).await;
+                let mut core = peers.next().await;
+                core.open().await;
+                core.started().await;
+                let rows = [
+                    ("echo", json!({"message": "found"}), true),
+                    ("echo", json!({"message": "Found"}), false),
+                    ("echo", json!({"message": "found", "extra": 1}), false),
+                    ("echo", json!({}), false),
+                    ("slow", json!({}), false),
+                    ("echo", json!({"message": "synthetic"}), true),
+                ];
+                let mut ledger = Vec::new();
+                for (i, (tool, args, allowed)) in rows.into_iter().enumerate() {
+                    let outcome = core.call(i as u64, "synth", tool, args).await;
+                    if allowed {
+                        assert!(outcome["status"] == "response_received", "relay row {i}");
+                        ledger.push(call_entry(i as u64, "response_received"));
+                    } else {
+                        assert!(
+                            outcome
+                                == json!({"status": "not_dispatched", "error": gw_body("AuthorizationDenied")}),
+                            "relay row {i}"
+                        );
+                        ledger.push(call_entry(i as u64, "not_dispatched"));
+                    }
+                }
+                core.result(completed(json!(null), json!([]), Value::Array(ledger)))
+                    .await;
+                let r = w.recv().await;
+                assert!(r["result"].get("isError").is_none());
+                assert!(probe.calls().len() == 2);
+                core.exited().await;
+
+                // A frame whose arguments are null is not a call at all: one violation cancel, no tool_result.
+                w.start_call("run_code", json!({"code": "1+1"})).await;
+                let mut core = peers.next().await;
+                core.open().await;
+                core.started().await;
+                core.send(&json!({"type": "tool_call", "call_id": 0, "server_id": "synth", "tool_id": "slow", "arguments": null}))
+                    .await;
+                assert!(
+                    core.recv().await == Some(json!({"type": "cancel", "reason": "violation"})),
+                    "one violation cancel"
+                );
+                core.result(execution(
+                    "failed",
+                    Value::Null,
+                    json!({"code": "VerificationFailed", "stage": "Running", "message": "m"}),
+                    "verified",
+                    json!([]),
+                ))
+                .await;
+                let r = w.recv().await;
+                assert!(gateway_error(&r).0 == "VerificationFailed");
+                assert!(probe.calls().len() == 2, "the malformed frame reached nobody");
+            },
+        )
+        .await;
+        assert_eq!(end, SessionEnd::Eof);
+    }
+}
+
+// ---------------------------------------------------------------- N10-12: evidence limits
+
+/// The one permitted synthetic echo value. Its success may appear at the intended recipient and in the matching Host
+/// success, nowhere else.
+const SHOWN: &str = "synthetic";
+/// A payload, client name or setting value that no policy permits. It must reach no recipient, record, command
+/// output or Host output.
+const WITHHELD: &str = "withheld-n12-marker";
+/// The policy and payload words that no public output may carry.
+const PRIVATE: [&str; 5] = [
+    "echo-synthetic",
+    "echo-found",
+    "slow-empty",
+    "run-fixed",
+    WITHHELD,
+];
+
+fn carries(text: &str, words: &[&str]) -> bool {
+    words.iter().any(|word| text.contains(word))
+}
+
+/// N10-12, finite and synthetic. Two kinds of evidence stay apart in every label: the actual Gateway executable
+/// (commands in the isolated layout, the record file it can read) and the in-memory scripted recipient and Host of
+/// the production session assembly (what reached the recipient and what the Host was answered). Per policy format
+/// and Host revision a permitted echo succeeds exactly once at the recipient and at the Host, while denied payloads
+/// (an ungranted tool, a case alias, a suffix alias, a value the v2 grant does not name, a contradicting client
+/// name) reach no recipient and get only fixed answers. The records, doctor lines and refusal diagnostics of both
+/// formats and of refused settings carry no argument, policy word, target, raw name or setting value, and the v2
+/// doctor still ignores records. Failure labels are fixed text and never echo a payload. Counts of what reached the
+/// recipient are independent of the Gateway's own counters. No core, no code and no Native check runs; the N-10 row
+/// reconciliation and the real Windows adapter rows are separate.
+#[tokio::test(start_paused = true)]
+async fn evidence_limits() {
+    let t = Root::new("evidence");
+    t.install();
+    let mut pid = 40_000u32;
+    for (data, v2) in [(v1_policy("H"), false), (policy(Mode::H), true)] {
+        let cfg = t.load(&data).unwrap();
+        assert_eq!(cfg.v2(), v2);
+        let registration = cfg.registration("session").unwrap();
+        let profile = *cfg.profile("session").unwrap();
+        let mut records = Vec::new();
+        for rev in [Rev::Legacy, Rev::Modern] {
+            let seen = Arc::new(Seen::default());
+            let probe = seen.clone();
+            // Host outputs by class: the permitted success, the denials and refusals, the neutral list.
+            let host: Arc<std::sync::Mutex<[Vec<String>; 3]>> = Arc::default();
+            let put = host.clone();
+            let (end, record) = session(
+                &registration,
+                "session",
+                profile,
+                rev,
+                synth(seen),
+                CoreLaunch::unavailable(),
+                |mut w| async move {
+                    w.ready().await;
+                    let ok = w.call("synth__echo", json!({"message": SHOWN})).await;
+                    assert!(
+                        ok_h(&ok) && ok["result"]["structuredContent"] == json!({"message": SHOWN}),
+                        "peer: the permitted echo succeeds at the Host"
+                    );
+                    put.lock().unwrap()[0].push(ok.to_string());
+                    let mut refused = vec![
+                        w.call("synth__fail", json!({"message": WITHHELD})).await,
+                        w.call("Synth__echo", json!({"message": WITHHELD})).await,
+                        w.call("synth__echo__x", json!({"message": WITHHELD})).await,
+                    ];
+                    if v2 {
+                        // The tool is granted, this value is not.
+                        refused.push(w.call("synth__echo", json!({"message": WITHHELD})).await);
+                    }
+                    for r in &refused {
+                        assert!(denied_h(r), "peer: a denial is the one fixed answer");
+                    }
+                    put.lock().unwrap()[1].extend(refused.iter().map(Value::to_string));
+                    let listed = w.list().await;
+                    assert!(
+                        listed.get("result").is_some(),
+                        "peer: the list still works after the denials"
+                    );
+                    put.lock().unwrap()[2].push(listed.to_string());
+                    if w.rev == Rev::Modern {
+                        let mut wrong = w.meta();
+                        wrong[META_INFO] = json!({"name": WITHHELD, "version": "1"});
+                        let r = w.request_raw("tools/list", json!({"_meta": wrong})).await;
+                        assert!(
+                            r["error"]["message"] == IDENTITY_REFUSED,
+                            "peer: the fixed identity refusal"
+                        );
+                        put.lock().unwrap()[1].push(r.to_string());
+                    }
+                },
+            )
+            .await;
+            assert_eq!(end, SessionEnd::Eof);
+            let [success, denied, neutral] = std::mem::take(&mut *host.lock().unwrap());
+            assert_eq!(
+                (success.len(), neutral.len(), denied.len()),
+                (1, 1, 3 + usize::from(v2) + usize::from(rev == Rev::Modern)),
+                "peer: every Host output was observed"
+            );
+            assert!(
+                success
+                    .iter()
+                    .all(|s| s.contains(SHOWN) && !carries(s, &PRIVATE)),
+                "peer: the Host success carries the permitted marker and no private word"
+            );
+            assert!(
+                denied.iter().chain(&neutral).all(|s| !carries(s, &PRIVATE)),
+                "peer: a denial or list carries no private word"
+            );
+            assert!(
+                denied.iter().all(|s| !s.contains(SHOWN)),
+                "peer: a denial carries no success marker"
+            );
+            // What reached the recipient, independently of the Gateway's counters: one permitted call, and every
+            // other message is a negotiation or list request.
+            let calls = probe.calls();
+            assert!(
+                calls.len() == 1 && calls[0]["params"]["arguments"] == json!({"message": SHOWN}),
+                "peer: exactly the permitted call reached the recipient"
+            );
+            assert!(
+                !carries(&serde_json::to_string(&calls).unwrap(), &PRIVATE),
+                "peer: no withheld payload reached the recipient"
+            );
+            assert_eq!(
+                probe.total(),
+                probe.handshake() + probe.lists() + calls.len() + probe.cancels(),
+                "peer: nothing else reached the recipient"
+            );
+            records.push(record);
+            if rev == Rev::Legacy {
+                // A contradicting 2025-11-25 client name is refused before any start; its raw value is echoed nowhere.
+                let seen = Arc::new(Seen::default());
+                let probe = seen.clone();
+                let refusal: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+                let put = refusal.clone();
+                let (end, _) = session(
+                    &registration,
+                    "session",
+                    profile,
+                    rev,
+                    synth(seen),
+                    CoreLaunch::unavailable(),
+                    |mut w| async move {
+                        let r = w
+                            .initialize(json!({"name": WITHHELD, "version": "1"}))
+                            .await;
+                        assert!(
+                            r["error"] == json!({"code": -32602, "message": IDENTITY_REFUSED}),
+                            "peer: the fixed identity refusal"
+                        );
+                        put.lock().unwrap().push(r.to_string());
+                    },
+                )
+                .await;
+                assert!(
+                    end == SessionEnd::RmcpClosed,
+                    "peer: the refused initialize ends the session"
+                );
+                assert!(
+                    (probe.starts(), probe.total()) == (0, 0),
+                    "peer: a refused initialize starts and sends nothing"
+                );
+                let texts = std::mem::take(&mut *refusal.lock().unwrap());
+                assert!(
+                    texts.len() == 1 && !carries(&texts[0], &PRIVATE),
+                    "peer: the refusal carries no private word"
+                );
+            }
+        }
+        // The actual executable: one valid record per session, written by the production writer into the
+        // isolated root, one crafted record of the exact observed profile, then the doctor line and both commands.
+        let mut crafted = Record::new("session", Mode::H, HintResult::Unverified, JobResult::Ok);
+        crafted.host = HostCategory::Codex;
+        crafted.host_revision = Revision::V20260728;
+        crafted.synth_revision = Revision::V20260728;
+        records.push(crafted);
+        for record in &records {
+            pid += 1;
+            let path = write_at(&t.0, record, SystemTime::now(), pid)
+                .expect("executable: a valid record is written");
+            assert!(
+                read_record(&path).is_some(),
+                "executable: the written record is valid"
+            );
+            let bytes = fs::read(&path).unwrap();
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(
+                !carries(&text, &PRIVATE) && !text.contains(SHOWN),
+                "executable: a record carries no payload, policy or target word"
+            );
+        }
+        let doctor = t.doctor_json();
+        let line = doctor.to_string();
+        assert!(
+            !carries(&line, &PRIVATE) && !line.contains(SHOWN),
+            "executable: the doctor line carries no payload, policy or target word"
+        );
+        assert_eq!(
+            doctor["invalid_records"], 0,
+            "executable: no invalid record"
+        );
+        if v2 {
+            assert!(
+                doctor["observation"] == json!({"status": "UNVERIFIED"}),
+                "executable: a v2 doctor reads no record"
+            );
+        } else {
+            assert!(
+                doctor["observation"]["status"] == "observed",
+                "executable: a v1 doctor observes the crafted record"
+            );
+        }
+        t.check_commands(None);
+    }
+    // Refused settings: the marker sits in a grant list, then in a malformed file. Each command answers with
+    // its fixed text; the doctor line and the serve diagnostics carry no setting value.
+    let mut bad = policy(Mode::H);
+    bad["profiles"]["session"]["allow"] = json!([WITHHELD]);
+    assert!(
+        matches!(t.load(&bad), Err(StartError::SettingsInvalid)),
+        "executable: an unknown grant is refused"
+    );
+    let malformed = format!("{{\"version\":2,\"{WITHHELD}\":");
+    for refused in [None, Some(malformed)] {
+        let error = match refused {
+            None => StartError::SettingsInvalid,
+            Some(text) => {
+                t.write(text.as_bytes());
+                match Configuration::load(&t.0) {
+                    Err(error) => error,
+                    Ok(_) => panic!("executable: a malformed file is refused"),
+                }
+            }
+        };
+        t.check_commands(Some(error));
+        let line = t.doctor_json().to_string();
+        let serve = t.output("serve");
+        let diagnostic = String::from_utf8_lossy(&serve.stderr).into_owned()
+            + &String::from_utf8_lossy(&serve.stdout);
+        assert!(
+            !carries(&line, &PRIVATE) && !carries(&diagnostic, &PRIVATE),
+            "executable: a refusal carries no setting value"
+        );
+        assert!(
+            serve.stdout.is_empty() && !serve.status.success(),
+            "executable: a refused start writes no stdout"
+        );
+    }
+}
+
+// ---------------------------------------------------------------- N10-12: real Host stdio against the actual Gateway
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as Atomically};
+
+/// A fixture thread: its completion flag (set by its own last act, an unwind included) and its handle, which is joined
+/// only after the flag was observed. After the bound the handle is dropped (the thread is detached) and the caller
+/// reports it unobserved: a join on an unfinished thread could block the test for good. A join that reports a panic is
+/// not a clean completion either; either way the thread stays lost for good.
+struct Owned {
+    done: Arc<AtomicBool>,
+    handle: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// Set when the thread was not cleanly reclaimed: its join reported a panic, or it was detached unobserved.
+    lost: AtomicBool,
+}
+
+impl Owned {
+    fn spawn(body: impl FnOnce() + Send + 'static) -> Self {
+        struct Finish(Arc<AtomicBool>);
+        impl Drop for Finish {
+            fn drop(&mut self) {
+                self.0.store(true, Atomically::SeqCst);
+            }
+        }
+        let done = Arc::new(AtomicBool::new(false));
+        let finish = Finish(done.clone());
+        let handle = std::thread::spawn(move || {
+            let _finish = finish;
+            body();
+        });
+        Self {
+            done,
+            handle: std::sync::Mutex::new(Some(handle)),
+            lost: AtomicBool::new(false),
+        }
+    }
+
+    fn finished(&self) -> bool {
+        self.done.load(Atomically::SeqCst)
+    }
+
+    /// True only for a thread that finished within the bound AND whose join reported no panic. The handle's lock is
+    /// recovered if poisoned: this is cleanup of an owned resource, never a reason to report success.
+    fn reclaim(&self, bound: Duration) -> bool {
+        let end = Instant::now() + bound;
+        let handle = || {
+            self.handle
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+        };
+        while !self.finished() {
+            if Instant::now() >= end {
+                drop(handle());
+                self.lost.store(true, Atomically::SeqCst);
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        if let Some(joined) = handle()
+            && joined.join().is_err()
+        {
+            self.lost.store(true, Atomically::SeqCst);
+        }
+        !self.lost.load(Atomically::SeqCst)
+    }
+}
+
+/// The Host's stdout reader: whole lines only, each at most 256 KiB and 1 MiB in all (a line that would pass a cap is
+/// not accepted at all and is a fatal overflow), a clean end only as a zero-length read, a read error apart. It can
+/// be told to stop at a line boundary after a number of delivered lines and to say so (the acknowledged, delayed Host
+/// read): it then reads nothing until released.
+struct StdioReader {
+    lines: std::sync::mpsc::Receiver<String>,
+    hold_after: Arc<AtomicUsize>,
+    parked: Arc<AtomicBool>,
+    quit: Arc<AtomicBool>,
+    eof: Arc<AtomicBool>,
+    broke: Arc<AtomicBool>,
+    overflow: Arc<AtomicBool>,
+    thread: Owned,
+}
+
+const LINE_LIMIT: usize = 256 * 1024;
+const STDOUT_LIMIT: usize = 1 << 20;
+const STDERR_LIMIT: usize = 4096;
+
+impl StdioReader {
+    fn start(stdout: std::process::ChildStdout, hold_after: Option<usize>) -> Self {
+        use std::io::{BufRead, Read};
+        let (tx, lines) = std::sync::mpsc::sync_channel::<String>(64);
+        let hold = Arc::new(AtomicUsize::new(hold_after.unwrap_or(usize::MAX)));
+        let flags: [Arc<AtomicBool>; 5] = Default::default();
+        let [parked, quit, eof, broke, overflow] = flags.clone();
+        let hold_seen = hold.clone();
+        let thread = Owned::spawn(move || {
+            let mut reader = std::io::BufReader::new(stdout);
+            let (mut total, mut delivered) = (0usize, 0usize);
+            loop {
+                // The acknowledged stop: this is a line boundary, nothing is being read.
+                while delivered >= hold_seen.load(Atomically::SeqCst) {
+                    parked.store(true, Atomically::SeqCst);
+                    if quit.load(Atomically::SeqCst) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                parked.store(false, Atomically::SeqCst);
+                let mut line = String::new();
+                match (&mut reader)
+                    .take(LINE_LIMIT as u64 + 1)
+                    .read_line(&mut line)
+                {
+                    Ok(0) => {
+                        eof.store(true, Atomically::SeqCst);
+                        return;
+                    }
+                    Ok(n) => {
+                        if n > LINE_LIMIT || total + n > STDOUT_LIMIT {
+                            overflow.store(true, Atomically::SeqCst);
+                            return;
+                        }
+                        total += n;
+                        delivered += 1;
+                        if tx.send(line).is_err() {
+                            return;
+                        }
+                    }
+                    Err(_) => {
+                        broke.store(true, Atomically::SeqCst);
+                        return;
+                    }
+                }
+            }
+        });
+        let [parked, quit, eof, broke, overflow] = flags;
+        Self {
+            lines,
+            hold_after: hold,
+            parked,
+            quit,
+            eof,
+            broke,
+            overflow,
+            thread,
+        }
+    }
+
+    fn release(&self) {
+        self.hold_after.store(usize::MAX, Atomically::SeqCst);
+    }
+
+    fn clean(&self) -> bool {
+        self.eof.load(Atomically::SeqCst)
+            && !self.broke.load(Atomically::SeqCst)
+            && !self.overflow.load(Atomically::SeqCst)
+    }
+}
+
+/// The child's stderr, bounded: nothing of a chunk that would pass the cap is accepted and that is a fatal overflow;
+/// a clean end and a read error are told apart.
+struct StdioStderr {
+    bytes: Arc<std::sync::Mutex<Vec<u8>>>,
+    eof: Arc<AtomicBool>,
+    broke: Arc<AtomicBool>,
+    overflow: Arc<AtomicBool>,
+    thread: Owned,
+}
+
+impl StdioStderr {
+    fn start(mut stderr: std::process::ChildStderr) -> Self {
+        use std::io::Read;
+        let bytes: Arc<std::sync::Mutex<Vec<u8>>> = Arc::default();
+        let flags: [Arc<AtomicBool>; 3] = Default::default();
+        let [eof, broke, overflow] = flags.clone();
+        let kept = bytes.clone();
+        let thread = Owned::spawn(move || {
+            let mut chunk = [0u8; 512];
+            loop {
+                match stderr.read(&mut chunk) {
+                    Ok(0) => {
+                        eof.store(true, Atomically::SeqCst);
+                        return;
+                    }
+                    Ok(n) => {
+                        let mut b = kept.lock().unwrap();
+                        if b.len() + n > STDERR_LIMIT {
+                            overflow.store(true, Atomically::SeqCst);
+                            return;
+                        }
+                        b.extend_from_slice(&chunk[..n]);
+                    }
+                    Err(_) => {
+                        broke.store(true, Atomically::SeqCst);
+                        return;
+                    }
+                }
+            }
+        });
+        let [eof, broke, overflow] = flags;
+        Self {
+            bytes,
+            eof,
+            broke,
+            overflow,
+            thread,
+        }
+    }
+
+    fn clean(&self) -> bool {
+        self.eof.load(Atomically::SeqCst)
+            && !self.broke.load(Atomically::SeqCst)
+            && !self.overflow.load(Atomically::SeqCst)
+    }
+}
+
+/// The Host's writer into the child's stdin, on a thread of its own with a queue: the test never blocks in a pipe
+/// write, whatever the child is doing. Closing the queue ends the thread and the child's input.
+struct HostWriter {
+    queue: Option<std::sync::mpsc::Sender<String>>,
+    pushed: usize,
+    written: Arc<AtomicUsize>,
+    failed: Arc<AtomicBool>,
+    thread: Owned,
+}
+
+impl HostWriter {
+    fn start(mut stdin: std::process::ChildStdin) -> Self {
+        use std::io::Write;
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        let written = Arc::new(AtomicUsize::new(0));
+        let failed = Arc::new(AtomicBool::new(false));
+        let (count, broke) = (written.clone(), failed.clone());
+        let thread = Owned::spawn(move || {
+            for line in rx {
+                if writeln!(stdin, "{line}")
+                    .and_then(|()| stdin.flush())
+                    .is_err()
+                {
+                    broke.store(true, Atomically::SeqCst);
+                    return;
+                }
+                count.fetch_add(1, Atomically::SeqCst);
+            }
+        });
+        Self {
+            queue: Some(tx),
+            pushed: 0,
+            written,
+            failed,
+            thread,
+        }
+    }
+
+    fn close(&mut self) {
+        self.queue = None;
+    }
+}
+
+/// The stage after which a synthetic setup failure is injected (a deterministic panic, never an OS failure), to control
+/// the unwind of a partly constructed session.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Attach {
+    Spawned,
+    Writer,
+    Reader,
+}
+
+/// One real Gateway session over its own stdio. The guard exists from the moment the child does, and every actor is
+/// attached to it the moment it is created (a panic between two attachments therefore still settles the ones that
+/// exist). Every actor (the child, the writer, both readers) is observed finished, or the root it runs under is
+/// preserved: the root's uncertainty count is raised from the start and lowered only when all of them were
+/// positively observed finished, so a panic or a timeout anywhere keeps the private root. Fields drop in order after
+/// Drop::drop has settled them; the caller's private root outlives all of them.
+struct HostStdio {
+    writer: Option<HostWriter>,
+    reader: Option<StdioReader>,
+    stderr: Option<StdioStderr>,
+    child: bounded::ChildOwner,
+    uncertain: Arc<AtomicUsize>,
+    settled: bool,
+    next: u64,
+    modern: bool,
+    /// Every raw stdout line received, in order, the handshake's included.
+    seen: Vec<String>,
+    /// Further actor threads of the fixture that settle() must observe like the attached ones (the deterministic
+    /// controls of a panicked actor put theirs here; a session needs none).
+    extra: Vec<Owned>,
+}
+
+impl HostStdio {
+    /// Launch and hint assumptions, explicit: the disposable Debug Gateway and fixed synth copied into the private
+    /// layout (Root::install), started as the Host would start it (serve --profile session) with piped stdin, stdout
+    /// and stderr, the hint variable removed (the hint is UNVERIFIED), no other environment change, no core, no
+    /// shell, no process hunting. hold_after stops the Host's stdout reader at a line boundary after that many lines.
+    fn start(t: &Root, modern: bool, hold_after: Option<usize>) -> Self {
+        Self::start_with(t, modern, hold_after, None)
+    }
+
+    fn start_with(
+        t: &Root,
+        modern: bool,
+        hold_after: Option<usize>,
+        fail_after: Option<Attach>,
+    ) -> Self {
+        let mut command = Command::new(t.dir().join(GATEWAY));
+        command
+            .args(["serve", "--profile", "session"])
+            .env_remove(HINT_VAR)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let child = bounded::ChildOwner(command.spawn().expect("start the fixed Gateway"));
+        t.0.uncertain.fetch_add(1, Atomically::SeqCst);
+        // From here on a panic unwinds through Drop, which settles whatever has been attached.
+        let mut me = Self {
+            writer: None,
+            reader: None,
+            stderr: None,
+            child,
+            uncertain: t.0.uncertain.clone(),
+            settled: false,
+            next: 1,
+            modern,
+            seen: Vec::new(),
+            extra: Vec::new(),
+        };
+        let inject = |stage: Attach| {
+            assert!(fail_after != Some(stage), "synthetic setup failure");
+        };
+        inject(Attach::Spawned);
+        let stdin = me.child.stdin.take().expect("piped stdin");
+        me.writer = Some(HostWriter::start(stdin));
+        inject(Attach::Writer);
+        let stdout = me.child.stdout.take().expect("piped stdout");
+        me.reader = Some(StdioReader::start(stdout, hold_after));
+        inject(Attach::Reader);
+        let stderr = me.child.stderr.take().expect("piped stderr");
+        me.stderr = Some(StdioStderr::start(stderr));
+        me
+    }
+
+    fn meta(&self) -> Value {
+        json!({META_VERSION: "2026-07-28", META_CAPS: {},
+            META_INFO: {"name": expected_client_name(Host::Codex), "version": "1.0.0"}})
+    }
+
+    fn reader(&self) -> &StdioReader {
+        self.reader.as_ref().expect("the Host reader is attached")
+    }
+
+    /// One Host line, queued and observed written within the bound.
+    fn send(&mut self, v: &Value) {
+        let writer = self.writer.as_mut().expect("the Host writer is attached");
+        writer.pushed += 1;
+        writer
+            .queue
+            .as_ref()
+            .expect("the Host input is open")
+            .send(v.to_string())
+            .expect("the Host writer thread is alive");
+        let end = Instant::now() + BOUND;
+        while writer.written.load(Atomically::SeqCst) < writer.pushed {
+            assert!(
+                !writer.failed.load(Atomically::SeqCst) && Instant::now() < end,
+                "a Host line was not written within the bound"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// The next stdout line within the bound, parsed together with its raw text; the raw line is kept.
+    fn recv(&mut self) -> (Value, String) {
+        let raw = self
+            .reader()
+            .lines
+            .recv_timeout(BOUND)
+            .expect("a Gateway line within the bound");
+        self.seen.push(raw.clone());
+        (serde_json::from_str(&raw).expect("one JSON line"), raw)
+    }
+
+    fn release_reader(&self) {
+        self.reader().release();
+    }
+
+    /// The reader's own acknowledgement that it stopped at a line boundary (never a delay standing in for it).
+    fn await_parked(&self) {
+        let end = Instant::now() + BOUND;
+        while !self.reader().parked.load(Atomically::SeqCst) {
+            assert!(
+                Instant::now() < end,
+                "the Host reader did not acknowledge its pause"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn handshake(&mut self) {
+        if self.modern {
+            return;
+        }
+        let id = self.next;
+        self.next += 1;
+        self.send(
+            &json!({"jsonrpc": "2.0", "id": id, "method": "initialize", "params": {
+            "protocolVersion": "2025-11-25", "capabilities": {},
+            "clientInfo": {"name": expected_client_name(Host::Codex), "version": "1.0.0"}}}),
+        );
+        let (r, _) = self.recv();
+        assert!(
+            r["id"] == json!(id) && r.get("result").is_some(),
+            "the handshake is accepted"
+        );
+        self.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    }
+
+    /// One request written without waiting; its id.
+    fn begin(&mut self, method: &str, mut params: Value) -> u64 {
+        let id = self.next;
+        self.next += 1;
+        if self.modern {
+            params["_meta"] = self.meta();
+        }
+        self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
+        id
+    }
+
+    /// Closes the Host's writer and settles every attached actor: the child's exit first (graceful on the end of its
+    /// input, then, only if it is still alive after a bound, a kill whose exit is then observed), then the threads'
+    /// completion flags, and only after those their handles (a thread that panicked is not a clean completion). True
+    /// only when ALL were positively observed; then and only then the root's uncertainty is lowered. A failure is a
+    /// fixed diagnostic and keeps the root.
+    fn settle(&mut self) -> bool {
+        if self.settled {
+            return true;
+        }
+        if let Some(writer) = self.writer.as_mut() {
+            writer.close();
+        }
+        // A stdin handle that no writer ever took is closed here, so the child sees the end of its input.
+        drop(self.child.stdin.take());
+        if let Some(reader) = self.reader.as_ref() {
+            reader.quit.store(true, Atomically::SeqCst);
+            reader.release();
+        }
+        let exited = self.child.try_wait().ok().flatten().is_some()
+            || self
+                .child
+                .wait_until(Instant::now() + Duration::from_secs(3))
+                .is_some()
+            || {
+                let _ = self.child.kill();
+                self.child
+                    .wait_until(Instant::now() + Duration::from_secs(3))
+                    .is_some()
+            };
+        let bound = Duration::from_secs(5);
+        // Every attached thread is reclaimed (no short circuit): each one's completion is its own observation.
+        let threads = [
+            self.writer.as_ref().is_none_or(|w| w.thread.reclaim(bound)),
+            self.reader.as_ref().is_none_or(|r| r.thread.reclaim(bound)),
+            self.stderr.as_ref().is_none_or(|s| s.thread.reclaim(bound)),
+        ];
+        let extra: Vec<bool> = self.extra.iter().map(|o| o.reclaim(bound)).collect();
+        let observed = exited && threads.iter().all(|t| *t) && extra.iter().all(|t| *t);
+        if observed {
+            self.settled = true;
+            self.uncertain.fetch_sub(1, Atomically::SeqCst);
+        } else {
+            eprintln!("fixture actor not observed finished: the private root is preserved");
+        }
+        observed
+    }
+
+    /// Closes the Host's input and observes, independently and within the bound: the child's exit, then the
+    /// completion of every thread, the clean end of stdout and stderr, and what is left. Returns the exit status, every
+    /// raw stdout line received (the handshake's included) and the stderr bytes.
+    fn finish(mut self) -> (std::process::ExitStatus, Vec<String>, Vec<u8>) {
+        if let Some(writer) = self.writer.as_mut() {
+            writer.close();
+        }
+        let status = self
+            .child
+            .wait_until(Instant::now() + BOUND)
+            .expect("the Gateway exited within the bound after the Host's end of input");
+        // The readers end only on the child's end of stream: neither is told to quit before they were observed.
+        let end = Instant::now() + BOUND;
+        while !(self.reader().thread.finished()
+            && self
+                .stderr
+                .as_ref()
+                .expect("stderr is attached")
+                .thread
+                .finished())
+        {
+            assert!(
+                Instant::now() < end,
+                "a reader did not finish within the bound"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            self.reader().clean(),
+            "the stdout stream ended cleanly within its caps"
+        );
+        assert!(
+            self.stderr.as_ref().expect("stderr is attached").clean(),
+            "the stderr stream ended cleanly within its cap"
+        );
+        assert!(self.settle(), "every fixture actor was observed finished");
+        let rest: Vec<String> = self.reader().lines.try_iter().collect();
+        self.seen.extend(rest);
+        let err = self
+            .stderr
+            .as_ref()
+            .expect("stderr is attached")
+            .bytes
+            .lock()
+            .unwrap()
+            .clone();
+        (status, std::mem::take(&mut self.seen), err)
+    }
+}
+
+impl Drop for HostStdio {
+    fn drop(&mut self) {
+        self.settle();
+    }
+}
+
+/// N10-12 against the actual executable, finite. Per policy format, Host revision and Host read timing (prompt, or
+/// delayed: the Host's reader acknowledges that it stopped at a line boundary before any request is written, and is
+/// released only after every request was written): the permitted echo succeeds at the Host, a denied tool, a denied
+/// value and a contradicting client name are the fixed answers, the Host's end of input ends the child with exit 0,
+/// and afterwards: every raw stdout line (the handshake's included) is accounted for, the permitted marker is on
+/// exactly one line (the matching success), the withheld marker and the policy words appear on no stdout line, no
+/// stderr byte and no produced record or doctor line, each new record file is valid, and a v2 doctor stays
+/// UNVERIFIED. Both reads end cleanly within their caps. What this cannot observe is stated, not inferred: the
+/// Gateway's own writer offsets and flush (only bytes the Host thread received) and the synth child's exit (the
+/// Gateway owns it). The physical Host output under backpressure is the private in-crate pair
+/// run::relay_order::controls_b4_pipes_host_output_*, NOT_RUN.
+#[test]
+fn evidence_limits_stdio() {
+    for (v2, modern, delayed) in [
+        (false, false, false),
+        (false, true, false),
+        (true, false, false),
+        (true, true, false),
+        (false, false, true),
+        (true, true, true),
+    ] {
+        let label = format!("v2={v2} modern={modern} delayed={delayed}");
+        let t = Root::new("stdio");
+        t.install();
+        let mut data = if v2 { policy(Mode::H) } else { v1_policy("H") };
+        data["profiles"]["session"]["record"] = json!(true);
+        t.load(&data).unwrap();
+        let before: std::collections::BTreeSet<_> =
+            fs::read_dir(codemode_gateway::record::records_dir(&t.0))
+                .map(|d| d.filter_map(Result::ok).map(|e| e.file_name()).collect())
+                .unwrap_or_default();
+        // The delayed Host stops reading after the handshake's lines: one for the legacy initialize answer, none for
+        // the modern revision.
+        let hold = delayed.then_some(usize::from(!modern));
+        let mut host = HostStdio::start(&t, modern, hold);
+        host.handshake();
+        if delayed {
+            host.await_parked();
+        }
+        let echo = host.begin(
+            "tools/call",
+            json!({"name": "synth__echo", "arguments": {"message": SHOWN}}),
+        );
+        let mut ids = vec![echo];
+        if !delayed {
+            let (ok, _) = host.recv();
+            assert!(
+                ok["id"] == json!(echo)
+                    && ok_h(&ok)
+                    && ok["result"]["structuredContent"] == json!({"message": SHOWN}),
+                "{label}: the permitted echo succeeds at the Host"
+            );
+            ids.clear();
+        }
+        let mut denied_ids = vec![
+            host.begin(
+                "tools/call",
+                json!({"name": "synth__fail", "arguments": {"message": WITHHELD}}),
+            ),
+            host.begin(
+                "tools/call",
+                json!({"name": "Synth__echo", "arguments": {"message": WITHHELD}}),
+            ),
+        ];
+        if v2 {
+            denied_ids.push(host.begin(
+                "tools/call",
+                json!({"name": "synth__echo", "arguments": {"message": WITHHELD}}),
+            ));
+        }
+        if modern {
+            let mut wrong = host.meta();
+            wrong[META_INFO] = json!({"name": WITHHELD, "version": "1"});
+            let id = host.next;
+            host.next += 1;
+            host.send(&json!({"jsonrpc": "2.0", "id": id, "method": "tools/list", "params": {"_meta": wrong}}));
+            denied_ids.push(id);
+        }
+        if delayed {
+            // Every request was written while the reader was acknowledged parked; now it reads.
+            host.release_reader();
+        }
+        ids.extend(&denied_ids);
+        let mut answers = Vec::new();
+        for _ in &ids {
+            answers.push(host.recv());
+        }
+        let mut answered: Vec<u64> = answers
+            .iter()
+            .map(|(r, _)| r["id"].as_u64().unwrap())
+            .collect();
+        answered.sort_unstable();
+        let mut want: Vec<u64> = ids.clone();
+        want.sort_unstable();
+        assert_eq!(answered, want, "{label}: every request was answered once");
+        for (r, _) in &answers {
+            if r["id"] == json!(echo) {
+                assert!(
+                    ok_h(r) && r["result"]["structuredContent"] == json!({"message": SHOWN}),
+                    "{label}: the permitted echo succeeds at the Host"
+                );
+            } else {
+                let identity = r["error"]["message"] == IDENTITY_REFUSED;
+                assert!(
+                    denied_h(r) || identity,
+                    "{label}: a denial is a fixed answer"
+                );
+            }
+        }
+        let expected_lines = usize::from(!modern) + 1 + denied_ids.len();
+        let (status, lines, stderr) = host.finish();
+        assert!(status.success(), "{label}: the Gateway exited 0");
+        assert_eq!(
+            lines.len(),
+            expected_lines,
+            "{label}: every stdout line is accounted for, the handshake's included"
+        );
+        assert_eq!(
+            lines.iter().filter(|l| l.contains(SHOWN)).count(),
+            1,
+            "{label}: the permitted marker is on exactly one stdout line"
+        );
+        let success: Vec<&String> = lines.iter().filter(|l| l.contains(SHOWN)).collect();
+        assert!(
+            serde_json::from_str::<Value>(success[0])
+                .is_ok_and(|v| v["id"] == json!(echo) && ok_h(&v)),
+            "{label}: and it is the matching success"
+        );
+        assert!(
+            lines.iter().all(|l| !carries(l, &PRIVATE)),
+            "{label}: no withheld marker or policy word on any stdout line"
+        );
+        let stderr = String::from_utf8_lossy(&stderr);
+        assert!(
+            !carries(&stderr, &PRIVATE) && !stderr.contains(SHOWN),
+            "{label}: no marker or policy word on stderr"
+        );
+        let dir = codemode_gateway::record::records_dir(&t.0);
+        let fresh: Vec<PathBuf> = fs::read_dir(&dir)
+            .expect("the record directory exists")
+            .filter_map(Result::ok)
+            .filter(|e| !before.contains(&e.file_name()))
+            .map(|e| e.path())
+            .collect();
+        assert!(!fresh.is_empty(), "{label}: the session produced a record");
+        for path in &fresh {
+            assert!(
+                path.extension().is_some_and(|e| e == "json") && read_record(path).is_some(),
+                "{label}: a produced record is a complete valid file"
+            );
+            let text = String::from_utf8_lossy(&fs::read(path).unwrap()).into_owned();
+            assert!(
+                !carries(&text, &PRIVATE) && !text.contains(SHOWN),
+                "{label}: a produced record carries no payload, policy or target word"
+            );
+        }
+        let doctor = t.doctor_json();
+        let line = doctor.to_string();
+        assert!(
+            !carries(&line, &PRIVATE) && !line.contains(SHOWN),
+            "{label}: the doctor line carries no payload, policy or target word"
+        );
+        assert_eq!(doctor["invalid_records"], 0, "{label}");
+        if v2 {
+            assert!(
+                doctor["observation"] == json!({"status": "UNVERIFIED"}),
+                "{label}"
+            );
+        }
+        // A v1 doctor's status is not asserted: the hint variable is removed here, so whether the produced record
+        // qualifies as an observation is a launch assumption this test does not claim.
+    }
+}
+
+/// The 2025-11-25 contradiction of the client name against the actual executable: the fixed refusal on stdout, nothing
+/// else on either stream, and the child ends after the Host's end of input (the SDK may have ended it already).
+#[test]
+fn evidence_limits_stdio_identity_refusal() {
+    let t = Root::new("stdio-identity");
+    t.install();
+    let mut host = HostStdio::start(&t, false, None);
+    let id = host.next;
+    host.next += 1;
+    host.send(
+        &json!({"jsonrpc": "2.0", "id": id, "method": "initialize", "params": {
+        "protocolVersion": "2025-11-25", "capabilities": {},
+        "clientInfo": {"name": WITHHELD, "version": "1"}}}),
+    );
+    let (r, raw) = host.recv();
+    assert!(
+        r["id"] == json!(id) && r["error"] == json!({"code": -32602, "message": IDENTITY_REFUSED}),
+        "the fixed identity refusal"
+    );
+    assert!(!carries(&raw, &PRIVATE), "the refusal carries no raw name");
+    let (_, lines, stderr) = host.finish();
+    assert_eq!(lines.len(), 1, "nothing else was written to stdout");
+    let stderr = String::from_utf8_lossy(&stderr);
+    assert!(!carries(&stderr, &PRIVATE), "no raw name on stderr");
+}
+
+/// A synthetic setup failure (a deterministic panic injected after the child exists, after its writer is attached, and
+/// after its reader is attached with its acknowledged gate armed; never an OS failure) unwinds through the session guard:
+/// the gated reader is released, every attached actor is observed finished, the child's exit is observed, and the
+/// root's uncertainty is back at zero, so the actors are positively settled and not merely preserved.
+#[test]
+fn partial_host_stdio_setup_settles_on_unwind() {
+    let t = Root::new("stdio-partial");
+    t.install();
+    for stage in [Attach::Spawned, Attach::Writer, Attach::Reader] {
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            HostStdio::start_with(&t, true, Some(0), Some(stage));
+        }));
+        assert!(outcome.is_err(), "the synthetic setup failure unwound");
+        assert_eq!(
+            t.0.uncertain.load(Atomically::SeqCst),
+            0,
+            "every attached actor and the child were observed finished"
+        );
+    }
+}
+
+/// The result of a fixture thread is read, not assumed: a thread whose join reports a panic is not a clean completion
+/// (the completion flag is set by an unwind too), a thread that did not finish in the bound is detached and reported,
+/// and a lost thread stays lost on every later reclaim. Deterministic: synthetic threads, no child, no OS fault.
+#[test]
+fn owned_thread_results_are_read_and_classified() {
+    let clean = Owned::spawn(|| {});
+    assert!(clean.reclaim(BOUND), "a thread that returned is clean");
+    assert!(
+        clean.reclaim(Duration::ZERO),
+        "a clean thread stays clean once it was reclaimed"
+    );
+    let panicked = Owned::spawn(|| panic!("synthetic actor panic"));
+    assert!(
+        !panicked.reclaim(BOUND),
+        "a thread whose join reports a panic is not a clean completion"
+    );
+    assert!(
+        !panicked.reclaim(Duration::ZERO),
+        "a panicked thread stays lost on every later reclaim"
+    );
+    let stop = Arc::new(AtomicBool::new(false));
+    let waiting = stop.clone();
+    let blocked = Owned::spawn(move || {
+        while !waiting.load(Atomically::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    });
+    assert!(
+        !blocked.reclaim(Duration::ZERO),
+        "a thread unfinished at the bound is not observed"
+    );
+    stop.store(true, Atomically::SeqCst);
+    let end = Instant::now() + BOUND;
+    while !blocked.finished() {
+        assert!(Instant::now() < end, "the freed control thread ended");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        !blocked.reclaim(Duration::ZERO),
+        "a detached thread stays lost although it ended later"
+    );
+}
+
+/// A panicked actor of a real session's fixture keeps the private root: settle() reports it as not clean and does not
+/// lower the root's uncertainty; after that actor is gone and every other actor was observed, the same session settles
+/// and the count is back at zero, so the test leaves nothing behind. The child is the approved fixed Debug Gateway,
+/// as in the other stdio controls; the panic is a synthetic thread of the fixture, never an OS fault.
+#[test]
+fn host_stdio_settle_keeps_the_root_for_a_panicked_actor() {
+    let t = Root::new("stdio-actor-panic");
+    t.install();
+    let mut host = HostStdio::start(&t, true, None);
+    host.extra
+        .push(Owned::spawn(|| panic!("synthetic actor panic")));
+    assert!(!host.settle(), "a panicked actor is not a clean completion");
+    assert_eq!(
+        t.0.uncertain.load(Atomically::SeqCst),
+        1,
+        "the root stays preserved while an actor was not positively observed"
+    );
+    host.extra.clear();
+    assert!(
+        host.settle(),
+        "with the panicked actor gone and every other one observed, the session settles"
+    );
+    assert_eq!(
+        t.0.uncertain.load(Atomically::SeqCst),
+        0,
+        "the root is released only after a positive observation of everything"
+    );
+}
+
+/// The private root is preserved, on a regular exit and on an unwinding one, while an actor of the fixture is not
+/// positively observed finished; with the count back at zero it is removed as before. Synthetic: no child, no thread.
+/// The test removes only the two directories it asked the helper to keep.
+#[test]
+fn private_root_is_preserved_while_an_actor_is_unobserved() {
+    let kept = {
+        let t = Root::new("preserve-regular");
+        t.0.uncertain.fetch_add(1, Atomically::SeqCst);
+        t.0.to_path_buf()
+    };
+    assert!(
+        kept.is_dir(),
+        "kept on a regular exit with an unobserved actor"
+    );
+    let slot: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let t = Root::new("preserve-unwind");
+        *slot.lock().unwrap() = Some(t.0.to_path_buf());
+        t.0.uncertain.fetch_add(1, Atomically::SeqCst);
+        panic!("synthetic failure with an unobserved actor");
+    }));
+    assert!(outcome.is_err(), "the synthetic failure unwound");
+    let unwound = slot.lock().unwrap().take().expect("the root's path");
+    assert!(
+        unwound.is_dir(),
+        "kept on an unwinding exit with an unobserved actor"
+    );
+    let cleared = {
+        let t = Root::new("preserve-cleared");
+        t.0.uncertain.fetch_add(1, Atomically::SeqCst);
+        t.0.uncertain.fetch_sub(1, Atomically::SeqCst);
+        t.0.to_path_buf()
+    };
+    assert!(
+        !cleared.exists(),
+        "removed as before once every actor was observed"
+    );
+    fs::remove_dir_all(&kept).expect("clean what this test created");
+    fs::remove_dir_all(&unwound).expect("clean what this test created");
+}
+
+/// N10-12 for mode G, bounded and in memory (the production session assembly with the fixed fake core and the scripted
+/// recipient; no process, no real core, no Worker). Per policy format (v1; v2 with the Codex grants and v2 with a Claude
+/// Code profile that holds no Host grant), Host revision and PEER revision, independently: the three G tools only; the
+/// H alias of the tool is denied with no effect; discovery shows only what the grants allow and a forbidden or unknown
+/// destination is the one fixed denial that echoes no raw name and sends nothing; a permitted run reaches exactly the
+/// permitted destination and argument at the recipient, while a forbidden tool and (v2) a value the grant does not name
+/// are the fixed denial, not dispatched, with no word of the denied payload anywhere; the permitted marker, which the
+/// fake core returns as the run's value and content, reaches the Host's run answer and nothing withheld does. Scanned
+/// for the withheld and policy words: every raw line the Host received (the handshake, the tool list, each answer), the
+/// core-visible run frame and each core outcome including the successful one, the recipient's calls, the session's G
+/// record (written and read back by the production writer and reader) and the doctor line. A Host with no grant
+/// reaches nothing: run, discovery and definition are refused before any start. Premises: the identity of the Host is
+/// the profile's Host, the hint is unverified, and the fake core's result is scripted by this test; the physical G
+/// output of a real core is outside this control and stays BLOCKED on a bounded G output fixture that is not
+/// authorized here. Sessions: 3 setups x 2 Host revisions x 2 peer revisions = 12 (8 granted, 4 denied).
+#[tokio::test(start_paused = true)]
+async fn evidence_limits_g() {
+    let t = Root::new("evidence-g");
+    t.install();
+    let mut pid = 50_000u32;
+    for (v2, granted) in [(false, true), (true, true), (true, false)] {
+        let mut data = if v2 { policy(Mode::G) } else { v1_policy("G") };
+        if !granted {
+            // Claude Code holds no Host grant in this policy: the intersection is empty.
+            data["profiles"]["session"]["host"] = json!("claude-code");
+        }
+        let cfg = t.load(&data).unwrap();
+        assert_eq!(cfg.v2(), v2);
+        let registration = cfg.registration("session").unwrap();
+        let profile = *cfg.profile("session").unwrap();
+        for rev in [Rev::Legacy, Rev::Modern] {
+            for down in [Down::V2025, Down::V2026] {
+                let label = format!("v2={v2} granted={granted} host={rev:?} peer={down:?}");
+                let (core, mut peers) = fake_cores();
+                let seen = Arc::new(Seen::default());
+                let probe = seen.clone();
+                let texts: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+                let put = texts.clone();
+                let label_in = label.clone();
+                let (end, record) = session(
+                    &registration,
+                    "session",
+                    profile,
+                    rev,
+                    synth_peer(seen, After::Nothing, down),
+                    core,
+                    |mut w| async move {
+                        let label = label_in;
+                        w.ready().await;
+                        assert_eq!(
+                            w.names().await,
+                            ["search_tools", "get_tool_definition", "run_code"],
+                            "{label}"
+                        );
+                        // No H exposure in G, and the denial carries nothing of the payload.
+                        let h = w.call("synth__echo", json!({"message": WITHHELD})).await;
+                        assert!(denied_h(&h), "{label}: no H alias in G");
+                        put.lock().unwrap().push(h.to_string());
+                        let found = w.call("search_tools", json!({"query": "o"})).await;
+                        put.lock().unwrap().push(found.to_string());
+                        let ids: Vec<String> = found["result"]["structuredContent"]["items"]
+                            .as_array()
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(|i| i["tool_id"].as_str().map(str::to_owned))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let permitted: &[&str] = if v2 { &["echo", "slow"] } else { &["echo"] };
+                        if granted {
+                            assert!(
+                                !ids.is_empty()
+                                    && ids.iter().all(|i| permitted.contains(&i.as_str())),
+                                "{label}: discovery shows only permitted tools"
+                            );
+                        } else {
+                            assert!(
+                                ids.is_empty(),
+                                "{label}: a Host with no grant discovers nothing"
+                            );
+                        }
+                        let lists = probe.lists();
+                        let calls_before = probe.total();
+                        // Forbidden and unknown destinations: one fixed denial, no raw name, nothing sent.
+                        for args in [
+                            json!({"server_id": "synth", "tool_id": "fail"}),
+                            json!({"server_id": "synth", "tool_id": WITHHELD}),
+                            json!({"server_id": WITHHELD, "tool_id": "echo"}),
+                        ] {
+                            let r = w.call("get_tool_definition", args).await;
+                            assert_eq!(
+                                gateway_error(&r),
+                                ("AuthorizationDenied".to_owned(), None),
+                                "{label}: a forbidden destination"
+                            );
+                            put.lock().unwrap().push(r.to_string());
+                        }
+                        assert_eq!(
+                            (probe.lists(), probe.total()),
+                            (lists, calls_before),
+                            "{label}: a denial sent nothing"
+                        );
+                        let def = w
+                            .call(
+                                "get_tool_definition",
+                                json!({"server_id": "synth", "tool_id": "echo"}),
+                            )
+                            .await;
+                        put.lock().unwrap().push(def.to_string());
+                        if granted {
+                            assert!(ok_h(&def), "{label}: the permitted definition");
+                        } else {
+                            assert_eq!(
+                                gateway_error(&def),
+                                ("AuthorizationDenied".to_owned(), None),
+                                "{label}"
+                            );
+                        }
+                        if !granted {
+                            let r = w.call("run_code", json!({"code": "1+1"})).await;
+                            assert_eq!(
+                                gateway_error(&r),
+                                ("AuthorizationDenied".to_owned(), None),
+                                "{label}: a Host with no grant cannot run"
+                            );
+                            put.lock().unwrap().push(r.to_string());
+                            assert_eq!(peers.starts(), 0, "{label}: no core was started");
+                            assert_eq!(
+                                probe.calls().len(),
+                                0,
+                                "{label}: nothing reached the recipient"
+                            );
+                            put.lock().unwrap().extend(w.transcript());
+                            return;
+                        }
+                        // The permitted run: exactly the permitted destination and argument reach the recipient.
+                        w.start_call("run_code", json!({"code": "1+1"})).await;
+                        let mut core = peers.next().await;
+                        let run = core.open().await;
+                        put.lock().unwrap().push(run.to_string());
+                        core.started().await;
+                        let ok = core
+                            .call(0, "synth", "echo", json!({"message": SHOWN}))
+                            .await;
+                        put.lock().unwrap().push(ok.to_string());
+                        assert_eq!(ok["status"], "response_received", "{label}");
+                        assert!(
+                            ok["result"]["structuredContent"] == json!({"message": SHOWN}),
+                            "{label}: the permitted destination's answer"
+                        );
+                        let mut ledger = vec![call_entry(0, "response_received")];
+                        let denied = json!({"status": "not_dispatched",
+                            "error": gw_body("AuthorizationDenied")});
+                        let mut rows = vec![("fail", json!({"message": WITHHELD}))];
+                        if v2 {
+                            // The tool is granted, this value is not.
+                            rows.push(("echo", json!({"message": WITHHELD})));
+                        }
+                        for (i, (tool, args)) in rows.into_iter().enumerate() {
+                            let id = i as u64 + 1;
+                            let outcome = core.call(id, "synth", tool, args).await;
+                            assert!(
+                                outcome == denied,
+                                "{label}: a forbidden destination or value"
+                            );
+                            put.lock().unwrap().push(outcome.to_string());
+                            ledger.push(call_entry(id, "not_dispatched"));
+                        }
+                        // The permitted marker travels back through the Host's run result: the fake core's own result
+                        // carries it as the run's value and content.
+                        core.result(completed(
+                            json!(SHOWN),
+                            json!([{"type": "text", "text": SHOWN}]),
+                            Value::Array(ledger),
+                        ))
+                        .await;
+                        let r = w.recv().await;
+                        assert!(r["result"].get("isError").is_none(), "{label}");
+                        put.lock().unwrap().push(r.to_string());
+                        assert!(
+                            r.to_string().contains(SHOWN),
+                            "{label}: the permitted marker reached the Host's run answer"
+                        );
+                        let calls = probe.calls();
+                        assert!(
+                            calls.len() == 1
+                                && calls[0]["params"]["arguments"] == json!({"message": SHOWN}),
+                            "{label}: exactly the permitted call reached the recipient"
+                        );
+                        assert_eq!(peers.starts(), 1, "{label}");
+                        assert!(
+                            !carries(&serde_json::to_string(&calls).unwrap(), &PRIVATE),
+                            "{label}: nothing withheld reached the recipient"
+                        );
+                        // Every raw line the Host received: the handshake, the tool list, each answer.
+                        put.lock().unwrap().extend(w.transcript());
+                    },
+                )
+                .await;
+                assert_eq!(end, SessionEnd::Eof, "{label}");
+                for text in texts.lock().unwrap().iter() {
+                    assert!(
+                        !carries(text, &PRIVATE),
+                        "{label}: a Host or core visible text carries a withheld or policy word"
+                    );
+                }
+                // The G session's own record, through the production writer and reader.
+                pid += 1;
+                let path = write_at(&t.0, &record, SystemTime::now(), pid)
+                    .expect("a valid G record is written");
+                assert!(
+                    read_record(&path).is_some(),
+                    "{label}: the G record is valid"
+                );
+                let text = String::from_utf8_lossy(&fs::read(&path).unwrap()).into_owned();
+                assert!(
+                    !carries(&text, &PRIVATE) && !text.contains(SHOWN),
+                    "{label}: the G record carries no payload, policy or target word"
+                );
+                assert_eq!(record.mode, Mode::G, "{label}");
+            }
+        }
+        // The actual executable's doctor line over the isolated root that now holds this setup's G records.
+        let doctor = t.doctor_json();
+        let line = doctor.to_string();
+        assert!(
+            !carries(&line, &PRIVATE) && !line.contains(SHOWN),
+            "v2={v2} granted={granted}: the doctor line carries no payload, policy or target word"
+        );
+        assert_eq!(
+            doctor["invalid_records"], 0,
+            "v2={v2} granted={granted}: no invalid record"
+        );
+    }
+}
+
+// ---------------------------------------------------------------- the in-process Gateway harness
+
+mod gateway {
+    //! The production session assembly (server::run with its exact guard and decisions) between a scripted
+    //! Host and in-memory synth and core peers. Each peer records what reached it, independently of the
+    //! Gateway's own counters. Nothing here starts a process, and no real core exists. Every read and write
+    //! has a deadline, every line, frame, trace and queue a cap, and a failed bound ends the test with a fixed
+    //! label, never with application data.
+
+    use std::future::Future;
+    use std::io;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll, Waker};
+    use std::time::Duration;
+
+    use codemode_gateway::broker::Registration;
+    use codemode_gateway::downstream::{Launch, Pipes};
+    use codemode_gateway::guard::SessionEnd;
+    use codemode_gateway::job::FakeJob;
+    use codemode_gateway::record::{Code, Record};
+    use codemode_gateway::result::{ORIGIN_KEY, message};
+    use codemode_gateway::run::{Core, CoreLaunch, MAX_FRAME};
+    use codemode_gateway::server;
+    use codemode_gateway::settings::Profile;
+    use codemode_gateway::start::{HintResult, expected_client_name};
+    use serde_json::{Value, json};
+    use tokio::io::{
+        AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt,
+        BufReader, DuplexStream, ReadBuf, duplex, split,
+    };
+    use tokio::sync::{Notify, mpsc, oneshot};
+    use tokio::time::timeout;
+
+    pub const MIB: usize = 1024 * 1024;
+    pub const RUN_ID: &str = "0123456789abcdef0123456789abcdef";
+    pub const META_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
+    pub const META_CAPS: &str = "io.modelcontextprotocol/clientCapabilities";
+    pub const META_INFO: &str = "io.modelcontextprotocol/clientInfo";
+
+    /// One write, or one Host line, must finish within this (virtual time under start_paused).
+    const WAIT: Duration = Duration::from_secs(15);
+    /// One relay frame, or the next core start, must arrive within this.
+    const LONG: Duration = Duration::from_secs(60);
+    /// A scripted synth that hears nothing for this long ends.
+    const IDLE: Duration = Duration::from_secs(120);
+    /// The whole session, script included.
+    const SESSION: Duration = Duration::from_secs(300);
+    /// One Host or synth line, and the lines a scripted synth keeps.
+    const LINE_CAP: usize = MIB;
+    const TRACE_CAP: usize = 256;
+    /// Cores that may be started and not yet taken by the script.
+    const PEERS: usize = 8;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Rev {
+        Legacy,
+        Modern,
+    }
+
+    /// One newline-terminated line of at most LINE_CAP bytes. Bytes of an unfinished line stay in buf, so a read
+    /// cut off by a deadline loses nothing. None at a clean end of the stream.
+    async fn read_line<R: AsyncBufRead + Unpin>(
+        reader: &mut R,
+        buf: &mut Vec<u8>,
+    ) -> Result<Option<Vec<u8>>, &'static str> {
+        loop {
+            let room = (LINE_CAP + 1).saturating_sub(buf.len()) as u64;
+            let n = (&mut *reader)
+                .take(room)
+                .read_until(b'\n', buf)
+                .await
+                .map_err(|_| "stream read failed")?;
+            if buf.last() == Some(&b'\n') {
+                buf.pop();
+                return Ok(Some(std::mem::take(buf)));
+            }
+            if buf.len() > LINE_CAP {
+                return Err("line over the harness cap");
+            }
+            if n == 0 {
+                return if buf.is_empty() {
+                    Ok(None)
+                } else {
+                    Err("stream ended inside a line")
+                };
+            }
+        }
+    }
+
+    // ------------------------------------------------------------- the scripted synth
+
+    /// What the scripted synth received, kept apart from the Gateway's own counters.
+    #[derive(Default)]
+    pub struct Seen {
+        starts: AtomicU32,
+        broken: AtomicBool,
+        lines: Mutex<Vec<Value>>,
+        gate: tokio::sync::Notify,
+        partial_end: AtomicBool,
+    }
+
+    impl Seen {
+        fn lines(&self) -> Vec<Value> {
+            assert!(
+                !self.broken.load(Ordering::SeqCst),
+                "the scripted synth hit a harness bound"
+            );
+            self.lines.lock().unwrap().clone()
+        }
+
+        pub fn starts(&self) -> u32 {
+            self.starts.load(Ordering::SeqCst)
+        }
+
+        /// Lets a recipient stalled by [`After::StallAfterHandshake`] read on.
+        pub fn open_gate(&self) {
+            self.gate.notify_one();
+        }
+
+        /// The stalled recipient's input ended inside a line: a prefix and then end of input.
+        pub fn ended_inside_a_line(&self) -> bool {
+            self.partial_end.load(Ordering::SeqCst)
+        }
+
+        pub fn total(&self) -> usize {
+            self.lines().len()
+        }
+
+        /// The negotiation messages that reached the recipient.
+        pub fn handshake(&self) -> usize {
+            self.lines()
+                .iter()
+                .filter(|m| {
+                    matches!(
+                        m["method"].as_str(),
+                        Some("server/discover" | "initialize" | "notifications/initialized")
+                    )
+                })
+                .count()
+        }
+
+        /// The tools/list requests that reached the recipient.
+        pub fn lists(&self) -> usize {
+            self.lines()
+                .iter()
+                .filter(|m| m["method"] == "tools/list")
+                .count()
+        }
+
+        pub fn calls(&self) -> Vec<Value> {
+            self.lines()
+                .into_iter()
+                .filter(|m| m["method"] == "tools/call")
+                .collect()
+        }
+
+        /// The cancellations that reached the recipient.
+        pub fn cancels(&self) -> usize {
+            self.lines()
+                .iter()
+                .filter(|m| m["method"] == "notifications/cancelled")
+                .count()
+        }
+    }
+
+    /// Three tools with the reviewed synth schemas; only echo and slow can ever be granted here.
+    fn catalog() -> Value {
+        json!([
+            {"name": "echo", "description": "Returns the arguments as JSON text and as structuredContent.",
+             "inputSchema": {"type": "object"}},
+            {"name": "fail", "description": "Returns a tool error.",
+             "inputSchema": {"type": "object", "additionalProperties": false}},
+            {"name": "slow", "description": "Answers after 7 seconds.",
+             "inputSchema": {"type": "object", "additionalProperties": false}}
+        ])
+    }
+
+    /// What the scripted recipient adds to the same write as one answer, or after one message. The lines arrive
+    /// together, so the guard sees them back to back whatever the Host's tasks do in between.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum After {
+        Nothing,
+        /// A tools/list_changed notification right behind every tools/call answer.
+        ListChangedAfterCall,
+        /// A fixed inert notification of nearly the whole receive credit ahead of every tools/call answer, then,
+        /// after a short virtual gap, the answer and a 64 KiB notification that pushes the request past its cap,
+        /// written together. Not the original small reply followed by a 1 MiB tail (see the private R2 controls).
+        OverReceiveAfterCall,
+        /// A tools/list_changed notification right after the initialized notification, before any work.
+        ListChangedAfterInitialized,
+        /// A request from the recipient (which closes the connection) right behind every tools/list answer.
+        ClosureAfterList,
+        /// After the negotiation the recipient stops reading until the test opens its gate, and its pipe holds only
+        /// 2 KiB, so a larger line is handed off as a prefix and then blocks. If the input ends inside a line
+        /// that is recorded and is no harness failure.
+        StallAfterHandshake,
+        /// The first list page names a next page; the request for it is never answered. Instead the recipient
+        /// sends a request of its own, which closes the connection.
+        SecondPageLost,
+        /// Every tools/call is answered with a complete result that carries the reserved origin key: the Gateway
+        /// classifies it ProtocolError (keeping its received state) before any Host or relay writer sees it, with the
+        /// connection still usable.
+        OriginReply,
+        /// Every tools/list is answered with a JSON-RPC error: the discovery fails as a DownstreamError, with the
+        /// connection still usable.
+        ListRpcError,
+    }
+
+    /// A 2025-11-25 peer over in-memory pipes. It refuses server/discover, answers initialize, lists the three
+    /// tools and answers every call at once. It ends at EOF, at a bound or after IDLE without a line.
+    pub fn synth(seen: Arc<Seen>) -> Launch {
+        synth_after(seen, After::Nothing)
+    }
+
+    /// The downstream peer's own revision, apart from the Host's: the peer either refuses server/discover and speaks
+    /// 2025-11-25, or answers it and speaks 2026-07-28 (no initialize; complete results with their cache fields).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Down {
+        V2025,
+        V2026,
+    }
+
+    /// The same peer with one scripted addition (see [`After`]).
+    pub fn synth_after(seen: Arc<Seen>, after: After) -> Launch {
+        synth_peer(seen, after, Down::V2025)
+    }
+
+    /// As [`synth_after`] with the peer's revision chosen: the supported downstream revisions are the two of `Down`,
+    /// whichever revision the Host session speaks.
+    pub fn synth_peer(seen: Arc<Seen>, after: After, down: Down) -> Launch {
+        synth_peer_with(seen, after, down, None)
+    }
+
+    /// The same peer with no scripted addition of its own, whose every extra line (an event written on the test's
+    /// word, alone) and end of output come from `ctl`, with the passive observations of `ctl` on its pipes.
+    pub fn synth_ctl(seen: Arc<Seen>, down: Down, ctl: Arc<SynthCtl>) -> Launch {
+        synth_ctl_after(seen, After::Nothing, down, ctl)
+    }
+
+    /// [`synth_ctl`] with one scripted behavior of the peer itself (a lost second page makes a discovery fail
+    /// before anything is held; no other scripted line is combined with the test's events here).
+    pub fn synth_ctl_after(
+        seen: Arc<Seen>,
+        after: After,
+        down: Down,
+        ctl: Arc<SynthCtl>,
+    ) -> Launch {
+        synth_peer_with(seen, after, down, Some(ctl))
+    }
+
+    fn synth_peer_with(
+        seen: Arc<Seen>,
+        after: After,
+        down: Down,
+        ctl: Option<Arc<SynthCtl>>,
+    ) -> Launch {
+        Launch::Pipes(Box::new(move || {
+            seen.starts.fetch_add(1, Ordering::SeqCst);
+            let stall = after == After::StallAfterHandshake;
+            let (ours, theirs) = duplex(if stall { 2048 } else { 4 * MIB });
+            let seen = seen.clone();
+            let task_ctl = ctl.clone();
+            tokio::spawn(async move {
+                let ctl = task_ctl;
+                let (r, mut w) = split(theirs);
+                let mut reader = BufReader::new(r);
+                let mut buf = Vec::new();
+                let mut inject = ctl.as_ref().and_then(|c| c.rx.lock().unwrap().take());
+                let broke = || seen.broken.store(true, Ordering::SeqCst);
+                let mut stalled = false;
+                loop {
+                    if std::mem::take(&mut stalled)
+                        && timeout(IDLE, seen.gate.notified()).await.is_err()
+                    {
+                        return;
+                    }
+                    // An extra line or the end of output is written only when the test says so, between two
+                    // messages of the guard; read_line keeps an unfinished line in buf, so a read cut short by this
+                    // branch loses nothing.
+                    let line = tokio::select! {
+                        biased;
+                        cmd = next_cmd(&mut inject) => {
+                            match (cmd, &ctl) {
+                                (Some(Cmd::Line(bytes)), Some(c)) => {
+                                    let total = c.written.fetch_add(bytes.len() as u64, Ordering::SeqCst)
+                                        + bytes.len() as u64;
+                                    let written = timeout(WAIT, w.write_all(&bytes)).await;
+                                    if !matches!(written, Ok(Ok(()))) {
+                                        return;
+                                    }
+                                    c.marks.lock().unwrap().push(total);
+                                }
+                                (Some(Cmd::Eof), _) => {
+                                    let _ = w.shutdown().await;
+                                }
+                                _ => inject = None,
+                            }
+                            continue;
+                        }
+                        line = timeout(IDLE, read_line(&mut reader, &mut buf)) => line,
+                    };
+                    let raw = match line {
+                        Ok(Ok(Some(raw))) => raw,
+                        Ok(Err(why)) if stall && why == "stream ended inside a line" => {
+                            seen.partial_end.store(true, Ordering::SeqCst);
+                            return;
+                        }
+                        Ok(Err(_)) => return broke(),
+                        _ => return,
+                    };
+                    let Ok(m) = serde_json::from_slice::<Value>(&raw) else {
+                        return broke();
+                    };
+                    {
+                        let mut lines = seen.lines.lock().unwrap();
+                        if lines.len() >= TRACE_CAP {
+                            drop(lines);
+                            return broke();
+                        }
+                        lines.push(m.clone());
+                    }
+                    stalled = stall && m["method"] == "notifications/initialized";
+                    let id = m["id"].clone();
+                    let modern = down == Down::V2026;
+                    let result = |mut v: Value| {
+                        if modern {
+                            v["resultType"] = json!("complete");
+                            if m["method"] == "tools/list" {
+                                v["ttlMs"] = json!(0);
+                                v["cacheScope"] = json!("private");
+                            }
+                        }
+                        json!({"jsonrpc": "2.0", "id": id, "result": v})
+                    };
+                    let out = match m["method"].as_str() {
+                        Some("server/discover") if modern => {
+                            Some(json!({"jsonrpc": "2.0", "id": id,
+                            "result": {"resultType": "complete",
+                                "supportedVersions": ["2026-07-28", "2025-11-25"],
+                                "capabilities": {"tools": {}}, "ttlMs": 0, "cacheScope": "private",
+                                "_meta": {"io.modelcontextprotocol/serverInfo":
+                                    {"name": "scripted", "version": "1"}}}}))
+                        }
+                        Some("server/discover") => Some(json!({"jsonrpc": "2.0", "id": id,
+                            "error": {"code": -32601, "message": "Method not found"}})),
+                        Some("initialize") => Some(result(json!({
+                            "protocolVersion": "2025-11-25", "capabilities": {"tools": {}},
+                            "serverInfo": {"name": "scripted", "version": "1"}}))),
+                        Some("tools/list") => match (after, m["params"]["cursor"].as_str()) {
+                            (After::ListRpcError, _) => Some(json!({"jsonrpc": "2.0", "id": id,
+                                "error": {"code": -32603, "message": "synthetic downstream failure"}})),
+                            (After::SecondPageLost, None) => Some(result(
+                                json!({"tools": [catalog()[0].clone()], "nextCursor": "2"}),
+                            )),
+                            (After::SecondPageLost, Some(_)) => None,
+                            _ => Some(result(json!({"tools": catalog()}))),
+                        },
+                        Some("tools/call") => {
+                            let reply = match (after, m["params"]["name"].as_str()) {
+                                (After::OriginReply, _) => {
+                                    let meta = json!({ORIGIN_KEY: "gateway"});
+                                    json!({"content": [{"type": "text", "text": "ok"}], "_meta": meta})
+                                }
+                                (_, Some("echo")) => {
+                                    json!({"content": [{"type": "text", "text": "echo"}],
+                                    "structuredContent": m["params"]["arguments"]})
+                                }
+                                _ => json!({"content": [{"type": "text", "text": "ok"}]}),
+                            };
+                            Some(result(reply))
+                        }
+                        _ => None,
+                    };
+                    let tail = match (after, m["method"].as_str()) {
+                        (After::ListChangedAfterCall, Some("tools/call"))
+                        | (After::ListChangedAfterInitialized, Some("notifications/initialized")) => {
+                            Some(
+                                json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}),
+                            )
+                        }
+                        // The trip is small: a fixed inert line (the lead, below) already spent most of the credit.
+                        (After::OverReceiveAfterCall, Some("tools/call")) => Some(json!({
+                            "jsonrpc": "2.0", "method": "notifications/message",
+                            "params": {"pad": "p".repeat(64 * 1024)}})),
+                        (After::ClosureAfterList, Some("tools/list")) => {
+                            Some(json!({"jsonrpc": "2.0", "id": 9999, "method": "ping"}))
+                        }
+                        (After::SecondPageLost, Some("tools/list"))
+                            if m["params"]["cursor"].is_string() =>
+                        {
+                            Some(json!({"jsonrpc": "2.0", "id": 9999, "method": "ping"}))
+                        }
+                        _ => None,
+                    };
+                    // Most of the receive credit is spent by one fixed bounded inert notification ahead of the answer. The
+                    // virtual gap below lets the guard's reader take it and wait for input; the answer and the 64 KiB trip
+                    // are then written together. They are not one 8 KiB read buffer: the trip takes several fills, so
+                    // that the guard records both before the SDK runs is a scheduling assumption of this fixed
+                    // paused current-thread fixture (not a portable barrier), and this public peer has no SDK hold. The
+                    // private causal controls with a held SDK delivery are run::tests::controls_r2_f3_*.
+                    if after == After::OverReceiveAfterCall && m["method"] == "tools/call" {
+                        let lead = json!({"jsonrpc": "2.0", "method": "notifications/message",
+                            "params": {"pad": "p".repeat(MIB - 32 * 1024)}});
+                        let lead = format!("{lead}\n");
+                        if let Some(c) = &ctl {
+                            c.written.fetch_add(lead.len() as u64, Ordering::SeqCst);
+                        }
+                        let written = timeout(WAIT, w.write_all(lead.as_bytes())).await;
+                        if !matches!(written, Ok(Ok(()))) {
+                            return;
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    let mut text = out.map(|o| format!("{o}\n")).unwrap_or_default();
+                    if let Some(tail) = tail {
+                        text.push_str(&format!("{tail}\n"));
+                    }
+                    if text.is_empty() {
+                        continue;
+                    }
+                    if let Some(c) = &ctl {
+                        c.written.fetch_add(text.len() as u64, Ordering::SeqCst);
+                    }
+                    let written = timeout(WAIT, w.write_all(text.as_bytes())).await;
+                    if !matches!(written, Ok(Ok(()))) {
+                        return;
+                    }
+                }
+            });
+            let (r, w) = split(ours);
+            let pipes: Pipes = match &ctl {
+                Some(c) => (
+                    Box::new(Probe {
+                        inner: r,
+                        ctl: c.probe.clone(),
+                    }),
+                    Box::new(WatchWrite {
+                        inner: w,
+                        ctl: c.clone(),
+                    }),
+                ),
+                None => (Box::new(r), Box::new(w)),
+            };
+            Ok::<Pipes, io::Error>(pipes)
+        }))
+    }
+
+    // ------------------------------------------------------------- passive controls (RR2-F7)
+    //
+    // Everything below only observes or holds. A hold never decides: the Gateway's own writer, guard and ownership
+    // checks run unchanged against these adapters, and every wait in a test ends on a positive observation (never on
+    // elapsed time, enqueue order or an assumed schedule). Nothing here starts a process.
+
+    /// Where the one target frame of a Host adapter or relay adapter is held.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Phase {
+        /// The first nonempty write poll answers pending: zero bytes handed off.
+        Zero,
+        /// One byte is handed off, then every poll is pending (a prefix, before any delimiter).
+        First,
+        /// Everything but the last byte (the delimiter, for a Host line) is handed off, then pending.
+        AllButLast,
+        /// Every byte is handed off and the flush stays pending.
+        Full,
+    }
+
+    #[derive(Default)]
+    struct OutState {
+        armed: Option<Phase>,
+        target: Option<Phase>,
+        /// The target line exactly as it was first offered (with its delimiter): the prepared reply.
+        frame: Vec<u8>,
+        /// The target's id, which names it even when a classified replacement is offered in its place.
+        id: Option<Value>,
+        /// The target as last offered whole (a replacement chosen by a later poll shows here).
+        offered: Vec<u8>,
+        handed: usize,
+        /// The bytes of the target actually handed off, in order.
+        taken: Vec<u8>,
+        /// Write and flush polls of the target that answered pending.
+        pending: u32,
+        flush_pending: u32,
+        released: bool,
+        dropped: bool,
+        write_waker: Option<Waker>,
+        flush_waker: Option<Waker>,
+    }
+
+    /// The test's handle on the Host output adapter of one session.
+    #[derive(Clone, Default)]
+    pub struct OutCtl(Arc<Mutex<OutState>>);
+
+    impl OutCtl {
+        fn with<R>(&self, f: impl FnOnce(&mut OutState) -> R) -> R {
+            f(&mut self.0.lock().unwrap())
+        }
+
+        /// The next nonempty line offered to the adapter is the target; it is held as `phase` says until released.
+        pub fn arm(&self, phase: Phase) {
+            self.with(|s| {
+                *s = OutState {
+                    armed: Some(phase),
+                    dropped: s.dropped,
+                    ..OutState::default()
+                };
+            });
+        }
+
+        /// Lets the target and everything after it through, and wakes the writer.
+        pub fn release(&self) {
+            let (write, flush) = self.with(|s| {
+                s.released = true;
+                (s.write_waker.take(), s.flush_waker.take())
+            });
+            write.into_iter().chain(flush).for_each(Waker::wake);
+        }
+
+        /// Wakes the parked writer for one more poll of the same frame, releasing nothing.
+        pub fn poke(&self) {
+            let (write, flush) = self.with(|s| (s.write_waker.take(), s.flush_waker.take()));
+            write.into_iter().chain(flush).for_each(Waker::wake);
+        }
+
+        /// Polls of the target that answered pending, write and flush.
+        pub fn polls(&self) -> u32 {
+            self.with(|s| s.pending + s.flush_pending)
+        }
+
+        /// The target is held exactly as its phase says, observed at the adapter: pending at zero bytes, pending
+        /// after the accepted prefix, or every byte accepted with the flush pending.
+        pub fn held(&self) -> bool {
+            self.with(|s| {
+                let Some(phase) = s.target else { return false };
+                let len = s.frame.len();
+                match phase {
+                    Phase::Zero => s.handed == 0 && s.pending >= 1,
+                    Phase::First => s.handed == 1 && s.pending >= 1,
+                    Phase::AllButLast => len > 1 && s.handed == len - 1 && s.pending >= 1,
+                    Phase::Full => s.handed == len && s.flush_pending >= 1,
+                }
+            })
+        }
+
+        /// The Gateway's writer dropped the adapter: its end, observed.
+        pub fn dropped(&self) -> bool {
+            self.with(|s| s.dropped)
+        }
+
+        pub fn taken(&self) -> Vec<u8> {
+            self.with(|s| s.taken.clone())
+        }
+
+        pub fn frame(&self) -> Vec<u8> {
+            self.with(|s| s.frame.clone())
+        }
+
+        pub fn offered(&self) -> Vec<u8> {
+            self.with(|s| s.offered.clone())
+        }
+    }
+
+    /// The id of one whole Host line (with or without its delimiter).
+    fn line_id(buf: &[u8]) -> Option<Value> {
+        let body = buf.strip_suffix(b"\n").unwrap_or(buf);
+        let v: Value = serde_json::from_slice(body).ok()?;
+        v.get("id").cloned()
+    }
+
+    /// The Gateway's Host output: the target frame is held as the plan says; every other frame, and the target after
+    /// its release, passes to the Host's stream unchanged.
+    pub struct HostOut {
+        inner: DuplexStream,
+        ctl: OutCtl,
+    }
+
+    impl AsyncWrite for HostOut {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let this = self.get_mut();
+            if buf.is_empty() {
+                return Pin::new(&mut this.inner).poll_write(cx, buf);
+            }
+            let mut s = this.ctl.0.lock().unwrap();
+            if s.target.is_none()
+                && let Some(phase) = s.armed.take()
+            {
+                s.target = Some(phase);
+                s.frame = buf.to_vec();
+                s.id = line_id(buf);
+            }
+            // A poll of the target is a poll with the target's id before any byte is out (a classified replacement
+            // keeps the id), and the rest of the same line after a prefix.
+            let same = s.target.is_some()
+                && if s.handed > 0 {
+                    s.frame.get(s.handed..) == Some(buf)
+                } else {
+                    s.id.is_some() && line_id(buf) == s.id
+                };
+            if same && s.handed == 0 {
+                s.offered = buf.to_vec();
+            }
+            if !same || s.released {
+                drop(s);
+                return Pin::new(&mut this.inner).poll_write(cx, buf);
+            }
+            let len = s.frame.len();
+            let limit = match s.target {
+                Some(Phase::Zero) | None => 0,
+                Some(Phase::First) => 1.min(len),
+                Some(Phase::AllButLast) => len.saturating_sub(1),
+                Some(Phase::Full) => len,
+            };
+            if s.handed >= limit {
+                s.pending += 1;
+                s.write_waker = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            let take = (limit - s.handed).min(buf.len());
+            match Pin::new(&mut this.inner).poll_write(cx, &buf[..take]) {
+                Poll::Ready(Ok(n)) => {
+                    s.taken.extend_from_slice(&buf[..n]);
+                    s.handed += n;
+                    Poll::Ready(Ok(n))
+                }
+                other => other,
+            }
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            let this = self.get_mut();
+            {
+                let mut s = this.ctl.0.lock().unwrap();
+                if s.target == Some(Phase::Full)
+                    && !s.released
+                    && !s.frame.is_empty()
+                    && s.handed == s.frame.len()
+                {
+                    s.flush_pending += 1;
+                    s.flush_waker = Some(cx.waker().clone());
+                    return Poll::Pending;
+                }
+            }
+            Pin::new(&mut this.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+        }
+    }
+
+    impl Drop for HostOut {
+        fn drop(&mut self) {
+            if let Ok(mut s) = self.ctl.0.lock() {
+                s.dropped = true;
+            }
+        }
+    }
+
+    /// What the guard has read from a stream, and when it last asked for more. The guard reads through a
+    /// BufReader, which asks the stream again only when its buffer is empty, and the guard handles each complete line
+    /// before it asks again: a request for more input made after every byte up to a mark was read is therefore the
+    /// guard's own acceptance of the line that ends at that mark.
+    #[derive(Default)]
+    pub struct ProbeCtl {
+        read: AtomicU64,
+        asked: AtomicU64,
+    }
+
+    impl ProbeCtl {
+        /// The guard asked for input after it had read every byte up to `mark`.
+        pub fn consumed(&self, mark: u64) -> bool {
+            self.asked.load(Ordering::SeqCst) >= mark
+        }
+    }
+
+    /// A reader that records the guard's requests for input and passes every byte through unchanged.
+    pub struct Probe<R> {
+        inner: R,
+        ctl: Arc<ProbeCtl>,
+    }
+
+    impl<R: AsyncRead + Unpin> AsyncRead for Probe<R> {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let this = self.get_mut();
+            let read = this.ctl.read.load(Ordering::SeqCst);
+            this.ctl.asked.fetch_max(read, Ordering::SeqCst);
+            let before = buf.filled().len();
+            let polled = Pin::new(&mut this.inner).poll_read(cx, buf);
+            if let Poll::Ready(Ok(())) = &polled {
+                let n = (buf.filled().len() - before) as u64;
+                this.ctl.read.fetch_add(n, Ordering::SeqCst);
+            }
+            polled
+        }
+    }
+
+    /// The guard's stdin adapter for the scripted synth: its drop is observed. The outbound task ends, and drops
+    /// it, when the closed latch is set (or the guard shuts down), so the drop after a scripted end of output is the
+    /// guard's own closure, observed.
+    struct WatchWrite<W> {
+        inner: W,
+        ctl: Arc<SynthCtl>,
+    }
+
+    impl<W: AsyncWrite + Unpin> AsyncWrite for WatchWrite<W> {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+        }
+    }
+
+    impl<W> Drop for WatchWrite<W> {
+        fn drop(&mut self) {
+            self.ctl.out_dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    enum Cmd {
+        Line(Vec<u8>),
+        Eof,
+    }
+
+    async fn next_cmd(rx: &mut Option<mpsc::UnboundedReceiver<Cmd>>) -> Option<Cmd> {
+        match rx {
+            Some(rx) => rx.recv().await,
+            None => std::future::pending().await,
+        }
+    }
+
+    /// The test's word to the scripted synth, and its passive observations of the guard on that connection.
+    pub struct SynthCtl {
+        tx: mpsc::UnboundedSender<Cmd>,
+        rx: Mutex<Option<mpsc::UnboundedReceiver<Cmd>>>,
+        probe: Arc<ProbeCtl>,
+        /// Every byte the peer wrote toward the guard since this connection began (negotiation answers, tools/call and
+        /// tools/list answers, scripted tails and the lines written on the test's word; delimiters included), counted
+        /// once, before it is written: nothing is added to it from any other counter.
+        written: AtomicU64,
+        /// For each event, in order, the total written once it was: the mark the guard must have read through.
+        marks: Mutex<Vec<u64>>,
+        events: AtomicU32,
+        out_dropped: AtomicBool,
+    }
+
+    impl SynthCtl {
+        pub fn new() -> Arc<Self> {
+            let (tx, rx) = mpsc::unbounded_channel();
+            Arc::new(Self {
+                tx,
+                rx: Mutex::new(Some(rx)),
+                probe: Arc::default(),
+                written: AtomicU64::new(0),
+                marks: Mutex::default(),
+                events: AtomicU32::new(0),
+                out_dropped: AtomicBool::new(false),
+            })
+        }
+
+        /// One line written by the peer alone, after the test says so; returns its number for [`Self::accepted`].
+        pub fn event(&self, v: &Value) -> usize {
+            let n = self.events.fetch_add(1, Ordering::SeqCst) as usize;
+            let _ = self.tx.send(Cmd::Line(format!("{v}\n").into_bytes()));
+            n
+        }
+
+        /// The peer's output ends (an end of file for the guard).
+        pub fn eof(&self) {
+            let _ = self.tx.send(Cmd::Eof);
+        }
+
+        /// What a scope that was active from this connection's first startup request through every answer and event so
+        /// far was charged, by the peer's own count of every byte it sent (negotiation answers included): the active
+        /// scope of a cold run owns the startup requests, so their answers are part of its receive bytes. Meaningful
+        /// only for a connection whose first request belongs to that scope; read it after the guard accepted the last
+        /// event of interest, so everything counted was read.
+        pub fn sent_bytes(&self) -> u64 {
+            self.written.load(Ordering::SeqCst)
+        }
+
+        /// The guard read event `n` whole and asked for more input: it accepted and handled the line.
+        pub fn accepted(&self, n: usize) -> bool {
+            self.marks
+                .lock()
+                .unwrap()
+                .get(n)
+                .is_some_and(|mark| self.probe.consumed(*mark))
+        }
+
+        /// The guard dropped its stdin adapter for the peer: its outbound task ended, which it does only after the
+        /// closed latch (the latch marks every scope's lost binding in the same step, with no await between).
+        pub fn closed(&self) -> bool {
+            self.out_dropped.load(Ordering::SeqCst)
+        }
+    }
+
+    // ------------------------------------------------------------- the scripted core
+
+    /// The core's ends of one relay. The process "exits" when this peer is dropped, after its result,
+    /// or when the Gateway terminates it.
+    pub struct Peer {
+        from_gateway: DuplexStream,
+        to_gateway: DuplexStream,
+        exit: Option<oneshot::Sender<bool>>,
+        /// Reports the release of the Gateway's reader adapter over this core's stdout: its drop, the last step of
+        /// the reader's settlement.
+        settled: Option<oneshot::Receiver<()>>,
+    }
+
+    /// The core's stdout as the Gateway reads it: reads pass through unchanged, and the adapter's drop is reported,
+    /// so a test observes the release instead of assuming it.
+    struct Watched {
+        inner: DuplexStream,
+        gone: Option<oneshot::Sender<()>>,
+    }
+
+    impl AsyncRead for Watched {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl Drop for Watched {
+        fn drop(&mut self) {
+            if let Some(gone) = self.gone.take() {
+                let _ = gone.send(());
+            }
+        }
+    }
+
+    /// The cores the Gateway started and the script has not taken yet, and how many starts there were.
+    pub struct Cores {
+        rx: mpsc::Receiver<Peer>,
+        starts: Arc<AtomicU32>,
+    }
+
+    /// A start beyond PEERS untaken cores is refused, so a regressed Gateway cannot pile up peers.
+    pub fn fake_cores() -> (CoreLaunch, Cores) {
+        let (tx, rx) = mpsc::channel(PEERS);
+        let starts = Arc::new(AtomicU32::new(0));
+        let counted = starts.clone();
+        let launch = CoreLaunch::Pipes(Box::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            let (gateway_in, from_gateway) = duplex(4 * MIB);
+            let (to_gateway, gateway_out) = duplex(4 * MIB);
+            let (exit, exited) = oneshot::channel();
+            let (gone, settled) = oneshot::channel();
+            tx.try_send(Peer {
+                from_gateway,
+                to_gateway,
+                exit: Some(exit),
+                settled: Some(settled),
+            })
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::OutOfMemory))?;
+            let kill = Arc::new(Notify::new());
+            let killed = kill.clone();
+            Ok(Core {
+                output: Box::new(Watched {
+                    inner: gateway_out,
+                    gone: Some(gone),
+                }),
+                input: Box::new(gateway_in),
+                terminate: Box::new(move || kill.notify_one()),
+                // The peer gone is the process's exit.
+                exit: Box::pin(async move {
+                    tokio::select! {
+                        seen = exited => seen.unwrap_or(true),
+                        () = killed.notified() => true,
+                    }
+                }),
+            })
+        }));
+        (launch, Cores { rx, starts })
+    }
+
+    impl Cores {
+        pub async fn next(&mut self) -> Peer {
+            timeout(LONG, self.rx.recv())
+                .await
+                .expect("a core start within the bound")
+                .expect("an open core queue")
+        }
+
+        pub fn starts(&self) -> u32 {
+            self.starts.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Peer {
+        async fn raw(&mut self, body: &[u8]) {
+            assert!(body.len() <= MAX_FRAME, "relay frame over the harness cap");
+            let mut bytes = (body.len() as u32).to_be_bytes().to_vec();
+            bytes.extend_from_slice(body);
+            timeout(WAIT, self.to_gateway.write_all(&bytes))
+                .await
+                .expect("a relay write within the bound")
+                .expect("an open relay input");
+        }
+
+        pub async fn send(&mut self, v: &Value) {
+            self.raw(&serde_json::to_vec(v).unwrap()).await;
+        }
+
+        /// The Gateway's next frame; None at the end of its output. The length is checked before any allocation
+        /// and the header and the body share one deadline.
+        pub async fn recv(&mut self) -> Option<Value> {
+            let frame = timeout(LONG, async {
+                let mut header = [0u8; 4];
+                self.from_gateway.read_exact(&mut header).await.ok()?;
+                let len = u32::from_be_bytes(header) as usize;
+                assert!(len <= MAX_FRAME, "relay frame over the harness cap");
+                let mut body = vec![0; len];
+                self.from_gateway.read_exact(&mut body).await.ok()?;
+                Some(body)
+            })
+            .await
+            .expect("a Gateway frame or EOF within the bound")?;
+            Some(serde_json::from_slice(&frame).expect("one JSON relay frame"))
+        }
+
+        /// hello, then the Gateway's run frame.
+        pub async fn open(&mut self) -> Value {
+            self.send(&json!({"type": "hello", "relay_version": 1, "ipc_version": 2}))
+                .await;
+            let run = self.recv().await.expect("a run frame");
+            assert!(run["type"] == "run", "the first frame is the run frame");
+            run
+        }
+
+        pub async fn started(&mut self) {
+            self.send(&json!({"type": "started"})).await;
+        }
+
+        pub async fn call(&mut self, call_id: u64, server: &str, tool: &str, args: Value) -> Value {
+            self.send(
+                &json!({"type": "tool_call", "call_id": call_id, "server_id": server,
+                "tool_id": tool, "arguments": args}),
+            )
+            .await;
+            let r = self.recv().await.expect("a tool_result frame");
+            assert!(
+                r["type"] == "tool_result" && r["call_id"] == json!(call_id),
+                "the answer is this call's tool_result"
+            );
+            r["outcome"].clone()
+        }
+
+        /// The result frame, after which the core exits.
+        pub async fn result(&mut self, execution: Value) {
+            self.result_held(execution).await;
+            self.exit();
+        }
+
+        /// The result frame alone: the process has not exited, so the Gateway's own observation of the result can be
+        /// told apart from the confirmed exit that follows [`Self::exit`].
+        pub async fn result_held(&mut self, execution: Value) {
+            self.send(&json!({"type": "result", "execution": execution}))
+                .await;
+        }
+
+        /// The process exits.
+        pub fn exit(&mut self) {
+            drop(self.exit.take());
+        }
+
+        /// The modeled process exit closes its stdout (an exited core has no writer left), and the Gateway's reader is
+        /// then observed, by the adapter's own drop within a bound, to have let go of it. A held-open stdout stays a
+        /// negative control; every positive that follows a run with another start waits for this first.
+        pub async fn exited(&mut self) {
+            self.to_gateway = duplex(1).0;
+            let settled = self
+                .settled
+                .take()
+                .expect("the release signal is taken once");
+            timeout(LONG, settled)
+                .await
+                .expect("the reader released the core's stdout within the bound")
+                .expect("the adapter's drop was reported");
+        }
+    }
+
+    pub fn execution(
+        status: &str,
+        output: Value,
+        error: Value,
+        cleanup: &str,
+        calls: Value,
+    ) -> Value {
+        json!({"run_id": RUN_ID, "status": status, "output": output, "error": error,
+            "cleanup": cleanup, "calls": calls})
+    }
+
+    pub fn completed(value: Value, content: Value, calls: Value) -> Value {
+        execution(
+            "completed",
+            json!({"value": value, "content": content}),
+            Value::Null,
+            "verified",
+            calls,
+        )
+    }
+
+    pub fn call_entry(call_id: u64, state: &str) -> Value {
+        json!({"call_id": call_id, "state": state, "rpc_error_code": null, "error": null})
+    }
+
+    pub fn gw_body(code: &str) -> Value {
+        json!({"code": code, "stage": "Running", "message": message(Code::from_name(code).unwrap())})
+    }
+
+    // ------------------------------------------------------------- the Host side
+
+    pub struct Wire {
+        to: DuplexStream,
+        from: BufReader<DuplexStream>,
+        pending: Vec<u8>,
+        next: u64,
+        /// Bytes written toward the Gateway so far, delimiters included.
+        sent: u64,
+        pub rev: Rev,
+        pub name: &'static str,
+        /// Every raw line received from the Gateway, in order, whichever helper read it.
+        seen: Vec<String>,
+    }
+
+    /// One Gateway session through server::run until the Host's script ends and its streams close, or the
+    /// session bound passes. The environment hint is always unverified here; the commands cover the hint.
+    pub async fn session<F, Fut>(
+        registration: &Registration,
+        name: &str,
+        profile: Profile,
+        rev: Rev,
+        launch: Launch,
+        core: CoreLaunch,
+        script: F,
+    ) -> (SessionEnd, Record)
+    where
+        F: FnOnce(Wire) -> Fut,
+        Fut: Future<Output = ()>,
+    {
+        let (host_in, guard_in) = duplex(4 * MIB);
+        let (guard_out, host_out) = duplex(4 * MIB);
+        let wire = Wire {
+            to: host_in,
+            from: BufReader::new(host_out),
+            pending: Vec::new(),
+            next: 1,
+            sent: 0,
+            rev,
+            name: expected_client_name(profile.host),
+            seen: Vec::new(),
+        };
+        let registration = registration.clone();
+        let ((end, record, _), ()) = timeout(SESSION, async move {
+            tokio::join!(
+                server::run(
+                    registration,
+                    name,
+                    profile,
+                    HintResult::Unverified,
+                    Arc::new(FakeJob(Ok(()))),
+                    launch,
+                    core,
+                    None,
+                    guard_in,
+                    guard_out,
+                    std::future::pending::<()>(),
+                ),
+                script(wire)
+            )
+        })
+        .await
+        .expect("the session ends within the bound");
+        (end, record)
+    }
+
+    /// [`session`] with the Host's two streams under the test's passive control: the guard's output is [`HostOut`]
+    /// (one target frame held as `out` says) and its input is read through a [`Probe`] of `input`. Everything else
+    /// is the production assembly of `session`.
+    pub async fn session_with<F, Fut>(
+        registration: &Registration,
+        profile: Profile,
+        rev: Rev,
+        launch: Launch,
+        core: CoreLaunch,
+        (out, input): (&OutCtl, &Arc<ProbeCtl>),
+        script: F,
+    ) -> (SessionEnd, Record)
+    where
+        F: FnOnce(Wire) -> Fut,
+        Fut: Future<Output = ()>,
+    {
+        let (host_in, guard_in) = duplex(4 * MIB);
+        let (guard_out, host_out) = duplex(4 * MIB);
+        let wire = Wire {
+            to: host_in,
+            from: BufReader::new(host_out),
+            pending: Vec::new(),
+            next: 1,
+            sent: 0,
+            rev,
+            name: expected_client_name(profile.host),
+            seen: Vec::new(),
+        };
+        let registration = registration.clone();
+        let guard_in = Probe {
+            inner: guard_in,
+            ctl: input.clone(),
+        };
+        let guard_out = HostOut {
+            inner: guard_out,
+            ctl: out.clone(),
+        };
+        let ((end, record, _), ()) = timeout(SESSION, async move {
+            tokio::join!(
+                server::run(
+                    registration,
+                    "session",
+                    profile,
+                    HintResult::Unverified,
+                    Arc::new(FakeJob(Ok(()))),
+                    launch,
+                    core,
+                    None,
+                    guard_in,
+                    guard_out,
+                    std::future::pending::<()>(),
+                ),
+                script(wire)
+            )
+        })
+        .await
+        .expect("the session ends within the bound");
+        (end, record)
+    }
+
+    impl Wire {
+        /// Bytes written toward the Gateway so far, delimiters included: a mark for a [`Probe`] of its input.
+        pub fn sent(&self) -> u64 {
+            self.sent
+        }
+
+        /// A tools/list without waiting for its answer; returns its id.
+        pub async fn start_list(&mut self) -> u64 {
+            let id = self.id();
+            let mut params = json!({});
+            if self.rev == Rev::Modern {
+                params["_meta"] = self.meta();
+            }
+            self.send(
+                &json!({"jsonrpc": "2.0", "id": id, "method": "tools/list", "params": params}),
+            )
+            .await;
+            id
+        }
+
+        /// A ping without waiting for its answer; returns its id. Either way it is answered by one line.
+        pub async fn start_ping(&mut self) -> u64 {
+            let id = self.id();
+            let mut request = json!({"jsonrpc": "2.0", "id": id, "method": "ping"});
+            if self.rev == Rev::Modern {
+                request["params"] = json!({"_meta": self.meta()});
+            }
+            self.send(&request).await;
+            id
+        }
+
+        /// A Host cancellation of one request.
+        pub async fn cancel(&mut self, id: u64) {
+            self.send(
+                &json!({"jsonrpc": "2.0", "method": "notifications/cancelled",
+                "params": {"requestId": id}}),
+            )
+            .await;
+        }
+
+        /// The next complete line as bytes, without its delimiter.
+        pub async fn recv_bytes(&mut self) -> Vec<u8> {
+            let line = timeout(WAIT, read_line(&mut self.from, &mut self.pending))
+                .await
+                .expect("a Gateway line within the bound")
+                .expect("a bounded Gateway line")
+                .expect("an open Gateway stream");
+            self.seen.push(String::from_utf8_lossy(&line).into_owned());
+            line
+        }
+
+        /// Every raw line received so far, the handshake's and the tool list's included.
+        pub fn transcript(&self) -> Vec<String> {
+            self.seen.clone()
+        }
+
+        /// Everything left on the stream up to its end, an unfinished line included. Only after the Gateway's output
+        /// is known to be gone.
+        pub async fn rest(&mut self) -> Vec<u8> {
+            let mut out = std::mem::take(&mut self.pending);
+            let read = timeout(
+                WAIT,
+                (&mut self.from)
+                    .take(LINE_CAP as u64 + 1)
+                    .read_to_end(&mut out),
+            )
+            .await;
+            assert!(
+                matches!(read, Ok(Ok(_))),
+                "the Gateway's output ended within the bound"
+            );
+            assert!(
+                out.len() <= LINE_CAP,
+                "the Gateway's output within the harness cap"
+            );
+            out
+        }
+
+        /// The Host's end of input.
+        pub async fn end_input(&mut self) {
+            let _ = self.to.shutdown().await;
+        }
+    }
+
+    impl Wire {
+        pub async fn send_raw(&mut self, bytes: &[u8]) {
+            assert!(bytes.len() <= LINE_CAP, "Host line over the harness cap");
+            let mut line = bytes.to_vec();
+            line.push(b'\n');
+            self.sent += line.len() as u64;
+            timeout(WAIT, self.to.write_all(&line))
+                .await
+                .expect("a Host write within the bound")
+                .expect("an open Gateway input");
+        }
+
+        pub async fn send(&mut self, v: &Value) {
+            self.send_raw(&serde_json::to_vec(v).unwrap()).await;
+        }
+
+        pub async fn recv(&mut self) -> Value {
+            let line = timeout(WAIT, read_line(&mut self.from, &mut self.pending))
+                .await
+                .expect("a Gateway line within the bound")
+                .expect("a bounded Gateway line")
+                .expect("an open Gateway stream");
+            self.seen.push(String::from_utf8_lossy(&line).into_owned());
+            serde_json::from_slice(&line).expect("one JSON line")
+        }
+
+        /// The next line within wait, or None: at a clean end of the stream too.
+        pub async fn recv_within(&mut self, wait: Duration) -> Option<Value> {
+            match timeout(wait, read_line(&mut self.from, &mut self.pending)).await {
+                Ok(Ok(Some(line))) => {
+                    self.seen.push(String::from_utf8_lossy(&line).into_owned());
+                    Some(serde_json::from_slice(&line).expect("one JSON line"))
+                }
+                Ok(Err(label)) => panic!("{label}"),
+                _ => None,
+            }
+        }
+
+        pub fn id(&mut self) -> u64 {
+            self.next += 1;
+            self.next
+        }
+
+        /// Request _meta of a 2026-07-28 request with this Host's client name.
+        pub fn meta(&self) -> Value {
+            json!({META_VERSION: "2026-07-28", META_CAPS: {}, META_INFO: {"name": self.name, "version": "1.0.0"}})
+        }
+
+        pub async fn initialize(&mut self, client_info: Value) -> Value {
+            let id = self.id();
+            let mut params = json!({"protocolVersion": "2025-11-25", "capabilities": {}});
+            if !client_info.is_null() {
+                params["clientInfo"] = client_info;
+            }
+            self.send(
+                &json!({"jsonrpc": "2.0", "id": id, "method": "initialize", "params": params}),
+            )
+            .await;
+            let r = self.recv().await;
+            if r.get("result").is_some() {
+                self.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+                    .await;
+            }
+            r
+        }
+
+        /// The 2025-11-25 handshake with the Host's own name; nothing for 2026-07-28.
+        pub async fn ready(&mut self) {
+            if self.rev == Rev::Legacy {
+                let name = self.name;
+                let r = self
+                    .initialize(json!({"name": name, "version": "1.0.0"}))
+                    .await;
+                assert!(
+                    r["result"]["protocolVersion"] == "2025-11-25",
+                    "the handshake is accepted"
+                );
+            }
+        }
+
+        /// One request with explicit params (a modern request carries its own _meta there).
+        pub async fn request_raw(&mut self, method: &str, params: Value) -> Value {
+            let id = self.id();
+            self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
+                .await;
+            let r = self.recv().await;
+            assert!(r["id"] == json!(id), "the answer carries the request id");
+            r
+        }
+
+        /// One request; a 2026-07-28 session adds its _meta.
+        pub async fn request(&mut self, method: &str, mut params: Value) -> Value {
+            if self.rev == Rev::Modern {
+                params["_meta"] = self.meta();
+            }
+            self.request_raw(method, params).await
+        }
+
+        pub async fn list(&mut self) -> Value {
+            self.request("tools/list", json!({})).await
+        }
+
+        pub async fn names(&mut self) -> Vec<String> {
+            let r = self.list().await;
+            r["result"]["tools"]
+                .as_array()
+                .expect("a tool list")
+                .iter()
+                .map(|t| t["name"].as_str().unwrap().to_owned())
+                .collect()
+        }
+
+        pub async fn call(&mut self, name: &str, args: Value) -> Value {
+            self.request("tools/call", json!({"name": name, "arguments": args}))
+                .await
+        }
+
+        /// Sends a tools/call without waiting; returns its id.
+        pub async fn start_call(&mut self, name: &str, args: Value) -> u64 {
+            let id = self.id();
+            let mut params = json!({"name": name, "arguments": args});
+            if self.rev == Rev::Modern {
+                params["_meta"] = self.meta();
+            }
+            self.send(
+                &json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": params}),
+            )
+            .await;
+            id
+        }
+    }
+
+    /// (error, call_state) of a Gateway-originated result; asserts its shape.
+    pub fn gateway_error(response: &Value) -> (String, Option<String>) {
+        let r = &response["result"];
+        assert!(r["isError"] == true, "a tool error result");
+        assert!(
+            r["_meta"] == json!({ORIGIN_KEY: "gateway"}),
+            "a Gateway-originated result"
+        );
+        let c = &r["structuredContent"]["codemode"];
+        (
+            c["error"].as_str().expect("an error code").to_owned(),
+            c["call_state"].as_str().map(str::to_owned),
+        )
+    }
+
+    /// The one response of an unauthorized or unknown H tool.
+    pub fn denied_h(r: &Value) -> bool {
+        r["error"] == json!({"code": -32602, "message": "unknown tool"})
+    }
+
+    /// A tool result: no JSON-RPC error and not a tool error.
+    pub fn ok_h(r: &Value) -> bool {
+        r.get("error").is_none() && r["result"]["isError"].as_bool() != Some(true)
+    }
+}
+
+// ---------------------------------------------------------------- the relay ordering controls
+
+mod ordered {
+    //! A controlled core stdin adapter, an independent receiving peer, a scripted recipient that can hold a reply
+    //! and a causal core peer for the relay's write ordering. Every wait is bounded and ends with a fixed label, a
+    //! policy failure is kept apart from a cleanup failure, and every actor a row starts is released and its
+    //! settlement observed (joined or flagged by its own end) before the next row starts. No label carries
+    //! application data. Nothing here decides or grants: the adapter takes what the script says and records it, the
+    //! receiving peer only parses and stores what it was handed, the recipient only answers, and the core peer only
+    //! sends frames. A synthetic observation (a dropped adapter, a counted termination request, a confirmed exit
+    //! signal) is never claimed as physical closure, EOF or process exit.
+
+    use std::collections::VecDeque;
+    use std::future::Future;
+    use std::io;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll, Waker};
+    use std::time::Duration;
+
+    use codemode_gateway::downstream::{Downstream, Launch, Pipes};
+    use codemode_gateway::job::FakeJob;
+    use codemode_gateway::run::{
+        self, BACKSTOP, Core, CoreLaunch, Env, MAX_FRAME, MAX_TOTAL, PREPARATION, RunCtl, Stop,
+    };
+    use codemode_gateway::settings::{Configuration, strict_json};
+    use serde_json::{Value, json};
+    use tokio::io::{
+        AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt,
+        BufReader, DuplexStream, ReadBuf, duplex, split,
+    };
+    use tokio::sync::{Notify, mpsc, oneshot};
+    use tokio::task::JoinHandle;
+    use tokio::time::{Instant, sleep_until, timeout, timeout_at};
+
+    use super::*;
+
+    const WITHIN: Duration = Duration::from_secs(5);
+    const WAIT: Duration = Duration::from_secs(15);
+    const LONG: Duration = Duration::from_secs(60);
+    const IDLE: Duration = Duration::from_secs(120);
+    const LINE_CAP: usize = MIB;
+    const TRACE_CAP: usize = 256;
+    const POLL_LENS_CAP: usize = 64;
+
+    /// A policy result, or a fixed label of the unmet premise or expectation.
+    type Row = Result<(), &'static str>;
+
+    macro_rules! need {
+        ($cond:expr, $label:expr) => {
+            if !$cond {
+                return Err($label);
+            }
+        };
+    }
+
+    /// What a row measured, and, separately, whether every actor it started was released and observed to settle.
+    struct Report {
+        policy: Row,
+        cleanup: Row,
+    }
+
+    fn want(tags: &[&str]) -> Vec<String> {
+        tags.iter().map(|t| (*t).to_owned()).collect()
+    }
+
+    // ------------------------------------------------------------- the controlled stdin adapter
+
+    #[derive(Clone, Copy)]
+    enum Take {
+        /// Everything offered by this poll.
+        All,
+        /// Everything offered but its last byte.
+        AllButOne,
+        Bytes(usize),
+        /// An I/O error.
+        Fail,
+    }
+
+    #[derive(Default)]
+    struct State {
+        script: VecDeque<Take>,
+        /// Polls with nothing scripted take everything.
+        open: bool,
+        /// The offset: every byte handed off by a positive poll.
+        offset: usize,
+        polls: u32,
+        /// The length offered to each nonempty write poll, in order, to identify which frame is at the adapter.
+        poll_lens: Vec<usize>,
+        flush_held: bool,
+        flush_polls: u32,
+        flushed: u32,
+        shutdown: bool,
+        dropped: bool,
+        write_waker: Option<Waker>,
+        flush_waker: Option<Waker>,
+        /// A core was created with this gate.
+        started: bool,
+        reader_dropped: bool,
+        exit_waited: bool,
+        exit_how: Option<&'static str>,
+        /// The independent receiving peer: complete frame bodies, the bytes after the last one, its first fault.
+        rx_frames: Vec<Vec<u8>>,
+        rx_partial: usize,
+        rx_total: u64,
+        rx_fault: Option<&'static str>,
+        rx_task: Option<JoinHandle<()>>,
+    }
+
+    /// The test's control of one core's stdin adapter and its observation of the adapter, the core's output reader
+    /// and the receiving peer.
+    #[derive(Clone, Default)]
+    struct Gate(Arc<Mutex<State>>);
+
+    impl Gate {
+        fn with<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
+            f(&mut self.0.lock().unwrap())
+        }
+
+        fn push(&self, takes: &[Take]) {
+            let waker = self.with(|s| {
+                s.script.extend(takes.iter().copied());
+                s.write_waker.take()
+            });
+            waker.into_iter().for_each(Waker::wake);
+        }
+
+        fn open(&self) {
+            let waker = self.with(|s| {
+                s.open = true;
+                s.write_waker.take()
+            });
+            waker.into_iter().for_each(Waker::wake);
+        }
+
+        fn hold_flush(&self, held: bool) {
+            let waker = self.with(|s| {
+                s.flush_held = held;
+                if held { None } else { s.flush_waker.take() }
+            });
+            waker.into_iter().for_each(Waker::wake);
+        }
+
+        /// Lets every pending write and flush run to the end: the unconditional release of a row.
+        fn release(&self) {
+            self.open();
+            self.hold_flush(false);
+        }
+
+        fn polls(&self) -> u32 {
+            self.with(|s| s.polls)
+        }
+
+        fn poll_len(&self, n: usize) -> Option<usize> {
+            self.with(|s| s.poll_lens.get(n).copied())
+        }
+
+        fn flush_polls(&self) -> u32 {
+            self.with(|s| s.flush_polls)
+        }
+
+        fn flushed(&self) -> u32 {
+            self.with(|s| s.flushed)
+        }
+
+        fn adapter_len(&self) -> usize {
+            self.with(|s| s.offset)
+        }
+
+        /// The adapter was shut down or dropped (a synthetic observation, not a physical close).
+        fn closed(&self) -> bool {
+            self.with(|s| s.shutdown || s.dropped)
+        }
+
+        fn started(&self) -> bool {
+            self.with(|s| s.started)
+        }
+
+        /// The adapter was dropped: the original writer no longer owns it.
+        fn dropped(&self) -> bool {
+            self.with(|s| s.dropped)
+        }
+
+        fn exit_waited(&self) -> bool {
+            self.with(|s| s.exit_waited)
+        }
+
+        fn exit_how(&self) -> Option<&'static str> {
+            self.with(|s| s.exit_how)
+        }
+
+        fn rx_fault(&self) -> Option<&'static str> {
+            self.with(|s| s.rx_fault)
+        }
+
+        /// What the receiving peer holds: the tags of its complete frames and the bytes after the last one.
+        fn tags(&self) -> (Vec<String>, usize) {
+            self.with(|s| {
+                let tags = s.rx_frames.iter().map(|b| tag(b)).collect();
+                (tags, s.rx_partial)
+            })
+        }
+
+        /// The receiving peer's nth complete frame body.
+        fn frame(&self, n: usize) -> Option<Vec<u8>> {
+            self.with(|s| s.rx_frames.get(n).cloned())
+        }
+
+        /// Every byte the adapter accepted has reached the receiving peer, which found nothing wrong.
+        fn received_all(&self) -> bool {
+            self.with(|s| {
+                let held: usize =
+                    s.rx_frames.iter().map(|f| 4 + f.len()).sum::<usize>() + s.rx_partial;
+                held == s.offset
+            })
+        }
+    }
+
+    fn tag(body: &[u8]) -> String {
+        let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+        match v["type"].as_str() {
+            Some("tool_result") => format!("tool_result:{}", v["call_id"]),
+            Some("cancel") => format!("cancel:{}", v["reason"].as_str().unwrap_or("?")),
+            Some(t) => t.to_owned(),
+            None => "?".to_owned(),
+        }
+    }
+
+    struct Writer {
+        gate: Gate,
+        wire: mpsc::UnboundedSender<Vec<u8>>,
+    }
+
+    impl AsyncWrite for Writer {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.gate.with(|s| {
+                s.polls += 1;
+                if s.poll_lens.len() < POLL_LENS_CAP {
+                    s.poll_lens.push(buf.len());
+                }
+                let take = s.script.pop_front().or(s.open.then_some(Take::All));
+                let n = match take {
+                    None => {
+                        s.write_waker = Some(cx.waker().clone());
+                        return Poll::Pending;
+                    }
+                    Some(Take::Fail) => return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
+                    Some(Take::All) => buf.len(),
+                    Some(Take::AllButOne) => buf.len().saturating_sub(1),
+                    Some(Take::Bytes(n)) => n.min(buf.len()),
+                };
+                // The relay's own per-direction cap bounds what a correct run can hand off.
+                if s.offset + n > MAX_TOTAL as usize + 64 {
+                    return Poll::Ready(Err(io::ErrorKind::OutOfMemory.into()));
+                }
+                s.offset += n;
+                let _ = self.wire.send(buf[..n].to_vec());
+                Poll::Ready(Ok(n))
+            })
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.gate.with(|s| {
+                s.flush_polls += 1;
+                if s.flush_held {
+                    s.flush_waker = Some(cx.waker().clone());
+                    Poll::Pending
+                } else {
+                    s.flushed += 1;
+                    Poll::Ready(Ok(()))
+                }
+            })
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.gate.with(|s| s.shutdown = true);
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl Drop for Writer {
+        fn drop(&mut self) {
+            if let Ok(mut s) = self.gate.0.lock() {
+                s.dropped = true;
+            }
+        }
+    }
+
+    /// The core's stdout as the Gateway reads it; its drop is the reader's settlement.
+    struct Tracked(DuplexStream, Gate);
+
+    impl AsyncRead for Tracked {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.0).poll_read(cx, buf)
+        }
+    }
+
+    impl Drop for Tracked {
+        fn drop(&mut self) {
+            if let Ok(mut s) = self.1.0.lock() {
+                s.reader_dropped = true;
+            }
+        }
+    }
+
+    /// One Gateway frame, strictly: an object with exactly the keys of its type.
+    fn frame_fault(body: &[u8]) -> Option<&'static str> {
+        let Some(Value::Object(o)) = strict_json(body) else {
+            return Some("the receiving peer found a malformed frame");
+        };
+        let exactly =
+            |keys: &[&str]| o.len() == keys.len() && keys.iter().all(|k| o.contains_key(*k));
+        let sound = match o.get("type").and_then(Value::as_str) {
+            Some("run") => {
+                let keys = ["type", "relay_version", "code", "announced"];
+                let base = keys.iter().all(|k| o.contains_key(*k));
+                base && (o.len() == keys.len()
+                    || (o.len() == keys.len() + 1 && o.contains_key("input")))
+            }
+            Some("tool_result") => {
+                exactly(&["type", "call_id", "outcome"]) && o["call_id"].is_u64()
+            }
+            Some("cancel") => {
+                exactly(&["type", "reason"])
+                    && matches!(
+                        o["reason"].as_str(),
+                        Some("user" | "deadline" | "shutdown" | "violation")
+                    )
+            }
+            _ => false,
+        };
+        (!sound).then_some("the receiving peer found a frame of the wrong shape")
+    }
+
+    /// The independent receiving peer: a bounded task that is handed the accepted bytes, reassembles frames
+    /// within the relay caps and keeps their bodies.
+    async fn receive(gate: Gate, mut wire: mpsc::UnboundedReceiver<Vec<u8>>) {
+        let mut buf: Vec<u8> = Vec::new();
+        while let Some(chunk) = wire.recv().await {
+            buf.extend_from_slice(&chunk);
+            while buf.len() >= 4 {
+                let len = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+                if len > MAX_FRAME {
+                    gate.with(|s| {
+                        s.rx_fault = s
+                            .rx_fault
+                            .or(Some("the receiving peer found a frame over the cap"))
+                    });
+                    buf.clear();
+                    break;
+                }
+                if buf.len() < 4 + len {
+                    break;
+                }
+                let body: Vec<u8> = buf.drain(..4 + len).skip(4).collect();
+                let fault = frame_fault(&body);
+                gate.with(|s| {
+                    s.rx_total += 4 + len as u64;
+                    s.rx_fault = s.rx_fault.or(fault);
+                    if s.rx_total > MAX_TOTAL {
+                        s.rx_fault = s
+                            .rx_fault
+                            .or(Some("the receiving peer found the direction cap passed"));
+                    }
+                    s.rx_frames.push(body);
+                });
+            }
+            gate.with(|s| s.rx_partial = buf.len());
+        }
+    }
+
+    // ------------------------------------------------------------- the core peer
+
+    #[derive(Clone, Copy)]
+    enum Exit {
+        /// The test confirms the synthetic process's exit.
+        Confirmed,
+        /// A row is over: the stand-in process is released so the run can end. Never evidence.
+        Cleanup,
+    }
+
+    struct CorePeer {
+        to_gateway: DuplexStream,
+        exit: Option<oneshot::Sender<Exit>>,
+    }
+
+    impl Drop for CorePeer {
+        fn drop(&mut self) {
+            if let Some(exit) = self.exit.take() {
+                let _ = exit.send(Exit::Cleanup);
+            }
+        }
+    }
+
+    /// The cores the Gateway started, how many starts there were and how many terminations it requested.
+    struct Launched {
+        rx: mpsc::Receiver<CorePeer>,
+        starts: Arc<AtomicU32>,
+        killed: Arc<AtomicU32>,
+    }
+
+    /// One gate per start, in order; a start beyond the gates is refused, so a regressed Gateway cannot pile up
+    /// cores. A sender that disappears is an unconfirmed exit observation; only an explicit confirmation, or the
+    /// Gateway's own termination request, makes the stand-in process exit.
+    fn launch(gates: Vec<Gate>) -> (CoreLaunch, Launched) {
+        let (tx, rx) = mpsc::channel(8);
+        let starts = Arc::new(AtomicU32::new(0));
+        let killed = Arc::new(AtomicU32::new(0));
+        let (s, k) = (starts.clone(), killed.clone());
+        let queue = Mutex::new(VecDeque::from(gates));
+        let core = CoreLaunch::Pipes(Box::new(move || {
+            s.fetch_add(1, Ordering::SeqCst);
+            let refused = || io::Error::from(io::ErrorKind::OutOfMemory);
+            let gate = queue.lock().unwrap().pop_front().ok_or_else(refused)?;
+            let (to_gateway, gateway_out) = duplex(4 * MIB);
+            let (exit, exited) = oneshot::channel::<Exit>();
+            let (wire, receiving) = mpsc::unbounded_channel();
+            tx.try_send(CorePeer {
+                to_gateway,
+                exit: Some(exit),
+            })
+            .map_err(|_| refused())?;
+            let task = tokio::spawn(receive(gate.clone(), receiving));
+            gate.with(|g| {
+                g.started = true;
+                g.rx_task = Some(task);
+            });
+            let kill = Arc::new(Notify::new());
+            let killed_signal = kill.clone();
+            let k = k.clone();
+            let exit_gate = gate.clone();
+            Ok(Core {
+                output: Box::new(Tracked(gateway_out, gate.clone())),
+                input: Box::new(Writer { gate, wire }),
+                terminate: Box::new(move || {
+                    k.fetch_add(1, Ordering::SeqCst);
+                    kill.notify_one();
+                }),
+                exit: Box::pin(async move {
+                    exit_gate.with(|g| g.exit_waited = true);
+                    let (how, confirmed) = tokio::select! {
+                        seen = exited => match seen {
+                            Ok(Exit::Confirmed) => ("confirmed", true),
+                            Ok(Exit::Cleanup) => ("cleanup", true),
+                            Err(_) => ("unconfirmed", false),
+                        },
+                        () = killed_signal.notified() => ("terminated", true),
+                    };
+                    exit_gate.with(|g| g.exit_how = Some(how));
+                    confirmed
+                }),
+            })
+        }));
+        (core, Launched { rx, starts, killed })
+    }
+
+    impl Launched {
+        async fn next(&mut self) -> Result<CorePeer, &'static str> {
+            let peer = timeout(LONG, self.rx.recv()).await;
+            peer.ok().flatten().ok_or("no core start within the bound")
+        }
+
+        fn starts(&self) -> u32 {
+            self.starts.load(Ordering::SeqCst)
+        }
+
+        fn killed(&self) -> u32 {
+            self.killed.load(Ordering::SeqCst)
+        }
+    }
+
+    impl CorePeer {
+        async fn send(&mut self, v: &Value) -> Row {
+            let body = serde_json::to_vec(v).map_err(|_| "an unencodable frame")?;
+            let mut bytes = (body.len() as u32).to_be_bytes().to_vec();
+            bytes.extend_from_slice(&body);
+            match timeout(WAIT, self.to_gateway.write_all(&bytes)).await {
+                Ok(Ok(())) => Ok(()),
+                _ => Err("the relay input is closed"),
+            }
+        }
+
+        async fn hello(&mut self) -> Row {
+            self.send(&json!({"type": "hello", "relay_version": 1, "ipc_version": 2}))
+                .await
+        }
+
+        async fn started(&mut self) -> Row {
+            self.send(&json!({"type": "started"})).await
+        }
+
+        async fn call(&mut self, id: u64, server: &str, tool: &str, args: Value) -> Row {
+            self.send(
+                &json!({"type": "tool_call", "call_id": id, "server_id": server,
+                "tool_id": tool, "arguments": args}),
+            )
+            .await
+        }
+
+        async fn result_raw(&mut self, execution: Value) -> Row {
+            self.send(&json!({"type": "result", "execution": execution}))
+                .await
+        }
+
+        async fn result(&mut self, calls: Value) -> Row {
+            self.result_raw(completed(json!(null), json!([]), calls))
+                .await
+        }
+
+        /// The stand-in process exits, by the test's explicit confirmation.
+        fn confirm_exit(&mut self) {
+            if let Some(exit) = self.exit.take() {
+                let _ = exit.send(Exit::Confirmed);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------- the scripted recipient
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Hold {
+        Nothing,
+        /// The reply to the first tools/call is held until released.
+        FirstCall,
+        /// The reply to the first tools/list is held until released.
+        FirstList,
+    }
+
+    /// A 2025-11-25 recipient that records every line it receives and every reply it writes, and can hold one
+    /// reply. Its record is independent of the Gateway's counters.
+    struct Recipient {
+        hold: Hold,
+        lines: Mutex<Vec<Value>>,
+        answered: Mutex<Vec<Value>>,
+        held: Mutex<Option<Value>>,
+        release: Notify,
+        broken: AtomicBool,
+        tasks: Mutex<Vec<JoinHandle<()>>>,
+    }
+
+    fn recipient(hold: Hold) -> (Launch, Arc<Recipient>) {
+        let rec = Arc::new(Recipient {
+            hold,
+            lines: Mutex::default(),
+            answered: Mutex::default(),
+            held: Mutex::default(),
+            release: Notify::new(),
+            broken: AtomicBool::new(false),
+            tasks: Mutex::default(),
+        });
+        let shared = rec.clone();
+        let launch = Launch::Pipes(Box::new(move || {
+            let (ours, theirs) = duplex(4 * MIB);
+            let task = tokio::spawn(serve(shared.clone(), theirs));
+            shared.tasks.lock().unwrap().push(task);
+            let (r, w) = split(ours);
+            Ok::<Pipes, io::Error>((Box::new(r), Box::new(w)))
+        }));
+        (launch, rec)
+    }
+
+    fn catalog() -> Value {
+        json!([
+            {"name": "echo", "description": "Returns the arguments as JSON text and as structuredContent.",
+             "inputSchema": {"type": "object"}},
+            {"name": "fail", "description": "Returns a tool error.",
+             "inputSchema": {"type": "object", "additionalProperties": false}},
+            {"name": "slow", "description": "Answers after 7 seconds.",
+             "inputSchema": {"type": "object", "additionalProperties": false}}
+        ])
+    }
+
+    /// One newline-terminated line of at most LINE_CAP bytes; bytes of an unfinished line stay in buf, so a read
+    /// that another branch cut short loses nothing.
+    async fn read_line<R: AsyncBufRead + Unpin>(
+        reader: &mut R,
+        buf: &mut Vec<u8>,
+    ) -> Result<Option<Vec<u8>>, ()> {
+        loop {
+            let room = (LINE_CAP + 1).saturating_sub(buf.len()) as u64;
+            let n = (&mut *reader)
+                .take(room)
+                .read_until(b'\n', buf)
+                .await
+                .map_err(|_| ())?;
+            if buf.last() == Some(&b'\n') {
+                buf.pop();
+                return Ok(Some(std::mem::take(buf)));
+            }
+            if buf.len() > LINE_CAP {
+                return Err(());
+            }
+            if n == 0 {
+                return if buf.is_empty() { Ok(None) } else { Err(()) };
+            }
+        }
+    }
+
+    async fn write_reply(
+        rec: &Recipient,
+        w: &mut (impl AsyncWrite + Unpin),
+        reply: &Value,
+    ) -> bool {
+        let line = format!("{reply}\n");
+        let written = timeout(WAIT, w.write_all(line.as_bytes())).await;
+        if !matches!(written, Ok(Ok(()))) {
+            return false;
+        }
+        rec.answered.lock().unwrap().push(reply["id"].clone());
+        true
+    }
+
+    async fn serve(rec: Arc<Recipient>, stream: DuplexStream) {
+        let (r, mut w) = split(stream);
+        let mut reader = BufReader::new(r);
+        let mut buf = Vec::new();
+        let mut held_reply: Option<Value> = None;
+        let mut held_once = false;
+        loop {
+            let raw = tokio::select! {
+                () = rec.release.notified(), if held_reply.is_some() => {
+                    if let Some(reply) = held_reply.take()
+                        && !write_reply(&rec, &mut w, &reply).await
+                    {
+                        break;
+                    }
+                    continue;
+                }
+                line = timeout(IDLE, read_line(&mut reader, &mut buf)) => match line {
+                    Ok(Ok(Some(raw))) => raw,
+                    Ok(Err(())) => {
+                        rec.broken.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    _ => break,
+                },
+            };
+            let Ok(m) = serde_json::from_slice::<Value>(&raw) else {
+                rec.broken.store(true, Ordering::SeqCst);
+                break;
+            };
+            {
+                let mut lines = rec.lines.lock().unwrap();
+                if lines.len() >= TRACE_CAP {
+                    drop(lines);
+                    rec.broken.store(true, Ordering::SeqCst);
+                    break;
+                }
+                lines.push(m.clone());
+            }
+            let id = m["id"].clone();
+            let result = |v: Value| json!({"jsonrpc": "2.0", "id": id, "result": v});
+            let reply = match m["method"].as_str() {
+                Some("server/discover") => Some(json!({"jsonrpc": "2.0", "id": id,
+                    "error": {"code": -32601, "message": "Method not found"}})),
+                Some("initialize") => Some(result(json!({
+                    "protocolVersion": "2025-11-25", "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "scripted", "version": "1"}}))),
+                Some("tools/list") => Some(result(json!({"tools": catalog()}))),
+                Some("tools/call") => Some(result(match m["params"]["name"].as_str() {
+                    Some("echo") => json!({"content": [{"type": "text", "text": "echo"}],
+                        "structuredContent": m["params"]["arguments"]}),
+                    _ => json!({"content": [{"type": "text", "text": "ok"}]}),
+                })),
+                _ => None,
+            };
+            let Some(reply) = reply else { continue };
+            let hold_now = !held_once
+                && matches!(
+                    (rec.hold, m["method"].as_str()),
+                    (Hold::FirstCall, Some("tools/call")) | (Hold::FirstList, Some("tools/list"))
+                );
+            if hold_now {
+                held_once = true;
+                *rec.held.lock().unwrap() = Some(id);
+                held_reply = Some(reply);
+            } else if !write_reply(&rec, &mut w, &reply).await {
+                break;
+            }
+        }
+    }
+
+    impl Recipient {
+        fn lines(&self) -> Vec<Value> {
+            self.lines.lock().unwrap().clone()
+        }
+
+        fn of(&self, method: &str) -> Vec<Value> {
+            self.lines()
+                .into_iter()
+                .filter(|m| m["method"] == method)
+                .collect()
+        }
+
+        fn calls(&self) -> Vec<Value> {
+            self.of("tools/call")
+        }
+
+        fn lists(&self) -> usize {
+            self.of("tools/list").len()
+        }
+
+        /// The request ids of the cancellations it received.
+        fn cancels(&self) -> Vec<Value> {
+            self.of("notifications/cancelled")
+                .into_iter()
+                .map(|m| m["params"]["requestId"].clone())
+                .collect()
+        }
+
+        fn held_id(&self) -> Option<Value> {
+            self.held.lock().unwrap().clone()
+        }
+
+        fn answered(&self, id: &Value) -> bool {
+            self.answered.lock().unwrap().contains(id)
+        }
+
+        fn release(&self) {
+            self.release.notify_one();
+        }
+
+        fn sound(&self) -> bool {
+            !self.broken.load(Ordering::SeqCst)
+        }
+
+        fn take_tasks(&self) -> Vec<JoinHandle<()>> {
+            std::mem::take(&mut *self.tasks.lock().unwrap())
+        }
+    }
+
+    // ------------------------------------------------------------- waits, release and settlement
+
+    /// Waits, in bounded virtual time, until an observation holds.
+    async fn eventually(label: &'static str, within: Duration, cond: impl Fn() -> bool) -> Row {
+        let end = Instant::now() + within;
+        while !cond() {
+            need!(Instant::now() < end, label);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Ok(())
+    }
+
+    /// Every task has run as far as it can: the paused clock only moves when nothing else is ready. It orders no
+    /// positive evidence; it bounds the wait for a negative one.
+    async fn settle() {
+        for _ in 0..5 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    /// The gates of one row. Dropping it, on any return or unwind, lets every held write and flush run out.
+    struct Rig(Vec<Gate>);
+
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            self.0.iter().for_each(Gate::release);
+        }
+    }
+
+    async fn join_bounded(mut task: JoinHandle<()>) -> Row {
+        match timeout(WITHIN, &mut task).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) => Err("cleanup: a test actor panicked or was cancelled"),
+            Err(_) => {
+                task.abort();
+                match timeout(WITHIN, &mut task).await {
+                    Ok(_) => Err("cleanup: a test actor had to be aborted"),
+                    Err(_) => Err("cleanup: a test actor could not be stopped"),
+                }
+            }
+        }
+    }
+
+    /// The cleanup phase of a row, after its behavior was measured: release everything, then observe that the
+    /// adapter, the core output reader, the receiving peer and the recipient have actually ended.
+    async fn settle_row(rig: &Rig, rec: Option<&Recipient>) -> Row {
+        rig.0.iter().for_each(Gate::release);
+        if let Some(rec) = rec {
+            rec.release();
+        }
+        for gate in rig.0.iter().filter(|g| g.started()) {
+            eventually("cleanup: the adapter did not settle", WITHIN, || {
+                gate.with(|s| s.dropped)
+            })
+            .await?;
+            eventually(
+                "cleanup: the core output reader did not settle",
+                WITHIN,
+                || gate.with(|s| s.reader_dropped),
+            )
+            .await?;
+            if let Some(task) = gate.with(|s| s.rx_task.take()) {
+                join_bounded(task).await?;
+            }
+        }
+        if let Some(rec) = rec {
+            for task in rec.take_tasks() {
+                join_bounded(task).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The receiving peer found nothing wrong, has everything the adapter accepted, and the recipient's record is
+    /// sound.
+    async fn sound(gate: &Gate, rec: &Recipient) -> Row {
+        eventually(
+            "the receiving peer did not catch up with the adapter",
+            WITHIN,
+            || gate.received_all(),
+        )
+        .await?;
+        need!(
+            gate.rx_fault().is_none(),
+            "the receiving peer rejected a frame"
+        );
+        need!(rec.sound(), "the recipient's record is broken");
+        Ok(())
+    }
+
+    fn error_code(r: &Value) -> Option<&str> {
+        r["result"]["structuredContent"]["codemode"]["error"].as_str()
+    }
+
+    fn echo_args() -> Value {
+        json!({"message": "synthetic"})
+    }
+
+    // ------------------------------------------------------------- the expected ledger, from the recipient's record
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum First {
+        Tool,
+        Discovery,
+    }
+
+    impl First {
+        fn index(self) -> usize {
+            usize::from(self == First::Discovery)
+        }
+
+        async fn call(self, core: &mut CorePeer, id: u64) -> Row {
+            match self {
+                First::Tool => core.call(id, "synth", "echo", echo_args()).await,
+                First::Discovery => {
+                    core.call(id, "__codemode__", "search_tools", json!({"query": "o"}))
+                        .await
+                }
+            }
+        }
+
+        /// The recipient's first request of this kind.
+        fn request(self, rec: &Recipient) -> Option<Value> {
+            match self {
+                First::Tool => rec.calls().first().cloned(),
+                First::Discovery => rec.of("tools/list").first().cloned(),
+            }
+        }
+
+        /// The ledger entry of the first relayed call (id 0), from what the recipient itself recorded: a tool
+        /// call's downstream state follows whether the recipient wrote its reply, a discovery call carries the list
+        /// count and no tool state.
+        fn entry(self, rec: &Recipient, core_state: &str) -> Value {
+            match self {
+                First::Tool => tool_entry(rec, 0, 0, core_state),
+                First::Discovery => json!({"call_id": 0, "state": core_state, "route": "discovery",
+                    "server_id": "__codemode__", "tool_id": "search_tools",
+                    "metadata_sends": rec.lists(), "tool_sends": 0}),
+            }
+        }
+    }
+
+    /// The nth tools/call line the recipient received, as relayed call id.
+    fn tool_entry(rec: &Recipient, n: usize, call_id: u64, core_state: &str) -> Value {
+        let Some(line) = rec.calls().get(n).cloned() else {
+            return Value::Null;
+        };
+        let state = if rec.answered(&line["id"]) {
+            "response_received"
+        } else {
+            "outcome_unknown"
+        };
+        json!({"call_id": call_id, "state": core_state, "route": "tool", "server_id": "synth",
+            "tool_id": "echo", "metadata_sends": 0, "tool_sends": 1, "downstream_state": state})
+    }
+
+    /// A call the core reported but the Gateway never opened: no ledger entry, no sends.
+    fn none_entry(call_id: u64, core_state: &str) -> Value {
+        json!({"call_id": call_id, "state": core_state, "route": "none",
+            "metadata_sends": 0, "tool_sends": 0})
+    }
+
+    /// The first result, checked against what the recipient said (not against the core's own account).
+    fn check_result(first: First, body: &[u8]) -> Row {
+        let v: Value = serde_json::from_slice(body).map_err(|_| "the result is not JSON")?;
+        let result = &v["outcome"]["result"];
+        need!(
+            v["outcome"]["status"] == "response_received",
+            "the result is not a received reply"
+        );
+        need!(
+            result["isError"] != true && v["outcome"].get("error").is_none(),
+            "the result is an error form"
+        );
+        match first {
+            First::Tool => {
+                need!(
+                    result["structuredContent"] == echo_args(),
+                    "the tool result lost the recipient's answer"
+                );
+                need!(
+                    result["content"][0]["text"] == "echo",
+                    "the tool result lost the recipient's content block"
+                );
+            }
+            First::Discovery => {
+                // Stated independently of the Gateway: only echo is authorized, its description is the
+                // recipient's own text, "o" matches it, and a page of one has no next cursor.
+                need!(
+                    result["structuredContent"] == found(),
+                    "the discovery result is not the fixed authorized projection"
+                );
+                let text: Option<Value> = result["content"][0]["text"]
+                    .as_str()
+                    .and_then(|t| serde_json::from_str(t).ok());
+                need!(
+                    text == Some(found()),
+                    "the discovery text block differs from its structured content"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// The search for "o" over the one authorized tool of these policies.
+    fn found() -> Value {
+        json!({"items": [{"server_id": "synth", "tool_id": "echo",
+            "description": "Returns the arguments as JSON text and as structuredContent."}]})
+    }
+
+    /// The first result of a cell, for each kind of first call, as the receiving peer got it in the positive row.
+    #[derive(Default)]
+    struct Refs(Mutex<[Option<Vec<u8>>; 2]>);
+
+    impl Refs {
+        fn put(&self, first: First, frame: Vec<u8>) {
+            self.0.lock().unwrap()[first.index()] = Some(frame);
+        }
+
+        fn get(&self, first: First) -> Option<Vec<u8>> {
+            self.0.lock().unwrap()[first.index()].clone()
+        }
+    }
+
+    // ------------------------------------------------------------- rows through the Host route
+
+    async fn session_row<F, Fut>(
+        cfg: &Configuration,
+        rev: Rev,
+        recipient: Launch,
+        core: CoreLaunch,
+        script: F,
+    ) -> Row
+    where
+        F: FnOnce(Wire) -> Fut,
+        Fut: Future<Output = Row>,
+    {
+        let registration = cfg.registration("session").unwrap();
+        let profile = *cfg.profile("session").unwrap();
+        let slot: Arc<Mutex<Row>> = Arc::new(Mutex::new(Err("the script did not finish")));
+        let put = slot.clone();
+        let _ = session(
+            &registration,
+            "session",
+            profile,
+            rev,
+            recipient,
+            core,
+            |w| async move {
+                *put.lock().unwrap() = script(w).await;
+            },
+        )
+        .await;
+        *slot.lock().unwrap()
+    }
+
+    /// Premise (holds on the unchanged draft): the receiving peer holds a complete, valid first result while the
+    /// flush of that frame is still held; only then does the peer issue the next call. It is dispatched once and
+    /// the frames stay whole, in order and unchanged.
+    async fn legit_row(cfg: &Configuration, rev: Rev, first: First, refs: &Arc<Refs>) -> Report {
+        let gate = Gate::default();
+        gate.open();
+        let rig = Rig(vec![gate.clone()]);
+        let (core, mut cores) = launch(vec![gate.clone()]);
+        let (recipient, rec) = recipient(Hold::Nothing);
+        let (g, r, refs) = (gate.clone(), rec.clone(), refs.clone());
+        let policy = session_row(cfg, rev, recipient, core, |mut w| async move {
+            w.ready().await;
+            w.start_call("run_code", json!({"code": "1+1"})).await;
+            let mut core = cores.next().await?;
+            core.hello().await?;
+            eventually("run received and flushed", WITHIN, || {
+                g.tags() == (want(&["run"]), 0) && g.flushed() >= 1
+            })
+            .await?;
+            g.hold_flush(true);
+            core.started().await?;
+            first.call(&mut core, 0).await?;
+            eventually("the peer received the whole first result", WITHIN, || {
+                g.tags() == (want(&["run", "tool_result:0"]), 0) && g.flush_polls() >= 2
+            })
+            .await?;
+            need!(g.flushed() == 1, "the held flush completed on its own");
+            let res0 = g.frame(1).ok_or("the first result is missing")?;
+            check_result(first, &res0)?;
+            refs.put(first, res0.clone());
+            core.call(1, "synth", "echo", echo_args()).await?;
+            let calls = 1 + usize::from(first == First::Tool);
+            eventually(
+                "the next call reached the recipient while the flush is held",
+                WITHIN,
+                || r.calls().len() == calls,
+            )
+            .await?;
+            need!(g.flushed() == 1, "the held flush completed on its own");
+            g.hold_flush(false);
+            eventually("both results received in order", WITHIN, || {
+                g.tags() == (want(&["run", "tool_result:0", "tool_result:1"]), 0)
+            })
+            .await?;
+            need!(
+                g.frame(1).as_ref() == Some(&res0),
+                "the first result changed"
+            );
+            let res1 = g.frame(2).ok_or("the second result is missing")?;
+            check_result(First::Tool, &res1)?;
+            sound(&g, &r).await?;
+            core.result(json!([
+                call_entry(0, "response_received"),
+                call_entry(1, "response_received")
+            ]))
+            .await?;
+            core.confirm_exit();
+            let answer = w.recv_within(LONG).await.ok_or("no Host answer")?;
+            need!(ok_h(&answer), "the run did not complete");
+            let second = tool_entry(
+                &r,
+                usize::from(first == First::Tool),
+                1,
+                "response_received",
+            );
+            let calls = &codemode(&answer)["run"]["calls"];
+            need!(
+                *calls == json!([first.entry(&r, "response_received"), second]),
+                "the ledger does not match the recipient's record"
+            );
+            Ok(())
+        })
+        .await;
+        let cleanup = settle_row(&rig, Some(&rec)).await;
+        Report { policy, cleanup }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Point {
+        /// The second call arrives while the first request is received by the recipient and its reply is held.
+        Pending,
+        /// The first result is queued behind the pending flush of the run frame: no poll yet.
+        Queued,
+        /// The first poll of the first result answered pending: zero bytes handed off.
+        ZeroPoll,
+        /// One byte of the first result is handed off, then pending.
+        Prefix,
+        /// All but its last byte is handed off, then pending.
+        Short,
+    }
+
+    /// A second increasing-ID call before the first result is fully handed off is a relay violation: no second
+    /// dispatch, the first result finished unchanged when it was partly out (else discarded), and one violation
+    /// cancel behind it.
+    async fn order_row(
+        cfg: &Configuration,
+        rev: Rev,
+        point: Point,
+        first: First,
+        refs: &Arc<Refs>,
+    ) -> Report {
+        let gate = Gate::default();
+        match point {
+            Point::Pending => gate.open(),
+            Point::Queued => {
+                gate.push(&[Take::All]);
+                gate.hold_flush(true);
+            }
+            Point::ZeroPoll => gate.push(&[Take::All]),
+            Point::Prefix => gate.push(&[Take::All, Take::Bytes(1)]),
+            Point::Short => gate.push(&[Take::All, Take::AllButOne]),
+        }
+        let hold = match (point, first) {
+            (Point::Pending, First::Tool) => Hold::FirstCall,
+            (Point::Pending, First::Discovery) => Hold::FirstList,
+            _ => Hold::Nothing,
+        };
+        let rig = Rig(vec![gate.clone()]);
+        let (core, mut cores) = launch(vec![gate.clone()]);
+        let (recipient, rec) = recipient(hold);
+        let (g, r, refs) = (gate.clone(), rec.clone(), refs.clone());
+        let policy = session_row(cfg, rev, recipient, core, |mut w| async move {
+            let reference = refs.get(first);
+            if point != Point::Pending {
+                need!(
+                    reference.is_some(),
+                    "premise: no reference result in this cell"
+                );
+            }
+            let full = reference.as_ref().map(|b| 4 + b.len());
+            w.ready().await;
+            w.start_call("run_code", json!({"code": "1+1"})).await;
+            let mut core = cores.next().await?;
+            core.hello().await?;
+            eventually("run received", WITHIN, || {
+                g.tags().0.first().is_some_and(|t| t == "run")
+            })
+            .await?;
+            core.started().await?;
+            first.call(&mut core, 0).await?;
+            eventually("the first request reached the recipient", WITHIN, || {
+                first.request(&r).is_some()
+            })
+            .await?;
+            let id = first
+                .request(&r)
+                .map(|m| m["id"].clone())
+                .ok_or("the first request is missing")?;
+            if point == Point::Pending {
+                need!(
+                    r.held_id().as_ref() == Some(&id),
+                    "premise: the first reply is not held"
+                );
+                need!(!r.answered(&id), "premise: the held reply was sent");
+            } else {
+                eventually("the first reply was written", WITHIN, || r.answered(&id)).await?;
+            }
+            match point {
+                Point::Pending => {}
+                Point::Queued => {
+                    settle().await;
+                    need!(
+                        g.polls() == 1 && g.flush_polls() >= 1,
+                        "premise: the result was polled behind the held flush"
+                    );
+                }
+                Point::ZeroPoll => {
+                    eventually("the first result was polled", WITHIN, || g.polls() >= 2).await?;
+                    need!(
+                        g.poll_len(1) == full && g.tags() == (want(&["run"]), 0),
+                        "premise: the first result is not pending at zero bytes"
+                    );
+                }
+                Point::Prefix => {
+                    eventually("a prefix of the first result", WITHIN, || {
+                        g.tags() == (want(&["run"]), 1)
+                    })
+                    .await?;
+                    need!(
+                        g.poll_len(1) == full,
+                        "premise: the polled frame is not the first result"
+                    );
+                }
+                Point::Short => {
+                    let short = full.map_or(0, |n| n - 1);
+                    eventually("all but the last byte of the first result", WITHIN, || {
+                        g.tags() == (want(&["run"]), short)
+                    })
+                    .await?;
+                    need!(
+                        g.poll_len(1) == full,
+                        "premise: the polled frame is not the first result"
+                    );
+                }
+            }
+            core.call(1, "synth", "echo", echo_args()).await?;
+            settle().await;
+            let tool_calls = usize::from(first == First::Tool);
+            need!(
+                r.calls().len() == tool_calls,
+                "a second call was dispatched"
+            );
+            if point == Point::Pending {
+                need!(r.held_id().as_ref() == Some(&id), "the held reply changed");
+                if first == First::Tool {
+                    eventually("the owed cancellation", WITHIN, || !r.cancels().is_empty()).await?;
+                    settle().await;
+                    need!(
+                        r.cancels() == [id.clone()],
+                        "the cancellation is not exactly the first request's"
+                    );
+                }
+            } else {
+                need!(
+                    r.cancels().is_empty(),
+                    "a cancellation followed an answered request"
+                );
+            }
+            g.release();
+            let expected: &[&str] = match point {
+                Point::Prefix | Point::Short => &["run", "tool_result:0", "cancel:violation"],
+                _ => &["run", "cancel:violation"],
+            };
+            eventually("the violation cancel", WITHIN, || {
+                g.tags().0.last().is_some_and(|t| t == "cancel:violation")
+            })
+            .await?;
+            settle().await;
+            need!(
+                g.tags() == (want(expected), 0),
+                "frames after the violation are out of order"
+            );
+            if matches!(point, Point::Prefix | Point::Short) {
+                need!(
+                    g.frame(1) == reference,
+                    "the first result changed across its partial publication"
+                );
+            }
+            sound(&g, &r).await?;
+            core.result(json!([
+                call_entry(0, "cancel_requested"),
+                call_entry(1, "not_dispatched")
+            ]))
+            .await?;
+            core.confirm_exit();
+            let answer = w.recv_within(LONG).await.ok_or("no Host answer")?;
+            need!(
+                error_code(&answer) == Some("VerificationFailed"),
+                "the run did not end as a violation"
+            );
+            let calls = &codemode(&answer)["run"]["calls"];
+            need!(
+                *calls
+                    == json!([
+                        first.entry(&r, "cancel_requested"),
+                        none_entry(1, "not_dispatched")
+                    ]),
+                "the ledger does not match the recipient's record"
+            );
+            Ok(())
+        })
+        .await;
+        let cleanup = settle_row(&rig, Some(&rec)).await;
+        Report { policy, cleanup }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Term {
+        /// The first result is fully handed off and its flush held.
+        Complete,
+        /// One byte of the first result is out.
+        Prefix,
+        /// The first result was polled once and is pending at zero bytes.
+        ZeroPoll,
+    }
+
+    /// Premise: a terminal core result with no second call is the run's normal result however much of the first
+    /// result is out, and the Gateway's ledger keeps the first call's real downstream state. After the Host answer,
+    /// the held phase checks no progress; the challenge phase then makes the adapter willing and requires zero later
+    /// bytes, frames or cancels and a closed relay input. Expected to fail on the unchanged draft for Prefix and
+    /// ZeroPoll (the detached writer finishes the frame once it can progress).
+    async fn terminal_row(
+        cfg: &Configuration,
+        rev: Rev,
+        term: Term,
+        first: First,
+        refs: &Arc<Refs>,
+    ) -> Report {
+        let gate = Gate::default();
+        match term {
+            Term::Complete => {
+                gate.open();
+            }
+            Term::Prefix => gate.push(&[Take::All, Take::Bytes(1)]),
+            Term::ZeroPoll => gate.push(&[Take::All]),
+        }
+        let rig = Rig(vec![gate.clone()]);
+        let (core, mut cores) = launch(vec![gate.clone()]);
+        let (recipient, rec) = recipient(Hold::Nothing);
+        let (g, r, refs) = (gate.clone(), rec.clone(), refs.clone());
+        let policy = session_row(cfg, rev, recipient, core, |mut w| async move {
+            let reference = refs
+                .get(first)
+                .ok_or("premise: no reference result in this cell")?;
+            let full = 4 + reference.len();
+            w.ready().await;
+            w.start_call("run_code", json!({"code": "1+1"})).await;
+            let mut core = cores.next().await?;
+            core.hello().await?;
+            eventually("run received and flushed", WITHIN, || {
+                g.tags().0.first().is_some_and(|t| t == "run")
+            })
+            .await?;
+            if matches!(term, Term::Complete) {
+                eventually("run flushed", WITHIN, || g.flushed() >= 1).await?;
+                g.hold_flush(true);
+            }
+            core.started().await?;
+            first.call(&mut core, 0).await?;
+            let (frames, partial): (&[&str], usize) = match term {
+                Term::Complete => (&["run", "tool_result:0"], 0),
+                Term::Prefix => (&["run"], 1),
+                Term::ZeroPoll => (&["run"], 0),
+            };
+            eventually(
+                "the first result is at the adapter as scripted",
+                WITHIN,
+                || {
+                    g.tags() == (want(frames), partial)
+                        && (!matches!(term, Term::ZeroPoll) || g.polls() >= 2)
+                },
+            )
+            .await?;
+            need!(
+                g.poll_len(1) == Some(full),
+                "premise: the polled frame is not the first result"
+            );
+            // Active, held pre-terminal observation: the adapter is still the live owner of its input.
+            need!(
+                !g.closed(),
+                "the relay input was closed while the run was live"
+            );
+            core.result(json!([call_entry(0, "response_received")]))
+                .await?;
+            core.confirm_exit();
+            let answer = w.recv_within(LONG).await.ok_or("no Host answer")?;
+            need!(
+                ok_h(&answer),
+                "the terminal result was not the run's result"
+            );
+            settle().await;
+            // Held phase: no progress while the adapter stays unwilling.
+            need!(
+                g.tags() == (want(frames), partial),
+                "bytes or frames followed the terminal result"
+            );
+            if matches!(term, Term::Complete) {
+                need!(
+                    g.frame(1).as_ref() == Some(&reference),
+                    "the first result changed"
+                );
+            }
+            sound(&g, &r).await?;
+            let calls = &codemode(&answer)["run"]["calls"];
+            need!(
+                *calls == json!([first.entry(&r, "response_received")]),
+                "the ledger does not match the recipient's record"
+            );
+            // Challenge phase, still the measured policy: the adapter becomes willing and flushes may finish.
+            // R6 after a terminal result: the run ends, so nothing more is handed off (zero later bytes, no later
+            // frame, no cancel spliced behind any frame or prefix), the relay input is closed, and the first
+            // result stays what it was when the result arrived. The remainder of an accepted prefix is a
+            // separate observation with its own label.
+            let offset = g.adapter_len();
+            let held: Vec<Option<Vec<u8>>> = (0..frames.len()).map(|n| g.frame(n)).collect();
+            g.release();
+            settle().await;
+            let now = g.tags();
+            let completed_prefix = matches!(term, Term::Prefix)
+                && now == (want(&["run", "tool_result:0"]), 0)
+                && g.adapter_len() == offset - partial + full;
+            need!(
+                !completed_prefix,
+                "the outstanding first-result prefix was completed after the terminal result"
+            );
+            need!(
+                !matches!(term, Term::ZeroPoll) || now != (want(&["run", "tool_result:0"]), 0),
+                "a zero-handoff first result was published after the terminal result"
+            );
+            need!(
+                now == (want(frames), partial) && g.adapter_len() == offset,
+                "a later byte, frame or cancel was handed off after the terminal result"
+            );
+            eventually(
+                "the relay input was not closed after the terminal result",
+                WITHIN,
+                || g.closed(),
+            )
+            .await?;
+            // The same invariant through the original adapter's settlement: its drop is observed, the receiver
+            // has caught up, and the offset, the frames and the partial length are still exactly what they were.
+            eventually(
+                "the original adapter did not settle after the terminal result",
+                WITHIN,
+                || g.dropped(),
+            )
+            .await?;
+            sound(&g, &r).await?;
+            let settled: Vec<Option<Vec<u8>>> = (0..frames.len()).map(|n| g.frame(n)).collect();
+            need!(
+                g.tags() == (want(frames), partial) && g.adapter_len() == offset,
+                "a byte, frame or cancel was handed off while the input closed"
+            );
+            need!(
+                settled == held,
+                "an accepted frame changed across the adapter's settlement"
+            );
+            need!(
+                g.frame(1).as_ref().is_none_or(|f| *f == reference),
+                "the first result changed"
+            );
+            Ok(())
+        })
+        .await;
+        let cleanup = settle_row(&rig, Some(&rec)).await;
+        Report { policy, cleanup }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Early {
+        /// started and a call before any byte of run is handed off (pre-run).
+        Zero,
+        /// started and a call after one byte of run is handed off (active, partial).
+        Prefix,
+        /// started and a call after the whole run is handed off (premise).
+        Full,
+    }
+
+    async fn early_row(cfg: &Configuration, rev: Rev, early: Early) -> Report {
+        let gate = Gate::default();
+        match early {
+            Early::Zero => {}
+            Early::Prefix => gate.push(&[Take::Bytes(1)]),
+            Early::Full => gate.open(),
+        }
+        let rig = Rig(vec![gate.clone()]);
+        let (core, mut cores) = launch(vec![gate.clone()]);
+        let (recipient, rec) = recipient(Hold::Nothing);
+        let (g, r) = (gate.clone(), rec.clone());
+        let policy = session_row(cfg, rev, recipient, core, |mut w| async move {
+            w.ready().await;
+            w.start_call("run_code", json!({"code": "1+1"})).await;
+            let mut core = cores.next().await?;
+            core.hello().await?;
+            eventually("run polled", WITHIN, || g.polls() >= 1).await?;
+            core.started().await?;
+            core.call(0, "synth", "echo", echo_args()).await?;
+            settle().await;
+            match early {
+                Early::Zero => {
+                    need!(
+                        r.calls().is_empty(),
+                        "a call was dispatched before the run was handed off"
+                    );
+                    eventually("the core was terminated at once", WITHIN, || {
+                        cores.killed() == 1
+                    })
+                    .await?;
+                    g.release();
+                    settle().await;
+                    need!(
+                        g.adapter_len() == 0 && g.tags() == (Vec::new(), 0),
+                        "run bytes were handed off after the pre-run fault"
+                    );
+                    let answer = w.recv_within(LONG).await.ok_or("no Host answer")?;
+                    need!(
+                        error_code(&answer) == Some("VerificationFailed"),
+                        "the pre-run fault was not VerificationFailed"
+                    );
+                }
+                Early::Prefix => {
+                    need!(
+                        r.calls().is_empty(),
+                        "a call was dispatched before the run was fully handed off"
+                    );
+                    g.release();
+                    settle().await;
+                    need!(
+                        g.tags() == (Vec::new(), 1),
+                        "the remainder of run was handed off after the violation"
+                    );
+                    need!(g.closed(), "the relay input was not closed");
+                    core.result(json!([])).await?;
+                    core.confirm_exit();
+                    let answer = w.recv_within(LONG).await.ok_or("no Host answer")?;
+                    need!(
+                        error_code(&answer) == Some("VerificationFailed"),
+                        "the early frame was not a violation"
+                    );
+                }
+                Early::Full => {
+                    eventually("the call after a full handoff", WITHIN, || {
+                        r.calls().len() == 1
+                    })
+                    .await?;
+                    core.result(json!([call_entry(0, "response_received")]))
+                        .await?;
+                    core.confirm_exit();
+                    let answer = w.recv_within(LONG).await.ok_or("no Host answer")?;
+                    need!(ok_h(&answer), "the run did not complete");
+                }
+            }
+            sound(&g, &r).await?;
+            Ok(())
+        })
+        .await;
+        let cleanup = settle_row(&rig, Some(&rec)).await;
+        Report { policy, cleanup }
+    }
+
+    /// A run that ends while its adapter's flush is still pending leaves the writer unsettled; a later start must
+    /// be refused before any core is created, not accumulate another owner.
+    async fn lifetime_row(cfg: &Configuration, rev: Rev) -> Report {
+        let (first, second) = (Gate::default(), Gate::default());
+        first.push(&[Take::All]);
+        first.hold_flush(true);
+        second.open();
+        let rig = Rig(vec![first.clone(), second.clone()]);
+        let (core, mut cores) = launch(vec![first.clone(), second]);
+        let (recipient, rec) = recipient(Hold::Nothing);
+        let (f, r) = (first.clone(), rec.clone());
+        let policy = session_row(cfg, rev, recipient, core, |mut w| async move {
+            w.ready().await;
+            w.start_call("run_code", json!({"code": "1+1"})).await;
+            let mut one = cores.next().await?;
+            one.hello().await?;
+            eventually("run received, flush pending", WITHIN, || {
+                f.tags() == (want(&["run"]), 0) && f.flush_polls() >= 1
+            })
+            .await?;
+            one.started().await?;
+            one.result(json!([])).await?;
+            one.confirm_exit();
+            let answer = w.recv_within(LONG).await.ok_or("no Host answer")?;
+            need!(ok_h(&answer), "the first run did not complete");
+            // The first adapter is still inside its flush; the second request must not start another core.
+            let answer = w.call("run_code", json!({"code": "1+1"})).await;
+            need!(
+                cores.starts() == 1,
+                "a core started while the earlier adapter was unsettled"
+            );
+            need!(
+                error_code(&answer) == Some("VerificationFailed"),
+                "the refused start was not VerificationFailed"
+            );
+            need!(
+                f.rx_fault().is_none() && r.sound(),
+                "a peer or the recipient found a fault"
+            );
+            Ok(())
+        })
+        .await;
+        let cleanup = settle_row(&rig, Some(&rec)).await;
+        Report { policy, cleanup }
+    }
+
+    // ------------------------------------------------------------- rows over the run itself
+
+    /// One run driven by the public run entry with the test's own stop, so the stop lands at an exact edge. The
+    /// run's real result is kept and checked; a panic, a cancellation or a timeout is a failure of its own.
+    struct Direct {
+        ctl: Arc<RunCtl>,
+        task: Option<JoinHandle<Value>>,
+        /// The run's own clock origin: no time passes between this and the task's first poll.
+        t0: Instant,
+    }
+
+    impl Drop for Direct {
+        fn drop(&mut self) {
+            if let Some(task) = &self.task {
+                task.abort();
+            }
+        }
+    }
+
+    impl Direct {
+        fn start(
+            cfg: &Configuration,
+            core: CoreLaunch,
+            modern: bool,
+            before: impl FnOnce(&RunCtl),
+        ) -> (Self, Arc<Recipient>) {
+            let (recipient, rec) = recipient(Hold::Nothing);
+            (Self::start_peer(cfg, core, modern, recipient, before), rec)
+        }
+
+        /// [`Self::start`] over a recipient the caller built (a scripted peer of either downstream revision).
+        fn start_peer(
+            cfg: &Configuration,
+            core: CoreLaunch,
+            modern: bool,
+            recipient: Launch,
+            before: impl FnOnce(&RunCtl),
+        ) -> Self {
+            let registration = cfg.registration("session").unwrap();
+            let principal = Principal {
+                mode: Mode::G,
+                host: Host::Codex,
+            };
+            let env = Env {
+                downstream: Arc::new(Downstream::new(
+                    registration.clone(),
+                    principal,
+                    Arc::new(FakeJob(Ok(()))),
+                    recipient,
+                )),
+                registration,
+                principal,
+                core: Arc::new(core),
+            };
+            let ctl = Arc::new(RunCtl::default());
+            before(&ctl);
+            let run_ctl = ctl.clone();
+            let t0 = Instant::now();
+            let task = tokio::spawn(async move {
+                let result = run::run(env, "1+1".into(), None, modern, json!(1), run_ctl).await;
+                serde_json::to_value(&result).unwrap_or(Value::Null)
+            });
+            Self {
+                ctl,
+                task: Some(task),
+                t0,
+            }
+        }
+
+        /// The run's real result, by the deadline: a timeout, a panic and a cancelled task are told apart.
+        async fn join(&mut self, deadline: Instant) -> Result<Value, &'static str> {
+            let Some(task) = self.task.as_mut() else {
+                return Err("the run was already joined");
+            };
+            match timeout_at(deadline, task).await {
+                Err(_) => Err("the run did not end within the bound"),
+                Ok(Err(e)) => {
+                    self.task = None;
+                    Err(if e.is_panic() {
+                        "the run panicked"
+                    } else {
+                        "the run task was cancelled"
+                    })
+                }
+                Ok(Ok(result)) => {
+                    self.task = None;
+                    Ok(result)
+                }
+            }
+        }
+
+        /// A run that did not end is aborted, and the abort is observed.
+        async fn dispose(&mut self) -> Row {
+            let Some(mut task) = self.task.take() else {
+                return Ok(());
+            };
+            task.abort();
+            match timeout(WITHIN, &mut task).await {
+                Ok(_) => Ok(()),
+                Err(_) => Err("cleanup: the run task could not be stopped"),
+            }
+        }
+    }
+
+    fn gateway_code(v: &Value) -> Option<&str> {
+        v["structuredContent"]["codemode"]["error"].as_str()
+    }
+
+    /// The Host envelope of the run's result follows its revision: a 2026-07-28 result says it is complete.
+    fn envelope(v: &Value, modern: bool) -> bool {
+        if modern {
+            v["resultType"] == "complete"
+        } else {
+            v.get("resultType").is_none()
+        }
+    }
+
+    /// The result is the failure form with this code, in the right envelope. A result with a run object is checked
+    /// by the caller.
+    fn failed_with(v: &Value, code: &str, modern: bool) -> bool {
+        v["isError"] == true && gateway_code(v) == Some(code) && envelope(v, modern)
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Why {
+        User,
+        Shutdown,
+        Expiry,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Case {
+        /// The stop is recorded before the run starts: zero creates.
+        BeforeStart,
+        /// A deliberately delayed positive: the first poll stays pending, then the whole run frame arrives.
+        Delayed,
+        /// A stop or the preparation deadline with zero bytes of run handed off: the frame is discarded for good.
+        Zero(Why),
+        /// A stop after n bytes of run: the remainder is withheld and the input closed.
+        Prefix(Stop, usize),
+        /// A stop after the whole run frame, flush pending: the flush completes, then one cancel.
+        Full(Stop),
+        /// The adapter fails after a prefix: closure and the original backstop.
+        Broken,
+    }
+
+    async fn direct_row(cfg: &Configuration, modern: bool, case: Case) -> Report {
+        let gate = Gate::default();
+        match case {
+            Case::Prefix(_, n) => gate.push(&[Take::Bytes(n)]),
+            Case::Full(_) => {
+                // Writes are willing from the start; only the flush of the run frame is held, so any cancel poll or
+                // handoff before that flush settles is the writer's own ordering, not the adapter's refusal.
+                gate.open();
+                gate.hold_flush(true);
+            }
+            Case::Broken => gate.push(&[Take::Bytes(1), Take::Fail]),
+            _ => {}
+        }
+        let rig = Rig(vec![gate.clone()]);
+        let (core, cores) = launch(vec![gate.clone()]);
+        let (mut d, rec) = Direct::start(cfg, core, modern, |ctl| {
+            if matches!(case, Case::BeforeStart) {
+                ctl.stop(Stop::User);
+            }
+        });
+        let policy = direct_body(&mut d, cores, &gate, case, modern).await;
+        let ended = d.dispose().await;
+        let cleanup = match ended {
+            Ok(()) => settle_row(&rig, Some(&rec)).await,
+            Err(why) => Err(why),
+        };
+        Report { policy, cleanup }
+    }
+
+    async fn direct_body(
+        d: &mut Direct,
+        mut cores: Launched,
+        gate: &Gate,
+        case: Case,
+        modern: bool,
+    ) -> Row {
+        let t0 = d.t0;
+        if matches!(case, Case::BeforeStart) {
+            let r = d.join(Instant::now() + WITHIN).await?;
+            need!(
+                failed_with(&r, "VerificationFailed", modern),
+                "the stopped run did not end as a refused start"
+            );
+            need!(
+                cores.starts() == 0 && gate.adapter_len() == 0,
+                "a stop before the start still created a core"
+            );
+            return Ok(());
+        }
+        let mut core = cores.next().await?;
+        core.hello().await?;
+        eventually("run polled", WITHIN, || gate.polls() >= 1).await?;
+        match case {
+            Case::BeforeStart => {}
+            Case::Delayed => {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                need!(gate.adapter_len() == 0, "premise: bytes before the release");
+                gate.open();
+                eventually("run after the delay", WITHIN, || {
+                    gate.tags() == (want(&["run"]), 0)
+                })
+                .await?;
+                core.result(json!([])).await?;
+                core.confirm_exit();
+                let r = d.join(Instant::now() + WITHIN).await?;
+                let run = &r["structuredContent"]["codemode"]["run"];
+                need!(
+                    r["isError"] != true
+                        && envelope(&r, modern)
+                        && run["status"] == "completed"
+                        && run["calls"] == json!([]),
+                    "the delayed run did not end as a completed run"
+                );
+            }
+            Case::Zero(why) => {
+                match why {
+                    Why::User => d.ctl.stop(Stop::User),
+                    Why::Shutdown => d.ctl.stop(Stop::Shutdown),
+                    Why::Expiry => {
+                        tokio::time::sleep(PREPARATION + Duration::from_secs(1)).await;
+                    }
+                }
+                settle().await;
+                eventually(
+                    "the core was terminated after the pre-run stop",
+                    WITHIN,
+                    || cores.killed() == 1,
+                )
+                .await?;
+                gate.release();
+                settle().await;
+                need!(
+                    gate.adapter_len() == 0 && gate.tags() == (Vec::new(), 0),
+                    "run bytes were handed off after the pre-run stop"
+                );
+                let r = d.join(Instant::now() + WITHIN).await?;
+                // A stop in the pre-run phase ends as the hello-phase stop does; an expiry is a pre-run failure.
+                let code = if matches!(why, Why::Expiry) {
+                    "VerificationFailed"
+                } else {
+                    "Cancelled"
+                };
+                need!(
+                    failed_with(&r, code, modern)
+                        && r["structuredContent"]["codemode"].get("run").is_none(),
+                    "the pre-run stop did not end as its pre-run outcome"
+                );
+            }
+            Case::Prefix(stop, n) => {
+                eventually("the prefix was handed off", WITHIN, || {
+                    gate.tags() == (Vec::new(), n)
+                })
+                .await?;
+                d.ctl.stop(stop);
+                settle().await;
+                gate.release();
+                settle().await;
+                need!(
+                    gate.adapter_len() == n && gate.tags() == (Vec::new(), n),
+                    "the remainder of run was handed off after the stop"
+                );
+                need!(gate.closed(), "the relay input was not closed");
+                backstop_row(d, &cores, gate, t0, modern).await?;
+            }
+            Case::Full(stop) => {
+                eventually("run handed off, flush pending", WITHIN, || {
+                    gate.tags() == (want(&["run"]), 0) && gate.flush_polls() >= 1
+                })
+                .await?;
+                let run_frame = gate.frame(0).ok_or("the run frame is missing")?;
+                let handed = gate.adapter_len();
+                let (polls, flush_polls) = (gate.polls(), gate.flush_polls());
+                d.ctl.stop(stop);
+                // The writer's own registration of the stop: its pending flush is woken and polled again. A settle
+                // delay alone proves nothing, so this wait is bounded and causal.
+                eventually(
+                    "the writer did not register the stop at its pending flush",
+                    WITHIN,
+                    || gate.flush_polls() > flush_polls,
+                )
+                .await?;
+                // Pre-release: no cancel poll and no handoff while the original flush stays pending, with the
+                // write gate open, the cancel queued and the stop registered.
+                need!(
+                    gate.polls() == polls && gate.adapter_len() == handed,
+                    "a cancel was polled or handed off before the pending flush completed"
+                );
+                need!(
+                    gate.tags() == (want(&["run"]), 0) && gate.flushed() == 0,
+                    "a message was handed off before the pending flush completed"
+                );
+                need!(
+                    cores.killed() == 0,
+                    "the core was terminated before the flush completed"
+                );
+                // Only the flush is released: the cancel may follow it, and nothing else changes.
+                gate.hold_flush(false);
+                let reason = if stop == Stop::User {
+                    "user"
+                } else {
+                    "shutdown"
+                };
+                let cancel = format!("cancel:{reason}");
+                eventually("the one cancel after the flush", WITHIN, || {
+                    gate.tags() == (want(&["run", cancel.as_str()]), 0)
+                })
+                .await?;
+                need!(
+                    gate.frame(0).as_ref() == Some(&run_frame),
+                    "the run frame changed"
+                );
+                need!(
+                    gate.frame(1)
+                        .and_then(|f| serde_json::from_slice::<Value>(&f).ok())
+                        == Some(json!({"type": "cancel", "reason": reason})),
+                    "the cancel is not the one owed for the stop"
+                );
+                settle().await;
+                need!(
+                    gate.tags() == (want(&["run", cancel.as_str()]), 0),
+                    "a second message followed the one cancel"
+                );
+                need!(cores.killed() == 0, "the core was terminated early");
+                need!(
+                    gate.flushed() >= 1,
+                    "the original flush did not settle before the cancel"
+                );
+                core.result_raw(execution(
+                    "cancelled",
+                    Value::Null,
+                    Value::Null,
+                    "verified",
+                    json!([]),
+                ))
+                .await?;
+                core.confirm_exit();
+                let r = d.join(Instant::now() + WITHIN).await?;
+                need!(
+                    failed_with(&r, "Cancelled", modern)
+                        && r["structuredContent"]["codemode"]["run"]["status"] == "cancelled",
+                    "the stopped run did not end as the core's cancelled result"
+                );
+                need!(
+                    gate.exit_how() == Some("confirmed"),
+                    "the Gateway did not observe the confirmed exit"
+                );
+            }
+            Case::Broken => {
+                eventually("the adapter failed after a prefix", WITHIN, || {
+                    gate.closed()
+                })
+                .await?;
+                need!(
+                    gate.adapter_len() == 1 && gate.tags() == (Vec::new(), 1),
+                    "bytes followed the failed write"
+                );
+                backstop_row(d, &cores, gate, t0, modern).await?;
+            }
+        }
+        need!(
+            gate.rx_fault().is_none(),
+            "the receiving peer rejected a frame"
+        );
+        Ok(())
+    }
+
+    /// The run is left to its original backstop (T0 + 26 s): no termination until the instant before it, the
+    /// Gateway has been waiting for the core's exit, and at the bound the run's real result is the active-phase
+    /// CleanupFailed with no run object and the one termination request. A separate outer wait absorbs the tick.
+    async fn backstop_row(
+        d: &mut Direct,
+        cores: &Launched,
+        gate: &Gate,
+        t0: Instant,
+        modern: bool,
+    ) -> Row {
+        sleep_until(t0 + BACKSTOP - Duration::from_millis(1)).await;
+        need!(
+            cores.killed() == 0,
+            "the core was terminated before the original backstop"
+        );
+        need!(
+            gate.exit_waited(),
+            "the Gateway was not waiting for the core's exit"
+        );
+        let r = d.join(t0 + BACKSTOP + WITHIN).await?;
+        need!(
+            t0.elapsed() == BACKSTOP,
+            "the run did not end at its original backstop"
+        );
+        need!(
+            failed_with(&r, "CleanupFailed", modern)
+                && r["structuredContent"]["codemode"].get("run").is_none(),
+            "the backstop did not end the run as CleanupFailed"
+        );
+        need!(
+            cores.killed() == 1,
+            "the core was not terminated at the backstop"
+        );
+        Ok(())
+    }
+
+    // ------------------------------------------------------------- RR2-F7: relay publication and stop cells
+    //
+    // The relay's counterpart of the Host cells: the tool_result frame is held at the controlled core stdin adapter
+    // (Gate: pending at zero bytes, a prefix, all but the last byte, or whole with the flush pending), observed
+    // there, then at most the scripted events are accepted by the guard (observed acceptance, as for the Host cells),
+    // and only then is the adapter released. A G run keeps one downstream scope for the whole run, so a receive-cap
+    // trip is reachable here in an ACTIVE scope, which the H routes cannot reach from integration scope.
+
+    /// The relayed routes: the tool, and the two reserved discovery tools.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum RRoute {
+        Tool,
+        Search,
+        Definition,
+    }
+
+    impl RRoute {
+        const ALL: [RRoute; 3] = [RRoute::Tool, RRoute::Search, RRoute::Definition];
+
+        fn discovery(self) -> bool {
+            self != RRoute::Tool
+        }
+
+        async fn call(self, core: &mut CorePeer, id: u64) -> Row {
+            match self {
+                RRoute::Tool => core.call(id, "synth", "echo", echo_args()).await,
+                RRoute::Search => {
+                    core.call(id, "__codemode__", "search_tools", json!({"query": "o"}))
+                        .await
+                }
+                RRoute::Definition => {
+                    core.call(
+                        id,
+                        "__codemode__",
+                        "get_tool_definition",
+                        json!({"server_id": "synth", "tool_id": "echo"}),
+                    )
+                    .await
+                }
+            }
+        }
+
+        /// The recipient's own count of this route's downstream requests.
+        fn recipient(self, seen: &Seen) -> usize {
+            if self == RRoute::Tool {
+                seen.calls().len()
+            } else {
+                seen.lists()
+            }
+        }
+
+        /// The relayed call's server and tool ids, as the Gateway's ledger names them.
+        fn ids(self) -> (&'static str, &'static str) {
+            match self {
+                RRoute::Tool => ("synth", "echo"),
+                RRoute::Search => ("__codemode__", "search_tools"),
+                RRoute::Definition => ("__codemode__", "get_tool_definition"),
+            }
+        }
+
+        /// The downstream state a tool call's ledger entry carries: a discovery call carries none.
+        fn kept(self, state: &'static str) -> Option<&'static str> {
+            (!self.discovery()).then_some(state)
+        }
+
+        /// The Gateway's complete ledger entry of one relayed call (its identity, the state the core reported and the
+        /// downstream sends it made: list requests for a discovery, tool calls for a tool): its receipt is kept
+        /// whatever became of its result.
+        fn entry(
+            self,
+            call_id: u64,
+            core_state: &str,
+            sends: u64,
+            downstream: Option<&str>,
+        ) -> Value {
+            let (server, tool) = self.ids();
+            let mut entry = json!({"call_id": call_id, "state": core_state,
+                "route": if self.discovery() { "discovery" } else { "tool" },
+                "server_id": server, "tool_id": tool,
+                "metadata_sends": if self.discovery() { sends } else { 0 },
+                "tool_sends": if self.discovery() { 0 } else { sends }});
+            if let Some(state) = downstream {
+                entry["downstream_state"] = json!(state);
+            }
+            entry
+        }
+
+        /// The complete outcome of this route, field by field, with nothing else in it: a tool carries its status and the
+        /// error body; a discovery result is a Gateway-origin error result with no call state (always a received
+        /// result). `limit` is the detail an applicable limit carries.
+        fn outcome(self, status: &str, code: &str, limit: Option<Value>) -> Value {
+            let mut body = gw_body(code);
+            if self.discovery() {
+                let mut inner = json!({"error": code});
+                if let Some(limit) = limit {
+                    inner["limit"] = limit;
+                }
+                json!({"status": "response_received", "result": {
+                    "content": [{"type": "text", "text": body["message"]}],
+                    "structuredContent": {"codemode": inner},
+                    "isError": true,
+                    "_meta": {codemode_gateway::result::ORIGIN_KEY: "gateway"}}})
+            } else {
+                if let Some(limit) = limit {
+                    body["limit"] = limit;
+                }
+                json!({"status": status, "error": body})
+            }
+        }
+
+        /// The complete classified outcome of a call that keeps its received state: a replacement of a prepared
+        /// success or a failure of the received reply. A cap carries the receive limit with the bytes the arranged
+        /// input made the scope read.
+        fn classified_outcome(self, code: &str, observed: Option<u64>) -> Value {
+            let limit =
+                observed.map(|n| json!({"kind": "downstream_receive_bytes", "observed": n}));
+            self.outcome("response_received", code, limit)
+        }
+
+        /// The complete refusal of a later call before any send, on a scope or binding that lost its authority: a
+        /// tool is not_dispatched. The cap's refusal is the guard's own decision refusing a send, so it carries the
+        /// sends limit one past the message cap, not the receive bytes again.
+        fn refusal_outcome(self, code: &str) -> Value {
+            let limit = (code == "ResourceLimitExceeded").then(
+                || json!({"kind": "downstream_sends", "observed": u64::from(REQUEST_MESSAGES) + 1}),
+            );
+            self.outcome("not_dispatched", code, limit)
+        }
+
+        /// The peer behavior that classifies this route's call as failed while the binding stays usable.
+        fn initial_after(self) -> After {
+            if self == RRoute::Tool {
+                After::OriginReply
+            } else {
+                After::ListRpcError
+            }
+        }
+
+        /// The code of that initially classified failure.
+        fn initial_code(self) -> &'static str {
+            if self == RRoute::Tool {
+                "ProtocolError"
+            } else {
+                "DownstreamError"
+            }
+        }
+
+        /// The error code of an already classified outcome of this route.
+        fn error_name(self, outcome: &Value) -> Option<String> {
+            let name = if self.discovery() {
+                &outcome["result"]["structuredContent"]["codemode"]["error"]
+            } else {
+                &outcome["error"]["code"]
+            };
+            name.as_str().map(str::to_owned)
+        }
+
+        /// A plain relayed outcome of this route.
+        fn plain(self, outcome: &Value) -> bool {
+            let result = &outcome["result"];
+            let received = outcome["status"] == "response_received"
+                && outcome.get("error").is_none()
+                && result["isError"] != true;
+            received
+                && match self {
+                    RRoute::Tool => result["structuredContent"] == echo_args(),
+                    RRoute::Search => result["structuredContent"] == found(),
+                    RRoute::Definition => result["structuredContent"]["tool_id"] == "echo",
+                }
+        }
+    }
+
+    /// The adapter's script for the run frame (taken whole) and then the target result frame.
+    fn hold_script(gate: &Gate, phase: Phase) {
+        match phase {
+            Phase::Zero => gate.push(&[Take::All]),
+            Phase::First => gate.push(&[Take::All, Take::Bytes(1)]),
+            Phase::AllButLast => gate.push(&[Take::All, Take::AllButOne]),
+            Phase::Full => gate.open(),
+        }
+    }
+
+    /// The result frame is held at the adapter as the phase says, observed there.
+    async fn hold_ack(g: &Gate, phase: Phase) -> Row {
+        match phase {
+            Phase::Zero => {
+                eventually("the result is pending at zero bytes", WITHIN, || {
+                    g.polls() >= 2 && g.tags() == (want(&["run"]), 0)
+                })
+                .await
+            }
+            Phase::First => {
+                eventually(
+                    "one byte of the result is out and the rest pending",
+                    WITHIN,
+                    || g.tags() == (want(&["run"]), 1) && g.polls() >= 3,
+                )
+                .await
+            }
+            Phase::AllButLast => {
+                eventually(
+                    "all but the last byte is out and one byte pending",
+                    WITHIN,
+                    || {
+                        let Some(full) = g.poll_len(1) else {
+                            return false;
+                        };
+                        g.tags() == (want(&["run"]), full - 1)
+                            && g.polls() >= 3
+                            && g.poll_len(2) == Some(1)
+                    },
+                )
+                .await
+            }
+            Phase::Full => {
+                eventually(
+                    "the result is out whole and its flush pending",
+                    WITHIN,
+                    || {
+                        g.tags() == (want(&["run", "tool_result:0"]), 0)
+                            && g.flush_polls() > g.flushed()
+                    },
+                )
+                .await
+            }
+        }
+    }
+
+    /// Polls the held result once more, releasing nothing, and observes that poll.
+    async fn poll_again(g: &Gate) -> Row {
+        let n = g.polls();
+        g.push(&[]);
+        eventually("the held result was polled again", WITHIN, || g.polls() > n).await
+    }
+
+    async fn relay_change(ctl: &SynthCtl) -> Row {
+        let n = ctl.event(&list_changed());
+        eventually("the guard accepted the tools change", WITHIN, || {
+            ctl.accepted(n)
+        })
+        .await
+    }
+
+    async fn relay_cap(ctl: &SynthCtl) -> Row {
+        ctl.event(&pad(MIB - 32 * 1024));
+        let n = ctl.event(&pad(64 * 1024));
+        eventually(
+            "the guard accepted both notifications that pass the receive cap",
+            WITHIN,
+            || ctl.accepted(n),
+        )
+        .await
+    }
+
+    async fn relay_close(ctl: &SynthCtl) -> Row {
+        ctl.eof();
+        eventually(
+            "the guard's closed latch ended its synth writer",
+            WITHIN,
+            || ctl.closed(),
+        )
+        .await
+    }
+
+    /// Every byte the adapter accepted has reached the receiving peer, which found nothing wrong.
+    async fn sound_gate(gate: &Gate) -> Row {
+        eventually(
+            "the receiving peer did not catch up with the adapter",
+            WITHIN,
+            || gate.received_all(),
+        )
+        .await?;
+        need!(
+            gate.rx_fault().is_none(),
+            "the receiving peer rejected a frame"
+        );
+        Ok(())
+    }
+
+    /// The causes after a call or discovery already classified as failed on a usable binding.
+    const R_PRIOR: [Cause; 3] = [
+        Cause::FailedThenChange,
+        Cause::FailedThenClose,
+        Cause::FailedThenCap,
+    ];
+
+    const R_CAUSES: [Cause; 7] = [
+        Cause::Nothing,
+        Cause::Change,
+        Cause::Close,
+        Cause::Cap,
+        Cause::ChangeThenClose,
+        Cause::ChangeThenCap,
+        Cause::CapThenChange,
+    ];
+
+    /// The fixed values of one relay cell: the policy format, the Host and peer revisions, the route, where the first
+    /// result is held and the one cause accepted while it is.
+    #[derive(Clone, Copy)]
+    struct RelayCase {
+        rev: Rev,
+        down: Down,
+        v2: bool,
+        route: RRoute,
+        phase: Phase,
+        cause: Cause,
+    }
+
+    /// One relay cell: the first call's result held at the adapter as the phase says, one cause accepted by the
+    /// guard, the release, the exact frame and the Gateway's ledger, a second call in the same run (never allowed
+    /// after a lost scope), and a fresh run, whose local admission is independent of the downstream binding. The
+    /// first result is compared whole with its arranged form: the original success byte for byte, a classified
+    /// replacement field by field with every byte the peer itself sent, and a failure classified before the hold (a
+    /// lost discovery page, with the complete form of whatever code it carries, stable at every hold; a prior
+    /// failure on a usable binding, with its fixed code). The second and the fresh result are compared whole as
+    /// well: the original success with its call id, the exact refusal (field set, fixed text and limit detail), or
+    /// the same exact prior failure.
+    async fn relay_row(
+        cfg: &Configuration,
+        case: RelayCase,
+        reference: &Arc<Mutex<Option<Vec<u8>>>>,
+    ) -> Report {
+        let RelayCase {
+            rev,
+            down,
+            v2,
+            route,
+            phase,
+            cause,
+        } = case;
+        let (g1, g2) = (Gate::default(), Gate::default());
+        hold_script(&g1, phase);
+        g2.open();
+        let rig = Rig(vec![g1.clone(), g2.clone()]);
+        let (core, mut cores) = launch(vec![g1.clone(), g2.clone()]);
+        let seen = Arc::new(Seen::default());
+        let ctl = SynthCtl::new();
+        // A lost second page makes a discovery fail before anything is held: the recipient has seen both pages.
+        // A prior failure is classified on a usable binding: one request, then the later cause.
+        let lost = cause == Cause::Lost;
+        let pages: u64 = if lost { 2 } else { 1 };
+        let after = if lost {
+            After::SecondPageLost
+        } else if cause.prior_failure() {
+            route.initial_after()
+        } else {
+            After::Nothing
+        };
+        let peer = synth_ctl_after(seen.clone(), after, down, ctl.clone());
+        let (s, c, reference) = (seen.clone(), ctl.clone(), reference.clone());
+        let (a, b) = (g1.clone(), g2.clone());
+        let policy = session_row(cfg, rev, peer, core, |mut w| async move {
+            w.ready().await;
+            w.start_call("run_code", json!({"code": "1+1"})).await;
+            let mut core = cores.next().await?;
+            core.hello().await?;
+            eventually("run received and flushed", WITHIN, || {
+                a.tags() == (want(&["run"]), 0) && a.flushed() >= 1
+            })
+            .await?;
+            if phase == Phase::Full {
+                a.hold_flush(true);
+            }
+            core.started().await?;
+            route.call(&mut core, 0).await?;
+            hold_ack(&a, phase).await?;
+            let first_sends = if route.discovery() { pages } else { 1 };
+            need!(
+                route.recipient(&s) as u64 == first_sends,
+                "the recipient's receipts of the first call"
+            );
+            // The receive bytes the arranged input made the scope read, by the peer's own count of every byte it
+            // sent (startup answers included: this run's scope owns the cold connection's startup), when the cap was
+            // accepted (the replacement is decided at the next poll, with nothing more accepted).
+            let mut observed = None;
+            match cause {
+                Cause::Nothing => {}
+                Cause::Lost => {
+                    eventually("the lost page closed the binding", WITHIN, || c.closed()).await?
+                }
+                Cause::Change => relay_change(&c).await?,
+                Cause::Close => relay_close(&c).await?,
+                Cause::Cap => {
+                    relay_cap(&c).await?;
+                    observed = Some(c.sent_bytes());
+                }
+                Cause::ChangeThenClose => {
+                    relay_change(&c).await?;
+                    poll_again(&a).await?;
+                    relay_close(&c).await?;
+                }
+                Cause::ChangeThenCap => {
+                    relay_change(&c).await?;
+                    poll_again(&a).await?;
+                    relay_cap(&c).await?;
+                }
+                Cause::CapThenChange => {
+                    relay_cap(&c).await?;
+                    observed = Some(c.sent_bytes());
+                    poll_again(&a).await?;
+                    relay_change(&c).await?;
+                }
+                // The failure was classified before the hold: each later cause is accepted by the guard, and the
+                // held frame is polled once more after it.
+                Cause::FailedThenChange => {
+                    relay_change(&c).await?;
+                    poll_again(&a).await?;
+                }
+                Cause::FailedThenClose => {
+                    relay_close(&c).await?;
+                    poll_again(&a).await?;
+                }
+                Cause::FailedThenCap => {
+                    relay_cap(&c).await?;
+                    poll_again(&a).await?;
+                }
+            }
+            a.release();
+            eventually("the first result is out whole", WITHIN, || {
+                a.tags() == (want(&["run", "tool_result:0"]), 0)
+            })
+            .await?;
+            sound_gate(&a).await?;
+            let body = a.frame(1).ok_or("the first result is missing")?;
+            let first: Value =
+                serde_json::from_slice(&body).map_err(|_| "the first result is not JSON")?;
+            let outcome = &first["outcome"];
+            let frame =
+                |outcome: Value| json!({"type": "tool_result", "call_id": 0, "outcome": outcome});
+            match cause.replacement(route.discovery(), phase) {
+                Some(code) => {
+                    let limit = (code == "ResourceLimitExceeded").then_some(observed);
+                    need!(
+                        limit.is_none_or(|n| n.is_some()),
+                        "the cap's receive bytes were not observed"
+                    );
+                    need!(
+                        first == frame(route.classified_outcome(code, limit.flatten())),
+                        "the result is not exactly the first classified failure"
+                    );
+                }
+                None if lost => {
+                    let code = route
+                        .error_name(outcome)
+                        .ok_or("the lost discovery is not a classified failure")?;
+                    need!(
+                        first == frame(route.classified_outcome(&code, None)),
+                        "the lost discovery is not the complete classified form of its code"
+                    );
+                    let known = reference.lock().unwrap().clone();
+                    match known {
+                        None => *reference.lock().unwrap() = Some(body.clone()),
+                        Some(r) => need!(r == body, "the classified failure changed with the hold"),
+                    }
+                }
+                None if cause.prior_failure() => {
+                    need!(
+                        first == frame(route.classified_outcome(route.initial_code(), None)),
+                        "the result is not exactly the initial classified failure"
+                    );
+                }
+                None => {
+                    need!(route.plain(outcome), "the original result does not stand");
+                    let known = reference.lock().unwrap().clone();
+                    match known {
+                        None => *reference.lock().unwrap() = Some(body.clone()),
+                        Some(r) => need!(r == body, "the original result changed"),
+                    }
+                }
+            }
+            need!(
+                route.recipient(&s) as u64 == first_sends,
+                "something was sent after the first result was held"
+            );
+            need!(
+                s.cancels() == 0,
+                "a cancellation reached the recipient after its reply was accepted"
+            );
+
+            // A second call in the same run: usable only while the scope still has its authority.
+            route.call(&mut core, 1).await?;
+            eventually("the second result is out", WITHIN, || {
+                a.tags() == (want(&["run", "tool_result:0", "tool_result:1"]), 0)
+            })
+            .await?;
+            sound_gate(&a).await?;
+            let second: Value =
+                serde_json::from_slice(&a.frame(2).ok_or("the second result is missing")?)
+                    .map_err(|_| "the second result is not JSON")?;
+            let outcome2 = &second["outcome"];
+            let same_run = cause == Cause::Nothing;
+            // A plain success is the route's own original success body (observed once, in the first row of the
+            // route, and compared byte for byte at every hold) carrying the call id the row expects.
+            let plain_frame = |call_id: u64| -> Result<Value, &'static str> {
+                let body = reference.lock().unwrap().clone();
+                let mut frame: Value =
+                    serde_json::from_slice(&body.ok_or("no original success of this route")?)
+                        .map_err(|_| "the original success is not JSON")?;
+                frame["call_id"] = json!(call_id);
+                Ok(frame)
+            };
+            if same_run {
+                need!(route.plain(outcome2), "the second call in the same run");
+                need!(
+                    second == plain_frame(1)?,
+                    "the second result is not exactly the original success of call 1"
+                );
+                need!(
+                    route.recipient(&s) as u64 == first_sends + 1,
+                    "the second receipt"
+                );
+            } else {
+                // The complete refusal of the lost scope: a change or a closed binding is unavailable, a passed cap
+                // is a sends limit; nothing else is in it.
+                let code = if cause.changed() || cause.closed() {
+                    "ServerUnavailable"
+                } else {
+                    "ResourceLimitExceeded"
+                };
+                need!(
+                    second
+                        == json!({"type": "tool_result", "call_id": 1,
+                            "outcome": route.refusal_outcome(code)}),
+                    "the second call in the same run was not refused exactly on its lost scope"
+                );
+                need!(
+                    route.recipient(&s) as u64 == first_sends,
+                    "something was sent after the scope lost its authority"
+                );
+            }
+            let state = |o: &Value| o["status"].as_str().unwrap_or("?").to_owned();
+            core.result(json!([
+                call_entry(0, &state(outcome)),
+                call_entry(1, &state(outcome2))
+            ]))
+            .await?;
+            core.confirm_exit();
+            // The stand-in process is gone: its stdout closes with it, so the Gateway's reader sees the real end of
+            // the stream and resolves its slot, which the fresh run's start below needs. A peer held open past this
+            // point would be a silent source whose read stays unobserved and refuses the next start.
+            drop(core);
+            let answer = w.recv_within(LONG).await.ok_or("no Host answer")?;
+            need!(ok_h(&answer), "the run did not complete");
+            let run = &codemode(&answer)["run"];
+            need!(
+                run["status"] == "completed" && run["cleanup"] == "verified",
+                "the outer run's status or cleanup changed"
+            );
+            let ledger_first = route.entry(
+                0,
+                &state(outcome),
+                first_sends,
+                route.kept("response_received"),
+            );
+            let ledger_second = if same_run {
+                route.entry(1, &state(outcome2), 1, route.kept("response_received"))
+            } else {
+                route.entry(1, &state(outcome2), 0, route.kept("not_dispatched"))
+            };
+            need!(
+                run["calls"] == json!([ledger_first, ledger_second]),
+                "the Gateway's ledger does not match the two calls"
+            );
+
+            // A fresh run: local admission is independent of the downstream binding, which carries it only where
+            // the policy format and the cause leave it usable.
+            eventually(
+                "the first run's adapter and output reader settled",
+                WITHIN,
+                || a.dropped() && a.with(|s| s.reader_dropped),
+            )
+            .await?;
+            w.start_call("run_code", json!({"code": "1+1"})).await;
+            let mut core2 = cores.next().await?;
+            core2.hello().await?;
+            eventually("the fresh run was received", WITHIN, || {
+                b.tags().0.first().is_some_and(|t| t == "run")
+            })
+            .await?;
+            core2.started().await?;
+            let before = route.recipient(&s);
+            route.call(&mut core2, 0).await?;
+            eventually("the fresh run's result is out", WITHIN, || {
+                b.tags().0.len() == 2
+            })
+            .await?;
+            sound_gate(&b).await?;
+            let third: Value =
+                serde_json::from_slice(&b.frame(1).ok_or("the fresh result is missing")?)
+                    .map_err(|_| "the fresh result is not JSON")?;
+            let outcome3 = &third["outcome"];
+            let usable = cause.fresh_usable(v2);
+            let fresh_frame =
+                |outcome: Value| json!({"type": "tool_result", "call_id": 0, "outcome": outcome});
+            if usable {
+                if cause.prior_failure() {
+                    // The peer still answers as it did: the same exact failure, on its own call and receipt.
+                    need!(
+                        third == fresh_frame(route.classified_outcome(route.initial_code(), None)),
+                        "the fresh run's call did not fail exactly as the first call did"
+                    );
+                } else {
+                    need!(
+                        route.plain(outcome3),
+                        "a fresh run on the usable connection"
+                    );
+                    need!(
+                        third == plain_frame(0)?,
+                        "the fresh result is not exactly the original success of call 0"
+                    );
+                }
+                need!(
+                    route.recipient(&s) == before + 1,
+                    "an additional independent receipt"
+                );
+            } else {
+                need!(
+                    third == fresh_frame(route.refusal_outcome("ServerUnavailable")),
+                    "the fresh run on a binding that cannot carry it was not refused exactly"
+                );
+                need!(route.recipient(&s) == before, "nothing more was sent");
+            }
+            need!(
+                cores.starts() == 2,
+                "the fresh run's local admission depends on the downstream binding"
+            );
+            need!(s.starts() == 1, "the connection was restarted");
+            need!(
+                s.cancels() == 0,
+                "a cancellation reached the recipient in the fresh run"
+            );
+            core2
+                .result(json!([call_entry(0, &state(outcome3))]))
+                .await?;
+            core2.confirm_exit();
+            let answer2 = w
+                .recv_within(LONG)
+                .await
+                .ok_or("no Host answer for the fresh run")?;
+            need!(ok_h(&answer2), "the fresh run did not complete");
+            let run2 = &codemode(&answer2)["run"];
+            need!(
+                run2["status"] == "completed" && run2["cleanup"] == "verified",
+                "the fresh run's status or cleanup changed"
+            );
+            let fresh = if usable {
+                route.entry(0, &state(outcome3), 1, route.kept("response_received"))
+            } else {
+                route.entry(0, &state(outcome3), 0, route.kept("not_dispatched"))
+            };
+            need!(
+                run2["calls"] == json!([fresh]),
+                "the fresh run's ledger does not match its call"
+            );
+            Ok(())
+        })
+        .await;
+        let cleanup = settle_row(&rig, None).await;
+        Report { policy, cleanup }
+    }
+
+    /// The core ends the stopped run with its cancelled result, and the Gateway's own ledger still has the first
+    /// call's receipt.
+    async fn finish_cancelled(
+        d: &mut Direct,
+        core: &mut CorePeer,
+        route: RRoute,
+        modern: bool,
+    ) -> Row {
+        core.result_raw(execution(
+            "cancelled",
+            Value::Null,
+            Value::Null,
+            "verified",
+            json!([call_entry(0, "response_received")]),
+        ))
+        .await?;
+        core.confirm_exit();
+        let r = d.join(Instant::now() + WITHIN).await?;
+        need!(
+            failed_with(&r, "Cancelled", modern)
+                && r["structuredContent"]["codemode"]["run"]["status"] == "cancelled",
+            "the stopped run did not end as the core's cancelled result"
+        );
+        need!(
+            r["structuredContent"]["codemode"]["run"]["calls"][0]
+                == route.entry(0, "response_received", 1, route.kept("response_received")),
+            "the Gateway's ledger lost the first call's receipt"
+        );
+        Ok(())
+    }
+
+    /// The fixed values of one direct stop cell.
+    #[derive(Clone, Copy)]
+    struct StopCase {
+        modern: bool,
+        down: Down,
+        route: RRoute,
+        phase: Phase,
+        stop: Stop,
+    }
+
+    /// One run stopped directly through its RunCtl (user or shutdown; no Host session, guard or Host event is
+    /// involved: the Host-dispatched stops are [`host_stop_row`]) while its first result is held at the adapter as the
+    /// phase says: at zero bytes the result is discarded and the one cancel follows; after a prefix the remainder is
+    /// withheld and the relay input closed; once whole the pending flush completes and then the one cancel follows.
+    /// Never a second result, never a downstream send.
+    async fn stop_row(cfg: &Configuration, case: StopCase) -> Report {
+        let StopCase {
+            modern,
+            down,
+            phase,
+            ..
+        } = case;
+        let gate = Gate::default();
+        hold_script(&gate, phase);
+        let rig = Rig(vec![gate.clone()]);
+        let (core, cores) = launch(vec![gate.clone()]);
+        let seen = Arc::new(Seen::default());
+        let mut d = Direct::start_peer(
+            cfg,
+            core,
+            modern,
+            synth_peer(seen.clone(), After::Nothing, down),
+            |_| {},
+        );
+        let policy = stop_body(&mut d, cores, &gate, &seen, case).await;
+        let ended = d.dispose().await;
+        let cleanup = match ended {
+            Ok(()) => settle_row(&rig, None).await,
+            Err(why) => Err(why),
+        };
+        Report { policy, cleanup }
+    }
+
+    async fn stop_body(
+        d: &mut Direct,
+        mut cores: Launched,
+        gate: &Gate,
+        seen: &Seen,
+        case: StopCase,
+    ) -> Row {
+        let StopCase {
+            modern,
+            route,
+            phase,
+            stop,
+            ..
+        } = case;
+        let t0 = d.t0;
+        let reason = if stop == Stop::User {
+            "user"
+        } else {
+            "shutdown"
+        };
+        let cancel = format!("cancel:{reason}");
+        let mut core = cores.next().await?;
+        core.hello().await?;
+        eventually("run received and flushed", WITHIN, || {
+            gate.tags() == (want(&["run"]), 0) && gate.flushed() >= 1
+        })
+        .await?;
+        if phase == Phase::Full {
+            gate.hold_flush(true);
+        }
+        core.started().await?;
+        route.call(&mut core, 0).await?;
+        hold_ack(gate, phase).await?;
+        need!(route.recipient(seen) == 1, "the recipient's one receipt");
+        let offset = gate.adapter_len();
+        let partial = gate.tags().1;
+        match phase {
+            Phase::Zero => {
+                d.ctl.stop(stop);
+                settle().await;
+                gate.release();
+                eventually("the one cancel and no result", WITHIN, || {
+                    gate.tags() == (want(&["run", cancel.as_str()]), 0)
+                })
+                .await?;
+                settle().await;
+                need!(
+                    gate.tags() == (want(&["run", cancel.as_str()]), 0),
+                    "a frame followed the cancel"
+                );
+                finish_cancelled(d, &mut core, route, modern).await?;
+            }
+            Phase::First | Phase::AllButLast => {
+                d.ctl.stop(stop);
+                settle().await;
+                gate.release();
+                settle().await;
+                need!(
+                    gate.adapter_len() == offset && gate.tags() == (want(&["run"]), partial),
+                    "the remainder or a cancel was handed off after the stop"
+                );
+                need!(gate.closed(), "the relay input was not closed");
+                backstop_row(d, &cores, gate, t0, modern).await?;
+            }
+            Phase::Full => {
+                let flush_polls = gate.flush_polls();
+                d.ctl.stop(stop);
+                eventually(
+                    "the writer did not register the stop at its pending flush",
+                    WITHIN,
+                    || gate.flush_polls() > flush_polls,
+                )
+                .await?;
+                need!(
+                    gate.tags() == (want(&["run", "tool_result:0"]), 0)
+                        && gate.adapter_len() == offset,
+                    "a frame was handed off before the pending flush completed"
+                );
+                gate.hold_flush(false);
+                eventually("the one cancel after the flush", WITHIN, || {
+                    gate.tags() == (want(&["run", "tool_result:0", cancel.as_str()]), 0)
+                })
+                .await?;
+                settle().await;
+                need!(
+                    gate.tags() == (want(&["run", "tool_result:0", cancel.as_str()]), 0),
+                    "a second message followed the one cancel"
+                );
+                finish_cancelled(d, &mut core, route, modern).await?;
+            }
+        }
+        need!(
+            route.recipient(seen) == 1,
+            "something was sent downstream after the stop"
+        );
+        need!(
+            gate.rx_fault().is_none(),
+            "the receiving peer rejected a frame"
+        );
+        Ok(())
+    }
+
+    // ------------------------------------------------------------- RR2-F7: Host-dispatched relay stops
+    //
+    // The direct stop cells above end a run through its RunCtl and involve no Host session. These cells stop a real
+    // run through the real guard instead: the Host's own cancellation of the run_code request, or the end of the
+    // Host's input, each observed at the guard before the held result is released, at each hold of the first result.
+    // The Host never receives a response for a cancelled run, and a session end writes nothing more, so the Gateway's
+    // own ledger of a stopped run is observed only by the direct cells.
+
+    /// How the Host stops the run through its session.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum HostStop {
+        /// notifications/cancelled for the run_code request (a user stop).
+        Cancel,
+        /// The Host's input ends (a shutdown stop).
+        End,
+    }
+
+    #[derive(Clone, Copy)]
+    struct HostStopCase {
+        rev: Rev,
+        down: Down,
+        route: RRoute,
+        phase: Phase,
+        event: HostStop,
+    }
+
+    /// The core ends the stopped run with its cancelled result.
+    async fn core_cancelled(core: &mut CorePeer) -> Row {
+        core.result_raw(execution(
+            "cancelled",
+            Value::Null,
+            Value::Null,
+            "verified",
+            json!([call_entry(0, "response_received")]),
+        ))
+        .await?;
+        core.confirm_exit();
+        Ok(())
+    }
+
+    /// One real session whose run is stopped by a Host event while its first result is held at the core adapter as
+    /// the phase says: zero bytes: the result is discarded and the one cancel follows; a prefix: the remainder is
+    /// withheld, the relay input closed and the run left to its original backstop; whole with its flush pending: the
+    /// flush completes and then the one cancel follows. Never a second result, never a downstream send, and the
+    /// Host sees no response of the cancelled run.
+    async fn host_stop_row(cfg: &Configuration, case: HostStopCase) -> Report {
+        let HostStopCase {
+            rev, down, phase, ..
+        } = case;
+        let gate = Gate::default();
+        hold_script(&gate, phase);
+        let rig = Rig(vec![gate.clone()]);
+        let (core, cores) = launch(vec![gate.clone()]);
+        let seen = Arc::new(Seen::default());
+        let peer = synth_peer(seen.clone(), After::Nothing, down);
+        let (out, input) = (OutCtl::default(), Arc::new(ProbeCtl::default()));
+        let (s, g) = (seen.clone(), gate.clone());
+        let (o, i) = (out.clone(), input.clone());
+        let slot: Arc<Mutex<Row>> = Arc::new(Mutex::new(Err("the script did not finish")));
+        let put = slot.clone();
+        let registration = cfg.registration("session").unwrap();
+        let profile = *cfg.profile("session").unwrap();
+        let _ = session_with(
+            &registration,
+            profile,
+            rev,
+            peer,
+            core,
+            (&out, &input),
+            |w| async move {
+                *put.lock().unwrap() =
+                    host_stop_body(w, cores, (&g, s.as_ref()), (&o, &i), case).await;
+            },
+        )
+        .await;
+        let policy = *slot.lock().unwrap();
+        let cleanup = settle_row(&rig, None).await;
+        Report { policy, cleanup }
+    }
+
+    async fn host_stop_body(
+        mut w: Wire,
+        mut cores: Launched,
+        (gate, seen): (&Gate, &Seen),
+        (out, input): (&OutCtl, &Arc<ProbeCtl>),
+        case: HostStopCase,
+    ) -> Row {
+        let HostStopCase {
+            route,
+            phase,
+            event,
+            ..
+        } = case;
+        let reason = if event == HostStop::Cancel {
+            "user"
+        } else {
+            "shutdown"
+        };
+        let cancel = format!("cancel:{reason}");
+        w.ready().await;
+        let t0 = Instant::now();
+        let run_id = w.start_call("run_code", json!({"code": "1+1"})).await;
+        let mut core = cores.next().await?;
+        core.hello().await?;
+        eventually("run received and flushed", WITHIN, || {
+            gate.tags() == (want(&["run"]), 0) && gate.flushed() >= 1
+        })
+        .await?;
+        if phase == Phase::Full {
+            gate.hold_flush(true);
+        }
+        core.started().await?;
+        route.call(&mut core, 0).await?;
+        hold_ack(gate, phase).await?;
+        need!(route.recipient(seen) == 1, "the recipient's one receipt");
+        let offset = gate.adapter_len();
+        let partial = gate.tags().1;
+        let flush_polls = gate.flush_polls();
+        // The Host's event, observed at the guard before anything is released: the dispatcher takes Host lines in
+        // order and its channel holds one, so once the guard read past the second sentinel the cancel was handled;
+        // the end is observed as the guard's writer dropping the Host output.
+        let pings = match event {
+            HostStop::Cancel => {
+                w.cancel(run_id).await;
+                let a = w.start_ping().await;
+                let b = w.start_ping().await;
+                let mark = w.sent();
+                eventually(
+                    "the Host guard handled the cancel and both sentinels",
+                    WITHIN,
+                    || input.consumed(mark),
+                )
+                .await?;
+                Some((a, b))
+            }
+            HostStop::End => {
+                w.end_input().await;
+                eventually(
+                    "the Host guard accepted the end and dropped the Host output",
+                    WITHIN,
+                    || out.dropped(),
+                )
+                .await?;
+                None
+            }
+        };
+        match phase {
+            Phase::Zero => {
+                settle().await;
+                gate.release();
+                eventually("the one cancel and no result", WITHIN, || {
+                    gate.tags() == (want(&["run", cancel.as_str()]), 0)
+                })
+                .await?;
+                settle().await;
+                need!(
+                    gate.tags() == (want(&["run", cancel.as_str()]), 0),
+                    "a frame followed the cancel"
+                );
+                core_cancelled(&mut core).await?;
+            }
+            Phase::First | Phase::AllButLast => {
+                settle().await;
+                gate.release();
+                settle().await;
+                need!(
+                    gate.adapter_len() == offset && gate.tags() == (want(&["run"]), partial),
+                    "the remainder or a cancel was handed off after the stop"
+                );
+                need!(gate.closed(), "the relay input was not closed");
+                sleep_until(t0 + BACKSTOP - Duration::from_millis(1)).await;
+                need!(
+                    cores.killed() == 0,
+                    "the core was terminated before the original backstop"
+                );
+                need!(
+                    gate.exit_waited(),
+                    "the Gateway was not waiting for the core's exit"
+                );
+                eventually(
+                    "the core was not terminated at the original backstop",
+                    WITHIN,
+                    || cores.killed() == 1,
+                )
+                .await?;
+            }
+            Phase::Full => {
+                eventually(
+                    "the writer did not register the stop at its pending flush",
+                    WITHIN,
+                    || gate.flush_polls() > flush_polls,
+                )
+                .await?;
+                need!(
+                    gate.tags() == (want(&["run", "tool_result:0"]), 0)
+                        && gate.adapter_len() == offset,
+                    "a frame was handed off before the pending flush completed"
+                );
+                gate.hold_flush(false);
+                eventually("the one cancel after the flush", WITHIN, || {
+                    gate.tags() == (want(&["run", "tool_result:0", cancel.as_str()]), 0)
+                })
+                .await?;
+                settle().await;
+                need!(
+                    gate.tags() == (want(&["run", "tool_result:0", cancel.as_str()]), 0),
+                    "a second message followed the one cancel"
+                );
+                core_cancelled(&mut core).await?;
+            }
+        }
+        if let Some((a, b)) = pings {
+            // The sentinels' answers, and then nothing: a cancelled run gets no response.
+            let mut got = Vec::new();
+            for _ in 0..2 {
+                let answer = w
+                    .recv_within(WITHIN)
+                    .await
+                    .ok_or("a sentinel answer is missing")?;
+                got.push(answer["id"].clone());
+            }
+            got.sort_by_key(Value::as_u64);
+            need!(
+                got == [json!(a), json!(b)],
+                "the Host's first answers are not the sentinels'"
+            );
+            need!(
+                w.recv_within(Duration::from_secs(2)).await.is_none(),
+                "the cancelled run produced a response"
+            );
+        }
+        need!(
+            route.recipient(seen) == 1,
+            "something was sent downstream after the stop"
+        );
+        need!(
+            seen.cancels() == 0,
+            "a cancellation reached the recipient after its reply was accepted"
+        );
+        need!(
+            gate.rx_fault().is_none(),
+            "the receiving peer rejected a frame"
+        );
+        Ok(())
+    }
+
+    /// Every RR2-F7 relay publication cell: per policy format, Host revision and peer revision, three routes, four
+    /// holds and four causes, plus three chained causes at the zero-byte hold, three causes after a call already
+    /// classified as failed on a usable binding at the zero-byte and first-byte holds, and for the two discovery
+    /// routes the four holds of a discovery already classified as failed on a closed binding (a lost second page).
+    /// The labels of what did not hold.
+    pub async fn f7_relay_all() -> Vec<String> {
+        let t = Root::new("rr2-f7-relay");
+        let configs = f7_setups(&t);
+        let mut out = Vec::new();
+        let mut ran = 0u32;
+        for (label, _, cfg) in &configs {
+            for rev in [Rev::Legacy, Rev::Modern] {
+                for down in [Down::V2025, Down::V2026] {
+                    for route in RRoute::ALL {
+                        let reference = Arc::new(Mutex::new(None));
+                        let lost_reference = Arc::new(Mutex::new(None));
+                        for phase in PHASES {
+                            for cause in R_CAUSES.into_iter().chain([Cause::Lost]).chain(R_PRIOR) {
+                                let chained = matches!(
+                                    cause,
+                                    Cause::ChangeThenClose
+                                        | Cause::ChangeThenCap
+                                        | Cause::CapThenChange
+                                );
+                                if chained && phase != Phase::Zero {
+                                    continue;
+                                }
+                                // A prior failure is held at the zero-byte and the first-byte hold only.
+                                if cause.prior_failure()
+                                    && !matches!(phase, Phase::Zero | Phase::First)
+                                {
+                                    continue;
+                                }
+                                // A lost second page is a discovery failure only.
+                                if cause == Cause::Lost && !route.discovery() {
+                                    continue;
+                                }
+                                let tag = format!(
+                                    "{label} {rev:?} {down:?} {route:?} {phase:?} {cause:?}"
+                                );
+                                let case = RelayCase {
+                                    rev,
+                                    down,
+                                    v2: *label == "v2",
+                                    route,
+                                    phase,
+                                    cause,
+                                };
+                                let known = if cause == Cause::Lost {
+                                    &lost_reference
+                                } else {
+                                    &reference
+                                };
+                                let report = relay_row(cfg, case, known).await;
+                                ran += 1;
+                                if let Err(why) = report.policy {
+                                    out.push(format!("policy {tag}: {why}"));
+                                }
+                                if let Err(why) = report.cleanup {
+                                    out.push(format!(
+                                        "CLEANUP NOT OBSERVED {tag}: {why}; aggregate stopped after {ran} rows"
+                                    ));
+                                    return out;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // 2 formats x 2 Host revisions x 2 peer revisions x [3 routes x (4 phases x 4 causes + 3 chained + 2 phases x
+        // 3 causes after a prior failure) + 2 discovery routes x 4 phases of a lost discovery] = 8 x (3 x 25 + 8).
+        let expected = 2 * 2 * 2 * (3 * (4 * 4 + 3 + 2 * 3) + 2 * 4);
+        if ran != expected {
+            out.push(format!("ROW COUNT: {ran} rows ran, {expected} expected"));
+        }
+        out
+    }
+
+    /// Every RR2-F7 direct stop cell (RunCtl only, no Host session): both formats, Host envelope revisions and peer
+    /// revisions, the tool and both reserved discovery tools, four holds, and a user stop and a shutdown stop.
+    pub async fn f7_stop_all() -> Vec<String> {
+        let t = Root::new("rr2-f7-stop");
+        let configs = f7_setups(&t);
+        let mut out = Vec::new();
+        let mut ran = 0u32;
+        for (label, _, cfg) in &configs {
+            for modern in [false, true] {
+                for down in [Down::V2025, Down::V2026] {
+                    for route in RRoute::ALL {
+                        for phase in PHASES {
+                            for stop in [Stop::User, Stop::Shutdown] {
+                                let tag = format!(
+                                    "{label} modern={modern} {down:?} {route:?} {phase:?} {stop:?}"
+                                );
+                                let case = StopCase {
+                                    modern,
+                                    down,
+                                    route,
+                                    phase,
+                                    stop,
+                                };
+                                let report = stop_row(cfg, case).await;
+                                ran += 1;
+                                if let Err(why) = report.policy {
+                                    out.push(format!("policy {tag}: {why}"));
+                                }
+                                if let Err(why) = report.cleanup {
+                                    out.push(format!(
+                                        "CLEANUP NOT OBSERVED {tag}: {why}; aggregate stopped after {ran} rows"
+                                    ));
+                                    return out;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // 2 formats x 2 envelope revisions x 2 peer revisions x 3 routes x 4 phases x 2 stops.
+        let expected = 2 * 2 * 2 * 3 * 4 * 2;
+        if ran != expected {
+            out.push(format!("ROW COUNT: {ran} rows ran, {expected} expected"));
+        }
+        out
+    }
+
+    /// Every RR2-F7 Host-dispatched stop cell: both formats, Host revisions and peer revisions, three routes, four
+    /// holds, and the Host's cancellation of the run and the end of the Host's input.
+    pub async fn f7_host_stop_all() -> Vec<String> {
+        let t = Root::new("rr2-f7-host-stop");
+        let configs = f7_setups(&t);
+        let mut out = Vec::new();
+        let mut ran = 0u32;
+        for (label, _, cfg) in &configs {
+            for rev in [Rev::Legacy, Rev::Modern] {
+                for down in [Down::V2025, Down::V2026] {
+                    for route in RRoute::ALL {
+                        for phase in PHASES {
+                            for event in [HostStop::Cancel, HostStop::End] {
+                                let tag = format!(
+                                    "{label} host={rev:?} {down:?} {route:?} {phase:?} {event:?}"
+                                );
+                                let case = HostStopCase {
+                                    rev,
+                                    down,
+                                    route,
+                                    phase,
+                                    event,
+                                };
+                                let report = host_stop_row(cfg, case).await;
+                                ran += 1;
+                                if let Err(why) = report.policy {
+                                    out.push(format!("policy {tag}: {why}"));
+                                }
+                                if let Err(why) = report.cleanup {
+                                    out.push(format!(
+                                        "CLEANUP NOT OBSERVED {tag}: {why}; aggregate stopped after {ran} rows"
+                                    ));
+                                    return out;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // 2 formats x 2 Host revisions x 2 peer revisions x 3 routes x 4 phases x 2 Host events.
+        let expected = 2 * 2 * 2 * 3 * 4 * 2;
+        if ran != expected {
+            out.push(format!("ROW COUNT: {ran} rows ran, {expected} expected"));
+        }
+        out
+    }
+
+    /// Every row for both settings versions and both Host revisions; the labels of what did not hold. A row's
+    /// policy failure and its cleanup failure are reported apart, and an unobserved cleanup stops the aggregate.
+    /// The rows of a completed aggregate: per settings version and Host revision (2 legit + 10 second-call + 6
+    /// terminal + 3 early + 1 unsettled) x 2 x 2 = 88, plus 11 Direct cases x 2 x 2 = 44.
+    const ROWS: u32 = 132;
+
+    pub async fn all() -> Vec<String> {
+        let t = Root::new("order");
+        let configs = [
+            ("v1", t.load(&v1_policy("G")).unwrap()),
+            (
+                "v2",
+                t.load(&run_policy(true, &["echo-synthetic"])).unwrap(),
+            ),
+        ];
+        let mut out = Vec::new();
+        let mut ran = 0u32;
+        macro_rules! record {
+            ($label:expr, $report:expr) => {{
+                let report: Report = $report;
+                ran += 1;
+                if let Err(why) = report.policy {
+                    out.push(format!("policy {}: {why}", $label));
+                }
+                if let Err(why) = report.cleanup {
+                    out.push(format!(
+                        "CLEANUP NOT OBSERVED {}: {why}; aggregate stopped after {ran} rows",
+                        $label
+                    ));
+                    return out;
+                }
+            }};
+        }
+        for (version, cfg) in &configs {
+            for rev in [Rev::Legacy, Rev::Modern] {
+                let tag = format!("{version} {rev:?}");
+                let refs = Arc::new(Refs::default());
+                for first in [First::Tool, First::Discovery] {
+                    record!(
+                        format!("{tag} legit {first:?}"),
+                        legit_row(cfg, rev, first, &refs).await
+                    );
+                }
+                for first in [First::Tool, First::Discovery] {
+                    for point in [
+                        Point::Queued,
+                        Point::ZeroPoll,
+                        Point::Prefix,
+                        Point::Short,
+                        Point::Pending,
+                    ] {
+                        let label = format!("{tag} second-call {point:?} {first:?}");
+                        record!(label, order_row(cfg, rev, point, first, &refs).await);
+                    }
+                }
+                // The whole terminal matrix: three result positions for each kind of first call.
+                for (term, first) in [
+                    (Term::Complete, First::Tool),
+                    (Term::Complete, First::Discovery),
+                    (Term::Prefix, First::Tool),
+                    (Term::Prefix, First::Discovery),
+                    (Term::ZeroPoll, First::Tool),
+                    (Term::ZeroPoll, First::Discovery),
+                ] {
+                    let label = format!("{tag} terminal {term:?} {first:?}");
+                    record!(label, terminal_row(cfg, rev, term, first, &refs).await);
+                }
+                for early in [Early::Zero, Early::Prefix, Early::Full] {
+                    record!(
+                        format!("{tag} early frames {early:?}"),
+                        early_row(cfg, rev, early).await
+                    );
+                }
+                record!(
+                    format!("{tag} unsettled adapter"),
+                    lifetime_row(cfg, rev).await
+                );
+            }
+            for modern in [false, true] {
+                let tag = format!("{version} modern={modern}");
+                let cases = [
+                    Case::BeforeStart,
+                    Case::Delayed,
+                    Case::Zero(Why::User),
+                    Case::Zero(Why::Shutdown),
+                    Case::Zero(Why::Expiry),
+                    Case::Prefix(Stop::User, 1),
+                    Case::Prefix(Stop::User, 4),
+                    Case::Prefix(Stop::Shutdown, 1),
+                    Case::Full(Stop::User),
+                    Case::Full(Stop::Shutdown),
+                    Case::Broken,
+                ];
+                for case in cases {
+                    record!(
+                        format!("{tag} direct {case:?}"),
+                        direct_row(cfg, modern, case).await
+                    );
+                }
+            }
+        }
+        // A completed aggregate has run exactly these rows; an aborted one returned above with its labels.
+        if ran != ROWS {
+            out.push(format!("ROW COUNT: {ran} rows ran, {ROWS} expected"));
+        }
+        out
+    }
+}

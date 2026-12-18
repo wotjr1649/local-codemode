@@ -150,11 +150,17 @@ const fn check_str(c: SynthCheck) -> &'static str {
     }
 }
 
-/// The R10 object. It reads records only when the root is found and the profile resolved, and makes no
-/// downstream connection.
+/// The R10 object for a v1 settings file. See [`build_for`].
 pub fn build(i: &Inputs) -> Value {
+    build_for(i, false)
+}
+
+/// The R10 object. It reads records only when the root is found and the profile resolved, and makes no
+/// downstream connection. With a v2 policy (`exact`) the historical observation is never evidence for
+/// it, so no record is read: the observation stays UNVERIFIED and no record is counted.
+pub fn build_for(i: &Inputs, exact: bool) -> Value {
     let scan = match (&i.root, &i.profile) {
-        (Ok(root), Some((name, p))) => scan(root, name, p),
+        (Ok(root), Some((name, p))) if !exact => scan(root, name, p),
         _ => Scan::default(),
     };
     let observation = match &scan.observation {

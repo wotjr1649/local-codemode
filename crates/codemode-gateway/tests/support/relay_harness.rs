@@ -1,0 +1,247 @@
+//! Session harness of run_code.rs: a Gateway with a core launch (m2-run-code R2) whose serve task also ends the active
+//! run and shuts the downstream down before it returns (R8), behind in-memory Host pipes.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use codemode_gateway::broker::{Principal, Registration};
+use codemode_gateway::downstream::{Downstream, Launch};
+use codemode_gateway::guard::{HostGuard, SessionEnd};
+use codemode_gateway::job::{FakeJob, JobError};
+use codemode_gateway::record::{JobResult, Record};
+use codemode_gateway::run::CoreLaunch;
+use codemode_gateway::server::{Gateway, Sink, guard_answer};
+use codemode_gateway::settings::{Host, Mode};
+use codemode_gateway::start::HintResult;
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, duplex};
+use tokio::task::JoinHandle;
+use tokio::time::timeout;
+
+use super::close::serve_ended;
+use super::common::{MIB, gateway_error};
+
+pub const META_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
+pub const META_CAPS: &str = "io.modelcontextprotocol/clientCapabilities";
+pub const META_INFO: &str = "io.modelcontextprotocol/clientInfo";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rev {
+    Legacy,
+    Modern,
+}
+
+pub struct Session {
+    pub ds: Arc<Downstream>,
+    pub sink: Arc<Sink>,
+    pub rev: Rev,
+    pub name: String,
+    pub to: DuplexStream,
+    from: BufReader<DuplexStream>,
+    pub serve: JoinHandle<SessionEnd>,
+    next: u64,
+}
+
+/// A Gateway session with nothing sent yet; the client name is the Host's expected one.
+pub fn raw(
+    mode: Mode,
+    host: Host,
+    rev: Rev,
+    registration: Registration,
+    launch: Launch,
+    core: CoreLaunch,
+    job: Result<(), JobError>,
+) -> Session {
+    let principal = Principal { mode, host };
+    let ds = Arc::new(Downstream::new(
+        registration.clone(),
+        principal,
+        Arc::new(FakeJob(job)),
+        launch,
+    ));
+    let sink = Sink::new(Record::new(
+        "test",
+        mode,
+        HintResult::Unverified,
+        JobResult::Ok,
+    ));
+    let (host_in, guard_in) = duplex(4 * MIB);
+    let (guard_out, host_out) = duplex(4 * MIB);
+    let guard = HostGuard::spawn(guard_in, guard_out, guard_answer(principal, sink.clone()));
+    let gateway = Gateway::with_core(registration, principal, ds.clone(), sink.clone(), core);
+    // The tail of server::run: an active run is stopped and waited for before synth goes (R8).
+    let downstream = ds.clone();
+    let serve = tokio::spawn(async move {
+        let end = gateway.clone().serve(guard).await;
+        gateway.end_run().await;
+        downstream.shutdown().await;
+        end
+    });
+    let name = match host {
+        Host::ClaudeCode => "claude-code",
+        Host::Codex => "codex-mcp-client",
+    };
+    Session {
+        ds,
+        sink,
+        rev,
+        name: name.into(),
+        to: host_in,
+        from: BufReader::new(host_out),
+        serve,
+        next: 1,
+    }
+}
+
+/// A Claude Code session, initialized when the revision is 2025-11-25.
+pub async fn session(
+    mode: Mode,
+    rev: Rev,
+    registration: Registration,
+    launch: Launch,
+    core: CoreLaunch,
+) -> Session {
+    let mut s = raw(
+        mode,
+        Host::ClaudeCode,
+        rev,
+        registration,
+        launch,
+        core,
+        Ok(()),
+    );
+    if rev == Rev::Legacy {
+        let name = s.name.clone();
+        let r = s
+            .initialize(json!({"name": name, "version": "1.0.0"}))
+            .await;
+        assert_eq!(r["result"]["protocolVersion"], "2025-11-25", "{r}");
+    }
+    s
+}
+
+impl Session {
+    pub async fn send(&mut self, v: &Value) {
+        let mut line = serde_json::to_vec(v).unwrap();
+        line.push(b'\n');
+        self.to.write_all(&line).await.unwrap();
+    }
+
+    /// The next line from the Gateway, as text.
+    pub async fn recv_line(&mut self) -> String {
+        let mut line = String::new();
+        timeout(Duration::from_secs(15), self.from.read_line(&mut line))
+            .await
+            .expect("a Gateway line within 15 s")
+            .unwrap();
+        line
+    }
+
+    pub async fn recv(&mut self) -> Value {
+        serde_json::from_str(&self.recv_line().await).unwrap()
+    }
+
+    pub fn id(&mut self) -> u64 {
+        self.next += 1;
+        self.next
+    }
+
+    /// Request `_meta` of a 2026-07-28 request with this session's client name.
+    pub fn meta(&self) -> Value {
+        json!({META_VERSION: "2026-07-28", META_CAPS: {}, META_INFO: {"name": self.name, "version": "1.0.0"}})
+    }
+
+    pub async fn initialize(&mut self, client_info: Value) -> Value {
+        let id = self.id();
+        let mut params = json!({"protocolVersion": "2025-11-25", "capabilities": {}});
+        if !client_info.is_null() {
+            params["clientInfo"] = client_info;
+        }
+        self.send(&json!({"jsonrpc": "2.0", "id": id, "method": "initialize", "params": params}))
+            .await;
+        let r = self.recv().await;
+        if r.get("result").is_some() {
+            self.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+                .await;
+        }
+        r
+    }
+
+    /// One request with explicit params (a modern request's `_meta` must be in them); returns its response.
+    pub async fn request_raw(&mut self, method: &str, params: Value) -> Value {
+        let id = self.id();
+        self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
+            .await;
+        let r = self.recv().await;
+        assert_eq!(r["id"], json!(id), "{r}");
+        r
+    }
+
+    /// One request; a 2026-07-28 session adds its `_meta`.
+    pub async fn request(&mut self, method: &str, mut params: Value) -> Value {
+        if self.rev == Rev::Modern {
+            params["_meta"] = self.meta();
+        }
+        self.request_raw(method, params).await
+    }
+
+    /// Sends a tools/call without waiting; returns its id.
+    pub async fn start_call(&mut self, name: &str, args: Value) -> u64 {
+        let id = self.id();
+        let mut params = json!({"name": name, "arguments": args});
+        if self.rev == Rev::Modern {
+            params["_meta"] = self.meta();
+        }
+        self.send(&json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": params}))
+            .await;
+        id
+    }
+
+    /// The next line within `wait`, or None.
+    pub async fn recv_within(&mut self, wait: Duration) -> Option<Value> {
+        let mut line = String::new();
+        match timeout(wait, self.from.read_line(&mut line)).await {
+            Ok(Ok(n)) if n > 0 => Some(serde_json::from_str(&line).unwrap()),
+            _ => None,
+        }
+    }
+
+    pub async fn call(&mut self, name: &str, args: Value) -> Value {
+        self.request("tools/call", json!({"name": name, "arguments": args}))
+            .await
+    }
+
+    pub fn starts(&self) -> u64 {
+        self.ds.synth_starts()
+    }
+
+    /// Downstream tools/list, tools/call and cancel counts.
+    pub fn sent(&self) -> [u64; 3] {
+        let c = self.ds.counters();
+        [&c.tools_list, &c.tools_call, &c.cancelled]
+            .map(|a| a.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    pub fn record(&self) -> Record {
+        self.sink.record.lock().unwrap().clone()
+    }
+
+    /// Ends the session: Host EOF, synth shut down. Downstream cleanup runs before a serve task that did not end
+    /// cleanly within 3 s, or a normal synth child whose exit was not confirmed, fails the test.
+    pub async fn close(mut self) {
+        let _ = self.to.shutdown().await;
+        let ended = serve_ended(&mut self.serve).await;
+        self.ds.shutdown().await;
+        if let Err(why) = ended {
+            panic!("{why}");
+        }
+        assert!(
+            self.ds.exit_settled(),
+            "the synth child exit was not confirmed; the test root is kept"
+        );
+    }
+}
+
+pub fn is_state(response: &Value, error: &str, state: Option<&str>) -> bool {
+    gateway_error(response) == (error.to_owned(), state.map(str::to_owned))
+}

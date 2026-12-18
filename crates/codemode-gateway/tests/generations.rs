@@ -4,13 +4,12 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use codemode_gateway::broker::{Principal, Registration};
-use codemode_gateway::downstream::{Downstream, Launch, Pipes, SYNTH_EXE};
+use codemode_gateway::downstream::{Downstream, Launch, Pipes};
 use codemode_gateway::guard::{Answer, HostGuard, HostHandle, SessionEnd};
 use codemode_gateway::job::{FakeJob, JobError, JobProvider, UncontainedJob};
 use codemode_gateway::record::{JobResult, Record, Revision};
@@ -23,9 +22,10 @@ use tokio::io::{
     AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream, ReadHalf, SimplexStream,
     duplex, split,
 };
-use tokio::process::{Child, Command};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep, timeout};
+
+use synth::*;
 
 const MIB: usize = 1024 * 1024;
 /// Every wait of a case is bounded by this.
@@ -385,73 +385,10 @@ fn scripted_core(scripts: Value, tasks: Tasks, problems: Arc<Mutex<Vec<String>>>
     }))
 }
 
-/// A copy of the built synth under target/gateway/test-roots/<case>/, as the other in-process tests lay it out.
-struct Synth {
-    dir: PathBuf,
-    children: Arc<Mutex<Vec<Child>>>,
-}
-
-impl Synth {
-    fn new(case: &str) -> Self {
-        let gateway = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/gateway");
-        let built = gateway.join("x86_64-pc-windows-msvc/debug").join(SYNTH_EXE);
-        assert!(
-            built.is_file(),
-            "build the workspace first: {built:?} is missing"
-        );
-        let root = std::fs::canonicalize(&gateway)
-            .unwrap()
-            .join("test-roots")
-            .join(case);
-        let root = PathBuf::from(root.to_str().unwrap().trim_start_matches(r"\\?\"));
-        let _ = std::fs::remove_dir_all(&root);
-        let dir = root.join("target/gateway/x86_64-pc-windows-msvc/debug");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::create_dir_all(root.join(".local/config")).unwrap();
-        std::fs::write(root.join("Cargo.toml"), "").unwrap();
-        std::fs::copy(&built, dir.join(SYNTH_EXE)).unwrap();
-        Self {
-            dir,
-            children: Arc::default(),
-        }
-    }
-
-    /// synth with --legacy-only, which only tests use.
-    fn legacy_launch(&self) -> Launch {
-        let exe = self.dir.join(SYNTH_EXE);
-        let children = self.children.clone();
-        Launch::Pipes(Box::new(move || {
-            let mut child = Command::new(&exe)
-                .arg("--legacy-only")
-                .current_dir(exe.parent().unwrap())
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .kill_on_drop(true)
-                .spawn()?;
-            let (Some(out), Some(input)) = (child.stdout.take(), child.stdin.take()) else {
-                return Err(std::io::ErrorKind::BrokenPipe.into());
-            };
-            children.lock().unwrap().push(child);
-            Ok::<Pipes, std::io::Error>((Box::new(out), Box::new(input)))
-        }))
-    }
-
-    async fn remove(self) {
-        let children: Vec<Child> = self.children.lock().unwrap().drain(..).collect();
-        for mut c in children {
-            let _ = c.start_kill();
-            let _ = timeout(Duration::from_secs(2), c.wait()).await;
-        }
-        let root = self.dir.ancestors().nth(4).unwrap().to_path_buf();
-        for _ in 0..40 {
-            if std::fs::remove_dir_all(&root).is_ok() || !root.exists() {
-                return;
-            }
-            sleep(Duration::from_millis(50)).await;
-        }
-    }
-}
+#[path = "support/legacy.rs"]
+mod legacy;
+#[path = "support/synth.rs"]
+mod synth;
 
 // ------------------------------------------------------------------ one case
 
@@ -595,7 +532,7 @@ async fn run_vector(rel: &'static str) {
         kind => {
             let s = Synth::new(&format!("gen-{}", rel.replace(['/', '.'], "-")));
             let launch = match kind {
-                Some("normal") => Launch::Exe(s.dir.clone()),
+                Some("normal") => s.launch(),
                 Some("legacy-only") => s.legacy_launch(),
                 k => panic!("synth {k:?}"),
             };
@@ -608,7 +545,7 @@ async fn run_vector(rel: &'static str) {
         Some(scripts) => scripted_core(scripts.clone(), tasks.clone(), core_problems.clone()),
         None => CoreLaunch::unavailable(),
     };
-    // The case runs as its own task so that synth is removed and peer tasks stopped even when it panics.
+    // The case runs as its own task so that synth is cleaned up and peer tasks stopped even when it panics.
     let case = tokio::spawn(run_case(v, launch, core, done)).await;
     let peers: Vec<JoinHandle<()>> = tasks.lock().unwrap().drain(..).collect();
     let mut stuck = 0;
@@ -618,14 +555,28 @@ async fn run_vector(rel: &'static str) {
             stuck += 1;
         }
     }
-    if let Some(s) = synth {
-        s.remove().await;
-    }
+    // Legacy children are ended either way; the root goes only for a case that settled with its normal child's exit
+    // confirmed. The cleanup runs as its own task so that its failure never hides the case's own.
+    let may_go = root_may_go(&case);
+    let cleanup = synth.map(|s| {
+        if may_go {
+            tokio::spawn(s.remove())
+        } else {
+            tokio::spawn(s.keep())
+        }
+    });
+    let cleanup_failed = match cleanup {
+        Some(task) => task.await.err(),
+        None => None,
+    };
     let mut problems = match case {
-        Ok(problems) => problems,
+        Ok((problems, _)) => problems,
         Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
         Err(e) => vec![format!("the case task failed: {e}")],
     };
+    if let Some(e) = cleanup_failed {
+        problems.push(format!("test root cleanup failed: {e}"));
+    }
     if stuck > 0 {
         problems.push(format!("{stuck} scripted peer task(s) did not end"));
     }
@@ -638,12 +589,36 @@ async fn run_vector(rel: &'static str) {
     );
 }
 
+/// A case's cleanup is certain only when it reached every boundary of its end (`finished` holds none of their
+/// problems) and the normal synth child's exit is confirmed.
+fn case_settled(finished: &[String], exit_settled: bool) -> bool {
+    finished.is_empty() && exit_settled
+}
+
+/// Whether the test root may be deleted: the case joined and reported itself settled. A case that panicked or
+/// failed to join has no result, never a settled one.
+fn root_may_go(case: &Result<(Vec<String>, bool), tokio::task::JoinError>) -> bool {
+    matches!(case, Ok((_, true)))
+}
+
+impl Synth {
+    /// The other branch of the root decision: legacy children are still ended, the root is kept and the case fails.
+    async fn keep(self) {
+        let unobserved = self.end_children().await;
+        panic!(
+            "the case or the normal synth child exit is not settled; the test root is kept \
+             ({unobserved} legacy child exit(s) unobserved)"
+        );
+    }
+}
+
+/// The problems of the vector comparison, and whether the case is settled ([`case_settled`]).
 async fn run_case(
     v: Value,
     launch: Launch,
     core: CoreLaunch,
     done: Arc<Mutex<HashMap<String, u64>>>,
-) -> Vec<String> {
+) -> (Vec<String>, bool) {
     let profile = &v["profile"];
     let mode = match profile["mode"].as_str() {
         Some("G") => Mode::G,
@@ -755,8 +730,10 @@ async fn run_case(
             "a pinned effect had no terminal state within {WAIT:?}"
         ));
     }
-    problems.extend(s.finish(WAIT).await);
+    let finished = s.finish(WAIT).await;
     ds.shutdown().await;
+    let settled = case_settled(&finished, ds.exit_settled());
+    problems.extend(finished);
     let mut record = sink.snapshot();
     record.synth_revision = ds
         .negotiated()
@@ -867,7 +844,7 @@ async fn run_case(
         }
     }
 
-    problems
+    (problems, settled)
 }
 
 // ------------------------------------------------------------------ harness regressions
@@ -944,10 +921,18 @@ async fn a_serve_panic_after_the_last_expected_response_fails_the_case() {
 async fn an_unfinished_cancelled_request_blocks_the_drain_boundary() {
     let call = |id: u64| json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "echo"}});
     let cancel = |id: u64| json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": id}});
-    // The stand-in for rmcp takes requests and cancels but never ends a handler or answers.
+    // The stand-in for rmcp takes requests and cancels but never ends a handler or answers. It records the id each
+    // request reached it under: its handler's end is acknowledged under that id and no other.
+    let received = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let record = received.clone();
     let mut s = Session::start(refuse_all(), |g| async move {
         let mut lines = BufReader::new(g.rmcp_input).lines();
-        while let Ok(Some(_)) = lines.next_line().await {}
+        while let Ok(Some(line)) = lines.next_line().await {
+            let m: Value = serde_json::from_str(&line).unwrap();
+            if m["method"] == "tools/call" {
+                record.lock().unwrap().push(m["id"].clone());
+            }
+        }
         g.handle.wait_end().await
     });
     for m in [call(1), call(2), cancel(1)] {
@@ -956,11 +941,15 @@ async fn an_unfinished_cancelled_request_blocks_the_drain_boundary() {
     // 1 is cancelled but its handler never ends, so 2 is still waiting: neither is terminal.
     assert!(!until_for(Duration::from_millis(500), || s.guard.settled(s.sent)).await);
     // Control: once 1's handler ends, 2 starts; cancelled and ended in turn, the guard settles.
-    s.guard.handler_ended(&json!(1));
+    assert!(until(|| !received.lock().unwrap().is_empty()).await);
+    let first = received.lock().unwrap()[0].clone();
+    s.guard.handler_ended(&first);
+    assert!(until(|| received.lock().unwrap().len() == 2).await);
+    let second = received.lock().unwrap()[1].clone();
     assert!(s.send(&cancel(2)).await);
     sleep(Duration::from_millis(100)).await;
     assert!(!s.guard.settled(s.sent));
-    s.guard.handler_ended(&json!(2));
+    s.guard.handler_ended(&second);
     assert!(until(|| s.guard.settled(s.sent)).await);
     // With 3 left cancelled and unfinished, the case's end reports the boundary it did not reach.
     for m in [call(3), cancel(3)] {
@@ -973,6 +962,66 @@ async fn an_unfinished_cancelled_request_blocks_the_drain_boundary() {
             .any(|p| p.starts_with("the Gateway did not settle")),
         "{problems:?}"
     );
+}
+
+/// Q1-R1 controls: the cleanup decision of a case. Every input is supplied; nothing here starts a process.
+#[test]
+fn a_case_is_settled_only_with_every_boundary_reached_and_the_normal_exit_confirmed() {
+    assert!(case_settled(&[], true));
+    assert!(!case_settled(&[], false), "an unconfirmed exit");
+    let failed = ["the serve task failed: synthetic".to_owned()];
+    assert!(!case_settled(&failed, true), "a boundary not reached");
+    assert!(!case_settled(&failed, false));
+}
+
+#[tokio::test]
+async fn the_root_goes_only_for_a_joined_settled_case() {
+    enum End {
+        Settled,
+        Unsettled,
+        Panics,
+    }
+    async fn ended(end: End) -> (Vec<String>, bool) {
+        match end {
+            // Ordinary comparison problems are separate from cleanup certainty.
+            End::Settled => (vec!["a comparison problem".to_owned()], true),
+            End::Unsettled => (Vec::new(), false),
+            End::Panics => panic!("synthetic case panic"),
+        }
+    }
+    assert!(root_may_go(&tokio::spawn(ended(End::Settled)).await));
+    assert!(!root_may_go(&tokio::spawn(ended(End::Unsettled)).await));
+    assert!(
+        !root_may_go(&tokio::spawn(ended(End::Panics)).await),
+        "a case panic leaves no result"
+    );
+    let cancelled = tokio::spawn(std::future::pending::<(Vec<String>, bool)>());
+    cancelled.abort();
+    assert!(
+        !root_may_go(&cancelled.await),
+        "a case that failed to join leaves no result"
+    );
+}
+
+/// The kept branch of the decision ends the case without deleting the root; the removal branch then deletes it.
+#[tokio::test]
+async fn an_unsettled_case_keeps_its_test_root() {
+    let roots = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/gateway/test-roots");
+    std::fs::create_dir_all(&roots).unwrap();
+    let root = roots.join(format!("gen-keep-{}", std::process::id()));
+    std::fs::create_dir(&root).expect("a new test root");
+    // Four levels under the root, as the real copy lays it out.
+    let dir = root.join("a/b/c/d");
+    std::fs::create_dir_all(&dir).unwrap();
+    let synth = || Synth {
+        dir: dir.clone(),
+        children: Arc::default(),
+    };
+    let kept = tokio::spawn(synth().keep()).await;
+    assert!(kept.is_err_and(|e| e.is_panic()), "the case fails");
+    assert!(root.is_dir(), "the root is kept");
+    synth().remove().await;
+    assert!(!root.try_exists().unwrap(), "the removal branch deletes it");
 }
 
 macro_rules! vectors {

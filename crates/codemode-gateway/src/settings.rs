@@ -1,15 +1,14 @@
-//! R2 settings: `<root>/.local/config/gateway.json`, strict version 1 schema.
+//! R2 settings: `<root>/.local/config/gateway.json`, strict v1 and v2 selection after common object proof.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
-use std::fs;
-use std::io::Read;
+
 use std::path::Path;
 
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 
-use crate::root::is_link;
+use crate::broker::{Grant, Grants, Registration};
 use crate::start::StartError;
 
 pub const MAX_SETTINGS_BYTES: usize = 64 * 1024;
@@ -144,6 +143,10 @@ fn string(v: &Value) -> Result<&str, StartError> {
 
 fn profile(v: &Value) -> Result<Profile, StartError> {
     let o = exact(v, &["mode", "host", "record"])?;
+    profile_fields(o)
+}
+
+fn profile_fields(o: &Map<String, Value>) -> Result<Profile, StartError> {
     let mode = match string(&o["mode"])? {
         "G" => Mode::G,
         "H" => Mode::H,
@@ -191,22 +194,155 @@ pub fn strict_json(bytes: &[u8]) -> Option<Value> {
     Some(v)
 }
 
-impl Settings {
-    pub fn parse(bytes: &[u8]) -> Result<Self, StartError> {
-        if bytes.len() > MAX_SETTINGS_BYTES {
-            return Err(StartError::SettingsTooLarge);
+fn decode(bytes: &[u8]) -> Result<Value, StartError> {
+    if bytes.len() > MAX_SETTINGS_BYTES {
+        return Err(StartError::SettingsTooLarge);
+    }
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    let parsed = Strict::deserialize(&mut de).and_then(|s| de.end().map(|()| s));
+    let Strict(root) = parsed.map_err(|e| {
+        if e.to_string().contains(DUPLICATE) {
+            StartError::SettingsDuplicate
+        } else {
+            StartError::SettingsMalformed
         }
-        let mut de = serde_json::Deserializer::from_slice(bytes);
-        let parsed = Strict::deserialize(&mut de).and_then(|s| de.end().map(|()| s));
-        let Strict(root) = parsed.map_err(|e| {
-            if e.to_string().contains(DUPLICATE) {
-                StartError::SettingsDuplicate
-            } else {
-                StartError::SettingsMalformed
-            }
-        })?;
+    })?;
 
-        let o = exact(&root, &["version", "profiles", "servers"])?;
+    Ok(root)
+}
+
+/// A parsed, fixed process snapshot. No v2 registration can be constructed from
+/// a caller's JSON or a v1 server list.
+pub struct Configuration {
+    profiles: BTreeMap<String, Profile>,
+    policy: Policy,
+}
+
+enum Policy {
+    Legacy(Vec<ServerEntry>),
+    Exact(BTreeMap<String, Grants>),
+}
+
+fn grants(value: &Value, allow_run: bool) -> Result<Grants, StartError> {
+    let mut list = Grants::default();
+    for item in value.as_array().ok_or(StartError::SettingsInvalid)? {
+        let op = Grant::parse(string(item)?).ok_or(StartError::SettingsInvalid)?;
+        if !allow_run && op == Grant::RunFixed {
+            return Err(StartError::SettingsInvalid);
+        }
+        if !list.insert(op) {
+            return Err(StartError::SettingsDuplicate);
+        }
+    }
+    Ok(list)
+}
+
+impl Configuration {
+    pub fn load(root: &Path) -> Result<Self, StartError> {
+        Self::load_between(root, |_| {})
+    }
+
+    /// The loader with its test seam: see `spawn::read_policy_between`. Only a proven snapshot is parsed.
+    pub(crate) fn load_between(
+        root: &Path,
+        between: impl FnOnce(&mut crate::spawn::Pinned),
+    ) -> Result<Self, StartError> {
+        let path = root.join(".local").join("config").join("gateway.json");
+        let bytes = crate::spawn::read_policy_between(&path, MAX_SETTINGS_BYTES, between)?;
+        Self::parse(&bytes)
+    }
+
+    fn parse(bytes: &[u8]) -> Result<Self, StartError> {
+        let value = decode(bytes)?;
+        match value.get("version").and_then(Value::as_u64) {
+            Some(1) => {
+                let s = Settings::legacy(&value)?;
+                Ok(Self {
+                    profiles: s.profiles,
+                    policy: Policy::Legacy(s.servers),
+                })
+            }
+            Some(2) => Self::exact_policy(&value),
+            _ => Err(StartError::SettingsInvalid),
+        }
+    }
+
+    fn exact_policy(value: &Value) -> Result<Self, StartError> {
+        let o = exact(value, &["version", "user", "hosts", "profiles", "servers"])?;
+        let user = grants(&o["user"], true)?;
+        let hosts = exact(&o["hosts"], &["codex", "claude-code"])?;
+        let codex = grants(&hosts["codex"], true)?;
+        let claude = grants(&hosts["claude-code"], true)?;
+        let server = match o["servers"]
+            .as_array()
+            .ok_or(StartError::SettingsInvalid)?
+            .as_slice()
+        {
+            [] => Grants::default(),
+            [s] => {
+                let item = exact(s, &["server_id", "allow"])?;
+                if string(&item["server_id"])? != SERVER_ID {
+                    return Err(StartError::SettingsInvalid);
+                }
+                grants(&item["allow"], false)?
+            }
+            _ => return Err(StartError::SettingsInvalid),
+        };
+        let entries = o["profiles"]
+            .as_object()
+            .filter(|m| !m.is_empty())
+            .ok_or(StartError::SettingsInvalid)?;
+        let mut profiles = BTreeMap::new();
+        let mut selected = BTreeMap::new();
+        for (name, entry) in entries {
+            if !valid_name(name) {
+                return Err(StartError::SettingsInvalid);
+            }
+            let obj = exact(entry, &["host", "mode", "record", "allow"])?;
+            let p = profile_fields(obj)?;
+            let host = match p.host {
+                Host::Codex => codex,
+                Host::ClaudeCode => claude,
+            };
+            let access = grants(&obj["allow"], p.mode == Mode::G)?;
+            profiles.insert(name.clone(), p);
+            selected.insert(name.clone(), user.effective(host, access, server, p.mode));
+        }
+        Ok(Self {
+            profiles,
+            policy: Policy::Exact(selected),
+        })
+    }
+
+    pub fn profile(&self, name: &str) -> Result<&Profile, StartError> {
+        self.profiles.get(name).ok_or(StartError::UnknownProfile)
+    }
+
+    pub fn registration(&self, name: &str) -> Result<Registration, StartError> {
+        let p = *self.profile(name)?;
+        match &self.policy {
+            Policy::Legacy(s) => Ok(Registration::from_servers(s)),
+            Policy::Exact(sets) => Ok(Registration::selected(
+                name,
+                p,
+                *sets.get(name).ok_or(StartError::UnknownProfile)?,
+            )),
+        }
+    }
+
+    pub fn v2(&self) -> bool {
+        matches!(&self.policy, Policy::Exact(_))
+    }
+}
+
+impl Settings {
+    /// Legacy library surface. Never translate an exact policy into a v1 list.
+    pub fn parse(bytes: &[u8]) -> Result<Self, StartError> {
+        Self::legacy(&decode(bytes)?)
+    }
+
+    fn legacy(root: &Value) -> Result<Self, StartError> {
+        let o = exact(root, &["version", "profiles", "servers"])?;
         if o["version"].as_u64() != Some(1) {
             return Err(StartError::SettingsInvalid);
         }
@@ -231,32 +367,15 @@ impl Settings {
         Ok(Settings { profiles, servers })
     }
 
-    /// Reads the fixed file once; a missing file, link or reparse point on it or its directories is refused.
     pub fn load(root: &Path) -> Result<Self, StartError> {
-        let local = root.join(".local");
-        let config = local.join("config");
-        let file = config.join("gateway.json");
-        for p in [&local, &config, &file] {
-            match fs::symlink_metadata(p) {
-                Ok(m) if is_link(&m) => return Err(StartError::SettingsLink),
-                Ok(_) => {}
-                Err(_) => return Err(StartError::SettingsMissing),
-            }
-        }
-        let f = fs::File::open(&file).map_err(|_| StartError::SettingsMissing)?;
-        if !f
-            .metadata()
-            .map_err(|_| StartError::SettingsMissing)?
-            .is_file()
-        {
-            return Err(StartError::SettingsMissing);
-        }
-        // One byte over the cap proves oversize without trusting the file length.
-        let mut buf = Vec::new();
-        f.take(MAX_SETTINGS_BYTES as u64 + 1)
-            .read_to_end(&mut buf)
-            .map_err(|_| StartError::SettingsMissing)?;
-        Self::parse(&buf)
+        let loaded = Configuration::load(root)?;
+        let Policy::Legacy(servers) = loaded.policy else {
+            return Err(StartError::SettingsInvalid);
+        };
+        Ok(Self {
+            profiles: loaded.profiles,
+            servers,
+        })
     }
 
     pub fn profile(&self, name: &str) -> Result<&Profile, StartError> {

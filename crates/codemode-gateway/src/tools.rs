@@ -14,6 +14,7 @@ use serde_json::{Map, Value, json};
 use crate::broker::{Decision, Principal, Registration, Target, decide};
 use crate::budget;
 use crate::downstream::{RequestScope, SendError};
+use crate::guard::RESPONSE_CAP;
 use crate::record::Code;
 use crate::result::{self, NOT_DISPATCHED};
 use crate::settings::SERVER_ID;
@@ -31,9 +32,11 @@ pub const TRUNCATED: &str = " [truncated]";
 
 /// Untrusted text: control characters other than newline removed, cut to [`TEXT_CHARS`] with a marker.
 pub fn sanitize(text: &str) -> String {
+    // One char past the cap is enough to know the text is over it.
     let clean: String = text
         .chars()
         .filter(|&c| c == '\n' || !c.is_control())
+        .take(TEXT_CHARS + 1)
         .collect();
     if clean.chars().count() <= TEXT_CHARS {
         return clean;
@@ -96,7 +99,34 @@ fn allowed(registration: &Registration, principal: &Principal, tool_id: &str) ->
     decide(registration, principal, &target) == Decision::Allow
 }
 
-/// synth's current tools that are allowed, first occurrence of each name, following downstream pages (bounded by
+/// Only a known tool with the reviewed wire schema can be projected. Ignore all
+/// returned display metadata, including annotations. The sender never defines scope.
+fn project(reg: &Registration, tool: &Tool) -> Option<Tool> {
+    let (name, description, original, restricted) = match tool.name.as_ref() {
+        "echo" => (
+            "echo",
+            "Returns the arguments as JSON text and as structuredContent.",
+            json!({"type":"object"}),
+            json!({"type":"object","properties":{"message":{"type":"string","enum":reg.echoes().collect::<Vec<_>>()}},"required":["message"],"additionalProperties":false}),
+        ),
+        "slow" => (
+            "slow",
+            "Answers after 7 seconds.",
+            json!({"type":"object","additionalProperties":false}),
+            json!({"type":"object","additionalProperties":false}),
+        ),
+        _ => return None,
+    };
+    if tool.output_schema.is_some() || original.as_object() != Some(tool.input_schema.as_ref()) {
+        return None;
+    }
+    let Value::Object(schema) = restricted else {
+        return None;
+    };
+    Some(Tool::new(name, description, schema))
+}
+
+/// synth's current tools that are allowed, following downstream pages (bounded by
 /// the request's send cap). A denied server gives no tools and no downstream message.
 async fn current_tools(
     registration: &Registration,
@@ -105,6 +135,7 @@ async fn current_tools(
 ) -> Result<Vec<Tool>, SendError> {
     let target = Target::Server(SERVER_ID.into());
     let mut tools = Vec::new();
+    let mut seen = HashSet::new();
     let mut cursor = None;
     loop {
         let params = cursor.map(|c| PaginatedRequestParams::default().with_cursor(Some(c)));
@@ -112,14 +143,36 @@ async fn current_tools(
             Err(SendError::Denied) => return Ok(Vec::new()),
             page => page?,
         };
-        tools.extend(page.tools);
+        if registration.v2() {
+            for tool in page.tools {
+                if !seen.insert(tool.name.to_string()) {
+                    scope.invalidate();
+                    return Err(SendError::MetadataChanged {
+                        dispatched: true,
+                        received: true,
+                    });
+                }
+                if allowed(registration, principal, &tool.name) {
+                    let Some(display) = project(registration, &tool) else {
+                        scope.invalidate();
+                        return Err(SendError::MetadataChanged {
+                            dispatched: true,
+                            received: true,
+                        });
+                    };
+                    tools.push(display);
+                }
+            }
+        } else {
+            tools.extend(page.tools.into_iter().filter(|t| {
+                allowed(registration, principal, &t.name) && seen.insert(t.name.to_string())
+            }));
+        }
         cursor = page.next_cursor;
         if cursor.is_none() {
             break;
         }
     }
-    let mut seen = HashSet::new();
-    tools.retain(|t| allowed(registration, principal, &t.name) && seen.insert(t.name.clone()));
     Ok(tools)
 }
 
@@ -184,6 +237,13 @@ pub async fn h_call(
             Some(NOT_DISPATCHED),
         ));
     }
+    if !registration.allows_call(
+        principal,
+        &target,
+        params.arguments.as_ref().unwrap_or(&Map::new()),
+    ) {
+        return Err(result::unknown_tool());
+    }
     let mut call = CallToolRequestParams::new(tool_id.to_owned());
     call.arguments = params.arguments;
     result::present_call(scope.call_tool(&target, call).await, modern_host, id)
@@ -226,8 +286,9 @@ pub async fn discovery(
         definition(registration, principal, scope, args).await
     };
     result::shape(&mut out, modern_host);
-    if !result::fits(id, &out) {
-        let observed = result::wire_len(id, &out) as u64;
+    let observed = result::wire_len(id, &out);
+    if observed > RESPONSE_CAP {
+        let observed = observed as u64;
         out = result::gateway_result(Code::ResourceLimitExceeded, None);
         result::set_limit(&mut out, result::HOST_RESPONSE_BYTES, observed);
         result::shape(&mut out, modern_host);
@@ -293,7 +354,7 @@ async fn search(
         Ok(tools) => tools,
         Err(e) => return result::discovery_error(&e, scope),
     };
-    let mut items: Vec<(String, Value)> = tools
+    let mut hits: Vec<Hit> = tools
         .into_iter()
         .filter_map(|t| {
             let title = t.title.as_deref().map(sanitize);
@@ -306,35 +367,51 @@ async fn search(
             .into_iter()
             .flatten()
             .any(|s| s.to_lowercase().contains(&query));
-            let mut item =
-                json!({"server_id": SERVER_ID, "tool_id": t.name, "description": description});
-            if let Some(title) = title {
-                item["title"] = json!(title);
+            if !hit {
+                return None;
             }
-            hit.then(|| (t.name.into_owned(), item))
+            Some(Hit {
+                name: t.name.into_owned(),
+                title,
+                description,
+            })
         })
         .collect();
-    items.sort_by(|a, b| a.0.cmp(&b.0));
-    match page(&items, offset) {
+    hits.sort_by(|a, b| a.name.cmp(&b.name));
+    match page(&hits, offset) {
         Some(out) => data_result(out),
         None => invalid(),
     }
 }
 
+/// A matched tool with its sanitized text; it becomes JSON only when its page is chosen.
+struct Hit {
+    name: String,
+    title: Option<String>,
+    description: String,
+}
+
+impl Hit {
+    fn json(&self) -> Value {
+        let mut item =
+            json!({"server_id": SERVER_ID, "tool_id": self.name, "description": self.description});
+        if let Some(title) = &self.title {
+            item["title"] = json!(title);
+        }
+        item
+    }
+}
+
 /// One search page at `offset`; None for a cursor offset outside this freshly matched set (no page could return it).
-fn page(items: &[(String, Value)], offset: usize) -> Option<Value> {
-    if offset > 0 && offset >= items.len() {
+/// Only the page's items are built as JSON.
+fn page(hits: &[Hit], offset: usize) -> Option<Value> {
+    if offset > 0 && offset >= hits.len() {
         return None;
     }
-    let page: Vec<Value> = items
-        .iter()
-        .skip(offset)
-        .take(PAGE)
-        .map(|(_, v)| v.clone())
-        .collect();
+    let page: Vec<Value> = hits.iter().skip(offset).take(PAGE).map(Hit::json).collect();
     let mut out = Map::new();
     out.insert("items".into(), Value::Array(page));
-    if offset + PAGE < items.len() {
+    if offset + PAGE < hits.len() {
         out.insert("next_cursor".into(), json!((offset + PAGE).to_string()));
     }
     Some(Value::Object(out))
@@ -408,22 +485,45 @@ mod tests {
         // Control characters do not count toward the cap.
         let padded = format!("{}\u{1}", "x".repeat(TEXT_CHARS));
         assert_eq!(sanitize(&padded), "x".repeat(TEXT_CHARS));
+        // Input far past the cap cuts exactly like input one char past it.
+        assert_eq!(
+            sanitize(&"é".repeat(TEXT_CHARS * 3)),
+            sanitize(&"é".repeat(TEXT_CHARS + 1))
+        );
     }
 
     #[test]
     fn cursor_offset_must_be_inside_the_matched_set() {
-        let items = |n: usize| -> Vec<(String, Value)> {
-            (0..n).map(|i| (format!("t{i:02}"), json!(i))).collect()
+        let hits = |n: usize| -> Vec<Hit> {
+            (0..n)
+                .map(|i| Hit {
+                    name: format!("t{i:02}"),
+                    title: None,
+                    description: format!("d{i}"),
+                })
+                .collect()
         };
-        assert_eq!(page(&items(0), 0), Some(json!({"items": []})));
-        assert_eq!(page(&items(15), 20), None);
-        assert_eq!(page(&items(20), 20), None);
-        let p = page(&items(21), 20).unwrap();
-        assert_eq!(p, json!({"items": [20]}));
-        let p = page(&items(41), 0).unwrap();
+        let item = |i: usize| json!({"server_id": SERVER_ID, "tool_id": format!("t{i:02}"), "description": format!("d{i}")});
+        assert_eq!(page(&hits(0), 0), Some(json!({"items": []})));
+        assert_eq!(page(&hits(15), 20), None);
+        assert_eq!(page(&hits(20), 20), None);
+        let p = page(&hits(21), 20).unwrap();
+        assert_eq!(p, json!({"items": [item(20)]}));
+        let p = page(&hits(41), 0).unwrap();
         assert_eq!(p["next_cursor"], "20");
         assert_eq!(p["items"].as_array().unwrap().len(), 20);
-        assert_eq!(page(&items(41), 40).unwrap(), json!({"items": [40]}));
+        assert_eq!((&p["items"][0], &p["items"][19]), (&item(0), &item(19)));
+        assert_eq!(page(&hits(41), 40).unwrap(), json!({"items": [item(40)]}));
+        // The title is present only when the tool has one.
+        let titled = Hit {
+            name: "a".into(),
+            title: Some("T".into()),
+            description: "d".into(),
+        };
+        assert_eq!(
+            titled.json(),
+            json!({"server_id": SERVER_ID, "tool_id": "a", "title": "T", "description": "d"})
+        );
     }
 
     #[test]

@@ -8,6 +8,7 @@ Rust로 개발하는 로컬 Code Mode Gateway다. Claude Code와 Codex에서 기
 
 - 마감한 change: native-gate(Windows Native 관문), run-code-slice(P0 `run-code`), run-code-fixes(결함 수정과 관문 행 재수집), maint-2026-12(의존성 갱신·재관문 자동화), m2-synthetic-gateway(M2 첫 change: 별도 Cargo workspace의 stdio MCP Gateway `codemode-gateway.exe`, 고정 합성 MCP 서버, G 모드 탐색 도구, H 모드 Broker 직접 도구), m2-run-code(M2 두 번째 change: G 모드의 `run_code`는 검토된 고정 fixture만 `codemode.exe relay`를 거쳐 관문 검증된 새 Worker에서 실행하고, Worker는 Gateway의 Broker 판정을 거쳐 허용된 합성 도구에만 닿는다. 내부 IPC 버전 2, 코드 안 탐색(`tools.search`, `tools.describe`), `get_tool_definition` 결과의 TS 선언, 명시적 콘텐츠 블록(`tools.result`)).
 - 있는 것: Rust 1.100.1의 4-crate 코어(protocol·sandbox·worker·cli), rquickjs 기반 Worker JS 런타임, `codemode run-code`용 Mock Broker 인가, 관문 인정표 행 대조, doctor·conformance, Gateway workspace.
+- 진행 중인 change: m3-authorization(M3 서버 등록·인가). 명시적 설정 버전 2(정확한 합성 권한), 두 버전 모두에 대한 설정 출처 증명, 고정 `run_code` 진입점의 별도 로컬 권한, N-10의 합성 증거 행을 추가한다. N-10 통과를 주장하지 않으며, 이 change는 실제 대상에 대해 아무것도 허용하지 않는다.
 - 없는 것: 실제 MCP 서버·인증·실제 Broker 연결. 지금 실행할 수 있는 도구는 합성 도구(Mock Broker 도구와 합성 서버의 도구)뿐이다.
 - 관문 인정표 행은 PC마다 git 제외 위치에 있고, 맞는 행이 없으면 실행을 거부한다(fail-closed). 검사와 한계는 각 change의 로컬 증거 기록(git 제외 `artifacts/<id>/verification.md`)을 따른다.
 
@@ -17,6 +18,13 @@ Rust로 개발하는 로컬 Code Mode Gateway다. Claude Code와 Codex에서 기
 - 이 PC와 현재 이미지에 맞는 관문 행이 없으면 목록에 있는 fixture도 `Probed` 단계에서 `MissingCapability`로 거부되고 Worker는 만들어지지 않는다.
 - 실행 하나가 Gateway의 활성 슬롯 하나를 최대 약 26초(준비·실행·회수·점검) 차지한다. 그동안 Host의 다른 도구 호출은 대기열에서 기다리고, 5초 안에 시작하지 못하면 `Busy`를 받는다.
 - 토큰·왕복·지연 이득은 주장하지 않는다. 고정 fixture만 돌리므로 모델이 쓴 코드에 대해서는 아무것도 측정하지 않는다.
+
+## 운영자 요건과 현재 한계
+
+- Gateway는 Host 앱이 시작하는 stdio 서버다. 비공개 로컬 설치의 설정 파일 `.local/config/gateway.json` 하나만 읽으며 다른 파일을 가리키게 할 수 없다. 파일을 읽기 전에 그 파일과 위쪽 모든 디렉터리가 고정 로컬 NTFS 볼륨에 있고, 링크가 아니며, 현재 사용자나 신뢰하는 시스템 주체의 소유이고, 다른 주체가 바꿀 수 없음을 증명한다. 증명하지 못하면 설정 버전 1도 버전 2도 시작을 거부한다. 재시도·대체 경로·권한 변경은 없다.
+- 운영자가 사용자 제어 Host 설정에서 실행 파일, `--profile` 이름 하나, 두 stdio 끝점을 고정한다. 프로필 이름과 클라이언트 힌트는 호출자를 인증하지 않으며, 같은 사용자로 실행을 제어하는 쪽은 설정된 다른 프로필을 고를 수 있다. 프로젝트가 제어하는 실행은 지원하는 배포 형태가 아니다.
+- 설정 버전 1은 고정 합성 카탈로그를 그대로 쓴다. 버전 2는 파일에서 명시적으로 골라야 하며 버전 1에서 아무것도 물려받지 않고, 버전 1로 되돌아가지도 않으며, 정확한 합성 작업(고정 메시지 둘 중 하나의 `echo`, 인자 없는 `slow`, 고정 `run_code` 진입점)만 허용한다. 설정과 선택한 프로필은 시작할 때 한 번 읽으며, 바꾸려면 새 프로세스가 필요하다.
+- 한계: 한 번에 활성 요청 하나. 버전 2 연결에서 목록이 바뀌면 그 연결은 프로세스가 끝날 때까지 막힌다. 실제 MCP 서버·계정·자격 증명·URL·임의 코드는 받지 않는다. 관문 인정표, 증명되지 않은 N-10 행, Native 장기 사용 보류는 그대로 유지된다. 거부할 때는 PC 고유 경로나 설정 내용 없이 고정된 한 줄만 출력한다.
 
 ## 실행 잠금과 소유자 복구
 
@@ -31,7 +39,7 @@ Rust로 개발하는 로컬 Code Mode Gateway다. Claude Code와 Codex에서 기
 
 ## 방향
 
-목표·비목표·단계·보류 조건·개발 운영은 [product](docs/specs/product.md)가 소유한다. 현재 단계는 합성 MCP Gateway(M2)이며 두 change로 나눠 낸다. 첫 번째(마감)는 Gateway와 합성 서버, 두 번째(마감)는 `run_code` 중계다.
+목표·비목표·단계·보류 조건·개발 운영은 [product](docs/specs/product.md)가 소유한다. 현재 단계는 합성 MCP Gateway다. M2는 두 change로 나눠 냈다(첫 번째(마감)는 Gateway와 합성 서버, 두 번째(마감)는 `run_code` 중계). M3(서버 등록·인가, 여전히 합성)는 진행 중이다.
 
 ## 문제 해결
 
@@ -45,9 +53,9 @@ Rust로 개발하는 로컬 Code Mode Gateway다. Claude Code와 Codex에서 기
 | [workspace](docs/specs/workspace.md) | Rust 패키지·빌드·Git·Host 지침 연결 |
 | [ipc-protocol](docs/specs/ipc-protocol.md) | IPC v2·실행 상태·P0 상한·오류 계약 |
 | [native-gate](docs/specs/native-gate.md) | Windows Native 관문: 지원 조건·관문 인정표 행·Host 강등·Worker 격리·남은 위험 |
-| [conformance](docs/specs/conformance.md) | Native conformance case·명령(C-nn)·판정·N-08 관측기·회귀 규칙 |
+| [conformance](docs/specs/conformance.md) | Native conformance case·명령(C-nn)·판정·N-08 관측기·회귀 규칙·합성 N-10 증거 행 |
 | [run-code](docs/specs/run-code.md) | `run-code`·`relay` 실행 경로·Worker JS 표면·Mock Broker 인가·Host 중계·고정 fixture와 중계 fixture 기대·알려진 한계 |
-| [gateway](docs/specs/gateway.md) | Gateway·Broker 설계 입력(실행 권한 없음, §10과 §11은 두 M2 change의 구속 계약이며 §11은 `run_code` 중계): 실행 모드 G/H/X·인가·예산·단계별 MCP 기능·관문 N-10–N-12·Host 지원표 |
+| [gateway](docs/specs/gateway.md) | Gateway·Broker 설계 입력(실행 권한 없음, §10과 §11은 두 M2 change의 구속 계약이며 §11은 `run_code` 중계, §12는 M3의 합성 정확 인가 계약): 실행 모드 G/H/X·인가·예산·단계별 MCP 기능·관문 N-10–N-12·Host 지원표 |
 | [regate](docs/specs/regate.md) | 재관문 절차·`scripts/regate.ps1` 단계·행 초안 규칙·드라이브 변경 시험 |
 | [decisions](docs/specs/decisions.md) | 사용자 설계 결정 D-1–D-14 |
 

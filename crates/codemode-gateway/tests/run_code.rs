@@ -2,8 +2,11 @@
 //! pipes), a scripted synth and the paused Tokio clock. Every script string is self-written and fixed here; the core
 //! peer plays the core's side of the relay frames of spec R3.
 
+use std::io;
+use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use codemode_gateway::broker::Principal;
@@ -17,10 +20,14 @@ use codemode_gateway::server;
 use codemode_gateway::settings::{Host, Mode, Settings};
 use codemode_gateway::start::HintResult;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream, duplex};
+use tokio::io::{
+    AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, DuplexStream,
+    ReadBuf, duplex,
+};
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::{Instant, sleep_until, timeout};
 
+use common::*;
 use harness::*;
 
 const RUN_ID: &str = "0123456789abcdef0123456789abcdef";
@@ -34,6 +41,9 @@ struct Peer {
     from_gateway: DuplexStream,
     to_gateway: DuplexStream,
     exit: Option<oneshot::Sender<bool>>,
+    /// Reports the release of the Gateway's reader adapter over this core's stdout: its drop, the last step of the
+    /// reader's settlement.
+    settled: Option<oneshot::Receiver<()>>,
 }
 
 /// Every core the Gateway starts, its starts and its terminations through the "child handle".
@@ -41,6 +51,71 @@ struct Cores {
     rx: mpsc::UnboundedReceiver<Peer>,
     starts: Arc<AtomicU32>,
     killed: Arc<AtomicU32>,
+    /// Bytes the core's stdin adapter has accepted from the Gateway so far, over every core started.
+    accepted: Arc<AtomicUsize>,
+}
+
+/// The core's stdin as the Gateway writes it: every write result is passed through unchanged, and the bytes the buffer
+/// accepted are counted, so a test observes the handed-off prefix at the adapter instead of assuming it.
+struct Counted {
+    inner: DuplexStream,
+    accepted: Arc<AtomicUsize>,
+}
+
+impl AsyncWrite for Counted {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let polled = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = &polled {
+            self.accepted.fetch_add(*n, Ordering::SeqCst);
+        }
+        polled
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// The core's stdout as the Gateway reads it: reads pass through unchanged, and the adapter's drop (what the reader's
+/// settlement ends with) is reported, so a test observes the release instead of assuming it.
+struct Watched {
+    inner: DuplexStream,
+    gone: Option<oneshot::Sender<()>>,
+}
+
+impl AsyncRead for Watched {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl Drop for Watched {
+    fn drop(&mut self) {
+        if let Some(gone) = self.gone.take() {
+            let _ = gone.send(());
+        }
+    }
+}
+
+/// Waits, within a bound, until the Gateway's reader has let go of a core's stdout adapter. Another core is started
+/// only after this: the reader's slot admits no start while the earlier read is unresolved.
+async fn released(settled: oneshot::Receiver<()>) {
+    timeout(LONG, settled)
+        .await
+        .expect("the reader released the core's stdout within the bound")
+        .expect("the adapter's drop was reported");
 }
 
 fn cores() -> (CoreLaunch, Cores) {
@@ -52,23 +127,32 @@ fn cores_with(buffer: usize) -> (CoreLaunch, Cores) {
     let (tx, rx) = mpsc::unbounded_channel();
     let starts = Arc::new(AtomicU32::new(0));
     let killed = Arc::new(AtomicU32::new(0));
-    let (s, k) = (starts.clone(), killed.clone());
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let (s, k, taken) = (starts.clone(), killed.clone(), accepted.clone());
     let launch = CoreLaunch::Pipes(Box::new(move || {
         s.fetch_add(1, Ordering::SeqCst);
         let (gateway_in, from_gateway) = duplex(buffer);
         let (to_gateway, gateway_out) = duplex(8 * MIB);
         let (exit, exited) = oneshot::channel();
+        let (gone, settled) = oneshot::channel();
         let _ = tx.send(Peer {
             from_gateway,
             to_gateway,
             exit: Some(exit),
+            settled: Some(settled),
         });
         let k = k.clone();
         let kill = Arc::new(Notify::new());
         let killed = kill.clone();
         Ok(Core {
-            output: Box::new(gateway_out),
-            input: Box::new(gateway_in),
+            output: Box::new(Watched {
+                inner: gateway_out,
+                gone: Some(gone),
+            }),
+            input: Box::new(Counted {
+                inner: gateway_in,
+                accepted: taken.clone(),
+            }),
             terminate: Box::new(move || {
                 k.fetch_add(1, Ordering::SeqCst);
                 kill.notify_one();
@@ -82,7 +166,15 @@ fn cores_with(buffer: usize) -> (CoreLaunch, Cores) {
             }),
         })
     }));
-    (launch, Cores { rx, starts, killed })
+    (
+        launch,
+        Cores {
+            rx,
+            starts,
+            killed,
+            accepted,
+        },
+    )
 }
 
 impl Cores {
@@ -97,10 +189,44 @@ impl Cores {
     fn killed(&self) -> u32 {
         self.killed.load(Ordering::SeqCst)
     }
+
+    fn accepted(&self) -> usize {
+        self.accepted.load(Ordering::SeqCst)
+    }
+
+    /// Waits, within a bound, until the Gateway has handed `bytes` to the core's stdin buffer.
+    async fn handed_off(&self, bytes: usize) {
+        for _ in 0..50 {
+            if self.accepted() >= bytes {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        panic!(
+            "the Gateway handed off only {} bytes of run",
+            self.accepted()
+        );
+    }
 }
 
 impl Peer {
     /// The exit observation fails (a wait error or a lost observer): no proof of exit.
+    /// The modeled process exit closes its stdout (an exited core has no writer left), and the Gateway's reader is then
+    /// observed, by the adapter's own drop within a bound, to have let go of it. A held-open stdout stays a negative
+    /// control; every positive that follows a run with another start waits for this first.
+    async fn exited(&mut self) {
+        self.to_gateway = duplex(1).0;
+        let settled = self.take_settled();
+        released(settled).await;
+    }
+
+    /// The reader's release signal, for a peer that is dropped (its exit) before the Gateway's answer is read.
+    fn take_settled(&mut self) -> oneshot::Receiver<()> {
+        self.settled
+            .take()
+            .expect("the release signal is taken once")
+    }
+
     fn observer_fails(&mut self) {
         if let Some(exit) = self.exit.take() {
             let _ = exit.send(false);
@@ -295,6 +421,7 @@ async fn a_completed_run_returns_its_value_and_run_object() {
             want["resultType"] = json!("complete");
         }
         assert_eq!(r["result"], want, "{rev:?}");
+        core.exited().await;
         // No input in the request means no input in run.
         s.start_call("run_code", json!({"code": "h"})).await;
         let mut core = cores.next().await;
@@ -327,6 +454,7 @@ async fn explicit_blocks_and_every_failure_form() {
     let r = s.recv().await;
     assert_eq!(r["result"]["content"], blocks);
     assert!(r["result"].get("isError").is_none());
+    core.exited().await;
     let limit = json!({"kind": "code_bytes", "observed": 65537});
     let rows = [
         (
@@ -411,6 +539,7 @@ async fn explicit_blocks_and_every_failure_form() {
         );
         // The core's limit stays in run.error; the Gateway adds no codemode.limit of its own.
         assert!(codemode.get("limit").is_none(), "{r}");
+        core.exited().await;
     }
     let rec = s.record();
     assert_eq!(
@@ -503,16 +632,19 @@ async fn pre_run_faults_terminate_the_core() {
         pre_run_refused(&mut s, &mut core).await;
         n += 1;
         assert_eq!(cores.killed(), n);
+        core.exited().await;
     }
     // An oversize header, core exit before hello, and no hello within the 10 s preparation bound.
     s.start_call("run_code", json!({"code": "g"})).await;
     let mut core = cores.next().await;
     core.header(1024 * 1024 + 64 * 1024 + 1).await;
     pre_run_refused(&mut s, &mut core).await;
+    core.exited().await;
     s.start_call("run_code", json!({"code": "g"})).await;
     let mut core = cores.next().await;
     core.to_gateway = duplex(1).0;
     pre_run_refused(&mut s, &mut core).await;
+    core.exited().await;
     let t0 = Instant::now();
     s.start_call("run_code", json!({"code": "g"})).await;
     let mut core = cores.next().await;
@@ -572,6 +704,7 @@ async fn active_faults_cancel_drain_and_never_terminate() {
         "no tool_result and no second cancel"
     );
     assert_eq!(s.sent(), [0; 3]);
+    core.exited().await;
     // Order faults, each followed by the core's exit: VerificationFailed without a run object.
     let tool_call = |id: u64| json!({"type": "tool_call", "call_id": id, "server_id": "synth", "tool_id": "echo", "arguments": {}});
     let faults: Vec<Vec<Value>> = vec![
@@ -587,6 +720,7 @@ async fn active_faults_cancel_drain_and_never_terminate() {
             core.send(f).await;
         }
         assert_eq!(core.recv().await, Some(violation.clone()), "{frames:?}");
+        let settled = core.take_settled();
         drop(core);
         let r = s.recv().await;
         assert!(is_state(&r, "VerificationFailed", None), "{r}");
@@ -595,6 +729,7 @@ async fn active_faults_cancel_drain_and_never_terminate() {
                 .get("run")
                 .is_none()
         );
+        released(settled).await;
     }
     // A call_id that does not increase, an oversize frame after started, and a second call in flight.
     s.start_call("run_code", json!({"code": "g"})).await;
@@ -604,16 +739,20 @@ async fn active_faults_cancel_drain_and_never_terminate() {
     core.call(1, "synth", "nope", json!({})).await;
     core.send(&tool_call(1)).await;
     assert_eq!(core.recv().await, Some(violation.clone()));
+    let settled = core.take_settled();
     drop(core);
     assert!(is_state(&s.recv().await, "VerificationFailed", None));
+    released(settled).await;
     s.start_call("run_code", json!({"code": "g"})).await;
     let mut core = cores.next().await;
     core.open().await;
     core.started().await;
     core.header(1024 * 1024 + 64 * 1024 + 1).await;
     assert_eq!(core.recv().await, Some(violation.clone()));
+    let settled = core.take_settled();
     drop(core);
     assert!(is_state(&s.recv().await, "VerificationFailed", None));
+    released(settled).await;
     s.start_call("run_code", json!({"code": "g"})).await;
     let mut core = cores.next().await;
     core.open().await;
@@ -1319,13 +1458,17 @@ async fn the_backstop_ends_a_silent_core() {
             .is_none()
     );
     assert_eq!(cores.killed(), 1);
+    // The terminated core's exit closes its stdout; its reader is released before another core starts.
+    core.exited().await;
     // Core exit in the active phase without a result is CleanupFailed too, with no termination.
     s.start_call("run_code", json!({"code": "g"})).await;
     let mut core = cores.next().await;
     core.open().await;
+    let settled = core.take_settled();
     drop(core);
     assert!(is_state(&s.recv().await, "CleanupFailed", None));
     assert_eq!(cores.killed(), 1);
+    released(settled).await;
     s.close().await;
 }
 
@@ -1420,6 +1563,11 @@ async fn a_core_that_stops_reading_meets_the_original_backstop() {
     s.start_call("run_code", json!({"code": "g"})).await;
     let mut core = cores.next().await;
     core.hello().await;
+    // m3 R6: a frame read before the first run byte is handed off is a pre-run fault (the core is terminated at
+    // once). This control is about a core that stops reading after it accepted a prefix of run, so the prefix is
+    // observed at the stdin adapter first: the 64-byte buffer takes exactly its capacity and then blocks.
+    cores.handed_off(64).await;
+    assert_eq!(cores.accepted(), 64, "the real backpressure of the buffer");
     core.started().await;
     for call_id in 0..4 {
         core.send(&json!({"type": "tool_call", "call_id": call_id, "server_id": "synth", "tool_id": "nope", "arguments": {}}))
@@ -1430,6 +1578,42 @@ async fn a_core_that_stops_reading_meets_the_original_backstop() {
     assert!(is_state(&r, "CleanupFailed", None), "{r}");
     assert_eq!(cores.killed(), 1);
     s.close().await;
+}
+
+/// m3 R6 read-ahead, both Host revisions: a frame the core writes right behind its hello, before the Gateway handed
+/// off any run byte, is a pre-run fault decided when it was read (the core is terminated, never receives a run
+/// frame); a call before started behind a fully handed-off run is a violation with exactly one cancel and no
+/// termination. The receiving core and the termination counter are observed.
+#[tokio::test(start_paused = true)]
+async fn early_frames_are_decided_when_they_are_read_on_both_revisions() {
+    for rev in [Rev::Legacy, Rev::Modern] {
+        let (launch, mut cores) = cores();
+        let mut s = g(rev, &["echo"], launch).await;
+        s.start_call("run_code", json!({"code": "g"})).await;
+        let mut core = cores.next().await;
+        core.hello().await;
+        core.started().await;
+        pre_run_refused(&mut s, &mut core).await;
+        assert_eq!(cores.killed(), 1, "the pre-run fault terminates the core");
+        core.exited().await;
+        s.start_call("run_code", json!({"code": "g"})).await;
+        let mut core = cores.next().await;
+        core.open().await;
+        core.send(&json!({"type": "tool_call", "call_id": 0, "server_id": "synth", "tool_id": "echo", "arguments": {}}))
+            .await;
+        assert_eq!(
+            core.recv().await,
+            Some(json!({"type": "cancel", "reason": "violation"}))
+        );
+        let settled = core.take_settled();
+        drop(core);
+        let r = s.recv().await;
+        assert!(is_state(&r, "VerificationFailed", None), "{r}");
+        assert_eq!(cores.killed(), 1, "an active violation never terminates");
+        released(settled).await;
+        assert_eq!(s.sent(), [0; 3], "no downstream send");
+        s.close().await;
+    }
 }
 
 /// C4 (R8, R10): closed stdout is not process exit. Without a result the run waits for exit and terminates the core at
@@ -1448,7 +1632,9 @@ async fn closed_stdout_is_not_process_exit() {
     assert_eq!(t0.elapsed(), Duration::from_secs(26));
     assert!(is_state(&r, "CleanupFailed", None), "{r}");
     assert_eq!(cores.killed(), 1);
+    let settled = core.take_settled();
     drop(core);
+    released(settled).await;
 
     let t0 = Instant::now();
     s.start_call("run_code", json!({"code": "g"})).await;
@@ -1586,440 +1772,9 @@ async fn a_failed_exit_observation_is_not_exit() {
     s.close().await;
 }
 
-mod harness {
-    // The harness of modes.rs, budgets.rs and results.rs with a core launch (m2-run-code R2) and the R8 session end.
-    #![allow(dead_code)]
-
-    use std::collections::BTreeMap;
-    use std::path::{Path, PathBuf};
-    use std::process::Stdio;
-    use std::sync::{Arc, Mutex};
-    use std::time::Duration;
-
-    use codemode_gateway::broker::{Principal, Registration};
-    use codemode_gateway::downstream::{Downstream, Launch, Pipes, SYNTH_EXE};
-    use codemode_gateway::guard::{HostGuard, SessionEnd};
-    use codemode_gateway::job::{FakeJob, JobError};
-    use codemode_gateway::record::{JobResult, Record};
-    use codemode_gateway::result::ORIGIN_KEY;
-    use codemode_gateway::run::CoreLaunch;
-    use codemode_gateway::server::{Gateway, Sink, guard_answer};
-    use codemode_gateway::settings::{Host, Mode, ServerEntry, Settings};
-    use codemode_gateway::start::HintResult;
-    use serde_json::{Value, json};
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, duplex, split};
-    use tokio::process::{Child, Command};
-    use tokio::task::JoinHandle;
-    use tokio::time::{sleep, timeout};
-
-    pub const MIB: usize = 1024 * 1024;
-    pub const META_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
-    pub const META_CAPS: &str = "io.modelcontextprotocol/clientCapabilities";
-    pub const META_INFO: &str = "io.modelcontextprotocol/clientInfo";
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum Rev {
-        Legacy,
-        Modern,
-    }
-
-    pub fn registration_of(servers: &[(&str, &[&str])]) -> Registration {
-        Registration::from_settings(&Settings {
-            profiles: BTreeMap::new(),
-            servers: servers
-                .iter()
-                .map(|(id, allow)| ServerEntry {
-                    server_id: (*id).into(),
-                    allow: allow.iter().map(|t| (*t).into()).collect(),
-                })
-                .collect(),
-        })
-    }
-
-    pub fn registration(allow: &[&str]) -> Registration {
-        registration_of(&[("synth", allow)])
-    }
-
-    // ------------------------------------------------------------- downstream peers
-
-    /// A copy of the built synth under target/gateway/test-roots/<case>/, laid out as AC-10.
-    pub struct Synth {
-        pub dir: PathBuf,
-        children: Arc<Mutex<Vec<Child>>>,
-    }
-
-    impl Synth {
-        pub fn new(case: &str) -> Self {
-            let gateway = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/gateway");
-            let built = gateway.join("x86_64-pc-windows-msvc/debug").join(SYNTH_EXE);
-            assert!(
-                built.is_file(),
-                "build the workspace first: {built:?} is missing"
-            );
-            let root = std::fs::canonicalize(&gateway)
-                .unwrap()
-                .join("test-roots")
-                .join(case);
-            let root = PathBuf::from(root.to_str().unwrap().trim_start_matches(r"\\?\"));
-            let _ = std::fs::remove_dir_all(&root);
-            let dir = root.join("target/gateway/x86_64-pc-windows-msvc/debug");
-            std::fs::create_dir_all(&dir).unwrap();
-            std::fs::create_dir_all(root.join(".local/config")).unwrap();
-            std::fs::write(root.join("Cargo.toml"), "").unwrap();
-            std::fs::copy(&built, dir.join(SYNTH_EXE)).unwrap();
-            Self {
-                dir,
-                children: Arc::default(),
-            }
-        }
-
-        /// synth started by the Gateway as in serve.
-        pub fn launch(&self) -> Launch {
-            Launch::Exe(self.dir.clone())
-        }
-
-        /// synth started with --legacy-only, which only tests use.
-        pub fn legacy_launch(&self) -> Launch {
-            let exe = self.dir.join(SYNTH_EXE);
-            let children = self.children.clone();
-            Launch::Pipes(Box::new(move || {
-                let mut child = Command::new(&exe)
-                    .arg("--legacy-only")
-                    .current_dir(exe.parent().unwrap())
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::null())
-                    .kill_on_drop(true)
-                    .spawn()?;
-                let (Some(out), Some(input)) = (child.stdout.take(), child.stdin.take()) else {
-                    return Err(std::io::ErrorKind::BrokenPipe.into());
-                };
-                children.lock().unwrap().push(child);
-                Ok::<Pipes, std::io::Error>((Box::new(out), Box::new(input)))
-            }))
-        }
-
-        /// Ends any synth this test started and removes the test root.
-        pub async fn remove(self) {
-            let children: Vec<Child> = self.children.lock().unwrap().drain(..).collect();
-            for mut c in children {
-                let _ = c.start_kill();
-                let _ = timeout(Duration::from_secs(2), c.wait()).await;
-            }
-            let root = self.dir.ancestors().nth(4).unwrap().to_path_buf();
-            for _ in 0..40 {
-                if std::fs::remove_dir_all(&root).is_ok() || !root.exists() {
-                    return;
-                }
-                sleep(Duration::from_millis(50)).await;
-            }
-        }
-    }
-
-    /// A scripted 2025-11-25 peer over in-memory pipes: refuses server/discover, answers initialize, then hands every
-    /// other message to `on`, which returns raw lines to write.
-    pub fn scripted(on: impl Fn(&Value) -> Vec<String> + Send + Sync + Clone + 'static) -> Launch {
-        Launch::Pipes(Box::new(move || {
-            let (ours, theirs) = duplex(4 * MIB);
-            let on = on.clone();
-            tokio::spawn(async move {
-                let (r, mut w) = split(theirs);
-                let mut lines = BufReader::new(r).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    let m: Value = serde_json::from_str(&line).unwrap();
-                    let id = m["id"].clone();
-                    let out = match m["method"].as_str() {
-                        Some("server/discover") => vec![json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "Method not found"}}).to_string()],
-                        Some("initialize") => vec![json!({"jsonrpc": "2.0", "id": id, "result": {
-                            "protocolVersion": "2025-11-25", "capabilities": {"tools": {}},
-                            "serverInfo": {"name": "scripted", "version": "1"}}}).to_string()],
-                        Some("notifications/initialized") => vec![],
-                        _ => on(&m),
-                    };
-                    for l in out {
-                        if w.write_all(format!("{l}\n").as_bytes()).await.is_err() {
-                            return;
-                        }
-                    }
-                }
-            });
-            let (r, w) = split(ours);
-            Ok::<Pipes, std::io::Error>((Box::new(r), Box::new(w)))
-        }))
-    }
-
-    pub fn reply(m: &Value, result: Value) -> String {
-        json!({"jsonrpc": "2.0", "id": m["id"], "result": result}).to_string()
-    }
-
-    /// A scripted tools/list answer listing `tools` (full tool objects).
-    pub fn tools_reply(m: &Value, tools: &Value) -> String {
-        reply(m, json!({"tools": tools}))
-    }
-
-    // ------------------------------------------------------------------ Host side
-
-    pub struct Session {
-        pub ds: Arc<Downstream>,
-        pub sink: Arc<Sink>,
-        pub rev: Rev,
-        pub name: String,
-        pub to: DuplexStream,
-        from: BufReader<DuplexStream>,
-        pub serve: JoinHandle<SessionEnd>,
-        next: u64,
-    }
-
-    /// A Gateway session with nothing sent yet; the client name is the Host's expected one.
-    pub fn raw(
-        mode: Mode,
-        host: Host,
-        rev: Rev,
-        registration: Registration,
-        launch: Launch,
-        core: CoreLaunch,
-        job: Result<(), JobError>,
-    ) -> Session {
-        let principal = Principal { mode, host };
-        let ds = Arc::new(Downstream::new(
-            registration.clone(),
-            principal,
-            Arc::new(FakeJob(job)),
-            launch,
-        ));
-        let sink = Sink::new(Record::new(
-            "test",
-            mode,
-            HintResult::Unverified,
-            JobResult::Ok,
-        ));
-        let (host_in, guard_in) = duplex(4 * MIB);
-        let (guard_out, host_out) = duplex(4 * MIB);
-        let guard = HostGuard::spawn(guard_in, guard_out, guard_answer(principal, sink.clone()));
-        let gateway = Gateway::with_core(registration, principal, ds.clone(), sink.clone(), core);
-        // The tail of server::run: an active run is stopped and waited for before synth goes (R8).
-        let downstream = ds.clone();
-        let serve = tokio::spawn(async move {
-            let end = gateway.clone().serve(guard).await;
-            gateway.end_run().await;
-            downstream.shutdown().await;
-            end
-        });
-        let name = match host {
-            Host::ClaudeCode => "claude-code",
-            Host::Codex => "codex-mcp-client",
-        };
-        Session {
-            ds,
-            sink,
-            rev,
-            name: name.into(),
-            to: host_in,
-            from: BufReader::new(host_out),
-            serve,
-            next: 1,
-        }
-    }
-
-    /// A Claude Code session, initialized when the revision is 2025-11-25.
-    pub async fn session(
-        mode: Mode,
-        rev: Rev,
-        registration: Registration,
-        launch: Launch,
-        core: CoreLaunch,
-    ) -> Session {
-        let mut s = raw(
-            mode,
-            Host::ClaudeCode,
-            rev,
-            registration,
-            launch,
-            core,
-            Ok(()),
-        );
-        if rev == Rev::Legacy {
-            let name = s.name.clone();
-            let r = s
-                .initialize(json!({"name": name, "version": "1.0.0"}))
-                .await;
-            assert_eq!(r["result"]["protocolVersion"], "2025-11-25", "{r}");
-        }
-        s
-    }
-
-    impl Session {
-        pub async fn send(&mut self, v: &Value) {
-            let mut line = serde_json::to_vec(v).unwrap();
-            line.push(b'\n');
-            self.to.write_all(&line).await.unwrap();
-        }
-
-        /// The next line from the Gateway, as text.
-        pub async fn recv_line(&mut self) -> String {
-            let mut line = String::new();
-            timeout(Duration::from_secs(15), self.from.read_line(&mut line))
-                .await
-                .expect("a Gateway line within 15 s")
-                .unwrap();
-            line
-        }
-
-        pub async fn recv(&mut self) -> Value {
-            serde_json::from_str(&self.recv_line().await).unwrap()
-        }
-
-        /// True when no line arrives within `wait`.
-        pub async fn silent(&mut self, wait: Duration) -> bool {
-            let mut line = String::new();
-            timeout(wait, self.from.read_line(&mut line)).await.is_err()
-        }
-
-        pub fn id(&mut self) -> u64 {
-            self.next += 1;
-            self.next
-        }
-
-        /// Request `_meta` of a 2026-07-28 request with this session's client name.
-        pub fn meta(&self) -> Value {
-            json!({META_VERSION: "2026-07-28", META_CAPS: {}, META_INFO: {"name": self.name, "version": "1.0.0"}})
-        }
-
-        pub async fn initialize(&mut self, client_info: Value) -> Value {
-            let id = self.id();
-            let mut params = json!({"protocolVersion": "2025-11-25", "capabilities": {}});
-            if !client_info.is_null() {
-                params["clientInfo"] = client_info;
-            }
-            self.send(
-                &json!({"jsonrpc": "2.0", "id": id, "method": "initialize", "params": params}),
-            )
-            .await;
-            let r = self.recv().await;
-            if r.get("result").is_some() {
-                self.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
-                    .await;
-            }
-            r
-        }
-
-        /// One request with explicit params (a modern request's `_meta` must be in them); returns its response.
-        pub async fn request_raw(&mut self, method: &str, params: Value) -> Value {
-            let id = self.id();
-            self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
-                .await;
-            let r = self.recv().await;
-            assert_eq!(r["id"], json!(id), "{r}");
-            r
-        }
-
-        /// One request; a 2026-07-28 session adds its `_meta`.
-        pub async fn request(&mut self, method: &str, mut params: Value) -> Value {
-            if self.rev == Rev::Modern {
-                params["_meta"] = self.meta();
-            }
-            self.request_raw(method, params).await
-        }
-
-        pub async fn list(&mut self) -> Value {
-            self.request("tools/list", json!({})).await
-        }
-
-        /// Sends a tools/call without waiting; returns its id.
-        pub async fn start_call(&mut self, name: &str, args: Value) -> u64 {
-            let id = self.id();
-            let mut params = json!({"name": name, "arguments": args});
-            if self.rev == Rev::Modern {
-                params["_meta"] = self.meta();
-            }
-            self.send(
-                &json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": params}),
-            )
-            .await;
-            id
-        }
-
-        /// The next line within `wait`, or None.
-        pub async fn recv_within(&mut self, wait: Duration) -> Option<Value> {
-            let mut line = String::new();
-            match timeout(wait, self.from.read_line(&mut line)).await {
-                Ok(Ok(n)) if n > 0 => Some(serde_json::from_str(&line).unwrap()),
-                _ => None,
-            }
-        }
-
-        pub async fn call(&mut self, name: &str, args: Value) -> Value {
-            self.request("tools/call", json!({"name": name, "arguments": args}))
-                .await
-        }
-
-        /// Names in a tools/list response.
-        pub async fn names(&mut self) -> Vec<String> {
-            let r = self.list().await;
-            r["result"]["tools"]
-                .as_array()
-                .unwrap_or_else(|| panic!("{r}"))
-                .iter()
-                .map(|t| t["name"].as_str().unwrap().to_owned())
-                .collect()
-        }
-
-        pub fn starts(&self) -> u64 {
-            self.ds.synth_starts()
-        }
-
-        /// Downstream tools/list, tools/call and cancel counts.
-        pub fn sent(&self) -> [u64; 3] {
-            let c = self.ds.counters();
-            [&c.tools_list, &c.tools_call, &c.cancelled]
-                .map(|a| a.load(std::sync::atomic::Ordering::Relaxed))
-        }
-
-        /// Every downstream message sent, of any method (negotiation included).
-        pub fn all_sent(&self) -> u64 {
-            let c = self.ds.counters();
-            [&c.tools_list, &c.tools_call, &c.cancelled, &c.other]
-                .map(|a| a.load(std::sync::atomic::Ordering::Relaxed))
-                .iter()
-                .sum()
-        }
-
-        pub fn record(&self) -> Record {
-            self.sink.record.lock().unwrap().clone()
-        }
-
-        /// Ends the session: Host EOF, synth shut down.
-        pub async fn close(mut self) {
-            let _ = self.to.shutdown().await;
-            let _ = timeout(Duration::from_secs(3), &mut self.serve).await;
-            self.ds.shutdown().await;
-        }
-    }
-
-    /// (error, call_state) of a Gateway-originated result response; asserts the R8 shape.
-    pub fn gateway_error(response: &Value) -> (String, Option<String>) {
-        let r = &response["result"];
-        assert_eq!(r["isError"], true, "{response}");
-        assert_eq!(r["_meta"], json!({ORIGIN_KEY: "gateway"}), "{response}");
-        assert_eq!(r["content"].as_array().map(Vec::len), Some(1), "{response}");
-        let c = &r["structuredContent"]["codemode"];
-        (
-            c["error"]
-                .as_str()
-                .unwrap_or_else(|| panic!("{response}"))
-                .to_owned(),
-            c["call_state"].as_str().map(str::to_owned),
-        )
-    }
-
-    pub fn is_state(response: &Value, error: &str, state: Option<&str>) -> bool {
-        gateway_error(response) == (error.to_owned(), state.map(str::to_owned))
-    }
-
-    /// A response without its id, to compare responses of different requests.
-    pub fn body(response: &Value) -> Value {
-        let mut v = response.clone();
-        v.as_object_mut().unwrap().remove("id");
-        v
-    }
-}
+#[path = "support/close.rs"]
+mod close;
+#[path = "support/common.rs"]
+mod common;
+#[path = "support/relay_harness.rs"]
+mod harness;
