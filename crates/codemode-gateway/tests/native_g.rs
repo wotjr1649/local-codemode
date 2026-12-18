@@ -1,42 +1,75 @@
-//! m2-run-code AC-12, AC-13 Native (spec R14, R15): the Release Gateway that Cargo built for this test, from the
-//! repository root, relays to the Release core of the gate row with the owner-added profile `native-g`. Ignored:
-//! `pre_row_refusal` runs only in the regate `cases` step; the rest only after `apply`, after this PC's support
-//! conditions are rechecked and the smoke Worker ran, one test at a time with --exact.
+//! m2-run-code AC-12, AC-13 Native (spec R14, R15; p2-core-install K12): the Gateway that Cargo built for this test,
+//! copied into a private `Install` (`<root>\bin`, `<root>` the state root) with the Release core and Worker beside it
+//! and the Install's synthetic version 1 settings, relays to that core. Ignored: run only after this PC's support conditions are
+//! rechecked (`doctor`) and the smoke Worker ran, one test at a time with --exact.
 
 use std::collections::BTreeSet;
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::sync::Mutex;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use codemode_gateway::record::{self, Record};
-use codemode_gateway::run::CORE_EXE;
+use codemode_gateway::root::state_root;
+use codemode_gateway::run::{CORE_EXE, core_path};
 use codemode_gateway::start::HINT_VAR;
 use serde_json::{Value, json};
 
-const PROFILE: &str = "native-g";
-/// As PROFILE with `record: true`; only the g-slow late-reply check needs a record (spec R15).
-const REC_PROFILE: &str = "native-g-rec";
+#[path = "support/private_root.rs"]
+mod private_root;
+use private_root::PrivateRoot;
+#[path = "support/install.rs"]
+mod install;
+use install::Install;
+
+const WORKER_EXE: &str = "codemode-worker.exe";
 const RUN_LOCK: &str = "cleanup-uncertain.relay-";
 const MAIN_LOCK: &str = "cleanup-uncertain";
 
-/// The state root of the Cargo-built Gateway: its own directory (not named `bin`), where its `settings.json` and
-/// `records\` are. The real core still derives the repository root from its own path until P2.
-fn state_root() -> PathBuf {
-    Path::new(env!("CARGO_BIN_EXE_codemode-gateway"))
-        .parent()
-        .unwrap()
-        .to_path_buf()
+/// The state root of an install (the parent of its `bin` directory): `settings.json`, `records\` and `runs\` are here.
+fn state_dir(install: &Install) -> PathBuf {
+    state_root(&install.bin)
 }
 
-/// The Release core Cargo built, at the repository's own target directory.
-fn built_core() -> PathBuf {
-    repo_root()
+/// A Release executable Cargo built, at the repository's own target directory.
+fn built(name: &str) -> PathBuf {
+    let path = repo_root()
         .join(r"target\x86_64-pc-windows-msvc\release")
-        .join(CORE_EXE)
+        .join(name);
+    assert!(path.is_file(), "blocked: build the Release {name} first");
+    path
+}
+
+/// The Install's own synthetic settings: version 3 grants no synth tool before P4, and the R1 table of gateway §11.1
+/// needs these five. `record: true` gives the g-slow check its record.
+const PROFILE: &str = "native-g";
+const SETTINGS: &str = r#"{"version":1,"profiles":{"native-g":{"mode":"G","host":"claude-code","record":true}},"servers":[{"server_id":"synth","allow":["echo","blocks","fail","rpc-error","slow"]}]}"#;
+
+/// An `Install` (the Gateway and synth copied by the helper) with the Release core and Worker copied beside them and
+/// the synthetic version 1 settings written. The core and the Worker derive their state root from this directory.
+fn native(case: &str) -> Install {
+    let install = Install::new(case);
+    install.write_settings(SETTINGS);
+    std::fs::copy(built(CORE_EXE), core_path(&install.bin)).unwrap();
+    std::fs::copy(built(WORKER_EXE), install.bin.join(WORKER_EXE)).unwrap();
+    install
+}
+
+/// As `native`, after one fixed run that makes the product create `runs` itself: a lock listing or a snapshot taken
+/// before the first run would find no directory.
+fn native_warm(case: &str) -> Install {
+    let install = native(case);
+    let mut gw = gateway(&install);
+    let r = gw.run(&fixture("relay", "g-echo"));
+    assert!(r.get("isError").is_none(), "blocked: the warm-up run: {r}");
+    gw.close(Duration::from_secs(5));
+    install
 }
 
 fn repo_root() -> PathBuf {
@@ -63,18 +96,18 @@ struct Gw {
 }
 
 impl Gw {
-    fn start(exe: &Path, profile: &str) -> Self {
-        Self::start_with(exe, profile, false)
+    fn start(exe: &Path) -> Self {
+        Self::start_with(exe, false)
     }
 
     /// As `start`, keeping stderr for `close_stderr`.
-    fn start_capturing(exe: &Path, profile: &str) -> Self {
-        Self::start_with(exe, profile, true)
+    fn start_capturing(exe: &Path) -> Self {
+        Self::start_with(exe, true)
     }
 
-    fn start_with(exe: &Path, profile: &str, capture: bool) -> Self {
+    fn start_with(exe: &Path, capture: bool) -> Self {
         let mut child = Command::new(exe)
-            .args(["serve", "--profile", profile])
+            .args(["serve", "--profile", PROFILE])
             .env_remove(HINT_VAR)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -114,11 +147,11 @@ impl Gw {
             "protocolVersion": "2025-11-25", "capabilities": {},
             "clientInfo": {"name": "claude-code", "version": "2.0.0"}}}),
         );
-        // A Gateway that exits at once usually means an undefined profile: blocked, not a product failure.
+        // A Gateway that exits at once usually means it could not start from the install: blocked, not a product failure.
         let first = gw
             .lines
             .recv_timeout(Duration::from_secs(10))
-            .expect("blocked: no initialize response (is the profile defined?)");
+            .expect("blocked: no initialize response (did the install start?)");
         assert_eq!(serde_json::from_str::<Value>(&first).unwrap()["id"], 1);
         gw.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
         gw
@@ -180,34 +213,31 @@ fn codemode(result: &Value) -> &Value {
     &result["structuredContent"]["codemode"]
 }
 
-fn gateway_on(profile: &str) -> Gw {
-    Gw::start(Path::new(env!("CARGO_BIN_EXE_codemode-gateway")), profile)
+/// A Gateway started from the install's own copy, on the Install's synthetic version 1 settings.
+fn gateway(install: &Install) -> Gw {
+    Gw::start(&install.gateway())
 }
 
-fn gateway() -> Gw {
-    gateway_on(PROFILE)
+fn runs(install: &Install) -> PathBuf {
+    state_dir(install).join("runs")
 }
 
-fn runs() -> PathBuf {
-    repo_root().join(r".local\runs")
-}
-
-/// Names in .local/runs starting with `prefix`. A failed enumeration (a missing directory included) or an unreadable
-/// name panics: an unproven lock state never reads as no lock.
-fn locks(prefix: &str) -> BTreeSet<String> {
-    std::fs::read_dir(runs())
-        .expect("blocked: .local/runs could not be enumerated")
+/// Names in the install's `runs` starting with `prefix`. A failed enumeration (a missing directory included) or an
+/// unreadable name panics: an unproven lock state never reads as no lock.
+fn locks(install: &Install, prefix: &str) -> BTreeSet<String> {
+    std::fs::read_dir(runs(install))
+        .expect("blocked: runs could not be enumerated")
         .map(|e| {
             e.ok()
                 .and_then(|e| e.file_name().into_string().ok())
-                .expect("blocked: a .local/runs entry could not be read")
+                .expect("blocked: a runs entry could not be read")
         })
         .filter(|n| n.starts_with(prefix))
         .collect()
 }
 
-/// The reviewed read-only residue snapshot into a new file under .local; None when it fails.
-fn snapshot(label: &str) -> Option<Value> {
+/// The reviewed read-only residue snapshot of the install's state root into a new file under .local; None when it fails.
+fn snapshot(install: &Install, label: &str) -> Option<Value> {
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -220,6 +250,8 @@ fn snapshot(label: &str) -> Option<Value> {
         .arg(script)
         .arg("-Out")
         .arg(&out)
+        .arg("-StateRoot")
+        .arg(state_dir(install))
         .stdin(Stdio::null())
         .status()
         .ok()?
@@ -242,7 +274,7 @@ fn complete(s: &Value) -> bool {
         && s["read_errors"] == 0
 }
 
-/// Whether `after` equals `before` outside the time field, with `expected` the only new .local/runs entries (each
+/// Whether `after` equals `before` outside the time field, with `expected` the only new `runs` entries (each
 /// named and present); any other change, or an incomplete snapshot, is residue.
 fn clean(before: &Value, after: &Value, expected: &[String]) -> bool {
     if !complete(before) || !complete(after) {
@@ -347,8 +379,8 @@ fn list_names(dir: &Path) -> std::io::Result<BTreeSet<String>> {
 
 /// The record directory's names before a record-writing Gateway starts; a directory not created yet is empty, any
 /// other failure is blocked.
-fn record_names_before() -> BTreeSet<String> {
-    match list_names(&record::records_dir(&state_root())) {
+fn record_names_before(install: &Install) -> BTreeSet<String> {
+    match list_names(&record::records_dir(&state_dir(install))) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeSet::new(),
         r => r.expect("blocked: the records directory could not be listed"),
     }
@@ -373,8 +405,8 @@ fn pick_new(
 }
 
 /// R15: the record the closed Gateway `pid` published as a new file; anything unproven is blocked.
-fn record_of(pid: u32, before: &BTreeSet<String>) -> Record {
-    let dir = record::records_dir(&state_root());
+fn record_of(install: &Install, pid: u32, before: &BTreeSet<String>) -> Record {
+    let dir = record::records_dir(&state_dir(install));
     let after = list_names(&dir).expect("blocked: the records directory could not be listed");
     let name = pick_new(before, &after, pid).unwrap_or_else(|e| panic!("blocked: {e}"));
     record::read(&dir.join(name)).expect("blocked: the record file could not be read")
@@ -577,26 +609,12 @@ fn wait_slow_in_flight(gateway: u32, before: &BTreeSet<(u32, String)>) -> bool {
     }
 }
 
-/// R14: before the row, a listed fixture is refused at probe with no Worker.
-#[test]
-#[ignore = "Native: regate cases step only (m2-run-code R14)"]
-fn pre_row_refusal() {
-    let mut gw = gateway();
-    let r = gw.run(&fixture("relay", "g-echo"));
-    assert_eq!(r["isError"], true, "{r}");
-    let c = codemode(&r);
-    assert_eq!(c["error"], "MissingCapability");
-    assert_eq!(c["run"]["status"], "rejected");
-    assert_eq!(c["run"]["error"]["stage"], "Probed");
-    assert_eq!(c["run"]["calls"], json!([]));
-    gw.close(Duration::from_secs(5));
-}
-
 /// AC-12: each R1 fixture through the Release Gateway, with the R1 table and R9 forms.
 #[test]
-#[ignore = "Native: after apply only (m2-run-code AC-12, R15)"]
+#[ignore = "Native: owner instruction only (m2-run-code AC-12, R15)"]
 fn fixed_fixtures_end_to_end() {
-    let mut gw = gateway();
+    let install = native("native-g-fixed");
+    let mut gw = gateway(&install);
     let ok = |r: &Value| {
         assert!(r.get("isError").is_none(), "{r}");
         let run = &r["structuredContent"]["codemode"]["run"];
@@ -682,14 +700,11 @@ fn fixed_fixtures_end_to_end() {
         (&json!("tool"), &json!(1))
     );
 
-    // g-slow on its own Gateway with a record (profile native-g keeps none): one tool send and, after synth's 7 s
-    // delay has passed, no late reply. rmcp in synth drops the reply of a cancelled request, and no Native output
+    // g-slow on its own Gateway, whose record (the synthetic profile records) is read by its PID: one tool send and,
+    // after synth's 7 s delay has passed, no late reply. rmcp in synth drops the reply of a cancelled request, and no Native output
     // counts cancel notifications, so neither is claimed here (spec R1, R15).
-    let known = record_names_before();
-    let mut slow = Gw::start_capturing(
-        Path::new(env!("CARGO_BIN_EXE_codemode-gateway")),
-        REC_PROFILE,
-    );
+    let known = record_names_before(&install);
+    let mut slow = Gw::start_capturing(&install.gateway());
     let slow_pid = slow.child.id();
     let r = slow.run(&fixture("relay", "g-slow"));
     let run = &codemode(&r)["run"];
@@ -719,11 +734,8 @@ fn fixed_fixtures_end_to_end() {
         record_is_final(exit.success(), &stderr),
         "blocked: the final record version is unproven ({exit})"
     );
-    let rec = record_of(slow_pid, &known);
-    assert_eq!(
-        (rec.profile.as_str(), rec.methods.tools_call),
-        (REC_PROFILE, 1)
-    );
+    let rec = record_of(&install, slow_pid, &known);
+    assert_eq!((rec.profile.as_str(), rec.methods.tools_call), (PROFILE, 1));
     assert_eq!(rec.late_replies, 0, "no late reply reached the Gateway");
 
     let r = gw.run(&fixture("run-code", "throw"));
@@ -741,7 +753,7 @@ fn fixed_fixtures_end_to_end() {
     assert_eq!(codemode(&r)["run"]["cleanup"], "unknown");
     gw.close(Duration::from_secs(5));
     assert!(
-        locks(RUN_LOCK).is_empty(),
+        locks(&install, RUN_LOCK).is_empty(),
         "every verified run deleted its run lock"
     );
 }
@@ -749,16 +761,17 @@ fn fixed_fixtures_end_to_end() {
 /// AC-13: a Host cancel and an EOF during `g-slow` end the run cooperatively: no response to the run, no task process
 /// left, no run lock and no residue.
 #[test]
-#[ignore = "Native: after apply only (m2-run-code AC-13, R15)"]
+#[ignore = "Native: owner instruction only (m2-run-code AC-13, R15)"]
 fn cooperative_ends_during_g_slow() {
+    let install = native_warm("native-g-coop");
     for eof in [false, true] {
         assert!(
-            locks(MAIN_LOCK).is_empty(),
+            locks(&install, MAIN_LOCK).is_empty(),
             "a cleanup-uncertain lock exists: owner recovery first"
         );
-        let before = snapshot("coop-before").expect("snapshot");
+        let before = snapshot(&install, "coop-before").expect("snapshot");
         let procs = processes().expect("blocked: the process query failed");
-        let mut gw = gateway();
+        let mut gw = gateway(&install);
         let id = gw.start_run(&fixture("relay", "g-slow"));
         // Finding 4: cancel or close only after process presence of this sample's synth and Worker (a proxy for the
         // slow call, not proof of its send), else the sample is blocked.
@@ -779,9 +792,13 @@ fn cooperative_ends_during_g_slow() {
             gw.close(Duration::from_secs(5));
         }
         assert!(task_processes_gone(&procs, Duration::from_secs(10)));
-        assert!(locks(RUN_LOCK).is_empty());
+        assert!(locks(&install, RUN_LOCK).is_empty());
         assert!(
-            clean(&before, &snapshot("coop-after").expect("snapshot"), &[]),
+            clean(
+                &before,
+                &snapshot(&install, "coop-after").expect("snapshot"),
+                &[]
+            ),
             "residue"
         );
     }
@@ -837,8 +854,8 @@ fn core_of(gateway: u32) -> Option<(u32, u64)> {
 }
 
 /// The owner identity in a run lock line: `RUN_ID\tUnknown\tTIME\tPID\tCREATION_TIME\n` (spec R10).
-fn lock_owner(name: &str) -> Option<(u32, u64)> {
-    let text = std::fs::read_to_string(runs().join(name)).ok()?;
+fn lock_owner(install: &Install, name: &str) -> Option<(u32, u64)> {
+    let text = std::fs::read_to_string(runs(install).join(name)).ok()?;
     match text.strip_suffix('\n')?.split('\t').collect::<Vec<_>>()[..] {
         [id, "Unknown", _, pid, created] if name.ends_with(id) => {
             Some((pid.parse().ok()?, created.parse().ok()?))
@@ -854,19 +871,64 @@ fn lock_owner(name: &str) -> Option<(u32, u64)> {
 /// refused with CleanupFailed, the Unknown sample is appended to the main lock first, and the guard is deleted only
 /// when the after-snapshot shows no residue. The run lock stays for owner recovery.
 fn kill_sample(n: u32, how: Kill) {
+    let mut shared = KILL_INSTALL.lock().unwrap_or_else(|e| e.into_inner());
+    if shared.is_none() {
+        let left = earlier_kill_roots();
+        assert!(
+            left.is_empty(),
+            "a kill-sample root of an earlier run remains: owner recovery first: {left:?}"
+        );
+    }
+    let install = shared.get_or_insert_with(|| native_warm("native-g-kill"));
+    let outcome = panic::catch_unwind(AssertUnwindSafe(|| kill_body(install, n, how)));
+    // A sample that left no lock or run directory leaves nothing to carry: the root goes (it is removed on drop), and
+    // the next sample starts a new one. Otherwise the root stays shared, so the next sample's owner-recovery check
+    // finds the lock this one left and refuses, as a lock in a shared state root does.
+    if !install.root.holds_product_state() && install.root.uncertain.load(Ordering::SeqCst) == 0 {
+        *shared = None;
+    }
+    drop(shared);
+    if let Err(panic) = outcome {
+        panic::resume_unwind(panic);
+    }
+}
+
+/// Kill-sample roots left by earlier processes: a clean sample's root is removed on drop, so any one left holds state
+/// the owner must review first.
+fn earlier_kill_roots() -> Vec<PathBuf> {
+    let base = PathBuf::from(std::env::var_os("LOCALAPPDATA").expect("private local directory"));
+    let own = format!("codemode-fixture-{}-", std::process::id());
+    std::fs::read_dir(&base)
+        .expect("blocked: the local application data directory could not be listed")
+        .map(|e| e.expect("blocked: an entry could not be read").file_name())
+        .filter_map(|n| n.into_string().ok())
+        .filter(|n| {
+            n.starts_with("codemode-fixture-")
+                && n.ends_with("-native-g-kill")
+                && !n.starts_with(&own)
+        })
+        .map(|n| base.join(n))
+        .collect()
+}
+
+/// The `Install` the four kill samples share while one of them leaves state for the owner (see `kill_sample`). The
+/// mutex also keeps the samples of one process one after another.
+static KILL_INSTALL: Mutex<Option<Install>> = Mutex::new(None);
+
+fn kill_body(install: &Install, n: u32, how: Kill) {
     assert!(
-        locks(MAIN_LOCK).is_empty(),
+        locks(install, MAIN_LOCK).is_empty(),
         "a cleanup-uncertain lock exists: owner recovery first"
     );
-    let before = snapshot("kill-before")
+    let before = snapshot(install, "kill-before")
         .filter(complete)
         .expect("snapshot before; sample blocked");
     let procs = processes().expect("blocked: the process query failed");
-    let mut gw = gateway();
+    let mut gw = gateway(install);
     let id = gw.start_run(&fixture("relay", "g-slow"));
     let until = Instant::now() + Duration::from_secs(10);
     let run_lock = loop {
-        if let Some(name) = locks(RUN_LOCK).into_iter().next() {
+        if let Some(name) = locks(install, RUN_LOCK).into_iter().next() {
             break name;
         }
         if Instant::now() > until {
@@ -877,7 +939,7 @@ fn kill_sample(n: u32, how: Kill) {
     };
     let pid = gw.child.id();
     let core = core_of(pid);
-    if core.is_none() || lock_owner(&run_lock) != core {
+    if core.is_none() || lock_owner(install, &run_lock) != core {
         gw.close(Duration::from_secs(31));
         panic!("blocked: the run lock is not tied to this sample's core; nothing was killed");
     }
@@ -886,7 +948,7 @@ fn kill_sample(n: u32, how: Kill) {
     let written = OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(runs().join(&guard))
+        .open(runs(install).join(&guard))
         .and_then(|mut f| {
             f.write_all(format!("ng-ctl-{n}\tUnknown\n").as_bytes())?;
             f.sync_all()
@@ -913,10 +975,10 @@ fn kill_sample(n: u32, how: Kill) {
     }
     // The Gateway is killed or closed in every branch; task_processes_gone bounds the wait for it and its core.
     let gone = task_processes_gone(&procs, Duration::from_secs(31));
-    let after = snapshot("kill-after");
+    let after = snapshot(install, "kill-after");
     // R15: the killed core's run directory, holding only its deny list, is the one expected entry besides the locks.
     let run_dir = run_lock[RUN_LOCK.len()..].to_owned();
-    let lock_kept = runs().join(&run_lock).exists();
+    let lock_kept = runs(install).join(&run_lock).exists();
     let expected = kill_expected(
         matches!(how, Kill::EofThenTree),
         lock_kept,
@@ -934,7 +996,7 @@ fn kill_sample(n: u32, how: Kill) {
         );
     }
     let residue = !gone
-        || (expected.contains(&run_dir) && !holds_only_deny_list(&runs().join(&run_dir)))
+        || (expected.contains(&run_dir) && !holds_only_deny_list(&runs(install).join(&run_dir)))
         || after.as_ref().is_none_or(|a| !clean(&before, a, &expected));
     // Reap the Gateway only once its exit is established; otherwise end this sample's own child, still bounded.
     if !gone {
@@ -942,10 +1004,10 @@ fn kill_sample(n: u32, how: Kill) {
     }
     let reaped = exited_within(&mut gw.child, Duration::from_secs(5));
     // The run lock refuses both paths before any Worker.
-    let mut fresh = gateway();
+    let mut fresh = gateway(install);
     let r = fresh.run(&fixture("relay", "g-echo"));
     fresh.close(Duration::from_secs(5));
-    let echo = Command::new(built_core())
+    let echo = Command::new(core_path(&install.bin))
         .args(["run-code", "--code"])
         .arg(repo_root().join("crates/codemode-cli/tests/fixtures/run-code/echo.js"))
         .stdin(Stdio::null())
@@ -959,7 +1021,7 @@ fn kill_sample(n: u32, how: Kill) {
     let folded = OpenOptions::new()
         .append(true)
         .create(true)
-        .open(runs().join(MAIN_LOCK))
+        .open(runs(install).join(MAIN_LOCK))
         .and_then(|mut f| {
             f.write_all(format!("ng-ctl-{n}\tUnknown\t{stamp}\n").as_bytes())?;
             f.sync_all()
@@ -969,7 +1031,12 @@ fn kill_sample(n: u32, how: Kill) {
         "CleanupFailed: the main lock append failed; every guard stays"
     );
     if !residue && reaped {
-        std::fs::remove_file(runs().join(&guard)).unwrap();
+        std::fs::remove_file(runs(install).join(&guard)).unwrap();
+    }
+    // The install root holds the state this sample leaves (a run lock, the main lock, a guard); it is removed on drop
+    // only when the sample ended clean and left no lock for the owner.
+    if residue || !gone || !reaped || lock_kept {
+        install.root.uncertain.fetch_add(1, Ordering::SeqCst);
     }
     assert!(gone, "a task process outlived the kill");
     assert!(
@@ -981,36 +1048,36 @@ fn kill_sample(n: u32, how: Kill) {
     assert!(!echo.status.success());
     assert!(String::from_utf8_lossy(&echo.stdout).contains("CleanupFailed"));
     assert!(
-        !expected.contains(&run_lock) || runs().join(&run_lock).is_file(),
+        !expected.contains(&run_lock) || runs(install).join(&run_lock).is_file(),
         "the run lock stays for owner recovery"
     );
 }
 
 #[test]
-#[ignore = "Native kill sample: after apply, owner recovery before each (m2-run-code R15)"]
+#[ignore = "Native kill sample: owner instruction only, owner recovery before each (m2-run-code R15)"]
 fn gateway_killed_mid_run() {
     kill_sample(1, Kill::Gateway);
 }
 
 #[test]
-#[ignore = "Native kill sample: after apply, owner recovery before each (m2-run-code R15)"]
+#[ignore = "Native kill sample: owner instruction only, owner recovery before each (m2-run-code R15)"]
 fn core_killed_mid_run() {
     kill_sample(2, Kill::Core);
 }
 
 #[test]
-#[ignore = "Native kill sample: after apply, owner recovery before each (m2-run-code R15)"]
+#[ignore = "Native kill sample: owner instruction only, owner recovery before each (m2-run-code R15)"]
 fn host_eof_then_tree_termination() {
     kill_sample(3, Kill::EofThenTree);
 }
 
 #[test]
-#[ignore = "Native kill sample: after apply, owner recovery before each (m2-run-code R15)"]
+#[ignore = "Native kill sample: owner instruction only, owner recovery before each (m2-run-code R15)"]
 fn host_tree_termination_without_eof() {
     kill_sample(4, Kill::TreeWithoutEof);
 }
 
-/// R15: the expected new .local/runs entries after a kill sample. Only pair (a) may end cooperatively, and then only
+/// R15: the expected new `runs` entries after a kill sample. Only pair (a) may end cooperatively, and then only
 /// with the run lock gone (its core cleared it after `verified`); every other outcome keeps the run lock and directory.
 fn kill_expected(eof_first: bool, lock_kept: bool, run_lock: &str, guard: &str) -> Vec<String> {
     if eof_first && !lock_kept {

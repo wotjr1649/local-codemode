@@ -28,7 +28,7 @@ use crate::Phase;
 
 /// 신호 뒤 Host의 고정 종료 코드(STATUS_CONTROL_C_EXIT).
 pub const STATUS_CONTROL_C_EXIT: u32 = 0xC000_013A;
-/// CTRL_CLOSE가 쓰는 별도 실행 잠금 접두사(`.local/runs/cleanup-uncertain.close-<RUN_ID>`). 주 잠금 이름으로 시작하므로
+/// CTRL_CLOSE가 쓰는 별도 실행 잠금 접두사(`<root>/runs/cleanup-uncertain.close-<RUN_ID>`). 주 잠금 이름으로 시작하므로
 /// 남아 있는 동안 모든 실행을 막는다. Host는 Verified 뒤에만 자기 것을 지운다.
 pub const CLOSE_PREFIX: &str = "cleanup-uncertain.close-";
 /// 처리하는 세 신호. 그 밖(로그오프·종료)은 다음 처리기·기본 동작에 넘긴다.
@@ -216,7 +216,7 @@ impl Control {
 static CONTROL: Control = Control::new();
 /// 신호 event(수동 리셋). 정지 순서·감독 대기가 함께 기다린다.
 static EVENT: OnceLock<OwnedHandle> = OnceLock::new();
-/// close 잠금을 쓰는 `.local/runs`. 설치 때 정하지 못하면 close 잠금 쓰기가 실패한다(CleanupFailed).
+/// close 잠금을 쓰는 `<root>/runs`. 설치 때 정하지 못하면 close 잠금 쓰기가 실패한다(CleanupFailed).
 static RUNS: OnceLock<PathBuf> = OnceLock::new();
 
 /// 처리기를 설치한다. Host 진입(강등 확인 뒤)에서 한 번 부른다.
@@ -228,8 +228,8 @@ pub fn install() -> io::Result<()> {
     }
     // SAFETY: 성공한 호출이 돌려준 핸들의 유일한 소유자가 된다.
     let _ = EVENT.set(unsafe { OwnedHandle::from_raw_handle(event) });
-    if let Ok(root) = super::gate::repo_root() {
-        let _ = RUNS.set(root.join(".local").join("runs"));
+    if let Ok(root) = super::state_root() {
+        let _ = RUNS.set(root.join("runs"));
     }
     // SAFETY: 프로세스 수명 동안 유효한 함수 포인터를 등록한다.
     check(unsafe { SetConsoleCtrlHandler(Some(handler), 1) })

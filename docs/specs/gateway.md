@@ -10,7 +10,7 @@
 
 | Mode | Public tools | Generated-code execution | Security claim | Deployment condition |
 |---|---|---|---|---|
-| G (default) | Exactly three: `search_tools(query, cursor)`, `get_tool_definition(server_id, tool_id)`, `run_code(code, input)` | A new Native Worker ([native-gate](native-gate.md)), limited to the reviewed fixed fixtures of [§11.1](#111-execution-scope-fixtures-and-the-compiled-list); any other code is refused before a Worker exists | Worker isolation only for combinations that have a gate acceptance table row (N-01–N-09, [native-gate §8](native-gate.md#8-acceptance-tests-and-residual-risks)); Broker authorization only after [N-10](#n-10) PASS | Host built-in Code Mode OFF. The same downstream server is not registered directly with the Host |
+| G (default) | Exactly three: `search_tools(query, cursor)`, `get_tool_definition(server_id, tool_id)`, `run_code(code, input)` | A new Native Worker ([native-gate](native-gate.md)), limited to the reviewed fixed fixtures of [§11.1](#111-execution-scope-fixtures-and-the-compiled-list); any other code is refused before a Worker exists | Worker isolation by the Native requirements N-01–N-09 ([native-gate §8](native-gate.md#8-acceptance-tests-and-residual-risks)), credited at run time from the release conformance run ([native-gate §4](native-gate.md#4-capability-acceptance)); Broker authorization only after [N-10](#n-10) PASS | Host built-in Code Mode OFF. The same downstream server is not registered directly with the Host |
 | H (optional, user setting) | Each downstream tool the Broker authorized, as its own MCP tool. No `run_code`. `search_tools` and `get_tool_definition` are not exposed until the M2 spec is revised and audited (§7 10) | The product runs nothing. No Worker. Results flow into Host code | No code-isolation claim. Only Broker authorization, credential custody and per-request budgets ([N-10](#n-10)) | Assumes Host built-in Code Mode ON. If it is off, the Host calls Broker-direct tools directly; this is allowed and authorized but is excluded from H measurements and claims. The same downstream server is not registered directly with the Host |
 | X (on hold) | Mixing G and Host Code Mode through Codex `direct_only_tool_namespaces` | — | — | On hold until that Codex feature is stable; reviewed again after it is stable |
 
@@ -94,8 +94,8 @@
 - A claim that G is better than Host built-in Code Mode is made only when all of the following hold.
   - The scope is MCP composition tasks. At a fixed Host version and model, task success rate and total tokens must be non-inferior to Host built-in Code Mode within a margin approved before measurement.
   - Latency p50/p95 including Worker startup is published, and failures of the 5 s limit are reported separately. The mixed-session loss that Host tool work suffers when Host Code Mode is turned off in G is also measured and published.
-  - Security advantages cite only items proven by gate acceptance table rows (N-01–N-09) and [N-10](#n-10) PASS. For surfaces that cannot use Host Code Mode, only combinations that actually passed go into the support table.
-- Not claimed: that G replaces Host Code Mode, that it is an overall safer code mode, OS isolation before a row exists, guaranteed token savings (no savings rate is promised in advance), ZDR/HIPAA compliance, or an advantage on versions that were not measured.
+  - Security advantages cite only items proven by the conformance run (N-01–N-09) and [N-10](#n-10) PASS. For surfaces that cannot use Host Code Mode, only combinations that actually passed go into the support table.
+- Not claimed: that G replaces Host Code Mode, that it is an overall safer code mode, OS isolation where the run-time capability check has not passed, guaranteed token savings (no savings rate is promised in advance), ZDR/HIPAA compliance, or an advantage on versions that were not measured.
 - The Windows comparison with Cloudflare Code Mode, cmcp and Skarn is unfinished separate work and is not treated as done. The change for that work sets its scope and timing, and there is no scope for running those projects' untrusted code on this PC.
 
 ## 7. M2 design inputs
@@ -163,7 +163,7 @@ These are the M2 design inputs of user decision round 14. This list does not aut
 | Adding rows | Record only combinations that actually passed. For surfaces that cannot use Host Code Mode, also record only combinations that passed. Unverified OS/CPU/Host combinations are not declared supported, and success on one PC and one Host is not extended to other combinations |
 | Failure | A failure in one row does not relax the policy for all Hosts |
 | Host tokens | There is no support table per token kind ([native-gate §3](native-gate.md#3-host-token)) |
-| Distribution build | The signed gate acceptance table is an M5 duty ([native-gate §4](native-gate.md#4-capability-acceptance)) |
+| Distribution build | The release conformance run on the distribution build is an M5 duty ([native-gate §4](native-gate.md#4-capability-acceptance)) |
 
 ## 9. M2 synthetic Host smoke observations
 
@@ -184,7 +184,7 @@ This section is the binding contract of the first M2 change: the stdio MCP serve
 ### 10.2 Settings, profiles and registration
 
 - Install directory: the canonical path of the directory of the running executable, with a Windows verbatim prefix dropped. It holds `codemode-gateway.exe`, `codemode-synth-server.exe` and `codemode.exe`. An unresolved install directory refuses the start (`InstallDir`). No link, owner, DACL or volume check applies to it.
-- State root: one pure function of the install directory: its parent when its final name is `bin` (ASCII case-insensitive), else the install directory itself. It holds `settings.json` and `records\` ([§10.11](#1011-local-records-and-the-host-smoke)). Environment variables, the working directory, Known Folders, marker files and project content are not used (the gate table rule of [native-gate §4](native-gate.md#4-capability-acceptance)). `doctor` and the settings load create nothing; only the record writer creates `records\`.
+- State root: one pure function of the install directory: its parent when its final name is `bin` (ASCII case-insensitive), else the install directory itself. It holds `settings.json` and `records\` ([§10.11](#1011-local-records-and-the-host-smoke)). Environment variables, the working directory, Known Folders, marker files and project content are not used (the rule of [native-gate §6](native-gate.md#6-creation-and-supervision), which the core uses too). `doctor` and the settings load create nothing; only the record writer creates `records\`.
 - File: `<state root>\settings.json`, at most 64 KiB, read once at start and then fixed; a missing file means the version 3 defaults. The load, the selection by `version` (1, 2 or 3) and the refusal reasons are in [§12.2](#122-settings-origin-and-format-selection). Servers are registered only in user settings; repository files never register one.
 - Version 3 format: `{"version":3,"mode":"G"|"H","hosts":{"claude-code":{"mode":"G"|"H"},"codex":{"mode":"G"|"H"}},"record":true|false}`. Only `version` is required and any other member refuses at every level; each `hosts` entry is an object whose only member is the optional `mode`. The effective mode is `hosts[host].mode`, else `mode`, else G, where `host` is the `--host` value; without `--host` the `hosts` object is validated and ignored. `record` defaults to true. The registration is the exact policy with no downstream server: G holds the fixed-fixture run grant and H holds none ([D-14](decisions.md#d-14) binds until the redesign replaces it). The record label (§10.11) is the `--host` value, or `default` without it.
 - Version 1 format (the legacy form; it needs `--profile`):
@@ -486,7 +486,7 @@ as `invalid_records`, and no text from it is printed. It creates and deletes not
 ## 11. M2 second change: run_code relay contract
 
 This section is the binding contract of the second M2 change: in mode G, `run_code` runs only the reviewed fixed
-fixtures of §11.1 in a fresh, gate-verified Native Worker started by `codemode.exe` over a narrow versioned relay,
+fixtures of §11.1 in a fresh Native Worker, verified at Ready, started by `codemode.exe` over a narrow versioned relay,
 reaches the allowed synthetic tools through the Gateway's one Broker decision (§10.5), supports thin in-code discovery,
 and returns an MCP result that preserves content. It settles the §7 items its disposition table assigns to the second
 change. It grants no wider execution scope: any other code is refused before a Worker exists, and real servers and
@@ -519,10 +519,10 @@ ID" is the server ID of §11.6.
 | `throw` | Existing run-code fixture | `failed`, `RuntimeError`, `verified` |
 
   Any other text (for example `1+1`) is `rejected`, `InvalidRequest`, `Validated`, cleanup `unknown`, with no
-  Worker. Without a matching gate row, a listed fixture is `rejected`, `MissingCapability`, `Probed`, with no Worker.
+  Worker. When the core's probe finds a required capability missing, a listed fixture is `rejected`, `MissingCapability`, `Probed`, with no Worker.
 - `codemode run-code --code FILE` keeps its current behavior and is not restricted by this list (a settled choice: restricting it would refuse C-17's own fixtures on a CRLF working tree). Its
   scope stays the 7 C-17 fixtures by procedure ([C-17](conformance.md#c-17)); the Gateway never invokes it.
-- Changing a fixture or the list changes the core image and needs the regate; the list is never widened to avoid one.
+- Changing a fixture or the list changes the core image, so the Native cases run again on the new bytes; the list is never widened without an owner decision.
 - Canonical text: a working-tree copy may have CRLF line endings (the repository adds no eol attributes,
   [workspace §3](workspace.md#3-git-settings-and-evidence)). Tests and the Host smoke pass the Git blob text with
   LF endings; tests that read a working-tree file normalize CRLF to LF before sending or hashing.
@@ -533,7 +533,7 @@ ID" is the server ID of §11.6.
 - On each `run_code` that passes §11.9's Gateway checks, the Gateway starts the core once, as its child, from
   `<install dir>\codemode.exe` (only its leaf is checked: a regular file, not a link or reparse point, as for synth),
   with exactly one argument `relay`, cwd = the install directory, environment cleared except
-  `SystemRoot`, stdin and stdout piped, stderr discarded. Until the run-directory change of the redesign the core still derives the repository root from its own path, so a core copied next to the Gateway ends before `hello` and a missing core ends the run with `VerificationFailed`. Each core serves one run and exits. The Gateway may reuse
+  `SystemRoot`, stdin and stdout piped, stderr discarded. The core derives its state root from its own path ([native-gate §6](native-gate.md#6-creation-and-supervision)), so a core in the Gateway's directory reaches the same root as the Gateway; a missing core ends the run with `VerificationFailed`. Each core serves one run and exits. The Gateway may reuse
   synth across requests. As described in [§10.6](#106-synthetic-server-child-supervision-and-the-downstream-connection),
   `spawn.rs` creates each child suspended with an explicit list of its three standard handles and resumes it only
   after the Job check passes.
@@ -572,8 +572,8 @@ Gateway in `codemode-gateway` with serde. Shared golden vectors (§11.12) prove 
   of `run` until `result` or core exit. The start of writing `run` is the Gateway's conservative uncertainty boundary:
   from then on it assumes a Worker may exist, whether or not `started` arrived. No acknowledgement frame is added.
 - Core preamble: the `relay` entry runs the existing entry preamble (demotion when elevated, then `control::install`,
-  which resolves the repository root only to name `.local/runs`), sends `hello`, then reads `run`. Until `run` has
-  passed validation it makes no latch, probe, prepare or spawn call and writes no file.
+  which resolves the state root only to name `<root>\runs`), sends `hello`, then reads `run`. Until `run` has
+  passed validation it makes no latch, probe, prepare or spawn call, runs no cleanup and writes no file.
 - Pre-run faults: a missing, unknown or different `relay_version` in `hello`, a malformed or oversize frame, any frame
   other than `hello`, or core exit. The Gateway terminates the core through its child handle and the Host result is
   `VerificationFailed` without a `run` object (§11.9). Only in this phase are immediate termination and the assertion of
@@ -594,7 +594,7 @@ Gateway in `codemode-gateway` with serde. Shared golden vectors (§11.12) prove 
   reserved pairs of §11.6, at most 64 entries, no duplicates, IDs within IPC rules; computed before the core starts and never
   from tools/list or a search result. The core refuses a `run` that breaks these rules (`InvalidRequest`, `Validated`).
 - Core validation order after `run`: code over 64 KiB → `InvalidRequest`; code plus serialized input over 1 MiB →
-  `InvalidRequest`; hash not in §11.1's list → `InvalidRequest`; then the existing latch, stale-row and probe path of
+  `InvalidRequest`; hash not in §11.1's list → `InvalidRequest`; then the lock admission and probe path, after the start orphan cleanup, of
   [run-code §2](run-code.md#2-execution-path). All are `rejected` with 0 `prepare` and `spawn` calls.
 - Core per call: a pair outside `announced` is refused by the core as `not_dispatched`, `AuthorizationDenied` with no
   relay frame (comparison only; it grants nothing). Otherwise the core marks the call forwarded (§11.6), sends `tool_call`
@@ -807,7 +807,7 @@ Values are those of [§3](#3-budgets), [ipc-protocol §3](ipc-protocol.md#3-p0-l
 
 - Backstop: the one absolute bound the Gateway enforces after the boundary of §11.3 is T0 + 26 s (10 + 5 + 5 + 5 + 1). If
   neither `result` nor core exit has come by then, the Gateway terminates the core through its child handle and the run
-  ends with `CleanupFailed` without a `run` object (§11.9). The run lock of §11.10 stays, so later runs are refused across
+  ends with `CleanupFailed` without a `run` object (§11.9). The run lock of §11.10 stays, and the next start judges it by its owner across
   processes. The core's own deadlines end it earlier on every path that follows the contracts; no earlier Gateway bound
   is claimed, because preparation and Worker creation are synchronous backend calls whose time to the next
   cancellation check is bounded by their own checks, not proven.
@@ -882,14 +882,15 @@ Values are those of [§3](#3-budgets), [ipc-protocol §3](ipc-protocol.md#3-p0-l
 ### 11.10 Lifecycle, stop causes and the run lock
 
 **Run lock (fail-closed across processes).** It reuses the `cleanup-uncertain*` lock family, its writer and its
-refusal rule ([native-gate §9](native-gate.md#9-implementation-and-preservation)):
+refusal rule ([native-gate §9](native-gate.md#9-implementation-and-preservation)), and admission judges it by its owner
+([native-gate §6](native-gate.md#6-creation-and-supervision)):
 
-- Creation: the relay core writes `.local/runs/cleanup-uncertain.relay-<RUN_ID>` (plain file, reparse not followed,
+- Creation: the relay core writes `<root>\runs\cleanup-uncertain.relay-<RUN_ID>` (plain file, reparse not followed,
   one line `<RUN_ID>\tUnknown\t<time>\t<pid>\t<creation time>` with the writing core's process ID and
-  creation time as its bound identity, no path, account or SID, synced) after the latch check, probe and prepare and before `spawn`, the first
+  creation time as its bound identity, no path, account or SID, synced) after the lock check, probe and prepare and before `spawn`, the first
   point at which a Worker may exist. If it cannot write it, the run is refused before Worker creation with
   `CleanupFailed`, stage `Prepared`.
-- Clearing: only the core that wrote it, for its own run, and only in one of two cases. The first is after the run's
+- Clearing: the core that wrote it clears it for its own run, and only in one of two cases. The first is after the run's
   cleanup verdict is `verified` and the existing lock rules (`record_latch`, the CTRL_CLOSE close lock) have run. After
   backend entry, a verdict that is not `verified` leaves the run lock, and the existing rules decide what is appended
   to the main lock. The second is when the Sandbox
@@ -898,23 +899,29 @@ refusal rule ([native-gate §9](native-gate.md#9-implementation-and-preservation
   removes the lock after the refusal is recorded. Only that flag proves non-entry. An error stage, an error code, a
   recorded stop cause or the absence of a Worker is never evidence. This is a named deletion exception and not a `verified` verdict. The returned
   cleanup stays `Unknown`, every Host-visible field of the refusal is unchanged, and `verified` keeps meaning that
-  reclamation of a created Worker was observed. A failed deletion leaves the lock. Otherwise only the owner deletes it,
-  by the recovery procedure below.
+  reclamation of a created Worker was observed. A failed deletion leaves the lock. A core at its start also removes a lock
+  under the owner rule below. Otherwise only the owner deletes it, by the recovery procedure below.
 - What remains: Gateway death, core death and core termination at the backstop leave the run lock whenever a Worker
   may have existed. The lock can also stay without a Worker, when the core dies after writing it and before the backend
-  call, or when a removal fails. While that lock remains, each later relay run, `codemode run-code`, conformance
+  call, or when a removal fails. While that lock blocks under the owner rule, each later relay run, `codemode run-code`, conformance
   call and lifecycle-fault Host that sees it refuses
   with `CleanupFailed` before the probe, and doctor reports it. If the core dies before writing it, no Worker existed.
-- Limit: while a relay run's lock exists, a run from another Gateway or from `codemode run-code` on the same root whose
-  latch check observes the file is refused with `CleanupFailed`, since a live run's lock cannot be told from a dead
-  one's. It is not a global mutex: the latch check comes before prepare and the lock write, so two cores already past
-  their checks may overlap. No P0 limit or row key changes, and recovery never relies on root-wide
+- Owner rule: at the start of `relay` and `run-code`, after validation and before the lock check, the core runs the
+  orphan cleanup of native-gate §6 once. Admission then judges a relay lock by the process ID and creation time it records:
+  `live` (that process runs) does not block; `ended` (none runs and the lookup succeeded) blocks only while its run
+  directory `<root>\runs\<RUN_ID>` still exists after that cleanup, or cannot be examined, and when the directory is
+  absent the lock is removed (best effort; a failed removal leaves it, blocking until the next start); `unproven` (a malformed
+  name or content, or a lookup error) blocks. Every other `cleanup-uncertain*` name keeps blocking by the native-gate §9 rule.
+  A blocking name refuses with `CleanupFailed` at `Probed` before anything is created. Removal never applies to a live
+  or unproven lock, never to another name and never deletes a directory, and process ID reuse is covered by the creation time.
+- Limit: a live run's lock does not block, so the lock is not a global mutex: the lock check comes before prepare and
+  the lock write, so two cores already past their checks may overlap. No P0 limit changes, and recovery never relies on root-wide
   serialization. The `codemode run-code` path writes no run lock ([D-14](decisions.md#d-14) item 8); "CLI unchanged" means its own path and
-  its C-17 behavior when no lock is present.
+  its C-17 behavior when no blocking lock is present.
 
-**Owner recovery of a run lock** (owner only; native-gate §9 states it next to the exception, and both READMEs repeat
+**Owner recovery of a run lock** (owner only, for a lock that stays blocking, meaning `unproven` or `ended` with its run directory present; native-gate §9 states it next to the exceptions, and both READMEs repeat
 it). Nothing in the product or tests deletes a run lock except its own core, after `verified` or after the Sandbox
-reports that backend entry was not reached.
+reports that backend entry was not reached, and a later core at its start under the owner rule above.
 
 1. Quiesce the root: end the Host sessions whose Gateway serves it and start no `codemode` command there; check
    `tether --list` with the root as its directory and the process list for that root's `codemode` and
@@ -1183,7 +1190,7 @@ This section is the binding contract of the first M4 change (m4-learn-readonly):
 | `learn-fetch-uint16` | `learn/microsoft_docs_fetch` | `{"url":"https://learn.microsoft.com/en-us/dotnet/api/system.uint16.maxvalue?view=net-10.0"}` |
 
 - Learn grants are valid in `user`, both Host lists, H profile lists and the `learn` server list. They are invalid in a G profile list, and `run-fixed` stays invalid in server and H lists. Version 1 cannot name `learn`, mint a Learn grant or reach the origin. `Grant::call` takes the server ID as well as the tool, so `learn` and `synth` tuples never consume each other's decision.
-- Only H profiles reach Learn. G sees no Learn tool, announces no Learn pair to the core and `run_code` cannot call Learn; the core fixture list, relay, IPC, Worker and images are unchanged. G calling Learn is a later change with its own regate. Before any live step the owner attests in ignored evidence that no direct registration of the same server exists in either Host; the Gateway does not read Host settings.
+- Only H profiles reach Learn. G sees no Learn tool, announces no Learn pair to the core and `run_code` cannot call Learn; the core fixture list, relay, IPC, Worker and images are unchanged. G calling Learn is a later change with its own conformance run. Before any live step the owner attests in ignored evidence that no direct registration of the same server exists in either Host; the Gateway does not read Host settings.
 
 ### 13.2 Broker
 

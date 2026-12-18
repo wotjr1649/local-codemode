@@ -1,4 +1,4 @@
-//! Mock Broker 등록·인가(run-code-slice spec §4). 등록 파일 `.local/config/mock-broker.json`의 명시 허용 목록으로만
+//! Mock Broker 등록·인가(run-code-slice spec §4). 등록 파일 `<state root>/mock-broker.json`의 명시 허용 목록으로만
 //! 인가하고, 컴파일된 카탈로그(서버 `mock`의 두 도구) 밖은 등록할 수 없다. 도구는 파일·네트워크·프로세스에 닿지 않는다.
 
 use std::fs::OpenOptions;
@@ -14,7 +14,7 @@ use codemode_sandbox::Broker;
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
-/// 등록 파일 크기 상한(관문 인정표와 같다).
+/// 등록 파일 크기 상한(64 KiB).
 const MAX_BYTES: u64 = 64 * 1024;
 
 /// 컴파일된 카탈로그. `annotated`는 annotations `readOnlyHint:true`를 가진 echo와 같은 동작의 도구다. annotations는
@@ -28,20 +28,13 @@ pub struct Registration {
 }
 
 impl Registration {
-    /// root는 실행 중인 codemode.exe의 canonical 경로에서만 정한다(`repo_root`). 파일이 없으면 빈 목록이다.
-    /// 설정 디렉터리나 파일이 link·reparse·디렉터리면 거부한다.
+    /// The registration file is `<root>\mock-broker.json` (K2); `root` is the state root of the running image
+    /// (`state_root`). A missing file is an empty list; a file that is a link, reparse point or directory is refused.
     pub fn load(root: &Path) -> Result<Self, &'static str> {
-        let config = root.join(r".local\config");
-        match config.symlink_metadata() {
-            Ok(meta) if plain(meta.file_attributes(), true) => {}
-            Ok(_) => return Err("mock broker config path is a link or reparse point"),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
-            Err(_) => return Err("mock broker config path unreadable"),
-        }
         let opened = OpenOptions::new()
             .read(true)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(config.join("mock-broker.json"));
+            .open(root.join("mock-broker.json"));
         let mut file = match opened {
             Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),

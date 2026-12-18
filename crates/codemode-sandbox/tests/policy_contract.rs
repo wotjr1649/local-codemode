@@ -112,8 +112,10 @@ fn five_digit_revisions_are_judged_by_the_floor_only() {
 struct Fake {
     host: HostInfo,
     caps: Vec<Capability>,
-    /// 관문 인정표 행 일치(D-4). None은 probe 관측(이미지 잠금 등) 실패다.
-    row: Option<bool>,
+    /// The probe observation (image lock, lettered drives) succeeds; false refuses the probe.
+    observe_ok: bool,
+    /// The `tested_kinds_only` argument of each probe observation.
+    kinds_only: Vec<bool>,
     prepare: Result<(), Fault>,
     spawn: Result<(), Fault>,
     seen: Observation,
@@ -237,7 +239,8 @@ impl Fake {
             },
             // capabilities()는 실행별 관측분만 보고한다(D-4).
             caps: per_run(),
-            row: Some(true),
+            observe_ok: true,
+            kinds_only: Vec::new(),
             prepare: Ok(()),
             spawn: Ok(()),
             seen: Observation {
@@ -349,8 +352,9 @@ impl Backend for Fake {
     fn capabilities(&mut self) -> Vec<Capability> {
         self.caps.clone()
     }
-    fn gate_row(&mut self) -> Option<bool> {
-        self.row
+    fn observe_probe(&mut self, tested_kinds_only: bool) -> bool {
+        self.kinds_only.push(tested_kinds_only);
+        self.observe_ok
     }
     fn prepare(&mut self, _: &Policy, _: &RunId) -> Result<(), Fault> {
         self.clock += self.prepare_cost;
@@ -562,45 +566,75 @@ fn fake_healthy_lifecycle_delivers_one_validated_start_frame() {
     assert!(matches!(env.message, Message::Start { .. }));
 }
 
-#[test]
-fn fake_unsupported_host_is_rejected_before_spawn() {
-    let recorded_pc = HostInfo {
+fn unsupported_hosts() -> [HostInfo; 4] {
+    let below_floor = HostInfo {
         release: WindowsRelease::H25H2,
         build: 26200,
         revision: 8873,
         arch: Arch::X64,
     };
-    let hosts = [
-        recorded_pc,
+    [
+        below_floor,
         HostInfo {
             arch: Arch::Arm64,
             revision: 9278,
-            ..recorded_pc
+            ..below_floor
         },
         HostInfo {
             release: WindowsRelease::H24H2,
             revision: 9278,
-            ..recorded_pc
+            ..below_floor
         },
         HostInfo {
             release: WindowsRelease::Other,
             build: 26300,
             revision: 9999,
-            ..recorded_pc
+            ..below_floor
         },
-    ];
-    for host in hosts {
+    ]
+}
+
+/// K5: the product probe no longer checks the OS build (`doctor` does). A host that is not supported reaches the
+/// capability check and is never refused as `UnsupportedHost`.
+#[test]
+fn probe_ignores_the_os_build() {
+    for host in unsupported_hosts() {
         let o = lifecycle(Fake {
             host,
             ..Fake::healthy()
         });
+        assert_eq!(o.result, Ok(RunOutcome::Finished), "{host:?}");
+        let mut sandbox = Sandbox::new(Fake {
+            host,
+            caps: Vec::new(),
+            ..Fake::healthy()
+        });
         assert_eq!(
-            o.result,
-            Err(err(ErrorCode::UnsupportedHost, Stage::Probed)),
+            sandbox.probe(Policy::P0.required()).unwrap_err(),
+            err(ErrorCode::MissingCapability, Stage::Probed),
             "{host:?}"
         );
-        assert_eq!((o.cleanup, o.spawned), (None, 0));
-        assert!(o.delivered.is_empty());
+        // The product probe asks for the tested drive kinds only.
+        assert_eq!(sandbox.backend().kinds_only, [true]);
+    }
+}
+
+/// E-02: the conformance probe keeps the OS check and refuses before the probe observation.
+#[test]
+fn conformance_probe_keeps_the_os_check() {
+    for host in unsupported_hosts() {
+        let mut sandbox = Sandbox::new(Fake {
+            host,
+            ..Fake::healthy()
+        });
+        assert_eq!(
+            sandbox
+                .probe_conformance(&ConformanceEntry::open())
+                .unwrap_err(),
+            err(ErrorCode::UnsupportedHost, Stage::Probed),
+            "{host:?}"
+        );
+        assert!(sandbox.backend().kinds_only.is_empty());
     }
     let floor = HostInfo {
         release: WindowsRelease::H24H2,
@@ -609,6 +643,42 @@ fn fake_unsupported_host_is_rejected_before_spawn() {
         arch: Arch::X64,
     };
     assert!(floor.is_supported());
+    let mut sandbox = Sandbox::new(Fake {
+        host: floor,
+        ..Fake::healthy()
+    });
+    assert!(sandbox.probe_conformance(&ConformanceEntry::open()).is_ok());
+    // The conformance probe does not apply the tested drive kinds; it gathers the evidence that widens them.
+    assert_eq!(sandbox.backend().kinds_only, [false]);
+}
+
+/// K4: `admit` and `credited` take no row. The per-run four with MXC support credit all nine; one missing, or no MXC
+/// support (nothing observed), is MissingCapability; a host that is not supported is UnsupportedHost.
+#[test]
+fn admit_needs_no_row() {
+    let nine = Policy::P0.required();
+    assert_eq!(codemode_sandbox::admit(true, &per_run(), nine), Ok(()));
+    assert_eq!(codemode_sandbox::credited(&per_run()).len(), 9);
+    for missing in per_run() {
+        let rest: Vec<Capability> = per_run().into_iter().filter(|c| *c != missing).collect();
+        assert_eq!(
+            codemode_sandbox::admit(true, &rest, nine),
+            Err(ErrorCode::MissingCapability)
+        );
+    }
+    assert_eq!(
+        codemode_sandbox::admit(true, &[], nine),
+        Err(ErrorCode::MissingCapability)
+    );
+    assert_eq!(
+        codemode_sandbox::admit(false, &per_run(), nine),
+        Err(ErrorCode::UnsupportedHost)
+    );
+    // The conformance policy requires the per-run four only.
+    assert_eq!(
+        codemode_sandbox::admit(true, &per_run(), &per_run()),
+        Ok(())
+    );
 }
 
 fn per_run() -> Vec<Capability> {
@@ -620,9 +690,10 @@ fn per_run() -> Vec<Capability> {
         .collect()
 }
 
-/// D-4: P0는 관문 인정표 행과 실행별 관측을 모두 요구한다. 하나라도 없으면 Worker를 만들지 않는다.
+/// K4: P0 requires the per-run observations (which exist only with MXC PSEC and deny-path support). A missing one, or no
+/// MXC support at all, creates no Worker.
 #[test]
-fn fake_missing_row_or_per_run_observation_is_rejected_before_spawn() {
+fn fake_missing_per_run_observation_is_rejected_before_spawn() {
     let mut fakes: Vec<Fake> = per_run()
         .iter()
         .map(|missing| Fake {
@@ -631,13 +702,7 @@ fn fake_missing_row_or_per_run_observation_is_rejected_before_spawn() {
         })
         .collect();
     fakes.push(Fake {
-        row: Some(false),
-        ..Fake::healthy()
-    });
-    // 토큰·Job만으로는 PSEC·차단을 인정하지 않는다: 행 없이 모든 기능을 관측했다고 해도 거부한다.
-    fakes.push(Fake {
-        row: Some(false),
-        caps: Policy::P0.required().to_vec(),
+        caps: Vec::new(),
         ..Fake::healthy()
     });
     for fake in fakes {
@@ -650,7 +715,6 @@ fn fake_missing_row_or_per_run_observation_is_rejected_before_spawn() {
         assert!(o.delivered.is_empty());
     }
     assert_eq!(per_run().len(), 4);
-    assert_eq!(codemode_sandbox::credited(&per_run(), true).len(), 9);
 }
 
 #[test]
@@ -1334,10 +1398,7 @@ fn fake_reap_violation_is_reported_apart_from_cleanup() {
 /// D-4 시험 정책: 행 없이 실행별 관측만으로 준비하고, 컴파일된 fixture 하나만 conformance Start로 보낸다.
 #[test]
 fn fake_conformance_entry_runs_only_its_compiled_fixture() {
-    let mut sandbox = Sandbox::new(Fake {
-        row: Some(false),
-        ..Fake::healthy()
-    });
+    let mut sandbox = Sandbox::new(Fake::healthy());
     let run = || RunId::parse(RUN).unwrap();
     let caps = sandbox
         .probe_conformance(&ConformanceEntry::open())
@@ -1408,10 +1469,7 @@ fn fake_conformance_entry_runs_only_its_compiled_fixture() {
 /// 시험 probe의 결과로는 P0를 준비할 수 없으며, P0 Worker는 conformance 실행을 받지 않는다.
 #[test]
 fn fake_general_path_refuses_conformance() {
-    let mut sandbox = Sandbox::new(Fake {
-        row: Some(false),
-        ..Fake::healthy()
-    });
+    let mut sandbox = Sandbox::new(Fake::healthy());
     let caps = sandbox
         .probe_conformance(&ConformanceEntry::open())
         .unwrap();
@@ -1456,7 +1514,6 @@ fn fake_general_path_refuses_conformance() {
 #[test]
 fn conformance_requires_only_per_run_capabilities() {
     let mut sandbox = Sandbox::new(Fake {
-        row: Some(false),
         caps: per_run().into_iter().skip(1).collect(),
         ..Fake::healthy()
     });
@@ -1472,7 +1529,7 @@ fn conformance_requires_only_per_run_capabilities() {
 #[test]
 fn fake_failed_image_lock_refuses_both_policies_at_probe() {
     let mut sandbox = Sandbox::new(Fake {
-        row: None,
+        observe_ok: false,
         ..Fake::healthy()
     });
     let missing = err(ErrorCode::MissingCapability, Stage::Probed);
@@ -1484,10 +1541,6 @@ fn fake_failed_image_lock_refuses_both_policies_at_probe() {
         missing
     );
     assert_eq!(sandbox.backend().spawned, 0);
-    assert_eq!(
-        codemode_sandbox::admit(true, &per_run(), None, &per_run(), false),
-        Err(ErrorCode::MissingCapability)
-    );
 }
 
 /// plan-5 B-03b 6: launcher를 먼저 끝내고 외부 Job 종료를 1초 늦추는 경로는 conformance 진입점의
@@ -1660,10 +1713,7 @@ fn started_fixture(frame: &[u8]) -> String {
 #[test]
 fn fake_concurrent_profile_runs_two_workers_and_refuses_a_third() {
     let entry = ConformanceEntry::open();
-    let mut sandbox = Sandbox::new(Fake {
-        row: Some(false),
-        ..Fake::healthy()
-    });
+    let mut sandbox = Sandbox::new(Fake::healthy());
     let mut a = spawn_conformance(&mut sandbox, "cross-open", RUN).unwrap();
     let mut b = spawn_conformance(&mut sandbox, "hold", RUN2).unwrap();
     assert_eq!(
@@ -1791,10 +1841,7 @@ fn fake_concurrent_run_keeps_the_p0_run_deadline() {
 #[test]
 fn fake_oversize_host_input_is_refused_before_any_payload() {
     let entry = ConformanceEntry::open();
-    let mut sandbox = Sandbox::new(Fake {
-        row: Some(false),
-        ..Fake::healthy()
-    });
+    let mut sandbox = Sandbox::new(Fake::healthy());
     let mut worker = spawn_conformance(&mut sandbox, "ipc-limits-input", RUN).unwrap();
     let ready = sandbox.verify_ready(&mut worker).unwrap();
     let pad = "a".repeat(codemode_protocol::limits::MAX_FRAME as usize);
@@ -2162,10 +2209,7 @@ fn fake_bridged_run_sends_no_start_when_entering_running_is_refused() {
 /// 시험 정책(fixture) Worker는 P0 세션·JavaScript payload로도 중계 실행을 받지 않는다. 아무것도 보내지 않는다.
 #[test]
 fn fake_bridged_run_refuses_a_fixture_policy_worker() {
-    let mut sandbox = Sandbox::new(Fake {
-        row: Some(false),
-        ..Fake::healthy()
-    });
+    let mut sandbox = Sandbox::new(Fake::healthy());
     let mut worker = spawn_conformance(&mut sandbox, "smoke", RUN).unwrap();
     let ready = sandbox.verify_ready(&mut worker).unwrap();
     let mut broker = MockBroker {
@@ -2187,10 +2231,9 @@ fn fake_bridged_run_refuses_a_fixture_policy_worker() {
     assert!(sandbox.backend().delivered.is_empty() && sandbox.backend().written.is_empty());
 }
 
-/// run_bridged도 conformance 세션·시험 정책 Worker를 받지 않고 아무것도 보내지 않는다. 행이 없으면 probe에서 거부되어
-/// Worker를 만들지 않는다.
+/// run_bridged도 conformance 세션·시험 정책 Worker를 받지 않고 아무것도 보내지 않는다.
 #[test]
-fn fake_bridged_run_refuses_conformance_and_needs_a_row() {
+fn fake_bridged_run_refuses_conformance() {
     let mut sandbox = Sandbox::new(Fake::healthy());
     let caps = sandbox.probe(Policy::P0.required()).unwrap();
     let prepared = sandbox
@@ -2215,16 +2258,6 @@ fn fake_bridged_run_refuses_conformance_and_needs_a_row() {
     );
     let _ = sandbox.terminate_and_collect(worker);
     assert!(sandbox.backend().delivered.is_empty());
-
-    let mut sandbox = Sandbox::new(Fake {
-        row: Some(false),
-        ..Fake::healthy()
-    });
-    assert_eq!(
-        sandbox.probe(Policy::P0.required()).unwrap_err(),
-        err(ErrorCode::MissingCapability, Stage::Probed)
-    );
-    assert_eq!(sandbox.backend().spawned, 0);
 }
 
 /// run-code-slice spec §4: 허용된 호출의 출력이 권한 문구를 담아도 다음 미등록 도구 호출은 dispatch 없이 거부된다.

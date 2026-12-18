@@ -1,5 +1,6 @@
 //! A short-lived private directory for settings and child fixtures only.
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -44,8 +45,35 @@ impl AsRef<Path> for PrivateRoot {
     }
 }
 
+impl PrivateRoot {
+    /// Whether `<root>\runs` holds a `cleanup-uncertain*` name or any entry that is not a plain file (a run
+    /// directory, a link). A lock the product left is never deleted by a test; an unreadable `runs` counts as holding.
+    pub fn holds_product_state(&self) -> bool {
+        let mut entries = match fs::read_dir(self.path.join("runs")) {
+            Ok(entries) => entries,
+            Err(e) => return e.kind() != std::io::ErrorKind::NotFound,
+        };
+        entries.any(|entry| match entry {
+            Err(_) => true,
+            Ok(e) => {
+                let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+                name.starts_with("cleanup-uncertain")
+                    || !e.file_type().is_ok_and(|kind| kind.is_file())
+            }
+        })
+    }
+}
+
 impl Drop for PrivateRoot {
     fn drop(&mut self) {
+        if self.holds_product_state() {
+            let _ = writeln!(
+                std::io::stderr(),
+                "fixture root preserved: a lock or run directory remains: {}",
+                self.path.display()
+            );
+            return;
+        }
         if self.uncertain.load(Ordering::SeqCst) != 0 {
             let _ = std::io::Write::write_all(
                 &mut std::io::stderr(),
