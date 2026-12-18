@@ -33,14 +33,6 @@ fn policy(mode: Mode) -> Value {
     });
     if mode == Mode::G {
         value["profiles"]["session"]["mode"] = json!("G");
-        for pointer in ["/user", "/hosts/codex", "/profiles/session/allow"] {
-            value
-                .pointer_mut(pointer)
-                .unwrap()
-                .as_array_mut()
-                .unwrap()
-                .push(json!("run-fixed"));
-        }
     }
     value
 }
@@ -472,25 +464,21 @@ fn choose<'a>(on: bool, list: &'a [&'a str]) -> &'a [&'a str] {
     if on { list } else { &[] }
 }
 
-/// A G policy. The local run grant is listed in the user, Host and profile layers only.
-fn run_policy(run: bool, downstream: &[&str]) -> Value {
-    let mut grants: Vec<&str> = downstream.to_vec();
-    if run {
-        grants.push("run-fixed");
-    }
+/// A G policy: `run_code` needs no grant, so every layer lists only the downstream grants.
+fn run_policy(downstream: &[&str]) -> Value {
     json!({
         "version": 2,
-        "user": grants,
-        "hosts": {"claude-code": [], "codex": grants},
-        "profiles": {"session": {"host": "codex", "mode": "G", "record": false, "allow": grants}},
+        "user": downstream,
+        "hosts": {"claude-code": [], "codex": downstream},
+        "profiles": {"session": {"host": "codex", "mode": "G", "record": false, "allow": downstream}},
         "servers": [{"server_id": "synth", "allow": downstream}]
     })
 }
 
-/// Two Hosts, both modes, all four grants where a layer may hold them.
+/// Two Hosts, both modes, all three grants.
 fn four_profiles() -> Value {
-    let all = json!(["run-fixed", "echo-synthetic", "echo-found", "slow-empty"]);
-    let tools = json!(["echo-synthetic", "echo-found", "slow-empty"]);
+    let all = json!(["echo-synthetic", "echo-found", "slow-empty"]);
+    let tools = all.clone();
     json!({
         "version": 2,
         "user": all,
@@ -647,7 +635,7 @@ fn doctor_v2_observation() {
     let keys = |v: &Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
     assert_eq!(keys(&before), keys(&after), "the record shape is unchanged");
     let text = serde_json::to_string(&after).unwrap();
-    assert!(!text.contains("echo-") && !text.contains("run-fixed"));
+    assert!(!text.contains("echo-"));
 }
 
 // ---------------------------------------------------------------- N10-02
@@ -856,7 +844,7 @@ async fn profile_modes() {
 // ---------------------------------------------------------------- N10-04
 
 #[tokio::test(start_paused = true)]
-async fn fixed_run() {
+async fn g_run_code_needs_no_grant() {
     let t = Root::new("run");
     let g_session = |cfg: &Configuration| {
         (
@@ -865,53 +853,9 @@ async fn fixed_run() {
         )
     };
 
-    // 1. No local grant, even with a downstream grant: AuthorizationDenied before any core or synth,
-    // including for the input the core would reject. Listing the wrapper does not grant its use.
-    let cfg = t.load(&run_policy(false, &["echo-synthetic"])).unwrap();
-    let (registration, profile) = g_session(&cfg);
-    for rev in [Rev::Legacy, Rev::Modern] {
-        let (core, peers) = fake_cores();
-        let seen = Arc::new(Seen::default());
-        let probe = seen.clone();
-        let (end, _) = session(
-            &registration,
-            "session",
-            profile,
-            rev,
-            synth(seen),
-            core,
-            |mut w| async move {
-                w.ready().await;
-                assert_eq!(
-                    w.names().await,
-                    ["search_tools", "get_tool_definition", "run_code"]
-                );
-                for input in [
-                    json!({"code": "1+1"}),
-                    json!({"code": "1+1", "input": {"a": 1}}),
-                ] {
-                    let r = w.call("run_code", input).await;
-                    assert_eq!(gateway_error(&r), ("AuthorizationDenied".to_owned(), None));
-                    assert!(r["result"].get("structuredContent").is_some());
-                    assert!(codemode(&r).get("run").is_none(), "no run object");
-                }
-                assert_eq!((peers.starts(), probe.starts(), probe.total()), (0, 0, 0));
-                // The downstream grant is independent: discovery still works.
-                let found = w.call("search_tools", json!({"query": "o"})).await;
-                assert_eq!(
-                    found["result"]["structuredContent"]["items"][0]["tool_id"],
-                    "echo"
-                );
-                assert_eq!(peers.starts(), 0);
-            },
-        )
-        .await;
-        assert_eq!(end, SessionEnd::Eof);
-    }
-
-    // 2. The local grant with an empty downstream set: one submission to the fake core, unchanged, with only
-    // the reserved pairs announced. A scripted rejection reaches the Host with no downstream effect.
-    let cfg = t.load(&run_policy(true, &[])).unwrap();
+    // 1. No grant at all and an empty downstream set: the mode alone permits the run, one submission to the fake
+    // core, unchanged, with only the reserved pairs announced. A scripted rejection reaches the Host with no downstream effect.
+    let cfg = t.load(&run_policy(&[])).unwrap();
     let (registration, profile) = g_session(&cfg);
     for rev in [Rev::Legacy, Rev::Modern] {
         let (core, mut peers) = fake_cores();
@@ -947,9 +891,9 @@ async fn fixed_run() {
         assert_eq!(end, SessionEnd::Eof);
     }
 
-    // 3. The local grant and one downstream grant. The announcement lists the pair, never a grant. The
+    // 2. One downstream grant. The announcement lists the pair, never a grant. The
     // relayed call decides again on the exact arguments.
-    let cfg = t.load(&run_policy(true, &["echo-synthetic"])).unwrap();
+    let cfg = t.load(&run_policy(&["echo-synthetic"])).unwrap();
     let (registration, profile) = g_session(&cfg);
     let (core, mut peers) = fake_cores();
     let seen = Arc::new(Seen::default());
@@ -1087,7 +1031,7 @@ async fn discovery() {
     let t = Root::new("discovery");
     for (data, v2) in [
         (v1_policy("G"), false),
-        (run_policy(false, &["echo-synthetic", "echo-found"]), true),
+        (run_policy(&["echo-synthetic", "echo-found"]), true),
     ] {
         let cfg = t.load(&data).unwrap();
         assert_eq!(cfg.v2(), v2);
@@ -1324,7 +1268,7 @@ async fn bounded_effects() {
     let t = Root::new("bounded");
     for (data, grant) in [
         (v1_policy("G"), false),
-        (run_policy(true, &["echo-synthetic"]), true),
+        (run_policy(&["echo-synthetic"]), true),
     ] {
         let cfg = t.load(&data).unwrap();
         let registration = cfg.registration("session").unwrap();
@@ -1633,7 +1577,7 @@ async fn controls_f4_h_change_before_send_reports_the_recipients_view() {
 #[tokio::test(start_paused = true)]
 async fn controls_f4_g_tool_receipt_survives_a_change_or_limit_before_delivery() {
     let t = Root::new("f4-g");
-    let cfg = t.load(&run_policy(true, &["echo-synthetic"])).unwrap();
+    let cfg = t.load(&run_policy(&["echo-synthetic"])).unwrap();
     for rev in [Rev::Legacy, Rev::Modern] {
         for (after, code, kind) in [
             (After::ListChangedAfterCall, "MetadataChanged", None),
@@ -1672,7 +1616,7 @@ async fn controls_f5_lost_list_page_is_a_discovery_failure() {
     let t = Root::new("f5");
     let h = t.load(&policy(Mode::H)).unwrap();
     let g = t
-        .load(&run_policy(true, &["echo-synthetic", "echo-found"]))
+        .load(&run_policy(&["echo-synthetic", "echo-found"]))
         .unwrap();
     let discovery_codes = ["ServerUnavailable", "Timeout"];
     for rev in [Rev::Legacy, Rev::Modern] {
@@ -1767,7 +1711,7 @@ fn f7_setups(t: &Root) -> Vec<(&'static str, Configuration, Configuration)> {
         (
             "v2",
             t.load(&policy(Mode::H)).unwrap(),
-            t.load(&run_policy(true, &["echo-synthetic", "echo-found"]))
+            t.load(&run_policy(&["echo-synthetic", "echo-found"]))
                 .unwrap(),
         ),
     ];
@@ -3205,7 +3149,7 @@ async fn argument_contract() {
     // The relay carries the same decision. A well-formed denied call is not dispatched, a malformed frame is a
     // relay violation, and neither reaches the recipient.
     let cfg = t
-        .load(&run_policy(true, &["echo-synthetic", "echo-found"]))
+        .load(&run_policy(&["echo-synthetic", "echo-found"]))
         .unwrap();
     for rev in [Rev::Legacy, Rev::Modern] {
         let registration = cfg.registration("session").unwrap();
@@ -3294,13 +3238,7 @@ const SHOWN: &str = "synthetic";
 /// output or Host output.
 const WITHHELD: &str = "withheld-n12-marker";
 /// The policy and payload words that no public output may carry.
-const PRIVATE: [&str; 5] = [
-    "echo-synthetic",
-    "echo-found",
-    "slow-empty",
-    "run-fixed",
-    WITHHELD,
-];
+const PRIVATE: [&str; 4] = ["echo-synthetic", "echo-found", "slow-empty", WITHHELD];
 
 fn carries(text: &str, words: &[&str]) -> bool {
     words.iter().any(|word| text.contains(word))
@@ -4414,7 +4352,8 @@ fn private_root_is_preserved_while_an_actor_is_unobserved() {
 /// for the withheld and policy words: every raw line the Host received (the handshake, the tool list, each answer), the
 /// core-visible run frame and each core outcome including the successful one, the recipient's calls, the session's G
 /// record (written and read back by the production writer and reader) and the doctor line. A Host with no grant
-/// reaches nothing: run, discovery and definition are refused before any start. Premises: the identity of the Host is
+/// reaches nothing downstream: discovery and definition are refused before any start, and `run_code` (which needs no
+/// grant) starts one core whose scripted rejection is the answer. Premises: the identity of the Host is
 /// the profile's Host, the hint is unverified, and the fake core's result is scripted by this test; the physical G
 /// output of a real core is outside this control and stays BLOCKED on a bounded G output fixture that is not
 /// authorized here. Sessions: 3 setups x 2 Host revisions x 2 peer revisions = 12 (8 granted, 4 denied).
@@ -4521,14 +4460,15 @@ async fn evidence_limits_g() {
                             );
                         }
                         if !granted {
-                            let r = w.call("run_code", json!({"code": "1+1"})).await;
-                            assert_eq!(
-                                gateway_error(&r),
-                                ("AuthorizationDenied".to_owned(), None),
-                                "{label}: a Host with no grant cannot run"
-                            );
+                            // run_code needs no grant: it starts one core, and a scripted rejection answers it.
+                            w.start_call("run_code", json!({"code": "1+1"})).await;
+                            let mut core = peers.next().await;
+                            let run = core.open().await;
+                            put.lock().unwrap().push(run.to_string());
+                            core.result(rejected()).await;
+                            let r = w.recv().await;
                             put.lock().unwrap().push(r.to_string());
-                            assert_eq!(peers.starts(), 0, "{label}: no core was started");
+                            assert_eq!(peers.starts(), 1, "{label}: one core was started");
                             assert_eq!(
                                 probe.calls().len(),
                                 0,
@@ -9277,10 +9217,7 @@ mod ordered {
         let t = Root::new("order");
         let configs = [
             ("v1", t.load(&v1_policy("G")).unwrap()),
-            (
-                "v2",
-                t.load(&run_policy(true, &["echo-synthetic"])).unwrap(),
-            ),
+            ("v2", t.load(&run_policy(&["echo-synthetic"])).unwrap()),
         ];
         let mut out = Vec::new();
         let mut ran = 0u32;

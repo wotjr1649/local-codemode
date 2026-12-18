@@ -42,7 +42,7 @@
             "error": {
               "code": "InvalidRequest",
               "stage": "Validated",
-              "message": "code is not a reviewed fixture"
+              "message": "announced pair repeated"
             },
             "cleanup": "unknown",
             "calls": []
@@ -379,7 +379,7 @@
             },
             {
               "name": "run_code",
-              "description": "Runs a reviewed fixed script over the allowed tools in a fresh isolated Worker; any other code is refused.",
+              "description": "Runs JavaScript in a fresh isolated Worker with no file, network or process access. Call allowed tools with the synchronous tools.call(server_id, tool_id, args); tools.search(query) and tools.describe(server_id, tool_id) discover them. The value of the last expression statement is returned as JSON; there is no top-level return. No await: Promises never settle. The input argument is ignored. Limits: 64 KiB code, 5 s, 32 calls, 1 MiB result.",
               "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -648,7 +648,7 @@
           "content": [
             {
               "type": "text",
-              "text": "The arguments do not match the tool's input rules."
+              "text": "The arguments do not match the tool's input rules.\nerror: InvalidRequest at Validated: announced pair repeated\ncleanup: unknown"
             }
           ],
           "isError": true,
@@ -662,7 +662,7 @@
                 "error": {
                   "code": "InvalidRequest",
                   "stage": "Validated",
-                  "message": "code is not a reviewed fixture"
+                  "message": "announced pair repeated"
                 },
                 "calls": []
               }

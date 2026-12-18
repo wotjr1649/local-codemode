@@ -1,5 +1,5 @@
 //! `codemode relay` (m2-run-code spec R1–R3, R10): one `run_code` run for the Gateway over stdin and stdout. The core
-//! sends `hello`, reads one `run` and validates it before any latch, probe, prepare or spawn call; a listed fixture
+//! sends `hello`, reads one `run` and validates it before any latch, probe, prepare or spawn call; admitted code
 //! then takes the shared run path of `run_code` with the relay broker, and `result` is the last frame.
 
 use std::cell::{Cell, RefCell};
@@ -16,7 +16,7 @@ use codemode_protocol::{
     limits, outcome_from, parse, write_frame,
 };
 use codemode_sandbox::windows::{
-    WindowsBackend, control, hex, new_run_id, observe_process, process_state, redact_io, sha256,
+    WindowsBackend, control, new_run_id, observe_process, process_state, redact_io,
 };
 use codemode_sandbox::{Backend, Broker};
 
@@ -33,39 +33,6 @@ const MAX_ANNOUNCED: usize = 64;
 const MAX_REQUEST: usize = 1024 * 1024;
 /// How often a wait for a tool_result looks for a console signal.
 const CONSOLE_POLL: Duration = Duration::from_millis(100);
-
-/// The reviewed fixtures the relay runs (spec R1): SHA-256 of the fixture text as stored in Git (LF line endings).
-/// Changing a fixture or this list changes the core image and needs a new conformance run.
-pub const RELAY_FIXTURES: [(&str, &str); 7] = [
-    (
-        "g-echo",
-        "48633a7e36da82e89c48f6b00b8cfc03b75a568f8687e6681b5c5fe5e617b570",
-    ),
-    (
-        "g-blocks",
-        "d55d35ad06e555513f290779e609d6aff063fa1007b018b9d664c3d6736fb388",
-    ),
-    (
-        "g-deny",
-        "6f9dc1386d889ea1d448f947dd5ec9629457a9cab8bf47c910aab0c94ba5348e",
-    ),
-    (
-        "g-errors",
-        "54bde809bf226a177bffaba4f5acdad531416499a378e3645b41ab008f0fe448",
-    ),
-    (
-        "g-discover",
-        "d02ce9a80873017d4eab499ebd920e6891a08bf3a1973fb0f731319b0cf575a4",
-    ),
-    (
-        "g-slow",
-        "af1c6774de6fdf01dc6b86dafc059efa2cb765172fcecc21513fa0d277c2b713",
-    ),
-    (
-        "throw",
-        "92e1230547fd04ad9ebe963404dac2dd7ec3bd75e0b5e12552c67e2dee94c988",
-    ),
-];
 
 pub fn run() -> ExitCode {
     let Ok(run_id) = new_run_id() else {
@@ -281,21 +248,10 @@ fn validate(frame: &[u8]) -> Result<Request, ErrorBody> {
         let limit = bytes(LimitKind::RequestBytes, code.len() + input_len);
         return Err(content("code and input over 1 MiB", limit));
     }
-    if !listed(code) {
-        return Err(content("code is not a reviewed fixture", None));
-    }
     Ok(Request {
         code: code.clone(),
         input,
         announced,
-    })
-}
-
-/// The received code bytes, unchanged, hash to a listed fixture (spec R1; the core never normalizes code).
-fn listed(code: &str) -> bool {
-    sha256(code.as_bytes()).is_ok_and(|hash| {
-        let hash = hex(&hash);
-        RELAY_FIXTURES.iter().any(|(_, listed)| *listed == hash)
     })
 }
 
@@ -655,6 +611,7 @@ mod tests {
     use crate::latch::tests::Mem;
     use crate::run_code::tests::{Counting, Counts};
     use codemode_protocol::{Envelope, Message, Output, RunId, Side, encode};
+    use codemode_sandbox::windows::{hex, sha256};
     use codemode_sandbox::{Observation, Policy, Reap, RunOutcome};
     use std::io::Cursor;
     use std::sync::mpsc;
@@ -999,19 +956,6 @@ mod tests {
         );
     }
 
-    /// AC-5: every listed hash is its file's LF text; the received bytes are never normalized.
-    #[test]
-    fn relay_fixtures_match_reviewed_files() {
-        for (name, hash) in RELAY_FIXTURES {
-            let dir = if name == "throw" { "run-code" } else { "relay" };
-            let code = fixture(dir, name);
-            assert_eq!(hex(&sha256(code.as_bytes()).unwrap()), hash, "{name}");
-            assert!(listed(&code), "{name}");
-        }
-        assert!(!listed(&fixture("relay", "g-echo").replace('\n', "\r\n")));
-        assert!(!listed("1"));
-    }
-
     /// AC-3, AC-5, AC-7: an invalid run is a rejected result at Validated before the latch check and any backend call;
     /// form and version are VerificationFailed, the rest InvalidRequest, the code caps with their limit.
     #[test]
@@ -1041,8 +985,6 @@ mod tests {
             ),
             (raw(format!(r#"{{"type":"run","relay_version":1,"code":"1","announced":[{}]}}"#, pairs.join(","))), invalid),
             (raw(r#"{"type":"run","relay_version":1,"code":"1","announced":[{"server_id":"","tool_id":"t"}]}"#.into()), invalid),
-            (run_frame("1", ""), invalid),
-            (run_frame(&code_cap, ""), invalid),
             (
                 run_frame(&format!("{code_cap}a"), ""),
                 (ErrorCode::InvalidRequest, Some((LimitKind::CodeBytes, 65537))),
@@ -1077,9 +1019,22 @@ mod tests {
         }
     }
 
-    /// AC-9: a listed fixture without the required capabilities is refused MissingCapability at Probed with no Worker.
+    /// J1: the relay admits any code that passes the frame, announced and size checks; the received bytes are never
+    /// normalized (a CRLF copy of a fixture is just other code).
     #[test]
-    fn a_listed_fixture_without_capabilities_is_missing_capability() {
+    fn unlisted_code_is_admitted_to_probe() {
+        let crlf = fixture("relay", "g-echo").replace('\n', "\r\n");
+        let cap = "a".repeat(limits::MAX_CODE);
+        for code in ["1+1", crlf.as_str(), cap.as_str()] {
+            let frame = run_frame(code, "");
+            let request = validate(&frame[4..]).expect("the request validates");
+            assert_eq!(request.code, code);
+        }
+    }
+
+    /// AC-9: code without the required capabilities is refused MissingCapability at Probed with no Worker.
+    #[test]
+    fn code_without_capabilities_is_missing_capability() {
         let (result, frames, counts, admitted) =
             counted(run_frame(&fixture("relay", "g-echo"), ""), false);
         let result = result.unwrap();

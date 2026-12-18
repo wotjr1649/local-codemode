@@ -300,11 +300,9 @@ enum Policy {
     Exact(&'static str, BTreeMap<String, Grants>),
 }
 
-/// Where a grant list sits decides which grants it may hold: `run-fixed` is local to G (never in a server or H list),
-/// and a Learn grant is invalid in a G profile list.
+/// Where a grant list sits decides which grants it may hold: a Learn grant is invalid in a G profile list.
 #[derive(Clone, Copy)]
 struct Allowed {
-    run: bool,
     learn: bool,
 }
 
@@ -312,7 +310,7 @@ fn grants(value: &Value, allowed: Allowed) -> Result<Grants, StartError> {
     let mut list = Grants::default();
     for item in value.as_array().ok_or(StartError::SettingsInvalid)? {
         let op = Grant::parse(string(item)?).ok_or(StartError::SettingsInvalid)?;
-        if (!allowed.run && op == Grant::RunFixed) || (!allowed.learn && op.learn()) {
+        if !allowed.learn && op.learn() {
             return Err(StartError::SettingsInvalid);
         }
         if !list.insert(op) {
@@ -401,8 +399,8 @@ impl Configuration {
     }
 
     /// Version 3 (I4): `mode`, `hosts.<host>.mode` and `record`, all optional. The effective mode is the `--host`
-    /// entry's, else `mode`, else G; the policy is the exact one with no downstream server, where G holds the
-    /// fixed-fixture run grant and H holds none.
+    /// entry's, else `mode`, else G; the policy is the exact one with no downstream server and no grant (G reaches
+    /// `run_code` by its mode alone).
     fn version_3(value: &Value, selector: &Selector, host: Option<Host>) -> Result<Self, Refusal> {
         let top = v3_object(value, "$", &["version", "mode", "hosts", "record"])?;
         let mode = v3_mode(top.get("mode"), "$.mode")?;
@@ -429,10 +427,7 @@ impl Configuration {
                 .and_then(|i| by_host[i])
         });
         let effective = from_host.or(mode).unwrap_or(Mode::G);
-        let mut grants = Grants::default();
-        if effective == Mode::G {
-            grants.insert(Grant::RunFixed);
-        }
+        let grants = Grants::default();
         let label = selector.label().to_owned();
         let profile = Profile {
             mode: effective,
@@ -448,10 +443,7 @@ impl Configuration {
 
     fn exact_policy(value: &Value) -> Result<Self, StartError> {
         let o = exact(value, &["version", "user", "hosts", "profiles", "servers"])?;
-        let layer = Allowed {
-            run: true,
-            learn: true,
-        };
+        let layer = Allowed { learn: true };
         let user = grants(&o["user"], layer)?;
         let hosts = exact(&o["hosts"], &["codex", "claude-code"])?;
         let codex = grants(&hosts["codex"], layer)?;
@@ -471,13 +463,7 @@ impl Configuration {
                     LEARN_ID => LEARN_ID,
                     _ => return Err(StartError::SettingsInvalid),
                 };
-                let list = grants(
-                    &item["allow"],
-                    Allowed {
-                        run: false,
-                        learn: true,
-                    },
-                )?;
+                let list = grants(&item["allow"], Allowed { learn: true })?;
                 if !list.only(id == LEARN_ID) {
                     return Err(StartError::SettingsInvalid);
                 }
@@ -501,11 +487,10 @@ impl Configuration {
                 Some(Host::Codex) => codex,
                 _ => claude,
             };
-            // G: run-fixed and no Learn grant; H: Learn grants and no run-fixed.
+            // G: no Learn grant; H: Learn grants.
             let access = grants(
                 &obj["allow"],
                 Allowed {
-                    run: p.mode == Mode::G,
                     learn: p.mode == Mode::H,
                 },
             )?;
@@ -690,32 +675,66 @@ mod tests {
                 json!({"g": {"host": "codex", "mode": "G", "record": false, "allow": allow}}),
             )
         };
-        for allow in [json!([]), json!(["run-fixed"])] {
-            let r = Configuration::parse(&g(allow))
-                .unwrap()
-                .registration("g")
-                .unwrap();
-            assert!(r.pairs().is_empty());
-            let p = Principal {
-                mode: Mode::G,
-                host: Some(Host::Codex),
-            };
-            assert_eq!(
-                decide(&r, &p, &Target::Server(LEARN_ID.to_owned())),
-                Decision::Deny
-            );
-        }
+        let r = Configuration::parse(&g(json!([])))
+            .unwrap()
+            .registration("g")
+            .unwrap();
+        assert!(r.pairs().is_empty());
+        let p = Principal {
+            mode: Mode::G,
+            host: Some(Host::Codex),
+        };
+        assert_eq!(
+            decide(&r, &p, &Target::Server(LEARN_ID.to_owned())),
+            Decision::Deny
+        );
         // A Learn grant in a G profile list invalidates the file, one grant or all.
         for allow in [
             json!(["learn-search"]),
             json!(GRANTS),
-            json!(["run-fixed", "learn-fetch-byte"]),
+            json!(["echo-synthetic", "learn-fetch-byte"]),
         ] {
             assert_eq!(
                 Configuration::parse(&g(allow)).err(),
                 Some(StartError::SettingsInvalid)
             );
         }
+    }
+
+    /// J2: the retired `run-fixed` token is an unknown grant in every list kind of a version 2 file.
+    #[test]
+    fn run_fixed_is_an_unknown_grant() {
+        let with = |f: &dyn Fn(&mut Value)| {
+            let mut v = serde_json::from_slice::<Value>(&learn_file()).unwrap();
+            f(&mut v);
+            Configuration::parse(v.to_string().as_bytes()).err()
+        };
+        let invalid = Some(StartError::SettingsInvalid);
+        assert_eq!(with(&|_| {}), None);
+        assert_eq!(with(&|v| v["user"] = json!(["run-fixed"])), invalid, "user");
+        assert_eq!(
+            with(&|v| v["hosts"]["codex"] = json!(["run-fixed"])),
+            invalid,
+            "host"
+        );
+        assert_eq!(
+            with(&|v| v["profiles"]["h"]["allow"] = json!(["run-fixed"])),
+            invalid,
+            "H profile"
+        );
+        assert_eq!(
+            with(&|v| {
+                v["profiles"]["h"]["mode"] = json!("G");
+                v["profiles"]["h"]["allow"] = json!(["run-fixed"]);
+            }),
+            invalid,
+            "G profile"
+        );
+        assert_eq!(
+            with(&|v| v["servers"][0]["allow"] = json!(["run-fixed"])),
+            invalid,
+            "server"
+        );
     }
 
     #[test]
@@ -748,17 +767,15 @@ mod tests {
             let v = with(&|v| v["user"] = json!([bad]));
             assert_eq!(ok(v), invalid, "user {bad}");
         }
-        // run-fixed is never a server or H grant; the server list may hold only Learn grants for learn.
+        // The server list may hold only Learn grants for learn.
         for bad in [
-            json!(["run-fixed"]),
             json!(["echo-synthetic"]),
+            json!(["echo-found"]),
             json!(["slow-empty"]),
         ] {
             let v = with(&|v| v["servers"][0]["allow"] = bad.clone());
             assert_eq!(ok(v), invalid, "{bad}");
         }
-        let v = with(&|v| v["profiles"]["h"]["allow"] = json!(["run-fixed"]));
-        assert_eq!(ok(v), invalid);
         // Two servers: a file registers one downstream.
         let v = with(&|v| {
             v["servers"] = json!([
@@ -792,14 +809,17 @@ mod tests {
         assert!(Configuration::parse(&learn_file()).is_ok());
         let v1_synth = json!({"version": 1, "profiles": {}, "servers": [{"server_id": "synth", "allow": ["echo"]}]});
         assert!(Configuration::parse(v1_synth.to_string().as_bytes()).is_ok());
-        let v = file(
-            json!([{"server_id": "synth", "allow": ["learn-search"]}]),
-            h_profile(json!(GRANTS)),
-        );
-        assert_eq!(
-            Configuration::parse(&v).err(),
-            Some(StartError::SettingsInvalid)
-        );
+        for learn in GRANTS {
+            let v = file(
+                json!([{"server_id": "synth", "allow": [learn]}]),
+                h_profile(json!(GRANTS)),
+            );
+            assert_eq!(
+                Configuration::parse(&v).err(),
+                Some(StartError::SettingsInvalid),
+                "{learn}"
+            );
+        }
         let v1 = |server: Value| {
             json!({"version": 1, "profiles": {}, "servers": [server]})
                 .to_string()

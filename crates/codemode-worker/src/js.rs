@@ -128,6 +128,13 @@ fn output<'js>(
     if let Some(output) = found {
         return Ok(Some(output));
     }
+    // Promise jobs never run (J6): a Promise would serialize as an empty object, so it is an explicit error.
+    if value.is_promise() {
+        return Err(Exception::throw_type(
+            ctx,
+            "the completion value is a Promise; await and Promise jobs are not supported",
+        ));
+    }
     let value = match ctx.json_stringify(value)? {
         None => Json::Null,
         Some(text) => match text.to_string().ok().and_then(|t| parse(t.as_bytes()).ok()) {
@@ -1048,5 +1055,208 @@ mod edge {
     fn finite_exception_storm_completes() {
         let storm = "let n = 0; for (let i = 0; i < 100000; i++) { try { throw new Error('e' + i); } catch (e) { n++; } } n";
         assert_eq!(eval(storm), Ok(Json::Number("100000".to_owned())));
+    }
+}
+
+/// P3 evidence (spec J5, name filter `generated`): reviewed fixed own strings through the engine in the test process;
+/// no Worker process and no Native run.
+#[cfg(test)]
+mod generated {
+    use super::tests::{code_of, eval};
+    use super::*;
+
+    /// The own property names of the global object: the ECMAScript names this engine defines (taken from its own
+    /// list, then checked by hand against ECMAScript including Annex B `escape` and `unescape`) plus `tools`.
+    const GLOBAL_NAMES: &[&str] = &[
+        "AggregateError",
+        "Array",
+        "ArrayBuffer",
+        "AsyncDisposableStack",
+        "Atomics",
+        "BigInt",
+        "BigInt64Array",
+        "BigUint64Array",
+        "Boolean",
+        "DataView",
+        "Date",
+        "DisposableStack",
+        "Error",
+        "EvalError",
+        "FinalizationRegistry",
+        "Float16Array",
+        "Float32Array",
+        "Float64Array",
+        "Function",
+        "Infinity",
+        "Int16Array",
+        "Int32Array",
+        "Int8Array",
+        "Iterator",
+        "JSON",
+        "Map",
+        "Math",
+        "NaN",
+        "Number",
+        "Object",
+        "Promise",
+        "Proxy",
+        "RangeError",
+        "ReferenceError",
+        "Reflect",
+        "RegExp",
+        "Set",
+        "SharedArrayBuffer",
+        "String",
+        "SuppressedError",
+        "Symbol",
+        "SyntaxError",
+        "TypeError",
+        "URIError",
+        "Uint16Array",
+        "Uint32Array",
+        "Uint8Array",
+        "Uint8ClampedArray",
+        "WeakMap",
+        "WeakRef",
+        "WeakSet",
+        "decodeURI",
+        "decodeURIComponent",
+        "encodeURI",
+        "encodeURIComponent",
+        "escape",
+        "eval",
+        "globalThis",
+        "isFinite",
+        "isNaN",
+        "parseFloat",
+        "parseInt",
+        "tools",
+        "undefined",
+        "unescape",
+    ];
+
+    const PROMISE_TEXT: &str =
+        "TypeError: the completion value is a Promise; await and Promise jobs are not supported";
+
+    fn text_of(code: &str) -> String {
+        match eval(code) {
+            Ok(Json::String(ref s)) => s.clone(),
+            other => panic!("{code}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn global_names_are_the_standard_set_plus_tools() {
+        let names = text_of("Object.getOwnPropertyNames(globalThis).sort().join('\\n')");
+        let found: Vec<&str> = names.split('\n').collect();
+        let unexpected: Vec<&&str> = found.iter().filter(|n| !GLOBAL_NAMES.contains(n)).collect();
+        let missing: Vec<&&str> = GLOBAL_NAMES.iter().filter(|n| !found.contains(n)).collect();
+        assert!(
+            unexpected.is_empty() && missing.is_empty(),
+            "unexpected global names {unexpected:?}, missing {missing:?}"
+        );
+    }
+
+    #[test]
+    fn dynamic_import_fails() {
+        for code in ["import('x')", "(async () => 1)()", "Promise.resolve(1)"] {
+            let error = eval(code).unwrap_err();
+            assert_eq!(error.code, ErrorCode::RuntimeError, "{code}");
+            assert_eq!(error.message, PROMISE_TEXT, "{code}");
+        }
+        // No module loader exists, so a module name cannot be resolved or read.
+        assert_eq!(
+            text_of(
+                "let r = 'none'; try { import('x').catch(() => {}); } catch (e) { r = e.name; } r"
+            ),
+            "none"
+        );
+    }
+
+    /// The expected code per source: a source the parser cannot take ends as a RuntimeError (a SyntaxError or the
+    /// stack check), a legal one completes. Every case ends within the run deadline and the test process lives.
+    #[test]
+    fn hostile_source_ends_as_an_error() {
+        let cases: [(&str, String, Option<ErrorCode>); 6] = [
+            (
+                "60000 nested (",
+                "(".repeat(60_000),
+                Some(ErrorCode::RuntimeError),
+            ),
+            (
+                "60000 nested [",
+                "[".repeat(60_000),
+                Some(ErrorCode::RuntimeError),
+            ),
+            (
+                "64 KiB string literal",
+                format!("'{}'", "a".repeat(65_534)),
+                None,
+            ),
+            (
+                "64 KiB token",
+                "a".repeat(65_536),
+                Some(ErrorCode::RuntimeError),
+            ),
+            (
+                "30000 nested regex groups",
+                "new RegExp('('.repeat(30000) + ')'.repeat(30000))".to_owned(),
+                Some(ErrorCode::RuntimeError),
+            ),
+            (
+                "JSON.parse of 60000 nested [",
+                "JSON.parse('['.repeat(60000) + ']'.repeat(60000))".to_owned(),
+                Some(ErrorCode::RuntimeError),
+            ),
+        ];
+        for (name, code, want) in cases {
+            let started = Instant::now();
+            let result = eval(&code);
+            assert!(started.elapsed() < Duration::from_secs(5), "{name}");
+            match want {
+                Some(want) => assert_eq!(code_of(result), want, "{name}"),
+                None => assert!(result.is_ok(), "{name}: {result:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn engine_error_text_has_no_host_path() {
+        let caught = |body: &str| {
+            text_of(&format!(
+                "try {{ {body} }} catch (e) {{ e.name + '|' + e.message + '|' + e.stack }}"
+            ))
+        };
+        let texts = [
+            caught("nope"),
+            caught("null.x"),
+            caught("eval('(')"),
+            caught("function f() { f(); } f()"),
+            eval("Promise.resolve(1)").unwrap_err().message,
+            eval("'x'.repeat(1 << 27)").unwrap_err().message,
+        ];
+        for text in texts {
+            let drive = text.as_bytes().windows(3).any(|w| {
+                w[0].is_ascii_alphabetic() && w[1] == b':' && matches!(w[2], b'\\' | b'/')
+            });
+            assert!(!text.contains('\\') && !drive, "{text}");
+        }
+    }
+
+    #[test]
+    fn deep_completion_value_is_an_explicit_error() {
+        let error = eval("let v = 1; for (let i = 0; i < 40; i++) v = [v]; v").unwrap_err();
+        assert_eq!(error.code, ErrorCode::RuntimeError);
+        assert_eq!(error.message, "result is not representable JSON");
+    }
+
+    #[test]
+    fn promise_callbacks_do_not_run() {
+        assert_eq!(
+            eval(
+                "globalThis.ran = 0; Promise.resolve().then(() => { globalThis.ran = 1; }); globalThis.ran"
+            ),
+            Ok(Json::Number("0".to_owned()))
+        );
     }
 }
