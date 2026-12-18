@@ -1,0 +1,65 @@
+# Spec: M4 Learn live root
+Status: draft
+
+## Goal
+
+Define the exact scope of the [intent](intent.md): items LR1 to LR5, nothing else. "Archived" means the [m4-learn-first-contact spec](../archive/m4-learn-first-contact/spec.md) (rules F1 to F8) and [plan](../archive/m4-learn-first-contact/plan.md); code lines are of base `16d91e8`. Only the differences from the archived rules are stated here; every archived rule not named below stays as written, including F1 (Q1 = B) and the Q2 = BLOCKED reading.
+
+## Rules
+
+**LR1 One shared root builder (items 1 and 2).**
+- In `crates/codemode-gateway/tests/learn_live.rs`, one function builds the Learn root and is the only code that does: it takes the fixture name and creates `PrivateRoot::new(name)`; the driver passes `learn-first-contact`, the normal test `learn-doctor`; then in it the layout root.rs:34-66 requires, with the same files as archived F3: `Cargo.toml` (empty), `.local\config\gateway.json` with the unchanged fixed `SETTINGS` bytes, and a byte copy of `env!("CARGO_BIN_EXE_codemode-gateway")` at `target\gateway\x86_64-pc-windows-msvc\debug\codemode-gateway.exe`. It returns the root and the copy's path. No synth server and no core are copied.
+- The file includes the existing fixtures exactly as tests/settings.rs:196-201 does, at its top level: `use codemode_gateway::spawn::HoldDirectory;`, `#[path = "support/private_root.rs"] mod private_root;`, `use private_root::PrivateRoot;`, `#[path = "support/bounded.rs"] mod bounded;`. No `allow` attribute is added. `support/private_root.rs` and `support/bounded.rs` are not edited.
+- Why this location: `PrivateRoot` builds a fresh directory in the per-user local directory with `create_dir`, so it never adopts an existing folder, and it pins the directory chain with `HoldDirectory`, which is the same origin proof the settings load applies (spawn.rs:157-181, 285-331). The archived rule "refuse to start if the test root already exists" is therefore carried by `PrivateRoot` and is not coded again. The old path `target/gateway/test-roots/learn-first-contact` is no longer used; `repo_root()` stays only for the marker file.
+- The builder gets the same bytes the live run uses, because the normal test and the driver both call it. A change to the layout or the settings bytes cannot reach one without the other.
+
+**LR2 The zero-traffic start proof (item 2).**
+- One new normal test (not ignored, no marker), `learn_root_passes_doctor`, in the same file. It builds the root with LR1, runs the root's copy as `doctor --profile h` with `HINT_VAR` removed and stdin null, bounded to 10 s, and asserts: exit code 0; empty stderr; exactly one stdout line that parses as JSON; `root_found` true; `settings_valid` true; `profile.name` equal to `h` and `profile.mode` equal to `H`.
+- It also asserts, in process, that `Configuration::load(&root)` then `registration("h")` succeed and `learn()` is true. `doctor` loads the settings but does not report which connector `serve` selects (main.rs:81), and `learn()` is a plain boolean, so the file still names neither `Launch::Learn` nor a connector (conformance L-13).
+- It never connects: `doctor` has no downstream path ([gateway §13.6](../../specs/gateway.md#136-negotiation-and-era), main.rs:121-159), and the in-process load only reads files. So the normal suite shows, on every run and on the exact build, that `serve --profile h` clears its start conditions before the first byte: root found, settings origin proven, profile resolved, hint (no value contradicts mode H, start.rs:127-141), Learn registration selected. What it does not show is stated under *Risks* in the plan.
+- The process is bounded and its output capped by reusing `support/bounded.rs` (`bounded::run` with the `PrivateRoot`), which is existing reviewed code and keeps the root when a child is unobserved. Its capture files are written inside the private root and are removed with it.
+- A negative control is not added: the zero-network `doctor` observation under the old placement (`settings_valid` false) is the recorded before-state, and the test asserts the opposite.
+- **Learn settings outside the live run (plan Q1).** The normal test writes the fixed `SETTINGS` (a `learn` file) into its own `PrivateRoot`, beside a copy of the built executable, on every suite run and before any live authority. This amends archived F3 ("it exists only inside the authorized run"). [gateway §13.10](../../specs/gateway.md#1310-evidence-and-what-does-not-exist) "no `learn` settings file is placed at the trusted settings path" is read as the settings file a Host-launched Gateway reads, the repository's `.local/config/gateway.json`, which nothing here opens. The fixture root is never served: the normal test starts the copy only as `doctor`, which never connects (§13.6); only the marker-gated driver runs `serve`.
+
+**LR3 The live driver on the shared root (item 1).**
+- `learn_first_contact` keeps archived F2 in full: ignored with the owner-instruction-only reason, its first statement the marker check (existence only) before any file or process is created, the same `initialize`, `notifications/initialized` and one `tools/list`, reads of at most 10 s each, EOF then at most 5 s for the exit (else kill), stderr discarded, the same three printed lines, harness-only assertions, the verdict read from the printed lines.
+- Changed: the root comes from the LR1 builder, and the Gateway is spawned from the returned copy. `PrivateRoot.uncertain` is raised by one right after a successful spawn, as bounded.rs:75-77 does, and lowered only when `try_wait` returned a status or, after the kill, `wait()` returned `Ok`, so a root whose child was not observed to exit is preserved and not deleted (the `PrivateRoot` contract).
+- The Record is read after the Gateway exited and before the root drops, exactly as archived (one file or an observation failure, content printed).
+- Review list changes: the rule "no read of the environment beyond removing `HINT_VAR`" becomes "none in `learn_live.rs` beyond removing `HINT_VAR`; the one read of the per-user local directory is inside the unchanged `private_root.rs`". Every other content rule stays (no `tools/call` text, no second `tools/list`, no retry, no network, TLS or HTTP crate, no write outside its own private root and stdout, no connector name).
+
+**LR4 Executable identity and removal (item 3, replaces archived plan Run procedure step 7).**
+- Fact: `PrivateRoot` removes the whole root when the test function returns, so after the run there is no executable copy to hash and no Record file or listing to copy. Nothing is added to the test for this and no dependency is added.
+- Identity: the executable of the run is the byte copy that the driver itself made, at the start of the run, from the cargo-built `codemode-gateway.exe` (the `CARGO_BIN_EXE` file under `target/gateway/x86_64-pc-windows-msvc/debug/`). The procedure records the SHA-256 of that built file at step 2 and again after the run. Equal: the copy is the executable built from the checked commit. Different, or a rebuild during the run: the run is INCONCLUSIVE. The copy is not hashed.
+- Evidence that used to be copied from the root: the Record content is in the captured stdout (printed before the root drops); the settings bytes are the constant inside the hashed driver, so the driver's SHA-256 stands for them; the archived "listing against what the driver creates" check is dropped, because the root is created exclusively by `PrivateRoot` and only that pinned directory is removed.
+- Removal: normally nothing remains and nothing is removed by hand except the marker file, as archived. The captured output (stdout and stderr both) is searched for `fixture root preserved`, `fixture cleanup incomplete` and `private fixture cleanup failed` (private_root.rs:57-83); if any appears, one task-created folder `codemode-fixture-<pid>-learn-first-contact` remains in the per-user local directory. After `tether --list` and a process check show nothing of this task runs from it, the executing agent removes that one folder and reports it. Foreign entries are reported, never stopped.
+
+**LR5 The new single run: procedure and authorities (item 4).**
+- It is a new owner authority. The archived run's authority was spent by an attempt that sent nothing; it does not carry over. The new authority names exactly: the messages `initialize` (2025-11-25, `clientInfo.name` `claude-code`), `notifications/initialized` and one `tools/list` of the Host; the resulting requests `server/discover` then `tools/list` to the compiled origin; one attempt; no search or fetch; the archived Q1 = B limit.
+- Archived F4 items 1 to 6, F5 (limits, `tether --timeout 120`, the three verdicts, INCONCLUSIVE for a refused start) and F6 (evidence and privacy) apply unchanged, recorded again for this run. The differences:
+  - F4 item 3: the three Gateway commands on the run commit include `learn_root_passes_doctor`, which must pass; `git rev-parse HEAD` and the built executable's SHA-256 are recorded for the new commit.
+  - F4 item 4: the changed driver is reviewed again against the F2 list as amended by LR3 and its new SHA-256 is approved by the owner. The seven vector hashes are unchanged and stay approved; the `learn` rows pass.
+  - F5: the caveat "unless the executable copy's SHA-256 differs from the recorded build (plan, Run procedure step 7)" reads "unless the built executable's SHA-256 after the run differs from the one recorded at step 2 (LR4)". A refused start (exit 2, no `initialize` reply) stays INCONCLUSIVE with zero traffic. After LR2 it should be unreachable; if it recurs, a start condition that `doctor` does not cover exists, and it goes to a new change, not to a retry.
+  - F6: the raw evidence has no copy of the Record file, no settings file and no root listing (LR4); it has the captured output of both streams, the driver's SHA-256 and the built executable's two SHA-256 values.
+  - Run procedure: steps 1 to 6 and 8 as archived, except that step 4 captures both streams, and step 6 copies only the redacted summary inputs from the captured output. Step 7 is LR4.
+- Stderr capture: not needed. The exit status already tells a refused start (2) from a normal end (0) and a non-EOF end (1), and LR2 proves the start conditions in the ordinary suite. The Gateway's stderr holds only fixed lines (the final startup message and the R11 record-failure line, main.rs:30-40, server.rs:72-80), so it would name the refusal, but that adds a reader and an evidence rule for a case LR2 is meant to make unreachable. If a refused start recurs, capturing it is the first item of the next change, not part of this one.
+
+## Acceptance criteria and assertions
+
+| Item | Check | Expected | Must not |
+|---|---|---|---|
+| LR1 | read the builder and the include lines; search `learn_live.rs` for `test-roots` | one builder on `PrivateRoot`; same layout and `SETTINGS` bytes; no synth or core copy; no `test-roots` path | a second place that builds the root; an edit of `support/` files |
+| LR2 | `cargo test --locked @gw --test learn_live -- learn_root_passes_doctor --exact`; read the assertions | passes; the listed assertions present; `doctor` only; no `Launch` name | the test ignored or gated by the marker; `serve` run by it |
+| LR3 | read the driver against archived F2 and the amended list; search for `tools/call`, `Launch`, `env::var`; test list | marker first; messages, waits and outputs unchanged; `uncertain` raised and lowered; the test is listed as ignored | a second `tools/list`, a retry, a stderr capture, a connector name |
+| LR4 | read the amended procedure | no hash of the copy, no copy of the root; identity from two hashes of the built file; leftover handling stated | a dependency or hashing code added |
+| LR5 | read the amended procedure against archived F4 to F8 | one attempt; differences only as listed; new SHA-256 approval | an automatic retry; a verdict from the test's exit code |
+| Regression | the three Gateway commands; `git diff <base> -- crates/codemode-gateway/src` and `-- crates/codemode-gateway/tests/vectors` | exit 0, 0 failed, ignored count = base, normal count = base + 1; both diffs empty | root lock, vector hashes or core inputs changed |
+
+The live run is not a row of this table: it is NOT_RUN until its own owner authority exists, and nothing here claims a result for it.
+
+## Contracts changed
+
+None under plan Q1 = 1 or 3. Under Q1 = 2, [gateway §13.10](../../specs/gateway.md#1310-evidence-and-what-does-not-exist) gets one sentence (plan Q1). [conformance L-13](../../specs/conformance.md#l-13) already reads "the one ignored live driver spawns the built executable and is reviewed and run only on its own owner authority", which stays true. Otherwise no change to gateway, decisions, product, workspace, native-gate, ipc-protocol, run-code, regate, the vectors README or AGENTS.md.
+
+## Preservation
+
+Product source, the core, protocol, Worker, sandbox, images, both locks, the vectors and their hashes, `support/private_root.rs`, `support/bounded.rs`, `tests/relay_exe.rs`, the ignored-test count.
