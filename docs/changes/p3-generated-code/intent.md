@@ -10,6 +10,7 @@ Status: draft
 3. **Model-facing text.** The G tool description says "Runs a reviewed fixed script ...; any other code is refused." (`tools.rs`, three golden vectors). Several specs, D-14, E-07, C-17 and the README state the fixed-fixture scope.
 4. **Evidence for arbitrary code.** The JS-surface evidence is shaped for fixtures: the `surface` fixture probes 24 named globals for `undefined` and the `js::edge` tests are runtime cases. No test shows that no other global exists, that dynamic `import()` fails, that hostile source text (deep nesting, a huge literal) ends as an error, or that engine error text and `stack` carry no Host path. P2's Native list ran one `run-code` fixture; the seven-fixture set is a P5 item.
 5. **Downstream.** Only synthetic tools exist until P4; the approved Learn calls stay as they are.
+6. **Failure text.** On a failed run the model-visible text block of `run_code` is only the code's fixed message (`result.rs`, `run.rs` `failure`), and `structuredContent` carries the core's error and the cleanup state. The Host smoke (stage B, Claude Code; revision in the evidence) showed that Claude Code does not surface `structuredContent` of an `isError` result, so the model saw only "The script failed with a runtime error." and could not fix its own code.
 
 ## Outcome
 
@@ -17,6 +18,7 @@ In mode G, `run_code` runs model-generated JavaScript in a fresh MXC Worker on t
 - The core's `relay` accepts any code that passes frame, `announced` and size validation (64 KiB code, 1 MiB request). `RELAY_FIXTURES` and `listed()` are gone; `1+1` completes.
 - The `run-fixed` grant is gone from the code and the grammar. G `run_code` is allowed by mode alone, so G works with no servers; H still has no `run_code`.
 - The `run_code` description tells the model the true surface and limits.
+- A failed run's text block also carries the error code, the stage, the core's error message (for a script exception the Worker's own text) and the cleanup state, so the model can read why its script failed.
 - The fixtures stay as files and as test inputs (Worker tests, core unit tests, ignored Native tests).
 - The safety basis is written down layer by layer ([spec J4](spec.md)), each layer has a check, and the gaps found are closed by tests or a named later phase.
 - The P0 caps, the Worker's isolation, the IPC and the P2 residual-risk model do not change.
@@ -24,7 +26,7 @@ In mode G, `run_code` runs model-generated JavaScript in a fresh MXC Worker on t
 
 ## Affected users and systems
 
-Core: `codemode-cli` (`relay.rs` and its tests, and the relay vectors that rely on the removed refusal). Worker: `codemode-worker` `js.rs`: the J5 tests plus the Promise-completion check in `output`. Gateway workspace: `broker.rs`, `settings.rs`, `tools.rs`, `run.rs` unit rows, the tests that name the grant or send an unlisted code (`authorization.rs`, `learn.rs`, `relay_exe.rs`, `native_g.rs`), and the relay and G vectors listed in spec J3. Documents: gateway, run-code, native-gate (the test-contract bullet and E-07), ipc-protocol, conformance, product, decisions and both READMEs (the spec lists each). No change to `codemode-protocol`, `codemode-sandbox`, the relay frames (version 1) or the IPC.
+Core: `codemode-cli` (`relay.rs` and its tests, and the relay vectors that rely on the removed refusal). Gateway `run.rs` `failure` (P3-9). Worker: `codemode-worker` `js.rs`: the J5 tests plus the Promise-completion check in `output`. Gateway workspace: `broker.rs`, `settings.rs`, `tools.rs`, `run.rs` unit rows, the tests that name the grant or send an unlisted code (`authorization.rs`, `learn.rs`, `relay_exe.rs`, `native_g.rs`), the relay and G vectors listed in spec J3, and the failed-run vectors and text assertions of spec J11. Documents: gateway, run-code, native-gate (the test-contract bullet and E-07), ipc-protocol, conformance, product, decisions and both READMEs (the spec lists each). No change to `codemode-protocol`, `codemode-sandbox`, the relay frames (version 1) or the IPC.
 
 ## Constraints
 
@@ -37,7 +39,7 @@ Core: `codemode-cli` (`relay.rs` and its tests, and the relay vectors that rely 
 
 ## Decisions
 
-Owner-approved in plugin-redesign decision 6 and 11 and the P3 row: `run_code` runs model-generated code only inside restricted JS, the MXC Worker and the caps; the `run-fixed` grant is removed; fixtures stay as test inputs; generated code runs on this PC only in an owner-authorized Host smoke or use. Owner decision 2026-12-18: all proposals P3-1 to P3-8 below are approved, with the design review's adjustments written into each row. The Host smoke itself (stage A and stage B) is a separate owner approval after the build and the review.
+Owner-approved in plugin-redesign decision 6 and 11 and the P3 row: `run_code` runs model-generated code only inside restricted JS, the MXC Worker and the caps; the `run-fixed` grant is removed; fixtures stay as test inputs; generated code runs on this PC only in an owner-authorized Host smoke or use. Owner decision 2026-12-18: all proposals P3-1 to P3-8 below are approved, with the design review's adjustments written into each row. Owner decision 2026-12-18 (after the stage B finding): P3-9 below is approved. The Host smoke itself (stage A and stage B) is a separate owner approval after the build and the review.
 
 | # | Approved proposal | Consequence |
 |---|---|---|
@@ -49,6 +51,7 @@ Owner-approved in plugin-redesign decision 6 and 11 and the P3 row: `run_code` r
 | P3-6 | Keep the Worker's exception text verbatim (at most 1 KiB) in `run.error.message` and document it as script-controlled; every other message stays a fixed or redacted code. | **Approved.** The model sees its own exception text (debuggable); the Worker holds no Host data, which P3-4's path test shows. |
 | P3-7 | Run the existing advisory procedure [C-19](../../specs/conformance.md#c-19) once for the pinned engine (rquickjs =0.15.0, QuickJS-NG `d06a85c`) before the Host smoke; an advisory that applies blocks the smoke. | **Approved.** One lookup of public sources with no private data; the engine is not changed in P3 and the smoke may end BLOCKED for an owner decision on the engine ([D-8](../../specs/decisions.md#d-8)). |
 | P3-8 | Host smoke in two stages, under its own owner approval: (A) no model: the existing ignored `native_g` test `fixed_fixtures_end_to_end`, with its `1+1` row now `completed` and the `cpu`, `memory` and one nesting-snippet rows added; (B) one Claude Code session started with a per-session MCP config that names only the staged Gateway and with built-in tools off, so model-written code reaches only `run_code`. Codex waits for the plugin phase. | **Approved.** Stage B uses a per-session MCP config with built-in tools off, so model-written code can only reach `run_code`; no Host setting is written; the Codex G path stays unobserved until P5. |
+| P3-9 | The failure text block of `run_code` also carries the error code, the stage, the core's `run.error.message` and the cleanup state, in one fixed format ([spec J11](spec.md)). `structuredContent`, Gateway-owned results without a `run` object and successful results do not change. | **Approved (owner, 2026-12-18, after stage B).** The model sees the Worker's exception text (script-controlled, at most 1 KiB, no Host path, J7) and fixed core literals; this adds no exposure, because tool output already reaches the model through successful results. The golden vectors that hold a failed run's text change and need owner approval of their new hashes; a stage B re-check of prompt 4 is an owner action. |
 
 ## Open questions
 
