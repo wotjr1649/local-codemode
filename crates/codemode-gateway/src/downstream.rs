@@ -442,10 +442,6 @@ impl Downstream {
         self.state.attach(host)
     }
 
-    pub(crate) fn exact(&self) -> bool {
-        self.registration.v2()
-    }
-
     /// The Job step's result.
     pub fn job_in_place(&self) -> bool {
         self.job_in_place
@@ -598,7 +594,6 @@ impl Downstream {
             let boundary = spawn::Boundary {
                 order: &owner.order,
                 valid: &permitted,
-                image: self.exact(),
             };
             self.spawn_checked(&boundary).map_err(|_| {
                 self.state.close(SynthClose::Exited);
@@ -688,7 +683,6 @@ impl Downstream {
         self.spawn_checked(&spawn::Boundary {
             order: &Mutex::new(()),
             valid: &|| true,
-            image: false,
         })
     }
     fn spawn_checked(&self, boundary: &spawn::Boundary<'_>) -> io::Result<Pipes> {
@@ -1034,7 +1028,7 @@ mod tests {
             }),
             Principal {
                 mode: Mode::H,
-                host: Host::Codex,
+                host: Some(Host::Codex),
             },
             job,
             Launch::Exe(dir),
@@ -1360,11 +1354,11 @@ mod tests {
         }
         let principal = Principal {
             mode: Mode::H,
-            host: Host::Codex,
+            host: Some(Host::Codex),
         };
         let profile = Profile {
             mode: Mode::H,
-            host: Host::Codex,
+            host: Some(Host::Codex),
             record: false,
         };
         let registration = Registration::selected_for(LEARN_ID, "t", profile, grants);
@@ -1719,7 +1713,7 @@ mod tests {
         let reg = |learn: bool| {
             let profile = Profile {
                 mode: Mode::H,
-                host: Host::Codex,
+                host: Some(Host::Codex),
                 record: false,
             };
             let mut grants = Grants::default();
@@ -1733,7 +1727,7 @@ mod tests {
         };
         let principal = Principal {
             mode: Mode::H,
-            host: Host::Codex,
+            host: Some(Host::Codex),
         };
         let make = |r: Registration, launch: Launch| {
             Downstream::new(r, principal, Arc::new(FakeJob(Ok(()))), launch)

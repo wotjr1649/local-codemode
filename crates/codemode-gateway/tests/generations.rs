@@ -649,7 +649,10 @@ async fn run_case(
             .collect(),
     };
     let registration = Registration::from_settings(&settings);
-    let principal = Principal { mode, host };
+    let principal = Principal {
+        mode,
+        host: Some(host),
+    };
     let job: Arc<dyn JobProvider + Send + Sync> = match v["conditions"]["job"].as_str() {
         None => Arc::new(FakeJob(Ok(()))),
         Some("fails") => Arc::new(FakeJob(Err(JobError::Create))),
@@ -1010,11 +1013,8 @@ async fn an_unsettled_case_keeps_its_test_root() {
     std::fs::create_dir_all(&roots).unwrap();
     let root = roots.join(format!("gen-keep-{}", std::process::id()));
     std::fs::create_dir(&root).expect("a new test root");
-    // Four levels under the root, as the real copy lays it out.
-    let dir = root.join("a/b/c/d");
-    std::fs::create_dir_all(&dir).unwrap();
     let synth = || Synth {
-        dir: dir.clone(),
+        dir: root.clone(),
         children: Arc::default(),
     };
     let kept = tokio::spawn(synth().keep()).await;

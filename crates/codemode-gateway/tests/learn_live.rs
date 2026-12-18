@@ -15,14 +15,15 @@ use codemode_gateway::settings::Configuration;
 use codemode_gateway::start::HINT_VAR;
 use serde_json::json;
 
-use codemode_gateway::spawn::HoldDirectory;
 #[path = "support/private_root.rs"]
 mod private_root;
 use private_root::PrivateRoot;
 #[path = "support/bounded.rs"]
 mod bounded;
+#[path = "support/install.rs"]
+mod install;
+use install::Install;
 
-const GATEWAY_EXE: &str = "codemode-gateway.exe";
 const MARKER: &str = ".local/learn-first-contact.authorized";
 const SETTINGS: &str = r#"{"version":2,"user":["learn-search"],"hosts":{"codex":["learn-search"],"claude-code":["learn-search"]},"profiles":{"h":{"host":"claude-code","mode":"H","record":true,"allow":["learn-search"]}},"servers":[{"server_id":"learn","allow":["learn-search"]}]}"#;
 
@@ -31,18 +32,13 @@ fn repo_root() -> PathBuf {
     PathBuf::from(root.to_str().unwrap().trim_start_matches(r"\\?\"))
 }
 
-/// The one builder of the Learn root, inside a `PrivateRoot`: the executable's own layout, the fixed settings and a
-/// byte copy of the built Gateway. Returns the root and the copy's path. Used by the driver and by the doctor test.
+/// The one builder of the Learn root, an `Install`: the fixed settings at the state root and the byte copies of the built
+/// executables in `bin`. Returns the root and the Gateway copy's path. Used by the driver and by the doctor test.
 fn learn_root(name: &str) -> (PrivateRoot, PathBuf) {
-    let root = PrivateRoot::new(name);
-    let dir = root.join(r"target\gateway\x86_64-pc-windows-msvc\debug");
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::create_dir_all(root.join(r".local\config")).unwrap();
-    std::fs::write(root.join("Cargo.toml"), "").unwrap();
-    std::fs::write(root.join(r".local\config\gateway.json"), SETTINGS).unwrap();
-    let exe = dir.join(GATEWAY_EXE);
-    std::fs::copy(env!("CARGO_BIN_EXE_codemode-gateway"), &exe).unwrap();
-    (root, exe)
+    let install = Install::new(name);
+    install.write_settings(SETTINGS);
+    let exe = install.gateway();
+    (install.root, exe)
 }
 
 /// The zero-traffic start proof: `doctor --profile h` on the Learn root clears the start conditions of `serve`. It
@@ -161,7 +157,7 @@ fn learn_first_contact() {
     }
 
     // The one Record file the Gateway published, after it exited.
-    let records = root.join(r".local\gateway\records");
+    let records = root.join("records");
     let files: Vec<PathBuf> = std::fs::read_dir(&records)
         .map(|d| d.filter_map(|e| e.ok().map(|e| e.path())).collect())
         .unwrap_or_default();

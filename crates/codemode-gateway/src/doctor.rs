@@ -7,8 +7,8 @@ use serde_json::{Value, json};
 
 use crate::record::{self, HostCategory, JobResult, Revision, mode_str};
 use crate::root::is_link;
-use crate::settings::Profile;
-use crate::start::{HintResult, StartError};
+use crate::settings::{Host, Profile};
+use crate::start::{HintResult, Refusal, StartError};
 
 /// Must equal the pinned rmcp version in Cargo.toml (checked by a test).
 pub const RMCP_VERSION: &str = "3.13.0";
@@ -23,14 +23,9 @@ pub enum SynthCheck {
 }
 
 /// An executable (synth, or the core) present, a regular file and not a link or reparse point.
-/// The R2 core executable under the root (m2-run-code R2): no link or reparse point anywhere on its canonical path.
-pub fn check_core(root: &Path) -> SynthCheck {
-    let exe = crate::run::core_path(root);
-    match crate::root::refuse_links(&exe) {
-        Err(StartError::RootLink) => SynthCheck::Link,
-        Err(_) => SynthCheck::Missing,
-        Ok(()) => check_synth(&exe),
-    }
+/// The R2 core executable in the install directory (m2-run-code R2): only its leaf is checked.
+pub fn check_core(install: &Path) -> SynthCheck {
+    check_synth(&crate::run::core_path(install))
 }
 
 pub fn check_synth(path: &Path) -> SynthCheck {
@@ -43,7 +38,10 @@ pub fn check_synth(path: &Path) -> SynthCheck {
 
 pub struct Inputs<'a> {
     pub root: Result<&'a Path, StartError>,
-    pub settings: Result<(), StartError>,
+    /// The settings refusal: its closed name and reason are reported only when the root resolved.
+    pub settings: Result<(), Refusal>,
+    /// The `--host` value; None for a profile start or without `--host`.
+    pub host: Option<Host>,
     /// The requested profile's name and settings, when settings were valid and the profile exists.
     pub profile: Option<(&'a str, Profile)>,
     /// The R3 hint result; None when there is no profile.
@@ -63,6 +61,8 @@ pub struct Observation {
     pub job: JobResult,
     /// ISO 8601 UTC, taken from the record file name.
     pub time: String,
+    /// The record's client category; set only when the profile has no Host (a version 3 start, I7).
+    pub host: Option<HostCategory>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -72,7 +72,7 @@ pub struct Scan {
 }
 
 /// "YYYYMMDDTHHMMSSmmmZ-<pid>.json" to "YYYY-MM-DDTHH:MM:SS.mmmZ"; None for any other name.
-fn name_time(name: &str) -> Option<String> {
+pub(crate) fn name_time(name: &str) -> Option<String> {
     let (t, rest) = name.split_once('-')?;
     let pid = rest.strip_suffix(".json")?;
     let b = t.as_bytes();
@@ -95,7 +95,8 @@ fn name_time(name: &str) -> Option<String> {
 }
 
 /// The newest valid record, among the 100 newest files by name, whose profile, Host and mode equal the
-/// profile's and whose Host revision is not none. Every other file in the window that is not a valid record
+/// profile's and whose Host revision is not none. A profile without a Host (version 3) matches on label and mode
+/// only, whatever the record's client category. Every other file in the window that is not a valid record
 /// is counted and never printed; a valid record of another profile is just skipped.
 pub fn scan(root: &Path, name: &str, profile: &Profile) -> Scan {
     let dir = record::records_dir(root);
@@ -118,7 +119,7 @@ pub fn scan(root: &Path, name: &str, profile: &Profile) -> Scan {
         .collect();
     names.sort_unstable_by(|a, b| b.cmp(a));
     names.truncate(MAX_RECORD_FILES);
-    let want_host = HostCategory::from(profile.host);
+    let want_host = profile.host.map(HostCategory::from);
     for file in names {
         let rec = name_time(&file).and_then(|t| record::read(&dir.join(&file)).map(|r| (t, r)));
         let Some((time, r)) = rec else {
@@ -128,7 +129,7 @@ pub fn scan(root: &Path, name: &str, profile: &Profile) -> Scan {
         if out.observation.is_none()
             && r.profile == name
             && r.mode == profile.mode
-            && r.host == want_host
+            && want_host.is_none_or(|h| r.host == h)
             && r.host_revision != Revision::None
         {
             out.observation = Some(Observation {
@@ -136,6 +137,7 @@ pub fn scan(root: &Path, name: &str, profile: &Profile) -> Scan {
                 synth_revision: r.synth_revision,
                 job: r.job,
                 time,
+                host: want_host.is_none().then_some(r.host),
             });
         }
     }
@@ -164,23 +166,39 @@ pub fn build_for(i: &Inputs, exact: bool) -> Value {
         _ => Scan::default(),
     };
     let observation = match &scan.observation {
-        Some(o) => json!({
-            "status": "observed",
-            "host_revision": o.host_revision.as_str(),
-            "synth_revision": o.synth_revision.as_str(),
-            "job": o.job.as_str(),
-            "time": o.time,
-        }),
+        Some(o) => {
+            let mut value = json!({
+                "status": "observed",
+                "host_revision": o.host_revision.as_str(),
+                "synth_revision": o.synth_revision.as_str(),
+                "job": o.job.as_str(),
+                "time": o.time,
+            });
+            if let Some(host) = o.host {
+                value["host"] = json!(host.as_str());
+            }
+            value
+        }
         None => json!({"status": "UNVERIFIED"}),
     };
+    // With no install directory the root is unknown and the file was not read: the settings members stay null.
+    let settings_failure = i.settings.as_ref().err().filter(|_| i.root.is_ok());
     json!({
         "root_found": i.root.is_ok(),
+        "root_error": i.root.as_ref().err().map(|e| e.name()),
+        "settings_path": i.root.as_ref().ok().map(|r| r.join("settings.json").to_string_lossy().into_owned()),
         "settings_valid": i.settings.is_ok(),
-        "profile": i.profile.as_ref().map(|(n, p)| json!({
+        "settings_error": settings_failure.map(|r| r.error.name()),
+        "settings_detail": settings_failure.and_then(|r| r.detail.as_deref()),
+        "host": i.host.map(|h| HostCategory::from(h).as_str()),
+        "mode": i.profile.as_ref().map(|(_, p)| mode_str(p.mode)),
+        "nested_code_mode": i.hint == Some(HintResult::Contradiction),
+        // Only a version 1 or 2 profile has a Host to report.
+        "profile": i.profile.as_ref().and_then(|(n, p)| p.host.map(|h| json!({
             "name": n,
             "mode": mode_str(p.mode),
-            "host": HostCategory::from(p.host).as_str(),
-        })),
+            "host": HostCategory::from(h).as_str(),
+        }))),
         "hint": i.hint.map(HintResult::as_str),
         "job_probe": i.job_probe.as_str(),
         "synth": check_str(i.synth),

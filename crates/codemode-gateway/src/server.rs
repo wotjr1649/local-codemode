@@ -1381,7 +1381,7 @@ mod tests {
     {
         let profile = Profile {
             mode,
-            host: Host::Codex,
+            host: Some(Host::Codex),
             record: false,
         };
         let registration = Registration::from_settings(&Settings {
@@ -1693,7 +1693,7 @@ mod tests {
     {
         let profile = Profile {
             mode: Mode::H,
-            host: Host::Codex,
+            host: Some(Host::Codex),
             record: false,
         };
         let registration = cap_registration(v2, profile);

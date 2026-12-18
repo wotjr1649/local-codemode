@@ -290,7 +290,7 @@ fn guard_answers_have_the_r4_and_r8_shapes() {
     let line = |mode, why, message: &Value| -> Value {
         let principal = Principal {
             mode,
-            host: Host::ClaudeCode,
+            host: Some(Host::ClaudeCode),
         };
         serde_json::from_slice(&guard_answer(principal, sink.clone())(why, message)).unwrap()
     };

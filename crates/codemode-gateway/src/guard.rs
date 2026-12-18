@@ -3861,7 +3861,7 @@ mod tests {
             true,
             Principal {
                 mode: Mode::H,
-                host: Host::Codex,
+                host: Some(Host::Codex),
             },
         );
         if let Some(host) = host {

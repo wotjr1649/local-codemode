@@ -8,7 +8,7 @@ use codemode_gateway::downstream::{Launch, SYNTH_EXE};
 use tokio::process::Child;
 use tokio::time::{sleep, timeout};
 
-/// A copy of the built synth under target/gateway/test-roots/<case>-<pid>/, laid out as AC-10.
+/// A copy of the built synth in a plain directory, target/gateway/test-roots/<case>-<pid>/.
 pub struct Synth {
     pub dir: PathBuf,
     pub children: Arc<Mutex<Vec<Child>>>,
@@ -28,13 +28,9 @@ impl Synth {
         let root = PathBuf::from(root.to_str().unwrap().trim_start_matches(r"\\?\"));
         std::fs::create_dir_all(root.parent().unwrap()).unwrap();
         std::fs::create_dir(&root).expect("a new test root");
-        let dir = root.join("target/gateway/x86_64-pc-windows-msvc/debug");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::create_dir_all(root.join(".local/config")).unwrap();
-        std::fs::write(root.join("Cargo.toml"), "").unwrap();
-        std::fs::copy(&built, dir.join(SYNTH_EXE)).unwrap();
+        std::fs::copy(&built, root.join(SYNTH_EXE)).unwrap();
         Self {
-            dir,
+            dir: root,
             children: Arc::default(),
         }
     }
@@ -67,7 +63,7 @@ impl Synth {
             unobserved, 0,
             "a synth child exit was not observed; the test root is kept"
         );
-        let root = self.dir.ancestors().nth(4).unwrap().to_path_buf();
+        let root = self.dir.clone();
         for _ in 0..40 {
             if std::fs::remove_dir_all(&root).is_ok() || matches!(root.try_exists(), Ok(false)) {
                 return;

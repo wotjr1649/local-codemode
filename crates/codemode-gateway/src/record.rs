@@ -16,7 +16,7 @@ use crate::start::{HintResult, expected_client_name};
 pub const MAX_RECORD_BYTES: usize = 16 * 1024;
 pub const INVALID_VERSION: &str = "invalid";
 /// The one stderr line a failed record write may print (R11); it never echoes a path or an OS message.
-pub const WRITE_FAILED_LINE: &str = "codemode-gateway: could not write a run record version under .local/gateway/records; the last written version, if any, is kept";
+pub const WRITE_FAILED_LINE: &str = "codemode-gateway: could not write a run record version into the records directory of the state root; the last written version, if any, is kept";
 
 static FAILURE_REPORTED: AtomicBool = AtomicBool::new(false);
 
@@ -440,13 +440,44 @@ pub fn read(path: &Path) -> Option<Record> {
     Record::parse(&read_capped(path)?)
 }
 
-/// The components under <root> of the record directory; each is checked for links where it is used.
-pub const RECORDS_CHAIN: [&str; 3] = [".local", "gateway", "records"];
+/// The components under the state root of the record directory; each is checked for links where it is used.
+pub const RECORDS_CHAIN: [&str; 1] = ["records"];
 
 pub fn records_dir(root: &Path) -> PathBuf {
     RECORDS_CHAIN
         .iter()
         .fold(root.to_path_buf(), |p, c| p.join(c))
+}
+
+/// How many record files a start keeps (I9).
+pub const KEPT_RECORD_FILES: usize = 100;
+
+/// Keeps the newest [`KEPT_RECORD_FILES`] regular files of `dir` whose names match the record-name grammar of
+/// `doctor::name_time` (ordered by name) and deletes the older ones with their `<name>.tmp`. Every deletion is best
+/// effort. Other names, links and directories are neither counted nor touched, and a directory that is missing or is a
+/// link is left alone.
+pub fn prune(dir: &Path) {
+    if !fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir() && !is_link(&m)) {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let plain_file =
+        |path: &Path| fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && !is_link(&m));
+    let mut names: Vec<String> = entries
+        .filter_map(Result::ok)
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| crate::doctor::name_time(n).is_some() && plain_file(&dir.join(n)))
+        .collect();
+    names.sort_unstable_by(|a, b| b.cmp(a));
+    for name in names.iter().skip(KEPT_RECORD_FILES) {
+        let _ = fs::remove_file(dir.join(name));
+        let tmp = dir.join(format!("{name}.tmp"));
+        if plain_file(&tmp) {
+            let _ = fs::remove_file(tmp);
+        }
+    }
 }
 
 /// A failed write; every cause maps to the same fixed stderr line, WRITE_FAILED_LINE.

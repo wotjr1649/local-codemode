@@ -29,7 +29,6 @@ use learn_fake::{
     reply, reply_with_id, vector,
 };
 
-use codemode_gateway::spawn::HoldDirectory;
 #[path = "support/close.rs"]
 mod close;
 #[path = "support/common.rs"]
@@ -81,12 +80,7 @@ fn learn_file() -> Value {
 fn load(value: &Value) -> Result<Configuration, StartError> {
     static N: AtomicUsize = AtomicUsize::new(0);
     let root = PrivateRoot::new(&format!("learn-{}", N.fetch_add(1, Ordering::SeqCst)));
-    fs::create_dir_all(root.join(".local").join("config")).unwrap();
-    fs::write(
-        root.join(".local").join("config").join("gateway.json"),
-        value.to_string(),
-    )
-    .unwrap();
+    fs::write(root.join("settings.json"), value.to_string()).unwrap();
     Configuration::load(&root)
 }
 
@@ -97,7 +91,7 @@ fn registration(value: &Value) -> Registration {
 fn principal() -> Principal {
     Principal {
         mode: Mode::H,
-        host: Host::ClaudeCode,
+        host: Some(Host::ClaudeCode),
     }
 }
 

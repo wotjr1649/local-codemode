@@ -14,7 +14,7 @@ use codemode_gateway::record::{
 };
 use codemode_gateway::run::core_path;
 use codemode_gateway::settings::{Host, Mode, Profile};
-use codemode_gateway::start::{HintResult, StartError};
+use codemode_gateway::start::{HintResult, Refusal, StartError};
 
 struct TestRoot(PathBuf);
 impl TestRoot {
@@ -31,7 +31,7 @@ impl TestRoot {
         );
         let p = base.join(case);
         let _ = fs::remove_dir_all(&p);
-        fs::create_dir_all(p.join(".local")).unwrap();
+        fs::create_dir_all(&p).unwrap();
         TestRoot(p)
     }
     fn runs(&self) -> PathBuf {
@@ -63,7 +63,7 @@ const CANARY: &str = "SYNTH-CANARY-RPC";
 fn profile(mode: Mode, host: Host) -> Profile {
     Profile {
         mode,
-        host,
+        host: Some(host),
         record: true,
     }
 }
@@ -95,6 +95,53 @@ fn rmcp_constant_equals_the_pinned_version() {
     let manifest =
         fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml")).unwrap();
     assert!(manifest.contains(&format!("rmcp = {{ version = \"={RMCP_VERSION}\"")));
+}
+
+#[test]
+fn a_version_3_profile_reads_any_client_category_and_reports_it() {
+    let t = TestRoot::new("doctor-v3-scan");
+    let mut older = rec("codex", Mode::G, HostCategory::Other, Revision::V20251125);
+    older.job = JobResult::Ok;
+    write_at(&t.0, &older, at(1_000), 1).unwrap();
+    write_at(
+        &t.0,
+        &rec("codex", Mode::H, HostCategory::Codex, Revision::V20260728),
+        at(2_000),
+        2,
+    )
+    .unwrap();
+    write_at(
+        &t.0,
+        &rec("other", Mode::G, HostCategory::Codex, Revision::V20260728),
+        at(3_000),
+        3,
+    )
+    .unwrap();
+    let v3 = Profile {
+        mode: Mode::G,
+        host: None,
+        record: true,
+    };
+    // The newest record of the same label and mode, whatever its category; other labels and modes are skipped.
+    let o = scan(&t.0, "codex", &v3).observation.unwrap();
+    assert_eq!(o.time, "1970-01-01T00:16:40.000Z");
+    assert_eq!(o.host, Some(HostCategory::Other));
+    // A version 1 or 2 profile keeps its Host rule and reports no category.
+    assert_eq!(
+        scan(&t.0, "codex", &profile(Mode::G, Host::Codex)).observation,
+        None
+    );
+    write_at(
+        &t.0,
+        &rec("codex", Mode::G, HostCategory::Codex, Revision::V20260728),
+        at(4_000),
+        4,
+    )
+    .unwrap();
+    let o = scan(&t.0, "codex", &profile(Mode::G, Host::Codex))
+        .observation
+        .unwrap();
+    assert_eq!(o.host, None);
 }
 
 #[test]
@@ -231,6 +278,7 @@ fn bad_files_are_counted_and_never_printed() {
     let out = build(&Inputs {
         root: Ok(&t.0),
         settings: Ok(()),
+        host: None,
         profile: Some(("cc-g", profile(Mode::G, Host::ClaudeCode))),
         hint: Some(HintResult::Unverified),
         job_probe: JobResult::Ok,
@@ -270,34 +318,17 @@ fn reparse_point_record_files_are_skipped() {
 }
 
 #[test]
-fn a_linked_gateway_directory_reads_nothing() {
+fn a_linked_records_directory_reads_nothing() {
     let t = TestRoot::new("doctor-reparse-dir");
-    let real = t.0.join("real");
-    fs::create_dir_all(&real).unwrap();
     write_at(&t.0, &cc_g_matching(), at(1_000), 1).unwrap();
-    fs::rename(t.runs(), real.join("records")).unwrap();
-    fs::remove_dir(t.0.join(".local").join("gateway")).unwrap();
-    junction(&t.0.join(".local").join("gateway"), &real);
+    let real = t.0.join("real");
+    fs::rename(t.runs(), &real).unwrap();
+    junction(&t.runs(), &real);
     // The matching record is reachable through the junction, so only the link check can hide it.
     assert_eq!(fs::read_dir(t.runs()).unwrap().count(), 1);
     let s = scan_cc_g(&t);
     assert_eq!((s.observation, s.invalid_records), (None, 0));
-    fs::remove_dir(t.0.join(".local").join("gateway")).unwrap();
-}
-
-#[test]
-fn a_record_under_the_old_location_is_neither_read_nor_moved() {
-    let t = TestRoot::new("doctor-legacy");
-    let p = write_at(&t.0, &cc_g_matching(), at(1_000), 1).unwrap();
-    let legacy = t.0.join(".local").join("runs").join("gateway");
-    fs::create_dir_all(&legacy).unwrap();
-    fs::rename(&p, legacy.join(p.file_name().unwrap())).unwrap();
     fs::remove_dir(t.runs()).unwrap();
-    fs::remove_dir(t.0.join(".local").join("gateway")).unwrap();
-    let s = scan_cc_g(&t);
-    assert_eq!((s.observation, s.invalid_records), (None, 0));
-    assert_eq!(fs::read_dir(&legacy).unwrap().count(), 1);
-    assert!(!t.0.join(".local").join("gateway").exists());
 }
 
 #[test]
@@ -328,6 +359,7 @@ fn object_shape_and_unresolved_inputs() {
     let full = build(&Inputs {
         root: Ok(&t.0),
         settings: Ok(()),
+        host: None,
         profile: Some(("cc-g", profile(Mode::G, Host::ClaudeCode))),
         hint: Some(HintResult::Match),
         job_probe: JobResult::Failed,
@@ -339,7 +371,14 @@ fn object_shape_and_unresolved_inputs() {
         full,
         serde_json::json!({
             "root_found": true,
+            "root_error": null,
+            "settings_path": t.0.join("settings.json").to_string_lossy(),
             "settings_valid": true,
+            "settings_error": null,
+            "settings_detail": null,
+            "host": null,
+            "mode": "G",
+            "nested_code_mode": false,
             "profile": {"name": "cc-g", "mode": "G", "host": "claude-code"},
             "hint": "match",
             "job_probe": "failed",
@@ -359,8 +398,12 @@ fn object_shape_and_unresolved_inputs() {
     );
     // Root refused, settings invalid and no profile: complete JSON, nothing read, UNVERIFIED.
     let none = build(&Inputs {
-        root: Err(StartError::RootLayout),
-        settings: Err(StartError::SettingsMissing),
+        root: Err(StartError::InstallDir),
+        settings: Err(Refusal::settings(
+            StartError::SettingsInvalid,
+            "missing member at $.version",
+        )),
+        host: Some(Host::Codex),
         profile: None,
         hint: None,
         job_probe: JobResult::Ok,
@@ -369,8 +412,60 @@ fn object_shape_and_unresolved_inputs() {
         supported_revisions: &revs,
     });
     assert_eq!(none["root_found"], false);
+    assert_eq!(none["root_error"], "InstallDir");
     assert_eq!(none["settings_valid"], false);
+    // The root is unknown and the file was not read: no path, no settings error or reason.
+    for member in ["settings_path", "settings_error", "settings_detail", "mode"] {
+        assert!(none[member].is_null(), "{member}");
+    }
+    assert_eq!(none["host"], "codex");
+    assert_eq!(none["nested_code_mode"], false);
     assert!(none["profile"].is_null() && none["hint"].is_null());
+    // With a resolved root the closed name and the reason are reported, and a missing Host entry stays null.
+    let refused = build(&Inputs {
+        root: Ok(&t.0),
+        settings: Err(Refusal::settings(
+            StartError::SettingsInvalid,
+            "wrong type at $.mode",
+        )),
+        host: None,
+        profile: None,
+        hint: None,
+        job_probe: JobResult::Ok,
+        synth: SynthCheck::Present,
+        core: SynthCheck::Present,
+        supported_revisions: &revs,
+    });
+    assert_eq!(refused["settings_valid"], false);
+    assert_eq!(refused["settings_error"], "SettingsInvalid");
+    assert_eq!(refused["settings_detail"], "wrong type at $.mode");
+    assert_eq!(refused["root_error"], serde_json::Value::Null);
+    // A version 3 profile has no Host: the profile object is null, the mode shows, and the observation reads the
+    // record of any client category and reports it.
+    let v3 = build(&Inputs {
+        root: Ok(&t.0),
+        settings: Ok(()),
+        host: Some(Host::Codex),
+        profile: Some((
+            "codex",
+            Profile {
+                mode: Mode::G,
+                host: None,
+                record: true,
+            },
+        )),
+        hint: Some(HintResult::Contradiction),
+        job_probe: JobResult::Ok,
+        synth: SynthCheck::Present,
+        core: SynthCheck::Present,
+        supported_revisions: &revs,
+    });
+    assert!(v3["profile"].is_null());
+    assert_eq!(
+        (v3["mode"].as_str(), v3["host"].as_str()),
+        (Some("G"), Some("codex"))
+    );
+    assert_eq!(v3["nested_code_mode"], true);
     assert_eq!(none["synth"], "missing");
     assert_eq!(none["core"], "link");
     assert_eq!(none["observation"]["status"], "UNVERIFIED");
@@ -463,26 +558,24 @@ fn a_failed_first_attempt_does_not_fix_the_name() {
     assert_eq!(fs::read_dir(t.runs()).unwrap().count(), 2);
 }
 
-/// m2-run-code R2 (review C2): a junction anywhere on the core path refuses the core before any start, here at the
-/// separate core triple directory that Gateway root discovery does not cover.
+/// m2-run-code R2: the core is `<install dir>\codemode.exe` and only its leaf is checked: none, a file, a directory
+/// and a junction at the leaf.
 #[test]
-fn a_junction_on_the_core_path_is_refused() {
-    let t = TestRoot::new("doctor-core-junction");
+fn core_check_rows() {
+    let t = TestRoot::new("doctor-core-rows");
     let exe = core_path(&t.0);
+    assert_eq!(exe, t.0.join("codemode.exe"));
     assert_eq!(check_core(&t.0), SynthCheck::Missing);
-    fs::create_dir_all(exe.parent().unwrap()).unwrap();
     fs::write(&exe, b"synthetic").unwrap();
     assert_eq!(check_core(&t.0), SynthCheck::Present);
+    fs::remove_file(&exe).unwrap();
+    fs::create_dir(&exe).unwrap();
+    assert_eq!(check_core(&t.0), SynthCheck::Missing);
+    fs::remove_dir(&exe).unwrap();
     let real = t.0.join("elsewhere");
-    fs::rename(t.0.join("target"), &real).unwrap();
-    fs::create_dir_all(t.0.join("target")).unwrap();
-    junction(
-        &t.0.join(r"target\x86_64-pc-windows-msvc"),
-        &real.join("x86_64-pc-windows-msvc"),
-    );
-    assert!(
-        exe.is_file(),
-        "the executable is reachable through the junction"
-    );
+    fs::create_dir_all(&real).unwrap();
+    fs::write(real.join("x"), b"synthetic").unwrap();
+    junction(&exe, &real);
     assert_eq!(check_core(&t.0), SynthCheck::Link);
+    fs::remove_dir(&exe).unwrap();
 }

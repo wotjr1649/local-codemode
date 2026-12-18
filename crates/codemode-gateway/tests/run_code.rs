@@ -1480,7 +1480,7 @@ async fn the_run_keeps_ipc_version_and_frame_verdicts() {
     let registration = registration(&["echo"]);
     let principal = Principal {
         mode: Mode::G,
-        host: Host::ClaudeCode,
+        host: Some(Host::ClaudeCode),
     };
     let env = Env {
         downstream: Arc::new(Downstream::new(

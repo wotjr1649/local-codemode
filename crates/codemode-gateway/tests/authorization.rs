@@ -20,8 +20,6 @@ use gateway::*;
 
 const V1: &str = r#"{"version":1,"profiles":{"session":{"mode":"H","host":"codex","record":false}},"servers":[{"server_id":"synth","allow":["echo"]}]}"#;
 const GATEWAY: &str = "codemode-gateway.exe";
-const SYNTH: &str = "codemode-synth-server.exe";
-const LAYOUT: &str = r"target\gateway\x86_64-pc-windows-msvc\debug";
 const BOUND: Duration = Duration::from_secs(15);
 
 fn policy(mode: Mode) -> Value {
@@ -47,59 +45,53 @@ fn policy(mode: Mode) -> Value {
     value
 }
 
-use codemode_gateway::spawn::HoldDirectory;
 #[path = "support/private_root.rs"]
 mod private_root;
 use private_root::PrivateRoot;
 #[path = "support/bounded.rs"]
 mod bounded;
+#[path = "support/install.rs"]
+mod install;
+use install::Install;
 
-/// A fresh, privately inherited synthetic installation. No permission changes.
-/// Use create_dir exclusively. Never adopt or delete an existing directory.
-struct Root(PrivateRoot);
+/// A fresh, privately inherited synthetic installation: the root is the state root and holds `bin\` with the
+/// executable copies. No permission changes. Never adopt or delete an existing directory.
+struct Root(Install);
 
 impl Root {
     fn new(name: &str) -> Self {
-        let t = Self(PrivateRoot::new(&format!("n10-{name}")));
-        fs::create_dir_all(t.0.join(".local/config")).unwrap();
-        fs::write(t.0.join("Cargo.toml"), "").unwrap();
+        let t = Self(Install::new(&format!("n10-{name}")));
         t.write(V1.as_bytes());
-        Configuration::load(&t.0).expect("positive control for private root");
+        Configuration::load(&t.0.root).expect("positive control for private root");
         t
     }
     fn path(&self) -> PathBuf {
-        self.0.join(".local/config/gateway.json")
+        self.0.settings_path()
     }
     fn dir(&self) -> PathBuf {
-        self.0.join(LAYOUT)
+        self.0.bin.clone()
     }
     fn write(&self, bytes: &[u8]) {
-        fs::write(self.path(), bytes).unwrap();
+        self.0.write_settings(bytes);
     }
     fn load(&self, value: &Value) -> Result<Configuration, StartError> {
         self.write(&serde_json::to_vec(value).unwrap());
-        Configuration::load(&self.0)
-    }
-    fn install(&self) {
-        let dir = self.dir();
-        fs::create_dir_all(&dir).unwrap();
-        let build = PathBuf::from(env!("CARGO_BIN_EXE_codemode-gateway"));
-        let synth = build.parent().unwrap().join(SYNTH);
-        assert!(synth.is_file(), "build the locked Gateway workspace first");
-        fs::copy(&build, dir.join(GATEWAY)).unwrap();
-        fs::copy(synth, dir.join(SYNTH)).unwrap();
+        Configuration::load(&self.0.root)
     }
     fn command(&self, command: &str) -> Command {
-        let mut c = Command::new(self.dir().join(GATEWAY));
-        c.args([command, "--profile", "session"])
-            .env_remove(HINT_VAR)
+        let mut c = self.0.command(&[command, "--profile", "session"]);
+        c.env_remove(HINT_VAR)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         c
     }
     fn output(&self, command: &str) -> std::process::Output {
-        bounded::run(&self.0, &mut self.command(command), Instant::now() + BOUND)
+        bounded::run(
+            &self.0.root,
+            &mut self.command(command),
+            Instant::now() + BOUND,
+        )
     }
     fn doctor_json(&self) -> Value {
         let out = self.output("doctor");
@@ -112,10 +104,12 @@ impl Root {
         if let Some(value) = hint {
             c.env(HINT_VAR, value);
         }
-        bounded::run(&self.0, &mut c, Instant::now() + BOUND)
+        bounded::run(&self.0.root, &mut c, Instant::now() + BOUND)
     }
-    fn check_commands(&self, error: Option<StartError>) {
-        let valid = error.is_none();
+    /// Both commands on the current file; `reason` is the settings reason of a refused start (the text after
+    /// `settings invalid: ` on the one stderr line of `serve`).
+    fn check_commands(&self, reason: Option<&str>) {
+        let valid = reason.is_none();
         let doctor = self.output("doctor");
         assert!(doctor.status.success() && doctor.stderr.is_empty());
         let line: Value = serde_json::from_slice(&doctor.stdout).unwrap();
@@ -125,11 +119,12 @@ impl Root {
         assert!(!String::from_utf8_lossy(&doctor.stdout).contains("echo-synthetic"));
         let serve = self.output("serve");
         assert_eq!(serve.status.code(), Some(if valid { 0 } else { 2 }));
-        if let Some(expected) = error {
+        if let Some(expected) = reason {
             let report = std::str::from_utf8(&serve.stderr).expect("fixed UTF-8 error");
             assert_eq!(report.lines().count(), 1);
-            assert!(
-                report.trim_end() == expected.message(),
+            assert_eq!(
+                report.trim_end(),
+                format!("codemode-gateway: settings invalid: {expected}"),
                 "unexpected startup diagnostic"
             );
         }
@@ -141,10 +136,9 @@ impl Root {
 }
 
 #[test]
-fn settings_origin() {
+fn settings_selection_and_limits() {
     let t = Root::new("settings");
-    t.install();
-    let old = Configuration::load(&t.0).unwrap();
+    let old = Configuration::load(&t.0.root).unwrap();
     assert!(!old.v2());
     t.check_commands(None);
     let v2 = policy(Mode::H);
@@ -167,7 +161,7 @@ fn settings_origin() {
     let mut mixed: Value = serde_json::from_str(V1).unwrap();
     mixed["version"] = json!(2);
     assert!(t.load(&mixed).is_err());
-    t.check_commands(Some(StartError::SettingsInvalid));
+    t.check_commands(Some("schema mismatch for version 2"));
     for pointer in [
         "/user",
         "/hosts/codex",
@@ -236,7 +230,7 @@ fn settings_origin() {
         t.write(text.replacen(from, to, 1).as_bytes());
         assert!(
             matches!(
-                Configuration::load(&t.0),
+                Configuration::load(&t.0.root),
                 Err(StartError::SettingsDuplicate)
             ),
             "repeated name for {from}"
@@ -250,22 +244,22 @@ fn settings_origin() {
         );
         t.write(repeated.as_bytes());
         assert!(matches!(
-            Configuration::load(&t.0),
+            Configuration::load(&t.0.root),
             Err(StartError::SettingsDuplicate)
         ));
         let mut bytes = version.into_bytes();
         bytes.resize(MAX_SETTINGS_BYTES, b' ');
         t.write(&bytes);
-        assert!(Configuration::load(&t.0).is_ok());
+        assert!(Configuration::load(&t.0.root).is_ok());
         bytes.push(b' ');
         t.write(&bytes);
         assert!(matches!(
-            Configuration::load(&t.0),
+            Configuration::load(&t.0.root),
             Err(StartError::SettingsTooLarge)
         ));
     }
     fs::remove_file(t.path()).unwrap();
-    t.check_commands(Some(StartError::SettingsMissing));
+    t.check_commands(Some("no file: --profile needs a version 1 or 2 file"));
     assert!(session.v2() && !old.v2());
 }
 
@@ -273,7 +267,7 @@ fn settings_origin() {
 async fn intersection() {
     let t = Root::new("intersection");
     let p = Principal {
-        host: Host::Codex,
+        host: Some(Host::Codex),
         mode: Mode::H,
     };
     for role in [
@@ -304,7 +298,7 @@ async fn intersection() {
         decide(
             &matching,
             &Principal {
-                host: Host::ClaudeCode,
+                host: Some(Host::ClaudeCode),
                 ..p
             },
             &Target::Server("synth".into())
@@ -459,63 +453,6 @@ fn isolated_bindings() {
     assert!(t.load(&data).is_err());
     data["servers"][0]["server_id"] = json!("synth");
     assert!(t.load(&data).is_ok());
-}
-
-#[test]
-fn object_binding() {
-    let t = Root::new("binding");
-    t.install();
-    let alias = t.0.join("second");
-    for raw in [V1.to_owned(), policy(Mode::H).to_string()] {
-        t.write(raw.as_bytes());
-        fs::hard_link(t.path(), &alias).unwrap();
-        assert!(matches!(
-            Configuration::load(&t.0),
-            Err(StartError::SettingsOrigin)
-        ));
-        t.check_commands(Some(StartError::SettingsOrigin));
-        fs::remove_file(&alias).unwrap();
-        assert!(Configuration::load(&t.0).is_ok());
-    }
-    t.check_commands(None);
-    // A junction in place of the configuration directory is a link: both commands refuse before any child.
-    let real = t.0.join("real-config");
-    fs::create_dir(&real).unwrap();
-    fs::write(real.join("gateway.json"), V1).unwrap();
-    let link = t.0.join(".local").join("config");
-    fs::remove_file(t.path()).unwrap();
-    fs::remove_dir(&link).unwrap();
-    junction(&t.0);
-    assert!(matches!(
-        Configuration::load(&t.0),
-        Err(StartError::SettingsLink)
-    ));
-    t.check_commands(Some(StartError::SettingsLink));
-    // Removing the junction removes only the link.
-    fs::remove_dir(&link).unwrap();
-    assert!(real.join("gateway.json").is_file());
-}
-
-fn junction(root: &PrivateRoot) {
-    // Only fixed relative literals reach the command interpreter. The verified root is its cwd.
-    let system = PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot"));
-    assert!(system.is_absolute());
-    let out = bounded::run(
-        root,
-        Command::new(system.join(r"System32\cmd.exe"))
-            .current_dir(root)
-            .args([
-                "/D",
-                "/V:OFF",
-                "/C",
-                "mklink",
-                "/J",
-                r".local\config",
-                "real-config",
-            ]),
-        Instant::now() + BOUND,
-    );
-    assert!(out.status.success(), "junction creation failed");
 }
 
 // ---------------------------------------------------------------- policies and launch records
@@ -689,12 +626,11 @@ fn announced(pairs: &[(&str, &str)]) -> Value {
 #[test]
 fn doctor_v2_observation() {
     let t = Root::new("history");
-    t.install();
     let mut rec = Record::new("session", Mode::H, HintResult::Unverified, JobResult::Ok);
     rec.host = HostCategory::Codex;
     rec.host_revision = Revision::V20260728;
     rec.synth_revision = Revision::V20260728;
-    Writer::new(&t.0, std::process::id())
+    Writer::new(&t.0.root, std::process::id())
         .publish(&rec)
         .expect("one earlier record");
     // A v1 file keeps its existing observation.
@@ -728,7 +664,6 @@ fn hint_rows(t: &Root, rows: &[(Option<&str>, &str)]) {
 #[tokio::test(start_paused = true)]
 async fn profile_modes() {
     let t = Root::new("modes");
-    t.install();
     let cfg = t.load(&four_profiles()).unwrap();
     let mut qualified = 0;
     for (name, host, mode) in [
@@ -738,7 +673,7 @@ async fn profile_modes() {
         ("cx-h", Host::Codex, Mode::H),
     ] {
         let profile = *cfg.profile(name).unwrap();
-        assert_eq!((profile.host, profile.mode), (host, mode));
+        assert_eq!((profile.host, profile.mode), (Some(host), mode));
         let registration = cfg.registration(name).unwrap();
         // The same arguments and endpoints are launched by the operator or by project content. Both start and
         // serve identically; only the operator's record can support the profile-isolation premise.
@@ -3384,7 +3319,6 @@ fn carries(text: &str, words: &[&str]) -> bool {
 #[tokio::test(start_paused = true)]
 async fn evidence_limits() {
     let t = Root::new("evidence");
-    t.install();
     let mut pid = 40_000u32;
     for (data, v2) in [(v1_policy("H"), false), (policy(Mode::H), true)] {
         let cfg = t.load(&data).unwrap();
@@ -3532,7 +3466,7 @@ async fn evidence_limits() {
         records.push(crafted);
         for record in &records {
             pid += 1;
-            let path = write_at(&t.0, record, SystemTime::now(), pid)
+            let path = write_at(&t.0.root, record, SystemTime::now(), pid)
                 .expect("executable: a valid record is written");
             assert!(
                 read_record(&path).is_some(),
@@ -3578,17 +3512,22 @@ async fn evidence_limits() {
     );
     let malformed = format!("{{\"version\":2,\"{WITHHELD}\":");
     for refused in [None, Some(malformed)] {
-        let error = match refused {
-            None => StartError::SettingsInvalid,
+        let reason = match refused {
+            None => "schema mismatch for version 2".to_owned(),
             Some(text) => {
                 t.write(text.as_bytes());
-                match Configuration::load(&t.0) {
-                    Err(error) => error,
-                    Ok(_) => panic!("executable: a malformed file is refused"),
+                match Configuration::load(&t.0.root) {
+                    Err(StartError::SettingsMalformed) => {}
+                    other => panic!(
+                        "executable: a malformed file is refused, not {:?}",
+                        other.err()
+                    ),
                 }
+                let e = serde_json::from_slice::<Value>(text.as_bytes()).unwrap_err();
+                format!("not valid JSON at line {} column {}", e.line(), e.column())
             }
         };
-        t.check_commands(Some(error));
+        t.check_commands(Some(&reason));
         let line = t.doctor_json().to_string();
         let serve = t.output("serve");
         let diagnostic = String::from_utf8_lossy(&serve.stderr).into_owned()
@@ -3916,14 +3855,14 @@ impl HostStdio {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let child = bounded::ChildOwner(command.spawn().expect("start the fixed Gateway"));
-        t.0.uncertain.fetch_add(1, Atomically::SeqCst);
+        t.0.root.uncertain.fetch_add(1, Atomically::SeqCst);
         // From here on a panic unwinds through Drop, which settles whatever has been attached.
         let mut me = Self {
             writer: None,
             reader: None,
             stderr: None,
             child,
-            uncertain: t.0.uncertain.clone(),
+            uncertain: t.0.root.uncertain.clone(),
             settled: false,
             next: 1,
             modern,
@@ -4157,12 +4096,11 @@ fn evidence_limits_stdio() {
     ] {
         let label = format!("v2={v2} modern={modern} delayed={delayed}");
         let t = Root::new("stdio");
-        t.install();
         let mut data = if v2 { policy(Mode::H) } else { v1_policy("H") };
         data["profiles"]["session"]["record"] = json!(true);
         t.load(&data).unwrap();
         let before: std::collections::BTreeSet<_> =
-            fs::read_dir(codemode_gateway::record::records_dir(&t.0))
+            fs::read_dir(codemode_gateway::record::records_dir(&t.0.root))
                 .map(|d| d.filter_map(Result::ok).map(|e| e.file_name()).collect())
                 .unwrap_or_default();
         // The delayed Host stops reading after the handshake's lines: one for the legacy initialize answer, none for
@@ -4271,7 +4209,7 @@ fn evidence_limits_stdio() {
             !carries(&stderr, &PRIVATE) && !stderr.contains(SHOWN),
             "{label}: no marker or policy word on stderr"
         );
-        let dir = codemode_gateway::record::records_dir(&t.0);
+        let dir = codemode_gateway::record::records_dir(&t.0.root);
         let fresh: Vec<PathBuf> = fs::read_dir(&dir)
             .expect("the record directory exists")
             .filter_map(Result::ok)
@@ -4313,7 +4251,6 @@ fn evidence_limits_stdio() {
 #[test]
 fn evidence_limits_stdio_identity_refusal() {
     let t = Root::new("stdio-identity");
-    t.install();
     let mut host = HostStdio::start(&t, false, None);
     let id = host.next;
     host.next += 1;
@@ -4341,14 +4278,13 @@ fn evidence_limits_stdio_identity_refusal() {
 #[test]
 fn partial_host_stdio_setup_settles_on_unwind() {
     let t = Root::new("stdio-partial");
-    t.install();
     for stage in [Attach::Spawned, Attach::Writer, Attach::Reader] {
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             HostStdio::start_with(&t, true, Some(0), Some(stage));
         }));
         assert!(outcome.is_err(), "the synthetic setup failure unwound");
         assert_eq!(
-            t.0.uncertain.load(Atomically::SeqCst),
+            t.0.root.uncertain.load(Atomically::SeqCst),
             0,
             "every attached actor and the child were observed finished"
         );
@@ -4405,13 +4341,12 @@ fn owned_thread_results_are_read_and_classified() {
 #[test]
 fn host_stdio_settle_keeps_the_root_for_a_panicked_actor() {
     let t = Root::new("stdio-actor-panic");
-    t.install();
     let mut host = HostStdio::start(&t, true, None);
     host.extra
         .push(Owned::spawn(|| panic!("synthetic actor panic")));
     assert!(!host.settle(), "a panicked actor is not a clean completion");
     assert_eq!(
-        t.0.uncertain.load(Atomically::SeqCst),
+        t.0.root.uncertain.load(Atomically::SeqCst),
         1,
         "the root stays preserved while an actor was not positively observed"
     );
@@ -4421,7 +4356,7 @@ fn host_stdio_settle_keeps_the_root_for_a_panicked_actor() {
         "with the panicked actor gone and every other one observed, the session settles"
     );
     assert_eq!(
-        t.0.uncertain.load(Atomically::SeqCst),
+        t.0.root.uncertain.load(Atomically::SeqCst),
         0,
         "the root is released only after a positive observation of everything"
     );
@@ -4434,8 +4369,8 @@ fn host_stdio_settle_keeps_the_root_for_a_panicked_actor() {
 fn private_root_is_preserved_while_an_actor_is_unobserved() {
     let kept = {
         let t = Root::new("preserve-regular");
-        t.0.uncertain.fetch_add(1, Atomically::SeqCst);
-        t.0.to_path_buf()
+        t.0.root.uncertain.fetch_add(1, Atomically::SeqCst);
+        t.0.root.to_path_buf()
     };
     assert!(
         kept.is_dir(),
@@ -4444,8 +4379,8 @@ fn private_root_is_preserved_while_an_actor_is_unobserved() {
     let slot: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let t = Root::new("preserve-unwind");
-        *slot.lock().unwrap() = Some(t.0.to_path_buf());
-        t.0.uncertain.fetch_add(1, Atomically::SeqCst);
+        *slot.lock().unwrap() = Some(t.0.root.to_path_buf());
+        t.0.root.uncertain.fetch_add(1, Atomically::SeqCst);
         panic!("synthetic failure with an unobserved actor");
     }));
     assert!(outcome.is_err(), "the synthetic failure unwound");
@@ -4456,9 +4391,9 @@ fn private_root_is_preserved_while_an_actor_is_unobserved() {
     );
     let cleared = {
         let t = Root::new("preserve-cleared");
-        t.0.uncertain.fetch_add(1, Atomically::SeqCst);
-        t.0.uncertain.fetch_sub(1, Atomically::SeqCst);
-        t.0.to_path_buf()
+        t.0.root.uncertain.fetch_add(1, Atomically::SeqCst);
+        t.0.root.uncertain.fetch_sub(1, Atomically::SeqCst);
+        t.0.root.to_path_buf()
     };
     assert!(
         !cleared.exists(),
@@ -4486,7 +4421,6 @@ fn private_root_is_preserved_while_an_actor_is_unobserved() {
 #[tokio::test(start_paused = true)]
 async fn evidence_limits_g() {
     let t = Root::new("evidence-g");
-    t.install();
     let mut pid = 50_000u32;
     for (v2, granted) in [(false, true), (true, true), (true, false)] {
         let mut data = if v2 { policy(Mode::G) } else { v1_policy("G") };
@@ -4676,7 +4610,7 @@ async fn evidence_limits_g() {
                 }
                 // The G session's own record, through the production writer and reader.
                 pid += 1;
-                let path = write_at(&t.0, &record, SystemTime::now(), pid)
+                let path = write_at(&t.0.root, &record, SystemTime::now(), pid)
                     .expect("a valid G record is written");
                 assert!(
                     read_record(&path).is_some(),
@@ -5776,7 +5710,7 @@ mod gateway {
             next: 1,
             sent: 0,
             rev,
-            name: expected_client_name(profile.host),
+            name: expected_client_name(profile.host.unwrap()),
             seen: Vec::new(),
         };
         let registration = registration.clone();
@@ -5828,7 +5762,7 @@ mod gateway {
             next: 1,
             sent: 0,
             rev,
-            name: expected_client_name(profile.host),
+            name: expected_client_name(profile.host.unwrap()),
             seen: Vec::new(),
         };
         let registration = registration.clone();
@@ -7708,7 +7642,7 @@ mod ordered {
             let registration = cfg.registration("session").unwrap();
             let principal = Principal {
                 mode: Mode::G,
-                host: Host::Codex,
+                host: Some(Host::Codex),
             };
             let env = Env {
                 downstream: Arc::new(Downstream::new(

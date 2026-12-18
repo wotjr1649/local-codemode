@@ -1,8 +1,6 @@
 //! AC-3 settings rows and AC-4 registration from settings (R2, R5).
 
 use std::fs;
-use std::path::PathBuf;
-use std::process::Command;
 
 use codemode_gateway::broker::{Decision, Principal, Registration, Target, decide};
 use codemode_gateway::settings::{
@@ -23,10 +21,13 @@ fn valid_file_parses() {
     let p = s.profile("cc-g").unwrap();
     assert_eq!(
         (p.mode, p.host, p.record),
-        (Mode::G, Host::ClaudeCode, true)
+        (Mode::G, Some(Host::ClaudeCode), true)
     );
     let p = s.profile("cx-h").unwrap();
-    assert_eq!((p.mode, p.host, p.record), (Mode::H, Host::Codex, false));
+    assert_eq!(
+        (p.mode, p.host, p.record),
+        (Mode::H, Some(Host::Codex), false)
+    );
     assert_eq!(s.servers.len(), 1);
     assert_eq!(s.servers[0].allow, ["echo", "fail"]);
     assert_eq!(s.profile("nope"), Err(StartError::UnknownProfile));
@@ -43,7 +44,7 @@ fn empty_servers_and_empty_allow_are_valid_and_authorize_nothing() {
         let reg = Registration::from_settings(&s);
         let p = Principal {
             mode: Mode::G,
-            host: Host::Codex,
+            host: Some(Host::Codex),
         };
         assert_eq!(
             decide(&reg, &p, &Target::Server("synth".into())),
@@ -71,7 +72,7 @@ fn every_catalog_tool_can_be_allowed() {
     let reg = Registration::from_settings(&s);
     let p = Principal {
         mode: Mode::H,
-        host: Host::ClaudeCode,
+        host: Some(Host::ClaudeCode),
     };
     for t in TOOL_IDS {
         assert_eq!(
@@ -193,48 +194,19 @@ fn malformed_and_oversize_input_is_refused() {
     );
 }
 
-use codemode_gateway::spawn::HoldDirectory;
 #[path = "support/private_root.rs"]
 mod private_root;
 use private_root::PrivateRoot;
-#[path = "support/bounded.rs"]
-mod bounded;
 
 struct TestRoot(PrivateRoot);
 
 impl TestRoot {
     fn new(case: &str) -> Self {
-        let p = PrivateRoot::new(&format!("settings-{case}"));
-        fs::create_dir_all(p.join(".local")).unwrap();
-        TestRoot(p)
-    }
-    fn config_dir(&self) -> PathBuf {
-        self.0.join(".local").join("config")
+        TestRoot(PrivateRoot::new(&format!("settings-{case}")))
     }
     fn write(&self, bytes: &[u8]) {
-        fs::create_dir_all(self.config_dir()).unwrap();
-        fs::write(self.config_dir().join("gateway.json"), bytes).unwrap();
+        fs::write(self.0.join("settings.json"), bytes).unwrap();
     }
-}
-
-fn junction(root: &PrivateRoot, config: bool) {
-    // Only fixed, relative literals reach the command interpreter. The verified
-    // parent is passed as the process cwd, never interpolated into a command.
-    let (link, target) = if config {
-        (r".local\config", "real-config")
-    } else {
-        (".local", "real-local")
-    };
-    let system = PathBuf::from(env!("SystemRoot"));
-    assert!(system.is_absolute());
-    let out = bounded::run(
-        root,
-        Command::new(system.join(r"System32\cmd.exe"))
-            .current_dir(root)
-            .args(["/D", "/V:OFF", "/C", "mklink", "/J", link, target]),
-        std::time::Instant::now() + std::time::Duration::from_secs(10),
-    );
-    assert!(out.status.success(), "junction creation failed");
 }
 
 #[test]
@@ -247,15 +219,11 @@ fn load_reads_the_fixed_file() {
 #[test]
 fn load_refuses_missing_file_and_directories() {
     let t = TestRoot::new("missing");
-    assert_eq!(Settings::load(&t.0), Err(StartError::SettingsMissing));
-    fs::create_dir_all(t.config_dir()).unwrap();
-    assert_eq!(Settings::load(&t.0), Err(StartError::SettingsMissing));
+    // A missing file is the version 3 defaults, which a profile start refuses.
+    assert_eq!(Settings::load(&t.0), Err(StartError::SettingsInvalid));
     // A directory in place of the file is not a settings file.
-    fs::create_dir(t.config_dir().join("gateway.json")).unwrap();
-    assert_eq!(Settings::load(&t.0), Err(StartError::SettingsMissing));
-    let nolocal = TestRoot::new("nolocal");
-    fs::remove_dir(nolocal.0.join(".local")).unwrap();
-    assert_eq!(Settings::load(&nolocal.0), Err(StartError::SettingsMissing));
+    fs::create_dir(t.0.join("settings.json")).unwrap();
+    assert_eq!(Settings::load(&t.0), Err(StartError::SettingsUnreadable));
 }
 
 #[test]
@@ -268,45 +236,6 @@ fn load_refuses_oversize_file() {
     b.truncate(MAX_SETTINGS_BYTES);
     t.write(&b);
     assert!(Settings::load(&t.0).is_ok());
-}
-
-#[test]
-fn load_refuses_links_on_the_path() {
-    // A junction in place of .local/config.
-    let t = TestRoot::new("junction-dir");
-    let real = t.0.join("real-config");
-    fs::create_dir_all(&real).unwrap();
-    fs::write(real.join("gateway.json"), VALID).unwrap();
-    junction(&t.0, true);
-    assert_eq!(Settings::load(&t.0), Err(StartError::SettingsLink));
-    fs::remove_dir(t.config_dir()).unwrap();
-
-    // A junction in place of .local.
-    let t = TestRoot::new("junction-local");
-    let real = t.0.join("real-local");
-    fs::create_dir_all(real.join("config")).unwrap();
-    fs::write(real.join("config").join("gateway.json"), VALID).unwrap();
-    fs::remove_dir(t.0.join(".local")).unwrap();
-    junction(&t.0, false);
-    assert_eq!(Settings::load(&t.0), Err(StartError::SettingsLink));
-    fs::remove_dir(t.0.join(".local")).unwrap();
-
-    // A file symbolic link needs a privilege some machines lack; refuse it when it can be made.
-    let t = TestRoot::new("symlink-file");
-    fs::create_dir_all(t.config_dir()).unwrap();
-    fs::write(t.0.join("real.json"), VALID).unwrap();
-    if std::os::windows::fs::symlink_file(
-        t.0.join("real.json"),
-        t.config_dir().join("gateway.json"),
-    )
-    .is_ok()
-    {
-        assert_eq!(Settings::load(&t.0), Err(StartError::SettingsLink));
-    } else {
-        eprintln!(
-            "file symlink not creatable on this machine; the junction rows above cover reparse refusal"
-        );
-    }
 }
 
 /// m2-run-code R6, AC-4: a registration that collides with the reserved discovery ID is refused at start, whether as

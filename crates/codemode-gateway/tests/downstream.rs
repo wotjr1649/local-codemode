@@ -37,7 +37,7 @@ fn registration(allow: &[&str]) -> Registration {
 
 const PRINCIPAL: Principal = Principal {
     mode: Mode::H,
-    host: Host::Codex,
+    host: Some(Host::Codex),
 };
 
 fn server() -> Target {
@@ -922,7 +922,7 @@ async fn reply_evidence_is_per_send() {
 
 // ------------------------------------------------------------ real synth process
 
-/// target/gateway/test-roots/<case>/ laid out as AC-10, holding a copy of the built synth executable.
+/// target/gateway/test-roots/<case>/, a plain directory holding a copy of the built synth executable.
 fn test_root(case: &str) -> PathBuf {
     let gateway = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/gateway");
     let built = gateway.join("x86_64-pc-windows-msvc/debug").join(SYNTH_EXE);
@@ -936,12 +936,9 @@ fn test_root(case: &str) -> PathBuf {
         .join(case);
     let root = PathBuf::from(root.to_str().unwrap().trim_start_matches(r"\\?\"));
     let _ = std::fs::remove_dir_all(&root);
-    let exe_dir = root.join("target/gateway/x86_64-pc-windows-msvc/debug");
-    std::fs::create_dir_all(&exe_dir).unwrap();
-    std::fs::create_dir_all(root.join(".local/config")).unwrap();
-    std::fs::write(root.join("Cargo.toml"), "").unwrap();
-    std::fs::copy(&built, exe_dir.join(SYNTH_EXE)).unwrap();
-    exe_dir
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::copy(&built, root.join(SYNTH_EXE)).unwrap();
+    root
 }
 
 #[tokio::test]
@@ -987,7 +984,7 @@ async fn a_child_outside_the_job_is_killed_and_never_used() {
     })
     .await
     .expect("synth exited");
-    let _ = std::fs::remove_dir_all(dir.ancestors().nth(4).unwrap());
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -1029,5 +1026,5 @@ async fn real_synth_starts_once_and_shutdown_ends_it() {
     })
     .await
     .expect("synth exited");
-    let _ = std::fs::remove_dir_all(dir.ancestors().nth(4).unwrap());
+    let _ = std::fs::remove_dir_all(&dir);
 }
