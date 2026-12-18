@@ -1415,6 +1415,9 @@ pub enum SynthClose {
     /// A write to synth did not finish by its deadline, or lost its owner after a prefix was handed off; a partly
     /// written line cannot be taken back.
     WriteStalled,
+    /// The remote transport latched the binding: a violation of its closed HTTP contract, or the failure of the one
+    /// `server/discover` (no later request is possible on a binding that never negotiated).
+    Transport,
 }
 
 /// Downstream messages per method, counted by the send function at send start, and the messages it never sent.
@@ -1591,6 +1594,12 @@ pub struct RequestReceive {
     /// and its close latch is permanent, so the first close ends the binding of every scope begun on it, whether the
     /// scope began before or after the lazy first start moved the generation (no allocation-time snapshot is compared).
     pub(crate) binding_lost: AtomicBool,
+    /// The remote transport ended a request of this scope with no reply (connect, handshake or I/O failure): set by
+    /// [`SynthState::remote_failed`] and woken through `failed_wake`, never by the SDK.
+    failed: AtomicBool,
+    failed_wake: Notify,
+    /// The remote transport met a raw size cap of its own ([`SynthState::remote_limit`]): counted like the receive cap.
+    remote_limit: AtomicBool,
 }
 
 /// The guard's raw view of a complete reply to the current call, decided before any SDK decoding.
@@ -1665,6 +1674,9 @@ impl RequestReceive {
             handed: AtomicBool::new(false),
             epoch: state.epoch.clone(),
             binding_lost: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+            failed_wake: Notify::new(),
+            remote_limit: AtomicBool::new(false),
         }
     }
 
@@ -1788,6 +1800,19 @@ impl RequestReceive {
 
     pub fn over_cap(&self) -> bool {
         self.bytes.load(Ordering::Relaxed) > REQUEST_RECEIVE_CAP
+            || self.remote_limit.load(Ordering::Acquire)
+    }
+
+    /// The remote transport ended a request of this scope with no reply.
+    pub(crate) fn failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
+    }
+
+    /// Resolves once the remote transport reports a request of this scope ended with no reply.
+    pub(crate) async fn wait_failed(&self) {
+        while !self.failed() {
+            self.failed_wake.notified().await;
+        }
     }
 
     pub fn tripped(&self) -> bool {
@@ -1973,6 +1998,8 @@ pub struct SynthState {
     boundary: std::sync::OnceLock<Arc<Mutex<()>>>,
     host_wake: std::sync::OnceLock<HostWake>,
     exact: bool,
+    /// A remote downstream: the transport, not the pipe write, reports send start ([`Self::remote_started`]).
+    remote: bool,
     /// The Gateway's own state: every work message needs a matching decision. Only `Downstream` builds one; a
     /// state from [`Self::new`] guards pipes in tests that carry no policy.
     principal: Option<Principal>,
@@ -2060,19 +2087,26 @@ impl TestHold {
 
 impl SynthState {
     pub fn new() -> Arc<Self> {
-        Self::build(false, None)
+        Self::build(false, None, false)
     }
 
     pub(crate) fn for_policy(exact: bool, principal: Principal) -> Arc<Self> {
-        Self::build(exact, Some(principal))
+        Self::build(exact, Some(principal), false)
     }
 
-    fn build(exact: bool, principal: Option<Principal>) -> Arc<Self> {
+    /// The state of a remote downstream (always an exact policy): its send start comes from the transport's own
+    /// report, because the line is written into the transport's pipe long before any byte is sent to the network.
+    pub(crate) fn for_remote(principal: Principal) -> Arc<Self> {
+        Self::build(true, Some(principal), true)
+    }
+
+    fn build(exact: bool, principal: Option<Principal>, remote: bool) -> Arc<Self> {
         Arc::new(Self {
             host: Default::default(),
             boundary: Default::default(),
             host_wake: Default::default(),
             exact,
+            remote,
             principal,
             invalidated: AtomicBool::new(false),
             sent: SendCounters::default(),
@@ -2566,12 +2600,12 @@ impl SynthState {
                 let key = id.to_string();
                 *owner.current.lock().unwrap() = Some(key.clone());
                 *owner.reply.lock().unwrap() = None;
-                owner.requests.fetch_add(1, Ordering::Relaxed);
                 if call {
                     owner.reserved.fetch_add(1, Ordering::Relaxed);
-                    owner.calls.fetch_add(1, Ordering::Relaxed);
                 }
-                receipt.started.store(true, Ordering::Release);
+                if !self.remote {
+                    Self::mark_started(&owner, call, &receipt);
+                }
                 flight.insert(
                     key.clone(),
                     Flight {
@@ -2605,6 +2639,111 @@ impl SynthState {
             cancel: false,
             window: now,
         })
+    }
+
+    /// Send start of one request: counted for its owner and recorded in its receipt (the order the pipe path always
+    /// had: counters, then the receipt).
+    fn mark_started(owner: &RequestReceive, call: bool, receipt: &Receipt) {
+        owner.requests.fetch_add(1, Ordering::Relaxed);
+        if call {
+            owner.calls.fetch_add(1, Ordering::Relaxed);
+        }
+        receipt.started.store(true, Ordering::Release);
+    }
+
+    /// The remote transport is about to give the first byte of request `key` to the network writer: send start, as
+    /// the first nonempty poll is for a pipe. Decided under the order gate, like a pipe's first poll: true (and
+    /// recorded) only for a request the connection still holds whose owner is live now; false means write nothing.
+    pub(crate) fn remote_started(&self, key: &str) -> bool {
+        let _gate = self.order().lock().unwrap();
+        if self.closed().is_some() {
+            return false;
+        }
+        match self.in_flight.lock().unwrap().get(key) {
+            Some(f)
+                if f.owner.owner_live()
+                    && !f.owner.tripped()
+                    && Instant::now() < f.owner.deadline() =>
+            {
+                Self::mark_started(&f.owner, f.reserved, &f.receipt);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The remote transport ended request `key` with no reply and no violation (connect, handshake or I/O failure):
+    /// only that request's scope sees it, and the connection stays usable.
+    pub(crate) fn remote_failed(&self, key: &str) {
+        let owner = self
+            .in_flight
+            .lock()
+            .unwrap()
+            .get(key)
+            .map(|f| f.owner.clone());
+        if let Some(owner) = owner {
+            owner.failed.store(true, Ordering::Release);
+            owner.failed_wake.notify_one();
+        }
+    }
+
+    /// Resolves when nobody waits for request `key` any more: its flight is gone, or its owner ended, lost the Host's
+    /// authority, tripped a limit or reached its deadline. Only a call owes the guard's cancellation line, so this is
+    /// what ends the transport's connection for a request that owes none (a list page). It owns no timer of its own
+    /// beyond the owner's deadline.
+    pub(crate) async fn remote_lost(&self, key: &str) {
+        let Some(owner) = self
+            .in_flight
+            .lock()
+            .unwrap()
+            .get(key)
+            .map(|f| f.owner.clone())
+        else {
+            return;
+        };
+        let mut epoch = self.epoch.subscribe();
+        let mut host = owner.host_watch();
+        loop {
+            let waited = owner.owner_live()
+                && !owner.tripped()
+                && Instant::now() < owner.deadline()
+                && self.in_flight.lock().unwrap().contains_key(key);
+            if !waited {
+                return;
+            }
+            tokio::select! {
+                _ = epoch.changed() => {}
+                _ = sleep_until(owner.deadline()) => {}
+                _ = owner.wait_tripped() => {}
+                _ = async {
+                    match host.as_mut() {
+                        Some(h) => {
+                            tokio::select! {
+                                _ = h.revoked.changed() => {}
+                                _ = h.end.changed() => {}
+                            }
+                        }
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {}
+            }
+        }
+    }
+
+    /// The remote transport met a raw size cap while receiving the reply of request `key`: the same limit the guard
+    /// applies to a pipe, reported before the connection closes.
+    pub(crate) fn remote_limit(&self, key: &str) {
+        let owner = self
+            .in_flight
+            .lock()
+            .unwrap()
+            .get(key)
+            .map(|f| f.owner.clone());
+        if let Some(owner) = owner {
+            owner.remote_limit.store(true, Ordering::Release);
+            owner.stamp(Instant::now());
+            owner.wake.notify_one();
+        }
     }
 
     /// One step of handing `line` to the adapter, ordered with every other decision about its owner. A nonempty

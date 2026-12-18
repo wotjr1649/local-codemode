@@ -77,13 +77,19 @@ fn serve(name: &str) -> Result<Finish, StartError> {
             std::io::stderr(),
         )
     });
+    let registration = settings.registration(name)?;
+    let launch = if registration.learn() {
+        Launch::Learn
+    } else {
+        Launch::Exe(dir)
+    };
     let done = runtime.block_on(server::run_until(
-        settings.registration(name)?,
+        registration,
         name,
         profile,
         hint,
         Arc::new(SelfJob),
-        Launch::Exe(dir),
+        launch,
         CoreLaunch::Exe(root.clone()),
         publish,
         tokio::io::stdin(),
