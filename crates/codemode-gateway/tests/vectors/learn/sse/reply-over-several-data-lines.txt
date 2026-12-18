@@ -1,0 +1,9 @@
+: synthetic comment
+id: 7
+event: message
+retry: 5
+
+data: {"id":"@id",
+data: "jsonrpc":"2.0",
+data: "result":{"content":[{"text":"Synthetic result text of the fixture.","type":"text"}],"isError":false,"resultType":"complete"}}
+

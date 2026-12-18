@@ -1,0 +1,5 @@
+HTTP/1.1 500 CANARY-STATUS-TEXT
+X-Canary: CANARY-HEADER-VALUE
+Content-Type: application/json
+Content-Length: @len
+

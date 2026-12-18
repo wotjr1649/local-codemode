@@ -1,0 +1,1 @@
+{"id":"@id","jsonrpc":"2.0","result":{"content":[{"text":"{\"synthetic\":true,\"count\":2}","type":"text"}],"isError":false,"resultType":"complete","structuredContent":{"count":2,"synthetic":true}}}

@@ -1,0 +1,1 @@
+{"id":"@id","jsonrpc":"2.0","result":{"content":[{"text":"See https://example.invalid/never-fetched and https://learn.microsoft.com/en-us/synthetic/not-allowed?view=none","type":"text"},{"name":"synthetic-link","type":"resource_link","uri":"https://example.invalid/never-followed"}],"isError":false,"resultType":"complete"}}

@@ -27,6 +27,7 @@ use crate::guard::{
     self, LINE_CAP, Receipt, Reply, RequestReceive, SendCounters, SynthClose, SynthState, Work,
 };
 use crate::job::JobProvider;
+use crate::remote::{self, Connector, Report};
 use crate::root::is_link;
 use crate::spawn::{self, Child};
 
@@ -44,9 +45,15 @@ pub type Pipes = (
 
 /// How synth is started: the fixed executable, or in-memory pipes for in-process tests.
 pub enum Launch {
-    /// The directory holding the Gateway executable and `codemode-synth-server.exe`.
+    /// The directory holding the Gateway executable and `codemode-synth-server.exe`. A `learn` registration never
+    /// starts a child and never selects a connector with this launch: it ends as unavailable.
     Exe(PathBuf),
+    /// The production remote connector (`learn.microsoft.com`). Only `main.rs` names it, and only for a `learn`
+    /// registration; nothing under `tests/` may.
+    Learn,
     Pipes(Box<dyn Fn() -> io::Result<Pipes> + Send + Sync>),
+    /// A remote downstream over a caller-supplied connector, behind the same guard as the production one.
+    Remote(Connector),
 }
 
 /// A send refused or failed; `code` and `call_state` give the R8 values.
@@ -131,6 +138,8 @@ pub struct Downstream {
     job: Arc<dyn JobProvider + Send + Sync>,
     job_in_place: bool,
     launch: Launch,
+    /// Set for a remote downstream: no Job and no child slot is involved in its start.
+    connector: Option<Connector>,
     state: Arc<SynthState>,
     starts: AtomicU64,
     child: Arc<Mutex<Option<Child>>>,
@@ -341,7 +350,16 @@ impl Downstream {
         launch: Launch,
     ) -> Self {
         let job_in_place = job.contain_self().is_ok();
-        let state = SynthState::for_policy(registration.v2(), principal);
+        let connector = match &launch {
+            Launch::Remote(c) => Some(c.clone()),
+            Launch::Learn if registration.learn() => Some(Connector::learn()),
+            _ => None,
+        };
+        let state = if connector.is_some() {
+            SynthState::for_remote(principal)
+        } else {
+            SynthState::for_policy(registration.v2(), principal)
+        };
         #[cfg(test)]
         crate::guard::test_tap::publish(&state);
         Self {
@@ -350,6 +368,7 @@ impl Downstream {
             job,
             job_in_place,
             launch,
+            connector,
             state,
             starts: AtomicU64::new(0),
             child: Arc::new(Mutex::new(None)),
@@ -545,7 +564,9 @@ impl Downstream {
         match &*conn {
             Conn::Ready(client) => return Ok((client.peer().clone(), self.state.generation())),
             Conn::Closed => return Err(SendError::Unavailable),
-            Conn::Idle if !self.job_in_place => return Err(SendError::Unavailable),
+            Conn::Idle if !self.job_in_place && self.connector.is_none() => {
+                return Err(SendError::Unavailable);
+            }
             Conn::Idle => {}
         }
         // Latched before the attempt: a failed start is never retried.
@@ -570,7 +591,9 @@ impl Downstream {
                     && Instant::now() < deadline
                     && self.state.closed().is_none()
                     && !self.state.invalidated.load(Ordering::Acquire)
-                    && self.allowed(&Target::Server(crate::settings::SERVER_ID.to_owned()))
+                    && self.allowed(&Target::Server(
+                        self.registration.downstream_id().to_owned(),
+                    ))
             };
             let boundary = spawn::Boundary {
                 order: &owner.order,
@@ -597,20 +620,37 @@ impl Downstream {
             ClientCapabilities::default(),
             Implementation::new("codemode-gateway", env!("CARGO_PKG_VERSION")),
         );
-        let lifecycle = ClientLifecycleMode::Auto {
-            preferred_versions: vec![ProtocolVersion::V_2026_07_28],
-            legacy_version: Some(ProtocolVersion::V_2025_11_25),
+        let remote = self.connector.is_some();
+        // A remote downstream never falls back: Discover with the one revision, never `initialize`.
+        let lifecycle = if remote {
+            ClientLifecycleMode::Discover {
+                preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+            }
+        } else {
+            ClientLifecycleMode::Auto {
+                preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+                legacy_version: Some(ProtocolVersion::V_2025_11_25),
+            }
         };
         let fail = |e: SendError| {
             self.state.close(SynthClose::Negotiation);
             e
         };
+        // The refused second discover closed the binding as `Negotiation` before any error reached the SDK.
+        let refused = || remote && self.state.closed() == Some(SynthClose::Negotiation);
         let client =
             match timeout_at(deadline, info.serve_with_lifecycle(transport, lifecycle)).await {
                 Err(_) => return Err(fail(SendError::Timeout { dispatched: false })),
+                Ok(Err(_)) if refused() => return Err(fail(SendError::Protocol)),
                 Ok(Err(ClientInitializeError::NoCompatibleProtocolVersion { .. })) => {
                     return Err(fail(SendError::Protocol));
                 }
+                // Any reply that is not a modern discover result (another revision, -32022, -32020, another
+                // JSON-RPC error, a legacy answer) is a protocol answer; a lost connection is not.
+                Ok(Err(
+                    ClientInitializeError::JsonRpcError(_)
+                    | ClientInitializeError::ExpectedInitResult(_),
+                )) if remote => return Err(fail(SendError::Protocol)),
                 Ok(Err(_)) => return Err(fail(SendError::Unavailable)),
                 Ok(Ok(client)) => client,
             };
@@ -618,8 +658,15 @@ impl Downstream {
             .peer()
             .peer_info()
             .map(|i| i.protocol_version.clone());
+        let supported = |r: &ProtocolVersion| {
+            if remote {
+                *r == ProtocolVersion::V_2026_07_28
+            } else {
+                REVISIONS.contains(r)
+            }
+        };
         match revision {
-            Some(r) if REVISIONS.contains(&r) => *self.revision.lock().unwrap() = Some(r),
+            Some(r) if supported(&r) => *self.revision.lock().unwrap() = Some(r),
             _ => return Err(fail(SendError::Protocol)),
         }
         client
@@ -645,13 +692,24 @@ impl Downstream {
         })
     }
     fn spawn_checked(&self, boundary: &spawn::Boundary<'_>) -> io::Result<Pipes> {
+        if let Some(connector) = &self.connector {
+            // The same gate and validity check as a child, with nothing to start but the in-process peer.
+            let report: Arc<dyn Report> = self.state.clone();
+            return boundary
+                .enter(|| remote::spawn(report, connector.clone()))
+                .ok_or(io::ErrorKind::PermissionDenied.into());
+        }
         let dir = match &self.launch {
             Launch::Pipes(open) => {
                 return boundary
                     .enter(open)
                     .ok_or(io::ErrorKind::PermissionDenied)?;
             }
+            Launch::Exe(_) if self.registration.learn() => {
+                return Err(io::ErrorKind::Unsupported.into());
+            }
             Launch::Exe(dir) => dir,
+            Launch::Remote(_) | Launch::Learn => return Err(io::ErrorKind::Unsupported.into()),
         };
         let exe = dir.join(SYNTH_EXE);
         let meta = std::fs::symlink_metadata(&exe)?;
@@ -904,6 +962,9 @@ impl RequestScope<'_> {
             } else {
                 SendError::ResourceLimit { dispatched: true, received: false }
             }),
+            // The remote transport ended this one request with no reply; classify below maps it by the receipt. A scope
+            // stops at its first failed request: the flag is never cleared, so a later request of it ends at once.
+            _ = self.receive.wait_failed() => Err(SendError::Closed),
             _ = sleep_until(self.deadline()) => Err(SendError::Timeout { dispatched: true }),
             r = work => r.map_err(|e| match e {
                 ServiceError::McpError(e) => SendError::Rpc(e),
@@ -1276,5 +1337,454 @@ mod tests {
         ] {
             assert_eq!(exit_settled(owed, slot), settled, "{owed} {slot:?}");
         }
+    }
+
+    // ---- the remote variant behind the same guard (m4-learn-readonly L4, L5, L7) ----
+
+    use rmcp::model::{CallToolResult, DiscoverResult, ServerCapabilities, Tool};
+
+    use crate::broker::{Grant, Grants, LEARN_QUERY};
+    use crate::remote::testing::{Script, Server, answer, answer_error, scripted};
+    use crate::settings::{LEARN_ID, Profile};
+
+    fn learn_downstream(script: Vec<Script>) -> (Downstream, Server) {
+        let (connector, server) = scripted(script);
+        let mut grants = Grants::default();
+        for g in [
+            Grant::LearnSearch,
+            Grant::LearnFetchByte,
+            Grant::LearnFetchInt16,
+            Grant::LearnFetchUint16,
+        ] {
+            grants.insert(g);
+        }
+        let principal = Principal {
+            mode: Mode::H,
+            host: Host::Codex,
+        };
+        let profile = Profile {
+            mode: Mode::H,
+            host: Host::Codex,
+            record: false,
+        };
+        let registration = Registration::selected_for(LEARN_ID, "t", profile, grants);
+        // No Job is needed: the remote variant has no child.
+        let ds = Downstream::new(
+            registration,
+            principal,
+            Arc::new(UncontainedJob),
+            Launch::Remote(connector),
+        );
+        (ds, server)
+    }
+
+    fn discover_ok() -> Script {
+        answer(
+            serde_json::to_value(DiscoverResult::new(
+                vec![ProtocolVersion::V_2026_07_28],
+                ServerCapabilities::default(),
+            ))
+            .unwrap(),
+        )
+    }
+
+    fn tools_ok() -> Script {
+        let tool = |name: &str| -> Tool {
+            serde_json::from_value(
+                serde_json::json!({"name": name, "inputSchema": {"type": "object"}}),
+            )
+            .unwrap()
+        };
+        answer(
+            serde_json::to_value(ListToolsResult::with_all_items(vec![
+                tool("microsoft_docs_search"),
+                tool("microsoft_docs_fetch"),
+            ]))
+            .unwrap(),
+        )
+    }
+
+    fn learn_server() -> Target {
+        Target::Server(LEARN_ID.into())
+    }
+
+    fn five_seconds() -> Instant {
+        Instant::now() + Duration::from_secs(5)
+    }
+
+    fn methods(server: &Server) -> Vec<String> {
+        server
+            .log
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                String::from_utf8_lossy(r)
+                    .lines()
+                    .find_map(|l| l.strip_prefix("Mcp-Method: "))
+                    .unwrap_or("")
+                    .to_owned()
+            })
+            .collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_remote_downstream_negotiates_once_without_a_job_and_lists() {
+        let (ds, server) = learn_downstream(vec![discover_ok(), tools_ok(), tools_ok()]);
+        for _ in 0..2 {
+            let listed = ds
+                .begin(five_seconds())
+                .list_tools(&learn_server(), None)
+                .await
+                .unwrap();
+            assert_eq!(listed.tools.len(), 2);
+        }
+        assert_eq!(ds.negotiated(), Some(ProtocolVersion::V_2026_07_28));
+        assert_eq!(
+            methods(&server),
+            ["server/discover", "tools/list", "tools/list"]
+        );
+        assert_eq!(ds.synth_starts(), 1);
+        assert!(ds.child.lock().unwrap().is_none(), "no child slot is used");
+        assert_eq!(ds.closed(), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_remote_call_goes_out_under_the_compiled_tuple_and_returns_the_result() {
+        let (ds, server) = learn_downstream(vec![
+            discover_ok(),
+            answer(serde_json::to_value(CallToolResult::success(vec![])).unwrap()),
+        ]);
+        let mut params = CallToolRequestParams::new("microsoft_docs_search".to_owned());
+        params.arguments = serde_json::json!({"query": LEARN_QUERY})
+            .as_object()
+            .cloned();
+        let scope = ds.begin(five_seconds());
+        let target = Target::Tool(LEARN_ID.into(), "microsoft_docs_search".into());
+        assert!(scope.call_tool(&target, params).await.is_ok());
+        assert_eq!(methods(&server), ["server/discover", "tools/call"]);
+        let last = String::from_utf8_lossy(&server.log.lock().unwrap()[1]).into_owned();
+        assert!(
+            last.contains("Mcp-Name: microsoft_docs_search\r\n"),
+            "{last}"
+        );
+        assert_eq!(scope.sent(), 2, "discover and the call, each charged once");
+        // An argument the Broker would refuse never gets near the connector.
+        let mut other = CallToolRequestParams::new("microsoft_docs_search".to_owned());
+        other.arguments = serde_json::json!({"query": "something else"})
+            .as_object()
+            .cloned();
+        assert_eq!(
+            scope.call_tool(&target, other).await.unwrap_err(),
+            SendError::Denied
+        );
+        assert_eq!(server.dials.load(AtomicOrdering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn every_answer_that_is_not_a_modern_discover_result_is_a_protocol_error() {
+        let supports = |v: &str| serde_json::json!({"code": -32022, "message": "m", "data": {"supported": [v]}});
+        let cases: Vec<(&str, Script)> = vec![
+            (
+                "another revision",
+                answer(
+                    serde_json::to_value(DiscoverResult::new(
+                        vec![ProtocolVersion::V_2025_11_25],
+                        ServerCapabilities::default(),
+                    ))
+                    .unwrap(),
+                ),
+            ),
+            (
+                "-32022 without ours",
+                answer_error("400 Bad Request", supports("2025-11-25")),
+            ),
+            (
+                "-32022 with ours (a second discover)",
+                answer_error("400 Bad Request", supports("2026-07-28")),
+            ),
+            (
+                "-32020",
+                answer_error(
+                    "400 Bad Request",
+                    serde_json::json!({"code": -32020, "message": "m"}),
+                ),
+            ),
+            (
+                "other error, status 200",
+                answer_error(
+                    "200 OK",
+                    serde_json::json!({"code": -32603, "message": "m"}),
+                ),
+            ),
+            (
+                "legacy-only server",
+                answer_error(
+                    "404 Not Found",
+                    serde_json::json!({"code": -32601, "message": "m"}),
+                ),
+            ),
+        ];
+        for (name, script) in cases {
+            let (ds, server) = learn_downstream(vec![script, discover_ok(), tools_ok()]);
+            let err = ds
+                .begin(five_seconds())
+                .list_tools(&learn_server(), None)
+                .await
+                .unwrap_err();
+            assert_eq!(err, SendError::Protocol, "{name}");
+            assert_eq!(
+                (err.code(), err.call_state()),
+                ("ProtocolError", "not_dispatched"),
+                "{name}"
+            );
+            assert_eq!(
+                methods(&server),
+                ["server/discover"],
+                "{name}: exactly one discover, nothing after it"
+            );
+            assert!(
+                ds.closed().is_some(),
+                "{name}: the binding is closed for the process"
+            );
+            assert_eq!(ds.negotiated(), None, "{name}");
+            let again = ds
+                .begin(five_seconds())
+                .list_tools(&learn_server(), None)
+                .await
+                .unwrap_err();
+            assert_eq!(again, SendError::Unavailable, "{name}");
+            assert_eq!(server.dials.load(AtomicOrdering::SeqCst), 1, "{name}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connect_failure_is_a_request_failure_after_negotiation_and_a_closed_binding_before()
+    {
+        let (ds, _) = learn_downstream(vec![Script::Refuse]);
+        let err = ds
+            .begin(five_seconds())
+            .list_tools(&learn_server(), None)
+            .await
+            .unwrap_err();
+        assert_eq!(err, SendError::Unavailable);
+        assert_eq!(
+            (err.code(), err.call_state()),
+            ("ServerUnavailable", "not_dispatched")
+        );
+        assert!(ds.closed().is_some(), "no negotiated binding is left");
+
+        let (ds, server) = learn_downstream(vec![discover_ok(), Script::Refuse, tools_ok()]);
+        let err = ds
+            .begin(five_seconds())
+            .list_tools(&learn_server(), None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code(), err.call_state()),
+            ("ServerUnavailable", "not_dispatched")
+        );
+        assert_eq!(
+            ds.closed(),
+            None,
+            "a plain connect failure ends only its request"
+        );
+        assert!(
+            ds.begin(five_seconds())
+                .list_tools(&learn_server(), None)
+                .await
+                .is_ok()
+        );
+        assert_eq!(server.dials.load(AtomicOrdering::SeqCst), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reset_after_send_start_is_an_unknown_outcome_and_the_binding_stays_usable() {
+        let (ds, server) = learn_downstream(vec![discover_ok(), Script::Close, tools_ok()]);
+        let err = ds
+            .begin(five_seconds())
+            .list_tools(&learn_server(), None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code(), err.call_state()),
+            ("ServerUnavailable", "outcome_unknown")
+        );
+        assert_eq!(ds.closed(), None);
+        // The guard's own owed cancellation for the unanswered request was consumed, never POSTed.
+        assert!(
+            ds.begin(five_seconds())
+                .list_tools(&learn_server(), None)
+                .await
+                .is_ok()
+        );
+        assert_eq!(
+            methods(&server),
+            ["server/discover", "tools/list", "tools/list"]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_violation_after_negotiation_closes_the_binding_for_the_process() {
+        let redirect = Script::Reply(
+            b"HTTP/1.1 301 Moved Permanently\r\nLocation: /x\r\nContent-Length: 0\r\n\r\n".to_vec(),
+        );
+        let (ds, server) = learn_downstream(vec![discover_ok(), redirect, tools_ok()]);
+        let err = ds
+            .begin(five_seconds())
+            .list_tools(&learn_server(), None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code(), err.call_state()),
+            ("ServerUnavailable", "outcome_unknown")
+        );
+        assert_eq!(ds.closed(), Some(SynthClose::Transport));
+        let again = ds
+            .begin(five_seconds())
+            .list_tools(&learn_server(), None)
+            .await
+            .unwrap_err();
+        assert_eq!(again, SendError::Unavailable);
+        assert_eq!(
+            server.dials.load(AtomicOrdering::SeqCst),
+            2,
+            "the redirect was not followed"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_raw_size_cap_is_a_resource_limit_with_the_receipt_kept() {
+        let big = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"result":{{"p":"{}"}}}}"#,
+            "a".repeat(LINE_CAP)
+        );
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{big}",
+            big.len()
+        );
+        let (ds, _) = learn_downstream(vec![discover_ok(), Script::Reply(reply.into_bytes())]);
+        let err = ds
+            .begin(five_seconds())
+            .list_tools(&learn_server(), None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "ResourceLimitExceeded");
+        assert_eq!(err.call_state(), "outcome_unknown", "{err:?}");
+        assert_eq!(ds.closed(), Some(SynthClose::Transport));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_deadline_aborts_the_connection_through_the_guards_own_cancellation() {
+        let (ds, server) =
+            learn_downstream(vec![discover_ok(), Script::Hold(Vec::new()), tools_ok()]);
+        let err = ds
+            .begin(Instant::now() + Duration::from_millis(500))
+            .list_tools(&learn_server(), None)
+            .await
+            .unwrap_err();
+        assert_eq!(err, SendError::Timeout { dispatched: true });
+        assert_eq!(err.call_state(), "outcome_unknown");
+        for _ in 0..1000 {
+            if server.dropped.load(AtomicOrdering::SeqCst) > 0 {
+                break;
+            }
+            sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(
+            server.dropped.load(AtomicOrdering::SeqCst),
+            1,
+            "the held connection was dropped once"
+        );
+        assert_eq!(
+            ds.closed(),
+            None,
+            "the consumed cancellation does not latch the binding"
+        );
+        assert!(
+            ds.begin(five_seconds())
+                .list_tools(&learn_server(), None)
+                .await
+                .is_ok()
+        );
+        assert_eq!(
+            methods(&server),
+            ["server/discover", "tools/list", "tools/list"],
+            "no cancel was POSTed"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_production_connector_is_chosen_only_by_the_learn_launch() {
+        let reg = |learn: bool| {
+            let profile = Profile {
+                mode: Mode::H,
+                host: Host::Codex,
+                record: false,
+            };
+            let mut grants = Grants::default();
+            grants.insert(Grant::LearnSearch);
+            grants.insert(Grant::EchoSynthetic);
+            if learn {
+                Registration::selected_for(LEARN_ID, "t", profile, grants)
+            } else {
+                Registration::selected("t", profile, grants)
+            }
+        };
+        let principal = Principal {
+            mode: Mode::H,
+            host: Host::Codex,
+        };
+        let make = |r: Registration, launch: Launch| {
+            Downstream::new(r, principal, Arc::new(FakeJob(Ok(()))), launch)
+        };
+        // Selected, never started here: nothing connects until a request asks.
+        assert!(make(reg(true), Launch::Learn).connector.is_some());
+        assert!(
+            make(reg(false), Launch::Learn).connector.is_none(),
+            "the learn launch never selects the production connector for another server"
+        );
+        assert!(
+            make(reg(true), Launch::Exe(PathBuf::new()))
+                .connector
+                .is_none(),
+            "the ordinary launch never selects the production connector"
+        );
+        assert!(
+            make(reg(false), Launch::Exe(PathBuf::new()))
+                .connector
+                .is_none()
+        );
+        assert!(
+            make(
+                reg(true),
+                Launch::Pipes(Box::new(|| Err(io::ErrorKind::Unsupported.into())))
+            )
+            .connector
+            .is_none()
+        );
+        let (connector, _) = scripted(vec![]);
+        assert!(
+            make(reg(false), Launch::Remote(connector))
+                .connector
+                .is_some()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_list_changed_notification_before_the_reply_ends_the_request_as_metadata_changed() {
+        let changed =
+            serde_json::json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"});
+        let stream = crate::remote::testing::answer_stream(
+            vec![changed],
+            serde_json::to_value(ListToolsResult::with_all_items(vec![])).unwrap(),
+        );
+        let (ds, _) = learn_downstream(vec![discover_ok(), stream]);
+        let err = ds
+            .begin(five_seconds())
+            .list_tools(&learn_server(), None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "MetadataChanged", "{err:?}");
     }
 }

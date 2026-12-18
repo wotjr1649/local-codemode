@@ -7,6 +7,7 @@ pub mod downstream;
 pub mod guard;
 pub mod job;
 pub mod record;
+pub mod remote;
 pub mod result;
 pub mod root;
 pub mod run;

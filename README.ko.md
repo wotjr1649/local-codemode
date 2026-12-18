@@ -6,9 +6,9 @@ Rust로 개발하는 로컬 Code Mode Gateway다. Claude Code와 Codex에서 기
 
 ## 현재 상태
 
-- 마감한 change: native-gate(Windows Native 관문), run-code-slice(P0 `run-code`), run-code-fixes(결함 수정과 관문 행 재수집), maint-2026-12(의존성 갱신·재관문 자동화), m2-synthetic-gateway(M2 첫 change: 별도 Cargo workspace의 stdio MCP Gateway `codemode-gateway.exe`, 고정 합성 MCP 서버, G 모드 탐색 도구, H 모드 Broker 직접 도구), m2-run-code(M2 두 번째 change: G 모드의 `run_code`는 검토된 고정 fixture만 `codemode.exe relay`를 거쳐 관문 검증된 새 Worker에서 실행하고, Worker는 Gateway의 Broker 판정을 거쳐 허용된 합성 도구에만 닿는다. 내부 IPC 버전 2, 코드 안 탐색(`tools.search`, `tools.describe`), `get_tool_definition` 결과의 TS 선언, 명시적 콘텐츠 블록(`tools.result`)), m2-followups(M2 후속: 실행 ID 확인, 중계 결과 검증, Worker 이전 run 잠금 해제, 자식 프로세스 핸들 목록 명시, 재관문과 fixture 명령 감독), m2-resource-checks(자원 사용과 증거 품질), m3-authorization(M3 서버 등록·인가 change: 명시적 설정 버전 2(정확한 합성 권한), 두 버전 모두에 대한 설정 출처 증명, 고정 `run_code` 진입점의 별도 로컬 권한, N-10의 합성 증거 행. 실제 대상에 대해 아무것도 허용하지 않는다)와 그 시험 전용 증거 보정 여섯 건(m3-pressure-observation, m3-pipe-closure, m3-b4-order, m3-closed-order, m3-p6-teardown, m3-peer-death), gateway-run-loop(Gateway 실행 루프 유지보수: 준비 기한 live-lock 수정, stop과 panic 집계, B-4 보류 시험의 ignore 표시).
+- 마감한 change: native-gate(Windows Native 관문), run-code-slice(P0 `run-code`), run-code-fixes(결함 수정과 관문 행 재수집), maint-2026-12(의존성 갱신·재관문 자동화), m2-synthetic-gateway(M2 첫 change: 별도 Cargo workspace의 stdio MCP Gateway `codemode-gateway.exe`, 고정 합성 MCP 서버, G 모드 탐색 도구, H 모드 Broker 직접 도구), m2-run-code(M2 두 번째 change: G 모드의 `run_code`는 검토된 고정 fixture만 `codemode.exe relay`를 거쳐 관문 검증된 새 Worker에서 실행하고, Worker는 Gateway의 Broker 판정을 거쳐 허용된 합성 도구에만 닿는다. 내부 IPC 버전 2, 코드 안 탐색(`tools.search`, `tools.describe`), `get_tool_definition` 결과의 TS 선언, 명시적 콘텐츠 블록(`tools.result`)), m2-followups(M2 후속: 실행 ID 확인, 중계 결과 검증, Worker 이전 run 잠금 해제, 자식 프로세스 핸들 목록 명시, 재관문과 fixture 명령 감독), m2-resource-checks(자원 사용과 증거 품질), m3-authorization(M3 서버 등록·인가 change: 명시적 설정 버전 2(정확한 합성 권한), 두 버전 모두에 대한 설정 출처 증명, 고정 `run_code` 진입점의 별도 로컬 권한, N-10의 합성 증거 행. 실제 대상에 대해 아무것도 허용하지 않는다)와 그 시험 전용 증거 보정 여섯 건(m3-pressure-observation, m3-pipe-closure, m3-b4-order, m3-closed-order, m3-p6-teardown, m3-peer-death), gateway-run-loop(Gateway 실행 루프 유지보수: 준비 기한 live-lock 수정, stop과 panic 집계, B-4 보류 시험의 ignore 표시), m4-learn-readonly(첫 M4 change: 고정된 읽기 전용 Microsoft Learn 연결, in-memory fake로만 입증).
 - 있는 것: Rust 1.100.1의 4-crate 코어(protocol·sandbox·worker·cli), rquickjs 기반 Worker JS 런타임, `codemode run-code`용 Mock Broker 인가, 관문 인정표 행 대조, doctor·conformance, Gateway workspace.
-- 없는 것: 실제 MCP 서버·인증·실제 Broker 연결. 지금 실행할 수 있는 도구는 합성 도구(Mock Broker 도구와 합성 서버의 도구)뿐이다.
+- 없는 것: 실제 MCP 서버와의 접촉·인증·실제 Broker 연결. Gateway에는 이제 고정된 읽기 전용 출처 하나(Microsoft Learn: `server/discover`, `tools/list`, 정확한 호출 네 가지)에 대한 클라이언트가 들어 있으며, 전용 설정 파일을 쓰는 H 모드에서만 닿을 수 있다. 컴파일되어 메모리 안의 가짜 서버로만 시험했고 실제로는 한 번도 접촉하지 않았다. 실제 사용에는 별도의 소유자 권한이 필요하다. 지금까지 실행된 도구는 합성 도구(Mock Broker 도구와 합성 서버의 도구)뿐이다.
 - 관문 인정표 행은 PC마다 git 제외 위치에 있고, 맞는 행이 없으면 실행을 거부한다(fail-closed). 검사와 한계는 각 change의 로컬 증거 기록(git 제외 `artifacts/<id>/verification.md`)을 따른다.
 
 ## `run_code`가 실행하는 것
@@ -22,8 +22,8 @@ Rust로 개발하는 로컬 Code Mode Gateway다. Claude Code와 Codex에서 기
 
 - Gateway는 Host 앱이 시작하는 stdio 서버다. 비공개 로컬 설치의 설정 파일 `.local/config/gateway.json` 하나만 읽으며 다른 파일을 가리키게 할 수 없다. 파일을 읽기 전에 그 파일과 위쪽 모든 디렉터리가 고정 로컬 NTFS 볼륨에 있고, 링크가 아니며, 현재 사용자나 신뢰하는 시스템 주체의 소유이고, 다른 주체가 바꿀 수 없음을 증명한다. 증명하지 못하면 설정 버전 1도 버전 2도 시작을 거부한다. 재시도·대체 경로·권한 변경은 없다.
 - 운영자가 사용자 제어 Host 설정에서 실행 파일, `--profile` 이름 하나, 두 stdio 끝점을 고정한다. 프로필 이름과 클라이언트 힌트는 호출자를 인증하지 않으며, 같은 사용자로 실행을 제어하는 쪽은 설정된 다른 프로필을 고를 수 있다. 프로젝트가 제어하는 실행은 지원하는 배포 형태가 아니다.
-- 설정 버전 1은 고정 합성 카탈로그를 그대로 쓴다. 버전 2는 파일에서 명시적으로 골라야 하며 버전 1에서 아무것도 물려받지 않고, 버전 1로 되돌아가지도 않으며, 정확한 합성 작업(고정 메시지 둘 중 하나의 `echo`, 인자 없는 `slow`, 고정 `run_code` 진입점)만 허용한다. 설정과 선택한 프로필은 시작할 때 한 번 읽으며, 바꾸려면 새 프로세스가 필요하다.
-- 한계: 한 번에 활성 요청 하나. 버전 2 연결에서 목록이 바뀌면 그 연결은 프로세스가 끝날 때까지 막힌다. 실제 MCP 서버·계정·자격 증명·URL·임의 코드는 받지 않는다. 관문 인정표, 증명되지 않은 N-10 행, Native 장기 사용 보류는 그대로 유지된다. 거부할 때는 PC 고유 경로나 설정 내용 없이 고정된 한 줄만 출력한다.
+- 설정 버전 1은 고정 합성 카탈로그를 그대로 쓴다. 버전 2는 파일에서 명시적으로 골라야 하며 버전 1에서 아무것도 물려받지 않고, 버전 1로 되돌아가지도 않으며, 정확한 합성 작업(고정 메시지 둘 중 하나의 `echo`, 인자 없는 `slow`, 고정 `run_code` 진입점)만 허용한다. 버전 2 파일은 대신 고정된 Learn 서버 하나를 등록할 수 있으며, 그 정확한 권한 네 개는 H 프로필에서만 유효하다. 출처는 코드에 고정되어 있고 설정이 이름을 지정할 수 없다. 설정과 선택한 프로필은 시작할 때 한 번 읽으며, 바꾸려면 새 프로세스가 필요하다.
+- 한계: 한 번에 활성 요청 하나. 버전 2 연결에서 목록이 바뀌면 그 연결은 프로세스가 끝날 때까지 막힌다. 코드에 고정된 Learn 출처(별도의 소유자 권한이 생기기 전에는 접촉하지 않음) 외의 MCP 서버, 그리고 계정·자격 증명·URL·임의 코드는 받지 않는다. 관문 인정표, 증명되지 않은 N-10 행, Native 장기 사용 보류는 그대로 유지된다. 거부할 때는 PC 고유 경로나 설정 내용 없이 고정된 한 줄만 출력한다.
 
 ## 실행 잠금과 소유자 복구
 
