@@ -180,31 +180,31 @@ const APPROVED: [(&str, &str); 48] = [
     ),
     (
         "rpc/tools-list-duplicate.json",
-        "04694187c6428141bf88ade7e13ad6a8cf3b9fc5fe9bf3b657132b29d28a1cbc",
+        "bbf82d2df302cd35d2b1905667988fdea54e64f8d4fca98be86c2a3d5fc92630",
     ),
     (
         "rpc/tools-list-hostile.json",
-        "73db09705ed26abfdabc5784526cd128fe10123b8a6b93440f88be701fca2550",
+        "159afbd50470ad639c5d0c036d8aedd943a81c21165330476125608e206d2ddd",
     ),
     (
         "rpc/tools-list-missing.json",
-        "bed73f60bc4b321cf6b65d38c8600b0aed4f00546c9ad579ea3a8ecc3665de03",
+        "6346b7ee0a6a5343629da6245141f584cd19347636b4732e922f11debaba33fd",
     ),
     (
         "rpc/tools-list-not-object.json",
-        "2c293fe3f765c15e73f3644ad190f2c123589a793cc08168b1c42015e4786207",
+        "738c55101b389e0893c883f9f6fdc60bf5c0b81b7ae377951637de9d426082bb",
     ),
     (
         "rpc/tools-list-x-mcp-header.json",
-        "e0b86bd32dbfd4a9f16880ad3960adeed08e4107cb204d534ce8cbf449b54128",
+        "818c2999fe2e6af16541c29795c9b5892cd64e3688a46ad7637d384ef7bc9101",
     ),
     (
         "rpc/tools-list.json",
-        "322e3034276122304f4cfefe661527caf391d3dd48fc95c7b15b11f355ec3ec9",
+        "ab811b3e8f15a7f82baac8721d991a5950dfa04c21c9c8448b91a39bd5b20dd0",
     ),
     (
         "sse/list-changed-then-reply.txt",
-        "91158bb1cf0f0b68dffb0f8b73f257df4094ed812ae5a113c4011905644c5ef2",
+        "53b19c95264f5a3b69f9be6f6116d0cd9173f6736d2fd4d58b0c4210425f9081",
     ),
     (
         "sse/notification-then-reply.txt",
