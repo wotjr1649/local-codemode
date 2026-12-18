@@ -5,7 +5,6 @@ use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Grant {
-    RunFixed,
     EchoSynthetic,
     EchoFound,
     SlowEmpty,
@@ -33,7 +32,6 @@ const LEARN_FETCH_GRANTS: [Grant; 3] = [
 impl Grant {
     pub(crate) fn parse(s: &str) -> Option<Self> {
         Some(match s {
-            "run-fixed" => Self::RunFixed,
             "echo-synthetic" => Self::EchoSynthetic,
             "echo-found" => Self::EchoFound,
             "slow-empty" => Self::SlowEmpty,
@@ -93,13 +91,19 @@ impl Grants {
         self.0 & (1 << g as u8) != 0
     }
 
+    /// The bits of the four Learn grants.
+    const LEARN: u8 = (1 << Grant::LearnSearch as u8)
+        | (1 << Grant::LearnFetchByte as u8)
+        | (1 << Grant::LearnFetchInt16 as u8)
+        | (1 << Grant::LearnFetchUint16 as u8);
+
     /// Whether the list holds only the grants of one downstream: Learn grants (`learn`), or none of them (`synth`).
     /// An empty list belongs to either.
     pub(crate) fn only(self, learn: bool) -> bool {
         if learn {
-            self.0 & 0x0f == 0
+            self.0 & !Self::LEARN == 0
         } else {
-            self.0 & 0xf0 == 0
+            self.0 & Self::LEARN == 0
         }
     }
 
@@ -113,7 +117,6 @@ impl Grants {
         use Grant::*;
         let mut result = Self::default();
         for g in [
-            RunFixed,
             EchoSynthetic,
             EchoFound,
             SlowEmpty,
@@ -122,9 +125,8 @@ impl Grants {
             LearnFetchInt16,
             LearnFetchUint16,
         ] {
-            // Only an H profile reaches Learn (Q4); run-fixed is local to G.
+            // Only an H profile reaches Learn (Q4).
             let eligible = match g {
-                RunFixed => mode == Mode::G,
                 g if g.learn() => mode == Mode::H && server.has(g),
                 g => server.has(g),
             };
@@ -286,14 +288,7 @@ impl Registration {
             return Decision::Deny;
         }
         let permitted = match target {
-            Target::Run => {
-                args.is_none()
-                    && p.mode == Mode::G
-                    && self
-                        .selected
-                        .as_ref()
-                        .is_none_or(|s| s.grants.has(Grant::RunFixed))
-            }
+            Target::Run => args.is_none() && p.mode == Mode::G,
             Target::Server(id) => {
                 args.is_none() && self.servers.get(id).is_some_and(|a| !a.is_empty())
             }
@@ -422,7 +417,7 @@ mod tests {
         assert_eq!(cases, 96);
         let mut nonempty = 0;
         for n in 0..4096 {
-            let sets = [0, 3, 6, 9].map(|shift| Grants((((n >> shift) & 7) << 1) as u8));
+            let sets = [0, 3, 6, 9].map(|shift| Grants(((n >> shift) & 7) as u8));
             let effective = sets[0].effective(sets[1], sets[2], sets[3], Mode::H);
             for g in [EchoSynthetic, EchoFound, SlowEmpty] {
                 assert_eq!(effective.has(g), sets.iter().all(|s| s.has(g)));
@@ -433,20 +428,28 @@ mod tests {
             }
         }
         assert_eq!(nonempty, 721);
+    }
+
+    /// J2: `run_code` is permitted by the G mode alone, with no grant consulted, and never with arguments.
+    #[test]
+    fn run_target_needs_only_mode_g() {
         for mode in [Mode::G, Mode::H] {
-            for bits in 0u8..8 {
-                let set = |i: u8| Grants((bits >> i) & 1);
-                let (r, p) = selected_grants(
-                    set(0).effective(set(1), set(2), Grants::default(), mode),
-                    mode,
-                );
-                assert_eq!(
-                    decide(&r, &p, &Target::Run) == Decision::Allow,
-                    bits == 7 && mode == Mode::G
-                );
-                assert!(r.pairs().is_empty());
+            for grants in [Grants::default(), Grants(0x7f)] {
+                let (r, p) = selected_grants(grants, mode);
+                let want = if mode == Mode::G {
+                    Decision::Allow
+                } else {
+                    Decision::Deny
+                };
+                assert_eq!(decide(&r, &p, &Target::Run), want, "{mode:?} {grants:?}");
+                assert!(!r.allows_call(&p, &Target::Run, &Map::new()));
             }
         }
+        let legacy = Principal {
+            mode: Mode::G,
+            host: Some(Host::Codex),
+        };
+        assert_eq!(decide(&reg(&[]), &legacy, &Target::Run), Decision::Allow);
     }
 
     // Test-only closed labels. The same single-use permit guards the real writer.
@@ -609,9 +612,8 @@ mod tests {
     }
 
     #[test]
-    fn learn_grants_parse_to_eight_distinct_bits() {
+    fn learn_grants_parse_to_seven_distinct_bits() {
         let names = [
-            ("run-fixed", Grant::RunFixed),
             ("echo-synthetic", Grant::EchoSynthetic),
             ("echo-found", Grant::EchoFound),
             ("slow-empty", Grant::SlowEmpty),
@@ -625,7 +627,7 @@ mod tests {
             assert_eq!(Grant::parse(name), Some(grant), "{name}");
             assert!(set.insert(grant), "a fresh bit: {name}");
         }
-        assert_eq!(set.0, 0xff, "eight bits in one byte");
+        assert_eq!(set.0, 0x7f, "seven bits in one byte");
         for bad in [
             "learn-code-sample",
             "Learn-Search",
@@ -635,6 +637,27 @@ mod tests {
         ] {
             assert_eq!(Grant::parse(bad), None, "{bad:?}");
         }
+    }
+
+    /// J2: every grant stays on its own side of the synth/Learn split.
+    #[test]
+    fn only_splits_each_grant_by_its_server() {
+        use Grant::*;
+        for g in [
+            EchoSynthetic,
+            EchoFound,
+            SlowEmpty,
+            LearnSearch,
+            LearnFetchByte,
+            LearnFetchInt16,
+            LearnFetchUint16,
+        ] {
+            let mut one = Grants::default();
+            one.insert(g);
+            assert_eq!(one.only(true), g.learn(), "{g:?} in a Learn list");
+            assert_eq!(one.only(false), !g.learn(), "{g:?} in a synth list");
+        }
+        assert!(Grants::default().only(true) && Grants::default().only(false));
     }
 
     #[test]

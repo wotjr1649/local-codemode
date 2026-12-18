@@ -270,9 +270,9 @@ fails if any vector file is missing, extra or differs from this list.
 
 | Vector | SHA-256 |
 |---|---|
-| `2025-11-25/g-discovery.json` | `f64340b8d5c2ae436ef158cecd91ead17a41d095845b65e095fbf9012d46ac67` |
+| `2025-11-25/g-discovery.json` | `3c2a0796768e2198153704e9d40c68e7f25c343e011a6a568dfe8a9b9dafe657` |
 | `2025-11-25/g-display-and-closed.json` | `793978d33836979106b5230fb23dea6fbbe6da17a97b41a9fb7b05d4b14c37ac` |
-| `2025-11-25/g-no-servers.json` | `5bd689e01946d9e53e0b240527b4ec1fd1b099e67a34ade1fec0a2dd57deecca` |
+| `2025-11-25/g-no-servers.json` | `59d47eee9fe9e83a44f16c1c955e695ce4859012b72c12487c4fb9d2bc814874` |
 | `2025-11-25/g-run-code-legacy-synth.json` | `652953024cc2e09fc3eb1907300292958a94fa0c87b72e63fbdff292c433e653` |
 | `2025-11-25/g-run-code.json` | `965271d562ced3755d6a0f103172b1eadac2b2ba411d3f4b54876423344ab197` |
 | `2025-11-25/h-deadline-and-list-changed.json` | `4659a38496529725d11de0227eabceef221b640036c22727fec02bb1ad2bdc9e` |
@@ -283,7 +283,7 @@ fails if any vector file is missing, extra or differs from this list.
 | `2025-11-25/initialize-identity-missing.json` | `0c87e544a1b5ef99a338250798e1b536badf4ed99d6371f6f77b1294301b44dd` |
 | `2025-11-25/initialize-proposes-2026.json` | `c37458ad8fa105a27310999b85c6d2ffe1c7d230a0cef2df117b22214259ae7e` |
 | `2025-11-25/initialize-third-revision.json` | `71e9e98c671cc0df3fc7ac5853839ca6d1edc47b33946383147b25d3e028bebe` |
-| `2026-07-28/g-list-downstream-error.json` | `6a76a1dad9327d3ae0e7753550531d41838614e86382c0630bcc71a220e47fa2` |
+| `2026-07-28/g-list-downstream-error.json` | `9ece778fe433b6092d1792b365a0d26c83678d3bb4d6dae80a48d51a6c2ad100` |
 | `2026-07-28/g-run-code-legacy-synth.json` | `2d491df34dd3fa90716d3b4377a04bd6958283058e18eff96c07a731da2163bc` |
 | `2026-07-28/g-run-code.json` | `23446d98336af4b7190b0128196a0cbf551e1a7ece3d0b3622f419179399bce5` |
 | `2026-07-28/h-admission-and-cancel.json` | `6f5dc2c8214fec08d626073814802cf7850bb998436f1afed32019ef2df022b7` |
@@ -338,15 +338,15 @@ extra or differs from this list.
 |---|---|
 | `relay/active-call-outcomes.json` | `73888a59a9a4745d99635f8f9ae78df9d0c5cc1d3c383e8ca042eb5dedb2a7b5` |
 | `relay/active-discovery-and-denials.json` | `4e3facef76ad7e4325b9f8fe212e4c64f11d184360d7ea88f0e02b61cd759dd8` |
-| `relay/active-gateway-faults.json` | `a75ec98301f0e186ecf2e2357e65a13ce674d4d79f08f38a564080c8c6966758` |
-| `relay/active-invalid-run-content.json` | `8b55f1e9d2f327faed4b44c793fbb90285c62a925a71761530d51074ebc05cab` |
+| `relay/active-gateway-faults.json` | `ff1f6241abd930ac0e0976e09e22cacb0da6102121b1c92f5fea6dbb956a3462` |
+| `relay/active-invalid-run-content.json` | `4b0846e44221e689108654be6cf9d3684c9fc5b2cd507fac4a2c14b6dab225cd` |
 | `relay/active-invalid-run-version.json` | `70019ec7d03c090df91f49bf0420872400010f85ccc338e1526cd8966517c067` |
 | `relay/active-limit-body.json` | `366fba7ab649dc967447d601841617e87d2677e335c6ca8d3014134796b1fcba` |
 | `relay/active-order-violation.json` | `9c2799d21ba1a451fc9b6ba8e4b6d85999598b81d9c55c42962d6277db24d99a` |
 | `relay/active-oversize.json` | `28aa79a84e789fb7e086349526c060194d6a2bde0003f5813b7e03aef0f5ed83` |
 | `relay/active-second-call.json` | `daed95db8f9d3da9a0758e4335cd6d44aba7f37c53f1ba46116cc65581c5c3c9` |
 | `relay/pre-run-hello-different-version.json` | `5ee09bed613d90af07f84c02f4069f596ac0b4fcd6f1b09784f41813f5d3a76b` |
-| `relay/pre-run-hello-good.json` | `21079b2402078d53007be74862b209733d5208307a0159bf835b6632dad62ec1` |
+| `relay/pre-run-hello-good.json` | `e0df5ba61d83d10ac62448a2e7f6b7bb7bd4587b56af57d5d24485b0d37b1030` |
 | `relay/pre-run-hello-malformed.json` | `6cfbab8e23aca5d7544931f0f70c2b197962063ec64da2e5975e8af3f324442b` |
 | `relay/pre-run-hello-missing-version.json` | `c5ab76e626db4cd1b56b7054d010d9f3b6fe7456cd434f1b3a17c1625bc57627` |
 | `relay/pre-run-hello-out-of-order.json` | `734673697a2016b6c24a9e28802a4dc88d23ed076ee1881e92774b2c07f3452e` |

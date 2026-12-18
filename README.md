@@ -13,10 +13,10 @@ A local Code Mode Gateway developed in Rust. In Claude Code and Codex it explore
 
 ## What `run_code` runs
 
-- Only reviewed fixed fixtures: the core compares the SHA-256 of the received code with a compiled list (`g-echo`, `g-blocks`, `g-deny`, `g-errors`, `g-discover`, `g-slow` and `throw`) and refuses any other text with `InvalidRequest` before a Worker exists. It is not a general code runner; widening the scope needs an owner decision.
-- If a required capability is missing, a listed fixture is refused with `MissingCapability` at stage `Probed`, and no Worker is created.
+- Any code in the restricted Worker: the core validates the frame, the `announced` pairs and the size caps, then runs the code in a fresh Worker with no file, network or process access, a 5 s limit, 32 tool calls and a 1 MiB result. Generated code runs on this PC only in an owner-authorized Host smoke or use.
+- If a required capability is missing, the run is refused with `MissingCapability` at stage `Probed`, and no Worker is created.
 - A run holds the Gateway's single active slot for up to about 26 seconds (preparation, execution, reaping and inspection). Other tool calls from the Host wait in the queue and get `Busy` when they cannot start within 5 seconds.
-- No token, round-trip or latency gain is claimed: with fixed fixtures only, nothing about model-written code is measured.
+- No token, round-trip or latency gain is claimed: nothing about model-written code is measured yet.
 
 ## Operator requirements and current limits
 

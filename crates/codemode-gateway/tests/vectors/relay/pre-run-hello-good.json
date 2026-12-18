@@ -1,6 +1,6 @@
 {
   "name": "pre-run-hello-good",
-  "purpose": "A valid hello, then the run (a non-fixture, which the core rejects) and its result.",
+  "purpose": "A valid hello, then the run (a repeated announced pair, which the core rejects) and its result.",
   "phase": "pre-run",
   "allow": [],
   "host": {
@@ -30,11 +30,27 @@
           },
           {
             "server_id": "__codemode__",
-            "tool_id": "get_tool_definition"
+            "tool_id": "search_tools"
           }
         ]
       },
-      "core": "rejected:InvalidRequest"
+      "core": "rejected:InvalidRequest",
+      "gateway_side": "replaced",
+      "written": {
+        "type": "run",
+        "relay_version": 1,
+        "code": "1+1",
+        "announced": [
+          {
+            "server_id": "__codemode__",
+            "tool_id": "search_tools"
+          },
+          {
+            "server_id": "__codemode__",
+            "tool_id": "get_tool_definition"
+          }
+        ]
+      }
     },
     {
       "from": "core",
@@ -47,7 +63,7 @@
           "error": {
             "code": "InvalidRequest",
             "stage": "Validated",
-            "message": "code is not a reviewed fixture"
+            "message": "announced pair repeated"
           },
           "cleanup": "unknown",
           "calls": []

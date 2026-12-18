@@ -1,7 +1,7 @@
 //! m2-run-code AC-3, AC-13 and p2-core-install K7: the Gateway executable, the Release core and the Release Worker in
 //! one test root (R2 layouts), with synthetic settings. Ignored: run only on the owner's instruction, one test at a
-//! time with --exact; it starts the real core, which refuses a non-fixture before any latch, probe or spawn, refuses
-//! every run while a blocking run lock exists and releases an ended lock whose run directory is absent.
+//! time with --exact; it starts the real core, which admits valid code and runs it in a Worker, refuses every run while a
+//! blocking run lock exists and releases an ended lock whose run directory is absent.
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -157,21 +157,20 @@ fn plant_ended_lock(install: &Install) -> PathBuf {
     lock
 }
 
-/// AC-3: hello and run between the executables; a non-fixture is the core's `rejected` result with no call.
+/// AC-3: hello and run between the executables; any code is admitted and `1+1` completes with value 2.
 #[test]
 #[ignore = "starts the real core executable; owner instruction only (m2-run-code AC-3)"]
 fn handshake_between_executables() {
     let (root, gateway) = test_root("relay-exe-handshake");
     let mut gw = Gw::start(&gateway, "cc-g");
     let r = gw.run("1+1");
-    assert_eq!(r["isError"], true, "{r}");
+    assert!(r.get("isError").is_none(), "{r}");
     let run = &codemode(&r)["run"];
-    assert_eq!(codemode(&r)["error"], "InvalidRequest");
     assert_eq!(
         (&run["status"], &run["cleanup"]),
-        (&json!("rejected"), &json!("unknown"))
+        (&json!("completed"), &json!("verified"))
     );
-    assert_eq!(run["error"]["stage"], "Validated");
+    assert_eq!(r["structuredContent"]["value"], json!(2));
     assert_eq!(run["calls"], json!([]));
     gw.close(Duration::from_secs(5));
     drop(root);

@@ -265,11 +265,11 @@ fn learn_settings() {
         json!({"host": "claude-code", "mode": "G", "record": false, "allow": ["learn-search"]});
     cases.push(("learn in a G profile list", g));
     cases.push((
-        "run-fixed in the server list",
+        "retired run-fixed in the server list is an unknown grant",
         file(&GRANTS, &GRANTS, &GRANTS, &["run-fixed"]),
     ));
     cases.push((
-        "run-fixed in an H list",
+        "retired run-fixed in an H list is an unknown grant",
         file(&GRANTS, &GRANTS, &["run-fixed"], &GRANTS),
     ));
     let mut two = learn_file();

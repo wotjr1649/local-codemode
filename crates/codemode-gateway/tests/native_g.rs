@@ -748,9 +748,39 @@ fn fixed_fixtures_end_to_end() {
         (&json!("failed"), &json!("verified"))
     );
 
-    let r = gw.run("1+1");
-    assert_eq!(codemode(&r)["error"], "InvalidRequest");
-    assert_eq!(codemode(&r)["run"]["cleanup"], "unknown");
+    // The resource fixtures end as a failed run with the limit code; the Worker is reclaimed (cleanup verified).
+    for name in ["cpu", "memory"] {
+        let r = gw.run(&fixture("run-code", name));
+        assert_eq!(
+            codemode(&r)["error"],
+            "ResourceLimitExceeded",
+            "{name}: {r}"
+        );
+        assert_eq!(
+            (
+                &codemode(&r)["run"]["status"],
+                &codemode(&r)["run"]["cleanup"]
+            ),
+            (&json!("failed"), &json!("verified")),
+            "{name}: {r}"
+        );
+    }
+
+    // Any code is admitted: a reviewed inline expression completes, and a reviewed hostile snippet (60 000 nested
+    // parentheses, the code the engine test `hostile_source_ends_as_an_error` records for the same string) ends as a
+    // RuntimeError with the Worker reclaimed.
+    let (value, calls) = ok(&gw.run("1+1"));
+    assert_eq!((value, calls), (json!(2), json!([])));
+    let r = gw.run(&"(".repeat(60_000));
+    assert_eq!(codemode(&r)["error"], "RuntimeError", "{r}");
+    assert_eq!(
+        (
+            &codemode(&r)["run"]["status"],
+            &codemode(&r)["run"]["cleanup"]
+        ),
+        (&json!("failed"), &json!("verified")),
+        "{r}"
+    );
     gw.close(Duration::from_secs(5));
     assert!(
         locks(&install, RUN_LOCK).is_empty(),

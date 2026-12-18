@@ -75,7 +75,7 @@ pub fn g_tools() -> Vec<Tool> {
         ),
         tool(
             RUN_CODE,
-            "Runs a reviewed fixed script over the allowed tools in a fresh isolated Worker; any other code is refused.",
+            "Runs JavaScript in a fresh isolated Worker with no file, network or process access. Call allowed tools with the synchronous tools.call(server_id, tool_id, args); tools.search(query) and tools.describe(server_id, tool_id) discover them. The value of the last expression statement is returned as JSON; there is no top-level return. No await: Promises never settle. The input argument is ignored. Limits: 64 KiB code, 5 s, 32 calls, 1 MiB result.",
             json!({"type": "object", "properties": {"code": {"type": "string"}, "input": {}},
                 "required": ["code"], "additionalProperties": false}),
         ),
@@ -564,6 +564,18 @@ pub fn run_code_args(args: &JsonObject) -> Option<(String, Option<Value>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// J3: the model-facing text of `run_code` is the spec text, exactly.
+    #[test]
+    fn run_code_description_is_the_spec_text() {
+        let run = g_tools().into_iter().find(|t| t.name == RUN_CODE).unwrap();
+        assert_eq!(
+            run.description.as_deref(),
+            Some(
+                "Runs JavaScript in a fresh isolated Worker with no file, network or process access. Call allowed tools with the synchronous tools.call(server_id, tool_id, args); tools.search(query) and tools.describe(server_id, tool_id) discover them. The value of the last expression statement is returned as JSON; there is no top-level return. No await: Promises never settle. The input argument is ignored. Limits: 64 KiB code, 5 s, 32 calls, 1 MiB result."
+            )
+        );
+    }
 
     #[test]
     fn sanitize_removes_controls_and_cuts() {

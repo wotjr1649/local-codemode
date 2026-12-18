@@ -6601,12 +6601,10 @@ mod relay_order {
     }
 
     /// The registration of one settings version: the v1 compatibility list, or an exact v2 selection whose profile is
-    /// the principal's and whose grants hold `run-fixed`. The Host revision (`modern`), the mode and the grants are
-    /// separate axes of their own.
+    /// the principal's. The Host revision (`modern`) and the mode are separate axes of their own.
     fn registration(v2: bool) -> Registration {
         if v2 {
-            let mut grants = crate::broker::Grants::default();
-            grants.insert(crate::broker::Grant::RunFixed);
+            let grants = crate::broker::Grants::default();
             Registration::selected(
                 "lifetime",
                 crate::settings::Profile {
@@ -10071,62 +10069,54 @@ mod relay_order {
 
     // ------------------------------------------------ the admission axes
 
-    /// The Host revision, the registration settings version, the mode and the grant are separate axes. Only a Gateway
-    /// mode principal whose registration allows the fixed run (the v1 list always does, a v2 selection only with the
-    /// `run-fixed` grant) reaches a core start; every other combination is denied before any core is created, for both
-    /// Host revisions.
+    /// The Host revision, the registration settings version and the mode are separate axes. Only a Gateway mode
+    /// principal reaches a core start (no grant is consulted); every other combination is denied before any core is
+    /// created, for both Host revisions.
     #[tokio::test(start_paused = true)]
-    async fn the_four_axes_decide_admission_before_any_core_start() {
+    async fn the_three_axes_decide_admission_before_any_core_start() {
         for modern in [false, true] {
             for v2 in [false, true] {
                 for mode in [Mode::G, Mode::H] {
-                    for run_fixed in [false, true] {
-                        let label =
-                            format!("modern={modern} v2={v2} mode={mode:?} grant={run_fixed}");
-                        let (mut env, starts) = admission(None);
-                        env.principal = Principal {
-                            mode,
-                            host: Some(Host::Codex),
-                        };
-                        env.registration = if v2 {
-                            let mut grants = crate::broker::Grants::default();
-                            if run_fixed {
-                                grants.insert(crate::broker::Grant::RunFixed);
-                            }
-                            Registration::selected(
-                                "axes",
-                                crate::settings::Profile {
-                                    mode,
-                                    host: Some(Host::Codex),
-                                    record: false,
-                                },
-                                grants,
-                            )
-                        } else {
-                            registration(false)
-                        };
-                        let allowed = mode == Mode::G && (!v2 || run_fixed);
-                        let result = run(
-                            env,
-                            "1".into(),
-                            None,
-                            modern,
-                            json!(1),
-                            Arc::new(RunCtl::default()),
+                    let label = format!("modern={modern} v2={v2} mode={mode:?}");
+                    let (mut env, starts) = admission(None);
+                    env.principal = Principal {
+                        mode,
+                        host: Some(Host::Codex),
+                    };
+                    env.registration = if v2 {
+                        Registration::selected(
+                            "axes",
+                            crate::settings::Profile {
+                                mode,
+                                host: Some(Host::Codex),
+                                record: false,
+                            },
+                            crate::broker::Grants::default(),
                         )
-                        .await;
-                        assert_eq!(
-                            starts.load(Ordering::SeqCst),
-                            usize::from(allowed),
-                            "{label}"
-                        );
-                        let expected = if allowed {
-                            "VerificationFailed"
-                        } else {
-                            "AuthorizationDenied"
-                        };
-                        assert_eq!(code_of(&result).as_deref(), Some(expected), "{label}");
-                    }
+                    } else {
+                        registration(false)
+                    };
+                    let allowed = mode == Mode::G;
+                    let result = run(
+                        env,
+                        "1".into(),
+                        None,
+                        modern,
+                        json!(1),
+                        Arc::new(RunCtl::default()),
+                    )
+                    .await;
+                    assert_eq!(
+                        starts.load(Ordering::SeqCst),
+                        usize::from(allowed),
+                        "{label}"
+                    );
+                    let expected = if allowed {
+                        "VerificationFailed"
+                    } else {
+                        "AuthorizationDenied"
+                    };
+                    assert_eq!(code_of(&result).as_deref(), Some(expected), "{label}");
                 }
             }
         }
@@ -10294,7 +10284,6 @@ mod relay_order {
     fn relay_registration(v2: bool) -> Registration {
         if v2 {
             let mut grants = crate::broker::Grants::default();
-            grants.insert(crate::broker::Grant::RunFixed);
             grants.insert(crate::broker::Grant::EchoSynthetic);
             Registration::selected(
                 "session",

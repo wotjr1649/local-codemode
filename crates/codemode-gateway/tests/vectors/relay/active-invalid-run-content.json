@@ -1,6 +1,6 @@
 {
   "name": "active-invalid-run-content",
-  "purpose": "Runs with a repeated announced pair, an oversize code and a non-fixture (forged): InvalidRequest, the code cap with its limit.",
+  "purpose": "Runs with a repeated announced pair (written by the Gateway, then forged), an oversize code: InvalidRequest, the code cap with its limit.",
   "phase": "active",
   "allow": [
     "echo"
@@ -82,7 +82,16 @@
         "type": "run",
         "relay_version": 1,
         "code": "1+1",
-        "announced": []
+        "announced": [
+          {
+            "server_id": "__codemode__",
+            "tool_id": "search_tools"
+          },
+          {
+            "server_id": "__codemode__",
+            "tool_id": "search_tools"
+          }
+        ]
       },
       "core": "rejected:InvalidRequest",
       "gateway_side": "none"

@@ -13,10 +13,10 @@ Rust로 개발하는 로컬 Code Mode Gateway다. Claude Code와 Codex에서 기
 
 ## `run_code`가 실행하는 것
 
-- 검토된 고정 fixture만: 코어가 받은 코드의 SHA-256을 컴파일된 목록(`g-echo`, `g-blocks`, `g-deny`, `g-errors`, `g-discover`, `g-slow`, `throw`)과 대조하고, 그 밖의 텍스트는 Worker가 생기기 전에 `InvalidRequest`로 거부한다. 일반 코드 실행기가 아니며, 범위를 넓히려면 소유자 결정이 필요하다.
-- 필요한 capability가 없으면 목록에 있는 fixture도 `Probed` 단계에서 `MissingCapability`로 거부되고 Worker는 만들어지지 않는다.
+- 제한된 Worker 안의 모든 코드: 코어는 프레임, `announced` 쌍, 크기 상한을 검증한 뒤 코드를 새 Worker에서 실행한다. Worker는 파일·네트워크·프로세스 접근이 없고 5초 제한, 도구 호출 32회, 결과 1 MiB를 따른다. 생성된 코드는 이 PC에서 소유자가 승인한 Host 스모크나 사용에서만 실행한다.
+- 필요한 capability가 없으면 실행은 `Probed` 단계에서 `MissingCapability`로 거부되고 Worker는 만들어지지 않는다.
 - 실행 하나가 Gateway의 활성 슬롯 하나를 최대 약 26초(준비·실행·회수·점검) 차지한다. 그동안 Host의 다른 도구 호출은 대기열에서 기다리고, 5초 안에 시작하지 못하면 `Busy`를 받는다.
-- 토큰·왕복·지연 이득은 주장하지 않는다. 고정 fixture만 돌리므로 모델이 쓴 코드에 대해서는 아무것도 측정하지 않는다.
+- 토큰·왕복·지연 이득은 주장하지 않는다. 모델이 쓴 코드에 대해서는 아직 아무것도 측정하지 않았다.
 
 ## 운영자 요건과 현재 한계
 

@@ -1,6 +1,6 @@
 # Gateway and Broker design inputs
 
-- This document is design input for the Gateway and Broker (M2 and later), except §10 to §13, which are the binding contract of the implemented part of M2 (§10 the first M2 change: synthetic Gateway; §11 the second: the `run_code` relay for reviewed fixed fixtures) and of the synthetic part of M3 (§12: exact synthetic authorization) and of the first M4 change (§13: one fixed read-only remote server, proved against a synthetic fake only). §10 and §11 settle the §7 inputs listed in its disposition tables. Everything else stays design input and grants no authority to run anything. The owning M2 or M3 change spec restates and approves it (the change spec of that stage restates M4 and M5 inputs). This document alone does not widen implementation, real MCP connections or execution scope.
+- This document is design input for the Gateway and Broker (M2 and later), except §10 to §13, which are the binding contract of the implemented part of M2 (§10 the first M2 change: synthetic Gateway; §11 the second: the `run_code` relay, which since P3 runs any code that passes its admission checks inside the restricted Worker) and of the synthetic part of M3 (§12: exact synthetic authorization) and of the first M4 change (§13: one fixed read-only remote server, proved against a synthetic fake only). §10 and §11 settle the §7 inputs listed in its disposition tables. Everything else stays design input and grants no authority to run anything. The owning M2 or M3 change spec restates and approves it (the change spec of that stage restates M4 and M5 inputs). This document alone does not widen implementation, real MCP connections or execution scope.
 - Current decisions and contracts take precedence over this document: [D-5](decisions.md#d-5), [D-9](decisions.md#d-9)–[D-13](decisions.md#d-13), [product §3–§6](product.md#3-stages). The second M2 change raised the internal IPC to version 2 ([ipc-protocol](ipc-protocol.md)); the Mock Broker inside cli ([run-code §4](run-code.md#4-mock-broker-registration-and-authorization)) stays for `codemode run-code` only, and the relay path uses the Gateway Broker (§11). The Gateway is a separate executable `codemode-gateway.exe` of the library crate `codemode-gateway`, and it communicates with the gate core `codemode.exe` only through a narrow, versioned relay contract ([D-11](decisions.md#d-11)). Within this document §12 binds over §10 and §11 wherever they differ ([§12.1](#121-scope-precedence-and-versions)), and §13 binds over them for a `learn` registration; the version 1 behavior of §10 and §11 is otherwise unchanged.
 
 ## 1. Execution modes
@@ -10,7 +10,7 @@
 
 | Mode | Public tools | Generated-code execution | Security claim | Deployment condition |
 |---|---|---|---|---|
-| G (default) | Exactly three: `search_tools(query, cursor)`, `get_tool_definition(server_id, tool_id)`, `run_code(code, input)` | A new Native Worker ([native-gate](native-gate.md)), limited to the reviewed fixed fixtures of [§11.1](#111-execution-scope-fixtures-and-the-compiled-list); any other code is refused before a Worker exists | Worker isolation by the Native requirements N-01–N-09 ([native-gate §8](native-gate.md#8-acceptance-tests-and-residual-risks)), credited at run time from the release conformance run ([native-gate §4](native-gate.md#4-capability-acceptance)); Broker authorization only after [N-10](#n-10) PASS | Host built-in Code Mode OFF. The same downstream server is not registered directly with the Host |
+| G (default) | Exactly three: `search_tools(query, cursor)`, `get_tool_definition(server_id, tool_id)`, `run_code(code, input)` | A new Native Worker ([native-gate](native-gate.md)) runs any code that passes the admission checks of [§11.1](#111-execution-scope-and-fixtures) (frame, `announced` pairs, size caps); no grant is needed | Worker isolation by the Native requirements N-01–N-09 ([native-gate §8](native-gate.md#8-acceptance-tests-and-residual-risks)), credited at run time from the release conformance run ([native-gate §4](native-gate.md#4-capability-acceptance)); Broker authorization only after [N-10](#n-10) PASS | Host built-in Code Mode OFF. The same downstream server is not registered directly with the Host |
 | H (optional, user setting) | Each downstream tool the Broker authorized, as its own MCP tool. No `run_code`. `search_tools` and `get_tool_definition` are not exposed until the M2 spec is revised and audited (§7 10) | The product runs nothing. No Worker. Results flow into Host code | No code-isolation claim. Only Broker authorization, credential custody and per-request budgets ([N-10](#n-10)) | Assumes Host built-in Code Mode ON. If it is off, the Host calls Broker-direct tools directly; this is allowed and authorized but is excluded from H measurements and claims. The same downstream server is not registered directly with the Host |
 | X (on hold) | Mixing G and Host Code Mode through Codex `direct_only_tool_namespaces` | — | — | On hold until that Codex feature is stable; reviewed again after it is stable |
 
@@ -76,7 +76,7 @@
 |---|---|---|
 | M0 Native | Fixed own Worker, IPC, policy, budgets, termination ([native-gate](native-gate.md)) | No JS/MCP execution |
 | M1 JS | Pure computation and input/output on the [D-8](decisions.md#d-8) engine, mock `tools.call` ([run-code](run-code.md)) | No JIT, FFI, dynamic modules/files/network/Shell/plugins |
-| M2 Synthetic Gateway | Progressive search, definition and code execution (reviewed fixed fixtures only, [§11](#11-m2-second-change-run_code-relay-contract)) in the stdio Gateway, in-code discovery and TS declarations, a fixed synthetic MCP server and mock bridge, H Broker-direct (mock) with mode selection and hint checks, the §3 discovery/notification/queue limits, no cache, full result preservation, contract tests for both generations, a Host smoke that uses only synthetic tools (§9) | No real servers or authentication. Local mocks are not evidence of real MCP or authorization |
+| M2 Synthetic Gateway | Progressive search, definition and code execution (any code in the restricted Worker, [§11](#11-m2-second-change-run_code-relay-contract)) in the stdio Gateway, in-code discovery and TS declarations, a fixed synthetic MCP server and mock bridge, H Broker-direct (mock) with mode selection and hint checks, the §3 discovery/notification/queue limits, no cache, full result preservation, contract tests for both generations, a Host smoke that uses only synthetic tools (§9) | No real servers or authentication. Local mocks are not evidence of real MCP or authorization |
 | M3 Authorization | The intersection on every path (including H Broker-direct) from server registration/start/authentication on, argument/target semantics, forgery, privilege escalation, links/races, target/audience isolation, cancellation, unknown state, no automatic retry. Passes [N-10](#n-10) with synthetic mocks without real accounts | Real MCP stays blocked |
 | M4 Real lookup | One approved read-only server ([product §3](product.md#3-stages)). Downstream stdio/Streamable HTTP negotiation, pages, change notifications, text/image/audio/resource/structured, progress/cancellation, errors, authentication/sessions, [N-11](#n-11) and common authorization and budgets | resources/prompts explicitly unsupported: not advertised, and a standard error on request |
 | M5 Windows verified build | Real paths of both Hosts (per G/H mode), distributables, support table, no transmission, regression, [N-12](#n-12) | No support declaration for unverified OS/CPU/Host combinations |
@@ -173,7 +173,7 @@ These are the M2 design inputs of user decision round 14. This list does not aut
 
 ## 10. M2 first change: synthetic Gateway contract
 
-This section is the binding contract of the first M2 change: the stdio MCP server `codemode-gateway.exe` with one fixed synthetic MCP server `codemode-synth-server.exe`, mode G discovery and mode H Broker-direct tools. It settles the §7 inputs as the first disposition table there says. `run_code` is available for the reviewed fixed fixtures only, and [§11](#11-m2-second-change-run_code-relay-contract) binds it: the relay contract between the two executables, the raised internal IPC version and Worker-side result conversion. Real servers and authentication stay design input.
+This section is the binding contract of the first M2 change: the stdio MCP server `codemode-gateway.exe` with one fixed synthetic MCP server `codemode-synth-server.exe`, mode G discovery and mode H Broker-direct tools. It settles the §7 inputs as the first disposition table there says. `run_code` runs JavaScript in the restricted Worker, and [§11](#11-m2-second-change-run_code-relay-contract) binds it: the relay contract between the two executables, the raised internal IPC version and Worker-side result conversion. Real servers and authentication stay design input.
 
 ### 10.1 Terms and boundaries
 
@@ -186,7 +186,7 @@ This section is the binding contract of the first M2 change: the stdio MCP serve
 - Install directory: the canonical path of the directory of the running executable, with a Windows verbatim prefix dropped. It holds `codemode-gateway.exe`, `codemode-synth-server.exe` and `codemode.exe`. An unresolved install directory refuses the start (`InstallDir`). No link, owner, DACL or volume check applies to it.
 - State root: one pure function of the install directory: its parent when its final name is `bin` (ASCII case-insensitive), else the install directory itself. It holds `settings.json` and `records\` ([§10.11](#1011-local-records-and-the-host-smoke)). Environment variables, the working directory, Known Folders, marker files and project content are not used (the rule of [native-gate §6](native-gate.md#6-creation-and-supervision), which the core uses too). `doctor` and the settings load create nothing; only the record writer creates `records\`.
 - File: `<state root>\settings.json`, at most 64 KiB, read once at start and then fixed; a missing file means the version 3 defaults. The load, the selection by `version` (1, 2 or 3) and the refusal reasons are in [§12.2](#122-settings-origin-and-format-selection). Servers are registered only in user settings; repository files never register one.
-- Version 3 format: `{"version":3,"mode":"G"|"H","hosts":{"claude-code":{"mode":"G"|"H"},"codex":{"mode":"G"|"H"}},"record":true|false}`. Only `version` is required and any other member refuses at every level; each `hosts` entry is an object whose only member is the optional `mode`. The effective mode is `hosts[host].mode`, else `mode`, else G, where `host` is the `--host` value; without `--host` the `hosts` object is validated and ignored. `record` defaults to true. The registration is the exact policy with no downstream server: G holds the fixed-fixture run grant and H holds none ([D-14](decisions.md#d-14) binds until the redesign replaces it). The record label (§10.11) is the `--host` value, or `default` without it.
+- Version 3 format: `{"version":3,"mode":"G"|"H","hosts":{"claude-code":{"mode":"G"|"H"},"codex":{"mode":"G"|"H"}},"record":true|false}`. Only `version` is required and any other member refuses at every level; each `hosts` entry is an object whose only member is the optional `mode`. The effective mode is `hosts[host].mode`, else `mode`, else G, where `host` is the `--host` value; without `--host` the `hosts` object is validated and ignored. `record` defaults to true. The registration is the exact policy with no downstream server: no grant is held: G reaches `run_code` by its mode alone and H has no `run_code` ([§12.5](#125-the-decision)). The record label (§10.11) is the `--host` value, or `default` without it.
 - Version 1 format (the legacy form; it needs `--profile`):
   `{"version":1,"profiles":{"<name>":{"mode":"G"|"H","host":"claude-code"|"codex","record":true|false}},
   "servers":[{"server_id":"synth","allow":["<tool_id>", ...]}]}`.
@@ -228,8 +228,7 @@ This section is the binding contract of the first M2 change: the stdio MCP serve
   - `get_tool_definition {server_id, tool_id}`: an allowed tool present in synth's current tools/list returns
     `{server_id, tool_id, title?, description, input_schema, output_schema?, ts}`, where `ts` is the TS declaration of
     [§11.7](#117-ts-declarations).
-  - `run_code {code: string, input?: any}`, described as "Runs a reviewed fixed script over the allowed tools in a fresh
-    isolated Worker; any other code is refused.": [§11](#11-m2-second-change-run_code-relay-contract).
+  - `run_code {code: string, input?: any}`, described as "Runs JavaScript in a fresh isolated Worker with no file, network or process access. Call allowed tools with the synchronous tools.call(server_id, tool_id, args); tools.search(query) and tools.describe(server_id, tool_id) discover them. The value of the last expression statement is returned as JSON; there is no top-level return. No await: Promises never settle. The input argument is ignored. Limits: 64 KiB code, 5 s, 32 calls, 1 MiB result.": [§11](#11-m2-second-change-run_code-relay-contract).
 - H lists one tool per tool that is allowed and in synth's current tools/list, named `<server_id>__<tool_id>`, with
   title, description, inputSchema and outputSchema. Annotations are not forwarded, so Host permission rules cannot loosen
   on downstream claims. An H call maps the name back, runs §10.5, then sends one downstream tools/call; it does not fetch
@@ -485,28 +484,30 @@ as `invalid_records`, and no text from it is printed. It creates and deletes not
 
 ## 11. M2 second change: run_code relay contract
 
-This section is the binding contract of the second M2 change: in mode G, `run_code` runs only the reviewed fixed
-fixtures of §11.1 in a fresh Native Worker, verified at Ready, started by `codemode.exe` over a narrow versioned relay,
+This section is the binding contract of the second M2 change as P3 amends it: in mode G, `run_code` runs JavaScript in a
+fresh Native Worker, verified at Ready, started by `codemode.exe` over a narrow versioned relay,
 reaches the allowed synthetic tools through the Gateway's one Broker decision (§10.5), supports thin in-code discovery,
 and returns an MCP result that preserves content. It settles the §7 items its disposition table assigns to the second
-change. It grants no wider execution scope: any other code is refused before a Worker exists, and real servers and
-authentication stay out of scope.
+change. It grants no wider scope: the Worker's surface, caps and isolation are those of P0 and §11.5, and real servers
+and authentication stay out of scope until P4.
 
 Terms are those of §10.1. In addition: "core" is `codemode.exe`; "relay" is the pipe pair between the Gateway and the
 core; "run" is one `run_code` request from processing start to its Host response; "T0" is the run's processing start
 (it holds the admission slot); "started" is the relay frame of §11.3 that the core sends right before Start; "reserved
 ID" is the server ID of §11.6.
 
-### 11.1 Execution scope, fixtures and the compiled list
+### 11.1 Execution scope and fixtures
 
-- The core holds a compiled list `RELAY_FIXTURES` of `(fixture_id, sha256)` pairs in `crates/codemode-cli/src/relay.rs`.
-  The hash is SHA-256 over the exact UTF-8 bytes of the fixture text as stored in Git (LF line endings). The relay path
-  computes SHA-256 over the received `code` bytes, unchanged, and refuses any code whose hash is not in the list with
-  `rejected`, `InvalidRequest`, stage `Validated`, before probe, prepare or spawn. The core never normalizes code.
-- The list holds exactly these reviewed fixtures, all own code under `crates/codemode-cli/tests/fixtures/relay/`
-  except `throw`, which is the existing [run-code §6](run-code.md#6-fixed-fixtures-and-expectations) file. None reads
-  input, evaluates strings, builds code from tool output or dispatches input to code. Each relay fixture file is ASCII with
-  English comments.
+- The relay admits any code that passes the validation of §11.3 and [run-code §2](run-code.md#2-execution-path): the frame
+  form, the `announced` rules, code at most 64 KiB and code plus serialized input at most 1 MiB. The core holds no list of
+  code and computes no hash of it; it never normalizes code. The code runs only in the fresh Worker of the P0 path with its
+  unchanged caps ([ipc-protocol §3](ipc-protocol.md#3-p0-limits)), and its only authority beyond the Worker is the Broker
+  decision of each `tools.call` (§10.5). On this PC, generated code runs only in an owner-authorized Host smoke or use
+  ([D-17](decisions.md#d-17) P3, AGENTS.md).
+- The fixtures below are reviewed own code under `crates/codemode-cli/tests/fixtures/relay/` except `throw`, which is the
+  existing [run-code §6](run-code.md#6-fixed-fixtures-and-expectations) file. They are test inputs with expectations, not
+  an allow-list. None reads input, evaluates strings, builds code from tool output or dispatches input to code. Each relay
+  fixture file is ASCII with English comments.
 
 | ID | Content summary | Expected ExecutionResult (Native, settings allow `synth` tools `echo`, `blocks`, `fail`, `rpc-error`, `slow`) |
 |---|---|---|
@@ -518,14 +519,9 @@ ID" is the server ID of §11.6.
 | `g-slow` | `tools.call("synth", "slow", {})` | `timed_out`, `verified`; call 0 `cancel_requested`; Gateway downstream state `outcome_unknown`; Native shows one tool send, so no retry (`tool_sends` of call 0 in the run result), and zero late replies once synth's 7 s delay has passed (`late_replies` of the Gateway record). No Native output counts cancel notifications, and synth's rmcp discards the response of a request the client cancelled, so Native claims neither the cancel count nor a late-reply discard; the scripted tests `slow_times_out_and_is_cancelled_downstream` (real synth: one call, one cancel, no retry; `tests/budgets.rs`), `deadline_cancels_and_the_late_reply_is_discarded`, `receive_trip_after_send_cancels_once_and_the_reply_is_late` (`tests/downstream.rs`) and `host_cancel_then_late_reply` (`tests/results.rs`) cover them |
 | `throw` | Existing run-code fixture | `failed`, `RuntimeError`, `verified` |
 
-  Any other text (for example `1+1`) is `rejected`, `InvalidRequest`, `Validated`, cleanup `unknown`, with no
-  Worker. When the core's probe finds a required capability missing, a listed fixture is `rejected`, `MissingCapability`, `Probed`, with no Worker.
-- `codemode run-code --code FILE` keeps its current behavior and is not restricted by this list (a settled choice: restricting it would refuse C-17's own fixtures on a CRLF working tree). Its
-  scope stays the 7 C-17 fixtures by procedure ([C-17](conformance.md#c-17)); the Gateway never invokes it.
-- Changing a fixture or the list changes the core image, so the Native cases run again on the new bytes; the list is never widened without an owner decision.
-- Canonical text: a working-tree copy may have CRLF line endings (the repository adds no eol attributes,
-  [workspace §3](workspace.md#3-git-settings-and-evidence)). Tests and the Host smoke pass the Git blob text with
-  LF endings; tests that read a working-tree file normalize CRLF to LF before sending or hashing.
+  When the core's probe finds a required capability missing, any code is `rejected`, `MissingCapability`, `Probed`, with no Worker.
+- `codemode run-code --code FILE` keeps its current behavior. Its scope stays the 7 C-17 fixtures by procedure
+  ([C-17](conformance.md#c-17)); the Gateway never invokes it.
 
 
 ### 11.2 Process chain and relay transport
@@ -594,7 +590,7 @@ Gateway in `codemode-gateway` with serde. Shared golden vectors (§11.12) prove 
   reserved pairs of §11.6, at most 64 entries, no duplicates, IDs within IPC rules; computed before the core starts and never
   from tools/list or a search result. The core refuses a `run` that breaks these rules (`InvalidRequest`, `Validated`).
 - Core validation order after `run`: code over 64 KiB → `InvalidRequest`; code plus serialized input over 1 MiB →
-  `InvalidRequest`; hash not in §11.1's list → `InvalidRequest`; then the lock admission and probe path, after the start orphan cleanup, of
+  `InvalidRequest`; then the lock admission and probe path, after the start orphan cleanup, of
   [run-code §2](run-code.md#2-execution-path). All are `rejected` with 0 `prepare` and `spawn` calls.
 - Core per call: a pair outside `announced` is refused by the core as `not_dispatched`, `AuthorizationDenied` with no
   relay frame (comparison only; it grants nothing). Otherwise the core marks the call forwarded (§11.6), sends `tool_call`
@@ -848,7 +844,7 @@ Values are those of [§3](#3-budgets), [ipc-protocol §3](ipc-protocol.md#3-p0-l
 ### 11.9 The `run_code` Host result
 
 - Gateway checks before any core start: the §11.4 schema of [§10.4](#104-tools-per-mode)
-  (`code` a string, optional `input`), the input cap, the self-Job (§11.2) and, under a version 2 policy, the local `run-fixed` grant ([§12.5](#125-the-decision)). Their refusals are
+  (`code` a string, optional `input`), the input cap, the self-Job (§11.2). `run_code` needs no grant ([§12.5](#125-the-decision)). Their refusals are
   the §10.8 Gateway results `{"codemode": {"error": <code>}}` with no `run` object.
 - With a `result` frame, `run` is `{run_id, status, cleanup, error?, calls}`: `error` is the ExecutionResult error
   (`{code, stage, message, limit?}`), and each `calls` entry is the core's `{call_id, state, rpc_error_code?, error?}`
@@ -876,8 +872,7 @@ Values are those of [§3](#3-budgets), [ipc-protocol §3](ipc-protocol.md#3-p0-l
   `run_code` only: `UnsupportedHost`, `MissingCapability`, `PolicyNotEnforceable`, `IsolationSetupFailed`,
   `VerificationFailed`, `WorkerTerminated`, `CleanupFailed`, `RuntimeError` and `Cancelled`, each with a fixed
   message. `run_code` errors carry no `call_state`.
-- The G tool `run_code` keeps its input schema; its description is "Runs a reviewed fixed script over the allowed
-  tools in a fresh isolated Worker; any other code is refused." G still lists exactly three tools and H none of them.
+- The G tool `run_code` keeps its input schema; its description is the text of §10.4. G still lists exactly three tools and H none of them.
 
 ### 11.10 Lifecycle, stop causes and the run lock
 
@@ -1006,7 +1001,7 @@ This section is the binding contract of the M3 change for synthetic data only: a
 ### 12.1 Scope, precedence and versions
 
 - Precedence: where this section and §10 or §11 differ, this section binds. That covers the settings load, selection and refusals (§12.2), v2 policy (§12.3–§12.5) and the send, receipt, cancellation and publication ordering of §12.9, which applies to both settings versions. Everything else in §10 and §11 stands for v1 unchanged, with its caps, error forms, fixed fixtures and golden vectors. The settings version is independent of the two MCP revisions of §10.9, and neither selects the other.
-- Unchanged by M3: the standalone Mock Broker, the relay and IPC wire contracts, the core's fixture list and validation, the Worker, the synth catalog and executable, the Job, the fixed mode of a profile and the local records format.
+- Unchanged by M3: the standalone Mock Broker, the relay and IPC wire contracts, the core's validation, the Worker, the synth catalog and executable, the Job, the fixed mode of a profile and the local records format.
 - The settings versions are 1, 2 and 3. Versions 1 and 2 need `--profile` and are the legacy forms; version 3 ([§10.2](#102-settings-profiles-and-registration)) takes `--host`. A profile is one trusted mode decision for one Host ([D-13](decisions.md#d-13) item 3); a version 3 start has no profile or expected Host, only the label and the effective mode. Mode, expected Host (versions 1 and 2) and the selected policy are frozen before any stdio is read and never change in a process.
 
 ### 12.2 Settings origin and format selection
@@ -1052,12 +1047,11 @@ This section is the binding contract of the M3 change for synthetic data only: a
 
 | Grant | Server and tool | Complete allowed arguments | Semantic target |
 |---|---|---|---|
-| `run-fixed` | Local G entry `run_code` | The bounded request of §11.9 | Submission to the core for its own fixture validation only |
 | `echo-synthetic` | `synth/echo` | `{"message":"synthetic"}` | One fixed echo value |
 | `echo-found` | `synth/echo` | `{"message":"found"}` | The other fixed echo value |
 | `slow-empty` | `synth/slow` | `{}` | The bounded-delay fixture of §10.6 |
 
-- `run-fixed` is valid only in `user`, either Host list and G profile lists; it is invalid in a server list or an H profile list. Unknown grants, wildcards, aliases, extra fields, duplicate names or items, other servers, executable paths, flags, environment maps, endpoint or redirect fields, authentication material and the reserved discovery ID invalidate the whole file. Identifiers and decoded values compare by exact UTF-8 string equality.
+- `run_code` has no grant; the retired name `run-fixed` is an unknown grant. Unknown grants, wildcards, aliases, extra fields, duplicate names or items, other servers, executable paths, flags, environment maps, endpoint or redirect fields, authentication material and the reserved discovery ID invalidate the whole file. Identifiers and decoded values compare by exact UTF-8 string equality.
 - The four Learn grants of [§13.1](#13-m4-first-change-microsoft-learn-read-only-connection) extend this closed table for a `learn` entry only; they are never valid in a G profile list, and the rules above are otherwise unchanged.
 - The two echo messages match the existing `g-echo` and `g-discover` fixtures. Neither downstream tool addresses a file, remote resource or account. Arbitrary strings, alternate keys and extra members are never accepted. Absent H arguments become the empty object only where M2 already supplies that default; an explicit null is invalid.
 
@@ -1070,9 +1064,9 @@ This section is the binding contract of the M3 change for synthetic data only: a
 ### 12.5 The decision
 
 - One policy function decides on typed operation inputs and an immutable session. The selected profile, Host, mode, protocol context, server binding, connection generation, current request and optional run identity stay inside the Gateway. No permission flag, rule string, SDK metadata or cancellation identity supplied by a peer is an authority.
-- In v2 the effective set is the intersection on **complete grant IDs**: the user list, the selected Host list, the selected profile list and, for downstream grants, the registered server list; then the named tool and its exact arguments and target semantics must match that one tuple. `run-fixed` is local: it has no server layer and exists only in mode G. A session can narrow further (route, budget, termination, invalidation, run state). Intersect before projecting to a server, tool name or schema. Example: a user list that allows only `echo-found` and a Host list that allows only `echo-synthetic` intersect to the empty set although both mention `echo`. An argument cannot restore a missing grant, and a name from one layer is never combined with a target from another.
+- In v2 the effective set is the intersection on **complete grant IDs**: the user list, the selected Host list, the selected profile list and, for downstream grants, the registered server list; then the named tool and its exact arguments and target semantics must match that one tuple. `run_code` has no grant (below). A session can narrow further (route, budget, termination, invalidation, run state). Intersect before projecting to a server, tool name or schema. Example: a user list that allows only `echo-found` and a Host list that allows only `echo-synthetic` intersect to the empty set although both mention `echo`. An argument cannot restore a missing grant, and a name from one layer is never combined with a target from another.
 - The same decision covers admission, startup eligibility, negotiation, simulated authentication, list pages, visibility, definitions, invocation and owned cancellation. Policies are never united across Hosts, sessions, servers, accounts, targets or operations; a denial at any required layer wins. An empty intersection creates no start, no list and no downstream traffic. Read-only annotations, descriptions, a Host permission prompt, a server's claimed name, a previous response and the core's announced pair list add no authority.
-- **Local run grant.** The G entry `run_code` needs `run-fixed` at the user, selected Host and G profile layers. It authorizes only submitting the bounded §11.9 input to the core **for validation**. It cannot permit a server start, discovery, a tool effect or broader code. A well-formed v2 G request without it ends with `AuthorizationDenied` before core creation and has no `run` object. With the grant, or in v1, only the core decides fixture membership: a well-formed in-limit unlisted input reaches one core unchanged and returns `rejected`, `InvalidRequest`, stage `Validated`, with no latch, probe, preparation, Worker or synth effect. The hash allowlist is never copied into the Gateway and local admission is never execution permission. With the grant but no effective downstream grant only the two reserved discovery pairs are announced and no downstream permission exists.
+- **Run entry.** The G entry `run_code` needs no grant: mode G alone permits it, in every settings version, and H has no `run_code`. A well-formed G request (the §11.9 checks) reaches one core start; the core decides admission by §11.1 and the Broker decides each tool call by this one function. It cannot start a server, discover or reach a tool effect by itself: with no effective downstream grant only the two reserved discovery pairs are announced and no downstream permission exists. Downstream grants are the only permissions a script has.
 - **Identity.** The shipped Gateway has no credentials, accounts, tenants or audiences. For tests only, a typed supplier inside the test build binds one principal, tenant, server, audience, tool, operation, target identity and generation together; a distinct server with the same tool name, or a mismatched or missing proof, cannot consume a decision. These labels are closed in-memory values, are excluded from production inputs and shipped builds, and prove the policy contract, not a real server's path, OAuth or account enforcement. An unverifiable real tool stays excluded.
 - **Target.** A simulated target is an immutable identity plus generation. A decision authorizes and consumes the same binding; a changed identity, link, alias, case ambiguity, unexpected destination or unavailable inspection withholds the effect. A lexical match or a later return to the same name never suffices.
 
@@ -1083,13 +1077,13 @@ Each row needs its decision before its effect, and an expected denial alone neve
 | Operation | Required decision before effect | Observable |
 |---|---|---|
 | Registration and profile | Settings load and selection (§12.2), strict settings, profile or Host, mode and hint checks | Refusal before any child, negotiation or tool traffic |
-| Start or reuse synth | At least one effective downstream grant, valid launch binding, live scope and Job | At most one launch per process, no retry after a failure. A run grant alone never starts synth |
+| Start or reuse synth | At least one effective downstream grant, valid launch binding, live scope and Job | At most one launch per process, no retry after a failure. A run alone never starts synth |
 | Negotiate | The startup decision, permitted phase, live deadline and budget | Each attempt is accounted; negotiation never changes policy |
 | Authenticate | No credentials exist; test identities follow §12.5 | No authentication exchange in the shipped Gateway |
 | G public list | Fixed G surface | Exactly the three wrappers of §10.4; listing grants no right to invoke |
 | G search, H list | Effective server before every page, then effective tool and compatible presentation | An empty projection means no start, list or call; no hidden entry, count, cursor or schema |
 | G definition | Authorized pair before metadata lookup, and the same projection at publication | Denied or unknown gives the existing indistinguishable denial, no metadata send on a policy denial |
-| G run entry | Local grant (v2), fixed mode, original input, Job and readiness | Denial gives `AuthorizationDenied` with no core |
+| G run entry | Fixed mode (no grant), original input, Job and readiness | Denial gives `AuthorizationDenied` with no core |
 | Core create, resume, first `run` handoff | The same G permission, run owner, stop and deadline, rechecked at each §12.9 boundary | Creates, resumes, handed-off bytes and waits are counted independently |
 | Announce to core | Unique effective downstream pairs, then the two reserved discovery pairs | No grant IDs or labels on the wire; an announcement is no authority |
 | In-code discovery | Current owned run, reserved pair, same search or definition decision | Existing discovery mapping and accounting of §11.6; unknown reserved names never dispatch |
@@ -1189,8 +1183,8 @@ This section is the binding contract of the first M4 change (m4-learn-readonly):
 | `learn-fetch-int16` | `learn/microsoft_docs_fetch` | `{"url":"https://learn.microsoft.com/en-us/dotnet/api/system.int16.maxvalue?view=net-10.0"}` |
 | `learn-fetch-uint16` | `learn/microsoft_docs_fetch` | `{"url":"https://learn.microsoft.com/en-us/dotnet/api/system.uint16.maxvalue?view=net-10.0"}` |
 
-- Learn grants are valid in `user`, both Host lists, H profile lists and the `learn` server list. They are invalid in a G profile list, and `run-fixed` stays invalid in server and H lists. Version 1 cannot name `learn`, mint a Learn grant or reach the origin. `Grant::call` takes the server ID as well as the tool, so `learn` and `synth` tuples never consume each other's decision.
-- Only H profiles reach Learn. G sees no Learn tool, announces no Learn pair to the core and `run_code` cannot call Learn; the core fixture list, relay, IPC, Worker and images are unchanged. G calling Learn is a later change with its own conformance run. Before any live step the owner attests in ignored evidence that no direct registration of the same server exists in either Host; the Gateway does not read Host settings.
+- Learn grants are valid in `user`, both Host lists, H profile lists and the `learn` server list. They are invalid in a G profile list. Version 1 cannot name `learn`, mint a Learn grant or reach the origin. `Grant::call` takes the server ID as well as the tool, so `learn` and `synth` tuples never consume each other's decision.
+- Only H profiles reach Learn. G sees no Learn tool, announces no Learn pair to the core and `run_code` cannot call Learn; the relay, IPC, Worker and images are unchanged. G calling Learn is a later change with its own conformance run. Before any live step the owner attests in ignored evidence that no direct registration of the same server exists in either Host; the Gateway does not read Host settings.
 
 ### 13.2 Broker
 
