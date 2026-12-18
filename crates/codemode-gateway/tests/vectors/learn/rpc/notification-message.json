@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","method":"notifications/message","params":{"data":"Synthetic notification.","level":"info"}}

@@ -1,0 +1,4 @@
+data: {"id":5,"jsonrpc":"2.0","method":"sampling/createMessage","params":{"maxTokens":1,"messages":[]}}
+
+data: {"id":"@id","jsonrpc":"2.0","result":{"content":[{"text":"Synthetic result text of the fixture.","type":"text"}],"isError":false,"resultType":"complete"}}
+

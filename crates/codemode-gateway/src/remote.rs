@@ -1782,11 +1782,7 @@ mod tests {
             ),
             ("head at its cap", at_cap_head),
             ("error body at its cap", at_cap_error),
-            ("json at its cap", json_reply(&padded_reply(1, LINE_CAP))),
-            (
-                "sse event at its cap",
-                sse_reply(&format!("data: {}\n\n", padded_reply(1, LINE_CAP))),
-            ),
+            // The LINE_CAP-sized JSON and SSE replies are covered whole by the raw-cap test; read size does not change a cap.
         ];
         for (name, reply) in replies {
             let mut seen = Vec::new();
