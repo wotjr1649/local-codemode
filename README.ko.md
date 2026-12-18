@@ -2,32 +2,32 @@
 
 [English](README.md) | [한국어](README.ko.md)
 
-Rust로 개발하는 로컬 Code Mode Gateway다. Claude Code와 Codex에서 기존 MCP 도구를 탐색하고, 모델이 쓴 제한된 JS 코드로 조합해 필요한 결과만 돌려주도록 한다. 생성 코드는 실행마다 새 Worker에서만 돌며, Windows에서는 MXC Native PSEC로 격리하고 관문 검증을 통과한 조합에서만 실행한다.
+Rust로 개발하는 로컬 Code Mode Gateway다. Claude Code와 Codex에서 기존 MCP 도구를 탐색하고, 모델이 쓴 제한된 JS 코드로 조합해 필요한 결과만 돌려주도록 한다. 생성 코드는 실행마다 새 Worker에서만 돌며, Windows에서는 MXC Native PSEC로 격리하며, 필요한 capability나 실행별 관측을 검증할 수 없으면 실행을 거부한다.
 
 ## 현재 상태
 
 - 마감한 change: native-gate(Windows Native 관문), run-code-slice(P0 `run-code`), run-code-fixes(결함 수정과 관문 행 재수집), maint-2026-12(의존성 갱신·재관문 자동화), m2-synthetic-gateway(M2 첫 change: 별도 Cargo workspace의 stdio MCP Gateway `codemode-gateway.exe`, 고정 합성 MCP 서버, G 모드 탐색 도구, H 모드 Broker 직접 도구), m2-run-code(M2 두 번째 change: G 모드의 `run_code`는 검토된 고정 fixture만 `codemode.exe relay`를 거쳐 관문 검증된 새 Worker에서 실행하고, Worker는 Gateway의 Broker 판정을 거쳐 허용된 합성 도구에만 닿는다. 내부 IPC 버전 2, 코드 안 탐색(`tools.search`, `tools.describe`), `get_tool_definition` 결과의 TS 선언, 명시적 콘텐츠 블록(`tools.result`)), m2-followups(M2 후속: 실행 ID 확인, 중계 결과 검증, Worker 이전 run 잠금 해제, 자식 프로세스 핸들 목록 명시, 재관문과 fixture 명령 감독), m2-resource-checks(자원 사용과 증거 품질), m3-authorization(M3 서버 등록·인가 change: 명시적 설정 버전 2(정확한 합성 권한), 두 버전 모두에 대한 설정 출처 증명(이후 설치 시작 재설계에서 제거됨), 고정 `run_code` 진입점의 별도 로컬 권한, N-10의 합성 증거 행. 실제 대상에 대해 아무것도 허용하지 않는다)와 그 시험 전용 증거 보정 여섯 건(m3-pressure-observation, m3-pipe-closure, m3-b4-order, m3-closed-order, m3-p6-teardown, m3-peer-death), gateway-run-loop(Gateway 실행 루프 유지보수: 준비 기한 live-lock 수정, stop과 panic 집계, B-4 보류 시험의 ignore 표시), m4-learn-readonly(첫 M4 change: 고정된 읽기 전용 Microsoft Learn 연결, in-memory fake로만 입증), m4-learn-hardening(Learn 응답 파싱 강화, TLS 설정 시험 보강, held-flush 시험 수정), m4-learn-first-contact(Learn 실제 연결 driver와 tools/list vector 보정. 승인된 1회 실행은 요청 전에 시작 단계에서 거부됨), m4-learn-live-root(live driver의 root를 비공개 fixture 폴더로 옮기고 무네트워크 시작 점검 추가. 승인된 메타데이터 전용 접촉 1회 통과).
-- 있는 것: Rust 1.100.1의 4-crate 코어(protocol·sandbox·worker·cli), rquickjs 기반 Worker JS 런타임, `codemode run-code`용 Mock Broker 인가, 관문 인정표 행 대조, doctor·conformance, Gateway workspace.
+- 있는 것: Rust 1.100.1의 4-crate 코어(protocol·sandbox·worker·cli), rquickjs 기반 Worker JS 런타임, `codemode run-code`용 Mock Broker 인가, 실행 시점 capability 인정, doctor·conformance, Gateway workspace.
 - 없는 것: 메타데이터만 주고받은 한 번의 접촉을 넘어서는 실제 MCP 서버 사용·인증·실제 Broker 연결. Gateway에는 이제 고정된 읽기 전용 출처 하나(Microsoft Learn: `server/discover`, `tools/list`, 정확한 호출 네 가지)에 대한 클라이언트가 들어 있으며, 신뢰 설정 파일의 v2 `learn` 항목을 쓰는 H 모드에서만 닿을 수 있다. 메모리 안의 가짜 서버로 시험했고, 소유자가 승인한 접촉 한 번(격리된 live driver로 `server/discover` 1회와 같은 요청의 `tools/list`, search·fetch 없음)이 통과했다. 그 밖의 실제 사용에는 별도의 소유자 권한이 필요하다. 지금까지 실행된 도구는 합성 도구(Mock Broker 도구와 합성 서버의 도구)뿐이다.
-- 관문 인정표 행은 PC마다 git 제외 위치에 있고, 맞는 행이 없으면 실행을 거부한다(fail-closed). 검사와 한계는 각 change의 로컬 증거 기록(git 제외 `artifacts/<id>/verification.md`)을 따른다.
+- 실행마다 관측할 수 없는 capability는 PC별로 저장한 기록이 아니라 릴리스 바이트에 대한 전체 conformance 실행에서 인정하고, 실행별 관측이 하나라도 실패하면 실행을 거부한다(fail-closed). 검사와 한계는 각 change의 로컬 증거 기록(git 제외 `artifacts/<id>/verification.md`)을 따른다.
 
 ## `run_code`가 실행하는 것
 
-- 검토된 고정 fixture만: 코어가 받은 코드의 SHA-256을 컴파일된 목록(`g-echo`, `g-blocks`, `g-deny`, `g-errors`, `g-discover`, `g-slow`, `throw`)과 대조하고, 그 밖의 텍스트는 Worker가 생기기 전에 `InvalidRequest`로 거부한다. 일반 코드 실행기가 아니며, 범위를 넓히려면 소유자 결정과 재관문이 필요하다.
-- 이 PC와 현재 이미지에 맞는 관문 행이 없으면 목록에 있는 fixture도 `Probed` 단계에서 `MissingCapability`로 거부되고 Worker는 만들어지지 않는다.
+- 검토된 고정 fixture만: 코어가 받은 코드의 SHA-256을 컴파일된 목록(`g-echo`, `g-blocks`, `g-deny`, `g-errors`, `g-discover`, `g-slow`, `throw`)과 대조하고, 그 밖의 텍스트는 Worker가 생기기 전에 `InvalidRequest`로 거부한다. 일반 코드 실행기가 아니며, 범위를 넓히려면 소유자 결정이 필요하다.
+- 필요한 capability가 없으면 목록에 있는 fixture도 `Probed` 단계에서 `MissingCapability`로 거부되고 Worker는 만들어지지 않는다.
 - 실행 하나가 Gateway의 활성 슬롯 하나를 최대 약 26초(준비·실행·회수·점검) 차지한다. 그동안 Host의 다른 도구 호출은 대기열에서 기다리고, 5초 안에 시작하지 못하면 `Busy`를 받는다.
 - 토큰·왕복·지연 이득은 주장하지 않는다. 고정 fixture만 돌리므로 모델이 쓴 코드에 대해서는 아무것도 측정하지 않는다.
 
 ## 운영자 요건과 현재 한계
 
-- Gateway는 Host 앱이 설치 디렉터리에서 시작하는 stdio 서버다. 상태 루트의 설정 파일 `settings.json` 하나만 읽으며 다른 파일을 가리키게 할 수 없다. 상태 루트는 실행 중인 실행 파일의 경로만으로 계산한다: 설치 디렉터리 이름이 `bin`(대소문자 무관)이면 그 부모, 아니면 설치 디렉터리 자신이다. 파일이 없으면 내장 기본값(설정 버전 3: 모드 G, 기록 켜짐)을 쓰고, 읽을 수 없거나 너무 크거나 올바르지 않은 파일은 `codemode-gateway: settings invalid: <사유>` 한 줄을 stderr에 쓰고 시작을 거부하며 그 줄에는 파일의 값이 나오지 않는다. 파일과 위쪽 디렉터리의 소유자·권한·링크는 검사하지 않으며(다른 로컬 계정은 위협 모델 밖) 재시도나 대체 경로도 없다. Gateway는 저장소 없이 설치 디렉터리에서 시작하지만, 이후 재설계 단계가 core의 run 디렉터리를 옮기기 전까지 `run_code`는 어디서나 오류로 끝난다.
+- Gateway는 Host 앱이 설치 디렉터리에서 시작하는 stdio 서버다. 상태 루트의 설정 파일 `settings.json` 하나만 읽으며 다른 파일을 가리키게 할 수 없다. 상태 루트는 실행 중인 실행 파일의 경로만으로 계산한다: 설치 디렉터리 이름이 `bin`(대소문자 무관)이면 그 부모, 아니면 설치 디렉터리 자신이다. 파일이 없으면 내장 기본값(설정 버전 3: 모드 G, 기록 켜짐)을 쓰고, 읽을 수 없거나 너무 크거나 올바르지 않은 파일은 `codemode-gateway: settings invalid: <사유>` 한 줄을 stderr에 쓰고 시작을 거부하며 그 줄에는 파일의 값이 나오지 않는다. 파일과 위쪽 디렉터리의 소유자·권한·링크는 검사하지 않으며(다른 로컬 계정은 위협 모델 밖) 재시도나 대체 경로도 없다. Gateway는 저장소 없이 설치 디렉터리에서 시작한다. 코어와 Worker도 같은 디렉터리에서 실행된다: `codemode-gateway.exe`, `codemode.exe`, `codemode-worker.exe`가 한 `bin` 디렉터리에 나란히 있으면 코어도 같은 상태 루트에 닿으며, 그 루트에는 코어의 run 디렉터리와 잠금(`runs`), conformance 디렉터리(`bits`, `proofs`), 개발자 등록 파일(`mock-broker.json`)이 놓인다. 그 루트가 Worker가 읽을 수 있는 경로와 같거나 그 안에 있으면(`bin` 디렉터리 밖의 설치) 아무것도 만들기 전에 실행을 거부한다.
 - 운영자가 사용자 제어 Host 설정에서 실행 파일, `--host` 값 하나(설정 버전 1·2는 `--profile` 이름 하나), 두 stdio 끝점을 고정한다. `--host` 값, 프로필 이름, 클라이언트 힌트는 호출자를 인증하지 않으며, 같은 사용자로 실행을 제어하는 쪽은 설정된 다른 항목을 고를 수 있다. 프로젝트가 제어하는 실행은 지원하는 배포 형태가 아니다.
 - 설정 버전 3이 기본 형식이다(`mode`, Host별 `hosts.<host>.mode`, `record`, 모두 선택이며 다운스트림 서버는 없음). 설정 버전 1은 고정 합성 카탈로그를 그대로 쓴다. 버전 1·2는 `--profile`이 필요한 이전 형식이며 파일에서 명시적으로 골라야 한다. 버전 2는 버전 1에서 아무것도 물려받지 않고, 버전 1로 되돌아가지도 않으며, 정확한 합성 작업(고정 메시지 둘 중 하나의 `echo`, 인자 없는 `slow`, 고정 `run_code` 진입점)만 허용한다. 버전 2 파일은 대신 고정된 Learn 서버 하나를 등록할 수 있으며, 그 정확한 권한 네 개는 G 프로필 목록에서만 무효다. 출처는 코드에 고정되어 있고 설정이 이름을 지정할 수 없다. 설정과 선택한 프로필은 시작할 때 한 번 읽으며, 바꾸려면 새 프로세스가 필요하다.
-- 한계: 한 번에 활성 요청 하나. 버전 2 연결에서 목록이 바뀌면 그 연결은 프로세스가 끝날 때까지 막힌다. 코드에 고정된 Learn 출처(별도의 소유자 권한이 생기기 전에는 접촉하지 않음) 외의 MCP 서버, 그리고 계정·자격 증명·URL·임의 코드는 받지 않는다. 관문 인정표, 증명되지 않은 N-10 행, Native 장기 사용 보류는 그대로 유지된다. 거부할 때는 PC 고유 경로나 설정 내용 없이 고정된 한 줄만 출력한다.
+- 한계: 한 번에 활성 요청 하나. 버전 2 연결에서 목록이 바뀌면 그 연결은 프로세스가 끝날 때까지 막힌다. 코드에 고정된 Learn 출처(별도의 소유자 권한이 생기기 전에는 접촉하지 않음) 외의 MCP 서버, 그리고 계정·자격 증명·URL·임의 코드는 받지 않는다. 증명되지 않은 N-10 행, Native 장기 사용 보류는 그대로 유지된다. 거부할 때는 PC 고유 경로나 설정 내용 없이 고정된 한 줄만 출력한다.
 
 ## 실행 잠금과 소유자 복구
 
-중계 코어는 Worker 생성을 시도하기 전에 `.local/runs/cleanup-uncertain.relay-<RUN_ID>`에 실행 잠금을 기록한다. 잠금을 쓴 코어만 정리 결과가 `verified`이거나 Sandbox가 백엔드를 호출하지 않았음을 입증한 경우에 잠금을 자동으로 지울 수 있다. Host 종료, 코어 중단, 삭제 실패로 Worker가 시작되지 않아도 잠금이 남을 수 있다. 잠금이 남아 있는 동안 해당 루트의 `run_code`와 `codemode run-code` 요청은 `CleanupFailed`로 거부된다. 남은 잠금은 소유자만 복구할 수 있다.
+중계 코어는 Worker 생성을 시도하기 전에 `<상태 루트>\runs\cleanup-uncertain.relay-<RUN_ID>`에 실행 잠금을 기록한다. 잠금을 쓴 코어만 정리 결과가 `verified`이거나 Sandbox가 백엔드를 호출하지 않았음을 입증한 경우에 잠금을 자동으로 지울 수 있고, 이후의 코어도 시작할 때 소유 프로세스가 끝났고 run 디렉터리가 없는 잠금은 지운다. Host 종료, 코어 중단, 삭제 실패로 Worker가 시작되지 않아도 잠금이 남을 수 있다. 소유 프로세스가 아직 실행 중인 잠금은 막지 않는다. 소유 프로세스가 끝난 잠금은 run 디렉터리가 남아 있는 동안 해당 루트의 `run_code`와 `codemode run-code` 요청을 `CleanupFailed`로 거부하게 하며, 소유 여부를 증명할 수 없는 잠금도 마찬가지다. 다른 `cleanup-uncertain*` 잠금은 소유자가 지울 때까지 계속 막는다. 남은 잠금은 소유자만 복구할 수 있다.
 
 1. 이 루트에서 Gateway를 사용하는 Host 세션을 종료한다. 해당 루트에서 `codemode` 명령을 새로 실행하지 않는다. 루트에서 `tether --list .`를 실행하고 프로세스 목록도 살펴 이 루트의 `codemode` 및 `codemode-gateway` 프로세스가 남아 있는지 확인한다.
 2. `codemode doctor --json`을 실행한다. 소유 프로세스가 실행 중이면 `live`, 조회에 성공해 종료를 확인했으면 `ended`, 그 밖의 경우에는 `unproven`으로 표시된다. 실행 ID가 정확히 32자리 소문자 16진수가 아니면 항상 `unproven`이다. 이 명령은 잠금을 지우지 않는다.
@@ -51,11 +51,10 @@ Rust로 개발하는 로컬 Code Mode Gateway다. Claude Code와 Codex에서 기
 | [product](docs/specs/product.md) | 목표·비목표·단계·MCP 버전 원칙·보류 조건·가치 측정·개발 운영 |
 | [workspace](docs/specs/workspace.md) | Rust 패키지·빌드·Git·Host 지침 연결 |
 | [ipc-protocol](docs/specs/ipc-protocol.md) | IPC v2·실행 상태·P0 상한·오류 계약 |
-| [native-gate](docs/specs/native-gate.md) | Windows Native 관문: 지원 조건·관문 인정표 행·Host 강등·Worker 격리·남은 위험 |
+| [native-gate](docs/specs/native-gate.md) | Windows Native 관문: 지원 조건·실행 시점 capability 인정·Host 강등·Worker 격리·상태 루트와 잠금·남은 위험 |
 | [conformance](docs/specs/conformance.md) | Native conformance case·명령(C-nn)·판정·N-08 관측기·회귀 규칙·합성 N-10 증거 행·Learn 행렬(§9) |
 | [run-code](docs/specs/run-code.md) | `run-code`·`relay` 실행 경로·Worker JS 표면·Mock Broker 인가·Host 중계·고정 fixture와 중계 fixture 기대·알려진 한계 |
 | [gateway](docs/specs/gateway.md) | Gateway·Broker 설계 입력(실행 권한 없음, §10과 §11은 두 M2 change의 구속 계약이며 §11은 `run_code` 중계, §12는 M3의 합성 정확 인가 계약, §13은 M4 첫 change의 고정 읽기 전용 Learn 연결): 실행 모드 G/H/X·인가·예산·단계별 MCP 기능·관문 N-10–N-12·Host 지원표 |
-| [regate](docs/specs/regate.md) | 재관문 절차·`scripts/regate.ps1` 단계·행 초안 규칙·드라이브 변경 시험 |
 | [decisions](docs/specs/decisions.md) | 사용자 설계 결정 D-1–D-16 |
 
 현재 change는 요청이나 브랜치가 가리키는 `docs/changes/<id>/` 폴더다. 끝난 change는 `docs/changes/archive/<id>/`로 옮겨 intent·spec·plan만 이력으로 남고, 종료 요약은 Git 이력에 있다.

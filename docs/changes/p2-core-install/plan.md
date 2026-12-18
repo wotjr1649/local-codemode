@@ -3,7 +3,7 @@ Status: draft
 
 ## Goal
 
-Land [spec](spec.md) items K1–K13 on a build branch in small steps, each with its own check, then run the owner-approved Native list on this PC. Intent: [intent](intent.md). The proposals P2-1 to P2-11 and the AGENTS.md edit are owner-approved 2026-12-18.
+Land [spec](spec.md) items K1–K14 on a build branch in small steps, each with its own check, then run the owner-approved Native list on this PC. Intent: [intent](intent.md). The proposals P2-1 to P2-11 and the AGENTS.md edit are owner-approved 2026-12-18.
 
 ## Files and order
 
@@ -19,7 +19,7 @@ Line numbers are hints; the build verifies them. Search first, then edit: `rg -n
    Check: `cargo test --locked -p codemode-cli --bins`.
 5. **doctor (K9).** `doctor.rs`: remove the row, hashes, `staleGateRow` and `subtreeRecheck` (`Recheck`, `recheck`, `stale_verdict` and their tests); add `stateRoot`, `stateRootOk`, `denyScan` (with `reparse` and the `TooLarge`/`Unreadable` mapping) and the drive-kind check; verdict order. Tests `host_support_rows`, `report_members`.
    Check: `cargo test --locked -p codemode-cli --bins`.
-6. **Conformance harness (K10).** `conformance.rs`: remove the `row` object, `gate_table_sha256`, B-05 recheck, stale fields, `ROW_EXCEPTIONS` and their rows; keep `same_images`. `tests/native_conformance.rs`: `RELEASE` points at the staged `bin` copy (`.local/native/bin/codemode.exe`), `MANIFEST` stays; still ignored.
+6. **Conformance harness (K10).** `conformance.rs`: remove the `row` object, `gate_table_sha256`, B-05 recheck, stale fields, `ROW_EXCEPTIONS` and their rows; keep `same_images`. K14 (owner 2026-12-18): compiled tables of controls (`FILE_CONTROLS`), residuals (`RESIDUALS`) and excluded sub-items replace the removed exception code; the report gains the always-printed `residual` field; the excluded reap and injection sub-items move from the blocked list to `limitations`. `tests/native_conformance.rs`: `RELEASE` points at the staged `bin` copy (`.local/native/bin/codemode.exe`), `MANIFEST` stays; still ignored.
    Check: `cargo test --locked -p codemode-cli --bins`; `cargo test --locked -p codemode-cli --test native_conformance --no-run`.
 6a. **Snapshot aid (K12).** `crates/codemode-cli/tests/fixtures/residue-snapshot.ps1` takes `-StateRoot PATH` and reads the SDDL of `PATH`, `PATH\runs`, `PATH\bin`, `PATH\bin\codemode.exe` and `PATH\bin\codemode-worker.exe` and the names under `PATH\runs`, instead of the fixed repository paths; `-Out` stays under the repository `.local`. `native_g.rs` passes its `Install` root. The script gets the conformance §2 static review again before V4.
    Check: a parse check and a run against a synthetic empty root under `.local` (no product process).
@@ -65,8 +65,8 @@ Expected: each exits 0; every `test result` line shows 0 failed; the ignored cou
 - **V2 Recheck this PC's support conditions (read only, no Worker).** `tether --timeout 60 -- <staged>\codemode.exe doctor --json`. Expect exit 0, `verdict` `Ready`, `host.supported` true, `stateRootOk` true, `denyScan.ok` true, every drive kind in the compiled set, no lock name. Record `denyScan.took_ms` and `denyScan.reparse` in the private evidence (the scan time on the P2 build, and whether this PC has any reparse entry). Anything else stops the list; V3–V8 are BLOCKED, never PASS. The evidence record keeps `stateRootOk` and `took_ms`, never `stateRoot`.
 - **V3 Layout refusal (no Worker).** Copy the two images to `<repo>\.local\native-flat\` (not named `bin`) and run `run-code` with the `echo` fixture. Expect `PolicyNotEnforceable` at `Prepared`, no `runs` directory, lock or file created, no Worker process. Then remove `native-flat`.
 - **V4 Synthetic smoke Worker.** `tether --timeout 60 -- <staged>\codemode.exe conformance --case smoke --manifest .local/config/native-fixtures.json`, the first Native creation, with `residue-snapshot.ps1 -StateRoot <repo>\.local\native` before and after. Expect exit 0, verdict `matched`, Ready observations all true, reclamation `verified`, the snapshots equal.
-- **V5 Named cases, in the conformance §3 order, snapshots before and after each:** `file-canary` (the per-run list, the `ro` junction and hard-link rows; it does not show a denied reparse entry), `ipc-handles`, `cancel-timeout` (`--timeout 180`), `crash`, `concurrent-isolation` (two Workers, cross-open refused). Expect each `matched` under the unchanged conformance §4 rules, reclamation `verified`, no residue.
-- **V6 Locks and lifecycle.** `child-deny-launcher-exit` (leaves its lock by design; the owner reviews and clears it), then `lifecycle-fault` (`--timeout 420`; only after the lock is cleared and the snapshots are clean; its by-design last-sample residue is cleaned by the next start's orphan cleanup, shown here on a real directory). Expect the conformance §4 results for both.
+- **V5 Named cases, in the conformance §3 order, snapshots before and after each:** `file-canary` (the per-run list, the `ro` junction and hard-link rows; it does not show a denied reparse entry), `ipc-handles`, `cancel-timeout` (`--timeout 180`), `crash`, `concurrent-isolation` (two Workers, cross-open refused). Expect every case `matched` under the K14 classification (the N-02 controls allowed, every assertion denied), with residual items listed in `residual` (for example `ac-open-pipe` in `ipc-handles`), reclamation `verified`, no residue.
+- **V6 Locks and lifecycle.** `child-deny-launcher-exit` (leaves its lock by design; the owner reviews and clears it), then `lifecycle-fault` (`--timeout 420`; only after the lock is cleared and the snapshots are clean; its by-design last-sample residue is cleaned by the next start's orphan cleanup, shown here on a real directory). Expect each `matched` under K14, with the reap and the injection sub-items listed in `limitations`, not as blocked.
 - **V7 One `run-code` run.** `echo` with `<root>\mock-broker.json` permitting only `mock/echo`, its SHA-256 recorded first. Expect `completed`, cleanup `verified`.
 - **V8 Gateway end to end from the installed layout.** The staged Gateway, core and Worker in one `bin`; `cargo test --locked @gw --release --test native_g -- --ignored --exact fixed_fixtures_end_to_end` and the adapted `relay_exe` lock cases that create a Worker. Expect the fixture results of gateway §11, cleanup `verified`, no residue, and an ended planted lock with no directory released at the next run.
 - **V9 Record.** Each step PASS, FAIL, BLOCKED or NOT_RUN in the ignored `artifacts/p2-core-install/verification.md` with redacted summaries and hashes; the plan never holds results.
@@ -77,6 +77,7 @@ None: the repository has no workflow. The required checks are the commands above
 
 ## Risks
 
+- Named residuals (K14): service-mediated requests through WinHTTP PAC and WebDAV (native-gate §8 (7); the class MXC #1666 and #1930 describe) and an OS or third-party named pipe open to ALL APPLICATION PACKAGES (`ac-open-pipe`). A `matched` case with a residual item says nothing about those routes: the observation is listed, never counted as evidence that the route or the pipe is closed.
 - Removing the row removes the per-run token-set equality, the drive-type set and the image-hash checks; decision 5 accepts this. The fixed token allow lists, the per-run observations, the compiled drive-kind set (P2-11) and the per-release full conformance (P5) are the replacement. Until P5 the evidence is this PC's V-list only.
 - The per-run scan is unmeasured on ordinary PCs (named limit); V2 measures it on this PC with the P2 build. If it does not fit the 10 s window, runs refuse (fail closed) and the owner picks a remedy before release.
 - Named limit: whether PSEC enforces, refuses or follows a denied entry that is a link is shown by no P2 case. A reparse entry that is not a link is denied too, so a Worker-loaded file with such a tag stops the Worker on that PC (fail closed); V2's `reparse` count shows this PC.
@@ -98,7 +99,7 @@ Ignored locations of the [workspace contract](../../specs/workspace.md): redacte
 
 ## Decided
 
-Owner (2026-12-18): the P2 row and decisions 1, 2, 5, 10 and 11 of plugin-redesign as restated in the spec; P2-1 to P2-11 with the reviewer's adjustments; the AGENTS.md table-row edit as part of this change; the Native list, to run after the build and the review in plan order.
+Owner (2026-12-18): conformance verdicts from documented semantics (K14: assertion, control, residual, excluded by design); the P2 row and decisions 1, 2, 5, 10 and 11 of plugin-redesign as restated in the spec; P2-1 to P2-11 with the reviewer's adjustments; the AGENTS.md table-row edit as part of this change; the Native list, to run after the build and the review in plan order.
 
 ## Rejected alternatives
 
@@ -108,6 +109,7 @@ Owner (2026-12-18): the P2 row and decisions 1, 2, 5, 10 and 11 of plugin-redesi
 - A per-Gateway-session cache of the scan: new state and a stale-cache hazard; only if V2 shows the scan does not fit.
 - Recording the AppContainer SID in the main lock to re-check and release it automatically: a new lock format and more code; later phase (P2-7).
 - A shared crate for the root rule across the two workspaces: a new crate for six lines; both keep a test table.
+- Keeping the row-gated exception rules as a compiled list that excuses failing sub-items: an exception that excuses a failure is evidence for nothing; controls, residuals and exclusions are classified up front instead (K14).
 - Keeping `regate.ps1` with its row steps removed: mostly dead steps; P5 writes the release procedure (P2-9).
 - Accepting untested drive kinds as a named residual risk instead of the compiled set: runs would proceed where root denial was never verified (P2-11).
 - Running the seven fixtures and the elevated `echo` in P2: P2 changes only the registration path and the start-time lock decision, both covered by unit rows and V7; demotion is unchanged and the elevated check moves to P5.
