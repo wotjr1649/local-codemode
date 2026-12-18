@@ -50,7 +50,10 @@ pub fn raw(
     registration: Registration,
     launch: Launch,
 ) -> Session {
-    let principal = Principal { mode, host };
+    let principal = Principal {
+        mode,
+        host: Some(host),
+    };
     let ds = Arc::new(Downstream::new(
         registration.clone(),
         principal,

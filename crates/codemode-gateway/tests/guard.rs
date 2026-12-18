@@ -1468,7 +1468,7 @@ async fn malformed_list_at_the_route_then_a_valid_list() {
     });
     let principal = Principal {
         mode: Mode::H,
-        host: Host::ClaudeCode,
+        host: Some(Host::ClaudeCode),
     };
     let ds = Arc::new(Downstream::new(
         registration.clone(),

@@ -665,14 +665,14 @@ mod tests {
         }
         let profile = Profile {
             mode,
-            host: Host::Codex,
+            host: Some(Host::Codex),
             record: false,
         };
         (
             Registration::selected_for(LEARN_ID, "t", profile, set),
             Principal {
                 mode,
-                host: Host::Codex,
+                host: Some(Host::Codex),
             },
         )
     }

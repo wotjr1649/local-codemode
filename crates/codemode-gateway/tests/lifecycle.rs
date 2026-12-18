@@ -3,7 +3,7 @@
 //! process and removes its root. The Job failure path runs in-process through the Job provider seam.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
@@ -30,10 +30,12 @@ const SETTINGS: &str = r#"{"version":1,"profiles":{"cc-h":{"mode":"H","host":"cl
 const EXIT_LIMIT: Duration = Duration::from_secs(5);
 const SYNTH_GONE: Duration = Duration::from_secs(6);
 
-use codemode_gateway::spawn::HoldDirectory;
 #[path = "support/private_root.rs"]
 mod private_root;
 use private_root::PrivateRoot;
+#[path = "support/install.rs"]
+mod install;
+use install::Install;
 #[path = "support/bounded.rs"]
 mod bounded;
 use bounded::ChildOwner;
@@ -65,7 +67,7 @@ fn pwsh_script(modules: &[&str], body: &str) -> String {
     script
 }
 
-/// A disposable root holding Cargo.toml, .local/config/gateway.json and both executables.
+/// A disposable installation: the root is the state root, with `settings.json` and `bin\` holding both executables.
 struct Root {
     root: PrivateRoot,
     dir: PathBuf,
@@ -73,22 +75,9 @@ struct Root {
 
 impl Root {
     fn new(case: &str) -> Self {
-        let gateway = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/gateway");
-        let built_synth = gateway.join("x86_64-pc-windows-msvc/debug").join(SYNTH_EXE);
-        assert!(built_synth.is_file(), "build the workspace first");
-        let root = PrivateRoot::new(case);
-        let dir = root.join(r"target\gateway\x86_64-pc-windows-msvc\debug");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::create_dir_all(root.join(r".local\config")).unwrap();
-        std::fs::write(root.join("Cargo.toml"), "").unwrap();
-        std::fs::write(root.join(r".local\config\gateway.json"), SETTINGS).unwrap();
-        Settings::load(&root).expect("private settings proof");
-        std::fs::copy(
-            env!("CARGO_BIN_EXE_codemode-gateway"),
-            dir.join(GATEWAY_EXE),
-        )
-        .unwrap();
-        std::fs::copy(&built_synth, dir.join(SYNTH_EXE)).unwrap();
+        let Install { root, bin: dir } = Install::new(case);
+        std::fs::write(root.join("settings.json"), SETTINGS).unwrap();
+        Settings::load(&root).expect("private settings");
         Self { root, dir }
     }
 
@@ -393,8 +382,8 @@ fn gateway_killed_while_synth_runs() {
 #[test]
 fn record_failures_print_one_line_and_a_later_version_recovers() {
     let root = Root::new("lc-record-recovers");
-    // .local\gateway is a regular file, so every version fails until it is removed.
-    let runs = root.root.join(r".local\gateway");
+    // records is a regular file, so every version fails until it is removed.
+    let runs = root.root.join("records");
     std::fs::write(&runs, "x").unwrap();
     let mut gw = Gw::serve(&root);
     let stderr = gw.child.stderr.take().unwrap();

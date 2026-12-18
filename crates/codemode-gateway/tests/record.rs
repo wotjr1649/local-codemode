@@ -7,8 +7,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use codemode_gateway::record::{
     Code, CodeCounts, HostCategory, JobResult, Method, MethodCounts, Record, RecordError, Revision,
-    WRITE_FAILED_LINE, Writer, client_version, failure_line, read, records_dir, valid_version,
-    write_at,
+    WRITE_FAILED_LINE, Writer, client_version, failure_line, prune, read, records_dir,
+    valid_version, write_at,
 };
 use codemode_gateway::settings::Mode;
 use codemode_gateway::start::HintResult;
@@ -28,7 +28,7 @@ impl TestRoot {
         );
         let p = base.join(case);
         let _ = fs::remove_dir_all(&p);
-        fs::create_dir_all(p.join(".local")).unwrap();
+        fs::create_dir_all(&p).unwrap();
         TestRoot(p)
     }
     fn runs(&self) -> PathBuf {
@@ -281,59 +281,30 @@ fn strict_reader_rejects_schema_deviations() {
 }
 
 #[test]
-fn records_go_to_the_new_location_and_the_old_one_is_left_alone() {
+fn records_go_to_the_records_directory_of_the_state_root() {
     let t = TestRoot::new("record-location");
-    let legacy = t.0.join(".local").join("runs").join("gateway");
-    fs::create_dir_all(&legacy).unwrap();
-    fs::write(legacy.join("20990101T000000000Z-1.json"), "planted").unwrap();
     let p = write_at(&t.0, &base(), at(1), 1).unwrap();
-    assert_eq!(
-        p.parent().unwrap(),
-        t.0.join(".local").join("gateway").join("records")
-    );
-    assert_eq!(fs::read_dir(&legacy).unwrap().count(), 1);
-    assert_eq!(
-        fs::read(legacy.join("20990101T000000000Z-1.json")).unwrap(),
-        b"planted"
-    );
-
-    // A root without the old directory gets none.
-    let t = TestRoot::new("record-location-fresh");
-    write_at(&t.0, &base(), at(1), 1).unwrap();
-    assert!(!t.0.join(".local").join("runs").exists());
+    assert_eq!(p.parent().unwrap(), t.0.join("records"));
+    assert_eq!(p.parent().unwrap(), t.runs());
+    // Nothing else is created in the root.
+    assert_eq!(fs::read_dir(&t.0).unwrap().count(), 1);
 }
 
 #[test]
 fn write_failures_return_an_error_and_leave_nothing() {
-    // .local/gateway is a regular file.
-    let t = TestRoot::new("record-fail-file");
-    fs::write(t.0.join(".local").join("gateway"), "x").unwrap();
-    assert_eq!(write_at(&t.0, &base(), at(1), 1), Err(RecordError::Io));
-
-    // .local/gateway/records is a regular file.
+    // records is a regular file.
     let t = TestRoot::new("record-fail-records-file");
-    fs::create_dir_all(t.0.join(".local").join("gateway")).unwrap();
-    fs::write(t.0.join(".local").join("gateway").join("records"), "x").unwrap();
+    fs::write(t.0.join("records"), "x").unwrap();
     assert_eq!(write_at(&t.0, &base(), at(1), 1), Err(RecordError::Io));
 
-    // .local/gateway/records is a junction: refused, and nothing is written through it.
+    // records is a junction: refused, and nothing is written through it.
     let t = TestRoot::new("record-fail-records-junction");
     let real = t.0.join("real");
     fs::create_dir_all(&real).unwrap();
-    fs::create_dir_all(t.0.join(".local").join("gateway")).unwrap();
-    junction(&t.0.join(".local").join("gateway").join("records"), &real);
+    junction(&t.0.join("records"), &real);
     assert_eq!(write_at(&t.0, &base(), at(1), 1), Err(RecordError::Link));
     assert_eq!(fs::read_dir(&real).unwrap().count(), 0);
-    fs::remove_dir(t.0.join(".local").join("gateway").join("records")).unwrap();
-
-    // .local/gateway is a junction (reparse point): refused, and nothing is written through it.
-    let t = TestRoot::new("record-fail-junction");
-    let real = t.0.join("real");
-    fs::create_dir_all(&real).unwrap();
-    junction(&t.0.join(".local").join("gateway"), &real);
-    assert_eq!(write_at(&t.0, &base(), at(1), 1), Err(RecordError::Link));
-    assert_eq!(fs::read_dir(&real).unwrap().count(), 0);
-    fs::remove_dir(t.0.join(".local").join("gateway")).unwrap();
+    fs::remove_dir(t.0.join("records")).unwrap();
 
     // The same name twice is refused, and the first file is kept.
     let t = TestRoot::new("record-fail-twice");
@@ -483,4 +454,74 @@ fn a_failure_after_the_writer_created_its_temporary_file_removes_only_that_file(
     assert_eq!(w.publish_at(&r, at(3)).unwrap(), p);
     assert_eq!(read(&p), Some(r));
     assert_eq!(fs::read_dir(t.runs()).unwrap().count(), 1);
+}
+
+#[test]
+fn prune_keeps_the_newest_100() {
+    let t = TestRoot::new("record-prune");
+    let dir = t.runs();
+    // Missing directory: nothing happens.
+    prune(&dir);
+    assert!(!dir.exists());
+    fs::create_dir_all(&dir).unwrap();
+    let name = |i: u64| {
+        format!(
+            "19700101T{:02}{:02}{:02}000Z-{i}.json",
+            i / 3600,
+            i / 60 % 60,
+            i % 60
+        )
+    };
+    for i in 1..=105 {
+        fs::write(dir.join(name(i)), "x").unwrap();
+    }
+    // Temporary files of an old and of a kept name, other names, a record-named directory and a link.
+    fs::write(dir.join(format!("{}.tmp", name(2))), "x").unwrap();
+    fs::write(dir.join(format!("{}.tmp", name(105))), "x").unwrap();
+    let others = [
+        "notes.txt",
+        "20700101T000000000Z-1.json.bak",
+        "X20700101T000000000Z-1.json",
+    ];
+    for other in others {
+        fs::write(dir.join(other), "x").unwrap();
+    }
+    let elsewhere = t.0.join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    fs::write(elsewhere.join("keep.txt"), "x").unwrap();
+    let linked = dir.join("19690101T000000000Z-1.json");
+    junction(&linked, &elsewhere);
+    let sub = dir.join("19680101T000000000Z-1.json");
+    fs::create_dir(&sub).unwrap();
+
+    prune(&dir);
+    let left: Vec<String> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    // The 100 newest names (6..=105) and the newest name's temporary file remain; 1..=5 and the tmp of 2 are gone.
+    for i in 1..=105 {
+        assert_eq!(left.contains(&name(i)), i > 5, "{i}");
+    }
+    assert!(!left.contains(&format!("{}.tmp", name(2))));
+    assert!(left.contains(&format!("{}.tmp", name(105))));
+    for other in others {
+        assert!(left.contains(&other.to_owned()), "{other}");
+    }
+    assert!(linked.exists() && sub.exists() && elsewhere.join("keep.txt").exists());
+    // A second sweep changes nothing.
+    prune(&dir);
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), left.len());
+    // A records path that is a link is not entered.
+    let other = t.0.join("other-root");
+    fs::create_dir_all(&other).unwrap();
+    for i in 1..=101 {
+        fs::write(other.join(name(i)), "x").unwrap();
+    }
+    let via = t.0.join("via");
+    junction(&via, &other);
+    prune(&via);
+    assert_eq!(fs::read_dir(&other).unwrap().count(), 101);
+    fs::remove_dir(&linked).unwrap();
+    fs::remove_dir(&via).unwrap();
 }

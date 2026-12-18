@@ -13,7 +13,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use codemode_gateway::record::{self, Record};
-use codemode_gateway::run::core_path;
+use codemode_gateway::run::CORE_EXE;
 use codemode_gateway::start::HINT_VAR;
 use serde_json::{Value, json};
 
@@ -22,6 +22,22 @@ const PROFILE: &str = "native-g";
 const REC_PROFILE: &str = "native-g-rec";
 const RUN_LOCK: &str = "cleanup-uncertain.relay-";
 const MAIN_LOCK: &str = "cleanup-uncertain";
+
+/// The state root of the Cargo-built Gateway: its own directory (not named `bin`), where its `settings.json` and
+/// `records\` are. The real core still derives the repository root from its own path until P2.
+fn state_root() -> PathBuf {
+    Path::new(env!("CARGO_BIN_EXE_codemode-gateway"))
+        .parent()
+        .unwrap()
+        .to_path_buf()
+}
+
+/// The Release core Cargo built, at the repository's own target directory.
+fn built_core() -> PathBuf {
+    repo_root()
+        .join(r"target\x86_64-pc-windows-msvc\release")
+        .join(CORE_EXE)
+}
 
 fn repo_root() -> PathBuf {
     let root = std::fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")).unwrap();
@@ -332,7 +348,7 @@ fn list_names(dir: &Path) -> std::io::Result<BTreeSet<String>> {
 /// The record directory's names before a record-writing Gateway starts; a directory not created yet is empty, any
 /// other failure is blocked.
 fn record_names_before() -> BTreeSet<String> {
-    match list_names(&record::records_dir(&repo_root())) {
+    match list_names(&record::records_dir(&state_root())) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeSet::new(),
         r => r.expect("blocked: the records directory could not be listed"),
     }
@@ -358,7 +374,7 @@ fn pick_new(
 
 /// R15: the record the closed Gateway `pid` published as a new file; anything unproven is blocked.
 fn record_of(pid: u32, before: &BTreeSet<String>) -> Record {
-    let dir = record::records_dir(&repo_root());
+    let dir = record::records_dir(&state_root());
     let after = list_names(&dir).expect("blocked: the records directory could not be listed");
     let name = pick_new(before, &after, pid).unwrap_or_else(|e| panic!("blocked: {e}"));
     record::read(&dir.join(name)).expect("blocked: the record file could not be read")
@@ -929,7 +945,7 @@ fn kill_sample(n: u32, how: Kill) {
     let mut fresh = gateway();
     let r = fresh.run(&fixture("relay", "g-echo"));
     fresh.close(Duration::from_secs(5));
-    let echo = Command::new(core_path(&repo_root()))
+    let echo = Command::new(built_core())
         .args(["run-code", "--code"])
         .arg(repo_root().join("crates/codemode-cli/tests/fixtures/run-code/echo.js"))
         .stdin(Stdio::null())

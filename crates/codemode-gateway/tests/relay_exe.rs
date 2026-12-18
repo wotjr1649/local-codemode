@@ -9,12 +9,17 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use codemode_gateway::downstream::SYNTH_EXE;
 use codemode_gateway::run::{CORE_EXE, core_path};
 use codemode_gateway::start::HINT_VAR;
 use serde_json::{Value, json};
 
-const GATEWAY_EXE: &str = "codemode-gateway.exe";
+#[path = "support/private_root.rs"]
+mod private_root;
+use private_root::PrivateRoot;
+#[path = "support/install.rs"]
+mod install;
+use install::Install;
+
 const SETTINGS: &str = r#"{"version":1,"profiles":{"cc-g":{"mode":"G","host":"claude-code","record":false}},"servers":[{"server_id":"synth","allow":["echo"]}]}"#;
 const RUN: &str = "0123456789abcdef0123456789abcdef";
 
@@ -118,37 +123,25 @@ fn codemode(result: &Value) -> &Value {
     &result["structuredContent"]["codemode"]
 }
 
-/// target/gateway/test-roots/<case>/ holding Cargo.toml, .local/config/gateway.json, the Gateway and synth copies at
-/// the Gateway layout and the Release core at its R2 path.
-fn test_root(case: &str) -> (PathBuf, PathBuf) {
-    let repo = repo_root();
-    let built_synth = repo
-        .join("target/gateway/x86_64-pc-windows-msvc/debug")
-        .join(SYNTH_EXE);
-    let built_core = core_path(&repo);
-    assert!(
-        built_synth.is_file() && built_core.is_file(),
-        "build synth and the Release core first"
-    );
-    let root = repo.join("target/gateway/test-roots").join(case);
-    let _ = std::fs::remove_dir_all(&root);
-    let dir = root.join(r"target\gateway\x86_64-pc-windows-msvc\debug");
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::create_dir_all(root.join(r".local\config")).unwrap();
-    std::fs::create_dir_all(root.join(r".local\runs")).unwrap();
-    std::fs::write(root.join("Cargo.toml"), "").unwrap();
-    std::fs::write(root.join(r".local\config\gateway.json"), SETTINGS).unwrap();
-    std::fs::copy(
-        env!("CARGO_BIN_EXE_codemode-gateway"),
-        dir.join(GATEWAY_EXE),
-    )
-    .unwrap();
-    std::fs::copy(&built_synth, dir.join(SYNTH_EXE)).unwrap();
-    let core = core_path(&root);
-    std::fs::create_dir_all(core.parent().unwrap()).unwrap();
+/// The Release core Cargo built, at the repository's own target directory.
+fn built_core() -> PathBuf {
+    repo_root()
+        .join(r"target\x86_64-pc-windows-msvc\release")
+        .join(CORE_EXE)
+}
+
+/// An `Install` holding the synthetic settings and the Release core copied next to the Gateway; returns it with the
+/// Gateway copy's path. The real core still derives the repository root from its own path until P2.
+fn test_root(case: &str) -> (Install, PathBuf) {
+    let built_core = built_core();
+    assert!(built_core.is_file(), "build the Release core first");
+    let install = Install::new(case);
+    install.write_settings(SETTINGS);
+    let core = core_path(&install.bin);
     std::fs::copy(&built_core, &core).unwrap();
     assert!(core.ends_with(CORE_EXE));
-    (root, dir.join(GATEWAY_EXE))
+    let gateway = install.gateway();
+    (install, gateway)
 }
 
 /// AC-3: hello and run between the executables; a non-fixture is the core's `rejected` result with no call.
@@ -168,7 +161,7 @@ fn handshake_between_executables() {
     assert_eq!(run["error"]["stage"], "Validated");
     assert_eq!(run["calls"], json!([]));
     gw.close(Duration::from_secs(5));
-    std::fs::remove_dir_all(root).unwrap();
+    drop(root);
 }
 
 /// AC-13: a planted run lock (a synthetic ended owner) refuses a fresh Gateway `run_code` and `codemode run-code`
@@ -177,7 +170,9 @@ fn handshake_between_executables() {
 #[ignore = "starts the real core executable; owner instruction only (m2-run-code AC-13)"]
 fn run_lock_refuses_after_restart() {
     let (root, gateway) = test_root("relay-exe-run-lock");
-    let lock = root.join(format!(r".local\runs\cleanup-uncertain.relay-{RUN}"));
+    let runs = root.root.join("runs");
+    std::fs::create_dir_all(&runs).unwrap();
+    let lock = runs.join(format!("cleanup-uncertain.relay-{RUN}"));
     std::fs::write(&lock, format!("{RUN}\tUnknown\t1\t4294967294\t1\n")).unwrap();
     for _ in 0..2 {
         let mut gw = Gw::start(&gateway, "cc-g");
@@ -187,7 +182,7 @@ fn run_lock_refuses_after_restart() {
         gw.close(Duration::from_secs(5));
     }
     let echo = repo_root().join("crates/codemode-cli/tests/fixtures/run-code/echo.js");
-    let out = Command::new(core_path(&root))
+    let out = Command::new(core_path(&root.bin))
         .args(["run-code", "--code"])
         .arg(echo)
         .stdin(Stdio::null())
@@ -196,5 +191,4 @@ fn run_lock_refuses_after_restart() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stdout).contains("CleanupFailed"));
     assert!(lock.is_file(), "only the owner removes a run lock");
-    std::fs::remove_dir_all(root).unwrap();
 }

@@ -33,502 +33,9 @@ use windows::Win32::System::Threading::{
 };
 use windows::core::{PCWSTR, PWSTR};
 
-// M3 R1/R5. The only unsafe code for object provenance lives next to the child-start
-// calls. All native data stays local and transient, including file IDs and SIDs.
-use std::fs::File;
-use std::os::windows::fs::OpenOptionsExt;
-use std::path::{Component, PathBuf, Prefix};
-use windows::Win32::Foundation::{
-    ERROR_SUCCESS, GENERIC_EXECUTE, GENERIC_READ, GetHandleInformation, HLOCAL, LocalFree,
-};
-use windows::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
-use windows::Win32::Security::{
-    ACCESS_ALLOWED_ACE, ACL, ACL_SIZE_INFORMATION, AclSizeInformation, DACL_SECURITY_INFORMATION,
-    GetAce, GetAclInformation, GetLengthSid, GetTokenInformation, INHERIT_ONLY_ACE, IsValidAcl,
-    IsValidSecurityDescriptor, IsValidSid, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
-    SECURITY_MAX_SID_SIZE, TOKEN_QUERY, TOKEN_USER, TokenUser,
-};
-use windows::Win32::Storage::FileSystem::{
-    FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_EXECUTE,
-    FILE_GENERIC_READ, FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FILE_STANDARD_INFO, FILE_TRAVERSE, FILE_TYPE_DISK, FILE_WRITE_DATA,
-    FileBasicInfo, FileIdInfo, FileStandardInfo, GetDriveTypeW, GetFileInformationByHandleEx,
-    GetFileType, GetFinalPathNameByHandleW, GetVolumeInformationByHandleW, READ_CONTROL,
-    VOLUME_NAME_DOS, VOLUME_NAME_NT,
-};
-use windows::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcessToken, PROCESS_NAME_NATIVE, QueryFullProcessImageNameW,
-};
-
-use crate::start::StartError;
-use StartError::SettingsOrigin as Unproven;
-
-type Proof<T> = Result<T, StartError>;
-
-fn require(ok: bool) -> Proof<()> {
-    ok.then_some(()).ok_or(Unproven)
-}
-
-/// Copy one OS-supplied binary SID while its token or descriptor is still owned.
-/// SAFETY: sid points to a complete, live Windows SID returned in a successful OS query.
-unsafe fn copy_sid(sid: PSID) -> Proof<Vec<u8>> {
-    // SAFETY: the caller keeps the queried object alive and the SID is checked before copying.
-    unsafe {
-        require(!sid.0.is_null() && IsValidSid(sid).as_bool())?;
-        let n = GetLengthSid(sid);
-        require((8..=SECURITY_MAX_SID_SIZE).contains(&n))?;
-        Ok(std::slice::from_raw_parts(sid.0.cast(), n as usize).to_vec())
-    }
-}
-
-fn operator() -> Proof<Vec<u8>> {
-    #[repr(C)]
-    struct Buffer {
-        user: TOKEN_USER,
-        sid: [u8; SECURITY_MAX_SID_SIZE as usize],
-    }
-    let mut raw = HANDLE::default();
-    let mut buf = Buffer {
-        user: TOKEN_USER::default(),
-        sid: [0; SECURITY_MAX_SID_SIZE as usize],
-    };
-    let mut len = 0;
-    // SAFETY: query our process token only. On success we own this handle. The aligned
-    // buffer is long enough for TOKEN_USER and the largest SID and stays put until copied.
-    unsafe {
-        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw).map_err(|_| Unproven)?;
-        let _token = OwnedHandle::from_raw_handle(raw.0);
-        GetTokenInformation(
-            raw,
-            TokenUser,
-            Some((&raw mut buf).cast()),
-            size_of::<Buffer>() as u32,
-            &mut len,
-        )
-        .map_err(|_| Unproven)?;
-        require(len as usize <= size_of::<Buffer>() && len as usize >= size_of::<TOKEN_USER>())?;
-        copy_sid(buf.user.User.Sid)
-    }
-}
-
-fn trusted(sid: &[u8], user: &[u8]) -> bool {
-    // Only the process user, SYSTEM, BUILTIN\Administrators and the OS installer
-    // service (which normally owns the system volume root). No group expansion.
-    const INSTALLER: [u32; 6] = [
-        80, 956008885, 3418522649, 1831038044, 1853292631, 2271478464,
-    ];
-    sid == user
-        || sid == [1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0]
-        || sid == [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 32, 2, 0, 0]
-        || (sid.starts_with(&[1, 6, 0, 0, 0, 0, 0, 5])
-            && sid[8..]
-                .iter()
-                .copied()
-                .eq(INSTALLER.into_iter().flat_map(u32::to_le_bytes)))
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ObjectRole {
-    Ancestor,
-    SettingsDirectory,
-    Settings,
-    ImageDirectory,
-    Image,
-}
-
-impl ObjectRole {
-    fn directory(self) -> bool {
-        !matches!(self, Self::Settings | Self::Image)
-    }
-
-    fn private(self) -> bool {
-        matches!(self, Self::Settings | Self::SettingsDirectory)
-    }
-}
-
-#[derive(PartialEq, Eq)]
-struct Access {
-    owner: Vec<u8>,
-    entries: Vec<(u8, u8, u32, Vec<u8>)>,
-}
-
-impl Access {
-    fn permits(&self, role: ObjectRole, user: &[u8]) -> bool {
-        let owner_ok = if role.private() {
-            self.owner == user
-        } else {
-            trusted(&self.owner, user)
-        };
-        // A grant to create an unrelated sibling on a volume or another ancestor
-        // cannot change an existing pinned binding. DELETE_CHILD, DELETE, write
-        // attributes, ownership and DACL changes are never in the safe set.
-        let mut safe =
-            FILE_GENERIC_READ.0 | FILE_GENERIC_EXECUTE.0 | GENERIC_READ.0 | GENERIC_EXECUTE.0;
-        if role == ObjectRole::Ancestor {
-            safe |= FILE_WRITE_DATA.0 | FILE_APPEND_DATA.0;
-        }
-        owner_ok
-            && self.entries.iter().all(|(kind, flags, mask, sid)| {
-                *kind == 1
-                    || (*kind == 0
-                        && (flags & INHERIT_ONLY_ACE.0 as u8 != 0
-                            || mask & !safe == 0
-                            || trusted(sid, user)))
-            })
-    }
-}
-
-struct Descriptor(PSECURITY_DESCRIPTOR);
-impl Drop for Descriptor {
-    fn drop(&mut self) {
-        // SAFETY: one allocation transferred by GetSecurityInfo, freed only here.
-        unsafe {
-            let _ = LocalFree(Some(HLOCAL(self.0.0)));
-        }
-    }
-}
-
-fn access(file: &File) -> Proof<Access> {
-    let mut desc = PSECURITY_DESCRIPTOR::default();
-    let mut owner = PSID::default();
-    let mut acl: *mut ACL = std::ptr::null_mut();
-    let mut info = ACL_SIZE_INFORMATION::default();
-    // SAFETY: all out-pointers are local. GetSecurityInfo supplies one allocation
-    // containing both returned pointers. It remains live for the entire inspection.
-    let status = unsafe {
-        GetSecurityInfo(
-            HANDLE(file.as_raw_handle()),
-            SE_FILE_OBJECT,
-            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-            Some(&mut owner),
-            None,
-            Some(&mut acl),
-            None,
-            Some(&mut desc),
-        )
-    };
-    require(status == ERROR_SUCCESS && !desc.0.is_null())?;
-    let descriptor = Descriptor(desc);
-    // SAFETY: owner and ACL point into the successful OS response. Reject a null
-    // DACL. GetAclInformation writes exactly the structure for the class requested.
-    let owner = unsafe {
-        require(
-            IsValidSecurityDescriptor(descriptor.0).as_bool()
-                && !acl.is_null()
-                && IsValidAcl(acl).as_bool(),
-        )?;
-        GetAclInformation(
-            acl,
-            (&raw mut info).cast(),
-            size_of::<ACL_SIZE_INFORMATION>() as u32,
-            AclSizeInformation,
-        )
-        .map_err(|_| Unproven)?;
-        copy_sid(owner)?
-    };
-    require(info.AceCount <= 4096)?;
-    let mut entries = Vec::with_capacity(info.AceCount as usize);
-    for index in 0..info.AceCount {
-        let mut ptr = std::ptr::null_mut();
-        // SAFETY: the ACL is validated and still owned. Only the two basic ACEs
-        // have this layout. Verify the size before reading the mask and SID.
-        unsafe {
-            GetAce(acl, index, &mut ptr).map_err(|_| Unproven)?;
-            require(!ptr.is_null())?;
-            let header = ptr
-                .cast::<windows::Win32::Security::ACE_HEADER>()
-                .read_unaligned();
-            let size = usize::from(header.AceSize);
-            require(matches!(header.AceType, 0 | 1) && size >= 16)?;
-            let offset = std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart);
-            let start = ptr.cast::<u8>().add(offset);
-            require(offset + 8 + 4 * usize::from(*start.add(1)) == size)?;
-            let sid = copy_sid(PSID(start.cast()))?;
-            let mask = ptr.cast::<ACCESS_ALLOWED_ACE>().read_unaligned().Mask;
-            entries.push((header.AceType, header.AceFlags, mask, sid));
-        }
-    }
-    Ok(Access { owner, entries })
-}
-
-#[derive(PartialEq, Eq)]
-struct ObjectFacts {
-    volume: u64,
-    id: [u8; 16],
-    change: Option<(i64, i64, i64)>,
-    access: Access,
-}
-
-fn final_name(file: &File, native: bool) -> Proof<Vec<u16>> {
-    let format = if native {
-        VOLUME_NAME_NT
-    } else {
-        VOLUME_NAME_DOS
-    };
-    let mut name = vec![0u16; 512];
-    for _ in 0..2 {
-        // SAFETY: the handle is held and the slice describes the entire writable buffer.
-        let n =
-            unsafe { GetFinalPathNameByHandleW(HANDLE(file.as_raw_handle()), &mut name, format) }
-                as usize;
-        require(n > 0 && n <= 32768)?;
-        if n < name.len() {
-            name.truncate(n);
-            return Ok(name);
-        }
-        name.resize(n, 0);
-    }
-    Err(Unproven)
-}
-
-fn inspect(file: &File, path: &Path, role: ObjectRole, user: &[u8]) -> Proof<ObjectFacts> {
-    let handle = HANDLE(file.as_raw_handle());
-    let mut flags = 0;
-    let mut basic = FILE_BASIC_INFO::default();
-    let mut standard = FILE_STANDARD_INFO::default();
-    let mut id = FILE_ID_INFO::default();
-    // SAFETY: file stays open. The buffer type and size match each requested information class.
-    unsafe {
-        require(GetFileType(handle) == FILE_TYPE_DISK)?;
-        GetHandleInformation(handle, &mut flags).map_err(|_| Unproven)?;
-        GetFileInformationByHandleEx(
-            handle,
-            FileBasicInfo,
-            (&raw mut basic).cast(),
-            size_of::<FILE_BASIC_INFO>() as u32,
-        )
-        .map_err(|_| Unproven)?;
-        GetFileInformationByHandleEx(
-            handle,
-            FileStandardInfo,
-            (&raw mut standard).cast(),
-            size_of::<FILE_STANDARD_INFO>() as u32,
-        )
-        .map_err(|_| Unproven)?;
-        GetFileInformationByHandleEx(
-            handle,
-            FileIdInfo,
-            (&raw mut id).cast(),
-            size_of::<FILE_ID_INFO>() as u32,
-        )
-        .map_err(|_| Unproven)?;
-    }
-    require(flags & HANDLE_FLAG_INHERIT.0 == 0 && standard.DeletePending == 0)?;
-    if basic.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
-        return Err(StartError::SettingsLink);
-    }
-    if role.directory() != (standard.Directory != 0)
-        || role.directory() != (basic.FileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0)
-    {
-        return Err(StartError::SettingsMissing);
-    }
-    require(role.directory() || standard.NumberOfLinks == 1)?;
-    require(id.FileId.Identifier != [0; 16])?;
-    let path_units = r"\\?\".encode_utf16().chain(path.as_os_str().encode_wide());
-    require(final_name(file, false)?.into_iter().eq(path_units))?;
-    let access = access(file)?;
-    require(access.permits(role, user))?;
-    Ok(ObjectFacts {
-        volume: id.VolumeSerialNumber,
-        id: id.FileId.Identifier,
-        change: (!role.directory()).then_some((
-            basic.ChangeTime,
-            basic.LastWriteTime,
-            standard.EndOfFile,
-        )),
-        access,
-    })
-}
-
-struct PinEntry {
-    file: File,
-    path: PathBuf,
-    facts: ObjectFacts,
-    role: ObjectRole,
-}
-
-/// An open handle for each component. Disallow deletion while resolving the next
-/// component. For the leaf also disallow other writes during the entire operation.
-pub(crate) struct Pinned {
-    chain: Vec<PinEntry>,
-    user: Vec<u8>,
-}
-
-/// Keeps the verified directory and its ancestors open. This is evidence for a
-/// directory only. A settings file or image always requires its own proof.
-pub struct HoldDirectory {
-    _held: Pinned,
-}
-impl HoldDirectory {
-    pub fn open(path: &Path) -> Result<Self, StartError> {
-        let held = Pinned::hold(path, ObjectRole::SettingsDirectory)?;
-        held.verify()?;
-        Ok(Self { _held: held })
-    }
-}
-
 #[cfg(test)]
 #[path = "../tests/support/private_root.rs"]
 mod private_root;
-
-impl Pinned {
-    fn open(path: &Path, image: bool) -> Proof<Self> {
-        Self::hold(
-            path,
-            if image {
-                ObjectRole::Image
-            } else {
-                ObjectRole::Settings
-            },
-        )
-    }
-
-    fn hold(path: &Path, item: ObjectRole) -> Proof<Self> {
-        let mut parts = path.components();
-        require(
-            matches!(parts.next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_))),
-        )?;
-        require(matches!(parts.next(), Some(Component::RootDir)))?;
-        require(parts.all(
-            |c| matches!(c, Component::Normal(s) if !s.encode_wide().any(|u| u == 0 || u == 58)),
-        ))?;
-        let count = path.ancestors().count();
-        require((3..=64).contains(&count))?;
-        let user = operator()?;
-        let mut chain: Vec<PinEntry> = Vec::with_capacity(count);
-        for (level, part) in path
-            .ancestors()
-            .enumerate()
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-        {
-            let role = match (level, item) {
-                (0, role) => role,
-                (1, ObjectRole::Image) => ObjectRole::ImageDirectory,
-                (1, ObjectRole::Settings) => ObjectRole::SettingsDirectory,
-                _ => ObjectRole::Ancestor,
-            };
-            if chain.is_empty() {
-                let drive = wide(part.as_os_str());
-                // SAFETY: the absolute drive root is a terminated UTF-16 buffer.
-                require(unsafe { GetDriveTypeW(PCWSTR(drive.as_ptr())) } == 3)?;
-            }
-            // Directories may have unrelated writers. Ancestor ACLs must independently
-            // prove they cannot replace a relevant binding or change our policy.
-            let file = OpenOptions::new()
-                .access_mode(
-                    READ_CONTROL.0
-                        | FILE_READ_ATTRIBUTES.0
-                        | if role.directory() {
-                            FILE_TRAVERSE.0
-                        } else {
-                            FILE_READ_DATA.0
-                        },
-                )
-                .share_mode(
-                    FILE_SHARE_READ.0
-                        | if role.directory() {
-                            FILE_SHARE_WRITE.0
-                        } else {
-                            0
-                        },
-                )
-                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0 | FILE_FLAG_BACKUP_SEMANTICS.0)
-                .open(part)
-                .map_err(|e| {
-                    if e.kind() == io::ErrorKind::NotFound {
-                        StartError::SettingsMissing
-                    } else {
-                        Unproven
-                    }
-                })?;
-            let facts = inspect(&file, part, role, &user)?;
-            if let Some(root) = chain.first() {
-                require(root.facts.volume == facts.volume)?;
-            } else {
-                let mut fs = [0u16; 32];
-                // SAFETY: the volume handle stays open and
-                // the name buffer is a local slice. Only fixed local NTFS is supported.
-                unsafe {
-                    GetVolumeInformationByHandleW(
-                        HANDLE(file.as_raw_handle()),
-                        None,
-                        None,
-                        None,
-                        None,
-                        Some(&mut fs),
-                    )
-                    .map_err(|_| Unproven)?;
-                }
-                require(fs.starts_with(&[78, 84, 70, 83, 0]))?;
-            }
-            chain.push(PinEntry {
-                file,
-                path: part.to_owned(),
-                facts,
-                role,
-            });
-        }
-        Ok(Self { chain, user })
-    }
-
-    fn verify(&self) -> Proof<()> {
-        for p in &self.chain {
-            require(inspect(&p.file, &p.path, p.role, &self.user)? == p.facts)?;
-        }
-        Ok(())
-    }
-
-    fn leaf(&self) -> &File {
-        &self.chain.last().expect("nonempty pinned path").file
-    }
-
-    fn matches_process(&self, process: RawHandle) -> Proof<()> {
-        // The held chain already excludes substitution and redirection. Compare
-        // the kernel's suspended process image name in the native namespace to
-        // the pinned leaf, never to a second name lookup.
-        let mut name = vec![0u16; 32768];
-        let mut len = name.len() as u32;
-        // SAFETY: only the startup guard calls this while holding the process
-        // handle. The supplied writable buffer has len UTF-16 code units.
-        unsafe {
-            QueryFullProcessImageNameW(
-                HANDLE(process),
-                PROCESS_NAME_NATIVE,
-                PWSTR(name.as_mut_ptr()),
-                &mut len,
-            )
-            .map_err(|_| Unproven)?;
-        }
-        require(len > 0 && (len as usize) < name.len())?;
-        require(final_name(self.leaf(), true)? == name[..len as usize])?;
-        self.verify()
-    }
-}
-
-/// The one read of a settings snapshot from the original held handle. `between` runs after the bounded
-/// read and before the final comparison of every held object; production passes nothing and a unit test
-/// uses it to change the recorded facts at exactly that point. The caller selects a schema only from
-/// the bytes this returns, so a failed comparison never reaches selection.
-pub(crate) fn read_policy_between(
-    path: &Path,
-    cap: usize,
-    between: impl FnOnce(&mut Pinned),
-) -> Proof<Vec<u8>> {
-    use std::io::Read;
-    let mut pinned = Pinned::open(path, false)?;
-    let mut snapshot = Vec::new();
-    pinned
-        .leaf()
-        .take(cap as u64 + 1)
-        .read_to_end(&mut snapshot)
-        .map_err(|_| Unproven)?;
-    between(&mut pinned);
-    pinned.verify()?;
-    Ok(snapshot)
-}
 
 /// The bound on the one synchronous observation of a failed start (the `KILL_WAIT` of synth's shutdown).
 pub const CLEANUP_WAIT: Duration = Duration::from_secs(1);
@@ -665,10 +172,6 @@ fn signaled(process: RawHandle, within: Duration) -> bool {
 
 /// The calls a failed start and the reaper depend on, behind one trait so the unit tests can make each one fail.
 pub(crate) trait Os {
-    #[cfg(test)]
-    fn confirmed_image(&self) -> bool {
-        true
-    }
     /// Wraps the parent-side pipe ends as Tokio's pipe types (the same blocking-pool wrapper `Command` pipes get).
     fn wrap(
         &self,
@@ -840,7 +343,6 @@ fn start_with(
         &Boundary {
             order: &Mutex::new(()),
             valid: &|| true,
-            image: false,
         },
         false,
     )
@@ -851,7 +353,6 @@ fn start_with(
 pub(crate) struct Boundary<'a> {
     pub order: &'a Mutex<()>,
     pub valid: &'a dyn Fn() -> bool,
-    pub image: bool,
 }
 
 impl Boundary<'_> {
@@ -880,11 +381,6 @@ fn guarded_start(
     boundary: &Boundary<'_>,
     lease: bool,
 ) -> Result<Spawned, Failure> {
-    let proof = boundary
-        .image
-        .then(|| Pinned::open(spec.exe, true))
-        .transpose()
-        .map_err(|_| Failure::Failed)?;
     let mut held = lock(slots);
     // An occupied slot or a reservation of this kind refuses before anything is created.
     if held.of(kind).is_some() || held.leased(kind) {
@@ -900,9 +396,6 @@ fn guarded_start(
         Kind::Synth => (synth, None),
     };
     let ends = std_ends().map_err(|_| Failure::Failed)?;
-    if let Some(pin) = &proof {
-        pin.verify().map_err(|_| Failure::Failed)?;
-    }
     let (process, thread) = boundary
         .enter(|| create(spec, &ends.child))
         .ok_or(Failure::Failed)?
@@ -930,14 +423,6 @@ fn guarded_start(
         return Err(Failure::Job);
     }
     guard.proven = true;
-    if let Some(pin) = &proof {
-        pin.matches_process(process_handle)
-            .map_err(|_| Failure::Failed)?;
-        #[cfg(test)]
-        if !os.confirmed_image() {
-            return Err(Failure::Failed);
-        }
-    }
     boundary
         .enter(|| os.resume(thread_handle))
         .ok_or(Failure::Failed)?
@@ -1238,8 +723,6 @@ pub(crate) mod testing {
 
     /// Every call is real except what the fields make fail; each call is counted.
     pub struct Fake {
-        pub image_mismatch: bool,
-        pub image_checks: AtomicU32,
         pub resumes: AtomicU32,
         pub fail_wrap: bool,
         pub fail_resume: bool,
@@ -1256,8 +739,6 @@ pub(crate) mod testing {
     impl Fake {
         pub fn new(observe: Observe) -> Self {
             Self {
-                image_mismatch: false,
-                image_checks: AtomicU32::new(0),
                 resumes: AtomicU32::new(0),
                 fail_wrap: false,
                 fail_resume: false,
@@ -1300,11 +781,6 @@ pub(crate) mod testing {
                 return Err(io::Error::other("synthetic wrap failure"));
             }
             Real.wrap(stdin, stdout)
-        }
-
-        fn confirmed_image(&self) -> bool {
-            self.image_checks.fetch_add(1, Ordering::SeqCst);
-            !self.image_mismatch
         }
 
         fn resume(&self, thread: RawHandle) -> io::Result<()> {
@@ -1368,7 +844,6 @@ pub(crate) mod testing {
         let root = private_root::PrivateRoot::new(case);
         let exe = root.join(rel);
         std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
-        std::fs::write(root.join("Cargo.toml"), "").unwrap();
         // The fixed workspace output, as tests/downstream.rs: a lib test executable's own directory is not the synth's.
         let synth = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/gateway/x86_64-pc-windows-msvc/debug")
@@ -1530,139 +1005,9 @@ mod tests {
     use super::testing::{Fake, Observe, cmd_exe};
     use super::*;
 
-    #[test]
-    fn private_origin_requires_owner_and_parent_control() {
-        let me = vec![1, 2, 3];
-        let other = vec![3, 2, 1];
-        let mut acl = Access {
-            owner: me.clone(),
-            entries: vec![(0, 0, FILE_GENERIC_READ.0, other.clone())],
-        };
-        assert!(acl.permits(ObjectRole::Settings, &me));
-        for right in [0x10000, 0x40000, 0x80000, 0x40, 0x100, 0x40000000] {
-            acl.entries[0].2 = right;
-            assert!(!acl.permits(ObjectRole::Ancestor, &me));
-            assert!(!acl.permits(ObjectRole::Settings, &me));
-        }
-        acl.entries[0].2 = FILE_APPEND_DATA.0;
-        assert!(acl.permits(ObjectRole::Ancestor, &me));
-        assert!(!acl.permits(ObjectRole::SettingsDirectory, &me));
-        acl.owner = other;
-        assert!(!acl.permits(ObjectRole::Ancestor, &me));
-    }
-
-    #[test]
-    fn held_snapshot_requires_unchanged_facts_before_selection() {
-        let private = private_root::PrivateRoot::new("snapshot");
-        let root = private.join("config");
-        std::fs::create_dir(&root).unwrap();
-        let file = root.join("gateway.json");
-        for (a, b) in [(1, 2), (2, 1)] {
-            std::fs::write(&file, format!("{{\"version\":{a}}}")).unwrap();
-            for parent in [false, true] {
-                let mut held = Pinned::open(&file, false).expect("trusted positive");
-                // The held leaf excludes replacement by the other format during the read.
-                assert!(std::fs::write(&file, format!("{{\"version\":{b}}}")).is_err());
-                let renamed = root.with_extension("renamed");
-                assert!(!renamed.exists());
-                if std::fs::rename(&root, &renamed).is_ok() {
-                    std::fs::rename(renamed, &root).unwrap();
-                    panic!("directory binding was not held");
-                }
-                held.verify().unwrap();
-                let mut data = Vec::new();
-                std::io::Read::read_to_end(&mut held.leaf(), &mut data).unwrap();
-                assert_eq!(data, format!("{{\"version\":{a}}}").as_bytes());
-                // Controlled loss of the earlier identity before the final comparison.
-                let index = held.chain.len() - if parent { 2 } else { 1 };
-                held.chain[index].facts.id[0] ^= 1;
-                assert!(held.verify().is_err());
-            }
-        }
-        std::fs::remove_file(file).unwrap();
-        std::fs::remove_dir(root).unwrap();
-    }
-
-    #[test]
-    fn proof_loss_at_any_depth_never_reaches_schema_selection() {
-        use crate::settings::Configuration;
-        let private = private_root::PrivateRoot::new("origin-order");
-        let file = private.join(".local").join("config").join("gateway.json");
-        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-        // Each body names a valid selector with an otherwise missing schema. If selection were
-        // reached the refusal would be SettingsInvalid. A lost proof must give SettingsOrigin.
-        for body in [r#"{"version":1}"#, r#"{"version":2}"#] {
-            std::fs::write(&file, body).unwrap();
-            let mut depth = 0;
-            let reached = Configuration::load_between(&private, |held| depth = held.chain.len());
-            assert_eq!(reached.err(), Some(StartError::SettingsInvalid));
-            assert!(depth >= 5);
-            for from_leaf in 0..depth {
-                for kind in 0..5 {
-                    let loaded = Configuration::load_between(&private, |held| {
-                        let at = held.chain.len() - 1 - from_leaf;
-                        let facts = &mut held.chain[at].facts;
-                        match kind {
-                            0 => facts.id[0] ^= 1,
-                            1 => facts.volume ^= 1,
-                            2 => facts.access.owner.push(0),
-                            3 => facts.access.entries.push((0, 0, 0, vec![1])),
-                            _ => facts.change = Some((1, 1, 1)),
-                        }
-                    });
-                    assert_eq!(
-                        loaded.err(),
-                        Some(StartError::SettingsOrigin),
-                        "depth {from_leaf} kind {kind}"
-                    );
-                }
-            }
-        }
-        std::fs::remove_file(file).unwrap();
-    }
-
-    #[test]
-    fn control_rights_by_object_role() {
-        let me = vec![1, 2, 3];
-        let system = vec![1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0];
-        let other = vec![3, 2, 1];
-        let roles = [
-            ObjectRole::Ancestor,
-            ObjectRole::SettingsDirectory,
-            ObjectRole::Settings,
-            ObjectRole::ImageDirectory,
-            ObjectRole::Image,
-        ];
-        let all = 0x1F_01FF;
-        let access = |owner: &[u8], kind: u8, flags: u8, mask: u32, sid: &[u8]| Access {
-            owner: owner.to_vec(),
-            entries: vec![(kind, flags, mask, sid.to_vec())],
-        };
-        for role in roles {
-            // An untrusted allow entry with full control is never accepted. The same entry marked
-            // inherit-only, a deny entry and a trusted principal's entry do not change this binding.
-            assert!(!access(&me, 0, 0, all, &other).permits(role, &me));
-            assert!(access(&me, 0, 8, all, &other).permits(role, &me));
-            assert!(access(&me, 1, 0, all, &other).permits(role, &me));
-            assert!(access(&me, 0, 0, all, &system).permits(role, &me));
-            assert!(access(&me, 0, 0, all, &me).permits(role, &me));
-            // Read and execute for anyone is the most an unrelated principal may hold.
-            let read = FILE_GENERIC_READ.0 | FILE_GENERIC_EXECUTE.0;
-            assert!(access(&me, 0, 0, read, &other).permits(role, &me));
-            assert!(!access(&other, 0, 0, read, &other).permits(role, &me));
-        }
-        // A system owner is fine for an image or an ancestor but not for the private settings objects.
-        for role in roles {
-            let private = matches!(role, ObjectRole::Settings | ObjectRole::SettingsDirectory);
-            assert_eq!(access(&system, 0, 0, 0, &me).permits(role, &me), !private);
-        }
-        assert!(!trusted(&[1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 1], &me));
-        assert!(!trusted(&[], &me));
-    }
-
     #[tokio::test(flavor = "current_thread")]
-    async fn loss_of_image_or_scope_before_resume_is_supervised() {
-        let dir = private_root::PrivateRoot::new("image");
+    async fn loss_of_scope_before_resume_is_supervised() {
+        let dir = private_root::PrivateRoot::new("scope");
         let exe = dir.join("test.exe");
         // This test never resumes a process. Even in case of a regression the
         // copied test binary is limited to listing tests, with no test body run.
@@ -1674,9 +1019,8 @@ mod tests {
             system_root: None,
             kill_on_drop: true,
         };
-        for phase in 0..3 {
-            let mut fake = Fake::new(Observe::Real);
-            fake.image_mismatch = phase == 2;
+        for phase in 0..2 {
+            let fake = Fake::new(Observe::Real);
             let slots = Mutex::new(Slots::default());
             struct Reap<'a>(&'a Mutex<Slots>);
             impl Drop for Reap<'_> {
@@ -1703,7 +1047,6 @@ mod tests {
                 &Boundary {
                     order: &Mutex::new(()),
                     valid: &allowed,
-                    image: true,
                 },
                 false,
             );
@@ -1715,11 +1058,9 @@ mod tests {
                 assert_eq!(fake.observed(), [CLEANUP_WAIT]);
                 assert!(fake.exited(0));
                 assert!(occupied_in(&slots, Kind::Synth).is_none());
-                assert_eq!(fake.image_checks.load(Ordering::SeqCst), 1);
-                assert_eq!(checks.get(), if phase == 1 { 2 } else { 1 });
+                assert_eq!(checks.get(), 2);
             } else {
-                // Refused at the creation boundary: no image was compared and no child exists.
-                assert_eq!(fake.image_checks.load(Ordering::SeqCst), 0);
+                // Refused at the creation boundary: no child exists.
                 assert_eq!(checks.get(), 1);
             }
         }
@@ -2072,7 +1413,6 @@ mod tests {
             &Boundary {
                 order: &Mutex::new(()),
                 valid: &|| true,
-                image: false,
             },
             true,
         )

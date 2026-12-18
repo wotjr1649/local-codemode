@@ -68,9 +68,9 @@ pub struct Core {
     pub exit: Pin<Box<dyn Future<Output = bool> + Send>>,
 }
 
-/// How the core is started: the fixed executable under the root, or in-memory pipes for tests (R2).
+/// How the core is started: the fixed executable in the install directory, or in-memory pipes for tests (R2).
 pub enum CoreLaunch {
-    /// The repository root; the core is [`core_path`].
+    /// The install directory; the core is [`core_path`].
     Exe(PathBuf),
     Pipes(Box<dyn Fn() -> io::Result<Core> + Send + Sync>),
     /// A fixed unit-test panic taken at the start of a core, before any core exists and outside the order gate, so the
@@ -79,12 +79,9 @@ pub enum CoreLaunch {
     PanicsBeforeStart,
 }
 
-/// `<root>\target\x86_64-pc-windows-msvc\release\codemode.exe`, the R2 canonical path.
-pub fn core_path(root: &Path) -> PathBuf {
-    root.join("target")
-        .join("x86_64-pc-windows-msvc")
-        .join("release")
-        .join(CORE_EXE)
+/// `<install dir>\codemode.exe`, the R2 path.
+pub fn core_path(install: &Path) -> PathBuf {
+    install.join(CORE_EXE)
 }
 
 enum StartError {
@@ -106,7 +103,6 @@ impl CoreLaunch {
             &spawn::Boundary {
                 order: &Mutex::new(()),
                 valid: &|| true,
-                image: false,
             },
         )
     }
@@ -116,7 +112,7 @@ impl CoreLaunch {
         downstream: &Downstream,
         boundary: &spawn::Boundary<'_>,
     ) -> Result<Core, StartError> {
-        let root = match self {
+        let install = match self {
             #[cfg(test)]
             Self::PanicsBeforeStart => panic!("injected panic before any core exists"),
             Self::Pipes(open) => {
@@ -130,17 +126,17 @@ impl CoreLaunch {
                 }
                 return Ok(core);
             }
-            Self::Exe(root) => root,
+            Self::Exe(install) => install,
         };
-        if crate::doctor::check_core(root) != crate::doctor::SynthCheck::Present {
+        if crate::doctor::check_core(install) != crate::doctor::SynthCheck::Present {
             return Err(StartError::Failed);
         }
-        let exe = core_path(root);
+        let exe = core_path(install);
         let system_root = std::env::var_os("SystemRoot");
         let spec = spawn::Spec {
             exe: &exe,
             args: &["relay"],
-            cwd: exe.parent().unwrap_or(root),
+            cwd: exe.parent().unwrap_or(install),
             system_root: system_root.as_deref(),
             kill_on_drop: false,
         };
@@ -2272,7 +2268,6 @@ pub async fn run(
         let boundary = spawn::Boundary {
             order: &scope.owner().order,
             valid: &valid,
-            image: env.downstream.exact(),
         };
         match env.core.start_checked(&env.downstream, &boundary) {
             Ok(core) => core,
@@ -2962,7 +2957,7 @@ mod tests {
             }),
             Principal {
                 mode: Mode::H,
-                host: Host::Codex,
+                host: Some(Host::Codex),
             },
             job,
             crate::downstream::Launch::Pipes(Box::new(|| Err(io::ErrorKind::Unsupported.into()))),
@@ -2990,10 +2985,7 @@ mod tests {
         use crate::spawn::{Kind, occupied, reap};
         use std::rc::Rc;
 
-        let root = fixture(
-            "run-core-slot",
-            r"target\x86_64-pc-windows-msvc\release\codemode.exe",
-        );
+        let root = fixture("run-core-slot", "codemode.exe");
         let launch = CoreLaunch::Exe(root.to_path_buf());
         let (held, uncontained) = (
             core_downstream(Arc::new(FakeJob(Ok(())))),
@@ -3345,7 +3337,7 @@ mod tests {
                 true,
                 Principal {
                     mode: Mode::G,
-                    host: Host::Codex,
+                    host: Some(Host::Codex),
                 },
             );
             let adapter = Script::default();
@@ -3631,7 +3623,7 @@ mod tests {
             registration,
             Principal {
                 mode: Mode::H,
-                host: Host::Codex,
+                host: Some(Host::Codex),
             },
             Arc::new(FakeJob(Ok(()))),
             launch,
@@ -6287,7 +6279,7 @@ mod relay_order {
             }),
             principal: Principal {
                 mode: Mode::G,
-                host: Host::Codex,
+                host: Some(Host::Codex),
             },
             downstream,
             core: Arc::new(CoreLaunch::Pipes(Box::new(move || {
@@ -6619,7 +6611,7 @@ mod relay_order {
                 "lifetime",
                 crate::settings::Profile {
                     mode: Mode::G,
-                    host: Host::Codex,
+                    host: Some(Host::Codex),
                     record: false,
                 },
                 grants,
@@ -6637,7 +6629,7 @@ mod relay_order {
             registration: registration(v2),
             principal: Principal {
                 mode: Mode::G,
-                host: Host::Codex,
+                host: Some(Host::Codex),
             },
             downstream: Arc::new(super::tests::core_downstream(Arc::new(FakeJob(Ok(()))))),
             core: Arc::new(launch),
@@ -8641,7 +8633,7 @@ mod relay_order {
                     }),
                     principal: Principal {
                         mode: Mode::G,
-                        host: Host::Codex,
+                        host: Some(Host::Codex),
                     },
                     downstream: ds.clone(),
                     core: Arc::new(faulty_launch(
@@ -8851,7 +8843,7 @@ mod relay_order {
                             }),
                             principal: Principal {
                                 mode: Mode::G,
-                                host: Host::Codex,
+                                host: Some(Host::Codex),
                             },
                             downstream: ds.clone(),
                             core: Arc::new(probe_launch_over(
@@ -9314,7 +9306,7 @@ mod relay_order {
             registration(false),
             Principal {
                 mode: Mode::G,
-                host: Host::Codex,
+                host: Some(Host::Codex),
             },
             ds.clone(),
             sink.clone(),
@@ -10094,7 +10086,7 @@ mod relay_order {
                         let (mut env, starts) = admission(None);
                         env.principal = Principal {
                             mode,
-                            host: Host::Codex,
+                            host: Some(Host::Codex),
                         };
                         env.registration = if v2 {
                             let mut grants = crate::broker::Grants::default();
@@ -10105,7 +10097,7 @@ mod relay_order {
                                 "axes",
                                 crate::settings::Profile {
                                     mode,
-                                    host: Host::Codex,
+                                    host: Some(Host::Codex),
                                     record: false,
                                 },
                                 grants,
@@ -10308,7 +10300,7 @@ mod relay_order {
                 "session",
                 crate::settings::Profile {
                     mode: Mode::G,
-                    host: Host::Codex,
+                    host: Some(Host::Codex),
                     record: false,
                 },
                 grants,
@@ -10382,7 +10374,7 @@ mod relay_order {
         let registration = relay_registration(v2);
         let principal = Principal {
             mode: Mode::G,
-            host: Host::Codex,
+            host: Some(Host::Codex),
         };
         let ds = Arc::new(Downstream::new(
             registration.clone(),
@@ -11549,7 +11541,7 @@ mod relay_order {
     fn principal_g() -> Principal {
         Principal {
             mode: Mode::G,
-            host: Host::Codex,
+            host: Some(Host::Codex),
         }
     }
 
@@ -12039,7 +12031,7 @@ mod relay_order {
                 "session",
                 crate::settings::Profile {
                     mode: Mode::H,
-                    host: Host::Codex,
+                    host: Some(Host::Codex),
                     record: false,
                 },
                 grants,
@@ -12076,7 +12068,7 @@ mod relay_order {
         let registration = h_registration(v2);
         let principal = Principal {
             mode: Mode::H,
-            host: Host::Codex,
+            host: Some(Host::Codex),
         };
         let ds = Arc::new(Downstream::new(
             registration.clone(),
@@ -12689,7 +12681,7 @@ mod relay_order {
             h_registration(v2),
             Principal {
                 mode: Mode::H,
-                host: Host::Codex,
+                host: Some(Host::Codex),
             },
             Arc::new(FakeJob(Ok(()))),
             launch,

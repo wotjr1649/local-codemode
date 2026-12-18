@@ -22,13 +22,13 @@
 
 **Mode selection.**
 
-- The mode is a single value in a trusted user-level setting (profile), and the default is G. Project files, `.mcp.json` launch arguments, environment variables, tool output and the Worker cannot set or change the mode. Launch arguments and environment variables are used only as hints checked against the setting.
-- The profile's fields, location and schema (including the expected Host), and the handling when several Hosts share one Gateway, are decided in M2 (§7 12).
-- Environment-variable hints are checked once at process start. clientInfo is checked on every request that carries it; a mismatch is refused, and an absent value is `UNVERIFIED`. The MCP generation follows [product §4](product.md#4-mcp-version-principles) and §9.
+- The mode is a single value in a trusted user-level setting (a profile in versions 1 and 2; `mode` or the `--host` entry of `hosts` in version 3, [§10.2](#102-settings-profiles-and-registration)), and the default is G. Project files, `.mcp.json` launch arguments, environment variables, tool output and the Worker cannot set or change the mode. Launch arguments and environment variables are used only as hints checked against the setting.
+- The settings fields, location and schema (including the expected Host of a version 1 or 2 profile), and the handling when several Hosts share one Gateway, are in §10.2 and §12.2 (§7 12).
+- Environment-variable hints are checked once at process start. In a profile start (versions 1 and 2) clientInfo is checked on every request that carries it, a mismatch is refused and an absent value is `UNVERIFIED`; a version 3 start expects no name, refuses none and counts the category in its record ([§10.3](#103-start-mode-hints-and-host-identity)). The MCP generation follows [product §4](product.md#4-mcp-version-principles) and §9.
 
 | Hint check result | Handling |
 |---|---|
-| Definite contradiction: G but `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1` is inherited, or the Host name in clientInfo differs from the profile's Host | Refuse the start (for clientInfo, that request). The refusal message names the causing variable and the fix (remove that variable from the shell environment or the user settings, or change the profile to H). This rule accepts the known false positives below (owner decision) |
+| Definite contradiction: G but `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1` is inherited, or (profile start) the Host name in clientInfo differs from the profile's Host | Refuse the start (for clientInfo, that request); a version 3 start only warns once on stderr and proceeds. The refusal message names the causing variable and the fix (remove that variable from the shell environment or the user settings, or change the profile to H). This rule accepts the known false positives below (owner decision) |
 | No hint | doctor reports `UNVERIFIED` and the Gateway proceeds |
 | Hints match | Proceed. A match grants no permission and does not prove that the deployment conditions are met |
 
@@ -177,46 +177,44 @@ This section is the binding contract of the first M2 change: the stdio MCP serve
 
 ### 10.1 Terms and boundaries
 
-- "Host" is the Host app (Claude Code or Codex) connected over stdio; "synth" is the synthetic server; "root" is the repository root found by §10.2; "send start" is the moment the Gateway begins writing a message to synth's stdin.
+- "Host" is the Host app (Claude Code or Codex) connected over stdio; "synth" is the synthetic server; "install directory" and "state root" are the directories found by §10.2; "send start" is the moment the Gateway begins writing a message to synth's stdin.
 - The Gateway depends on no sandbox, MXC, protocol or Worker code, and protocol and Worker gain no MCP dependency. `codemode.exe`, `codemode-worker.exe` and the IPC change only as §11 states.
 - Apart from the `learn` remote peer of [§13](#13-m4-first-change-microsoft-learn-read-only-connection), the Gateway has no network client code; it installs no tracing subscriber, sends no diagnostics, and its child processes are synth and, once per `run_code`, the core ([§11.2](#112-process-chain-and-relay-transport)).
 
 ### 10.2 Settings, profiles and registration
 
-- Root: only from the canonical path of the running executable, which must be
-  `<root>\target\gateway\x86_64-pc-windows-msvc\(release|debug)\`, with `Cargo.toml` and `.local` in `<root>`. Links and
-  reparse points on the path are refused. cwd, environment variables and project content are not used (the gate table
-  rule of [native-gate §4](native-gate.md#4-capability-acceptance)).
-- File: git-ignored `<root>/.local/config/gateway.json`, at most 64 KiB, read once at start and then fixed. Since M3 its origin is proven before it is read and the selector may also name version 2 ([§12.2](#122-settings-origin-and-format-selection)); the format below is the exact version 1 schema.
-- Format:
+- Install directory: the canonical path of the directory of the running executable, with a Windows verbatim prefix dropped. It holds `codemode-gateway.exe`, `codemode-synth-server.exe` and `codemode.exe`. An unresolved install directory refuses the start (`InstallDir`). No link, owner, DACL or volume check applies to it.
+- State root: one pure function of the install directory: its parent when its final name is `bin` (ASCII case-insensitive), else the install directory itself. It holds `settings.json` and `records\` ([§10.11](#1011-local-records-and-the-host-smoke)). Environment variables, the working directory, Known Folders, marker files and project content are not used (the gate table rule of [native-gate §4](native-gate.md#4-capability-acceptance)). `doctor` and the settings load create nothing; only the record writer creates `records\`.
+- File: `<state root>\settings.json`, at most 64 KiB, read once at start and then fixed; a missing file means the version 3 defaults. The load, the selection by `version` (1, 2 or 3) and the refusal reasons are in [§12.2](#122-settings-origin-and-format-selection). Servers are registered only in user settings; repository files never register one.
+- Version 3 format: `{"version":3,"mode":"G"|"H","hosts":{"claude-code":{"mode":"G"|"H"},"codex":{"mode":"G"|"H"}},"record":true|false}`. Only `version` is required and any other member refuses at every level; each `hosts` entry is an object whose only member is the optional `mode`. The effective mode is `hosts[host].mode`, else `mode`, else G, where `host` is the `--host` value; without `--host` the `hosts` object is validated and ignored. `record` defaults to true. The registration is the exact policy with no downstream server: G holds the fixed-fixture run grant and H holds none ([D-14](decisions.md#d-14) binds until the redesign replaces it). The record label (§10.11) is the `--host` value, or `default` without it.
+- Version 1 format (the legacy form; it needs `--profile`):
   `{"version":1,"profiles":{"<name>":{"mode":"G"|"H","host":"claude-code"|"codex","record":true|false}},
   "servers":[{"server_id":"synth","allow":["<tool_id>", ...]}]}`.
-  Names match `[a-z0-9-]{1,32}`. The reserved discovery ID `__codemode__` ([§11.6](#116-reserved-discovery-id-routing-authorization-and-accounting)) is outside that grammar and is also refused by name. Unknown fields, duplicate names or entries, a server other than `synth`, a tool outside
-  the §10.6 catalog, a missing file, or a link or reparse point refuse the start. `servers` may be empty and `allow` may be
+  Names match `[a-z0-9-]{1,32}`. The reserved discovery ID `__codemode__` ([§11.6](#116-reserved-discovery-id-routing-authorization-and-accounting)) is outside that grammar and is also refused by name. Unknown fields, duplicate names or entries, a server other than `synth` or a tool outside
+  the §10.6 catalog refuse the start. `servers` may be empty and `allow` may be
   empty; both authorize nothing (§10.5).
-- A profile is one trusted mode decision for one Host ([D-13](decisions.md#d-13) item 3). Launch arguments select a
-  profile by name only; they cannot set the mode, the Host or an allow entry.
+- A profile (versions 1 and 2) is one trusted mode decision for one Host ([D-13](decisions.md#d-13) item 3). Launch arguments select a
+  profile by name only, or in version 3 a Host entry by `--host`; they cannot set the mode, the Host or an allow entry.
 
 ### 10.3 Start, mode, hints and Host identity
 
-- Commands: `codemode-gateway serve --profile <name>` and `codemode-gateway doctor --profile <name>`. Any other argument,
-  or an unknown profile, refuses the start.
-- `serve` order: root, settings (origin proof, bounded read, then format selection, [§12.2](#122-settings-origin-and-format-selection)), profile, environment hint check, Job (§10.6), then MCP on stdin and stdout through the I/O
-  guard (§10.7). A refused start writes one fixed line to stderr naming the cause and the fix, writes nothing to stdout and
-  exits non-zero.
+- Commands: `codemode-gateway serve [--host claude-code|codex]` and `codemode-gateway doctor [--host claude-code|codex]`. `--profile NAME` (`[a-z0-9-]{1,32}`) is accepted in place of `--host` for settings versions 1 and 2 only and is not part of the usage line. `--host` and `--profile` together, a repeated flag, a missing value, an unknown command or any other argument refuses with exit 2, nothing on stdout and this exact stderr line: `codemode-gateway: bad arguments; run exactly 'serve [--host claude-code|codex]' or 'doctor [--host claude-code|codex]'`. A `--profile` name absent from a version 1 or 2 file refuses the start.
+- `serve` order: arguments, install directory, state root ([§10.2](#102-settings-profiles-and-registration)), settings ([§12.2](#122-settings-origin-and-format-selection)), environment hint check, Job (§10.6), then MCP on stdin and stdout through the I/O
+  guard (§10.7). A refused start writes one fixed line to stderr naming the cause and the fix (for settings, `codemode-gateway: settings invalid: <reason>` with the reasons of §12.2), writes nothing to stdout and
+  exits 2.
 - Environment hint, read once at start from `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE`:
 
-| Profile mode | Value `1` | Value `0` | Absent or other |
+| Effective mode | Value `1` | Value `0` | Absent or other |
 |---|---|---|---|
-| G | `contradiction`: refuse the start (message names the variable and the fixes of [§1](#1-execution-modes)) | `match` | `UNVERIFIED` |
+| G | `contradiction`: a profile start (versions 1 and 2) refuses the start (message names the variable and the fixes of [§1](#1-execution-modes)); a version 3 start writes one fixed stderr warning and proceeds | `match` | `UNVERIFIED` |
 | H | `match` | `UNVERIFIED` (H with Host Code Mode off is allowed, outside H claims) | `UNVERIFIED` |
 
   No other variable changes behavior.
 - Host identity: the client name is read from initialize (2025-11-25) and from the client identity of every 2026-07-28
-  request. Expected names: `claude-code` for host `claude-code`, `codex-mcp-client` for host `codex`. A different name
+  request. In a profile start (versions 1 and 2) the expected names are `claude-code` for host `claude-code` and `codex-mcp-client` for host `codex`; a different name
   refuses that request with a JSON-RPC error, on every request where it appears (a later contradictory request is
   refused even after an accepted one). Where the revision requires client identity and it is missing or malformed, the
-  request is refused; where the revision allows it to be absent, the result is `UNVERIFIED` and the request proceeds.
+  request is refused; where the revision allows it to be absent, the result is `UNVERIFIED` and the request proceeds. In a version 3 start no name is expected and these per-request identity checks do not apply: a name that differs from the `--host` value is never refused, the record's category (`claude-code`, `codex`, `other` or `absent`) counts it, and `doctor` reports it through `observation.host` ([§10.10](#1010-doctor)). The I/O guard still answers an `initialize` without a well-formed client identity with the identity refusal.
 - The mode never changes during a process. The tools capability advertises `listChanged: false`.
 
 ### 10.4 Tools per mode
@@ -299,17 +297,16 @@ Denial is indistinguishable per route (no existence oracle):
   the failure. A child created afterwards is in the Job from creation. It is created suspended and resumed only after the
   check that its process is in the Job passes (Child start below), so a child that fails the check never runs. The
   Gateway's death at any moment ends a child that is in the Job.
-- Start: on the first request that needs synth and is allowed by `Server`, once per Gateway process, from the canonical
-  path `codemode-synth-server.exe` in the Gateway executable's directory (no link or reparse point), no arguments, cwd =
+- Start: on the first request that needs synth and is allowed by `Server`, once per Gateway process, from
+  `codemode-synth-server.exe` in the install directory (its leaf must be a regular file, not a link or reparse point; no directory above it is checked), no arguments, cwd =
   that directory, environment cleared except `SystemRoot`, stdin and stdout piped through the I/O guard (§10.7), stderr
   discarded. The Gateway starts synth through `spawn.rs` with an explicit handle list (Child start below)
   and hands rmcp the guarded pipes. rmcp's child transport is not used, because it cannot take a process created
-  that way. The core is started per `run_code` from its own path under the root, after the self-Job assignment, and
+  that way. The core is started per `run_code` from `codemode.exe` in the same directory, after the self-Job assignment, and
   `run_code` is refused with `PolicyNotEnforceable` before any core start when the self-Job is not in place
   ([§11.2](#112-process-chain-and-relay-transport)).
 - Child start: `spawn.rs` is the only place the Gateway's product code creates a child process, for the core and for
-  synth alike (the test-only junction helper of `src/root.rs`, compiled only under `#[cfg(test)]`, still starts `cmd`
-  in unit tests and is not a Gateway child). One start runs under a process-wide mutex that is held across no `await`.
+  synth alike. One start runs under a process-wide mutex that is held across no `await`.
   1. If the startup slot of the child's kind is occupied, the start fails before anything is created.
   2. It creates the stdin and stdout pipes, whose ends are not inheritable, and opens `NUL` for stderr. Only these three
      child-side ends are made inheritable.
@@ -331,7 +328,7 @@ Denial is indistinguishable per route (no existence oracle):
   its slot. A kill request alone never does. For a child still in a slot, the Gateway can rely on the self-Job to end it at
   process exit only if its Job check passed. If the check failed or never ran, the child remains suspended. The owner
   checks `tether --list` and the process list and ends any such child still present. No run lock, cleanup verdict or `Cleanup` value
-  changes. Under a version 2 policy the image proof of [§12.8](#128-child-launch-and-image-proof) runs before create and before resume.
+  changes. The images are checked only by their leaves ([§12.8](#128-child-launch-and-image-proof)).
 - Client lifecycle: prefer 2026-07-28 with 2025-11-25 as the legacy fallback; the downstream peer's SDK list cache is
   disabled before its first request, with no stale fallback. A negotiated revision outside the two closes the connection
   with `ProtocolError`. Start and negotiation count against the requesting request's deadline.
@@ -451,22 +448,20 @@ A cancel notification is never sent for an ID whose line was proved never handed
 - The second change adds the relay vectors (`tests/vectors/relay/`, pre-run and active phases) and a `core` field in MCP vectors for a scripted core peer, with `run_code` cases for both revisions ([§11.12](#1112-golden-vectors)).
 ### 10.10 doctor
 
-`codemode-gateway doctor --profile <name>` prints one JSON object and makes no downstream connection: root found;
-settings valid; profile mode and Host; environment hint result (`contradiction`, `match` or `UNVERIFIED`, §10.3); whether a
+`codemode-gateway doctor [--host claude-code|codex]` (or `--profile <name>` for versions 1 and 2) prints one JSON object and makes no downstream connection and starts no child; it exits 0 except for bad arguments (exit 2, §10.3). Members: `root_found` (the install directory resolved) and `root_error` (`null` or `InstallDir`); `settings_path` (the absolute path of the settings file used or, when there is none, that would be used; `null` when `root_error` is set); `settings_valid` (true for the defaults of a missing file), `settings_error` (`null` or the closed name of [§12.2](#122-settings-origin-and-format-selection)) and `settings_detail` (`null` or the reason, byte-equal to the text after `settings invalid: ` on the `serve` line); with no install directory the file is not read and these three settings members are `null` or false; `host` (the `--host` value or `null`); `mode` (the effective mode, or `null` when no valid settings resolved); `profile` (the name, mode and Host of a version 1 or 2 profile, else `null`); the environment hint result (`contradiction`, `match` or `UNVERIFIED`, §10.3) and `nested_code_mode` (true when the variable is `1` with effective mode G); whether a
 kill-on-close Job can be created and configured (doctor assigns no process to it, so whether `serve` can join it is
 reported only through the records below); synth executable present and not a link; the core executable present at its
 [§11.2](#112-process-chain-and-relay-transport) path and not a link (doctor starts no core); rmcp version; supported
-revisions; and, separately, the historical observation: the newest record whose profile, Host and mode equal the
-requested profile's and whose Host revision is not `none`, reported with its revisions, Job result and time, or
-`UNVERIFIED` when there is none. "Newest" is by name, whose time is the first publication of that process's record (§10.11), not its last update; an observation is a negotiated snapshot and can belong to a process still running. doctor reads at most the 100 newest files of `<root>/.local/gateway/records/` by name, each
+revisions; and, separately, the historical observation: the newest record whose label and mode equal the requested ones (for a version 1 or 2 profile also its Host category) and whose Host revision is not `none`, reported with its revisions, Job result and time, or
+`UNVERIFIED` when there is none. For a version 3 start the record's client category is not matched and is reported as `observation.host`. "Newest" is by name, whose time is the first publication of that process's record (§10.11), not its last update; an observation is a negotiated snapshot and can belong to a process still running. doctor reads at most the 100 newest files of `<state root>\records\` by name, each
 at most 16 KiB, not a link or reparse point, parsed against the §10.11 schema; any other file is skipped and only counted
-as `invalid_records`, and no text from it is printed. It reads no Host settings file and only this location: a record left under the former `.local/runs/gateway/` is neither read, moved nor deleted, and nothing is created under `.local/runs/` for records. Detecting a duplicate Host registration of the same server
-([§7](#7-m2-design-inputs) item 11) is deferred to M4 and unresolved (the second-change disposition there). "Settings valid" is judged by the loader and origin proof of [§12.2](#122-settings-origin-and-format-selection); with a version 2 policy no record is read and the observation stays UNVERIFIED.
+as `invalid_records`, and no text from it is printed. It creates and deletes nothing and reads only this location and the settings file. Detecting a duplicate Host registration of the same server
+([§7](#7-m2-design-inputs) item 11) is deferred to M4 and unresolved (the second-change disposition there). "Settings valid" is judged by the loader of [§12.2](#122-settings-origin-and-format-selection); with a version 2 policy no record is read and the observation stays UNVERIFIED.
 
 ### 10.11 Local records and the Host smoke
 
-- With `record: true`, the Gateway keeps one JSON file of at most 16 KiB at
-  `<root>/.local/gateway/records/<UTC time>-<pid>.json`, the time taken once, at the first publication. It publishes a
+- With `record` true (the default of version 3), the Gateway keeps one JSON file of at most 16 KiB at
+  `<state root>\records\<UTC time>-<pid>.json`, the time taken once, at the first publication. It publishes a
   version whenever the content changes, starting with the first Host request it answers, and the final version at
   shutdown (§10.6). A Host may terminate the Gateway before or without closing stdin (the reviewed Codex source,
   rust-v0.175.0, does so on Windows); a hard termination leaves the last successfully published version, if any, which
@@ -476,7 +471,7 @@ as `invalid_records`, and no text from it is printed. It reads no Host settings 
   the Host request path and never overlap; changes made during a write go into the next version, and a change from any
   producer (a handler, the guard, a late downstream reply, synth negotiation) leads to a later version. Counters contain
   the accounting events observed when the snapshot is taken: they may include requests still in progress and omit later
-  changes. Fields, all from closed sets or validated forms: profile name (§10.2 form), mode, Host category
+  changes. Fields, all from closed sets or validated forms: label (§10.2 form: the profile name, the `--host` value or `default`), mode, Host category
   (`claude-code`, `codex`, `other` or `absent`), client version when it matches `[0-9][0-9A-Za-z.+-]{0,31}` else
   `invalid`, negotiated Host and synth revisions (one of the two or `none`), hint result, Job result, and counters per
   method (`initialize`, `ping`, `tools/list`, `tools/call`, `other`), per §10.8 code (the `run_code` codes of §11.9 included; nothing else from a run is recorded), of late replies and of tools left out as
@@ -485,6 +480,7 @@ as `invalid_records`, and no text from it is printed. It reads no Host settings 
   prints one fixed stderr line, at most once per process, keeps the last good version and changes nothing else; later
   versions are still attempted. At shutdown, waiting for a write in progress and writing the final version share the
   single 1 s record budget of §10.6.
+- Retention: at `serve` start, after the settings load and before the first publication, the Gateway keeps the newest 100 files of `<state root>\records\` whose names match the record-name form above (ordered by name, which is the first-publication time) and deletes the older ones together with their `<name>.tmp`, each deletion best effort. Other names, links and directories are neither counted nor touched, a failure never refuses the start, and the sweep runs whether or not `record` is true. `doctor` never deletes. With the new process's own file the directory holds at most 101 record files until the next start.
 - Host smoke observations (negotiated revisions, client names, visible hints, and the Host output-limit behavior seen with the `medium` tool) are recorded in ignored evidence only, from session-scoped Host registrations under `.local/` (for Claude Code, `--settings <file>` carries the hint, since settings `env` overrides the launching shell) that never change global Host settings, using synthetic tools only. Nothing is claimed for unobserved Host and mode combinations. A client name or revision that contradicts §10.3 or §10.9 stops the work for a contract revision. The `run_code` Host smoke ([§11](#11-m2-second-change-run_code-relay-contract), [D-14](decisions.md#d-14) item 2) also records each Host's version and its observed shutdown behavior during and after a run, and any run lock left.
 
 ## 11. M2 second change: run_code relay contract
@@ -535,9 +531,9 @@ ID" is the server ID of §11.6.
 ### 11.2 Process chain and relay transport
 
 - On each `run_code` that passes §11.9's Gateway checks, the Gateway starts the core once, as its child, from
-  `<root>\target\x86_64-pc-windows-msvc\release\codemode.exe` (the canonical path, no link or reparse point on it, the
-  same checks as for synth), with exactly one argument `relay`, cwd = that directory, environment cleared except
-  `SystemRoot`, stdin and stdout piped, stderr discarded. Each core serves one run and exits. The Gateway may reuse
+  `<install dir>\codemode.exe` (only its leaf is checked: a regular file, not a link or reparse point, as for synth),
+  with exactly one argument `relay`, cwd = the install directory, environment cleared except
+  `SystemRoot`, stdin and stdout piped, stderr discarded. Until the run-directory change of the redesign the core still derives the repository root from its own path, so a core copied next to the Gateway ends before `hello` and a missing core ends the run with `VerificationFailed`. Each core serves one run and exits. The Gateway may reuse
   synth across requests. As described in [§10.6](#106-synthetic-server-child-supervision-and-the-downstream-connection),
   `spawn.rs` creates each child suspended with an explicit list of its three standard handles and resumes it only
   after the Job check passes.
@@ -975,8 +971,8 @@ Downstream unknown states stay `outcome_unknown` without retry in every row.
   §11.9 codes; nothing else from a run (no code, value, ledger or run ID) is recorded.
 - doctor ([§10.10](#1010-doctor)) also reports whether the core executable is present at the §11.2 path
   and not a link. The core's `codemode doctor --json` reports each run lock's owner state (`live`, `ended`, `unproven`, §11.10). It still makes no downstream connection and starts no core.
-- Nesting diagnosis ([§7](#7-m2-design-inputs) item 1): the existing start hint check refuses G with
-  `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1`, and doctor reports the hint result. A `run_code` call is never refused on a
+- Nesting diagnosis ([§7](#7-m2-design-inputs) item 1): in a profile start (versions 1 and 2) the start hint check refuses G with
+  `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1`; in a version 3 start it warns on stderr and proceeds, and doctor reports the hint result and `nested_code_mode` ([§10.3](#103-start-mode-hints-and-host-identity), [§10.10](#1010-doctor)). A `run_code` call is never refused on a
   per-request guess; runs in a session whose hint is not `match` are left out of G claims
   ([§1](#1-execution-modes)).
 
@@ -998,36 +994,40 @@ Downstream unknown states stay `outcome_unknown` without retry in every row.
 
 ## 12. M3: exact synthetic authorization contract
 
-This section is the binding contract of the M3 change for synthetic data only: a common settings-origin proof, a strict settings version 2 with exact synthetic grants, one typed permission decision at every effect boundary, and the ordering of sends, receipts and cancellation. It settles the synthetic part of the [§2](#2-server-registration-and-authorization) intersection rule and the N-10 inputs of §8. It grants no real connection, account, credential, target or execution scope: real servers, authentication and the M4 policy stay design input. It records no result. [N-10](#n-10) stays unproved until each row of [conformance §8](conformance.md#8-n-10-synthetic-authorization-matrix) is met with its own independent evidence.
+This section is the binding contract of the M3 change for synthetic data only: a common settings loader, a strict settings version 2 with exact synthetic grants, one typed permission decision at every effect boundary, and the ordering of sends, receipts and cancellation. It settles the synthetic part of the [§2](#2-server-registration-and-authorization) intersection rule and the N-10 inputs of §8. It grants no real connection, account, credential, target or execution scope: real servers, authentication and the M4 policy stay design input. It records no result. [N-10](#n-10) stays unproved until each row of [conformance §8](conformance.md#8-n-10-synthetic-authorization-matrix) is met with its own independent evidence.
 
 ### 12.1 Scope, precedence and versions
 
-- Precedence: where this section and §10 or §11 differ, this section binds. That covers the settings-origin proof (§12.2), v2 policy (§12.3–§12.5) and the send, receipt, cancellation and publication ordering of §12.9, which applies to both settings versions. Everything else in §10 and §11 stands for v1 unchanged, with its caps, error forms, fixed fixtures and golden vectors. The settings version is independent of the two MCP revisions of §10.9, and neither selects the other.
-- Unchanged by M3: the standalone Mock Broker, the relay and IPC wire contracts, the core's fixture list and validation, the Worker, the synth catalog and executable, the Job, the executable layout, the fixed mode of a profile and the local records format.
-- The only settings versions are 1 and 2. A profile is one trusted mode decision for one Host ([D-13](decisions.md#d-13) item 3). Mode, expected Host and the selected policy are frozen before any stdio is read and never change in a process.
+- Precedence: where this section and §10 or §11 differ, this section binds. That covers the settings load, selection and refusals (§12.2), v2 policy (§12.3–§12.5) and the send, receipt, cancellation and publication ordering of §12.9, which applies to both settings versions. Everything else in §10 and §11 stands for v1 unchanged, with its caps, error forms, fixed fixtures and golden vectors. The settings version is independent of the two MCP revisions of §10.9, and neither selects the other.
+- Unchanged by M3: the standalone Mock Broker, the relay and IPC wire contracts, the core's fixture list and validation, the Worker, the synth catalog and executable, the Job, the fixed mode of a profile and the local records format.
+- The settings versions are 1, 2 and 3. Versions 1 and 2 need `--profile` and are the legacy forms; version 3 ([§10.2](#102-settings-profiles-and-registration)) takes `--host`. A profile is one trusted mode decision for one Host ([D-13](decisions.md#d-13) item 3); a version 3 start has no profile or expected Host, only the label and the effective mode. Mode, expected Host (versions 1 and 2) and the selected policy are frozen before any stdio is read and never change in a process.
 
 ### 12.2 Settings origin and format selection
 
-- Commands: exactly `codemode-gateway serve --profile NAME` and `codemode-gateway doctor --profile NAME`, as in §10.3. No other launch form, argument, environment variable, working directory, second file, project content, tool output or `serverInfo` selects a policy or a version. No input on stdio can select another profile.
-- Order, for both commands and both versions:
-  1. Establish the origin **before reading a selector**: starting from the running executable (§10.2), hold the directory chain and the settings file under the proof below. Missing, ambiguous or conflicting proof refuses both versions before any settings byte is interpreted and before any peer starts.
-  2. Read one bounded snapshot (at most 64 KiB, with a one-byte oversize probe) from the same held handle, then verify again that identities, content-change facts, owners and permissions are unchanged. On any change discard the snapshot without inspecting its version.
-  3. Parse the original bytes once with the strict visitor (UTF-8, one complete object, exact fields and types, unique decoded names at every depth) and select exactly one schema by the required top-level integer `version`: 1 or 2. A signed, fractional, exponential, string, Boolean or null selector, any other number or a missing selector refuses the start. No loader retries after an error.
-- Proof as implemented (static review of the current code; each failure is a fixed, data-free refusal):
-  - The path is an absolute drive-letter path of at most 64 levels without alternate-stream syntax, on a fixed local NTFS volume. Every component is on that one volume. Network, removable, UNC and other file systems are refused.
-  - Every component is opened read-only, without inheritance and without following a reparse point (a link is `SettingsLink`). A handle must report a disk object that is not delete-pending, whose final path name equals the expected path and whose file ID is nonzero. The settings file must be a regular file with exactly one link. Directories are held so that they cannot be deleted or renamed during the check; the file is also held against other writers.
-  - Owner: the settings file and its directory must belong to the current user. Every other directory must belong to the current user, SYSTEM, built-in Administrators or the operating-system installer service. Principals are compared by exact SID, with no group expansion.
-  - Permissions: the DACL must be present and valid, with at most 4096 entries, all plain allow or deny entries. An allow entry for any other principal is accepted only for read and execute rights, or for create-file and append on ancestor directories above the settings and image directories, or when it is inherit-only. Delete, delete-child, attribute writes, ownership and permission changes, or any other right for an untrusted principal, refuse the proof.
-  - The same facts are compared again after the read. A failed comparison never reaches version selection.
-- A missing, unsupported or unprovable object is `SettingsOrigin` ("cannot verify settings origin"; a missing path is `SettingsMissing`). This stricter common check can refuse a location the M2 loader accepted. That is a refusal of both versions; never retry, never adjust permissions and never fall back.
-- The trusted operator and system administrators are outside the adversary model. The proof is a point-in-time check of the objects held. It does not detect a change made after it by a principal that is trusted, and it does not authenticate any caller.
+- Commands: exactly the forms of §10.3, `serve` or `doctor` with at most one of `--host claude-code|codex` and `--profile NAME`. No other launch form, argument, environment variable, working directory, second file, project content, tool output or `serverInfo` selects a policy or a version. No input on stdio can select another profile or Host.
+- Origin and order, for both commands and every version:
+  1. The origin is one fixed path: `<state root>\settings.json`, where the state root comes from the running executable's install directory by the pure rule of [§10.2](#102-settings-profiles-and-registration). No marker file, environment variable, working directory or Known Folder is read.
+  2. One capped plain read (at most 64 KiB, with a one-byte oversize probe) with ordinary file calls, skipping one leading UTF-8 byte-order mark. No owner, DACL, volume, link, file-ID or handle-holding check applies to the file or its directories, and nothing is retried. A missing file (`NotFound`) means the built-in defaults, which equal `{"version":3}`, except that a `--profile` start refuses.
+  3. Parse the bytes once with the strict visitor (UTF-8, one complete object, exact fields and types, unique decoded names at every depth) and select exactly one schema by the required top-level integer `version`: 1, 2 or 3. A signed, fractional, exponential, string, Boolean or null selector, any other number or a missing selector refuses the start. Version 1 or 2 needs `--profile`, version 3 refuses it, and without `--profile` a version 1 or 2 file refuses.
+- Every refusal writes exactly one stderr line `codemode-gateway: settings invalid: <reason>`, nothing on stdout, and exits 2. The names are closed and each reason is built from a fixed template, a parser position (`line L column C`) or a member path (`$` is the file's object, `$.a.b` a member); a reason never prints a value, a key, an argument or an operating-system message, and `N` is only 1, 2 or 3:
+
+| Name | Reason |
+|---|---|
+| `SettingsUnreadable` | `cannot read the file` (a directory at the path, a permission or an I/O error; a missing file is not this case) |
+| `SettingsTooLarge` | `file is larger than 65536 bytes` |
+| `SettingsMalformed` | `not valid JSON at line L column C` |
+| `SettingsDuplicate` | `duplicate member at line L column C` (the parser's position where the duplicate was detected) |
+| `SettingsInvalid` | `missing member at <path>`, `unknown member in <path>` (the parent object; the key is not printed), `wrong type at <path>`, `unsupported value at <path>`, `unsupported version at $.version`, `version N needs --profile at $.version`, `version 3 does not accept --profile at $.version`, `no file: --profile needs a version 1 or 2 file`, and for versions 1 and 2 `schema mismatch for version N`; a version 1 or 2 schema error keeps its parser's name (`SettingsInvalid` or `SettingsDuplicate`) with that reason |
+
+  A `--profile` name absent from a version 1 or 2 file keeps its own fixed message (`UnknownProfile`).
 - All profiles and registrations, selected or not, are validated before an immutable process snapshot is built. A change needs a deliberate new launch. No file watcher, reload or merged source exists. Editing the file does not revoke a running snapshot; to withdraw a profile, stop its session and start a new process.
-- `doctor` uses the same loader and proof, never launches a peer, never authenticates, issues no grant and prints no list, argument, target, object identity or proof material. With a v2 snapshot it reads no historical record: the observation of §10.10 stays UNVERIFIED and no record is counted, because a record says nothing about a v2 policy.
+- The threat model of [D-17](decisions.md#d-17) leaves other local accounts out of scope, so the file's location and rights are not proven; repositories, MCP servers, tool output and generated code cannot register a server or reach the file's meaning, because only the user settings register servers ([R-08](product.md#r-08)).
+- `doctor` uses the same loader, never launches a peer, never authenticates, issues no grant and prints no list, argument, target or value of the file; its settings members carry the closed name and the same reason ([§10.10](#1010-doctor)). With a v2 snapshot it reads no historical record: the observation of §10.10 stays UNVERIFIED and no record is counted, because a record says nothing about a v2 policy.
 
 ### 12.3 Version 1 compatibility and version 2
 
-- **Version 1** keeps the exact schema of §10.2, the fixed `synth` catalog of §10.6, object arguments, tool behavior and wire behavior. It runs as a distinct compatibility policy inside the same decision engine: only explicitly registered pairs are effective, bounded by the compiled catalog. It cannot mint a v2 operation, supply a default to v2, authorize a real action or turn a v1 list into a v2 grant. The schema, catalog, argument behavior and caps stay as in M2, but it is subject to the common origin proof of §12.2 and the common ordering rules of §12.9.
-- **Version 2** is selected only by the file. Missing, ambiguous, malformed, unreadable, unsupported or failed v2 settings prevent startup. Parsing is never retried as v1, and nothing is inherited from a v1 list. A later explicit v1 selection in a new process is a new compatibility session. There is no downgrade within a session.
+- **Version 1** keeps the exact schema of §10.2, the fixed `synth` catalog of §10.6, object arguments, tool behavior and wire behavior. It runs as a distinct compatibility policy inside the same decision engine: only explicitly registered pairs are effective, bounded by the compiled catalog. It cannot mint a v2 operation, supply a default to v2, authorize a real action or turn a v1 list into a v2 grant. The schema, catalog, argument behavior and caps stay as in M2, but it is read by the loader of §12.2 (with `--profile`) and follows the common ordering rules of §12.9.
+- **Version 2** is selected only by the file (with `--profile`). Ambiguous, malformed, unreadable, unsupported or failed v2 settings prevent startup; a missing file is not version 2 but the version 3 defaults, which refuse `--profile`. Parsing is never retried as v1, and nothing is inherited from a v1 list. A later explicit v1 selection in a new process is a new compatibility session. There is no downgrade within a session.
 - A v2 file has exactly the five members shown. This minimal example is synthetic illustration only and is never installed by the product:
 
 ```json
@@ -1056,9 +1056,9 @@ This section is the binding contract of the M3 change for synthetic data only: a
 
 ### 12.4 Launch trust, profile and hint authority
 
-- The trusted operator fixes the executable, the argument vector including the one profile name and both stdio endpoints in user-controlled launch settings. A profile selects a preapproved entry. Neither a profile name, a client name, a version nor a matching hint authenticates a caller, and a party that controls the launch as the same user can select any other configured profile. No separation from such a party is claimed.
+- The trusted operator fixes the executable, the argument vector including the one `--host` value or profile name and both stdio endpoints in user-controlled launch settings. A profile selects a preapproved entry. Neither a profile name, a client name, a version nor a matching hint authenticates a caller, and a party that controls the launch as the same user can select any other configured profile. No separation from such a party is claimed.
 - A project-controlled launch (a project-selected argument, an unknown source or an unverified endpoint) is ineligible for deployment and for N-10 profile-isolation evidence. Provenance is never inferred from argv; launch control is recorded separately in the evidence ([conformance §8](conformance.md#8-n-10-synthetic-authorization-matrix)).
-- Hints keep the rules of §10.3: a definite environment contradiction refuses the start, an expected Host name is checked wherever the negotiated generation carries it on every request, missing required identity is refused, and optional unknown hints proceed as UNVERIFIED with no new grant. Client metadata, application versions, script approval, a discovered tool, earlier output and an announcement never authorize a later call.
+- Hints keep the rules of §10.3: in a profile start (versions 1 and 2) a definite environment contradiction refuses the start, an expected Host name is checked wherever the negotiated generation carries it on every request, and missing required identity is refused; in a version 3 start the contradiction is a warning, no name is expected or refused, and the record's category counts it. Optional unknown hints proceed as UNVERIFIED with no new grant. Client metadata, application versions, script approval, a discovered tool, earlier output and an announcement never authorize a later call.
 
 ### 12.5 The decision
 
@@ -1075,7 +1075,7 @@ Each row needs its decision before its effect, and an expected denial alone neve
 
 | Operation | Required decision before effect | Observable |
 |---|---|---|
-| Registration and profile | Origin, strict settings, profile, mode and hint checks | Refusal before any child, negotiation or tool traffic |
+| Registration and profile | Settings load and selection (§12.2), strict settings, profile or Host, mode and hint checks | Refusal before any child, negotiation or tool traffic |
 | Start or reuse synth | At least one effective downstream grant, valid launch binding, live scope and Job | At most one launch per process, no retry after a failure. A run grant alone never starts synth |
 | Negotiate | The startup decision, permitted phase, live deadline and budget | Each attempt is accounted; negotiation never changes policy |
 | Authenticate | No credentials exist; test identities follow §12.5 | No authentication exchange in the shipped Gateway |
@@ -1093,7 +1093,7 @@ Each row needs its decision before its effect, and an expected denial alone neve
 | Resources, prompts, unknown methods | Existing non-support | No capability advertised, no forwarding |
 
 - Strict decoding of the original bytes applies to v2 settings and to authorization-bearing Host, relay and synth messages, including nested duplicate decoded names; ambiguity is rejected before conversion to a map. A malformed Host envelope follows the existing guard path, a malformed relay frame is a relay violation, and a malformed downstream line closes the connection and keeps any send already started. A malformed argument is distinct from an unauthorized well-formed operation. For H, a structurally invalid argument keeps the existing invalid-argument error and a valid object that does not match the permitted tuple is a policy denial. Raw byte, depth and admission limits apply to the original messages. No peer scope marker survives ingress. v1 keeps its M2 wire behavior.
-- For a `learn` registration the rows above read as [§13.2](#13-m4-first-change-microsoft-learn-read-only-connection) states: *Start or reuse* needs at least one effective Learn grant and selects the compiled connector, with no child, Job or image proof, and *H list*, *H direct call* and *Final send or cancel* use the Learn tuples. No route reaches a network connection except through the peer of §13.4, and a denial of any of them has zero connections.
+- For a `learn` registration the rows above read as [§13.2](#13-m4-first-change-microsoft-learn-read-only-connection) states: *Start or reuse* needs at least one effective Learn grant and selects the compiled connector, with no child or Job, and *H list*, *H direct call* and *Final send or cancel* use the Learn tuples. No route reaches a network connection except through the peer of §13.4, and a denial of any of them has zero connections.
 
 ### 12.7 Catalog, projection and metadata
 
@@ -1105,8 +1105,8 @@ Each row needs its decision before its effect, and an expected denial alone neve
 ### 12.8 Child launch and image proof
 
 - Both versions keep the launcher contract of §10.6 and the core boundary of §11.2: one fixed synth executable without arguments, the minimal environment and the exact handle list, created suspended, checked against the Job, then resumed. Nothing from settings, protocol input or test metadata names an executable, and nothing changes permissions or elevates.
-- Version 2 additionally proves the fixed image of **both** the core and synth with the object proof of §12.2 (read-only, non-inheritable handles, pinned ancestors, no reparse points, single link, final path, volume and file ID, owner and permissions). The image is held through suspended creation, the actual suspended process image name is compared to the held object's final native path and not to a second lookup, and the held facts are verified once more before resume. A discrepancy before create gives zero launches; a failed proof after create gives zero resumes and zero peer messages. Termination requests and observed exits are recorded separately, and the retained startup slots of §10.6 keep their meaning.
-- The proof establishes local launch identity only. It does not sandbox synth, and v1 launches are unchanged.
+- The fixed images are the leaves `codemode-synth-server.exe` and `codemode.exe` of the install directory ([§10.2](#102-settings-profiles-and-registration)): each must be a regular file that is not a link or reparse point, which `doctor` also reports. No owner, DACL, volume, file-ID or held-handle proof of the image or of the directories above it exists, and a version 2 policy adds none: the threat model of [D-17](decisions.md#d-17) leaves other local accounts out of scope, and the per-run checks that remain are the Job check before resume and the sandbox's own checks. A start whose image is missing or is not a regular file ends through the existing path (synth: `ServerUnavailable`; core: `VerificationFailed`) with zero resumes and zero peer messages.
+- The leaf check establishes launch identity only for this process. It does not sandbox synth, and v1 launches are unchanged.
 
 ### 12.9 Ordering, writers, receipts and cancellation
 
@@ -1235,4 +1235,4 @@ This section is the binding contract of the first M4 change (m4-learn-readonly):
 ### 13.10 Evidence and what does not exist
 
 - The proof is synthetic. A fake Streamable HTTP server (own test code under `tests/support`, no socket) sits behind the connector seam of `Launch::Remote`, which tests use in place of the production connector; no file under `tests/` names `Launch::Learn`. Wire frames are golden vectors under `tests/vectors/learn/` with owner-approved hashes. `tests/generations.rs` skips that folder as it skips `relay/`; `tests/support/learn_fake.rs` checks it as a whole set (the approved file list and a SHA-256 of every file, with a panic on any missing, extra or changed file). The rows and commands are in [conformance §9](conformance.md#9-learn-synthetic-matrix-m4).
-- TLS is covered by the configuration test and static review; end to end it is shown only by the one owner-authorized metadata-only contact of m4-learn-live-root (one `server/discover` and the `tools/list` of the same Host request, through the ignored live driver in a private fixture root), which passed. Every further live step needs its own owner authority and rechecks the Native support conditions; without it no `learn` settings file is placed at the trusted settings path and no Host is launched with a Learn profile. A live request cannot be recalled: the service sees its time, query text, transport metadata and the source address.
+- TLS is covered by the configuration test and static review; end to end it is shown only by the one owner-authorized metadata-only contact of m4-learn-live-root (one `server/discover` and the `tools/list` of the same Host request, through the ignored live driver in a private fixture root), which passed. Every further live step needs its own owner authority and rechecks the Native support conditions; without it no `learn` settings file is placed at the settings path of [§10.2](#102-settings-profiles-and-registration) and no Host is launched with a Learn profile. A live request cannot be recalled: the service sees its time, query text, transport metadata and the source address.

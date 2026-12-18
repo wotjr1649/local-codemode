@@ -1,7 +1,6 @@
 //! The `codemode-gateway` executable: `serve` (R3, R6) and `doctor` (R10).
 
 use std::io::Write;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use codemode_gateway::doctor::{self, Inputs};
@@ -9,11 +8,13 @@ use codemode_gateway::downstream::{Launch, REVISIONS, SYNTH_EXE};
 use codemode_gateway::guard::SessionEnd;
 use codemode_gateway::job::{self, SelfJob};
 use codemode_gateway::record::{self, JobResult, Record};
-use codemode_gateway::root::root_from_current_exe;
+use codemode_gateway::root::{install_dir_from_current_exe, state_root};
 use codemode_gateway::run::CoreLaunch;
 use codemode_gateway::server;
 use codemode_gateway::settings::Configuration;
-use codemode_gateway::start::{self, Command, HINT_VAR, StartError};
+use codemode_gateway::start::{
+    self, Command, HINT_VAR, HINT_WARNING, HintResult, Refusal, Selector, StartError,
+};
 
 fn main() {
     let args: Option<Vec<String>> = std::env::args_os()
@@ -24,11 +25,11 @@ fn main() {
         .ok_or(StartError::Usage)
         .and_then(|a| start::parse_args(&a))
     {
-        Ok(a) if a.command == Command::Serve => serve(&a.profile),
-        Ok(a) => doctor(&a.profile),
-        Err(e) => Err(e),
+        Ok(a) if a.command == Command::Serve => serve(&a.selector),
+        Ok(a) => doctor(&a.selector),
+        Err(e) => Err(e.into()),
     };
-    let (code, line, deadline) = code.unwrap_or_else(|e| (2, Some(e.message()), None));
+    let (code, line, deadline) = code.unwrap_or_else(|r: Refusal| (2, Some(r.line()), None));
     // A Host that stops reading can leave a blocking stdout write holding the stdout lock, so the last line and the
     // flushes run on their own thread and are waited for only a bounded time: at most `FLUSH_WAIT`, and never past
     // the one absolute deadline the whole shutdown shares. The remaining time is taken at the receive itself.
@@ -43,27 +44,24 @@ fn main() {
     std::process::exit(code)
 }
 
-/// The directory of the running executable under the canonical root (layout already checked by R2).
-fn exe_dir(root: &Path) -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    let profile_dir = exe.parent()?.file_name()?;
-    Some(
-        root.join("target")
-            .join("gateway")
-            .join("x86_64-pc-windows-msvc")
-            .join(profile_dir),
-    )
-}
-
 /// Exit code, an optional final stderr line and the shutdown's absolute end (when it had one).
-type Finish = (i32, Option<&'static str>, Option<std::time::Instant>);
+type Finish = (i32, Option<String>, Option<std::time::Instant>);
 
-fn serve(name: &str) -> Result<Finish, StartError> {
-    let root = root_from_current_exe()?;
-    let dir = exe_dir(&root).ok_or(StartError::RootLayout)?;
-    let settings = Configuration::load(&root)?;
+fn serve(selector: &Selector) -> Result<Finish, Refusal> {
+    let install = install_dir_from_current_exe()?;
+    let root = state_root(&install);
+    let settings = Configuration::select(&root, selector)?;
+    let name = selector.label();
     let profile = *settings.profile(name)?;
-    let hint = start::enforce_hint(profile.mode, std::env::var(HINT_VAR).ok().as_deref())?;
+    let hint = start::enforce_hint(
+        profile.mode,
+        std::env::var(HINT_VAR).ok().as_deref(),
+        profile.host.is_some(),
+    )?;
+    if hint == HintResult::Contradiction {
+        // Only a version 3 start gets here: the contradiction is a warning, not a refusal (I8).
+        eprintln!("{HINT_WARNING}");
+    }
     let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -78,10 +76,12 @@ fn serve(name: &str) -> Result<Finish, StartError> {
         )
     });
     let registration = settings.registration(name)?;
+    // Retention (I9): best effort, whether or not this process records, and never a reason to refuse the start.
+    record::prune(&record::records_dir(&root));
     let launch = if registration.learn() {
         Launch::Learn
     } else {
-        Launch::Exe(dir)
+        Launch::Exe(install.clone())
     };
     let done = runtime.block_on(server::run_until(
         registration,
@@ -90,7 +90,7 @@ fn serve(name: &str) -> Result<Finish, StartError> {
         hint,
         Arc::new(SelfJob),
         launch,
-        CoreLaunch::Exe(root.clone()),
+        CoreLaunch::Exe(install),
         publish,
         tokio::io::stdin(),
         tokio::io::stdout(),
@@ -100,7 +100,7 @@ fn serve(name: &str) -> Result<Finish, StartError> {
     std::mem::forget(runtime);
     Ok((
         if done.end == SessionEnd::Eof { 0 } else { 1 },
-        done.line,
+        done.line.map(str::to_owned),
         Some(done.deadline.into_std()),
     ))
 }
@@ -118,31 +118,36 @@ async fn console() {
     }
 }
 
-fn doctor(name: &str) -> Result<Finish, StartError> {
-    let root = root_from_current_exe();
+fn doctor(selector: &Selector) -> Result<Finish, Refusal> {
+    let name = selector.label();
+    let install = install_dir_from_current_exe();
+    let root = install.as_deref().map(state_root).map_err(|e| *e);
     let settings = root
         .as_deref()
-        .map_err(|e| *e)
-        .and_then(Configuration::load);
+        .map_err(|e| Refusal::from(*e))
+        .and_then(|root| Configuration::select(root, selector));
     let profile = settings
         .as_ref()
         .ok()
         .and_then(|s| s.profile(name).ok().copied());
     let hint_value = std::env::var(HINT_VAR).ok();
-    let synth = root
+    let synth = install
         .as_deref()
         .ok()
-        .and_then(exe_dir)
         .map_or(doctor::SynthCheck::Missing, |d| {
             doctor::check_synth(&d.join(SYNTH_EXE))
         });
-    let core = root
+    let core = install
         .as_deref()
         .map_or(doctor::SynthCheck::Missing, doctor::check_core);
     let revisions: Vec<&str> = REVISIONS.iter().map(|r| r.as_str()).collect();
     let inputs = Inputs {
         root: root.as_deref().map_err(|e| *e),
-        settings: settings.as_ref().map(|_| ()).map_err(|e| *e),
+        settings: settings.as_ref().map(|_| ()).map_err(Clone::clone),
+        host: match selector {
+            Selector::Host(host) => *host,
+            Selector::Profile(_) => None,
+        },
         profile: profile.map(|p| (name, p)),
         hint: profile.map(|p| start::check_hint(p.mode, hint_value.as_deref())),
         job_probe: match job::probe() {

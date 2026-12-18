@@ -319,7 +319,8 @@ impl Registration {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Principal {
     pub mode: Mode,
-    pub host: Host,
+    /// The profile's Host in a version 1 or 2 start; a version 3 start has none.
+    pub host: Option<Host>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -367,7 +368,7 @@ mod tests {
     fn selected_grants(grants: Grants, mode: Mode) -> (Registration, Principal) {
         let profile = Profile {
             mode,
-            host: Host::Codex,
+            host: Some(Host::Codex),
             record: false,
         };
         (
@@ -412,7 +413,7 @@ mod tests {
                 );
                 let wrong = Principal {
                     mode: p.mode,
-                    host: Host::ClaudeCode,
+                    host: Some(Host::ClaudeCode),
                 };
                 assert!(!registration.allows_call(&wrong, &tool(SERVER_ID, name), &args));
                 cases += 1;
@@ -587,7 +588,7 @@ mod tests {
     fn learn_registration(grants: Grants, mode: Mode) -> (Registration, Principal) {
         let profile = Profile {
             mode,
-            host: Host::Codex,
+            host: Some(Host::Codex),
             record: false,
         };
         (
@@ -792,7 +793,7 @@ mod tests {
                 );
                 let wrong_host = Principal {
                     mode: principal.mode,
-                    host: Host::ClaudeCode,
+                    host: Some(Host::ClaudeCode),
                 };
                 assert!(!registration.allows_call(
                     &wrong_host,
@@ -900,7 +901,10 @@ mod tests {
         let some = reg(&[("synth", &["echo", "fail"])]);
         for mode in [Mode::G, Mode::H] {
             for host in [Host::ClaudeCode, Host::Codex] {
-                let p = Principal { mode, host };
+                let p = Principal {
+                    mode,
+                    host: Some(host),
+                };
                 assert_eq!(decide(&none, &p, &server("synth")), Decision::Deny);
                 assert_eq!(decide(&none, &p, &tool("synth", "echo")), Decision::Deny);
                 assert_eq!(decide(&empty, &p, &server("synth")), Decision::Deny);

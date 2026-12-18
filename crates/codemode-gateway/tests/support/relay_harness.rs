@@ -52,7 +52,10 @@ pub fn raw(
     core: CoreLaunch,
     job: Result<(), JobError>,
 ) -> Session {
-    let principal = Principal { mode, host };
+    let principal = Principal {
+        mode,
+        host: Some(host),
+    };
     let ds = Arc::new(Downstream::new(
         registration.clone(),
         principal,

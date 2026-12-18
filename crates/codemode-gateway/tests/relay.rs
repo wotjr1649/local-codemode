@@ -294,7 +294,7 @@ async fn play(name: &str, v: &Value) {
     let registration = registration(&allow);
     let principal = Principal {
         mode: Mode::G,
-        host: Host::ClaudeCode,
+        host: Some(Host::ClaudeCode),
     };
     let downstream = Arc::new(Downstream::new(
         registration.clone(),
