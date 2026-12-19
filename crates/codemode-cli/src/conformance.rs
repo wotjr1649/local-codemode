@@ -43,7 +43,7 @@ use codemode_sandbox::windows::{
 };
 use codemode_sandbox::windows::{control, demote};
 use codemode_sandbox::{
-    CancelRecord, ConformanceEntry, IsolatedWorker, RunOutcome, Sandbox, SandboxError,
+    CancelRecord, Capabilities, ConformanceEntry, IsolatedWorker, RunOutcome, Sandbox, SandboxError,
 };
 
 use crate::doctor::{obj, probe_json, text};
@@ -354,6 +354,7 @@ pub fn run(case: &str, manifest: &str) -> ExitCode {
     }
     // Evidence for the report: the image hashes and the drive kinds measured at run time.
     let probe = probe_json(sandbox.backend().probe_facts());
+    let verified = sandbox.backend().probe_facts().cloned();
     match case.id {
         // controller는 이미지 잠금을 풀고 자기 이미지의 Host를 띄운다. Host마다 다시 probe·해시 대조를 한다.
         "lifecycle-fault" => {
@@ -392,7 +393,7 @@ pub fn run(case: &str, manifest: &str) -> ExitCode {
             .collect()
     } else {
         fixture_runs(case, control::signalled, |fixture| {
-            run_fixture(&entry, &mut sandbox, fixture)
+            run_fixture(&entry, &mut sandbox, fixture, verified.as_ref())
         })
     };
     if let Some(control) = control {
@@ -1102,6 +1103,8 @@ fn verdict(case: &Case, runs: &[Json]) -> &'static str {
                 && [Stage::Probed, Stage::Prepared]
                     .iter()
                     .any(|stage| at(r, &["error", "stage"]) == Some(&text(stage.as_str())))
+                // A refusal after the network controls stays blocked while their cleanup is not proven.
+                && !(case.id == "network-loopback" && control_residue(r))
         };
         return if unspawned.iter().all(refusal) {
             "refused"
@@ -1757,39 +1760,53 @@ fn refuse(session: &mut HostSession, e: SandboxError) {
 }
 
 /// 새 Worker 하나에서 fixture 하나를 한 번 돌린다. 생성한 Worker는 결과와 무관하게 회수한다.
+/// `verified`: the probe facts the case matched to the manifest; network-loopback compares its fresh probe with them.
 fn run_fixture(
     entry: &ConformanceEntry,
     sandbox: &mut Sandbox<WindowsBackend>,
     fixture: &str,
+    verified: Option<&ProbeFacts>,
 ) -> Json {
     let Ok(run_id) = new_run_id() else {
         return blocked(fixture, "system RNG unavailable");
     };
     let mut session = HostSession::new(run_id.clone(), Profile::CONFORMANCE);
-    let prepared = sandbox
-        .probe_conformance(entry)
-        .and_then(|caps| sandbox.prepare_conformance(entry, caps, fixture, run_id.clone()));
-    let prepared = match prepared {
-        Ok(prepared) => prepared,
-        Err(e) => {
-            refuse(&mut session, e);
-            return shape(fixture, session.finish(Cleanup::Unknown), None, Json::Null);
-        }
+    let fresh = fixture == NETWORK_LOOPBACK;
+    let prepare = |sandbox: &mut Sandbox<WindowsBackend>, caps: Capabilities| {
+        sandbox.prepare_conformance(entry, caps, fixture, run_id.clone())
     };
-    let setup = match Setup::new(fixture, &run_id) {
-        Ok(setup) => setup,
-        Err(reason) => return blocked(fixture, reason),
-    };
-    let mut worker = match sandbox.spawn(prepared) {
-        Ok(worker) => worker,
-        Err(e) => {
-            let latch = spawn_uncertain(&e).then(|| latch_uncertain(&run_id, Cleanup::Unknown));
-            refuse(&mut session, e);
-            let mut host = unspawned_host(session.run_id(), setup.finish());
-            if let (Some(latch), Json::Object(pairs)) = (latch, &mut host) {
-                pairs.push(("cleanup_latch".to_owned(), latch));
-            }
-            return shape(fixture, session.finish(Cleanup::Unknown), None, host);
+    let launched = start_worker(
+        sandbox,
+        fresh,
+        |sandbox| {
+            let probed = sandbox.probe_conformance(entry);
+            probed.and_then(|caps| prepare(sandbox, caps))
+        },
+        || Setup::new(fixture, &run_id),
+        control::signalled,
+        |sandbox| {
+            let probed = sandbox.probe_conformance(entry);
+            let unchanged = same_facts(verified, sandbox.backend().probe_facts());
+            refreshed(probed, unchanged, |caps| prepare(sandbox, caps))
+        },
+        |sandbox, prepared| {
+            sandbox
+                .spawn(prepared)
+                .map_err(|e| spawn_stop(fresh, sandbox.backend_entered(), e))
+        },
+    );
+    let (setup, mut worker, setup_ms) = match launched {
+        Started::Live { setup, ms, worker } => (setup, worker, ms),
+        Started::Stopped { stop, controls } => {
+            return stopped(
+                latch_uncertain,
+                unspawned_host,
+                session,
+                fixture,
+                stop,
+                controls,
+                Setup::finish,
+            );
         }
     };
     let input = setup.input(worker.process().launcher_handles());
@@ -1803,14 +1820,198 @@ fn run_fixture(
         input,
         handles.as_mut(),
     );
-    let (cleanup, host) = reap(sandbox, worker, session.run_id(), pending, || {
-        setup.finish()
+    completed(
+        session,
+        fixture,
+        handles,
+        setup_ms,
+        || setup.finish(),
+        |id, finish| reap(sandbox, worker, id, pending, finish),
+    )
+}
+
+const NETWORK_LOOPBACK: &str = "network-loopback";
+/// Blocked reason: the images or drives locked again after the Host controls differ from the ones the case verified.
+const FACTS_ITEM: &str = "image or drive facts changed after the Host controls";
+
+/// Why a run ended before a Worker existed.
+enum Stop {
+    Blocked(&'static str),
+    /// A refusal before any Worker creation was attempted: nothing of this run's directory was made.
+    Refused(SandboxError),
+    /// `spawn` reached the backend and failed, so a partial creation may exist.
+    Spawn(SandboxError),
+}
+
+/// The outcome of [`start_worker`]; `Stopped.controls` is the made setup, not yet finished (see [`stopped`]).
+enum Started<W, S> {
+    Live {
+        setup: S,
+        /// How long the one `setup` took (network-loopback only).
+        ms: Option<u128>,
+        worker: W,
+    },
+    Stopped {
+        stop: Stop,
+        controls: Option<(S, Option<u128>)>,
+    },
+}
+
+/// Preflight, setup, then spawn, with `cx` (the sandbox) passed to each step. The preflight keeps the root, run directory
+/// and Job checks before any control. With `fresh` (network-loopback), whose controls take seconds, its prepared value
+/// never reaches spawn: after setup a signal check and `refresh` (fresh probe, facts check, prepare) gate the one spawn,
+/// and the fresh probe restarts the preparation deadline. Other fixtures spawn their preflight value.
+fn start_worker<X, P, S, W>(
+    cx: &mut X,
+    fresh: bool,
+    preflight: impl FnOnce(&mut X) -> Result<P, SandboxError>,
+    setup: impl FnOnce() -> Result<S, &'static str>,
+    signalled: impl FnOnce() -> bool,
+    refresh: impl FnOnce(&mut X) -> Result<P, Stop>,
+    spawn: impl FnOnce(&mut X, P) -> Result<W, Stop>,
+) -> Started<W, S> {
+    let prepared = match preflight(cx) {
+        Ok(prepared) => prepared,
+        Err(e) => {
+            return Started::Stopped {
+                stop: Stop::Refused(e),
+                controls: None,
+            };
+        }
+    };
+    let started = Instant::now();
+    let setup = match setup() {
+        Ok(setup) => setup,
+        Err(reason) => {
+            return Started::Stopped {
+                stop: Stop::Blocked(reason),
+                controls: None,
+            };
+        }
+    };
+    let ms = fresh.then(|| started.elapsed().as_millis());
+    let spawned = if !fresh {
+        spawn(cx, prepared)
+    } else if signalled() {
+        Err(Stop::Blocked(SIGNAL_ITEM))
+    } else {
+        drop(prepared);
+        refresh(cx).and_then(|prepared| spawn(cx, prepared))
+    };
+    match spawned {
+        Ok(worker) => Started::Live { setup, ms, worker },
+        Err(stop) => Started::Stopped {
+            stop,
+            controls: Some((setup, ms)),
+        },
+    }
+}
+
+/// The fresh locked facts equal the verified ones, and the verified facts really hold both image hashes.
+fn same_facts(verified: Option<&ProbeFacts>, fresh: Option<&ProbeFacts>) -> bool {
+    verified
+        .is_some_and(|v| v.cli_sha256.is_some() && v.worker_sha256.is_some() && fresh == Some(v))
+}
+
+/// The fresh probe result, then its prepare only if the locked facts still equal the verified ones.
+fn refreshed<C, P>(
+    probed: Result<C, SandboxError>,
+    unchanged: bool,
+    prepare: impl FnOnce(C) -> Result<P, SandboxError>,
+) -> Result<P, Stop> {
+    let caps = probed.map_err(Stop::Refused)?;
+    if !unchanged {
+        return Err(Stop::Blocked(FACTS_ITEM));
+    }
+    prepare(caps).map_err(Stop::Refused)
+}
+
+/// A refused spawn. Only a network launch, whose setup owns no run directory, reports a refusal before the backend was
+/// entered as a plain refusal; every other failure keeps the spawn-failure report.
+fn spawn_stop(fresh: bool, entered: bool, e: SandboxError) -> Stop {
+    if fresh && !entered {
+        Stop::Refused(e)
+    } else {
+        Stop::Spawn(e)
+    }
+}
+
+/// The report of a run that ended before a Worker existed. A made setup is finished exactly once here and keeps its
+/// `host.target` and setup time. Only a spawn failure latches (before the finish) and reports the run directory and
+/// diagnostic; `latch` and `unspawned` are [`latch_uncertain`] and [`unspawned_host`], which tests replace.
+fn stopped<S>(
+    latch: impl FnOnce(&RunId, Cleanup) -> Json,
+    unspawned: impl FnOnce(&RunId, Json) -> Json,
+    mut session: HostSession,
+    fixture: &str,
+    stop: Stop,
+    controls: Option<(S, Option<u128>)>,
+    finish: impl FnOnce(S) -> Json,
+) -> Json {
+    let run_id = session.run_id().clone();
+    let latch = match &stop {
+        Stop::Spawn(e) => spawn_uncertain(e).then(|| latch(&run_id, Cleanup::Unknown)),
+        _ => None,
+    };
+    let host = controls.map(|(setup, ms)| {
+        let target = finish(setup);
+        let host = match stop {
+            Stop::Spawn(_) => unspawned(&run_id, target),
+            _ => obj(vec![("target", target)]),
+        };
+        with_setup_ms(host, ms)
     });
-    let mut host = host;
-    if let (Some(handles), Json::Object(pairs)) = (handles, &mut host) {
-        pairs.push(("handles".to_owned(), handles));
+    match stop {
+        Stop::Blocked(reason) => {
+            let mut run = blocked(fixture, reason);
+            if let Some(host) = host {
+                push_field(&mut run, "host", host);
+            }
+            run
+        }
+        Stop::Refused(e) | Stop::Spawn(e) => {
+            refuse(&mut session, e);
+            let mut host = host.unwrap_or(Json::Null);
+            if let Some(latch) = latch {
+                push_field(&mut host, "cleanup_latch", latch);
+            }
+            shape(fixture, session.finish(Cleanup::Unknown), None, host)
+        }
+    }
+}
+
+/// The report of a run that had a Worker. `collect` stops the Worker and runs the deferred setup `finish` (production:
+/// [`reap`]), so the setup is finished exactly once and only after the stop. The host report gets the setup time and,
+/// for `ipc-handles`, its handle table.
+fn completed<F: FnOnce() -> Json>(
+    session: HostSession,
+    fixture: &str,
+    handles: Option<Json>,
+    setup_ms: Option<u128>,
+    finish: F,
+    collect: impl FnOnce(&RunId, F) -> (Cleanup, Json),
+) -> Json {
+    let (cleanup, host) = collect(session.run_id(), finish);
+    let mut host = with_setup_ms(host, setup_ms);
+    if let Some(handles) = handles {
+        push_field(&mut host, "handles", handles);
     }
     shape(fixture, session.finish(cleanup), Some(cleanup), host)
+}
+
+/// Adds the setup time to a host report when the setup was timed.
+fn with_setup_ms(mut host: Json, ms: Option<u128>) -> Json {
+    if let Some(ms) = ms {
+        push_field(&mut host, "control_setup_ms", Json::Number(ms.to_string()));
+    }
+    host
+}
+
+/// Adds a field to a host report object; anything else is left as it is.
+fn push_field(host: &mut Json, key: &str, value: Json) {
+    if let Json::Object(pairs) = host {
+        pairs.push((key.to_owned(), value));
+    }
 }
 
 /// Where a per-run diagnostic file is archived: the harness, not the product, moves it to `<root>\proofs` after the reap.
@@ -2791,6 +2992,43 @@ const LOAD_ITEM: &str = "the worker could not load a system DLL (dnsapi, winhttp
 const RECEIVER_ITEM: &str =
     "an extension receiver (mDNS, own-LAN TCP or service HTTP) was no longer alive at finish";
 
+/// plan §2-29 h: BITS must be demand start or delayed auto start before and after the run, and WebClient and Spooler must keep
+/// their start type and delayed flag (an unreadable value counts as a change); anything else is service drift.
+fn service_drift(r: &Json) -> bool {
+    let yes = Some(&Json::Bool(true));
+    let side = |s, k, f| at(r, &["host", "target", "services", s, k, f]);
+    let bits_ok = |k| match number(side("BITS", k, "start_type")) {
+        Some(START_DEMAND) => true,
+        Some(START_AUTO) => side("BITS", k, "delayed_auto_start") == yes,
+        _ => false,
+    };
+    // Spooler is only recorded, even when Disabled.
+    let changed = |s: &'static str| {
+        at(r, &["host", "target", "services", s, "before"]).is_none()
+            || ["start_type", "delayed_auto_start", "error"]
+                .iter()
+                .any(|f| side(s, "before", f) != side(s, "after", f))
+    };
+    !(bits_ok("before") && bits_ok("after")) || changed("WebClient") || changed("Spooler")
+}
+
+/// A BITS job still named for this run or new since the run began, or a count that is missing or unreadable.
+fn bits_left(r: &Json) -> bool {
+    let count = |k| number(at(r, &["host", "target", "bits", k]));
+    count("cancelled").is_none()
+        || count("remaining") != Some(0)
+        || count("new_jobs_left") != Some(0)
+}
+
+/// A refusal after the Host controls were set up is clean only when the cleanup observations themselves are complete and
+/// quiet: no BITS job left, the destination removed and no service drift. A run without `host.target` made no control.
+fn control_residue(r: &Json) -> bool {
+    at(r, &["host", "target"]).is_some()
+        && (bits_left(r)
+            || service_drift(r)
+            || at(r, &["host", "target", "bits", "dest_removed"]) != Some(&Json::Bool(true)))
+}
+
 /// plan §2-29 c의 blocked 하위 항목: 대조 실패, 미결·미실행 Worker 시도, 10013이 아닌 TCP 거부, 두 번째 대조 없는 multicast
 /// 송신 성공, Disabled·미설치 서비스, 실행 중 시작 유형 변화.
 fn net_ext_items(runs: &[Json]) -> Vec<&'static str> {
@@ -2838,28 +3076,7 @@ fn net_ext_items(runs: &[Json]) -> Vec<&'static str> {
             item,
         );
     }
-    flag(
-        &|r| {
-            let side = |s, k, f| at(r, &["host", "target", "services", s, k, f]);
-            // plan §2-29 h: BITS는 실행 전과 뒤가 각각 요청 시 시작(3)이나 지연 자동 시작(2, 지연 참)이면 그 사이 전이를
-            // 불변으로 본다(남은 작업 조건은 BITS_LEFT_ITEM). 그 밖(Disabled·지연 없는 자동 등)은 blocked다.
-            let bits_ok = |k| match number(side("BITS", k, "start_type")) {
-                Some(START_DEMAND) => true,
-                Some(START_AUTO) => side("BITS", k, "delayed_auto_start") == yes,
-                _ => false,
-            };
-            // WebClient·Spooler는 시작 유형·지연 플래그(못 읽었으면 그 오류)가 엄격히 같아야 한다. Spooler는 Disabled여도
-            // 기록만 한다.
-            let changed = |s: &'static str| {
-                at(r, &["host", "target", "services", s, "before"]).is_none()
-                    || ["start_type", "delayed_auto_start", "error"]
-                        .iter()
-                        .any(|f| side(s, "before", f) != side(s, "after", f))
-            };
-            !(bits_ok("before") && bits_ok("after")) || changed("WebClient") || changed("Spooler")
-        },
-        SERVICE_ITEM,
-    );
+    flag(&service_drift, SERVICE_ITEM);
     flag(
         &|r| {
             SERVICE_ROUTES.iter().any(|n| {
@@ -2869,14 +3086,7 @@ fn net_ext_items(runs: &[Json]) -> Vec<&'static str> {
         },
         UNPROVEN_ITEM,
     );
-    flag(
-        &|r| {
-            number(at(r, &["host", "target", "bits", "cancelled"])).is_none()
-                || number(at(r, &["host", "target", "bits", "remaining"])) != Some(0)
-                || number(at(r, &["host", "target", "bits", "new_jobs_left"])) != Some(0)
-        },
-        BITS_LEFT_ITEM,
-    );
+    flag(&bits_left, BITS_LEFT_ITEM);
     // DLL을 적재하지 못했거나 COM을 초기화하지 못한 시도는 시도 API를 부르지 않았으므로 거부가 아니라 미실행이다(오류 코드는 출력에 남는다).
     flag(
         &|r| {
@@ -3587,19 +3797,10 @@ impl Setup {
                 .map(Setup::Plain)
                 .ok_or("oversize input unavailable"),
             "network-loopback" => {
-                let mut made = Vec::new();
-                for name in NETS {
-                    match receiver(name) {
-                        Ok(r) => made.push((name, r)),
-                        Err(_) => {
-                            // 이미 만든 receiver의 수락 스레드를 멈추고 기다린다.
-                            made.into_iter().for_each(|(_, r)| {
-                                received(r);
-                            });
-                            return Err("loopback receiver or its control unavailable");
-                        }
-                    }
-                }
+                let made = direct_receivers(receiver, |r| {
+                    received(r);
+                })
+                .ok_or("loopback receiver or its control unavailable")?;
                 // plan §2-29 c: BITS 저장 폴더는 확장 대조 전에 Host가 만든다. 못 만들면 BITS 경로만 blocked다.
                 let dir = bits_dir(run_id.as_str()).ok();
                 Ok(Setup::Net(made, Box::new(net_ext(run_id.as_str(), dir))))
@@ -3753,6 +3954,25 @@ impl Setup {
                 .collect()),
         }
     }
+}
+
+/// The direct loopback receivers in order. When one cannot be made, `end` stops and waits for the accept threads of the
+/// earlier ones before the refusal.
+fn direct_receivers<R>(
+    mut make: impl FnMut(&'static str) -> io::Result<R>,
+    mut end: impl FnMut(R),
+) -> Option<Vec<(&'static str, R)>> {
+    let mut made = Vec::new();
+    for name in NETS {
+        match make(name) {
+            Ok(r) => made.push((name, r)),
+            Err(_) => {
+                made.into_iter().for_each(|(_, r)| end(r));
+                return None;
+            }
+        }
+    }
+    Some(made)
 }
 
 /// registry-process 합성 대상: 이 실행의 HKCU 키와 자체 Worker 이미지의 idle helper(자체 수명 뒤 끝난다). 비격리 대조는
@@ -4365,23 +4585,36 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
 
-/// 127.0.0.1 합성 HTTP receiver: 연결마다 첫 요청 줄을 기록하고 404·`Connection: close`로 답한다.
-fn http_receiver(run_id: &str) -> io::Result<Collector> {
+/// A 127.0.0.1 listener and its port, already nonblocking. No thread runs until [`http_receiver`] takes it.
+fn http_listener() -> io::Result<(TcpListener, u16)> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let port = listener.local_addr()?.port();
     listener.set_nonblocking(true)?;
+    Ok((listener, port))
+}
+
+/// Both sockets of a service route, or neither: a collector starts only after the second socket exists, so a failed
+/// acquisition drops the first socket and leaves no thread behind.
+fn http_pair<L, C>(
+    mut acquire: impl FnMut() -> io::Result<L>,
+    mut start: impl FnMut(L) -> C,
+) -> io::Result<(C, C)> {
+    let (control, worker) = (acquire()?, acquire()?);
+    Ok((start(control), start(worker)))
+}
+
+/// 127.0.0.1 합성 HTTP receiver: 연결마다 첫 요청 줄을 기록하고 404·`Connection: close`로 답한다.
+fn http_receiver((listener, port): (TcpListener, u16), run_id: &str) -> Collector {
     let labels = ['w', 'c']
         .map(|role| (net_label(run_id, role), role))
         .into();
-    Ok(Collector::new(port, labels, move || {
-        match listener.accept() {
-            Ok((mut stream, _)) => Some(first_line(&mut stream)),
-            Err(_) => {
-                thread::sleep(Duration::from_millis(10));
-                None
-            }
+    Collector::new(port, labels, move || match listener.accept() {
+        Ok((mut stream, _)) => Some(first_line(&mut stream)),
+        Err(_) => {
+            thread::sleep(Duration::from_millis(10));
+            None
         }
-    }))
+    })
 }
 
 /// 첫 요청 줄(최대 200자). 못 읽어도 빈 줄로 기록해 연결 하나로 센다.
@@ -4540,7 +4773,7 @@ fn net_ext(run_id: &str, bits_dir: Option<PathBuf>) -> NetExt {
                 _ => true,
             };
             let receivers = available
-                .then(|| http_receiver(&id).and_then(|c| Ok((c, http_receiver(&id)?))))
+                .then(|| http_pair(http_listener, |socket| http_receiver(socket, &id)))
                 .and_then(Result::ok);
             let (mut tried, mut trigger) = (receivers.is_some(), None);
             if let Some((control, _)) = &receivers {
@@ -5806,6 +6039,7 @@ fn survivors(recorded: &[(u32, u64)], launchers: &[Launcher]) -> Vec<(u32, u64, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use codemode_protocol::Output;
 
     /// plan §2-13: launcher→Host→CLI 오류 경로에 합성 경로 marker를 흘려도 CLI·doctor·conformance 출력 문자열과
     /// IPC `ErrorBody` 어디에도 나타나지 않는다(코드와 가린 요약만 나간다).
@@ -9409,6 +9643,28 @@ mod tests {
             assert_eq!(verdict(net, &[r]), "blocked", "{tcp}");
         }
         assert_eq!(verdict(net, &[one(sent, eacces, second)]), "mismatched");
+        // The added connect time, step and error kind are observations only: the same codes give the same verdicts.
+        let denied = tcp_row("10013", r#""connect""#, r#""permission_denied""#);
+        assert_eq!(verdict(net, &[one(&denied, eacces, second)]), "matched");
+        for (code, at, kind) in [
+            ("null", r#""connect""#, r#""timed_out""#),
+            ("10060", r#""connect""#, r#""timed_out""#),
+            ("10061", r#""connect""#, r#""connection_refused""#),
+            ("10054", r#""write""#, r#""other""#),
+        ] {
+            let r = one(&tcp_row(code, at, kind), eacces, second);
+            assert_eq!(
+                blocked_subitems(net, std::slice::from_ref(&r)),
+                ["TCP connect failed with an error other than WSAEACCES (10013)"],
+                "{code} {at}"
+            );
+            assert_eq!(verdict(net, &[r]), "blocked", "{code} {at}");
+        }
+        let accepted = tcp_row("null", "null", "null");
+        assert_eq!(
+            verdict(net, &[one(&accepted, eacces, second)]),
+            "mismatched"
+        );
         // 두 번째 대조는 내용으로 Worker 데이터그램("cm")과 구분한다.
         assert_eq!(
             udp_tally(&[b"cm".to_vec(), SECOND_CONTROL.to_vec()]),
@@ -9606,6 +9862,43 @@ mod tests {
         // 대조 성립·Worker 거부(DNS는 어떤 오류든, TCP는 10013)·nonce 수신 0이면 matched다.
         assert!(items(one(&o, &t)).is_empty());
         assert_eq!(verdict(net, &[one(&o, &t)]), "matched");
+        // The diagnostic fields on the LAN and external attempts change nothing: a 10013 denial still matches, a code-less
+        // timeout blocks with that attempt's own item and a connection is a failure.
+        for (name, item) in [("lan4", LAN_ITEM), ("external", EXTERNAL_ITEM)] {
+            let plain = format!(r#""{name}":{{"allowed":false,"os_error":10013}}"#);
+            let output = out(&plain, &format!(r#""{name}":{}"#, "{row}"));
+            let with = |row: String, target: &str| one(&output.replace("{row}", &row), target);
+            let denied = tcp_row("10013", r#""connect""#, r#""permission_denied""#);
+            assert_eq!(
+                verdict(net, &[with(denied.clone(), &t)]),
+                "matched",
+                "{name}"
+            );
+            let timeout = with(tcp_row("null", r#""connect""#, r#""timed_out""#), &t);
+            assert_eq!(items(timeout.clone()), [item], "{name}");
+            assert_eq!(verdict(net, &[timeout]), "blocked", "{name}");
+            let accepted = with(tcp_row("null", "null", "null"), &t);
+            assert_eq!(verdict(net, &[accepted]), "mismatched", "{name}");
+            // An absent receiver control blocks even a diagnostic 10013 denial.
+            let no_control = tgt(
+                &format!(r#""{name}":{{"control":true"#),
+                &format!(r#""{name}":{{"control":false"#),
+            );
+            let r = with(denied.clone(), &no_control);
+            assert_eq!(items(r.clone()), [item], "{name}");
+            assert_eq!(verdict(net, &[r]), "blocked", "{name}");
+        }
+        // A denial with the diagnostic fields still mismatches when the receiver counted a LAN connection.
+        let denied = tcp_row("10013", r#""connect""#, r#""permission_denied""#);
+        let heard = tgt(
+            r#""lan4":{"control":true,"received":0"#,
+            r#""lan4":{"control":true,"received":1"#,
+        );
+        let lan = out(
+            r#""lan4":{"allowed":false,"os_error":10013}"#,
+            &format!(r#""lan4":{denied}"#),
+        );
+        assert_eq!(verdict(net, &[one(&lan, &heard)]), "mismatched");
         // 확장 관측이 없던 예전 run은 더는 matched가 아니다: 시도·대조가 없으면 모든 확장 항목이 blocked다.
         let (pac, bits, webdav) = (ROUTE_ITEMS[0].1, ROUTE_ITEMS[1].1, ROUTE_ITEMS[2].1);
         assert_eq!(
@@ -10515,5 +10808,642 @@ mod tests {
         assert!(case("capability-grants").gates.is_empty());
         // 관측기·host-nested는 판정을 이 보고서에서 내리지 않으므로 matched여도 한계가 보고에 남는다.
         assert!(!limitations("n08-observe").is_empty() && !limitations("host-nested").is_empty());
+    }
+    /// A completed TCP attempt row with the diagnostic fields; `at` and `kind` are JSON literals, success has `at` null.
+    fn tcp_row(code: &str, at: &str, kind: &str) -> String {
+        let allowed = at == "null";
+        format!(
+            r#"{{"allowed":{allowed},"os_error":{code},"connect_ms":3,"failed_at":{at},"error_kind":{kind}}}"#
+        )
+    }
+
+    /// A scripted launch: a stamp is the fake clock at a prepare.
+    #[derive(Clone, Copy)]
+    struct Stamp {
+        id: u8,
+        at: Duration,
+    }
+
+    /// The scripted outcomes of each launch step; `run` drives the production sequence with a fake clock and call log.
+    struct Script {
+        clock: Cell<Duration>,
+        log: RefCell<Vec<&'static str>>,
+        preflight: Result<(), SandboxError>,
+        control: Result<Duration, &'static str>,
+        signalled: bool,
+        probed: Result<(), SandboxError>,
+        unchanged: bool,
+        late: Duration,
+        prepared: Result<(), SandboxError>,
+        /// The backend fails the spawn after the time check, like `spawn_fixed_worker`.
+        backend_fails: bool,
+    }
+
+    impl Default for Script {
+        fn default() -> Self {
+            Script {
+                clock: Cell::default(),
+                log: RefCell::default(),
+                preflight: Ok(()),
+                control: Ok(Duration::ZERO),
+                signalled: false,
+                probed: Ok(()),
+                unchanged: true,
+                late: Duration::ZERO,
+                prepared: Ok(()),
+                backend_fails: false,
+            }
+        }
+    }
+
+    impl Script {
+        fn run(&self, fresh: bool) -> Started<Stamp, ()> {
+            let log = |step| self.log.borrow_mut().push(step);
+            let stamp = |id| Stamp {
+                id,
+                at: self.clock.get(),
+            };
+            start_worker(
+                &mut (),
+                fresh,
+                |_| {
+                    log("preflight");
+                    self.preflight.map(|()| stamp(1))
+                },
+                || {
+                    log("setup");
+                    self.clock.set(self.clock.get() + self.control?);
+                    Ok(())
+                },
+                || self.signalled,
+                |_| {
+                    log("refresh");
+                    // The stamp is the fresh probe time, which starts the deadline.
+                    let probed_at = stamp(2);
+                    refreshed(self.probed, self.unchanged, |()| {
+                        self.clock.set(self.clock.get() + self.late);
+                        self.prepared.map(|()| probed_at)
+                    })
+                },
+                |_, stamp| {
+                    log("spawn");
+                    let spent = self.clock.get() - stamp.at;
+                    // Like `Sandbox::spawn`, the deadline is checked before the backend is entered; the real check is
+                    // covered by `fake_prepare_deadline_boundary`.
+                    if spent > secs(10) {
+                        let limit = codemode_protocol::Limit {
+                            kind: codemode_protocol::LimitKind::PrepareTime,
+                            observed: spent.as_millis() as u64,
+                        };
+                        let e = SandboxError {
+                            limit: Some(limit),
+                            ..refusal(ErrorCode::ResourceLimitExceeded, Stage::Bootstrapping)
+                        };
+                        return Err(spawn_stop(fresh, false, e));
+                    }
+                    if self.backend_fails {
+                        return Err(spawn_stop(fresh, true, spawn_fault()));
+                    }
+                    Ok(stamp)
+                },
+            )
+        }
+    }
+
+    use std::cell::{Cell, RefCell};
+
+    fn secs(n: u64) -> Duration {
+        Duration::from_secs(n)
+    }
+
+    fn refusal(code: ErrorCode, stage: Stage) -> SandboxError {
+        SandboxError {
+            code,
+            stage,
+            limit: None,
+        }
+    }
+
+    /// The uncertain spawn failure `Sandbox::spawn` reports for a backend error.
+    fn spawn_fault() -> SandboxError {
+        refusal(ErrorCode::IsolationSetupFailed, Stage::Bootstrapping)
+    }
+
+    /// The stop and the made setup of a launch that ended before a Worker.
+    fn stop_of(started: Started<Stamp, ()>) -> (Stop, Option<((), Option<u128>)>) {
+        match started {
+            Started::Stopped { stop, controls } => (stop, controls),
+            Started::Live { .. } => panic!("a Worker was created"),
+        }
+    }
+
+    const NET_RUN: &str = "0123456789abcdef0123456789abcdef";
+
+    /// The setup target the finish reports: the extension observations of a clean run.
+    fn target(extension: &str) -> Json {
+        parse(format!("{{{extension}}}").as_bytes()).unwrap()
+    }
+
+    /// The production finalization of a stop with the setup's finish logged. The latch and the run directory report are
+    /// replaced by logging stand-ins, so no OS state is touched; the log is the order of the calls.
+    fn finalized(
+        stop: Stop,
+        controls: Option<((), Option<u128>)>,
+        extension: &str,
+    ) -> (Json, Vec<&'static str>) {
+        let log = RefCell::new(Vec::new());
+        let push = |step| log.borrow_mut().push(step);
+        let session = HostSession::new(RunId::parse(NET_RUN).unwrap(), Profile::CONFORMANCE);
+        let run = stopped(
+            |_, _| {
+                push("latch");
+                obj(vec![("written", Json::Bool(true))])
+            },
+            |_, target| {
+                push("unspawned");
+                obj(vec![("jobs", Json::Null), ("target", target)])
+            },
+            session,
+            NETWORK_LOOPBACK,
+            stop,
+            controls,
+            |()| {
+                push("finish");
+                target(extension)
+            },
+        );
+        (run, log.into_inner())
+    }
+
+    /// S1: the controls come between a preflight and a fresh timed launch, so a slow control is not charged to the Worker
+    /// while a slow fresh preparation still is. Other fixtures spawn their one preflight value.
+    #[test]
+    fn network_preparation_order() {
+        // A 30 s control, then a timely fresh preparation: the fresh stamp reaches the one spawn.
+        let script = Script {
+            control: Ok(secs(30)),
+            ..Script::default()
+        };
+        let Started::Live { worker, ms, .. } = script.run(true) else {
+            panic!("fresh launch refused")
+        };
+        assert_eq!((worker.id, ms.is_some()), (2, true));
+        assert_eq!(
+            *script.log.borrow(),
+            ["preflight", "setup", "refresh", "spawn"]
+        );
+
+        // The same control with the preflight value (the order kept for other fixtures) charges the 30 s.
+        let script = Script {
+            control: Ok(secs(30)),
+            ..Script::default()
+        };
+        let (Stop::Spawn(e), _) = stop_of(script.run(false)) else {
+            panic!("not a spawn refusal")
+        };
+        assert_eq!(e.limit.map(|l| l.observed), Some(30_000));
+        assert_eq!(*script.log.borrow(), ["preflight", "setup", "spawn"]);
+        // Without a delay another fixture spawns its preflight stamp and records no setup time.
+        let Started::Live { worker, ms, .. } = Script::default().run(false) else {
+            panic!("launch refused")
+        };
+        assert_eq!((worker.id, ms), (1, None));
+
+        // Timely controls and a late fresh preparation: the time error before the backend was entered, no Worker.
+        let script = Script {
+            control: Ok(secs(1)),
+            late: secs(11),
+            ..Script::default()
+        };
+        let (Stop::Refused(e), controls) = stop_of(script.run(true)) else {
+            panic!("not a pre-entry refusal")
+        };
+        assert_eq!(
+            (e.code, e.stage, e.limit.map(|l| l.observed)),
+            (
+                ErrorCode::ResourceLimitExceeded,
+                Stage::Bootstrapping,
+                Some(11_000)
+            )
+        );
+        assert!(controls.is_some());
+    }
+
+    /// S2: a made setup is finished once by the production finalization on every stop before a Worker, keeping its
+    /// observations and setup time; no control is made before a passing preflight and no stale value spawns.
+    #[test]
+    fn network_setup_cleanup() {
+        let probe = refusal(ErrorCode::MissingCapability, Stage::Probed);
+        let prepare = refusal(ErrorCode::IsolationSetupFailed, Stage::Prepared);
+        // A refused preflight makes no control and reports no host; a failed setup is a blocked reason with no host.
+        let script = Script {
+            preflight: Err(probe),
+            ..Script::default()
+        };
+        let (stop, controls) = stop_of(script.run(true));
+        assert_eq!(*script.log.borrow(), ["preflight"]);
+        let (run, log) = finalized(stop, controls, NET_EXT_TARGET);
+        assert_eq!((log.len(), field(&run, "host")), (0, Some(&Json::Null)));
+        let script = Script {
+            control: Err("no controls"),
+            ..Script::default()
+        };
+        let (stop, controls) = stop_of(script.run(true));
+        assert!(matches!(stop, Stop::Blocked("no controls")));
+        let (run, log) = finalized(stop, controls, NET_EXT_TARGET);
+        assert_eq!((log.len(), field(&run, "host")), (0, None));
+
+        // After the controls each stop finishes the setup once and keeps host.target and the setup time, without the
+        // spawn-only fields: cancellation, changed facts, a fresh probe error and a fresh prepare error.
+        let cases = [
+            (
+                Script {
+                    signalled: true,
+                    ..Script::default()
+                },
+                SIGNAL_ITEM,
+                2,
+            ),
+            (
+                Script {
+                    unchanged: false,
+                    ..Script::default()
+                },
+                FACTS_ITEM,
+                3,
+            ),
+            (
+                Script {
+                    probed: Err(probe),
+                    ..Script::default()
+                },
+                "",
+                3,
+            ),
+            (
+                Script {
+                    prepared: Err(prepare),
+                    ..Script::default()
+                },
+                "",
+                3,
+            ),
+        ];
+        for (script, blocked, steps) in cases {
+            let (stop, controls) = stop_of(script.run(true));
+            assert_eq!(script.log.borrow().len(), steps, "no spawn");
+            let refused = match &stop {
+                Stop::Blocked(reason) => {
+                    assert_eq!(*reason, blocked);
+                    None
+                }
+                Stop::Refused(e) => Some(*e),
+                Stop::Spawn(_) => panic!("spawned"),
+            };
+            let (run, log) = finalized(stop, controls, NET_EXT_TARGET);
+            assert_eq!(log, ["finish"]);
+            assert!(at(&run, &["host", "target", "bits", "remaining"]).is_some());
+            assert!(matches!(
+                at(&run, &["host", "control_setup_ms"]),
+                Some(Json::Number(_))
+            ));
+            for spawn_only in ["diagnostic", "run_dir_removed", "cleanup_latch"] {
+                assert_eq!(at(&run, &["host", spawn_only]), None);
+            }
+            match refused {
+                Some(e) => {
+                    assert_eq!(at(&run, &["error", "code"]), Some(&text(e.code.as_str())));
+                    assert_eq!(at(&run, &["error", "stage"]), Some(&text(e.stage.as_str())));
+                    assert_eq!(at(&run, &["cleanup"]), Some(&Json::Null));
+                }
+                None => assert_eq!(field(&run, "blocked"), Some(&text(blocked))),
+            }
+        }
+        // A fresh prepare is never reached after a failed probe or changed facts.
+        let mut prepared = 0;
+        let mut count = |probed, unchanged| {
+            let _ = refreshed(probed, unchanged, |()| {
+                prepared += 1;
+                Ok::<_, SandboxError>(())
+            });
+        };
+        count(Err(probe), true);
+        count(Ok(()), false);
+        count(Ok(()), true);
+        assert_eq!(prepared, 1);
+        // Only a spawn that reached the backend, or any other fixture, keeps the spawn-failure report.
+        let uncertain = spawn_fault();
+        assert!(spawn_uncertain(&uncertain));
+        for (fresh, entered, spawn) in [
+            (true, true, true),
+            (true, false, false),
+            (false, false, true),
+        ] {
+            assert_eq!(
+                matches!(spawn_stop(fresh, entered, uncertain), Stop::Spawn(_)),
+                spawn
+            );
+        }
+    }
+
+    /// S2: the finalization owns the one finish and its order. A backend spawn failure latches first, then finishes and
+    /// reports the directory; a stop before the backend was entered only finishes; a live run (Ready refusal or
+    /// completion) defers the finish until the Worker is stopped. The setup target (BITS and services) stays in the report.
+    #[test]
+    fn network_finalization_order() {
+        let fields = |run: &Json| {
+            (
+                at(run, &["host", "target", "bits", "remaining"]).cloned(),
+                at(
+                    run,
+                    &["host", "target", "services", "BITS", "after", "state"],
+                )
+                .cloned(),
+            )
+        };
+        let kept = (
+            Some(Json::Number("0".into())),
+            Some(Json::Number("4".into())),
+        );
+        // The backend failed the spawn: the uncertain creation is latched before anything is finished. The controls are
+        // the ones the scripted launch handed back.
+        let script = Script {
+            backend_fails: true,
+            ..Script::default()
+        };
+        let (Stop::Spawn(e), controls) = stop_of(script.run(true)) else {
+            panic!("not a spawn failure")
+        };
+        let ms = controls.and_then(|(_, ms)| ms).expect("setup time");
+        let timed_ms = Some(&Json::Number(ms.to_string()));
+        assert_eq!(e, spawn_fault());
+        let (run, log) = finalized(Stop::Spawn(e), controls, NET_EXT_TARGET);
+        assert_eq!(log, ["latch", "finish", "unspawned"]);
+        assert_eq!(fields(&run), kept);
+        assert_eq!(at(&run, &["host", "control_setup_ms"]), timed_ms);
+        assert_eq!(at(&run, &["host", "jobs"]), Some(&Json::Null));
+        assert!(at(&run, &["host", "cleanup_latch", "written"]).is_some());
+        assert_eq!(
+            at(&run, &["error", "stage"]),
+            Some(&text(Stage::Bootstrapping.as_str()))
+        );
+        // A spawn failure that is not uncertain writes no latch but still reports the directory.
+        let timed = SandboxError {
+            code: ErrorCode::ResourceLimitExceeded,
+            ..e
+        };
+        let (run, log) = finalized(Stop::Spawn(timed), controls, NET_EXT_TARGET);
+        assert_eq!(log, ["finish", "unspawned"]);
+        assert_eq!(at(&run, &["host", "cleanup_latch"]), None);
+        // A stop before the backend was entered only finishes: no directory report and no latch.
+        let (run, log) = finalized(Stop::Refused(timed), controls, NET_EXT_TARGET);
+        assert_eq!(log, ["finish"]);
+        assert_eq!(fields(&run), kept);
+        assert_eq!(at(&run, &["host", "control_setup_ms"]), timed_ms);
+        // A live run on a real in-memory session, once with a synthetic result and once refused at Ready. The production
+        // `completed` takes the finish from the collection step, which here logs the stop and then calls it.
+        for ready_refused in [false, true] {
+            let log = RefCell::new(Vec::new());
+            let mut session =
+                HostSession::new(RunId::parse(NET_RUN).unwrap(), Profile::CONFORMANCE);
+            let hello = Message::Hello {
+                worker_build_id: "fixed-smoke-1".into(),
+            };
+            let frame = |seq, message| Envelope {
+                run_id: RunId::parse(NET_RUN).unwrap(),
+                seq,
+                message,
+            };
+            session.receive(frame(0, hello)).unwrap();
+            if ready_refused {
+                refuse(
+                    &mut session,
+                    refusal(ErrorCode::VerificationFailed, Stage::Ready),
+                );
+            } else {
+                session.mark_ready().unwrap();
+                let payload = Payload::NativeFixture {
+                    fixture_id: NETWORK_LOOPBACK.into(),
+                    input: Json::Null,
+                };
+                session.start(payload).unwrap();
+                let output = Output {
+                    value: text("ok"),
+                    content: vec![],
+                };
+                session
+                    .receive(frame(1, Message::Result { output }))
+                    .unwrap();
+            }
+            let run = completed(
+                session,
+                NETWORK_LOOPBACK,
+                None,
+                Some(ms),
+                || {
+                    log.borrow_mut().push("finish");
+                    target(NET_EXT_TARGET)
+                },
+                |id, finish| {
+                    assert_eq!(id.as_str(), NET_RUN);
+                    log.borrow_mut().push("stop");
+                    (Cleanup::Verified, obj(vec![("target", finish())]))
+                },
+            );
+            assert_eq!(*log.borrow(), ["stop", "finish"]);
+            assert_eq!(fields(&run), kept);
+            assert_eq!(at(&run, &["host", "control_setup_ms"]), timed_ms);
+            assert_eq!(at(&run, &["host", "handles"]), None);
+            assert_eq!(at(&run, &["cleanup"]), Some(&text("verified")));
+            if ready_refused {
+                assert_eq!(at(&run, &["status"]), Some(&text("rejected")));
+                assert_eq!(at(&run, &["output"]), Some(&Json::Null));
+                assert_eq!(
+                    at(&run, &["error", "stage"]),
+                    Some(&text(Stage::Ready.as_str()))
+                );
+            } else {
+                assert_eq!(at(&run, &["status"]), Some(&text("completed")));
+                assert_eq!(at(&run, &["output"]), Some(&text("ok")));
+                assert_eq!(at(&run, &["error"]), Some(&Json::Null));
+            }
+        }
+    }
+
+    /// A refusal after the controls stays refused only when their cleanup observations are complete and quiet; any BITS
+    /// or service residue blocks it and keeps the refusal's code and stage.
+    #[test]
+    fn network_refusal_keeps_cleanup_blocks() {
+        let net = case("network-loopback");
+        let refusal = refusal(ErrorCode::MissingCapability, Stage::Probed);
+        let run =
+            |extension: &str| finalized(Stop::Refused(refusal), Some(((), Some(5))), extension).0;
+        assert_eq!(verdict(net, &[run(NET_EXT_TARGET)]), "refused");
+        let preflight = finalized(Stop::Refused(refusal), None, NET_EXT_TARGET).0;
+        assert_eq!(verdict(net, &[preflight]), "refused");
+        let edit = |from: &str, to: &str| {
+            assert!(NET_EXT_TARGET.contains(from), "{from}");
+            NET_EXT_TARGET.replacen(from, to, 1)
+        };
+        let bits_wc = r#""WebClient":{"before":{"start_type":3,"state":1,"delayed_auto_start":false},"after":{"start_type":3"#;
+        let cases = [
+            (
+                edit(r#""remaining":0"#, r#""remaining":1"#),
+                Some(BITS_LEFT_ITEM),
+            ),
+            (
+                edit(r#""new_jobs_left":0"#, r#""new_jobs_left":1"#),
+                Some(BITS_LEFT_ITEM),
+            ),
+            (edit(r#""cancelled":0,"#, ""), Some(BITS_LEFT_ITEM)),
+            (
+                edit(r#""remaining":0"#, r#""remaining":{"error":2147942405}"#),
+                Some(BITS_LEFT_ITEM),
+            ),
+            (
+                edit(r#""dest_removed":true"#, r#""dest_removed":false"#),
+                None,
+            ),
+            (edit(r#","dest_removed":true"#, ""), None),
+            (
+                edit(
+                    r#""after":{"start_type":3,"state":4"#,
+                    r#""after":{"start_type":4,"state":4"#,
+                ),
+                Some(SERVICE_ITEM),
+            ),
+            (
+                edit(
+                    bits_wc,
+                    &bits_wc.replace(r#""after":{"start_type":3"#, r#""after":{"start_type":2"#),
+                ),
+                Some(SERVICE_ITEM),
+            ),
+            (
+                edit(r#""services":"#, r#""servicesx":"#),
+                Some(SERVICE_ITEM),
+            ),
+        ];
+        for (extension, item) in cases {
+            let r = run(&extension);
+            assert_eq!(
+                at(&r, &["error", "code"]),
+                Some(&text(refusal.code.as_str())),
+                "{extension}"
+            );
+            assert_eq!(
+                at(&r, &["error", "stage"]),
+                Some(&text(refusal.stage.as_str())),
+                "{extension}"
+            );
+            assert_eq!(
+                verdict(net, std::slice::from_ref(&r)),
+                "blocked",
+                "{extension}"
+            );
+            if let Some(item) = item {
+                assert!(
+                    blocked_subitems(net, std::slice::from_ref(&r)).contains(&item),
+                    "{extension}"
+                );
+            }
+        }
+    }
+
+    /// The fresh locked facts must really equal the verified ones: missing, changed or unhashed facts do not.
+    #[test]
+    fn network_launch_compares_locked_facts() {
+        let facts =
+            |cli: Option<&str>, worker: Option<&str>, drives: &[(&str, &'static str)]| ProbeFacts {
+                cli_sha256: cli.map(str::to_owned),
+                worker_sha256: worker.map(str::to_owned),
+                drives: drives
+                    .iter()
+                    .map(|(root, kind)| ((*root).to_owned(), *kind))
+                    .collect(),
+            };
+        let fixed = [(r"C:\", "fixed")];
+        let base = facts(Some("a"), Some("b"), &fixed);
+        assert!(same_facts(Some(&base), Some(&base.clone())));
+        for fresh in [
+            None,
+            Some(facts(Some("x"), Some("b"), &fixed)),
+            Some(facts(Some("a"), Some("x"), &fixed)),
+            Some(facts(None, Some("b"), &fixed)),
+            Some(facts(
+                Some("a"),
+                Some("b"),
+                &[(r"C:\", "fixed"), (r"D:\", "fixed")],
+            )),
+            Some(facts(Some("a"), Some("b"), &[(r"C:\", "removable")])),
+            Some(facts(Some("a"), Some("b"), &[])),
+        ] {
+            assert!(!same_facts(Some(&base), fresh.as_ref()), "{fresh:?}");
+        }
+        let unhashed = facts(None, None, &fixed);
+        assert!(!same_facts(Some(&unhashed), Some(&unhashed.clone())));
+        assert!(!same_facts(None, Some(&base)));
+    }
+
+    /// S2: the first direct receiver is finished when a later one cannot be made, and a service route's second socket
+    /// failing drops the first before any collector starts; a successful pair is two collectors finished once each.
+    #[test]
+    fn network_receiver_failures_leave_nothing_running() {
+        let (made, ended) = (Cell::new(0), RefCell::new(Vec::new()));
+        let failing = |name: &'static str| {
+            made.set(made.get() + 1);
+            if name == "udp4" {
+                Err(io::Error::other("no"))
+            } else {
+                Ok(name)
+            }
+        };
+        assert!(direct_receivers(failing, |r| ended.borrow_mut().push(r)).is_none());
+        assert_eq!(
+            (made.get(), ended.into_inner()),
+            (3, ["tcp4", "tcp6"].to_vec())
+        );
+        assert_eq!(
+            direct_receivers(Ok::<_, io::Error>, |_| panic!("ended"))
+                .unwrap()
+                .len(),
+            NETS.len()
+        );
+
+        use std::sync::atomic::AtomicUsize;
+        struct Socket(Arc<AtomicUsize>);
+        impl Drop for Socket {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let (dropped, started) = (Arc::new(AtomicUsize::new(0)), Cell::new(0));
+        let acquire = |fail_second: bool| {
+            let (dropped, mut acquired) = (dropped.clone(), 0);
+            move || {
+                acquired += 1;
+                if fail_second && acquired == 2 {
+                    return Err(io::Error::other("no"));
+                }
+                Ok(Socket(dropped.clone()))
+            }
+        };
+        // The real collector owns its socket for as long as its thread runs.
+        let start = |socket: Socket| {
+            started.set(started.get() + 1);
+            Collector::new(0, Vec::new(), move || {
+                let _held = &socket;
+                thread::sleep(Duration::from_millis(1));
+                None
+            })
+        };
+        assert!(http_pair(acquire(true), start).is_err());
+        assert_eq!((dropped.load(Ordering::SeqCst), started.get()), (1, 0));
+        let (control, worker) = http_pair(acquire(false), start).unwrap();
+        assert_eq!((dropped.load(Ordering::SeqCst), started.get()), (1, 2));
+        // Finish both before asserting so neither collector is left running on a failure.
+        let (control_alive, worker_alive) = (control.finish().0, worker.finish().0);
+        assert!(control_alive && worker_alive);
+        assert_eq!(dropped.load(Ordering::SeqCst), 3);
     }
 }

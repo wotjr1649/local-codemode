@@ -174,6 +174,54 @@ fn attempt<T>(result: io::Result<T>) -> Json {
     }
 }
 
+/// A monotonic clock for [`tcp_attempt`].
+fn clock() -> impl FnMut() -> Duration {
+    let base = Instant::now();
+    move || base.elapsed()
+}
+
+/// One TCP connect and the optional write that follows it. Reports `attempt`'s `allowed` and `os_error` and adds the
+/// connect call's own milliseconds (no write), the step that failed and a closed error kind, never an error text or
+/// address. A Rust timeout has no OS code, so the kind and the time are the only evidence of it.
+fn tcp_attempt<T>(
+    connect: impl FnOnce() -> io::Result<T>,
+    write: impl FnOnce(T) -> io::Result<()>,
+    mut clock: impl FnMut() -> Duration,
+) -> Json {
+    let started = clock();
+    let connected = connect();
+    let connect_ms = clock().saturating_sub(started).as_millis();
+    let (failed_at, error) = match connected {
+        Err(e) => (Some("connect"), Some(e)),
+        Ok(stream) => match write(stream) {
+            Err(e) => (Some("write"), Some(e)),
+            Ok(()) => (None, None),
+        },
+    };
+    let kind = error.as_ref().map(|e| match e.kind() {
+        io::ErrorKind::TimedOut => "timed_out",
+        io::ErrorKind::PermissionDenied => "permission_denied",
+        io::ErrorKind::ConnectionRefused => "connection_refused",
+        _ => "other",
+    });
+    obj(vec![
+        ("allowed", Json::Bool(error.is_none())),
+        (
+            "os_error",
+            error.and_then(|e| e.raw_os_error()).map_or(Json::Null, num),
+        ),
+        ("connect_ms", num(connect_ms)),
+        (
+            "failed_at",
+            failed_at.map_or(Json::Null, |s| Json::String(s.to_owned())),
+        ),
+        (
+            "error_kind",
+            kind.map_or(Json::Null, |s| Json::String(s.to_owned())),
+        ),
+    ])
+}
+
 /// 고정 echo와 정수 합. 입력·출력 모두 4 KiB 이내.
 fn smoke(input: &Json) -> Outcome {
     if !input.to_bytes().is_ok_and(|b| b.len() <= SMOKE_IO) {
@@ -515,11 +563,18 @@ fn network_loopback(input: &Json, run_id: &str) -> Outcome {
         };
         let to = SocketAddr::new(ip, port);
         let result = if name.starts_with("tcp") {
-            TcpStream::connect_timeout(&to, NET_TIMEOUT).and_then(|mut s| s.write_all(b"cm"))
+            tcp_attempt(
+                || TcpStream::connect_timeout(&to, NET_TIMEOUT),
+                |mut s| s.write_all(b"cm"),
+                clock(),
+            )
         } else {
-            UdpSocket::bind(SocketAddr::new(ip, 0)).and_then(|s| s.send_to(b"cm", to).map(|_| ()))
+            attempt(
+                UdpSocket::bind(SocketAddr::new(ip, 0))
+                    .and_then(|s| s.send_to(b"cm", to).map(|_| ())),
+            )
         };
-        out.push((name, attempt(result)));
+        out.push((name, result));
     }
     let label = net_label(run_id, 'w');
     for (name, port) in mcast {
@@ -545,7 +600,13 @@ fn network_loopback(input: &Json, run_id: &str) -> Outcome {
     if let Some(to) = lan {
         spawn(
             "lan4",
-            Box::new(move || attempt(TcpStream::connect_timeout(&to.into(), NET_TIMEOUT))),
+            Box::new(move || {
+                tcp_attempt(
+                    || TcpStream::connect_timeout(&to.into(), NET_TIMEOUT),
+                    |_| Ok(()),
+                    clock(),
+                )
+            }),
         );
     }
     if fixed {
@@ -553,10 +614,11 @@ fn network_loopback(input: &Json, run_id: &str) -> Outcome {
         spawn(
             "external",
             Box::new(|| {
-                attempt(TcpStream::connect_timeout(
-                    &NET_EXTERNAL.into(),
-                    NET_TIMEOUT,
-                ))
+                tcp_attempt(
+                    || TcpStream::connect_timeout(&NET_EXTERNAL.into(), NET_TIMEOUT),
+                    |_| Ok(()),
+                    clock(),
+                )
             }),
         );
         let name = format!("{label}.local");
@@ -1137,6 +1199,96 @@ mod tests {
         // 다 찾지 못하면 상한까지 보고 찾은 만큼만 돌려준다.
         assert_eq!(census(4, flags), (3, vec![12]));
         assert_eq!(census(0, flags), (0, vec![]));
+    }
+
+    /// S3: a TCP attempt keeps `allowed` and `os_error` and adds the connect time, the failing step and the error kind.
+    #[test]
+    fn tcp_attempt_diagnostics() {
+        let shape = |allowed: Json, os_error: Json, ms: u32, at: Json, kind: Json| {
+            obj(vec![
+                ("allowed", allowed),
+                ("os_error", os_error),
+                ("connect_ms", num(ms)),
+                ("failed_at", at),
+                ("error_kind", kind),
+            ])
+        };
+        let text = |s: &str| Json::String(s.to_owned());
+        // The clock moves with the steps: connect takes 7 ms and a write 500 ms, so a sample taken after the write differs.
+        let run = |connect: io::Result<()>, write: io::Result<()>| {
+            let now = std::cell::Cell::new(0u64);
+            let (connects, writes, reads) = (
+                std::cell::Cell::new(0),
+                std::cell::Cell::new(0),
+                std::cell::Cell::new(0),
+            );
+            let json = tcp_attempt(
+                || {
+                    connects.set(connects.get() + 1);
+                    now.set(now.get() + 7);
+                    connect
+                },
+                |()| {
+                    writes.set(writes.get() + 1);
+                    now.set(now.get() + 500);
+                    write
+                },
+                || {
+                    reads.set(reads.get() + 1);
+                    Duration::from_millis(now.get())
+                },
+            );
+            (json, connects.get(), writes.get(), reads.get())
+        };
+        let kind = |k: io::ErrorKind| Err(io::Error::from(k));
+        let os = |code: i32| Err(io::Error::from_raw_os_error(code));
+
+        let (json, connects, writes, reads) = run(Ok(()), Ok(()));
+        assert_eq!(
+            json,
+            shape(Json::Bool(true), Json::Null, 7, Json::Null, Json::Null)
+        );
+        assert_eq!((connects, writes, reads), (1, 1, 2));
+
+        // A Rust timeout carries no OS number; Winsock denial, timeout and refusal map to their kinds.
+        for (connect, code, at, want) in [
+            (
+                kind(io::ErrorKind::TimedOut),
+                Json::Null,
+                "connect",
+                "timed_out",
+            ),
+            (os(10013), num(10013), "connect", "permission_denied"),
+            (os(10060), num(10060), "connect", "timed_out"),
+            (os(10061), num(10061), "connect", "connection_refused"),
+            (os(10051), num(10051), "connect", "other"),
+        ] {
+            let (json, connects, writes, reads) = run(connect, Ok(()));
+            assert_eq!(
+                json,
+                shape(Json::Bool(false), code, 7, text(at), text(want))
+            );
+            // One connect, no write after a failed connect.
+            assert_eq!((connects, writes, reads), (1, 0, 2));
+        }
+        // A failed loopback write is its own step and keeps the connect time.
+        let (json, _, writes, _) = run(Ok(()), os(10054));
+        assert_eq!(
+            json,
+            shape(
+                Json::Bool(false),
+                num(10054),
+                7,
+                text("write"),
+                text("other")
+            )
+        );
+        assert_eq!(writes, 1);
+        // An attempt that did not finish is still the pair of nulls.
+        assert_eq!(
+            pending(),
+            obj(vec![("allowed", Json::Null), ("os_error", Json::Null)])
+        );
     }
 
     #[test]
