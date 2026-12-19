@@ -26,7 +26,7 @@ impl StartError {
     pub const fn message(self) -> &'static str {
         match self {
             Self::Usage => {
-                "codemode-gateway: bad arguments; run exactly 'serve [--host claude-code|codex]' or 'doctor [--host claude-code|codex]'"
+                "codemode-gateway: bad arguments; run exactly 'serve [--host claude-code|codex]', 'doctor [--host claude-code|codex]', 'setup' or 'version'"
             }
             Self::InstallDir => {
                 "codemode-gateway: cannot resolve the directory of the running executable; run the installed binary from a plain path"
@@ -99,6 +99,10 @@ impl From<StartError> for Refusal {
 pub enum Command {
     Serve,
     Doctor,
+    /// S3: check the installed layout and the OS, and create the default settings file when there is none.
+    Setup,
+    /// S4: print the Gateway's own version.
+    Version,
 }
 
 /// The record label of a start (§10.11): the `--host` value or `default`.
@@ -129,6 +133,18 @@ pub fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<Args, StartError> {
     let command = match cmd.as_ref() {
         "serve" => Command::Serve,
         "doctor" => Command::Doctor,
+        // `setup` and `version` take no other argument.
+        "setup" | "version" if rest.is_empty() => {
+            let command = if cmd.as_ref() == "setup" {
+                Command::Setup
+            } else {
+                Command::Version
+            };
+            return Ok(Args {
+                command,
+                host: None,
+            });
+        }
         _ => return Err(StartError::Usage),
     };
     let host = match rest {
@@ -167,6 +183,58 @@ pub fn check_hint(mode: Mode, value: Option<&str>) -> HintResult {
         (Mode::G, Some("0")) | (Mode::H, Some("1")) => HintResult::Match,
         _ => HintResult::Unverified,
     }
+}
+
+/// The Host a client name selects (S2): exact and case-sensitive; any other name or none is no Host (`default`).
+pub fn host_of_client(name: Option<&str>) -> Option<Host> {
+    [Host::ClaudeCode, Host::Codex]
+        .into_iter()
+        .find(|h| Some(expected_client_name(*h)) == name)
+}
+
+/// The client name of a first Host line (S2): the `initialize` `clientInfo.name`, else the name in the request's
+/// 2026-07-28 client identity. Nothing else in the line is read.
+pub fn client_name_of(line: &[u8]) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_slice(line).ok()?;
+    let at = if value.get("method").and_then(serde_json::Value::as_str) == Some("initialize") {
+        "/params/clientInfo/name".to_owned()
+    } else {
+        let key = crate::server::CLIENT_INFO_KEY
+            .replace('~', "~0")
+            .replace('/', "~1");
+        format!("/params/_meta/{key}/name")
+    };
+    value.pointer(&at)?.as_str().map(str::to_owned)
+}
+
+/// S8: the version the plugin expects, from `<root>\expected-version`: one line of at most 16 bytes in `X.Y.Z` form
+/// (an optional final newline). Anything else, a missing file or an unreadable one is None; it selects no policy.
+pub fn expected_version(root: &std::path::Path) -> Option<String> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(root.join("expected-version"))
+        .ok()?
+        .take(17)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let text = std::str::from_utf8(&bytes).ok()?;
+    let text = text.strip_suffix('\n').unwrap_or(text);
+    let mut parts = text.split('.');
+    let numeric =
+        |p: Option<&str>| p.is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+    (bytes.len() <= 16
+        && numeric(parts.next())
+        && numeric(parts.next())
+        && numeric(parts.next())
+        && parts.next().is_none())
+    .then(|| text.to_owned())
+}
+
+/// The one stderr line of a start whose version differs from the plugin's expected one (S8).
+pub fn version_notice(own: &str, expected: &str) -> String {
+    format!(
+        "codemode-gateway: version {own} differs from the version the plugin expects ({expected}); close Host sessions and run install.ps1 -Action Update"
+    )
 }
 
 pub const fn expected_client_name(host: Host) -> &'static str {
@@ -210,7 +278,19 @@ mod tests {
             args(&["doctor", "--host", "codex"]).unwrap().command,
             Command::Doctor
         );
-        let bad: [&[&str]; 22] = [
+        for (word, command) in [("setup", Command::Setup), ("version", Command::Version)] {
+            assert_eq!(
+                args(&[word]),
+                Ok(Args {
+                    command,
+                    host: None
+                })
+            );
+        }
+        let bad: [&[&str]; 25] = [
+            &["setup", "--host", "codex"],
+            &["setup", "x"],
+            &["version", "x"],
             &[],
             &["--host", "codex"],
             &["serve", "--host"],
@@ -306,5 +386,60 @@ mod tests {
             Refusal::settings(StartError::SettingsInvalid, "missing member at $.version").line(),
             "codemode-gateway: settings invalid: missing member at $.version"
         );
+    }
+
+    /// S2: the exact, case-sensitive client-name map and the first-line identity.
+    #[test]
+    fn host_rows() {
+        for (name, want) in [
+            (Some("claude-code"), Some(Host::ClaudeCode)),
+            (Some("codex-mcp-client"), Some(Host::Codex)),
+            (Some("Codex"), None),
+            (Some("codex"), None),
+            (Some("claude-code "), None),
+            (Some(""), None),
+            (None, None),
+        ] {
+            assert_eq!(host_of_client(name), want, "{name:?}");
+        }
+        let init = br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"codex-mcp-client","version":"1"}}}"#;
+        assert_eq!(client_name_of(init).as_deref(), Some("codex-mcp-client"));
+        let modern = br#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/clientInfo":{"name":"claude-code","version":"1"}}}}"#;
+        assert_eq!(client_name_of(modern).as_deref(), Some("claude-code"));
+        for line in [
+            &b"not json"[..],
+            br#"{"method":"tools/list","params":{}}"#,
+            br#"{"method":"initialize","params":{"clientInfo":{"name":1}}}"#,
+        ] {
+            assert_eq!(client_name_of(line), None);
+        }
+    }
+
+    /// S8: the expected-version file is one line of at most 16 bytes in `X.Y.Z` form; anything else is ignored.
+    #[test]
+    fn expected_version_rows() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/gateway/test-roots/expected-version-unit");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(expected_version(&dir), None, "no file");
+        for (bytes, want) in [
+            (&b"0.1.0\n"[..], Some("0.1.0")),
+            (b"0.1.0", Some("0.1.0")),
+            (b"10.20.30\n", Some("10.20.30")),
+            (b"0.1\n", None),
+            (b"0.1.0.1\n", None),
+            (b"0.1.x\n", None),
+            (b"v0.1.0\n", None),
+            (b"0.1.0\r\n", None),
+            (b"0.1.0\nextra\n", None),
+            (b"\xEF\xBB\xBF0.1.0\n", None),
+            (b"", None),
+            (b"123456.123456.1234\n", None),
+        ] {
+            std::fs::write(dir.join("expected-version"), bytes).unwrap();
+            assert_eq!(expected_version(&dir).as_deref(), want, "{bytes:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

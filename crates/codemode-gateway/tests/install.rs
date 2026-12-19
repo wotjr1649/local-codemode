@@ -3,7 +3,7 @@
 //! real install or state is involved.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::process::{ChildStdin, Stdio};
+use std::process::{ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -640,4 +640,456 @@ fn registry_never_prints_a_value() {
             assert!(!text.contains(canary), "{canary} in {text}");
         }
     }
+}
+
+// ---------------------------------------------------------------- P5 lifecycle: version, setup, doctor members
+
+const READY: &str = r#"{"osCheck":{"precheck":null,"probe":"ready","hint":null}}"#;
+
+fn print(reply: &str) -> String {
+    format!("print\n{reply}\n")
+}
+
+/// S4: `version` prints the number and nothing else; it takes no argument.
+#[test]
+fn version_prints_the_number() {
+    let install = Install::new("install-version");
+    let (code, out, err) = run(&install, &["version"]);
+    assert_eq!(
+        (code, out.as_str(), err.as_str()),
+        (Some(0), concat!(env!("CARGO_PKG_VERSION"), "\n"), "")
+    );
+    for args in [&["version", "x"][..], &["version", "--host", "codex"]] {
+        let (code, out, err) = run(&install, args);
+        assert_eq!((code, out.as_str()), (Some(2), ""));
+        assert_eq!(err.trim_end(), StartError::Usage.message());
+    }
+}
+
+/// A deny ACE for adding files to one directory of this test, for the current user only and not inherited; dropping it
+/// removes the entry again.
+struct DenyAddFile {
+    dir: std::path::PathBuf,
+    user: String,
+}
+
+impl DenyAddFile {
+    fn on(dir: &std::path::Path) -> Self {
+        let user = Command::new("whoami").output().unwrap().stdout;
+        let user = String::from_utf8(user).unwrap().trim().to_owned();
+        assert!(!user.is_empty());
+        let this = Self {
+            dir: dir.to_owned(),
+            user,
+        };
+        let status = Command::new("icacls")
+            .arg(dir)
+            .args(["/deny", &format!("{}:(WD)", this.user)])
+            .output()
+            .unwrap();
+        assert!(status.status.success(), "icacls deny failed");
+        this
+    }
+}
+
+impl Drop for DenyAddFile {
+    fn drop(&mut self) {
+        let _ = Command::new("icacls")
+            .arg(&self.dir)
+            .args(["/remove:d", &self.user])
+            .output();
+    }
+}
+
+/// S3: the checks in order, the one JSON line, and the settings file created only when there is none.
+#[test]
+fn setup_rows() {
+    const CANARY: &str = "CANARY-SETUP-77d1";
+    let default = codemode_gateway::setup::DEFAULT_SETTINGS;
+    let settings = |install: &Install| std::fs::read(install.settings_path()).ok();
+
+    // A missing core, then a missing worker: a fixed line, exit 1, no OS check (a hanging stand-in would take 30 s).
+    let install = Install::new("setup-missing");
+    let (code, out, err) = run(&install, &["setup"]);
+    assert_eq!((code, out.as_str()), (Some(1), ""));
+    assert_eq!(
+        err.trim_end(),
+        "codemode-gateway: setup failed: codemode.exe is missing"
+    );
+    install.stand_in_core("hang\n");
+    std::fs::remove_file(install.bin.join("codemode-worker.exe")).unwrap();
+    let started = Instant::now();
+    let (code, out, err) = run(&install, &["setup"]);
+    assert_eq!((code, out.as_str()), (Some(1), ""));
+    assert_eq!(
+        err.trim_end(),
+        "codemode-gateway: setup failed: codemode-worker.exe is missing"
+    );
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert_eq!(settings(&install), None);
+
+    // No file: written, then kept and unchanged; one stdout line.
+    let install = Install::new("setup-written");
+    install.stand_in_core(&print(READY));
+    let want = format!(
+        r#"{{"setup":"ok","settings":"written","version":"{}"}}"#,
+        env!("CARGO_PKG_VERSION")
+    );
+    let (code, out, err) = run(&install, &["setup"]);
+    assert_eq!(
+        (code, out.trim_end(), err.as_str()),
+        (Some(0), want.as_str(), "")
+    );
+    assert_eq!(settings(&install).as_deref(), Some(default.as_bytes()));
+    let (code, out, _) = run(&install, &["setup"]);
+    assert_eq!(
+        (code, out.trim_end()),
+        (Some(0), want.replace("written", "kept").as_str())
+    );
+    assert_eq!(settings(&install).as_deref(), Some(default.as_bytes()));
+
+    // A root that the settings lookup can read but that refuses the create-new write: exit 1 with the fixed line, no
+    // success line, no partial settings file, and what was there stays. The refusal is a deny ACE for the current user
+    // on this test's own directory, removed again before the directory is.
+    let install = Install::new("setup-unwritable");
+    install.stand_in_core(&print(READY));
+    std::fs::write(install.root.join("canary.txt"), CANARY).unwrap();
+    {
+        // The capture files of the bounded runner go to another test root: this one refuses new files.
+        let captures = PrivateRoot::new("setup-unwritable-out");
+        let deny = DenyAddFile::on(&install.root);
+        let mut command = install.command(&["setup"]);
+        command.env_remove(HINT);
+        let out = bounded::run(&captures, &mut command, Instant::now() + BOUND);
+        drop(deny);
+        let (code, out, err) = (
+            out.status.code(),
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+        );
+        assert_eq!((code, out.as_str()), (Some(1), ""));
+        assert_eq!(
+            err.trim_end(),
+            "codemode-gateway: setup failed: cannot write the default settings file"
+        );
+    }
+    assert_eq!(settings(&install), None);
+    assert_eq!(
+        std::fs::read(install.root.join("canary.txt")).unwrap(),
+        CANARY.as_bytes()
+    );
+    // With the refusal lifted the same root is written, so the refusal above was the ACE and nothing else.
+    let (code, out, _) = run(&install, &["setup"]);
+    assert_eq!(
+        (code, out.contains(r#""settings":"written""#)),
+        (Some(0), true)
+    );
+
+    // A valid file is kept byte for byte; an invalid one exits 2 with its reason and no value; neither is rewritten.
+    let install = Install::new("setup-valid");
+    install.stand_in_core(&print(READY));
+    let valid = format!(
+        r#"{{"version":3,"mode":"H","servers":{{"s":{{"transport":"stdio","command":"C:\\x.exe","env":{{"K":"{CANARY}"}}}}}}}}"#
+    );
+    install.write_settings(&valid);
+    let (code, out, _) = run(&install, &["setup"]);
+    assert_eq!(
+        (code, out.contains(r#""settings":"kept""#)),
+        (Some(0), true)
+    );
+    assert_eq!(settings(&install).as_deref(), Some(valid.as_bytes()));
+    for bad in [
+        format!(r#"{{"version":3,"mode":"{CANARY}"}}"#),
+        format!(r#"{{"version":3,"unknown":"{CANARY}"}}"#),
+        format!(
+            r#"{{"version":3,"record":"{CANARY}"}} {}"#,
+            " ".repeat(70_000)
+        ),
+    ] {
+        install.write_settings(&bad);
+        let (code, out, err) = run(&install, &["setup"]);
+        assert_eq!((code, out.as_str()), (Some(2), ""), "{bad:.60}");
+        assert!(
+            err.starts_with("codemode-gateway: settings invalid: "),
+            "{err}"
+        );
+        assert!(!err.contains(CANARY), "{err}");
+        assert_eq!(settings(&install).as_deref(), Some(bad.as_bytes()));
+    }
+
+    // A refused OS check writes nothing: a closed reason, the fixed sentences, exit 3.
+    for (reply, first, extra) in [
+        (
+            r#"{"osCheck":{"precheck":"os_too_old","probe":"skipped","hint":null}}"#,
+            "os_too_old",
+            vec!["Windows 11 24H2 or later on x64 is required"],
+        ),
+        (
+            r#"{"osCheck":{"precheck":"arch_not_x64","probe":"skipped","hint":null}}"#,
+            "arch_not_x64",
+            vec!["Windows 11 24H2 or later on x64 is required"],
+        ),
+        (
+            r#"{"osCheck":{"precheck":null,"probe":"MissingCapability","hint":"install_latest_cumulative_update"}}"#,
+            "missing_capability",
+            vec!["install the latest Windows cumulative update, then run setup again"],
+        ),
+        (
+            r#"{"osCheck":{"precheck":null,"probe":"MissingCapability","hint":null}}"#,
+            "missing_capability",
+            vec![],
+        ),
+        // Not parsable, an unlisted name, a missing member and no script at all are the one closed reason.
+        ("not json", "core_not_runnable", vec![]),
+        (
+            r#"{"osCheck":{"precheck":"CANARY","probe":"ready","hint":null}}"#,
+            "core_not_runnable",
+            vec![],
+        ),
+        (
+            r#"{"osCheck":{"precheck":null,"probe":"ready"}}"#,
+            "core_not_runnable",
+            vec![],
+        ),
+        (r#"{"version":"1"}"#, "core_not_runnable", vec![]),
+    ] {
+        let install = Install::new("setup-refused");
+        install.stand_in_core(&print(reply));
+        let (code, out, err) = run(&install, &["setup"]);
+        assert_eq!((code, out.as_str()), (Some(3), ""), "{reply}");
+        let lines: Vec<&str> = err.lines().collect();
+        assert_eq!(
+            lines[0],
+            format!("codemode-gateway: setup refused: {first}"),
+            "{reply}"
+        );
+        assert_eq!(&lines[1..], &extra[..], "{reply}");
+        assert_eq!(settings(&install), None, "{reply}");
+    }
+    // A core that cannot start (not an executable image) is the same closed reason.
+    let install = Install::new("setup-unstartable");
+    install.stand_in_core("");
+    std::fs::write(install.bin.join("codemode.exe"), b"not an executable").unwrap();
+    let (code, _, err) = run(&install, &["setup"]);
+    assert_eq!(code, Some(3));
+    assert_eq!(
+        err.trim_end(),
+        "codemode-gateway: setup refused: core_not_runnable"
+    );
+    assert_eq!(settings(&install), None);
+}
+
+/// S4: doctor's new members, and the core child bounded by its cap and its time.
+#[test]
+fn doctor_rows() {
+    let closed = |d: &Value| d["os"].clone();
+    // No core: `os` is the unavailable form and the leaves are reported.
+    let install = Install::new("doctor-no-core");
+    let d = doctor(&install, &[]);
+    assert_eq!(
+        closed(&d),
+        json!({"precheck": null, "probe": "unavailable", "hint": null})
+    );
+    assert_eq!(
+        (d["core"].as_str(), d["worker"].as_str()),
+        (Some("missing"), Some("missing"))
+    );
+    assert_eq!(d["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(d["expected_version"], Value::Null);
+    assert!(d.get("env_names").is_none());
+
+    // An answering core: the closed fields are copied; nothing else of its reply is.
+    let install = Install::new("doctor-answers");
+    install.stand_in_core(&print(
+        r#"{"osCheck":{"precheck":null,"probe":"MissingCapability","hint":"install_latest_cumulative_update"},"canary":"CANARY-CORE"}"#,
+    ));
+    let d = doctor(&install, &[]);
+    assert_eq!(
+        closed(&d),
+        json!({"precheck": null, "probe": "MissingCapability", "hint": "install_latest_cumulative_update"})
+    );
+    assert_eq!(
+        (d["core"].as_str(), d["worker"].as_str()),
+        (Some("present"), Some("present"))
+    );
+    assert!(!d.to_string().contains("CANARY-CORE"));
+
+    // Non-JSON output, an unlisted name and an over-cap flood are all unavailable.
+    let unavailable = json!({"precheck": null, "probe": "unavailable", "hint": null});
+    for script in [
+        print("not json"),
+        print(r#"{"osCheck":{"precheck":"CANARY","probe":"ready","hint":null}}"#),
+        "flood\n".to_owned(),
+        "nothing\n".to_owned(),
+    ] {
+        install.stand_in_core(&script);
+        let started = Instant::now();
+        assert_eq!(closed(&doctor(&install, &[])), unavailable, "{script}");
+        assert!(started.elapsed() < Duration::from_secs(10), "{script}");
+    }
+
+    // A core that never answers is killed after 30 s.
+    install.stand_in_core("hang\n");
+    let started = Instant::now();
+    let mut command = install.command(&["doctor"]);
+    command.env_remove(HINT);
+    let out = bounded::run(
+        &install.root,
+        &mut command,
+        Instant::now() + Duration::from_secs(60),
+    );
+    let waited = started.elapsed();
+    let d: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(closed(&d), unavailable);
+    assert!(
+        waited >= Duration::from_secs(29) && waited < Duration::from_secs(45),
+        "{waited:?}"
+    );
+}
+
+/// S8: one fixed stderr line on a differing valid `expected-version`, nothing for an equal, malformed or oversized one;
+/// serving goes on, and doctor shows only a valid value.
+#[test]
+fn version_notice() {
+    let own = env!("CARGO_PKG_VERSION");
+    let notice = format!(
+        "codemode-gateway: version {own} differs from the version the plugin expects (9.9.9); close Host sessions and run install.ps1 -Action Update"
+    );
+    for (content, want_notice, shown) in [
+        ("9.9.9\n".to_owned(), true, Some("9.9.9")),
+        (format!("{own}\n"), false, Some(own)),
+        ("9.9\n".to_owned(), false, None),
+        ("9.9.9\nextra\n".to_owned(), false, None),
+        ("9".repeat(40), false, None),
+    ] {
+        let install = Install::new("version-notice");
+        std::fs::write(install.root.join("expected-version"), &content).unwrap();
+        let mut gw = Gw::serve(&install, &[]);
+        gw.initialize("claude-code");
+        gw.send(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}));
+        assert!(gw.recv()["result"]["tools"].is_array());
+        assert_eq!(gw.end(), 0);
+        let err = gw.stderr_text();
+        assert_eq!(
+            err.lines().filter(|l| *l == notice).count(),
+            usize::from(want_notice),
+            "{content:.20}: {err}"
+        );
+        assert!(!err.contains("expects") || want_notice, "{err}");
+        let d = doctor(&install, &[]);
+        assert_eq!(d["expected_version"].as_str(), shown, "{content:.20}");
+    }
+}
+
+/// S2 at process level: without `--host` the Host comes from the first client identity, once; the key is the valid
+/// `CLAUDE_PROJECT_DIR` else the working directory, for every Host. A later, different name changes neither the tool
+/// list nor the record's label and mode.
+#[test]
+fn host_rows() {
+    let install = Install::new("host-rows");
+    install.write_settings(
+        json!({"version": 3, "mode": "H", "hosts": {"codex": {"mode": "G"}},
+            "repositories": {r"C:\work\app": {"servers": {"synth": {
+                "transport": "stdio", "command": install.synth(), "allow": ["echo"]}}}}})
+        .to_string(),
+    );
+    let list = |gw: &mut Gw, id: u64| -> Vec<String> {
+        gw.send(json!({"jsonrpc": "2.0", "id": id, "method": "tools/list"}));
+        let list = gw.recv();
+        list["result"]["tools"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{list}"))
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    // The tools after a second initialize, and the label and mode the record kept.
+    let observe = |name: &str, env: &[(&str, &str)]| -> (Vec<String>, String, String) {
+        let records = install.root.join("records");
+        let _ = std::fs::remove_dir_all(&records);
+        let mut gw = Gw::serve_with(&install, &[], env);
+        gw.initialize(name);
+        let before = list(&mut gw, 2);
+        // A later, different name changes nothing.
+        gw.send(
+            json!({"jsonrpc": "2.0", "id": 3, "method": "initialize", "params": {
+            "protocolVersion": "2025-11-25", "capabilities": {},
+            "clientInfo": {"name": "codex-mcp-client", "version": "1"}}}),
+        );
+        let _ = gw.recv();
+        let after = list(&mut gw, 4);
+        assert_eq!(before, after, "{name}");
+        assert_eq!(gw.end(), 0);
+        let record = std::fs::read_dir(&records)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let record: Value = serde_json::from_slice(&std::fs::read(record).unwrap()).unwrap();
+        (
+            after,
+            record["profile"].as_str().unwrap().to_owned(),
+            record["mode"].as_str().unwrap().to_owned(),
+        )
+    };
+    // Codex: the hosts entry (G). Claude Code and any other name: the top-level mode (H), and no repository without a key.
+    let (tools, label, mode) = observe("codex-mcp-client", &[]);
+    assert!(tools.contains(&"run_code".to_owned()), "{tools:?}");
+    assert_eq!((label.as_str(), mode.as_str()), ("codex", "G"));
+    assert_eq!(
+        observe("Codex", &[]),
+        (vec![], "default".to_owned(), "H".to_owned())
+    );
+    assert_eq!(
+        observe("claude-code", &[]),
+        (vec![], "claude-code".to_owned(), "H".to_owned())
+    );
+    // A valid CLAUDE_PROJECT_DIR selects the repository's servers for any Host name; an invalid one is ignored.
+    let echo = vec!["synth__echo".to_owned()];
+    let at = |dir: &str| [("CLAUDE_PROJECT_DIR", dir.to_owned())];
+    for (name, dir, want) in [
+        ("claude-code", r"C:\work\app", Some(echo.clone())),
+        ("something-else", "C:/work/app/", Some(echo.clone())),
+        ("claude-code", r"C:\work\..\app", None),
+    ] {
+        let env = at(dir);
+        let (tools, _, _) = observe(name, &[(env[0].0, env[0].1.as_str())]);
+        assert_eq!(Some(tools).filter(|t| !t.is_empty()), want, "{name} {dir}");
+    }
+}
+
+/// S2: the first request may carry the 2026-07-28 client identity in its `_meta` instead of an `initialize`; that
+/// name selects the Host, and the session answers.
+#[test]
+fn the_modern_first_request_selects_the_host() {
+    let install = Install::new("host-modern");
+    install.write_settings(r#"{"version":3,"mode":"H","hosts":{"codex":{"mode":"G"}}}"#);
+    let mut gw = Gw::serve(&install, &[]);
+    gw.send(
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {"_meta": {
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {},
+        "io.modelcontextprotocol/clientInfo": {"name": "codex-mcp-client", "version": "1.0.0"}}}}),
+    );
+    let list = gw.recv();
+    let names: Vec<&str> = list["result"]["tools"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{list}"))
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"run_code"), "{list}");
+    assert_eq!(gw.end(), 0);
+    let record = std::fs::read_dir(install.root.join("records"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let record: Value = serde_json::from_slice(&std::fs::read(record).unwrap()).unwrap();
+    assert_eq!(
+        (record["profile"].as_str(), record["mode"].as_str()),
+        (Some("codex"), Some("G"))
+    );
 }

@@ -91,7 +91,8 @@ fn the_documented_registry_loads() {
         ),
         (Some(Host::ClaudeCode), Some(r"C:\work\app2"), &["learn"]),
         (Some(Host::ClaudeCode), None, &["learn"]),
-        (None, Some(r"C:\work\app"), &["learn"]),
+        // The key does not depend on a Host (S2).
+        (None, Some(r"C:\work\app"), &["learn", "notes"]),
     ] {
         let c = loaded(t.select(host, source));
         assert_eq!(ids(&c), effective, "{host:?} {source:?}");

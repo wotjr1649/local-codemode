@@ -1,7 +1,11 @@
 //! R10 doctor: one JSON object from injected inputs plus the historical observation from local records.
 
 use std::fs;
+use std::io::Read;
 use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -25,10 +29,136 @@ pub enum SynthCheck {
 /// The R2 core executable in the install directory (m2-run-code R2): present, a regular file and not a link or
 /// reparse point. Only its leaf is checked.
 pub fn check_core(install: &Path) -> SynthCheck {
-    match fs::symlink_metadata(crate::run::core_path(install)) {
+    check_leaf(&crate::run::core_path(install))
+}
+
+/// The leaf of an install member (S3, S4): present, a regular file and not a link or reparse point. Only the leaf is
+/// checked.
+pub fn check_leaf(path: &Path) -> SynthCheck {
+    match fs::symlink_metadata(path) {
         Ok(m) if is_link(&m) => SynthCheck::Link,
         Ok(m) if m.is_file() => SynthCheck::Present,
         _ => SynthCheck::Missing,
+    }
+}
+
+/// The core's worker image beside it (S4), checked as [`check_core`] checks the core.
+pub fn check_worker(install: &Path) -> SynthCheck {
+    check_leaf(&install.join("codemode-worker.exe"))
+}
+
+/// The core's own OS check as the Gateway reports it (S4, S5): the closed forms only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OsCheck {
+    pub precheck: Option<&'static str>,
+    pub probe: &'static str,
+    pub hint: Option<&'static str>,
+}
+
+impl OsCheck {
+    /// The core could not be run or its reply did not parse.
+    pub const UNAVAILABLE: Self = Self {
+        precheck: None,
+        probe: "unavailable",
+        hint: None,
+    };
+
+    pub fn json(&self) -> Value {
+        json!({"precheck": self.precheck, "probe": self.probe, "hint": self.hint})
+    }
+
+    /// The closed reason a setup or an install refuses for, or None when the check is ready.
+    pub fn refusal(&self) -> Option<&'static str> {
+        match (self.precheck, self.probe) {
+            (Some(reason), _) => Some(reason),
+            (None, "ready") => None,
+            (None, "MissingCapability") => Some("missing_capability"),
+            (None, _) => Some("core_not_runnable"),
+        }
+    }
+}
+
+/// The closed names of the core's `osCheck` (S5).
+const PRECHECKS: [&str; 3] = ["os_too_old", "arch_not_x64", "os_unreadable"];
+const PROBES: [&str; 3] = ["ready", "skipped", "MissingCapability"];
+const HINTS: [&str; 1] = ["install_latest_cumulative_update"];
+
+/// The `osCheck` object of the core's `doctor --json` reply; None for any other shape or an unlisted name.
+fn parse_os_check(reply: &[u8]) -> Option<OsCheck> {
+    let value: Value = serde_json::from_slice(reply).ok()?;
+    let os = value.get("osCheck")?.as_object()?;
+    let pick = |key: &str, closed: &[&'static str]| -> Option<Option<&'static str>> {
+        match os.get(key)? {
+            Value::Null => Some(None),
+            Value::String(s) => closed.iter().find(|c| *c == s).map(|c| Some(*c)),
+            _ => None,
+        }
+    };
+    Some(OsCheck {
+        precheck: pick("precheck", &PRECHECKS)?,
+        probe: pick("probe", &PROBES)??,
+        hint: pick("hint", &HINTS)?,
+    })
+}
+
+/// stdout of the core's `doctor --json` is read to at most this many bytes; the child is killed after
+/// [`CORE_DOCTOR_TIMEOUT`].
+pub const CORE_DOCTOR_CAP: usize = 64 * 1024;
+pub const CORE_DOCTOR_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The core's own `doctor --json` (C-08: no Worker, no file written) as one bounded child: the fixed default
+/// environment block of P4 S5, a null stdin, a discarded stderr, stdout capped at [`CORE_DOCTOR_CAP`] and a kill after
+/// `timeout`. A start failure, a timeout, an over-cap reply or a reply that does not parse is `UNAVAILABLE`.
+pub fn core_doctor(install: &Path, timeout: Duration) -> OsCheck {
+    run_core_doctor(install, timeout)
+        .and_then(|reply| parse_os_check(&reply))
+        .unwrap_or(OsCheck::UNAVAILABLE)
+}
+
+fn run_core_doctor(install: &Path, timeout: Duration) -> Option<Vec<u8>> {
+    let mut command = Command::new(crate::run::core_path(install));
+    command
+        .args(["doctor", "--json"])
+        .env_clear()
+        .envs(crate::spawn::default_env(|name| std::env::var_os(name)))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    if let Some(root) = std::env::var_os("SystemRoot") {
+        command.env("SystemRoot", root);
+    }
+    let mut child = command.spawn().ok()?;
+    let stop = |child: &mut std::process::Child| {
+        let _ = child.kill();
+        let _ = child.wait();
+    };
+    let Some(out) = child.stdout.take() else {
+        stop(&mut child);
+        return None;
+    };
+    let deadline = Instant::now() + timeout;
+    let (done, reply) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = out.take(CORE_DOCTOR_CAP as u64 + 1).read_to_end(&mut bytes);
+        let _ = done.send(bytes);
+    });
+    let Ok(bytes) = reply.recv_timeout(timeout) else {
+        stop(&mut child);
+        return None;
+    };
+    // The reply ended (EOF or over the cap); the child must also end inside the same bound.
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) if bytes.len() <= CORE_DOCTOR_CAP => return Some(bytes),
+            Ok(None) if bytes.len() <= CORE_DOCTOR_CAP && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => {
+                stop(&mut child);
+                return None;
+            }
+        }
     }
 }
 
@@ -49,6 +179,12 @@ pub struct Inputs<'a> {
     pub registry: Option<&'a Registry>,
     /// m2-run-code R11: the core executable at its R2 path, present and not a link (doctor starts no core).
     pub core: SynthCheck,
+    /// The worker image beside the core (S4), by its leaf.
+    pub worker: SynthCheck,
+    /// The value of `<root>\expected-version` when valid (S8), else None.
+    pub expected_version: Option<&'a str>,
+    /// The core's OS check (S4), or [`OsCheck::UNAVAILABLE`].
+    pub os: OsCheck,
     pub supported_revisions: &'a [&'a str],
 }
 
@@ -195,6 +331,10 @@ pub fn build_for(i: &Inputs, exact: bool) -> Value {
         "servers": i.registry.map(|r| r.servers().len()),
         "servers_unresolved": i.registry.map(|r| r.servers().iter().filter(|s| s.unresolved).count()),
         "core": check_str(i.core),
+        "worker": check_str(i.worker),
+        "version": env!("CARGO_PKG_VERSION"),
+        "expected_version": i.expected_version,
+        "os": i.os.json(),
         "rmcp_version": RMCP_VERSION,
         "supported_revisions": i.supported_revisions,
         "observation": observation,
@@ -253,6 +393,9 @@ mod tests {
             job_probe: JobResult::Ok,
             registry: registry.as_ref(),
             core: SynthCheck::Present,
+            worker: SynthCheck::Present,
+            expected_version: None,
+            os: OsCheck::UNAVAILABLE,
             supported_revisions: &[],
         })
     }
@@ -301,7 +444,7 @@ mod tests {
     }
 
     #[test]
-    fn codex_counts_follow_its_own_working_directory() {
+    fn counts_follow_the_repository_key() {
         let file = r#"{"version":3,
             "servers":{"g":{"transport":"stdio","command":"g"}},
             "repositories":{"C:\\work\\app":{"servers":{
@@ -325,8 +468,8 @@ mod tests {
             none,
         );
         assert_eq!(counts(&v), (json!(1), json!(0)));
-        // Without a repository key (no --host) the repository's servers are not counted either.
+        // The key does not depend on a Host (S2): none given is the same as any.
         let v = doctor("no-host", Some(file), None, Some(r"C:\work\app"), none);
-        assert_eq!(counts(&v), (json!(1), json!(0)));
+        assert_eq!(counts(&v), (json!(3), json!(1)));
     }
 }

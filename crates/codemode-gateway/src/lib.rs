@@ -13,6 +13,7 @@ pub mod root;
 pub mod run;
 pub mod server;
 pub mod settings;
+pub mod setup;
 pub mod spawn;
 pub mod start;
 pub mod tools;

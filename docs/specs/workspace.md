@@ -9,15 +9,19 @@
 local-codemode/
   AGENTS.md / CLAUDE.md
   Cargo.toml / Cargo.lock / rust-toolchain.toml
-  .cargo/config.toml  # MXC non-routing and hardened build input
+  .cargo/config.toml  # MXC non-routing, hardened build input and static CRT
+  .claude-plugin/marketplace.json  # the one marketplace file, read by both Hosts
+  .github/  # dependabot.yml; workflows/release.yml (workflow_dispatch only) is planned in P5b and does not exist yet
   .gitignore / .gitattributes
-  LICENSE / README.md
+  LICENSE / README.md / README.ko.md
   crates/
     codemode-protocol/
     codemode-sandbox/
     codemode-worker/
     codemode-cli/
     codemode-gateway/  # second Cargo workspace (members . and synth), own Cargo.lock, excluded from the root workspace
+  plugins/local-codemode/  # the one Host plugin: .claude-plugin/plugin.json, .mcp.json, hooks/{hooks.json,ensure.ps1}; release.json arrives with the first release
+  scripts/  # install.ps1 (a release asset) and install.tests.ps1, privacy-check.ps1
   docs/
     changes/<id>/{intent,spec,plan}.md  # one shipped outcome per change
     changes/archive/<id>/  # history of finished changes, internal links not maintained
@@ -26,9 +30,11 @@ local-codemode/
   .work/ / artifacts/ / .local/ / target/  # progress, redacted evidence, raw evidence, build output; ignored
 ```
 
-The installed product runs from one install directory that holds the Gateway, `codemode.exe` and `codemode-worker.exe` side by side, and its state root is computed from that directory ([native-gate §6](native-gate.md#6-creation-and-supervision)). The repository holds no run state, and a Cargo output directory is not an install layout.
+The installed product runs from the one install root `%LOCALAPPDATA%\local-codemode` (D-17; no option changes it). Its `bin\` directory holds `codemode-gateway.exe`, `codemode.exe` and `codemode-worker.exe` side by side, and the state root is computed from that directory and is the install root itself ([native-gate §6](native-gate.md#6-creation-and-supervision)). The root also holds `install.ps1` (a copy of the release script), `expected-version` (one line written by the plugin hook, [gateway §10.3](gateway.md#103-start-mode-hints-and-host-identity)) and `install.lock`; an install or update works in `<root>\staging` and keeps the previous build as `<root>\bin.old` until it commits. The repository holds no run state, and a Cargo output directory is not an install layout.
 
-Each member has its own Cargo.toml. Tests live in the member's tests/ or inside the source, and the plan names the command/target. Do not assume Cargo runs tests/*.rs at the virtual workspace root automatically. Shared fixtures are added under tests/fixtures/ only when needed, and only as synthetic data. Real user files, authentication values and raw logs are not fixtures. Do not create empty directories, extra crates, xtask, web UI, DB or benchmark/CI frameworks in advance.
+A release has exactly five assets: `codemode-gateway.exe`, `codemode.exe`, `codemode-worker.exe`, `install.ps1` and `SHA256SUMS` (lines `<64 lowercase hex> *<name>` for the other four files, nothing else). It is built on a GitHub-hosted runner and attested, and the workflow only creates a draft; publication, the tag and any marketplace listing happen only on the owner's request. The release workflow and the first release are planned in P5b and do not exist yet.
+
+Each member has its own Cargo.toml. Tests live in the member's tests/ or inside the source, and the plan names the command/target. Do not assume Cargo runs tests/*.rs at the virtual workspace root automatically. Shared fixtures are added under tests/fixtures/ only when needed, and only as synthetic data. Real user files, authentication values and raw logs are not fixtures. Do not create empty directories, extra crates, xtask, web UI, DB or benchmark/CI frameworks in advance. The "No VMs" rule of [AGENTS.md](../../AGENTS.md) applies to the development PC: a GitHub-hosted runner may build and attest reviewed code, and no Native run happens there. The one planned workflow (P5b) is `workflow_dispatch` only, pins every `uses:` to a full commit SHA, runs `cargo fetch --locked` and then builds with `--locked --offline`, and never publishes; no pull-request or push workflow is added, and the required checks stay the local commands of AGENTS.md.
 
 ## 2. Cargo and package boundaries
 
@@ -63,7 +69,7 @@ The externally callable library lifecycle is `probe(required) → prepare(policy
 
 New own Rust forbids unsafe by default. It is allowed narrowly only in the Native backend (including the external Job and launcher) and in the Worker's minimal OS-call module for fixed Native checks and image-loading mitigation, with review of FFI, handle ownership, Drop, and cancellation/parent death. FFI and dynamic loading by externally generated code are forbidden. Do not claim that the external SDK itself has no unsafe.
 
-Track Cargo.lock and use --locked for verification and Release. A Git dependency is pinned to an immutable revision. Features, targets, native attachments and the build environment are inputs too. Review the origin, hash, effects and license of direct and transitive executed code, build.rs and proc-macro included, before it runs. The lock, official sources and --offline alone do not guarantee trust or OS isolation. `.cargo/config.toml` adds `-C control-flow-guard=checks` and the link flags `/CETCOMPAT` and `/Brepro` to every crate of the msvc target, and `/guard:cf /Brepro` (force) to every C object cc builds, and does not use `/GS-`. Formatting and lint use rustfmt/clippy of the pinned toolchain, with the actual commands in the plan. Do not pass by global allows or relaxed checks.
+Track Cargo.lock and use --locked for verification and Release. A Git dependency is pinned to an immutable revision. Features, targets, native attachments and the build environment are inputs too. Review the origin, hash, effects and license of direct and transitive executed code, build.rs and proc-macro included, before it runs. The lock, official sources and --offline alone do not guarantee trust or OS isolation. `.cargo/config.toml` adds `-C control-flow-guard=checks`, `-C target-feature=+crt-static` (the C runtime is linked statically, so no executable imports a Visual C++ runtime DLL; this only narrows the Worker's import set, [C-16](conformance.md#c-16)) and the link flags `/CETCOMPAT` and `/Brepro` to every crate of the msvc target, and `/guard:cf /Brepro` (force) to every C object cc builds, and does not use `/GS-`. Formatting and lint use rustfmt/clippy of the pinned toolchain, with the actual commands in the plan. Do not pass by global allows or relaxed checks.
 
 - **Hardening verdict:** target rustflags apply to every crate of that target (CLI, the MXC SDK and its dependencies, test binaries), and `CFLAGS_x86_64_pc_windows_msvc` applies to every C object cc builds (MXC SDK dependencies included), so static checks and unit tests ([C-07](conformance.md#c-07), [C-12](conformance.md#c-12)) must also pass with these settings. `/GS` is the MSVC default and `/GS-` must be absent. CFG needs all of compiler `/guard:cf`, linker `/GUARD:CF` and `/DYNAMICBASE`, and `/CETCOMPAT` marks x64 images as CET Shadow Stack compatible. The verdict uses `dumpbin /headers /loadconfig` (header "Guard", load config "CF Instrumented" and "FID table present"), and the command and C-library markers are [C-18](conformance.md#c-18). If the markers cannot be determined, it is BLOCKED. Whether the distributed std was built with CFG cannot be verified. `-Zbuild-std` is nightly and is not used; this is a limit.
 - **Reproducible build:** `/Brepro` on link and C compilation removes timestamp values. The same inputs must produce the same Worker and CLI hashes; if two hashes from deleting the artifacts and rebuilding differ, the build is not accepted for Native evidence ([C-05](conformance.md#c-05)).
@@ -101,6 +107,8 @@ cargo test --locked @gw --workspace --no-fail-fast
 ```
 
 The advisory check on the Gateway lock is in [C-23](conformance.md#c-23).
+
+- **Installer and plugin tests** (no network, no real install; each uses its own root under the ignored `.local`): `pwsh -NoProfile -File scripts/install.tests.ps1` and `powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/install.tests.ps1` (Windows PowerShell 5.1) exit 0 and print one line per row; the plugin files are checked by the Gateway workspace test `tests/plugins.rs`.
 
 ## 3. Git, settings and evidence
 

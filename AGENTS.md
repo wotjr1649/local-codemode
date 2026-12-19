@@ -62,7 +62,7 @@ Do not bypass the pre-commit privacy hook (`--no-verify`).
   files never register servers. Development work uses real MCP servers only for owner-approved servers and queries;
   from D-17 phase P4 on, the product itself uses the servers and tools the user registered.
 - No external diagnostic transmission from the product, SDK or helpers.
-- No VMs. Execute only reviewed fixed own code and explicitly reviewed and trusted dependencies, with synthetic resources,
+- No VMs. "No VMs" applies to this development PC; a GitHub-hosted runner may build and attest reviewed code, and no Native run happens there. Execute only reviewed fixed own code and explicitly reviewed and trusted dependencies, with synthetic resources,
   finite caps and independent observation/stop controls; never arbitrary generated or untrusted third-party code,
   real exploits or escape attacks. From D-17 phase P3 on, model-generated code may also run, only inside the MXC
   Worker through `run_code` and only in an owner-authorized Host smoke or use. Before Native startup, recheck this

@@ -99,12 +99,17 @@ fn report(seen: &Seen) -> (Json, Result<(), codemode_protocol::ErrorCode>) {
     let required = Policy::P0.required();
     let credited = codemode_sandbox::credited(&seen.observed);
     let missing: Vec<_> = required.iter().filter(|c| !credited.contains(c)).collect();
-    let verdict = codemode_sandbox::admit(seen.host.info.is_supported(), &seen.observed, required)
-        .and(
-            seen.probe_ok
-                .then_some(())
-                .ok_or(ErrorCode::MissingCapability),
-        )
+    // S5: the precheck refuses first (UnsupportedHost); then the probe decides. The probe verdict reads only host and
+    // probe facts, so a stale lock or a bad state root never reads as an unsupported OS.
+    let precheck = seen.host.info.precheck();
+    let probe = codemode_sandbox::admit(true, &seen.observed, required).and(
+        seen.probe_ok
+            .then_some(())
+            .ok_or(ErrorCode::MissingCapability),
+    );
+    let verdict = precheck
+        .map_err(|_| ErrorCode::UnsupportedHost)
+        .and(probe)
         .and(match seen.blocking {
             Some(_) => Err(ErrorCode::CleanupFailed),
             None => Ok(()),
@@ -115,7 +120,9 @@ fn report(seen: &Seen) -> (Json, Result<(), codemode_protocol::ErrorCode>) {
                 .ok_or(ErrorCode::PolicyNotEnforceable),
         );
     let report = obj(vec![
+        ("version", text(env!("CARGO_PKG_VERSION"))),
         ("host", host_json(&seen.host)),
+        ("osCheck", os_check_json(&seen.host.info, probe)),
         ("mxc", mxc_json(&seen.mxc)),
         ("probe", probe_json(seen.probe.as_ref())),
         ("required", names(required)),
@@ -146,6 +153,28 @@ fn report(seen: &Seen) -> (Json, Result<(), codemode_protocol::ErrorCode>) {
         ),
     ]);
     (report, verdict)
+}
+
+/// S5: the closed OS check members. `probe` is `skipped` when the precheck refused (the probe is not consulted).
+#[cfg(windows)]
+fn os_check_json(
+    info: &codemode_sandbox::HostInfo,
+    probe: Result<(), codemode_protocol::ErrorCode>,
+) -> Json {
+    let precheck = info.precheck();
+    let probe_name = match (&precheck, &probe) {
+        (Err(_), _) => "skipped".to_owned(),
+        (Ok(()), Ok(())) => "ready".to_owned(),
+        (Ok(()), Err(code)) => format!("{code:?}"),
+    };
+    obj(vec![
+        (
+            "precheck",
+            opt(precheck.err().map(codemode_sandbox::Precheck::name)),
+        ),
+        ("probe", text(probe_name)),
+        ("hint", opt(info.hint(precheck.is_ok() && probe.is_err()))),
+    ])
 }
 
 /// The K6 scan as the report shows it: counts and time when complete, else the closed reason.
@@ -221,7 +250,8 @@ pub(crate) fn host_json(host: &codemode_sandbox::windows::HostFacts) -> Json {
         ("revision", Json::Number(host.info.revision.to_string())),
         ("arch", text(format!("{:?}", host.info.arch))),
         ("edition", opt(host.edition.clone())),
-        ("supported", Json::Bool(host.info.is_supported())),
+        ("supported", Json::Bool(host.info.precheck().is_ok())),
+        ("table", text(host.info.table().name())),
     ])
 }
 
@@ -338,49 +368,48 @@ mod tests {
         }
     }
 
-    /// K5: the report's host.supported is the native-gate §2 rule: the release family and build must match one listed
-    /// floor and the revision must reach it; a later family, another architecture or another family's build is not.
+    /// S5: the report's host.supported is the precheck (build 26100 or later on x64) and host.table is the hint
+    /// classification of the native-gate §2 rows; neither depends on the display version.
     #[test]
     fn host_support_rows() {
-        let supported = |h: &HostFacts| {
-            String::from_utf8(host_json(h).to_bytes().unwrap())
+        let member = |h: &HostFacts, key: &str| {
+            let json = String::from_utf8(host_json(h).to_bytes().unwrap()).unwrap();
+            let at = json.find(&format!("\"{key}\":")).unwrap() + key.len() + 3;
+            json[at..]
+                .split([',', '}'])
+                .next()
                 .unwrap()
-                .contains(r#""supported":true"#)
+                .trim_matches('"')
+                .to_owned()
         };
         for (release, build, floor) in [
             (WindowsRelease::H24H2, 26100, 9278),
             (WindowsRelease::H25H2, 26200, 9278),
             (WindowsRelease::H26H2, 26300, 9550),
         ] {
-            assert!(
-                supported(&info(release, build, floor, Arch::X64)),
-                "{release:?}"
-            );
-            assert!(
-                !supported(&info(release, build, floor - 1, Arch::X64)),
-                "{release:?}"
-            );
+            let at = info(release, build, floor, Arch::X64);
+            assert_eq!(member(&at, "supported"), "true", "{release:?}");
+            assert_eq!(member(&at, "table"), "listed");
+            // Below the table floor the precheck still passes: the probe decides, the table only hints.
+            let below = info(release, build, floor - 1, Arch::X64);
+            assert_eq!(member(&below, "supported"), "true", "{release:?}");
+            assert_eq!(member(&below, "table"), "below_floor");
             for revision in [9999, 10000, 54321] {
                 let host = info(release, build, revision.max(floor), Arch::X64);
-                assert!(supported(&host), "{release:?} {revision}");
+                assert_eq!(member(&host, "supported"), "true", "{release:?} {revision}");
             }
-            assert!(
-                !supported(&info(release, build, floor, Arch::Arm64)),
-                "{release:?}"
-            );
-            assert!(
-                !supported(&info(release, build + 100, floor, Arch::X64)),
-                "{release:?}"
-            );
+            let arm = info(release, build, floor, Arch::Arm64);
+            assert_eq!(member(&arm, "supported"), "false", "{release:?}");
         }
-        // A later release family is not supported, whatever its revision.
-        assert!(!supported(&info(
-            WindowsRelease::Other,
-            26400,
-            60000,
-            Arch::X64
-        )));
-        assert!(!supported(&info(WindowsRelease::Other, 0, 0, Arch::Other)));
+        // A later family passes the precheck and is only unlisted; below 26100 and an unread build do not pass.
+        let later = info(WindowsRelease::Other, 26400, 60000, Arch::X64);
+        assert_eq!(member(&later, "supported"), "true");
+        assert_eq!(member(&later, "table"), "unlisted");
+        let old = info(WindowsRelease::Other, 26099, 60000, Arch::X64);
+        assert_eq!(member(&old, "supported"), "false");
+        let none = info(WindowsRelease::Other, 0, 0, Arch::Other);
+        assert_eq!(member(&none, "supported"), "false");
+        assert_eq!(member(&none, "table"), "unlisted");
     }
 
     fn seen() -> Seen {
@@ -434,7 +463,9 @@ mod tests {
         assert_eq!(
             keys,
             [
+                "version",
                 "host",
+                "osCheck",
                 "mxc",
                 "probe",
                 "required",
@@ -524,5 +555,85 @@ mod tests {
         let mut s = seen();
         s.probe_ok = false;
         assert_eq!(code(&s), Err(ErrorCode::MissingCapability));
+    }
+
+    /// S5: `osCheck` reads host and probe facts only: a refused probe carries the hint, a refused precheck skips the
+    /// probe, and a stale lock or a bad state root leave it ready while the verdict refuses.
+    #[test]
+    fn os_check_rows() {
+        let check = |s: &Seen| {
+            let (json, verdict) = report(s);
+            let Json::Object(pairs) = &json else { panic!() };
+            let os = pairs
+                .iter()
+                .find(|(k, _)| k == "osCheck")
+                .unwrap()
+                .1
+                .clone();
+            (text_of(&os), verdict)
+        };
+        let ready = r#"{"precheck":null,"probe":"ready","hint":null}"#;
+        assert_eq!(check(&seen()), (ready.to_owned(), Ok(())));
+
+        let mut s = seen();
+        s.observed.clear();
+        assert_eq!(
+            check(&s),
+            (
+                r#"{"precheck":null,"probe":"MissingCapability","hint":"install_latest_cumulative_update"}"#
+                    .to_owned(),
+                Err(ErrorCode::MissingCapability)
+            )
+        );
+        let mut s = seen();
+        s.probe_ok = false;
+        assert_eq!(
+            check(&s).0,
+            check(&{
+                let mut o = seen();
+                o.observed.clear();
+                o
+            })
+            .0
+        );
+
+        for refuse in [
+            |s: &mut Seen| s.blocking = Some(vec!["cleanup-uncertain".to_owned()]),
+            |s: &mut Seen| s.state_root_ok = false,
+            |s: &mut Seen| s.scan = Err(std::io::ErrorKind::TimedOut.into()),
+        ] {
+            let mut s = seen();
+            refuse(&mut s);
+            let (os, verdict) = check(&s);
+            assert_eq!(os, ready);
+            assert!(verdict.is_err());
+        }
+
+        for (build, arch, name) in [
+            (26099, Arch::X64, "os_too_old"),
+            (26200, Arch::Arm64, "arch_not_x64"),
+            (0, Arch::Other, "os_unreadable"),
+        ] {
+            let mut s = seen();
+            s.host = info(WindowsRelease::Other, build, 99999, arch);
+            assert_eq!(
+                check(&s),
+                (
+                    format!(r#"{{"precheck":"{name}","probe":"skipped","hint":null}}"#),
+                    Err(ErrorCode::UnsupportedHost)
+                )
+            );
+        }
+        // A listed family below its floor hints even when the probe is ready; the table never refuses.
+        let mut s = seen();
+        s.host = info(WindowsRelease::H25H2, 26200, 9277, Arch::X64);
+        assert_eq!(
+            check(&s),
+            (
+                r#"{"precheck":null,"probe":"ready","hint":"install_latest_cumulative_update"}"#
+                    .to_owned(),
+                Ok(())
+            )
+        );
     }
 }

@@ -61,6 +61,14 @@ impl Install {
             .to_owned()
     }
 
+    /// The scripted stand-in for the core (S9): the synth copy as `codemode.exe` answering `doctor --json` as `script`
+    /// says (`print\n<reply>`, `hang` or `flood`), and a placeholder worker image. Neither is the real core or worker.
+    pub fn stand_in_core(&self, script: &str) {
+        fs::copy(self.bin.join(SYNTH_EXE), self.bin.join("codemode.exe")).unwrap();
+        fs::write(self.bin.join("codemode-worker.exe"), b"placeholder").unwrap();
+        fs::write(self.bin.join("stand-in-core.txt"), script).unwrap();
+    }
+
     /// The Gateway copy with these arguments and a null stdin; the caller sets the other streams. The repository-key
     /// variable of a `--host claude-code` start is absent unless the caller sets it.
     pub fn command(&self, args: &[&str]) -> Command {

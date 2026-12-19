@@ -20,7 +20,7 @@ pub const MAX_SERVERS: usize = 8;
 /// S1: at most this many announced entries over that same union (an explicit `allow` entry counts one, an
 /// omitted `allow` counts one).
 pub const MAX_ANNOUNCED: usize = 62;
-/// S3: the variable that names the repository of a `--host claude-code` start.
+/// S2: the first repository-key source; the working directory is the second.
 pub const PROJECT_DIR_VAR: &str = "CLAUDE_PROJECT_DIR";
 /// S1: the longest absolute `command` or repository key, in bytes.
 const MAX_PATH_BYTES: usize = 260;
@@ -689,24 +689,23 @@ fn announced(servers: &[ServerEntry]) -> usize {
         .sum()
 }
 
-/// The one key source of a start (S3), read once: `CLAUDE_PROJECT_DIR` for `--host claude-code`, the working directory
-/// for `--host codex`, nothing without `--host`.
+/// The one key source of a start (S2), read once and the same for every Host: `CLAUDE_PROJECT_DIR` when it is a valid
+/// key, else the working directory when that is, else none. No `roots/list`, project file, argument or tool output is
+/// a source.
 pub fn key_source(
-    host: Option<Host>,
     var: impl FnOnce(&str) -> Option<OsString>,
     cwd: impl FnOnce() -> Option<OsString>,
 ) -> Option<OsString> {
-    match host? {
-        Host::ClaudeCode => var(PROJECT_DIR_VAR),
-        Host::Codex => cwd(),
-    }
+    let valid = |s: &OsString| repository_key(Some(s)).is_some();
+    var(PROJECT_DIR_VAR)
+        .filter(valid)
+        .or_else(|| cwd().filter(valid))
 }
 
 /// The canonical repository key of a start (S3): `/` read as `\`, one `\\?\` prefix and one trailing `\` dropped; None
-/// without `--host`, for a source that is absent or not Unicode, or one that is not canonical after that. Nothing
-/// touches the file system.
-pub fn repository_key(host: Option<Host>, source: Option<&OsStr>) -> Option<String> {
-    host?;
+/// for a source that is absent or not Unicode, or one that is not canonical after that. Nothing touches the file
+/// system.
+pub fn repository_key(source: Option<&OsStr>) -> Option<String> {
     let mut key = source?.to_str()?.replace('/', "\\");
     if let Some(rest) = key.strip_prefix(r"\\?\") {
         key = rest.to_owned();
@@ -731,6 +730,9 @@ fn key_matches(entry: &str, start: &str) -> bool {
 pub struct Configuration {
     profile: Profile,
     registry: Registry,
+    /// The top-level `mode` and the `hosts` entries (claude-code, codex), kept so the mode can be frozen later, at the
+    /// first client identity (S2).
+    modes: (Option<Mode>, [Option<Mode>; 2]),
 }
 
 impl Configuration {
@@ -810,30 +812,44 @@ impl Configuration {
             Some(Json::Bool(b)) => *b,
             Some(_) => return Err(invalid("wrong type at $.record")),
         };
-        let from_host = host.and_then(|h| {
-            V3_HOSTS
-                .iter()
-                .position(|(_, known)| *known == h)
-                .and_then(|i| by_host[i])
-        });
-        let effective = from_host.or(mode).unwrap_or(Mode::G);
         Ok(Self {
             profile: Profile {
-                mode: effective,
+                mode: effective_mode(mode, &by_host, host),
                 record,
             },
-            registry: registry(top, repository_key(host, source).as_deref())?,
+            registry: registry(top, repository_key(source).as_deref())?,
+            modes: (mode, by_host),
         })
     }
 
+    /// The profile of the Host the start was built for (the `--host` value).
     pub fn profile(&self) -> Profile {
         self.profile
+    }
+
+    /// The profile once the Host is known (S2): the `hosts` entry of `host`, else the top-level `mode`, else G.
+    pub fn profile_for(&self, host: Option<Host>) -> Profile {
+        Profile {
+            mode: effective_mode(self.modes.0, &self.modes.1, host),
+            record: self.profile.record,
+        }
     }
 
     /// The registry snapshot of the start, every reference read once from `var` (S4).
     pub fn registry(&self, var: impl Fn(&str) -> Option<OsString>) -> Registry {
         self.registry.clone().resolve(var)
     }
+}
+
+/// The effective mode: the `hosts` entry of `host`, else the top-level `mode`, else G.
+fn effective_mode(mode: Option<Mode>, by_host: &[Option<Mode>; 2], host: Option<Host>) -> Mode {
+    let from_host = host.and_then(|h| {
+        V3_HOSTS
+            .iter()
+            .position(|(_, known)| *known == h)
+            .and_then(|i| by_host[i])
+    });
+    from_host.or(mode).unwrap_or(Mode::G)
 }
 
 /// S1 and S3: every scope validated, the limits checked for the global scope with each repository's, then the
@@ -1074,7 +1090,11 @@ mod tests {
         assert!(notes.unresolved);
         // Without a key the repository scope is inert.
         assert_eq!(ids(&at(example, CC, None)), ["learn"]);
-        assert_eq!(ids(&at(example, None, Some(r"C:\work\app"))), ["learn"]);
+        // The key does not depend on a Host (S2).
+        assert_eq!(
+            ids(&at(example, None, Some(r"C:\work\app"))),
+            ["learn", "notes"]
+        );
 
         let forms = r#"{"version": 3, "servers": {
             "abs": {"transport": "stdio", "command": "c:\\Tools\\a b\\srv.exe", "allow": []},
@@ -1667,7 +1687,7 @@ mod tests {
 
     #[test]
     fn repository_key_rows() {
-        let key = |host: Option<Host>, s: &str| repository_key(host, Some(OsStr::new(s)));
+        let key = |_host: Option<Host>, s: &str| repository_key(Some(OsStr::new(s)));
         let app = Some(r"C:\work\app".to_owned());
         for (host, source, want) in [
             (CC, r"C:\work\app", app.clone()),
@@ -1695,45 +1715,69 @@ mod tests {
             (CC, r"C:\work\..\app", None),
             (CC, r"C:\work\.\app", None),
             (CC, r"C:\wo:rk", None),
-            (None, r"C:\work\app", None),
+            // The key no longer depends on a Host (S2).
+            (None, r"C:\work\app", app.clone()),
         ] {
             assert_eq!(key(host, source), want, "{host:?} {source}");
         }
-        assert_eq!(repository_key(CC, None), None);
+        assert_eq!(repository_key(None), None);
         let not_unicode =
             OsString::from_wide(&[u16::from(b'C'), u16::from(b':'), u16::from(b'\\'), 0xD800]);
-        assert_eq!(repository_key(CC, Some(&not_unicode)), None);
+        assert_eq!(repository_key(Some(&not_unicode)), None);
         assert_eq!(
             key(CC, &format!("C:\\{}", "a".repeat(257))).map(|k| k.len()),
             Some(260)
         );
         assert_eq!(key(CC, &format!("C:\\{}", "a".repeat(258))), None);
 
-        // The one source per Host: claude-code reads only CLAUDE_PROJECT_DIR, codex only the working directory, and
-        // a start without --host reads neither.
-        let project = || Some(OsString::from(r"C:\project"));
-        let cwd = || Some(OsString::from(r"C:\cwd"));
-        let read = RefCell::new(Vec::new());
-        let var = |name: &str| {
-            read.borrow_mut().push(name.to_owned());
-            project()
+        // One order for every Host: a valid CLAUDE_PROJECT_DIR, else a valid working directory, else none.
+        let var = |value: Option<&'static str>| {
+            move |name: &str| {
+                assert_eq!(name, PROJECT_DIR_VAR);
+                value.map(OsString::from)
+            }
         };
-        assert_eq!(
-            key_source(CC, var, || panic!(
-                "claude-code never reads the working directory"
-            )),
-            project()
-        );
-        assert_eq!(*read.borrow(), [PROJECT_DIR_VAR]);
-        assert_eq!(
-            key_source(CX, |_| panic!("codex never reads a variable"), cwd),
-            cwd()
-        );
-        assert_eq!(
-            key_source(None, |_| panic!("no variable"), || panic!("no directory")),
-            None
-        );
-        assert_eq!(key_source(CC, |_| None, cwd), None);
+        let cwd = |value: Option<&'static str>| move || value.map(OsString::from);
+        for (project, dir, want) in [
+            (Some(r"C:\project"), Some(r"C:\cwd"), Some(r"C:\project")),
+            (Some(r"C:\project"), None, Some(r"C:\project")),
+            (Some("project"), Some(r"C:\cwd"), Some(r"C:\cwd")),
+            (Some(r"C:\work\..\x"), Some(r"C:\cwd"), Some(r"C:\cwd")),
+            (None, Some(r"C:\cwd"), Some(r"C:\cwd")),
+            (Some("project"), Some("cwd"), None),
+            (Some(r"C:\project"), Some("cwd"), Some(r"C:\project")),
+            (None, None, None),
+        ] {
+            assert_eq!(
+                key_source(var(project), cwd(dir)),
+                want.map(OsString::from),
+                "{project:?} {dir:?}"
+            );
+        }
+    }
+
+    /// S2: the Host selects only among entries the user wrote, and the mode follows the Host that is known at the
+    /// first client identity; the registry and the key do not depend on it.
+    #[test]
+    fn host_rows() {
+        let file = r#"{"version":3,"mode":"H","hosts":{"codex":{"mode":"G"}},
+            "servers":{"g":{"transport":"stdio","command":"g"}}}"#;
+        let cfg = Configuration::interpret(file.as_bytes(), None, None).unwrap();
+        assert_eq!(cfg.profile().mode, Mode::H);
+        for (host, want) in [(None, Mode::H), (CC, Mode::H), (CX, Mode::G)] {
+            assert_eq!(cfg.profile_for(host).mode, want, "{host:?}");
+            assert!(cfg.profile_for(host).record);
+        }
+        // An unknown name has no Host, so it gets the top-level mode and not another Host's entry.
+        let only_cc = r#"{"version":3,"hosts":{"claude-code":{"mode":"H"}}}"#;
+        let cfg = Configuration::interpret(only_cc.as_bytes(), None, None).unwrap();
+        assert_eq!(cfg.profile_for(None).mode, Mode::G);
+        assert_eq!(cfg.profile_for(CC).mode, Mode::H);
+        assert_eq!(cfg.profile_for(CX).mode, Mode::G);
+        // The construction-time Host fixes `profile()`; `profile_for` can still change it.
+        let cfg = Configuration::interpret(only_cc.as_bytes(), CC, None).unwrap();
+        assert_eq!(cfg.profile().mode, Mode::H);
+        assert_eq!(cfg.profile_for(None).mode, Mode::G);
     }
 
     #[test]
@@ -1791,7 +1835,13 @@ mod tests {
             (CC, Some(r"C:\work"), &["g"][..], &[][..]),
             (CC, Some(r"D:\work\app"), &["g"][..], &[][..]),
             (CC, None, &["g"][..], &[][..]),
-            (None, Some(r"C:\work\app"), &["g"][..], &[][..]),
+            // The key never depends on a Host (S2).
+            (
+                None,
+                Some(r"C:\work\app"),
+                &["app", "g"][..],
+                &["APP_VAR"][..],
+            ),
         ] {
             let label = format!("{host:?} {source:?}");
             let read = RefCell::new(Vec::new());

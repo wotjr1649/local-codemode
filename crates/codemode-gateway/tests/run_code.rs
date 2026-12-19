@@ -1108,9 +1108,9 @@ async fn a_run_waits_19_seconds_but_not_21() {
     }
 }
 
-/// S6: the stages of the longest `run_code` request, on the paused clock. Run B's line completes at 9.9 s from its first
-/// byte, waits 4.9 s for the slot run A holds until 14.8 s, then its core never answers: the 41 s backstop ends it at
-/// 55.8 s from its first byte (at most 61) and 45.9 s from its complete line (at most 51).
+/// S6: the stages of the longest `run_code` request, on the paused clock. Run B's line completes at 1.9 s from its first
+/// byte, waits 4.9 s for the slot run A holds until 6.8 s, then its core never answers: the 41 s backstop ends it at
+/// 47.8 s from its first byte (at most 53, and within Codex's 60 s default) and 45.9 s from its complete line (at most 51).
 #[tokio::test(start_paused = true)]
 async fn late_input_boundary() {
     let (launch, mut cores) = cores();
@@ -1123,10 +1123,10 @@ async fn late_input_boundary() {
     let (b, line) = s.call_line("run_code", json!({"code": "b"}));
     let cut = line.len() / 2;
     s.write_raw(&line[..cut]).await;
-    sleep_until(t0 + Duration::from_millis(9_900)).await;
+    sleep_until(t0 + Duration::from_millis(1_900)).await;
     s.write_raw(&line[cut..]).await;
     let complete = Instant::now();
-    sleep_until(t0 + Duration::from_millis(14_800)).await;
+    sleep_until(t0 + Duration::from_millis(6_800)).await;
     a.result(completed(json!(0), json!([]), json!([]))).await;
     a.exited().await;
     assert!(s.recv().await["result"].get("isError").is_none());
@@ -1138,10 +1138,10 @@ async fn late_input_boundary() {
     assert!(is_state(&r, "CleanupFailed", None), "{r}");
     assert_eq!(
         t0.elapsed(),
-        Duration::from_millis(55_800),
-        "10 + 4.9 admission + 41 s"
+        Duration::from_millis(47_800),
+        "1.9 + 4.9 admission + 41 s"
     );
-    assert!(t0.elapsed() <= Duration::from_secs(61));
+    assert!(t0.elapsed() <= Duration::from_secs(53));
     assert!(
         complete.elapsed() <= Duration::from_secs(51),
         "{:?}",

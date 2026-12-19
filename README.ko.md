@@ -7,9 +7,55 @@ Rust로 개발하는 로컬 Code Mode Gateway다. Claude Code와 Codex에서 기
 ## 현재 상태
 
 - 마감한 change: native-gate(Windows Native 관문), run-code-slice(P0 `run-code`), run-code-fixes(결함 수정과 관문 행 재수집), maint-2026-12(의존성 갱신·재관문 자동화), m2-synthetic-gateway(M2 첫 change: 별도 Cargo workspace의 stdio MCP Gateway `codemode-gateway.exe`, 고정 합성 MCP 서버, G 모드 탐색 도구, H 모드 Broker 직접 도구), m2-run-code(M2 두 번째 change: G 모드의 `run_code`는 검토된 고정 fixture만 `codemode.exe relay`를 거쳐 관문 검증된 새 Worker에서 실행하고, Worker는 Gateway의 Broker 판정을 거쳐 허용된 합성 도구에만 닿는다. 내부 IPC 버전 2, 코드 안 탐색(`tools.search`, `tools.describe`), `get_tool_definition` 결과의 TS 선언, 명시적 콘텐츠 블록(`tools.result`)), m2-followups(M2 후속: 실행 ID 확인, 중계 결과 검증, Worker 이전 run 잠금 해제, 자식 프로세스 핸들 목록 명시, 재관문과 fixture 명령 감독), m2-resource-checks(자원 사용과 증거 품질), m3-authorization(M3 서버 등록·인가 change: 명시적 설정 버전 2(정확한 합성 권한), 두 버전 모두에 대한 설정 출처 증명(이후 설치 시작 재설계에서 제거됨), 고정 `run_code` 진입점의 별도 로컬 권한, N-10의 합성 증거 행. 실제 대상에 대해 아무것도 허용하지 않는다)와 그 시험 전용 증거 보정 여섯 건(m3-pressure-observation, m3-pipe-closure, m3-b4-order, m3-closed-order, m3-p6-teardown, m3-peer-death), gateway-run-loop(Gateway 실행 루프 유지보수: 준비 기한 live-lock 수정, stop과 panic 집계, B-4 보류 시험의 ignore 표시), m4-learn-readonly(첫 M4 change: 고정된 읽기 전용 Microsoft Learn 연결, in-memory fake로만 입증), m4-learn-hardening(Learn 응답 파싱 강화, TLS 설정 시험 보강, held-flush 시험 수정), m4-learn-first-contact(Learn 실제 연결 driver와 tools/list vector 보정. 승인된 1회 실행은 요청 전에 시작 단계에서 거부됨), m4-learn-live-root(live driver의 root를 비공개 fixture 폴더로 옮기고 무네트워크 시작 점검 추가. 승인된 메타데이터 전용 접촉 1회 통과), p1-installed-start(D-17 P1: 설치 폴더에서 Gateway 시작, 설정 버전 3, 계정 증명 제거), p2-core-install(D-17 P2: 코어와 샌드박스를 설치 구조로 전환, gate 표 제거, 실행마다 deny 목록 계산, 생존 기준 실행 잠금, MXC 문서 근거의 conformance 판정), p3-generated-code(D-17 P3: `run_code`가 모델 생성 코드를 Worker에서 실행, fixture 목록과 `run-fixed` grant 제거, 실패 원인을 모델에 표시), p4-server-registry(D-17 P4: 사용자 설정에 전역 또는 저장소 경로별로 stdio·http 서버 등록, 등록이 곧 권한, 실패한 서버는 제외, 설정 버전 1·2와 `--profile`, 컴파일된 Learn 목록 제거), p4b-session-http(D-17 P4b: Streamable HTTP 세션이 필요한 HTTP 서버 지원과 진행 중 스트림 이어받기, 요청 기한 40초, `run_code` 실행 20초).
+- 진행 중: p5-distribution(D-17 P5, 두 부분). P5a는 오프라인으로 만들고 문서화하고 fixture로 시험했다: `codemode-gateway setup`·`doctor`(새 멤버)·`version`, `scripts/install.ps1`, Host 플러그인과 마켓플레이스 파일, 첫 클라이언트 신원에서 정하는 Host와 모든 Host에 같은 저장소 키, Host 줄 수신 2초, OS 사전 점검과 실행 시점 probe의 결정, 정적 CRT. P5b는 계획이며 NOT_RUN이다: 릴리스 워크플로, 릴리스 바이트에 대한 release conformance, 깨끗한 환경·드라이브 종류 점검, `network-loopback` 분류, Host 스모크, 게시. 릴리스는 아직 없다.
 - 있는 것: Rust 1.100.1의 4-crate 코어(protocol·sandbox·worker·cli), rquickjs 기반 Worker JS 런타임, `codemode run-code`용 Mock Broker 인가, 실행 시점 capability 인정, doctor·conformance, Gateway workspace.
-- 없는 것: 사용자가 등록한 헤더·환경 값을 넘어서는 인증, 그리고 실제 세션 서버에 대한 증명(D-17 단계 P4b의 세션 Streamable HTTP는 메모리 안의 가짜 서버로만 증명했다). 단계 P4부터 Gateway는 사용자가 설정 파일에 등록한 MCP 서버(stdio와 HTTP)를 G·H 두 모드에서 쓴다. 자동 시험은 합성 서버와 메모리 안의 HTTP 가짜 서버만 쓰며, 소유자가 승인한 Microsoft Learn 실제 접촉 한 번(`server/discover` 1회와 같은 요청의 `tools/list`)은 P4 이전에 통과했다.
+- 없는 것: 릴리스, GitHub에서 설치한 빌드, 게시된 플러그인(P5b), 그리고 사용자가 등록한 헤더·환경 값을 넘어서는 인증, 그리고 실제 세션 서버에 대한 증명(D-17 단계 P4b의 세션 Streamable HTTP는 메모리 안의 가짜 서버로만 증명했다). 단계 P4부터 Gateway는 사용자가 설정 파일에 등록한 MCP 서버(stdio와 HTTP)를 G·H 두 모드에서 쓴다. 자동 시험은 합성 서버와 메모리 안의 HTTP 가짜 서버만 쓰며, 소유자가 승인한 Microsoft Learn 실제 접촉 한 번(`server/discover` 1회와 같은 요청의 `tools/list`)은 P4 이전에 통과했다.
 - 실행마다 관측할 수 없는 capability는 PC별로 저장한 기록이 아니라 릴리스 바이트에 대한 전체 conformance 실행에서 인정하고, 실행별 관측이 하나라도 실패하면 실행을 거부한다(fail-closed). 검사와 한계는 각 change의 로컬 증거 기록(git 제외 `artifacts/<id>/verification.md`)을 따른다.
+
+## 설치·갱신·제거
+
+릴리스는 아직 없다. 릴리스 워크플로, 첫 릴리스, Host 스모크, 게시는 P5 change의 두 번째 부분(P5b)이며 아직 실행하지 않았다. 따라서 아래 명령은 첫 릴리스부터 쓸 수 있고, 그 전에는 GitHub에서 설치할 것이 없다.
+
+- 요건: x64의 Windows 11 24H2 이상(빌드 26100 이상). 이는 사전 점검일 뿐이고 결정은 실행 시점 probe가 한다(MXC PSEC·deny-path 지원, 실행별 관측, 시험된 드라이브 종류). 거부하면 고정된 사유를 출력하며, 누적 업데이트 누락만이 원인일 수 있는 경우에는 "install the latest Windows cumulative update, then run setup again"을 덧붙인다. Native 증거는 개발 PC의 빌드에 대해서만 있다. 고정 드라이브가 아닌 문자 드라이브(이동식·네트워크)는 그 종류에 대해 소유자가 승인한 증거가 생길 때까지(P5b에서 계획) 실행을 거부한다. 다른 로컬 계정은 위협 모델 밖이며, 다른 계정의 권한에 기대는 검사는 없다.
+- 구조: 루트는 항상 `%LOCALAPPDATA%\local-codemode`이고 옵션으로 바꿀 수 없다. `bin\`에 `codemode-gateway.exe`, `codemode.exe`, `codemode-worker.exe`가 있고, 루트에는 `install.ps1`(릴리스 스크립트 사본), `expected-version`, `install.lock`, 상태(`settings.json`, `records`, `runs`)가 있다. 릴리스의 자산은 정확히 다섯 개다: 실행 파일 셋, `install.ps1`, `SHA256SUMS`. `PATH`는 수정하지 않는다.
+- 수동 설치: 릴리스 페이지(https://github.com/wotjr1649/local-codemode/releases)에서 `install.ps1`을 내려받아 그 폴더에서 아래 중 하나로 실행한다. `-ExecutionPolicy Bypass`는 새 PC의 Windows PowerShell 5.1 기본 정책이 서명 없는 스크립트를 거부하기 때문에 붙인다.
+
+```powershell
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Action Install
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Action Install
+```
+
+- 갱신(설치된 스크립트 사본을 쓴다. `-Version`이 없으면 최신 릴리스이고 `-Version vX.Y.Z`로 하나를 고른다. 먼저 Host 세션을 닫지 않으면 종료 코드 4로 끝난다):
+
+```powershell
+pwsh -NoProfile -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\local-codemode\install.ps1" -Action Update
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\local-codemode\install.ps1" -Action Update
+```
+
+- 제거는 `bin\`과 스크립트 파일을 지우고 설정·기록·run 디렉터리는 남긴다. `-Purge`는 설정을 포함한 루트 전체를 지운다: 정확한 경로를 출력하고, `-Yes`가 없으면 확인을 묻는다. Host 플러그인을 먼저 제거하지 않으면 다음 세션 시작 때 그 hook이 바이너리를 다시 설치한다.
+
+```powershell
+pwsh -NoProfile -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\local-codemode\install.ps1" -Action Uninstall
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\local-codemode\install.ps1" -Action Uninstall
+```
+
+루트를 지우려면 어느 명령에든 `-Purge`(와 `-Yes`)를 덧붙인다.
+
+- 설치 프로그램이 하는 일: 선택한 릴리스의 실행 파일 셋, `install.ps1`, `SHA256SUMS`를 `<루트>\staging`에 내려받아 모든 파일을 `SHA256SUMS`와 대조한다. `gh`가 경로에 있으면 `gh attestation verify`도 실행한다(`gh`가 너무 오래됐거나 로그인하지 않은 경우를 포함해 실패하면 종료 코드 5로 끝난다: `gh auth login`을 하거나 `-NoProvenance`를 준다). `gh`가 없으면 출처를 검증하지 않았다고 알리고 해시만으로 진행한다. 아무것도 바꾸기 전에 staging의 코어 `doctor --json`을 실행하고, `bin`을 교체하며(옛 `bin`은 `setup`이 성공하고 새 스크립트가 자리 잡을 때까지 `bin.old`로 남는다), `codemode-gateway setup`을 실행하고, 그 시점 전에 어떤 단계가 실패해도 되돌린다. 보내는 요청은 최신 릴리스 API URL과 그 릴리스의 github.com 자산 URL뿐이며 클라이언트 이름은 `local-codemode-installer`이고, 리디렉션은 스스로 최대 5번만 따라가며 각각 목록에 있는 GitHub 자산 호스트의 https URL로만 간다(호스트 목록은 스크립트에 기록돼 있고 실제 릴리스에서는 아직 관측하지 않았다). `gh`는 자기 요청을 따로 한다. 링크나 루트의 모르는 항목은 따라가거나 지우지 않으며(루트 전체를 지우는 것은 `-Purge`뿐), 설치·갱신은 설정 파일을 지우지 않는다. 종료 코드: 0 성공, 1 오류, 2 사용법, 3 OS 또는 코어 거부, 4 사용 중(다른 실행이 있거나 `bin`에서 프로세스가 실행 중: Host 세션을 닫는다), 5 검증 실패. 설치 프로그램이 시작한 자식 프로세스가 끝났는지 확인할 수 없으면 아무것도 바꾸지 않고 멈추며(`child_not_reaped`, 종료 코드 3) 루트에 `child-not-reaped` 파일을 남긴다(설치 프로그램은 그런 자식을 시작하기 전에 이 파일을 만들고 자식이 끝난 것을 확인한 뒤에만 지우므로, 그 사이에 실행이 강제 종료돼도 파일이 남는다). 이후의 모든 실행은 Host 세션을 닫거나 Windows를 다시 시작한 뒤 그 파일을 직접 지울 때까지 이 파일 때문에 멈춘다(설치 프로그램은 그 외에는 이 파일을 지우지 않으며 `-Purge`도 거부하고, 플러그인 hook은 이 파일을 쓰지 않는다). 실행이 중간에 끊기면 다음 실행은 `bin`이 없을 때 `bin.old`에서 `bin`을 복원한다. 둘 다 있으면 `recovery_ambiguous`로 멈추고 아무것도 지우지 않으므로, 둘을 살펴 오래된 쪽을 직접 지운다.
+- 신뢰: 릴리스 페이지의 `install.ps1`을 실행하는 것은 릴리스 호스트를 신뢰하는 것이다. 첫 릴리스 뒤에는 `gh attestation verify install.ps1 --repo wotjr1649/local-codemode --signer-workflow wotjr1649/local-codemode/.github/workflows/release.yml`로 확인할 수 있다(P5b에서 계획).
+- Gateway 실행 파일의 명령: `serve [--host claude-code|codex]`(Host가 시작하는 것), `doctor [--host claude-code|codex]`, `setup`, `version`. `version`은 `X.Y.Z`를 출력한다. `setup`은 `codemode.exe`와 `codemode-worker.exe`가 옆에 일반 파일로 있는지 확인하고(없으면 종료 코드 1), 코어에 OS 점검을 맡기며(닫힌 사유 `os_too_old`, `arch_not_x64`, `os_unreadable`, `missing_capability`, `core_not_runnable` 중 하나와 함께 종료 코드 3), 기존 설정 파일은 바꾸지 않고 읽기만 하고(올바르지 않으면 종료 코드 2), 파일이 없으면 `{"version":3,"mode":"G","record":true}`를 만들며, `{"setup":"ok","settings":"written"|"kept","version":"X.Y.Z"}`를 출력한다. 되풀이해도 되고, 네트워크에 연결하지 않으며, Host 설정을 고치지 않는다.
+- `doctor`는 gateway 명세에 나열한 멤버를 담은 JSON 객체 하나를 출력한다. 그중 `version`, `expected_version`(플러그인이 기대하는 버전 또는 `null`), `core`, `worker`(`codemode.exe`와 `codemode-worker.exe`의 말단 검사), `os`(`{"precheck":...,"probe":...,"hint":...}`이며 코어를 실행할 수 없으면 `probe`가 `"unavailable"`)가 새 멤버다. 네트워크에 연결하지 않고 등록된 서버도 시작하지 않으며, 제한된 자식 프로세스 하나(코어 자신의 `doctor --json`, 30초, 출력 상한 64 KiB)만 시작한다.
+
+## Host 플러그인
+
+플러그인 폴더 `plugins/local-codemode` 하나와 마켓플레이스 파일 `.claude-plugin/marketplace.json` 하나(마켓플레이스와 플러그인 이름은 모두 `local-codemode`)가 두 Host를 모두 맡으며, Codex는 같은 파일을 Claude 호환 매니페스트 경로로 읽는다. 플러그인은 고정된 `cmd.exe` 진입점으로 설치된 Gateway를 시작한다. 이 진입점은 `%LOCALAPPDATA%\local-codemode\bin\codemode-gateway.exe`만 실행하고 그 파일이 없으면 9009로 끝나며(다른 `PATH` 항목으로 대체하지 않는다), Host의 작업 디렉터리를 유지하고, `--host`, `cwd`, 환경, 시간 제한 키를 전혀 넘기지 않는다.
+
+- Claude Code: `claude plugin marketplace add wotjr1649/local-codemode` 다음에 `claude plugin install local-codemode@local-codemode`. 플러그인 갱신과 제거는 `claude plugin --help`와 Claude Code 플러그인 문서를 본다.
+- Codex: `codex plugin marketplace add wotjr1649/local-codemode`. 그 마켓플레이스에서 플러그인을 설치하는 일은 Codex 자체의 플러그인 디렉터리에서 한다. Codex 플러그인 문서를 본다(CLI용 설치 명령은 문서화되어 있지 않다).
+- 순서와 복구: 마켓플레이스를 추가하고, 플러그인을 설치하고, 세션을 시작한다. 플러그인의 `SessionStart` hook(`async`이므로 첫 프롬프트를 지연하지 않는다)은 바이너리가 없거나 버전이 플러그인의 `release.json`과 다르면 백그라운드에서 설치하고, Gateway가 실행 중이면 "update deferred: close Host sessions and run install.ps1 -Action Update" 줄을 남기고 미룬다. 그 뒤 Host를 다시 연결하거나 재시작한다. `install.ps1`을 직접 실행해도(위) 같은 일이 되며, 바이너리와 `expected-version`이 모두 없고 hook도 돌지 않았을 때의 복구 방법이다. `expected-version`이 자신의 버전과 다른 Gateway는 `install.ps1 -Action Update`를 실행하라는 stderr 한 줄을 쓰고 계속 서비스한다. Codex가 플러그인의 hook을 찾아 실행하는지는 확인하지 못했다(P5b 스모크 항목, NOT_RUN). 확인되기 전까지 Codex 사용자는 수동 절차를 따르며 자동 버전 알림은 받지 못한다.
+- Host와 모드: `--host`가 없으면 Gateway는 첫 클라이언트 신원(`initialize`의 `clientInfo.name`, 또는 첫 2026-07-28 요청의 신원)에서 Host를 한 번 정한다. 대소문자를 구분하는 정확한 대응이며, `claude-code`는 `claude-code`, `codex-mcp-client`는 `codex`, 그 밖이거나 없으면 `default`다. 모드는 그 Host의 `hosts` 항목, 없으면 최상위 `mode`, 없으면 G이며 그 시점에 고정된다. Claude Code가 보내는 이름은 아직 관측하지 못했고 Host 스모크 전까지 NOT_RUN이다. 다르면 모드는 `hosts.claude-code`가 아니라 최상위 `mode`다. 이름은 사용자가 쓴 항목 중에서만 고르고 아무것도 인증하지 않는다.
+- 서버 등록과 비밀 값: 서버는 사용자 설정 파일(루트의 `settings.json`)에서만 등록하며 저장소 파일은 서버를 등록하지 못한다. 일부 Host 모드(`claude -p`, SDK, 권한 우회 세션)는 프로젝트 서버를 확인 없이 불러오고 Gateway는 Host 승인에 기대지 않기 때문이다. Claude Code에서는 `{"env":"NAME"}` 참조가 사용자 변수가 담긴 Gateway 환경에서 읽힌다. Codex에서는 플러그인 서버가 사용자 변수를 받지 못하므로 설정 파일에 값을 직접 적는다(파일은 사용자 프로필에 있으며 다른 로컬 계정은 위협 모델 밖이다). `env_names`는 없다.
+- Codex의 저장소 범위: Codex는 저장소 변수를 주지 않고 플러그인 진입점도 `cwd`를 설정하지 않으므로, 키는 Codex가 서버에 주는 작업 디렉터리다. 그것이 세션의 저장소 디렉터리가 아니면 전역 서버만 적용된다. 작업 디렉터리가 세션 디렉터리라는 점은 P5b 스모크에서만 측정한다(NOT_RUN).
 
 ## `run_code`가 실행하는 것
 
@@ -20,13 +66,13 @@ Rust로 개발하는 로컬 Code Mode Gateway다. Claude Code와 Codex에서 기
 
 ## 운영자 요건과 현재 한계
 
-- Gateway는 Host 앱이 설치 디렉터리에서 시작하는 stdio 서버다. 상태 루트의 설정 파일 `settings.json` 하나만 읽으며 다른 파일을 가리키게 할 수 없다. 상태 루트는 실행 중인 실행 파일의 경로만으로 계산한다: 설치 디렉터리 이름이 `bin`(대소문자 무관)이면 그 부모, 아니면 설치 디렉터리 자신이다. 파일이 없으면 내장 기본값(설정 버전 3: 모드 G, 기록 켜짐)을 쓰고, 읽을 수 없거나 너무 크거나 올바르지 않은 파일은 `codemode-gateway: settings invalid: <사유>` 한 줄을 stderr에 쓰고 시작을 거부하며 그 줄에는 파일의 값이 나오지 않는다. 파일과 위쪽 디렉터리의 소유자·권한·링크는 검사하지 않으며(다른 로컬 계정은 위협 모델 밖) 재시도나 대체 경로도 없다. Gateway는 저장소 없이 설치 디렉터리에서 시작한다. 코어와 Worker도 같은 디렉터리에서 실행된다: `codemode-gateway.exe`, `codemode.exe`, `codemode-worker.exe`가 한 `bin` 디렉터리에 나란히 있으면 코어도 같은 상태 루트에 닿으며, 그 루트에는 코어의 run 디렉터리와 잠금(`runs`), conformance 디렉터리(`bits`, `proofs`), 개발자 등록 파일(`mock-broker.json`)이 놓인다. 그 루트가 Worker가 읽을 수 있는 경로와 같거나 그 안에 있으면(`bin` 디렉터리 밖의 설치) 아무것도 만들기 전에 실행을 거부한다.
-- 운영자가 사용자 제어 Host 설정에서 Gateway 실행 파일, 많아야 하나인 `--host claude-code|codex` 값, 두 stdio 끝점을 고정한다. `--host` 값과 클라이언트 이름은 호출자를 인증하지 않으며, 같은 사용자로 실행을 제어하는 쪽은 아무 Host 항목이나 고를 수 있고, 환경이나 작업 디렉터리를 통해 등록된 아무 저장소 범위나 고를 수 있다. 프로젝트가 제어하는 실행은 지원하는 배포 형태가 아니다. `--profile`은 더 이상 받지 않으며, 사용법 줄과 함께 종료 코드 2로 끝난다.
+- Gateway는 Host 앱이 설치 디렉터리에서 시작하는 stdio 서버다. 상태 루트의 설정 파일 `settings.json` 하나만 읽으며 다른 파일을 가리키게 할 수 없다. `codemode-gateway setup`은 파일이 없을 때 기본 파일을 쓰고 기존 파일은 바꾸지 않는다. 상태 루트는 실행 중인 실행 파일의 경로만으로 계산한다: 설치 디렉터리 이름이 `bin`(대소문자 무관)이면 그 부모, 아니면 설치 디렉터리 자신이다. 파일이 없으면 내장 기본값(설정 버전 3: 모드 G, 기록 켜짐이며 `setup`이 쓰는 내용과 같다)을 쓰고, 읽을 수 없거나 너무 크거나 올바르지 않은 파일은 `codemode-gateway: settings invalid: <사유>` 한 줄을 stderr에 쓰고 시작을 거부하며 그 줄에는 파일의 값이 나오지 않는다. 파일과 위쪽 디렉터리의 소유자·권한·링크는 검사하지 않으며(다른 로컬 계정은 위협 모델 밖) 재시도나 대체 경로도 없다. Gateway는 저장소 없이 설치 디렉터리에서 시작한다. 코어와 Worker도 같은 디렉터리에서 실행된다: `codemode-gateway.exe`, `codemode.exe`, `codemode-worker.exe`가 한 `bin` 디렉터리에 나란히 있으면 코어도 같은 상태 루트에 닿으며, 그 루트에는 코어의 run 디렉터리와 잠금(`runs`), conformance 디렉터리(`bits`, `proofs`), 개발자 등록 파일(`mock-broker.json`)이 놓인다. 그 루트가 Worker가 읽을 수 있는 경로와 같거나 그 안에 있으면(`bin` 디렉터리 밖의 설치) 아무것도 만들기 전에 실행을 거부한다.
+- 운영자가 사용자 제어 Host 설정에서 Gateway 실행 파일, 많아야 하나인 `--host claude-code|codex` 값, 두 stdio 끝점을 고정한다. 플러그인 진입점은 `--host`를 넘기지 않으며, `--host` 값은 클라이언트 신원보다 우선한다. `--host` 값과 클라이언트 이름은 호출자를 인증하지 않으며, 같은 사용자로 실행을 제어하는 쪽은 아무 Host 항목이나 고를 수 있고, 환경이나 작업 디렉터리를 통해 등록된 아무 저장소 범위나 고를 수 있다. 프로젝트가 제어하는 실행은 지원하는 배포 형태가 아니다. `--profile`은 더 이상 받지 않으며, 사용법 줄과 함께 종료 코드 2로 끝난다.
 - 설정 형식은 버전 3 하나뿐이다: `mode`, Host별 `hosts.<host>.mode`, `record`, 그리고 서버 레지스트리 `servers`(전역)와 `repositories`(저장소 경로를 키로 하고 각각 자기 `servers`를 가짐)이며 모두 선택이다. 버전 1·2와 그 프로필은 D-17 단계 P4에서 제거되어 거부된다. 서버 항목은 `transport`가 `"stdio"`(`command`: 절대 경로 또는 Gateway의 `PATH`에서 찾는 이름, `args`, `env`)이거나 `"http"`(`url`: `https`, 또는 loopback 호스트에 한한 `http`, `headers` 최대 4개)이고, 선택 항목으로 도구 이름 목록 `allow`를 가진다. 동시에 유효한 서버는 최대 8개다. 등록한 stdio 서버는 신뢰하는 사용자 코드이며 sandbox 밖에서 사용자 권한으로 실행된다. Microsoft Learn도 보통 항목 하나다. 예: `{"transport":"http","url":"https://learn.microsoft.com/api/mcp","allow":["microsoft_docs_search","microsoft_docs_fetch"]}`. 설정은 시작할 때 한 번 읽으며, 바꾸려면 새 프로세스가 필요하다.
 - 등록이 곧 권한이다. `allow`를 생략하면 `run_code` 스크립트(와 H 모드)가 그 서버가 나열하는 모든 도구를 호출할 수 있으며, 파일을 쓰거나 명령을 실행하는 도구도 포함된다. 그런 서버에는 명시적인 `allow` 목록을 준다. `"allow": []`는 등록만 하고 시작하지 않는 서버다. 인자는 결정에 쓰이지 않는다.
-- `env`나 헤더 값은 문자열 또는 `{"env":"NAME"}`이며, 시작할 때 Gateway 자신의 환경에서 읽는다. 해석되지 않는 참조는 그 서버만 쓸 수 없게 만들고, 값은 어디에도 출력하지 않는다. Codex에서는 Gateway가 Codex가 넘기는 변수만 보므로 `NAME`을 Codex 항목의 `env_vars`에도 적어야 한다.
-- 저장소 범위: `--host claude-code`에서는 저장소 키가 `CLAUDE_PROJECT_DIR`이고, `--host codex`에서는 Gateway의 작업 디렉터리다. Codex는 항목에 `cwd`가 없으면 세션 디렉터리를 작업 디렉터리로 주므로, `cwd`를 설정하면 키가 바뀐다. 키와 같거나 키를 포함하는 등록 저장소 경로 중 가장 긴 것이 전역 서버에 자기 서버를 더한다. `--host`가 없으면 전역 서버만 쓴다. 저장소 파일은 서버를 등록하지 못한다.
-- 한계: 한 번에 활성 요청 하나. 각 요청은 40초 기한과, 닿는 모든 서버를 합쳐 다운스트림 메시지 32개를 가진다. 그래서 더 오래 걸리는 호출은 명시적인 오류로 끝나고, 세션이 필요한 HTTP 서버(2025-03-26, 2025-06-18, 2025-11-25)는 구형 신호 뒤에 세션으로 접속하며, 끊긴 스트림은 그 32개 안에서 GET으로 이어받는다. 소유자가 승인한 새 Worker 한도의 C-09 회귀는 10개 중 9개가 matched였다. `network-loopback`은 이번 변경과 이전 바이트에서 똑같이 blocked여서, P5 release conformance 전에 조사할 환경 항목으로 남아 있다. 종료된 서버는 다음 요청이 다시 시작하며, 서버마다 시작은 최대 3번이다. 증명되지 않은 N-10 행, Native 장기 사용 보류는 그대로 유지된다. 거부할 때는 PC 고유 경로나 설정 내용 없이 고정된 한 줄만 출력한다.
+- `env`나 헤더 값은 문자열 또는 `{"env":"NAME"}`이며, 시작할 때 Gateway 자신의 환경에서 읽는다. 해석되지 않는 참조는 그 서버만 쓸 수 없게 만들고, 값은 어디에도 출력하지 않는다. Codex에서는 Gateway가 Codex가 넘기는 변수만 보고 플러그인 서버는 사용자 변수를 하나도 받지 못하므로, 거기서는 설정 파일에 값을 직접 적는다(직접 쓴 Codex 항목은 `NAME`을 `env_vars`에 적을 수 있다).
+- 저장소 범위: 저장소 키는 모든 Host에 같다. 유효한 `CLAUDE_PROJECT_DIR`, 없으면 Gateway의 유효한 작업 디렉터리, 둘 다 아니면 키가 없다. Codex는 저장소 변수를 주지 않고 항목에 `cwd`가 없으면 세션 디렉터리를 작업 디렉터리로 주므로, `cwd`를 설정하면 키가 바뀐다. 키와 같거나 키를 포함하는 등록 저장소 경로 중 가장 긴 것이 전역 서버에 자기 서버를 더한다. 키가 없으면 전역 서버만 쓴다. 레지스트리는 Host에 의존하지 않는다. 저장소 파일은 서버를 등록하지 못한다.
+- 한계: 한 번에 활성 요청 하나. 각 요청은 40초 기한과, 닿는 모든 서버를 합쳐 다운스트림 메시지 32개를 가진다. 그래서 더 오래 걸리는 호출은 명시적인 오류로 끝나고, 세션이 필요한 HTTP 서버(2025-03-26, 2025-06-18, 2025-11-25)는 구형 신호 뒤에 세션으로 접속하며, 끊긴 스트림은 그 32개 안에서 GET으로 이어받는다. 소유자가 승인한 새 Worker 한도의 C-09 회귀는 10개 중 9개가 matched였다. `network-loopback`은 이번 변경과 이전 바이트에서 똑같이 blocked여서 열린 환경 항목으로 남아 있다(기존 증거의 읽기 전용 분류와 규칙 변경은 P5b에서 계획하며, 그때까지 이 case는 BLOCKED다). 요청 줄은 첫 바이트 뒤 2초 안에 Gateway에 도착해야 한다. 종료된 서버는 다음 요청이 다시 시작하며, 서버마다 시작은 최대 3번이다. 증명되지 않은 N-10 행, Native 장기 사용 보류는 그대로 유지된다. 거부할 때는 PC 고유 경로나 설정 내용 없이 고정된 한 줄만 출력한다.
 
 ## 실행 잠금과 소유자 복구
 
@@ -41,7 +87,7 @@ Rust로 개발하는 로컬 Code Mode Gateway다. Claude Code와 Codex에서 기
 
 ## 방향
 
-목표·비목표·단계·보류 조건·개발 운영은 [product](docs/specs/product.md)가 소유한다. 현재 단계는 사용자가 등록한 서버를 쓰는 MCP Gateway다(M4, D-17 단계 P4). M2는 두 change로 나눠 냈다(첫 번째(마감)는 Gateway와 합성 서버, 두 번째(마감)는 `run_code` 중계). M3(서버 등록·인가, 여전히 합성)는 change 하나와 시험 전용 보정 여섯 건으로 냈다(마감). M4 첫 change(고정된 읽기 전용 Microsoft Learn 연결, 메모리 안의 가짜 서버로만 증명)는 change 하나로 냈다(마감). D-17 단계 P4가 합성·Learn 전용 다운스트림 범위를 사용자가 등록한 서버로 바꿨다.
+목표·비목표·단계·보류 조건·개발 운영은 [product](docs/specs/product.md)가 소유한다. 현재 단계는 사용자가 등록한 서버를 쓰는 MCP Gateway다(M4, D-17 단계 P4). M2는 두 change로 나눠 냈다(첫 번째(마감)는 Gateway와 합성 서버, 두 번째(마감)는 `run_code` 중계). M3(서버 등록·인가, 여전히 합성)는 change 하나와 시험 전용 보정 여섯 건으로 냈다(마감). M4 첫 change(고정된 읽기 전용 Microsoft Learn 연결, 메모리 안의 가짜 서버로만 증명)는 change 하나로 냈다(마감). D-17 단계 P4가 합성·Learn 전용 다운스트림 범위를 사용자가 등록한 서버로 바꿨다. D-17 단계 P5(p5-distribution, 진행 중)가 위에서 설명한 설치·갱신 경로와 Host 플러그인을 더한다.
 
 ## 문제 해결
 

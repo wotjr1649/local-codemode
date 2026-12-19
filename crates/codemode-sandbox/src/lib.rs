@@ -6,7 +6,10 @@ mod supervisor;
 #[cfg(windows)]
 pub mod windows;
 
-pub use policy::{Arch, Capability, Deadlines, HostInfo, Policy, WindowsRelease, admit, credited};
+pub use policy::{
+    Arch, Capability, Deadlines, HINT_LATEST_UPDATE, HostInfo, Policy, Precheck, TableState,
+    WindowsRelease, admit, credited,
+};
 pub use supervisor::{
     Backend, Broker, CANCEL_GRACE, CHECK_BUDGET, CancelRecord, Capabilities, CleanupReport,
     ConformanceEntry, Fault, HOST_STOP_EXIT, IsolatedWorker, LAUNCHER_EXIT_WINDOW, LauncherKill,

@@ -18,8 +18,8 @@ use rmcp::model::{ClientJsonRpcMessage, ClientRequest, Implementation, JsonRpcMe
 use crate::broker::{Permit, Principal};
 use serde_json::{Value, json};
 use tokio::io::{
-    AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadHalf, SimplexStream,
-    WriteHalf, simplex,
+    AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadHalf,
+    SimplexStream, WriteHalf, simplex,
 };
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep_until, timeout, timeout_at};
@@ -31,7 +31,7 @@ pub const LINE_CAP: usize = MIB + 4 * 1024;
 pub const PIPE_CAP: usize = LINE_CAP;
 /// Longest response line the writer passes to the Host.
 pub const RESPONSE_CAP: usize = MIB;
-pub const HOST_LINE_DEADLINE: Duration = Duration::from_secs(10);
+pub const HOST_LINE_DEADLINE: Duration = Duration::from_secs(2);
 pub const SYNTH_LINE_DEADLINE: Duration = Duration::from_secs(5);
 pub const WAITING_SLOTS: usize = 32;
 pub const WAIT_LIMIT: Duration = Duration::from_secs(5);
@@ -157,6 +157,45 @@ async fn read_line<R: AsyncRead + Unpin>(
             return Read::Line(line);
         }
     }
+}
+
+/// The first Host line under the guard's own framing limits (at most [`LINE_CAP`] bytes, complete within
+/// [`HOST_LINE_DEADLINE`] of its first byte), read before the session exists so the Host can be taken from its client
+/// identity (S2). A completed line is handed back in front of the rest of `input`, so the guard reads the same stream.
+/// A line that is over the cap, late (no newline within the limit), cut by EOF or absent is None and stays the
+/// guard's terminal framing refusal: the bytes read are replayed once and then the stream ends, so the guard ends the
+/// session at once (Oversize, Incomplete, or Eof for no byte) and never starts a fresh 2 s receipt from a partial line
+/// or recovers from bytes that arrive later.
+pub async fn first_line<R: AsyncRead + Unpin>(
+    mut input: R,
+) -> (
+    Option<Vec<u8>>,
+    tokio::io::Chain<std::io::Cursor<Vec<u8>>, tokio::io::Take<R>>,
+) {
+    let mut seen = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut deadline = None;
+    let line = loop {
+        if let Some(end) = seen.iter().position(|&b| b == b'\n') {
+            break (end <= LINE_CAP).then(|| seen[..end].to_vec());
+        }
+        if seen.len() > LINE_CAP {
+            break None;
+        }
+        let read = match deadline {
+            Some(end) => timeout_at(end, input.read(&mut chunk)).await,
+            None => Ok(input.read(&mut chunk).await),
+        };
+        match read {
+            Ok(Ok(n)) if n > 0 => {
+                deadline.get_or_insert_with(|| Instant::now() + HOST_LINE_DEADLINE);
+                seen.extend_from_slice(&chunk[..n]);
+            }
+            _ => break None,
+        }
+    };
+    let rest = if line.is_some() { u64::MAX } else { 0 };
+    (line, std::io::Cursor::new(seen).chain(input.take(rest)))
 }
 
 async fn write_line<W: AsyncWrite + Unpin>(w: &mut W, line: &[u8]) -> std::io::Result<()> {

@@ -1,0 +1,265 @@
+//! S7 plugin files: the marketplace file, the plugin manifest, the one MCP entry, the one hook and the shape of
+//! `release.json`. Read with serde_json only; nothing is run, started or downloaded. The real `release.json` comes with
+//! the first release, so its shape is checked on a fixture.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde_json::{Value, json};
+
+fn repo() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn plugin() -> PathBuf {
+    repo().join("plugins/local-codemode")
+}
+
+fn read(path: &Path) -> Value {
+    serde_json::from_slice(&fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display())))
+        .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+/// The exact `args` string of P5-2 (S7): it runs only the installed file and exits 9009 when it is missing.
+const ENTRY: &str = r"set NoDefaultCurrentDirectoryInExePath=1&& if exist !LOCALAPPDATA!\local-codemode\bin\codemode-gateway.exe (set PATH=!LOCALAPPDATA!\local-codemode\bin;!PATH!&& codemode-gateway.exe serve) else exit /b 9009";
+
+fn files_of(dir: &Path, out: &mut Vec<PathBuf>) {
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files_of(&path, out);
+        } else {
+            out.push(path);
+        }
+    }
+}
+
+#[test]
+fn marketplace_lists_the_one_plugin() {
+    let market = read(&repo().join(".claude-plugin/marketplace.json"));
+    assert_eq!(market["name"], "local-codemode");
+    assert!(market["owner"]["name"].is_string());
+    let [one] = market["plugins"].as_array().unwrap().as_slice() else {
+        panic!("one plugin")
+    };
+    assert_eq!(one["name"], "local-codemode");
+    assert_eq!(one["source"], "./plugins/local-codemode");
+    let source = repo().join(one["source"].as_str().unwrap());
+    assert!(source.join(".claude-plugin/plugin.json").is_file());
+}
+
+#[test]
+fn manifest_and_layout() {
+    let manifest = read(&plugin().join(".claude-plugin/plugin.json"));
+    assert_eq!(manifest["name"], "local-codemode");
+    // One number: the plugin version is the workspace version, which the release tag and `release.json` repeat.
+    assert_eq!(manifest["version"], env!("CARGO_PKG_VERSION"));
+    assert!(manifest["description"].is_string());
+    assert!(manifest.get("userConfig").is_none());
+    // Either of these would change how Codex parses the plugin.
+    assert!(!plugin().join("plugin.json").exists());
+    assert!(!plugin().join(".codex-plugin").exists());
+    assert!(plugin().join("hooks/ensure.ps1").is_file());
+    // No second server, skill or instruction file.
+    let mut files = Vec::new();
+    files_of(&plugin(), &mut files);
+    let mut names: Vec<String> = files
+        .iter()
+        .map(|f| {
+            f.strip_prefix(plugin())
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/")
+        })
+        .collect();
+    names.sort();
+    assert!(
+        names.iter().all(|n| [
+            ".claude-plugin/plugin.json",
+            ".mcp.json",
+            "hooks/hooks.json",
+            "hooks/ensure.ps1",
+            "release.json"
+        ]
+        .contains(&n.as_str())),
+        "{names:?}"
+    );
+}
+
+#[test]
+fn the_one_mcp_entry() {
+    let mcp = read(&plugin().join(".mcp.json"));
+    let servers = mcp["mcpServers"].as_object().unwrap();
+    assert_eq!(servers.len(), 1);
+    let entry = servers["codemode"].as_object().unwrap();
+    assert_eq!(entry["command"], "cmd.exe");
+    assert_eq!(entry["args"], json!(["/d", "/v:on", "/c", ENTRY]));
+    // Nothing but the command and its arguments: no environment, working directory or timeout key.
+    let mut keys: Vec<&str> = entry.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["args", "command"]);
+    let text = fs::read_to_string(plugin().join(".mcp.json")).unwrap();
+    assert!(!text.contains("${"), "no variable reference");
+    for key in [
+        "env",
+        "env_vars",
+        "cwd",
+        "timeout",
+        "tool_timeout_sec",
+        "startup_timeout_sec",
+    ] {
+        assert!(!text.contains(&format!("\"{key}\"")), "{key}");
+    }
+}
+
+#[test]
+fn the_one_session_start_hook() {
+    let hooks = read(&plugin().join("hooks/hooks.json"));
+    let events = hooks["hooks"].as_object().unwrap();
+    assert_eq!(events.keys().collect::<Vec<_>>(), ["SessionStart"]);
+    let [group] = events["SessionStart"].as_array().unwrap().as_slice() else {
+        panic!("one group")
+    };
+    let [hook] = group["hooks"].as_array().unwrap().as_slice() else {
+        panic!("one hook")
+    };
+    assert_eq!(hook["type"], "command");
+    assert_eq!(hook["async"], true);
+    let command = hook["command"].as_str().unwrap();
+    // Windows PowerShell, no profile, the script quoted so a plugin directory with spaces works.
+    assert!(
+        command.starts_with("powershell.exe -NoProfile "),
+        "{command}"
+    );
+    assert!(command.ends_with("\\hooks\\ensure.ps1\""), "{command}");
+}
+
+/// S1 `release.json`: the version and exactly the four payloads, each with a fixed-form URL and a SHA-256.
+fn check_release(release: &Value) -> Result<(), String> {
+    let top = release.as_object().ok_or("object")?;
+    let version = top
+        .get("version")
+        .and_then(Value::as_str)
+        .ok_or("version")?;
+    let parts: Vec<&str> = version.split('.').collect();
+    if parts.len() != 3
+        || parts
+            .iter()
+            .any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Err("version form".into());
+    }
+    let assets = top
+        .get("assets")
+        .and_then(Value::as_object)
+        .ok_or("assets")?;
+    if top.len() != 2 {
+        return Err("extra member".into());
+    }
+    let mut names: Vec<&str> = assets.keys().map(String::as_str).collect();
+    names.sort_unstable();
+    if names
+        != [
+            "codemode-gateway.exe",
+            "codemode-worker.exe",
+            "codemode.exe",
+            "install.ps1",
+        ]
+    {
+        return Err("asset names".into());
+    }
+    for (name, asset) in assets {
+        let asset = asset.as_object().ok_or("asset object")?;
+        let sha = asset
+            .get("sha256")
+            .and_then(Value::as_str)
+            .ok_or("sha256")?;
+        if sha.len() != 64 || !sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return Err("sha256 form".into());
+        }
+        let url = asset.get("url").and_then(Value::as_str).ok_or("url")?;
+        let want = format!("/releases/download/v{version}/{name}");
+        if asset.len() != 2 || !url.starts_with("https://github.com/") || !url.ends_with(&want) {
+            return Err("url form".into());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn release_json_shape_on_a_fixture() {
+    let version = env!("CARGO_PKG_VERSION");
+    let asset = |name: &str| {
+        json!({"url": format!("https://github.com/owner/repo/releases/download/v{version}/{name}"),
+               "sha256": "0".repeat(64)})
+    };
+    let good = json!({"version": version, "assets": {
+        "codemode-gateway.exe": asset("codemode-gateway.exe"), "codemode.exe": asset("codemode.exe"),
+        "codemode-worker.exe": asset("codemode-worker.exe"), "install.ps1": asset("install.ps1")}});
+    assert_eq!(check_release(&good), Ok(()));
+    // The plugin version equals the release version (one number).
+    assert_eq!(
+        good["version"],
+        read(&plugin().join(".claude-plugin/plugin.json"))["version"]
+    );
+    type Edit = fn(&mut Value);
+    let cases: [(&str, Edit); 7] = [
+        ("extra member", |v: &mut Value| v["note"] = json!(1)),
+        ("asset names", |v: &mut Value| {
+            v["assets"]["SHA256SUMS"] = v["assets"]["install.ps1"].clone();
+        }),
+        ("asset names", |v: &mut Value| {
+            v["assets"].as_object_mut().unwrap().remove("install.ps1");
+        }),
+        ("sha256 form", |v: &mut Value| {
+            v["assets"]["install.ps1"]["sha256"] = json!("ABC")
+        }),
+        ("url form", |v: &mut Value| {
+            v["assets"]["install.ps1"]["url"] = json!("http://github.com/x")
+        }),
+        ("url form", |v: &mut Value| {
+            v["assets"]["install.ps1"]["path"] = json!("C:/x")
+        }),
+        ("version form", |v: &mut Value| v["version"] = json!("1.0")),
+    ];
+    for (what, edit) in cases {
+        let mut bad = good.clone();
+        edit(&mut bad);
+        assert_eq!(check_release(&bad), Err(what.to_owned()), "{what}");
+    }
+    // The real file, once it exists, has the same shape.
+    let real = plugin().join("release.json");
+    if real.exists() {
+        assert_eq!(check_release(&read(&real)), Ok(()));
+    }
+}
+
+/// No plugin file holds a drive path or a user name.
+#[test]
+fn no_drive_path_or_user_name() {
+    let mut files = Vec::new();
+    files_of(&plugin(), &mut files);
+    files.push(repo().join(".claude-plugin/marketplace.json"));
+    let user = std::env::var("USERNAME").ok().filter(|u| u.len() >= 3);
+    for file in files {
+        let text = fs::read_to_string(&file).unwrap();
+        let bytes = text.as_bytes();
+        // A drive letter stands alone: the "s:/" inside "https://" is not one.
+        let padded = [b" ", bytes].concat();
+        let drive = padded.windows(4).any(|w| {
+            !w[0].is_ascii_alphanumeric()
+                && w[1].is_ascii_alphabetic()
+                && w[2] == b':'
+                && (w[3] == b'\\' || w[3] == b'/')
+        });
+        assert!(!drive, "a drive path in {}", file.display());
+        assert!(!text.contains("\\Users\\"), "{}", file.display());
+        if let Some(user) = &user {
+            assert!(
+                !text.to_lowercase().contains(&user.to_lowercase()),
+                "the user name in {}",
+                file.display()
+            );
+        }
+    }
+}

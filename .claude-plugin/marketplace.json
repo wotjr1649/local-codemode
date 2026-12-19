@@ -1,0 +1,13 @@
+{
+  "name": "local-codemode",
+  "owner": {
+    "name": "wotjr1649"
+  },
+  "plugins": [
+    {
+      "name": "local-codemode",
+      "source": "./plugins/local-codemode",
+      "description": "A local Code Mode Gateway: restricted JavaScript over the MCP tools you registered, run in a fresh isolated Worker."
+    }
+  ]
+}

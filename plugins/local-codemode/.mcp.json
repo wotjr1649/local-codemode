@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "codemode": {
+      "command": "cmd.exe",
+      "args": [
+        "/d",
+        "/v:on",
+        "/c",
+        "set NoDefaultCurrentDirectoryInExePath=1&& if exist !LOCALAPPDATA!\\local-codemode\\bin\\codemode-gateway.exe (set PATH=!LOCALAPPDATA!\\local-codemode\\bin;!PATH!&& codemode-gateway.exe serve) else exit /b 9009"
+      ]
+    }
+  }
+}

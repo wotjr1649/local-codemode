@@ -10,10 +10,10 @@ use codemode_protocol::{
     Payload, Profile, ProfileId, RunId, Stage,
 };
 use codemode_sandbox::{
-    Arch, Backend, Broker, Capability, ConformanceEntry, Fault, HOST_STOP_EXIT, HostInfo,
-    IsolatedWorker, LAUNCHER_EXIT_WINDOW, LauncherKill, Observation, Phase, Policy, Reap,
-    RunOutcome, SIGNAL_ABORT, Sandbox, SandboxError, StopSteps, Stopped, WindowsRelease,
-    launcher_kill_window, rank, stop,
+    Arch, Backend, Broker, Capability, ConformanceEntry, Fault, HINT_LATEST_UPDATE, HOST_STOP_EXIT,
+    HostInfo, IsolatedWorker, LAUNCHER_EXIT_WINDOW, LauncherKill, Observation, Phase, Policy,
+    Precheck, Reap, RunOutcome, SIGNAL_ABORT, Sandbox, SandboxError, StopSteps, Stopped,
+    TableState, WindowsRelease, launcher_kill_window, rank, stop,
 };
 
 #[test]
@@ -107,6 +107,72 @@ fn five_digit_revisions_are_judged_by_the_floor_only() {
     }
     // One digit fewer than a five-digit value is a different, lower revision.
     assert!(!host(WindowsRelease::H26H2, 26300, 1000, Arch::X64).is_supported());
+}
+
+/// S5: the precheck is a pure function of the build and architecture; the closed names are the only refusals.
+#[test]
+fn precheck_rows() {
+    let host = |build, arch| HostInfo {
+        release: WindowsRelease::Other,
+        build,
+        revision: 0,
+        arch,
+    };
+    for build in [26100, 26200, 26300, 28000, 30000] {
+        assert_eq!(host(build, Arch::X64).precheck(), Ok(()), "{build}");
+        assert_eq!(
+            host(build, Arch::Arm64).precheck().map_err(Precheck::name),
+            Err("arch_not_x64"),
+            "{build}"
+        );
+    }
+    assert_eq!(
+        host(26099, Arch::X64).precheck().map_err(Precheck::name),
+        Err("os_too_old")
+    );
+    assert_eq!(
+        host(26099, Arch::Arm64).precheck().map_err(Precheck::name),
+        Err("os_too_old")
+    );
+    assert_eq!(
+        host(0, Arch::Other).precheck().map_err(Precheck::name),
+        Err("os_unreadable")
+    );
+    assert_eq!(
+        host(26200, Arch::Other).precheck().map_err(Precheck::name),
+        Err("arch_not_x64")
+    );
+}
+
+/// S5: the table is a hint only; the hint follows the probe refusal or a listed family below its floor.
+#[test]
+fn hint_rows() {
+    let host = |build, revision, arch| HostInfo {
+        release: WindowsRelease::Other,
+        build,
+        revision,
+        arch,
+    };
+    for (build, floor) in [(26100, 9278), (26200, 9278), (26300, 9550), (28000, 2804)] {
+        let at = host(build, floor, Arch::X64);
+        assert_eq!(at.table(), TableState::Listed);
+        assert_eq!(at.hint(false), None);
+        assert_eq!(at.hint(true), Some(HINT_LATEST_UPDATE));
+        let below = host(build, floor - 1, Arch::X64);
+        assert_eq!(below.table(), TableState::BelowFloor);
+        assert_eq!(below.hint(false), Some(HINT_LATEST_UPDATE));
+        // The hint never turns a passed precheck into a refusal.
+        assert_eq!(below.precheck(), Ok(()));
+    }
+    // An unlisted family has no table hint; a refused probe still hints once the precheck passed.
+    let unlisted = host(26400, 1, Arch::X64);
+    assert_eq!(unlisted.table(), TableState::Unlisted);
+    assert_eq!(unlisted.hint(false), None);
+    assert_eq!(unlisted.hint(true), Some(HINT_LATEST_UPDATE));
+    // A failed precheck never carries the update hint for the probe.
+    assert_eq!(host(26099, 1, Arch::X64).hint(true), None);
+    assert_eq!(host(26200, 9999, Arch::Arm64).hint(true), None);
+    assert_eq!(host(0, 0, Arch::Other).hint(true), None);
 }
 
 struct Fake {
