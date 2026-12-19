@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use crate::record::{self, HostCategory, JobResult, Revision, mode_str};
 use crate::root::is_link;
-use crate::settings::{Host, Profile};
+use crate::settings::{Host, Profile, Registry};
 use crate::start::{HintResult, Refusal, StartError};
 
 /// Must equal the pinned rmcp version in Cargo.toml (checked by a test).
@@ -22,14 +22,10 @@ pub enum SynthCheck {
     Link,
 }
 
-/// An executable (synth, or the core) present, a regular file and not a link or reparse point.
-/// The R2 core executable in the install directory (m2-run-code R2): only its leaf is checked.
+/// The R2 core executable in the install directory (m2-run-code R2): present, a regular file and not a link or
+/// reparse point. Only its leaf is checked.
 pub fn check_core(install: &Path) -> SynthCheck {
-    check_synth(&crate::run::core_path(install))
-}
-
-pub fn check_synth(path: &Path) -> SynthCheck {
-    match fs::symlink_metadata(path) {
+    match fs::symlink_metadata(crate::run::core_path(install)) {
         Ok(m) if is_link(&m) => SynthCheck::Link,
         Ok(m) if m.is_file() => SynthCheck::Present,
         _ => SynthCheck::Missing,
@@ -48,7 +44,9 @@ pub struct Inputs<'a> {
     pub hint: Option<HintResult>,
     /// Whether a kill-on-close Job could be created and configured; doctor assigns no process to it.
     pub job_probe: JobResult,
-    pub synth: SynthCheck,
+    /// The effective registry of doctor's own start (S12), its references read only to count the unresolved ones;
+    /// None without valid settings.
+    pub registry: Option<&'a Registry>,
     /// m2-run-code R11: the core executable at its R2 path, present and not a link (doctor starts no core).
     pub core: SynthCheck,
     pub supported_revisions: &'a [&'a str],
@@ -119,7 +117,6 @@ pub fn scan(root: &Path, name: &str, profile: &Profile) -> Scan {
         .collect();
     names.sort_unstable_by(|a, b| b.cmp(a));
     names.truncate(MAX_RECORD_FILES);
-    let want_host = profile.host.map(HostCategory::from);
     for file in names {
         let rec = name_time(&file).and_then(|t| record::read(&dir.join(&file)).map(|r| (t, r)));
         let Some((time, r)) = rec else {
@@ -129,7 +126,6 @@ pub fn scan(root: &Path, name: &str, profile: &Profile) -> Scan {
         if out.observation.is_none()
             && r.profile == name
             && r.mode == profile.mode
-            && want_host.is_none_or(|h| r.host == h)
             && r.host_revision != Revision::None
         {
             out.observation = Some(Observation {
@@ -137,7 +133,7 @@ pub fn scan(root: &Path, name: &str, profile: &Profile) -> Scan {
                 synth_revision: r.synth_revision,
                 job: r.job,
                 time,
-                host: want_host.is_none().then_some(r.host),
+                host: Some(r.host),
             });
         }
     }
@@ -193,19 +189,144 @@ pub fn build_for(i: &Inputs, exact: bool) -> Value {
         "host": i.host.map(|h| HostCategory::from(h).as_str()),
         "mode": i.profile.as_ref().map(|(_, p)| mode_str(p.mode)),
         "nested_code_mode": i.hint == Some(HintResult::Contradiction),
-        // Only a version 1 or 2 profile has a Host to report.
-        "profile": i.profile.as_ref().and_then(|(n, p)| p.host.map(|h| json!({
-            "name": n,
-            "mode": mode_str(p.mode),
-            "host": HostCategory::from(h).as_str(),
-        }))),
         "hint": i.hint.map(HintResult::as_str),
         "job_probe": i.job_probe.as_str(),
-        "synth": check_str(i.synth),
+        // Counts only (S12): no server ID, command, URL, argument or value.
+        "servers": i.registry.map(|r| r.servers().len()),
+        "servers_unresolved": i.registry.map(|r| r.servers().iter().filter(|s| s.unresolved).count()),
         "core": check_str(i.core),
         "rmcp_version": RMCP_VERSION,
         "supported_revisions": i.supported_revisions,
         "observation": observation,
         "invalid_records": scan.invalid_records,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::settings::Configuration;
+
+    const CANARY: &str = "SYNTH-CANARY-DOCTOR";
+
+    struct TestRoot(PathBuf);
+    impl TestRoot {
+        fn new(case: &str) -> Self {
+            let base =
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/gateway/test-roots");
+            let p = base.join(format!("doctor-unit-{case}"));
+            let _ = fs::remove_dir_all(&p);
+            fs::create_dir_all(&p).unwrap();
+            TestRoot(p)
+        }
+    }
+    impl Drop for TestRoot {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// doctor's object for a root holding `text` (no file for None), as `main.rs` builds it for `--host` and its key
+    /// source, every reference read from `var`.
+    fn doctor(
+        case: &str,
+        text: Option<&str>,
+        host: Option<Host>,
+        source: Option<&str>,
+        var: impl Fn(&str) -> Option<OsString>,
+    ) -> Value {
+        let t = TestRoot::new(case);
+        if let Some(text) = text {
+            fs::write(t.0.join("settings.json"), text).unwrap();
+        }
+        let settings = Configuration::select(&t.0, host, source.map(std::ffi::OsStr::new));
+        let registry = settings.as_ref().ok().map(|c| c.registry(var));
+        build(&Inputs {
+            root: Ok(&t.0),
+            settings: settings.as_ref().map(|_| ()).map_err(Clone::clone),
+            host,
+            profile: settings.as_ref().ok().map(|c| ("cc-g", c.profile())),
+            hint: None,
+            job_probe: JobResult::Ok,
+            registry: registry.as_ref(),
+            core: SynthCheck::Present,
+            supported_revisions: &[],
+        })
+    }
+
+    fn counts(v: &Value) -> (Value, Value) {
+        (v["servers"].clone(), v["servers_unresolved"].clone())
+    }
+
+    #[test]
+    fn server_counts_rows() {
+        let none = |_: &str| None;
+        // No file: the version 3 defaults are valid settings with no server.
+        let v = doctor("no-file", None, None, None, none);
+        assert_eq!(v["settings_valid"], true);
+        assert_eq!(counts(&v), (json!(0), json!(0)));
+        // An invalid file: no valid settings, so both counts are null.
+        let v = doctor("invalid", Some(r#"{"version":3,"x":1}"#), None, None, none);
+        assert_eq!(v["settings_valid"], false);
+        assert_eq!(counts(&v), (Value::Null, Value::Null));
+        // One reference resolves, one is absent: two servers, one unresolved, and nothing of them is printed.
+        let file = format!(
+            r#"{{"version":3,"servers":{{
+                "srv-one":{{"transport":"stdio","command":"C:\\{CANARY}\\s.exe","args":["{CANARY}"],
+                    "env":{{"A":{{"env":"DOCTOR_SET"}},"B":"{CANARY}"}}}},
+                "srv-two":{{"transport":"http","url":"https://example.com/mcp?k={CANARY}",
+                    "headers":{{"X-K":{{"env":"DOCTOR_ABSENT"}}}}}}}}}}"#
+        );
+        let var = |name: &str| (name == "DOCTOR_SET").then(|| OsString::from(CANARY));
+        let v = doctor("unresolved", Some(&file), None, None, var);
+        assert_eq!(counts(&v), (json!(2), json!(1)));
+        let text = v.to_string();
+        for banned in [
+            CANARY,
+            "DOCTOR_SET",
+            "DOCTOR_ABSENT",
+            "srv-",
+            "X-K",
+            "s.exe",
+            "example.com",
+        ] {
+            assert!(!text.contains(banned), "{banned}");
+        }
+        // synth and profile are gone.
+        let keys = v.as_object().unwrap();
+        assert!(!keys.contains_key("synth") && !keys.contains_key("profile"));
+    }
+
+    #[test]
+    fn codex_counts_follow_its_own_working_directory() {
+        let file = r#"{"version":3,
+            "servers":{"g":{"transport":"stdio","command":"g"}},
+            "repositories":{"C:\\work\\app":{"servers":{
+                "a":{"transport":"stdio","command":"a"},
+                "b":{"transport":"stdio","command":"b","env":{"E":{"env":"DOCTOR_ABSENT"}}}}}}}"#;
+        let none = |_: &str| None;
+        let codex = Some(Host::Codex);
+        let v = doctor(
+            "codex-repo",
+            Some(file),
+            codex,
+            Some(r"C:\work\app\sub"),
+            none,
+        );
+        assert_eq!(counts(&v), (json!(3), json!(1)));
+        let v = doctor(
+            "codex-elsewhere",
+            Some(file),
+            codex,
+            Some(r"C:\elsewhere"),
+            none,
+        );
+        assert_eq!(counts(&v), (json!(1), json!(0)));
+        // Without a repository key (no --host) the repository's servers are not counted either.
+        let v = doctor("no-host", Some(file), None, Some(r"C:\work\app"), none);
+        assert_eq!(counts(&v), (json!(1), json!(0)));
+    }
 }

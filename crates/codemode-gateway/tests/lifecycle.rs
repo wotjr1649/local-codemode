@@ -11,7 +11,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use codemode_gateway::downstream::{Launch, Pipes, SYNTH_EXE};
+use codemode_gateway::broker::Registration;
+use codemode_gateway::downstream::{Environment, Launch, Pipes, SYNTH_EXE};
 use codemode_gateway::guard::SessionEnd;
 use codemode_gateway::job::{FakeJob, JobError, JobProvider, UncontainedJob};
 use codemode_gateway::record::{
@@ -19,13 +20,14 @@ use codemode_gateway::record::{
 };
 use codemode_gateway::run::CoreLaunch;
 use codemode_gateway::server;
-use codemode_gateway::settings::{Mode, Settings};
+use codemode_gateway::settings::{Configuration, Host, Mode, Profile};
 use codemode_gateway::start::{HINT_VAR, HintResult, StartError};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, DuplexStream, duplex};
 
 const GATEWAY_EXE: &str = "codemode-gateway.exe";
-const SETTINGS: &str = r#"{"version":1,"profiles":{"cc-h":{"mode":"H","host":"claude-code","record":true},"cc-h-off":{"mode":"H","host":"claude-code","record":false}},"servers":[{"server_id":"synth","allow":["echo"]}]}"#;
+/// The record label and `--host` value of every start here.
+const HOST: &str = "claude-code";
 /// R6: the Gateway exits within 5 s of the session end; synth is gone within 6 s in every case (AC-10).
 const EXIT_LIMIT: Duration = Duration::from_secs(5);
 const SYNTH_GONE: Duration = Duration::from_secs(6);
@@ -39,6 +41,8 @@ use install::Install;
 #[path = "support/bounded.rs"]
 mod bounded;
 use bounded::ChildOwner;
+#[path = "support/common.rs"]
+mod common;
 
 /// The installed PowerShell 7 with no module search in the child: its module path is only the installed
 /// PSHOME modules and `pwsh_script` turns autoload off. Nothing here changes the machine or the parent.
@@ -74,17 +78,40 @@ struct Root {
 }
 
 impl Root {
+    /// Mode H for claude-code with records, and the synth copy registered as `synth` with `echo` allowed.
     fn new(case: &str) -> Self {
-        let Install { root, bin: dir } = Install::new(case);
-        std::fs::write(root.join("settings.json"), SETTINGS).unwrap();
-        Settings::load(&root).expect("private settings");
+        Self::with(case, true, &["synth"])
+    }
+
+    /// As `new`, with `record` and the synth copy registered by its absolute path under each of `ids` with `echo`
+    /// allowed (p4-server-registry S13).
+    fn with(case: &str, record: bool, ids: &[&str]) -> Self {
+        let install = Install::new(case);
+        let entry = json!({"transport": "stdio", "command": install.synth(), "allow": ["echo"]});
+        let servers: serde_json::Map<String, Value> = ids
+            .iter()
+            .map(|id| ((*id).to_owned(), entry.clone()))
+            .collect();
+        install.write_settings(
+            json!({"version": 3, "hosts": {HOST: {"mode": "H"}}, "record": record, "servers": servers})
+                .to_string(),
+        );
+        let Install { root, bin: dir } = install;
+        Self::configuration(&root);
         Self { root, dir }
+    }
+
+    /// The settings of a `--host claude-code` start of this root, read by the real loader.
+    fn configuration(root: &PrivateRoot) -> Configuration {
+        Configuration::select(root, Some(Host::ClaudeCode), None)
+            .unwrap_or_else(|r| panic!("private settings: {}", r.line()))
     }
 
     fn command(&self, args: &[&str]) -> Command {
         let mut c = Command::new(self.dir.join(GATEWAY_EXE));
         c.args(args)
             .env_remove(HINT_VAR)
+            .env_remove("CLAUDE_PROJECT_DIR")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -158,11 +185,11 @@ impl Root {
             .expect("no such record version in time")
     }
 
-    /// doctor's one JSON object for cc-h.
+    /// doctor's one JSON object for `--host claude-code`.
     fn doctor(&self) -> Value {
         let out = bounded::run(
             &self.root,
-            &mut self.command(&["doctor", "--profile", "cc-h"]),
+            &mut self.command(&["doctor", "--host", HOST]),
             Instant::now() + Duration::from_secs(10),
         );
         assert_eq!(out.status.code(), Some(0));
@@ -182,15 +209,7 @@ struct Gw {
 
 impl Gw {
     fn serve(root: &Root) -> Self {
-        Self::serve_as(root, "cc-h")
-    }
-
-    fn serve_as(root: &Root, profile: &str) -> Self {
-        let mut child = ChildOwner(
-            root.command(&["serve", "--profile", profile])
-                .spawn()
-                .unwrap(),
-        );
+        let mut child = ChildOwner(root.command(&["serve", "--host", HOST]).spawn().unwrap());
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().unwrap();
         let (tx, lines) = mpsc::channel();
@@ -250,8 +269,13 @@ impl Gw {
     }
 
     fn call(&mut self, id: u64) -> Value {
+        self.call_on("synth", id)
+    }
+
+    /// An echo call to the server registered as `server`.
+    fn call_on(&mut self, server: &str, id: u64) -> Value {
         self.send(json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
-            "params": {"name": "synth__echo", "arguments": {"n": id}}}));
+            "params": {"name": format!("{server}__echo"), "arguments": {"n": id}}}));
         let r = self.recv();
         assert_eq!(r["id"], json!(id));
         r
@@ -297,7 +321,7 @@ fn host_eof_shuts_down_writes_the_record_and_doctor_reads_it() {
     let rec = record::read(&records[0]).expect("a valid record");
     assert_eq!(
         (rec.profile.as_str(), rec.mode, rec.host, rec.job),
-        ("cc-h", Mode::H, HostCategory::ClaudeCode, JobResult::Ok)
+        (HOST, Mode::H, HostCategory::ClaudeCode, JobResult::Ok)
     );
     assert_eq!(rec.host_revision, Revision::V20251125);
     assert_eq!(rec.synth_revision, Revision::V20260728);
@@ -305,7 +329,7 @@ fn host_eof_shuts_down_writes_the_record_and_doctor_reads_it() {
 
     let out = bounded::run(
         &root.root,
-        &mut root.command(&["doctor", "--profile", "cc-h"]),
+        &mut root.command(&["doctor", "--host", HOST]),
         Instant::now() + Duration::from_secs(10),
     );
     assert_eq!(out.status.code(), Some(0));
@@ -315,13 +339,15 @@ fn host_eof_shuts_down_writes_the_record_and_doctor_reads_it() {
     let d: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(d["root_found"], true);
     assert_eq!(d["settings_valid"], true);
-    assert_eq!(
-        d["profile"],
-        json!({"name": "cc-h", "mode": "H", "host": "claude-code"})
-    );
+    // p4-server-registry S12: the mode and Host of the start, and the registered server count, in place of the profile
+    // and the fixed synth.
+    assert_eq!((&d["mode"], &d["host"]), (&json!("H"), &json!(HOST)));
     assert_eq!(d["hint"], "UNVERIFIED");
     assert_eq!(d["job_probe"], "ok");
-    assert_eq!(d["synth"], "present");
+    assert_eq!(
+        (&d["servers"], &d["servers_unresolved"]),
+        (&json!(1), &json!(0))
+    );
     assert_eq!(d["rmcp_version"], "3.13.0");
     assert_eq!(
         d["supported_revisions"],
@@ -379,6 +405,32 @@ fn gateway_killed_while_synth_runs() {
     assert!(record::read(&records[0]).is_some_and(|r| complete(&r)));
 }
 
+/// p4-server-registry S5, S7: two registered servers, each with its own synth child in its own Job. A Host EOF ends both
+/// children with the session, and a hard kill of the Gateway ends both too.
+#[test]
+fn every_link_ends_with_the_gateway() {
+    for (case, kill) in [("lc-links-eof", false), ("lc-links-killed", true)] {
+        let root = Root::with(case, true, &["alpha", "synth"]);
+        let mut gw = Gw::serve(&root);
+        gw.initialize();
+        for (id, server) in [(2, "alpha"), (3, "synth")] {
+            let r = gw.call_on(server, id);
+            assert_eq!(r["result"]["structuredContent"], json!({"n": id}), "{r}");
+        }
+        assert_eq!(root.synth_pids().len(), 2);
+        if kill {
+            gw.child.kill().unwrap();
+            gw.child
+                .wait_until(Instant::now() + EXIT_LIMIT)
+                .expect("killed child exit");
+        } else {
+            drop(gw.stdin.take());
+            assert_eq!(gw.exit_within_limit(), 0);
+        }
+        root.assert_synth_gone();
+    }
+}
+
 #[test]
 fn record_failures_print_one_line_and_a_later_version_recovers() {
     let root = Root::new("lc-record-recovers");
@@ -422,8 +474,8 @@ fn record_failures_print_one_line_and_a_later_version_recovers() {
 
 #[test]
 fn record_false_writes_nothing() {
-    let root = Root::new("lc-record-off");
-    let mut gw = Gw::serve_as(&root, "cc-h-off");
+    let root = Root::with("lc-record-off", false, &["synth"]);
+    let mut gw = Gw::serve(&root);
     gw.initialize();
     echoed(&gw.call(2));
     drop(gw.stdin.take());
@@ -464,11 +516,7 @@ fn gateway_killed_after_observed_child_creation() {
 #[test]
 fn stopped_stdout_reader_with_stdin_open_still_exits() {
     let root = Root::new("lc-stdout-stopped");
-    let mut child = ChildOwner(
-        root.command(&["serve", "--profile", "cc-h"])
-            .spawn()
-            .unwrap(),
-    );
+    let mut child = ChildOwner(root.command(&["serve", "--host", HOST]).spawn().unwrap());
     // stdout is held open and never read; stdin stays open.
     let _stdout = child.stdout.take().unwrap();
     let mut gw = Gw {
@@ -503,14 +551,8 @@ fn stopped_stdout_reader_with_stdin_open_still_exits() {
     drop(gw.stdin.take());
 }
 
-#[test]
-fn synth_crash_latches_server_unavailable() {
-    let root = Root::new("lc-synth-crash");
-    let mut gw = Gw::serve(&root);
-    gw.initialize();
-    echoed(&gw.call(2));
-    let pids = root.synth_pids();
-    assert_eq!(pids.len(), 1);
+/// Ends the synth process `pid` of this root's copy and waits for its exit.
+fn kill_synth(root: &Root, pid: u32) {
     // Keep the queried process handle open through the identity check and stop.
     // A reused PID cannot direct termination at another program.
     let stop = pwsh_script(
@@ -528,17 +570,37 @@ fn synth_crash_latches_server_unavailable() {
         pwsh()
             .args(["-NoProfile", "-NonInteractive", "-Command", &stop])
             .env("CM_TEST_SYNTH", root.dir.join(SYNTH_EXE))
-            .env("CM_FIXTURE_PID", pids[0].to_string()),
+            .env("CM_FIXTURE_PID", pid.to_string()),
         Instant::now() + Duration::from_secs(10),
     );
     assert!(killed.status.success() && killed.stderr.is_empty());
-    root.assert_synth_gone();
-    thread::sleep(Duration::from_millis(300));
-    let r = gw.call(3);
-    assert_eq!(
-        r["result"]["structuredContent"]["codemode"]["error"], "ServerUnavailable",
-        "{r}"
-    );
+}
+
+/// p4-server-registry S7: an exit closes the link until a later request starts it again, at most three starts per
+/// process; after the third start's exit the server stays unavailable and is not started again.
+#[test]
+fn synth_exits_restart_until_the_start_cap() {
+    let root = Root::new("lc-synth-crash");
+    let mut gw = Gw::serve(&root);
+    gw.initialize();
+    echoed(&gw.call(2));
+    for id in 3..=5 {
+        let pids = root.synth_pids();
+        assert_eq!(pids.len(), 1);
+        kill_synth(&root, pids[0]);
+        root.assert_synth_gone();
+        thread::sleep(Duration::from_millis(300));
+        let r = gw.call(id);
+        if id < 5 {
+            // The request after the exit started the link again.
+            assert_eq!(r["result"]["structuredContent"], json!({"n": id}), "{r}");
+        } else {
+            assert_eq!(
+                r["result"]["structuredContent"]["codemode"]["error"], "ServerUnavailable",
+                "{r}"
+            );
+        }
+    }
     // Not restarted.
     assert!(root.synth_pids().is_empty());
     drop(gw.stdin.take());
@@ -557,19 +619,20 @@ fn refused_start_writes_one_line_and_nothing_on_stdout() {
     );
     assert_ne!(out.status.code(), Some(0));
     assert!(out.stdout.is_empty());
-    assert!(
-        String::from_utf8(out.stderr).unwrap().trim_end() == StartError::UnknownProfile.message()
-    );
+    // p4-server-registry S9: `--profile` is the usage error.
+    assert!(String::from_utf8(out.stderr).unwrap().trim_end() == StartError::Usage.message());
     assert!(root.synth_pids().is_empty());
 }
 
-/// One H echo call through `server::run` with the given Job provider, then Host EOF.
+/// One H echo call through `server::run` with the given Job provider, then Host EOF. synth starts from its registered
+/// entry, as in serve.
 async fn one_call(
     root: &Root,
     job: Arc<dyn JobProvider + Send + Sync>,
 ) -> (SessionEnd, Record, Value) {
-    let settings = Settings::parse(SETTINGS.as_bytes()).unwrap();
-    let profile = *settings.profile("cc-h").unwrap();
+    let settings = Root::configuration(&root.root);
+    let profile = settings.profile();
+    let registration = Registration::from(settings.registry(|_| None));
     let (mut host_in, guard_in) = duplex(1 << 20);
     let (guard_out, host_out) = duplex(1 << 20);
     let host = async {
@@ -601,12 +664,12 @@ async fn one_call(
     };
     let ((end, rec, _), r) = tokio::join!(
         server::run(
-            &settings,
-            "cc-h",
+            registration,
+            HOST,
             profile,
             HintResult::Unverified,
             job,
-            Launch::Exe(root.dir.clone()),
+            Launch::Registry(Environment::read(None)),
             CoreLaunch::unavailable(),
             None,
             guard_in,
@@ -654,9 +717,6 @@ async fn a_child_outside_the_job_fails_closed() {
 }
 
 // ------------------------------------------------------------------ record versions in-process (R11, AC-10)
-
-/// The profile of the in-process record cases; `slow` is allowed for the active-call snapshot.
-const IN_PROCESS: &str = r#"{"version":1,"profiles":{"cc-h":{"mode":"H","host":"claude-code","record":true}},"servers":[{"server_id":"synth","allow":["echo","slow"]}]}"#;
 
 /// The writer seam: record versions in the order they were handed over; while held, a write waits; the first `fail`
 /// attempts fail. `entered` counts attempts.
@@ -811,18 +871,21 @@ impl Drop for Release {
     }
 }
 
-/// `server::run` for cc-h of [`IN_PROCESS`] with record versions going to `publish`.
+/// `server::run` in mode H with records, `synth` registered with `echo` and `slow` (`slow` for the active-call
+/// snapshot), with record versions going to `publish`.
 async fn run_with(
     launch: Launch,
     publish: server::Publish,
     input: DuplexStream,
     output: DuplexStream,
 ) -> (SessionEnd, Record, Option<&'static str>) {
-    let settings = Settings::parse(IN_PROCESS.as_bytes()).unwrap();
-    let profile = *settings.profile("cc-h").unwrap();
+    let profile = Profile {
+        mode: Mode::H,
+        record: true,
+    };
     server::run(
-        &settings,
-        "cc-h",
+        common::registration(&["echo", "slow"]),
+        HOST,
         profile,
         HintResult::Unverified,
         Arc::new(FakeJob(Ok(()))),
@@ -836,15 +899,17 @@ async fn run_with(
     .await
 }
 
-/// A downstream these cases never start.
+/// A downstream whose one background start fails (p4-server-registry S7); nothing else starts it in these cases.
 fn unused() -> Launch {
-    Launch::Pipes(Box::new(|| Err(std::io::ErrorKind::Unsupported.into())))
+    Launch::Pipes(Box::new(|_: &str| {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }))
 }
 
 /// A scripted 2025-11-25 peer with `echo` and `slow` (never answered); a cancelled request gets its reply anyway, which
 /// the Gateway counts as late.
 fn peer() -> Launch {
-    Launch::Pipes(Box::new(|| {
+    Launch::Pipes(Box::new(|_: &str| {
         let (ours, theirs) = duplex(1 << 20);
         tokio::spawn(async move {
             let (r, mut w) = tokio::io::split(theirs);
@@ -882,7 +947,7 @@ fn peer() -> Launch {
 
 /// A record the writer-level cases start from.
 fn base() -> Record {
-    Record::new("cc-h", Mode::H, HintResult::Unverified, JobResult::Ok)
+    Record::new(HOST, Mode::H, HintResult::Unverified, JobResult::Ok)
 }
 
 /// The variable that makes a test body run in its disposable process.

@@ -12,7 +12,7 @@ impl Synth {
     pub fn legacy_launch(&self) -> Launch {
         let exe = self.dir.join(SYNTH_EXE);
         let children = self.children.clone();
-        Launch::Pipes(Box::new(move || {
+        Launch::Pipes(Box::new(move |_: &str| {
             let mut child = Command::new(&exe)
                 .arg("--legacy-only")
                 .current_dir(exe.parent().unwrap())

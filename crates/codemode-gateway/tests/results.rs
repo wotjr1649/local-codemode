@@ -49,7 +49,7 @@ async fn synth_results_in_four_revision_combinations() {
             } else {
                 synth.launch()
             };
-            let mut h = session(Mode::H, rev, registration(ALL), launch).await;
+            let mut h = session(Mode::H, rev, synth.registration(ALL), launch).await;
             let modern = rev == Rev::Modern;
             let mut expected = json!({"content": blocks(), "isError": false});
             if modern {
@@ -322,7 +322,7 @@ async fn hints_ignored_and_no_stale_metadata_after_close() {
     let mut h = session(
         Mode::H,
         Rev::Modern,
-        registration(&["echo"]),
+        synth.registration(&["echo"]),
         synth.launch(),
     )
     .await;
@@ -335,26 +335,37 @@ async fn hints_ignored_and_no_stale_metadata_after_close() {
         "the second list is sent again despite synth's 3,600 s hint"
     );
     h.ds.shutdown().await;
+    // A server that is gone is left out of the listing and counted under its code (p4-server-registry S8); nothing
+    // stale is listed.
     let after = h.list().await;
-    assert_eq!(
-        after["error"]["data"],
-        json!({"codemode": {"error": "ServerUnavailable"}}),
-        "{after}"
-    );
+    assert_eq!(after["result"]["tools"], json!([]), "{after}");
+    assert_eq!(h.record().codes.server_unavailable, 1);
     assert_eq!(h.sent()[0], 2);
     h.close().await;
     let mut g = session(
         Mode::G,
         Rev::Legacy,
-        registration(&["echo"]),
+        synth.registration(&["echo"]),
         synth.launch(),
     )
     .await;
+    g.settled().await;
     assert_eq!(g.call("search_tools", json!({"query": "echo"})).await["result"]["structuredContent"]["items"]
         .as_array().map(Vec::len), Some(1));
     g.ds.shutdown().await;
+    // The search names the server it left out in its fixed line, with no stale hit.
     let r = g.call("search_tools", json!({"query": "echo"})).await;
-    assert!(is_state(&r, "ServerUnavailable", None), "{r}");
+    assert_eq!(
+        r["result"]["structuredContent"],
+        json!({"items": []}),
+        "{r}"
+    );
+    assert_eq!(
+        r["result"]["content"][0]["text"],
+        "{\"items\":[]}\nserver synth unavailable: ServerUnavailable",
+        "{r}"
+    );
+    assert_eq!(g.record().codes.server_unavailable, 1);
     g.close().await;
     synth.remove().await;
 }

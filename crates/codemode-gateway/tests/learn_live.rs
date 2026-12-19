@@ -11,7 +11,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use codemode_gateway::settings::Configuration;
+use codemode_gateway::settings::{Configuration, Host, Transport};
 use codemode_gateway::start::HINT_VAR;
 use serde_json::json;
 
@@ -25,7 +25,8 @@ mod install;
 use install::Install;
 
 const MARKER: &str = ".local/learn-first-contact.authorized";
-const SETTINGS: &str = r#"{"version":2,"user":["learn-search"],"hosts":{"codex":["learn-search"],"claude-code":["learn-search"]},"profiles":{"h":{"host":"claude-code","mode":"H","record":true,"allow":["learn-search"]}},"servers":[{"server_id":"learn","allow":["learn-search"]}]}"#;
+/// Mode H for claude-code with records, and the `learn` entry of p4-server-registry S10 registered (S14).
+const SETTINGS: &str = r#"{"version":3,"hosts":{"claude-code":{"mode":"H"}},"record":true,"servers":{"learn":{"transport":"http","url":"https://learn.microsoft.com/api/mcp","allow":["microsoft_docs_search","microsoft_docs_fetch"]}}}"#;
 
 fn repo_root() -> PathBuf {
     let root = std::fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")).unwrap();
@@ -41,16 +42,17 @@ fn learn_root(name: &str) -> (PrivateRoot, PathBuf) {
     (install.root, exe)
 }
 
-/// The zero-traffic start proof: `doctor --profile h` on the Learn root clears the start conditions of `serve`. It
-/// never connects.
+/// The zero-traffic start proof: `doctor --host claude-code` on the Learn root clears the start conditions of `serve`.
+/// It never connects.
 #[test]
 fn learn_root_passes_doctor() {
     let (root, exe) = learn_root("learn-doctor");
     let out = bounded::run(
         &root,
         Command::new(&exe)
-            .args(["doctor", "--profile", "h"])
-            .env_remove(HINT_VAR),
+            .args(["doctor", "--host", "claude-code"])
+            .env_remove(HINT_VAR)
+            .env_remove("CLAUDE_PROJECT_DIR"),
         Instant::now() + Duration::from_secs(10),
     );
     assert_eq!(out.status.code(), Some(0));
@@ -60,14 +62,17 @@ fn learn_root_passes_doctor() {
     let doctor: serde_json::Value = serde_json::from_str(&text).unwrap();
     assert_eq!(doctor["root_found"], true);
     assert_eq!(doctor["settings_valid"], true);
-    assert_eq!(doctor["profile"]["name"], "h");
-    assert_eq!(doctor["profile"]["mode"], "H");
-    // `doctor` does not report which connector `serve` selects: the registration says it is the Learn one.
-    let registration = Configuration::load(&root)
-        .unwrap()
-        .registration("h")
-        .unwrap();
-    assert!(registration.learn());
+    assert_eq!(doctor["mode"], "H");
+    assert_eq!(doctor["servers"], 1);
+    assert_eq!(doctor["servers_unresolved"], 0);
+    // `doctor` reports counts only: the registry says the one server is the `learn` HTTP entry.
+    let registry = Configuration::select(&root, Some(Host::ClaudeCode), None)
+        .unwrap_or_else(|r| panic!("{}", r.line()))
+        .registry(|_| None);
+    let servers = registry.servers();
+    assert_eq!(servers.len(), 1);
+    assert_eq!(servers[0].id, "learn");
+    assert!(matches!(servers[0].transport, Transport::Http { .. }));
 }
 
 /// Sends one JSON message to the Gateway's stdin as one line and flushes.
@@ -77,8 +82,9 @@ fn send(child: &mut Child, v: serde_json::Value) {
     w.flush().unwrap();
 }
 
-/// The first live contact: one `tools/list` of the Host, so one `server/discover` and then the `tools/list` of the
-/// same request go to the Learn endpoint. No call of a tool, no second request, no retry.
+/// The first live contact: the background start at `serve` sends one `server/discover` (charged to no request), and the
+/// Host's one `tools/list` makes the Gateway send the one downstream `tools/list` (p4-server-registry S14). No call of
+/// a tool, no second request, no retry.
 #[test]
 #[ignore = "dials the real Learn endpoint; owner live authority and marker file only (m4-learn-first-contact)"]
 fn learn_first_contact() {
@@ -91,8 +97,9 @@ fn learn_first_contact() {
     let (root, exe) = learn_root("learn-first-contact");
 
     let mut child = Command::new(&exe)
-        .args(["serve", "--profile", "h"])
+        .args(["serve", "--host", "claude-code"])
         .env_remove(HINT_VAR)
+        .env_remove("CLAUDE_PROJECT_DIR")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

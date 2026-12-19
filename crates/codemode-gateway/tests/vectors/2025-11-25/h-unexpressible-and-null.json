@@ -1,6 +1,6 @@
 {
   "name": "h-unexpressible-and-null",
-  "purpose": "A 2025-11-25 Host over a modern scripted peer: a valid array outputSchema tool is left out and counted, a direct call to it is still decided; a composed inputSchema passes JSON-equal; array and null structuredContent become UnsupportedFeature; absent isError stays absent; synth exit after send start, then the closed latch.",
+  "purpose": "A 2025-11-25 Host over a modern scripted peer: a valid array outputSchema tool is left out and counted, a direct call to it is still decided; a composed inputSchema passes JSON-equal; array and null structuredContent become UnsupportedFeature; absent isError stays absent; synth exit after send start, then the next call restarts synth, whose script starts again.",
   "host_revision": "2025-11-25",
   "synth": {
     "kind": "scripted",
@@ -438,14 +438,14 @@
           "content": [
             {
               "type": "text",
-              "text": "The tool server is unavailable."
+              "text": "The Gateway does not support this feature."
             }
           ],
           "isError": true,
           "structuredContent": {
             "codemode": {
-              "error": "ServerUnavailable",
-              "call_state": "not_dispatched"
+              "error": "UnsupportedFeature",
+              "call_state": "response_received"
             }
           },
           "_meta": {
@@ -457,10 +457,10 @@
     "no_response": [],
     "downstream_sends": {
       "tools/list": 1,
-      "tools/call": 4,
+      "tools/call": 5,
       "notifications/cancelled": 0
     },
-    "synth_starts": 1,
+    "synth_starts": 2,
     "record": {
       "host_revision": "2025-11-25",
       "synth_revision": "2026-07-28",

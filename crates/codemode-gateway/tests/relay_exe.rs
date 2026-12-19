@@ -21,7 +21,6 @@ use private_root::PrivateRoot;
 mod install;
 use install::Install;
 
-const SETTINGS: &str = r#"{"version":1,"profiles":{"cc-g":{"mode":"G","host":"claude-code","record":false}},"servers":[{"server_id":"synth","allow":["echo"]}]}"#;
 const RUN: &str = "0123456789abcdef0123456789abcdef";
 const WORKER_EXE: &str = "codemode-worker.exe";
 
@@ -47,10 +46,11 @@ struct Gw {
 }
 
 impl Gw {
-    fn start(exe: &Path, profile: &str) -> Self {
+    fn start(exe: &Path) -> Self {
         let mut child = Command::new(exe)
-            .args(["serve", "--profile", profile])
+            .args(["serve", "--host", "claude-code"])
             .env_remove(HINT_VAR)
+            .env_remove("CLAUDE_PROJECT_DIR")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -134,11 +134,14 @@ fn built(name: &str) -> PathBuf {
     path
 }
 
-/// An `Install` holding the synthetic settings and the Release core and Worker copied next to the Gateway; returns it
-/// with the Gateway copy's path. The core and the Worker derive their state root (`install.root`) from `bin`.
+/// An `Install` holding the synthetic settings (mode G for claude-code, no records, its synth copy registered by its
+/// absolute path with `echo` allowed) and the Release core and Worker copied next to the Gateway; returns it with the
+/// Gateway copy's path. The core and the Worker derive their state root (`install.root`) from `bin`.
 fn test_root(case: &str) -> (Install, PathBuf) {
     let install = Install::new(case);
-    install.write_settings(SETTINGS);
+    let settings = json!({"version": 3, "hosts": {"claude-code": {"mode": "G"}}, "record": false,
+        "servers": {"synth": {"transport": "stdio", "command": install.synth(), "allow": ["echo"]}}});
+    install.write_settings(settings.to_string());
     let core = core_path(&install.bin);
     std::fs::copy(built(CORE_EXE), &core).unwrap();
     assert!(core.ends_with(CORE_EXE));
@@ -162,7 +165,7 @@ fn plant_ended_lock(install: &Install) -> PathBuf {
 #[ignore = "starts the real core executable; owner instruction only (m2-run-code AC-3)"]
 fn handshake_between_executables() {
     let (root, gateway) = test_root("relay-exe-handshake");
-    let mut gw = Gw::start(&gateway, "cc-g");
+    let mut gw = Gw::start(&gateway);
     let r = gw.run("1+1");
     assert!(r.get("isError").is_none(), "{r}");
     let run = &codemode(&r)["run"];
@@ -183,7 +186,7 @@ fn handshake_between_executables() {
 fn ended_lock_without_run_dir_is_released() {
     let (root, gateway) = test_root("relay-exe-lock-free");
     let lock = plant_ended_lock(&root);
-    let mut gw = Gw::start(&gateway, "cc-g");
+    let mut gw = Gw::start(&gateway);
     let r = gw.run(&fixture("relay", "g-echo"));
     assert!(r.get("isError").is_none(), "{r}");
     let run = &codemode(&r)["run"];
@@ -217,7 +220,7 @@ fn ended_lock_with_run_dir_stays_and_refuses() {
     std::fs::create_dir(&run_dir).unwrap();
     std::fs::write(run_dir.join("keep.txt"), "x").unwrap();
     for _ in 0..2 {
-        let mut gw = Gw::start(&gateway, "cc-g");
+        let mut gw = Gw::start(&gateway);
         let r = gw.run(&fixture("relay", "g-echo"));
         assert_eq!(codemode(&r)["error"], "CleanupFailed", "{r}");
         assert_eq!(codemode(&r)["run"]["calls"], json!([]));

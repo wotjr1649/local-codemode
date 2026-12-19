@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use codemode_gateway::spawn::{self, Failure, Kind, Spec};
+use codemode_gateway::spawn::{self, Failure, Kind, Slot, Spec};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::time::Instant;
 use windows::Win32::Foundation::{HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation};
@@ -72,8 +72,8 @@ fn main() {
             core_style,
         ),
         (
-            "synth_style_child_sees_none_of_the_planted_handles",
-            synth_style,
+            "server_style_child_sees_none_of_the_planted_handles",
+            server_style,
         ),
         ("a_refused_holds_check_runs_no_probe_code", refused_holds),
         ("a_missing_executable_creates_nothing", missing_executable),
@@ -395,6 +395,7 @@ async fn through_shared(
         args: &args,
         cwd,
         system_root: system_root.as_deref(),
+        env: &[],
         kill_on_drop,
     };
     let spawn::Spawned {
@@ -535,8 +536,9 @@ fn core_style(rt: &tokio::runtime::Runtime) -> Result<(), String> {
     styled(rt, Kind::Core, false, "core-style")
 }
 
-fn synth_style(rt: &tokio::runtime::Runtime) -> Result<(), String> {
-    styled(rt, Kind::Synth, true, "synth-style")
+fn server_style(rt: &tokio::runtime::Runtime) -> Result<(), String> {
+    let first = Slot::new(0).ok_or("no server slot")?;
+    styled(rt, Kind::Server(first), true, "server-style")
 }
 
 fn refused_holds(rt: &tokio::runtime::Runtime) -> Result<(), String> {
@@ -575,6 +577,7 @@ fn missing_executable(rt: &tokio::runtime::Runtime) -> Result<(), String> {
         args: &[],
         cwd: &cwd,
         system_root: None::<&std::ffi::OsStr>,
+        env: &[],
         kill_on_drop: false,
     };
     let _runtime = rt.enter();

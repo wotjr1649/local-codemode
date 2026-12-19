@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use codemode_gateway::broker::Principal;
+use codemode_gateway::broker::{Principal, Registration};
 use codemode_gateway::downstream::{Downstream, Launch};
 use codemode_gateway::guard::SessionEnd;
 use codemode_gateway::job::{FakeJob, JobError};
@@ -17,7 +17,7 @@ use codemode_gateway::record::Record;
 use codemode_gateway::result::ORIGIN_KEY;
 use codemode_gateway::run::{self, Core, CoreLaunch, Env, RunCtl};
 use codemode_gateway::server;
-use codemode_gateway::settings::{Host, Mode, Settings};
+use codemode_gateway::settings::{Host, Mode};
 use codemode_gateway::start::HintResult;
 use serde_json::{Value, json};
 use tokio::io::{
@@ -261,7 +261,7 @@ impl Peer {
     }
 
     async fn hello(&mut self) {
-        self.send(&json!({"type": "hello", "relay_version": 1, "ipc_version": 2}))
+        self.send(&json!({"type": "hello", "relay_version": 2, "ipc_version": 2}))
             .await;
     }
 
@@ -387,7 +387,7 @@ async fn a_completed_run_returns_its_value_and_run_object() {
         let run = core.open().await;
         assert_eq!(
             run,
-            json!({"type": "run", "relay_version": 1, "code": "g", "input": {"a": [1]}, "announced": [
+            json!({"type": "run", "relay_version": 2, "code": "g", "input": {"a": [1]}, "announced": [
                 {"server_id": "synth", "tool_id": "echo"},
                 {"server_id": "__codemode__", "tool_id": "search_tools"},
                 {"server_id": "__codemode__", "tool_id": "get_tool_definition"}]})
@@ -617,10 +617,10 @@ async fn pre_run_faults_terminate_the_core() {
     let mut s = g(Rev::Legacy, &["echo"], launch).await;
     let hellos: [&[u8]; 7] = [
         br#"{"type":"hello","ipc_version":2}"#,
-        br#"{"type":"hello","relay_version":2,"ipc_version":2}"#,
-        br#"{"type":"hello","relay_version":"1","ipc_version":2}"#,
-        br#"{"type":"hello","relay_version":1,"ipc_version":2,"x":1}"#,
-        br#"{"type":"hello","relay_version":1,"relay_version":1,"ipc_version":2}"#,
+        br#"{"type":"hello","relay_version":3,"ipc_version":2}"#,
+        br#"{"type":"hello","relay_version":"2","ipc_version":2}"#,
+        br#"{"type":"hello","relay_version":2,"ipc_version":2,"x":1}"#,
+        br#"{"type":"hello","relay_version":2,"relay_version":2,"ipc_version":2}"#,
         br#"{"type":"started"}"#,
         b"{",
     ];
@@ -710,7 +710,7 @@ async fn active_faults_cancel_drain_and_never_terminate() {
     let faults: Vec<Vec<Value>> = vec![
         vec![tool_call(0)],
         vec![json!({"type": "started"}), json!({"type": "started"})],
-        vec![json!({"type": "hello", "relay_version": 1, "ipc_version": 2})],
+        vec![json!({"type": "hello", "relay_version": 2, "ipc_version": 2})],
     ];
     for frames in faults {
         s.start_call("run_code", json!({"code": "g"})).await;
@@ -819,7 +819,8 @@ async fn forged_and_reserved_calls_are_denied_with_no_send() {
     assert_eq!(calls[1]["downstream_state"], "not_dispatched");
     assert_eq!(calls[3]["route"], "discovery");
     assert!(calls[3].get("downstream_state").is_none());
-    assert_eq!((s.starts(), s.sent()), (0, [0; 3]));
+    // The one start is the background start at serve start (p4-server-registry S7); a denied call starts nothing.
+    assert_eq!((s.starts(), s.sent()), (1, [0; 3]));
     s.close().await;
 }
 
@@ -830,6 +831,8 @@ async fn in_code_discovery_equals_the_host_result() {
     for rev in [Rev::Legacy, Rev::Modern] {
         let (launch, mut cores) = cores();
         let mut s = g(rev, &["echo", "slow"], launch).await;
+        // A search leaves out a link still starting (p4-server-registry S7).
+        s.settled().await;
         let ops = [
             ("search_tools", json!({"query": "o"})),
             (
@@ -946,6 +949,65 @@ async fn describe_metadata_failure_after_send() {
     assert_eq!(
         r["result"]["structuredContent"]["codemode"]["run"]["calls"][0]["metadata_sends"],
         1
+    );
+    s.close().await;
+}
+
+/// p4-server-registry S8 (review R2): an in-code search counts what it left out in the session's record once, as a Host
+/// discovery does: the failing server under its code and the allowed tool that cannot be projected.
+#[tokio::test(start_paused = true)]
+async fn an_in_code_search_records_what_it_left_out() {
+    let launch = scripted_by(|server, m| {
+        match (server, m["method"].as_str()) {
+        ("a", Some("tools/list")) => vec![tools_reply(
+            m,
+            &json!([tool("echo"), {"name": "bad", "inputSchema": {"type": "array"}}]),
+        )],
+        ("b", Some("tools/list")) => vec![
+            json!({"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32000, "message": "failing"}})
+                .to_string(),
+        ],
+        _ => vec![],
+    }
+    });
+    let reg = registration_of(&[("a", &["echo", "bad"]), ("b", &["echo"])]);
+    let (core, mut cores) = cores();
+    let mut s = session(Mode::G, Rev::Legacy, reg, launch, core).await;
+    s.settled().await;
+    s.start_call("run_code", json!({"code": "g"})).await;
+    let mut peer = cores.next().await;
+    peer.open().await;
+    peer.started().await;
+    let found = peer
+        .call(0, "__codemode__", "search_tools", json!({"query": "o"}))
+        .await;
+    let want =
+        json!({"items": [{"server_id": "a", "tool_id": "echo", "description": "echo tool"}]});
+    assert_eq!(found["result"]["structuredContent"], want, "{found}");
+    assert_eq!(
+        found["result"]["content"][0]["text"],
+        format!("{want}\nserver b unavailable: DownstreamError"),
+        "{found}"
+    );
+    peer.result(completed(
+        json!(0),
+        json!([]),
+        json!([call_entry(0, "response_received")]),
+    ))
+    .await;
+    let r = s.recv().await;
+    assert_eq!(
+        r["result"]["structuredContent"]["codemode"]["run"]["status"], "completed",
+        "{r}"
+    );
+    let record = s.record();
+    assert_eq!(
+        record.codes.downstream_error, 1,
+        "b's failing listing, once"
+    );
+    assert_eq!(
+        record.unexpressible_tools, 1,
+        "a's tool that cannot be projected, once"
     );
     s.close().await;
 }
@@ -1102,6 +1164,8 @@ async fn discovery_limits_are_equal_on_the_host_and_in_code() {
         launch,
     )
     .await;
+    // A search leaves out a link still starting (p4-server-registry S7).
+    s.settled().await;
     let host = result_of(&s.call("search_tools", json!({"query": "echo"})).await);
     assert_eq!(
         host["structuredContent"],
@@ -1132,6 +1196,7 @@ async fn discovery_limits_are_equal_on_the_host_and_in_code() {
     });
     let (launch, mut cores) = self::cores();
     let mut s = session(Mode::G, Rev::Legacy, registration(&["echo"]), big, launch).await;
+    s.settled().await;
     let host = result_of(&s.call("search_tools", json!({"query": "echo"})).await);
     let limit = &host["structuredContent"]["codemode"]["limit"];
     assert_eq!(limit["kind"], "downstream_receive_bytes");
@@ -1200,7 +1265,8 @@ async fn host_cancel_sends_cancel_user_and_waits_for_the_result() {
     s.close().await;
 }
 
-const SETTINGS: &str = r#"{"version":1,"profiles":{"cc-g":{"mode":"G","host":"claude-code","record":false}},"servers":[{"server_id":"synth","allow":["echo"]}]}"#;
+/// Mode G for claude-code, no records, the scripted synth registered with `echo` allowed.
+const SETTINGS: &str = r#"{"version":3,"hosts":{"claude-code":{"mode":"G"}},"record":false,"servers":{"synth":{"transport":"stdio","command":"synth","allow":["echo"]}}}"#;
 
 /// One server::run session in G with a scripted core; the test plays the Host on the returned pipes.
 fn served(
@@ -1226,10 +1292,11 @@ fn served_with(
     let (host_in, guard_in) = duplex(4 * MIB);
     let (guard_out, host_out) = duplex(4 * MIB);
     let task = tokio::spawn(async move {
-        let settings = Settings::parse(SETTINGS.as_bytes()).unwrap();
-        let profile = *settings.profile("cc-g").unwrap();
+        let config = select(SETTINGS, Some(Host::ClaudeCode), None)
+            .unwrap_or_else(|r| panic!("{}", r.line()));
+        let profile = config.profile();
         let (end, record, _) = server::run(
-            &settings,
+            Registration::from(config.registry(|_| None)),
             "cc-g",
             profile,
             HintResult::Unverified,
@@ -1478,10 +1545,7 @@ async fn the_backstop_ends_a_silent_core() {
 async fn the_run_keeps_ipc_version_and_frame_verdicts() {
     let (launch, mut cores) = cores();
     let registration = registration(&["echo"]);
-    let principal = Principal {
-        mode: Mode::G,
-        host: Some(Host::ClaudeCode),
-    };
+    let principal = Principal { mode: Mode::G };
     let env = Env {
         downstream: Arc::new(Downstream::new(
             registration.clone(),
@@ -1503,7 +1567,7 @@ async fn the_run_keeps_ipc_version_and_frame_verdicts() {
         ctl.clone(),
     ));
     let mut core = cores.next().await;
-    core.send(&json!({"type": "hello", "relay_version": 1, "ipc_version": 7}))
+    core.send(&json!({"type": "hello", "relay_version": 2, "ipc_version": 7}))
         .await;
     core.recv().await.unwrap();
     core.started().await;

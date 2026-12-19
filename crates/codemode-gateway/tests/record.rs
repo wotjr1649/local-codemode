@@ -115,7 +115,14 @@ fn version_validation() {
 fn revision_method_and_code_are_closed() {
     assert_eq!(Revision::from_negotiated("2026-07-28"), Revision::V20260728);
     assert_eq!(Revision::from_negotiated("2025-11-25"), Revision::V20251125);
-    for other in ["2025-06-18", "", "none", "SYNTH-CANARY-RPC"] {
+    for other in [
+        "2025-06-18",
+        "2025-03-26",
+        "2024-11-05",
+        "",
+        "none",
+        "SYNTH-CANARY-RPC",
+    ] {
         assert_eq!(Revision::from_negotiated(other), Revision::None);
     }
     assert_eq!(Method::from_name("tools/call"), Method::ToolsCall);
@@ -175,6 +182,18 @@ fn written_record_round_trips_with_exact_fields() {
     assert_eq!(base().host_revision, Revision::None);
     assert_eq!(base().methods, MethodCounts::default());
     assert_eq!(base().codes, CodeCounts::default());
+}
+
+#[test]
+fn an_older_downstream_revision_is_recorded_in_the_absent_form() {
+    // S7: a revision outside the two record values (an older stdio revision a link accepts) keeps the schema.
+    let t = TestRoot::new("record-older-revision");
+    let mut r = base();
+    r.synth_revision = Revision::from_negotiated("2025-06-18");
+    let p = write_at(&t.0, &r, at(7), 1).unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&fs::read(&p).unwrap()).unwrap();
+    assert_eq!(v["synth_revision"], "none");
+    assert_eq!(read(&p).unwrap().synth_revision, Revision::None);
 }
 
 #[test]

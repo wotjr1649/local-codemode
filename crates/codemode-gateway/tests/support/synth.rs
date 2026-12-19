@@ -1,10 +1,15 @@
-//! The copy of the built synth under target/gateway/test-roots/ that in-process Gateway tests launch and remove.
+//! The copy of the built synth under target/gateway/test-roots/ that in-process Gateway tests register by its absolute
+//! path, launch and remove (p4-server-registry S13).
+#![allow(dead_code)]
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use codemode_gateway::downstream::{Launch, SYNTH_EXE};
+use codemode_gateway::broker::Registration;
+use codemode_gateway::downstream::{Environment, Launch, SYNTH_EXE};
+use codemode_gateway::settings::Configuration;
+use serde_json::json;
 use tokio::process::Child;
 use tokio::time::{sleep, timeout};
 
@@ -35,9 +40,25 @@ impl Synth {
         }
     }
 
-    /// synth started by the Gateway as in serve.
+    /// The absolute path of this copy, as a registered `command`.
+    pub fn command(&self) -> String {
+        self.dir.join(SYNTH_EXE).to_str().unwrap().to_owned()
+    }
+
+    /// `synth` registered by the absolute path of this copy with the explicit `allow`: a version 3 file in this test
+    /// root, read by the real loader.
+    pub fn registration(&self, allow: &[&str]) -> Registration {
+        let file = json!({"version": 3, "servers": {"synth": {
+            "transport": "stdio", "command": self.command(), "allow": allow}}});
+        std::fs::write(self.dir.join("settings.json"), file.to_string()).unwrap();
+        let config =
+            Configuration::select(&self.dir, None, None).unwrap_or_else(|r| panic!("{}", r.line()));
+        Registration::from(config.registry(|_| None))
+    }
+
+    /// Every registered server started from its entry by the Gateway, as in serve.
     pub fn launch(&self) -> Launch {
-        Launch::Exe(self.dir.clone())
+        Launch::Registry(Environment::read(None))
     }
 
     /// Ends every synth child this test launched itself and counts those whose exit was not observed. The normal

@@ -13,7 +13,7 @@
       "from": "core",
       "json": {
         "type": "hello",
-        "relay_version": 1,
+        "relay_version": 2,
         "ipc_version": 2
       },
       "gateway": "accept"
@@ -23,7 +23,7 @@
       "run": true,
       "json": {
         "type": "run",
-        "relay_version": 1,
+        "relay_version": 2,
         "code": "// G echo (m2-run-code spec R1): calls the allowed synth/echo once; its result is the completion value.\ntools.call(\"synth\", \"echo\", { message: \"synthetic\" });\n",
         "announced": [
           {
@@ -40,7 +40,7 @@
       "gateway_side": "replaced",
       "written": {
         "type": "run",
-        "relay_version": 1,
+        "relay_version": 2,
         "code": "// G echo (m2-run-code spec R1): calls the allowed synth/echo once; its result is the completion value.\ntools.call(\"synth\", \"echo\", { message: \"synthetic\" });\n",
         "announced": [
           {
@@ -63,7 +63,7 @@
       "run": true,
       "json": {
         "type": "run",
-        "relay_version": 1,
+        "relay_version": 2,
         "code": {
           "$repeat": [
             "a",
@@ -80,7 +80,7 @@
       "run": true,
       "json": {
         "type": "run",
-        "relay_version": 1,
+        "relay_version": 2,
         "code": "1+1",
         "announced": [
           {

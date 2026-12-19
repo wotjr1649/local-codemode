@@ -1,6 +1,6 @@
 {
   "name": "initialize-identity-mismatch",
-  "purpose": "A 2025-11-25 initialize whose client name contradicts the profile Host is refused.",
+  "purpose": "A 2025-11-25 initialize whose client name differs from the profile Host is accepted: there is no client-name check.",
   "host_revision": "2025-11-25",
   "synth": {
     "kind": "normal"
@@ -40,9 +40,17 @@
       {
         "jsonrpc": "2.0",
         "id": 0,
-        "error": {
-          "code": -32602,
-          "message": "client identity does not match this Gateway profile"
+        "result": {
+          "protocolVersion": "2025-11-25",
+          "capabilities": {
+            "tools": {
+              "listChanged": false
+            }
+          },
+          "serverInfo": {
+            "name": "codemode-gateway",
+            "version": "0.1.0"
+          }
         }
       }
     ],
@@ -52,10 +60,10 @@
       "tools/call": 0,
       "notifications/cancelled": 0
     },
-    "synth_starts": 0,
+    "synth_starts": 1,
     "record": {
-      "host_revision": "none",
-      "synth_revision": "none",
+      "host_revision": "2025-11-25",
+      "synth_revision": "2026-07-28",
       "late_replies": 0,
       "unexpressible_tools": 0
     }

@@ -1,11 +1,15 @@
-//! R6 downstream connection: synth started on demand inside the Job, the rmcp client over the guarded pipes, the
-//! revision check, the closed latch and the authorized send API (R5). Nothing here restarts synth.
+//! R6 downstream: one link per effective server (p4-server-registry S7), each started in the background inside the
+//! Job, the rmcp client over the link's guarded pipes, the revision check, the link's latch and restarts, and the
+//! authorized send API (R5). A request's budget is one object that its scopes on every link share.
 
+use std::ffi::{OsStr, OsString};
 use std::future::Future;
 use std::io;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::task::Poll;
 use std::time::Duration;
 
 use rmcp::RoleClient;
@@ -19,23 +23,39 @@ use rmcp::service::{
 };
 use rmcp::transport::async_rw::AsyncRwTransport;
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::watch;
 use tokio::time::{Instant, sleep_until, timeout_at};
 
 use crate::broker::{Decision, Principal, Registration, Target, decide};
 pub use crate::guard::REQUEST_MESSAGES;
 use crate::guard::{
-    self, LINE_CAP, Receipt, Reply, RequestReceive, SendCounters, SynthClose, SynthState, Work,
+    self, Binding, Gate, LINE_CAP, Receipt, Reply, RequestBudget, RequestReceive, SendCounters,
+    SynthClose, SynthState, Work,
 };
 use crate::job::JobProvider;
 use crate::remote::{self, Connector, Report};
-use crate::root::is_link;
+use crate::settings::{Transport, Value};
 use crate::spawn::{self, Child};
 
 pub const SYNTH_EXE: &str = "codemode-synth-server.exe";
+
 pub const KILL_WAIT: Duration = Duration::from_secs(1);
-/// The two revisions this change supports; any other negotiated revision is refused.
+/// The Host side's two revisions; a stdio link accepts [`STDIO_REVISIONS`] and a remote link the first alone.
 pub const REVISIONS: [ProtocolVersion; 2] =
     [ProtocolVersion::V_2026_07_28, ProtocolVersion::V_2025_11_25];
+/// Every revision rmcp 3.13 defines, each accepted for a stdio link (S5): the older ones through the legacy adapter.
+/// Any other negotiated revision is a negotiation refusal.
+pub const STDIO_REVISIONS: [ProtocolVersion; 5] = [
+    ProtocolVersion::V_2026_07_28,
+    ProtocolVersion::V_2025_11_25,
+    ProtocolVersion::V_2025_06_18,
+    ProtocolVersion::V_2025_03_26,
+    ProtocolVersion::V_2024_11_05,
+];
+/// The bound of one link start, its spawn and negotiation together, charged to no request (S7).
+pub const START_BOUND: Duration = Duration::from_secs(30);
+/// Starts of one link per process (S7).
+pub const MAX_STARTS: u64 = 3;
 
 /// synth's stdout and stdin as the guard sees them.
 pub type Pipes = (
@@ -43,17 +63,41 @@ pub type Pipes = (
     Box<dyn AsyncWrite + Send + Unpin>,
 );
 
-/// How synth is started: the fixed executable, or in-memory pipes for in-process tests.
+/// Opens one connection's in-memory pipes for a server ID.
+pub type OpenPipes = dyn Fn(&str) -> io::Result<Pipes> + Send + Sync;
+
+/// How each link starts.
 pub enum Launch {
-    /// The directory holding the Gateway executable and `codemode-synth-server.exe`. A `learn` registration never
-    /// starts a child and never selects a connector with this launch: it ends as unavailable.
-    Exe(PathBuf),
-    /// The production remote connector (`learn.microsoft.com`). Only `main.rs` names it, and only for a `learn`
-    /// registration; nothing under `tests/` may.
-    Learn,
-    Pipes(Box<dyn Fn() -> io::Result<Pipes> + Send + Sync>),
-    /// A remote downstream over a caller-supplied connector, behind the same guard as the production one.
-    Remote(Connector),
+    /// Production: each effective server's registered entry (S5).
+    Registry(Environment),
+    /// In-memory pipes opened for the server ID given, for in-process tests.
+    Pipes(Box<OpenPipes>),
+    /// Each link's registered HTTP entry with the connector the test gives for its server ID in place of its dial,
+    /// behind the same guard, for in-process tests.
+    Remote(Box<dyn Fn(&str) -> Connector + Send + Sync>),
+}
+
+/// What a registered stdio start takes from the Gateway's own process (S5), read once at `serve` start.
+pub struct Environment {
+    system_root: Option<OsString>,
+    path: Option<OsString>,
+    cwd: Option<PathBuf>,
+    repository: Option<PathBuf>,
+    defaults: Vec<(&'static str, OsString)>,
+}
+
+impl Environment {
+    /// Reads `SystemRoot`, `PATH`, the working directory and the default variables of the Gateway's environment;
+    /// `repository` is the start's repository key (S3), if any.
+    pub fn read(repository: Option<String>) -> Self {
+        Self {
+            system_root: std::env::var_os("SystemRoot"),
+            path: std::env::var_os("PATH"),
+            cwd: std::env::current_dir().ok(),
+            repository: repository.map(PathBuf::from),
+            defaults: spawn::default_env(|name| std::env::var_os(name)),
+        }
+    }
 }
 
 /// A send refused or failed; `code` and `call_state` give the R8 values.
@@ -125,37 +169,91 @@ impl SendError {
     }
 }
 
-enum Conn {
+/// Where a link stands (S7).
+#[derive(Clone)]
+enum Phase {
+    /// Not started yet.
     Idle,
-    Ready(RunningService<RoleClient, ClientConfig>),
-    Closed,
+    Starting,
+    /// Connected: the peer and the connection generation it belongs to, until that connection's latch closes.
+    Ready(Peer<RoleClient>, u64),
+    /// A start that did not connect: `restart` whether a later request may start the link again, `error` what a
+    /// request that waited for that start ends in.
+    Failed {
+        restart: bool,
+        error: SendError,
+    },
 }
 
-/// The one downstream connection of the process.
-pub struct Downstream {
+/// One effective server's part of the downstream (S7): its connection's guard state, its child or peer, its latch,
+/// its starts.
+struct Link {
+    id: String,
+    /// The server's startup slot: its position in ID order.
+    kind: spawn::Kind,
+    remote: bool,
+    /// Every connection's guard state, the current one last: a restart adds a fresh one.
+    states: Mutex<Vec<Arc<SynthState>>>,
+    phase: watch::Sender<Phase>,
+    /// The current connection's client: replacing it ends the earlier connection.
+    client: Mutex<Option<RunningService<RoleClient, ClientConfig>>>,
+    starts: AtomicU64,
+    child: Mutex<Option<Child>>,
+    /// The published child's exit is still unconfirmed: raised together with the child's publication and cleared
+    /// only by that child's positive exit observation ([`settle_exit`]). The child leaving its slot, a closed
+    /// connection or a termination request never clears it.
+    exit_owed: AtomicBool,
+    /// An earlier child of this link was released with its exit unconfirmed: never cleared.
+    unsettled: AtomicBool,
+}
+
+impl Link {
+    /// The current connection's guard state.
+    fn state(&self) -> Arc<SynthState> {
+        self.states
+            .lock()
+            .unwrap()
+            .last()
+            .expect("a link has a state")
+            .clone()
+    }
+}
+
+/// What a link's background start needs from the downstream, shared with the start's task.
+struct Common {
     registration: Registration,
     principal: Principal,
     job: Arc<dyn JobProvider + Send + Sync>,
     job_in_place: bool,
     launch: Launch,
-    /// Set for a remote downstream: no Job and no child slot is involved in its start.
-    connector: Option<Connector>,
-    state: Arc<SynthState>,
-    starts: AtomicU64,
-    child: Arc<Mutex<Option<Child>>>,
-    /// A published normal child's exit is still unconfirmed: raised together with the child's publication and cleared
-    /// only by that child's positive exit observation ([`settle_exit`]). The child leaving its slot, a closed
-    /// connection or a termination request never clears it.
-    exit_owed: AtomicBool,
-    conn: tokio::sync::Mutex<Conn>,
-    revision: Mutex<Option<ProtocolVersion>>,
+    /// The order gate and Host attachment every link shares.
+    gate: Arc<Gate>,
+    /// Downstream messages per method, counted by every link's send boundary.
+    sent: Arc<SendCounters>,
+    /// Set by the shutdown stage: no link starts again.
+    shut: AtomicBool,
+    /// The revision negotiated by the first link that connected: the record's `synth_revision` (S7).
+    revision: OnceLock<ProtocolVersion>,
+}
+
+impl Common {
+    fn allowed(&self, target: &Target) -> bool {
+        decide(&self.registration, &self.principal, target) == Decision::Allow
+    }
+}
+
+/// The downstream of the process: one link per effective server and the per-session parts (the Job step, the core
+/// writer and reader fates, the Host attachment, the shutdown stage).
+pub struct Downstream {
+    common: Arc<Common>,
+    links: Vec<Arc<Link>>,
     /// The most recent core writer's fate (m3 R6): while it is not positively settled, no further core starts.
     /// One slot, replaced only by a start that was admitted, so a stuck writer never accumulates history.
     core_writer: Mutex<Option<Arc<WriterFate>>>,
     /// The most recent core stdout reader's slot: like the writer's, replaced only by an admitted start, and only once
     /// the earlier one was positively resolved.
     core_reader: Mutex<Option<Arc<ReaderFate>>>,
-    /// A unit-test stand-in for synth's child in the shutdown stage ([`StandIn`]).
+    /// A unit-test stand-in for a link's child in the shutdown stage ([`StandIn`]).
     #[cfg(test)]
     stand_in: Mutex<Option<Arc<StandIn>>>,
 }
@@ -340,9 +438,23 @@ impl WriterFate {
     }
 }
 
+/// Drives every future to its end together.
+async fn join_all<F: Future<Output = ()>>(futures: impl IntoIterator<Item = F>) {
+    let mut pending: Vec<Pin<Box<F>>> = futures.into_iter().map(Box::pin).collect();
+    std::future::poll_fn(|cx| {
+        pending.retain_mut(|f| f.as_mut().poll(cx).is_pending());
+        if pending.is_empty() {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
+}
+
 impl Downstream {
-    /// Runs the Job step (R6) through `job` before any child exists; without a Job synth is never started, and a
-    /// started child the Job does not hold is killed and never used.
+    /// Runs the Job step (R6) through `job` before any child exists; without a Job no child is ever started, and a
+    /// started child the Job does not hold is killed and never used. One link per effective server, none started yet.
     pub fn new(
         registration: Registration,
         principal: Principal,
@@ -350,31 +462,51 @@ impl Downstream {
         launch: Launch,
     ) -> Self {
         let job_in_place = job.contain_self().is_ok();
-        let connector = match &launch {
-            Launch::Remote(c) => Some(c.clone()),
-            Launch::Learn if registration.learn() => Some(Connector::learn()),
-            _ => None,
-        };
-        let state = if connector.is_some() {
-            SynthState::for_remote(principal)
-        } else {
-            SynthState::for_policy(registration.v2(), principal)
-        };
-        #[cfg(test)]
-        crate::guard::test_tap::publish(&state);
+        let gate = Arc::new(Gate::default());
+        let sent = Arc::new(SendCounters::default());
+        let links = registration
+            .registry()
+            .servers()
+            .iter()
+            .enumerate()
+            .map(|(position, server)| {
+                let remote = match &launch {
+                    Launch::Remote(_) => true,
+                    Launch::Pipes(_) => false,
+                    Launch::Registry(_) => matches!(server.transport, Transport::Http { .. }),
+                };
+                let state = SynthState::for_link(remote, principal, gate.clone(), sent.clone());
+                #[cfg(test)]
+                crate::guard::test_tap::publish(&state);
+                Arc::new(Link {
+                    id: server.id.clone(),
+                    kind: spawn::Kind::Server(
+                        spawn::Slot::new(position).expect("at most eight effective servers"),
+                    ),
+                    remote,
+                    states: Mutex::new(vec![state]),
+                    phase: watch::channel(Phase::Idle).0,
+                    client: Mutex::new(None),
+                    starts: AtomicU64::new(0),
+                    child: Mutex::new(None),
+                    exit_owed: AtomicBool::new(false),
+                    unsettled: AtomicBool::new(false),
+                })
+            })
+            .collect();
         Self {
-            registration,
-            principal,
-            job,
-            job_in_place,
-            launch,
-            connector,
-            state,
-            starts: AtomicU64::new(0),
-            child: Arc::new(Mutex::new(None)),
-            exit_owed: AtomicBool::new(false),
-            conn: tokio::sync::Mutex::new(Conn::Idle),
-            revision: Mutex::new(None),
+            common: Arc::new(Common {
+                registration,
+                principal,
+                job,
+                job_in_place,
+                launch,
+                gate,
+                sent,
+                shut: AtomicBool::new(false),
+                revision: OnceLock::new(),
+            }),
+            links,
             core_writer: Mutex::new(None),
             core_reader: Mutex::new(None),
             #[cfg(test)]
@@ -424,103 +556,179 @@ impl Downstream {
 
     /// The guard's retirement of `owner` for a decision the relay takes under the Host's order gate, at the instant a
     /// core frame completes: the same operation as [`RequestScope::abandon`] without taking the gate again. `held`
-    /// proves the caller holds this connection's gate; the wake ([`Self::wake_guard`]) follows its release.
+    /// proves the caller holds the downstream's gate; the wake ([`Self::wake_guard`]) follows its release.
     pub(crate) fn retire_owner(
         &self,
-        owner: &RequestReceive,
+        owner: &RequestBudget,
         held: &guard::Ordered<'_>,
     ) -> Option<&'static str> {
-        self.state.abandon_ordered(owner, held)
+        owner.abandon_ordered(held)
     }
 
-    /// Wakes the blocked downstream writer to look at its owner's authority again. Takes no gate.
+    /// Wakes every link's blocked downstream writer to look at its owner's authority again. Takes no gate.
     pub(crate) fn wake_guard(&self) {
-        self.state.revoke();
+        for link in &self.links {
+            link.state().revoke();
+        }
     }
 
+    /// Binds the shared gate, and every link's writer wake, to the Host guard.
     pub(crate) fn attach(&self, host: &guard::HostHandle) -> bool {
-        self.state.attach(host)
+        self.common.gate.attach(host) && self.links.iter().all(|link| link.state().listen())
     }
 
     /// The Job step's result.
     pub fn job_in_place(&self) -> bool {
-        self.job_in_place
+        self.common.job_in_place
     }
 
     /// Whether the Job of the Job step holds this child (the core's start check, m2-run-code R2).
     pub fn job_holds(&self, process: std::os::windows::io::RawHandle) -> bool {
-        self.job.holds(process)
+        self.common.job.holds(process)
     }
 
+    /// Every connection's guard state of every link.
+    fn states(&self) -> Vec<Arc<SynthState>> {
+        self.links
+            .iter()
+            .flat_map(|link| link.states.lock().unwrap().clone())
+            .collect()
+    }
+
+    /// Downstream messages per method over every connection of every link.
     pub fn counters(&self) -> &SendCounters {
-        &self.state.sent
+        &self.common.sent
     }
 
+    /// Link starts so far, over every link.
     pub fn synth_starts(&self) -> u64 {
-        self.starts.load(Ordering::Relaxed)
+        self.links
+            .iter()
+            .map(|link| link.starts.load(Ordering::SeqCst))
+            .sum()
     }
 
     pub fn late(&self) -> u64 {
-        self.state.late.load(Ordering::Relaxed)
+        self.states()
+            .iter()
+            .map(|state| state.late.load(Ordering::Relaxed))
+            .sum()
     }
 
+    /// The first link's current connection latch.
     pub fn closed(&self) -> Option<SynthClose> {
-        self.state.closed()
+        self.links.first().and_then(|link| link.state().closed())
     }
 
+    /// The revision negotiated by the first link that connected.
     pub fn negotiated(&self) -> Option<ProtocolVersion> {
-        self.revision.lock().unwrap().clone()
+        self.common.revision.get().cloned()
     }
 
-    /// Test only: the guard state, for observation and the test-only holds.
+    /// Whether the link of server `id` is starting now: a listing that does not wait leaves it out (S7).
+    pub fn starting(&self, id: &str) -> bool {
+        self.link(id)
+            .is_some_and(|link| matches!(*link.phase.borrow(), Phase::Starting))
+    }
+
+    /// Waits until no link is starting, each for at most [`START_BOUND`]: an H tools/list waits for every link still
+    /// starting, together, before its own deadline begins (S7).
+    pub async fn started(&self) {
+        join_all(self.links.iter().map(|link| {
+            let mut phase = link.phase.subscribe();
+            async move {
+                let starting = phase.wait_for(|p| !matches!(p, Phase::Starting));
+                let _ = timeout_at(Instant::now() + START_BOUND, starting).await;
+            }
+        }))
+        .await;
+    }
+
+    /// Test only: the first link's current guard state, for observation and the test-only holds.
     #[cfg(test)]
-    pub(crate) fn guard(&self) -> &Arc<SynthState> {
-        &self.state
+    pub(crate) fn guard(&self) -> Arc<SynthState> {
+        self.links.first().expect("a link").state()
     }
 
-    /// Starts a request's downstream accounting: its deadline, its message budget and its receive bytes.
+    fn link(&self, id: &str) -> Option<&Arc<Link>> {
+        self.links.iter().find(|link| link.id == id)
+    }
+
+    /// Starts a request's downstream accounting: its deadline, its message budget and its receive bytes, shared by
+    /// its scopes on every link.
     pub fn begin(&self, deadline: Instant) -> RequestScope<'_> {
         RequestScope {
             downstream: self,
-            receive: self.state.begin_request(deadline),
+            budget: self.common.gate.begin(deadline, None),
+            joined: Mutex::new(Vec::new()),
+            listed: Mutex::new(Vec::new()),
         }
     }
 
-    /// As [`Self::begin`] for the handler admitted under `ticket`: the scope binds to that admission alone.
+    /// As [`Self::begin`] for the handler admitted under `ticket`: the budget binds to that admission alone.
     pub fn begin_for(&self, deadline: Instant, ticket: u64) -> RequestScope<'_> {
         RequestScope {
             downstream: self,
-            receive: self.state.begin_request_for(deadline, ticket),
+            budget: self.common.gate.begin(deadline, Some(ticket)),
+            joined: Mutex::new(Vec::new()),
+            listed: Mutex::new(Vec::new()),
         }
     }
 
-    /// Whether the normal synth process obligations are resolved: the child this Downstream published has had its
-    /// exit confirmed (or none was published) and no startup child stays in the synth slot. Read it after a
-    /// shutdown; repeated shutdowns never turn an unresolved result into a resolved one. It says nothing about the
-    /// session, the core or the Host side.
-    pub fn exit_settled(&self) -> bool {
-        exit_settled(
-            self.exit_owed.load(Ordering::SeqCst),
-            spawn::occupied(spawn::Kind::Synth),
-        )
+    /// Starts every link in the background (S7, P4-17), charged to no request: at `serve` start, and before an H
+    /// tools/list waits for the links, so that a due restart is waited for before the listing's deadline begins.
+    pub fn start_all(&self) {
+        for link in &self.links {
+            self.try_start(link);
+        }
     }
 
-    /// Kills synth through its own child handle and waits at most [`KILL_WAIT`] for it.
+    /// Whether every link's child obligations are resolved: each child a link published has had its exit confirmed
+    /// (or none was published) and no startup child stays in a server slot. Read it after a shutdown; repeated
+    /// shutdowns never turn an unresolved result into a resolved one. It says nothing about the session, the core or
+    /// the Host side.
+    pub fn exit_settled(&self) -> bool {
+        self.links.iter().all(|link| {
+            exit_settled(
+                link.exit_owed.load(Ordering::SeqCst) || link.unsettled.load(Ordering::SeqCst),
+                spawn::occupied(link.kind),
+            )
+        })
+    }
+
+    /// Kills every link's child through its own handle and waits at most [`KILL_WAIT`] for them.
     pub async fn shutdown(&self) {
         self.shutdown_until(Instant::now() + KILL_WAIT * 2).await;
     }
 
-    /// [`Self::shutdown`] inside one absolute stage end. The terminations are requested whatever time is left; each
-    /// observation takes at most its own limit and never more than what is left of `until`, so a stage whose time is
-    /// gone requests and observes nothing (expired time is not extended). A request alone is not an exit: a startup
-    /// child still unconfirmed stays in its slot, which keeps its kind refused.
+    /// [`Self::shutdown`] inside one absolute stage end. Every link's latch closes and every child's termination is
+    /// requested at once, its Job closed with it, whatever time is left; each exit observation takes at most its own
+    /// limit and never more than what is left of `until`, so a stage whose time is gone requests and observes nothing
+    /// (expired time is not extended). A request alone is not an exit: a startup child still unconfirmed stays in its
+    /// slot, which keeps its server's starts refused.
     pub async fn shutdown_until(&self, until: Instant) {
-        self.state.close(SynthClose::Shutdown);
-        let child = self.child.lock().unwrap().take();
-        if let Some(mut child) = child {
-            child.start_kill();
-            settle_exit(&self.exit_owed, child.wait(), until).await;
+        self.common.shut.store(true, Ordering::SeqCst);
+        for link in &self.links {
+            link.state().close(SynthClose::Shutdown);
         }
+        let mut children: Vec<(&Link, Child)> = self
+            .links
+            .iter()
+            .filter_map(|link| {
+                let child = link.child.lock().unwrap().take();
+                child.map(|child| (&**link, child))
+            })
+            .collect();
+        for (_, child) in &mut children {
+            child.start_kill();
+            child.close_job();
+        }
+        join_all(
+            children
+                .iter_mut()
+                .map(|(link, child)| settle_exit(&link.exit_owed, child.wait(), until)),
+        )
+        .await;
         #[cfg(test)]
         {
             let stand_in = self
@@ -543,213 +751,411 @@ impl Downstream {
         spawn::reap(KILL_WAIT.min(until.saturating_duration_since(Instant::now())));
     }
 
-    fn allowed(&self, target: &Target) -> bool {
-        decide(&self.registration, &self.principal, target) == Decision::Allow
-    }
-
-    /// The connected peer and the connection generation it belongs to, starting synth on first use (once per
-    /// process).
-    async fn peer(
-        &self,
-        owner: &Arc<RequestReceive>,
-    ) -> Result<(Peer<RoleClient>, u64), SendError> {
-        let mut conn = self.conn.lock().await;
-        if self.state.closed().is_some() {
-            *conn = Conn::Closed;
+    /// Starts `link` in the background when the rules allow (S7): the downstream is not shut down, the server is
+    /// allowed, a child has its Job, the link is idle or closed and restartable (an exit, a failed start or the start
+    /// bound; never a violation or a negotiation refusal), and it started fewer than [`MAX_STARTS`] times. True when
+    /// this call started it.
+    fn try_start(&self, link: &Arc<Link>) -> bool {
+        let common = &self.common;
+        if common.shut.load(Ordering::SeqCst)
+            || (!link.remote && !common.job_in_place)
+            || !common.allowed(&Target::Server(link.id.clone()))
+        {
+            return false;
         }
-        match &*conn {
-            Conn::Ready(client) => return Ok((client.peer().clone(), self.state.generation())),
-            Conn::Closed => return Err(SendError::Unavailable),
-            Conn::Idle if !self.job_in_place && self.connector.is_none() => {
-                return Err(SendError::Unavailable);
-            }
-            Conn::Idle => {}
-        }
-        // Latched before the attempt: a failed start is never retried.
-        *conn = Conn::Closed;
-        let client = self.start(owner).await?;
-        let peer = client.peer().clone();
-        *conn = Conn::Ready(client);
-        Ok((peer, self.state.generation()))
-    }
-
-    async fn start(
-        &self,
-        owner: &Arc<RequestReceive>,
-    ) -> Result<RunningService<RoleClient, ClientConfig>, SendError> {
-        let deadline = owner.deadline();
-        self.starts.fetch_add(1, Ordering::Relaxed);
-        self.state.set_negotiator(owner);
-        let (from_synth, to_synth) = {
-            let permitted = || {
-                owner.owner_live()
-                    && !owner.tripped()
-                    && Instant::now() < deadline
-                    && self.state.closed().is_none()
-                    && !self.state.invalidated.load(Ordering::Acquire)
-                    && self.allowed(&Target::Server(
-                        self.registration.downstream_id().to_owned(),
-                    ))
+        let started = link.phase.send_if_modified(|phase| {
+            let restartable = match phase {
+                Phase::Idle => true,
+                Phase::Starting => false,
+                Phase::Ready(..) => link.state().closed() == Some(SynthClose::Exited),
+                Phase::Failed { restart, .. } => *restart,
             };
-            let boundary = spawn::Boundary {
-                order: &owner.order,
-                valid: &permitted,
-            };
-            self.spawn_checked(&boundary).map_err(|_| {
-                self.state.close(SynthClose::Exited);
-                SendError::Unavailable
-            })?
-        };
-        let child = self.child.clone();
-        let mut closed = self.state.watch_closed();
-        tokio::spawn(async move {
-            let _ = closed.wait_for(Option::is_some).await;
-            if let Some(c) = child.lock().unwrap().as_mut() {
-                c.start_kill();
+            let go = restartable && link.starts.load(Ordering::SeqCst) < MAX_STARTS;
+            if go {
+                link.starts.fetch_add(1, Ordering::SeqCst);
+                *phase = Phase::Starting;
             }
+            go
         });
-        let pipes = guard::spawn_synth_guard(self.state.clone(), from_synth, to_synth);
-        let transport = AsyncRwTransport::new_client(pipes.rmcp_input, pipes.rmcp_output)
-            .with_max_line_length(LINE_CAP);
-        let info = ClientConfig::new(
-            ClientCapabilities::default(),
-            Implementation::new("codemode-gateway", env!("CARGO_PKG_VERSION")),
-        );
-        let remote = self.connector.is_some();
-        // A remote downstream never falls back: Discover with the one revision, never `initialize`.
-        let lifecycle = if remote {
-            ClientLifecycleMode::Discover {
-                preferred_versions: vec![ProtocolVersion::V_2026_07_28],
-            }
-        } else {
-            ClientLifecycleMode::Auto {
-                preferred_versions: vec![ProtocolVersion::V_2026_07_28],
-                legacy_version: Some(ProtocolVersion::V_2025_11_25),
-            }
-        };
-        let fail = |e: SendError| {
-            self.state.close(SynthClose::Negotiation);
-            e
-        };
-        // The refused second discover closed the binding as `Negotiation` before any error reached the SDK.
-        let refused = || remote && self.state.closed() == Some(SynthClose::Negotiation);
-        let client =
-            match timeout_at(deadline, info.serve_with_lifecycle(transport, lifecycle)).await {
-                Err(_) => return Err(fail(SendError::Timeout { dispatched: false })),
-                Ok(Err(_)) if refused() => return Err(fail(SendError::Protocol)),
-                Ok(Err(ClientInitializeError::NoCompatibleProtocolVersion { .. })) => {
-                    return Err(fail(SendError::Protocol));
+        if started {
+            tokio::spawn(start(common.clone(), link.clone()));
+        }
+        started
+    }
+
+    /// The connected peer of `link` with its connection's state, waiting within the request's own deadline for a
+    /// start in progress, or starting the link once when it is idle or closed and restartable (S7). A request that
+    /// waited for a start that did not connect ends in that start's error; one that finds the link closed for good,
+    /// or its starts spent, is unavailable. Nothing is re-sent on a new connection.
+    async fn ready(
+        &self,
+        link: &Arc<Link>,
+        budget: &RequestBudget,
+    ) -> Result<(Arc<SynthState>, Peer<RoleClient>, u64), SendError> {
+        if closed_for(link, budget) {
+            return Err(SendError::Unavailable);
+        }
+        let mut phase = link.phase.subscribe();
+        let mut moved = budget.watch_moved();
+        let mut waited = false;
+        loop {
+            let current = phase.borrow_and_update().clone();
+            let state = link.state();
+            match current {
+                Phase::Ready(peer, generation) if state.closed().is_none() => {
+                    return Ok((state, peer, generation));
                 }
-                // Any reply that is not a modern discover result (another revision, -32022, -32020, another
-                // JSON-RPC error, a legacy answer) is a protocol answer; a lost connection is not.
-                Ok(Err(
-                    ClientInitializeError::JsonRpcError(_)
-                    | ClientInitializeError::ExpectedInitResult(_),
-                )) if remote => return Err(fail(SendError::Protocol)),
-                Ok(Err(_)) => return Err(fail(SendError::Unavailable)),
-                Ok(Ok(client)) => client,
-            };
-        let revision = client
-            .peer()
-            .peer_info()
-            .map(|i| i.protocol_version.clone());
-        let supported = |r: &ProtocolVersion| {
-            if remote {
-                *r == ProtocolVersion::V_2026_07_28
-            } else {
-                REVISIONS.contains(r)
+                Phase::Starting => {}
+                Phase::Failed { error, .. } if waited => return Err(error),
+                _ if !waited
+                    && budget.owner_live()
+                    && !budget.tripped()
+                    && self.try_start(link) => {}
+                _ => return Err(SendError::Unavailable),
             }
-        };
-        match revision {
-            Some(r) if supported(&r) => *self.revision.lock().unwrap() = Some(r),
-            _ => return Err(fail(SendError::Protocol)),
+            waited = true;
+            tokio::select! {
+                changed = phase.changed() => if changed.is_err() {
+                    return Err(SendError::Unavailable);
+                },
+                _ = moved.changed() => if !budget.owner_live() {
+                    return Err(SendError::Unavailable);
+                },
+                () = sleep_until(budget.deadline()) => return Err(SendError::Timeout { dispatched: false }),
+            }
         }
-        client
-            .peer()
-            .set_response_cache_config(ClientCacheConfig::disabled())
-            .await;
-        // A closed connection also ends the client, which drops the sends still queued inside it.
-        let service = client.cancellation_token();
-        let mut closed = self.state.watch_closed();
-        tokio::spawn(async move {
-            let _ = closed.wait_for(Option::is_some).await;
-            service.cancel();
-        });
-        Ok(client)
     }
 
     #[cfg(test)]
     fn spawn(&self) -> io::Result<Pipes> {
-        self.spawn_checked(&spawn::Boundary {
-            order: &Mutex::new(()),
-            valid: &|| true,
-        })
-    }
-    fn spawn_checked(&self, boundary: &spawn::Boundary<'_>) -> io::Result<Pipes> {
-        if let Some(connector) = &self.connector {
-            // The same gate and validity check as a child, with nothing to start but the in-process peer.
-            let report: Arc<dyn Report> = self.state.clone();
-            return boundary
-                .enter(|| remote::spawn(report, connector.clone()))
-                .ok_or(io::ErrorKind::PermissionDenied.into());
-        }
-        let dir = match &self.launch {
-            Launch::Pipes(open) => {
-                return boundary
-                    .enter(open)
-                    .ok_or(io::ErrorKind::PermissionDenied)?;
-            }
-            Launch::Exe(_) if self.registration.learn() => {
-                return Err(io::ErrorKind::Unsupported.into());
-            }
-            Launch::Exe(dir) => dir,
-            Launch::Remote(_) | Launch::Learn => return Err(io::ErrorKind::Unsupported.into()),
-        };
-        let exe = dir.join(SYNTH_EXE);
-        let meta = std::fs::symlink_metadata(&exe)?;
-        if is_link(&meta) || !meta.is_file() {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        let system_root = std::env::var_os("SystemRoot");
-        let spec = spawn::Spec {
-            exe: &exe,
-            args: &[],
-            cwd: dir,
-            system_root: system_root.as_deref(),
-            kill_on_drop: true,
-        };
-        // Created suspended and resumed only when the Job holds it; a refused child is ended before it runs.
-        let spawn::Spawned {
-            child,
-            stdin,
-            stdout,
-        } = spawn::start_bound(spawn::Kind::Synth, &spec, |h| self.job.holds(h), boundary)
-            .map_err(|failure| match failure {
-                spawn::Failure::Job | spawn::Failure::Resume => {
-                    io::Error::from(io::ErrorKind::PermissionDenied)
-                }
-                spawn::Failure::Failed => io::Error::from(io::ErrorKind::Other),
-            })?;
-        {
-            let mut slot = self.child.lock().unwrap();
-            self.exit_owed.store(true, Ordering::SeqCst);
-            *slot = Some(child);
-        }
-        Ok((Box::new(stdout), Box::new(stdin)))
+        let link = self.links.first().expect("a link");
+        open(
+            &self.common,
+            link,
+            &link.state(),
+            &spawn::Boundary {
+                order: &Mutex::new(()),
+                valid: &|| true,
+            },
+        )
     }
 }
 
-/// One request's downstream budget hooks: the deadline, messages counted at the guard's send boundary and receive
-/// accounting.
+/// Whether a connection of `link` closed after the request of `budget` joined it: the link stays unavailable for the
+/// rest of that request, with nothing sent; only a later request starts it again (S7).
+fn closed_for(link: &Link, budget: &RequestBudget) -> bool {
+    let states = link.states.lock().unwrap().clone();
+    states
+        .iter()
+        .any(|state| state.closed().is_some() && budget.joined(state))
+}
+
+/// One background start of `link` (S7): an earlier child ends with its Job first, then one spawn and negotiation
+/// within [`START_BOUND`], charged to no request; every request waiting for the link sees the outcome.
+async fn start(common: Arc<Common>, link: Arc<Link>) {
+    let deadline = Instant::now() + START_BOUND;
+    // A restart needs the earlier child's exit confirmed or its Job closed: its Job is closed here, and its exit
+    // observed for a bounded time.
+    let earlier = link.child.lock().unwrap().take();
+    if let Some(mut child) = earlier {
+        child.start_kill();
+        child.close_job();
+        settle_exit(&link.exit_owed, child.wait(), Instant::now() + KILL_WAIT).await;
+        if link.exit_owed.load(Ordering::SeqCst) {
+            link.unsettled.store(true, Ordering::SeqCst);
+        }
+    }
+    // A connection that never opened is used as it is; a closed one is replaced by a fresh guard state.
+    let state = {
+        let mut states = link.states.lock().unwrap();
+        let current = states.last().expect("a link has a state").clone();
+        if current.closed().is_none() {
+            current
+        } else {
+            let fresh = SynthState::for_link(
+                link.remote,
+                common.principal,
+                common.gate.clone(),
+                common.sent.clone(),
+            );
+            #[cfg(test)]
+            crate::guard::test_tap::publish(&fresh);
+            states.push(fresh.clone());
+            fresh
+        }
+    };
+    let phase = match connect(&common, &link, &state, deadline).await {
+        Ok(client) => {
+            let peer = client.peer().clone();
+            *link.client.lock().unwrap() = Some(client);
+            Phase::Ready(peer, state.generation())
+        }
+        Err((restart, error)) => Phase::Failed { restart, error },
+    };
+    link.phase.send_replace(phase);
+}
+
+/// One connection of `link` on `state`, negotiated by `deadline`. Its own scope owns the SDK's untagged negotiation
+/// messages, charged to no request (S7). `Err` carries whether the link may start again and the error a waiting
+/// request ends in.
+async fn connect(
+    common: &Common,
+    link: &Arc<Link>,
+    state: &Arc<SynthState>,
+    deadline: Instant,
+) -> Result<RunningService<RoleClient, ClientConfig>, (bool, SendError)> {
+    let owner = state.join(&common.gate.unbound(deadline));
+    state.set_negotiator(&owner);
+    let connected = negotiate(common, link, state, deadline).await;
+    if connected.is_ok() {
+        // It stays the negotiator, so a startup line the SDK queued last is still owned, but no longer takes the
+        // connection's later messages.
+        state.idle(&owner);
+    } else {
+        state.end_request(&owner);
+    }
+    connected
+}
+
+async fn negotiate(
+    common: &Common,
+    link: &Arc<Link>,
+    state: &Arc<SynthState>,
+    deadline: Instant,
+) -> Result<RunningService<RoleClient, ClientConfig>, (bool, SendError)> {
+    let (from_synth, to_synth) = {
+        let permitted = || {
+            !common.shut.load(Ordering::SeqCst)
+                && Instant::now() < deadline
+                && state.closed().is_none()
+                && common.allowed(&Target::Server(link.id.clone()))
+        };
+        let boundary = spawn::Boundary {
+            order: common.gate.order(),
+            valid: &permitted,
+        };
+        open(common, link, state, &boundary).map_err(|_| {
+            state.close(SynthClose::Exited);
+            (true, SendError::Unavailable)
+        })?
+    };
+    // A closed connection ends this connection's child and its Job; a later restart has already ended an earlier one.
+    let watched = (link.clone(), state.clone());
+    let mut closed = state.watch_closed();
+    tokio::spawn(async move {
+        let _ = closed.wait_for(Option::is_some).await;
+        let (link, state) = watched;
+        if Arc::ptr_eq(&link.state(), &state)
+            && let Some(c) = link.child.lock().unwrap().as_mut()
+        {
+            c.start_kill();
+            c.close_job();
+        }
+    });
+    let pipes = guard::spawn_synth_guard(state.clone(), from_synth, to_synth);
+    let transport = AsyncRwTransport::new_client(pipes.rmcp_input, pipes.rmcp_output)
+        .with_max_line_length(LINE_CAP);
+    let info = ClientConfig::new(
+        ClientCapabilities::default(),
+        Implementation::new("codemode-gateway", env!("CARGO_PKG_VERSION")),
+    );
+    let remote = link.remote;
+    // A remote link never falls back: Discover with the one revision, never `initialize`.
+    let lifecycle = if remote {
+        ClientLifecycleMode::Discover {
+            preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+        }
+    } else {
+        ClientLifecycleMode::Auto {
+            preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+            legacy_version: Some(ProtocolVersion::V_2025_11_25),
+        }
+    };
+    // A negotiation refusal closes the link for the process.
+    let refusal = |e: SendError| {
+        state.close(SynthClose::Negotiation);
+        (false, e)
+    };
+    // The refused second discover closed the binding as `Negotiation` before any error reached the SDK.
+    let refused = || remote && state.closed() == Some(SynthClose::Negotiation);
+    let client = match timeout_at(deadline, info.serve_with_lifecycle(transport, lifecycle)).await {
+        Err(_) => {
+            state.close(SynthClose::Negotiation);
+            return Err((true, SendError::Timeout { dispatched: false }));
+        }
+        Ok(Err(_)) if refused() => return Err(refusal(SendError::Protocol)),
+        Ok(Err(ClientInitializeError::NoCompatibleProtocolVersion { .. })) => {
+            return Err(refusal(SendError::Protocol));
+        }
+        // Any reply that is not a modern discover result (another revision, -32022, -32020, another JSON-RPC error,
+        // a legacy answer) is a protocol answer; a lost connection is not.
+        Ok(Err(
+            ClientInitializeError::JsonRpcError(_) | ClientInitializeError::ExpectedInitResult(_),
+        )) if remote => return Err(refusal(SendError::Protocol)),
+        // An exit may start again; any other failure the negotiation met is a refusal.
+        Ok(Err(_)) => {
+            let exited = state.closed() == Some(SynthClose::Exited);
+            state.close(SynthClose::Negotiation);
+            return Err((exited, SendError::Unavailable));
+        }
+        Ok(Ok(client)) => client,
+    };
+    let revision = client
+        .peer()
+        .peer_info()
+        .map(|i| i.protocol_version.clone());
+    let supported = |r: &ProtocolVersion| {
+        if remote {
+            *r == ProtocolVersion::V_2026_07_28
+        } else {
+            STDIO_REVISIONS.contains(r)
+        }
+    };
+    match revision {
+        Some(r) if supported(&r) => {
+            let _ = common.revision.set(r);
+        }
+        _ => return Err(refusal(SendError::Protocol)),
+    }
+    client
+        .peer()
+        .set_response_cache_config(ClientCacheConfig::disabled())
+        .await;
+    // A closed connection also ends the client, which drops the sends still queued inside it.
+    let service = client.cancellation_token();
+    let mut closed = state.watch_closed();
+    tokio::spawn(async move {
+        let _ = closed.wait_for(Option::is_some).await;
+        service.cancel();
+    });
+    Ok(client)
+}
+
+/// Opens one connection's pipes inside `boundary`: a test seam, or the registered entry (S5).
+fn open(
+    common: &Common,
+    link: &Link,
+    state: &Arc<SynthState>,
+    boundary: &spawn::Boundary<'_>,
+) -> io::Result<Pipes> {
+    if let Launch::Pipes(open) = &common.launch {
+        return boundary
+            .enter(|| open(&link.id))
+            .ok_or(io::ErrorKind::PermissionDenied)?;
+    }
+    let entry = common
+        .registration
+        .registry()
+        .get(&link.id)
+        .filter(|entry| !entry.unresolved)
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    let (env, command, args, declared) = match (&common.launch, &entry.transport) {
+        (_, Transport::Http { url, headers }) => {
+            // The registered endpoint (S6); the same gate and validity check as a child, with nothing to start but
+            // the in-process peer.
+            let endpoint =
+                Arc::new(remote::Endpoint::new(url, headers).ok_or(io::ErrorKind::InvalidInput)?);
+            let connector = match &common.launch {
+                Launch::Remote(connect) => connect(&link.id),
+                _ => Connector::to(endpoint.clone()),
+            };
+            let report: Arc<dyn Report> = state.clone();
+            return boundary
+                .enter(|| remote::spawn(report, endpoint, connector))
+                .ok_or(io::ErrorKind::PermissionDenied.into());
+        }
+        (
+            Launch::Registry(env),
+            Transport::Stdio {
+                command,
+                args,
+                env: declared,
+            },
+        ) => (env, command, args, declared),
+        // The remote seam serves HTTP entries only.
+        _ => return Err(io::ErrorKind::InvalidInput.into()),
+    };
+    let exe = spawn::resolve(
+        command,
+        env.path.as_deref(),
+        env.cwd.as_deref(),
+        env.repository.as_deref(),
+    )
+    .ok_or(io::ErrorKind::NotFound)?;
+    let cwd = exe.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let vars: Vec<(&str, &OsStr)> = env
+        .defaults
+        .iter()
+        .map(|(name, value)| (*name, value.as_os_str()))
+        .chain(declared.iter().filter_map(|(name, value)| match value {
+            Value::Literal(secret) => Some((name.as_str(), OsStr::new(secret.expose()))),
+            Value::Ref(_) => None,
+        }))
+        .collect();
+    let spec = spawn::Spec {
+        exe: &exe,
+        args: &args,
+        cwd,
+        system_root: env.system_root.as_deref(),
+        env: &vars,
+        kill_on_drop: true,
+    };
+    // Created suspended and resumed only when the Job holds it; a refused child is ended before it runs.
+    let spawn::Spawned {
+        child,
+        stdin,
+        stdout,
+    } = spawn::start_bound(link.kind, &spec, |h| common.job.holds(h), boundary).map_err(
+        |failure| match failure {
+            spawn::Failure::Job | spawn::Failure::Resume => {
+                io::Error::from(io::ErrorKind::PermissionDenied)
+            }
+            spawn::Failure::Failed => io::Error::from(io::ErrorKind::Other),
+        },
+    )?;
+    {
+        let mut slot = link.child.lock().unwrap();
+        link.exit_owed.store(true, Ordering::SeqCst);
+        *slot = Some(child);
+    }
+    Ok((Box::new(stdout), Box::new(stdin)))
+}
+
+/// One request's downstream budget hooks: the deadline, messages counted at each link's send boundary and receive
+/// accounting, one budget shared by the request's scope on every link it uses (S7).
 pub struct RequestScope<'a> {
     downstream: &'a Downstream,
-    receive: Arc<RequestReceive>,
+    budget: Arc<RequestBudget>,
+    /// This request's scope on each link connection it used, joined on first use.
+    joined: Mutex<Vec<(Arc<SynthState>, Arc<RequestReceive>)>>,
+    /// The connections this request listed tools on since its last discovery's binding was taken ([`Self::binding`]).
+    listed: Mutex<Binding>,
 }
 
 impl Drop for RequestScope<'_> {
     fn drop(&mut self) {
-        self.downstream.state.end_request(&self.receive);
+        let joined = std::mem::take(
+            self.joined
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        if joined.is_empty() {
+            let _gate = self.budget.order.lock().unwrap();
+            self.budget.end();
+        }
+        for (state, receive) in joined {
+            state.end_request(&receive);
+        }
     }
+}
+
+/// One request's scope on one ready link connection, for one operation.
+struct On {
+    state: Arc<SynthState>,
+    receive: Arc<RequestReceive>,
+    peer: Peer<RoleClient>,
+    generation: u64,
 }
 
 /// The one operation a decision was issued for. Dropping it, however its consumer ended, retires exactly that
@@ -767,50 +1173,60 @@ impl Drop for Token<'_> {
 }
 
 impl RequestScope<'_> {
-    pub(crate) fn owner(&self) -> &Arc<RequestReceive> {
-        &self.receive
+    pub(crate) fn owner(&self) -> &Arc<RequestBudget> {
+        &self.budget
     }
 
     pub fn deadline(&self) -> Instant {
-        self.receive.deadline()
+        self.budget.deadline()
     }
 
     /// Only shortens the deadline (m2-run-code R8).
     pub fn narrow(&self, deadline: Instant) {
-        self.receive.narrow(deadline);
+        self.budget.narrow(deadline);
         // A blocked writer looks again at its horizon.
-        self.downstream.state.revoke();
+        self.downstream.wake_guard();
     }
 
     /// Whether the receive cap ended a send (as opposed to the message budget).
     pub fn over_receive_cap(&self) -> bool {
-        self.receive.over_cap()
+        self.budget.over_cap()
     }
 
-    /// Downstream messages sent in this scope at the send boundary, negotiation and cancellations included.
+    /// Downstream messages sent for this request at every link's send boundary, cancellations included.
     pub fn sent(&self) -> u32 {
-        self.receive.messages()
+        self.budget.messages()
     }
 
-    /// The guard's raw evidence of a complete reply to this scope's most recent send, independent of SDK decoding.
+    /// The guard's raw evidence of a complete reply to this request's most recent send, on the link it used last,
+    /// independent of SDK decoding.
     pub fn reply(&self) -> Option<Reply> {
-        self.receive.reply()
+        self.joined
+            .lock()
+            .unwrap()
+            .last()
+            .and_then(|(_, receive)| receive.reply())
     }
 
     /// The Host cancelled this request: its R8 `call_state` from the guard's raw evidence ([`SynthState::abandon`]).
     pub fn abandon(&self) -> &'static str {
-        self.downstream.state.abandon(&self.receive)
+        let state = {
+            let held = guard::Ordered::take(&self.budget.order);
+            self.budget.abandon_ordered(&held)
+        };
+        self.budget.wake_writers();
+        state.unwrap_or(crate::result::NOT_DISPATCHED)
     }
 
-    /// Bytes received from synth while this scope was active.
+    /// Bytes received for this request on every link.
     pub fn received(&self) -> u64 {
-        self.receive.bytes.load(Ordering::Relaxed)
+        self.budget.bytes.load(Ordering::Relaxed)
     }
 
     /// Makes `call` the relay call this scope serves. The receipt returned is bound to the next tools/call sent for
     /// it and outlives the call's future: an abandoned call keeps what the guard accepted.
     pub fn relay(&self, call: u64) -> Arc<Receipt> {
-        self.receive.bind_relay(call)
+        self.budget.bind_relay(call)
     }
 
     /// One downstream tools/list; needs `Target::Server` allowed. The SDK cache is disabled, so this always sends.
@@ -820,36 +1236,45 @@ impl RequestScope<'_> {
         target: &Target,
         params: Option<PaginatedRequestParams>,
     ) -> Result<ListToolsResult, SendError> {
-        let ds = self.downstream;
-        if !matches!(target, Target::Server(_)) || !ds.allowed(target) {
+        let Target::Server(id) = target else {
+            return Err(SendError::Denied);
+        };
+        if !self.downstream.common.allowed(target) {
             return Err(SendError::Denied);
         }
         let mut params = params.unwrap_or_default();
         let work = Work::List {
             cursor: params.cursor.clone(),
         };
-        let (peer, generation) = self.prepare(1).await?;
-        let (receipt, token) = self.issue(work, generation)?;
-        self.tag(&mut params.meta, token.op);
-        self.race(&receipt, false, peer.list_tools(Some(params)))
+        let on = self.prepare(id, 1).await?;
+        // The discovery that reads this page takes its metadata from this connection: part of its binding (S8).
+        {
+            let mut listed = self.listed.lock().unwrap();
+            if !listed.iter().any(|s| s.as_ptr() == Arc::as_ptr(&on.state)) {
+                listed.push(Arc::downgrade(&on.state));
+            }
+        }
+        let (receipt, token) = self.issue(&on, work)?;
+        self.tag(&on, &mut params.meta, token.op);
+        self.race(&on, &receipt, false, on.peer.list_tools(Some(params)))
             .await
     }
 
-    /// One downstream tools/call through rmcp's variant-preserving call; needs `Target::Tool` allowed for this name
-    /// and these exact arguments. The decision names the tool and the normalized arguments.
+    /// One downstream tools/call through rmcp's variant-preserving call; needs `Target::Tool` allowed for this name.
+    /// The decision names the tool and the normalized arguments.
     pub async fn call_tool(
         &self,
         target: &Target,
         params: CallToolRequestParams,
     ) -> Result<CallToolResponse, SendError> {
+        let Target::Tool(id, tool) = target else {
+            return Err(SendError::Denied);
+        };
         let ds = self.downstream;
-        let named = matches!(target, Target::Tool(_, tool) if *tool == params.name);
-        if !named
-            || !ds.registration.allows_call(
-                &ds.principal,
-                target,
-                params.arguments.as_ref().unwrap_or(&Default::default()),
-            )
+        // An HTTP link carries only a tool name of the S6 grammar: any other is the same denial, nothing is sent and
+        // the link stays open. The peer's admission stays the last line.
+        let http = ds.link(id).is_some_and(|link| link.remote);
+        if *tool != params.name || !ds.common.allowed(target) || (http && !remote::tool_name(tool))
         {
             return Err(SendError::Denied);
         }
@@ -861,35 +1286,35 @@ impl RequestScope<'_> {
             arguments: serde_json::Value::Object(params.arguments.clone().unwrap_or_default()),
         };
         // The call and its possible cancellation.
-        let (peer, generation) = self.prepare(2).await?;
-        let (receipt, token) = self.issue(work, generation)?;
-        self.tag(&mut params.meta, token.op);
-        self.race(&receipt, true, peer.call_tool_once(params)).await
+        let on = self.prepare(id, 2).await?;
+        let (receipt, token) = self.issue(&on, work)?;
+        self.tag(&on, &mut params.meta, token.op);
+        self.race(&on, &receipt, true, on.peer.call_tool_once(params))
+            .await
     }
 
     /// Issues the single-use decision for the one message the SDK is about to queue. The token retires exactly this
     /// operation's decision when it is dropped, however the operation ends.
-    fn issue(&self, work: Work, generation: u64) -> Result<(Arc<Receipt>, Token<'_>), SendError> {
-        self.downstream
-            .state
-            .issue(&self.receive, work, generation)
+    fn issue<'o>(&self, on: &'o On, work: Work) -> Result<(Arc<Receipt>, Token<'o>), SendError> {
+        on.state
+            .issue(&on.receive, work, on.generation)
             .map(|(receipt, op)| {
                 (
                     receipt,
                     Token {
-                        state: &self.downstream.state,
-                        owner: &self.receive,
+                        state: &on.state,
+                        owner: &on.receive,
                         op,
                     },
                 )
             })
             .ok_or_else(|| {
-                if self.receive.over_cap() || self.receive.over_budget() {
+                if self.budget.over_cap() || self.budget.over_budget() {
                     SendError::ResourceLimit {
                         dispatched: false,
                         received: false,
                     }
-                } else if self.receive.refused() {
+                } else if self.budget.refused() {
                     SendError::Denied
                 } else {
                     SendError::Unavailable
@@ -897,45 +1322,105 @@ impl RequestScope<'_> {
             })
     }
 
-    /// Binds the request to this scope and to this one operation before the SDK can queue it; the send boundary
-    /// removes both tags.
-    fn tag(&self, meta: &mut Option<RequestMetaObject>, op: u64) {
-        let serial = self.receive.serial();
+    /// Binds the request to its scope on the link and to this one operation before the SDK can queue it; the send
+    /// boundary removes both tags.
+    fn tag(&self, on: &On, meta: &mut Option<RequestMetaObject>, op: u64) {
         let meta = &mut meta.get_or_insert_default().0;
-        meta.insert(guard::SCOPE_KEY.into(), serial.into());
+        meta.insert(guard::SCOPE_KEY.into(), on.receive.serial().into());
         meta.insert(guard::OP_KEY.into(), op.into());
     }
 
-    pub(crate) fn invalidate(&self) {
-        let _gate = self.receive.order.lock().unwrap();
-        self.downstream
-            .state
-            .invalidated
-            .store(true, Ordering::Release);
-        self.receive.stamp(Instant::now());
-        self.receive.list_changed.store(true, Ordering::Release);
-        drop(_gate);
-        self.downstream.state.revoke();
+    /// Whether the link of server `id` is starting now (S7).
+    pub fn starting(&self, id: &str) -> bool {
+        self.downstream.starting(id)
     }
 
-    async fn prepare(&self, need: u32) -> Result<(Peer<RoleClient>, u64), SendError> {
-        if self.downstream.state.invalidated.load(Ordering::Acquire)
-            || self.receive.list_changed.load(Ordering::Acquire)
+    /// Whether the link of server `id` is connected and open now: a search lists only such a link (S7).
+    pub fn open(&self, id: &str) -> bool {
+        self.downstream.link(id).is_some_and(|link| {
+            matches!(*link.phase.borrow(), Phase::Ready(..)) && link.state().closed().is_none()
+        })
+    }
+
+    /// Whether a connection of server `id`'s link closed after this request joined it (S7): a listing across servers
+    /// leaves that server out (S8).
+    pub fn lost(&self, id: &str) -> bool {
+        self.downstream
+            .link(id)
+            .is_some_and(|link| closed_for(link, &self.budget))
+    }
+
+    /// A listing across servers has built its result (S8): a connection lost while it listed is its server's loss
+    /// alone, which the listing leaves out ([`Self::lost`]), and leaves the binding; a loss from here on, before the
+    /// result's first byte, replaces the whole result.
+    pub(crate) fn listing_built(&self) {
+        self.listed.lock().unwrap().retain(|state| {
+            state
+                .upgrade()
+                .is_some_and(|state| state.closed().is_none())
+        });
+    }
+
+    /// The binding of the discovery this request just built (S8): the connections it listed tools on, taken, so that
+    /// a later discovery of the same request (a run's) starts with none and is never tied to another's links.
+    pub(crate) fn binding(&self) -> Binding {
+        std::mem::take(&mut *self.listed.lock().unwrap())
+    }
+
+    /// Starts the link of server `id` in the background when this request may start it, as a request's own wait
+    /// would ([`Downstream::ready`]), and waits for nothing: a search leaves the server out meanwhile (S7).
+    pub fn start_if_due(&self, id: &str) {
+        let ds = self.downstream;
+        if let Some(link) = ds.link(id)
+            && !closed_for(link, &self.budget)
+            && self.budget.owner_live()
+            && !self.budget.tripped()
         {
+            ds.try_start(link);
+        }
+    }
+
+    /// The request's scope on the ready link of server `id`, starting or waiting for the link within the request's
+    /// own deadline (S7).
+    async fn prepare(&self, id: &str, need: u32) -> Result<On, SendError> {
+        if self.budget.list_changed.load(Ordering::Acquire) {
             return Err(SendError::Unavailable);
         }
         if Instant::now() >= self.deadline() {
             return Err(SendError::Timeout { dispatched: false });
         }
-        let (peer, generation) = self.downstream.peer(&self.receive).await?;
+        let ds = self.downstream;
+        let link = ds.link(id).ok_or(SendError::Unavailable)?;
+        let (state, peer, generation) = ds.ready(link, &self.budget).await?;
+        let receive = self.join(&state);
         // The send boundary enforces the budget; this only skips a send it would withhold.
-        if self.receive.room() < need {
+        if self.budget.room() < need {
             return Err(SendError::ResourceLimit {
                 dispatched: false,
                 received: false,
             });
         }
-        Ok((peer, generation))
+        Ok(On {
+            state,
+            receive,
+            peer,
+            generation,
+        })
+    }
+
+    /// This request's scope on the connection of `state`, joined on its first use.
+    fn join(&self, state: &Arc<SynthState>) -> Arc<RequestReceive> {
+        let mut joined = self.joined.lock().unwrap();
+        // The link used last stays last: [`Self::reply`] reads it.
+        if let Some(at) = joined.iter().position(|(s, _)| Arc::ptr_eq(s, state)) {
+            let entry = joined.remove(at);
+            let receive = entry.1.clone();
+            joined.push(entry);
+            return receive;
+        }
+        let receive = state.join(&self.budget);
+        joined.push((state.clone(), receive.clone()));
+        receive
     }
 
     /// A call ended by a deadline or limit after send start owes one cancellation while the connection is open. The
@@ -943,22 +1428,23 @@ impl RequestScope<'_> {
     /// best-effort cancel on drop is then a duplicate that boundary withholds. Nothing here enqueues a cancel.
     async fn race<T>(
         &self,
+        on: &On,
         receipt: &Receipt,
         call: bool,
         work: impl Future<Output = Result<T, ServiceError>>,
     ) -> Result<T, SendError> {
         let result = tokio::select! {
             biased;
-            _ = self.receive.wait_tripped() => Err(if self.receive.list_changed.load(Ordering::Relaxed) {
+            _ = self.budget.wait_tripped() => Err(if self.budget.list_changed.load(Ordering::Relaxed) {
                 SendError::MetadataChanged { dispatched: true, received: false }
-            } else if self.receive.refused() {
+            } else if self.budget.refused() {
                 SendError::Denied
             } else {
                 SendError::ResourceLimit { dispatched: true, received: false }
             }),
             // The remote transport ended this one request with no reply; classify below maps it by the receipt. A scope
             // stops at its first failed request: the flag is never cleared, so a later request of it ends at once.
-            _ = self.receive.wait_failed() => Err(SendError::Closed),
+            _ = on.receive.wait_failed() => Err(SendError::Closed),
             _ = sleep_until(self.deadline()) => Err(SendError::Timeout { dispatched: true }),
             r = work => r.map_err(|e| match e {
                 ServiceError::McpError(e) => SendError::Rpc(e),
@@ -1005,7 +1491,6 @@ fn classify<T>(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
     use std::rc::Rc;
     use std::sync::atomic::Ordering as AtomicOrdering;
 
@@ -1013,25 +1498,53 @@ mod tests {
 
     use super::*;
     use crate::job::{FakeJob, UncontainedJob};
-    use crate::settings::{Host, Mode, ServerEntry, Settings};
+    use crate::settings::{Mode, Registry, ServerEntry};
     use crate::spawn::testing::{Fake, Observe, fixture, install};
-    use crate::spawn::{Failure, Kind, Spec, occupied, reap};
+    use crate::spawn::{Failure, Kind, Slot, Spec, occupied, reap};
 
-    fn downstream(job: Arc<dyn JobProvider + Send + Sync>, dir: PathBuf) -> Downstream {
+    /// The startup slot of the first effective server.
+    const FIRST: Kind = Kind::Server(Slot::new(0).expect("eight server slots"));
+
+    /// The test seam's environment: `SystemRoot` alone, no `PATH`, working directory or repository.
+    fn environment() -> Environment {
+        Environment {
+            system_root: std::env::var_os("SystemRoot"),
+            path: None,
+            cwd: None,
+            repository: None,
+            defaults: Vec::new(),
+        }
+    }
+
+    /// Registered stdio servers allowed `echo`, each started from the absolute `command` given.
+    fn registration(servers: &[(&str, &std::path::Path)]) -> Registration {
+        Registration::from(Registry::new(
+            servers
+                .iter()
+                .map(|(id, command)| ServerEntry {
+                    id: (*id).to_owned(),
+                    transport: Transport::Stdio {
+                        command: command.to_string_lossy().into_owned(),
+                        args: Vec::new(),
+                        env: Vec::new(),
+                    },
+                    allow: Some(["echo".to_owned()].into()),
+                    unresolved: false,
+                })
+                .collect(),
+        ))
+    }
+
+    /// The `synth` server registered by its absolute path.
+    fn downstream(
+        job: Arc<dyn JobProvider + Send + Sync>,
+        command: &std::path::Path,
+    ) -> Downstream {
         Downstream::new(
-            Registration::from_settings(&Settings {
-                profiles: BTreeMap::new(),
-                servers: vec![ServerEntry {
-                    server_id: "synth".into(),
-                    allow: vec!["echo".into()],
-                }],
-            }),
-            Principal {
-                mode: Mode::H,
-                host: Some(Host::Codex),
-            },
+            registration(&[("synth", command)]),
+            Principal { mode: Mode::H },
             job,
-            Launch::Exe(dir),
+            Launch::Registry(environment()),
         )
     }
 
@@ -1052,14 +1565,15 @@ mod tests {
     async fn the_synth_caller_keeps_an_unreaped_start_failure_in_its_slot() {
         let root = fixture("ds-synth-slot", r"exe\codemode-synth-server.exe");
         let dir = root.join("exe");
+        let cmd = dir.join(SYNTH_EXE);
         let fake = Rc::new(Fake::new(Observe::Never));
         let installed = install(fake.clone());
-        let uncontained = downstream(Arc::new(UncontainedJob), dir.clone());
+        let uncontained = downstream(Arc::new(UncontainedJob), &cmd);
         let kind = |d: &Downstream| d.spawn().err().map(|e| e.kind());
 
         assert_eq!(kind(&uncontained), Some(io::ErrorKind::PermissionDenied));
-        assert!(uncontained.child.lock().unwrap().is_none());
-        assert_eq!(occupied(Kind::Synth), Some(false));
+        assert!(uncontained.links[0].child.lock().unwrap().is_none());
+        assert_eq!(occupied(FIRST), Some(false));
         let wraps = fake.wraps();
         assert_eq!(
             kind(&uncontained),
@@ -1069,7 +1583,7 @@ mod tests {
         assert_eq!(fake.wraps(), wraps);
 
         // Through the Host path a fresh connection is refused by the slot: ServerUnavailable, not_dispatched.
-        let fresh = downstream(Arc::new(FakeJob(Ok(()))), dir.clone());
+        let fresh = downstream(Arc::new(FakeJob(Ok(()))), &cmd);
         let err = fresh
             .begin(Instant::now() + Duration::from_secs(5))
             .call_tool(
@@ -1086,18 +1600,18 @@ mod tests {
         assert_eq!((fresh.synth_starts(), fake.wraps()), (1, wraps));
 
         // Shutdown ends with the reap inside one total KILL_WAIT, whatever the slot count and a stalled wait.
-        let cmd = dir.join(SYNTH_EXE);
         let core = Spec {
             exe: &cmd,
             args: &[],
             cwd: cmd.parent().unwrap(),
             system_root: None,
+            env: &[],
             kill_on_drop: false,
         };
         let core_fail = crate::spawn::start(Kind::Core, &core, |_| false);
         assert_eq!(core_fail.err(), Some(Failure::Job));
         assert_eq!(
-            (occupied(Kind::Core), occupied(Kind::Synth)),
+            (occupied(Kind::Core), occupied(FIRST)),
             (Some(false), Some(false))
         );
         drop(installed);
@@ -1111,22 +1625,22 @@ mod tests {
             "{elapsed:?}"
         );
         assert_eq!(stall.terminates(), 2);
-        assert!((occupied(Kind::Core).is_some()) && occupied(Kind::Synth).is_some());
+        assert!((occupied(Kind::Core).is_some()) && occupied(FIRST).is_some());
         drop(installed);
         reap_for_real(Kind::Core);
-        reap_for_real(Kind::Synth);
+        reap_for_real(FIRST);
 
         // A caught unwind deposits the synth child, membership proven.
         let fake = Rc::new(Fake::new(Observe::Never));
         fake.panic_resume.store(true, AtomicOrdering::SeqCst);
         let installed = install(fake.clone());
-        let held = downstream(Arc::new(FakeJob(Ok(()))), dir);
+        let held = downstream(Arc::new(FakeJob(Ok(()))), &cmd);
         let caught =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| held.spawn().is_err()));
         assert!(caught.is_err());
-        assert_eq!((fake.terminates(), occupied(Kind::Synth)), (1, Some(true)));
+        assert_eq!((fake.terminates(), occupied(FIRST)), (1, Some(true)));
         drop(installed);
-        reap_for_real(Kind::Synth);
+        reap_for_real(FIRST);
     }
     /// B2-F4 and B2-F5 at the mapping: a limit or a metadata change keeps the exact operation's receipt in its state
     /// whatever its code, in every combination of start and acceptance; a lost list page stays a discovery error
@@ -1196,18 +1710,25 @@ mod tests {
     /// its unused decision.
     #[tokio::test]
     async fn controls_r1_f1_the_operation_token_retires_its_operation_on_drop() {
-        let ds = downstream(Arc::new(FakeJob(Ok(()))), PathBuf::new());
+        let ds = downstream(Arc::new(FakeJob(Ok(()))), &PathBuf::new());
         let scope = ds.begin(Instant::now() + Duration::from_secs(5));
         let work = Work::Call {
             name: "echo".to_owned(),
             arguments: serde_json::json!({}),
         };
-        let (_, token) = scope
-            .issue(work, ds.guard().generation())
+        let state = ds.guard();
+        let receive = scope.join(&state);
+        let (_, op) = state
+            .issue(&receive, work, state.generation())
             .expect("a decision");
-        assert_eq!(scope.receive.pending_op(), Some(token.op));
+        let token = Token {
+            state: &state,
+            owner: &receive,
+            op,
+        };
+        assert_eq!(receive.pending_op(), Some(token.op));
         drop(token);
-        assert_eq!(scope.receive.pending_op(), None, "retired by the drop");
+        assert_eq!(receive.pending_op(), None, "retired by the drop");
     }
 
     /// Q1-R1 controls: what one exit observation proves. Only the wait's own `Ok` inside the bound clears the
@@ -1303,14 +1824,14 @@ mod tests {
     /// unresolved obligation stays unresolved and a confirmed one stays confirmed.
     #[tokio::test(start_paused = true)]
     async fn repeated_shutdown_never_turns_an_unresolved_exit_into_a_resolved_one() {
-        let ds = downstream(Arc::new(FakeJob(Ok(()))), PathBuf::new());
+        let ds = downstream(Arc::new(FakeJob(Ok(()))), &PathBuf::new());
         assert!(ds.exit_settled(), "no child was ever published");
-        ds.exit_owed.store(true, Ordering::SeqCst);
+        ds.links[0].exit_owed.store(true, Ordering::SeqCst);
         for _ in 0..2 {
             ds.shutdown().await;
             assert!(!ds.exit_settled());
         }
-        ds.exit_owed.store(false, Ordering::SeqCst);
+        ds.links[0].exit_owed.store(false, Ordering::SeqCst);
         for _ in 0..2 {
             ds.shutdown().await;
             assert!(ds.exit_settled());
@@ -1337,37 +1858,45 @@ mod tests {
 
     use rmcp::model::{CallToolResult, DiscoverResult, ServerCapabilities, Tool};
 
-    use crate::broker::{Grant, Grants, LEARN_QUERY};
-    use crate::remote::testing::{Script, Server, answer, answer_error, scripted};
-    use crate::settings::{LEARN_ID, Profile};
+    use crate::remote::testing::{LEARN_URL, Script, Server, answer, answer_error, scripted};
+    use crate::settings::Secret;
+
+    const ENTRY_ID: &str = "learn";
 
     fn learn_downstream(script: Vec<Script>) -> (Downstream, Server) {
+        learn_downstream_with(
+            script,
+            Some(
+                ["microsoft_docs_search", "microsoft_docs_fetch"]
+                    .map(str::to_owned)
+                    .into(),
+            ),
+        )
+    }
+
+    /// The Learn entry with its `allow` as given (None: omitted).
+    fn learn_downstream_with(
+        script: Vec<Script>,
+        allow: Option<std::collections::BTreeSet<String>>,
+    ) -> (Downstream, Server) {
         let (connector, server) = scripted(script);
-        let mut grants = Grants::default();
-        for g in [
-            Grant::LearnSearch,
-            Grant::LearnFetchByte,
-            Grant::LearnFetchInt16,
-            Grant::LearnFetchUint16,
-        ] {
-            grants.insert(g);
-        }
-        let principal = Principal {
-            mode: Mode::H,
-            host: Some(Host::Codex),
-        };
-        let profile = Profile {
-            mode: Mode::H,
-            host: Some(Host::Codex),
-            record: false,
-        };
-        let registration = Registration::selected_for(LEARN_ID, "t", profile, grants);
+        let principal = Principal { mode: Mode::H };
+        // The Learn entry of S10, registered like any HTTP server; the connector stands in for its dial.
+        let registration = Registration::from(Registry::new(vec![ServerEntry {
+            id: ENTRY_ID.to_owned(),
+            transport: Transport::Http {
+                url: Secret::test(LEARN_URL),
+                headers: Vec::new(),
+            },
+            allow,
+            unresolved: false,
+        }]));
         // No Job is needed: the remote variant has no child.
         let ds = Downstream::new(
             registration,
             principal,
             Arc::new(UncontainedJob),
-            Launch::Remote(connector),
+            Launch::Remote(Box::new(move |_: &str| connector.clone())),
         );
         (ds, server)
     }
@@ -1399,7 +1928,7 @@ mod tests {
     }
 
     fn learn_server() -> Target {
-        Target::Server(LEARN_ID.into())
+        Target::Server(ENTRY_ID.into())
     }
 
     fn five_seconds() -> Instant {
@@ -1439,22 +1968,25 @@ mod tests {
             ["server/discover", "tools/list", "tools/list"]
         );
         assert_eq!(ds.synth_starts(), 1);
-        assert!(ds.child.lock().unwrap().is_none(), "no child slot is used");
+        assert!(
+            ds.links[0].child.lock().unwrap().is_none(),
+            "no child slot is used"
+        );
         assert_eq!(ds.closed(), None);
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_remote_call_goes_out_under_the_compiled_tuple_and_returns_the_result() {
+    async fn a_remote_call_goes_out_under_its_tool_name_and_returns_the_result() {
         let (ds, server) = learn_downstream(vec![
             discover_ok(),
             answer(serde_json::to_value(CallToolResult::success(vec![])).unwrap()),
         ]);
         let mut params = CallToolRequestParams::new("microsoft_docs_search".to_owned());
-        params.arguments = serde_json::json!({"query": LEARN_QUERY})
+        params.arguments = serde_json::json!({"query": "System.Byte.MaxValue Field"})
             .as_object()
             .cloned();
         let scope = ds.begin(five_seconds());
-        let target = Target::Tool(LEARN_ID.into(), "microsoft_docs_search".into());
+        let target = Target::Tool(ENTRY_ID.into(), "microsoft_docs_search".into());
         assert!(scope.call_tool(&target, params).await.is_ok());
         assert_eq!(methods(&server), ["server/discover", "tools/call"]);
         let last = String::from_utf8_lossy(&server.log.lock().unwrap()[1]).into_owned();
@@ -1462,17 +1994,35 @@ mod tests {
             last.contains("Mcp-Name: microsoft_docs_search\r\n"),
             "{last}"
         );
-        assert_eq!(scope.sent(), 2, "discover and the call, each charged once");
-        // An argument the Broker would refuse never gets near the connector.
-        let mut other = CallToolRequestParams::new("microsoft_docs_search".to_owned());
-        other.arguments = serde_json::json!({"query": "something else"})
-            .as_object()
-            .cloned();
         assert_eq!(
-            scope.call_tool(&target, other).await.unwrap_err(),
-            SendError::Denied
+            scope.sent(),
+            1,
+            "the call; the discover is charged to no request (S7)"
         );
         assert_eq!(server.dials.load(AtomicOrdering::SeqCst), 2);
+    }
+
+    /// S6 (review F2): for an HTTP link the Gateway checks the tool-name grammar before release. With `allow`
+    /// omitted, a name outside `[A-Za-z0-9_.-]{1,128}` is the same denial as an unknown or denied tool: nothing is
+    /// started or sent, and the link stays open for the next valid request.
+    #[tokio::test(start_paused = true)]
+    async fn an_http_tool_name_outside_the_grammar_is_denied_and_the_link_stays_open() {
+        let (ds, server) = learn_downstream_with(vec![discover_ok(), tools_ok()], None);
+        let scope = ds.begin(five_seconds());
+        for name in ["a b".to_owned(), String::new(), "a".repeat(129)] {
+            let target = Target::Tool(ENTRY_ID.into(), name.clone());
+            assert!(ds.common.allowed(&target), "{name:?}: allow omitted");
+            let denied = scope
+                .call_tool(&target, CallToolRequestParams::new(name.clone()))
+                .await;
+            assert_eq!(denied.unwrap_err(), SendError::Denied, "{name:?}");
+        }
+        assert_eq!(scope.sent(), 0, "nothing was sent");
+        assert!(server.log.lock().unwrap().is_empty(), "nothing was started");
+        let listed = scope.list_tools(&learn_server(), None).await.unwrap();
+        assert_eq!(listed.tools.len(), 2, "the link is open");
+        assert_eq!(methods(&server), ["server/discover", "tools/list"]);
+        assert_eq!(ds.closed(), None);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1592,6 +2142,48 @@ mod tests {
         assert_eq!(server.dials.load(AtomicOrdering::SeqCst), 3);
     }
 
+    /// S7 for an HTTP link: a start whose `server/discover` gets no reply is a failed start, which a later request
+    /// starts again; a start whose discover meets a violation closes the link for the process.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_discover_restarts_and_a_violating_one_does_not() {
+        let (ds, server) = learn_downstream(vec![Script::Refuse, discover_ok(), tools_ok()]);
+        let err = ds
+            .begin(five_seconds())
+            .list_tools(&learn_server(), None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code(), err.call_state()),
+            ("ServerUnavailable", "not_dispatched")
+        );
+        assert_eq!(ds.closed(), Some(SynthClose::Exited));
+        assert!(
+            ds.begin(five_seconds())
+                .list_tools(&learn_server(), None)
+                .await
+                .is_ok(),
+            "a later request starts the link again"
+        );
+        assert_eq!(ds.synth_starts(), 2);
+        assert_eq!(methods(&server), ["server/discover", "tools/list"]);
+
+        let redirect = Script::Reply(
+            b"HTTP/1.1 301 Moved Permanently\r\nLocation: /x\r\nContent-Length: 0\r\n\r\n".to_vec(),
+        );
+        let (ds, server) = learn_downstream(vec![redirect, discover_ok(), tools_ok()]);
+        for _ in 0..2 {
+            let err = ds
+                .begin(five_seconds())
+                .list_tools(&learn_server(), None)
+                .await
+                .unwrap_err();
+            assert_eq!(err, SendError::Unavailable);
+        }
+        assert_eq!(ds.closed(), Some(SynthClose::Transport));
+        assert_eq!(ds.synth_starts(), 1, "a violation never restarts");
+        assert_eq!(server.dials.load(AtomicOrdering::SeqCst), 1);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_reset_after_send_start_is_an_unknown_outcome_and_the_binding_stays_usable() {
         let (ds, server) = learn_downstream(vec![discover_ok(), Script::Close, tools_ok()]);
@@ -1709,63 +2301,6 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn the_production_connector_is_chosen_only_by_the_learn_launch() {
-        let reg = |learn: bool| {
-            let profile = Profile {
-                mode: Mode::H,
-                host: Some(Host::Codex),
-                record: false,
-            };
-            let mut grants = Grants::default();
-            grants.insert(Grant::LearnSearch);
-            grants.insert(Grant::EchoSynthetic);
-            if learn {
-                Registration::selected_for(LEARN_ID, "t", profile, grants)
-            } else {
-                Registration::selected("t", profile, grants)
-            }
-        };
-        let principal = Principal {
-            mode: Mode::H,
-            host: Some(Host::Codex),
-        };
-        let make = |r: Registration, launch: Launch| {
-            Downstream::new(r, principal, Arc::new(FakeJob(Ok(()))), launch)
-        };
-        // Selected, never started here: nothing connects until a request asks.
-        assert!(make(reg(true), Launch::Learn).connector.is_some());
-        assert!(
-            make(reg(false), Launch::Learn).connector.is_none(),
-            "the learn launch never selects the production connector for another server"
-        );
-        assert!(
-            make(reg(true), Launch::Exe(PathBuf::new()))
-                .connector
-                .is_none(),
-            "the ordinary launch never selects the production connector"
-        );
-        assert!(
-            make(reg(false), Launch::Exe(PathBuf::new()))
-                .connector
-                .is_none()
-        );
-        assert!(
-            make(
-                reg(true),
-                Launch::Pipes(Box::new(|| Err(io::ErrorKind::Unsupported.into())))
-            )
-            .connector
-            .is_none()
-        );
-        let (connector, _) = scripted(vec![]);
-        assert!(
-            make(reg(false), Launch::Remote(connector))
-                .connector
-                .is_some()
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
     async fn a_list_changed_notification_before_the_reply_ends_the_request_as_metadata_changed() {
         let changed =
             serde_json::json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"});
@@ -1780,5 +2315,538 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code(), "MetadataChanged", "{err:?}");
+    }
+
+    // ---- links, the shared budget and background start (p4-server-registry S5, S7, S11 D6) ----
+
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::sync::Notify;
+
+    /// What a scripted stdio peer does with a tools/list.
+    #[derive(Clone, Copy, PartialEq)]
+    enum OnList {
+        Tools,
+        /// A tools/list_changed notification, then the tools.
+        Changed,
+        /// A line that is not JSON: a framing violation.
+        Garbage,
+        /// The tools, then the end of its output: an exit.
+        Exit,
+        /// The tools with a description of 600 KiB: two such replies pass the request's 1 MiB.
+        Big,
+    }
+
+    /// A stdio peer over in-memory pipes: it refuses server/discover, answers initialize with `revision` (once `gate`,
+    /// if any, is released), tools/list as `on_list` says and tools/call with one text block. `seen` records every
+    /// method it received, in order.
+    fn stdio_peer(
+        revision: &'static str,
+        on_list: OnList,
+        gate: Option<Arc<Notify>>,
+        seen: Arc<Mutex<Vec<String>>>,
+    ) -> io::Result<Pipes> {
+        let (ours, theirs) = tokio::io::duplex(1 << 20);
+        tokio::spawn(async move {
+            let (r, mut w) = tokio::io::split(theirs);
+            let mut lines = BufReader::new(r).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let m: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let method = m["method"].as_str().unwrap_or_default().to_owned();
+                seen.lock().unwrap().push(method.clone());
+                let reply = |result: serde_json::Value| {
+                    serde_json::json!({"jsonrpc": "2.0", "id": m["id"], "result": result})
+                        .to_string()
+                };
+                let tools = reply(serde_json::json!({
+                    "tools": [{"name": "echo", "inputSchema": {"type": "object"}}]}));
+                let out = match method.as_str() {
+                    "server/discover" => vec![
+                        serde_json::json!({"jsonrpc": "2.0", "id": m["id"],
+                        "error": {"code": -32601, "message": "Method not found"}})
+                        .to_string(),
+                    ],
+                    "initialize" => {
+                        if let Some(gate) = &gate {
+                            gate.notified().await;
+                        }
+                        vec![reply(serde_json::json!({"protocolVersion": revision,
+                            "capabilities": {"tools": {}}, "serverInfo": {"name": "scripted", "version": "1"}}))]
+                    }
+                    "tools/list" => match on_list {
+                        OnList::Tools | OnList::Exit => vec![tools],
+                        OnList::Changed => vec![
+                            serde_json::json!({"jsonrpc": "2.0",
+                                "method": "notifications/tools/list_changed"})
+                            .to_string(),
+                            tools,
+                        ],
+                        OnList::Garbage => vec!["not json".to_owned()],
+                        OnList::Big => vec![reply(serde_json::json!({"tools": [{"name": "echo",
+                            "description": "d".repeat(600 * 1024),
+                            "inputSchema": {"type": "object"}}]}))],
+                    },
+                    "tools/call" => vec![reply(
+                        serde_json::json!({"content": [{"type": "text", "text": "echo"}]}),
+                    )],
+                    _ => Vec::new(),
+                };
+                for line in out {
+                    if w.write_all(format!("{line}\n").as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+                if on_list == OnList::Exit && method == "tools/list" {
+                    return;
+                }
+            }
+        });
+        let (r, w) = tokio::io::split(ours);
+        Ok((Box::new(r), Box::new(w)))
+    }
+
+    /// Stdio servers allowed `echo` behind the in-memory pipe seam, opened per server ID by `open`.
+    fn piped(
+        ids: &[&str],
+        open: impl Fn(&str) -> io::Result<Pipes> + Send + Sync + 'static,
+    ) -> Downstream {
+        let servers: Vec<(&str, &[&str])> = ids.iter().map(|id| (*id, &["echo"][..])).collect();
+        Downstream::new(
+            Registration::listed(&servers),
+            Principal { mode: Mode::H },
+            Arc::new(FakeJob(Ok(()))),
+            Launch::Pipes(Box::new(open)),
+        )
+    }
+
+    fn server(id: &str) -> Target {
+        Target::Server(id.into())
+    }
+
+    fn seen() -> Arc<Mutex<Vec<String>>> {
+        Arc::default()
+    }
+
+    /// S7: the request's 32 sends are one count over every link, and the first link to trip trips the request; a later
+    /// request lists the changed link again (S8).
+    #[tokio::test(start_paused = true)]
+    async fn two_links_share_one_budget() {
+        let log = seen();
+        let ds = piped(&["a", "b"], move |_| {
+            stdio_peer("2025-11-25", OnList::Tools, None, log.clone())
+        });
+        let scope = ds.begin(five_seconds());
+        for n in 0..REQUEST_MESSAGES {
+            let id = if n % 2 == 0 { "a" } else { "b" };
+            assert!(scope.list_tools(&server(id), None).await.is_ok(), "{n}");
+        }
+        assert_eq!(
+            (scope.sent(), scope.owner().room()),
+            (REQUEST_MESSAGES, 0),
+            "one shared count over both links, negotiation charged to no request"
+        );
+        for id in ["a", "b"] {
+            assert_eq!(
+                scope.list_tools(&server(id), None).await.unwrap_err(),
+                SendError::ResourceLimit {
+                    dispatched: false,
+                    received: false
+                },
+                "{id}"
+            );
+        }
+        assert_eq!(
+            ds.counters().tools_list.load(Ordering::Relaxed),
+            u64::from(REQUEST_MESSAGES)
+        );
+        assert_eq!(ds.synth_starts(), 2);
+        drop(scope);
+
+        let log = seen();
+        let ds = piped(&["a", "b"], move |id| {
+            let on_list = if id == "b" {
+                OnList::Changed
+            } else {
+                OnList::Tools
+            };
+            stdio_peer("2025-11-25", on_list, None, log.clone())
+        });
+        let scope = ds.begin(five_seconds());
+        assert!(scope.list_tools(&server("a"), None).await.is_ok());
+        let err = scope.list_tools(&server("b"), None).await.unwrap_err();
+        assert_eq!(err.code(), "MetadataChanged", "{err:?}");
+        assert_eq!(
+            scope.list_tools(&server("a"), None).await.unwrap_err(),
+            SendError::Unavailable,
+            "the first link to trip trips the request on every link"
+        );
+        drop(scope);
+        let later = ds.begin(five_seconds());
+        assert!(later.list_tools(&server("a"), None).await.is_ok());
+        assert_eq!(
+            later
+                .list_tools(&server("b"), None)
+                .await
+                .unwrap_err()
+                .code(),
+            "MetadataChanged",
+            "the changed link stays open and lists again (S8); this peer changes its tools on every listing"
+        );
+        drop(later);
+
+        // The receive cap is one count too: the byte over 1 MiB ends the request on whichever link it arrives.
+        let log = seen();
+        let ds = piped(&["a", "b"], move |_| {
+            stdio_peer("2025-11-25", OnList::Big, None, log.clone())
+        });
+        let scope = ds.begin(five_seconds());
+        assert!(scope.list_tools(&server("a"), None).await.is_ok());
+        assert!(!scope.over_receive_cap());
+        let err = scope.list_tools(&server("b"), None).await.unwrap_err();
+        assert_eq!(
+            err,
+            SendError::ResourceLimit {
+                dispatched: true,
+                received: false
+            }
+        );
+        assert!(scope.over_receive_cap());
+        assert!(
+            scope.list_tools(&server("a"), None).await.is_err(),
+            "the request is over on every link"
+        );
+        drop(scope);
+        for id in ["a", "b"] {
+            assert!(
+                ds.begin(five_seconds())
+                    .list_tools(&server(id), None)
+                    .await
+                    .is_ok(),
+                "{id}: both links keep working for a later request"
+            );
+        }
+    }
+
+    /// S7: a link refused at negotiation is closed for the process; the other link and its requests go on.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_link_latches_only_itself() {
+        let log = seen();
+        let ds = piped(&["a", "b"], move |id| {
+            let revision = if id == "a" {
+                "1999-01-01"
+            } else {
+                "2025-11-25"
+            };
+            stdio_peer(revision, OnList::Tools, None, log.clone())
+        });
+        for (n, first) in [(0, SendError::Protocol), (1, SendError::Unavailable)] {
+            let scope = ds.begin(five_seconds());
+            assert_eq!(
+                scope.list_tools(&server("a"), None).await.unwrap_err(),
+                first,
+                "{n}"
+            );
+            assert!(scope.list_tools(&server("b"), None).await.is_ok(), "{n}");
+        }
+        assert_eq!(ds.synth_starts(), 2, "the refused link never starts again");
+        assert_eq!(ds.links[0].state().closed(), Some(SynthClose::Negotiation));
+        assert_eq!(ds.links[1].state().closed(), None);
+    }
+
+    /// S7: shutdown asks every link's child to end at once, closing each Job, and confirms every exit inside the
+    /// stage. Two copies of the fixed synth, started in the background as registered servers.
+    #[tokio::test]
+    async fn shutdown_requests_every_link() {
+        let root = fixture("ds-shutdown-links", r"exe\codemode-synth-server.exe");
+        let cmd = root.join("exe").join(SYNTH_EXE);
+        let ds = Downstream::new(
+            registration(&[("a", &cmd), ("b", &cmd)]),
+            Principal { mode: Mode::H },
+            Arc::new(FakeJob(Ok(()))),
+            Launch::Registry(environment()),
+        );
+        ds.start_all();
+        let ready = || {
+            ds.links
+                .iter()
+                .all(|link| matches!(*link.phase.borrow(), Phase::Ready(..)))
+        };
+        for _ in 0..1000 {
+            if ready() {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+        assert!(ready(), "both links connected");
+        for link in &ds.links {
+            assert!(link.child.lock().unwrap().is_some(), "{}", link.id);
+        }
+        assert!(!ds.exit_settled(), "two children are running");
+        let begun = Instant::now();
+        ds.shutdown().await;
+        assert!(begun.elapsed() < KILL_WAIT * 2, "{:?}", begun.elapsed());
+        assert!(ds.exit_settled(), "every link's child exit was confirmed");
+        for link in &ds.links {
+            assert!(link.child.lock().unwrap().is_none(), "{}", link.id);
+            assert_eq!(
+                link.state().closed(),
+                Some(SynthClose::Shutdown),
+                "{}",
+                link.id
+            );
+        }
+        assert!(
+            ds.begin(five_seconds())
+                .list_tools(&server("a"), None)
+                .await
+                .is_err(),
+            "nothing starts after the shutdown"
+        );
+        assert_eq!(ds.synth_starts(), 2);
+    }
+
+    /// S7, P4-17: the start runs in the background, charged to no request; a request that needs the starting link
+    /// waits within its own deadline while the start goes on.
+    #[tokio::test(start_paused = true)]
+    async fn a_link_starts_in_the_background() {
+        let gate = Arc::new(Notify::new());
+        let log = seen();
+        let (held, kept) = (gate.clone(), log.clone());
+        let ds = piped(&["synth"], move |_| {
+            stdio_peer(
+                "2025-11-25",
+                OnList::Tools,
+                Some(held.clone()),
+                kept.clone(),
+            )
+        });
+        ds.start_all();
+        assert!(ds.starting("synth"));
+        assert_eq!(ds.synth_starts(), 1);
+        let early = ds.begin(Instant::now() + Duration::from_secs(1));
+        assert_eq!(
+            early.list_tools(&server("synth"), None).await.unwrap_err(),
+            SendError::Timeout { dispatched: false }
+        );
+        assert_eq!(early.sent(), 0, "the start is charged to no request");
+        drop(early);
+        assert!(ds.starting("synth"), "the start outlives the request");
+        gate.notify_one();
+        let scope = ds.begin(five_seconds());
+        assert!(scope.list_tools(&server("synth"), None).await.is_ok());
+        assert_eq!(scope.sent(), 1, "the request's own list alone");
+        assert!(!ds.starting("synth"));
+        assert_eq!(ds.synth_starts(), 1, "one start served both requests");
+        assert_eq!(ds.negotiated(), Some(ProtocolVersion::V_2025_11_25));
+        assert_eq!(
+            *log.lock().unwrap(),
+            [
+                "server/discover",
+                "initialize",
+                "notifications/initialized",
+                "tools/list"
+            ]
+        );
+    }
+
+    /// S7: a failed start and an exit close the link until a later request starts it again, at most three starts per
+    /// process; nothing is re-sent on the new connection.
+    #[tokio::test(start_paused = true)]
+    async fn a_link_starts_at_most_three_times() {
+        let opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = opens.clone();
+        let ds = piped(&["synth"], move |_| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Err(io::ErrorKind::Other.into())
+        });
+        for n in 1..=4u64 {
+            let err = ds
+                .begin(five_seconds())
+                .list_tools(&server("synth"), None)
+                .await
+                .unwrap_err();
+            assert_eq!(err, SendError::Unavailable, "{n}");
+            assert_eq!(ds.synth_starts(), n.min(MAX_STARTS), "{n}");
+        }
+        assert_eq!(opens.load(Ordering::SeqCst), 3, "never a fourth start");
+
+        // A start timeout: the first peer never answers initialize. The request waits within its own deadline, the
+        // start ends at its own bound, and a later request starts the link again.
+        let opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (counted, log, never) = (opens.clone(), seen(), Arc::new(Notify::new()));
+        let ds = piped(&["synth"], move |_| {
+            let first = counted.fetch_add(1, Ordering::SeqCst) == 0;
+            stdio_peer(
+                "2025-11-25",
+                OnList::Tools,
+                first.then(|| never.clone()),
+                log.clone(),
+            )
+        });
+        assert_eq!(
+            ds.begin(five_seconds())
+                .list_tools(&server("synth"), None)
+                .await
+                .unwrap_err(),
+            SendError::Timeout { dispatched: false }
+        );
+        sleep(START_BOUND).await;
+        assert!(!ds.starting("synth"), "the start ended at its bound");
+        assert_eq!(ds.closed(), Some(SynthClose::Negotiation));
+        assert!(
+            ds.begin(five_seconds())
+                .list_tools(&server("synth"), None)
+                .await
+                .is_ok(),
+            "a later request starts the timed-out link again"
+        );
+        assert_eq!((ds.synth_starts(), opens.load(Ordering::SeqCst)), (2, 2));
+
+        let log = seen();
+        let kept = log.clone();
+        let ds = piped(&["synth"], move |_| {
+            stdio_peer("2025-11-25", OnList::Exit, None, kept.clone())
+        });
+        assert!(
+            ds.begin(five_seconds())
+                .list_tools(&server("synth"), None)
+                .await
+                .is_ok()
+        );
+        for _ in 0..1000 {
+            if ds.closed().is_some() {
+                break;
+            }
+            sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(ds.closed(), Some(SynthClose::Exited));
+        assert!(
+            ds.begin(five_seconds())
+                .list_tools(&server("synth"), None)
+                .await
+                .is_ok(),
+            "a later request starts the exited link again"
+        );
+        assert_eq!(ds.synth_starts(), 2);
+        assert_eq!(
+            *log.lock().unwrap(),
+            [
+                "server/discover",
+                "initialize",
+                "notifications/initialized",
+                "tools/list",
+                "server/discover",
+                "initialize",
+                "notifications/initialized",
+                "tools/list"
+            ],
+            "the new connection carries only the later request"
+        );
+    }
+
+    /// S7: a violation or a negotiation refusal closes the link for the process; no later request starts it.
+    #[tokio::test(start_paused = true)]
+    async fn a_violation_never_restarts() {
+        let log = seen();
+        let ds = piped(&["synth"], move |_| {
+            stdio_peer("2025-11-25", OnList::Garbage, None, log.clone())
+        });
+        let err = ds
+            .begin(five_seconds())
+            .list_tools(&server("synth"), None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "ServerUnavailable", "{err:?}");
+        assert!(matches!(ds.closed(), Some(SynthClose::Framing(_))));
+        let log = seen();
+        let refused = piped(&["synth"], move |_| {
+            stdio_peer("1999-01-01", OnList::Tools, None, log.clone())
+        });
+        let err = refused
+            .begin(five_seconds())
+            .list_tools(&server("synth"), None)
+            .await
+            .unwrap_err();
+        assert_eq!(err, SendError::Protocol);
+        for ds in [&ds, &refused] {
+            let again = ds
+                .begin(five_seconds())
+                .list_tools(&server("synth"), None)
+                .await
+                .unwrap_err();
+            assert_eq!(again, SendError::Unavailable);
+            assert_eq!(ds.synth_starts(), 1, "never started again");
+        }
+    }
+
+    /// S5 revisions: a stdio link accepts every revision rmcp 3.13 defines; the older ones negotiate through the
+    /// legacy adapter and list and call, a field the reply lacks staying absent. Any other revision is ProtocolError
+    /// and closes the link.
+    #[tokio::test(start_paused = true)]
+    async fn older_stdio_revisions_negotiate() {
+        for revision in ["2025-06-18", "2025-03-26", "2024-11-05"] {
+            let log = seen();
+            let kept = log.clone();
+            let ds = piped(&["synth"], move |_| {
+                stdio_peer(revision, OnList::Tools, None, kept.clone())
+            });
+            let scope = ds.begin(five_seconds());
+            let listed = scope.list_tools(&server("synth"), None).await.unwrap();
+            assert_eq!(listed.tools.len(), 1, "{revision}");
+            let called = scope
+                .call_tool(
+                    &Target::Tool("synth".into(), "echo".into()),
+                    CallToolRequestParams::new("echo".to_owned()),
+                )
+                .await;
+            // The peer's tools/call result carries content alone (no structuredContent or resultType, which 2024-11-05
+            // does not define, and no isError) and its tool no outputSchema or title: each stays absent after the
+            // mapping.
+            let Ok(CallToolResponse::Complete(result)) = called else {
+                panic!("{revision}: {called:?}")
+            };
+            assert_eq!(
+                (
+                    &result.structured_content,
+                    result.is_error,
+                    &result.result_type
+                ),
+                (&None, None, &None),
+                "{revision}"
+            );
+            assert!(
+                listed.tools[0].output_schema.is_none() && listed.tools[0].title.is_none(),
+                "{revision}"
+            );
+            assert_eq!(
+                ds.negotiated().as_ref().map(ProtocolVersion::as_str),
+                Some(revision)
+            );
+            assert_eq!(
+                *log.lock().unwrap(),
+                [
+                    "server/discover",
+                    "initialize",
+                    "notifications/initialized",
+                    "tools/list",
+                    "tools/call"
+                ],
+                "{revision}"
+            );
+        }
+        let log = seen();
+        let ds = piped(&["synth"], move |_| {
+            stdio_peer("1999-01-01", OnList::Tools, None, log.clone())
+        });
+        let err = ds
+            .begin(five_seconds())
+            .list_tools(&server("synth"), None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code(), err.call_state()),
+            ("ProtocolError", "not_dispatched")
+        );
+        assert_eq!(ds.closed(), Some(SynthClose::Negotiation));
+        assert_eq!(ds.negotiated(), None);
     }
 }

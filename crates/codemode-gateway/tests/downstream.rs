@@ -1,19 +1,22 @@
 //! R6 downstream connection: Job gate, authorization before any start or send, send counters, revision checks,
-//! the disabled SDK list cache, the closed latch, request limits and late replies. Peers are test-local rmcp
-//! servers or scripted JSON-RPC peers over in-memory pipes; one test runs the built synth executable.
+//! the disabled SDK list cache, the closed latch and restarts, request limits and late replies. Peers are test-local
+//! rmcp servers or scripted JSON-RPC peers over in-memory pipes; the built synth executable is registered by its
+//! absolute path, and by its bare name over `PATH` in the built Gateway (p4-server-registry S5, S13).
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader as StdBufReader, Write};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use codemode_gateway::broker::{Principal, Registration, Target};
-use codemode_gateway::downstream::{Downstream, Launch, Pipes, SYNTH_EXE, SendError};
+use codemode_gateway::broker::{Principal, Target};
+use codemode_gateway::downstream::{Downstream, Environment, Launch, Pipes, SYNTH_EXE, SendError};
 use codemode_gateway::guard::{Reply, SynthClose};
 use codemode_gateway::job::{FakeJob, JobError, UncontainedJob};
-use codemode_gateway::settings::{Host, Mode, ServerEntry, Settings};
+use codemode_gateway::settings::Mode;
+use codemode_gateway::start::HINT_VAR;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ErrorCode,
     InputRequiredResult, JsonObject, ListToolsResult, PaginatedRequestParams, ProtocolVersion,
@@ -25,20 +28,21 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, duplex, split};
 use tokio::time::{Instant, sleep, timeout};
 
-fn registration(allow: &[&str]) -> Registration {
-    Registration::from_settings(&Settings {
-        profiles: BTreeMap::new(),
-        servers: vec![ServerEntry {
-            server_id: "synth".into(),
-            allow: allow.iter().map(|t| (*t).into()).collect(),
-        }],
-    })
-}
+#[path = "support/common.rs"]
+mod common;
+use common::registration;
+#[path = "support/private_root.rs"]
+mod private_root;
+use private_root::PrivateRoot;
+#[allow(dead_code)]
+#[path = "support/bounded.rs"]
+mod bounded;
+use bounded::ChildOwner;
+#[path = "support/install.rs"]
+mod install;
+use install::Install;
 
-const PRINCIPAL: Principal = Principal {
-    mode: Mode::H,
-    host: Some(Host::Codex),
-};
+const PRINCIPAL: Principal = Principal { mode: Mode::H };
 
 fn server() -> Target {
     Target::Server("synth".into())
@@ -61,7 +65,7 @@ fn pipes_launch(
     opened: Arc<AtomicU64>,
     serve: impl Fn(tokio::io::DuplexStream) + Send + Sync + 'static,
 ) -> Launch {
-    Launch::Pipes(Box::new(move || {
+    Launch::Pipes(Box::new(move |_: &str| {
         opened.fetch_add(1, Ordering::Relaxed);
         let (ours, theirs) = duplex(4 * 1024 * 1024);
         serve(theirs);
@@ -293,12 +297,11 @@ async fn modern_peer_no_cache_and_variants() {
     );
     let c = ds.counters();
     assert_eq!(c.tools_call.load(Ordering::Relaxed), 3);
-    // The scope's count is every message it sent, server/discover included.
-    assert_eq!(u64::from(scope.sent()), all_sent(&ds));
-    assert!(
-        c.other.load(Ordering::Relaxed) >= 1,
-        "server/discover counts as other"
-    );
+    // The scope's count is every message it sent; the negotiation (server/discover) belongs to the link's start,
+    // which is charged to no request (p4-server-registry S7).
+    let other = c.other.load(Ordering::Relaxed);
+    assert!(other >= 1, "server/discover counts as other");
+    assert_eq!(u64::from(scope.sent()), all_sent(&ds) - other);
     assert_eq!((ds.synth_starts(), opened.load(Ordering::Relaxed)), (1, 1));
 }
 
@@ -328,6 +331,8 @@ async fn legacy_peer_falls_back_to_2025_11_25() {
     ));
 }
 
+/// A revision outside every one rmcp 3.13 defines is a negotiation refusal that closes the link for the process (S5;
+/// the older defined revisions negotiate, `downstream.rs` `older_stdio_revisions_negotiate`).
 #[tokio::test]
 async fn other_revision_is_refused_and_latched() {
     let opened = Arc::new(AtomicU64::new(0));
@@ -337,7 +342,7 @@ async fn other_revision_is_refused_and_latched() {
         Arc::new(FakeJob(Ok(()))),
         pipes_launch(
             opened.clone(),
-            scripted("2025-06-18", |m| vec![tools_reply(m)]),
+            scripted("2024-10-07", |m| vec![tools_reply(m)]),
         ),
     );
     let scope = ds.begin(soon());
@@ -355,8 +360,9 @@ async fn other_revision_is_refused_and_latched() {
     assert_eq!((ds.synth_starts(), opened.load(Ordering::Relaxed)), (1, 1));
 }
 
+/// An exit closes the link until a later request starts it again (S7): nothing is re-sent on the new connection.
 #[tokio::test]
-async fn closed_connection_is_never_restarted() {
+async fn an_exited_connection_restarts_for_a_later_request() {
     let opened = Arc::new(AtomicU64::new(0));
     // The peer exits on its first tools/call.
     let ds = Downstream::new(
@@ -385,10 +391,16 @@ async fn closed_connection_is_never_restarted() {
     drop(scope);
     let scope = ds.begin(soon());
     assert_eq!(
-        scope.list_tools(&server(), None).await.unwrap_err(),
-        SendError::Unavailable
+        scope.list_tools(&server(), None).await.unwrap().tools.len(),
+        1
     );
-    assert_eq!((ds.synth_starts(), opened.load(Ordering::Relaxed)), (1, 1));
+    assert_eq!(ds.closed(), None);
+    assert_eq!((ds.synth_starts(), opened.load(Ordering::Relaxed)), (2, 2));
+    assert_eq!(
+        ds.counters().tools_call.load(Ordering::Relaxed),
+        1,
+        "no call is re-sent"
+    );
 }
 
 #[tokio::test]
@@ -687,7 +699,8 @@ async fn thirty_two_messages_per_request_cold_and_warm() {
         ),
     );
     let over = |e: SendError| (e.code(), e.call_state());
-    // Cold: negotiation (server/discover, initialize, notifications/initialized) is part of the 32.
+    // Cold: the negotiation (server/discover, initialize, notifications/initialized) belongs to the link's start, which
+    // is charged to no request (p4-server-registry S7), so 32 lists fit.
     let scope = ds.begin(soon());
     let mut lists = 0;
     let err = loop {
@@ -697,8 +710,10 @@ async fn thirty_two_messages_per_request_cold_and_warm() {
         }
     };
     assert_eq!(over(err), ("ResourceLimitExceeded", "not_dispatched"));
-    assert_eq!((scope.sent(), all_sent(&ds)), (32, 32));
-    assert_eq!(lists, 32 - ds.counters().other.load(Ordering::Relaxed));
+    let negotiation = ds.counters().other.load(Ordering::Relaxed);
+    assert_eq!(negotiation, 3);
+    assert_eq!((scope.sent(), all_sent(&ds)), (32, 32 + negotiation));
+    assert_eq!(lists, 32);
     drop(scope);
     // Warm: 32 lists, then the 33rd is refused without a send.
     let scope = ds.begin(soon());
@@ -707,7 +722,7 @@ async fn thirty_two_messages_per_request_cold_and_warm() {
     }
     let err = scope.list_tools(&server(), None).await.unwrap_err();
     assert_eq!(over(err), ("ResourceLimitExceeded", "not_dispatched"));
-    assert_eq!((scope.sent(), all_sent(&ds)), (32, 64));
+    assert_eq!((scope.sent(), all_sent(&ds)), (32, 64 + negotiation));
     drop(scope);
     ds.begin(soon()).list_tools(&server(), None).await.unwrap();
 }
@@ -773,7 +788,7 @@ async fn a_call_at_the_boundary_is_refused_and_a_timed_out_call_sends_its_cancel
 
 /// A legacy peer over pipes holding `buf` bytes that negotiates and then never reads again.
 fn stalled_launch(buf: usize, opened: Arc<AtomicU64>) -> Launch {
-    Launch::Pipes(Box::new(move || {
+    Launch::Pipes(Box::new(move |_: &str| {
         opened.fetch_add(1, Ordering::Relaxed);
         let (ours, theirs) = duplex(buf);
         tokio::spawn(async move {
@@ -922,8 +937,9 @@ async fn reply_evidence_is_per_send() {
 
 // ------------------------------------------------------------ real synth process
 
-/// target/gateway/test-roots/<case>/, a plain directory holding a copy of the built synth executable.
-fn test_root(case: &str) -> PathBuf {
+/// target/gateway/test-roots/<case>/, a plain directory holding a copy of the built synth executable, and `synth`
+/// registered by the copy's absolute path with `allow`.
+fn test_root(case: &str, allow: &[&str]) -> (PathBuf, codemode_gateway::broker::Registration) {
     let gateway = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/gateway");
     let built = gateway.join("x86_64-pc-windows-msvc/debug").join(SYNTH_EXE);
     assert!(
@@ -938,17 +954,20 @@ fn test_root(case: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     std::fs::copy(&built, root.join(SYNTH_EXE)).unwrap();
-    root
+    let command = root.join(SYNTH_EXE).to_str().unwrap().to_owned();
+    let registration =
+        common::registered(serde_json::json!({"synth": common::stdio(&command, Some(allow))}));
+    (root, registration)
 }
 
 #[tokio::test]
 async fn a_child_outside_the_job_is_killed_and_never_used() {
-    let dir = test_root("downstream-uncontained");
+    let (dir, registration) = test_root("downstream-uncontained", &["echo"]);
     let ds = Downstream::new(
-        registration(&["echo"]),
+        registration,
         PRINCIPAL,
         Arc::new(UncontainedJob),
-        Launch::Exe(dir.clone()),
+        Launch::Registry(Environment::read(None)),
     );
     assert!(ds.job_in_place());
     let err = ds
@@ -964,18 +983,23 @@ async fn a_child_outside_the_job_is_killed_and_never_used() {
     assert_eq!(ds.synth_starts(), 1);
     assert_eq!(ds.closed(), Some(SynthClose::Exited));
     let c = ds.counters();
-    let sent =
-        [&c.tools_list, &c.tools_call, &c.cancelled, &c.other].map(|a| a.load(Ordering::Relaxed));
-    assert_eq!(sent, [0; 4]);
-    // Latched: no second start.
-    assert_eq!(
-        ds.begin(soon())
-            .list_tools(&server(), None)
-            .await
-            .unwrap_err(),
-        SendError::Unavailable
-    );
-    assert_eq!(ds.synth_starts(), 1);
+    let sent = || {
+        [&c.tools_list, &c.tools_call, &c.cancelled, &c.other].map(|a| a.load(Ordering::Relaxed))
+    };
+    assert_eq!(sent(), [0; 4]);
+    // A failed start may start again for a later request, at most three starts per process (S7); every child is
+    // refused before it runs, and nothing is ever sent.
+    for starts in [2, 3, 3] {
+        assert_eq!(
+            ds.begin(soon())
+                .list_tools(&server(), None)
+                .await
+                .unwrap_err(),
+            SendError::Unavailable
+        );
+        assert_eq!(ds.synth_starts(), starts);
+    }
+    assert_eq!(sent(), [0; 4]);
     ds.shutdown().await;
     timeout(Duration::from_secs(2), async {
         while std::fs::remove_file(dir.join(SYNTH_EXE)).is_err() {
@@ -989,12 +1013,12 @@ async fn a_child_outside_the_job_is_killed_and_never_used() {
 
 #[tokio::test]
 async fn real_synth_starts_once_and_shutdown_ends_it() {
-    let dir = test_root("downstream-real-synth");
+    let (dir, registration) = test_root("downstream-real-synth", &["echo"]);
     let ds = Downstream::new(
-        registration(&["echo"]),
+        registration,
         PRINCIPAL,
         Arc::new(FakeJob(Ok(()))),
-        Launch::Exe(dir.clone()),
+        Launch::Registry(Environment::read(None)),
     );
     let scope = ds.begin(soon());
     let list = scope.list_tools(&server(), None).await.unwrap();
@@ -1027,4 +1051,79 @@ async fn real_synth_starts_once_and_shutdown_ends_it() {
     .await
     .expect("synth exited");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The built Gateway with its own copy of synth in a private root, registered by its absolute path and by its bare name
+/// over the absolute `PATH` entries the Gateway is given (S5, S13): in mode H it lists and calls `synth__echo`, and
+/// ends with its child at the end of input.
+#[test]
+fn the_built_gateway_starts_synth_by_absolute_path_and_by_bare_name() {
+    let install = Install::new("downstream-registered-synth");
+    let bin = PathBuf::from(install.synth()).parent().unwrap().to_owned();
+    let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+    let path = std::env::join_paths([bin, system]).unwrap();
+    for command in [install.synth(), "codemode-synth-server".to_owned()] {
+        let settings = serde_json::json!({"version": 3, "mode": "H",
+            "servers": {"synth": common::stdio(&command, Some(&["echo"]))}});
+        install.write_settings(settings.to_string());
+        let mut child = ChildOwner(
+            install
+                .command(&["serve"])
+                .env_remove(HINT_VAR)
+                .env("PATH", &path)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let mut stdin = child.stdin.take().unwrap();
+        let (tx, lines) = std::sync::mpsc::channel();
+        let stdout = child.stdout.take().unwrap();
+        std::thread::spawn(move || {
+            for line in StdBufReader::new(stdout).lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    return;
+                }
+            }
+        });
+        let mut send = |v: Value| {
+            writeln!(stdin, "{v}").unwrap();
+            stdin.flush().unwrap();
+        };
+        let recv = || -> Value {
+            let line = lines
+                .recv_timeout(Duration::from_secs(10))
+                .expect("a response in time");
+            serde_json::from_str(&line).unwrap()
+        };
+        send(
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-11-25", "capabilities": {},
+            "clientInfo": {"name": "claude-code", "version": "2.0.0"}}}),
+        );
+        let init = recv();
+        assert_eq!(init["result"]["protocolVersion"], "2025-11-25", "{init}");
+        send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+        send(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}));
+        let list = recv();
+        assert_eq!(
+            list["result"]["tools"][0]["name"], "synth__echo",
+            "{command}: {list}"
+        );
+        assert_eq!(list["result"]["tools"].as_array().map(Vec::len), Some(1));
+        send(json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {"name": "synth__echo", "arguments": {"a": 1}}}));
+        let echo = recv();
+        assert_eq!(
+            echo["result"]["structuredContent"],
+            json!({"a": 1}),
+            "{echo}"
+        );
+        drop(stdin);
+        let status = child
+            .wait_until(std::time::Instant::now() + Duration::from_secs(5))
+            .expect("the Gateway exits at the end of input");
+        assert_eq!(status.code(), Some(0));
+    }
 }

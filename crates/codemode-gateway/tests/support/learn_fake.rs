@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use codemode_gateway::downstream::Launch;
 use codemode_gateway::remote::{Connector, Stream};
 use codemode_gateway::result::ORIGIN_KEY;
 use serde_json::Value;
@@ -478,6 +479,14 @@ pub fn body(request: &[u8]) -> &[u8] {
         .position(|w| w == b"\r\n\r\n")
         .map_or(0, |i| i + 4);
     &request[at..]
+}
+
+/// The URL of the registered Learn entry (p4-server-registry S10); its request bytes equal the `request/` vectors.
+pub const LEARN_URL: &str = "https://learn.microsoft.com/api/mcp";
+
+/// Every registered HTTP entry dialed through `connector` in place of its own dial (`Launch::Remote`).
+pub fn launch(connector: Connector) -> Launch {
+    Launch::Remote(Box::new(move |_: &str| connector.clone()))
 }
 
 /// The connector the Gateway is given (`Launch::Remote`) and the fake behind it. Each connection is an in-memory

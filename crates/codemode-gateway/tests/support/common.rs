@@ -1,39 +1,102 @@
 //! Scripted-peer, registration and reply helpers shared by every Gateway integration target that scripts a downstream.
+//! A registration is always a version 3 file read by the real loader (p4-server-registry S1, S13).
+#![allow(dead_code)]
 
-use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use codemode_gateway::broker::Registration;
 use codemode_gateway::downstream::{Launch, Pipes};
 use codemode_gateway::result::ORIGIN_KEY;
-use codemode_gateway::settings::{ServerEntry, Settings};
+use codemode_gateway::settings::{Configuration, Host};
+use codemode_gateway::start::Refusal;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, duplex, split};
 
 pub const MIB: usize = 1024 * 1024;
 
+/// A stdio entry of a version 3 file: `command` with `allow` (None: omitted, every tool the server lists).
+pub fn stdio(command: &str, allow: Option<&[&str]>) -> Value {
+    with_allow(json!({"transport": "stdio", "command": command}), allow)
+}
+
+/// An http entry of a version 3 file: `url` with `allow` (None: omitted).
+pub fn http(url: &str, allow: Option<&[&str]>) -> Value {
+    with_allow(json!({"transport": "http", "url": url}), allow)
+}
+
+fn with_allow(mut entry: Value, allow: Option<&[&str]>) -> Value {
+    if let Some(allow) = allow {
+        entry["allow"] = json!(allow);
+    }
+    entry
+}
+
+/// What the real loader (`Configuration::select`) makes of the settings file `text` for `--host` `host` and the
+/// repository-key source `source`. The file lives in a fresh directory of this process under
+/// target/gateway/test-roots/, removed again before this returns.
+pub fn select(
+    text: &str,
+    host: Option<Host>,
+    source: Option<&str>,
+) -> Result<Configuration, Refusal> {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let roots = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/gateway/test-roots");
+    std::fs::create_dir_all(&roots).unwrap();
+    let dir = roots.join(format!(
+        "settings-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir(&dir).expect("a new settings directory");
+    std::fs::write(dir.join("settings.json"), text).unwrap();
+    let selected = Configuration::select(&dir, host, source.map(OsStr::new));
+    std::fs::remove_dir_all(&dir).unwrap();
+    selected
+}
+
+/// The registration of a version 3 file whose `servers` member is `servers`, through the real loader with no
+/// repository key; each `{"env": NAME}` reference reads `var`.
+pub fn registered_with(servers: Value, var: impl Fn(&str) -> Option<OsString>) -> Registration {
+    let text = json!({"version": 3, "servers": servers}).to_string();
+    let config = select(&text, None, None).unwrap_or_else(|r| panic!("{}", r.line()));
+    Registration::from(config.registry(var))
+}
+
+/// As [`registered_with`], every reference unresolved.
+pub fn registered(servers: Value) -> Registration {
+    registered_with(servers, |_| None)
+}
+
+/// Each server a stdio entry named by its own ID (started only through a test seam) with its explicit `allow`.
 pub fn registration_of(servers: &[(&str, &[&str])]) -> Registration {
-    Registration::from_settings(&Settings {
-        profiles: BTreeMap::new(),
-        servers: servers
+    registered(Value::Object(
+        servers
             .iter()
-            .map(|(id, allow)| ServerEntry {
-                server_id: (*id).into(),
-                allow: allow.iter().map(|t| (*t).into()).collect(),
-            })
+            .map(|(id, allow)| ((*id).to_owned(), stdio(id, Some(allow))))
             .collect(),
-    })
+    ))
 }
 
 pub fn registration(allow: &[&str]) -> Registration {
     registration_of(&[("synth", allow)])
 }
 
-/// A scripted 2025-11-25 peer over in-memory pipes: refuses server/discover, answers initialize, then hands every
-/// other message to `on`, which returns raw lines to write.
+/// A scripted 2025-11-25 peer over in-memory pipes for every server: refuses server/discover, answers initialize, then
+/// hands every other message to `on`, which returns raw lines to write.
 pub fn scripted(on: impl Fn(&Value) -> Vec<String> + Send + Sync + Clone + 'static) -> Launch {
-    Launch::Pipes(Box::new(move || {
+    scripted_by(move |_: &str, m: &Value| on(m))
+}
+
+/// As [`scripted`], with `on` also given the ID of the server whose connection the message came on.
+pub fn scripted_by(
+    on: impl Fn(&str, &Value) -> Vec<String> + Send + Sync + Clone + 'static,
+) -> Launch {
+    Launch::Pipes(Box::new(move |server: &str| {
         let (ours, theirs) = duplex(4 * MIB);
         let on = on.clone();
+        let server = server.to_owned();
         tokio::spawn(async move {
             let (r, mut w) = split(theirs);
             let mut lines = BufReader::new(r).lines();
@@ -46,7 +109,7 @@ pub fn scripted(on: impl Fn(&Value) -> Vec<String> + Send + Sync + Clone + 'stat
                         "protocolVersion": "2025-11-25", "capabilities": {"tools": {}},
                         "serverInfo": {"name": "scripted", "version": "1"}}}).to_string()],
                     Some("notifications/initialized") => vec![],
-                    _ => on(&m),
+                    _ => on(&server, &m),
                 };
                 for l in out {
                     if w.write_all(format!("{l}\n").as_bytes()).await.is_err() {

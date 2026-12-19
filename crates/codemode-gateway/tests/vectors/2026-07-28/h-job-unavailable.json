@@ -1,6 +1,6 @@
 {
   "name": "h-job-unavailable",
-  "purpose": "With no Job in place synth never starts: H list gets a ServerUnavailable JSON-RPC error and an H call a ServerUnavailable result (not_dispatched).",
+  "purpose": "With no Job in place synth never starts: H list leaves it out (an empty list) and an H call gets a ServerUnavailable result (not_dispatched).",
   "host_revision": "2026-07-28",
   "synth": {
     "kind": "normal"
@@ -64,14 +64,11 @@
       {
         "jsonrpc": "2.0",
         "id": 1,
-        "error": {
-          "code": -32000,
-          "message": "The tool server is unavailable.",
-          "data": {
-            "codemode": {
-              "error": "ServerUnavailable"
-            }
-          }
+        "result": {
+          "resultType": "complete",
+          "tools": [],
+          "ttlMs": 0,
+          "cacheScope": "private"
         }
       },
       {

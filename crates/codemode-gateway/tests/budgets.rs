@@ -11,7 +11,7 @@ use codemode_gateway::record::{JobResult, Record, Revision};
 use codemode_gateway::server::{
     CLIENT_INFO_KEY, IDENTITY_REFUSED, INVALID_ARGUMENTS, Sink, guard_answer,
 };
-use codemode_gateway::settings::{Host, Mode};
+use codemode_gateway::settings::Mode;
 use codemode_gateway::start::HintResult;
 use serde_json::{Value, json};
 use tokio::time::{Instant, sleep};
@@ -34,7 +34,7 @@ async fn slow_times_out_and_is_cancelled_downstream() {
     let mut h = session(
         Mode::H,
         Rev::Modern,
-        registration(&["slow", "echo"]),
+        synth.registration(&["slow", "echo"]),
         synth.launch(),
     )
     .await;
@@ -75,7 +75,13 @@ async fn receive_cap_and_metadata_changed() {
         ("synth__notify-during", json!({"bytes": 1000}), ""),
     ];
     for (name, args, code) in rows {
-        let mut h = session(Mode::H, Rev::Legacy, registration(&allow), synth.launch()).await;
+        let mut h = session(
+            Mode::H,
+            Rev::Legacy,
+            synth.registration(&allow),
+            synth.launch(),
+        )
+        .await;
         h.list().await;
         let lists = h.sent()[0];
         let r = h.call(name, args.clone()).await;
@@ -107,11 +113,12 @@ async fn outside_request_window_thirty_two_and_thirty_three() {
         let mut h = session(
             Mode::H,
             Rev::Modern,
-            registration(&["notify-after", "echo"]),
+            synth.registration(&["notify-after", "echo"]),
             synth.launch(),
         )
         .await;
-        // The first request starts synth, so its notifications fall in the connection's first window.
+        // synth starts with the session, so the notifications after the first request fall in the connection's first
+        // window.
         let r = h.call("synth__notify-after", json!({"count": count})).await;
         assert_eq!(r["result"]["structuredContent"], json!({"count": count}));
         if closes {
@@ -170,12 +177,15 @@ async fn host_input_cap_is_the_whole_work_line() {
             v
         };
         let state = (mode == Mode::H).then_some("not_dispatched");
+        // The link starts with the session (p4-server-registry S7); the line over the cap starts and sends nothing.
+        s.settled().await;
+        let before = (s.starts(), s.all_sent());
         s.send(&call(1001, INPUT_CAP + 1)).await;
         let over = s.recv().await;
         assert_eq!(over["id"], 1001);
         assert!(is_state(&over, "ResourceLimitExceeded", state), "{over}");
         assert_eq!(over["result"]["resultType"], "complete");
-        assert_eq!((s.starts(), s.all_sent()), (0, 0));
+        assert_eq!((s.starts(), s.all_sent()), before);
         s.send(&call(1002, INPUT_CAP)).await;
         let exact = s.recv().await;
         match mode {
@@ -228,7 +238,8 @@ fn items(r: &Value) -> usize {
 #[tokio::test]
 async fn thirty_two_downstream_messages_per_request_cold_and_warm() {
     let search = json!({"query": "echo"});
-    // Cold: the legacy negotiation (server/discover, initialize, notifications/initialized) is part of the 32.
+    // The legacy negotiation (server/discover, initialize, notifications/initialized) belongs to the link's background
+    // start, charged to no request (p4-server-registry S7): it is sent, but the first request has its whole 32.
     let mut cold = session(
         Mode::G,
         Rev::Legacy,
@@ -236,11 +247,13 @@ async fn thirty_two_downstream_messages_per_request_cold_and_warm() {
         paging_peer(29),
     )
     .await;
+    cold.settled().await;
+    assert_eq!(cold.all_sent(), 3);
     assert_eq!(items(&cold.call("search_tools", search.clone()).await), 1);
     assert_eq!((cold.sent()[0], cold.all_sent()), (29, 32));
     cold.close().await;
-    // 32 pages are over the budget cold and within it warm; 33 are over it warm too. The 33rd message is never sent.
-    for (pages, warm_fits) in [(32, true), (33, false)] {
+    // 32 pages are within the budget cold and warm; 33 are over it cold and warm. The 33rd message is never sent.
+    for (pages, fits) in [(32, true), (33, false)] {
         let mut s = session(
             Mode::G,
             Rev::Legacy,
@@ -248,16 +261,16 @@ async fn thirty_two_downstream_messages_per_request_cold_and_warm() {
             paging_peer(pages),
         )
         .await;
-        let r = s.call("search_tools", search.clone()).await;
-        assert!(is_state(&r, "ResourceLimitExceeded", None), "{r}");
-        assert_eq!(s.all_sent(), 32);
-        let r = s.call("search_tools", search.clone()).await;
-        if warm_fits {
-            assert_eq!(items(&r), 1);
-        } else {
-            assert!(is_state(&r, "ResourceLimitExceeded", None), "{r}");
+        s.settled().await;
+        for request in 1..=2 {
+            let r = s.call("search_tools", search.clone()).await;
+            if fits {
+                assert_eq!(items(&r), 1);
+            } else {
+                assert!(is_state(&r, "ResourceLimitExceeded", None), "{r}");
+            }
+            assert_eq!(s.all_sent(), 3 + 32 * request, "{pages} pages");
         }
-        assert_eq!(s.all_sent(), 64, "{pages} pages");
         s.close().await;
     }
 }
@@ -288,10 +301,7 @@ async fn oversized_result_becomes_resource_limit_exceeded() {
 fn guard_answers_have_the_r4_and_r8_shapes() {
     let sink = Sink::new(Record::new("p", Mode::H, HintResult::Match, JobResult::Ok));
     let line = |mode, why, message: &Value| -> Value {
-        let principal = Principal {
-            mode,
-            host: Some(Host::ClaudeCode),
-        };
+        let principal = Principal { mode };
         serde_json::from_slice(&guard_answer(principal, sink.clone())(why, message)).unwrap()
     };
     let call = |name: &str| json!({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": name, "arguments": "SECRET-INPUT"}});
@@ -343,22 +353,23 @@ fn guard_answers_have_the_r4_and_r8_shapes() {
     ] {
         assert_eq!(line(mode, Refusal::Invalid, &message)["error"], invalid);
     }
-    // A contradictory or malformed identity is refused first, whatever the guard's reason (R3).
+    // The guard's identity refusal (an initialize without a well-formed client identity) is the R3 JSON-RPC error. A
+    // version 3 start expects no client name (p4-server-registry S2, gateway.md §10.3): an inline identity,
+    // contradictory or malformed, refuses nothing, and the answer follows the guard's reason.
     for info in [
         json!({"name": "SECRET-other", "version": "1"}),
         json!({"name": "claude-code"}),
     ] {
         let mut wrong = call("search_tools");
         wrong["params"]["_meta"] = json!({CLIENT_INFO_KEY: info});
-        for why in [Refusal::Busy, Refusal::Invalid, Refusal::InputTooLarge] {
-            for mode in [Mode::G, Mode::H] {
-                let r = line(mode, why, &wrong);
-                assert_eq!(
-                    r["error"],
-                    json!({"code": -32602, "message": IDENTITY_REFUSED})
-                );
-                assert!(!r.to_string().contains("SECRET"), "{r}");
-            }
+        for (mode, busy) in [(Mode::G, &other), (Mode::H, &h_call)] {
+            let r = line(mode, Refusal::Identity, &wrong);
+            assert_eq!(
+                r["error"],
+                json!({"code": -32602, "message": IDENTITY_REFUSED})
+            );
+            assert!(!r.to_string().contains("SECRET"), "{r}");
+            assert_eq!(&line(mode, Refusal::Busy, &wrong), busy);
         }
     }
     let record = sink.record.lock().unwrap().clone();
@@ -370,7 +381,7 @@ fn guard_answers_have_the_r4_and_r8_shapes() {
             record.methods.tools_call,
             record.methods.tools_list,
         ),
-        (7, 3, 1, 5 + 2 + 1 + 4 + 12, 4)
+        (7 + 4, 3, 1, 5 + 2 + 1 + 4 + 8, 4)
     );
 }
 

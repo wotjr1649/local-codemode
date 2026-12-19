@@ -1,6 +1,6 @@
 {
   "name": "g-list-downstream-error",
-  "purpose": "G list with 2026-07-28 hints; a successful search, then a downstream JSON-RPC error on the same route (no stale fallback) and on definition lookup, each a DownstreamError result without call_state.",
+  "purpose": "G list with 2026-07-28 hints; a successful search, then a downstream JSON-RPC error on the same route (no stale fallback), which leaves synth out and names it in the fixed line, and on definition lookup, a DownstreamError result without call_state.",
   "host_revision": "2026-07-28",
   "synth": {
     "kind": "scripted",
@@ -276,17 +276,12 @@
           "content": [
             {
               "type": "text",
-              "text": "The tool server returned an error."
+              "text": "{\"items\":[]}\nserver synth unavailable: DownstreamError"
             }
           ],
-          "isError": true,
+          "isError": false,
           "structuredContent": {
-            "codemode": {
-              "error": "DownstreamError"
-            }
-          },
-          "_meta": {
-            "io.github.wotjr1649.local-codemode/origin": "gateway"
+            "items": []
           }
         }
       },

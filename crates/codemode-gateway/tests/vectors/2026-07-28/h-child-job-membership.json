@@ -1,6 +1,6 @@
 {
   "name": "h-child-job-membership",
-  "purpose": "synth spawns but its Job membership check fails: ServerUnavailable before send start, one spawn attempt, no downstream message, no restart (a test seam, not OS containment proof).",
+  "purpose": "synth spawns but its Job membership check fails: ServerUnavailable before send start, no downstream message; the background start and each call start it once, three spawn attempts in all (a test seam, not OS containment proof).",
   "host_revision": "2026-07-28",
   "synth": {
     "kind": "normal"
@@ -116,7 +116,7 @@
       "tools/call": 0,
       "notifications/cancelled": 0
     },
-    "synth_starts": 1,
+    "synth_starts": 3,
     "record": {
       "host_revision": "2026-07-28",
       "synth_revision": "none",

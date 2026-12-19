@@ -1,16 +1,18 @@
-//! The remote peer of the `learn` downstream (m4-learn-readonly L4, L7).
+//! The peer of a registered HTTP server (p4-server-registry S6; m4-learn-readonly L4, L7).
 //!
 //! rmcp sees only the guard's pipes, as for synth. This module sits on the far end of those pipes: it reads the lines
-//! the guard released and performs one HTTP/1.1 POST per line over a fresh TLS connection, one in flight, in order.
-//! It is not a decider: a line outside the closed set (L2's three methods and the four compiled call tuples) is a
-//! violation that latches the binding and is never sent. It owns no timer: the guard's deadline and owed
-//! cancellation are what abort an operation, and a cancellation line for the in-flight request is consumed here as
-//! that abort and never sent. Nothing in a request comes from line content except the body itself.
+//! the guard released and performs one HTTP/1.1 POST per line over a fresh connection to the entry's endpoint (TLS
+//! for `https`, plain TCP to a loopback address for `http`), one in flight, in order. It is not a decider: a line
+//! outside the closed set (three methods, a call's tool name of the grammar, a cancellation) is a violation that
+//! latches the binding and is never sent; the authority is the guard's single-use decision. It owns no timer: the
+//! guard's deadline and owed cancellation are what abort an operation, and a cancellation line for the in-flight
+//! request is consumed here as that abort and never sent. Nothing in a request comes from line content except the
+//! body, its method and a call's tool name.
 
 use std::collections::VecDeque;
 use std::future::Future;
 use std::io;
-use std::net::ToSocketAddrs;
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -20,15 +22,10 @@ use tokio::io::{
 };
 use tokio::sync::{mpsc, watch};
 
-use crate::broker::{Grant, LEARN_FETCH, LEARN_SEARCH};
 use crate::downstream::Pipes;
 use crate::guard::{LINE_CAP, PIPE_CAP, SynthClose, SynthState};
-use crate::settings::LEARN_ID;
+use crate::settings::{self, Secret};
 
-/// The one origin of M4: compiled, never read from a file or a line.
-pub const HOST: &str = "learn.microsoft.com";
-const PORT: u16 = 443;
-const PATH: &str = "/api/mcp";
 /// The only revision spoken; the `MCP-Protocol-Version` header and rmcp's Discover lifecycle both carry it.
 const REVISION: &str = "2026-07-28";
 const HEAD_CAP: usize = 16 * 1024;
@@ -39,14 +36,80 @@ const MAX_ADDRESSES: usize = 4;
 /// More lines than the guard could ever release at once: a peer that exceeds it is not the guard.
 const QUEUE_CAP: usize = 64;
 
-/// A connected byte stream: TLS in production, an in-memory pipe in tests.
+/// A connected byte stream: TLS or loopback TCP in production, an in-memory pipe in tests.
 pub trait Stream: AsyncRead + AsyncWrite + Send + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> Stream for T {}
 
 type Dial = Pin<Box<dyn Future<Output = io::Result<Box<dyn Stream>>> + Send>>;
 
-/// How a fresh connection is made. The production one is crate-private and chosen by `Downstream` for a learn
-/// registration; anything else is a caller-supplied stand-in behind the same guard.
+/// The endpoint of a registered HTTP server (S6): where each POST connects and what its head names. The URL, query
+/// included, and the header values are values (S4): this type has no `Debug` or `Display`, and they are written
+/// only into a request's head.
+pub(crate) struct Endpoint {
+    tls: bool,
+    /// As the URL writes it: a DNS name, or for `http` one of the loopback names (`[::1]` in its brackets).
+    host: String,
+    port: u16,
+    /// The path and the optional `?query`.
+    target: String,
+    /// The entry's resolved headers in lower-cased name order.
+    headers: Vec<(String, Secret)>,
+}
+
+impl Endpoint {
+    /// The endpoint of a registered entry: its URL, which the registry validated at load (S6), and its headers. None
+    /// for a URL that does not split into the S6 parts, an `http` host other than the loopback names, or a header
+    /// whose reference did not resolve (S4).
+    pub(crate) fn new(url: &Secret, headers: &[(String, settings::Value)]) -> Option<Self> {
+        let url = url.expose();
+        let (tls, rest) = match (url.strip_prefix("https://"), url.strip_prefix("http://")) {
+            (Some(rest), _) => (true, rest),
+            (_, Some(rest)) => (false, rest),
+            _ => return None,
+        };
+        let (authority, target) = rest.split_at(rest.find('/')?);
+        // The port follows the last `:` that is not inside an IPv6 literal's brackets.
+        let (host, port) = match authority.rsplit_once(':') {
+            Some((host, port)) if !port.contains(']') => (host, Some(port)),
+            _ => (authority, None),
+        };
+        let port = match port {
+            Some(port) => port.parse::<u16>().ok().filter(|p| *p != 0)?,
+            None if tls => 443,
+            None => 80,
+        };
+        if host.is_empty() || (!tls && !["127.0.0.1", "[::1]", "localhost"].contains(&host)) {
+            return None;
+        }
+        let mut headers = headers
+            .iter()
+            .map(|(name, value)| match value {
+                settings::Value::Literal(value) => Some((name.clone(), value.clone())),
+                settings::Value::Ref(_) => None,
+            })
+            .collect::<Option<Vec<_>>>()?;
+        headers.sort_by_key(|(name, _)| name.to_ascii_lowercase());
+        Some(Self {
+            tls,
+            host: host.to_owned(),
+            port,
+            target: target.to_owned(),
+            headers,
+        })
+    }
+
+    /// The `Host` value: the host, with `:port` when the port is not the scheme's default.
+    fn authority(&self) -> String {
+        if self.port == if self.tls { 443 } else { 80 } {
+            self.host.clone()
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+}
+
+/// How a fresh connection is made. The production one is crate-private and chosen by `Downstream` for a registered
+/// HTTP entry; anything else is a caller-supplied stand-in behind the same guard.
 #[derive(Clone)]
 pub struct Connector(Arc<dyn Fn() -> Dial + Send + Sync>);
 
@@ -59,8 +122,9 @@ impl Connector {
         Self(Arc::new(move || Box::pin(open())))
     }
 
-    pub(crate) fn learn() -> Self {
-        Self::new(dial_learn)
+    /// The production connector of a registered HTTP server: each dial resolves and connects to `endpoint` (S6).
+    pub(crate) fn to(endpoint: Arc<Endpoint>) -> Self {
+        Self::new(move || dial(endpoint.clone(), system_resolve))
     }
 
     fn dial(&self) -> Dial {
@@ -105,8 +169,12 @@ impl Report for SynthState {
     }
 }
 
-/// Starts the peer and returns the pipes the guard reads replies from and writes released lines to.
-pub(crate) fn spawn(report: Arc<dyn Report>, connector: Connector) -> Pipes {
+/// Starts the peer of `endpoint` and returns the pipes the guard reads replies from and writes released lines to.
+pub(crate) fn spawn(
+    report: Arc<dyn Report>,
+    endpoint: Arc<Endpoint>,
+    connector: Connector,
+) -> Pipes {
     let (guard_in, remote_out) = simplex(PIPE_CAP);
     let (remote_in, guard_out) = simplex(PIPE_CAP);
     let (lines_tx, lines) = mpsc::channel(8);
@@ -116,6 +184,7 @@ pub(crate) fn spawn(report: Arc<dyn Report>, connector: Connector) -> Pipes {
     tokio::spawn(
         Peer {
             report,
+            endpoint,
             connector,
             lines,
             out,
@@ -162,7 +231,8 @@ struct Request {
     key: String,
     id: Value,
     method: &'static str,
-    name: Option<&'static str>,
+    /// A call's tool name, of the grammar [`tool_name`] checks.
+    name: Option<String>,
     body: Vec<u8>,
 }
 
@@ -180,8 +250,17 @@ enum Why {
 
 const DISCOVER: &str = "server/discover";
 
-/// Admits a line only when it is one the Broker could have released: one of three methods and, for a call, one of
-/// the four compiled tuples; or a cancellation notification. Everything else is a violation.
+/// S6: a tool name a call may carry, `[A-Za-z0-9_.-]{1,128}`.
+pub(crate) fn tool_name(name: &str) -> bool {
+    (1..=128).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+}
+
+/// Admits a line only when its form is one the Broker could have released (S6): one of three methods and, for a call,
+/// a tool name of the grammar with absent, null or object arguments; or a cancellation notification. Everything else
+/// is a violation. Which call goes out is the guard's single-use decision, never this check.
 fn admit(line: &[u8], discovers: &mut u8) -> Result<Item, Why> {
     let value: Value = serde_json::from_slice(line).map_err(|_| Why::Violation)?;
     let obj = value.as_object().ok_or(Why::Violation)?;
@@ -219,18 +298,15 @@ fn admit(line: &[u8], discovers: &mut u8) -> Result<Item, Why> {
             let tool = params
                 .get("name")
                 .and_then(Value::as_str)
+                .filter(|tool| tool_name(tool))
                 .ok_or(Why::Violation)?;
-            let args = match params.get("arguments") {
-                None | Some(Value::Null) => serde_json::Map::new(),
-                Some(Value::Object(a)) => a.clone(),
-                Some(_) => return Err(Why::Violation),
-            };
-            let name = match Grant::call(LEARN_ID, tool, &args) {
-                Some(Grant::LearnSearch) => LEARN_SEARCH,
-                Some(_) => LEARN_FETCH,
-                None => return Err(Why::Violation),
-            };
-            ("tools/call", Some(name))
+            if !matches!(
+                params.get("arguments"),
+                None | Some(Value::Null | Value::Object(_))
+            ) {
+                return Err(Why::Violation);
+            }
+            ("tools/call", Some(tool.to_owned()))
         }
         _ => return Err(Why::Violation),
     };
@@ -244,19 +320,24 @@ fn admit(line: &[u8], discovers: &mut u8) -> Result<Item, Why> {
 }
 
 impl Request {
-    /// The whole request as it leaves: the closed head, built from constants and the admitted method and tool name
-    /// only, then the released line unchanged.
-    fn bytes(&self) -> Vec<u8> {
+    /// The whole request as it leaves (S6): the closed head, built from the endpoint, constants and the admitted method
+    /// and tool name only, then the entry's headers in lower-cased name order, then the released line unchanged.
+    fn bytes(&self, endpoint: &Endpoint) -> Vec<u8> {
         let mut out = format!(
-            "POST {PATH} HTTP/1.1\r\nHost: {HOST}\r\nContent-Type: application/json\r\n\
+            "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\n\
              Accept: application/json, text/event-stream\r\nAccept-Encoding: identity\r\n\
              Connection: close\r\nContent-Length: {}\r\nMCP-Protocol-Version: {REVISION}\r\n\
              Mcp-Method: {}\r\n",
+            endpoint.target,
+            endpoint.authority(),
             self.body.len(),
             self.method
         );
-        if let Some(name) = self.name {
+        if let Some(name) = &self.name {
             out.push_str(&format!("Mcp-Name: {name}\r\n"));
+        }
+        for (name, value) in &endpoint.headers {
+            out.push_str(&format!("{name}: {}\r\n", value.expose()));
         }
         out.push_str("\r\n");
         let mut bytes = out.into_bytes();
@@ -266,7 +347,8 @@ impl Request {
 }
 
 enum Fail {
-    /// Connect, TLS, reset, EOF or a write error: only this request ends.
+    /// No reply and no violation: connect, the loopback check, TLS, reset, EOF, a write error, or an error status
+    /// whose body is no JSON-RPC error for the request (S11 D4). Only this request ends.
     Io,
     /// A framing, size or protocol violation: the binding closes.
     Violation,
@@ -282,6 +364,7 @@ enum Done {
 
 struct Peer {
     report: Arc<dyn Report>,
+    endpoint: Arc<Endpoint>,
     connector: Connector,
     lines: mpsc::Receiver<Vec<u8>>,
     out: mpsc::Sender<Vec<u8>>,
@@ -338,10 +421,11 @@ impl Peer {
     /// One request, racing the guard's later lines and its close. False ends the peer.
     async fn operate(&mut self, req: Request) -> bool {
         let report = self.report.clone();
+        let endpoint = self.endpoint.clone();
         let connector = self.connector.clone();
         let out = self.out.clone();
         let mut closed = report.watch();
-        let exchange = exchange(&*report, &connector, &out, &req);
+        let exchange = exchange(&*report, &endpoint, &connector, &out, &req);
         tokio::pin!(exchange);
         loop {
             tokio::select! {
@@ -366,9 +450,10 @@ impl Peer {
     fn finish(&self, req: &Request, done: Result<Done, Fail>) -> bool {
         match done {
             Ok(Done::Reply | Done::Abort) => true,
-            // A failed `server/discover` leaves no negotiated binding: the start ends with the binding.
+            // A failed `server/discover` leaves no negotiated binding: a failed start (S7), which ends the connection as
+            // an exit does, so a later request may start the link again.
             Err(Fail::Io) if req.method == DISCOVER => {
-                self.report.close(SynthClose::Transport);
+                self.report.close(SynthClose::Exited);
                 false
             }
             Err(Fail::Io) => {
@@ -392,6 +477,7 @@ impl Peer {
 /// returns; no byte after the matching reply is read.
 async fn exchange(
     report: &dyn Report,
+    endpoint: &Endpoint,
     connector: &Connector,
     out: &mpsc::Sender<Vec<u8>>,
     req: &Request,
@@ -400,7 +486,9 @@ async fn exchange(
     if !report.started(&req.key) {
         return Ok(Done::Abort);
     }
-    io.write_all(&req.bytes()).await.map_err(|_| Fail::Io)?;
+    io.write_all(&req.bytes(endpoint))
+        .await
+        .map_err(|_| Fail::Io)?;
     io.flush().await.map_err(|_| Fail::Io)?;
     let mut wire = Wire {
         io,
@@ -414,18 +502,24 @@ async fn exchange(
         200 => {}
         100..=199 | 300..=399 => return Err(Fail::Violation),
         _ => {
-            // An error status is acceptable only as a JSON-RPC error for this request (for example -32022).
+            // S11 D4: an error body is read under its own framing and may be of any media type. Only a JSON-RPC error
+            // for this request (for example -32022) is a reply; any other body ends only this request.
+            if matches!(body.framing, Framing::Close) {
+                return Err(Fail::Violation);
+            }
             let raw = body.collect(&mut wire, ERROR_BODY_CAP).await?;
+            let json = head.media.as_deref() == Some("application/json");
             return match serde_json::from_slice::<Value>(&raw) {
                 Ok(v)
-                    if v.get("error").is_some()
+                    if json
+                        && v.get("error").is_some()
                         && v.get("method").is_none()
                         && v.get("id") == Some(&req.id) =>
                 {
                     hand(raw).await?;
                     Ok(Done::Reply)
                 }
-                _ => Err(Fail::Violation),
+                _ => Err(Fail::Io),
             };
         }
     }
@@ -545,11 +639,15 @@ impl<S: AsyncRead + Unpin> Wire<S> {
         Ok(self.buf.drain(..n).collect())
     }
 
-    /// One CRLF-terminated line of at most `cap` bytes, without its terminator. A line waits for its terminator: only
-    /// `cap` bytes plus a whole CRLF without one is a violation, so a read that ends between CR and LF is no violation.
+    /// One CRLF-terminated line of at most `cap` bytes, without its terminator. A line longer than `cap` is a violation
+    /// even when its terminator is already buffered (S11 D5). A line waits for its terminator: only `cap` bytes plus a
+    /// whole CRLF without one is a violation, so a read that ends between CR and LF is no violation.
     async fn crlf_line(&mut self, cap: usize) -> Result<Vec<u8>, Fail> {
         loop {
             if let Some(i) = self.buf.windows(2).position(|w| w == b"\r\n") {
+                if i > cap {
+                    return Err(Fail::Violation);
+                }
                 let mut line: Vec<u8> = self.buf.drain(..i + 2).collect();
                 line.truncate(i);
                 return Ok(line);
@@ -695,8 +793,9 @@ impl Body {
                 }
                 let piece = wire.take((*left).min(8192) as usize).await?;
                 *left -= piece.len() as u64;
-                if *left == 0 && !wire.crlf_line(0).await?.is_empty() {
-                    return Err(Fail::Violation);
+                if *left == 0 {
+                    // The chunk's own CRLF: an empty line, anything longer is a violation.
+                    wire.crlf_line(0).await?;
                 }
                 Ok(Some(piece))
             }
@@ -718,9 +817,6 @@ impl Body {
                 return Err(Fail::Limit);
             }
             all.extend_from_slice(&piece);
-        }
-        if all.is_empty() {
-            return Err(Fail::Violation);
         }
         Ok(all)
     }
@@ -782,19 +878,50 @@ impl Sse {
     }
 }
 
-/// The production dial: the exact host's resolved addresses in order (at most four), TCP then TLS 1.3 to the exact
-/// name. No proxy, no environment, no redirect. A TCP failure moves to the next address; a TLS failure ends it.
-async fn dial_learn() -> io::Result<Box<dyn Stream>> {
-    let addrs = tokio::task::spawn_blocking(|| {
-        (HOST, PORT)
-            .to_socket_addrs()
-            .map(|a| a.take(MAX_ADDRESSES).collect::<Vec<_>>())
-    })
-    .await
-    .map_err(io::Error::other)??;
+/// A resolver: every address it answers for a host name and port, in its order.
+type Resolve = fn(&str, u16) -> io::Result<Vec<SocketAddr>>;
+
+/// The system resolver, for the one name it is given.
+fn system_resolve(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+    Ok((host, port).to_socket_addrs()?.collect())
+}
+
+/// The addresses one dial tries (S6): at most [`MAX_ADDRESSES`] of the answer, in order. For `http` every address
+/// of the answer must be loopback (`127.0.0.0/8` or `::1`), or the dial fails before any connection.
+fn addresses(tls: bool, answer: Vec<SocketAddr>) -> io::Result<Vec<SocketAddr>> {
+    if !tls && !answer.iter().all(|a| a.ip().is_loopback()) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(answer.into_iter().take(MAX_ADDRESSES).collect())
+}
+
+/// The production dial: the entry's host resolved by `resolve`, its addresses tried in order, TCP then, for `https`,
+/// TLS 1.3 to the exact name; `http` stays plain TCP to a loopback address. No proxy, no environment, no redirect. A
+/// TCP failure moves to the next address; a TLS failure ends it.
+async fn dial(endpoint: Arc<Endpoint>, resolve: Resolve) -> io::Result<Box<dyn Stream>> {
+    // The TLS name first: a host it refuses is never resolved or connected.
+    let server_name = if endpoint.tls {
+        Some(
+            rustls::pki_types::ServerName::try_from(endpoint.host.as_str())
+                .map_err(io::Error::other)?
+                .to_owned(),
+        )
+    } else {
+        None
+    };
+    // An IPv6 literal is resolved without its brackets.
+    let name = endpoint
+        .host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_owned();
+    let port = endpoint.port;
+    let answer = tokio::task::spawn_blocking(move || resolve(&name, port))
+        .await
+        .map_err(io::Error::other)??;
     let mut last = io::Error::from(io::ErrorKind::NotFound);
     let mut tcp = None;
-    for addr in addrs {
+    for addr in addresses(endpoint.tls, answer)? {
         match tokio::net::TcpStream::connect(addr).await {
             Ok(s) => {
                 tcp = Some(s);
@@ -804,17 +931,17 @@ async fn dial_learn() -> io::Result<Box<dyn Stream>> {
         }
     }
     let tcp = tcp.ok_or(last)?;
-    let name = rustls::pki_types::ServerName::try_from(HOST)
-        .map_err(io::Error::other)?
-        .to_owned();
+    let Some(name) = server_name else {
+        return Ok(Box::new(tcp));
+    };
     let tls = tokio_rustls::TlsConnector::from(tls_config()?)
         .connect(name, tcp)
         .await?;
     Ok(Box::new(tls))
 }
 
-/// The crypto provider. Its constructor is deprecated for lacking post-quantum key exchange, which this fixed
-/// read-only peer does not require; the builder below pins the protocol version and verification itself.
+/// The crypto provider. Its constructor is deprecated for lacking post-quantum key exchange, a residual D-16 accepts;
+/// the builder below pins the protocol version and verification itself.
 #[allow(deprecated)]
 fn provider() -> rustls::crypto::CryptoProvider {
     rustls::crypto::ring::default_provider()
@@ -827,7 +954,7 @@ pub(crate) fn root_store() -> rustls::RootCertStore {
     roots
 }
 
-/// TLS 1.3 only, the pinned root set, the compiled name, no client authentication, no ALPN, no resumption and no
+/// TLS 1.3 only, the pinned root set, the entry's name, no client authentication, no ALPN, no resumption and no
 /// early data.
 pub(crate) fn tls_config() -> io::Result<Arc<rustls::ClientConfig>> {
     let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(provider()))
@@ -865,6 +992,14 @@ pub(crate) mod testing {
         Close,
         /// The dial itself fails.
         Refuse,
+    }
+
+    /// The URL of the Learn entry of S10, the registered endpoint of these tests.
+    pub(crate) const LEARN_URL: &str = "https://learn.microsoft.com/api/mcp";
+
+    /// The endpoint of a registered entry with no headers.
+    pub(crate) fn endpoint(url: &str) -> Arc<Endpoint> {
+        Arc::new(Endpoint::new(&Secret::test(url), &[]).expect("an endpoint"))
     }
 
     pub(crate) struct Server {
@@ -1077,9 +1212,8 @@ mod tests {
 
     use tokio::time::timeout;
 
-    use super::testing::{Recorder, Script, Server, scripted_with};
+    use super::testing::{LEARN_URL, Recorder, Script, Server, endpoint, scripted, scripted_with};
     use super::*;
-    use crate::broker::{LEARN_QUERY, LEARN_URLS};
 
     type Reader = BufReader<Box<dyn AsyncRead + Send + Unpin>>;
 
@@ -1097,7 +1231,7 @@ mod tests {
     fn rig_with(script: Vec<Script>, capacity: usize) -> Rig {
         let (connector, server) = scripted_with(script, capacity);
         let rec = Recorder::new();
-        let (reader, writer) = spawn(rec.clone(), connector);
+        let (reader, writer) = spawn(rec.clone(), endpoint(LEARN_URL), connector);
         Rig {
             writer,
             reader: BufReader::new(reader),
@@ -1140,13 +1274,7 @@ mod tests {
 
     fn call(id: u64) -> String {
         format!(
-            r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"microsoft_docs_search","arguments":{{"query":"{LEARN_QUERY}"}}}}}}"#
-        )
-    }
-
-    fn fetch(id: u64, url: &str) -> String {
-        format!(
-            r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"microsoft_docs_fetch","arguments":{{"url":"{url}"}}}}}}"#
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"microsoft_docs_search","arguments":{{"query":"System.Byte.MaxValue Field"}}}}}}"#
         )
     }
 
@@ -1234,41 +1362,6 @@ mod tests {
         );
         assert_eq!(rig.rec.events(), ["started 1", "started 2", "started 3"]);
         assert_eq!(rig.dials(), 3, "one fresh connection per request");
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn every_compiled_tuple_is_admitted_with_its_own_tool_name() {
-        let mut rig = rig(vec![
-            Script::Reply(json_reply(&result(1))),
-            Script::Reply(json_reply(&result(2))),
-            Script::Reply(json_reply(&result(3))),
-            Script::Reply(json_reply(&result(4))),
-        ]);
-        rig.send(&call(1)).await;
-        for (i, url) in LEARN_URLS.iter().enumerate() {
-            assert!(rig.line().await.is_some());
-            rig.send(&fetch(i as u64 + 2, url)).await;
-        }
-        assert!(rig.line().await.is_some());
-        let names: Vec<_> = rig
-            .requests()
-            .iter()
-            .map(|r| {
-                r.lines()
-                    .find(|l| l.starts_with("Mcp-Name"))
-                    .unwrap()
-                    .to_owned()
-            })
-            .collect();
-        assert_eq!(
-            names,
-            [
-                "Mcp-Name: microsoft_docs_search",
-                "Mcp-Name: microsoft_docs_fetch",
-                "Mcp-Name: microsoft_docs_fetch",
-                "Mcp-Name: microsoft_docs_fetch"
-            ]
-        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -1415,35 +1508,6 @@ mod tests {
                 ),
             ),
             (
-                "404 html",
-                http(
-                    "404 Not Found",
-                    &["Content-Type: text/html", "Content-Length: 5"],
-                    b"<h1>x",
-                ),
-            ),
-            (
-                "401",
-                http(
-                    "401 Unauthorized",
-                    &["WWW-Authenticate: Bearer", "Content-Length: 0"],
-                    b"",
-                ),
-            ),
-            (
-                "429",
-                http(
-                    "429 Too Many Requests",
-                    &["Retry-After: 1", "Content-Length: 0"],
-                    b"",
-                ),
-            ),
-            (
-                "503",
-                http("503 Service Unavailable", &["Content-Length: 0"], b""),
-            ),
-            ("202", http("202 Accepted", &["Content-Length: 0"], b"")),
-            (
                 "http 1.0",
                 b"HTTP/1.0 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}"
                     .to_vec(),
@@ -1483,11 +1547,6 @@ mod tests {
                     b"zz\r\n{}\r\n0\r\n\r\n",
                 ),
             ),
-            ("error body of another id", {
-                let body = r#"{"jsonrpc":"2.0","id":9,"error":{"code":-1,"message":"m"}}"#;
-                let len = format!("Content-Length: {}", body.len());
-                http("500 Internal Server Error", &[&len], body.as_bytes())
-            }),
         ];
         for (name, reply) in replies {
             let mut rig = rig(vec![Script::Reply(reply)]);
@@ -1584,7 +1643,11 @@ mod tests {
         let mut rig = self::rig(vec![Script::Refuse]);
         rig.send(&discover(1)).await;
         assert_eq!(rig.line().await, None);
-        assert_eq!(rig.rec.events(), ["close Transport"]);
+        assert_eq!(
+            rig.rec.events(),
+            ["close Exited"],
+            "a failed start (S7): the connection ends as an exit does"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -1685,19 +1748,11 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn lines_the_broker_never_releases_are_never_sent_and_latch_the_binding() {
-        let url = LEARN_URLS[0];
         let lines = [
             ("other method", r#"{"jsonrpc":"2.0","id":1,"method":"resources/list"}"#.to_owned()),
             ("initialize", r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#.to_owned()),
             ("ping", r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#.to_owned()),
-            ("other tool", r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"microsoft_code_sample_search","arguments":{"query":"System.Byte.MaxValue Field"}}}"#.to_owned()),
-            ("other query", call(1).replace(LEARN_QUERY, "something else")),
-            ("extra argument", call(1).replace(r#"{"query""#, r#"{"limit":1,"query""#)),
-            ("no arguments", r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"microsoft_docs_search"}}"#.to_owned()),
             ("arguments not an object", r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"microsoft_docs_search","arguments":[]}}"#.to_owned()),
-            ("other url", fetch(1, &format!("{url}#x"))),
-            ("other host", fetch(1, &url.replace("learn.microsoft.com", "example.com"))),
-            ("search value as url", fetch(1, LEARN_QUERY)),
             ("initialized", r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#.to_owned()),
             ("progress", r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{}}"#.to_owned()),
             ("cancel without id", r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{}}"#.to_owned()),
@@ -1799,7 +1854,11 @@ mod tests {
                 "m".repeat(ERROR_BODY_CAP - base.len())
             );
             let len = format!("Content-Length: {}", body.len());
-            http("500 Internal Server Error", &[&len], body.as_bytes())
+            http(
+                "500 Internal Server Error",
+                &["Content-Type: application/json", &len],
+                body.as_bytes(),
+            )
         };
         let replies: Vec<(&str, Vec<u8>)> = vec![
             ("json", json_reply(&body)),
@@ -1941,7 +2000,7 @@ mod tests {
             let len = format!("Content-Length: {}", body.len());
             let mut rig = rig(vec![Script::Reply(http(
                 "500 Internal Server Error",
-                &[&len],
+                &["Content-Type: application/json", &len],
                 body.as_bytes(),
             ))]);
             rig.send(&list(1)).await;
@@ -1983,6 +2042,526 @@ mod tests {
         );
     }
 
+    // ---- the registered peer (p4-server-registry S6, S11 D4, D5) ----
+
+    fn literal(value: &str) -> settings::Value {
+        settings::Value::Literal(Secret::test(value))
+    }
+
+    /// The admitted request of one line.
+    fn admitted(line: &[u8], discovers: &mut u8) -> Request {
+        match admit(line, discovers) {
+            Ok(Item::Request(req)) => req,
+            _ => panic!("an admitted request"),
+        }
+    }
+
+    /// S6: the endpoint of each registered URL form the registry accepts at load (its refusals of the character
+    /// grammar are the settings rows): the scheme, the `Host` value, the port and the request target. An `http`
+    /// host other than the loopback names, or a form that does not split, has no endpoint.
+    #[test]
+    fn url_grammar_rows() {
+        type Parts = (bool, &'static str, u16, &'static str);
+        let rows: Vec<(&str, Option<Parts>)> = vec![
+            (
+                LEARN_URL,
+                Some((true, "learn.microsoft.com", 443, "/api/mcp")),
+            ),
+            (
+                "https://example.com:8443/mcp/v1?key=v%20a&x=1?y",
+                Some((true, "example.com:8443", 8443, "/mcp/v1?key=v%20a&x=1?y")),
+            ),
+            (
+                "https://example.com:443/",
+                Some((true, "example.com", 443, "/")),
+            ),
+            (
+                "http://127.0.0.1:3000/",
+                Some((false, "127.0.0.1:3000", 3000, "/")),
+            ),
+            ("http://[::1]/mcp", Some((false, "[::1]", 80, "/mcp"))),
+            (
+                "http://[::1]:8080/mcp?q",
+                Some((false, "[::1]:8080", 8080, "/mcp?q")),
+            ),
+            (
+                "http://localhost:80/x",
+                Some((false, "localhost", 80, "/x")),
+            ),
+            ("ftp://example.com/", None),
+            ("https://example.com", None),
+            ("https://example.com:0/", None),
+            ("https://example.com:65536/", None),
+            ("https://example.com:x/", None),
+            ("http://example.com/", None),
+            ("http://127.0.0.2/", None),
+            ("http://[::2]/", None),
+        ];
+        for (url, expected) in rows {
+            let seen = Endpoint::new(&Secret::test(url), &[])
+                .map(|e| (e.tls, e.authority(), e.port, e.target.clone()));
+            let expected = expected
+                .map(|(tls, host, port, target)| (tls, host.to_owned(), port, target.to_owned()));
+            assert_eq!(seen, expected, "{url}");
+        }
+    }
+
+    /// S6: the entry's headers follow `Mcp-Name` (or `Mcp-Method`) in lower-cased name order, one
+    /// `Name: value` line each with the name as registered. An entry with a header whose reference did not resolve has
+    /// no endpoint (S4). Names and values outside the grammar are refused at load (the settings rows).
+    #[test]
+    fn header_rows() {
+        let headers = [
+            ("X-Zeta".to_owned(), literal("z")),
+            ("authorization".to_owned(), literal("Bearer t")),
+            ("X-api-Key".to_owned(), literal("k 1")),
+        ];
+        let ep = Endpoint::new(&Secret::test(LEARN_URL), &headers).unwrap();
+        let lines = "authorization: Bearer t\r\nX-api-Key: k 1\r\nX-Zeta: z\r\n\r\n";
+        for (line, last) in [
+            (call(1), "Mcp-Name: microsoft_docs_search\r\n"),
+            (list(2), "Mcp-Method: tools/list\r\n"),
+        ] {
+            let bytes = String::from_utf8(admitted(line.as_bytes(), &mut 0).bytes(&ep)).unwrap();
+            assert!(bytes.ends_with(&format!("{last}{lines}{line}")), "{bytes}");
+        }
+        let unresolved = [
+            ("X-A".to_owned(), literal("a")),
+            ("X-K".to_owned(), settings::Value::Ref("K".to_owned())),
+        ];
+        assert!(Endpoint::new(&Secret::test(LEARN_URL), &unresolved).is_none());
+    }
+
+    /// S6: the requests of the Learn entry (no headers) equal the golden vectors byte for byte, and an entry with a
+    /// non-default port, a query and headers has every part of the head in its fixed order.
+    #[test]
+    fn registered_request_bytes() {
+        let learn = endpoint(LEARN_URL);
+        let vectors: [&[u8]; 6] = [
+            include_bytes!("../tests/vectors/learn/request/1-discover.http"),
+            include_bytes!("../tests/vectors/learn/request/2-list.http"),
+            include_bytes!("../tests/vectors/learn/request/3-search.http"),
+            include_bytes!("../tests/vectors/learn/request/4-fetch-byte.http"),
+            include_bytes!("../tests/vectors/learn/request/5-fetch-int16.http"),
+            include_bytes!("../tests/vectors/learn/request/6-fetch-uint16.http"),
+        ];
+        let mut discovers = 0;
+        for (i, vector) in vectors.into_iter().enumerate() {
+            let body = vector.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+            let req = admitted(&vector[body..], &mut discovers);
+            assert_eq!(req.bytes(&learn), vector, "vector {}", i + 1);
+        }
+        let ep = Endpoint::new(
+            &Secret::test("https://example.com:8443/mcp?k=v"),
+            &[
+                ("X-B".to_owned(), literal("2")),
+                ("x-a".to_owned(), literal("1")),
+            ],
+        )
+        .unwrap();
+        let line = call(7);
+        assert_eq!(
+            String::from_utf8(admitted(line.as_bytes(), &mut 0).bytes(&ep)).unwrap(),
+            format!(
+                "POST /mcp?k=v HTTP/1.1\r\nHost: example.com:8443\r\nContent-Type: application/json\r\n\
+                 Accept: application/json, text/event-stream\r\nAccept-Encoding: identity\r\n\
+                 Connection: close\r\nContent-Length: {}\r\nMCP-Protocol-Version: 2026-07-28\r\n\
+                 Mcp-Method: tools/call\r\nMcp-Name: microsoft_docs_search\r\nx-a: 1\r\nX-B: 2\r\n\r\n{line}",
+                line.len()
+            )
+        );
+        let v6 = endpoint("http://[::1]:3000/");
+        let bytes = String::from_utf8(admitted(list(1).as_bytes(), &mut 0).bytes(&v6)).unwrap();
+        assert!(
+            bytes.starts_with("POST / HTTP/1.1\r\nHost: [::1]:3000\r\n"),
+            "{bytes}"
+        );
+    }
+
+    /// S6: `http` connects only when every address of the resolver's answer is loopback (`127.0.0.0/8` or `::1`);
+    /// `https` tries at most the first four addresses of any answer. A non-loopback answer fails the dial before any
+    /// connection: a request ends with no byte sent (not dispatched), and the start's `server/discover` is a failed
+    /// start. No test address is ever connected.
+    #[tokio::test(start_paused = true)]
+    async fn loopback_http_rows() {
+        let rows: Vec<(bool, Vec<&str>, Option<usize>)> = vec![
+            (false, vec!["127.0.0.1:80"], Some(1)),
+            (false, vec!["[::1]:80", "127.0.0.1:80"], Some(2)),
+            (false, vec!["127.255.255.254:80"], Some(1)),
+            (false, vec!["127.0.0.1:80", "192.0.2.1:80"], None),
+            (false, vec!["[::ffff:127.0.0.1]:80"], None),
+            (false, vec!["0.0.0.0:80"], None),
+            (
+                true,
+                vec![
+                    "192.0.2.1:443",
+                    "192.0.2.2:443",
+                    "192.0.2.3:443",
+                    "192.0.2.4:443",
+                    "192.0.2.5:443",
+                ],
+                Some(4),
+            ),
+        ];
+        for (tls, answer, expected) in rows {
+            let answer: Vec<SocketAddr> = answer.iter().map(|a| a.parse().unwrap()).collect();
+            let seen = addresses(tls, answer.clone()).ok();
+            assert_eq!(
+                seen,
+                expected.map(|n| answer[..n].to_vec()),
+                "{tls} {answer:?}"
+            );
+        }
+        /// A `localhost` answer that is not loopback.
+        fn not_loopback(_: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+            Ok(vec![SocketAddr::from(([0, 0, 0, 0], port))])
+        }
+        let local = endpoint("http://localhost:3000/mcp");
+        let refused = dial(local.clone(), not_loopback)
+            .await
+            .err()
+            .map(|e| e.kind());
+        assert_eq!(refused, Some(io::ErrorKind::PermissionDenied));
+        for (line, events) in [(list(1), "failed 1"), (discover(1), "close Exited")] {
+            let connector = {
+                let local = local.clone();
+                Connector::new(move || dial(local.clone(), not_loopback))
+            };
+            let rec = Recorder::new();
+            let (_reader, mut writer) = spawn(rec.clone(), local.clone(), connector);
+            writer
+                .write_all(format!("{line}\n").as_bytes())
+                .await
+                .unwrap();
+            writer.flush().await.unwrap();
+            rec.wait(1).await;
+            assert_eq!(rec.events(), [events], "{line}: no byte was sent");
+        }
+    }
+
+    /// S6: a call of any tool name of the grammar, with absent, null or object arguments, goes out under its own
+    /// `Mcp-Name`; a malformed name or arguments of another type is a violation and is never sent.
+    #[tokio::test(start_paused = true)]
+    async fn any_listed_tool_is_admitted() {
+        let long = "a".repeat(128);
+        let calls = [
+            (
+                "microsoft_docs_search",
+                r#","arguments":{"query":"System.Byte.MaxValue Field"}"#,
+            ),
+            (
+                "microsoft_docs_fetch",
+                r#","arguments":{"url":"https://example.com/","extra":1}"#,
+            ),
+            ("microsoft_code_sample_search", ""),
+            ("Notes.Search-v2_x", r#","arguments":null"#),
+            (long.as_str(), r#","arguments":{}"#),
+        ];
+        let mut rig = rig((1..=5)
+            .map(|id| Script::Reply(json_reply(&result(id))))
+            .collect());
+        for (id, (name, args)) in (1u64..).zip(calls) {
+            rig.send(&format!(
+                r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"{name}"{args}}}}}"#
+            ))
+            .await;
+            assert_eq!(
+                rig.line().await,
+                Some(format!("{}\n", result(id))),
+                "{name}"
+            );
+        }
+        let names: Vec<String> = rig
+            .requests()
+            .iter()
+            .map(|r| {
+                r.lines()
+                    .find(|l| l.starts_with("Mcp-Name"))
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(names, calls.map(|(name, _)| format!("Mcp-Name: {name}")));
+        let refused = [
+            ("empty name", r#"{"name":""}"#.to_owned()),
+            ("129 bytes", format!(r#"{{"name":"{}"}}"#, "a".repeat(129))),
+            ("space", r#"{"name":"a b"}"#.to_owned()),
+            ("slash", r#"{"name":"a/b"}"#.to_owned()),
+            ("colon", r#"{"name":"a:b"}"#.to_owned()),
+            ("CRLF", r#"{"name":"a\r\nX-Injected: 1"}"#.to_owned()),
+            ("not ASCII", r#"{"name":"t\u00e9"}"#.to_owned()),
+            ("not a string", r#"{"name":1}"#.to_owned()),
+            ("no name", r#"{"arguments":{}}"#.to_owned()),
+            (
+                "arguments an array",
+                r#"{"name":"a","arguments":[]}"#.to_owned(),
+            ),
+            (
+                "arguments a string",
+                r#"{"name":"a","arguments":"x"}"#.to_owned(),
+            ),
+            (
+                "arguments a number",
+                r#"{"name":"a","arguments":1}"#.to_owned(),
+            ),
+        ];
+        for (what, params) in refused {
+            let mut rig = self::rig(vec![Script::Reply(json_reply(&result(1)))]);
+            rig.send(&format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{params}}}"#
+            ))
+            .await;
+            assert_eq!(rig.line().await, None, "{what}");
+            assert_eq!(rig.rec.events(), ["close Transport"], "{what}");
+            assert_eq!(rig.dials(), 0, "{what}: never sent");
+        }
+    }
+
+    /// S6: which call goes out is the guard's single-use decision. Behind the real guard, the call it released reaches
+    /// this peer and goes out; a call it did not release is withheld, never reaches the peer and is never sent.
+    #[tokio::test(start_paused = true)]
+    async fn an_unreleased_line_is_not_sent() {
+        use crate::broker::Principal;
+        use crate::guard::{OP_KEY, SCOPE_KEY, SendCounters, Work, spawn_synth_guard};
+        use crate::settings::Mode;
+
+        let sent = Arc::new(SendCounters::default());
+        let state = SynthState::for_link(
+            true,
+            Principal { mode: Mode::H },
+            Arc::default(),
+            sent.clone(),
+        );
+        let (connector, server) = scripted(vec![
+            Script::Reply(json_reply(&result(1))),
+            Script::Reply(json_reply(&result(2))),
+        ]);
+        let (from_peer, to_peer) = spawn(state.clone(), endpoint(LEARN_URL), connector);
+        let mut pipes = spawn_synth_guard(state.clone(), from_peer, to_peer);
+        let owner = state.begin_request(tokio::time::Instant::now() + Duration::from_secs(60));
+        let line = |id: u64, op: u64| {
+            let mut line = serde_json::to_vec(&serde_json::json!({"jsonrpc": "2.0", "id": id,
+                "method": "tools/call", "params": {"name": "any_tool", "arguments": {},
+                "_meta": {SCOPE_KEY: owner.serial(), OP_KEY: op}}}))
+            .unwrap();
+            line.push(b'\n');
+            line
+        };
+        let work = Work::Call {
+            name: "any_tool".to_owned(),
+            arguments: serde_json::json!({}),
+        };
+        let (_, op) = state
+            .issue(&owner, work, state.generation())
+            .expect("a decision");
+        pipes.rmcp_output.write_all(&line(1, op)).await.unwrap();
+        for _ in 0..1000 {
+            if !server.log.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let released = String::from_utf8_lossy(&server.log.lock().unwrap()[0]).into_owned();
+        assert!(released.contains("Mcp-Name: any_tool\r\n"), "{released}");
+        // A second call of the same tool with no decision issued for it.
+        pipes
+            .rmcp_output
+            .write_all(&line(2, u64::MAX))
+            .await
+            .unwrap();
+        for _ in 0..10 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            sent.withheld.load(Ordering::Relaxed),
+            1,
+            "the guard withheld it"
+        );
+        assert_eq!(
+            server.dials.load(Ordering::SeqCst),
+            1,
+            "nothing more was dialed"
+        );
+        assert_eq!(server.log.lock().unwrap().len(), 1, "nothing more was sent");
+    }
+
+    /// S11 D4: a close-delimited error body (no `Content-Length`, not chunked) is a violation, whatever it holds.
+    #[tokio::test(start_paused = true)]
+    async fn d4_close_delimited_error_body_is_a_violation() {
+        let error = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-1,"message":"m"}}"#;
+        let replies = [
+            (
+                "json error",
+                http(
+                    "400 Bad Request",
+                    &["Content-Type: application/json"],
+                    error.as_bytes(),
+                ),
+            ),
+            (
+                "html",
+                http(
+                    "500 Internal Server Error",
+                    &["Content-Type: text/html"],
+                    b"<h1>x",
+                ),
+            ),
+            ("empty", http("503 Service Unavailable", &[], b"")),
+        ];
+        for (name, reply) in replies {
+            let mut rig = rig(vec![Script::Reply(reply)]);
+            rig.send(&list(1)).await;
+            assert_eq!(rig.line().await, None, "{name}: nothing reaches the guard");
+            assert_eq!(rig.rec.events(), ["started 1", "close Transport"], "{name}");
+        }
+    }
+
+    /// S11 D4: an error body of any media type within its cap that is no JSON-RPC error for the request ends only that
+    /// request with no reply, and the binding stays open for the next one.
+    #[tokio::test(start_paused = true)]
+    async fn d4_non_json_error_body_fails_only_the_request() {
+        let error = |id: u64| {
+            format!(r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":-1,"message":"m"}}}}"#)
+        };
+        let framed = |status: &str, media: Option<&str>, body: &str| {
+            let len = format!("Content-Length: {}", body.len());
+            let mut headers = vec![len];
+            headers.extend(media.map(|m| format!("Content-Type: {m}")));
+            let headers: Vec<&str> = headers.iter().map(String::as_str).collect();
+            http(status, &headers, body.as_bytes())
+        };
+        let replies = [
+            (
+                "404 html",
+                framed("404 Not Found", Some("text/html"), "<h1>x"),
+            ),
+            (
+                "500 text",
+                framed("500 Internal Server Error", Some("text/plain"), "oops"),
+            ),
+            ("401 empty", framed("401 Unauthorized", None, "")),
+            ("429 empty", framed("429 Too Many Requests", None, "")),
+            ("503 empty", framed("503 Service Unavailable", None, "")),
+            ("202 empty", framed("202 Accepted", None, "")),
+            (
+                "another id",
+                framed(
+                    "500 Internal Server Error",
+                    Some("application/json"),
+                    &error(9),
+                ),
+            ),
+            (
+                "no media type",
+                framed("500 Internal Server Error", None, &error(1)),
+            ),
+            (
+                "text media type",
+                framed("400 Bad Request", Some("text/plain"), &error(1)),
+            ),
+            (
+                "no id",
+                framed(
+                    "400 Bad Request",
+                    Some("application/json"),
+                    r#"{"error":"bad"}"#,
+                ),
+            ),
+            (
+                "chunked html",
+                http(
+                    "502 Bad Gateway",
+                    &["Content-Type: text/html", "Transfer-Encoding: chunked"],
+                    b"5\r\n<h1>x\r\n0\r\n\r\n",
+                ),
+            ),
+        ];
+        for (name, reply) in replies {
+            let mut rig = rig(vec![
+                Script::Reply(reply),
+                Script::Reply(json_reply(&result(2))),
+            ]);
+            rig.send(&list(1)).await;
+            rig.rec.wait(2).await;
+            assert_eq!(
+                rig.rec.events(),
+                ["started 1", "failed 1"],
+                "{name}: no reply"
+            );
+            rig.send(&list(2)).await;
+            assert_eq!(
+                rig.line().await,
+                Some(format!("{}\n", result(2))),
+                "{name}: still open"
+            );
+            assert_eq!(
+                rig.rec.events(),
+                ["started 1", "failed 1", "started 2"],
+                "{name}"
+            );
+        }
+    }
+
+    /// S11 D4: an error body over its 64 KiB cap, declared or read, is a limit and never truncated.
+    #[tokio::test(start_paused = true)]
+    async fn d4_over_cap_error_body_is_a_limit() {
+        let declared = http(
+            "500 Internal Server Error",
+            &[
+                "Content-Type: application/json",
+                &format!("Content-Length: {}", ERROR_BODY_CAP + 1),
+            ],
+            &vec![b' '; ERROR_BODY_CAP + 1],
+        );
+        let mut chunked = Vec::new();
+        for size in [ERROR_BODY_CAP, 1] {
+            chunked.extend_from_slice(format!("{size:x}\r\n").as_bytes());
+            chunked.resize(chunked.len() + size, b' ');
+            chunked.extend_from_slice(b"\r\n");
+        }
+        chunked.extend_from_slice(b"0\r\n\r\n");
+        let read = http(
+            "500 Internal Server Error",
+            &[
+                "Content-Type: application/json",
+                "Transfer-Encoding: chunked",
+            ],
+            &chunked,
+        );
+        for (name, reply) in [("declared", declared), ("read", read)] {
+            let mut rig = rig(vec![Script::Reply(reply)]);
+            rig.send(&list(1)).await;
+            assert_eq!(rig.line().await, None, "{name}: nothing reaches the guard");
+            assert_eq!(
+                rig.rec.events(),
+                ["started 1", "limit 1", "close Transport"],
+                "{name}"
+            );
+        }
+    }
+
+    /// S11 D5: a line over its cap is refused even when its CRLF is already buffered; a line within the cap whose CRLF
+    /// is split across reads is accepted.
+    #[tokio::test]
+    async fn d5_crlf_line_over_cap_is_refused() {
+        let mut over = Wire {
+            io: &b""[..],
+            buf: b"12345\r\nrest".to_vec(),
+            total: 0,
+        };
+        assert!(matches!(over.crlf_line(4).await, Err(Fail::Violation)));
+        let mut split = Wire {
+            io: &b"\nrest"[..],
+            buf: b"1234\r".to_vec(),
+            total: 0,
+        };
+        assert_eq!(split.crlf_line(4).await.ok(), Some(b"1234".to_vec()));
+        assert_eq!(split.buf, b"rest");
+    }
+
+    /// The host of the Learn entry.
+    const HOST: &str = "learn.microsoft.com";
+
     fn client_hello() -> Vec<u8> {
         let name = rustls::pki_types::ServerName::try_from(HOST)
             .unwrap()
@@ -2015,7 +2594,7 @@ mod tests {
     }
 
     #[test]
-    fn the_tls_client_hello_is_tls13_only_with_the_compiled_name_and_nothing_resumable() {
+    fn the_tls_client_hello_is_tls13_only_with_the_entry_name_and_nothing_resumable() {
         let hello = client_hello();
         let exts = extensions(&hello);
         let get = |kind: u16| {
@@ -2025,7 +2604,7 @@ mod tests {
         };
         // supported_versions: one entry, TLS 1.3.
         assert_eq!(get(43), Some(vec![2, 0x03, 0x04]));
-        // server_name: exactly the compiled host.
+        // server_name: exactly the entry's host.
         let expected: Vec<u8> = [
             &[0u8, (HOST.len() + 3) as u8, 0, 0, HOST.len() as u8][..],
             HOST.as_bytes(),

@@ -25,7 +25,7 @@
       {
         "write": {
           "type": "hello",
-          "relay_version": 1,
+          "relay_version": 2,
           "ipc_version": 2
         }
       },

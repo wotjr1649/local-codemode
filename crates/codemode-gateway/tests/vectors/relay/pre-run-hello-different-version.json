@@ -1,6 +1,6 @@
 {
   "name": "pre-run-hello-different-version",
-  "purpose": "A hello with relay_version 2. The Gateway terminates the core; no run is written.",
+  "purpose": "A hello with relay_version 3. The Gateway terminates the core; no run is written.",
   "phase": "pre-run",
   "allow": [
     "echo"
@@ -13,7 +13,7 @@
       "from": "core",
       "json": {
         "type": "hello",
-        "relay_version": 2,
+        "relay_version": 3,
         "ipc_version": 2
       },
       "gateway": "fault"

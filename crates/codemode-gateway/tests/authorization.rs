@@ -1,41 +1,36 @@
-//! N-10. Closed synthetic inputs. No live account, profile, core or Worker.
+//! N-10. Closed synthetic inputs. No live account, core or Worker. Every start reads a version 3 file that registers
+//! synth by the absolute path of this layout's copy (p4-server-registry S13), as a `--host codex` start.
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-use codemode_gateway::broker::{Decision, Principal, Target, decide};
+use codemode_gateway::broker::{Decision, Principal, Registration, Target, decide};
 use codemode_gateway::guard::{REQUEST_MESSAGES, SessionEnd, Violation};
 use codemode_gateway::record::{
-    HostCategory, JobResult, Record, Revision, Writer, read as read_record, write_at,
+    HostCategory, JobResult, Record, Revision, read as read_record, write_at,
 };
 use codemode_gateway::run::CoreLaunch;
 use codemode_gateway::server::{IDENTITY_REFUSED, INVALID_ARGUMENTS};
 use codemode_gateway::settings::{Configuration, Host, MAX_SETTINGS_BYTES, Mode};
-use codemode_gateway::start::{HINT_VAR, HintResult, StartError, expected_client_name};
+use codemode_gateway::start::{
+    HINT_VAR, HINT_WARNING, HintResult, Refusal, StartError, expected_client_name, label,
+};
 use serde_json::{Value, json};
 
 use gateway::*;
 
-const V1: &str = r#"{"version":1,"profiles":{"session":{"mode":"H","host":"codex","record":false}},"servers":[{"server_id":"synth","allow":["echo"]}]}"#;
 const GATEWAY: &str = "codemode-gateway.exe";
 const BOUND: Duration = Duration::from_secs(15);
-
-fn policy(mode: Mode) -> Value {
-    let grants = json!(["echo-synthetic", "echo-found", "slow-empty"]);
-    let mut value = json!({
-        "version":2,
-        "user":grants,
-        "hosts":{"claude-code":[],"codex":grants},
-        "profiles":{"session":{"mode":"H","host":"codex","record":false,"allow":grants}},
-        "servers":[{"server_id":"synth","allow":grants}]
-    });
-    if mode == Mode::G {
-        value["profiles"]["session"]["mode"] = json!("G");
-    }
-    value
-}
+/// The `--host` of every start here, and so the record label of its sessions (gateway.md §10.11).
+const LABEL: &str = "codex";
+/// synth's one tool that the narrow lists here name.
+const ECHO: &[&str] = &["echo"];
+/// An `allow` that registers synth and grants nothing: it is never started.
+const NONE: &[&str] = &[];
+/// The tools of the three former version 2 grants (echo with two values, slow with none).
+const ECHO_SLOW: &[&str] = &["echo", "slow"];
 
 #[path = "support/private_root.rs"]
 mod private_root;
@@ -46,6 +41,17 @@ mod bounded;
 mod install;
 use install::Install;
 
+/// The registration of a loaded file, every reference unresolved (no file here declares one).
+trait Registered {
+    fn registration(&self) -> Registration;
+}
+
+impl Registered for Configuration {
+    fn registration(&self) -> Registration {
+        Registration::from(self.registry(|_| None))
+    }
+}
+
 /// A fresh, privately inherited synthetic installation: the root is the state root and holds `bin\` with the
 /// executable copies. No permission changes. Never adopt or delete an existing directory.
 struct Root(Install);
@@ -53,9 +59,18 @@ struct Root(Install);
 impl Root {
     fn new(name: &str) -> Self {
         let t = Self(Install::new(&format!("n10-{name}")));
-        t.write(V1.as_bytes());
-        Configuration::load(&t.0.root).expect("positive control for private root");
+        t.load(&t.policy("H", Some(ECHO)))
+            .expect("positive control for private root");
         t
+    }
+    /// A version 3 file in `mode` with no record that registers synth (this layout's copy, by its absolute path)
+    /// with `allow` (None: omitted, every tool synth lists).
+    fn policy(&self, mode: &str, allow: Option<&[&str]>) -> Value {
+        let mut synth = json!({"transport": "stdio", "command": self.0.synth()});
+        if let Some(allow) = allow {
+            synth["allow"] = json!(allow);
+        }
+        json!({"version": 3, "mode": mode, "record": false, "servers": {"synth": synth}})
     }
     fn path(&self) -> PathBuf {
         self.0.settings_path()
@@ -66,12 +81,16 @@ impl Root {
     fn write(&self, bytes: &[u8]) {
         self.0.write_settings(bytes);
     }
-    fn load(&self, value: &Value) -> Result<Configuration, StartError> {
+    /// The current file through the real loader of a `--host codex` start with no repository key.
+    fn read(&self) -> Result<Configuration, Refusal> {
+        Configuration::select(&self.0.root, Some(Host::Codex), None)
+    }
+    fn load(&self, value: &Value) -> Result<Configuration, Refusal> {
         self.write(&serde_json::to_vec(value).unwrap());
-        Configuration::load(&self.0.root)
+        self.read()
     }
     fn command(&self, command: &str) -> Command {
-        let mut c = self.0.command(&[command, "--profile", "session"]);
+        let mut c = self.0.command(&[command, "--host", LABEL]);
         c.env_remove(HINT_VAR)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -107,8 +126,9 @@ impl Root {
         let line: Value = serde_json::from_slice(&doctor.stdout).unwrap();
         assert_eq!(line["root_found"], true);
         assert_eq!(line["settings_valid"], valid);
-        assert_eq!(line["profile"].is_object(), valid);
-        assert!(!String::from_utf8_lossy(&doctor.stdout).contains("echo-synthetic"));
+        assert_eq!(line["mode"].is_string(), valid);
+        assert_eq!(line["servers"].is_u64(), valid);
+        assert!(!String::from_utf8_lossy(&doctor.stdout).contains("echo"));
         let serve = self.output("serve");
         assert_eq!(serve.status.code(), Some(if valid { 0 } else { 2 }));
         if let Some(expected) = reason {
@@ -123,204 +143,159 @@ impl Root {
         assert_eq!(serve.status.success(), valid);
         assert!(serve.stdout.is_empty());
         assert_eq!(serve.stderr.is_empty(), valid);
-        assert!(!String::from_utf8_lossy(&serve.stderr).contains("echo-synthetic"));
+        assert!(!String::from_utf8_lossy(&serve.stderr).contains("echo"));
     }
+}
+
+/// The settings refusal of `result`, by its closed name.
+fn refusal_of(result: Result<Configuration, Refusal>) -> Option<StartError> {
+    result.err().map(|r| r.error)
 }
 
 #[test]
 fn settings_selection_and_limits() {
     let t = Root::new("settings");
-    let old = Configuration::load(&t.0.root).unwrap();
-    assert!(!old.v2());
     t.check_commands(None);
-    let v2 = policy(Mode::H);
-    let session = t.load(&v2).unwrap();
-    assert!(session.v2());
+    let v3 = t.policy("H", Some(ECHO_SLOW));
+    let session = t.load(&v3).unwrap();
+    assert_eq!(session.profile().mode, Mode::H);
     t.check_commands(None);
+    // Version 3 is the one schema: the removed versions 1 and 2 and every other selector are refused.
     for value in [
         json!({}),
         json!(null),
         json!(-1),
         json!(2.0),
-        json!("2"),
+        json!("3"),
         json!(true),
-        json!(3),
+        json!(1),
+        json!(2),
+        json!(4),
     ] {
-        let mut bad = v2.clone();
+        let mut bad = v3.clone();
         bad["version"] = value;
         assert!(t.load(&bad).is_err());
     }
-    let mut mixed: Value = serde_json::from_str(V1).unwrap();
-    mixed["version"] = json!(2);
+    // A version 1 file relabelled as version 3: its profiles are no member of version 3.
+    let mixed = json!({"version": 3,
+        "profiles": {"session": {"mode": "H", "host": "codex", "record": false}},
+        "servers": {"synth": {"transport": "stdio", "command": "synth", "allow": ["echo"]}}});
     assert!(t.load(&mixed).is_err());
-    t.check_commands(Some("schema mismatch for version 2"));
-    for pointer in [
-        "/user",
-        "/hosts/codex",
-        "/profiles/session/allow",
-        "/servers/0/allow",
-    ] {
-        let mut bad = v2.clone();
-        *bad.pointer_mut(pointer).unwrap() = json!(["echo-found", "echo-found"]);
-        assert!(matches!(t.load(&bad), Err(StartError::SettingsDuplicate)));
-    }
-    let mut bad = v2.clone();
-    bad["profiles"]["unused"] =
-        json!({"host":"codex","mode":"H","record":false,"allow":["run-fixed"]});
-    assert!(t.load(&bad).is_err());
-    let mut bad = v2.clone();
-    bad["servers"][0]["allow"] = json!(["run-fixed"]);
-    assert!(t.load(&bad).is_err());
+    t.check_commands(Some("unknown member in $"));
+    let mut bad = v3.clone();
+    bad["servers"]["synth"]["allow"] = json!(["echo", "echo"]);
+    assert_eq!(
+        refusal_of(t.load(&bad)),
+        Some(StartError::SettingsDuplicate)
+    );
     // A missing selector and an unknown member at every level are refused as one invalid schema.
-    let mut bad = v2.clone();
+    let mut bad = v3.clone();
     bad.as_object_mut().unwrap().remove("version");
-    assert!(matches!(t.load(&bad), Err(StartError::SettingsInvalid)));
-    for pointer in ["", "/hosts", "/profiles/session", "/servers/0"] {
-        let mut bad = v2.clone();
+    assert_eq!(refusal_of(t.load(&bad)), Some(StartError::SettingsInvalid));
+    let mut hosts = v3.clone();
+    hosts["hosts"] = json!({"codex": {"mode": "H"}});
+    assert!(t.load(&hosts).is_ok());
+    for pointer in ["", "/hosts", "/hosts/codex", "/servers/synth"] {
+        let mut bad = hosts.clone();
         bad.pointer_mut(pointer).unwrap()["unknown"] = json!(1);
-        assert!(
-            matches!(t.load(&bad), Err(StartError::SettingsInvalid)),
+        assert_eq!(
+            refusal_of(t.load(&bad)),
+            Some(StartError::SettingsInvalid),
             "unknown member at {pointer}"
         );
     }
-    // A grant outside the compiled set is refused in every list position.
-    for pointer in [
-        "/user",
-        "/hosts/codex",
-        "/profiles/session/allow",
-        "/servers/0/allow",
-    ] {
-        for grant in [
-            "echo",
-            "*",
-            "ECHO-FOUND",
-            "echo-found ",
-            "synth/echo",
-            "fail",
-        ] {
-            let mut bad = v2.clone();
-            *bad.pointer_mut(pointer).unwrap() = json!([grant]);
-            assert!(
-                matches!(t.load(&bad), Err(StartError::SettingsInvalid)),
-                "grant outside the set at {pointer}"
-            );
-        }
+    // An `allow` entry outside the grammar is refused: the wildcard, an empty name, a control character, too long.
+    for name in ["*", "", "ech\u{1}o", &"e".repeat(129)] {
+        let mut bad = v3.clone();
+        bad["servers"]["synth"]["allow"] = json!([name]);
+        assert_eq!(
+            refusal_of(t.load(&bad)),
+            Some(StartError::SettingsInvalid),
+            "an allow entry outside the grammar"
+        );
     }
     // Repeated decoded names are found at every depth of the original text, before any schema check.
-    let text = v2.to_string();
+    let text = v3.to_string();
     for (from, to) in [
-        (r#""version":2"#, r#""version":2,"version":2"#),
-        (r#""codex":["#, r#""codex":[],"codex":["#),
-        (r#""session":{"#, r#""session":{},"session":{"#),
+        (r#""version":3"#, r#""version":3,"version":3"#),
+        (r#""synth":{"#, r#""synth":{},"synth":{"#),
         (r#""record":false"#, r#""record":false,"rec\u006frd":false"#),
         (
-            r#""server_id":"synth""#,
-            r#""server_id":"synth","server_id":"synth""#,
+            r#""transport":"stdio""#,
+            r#""transport":"stdio","transport":"stdio""#,
         ),
     ] {
         assert!(text.contains(from), "fixture text changed");
         t.write(text.replacen(from, to, 1).as_bytes());
-        assert!(
-            matches!(
-                Configuration::load(&t.0.root),
-                Err(StartError::SettingsDuplicate)
-            ),
+        assert_eq!(
+            refusal_of(t.read()),
+            Some(StartError::SettingsDuplicate),
             "repeated name for {from}"
         );
     }
-    for version in [V1.to_owned(), v2.to_string()] {
+    for version in [v3.to_string(), t.policy("H", None).to_string()] {
         let repeated = version.replacen(
             r#""record":false"#,
             r#""record":false,"rec\u006frd":true"#,
             1,
         );
         t.write(repeated.as_bytes());
-        assert!(matches!(
-            Configuration::load(&t.0.root),
-            Err(StartError::SettingsDuplicate)
-        ));
+        assert_eq!(refusal_of(t.read()), Some(StartError::SettingsDuplicate));
         let mut bytes = version.into_bytes();
         bytes.resize(MAX_SETTINGS_BYTES, b' ');
         t.write(&bytes);
-        assert!(Configuration::load(&t.0.root).is_ok());
+        assert!(t.read().is_ok());
         bytes.push(b' ');
         t.write(&bytes);
-        assert!(matches!(
-            Configuration::load(&t.0.root),
-            Err(StartError::SettingsTooLarge)
-        ));
+        assert_eq!(refusal_of(t.read()), Some(StartError::SettingsTooLarge));
     }
+    // No file is the version 3 default: valid, mode G, no server.
     fs::remove_file(t.path()).unwrap();
-    t.check_commands(Some("no file: --profile needs a version 1 or 2 file"));
-    assert!(session.v2() && !old.v2());
+    t.check_commands(None);
+    assert_eq!(t.doctor_json()["servers"], 0);
+    assert_eq!(session.profile().mode, Mode::H);
 }
 
+/// p4-server-registry S2 through the production session: registration is the grant. `allow: []` registers a
+/// server that is never started and grants nothing; a list grants exactly its tools, with any arguments and the schema
+/// as synth lists it; an omitted `allow` grants every tool, one the listing lacks included, and never `*`. A listing
+/// adds no grant. Counts come from the scripted recipient.
 #[tokio::test(start_paused = true)]
-async fn intersection() {
-    let t = Root::new("intersection");
-    let p = Principal {
-        host: Some(Host::Codex),
-        mode: Mode::H,
-    };
-    for role in [
-        "/user",
-        "/hosts/codex",
-        "/profiles/session/allow",
-        "/servers/0/allow",
+async fn registration_is_the_grant() {
+    let t = Root::new("grant");
+    // The decision table on loaded files, by mode: Run only in G; a tool by the list alone.
+    for (allow, server, tools) in [
+        (Some(NONE), false, [false, false, false, false]),
+        (Some(ECHO), true, [true, false, false, false]),
+        (None, true, [true, true, true, false]),
     ] {
-        let mut data = policy(Mode::H);
-        *data.pointer_mut(role).unwrap() = json!([]);
-        let r = t.load(&data).unwrap().registration("session").unwrap();
-        assert!(r.pairs().is_empty());
-        assert_eq!(
-            decide(&r, &p, &Target::Server("synth".into())),
-            Decision::Deny
-        );
+        for mode in [Mode::G, Mode::H] {
+            let name = if mode == Mode::G { "G" } else { "H" };
+            let cfg = t.load(&t.policy(name, allow)).unwrap();
+            assert_eq!(cfg.profile().mode, mode);
+            let r = cfg.registration();
+            let p = Principal { mode };
+            let allowed = |target: Target| decide(&r, &p, &target) == Decision::Allow;
+            assert_eq!(allowed(Target::Run), mode == Mode::G);
+            assert_eq!(allowed(Target::Server("synth".into())), server);
+            assert!(!allowed(Target::Server("other".into())));
+            for (tool, expected) in ["echo", "slow", "nope", "*"].into_iter().zip(tools) {
+                assert_eq!(
+                    allowed(Target::Tool("synth".into(), tool.into())),
+                    expected,
+                    "{name} {tool}"
+                );
+                assert!(!allowed(Target::Tool("other".into(), tool.into())));
+            }
+        }
     }
-    let mut data = policy(Mode::H);
-    data["user"] = json!(["echo-found"]);
-    data["hosts"]["codex"] = json!(["echo-synthetic"]);
-    let mismatched = t.load(&data).unwrap().registration("session").unwrap();
-    assert!(mismatched.pairs().is_empty());
-    data["hosts"]["codex"] = json!(["echo-found"]);
-    let matching = t.load(&data).unwrap().registration("session").unwrap();
-    assert_eq!(matching.pairs(), [("synth".into(), "echo".into())]);
-    assert_eq!(decide(&matching, &p, &Target::Run), Decision::Deny);
-    assert_eq!(
-        decide(
-            &matching,
-            &Principal {
-                host: Some(Host::ClaudeCode),
-                ..p
-            },
-            &Target::Server("synth".into())
-        ),
-        Decision::Deny
-    );
-    assert!(mismatched.pairs().is_empty());
-    // Four lists that each overlap another but share no grant give nothing.
-    data["user"] = json!(["echo-found", "echo-synthetic"]);
-    data["hosts"]["codex"] = json!(["echo-found"]);
-    data["profiles"]["session"]["allow"] = json!(["echo-synthetic", "echo-found"]);
-    data["servers"][0]["allow"] = json!(["echo-synthetic"]);
-    assert!(
-        t.load(&data)
-            .unwrap()
-            .registration("session")
-            .unwrap()
-            .pairs()
-            .is_empty()
-    );
 
-    // The same decision at the real recipient. Removing any one layer leaves an empty projection: no child,
-    // no downstream message and the same indistinguishable denial. Counts come from the scripted recipient.
-    let full = ["echo-synthetic", "echo-found", "slow-empty"];
-    for removed in 0..4 {
-        let list = |layer: usize| choose(layer != removed, &full);
-        let cfg = t.load(&layers(list(0), list(1), list(2), list(3))).unwrap();
+    // `allow: []`: no child, no downstream message and the same indistinguishable denial.
+    let cfg = t.load(&t.policy("H", Some(NONE))).unwrap();
+    for rev in [Rev::Legacy, Rev::Modern] {
         let seen = Arc::new(Seen::default());
         let probe = seen.clone();
-        h_session(&cfg, Rev::Modern, seen, |mut w| async move {
+        h_session(&cfg, rev, seen, |mut w| async move {
             w.ready().await;
             assert!(w.names().await.is_empty());
             assert!(denied_h(
@@ -333,30 +308,12 @@ async fn intersection() {
             );
         })
         .await;
-        assert_eq!((probe.starts(), probe.total()), (0, 0), "layer {removed}");
+        assert_eq!((probe.starts(), probe.total()), (0, 0), "{rev:?}");
     }
-    // Disjoint targets: both names exist in some layer, but no complete tuple is effective everywhere.
-    let cfg = t
-        .load(&layers(&["echo-found"], &["echo-synthetic"], &full, &full))
-        .unwrap();
-    let seen = Arc::new(Seen::default());
-    let probe = seen.clone();
-    h_session(&cfg, Rev::Legacy, seen, |mut w| async move {
-        w.ready().await;
-        assert!(w.names().await.is_empty());
-        assert!(denied_h(
-            &w.call("synth__echo", json!({"message": "found"})).await
-        ));
-        assert!(denied_h(
-            &w.call("synth__echo", json!({"message": "synthetic"})).await
-        ));
-    })
-    .await;
-    assert_eq!((probe.starts(), probe.total()), (0, 0));
 
-    // Positive control: every layer allows everything. One start, one list, and the exact recipient payloads.
+    // A list: one start, one list, exactly its tools with any arguments, and synth's own schema.
     for rev in [Rev::Legacy, Rev::Modern] {
-        let cfg = t.load(&layers(&full, &full, &full, &full)).unwrap();
+        let cfg = t.load(&t.policy("H", Some(ECHO_SLOW))).unwrap();
         let seen = Arc::new(Seen::default());
         let probe = seen.clone();
         h_session(&cfg, rev, seen, |mut w| async move {
@@ -366,50 +323,49 @@ async fn intersection() {
             let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
             assert_eq!(names, ["synth__echo", "synth__slow"]);
             assert!(
-                tools[0]["inputSchema"]["properties"]["message"]["enum"]
-                    == json!(["synthetic", "found"]),
-                "the full enum"
+                tools[0]["inputSchema"] == json!({"type": "object"}),
+                "the schema as synth lists it"
             );
-            assert!(ok_h(
-                &w.call("synth__echo", json!({"message": "found"})).await
-            ));
+            // fail is listed by synth and still not granted: a listing adds no grant.
+            assert!(denied_h(&w.call("synth__fail", json!({})).await));
+            for message in ["found", "synthetic"] {
+                assert!(ok_h(
+                    &w.call("synth__echo", json!({"message": message})).await
+                ));
+            }
         })
         .await;
         assert_eq!(probe.starts(), 1);
         let calls = probe.calls();
-        assert_eq!(calls.len(), 1);
+        assert_eq!(calls.len(), 2);
         assert_eq!(calls[0]["params"]["name"], "echo");
         assert_eq!(calls[0]["params"]["arguments"], json!({"message": "found"}));
+        assert_eq!(
+            calls[1]["params"]["arguments"],
+            json!({"message": "synthetic"})
+        );
     }
 
-    // Narrower: the server list allows one value. The list schema, the call and the recipient all agree.
-    let cfg = t
-        .load(&layers(&full, &full, &full, &["echo-found"]))
-        .unwrap();
+    // Omitted: every tool synth lists, and one it does not list is still decided and sent; `*` names no tool.
+    let cfg = t.load(&t.policy("H", None)).unwrap();
     let seen = Arc::new(Seen::default());
     let probe = seen.clone();
     h_session(&cfg, Rev::Modern, seen, |mut w| async move {
         w.ready().await;
-        let list = w.list().await;
-        let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 1);
-        assert_eq!(tools[0]["name"], "synth__echo");
-        assert!(
-            tools[0]["inputSchema"]["properties"]["message"]["enum"] == json!(["found"]),
-            "the narrowed enum"
+        assert_eq!(
+            w.names().await,
+            ["synth__echo", "synth__fail", "synth__slow"]
         );
-        assert!(denied_h(
-            &w.call("synth__echo", json!({"message": "synthetic"})).await
-        ));
-        assert!(denied_h(&w.call("synth__slow", json!({})).await));
-        assert!(ok_h(
-            &w.call("synth__echo", json!({"message": "found"})).await
-        ));
+        assert!(denied_h(&w.call("synth__*", json!({})).await));
+        assert!(ok_h(&w.call("synth__nope", json!({})).await));
     })
     .await;
-    let calls = probe.calls();
-    assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0]["params"]["arguments"], json!({"message": "found"}));
+    let names: Vec<Value> = probe
+        .calls()
+        .iter()
+        .map(|c| c["params"]["name"].clone())
+        .collect();
+    assert_eq!(names, [json!("nope")], "only the decided call was sent");
 }
 
 #[test]
@@ -421,77 +377,42 @@ fn isolated_bindings() {
         "audience",
         "target",
         "redirect",
-        "command",
-        "args",
-        "env",
         "credentials",
         "url",
+        "headers",
+        "server_id",
     ] {
-        let mut data = policy(Mode::H);
-        data["servers"][0][key] = json!("closed-label");
-        assert!(t.load(&data).is_err());
+        let mut data = t.policy("H", Some(ECHO));
+        data["servers"]["synth"][key] = json!("closed-label");
+        assert!(t.load(&data).is_err(), "closed label {key}");
     }
-    for pointer in ["", "/hosts", "/profiles/session"] {
+    for pointer in ["", "/hosts"] {
         for key in [
             "account", "tenant", "audience", "target", "redirect", "command", "url",
         ] {
-            let mut data = policy(Mode::H);
+            let mut data = t.policy("H", Some(ECHO));
+            data["hosts"] = json!({});
             data.pointer_mut(pointer).unwrap()[key] = json!("closed-label");
             assert!(t.load(&data).is_err(), "closed label at {pointer}");
         }
     }
-    let mut data = policy(Mode::H);
-    data["servers"][0]["server_id"] = json!("other");
-    assert!(t.load(&data).is_err());
-    data["servers"][0]["server_id"] = json!("synth");
-    assert!(t.load(&data).is_ok());
+    // A server is its registered ID: one outside the grammar, and the reserved one, are refused; any other registers.
+    for (id, valid) in [
+        ("other", true),
+        ("synth", true),
+        ("__codemode__", false),
+        ("Synth", false),
+        ("syn_th", false),
+        ("", false),
+    ] {
+        let mut data = t.policy("H", Some(ECHO));
+        let entry = data["servers"]["synth"].take();
+        data["servers"] = json!({ id: entry });
+        assert_eq!(t.load(&data).is_ok(), valid, "server ID {id:?}");
+    }
 }
 
-// ---------------------------------------------------------------- policies and launch records
-
-/// A one-profile H policy with an explicit list for each of the four layers.
-fn layers(user: &[&str], host: &[&str], profile: &[&str], server: &[&str]) -> Value {
-    json!({
-        "version": 2,
-        "user": user,
-        "hosts": {"claude-code": [], "codex": host},
-        "profiles": {"session": {"host": "codex", "mode": "H", "record": false, "allow": profile}},
-        "servers": [{"server_id": "synth", "allow": server}]
-    })
-}
-
-fn choose<'a>(on: bool, list: &'a [&'a str]) -> &'a [&'a str] {
-    if on { list } else { &[] }
-}
-
-/// A G policy: `run_code` needs no grant, so every layer lists only the downstream grants.
-fn run_policy(downstream: &[&str]) -> Value {
-    json!({
-        "version": 2,
-        "user": downstream,
-        "hosts": {"claude-code": [], "codex": downstream},
-        "profiles": {"session": {"host": "codex", "mode": "G", "record": false, "allow": downstream}},
-        "servers": [{"server_id": "synth", "allow": downstream}]
-    })
-}
-
-/// Two Hosts, both modes, all three grants.
-fn four_profiles() -> Value {
-    let all = json!(["echo-synthetic", "echo-found", "slow-empty"]);
-    let tools = all.clone();
-    json!({
-        "version": 2,
-        "user": all,
-        "hosts": {"claude-code": all, "codex": all},
-        "profiles": {
-            "cc-g": {"host": "claude-code", "mode": "G", "record": false, "allow": all},
-            "cc-h": {"host": "claude-code", "mode": "H", "record": false, "allow": tools},
-            "cx-g": {"host": "codex", "mode": "G", "record": false, "allow": all},
-            "cx-h": {"host": "codex", "mode": "H", "record": false, "allow": tools}
-        },
-        "servers": [{"server_id": "synth", "allow": tools}]
-    })
-}
+// ---------------------------------------------------------------- launch records
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Controller {
@@ -500,7 +421,7 @@ enum Controller {
 }
 
 /// A fixed test harness record of who controls a Gateway launch. Qualification follows the controller
-/// field alone. Arguments that look the same never establish trust, and neither does an accepted profile.
+/// field alone. Arguments that look the same never establish trust, and neither does an accepted start.
 #[derive(Clone, Copy)]
 struct LaunchRecord {
     controller: Controller,
@@ -510,10 +431,10 @@ struct LaunchRecord {
 }
 
 impl LaunchRecord {
-    fn qualifies(&self, profile: &str) -> bool {
+    fn qualifies(&self, host: &str) -> bool {
         self.controller == Controller::Operator
             && self.exe == GATEWAY
-            && self.args == ["serve", "--profile", profile]
+            && self.args == ["serve", "--host", host]
             && self.endpoints == "stdio"
     }
 }
@@ -537,11 +458,11 @@ where
     F: FnOnce(Wire) -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
-    let registration = cfg.registration("session").unwrap();
-    let profile = *cfg.profile("session").unwrap();
+    let registration = cfg.registration();
+    let profile = cfg.profile();
     let (end, _) = session(
         &registration,
-        "session",
+        LABEL,
         profile,
         rev,
         synth(seen),
@@ -563,11 +484,11 @@ async fn h_session_after<F, Fut>(
     F: FnOnce(Wire) -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
-    let registration = cfg.registration("session").unwrap();
-    let profile = *cfg.profile("session").unwrap();
+    let registration = cfg.registration();
+    let profile = cfg.profile();
     let (end, _) = session(
         &registration,
-        "session",
+        LABEL,
         profile,
         rev,
         synth_after(seen, after),
@@ -609,35 +530,6 @@ fn announced(pairs: &[(&str, &str)]) -> Value {
     )
 }
 
-// ---------------------------------------------------------------- N10-01 and N10-12: doctor reads no history for v2
-
-#[test]
-fn doctor_v2_observation() {
-    let t = Root::new("history");
-    let mut rec = Record::new("session", Mode::H, HintResult::Unverified, JobResult::Ok);
-    rec.host = HostCategory::Codex;
-    rec.host_revision = Revision::V20260728;
-    rec.synth_revision = Revision::V20260728;
-    Writer::new(&t.0.root, std::process::id())
-        .publish(&rec)
-        .expect("one earlier record");
-    // A v1 file keeps its existing observation.
-    let before = t.doctor_json();
-    assert_eq!(before["observation"]["status"], "observed");
-    assert_eq!(before["invalid_records"], 0);
-    // The same profile name under v2: no record is read, so a historical observation is not proof.
-    t.load(&policy(Mode::H)).unwrap();
-    let after = t.doctor_json();
-    assert_eq!(after["settings_valid"], true);
-    assert_eq!(after["observation"], json!({"status": "UNVERIFIED"}));
-    assert_eq!(after["invalid_records"], 0);
-    assert_eq!(after["profile"], before["profile"]);
-    let keys = |v: &Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
-    assert_eq!(keys(&before), keys(&after), "the record shape is unchanged");
-    let text = serde_json::to_string(&after).unwrap();
-    assert!(!text.contains("echo-"));
-}
-
 // ---------------------------------------------------------------- N10-02
 
 fn hint_rows(t: &Root, rows: &[(Option<&str>, &str)]) {
@@ -649,36 +541,47 @@ fn hint_rows(t: &Root, rows: &[(Option<&str>, &str)]) {
     }
 }
 
+/// Both Hosts in both modes through `hosts.<host>.mode`, which wins over the file's `mode` (gateway.md §10.3). A client
+/// name selects nothing and is not checked (p4-server-registry S9); an initialize without a well-formed client identity
+/// is still the guard's fixed refusal.
 #[tokio::test(start_paused = true)]
 async fn profile_modes() {
     let t = Root::new("modes");
-    let cfg = t.load(&four_profiles()).unwrap();
     let mut qualified = 0;
-    for (name, host, mode) in [
-        ("cc-g", Host::ClaudeCode, Mode::G),
-        ("cc-h", Host::ClaudeCode, Mode::H),
-        ("cx-g", Host::Codex, Mode::G),
-        ("cx-h", Host::Codex, Mode::H),
+    for (host, mode) in [
+        (Host::ClaudeCode, Mode::G),
+        (Host::ClaudeCode, Mode::H),
+        (Host::Codex, Mode::G),
+        (Host::Codex, Mode::H),
     ] {
-        let profile = *cfg.profile(name).unwrap();
-        assert_eq!((profile.host, profile.mode), (Some(host), mode));
-        let registration = cfg.registration(name).unwrap();
+        let (name, other_mode) = match mode {
+            Mode::G => ("G", "H"),
+            Mode::H => ("H", "G"),
+        };
+        let host_name = label(Some(host));
+        let mut data = t.policy(other_mode, Some(ECHO_SLOW));
+        data["hosts"] = json!({ host_name: {"mode": name} });
+        t.write(&serde_json::to_vec(&data).unwrap());
+        let cfg = Configuration::select(&t.0.root, Some(host), None).unwrap();
+        let profile = cfg.profile();
+        assert_eq!(profile.mode, mode);
+        let registration = cfg.registration();
         // The same arguments and endpoints are launched by the operator or by project content. Both start and
-        // serve identically; only the operator's record can support the profile-isolation premise.
+        // serve identically; only the operator's record can support the isolation premise.
         let operator = LaunchRecord {
             controller: Controller::Operator,
             exe: GATEWAY,
-            args: ["serve", "--profile", name],
+            args: ["serve", "--host", host_name],
             endpoints: "stdio",
         };
         let lookalike = LaunchRecord {
             controller: Controller::Project,
             ..operator
         };
-        assert!(operator.qualifies(name) && !lookalike.qualifies(name));
+        assert!(operator.qualifies(host_name) && !lookalike.qualifies(host_name));
         assert!(
             !operator.qualifies("other"),
-            "another profile is another record"
+            "another Host is another record"
         );
         let other = expected_client_name(if host == Host::Codex {
             Host::ClaudeCode
@@ -687,24 +590,31 @@ async fn profile_modes() {
         });
         for rev in [Rev::Legacy, Rev::Modern] {
             for record in [operator, lookalike] {
-                if record.qualifies(name) {
+                if record.qualifies(host_name) {
                     qualified += 1;
                 }
                 let seen = Arc::new(Seen::default());
                 let probe = seen.clone();
                 let (end, rec) = session(
                     &registration,
-                    name,
+                    host_name,
                     profile,
                     rev,
                     synth(seen),
                     CoreLaunch::unavailable(),
                     |mut w| async move {
+                        w.name = expected_client_name(host);
                         w.ready().await;
+                        settled().await;
                         let names = w.names().await;
                         if mode == Mode::G {
                             assert_eq!(names, ["search_tools", "get_tool_definition", "run_code"]);
-                            assert_eq!(probe.starts(), 0, "a list starts nothing");
+                            // The link started with the session (p4-server-registry S7); the G list sends nothing.
+                            assert_eq!(
+                                (probe.starts(), probe.lists()),
+                                (1, 0),
+                                "a list sends nothing"
+                            );
                             let found = w.call("search_tools", json!({"query": "o"})).await;
                             let items = found["result"]["structuredContent"]["items"].clone();
                             let ids: Vec<&str> = items
@@ -734,73 +644,76 @@ async fn profile_modes() {
                             }
                         }
                         if w.rev == Rev::Modern {
-                            // Every request carries its own identity. A contradiction is refused whenever it
-                            // comes, an absent identity is UNVERIFIED and gets the same list, and claims in
-                            // metadata select nothing.
+                            // Every request may carry its own identity. Another Host's client name and an absent
+                            // identity get the same list, and claims in metadata select nothing.
+                            let expected: Vec<&str> = names.iter().map(String::as_str).collect();
                             let mut wrong = w.meta();
                             wrong[META_INFO] = json!({"name": other, "version": "1"});
-                            let r = w.request_raw("tools/list", json!({"_meta": wrong})).await;
-                            assert_eq!(r["error"]["message"], IDENTITY_REFUSED);
                             let mut absent = w.meta();
                             absent.as_object_mut().unwrap().remove(META_INFO);
                             absent["profile"] = json!("other");
                             absent["mode"] = json!("H");
-                            let r = w.request_raw("tools/list", json!({"_meta": absent})).await;
-                            let again: Vec<&str> = r["result"]["tools"]
-                                .as_array()
-                                .unwrap_or_else(|| panic!("absent identity refused"))
-                                .iter()
-                                .map(|t| t["name"].as_str().unwrap())
-                                .collect();
-                            assert_eq!(again, names.iter().map(String::as_str).collect::<Vec<_>>());
+                            for meta in [wrong, absent] {
+                                let r = w.request_raw("tools/list", json!({"_meta": meta})).await;
+                                let again: Vec<&str> = r["result"]["tools"]
+                                    .as_array()
+                                    .unwrap_or_else(|| panic!("an identity refused"))
+                                    .iter()
+                                    .map(|t| t["name"].as_str().unwrap())
+                                    .collect();
+                                assert_eq!(again, expected);
+                            }
                         }
                     },
                 )
                 .await;
                 assert_eq!(end, SessionEnd::Eof);
-                assert_eq!((rec.profile.as_str(), rec.mode), (name, mode));
+                assert_eq!((rec.profile.as_str(), rec.mode), (host_name, mode));
             }
             if rev == Rev::Legacy {
-                // The 2025-11-25 identity arrives in initialize. A contradicting name passes the guard (a
-                // well-formed clientInfo) and reaches the handler, which refuses it: the SDK sends that error
-                // and then fails initialization, so rmcp ends first and the session ends as RmcpClosed. A missing
-                // clientInfo is refused by the guard itself before the SDK, which stays open until the Host's
-                // input ends: Eof. Both answer the same fixed error and start nothing.
-                for (client, expected) in [
-                    (
-                        json!({"name": other, "version": "1"}),
-                        SessionEnd::RmcpClosed,
-                    ),
-                    (Value::Null, SessionEnd::Eof),
+                // The 2025-11-25 identity arrives in initialize. Another Host's client name is accepted and selects
+                // nothing. A missing clientInfo is refused by the guard itself before the SDK, which stays open until
+                // the Host's input ends: Eof. Neither sends anything to the recipient or starts a core.
+                for (client, accepted) in [
+                    (json!({"name": other, "version": "1"}), true),
+                    (Value::Null, false),
                 ] {
                     let (core, peers) = fake_cores();
                     let seen = Arc::new(Seen::default());
                     let probe = seen.clone();
                     let (end, _) = session(
                         &registration,
-                        name,
+                        host_name,
                         profile,
                         rev,
                         synth(seen),
                         core,
                         |mut w| async move {
                             let r = w.initialize(client).await;
-                            assert!(r.get("result").is_none(), "no initialize result");
-                            assert!(
-                                r["error"] == json!({"code": -32602, "message": IDENTITY_REFUSED}),
-                                "the fixed identity refusal"
-                            );
+                            if accepted {
+                                assert!(
+                                    r["result"]["protocolVersion"] == "2025-11-25",
+                                    "another client name is accepted"
+                                );
+                            } else {
+                                assert!(r.get("result").is_none(), "no initialize result");
+                                assert!(
+                                    r["error"]
+                                        == json!({"code": -32602, "message": IDENTITY_REFUSED}),
+                                    "the fixed identity refusal"
+                                );
+                            }
                             assert!(
                                 w.recv_within(Duration::from_millis(200)).await.is_none(),
-                                "nothing follows the refusal"
+                                "nothing follows the answer"
                             );
                         },
                     )
                     .await;
-                    assert!(end == expected, "disposition of the refused initialize");
+                    assert!(end == SessionEnd::Eof, "disposition of the initialize");
                     assert!(
-                        (probe.starts(), probe.total(), peers.starts()) == (0, 0, 0),
-                        "a refused initialize starts and sends nothing"
+                        (probe.lists(), probe.calls().len(), peers.starts()) == (0, 0, 0),
+                        "an initialize lists, calls and starts nothing"
                     );
                 }
             }
@@ -808,11 +721,11 @@ async fn profile_modes() {
     }
     assert_eq!(
         qualified, 8,
-        "one operator record for each profile and revision"
+        "one operator record for each Host, mode and revision"
     );
 
-    // The environment hint through the real commands. A contradiction refuses the start with the fixed line.
-    t.load(&policy(Mode::G)).unwrap();
+    // The environment hint through the real commands. A contradiction is the version 3 warning, not a refusal.
+    t.load(&t.policy("G", Some(ECHO_SLOW))).unwrap();
     hint_rows(
         &t,
         &[
@@ -822,15 +735,14 @@ async fn profile_modes() {
             (Some("true"), "UNVERIFIED"),
         ],
     );
-    let refused = t.output_with_hint("serve", Some("1"));
-    assert_eq!(refused.status.code(), Some(2));
-    assert!(refused.stdout.is_empty());
+    let warned = t.output_with_hint("serve", Some("1"));
+    assert_eq!(warned.status.code(), Some(0));
+    assert!(warned.stdout.is_empty());
     assert!(
-        String::from_utf8(refused.stderr).unwrap().trim_end()
-            == StartError::HintContradiction.message(),
+        String::from_utf8(warned.stderr).unwrap().trim_end() == HINT_WARNING,
         "unexpected startup diagnostic"
     );
-    t.load(&policy(Mode::H)).unwrap();
+    t.load(&t.policy("H", Some(ECHO_SLOW))).unwrap();
     hint_rows(
         &t,
         &[
@@ -846,16 +758,12 @@ async fn profile_modes() {
 #[tokio::test(start_paused = true)]
 async fn g_run_code_needs_no_grant() {
     let t = Root::new("run");
-    let g_session = |cfg: &Configuration| {
-        (
-            cfg.registration("session").unwrap(),
-            *cfg.profile("session").unwrap(),
-        )
-    };
+    let g_session = |cfg: &Configuration| (cfg.registration(), cfg.profile());
 
-    // 1. No grant at all and an empty downstream set: the mode alone permits the run, one submission to the fake
-    // core, unchanged, with only the reserved pairs announced. A scripted rejection reaches the Host with no downstream effect.
-    let cfg = t.load(&run_policy(&[])).unwrap();
+    // 1. A server with `allow: []` and so an empty downstream set: the mode alone permits the run, one submission to
+    // the fake core, unchanged, with only the reserved pairs announced. A scripted rejection reaches the Host with no
+    // downstream effect, and the registered server is never started.
+    let cfg = t.load(&t.policy("G", Some(NONE))).unwrap();
     let (registration, profile) = g_session(&cfg);
     for rev in [Rev::Legacy, Rev::Modern] {
         let (core, mut peers) = fake_cores();
@@ -863,7 +771,7 @@ async fn g_run_code_needs_no_grant() {
         let probe = seen.clone();
         let (end, _) = session(
             &registration,
-            "session",
+            LABEL,
             profile,
             rev,
             synth(seen),
@@ -874,7 +782,7 @@ async fn g_run_code_needs_no_grant() {
                 let mut core = peers.next().await;
                 let run = core.open().await;
                 assert!(
-                    run == json!({"type": "run", "relay_version": 1, "code": "1+1", "announced": announced(&[])}),
+                    run == json!({"type": "run", "relay_version": 2, "code": "1+1", "announced": announced(&[])}),
                     "the run frame"
                 );
                 core.result(rejected()).await;
@@ -891,32 +799,36 @@ async fn g_run_code_needs_no_grant() {
         assert_eq!(end, SessionEnd::Eof);
     }
 
-    // 2. One downstream grant. The announcement lists the pair, never a grant. The
-    // relayed call decides again on the exact arguments.
-    let cfg = t.load(&run_policy(&["echo-synthetic"])).unwrap();
+    // 2. One tool in the list. The announcement lists the pair. The relayed call decides again: on the tool, never on
+    // the arguments.
+    let cfg = t.load(&t.policy("G", Some(ECHO))).unwrap();
     let (registration, profile) = g_session(&cfg);
     let (core, mut peers) = fake_cores();
     let seen = Arc::new(Seen::default());
     let probe = seen.clone();
     let (end, _) = session(
         &registration,
-        "session",
+        LABEL,
         profile,
         Rev::Modern,
         synth(seen),
         core,
         |mut w| async move {
-            for (message, allowed) in [("synthetic", true), ("found", false)] {
+            for (tool, args, allowed) in [
+                ("echo", json!({"message": "synthetic"}), true),
+                ("echo", json!({"message": "found"}), true),
+                ("slow", json!({}), false),
+            ] {
                 w.start_call("run_code", json!({"code": "1+1"})).await;
                 let mut core = peers.next().await;
                 let run = core.open().await;
                 assert_eq!(run["announced"], announced(&[("synth", "echo")]));
                 core.started().await;
-                let outcome = core.call(0, "synth", "echo", json!({"message": message})).await;
+                let outcome = core.call(0, "synth", tool, args.clone()).await;
                 if allowed {
                     assert_eq!(outcome["status"], "response_received");
                     assert!(
-                        outcome["result"]["structuredContent"] == json!({"message": "synthetic"}),
+                        outcome["result"]["structuredContent"] == args,
                         "the recipient's answer"
                     );
                 } else {
@@ -932,28 +844,81 @@ async fn g_run_code_needs_no_grant() {
                 let r = w.recv().await;
                 assert!(r["result"].get("isError").is_none(), "relay case {allowed}");
             }
-            assert_eq!(peers.starts(), 2);
-            assert_eq!(probe.calls().len(), 1, "only the exact tuple reached the recipient");
+            assert_eq!(peers.starts(), 3);
+            assert_eq!(probe.calls().len(), 2, "only the listed tool reached the recipient");
         },
     )
     .await;
     assert_eq!(end, SessionEnd::Eof);
 
-    // 4. Version 1 keeps its contract: the fixed run needs no grant, the announcement comes from the list and
-    // arguments are not filtered. It cannot select a v2 operation.
-    let cfg = t
-        .load(&json!({"version": 1,
-            "profiles": {"session": {"mode": "G", "host": "codex", "record": false}},
-            "servers": [{"server_id": "synth", "allow": ["echo"]}]}))
-        .unwrap();
-    assert!(!cfg.v2());
+    // 3. An omitted `allow` is announced as one wildcard pair of its server (relay version 2, p4-server-registry S8,
+    // S16), from the registry alone: nothing is listed, started or sent for it. Every tool of that server is then decided
+    // at the call, any name of the grammar admitted and `*` never a tool.
+    let cfg = t.load(&t.policy("G", None)).unwrap();
     let (registration, profile) = g_session(&cfg);
     let (core, mut peers) = fake_cores();
     let seen = Arc::new(Seen::default());
     let probe = seen.clone();
     let (end, _) = session(
         &registration,
-        "session",
+        LABEL,
+        profile,
+        Rev::Modern,
+        synth(seen),
+        core,
+        |mut w| async move {
+            w.ready().await;
+            settled().await;
+            let total = probe.total();
+            w.start_call("run_code", json!({"code": "1+1"})).await;
+            let mut core = peers.next().await;
+            let run = core.open().await;
+            assert!(
+                run == json!({"type": "run", "relay_version": 2, "code": "1+1",
+                    "announced": announced(&[("synth", "*")])}),
+                "the run frame with the wildcard pair"
+            );
+            assert_eq!(probe.total(), total, "the announcement sent nothing");
+            core.started().await;
+            let outcome = core.call(0, "synth", "fail", json!({})).await;
+            assert_eq!(outcome["status"], "response_received");
+            let outcome = core.call(1, "synth", "*", json!({})).await;
+            assert!(
+                outcome
+                    == json!({"status": "not_dispatched", "error": gw_body("AuthorizationDenied")}),
+                "the wildcard names no tool"
+            );
+            core.result(completed(
+                json!(null),
+                json!([]),
+                json!([
+                    call_entry(0, "response_received"),
+                    call_entry(1, "not_dispatched")
+                ]),
+            ))
+            .await;
+            let r = w.recv().await;
+            assert!(r["result"].get("isError").is_none());
+            let names: Vec<Value> = probe
+                .calls()
+                .iter()
+                .map(|c| c["params"]["name"].clone())
+                .collect();
+            assert_eq!(names, [json!("fail")]);
+        },
+    )
+    .await;
+    assert_eq!(end, SessionEnd::Eof);
+
+    // 4. The run needs no grant, the announcement comes from the list and arguments are not filtered.
+    let cfg = t.load(&t.policy("G", Some(ECHO))).unwrap();
+    let (registration, profile) = g_session(&cfg);
+    let (core, mut peers) = fake_cores();
+    let seen = Arc::new(Seen::default());
+    let probe = seen.clone();
+    let (end, _) = session(
+        &registration,
+        LABEL,
         profile,
         Rev::Modern,
         synth(seen),
@@ -981,20 +946,15 @@ async fn g_run_code_needs_no_grant() {
     .await;
     assert_eq!(end, SessionEnd::Eof);
 
-    // 5. H never starts a core, in either format.
-    for value in [
-        policy(Mode::H),
-        json!({"version": 1,
-            "profiles": {"session": {"mode": "H", "host": "codex", "record": false}},
-            "servers": [{"server_id": "synth", "allow": ["echo"]}]}),
-    ] {
+    // 5. H never starts a core, with a list or with an omitted `allow`.
+    for value in [t.policy("H", Some(ECHO_SLOW)), t.policy("H", None)] {
         let cfg = t.load(&value).unwrap();
         let (core, peers) = fake_cores();
-        let registration = cfg.registration("session").unwrap();
-        let profile = *cfg.profile("session").unwrap();
+        let registration = cfg.registration();
+        let profile = cfg.profile();
         let (end, _) = session(
             &registration,
-            "session",
+            LABEL,
             profile,
             Rev::Legacy,
             synth(Arc::default()),
@@ -1013,245 +973,501 @@ async fn g_run_code_needs_no_grant() {
 
 // ---------------------------------------------------------------- N10-05 and N10-06
 
-fn v1_policy(mode: &str) -> Value {
-    json!({"version": 1,
-        "profiles": {"session": {"mode": mode, "host": "codex", "record": false}},
-        "servers": [{"server_id": "synth", "allow": ["echo"]}]})
-}
-
 fn structured(r: &Value) -> &Value {
     &r["result"]["structuredContent"]
 }
 
-/// N10-05: discovery shows only what the decision allows and never sends a tool call. A denial before the first
-/// list is one fixed answer for every kind of miss and starts nothing; counters of list pages and tool calls
-/// stay independent. Version 1 passes the reviewed schema unchanged, version 2 narrows it to the grants.
+/// N10-05: discovery shows only what the decision allows and never sends a tool call. A denial is one fixed answer
+/// for every kind of miss and sends nothing; counters of list pages and tool calls stay independent. The schema is
+/// the one synth lists. The link starts with the session (p4-server-registry S7), charged to no request.
 #[tokio::test(start_paused = true)]
 async fn discovery() {
     let t = Root::new("discovery");
-    for (data, v2) in [
-        (v1_policy("G"), false),
-        (run_policy(&["echo-synthetic", "echo-found"]), true),
-    ] {
-        let cfg = t.load(&data).unwrap();
-        assert_eq!(cfg.v2(), v2);
-        for rev in [Rev::Legacy, Rev::Modern] {
-            let seen = Arc::new(Seen::default());
-            let probe = seen.clone();
-            h_session(&cfg, rev, seen, |mut w| async move {
-                w.ready().await;
-                assert_eq!(
-                    w.names().await,
-                    ["search_tools", "get_tool_definition", "run_code"]
-                );
-                assert_eq!((probe.starts(), probe.lists()), (0, 0));
-                // Every miss is the same denial and starts nothing: a tool nobody granted, one that does not
-                // exist, another server, and a decision for a tool synth could never list.
-                let mut denials = Vec::new();
-                for (server, tool) in [
-                    ("synth", "fail"),
-                    ("synth", "slow"),
-                    ("synth", "nope"),
-                    ("synth", "Echo"),
-                    ("other", "echo"),
-                    ("__codemode__", "search_tools"),
-                ] {
-                    let r = w
-                        .call(
-                            "get_tool_definition",
-                            json!({"server_id": server, "tool_id": tool}),
-                        )
-                        .await;
-                    assert!(
-                        gateway_error(&r) == ("AuthorizationDenied".to_owned(), None),
-                        "a denied definition"
-                    );
-                    denials.push(r["result"].clone());
-                }
+    let cfg = t.load(&t.policy("G", Some(ECHO))).unwrap();
+    for rev in [Rev::Legacy, Rev::Modern] {
+        let seen = Arc::new(Seen::default());
+        let probe = seen.clone();
+        h_session(&cfg, rev, seen, |mut w| async move {
+            w.ready().await;
+            settled().await;
+            assert_eq!(
+                w.names().await,
+                ["search_tools", "get_tool_definition", "run_code"]
+            );
+            assert_eq!((probe.starts(), probe.lists()), (1, 0));
+            let negotiation = probe.total();
+            // Every miss is the same denial and sends nothing: a tool nobody granted, one that does not exist, another
+            // server, and a decision for a tool synth could never list.
+            let mut denials = Vec::new();
+            for (server, tool) in [
+                ("synth", "fail"),
+                ("synth", "slow"),
+                ("synth", "nope"),
+                ("synth", "Echo"),
+                ("other", "echo"),
+                ("__codemode__", "search_tools"),
+            ] {
+                let r = w
+                    .call(
+                        "get_tool_definition",
+                        json!({"server_id": server, "tool_id": tool}),
+                    )
+                    .await;
                 assert!(
-                    denials.windows(2).all(|p| p[0] == p[1]),
-                    "one answer for every miss"
+                    gateway_error(&r) == ("AuthorizationDenied".to_owned(), None),
+                    "a denied definition"
                 );
-                // Argument shapes are refused before any decision or start.
-                for bad in [
-                    json!({"server_id": "synth"}),
-                    json!({"server_id": "synth", "tool_id": "echo", "x": 1}),
-                    json!({"server_id": 1, "tool_id": "echo"}),
-                ] {
-                    let r = w.call("get_tool_definition", bad).await;
-                    assert_eq!(gateway_error(&r).0, "InvalidRequest");
-                }
-                for bad in [
-                    json!({"query": ""}),
-                    json!({"query": "o", "cursor": "7"}),
-                    json!({"query": "o", "cursor": "020"}),
-                    json!({"query": "o", "cursor": 20}),
-                    json!({"query": "o", "extra": 1}),
-                ] {
-                    let r = w.call("search_tools", bad).await;
-                    assert_eq!(gateway_error(&r).0, "InvalidRequest");
-                }
-                assert_eq!(
-                    (probe.starts(), probe.total()),
-                    (0, 0),
-                    "no start, no message"
-                );
-
-                // The allowed operations: one list page each, and never a tool call.
-                let found = w.call("search_tools", json!({"query": "ECHO"})).await;
-                let items = structured(&found)["items"].as_array().unwrap().clone();
-                assert_eq!(items.len(), 1);
-                assert_eq!(
-                    (&items[0]["server_id"], &items[0]["tool_id"]),
-                    (&json!("synth"), &json!("echo"))
-                );
-                assert!(structured(&found).get("next_cursor").is_none());
-                assert_eq!((probe.starts(), probe.lists()), (1, 1));
-                let none = w.call("search_tools", json!({"query": "zzzz"})).await;
-                assert_eq!(structured(&none)["items"], json!([]));
-                assert_eq!(probe.lists(), 2);
-                let def = w
-                    .call(
-                        "get_tool_definition",
-                        json!({"server_id": "synth", "tool_id": "echo"}),
-                    )
-                    .await;
-                let def = structured(&def);
-                assert_eq!(
-                    (&def["server_id"], &def["tool_id"]),
-                    (&json!("synth"), &json!("echo"))
-                );
-                if v2 {
-                    assert!(
-                        def["input_schema"]["properties"]["message"]["enum"]
-                            == json!(["synthetic", "found"]),
-                        "narrowed to the grants"
-                    );
-                } else {
-                    assert!(
-                        def["input_schema"] == json!({"type": "object"}),
-                        "unchanged"
-                    );
-                }
-                assert_eq!(probe.lists(), 3);
-                // A canonical cursor is valid syntax. Its range is judged against the freshly matched set, so one
-                // list page is fetched first and the answer is still InvalidRequest. The malformed cursors above
-                // stopped before any fetch.
-                let r = w
-                    .call("search_tools", json!({"query": "o", "cursor": "20"}))
-                    .await;
+                denials.push(r["result"].clone());
+            }
+            assert!(
+                denials.windows(2).all(|p| p[0] == p[1]),
+                "one answer for every miss"
+            );
+            // Argument shapes are refused before any decision or send.
+            for bad in [
+                json!({"server_id": "synth"}),
+                json!({"server_id": "synth", "tool_id": "echo", "x": 1}),
+                json!({"server_id": 1, "tool_id": "echo"}),
+            ] {
+                let r = w.call("get_tool_definition", bad).await;
                 assert_eq!(gateway_error(&r).0, "InvalidRequest");
-                assert_eq!((probe.starts(), probe.lists()), (1, 4));
-                // A denial after the start still sends nothing.
-                let r = w
-                    .call(
-                        "get_tool_definition",
-                        json!({"server_id": "synth", "tool_id": "slow"}),
-                    )
-                    .await;
-                assert_eq!(gateway_error(&r).0, "AuthorizationDenied");
-                assert_eq!((probe.starts(), probe.lists()), (1, 4));
-                assert!(probe.calls().is_empty(), "discovery never calls a tool");
-            })
-            .await;
-        }
+            }
+            for bad in [
+                json!({"query": ""}),
+                json!({"query": "o", "cursor": "7"}),
+                json!({"query": "o", "cursor": "020"}),
+                json!({"query": "o", "cursor": 20}),
+                json!({"query": "o", "extra": 1}),
+            ] {
+                let r = w.call("search_tools", bad).await;
+                assert_eq!(gateway_error(&r).0, "InvalidRequest");
+            }
+            assert_eq!(
+                (probe.starts(), probe.total()),
+                (1, negotiation),
+                "no other start, no message"
+            );
+
+            // The allowed operations: one list page each, and never a tool call.
+            let found = w.call("search_tools", json!({"query": "ECHO"})).await;
+            let items = structured(&found)["items"].as_array().unwrap().clone();
+            assert_eq!(items.len(), 1);
+            assert_eq!(
+                (&items[0]["server_id"], &items[0]["tool_id"]),
+                (&json!("synth"), &json!("echo"))
+            );
+            assert!(structured(&found).get("next_cursor").is_none());
+            assert_eq!((probe.starts(), probe.lists()), (1, 1));
+            let none = w.call("search_tools", json!({"query": "zzzz"})).await;
+            assert_eq!(structured(&none)["items"], json!([]));
+            assert_eq!(probe.lists(), 2);
+            let def = w
+                .call(
+                    "get_tool_definition",
+                    json!({"server_id": "synth", "tool_id": "echo"}),
+                )
+                .await;
+            let def = structured(&def);
+            assert_eq!(
+                (&def["server_id"], &def["tool_id"]),
+                (&json!("synth"), &json!("echo"))
+            );
+            assert!(
+                def["input_schema"] == json!({"type": "object"}),
+                "unchanged"
+            );
+            assert_eq!(probe.lists(), 3);
+            // A canonical cursor is valid syntax. Its range is judged against the freshly matched set, so one
+            // list page is fetched first and the answer is still InvalidRequest. The malformed cursors above
+            // stopped before any fetch.
+            let r = w
+                .call("search_tools", json!({"query": "o", "cursor": "20"}))
+                .await;
+            assert_eq!(gateway_error(&r).0, "InvalidRequest");
+            assert_eq!((probe.starts(), probe.lists()), (1, 4));
+            // A denial after the start still sends nothing.
+            let r = w
+                .call(
+                    "get_tool_definition",
+                    json!({"server_id": "synth", "tool_id": "slow"}),
+                )
+                .await;
+            assert_eq!(gateway_error(&r).0, "AuthorizationDenied");
+            assert_eq!((probe.starts(), probe.lists()), (1, 4));
+            assert!(probe.calls().is_empty(), "discovery never calls a tool");
+        })
+        .await;
     }
 }
 
-/// N10-06: the H name route. Only the exact "server__tool" of a granted tuple is a tool; every alias, case
-/// variant and foreign name is the same unknown tool before any start. Version 1 filters by tool only, version 2
-/// by the exact arguments. Denied calls leave the recipient's counters alone and ids stay strictly increasing.
+/// N10-06: the H name route. Only the exact "server__tool" of an allowed tool is a tool; every alias, case variant
+/// and foreign name is the same unknown tool and sends nothing. A listed tool takes any object. Denied calls leave the
+/// recipient's counters alone and ids stay strictly increasing.
 #[tokio::test(start_paused = true)]
 async fn tool_routes() {
     let t = Root::new("routes");
-    for (data, v2) in [(v1_policy("H"), false), (policy(Mode::H), true)] {
-        let cfg = t.load(&data).unwrap();
-        assert_eq!(cfg.v2(), v2);
-        for rev in [Rev::Legacy, Rev::Modern] {
-            let seen = Arc::new(Seen::default());
-            let probe = seen.clone();
-            h_session(&cfg, rev, seen, |mut w| async move {
-                w.ready().await;
-                for alias in [
-                    "synth__fail",
-                    "synth_echo",
-                    "Synth__echo",
-                    "synth__Echo",
-                    "synth__echo ",
-                    "synth__echo__x",
-                    "synth__",
-                    "other__echo",
-                    "echo",
-                    "__echo",
-                    "__codemode__search_tools",
-                    "search_tools",
-                    "run_code",
-                ] {
-                    let r = w.call(alias, json!({"message": "found"})).await;
-                    assert!(denied_h(&r), "an alias");
-                }
-                assert_eq!((probe.starts(), probe.total()), (0, 0));
-                let names = w.names().await;
+    let cfg = t.load(&t.policy("H", Some(ECHO))).unwrap();
+    for rev in [Rev::Legacy, Rev::Modern] {
+        let seen = Arc::new(Seen::default());
+        let probe = seen.clone();
+        h_session(&cfg, rev, seen, |mut w| async move {
+            w.ready().await;
+            settled().await;
+            let negotiation = probe.total();
+            for alias in [
+                "synth__fail",
+                "synth_echo",
+                "Synth__echo",
+                "synth__Echo",
+                "synth__echo ",
+                "synth__echo__x",
+                "synth__",
+                "other__echo",
+                "echo",
+                "__echo",
+                "__codemode__search_tools",
+                "search_tools",
+                "run_code",
+            ] {
+                let r = w.call(alias, json!({"message": "found"})).await;
+                assert!(denied_h(&r), "an alias");
+            }
+            assert_eq!((probe.starts(), probe.total()), (1, negotiation));
+            let names = w.names().await;
+            assert_eq!(names, vec!["synth__echo"]);
+            assert_eq!(probe.lists(), 1);
+            // A tool synth lists that the list does not name.
+            let slow = w.call("synth__slow", json!({})).await;
+            assert!(!ok_h(&slow));
+            assert!(denied_h(&slow));
+            // Counters: every call of the listed tool is sent, in order and unchanged, under strictly increasing
+            // numeric ids, whatever object it takes.
+            let sequence = [
+                (json!({"message": "synthetic"}), true),
+                (json!({"message": "other"}), true),
+                (json!({"message": "found"}), true),
+                (json!({"message": "Found"}), true),
+                (json!({"anything": [1, {"x": null}]}), true),
+                (json!({"message": "synthetic"}), true),
+            ];
+            for (arguments, allowed) in &sequence {
+                let before = probe.total();
+                let r = w.call("synth__echo", arguments.clone()).await;
+                assert_eq!(ok_h(&r), *allowed, "the exact decision");
+                assert_eq!(denied_h(&r), !*allowed);
                 assert_eq!(
-                    names,
-                    if v2 {
-                        vec!["synth__echo", "synth__slow"]
-                    } else {
-                        vec!["synth__echo"]
-                    }
+                    probe.total(),
+                    before + usize::from(*allowed),
+                    "only allowed calls are sent"
                 );
-                assert_eq!(probe.lists(), 1);
-                // A tool of the other version's grant set.
-                let slow = w.call("synth__slow", json!({})).await;
-                assert_eq!(ok_h(&slow), v2);
-                assert_eq!(denied_h(&slow), !v2);
-                // Counters: only an allowed call is sent, in order, under strictly increasing numeric ids. Version 2
-                // restricts a tool to its granted tuple. Version 1 lets a registered tool take any object, so the
-                // values version 2 denies are sent there, unchanged and in the same position.
-                let sequence = [
-                    (json!({"message": "synthetic"}), true),
-                    (json!({"message": "other"}), !v2),
-                    (json!({"message": "found"}), true),
-                    (json!({"message": "Found"}), !v2),
-                    (json!({"anything": [1, {"x": null}]}), !v2),
-                    (json!({"message": "synthetic"}), true),
-                ];
-                for (arguments, allowed) in &sequence {
-                    let before = probe.total();
-                    let r = w.call("synth__echo", arguments.clone()).await;
-                    assert_eq!(ok_h(&r), *allowed, "the exact decision");
-                    assert_eq!(denied_h(&r), !*allowed);
+            }
+            // The recipient's payloads, in order, from an expectation built apart from the sends above.
+            let expected: Vec<Value> = sequence
+                .iter()
+                .filter(|(_, allowed)| *allowed)
+                .map(|(arguments, _)| arguments.clone())
+                .collect();
+            assert_eq!(expected.len(), 6);
+            let calls: Vec<Value> = probe
+                .calls()
+                .into_iter()
+                .filter(|c| c["params"]["name"] == "echo")
+                .collect();
+            let received: Vec<Value> = calls
+                .iter()
+                .map(|c| c["params"]["arguments"].clone())
+                .collect();
+            assert_eq!(received, expected);
+            let ids: Vec<u64> = calls.iter().map(|c| c["id"].as_u64().unwrap()).collect();
+            assert!(
+                ids.windows(2).all(|p| p[0] < p[1]),
+                "numeric, strictly increasing"
+            );
+        })
+        .await;
+    }
+}
+
+/// p4-server-registry S8 through the production session, several servers in ID order: alpha (a list), beta (omitted
+/// `allow`), delta (`allow: []`), epsilon (a peer that never answers, so its link is still starting) and gamma
+/// (whose listing fails with a JSON-RPC error). A G search returns the hits of alpha and beta by server ID, then by
+/// tool name, and one fixed line per server left out (epsilon, still starting, and gamma, failing), naming its ID and
+/// code; delta is skipped without a message. A definition decides first and reads only its named server. An H list
+/// returns the allowed tools of every server in ID order, the failing server left out and counted, and an H call
+/// splits its name at the first `__`.
+#[tokio::test(start_paused = true)]
+async fn search_definition_and_h_across_servers() {
+    let t = Root::new("servers");
+    let entry = |allow: Option<&[&str]>| {
+        let mut e = json!({"transport": "stdio", "command": t.0.synth()});
+        if let Some(allow) = allow {
+            e["allow"] = json!(allow);
+        }
+        e
+    };
+    let servers = json!({"alpha": entry(Some(ECHO_SLOW)), "beta": entry(None), "delta": entry(Some(NONE)),
+        "epsilon": entry(Some(ECHO)), "gamma": entry(Some(ECHO))});
+    let found = |pairs: &[(&str, &str)]| -> Value {
+        let description = |tool: &str| match tool {
+            "echo" => "Returns the arguments as JSON text and as structuredContent.",
+            "fail" => "Returns a tool error.",
+            _ => "Answers after 7 seconds.",
+        };
+        let items: Vec<Value> = pairs
+            .iter()
+            .map(|(s, tool)| json!({"server_id": s, "tool_id": tool, "description": description(tool)}))
+            .collect();
+        json!({ "items": items })
+    };
+
+    // G: search, definitions.
+    let cfg = t
+        .load(&json!({"version": 3, "mode": "G", "record": false, "servers": servers}))
+        .unwrap();
+    for rev in [Rev::Legacy, Rev::Modern] {
+        let seen: [Arc<Seen>; 4] = Default::default();
+        let held = Arc::default();
+        let launch = per_server(vec![
+            ("alpha", synth(seen[0].clone())),
+            ("beta", synth(seen[1].clone())),
+            ("delta", synth(seen[2].clone())),
+            ("epsilon", stalled(held)),
+            ("gamma", synth_after(seen[3].clone(), After::ListRpcError)),
+        ]);
+        let probes = seen.clone();
+        let (end, rec) = session(
+            &cfg.registration(),
+            LABEL,
+            cfg.profile(),
+            rev,
+            launch,
+            CoreLaunch::unavailable(),
+            |mut w| async move {
+                w.ready().await;
+                settled().await;
+                let r = w.call("search_tools", json!({"query": "o"})).await;
+                assert!(ok_h(&r), "{rev:?}: a search with servers left out is a result");
+                let want = found(&[
+                    ("alpha", "echo"),
+                    ("alpha", "slow"),
+                    ("beta", "echo"),
+                    ("beta", "fail"),
+                    ("beta", "slow"),
+                ]);
+                assert_eq!(r["result"]["structuredContent"], want, "{rev:?}");
+                assert_eq!(
+                    r["result"]["content"][0]["text"],
+                    format!(
+                        "{want}\nserver epsilon unavailable: ServerUnavailable\nserver gamma unavailable: DownstreamError"
+                    ),
+                    "{rev:?}: one fixed line per server left out, in ID order"
+                );
+                let def = |server: &str, tool: &str| {
+                    json!({"server_id": server, "tool_id": tool})
+                };
+                let ok = w.call("get_tool_definition", def("beta", "fail")).await;
+                assert_eq!(
+                    (&ok["result"]["structuredContent"]["server_id"], &ok["result"]["structuredContent"]["tool_id"]),
+                    (&json!("beta"), &json!("fail")),
+                    "{rev:?}: an omitted allow grants every tool"
+                );
+                let lists = probes.iter().map(|p| p.lists()).collect::<Vec<_>>();
+                for (server, tool) in [("alpha", "fail"), ("delta", "echo"), ("zeta", "echo")] {
+                    let r = w.call("get_tool_definition", def(server, tool)).await;
                     assert_eq!(
-                        probe.total(),
-                        before + usize::from(*allowed),
-                        "only allowed calls are sent"
+                        gateway_error(&r),
+                        ("AuthorizationDenied".to_owned(), None),
+                        "{rev:?}: {server} {tool}"
                     );
                 }
-                // The recipient's payloads, in order, from an expectation built apart from the sends above.
-                let expected: Vec<Value> = sequence
-                    .iter()
-                    .filter(|(_, allowed)| *allowed)
-                    .map(|(arguments, _)| arguments.clone())
-                    .collect();
-                assert_eq!(expected.len(), if v2 { 3 } else { 6 });
-                let calls: Vec<Value> = probe
-                    .calls()
-                    .into_iter()
-                    .filter(|c| c["params"]["name"] == "echo")
-                    .collect();
-                let received: Vec<Value> = calls
-                    .iter()
-                    .map(|c| c["params"]["arguments"].clone())
-                    .collect();
-                assert_eq!(received, expected);
-                let ids: Vec<u64> = calls.iter().map(|c| c["id"].as_u64().unwrap()).collect();
-                assert!(
-                    ids.windows(2).all(|p| p[0] < p[1]),
-                    "numeric, strictly increasing"
+                assert_eq!(
+                    probes.iter().map(|p| p.lists()).collect::<Vec<_>>(),
+                    lists,
+                    "{rev:?}: a denial sends nothing"
                 );
-            })
-            .await;
-        }
+                let failing = w.call("get_tool_definition", def("gamma", "echo")).await;
+                assert_eq!(
+                    gateway_error(&failing),
+                    ("DownstreamError".to_owned(), None),
+                    "{rev:?}: an unavailable server gives its own code"
+                );
+                // The definition read gamma's listing only; the failing link stays usable.
+                assert_eq!(
+                    probes.iter().map(|p| p.lists()).collect::<Vec<_>>(),
+                    [lists[0], lists[1], 0, lists[3] + 1],
+                    "{rev:?}: the named server's listing only"
+                );
+                assert_eq!(probes[2].starts(), 0, "{rev:?}: allow [] is never started");
+            },
+        )
+        .await;
+        assert_eq!(end, SessionEnd::Eof, "{rev:?}");
+        assert!(
+            rec.codes.downstream_error >= 1,
+            "{rev:?}: the failure is counted"
+        );
+    }
+
+    // H: the list in ID order with the failing server left out and counted; names split at the first `__`.
+    let mut servers = servers;
+    servers.as_object_mut().unwrap().remove("epsilon");
+    let cfg = t
+        .load(&json!({"version": 3, "mode": "H", "record": false, "servers": servers}))
+        .unwrap();
+    for rev in [Rev::Legacy, Rev::Modern] {
+        let seen: [Arc<Seen>; 4] = Default::default();
+        let launch = per_server(vec![
+            ("alpha", synth(seen[0].clone())),
+            ("beta", synth(seen[1].clone())),
+            ("delta", synth(seen[2].clone())),
+            ("gamma", synth_after(seen[3].clone(), After::ListRpcError)),
+        ]);
+        let probes = seen.clone();
+        let (end, rec) = session(
+            &cfg.registration(),
+            LABEL,
+            cfg.profile(),
+            rev,
+            launch,
+            CoreLaunch::unavailable(),
+            |mut w| async move {
+                w.ready().await;
+                assert_eq!(
+                    w.names().await,
+                    [
+                        "alpha__echo",
+                        "alpha__slow",
+                        "beta__echo",
+                        "beta__fail",
+                        "beta__slow"
+                    ],
+                    "{rev:?}"
+                );
+                for (name, sent) in [
+                    ("beta__a_b", "a_b"),
+                    ("beta__x__y", "x__y"),
+                    ("gamma__echo", "echo"),
+                ] {
+                    let r = w.call(name, json!({})).await;
+                    assert!(ok_h(&r), "{rev:?}: {name}");
+                    let server = if name.starts_with("beta") { 1 } else { 3 };
+                    let last = probes[server].calls().last().cloned().unwrap_or_default();
+                    assert_eq!(
+                        last["params"]["name"], sent,
+                        "{rev:?}: {name} split at the first __"
+                    );
+                }
+                for name in [
+                    "alpha__fail",
+                    "delta__echo",
+                    "gamma__slow",
+                    "beta_echo",
+                    "__beta__echo",
+                ] {
+                    assert!(denied_h(&w.call(name, json!({})).await), "{rev:?}: {name}");
+                }
+                assert_eq!(probes[0].calls().len(), 0, "{rev:?}: nothing reached alpha");
+                assert_eq!(probes[2].starts(), 0, "{rev:?}: allow [] is never started");
+            },
+        )
+        .await;
+        assert_eq!(end, SessionEnd::Eof, "{rev:?}");
+        assert_eq!(
+            rec.codes.downstream_error, 1,
+            "{rev:?}: the left-out server is counted"
+        );
+    }
+}
+
+/// p4-server-registry S8 (review R1): inside one run, a link lost outside a listing leaves only its own server out of
+/// the run's later discoveries. a's call result reaches the core, then a's output ends (its exit) with no listing in
+/// progress; the same run's search returns b's hit with the fixed line for a (not a whole-result ServerUnavailable), a
+/// definition of b is b's own, and one of a is a's own ServerUnavailable. Nothing more reaches a and a is not started
+/// again in the run.
+#[tokio::test(start_paused = true)]
+async fn a_link_lost_outside_a_listing_leaves_only_its_server_out_in_the_run() {
+    let t = Root::new("lost-outside");
+    let entry = json!({"transport": "stdio", "command": t.0.synth(), "allow": ["echo"]});
+    let cfg = t
+        .load(&json!({"version": 3, "mode": "G", "record": false,
+            "servers": {"a": entry.clone(), "b": entry}}))
+        .unwrap();
+    for rev in [Rev::Legacy, Rev::Modern] {
+        let seen: [Arc<Seen>; 2] = Default::default();
+        let ctl = SynthCtl::new();
+        let launch = per_server(vec![
+            ("a", synth_ctl(seen[0].clone(), Down::V2025, ctl.clone())),
+            ("b", synth(seen[1].clone())),
+        ]);
+        let (core, mut peers) = fake_cores();
+        let probes = seen.clone();
+        let (end, _) = session(
+            &cfg.registration(),
+            LABEL,
+            cfg.profile(),
+            rev,
+            launch,
+            core,
+            |mut w| async move {
+                w.ready().await;
+                settled().await;
+                w.start_call("run_code", json!({"code": "1+1"})).await;
+                let mut core = peers.next().await;
+                core.open().await;
+                core.started().await;
+                let called = core
+                    .call(0, "a", "echo", json!({"message": "synthetic"}))
+                    .await;
+                assert_eq!(called["status"], "response_received", "{rev:?}: {called}");
+                // a exits after its result reached the core, with no listing in progress.
+                observe_close(&ctl).await;
+                let found = core
+                    .call(1, "__codemode__", "search_tools", json!({"query": "echo"}))
+                    .await;
+                let want = json!({"items": [{"server_id": "b", "tool_id": "echo",
+                    "description": "Returns the arguments as JSON text and as structuredContent."}]});
+                assert_eq!(
+                    found,
+                    json!({"status": "response_received", "result": {
+                        "content": [{"type": "text",
+                            "text": format!("{want}\nserver a unavailable: ServerUnavailable")}],
+                        "isError": false, "structuredContent": want}}),
+                    "{rev:?}: b's hit and a's fixed line"
+                );
+                let def = |server: &str| json!({"server_id": server, "tool_id": "echo"});
+                let b = core
+                    .call(2, "__codemode__", "get_tool_definition", def("b"))
+                    .await;
+                assert_eq!(b["status"], "response_received", "{rev:?}: {b}");
+                assert_eq!(
+                    (
+                        &b["result"]["structuredContent"]["server_id"],
+                        &b["result"]["structuredContent"]["tool_id"]
+                    ),
+                    (&json!("b"), &json!("echo")),
+                    "{rev:?}: b's own definition"
+                );
+                let a = core
+                    .call(3, "__codemode__", "get_tool_definition", def("a"))
+                    .await;
+                assert_eq!(
+                    a["result"]["structuredContent"]["codemode"]["error"], "ServerUnavailable",
+                    "{rev:?}: {a}"
+                );
+                assert_eq!(
+                    (probes[0].lists(), probes[0].calls().len(), probes[0].starts()),
+                    (0, 1, 1),
+                    "{rev:?}: nothing more reached a and a was not started again"
+                );
+                assert_eq!(probes[1].lists(), 2, "{rev:?}: b listed for the search and the definition");
+                let calls: Vec<Value> = (0..4).map(|i| call_entry(i, "response_received")).collect();
+                core.result(completed(json!(0), json!([]), json!(calls))).await;
+                let answer = w.recv().await;
+                assert!(ok_h(&answer), "{rev:?}: {answer}");
+            },
+        )
+        .await;
+        assert_eq!(end, SessionEnd::Eof, "{rev:?}");
     }
 }
 
@@ -1267,19 +1483,19 @@ async fn bounded_effects() {
     const CORE_CALLS: u64 = 40;
     let t = Root::new("bounded");
     for (data, grant) in [
-        (v1_policy("G"), false),
-        (run_policy(&["echo-synthetic"]), true),
+        (t.policy("G", Some(ECHO)), "listed"),
+        (t.policy("G", None), "omitted"),
     ] {
         let cfg = t.load(&data).unwrap();
-        let registration = cfg.registration("session").unwrap();
-        let profile = *cfg.profile("session").unwrap();
+        let registration = cfg.registration();
+        let profile = cfg.profile();
         for rev in [Rev::Legacy, Rev::Modern] {
             let (core, mut peers) = fake_cores();
             let seen = Arc::new(Seen::default());
             let probe = seen.clone();
             let (end, _) = session(
                 &registration,
-                "session",
+                LABEL,
                 profile,
                 rev,
                 synth(seen),
@@ -1308,10 +1524,10 @@ async fn bounded_effects() {
                         }
                         states.push(status);
                     }
-                    // The recipient's own view fixes the arithmetic. The scripted legacy recipient costs one
-                    // discover, one initialize and one initialized, all charged to this run's request. A call needs
-                    // its own message and one held back for its cancellation, so the last one sent leaves exactly
-                    // that one message unspent.
+                    // The recipient's own view fixes the arithmetic. The scripted legacy recipient's negotiation
+                    // (one discover, one initialize and one initialized) belongs to the link's background start,
+                    // charged to no request (p4-server-registry S7). A call needs its own message and one held back
+                    // for its cancellation, so the last one sent leaves exactly that one message unspent.
                     assert_eq!(probe.handshake(), 3, "the negotiation messages");
                     let k = states
                         .iter()
@@ -1319,7 +1535,7 @@ async fn bounded_effects() {
                         .count();
                     assert_eq!(
                         k as u32,
-                        REQUEST_MESSAGES - probe.handshake() as u32 - 1,
+                        REQUEST_MESSAGES - 1,
                         "the exact send boundary"
                     );
                     assert!(
@@ -1367,7 +1583,7 @@ async fn bounded_effects() {
                     // than the cap.
                     assert_eq!(probe.calls().len(), k);
                     assert_eq!(probe.total(), probe.handshake() + k);
-                    assert!(probe.total() <= REQUEST_MESSAGES as usize);
+                    assert!(probe.total() - probe.handshake() <= REQUEST_MESSAGES as usize);
                     assert_eq!(probe.starts(), 1);
                     let ids: Vec<u64> = probe
                         .calls()
@@ -1388,6 +1604,28 @@ async fn bounded_effects() {
 /// The code of a JSON-RPC error answer.
 fn rpc_code(r: &Value) -> Option<&str> {
     r.pointer("/error/data/codemode/error")?.as_str()
+}
+
+/// An H list whose one server is unavailable: the server is left out (and counted), the list answered
+/// (p4-server-registry S8).
+fn left_out_list(r: &Value) -> bool {
+    r.get("error").is_none() && r["result"]["tools"] == json!([])
+}
+
+/// A G search whose one server is unavailable: no hits, and the fixed line naming the server and its code after the
+/// JSON text (p4-server-registry S8).
+fn left_out_search(r: &Value, code: &str) -> bool {
+    ok_h(r)
+        && r["result"]["structuredContent"] == json!({"items": []})
+        && r["result"]["content"][0]["text"]
+            == format!("{{\"items\":[]}}\nserver synth unavailable: {code}")
+}
+
+/// The relayed result of a search whose one server is left out under `code` (p4-server-registry S8).
+fn left_out_relayed(code: &str) -> Value {
+    json!({"content": [{"type": "text",
+        "text": format!("{{\"items\":[]}}\nserver synth unavailable: {code}")}],
+        "isError": false, "structuredContent": {"items": []}})
 }
 
 /// One G run over the scripted recipient whose only relayed call is the given one. Returns the core's outcome for
@@ -1426,14 +1664,14 @@ async fn relay_one_peer(
     (server, tool): (&'static str, &'static str),
     args: Value,
 ) -> (Value, Value) {
-    let registration = cfg.registration("session").unwrap();
-    let profile = *cfg.profile("session").unwrap();
+    let registration = cfg.registration();
+    let profile = cfg.profile();
     let (core, mut peers) = fake_cores();
     let slot = Arc::new(std::sync::Mutex::new(None));
     let put = slot.clone();
     let (end, _) = session(
         &registration,
-        "session",
+        LABEL,
         profile,
         rev,
         synth_peer(seen, after, down),
@@ -1475,9 +1713,9 @@ async fn relay_one_peer(
 #[tokio::test(start_paused = true)]
 async fn controls_f4_h_tool_receipt_survives_a_change_or_limit_before_delivery() {
     let t = Root::new("f4-h");
-    let cfg = t.load(&policy(Mode::H)).unwrap();
-    let registration = cfg.registration("session").unwrap();
-    let profile = *cfg.profile("session").unwrap();
+    let cfg = t.load(&t.policy("H", Some(ECHO_SLOW))).unwrap();
+    let registration = cfg.registration();
+    let profile = cfg.profile();
     for rev in [Rev::Legacy, Rev::Modern] {
         for (after, expected) in [
             (After::Nothing, None),
@@ -1488,7 +1726,7 @@ async fn controls_f4_h_tool_receipt_survives_a_change_or_limit_before_delivery()
             let probe = seen.clone();
             let (end, _) = session(
                 &registration,
-                "session",
+                LABEL,
                 profile,
                 rev,
                 synth_after(seen, after),
@@ -1526,7 +1764,7 @@ async fn controls_f4_h_tool_receipt_survives_a_change_or_limit_before_delivery()
 #[tokio::test(start_paused = true)]
 async fn controls_f4_h_change_before_send_reports_the_recipients_view() {
     let t = Root::new("f4-pre");
-    let cfg = t.load(&policy(Mode::H)).unwrap();
+    let cfg = t.load(&t.policy("H", Some(ECHO_SLOW))).unwrap();
     for rev in [Rev::Legacy, Rev::Modern] {
         let seen = Arc::new(Seen::default());
         let probe = seen.clone();
@@ -1577,7 +1815,7 @@ async fn controls_f4_h_change_before_send_reports_the_recipients_view() {
 #[tokio::test(start_paused = true)]
 async fn controls_f4_g_tool_receipt_survives_a_change_or_limit_before_delivery() {
     let t = Root::new("f4-g");
-    let cfg = t.load(&run_policy(&["echo-synthetic"])).unwrap();
+    let cfg = t.load(&t.policy("G", Some(ECHO))).unwrap();
     for rev in [Rev::Legacy, Rev::Modern] {
         for (after, code, kind) in [
             (After::ListChangedAfterCall, "MetadataChanged", None),
@@ -1609,27 +1847,33 @@ async fn controls_f4_g_tool_receipt_survives_a_change_or_limit_before_delivery()
 /// B2-F5. A list page whose reply was never delivered because the connection closed is a discovery failure
 /// (ServerUnavailable or Timeout), not the tool-only UnsupportedFeature, whether the page lost is the only one or
 /// the second of two. The second case is the earlier-page control: page one's accepted reply must not stand in for
-/// the lost page. Covers H tools/list, G search_tools and the relayed reserved discovery. Expected on the current
-/// draft: UnsupportedFeature wherever a reply was accepted earlier in the request.
+/// the lost page. Covers H tools/list, G search_tools and the relayed reserved discovery. A close accepted while the
+/// listing builds its result leaves the server out under that code (p4-server-registry S8: counted in H, named in a
+/// search); only a close accepted after the listing was built, which one page written together with its closing
+/// request allows, fails the request with that code. Expected on the current draft: UnsupportedFeature wherever a
+/// reply was accepted earlier in the request.
 #[tokio::test(start_paused = true)]
 async fn controls_f5_lost_list_page_is_a_discovery_failure() {
     let t = Root::new("f5");
-    let h = t.load(&policy(Mode::H)).unwrap();
-    let g = t
-        .load(&run_policy(&["echo-synthetic", "echo-found"]))
-        .unwrap();
+    let h = t.load(&t.policy("H", Some(ECHO_SLOW))).unwrap();
+    let g = t.load(&t.policy("G", Some(ECHO))).unwrap();
     let discovery_codes = ["ServerUnavailable", "Timeout"];
     for rev in [Rev::Legacy, Rev::Modern] {
         for after in [After::ClosureAfterList, After::SecondPageLost] {
             // The recipient's own count of list requests: the first page, and for the second variant its next page.
             let pages = if after == After::SecondPageLost { 2 } else { 1 };
+            // A lost second page is never answered, so its close always falls inside the listing.
+            let may_fail = after == After::ClosureAfterList;
             let seen = Arc::new(Seen::default());
             let probe = seen.clone();
             h_session_after(&h, rev, seen, after, |mut w| async move {
                 w.ready().await;
                 let r = w.list().await;
-                let code = rpc_code(&r).expect("a Gateway list error");
-                assert!(discovery_codes.contains(&code), "an H list failure");
+                if !left_out_list(&r) {
+                    assert!(may_fail, "an H list leaves the server out");
+                    let code = rpc_code(&r).expect("a Gateway list error");
+                    assert!(discovery_codes.contains(&code), "an H list failure");
+                }
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 assert_eq!(probe.lists(), pages, "the pages the recipient saw");
             })
@@ -1637,13 +1881,13 @@ async fn controls_f5_lost_list_page_is_a_discovery_failure() {
 
             let seen = Arc::new(Seen::default());
             let probe = seen.clone();
-            let registration = g.registration("session").unwrap();
-            let profile = *g.profile("session").unwrap();
-            let public_code = Arc::new(std::sync::Mutex::new(None));
-            let keep = public_code.clone();
+            let registration = g.registration();
+            let profile = g.profile();
+            let public = Arc::new(std::sync::Mutex::new(None));
+            let keep = public.clone();
             let (end, _) = session(
                 &registration,
-                "session",
+                LABEL,
                 profile,
                 rev,
                 synth_after(seen, after),
@@ -1651,22 +1895,33 @@ async fn controls_f5_lost_list_page_is_a_discovery_failure() {
                 |mut w| async move {
                     w.ready().await;
                     let r = w.call("search_tools", json!({"query": "o"})).await;
-                    let (code, state) = gateway_error(&r);
-                    assert!(
-                        discovery_codes.contains(&code.as_str()),
-                        "a G search failure"
-                    );
-                    assert_eq!(state, None, "discovery carries no call_state");
+                    let left = discovery_codes
+                        .iter()
+                        .find(|code| left_out_search(&r, code));
+                    let outcome = match left {
+                        Some(code) => (true, (*code).to_owned()),
+                        None => {
+                            assert!(may_fail, "a G search leaves the server out");
+                            let (code, state) = gateway_error(&r);
+                            assert!(
+                                discovery_codes.contains(&code.as_str()),
+                                "a G search failure"
+                            );
+                            assert_eq!(state, None, "discovery carries no call_state");
+                            (false, code)
+                        }
+                    };
                     tokio::time::sleep(Duration::from_secs(1)).await;
                     assert_eq!(probe.lists(), pages, "the pages the recipient saw");
-                    *keep.lock().unwrap() = Some(code);
+                    *keep.lock().unwrap() = Some(outcome);
                 },
             )
             .await;
             assert_eq!(end, SessionEnd::Eof);
-            let public_code = public_code.lock().unwrap().take().expect("the public code");
+            let (left_out, public_code) = public.lock().unwrap().take().expect("the public code");
 
-            // The reserved relay route: the same discovery error in the relay's wrapper, with the Gateway's own ledger.
+            // The reserved relay route: the same discovery outcome in the relay's wrapper, with the Gateway's own
+            // ledger.
             let seen = Arc::new(Seen::default());
             let probe = seen.clone();
             let (outcome, answer) = relay_one_full(
@@ -1681,14 +1936,22 @@ async fn controls_f5_lost_list_page_is_a_discovery_failure() {
             assert_eq!(outcome["status"], "response_received");
             assert!(outcome.get("error").is_none(), "no top-level error");
             let result = &outcome["result"];
-            assert_eq!(result["isError"], true);
-            assert_eq!(
-                result["_meta"],
-                json!({codemode_gateway::result::ORIGIN_KEY: "gateway"})
-            );
-            let body = &result["structuredContent"]["codemode"];
-            assert_eq!(body["error"], json!(public_code), "the public route's code");
-            assert!(body.get("call_state").is_none(), "no tool call_state");
+            if left_out {
+                assert_eq!(
+                    result,
+                    &left_out_relayed(&public_code),
+                    "the server left out under the public route's code"
+                );
+            } else {
+                assert_eq!(result["isError"], true);
+                assert_eq!(
+                    result["_meta"],
+                    json!({codemode_gateway::result::ORIGIN_KEY: "gateway"})
+                );
+                let body = &result["structuredContent"]["codemode"];
+                assert_eq!(body["error"], json!(public_code), "the public route's code");
+                assert!(body.get("call_state").is_none(), "no tool call_state");
+            }
             assert_eq!(probe.lists(), pages, "the pages the recipient saw");
             let entry = &codemode(&answer)["run"]["calls"][0];
             assert_eq!(entry["route"], "discovery");
@@ -1699,44 +1962,36 @@ async fn controls_f5_lost_list_page_is_a_discovery_failure() {
     }
 }
 
-/// RR1-F7 setups: the existing version 1 and version 2 configurations, each as an H profile and a G profile (the G one
-/// with the run grant). The mode is the route; the version is the policy format.
+/// RR1-F7 setups: synth registered with `allow: ["echo"]`, as an H file and a G file. The mode is the route. Only
+/// echo is authorized, the premise of every expected result here; the removed version 2 policy format had its own
+/// cells, which went with it (p4-server-registry S9).
 fn f7_setups(t: &Root) -> Vec<(&'static str, Configuration, Configuration)> {
-    let setups = vec![
-        (
-            "v1",
-            t.load(&v1_policy("H")).unwrap(),
-            t.load(&v1_policy("G")).unwrap(),
-        ),
-        (
-            "v2",
-            t.load(&policy(Mode::H)).unwrap(),
-            t.load(&run_policy(&["echo-synthetic", "echo-found"]))
-                .unwrap(),
-        ),
-    ];
-    for (label, h, g) in &setups {
-        assert_eq!((h.v2(), g.v2()), (*label == "v2", *label == "v2"));
+    let setups = vec![(
+        "listed",
+        t.load(&t.policy("H", Some(ECHO))).unwrap(),
+        t.load(&t.policy("G", Some(ECHO))).unwrap(),
+    )];
+    for (_, h, g) in &setups {
+        assert_eq!((h.profile().mode, g.profile().mode), (Mode::H, Mode::G));
     }
     setups
 }
 
 const F7_DISCOVERY_CODES: [&str; 2] = ["ServerUnavailable", "Timeout"];
 
-/// RR1-F7, H tool route: the historical acquisition rows. Both policy formats, Host revisions and downstream peer
-/// revisions. The recipient writes the reply and the event in one write, which is NOT an order between the guard's
+/// RR1-F7, H tool route: the historical acquisition rows. Both Host revisions and downstream peer revisions. The recipient writes the reply and the event in one write, which is NOT an order between the guard's
 /// acceptance of the event and the first byte of the reply, so an event row accepts what R6 allows for either order:
 /// the unchanged reply (its first byte won) or the classified replacement that keeps the call's receipt. What holds
 /// whichever came first is asserted: one receipt at the recipient, the receipt of a classified error, one start. The
 /// plain reply is the control and its next call is a positive. The order-specific cells, with the event ordered
-/// against an acknowledged hold and the continuation each policy format owes afterwards, are the
+/// against an acknowledged hold and the continuation each cause owes afterwards, are the
 /// controls_rr2_f7_* tests.
 #[tokio::test(start_paused = true)]
 async fn controls_rr1_f7_h_tool_receipt_and_next_call_by_event() {
     let t = Root::new("rr1-f7-h");
     for (label, h, _) in f7_setups(&t) {
-        let registration = h.registration("session").unwrap();
-        let profile = *h.profile("session").unwrap();
+        let registration = h.registration();
+        let profile = h.profile();
         for rev in [Rev::Legacy, Rev::Modern] {
             for down in [Down::V2025, Down::V2026] {
                 for (after, expected) in [
@@ -1750,7 +2005,7 @@ async fn controls_rr1_f7_h_tool_receipt_and_next_call_by_event() {
                     let tag = cell.clone();
                     let (end, _) = session(
                         &registration,
-                        "session",
+                        LABEL,
                         profile,
                         rev,
                         synth_peer(seen, after, down),
@@ -1850,12 +2105,14 @@ async fn controls_rr1_f7_g_relay_receipt_and_ledger_by_event() {
 }
 
 /// RR1-F7, a discovery whose connection closed with the reply behind it, on every route (H list, public G
-/// search_tools, relayed discovery), both policy formats, Host revisions and peer revisions: historical rows. With
+/// search_tools, relayed discovery), both Host revisions and peer revisions: historical rows. With
 /// one page the recipient writes the page and its closing request together, so the page may have been published
 /// before the closure was accepted and the first discovery may succeed (R6); with the second page lost it cannot.
-/// What holds either way: every discovery on the closed binding fails with the transport-loss class and no
-/// call_state, the recipient saw exactly the pages the scenario has (no retry), no second start, and the relay's
-/// ledger records the pages. The causal order cells are the controls_rr2_f7_* tests.
+/// What holds either way: the discovery that joined the closing connection leaves the closed server out under the
+/// transport-loss class when the close falls inside its listing (p4-server-registry S8), which a lost second page
+/// always does, and otherwise (one page only) succeeds or fails with that class and no call_state; a later list or
+/// search leaves the closed server out, the recipient saw exactly the pages the scenario has (no retry), no second
+/// start, and the relay's ledger records the pages. The causal order cells are the controls_rr2_f7_* tests.
 #[tokio::test(start_paused = true)]
 async fn controls_rr1_f7_lost_discovery_is_stable_on_every_route() {
     let t = Root::new("rr1-f7-lost");
@@ -1871,9 +2128,9 @@ async fn controls_rr1_f7_lost_discovery_is_stable_on_every_route() {
                     let probe = seen.clone();
                     let tag = cell.clone();
                     let (end, _) = session(
-                        &h.registration("session").unwrap(),
-                        "session",
-                        *h.profile("session").unwrap(),
+                        &h.registration(),
+                        LABEL,
+                        h.profile(),
                         rev,
                         synth_peer(seen, after, down),
                         CoreLaunch::unavailable(),
@@ -1881,11 +2138,22 @@ async fn controls_rr1_f7_lost_discovery_is_stable_on_every_route() {
                             w.ready().await;
                             for round in 0..2 {
                                 let r = w.list().await;
-                                if round == 0 && may_succeed && r.get("error").is_none() {
+                                if left_out_list(&r) {
                                     continue;
                                 }
-                                let code = rpc_code(&r).expect("a Gateway list error");
-                                assert!(F7_DISCOVERY_CODES.contains(&code), "{tag} H list {round}");
+                                // Only the first list of one page can be published before the close is accepted, or
+                                // be built before it and fail.
+                                assert!(
+                                    round == 0 && may_succeed,
+                                    "{tag} H list {round}: left out"
+                                );
+                                if r.get("error").is_some() {
+                                    let code = rpc_code(&r).expect("a Gateway list error");
+                                    assert!(
+                                        F7_DISCOVERY_CODES.contains(&code),
+                                        "{tag} H list {round}"
+                                    );
+                                }
                             }
                             tokio::time::sleep(Duration::from_secs(1)).await;
                             assert_eq!(probe.lists(), pages, "{tag}: no retry, no later page");
@@ -1899,9 +2167,9 @@ async fn controls_rr1_f7_lost_discovery_is_stable_on_every_route() {
                     let probe = seen.clone();
                     let tag = cell.clone();
                     let (end, _) = session(
-                        &g.registration("session").unwrap(),
-                        "session",
-                        *g.profile("session").unwrap(),
+                        &g.registration(),
+                        LABEL,
+                        g.profile(),
                         rev,
                         synth_peer(seen, after, down),
                         CoreLaunch::unavailable(),
@@ -1909,15 +2177,28 @@ async fn controls_rr1_f7_lost_discovery_is_stable_on_every_route() {
                             w.ready().await;
                             for round in 0..2 {
                                 let r = w.call("search_tools", json!({"query": "o"})).await;
-                                if round == 0 && may_succeed && ok_h(&r) {
+                                // The first search names the closed server under the transport-loss class; a later
+                                // one finds it closed.
+                                let codes: &[&str] = if round == 0 {
+                                    &F7_DISCOVERY_CODES
+                                } else {
+                                    &["ServerUnavailable"]
+                                };
+                                if codes.iter().any(|code| left_out_search(&r, code)) {
                                     continue;
                                 }
-                                let (code, state) = gateway_error(&r);
                                 assert!(
-                                    F7_DISCOVERY_CODES.contains(&code.as_str()),
-                                    "{tag} G {round}"
+                                    round == 0 && may_succeed,
+                                    "{tag} G {round}: left out and named"
                                 );
-                                assert_eq!(state, None, "{tag}: no call_state");
+                                if !ok_h(&r) {
+                                    let (code, state) = gateway_error(&r);
+                                    assert!(
+                                        F7_DISCOVERY_CODES.contains(&code.as_str()),
+                                        "{tag} G {round}"
+                                    );
+                                    assert_eq!(state, None, "{tag}: no call_state");
+                                }
                             }
                             tokio::time::sleep(Duration::from_secs(1)).await;
                             assert_eq!(probe.lists(), pages, "{tag}: no retry, no later page");
@@ -1940,14 +2221,18 @@ async fn controls_rr1_f7_lost_discovery_is_stable_on_every_route() {
                     )
                     .await;
                     assert_eq!(outcome["status"], "response_received", "{cell}");
-                    let body = &outcome["result"]["structuredContent"]["codemode"];
-                    match body["error"].as_str() {
-                        Some(code) => {
+                    let left_out = F7_DISCOVERY_CODES
+                        .iter()
+                        .any(|code| outcome["result"] == left_out_relayed(code));
+                    if !left_out {
+                        assert!(
+                            may_succeed,
+                            "{cell}: a lost second page leaves the server out"
+                        );
+                        let body = &outcome["result"]["structuredContent"]["codemode"];
+                        if let Some(code) = body["error"].as_str() {
                             assert!(F7_DISCOVERY_CODES.contains(&code), "{cell}: relayed");
                             assert!(body.get("call_state").is_none(), "{cell}");
-                        }
-                        None => {
-                            assert!(may_succeed, "{cell}: a lost second page is never a result")
                         }
                     }
                     assert_eq!(probe.lists(), pages, "{cell}: the relay's recipient count");
@@ -1964,7 +2249,7 @@ async fn controls_rr1_f7_lost_discovery_is_stable_on_every_route() {
 
 // ---------------------------------------------------------------- RR2-F7: the causal publication controls
 //
-// One frozen table of applicable cells, crossed with both policy formats (f7_setups), both Host revisions and both
+// One frozen table of applicable cells, over the setup of f7_setups, crossed with both Host revisions and both
 // independently chosen downstream peer revisions. Each cell holds one target frame at a test-owned adapter (the
 // Gateway's own writer polls it, unchanged), positively observes the hold, lets exactly one event be accepted by the
 // guard (an observed acceptance, never a sleep or an adjacent write), and only then releases the frame. The
@@ -1977,7 +2262,7 @@ async fn controls_rr1_f7_lost_discovery_is_stable_on_every_route() {
 //    outside any request and trips nothing (R6 owes no replacement there). The causal hold is SynthState's cfg(test)
 //    TestHold.forward in src/guard.rs; the control is the in-crate server::tests::
 //    controls_rr2_f7_h_active_receive_cap_before_the_sdk_release (real Host session, real guard attachment, the
-//    private hold acknowledged by forward_entered; both policy formats, Host revisions and recipient revisions). The G route keeps
+//    private hold acknowledged by forward_entered; both Host revisions and recipient revisions). The G route keeps
 //    its scope for the whole run, so its cap cells below are authored.
 //  - (Reachable, authored) An already classified failure on a binding that is still usable: the peer answers a
 //    tools/call with a complete result carrying the reserved origin key (After::OriginReply: ProtocolError, received
@@ -2096,6 +2381,17 @@ impl Cause {
         )
     }
 
+    /// The later cause as it meets a prepared success: a failing listing leaves its server out of a list or a search
+    /// (p4-server-registry S8), so the held frame is a success that the later cause replaces like any other (R6).
+    fn on_success(self) -> Cause {
+        match self {
+            Cause::FailedThenChange => Cause::Change,
+            Cause::FailedThenClose => Cause::Close,
+            Cause::FailedThenCap => Cause::Cap,
+            other => other,
+        }
+    }
+
     /// The classified code that replaces a prepared success held at zero bytes (R6: the first classified failure
     /// stands, a delivered tool reply is not replaced by a loss of the binding, a discovery result is), or None when
     /// the original stands: after the first byte nothing replaces it.
@@ -2118,10 +2414,21 @@ impl Cause {
         }
     }
 
-    /// Whether an independent fresh request can still use the connection (R6): a transport loss closes it in either
-    /// format, a tools change closes the whole binding in v2 and only the affected request in v1, a cap neither.
-    fn fresh_usable(self, v2: bool) -> bool {
-        !self.closed() && !(self.changed() && v2)
+    /// Whether the recipient's output ended (an exit, `SynthClose::Exited`): a later request starts the link again
+    /// (p4-server-registry S7). A lost page ends in the recipient's own request, a violation that closes the link for
+    /// the process.
+    fn restarts(self) -> bool {
+        matches!(
+            self,
+            Cause::Close | Cause::ChangeThenClose | Cause::FailedThenClose
+        )
+    }
+
+    /// Whether an independent fresh request can still be served (R6, p4-server-registry S7, S8): a tools change ends
+    /// only the affected request and a cap neither; after an exit a fresh request starts the link again; a violation
+    /// closes it for the process.
+    fn fresh_usable(self) -> bool {
+        !self.closed() || self.restarts()
     }
 }
 
@@ -2163,7 +2470,7 @@ async fn sentinels(w: &mut Wire, a: u64, b: u64, tag: &str) {
     assert_eq!(got, [json!(a), json!(b)], "{tag}: both sentinel answers");
 }
 
-/// The Host routes whose reply is held at the Host adapter. The mode is the profile: H for the tool and the list,
+/// The Host routes whose reply is held at the Host adapter. The mode is the file's: H for the tool and the list,
 /// G for the two public discovery tools.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HRoute {
@@ -2249,7 +2556,8 @@ impl HRoute {
         }
     }
 
-    /// The refusal of a request on a binding that cannot carry it: nothing was sent.
+    /// The answer to a request on a binding that cannot carry it: nothing was sent. A tool or a definition is
+    /// refused; a list or a search leaves the server out (p4-server-registry S8).
     fn refused(self, v: &Value) -> bool {
         match self {
             HRoute::Tool => {
@@ -2259,8 +2567,18 @@ impl HRoute {
                         Some("not_dispatched".to_owned()),
                     ))
             }
-            HRoute::List => rpc_code(v) == Some("ServerUnavailable"),
-            _ => gateway_pair(v) == Some(("ServerUnavailable".to_owned(), None)),
+            HRoute::List => left_out_list(v),
+            HRoute::Search => left_out_search(v, "ServerUnavailable"),
+            HRoute::Definition => gateway_pair(v) == Some(("ServerUnavailable".to_owned(), None)),
+        }
+    }
+
+    /// A list or a search that left its one server out (p4-server-registry S8), the search naming it under `code`.
+    fn left_out(self, v: &Value, code: &str) -> bool {
+        match self {
+            HRoute::List => left_out_list(v),
+            HRoute::Search => left_out_search(v, code),
+            _ => false,
         }
     }
 
@@ -2316,10 +2634,9 @@ impl HRoute {
     }
 }
 
-/// One policy format, Host revision and peer revision, with both profiles of the format.
+/// One `allow` form, Host revision and peer revision, with both modes of the form.
 struct Combo<'a> {
     label: &'static str,
-    v2: bool,
     h: &'a Configuration,
     g: &'a Configuration,
     rev: Rev,
@@ -2349,8 +2666,8 @@ async fn h_publication_cell(
 ) {
     let tag = combo.tag(route, phase, &format!("{cause:?}"));
     let cfg = route.config(combo.h, combo.g);
-    let registration = cfg.registration("session").unwrap();
-    let profile = *cfg.profile("session").unwrap();
+    let registration = cfg.registration();
+    let profile = cfg.profile();
     let seen = Arc::new(Seen::default());
     let (ctl, out, input) = (
         SynthCtl::new(),
@@ -2365,13 +2682,25 @@ async fn h_publication_cell(
         out.clone(),
         ctl.clone(),
     );
-    let (known, v2) = (reference.clone(), combo.v2);
+    let known = reference.clone();
     // A lost second page fails the discovery before anything is held: the failure is classified at preparation, and
     // the recipient has seen both pages. A prior failure is classified at preparation on a usable binding: one
     // request, one receipt, then the later cause.
     let lost = cause == Cause::Lost;
     let prior = cause.prior_failure();
+    // A failing listing leaves its server out of a list or a search (p4-server-registry S8): the held frame is that
+    // prepared success, which a later cause replaces before its first byte like any other (R6).
+    let listing = matches!(route, HRoute::List | HRoute::Search);
+    let replacement = if listing && prior {
+        cause.on_success()
+    } else {
+        cause
+    }
+    .replacement(route.discovery(), phase);
+    // After an exit a search leaves the restarting server out and a definition is the fresh request (below).
+    let restarted = route == HRoute::Search && cause.restarts();
     let expected = route.initial_line(combo.rev);
+    let definition_line = HRoute::Definition.initial_line(combo.rev);
     let sent0 = if lost { 2 } else { 1 };
     let after = if lost {
         After::SecondPageLost
@@ -2402,6 +2731,27 @@ async fn h_publication_cell(
             if let Some(r) = &known {
                 assert_eq!(&prepared, r, "{t}: the held frame is the prepared success");
             }
+            // A listing route's failure, prior or a lost page, is its server left out: that prepared success is the
+            // exact frame expected, and a fresh request answers it again (a definition after a search's restart).
+            let expected = if listing && (prior || lost) {
+                let code = if prior {
+                    route.initial_code()
+                } else {
+                    "ServerUnavailable"
+                };
+                assert!(
+                    route.left_out(&prepared, code),
+                    "{t}: the server is left out"
+                );
+                prepared.clone()
+            } else {
+                expected
+            };
+            let fresh_expected = if restarted {
+                definition_line
+            } else {
+                expected.clone()
+            };
             assert_eq!(
                 route.recipient(&probe),
                 sent0,
@@ -2431,11 +2781,20 @@ async fn h_publication_cell(
                     }
                     repoll(&o).await;
                     if phase == Phase::Zero {
-                        assert_eq!(
-                            without_id(&line_value(&o.offered())),
-                            prepared,
-                            "{t}: the failure is offered unchanged after the event"
-                        );
+                        let offered = line_value(&o.offered());
+                        match replacement {
+                            // A left-out result is a prepared success: the poll after the event chose its
+                            // replacement.
+                            Some(code) => assert!(
+                                route.classified(&offered, code),
+                                "{t}: the left-out result is replaced after the event"
+                            ),
+                            None => assert_eq!(
+                                without_id(&offered),
+                                prepared,
+                                "{t}: the failure is offered unchanged after the event"
+                            ),
+                        }
                     }
                 }
                 _ => unreachable!("not a Host-route cause"),
@@ -2468,20 +2827,21 @@ async fn h_publication_cell(
                 whole[..prefix],
                 "{t}: the bytes handed off before the release"
             );
-            match cause.replacement(route.discovery(), phase) {
+            match replacement {
                 Some(code) => assert!(
                     route.classified(&got, code),
                     "{t}: the classified replacement {code}"
                 ),
                 None => {
-                    if lost {
+                    if lost && !listing {
                         // The first classified failure, whatever code the loss gave it, stands unchanged; the
                         // reference of the route's first (zero-byte) cell is what the later holds must equal.
                         assert!(
                             route.failed(&got),
                             "{t}: the classified failure of the lost discovery"
                         );
-                    } else if prior {
+                    } else if prior || lost {
+                        // The exact initial failure, or the exact left-out result of a listing route, stands.
                         assert_eq!(
                             without_id(&got),
                             expected,
@@ -2500,16 +2860,34 @@ async fn h_publication_cell(
                     }
                 }
             }
-            // A fresh, independently authorized request: the same connection in v1 after a change, an additional
-            // receipt; refused with nothing sent where the binding is gone; never a reconnect.
+            // A fresh, independently authorized request: the same connection after a change, an additional receipt;
+            // after an exit the link started again (p4-server-registry S7), an additional receipt there; refused with
+            // nothing sent where the link closed for the process.
             let counted = route.recipient(&probe);
             let next = route.send(&mut w).await;
-            if cause.fresh_usable(v2) {
+            // A search never waits for a link that is not open (S7): after an exit it starts the link again in the
+            // background and leaves the server out with nothing sent; a definition then waits for that start and is the
+            // fresh request on the restarted link.
+            let next = if restarted {
+                assert!(
+                    route.refused(&next),
+                    "{t}: the fresh search leaves the restarting server out"
+                );
+                assert_eq!(
+                    route.recipient(&probe),
+                    counted,
+                    "{t}: nothing was sent for the fresh search"
+                );
+                HRoute::Definition.send(&mut w).await
+            } else {
+                next
+            };
+            if cause.fresh_usable() {
                 if prior {
                     // The peer still answers as it did: the same failure, on its own request and receipt.
                     assert_eq!(
                         without_id(&next),
-                        expected,
+                        fresh_expected,
                         "{t}: a fresh request fails exactly as the first did"
                     );
                 } else {
@@ -2534,7 +2912,11 @@ async fn h_publication_cell(
                     "{t}: nothing more was sent"
                 );
             }
-            assert_eq!(probe.starts(), 1, "{t}: no reconnect");
+            assert_eq!(
+                probe.starts(),
+                1 + u32::from(cause.restarts()),
+                "{t}: a reconnect only after an exit"
+            );
             assert_eq!(
                 probe.cancels(),
                 0,
@@ -2552,7 +2934,7 @@ async fn h_publication_cell(
 /// The Host routes crossed with the zero-byte, prefix, all-but-delimiter and full-awaiting-flush holds and with each
 /// cause: a change before the first byte replaces the reply, after the first byte it cannot; a closed binding
 /// replaces a discovery result and never a delivered tool reply; the first classified failure stands over a later
-/// close; and the connection's continuation follows the policy format.
+/// close; and the connection's continuation follows the cause.
 #[tokio::test(start_paused = true)]
 async fn controls_rr2_f7_host_publication_order_by_route() {
     let t = Root::new("rr2-f7-h");
@@ -2562,7 +2944,6 @@ async fn controls_rr2_f7_host_publication_order_by_route() {
             for down in [Down::V2025, Down::V2026] {
                 let combo = Combo {
                     label,
-                    v2: label == "v2",
                     h: &h,
                     g: &g,
                     rev,
@@ -2587,31 +2968,40 @@ async fn controls_rr2_f7_host_publication_order_by_route() {
                     cells += 1;
                     // A call or discovery already classified as failed on a binding that is still usable, then a
                     // later change or close at the zero-byte and first-byte holds (its own reference): the exact
-                    // failure stands, with the original receipt and the connection's continuation.
+                    // failure stands, with the original receipt and the connection's continuation. A failing listing
+                    // leaves its server out of a list or a search instead of failing the request (p4-server-registry
+                    // S8): that left-out result is held instead, replaced before its first byte and unchanged after.
                     let mut prior = None;
+                    let listing = matches!(route, HRoute::List | HRoute::Search);
                     for phase in [Phase::Zero, Phase::First] {
                         for cause in [Cause::FailedThenChange, Cause::FailedThenClose] {
                             h_publication_cell(&combo, route, phase, cause, &mut prior).await;
                             cells += 1;
                         }
                     }
-                    // The discovery already classified as failed when held (its own reference, from its zero-byte
-                    // cell): every hold keeps that very frame.
-                    if route.discovery() {
+                    // The discovery already settled when held (its own reference, from its zero-byte cell): every
+                    // hold keeps that very frame, the server left out of a list or a search (p4-server-registry S8).
+                    // A definition reads its server's listing only until the tool is found, so its one cell has the
+                    // tool only on the lost second page: the classified failure stands.
+                    if listing {
                         let mut lost = None;
                         for phase in PHASES {
                             h_publication_cell(&combo, route, phase, Cause::Lost, &mut lost).await;
                             cells += 1;
                         }
+                    } else if route == HRoute::Definition {
+                        h_publication_cell(&combo, route, Phase::Zero, Cause::Lost, &mut None)
+                            .await;
+                        cells += 1;
                     }
                 }
             }
         }
     }
-    // 2 formats x 2 Host revisions x 2 peer revisions x [4 routes x (4 phases x 3 causes + 1 chained + 2 phases x 2
-    // causes after a prior failure) + 3 discovery routes x 4 phases of a discovery classified as failed before the
-    // hold] = 8 x (4 x 17 + 12) = 640.
-    assert_eq!(cells, 2 * 2 * 2 * (4 * (13 + 4) + 3 * 4));
+    // 2 Host revisions x 2 peer revisions x [4 routes x (4 phases x 3 causes + 1 chained) + 4 routes x 2 phases x 2
+    // causes after a prior failure + 2 listing routes x 4 phases of a lost second page + 1 definition cell of a lost
+    // second page] = 4 x (4 x 13 + 16 + 8 + 1) = 308.
+    assert_eq!(cells, 2 * 2 * (4 * 13 + 4 * 2 * 2 + 2 * 4 + 1));
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2626,8 +3016,8 @@ enum HostEvent {
 async fn h_host_event_cell(combo: &Combo<'_>, route: HRoute, phase: Phase, event: HostEvent) {
     let tag = combo.tag(route, phase, &format!("{event:?}"));
     let cfg = route.config(combo.h, combo.g);
-    let registration = cfg.registration("session").unwrap();
-    let profile = *cfg.profile("session").unwrap();
+    let registration = cfg.registration();
+    let profile = cfg.profile();
     let seen = Arc::new(Seen::default());
     let (ctl, out, input) = (
         SynthCtl::new(),
@@ -2739,7 +3129,7 @@ async fn h_host_event_cell(combo: &Combo<'_>, route: HRoute, phase: Phase, event
 }
 
 /// A Host cancel or the Host's end at each phase of a reply's publication, for the H tool, the H list and the public G
-/// search and definition tools, in both policy formats: before the first byte the reply is suppressed (the writer moves on), after it the cancel is a
+/// search and definition tools, in both `allow` forms: before the first byte the reply is suppressed (the writer moves on), after it the cancel is a
 /// completed-request cancel and the end writes nothing more, whatever prefix is out, and nothing is ever forwarded
 /// to the recipient for an answered request.
 #[tokio::test(start_paused = true)]
@@ -2751,7 +3141,6 @@ async fn controls_rr2_f7_host_cancel_and_end_by_phase() {
             for down in [Down::V2025, Down::V2026] {
                 let combo = Combo {
                     label,
-                    v2: label == "v2",
                     h: &h,
                     g: &g,
                     rev,
@@ -2768,8 +3157,8 @@ async fn controls_rr2_f7_host_cancel_and_end_by_phase() {
             }
         }
     }
-    // 2 formats x 2 Host revisions x 2 peer revisions x 4 routes x 4 phases x 2 events.
-    assert_eq!(cells, 2 * 2 * 2 * 4 * 4 * 2);
+    // 2 Host revisions x 2 peer revisions x 4 routes x 4 phases x 2 events.
+    assert_eq!(cells, 2 * 2 * 4 * 4 * 2);
 }
 
 /// B2-F2. A G call whose line is only partly handed off (the recipient's pipe holds 2 KiB and it has stopped
@@ -2787,9 +3176,9 @@ async fn controls_f2_g_run_stop_revokes_a_partial_downstream_line() {
         Violation,
     }
     let t = Root::new("f2");
-    let cfg = t.load(&v1_policy("G")).unwrap();
-    let registration = cfg.registration("session").unwrap();
-    let profile = *cfg.profile("session").unwrap();
+    let cfg = t.load(&t.policy("G", Some(ECHO))).unwrap();
+    let registration = cfg.registration();
+    let profile = cfg.profile();
     for rev in [Rev::Legacy, Rev::Modern] {
         for stop in [Stop::Never, Stop::Terminal, Stop::Violation] {
             let (core, mut peers) = fake_cores();
@@ -2797,7 +3186,7 @@ async fn controls_f2_g_run_stop_revokes_a_partial_downstream_line() {
             let probe = seen.clone();
             let (end, _) = session(
                 &registration,
-                "session",
+                LABEL,
                 profile,
                 rev,
                 synth_after(seen, After::StallAfterHandshake),
@@ -2925,7 +3314,7 @@ async fn send_order() {
 
 /// RR2-F7, relay routes: the first call's result held at the core stdin adapter (zero bytes, a prefix, all but the
 /// last byte, whole with the flush pending) while one cause is accepted by the guard, for the tool and both reserved
-/// discovery tools, in both policy formats and both Host and peer revisions. See ordered::relay_row.
+/// discovery tools, in both Host and peer revisions. See ordered::relay_row.
 #[tokio::test(start_paused = true)]
 async fn controls_rr2_f7_relay_publication_order_by_route() {
     let failed = ordered::f7_relay_all().await;
@@ -2942,7 +3331,7 @@ async fn controls_rr2_f7_relay_stop_by_phase() {
 
 /// RR2-F7, relay stops through the real guard: the Host's cancellation of the run_code request and the end of the
 /// Host's input, each observed at the guard, at each hold of the first result (the tool and both reserved discovery
-/// tools, both policy formats, Host and peer revisions). See ordered::host_stop_row.
+/// tools, both Host and peer revisions). See ordered::host_stop_row.
 ///
 /// Two separate pieces of evidence, never merged: (1) no Host response follows a cancelled or ended run (an output
 /// constraint, observed as the absence of a Host line), and (2) the ledger of the stopped run, which no Host line can
@@ -2985,8 +3374,7 @@ fn invalid_h(r: &Value) -> bool {
 #[tokio::test(start_paused = true)]
 async fn argument_contract() {
     let t = Root::new("arguments");
-    let full = ["echo-synthetic", "echo-found", "slow-empty"];
-    let cfg = t.load(&layers(&full, &full, &full, &full)).unwrap();
+    let cfg = t.load(&t.policy("H", Some(ECHO_SLOW))).unwrap();
     for rev in [Rev::Legacy, Rev::Modern] {
         let seen = Arc::new(Seen::default());
         let probe = seen.clone();
@@ -2994,25 +3382,14 @@ async fn argument_contract() {
         h_session(&cfg, rev, seen, |mut w| async move {
             w.ready().await;
             let mut sent = 0;
-            // A missing arguments member and {} are separate positives for slow.
+            // A missing arguments member and {} are separate positives for slow. A listed tool takes any object
+            // and no arguments at all: arguments never take part in a permission (p4-server-registry S2), so the
+            // rows the removed version 2 grants denied by value are allowed now.
             let allowed = [
                 ("echo", Some(json!({"message": "synthetic"}))),
                 ("echo", Some(json!({"message": "found"}))),
                 ("slow", Some(json!({}))),
                 ("slow", None),
-            ];
-            for (i, (tool, args)) in allowed.iter().enumerate() {
-                let r = w
-                    .request_raw("tools/call", claimed(&w, tool, args.as_ref()))
-                    .await;
-                assert!(ok_h(&r), "allowed row {i}");
-                sent += 1;
-                assert!(
-                    inside.calls().len() == sent,
-                    "allowed row {i} reaches the recipient once"
-                );
-            }
-            let denied = [
                 ("echo", None),
                 ("echo", Some(json!({}))),
                 ("echo", Some(json!({"message": "Found"}))),
@@ -3025,8 +3402,19 @@ async fn argument_contract() {
                 ("echo", Some(json!({"Message": "found"}))),
                 ("slow", Some(json!({"x": 1}))),
                 ("slow", Some(json!({"message": "found"}))),
-                ("fail", Some(json!({}))),
             ];
+            for (i, (tool, args)) in allowed.iter().enumerate() {
+                let r = w
+                    .request_raw("tools/call", claimed(&w, tool, args.as_ref()))
+                    .await;
+                assert!(ok_h(&r), "allowed row {i}");
+                sent += 1;
+                assert!(
+                    inside.calls().len() == sent,
+                    "allowed row {i} reaches the recipient once"
+                );
+            }
+            let denied = [("fail", Some(json!({})))];
             for (i, (tool, args)) in denied.iter().enumerate() {
                 let r = w
                     .request_raw("tools/call", claimed(&w, tool, args.as_ref()))
@@ -3079,6 +3467,18 @@ async fn argument_contract() {
                     Some(json!({"message": "found"})),
                     Some(json!({})),
                     Some(json!({})),
+                    Some(json!({})),
+                    Some(json!({})),
+                    Some(json!({"message": "Found"})),
+                    Some(json!({"message": "found "})),
+                    Some(json!({"message": "\u{ff46}ound"})),
+                    Some(json!({"message": "found", "extra": 1})),
+                    Some(json!({"message": null})),
+                    Some(json!({"message": 5})),
+                    Some(json!({"message": ["found"]})),
+                    Some(json!({"Message": "found"})),
+                    Some(json!({"x": 1})),
+                    Some(json!({"message": "found"})),
                     Some(json!({"message": "found"})),
                 ],
             "recipient payloads"
@@ -3089,9 +3489,10 @@ async fn argument_contract() {
         }
     }
 
-    // A repeated decoded name anywhere in a version 2 Host message is a framing violation: the session ends at
-    // the envelope with no answer, before any decision, and the recipient is never started. The first row is the
-    // same raw shape without a repeat, so only the repeat explains the difference.
+    // A repeated decoded name anywhere in a Host message is a framing violation: the session ends at the envelope
+    // with no answer, before any decision, and no request reaches the recipient (its link started with the session,
+    // p4-server-registry S7). The first row is the same raw shape without a repeat, so only the repeat explains the
+    // difference.
     let rows = [
         r#""name":"synth__echo","arguments":{"message":"found"}"#,
         r#""name":"synth__echo","arguments":{"message":"found","message":"found"}"#,
@@ -3132,10 +3533,7 @@ async fn argument_contract() {
                     end == SessionEnd::Framing(Violation::Unparsable),
                     "row {i} ends the session at the envelope"
                 );
-                assert!(
-                    (probe.starts(), probe.total()) == (0, 0),
-                    "row {i} reaches nobody"
-                );
+                assert!(probe.total() == probe.handshake(), "row {i} reaches nobody");
             } else {
                 assert!(end == SessionEnd::Eof, "control row ends cleanly");
                 assert!(
@@ -3146,20 +3544,18 @@ async fn argument_contract() {
         }
     }
 
-    // The relay carries the same decision. A well-formed denied call is not dispatched, a malformed frame is a
-    // relay violation, and neither reaches the recipient.
-    let cfg = t
-        .load(&run_policy(&["echo-synthetic", "echo-found"]))
-        .unwrap();
+    // The relay carries the same decision, on the tool alone. A well-formed denied call is not dispatched, a malformed
+    // frame is a relay violation, and neither reaches the recipient.
+    let cfg = t.load(&t.policy("G", Some(ECHO))).unwrap();
     for rev in [Rev::Legacy, Rev::Modern] {
-        let registration = cfg.registration("session").unwrap();
-        let profile = *cfg.profile("session").unwrap();
+        let registration = cfg.registration();
+        let profile = cfg.profile();
         let (core, mut peers) = fake_cores();
         let seen = Arc::new(Seen::default());
         let probe = seen.clone();
         let (end, _) = session(
             &registration,
-            "session",
+            LABEL,
             profile,
             rev,
             synth(seen),
@@ -3172,9 +3568,9 @@ async fn argument_contract() {
                 core.started().await;
                 let rows = [
                     ("echo", json!({"message": "found"}), true),
-                    ("echo", json!({"message": "Found"}), false),
-                    ("echo", json!({"message": "found", "extra": 1}), false),
-                    ("echo", json!({}), false),
+                    ("echo", json!({"message": "Found"}), true),
+                    ("echo", json!({"message": "found", "extra": 1}), true),
+                    ("echo", json!({}), true),
                     ("slow", json!({}), false),
                     ("echo", json!({"message": "synthetic"}), true),
                 ];
@@ -3197,7 +3593,7 @@ async fn argument_contract() {
                     .await;
                 let r = w.recv().await;
                 assert!(r["result"].get("isError").is_none());
-                assert!(probe.calls().len() == 2);
+                assert!(probe.calls().len() == 5);
                 core.exited().await;
 
                 // A frame whose arguments are null is not a call at all: one violation cancel, no tool_result.
@@ -3221,7 +3617,7 @@ async fn argument_contract() {
                 .await;
                 let r = w.recv().await;
                 assert!(gateway_error(&r).0 == "VerificationFailed");
-                assert!(probe.calls().len() == 2, "the malformed frame reached nobody");
+                assert!(probe.calls().len() == 5, "the malformed frame reached nobody");
             },
         )
         .await;
@@ -3246,23 +3642,22 @@ fn carries(text: &str, words: &[&str]) -> bool {
 
 /// N10-12, finite and synthetic. Two kinds of evidence stay apart in every label: the actual Gateway executable
 /// (commands in the isolated layout, the record file it can read) and the in-memory scripted recipient and Host of
-/// the production session assembly (what reached the recipient and what the Host was answered). Per policy format
-/// and Host revision a permitted echo succeeds exactly once at the recipient and at the Host, while denied payloads
-/// (an ungranted tool, a case alias, a suffix alias, a value the v2 grant does not name, a contradicting client
-/// name) reach no recipient and get only fixed answers. The records, doctor lines and refusal diagnostics of both
-/// formats and of refused settings carry no argument, policy word, target, raw name or setting value, and the v2
-/// doctor still ignores records. Failure labels are fixed text and never echo a payload. Counts of what reached the
+/// the production session assembly (what reached the recipient and what the Host was answered). Per Host revision a
+/// permitted echo succeeds exactly once at the recipient and at the Host, while denied payloads
+/// (an ungranted tool, a case alias, a suffix alias, a malformed client identity) reach no recipient and get only fixed
+/// answers; another client name selects nothing and is not echoed (p4-server-registry S9). The records, doctor lines
+/// and refusal diagnostics of the session and of refused settings carry no argument, policy word, target, raw name or
+/// setting value, and the doctor observes the record of its own label and mode. Failure labels are fixed text and never echo a payload. Counts of what reached the
 /// recipient are independent of the Gateway's own counters. No core, no code and no Native check runs; the N-10 row
 /// reconciliation and the real Windows adapter rows are separate.
 #[tokio::test(start_paused = true)]
 async fn evidence_limits() {
     let t = Root::new("evidence");
     let mut pid = 40_000u32;
-    for (data, v2) in [(v1_policy("H"), false), (policy(Mode::H), true)] {
-        let cfg = t.load(&data).unwrap();
-        assert_eq!(cfg.v2(), v2);
-        let registration = cfg.registration("session").unwrap();
-        let profile = *cfg.profile("session").unwrap();
+    {
+        let cfg = t.load(&t.policy("H", Some(ECHO))).unwrap();
+        let registration = cfg.registration();
+        let profile = cfg.profile();
         let mut records = Vec::new();
         for rev in [Rev::Legacy, Rev::Modern] {
             let seen = Arc::new(Seen::default());
@@ -3272,7 +3667,7 @@ async fn evidence_limits() {
             let put = host.clone();
             let (end, record) = session(
                 &registration,
-                "session",
+                LABEL,
                 profile,
                 rev,
                 synth(seen),
@@ -3285,15 +3680,11 @@ async fn evidence_limits() {
                         "peer: the permitted echo succeeds at the Host"
                     );
                     put.lock().unwrap()[0].push(ok.to_string());
-                    let mut refused = vec![
+                    let refused = vec![
                         w.call("synth__fail", json!({"message": WITHHELD})).await,
                         w.call("Synth__echo", json!({"message": WITHHELD})).await,
                         w.call("synth__echo__x", json!({"message": WITHHELD})).await,
                     ];
-                    if v2 {
-                        // The tool is granted, this value is not.
-                        refused.push(w.call("synth__echo", json!({"message": WITHHELD})).await);
-                    }
                     for r in &refused {
                         assert!(denied_h(r), "peer: a denial is the one fixed answer");
                     }
@@ -3305,14 +3696,15 @@ async fn evidence_limits() {
                     );
                     put.lock().unwrap()[2].push(listed.to_string());
                     if w.rev == Rev::Modern {
+                        // Another client name selects nothing: the same list, which echoes no name.
                         let mut wrong = w.meta();
                         wrong[META_INFO] = json!({"name": WITHHELD, "version": "1"});
                         let r = w.request_raw("tools/list", json!({"_meta": wrong})).await;
                         assert!(
-                            r["error"]["message"] == IDENTITY_REFUSED,
-                            "peer: the fixed identity refusal"
+                            r["result"] == listed["result"],
+                            "peer: another client name gets the same list"
                         );
-                        put.lock().unwrap()[1].push(r.to_string());
+                        put.lock().unwrap()[2].push(r.to_string());
                     }
                 },
             )
@@ -3321,7 +3713,7 @@ async fn evidence_limits() {
             let [success, denied, neutral] = std::mem::take(&mut *host.lock().unwrap());
             assert_eq!(
                 (success.len(), neutral.len(), denied.len()),
-                (1, 1, 3 + usize::from(v2) + usize::from(rev == Rev::Modern)),
+                (1, 1 + usize::from(rev == Rev::Modern), 3),
                 "peer: every Host output was observed"
             );
             assert!(
@@ -3356,21 +3748,22 @@ async fn evidence_limits() {
             );
             records.push(record);
             if rev == Rev::Legacy {
-                // A contradicting 2025-11-25 client name is refused before any start; its raw value is echoed nowhere.
+                // A malformed 2025-11-25 client identity is the guard's refusal before the SDK and any request (the
+                // link started with the session, p4-server-registry S7); its raw value is echoed nowhere.
                 let seen = Arc::new(Seen::default());
                 let probe = seen.clone();
                 let refusal: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
                 let put = refusal.clone();
                 let (end, _) = session(
                     &registration,
-                    "session",
+                    LABEL,
                     profile,
                     rev,
                     synth(seen),
                     CoreLaunch::unavailable(),
                     |mut w| async move {
                         let r = w
-                            .initialize(json!({"name": WITHHELD, "version": "1"}))
+                            .initialize(json!({"title": WITHHELD, "version": "1"}))
                             .await;
                         assert!(
                             r["error"] == json!({"code": -32602, "message": IDENTITY_REFUSED}),
@@ -3381,12 +3774,12 @@ async fn evidence_limits() {
                 )
                 .await;
                 assert!(
-                    end == SessionEnd::RmcpClosed,
-                    "peer: the refused initialize ends the session"
+                    end == SessionEnd::Eof,
+                    "peer: the refused initialize leaves the session to the Host's end"
                 );
                 assert!(
-                    (probe.starts(), probe.total()) == (0, 0),
-                    "peer: a refused initialize starts and sends nothing"
+                    probe.total() == probe.handshake(),
+                    "peer: a refused initialize sends nothing"
                 );
                 let texts = std::mem::take(&mut *refusal.lock().unwrap());
                 assert!(
@@ -3397,7 +3790,7 @@ async fn evidence_limits() {
         }
         // The actual executable: one valid record per session, written by the production writer into the
         // isolated root, one crafted record of the exact observed profile, then the doctor line and both commands.
-        let mut crafted = Record::new("session", Mode::H, HintResult::Unverified, JobResult::Ok);
+        let mut crafted = Record::new(LABEL, Mode::H, HintResult::Unverified, JobResult::Ok);
         crafted.host = HostCategory::Codex;
         crafted.host_revision = Revision::V20260728;
         crafted.synth_revision = Revision::V20260728;
@@ -3427,38 +3820,31 @@ async fn evidence_limits() {
             doctor["invalid_records"], 0,
             "executable: no invalid record"
         );
-        if v2 {
-            assert!(
-                doctor["observation"] == json!({"status": "UNVERIFIED"}),
-                "executable: a v2 doctor reads no record"
-            );
-        } else {
-            assert!(
-                doctor["observation"]["status"] == "observed",
-                "executable: a v1 doctor observes the crafted record"
-            );
-        }
+        assert!(
+            doctor["observation"]["status"] == "observed",
+            "executable: the doctor observes the crafted record"
+        );
         t.check_commands(None);
     }
-    // Refused settings: the marker sits in a grant list, then in a malformed file. Each command answers with
+    // Refused settings: the marker sits in a transport value, then in a malformed file. Each command answers with
     // its fixed text; the doctor line and the serve diagnostics carry no setting value.
-    let mut bad = policy(Mode::H);
-    bad["profiles"]["session"]["allow"] = json!([WITHHELD]);
+    let mut bad = t.policy("H", Some(ECHO));
+    bad["servers"]["synth"]["transport"] = json!(WITHHELD);
     assert!(
-        matches!(t.load(&bad), Err(StartError::SettingsInvalid)),
-        "executable: an unknown grant is refused"
+        refusal_of(t.load(&bad)) == Some(StartError::SettingsInvalid),
+        "executable: an unknown transport is refused"
     );
-    let malformed = format!("{{\"version\":2,\"{WITHHELD}\":");
+    let malformed = format!("{{\"version\":3,\"{WITHHELD}\":");
     for refused in [None, Some(malformed)] {
         let reason = match refused {
-            None => "schema mismatch for version 2".to_owned(),
+            None => "unsupported value at $.servers.*.transport".to_owned(),
             Some(text) => {
                 t.write(text.as_bytes());
-                match Configuration::load(&t.0.root) {
-                    Err(StartError::SettingsMalformed) => {}
+                match t.read() {
+                    Err(r) if r.error == StartError::SettingsMalformed => {}
                     other => panic!(
                         "executable: a malformed file is refused, not {:?}",
-                        other.err()
+                        other.err().map(|r| r.error)
                     ),
                 }
                 let e = serde_json::from_slice::<Value>(text.as_bytes()).unwrap_err();
@@ -3772,23 +4158,26 @@ struct HostStdio {
 
 impl HostStdio {
     /// Launch and hint assumptions, explicit: the disposable Debug Gateway and fixed synth copied into the private
-    /// layout (Root::install), started as the Host would start it (serve --profile session) with piped stdin, stdout
+    /// layout (Root::install), started as the Host would start it (serve --host codex) with piped stdin, stdout
     /// and stderr, the hint variable removed (the hint is UNVERIFIED), no other environment change, no core, no
     /// shell, no process hunting. hold_after stops the Host's stdout reader at a line boundary after that many lines.
     fn start(t: &Root, modern: bool, hold_after: Option<usize>) -> Self {
-        Self::start_with(t, modern, hold_after, None)
+        Self::start_with(t, modern, hold_after, None, &[])
     }
 
+    /// [`Self::start`] with an injected setup failure and extra environment variables for the Gateway.
     fn start_with(
         t: &Root,
         modern: bool,
         hold_after: Option<usize>,
         fail_after: Option<Attach>,
+        env: &[(&str, &str)],
     ) -> Self {
         let mut command = Command::new(t.dir().join(GATEWAY));
         command
-            .args(["serve", "--profile", "session"])
+            .args(["serve", "--host", LABEL])
             .env_remove(HINT_VAR)
+            .envs(env.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -4011,31 +4400,25 @@ impl Drop for HostStdio {
     }
 }
 
-/// N10-12 against the actual executable, finite. Per policy format, Host revision and Host read timing (prompt, or
+/// N10-12 against the actual executable, finite. Per Host revision and Host read timing (prompt, or
 /// delayed: the Host's reader acknowledges that it stopped at a line boundary before any request is written, and is
-/// released only after every request was written): the permitted echo succeeds at the Host, a denied tool, a denied
-/// value and a contradicting client name are the fixed answers, the Host's end of input ends the child with exit 0,
+/// released only after every request was written): the permitted echo succeeds at the Host, a denied tool and a case
+/// alias are the fixed answers, another client name gets the list (p4-server-registry S9), the Host's end of input
+/// ends the child with exit 0,
 /// and afterwards: every raw stdout line (the handshake's included) is accounted for, the permitted marker is on
 /// exactly one line (the matching success), the withheld marker and the policy words appear on no stdout line, no
-/// stderr byte and no produced record or doctor line, each new record file is valid, and a v2 doctor stays
-/// UNVERIFIED. Both reads end cleanly within their caps. What this cannot observe is stated, not inferred: the
+/// stderr byte and no produced record or doctor line, and each new record file is valid. Both reads end cleanly within
+/// their caps. What this cannot observe is stated, not inferred: the
 /// Gateway's own writer offsets and flush (only bytes the Host thread received) and the synth child's exit (the
 /// Gateway owns it). The physical Host output under backpressure is the private in-crate pair
 /// run::relay_order::controls_b4_pipes_host_output_*, NOT_RUN.
 #[test]
 fn evidence_limits_stdio() {
-    for (v2, modern, delayed) in [
-        (false, false, false),
-        (false, true, false),
-        (true, false, false),
-        (true, true, false),
-        (false, false, true),
-        (true, true, true),
-    ] {
-        let label = format!("v2={v2} modern={modern} delayed={delayed}");
+    for (modern, delayed) in [(false, false), (true, false), (false, true), (true, true)] {
+        let label = format!("modern={modern} delayed={delayed}");
         let t = Root::new("stdio");
-        let mut data = if v2 { policy(Mode::H) } else { v1_policy("H") };
-        data["profiles"]["session"]["record"] = json!(true);
+        let mut data = t.policy("H", Some(ECHO));
+        data["record"] = json!(true);
         t.load(&data).unwrap();
         let before: std::collections::BTreeSet<_> =
             fs::read_dir(codemode_gateway::record::records_dir(&t.0.root))
@@ -4064,7 +4447,7 @@ fn evidence_limits_stdio() {
             );
             ids.clear();
         }
-        let mut denied_ids = vec![
+        let denied_ids = vec![
             host.begin(
                 "tools/call",
                 json!({"name": "synth__fail", "arguments": {"message": WITHHELD}}),
@@ -4074,19 +4457,16 @@ fn evidence_limits_stdio() {
                 json!({"name": "Synth__echo", "arguments": {"message": WITHHELD}}),
             ),
         ];
-        if v2 {
-            denied_ids.push(host.begin(
-                "tools/call",
-                json!({"name": "synth__echo", "arguments": {"message": WITHHELD}}),
-            ));
-        }
+        // Another client name selects nothing (p4-server-registry S9): a list answer that echoes no name.
+        let mut listed = None;
         if modern {
             let mut wrong = host.meta();
             wrong[META_INFO] = json!({"name": WITHHELD, "version": "1"});
             let id = host.next;
             host.next += 1;
             host.send(&json!({"jsonrpc": "2.0", "id": id, "method": "tools/list", "params": {"_meta": wrong}}));
-            denied_ids.push(id);
+            ids.push(id);
+            listed = Some(id);
         }
         if delayed {
             // Every request was written while the reader was acknowledged parked; now it reads.
@@ -4111,15 +4491,20 @@ fn evidence_limits_stdio() {
                     ok_h(r) && r["result"]["structuredContent"] == json!({"message": SHOWN}),
                     "{label}: the permitted echo succeeds at the Host"
                 );
-            } else {
-                let identity = r["error"]["message"] == IDENTITY_REFUSED;
+            } else if listed.is_some_and(|id| r["id"] == json!(id)) {
+                let names: Vec<&str> = r["result"]["tools"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|t| t["name"].as_str()).collect())
+                    .unwrap_or_default();
                 assert!(
-                    denied_h(r) || identity,
-                    "{label}: a denial is a fixed answer"
+                    names == ["synth__echo"],
+                    "{label}: another client name gets the list"
                 );
+            } else {
+                assert!(denied_h(r), "{label}: a denial is a fixed answer");
             }
         }
-        let expected_lines = usize::from(!modern) + 1 + denied_ids.len();
+        let expected_lines = usize::from(!modern) + 1 + denied_ids.len() + usize::from(modern);
         let (status, lines, stderr) = host.finish();
         assert!(status.success(), "{label}: the Gateway exited 0");
         assert_eq!(
@@ -4173,19 +4558,110 @@ fn evidence_limits_stdio() {
             "{label}: the doctor line carries no payload, policy or target word"
         );
         assert_eq!(doctor["invalid_records"], 0, "{label}");
-        if v2 {
-            assert!(
-                doctor["observation"] == json!({"status": "UNVERIFIED"}),
-                "{label}"
-            );
-        }
-        // A v1 doctor's status is not asserted: the hint variable is removed here, so whether the produced record
+        // The doctor's status is not asserted: the hint variable is removed here, so whether the produced record
         // qualifies as an observation is a launch assumption this test does not claim.
     }
 }
 
-/// The 2025-11-25 contradiction of the client name against the actual executable: the fixed refusal on stdout, nothing
-/// else on either stream, and the child ends after the Host's end of input (the SDK may have ended it already).
+/// p4-server-registry S4 against the actual executable. A canary in the Gateway's environment, referenced by synth's
+/// `env`, resolves at start; a second server whose reference names an absent variable is registered, left out of the
+/// H list and unavailable at the point of use, while synth works and the start is not refused. The canary is on no
+/// stdout line, no stderr byte, no new record and no doctor line (a doctor run with the canary set counts the
+/// unresolved server and prints no value).
+#[test]
+fn secrets_stay_out_of_every_output() {
+    const CANARY_VAR: &str = "CODEMODE_N12_CANARY";
+    const ABSENT_VAR: &str = "CODEMODE_N12_ABSENT";
+    const CANARY: &str = "canary-n12-secret-value";
+    assert!(
+        std::env::var_os(ABSENT_VAR).is_none(),
+        "the unresolved reference names an absent variable"
+    );
+    let t = Root::new("secrets");
+    let mut data = t.policy("H", Some(ECHO));
+    data["record"] = json!(true);
+    data["servers"]["synth"]["env"] = json!({"SYNTH_TOKEN": {"env": CANARY_VAR}});
+    data["servers"]["vault"] = json!({"transport": "stdio", "command": t.0.synth(),
+        "env": {"VAULT_TOKEN": {"env": ABSENT_VAR}}, "allow": ["echo"]});
+    t.load(&data).unwrap();
+    let before: std::collections::BTreeSet<_> =
+        fs::read_dir(codemode_gateway::record::records_dir(&t.0.root))
+            .map(|d| d.filter_map(Result::ok).map(|e| e.file_name()).collect())
+            .unwrap_or_default();
+    let mut host = HostStdio::start_with(&t, false, None, None, &[(CANARY_VAR, CANARY)]);
+    host.handshake();
+    let list = host.begin("tools/list", json!({}));
+    let (r, _) = host.recv();
+    let names: Vec<&str> = r["result"]["tools"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|t| t["name"].as_str()).collect())
+        .unwrap_or_default();
+    assert!(
+        r["id"] == json!(list) && names == ["synth__echo"],
+        "the unresolved server is left out of the list"
+    );
+    let echo = host.begin(
+        "tools/call",
+        json!({"name": "synth__echo", "arguments": {"message": SHOWN}}),
+    );
+    let (r, _) = host.recv();
+    assert!(
+        r["id"] == json!(echo) && ok_h(&r),
+        "the server with a resolved reference works"
+    );
+    let vault = host.begin(
+        "tools/call",
+        json!({"name": "vault__echo", "arguments": {"message": SHOWN}}),
+    );
+    let (r, _) = host.recv();
+    assert!(
+        r["id"] == json!(vault)
+            && gateway_error(&r)
+                == (
+                    "ServerUnavailable".to_owned(),
+                    Some("not_dispatched".to_owned())
+                ),
+        "the server with an unresolved reference is unavailable"
+    );
+    let (status, lines, stderr) = host.finish();
+    assert!(status.success(), "the Gateway exited 0");
+    assert!(
+        lines.iter().all(|l| !l.contains(CANARY)),
+        "no stdout line carries the canary"
+    );
+    assert!(
+        !String::from_utf8_lossy(&stderr).contains(CANARY),
+        "stderr carries no canary"
+    );
+    let dir = codemode_gateway::record::records_dir(&t.0.root);
+    let fresh: Vec<PathBuf> = fs::read_dir(&dir)
+        .expect("the record directory exists")
+        .filter_map(Result::ok)
+        .filter(|e| !before.contains(&e.file_name()))
+        .map(|e| e.path())
+        .collect();
+    assert!(!fresh.is_empty(), "the session produced a record");
+    for path in &fresh {
+        assert!(read_record(path).is_some(), "a produced record is valid");
+        let text = String::from_utf8_lossy(&fs::read(path).unwrap()).into_owned();
+        assert!(!text.contains(CANARY), "a record carries no canary");
+    }
+    let mut doctor = t.command("doctor");
+    doctor.env(CANARY_VAR, CANARY);
+    let out = bounded::run(&t.0.root, &mut doctor, Instant::now() + BOUND);
+    assert!(out.status.success() && out.stderr.is_empty());
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(!text.contains(CANARY), "the doctor line carries no canary");
+    let line: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        (&line["servers"], &line["servers_unresolved"]),
+        (&json!(2), &json!(1))
+    );
+}
+
+/// A malformed 2025-11-25 client identity against the actual executable (another client name is no longer refused,
+/// p4-server-registry S9): the guard's fixed refusal on stdout, nothing else on either stream, and the child ends after
+/// the Host's end of input.
 #[test]
 fn evidence_limits_stdio_identity_refusal() {
     let t = Root::new("stdio-identity");
@@ -4195,7 +4671,7 @@ fn evidence_limits_stdio_identity_refusal() {
     host.send(
         &json!({"jsonrpc": "2.0", "id": id, "method": "initialize", "params": {
         "protocolVersion": "2025-11-25", "capabilities": {},
-        "clientInfo": {"name": WITHHELD, "version": "1"}}}),
+        "clientInfo": {"title": WITHHELD, "version": "1"}}}),
     );
     let (r, raw) = host.recv();
     assert!(
@@ -4218,7 +4694,7 @@ fn partial_host_stdio_setup_settles_on_unwind() {
     let t = Root::new("stdio-partial");
     for stage in [Attach::Spawned, Attach::Writer, Attach::Reader] {
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            HostStdio::start_with(&t, true, Some(0), Some(stage));
+            HostStdio::start_with(&t, true, Some(0), Some(stage), &[]);
         }));
         assert!(outcome.is_err(), "the synthetic setup failure unwound");
         assert_eq!(
@@ -4342,38 +4818,36 @@ fn private_root_is_preserved_while_an_actor_is_unobserved() {
 }
 
 /// N10-12 for mode G, bounded and in memory (the production session assembly with the fixed fake core and the scripted
-/// recipient; no process, no real core, no Worker). Per policy format (v1; v2 with the Codex grants and v2 with a Claude
-/// Code profile that holds no Host grant), Host revision and PEER revision, independently: the three G tools only; the
+/// recipient; no process, no real core, no Worker). Per `allow` (a list of echo, a list of echo and slow, and `[]`, which
+/// grants nothing), Host revision and PEER revision, independently: the three G tools only; the
 /// H alias of the tool is denied with no effect; discovery shows only what the grants allow and a forbidden or unknown
 /// destination is the one fixed denial that echoes no raw name and sends nothing; a permitted run reaches exactly the
-/// permitted destination and argument at the recipient, while a forbidden tool and (v2) a value the grant does not name
-/// are the fixed denial, not dispatched, with no word of the denied payload anywhere; the permitted marker, which the
+/// permitted destination and argument at the recipient, while a forbidden tool is the fixed denial, not dispatched, with no word of the denied payload anywhere; the permitted marker, which the
 /// fake core returns as the run's value and content, reaches the Host's run answer and nothing withheld does. Scanned
 /// for the withheld and policy words: every raw line the Host received (the handshake, the tool list, each answer), the
 /// core-visible run frame and each core outcome including the successful one, the recipient's calls, the session's G
 /// record (written and read back by the production writer and reader) and the doctor line. A Host with no grant
-/// reaches nothing downstream: discovery and definition are refused before any start, and `run_code` (which needs no
-/// grant) starts one core whose scripted rejection is the answer. Premises: the identity of the Host is
-/// the profile's Host, the hint is unverified, and the fake core's result is scripted by this test; the physical G
+/// reaches nothing downstream: discovery finds nothing and definition is refused with no start, and `run_code` (which
+/// needs no grant) starts one core whose scripted rejection is the answer. Premises: the hint is unverified, and the fake core's result is scripted by this test; the physical G
 /// output of a real core is outside this control and stays BLOCKED on a bounded G output fixture that is not
 /// authorized here. Sessions: 3 setups x 2 Host revisions x 2 peer revisions = 12 (8 granted, 4 denied).
 #[tokio::test(start_paused = true)]
 async fn evidence_limits_g() {
     let t = Root::new("evidence-g");
     let mut pid = 50_000u32;
-    for (v2, granted) in [(false, true), (true, true), (true, false)] {
-        let mut data = if v2 { policy(Mode::G) } else { v1_policy("G") };
-        if !granted {
-            // Claude Code holds no Host grant in this policy: the intersection is empty.
-            data["profiles"]["session"]["host"] = json!("claude-code");
-        }
-        let cfg = t.load(&data).unwrap();
-        assert_eq!(cfg.v2(), v2);
-        let registration = cfg.registration("session").unwrap();
-        let profile = *cfg.profile("session").unwrap();
+    for (wide, granted) in [(false, true), (true, true), (false, false)] {
+        // `allow: []` registers synth and grants nothing: it is never started.
+        let allow = match (wide, granted) {
+            (_, false) => NONE,
+            (false, true) => ECHO,
+            (true, true) => ECHO_SLOW,
+        };
+        let cfg = t.load(&t.policy("G", Some(allow))).unwrap();
+        let registration = cfg.registration();
+        let profile = cfg.profile();
         for rev in [Rev::Legacy, Rev::Modern] {
             for down in [Down::V2025, Down::V2026] {
-                let label = format!("v2={v2} granted={granted} host={rev:?} peer={down:?}");
+                let label = format!("wide={wide} granted={granted} host={rev:?} peer={down:?}");
                 let (core, mut peers) = fake_cores();
                 let seen = Arc::new(Seen::default());
                 let probe = seen.clone();
@@ -4382,7 +4856,7 @@ async fn evidence_limits_g() {
                 let label_in = label.clone();
                 let (end, record) = session(
                     &registration,
-                    "session",
+                    LABEL,
                     profile,
                     rev,
                     synth_peer(seen, After::Nothing, down),
@@ -4409,7 +4883,7 @@ async fn evidence_limits_g() {
                                     .collect()
                             })
                             .unwrap_or_default();
-                        let permitted: &[&str] = if v2 { &["echo", "slow"] } else { &["echo"] };
+                        let permitted = allow;
                         if granted {
                             assert!(
                                 !ids.is_empty()
@@ -4495,11 +4969,7 @@ async fn evidence_limits_g() {
                         let mut ledger = vec![call_entry(0, "response_received")];
                         let denied = json!({"status": "not_dispatched",
                             "error": gw_body("AuthorizationDenied")});
-                        let mut rows = vec![("fail", json!({"message": WITHHELD}))];
-                        if v2 {
-                            // The tool is granted, this value is not.
-                            rows.push(("echo", json!({"message": WITHHELD})));
-                        }
+                        let rows = vec![("fail", json!({"message": WITHHELD}))];
                         for (i, (tool, args)) in rows.into_iter().enumerate() {
                             let id = i as u64 + 1;
                             let outcome = core.call(id, "synth", tool, args).await;
@@ -4569,11 +5039,11 @@ async fn evidence_limits_g() {
         let line = doctor.to_string();
         assert!(
             !carries(&line, &PRIVATE) && !line.contains(SHOWN),
-            "v2={v2} granted={granted}: the doctor line carries no payload, policy or target word"
+            "wide={wide} granted={granted}: the doctor line carries no payload, policy or target word"
         );
         assert_eq!(
             doctor["invalid_records"], 0,
-            "v2={v2} granted={granted}: no invalid record"
+            "wide={wide} granted={granted}: no invalid record"
         );
     }
 }
@@ -4596,14 +5066,14 @@ mod gateway {
     use std::time::Duration;
 
     use codemode_gateway::broker::Registration;
-    use codemode_gateway::downstream::{Launch, Pipes};
+    use codemode_gateway::downstream::{Launch, OpenPipes, Pipes};
     use codemode_gateway::guard::SessionEnd;
     use codemode_gateway::job::FakeJob;
     use codemode_gateway::record::{Code, Record};
     use codemode_gateway::result::{ORIGIN_KEY, message};
     use codemode_gateway::run::{Core, CoreLaunch, MAX_FRAME};
     use codemode_gateway::server;
-    use codemode_gateway::settings::Profile;
+    use codemode_gateway::settings::{Host, Profile};
     use codemode_gateway::start::{HintResult, expected_client_name};
     use serde_json::{Value, json};
     use tokio::io::{
@@ -4776,8 +5246,9 @@ mod gateway {
         /// 2 KiB, so a larger line is handed off as a prefix and then blocks. If the input ends inside a line
         /// that is recorded and is no harness failure.
         StallAfterHandshake,
-        /// The first list page names a next page; the request for it is never answered. Instead the recipient
-        /// sends a request of its own, which closes the connection.
+        /// The first list page names a next page and lists only `fail` (never granted here), so `echo` would be on
+        /// the next page only; the request for it is never answered. Instead the recipient sends a request of its
+        /// own, which closes the connection.
         SecondPageLost,
         /// Every tools/call is answered with a complete result that carries the reserved origin key: the Gateway
         /// classifies it ProtocolError (keeping its received state) before any Host or relay writer sees it, with the
@@ -4836,7 +5307,7 @@ mod gateway {
         down: Down,
         ctl: Option<Arc<SynthCtl>>,
     ) -> Launch {
-        Launch::Pipes(Box::new(move || {
+        Launch::Pipes(Box::new(move |_: &str| {
             seen.starts.fetch_add(1, Ordering::SeqCst);
             let stall = after == After::StallAfterHandshake;
             let (ours, theirs) = duplex(if stall { 2048 } else { 4 * MIB });
@@ -4932,7 +5403,7 @@ mod gateway {
                             (After::ListRpcError, _) => Some(json!({"jsonrpc": "2.0", "id": id,
                                 "error": {"code": -32603, "message": "synthetic downstream failure"}})),
                             (After::SecondPageLost, None) => Some(result(
-                                json!({"tools": [catalog()[0].clone()], "nextCursor": "2"}),
+                                json!({"tools": [catalog()[1].clone()], "nextCursor": "2"}),
                             )),
                             (After::SecondPageLost, Some(_)) => None,
                             _ => Some(result(json!({"tools": catalog()}))),
@@ -5523,7 +5994,7 @@ mod gateway {
 
         /// hello, then the Gateway's run frame.
         pub async fn open(&mut self) -> Value {
-            self.send(&json!({"type": "hello", "relay_version": 1, "ipc_version": 2}))
+            self.send(&json!({"type": "hello", "relay_version": 2, "ipc_version": 2}))
                 .await;
             let run = self.recv().await.expect("a run frame");
             assert!(run["type"] == "run", "the first frame is the run frame");
@@ -5650,7 +6121,7 @@ mod gateway {
             next: 1,
             sent: 0,
             rev,
-            name: expected_client_name(profile.host.unwrap()),
+            name: expected_client_name(Host::Codex),
             seen: Vec::new(),
         };
         let registration = registration.clone();
@@ -5702,7 +6173,7 @@ mod gateway {
             next: 1,
             sent: 0,
             rev,
-            name: expected_client_name(profile.host.unwrap()),
+            name: expected_client_name(Host::Codex),
             seen: Vec::new(),
         };
         let registration = registration.clone();
@@ -5718,7 +6189,7 @@ mod gateway {
             tokio::join!(
                 server::run(
                     registration,
-                    "session",
+                    super::LABEL,
                     profile,
                     HintResult::Unverified,
                     Arc::new(FakeJob(Ok(()))),
@@ -5976,6 +6447,43 @@ mod gateway {
     /// A tool result: no JSON-RPC error and not a tool error.
     pub fn ok_h(r: &Value) -> bool {
         r.get("error").is_none() && r["result"]["isError"].as_bool() != Some(true)
+    }
+
+    /// One scripted peer per server ID (p4-server-registry S9: the test seam is chosen per server). A server with no
+    /// peer here is never started by the test's premise; starting it fails the harness.
+    pub fn per_server(peers: Vec<(&'static str, Launch)>) -> Launch {
+        let peers: Vec<(&'static str, Box<OpenPipes>)> = peers
+            .into_iter()
+            .map(|(id, launch)| match launch {
+                Launch::Pipes(open) => (id, open),
+                _ => unreachable!("an in-memory peer"),
+            })
+            .collect();
+        Launch::Pipes(Box::new(move |id: &str| {
+            let (_, open) = peers
+                .iter()
+                .find(|(peer, _)| *peer == id)
+                .expect("a scripted peer for every started server");
+            open(id)
+        }))
+    }
+
+    /// A peer that never answers: its pipes stay open (held in `held`) and its start stays in progress until the
+    /// start bound.
+    pub fn stalled(held: Arc<Mutex<Vec<DuplexStream>>>) -> Launch {
+        Launch::Pipes(Box::new(move |_: &str| {
+            let (ours, theirs) = duplex(64 * 1024);
+            held.lock().unwrap().push(theirs);
+            let (r, w) = split(ours);
+            Ok::<Pipes, io::Error>((Box::new(r), Box::new(w)))
+        }))
+    }
+
+    /// Lets the session's background start (p4-server-registry S7) finish before a test counts what reached the
+    /// recipient: under start_paused the clock moves only when every task is idle, so the in-memory start, which
+    /// needs no time, is done when this returns.
+    pub async fn settled() {
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
 
@@ -6471,7 +6979,7 @@ mod ordered {
         }
 
         async fn hello(&mut self) -> Row {
-            self.send(&json!({"type": "hello", "relay_version": 1, "ipc_version": 2}))
+            self.send(&json!({"type": "hello", "relay_version": 2, "ipc_version": 2}))
                 .await
         }
 
@@ -6539,7 +7047,7 @@ mod ordered {
             tasks: Mutex::default(),
         });
         let shared = rec.clone();
-        let launch = Launch::Pipes(Box::new(move || {
+        let launch = Launch::Pipes(Box::new(move |_: &str| {
             let (ours, theirs) = duplex(4 * MIB);
             let task = tokio::spawn(serve(shared.clone(), theirs));
             shared.tasks.lock().unwrap().push(task);
@@ -6956,13 +7464,13 @@ mod ordered {
         F: FnOnce(Wire) -> Fut,
         Fut: Future<Output = Row>,
     {
-        let registration = cfg.registration("session").unwrap();
-        let profile = *cfg.profile("session").unwrap();
+        let registration = cfg.registration();
+        let profile = cfg.profile();
         let slot: Arc<Mutex<Row>> = Arc::new(Mutex::new(Err("the script did not finish")));
         let put = slot.clone();
         let _ = session(
             &registration,
-            "session",
+            LABEL,
             profile,
             rev,
             recipient,
@@ -7550,6 +8058,8 @@ mod ordered {
         task: Option<JoinHandle<Value>>,
         /// The run's own clock origin: no time passes between this and the task's first poll.
         t0: Instant,
+        /// The run's downstream, whose links nothing starts before the run's first call.
+        downstream: Arc<Downstream>,
     }
 
     impl Drop for Direct {
@@ -7579,18 +8089,16 @@ mod ordered {
             recipient: Launch,
             before: impl FnOnce(&RunCtl),
         ) -> Self {
-            let registration = cfg.registration("session").unwrap();
-            let principal = Principal {
-                mode: Mode::G,
-                host: Some(Host::Codex),
-            };
+            let registration = cfg.registration();
+            let principal = Principal { mode: Mode::G };
+            let downstream = Arc::new(Downstream::new(
+                registration.clone(),
+                principal,
+                Arc::new(FakeJob(Ok(()))),
+                recipient,
+            ));
             let env = Env {
-                downstream: Arc::new(Downstream::new(
-                    registration.clone(),
-                    principal,
-                    Arc::new(FakeJob(Ok(()))),
-                    recipient,
-                )),
+                downstream: downstream.clone(),
                 registration,
                 principal,
                 core: Arc::new(core),
@@ -7607,6 +8115,7 @@ mod ordered {
                 ctl,
                 task: Some(task),
                 t0,
+                downstream,
             }
         }
 
@@ -8078,6 +8587,26 @@ mod ordered {
             self.outcome("not_dispatched", code, limit)
         }
 
+        /// The complete outcome of a later call on a binding closed for the process, with nothing sent: a search leaves
+        /// the server out and names it in its fixed line (p4-server-registry S8); the others are refused.
+        fn unavailable_outcome(self) -> Value {
+            if self == RRoute::Search {
+                json!({"status": "response_received", "result": left_out_relayed("ServerUnavailable")})
+            } else {
+                self.refusal_outcome("ServerUnavailable")
+            }
+        }
+
+        /// The complete outcome of a call the peer fails as it initially does: a search leaves the server out under
+        /// that code (p4-server-registry S8); the others are that classified failure.
+        fn initial_outcome(self) -> Value {
+            if self == RRoute::Search {
+                json!({"status": "response_received", "result": left_out_relayed(self.initial_code())})
+            } else {
+                self.classified_outcome(self.initial_code(), None)
+            }
+        }
+
         /// The peer behavior that classifies this route's call as failed while the binding stays usable.
         fn initial_after(self) -> After {
             if self == RRoute::Tool {
@@ -8094,16 +8623,6 @@ mod ordered {
             } else {
                 "DownstreamError"
             }
-        }
-
-        /// The error code of an already classified outcome of this route.
-        fn error_name(self, outcome: &Value) -> Option<String> {
-            let name = if self.discovery() {
-                &outcome["result"]["structuredContent"]["codemode"]["error"]
-            } else {
-                &outcome["error"]["code"]
-            };
-            name.as_str().map(str::to_owned)
         }
 
         /// A plain relayed outcome of this route.
@@ -8245,13 +8764,12 @@ mod ordered {
         Cause::CapThenChange,
     ];
 
-    /// The fixed values of one relay cell: the policy format, the Host and peer revisions, the route, where the first
+    /// The fixed values of one relay cell: the Host and peer revisions, the route, where the first
     /// result is held and the one cause accepted while it is.
     #[derive(Clone, Copy)]
     struct RelayCase {
         rev: Rev,
         down: Down,
-        v2: bool,
         route: RRoute,
         phase: Phase,
         cause: Cause,
@@ -8274,7 +8792,6 @@ mod ordered {
         let RelayCase {
             rev,
             down,
-            v2,
             route,
             phase,
             cause,
@@ -8297,11 +8814,23 @@ mod ordered {
         } else {
             After::Nothing
         };
+        // A failing listing leaves its server out of a search (p4-server-registry S8): the held result is a prepared
+        // success, which a later cause replaces before its first byte like any other (R6).
+        let replacement = if route == RRoute::Search && cause.prior_failure() {
+            cause.on_success()
+        } else {
+            cause
+        }
+        .replacement(route.discovery(), phase);
         let peer = synth_ctl_after(seen.clone(), after, down, ctl.clone());
         let (s, c, reference) = (seen.clone(), ctl.clone(), reference.clone());
         let (a, b) = (g1.clone(), g2.clone());
         let policy = session_row(cfg, rev, peer, core, |mut w| async move {
             w.ready().await;
+            // The link's startup answers belong to its background start, charged to no request (p4-server-registry
+            // S7): the run's scope reads only what the peer sends after them.
+            settled().await;
+            let startup = c.sent_bytes();
             w.start_call("run_code", json!({"code": "1+1"})).await;
             let mut core = cores.next().await?;
             core.hello().await?;
@@ -8321,8 +8850,8 @@ mod ordered {
                 "the recipient's receipts of the first call"
             );
             // The receive bytes the arranged input made the scope read, by the peer's own count of every byte it
-            // sent (startup answers included: this run's scope owns the cold connection's startup), when the cap was
-            // accepted (the replacement is decided at the next poll, with nothing more accepted).
+            // sent after its startup answers, when the cap was accepted (the replacement is decided at the next poll,
+            // with nothing more accepted).
             let mut observed = None;
             match cause {
                 Cause::Nothing => {}
@@ -8333,7 +8862,7 @@ mod ordered {
                 Cause::Close => relay_close(&c).await?,
                 Cause::Cap => {
                     relay_cap(&c).await?;
-                    observed = Some(c.sent_bytes());
+                    observed = Some(c.sent_bytes() - startup);
                 }
                 Cause::ChangeThenClose => {
                     relay_change(&c).await?;
@@ -8347,7 +8876,7 @@ mod ordered {
                 }
                 Cause::CapThenChange => {
                     relay_cap(&c).await?;
-                    observed = Some(c.sent_bytes());
+                    observed = Some(c.sent_bytes() - startup);
                     poll_again(&a).await?;
                     relay_change(&c).await?;
                 }
@@ -8363,6 +8892,7 @@ mod ordered {
                 }
                 Cause::FailedThenCap => {
                     relay_cap(&c).await?;
+                    observed = Some(c.sent_bytes() - startup);
                     poll_again(&a).await?;
                 }
             }
@@ -8378,7 +8908,7 @@ mod ordered {
             let outcome = &first["outcome"];
             let frame =
                 |outcome: Value| json!({"type": "tool_result", "call_id": 0, "outcome": outcome});
-            match cause.replacement(route.discovery(), phase) {
+            match replacement {
                 Some(code) => {
                     let limit = (code == "ResourceLimitExceeded").then_some(observed);
                     need!(
@@ -8391,12 +8921,11 @@ mod ordered {
                     );
                 }
                 None if lost => {
-                    let code = route
-                        .error_name(outcome)
-                        .ok_or("the lost discovery is not a classified failure")?;
+                    // The lost page's close fell inside the listing: the server is left out of the search
+                    // (p4-server-registry S8).
                     need!(
-                        first == frame(route.classified_outcome(&code, None)),
-                        "the lost discovery is not the complete classified form of its code"
+                        first == frame(route.unavailable_outcome()),
+                        "the lost discovery did not leave its server out exactly"
                     );
                     let known = reference.lock().unwrap().clone();
                     match known {
@@ -8406,7 +8935,7 @@ mod ordered {
                 }
                 None if cause.prior_failure() => {
                     need!(
-                        first == frame(route.classified_outcome(route.initial_code(), None)),
+                        first == frame(route.initial_outcome()),
                         "the result is not exactly the initial classified failure"
                     );
                 }
@@ -8468,10 +8997,16 @@ mod ordered {
                 } else {
                     "ResourceLimitExceeded"
                 };
+                // A closed binding is the lost server's alone (p4-server-registry S8): a later search in the same run
+                // leaves that server out as a fresh one does, whether the close fell inside the listing (a lost page)
+                // or after the first result was built; a change or a cap still refuses the scope's later calls.
+                let refused = if cause.closed() && !cause.changed() {
+                    route.unavailable_outcome()
+                } else {
+                    route.refusal_outcome(code)
+                };
                 need!(
-                    second
-                        == json!({"type": "tool_result", "call_id": 1,
-                            "outcome": route.refusal_outcome(code)}),
+                    second == json!({"type": "tool_result", "call_id": 1, "outcome": refused}),
                     "the second call in the same run was not refused exactly on its lost scope"
                 );
                 need!(
@@ -8514,7 +9049,7 @@ mod ordered {
             );
 
             // A fresh run: local admission is independent of the downstream binding, which carries it only where
-            // the policy format and the cause leave it usable.
+            // the cause leaves it usable.
             eventually(
                 "the first run's adapter and output reader settled",
                 WITHIN,
@@ -8540,14 +9075,18 @@ mod ordered {
                 serde_json::from_slice(&b.frame(1).ok_or("the fresh result is missing")?)
                     .map_err(|_| "the fresh result is not JSON")?;
             let outcome3 = &third["outcome"];
-            let usable = cause.fresh_usable(v2);
+            // A search never waits for a link that is not open (S7): after an exit it starts the link again in the
+            // background and leaves the server out with nothing sent; a definition then waits for that start and is the
+            // fresh call on the restarted link.
+            let restarted = route == RRoute::Search && cause.restarts();
+            let usable = cause.fresh_usable() && !restarted;
             let fresh_frame =
                 |outcome: Value| json!({"type": "tool_result", "call_id": 0, "outcome": outcome});
             if usable {
                 if cause.prior_failure() {
                     // The peer still answers as it did: the same exact failure, on its own call and receipt.
                     need!(
-                        third == fresh_frame(route.classified_outcome(route.initial_code(), None)),
+                        third == fresh_frame(route.initial_outcome()),
                         "the fresh run's call did not fail exactly as the first call did"
                     );
                 } else {
@@ -8566,23 +9105,68 @@ mod ordered {
                 );
             } else {
                 need!(
-                    third == fresh_frame(route.refusal_outcome("ServerUnavailable")),
+                    third == fresh_frame(route.unavailable_outcome()),
                     "the fresh run on a binding that cannot carry it was not refused exactly"
                 );
                 need!(route.recipient(&s) == before, "nothing more was sent");
+            }
+            let mut ledger = vec![if usable {
+                route.entry(0, &state(outcome3), 1, route.kept("response_received"))
+            } else {
+                route.entry(0, &state(outcome3), 0, route.kept("not_dispatched"))
+            }];
+            let mut states = vec![call_entry(0, &state(outcome3))];
+            if restarted {
+                let definition = RRoute::Definition;
+                definition.call(&mut core2, 1).await?;
+                eventually("the definition's result is out", WITHIN, || {
+                    b.tags().0.len() == 3
+                })
+                .await?;
+                sound_gate(&b).await?;
+                let fourth: Value =
+                    serde_json::from_slice(&b.frame(2).ok_or("the definition result is missing")?)
+                        .map_err(|_| "the definition result is not JSON")?;
+                let outcome4 = &fourth["outcome"];
+                if cause.prior_failure() {
+                    // The peer still answers as it did: the definition's own classified failure.
+                    need!(
+                        fourth
+                            == json!({"type": "tool_result", "call_id": 1,
+                                "outcome": definition.initial_outcome()}),
+                        "a definition on the restarted link did not fail as the peer answers"
+                    );
+                } else {
+                    need!(
+                        definition.plain(outcome4),
+                        "a definition on the restarted link"
+                    );
+                }
+                need!(
+                    definition.recipient(&s) == before + 1,
+                    "an additional independent receipt"
+                );
+                states.push(call_entry(1, &state(outcome4)));
+                ledger.push(definition.entry(
+                    1,
+                    &state(outcome4),
+                    1,
+                    definition.kept("response_received"),
+                ));
             }
             need!(
                 cores.starts() == 2,
                 "the fresh run's local admission depends on the downstream binding"
             );
-            need!(s.starts() == 1, "the connection was restarted");
+            need!(
+                s.starts() == 1 + u32::from(cause.restarts()),
+                "a reconnect only after an exit"
+            );
             need!(
                 s.cancels() == 0,
                 "a cancellation reached the recipient in the fresh run"
             );
-            core2
-                .result(json!([call_entry(0, &state(outcome3))]))
-                .await?;
+            core2.result(json!(states)).await?;
             core2.confirm_exit();
             let answer2 = w
                 .recv_within(LONG)
@@ -8594,13 +9178,8 @@ mod ordered {
                 run2["status"] == "completed" && run2["cleanup"] == "verified",
                 "the fresh run's status or cleanup changed"
             );
-            let fresh = if usable {
-                route.entry(0, &state(outcome3), 1, route.kept("response_received"))
-            } else {
-                route.entry(0, &state(outcome3), 0, route.kept("not_dispatched"))
-            };
             need!(
-                run2["calls"] == json!([fresh]),
+                run2["calls"] == json!(ledger),
                 "the fresh run's ledger does not match its call"
             );
             Ok(())
@@ -8715,6 +9294,11 @@ mod ordered {
             gate.hold_flush(true);
         }
         core.started().await?;
+        if route == RRoute::Search {
+            // A search lists only an open link (p4-server-registry S7): the link starts first, as at serve start.
+            d.downstream.start_all();
+            d.downstream.started().await;
+        }
         route.call(&mut core, 0).await?;
         hold_ack(gate, phase).await?;
         need!(route.recipient(seen) == 1, "the recipient's one receipt");
@@ -8846,8 +9430,8 @@ mod ordered {
         let (o, i) = (out.clone(), input.clone());
         let slot: Arc<Mutex<Row>> = Arc::new(Mutex::new(Err("the script did not finish")));
         let put = slot.clone();
-        let registration = cfg.registration("session").unwrap();
-        let profile = *cfg.profile("session").unwrap();
+        let registration = cfg.registration();
+        let profile = cfg.profile();
         let _ = session_with(
             &registration,
             profile,
@@ -9032,10 +9616,10 @@ mod ordered {
         Ok(())
     }
 
-    /// Every RR2-F7 relay publication cell: per policy format, Host revision and peer revision, three routes, four
+    /// Every RR2-F7 relay publication cell: per Host revision and peer revision, three routes, four
     /// holds and four causes, plus three chained causes at the zero-byte hold, three causes after a call already
-    /// classified as failed on a usable binding at the zero-byte and first-byte holds, and for the two discovery
-    /// routes the four holds of a discovery already classified as failed on a closed binding (a lost second page).
+    /// classified as failed on a usable binding at the zero-byte and first-byte holds (for the search, its server left
+    /// out), and for the search the four holds of a lost second page, which leaves its server out.
     /// The labels of what did not hold.
     pub async fn f7_relay_all() -> Vec<String> {
         let t = Root::new("rr2-f7-relay");
@@ -9065,8 +9649,9 @@ mod ordered {
                                 {
                                     continue;
                                 }
-                                // A lost second page is a discovery failure only.
-                                if cause == Cause::Lost && !route.discovery() {
+                                // A lost second page is a failure of a search only: a definition reads its server's
+                                // listing only until the tool is found (p4-server-registry S8), on the first page.
+                                if cause == Cause::Lost && route != RRoute::Search {
                                     continue;
                                 }
                                 let tag = format!(
@@ -9075,7 +9660,6 @@ mod ordered {
                                 let case = RelayCase {
                                     rev,
                                     down,
-                                    v2: *label == "v2",
                                     route,
                                     phase,
                                     cause,
@@ -9102,16 +9686,16 @@ mod ordered {
                 }
             }
         }
-        // 2 formats x 2 Host revisions x 2 peer revisions x [3 routes x (4 phases x 4 causes + 3 chained + 2 phases x
-        // 3 causes after a prior failure) + 2 discovery routes x 4 phases of a lost discovery] = 8 x (3 x 25 + 8).
-        let expected = 2 * 2 * 2 * (3 * (4 * 4 + 3 + 2 * 3) + 2 * 4);
+        // 2 Host revisions x 2 peer revisions x [3 routes x (4 phases x 4 causes + 3 chained) + 3 routes x 2 phases x 3
+        // causes after a prior failure + 4 phases of a lost search] = 4 x (3 x 19 + 18 + 4).
+        let expected = 2 * 2 * (3 * (4 * 4 + 3) + 3 * 2 * 3 + 4);
         if ran != expected {
             out.push(format!("ROW COUNT: {ran} rows ran, {expected} expected"));
         }
         out
     }
 
-    /// Every RR2-F7 direct stop cell (RunCtl only, no Host session): both formats, Host envelope revisions and peer
+    /// Every RR2-F7 direct stop cell (RunCtl only, no Host session): both Host envelope revisions and peer
     /// revisions, the tool and both reserved discovery tools, four holds, and a user stop and a shutdown stop.
     pub async fn f7_stop_all() -> Vec<String> {
         let t = Root::new("rr2-f7-stop");
@@ -9151,15 +9735,15 @@ mod ordered {
                 }
             }
         }
-        // 2 formats x 2 envelope revisions x 2 peer revisions x 3 routes x 4 phases x 2 stops.
-        let expected = 2 * 2 * 2 * 3 * 4 * 2;
+        // 2 envelope revisions x 2 peer revisions x 3 routes x 4 phases x 2 stops.
+        let expected = 2 * 2 * 3 * 4 * 2;
         if ran != expected {
             out.push(format!("ROW COUNT: {ran} rows ran, {expected} expected"));
         }
         out
     }
 
-    /// Every RR2-F7 Host-dispatched stop cell: both formats, Host revisions and peer revisions, three routes, four
+    /// Every RR2-F7 Host-dispatched stop cell: both Host revisions and peer revisions, three routes, four
     /// holds, and the Host's cancellation of the run and the end of the Host's input.
     pub async fn f7_host_stop_all() -> Vec<String> {
         let t = Root::new("rr2-f7-host-stop");
@@ -9199,26 +9783,25 @@ mod ordered {
                 }
             }
         }
-        // 2 formats x 2 Host revisions x 2 peer revisions x 3 routes x 4 phases x 2 Host events.
-        let expected = 2 * 2 * 2 * 3 * 4 * 2;
+        // 2 Host revisions x 2 peer revisions x 3 routes x 4 phases x 2 Host events.
+        let expected = 2 * 2 * 3 * 4 * 2;
         if ran != expected {
             out.push(format!("ROW COUNT: {ran} rows ran, {expected} expected"));
         }
         out
     }
 
-    /// Every row for both settings versions and both Host revisions; the labels of what did not hold. A row's
-    /// policy failure and its cleanup failure are reported apart, and an unobserved cleanup stops the aggregate.
-    /// The rows of a completed aggregate: per settings version and Host revision (2 legit + 10 second-call + 6
-    /// terminal + 3 early + 1 unsettled) x 2 x 2 = 88, plus 11 Direct cases x 2 x 2 = 44.
-    const ROWS: u32 = 132;
+    /// Every row for both Host revisions; the labels of what did not hold. A row's policy failure and its cleanup
+    /// failure are reported apart, and an unobserved cleanup stops the aggregate. The rows of a completed aggregate:
+    /// per Host revision (2 legit + 10 second-call + 6 terminal + 3 early + 1 unsettled) x 2 = 44, plus 11 Direct
+    /// cases x 2 = 22.
+    const ROWS: u32 = 66;
 
     pub async fn all() -> Vec<String> {
         let t = Root::new("order");
-        let configs = [
-            ("v1", t.load(&v1_policy("G")).unwrap()),
-            ("v2", t.load(&run_policy(&["echo-synthetic"])).unwrap()),
-        ];
+        // Only echo is authorized, the premise of every expected result here; the removed version 2 policy format had
+        // its own rows, which went with it (p4-server-registry S9).
+        let configs = [("listed", t.load(&t.policy("G", Some(ECHO))).unwrap())];
         let mut out = Vec::new();
         let mut ran = 0u32;
         macro_rules! record {
