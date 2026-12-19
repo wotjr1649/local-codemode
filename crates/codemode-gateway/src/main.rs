@@ -7,13 +7,14 @@ use std::sync::Arc;
 use codemode_gateway::broker::Registration;
 use codemode_gateway::doctor::{self, Inputs};
 use codemode_gateway::downstream::{Environment, Launch, REVISIONS};
-use codemode_gateway::guard::SessionEnd;
+use codemode_gateway::guard::{SessionEnd, first_line};
 use codemode_gateway::job::{self, SelfJob};
 use codemode_gateway::record::{self, JobResult, Record};
 use codemode_gateway::root::{install_dir_from_current_exe, state_root};
 use codemode_gateway::run::CoreLaunch;
 use codemode_gateway::server;
 use codemode_gateway::settings::{self, Configuration, Host};
+use codemode_gateway::setup;
 use codemode_gateway::start::{
     self, Command, HINT_VAR, HINT_WARNING, HintResult, Refusal, StartError,
 };
@@ -27,8 +28,15 @@ fn main() {
         .ok_or(StartError::Usage)
         .and_then(|a| start::parse_args(&a))
     {
-        Ok(a) if a.command == Command::Serve => serve(a.host),
-        Ok(a) => doctor(a.host),
+        Ok(a) => match a.command {
+            Command::Serve => serve(a.host),
+            Command::Doctor => doctor(a.host),
+            Command::Setup => setup::run(),
+            Command::Version => {
+                println!("{}", env!("CARGO_PKG_VERSION"));
+                Ok((0, None, None))
+            }
+        },
         Err(e) => Err(e.into()),
     };
     let (code, line, deadline) = code.unwrap_or_else(|r: Refusal| (2, Some(r.line()), None));
@@ -47,13 +55,12 @@ fn main() {
 }
 
 /// Exit code, an optional final stderr line and the shutdown's absolute end (when it had one).
-type Finish = (i32, Option<String>, Option<std::time::Instant>);
+type Finish = setup::Finish;
 
-/// The repository-key source of a start (S3), read once: `CLAUDE_PROJECT_DIR` for claude-code, the working directory
-/// for codex, nothing else.
-fn key_source(host: Option<Host>) -> Option<OsString> {
+/// The repository-key source of a start (S2), read once and the same for every Host: a valid `CLAUDE_PROJECT_DIR`,
+/// else a valid working directory.
+fn key_source() -> Option<OsString> {
     settings::key_source(
-        host,
         |name| std::env::var_os(name),
         || std::env::current_dir().ok().map(OsString::from),
     )
@@ -62,21 +69,47 @@ fn key_source(host: Option<Host>) -> Option<OsString> {
 fn serve(host: Option<Host>) -> Result<Finish, Refusal> {
     let install = install_dir_from_current_exe()?;
     let root = state_root(&install);
-    let source = key_source(host);
-    let settings = Configuration::select(&root, host, source.as_deref())?;
-    let name = start::label(host);
-    let profile = settings.profile();
-    let hint = start::check_hint(profile.mode, std::env::var(HINT_VAR).ok().as_deref());
-    if hint == HintResult::Contradiction {
-        // The contradiction is a warning, not a refusal (I8).
-        eprintln!("{HINT_WARNING}");
+    if let Some(expected) = start::expected_version(&root)
+        && expected != env!("CARGO_PKG_VERSION")
+    {
+        // S8: one fixed line; serving goes on and nothing else follows from the file.
+        eprintln!(
+            "{}",
+            start::version_notice(env!("CARGO_PKG_VERSION"), &expected)
+        );
     }
+    let source = key_source();
+    // An invalid settings file refuses here, before any stdio is read.
+    let settings = Configuration::select(&root, host, source.as_deref())?;
     let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
     else {
         return Ok((1, None, None));
     };
+    // S2: without `--host` the Host is taken once from the first client identity and frozen with its mode; the first
+    // line is read again by the guard.
+    let stdin = tokio::io::stdin();
+    let (host, input) = if host.is_some() {
+        (
+            host,
+            tokio::io::AsyncReadExt::chain(
+                std::io::Cursor::new(Vec::new()),
+                tokio::io::AsyncReadExt::take(stdin, u64::MAX),
+            ),
+        )
+    } else {
+        let (line, input) = runtime.block_on(first_line(stdin));
+        let name = line.as_deref().and_then(start::client_name_of);
+        (start::host_of_client(name.as_deref()), input)
+    };
+    let name = start::label(host);
+    let profile = settings.profile_for(host);
+    let hint = start::check_hint(profile.mode, std::env::var(HINT_VAR).ok().as_deref());
+    if hint == HintResult::Contradiction {
+        // The contradiction is a warning, not a refusal (I8).
+        eprintln!("{HINT_WARNING}");
+    }
     let publish = profile.record.then(|| {
         let mut writer = record::Writer::new(&root, std::process::id());
         server::reporting(
@@ -90,7 +123,6 @@ fn serve(host: Option<Host>) -> Result<Finish, Refusal> {
     record::prune(&record::records_dir(&root));
     // Each registered server starts from its entry, with what the Gateway's own environment gives it (S5).
     let launch = Launch::Registry(Environment::read(settings::repository_key(
-        host,
         source.as_deref(),
     )));
     let done = runtime.block_on(server::run_until(
@@ -102,7 +134,7 @@ fn serve(host: Option<Host>) -> Result<Finish, Refusal> {
         launch,
         CoreLaunch::Exe(install),
         publish,
-        tokio::io::stdin(),
+        input,
         tokio::io::stdout(),
         console(),
     ));
@@ -135,7 +167,7 @@ fn doctor(host: Option<Host>) -> Result<Finish, Refusal> {
     let settings = root
         .as_deref()
         .map_err(|e| Refusal::from(*e))
-        .and_then(|root| Configuration::select(root, host, key_source(host).as_deref()));
+        .and_then(|root| Configuration::select(root, host, key_source().as_deref()));
     let profile = settings.as_ref().ok().map(Configuration::profile);
     let hint_value = std::env::var(HINT_VAR).ok();
     // References are read only to count the unresolved ones (S12); nothing is connected or started.
@@ -146,6 +178,15 @@ fn doctor(host: Option<Host>) -> Result<Finish, Refusal> {
     let core = install
         .as_deref()
         .map_or(doctor::SynthCheck::Missing, doctor::check_core);
+    let worker = install
+        .as_deref()
+        .map_or(doctor::SynthCheck::Missing, doctor::check_worker);
+    let os = install
+        .as_deref()
+        .map_or(doctor::OsCheck::UNAVAILABLE, |install| {
+            doctor::core_doctor(install, doctor::CORE_DOCTOR_TIMEOUT)
+        });
+    let expected = root.as_deref().ok().and_then(start::expected_version);
     let revisions: Vec<&str> = REVISIONS.iter().map(|r| r.as_str()).collect();
     let inputs = Inputs {
         root: root.as_deref().map_err(|e| *e),
@@ -159,6 +200,9 @@ fn doctor(host: Option<Host>) -> Result<Finish, Refusal> {
         },
         registry: registry.as_ref(),
         core,
+        worker,
+        expected_version: expected.as_deref(),
+        os,
         supported_revisions: &revisions,
     };
     let mut out = std::io::stdout().lock();

@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use codemode_gateway::doctor::{Inputs, RMCP_VERSION, SynthCheck, build, check_core, scan};
+use codemode_gateway::doctor::{
+    Inputs, OsCheck, RMCP_VERSION, SynthCheck, build, check_core, scan,
+};
 use codemode_gateway::record::{
     HostCategory, JobResult, Record, Revision, Writer, records_dir, write_at,
 };
@@ -254,6 +256,9 @@ fn bad_files_are_counted_and_never_printed() {
         job_probe: JobResult::Ok,
         registry: None,
         core: SynthCheck::Present,
+        worker: SynthCheck::Missing,
+        expected_version: None,
+        os: OsCheck::UNAVAILABLE,
         supported_revisions: &["2026-07-28", "2025-11-25"],
     })
     .to_string();
@@ -336,6 +341,9 @@ fn object_shape_and_unresolved_inputs() {
         job_probe: JobResult::Failed,
         registry: Some(&none_registered),
         core: SynthCheck::Missing,
+        worker: SynthCheck::Missing,
+        expected_version: None,
+        os: OsCheck::UNAVAILABLE,
         supported_revisions: &revs,
     });
     assert_eq!(
@@ -355,6 +363,10 @@ fn object_shape_and_unresolved_inputs() {
             "servers": 0,
             "servers_unresolved": 0,
             "core": "missing",
+            "worker": "missing",
+            "version": env!("CARGO_PKG_VERSION"),
+            "expected_version": null,
+            "os": {"precheck": null, "probe": "unavailable", "hint": null},
             "rmcp_version": RMCP_VERSION,
             "supported_revisions": ["2026-07-28", "2025-11-25"],
             "observation": {
@@ -381,6 +393,9 @@ fn object_shape_and_unresolved_inputs() {
         job_probe: JobResult::Ok,
         registry: None,
         core: SynthCheck::Link,
+        worker: SynthCheck::Missing,
+        expected_version: None,
+        os: OsCheck::UNAVAILABLE,
         supported_revisions: &revs,
     });
     assert_eq!(none["root_found"], false);
@@ -413,6 +428,9 @@ fn object_shape_and_unresolved_inputs() {
         job_probe: JobResult::Ok,
         registry: None,
         core: SynthCheck::Present,
+        worker: SynthCheck::Missing,
+        expected_version: None,
+        os: OsCheck::UNAVAILABLE,
         supported_revisions: &revs,
     });
     assert_eq!(refused["settings_valid"], false);
@@ -430,6 +448,9 @@ fn object_shape_and_unresolved_inputs() {
         job_probe: JobResult::Ok,
         registry: Some(&none_registered),
         core: SynthCheck::Present,
+        worker: SynthCheck::Missing,
+        expected_version: None,
+        os: OsCheck::UNAVAILABLE,
         supported_revisions: &revs,
     });
     let members = v3.as_object().unwrap();
@@ -565,9 +586,8 @@ fn doctor_in(
     serde_json::from_str(&text).unwrap()
 }
 
-/// p4-server-registry S3, S12: `doctor --host codex` counts a registered repository's servers when run from that
-/// repository or below it, and only the global ones from elsewhere; `--host claude-code` keys on its own
-/// `CLAUDE_PROJECT_DIR` only, and no `--host` gives no key. Counts only: no ID, path or value is printed.
+/// p5-distribution S2: `doctor` counts a registered repository's servers by one key for every Host: a valid
+/// `CLAUDE_PROJECT_DIR`, else the working directory. Counts only: no ID, path or value is printed.
 #[test]
 fn doctor_counts_the_servers_of_its_own_repository_key() {
     let install = Install::new("doctor-key");
@@ -587,11 +607,26 @@ fn doctor_counts_the_servers_of_its_own_repository_key() {
         let d = doctor_in(&install, &["--host", "codex"], cwd, &[]);
         assert_eq!(d["settings_valid"], true);
         assert_eq!(counts(&d), (Some(3), Some(1)), "{cwd:?}");
-        // The working directory is the key for codex alone.
+        // The working directory is the key for every Host.
         for args in [&["--host", "claude-code"][..], &[]] {
             let d = doctor_in(&install, args, cwd, &[]);
-            assert_eq!(counts(&d), (Some(1), Some(0)), "{args:?}");
+            assert_eq!(counts(&d), (Some(3), Some(1)), "{args:?}");
         }
+        // A valid CLAUDE_PROJECT_DIR wins over the working directory; an invalid one is ignored.
+        let d = doctor_in(
+            &install,
+            &[],
+            cwd,
+            &[("CLAUDE_PROJECT_DIR", root.to_str().unwrap())],
+        );
+        assert_eq!(counts(&d), (Some(1), Some(0)));
+        let d = doctor_in(
+            &install,
+            &[],
+            cwd,
+            &[("CLAUDE_PROJECT_DIR", "relative\\path")],
+        );
+        assert_eq!(counts(&d), (Some(3), Some(1)));
     }
     let elsewhere = doctor_in(&install, &["--host", "codex"], &root, &[]);
     assert_eq!(counts(&elsewhere), (Some(1), Some(0)));

@@ -28,9 +28,9 @@ async fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
-/// S6: the stages of the longest direct call, on the paused clock. Request B's line is cut in two and completes at 9.9 s
-/// from its first byte (inside the 10 s Host line receipt); request A holds the one active slot until 14.8 s, so B waits
-/// 4.9 s for admission (inside the 5 s bound), then works to its own 40 s deadline and is answered at once: 54.8 s from
+/// S6: the stages of the longest direct call, on the paused clock. Request B's line is cut in two and completes at 1.9 s
+/// from its first byte (inside the 2 s Host line receipt); request A holds the one active slot until 6.8 s, so B waits
+/// 4.9 s for admission (inside the 5 s bound), then works to its own 40 s deadline and is answered at once: 46.8 s from
 /// its first byte (at most 60) and 44.9 s from its complete line (at most 50).
 #[tokio::test(start_paused = true)]
 async fn late_input_boundary() {
@@ -59,18 +59,18 @@ async fn late_input_boundary() {
     .await;
     h.settled().await;
     let t0 = Instant::now();
-    let (a, line) = h.call_line("synth__hold", json!({"ms": 14_800}));
+    let (a, line) = h.call_line("synth__hold", json!({"ms": 6_800}));
     h.write_raw(&line).await;
     let (b, line) = h.call_line("synth__after41", json!({}));
     let cut = line.len() / 2;
     h.write_raw(&line[..cut]).await;
-    sleep(Duration::from_millis(9_900)).await;
+    sleep(Duration::from_millis(1_900)).await;
     h.write_raw(&line[cut..]).await;
     let complete = Instant::now();
     let first = h.recv().await;
     assert_eq!(first["id"], json!(a), "{first}");
     assert_eq!(first["result"]["content"][0]["text"], "done", "{first}");
-    assert_eq!(t0.elapsed(), Duration::from_millis(14_800));
+    assert_eq!(t0.elapsed(), Duration::from_millis(6_800));
     let second = h.recv().await;
     assert_eq!(second["id"], json!(b), "{second}");
     assert!(
@@ -80,8 +80,8 @@ async fn late_input_boundary() {
     let (from_first_byte, from_complete) = (t0.elapsed(), complete.elapsed());
     assert_eq!(
         from_first_byte,
-        Duration::from_millis(54_800),
-        "10 + 4.9 admission + 40 s"
+        Duration::from_millis(46_800),
+        "1.9 + 4.9 admission + 40 s"
     );
     assert!(from_first_byte <= Duration::from_secs(60));
     assert!(

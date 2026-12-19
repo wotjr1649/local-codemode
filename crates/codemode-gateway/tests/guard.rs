@@ -7,16 +7,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
+use codemode_gateway::budget::DEADLINE;
 use codemode_gateway::guard::RequestReceive;
 use codemode_gateway::guard::{
-    Answer, HostGuard, INPUT_CAP, LINE_CAP, OUTPUT_QUEUE, OUTSIDE_QUEUE, REQUEST_MESSAGES,
-    RESPONSE_CAP, Refusal, SCOPE_KEY, SessionEnd, SynthClose, SynthState, Violation, WAIT_LIMIT,
-    WAITING_SLOTS, WINDOW, WINDOW_MESSAGES, WRITE_DEADLINE, control_well_formed, spawn_synth_guard,
-    well_formed,
+    Answer, HOST_LINE_DEADLINE, HostGuard, INPUT_CAP, LINE_CAP, OUTPUT_QUEUE, OUTSIDE_QUEUE,
+    REQUEST_MESSAGES, RESPONSE_CAP, Refusal, SCOPE_KEY, SessionEnd, SynthClose, SynthState,
+    Violation, WAIT_LIMIT, WAITING_SLOTS, WINDOW, WINDOW_MESSAGES, WRITE_DEADLINE,
+    control_well_formed, first_line, spawn_synth_guard, well_formed,
 };
+use codemode_gateway::run::BACKSTOP;
 use serde_json::{Value, json};
 use tokio::io::{
-    AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, DuplexStream, duplex,
+    AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, DuplexStream,
+    duplex,
 };
 use tokio::time::{Instant, sleep, timeout};
 
@@ -438,8 +441,8 @@ async fn host_line_cap_input_cap_and_byte_count() {
     assert_eq!(end_of(&h).await, SessionEnd::Framing(Violation::Oversize));
 }
 
-#[tokio::test]
-async fn host_incomplete_line_ends_after_ten_seconds() {
+#[tokio::test(start_paused = true)]
+async fn host_incomplete_line_ends_after_two_seconds() {
     let mut h = host();
     let start = Instant::now();
     h.input.write_all(b"{\"jsonrpc\":").await.unwrap();
@@ -447,8 +450,151 @@ async fn host_incomplete_line_ends_after_ten_seconds() {
         .await
         .unwrap();
     assert_eq!(end, SessionEnd::Framing(Violation::Incomplete));
-    let waited = start.elapsed();
-    assert!(waited >= Duration::from_millis(9_900), "{waited:?}");
+    assert_eq!(start.elapsed(), HOST_LINE_DEADLINE);
+    assert_eq!(HOST_LINE_DEADLINE, Duration::from_secs(2));
+}
+
+/// S2: a line completing 1.9 s after its first byte is accepted; the same line at 2.1 s is not (paused clock). The
+/// worst case from the first byte stays within Codex's 60 s default, from the exported constants only.
+#[tokio::test(start_paused = true)]
+async fn host_line_receipt_boundary_and_worst_case() {
+    let mut line = serde_json::to_vec(&call(1)).unwrap();
+    line.push(b'\n');
+    let cut = line.len() / 2;
+    let mut h = host();
+    h.input.write_all(&line[..cut]).await.unwrap();
+    sleep(Duration::from_millis(1_900)).await;
+    h.input.write_all(&line[cut..]).await.unwrap();
+    assert_eq!(recv(&mut h.rmcp_in).await["id"], json!(1));
+    assert_eq!(h.guard.ended(), None);
+
+    let mut h = host();
+    h.input.write_all(&line[..cut]).await.unwrap();
+    sleep(Duration::from_millis(2_100)).await;
+    assert_eq!(end_of(&h).await, SessionEnd::Framing(Violation::Incomplete));
+
+    let worst = |work: Duration| HOST_LINE_DEADLINE + WAIT_LIMIT + work + WRITE_DEADLINE;
+    assert_eq!(worst(BACKSTOP), Duration::from_secs(53));
+    assert_eq!(worst(DEADLINE), Duration::from_secs(52));
+    assert!(worst(BACKSTOP) <= Duration::from_secs(60));
+}
+
+/// S2: `first_line` reads the first Host line under the guard's limits. A completed line is replayed with the rest of the
+/// stream; a late, over-cap, cut or absent line is None and its bytes are replayed once, then the stream ends.
+#[tokio::test(start_paused = true)]
+async fn first_line_reads_and_replays_the_stream() {
+    async fn all<R: AsyncRead + Unpin>(mut r: R) -> Vec<u8> {
+        let mut out = Vec::new();
+        r.read_to_end(&mut out).await.unwrap();
+        out
+    }
+    // A line and the bytes after it, then the rest of the stream.
+    let (mut tx, rx) = duplex(BIG);
+    tx.write_all(b"{\"a\":1}\nrest").await.unwrap();
+    let (line, replay) = first_line(rx).await;
+    assert_eq!(line.as_deref(), Some(&b"{\"a\":1}"[..]));
+    tx.write_all(b"more").await.unwrap();
+    drop(tx);
+    assert_eq!(all(replay).await, b"{\"a\":1}\nrestmore");
+
+    // A line completing at 1.9 s is read; at 2.1 s it is None, and the late bytes are never replayed.
+    let (mut tx, rx) = duplex(BIG);
+    tx.write_all(b"{\"a\":").await.unwrap();
+    let writer = tokio::spawn(async move {
+        sleep(Duration::from_millis(1_900)).await;
+        tx.write_all(b"1}\n").await.unwrap();
+        tx
+    });
+    let (line, _) = first_line(rx).await;
+    assert_eq!(line.as_deref(), Some(&b"{\"a\":1}"[..]));
+    drop(writer.await.unwrap());
+    let (mut tx, rx) = duplex(BIG);
+    tx.write_all(b"{\"a\":").await.unwrap();
+    let late = tokio::spawn(async move {
+        sleep(Duration::from_millis(2_100)).await;
+        // Nothing reads any more by then.
+        let _ = tx.write_all(b"1}\n").await;
+    });
+    let (line, replay) = first_line(rx).await;
+    assert_eq!(line, None);
+    assert_eq!(all(replay).await, b"{\"a\":");
+    late.await.unwrap();
+
+    // Over the cap, EOF inside a line and an empty stream: the bytes read, then the end.
+    let (mut tx, rx) = duplex(BIG);
+    tx.write_all(&vec![b'x'; LINE_CAP + 1]).await.unwrap();
+    let (line, replay) = first_line(rx).await;
+    assert_eq!((line, all(replay).await.len()), (None, LINE_CAP + 1));
+    let (mut tx, rx) = duplex(BIG);
+    tx.write_all(b"abc").await.unwrap();
+    drop(tx);
+    let (line, replay) = first_line(rx).await;
+    assert_eq!((line, all(replay).await), (None, b"abc".to_vec()));
+    let (tx, rx) = duplex(BIG);
+    drop(tx);
+    let (line, replay) = first_line(rx).await;
+    assert_eq!((line, all(replay).await), (None, Vec::new()));
+}
+
+/// S2, connected: `first_line` feeds a real `HostGuard`. A line completing 1.9 s after its first byte is accepted; at
+/// 2.1 s the session ends as a terminal framing refusal at 2 s, and bytes that arrive later recover nothing. The worst
+/// case from the first byte through this path stays 53 s (`run_code`) and 52 s (direct), from the exported constants.
+#[tokio::test(start_paused = true)]
+async fn first_line_into_the_guard_keeps_the_two_second_receipt() {
+    let mut line = serde_json::to_vec(&call(1)).unwrap();
+    line.push(b'\n');
+    let cut = line.len() / 2;
+    let connect = |rx: DuplexStream| async move {
+        let (first, replay) = first_line(rx).await;
+        let (guard_out, output) = duplex(BIG);
+        let g = HostGuard::spawn(replay, guard_out, answer());
+        (first, g, BufReader::new(output))
+    };
+
+    // 1.9 s: the line completes, the guard forwards it, the session stays open.
+    let (mut tx, rx) = duplex(BIG);
+    tx.write_all(&line[..cut]).await.unwrap();
+    let rest = line[cut..].to_vec();
+    let writer = tokio::spawn(async move {
+        sleep(Duration::from_millis(1_900)).await;
+        tx.write_all(&rest).await.unwrap();
+        tx
+    });
+    let (first, mut g, _output) = connect(rx).await;
+    assert!(first.is_some());
+    let mut rmcp_in = BufReader::new(g.rmcp_input);
+    assert_eq!(recv(&mut rmcp_in).await["id"], json!(1));
+    assert_eq!(g.handle.ended(), None);
+    let _ = (&mut g.rmcp_output, writer.await.unwrap());
+
+    // 2.1 s: first_line gives up at 2 s; the guard ends the session as Incomplete without a fresh 2 s, forwards
+    // nothing, and the later bytes recover nothing.
+    let (mut tx, rx) = duplex(BIG);
+    tx.write_all(&line[..cut]).await.unwrap();
+    let rest = line[cut..].to_vec();
+    let start = Instant::now();
+    let late = tokio::spawn(async move {
+        sleep(Duration::from_millis(2_100)).await;
+        let _ = tx.write_all(&rest).await;
+    });
+    let (first, g, _output) = connect(rx).await;
+    assert_eq!(first, None);
+    let end = timeout(Duration::from_secs(3), g.handle.wait_end())
+        .await
+        .unwrap();
+    assert_eq!(end, SessionEnd::Framing(Violation::Incomplete));
+    assert_eq!(start.elapsed(), HOST_LINE_DEADLINE);
+    let mut rmcp_in = BufReader::new(g.rmcp_input);
+    closed(&mut rmcp_in).await;
+    late.await.unwrap();
+    assert_eq!(
+        g.handle.ended(),
+        Some(SessionEnd::Framing(Violation::Incomplete))
+    );
+
+    let worst = |work: Duration| HOST_LINE_DEADLINE + WAIT_LIMIT + work + WRITE_DEADLINE;
+    assert_eq!(worst(BACKSTOP), Duration::from_secs(53));
+    assert_eq!(worst(DEADLINE), Duration::from_secs(52));
 }
 
 #[tokio::test]

@@ -122,6 +122,83 @@ impl HostInfo {
     }
 }
 
+/// S5 precheck refusal: a pure function of the observed build and architecture. The closed names are the only forms.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Precheck {
+    OsTooOld,
+    ArchNotX64,
+    OsUnreadable,
+}
+
+impl Precheck {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::OsTooOld => "os_too_old",
+            Self::ArchNotX64 => "arch_not_x64",
+            Self::OsUnreadable => "os_unreadable",
+        }
+    }
+}
+
+/// Where the observed build sits in the native-gate §2 support table. A hint only: the table never admits or refuses.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TableState {
+    Listed,
+    BelowFloor,
+    Unlisted,
+}
+
+impl TableState {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Listed => "listed",
+            Self::BelowFloor => "below_floor",
+            Self::Unlisted => "unlisted",
+        }
+    }
+}
+
+/// The closed hint code for a host that may only lack a cumulative update (S5).
+pub const HINT_LATEST_UPDATE: &str = "install_latest_cumulative_update";
+
+/// First build with MXC PSEC (Windows 11 24H2); the precheck floor.
+const PRECHECK_BUILD: u32 = 26100;
+
+/// native-gate §2 rows by build family: the three gated rows plus 26H1 (pinned SDK page). Hint only.
+const TABLE: [(u32, u32); 4] = [(26100, 9278), (26200, 9278), (26300, 9550), (28000, 2804)];
+
+impl HostInfo {
+    /// S5 precheck: build 26100 or later on x64. An unread build (0) is `OsUnreadable`. The per-run probe, not this,
+    /// decides whether a run may start.
+    pub fn precheck(&self) -> Result<(), Precheck> {
+        if self.build == 0 {
+            Err(Precheck::OsUnreadable)
+        } else if self.build < PRECHECK_BUILD {
+            Err(Precheck::OsTooOld)
+        } else if self.arch != Arch::X64 {
+            Err(Precheck::ArchNotX64)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn table(&self) -> TableState {
+        match TABLE.iter().find(|(build, _)| *build == self.build) {
+            Some((_, floor)) if self.revision >= *floor => TableState::Listed,
+            Some(_) => TableState::BelowFloor,
+            None => TableState::Unlisted,
+        }
+    }
+
+    /// S5 hint: set when the precheck passed and the probe refused, or when the build's family is in the table and
+    /// its revision is below that row's floor.
+    pub fn hint(&self, probe_refused: bool) -> Option<&'static str> {
+        let hint =
+            (self.precheck().is_ok() && probe_refused) || self.table() == TableState::BelowFloor;
+        hint.then_some(HINT_LATEST_UPDATE)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Deadlines {
     pub prepare: Duration,
