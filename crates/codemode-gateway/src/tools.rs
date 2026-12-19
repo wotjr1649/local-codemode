@@ -75,7 +75,7 @@ pub fn g_tools() -> Vec<Tool> {
         ),
         tool(
             RUN_CODE,
-            "Runs JavaScript in a fresh isolated Worker with no file, network or process access. Call allowed tools with the synchronous tools.call(server_id, tool_id, args); tools.search(query) and tools.describe(server_id, tool_id) discover them. The value of the last expression statement is returned as JSON; there is no top-level return. No await: Promises never settle. The input argument is ignored. Limits: 64 KiB code, 5 s, 32 calls, 1 MiB result.",
+            "Runs JavaScript in a fresh isolated Worker with no file, network or process access. Call allowed tools with the synchronous tools.call(server_id, tool_id, args); tools.search(query) and tools.describe(server_id, tool_id) discover them. The value of the last expression statement is returned as JSON; there is no top-level return. No await: Promises never settle. The input argument is ignored. Limits: 64 KiB code, 20 s, 32 calls, 1 MiB result.",
             json!({"type": "object", "properties": {"code": {"type": "string"}, "input": {}},
                 "required": ["code"], "additionalProperties": false}),
         ),
@@ -585,7 +585,7 @@ mod tests {
         assert_eq!(
             run.description.as_deref(),
             Some(
-                "Runs JavaScript in a fresh isolated Worker with no file, network or process access. Call allowed tools with the synchronous tools.call(server_id, tool_id, args); tools.search(query) and tools.describe(server_id, tool_id) discover them. The value of the last expression statement is returned as JSON; there is no top-level return. No await: Promises never settle. The input argument is ignored. Limits: 64 KiB code, 5 s, 32 calls, 1 MiB result."
+                "Runs JavaScript in a fresh isolated Worker with no file, network or process access. Call allowed tools with the synchronous tools.call(server_id, tool_id, args); tools.search(query) and tools.describe(server_id, tool_id) discover them. The value of the last expression statement is returned as JSON; there is no top-level return. No await: Promises never settle. The input argument is ignored. Limits: 64 KiB code, 20 s, 32 calls, 1 MiB result."
             )
         );
     }

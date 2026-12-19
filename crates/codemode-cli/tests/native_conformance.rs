@@ -16,11 +16,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const OPT_IN: &str = "CODEMODE_NATIVE_CONFORMANCE";
-const HARNESS: Duration = Duration::from_secs(30);
+const HARNESS: Duration = Duration::from_secs(50);
 /// cancel-timeout: fixture 셋(cancel-timeout·cancel-user·timeout-ignore)을 한 case에서 차례로 돈다(plan §2-22 g).
-const CANCEL_CAP: Duration = Duration::from_secs(120);
-/// lifecycle-fault controller: longer than 8 Host runs x (harness 30 s + reclaim 5 s).
-const LIFECYCLE_CAP: Duration = Duration::from_secs(330);
+const CANCEL_CAP: Duration = Duration::from_secs(180);
+/// lifecycle-fault controller: longer than 8 Host runs x (harness 50 s + reclaim 5 s).
+const LIFECYCLE_CAP: Duration = Duration::from_secs(450);
 const RELEASE: &str = ".local/native/bin/codemode.exe";
 const MANIFEST: &str = ".local/config/native-fixtures.json";
 

@@ -1,0 +1,9 @@
+POST /api/mcp HTTP/1.1
+Host: learn.microsoft.com
+Content-Type: application/json
+Accept: application/json, text/event-stream
+Accept-Encoding: identity
+Connection: close
+Content-Length: 165
+
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{},"clientInfo":{"name":"codemode-gateway","version":"0.1.0"},"protocolVersion":"2025-11-25"}}

@@ -1,0 +1,10 @@
+POST /api/mcp HTTP/1.1
+Host: learn.microsoft.com
+Content-Type: application/json
+Accept: application/json, text/event-stream
+Accept-Encoding: identity
+Connection: close
+Content-Length: 167
+Mcp-Session-Id: sess-canary-7c41d9e2
+
+{"id":2,"jsonrpc":"2.0","method":"tools/call","params":{"_meta":{"progressToken":0},"arguments":{"query":"System.Byte.MaxValue Field"},"name":"microsoft_docs_search"}}

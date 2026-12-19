@@ -1,0 +1,10 @@
+POST /api/mcp HTTP/1.1
+Host: learn.microsoft.com
+Content-Type: application/json
+Accept: application/json, text/event-stream
+Accept-Encoding: identity
+Connection: close
+Content-Length: 54
+Mcp-Session-Id: sess-canary-7c41d9e2
+
+{"jsonrpc":"2.0","method":"notifications/initialized"}

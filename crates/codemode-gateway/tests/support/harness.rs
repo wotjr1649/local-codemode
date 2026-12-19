@@ -117,12 +117,34 @@ impl Session {
         self.to.write_all(&line).await.unwrap();
     }
 
+    /// The line of a tools/call (a 2026-07-28 session adds its `_meta`) and its id, without sending it.
+    #[allow(dead_code)] // used by the late-input rows of some test crates only
+    pub fn call_line(&mut self, name: &str, args: Value) -> (u64, Vec<u8>) {
+        let id = self.id();
+        let mut params = json!({"name": name, "arguments": args});
+        if self.rev == Rev::Modern {
+            params["_meta"] = self.meta();
+        }
+        let mut line = serde_json::to_vec(
+            &json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": params}),
+        )
+        .unwrap();
+        line.push(b'\n');
+        (id, line)
+    }
+
+    /// Writes bytes as they are (a line may arrive in pieces).
+    #[allow(dead_code)] // used by the late-input rows of some test crates only
+    pub async fn write_raw(&mut self, bytes: &[u8]) {
+        self.to.write_all(bytes).await.unwrap();
+    }
+
     /// The next line from the Gateway, as text.
     pub async fn recv_line(&mut self) -> String {
         let mut line = String::new();
-        timeout(Duration::from_secs(15), self.from.read_line(&mut line))
+        timeout(Duration::from_secs(60), self.from.read_line(&mut line))
             .await
-            .expect("a Gateway line within 15 s")
+            .expect("a Gateway line within 60 s")
             .unwrap();
         line
     }

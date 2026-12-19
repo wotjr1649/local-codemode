@@ -623,20 +623,20 @@ mod tests {
     fn hard_stop_sleeps_exactly_the_cap_then_stops() {
         let events = std::cell::RefCell::new(Vec::new());
         hard_stop(
-            Duration::from_secs(27),
+            Duration::from_secs(45),
             |d| events.borrow_mut().push(format!("sleep {d:?}")),
             || events.borrow_mut().push("stop".to_owned()),
         );
-        assert_eq!(events.into_inner(), ["sleep 27s", "stop"]);
+        assert_eq!(events.into_inner(), ["sleep 45s", "stop"]);
     }
 
     #[test]
     fn hard_stop_cap_outlives_host_deadlines_and_ends_before_the_harness() {
         use codemode_protocol::{fixture_caps, launcher_exit};
-        // plan §4: P0 준비 10초 + 실행 5초 + 회수 5초, cancel-timeout 자체 종료 25초, harness 30초.
-        assert!(HARD_STOP > Duration::from_secs(10 + 5 + 5));
+        // P0 prepare 10 s + run 20 s + reap 5 s, cancel-timeout self-exit 40 s, harness 50 s.
+        assert!(HARD_STOP > Duration::from_secs(10 + 20 + 5));
         assert!(HARD_STOP > Duration::from_millis(fixture_caps::CANCEL_SELF_EXIT_MS));
-        assert!(HARD_STOP < Duration::from_secs(30));
+        assert!(HARD_STOP < Duration::from_secs(50));
         // Host가 자체 정지를 다른 종료와 구분할 수 있어야 한다.
         assert!(
             ![
@@ -1134,8 +1134,8 @@ mod tests {
         use codemode_protocol::launcher_exit;
         assert_ne!(native_fixture::IDLE_HELPER, native_fixture::CHILD_HELPER);
         assert!(Duration::from_millis(fixture_caps::IDLE_HELPER_MS) < HARD_STOP);
-        // hold는 실행 deadline 5초 안에 스스로 끝난다(plan §4 concurrent-isolation).
-        assert!(Duration::from_millis(fixture_caps::HOLD_WAIT_MS) < Duration::from_secs(5));
+        // The hold fixture ends by itself within the 20 s run deadline (concurrent-isolation).
+        assert!(Duration::from_millis(fixture_caps::HOLD_WAIT_MS) < Duration::from_secs(20));
         assert!(
             ![
                 launcher_exit::DENIED,

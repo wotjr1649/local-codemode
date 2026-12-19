@@ -28,35 +28,115 @@ async fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
-#[tokio::test]
-async fn slow_times_out_and_is_cancelled_downstream() {
-    let synth = Synth::new("budgets-slow");
+/// S6: the stages of the longest direct call, on the paused clock. Request B's line is cut in two and completes at 9.9 s
+/// from its first byte (inside the 10 s Host line receipt); request A holds the one active slot until 14.8 s, so B waits
+/// 4.9 s for admission (inside the 5 s bound), then works to its own 40 s deadline and is answered at once: 54.8 s from
+/// its first byte (at most 60) and 44.9 s from its complete line (at most 50).
+#[tokio::test(start_paused = true)]
+async fn late_input_boundary() {
+    let peer = scripted_delayed(|m| {
+        if m.get("id").is_none() {
+            return vec![];
+        }
+        let done = |ms: u64| {
+            vec![(
+                Duration::from_millis(ms),
+                reply(m, json!({"content": [{"type": "text", "text": "done"}]})),
+            )]
+        };
+        match m["params"]["name"].as_str() {
+            Some("hold") => done(m["params"]["arguments"]["ms"].as_u64().unwrap()),
+            Some("after41") => done(41_000),
+            _ => done(0),
+        }
+    });
     let mut h = session(
         Mode::H,
         Rev::Modern,
-        synth.registration(&["slow", "echo"]),
-        synth.launch(),
+        registration(&["hold", "after41"]),
+        peer,
     )
     .await;
-    h.call("synth__echo", json!({})).await;
-    let started = Instant::now();
-    let r = h.call("synth__slow", json!({})).await;
-    let took = started.elapsed();
-    assert!(is_state(&r, "Timeout", Some("outcome_unknown")), "{r}");
+    h.settled().await;
+    let t0 = Instant::now();
+    let (a, line) = h.call_line("synth__hold", json!({"ms": 14_800}));
+    h.write_raw(&line).await;
+    let (b, line) = h.call_line("synth__after41", json!({}));
+    let cut = line.len() / 2;
+    h.write_raw(&line[..cut]).await;
+    sleep(Duration::from_millis(9_900)).await;
+    h.write_raw(&line[cut..]).await;
+    let complete = Instant::now();
+    let first = h.recv().await;
+    assert_eq!(first["id"], json!(a), "{first}");
+    assert_eq!(first["result"]["content"][0]["text"], "done", "{first}");
+    assert_eq!(t0.elapsed(), Duration::from_millis(14_800));
+    let second = h.recv().await;
+    assert_eq!(second["id"], json!(b), "{second}");
     assert!(
-        took >= Duration::from_millis(4_900) && took < Duration::from_secs(6),
-        "{took:?}"
+        is_state(&second, "Timeout", Some("outcome_unknown")),
+        "{second}"
     );
-    // rmcp in synth drops the reply of a cancelled request, so no late reply follows here; results.rs covers a
-    // late reply with a scripted peer.
-    assert_eq!(h.sent(), [0, 2, 1], "one call each, one cancel, no retry");
+    let (from_first_byte, from_complete) = (t0.elapsed(), complete.elapsed());
     assert_eq!(
-        h.call("synth__echo", json!({"a": 1})).await["result"]["structuredContent"],
-        json!({"a": 1})
+        from_first_byte,
+        Duration::from_millis(54_800),
+        "10 + 4.9 admission + 40 s"
+    );
+    assert!(from_first_byte <= Duration::from_secs(60));
+    assert!(
+        from_complete <= Duration::from_secs(50),
+        "{from_complete:?}"
+    );
+    h.close().await;
+}
+
+/// S6: the deadline of a work call is 40 s from processing start (paused clock): a tool answering after 39 s is
+/// returned, one answering after 41 s ends in `Timeout` / `outcome_unknown` at 40 s with one cancel and no retry.
+#[tokio::test(start_paused = true)]
+async fn a_call_ends_at_the_forty_second_deadline() {
+    let peer = scripted_delayed(|m| {
+        if m.get("id").is_none() {
+            return vec![];
+        }
+        let after = |secs: u64| {
+            vec![(
+                Duration::from_secs(secs),
+                reply(m, json!({"content": [{"type": "text", "text": "done"}]})),
+            )]
+        };
+        match m["params"]["name"].as_str() {
+            Some("after39") => after(39),
+            Some("after41") => after(41),
+            _ => after(0),
+        }
+    });
+    let mut h = session(
+        Mode::H,
+        Rev::Modern,
+        registration(&["after39", "after41", "echo"]),
+        peer,
+    )
+    .await;
+    h.settled().await;
+    let first = h.call("synth__echo", json!({})).await;
+    assert_eq!(first["result"]["content"][0]["text"], "done", "{first}");
+    let started = Instant::now();
+    let r = h.call("synth__after39", json!({})).await;
+    assert_eq!(started.elapsed(), Duration::from_secs(39));
+    assert_eq!(r["result"]["content"][0]["text"], "done", "{r}");
+    let started = Instant::now();
+    let r = h.call("synth__after41", json!({})).await;
+    assert_eq!(started.elapsed(), Duration::from_secs(40));
+    assert!(is_state(&r, "Timeout", Some("outcome_unknown")), "{r}");
+    // The late reply at 41 s is discarded; the connection stays usable and nothing was sent again.
+    assert_eq!(h.sent(), [0, 3, 1], "one call each, one cancel, no retry");
+    assert_eq!(
+        h.call("synth__echo", json!({"a": 1})).await["result"]["content"][0]["text"],
+        "done"
     );
     assert_eq!(h.starts(), 1);
     h.close().await;
-    synth.remove().await;
 }
 
 #[tokio::test]

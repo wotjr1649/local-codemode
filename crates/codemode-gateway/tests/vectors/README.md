@@ -183,7 +183,7 @@ request id; "long id" is the 3,000-character id in 26/h-scripted-replies.
 | Absent vs `null` | `structuredContent` `null` (26/h-scripted-replies #5, 25/h-unexpressible-and-null #3) vs absent (25/h-legacy-synth #3 #4); nested `null` in arguments, block and result `_meta` (25/h-legacy-synth #2, 26/h-scripted-replies #5); `isError` absent (25/h-unexpressible-and-null #4); `cursor: null` (25/g-discovery #10, 25/h-legacy-synth #19) vs absent; `arguments: null` (25/h-legacy-synth #15) vs absent (#17); `clientInfo` absent (26/lifecycle-discover #4) vs malformed (#6); required metadata `null` (#14) vs absent (#15, #8); `requestId` absent vs `null` (26/h-admission-and-cancel); `title`, `outputSchema`, `output_schema`, `next_cursor` absent, never `null` (25/g-discovery, 25/h-legacy-synth) |
 
 Coverage outside the vectors (other AC tests): Host-side framing and control-window violations, the waiting-request
-5 s `Busy` (its timing races the active request's own 5 s deadline; its envelope is section 5 item 13; #34 of
+5 s `Busy` (its timing races the active request's own 40 s deadline; its envelope is section 5 item 13; #34 of
 26/h-admission-and-cancel pins the H tools/call form), notification windows (`notify-during`, `notify-after`), downstream paging, and the
 per-request send budget. That budget counts every downstream message of the request at send start (a start's negotiation is charged to no request), and a
 tools/call is sent only when there is room for it and a reserved cancel: `a_call_keeps_room_for_its_cancel` and
@@ -282,6 +282,18 @@ No open disagreement is recorded. These vectors were not run against the impleme
 
 ## 7. Approved vector hashes
 
+Approved by the owner on 2026-12-19 (chat), p4b-session-http: the hashes of `2025-11-25/h-deadline-and-list-changed.json` and
+`2026-07-28/h-scripted-replies.json` below are new. Both encode the old 5 s request deadline, which P4b replaces by
+40 s: the first now scripts a 41 s delay on a synthetic peer, the second changed its one delay from 6000 to 41000 ms.
+The session request vectors have their own set under `session/`.
+
+Also approved by the owner on 2026-12-19 (chat), p4b-session-http (owner-approved exception of 2026-12-19 to the preservation rule: the public
+`run_code` description changes its limit from "5 s" to "20 s", only that token). New SHA-256 of each vector that carries the description:
+
+- `2025-11-25/g-no-servers.json` `3354e6ceb561a6e828f1638b91773b1639741c93b191e0bfeb0b1264064340b2` (was `82d8acd38ec9bff74bb64e4a1d99fc07ce2fc22c076c48bcd68ff0ea19c86d8a`)
+- `2025-11-25/g-discovery.json` `f9a0e3c6a8cfc399c9d2ce87048167fec36e1e8dcc5f1e931f1c3be7673ad394` (was `4161f27603ade4dea8f5c7ba5a64477d66788d067e5a4c728a6ff55bd7e5cea8`)
+- `2026-07-28/g-list-downstream-error.json` `ac5144150d6c091252626b9bcceb30cdabe670ff2cb72df3736a1bbb022094dc` (was `836c1b7515b569f79687c6a23856ae86b58da5f75d200ba0763f018f03d9717b`)
+
 Approved by the owner on 2026-12-19 (chat): the hashes of these 18 files, changed by p4-server-registry. The 2026-12-11
 approval covers the unchanged files and the earlier hashes of these files in Git history.
 
@@ -310,12 +322,12 @@ SHA-256 of each file's exact bytes (the folder is stored with `-text` in `.gitat
 
 | Vector | SHA-256 |
 |---|---|
-| `2025-11-25/g-discovery.json` | `4161f27603ade4dea8f5c7ba5a64477d66788d067e5a4c728a6ff55bd7e5cea8` |
+| `2025-11-25/g-discovery.json` | `f9a0e3c6a8cfc399c9d2ce87048167fec36e1e8dcc5f1e931f1c3be7673ad394` |
 | `2025-11-25/g-display-and-closed.json` | `ec2e9d031c6ab4b4a44968205d492dc3a1f92249311f38ff8d055c5462fc47a5` |
-| `2025-11-25/g-no-servers.json` | `82d8acd38ec9bff74bb64e4a1d99fc07ce2fc22c076c48bcd68ff0ea19c86d8a` |
+| `2025-11-25/g-no-servers.json` | `3354e6ceb561a6e828f1638b91773b1639741c93b191e0bfeb0b1264064340b2` |
 | `2025-11-25/g-run-code-legacy-synth.json` | `e41da227a18640192b1818ab904e7a2f8ea5486c3bb17992a889d3b4156f3125` |
 | `2025-11-25/g-run-code.json` | `79ab3ff1e94ada4f8eea92904b474f454c9bdcc81d2f88a9bed6ceaf8aa7b0f6` |
-| `2025-11-25/h-deadline-and-list-changed.json` | `4659a38496529725d11de0227eabceef221b640036c22727fec02bb1ad2bdc9e` |
+| `2025-11-25/h-deadline-and-list-changed.json` | `c2ea8e3bf60a6811c92a0c8af093902e37c04135823371d7286ba0d9ebdb4c68` |
 | `2025-11-25/h-legacy-synth.json` | `e581b36800f3cdad1b95ef8a4964467c1a5afc95a3f46220b8084d5e23e0c04e` |
 | `2025-11-25/h-modern-synth.json` | `f66e4c425adfc5e7d48b6aeaaa24f6548b239826cc6a70322acbafc1a680e54f` |
 | `2025-11-25/h-unexpressible-and-null.json` | `eadd9193b0423a0bf0fa418695c51f4da233117565469774e54c97718743dfbf` |
@@ -323,7 +335,7 @@ SHA-256 of each file's exact bytes (the folder is stored with `-text` in `.gitat
 | `2025-11-25/initialize-identity-missing.json` | `0c917b86e1dc35cf5162905e286751f506c5792c1f8606ecfb5d9f4097bb95be` |
 | `2025-11-25/initialize-proposes-2026.json` | `671ed28a30b9b25d63003fd4969d55a8c8a1be9c25938d54476de84176407839` |
 | `2025-11-25/initialize-third-revision.json` | `5da65501ecb3ab8d8cef1302673253e19a2388f7d36351c4f7aa39aaee98930d` |
-| `2026-07-28/g-list-downstream-error.json` | `836c1b7515b569f79687c6a23856ae86b58da5f75d200ba0763f018f03d9717b` |
+| `2026-07-28/g-list-downstream-error.json` | `ac5144150d6c091252626b9bcceb30cdabe670ff2cb72df3736a1bbb022094dc` |
 | `2026-07-28/g-run-code-legacy-synth.json` | `5ca7877323eef17e197e960826e143a92aeed09672bdc095acb80da5678a3c46` |
 | `2026-07-28/g-run-code.json` | `25a4bb234bb2334222df57873319f1c3d15c3e217fc302cbd06fbdd671b7ffec` |
 | `2026-07-28/h-admission-and-cancel.json` | `6f5dc2c8214fec08d626073814802cf7850bb998436f1afed32019ef2df022b7` |
@@ -334,7 +346,7 @@ SHA-256 of each file's exact bytes (the folder is stored with `-text` in `.gitat
 | `2026-07-28/h-legacy-scripted-peer.json` | `32df9dfbbe7fd5e257d4f25633bb85ca6ceeb1ee05419d3bb8074d49a5253b12` |
 | `2026-07-28/h-modern-synth.json` | `34a5d356d44ee98bfc89278db42c12a26c06908e581aae7657c042c8d60d1ff4` |
 | `2026-07-28/h-negotiation-third-revision.json` | `e58a4692abb81603eba9da8078ea7383417f3fe5b710f7f4364e1432b893b09e` |
-| `2026-07-28/h-scripted-replies.json` | `02fd5ecd56914060e8ee484ed90eee4a75d55e685789a92947a0c5d773162d8c` |
+| `2026-07-28/h-scripted-replies.json` | `822d1429e4410c5118767ec240e4e1673b65801b9d706a45fc9e9c1496b2a6a0` |
 | `2026-07-28/lifecycle-discover.json` | `4440a1b878b74445a5ae401981b3e6313a9879a5f2c4b6627e17a458bb68324d` |
 
 ## 8. Relay vectors (m2-run-code R12)

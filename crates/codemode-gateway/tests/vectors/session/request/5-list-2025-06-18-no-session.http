@@ -1,0 +1,10 @@
+POST /api/mcp HTTP/1.1
+Host: learn.microsoft.com
+Content-Type: application/json
+Accept: application/json, text/event-stream
+Accept-Encoding: identity
+Connection: close
+Content-Length: 85
+MCP-Protocol-Version: 2025-06-18
+
+{"id":2,"jsonrpc":"2.0","method":"tools/list","params":{"_meta":{"progressToken":0}}}
