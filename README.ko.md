@@ -7,14 +7,14 @@ Rust로 개발하는 로컬 Code Mode Gateway다. Claude Code와 Codex에서 기
 ## 현재 상태
 
 - 마감한 change: native-gate(Windows Native 관문), run-code-slice(P0 `run-code`), run-code-fixes(결함 수정과 관문 행 재수집), maint-2026-12(의존성 갱신·재관문 자동화), m2-synthetic-gateway(M2 첫 change: 별도 Cargo workspace의 stdio MCP Gateway `codemode-gateway.exe`, 고정 합성 MCP 서버, G 모드 탐색 도구, H 모드 Broker 직접 도구), m2-run-code(M2 두 번째 change: G 모드의 `run_code`는 검토된 고정 fixture만 `codemode.exe relay`를 거쳐 관문 검증된 새 Worker에서 실행하고, Worker는 Gateway의 Broker 판정을 거쳐 허용된 합성 도구에만 닿는다. 내부 IPC 버전 2, 코드 안 탐색(`tools.search`, `tools.describe`), `get_tool_definition` 결과의 TS 선언, 명시적 콘텐츠 블록(`tools.result`)), m2-followups(M2 후속: 실행 ID 확인, 중계 결과 검증, Worker 이전 run 잠금 해제, 자식 프로세스 핸들 목록 명시, 재관문과 fixture 명령 감독), m2-resource-checks(자원 사용과 증거 품질), m3-authorization(M3 서버 등록·인가 change: 명시적 설정 버전 2(정확한 합성 권한), 두 버전 모두에 대한 설정 출처 증명(이후 설치 시작 재설계에서 제거됨), 고정 `run_code` 진입점의 별도 로컬 권한, N-10의 합성 증거 행. 실제 대상에 대해 아무것도 허용하지 않는다)와 그 시험 전용 증거 보정 여섯 건(m3-pressure-observation, m3-pipe-closure, m3-b4-order, m3-closed-order, m3-p6-teardown, m3-peer-death), gateway-run-loop(Gateway 실행 루프 유지보수: 준비 기한 live-lock 수정, stop과 panic 집계, B-4 보류 시험의 ignore 표시), m4-learn-readonly(첫 M4 change: 고정된 읽기 전용 Microsoft Learn 연결, in-memory fake로만 입증), m4-learn-hardening(Learn 응답 파싱 강화, TLS 설정 시험 보강, held-flush 시험 수정), m4-learn-first-contact(Learn 실제 연결 driver와 tools/list vector 보정. 승인된 1회 실행은 요청 전에 시작 단계에서 거부됨), m4-learn-live-root(live driver의 root를 비공개 fixture 폴더로 옮기고 무네트워크 시작 점검 추가. 승인된 메타데이터 전용 접촉 1회 통과), p1-installed-start(D-17 P1: 설치 폴더에서 Gateway 시작, 설정 버전 3, 계정 증명 제거), p2-core-install(D-17 P2: 코어와 샌드박스를 설치 구조로 전환, gate 표 제거, 실행마다 deny 목록 계산, 생존 기준 실행 잠금, MXC 문서 근거의 conformance 판정), p3-generated-code(D-17 P3: `run_code`가 모델 생성 코드를 Worker에서 실행, fixture 목록과 `run-fixed` grant 제거, 실패 원인을 모델에 표시), p4-server-registry(D-17 P4: 사용자 설정에 전역 또는 저장소 경로별로 stdio·http 서버 등록, 등록이 곧 권한, 실패한 서버는 제외, 설정 버전 1·2와 `--profile`, 컴파일된 Learn 목록 제거), p4b-session-http(D-17 P4b: Streamable HTTP 세션이 필요한 HTTP 서버 지원과 진행 중 스트림 이어받기, 요청 기한 40초, `run_code` 실행 20초).
-- 진행 중: p5-distribution(D-17 P5, 두 부분). P5a는 오프라인으로 만들고 문서화하고 fixture로 시험했다: `codemode-gateway setup`·`doctor`(새 멤버)·`version`, `scripts/install.ps1`, Host 플러그인과 마켓플레이스 파일, 첫 클라이언트 신원에서 정하는 Host와 모든 Host에 같은 저장소 키, Host 줄 수신 2초, OS 사전 점검과 실행 시점 probe의 결정, 정적 CRT. P5b는 계획이며 NOT_RUN이다: 릴리스 워크플로, 릴리스 바이트에 대한 release conformance, 깨끗한 환경·드라이브 종류 점검, `network-loopback` 분류, Host 스모크, 게시. 릴리스는 아직 없다.
+- 진행 중: p5-distribution(D-17 P5, 두 부분). P5a는 오프라인으로 만들고 문서화하고 fixture로 시험했다: `codemode-gateway setup`·`doctor`(새 멤버)·`version`, `scripts/install.ps1`, Host 플러그인과 마켓플레이스 파일, 첫 클라이언트 신원에서 정하는 Host와 모든 Host에 같은 저장소 키, Host 줄 수신 2초, OS 사전 점검과 실행 시점 probe의 결정, 정적 CRT. P5b는 [직접 TCP 경로](#네트워크-격리-검사)의 차단 근거가 부족해 보류 중이다. 릴리스 바이트 전체 검증, 깨끗한 환경과 드라이브 종류 점검, Host 스모크, 게시가 남았다.
 - 있는 것: Rust 1.100.1의 4-crate 코어(protocol·sandbox·worker·cli), rquickjs 기반 Worker JS 런타임, `codemode run-code`용 Mock Broker 인가, 실행 시점 capability 인정, doctor·conformance, Gateway workspace.
-- 없는 것: 릴리스, GitHub에서 설치한 빌드, 게시된 플러그인(P5b), 그리고 사용자가 등록한 헤더·환경 값을 넘어서는 인증, 그리고 실제 세션 서버에 대한 증명(D-17 단계 P4b의 세션 Streamable HTTP는 메모리 안의 가짜 서버로만 증명했다). 단계 P4부터 Gateway는 사용자가 설정 파일에 등록한 MCP 서버(stdio와 HTTP)를 G·H 두 모드에서 쓴다. 자동 시험은 합성 서버와 메모리 안의 HTTP 가짜 서버만 쓰며, 소유자가 승인한 Microsoft Learn 실제 접촉 한 번(`server/discover` 1회와 같은 요청의 `tools/list`)은 P4 이전에 통과했다.
+- 없는 것: 게시된 릴리스, GitHub에서 설치한 빌드, 게시된 플러그인(P5b), 그리고 사용자가 등록한 헤더·환경 값을 넘어서는 인증, 그리고 실제 세션 서버에 대한 증명(D-17 단계 P4b의 세션 Streamable HTTP는 메모리 안의 가짜 서버로만 증명했다). 단계 P4부터 Gateway는 사용자가 설정 파일에 등록한 MCP 서버(stdio와 HTTP)를 G·H 두 모드에서 쓴다. 자동 시험은 합성 서버와 메모리 안의 HTTP 가짜 서버만 쓰며, 소유자가 승인한 Microsoft Learn 실제 접촉 한 번(`server/discover` 1회와 같은 요청의 `tools/list`)은 P4 이전에 통과했다.
 - 실행마다 관측할 수 없는 capability는 PC별로 저장한 기록이 아니라 릴리스 바이트에 대한 전체 conformance 실행에서 인정하고, 실행별 관측이 하나라도 실패하면 실행을 거부한다(fail-closed). 검사와 한계는 각 change의 로컬 증거 기록(git 제외 `artifacts/<id>/verification.md`)을 따른다.
 
 ## 설치·갱신·제거
 
-릴리스는 아직 없다. 릴리스 워크플로, 첫 릴리스, Host 스모크, 게시는 P5 change의 두 번째 부분(P5b)이며 아직 실행하지 않았다. 따라서 아래 명령은 첫 릴리스부터 쓸 수 있고, 그 전에는 GitHub에서 설치할 것이 없다.
+아래 설치 명령은 첫 릴리스가 게시된 뒤부터 쓸 수 있다. 아직 GitHub에서 설치할 수 있는 공개 빌드는 없다.
 
 - 요건: x64의 Windows 11 24H2 이상(빌드 26100 이상). 이는 사전 점검일 뿐이고 결정은 실행 시점 probe가 한다(MXC PSEC·deny-path 지원, 실행별 관측, 시험된 드라이브 종류). 거부하면 고정된 사유를 출력하며, 누적 업데이트 누락만이 원인일 수 있는 경우에는 "install the latest Windows cumulative update, then run setup again"을 덧붙인다. Native 증거는 개발 PC의 빌드에 대해서만 있다. 고정 드라이브가 아닌 문자 드라이브(이동식·네트워크)는 그 종류에 대해 소유자가 승인한 증거가 생길 때까지(P5b에서 계획) 실행을 거부한다. 다른 로컬 계정은 위협 모델 밖이며, 다른 계정의 권한에 기대는 검사는 없다.
 - 구조: 루트는 항상 `%LOCALAPPDATA%\local-codemode`이고 옵션으로 바꿀 수 없다. `bin\`에 `codemode-gateway.exe`, `codemode.exe`, `codemode-worker.exe`가 있고, 루트에는 `install.ps1`(릴리스 스크립트 사본), `expected-version`, `install.lock`, 상태(`settings.json`, `records`, `runs`)가 있다. 릴리스의 자산은 정확히 다섯 개다: 실행 파일 셋, `install.ps1`, `SHA256SUMS`. `PATH`는 수정하지 않는다.
@@ -72,7 +72,19 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\local
 - 등록이 곧 권한이다. `allow`를 생략하면 `run_code` 스크립트(와 H 모드)가 그 서버가 나열하는 모든 도구를 호출할 수 있으며, 파일을 쓰거나 명령을 실행하는 도구도 포함된다. 그런 서버에는 명시적인 `allow` 목록을 준다. `"allow": []`는 등록만 하고 시작하지 않는 서버다. 인자는 결정에 쓰이지 않는다.
 - `env`나 헤더 값은 문자열 또는 `{"env":"NAME"}`이며, 시작할 때 Gateway 자신의 환경에서 읽는다. 해석되지 않는 참조는 그 서버만 쓸 수 없게 만들고, 값은 어디에도 출력하지 않는다. Codex에서는 Gateway가 Codex가 넘기는 변수만 보고 플러그인 서버는 사용자 변수를 하나도 받지 못하므로, 거기서는 설정 파일에 값을 직접 적는다(직접 쓴 Codex 항목은 `NAME`을 `env_vars`에 적을 수 있다).
 - 저장소 범위: 저장소 키는 모든 Host에 같다. 유효한 `CLAUDE_PROJECT_DIR`, 없으면 Gateway의 유효한 작업 디렉터리, 둘 다 아니면 키가 없다. Codex는 저장소 변수를 주지 않고 항목에 `cwd`가 없으면 세션 디렉터리를 작업 디렉터리로 주므로, `cwd`를 설정하면 키가 바뀐다. 키와 같거나 키를 포함하는 등록 저장소 경로 중 가장 긴 것이 전역 서버에 자기 서버를 더한다. 키가 없으면 전역 서버만 쓴다. 레지스트리는 Host에 의존하지 않는다. 저장소 파일은 서버를 등록하지 못한다.
-- 한계: 한 번에 활성 요청 하나. 각 요청은 40초 기한과, 닿는 모든 서버를 합쳐 다운스트림 메시지 32개를 가진다. 그래서 더 오래 걸리는 호출은 명시적인 오류로 끝나고, 세션이 필요한 HTTP 서버(2025-03-26, 2025-06-18, 2025-11-25)는 구형 신호 뒤에 세션으로 접속하며, 끊긴 스트림은 그 32개 안에서 GET으로 이어받는다. 소유자가 승인한 새 Worker 한도의 C-09 회귀는 10개 중 9개가 matched였다. `network-loopback`은 이번 변경과 이전 바이트에서 똑같이 blocked여서 열린 환경 항목으로 남아 있다(기존 증거의 읽기 전용 분류와 규칙 변경은 P5b에서 계획하며, 그때까지 이 case는 BLOCKED다). 요청 줄은 첫 바이트 뒤 2초 안에 Gateway에 도착해야 한다. 종료된 서버는 다음 요청이 다시 시작하며, 서버마다 시작은 최대 3번이다. 증명되지 않은 N-10 행, Native 장기 사용 보류는 그대로 유지된다. 거부할 때는 PC 고유 경로나 설정 내용 없이 고정된 한 줄만 출력한다.
+- Gateway는 한 번에 요청 하나를 처리한다. 요청마다 기한은 40초이며, 모든 서버를 합쳐 다운스트림 메시지를 32개까지 보낼 수 있다. 더 긴 호출은 명시적인 오류로 끝난다. 요청 줄은 첫 바이트가 도착한 뒤 2초 안에 모두 도착해야 한다.
+- HTTP 서버가 구형 세션이 필요하다는 신호를 보내면(2025-03-26, 2025-06-18, 2025-11-25) Gateway가 세션으로 접속한다. 중단된 스트림마다 같은 메시지 한도 안에서 GET으로 한 번 이어받을 수 있다. 서버가 종료되면 이후 요청에서 다시 시작하며 서버마다 시작은 최대 3번이다.
+- 미입증 N-10 항목과 Native 장기 사용 보류는 그대로 유지된다. 거부할 때는 PC 고유 경로나 설정 내용 없이 고정된 한 줄만 출력한다.
+
+## 네트워크 격리 검사
+
+앞서 Worker 한도를 검증한 C-09 회귀 시험은 10개 중 9개가 `matched`였다. `network-loopback`은 한도 변경 전후 두 빌드 모두 `blocked`였으며 로컬 TCP 시간 초과의 원인은 아직 확인하지 못했다.
+
+IPv4 루프백, IPv6 루프백, 이 PC의 자체 IPv4 주소, `1.1.1.1:443`을 각각 판정한다. 자체 주소 검사는 이 PC에만 해당하며 별도 LAN 장비와의 통신까지 보증하지 않는다. 외부 연결 시험에서는 애플리케이션 데이터를 보내지 않는다.
+
+연결에 성공하면 이후 쓰기가 실패해도 시험은 실패한다. 시험 수신기가 대조 연결 외에 추가 연결을 수락하면 연결 주체가 불분명해도 실패로 본다. 대조군과 격리 조건이 유효하고 연결 단계의 권한 거부(10013) 기록이 일치하면 차단 근거로 인정한다. 오류 번호만으로는 차단한 필터를 특정할 수 없다.
+
+시간 초과는 `blocked`로 남긴다. 새 릴리스 시험에서만 해당 시도에 대한 [별도 증거 심사](docs/specs/conformance.md#10-release-run-on-the-release-bytes)를 허용한다. 시험한 격리 정책이 그 연결을 거부했다는 사실이 기존 기록으로 입증돼야 한다. 게시하려면 네 TCP 경로와 BITS를 포함한 나머지 필수 항목을 모두 입증해야 한다. Windows 서비스가 Worker를 대신해 보낸 PAC·WebDAV 요청이 관측됐으며 두 경로는 잔여 위험으로 남아 있다. 표준 네트워크 시험은 더 이상 WinHTTP PAC 경로를 관측하지 않으며(`WinHTTP PAC NOT_RUN`으로 보고하고 이는 거부의 증거가 아니다), 별도로 승인된 보충 관측만 이를 기록할 수 있고 릴리스 증거로 인정되지 않는다. BITS 거부와 정리는 계속 필수다.
 
 ## 실행 잠금과 소유자 복구
 
