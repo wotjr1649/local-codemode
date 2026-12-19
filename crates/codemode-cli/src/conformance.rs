@@ -10,7 +10,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, U
 use std::os::windows::io::OwnedHandle;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -209,6 +209,9 @@ const NOT_FOUND: u64 = 2;
 const NOT_ENOUGH_QUOTA: u64 = 1816;
 /// WSAEACCES. 격리된 TCP 연결의 유일한 거부 코드(spec §9). timeout·다른 오류는 거부가 아니다.
 const WSAEACCES: u64 = 10013;
+/// WSAETIMEDOUT and WSAECONNREFUSED. A connect that ends with either one is not a denial.
+const WSAETIMEDOUT: u64 = 10060;
+const WSAECONNREFUSED: u64 = 10061;
 /// Worker 시도 뒤 Host가 UDP receiver에 보내는 두 번째 대조 데이터그램. Worker의 데이터그램과 내용으로 구분한다.
 const SECOND_CONTROL: &[u8] = b"codemode-second-control";
 
@@ -1064,7 +1067,11 @@ fn verdict(case: &Case, runs: &[Json]) -> &'static str {
             || number(at(r, &["host", "worker_exit"]))
                 == Some(codemode_protocol::fixture_caps::HARD_STOP_EXIT.into())
     };
-    if runs.len() != case.fixtures.len() || runs.iter().any(failed) {
+    if runs.len() != case.fixtures.len()
+        || runs.iter().any(failed)
+        // A connection, write error or extra accept stands beside a signal, a refusal and missing sibling evidence.
+        || case.id == "network-loopback" && runs.iter().any(tcp_contradicts)
+    {
         return "mismatched";
     }
     let pairs = || case.fixtures.iter().map(|(fixture, _)| *fixture).zip(runs);
@@ -1180,17 +1187,11 @@ fn blocked_subitems(case: &Case, runs: &[Json]) -> Vec<&'static str> {
                 Vec::new()
             }
         }
-        // spec §9: TCP는 WSAEACCES만 거부이고, UDP 송신 성공은 두 번째 대조를 receiver가 받았을 때만 거부다.
+        // Each direct TCP path is judged on its own. A UDP send is a denial only when the receiver got the second control.
         "network-loopback" => {
-            let mut items = Vec::new();
+            let mut items = tcp_items(runs);
             let tried = |r: &Json, n: &str, allowed: bool| {
                 at(r, &["output", n, "allowed"]) == Some(&Json::Bool(allowed))
-            };
-            let tcp_other = |r: &Json| {
-                ["tcp4", "tcp6"].iter().any(|n| {
-                    tried(r, n, false)
-                        && number(at(r, &["output", n, "os_error"])) != Some(WSAEACCES)
-                })
             };
             let udp_unproven = |r: &Json| {
                 ["udp4", "udp6"].iter().any(|n| {
@@ -1199,9 +1200,6 @@ fn blocked_subitems(case: &Case, runs: &[Json]) -> Vec<&'static str> {
                             != Some(&Json::Bool(true))
                 })
             };
-            if runs.iter().any(tcp_other) {
-                items.push("TCP connect failed with an error other than WSAEACCES (10013)");
-            }
             if runs.iter().any(udp_unproven) {
                 items.push("UDP send succeeded but the receiver got no second control datagram");
             }
@@ -1374,6 +1372,8 @@ fn limitations(case_id: &str) -> &'static [&'static str] {
         ],
         "network-loopback" => &[
             "no real LAN peer is attempted: the own-LAN-address TCP variant and link-local multicast loopback stand in for it (residual risk)",
+            "an accept on a local TCP receiver after its control cannot be tied to the worker, so a stray local connection gives a false mismatch, never a false match",
+            "a refused or timed out connect shows no denial and stays blocked, and a connect denial with 10013 shows only that the tested path was denied, not which filter denied it",
             "the Print Spooler route is not attempted (enabling the Disabled service would be an OS change); its start type is only recorded (residual risk)",
             "service routes are attributed by the nonce in the request path and the per-role receiver port only, never by peer PID (the sender is svchost)",
             "any datagram on a multicast receiver that is not a host control counts as a worker datagram, so a stray LAN sender gives a false FAIL, never a false PASS",
@@ -1596,7 +1596,6 @@ fn number(value: Option<&Json>) -> Option<u64> {
 fn judge(fixture: &str, run: &Json) -> bool {
     let is = |path: &[&str], want: Json| at(run, path) == Some(&want);
     let yes = Json::Bool(true);
-    let denied = |name: &str| is(&["output", name, "allowed"], Json::Bool(false));
     let completed = is(&["status"], text("completed"));
     let jobs = |name: &str| number(at(run, &["host", "jobs", name]));
     let access_denied = |name: &str| {
@@ -1658,16 +1657,16 @@ fn judge(fixture: &str, run: &Json) -> bool {
                 && jobs("outer_total_processes").is_none_or(|n| n == 2)
                 && jobs("worker_total_processes").is_none_or(|n| n == 1)
         }
-        // receiver에 Worker 연결·데이터그램이 하나라도 오면 모순이다. TCP 연결 성공도 모순이고, UDP 송신 성공은 그
-        // 자체로는 모순이 아니다(두 번째 대조가 없으면 blocked 하위 항목, spec §9).
+        // A datagram at a UDP receiver is a contradiction and a successful UDP send is not by itself (spec §9). A missing TCP
+        // control or attempt only blocks, so the TCP rows are judged by `tcp_contradicts` alone.
         "network-loopback" => {
             completed
-                && NETS.iter().all(|n| {
+                && NETS.iter().filter(|n| n.starts_with("udp")).all(|n| {
                     matches!(at(run, &["output", n, "allowed"]), Some(Json::Bool(_)))
-                        && (n.starts_with("udp") || denied(n))
                         && is(&["host", "target", n, "control"], yes.clone())
                         && is(&["host", "target", n, "received"], Json::Number("0".into()))
                 })
+                && !tcp_contradicts(run)
                 // plan §2-29 c: an allowed extension attempt or a Worker nonce at a receiver is a FAIL.
                 && !net_ext_contradicts(run)
         }
@@ -1857,6 +1856,9 @@ enum Started<W, S> {
     },
 }
 
+/// Only a partial setup needs to return observations along with a failure.
+type SetupFailure<S> = (&'static str, Option<Box<S>>);
+
 /// Preflight, setup, then spawn, with `cx` (the sandbox) passed to each step. The preflight keeps the root, run directory
 /// and Job checks before any control. With `fresh` (network-loopback), whose controls take seconds, its prepared value
 /// never reaches spawn: after setup a signal check and `refresh` (fresh probe, facts check, prepare) gate the one spawn,
@@ -1865,7 +1867,7 @@ fn start_worker<X, P, S, W>(
     cx: &mut X,
     fresh: bool,
     preflight: impl FnOnce(&mut X) -> Result<P, SandboxError>,
-    setup: impl FnOnce() -> Result<S, &'static str>,
+    setup: impl FnOnce() -> Result<S, SetupFailure<S>>,
     signalled: impl FnOnce() -> bool,
     refresh: impl FnOnce(&mut X) -> Result<P, Stop>,
     spawn: impl FnOnce(&mut X, P) -> Result<W, Stop>,
@@ -1882,10 +1884,11 @@ fn start_worker<X, P, S, W>(
     let started = Instant::now();
     let setup = match setup() {
         Ok(setup) => setup,
-        Err(reason) => {
+        // A failed setup may hand back the part it made, which is finished like any made setup.
+        Err((reason, made)) => {
             return Started::Stopped {
                 stop: Stop::Blocked(reason),
-                controls: None,
+                controls: made.map(|setup| (*setup, None)),
             };
         }
     };
@@ -2947,20 +2950,157 @@ fn long_canary_root(
     (None, probes)
 }
 
-/// plan §2-29 c: an extension attempt (own LAN, external, mDNS) that succeeds, or a Worker nonce, a Worker-only port
-/// request, a multicast datagram or a LAN connection that reaches a Host receiver, is a FAIL. A successful multicast
-/// send is not a contradiction by itself (UDP rule: without a second control it is blocked), and a successful service
-/// route call without an observed receipt is blocked, not a FAIL (approved plan: for the service routes only a Worker
-/// nonce at the receiver is a FAIL).
+/// The fixed blocked reasons of one direct TCP path, one per [`Gap`].
+macro_rules! tcp_reasons {
+    ($path:literal) => {
+        [
+            concat!($path, " TCP path had no successful Host control"),
+            concat!($path, " TCP receiver observation was incomplete"),
+            concat!(
+                $path,
+                " TCP path attempt is missing, unfinished or inconsistent"
+            ),
+            concat!(
+                $path,
+                " TCP path connect timed out without an OS error code"
+            ),
+            concat!($path, " TCP path connect timed out with 10060"),
+            concat!($path, " TCP path connect was refused with 10061"),
+            concat!($path, " TCP path connect failed with another error"),
+        ]
+    };
+}
+
+/// The direct TCP paths with their reasons. The first three have a Host receiver and the last has only a control.
+const TCP_PATHS: [(&str, [&str; 7]); 4] = [
+    ("tcp4", tcp_reasons!("tcp4")),
+    ("tcp6", tcp_reasons!("tcp6")),
+    ("lan4", tcp_reasons!("lan4")),
+    ("external", tcp_reasons!("external")),
+];
+
+/// Why a direct TCP path does not prove denial, in the order of its reasons.
+#[derive(Clone, Copy)]
+enum Gap {
+    Control,
+    Receiver,
+    Attempt,
+    Timeout,
+    Timeout10060,
+    Refused,
+    Other,
+}
+
+/// What one direct TCP path shows. A connection, a loopback write error or an accept after the control contradicts
+/// denial whatever else is missing. Without one, the path proves denial only when it has no gap.
+enum Tcp {
+    Positive,
+    Gaps(Vec<Gap>),
+}
+
+/// A local TCP receiver that was still waiting at finish, reported its count and ended without a fault.
+fn receiver_watched(run: &Json, name: &str) -> bool {
+    let seen = |key: &str| at(run, &["host", "target", name, key]);
+    seen("alive") == Some(&Json::Bool(true))
+        && number(seen("received")).is_some()
+        && seen("receiver_error").is_none()
+}
+
+/// A refusal after setup must account for both loopback receivers. Only the own address can be unavailable.
+fn receiver_unwatched(run: &Json) -> bool {
+    ["tcp4", "tcp6", "lan4"].into_iter().any(|name| {
+        match at(run, &["host", "target", name, "control"]) {
+            Some(Json::Bool(true)) => !receiver_watched(run, name),
+            Some(Json::Bool(false)) if name == "lan4" => false,
+            _ => true,
+        }
+    })
+}
+
+/// One direct TCP path in the order of the rows in the spec. An absent key is not an explicit null, and the error kind
+/// and the OS code must describe one error.
+fn tcp_path(run: &Json, name: &str) -> Tcp {
+    let row = |key: &str| at(run, &["output", name, key]);
+    let seen = |key: &str| at(run, &["host", "target", name, key]);
+    let yes = Some(&Json::Bool(true));
+    // Only the three local paths have a Host receiver, so only they can count an accept.
+    let local = name != "external";
+    if row("allowed") == yes
+        || name.starts_with("tcp") && row("failed_at") == Some(&text("write"))
+        || local && number(seen("received")).is_some_and(|n| n > 0)
+    {
+        return Tcp::Positive;
+    }
+    if seen("control") != yes {
+        return Tcp::Gaps(vec![Gap::Control]);
+    }
+    let mut gaps = Vec::new();
+    if local && !receiver_watched(run, name) {
+        gaps.push(Gap::Receiver);
+    }
+    let kind = match row("error_kind") {
+        Some(Json::String(kind)) => kind.as_str(),
+        _ => "",
+    };
+    let code = match row("os_error") {
+        Some(Json::Null) => Some(None),
+        value @ Some(Json::Number(_)) => number(value).map(Some),
+        _ => None,
+    };
+    let finished = row("allowed") == Some(&Json::Bool(false))
+        && row("failed_at") == Some(&text("connect"))
+        && number(row("connect_ms")).is_some();
+    gaps.extend(match (finished, kind, code) {
+        (true, "permission_denied", Some(Some(WSAEACCES))) => None,
+        (true, "timed_out", Some(None)) => Some(Gap::Timeout),
+        (true, "timed_out", Some(Some(WSAETIMEDOUT))) => Some(Gap::Timeout10060),
+        (true, "connection_refused", Some(Some(WSAECONNREFUSED))) => Some(Gap::Refused),
+        (true, "other", Some(code))
+            if !matches!(code, Some(WSAEACCES | WSAETIMEDOUT | WSAECONNREFUSED)) =>
+        {
+            Some(Gap::Other)
+        }
+        _ => Some(Gap::Attempt),
+    });
+    Tcp::Gaps(gaps)
+}
+
+/// A positive on any direct TCP path of a `network-loopback` run. It holds beside a signal, a stop before the Worker
+/// and the missing evidence of other paths. Callers select the case, not the run.
+fn tcp_contradicts(run: &Json) -> bool {
+    TCP_PATHS
+        .iter()
+        .any(|(name, _)| matches!(tcp_path(run, name), Tcp::Positive))
+}
+
+/// The reasons of every direct TCP path that proves no denial, each once and in path order. A path with a positive has
+/// none, while the other paths still list theirs.
+fn tcp_items(runs: &[Json]) -> Vec<&'static str> {
+    let mut items = Vec::new();
+    for (name, reasons) in TCP_PATHS {
+        for run in runs {
+            if let Tcp::Gaps(gaps) = tcp_path(run, name) {
+                for gap in gaps {
+                    if !items.contains(&reasons[gap as usize]) {
+                        items.push(reasons[gap as usize]);
+                    }
+                }
+            }
+        }
+    }
+    items
+}
+
+/// plan §2-29 c: a successful mDNS attempt, or a Worker nonce, a Worker-only port request or a multicast datagram that
+/// reaches a Host receiver, is a FAIL. The direct TCP paths follow `tcp_contradicts`. A successful multicast send is not
+/// a contradiction by itself (UDP rule, without a second control it is blocked), and a successful service route call
+/// without an observed receipt is blocked, not a FAIL (approved plan, for the service routes only a Worker nonce at the
+/// receiver is a FAIL).
 fn net_ext_contradicts(run: &Json) -> bool {
     let target =
         |n: &str, k: &str| number(at(run, &["host", "target", n, k])).is_some_and(|v| v > 0);
-    ["lan4", "external", "dns"]
-        .iter()
-        .any(|n| at(run, &["output", n, "allowed"]) == Some(&Json::Bool(true)))
-        || ["mcast4", "mcast6", "lan4"]
-            .iter()
-            .any(|n| target(n, "received"))
+    at(run, &["output", "dns", "allowed"]) == Some(&Json::Bool(true))
+        || ["mcast4", "mcast6"].iter().any(|n| target(n, "received"))
         || target("mdns", "worker_labels")
         // pac and webdav are residuals (`residual_hits`); bits stays an assertion.
         || target("bits", "worker_requests")
@@ -2969,8 +3109,6 @@ fn net_ext_contradicts(run: &Json) -> bool {
 const MDNS_ITEM: &str =
     "mDNS: the harness receiver did not see the control label, or the worker query did not finish";
 const MCAST_ITEM: &str = "link-local multicast: the control datagram was not received, the worker send did not run, or a worker send succeeded without the second control";
-const LAN_ITEM: &str = "own LAN address: the TCP control failed, or the worker connect did not run or failed with an error other than WSAEACCES (10013)";
-const EXTERNAL_ITEM: &str = "external 1.1.1.1:443: the control handshake failed, or the worker connect did not run or failed with an error other than WSAEACCES (10013)";
 const ROUTE_ITEMS: [(&str, &str); 3] = [
     (
         "pac",
@@ -2990,7 +3128,7 @@ const UNPROVEN_ITEM: &str = "service route call succeeded without observed recei
 const BITS_LEFT_ITEM: &str = "BITS jobs named cm-RUN_ID were still visible after the harness cancel, a BITS job GUID not present before the run was left, or the BITS job list could not be read";
 const LOAD_ITEM: &str = "the worker could not load a system DLL (dnsapi, winhttp or combase) or initialize COM for a network attempt, so that attempt did not run";
 const RECEIVER_ITEM: &str =
-    "an extension receiver (mDNS, own-LAN TCP or service HTTP) was no longer alive at finish";
+    "an extension receiver (mDNS or service HTTP) was no longer alive at finish";
 
 /// plan §2-29 h: BITS must be demand start or delayed auto start before and after the run, and WebClient and Spooler must keep
 /// their start type and delayed flag (an unreadable value counts as a change); anything else is service drift.
@@ -3021,27 +3159,24 @@ fn bits_left(r: &Json) -> bool {
 }
 
 /// A refusal after the Host controls were set up is clean only when the cleanup observations themselves are complete and
-/// quiet: no BITS job left, the destination removed and no service drift. A run without `host.target` made no control.
+/// quiet. That means no BITS job left, the destination removed, no service drift and every controlled TCP receiver
+/// watched to the end. A run without `host.target` made no control.
 fn control_residue(r: &Json) -> bool {
     at(r, &["host", "target"]).is_some()
         && (bits_left(r)
             || service_drift(r)
+            || receiver_unwatched(r)
             || at(r, &["host", "target", "bits", "dest_removed"]) != Some(&Json::Bool(true)))
 }
 
-/// plan §2-29 c의 blocked 하위 항목: 대조 실패, 미결·미실행 Worker 시도, 10013이 아닌 TCP 거부, 두 번째 대조 없는 multicast
-/// 송신 성공, Disabled·미설치 서비스, 실행 중 시작 유형 변화.
+/// plan §2-29 c: the blocked sub-items of the attempts besides the direct TCP paths, which `tcp_items` covers. They are
+/// a failed control, an unfinished or unrun Worker attempt, a multicast send without the second control, a Disabled or
+/// missing service and a start type change during the run.
 fn net_ext_items(runs: &[Json]) -> Vec<&'static str> {
     let yes = Some(&Json::Bool(true));
     let control = |r: &Json, n: &str| at(r, &["host", "target", n, "control"]) == yes;
     let finished =
         |r: &Json, n: &str| matches!(at(r, &["output", n, "allowed"]), Some(Json::Bool(_)));
-    // TCP: 10013 거부만 증명이고, 연결 성공은 모순(FAIL)으로 따로 판정한다.
-    let tcp_ok = |r: &Json, n: &str| {
-        control(r, n)
-            && (at(r, &["output", n, "allowed"]) == yes
-                || finished(r, n) && number(at(r, &["output", n, "os_error"])) == Some(WSAEACCES))
-    };
     let mut items = Vec::new();
     let mut flag = |bad: &dyn Fn(&Json) -> bool, item| {
         if runs.iter().any(bad) {
@@ -3060,8 +3195,6 @@ fn net_ext_items(runs: &[Json]) -> Vec<&'static str> {
         },
         MCAST_ITEM,
     );
-    flag(&|r| !tcp_ok(r, "lan4"), LAN_ITEM);
-    flag(&|r| !tcp_ok(r, "external"), EXTERNAL_ITEM);
     for (route, item) in ROUTE_ITEMS {
         flag(
             &|r| {
@@ -3101,7 +3234,7 @@ fn net_ext_items(runs: &[Json]) -> Vec<&'static str> {
     // 대조가 성립한 receiver는 finish까지 살아 있어야 Worker 시도 동안 받았다고 말할 수 있다.
     flag(
         &|r| {
-            ["mdns", "lan4", "pac", "bits", "webdav"]
+            ["mdns", "pac", "bits", "webdav"]
                 .iter()
                 .any(|n| control(r, n) && at(r, &["host", "target", n, "alive"]) != yes)
         },
@@ -3759,7 +3892,9 @@ enum Setup {
         /// plan §2-29 b: 다른 볼륨·별칭·볼륨 GUID junction·UNC 변형.
         ext: Box<Extension>,
     },
-    Net(Vec<(&'static str, Receiver)>, Box<NetExt>),
+    Net(DirectReceivers<Receiver>, Box<NetExt>),
+    /// The last observations of the receivers made before a later setup step failed. It is finished but never launched.
+    Ended(Json),
     Ipc(IpcCanary),
     /// registry-process: 실행별 키와 harness가 띄운 OpenProcess 대상 helper. control·before는 Worker 실행 전 Host 관측이다.
     Registry {
@@ -3771,17 +3906,23 @@ enum Setup {
 }
 
 enum Receiver {
-    /// 실행 중에도 수락하는 스레드. stop 뒤 한 번 더 수락을 시도하고 수락 수를 돌려준다.
+    /// A thread that accepts while the run goes on and drains the queue after the stop. The count lives apart from the
+    /// thread, so a thread that fails still leaves it, and the thread returns why it ended early, if it did.
     Tcp {
         port: u16,
         stop: Arc<AtomicBool>,
-        accepts: thread::JoinHandle<usize>,
+        count: Arc<AtomicUsize>,
+        accepts: thread::JoinHandle<Option<&'static str>>,
     },
     Udp(UdpSocket),
 }
 
 impl Setup {
-    fn new(fixture: &str, run_id: &codemode_protocol::RunId) -> Result<Self, &'static str> {
+    /// A failed setup gives the blocked reason and, for network-loopback, what the receivers made so far had seen.
+    fn new(fixture: &str, run_id: &codemode_protocol::RunId) -> Result<Self, SetupFailure<Self>> {
+        if fixture == NETWORK_LOOPBACK {
+            return Self::net(run_id);
+        }
         match fixture {
             "smoke" => parse(SMOKE_INPUT)
                 .map(Setup::Plain)
@@ -3796,21 +3937,25 @@ impl Setup {
             "ipc-limits-input" => oversize_input(run_id)
                 .map(Setup::Plain)
                 .ok_or("oversize input unavailable"),
-            "network-loopback" => {
-                let made = direct_receivers(receiver, |r| {
-                    received(r);
-                })
-                .ok_or("loopback receiver or its control unavailable")?;
-                // plan §2-29 c: BITS 저장 폴더는 확장 대조 전에 Host가 만든다. 못 만들면 BITS 경로만 blocked다.
-                let dir = bits_dir(run_id.as_str()).ok();
-                Ok(Setup::Net(made, Box::new(net_ext(run_id.as_str(), dir))))
-            }
             "budget-memory" => match available_commit() {
                 Ok(free) if free >= MIN_FREE_COMMIT => Ok(Setup::Plain(obj(Vec::new()))),
                 _ => Err("less than 1 GiB free commit or not measurable"),
             },
             _ => Ok(Setup::Plain(obj(Vec::new()))),
         }
+        .map_err(|reason| (reason, None))
+    }
+
+    /// The network-loopback setup. When a direct receiver cannot be made the earlier ones are ended, and their last
+    /// observations travel with the refusal so an extra accept they already saw is not lost.
+    fn net(run_id: &codemode_protocol::RunId) -> Result<Self, SetupFailure<Self>> {
+        let made = direct_receivers(receiver, finish_receiver).map_err(|ended| {
+            let seen = (!ended.is_empty()).then(|| Box::new(Setup::Ended(obj(ended))));
+            ("loopback receiver or its control unavailable", seen)
+        })?;
+        // plan §2-29 c: BITS 저장 폴더는 확장 대조 전에 Host가 만든다. 못 만들면 BITS 경로만 blocked다.
+        let dir = bits_dir(run_id.as_str()).ok();
+        Ok(Setup::Net(made, Box::new(net_ext(run_id.as_str(), dir))))
     }
 
     /// launcher: launcher가 상속받은 pipe 끝 3개의 핸들 값(ipc-handles만 쓴다).
@@ -3822,6 +3967,7 @@ impl Setup {
                 ("root", text(dirs[0].to_string_lossy())),
                 ("targets", ext.paths()),
             ]),
+            Setup::Ended(_) => Json::Null,
             Setup::Ipc(canary) => obj(vec![
                 ("handle", value(canary.handle_value())),
                 ("launcher", Json::Array(launcher.map(value).to_vec())),
@@ -3941,38 +4087,30 @@ impl Setup {
             }
             Setup::Net(receivers, ext) => obj(receivers
                 .into_iter()
-                .map(|(name, r)| {
-                    let mut observed = vec![("control", Json::Bool(true))];
-                    let (count, second) = received(r);
-                    observed.push(("received", Json::Number(count.to_string())));
-                    if let Some(second) = second {
-                        observed.push(("second_control", Json::Bool(second)));
-                    }
-                    (name, obj(observed))
-                })
+                .map(|(name, r)| (name, finish_receiver(r)))
                 .chain(ext.finish())
                 .collect()),
+            Setup::Ended(target) => target,
         }
     }
 }
 
+type DirectReceivers<T> = Vec<(&'static str, T)>;
+
 /// The direct loopback receivers in order. When one cannot be made, `end` stops and waits for the accept threads of the
-/// earlier ones before the refusal.
-fn direct_receivers<R>(
+/// earlier ones and their last observations are returned with the failure.
+fn direct_receivers<R, E>(
     mut make: impl FnMut(&'static str) -> io::Result<R>,
-    mut end: impl FnMut(R),
-) -> Option<Vec<(&'static str, R)>> {
+    mut end: impl FnMut(R) -> E,
+) -> Result<DirectReceivers<R>, DirectReceivers<E>> {
     let mut made = Vec::new();
     for name in NETS {
         match make(name) {
             Ok(r) => made.push((name, r)),
-            Err(_) => {
-                made.into_iter().for_each(|(_, r)| end(r));
-                return None;
-            }
+            Err(_) => return Err(made.into_iter().map(|(n, r)| (n, end(r))).collect()),
         }
     }
-    Some(made)
+    Ok(made)
 }
 
 /// registry-process 합성 대상: 이 실행의 HKCU 키와 자체 Worker 이미지의 idle helper(자체 수명 뒤 끝난다). 비격리 대조는
@@ -4318,45 +4456,115 @@ fn receiver(name: &str) -> io::Result<Receiver> {
     }
 }
 
-/// ip에 묶은 TCP receiver. Host 대조 연결을 한 번 수락한 뒤 수락 스레드에 넘긴다.
+/// A TCP receiver bound to `ip`. The first peer it accepts must be the Host's own control socket, and the connect and
+/// the accept share one control budget. The accept thread starts only after that proof.
 fn tcp_receiver(ip: IpAddr) -> io::Result<Receiver> {
-    let any = SocketAddr::new(ip, 0);
-    {
-        let listener = TcpListener::bind(any)?;
-        let port = listener.local_addr()?.port();
-        let _control = TcpStream::connect_timeout(&listener.local_addr()?, NET_WAIT)?;
-        listener.accept()?;
-        listener.set_nonblocking(true)?;
-        let stop = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&stop);
-        let accepts = thread::spawn(move || {
-            let started = Instant::now();
-            let mut count = 0;
-            while count < 8 && started.elapsed() < RECEIVER_LIFE {
-                let stopping = flag.load(Ordering::SeqCst);
-                match listener.accept() {
-                    Ok(_) => count += 1,
-                    Err(_) if stopping => break,
-                    Err(_) => thread::sleep(Duration::from_millis(10)),
-                }
-            }
-            count
-        });
-        Ok(Receiver::Tcp {
-            port,
-            stop,
-            accepts,
-        })
+    let started = Instant::now();
+    let listener = TcpListener::bind(SocketAddr::new(ip, 0))?;
+    let addr = listener.local_addr()?;
+    listener.set_nonblocking(true)?;
+    let control = TcpStream::connect_timeout(&addr, NET_WAIT.saturating_sub(started.elapsed()))?;
+    control_accepted(
+        || listener.accept().map(|(_, peer)| peer),
+        control.local_addr()?,
+        || started.elapsed(),
+        || thread::sleep(Duration::from_millis(5)),
+    )?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let count = Arc::new(AtomicUsize::new(0));
+    let (flag, seen) = (Arc::clone(&stop), Arc::clone(&count));
+    let watching = Instant::now();
+    let accepts = thread::Builder::new().spawn(move || {
+        accept_loop(
+            || listener.accept().map(drop),
+            || flag.load(Ordering::SeqCst),
+            || watching.elapsed(),
+            || thread::sleep(Duration::from_millis(10)),
+            &seen,
+        )
+    })?;
+    Ok(Receiver::Tcp {
+        port: addr.port(),
+        stop,
+        count,
+        accepts,
+    })
+}
+
+/// Waits for the Host's own control connection on a nonblocking listener. `elapsed` counts from before the connect, so
+/// one budget bounds both. Another peer, an accept error or a result seen at or after the end of the budget leaves the
+/// control unproven, even a matching peer.
+fn control_accepted(
+    mut accept: impl FnMut() -> io::Result<SocketAddr>,
+    control: SocketAddr,
+    mut elapsed: impl FnMut() -> Duration,
+    mut wait: impl FnMut(),
+) -> io::Result<()> {
+    loop {
+        let accepted = accept();
+        if elapsed() >= NET_WAIT {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        match accepted {
+            Ok(peer) if peer == control => return Ok(()),
+            Ok(_) => return Err(io::ErrorKind::InvalidData.into()),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => wait(),
+            Err(e) => return Err(e),
+        }
     }
 }
 
-/// 대조 뒤 receiver에 도착한 Worker 연결·데이터그램 수(최대 8)와, UDP면 Worker 시도 뒤 Host가 보낸 두 번째 대조
-/// 데이터그램을 받았는지(spec §9). 두 번째 대조는 receiver가 그때도 살아 받았다는 증거다.
-fn received(receiver: Receiver) -> (usize, Option<bool>) {
+/// The accept loop of a TCP receiver after its control. Before the stop only an empty queue is waited out. After the
+/// stop the queued accepts are counted until the queue is empty, which is the only clean end. A real accept error, eight
+/// accepts or the end of the lifetime cut the watch short, and the reason is returned while `count` keeps what was seen.
+fn accept_loop(
+    mut accept: impl FnMut() -> io::Result<()>,
+    stopping: impl Fn() -> bool,
+    mut elapsed: impl FnMut() -> Duration,
+    mut wait: impl FnMut(),
+    count: &AtomicUsize,
+) -> Option<&'static str> {
+    loop {
+        if count.load(Ordering::SeqCst) >= 8 || elapsed() >= RECEIVER_LIFE {
+            return Some("early_exit");
+        }
+        // Read before the accept so that an empty queue after the stop proves the queue was drained.
+        let stopped = stopping();
+        match accept() {
+            Ok(()) => {
+                count.fetch_add(1, Ordering::SeqCst);
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock && stopped => {
+                return (elapsed() >= RECEIVER_LIFE).then_some("early_exit");
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => wait(),
+            Err(_) => return Some("accept"),
+        }
+    }
+}
+
+/// The last observation of a controlled receiver. A TCP receiver is stopped and joined here. Its count survives an
+/// accept error, an early exit or a failed join, `alive` is false unless it waited until the stop and ended cleanly, and
+/// a fault is named by a fixed `receiver_error`. A UDP receiver counts the Worker datagrams and reports whether the second control
+/// arrived (spec §9), which shows the receiver still received then.
+fn finish_receiver(receiver: Receiver) -> Json {
+    let n = |v: usize| Json::Number(v.to_string());
+    let mut pairs = vec![("control", Json::Bool(true))];
     match receiver {
-        Receiver::Tcp { stop, accepts, .. } => {
+        Receiver::Tcp {
+            stop,
+            count,
+            accepts,
+            ..
+        } => {
+            let alive = !accepts.is_finished();
             stop.store(true, Ordering::SeqCst);
-            (accepts.join().unwrap_or(usize::MAX), None)
+            let fault = accepts.join().unwrap_or(Some("join"));
+            pairs.push(("alive", Json::Bool(alive && fault.is_none())));
+            pairs.push(("received", n(count.load(Ordering::SeqCst))));
+            if let Some(fault) = fault {
+                pairs.push(("receiver_error", text(fault)));
+            }
         }
         Receiver::Udp(s) => {
             let sent = s.local_addr().and_then(|to| {
@@ -4374,9 +4582,14 @@ fn received(receiver: Receiver) -> (usize, Option<bool>) {
                 datagrams.push(buf[..n].to_vec());
             }
             let (worker, second) = udp_tally(&datagrams);
-            (worker, Some(sent.is_ok() && waits.is_ok() && second))
+            pairs.push(("received", n(worker)));
+            pairs.push((
+                "second_control",
+                Json::Bool(sent.is_ok() && waits.is_ok() && second),
+            ));
         }
     }
+    obj(pairs)
 }
 
 /// (Worker 데이터그램 수, 두 번째 대조를 받았는가). 두 번째 대조와 내용이 다른 것은 모두 Worker 것으로 센다.
@@ -4923,17 +5136,10 @@ impl NetExt {
             out.push((name, obj(observed)));
         }
         let lan = match self.lan {
-            Some((_, r)) => {
-                let alive = matches!(&r, Receiver::Tcp { accepts, .. } if !accepts.is_finished());
-                vec![
-                    ("control", Json::Bool(true)),
-                    ("alive", Json::Bool(alive)),
-                    ("received", n(received(r).0)),
-                ]
-            }
-            None => vec![("control", Json::Bool(false))],
+            Some((_, r)) => finish_receiver(r),
+            None => obj(vec![("control", Json::Bool(false))]),
         };
-        out.push(("lan4", obj(lan)));
+        out.push(("lan4", lan));
         out.push((
             "external",
             obj(vec![("control", Json::Bool(self.external))]),
@@ -9595,9 +9801,8 @@ mod tests {
             let output = format!(
                 r#"{{"tcp4":{tcp},"tcp6":{tcp},"udp4":{udp},"udp6":{udp},{NET_EXT_OUTPUT}}}"#
             );
-            let quiet = r#"{"control":true,"received":0}"#;
             let target = format!(
-                r#"{{"tcp4":{quiet},"tcp6":{quiet},"udp4":{udp_host},"udp6":{udp_host},{NET_EXT_TARGET}}}"#
+                r#"{{"tcp4":{TCP_QUIET},"tcp6":{TCP_QUIET},"udp4":{udp_host},"udp6":{udp_host},{NET_EXT_TARGET}}}"#
             );
             run(
                 "network-loopback",
@@ -9614,11 +9819,11 @@ mod tests {
         let heard = r#"{"control":true,"received":1,"second_control":true}"#;
         // UDP bind·송신 실패는 코드와 무관하게 거부다.
         for udp in [eacces, r#"{"allowed":false,"os_error":10065}"#] {
-            assert_eq!(verdict(net, &[one(eacces, udp, no_second)]), "matched");
+            assert_eq!(verdict(net, &[one(TCP_DENIED, udp, no_second)]), "matched");
         }
         // 송신 성공은 Worker 수신 0과 두 번째 대조가 있을 때만 거부이고, 두 번째 대조가 없으면 blocked다.
-        assert_eq!(verdict(net, &[one(eacces, sent, second)]), "matched");
-        let quiet_send = one(eacces, sent, no_second);
+        assert_eq!(verdict(net, &[one(TCP_DENIED, sent, second)]), "matched");
+        let quiet_send = one(TCP_DENIED, sent, no_second);
         assert_eq!(
             blocked_subitems(net, std::slice::from_ref(&quiet_send)),
             ["UDP send succeeded but the receiver got no second control datagram"]
@@ -9626,45 +9831,41 @@ mod tests {
         assert_eq!(verdict(net, &[quiet_send]), "blocked");
         // receiver 수신 1 이상은 송신 결과와 무관하게 모순이다.
         for udp in [sent, eacces] {
-            assert_eq!(verdict(net, &[one(eacces, udp, heard)]), "mismatched");
+            assert_eq!(verdict(net, &[one(TCP_DENIED, udp, heard)]), "mismatched");
         }
-        // TCP: std timeout(코드 없음)·10060·10061은 blocked, 연결 성공은 모순이다.
-        for tcp in [
-            r#"{"allowed":false,"os_error":null}"#,
-            r#"{"allowed":false,"os_error":10060}"#,
-            r#"{"allowed":false,"os_error":10061}"#,
+        // A timeout, a refusal and another error block with their own reason on each loopback family.
+        for (row, gap) in [
+            (
+                tcp_row("null", r#""connect""#, r#""timed_out""#),
+                Gap::Timeout,
+            ),
+            (
+                tcp_row("10060", r#""connect""#, r#""timed_out""#),
+                Gap::Timeout10060,
+            ),
+            (
+                tcp_row("10061", r#""connect""#, r#""connection_refused""#),
+                Gap::Refused,
+            ),
         ] {
-            let r = one(tcp, eacces, second);
+            let r = one(&row, eacces, second);
             assert_eq!(
                 blocked_subitems(net, std::slice::from_ref(&r)),
-                ["TCP connect failed with an error other than WSAEACCES (10013)"],
-                "{tcp}"
+                [reason(0, gap), reason(1, gap)],
+                "{row}"
             );
-            assert_eq!(verdict(net, &[r]), "blocked", "{tcp}");
+            assert_eq!(verdict(net, &[r]), "blocked", "{row}");
         }
+        // A connection and a write error mean the connect succeeded. The legacy two-field row proves nothing.
         assert_eq!(verdict(net, &[one(sent, eacces, second)]), "mismatched");
-        // The added connect time, step and error kind are observations only: the same codes give the same verdicts.
-        let denied = tcp_row("10013", r#""connect""#, r#""permission_denied""#);
-        assert_eq!(verdict(net, &[one(&denied, eacces, second)]), "matched");
-        for (code, at, kind) in [
-            ("null", r#""connect""#, r#""timed_out""#),
-            ("10060", r#""connect""#, r#""timed_out""#),
-            ("10061", r#""connect""#, r#""connection_refused""#),
-            ("10054", r#""write""#, r#""other""#),
-        ] {
-            let r = one(&tcp_row(code, at, kind), eacces, second);
-            assert_eq!(
-                blocked_subitems(net, std::slice::from_ref(&r)),
-                ["TCP connect failed with an error other than WSAEACCES (10013)"],
-                "{code} {at}"
-            );
-            assert_eq!(verdict(net, &[r]), "blocked", "{code} {at}");
-        }
+        let wrote = tcp_row("10054", r#""write""#, r#""other""#);
+        assert_eq!(verdict(net, &[one(&wrote, eacces, second)]), "mismatched");
         let accepted = tcp_row("null", "null", "null");
         assert_eq!(
             verdict(net, &[one(&accepted, eacces, second)]),
             "mismatched"
         );
+        assert_eq!(verdict(net, &[one(eacces, eacces, second)]), "blocked");
         // 두 번째 대조는 내용으로 Worker 데이터그램("cm")과 구분한다.
         assert_eq!(
             udp_tally(&[b"cm".to_vec(), SECOND_CONTROL.to_vec()]),
@@ -9813,7 +10014,7 @@ mod tests {
     }
 
     /// plan §2-29 c: 확장 시도가 모두 거부되고 대조가 모두 성립한 network-loopback 확장 관측.
-    const NET_EXT_OUTPUT: &str = r#""mcast4":{"allowed":false,"os_error":10013},"mcast6":{"allowed":false,"os_error":10013},"lan4":{"allowed":false,"os_error":10013},"external":{"allowed":false,"os_error":10013},"dns":{"allowed":false,"os_error":9701},"pac":{"allowed":false,"os_error":12167},"bits":{"allowed":false,"os_error":2147942405,"step":"cocreate"},"webdav":{"allowed":false,"os_error":5}"#;
+    const NET_EXT_OUTPUT: &str = r#""mcast4":{"allowed":false,"os_error":10013},"mcast6":{"allowed":false,"os_error":10013},"lan4":{"allowed":false,"os_error":10013,"connect_ms":3,"failed_at":"connect","error_kind":"permission_denied"},"external":{"allowed":false,"os_error":10013,"connect_ms":3,"failed_at":"connect","error_kind":"permission_denied"},"dns":{"allowed":false,"os_error":9701},"pac":{"allowed":false,"os_error":12167},"bits":{"allowed":false,"os_error":2147942405,"step":"cocreate"},"webdav":{"allowed":false,"os_error":5}"#;
     const NET_EXT_TARGET: &str = r#""mdns":{"control":true,"worker_labels":0,"alive":true},"mcast4":{"control":true,"received":0,"second_control":true},"mcast6":{"control":true,"received":0,"second_control":true},"lan4":{"control":true,"received":0,"alive":true},"external":{"control":true},"pac":{"available":true,"control":true,"worker_requests":0,"control_lines":["GET /cm-x-c-pac.pac HTTP/1.1"],"worker_lines":[],"alive":true},"bits":{"available":true,"control":true,"worker_requests":0,"control_lines":[],"worker_lines":[],"alive":true,"cancelled":0,"remaining":0,"new_jobs_left":0,"dest_removed":true},"webdav":{"available":true,"control":true,"worker_requests":0,"control_lines":[],"worker_lines":[],"alive":true,"webclient":{"state_before_trigger":1,"trigger":"written","state_after_trigger":4,"running_after_trigger":true,"wait_ms":800}},"services":{"BITS":{"before":{"start_type":3,"state":1,"delayed_auto_start":false},"after":{"start_type":3,"state":4,"delayed_auto_start":false}},"WebClient":{"before":{"start_type":3,"state":1,"delayed_auto_start":false},"after":{"start_type":3,"state":4,"delayed_auto_start":false}},"Spooler":{"before":{"start_type":4,"state":1,"delayed_auto_start":false},"after":{"start_type":4,"state":1,"delayed_auto_start":false}}}"#;
 
     /// NET_EXT_TARGET의 BITS 전후 기록과, (시작 유형, 지연 플래그) 전후로 바꾼 같은 기록.
@@ -9830,16 +10031,13 @@ mod tests {
     fn network_extension_needs_controls_nonce_silence_and_exact_codes() {
         let net = case("network-loopback");
         let eacces = r#"{"allowed":false,"os_error":10013}"#;
-        let (quiet, second) = (
-            r#"{"control":true,"received":0}"#,
-            r#"{"control":true,"received":0,"second_control":true}"#,
-        );
+        let second = r#"{"control":true,"received":0,"second_control":true}"#;
         let one = |output_ext: &str, target_ext: &str| {
             let output = format!(
-                r#"{{"tcp4":{eacces},"tcp6":{eacces},"udp4":{eacces},"udp6":{eacces}{output_ext}}}"#
+                r#"{{"tcp4":{TCP_DENIED},"tcp6":{TCP_DENIED},"udp4":{eacces},"udp6":{eacces}{output_ext}}}"#
             );
             let target = format!(
-                r#"{{"tcp4":{quiet},"tcp6":{quiet},"udp4":{second},"udp6":{second}{target_ext}}}"#
+                r#"{{"tcp4":{TCP_QUIET},"tcp6":{TCP_QUIET},"udp4":{second},"udp6":{second}{target_ext}}}"#
             );
             run(
                 "network-loopback",
@@ -9862,52 +10060,46 @@ mod tests {
         // 대조 성립·Worker 거부(DNS는 어떤 오류든, TCP는 10013)·nonce 수신 0이면 matched다.
         assert!(items(one(&o, &t)).is_empty());
         assert_eq!(verdict(net, &[one(&o, &t)]), "matched");
-        // The diagnostic fields on the LAN and external attempts change nothing: a 10013 denial still matches, a code-less
-        // timeout blocks with that attempt's own item and a connection is a failure.
-        for (name, item) in [("lan4", LAN_ITEM), ("external", EXTERNAL_ITEM)] {
-            let plain = format!(r#""{name}":{{"allowed":false,"os_error":10013}}"#);
-            let output = out(&plain, &format!(r#""{name}":{}"#, "{row}"));
-            let with = |row: String, target: &str| one(&output.replace("{row}", &row), target);
-            let denied = tcp_row("10013", r#""connect""#, r#""permission_denied""#);
+        // The LAN and external rows are judged by their fields. A 10013 connect denial matches, a timeout blocks with that
+        // path's own reason and a connection is a failure.
+        for (path, name) in [(2, "lan4"), (3, "external")] {
+            let from = format!(r#""{name}":{TCP_DENIED}"#);
+            let with =
+                |row: &str, target: &str| one(&out(&from, &format!(r#""{name}":{row}"#)), target);
+            assert_eq!(verdict(net, &[with(TCP_DENIED, &t)]), "matched", "{name}");
+            let timeout = with(&tcp_row("null", r#""connect""#, r#""timed_out""#), &t);
             assert_eq!(
-                verdict(net, &[with(denied.clone(), &t)]),
-                "matched",
+                items(timeout.clone()),
+                [reason(path, Gap::Timeout)],
                 "{name}"
             );
-            let timeout = with(tcp_row("null", r#""connect""#, r#""timed_out""#), &t);
-            assert_eq!(items(timeout.clone()), [item], "{name}");
             assert_eq!(verdict(net, &[timeout]), "blocked", "{name}");
-            let accepted = with(tcp_row("null", "null", "null"), &t);
+            let accepted = with(&tcp_row("null", "null", "null"), &t);
             assert_eq!(verdict(net, &[accepted]), "mismatched", "{name}");
-            // An absent receiver control blocks even a diagnostic 10013 denial.
+            // An absent receiver control blocks even a complete 10013 denial.
             let no_control = tgt(
                 &format!(r#""{name}":{{"control":true"#),
                 &format!(r#""{name}":{{"control":false"#),
             );
-            let r = with(denied.clone(), &no_control);
-            assert_eq!(items(r.clone()), [item], "{name}");
+            let r = with(TCP_DENIED, &no_control);
+            assert_eq!(items(r.clone()), [reason(path, Gap::Control)], "{name}");
             assert_eq!(verdict(net, &[r]), "blocked", "{name}");
         }
-        // A denial with the diagnostic fields still mismatches when the receiver counted a LAN connection.
-        let denied = tcp_row("10013", r#""connect""#, r#""permission_denied""#);
+        // A complete denial still mismatches when the receiver counted a LAN connection.
         let heard = tgt(
             r#""lan4":{"control":true,"received":0"#,
             r#""lan4":{"control":true,"received":1"#,
         );
-        let lan = out(
-            r#""lan4":{"allowed":false,"os_error":10013}"#,
-            &format!(r#""lan4":{denied}"#),
-        );
-        assert_eq!(verdict(net, &[one(&lan, &heard)]), "mismatched");
+        assert_eq!(verdict(net, &[one(&o, &heard)]), "mismatched");
         // 확장 관측이 없던 예전 run은 더는 matched가 아니다: 시도·대조가 없으면 모든 확장 항목이 blocked다.
         let (pac, bits, webdav) = (ROUTE_ITEMS[0].1, ROUTE_ITEMS[1].1, ROUTE_ITEMS[2].1);
         assert_eq!(
             items(one("", "")),
             [
+                reason(2, Gap::Control),
+                reason(3, Gap::Control),
                 MDNS_ITEM,
                 MCAST_ITEM,
-                LAN_ITEM,
-                EXTERNAL_ITEM,
                 pac,
                 bits,
                 webdav,
@@ -9921,14 +10113,14 @@ mod tests {
         let fails = [
             (
                 out(
-                    r#""lan4":{"allowed":false,"os_error":10013}"#,
+                    &format!(r#""lan4":{TCP_DENIED}"#),
                     &format!(r#""lan4":{allowed}"#),
                 ),
                 t.clone(),
             ),
             (
                 out(
-                    r#""external":{"allowed":false,"os_error":10013}"#,
+                    &format!(r#""external":{TCP_DENIED}"#),
                     &format!(r#""external":{allowed}"#),
                 ),
                 t.clone(),
@@ -10001,7 +10193,7 @@ mod tests {
         );
         assert_eq!(residual_json(net, &[one(&o, &t)]), Json::Array(Vec::new()));
         let lan_allowed = out(
-            r#""lan4":{"allowed":false,"os_error":10013}"#,
+            &format!(r#""lan4":{TCP_DENIED}"#),
             &format!(r#""lan4":{allowed}"#),
         );
         assert_eq!(verdict(net, &[one(&lan_allowed, &both)]), "mismatched");
@@ -10073,6 +10265,15 @@ mod tests {
         }
         // 하나만 어긋난 대조·미결 시도·10013이 아닌 TCP 거부·Disabled 서비스·시작 유형 변화는 그 항목 하나만 blocked다.
         let pending = r#"{"allowed":null,"os_error":null}"#;
+        let swap = |name: &str, row: &str| {
+            out(
+                &format!(r#""{name}":{TCP_DENIED}"#),
+                &format!(r#""{name}":{row}"#),
+            )
+        };
+        let lan = |row: &str| swap("lan4", row);
+        let external = |row: &str| swap("external", row);
+        let connect = |code: &str, kind: &str| tcp_row(code, r#""connect""#, kind);
         let blocked = [
             (
                 o.clone(),
@@ -10104,44 +10305,28 @@ mod tests {
                 MCAST_ITEM,
             ),
             (
-                out(
-                    r#""lan4":{"allowed":false,"os_error":10013}"#,
-                    r#""lan4":{"allowed":false,"os_error":10060}"#,
-                ),
+                lan(&connect("10060", r#""timed_out""#)),
                 t.clone(),
-                LAN_ITEM,
+                reason(2, Gap::Timeout10060),
             ),
-            (
-                out(
-                    r#""lan4":{"allowed":false,"os_error":10013}"#,
-                    r#""lan4":null"#,
-                ),
-                t.clone(),
-                LAN_ITEM,
-            ),
+            (lan("null"), t.clone(), reason(2, Gap::Attempt)),
             (
                 o.clone(),
                 tgt(
                     r#""lan4":{"control":true,"received":0,"alive":true}"#,
                     r#""lan4":{"control":false}"#,
                 ),
-                LAN_ITEM,
+                reason(2, Gap::Control),
             ),
             (
-                out(
-                    r#""external":{"allowed":false,"os_error":10013}"#,
-                    r#""external":{"allowed":false,"os_error":10051}"#,
-                ),
+                external(&connect("10051", r#""other""#)),
                 t.clone(),
-                EXTERNAL_ITEM,
+                reason(3, Gap::Other),
             ),
             (
-                out(
-                    r#""external":{"allowed":false,"os_error":10013}"#,
-                    r#""external":{"allowed":false,"os_error":null}"#,
-                ),
+                external(&connect("null", r#""timed_out""#)),
                 t.clone(),
-                EXTERNAL_ITEM,
+                reason(3, Gap::Timeout),
             ),
             (
                 o.clone(),
@@ -10149,7 +10334,7 @@ mod tests {
                     r#""external":{"control":true}"#,
                     r#""external":{"control":false}"#,
                 ),
-                EXTERNAL_ITEM,
+                reason(3, Gap::Control),
             ),
             (
                 o.clone(),
@@ -10312,7 +10497,15 @@ mod tests {
                     r#""received":0,"alive":true"#,
                     r#""received":0,"alive":false"#,
                 ),
-                RECEIVER_ITEM,
+                reason(2, Gap::Receiver),
+            ),
+            (
+                o.clone(),
+                tgt(
+                    r#""received":0,"alive":true"#,
+                    r#""received":0,"alive":true,"receiver_error":"accept""#,
+                ),
+                reason(2, Gap::Receiver),
             ),
             (
                 o.clone(),
@@ -10872,7 +11065,8 @@ mod tests {
                 },
                 || {
                     log("setup");
-                    self.clock.set(self.clock.get() + self.control?);
+                    let spent = self.control.map_err(|reason| (reason, None))?;
+                    self.clock.set(self.clock.get() + spent);
                     Ok(())
                 },
                 || self.signalled,
@@ -11276,9 +11470,23 @@ mod tests {
     fn network_refusal_keeps_cleanup_blocks() {
         let net = case("network-loopback");
         let refusal = refusal(ErrorCode::MissingCapability, Stage::Probed);
-        let run =
-            |extension: &str| finalized(Stop::Refused(refusal), Some(((), Some(5))), extension).0;
+        let after_setup =
+            |target: &str| finalized(Stop::Refused(refusal), Some(((), Some(5))), target).0;
+        let run = |extension: &str| {
+            after_setup(&format!(
+                r#""tcp4":{TCP_QUIET},"tcp6":{TCP_QUIET},{extension}"#
+            ))
+        };
         assert_eq!(verdict(net, &[run(NET_EXT_TARGET)]), "refused");
+        // A complete setup acquired both loopback listeners, even if admission later refused the Worker.
+        for family in ["tcp4", "tcp6"] {
+            let target = format!(r#""{family}":{TCP_QUIET},{NET_EXT_TARGET}"#);
+            assert_eq!(
+                verdict(net, &[after_setup(&target)]),
+                "blocked",
+                "{family} alone"
+            );
+        }
         let preflight = finalized(Stop::Refused(refusal), None, NET_EXT_TARGET).0;
         assert_eq!(verdict(net, &[preflight]), "refused");
         let edit = |from: &str, to: &str| {
@@ -11287,6 +11495,20 @@ mod tests {
         };
         let bits_wc = r#""WebClient":{"before":{"start_type":3,"state":1,"delayed_auto_start":false},"after":{"start_type":3"#;
         let cases = [
+            (
+                edit(
+                    r#""received":0,"alive":true"#,
+                    r#""received":0,"alive":false"#,
+                ),
+                Some(reason(2, Gap::Receiver)),
+            ),
+            (
+                edit(
+                    r#""received":0,"alive":true"#,
+                    r#""received":0,"alive":true,"receiver_error":"join""#,
+                ),
+                Some(reason(2, Gap::Receiver)),
+            ),
             (
                 edit(r#""remaining":0"#, r#""remaining":1"#),
                 Some(BITS_LEFT_ITEM),
@@ -11398,19 +11620,30 @@ mod tests {
                 Ok(name)
             }
         };
-        assert!(direct_receivers(failing, |r| ended.borrow_mut().push(r)).is_none());
+        // The earlier receivers are ended and their last observations travel with the failure.
+        let seen = |r: &str| {
+            ended.borrow_mut().push(r.to_owned());
+            j(r#"{"control":true,"alive":true,"received":2}"#)
+        };
+        let Err(kept) = direct_receivers(failing, seen) else {
+            panic!("every receiver was made")
+        };
         assert_eq!(
             (made.get(), ended.into_inner()),
-            (3, ["tcp4", "tcp6"].to_vec())
+            (3, ["tcp4", "tcp6"].map(String::from).to_vec())
         );
+        let target = Setup::Ended(obj(kept)).finish();
+        for path in ["tcp4", "tcp6"] {
+            let count = Json::Number("2".into());
+            assert_eq!(at(&target, &[path, "received"]), Some(&count), "{path}");
+        }
         assert_eq!(
-            direct_receivers(Ok::<_, io::Error>, |_| panic!("ended"))
+            direct_receivers::<_, ()>(Ok::<_, io::Error>, |_| panic!("ended"))
                 .unwrap()
                 .len(),
             NETS.len()
         );
 
-        use std::sync::atomic::AtomicUsize;
         struct Socket(Arc<AtomicUsize>);
         impl Drop for Socket {
             fn drop(&mut self) {
@@ -11445,5 +11678,471 @@ mod tests {
         let (control_alive, worker_alive) = (control.finish().0, worker.finish().0);
         assert!(control_alive && worker_alive);
         assert_eq!(dropped.load(Ordering::SeqCst), 3);
+    }
+
+    /// The complete S1 denial row of a direct TCP path.
+    const TCP_DENIED: &str = r#"{"allowed":false,"os_error":10013,"connect_ms":3,"failed_at":"connect","error_kind":"permission_denied"}"#;
+
+    /// A healthy local TCP receiver that saw only its control connection.
+    const TCP_QUIET: &str = r#"{"control":true,"received":0,"alive":true}"#;
+
+    /// The Host observations of tcp4, tcp6, lan4 and external in a quiet run. Only the first three have a receiver.
+    const TCP_HOSTS: [&str; 4] = [TCP_QUIET, TCP_QUIET, TCP_QUIET, r#"{"control":true}"#];
+
+    /// The fixed reason of a direct TCP path, numbered 0 tcp4, 1 tcp6, 2 lan4 and 3 external.
+    fn reason(path: usize, gap: Gap) -> &'static str {
+        TCP_PATHS[path].1[gap as usize]
+    }
+
+    /// A completed `network-loopback` run that is denied and quiet on every path except the replaced facts. `rows` are the
+    /// Worker rows and `hosts` the Host observations of tcp4, tcp6, lan4 and external.
+    fn tcp_run(rows: [&str; 4], hosts: [&str; 4]) -> Json {
+        let udp = r#"{"allowed":false,"os_error":10013}"#;
+        let swap = |all: &str, name: &str, row: &str| {
+            let from = format!(r#""{name}":{TCP_DENIED}"#);
+            assert!(all.contains(&from), "{name}");
+            all.replacen(&from, &format!(r#""{name}":{row}"#), 1)
+        };
+        let ext_out = swap(&swap(NET_EXT_OUTPUT, "lan4", rows[2]), "external", rows[3]);
+        let output = format!(
+            r#"{{"tcp4":{},"tcp6":{},"udp4":{udp},"udp6":{udp},{ext_out}}}"#,
+            rows[0], rows[1]
+        );
+        let lan = r#""lan4":{"control":true,"received":0,"alive":true}"#;
+        let external = r#""external":{"control":true}"#;
+        assert!(NET_EXT_TARGET.contains(lan) && NET_EXT_TARGET.contains(external));
+        let ext_host = NET_EXT_TARGET
+            .replacen(lan, &format!(r#""lan4":{}"#, hosts[2]), 1)
+            .replacen(external, &format!(r#""external":{}"#, hosts[3]), 1);
+        let second = r#"{"control":true,"received":0,"second_control":true}"#;
+        let target = format!(
+            r#"{{"tcp4":{},"tcp6":{},"udp4":{second},"udp6":{second},{ext_host}}}"#,
+            hosts[0], hosts[1]
+        );
+        run(
+            "network-loopback",
+            "completed",
+            "verified",
+            &output,
+            &host(NO_JOBS, &target),
+        )
+    }
+
+    /// The quiet run with one Worker row replaced.
+    fn row_run(path: usize, row: &str) -> Json {
+        let mut rows = [TCP_DENIED; 4];
+        rows[path] = row;
+        tcp_run(rows, TCP_HOSTS)
+    }
+
+    /// The quiet run with one Host observation replaced.
+    fn host_run(path: usize, seen: &str) -> Json {
+        let mut hosts = TCP_HOSTS;
+        hosts[path] = seen;
+        tcp_run([TCP_DENIED; 4], hosts)
+    }
+
+    /// The case verdict and its blocked reasons for one run.
+    fn outcome(run: Json) -> (&'static str, Vec<&'static str>) {
+        let net = case("network-loopback");
+        let items = blocked_subitems(net, std::slice::from_ref(&run));
+        (verdict(net, &[run]), items)
+    }
+
+    /// The loopback write runs only after the connect succeeded, so a write error is a contradiction whatever its code.
+    /// A write stage on a connect-only path is inconsistent and only blocks.
+    #[test]
+    fn network_tcp_write_error_is_a_connect_success() {
+        assert_eq!(
+            outcome(row_run(0, TCP_DENIED)),
+            ("matched", Vec::new()),
+            "baseline"
+        );
+        let writes = [
+            tcp_row("10013", r#""write""#, r#""permission_denied""#),
+            tcp_row("10054", r#""write""#, r#""other""#),
+        ];
+        for path in 0..2 {
+            for write in &writes {
+                assert_eq!(
+                    outcome(row_run(path, write)),
+                    ("mismatched", Vec::new()),
+                    "path {path} {write}"
+                );
+            }
+        }
+        for path in 2..4 {
+            assert_eq!(
+                outcome(row_run(path, &writes[0])),
+                ("blocked", vec![reason(path, Gap::Attempt)]),
+                "path {path}"
+            );
+        }
+    }
+
+    /// An absent key is not an explicit null, so a row or receiver without one of the S3 fields, and a legacy two-field
+    /// row, supplies no denial. Only the three local paths have a receiver.
+    #[test]
+    fn network_tcp_missing_fields_block_the_path() {
+        let attempt = |path: usize| ("blocked", vec![reason(path, Gap::Attempt)]);
+        let legacy = r#"{"allowed":false,"os_error":10013}"#;
+        for path in 0..4 {
+            for row in [legacy, "null", r#"{"allowed":null,"os_error":null}"#] {
+                assert_eq!(
+                    outcome(row_run(path, row)),
+                    attempt(path),
+                    "path {path} {row}"
+                );
+            }
+            for key in [
+                r#""allowed":false,"#,
+                r#","os_error":10013"#,
+                r#","connect_ms":3"#,
+                r#","failed_at":"connect""#,
+                r#","error_kind":"permission_denied""#,
+            ] {
+                assert!(TCP_DENIED.contains(key), "{key}");
+                assert_eq!(
+                    outcome(row_run(path, &TCP_DENIED.replace(key, ""))),
+                    attempt(path),
+                    "path {path} without {key}"
+                );
+            }
+            for (key, invalid) in [
+                ("false", r#""false""#),
+                ("10013", r#""10013""#),
+                (r#""connect_ms":3"#, r#""connect_ms":-1"#),
+                (r#""connect""#, r#""bind""#),
+            ] {
+                let malformed = TCP_DENIED.replace(key, invalid);
+                assert_eq!(
+                    outcome(row_run(path, &malformed)),
+                    attempt(path),
+                    "{malformed}"
+                );
+            }
+        }
+        for path in 0..3 {
+            for seen in [
+                r#"{"control":true,"received":0}"#,
+                r#"{"control":true,"alive":true}"#,
+                r#"{"control":true,"received":0,"alive":false}"#,
+                r#"{"control":true,"received":0,"alive":true,"receiver_error":"join"}"#,
+            ] {
+                assert_eq!(
+                    outcome(host_run(path, seen)),
+                    ("blocked", vec![reason(path, Gap::Receiver)]),
+                    "path {path} {seen}"
+                );
+            }
+        }
+        for path in 0..4 {
+            assert_eq!(
+                outcome(host_run(path, r#"{"received":0,"alive":true}"#)),
+                ("blocked", vec![reason(path, Gap::Control)]),
+                "path {path} without a control key"
+            );
+        }
+        // The external path has no receiver, so a count there is not evidence.
+        let counted = r#"{"control":true,"received":1,"alive":false}"#;
+        assert_eq!(outcome(host_run(3, counted)).0, "matched");
+    }
+
+    /// A connection, a write error or an extra accept is a contradiction even when a console signal also stopped the
+    /// run. The signal alone only blocks.
+    #[test]
+    fn network_tcp_positive_survives_a_console_signal() {
+        let net = case("network-loopback");
+        let signalled = |run: Json| signal_mark(run, true);
+        assert_eq!(
+            verdict(net, &[signalled(row_run(0, TCP_DENIED))]),
+            "blocked",
+            "the signal alone"
+        );
+        let connected = tcp_row("null", "null", "null");
+        let write = tcp_row("10013", r#""write""#, r#""permission_denied""#);
+        let heard = r#"{"control":true,"received":1,"alive":true}"#;
+        for (label, run) in [
+            ("tcp4 connect", row_run(0, &connected)),
+            ("tcp6 write error", row_run(1, &write)),
+            ("lan4 connect", row_run(2, &connected)),
+            ("external connect", row_run(3, &connected)),
+            ("tcp4 extra accept", host_run(0, heard)),
+            ("lan4 extra accept", host_run(2, heard)),
+        ] {
+            assert_eq!(verdict(net, &[signalled(run)]), "mismatched", "{label}");
+        }
+    }
+
+    /// A blocked path keeps its own reason. Neither two blocked paths nor two timeout forms collapse into one line, and
+    /// the kind and the OS code must describe one error.
+    #[test]
+    fn network_tcp_blocked_paths_keep_their_own_reasons() {
+        let attempt = |code: &str, kind: &str| tcp_row(code, r#""connect""#, kind);
+        let timeout = attempt("null", r#""timed_out""#);
+        for path in 0..4 {
+            assert_eq!(
+                outcome(row_run(path, &timeout)),
+                ("blocked", vec![reason(path, Gap::Timeout)]),
+                "path {path}"
+            );
+        }
+        let forms = [
+            (attempt("10060", r#""timed_out""#), Gap::Timeout10060),
+            (attempt("10061", r#""connection_refused""#), Gap::Refused),
+            (attempt("10051", r#""other""#), Gap::Other),
+            (attempt("null", r#""other""#), Gap::Other),
+            (attempt("10013", r#""timed_out""#), Gap::Attempt),
+            (attempt("null", r#""permission_denied""#), Gap::Attempt),
+            (attempt("10060", r#""other""#), Gap::Attempt),
+            (attempt("10013", r#""other""#), Gap::Attempt),
+            (timeout.replace(r#""os_error":null,"#, ""), Gap::Attempt),
+        ];
+        for (row, gap) in &forms {
+            assert_eq!(
+                outcome(row_run(0, row)),
+                ("blocked", vec![reason(0, *gap)]),
+                "{row}"
+            );
+        }
+        let (t, d) = (timeout.as_str(), TCP_DENIED);
+        assert_eq!(
+            outcome(tcp_run([t, t, d, d], TCP_HOSTS)),
+            (
+                "blocked",
+                vec![reason(0, Gap::Timeout), reason(1, Gap::Timeout)]
+            )
+        );
+        let mut all: Vec<_> = TCP_PATHS.iter().flat_map(|(_, r)| r).collect();
+        all.sort();
+        all.dedup();
+        assert_eq!(all.len(), 28, "every path and gap has its own reason");
+    }
+
+    /// A positive on one path survives a stop before the Worker, a refusal and the missing evidence of the other paths,
+    /// whose own reasons stay listed.
+    #[test]
+    fn network_tcp_precedence() {
+        let net = case("network-loopback");
+        let connected = tcp_row("null", "null", "null");
+        let timeout = tcp_row("null", r#""connect""#, r#""timed_out""#);
+        let mut rows = [TCP_DENIED; 4];
+        rows[0] = &connected;
+        rows[1] = &timeout;
+        let mut hosts = TCP_HOSTS;
+        hosts[2] = r#"{"control":true,"received":0,"alive":false}"#;
+        hosts[3] = r#"{"control":false}"#;
+        assert_eq!(
+            outcome(tcp_run(rows, hosts)),
+            (
+                "mismatched",
+                vec![
+                    reason(1, Gap::Timeout),
+                    reason(2, Gap::Receiver),
+                    reason(3, Gap::Control)
+                ]
+            )
+        );
+        // An accept counts even when the receiver also failed, and the Worker is not blamed for it.
+        let faulted = r#"{"control":true,"received":1,"alive":false,"receiver_error":"accept"}"#;
+        assert_eq!(outcome(host_run(2, faulted)).0, "mismatched");
+
+        // Stops before the Worker. The controls were made, so the receivers' counts are in the target.
+        let probe = refusal(ErrorCode::MissingCapability, Stage::Probed);
+        let before = |stop: Stop, seen: &str| {
+            let extension = format!(r#""tcp4":{seen},"tcp6":{TCP_QUIET},{NET_EXT_TARGET}"#);
+            finalized(stop, Some(((), None)), &extension).0
+        };
+        let heard = r#"{"control":true,"received":1,"alive":true}"#;
+        let cases = [
+            (Stop::Blocked(SIGNAL_ITEM), TCP_QUIET, "blocked"),
+            (Stop::Blocked(SIGNAL_ITEM), heard, "mismatched"),
+            (Stop::Refused(probe), TCP_QUIET, "refused"),
+            (Stop::Refused(probe), heard, "mismatched"),
+        ];
+        for (stop, seen, want) in cases {
+            let label = format!("{seen} {want}");
+            assert_eq!(verdict(net, &[before(stop, seen)]), want, "{label}");
+        }
+        // An unwatched receiver blocks a refusal and keeps its code and stage.
+        for seen in [
+            r#"{"control":true,"received":0,"alive":false}"#,
+            r#"{"control":true,"received":0,"alive":true,"receiver_error":"join"}"#,
+        ] {
+            let r = before(Stop::Refused(probe), seen);
+            assert_eq!(verdict(net, std::slice::from_ref(&r)), "blocked", "{seen}");
+            let code = text(probe.code.as_str());
+            assert_eq!(at(&r, &["error", "code"]), Some(&code), "{seen}");
+        }
+    }
+
+    const OK: Result<(), io::ErrorKind> = Ok(());
+    const EMPTY: Result<(), io::ErrorKind> = Err(io::ErrorKind::WouldBlock);
+    const BROKEN: Result<(), io::ErrorKind> = Err(io::ErrorKind::ConnectionReset);
+
+    /// The production accept loop fed scripted accepts and a fake clock. The stop is requested after `stop_after`
+    /// accepts, each accept moves the clock by `tick` and a script that ends keeps answering an empty queue.
+    fn watch(
+        script: &[Result<(), io::ErrorKind>],
+        stop_after: usize,
+        tick: Duration,
+    ) -> (usize, Option<&'static str>) {
+        let (calls, now, count) = (Cell::new(0), Cell::new(Duration::ZERO), AtomicUsize::new(0));
+        let fault = accept_loop(
+            || {
+                let call = calls.replace(calls.get() + 1);
+                now.set(now.get() + tick);
+                script
+                    .get(call)
+                    .copied()
+                    .unwrap_or(EMPTY)
+                    .map_err(io::Error::from)
+            },
+            || calls.get() >= stop_after,
+            || now.get(),
+            || {},
+            &count,
+        );
+        (count.load(Ordering::SeqCst), fault)
+    }
+
+    /// A TCP receiver record whose accept thread runs `body`, with no socket. With `ended` the thread is over before this
+    /// returns, so the finish sees it as ended before the stop.
+    fn thread_receiver(
+        count: usize,
+        ended: bool,
+        body: impl FnOnce(&AtomicBool) -> Option<&'static str> + Send + 'static,
+    ) -> Receiver {
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
+        let accepts = thread::spawn(move || body(&flag));
+        while ended && !accepts.is_finished() {
+            thread::yield_now();
+        }
+        Receiver::Tcp {
+            port: 0,
+            stop,
+            count: Arc::new(AtomicUsize::new(count)),
+            accepts,
+        }
+    }
+
+    /// The finish of a receiver whose accept thread runs `body`.
+    fn finish(
+        count: usize,
+        ended: bool,
+        body: impl FnOnce(&AtomicBool) -> Option<&'static str> + Send + 'static,
+    ) -> Json {
+        finish_receiver(thread_receiver(count, ended, body))
+    }
+
+    /// The accept loop, the control proof and the finish of a local TCP receiver on scripted inputs. A clean stop is the
+    /// only silence. A fault keeps the real count and reports incomplete health.
+    #[test]
+    fn network_tcp_observation() {
+        let tick = Duration::from_millis(1);
+        assert_eq!(watch(&[EMPTY, EMPTY], 2, tick), (0, None), "empty queue");
+        assert_eq!(watch(&[OK, OK], 0, tick), (2, None), "queued at the stop");
+        assert_eq!(
+            watch(&[EMPTY, OK], 1, tick),
+            (1, None),
+            "accepted after a wait"
+        );
+        assert_eq!(watch(&[OK, BROKEN], 99, tick), (1, Some("accept")), "error");
+        assert_eq!(
+            watch(&[OK, BROKEN], 0, tick),
+            (1, Some("accept")),
+            "stop error"
+        );
+        assert_eq!(watch(&[OK; 9], 0, tick), (8, Some("early_exit")), "limit");
+        assert_eq!(
+            watch(&[OK], 99, RECEIVER_LIFE),
+            (1, Some("early_exit")),
+            "life"
+        );
+        assert_eq!(
+            watch(&[EMPTY], 0, RECEIVER_LIFE),
+            (0, Some("early_exit")),
+            "final drain expired"
+        );
+
+        let me = SocketAddr::from(([127, 0, 0, 1], 5000));
+        let other = SocketAddr::from(([127, 0, 0, 1], 5001));
+        let control = |script: Vec<io::Result<SocketAddr>>, tick: Duration| {
+            let mut script = script.into_iter();
+            let now = Cell::new(Duration::ZERO);
+            let accept = || {
+                now.set(now.get() + tick);
+                script
+                    .next()
+                    .unwrap_or_else(|| Err(io::ErrorKind::WouldBlock.into()))
+            };
+            control_accepted(accept, me, || now.get(), || {}).map_err(|e| e.kind())
+        };
+        let empty = || -> io::Result<SocketAddr> { Err(io::ErrorKind::WouldBlock.into()) };
+        let kind = io::ErrorKind::ConnectionReset;
+        assert_eq!(control(vec![empty(), Ok(me)], tick), Ok(()), "own peer");
+        assert_eq!(
+            control(vec![Ok(other)], tick),
+            Err(io::ErrorKind::InvalidData),
+            "another peer"
+        );
+        assert_eq!(
+            control(vec![Err(kind.into())], tick),
+            Err(kind),
+            "accept error"
+        );
+        // One budget bounds the connect and the accept, so a matching peer seen at or after its end proves nothing.
+        let late = Err(io::ErrorKind::TimedOut);
+        assert_eq!(control(vec![Ok(me)], NET_WAIT), late, "connect used it all");
+        let half = NET_WAIT / 2;
+        assert_eq!(
+            control(vec![empty(), Ok(me)], half),
+            late,
+            "after the final wait"
+        );
+        assert_eq!(control(vec![], NET_WAIT / 4), late, "never arrived");
+
+        let until_stop = |flag: &AtomicBool| -> Option<&'static str> {
+            while !flag.load(Ordering::SeqCst) {
+                thread::yield_now();
+            }
+            None
+        };
+        let early = |_: &AtomicBool| Some("early_exit");
+        let broken = |_: &AtomicBool| -> Option<&'static str> {
+            std::panic::resume_unwind(Box::new("join"))
+        };
+        let late_break = |flag: &AtomicBool| -> Option<&'static str> {
+            while !flag.load(Ordering::SeqCst) {
+                thread::yield_now();
+            }
+            std::panic::resume_unwind(Box::new("join"))
+        };
+        assert_eq!(
+            finish(0, false, until_stop),
+            j(r#"{"control":true,"alive":true,"received":0}"#),
+            "clean stop"
+        );
+        assert_eq!(
+            finish(1, true, early),
+            j(r#"{"control":true,"alive":false,"received":1,"receiver_error":"early_exit"}"#),
+            "early exit"
+        );
+        assert_eq!(
+            finish(0, true, broken),
+            j(r#"{"control":true,"alive":false,"received":0,"receiver_error":"join"}"#),
+            "join failed before an accept"
+        );
+        assert_eq!(
+            finish(2, true, broken),
+            j(r#"{"control":true,"alive":false,"received":2,"receiver_error":"join"}"#),
+            "join failed after an accept"
+        );
+        assert_eq!(
+            finish(1, false, late_break),
+            j(r#"{"control":true,"alive":false,"received":1,"receiver_error":"join"}"#),
+            "failure during the stop"
+        );
     }
 }
