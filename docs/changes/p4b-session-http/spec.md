@@ -102,5 +102,6 @@ The build commit updates, and replaces rather than appends to, these passages (t
 ## Preservation
 
 - Kept properties of the intent Constraints with their checks: I/O guard and closed latch (the `guard.rs` rows unchanged), one decision function with denial first (the S2 rows of P4), R-08, secrets never printed (the canary rows, now including the session ID), no diagnostic transmission (no new socket user, no new dependency), Job kill-on-close, the 32-send and 1 MiB caps.
-- The three public G tools, the `run_code` description and schema, the H name encoding, the page size, the result forms and error codes, the registry and settings version 3, the relay frame form and the IPC wire: unchanged, shown by the existing suites and vectors.
+- Owner-approved exception (2026-12-19): the public `run_code` description changes its limit token from "5 s" to "20 s", and only that token; the three golden vectors that carry the description change with it and await owner approval.
+- The three public G tools, the `run_code` description and schema (apart from that one token), the H name encoding, the page size, the result forms and error codes, the registry and settings version 3, the relay frame form and the IPC wire: unchanged, shown by the existing suites and vectors.
 - The isolation claim: the OS-enforced caps and the per-run observations are untouched; only the time values change, with the finite-cap and independent-stop rules kept (S7).
