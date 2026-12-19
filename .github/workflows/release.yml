@@ -1,0 +1,252 @@
+# Release workflow (p5-distribution S10, P5-7, P5-8, P5-14). Manual only: it builds, hashes and collects the runner evidence;
+# a non-dry run also attests the four payloads and creates a DRAFT release. It never publishes; the owner does.
+# Prerequisite (owner request): immutable releases are enabled for the repository before the first run.
+name: release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release version X.Y.Z (the tag is vX.Y.Z and must equal both workspace versions)
+        required: true
+        type: string
+      dry_run:
+        description: Dry run (build, hash and collect evidence only; no attestation and no release)
+        required: true
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: windows-2025
+    timeout-minutes: 90
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      VERSION: ${{ inputs.version }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      # SHA-256 of the root Cargo.lock approved for C-06: the lock of main at 67183b5 (git show 67183b5:Cargo.lock | sha256sum).
+      # A dependency change must update this pin together with its trust review.
+      APPROVED_ROOT_LOCK_SHA256: 2ba0ecb17a4aaae90bbf8ff4842b3b88b5e04422bb50b975995027256b46476b
+    steps:
+      # Keep the files exactly as committed so install.ps1 is released byte for byte.
+      - name: Keep line endings as committed
+        run: git config --global core.autocrlf false
+
+      - name: Check out the dispatched commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the tag-to-version rule
+        run: |
+          if ($env:VERSION -cnotmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') { throw 'version must be X.Y.Z' }
+          foreach ($f in 'Cargo.toml', 'crates/codemode-gateway/Cargo.toml') {
+            $m = Select-String -Path $f -Pattern '^version = "([^"]+)"$' | Select-Object -First 1
+            if (-not $m -or $m.Matches[0].Groups[1].Value -cne $env:VERSION) { throw "$f version differs from the dispatched version" }
+          }
+
+      # An existing remote tag must already point at the dispatched commit; this step never creates or moves a tag.
+      - name: Check the remote tag
+        run: |
+          $ref = "refs/tags/v$env:VERSION"
+          $out = @(git ls-remote origin $ref "$ref^{}")
+          if ($LASTEXITCODE) { throw 'tag lookup failed' }
+          if ($out.Count -eq 0) { 'no remote tag: a new draft will target the dispatched commit'; return }
+          $peeled = $null; $direct = $null
+          foreach ($l in $out) {
+            if ($l -cmatch "^([0-9a-f]{40})\t$([regex]::Escape($ref))\^\{\}$") { $peeled = $Matches[1] }
+            elseif ($l -cmatch "^([0-9a-f]{40})\t$([regex]::Escape($ref))$") { $direct = $Matches[1] }
+            else { throw 'unexpected tag lookup line' }
+          }
+          # An annotated tag lists its commit on the peeled line; a lightweight tag points at the commit itself.
+          $commit = if ($peeled) { $peeled } else { $direct }
+          if (-not $commit) { throw 'tag lookup returned no object' }
+          if ($commit -cne $env:GITHUB_SHA) { throw "remote tag $ref does not point at the dispatched commit" }
+
+      - name: Check the approved root lock
+        run: |
+          $h = (Get-FileHash -Algorithm SHA256 -LiteralPath Cargo.lock).Hash.ToLowerInvariant()
+          if ($h -cne $env:APPROVED_ROOT_LOCK_SHA256) { throw "root Cargo.lock differs from the approved pin: $h" }
+
+      # rust-toolchain.toml names the pinned toolchain; the build below is offline.
+      - name: Install the pinned toolchain
+        run: |
+          rustup toolchain install --no-self-update
+          if ($LASTEXITCODE) { throw 'toolchain install failed' }
+          rustup show active-toolchain
+          if ($LASTEXITCODE) { throw 'no active toolchain' }
+
+      - name: Fetch both lock files
+        run: |
+          cargo fetch --locked
+          if ($LASTEXITCODE) { throw 'root fetch failed' }
+          cargo fetch --locked --manifest-path crates/codemode-gateway/Cargo.toml --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { throw 'gateway fetch failed' }
+
+      # From the repository root so .cargo/config.toml applies. C-06: a Worker-only build in a clean output first, its Worker hash
+      # must equal the integrated one. C-05: delete every output, rebuild, equal hashes or no release. C-18: the second
+      # clean build runs with cc's command logging and cargo -vv so the real QuickJS C invocations can be read (kept in
+      # RUNNER_TEMP; only the filtered lines are uploaded, by the evidence step).
+      - name: Build, rebuild and compare
+        run: |
+          $t = 'x86_64-pc-windows-msvc'
+          $exe = [ordered]@{
+            'codemode-gateway.exe' = "target/gateway/$t/release/codemode-gateway.exe"
+            'codemode.exe'         = "target/$t/release/codemode.exe"
+            'codemode-worker.exe'  = "target/$t/release/codemode-worker.exe"
+          }
+          function Build {
+            cargo build --release --locked --offline --target $t -p codemode-cli -p codemode-worker
+            if ($LASTEXITCODE) { throw 'root build failed' }
+            cargo build --release --locked --offline --manifest-path crates/codemode-gateway/Cargo.toml --target $t --target-dir target/gateway
+            if ($LASTEXITCODE) { throw 'gateway build failed' }
+          }
+          function Get-Hashes {
+            $h = [ordered]@{}
+            foreach ($k in $exe.Keys) { $h[$k] = (Get-FileHash -Algorithm SHA256 -LiteralPath $exe[$k]).Hash.ToLowerInvariant() }
+            $h
+          }
+          cargo build --release --locked --offline --target $t -p codemode-worker
+          if ($LASTEXITCODE) { throw 'Worker-only build failed' }
+          $workerOnly = (Get-FileHash -Algorithm SHA256 -LiteralPath $exe['codemode-worker.exe']).Hash.ToLowerInvariant()
+          Remove-Item -LiteralPath target -Recurse -Force
+          Build
+          $first = Get-Hashes
+          Remove-Item -LiteralPath target -Recurse -Force
+          $env:CC_ENABLE_DEBUG_OUTPUT = '1'
+          cmd /c "cargo build --release --locked --offline --target $t -p codemode-cli -p codemode-worker -vv > $env:RUNNER_TEMP\cc-build.log 2>&1"
+          if ($LASTEXITCODE) { throw 'root build failed' }
+          Remove-Item Env:CC_ENABLE_DEBUG_OUTPUT
+          cargo build --release --locked --offline --manifest-path crates/codemode-gateway/Cargo.toml --target $t --target-dir target/gateway
+          if ($LASTEXITCODE) { throw 'gateway build failed' }
+          $second = Get-Hashes
+          New-Item -ItemType Directory -Force evidence | Out-Null
+          $log = foreach ($k in $exe.Keys) { "$($first[$k]) $($second[$k]) $k" }
+          Set-Content -LiteralPath evidence/c05-build-hashes.txt -Value (@('first second name') + $log + "worker-only $workerOnly integrated-worker $($first['codemode-worker.exe'])")
+          foreach ($k in $exe.Keys) { if ($first[$k] -cne $second[$k]) { throw "unequal hashes for ${k}: no release" } }
+          if ($workerOnly -cne $first['codemode-worker.exe']) { throw 'Worker-only and integrated Worker hashes differ: no release' }
+
+      # Runner evidence of S11 (C-06, C-16, C-18) on the bytes just built; the no-vcruntime assertion of P5-8.
+      - name: Collect the runner evidence
+        run: |
+          $t = 'x86_64-pc-windows-msvc'
+          $images = [ordered]@{
+            'codemode-gateway.exe' = "target/gateway/$t/release/codemode-gateway.exe"
+            'codemode.exe'         = "target/$t/release/codemode.exe"
+            'codemode-worker.exe'  = "target/$t/release/codemode-worker.exe"
+          }
+          $summary = 'evidence/SUMMARY.txt'
+          function Note([string]$s) { Add-Content -LiteralPath $summary -Value $s }
+          function Native([scriptblock]$cmd, [string]$out) {
+            $o = & $cmd
+            if ($LASTEXITCODE) { throw "command failed for $out" }
+            $o | Set-Content -LiteralPath "evidence/$out"
+            $o
+          }
+          Note "commit $env:GITHUB_SHA version $env:VERSION run $env:GITHUB_RUN_ID"
+          foreach ($k in $images.Keys) { Note "$((Get-FileHash -Algorithm SHA256 -LiteralPath $images[$k]).Hash.ToLowerInvariant()) *$k" }
+          foreach ($l in 'Cargo.lock', 'crates/codemode-gateway/Cargo.lock') { Note "$((Get-FileHash -Algorithm SHA256 -LiteralPath $l).Hash.ToLowerInvariant()) $l" }
+          Note "approved root lock $env:APPROVED_ROOT_LOCK_SHA256"
+          Note (Get-Content -LiteralPath evidence/c05-build-hashes.txt | Select-Object -Last 1)
+          Note (rustc -vV | Out-String)
+
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $dumpbin = & $vswhere -latest -products * -find 'VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe' | Select-Object -First 1
+          if (-not $dumpbin) { throw 'dumpbin not found' }
+
+          # C-06: the Worker feature tree and build tree equal the approved crate set in both directions; rquickjs stays pinned;
+          # the root lock equals the approved pin (the whole lock, so every package field); the Worker-only build matched.
+          $allowed = 'codemode-worker', 'codemode-protocol', 'rquickjs', 'rquickjs-core', 'rquickjs-sys', 'hashbrown', 'foldhash', 'allocator-api2', 'equivalent', 'cc', 'find-msvc-tools', 'shlex'
+          foreach ($e in @(@('features', 'c06-features.txt'), @('normal,build', 'c06-build-tree.txt'))) {
+            $o = Native { cargo tree --locked --offline --target $t -p codemode-worker -e $e[0] --prefix none } $e[1]
+            $names = @($o | ForEach-Object { if ($_ -match '^(\S+)') { $Matches[1] } } | Sort-Object -Unique)
+            if ($names.Count -eq 0) { throw "empty tree $($e[0])" }
+            $diff = @(Compare-Object -ReferenceObject @($allowed | Sort-Object -Unique) -DifferenceObject $names -CaseSensitive)
+            if ($diff.Count) { throw "Worker crate set differs from the approved one: $(($diff | ForEach-Object { "$($_.SideIndicator) $($_.InputObject)" }) -join ' ')" }
+          }
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath Cargo.lock).Hash.ToLowerInvariant() -cne $env:APPROVED_ROOT_LOCK_SHA256) { throw 'root Cargo.lock differs from the approved pin' }
+          if (-not (Select-String -Path Cargo.toml -Pattern '^rquickjs = "=0\.15\.0"$' -Quiet)) { throw 'rquickjs is not pinned to =0.15.0' }
+          Note 'C-06 trees, rquickjs pin, root lock pin and Worker-only equality: pass'
+
+          # C-16 and P5-8: imports of every executable (delay imports included).
+          $allowedDll = '^(kernel32|ws2_32|advapi32|ntdll|bcryptprimitives|api-ms-win-core-synch-l1-2-0|vcruntime140|api-ms-win-crt-[a-z0-9-]+)\.dll$'
+          $crtDll = '^(vcruntime|msvcp|ucrtbase|api-ms-win-crt-)'
+          foreach ($k in $images.Keys) {
+            $o = Native { & $dumpbin /nologo /dependents $images[$k] } "c16-$k.txt"
+            $dlls = @($o | ForEach-Object { if ($_ -match '^\s+(\S+\.dll)\s*$') { $Matches[1].ToLowerInvariant() } })
+            if ($dlls.Count -eq 0) { throw "no imports parsed for $k" }
+            if ($k -ceq 'codemode-worker.exe') {
+              $bad = @($dlls | Where-Object { $_ -cnotmatch $allowedDll })
+              if ($bad.Count) { throw "Worker imports outside the allow set: $($bad -join ' ')" }
+            }
+            $crt = @($dlls | Where-Object { $_ -match $crtDll })
+            if ($crt.Count) { throw "$k imports a C runtime DLL: $($crt -join ' ')" }
+            Note "C-16 $k imports: $($dlls -join ' ')"
+          }
+
+          # C-18: the two named images, the QuickJS library, and the real C compile invocations of the second clean build.
+          foreach ($k in 'codemode-worker.exe', 'codemode.exe') {
+            $o = Native { & $dumpbin /nologo /headers /loadconfig $images[$k] } "c18-$k.txt"
+            foreach ($p in 'Dynamic base', 'Control Flow Guard', 'CET compatible', 'CF instrumented', 'FID table present') {
+              if (-not ($o | Select-String -Pattern $p -Quiet)) { throw "$k lacks '$p'" }
+            }
+          }
+          $libs = @(Get-ChildItem -LiteralPath "target/$t/release/build" -Recurse -Filter quickjs.lib)
+          if ($libs.Count -ne 1) { throw "expected one quickjs.lib, found $($libs.Count): BLOCKED" }
+          $o = Native { & $dumpbin /nologo /headers $libs[0].FullName } 'c18-quickjs-lib.txt'
+          if (-not ($o | Select-String -Pattern '\.gfids' -Quiet)) { throw 'quickjs.lib has no .gfids section: BLOCKED' }
+          # Only the cc command lines of rquickjs-sys leave the temp log (no environment, no other output).
+          $cc = @(Get-Content -LiteralPath "$env:RUNNER_TEMP/cc-build.log" | Where-Object { $_ -cmatch '^\s*\[rquickjs-sys [^\]]*\] running: ' })
+          $compile = @($cc | Where-Object { $_ -match 'quickjs\.c' })
+          if ($compile.Count -eq 0) { throw 'no QuickJS C compile invocation found: BLOCKED' }
+          Set-Content -LiteralPath evidence/c18-quickjs-cc.txt -Value $cc
+          if (@($cc | Where-Object { $_ -match '[/-]GS-' }).Count) { throw 'a QuickJS cc invocation passes /GS-' }
+          if (@($compile | Where-Object { $_ -notmatch '[/-]guard:cf' }).Count) { throw 'a QuickJS compile invocation lacks /guard:cf: BLOCKED' }
+          Remove-Item -LiteralPath "$env:RUNNER_TEMP/cc-build.log"
+          Note "C-18 images, quickjs.lib and $($cc.Count) cc invocations ($($compile.Count) compiles of quickjs.c; none with /GS-, all with /guard:cf): pass"
+
+      - name: Stage the five assets
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          $t = 'x86_64-pc-windows-msvc'
+          Copy-Item -LiteralPath "target/gateway/$t/release/codemode-gateway.exe", "target/$t/release/codemode.exe", "target/$t/release/codemode-worker.exe", 'scripts/install.ps1' -Destination dist
+          $lines = foreach ($n in 'codemode-gateway.exe', 'codemode.exe', 'codemode-worker.exe', 'install.ps1') {
+            "$((Get-FileHash -Algorithm SHA256 -LiteralPath "dist/$n").Hash.ToLowerInvariant()) *$n"
+          }
+          # LF lines, ASCII, no BOM: the strict reader of install.ps1 accepts nothing else.
+          [IO.File]::WriteAllText("$PWD/dist/SHA256SUMS", (($lines -join "`n") + "`n"), [Text.UTF8Encoding]::new($false))
+          Add-Content -LiteralPath evidence/SUMMARY.txt -Value "SHA256SUMS:", $lines
+
+      - name: Upload the runner evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-evidence-${{ github.run_id }}
+          path: evidence
+          if-no-files-found: warn
+
+      - name: Attest the four payloads
+        if: ${{ !inputs.dry_run }}
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: dist/SHA256SUMS
+
+      # A draft only: the tag is created when the owner publishes it. Release notes carry no verification detail.
+      - name: Create the draft release
+        if: ${{ !inputs.dry_run }}
+        run: |
+          $rows = Get-Content -LiteralPath dist/SHA256SUMS | ForEach-Object { $h, $n = $_ -split ' \*', 2; "| ${n} | ${h} |" }
+          $notes = @('Windows 11 24H2 or later on x64 (build 26100 or later).', '', '| Asset | SHA-256 |', '| --- | --- |') + $rows + '| SHA256SUMS | (this file lists the other four) |'
+          Set-Content -LiteralPath notes.md -Value $notes
+          gh release create "v$env:VERSION" --draft --target $env:GITHUB_SHA --title "v$env:VERSION" --notes-file notes.md dist/codemode-gateway.exe dist/codemode.exe dist/codemode-worker.exe dist/install.ps1 dist/SHA256SUMS
+          if ($LASTEXITCODE) { throw 'draft release failed' }
