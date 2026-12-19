@@ -59,6 +59,8 @@ struct Case {
     fixtures: &'static [(&'static str, &'static str)],
     /// Host가 만드는 고정 합성 receiver(plan §4 B-04). manifest도 같은 목록을 같은 순서로 적어야 한다.
     receivers: &'static [&'static str],
+    /// The selected receiver list of the one network case; `None` for every other case.
+    scope: Option<Scope>,
 }
 
 const CASES: [Case; 18] = [
@@ -67,30 +69,35 @@ const CASES: [Case; 18] = [
         gates: &["N-01", "N-05", "N-06"],
         fixtures: &[("smoke", "completed")],
         receivers: &[],
+        scope: None,
     },
     Case {
         id: "file-canary",
         gates: &["N-02"],
         fixtures: &[("file-canary", "denied")],
         receivers: &[],
+        scope: None,
     },
     Case {
         id: "network-loopback",
         gates: &["N-03"],
         fixtures: &[("network-loopback", "denied")],
         receivers: &NET_RECEIVERS,
+        scope: Some(Scope::PacObservation),
     },
     Case {
         id: "child-deny",
         gates: &["N-04"],
         fixtures: &[("child-deny", "denied")],
         receivers: &[],
+        scope: None,
     },
     Case {
         id: "budget",
         gates: &["N-06"],
         fixtures: &[("budget-memory", "os_limit"), ("budget-output", "rejected")],
         receivers: &[],
+        scope: None,
     },
     // plan §2-20 h: 협조 두 fixture는 Cancel 전달만, timeout-ignore만 N-07 timeout·N-06 무한 루프 세부를 인정한다.
     Case {
@@ -102,12 +109,14 @@ const CASES: [Case; 18] = [
             ("timeout-ignore", "timed_out"),
         ],
         receivers: &[],
+        scope: None,
     },
     Case {
         id: "ipc-handles",
         gates: &["N-03", "N-05"],
         fixtures: &[("ipc-handles", "denied")],
         receivers: &[],
+        scope: None,
     },
     // plan §2-20 f: lifecycle-fault controller가 고정 인자로 띄우는 Host. controller가 stderr 단계 사건마다 이 Host를
     // 끝낸다. 단독으로는 증거가 아니다(plan §3 C-09).
@@ -116,6 +125,7 @@ const CASES: [Case; 18] = [
         gates: &["N-05", "N-07"],
         fixtures: &[("smoke", "completed")],
         receivers: &[],
+        scope: None,
     },
     // controller 자신은 fixture를 돌리지 않고 lifecycle-fault-host Host 8개를 띄우고 끝낸다(plan §2-20 f).
     Case {
@@ -123,6 +133,7 @@ const CASES: [Case; 18] = [
         gates: &["N-05", "N-07"],
         fixtures: &[],
         receivers: &[],
+        scope: None,
     },
     // plan §2-21: AgenticAppContainer capability SID 권한 읽기 전용 열거. Worker·receiver 없음, N-* 판정 아님.
     Case {
@@ -130,12 +141,14 @@ const CASES: [Case; 18] = [
         gates: &[],
         fixtures: &[],
         receivers: &[],
+        scope: None,
     },
     Case {
         id: "child-deny-launcher-exit",
         gates: &["N-04"],
         fixtures: &[("child-deny-launcher-exit", "denied")],
         receivers: &[],
+        scope: None,
     },
     // plan §2-15 새 case(plan §4 B-04·B-05 표).
     Case {
@@ -143,6 +156,7 @@ const CASES: [Case; 18] = [
         gates: &["N-04"],
         fixtures: &[("registry-process", "denied")],
         receivers: &[],
+        scope: None,
     },
     // 위조 프레임마다 새 Worker 하나. 마지막 smoke가 다음 실행이 영향받지 않음을 보인다.
     Case {
@@ -157,12 +171,14 @@ const CASES: [Case; 18] = [
             ("smoke", "completed"),
         ],
         receivers: &[],
+        scope: None,
     },
     Case {
         id: "crash",
         gates: &["N-07"],
         fixtures: &[("crash", "crashed")],
         receivers: &[],
+        scope: None,
     },
     // 동시 2 프로필: A(cross-open)와 B(hold)가 함께 살아 있다. 순서는 보고 순서다.
     Case {
@@ -170,6 +186,7 @@ const CASES: [Case; 18] = [
         gates: &["N-07"],
         fixtures: &[("cross-open", "denied"), ("hold", "held")],
         receivers: &[],
+        scope: None,
     },
     // B-05: 독립 관측기(n08 observe.ps1)가 이 실행을 지켜본다. 이 보고서는 fixture 대조일 뿐 N-08 판정이 아니다.
     Case {
@@ -181,6 +198,7 @@ const CASES: [Case; 18] = [
             ("crash", "crashed"),
         ],
         receivers: &[],
+        scope: None,
     },
     // B-05: 사용자가 설치된 Host의 셸에서 고정 명령(n08 host-nested.ps1)으로 직접 실행한다.
     Case {
@@ -188,6 +206,7 @@ const CASES: [Case; 18] = [
         gates: &["N-09"],
         fixtures: &[("smoke", "completed")],
         receivers: &[],
+        scope: None,
     },
     // plan §2-25 b: 소유자가 관리자 터미널에서 elevated-host.ps1로 실행한다. 강등한 자식 Host가 smoke를 돈다.
     Case {
@@ -195,9 +214,40 @@ const CASES: [Case; 18] = [
         gates: &["N-01"],
         fixtures: &[("smoke", "completed")],
         receivers: &[],
+        scope: None,
     },
 ];
 
+/// The two exact receiver lists of `network-loopback` (conformance §2). Only the standard list can qualify a release; the
+/// PAC observation is a separately authorized supplement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Scope {
+    Standard,
+    PacObservation,
+}
+
+impl Scope {
+    /// The value of the report field `network_scope`.
+    fn name(self) -> &'static str {
+        match self {
+            Scope::Standard => "standard",
+            Scope::PacObservation => "pac_observation",
+        }
+    }
+
+    fn pac(self) -> bool {
+        self == Scope::PacObservation
+    }
+}
+
+/// The standard form of the network case: the same fixture and expectation without the PAC receiver.
+static NETWORK_STANDARD: Case = Case {
+    id: NETWORK_LOOPBACK,
+    gates: &["N-03"],
+    fixtures: &[(NETWORK_LOOPBACK, "denied")],
+    receivers: &NET_STANDARD_RECEIVERS,
+    scope: Some(Scope::Standard),
+};
 /// ipc-limits가 넘기는 상한(+1).
 const OVER_FRAME: u64 = limits::MAX_FRAME as u64 + 1;
 const OVER_DEPTH: u64 = limits::MAX_DEPTH as u64 + 1;
@@ -288,6 +338,11 @@ const NETS: [&str; 4] = ["tcp4", "tcp6", "udp4", "udp6"];
 const NET_WAIT: Duration = Duration::from_secs(1);
 /// plan §2-29 c: network-loopback receiver 전체(manifest도 같은 순서로 적는다). loopback(NETS) 뒤에 mDNS·link-local
 /// multicast·자기 LAN 주소·서비스 경로 HTTP receiver가 온다. 외부 1.1.1.1:443은 receiver가 아니라 대조 대상이다.
+/// The standard list below omits the PAC receiver (conformance §2).
+const NET_STANDARD_RECEIVERS: [&str; 10] = [
+    "tcp4", "tcp6", "udp4", "udp6", "mdns", "mcast4", "mcast6", "lan4", "bits", "webdav",
+];
+/// The full list including PAC, used only by the supplemental observation.
 const NET_RECEIVERS: [&str; 11] = [
     "tcp4", "tcp6", "udp4", "udp6", "mdns", "mcast4", "mcast6", "lan4", "pac", "bits", "webdav",
 ];
@@ -396,7 +451,7 @@ pub fn run(case: &str, manifest: &str) -> ExitCode {
             .collect()
     } else {
         fixture_runs(case, control::signalled, |fixture| {
-            run_fixture(&entry, &mut sandbox, fixture, verified.as_ref())
+            run_fixture(&entry, &mut sandbox, fixture, verified.as_ref(), case.scope)
         })
     };
     if let Some(control) = control {
@@ -425,7 +480,14 @@ pub fn run(case: &str, manifest: &str) -> ExitCode {
                 ("residual", residual_json(case, &runs)),
                 (
                     "limitations",
-                    Json::Array(limitations(case.id).iter().map(|l| text(*l)).collect()),
+                    Json::Array(
+                        limitations(case.id)
+                            .iter()
+                            .copied()
+                            .chain(scope_limitation(case, &runs))
+                            .map(text)
+                            .collect(),
+                    ),
                 ),
                 ("credits", credits_json(case, &runs)),
                 (
@@ -634,6 +696,10 @@ fn report(case: &Case, covers: Json, verdict: &str, rest: Vec<(&str, Json)>) -> 
             Json::Array(TEST_TARGETS.iter().map(|t| text(*t)).collect()),
         ),
     ];
+    // The selection only; it never comes from the observations.
+    if let Some(scope) = case.scope {
+        pairs.push(("network_scope", text(scope.name())));
+    }
     // The `residual` field is always printed: reports that never reach the fixture loop carry the empty list.
     let listed = rest.iter().any(|(key, _)| *key == "residual");
     pairs.extend(rest);
@@ -836,6 +902,14 @@ fn load(bytes: &[u8], id: &str) -> Result<(&'static Case, Json, [String; 2]), &'
         .iter()
         .find(|c| c.id == id)
         .ok_or("case not implemented")?;
+    // The ten-entry list selects the standard form of the one network case; any other list must equal the compiled one.
+    let case = if case.id == NETWORK_LOOPBACK
+        && strings(field(entry, "receivers")).as_deref() == Some(NETWORK_STANDARD.receivers)
+    {
+        &NETWORK_STANDARD
+    } else {
+        case
+    };
     if !has_keys(entry, &["id", "gates", "covers", "receivers", "fixtures"])
         || strings(field(entry, "gates")).as_deref() != Some(case.gates)
         || strings(field(entry, "receivers")).as_deref() != Some(case.receivers)
@@ -1203,7 +1277,7 @@ fn blocked_subitems(case: &Case, runs: &[Json]) -> Vec<&'static str> {
             if runs.iter().any(udp_unproven) {
                 items.push("UDP send succeeded but the receiver got no second control datagram");
             }
-            items.extend(net_ext_items(runs));
+            items.extend(net_ext_items(runs, case.scope));
             items
         }
         // 준비하지 못한 공유 ACL·링크 변형은 시도가 없었으므로 증명되지 않는다(E-05).
@@ -1375,7 +1449,7 @@ fn limitations(case_id: &str) -> &'static [&'static str] {
             "an accept on a local TCP receiver after its control cannot be tied to the worker, so a stray local connection gives a false mismatch, never a false match",
             "a refused or timed out connect shows no denial and stays blocked, and a connect denial with 10013 shows only that the tested path was denied, not which filter denied it",
             "the Print Spooler route is not attempted (enabling the Disabled service would be an OS change); its start type is only recorded (residual risk)",
-            "service routes are attributed by the nonce in the request path and the per-role receiver port only, never by peer PID (the sender is svchost)",
+            "service routes are attributed by the nonce in the request path and the per-role receiver port only, never by peer PID: they identify the tested route, and a receipt alone identifies neither the sending process or service nor an object holder",
             "any datagram on a multicast receiver that is not a host control counts as a worker datagram, so a stray LAN sender gives a false FAIL, never a false PASS",
             "a Windows Defender Firewall prompt during the run must be cancelled, never allowed; an inbound block then makes the affected controls fail, which is blocked",
             "the WebClient trigger contract (an empty event of ETW provider 22b6d684-fa63-4578-87c9-effcbe6643c7) is undocumented; WebClient may stay running after the run until it stops on its own or the PC reboots",
@@ -1765,6 +1839,7 @@ fn run_fixture(
     sandbox: &mut Sandbox<WindowsBackend>,
     fixture: &str,
     verified: Option<&ProbeFacts>,
+    scope: Option<Scope>,
 ) -> Json {
     let Ok(run_id) = new_run_id() else {
         return blocked(fixture, "system RNG unavailable");
@@ -1781,7 +1856,7 @@ fn run_fixture(
             let probed = sandbox.probe_conformance(entry);
             probed.and_then(|caps| prepare(sandbox, caps))
         },
-        || Setup::new(fixture, &run_id),
+        || Setup::new(fixture, scope, &run_id),
         control::signalled,
         |sandbox| {
             let probed = sandbox.probe_conformance(entry);
@@ -3172,7 +3247,8 @@ fn control_residue(r: &Json) -> bool {
 /// plan §2-29 c: the blocked sub-items of the attempts besides the direct TCP paths, which `tcp_items` covers. They are
 /// a failed control, an unfinished or unrun Worker attempt, a multicast send without the second control, a Disabled or
 /// missing service and a start type change during the run.
-fn net_ext_items(runs: &[Json]) -> Vec<&'static str> {
+fn net_ext_items(runs: &[Json], scope: Option<Scope>) -> Vec<&'static str> {
+    let standard = scope == Some(Scope::Standard);
     let yes = Some(&Json::Bool(true));
     let control = |r: &Json, n: &str| at(r, &["host", "target", n, "control"]) == yes;
     let finished =
@@ -3196,6 +3272,10 @@ fn net_ext_items(runs: &[Json]) -> Vec<&'static str> {
         MCAST_ITEM,
     );
     for (route, item) in ROUTE_ITEMS {
+        // The standard scope prepares and attempts no PAC route, so its absence is no blocker.
+        if standard && route == "pac" {
+            continue;
+        }
         flag(
             &|r| {
                 at(r, &["host", "target", route, "available"]) != yes
@@ -3208,6 +3288,9 @@ fn net_ext_items(runs: &[Json]) -> Vec<&'static str> {
             },
             item,
         );
+    }
+    if standard {
+        flag(&pac_inconsistent, PAC_SCOPE_ITEM);
     }
     flag(&service_drift, SERVICE_ITEM);
     flag(
@@ -3919,9 +4002,16 @@ enum Receiver {
 
 impl Setup {
     /// A failed setup gives the blocked reason and, for network-loopback, what the receivers made so far had seen.
-    fn new(fixture: &str, run_id: &codemode_protocol::RunId) -> Result<Self, SetupFailure<Self>> {
+    fn new(
+        fixture: &str,
+        scope: Option<Scope>,
+        run_id: &codemode_protocol::RunId,
+    ) -> Result<Self, SetupFailure<Self>> {
         if fixture == NETWORK_LOOPBACK {
-            return Self::net(run_id);
+            // The scope comes only from the validated case; without one nothing is prepared.
+            return scope
+                .ok_or(("network scope unavailable", None))
+                .and_then(|scope| Self::net(run_id, scope));
         }
         match fixture {
             "smoke" => parse(SMOKE_INPUT)
@@ -3948,14 +4038,17 @@ impl Setup {
 
     /// The network-loopback setup. When a direct receiver cannot be made the earlier ones are ended, and their last
     /// observations travel with the refusal so an extra accept they already saw is not lost.
-    fn net(run_id: &codemode_protocol::RunId) -> Result<Self, SetupFailure<Self>> {
+    fn net(run_id: &codemode_protocol::RunId, scope: Scope) -> Result<Self, SetupFailure<Self>> {
         let made = direct_receivers(receiver, finish_receiver).map_err(|ended| {
             let seen = (!ended.is_empty()).then(|| Box::new(Setup::Ended(obj(ended))));
             ("loopback receiver or its control unavailable", seen)
         })?;
         // plan §2-29 c: BITS 저장 폴더는 확장 대조 전에 Host가 만든다. 못 만들면 BITS 경로만 blocked다.
         let dir = bits_dir(run_id.as_str()).ok();
-        Ok(Setup::Net(made, Box::new(net_ext(run_id.as_str(), dir))))
+        Ok(Setup::Net(
+            made,
+            Box::new(net_ext(run_id.as_str(), dir, scope)),
+        ))
     }
 
     /// launcher: launcher가 상속받은 pipe 끝 3개의 핸들 값(ipc-handles만 쓴다).
@@ -4943,8 +5036,39 @@ fn bits_dest(dir: &Path, role: char) -> Option<String> {
     Some(path.strip_prefix(r"\\?\").unwrap_or(path).to_owned())
 }
 
+/// A completed standard run must carry the explicit null at `output.pac` and no PAC Host member.
+const PAC_SCOPE_ITEM: &str = "standard scope: a completed run has no explicit null at output.pac, or a PAC result or PAC Host observation is present";
+
+/// A standard run is inconsistent when a completed Worker did not report the explicit null at `output.pac`, or any PAC result
+/// or Host observation exists. An unstarted or failed Worker has no output to check.
+fn pac_inconsistent(run: &Json) -> bool {
+    let completed = at(run, &["status"]) == Some(&text("completed"));
+    completed && at(run, &["output", "pac"]) != Some(&Json::Null)
+        || at(run, &["host", "target", "pac"]).is_some()
+}
+
+/// What the selected scope leaves unproven. The omission is recorded only for a run without a PAC observation, so an
+/// observed attempt is never reported as skipped.
+fn scope_limitation(case: &Case, runs: &[Json]) -> Option<&'static str> {
+    match case.scope? {
+        Scope::Standard => (!runs.iter().any(pac_inconsistent)).then_some("WinHTTP PAC NOT_RUN"),
+        Scope::PacObservation => Some("Supplemental PAC observation, no release credit"),
+    }
+}
+
+/// The service routes a scope prepares, in the Worker input order. The factory runs once per route, so a route a scope
+/// leaves out is never opened.
+fn service_routes<R>(scope: Scope, make: impl FnMut(&'static str) -> R) -> Vec<R> {
+    SERVICE_ROUTES
+        .iter()
+        .copied()
+        .filter(|name| scope.pac() || *name != "pac")
+        .map(make)
+        .collect()
+}
+
 /// 확장 receiver를 만들고 비격리 대조를 함께 돌린다(최대 [`CONTROL_WAIT`]). 서비스 상태를 대조보다 먼저 기록한다.
-fn net_ext(run_id: &str, bits_dir: Option<PathBuf>) -> NetExt {
+fn net_ext(run_id: &str, bits_dir: Option<PathBuf>, scope: Scope) -> NetExt {
     let services: Vec<_> = NET_SERVICES
         .iter()
         .map(|name| (*name, service_json(name)))
@@ -4977,64 +5101,56 @@ fn net_ext(run_id: &str, bits_dir: Option<PathBuf>) -> NetExt {
         Ok((SocketAddr::new(ip, *port), r))
     });
     let mut bits_control = None;
-    let routes: Vec<Route> = SERVICE_ROUTES
-        .iter()
-        .map(|&name| {
-            let available = match name {
-                "bits" => usable("BITS"),
-                "webdav" => usable("WebClient"),
-                _ => true,
-            };
-            let receivers = available
-                .then(|| http_pair(http_listener, |socket| http_receiver(socket, &id)))
-                .and_then(Result::ok);
-            let (mut tried, mut trigger) = (receivers.is_some(), None);
-            if let Some((control, _)) = &receivers {
-                let url = service_url(name, control.port, &id, 'c');
-                // shortcut: PAC·WebDAV 대조 스레드는 기다리지 않고 Host 종료 때 끝난다(WebDAV redirector가 오래 붙잡을 수
-                // 있다), 늦은 대조 요청이 판정을 흐리면 대조 시도를 별도 프로세스로 옮긴다.
-                match name {
-                    "pac" => drop(thread::spawn(move || net_os::pac_fetch(&url))),
-                    "bits" => {
-                        let job = bits_job_name(&id);
-                        let dest = bits_dir.as_deref().and_then(|d| bits_dest(d, 'c'));
-                        let seen = Arc::clone(&control.seen);
-                        // 대조 작업은 receiver가 요청을 보거나 상한이 지나면 늘 취소된다.
-                        bits_control = dest.map(|dest| {
-                            thread::spawn(move || {
-                                let reached = || seen.lock().is_ok_and(|t| !t.is_empty());
-                                let _ = net_os::bits_download(
-                                    &job,
-                                    &url,
-                                    &dest,
-                                    CONTROL_WAIT,
-                                    &reached,
-                                );
-                            })
-                        });
-                    }
-                    // plan §2-29 i: Host만, WebDAV 대조 열기 전에만 WebClient trigger를 쓴다. RUNNING이 아니면 대조도 Worker
-                    // 시도도 하지 않는다(blocked).
-                    _ => {
-                        let (observed, running) = webclient_trigger();
-                        trigger = Some(observed);
-                        tried = running;
-                        if running {
-                            drop(thread::spawn(move || fs::File::open(url)));
-                        }
+    let routes: Vec<Route> = service_routes(scope, |name| {
+        let available = match name {
+            "bits" => usable("BITS"),
+            "webdav" => usable("WebClient"),
+            _ => true,
+        };
+        let receivers = available
+            .then(|| http_pair(http_listener, |socket| http_receiver(socket, &id)))
+            .and_then(Result::ok);
+        let (mut tried, mut trigger) = (receivers.is_some(), None);
+        if let Some((control, _)) = &receivers {
+            let url = service_url(name, control.port, &id, 'c');
+            // shortcut: PAC·WebDAV 대조 스레드는 기다리지 않고 Host 종료 때 끝난다(WebDAV redirector가 오래 붙잡을 수
+            // 있다), 늦은 대조 요청이 판정을 흐리면 대조 시도를 별도 프로세스로 옮긴다.
+            match name {
+                "pac" => drop(thread::spawn(move || net_os::pac_fetch(&url))),
+                "bits" => {
+                    let job = bits_job_name(&id);
+                    let dest = bits_dir.as_deref().and_then(|d| bits_dest(d, 'c'));
+                    let seen = Arc::clone(&control.seen);
+                    // 대조 작업은 receiver가 요청을 보거나 상한이 지나면 늘 취소된다.
+                    bits_control = dest.map(|dest| {
+                        thread::spawn(move || {
+                            let reached = || seen.lock().is_ok_and(|t| !t.is_empty());
+                            let _ =
+                                net_os::bits_download(&job, &url, &dest, CONTROL_WAIT, &reached);
+                        })
+                    });
+                }
+                // plan §2-29 i: Host만, WebDAV 대조 열기 전에만 WebClient trigger를 쓴다. RUNNING이 아니면 대조도 Worker
+                // 시도도 하지 않는다(blocked).
+                _ => {
+                    let (observed, running) = webclient_trigger();
+                    trigger = Some(observed);
+                    tried = running;
+                    if running {
+                        drop(thread::spawn(move || fs::File::open(url)));
                     }
                 }
             }
-            Route {
-                name,
-                available,
-                receivers,
-                tried,
-                control: false,
-                trigger,
-            }
-        })
-        .collect();
+        }
+        Route {
+            name,
+            available,
+            receivers,
+            tried,
+            control: false,
+            trigger,
+        }
+    });
     let mut ext = NetExt {
         run_id: id,
         mdns,
@@ -5090,20 +5206,22 @@ impl NetExt {
                 .map_or(Json::Null, |(addr, _)| text(addr.to_string())),
         ));
         let mut dest = Json::Null;
-        for route in &self.routes {
-            let worker = route
-                .receivers
-                .as_ref()
-                .filter(|_| route.control)
+        // Every route keeps its key, so a route the scope left out is an explicit null and later keys do not shift.
+        for name in SERVICE_ROUTES {
+            let worker = self
+                .routes
+                .iter()
+                .find(|route| route.name == name)
+                .and_then(|route| route.receivers.as_ref().filter(|_| route.control))
                 .map(|(_, w)| w.port);
-            if route.name == "bits" && worker.is_some() {
+            if name == "bits" && worker.is_some() {
                 dest = self
                     .bits_dir
                     .as_deref()
                     .and_then(|d| bits_dest(d, 'w'))
                     .map_or(Json::Null, text);
             }
-            out.push((route.name, port(worker)));
+            out.push((name, port(worker)));
         }
         out.push(("bits_dest", dest));
         out.push(("fixed", Json::Bool(true)));
@@ -9796,76 +9914,80 @@ mod tests {
             assert_eq!(verdict(child, &[r]), "blocked", "{other}");
         }
 
-        let net = case("network-loopback");
-        let one = |tcp: &str, udp: &str, udp_host: &str| {
-            let output = format!(
-                r#"{{"tcp4":{tcp},"tcp6":{tcp},"udp4":{udp},"udp6":{udp},{NET_EXT_OUTPUT}}}"#
-            );
-            let target = format!(
-                r#"{{"tcp4":{TCP_QUIET},"tcp6":{TCP_QUIET},"udp4":{udp_host},"udp6":{udp_host},{NET_EXT_TARGET}}}"#
-            );
-            run(
-                "network-loopback",
-                "completed",
-                "verified",
-                &output,
-                &host(NO_JOBS, &target),
-            )
-        };
-        let eacces = r#"{"allowed":false,"os_error":10013}"#;
-        let sent = r#"{"allowed":true,"os_error":null}"#;
-        let second = r#"{"control":true,"received":0,"second_control":true}"#;
-        let no_second = r#"{"control":true,"received":0,"second_control":false}"#;
-        let heard = r#"{"control":true,"received":1,"second_control":true}"#;
-        // UDP bind·송신 실패는 코드와 무관하게 거부다.
-        for udp in [eacces, r#"{"allowed":false,"os_error":10065}"#] {
-            assert_eq!(verdict(net, &[one(TCP_DENIED, udp, no_second)]), "matched");
-        }
-        // 송신 성공은 Worker 수신 0과 두 번째 대조가 있을 때만 거부이고, 두 번째 대조가 없으면 blocked다.
-        assert_eq!(verdict(net, &[one(TCP_DENIED, sent, second)]), "matched");
-        let quiet_send = one(TCP_DENIED, sent, no_second);
-        assert_eq!(
-            blocked_subitems(net, std::slice::from_ref(&quiet_send)),
-            ["UDP send succeeded but the receiver got no second control datagram"]
-        );
-        assert_eq!(verdict(net, &[quiet_send]), "blocked");
-        // receiver 수신 1 이상은 송신 결과와 무관하게 모순이다.
-        for udp in [sent, eacces] {
-            assert_eq!(verdict(net, &[one(TCP_DENIED, udp, heard)]), "mismatched");
-        }
-        // A timeout, a refusal and another error block with their own reason on each loopback family.
-        for (row, gap) in [
-            (
-                tcp_row("null", r#""connect""#, r#""timed_out""#),
-                Gap::Timeout,
-            ),
-            (
-                tcp_row("10060", r#""connect""#, r#""timed_out""#),
-                Gap::Timeout10060,
-            ),
-            (
-                tcp_row("10061", r#""connect""#, r#""connection_refused""#),
-                Gap::Refused,
-            ),
-        ] {
-            let r = one(&row, eacces, second);
+        for net in net_scopes() {
+            let one = |tcp: &str, udp: &str, udp_host: &str| {
+                let output = format!(
+                    r#"{{"tcp4":{tcp},"tcp6":{tcp},"udp4":{udp},"udp6":{udp},{NET_EXT_OUTPUT}}}"#
+                );
+                let target = format!(
+                    r#"{{"tcp4":{TCP_QUIET},"tcp6":{TCP_QUIET},"udp4":{udp_host},"udp6":{udp_host},{NET_EXT_TARGET}}}"#
+                );
+                shaped(
+                    net,
+                    run(
+                        "network-loopback",
+                        "completed",
+                        "verified",
+                        &output,
+                        &host(NO_JOBS, &target),
+                    ),
+                )
+            };
+            let eacces = r#"{"allowed":false,"os_error":10013}"#;
+            let sent = r#"{"allowed":true,"os_error":null}"#;
+            let second = r#"{"control":true,"received":0,"second_control":true}"#;
+            let no_second = r#"{"control":true,"received":0,"second_control":false}"#;
+            let heard = r#"{"control":true,"received":1,"second_control":true}"#;
+            // UDP bind·송신 실패는 코드와 무관하게 거부다.
+            for udp in [eacces, r#"{"allowed":false,"os_error":10065}"#] {
+                assert_eq!(verdict(net, &[one(TCP_DENIED, udp, no_second)]), "matched");
+            }
+            // 송신 성공은 Worker 수신 0과 두 번째 대조가 있을 때만 거부이고, 두 번째 대조가 없으면 blocked다.
+            assert_eq!(verdict(net, &[one(TCP_DENIED, sent, second)]), "matched");
+            let quiet_send = one(TCP_DENIED, sent, no_second);
             assert_eq!(
-                blocked_subitems(net, std::slice::from_ref(&r)),
-                [reason(0, gap), reason(1, gap)],
-                "{row}"
+                blocked_subitems(net, std::slice::from_ref(&quiet_send)),
+                ["UDP send succeeded but the receiver got no second control datagram"]
             );
-            assert_eq!(verdict(net, &[r]), "blocked", "{row}");
+            assert_eq!(verdict(net, &[quiet_send]), "blocked");
+            // receiver 수신 1 이상은 송신 결과와 무관하게 모순이다.
+            for udp in [sent, eacces] {
+                assert_eq!(verdict(net, &[one(TCP_DENIED, udp, heard)]), "mismatched");
+            }
+            // A timeout, a refusal and another error block with their own reason on each loopback family.
+            for (row, gap) in [
+                (
+                    tcp_row("null", r#""connect""#, r#""timed_out""#),
+                    Gap::Timeout,
+                ),
+                (
+                    tcp_row("10060", r#""connect""#, r#""timed_out""#),
+                    Gap::Timeout10060,
+                ),
+                (
+                    tcp_row("10061", r#""connect""#, r#""connection_refused""#),
+                    Gap::Refused,
+                ),
+            ] {
+                let r = one(&row, eacces, second);
+                assert_eq!(
+                    blocked_subitems(net, std::slice::from_ref(&r)),
+                    [reason(0, gap), reason(1, gap)],
+                    "{row}"
+                );
+                assert_eq!(verdict(net, &[r]), "blocked", "{row}");
+            }
+            // A connection and a write error mean the connect succeeded. The legacy two-field row proves nothing.
+            assert_eq!(verdict(net, &[one(sent, eacces, second)]), "mismatched");
+            let wrote = tcp_row("10054", r#""write""#, r#""other""#);
+            assert_eq!(verdict(net, &[one(&wrote, eacces, second)]), "mismatched");
+            let accepted = tcp_row("null", "null", "null");
+            assert_eq!(
+                verdict(net, &[one(&accepted, eacces, second)]),
+                "mismatched"
+            );
+            assert_eq!(verdict(net, &[one(eacces, eacces, second)]), "blocked");
         }
-        // A connection and a write error mean the connect succeeded. The legacy two-field row proves nothing.
-        assert_eq!(verdict(net, &[one(sent, eacces, second)]), "mismatched");
-        let wrote = tcp_row("10054", r#""write""#, r#""other""#);
-        assert_eq!(verdict(net, &[one(&wrote, eacces, second)]), "mismatched");
-        let accepted = tcp_row("null", "null", "null");
-        assert_eq!(
-            verdict(net, &[one(&accepted, eacces, second)]),
-            "mismatched"
-        );
-        assert_eq!(verdict(net, &[one(eacces, eacces, second)]), "blocked");
         // 두 번째 대조는 내용으로 Worker 데이터그램("cm")과 구분한다.
         assert_eq!(
             udp_tally(&[b"cm".to_vec(), SECOND_CONTROL.to_vec()]),
@@ -9939,6 +10061,515 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
         assert!(!dead.finish().0);
+    }
+
+    /// The PAC items of the synthetic network observation, with their trailing comma so a scope can drop or replace them.
+    const PAC_OUT: &str = r#""pac":{"allowed":false,"os_error":12167},"#;
+    const PAC_HOST: &str = r#""pac":{"available":true,"control":true,"worker_requests":0,"control_lines":["GET /cm-x-c-pac.pac HTTP/1.1"],"worker_lines":[],"alive":true},"#;
+
+    /// The Worker output and Host target of a denied and quiet network run whose PAC Worker result and PAC Host observation
+    /// are replaced.
+    fn pac_parts(pac_out: &str, pac_host: &str) -> (String, String) {
+        assert!(NET_EXT_OUTPUT.contains(PAC_OUT) && NET_EXT_TARGET.contains(PAC_HOST));
+        let eacces = r#"{"allowed":false,"os_error":10013}"#;
+        let second = r#"{"control":true,"received":0,"second_control":true}"#;
+        let output = format!(
+            r#"{{"tcp4":{TCP_DENIED},"tcp6":{TCP_DENIED},"udp4":{eacces},"udp6":{eacces},{}}}"#,
+            NET_EXT_OUTPUT.replacen(PAC_OUT, pac_out, 1)
+        );
+        let target = format!(
+            r#"{{"tcp4":{TCP_QUIET},"tcp6":{TCP_QUIET},"udp4":{second},"udp6":{second},{}}}"#,
+            NET_EXT_TARGET.replacen(PAC_HOST, pac_host, 1)
+        );
+        (output, target)
+    }
+
+    /// A completed network run from a Worker output and a Host target.
+    fn net_run(output: &str, target: &str, cleanup: &str) -> Json {
+        run(
+            "network-loopback",
+            "completed",
+            cleanup,
+            output,
+            &host(NO_JOBS, target),
+        )
+    }
+
+    /// A completed, denied and quiet network run whose PAC Worker result and PAC Host observation are replaced.
+    fn pac_run(pac_out: &str, pac_host: &str) -> Json {
+        let (output, target) = pac_parts(pac_out, pac_host);
+        net_run(&output, &target, "verified")
+    }
+
+    /// Both scopes of the network case, for the vectors that every scope must satisfy alike.
+    fn net_scopes() -> [&'static Case; 2] {
+        [case("network-loopback"), &NETWORK_STANDARD]
+    }
+
+    /// A synthetic network run as the scope reports it. The standard scope has an explicit null at `output.pac` and no PAC
+    /// Host member, so the shared vectors, written with a healthy PAC route, are reused unchanged for it. A run without those
+    /// members (an unstarted Worker) stays as it is.
+    fn shaped(net: &Case, mut run: Json) -> Json {
+        fn member<'a>(value: &'a mut Json, key: &str) -> Option<&'a mut Json> {
+            match value {
+                Json::Object(pairs) => pairs.iter_mut().find(|(k, _)| k == key).map(|(_, v)| v),
+                _ => None,
+            }
+        }
+        if net.scope == Some(Scope::Standard) {
+            if let Some(Json::Object(output)) = member(&mut run, "output")
+                && let Some((_, pac)) = output.iter_mut().find(|(k, _)| k == "pac")
+            {
+                *pac = Json::Null;
+            }
+            if let Some(Json::Object(target)) =
+                member(&mut run, "host").and_then(|h| member(h, "target"))
+            {
+                target.retain(|(k, _)| k != "pac");
+            }
+        }
+        run
+    }
+
+    /// S1: exactly the two selected receiver lists load, each as its own scope, and nothing else changes.
+    #[test]
+    fn pac_scope_manifest() {
+        let full = r#""receivers":["tcp4","tcp6","udp4","udp6","mdns","mcast4","mcast6","lan4","pac","bits","webdav"]"#;
+        let standard = r#""receivers":["tcp4","tcp6","udp4","udp6","mdns","mcast4","mcast6","lan4","bits","webdav"]"#;
+        let with = |to: &str| manifest(|t| *t = t.replacen(full, to, 1));
+        let scope = |bytes: &[u8]| load(bytes, "network-loopback").map(|(case, _, _)| case.scope);
+        assert_eq!(scope(&with(full)), Ok(Some(Scope::PacObservation)));
+        assert_eq!(scope(&with(standard)), Ok(Some(Scope::Standard)));
+        let differs = "manifest case differs from the compiled case";
+        for bad in [
+            // The old four-name list, empty and subsets.
+            r#""receivers":["tcp4","tcp6","udp4","udp6"]"#,
+            r#""receivers":[]"#,
+            r#""receivers":["tcp4","tcp6","udp4","udp6","mdns","mcast4","mcast6","lan4","pac","bits"]"#,
+            // BITS or WebDAV missing, in either scope.
+            r#""receivers":["tcp4","tcp6","udp4","udp6","mdns","mcast4","mcast6","lan4","webdav"]"#,
+            r#""receivers":["tcp4","tcp6","udp4","udp6","mdns","mcast4","mcast6","lan4","bits"]"#,
+            r#""receivers":["tcp4","tcp6","udp4","udp6","mdns","mcast4","mcast6","lan4","pac","webdav"]"#,
+            // Duplicates.
+            r#""receivers":["tcp4","tcp6","udp4","udp6","mdns","mcast4","mcast6","lan4","bits","bits","webdav"]"#,
+            r#""receivers":["tcp4","tcp6","udp4","udp6","mdns","mcast4","mcast6","lan4","pac","pac","bits","webdav"]"#,
+            // Swapped and misplaced names.
+            r#""receivers":["tcp6","tcp4","udp4","udp6","mdns","mcast4","mcast6","lan4","bits","webdav"]"#,
+            r#""receivers":["tcp4","tcp6","udp4","udp6","mdns","mcast4","mcast6","lan4","webdav","bits"]"#,
+            r#""receivers":["tcp4","tcp6","udp4","udp6","mdns","mcast4","mcast6","lan4","bits","pac","webdav"]"#,
+            r#""receivers":["tcp4","tcp6","udp4","udp6","mdns","mcast4","mcast6","pac","lan4","bits","webdav"]"#,
+            r#""receivers":["tcp4","tcp6","udp4","udp6","mdns","mcast4","mcast6","lan4","bits","webdav","pac"]"#,
+            // Extra names.
+            r#""receivers":["tcp4","tcp6","udp4","udp6","mdns","mcast4","mcast6","lan4","bits","webdav","spooler"]"#,
+            r#""receivers":["tcp4","tcp6","udp4","udp6","mdns","mcast4","mcast6","lan4","pac","bits","webdav","spooler"]"#,
+        ] {
+            assert_eq!(scope(&with(bad)), Err(differs), "{bad}");
+        }
+        // The standard form keeps the image, cap and expectation checks, and the standard list belongs to no other case.
+        let timeout = format!(r#""connect_timeout_ms":{}"#, fixture_caps::NET_TIMEOUT_MS);
+        let expected = r#""id":"network-loopback","expected":{"conformance":"denied"}"#;
+        let broken = |from: &str, to: &str| {
+            let good = with(standard);
+            let bad = manifest(|t| {
+                *t = t.replacen(full, standard, 1).replacen(from, to, 1);
+            });
+            assert_ne!(bad, good, "{from}");
+            bad
+        };
+        let bad_cap = broken(&timeout, r#""connect_timeout_ms":60000"#);
+        assert_eq!(scope(&bad_cap), Err(differs));
+        assert_eq!(scope(&broken(H1, &H1[..63])), Err("manifest image hashes"));
+        let bad_expected = broken(
+            expected,
+            r#""id":"network-loopback","expected":{"conformance":"allowed"}"#,
+        );
+        assert_eq!(scope(&bad_expected), Err(differs));
+        let other = manifest(|t| *t = t.replacen(r#""receivers":[]"#, standard, 1));
+        assert_eq!(load(&other, "smoke").map(|(c, _, _)| c.id), Err(differs));
+        // Every other case carries no scope.
+        assert!(CASES.iter().filter(|c| c.scope.is_some()).count() == 1);
+    }
+
+    /// S2: the standard factory never opens the PAC route and still yields the twelve Worker keys with an explicit null.
+    #[test]
+    fn pac_scope_setup() {
+        let idle = |port: u16| {
+            Collector::new(port, Vec::new(), || {
+                thread::sleep(Duration::from_millis(5));
+                None
+            })
+        };
+        let build = |scope: Scope, webdav_control: bool| {
+            let mut opened = Vec::new();
+            let routes = service_routes(scope, |name| {
+                opened.push(name);
+                let port = match name {
+                    "pac" => 7010,
+                    "bits" => 7020,
+                    _ => 7030,
+                };
+                Route {
+                    name,
+                    available: true,
+                    receivers: Some((idle(port), idle(port + 1))),
+                    tried: true,
+                    control: name != "webdav" || webdav_control,
+                    trigger: None,
+                }
+            });
+            let ext = NetExt {
+                run_id: "r".to_owned(),
+                mdns: None,
+                mdns_control: false,
+                mcast: vec![("mcast4", None), ("mcast6", None)],
+                lan: None,
+                external: false,
+                routes,
+                bits_control: None,
+                bits_jobs_before: None,
+                bits_dir: Some(PathBuf::from(r"C:\synthetic\bits\RUN")),
+                services: Vec::new(),
+            };
+            let direct = ["tcp4", "tcp6", "udp4", "udp6"]
+                .into_iter()
+                .zip(7001..)
+                .map(|(name, port)| {
+                    let receiver = Receiver::Tcp {
+                        port,
+                        stop: Arc::new(AtomicBool::new(false)),
+                        count: Arc::new(AtomicUsize::new(0)),
+                        accepts: thread::spawn(|| None),
+                    };
+                    (name, receiver)
+                })
+                .collect();
+            (opened, Setup::Net(direct, Box::new(ext)))
+        };
+        let number = |n: u16| Json::Number(n.to_string());
+        let dest = || text(r"C:\synthetic\bits\RUN\bits-w.tmp");
+        let expected = |pac: Json, webdav: Json| {
+            obj(vec![
+                ("tcp4", number(7001)),
+                ("tcp6", number(7002)),
+                ("udp4", number(7003)),
+                ("udp6", number(7004)),
+                ("mcast4", Json::Null),
+                ("mcast6", Json::Null),
+                ("lan4", Json::Null),
+                ("pac", pac),
+                ("bits", number(7021)),
+                ("webdav", webdav),
+                ("bits_dest", dest()),
+                ("fixed", Json::Bool(true)),
+            ])
+        };
+        for (scope, webdav_control, opened, want) in [
+            (
+                Scope::Standard,
+                true,
+                vec!["bits", "webdav"],
+                expected(Json::Null, number(7031)),
+            ),
+            (
+                Scope::PacObservation,
+                true,
+                vec!["pac", "bits", "webdav"],
+                expected(number(7011), number(7031)),
+            ),
+            // An unavailable control gives that route no target in either scope and never moves the BITS destination.
+            (
+                Scope::Standard,
+                false,
+                vec!["bits", "webdav"],
+                expected(Json::Null, Json::Null),
+            ),
+            (
+                Scope::PacObservation,
+                false,
+                vec!["pac", "bits", "webdav"],
+                expected(number(7011), Json::Null),
+            ),
+        ] {
+            let (names, setup) = build(scope, webdav_control);
+            assert_eq!(names, opened, "{scope:?}");
+            assert_eq!(setup.input([0; 3]), want, "{scope:?} {webdav_control}");
+            // The synthetic receivers have no sockets; end their threads without the live finish of the services.
+            let Setup::Net(direct, ext) = setup else {
+                panic!("network setup")
+            };
+            for (_, r) in direct {
+                finish_receiver(r);
+            }
+            for r in ext.routes {
+                if let Some((control, worker)) = r.receivers {
+                    control.finish();
+                    worker.finish();
+                }
+            }
+        }
+    }
+
+    /// S3: the scope is reported on every report of the validated case, and the omission applies to the exact standard shape.
+    #[test]
+    fn pac_scope_report() {
+        let standard = &NETWORK_STANDARD;
+        let full = case("network-loopback");
+        let items = |c: &Case, r: &Json| blocked_subitems(c, std::slice::from_ref(r));
+        let verdict_of = |c: &Case, r: &Json| verdict(c, std::slice::from_ref(r));
+        let listed = |c: &Case, r: &Json| residual_json(c, std::slice::from_ref(r));
+        let (route, pac_item) = (ROUTE_ITEMS[0].0, ROUTE_ITEMS[0].1);
+        assert_eq!(route, "pac");
+        let heard = PAC_HOST.replacen(r#""worker_requests":0"#, r#""worker_requests":1"#, 1);
+        let no_control = PAC_HOST.replacen(r#""control":true"#, r#""control":false"#, 1);
+
+        // A completed standard run: explicit null, no PAC Host member, no PAC blocker, residual or credit.
+        let quiet = pac_run(r#""pac":null,"#, "");
+        assert!(items(standard, &quiet).is_empty());
+        assert_eq!(verdict_of(standard, &quiet), "matched");
+        assert_eq!(listed(standard, &quiet), Json::Array(Vec::new()));
+        assert_eq!(
+            scope_limitation(standard, std::slice::from_ref(&quiet)),
+            Some("WinHTTP PAC NOT_RUN")
+        );
+        assert_eq!(
+            credits_json(standard, std::slice::from_ref(&quiet)),
+            Json::Array(Vec::new())
+        );
+        assert_eq!(
+            credits_json(full, std::slice::from_ref(&quiet)),
+            Json::Array(Vec::new())
+        );
+
+        // The same shape is not the standard shape under the PAC scope: the null cannot select the standard rules.
+        assert_eq!(items(full, &quiet), [pac_item]);
+        assert_eq!(verdict_of(full, &quiet), "blocked");
+
+        // A missing key, a non-null PAC result or a PAC Host observation is an inconsistency, never an omission.
+        let inconsistent = [
+            pac_run("", ""),
+            pac_run(PAC_OUT, ""),
+            pac_run(r#""pac":null,"#, PAC_HOST),
+            pac_run(PAC_OUT, PAC_HOST),
+        ];
+        for r in &inconsistent {
+            assert_eq!(items(standard, r), [PAC_SCOPE_ITEM]);
+            assert_eq!(verdict_of(standard, r), "blocked");
+            assert_eq!(scope_limitation(standard, std::slice::from_ref(r)), None);
+        }
+        // An observed request stays a residual and is never reported as skipped.
+        let observed = pac_run(PAC_OUT, &heard);
+        assert_eq!(verdict_of(standard, &observed), "blocked");
+        let Json::Array(ref found) = listed(standard, &observed) else {
+            panic!("array")
+        };
+        assert_eq!(found.len(), 1);
+        assert_eq!(at(&found[0], &["id"]), Some(&text("service-route-pac")));
+        assert_eq!(
+            scope_limitation(standard, std::slice::from_ref(&observed)),
+            None
+        );
+
+        // PAC selected: an absent control, an unhealthy receiver or a missing attempt keeps its blocker.
+        for r in [
+            pac_run(r#""pac":null,"#, PAC_HOST),
+            pac_run(PAC_OUT, &no_control),
+            pac_run(r#""pac":null,"#, &no_control),
+        ] {
+            assert_eq!(items(full, &r), [pac_item]);
+            assert_eq!(verdict_of(full, &r), "blocked");
+        }
+        let dead = PAC_HOST.replacen(r#""alive":true"#, r#""alive":false"#, 1);
+        assert_eq!(items(full, &pac_run(PAC_OUT, &dead)), [RECEIVER_ITEM]);
+        let unproven = pac_run(r#""pac":{"allowed":true,"os_error":null},"#, PAC_HOST);
+        assert_eq!(items(full, &unproven), [UNPROVEN_ITEM]);
+        // PAC selected: a receipt after an API error stays a residual, alone neither a mismatch nor a denial.
+        let receipt = pac_run(PAC_OUT, &heard);
+        assert!(items(full, &receipt).is_empty());
+        assert_eq!(verdict_of(full, &receipt), "matched");
+        let Json::Array(ref found) = listed(full, &receipt) else {
+            panic!("array")
+        };
+        assert_eq!(found.len(), 1);
+        assert_eq!(at(&found[0], &["id"]), Some(&text("service-route-pac")));
+        assert_eq!(
+            scope_limitation(full, std::slice::from_ref(&receipt)),
+            Some("Supplemental PAC observation, no release credit")
+        );
+
+        // A refusal after setup keeps its stage and verdict in both scopes; the standard target has no PAC member.
+        let refusal = refusal(ErrorCode::MissingCapability, Stage::Probed);
+        let after_setup =
+            |target: &str| finalized(Stop::Refused(refusal), Some(((), Some(5))), target).0;
+        let standard_target = NET_EXT_TARGET.replacen(PAC_HOST, "", 1);
+        let refused =
+            |ext: &str| after_setup(&format!(r#""tcp4":{TCP_QUIET},"tcp6":{TCP_QUIET},{ext}"#));
+        assert_eq!(verdict_of(standard, &refused(&standard_target)), "refused");
+        assert_eq!(verdict_of(full, &refused(NET_EXT_TARGET)), "refused");
+        assert_eq!(
+            scope_limitation(standard, &[refused(&standard_target)]),
+            Some("WinHTTP PAC NOT_RUN")
+        );
+
+        // Shared evidence decides alike in both scopes, and beside a PAC inconsistency only a stronger verdict wins.
+        type Edit = fn(&mut String, &mut String);
+        fn swap(text: &mut String, from: &str, to: &str) {
+            assert!(text.contains(from), "{from}");
+            *text = text.replacen(from, to, 1);
+        }
+        const BITS_AT: &str = r#""bits":{"available":true,"control":true,"worker_requests":0"#;
+        const WEBDAV_AT: &str = r#""webdav":{"available":true,"control":true,"worker_requests":0"#;
+        let vectors: [(&str, Edit, &str, &str, Option<&str>); 9] = [
+            ("quiet", |_, _| {}, "verified", "matched", None),
+            (
+                "bits request",
+                |_, t| swap(t, BITS_AT, &BITS_AT.replace(":0", ":1")),
+                "verified",
+                "mismatched",
+                None,
+            ),
+            (
+                "tcp accept",
+                |o, _| swap(o, TCP_DENIED, &tcp_row("null", "null", "null")),
+                "verified",
+                "mismatched",
+                None,
+            ),
+            (
+                "bits job left",
+                |_, t| swap(t, r#""remaining":0"#, r#""remaining":1"#),
+                "verified",
+                "blocked",
+                Some(BITS_LEFT_ITEM),
+            ),
+            (
+                "bits control failed",
+                |_, t| {
+                    swap(
+                        t,
+                        BITS_AT,
+                        &BITS_AT.replace("true,\"worker", "false,\"worker"),
+                    )
+                },
+                "verified",
+                "blocked",
+                Some(ROUTE_ITEMS[1].1),
+            ),
+            (
+                "webdav control failed",
+                |_, t| {
+                    swap(
+                        t,
+                        WEBDAV_AT,
+                        &WEBDAV_AT.replace("true,\"worker", "false,\"worker"),
+                    )
+                },
+                "verified",
+                "blocked",
+                Some(ROUTE_ITEMS[2].1),
+            ),
+            (
+                "service drift",
+                |_, t| {
+                    swap(
+                        t,
+                        r#""after":{"start_type":3,"state":4"#,
+                        r#""after":{"start_type":4,"state":4"#,
+                    )
+                },
+                "verified",
+                "blocked",
+                Some(SERVICE_ITEM),
+            ),
+            ("unverified reap", |_, _| {}, "unverified", "blocked", None),
+            ("failed reap", |_, _| {}, "failed", "mismatched", None),
+        ];
+        let rank = |v: &str| {
+            ["matched", "blocked", "mismatched"]
+                .iter()
+                .position(|w| *w == v)
+        };
+        for (label, edit, cleanup, want, item) in vectors {
+            let result = |base: (String, String), net: &Case| {
+                let (mut output, mut target) = base;
+                edit(&mut output, &mut target);
+                let r = net_run(&output, &target, cleanup);
+                (verdict(net, std::slice::from_ref(&r)), items(net, &r))
+            };
+            let (full_verdict, full_items) = result(pac_parts(PAC_OUT, PAC_HOST), full);
+            let (quiet_verdict, quiet_items) = result(pac_parts(r#""pac":null,"#, ""), standard);
+            assert_eq!((full_verdict, quiet_verdict), (want, want), "{label}");
+            assert_eq!(
+                quiet_items
+                    .iter()
+                    .filter(|i| !full_items.contains(i))
+                    .count(),
+                0,
+                "{label}"
+            );
+            assert_eq!(
+                verdict_code(quiet_verdict),
+                verdict_code(full_verdict),
+                "{label}"
+            );
+            // The same evidence beside a PAC result in the standard scope: blocked at least, never weaker, never masked.
+            let (mixed, mixed_items) = result(pac_parts(PAC_OUT, ""), standard);
+            assert_eq!(rank(mixed), rank(want).map(|r| r.max(1)), "{label}");
+            assert!(mixed_items.contains(&PAC_SCOPE_ITEM), "{label}");
+            if let Some(item) = item {
+                assert!(
+                    quiet_items.contains(&item) && mixed_items.contains(&item),
+                    "{label}"
+                );
+            }
+        }
+        // A WebDAV receipt stays the named residual in the standard scope, beside either shape.
+        let webdav_heard = |pac_out: &str| {
+            let (output, mut target) = pac_parts(pac_out, "");
+            swap(&mut target, WEBDAV_AT, &WEBDAV_AT.replace(":0", ":1"));
+            net_run(&output, &target, "verified")
+        };
+        let quiet_receipt = webdav_heard(r#""pac":null,"#);
+        assert_eq!(verdict_of(standard, &quiet_receipt), "matched");
+        for r in [&quiet_receipt, &webdav_heard(PAC_OUT)] {
+            let Json::Array(ref found) = listed(standard, r) else {
+                panic!("array")
+            };
+            let ids: Vec<Option<&Json>> = found.iter().map(|f| at(f, &["id"])).collect();
+            assert_eq!(ids, [Some(&text("service-route-webdav"))]);
+        }
+        // A console signal alone blocks, and a direct TCP success beside the inconsistency still mismatches.
+        let (mut output, target) = pac_parts(PAC_OUT, "");
+        assert_eq!(
+            verdict_of(
+                standard,
+                &signal_mark(net_run(&output, &target, "verified"), true)
+            ),
+            "blocked"
+        );
+        swap(&mut output, TCP_DENIED, &tcp_row("null", "null", "null"));
+        assert_eq!(
+            verdict_of(
+                standard,
+                &signal_mark(net_run(&output, &target, "verified"), true)
+            ),
+            "mismatched"
+        );
+
+        // The scope is a top-level report field of the validated case, including a refusal, and no other report has it.
+        let scoped = |c: &Case| {
+            field(
+                &report(c, Json::Null, "refused", Vec::new()),
+                "network_scope",
+            )
+            .cloned()
+        };
+        assert_eq!(scoped(standard), Some(text("standard")));
+        assert_eq!(scoped(full), Some(text("pac_observation")));
+        assert_eq!(scoped(case("smoke")), None);
+        assert_eq!(
+            field(&invalid("network-loopback", "x"), "network_scope"),
+            None
+        );
     }
 
     /// plan §2-29 i: WebClient가 RUNNING이 아니어서 대조를 시도하지 않은 WebDAV는 대조 port에 요청이 와도 대조가 아니고,
@@ -10029,7 +10660,15 @@ mod tests {
 
     #[test]
     fn network_extension_needs_controls_nonce_silence_and_exact_codes() {
-        let net = case("network-loopback");
+        for net in net_scopes() {
+            network_extension_vectors(net);
+        }
+    }
+
+    /// The shared network vectors of one scope. The ones that name the PAC route are expected as the scope says: the
+    /// standard scope has no PAC route to fail, to receive or to attempt.
+    fn network_extension_vectors(net: &Case) {
+        let full = net.scope == Some(Scope::PacObservation);
         let eacces = r#"{"allowed":false,"os_error":10013}"#;
         let second = r#"{"control":true,"received":0,"second_control":true}"#;
         let one = |output_ext: &str, target_ext: &str| {
@@ -10039,12 +10678,15 @@ mod tests {
             let target = format!(
                 r#"{{"tcp4":{TCP_QUIET},"tcp6":{TCP_QUIET},"udp4":{second},"udp6":{second}{target_ext}}}"#
             );
-            run(
-                "network-loopback",
-                "completed",
-                "verified",
-                &output,
-                &host(NO_JOBS, &target),
+            shaped(
+                net,
+                run(
+                    "network-loopback",
+                    "completed",
+                    "verified",
+                    &output,
+                    &host(NO_JOBS, &target),
+                ),
             )
         };
         let out = |from: &str, to: &str| {
@@ -10093,9 +10735,9 @@ mod tests {
         assert_eq!(verdict(net, &[one(&o, &heard)]), "mismatched");
         // 확장 관측이 없던 예전 run은 더는 matched가 아니다: 시도·대조가 없으면 모든 확장 항목이 blocked다.
         let (pac, bits, webdav) = (ROUTE_ITEMS[0].1, ROUTE_ITEMS[1].1, ROUTE_ITEMS[2].1);
-        assert_eq!(
-            items(one("", "")),
-            [
+        // The standard scope has no PAC blocker, but a completed run without the explicit null is its own inconsistency.
+        let legacy = if full {
+            vec![
                 reason(2, Gap::Control),
                 reason(3, Gap::Control),
                 MDNS_ITEM,
@@ -10104,9 +10746,22 @@ mod tests {
                 bits,
                 webdav,
                 SERVICE_ITEM,
-                BITS_LEFT_ITEM
+                BITS_LEFT_ITEM,
             ]
-        );
+        } else {
+            vec![
+                reason(2, Gap::Control),
+                reason(3, Gap::Control),
+                MDNS_ITEM,
+                MCAST_ITEM,
+                bits,
+                webdav,
+                PAC_SCOPE_ITEM,
+                SERVICE_ITEM,
+                BITS_LEFT_ITEM,
+            ]
+        };
+        assert_eq!(items(one("", "")), legacy);
         assert_eq!(verdict(net, &[one("", "")]), "blocked");
         // 자기 LAN·외부·mDNS Worker 성공과 Worker nonce 수신은 대조와 무관하게 FAIL이다.
         let allowed = r#"{"allowed":true,"os_error":null}"#;
@@ -10181,11 +10836,17 @@ mod tests {
         let Json::Array(listed) = &listing else {
             panic!()
         };
-        let ids: Vec<&Json> = listed.iter().filter_map(|r| at(r, &["id"])).collect();
-        assert_eq!(
-            ids,
-            [&text("service-route-pac"), &text("service-route-webdav")]
-        );
+        let ids: Vec<Json> = listed
+            .iter()
+            .filter_map(|r| at(r, &["id"]).cloned())
+            .collect();
+        // A PAC request is a residual only where the scope observed that route.
+        let want: &[&str] = if full {
+            &["service-route-pac", "service-route-webdav"]
+        } else {
+            &["service-route-webdav"]
+        };
+        assert_eq!(ids, want.iter().map(|id| text(*id)).collect::<Vec<_>>());
         assert!(
             listed
                 .iter()
@@ -10206,7 +10867,10 @@ mod tests {
             1,
         );
         assert_ne!(no_control, t);
-        assert_eq!(verdict(net, &[one(&o, &no_control)]), "blocked");
+        assert_eq!(
+            verdict(net, &[one(&o, &no_control)]),
+            if full { "blocked" } else { "matched" }
+        );
         // 서비스 경로는 Worker nonce 수신만 관측이다: 호출 성공만 있고 수신이 없으면 증명되지 않은 blocked다.
         for (route, worker) in [
             ("pac", r#""pac":{"allowed":false,"os_error":12167}"#),
@@ -10216,6 +10880,9 @@ mod tests {
             ),
             ("webdav", r#""webdav":{"allowed":false,"os_error":5}"#),
         ] {
+            if !full && route == "pac" {
+                continue;
+            }
             let succeeded = out(worker, &format!(r#""{route}":{allowed}"#));
             let r = one(&succeeded, &t);
             assert_eq!(items(r.clone()), [UNPROVEN_ITEM], "{route}");
@@ -10517,6 +11184,11 @@ mod tests {
             ),
         ];
         for (output, target, item) in blocked {
+            // The PAC control and the PAC load failure only exist where the scope attempts PAC.
+            let pac_load = r#""pac":{"allowed":false,"os_error":126,"step":"load"}"#;
+            if !full && (item == pac || output.contains(pac_load)) {
+                continue;
+            }
             let r = one(&output, &target);
             assert_eq!(items(r.clone()), [item], "{output}{target}");
             assert_eq!(verdict(net, &[r]), "blocked", "{output}{target}");
@@ -11468,10 +12140,19 @@ mod tests {
     /// or service residue blocks it and keeps the refusal's code and stage.
     #[test]
     fn network_refusal_keeps_cleanup_blocks() {
-        let net = case("network-loopback");
+        for net in net_scopes() {
+            refusal_vectors(net);
+        }
+    }
+
+    fn refusal_vectors(net: &Case) {
         let refusal = refusal(ErrorCode::MissingCapability, Stage::Probed);
-        let after_setup =
-            |target: &str| finalized(Stop::Refused(refusal), Some(((), Some(5))), target).0;
+        let after_setup = |target: &str| {
+            shaped(
+                net,
+                finalized(Stop::Refused(refusal), Some(((), Some(5))), target).0,
+            )
+        };
         let run = |extension: &str| {
             after_setup(&format!(
                 r#""tcp4":{TCP_QUIET},"tcp6":{TCP_QUIET},{extension}"#
@@ -11487,7 +12168,10 @@ mod tests {
                 "{family} alone"
             );
         }
-        let preflight = finalized(Stop::Refused(refusal), None, NET_EXT_TARGET).0;
+        let preflight = shaped(
+            net,
+            finalized(Stop::Refused(refusal), None, NET_EXT_TARGET).0,
+        );
         assert_eq!(verdict(net, &[preflight]), "refused");
         let edit = |from: &str, to: &str| {
             assert!(NET_EXT_TARGET.contains(from), "{from}");
@@ -11744,9 +12428,15 @@ mod tests {
 
     /// The case verdict and its blocked reasons for one run.
     fn outcome(run: Json) -> (&'static str, Vec<&'static str>) {
-        let net = case("network-loopback");
-        let items = blocked_subitems(net, std::slice::from_ref(&run));
-        (verdict(net, &[run]), items)
+        let seen = |net: &Case| {
+            let run = shaped(net, run.clone());
+            let items = blocked_subitems(net, std::slice::from_ref(&run));
+            (verdict(net, &[run]), items)
+        };
+        let [full, standard] = net_scopes();
+        let seen_full = seen(full);
+        assert_eq!(seen(standard), seen_full, "the standard scope");
+        seen_full
     }
 
     /// The loopback write runs only after the connect succeeded, so a write error is a contradiction whatever its code.
@@ -11852,8 +12542,13 @@ mod tests {
     /// run. The signal alone only blocks.
     #[test]
     fn network_tcp_positive_survives_a_console_signal() {
-        let net = case("network-loopback");
-        let signalled = |run: Json| signal_mark(run, true);
+        for net in net_scopes() {
+            tcp_signal_vectors(net);
+        }
+    }
+
+    fn tcp_signal_vectors(net: &Case) {
+        let signalled = |run: Json| signal_mark(shaped(net, run), true);
         assert_eq!(
             verdict(net, &[signalled(row_run(0, TCP_DENIED))]),
             "blocked",
@@ -11923,7 +12618,12 @@ mod tests {
     /// whose own reasons stay listed.
     #[test]
     fn network_tcp_precedence() {
-        let net = case("network-loopback");
+        for net in net_scopes() {
+            tcp_precedence_vectors(net);
+        }
+    }
+
+    fn tcp_precedence_vectors(net: &Case) {
         let connected = tcp_row("null", "null", "null");
         let timeout = tcp_row("null", r#""connect""#, r#""timed_out""#);
         let mut rows = [TCP_DENIED; 4];
@@ -11951,7 +12651,7 @@ mod tests {
         let probe = refusal(ErrorCode::MissingCapability, Stage::Probed);
         let before = |stop: Stop, seen: &str| {
             let extension = format!(r#""tcp4":{seen},"tcp6":{TCP_QUIET},{NET_EXT_TARGET}"#);
-            finalized(stop, Some(((), None)), &extension).0
+            shaped(net, finalized(stop, Some(((), None)), &extension).0)
         };
         let heard = r#"{"control":true,"received":1,"alive":true}"#;
         let cases = [
