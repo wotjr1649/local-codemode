@@ -1,6 +1,7 @@
 //! An installed layout for the tests that start the built Gateway: a private root that is the state root and holds `bin\`
 //! with copies of the built Gateway and synth. The Gateway computes its state root from its own executable path, so
-//! no environment variable or build-kind check is needed, and no test reads or writes the real install or state.
+//! no environment variable or build-kind check is needed, and no test reads or writes the real install or state. A
+//! settings file registers the synth copy by its absolute path (p4-server-registry S13).
 #![allow(dead_code)]
 
 use std::fs;
@@ -50,10 +51,24 @@ impl Install {
         PathBuf::from(canon.to_str().unwrap().trim_start_matches(r"\\?\"))
     }
 
-    /// The Gateway copy with these arguments and a null stdin; the caller sets the other streams.
+    /// The absolute path of the synth copy in `bin`, as a registered `command`.
+    pub fn synth(&self) -> String {
+        self.canonical_root()
+            .join("bin")
+            .join(SYNTH_EXE)
+            .to_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    /// The Gateway copy with these arguments and a null stdin; the caller sets the other streams. The repository-key
+    /// variable of a `--host claude-code` start is absent unless the caller sets it.
     pub fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(self.gateway());
-        command.args(args).stdin(Stdio::null());
+        command
+            .args(args)
+            .env_remove("CLAUDE_PROJECT_DIR")
+            .stdin(Stdio::null());
         command
     }
 }

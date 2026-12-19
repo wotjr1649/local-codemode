@@ -1,19 +1,21 @@
 //! The `codemode-gateway` executable: `serve` (R3, R6) and `doctor` (R10).
 
+use std::ffi::OsString;
 use std::io::Write;
 use std::sync::Arc;
 
+use codemode_gateway::broker::Registration;
 use codemode_gateway::doctor::{self, Inputs};
-use codemode_gateway::downstream::{Launch, REVISIONS, SYNTH_EXE};
+use codemode_gateway::downstream::{Environment, Launch, REVISIONS};
 use codemode_gateway::guard::SessionEnd;
 use codemode_gateway::job::{self, SelfJob};
 use codemode_gateway::record::{self, JobResult, Record};
 use codemode_gateway::root::{install_dir_from_current_exe, state_root};
 use codemode_gateway::run::CoreLaunch;
 use codemode_gateway::server;
-use codemode_gateway::settings::Configuration;
+use codemode_gateway::settings::{self, Configuration, Host};
 use codemode_gateway::start::{
-    self, Command, HINT_VAR, HINT_WARNING, HintResult, Refusal, Selector, StartError,
+    self, Command, HINT_VAR, HINT_WARNING, HintResult, Refusal, StartError,
 };
 
 fn main() {
@@ -25,8 +27,8 @@ fn main() {
         .ok_or(StartError::Usage)
         .and_then(|a| start::parse_args(&a))
     {
-        Ok(a) if a.command == Command::Serve => serve(&a.selector),
-        Ok(a) => doctor(&a.selector),
+        Ok(a) if a.command == Command::Serve => serve(a.host),
+        Ok(a) => doctor(a.host),
         Err(e) => Err(e.into()),
     };
     let (code, line, deadline) = code.unwrap_or_else(|r: Refusal| (2, Some(r.line()), None));
@@ -47,19 +49,26 @@ fn main() {
 /// Exit code, an optional final stderr line and the shutdown's absolute end (when it had one).
 type Finish = (i32, Option<String>, Option<std::time::Instant>);
 
-fn serve(selector: &Selector) -> Result<Finish, Refusal> {
+/// The repository-key source of a start (S3), read once: `CLAUDE_PROJECT_DIR` for claude-code, the working directory
+/// for codex, nothing else.
+fn key_source(host: Option<Host>) -> Option<OsString> {
+    settings::key_source(
+        host,
+        |name| std::env::var_os(name),
+        || std::env::current_dir().ok().map(OsString::from),
+    )
+}
+
+fn serve(host: Option<Host>) -> Result<Finish, Refusal> {
     let install = install_dir_from_current_exe()?;
     let root = state_root(&install);
-    let settings = Configuration::select(&root, selector)?;
-    let name = selector.label();
-    let profile = *settings.profile(name)?;
-    let hint = start::enforce_hint(
-        profile.mode,
-        std::env::var(HINT_VAR).ok().as_deref(),
-        profile.host.is_some(),
-    )?;
+    let source = key_source(host);
+    let settings = Configuration::select(&root, host, source.as_deref())?;
+    let name = start::label(host);
+    let profile = settings.profile();
+    let hint = start::check_hint(profile.mode, std::env::var(HINT_VAR).ok().as_deref());
     if hint == HintResult::Contradiction {
-        // Only a version 3 start gets here: the contradiction is a warning, not a refusal (I8).
+        // The contradiction is a warning, not a refusal (I8).
         eprintln!("{HINT_WARNING}");
     }
     let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
@@ -75,14 +84,15 @@ fn serve(selector: &Selector) -> Result<Finish, Refusal> {
             std::io::stderr(),
         )
     });
-    let registration = settings.registration(name)?;
+    // The registry snapshot (S2, S4): every reference is read once here, before any stdio is read.
+    let registration = Registration::from(settings.registry(|name| std::env::var_os(name)));
     // Retention (I9): best effort, whether or not this process records, and never a reason to refuse the start.
     record::prune(&record::records_dir(&root));
-    let launch = if registration.learn() {
-        Launch::Learn
-    } else {
-        Launch::Exe(install.clone())
-    };
+    // Each registered server starts from its entry, with what the Gateway's own environment gives it (S5).
+    let launch = Launch::Registry(Environment::read(settings::repository_key(
+        host,
+        source.as_deref(),
+    )));
     let done = runtime.block_on(server::run_until(
         registration,
         name,
@@ -118,25 +128,21 @@ async fn console() {
     }
 }
 
-fn doctor(selector: &Selector) -> Result<Finish, Refusal> {
-    let name = selector.label();
+fn doctor(host: Option<Host>) -> Result<Finish, Refusal> {
+    let name = start::label(host);
     let install = install_dir_from_current_exe();
     let root = install.as_deref().map(state_root).map_err(|e| *e);
     let settings = root
         .as_deref()
         .map_err(|e| Refusal::from(*e))
-        .and_then(|root| Configuration::select(root, selector));
-    let profile = settings
+        .and_then(|root| Configuration::select(root, host, key_source(host).as_deref()));
+    let profile = settings.as_ref().ok().map(Configuration::profile);
+    let hint_value = std::env::var(HINT_VAR).ok();
+    // References are read only to count the unresolved ones (S12); nothing is connected or started.
+    let registry = settings
         .as_ref()
         .ok()
-        .and_then(|s| s.profile(name).ok().copied());
-    let hint_value = std::env::var(HINT_VAR).ok();
-    let synth = install
-        .as_deref()
-        .ok()
-        .map_or(doctor::SynthCheck::Missing, |d| {
-            doctor::check_synth(&d.join(SYNTH_EXE))
-        });
+        .map(|c| c.registry(|name| std::env::var_os(name)));
     let core = install
         .as_deref()
         .map_or(doctor::SynthCheck::Missing, doctor::check_core);
@@ -144,22 +150,18 @@ fn doctor(selector: &Selector) -> Result<Finish, Refusal> {
     let inputs = Inputs {
         root: root.as_deref().map_err(|e| *e),
         settings: settings.as_ref().map(|_| ()).map_err(Clone::clone),
-        host: match selector {
-            Selector::Host(host) => *host,
-            Selector::Profile(_) => None,
-        },
+        host,
         profile: profile.map(|p| (name, p)),
         hint: profile.map(|p| start::check_hint(p.mode, hint_value.as_deref())),
         job_probe: match job::probe() {
             Ok(()) => JobResult::Ok,
             Err(_) => JobResult::Failed,
         },
-        synth,
+        registry: registry.as_ref(),
         core,
         supported_revisions: &revisions,
     };
-    let exact = settings.as_ref().is_ok_and(|s| s.v2());
     let mut out = std::io::stdout().lock();
-    let _ = writeln!(out, "{}", doctor::build_for(&inputs, exact));
+    let _ = writeln!(out, "{}", doctor::build(&inputs));
     Ok((0, None, None))
 }

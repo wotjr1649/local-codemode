@@ -8,6 +8,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use codemode_gateway::start::StartError;
 use serde_json::{Value, json};
 
 #[path = "support/private_root.rs"]
@@ -194,7 +195,13 @@ fn serve_starts_from_a_plain_install_dir() {
             .to_str()
             .unwrap()
     );
-    assert_eq!(d["synth"], "present");
+    // No settings file: no registered server, and no `synth` or `profile` member (p4-server-registry S12).
+    assert_eq!(
+        (d["servers"].as_u64(), d["servers_unresolved"].as_u64()),
+        (Some(0), Some(0))
+    );
+    let members = d.as_object().unwrap();
+    assert!(!members.contains_key("synth") && !members.contains_key("profile"));
     // doctor creates nothing: only the record writer created records\.
     assert!(!install.settings_path().exists());
 }
@@ -228,7 +235,6 @@ fn parser_position(bytes: &[u8]) -> String {
 enum Setup {
     File(Vec<u8>),
     Directory,
-    Absent,
 }
 
 #[test]
@@ -237,6 +243,7 @@ fn each_invalid_file_gives_its_reason() {
     let v1 = format!(
         r#"{{"version":1,"profiles":{{"{CANARY}":{{"mode":"H","host":"codex","record":false}}}},"servers":[]}}"#
     );
+    let entry = |id: &str, entry: &str| format!(r#"{{"version":3,"servers":{{"{id}":{entry}}}}}"#);
     let big = vec![b' '; 65537];
     // (settings state, extra arguments, closed name, the reason after "settings invalid: ")
     let file = |bytes: Vec<u8>| Setup::File(bytes);
@@ -311,19 +318,65 @@ fn each_invalid_file_gives_its_reason() {
             file(v1.clone().into_bytes()),
             vec![],
             "SettingsInvalid",
-            "version 1 needs --profile at $.version".into(),
-        ),
-        (
-            file(br#"{"version":3}"#.to_vec()),
-            vec!["--profile", "canary-arg"],
-            "SettingsInvalid",
-            "version 3 does not accept --profile at $.version".into(),
+            "unsupported version at $.version".into(),
         ),
         (
             file(br#"{"version":2}"#.to_vec()),
-            vec!["--profile", "canary-arg"],
+            vec!["--host", "codex"],
             "SettingsInvalid",
-            "schema mismatch for version 2".into(),
+            "unsupported version at $.version".into(),
+        ),
+        // Registry rows (p4-server-registry S1): no ID, command, URL or value is printed.
+        (
+            file(entry(CANARY, r#"{"transport":"stdio","command":"srv"}"#).into_bytes()),
+            vec![],
+            "SettingsInvalid",
+            "unsupported value at $.servers.*".into(),
+        ),
+        (
+            file(
+                entry(
+                    "srv",
+                    &format!(r#"{{"transport":"stdio","command":"C:\\{CANARY}\\..\\x.exe"}}"#),
+                )
+                .into_bytes(),
+            ),
+            vec![],
+            "SettingsInvalid",
+            "unsupported value at $.servers.*.command".into(),
+        ),
+        (
+            file(
+                entry(
+                    "srv",
+                    &format!(r#"{{"transport":"http","url":"http://{CANARY}.example/mcp?k={CANARY}"}}"#),
+                )
+                .into_bytes(),
+            ),
+            vec!["--host", "claude-code"],
+            "SettingsInvalid",
+            "unsupported value at $.servers.*.url".into(),
+        ),
+        (
+            file(
+                entry(
+                    "srv",
+                    &format!(r#"{{"transport":"stdio","command":"srv","env":{{"{CANARY}-x":"{CANARY}"}}}}"#),
+                )
+                .into_bytes(),
+            ),
+            vec![],
+            "SettingsInvalid",
+            "unsupported value at $.servers.*.env.*".into(),
+        ),
+        (
+            file(
+                format!(r#"{{"version":3,"servers":{{"srv":{{"transport":"stdio","command":"srv"}}}},"repositories":{{"C:\\{CANARY}":{{"servers":{{"srv":{{"transport":"stdio","command":"srv"}}}}}}}}}}"#)
+                    .into_bytes(),
+            ),
+            vec!["--host", "codex"],
+            "SettingsDuplicate",
+            "duplicate member at $.repositories.*.servers.*".into(),
         ),
         // A directory at the path.
         (
@@ -332,20 +385,12 @@ fn each_invalid_file_gives_its_reason() {
             "SettingsUnreadable",
             "cannot read the file".into(),
         ),
-        // No file with --profile.
-        (
-            Setup::Absent,
-            vec!["--profile", "canary-arg"],
-            "SettingsInvalid",
-            "no file: --profile needs a version 1 or 2 file".into(),
-        ),
     ];
     for (i, (setup, extra, name, reason)) in cases.iter().enumerate() {
         let install = Install::new(&format!("install-invalid-{i}"));
         match setup {
             Setup::File(bytes) => install.write_settings(bytes),
             Setup::Directory => std::fs::create_dir(install.settings_path()).unwrap(),
-            Setup::Absent => {}
         }
         let mut args = vec!["serve"];
         args.extend(extra.iter().copied());
@@ -412,7 +457,7 @@ fn version_3_warns_and_observes() {
         (d["host"].as_str(), d["mode"].as_str()),
         (Some("codex"), Some("G"))
     );
-    assert!(d["profile"].is_null());
+    assert!(!d.as_object().unwrap().contains_key("profile"));
     assert_eq!(d["observation"]["status"], "observed");
     assert_eq!(d["observation"]["host"], "claude-code");
     // Without the variable there is no warning and no contradiction.
@@ -509,4 +554,90 @@ fn run_code_without_a_core_is_an_error() {
     assert_eq!(gw.recv()["id"], json!(4));
     assert_eq!(gw.end(), 0);
     assert_eq!(gw.stderr_text(), "");
+}
+
+/// p4-server-registry S9: `--profile` is the usage error for `serve` and `doctor`, whatever the file holds.
+#[test]
+fn profile_is_a_usage_error() {
+    let install = Install::new("install-profile");
+    install.write_settings(r#"{"version":3}"#);
+    for command in ["serve", "doctor"] {
+        for args in [
+            &["--profile", "canary-arg"][..],
+            &["--host", "codex", "--profile", "canary-arg"],
+        ] {
+            let mut full = vec![command];
+            full.extend_from_slice(args);
+            let (code, out, err) = run(&install, &full);
+            assert_eq!((code, out.as_str()), (Some(2), ""), "{full:?}");
+            assert_eq!(err.trim_end(), StartError::Usage.message(), "{full:?}");
+        }
+    }
+}
+
+/// p4-server-registry S4 at process level: a resolved reference, a literal value and a URL with a query reach no
+/// stdout, stderr, record or doctor line, and an unresolved reference makes only its own server unavailable.
+#[test]
+fn registry_never_prints_a_value() {
+    const REF: &str = "CANARY-REF-91c4";
+    const LITERAL: &str = "CANARY-LITERAL-91c4";
+    const QUERY: &str = "CANARY-QUERY-91c4";
+    let install = Install::new("install-secrets");
+    let settings = json!({"version": 3, "hosts": {"claude-code": {"mode": "H"}}, "servers": {
+        "synth": {"transport": "stdio", "command": install.synth(), "allow": ["echo"],
+            "env": {"SYNTH_TOKEN": {"env": "CM_TEST_SECRET_REF"}, "SYNTH_LITERAL": LITERAL}},
+        // Unresolved, so never dialed: the absent header reference makes it unavailable.
+        "remote": {"transport": "http", "url": format!("http://127.0.0.1:9/mcp?key={QUERY}"),
+            "headers": {"X-Key": {"env": "CM_TEST_SECRET_ABSENT"}}}}});
+    install.write_settings(settings.to_string());
+    let env = [("CM_TEST_SECRET_REF", REF)];
+    let mut out = Vec::new();
+    let mut gw = Gw::serve_with(&install, &["--host", "claude-code"], &env);
+    gw.initialize("claude-code");
+    gw.send(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}));
+    let list = gw.recv();
+    let names: Vec<&str> = list["result"]["tools"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{list}"))
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["synth__echo"], "{list}");
+    out.push(list.to_string());
+    gw.send(json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+        "params": {"name": "synth__echo", "arguments": {"a": 1}}}));
+    let echo = gw.recv();
+    assert_eq!(
+        echo["result"]["structuredContent"],
+        json!({"a": 1}),
+        "{echo}"
+    );
+    out.push(echo.to_string());
+    gw.send(json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+        "params": {"name": "remote__search", "arguments": {}}}));
+    let remote = gw.recv();
+    assert_eq!(
+        remote["result"]["structuredContent"]["codemode"]["error"], "ServerUnavailable",
+        "{remote}"
+    );
+    out.push(remote.to_string());
+    assert_eq!(gw.end(), 0);
+    out.push(gw.stderr_text());
+    let records: Vec<String> = std::fs::read_dir(install.root.join("records"))
+        .unwrap()
+        .map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap())
+        .collect();
+    assert_eq!(records.len(), 1);
+    out.extend(records);
+    let d = doctor_with(&install, &["--host", "claude-code"], &env);
+    assert_eq!(
+        (d["servers"].as_u64(), d["servers_unresolved"].as_u64()),
+        (Some(2), Some(1))
+    );
+    out.push(d.to_string());
+    for text in &out {
+        for canary in [REF, LITERAL, QUERY, "CM_TEST_SECRET", "X-Key", "127.0.0.1"] {
+            assert!(!text.contains(canary), "{canary} in {text}");
+        }
+    }
 }

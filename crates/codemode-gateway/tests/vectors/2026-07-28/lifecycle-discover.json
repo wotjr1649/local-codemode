@@ -1,6 +1,6 @@
 {
   "name": "lifecycle-discover",
-  "purpose": "2026-07-28 discover, per-request identity (absent, mismatching after an accepted one, malformed), unsupported, missing, null and absent request metadata, malformed list cursor, guard -32601 routes including ping.",
+  "purpose": "2026-07-28 discover, per-request identity not checked (absent, another client's name after an accepted one and malformed all proceed), unsupported, missing, null and absent request metadata, malformed list cursor, guard -32601 routes including ping.",
   "host_revision": "2026-07-28",
   "synth": {
     "kind": "normal"
@@ -404,17 +404,54 @@
       {
         "jsonrpc": "2.0",
         "id": 5,
-        "error": {
-          "code": -32602,
-          "message": "client identity does not match this Gateway profile"
+        "result": {
+          "resultType": "complete",
+          "content": [
+            {
+              "type": "text",
+              "text": "{\"x\":\"y\"}"
+            }
+          ],
+          "isError": false,
+          "structuredContent": {
+            "x": "y"
+          }
         }
       },
       {
         "jsonrpc": "2.0",
         "id": 6,
-        "error": {
-          "code": -32602,
-          "message": "client identity does not match this Gateway profile"
+        "result": {
+          "resultType": "complete",
+          "tools": [
+            {
+              "name": "synth__echo",
+              "description": "Returns the arguments as JSON text and as structuredContent.",
+              "inputSchema": {
+                "type": "object"
+              }
+            },
+            {
+              "name": "synth__notify-after",
+              "description": "Answers as echo, then sends count log notifications.",
+              "inputSchema": {
+                "type": "object",
+                "properties": {
+                  "count": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 64
+                  }
+                },
+                "required": [
+                  "count"
+                ],
+                "additionalProperties": false
+              }
+            }
+          ],
+          "ttlMs": 0,
+          "cacheScope": "private"
         }
       },
       {
@@ -507,8 +544,8 @@
     ],
     "no_response": [],
     "downstream_sends": {
-      "tools/list": 2,
-      "tools/call": 1,
+      "tools/list": 3,
+      "tools/call": 2,
       "notifications/cancelled": 0
     },
     "synth_starts": 1,

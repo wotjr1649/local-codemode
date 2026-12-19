@@ -1,6 +1,6 @@
 {
   "name": "g-display-and-closed",
-  "purpose": "G search and definition over a modern scripted peer: sanitized title and description (cut by Unicode characters), composed input_schema and array output_schema as application JSON, public TTL ignored; then a synth I/O violation latches the connection closed.",
+  "purpose": "G search and definition over a modern scripted peer: sanitized title and description (cut by Unicode characters), composed input_schema and array output_schema as application JSON, public TTL ignored; then a synth I/O violation latches the connection closed during a search, which leaves synth out and names it in the fixed line, as a later search does.",
   "host_revision": "2025-11-25",
   "synth": {
     "kind": "scripted",
@@ -381,17 +381,12 @@
           "content": [
             {
               "type": "text",
-              "text": "The tool server is unavailable."
+              "text": "{\"items\":[]}\nserver synth unavailable: ServerUnavailable"
             }
           ],
-          "isError": true,
+          "isError": false,
           "structuredContent": {
-            "codemode": {
-              "error": "ServerUnavailable"
-            }
-          },
-          "_meta": {
-            "io.github.wotjr1649.local-codemode/origin": "gateway"
+            "items": []
           }
         }
       },
@@ -402,17 +397,12 @@
           "content": [
             {
               "type": "text",
-              "text": "The tool server is unavailable."
+              "text": "{\"items\":[]}\nserver synth unavailable: ServerUnavailable"
             }
           ],
-          "isError": true,
+          "isError": false,
           "structuredContent": {
-            "codemode": {
-              "error": "ServerUnavailable"
-            }
-          },
-          "_meta": {
-            "io.github.wotjr1649.local-codemode/origin": "gateway"
+            "items": []
           }
         }
       }

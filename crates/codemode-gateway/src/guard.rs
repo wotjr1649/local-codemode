@@ -310,6 +310,12 @@ pub(crate) enum Trip {
 /// The whole replacement line (no delimiter) of a prepared success, built by the handler that prepared it.
 pub(crate) type Replace = Arc<dyn Fn(Trip) -> Vec<u8> + Send + Sync>;
 
+/// The connections a discovery result took its metadata from (p4-server-registry S8): the close of any of them before
+/// the result's first byte replaces the whole result ([`RequestBudget::trip_for`]). A connection the discovery did not
+/// list on, or one lost while its listing across servers still built the result, is not in it. Empty for a delivered
+/// tool reply.
+pub(crate) type Binding = Vec<std::sync::Weak<SynthState>>;
+
 /// One admission of a work request. Its `serial` is its own bounded identity: nothing queued for the Host is ever
 /// matched to a slot by the reusable Host id alone. It retires once, when both halves are settled.
 struct Slot {
@@ -331,11 +337,11 @@ struct Slot {
     replied: bool,
     /// The output half: the reply was written, suppressed or dropped, or none can still be committed.
     settled: bool,
-    request: Option<Arc<RequestReceive>>,
+    request: Option<Arc<RequestBudget>>,
     /// A prepared success a tools change or cap trip replaces before its first byte.
     replace: Option<Replace>,
-    /// The prepared success is metadata (discovery): a lost binding replaces it too.
-    discovery: bool,
+    /// The binding of a prepared discovery success: the close of any of its connections replaces it too.
+    binding: Binding,
     /// The first classified replacement, chosen once and kept for every later poll before the first byte.
     chosen: Option<Vec<u8>>,
 }
@@ -522,7 +528,7 @@ impl HostShared {
             && let Some(trip) = slot
                 .request
                 .as_ref()
-                .and_then(|r| r.trip_for(slot.discovery))
+                .and_then(|r| r.trip_for(&slot.binding))
         {
             slot.chosen = Some(replace(trip));
         }
@@ -556,7 +562,7 @@ impl HostShared {
 
     /// The request whose reply is still unpublished, once its handler's scope has ended: a tools change that arrives
     /// now still reaches it.
-    fn awaiting(&self) -> Option<Arc<RequestReceive>> {
+    fn awaiting(&self) -> Option<Arc<RequestBudget>> {
         let active = self.active.lock().unwrap();
         active
             .as_ref()
@@ -628,16 +634,17 @@ impl HostHandle {
         }
     }
 
-    /// Prepares the replacement of the active request's success: if a tools change or a cap trip is accepted before
-    /// the reply's first byte, `replace` builds the classified line that goes instead.
-    pub(crate) fn prepare_replacement(&self, id: &Value, replace: Replace, discovery: bool) {
+    /// Prepares the replacement of the active request's success: if a tools change or a cap trip is accepted, or a
+    /// connection of `binding` closes, before the reply's first byte, `replace` builds the classified line that goes
+    /// instead.
+    pub(crate) fn prepare_replacement(&self, id: &Value, replace: Replace, binding: Binding) {
         if let Some(slot) = self.shared.active.lock().unwrap().as_mut()
             && slot.sdk == *id
             && !slot.freed
             && !slot.replied
         {
             slot.replace = Some(replace);
-            slot.discovery = discovery;
+            slot.binding = binding;
         }
     }
 
@@ -931,7 +938,7 @@ async fn start(
         settled: false,
         request: None,
         replace: None,
-        discovery: false,
+        binding: Vec::new(),
         chosen: None,
     });
     let ok = write_line(to_rmcp, &wire).await.is_ok();
@@ -1409,14 +1416,15 @@ pub enum SynthClose {
     SynthRequest,
     OutsideWindow,
     OutsideQueue,
+    /// The peer ended or never started: its output ended, its start failed, or a remote `server/discover` got no
+    /// reply. A link closed this way may start again (S7).
     Exited,
     Negotiation,
     Shutdown,
     /// A write to synth did not finish by its deadline, or lost its owner after a prefix was handed off; a partly
     /// written line cannot be taken back.
     WriteStalled,
-    /// The remote transport latched the binding: a violation of its closed HTTP contract, or the failure of the one
-    /// `server/discover` (no later request is possible on a binding that never negotiated).
+    /// The remote transport latched the binding: a violation of its closed HTTP contract.
     Transport,
 }
 
@@ -1540,17 +1548,21 @@ pub(crate) enum EndCause {
     Stream,
 }
 
-/// One request's downstream accounting: its deadline, the messages sent for it, every byte received from synth for it
-/// and whether tools/list_changed arrived meanwhile.
+/// One request's downstream budget, shared by its scope on every link (p4-server-registry S7): the deadline, the
+/// messages sent for it and the bytes received for it on any link, the trip conditions, and the request's own standing
+/// (its Host admission, the loss of its authority, the run's first end). A send on any link spends from the same
+/// [`REQUEST_MESSAGES`] and the first link to trip trips the request. Every link's [`RequestReceive`] references it, and
+/// every link of a downstream decides under the one order gate held here, so a check and a charge on one link are
+/// ordered with every stop, receipt and trip on the others.
 #[derive(Debug)]
-pub struct RequestReceive {
+pub struct RequestBudget {
     pub(crate) order: Arc<Mutex<()>>,
     host: Option<std::sync::Weak<HostShared>>,
     pub bytes: AtomicU64,
     pub list_changed: AtomicBool,
     /// Narrowed only, never extended ([`Self::narrow`]).
     deadline: Mutex<Instant>,
-    /// Messages sent for this request at the send boundary, negotiation and cancellations included.
+    /// Messages sent for this request at the send boundary of every link, negotiation and cancellations included.
     messages: AtomicU32,
     /// Requests among them: the guard's evidence that a call reached send start.
     requests: AtomicU32,
@@ -1558,16 +1570,50 @@ pub struct RequestReceive {
     calls: AtomicU32,
     /// Messages held back for the cancellation of each tools/call of this request still in flight.
     reserved: AtomicU32,
-    /// Identifies this request's own downstream requests at the send boundary ([`SCOPE_KEY`]).
-    serial: u64,
+    /// The request's scopes were ended together ([`Self::end`]).
     ended: AtomicBool,
     /// The Host cancelled this request ([`SynthState::abandon`]).
     abandoned: AtomicBool,
     /// A message was withheld because [`REQUEST_MESSAGES`] were spent.
     over_budget: AtomicBool,
-    /// The writer refused a message that did not match its decision: no later send of this scope goes out.
+    /// A writer refused a message that did not match its decision: no later send of this request goes out.
     refused: AtomicBool,
     wake: Notify,
+    /// The relay call this request is serving and its receipt.
+    relay: Mutex<Option<(u64, Arc<Receipt>)>>,
+    /// When this request first lost the authority to keep its calls open (stop, Host cancel or end, a tools change, the
+    /// receive cap, the message budget, a refusal): recorded by the event itself, once, for every link.
+    lost: std::sync::OnceLock<Instant>,
+    /// The first event that ended this request's run (a Host cancel or end, or the run's own stop) and whether a run
+    /// byte had been handed off at that instant, both taken under the order gate. Once the event is accepted no
+    /// further byte is handed off, so the phase it saw is the run's phase for good.
+    first_end: std::sync::OnceLock<(Instant, bool, EndCause)>,
+    /// A byte of the run frame was handed off (or its progress is uncertain): set under the order gate by the run's
+    /// writer, in the same step as that progress.
+    handed: AtomicBool,
+    /// A remote transport met a raw size cap of its own ([`SynthState::remote_limit`]): counted like the receive cap.
+    remote_limit: AtomicBool,
+    /// This request's scope on each link it used: a request-wide event wakes each of their writers.
+    links: Mutex<Vec<std::sync::Weak<RequestReceive>>>,
+    /// Every link connection this request joined, kept after its scope there ended: only their close can lose a
+    /// binding its metadata came from ([`SynthState::close`]).
+    connections: Mutex<Vec<std::sync::Weak<SynthState>>>,
+    /// Moved with every wake of the links' writers: a request still waiting for a link to start looks again.
+    moved: watch::Sender<u64>,
+}
+
+/// One request's scope on one link: the single-use decision for its next work message on that connection, the receipt
+/// of the request most recently sent there and the remote transport's failures. It references the request-wide
+/// [`RequestBudget`] and dereferences to it.
+#[derive(Debug)]
+pub struct RequestReceive {
+    budget: Arc<RequestBudget>,
+    /// The link connection this scope belongs to.
+    state: std::sync::Weak<SynthState>,
+    /// Identifies this scope's own downstream requests at the link's send boundary ([`SCOPE_KEY`]).
+    serial: u64,
+    /// This scope ended on its link ([`SynthState::end_request`]).
+    ended: AtomicBool,
     /// The id of the request most recently sent in this scope, and the raw evidence of its reply.
     current: Mutex<Option<String>>,
     reply: Mutex<Option<Reply>>,
@@ -1575,31 +1621,23 @@ pub struct RequestReceive {
     pending: Mutex<Option<Pending>>,
     /// One past the highest operation serial issued for this scope (0: none): older serials are stale.
     issued: AtomicU64,
-    /// The relay call this scope is serving and its receipt.
-    relay: Mutex<Option<(u64, Arc<Receipt>)>>,
-    /// When this scope first lost the authority to keep its calls open (stop, Host cancel or end, a tools change, the
-    /// receive cap, the message budget, a refusal): recorded by the event itself, once.
-    lost: std::sync::OnceLock<Instant>,
-    /// The first event that ended this scope's run (a Host cancel or end, or the run's own stop) and whether a run
-    /// byte had been handed off at that instant, both taken under the order gate. Once the event is accepted no
-    /// further byte is handed off, so the phase it saw is the run's phase for good.
-    first_end: std::sync::OnceLock<(Instant, bool, EndCause)>,
-    /// A byte of the run frame was handed off (or its progress is uncertain): set under the order gate by the run's
-    /// writer, in the same step as that progress.
-    handed: AtomicBool,
-    /// The connection's writer wake: a transition of this scope reaches the writer directly.
+    /// The request's tools/call count when this scope's most recent call started (0: none): the link with the
+    /// highest one holds the request's most recent call.
+    last_call: AtomicU32,
+    /// The link's writer wake: a transition of this request reaches the writer directly.
     epoch: Arc<watch::Sender<u64>>,
-    /// The binding this scope's metadata was fetched under was closed: set by the close itself, under the order gate,
-    /// so it is ordered with a writer's first positive handoff of a discovery result. A state serves one connection
-    /// and its close latch is permanent, so the first close ends the binding of every scope begun on it, whether the
-    /// scope began before or after the lazy first start moved the generation (no allocation-time snapshot is compared).
-    pub(crate) binding_lost: AtomicBool,
     /// The remote transport ended a request of this scope with no reply (connect, handshake or I/O failure): set by
     /// [`SynthState::remote_failed`] and woken through `failed_wake`, never by the SDK.
     failed: AtomicBool,
     failed_wake: Notify,
-    /// The remote transport met a raw size cap of its own ([`SynthState::remote_limit`]): counted like the receive cap.
-    remote_limit: AtomicBool,
+}
+
+impl std::ops::Deref for RequestReceive {
+    type Target = RequestBudget;
+
+    fn deref(&self) -> &RequestBudget {
+        &self.budget
+    }
 }
 
 /// The guard's raw view of a complete reply to the current call, decided before any SDK decoding.
@@ -1611,7 +1649,69 @@ pub struct Reply {
     pub bytes: usize,
 }
 
-impl RequestReceive {
+impl RequestBudget {
+    fn new(
+        deadline: Instant,
+        order: Arc<Mutex<()>>,
+        host: Option<std::sync::Weak<HostShared>>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            order,
+            host,
+            bytes: AtomicU64::new(0),
+            list_changed: AtomicBool::new(false),
+            deadline: Mutex::new(deadline),
+            messages: AtomicU32::new(0),
+            requests: AtomicU32::new(0),
+            calls: AtomicU32::new(0),
+            reserved: AtomicU32::new(0),
+            ended: AtomicBool::new(false),
+            abandoned: AtomicBool::new(false),
+            over_budget: AtomicBool::new(false),
+            refused: AtomicBool::new(false),
+            wake: Notify::new(),
+            relay: Mutex::new(None),
+            lost: std::sync::OnceLock::new(),
+            first_end: std::sync::OnceLock::new(),
+            handed: AtomicBool::new(false),
+            remote_limit: AtomicBool::new(false),
+            links: Mutex::new(Vec::new()),
+            connections: Mutex::new(Vec::new()),
+            moved: watch::channel(0).0,
+        })
+    }
+
+    /// A request's budget bound to the Host's active admission, with the order gate held: with `ticket` only to the
+    /// admission it names (any other gets a budget born abandoned, so nothing it starts can be sent and it owns
+    /// nothing), without one to the active admission that has no request yet.
+    fn bound(
+        deadline: Instant,
+        order: &Arc<Mutex<()>>,
+        host: Option<std::sync::Weak<HostShared>>,
+        ticket: Option<u64>,
+    ) -> Arc<Self> {
+        let budget = Self::new(deadline, order.clone(), host);
+        if let Some(host) = budget.host.as_ref().and_then(std::sync::Weak::upgrade) {
+            let mut active = host.active.lock().unwrap();
+            match (ticket, active.as_mut()) {
+                (None, Some(slot)) if !slot.freed && slot.request.is_none() => {
+                    slot.request = Some(budget.clone());
+                }
+                (None, _) => {}
+                (Some(ticket), Some(slot))
+                    if slot.serial == ticket
+                        && !slot.freed
+                        && !slot.cancelled
+                        && slot.request.is_none() =>
+                {
+                    slot.request = Some(budget.clone());
+                }
+                (Some(_), _) => budget.abandoned.store(true, Ordering::Relaxed),
+            }
+        }
+        budget
+    }
+
     // A Host cancellation is authoritative at guard acceptance. An SDK watcher
     // need not have run yet. The pointer comparison binds this particular slot.
     pub(crate) fn owner_live(&self) -> bool {
@@ -1629,7 +1729,7 @@ impl RequestReceive {
     }
 
     /// The Host's ownership of this request alone: the session runs and this very slot is neither freed nor cancelled.
-    /// It does not read this scope's own retirement (a stop or an abandonment), which is a separate decision.
+    /// It does not read this request's own retirement (a stop or an abandonment), which is a separate decision.
     pub(crate) fn host_live(&self) -> bool {
         self.host.as_ref().is_none_or(|weak| {
             weak.upgrade().is_some_and(|host| {
@@ -1647,43 +1747,34 @@ impl RequestReceive {
         })
     }
 
-    fn new(deadline: Instant, serial: u64, state: &SynthState) -> Self {
-        Self {
-            order: state.order().clone(),
-            host: state.host.get().cloned(),
-            serial,
-            ended: AtomicBool::new(false),
-            abandoned: AtomicBool::new(false),
-            bytes: AtomicU64::new(0),
-            list_changed: AtomicBool::new(false),
-            deadline: Mutex::new(deadline),
-            messages: AtomicU32::new(0),
-            requests: AtomicU32::new(0),
-            calls: AtomicU32::new(0),
-            reserved: AtomicU32::new(0),
-            over_budget: AtomicBool::new(false),
-            refused: AtomicBool::new(false),
-            wake: Notify::new(),
-            current: Mutex::new(None),
-            reply: Mutex::new(None),
-            pending: Mutex::new(None),
-            issued: AtomicU64::new(0),
-            relay: Mutex::new(None),
-            lost: std::sync::OnceLock::new(),
-            first_end: std::sync::OnceLock::new(),
-            handed: AtomicBool::new(false),
-            epoch: state.epoch.clone(),
-            binding_lost: AtomicBool::new(false),
-            failed: AtomicBool::new(false),
-            failed_wake: Notify::new(),
-            remote_limit: AtomicBool::new(false),
-        }
+    /// The request's scopes ended together: nothing of it is sent or accepted any more.
+    pub(crate) fn end(&self) {
+        self.ended.store(true, Ordering::Release);
     }
 
-    /// Records, once, the instant of the event that made this scope's open calls owe a cancellation.
+    /// Whether this request joined the connection of `state`.
+    pub(crate) fn joined(&self, state: &SynthState) -> bool {
+        self.connections
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|joined| std::ptr::eq(joined.as_ptr(), state))
+    }
+
+    /// This request's scope on each link it used, as they stand.
+    fn scopes(&self) -> Vec<Arc<RequestReceive>> {
+        self.links
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .collect()
+    }
+
+    /// Records, once, the instant of the event that made this request's open calls owe a cancellation.
     pub(crate) fn stamp(&self, at: Instant) {
         if self.lost.set(at).is_ok() {
-            self.wake_writer();
+            self.wake_writers();
         }
     }
 
@@ -1726,9 +1817,18 @@ impl RequestReceive {
         self.handed.load(Ordering::Acquire)
     }
 
-    /// Wakes the connection's writer, which then rechecks every owner. Never blocks.
-    fn wake_writer(&self) {
-        self.epoch.send_modify(|v| *v = v.wrapping_add(1));
+    /// Wakes the writer of every link this request used, which then rechecks every owner, and a request still waiting
+    /// for a link to start. Never blocks.
+    pub(crate) fn wake_writers(&self) {
+        for scope in self.scopes() {
+            scope.epoch.send_modify(|v| *v = v.wrapping_add(1));
+        }
+        self.moved.send_modify(|v| *v = v.wrapping_add(1));
+    }
+
+    /// Moves with every [`Self::wake_writers`].
+    pub(crate) fn watch_moved(&self) -> watch::Receiver<u64> {
+        self.moved.subscribe()
     }
 
     pub fn deadline(&self) -> Instant {
@@ -1739,11 +1839,6 @@ impl RequestReceive {
     pub fn narrow(&self, deadline: Instant) {
         let mut d = self.deadline.lock().unwrap();
         *d = (*d).min(deadline);
-    }
-
-    /// The value of [`SCOPE_KEY`] that marks this request's downstream requests.
-    pub fn serial(&self) -> u64 {
-        self.serial
     }
 
     /// Messages sent for this request at the send boundary.
@@ -1774,7 +1869,7 @@ impl RequestReceive {
         self.over_budget.load(Ordering::Relaxed)
     }
 
-    /// The writer refused a message of this scope that did not match its decision.
+    /// A writer refused a message of this request that did not match its decision.
     pub fn refused(&self) -> bool {
         self.refused.load(Ordering::Relaxed)
     }
@@ -1793,26 +1888,9 @@ impl RequestReceive {
         }
     }
 
-    /// The reply of the request most recently sent in this scope, once a complete line with its id arrived.
-    pub fn reply(&self) -> Option<Reply> {
-        *self.reply.lock().unwrap()
-    }
-
     pub fn over_cap(&self) -> bool {
         self.bytes.load(Ordering::Relaxed) > REQUEST_RECEIVE_CAP
             || self.remote_limit.load(Ordering::Acquire)
-    }
-
-    /// The remote transport ended a request of this scope with no reply.
-    pub(crate) fn failed(&self) -> bool {
-        self.failed.load(Ordering::Acquire)
-    }
-
-    /// Resolves once the remote transport reports a request of this scope ended with no reply.
-    pub(crate) async fn wait_failed(&self) {
-        while !self.failed() {
-            self.failed_wake.notified().await;
-        }
     }
 
     pub fn tripped(&self) -> bool {
@@ -1834,10 +1912,14 @@ impl RequestReceive {
         }
     }
 
-    /// [`Self::trip`], and for a discovery result also the loss of the downstream binding it was prepared under.
-    pub(crate) fn trip_for(&self, discovery: bool) -> Option<Trip> {
+    /// [`Self::trip`], and for a discovery result also the loss of a connection of its `binding`: read under the order
+    /// gate with the first positive handoff, so a close (latched under the same gate) is ordered with it.
+    pub(crate) fn trip_for(&self, binding: &[std::sync::Weak<SynthState>]) -> Option<Trip> {
         self.trip().or_else(|| {
-            (discovery && self.binding_lost.load(Ordering::Acquire)).then_some(Trip::Unavailable)
+            binding
+                .iter()
+                .any(|state| state.upgrade().is_none_or(|state| state.closed().is_some()))
+                .then_some(Trip::Unavailable)
         })
     }
 
@@ -1864,7 +1946,7 @@ impl RequestReceive {
         }
     }
 
-    /// Makes `call` the relay call this scope serves: the next tools/call decision carries it, and the receipt
+    /// Makes `call` the relay call this request serves: the next tools/call decision carries it, and the receipt
     /// returned here becomes that call's receipt.
     pub(crate) fn bind_relay(&self, call: u64) -> Arc<Receipt> {
         let receipt = Arc::new(Receipt::default());
@@ -1876,23 +1958,117 @@ impl RequestReceive {
         self.relay.lock().unwrap().as_ref().map(|(call, _)| *call)
     }
 
-    /// Retires an unused decision (termination, a dropped future). Called under the order gate or with no gate
-    /// needed; never takes it.
-    pub(crate) fn retire(&self) {
-        self.pending.lock().unwrap().take();
+    /// The Host cancelled this request, or the relay retires it, under the order gate `held` proves: abandoned on
+    /// every link ([`SynthState::abandon`]), with the R8 `call_state` of the link that holds its most recent tool call
+    /// (`not_dispatched` with none). `None` when `held` is some other gate: nothing was done. The caller wakes the
+    /// writers ([`Self::wake_writers`]) once the gate is released.
+    pub(crate) fn abandon_ordered(&self, held: &Ordered<'_>) -> Option<&'static str> {
+        if !Arc::ptr_eq(held.gate, &self.order) {
+            return None;
+        }
+        self.abandoned.store(true, Ordering::Relaxed);
+        let mut latest = (0, crate::result::NOT_DISPATCHED);
+        for scope in self.scopes() {
+            if let Some(state) = scope.state.upgrade() {
+                let call_state = state.abandon_under_gate(&scope);
+                let last = scope.last_call.load(Ordering::Relaxed);
+                if last > latest.0 {
+                    latest = (last, call_state);
+                }
+            }
+        }
+        Some(latest.1)
     }
 
-    /// The run was stopped: no further message of this scope is sent or accepted, and its unused decision is
-    /// retired. Called by the stop request under the order gate; it stamps the loss at the stop and wakes the writer
-    /// itself, so nothing else has to notice it.
+    /// The run was stopped: no further message of this request is sent or accepted on any link, and the unused
+    /// decision of each of its scopes is retired. Called by the stop request under the order gate; it stamps the loss
+    /// at the stop and wakes every writer itself, so nothing else has to notice it.
     pub(crate) fn stop(&self, cause: EndCause) {
         let at = Instant::now();
         self.mark_end(at, cause);
         self.stamp(at);
         self.abandoned.store(true, Ordering::Release);
-        self.retire();
+        for scope in self.scopes() {
+            scope.retire();
+        }
         self.wake.notify_one();
-        self.wake_writer();
+        self.wake_writers();
+    }
+
+    /// The operation serial of an unused decision of this request on any link.
+    #[cfg(test)]
+    pub(crate) fn pending_op(&self) -> Option<u64> {
+        self.scopes().iter().find_map(|scope| scope.pending_op())
+    }
+}
+
+impl RequestReceive {
+    /// This request's scope on the link of `state`, registered with the budget so that its writer is woken.
+    fn new(budget: Arc<RequestBudget>, serial: u64, state: &Arc<SynthState>) -> Arc<Self> {
+        let receive = Arc::new(Self {
+            budget,
+            state: Arc::downgrade(state),
+            serial,
+            ended: AtomicBool::new(false),
+            current: Mutex::new(None),
+            reply: Mutex::new(None),
+            pending: Mutex::new(None),
+            issued: AtomicU64::new(0),
+            last_call: AtomicU32::new(0),
+            epoch: state.epoch.clone(),
+            failed: AtomicBool::new(false),
+            failed_wake: Notify::new(),
+        });
+        let mut links = receive.budget.links.lock().unwrap();
+        links.retain(|link| link.strong_count() > 0);
+        links.push(Arc::downgrade(&receive));
+        drop(links);
+        receive
+            .budget
+            .connections
+            .lock()
+            .unwrap()
+            .push(Arc::downgrade(state));
+        receive
+    }
+
+    /// The request-wide budget this scope references.
+    #[cfg(test)]
+    pub(crate) fn budget(&self) -> &Arc<RequestBudget> {
+        &self.budget
+    }
+
+    /// The request's authority, and this scope not ended on its link.
+    pub(crate) fn owner_live(&self) -> bool {
+        !self.ended.load(Ordering::Acquire) && self.budget.owner_live()
+    }
+
+    /// The value of [`SCOPE_KEY`] that marks this scope's downstream requests.
+    pub fn serial(&self) -> u64 {
+        self.serial
+    }
+
+    /// The reply of the request most recently sent in this scope, once a complete line with its id arrived.
+    pub fn reply(&self) -> Option<Reply> {
+        *self.reply.lock().unwrap()
+    }
+
+    /// The remote transport ended a request of this scope with no reply.
+    pub(crate) fn failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
+    }
+
+    /// Resolves once the remote transport reports a request of this scope ended with no reply.
+    pub(crate) async fn wait_failed(&self) {
+        while !self.failed() {
+            self.failed_wake.notified().await;
+        }
+    }
+
+    /// Retires an unused decision (termination, a dropped future). Called under the order gate or with no gate
+    /// needed; never takes it.
+    pub(crate) fn retire(&self) {
+        self.pending.lock().unwrap().take();
     }
 
     #[cfg(test)]
@@ -1991,11 +2167,43 @@ struct HostWake {
     end: watch::Receiver<Option<SessionEnd>>,
 }
 
-/// State shared by the synth guard and its owner; lives for the whole process.
+/// The order gate and the Host attachment that every link of one downstream shares (p4-server-registry S7): every
+/// link decides under the one gate, so a request's budget is checked and charged in one order on all of them.
+#[derive(Debug, Default)]
+pub(crate) struct Gate {
+    order: std::sync::OnceLock<Arc<Mutex<()>>>,
+    host: std::sync::OnceLock<std::sync::Weak<HostShared>>,
+}
+
+impl Gate {
+    pub(crate) fn order(&self) -> &Arc<Mutex<()>> {
+        self.order.get_or_init(Arc::default)
+    }
+
+    /// Binds the gate to the Host guard's order and session, once and before anything used the gate.
+    pub(crate) fn attach(&self, host: &HostHandle) -> bool {
+        self.order.set(host.shared.order.clone()).is_ok()
+            && self.host.set(Arc::downgrade(&host.shared)).is_ok()
+    }
+
+    /// A request's budget, bound under the gate to the Host's active admission ([`RequestBudget::bound`]).
+    pub(crate) fn begin(&self, deadline: Instant, ticket: Option<u64>) -> Arc<RequestBudget> {
+        let order = self.order();
+        let _gate = order.lock().unwrap();
+        RequestBudget::bound(deadline, order, self.host.get().cloned(), ticket)
+    }
+
+    /// A budget no Host admission owns: a link's background start (S7), charged to no request.
+    pub(crate) fn unbound(&self, deadline: Instant) -> Arc<RequestBudget> {
+        RequestBudget::new(deadline, self.order().clone(), None)
+    }
+}
+
+/// State shared by one link connection's guard and its owner: a restart of the link starts a fresh one.
 #[derive(Debug)]
 pub struct SynthState {
-    host: std::sync::OnceLock<std::sync::Weak<HostShared>>,
-    boundary: std::sync::OnceLock<Arc<Mutex<()>>>,
+    /// The order gate and Host attachment, shared with the downstream's other links.
+    gate: Arc<Gate>,
     host_wake: std::sync::OnceLock<HostWake>,
     exact: bool,
     /// A remote downstream: the transport, not the pipe write, reports send start ([`Self::remote_started`]).
@@ -2003,8 +2211,8 @@ pub struct SynthState {
     /// The Gateway's own state: every work message needs a matching decision. Only `Downstream` builds one; a
     /// state from [`Self::new`] guards pipes in tests that carry no policy.
     principal: Option<Principal>,
-    pub(crate) invalidated: AtomicBool,
-    pub sent: SendCounters,
+    /// Shared by every link of a downstream: the record counts the downstream as a whole.
+    pub sent: Arc<SendCounters>,
     pub late: AtomicU64,
     pub received_bytes: AtomicU64,
     /// Outside-request notifications in the guard's queue, not yet written into the pipe to rmcp.
@@ -2087,29 +2295,49 @@ impl TestHold {
 
 impl SynthState {
     pub fn new() -> Arc<Self> {
-        Self::build(false, None, false)
+        Self::build(false, None, false, Arc::default(), Arc::default())
     }
 
+    #[cfg(test)]
     pub(crate) fn for_policy(exact: bool, principal: Principal) -> Arc<Self> {
-        Self::build(exact, Some(principal), false)
+        Self::build(
+            exact,
+            Some(principal),
+            false,
+            Arc::default(),
+            Arc::default(),
+        )
     }
 
-    /// The state of a remote downstream (always an exact policy): its send start comes from the transport's own
-    /// report, because the line is written into the transport's pipe long before any byte is sent to the network.
-    pub(crate) fn for_remote(principal: Principal) -> Arc<Self> {
-        Self::build(true, Some(principal), true)
+    /// One link connection's state (always an exact policy), deciding under the downstream's shared `gate`, counting
+    /// into its shared `sent` and listening to the Host guard it is attached to, if any. A remote link's send start
+    /// comes from the transport's own report, because the line is written into the transport's pipe long before any
+    /// byte is sent to the network.
+    pub(crate) fn for_link(
+        remote: bool,
+        principal: Principal,
+        gate: Arc<Gate>,
+        sent: Arc<SendCounters>,
+    ) -> Arc<Self> {
+        let state = Self::build(true, Some(principal), remote, gate, sent);
+        state.listen();
+        state
     }
 
-    fn build(exact: bool, principal: Option<Principal>, remote: bool) -> Arc<Self> {
+    fn build(
+        exact: bool,
+        principal: Option<Principal>,
+        remote: bool,
+        gate: Arc<Gate>,
+        sent: Arc<SendCounters>,
+    ) -> Arc<Self> {
         Arc::new(Self {
-            host: Default::default(),
-            boundary: Default::default(),
+            gate,
             host_wake: Default::default(),
             exact,
             remote,
             principal,
-            invalidated: AtomicBool::new(false),
-            sent: SendCounters::default(),
+            sent,
             late: AtomicU64::new(0),
             received_bytes: AtomicU64::new(0),
             held_outside: AtomicUsize::new(0),
@@ -2130,26 +2358,35 @@ impl SynthState {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn attach(&self, host: &HostHandle) -> bool {
-        self.boundary.set(host.shared.order.clone()).is_ok()
-            && self.host.set(Arc::downgrade(&host.shared)).is_ok()
-            && self
-                .host_wake
-                .set(HostWake {
-                    revoked: host.shared.revoked.subscribe(),
-                    end: host.shared.end.subscribe(),
-                })
-                .is_ok()
+        self.gate.attach(host) && self.listen()
+    }
+
+    /// Subscribes the blocked writer's wake to the Host guard the gate is attached to, once.
+    pub(crate) fn listen(&self) -> bool {
+        self.gate
+            .host
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .is_some_and(|host| {
+                self.host_wake
+                    .set(HostWake {
+                        revoked: host.revoked.subscribe(),
+                        end: host.end.subscribe(),
+                    })
+                    .is_ok()
+            })
     }
 
     fn order(&self) -> &Arc<Mutex<()>> {
-        self.boundary.get_or_init(Arc::default)
+        self.gate.order()
     }
 
     /// The request whose reply the Host guard has not yet published, its scope already ended: a tools change that
     /// arrives now still invalidates that pending publication.
-    fn awaiting(&self) -> Option<Arc<RequestReceive>> {
-        self.host.get()?.upgrade()?.awaiting()
+    fn awaiting(&self) -> Option<Arc<RequestBudget>> {
+        self.gate.host.get()?.upgrade()?.awaiting()
     }
 
     /// Tells a blocked writer to recheck its owner's authority.
@@ -2175,14 +2412,9 @@ impl SynthState {
             first
         });
         if first {
-            // Every scope of this connection, and the request whose reply still awaits its first byte, lose the
-            // binding their metadata came from, in the close's own order.
-            for scope in self.scopes.lock().unwrap().values() {
-                scope.binding_lost.store(true, Ordering::Release);
-            }
-            if let Some(waiting) = self.awaiting() {
-                waiting.binding_lost.store(true, Ordering::Release);
-            }
+            // The latch itself, in the close's own order, is the loss of every unpublished discovery result whose
+            // binding holds this connection (RequestBudget::trip_for, p4-server-registry S8); a scope whose request
+            // here is unanswered fails that request instead.
             for (_, f) in self.in_flight.lock().unwrap().drain() {
                 if f.reserved {
                     f.owner.reserved.fetch_sub(1, Ordering::Relaxed);
@@ -2200,44 +2432,42 @@ impl SynthState {
     }
 
     /// Makes a request the active one, with its deadline, until [`Self::end_request`].
-    pub fn begin_request(&self, deadline: Instant) -> Arc<RequestReceive> {
-        let serial = self.serials.fetch_add(1, Ordering::Relaxed);
+    pub fn begin_request(self: &Arc<Self>, deadline: Instant) -> Arc<RequestReceive> {
         let _gate = self.order().lock().unwrap();
-        let receive = Arc::new(RequestReceive::new(deadline, serial, self));
-        if let Some(host) = self.host.get().and_then(|weak| weak.upgrade())
-            && let Some(slot) = host.active.lock().unwrap().as_mut()
-            && !slot.freed
-            && slot.request.is_none()
-        {
-            slot.request = Some(receive.clone());
-        }
-        self.scopes.lock().unwrap().insert(serial, receive.clone());
-        *self.request.lock().unwrap() = Some(receive.clone());
-        receive
+        let budget =
+            RequestBudget::bound(deadline, self.order(), self.gate.host.get().cloned(), None);
+        self.join_held(budget)
     }
 
     /// As [`Self::begin_request`] for the handler admitted under `ticket` (the Host guard's own entry ticket of
     /// that admission): the scope binds only to that very admission. A ticket that is not the active, uncancelled,
     /// unclaimed admission (a delayed callback, an async start that lost its admission) gets a scope that is born
     /// abandoned, so nothing it starts can be sent and it owns nothing.
-    pub fn begin_request_for(&self, deadline: Instant, ticket: u64) -> Arc<RequestReceive> {
-        let serial = self.serials.fetch_add(1, Ordering::Relaxed);
+    pub fn begin_request_for(
+        self: &Arc<Self>,
+        deadline: Instant,
+        ticket: u64,
+    ) -> Arc<RequestReceive> {
         let _gate = self.order().lock().unwrap();
-        let receive = Arc::new(RequestReceive::new(deadline, serial, self));
-        if let Some(host) = self.host.get().and_then(|weak| weak.upgrade()) {
-            let mut active = host.active.lock().unwrap();
-            match active.as_mut() {
-                Some(slot)
-                    if slot.serial == ticket
-                        && !slot.freed
-                        && !slot.cancelled
-                        && slot.request.is_none() =>
-                {
-                    slot.request = Some(receive.clone());
-                }
-                _ => receive.abandoned.store(true, Ordering::Relaxed),
-            }
-        }
+        let budget = RequestBudget::bound(
+            deadline,
+            self.order(),
+            self.gate.host.get().cloned(),
+            Some(ticket),
+        );
+        self.join_held(budget)
+    }
+
+    /// This connection's scope of the request that owns `budget` (S7), made the active one until
+    /// [`Self::end_request`]. Takes the order gate: call it with no gate held.
+    pub(crate) fn join(self: &Arc<Self>, budget: &Arc<RequestBudget>) -> Arc<RequestReceive> {
+        let _gate = self.order().lock().unwrap();
+        self.join_held(budget.clone())
+    }
+
+    fn join_held(self: &Arc<Self>, budget: Arc<RequestBudget>) -> Arc<RequestReceive> {
+        let serial = self.serials.fetch_add(1, Ordering::Relaxed);
+        let receive = RequestReceive::new(budget, serial, self);
         self.scopes.lock().unwrap().insert(serial, receive.clone());
         *self.request.lock().unwrap() = Some(receive.clone());
         receive
@@ -2249,6 +2479,7 @@ impl SynthState {
         {
             let _gate = self.order().lock().unwrap();
             receive.ended.store(true, Ordering::Release);
+            receive.budget.end();
             receive.retire();
             mark_owed(&mut self.in_flight.lock().unwrap(), receive);
             self.scopes.lock().unwrap().remove(&receive.serial);
@@ -2260,11 +2491,22 @@ impl SynthState {
         self.revoke();
     }
 
+    /// A link start's own scope stops being the active request once the start connected: the connection's later
+    /// messages are charged outside any request until a request joins. It stays the negotiator, so a startup line
+    /// the SDK queued last is still owned (S7: the start is charged to no request).
+    pub(crate) fn idle(&self, receive: &RequestReceive) {
+        let _gate = self.order().lock().unwrap();
+        let mut active = self.request.lock().unwrap();
+        if active.as_ref().is_some_and(|a| a.serial == receive.serial) {
+            *active = None;
+        }
+    }
+
     /// Marks `receive` abandoned by the Host's cancellation and returns its R8 `call_state`, decided in the same
     /// in_flight section as send start and reply acceptance: a call whose complete reply was accepted before is
     /// `response_received`, one sent and not yet answered `outcome_unknown`, and with no call sent `not_dispatched`.
     /// Its later downstream lines (except cancellations) are withheld and later replies discarded. Takes the order gate
-    /// itself: call it with no gate held (a caller that holds it uses [`Self::abandon_ordered`]).
+    /// itself: call it with no gate held (a caller that holds it uses [`RequestBudget::abandon_ordered`]).
     pub fn abandon(&self, receive: &RequestReceive) -> &'static str {
         let state = {
             let _gate = Ordered::take(self.order());
@@ -2274,23 +2516,12 @@ impl SynthState {
         state
     }
 
-    /// The same retirement for a caller that already holds this state's order gate, proven by `held`: it neither
-    /// takes the gate again (it is not reentrant) nor wakes the blocked writer; the caller wakes it
-    /// ([`Self::revoke`]) once the gate is released. `None` when `held` is some other gate: nothing was done.
-    pub(crate) fn abandon_ordered(
-        &self,
-        receive: &RequestReceive,
-        held: &Ordered<'_>,
-    ) -> Option<&'static str> {
-        Arc::ptr_eq(held.gate, self.order()).then(|| self.abandon_under_gate(receive))
-    }
-
     fn abandon_under_gate(&self, receive: &RequestReceive) -> &'static str {
         let mut flight = self.in_flight.lock().unwrap();
         receive.abandoned.store(true, Ordering::Relaxed);
         receive.retire();
         mark_owed(&mut flight, receive);
-        if receive.calls() == 0 {
+        if receive.last_call.load(Ordering::Relaxed) == 0 {
             crate::result::NOT_DISPATCHED
         } else if receive.reply().is_some() {
             crate::result::RESPONSE_RECEIVED
@@ -2327,13 +2558,14 @@ impl SynthState {
         }
     }
 
-    /// The id of a tools/call of `receive` still in flight, whose cancellation it owes after a deadline or limit.
-    pub fn owed_cancel(&self, receive: &RequestReceive) -> Option<Value> {
+    /// The id of a tools/call of the request owning `budget` still in flight on this connection, whose cancellation
+    /// it owes after a deadline or limit.
+    pub fn owed_cancel(&self, budget: &RequestBudget) -> Option<Value> {
         self.in_flight
             .lock()
             .unwrap()
             .iter()
-            .find(|(_, f)| f.reserved && f.owner.serial == receive.serial)
+            .find(|(_, f)| f.reserved && std::ptr::eq(Arc::as_ptr(&f.owner.budget), budget))
             .and_then(|(key, _)| serde_json::from_str(key).ok())
     }
 
@@ -2351,7 +2583,7 @@ impl SynthState {
     }
 
     /// Issues the single-use decision for `owner`'s next work message: the authorized `work` on the connection
-    /// generation the caller saw. It is refused for a dead, invalidated or tripped owner, a closed connection, or a
+    /// generation the caller saw. It is refused for a dead or tripped owner, a closed connection, or a
     /// generation that is no longer the current one. An unused earlier decision of the scope is retired.
     pub(crate) fn issue(
         &self,
@@ -2361,11 +2593,7 @@ impl SynthState {
     ) -> Option<(Arc<Receipt>, u64)> {
         let principal = self.principal?;
         let _gate = self.order().lock().unwrap();
-        if !owner.owner_live()
-            || owner.tripped()
-            || self.closed().is_some()
-            || self.invalidated.load(Ordering::Acquire)
-        {
+        if !owner.owner_live() || owner.tripped() || self.closed().is_some() {
             return None;
         }
         let relay = owner.relay.lock().unwrap().clone();
@@ -2646,7 +2874,8 @@ impl SynthState {
     fn mark_started(owner: &RequestReceive, call: bool, receipt: &Receipt) {
         owner.requests.fetch_add(1, Ordering::Relaxed);
         if call {
-            owner.calls.fetch_add(1, Ordering::Relaxed);
+            let calls = owner.calls.fetch_add(1, Ordering::Relaxed) + 1;
+            owner.last_call.store(calls, Ordering::Relaxed);
         }
         receipt.started.store(true, Ordering::Release);
     }
@@ -2714,7 +2943,6 @@ impl SynthState {
             tokio::select! {
                 _ = epoch.changed() => {}
                 _ = sleep_until(owner.deadline()) => {}
-                _ = owner.wait_tripped() => {}
                 _ = async {
                     match host.as_mut() {
                         Some(h) => {
@@ -3245,9 +3473,6 @@ async fn synth_inbound_lines<R: AsyncRead + Unpin>(
                 // Invalidation is ordered with the writer's decision and first poll.
                 let active = {
                     let _gate = state.order().lock().unwrap();
-                    if state.exact && list_changed {
-                        state.invalidated.store(true, Ordering::Release);
-                    }
                     let active = state.active();
                     if let Some(r) = &active {
                         r.charge(bytes);
@@ -3255,9 +3480,13 @@ async fn synth_inbound_lines<R: AsyncRead + Unpin>(
                             r.stamp(Instant::now());
                             r.list_changed.store(true, Ordering::Relaxed);
                         }
-                    } else if list_changed && let Some(r) = state.awaiting() {
-                        // Idle for new work, but a reply still waits for its first byte: only that publication is
-                        // invalidated. The notification itself is charged outside any request, as before.
+                    } else if list_changed
+                        && let Some(r) = state.awaiting()
+                        && r.joined(state)
+                    {
+                        // Idle for new work, but a reply that joined this connection still waits for its first byte:
+                        // only that publication is invalidated, never one that did not use this link (S8). The
+                        // notification itself is charged outside any request, as before.
                         r.stamp(Instant::now());
                         r.list_changed.store(true, Ordering::Relaxed);
                     }
@@ -3667,7 +3896,7 @@ mod tests {
     use tokio::io::{DuplexStream, duplex};
 
     use super::*;
-    use crate::settings::{Host, Mode};
+    use crate::settings::Mode;
 
     /// L-F1: the first end publishes its instant with its reason, under the order, whatever consumer or watcher has
     /// or has not run: the instant is the guard's acceptance, a later end changes neither, and nothing polled the
@@ -3857,13 +4086,7 @@ mod tests {
     /// The guard state with no connection yet (generation 0): a scope can begin on it, as before a lazy first
     /// acquisition starts the connection.
     fn cold_state(host: Option<&HostHandle>) -> Arc<SynthState> {
-        let state = SynthState::for_policy(
-            true,
-            Principal {
-                mode: Mode::H,
-                host: Some(Host::Codex),
-            },
-        );
+        let state = SynthState::for_policy(true, Principal { mode: Mode::H });
         if let Some(host) = host {
             assert!(state.attach(host));
         }
@@ -6236,8 +6459,8 @@ mod tests {
     }
 
     /// The handler's scope has ended and its prepared success waits for publication; `registered` is the
-    /// replacement a handler registers for a replaceable success (`Some(discovery)`), or none for a result that is
-    /// already final. `before` causes are accepted before the SDK completes the reply; the writer then holds the
+    /// replacement a handler registers for a replaceable success (`Some(discovery)`: a discovery's binding is the rig's
+    /// connection it listed on, a delivered tool reply has none), or none for a result that is already final. `before` causes are accepted before the SDK completes the reply; the writer then holds the
     /// queued line at byte zero, which is observed (a pending poll with nothing taken) before the function returns.
     async fn prepared(
         h: &mut HeldHost,
@@ -6247,12 +6470,17 @@ mod tests {
     ) {
         h.rig.state.end_request(owner);
         if let Some(discovery) = registered {
+            let binding = if discovery {
+                vec![Arc::downgrade(&h.rig.state)]
+            } else {
+                Vec::new()
+            };
             h.handle.prepare_replacement(
                 &json!(1),
                 Arc::new(|trip| {
                     format!(r#"{{"jsonrpc":"2.0","id":1,"classified":"{trip:?}"}}"#).into_bytes()
                 }),
-                discovery,
+                binding,
             );
         }
         for c in before {
@@ -6658,5 +6886,121 @@ mod tests {
             Some((false, false)),
             "a repeat of the finished use's completion ends nothing of the next"
         );
+    }
+
+    /// S11 D6: a trip while a remote request is in flight wakes the request's one trip waiter, whether it or the
+    /// transport's loss wait began first; the loss wait ends through the writer wake and never takes the trip's one
+    /// permit, which would leave the request waiting until its deadline.
+    #[tokio::test(start_paused = true)]
+    async fn d6_remote_lost_has_no_second_trip_waiter() {
+        /// Polls `wait` once, so it is waiting from this point on.
+        async fn enlist<F: Future<Output = ()> + Unpin>(wait: &mut F) {
+            std::future::poll_fn(|cx| {
+                assert!(Pin::new(&mut *wait).poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+        }
+        for lost_first in [true, false, true, false] {
+            let state = SynthState::for_link(
+                true,
+                Principal { mode: Mode::H },
+                Arc::default(),
+                Arc::default(),
+            );
+            let mut r = start_rig(state);
+            let owner = r.state.begin_request(far());
+            issue(&r, &owner, &synthetic());
+            put(&mut r, call_line(&owner, json!(1), &synthetic())).await;
+            settle().await;
+            assert!(
+                r.state.in_flight.lock().unwrap().contains_key("1"),
+                "{lost_first}: in flight"
+            );
+            let mut lost = Box::pin(r.state.remote_lost("1"));
+            let mut tripped = Box::pin(owner.wait_tripped());
+            if lost_first {
+                enlist(&mut lost).await;
+                enlist(&mut tripped).await;
+            } else {
+                enlist(&mut tripped).await;
+                enlist(&mut lost).await;
+            }
+            let changed = json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"});
+            r.synth_out.write_all(&line(changed)).await.unwrap();
+            assert!(
+                timeout(Duration::from_secs(1), &mut tripped).await.is_ok(),
+                "{lost_first}: the request's one waiter ends it, before its deadline"
+            );
+            assert!(
+                timeout(Duration::from_secs(1), &mut lost).await.is_ok(),
+                "{lost_first}: the loss wait ends through the writer wake"
+            );
+            assert!(owner.tripped() && owner.owner_live(), "{lost_first}");
+        }
+    }
+
+    /// S8 (review F7): a tools/list_changed from an idle link invalidates the Host's unpublished reply only when that
+    /// request joined the link. Links A and B share the gate and the waiting request joined only A: B's change leaves
+    /// it untouched, A's trips it as MetadataChanged, neither change closes its link, and a next request lists again
+    /// on A.
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_link_list_change_reaches_only_a_waiting_request_that_joined_it() {
+        let (mut host_in, guard_in) = duplex(1 << 20);
+        let (guard_out, _host_out) = duplex(1 << 20);
+        let guard = HostGuard::for_policy(guard_in, guard_out, quiet_answer(), true);
+        let gate = Arc::new(Gate::default());
+        assert!(gate.attach(&guard.handle));
+        let link = || {
+            start_rig(SynthState::for_link(
+                false,
+                Principal { mode: Mode::H },
+                gate.clone(),
+                Arc::default(),
+            ))
+        };
+        let (mut a, mut b) = (link(), link());
+        let list = line(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}));
+        host_in.write_all(&list).await.unwrap();
+        settle().await;
+        let waiting = gate.begin(far(), None);
+        assert!(waiting.owner_live(), "bound to the Host's request");
+        // The handler's scope used only A and ended: its reply awaits publication.
+        let on_a = a.state.join(&waiting);
+        a.state.end_request(&on_a);
+        let changed = line(json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}));
+        b.synth_out.write_all(&changed).await.unwrap();
+        settle().await;
+        // The binding of the reply it prepared: the one connection it listed on.
+        let binding = vec![Arc::downgrade(&a.state)];
+        assert_eq!(
+            waiting.trip_for(&binding),
+            None,
+            "B never served the request"
+        );
+        a.synth_out.write_all(&changed).await.unwrap();
+        settle().await;
+        assert_eq!(waiting.trip_for(&binding), Some(Trip::MetadataChanged));
+        assert_eq!(
+            (a.state.closed(), b.state.closed()),
+            (None, None),
+            "both links stay open"
+        );
+        // The next request lists again on the intact link A.
+        let next = gate.unbound(far());
+        let owner = a.state.join(&next);
+        let (receipt, op) = a
+            .state
+            .issue(&owner, list_work(), a.state.generation())
+            .expect("a decision");
+        a.adapter.push(&[Act::Take(ALL)]);
+        put(&mut a, list_line(owner.serial(), op, 7)).await;
+        settle().await;
+        assert_eq!(a.adapter.sent().len(), 1, "the list request is handed off");
+        let listed = line(json!({"jsonrpc": "2.0", "id": 7, "result": {"tools": []}}));
+        a.synth_out.write_all(&listed).await.unwrap();
+        settle().await;
+        assert!(receipt.reply().is_some(), "its reply is accepted");
+        assert_eq!(next.trip_for(&binding), None);
     }
 }

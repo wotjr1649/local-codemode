@@ -15,7 +15,7 @@ use codemode_gateway::job::{FakeJob, JobError, JobProvider, UncontainedJob};
 use codemode_gateway::record::{JobResult, Record, Revision};
 use codemode_gateway::run::{Core, CoreLaunch};
 use codemode_gateway::server::{Gateway, Sink, guard_answer};
-use codemode_gateway::settings::{Host, Mode, ServerEntry, Settings};
+use codemode_gateway::settings::Mode;
 use codemode_gateway::start::HintResult;
 use serde_json::{Value, json};
 use tokio::io::{
@@ -264,7 +264,7 @@ fn short(v: &Value) -> String {
 /// The scripted peer of README section 3; `done` counts, per method, the messages whose lines are all written, and
 /// `tasks` holds each peer task so the case can join it.
 fn scripted(on: Value, done: Arc<Mutex<HashMap<String, u64>>>, tasks: Tasks) -> Launch {
-    Launch::Pipes(Box::new(move || {
+    Launch::Pipes(Box::new(move |_: &str| {
         let (ours, theirs) = duplex(8 * MIB);
         let (on, done) = (on.clone(), done.clone());
         let task = tokio::spawn(async move {
@@ -385,6 +385,8 @@ fn scripted_core(scripts: Value, tasks: Tasks, problems: Arc<Mutex<Vec<String>>>
     }))
 }
 
+#[path = "support/common.rs"]
+mod common;
 #[path = "support/legacy.rs"]
 mod legacy;
 #[path = "support/synth.rs"]
@@ -527,12 +529,16 @@ async fn run_vector(rel: &'static str) {
     let done: Arc<Mutex<HashMap<String, u64>>> = Arc::default();
     let tasks: Tasks = Arc::default();
     let mut synth = None;
+    let mut command = None;
     let launch = match v["synth"]["kind"].as_str() {
         Some("scripted") => scripted(v["synth"]["on"].clone(), done.clone(), tasks.clone()),
         kind => {
             let s = Synth::new(&format!("gen-{}", rel.replace(['/', '.'], "-")));
             let launch = match kind {
-                Some("normal") => s.launch(),
+                Some("normal") => {
+                    command = Some(s.command());
+                    s.launch()
+                }
                 Some("legacy-only") => s.legacy_launch(),
                 k => panic!("synth {k:?}"),
             };
@@ -546,7 +552,7 @@ async fn run_vector(rel: &'static str) {
         None => CoreLaunch::unavailable(),
     };
     // The case runs as its own task so that synth is cleaned up and peer tasks stopped even when it panics.
-    let case = tokio::spawn(run_case(v, launch, core, done)).await;
+    let case = tokio::spawn(run_case(v, launch, core, done, command)).await;
     let peers: Vec<JoinHandle<()>> = tasks.lock().unwrap().drain(..).collect();
     let mut stuck = 0;
     for mut peer in peers {
@@ -612,12 +618,39 @@ impl Synth {
     }
 }
 
+/// The version 3 registration of a profile's `servers` (p4-server-registry S13): each a stdio entry with its `allow`,
+/// whose command is `command` (the synth copy's absolute path, for a synth the Gateway starts from its entry) or else
+/// the server ID, which only the in-memory seams start.
+fn registration(servers: &Value, command: Option<&str>) -> Registration {
+    common::registered(Value::Object(
+        servers
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| {
+                let id = s["server_id"].as_str().unwrap();
+                let allow: Vec<&str> = s["allow"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|a| a.as_str().unwrap())
+                    .collect();
+                (
+                    id.to_owned(),
+                    common::stdio(command.unwrap_or(id), Some(&allow)),
+                )
+            })
+            .collect(),
+    ))
+}
+
 /// The problems of the vector comparison, and whether the case is settled ([`case_settled`]).
 async fn run_case(
     v: Value,
     launch: Launch,
     core: CoreLaunch,
     done: Arc<Mutex<HashMap<String, u64>>>,
+    command: Option<String>,
 ) -> (Vec<String>, bool) {
     let profile = &v["profile"];
     let mode = match profile["mode"].as_str() {
@@ -625,46 +658,35 @@ async fn run_case(
         Some("H") => Mode::H,
         m => panic!("mode {m:?}"),
     };
-    let host = match profile["host"].as_str() {
-        Some("claude-code") => Host::ClaudeCode,
-        Some("codex") => Host::Codex,
-        h => panic!("host {h:?}"),
-    };
+    // The Host a case plays is in its messages: the principal is the mode alone (p4-server-registry S2).
+    assert!(
+        matches!(profile["host"].as_str(), Some("claude-code" | "codex")),
+        "host {}",
+        profile["host"]
+    );
     assert_eq!(profile["record"], false, "no record file is written");
-    let settings = Settings {
-        profiles: BTreeMap::new(),
-        servers: profile["servers"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|s| ServerEntry {
-                server_id: s["server_id"].as_str().unwrap().into(),
-                allow: s["allow"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|a| a.as_str().unwrap().into())
-                    .collect(),
-            })
-            .collect(),
-    };
-    let registration = Registration::from_settings(&settings);
-    let principal = Principal {
-        mode,
-        host: Some(host),
-    };
+    let registration = registration(&profile["servers"], command.as_deref());
+    let principal = Principal { mode };
     let job: Arc<dyn JobProvider + Send + Sync> = match v["conditions"]["job"].as_str() {
         None => Arc::new(FakeJob(Ok(()))),
         Some("fails") => Arc::new(FakeJob(Err(JobError::Create))),
         Some("child-membership-fails") => Arc::new(UncontainedJob),
         Some(c) => panic!("condition {c}"),
     };
+    // Links whose background start the serve task begins (p4-server-registry S7): none without a Job.
+    let startable = registration
+        .registry()
+        .servers()
+        .iter()
+        .filter(|s| s.allow.as_ref().is_none_or(|a| !a.is_empty()))
+        .count() as u64;
     let ds = Arc::new(Downstream::new(
         registration.clone(),
         principal,
         job,
         launch,
     ));
+    let startable = if ds.job_in_place() { startable } else { 0 };
     let job_result = if ds.job_in_place() {
         JobResult::Ok
     } else {
@@ -681,6 +703,12 @@ async fn run_case(
         gateway.serve(guard)
     });
     let mut problems = Vec::new();
+    // The first Host message follows the end of that background start (README section 3), so no search races it.
+    if !(until(|| ds.synth_starts() >= startable).await
+        && timeout(WAIT, ds.started()).await.is_ok())
+    {
+        problems.push(format!("the background start did not end within {WAIT:?}"));
+    }
 
     for step in v["host"].as_array().unwrap() {
         if let Some(after) = step["after"].as_str() {

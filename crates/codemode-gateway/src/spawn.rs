@@ -1,29 +1,35 @@
-//! R4 (m2-followups L3): the only place the Gateway creates a child process. Both children (the core and synth) are
-//! started with a raw `CreateProcessW` whose `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` names exactly their three standard
+//! R4 (m2-followups L3): the only place the Gateway creates a child process. Every child (the core and each registered
+//! stdio server, p4-server-registry S5) is started with a raw `CreateProcessW` whose `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` names exactly their three standard
 //! handles, created suspended, checked against the Job, and resumed only when the check passes.
 //!
 //! The shape follows `codemode-sandbox` `windows/launcher.rs` (the pipe ends, the handle list, the attribute list,
 //! the command line and its quoting, the creation mutex) and the child-side checks of `codemode-worker`
 //! `mitigation.rs`; the Gateway cannot import them, so it re-implements them with the `windows` crate it already has.
 //!
-//! One process-wide mutex covers a whole start (it is held across no `await`) and owns the two startup slots: a child
-//! whose exit could not be observed after a failed start stays in the slot of its kind until [`reap` sees its
-//! process object signaled.
+//! One process-wide mutex covers a whole start (it is held across no `await`) and owns the startup slots, the core's and
+//! one per registered server: a child whose exit could not be observed after a failed start stays in the slot of its
+//! kind until [`reap` sees its process object signaled. A server's child is also put, while suspended and after the
+//! Job check, in its own nested kill-on-close Job, whose one handle its [`Child`] holds (S5).
 #![allow(unsafe_code)]
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::OpenOptions;
 use std::io;
 use std::marker::PhantomData;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
 use tokio::process::{ChildStdin, ChildStdout};
 use windows::Win32::Foundation::{
     HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
+use windows::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+    SetInformationJobObject,
 };
 use windows::Win32::System::Threading::{
     CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
@@ -42,19 +48,42 @@ pub const CLEANUP_WAIT: Duration = Duration::from_secs(1);
 /// The exit-detection latency of [`Child::wait`].
 const POLL: Duration = Duration::from_millis(20);
 
-/// Which child a start is for; each kind has one startup slot.
+/// The registered servers' startup slots: one per effective server, at most 8 (S1, S5).
+pub const SERVERS: usize = 8;
+
+/// A registered server's startup slot: its position in ID order among the effective servers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Slot(u8);
+
+impl Slot {
+    /// The slot of the server at `position`, or None past the last one.
+    pub const fn new(position: usize) -> Option<Self> {
+        if position < SERVERS {
+            Some(Self(position as u8))
+        } else {
+            None
+        }
+    }
+}
+
+/// Which child a start is for; each kind has one startup slot, and no slot is shared between servers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Core,
-    Synth,
+    Server(Slot),
 }
 
-/// What to start. The environment is `SystemRoot` alone, or empty when it is `None`.
+/// What to start. The environment is `SystemRoot` (when `Some`) and `env`, written by [`env_block`]; for the core it
+/// is `SystemRoot` alone, or empty when that is `None`.
 pub struct Spec<'a> {
     pub exe: &'a Path,
     pub args: &'a [&'a str],
+    /// For a registered server, the directory of its resolved command ([`resolve`]), never the repository.
     pub cwd: &'a Path,
     pub system_root: Option<&'a OsStr>,
+    /// A registered server's variables after `SystemRoot` (S5): the [`default_env`] entries, then its declared ones; a
+    /// later name replaces an earlier one, compared case-insensitively. Empty for the core.
+    pub env: &'a [(&'a str, &'a OsStr)],
     pub kill_on_drop: bool,
 }
 
@@ -86,6 +115,9 @@ pub struct Child {
     /// The child's kind is still reserved for it (see [`Slots::core_leased`]): from a successful start until its exit
     /// is confirmed by [`Child::wait`] or it is deposited by [`retain`]. A drop with the reservation unspent is neither.
     lease: bool,
+    /// A server's own kill-on-close Job (S5), the only handle to it: closing it, with this owner, ends the child and
+    /// every descendant. None for the core.
+    job: Option<OwnedHandle>,
 }
 
 impl Child {
@@ -111,6 +143,12 @@ impl Child {
     /// Requests termination (exit code 1, like Tokio's); the request is not an observation and its error is ignored.
     pub fn start_kill(&mut self) {
         let _ = terminate_raw(self.raw_handle());
+    }
+
+    /// Closes a server's own Job (S5): the child and every descendant end with it. The process handle stays, so the
+    /// exit can still be observed.
+    pub fn close_job(&mut self) {
+        self.job.take();
     }
 
     /// The exit is confirmed (the process object is signaled): the only way besides [`retain`] that ends a reservation.
@@ -142,6 +180,7 @@ impl Drop for Child {
                             kill_on_drop: self.kill_on_drop,
                             proven: self.proven,
                             lease: false,
+                            job: self.job.take(),
                         });
                         held.core_leased = false;
                     }
@@ -229,11 +268,11 @@ impl Os for Real {
 
 // ------------------------------------------------------------------ the slots and the start
 
-/// The owner of an unreaped startup child, one fixed slot per kind (the Gateway has exactly these two kinds).
+/// The owner of an unreaped startup child, one fixed slot per kind: the core's and one per server slot.
 #[derive(Default)]
 struct Slots {
     core: Option<Child>,
-    synth: Option<Child>,
+    servers: [Option<Child>; SERVERS],
     /// A started core is supervised outside these slots. From the successful start (under this lock, before any later
     /// start can enter) until its exit is confirmed or it is deposited in `core`, this reservation refuses every other
     /// core start, so no moment leaves a possibly live core unowned. Never both set and `core` occupied.
@@ -244,7 +283,7 @@ impl Slots {
     fn of(&mut self, kind: Kind) -> &mut Option<Child> {
         match kind {
             Kind::Core => &mut self.core,
-            Kind::Synth => &mut self.synth,
+            Kind::Server(slot) => &mut self.servers[usize::from(slot.0)],
         }
     }
 
@@ -263,7 +302,7 @@ fn lock(slots: &Mutex<Slots>) -> MutexGuard<'_, Slots> {
 fn with_os<R>(f: impl FnOnce(&dyn Os, &Mutex<Slots>) -> R) -> R {
     static SLOTS: Mutex<Slots> = Mutex::new(Slots {
         core: None,
-        synth: None,
+        servers: [const { None }; SERVERS],
         core_leased: false,
     });
     f(&Real, &SLOTS)
@@ -276,7 +315,9 @@ thread_local!(static OS: std::cell::RefCell<Option<std::rc::Rc<dyn Os>>> = const
 // The slots are borrowed for the call only, so no allocation is leaked. A slot still occupied when its thread ends is
 // dropped there, which closes the handle but is not an observed exit: tests empty them with a real `reap`.
 #[cfg(test)]
-thread_local!(static SLOTS: Mutex<Slots> = const { Mutex::new(Slots { core: None, synth: None, core_leased: false }) });
+thread_local!(static SLOTS: Mutex<Slots> = const {
+    Mutex::new(Slots { core: None, servers: [const { None }; SERVERS], core_leased: false })
+});
 
 #[cfg(test)]
 fn with_os<R>(f: impl FnOnce(&dyn Os, &Mutex<Slots>) -> R) -> R {
@@ -368,7 +409,7 @@ pub(crate) fn start_bound(
     holds: impl FnOnce(RawHandle) -> bool,
     boundary: &Boundary<'_>,
 ) -> Result<Spawned, Failure> {
-    // A core is supervised outside the slots, so its kind stays reserved for it; synth is owned by its connection.
+    // A core is supervised outside the slots, so its kind stays reserved for it; a server's child is owned by its link.
     with_os(|os, slots| guarded_start(os, slots, kind, spec, holds, boundary, kind == Kind::Core))
 }
 
@@ -388,12 +429,12 @@ fn guarded_start(
     }
     let Slots {
         core,
-        synth,
+        servers,
         core_leased,
     } = &mut *held;
     let (slot, leased) = match kind {
         Kind::Core => (core, Some(core_leased)),
-        Kind::Synth => (synth, None),
+        Kind::Server(slot) => (&mut servers[usize::from(slot.0)], None),
     };
     let ends = std_ends().map_err(|_| Failure::Failed)?;
     let (process, thread) = boundary
@@ -411,6 +452,7 @@ fn guarded_start(
         ends: None,
         kill_on_drop: spec.kill_on_drop,
         proven: false,
+        job: None,
     };
     let StdEnds {
         stdin,
@@ -423,6 +465,10 @@ fn guarded_start(
         return Err(Failure::Job);
     }
     guard.proven = true;
+    // A server's child goes into its own Job while still suspended, after the self-Job check (S5).
+    if let Kind::Server(_) = kind {
+        guard.job = Some(nest(process_handle).map_err(|_| Failure::Job)?);
+    }
     boundary
         .enter(|| os.resume(thread_handle))
         .ok_or(Failure::Failed)?
@@ -444,6 +490,8 @@ struct Guard<'a> {
     ends: Option<(ChildStdin, ChildStdout)>,
     kill_on_drop: bool,
     proven: bool,
+    /// A server's own Job once its child is assigned to it; it goes with the process handle.
+    job: Option<OwnedHandle>,
 }
 
 impl Guard<'_> {
@@ -460,6 +508,7 @@ impl Guard<'_> {
                 kill_on_drop: self.kill_on_drop,
                 proven: true,
                 lease,
+                job: self.job.take(),
             },
             stdin,
             stdout,
@@ -483,6 +532,7 @@ impl Drop for Guard<'_> {
             kill_on_drop: self.kill_on_drop,
             proven: self.proven,
             lease: false,
+            job: self.job.take(),
         });
     }
 }
@@ -499,11 +549,11 @@ fn reap_with(os: &dyn Os, slots: &Mutex<Slots>, total: Duration) {
             Err(TryLockError::WouldBlock) => return,
         }
     };
-    let Slots { core, synth, .. } = &mut *held;
-    for child in [&mut *core, &mut *synth].into_iter().flatten() {
+    let Slots { core, servers, .. } = &mut *held;
+    for child in std::iter::once(&*core).chain(&*servers).flatten() {
         let _ = os.terminate(child.raw_handle());
     }
-    for slot in [core, synth] {
+    for slot in std::iter::once(core).chain(servers) {
         let left = deadline.saturating_duration_since(Instant::now());
         if slot
             .as_ref()
@@ -565,9 +615,9 @@ fn create(spec: &Spec<'_>, child: &[OwnedHandle; 3]) -> io::Result<(OwnedHandle,
         info.StartupInfo.hStdError,
     ] = handles;
     info.lpAttributeList = attributes.ptr();
-    let app = wide(spec.exe.as_os_str());
-    let mut command = command_line(spec.exe.as_os_str(), spec.args);
-    let env = env_block(spec.system_root);
+    let (app, mut command) = invocation(spec).ok_or(io::ErrorKind::InvalidInput)?;
+    let app = wide(app.as_os_str());
+    let env = env_block(spec.system_root, spec.env);
     let cwd = wide(spec.cwd.as_os_str());
     let mut pi = PROCESS_INFORMATION::default();
     // SAFETY: every string is a NUL-terminated local buffer and the attribute list and its value array outlive the
@@ -646,16 +696,212 @@ fn wide(s: &OsStr) -> Vec<u16> {
     s.encode_wide().chain(Some(0)).collect()
 }
 
-/// `SystemRoot=<value>` or an empty block, each ended by the block's double NUL.
-fn env_block(system_root: Option<&OsStr>) -> Vec<u16> {
-    match system_root {
-        Some(value) => "SystemRoot="
-            .encode_utf16()
-            .chain(value.encode_wide())
-            .chain([0, 0])
-            .collect(),
-        None => vec![0, 0],
+/// Puts a created, still suspended child in a new Job nested in the self-Job: kill-on-close, no breakaway, no name and
+/// no security attributes (so its one handle is not inheritable). The returned handle is the only one.
+fn nest(process: RawHandle) -> io::Result<OwnedHandle> {
+    // SAFETY: no security attributes and no name; a successful call returns a new handle nothing else owns, wrapped at
+    // once so every later failure closes it.
+    let job = unsafe { OwnedHandle::from_raw_handle(CreateJobObjectW(None, PCWSTR::null())?.0) };
+    let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    // SAFETY: the Job handle is open; info is a live JOBOBJECT_EXTENDED_LIMIT_INFORMATION and the length its size.
+    unsafe {
+        SetInformationJobObject(
+            HANDLE(job.as_raw_handle()),
+            JobObjectExtendedLimitInformation,
+            (&raw const info).cast(),
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+    }?;
+    // SAFETY: both handles are open for the call (the process handle is the guard's).
+    unsafe { AssignProcessToJobObject(HANDLE(job.as_raw_handle()), HANDLE(process)) }?;
+    Ok(job)
+}
+
+/// The fixed default list of S5: the variables a registered server inherits when the Gateway's environment has them.
+pub const DEFAULT_ENV: [&str; 18] = [
+    "APPDATA",
+    "COMSPEC",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "LOCALAPPDATA",
+    "PATH",
+    "PATHEXT",
+    "PROCESSOR_ARCHITECTURE",
+    "PROGRAMDATA",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "PROGRAMW6432",
+    "SYSTEMDRIVE",
+    "TEMP",
+    "TMP",
+    "USERNAME",
+    "USERPROFILE",
+    "WINDIR",
+];
+
+/// The [`DEFAULT_ENV`] variables present in the Gateway's environment, each read once through `var` (the caller reads
+/// them at start, S4); no other variable is read.
+pub fn default_env(var: impl Fn(&str) -> Option<OsString>) -> Vec<(&'static str, OsString)> {
+    DEFAULT_ENV
+        .iter()
+        .filter_map(|name| var(name).map(|value| (*name, value)))
+        .collect()
+}
+
+/// The environment block (S5): `SystemRoot=<value>` when it is `Some`, then `entries`, a later entry replacing an
+/// earlier one of the same name and an entry named `SystemRoot` dropped (the Gateway sets it), names compared
+/// case-insensitively; the whole block sorted by name case-insensitively, each variable NUL ended and the block ended
+/// by one more NUL (an empty block is two NULs).
+fn env_block(system_root: Option<&OsStr>, entries: &[(&str, &OsStr)]) -> Vec<u16> {
+    let mut vars: Vec<(&str, &OsStr)> = system_root
+        .map(|value| ("SystemRoot", value))
+        .into_iter()
+        .collect();
+    for &(name, value) in entries {
+        if name.eq_ignore_ascii_case("SystemRoot") {
+            continue;
+        }
+        match vars.iter_mut().find(|(n, _)| n.eq_ignore_ascii_case(name)) {
+            Some(var) => *var = (name, value),
+            None => vars.push((name, value)),
+        }
     }
+    let upper = |name: &str| {
+        name.bytes()
+            .map(|b| b.to_ascii_uppercase())
+            .collect::<Vec<_>>()
+    };
+    vars.sort_by_key(|(name, _)| upper(name));
+    let mut block = Vec::new();
+    for (name, value) in vars {
+        block.extend(name.encode_utf16());
+        block.push(u16::from(b'='));
+        block.extend(value.encode_wide());
+        block.push(0);
+    }
+    if block.is_empty() {
+        block.push(0);
+    }
+    block.push(0);
+    block
+}
+
+/// S5: a registered stdio server's executable, resolved once per start; the start's working directory is the result's
+/// directory. An absolute `command` is used as written (it need not exist yet). A bare name is searched in the absolute
+/// entries of `path` (the Gateway's `PATH`), in order, trying `.exe`, `.cmd` and `.bat` when the name has no extension
+/// and the name itself otherwise; a relative entry, one with a `..` component and one equal to or under `cwd`
+/// (the Gateway's working directory) or `repository` (the start's key) is skipped, and nothing else is searched. With
+/// no known working directory no bare name resolves. The leaf is not checked for links or reparse points: anything
+/// there that is not a directory is taken.
+pub fn resolve(
+    command: &str,
+    path: Option<&OsStr>,
+    cwd: Option<&Path>,
+    repository: Option<&Path>,
+) -> Option<PathBuf> {
+    let name = Path::new(command);
+    if name.is_absolute() {
+        return Some(name.to_owned());
+    }
+    if name.file_name() != Some(OsStr::new(command)) {
+        return None;
+    }
+    let cwd = cwd?;
+    let extensions: &[&str] = if name.extension().is_some() {
+        &[""]
+    } else {
+        &[".exe", ".cmd", ".bat"]
+    };
+    std::env::split_paths(path?)
+        .filter(|entry| {
+            entry.is_absolute()
+                && !entry
+                    .components()
+                    .any(|c| matches!(c, Component::CurDir | Component::ParentDir))
+                && !within(entry, cwd)
+                && !repository.is_some_and(|key| within(entry, key))
+        })
+        .find_map(|entry| {
+            extensions
+                .iter()
+                .map(|ext| entry.join(format!("{command}{ext}")))
+                .find(|candidate| std::fs::symlink_metadata(candidate).is_ok_and(|m| !m.is_dir()))
+        })
+}
+
+/// Whether `entry` is `base` or under it, by whole components compared ASCII case-insensitively, a `\\?\` disk or UNC
+/// prefix like its plain form. Nothing touches the file system (S3's compare).
+fn within(entry: &Path, base: &Path) -> bool {
+    let mut entry = entry.components();
+    base.components()
+        .all(|b| entry.next().is_some_and(|e| same(e, b)))
+}
+
+fn same(a: Component<'_>, b: Component<'_>) -> bool {
+    if let (Component::Prefix(x), Component::Prefix(y)) = (a, b) {
+        match (x.kind(), y.kind()) {
+            (
+                Prefix::Disk(c) | Prefix::VerbatimDisk(c),
+                Prefix::Disk(d) | Prefix::VerbatimDisk(d),
+            ) => {
+                return c.eq_ignore_ascii_case(&d);
+            }
+            (
+                Prefix::UNC(s, h) | Prefix::VerbatimUNC(s, h),
+                Prefix::UNC(t, i) | Prefix::VerbatimUNC(t, i),
+            ) => return s.eq_ignore_ascii_case(t) && h.eq_ignore_ascii_case(i),
+            _ => {}
+        }
+    }
+    a.as_os_str().eq_ignore_ascii_case(b.as_os_str())
+}
+
+/// The application name and the command line of a start (S5): a `.cmd` or `.bat` path (compared case-insensitively
+/// after the trailing dots and spaces Windows reads away) runs as `%SystemRoot%\System32\cmd.exe` with [`shim_line`]
+/// (None without an absolute `SystemRoot` or for a refused part); any other path runs directly, with [`command_line`].
+fn invocation(spec: &Spec<'_>) -> Option<(PathBuf, Vec<u16>)> {
+    let shim = spec.exe.file_name().is_some_and(|name| {
+        let name = name.to_string_lossy();
+        let name = name.trim_end_matches(['.', ' ']).to_ascii_lowercase();
+        name.ends_with(".cmd") || name.ends_with(".bat")
+    });
+    if shim {
+        let root = Path::new(spec.system_root?);
+        if !root.is_absolute() {
+            return None;
+        }
+        let line = shim_line(spec.exe.as_os_str(), spec.args)?;
+        return Some((root.join(r"System32\cmd.exe"), line));
+    }
+    Some((
+        spec.exe.to_owned(),
+        command_line(spec.exe.as_os_str(), spec.args),
+    ))
+}
+
+/// `cmd.exe /d /v:off /s /c ""<path>" "<arg>" ..."` (NUL ended), every part quoted; None when the path or an argument
+/// holds `"`, `%`, CR, LF or NUL, which cmd would read as syntax inside the quotes.
+fn shim_line(path: &OsStr, args: &[&str]) -> Option<Vec<u16>> {
+    let parts = std::iter::once(path.encode_wide().collect::<Vec<_>>())
+        .chain(args.iter().map(|arg| arg.encode_utf16().collect()));
+    let mut line: Vec<u16> = "cmd.exe /d /v:off /s /c \"".encode_utf16().collect();
+    for (i, part) in parts.enumerate() {
+        if part
+            .iter()
+            .any(|c| [b'"', b'%', b'\r', b'\n', 0].map(u16::from).contains(c))
+        {
+            return None;
+        }
+        if i > 0 {
+            line.push(u16::from(b' '));
+        }
+        line.push(u16::from(b'"'));
+        line.extend(part);
+        line.push(u16::from(b'"'));
+    }
+    line.extend([u16::from(b'"'), 0]);
+    Some(line)
 }
 
 /// `"exe" arg ...` (NUL ended): the path is always quoted, an argument by the MSVC rules.
@@ -1005,6 +1251,15 @@ mod tests {
     use super::testing::{Fake, Observe, cmd_exe};
     use super::*;
 
+    /// The first registered server's slot (the slot of the former second kind in the tests below).
+    const SERVER: Kind = Kind::Server(Slot::new(0).expect("eight server slots"));
+
+    /// Whether every slot, the core's and each server's, is empty.
+    fn all_empty(slots: &Mutex<Slots>) -> bool {
+        let held = lock(slots);
+        held.core.is_none() && held.servers.iter().all(Option::is_none)
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn loss_of_scope_before_resume_is_supervised() {
         let dir = private_root::PrivateRoot::new("scope");
@@ -1017,6 +1272,7 @@ mod tests {
             args: &["--list"],
             cwd: &dir,
             system_root: None,
+            env: &[],
             kill_on_drop: true,
         };
         for phase in 0..2 {
@@ -1026,7 +1282,7 @@ mod tests {
             impl Drop for Reap<'_> {
                 fn drop(&mut self) {
                     reap_with(&Real, self.0, Duration::from_secs(5));
-                    if occupied_in(self.0, Kind::Synth).is_some() && !std::thread::panicking() {
+                    if occupied_in(self.0, SERVER).is_some() && !std::thread::panicking() {
                         panic!("unconfirmed test child exit");
                     }
                 }
@@ -1041,7 +1297,7 @@ mod tests {
             let result = guarded_start(
                 &fake,
                 &slots,
-                Kind::Synth,
+                SERVER,
                 &spec,
                 |_| true,
                 &Boundary {
@@ -1057,7 +1313,7 @@ mod tests {
             if phase > 0 {
                 assert_eq!(fake.observed(), [CLEANUP_WAIT]);
                 assert!(fake.exited(0));
-                assert!(occupied_in(&slots, Kind::Synth).is_none());
+                assert!(occupied_in(&slots, SERVER).is_none());
                 assert_eq!(checks.get(), 2);
             } else {
                 // Refused at the creation boundary: no child exists.
@@ -1194,7 +1450,7 @@ mod tests {
             let mut evidence = true;
             {
                 let held = lock(self.slots);
-                for child in [&held.core, &held.synth].into_iter().flatten() {
+                for child in std::iter::once(&held.core).chain(&held.servers).flatten() {
                     match (self.duplicate)(&child.process) {
                         Ok(dup) => retained.push(dup),
                         Err(_) => evidence = false,
@@ -1207,8 +1463,7 @@ mod tests {
                 let _ = terminate_raw(dup.as_raw_handle());
             }
             let confirmed = !registration_pending()
-                && occupied_in(self.slots, Kind::Core).is_none()
-                && occupied_in(self.slots, Kind::Synth).is_none()
+                && all_empty(self.slots)
                 && retained
                     .iter()
                     .all(|dup| signaled(dup.as_raw_handle(), Duration::from_secs(5)));
@@ -1292,7 +1547,7 @@ mod tests {
             "the real process was independently observed to end"
         );
         assert!(
-            occupied_in(&slots, Kind::Core).is_none() && occupied_in(&slots, Kind::Synth).is_none(),
+            occupied_in(&slots, Kind::Core).is_none() && occupied_in(&slots, SERVER).is_none(),
             "and its slot is empty"
         );
         release_withheld();
@@ -1344,7 +1599,7 @@ mod tests {
         release_or_keep(Deleted(gone.clone()));
         assert!(!gone.load(Ordering::SeqCst), "kept, not deleted");
         assert!(
-            occupied_in(&slots, Kind::Core).is_none() && occupied_in(&slots, Kind::Synth).is_none(),
+            occupied_in(&slots, Kind::Core).is_none() && occupied_in(&slots, SERVER).is_none(),
             "the real reaper emptied the slots"
         );
         assert!(
@@ -1376,6 +1631,7 @@ mod tests {
             args: &args,
             cwd: marker,
             system_root: root.as_deref(),
+            env: &[],
             kill_on_drop: false,
         };
         start_with(os, slots, kind, &spec, |_| {
@@ -1402,6 +1658,7 @@ mod tests {
             args: &args,
             cwd: marker,
             system_root: root.as_deref(),
+            env: &[],
             kill_on_drop: false,
         };
         guarded_start(
@@ -1604,9 +1861,7 @@ mod tests {
     /// Empties both slots with the real termination and observation (the tests' own cleanup).
     fn reap_for_real(slots: &Mutex<Slots>) {
         reap_with(&Real, slots, Duration::from_secs(5));
-        assert!(
-            occupied_in(slots, Kind::Core).is_none() && occupied_in(slots, Kind::Synth).is_none()
-        );
+        assert!(all_empty(slots));
     }
 
     /// Each thread borrows its own slots (no real child needed): live borrows of overlapping scopes differ, and a
@@ -1620,7 +1875,7 @@ mod tests {
                 s.spawn(|| {
                     let first = addr();
                     assert_eq!(first, addr());
-                    assert!(occupied(Kind::Core).is_none() && occupied(Kind::Synth).is_none());
+                    assert!(occupied(Kind::Core).is_none() && occupied(SERVER).is_none());
                     first
                 })
                 .join()
@@ -1658,7 +1913,7 @@ mod tests {
 
     #[test]
     fn the_environment_block_is_system_root_only_or_empty() {
-        let block = |root: Option<&str>| env_block(root.map(OsStr::new));
+        let block = |root: Option<&str>| env_block(root.map(OsStr::new), &[]);
         assert_eq!(
             String::from_utf16(&block(Some(r"C:\Windows"))).unwrap(),
             "SystemRoot=C:\\Windows\0\0"
@@ -1754,14 +2009,14 @@ mod tests {
         let err = start_probe(
             &fake,
             &slots,
-            Kind::Synth,
+            SERVER,
             &second,
             true,
             &AtomicBool::new(false),
         )
         .err();
         assert_eq!(err, Some(Failure::Resume));
-        assert_eq!(occupied_in(&slots, Kind::Synth), Some(true), "proven");
+        assert_eq!(occupied_in(&slots, SERVER), Some(true), "proven");
         reap_for_real(&slots);
     }
 
@@ -1848,7 +2103,7 @@ mod tests {
             }));
         expect_injected(caught, "injected assertion failure");
         assert!(
-            occupied_in(&slots, Kind::Core).is_none() && occupied_in(&slots, Kind::Synth).is_none(),
+            occupied_in(&slots, Kind::Core).is_none() && occupied_in(&slots, SERVER).is_none(),
             "the slots are empty after the unwind"
         );
         assert!(
@@ -1875,6 +2130,7 @@ mod tests {
                     args: &["/d", "/q"],
                     cwd: exe.parent().unwrap(),
                     system_root: root.as_deref(),
+                    env: &[],
                     kill_on_drop: false,
                 };
                 // cmd reads its stdin, which stays open past the unwind, so it runs until it is ended.
@@ -1919,6 +2175,7 @@ mod tests {
                     args: &["/d", "/q"],
                     cwd: exe.parent().unwrap(),
                     system_root: root.as_deref(),
+                    env: &[],
                     kill_on_drop: false,
                 };
                 let spawned = start_with(&Real, &slots, Kind::Core, &spec, |_| true).unwrap();
@@ -1954,7 +2211,7 @@ mod tests {
             "the child was ended through the original handle, with its pipes still open"
         );
         assert!(
-            occupied_in(&slots, Kind::Core).is_none() && occupied_in(&slots, Kind::Synth).is_none(),
+            occupied_in(&slots, Kind::Core).is_none() && occupied_in(&slots, SERVER).is_none(),
             "no side effect in the slots"
         );
     }
@@ -1990,7 +2247,7 @@ mod tests {
             }));
         expect_injected(caught, "test child evidence unavailable");
         assert!(
-            occupied_in(&slots, Kind::Core).is_none() && occupied_in(&slots, Kind::Synth).is_none(),
+            occupied_in(&slots, Kind::Core).is_none() && occupied_in(&slots, SERVER).is_none(),
             "the real reaper still emptied the slots"
         );
         assert!(
@@ -2030,15 +2287,8 @@ mod tests {
             "no check ran: nothing was created"
         );
         assert_eq!((fake.wraps(), fake.terminates()), (wraps, terminates));
-        let mut synth = start_probe(
-            &Real,
-            &slots,
-            Kind::Synth,
-            &other,
-            true,
-            &AtomicBool::new(false),
-        )
-        .unwrap();
+        let mut synth =
+            start_probe(&Real, &slots, SERVER, &other, true, &AtomicBool::new(false)).unwrap();
         cleanup.watch(&synth.child);
         tokio::time::timeout(Duration::from_secs(10), synth.child.wait())
             .await
@@ -2085,7 +2335,7 @@ mod tests {
         let fake = Fake::new(Observe::Never);
         let probe = marker("reap");
         let _cleanup = Cleanup::new(&slots);
-        for kind in [Kind::Core, Kind::Synth] {
+        for kind in [Kind::Core, SERVER] {
             let outcome = start_probe(&fake, &slots, kind, &probe, false, &AtomicBool::new(false));
             assert_eq!(outcome.err(), Some(Failure::Job));
         }
@@ -2105,9 +2355,7 @@ mod tests {
             waits[1] < Duration::from_millis(100),
             "the second wait is the time left: {waits:?}"
         );
-        assert!(
-            occupied_in(&slots, Kind::Core).is_some() && occupied_in(&slots, Kind::Synth).is_some()
-        );
+        assert!(occupied_in(&slots, Kind::Core).is_some() && occupied_in(&slots, SERVER).is_some());
         reap_for_real(&slots);
     }
 
@@ -2122,6 +2370,7 @@ mod tests {
             args: &[],
             cwd: exe.parent().unwrap(),
             system_root: None,
+            env: &[],
             kill_on_drop: false,
         };
         let asked = AtomicBool::new(false);
@@ -2145,6 +2394,7 @@ mod tests {
             args: &["/d", "/q"],
             cwd: exe.parent().unwrap(),
             system_root: root.as_deref(),
+            env: &[],
             kill_on_drop,
         };
         let mut cleanup = Cleanup::new(&slots);
@@ -2173,5 +2423,410 @@ mod tests {
             signaled(dup.as_raw_handle(), Duration::from_secs(10)),
             "kill_on_drop ended the child"
         );
+    }
+
+    /// S5: the server environment is `SystemRoot`, the default-list variables the Gateway's environment has and the
+    /// declared entries: a declared name replaces a default one, a redeclared `SystemRoot` is dropped, nothing outside the
+    /// list is read or inherited, and the whole block is sorted by name case-insensitively (upper-case order, so
+    /// `APPDATA` before `A_B`).
+    #[test]
+    fn environment_block_is_sorted_default_plus_declared() {
+        // A synthetic Gateway environment, looked up case-insensitively as Windows does.
+        let gateway = [
+            ("APPDATA", r"C:\ad"),
+            ("Path", r"C:\bin"),
+            ("TEMP", r"C:\t"),
+            ("ProgramFiles(x86)", r"C:\pf86"),
+            ("windir", r"C:\W"),
+            ("OUTSIDE_VAR", "outside"),
+            ("SystemRoot", r"C:\W"),
+        ];
+        let looked = std::cell::RefCell::new(Vec::new());
+        let defaults = default_env(|name| {
+            looked.borrow_mut().push(name.to_owned());
+            gateway
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case(name))
+                .map(|(_, v)| OsString::from(v))
+        });
+        assert_eq!(*looked.borrow(), DEFAULT_ENV, "the fixed list, each once");
+        let names: Vec<_> = defaults.iter().map(|(n, _)| *n).collect();
+        assert_eq!(
+            names,
+            ["APPDATA", "PATH", "PROGRAMFILES(X86)", "TEMP", "WINDIR"]
+        );
+        let declared = [
+            ("path", r"D:\own"),
+            ("Zed", "z"),
+            ("A_B", "x"),
+            ("SYSTEMROOT", "redeclared"),
+        ];
+        let entries: Vec<(&str, &OsStr)> = defaults
+            .iter()
+            .map(|(n, v)| (*n, v.as_os_str()))
+            .chain(declared.iter().map(|(n, v)| (*n, OsStr::new(v))))
+            .collect();
+        let block = env_block(Some(OsStr::new(r"C:\W")), &entries);
+        assert_eq!(
+            String::from_utf16(&block).unwrap(),
+            "APPDATA=C:\\ad\0A_B=x\0path=D:\\own\0PROGRAMFILES(X86)=C:\\pf86\0SystemRoot=C:\\W\0\
+             TEMP=C:\\t\0WINDIR=C:\\W\0Zed=z\0\0"
+        );
+    }
+
+    /// S5: one startup slot per registered server beside the core's (eight, by position in ID order). An occupied slot
+    /// refuses only its own server's start, before anything is created; another server's start runs; the reaper
+    /// observes every occupied slot. Starts the fixed marker probe.
+    #[tokio::test]
+    async fn slots_are_per_server() {
+        assert!(Slot::new(SERVERS - 1).is_some() && Slot::new(SERVERS).is_none());
+        let last = Kind::Server(Slot::new(SERVERS - 1).unwrap());
+        let slots = Mutex::default();
+        let fake = Fake::new(Observe::Never);
+        let refused = marker("slot-refused");
+        let again = marker("slot-again");
+        let other = marker("slot-other");
+        let other_refused = marker("slot-other-refused");
+        let mut cleanup = Cleanup::new(&slots);
+        let first = start_probe(
+            &fake,
+            &slots,
+            SERVER,
+            &refused,
+            false,
+            &AtomicBool::new(false),
+        );
+        assert_eq!(first.err(), Some(Failure::Job));
+        assert_eq!(occupied_in(&slots, SERVER), Some(false));
+        let (wraps, terminates) = (fake.wraps(), fake.terminates());
+        let asked = AtomicBool::new(false);
+        let second = start_probe(&fake, &slots, SERVER, &again, true, &asked);
+        assert_eq!(second.err(), Some(Failure::Failed), "its own slot refuses");
+        assert!(!asked.load(Ordering::SeqCst), "nothing was created");
+        assert_eq!((fake.wraps(), fake.terminates()), (wraps, terminates));
+        assert!(!again.exists());
+        assert!(occupied_in(&slots, Kind::Core).is_none() && occupied_in(&slots, last).is_none());
+        let mut started =
+            start_probe(&Real, &slots, last, &other, true, &AtomicBool::new(false)).unwrap();
+        cleanup.watch(&started.child);
+        tokio::time::timeout(Duration::from_secs(10), started.child.wait())
+            .await
+            .expect("the probe exits")
+            .unwrap();
+        assert!(other.exists(), "another server's slot starts");
+        // Two occupied server slots: one reap requests and observes both against its one bound.
+        let outcome = start_probe(
+            &fake,
+            &slots,
+            last,
+            &other_refused,
+            false,
+            &AtomicBool::new(false),
+        );
+        assert_eq!(outcome.err(), Some(Failure::Job));
+        assert_eq!(
+            (occupied_in(&slots, SERVER), occupied_in(&slots, last)),
+            (Some(false), Some(false))
+        );
+        let real = Fake::new(Observe::Real);
+        reap_with(&real, &slots, Duration::from_secs(5));
+        assert_eq!((real.terminates(), real.observed().len()), (2, 2));
+        assert!(real.exited(0) && real.exited(1));
+        assert!(all_empty(&slots));
+    }
+
+    fn junction(link: &Path, target: &Path) {
+        let out = std::process::Command::new(cmd_exe())
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "junction creation failed");
+    }
+
+    /// S5: an absolute command is used as written; a bare name is found only in the absolute PATH entries outside the
+    /// working directory and the repository key, in entry order, trying .exe, .cmd and .bat (or the name itself when it
+    /// has an extension); a link leaf is taken; nothing else is searched.
+    #[test]
+    fn path_resolution_rows() {
+        let root = private_root::PrivateRoot::new("resolve");
+        let dir = |rel: &str| {
+            let d = root.join(rel);
+            std::fs::create_dir_all(&d).unwrap();
+            d
+        };
+        let touch = |d: &Path, name: &str| std::fs::write(d.join(name), b"").unwrap();
+        let (a, b, c) = (dir("a"), dir("b"), dir("c"));
+        let (cwd, cwd_bin) = (dir("cwd"), dir(r"cwd\bin"));
+        let (repo, repo_bin) = (dir("repo"), dir(r"repo\bin"));
+        for d in [&cwd, &cwd_bin, &repo, &repo_bin] {
+            touch(d, "tool.exe");
+        }
+        touch(&a, "tool.bat");
+        for name in ["tool.exe", "tool.cmd", "tool.bat"] {
+            touch(&b, name);
+        }
+        for name in ["only.bat", "only.cmd", "named.js"] {
+            touch(&c, name);
+        }
+        dir(r"c\folder.exe");
+        junction(&c.join("linked.exe"), &a);
+        let find = |command: &str, entries: &[OsString]| {
+            let path = std::env::join_paths(entries).unwrap();
+            resolve(command, Some(&path), Some(&cwd), Some(&repo))
+        };
+        let os = |p: &Path| p.as_os_str().to_owned();
+
+        // An absolute command, as written, without PATH, working directory or existence.
+        assert_eq!(
+            resolve(r"C:\nowhere\x.exe", None, None, None),
+            Some(PathBuf::from(r"C:\nowhere\x.exe"))
+        );
+        // Entry order first, then .exe, .cmd, .bat; a name with an extension is tried as it is.
+        assert_eq!(find("tool", &[os(&a), os(&b)]), Some(a.join("tool.bat")));
+        assert_eq!(find("tool", &[os(&b)]), Some(b.join("tool.exe")));
+        assert_eq!(find("only", &[os(&c)]), Some(c.join("only.cmd")));
+        assert_eq!(find("tool.bat", &[os(&b)]), Some(b.join("tool.bat")));
+        assert_eq!(find("named.js", &[os(&c)]), Some(c.join("named.js")));
+        assert_eq!(
+            find("named", &[os(&c)]),
+            None,
+            "no other extension is tried"
+        );
+        // The working directory and the repository key, equal or under, in other spellings, are skipped.
+        let skipped = [
+            OsString::from(cwd.to_str().unwrap().to_ascii_uppercase()),
+            OsString::from(format!(r"{}\", cwd_bin.display())),
+            os(&repo),
+            OsString::from(format!(r"\\?\{}", repo_bin.display())),
+        ];
+        assert_eq!(find("tool", &skipped), None);
+        let with_b: Vec<_> = skipped.iter().cloned().chain([os(&b)]).collect();
+        assert_eq!(find("tool", &with_b), Some(b.join("tool.exe")));
+        // A relative entry is skipped although the name exists under it from this test's working directory.
+        assert!(
+            Path::new(r"src\lib.rs").is_file(),
+            "the control file exists"
+        );
+        assert_eq!(find("lib.rs", &[OsString::from("src")]), None);
+        // An entry with a .. component is skipped.
+        assert_eq!(find("tool", &[os(&b.join(r"..\b"))]), None);
+        // Trailing dots and spaces are read away by Windows: such a name resolves as written (the load refuses it, S1).
+        for name in ["only.cmd.", "ONLY.BAT.."] {
+            assert_eq!(find(name, &[os(&c)]), Some(c.join(name)), "{name}");
+        }
+        assert_eq!(
+            resolve(r"C:\t\x.cmd ", None, None, None),
+            Some(PathBuf::from(r"C:\t\x.cmd "))
+        );
+        // A directory is not taken; a link leaf is (no link check on a registered command).
+        assert_eq!(find("folder.exe", &[os(&c)]), None);
+        assert_eq!(find("linked.exe", &[os(&c)]), Some(c.join("linked.exe")));
+        // Missing names, no PATH, no working directory, and names that are not bare.
+        assert_eq!(find("absent", &[os(&a), os(&b), os(&c)]), None);
+        let path = std::env::join_paths([os(&b)]).unwrap();
+        assert_eq!(resolve("tool", None, Some(&cwd), None), None);
+        assert_eq!(resolve("tool", Some(&path), None, None), None);
+        for name in [r"..\tool", r"b\tool", "C:tool", "..", "."] {
+            assert_eq!(
+                resolve(name, Some(&path), Some(&root), None),
+                None,
+                "{name}"
+            );
+        }
+    }
+
+    /// S5: a .cmd or .bat path runs as %SystemRoot%\System32\cmd.exe with the fixed line, every part quoted; a path or
+    /// argument holding a double quote, %, CR, LF or NUL is refused before anything is created, with zero resumes.
+    #[test]
+    fn cmd_shim_command_line() {
+        let text = |mut line: Vec<u16>| {
+            assert_eq!(line.pop(), Some(0));
+            String::from_utf16(&line).unwrap()
+        };
+        let line = |path: &str, args: &[&str]| shim_line(OsStr::new(path), args).map(text);
+        assert_eq!(
+            line(r"C:\p q\x.cmd", &["a b", "", "&|<>^!"]).as_deref(),
+            Some(r#"cmd.exe /d /v:off /s /c ""C:\p q\x.cmd" "a b" "" "&|<>^!"""#)
+        );
+        assert_eq!(
+            line(r"C:\x.bat", &[]).as_deref(),
+            Some(r#"cmd.exe /d /v:off /s /c ""C:\x.bat"""#)
+        );
+        for bad in ["\"", "%", "\r", "\n", "\0"] {
+            assert_eq!(line(r"C:\x.cmd", &[&format!("a{bad}b")]), None, "{bad:?}");
+            assert_eq!(line(&format!(r"C:\a{bad}\x.cmd"), &[]), None, "{bad:?}");
+        }
+        // The application is the Gateway's own cmd.exe; the extension compares case-insensitively.
+        let spec = |exe: &'static str, root: Option<&'static str>| Spec {
+            exe: Path::new(exe),
+            args: &["a"],
+            cwd: Path::new(r"C:\p"),
+            system_root: root.map(OsStr::new),
+            env: &[],
+            kill_on_drop: true,
+        };
+        let (app, cmd) = invocation(&spec(r"C:\p\X.CMD", Some(r"C:\Windows"))).unwrap();
+        assert_eq!(app, Path::new(r"C:\Windows\System32\cmd.exe"));
+        assert_eq!(text(cmd), r#"cmd.exe /d /v:off /s /c ""C:\p\X.CMD" "a"""#);
+        // Trailing dots and spaces, which Windows reads away, still make a .cmd or .bat path a shim.
+        for exe in [r"C:\p\x.cmd.", r"C:\p\X.BAT..", r"C:\t\x.cmd "] {
+            let (app, _) = invocation(&spec(exe, Some(r"C:\Windows"))).unwrap();
+            assert_eq!(app, Path::new(r"C:\Windows\System32\cmd.exe"), "{exe}");
+        }
+        assert!(invocation(&spec(r"C:\p\x.bat", None)).is_none());
+        assert!(invocation(&spec(r"C:\p\x.bat", Some("Windows"))).is_none());
+        let (app, direct) = invocation(&spec(r"C:\p\x.exe", None)).unwrap();
+        assert_eq!(app, Path::new(r"C:\p\x.exe"));
+        assert_eq!(text(direct), r#""C:\p\x.exe" a"#);
+        // A refused line creates nothing and resumes nothing.
+        let slots = Mutex::default();
+        let fake = Fake::new(Observe::Real);
+        let root = private_root::PrivateRoot::new("shim-refused");
+        let exe = root.join("x.cmd");
+        let system_root = std::env::var_os("SystemRoot");
+        let refused = Spec {
+            exe: &exe,
+            args: &["100%"],
+            cwd: &root,
+            system_root: system_root.as_deref(),
+            env: &[],
+            kill_on_drop: true,
+        };
+        let asked = AtomicBool::new(false);
+        let outcome = start_with(&fake, &slots, SERVER, &refused, |_| {
+            asked.store(true, Ordering::SeqCst);
+            true
+        });
+        assert_eq!(outcome.err(), Some(Failure::Failed));
+        assert!(!asked.load(Ordering::SeqCst));
+        assert_eq!(
+            (
+                fake.wraps(),
+                fake.resumes.load(Ordering::SeqCst),
+                fake.terminates()
+            ),
+            (0, 0, 0)
+        );
+        assert!(all_empty(&slots));
+    }
+
+    /// The process IDs a Job lists (at most 8).
+    fn job_members(job: &OwnedHandle) -> Vec<u32> {
+        use windows::Win32::System::JobObjects::{
+            JobObjectBasicProcessIdList, QueryInformationJobObject,
+        };
+        // The layout of JOBOBJECT_BASIC_PROCESS_ID_LIST with room for 8 IDs.
+        #[repr(C)]
+        struct List {
+            assigned: u32,
+            listed: u32,
+            ids: [usize; 8],
+        }
+        let mut list = List {
+            assigned: 0,
+            listed: 0,
+            ids: [0; 8],
+        };
+        // SAFETY: the Job handle is open; the buffer is a live local of the stated size and the documented layout.
+        unsafe {
+            QueryInformationJobObject(
+                Some(HANDLE(job.as_raw_handle())),
+                JobObjectBasicProcessIdList,
+                (&raw mut list).cast(),
+                size_of::<List>() as u32,
+                None,
+            )
+        }
+        .unwrap();
+        let listed = (list.listed as usize).min(list.ids.len());
+        list.ids[..listed].iter().map(|id| *id as u32).collect()
+    }
+
+    /// S5: a server's child is put in its own kill-on-close Job while suspended, after the Job check; closing that
+    /// Job's one handle (the link's close) ends the child and its grandchild, with the child's pipes still open and no
+    /// termination requested. Starts the fixed cmd probe, whose child is a second cmd reading the still-open stdin; both
+    /// are observed signaled through their own process handles.
+    #[test]
+    fn a_link_close_ends_the_grandchild() {
+        use windows::Win32::System::JobObjects::IsProcessInJob;
+        use windows::Win32::System::Threading::{
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        };
+        use windows::core::BOOL;
+
+        let slots = Mutex::default();
+        let exe = cmd_exe();
+        let root = std::env::var_os("SystemRoot");
+        let inner = format!("{} /d /q", exe.display());
+        let args = ["/d", "/q", "/s", "/c", inner.as_str()];
+        let mut cleanup = Cleanup::new(&slots);
+        let spec = Spec {
+            exe: &exe,
+            args: &args,
+            cwd: exe.parent().unwrap(),
+            system_root: root.as_deref(),
+            env: &[],
+            kill_on_drop: false,
+        };
+        let mut spawned = start_with(&Real, &slots, SERVER, &spec, |_| true).unwrap();
+        cleanup.watch(&spawned.child);
+        let job = spawned
+            .child
+            .job
+            .take()
+            .expect("a server child has its own Job");
+        let until = Instant::now() + Duration::from_secs(10);
+        let ids = loop {
+            let ids = job_members(&job);
+            if ids.len() >= 2 || Instant::now() >= until {
+                break ids;
+            }
+            std::thread::sleep(POLL);
+        };
+        assert_eq!(ids.len(), 2, "the child and its grandchild are in the Job");
+        let members: Vec<OwnedHandle> = ids
+            .iter()
+            .map(|id| {
+                // SAFETY: a fresh handle with query and synchronize rights only, owned at once.
+                let handle = unsafe {
+                    OpenProcess(
+                        PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                        false,
+                        *id,
+                    )
+                }
+                .unwrap();
+                // SAFETY: the successful call returned a handle nothing else owns.
+                unsafe { OwnedHandle::from_raw_handle(handle.0) }
+            })
+            .collect();
+        for member in &members {
+            let mut held = BOOL::default();
+            // SAFETY: both handles are open for the call and held is a valid out pointer.
+            unsafe {
+                IsProcessInJob(
+                    HANDLE(member.as_raw_handle()),
+                    Some(HANDLE(job.as_raw_handle())),
+                    &mut held,
+                )
+            }
+            .unwrap();
+            assert!(held.as_bool(), "the opened process is the Job's member");
+            assert!(!signaled(
+                member.as_raw_handle(),
+                Duration::from_millis(100)
+            ));
+        }
+        drop(job);
+        for member in &members {
+            assert!(
+                signaled(member.as_raw_handle(), Duration::from_secs(5)),
+                "closing the link's Job ended the process"
+            );
+        }
+        assert!(signaled(spawned.child.raw_handle(), Duration::ZERO));
+        drop(spawned);
     }
 }

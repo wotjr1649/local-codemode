@@ -1,6 +1,6 @@
 //! m2-run-code AC-12, AC-13 Native (spec R14, R15; p2-core-install K12): the Gateway that Cargo built for this test,
 //! copied into a private `Install` (`<root>\bin`, `<root>` the state root) with the Release core and Worker beside it
-//! and the Install's synthetic version 1 settings, relays to that core. Ignored: run only after this PC's support conditions are
+//! and the Install's synthetic version 3 settings, relays to that core. Ignored: run only after this PC's support conditions are
 //! rechecked (`doctor`) and the smoke Worker ran, one test at a time with --exact.
 
 use std::collections::BTreeSet;
@@ -46,16 +46,19 @@ fn built(name: &str) -> PathBuf {
     path
 }
 
-/// The Install's own synthetic settings: version 3 grants no synth tool before P4, and the R1 table of gateway §11.1
-/// needs these five. `record: true` gives the g-slow check its record.
-const PROFILE: &str = "native-g";
-const SETTINGS: &str = r#"{"version":1,"profiles":{"native-g":{"mode":"G","host":"claude-code","record":true}},"servers":[{"server_id":"synth","allow":["echo","blocks","fail","rpc-error","slow"]}]}"#;
+/// The `--host` value of every start here and its record label.
+const HOST: &str = "claude-code";
 
 /// An `Install` (the Gateway and synth copied by the helper) with the Release core and Worker copied beside them and
-/// the synthetic version 1 settings written. The core and the Worker derive their state root from this directory.
+/// the Install's own synthetic settings written: mode G for claude-code, the synth copy registered by its absolute path
+/// with the five tools the R1 table of gateway §11.1 needs (p4-server-registry S13), and `record: true`, which gives
+/// the g-slow check its record. The core and the Worker derive their state root from this directory.
 fn native(case: &str) -> Install {
     let install = Install::new(case);
-    install.write_settings(SETTINGS);
+    let settings = json!({"version": 3, "hosts": {HOST: {"mode": "G"}}, "record": true,
+        "servers": {"synth": {"transport": "stdio", "command": install.synth(),
+            "allow": ["echo", "blocks", "fail", "rpc-error", "slow"]}}});
+    install.write_settings(settings.to_string());
     std::fs::copy(built(CORE_EXE), core_path(&install.bin)).unwrap();
     std::fs::copy(built(WORKER_EXE), install.bin.join(WORKER_EXE)).unwrap();
     install
@@ -107,8 +110,9 @@ impl Gw {
 
     fn start_with(exe: &Path, capture: bool) -> Self {
         let mut child = Command::new(exe)
-            .args(["serve", "--profile", PROFILE])
+            .args(["serve", "--host", HOST])
             .env_remove(HINT_VAR)
+            .env_remove("CLAUDE_PROJECT_DIR")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(if capture {
@@ -213,7 +217,7 @@ fn codemode(result: &Value) -> &Value {
     &result["structuredContent"]["codemode"]
 }
 
-/// A Gateway started from the install's own copy, on the Install's synthetic version 1 settings.
+/// A Gateway started from the install's own copy, on the Install's synthetic version 3 settings.
 fn gateway(install: &Install) -> Gw {
     Gw::start(&install.gateway())
 }
@@ -700,7 +704,7 @@ fn fixed_fixtures_end_to_end() {
         (&json!("tool"), &json!(1))
     );
 
-    // g-slow on its own Gateway, whose record (the synthetic profile records) is read by its PID: one tool send and,
+    // g-slow on its own Gateway, whose record (the synthetic settings record) is read by its PID: one tool send and,
     // after synth's 7 s delay has passed, no late reply. rmcp in synth drops the reply of a cancelled request, and no Native output
     // counts cancel notifications, so neither is claimed here (spec R1, R15).
     let known = record_names_before(&install);
@@ -735,7 +739,7 @@ fn fixed_fixtures_end_to_end() {
         "blocked: the final record version is unproven ({exit})"
     );
     let rec = record_of(&install, slow_pid, &known);
-    assert_eq!((rec.profile.as_str(), rec.methods.tools_call), (PROFILE, 1));
+    assert_eq!((rec.profile.as_str(), rec.methods.tools_call), (HOST, 1));
     assert_eq!(rec.late_replies, 0, "no late reply reached the Gateway");
 
     let r = gw.run(&fixture("run-code", "throw"));

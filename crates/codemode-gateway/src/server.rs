@@ -1,5 +1,5 @@
-//! R3 and R4: the rmcp `ServerHandler` for the Host. Exactly the two supported revisions, the client identity check on
-//! every request, the tools capability only (`listChanged: false`), and one session served over the I/O guard.
+//! R3 and R4: the rmcp `ServerHandler` for the Host. Exactly the two supported revisions, no client-name check (S9),
+//! the tools capability only (`listChanged: false`), and one session served over the I/O guard.
 
 use std::borrow::Cow;
 use std::collections::VecDeque;
@@ -30,7 +30,7 @@ use crate::record::{Code, JobResult, Method, Record, Revision};
 use crate::result::{self, NOT_DISPATCHED};
 use crate::run::{self, CoreLaunch, RunCtl, Stop};
 use crate::settings::{Mode, Profile};
-use crate::start::{HintResult, IdentityCheck, check_client_identity};
+use crate::start::HintResult;
 use crate::tools;
 
 /// The only revisions the Host side negotiates (rmcp's default list of five is replaced).
@@ -120,6 +120,17 @@ impl Sink {
         states.push_back((id, state));
     }
 
+    /// What a discovery left out (S8), on the Host or in a run: its tools in the unexpressible count, each failing
+    /// server under its code.
+    pub(crate) fn omitted(&self, omitted: &tools::Omitted) {
+        self.with(|r| {
+            r.unexpressible_tools = r.unexpressible_tools.saturating_add(omitted.tools);
+            for &code in &omitted.servers {
+                r.count_code(code);
+            }
+        });
+    }
+
     /// A copy of the record as it stands.
     pub fn snapshot(&self) -> Record {
         self.with(|r| r.clone())
@@ -145,14 +156,7 @@ pub fn guard_answer(principal: Principal, sink: Arc<Sink>) -> Answer {
             .unwrap_or_default();
         let call = method == "tools/call";
         let meta = message.pointer("/params/_meta").filter(|m| m.is_object());
-        let refused = why == Refusal::Identity
-            || meta
-                .and_then(|m| m.get(CLIENT_INFO_KEY))
-                .is_some_and(|info| {
-                    let info = serde_json::from_value::<Implementation>(info.clone()).ok();
-                    let name = info.as_ref().map(|i| i.name.as_str());
-                    check_client_identity(principal.host, true, name) != IdentityCheck::Accept
-                });
+        let refused = why == Refusal::Identity;
         let inline = meta
             .and_then(|m| m.get(PROTOCOL_VERSION_KEY))
             .and_then(Value::as_str)
@@ -332,19 +336,8 @@ where
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
     S: std::future::Future<Output = ()>,
 {
-    let principal = Principal {
-        mode: profile.mode,
-        host: profile.host,
-    };
+    let principal = Principal { mode: profile.mode };
     let registration = settings.into();
-    if !registration.matches_profile(name, profile) {
-        return Finished {
-            end: SessionEnd::RmcpClosed,
-            record: Record::new(name, profile.mode, hint, JobResult::Failed),
-            line: None,
-            deadline: Instant::now() + run::PRERUN_END,
-        };
-    }
     let downstream = Arc::new(Downstream::new(
         registration.clone(),
         principal,
@@ -363,7 +356,8 @@ where
         input,
         output,
         guard_answer(principal, sink.clone()),
-        registration.v2(),
+        // Every Host line is read under the exact (strict JSON) policy.
+        true,
     );
     let now = {
         let (sink, downstream, host) = (sink.clone(), downstream.clone(), guard.handle.clone());
@@ -640,6 +634,7 @@ impl Inner {
             }
             *active = Some(ctl.clone());
         }
+        ctl.record_to(self.sink.clone());
         let env = run::Env {
             registration: self.registration.clone(),
             principal: self.principal,
@@ -720,12 +715,6 @@ impl Inner {
         if seen.is_empty() {
             // Absent where the revision allows it: UNVERIFIED, and the request proceeds.
             return Ok(());
-        }
-        for info in &seen {
-            let name = info.as_ref().map(|i| i.name.as_str());
-            if check_client_identity(self.principal.host, true, name) != IdentityCheck::Accept {
-                return Err(ErrorData::invalid_params(IDENTITY_REFUSED, None));
-            }
         }
         if let Some(Some(info)) = seen.first() {
             self.sink
@@ -825,6 +814,8 @@ impl Gateway {
             handle.end(SessionEnd::RmcpClosed);
             return SessionEnd::RmcpClosed;
         }
+        // Every link starts in the background now, charged to no request (S7).
+        self.0.downstream.start_all();
         let transport =
             AsyncRwTransport::new_server(rmcp_input, rmcp_output).with_max_line_length(LINE_CAP);
         // True only when the SDK refused the handshake and has written that refusal to the Host's pipe.
@@ -914,16 +905,23 @@ impl ServerHandler for Gateway {
         g.begin(Method::ToolsList, &context);
         g.identity(&context, None)?;
         let modern = modern(&context);
+        if g.principal.mode == Mode::H {
+            // S7: a due start or restart of every link begins first, and every link still starting is waited for,
+            // together, before the listing's own deadline begins.
+            g.downstream.start_all();
+            tokio::select! {
+                () = context.ct.cancelled() => return Err(ErrorData::internal_error("cancelled", None)),
+                () = g.downstream.started() => {}
+            }
+        }
         let scope = g.scope(ticket);
         let work = async {
             match g.principal.mode {
                 Mode::G => Ok(tools::list_result(tools::g_tools(), modern)),
                 Mode::H => {
-                    let (list, left_out) =
+                    let (list, omitted) =
                         tools::h_list(&g.registration, &g.principal, &scope, modern).await?;
-                    g.sink.with(|r| {
-                        r.unexpressible_tools = r.unexpressible_tools.saturating_add(left_out);
-                    });
+                    g.sink.omitted(&omitted);
                     Ok(list)
                 }
             }
@@ -956,7 +954,7 @@ impl ServerHandler for Gateway {
         {
             let line_id = id.clone();
             let replace: Replace = Arc::new(move |trip| result::list_trip_line(&line_id, trip));
-            host.prepare_replacement(&sdk, replace, true);
+            host.prepare_replacement(&sdk, replace, scope.binding());
         }
         out
     }
@@ -986,9 +984,12 @@ impl ServerHandler for Gateway {
         }
         let scope = g.scope(ticket);
         let (reg, principal) = (&g.registration, &g.principal);
+        let mut omitted = tools::Omitted::default();
         let mut work = Box::pin(async {
             match principal.mode {
-                Mode::G => tools::g_call(reg, principal, &scope, request, modern, &id).await,
+                Mode::G => {
+                    tools::g_call(reg, principal, &scope, request, modern, &id, &mut omitted).await
+                }
                 Mode::H => tools::h_call(reg, principal, &scope, request, modern, &id).await,
             }
         });
@@ -1000,6 +1001,7 @@ impl ServerHandler for Gateway {
         };
         let abandoned = out.is_none().then(|| scope.abandon());
         drop(work);
+        g.sink.omitted(&omitted);
         if h {
             let state = match (&out, abandoned) {
                 (Some(out), _) => result::call_state(out),
@@ -1037,8 +1039,9 @@ impl ServerHandler for Gateway {
             let replace: Replace = Arc::new(move |trip| {
                 result::result_trip_line(&line_id, modern, trip, &owner, state)
             });
-            // A discovery tool (G) is metadata; an H tools/call result is a delivered tool reply.
-            host.prepare_replacement(&sdk, replace, !h);
+            // A discovery tool's (G) result is bound to the connections it listed on; an H tools/call result is a
+            // delivered tool reply, bound to none.
+            host.prepare_replacement(&sdk, replace, scope.binding());
         }
         out.map(CallToolResponse::from)
     }
@@ -1232,7 +1235,6 @@ mod tests {
         );
     }
 
-    use std::collections::BTreeMap;
     use std::sync::atomic::AtomicUsize;
 
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, split};
@@ -1241,13 +1243,13 @@ mod tests {
     use crate::downstream::Pipes;
     use crate::guard::test_clock;
     use crate::job::FakeJob;
-    use crate::settings::{Host, ServerEntry, Settings};
+    use crate::settings::Host;
     use crate::start::expected_client_name;
 
     /// A 2025-11-25 recipient over in-memory pipes: it refuses server/discover, answers initialize, lists echo and
     /// answers every tools/call at once. `calls` counts what reached it, independently of the Gateway's counters.
     fn recipient(calls: Arc<AtomicUsize>) -> Launch {
-        Launch::Pipes(Box::new(move || {
+        Launch::Pipes(Box::new(move |_: &str| {
             let (ours, theirs) = duplex(1 << 20);
             let calls = calls.clone();
             tokio::spawn(async move {
@@ -1381,16 +1383,9 @@ mod tests {
     {
         let profile = Profile {
             mode,
-            host: Some(Host::Codex),
             record: false,
         };
-        let registration = Registration::from_settings(&Settings {
-            profiles: BTreeMap::new(),
-            servers: vec![ServerEntry {
-                server_id: "synth".into(),
-                allow: vec!["echo".into()],
-            }],
-        });
+        let registration = Registration::listed(&[("synth", &["echo"])]);
         let (host_in, guard_in) = duplex(1 << 20);
         let (guard_out, host_out) = duplex(1 << 20);
         let wire = HostWire {
@@ -1453,6 +1448,160 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(record.codes, expected, "counted once, no other code");
+    }
+
+    /// S7 (review F1): an H tools/list starts a due restart and waits for it before its own 5 s deadline begins. Server
+    /// `b`'s first start failed; its restart is answered only after longer than that deadline, and the listing still
+    /// carries both servers' tools.
+    #[tokio::test(start_paused = true)]
+    async fn an_h_listing_waits_for_a_due_restart_before_its_deadline() {
+        const HOLD: Duration = Duration::from_secs(6);
+        let Launch::Pipes(open) = recipient(Arc::new(AtomicUsize::new(0))) else {
+            unreachable!("the recipient is a pipe launch")
+        };
+        let b_starts = AtomicUsize::new(0);
+        let launch = Launch::Pipes(Box::new(move |id: &str| {
+            if id != "b" {
+                return open(id);
+            }
+            if b_starts.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(std::io::ErrorKind::NotFound.into());
+            }
+            // Nothing the Gateway writes reaches the restarted recipient before HOLD has passed.
+            let (mut from_recipient, mut to_recipient) = open(id)?;
+            let (ours, theirs) = duplex(1 << 20);
+            let (mut from_gateway, mut to_gateway) = split(theirs);
+            tokio::spawn(async move {
+                tokio::time::sleep(HOLD).await;
+                let _ = tokio::join!(
+                    tokio::io::copy(&mut from_gateway, &mut to_recipient),
+                    tokio::io::copy(&mut from_recipient, &mut to_gateway),
+                );
+            });
+            let (r, w) = split(ours);
+            Ok::<Pipes, std::io::Error>((Box::new(r), Box::new(w)))
+        }));
+        let (host_in, guard_in) = duplex(1 << 20);
+        let (guard_out, host_out) = duplex(1 << 20);
+        let mut host = HostWire {
+            to: host_in,
+            from: BufReader::new(host_out),
+            next: 1,
+            modern: false,
+            name: expected_client_name(Host::Codex),
+        };
+        let script = async move {
+            host.ready().await;
+            // b's first start has failed by now: nothing is starting when the listing arrives.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let begun = Instant::now();
+            let (r, _) = host.request("tools/list", json!({})).await;
+            let names: Vec<&str> = r["result"]["tools"]
+                .as_array()
+                .unwrap_or_else(|| panic!("a listing: {r}"))
+                .iter()
+                .map(|t| t["name"].as_str().unwrap())
+                .collect();
+            assert_eq!(names, ["a__echo", "b__echo"], "{r}");
+            assert!(begun.elapsed() >= HOLD, "the restart was waited for");
+        };
+        let ((end, _, _), ()) = timeout(Duration::from_secs(300), async {
+            tokio::join!(
+                run(
+                    Registration::listed(&[("a", &["echo"]), ("b", &["echo"])]),
+                    "session",
+                    Profile {
+                        mode: Mode::H,
+                        record: false,
+                    },
+                    HintResult::Unverified,
+                    Arc::new(FakeJob(Ok(()))),
+                    launch,
+                    CoreLaunch::unavailable(),
+                    None,
+                    guard_in,
+                    guard_out,
+                    std::future::pending::<()>(),
+                ),
+                script
+            )
+        })
+        .await
+        .expect("the session ends within the bound");
+        assert_eq!(end, SessionEnd::Eof);
+    }
+
+    /// S7 (restart is not a retry): an H tools/list starts a link whose start fails once, not twice. Server `b`'s every
+    /// start fails; each listing adds exactly one start of b (its handler's due restart) and leaves b out.
+    #[tokio::test(start_paused = true)]
+    async fn an_h_listing_starts_a_failing_link_once() {
+        let Launch::Pipes(open) = recipient(Arc::new(AtomicUsize::new(0))) else {
+            unreachable!("the recipient is a pipe launch")
+        };
+        let b_starts = Arc::new(AtomicUsize::new(0));
+        let counted = b_starts.clone();
+        let launch = Launch::Pipes(Box::new(move |id: &str| {
+            if id != "b" {
+                return open(id);
+            }
+            counted.fetch_add(1, Ordering::SeqCst);
+            Err(std::io::ErrorKind::NotFound.into())
+        }));
+        let (host_in, guard_in) = duplex(1 << 20);
+        let (guard_out, host_out) = duplex(1 << 20);
+        let mut host = HostWire {
+            to: host_in,
+            from: BufReader::new(host_out),
+            next: 1,
+            modern: false,
+            name: expected_client_name(Host::Codex),
+        };
+        let script = async move {
+            host.ready().await;
+            // b's background start has failed by now.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(b_starts.load(Ordering::SeqCst), 1, "b's background start");
+            for _ in 0..2 {
+                let before = b_starts.load(Ordering::SeqCst);
+                let (r, _) = host.request("tools/list", json!({})).await;
+                let names: Vec<&str> = r["result"]["tools"]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("a listing: {r}"))
+                    .iter()
+                    .map(|t| t["name"].as_str().unwrap())
+                    .collect();
+                assert_eq!(names, ["a__echo"], "{r}");
+                assert_eq!(
+                    b_starts.load(Ordering::SeqCst),
+                    before + 1,
+                    "one start of b per listing"
+                );
+            }
+        };
+        let ((end, _, _), ()) = timeout(Duration::from_secs(300), async {
+            tokio::join!(
+                run(
+                    Registration::listed(&[("a", &["echo"]), ("b", &["echo"])]),
+                    "session",
+                    Profile {
+                        mode: Mode::H,
+                        record: false,
+                    },
+                    HintResult::Unverified,
+                    Arc::new(FakeJob(Ok(()))),
+                    launch,
+                    CoreLaunch::unavailable(),
+                    None,
+                    guard_in,
+                    guard_out,
+                    std::future::pending::<()>(),
+                ),
+                script
+            )
+        })
+        .await
+        .expect("the session ends within the bound");
+        assert_eq!(end, SessionEnd::Eof);
     }
 
     /// B3B-F5, the handlers. The recipient answers in time; the check that prepares the reply for the Host then reads
@@ -1572,7 +1721,7 @@ mod tests {
         written: AtomicUsize,
     }
 
-    /// The reviewed synth catalog of the integration peer, so a v2 projection finds what it expects.
+    /// The reviewed synth catalog of the integration peer.
     fn cap_catalog() -> Value {
         json!([
             {"name": "echo", "description": "Returns the arguments as JSON text and as structuredContent.",
@@ -1585,7 +1734,7 @@ mod tests {
     }
 
     fn cap_recipient(peer: Arc<CapPeer>) -> Launch {
-        Launch::Pipes(Box::new(move || {
+        Launch::Pipes(Box::new(move |_: &str| {
             let (ours, theirs) = duplex(1 << 22);
             let peer = peer.clone();
             tokio::spawn(async move {
@@ -1662,27 +1811,14 @@ mod tests {
         }))
     }
 
-    /// The H profile's registration of one policy format: the v1 compatibility list, or an exact v2 selection that
-    /// grants the synthetic echo.
-    fn cap_registration(v2: bool, profile: Profile) -> Registration {
-        if v2 {
-            let mut grants = crate::broker::Grants::default();
-            grants.insert(crate::broker::Grant::EchoSynthetic);
-            Registration::selected("session", profile, grants)
-        } else {
-            Registration::from_settings(&Settings {
-                profiles: BTreeMap::new(),
-                servers: vec![ServerEntry {
-                    server_id: "synth".into(),
-                    allow: vec!["echo".into()],
-                }],
-            })
-        }
+    /// The registration of the cap sessions: synth with `echo` allowed.
+    fn cap_registration() -> Registration {
+        Registration::listed(&[("synth", &["echo"])])
     }
 
     /// One production session ([run]) between a scripted Host and the cap recipient, no core.
     async fn cap_session<F, Fut>(
-        v2: bool,
+        _v2: bool,
         modern: bool,
         peer: Arc<CapPeer>,
         script: F,
@@ -1693,10 +1829,9 @@ mod tests {
     {
         let profile = Profile {
             mode: Mode::H,
-            host: Some(Host::Codex),
             record: false,
         };
-        let registration = cap_registration(v2, profile);
+        let registration = cap_registration();
         let (host_in, guard_in) = duplex(1 << 20);
         let (guard_out, host_out) = duplex(1 << 20);
         let wire = HostWire {

@@ -7,26 +7,25 @@
 
 #![allow(dead_code)]
 
-use std::fs;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use codemode_gateway::broker::{Principal, Registration, Target};
-use codemode_gateway::downstream::{Downstream, Launch, SendError};
+use codemode_gateway::downstream::{Downstream, SendError};
 use codemode_gateway::guard::{LINE_CAP, SynthClose};
 use codemode_gateway::job::UncontainedJob;
 use codemode_gateway::remote::Connector;
-use codemode_gateway::settings::{Configuration, Host, Mode};
-use codemode_gateway::start::StartError;
+use codemode_gateway::settings::{Configuration, Mode, Transport};
+use codemode_gateway::start::{Refusal, StartError};
 use rmcp::model::{CallToolRequestParams, CallToolResponse, ProtocolVersion};
 use serde_json::{Value, json};
 use tokio::time::{Instant, sleep, timeout};
 
 use harness::{Rev, Session, is_state};
 use learn_fake::{
-    Fake, Step, bare, chunked, fake as scripted, fake_with as scripted_with, head_of, render,
-    reply, reply_with_id, vector,
+    Fake, LEARN_URL, Step, bare, chunked, fake as scripted, fake_with as scripted_with, head_of,
+    launch, render, reply, reply_with_id, vector,
 };
 
 #[path = "support/close.rs"]
@@ -37,9 +36,6 @@ mod common;
 mod harness;
 #[path = "support/learn_fake.rs"]
 mod learn_fake;
-#[path = "support/private_root.rs"]
-mod private_root;
-use private_root::PrivateRoot;
 
 const QUERY: &str = "System.Byte.MaxValue Field";
 const URLS: [&str; 3] = [
@@ -49,12 +45,8 @@ const URLS: [&str; 3] = [
 ];
 const SEARCH: &str = "microsoft_docs_search";
 const FETCH: &str = "microsoft_docs_fetch";
-const GRANTS: [&str; 4] = [
-    "learn-search",
-    "learn-fetch-byte",
-    "learn-fetch-int16",
-    "learn-fetch-uint16",
-];
+/// The `allow` of the registered Learn entry (p4-server-registry S10).
+const ALLOW: [&str; 2] = [SEARCH, FETCH];
 /// remote.rs limits (spec L4), mirrored: the head, the error body and the raw bytes of one request.
 const HEAD_CAP: usize = 16 * 1024;
 const ERROR_BODY_CAP: usize = 64 * 1024;
@@ -62,37 +54,26 @@ const RAW_CAP: usize = 1024 * 1024 + HEAD_CAP + ERROR_BODY_CAP;
 
 // ------------------------------------------------------------------ settings and registration
 
-fn file(user: &[&str], hosts: &[&str], profile: &[&str], server: &[&str]) -> Value {
-    json!({
-        "version": 2,
-        "user": user,
-        "hosts": {"codex": hosts, "claude-code": hosts},
-        "profiles": {"h": {"host": "claude-code", "mode": "H", "record": false, "allow": profile}},
-        "servers": [{"server_id": "learn", "allow": server}],
-    })
+/// A version 3 file registering the Learn entry (p4-server-registry S10) with `allow` (None: omitted).
+fn file(allow: Option<&[&str]>) -> Value {
+    json!({"version": 3, "servers": {"learn": common::http(LEARN_URL, allow)}})
 }
 
 fn learn_file() -> Value {
-    file(&GRANTS, &GRANTS, &GRANTS, &GRANTS)
+    file(Some(&ALLOW))
 }
 
 /// The settings snapshot of `value` through the one loader, from a private test root (never a trusted path).
-fn load(value: &Value) -> Result<Configuration, StartError> {
-    static N: AtomicUsize = AtomicUsize::new(0);
-    let root = PrivateRoot::new(&format!("learn-{}", N.fetch_add(1, Ordering::SeqCst)));
-    fs::write(root.join("settings.json"), value.to_string()).unwrap();
-    Configuration::load(&root)
+fn load(value: &Value) -> Result<Configuration, Refusal> {
+    common::select(&value.to_string(), None, None)
 }
 
 fn registration(value: &Value) -> Registration {
-    load(value).unwrap().registration("h").unwrap()
+    Registration::from(load(value).unwrap().registry(|_| None))
 }
 
 fn principal() -> Principal {
-    Principal {
-        mode: Mode::H,
-        host: Some(Host::ClaudeCode),
-    }
+    Principal { mode: Mode::H }
 }
 
 fn downstream_of(value: &Value, connector: Connector) -> Downstream {
@@ -100,7 +81,7 @@ fn downstream_of(value: &Value, connector: Connector) -> Downstream {
         registration(value),
         principal(),
         Arc::new(UncontainedJob),
-        Launch::Remote(connector),
+        launch(connector),
     )
 }
 
@@ -110,13 +91,8 @@ fn downstream(connector: Connector) -> Downstream {
 
 async fn host(value: &Value, steps: Vec<Step>) -> (Session, Fake) {
     let (connector, fake) = scripted(steps);
-    let session = harness::session(
-        Mode::H,
-        Rev::Modern,
-        registration(value),
-        Launch::Remote(connector),
-    )
-    .await;
+    let session =
+        harness::session(Mode::H, Rev::Modern, registration(value), launch(connector)).await;
     (session, fake)
 }
 
@@ -226,163 +202,81 @@ fn learn_vectors_are_the_approved_set() {
 
 #[test]
 fn learn_settings() {
-    // The valid file starts and selects learn.
+    // The registered Learn entry (p4-server-registry S10) loads: one http server with its `allow`.
     let cfg = load(&learn_file()).unwrap();
-    assert!(cfg.v2());
-    assert!(cfg.registration("h").unwrap().learn());
+    let registry = cfg.registry(|_| None);
+    let servers = registry.servers();
+    assert_eq!(servers.len(), 1);
+    assert_eq!(servers[0].id, "learn");
+    assert!(matches!(servers[0].transport, Transport::Http { .. }));
+    assert_eq!(
+        servers[0].allow,
+        Some(ALLOW.iter().map(|t| (*t).to_owned()).collect())
+    );
 
     let mut cases: Vec<(&str, Value)> = Vec::new();
     for (name, value) in [
         ("endpoint", json!("https://example.invalid/")),
-        ("url", json!("https://example.invalid/")),
         ("redirect", json!(true)),
         ("proxy", json!("http://example.invalid:8080")),
-        ("headers", json!({"X-Synthetic": "1"})),
         ("auth", json!("token")),
     ] {
         let mut f = learn_file();
-        f["servers"][0][name] = value.clone();
+        f["servers"]["learn"][name] = value.clone();
         cases.push((name, f));
     }
     let mut top = learn_file();
     top["endpoint"] = json!("https://example.invalid/");
     cases.push(("endpoint at the top", top));
-    cases.push((
-        "unknown grant",
-        file(
-            &GRANTS,
-            &GRANTS,
-            &GRANTS,
-            &["learn-search", "learn-fetch-int32"],
-        ),
-    ));
-    cases.push((
-        "duplicate grant",
-        file(&GRANTS, &GRANTS, &GRANTS, &["learn-search", "learn-search"]),
-    ));
-    let mut g = learn_file();
-    g["profiles"]["g"] =
-        json!({"host": "claude-code", "mode": "G", "record": false, "allow": ["learn-search"]});
-    cases.push(("learn in a G profile list", g));
-    cases.push((
-        "retired run-fixed in the server list is an unknown grant",
-        file(&GRANTS, &GRANTS, &GRANTS, &["run-fixed"]),
-    ));
-    cases.push((
-        "retired run-fixed in an H list is an unknown grant",
-        file(&GRANTS, &GRANTS, &["run-fixed"], &GRANTS),
-    ));
-    let mut two = learn_file();
-    two["servers"] = json!([
-        {"server_id": "learn", "allow": GRANTS},
-        {"server_id": "synth", "allow": ["echo-synthetic"]}
-    ]);
-    cases.push(("two servers", two));
-    let mut other = learn_file();
-    other["servers"][0]["server_id"] = json!("learn2");
-    cases.push(("another server ID", other));
+    cases.push(("duplicate allow entry", file(Some(&[SEARCH, SEARCH]))));
     cases.push((
         "version 1 naming learn",
         json!({"version": 1, "profiles": {}, "servers": [{"server_id": "learn", "allow": [SEARCH]}]}),
     ));
     for (why, value) in cases {
-        let want = if why == "duplicate grant" {
+        let want = if why == "duplicate allow entry" {
             StartError::SettingsDuplicate
         } else {
             StartError::SettingsInvalid
         };
         assert_eq!(
-            load(&value).err(),
+            load(&value).err().map(|r| r.error),
             Some(want),
             "{why}: refused for its own reason"
         );
     }
 
-    // A G profile with no Learn grant, and the unchanged synth files, still start.
-    let mut g_ok = learn_file();
-    g_ok["profiles"]["g"] =
-        json!({"host": "claude-code", "mode": "G", "record": false, "allow": []});
-    assert!(
-        load(&g_ok).is_ok(),
-        "a G list without a Learn grant is valid"
-    );
-    let synth_v2 = json!({
-        "version": 2, "user": ["echo-synthetic"], "hosts": {"codex": ["echo-synthetic"], "claude-code": ["echo-synthetic"]},
-        "profiles": {"h": {"host": "claude-code", "mode": "H", "record": false, "allow": ["echo-synthetic"]}},
-        "servers": [{"server_id": "synth", "allow": ["echo-synthetic"]}],
-    });
-    let synth = load(&synth_v2).unwrap();
-    assert!(synth.v2() && !synth.registration("h").unwrap().learn());
-    let v1 = json!({"version": 1, "profiles": {"h": {"mode": "H", "host": "codex", "record": false}},
-        "servers": [{"server_id": "synth", "allow": ["echo"]}]});
-    let v1 = load(&v1).unwrap();
-    assert!(!v1.v2() && !v1.registration("h").unwrap().learn());
+    // The registered URL is the endpoint, and an entry may carry headers, sit beside other servers, have another ID
+    // and serve G (p4-server-registry S1, S6, S10).
+    let mut accepted: Vec<(&str, Value)> = Vec::new();
+    let mut url = learn_file();
+    url["servers"]["learn"]["url"] = json!("https://example.invalid/");
+    accepted.push(("another url", url));
+    let mut headers = learn_file();
+    headers["servers"]["learn"]["headers"] = json!({"X-Synthetic": "1"});
+    accepted.push(("headers", headers));
+    let mut two = learn_file();
+    two["servers"]["synth"] = common::stdio("synth", Some(&["echo-synthetic"]));
+    accepted.push(("two servers", two));
+    accepted.push((
+        "another server ID",
+        json!({"version": 3, "servers": {"learn2": common::http(LEARN_URL, Some(&ALLOW))}}),
+    ));
+    let mut g = learn_file();
+    g["mode"] = json!("G");
+    accepted.push(("learn in G", g));
+    for (why, value) in accepted {
+        assert!(load(&value).is_ok(), "{why}: accepted");
+    }
 }
 
 // ================================================================== L2
 
 #[tokio::test(start_paused = true)]
 async fn learn_grants() {
-    // Every denial: zero connections, the one denial. Then the same route allows the exact tuples.
-    let (connector, fake) = scripted(vec![
-        discover_ok(),
-        answered(),
-        answered(),
-        answered(),
-        answered(),
-    ]);
-    let ds = downstream(connector);
-    let scope = ds.begin(soon());
-    let mut refused: Vec<(&str, Target, CallToolRequestParams)> = vec![
-        (
-            "code sample tool",
-            tool("microsoft_code_sample_search"),
-            params("microsoft_code_sample_search", json!({"query": QUERY})),
-        ),
-        ("unlisted name", tool("other"), params("other", json!({}))),
-        ("no arguments", tool(SEARCH), params(SEARCH, json!({}))),
-        (
-            "extra argument",
-            tool(SEARCH),
-            params(SEARCH, json!({"query": QUERY, "limit": 1})),
-        ),
-        (
-            "null argument",
-            tool(SEARCH),
-            params(SEARCH, json!({"query": null})),
-        ),
-        (
-            "number argument",
-            tool(SEARCH),
-            params(SEARCH, json!({"query": 1})),
-        ),
-        (
-            "search value as url",
-            tool(FETCH),
-            params(FETCH, json!({"url": QUERY})),
-        ),
-        (
-            "url as query",
-            tool(SEARCH),
-            params(SEARCH, json!({"query": URLS[0]})),
-        ),
-        (
-            "key of the other tool",
-            tool(SEARCH),
-            params(SEARCH, json!({"url": URLS[0]})),
-        ),
-        (
-            "another server ID",
-            Target::Tool("synth".into(), SEARCH.into()),
-            params(SEARCH, json!({"query": QUERY})),
-        ),
-        (
-            "a name that is not the target's",
-            tool(SEARCH),
-            params(FETCH, json!({"url": URLS[0]})),
-        ),
-    ];
-    let mut args = vec![
+    // Every denial: zero connections, the one denial. Then the same route allows every listed tool with any
+    // arguments: registration is the grant, and arguments never take part in it (p4-server-registry S2).
+    let mut args: Vec<(&str, &str, &str, String)> = vec![
         ("query case", SEARCH, "query", QUERY.to_lowercase()),
         ("query leading space", SEARCH, "query", format!(" {QUERY}")),
         ("query trailing space", SEARCH, "query", format!("{QUERY} ")),
@@ -410,9 +304,46 @@ async fn learn_grants() {
     ] {
         args.push((why, FETCH, "url", url));
     }
+    let mut released: Vec<(&str, &str, Value)> = vec![
+        ("no arguments", SEARCH, json!({})),
+        (
+            "extra argument",
+            SEARCH,
+            json!({"query": QUERY, "limit": 1}),
+        ),
+        ("null argument", SEARCH, json!({"query": null})),
+        ("number argument", SEARCH, json!({"query": 1})),
+        ("search value as url", FETCH, json!({"url": QUERY})),
+        ("url as query", SEARCH, json!({"query": URLS[0]})),
+        ("key of the other tool", SEARCH, json!({"url": URLS[0]})),
+    ];
     for (why, name, key, value) in args {
-        refused.push((why, tool(name), params(name, json!({ key: value }))));
+        released.push((why, name, json!({ key: value })));
     }
+    let steps = std::iter::once(discover_ok())
+        .chain((0..tuples().len() + released.len()).map(|_| answered()))
+        .collect();
+    let (connector, fake) = scripted(steps);
+    let ds = downstream(connector);
+    let scope = ds.begin(soon());
+    let refused: Vec<(&str, Target, CallToolRequestParams)> = vec![
+        (
+            "code sample tool",
+            tool("microsoft_code_sample_search"),
+            params("microsoft_code_sample_search", json!({"query": QUERY})),
+        ),
+        ("unlisted name", tool("other"), params("other", json!({}))),
+        (
+            "another server ID",
+            Target::Tool("synth".into(), SEARCH.into()),
+            params(SEARCH, json!({"query": QUERY})),
+        ),
+        (
+            "a name that is not the target's",
+            tool(SEARCH),
+            params(FETCH, json!({"url": URLS[0]})),
+        ),
+    ];
     for (why, target, p) in refused {
         let err = scope.call_tool(&target, p).await.unwrap_err();
         assert_eq!(err, SendError::Denied, "{why}");
@@ -431,57 +362,62 @@ async fn learn_grants() {
     assert!(fake.connections().is_empty());
     assert_eq!(ds.counters().tools_call.load(Ordering::Relaxed), 0);
 
-    // The positive counterpart through the same route.
+    // The positive counterpart through the same route: the four calls, then every other argument form, each sent as
+    // exactly one tools/call with its arguments unchanged.
     for (name, args) in tuples() {
         assert!(call(&scope, name, args).await.is_ok(), "{name}");
     }
-    assert_eq!(
-        fake.methods(),
-        [
-            "server/discover",
-            "tools/call",
-            "tools/call",
-            "tools/call",
-            "tools/call"
-        ]
-    );
+    for (why, name, args) in &released {
+        assert!(call(&scope, name, args.clone()).await.is_ok(), "{why}");
+        let sent: Value =
+            serde_json::from_slice(learn_fake::body(fake.requests().last().unwrap())).unwrap();
+        assert_eq!(sent["params"]["name"], *name, "{why}");
+        assert_eq!(sent["params"]["arguments"], *args, "{why}");
+    }
+    let mut want = vec!["server/discover"];
+    want.extend(std::iter::repeat_n(
+        "tools/call",
+        tuples().len() + released.len(),
+    ));
+    assert_eq!(fake.methods(), want);
 
-    // Five factors: a grant must be in every layer (user, Host, profile, server) to be effective.
-    for (i, (name, args)) in tuples().into_iter().enumerate() {
-        let without =
-            |g: &str| -> Vec<&str> { GRANTS.iter().copied().filter(|x| *x != g).collect() };
-        let omit = without(GRANTS[i]);
-        for layer in ["none", "user", "host", "profile", "server"] {
-            let pick = |l: &str| -> Vec<&str> {
-                if l == layer {
-                    omit.clone()
-                } else {
-                    GRANTS.to_vec()
-                }
-            };
-            let value = file(
-                &pick("user"),
-                &pick("host"),
-                &pick("profile"),
-                &pick("server"),
-            );
+    // The server's `allow` decides each tool: an omitted `allow` permits every tool, a list only its members, `[]`
+    // none (the server is never started).
+    for (name, args) in tuples() {
+        let other = if name == SEARCH { FETCH } else { SEARCH };
+        for (allow, allowed) in [
+            (None, true),
+            (Some(ALLOW.as_slice()), true),
+            (Some([other].as_slice()), false),
+            (Some([].as_slice()), false),
+        ] {
             let (connector, fake) = scripted(vec![discover_ok(), answered()]);
-            let ds = downstream_of(&value, connector);
+            let ds = downstream_of(&file(allow), connector);
             let scope = ds.begin(soon());
             let result = call(&scope, name, args.clone()).await;
-            if layer == "none" {
-                assert!(result.is_ok(), "{name}: every layer holds the grant");
+            if allowed {
+                assert!(result.is_ok(), "{name} with allow {allow:?}");
                 assert_eq!(fake.dials(), 2);
             } else {
                 assert_eq!(
                     result.unwrap_err(),
                     SendError::Denied,
-                    "{name} without {layer}"
+                    "{name} with allow {allow:?}"
                 );
-                assert_eq!(fake.dials(), 0, "{name} without {layer}");
+                assert_eq!(fake.dials(), 0, "{name} with allow {allow:?}");
             }
         }
     }
+    // An omitted `allow` also permits a tool the explicit one leaves out.
+    let (connector, fake) = scripted(vec![discover_ok(), answered()]);
+    let ds = downstream_of(&file(None), connector);
+    let code = "microsoft_code_sample_search";
+    assert!(
+        call(&ds.begin(soon()), code, json!({"query": QUERY}))
+            .await
+            .is_ok()
+    );
+    assert_eq!(fake.methods(), ["server/discover", "tools/call"]);
 }
 
 // ================================================================== L3
@@ -492,7 +428,8 @@ fn compiled_tools(list: &Value) -> Value {
 
 #[tokio::test(start_paused = true)]
 async fn learn_projection() {
-    // Hostile upstream text is never published: a clean and a hostile listing project to the same two tools.
+    // A listing is published in the `host_tool` form (p4-server-registry S8): the allowed tools renamed, their text
+    // sanitized and their input schema as listed; no annotations, icons or `_meta`, and no tool outside `allow`.
     let (mut h, fake) = host(
         &learn_file(),
         vec![discover_ok(), listed(), ok("tools-list-hostile")],
@@ -501,39 +438,36 @@ async fn learn_projection() {
     let clean = h.list().await;
     let hostile = h.list().await;
     let tools = compiled_tools(&clean);
+    let names = |tools: &Value| -> Vec<Value> {
+        tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].clone())
+            .collect()
+    };
     assert_eq!(
-        tools,
-        compiled_tools(&hostile),
-        "no upstream text is published"
-    );
-    let names: Vec<_> = tools
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|t| t["name"].clone())
-        .collect();
-    assert_eq!(
-        names,
+        names(&tools),
         [
             json!("learn__microsoft_docs_search"),
             json!("learn__microsoft_docs_fetch")
         ]
     );
+    assert_eq!(names(&compiled_tools(&hostile)), names(&tools));
     assert_eq!(
         tools[0]["inputSchema"],
-        json!({"type": "object", "properties": {"query": {"type": "string", "enum": [QUERY]}},
+        json!({"type": "object", "properties": {"query": {"type": "string", "description": "Synthetic argument."}},
                "required": ["query"], "additionalProperties": false})
     );
     assert_eq!(
         tools[1]["inputSchema"],
-        json!({"type": "object", "properties": {"url": {"type": "string", "enum": URLS}},
+        json!({"type": "object", "properties": {"url": {"type": "string", "description": "Synthetic argument."}},
                "required": ["url"], "additionalProperties": false})
     );
-    let text = tools.to_string();
+    let text = compiled_tools(&hostile).to_string();
     for banned in [
-        "HOSTILE",
-        "Synthetic",
-        "microsoft_code_sample_search",
+        "HOSTILE-META",
+        "HOSTILE-ANNOTATION",
         "example.invalid",
         "annotations",
         "icons",
@@ -551,58 +485,67 @@ async fn learn_projection() {
     h.close().await;
 
     // A narrowed registration publishes only its effective tool.
-    let only_search = file(&GRANTS[..1], &GRANTS[..1], &GRANTS[..1], &GRANTS[..1]);
+    let only_search = file(Some(&[SEARCH]));
     let (mut h, _) = host(&only_search, vec![discover_ok(), listed()]).await;
-    let names: Vec<_> = compiled_tools(&h.list().await)
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|t| t["name"].clone())
-        .collect();
-    assert_eq!(names, [json!("learn__microsoft_docs_search")]);
+    assert_eq!(
+        names(&compiled_tools(&h.list().await)),
+        [json!("learn__microsoft_docs_search")]
+    );
     h.close().await;
 
-    // A catalog mismatch invalidates the binding for the process: the Host sees the error, and no rediscovery,
-    // no second list and no stale list follows.
-    for (why, bad) in [
-        ("missing tool", "tools-list-missing"),
-        ("duplicate tool", "tools-list-duplicate"),
-        ("changed tool (not object-rooted)", "tools-list-not-object"),
-        ("x-mcp-header annotation", "tools-list-x-mcp-header"),
+    // A tool that cannot be projected is left out and counted, the server's other tools are published, and nothing
+    // closes the link: the next list and a call go through (p4-server-registry S8).
+    for (why, bad, published, left_out) in [
+        (
+            "missing tool",
+            "tools-list-missing",
+            vec!["learn__microsoft_docs_search"],
+            0,
+        ),
+        (
+            "duplicate tool",
+            "tools-list-duplicate",
+            vec![
+                "learn__microsoft_docs_search",
+                "learn__microsoft_docs_fetch",
+            ],
+            1,
+        ),
+        (
+            "changed tool (not object-rooted)",
+            "tools-list-not-object",
+            vec!["learn__microsoft_docs_search"],
+            1,
+        ),
+        (
+            "x-mcp-header annotation",
+            "tools-list-x-mcp-header",
+            vec!["learn__microsoft_docs_fetch"],
+            1,
+        ),
     ] {
         let (mut h, fake) = host(
             &learn_file(),
-            vec![discover_ok(), ok(bad), listed(), listed()],
+            vec![discover_ok(), ok(bad), listed(), answered()],
         )
         .await;
         let first = h.list().await;
-        assert_eq!(
-            first["error"]["data"]["codemode"]["error"], "MetadataChanged",
-            "{why}: {first}"
-        );
+        assert_eq!(names(&compiled_tools(&first)), published, "{why}: {first}");
+        assert_eq!(h.record().unexpressible_tools, left_out, "{why}");
         assert_eq!(fake.dials(), 2, "{why}");
         let second = h.list().await;
-        assert_eq!(
-            second["error"]["data"]["codemode"]["error"], "ServerUnavailable",
-            "{why}: latched: {second}"
-        );
-        assert_eq!(fake.dials(), 2, "{why}: no rediscovery, no new list");
+        assert_eq!(names(&compiled_tools(&second)).len(), 2, "{why}: {second}");
+        assert_eq!(fake.dials(), 3, "{why}: the link is intact");
         let call = h
             .call("learn__microsoft_docs_search", json!({"query": QUERY}))
             .await;
-        assert!(
-            is_state(&call, "ServerUnavailable", Some("not_dispatched")),
-            "{why}: {call}"
-        );
-        assert_eq!(
-            fake.dials(),
-            2,
-            "{why}: nothing is sent after the invalidation"
-        );
+        assert_eq!(call["result"]["isError"], false, "{why}: {call}");
+        assert_eq!(fake.dials(), 4, "{why}");
         h.close().await;
     }
 
-    // An unexpected tools/list_changed ends the request and invalidates the binding the same way.
+    // An unexpected tools/list_changed ends only the request it interrupts; a later request lists again on the
+    // intact link (p4-server-registry S8).
     let (connector, fake) = scripted(vec![
         discover_ok(),
         reply("head/sse-200.http", "sse/list-changed-then-reply.txt"),
@@ -626,8 +569,8 @@ async fn learn_projection() {
     );
     assert_eq!(err.code(), "MetadataChanged");
     let again = ds.begin(soon()).list_tools(&learn(), None).await;
-    assert!(again.is_err(), "the binding stays invalidated");
-    assert_eq!(fake.dials(), 2, "no rediscovery");
+    assert!(again.is_ok(), "the link stays usable: {again:?}");
+    assert_eq!(fake.dials(), 3, "no rediscovery, one more list");
 }
 
 // ================================================================== L5
@@ -784,12 +727,6 @@ async fn learn_wire_closure() {
         ("301", bare("head/status-301.http")),
         ("307", bare("head/status-307.http")),
         ("308", bare("head/status-308.http")),
-        ("401", bare("head/status-401.http")),
-        ("429", bare("head/status-429.http")),
-        (
-            "503 with Retry-After",
-            bare("head/status-503-retry-after.http"),
-        ),
         (
             "gzip",
             reply("head/json-200-gzip.http", "rpc/tools-list.json"),
@@ -837,6 +774,34 @@ async fn learn_wire_closure() {
             2,
             "{name}: no redirect followed, no retry, nothing after the latch"
         );
+    }
+
+    // An error status whose body is no JSON-RPC error for the request ends only that request with no reply, and the
+    // binding stays open (p4-server-registry S11 D4): nothing is retried, and a new request is a new connection.
+    for (name, status) in [
+        ("401", "head/status-401.http"),
+        ("429", "head/status-429.http"),
+        ("503 with Retry-After", "head/status-503-retry-after.http"),
+    ] {
+        let (connector, fake) = scripted(vec![discover_ok(), bare(status), listed()]);
+        let ds = downstream(connector);
+        let err = ds
+            .begin(soon())
+            .list_tools(&learn(), None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.call_state(), "outcome_unknown", "{name}: {err:?}");
+        assert_eq!(
+            fake.requests(),
+            [req("1-discover"), req("2-list")],
+            "{name}: no second request"
+        );
+        assert_eq!(ds.closed(), None, "{name}: only that request ended");
+        assert!(
+            ds.begin(soon()).list_tools(&learn(), None).await.is_ok(),
+            "{name}"
+        );
+        assert_eq!(fake.dials(), 3, "{name}: no retry, a new connection");
     }
 
     // Set-Cookie on a good reply is ignored and never echoed: the next request is exactly the approved head.
@@ -950,8 +915,9 @@ async fn learn_no_replay() {
         );
     }
 
-    // 404 has no JSON-RPC body: an ordinary outcome_unknown, and the violation latches the binding (no session to
-    // re-establish, no re-discover, no re-initialize).
+    // 404 has no JSON-RPC body: an ordinary outcome_unknown that ends only its request, and the binding stays open
+    // (p4-server-registry S11 D4; no session to re-establish, no re-discover, no re-initialize). The next request is
+    // a new decision on a new connection, not a replay.
     let (connector, fake) = scripted(vec![
         discover_ok(),
         bare("head/status-404.http"),
@@ -963,17 +929,19 @@ async fn learn_no_replay() {
         .await
         .unwrap_err();
     assert_eq!(err.call_state(), "outcome_unknown", "{err:?}");
-    assert_eq!(
-        ds.closed(),
-        Some(SynthClose::Transport),
-        "404 latches the binding"
-    );
-    let later = call(&ds.begin(soon()), SEARCH, json!({"query": QUERY}))
-        .await
-        .unwrap_err();
-    assert_eq!(later, SendError::Unavailable);
+    assert_eq!(ds.closed(), None, "404 ends only its request");
     assert_eq!(fake.requests().len(), 2, "no second POST, no re-discover");
-    assert_eq!(fake.methods(), ["server/discover", "tools/call"]);
+    let later = call(&ds.begin(soon()), SEARCH, json!({"query": QUERY})).await;
+    assert!(later.is_ok(), "{later:?}");
+    assert_eq!(
+        fake.methods(),
+        ["server/discover", "tools/call", "tools/call"]
+    );
+    assert_ne!(
+        fake.requests()[1],
+        fake.requests()[2],
+        "a new decision, a new id, not a replay"
+    );
 
     // At the Host nothing retries either.
     let (mut h, fake) = host(&learn_file(), vec![discover_ok(), Step::Close, answered()]).await;

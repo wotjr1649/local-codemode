@@ -12,7 +12,7 @@ use codemode_gateway::downstream::{Downstream, Launch};
 use codemode_gateway::job::FakeJob;
 use codemode_gateway::result::ORIGIN_KEY;
 use codemode_gateway::run::{self, Core, CoreLaunch, Env, RunCtl};
-use codemode_gateway::settings::{Host, Mode};
+use codemode_gateway::settings::Mode;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
 use tokio::sync::{Notify, mpsc, oneshot};
@@ -292,10 +292,7 @@ async fn play(name: &str, v: &Value) {
         .collect();
     let (launch, mut cores) = cores();
     let registration = registration(&allow);
-    let principal = Principal {
-        mode: Mode::G,
-        host: Some(Host::ClaudeCode),
-    };
+    let principal = Principal { mode: Mode::G };
     let downstream = Arc::new(Downstream::new(
         registration.clone(),
         principal,

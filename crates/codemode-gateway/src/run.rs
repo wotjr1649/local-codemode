@@ -24,16 +24,18 @@ use crate::broker::{Decision, Principal, Registration, Target, decide};
 use crate::downstream::{
     Downstream, Fate, KILL_WAIT, ReadFate, ReaderFate, RequestScope, SendError, WriterFate,
 };
-use crate::guard::{EndCause, HostWatch, Ordered, RESPONSE_CAP, Receipt, RequestReceive, Trip};
+use crate::guard::{
+    Binding, EndCause, HostWatch, Ordered, RESPONSE_CAP, Receipt, RequestBudget, Trip,
+};
 use crate::record::Code;
 use crate::result::{self, NOT_DISPATCHED, ORIGIN_KEY, RESPONSE_RECEIVED};
-use crate::server::{FLUSH_WAIT, RECORD_WAIT};
+use crate::server::{FLUSH_WAIT, RECORD_WAIT, Sink};
 use crate::settings::{RESERVED_ID, strict_json};
 use crate::spawn;
 use crate::tools::{self, GET_TOOL_DEFINITION, SEARCH_TOOLS};
 
 pub const CORE_EXE: &str = "codemode.exe";
-pub const RELAY_VERSION: u64 = 1;
+pub const RELAY_VERSION: u64 = 2;
 /// One relay frame, and each direction's total per run (R2).
 pub const MAX_FRAME: usize = 1024 * 1024 + 64 * 1024;
 pub const MAX_TOTAL: u64 = 3 * 1024 * 1024;
@@ -138,6 +140,7 @@ impl CoreLaunch {
             args: &["relay"],
             cwd: exe.parent().unwrap_or(install),
             system_root: system_root.as_deref(),
+            env: &[],
             kill_on_drop: false,
         };
         // Created suspended, resumed only after the Job check; a failed start keeps no child but the slot's.
@@ -274,7 +277,7 @@ pub enum Stop {
 pub struct RunCtl {
     order: OnceLock<Arc<Mutex<()>>>,
     /// The run's downstream scope: a stop request ends its authority at once, under the order gate.
-    owner: OnceLock<Arc<crate::guard::RequestReceive>>,
+    owner: OnceLock<Arc<RequestBudget>>,
     /// The Host guard's entry ticket of the admission this run belongs to: its scope binds to that admission alone.
     ticket: OnceLock<u64>,
     stop: watch::Sender<Option<Stop>>,
@@ -292,12 +295,26 @@ pub struct RunCtl {
     /// A core exists and its independent lifecycle owner ([`backstop`]) settles this record: the run task's own end,
     /// failed or lost, no longer does.
     lifecycle: std::sync::atomic::AtomicBool,
+    /// The session's record, in which each discovery of this run counts what it left out ([`Self::omitted`]).
+    record: OnceLock<Arc<Sink>>,
 }
 
 impl RunCtl {
     /// Binds the run's scope, created later in its own task, to the admission this ticket names.
     pub(crate) fn bind_ticket(&self, ticket: u64) {
         let _ = self.ticket.set(ticket);
+    }
+
+    /// The session's record that this run's discoveries count in.
+    pub(crate) fn record_to(&self, sink: Arc<Sink>) {
+        let _ = self.record.set(sink);
+    }
+
+    /// What one discovery of this run left out (p4-server-registry S8), counted once, as a Host discovery's is.
+    fn omitted(&self, omitted: &tools::Omitted) {
+        if let Some(sink) = self.record.get() {
+            sink.omitted(omitted);
+        }
     }
 }
 
@@ -316,6 +333,7 @@ impl Default for RunCtl {
             t0: OnceLock::new(),
             completed: OnceLock::new(),
             lifecycle: std::sync::atomic::AtomicBool::new(false),
+            record: OnceLock::new(),
         }
     }
 }
@@ -475,9 +493,16 @@ pub struct Env {
     pub core: Arc<CoreLaunch>,
 }
 
-/// R3: the allowed pairs of the trusted settings plus the two reserved pairs, fixed before the core starts.
+/// R3, S8, S16: the explicit `allow` pairs in server-ID order, one `*` pair for each server whose `allow` is omitted,
+/// then the two reserved pairs; fixed before the core starts, with no listing, start or send. The registry limits
+/// (S1) keep it within the core's 64 pairs.
 pub fn announced(registration: &Registration) -> Vec<(String, String)> {
     let mut pairs = registration.pairs();
+    for server in registration.registry().servers() {
+        if server.allow.is_none() {
+            pairs.push((server.id.clone(), "*".to_owned()));
+        }
+    }
     for tool in [SEARCH_TOOLS, GET_TOOL_DEFINITION] {
         pairs.push((RESERVED_ID.to_owned(), tool.to_owned()));
     }
@@ -836,12 +861,15 @@ struct Queued {
     alt: Option<Alt>,
 }
 
-/// The classified error frame of one relayed call, built only if a tools change or a cap trip is accepted before the
-/// prepared success has handed off its first byte (R6). The call keeps its received state.
+/// The classified error frame of one relayed call, built only if a tools change or a cap trip is accepted, or for a
+/// discovery a connection of its own binding closes (p4-server-registry S8), before the prepared success has handed off
+/// its first byte (R6). The call keeps its received state.
 struct Alt {
     call_id: u64,
     tool: bool,
-    owner: Arc<RequestReceive>,
+    owner: Arc<RequestBudget>,
+    /// The connections this call's discovery listed on; empty for a tool call.
+    binding: Binding,
 }
 
 impl Alt {
@@ -1477,7 +1505,13 @@ impl Out {
             // error instead (R6), decided once, here with the poll, under the same gate. After a handed-off byte it
             // is final. The replacement must fit the frame and total caps as any queued frame; otherwise it is the
             // same violation, and neither frame is written.
-            let discovery = frame.alt.as_ref().is_some_and(|a| !a.tool);
+            // A discovery result is also replaced by the loss of its own binding, never by another call's; a delivered
+            // tool result is not.
+            let binding = frame
+                .alt
+                .as_ref()
+                .filter(|a| !a.tool)
+                .map_or(&[][..], |a| &a.binding[..]);
             if *off == 0
                 && frame.kind == Kind::Result
                 && frame.alt.is_some()
@@ -1485,7 +1519,7 @@ impl Out {
                     .ctl
                     .owner
                     .get()
-                    .and_then(|owner| owner.trip_for(discovery))
+                    .and_then(|owner| owner.trip_for(binding))
                 && let Some(alt) = frame.alt.take()
             {
                 let swapped = alt.frame(trip);
@@ -1649,7 +1683,7 @@ async fn observe_flush(w: &mut (dyn AsyncWrite + Send + Unpin), out: &Out) -> Re
     }
 }
 
-/// A valid `hello` (exactly `type`, `relay_version` 1 and an integer `ipc_version`) and its `ipc_version`, which is
+/// A valid `hello` (exactly `type`, `relay_version` 2 and an integer `ipc_version`) and its `ipc_version`, which is
 /// diagnostic only and compared with nothing.
 pub fn hello_ipc_version(bytes: &[u8]) -> Option<u64> {
     let Some(Value::Object(o)) = strict_json(bytes) else {
@@ -1980,8 +2014,10 @@ fn tool_outcome(
 }
 
 /// R6: one relayed `tool_call`: the outcome for the core and, for a tool route, the call's §10.8 state.
+#[allow(clippy::too_many_arguments)]
 async fn dispatch(
     env: &Env,
+    ctl: &RunCtl,
     scope: &RequestScope<'_>,
     server_id: String,
     tool_id: String,
@@ -1993,8 +2029,8 @@ async fn dispatch(
         || json!({"status": NOT_DISPATCHED, "error": body(Code::AuthorizationDenied, None)});
     if server_id == RESERVED_ID {
         let outcome = match tool_id.as_str() {
-            SEARCH_TOOLS | GET_TOOL_DEFINITION => response(
-                tools::discovery(
+            SEARCH_TOOLS | GET_TOOL_DEFINITION => {
+                let (out, omitted) = tools::discovery(
                     &env.registration,
                     &env.principal,
                     scope,
@@ -2003,17 +2039,16 @@ async fn dispatch(
                     modern,
                     id,
                 )
-                .await,
-            ),
+                .await;
+                ctl.omitted(&omitted);
+                response(out)
+            }
             _ => denied(),
         };
         return (outcome, None);
     }
     let target = Target::Tool(server_id, tool_id.clone());
-    if !env
-        .registration
-        .allows_call(&env.principal, &target, &arguments)
-    {
+    if decide(&env.registration, &env.principal, &target) != Decision::Allow {
         return (denied(), Some(NOT_DISPATCHED));
     }
     let mut call = CallToolRequestParams::new(tool_id);
@@ -2400,10 +2435,13 @@ pub async fn run(
                     } else {
                         outcome
                     };
+                    // Taken for every call, so that each discovery is bound to the connections it listed on alone.
+                    let binding = scope.binding();
                     let alt = replaceable(&outcome).then(|| Alt {
                         call_id,
                         tool: open.tool,
                         owner: scope.owner().clone(),
+                        binding,
                     });
                     open.settle(&env, state, &mut ledger);
                     to_core.send_replaceable(
@@ -2446,7 +2484,7 @@ pub async fn run(
                                 core_frame(&bytes)
                         {
                             let open = Open::new(&env, &scope, call_id, &server_id, &tool_id);
-                            let call = dispatch(&env, &scope, server_id, tool_id, arguments, modern, &id);
+                            let call = dispatch(&env, &ctl, &scope, server_id, tool_id, arguments, modern, &id);
                             pending = Some((open, Box::pin(call)));
                         }
                         ctl.verdict("accept");
@@ -3010,13 +3048,16 @@ mod tests {
 
     #[tokio::test]
     async fn a_trip_frame_keeps_the_received_state_and_names_the_classified_code() {
-        let owner =
-            crate::guard::SynthState::new().begin_request(Instant::now() + Duration::from_secs(60));
+        let owner = crate::guard::SynthState::new()
+            .begin_request(Instant::now() + Duration::from_secs(60))
+            .budget()
+            .clone();
         for (tool, key) in [(true, "error"), (false, "result")] {
             let alt = Alt {
                 call_id: 7,
                 tool,
                 owner: owner.clone(),
+                binding: Vec::new(),
             };
             let frame = alt.frame(crate::guard::Trip::MetadataChanged);
             let value: Value = serde_json::from_slice(&frame[4..]).unwrap();
@@ -3089,18 +3130,14 @@ mod tests {
     pub(super) fn core_downstream(
         job: Arc<dyn crate::job::JobProvider + Send + Sync>,
     ) -> Downstream {
-        use crate::settings::{Host, Mode, Settings};
+        use crate::settings::Mode;
         Downstream::new(
-            Registration::from_settings(&Settings {
-                profiles: BTreeMap::new(),
-                servers: vec![],
-            }),
-            Principal {
-                mode: Mode::H,
-                host: Some(Host::Codex),
-            },
+            Registration::default(),
+            Principal { mode: Mode::H },
             job,
-            crate::downstream::Launch::Pipes(Box::new(|| Err(io::ErrorKind::Unsupported.into()))),
+            crate::downstream::Launch::Pipes(Box::new(|_: &str| {
+                Err(io::ErrorKind::Unsupported.into())
+            })),
         )
     }
 
@@ -3310,18 +3347,66 @@ mod tests {
         }
     }
 
+    /// S8, S16: the explicit pairs in server-ID order, then one `*` pair per server whose `allow` is omitted (whatever
+    /// it lists: the registration alone decides), then the two reserved pairs; within the core's 64 at the S1 limit.
+    #[test]
+    fn announce_uses_pairs_then_wildcards() {
+        use crate::settings::{Registry, ServerEntry, Transport};
+        let entry = |id: &str, allow: Option<&[String]>| ServerEntry {
+            id: id.to_owned(),
+            transport: Transport::Stdio {
+                command: id.to_owned(),
+                args: Vec::new(),
+                env: Vec::new(),
+            },
+            allow: allow.map(|a| a.iter().cloned().collect()),
+            unresolved: false,
+        };
+        let names = |n: &[&str]| -> Vec<String> { n.iter().map(|s| (*s).to_owned()).collect() };
+        let pair = |s: &str, t: &str| (s.to_owned(), t.to_owned());
+        let registration = Registration::from(Registry::new(vec![
+            entry("zulu", None),
+            entry("bravo", Some(&names(&["y", "x"]))),
+            entry("none", Some(&[])),
+            entry("alpha", None),
+            entry("echo", Some(&names(&["t"]))),
+        ]));
+        assert_eq!(
+            announced(&registration),
+            [
+                pair("bravo", "x"),
+                pair("bravo", "y"),
+                pair("echo", "t"),
+                pair("alpha", "*"),
+                pair("zulu", "*"),
+                pair(RESERVED_ID, SEARCH_TOOLS),
+                pair(RESERVED_ID, GET_TOOL_DEFINITION),
+            ]
+        );
+        // The most S1 admits: 62 entries over the effective set, so 64 with the reserved pairs.
+        let many: Vec<String> = (0..61).map(|i| format!("t{i:02}")).collect();
+        let full = Registration::from(Registry::new(vec![
+            entry("many", Some(&many)),
+            entry("wild", None),
+        ]));
+        let pairs = announced(&full);
+        assert_eq!(pairs.len(), 64);
+        assert_eq!(pairs[61], pair("wild", "*"));
+    }
+
     #[test]
     fn hello_and_core_frames() {
         assert_eq!(
-            hello_ipc_version(br#"{"type":"hello","relay_version":1,"ipc_version":2}"#),
+            hello_ipc_version(br#"{"type":"hello","relay_version":2,"ipc_version":2}"#),
             Some(2)
         );
         for bad in [
             &br#"{"type":"hello","ipc_version":2}"#[..],
-            br#"{"type":"hello","relay_version":2,"ipc_version":2}"#,
-            br#"{"type":"hello","relay_version":"1","ipc_version":2}"#,
-            br#"{"type":"hello","relay_version":1,"ipc_version":2,"x":1}"#,
-            br#"{"type":"hello","relay_version":1,"relay_version":1,"ipc_version":2}"#,
+            br#"{"type":"hello","relay_version":3,"ipc_version":2}"#,
+            br#"{"type":"hello","relay_version":1,"ipc_version":2}"#,
+            br#"{"type":"hello","relay_version":"2","ipc_version":2}"#,
+            br#"{"type":"hello","relay_version":2,"ipc_version":2,"x":1}"#,
+            br#"{"type":"hello","relay_version":2,"relay_version":2,"ipc_version":2}"#,
             br#"{"type":"started"}"#,
             b"x",
         ] {
@@ -3372,7 +3457,7 @@ mod tests {
         spawn_synth_guard,
     };
     use crate::job::FakeJob;
-    use crate::settings::{Host, Mode, ServerEntry, Settings};
+    use crate::settings::Mode;
 
     const ALL: usize = usize::MAX;
 
@@ -3473,13 +3558,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn controls_r1_f5_the_real_run_stop_wakes_a_blocked_writer() {
         for reach in ["queued", "pending", "prefix", "full"] {
-            let state = SynthState::for_policy(
-                true,
-                Principal {
-                    mode: Mode::G,
-                    host: Some(Host::Codex),
-                },
-            );
+            let state = SynthState::for_policy(true, Principal { mode: Mode::G });
             let adapter = Script::default();
             let (_synth_out, from_synth) = duplex(1 << 20);
             let mut pipes = spawn_synth_guard(state.clone(), from_synth, adapter.clone());
@@ -3488,7 +3567,7 @@ mod tests {
             let owner = state.begin_request(far);
             let ctl = RunCtl::default();
             ctl.order.set(owner.order.clone()).unwrap();
-            ctl.owner.set(owner.clone()).unwrap();
+            ctl.owner.set(owner.budget().clone()).unwrap();
             let deadline = owner.deadline();
 
             let id = if reach == "queued" { 2 } else { 1 };
@@ -3638,7 +3717,7 @@ mod tests {
         let cancels_seen = cancels.clone();
         let (discovers_seen, initializes_seen) = (discovers.clone(), initializes.clone());
         let on_call = Arc::new(on_call);
-        let launch = Launch::Pipes(Box::new(move || {
+        let launch = Launch::Pipes(Box::new(move |_: &str| {
             let (ours, theirs) = duplex(4 * 1024 * 1024);
             let mut inject = rx.lock().unwrap().take().expect("one connection");
             let (counted, on_call) = (counted.clone(), on_call.clone());
@@ -3752,19 +3831,10 @@ mod tests {
     /// [`downstream_with`] over a recipient of either generation ([`recipient_revision`]).
     pub(super) fn downstream_revision(on_call: OnCall, modern: bool) -> (Downstream, Recipient) {
         let (launch, recipient) = recipient_revision(on_call, modern);
-        let registration = Registration::from_settings(&Settings {
-            profiles: BTreeMap::new(),
-            servers: vec![ServerEntry {
-                server_id: "synth".into(),
-                allow: vec!["echo".into()],
-            }],
-        });
+        let registration = Registration::listed(&[("synth", &["echo"])]);
         let downstream = Downstream::new(
             registration,
-            Principal {
-                mode: Mode::H,
-                host: Some(Host::Codex),
-            },
+            Principal { mode: Mode::H },
             Arc::new(FakeJob(Ok(()))),
             launch,
         );
@@ -4269,7 +4339,7 @@ mod relay_order {
     use super::*;
     use crate::guard::{Answer, HostGuard, HostHandle, Reply, SessionEnd, SynthClose};
     use crate::job::FakeJob;
-    use crate::settings::{Host, Mode, Settings};
+    use crate::settings::{Host, Mode};
     use std::sync::atomic::{AtomicBool, AtomicUsize};
     use tokio::io::{AsyncWriteExt, DuplexStream, ReadHalf, SimplexStream, WriteHalf, duplex};
 
@@ -4468,7 +4538,7 @@ mod relay_order {
     }
 
     fn run_value() -> Value {
-        json!({"type": "run", "relay_version": 1, "code": "g", "announced": []})
+        json!({"type": "run", "relay_version": 2, "code": "g", "announced": []})
     }
 
     fn run_frame() -> Vec<u8> {
@@ -4486,7 +4556,7 @@ mod relay_order {
     }
 
     fn hello() -> Value {
-        json!({"type": "hello", "relay_version": 1, "ipc_version": 2})
+        json!({"type": "hello", "relay_version": 2, "ipc_version": 2})
     }
 
     fn call(id: u64) -> Value {
@@ -4503,19 +4573,22 @@ mod relay_order {
         out: Arc<Out>,
         a: Adapter,
         task: tokio::task::JoinHandle<()>,
-        owner: Arc<RequestReceive>,
+        owner: Arc<RequestBudget>,
         run_len: usize,
     }
 
     async fn swap_rig() -> Swap {
         swap_rig_for(
-            crate::guard::SynthState::new().begin_request(Instant::now() + Duration::from_secs(60)),
+            crate::guard::SynthState::new()
+                .begin_request(Instant::now() + Duration::from_secs(60))
+                .budget()
+                .clone(),
         )
         .await
     }
 
     /// As [swap_rig] over a scope the caller began, so the scope's binding is the real downstream's.
-    async fn swap_rig_for(owner: Arc<RequestReceive>) -> Swap {
+    async fn swap_rig_for(owner: Arc<RequestBudget>) -> Swap {
         let ctl = Arc::new(RunCtl::default());
         let _ = ctl.order.set(owner.order.clone());
         ctl.owner.set(owner.clone()).unwrap();
@@ -4539,11 +4612,12 @@ mod relay_order {
         }
     }
 
-    fn alt_for(owner: &Arc<RequestReceive>) -> Alt {
+    fn alt_for(owner: &Arc<RequestBudget>) -> Alt {
         Alt {
             call_id: 0,
             tool: true,
             owner: owner.clone(),
+            binding: Vec::new(),
         }
     }
 
@@ -4558,14 +4632,16 @@ mod relay_order {
             (crate::guard::Trip::Limit, "while_pending"),
         ] {
             let w = swap_rig().await;
-            let set = |owner: &RequestReceive| match trip {
+            let set = |owner: &RequestBudget| match trip {
                 crate::guard::Trip::MetadataChanged => {
                     owner.list_changed.store(true, Ordering::SeqCst)
                 }
                 crate::guard::Trip::Limit => owner
                     .bytes
                     .store(crate::guard::REQUEST_RECEIVE_CAP + 1, Ordering::SeqCst),
-                crate::guard::Trip::Unavailable => owner.binding_lost.store(true, Ordering::SeqCst),
+                crate::guard::Trip::Unavailable => {
+                    unreachable!("a binding's loss, not the owner's")
+                }
             };
             if when == "before_first_poll" {
                 set(&w.owner);
@@ -4620,11 +4696,14 @@ mod relay_order {
     async fn a_lost_binding_replaces_only_an_unwritten_discovery_result_in_the_relay() {
         for (tool, replaced) in [(false, true), (true, false)] {
             let w = swap_rig().await;
-            w.owner.binding_lost.store(true, Ordering::SeqCst);
+            // The call listed on a connection that closed before its result's first byte.
+            let lost = crate::guard::SynthState::new();
+            lost.close(crate::guard::SynthClose::Exited);
             let alt = Alt {
                 call_id: 0,
                 tool,
                 owner: w.owner.clone(),
+                binding: vec![Arc::downgrade(&lost)],
             };
             let expected = if replaced {
                 alt.frame(crate::guard::Trip::Unavailable)
@@ -4670,8 +4749,11 @@ mod relay_order {
                     .await
                     .expect("the metadata acquisition");
                 assert_eq!(ds.guard().generation(), 1, "{tag}: one connection");
+                // The acquisition's binding: the one connection it listed on.
+                let binding = scope.binding();
+                assert_eq!(binding.len(), 1, "{tag}");
                 assert!(
-                    !scope.owner().binding_lost.load(Ordering::SeqCst),
+                    scope.owner().trip_for(&binding).is_none(),
                     "{tag}: the binding is still open"
                 );
                 let w = swap_rig_for(scope.owner().clone()).await;
@@ -4679,6 +4761,7 @@ mod relay_order {
                     call_id: 0,
                     tool,
                     owner: scope.owner().clone(),
+                    binding: binding.clone(),
                 };
                 let expected = if replaced {
                     alt.frame(crate::guard::Trip::Unavailable)
@@ -4699,9 +4782,10 @@ mod relay_order {
                     Some(crate::guard::SynthClose::Shutdown),
                     "{tag}"
                 );
-                assert!(
-                    scope.owner().binding_lost.load(Ordering::SeqCst),
-                    "{tag}: the close itself marked the scope"
+                assert_eq!(
+                    scope.owner().trip_for(&binding),
+                    Some(crate::guard::Trip::Unavailable),
+                    "{tag}: the close itself is the binding's loss"
                 );
                 w.a.open();
                 until("the frame", {
@@ -6103,7 +6187,7 @@ mod relay_order {
     }
 
     /// The Host's stop reaches the actual guard; returns once the guard itself shows the request no longer live.
-    async fn accept(host: &mut HostSide, owner: &Arc<crate::guard::RequestReceive>, how: Accept) {
+    async fn accept(host: &mut HostSide, owner: &Arc<RequestBudget>, how: Accept) {
         match how {
             Accept::Cancel => {
                 let mut line = serde_json::to_vec(&json!({"jsonrpc": "2.0",
@@ -6413,14 +6497,8 @@ mod relay_order {
             downstream.hold_core_writer(fate);
         }
         let env = Env {
-            registration: Registration::from_settings(&Settings {
-                profiles: BTreeMap::new(),
-                servers: vec![],
-            }),
-            principal: Principal {
-                mode: Mode::G,
-                host: Some(Host::Codex),
-            },
+            registration: Registration::default(),
+            principal: Principal { mode: Mode::G },
             downstream,
             core: Arc::new(CoreLaunch::Pipes(Box::new(move || {
                 counted.fetch_add(1, Ordering::SeqCst);
@@ -6742,33 +6820,15 @@ mod relay_order {
 
     /// The registration of one settings version: the v1 compatibility list, or an exact v2 selection whose profile is
     /// the principal's. The Host revision (`modern`) and the mode are separate axes of their own.
-    fn registration(v2: bool) -> Registration {
-        if v2 {
-            let grants = crate::broker::Grants::default();
-            Registration::selected(
-                "lifetime",
-                crate::settings::Profile {
-                    mode: Mode::G,
-                    host: Some(Host::Codex),
-                    record: false,
-                },
-                grants,
-            )
-        } else {
-            Registration::from_settings(&Settings {
-                profiles: BTreeMap::new(),
-                servers: vec![],
-            })
-        }
+    fn registration(_v2: bool) -> Registration {
+        // Interim (p4-server-registry task 1): both policy formats are the one registration now.
+        Registration::default()
     }
 
     fn env_over(launch: CoreLaunch, v2: bool) -> Env {
         Env {
             registration: registration(v2),
-            principal: Principal {
-                mode: Mode::G,
-                host: Some(Host::Codex),
-            },
+            principal: Principal { mode: Mode::G },
             downstream: Arc::new(super::tests::core_downstream(Arc::new(FakeJob(Ok(()))))),
             core: Arc::new(launch),
         }
@@ -7790,7 +7850,7 @@ mod relay_order {
         host: HostSide,
         task: tokio::task::JoinHandle<CallToolResult>,
         ctl: Arc<RunCtl>,
-        owner: Arc<crate::guard::RequestReceive>,
+        owner: Arc<RequestBudget>,
         input: Adapter,
     }
 
@@ -8762,17 +8822,8 @@ mod relay_order {
                 input.open();
                 let trip = Arc::new(Trip::default());
                 let env = Env {
-                    registration: Registration::from_settings(&Settings {
-                        profiles: BTreeMap::new(),
-                        servers: vec![crate::settings::ServerEntry {
-                            server_id: "synth".into(),
-                            allow: vec!["echo".into()],
-                        }],
-                    }),
-                    principal: Principal {
-                        mode: Mode::G,
-                        host: Some(Host::Codex),
-                    },
+                    registration: Registration::listed(&[("synth", &["echo"])]),
+                    principal: Principal { mode: Mode::G },
                     downstream: ds.clone(),
                     core: Arc::new(faulty_launch(
                         Waits::Never,
@@ -8965,24 +9016,20 @@ mod relay_order {
                         let (ds, probe) = downstream_with(Box::new(|m| vec![reply_for(m, 4)]));
                         let ds = Arc::new(ds);
                         // No warm-up: the Host guard must attach before any scope begins, and the call prepares and
-                        // starts the one connection itself.
+                        // starts the one connection itself. A search lists only an open link (S7): for it the link
+                        // starts first, in the background as at serve start.
                         let host = host_side(&ds, exact).await;
+                        if !tool {
+                            ds.start_all();
+                            ds.started().await;
+                        }
                         let log: Log = Arc::default();
                         let stdout: Arc<Mutex<Option<DuplexStream>>> = Arc::default();
                         let input = Adapter::default();
                         input.open();
                         let env = Env {
-                            registration: Registration::from_settings(&Settings {
-                                profiles: BTreeMap::new(),
-                                servers: vec![crate::settings::ServerEntry {
-                                    server_id: "synth".into(),
-                                    allow: vec!["echo".into()],
-                                }],
-                            }),
-                            principal: Principal {
-                                mode: Mode::G,
-                                host: Some(Host::Codex),
-                            },
+                            registration: Registration::listed(&[("synth", &["echo"])]),
+                            principal: Principal { mode: Mode::G },
                             downstream: ds.clone(),
                             core: Arc::new(probe_launch_over(
                                 Waits::Never,
@@ -9442,10 +9489,7 @@ mod relay_order {
         ));
         let gateway = crate::server::Gateway::with_core(
             registration(false),
-            Principal {
-                mode: Mode::G,
-                host: Some(Host::Codex),
-            },
+            Principal { mode: Mode::G },
             ds.clone(),
             sink.clone(),
             launch,
@@ -10219,23 +10263,8 @@ mod relay_order {
                 for mode in [Mode::G, Mode::H] {
                     let label = format!("modern={modern} v2={v2} mode={mode:?}");
                     let (mut env, starts) = admission(None);
-                    env.principal = Principal {
-                        mode,
-                        host: Some(Host::Codex),
-                    };
-                    env.registration = if v2 {
-                        Registration::selected(
-                            "axes",
-                            crate::settings::Profile {
-                                mode,
-                                host: Some(Host::Codex),
-                                record: false,
-                            },
-                            crate::broker::Grants::default(),
-                        )
-                    } else {
-                        registration(false)
-                    };
+                    env.principal = Principal { mode };
+                    env.registration = registration(v2);
                     let allowed = mode == Mode::G;
                     let result = run(
                         env,
@@ -10421,28 +10450,9 @@ mod relay_order {
     }
 
     /// The G registration of one policy format that permits the run and the synthetic echo.
-    fn relay_registration(v2: bool) -> Registration {
-        if v2 {
-            let mut grants = crate::broker::Grants::default();
-            grants.insert(crate::broker::Grant::EchoSynthetic);
-            Registration::selected(
-                "session",
-                crate::settings::Profile {
-                    mode: Mode::G,
-                    host: Some(Host::Codex),
-                    record: false,
-                },
-                grants,
-            )
-        } else {
-            Registration::from_settings(&Settings {
-                profiles: BTreeMap::new(),
-                servers: vec![crate::settings::ServerEntry {
-                    server_id: "synth".into(),
-                    allow: vec!["echo".into()],
-                }],
-            })
-        }
+    fn relay_registration(_v2: bool) -> Registration {
+        // Interim (p4-server-registry task 1): both policy formats are the one registration now.
+        Registration::listed(&[("synth", &["echo"])])
     }
 
     /// The one call's ledger entry as the run loop inserted it, by route: its identity, the sends made since dispatch
@@ -10501,10 +10511,7 @@ mod relay_order {
         super::LEDGER_END.with(|l| *l.borrow_mut() = None);
         let (launch, probe) = recipient_revision(Box::new(|m| vec![reply_for(m, 4)]), down_modern);
         let registration = relay_registration(v2);
-        let principal = Principal {
-            mode: Mode::G,
-            host: Some(Host::Codex),
-        };
+        let principal = Principal { mode: Mode::G };
         let ds = Arc::new(Downstream::new(
             registration.clone(),
             principal,
@@ -10528,7 +10535,7 @@ mod relay_order {
             guard_in,
             guard_out,
             crate::server::guard_answer(principal, sink.clone()),
-            registration.v2(),
+            v2,
         );
         let handle = guard.handle.clone();
         let gateway =
@@ -11668,10 +11675,7 @@ mod relay_order {
     }
 
     fn principal_g() -> Principal {
-        Principal {
-            mode: Mode::G,
-            host: Some(Host::Codex),
-        }
+        Principal { mode: Mode::G }
     }
 
     /// Another run is refused while the earlier core writer has not positively settled, before any core start.
@@ -12152,28 +12156,9 @@ mod relay_order {
 
     /// The H profile's registration of one policy format over the synthetic echo: the v1 list, or the exact v2 selection
     /// that grants only the synthetic echo (its one permitted argument is the one the cells send).
-    fn h_registration(v2: bool) -> Registration {
-        if v2 {
-            let mut grants = crate::broker::Grants::default();
-            grants.insert(crate::broker::Grant::EchoSynthetic);
-            Registration::selected(
-                "session",
-                crate::settings::Profile {
-                    mode: Mode::H,
-                    host: Some(Host::Codex),
-                    record: false,
-                },
-                grants,
-            )
-        } else {
-            Registration::from_settings(&Settings {
-                profiles: BTreeMap::new(),
-                servers: vec![crate::settings::ServerEntry {
-                    server_id: "synth".into(),
-                    allow: vec!["echo".into()],
-                }],
-            })
-        }
+    fn h_registration(_v2: bool) -> Registration {
+        // Interim (p4-server-registry task 1): both policy formats are the one registration now.
+        Registration::listed(&[("synth", &["echo"])])
     }
 
     /// The Gateway's Host output through the production wrapper over a real pipe (the actual host_writer of the real
@@ -12195,10 +12180,7 @@ mod relay_order {
             recipient_revision(Box::new(|m| vec![reply_for(m, 64 * 1024)]), modern_peer);
         own_result(&probe);
         let registration = h_registration(v2);
-        let principal = Principal {
-            mode: Mode::H,
-            host: Some(Host::Codex),
-        };
+        let principal = Principal { mode: Mode::H };
         let ds = Arc::new(Downstream::new(
             registration.clone(),
             principal,
@@ -12229,7 +12211,7 @@ mod relay_order {
         let _idle = (idle_out, idle_w);
         let (mut host_in, guard_in) = duplex(1 << 20);
         let answer = crate::server::guard_answer(principal, sink.clone());
-        let exact = registration.v2();
+        let exact = v2;
         let guard = match &device {
             Some(device) => HostGuard::for_policy(guard_in, device.wrap(output), answer, exact),
             None => HostGuard::for_policy(guard_in, output, answer, exact),
@@ -12668,7 +12650,7 @@ mod relay_order {
         tally: Arc<Mutex<Tally>>,
         launches: Arc<AtomicUsize>,
     ) -> Launch {
-        Launch::Pipes(Box::new(move || {
+        Launch::Pipes(Box::new(move |_: &str| {
             launches.fetch_add(1, Ordering::SeqCst);
             let (to_peer_r, to_peer_w) = std::io::pipe()?;
             let (from_peer_r, from_peer_w) = std::io::pipe()?;
@@ -12779,7 +12761,7 @@ mod relay_order {
         launches: Arc<AtomicUsize>,
         prefill: Arc<Prefill>,
     ) -> Launch {
-        Launch::Pipes(Box::new(move || {
+        Launch::Pipes(Box::new(move |_: &str| {
             launches.fetch_add(1, Ordering::SeqCst);
             let (to_peer_r, to_peer_w) = std::io::pipe()?;
             let (from_peer_r, from_peer_w) = std::io::pipe()?;
@@ -12808,10 +12790,7 @@ mod relay_order {
     fn synth_downstream(launch: Launch, v2: bool) -> Downstream {
         Downstream::new(
             h_registration(v2),
-            Principal {
-                mode: Mode::H,
-                host: Some(Host::Codex),
-            },
+            Principal { mode: Mode::H },
             Arc::new(FakeJob(Ok(()))),
             launch,
         )
@@ -12909,7 +12888,14 @@ mod relay_order {
             }
         };
         let (result, ()) = tokio::join!(call, control);
-        if !release {
+        if release {
+            // The call ends on the peer's reply; the writer observes the line's flush on its own task, so the tally is
+            // copied only once that flush is counted (or the bound fails the cell).
+            pipe_wait("the call's flush was observed", || {
+                tally.lock().unwrap().flushed > base.flushed
+            })
+            .await;
+        } else {
             pipe_wait("the adapter counted a write or flush failure", || {
                 let t = tally.lock().unwrap();
                 t.write_failed + t.flush_failed > base.write_failed + base.flush_failed
@@ -15895,7 +15881,7 @@ mod relay_order {
         gate: Arc<Mutex<GateState>>,
         route: RouteHandle,
     ) -> Launch {
-        Launch::Pipes(Box::new(move || {
+        Launch::Pipes(Box::new(move |_: &str| {
             launches.fetch_add(1, Ordering::SeqCst);
             let (to_peer_r, to_peer_w) = std::io::pipe()?;
             let (from_peer_r, from_peer_w) = std::io::pipe()?;
@@ -16028,8 +16014,8 @@ mod relay_order {
                 panic!("a pipe launch");
             };
             let (arm, route) = (closed.arm.clone(), closed.route.clone());
-            Launch::Pipes(Box::new(move || {
-                let (output, inner) = open()?;
+            Launch::Pipes(Box::new(move |id: &str| {
+                let (output, inner) = open(id)?;
                 let input: Box<dyn AsyncWrite + Send + Unpin> = Box::new(Routed {
                     inner,
                     arm: arm.clone(),

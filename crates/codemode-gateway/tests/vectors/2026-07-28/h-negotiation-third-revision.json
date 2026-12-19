@@ -1,10 +1,10 @@
 {
   "name": "h-negotiation-third-revision",
-  "purpose": "A synth that negotiates 2025-06-18 is refused with ProtocolError before send start, then stays closed (ServerUnavailable) with no restart.",
+  "purpose": "A synth that negotiates an unknown revision is refused at its background start before send start, then stays closed (ServerUnavailable) with no restart.",
   "host_revision": "2026-07-28",
   "synth": {
     "kind": "scripted",
-    "revision": "2025-06-18",
+    "revision": "1999-01-01",
     "on": {
       "server/discover": [
         [
@@ -24,7 +24,7 @@
             "jsonrpc": "2.0",
             "id": "$id",
             "result": {
-              "protocolVersion": "2025-06-18",
+              "protocolVersion": "1999-01-01",
               "capabilities": {
                 "tools": {}
               },
@@ -101,13 +101,13 @@
           "content": [
             {
               "type": "text",
-              "text": "The tool server broke the protocol."
+              "text": "The tool server is unavailable."
             }
           ],
           "isError": true,
           "structuredContent": {
             "codemode": {
-              "error": "ProtocolError",
+              "error": "ServerUnavailable",
               "call_state": "not_dispatched"
             }
           },

@@ -1,20 +1,29 @@
 //! AC-3 doctor rows (R10): newer other-profile record, no matching record, no-negotiation record,
-//! malformed, oversized and reparse-point record files, and the bounded newest-100 window.
+//! malformed, oversized and reparse-point record files, the bounded newest-100 window, and the server counts of the
+//! built Gateway's `doctor` (p4-server-registry S12).
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use codemode_gateway::doctor::{
-    Inputs, RMCP_VERSION, SynthCheck, build, check_core, check_synth, scan,
-};
+use codemode_gateway::doctor::{Inputs, RMCP_VERSION, SynthCheck, build, check_core, scan};
 use codemode_gateway::record::{
     HostCategory, JobResult, Record, Revision, Writer, records_dir, write_at,
 };
 use codemode_gateway::run::core_path;
-use codemode_gateway::settings::{Host, Mode, Profile};
-use codemode_gateway::start::{HintResult, Refusal, StartError};
+use codemode_gateway::settings::{Host, Mode, Profile, Registry};
+use codemode_gateway::start::{HINT_VAR, HintResult, Refusal, StartError};
+use serde_json::json;
+
+#[path = "support/private_root.rs"]
+mod private_root;
+use private_root::PrivateRoot;
+#[path = "support/bounded.rs"]
+mod bounded;
+#[path = "support/install.rs"]
+mod install;
+use install::Install;
 
 struct TestRoot(PathBuf);
 impl TestRoot {
@@ -60,12 +69,8 @@ fn at(secs: u64) -> SystemTime {
 
 const CANARY: &str = "SYNTH-CANARY-RPC";
 
-fn profile(mode: Mode, host: Host) -> Profile {
-    Profile {
-        mode,
-        host: Some(host),
-        record: true,
-    }
+fn profile(mode: Mode) -> Profile {
+    Profile { mode, record: true }
 }
 
 /// A valid record of the given profile with the Host revision negotiated (or not).
@@ -87,7 +92,7 @@ fn cc_g_matching() -> Record {
 }
 
 fn scan_cc_g(t: &TestRoot) -> codemode_gateway::doctor::Scan {
-    scan(&t.0, "cc-g", &profile(Mode::G, Host::ClaudeCode))
+    scan(&t.0, "cc-g", &profile(Mode::G))
 }
 
 #[test]
@@ -117,38 +122,17 @@ fn a_version_3_profile_reads_any_client_category_and_reports_it() {
         3,
     )
     .unwrap();
-    let v3 = Profile {
-        mode: Mode::G,
-        host: None,
-        record: true,
-    };
     // The newest record of the same label and mode, whatever its category; other labels and modes are skipped.
-    let o = scan(&t.0, "codex", &v3).observation.unwrap();
+    let o = scan(&t.0, "codex", &profile(Mode::G)).observation.unwrap();
     assert_eq!(o.time, "1970-01-01T00:16:40.000Z");
     assert_eq!(o.host, Some(HostCategory::Other));
-    // A version 1 or 2 profile keeps its Host rule and reports no category.
-    assert_eq!(
-        scan(&t.0, "codex", &profile(Mode::G, Host::Codex)).observation,
-        None
-    );
-    write_at(
-        &t.0,
-        &rec("codex", Mode::G, HostCategory::Codex, Revision::V20260728),
-        at(4_000),
-        4,
-    )
-    .unwrap();
-    let o = scan(&t.0, "codex", &profile(Mode::G, Host::Codex))
-        .observation
-        .unwrap();
-    assert_eq!(o.host, None);
 }
 
 #[test]
 fn newer_record_of_another_profile_is_skipped() {
     let t = TestRoot::new("doctor-other-profile");
     write_at(&t.0, &cc_g_matching(), at(1_000), 1).unwrap();
-    // Newer records differ in profile, mode or Host: none may be reported.
+    // Newer records differ in label or mode: none may be reported.
     write_at(
         &t.0,
         &rec(
@@ -171,20 +155,6 @@ fn newer_record_of_another_profile_is_skipped() {
         ),
         at(3_000),
         3,
-    )
-    .unwrap();
-    write_at(
-        &t.0,
-        &rec("cc-g", Mode::G, HostCategory::Codex, Revision::V20251125),
-        at(4_000),
-        4,
-    )
-    .unwrap();
-    write_at(
-        &t.0,
-        &rec("cc-g", Mode::G, HostCategory::Other, Revision::V20251125),
-        at(5_000),
-        5,
     )
     .unwrap();
     let s = scan_cc_g(&t);
@@ -279,10 +249,10 @@ fn bad_files_are_counted_and_never_printed() {
         root: Ok(&t.0),
         settings: Ok(()),
         host: None,
-        profile: Some(("cc-g", profile(Mode::G, Host::ClaudeCode))),
+        profile: Some(("cc-g", profile(Mode::G))),
         hint: Some(HintResult::Unverified),
         job_probe: JobResult::Ok,
-        synth: SynthCheck::Present,
+        registry: None,
         core: SynthCheck::Present,
         supported_revisions: &["2026-07-28", "2025-11-25"],
     })
@@ -356,14 +326,15 @@ fn object_shape_and_unresolved_inputs() {
     r.synth_revision = Revision::None;
     write_at(&t.0, &r, at(1_000), 1).unwrap();
     let revs = ["2026-07-28", "2025-11-25"];
+    let none_registered = Registry::default();
     let full = build(&Inputs {
         root: Ok(&t.0),
         settings: Ok(()),
         host: None,
-        profile: Some(("cc-g", profile(Mode::G, Host::ClaudeCode))),
+        profile: Some(("cc-g", profile(Mode::G))),
         hint: Some(HintResult::Match),
         job_probe: JobResult::Failed,
-        synth: SynthCheck::Link,
+        registry: Some(&none_registered),
         core: SynthCheck::Missing,
         supported_revisions: &revs,
     });
@@ -379,10 +350,10 @@ fn object_shape_and_unresolved_inputs() {
             "host": null,
             "mode": "G",
             "nested_code_mode": false,
-            "profile": {"name": "cc-g", "mode": "G", "host": "claude-code"},
             "hint": "match",
             "job_probe": "failed",
-            "synth": "link",
+            "servers": 0,
+            "servers_unresolved": 0,
             "core": "missing",
             "rmcp_version": RMCP_VERSION,
             "supported_revisions": ["2026-07-28", "2025-11-25"],
@@ -391,7 +362,8 @@ fn object_shape_and_unresolved_inputs() {
                 "host_revision": "2026-07-28",
                 "synth_revision": "none",
                 "job": "ok",
-                "time": "1970-01-01T00:16:40.000Z"
+                "time": "1970-01-01T00:16:40.000Z",
+                "host": "claude-code"
             },
             "invalid_records": 0
         })
@@ -407,7 +379,7 @@ fn object_shape_and_unresolved_inputs() {
         profile: None,
         hint: None,
         job_probe: JobResult::Ok,
-        synth: SynthCheck::Missing,
+        registry: None,
         core: SynthCheck::Link,
         supported_revisions: &revs,
     });
@@ -415,12 +387,19 @@ fn object_shape_and_unresolved_inputs() {
     assert_eq!(none["root_error"], "InstallDir");
     assert_eq!(none["settings_valid"], false);
     // The root is unknown and the file was not read: no path, no settings error or reason.
-    for member in ["settings_path", "settings_error", "settings_detail", "mode"] {
+    for member in [
+        "settings_path",
+        "settings_error",
+        "settings_detail",
+        "mode",
+        "servers",
+        "servers_unresolved",
+    ] {
         assert!(none[member].is_null(), "{member}");
     }
     assert_eq!(none["host"], "codex");
     assert_eq!(none["nested_code_mode"], false);
-    assert!(none["profile"].is_null() && none["hint"].is_null());
+    assert!(none["hint"].is_null());
     // With a resolved root the closed name and the reason are reported, and a missing Host entry stays null.
     let refused = build(&Inputs {
         root: Ok(&t.0),
@@ -432,7 +411,7 @@ fn object_shape_and_unresolved_inputs() {
         profile: None,
         hint: None,
         job_probe: JobResult::Ok,
-        synth: SynthCheck::Present,
+        registry: None,
         core: SynthCheck::Present,
         supported_revisions: &revs,
     });
@@ -440,52 +419,29 @@ fn object_shape_and_unresolved_inputs() {
     assert_eq!(refused["settings_error"], "SettingsInvalid");
     assert_eq!(refused["settings_detail"], "wrong type at $.mode");
     assert_eq!(refused["root_error"], serde_json::Value::Null);
-    // A version 3 profile has no Host: the profile object is null, the mode shows, and the observation reads the
-    // record of any client category and reports it.
+    // A version 3 start: no profile member, the mode shows, and the observation reads the record of any client category
+    // and reports it.
     let v3 = build(&Inputs {
         root: Ok(&t.0),
         settings: Ok(()),
         host: Some(Host::Codex),
-        profile: Some((
-            "codex",
-            Profile {
-                mode: Mode::G,
-                host: None,
-                record: true,
-            },
-        )),
+        profile: Some(("codex", profile(Mode::G))),
         hint: Some(HintResult::Contradiction),
         job_probe: JobResult::Ok,
-        synth: SynthCheck::Present,
+        registry: Some(&none_registered),
         core: SynthCheck::Present,
         supported_revisions: &revs,
     });
-    assert!(v3["profile"].is_null());
+    let members = v3.as_object().unwrap();
+    assert!(!members.contains_key("profile") && !members.contains_key("synth"));
     assert_eq!(
         (v3["mode"].as_str(), v3["host"].as_str()),
         (Some("G"), Some("codex"))
     );
     assert_eq!(v3["nested_code_mode"], true);
-    assert_eq!(none["synth"], "missing");
     assert_eq!(none["core"], "link");
     assert_eq!(none["observation"]["status"], "UNVERIFIED");
     assert_eq!(none["invalid_records"], 0);
-}
-
-#[test]
-fn synth_check_rows() {
-    let t = TestRoot::new("doctor-synth");
-    let exe = t.0.join("synth.exe");
-    assert_eq!(check_synth(&exe), SynthCheck::Missing);
-    fs::write(&exe, "").unwrap();
-    assert_eq!(check_synth(&exe), SynthCheck::Present);
-    assert_eq!(check_synth(&t.0), SynthCheck::Missing); // a directory is not the executable
-    let real = t.0.join("real");
-    fs::create_dir_all(&real).unwrap();
-    let link = t.0.join("synth-link");
-    junction(&link, &real);
-    assert_eq!(check_synth(&link), SynthCheck::Link);
-    fs::remove_dir(&link).unwrap();
 }
 
 #[test]
@@ -578,4 +534,72 @@ fn core_check_rows() {
     junction(&exe, &real);
     assert_eq!(check_core(&t.0), SynthCheck::Link);
     fs::remove_dir(&exe).unwrap();
+}
+
+/// The built Gateway's `doctor` with these arguments, run in `cwd` with `env` added: its one JSON line.
+fn doctor_in(
+    install: &Install,
+    args: &[&str],
+    cwd: &Path,
+    env: &[(&str, &str)],
+) -> serde_json::Value {
+    let mut full = vec!["doctor"];
+    full.extend_from_slice(args);
+    let mut command = install.command(&full);
+    command
+        .current_dir(cwd)
+        .env_remove(HINT_VAR)
+        .envs(env.iter().copied());
+    let out = bounded::run(
+        &install.root,
+        &mut command,
+        Instant::now() + Duration::from_secs(15),
+    );
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stderr.is_empty());
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(text.lines().count(), 1, "{text}");
+    for banned in ["srv-", "CM_DOCTOR_ABSENT", "server.exe"] {
+        assert!(!text.contains(banned), "{banned} in {text}");
+    }
+    serde_json::from_str(&text).unwrap()
+}
+
+/// p4-server-registry S3, S12: `doctor --host codex` counts a registered repository's servers when run from that
+/// repository or below it, and only the global ones from elsewhere; `--host claude-code` keys on its own
+/// `CLAUDE_PROJECT_DIR` only, and no `--host` gives no key. Counts only: no ID, path or value is printed.
+#[test]
+fn doctor_counts_the_servers_of_its_own_repository_key() {
+    let install = Install::new("doctor-key");
+    let root = install.canonical_root();
+    let app = root.join("app");
+    let sub = app.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    let key = app.to_str().unwrap();
+    let settings = json!({"version": 3,
+        "servers": {"srv-g": {"transport": "stdio", "command": r"C:\tools\server.exe"}},
+        "repositories": {key: {"servers": {
+            "srv-a": {"transport": "stdio", "command": "srv-a"},
+            "srv-b": {"transport": "stdio", "command": "srv-b", "env": {"TOKEN": {"env": "CM_DOCTOR_ABSENT"}}}}}}});
+    install.write_settings(settings.to_string());
+    let counts = |d: &serde_json::Value| (d["servers"].as_u64(), d["servers_unresolved"].as_u64());
+    for cwd in [&app, &sub] {
+        let d = doctor_in(&install, &["--host", "codex"], cwd, &[]);
+        assert_eq!(d["settings_valid"], true);
+        assert_eq!(counts(&d), (Some(3), Some(1)), "{cwd:?}");
+        // The working directory is the key for codex alone.
+        for args in [&["--host", "claude-code"][..], &[]] {
+            let d = doctor_in(&install, args, cwd, &[]);
+            assert_eq!(counts(&d), (Some(1), Some(0)), "{args:?}");
+        }
+    }
+    let elsewhere = doctor_in(&install, &["--host", "codex"], &root, &[]);
+    assert_eq!(counts(&elsewhere), (Some(1), Some(0)));
+    let project = doctor_in(
+        &install,
+        &["--host", "claude-code"],
+        &root,
+        &[("CLAUDE_PROJECT_DIR", key)],
+    );
+    assert_eq!(counts(&project), (Some(3), Some(1)));
 }

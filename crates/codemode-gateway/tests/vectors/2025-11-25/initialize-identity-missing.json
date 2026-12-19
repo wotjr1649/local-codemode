@@ -48,10 +48,10 @@
       "tools/call": 0,
       "notifications/cancelled": 0
     },
-    "synth_starts": 0,
+    "synth_starts": 1,
     "record": {
       "host_revision": "none",
-      "synth_revision": "none",
+      "synth_revision": "2026-07-28",
       "late_replies": 0,
       "unexpressible_tools": 0
     }

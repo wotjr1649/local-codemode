@@ -24,7 +24,7 @@ use crate::doctor::{obj, text};
 use crate::latch::{self, Store};
 use crate::run_code::{Steps, admitted, body, launch, result_json};
 
-pub const RELAY_VERSION: u32 = 1;
+pub const RELAY_VERSION: u32 = 2;
 /// One relay frame, and each direction's total per run (spec R2).
 const MAX_FRAME: u32 = 1024 * 1024 + 64 * 1024;
 const MAX_TOTAL: u64 = 3 * 1024 * 1024;
@@ -215,7 +215,12 @@ fn validate(frame: &[u8]) -> Result<Request, ErrorBody> {
         let Some(pair) = pair else {
             return Err(form("announced form"));
         };
-        if announced.contains(&pair) {
+        // S16: a server-wide pair (`tool_id` exactly `*`) beside any other pair of its server repeats it.
+        let (server, tool) = &pair;
+        if announced
+            .iter()
+            .any(|(s, t)| s == server && (t == tool || t == "*" || tool == "*"))
+        {
             return Err(content("announced pair repeated", None));
         }
         announced.push(pair);
@@ -226,7 +231,11 @@ fn validate(frame: &[u8]) -> Result<Request, ErrorBody> {
     if announced.len() > MAX_ANNOUNCED {
         return Err(content("announced over 64 pairs", None));
     }
-    if announced.iter().any(|(s, t)| !ipc_id(s) || !ipc_id(t)) {
+    // The reserved discovery server is never announced server-wide.
+    if announced
+        .iter()
+        .any(|(s, t)| s == "*" || (s == "__codemode__" && t == "*") || !ipc_id(s) || !ipc_id(t))
+    {
         return Err(content("announced ID", None));
     }
     let bytes = |kind, observed: usize| {
@@ -469,9 +478,10 @@ impl<W: Write> Broker for RelayBroker<W> {
 
     fn authorize(&self, server_id: &str, tool_id: &str) -> bool {
         self.seen.set(self.seen.get() + 1);
+        // S16: `(server_id, "*")` admits every tool of that server; every other pair is exact.
         self.announced
             .iter()
-            .any(|(s, t)| s == server_id && t == tool_id)
+            .any(|(s, t)| s == server_id && (t == tool_id || t == "*"))
     }
 
     fn dispatch(
@@ -617,7 +627,7 @@ mod tests {
     use std::sync::mpsc;
 
     const RUN: &str = "0123456789abcdef0123456789abcdef";
-    const HELLO: &str = r#"{"type":"hello","relay_version":1,"ipc_version":2}"#;
+    const HELLO: &str = r#"{"type":"hello","relay_version":2,"ipc_version":2}"#;
 
     fn quiet() -> bool {
         false
@@ -660,7 +670,7 @@ mod tests {
     fn run_frame(code: &str, extra: &str) -> Vec<u8> {
         let code = String::from_utf8(text(code).to_bytes().unwrap()).unwrap();
         framed(
-            format!(r#"{{"type":"run","relay_version":1,"code":{code},"announced":[{{"server_id":"synth","tool_id":"echo"}}]{extra}}}"#)
+            format!(r#"{{"type":"run","relay_version":2,"code":{code},"announced":[{{"server_id":"synth","tool_id":"echo"}}]{extra}}}"#)
                 .as_bytes(),
         )
     }
@@ -956,6 +966,104 @@ mod tests {
         );
     }
 
+    /// S16: a server-wide pair admits every tool of its own server and nothing of another; exact pairs, the reserved
+    /// ones included, admit only themselves.
+    #[test]
+    fn a_wildcard_pair_admits_only_its_server() {
+        let announced = [
+            ("wild", "*"),
+            ("exact", "echo"),
+            ("codemode", "search_tools"),
+        ]
+        .map(|(s, t)| (s.to_owned(), t.to_owned()))
+        .to_vec();
+        let broker = RelayBroker {
+            announced,
+            out: Rc::new(RefCell::new(Out {
+                w: Vec::new(),
+                written: 0,
+            })),
+            shared: Arc::new(Shared::new(quiet, nothing)),
+            seen: Cell::new(0),
+        };
+        for (server_id, tool_id, admitted) in [
+            ("wild", "echo", true),
+            ("wild", "any_tool", true),
+            ("exact", "echo", true),
+            ("exact", "fail", false),
+            ("other", "echo", false),
+            ("wild-other", "echo", false),
+            ("codemode", "search_tools", true),
+            ("codemode", "get_tool_definition", false),
+        ] {
+            assert_eq!(
+                broker.authorize(server_id, tool_id),
+                admitted,
+                "{server_id} {tool_id}"
+            );
+        }
+        assert_eq!(
+            broker.out.borrow().written,
+            0,
+            "authorization writes no frame"
+        );
+    }
+
+    /// S16: the wildcard rules of the run frame; every refusal is at Validated.
+    #[test]
+    fn wildcard_validation_rows() {
+        let pair = |s: &str, t: &str| format!(r#"{{"server_id":"{s}","tool_id":"{t}"}}"#);
+        let run = |pairs: &[String]| {
+            format!(
+                r#"{{"type":"run","relay_version":2,"code":"1","announced":[{}]}}"#,
+                pairs.join(",")
+            )
+        };
+        let ok =
+            validate(run(&[pair("a", "*"), pair("b", "echo"), pair("c", "*")]).as_bytes()).unwrap();
+        let want =
+            [("a", "*"), ("b", "echo"), ("c", "*")].map(|(s, t)| (s.to_owned(), t.to_owned()));
+        assert_eq!(ok.announced, want);
+        let refused = |frame: String| {
+            let e = validate(frame.as_bytes()).unwrap_err();
+            (e.code, e.stage, e.message)
+        };
+        let repeated = (
+            ErrorCode::InvalidRequest,
+            Stage::Validated,
+            "announced pair repeated".to_owned(),
+        );
+        for pairs in [
+            [pair("a", "*"), pair("a", "echo")],
+            [pair("a", "echo"), pair("a", "*")],
+            [pair("a", "*"), pair("a", "*")],
+        ] {
+            assert_eq!(refused(run(&pairs)), repeated, "{pairs:?}");
+        }
+        let id = (
+            ErrorCode::InvalidRequest,
+            Stage::Validated,
+            "announced ID".to_owned(),
+        );
+        for pairs in [
+            [pair("*", "echo")],
+            [pair("*", "*")],
+            [pair("__codemode__", "*")],
+        ] {
+            assert_eq!(refused(run(&pairs)), id, "{pairs:?}");
+        }
+        let version = (
+            ErrorCode::VerificationFailed,
+            Stage::Validated,
+            "relay_version".to_owned(),
+        );
+        for v in ["1", "3"] {
+            let frame =
+                format!(r#"{{"type":"run","relay_version":{v},"code":"1","announced":[]}}"#);
+            assert_eq!(refused(frame), version, "{v}");
+        }
+    }
+
     /// AC-3, AC-5, AC-7: an invalid run is a rejected result at Validated before the latch check and any backend call;
     /// form and version are VerificationFailed, the rest InvalidRequest, the code caps with their limit.
     #[test]
@@ -974,17 +1082,17 @@ mod tests {
         let cases = [
             (framed(b"x"), verification),
             (framed(b"[]"), verification),
-            (raw(r#"{"type":"run","relay_version":2,"code":"1","announced":[]}"#.into()), verification),
+            (raw(r#"{"type":"run","relay_version":3,"code":"1","announced":[]}"#.into()), verification),
             (raw(r#"{"type":"run","code":"1","announced":[]}"#.into()), verification),
-            (raw(r#"{"type":"run","relay_version":1,"code":"1","announced":[],"x":1}"#.into()), verification),
-            (raw(r#"{"type":"run","relay_version":1,"code":1,"announced":[]}"#.into()), verification),
-            (raw(r#"{"type":"run","relay_version":1,"code":"1","announced":[{"server_id":"s"}]}"#.into()), verification),
+            (raw(r#"{"type":"run","relay_version":2,"code":"1","announced":[],"x":1}"#.into()), verification),
+            (raw(r#"{"type":"run","relay_version":2,"code":1,"announced":[]}"#.into()), verification),
+            (raw(r#"{"type":"run","relay_version":2,"code":"1","announced":[{"server_id":"s"}]}"#.into()), verification),
             (
-                raw(r#"{"type":"run","relay_version":1,"code":"1","announced":[{"server_id":"s","tool_id":"t"},{"server_id":"s","tool_id":"t"}]}"#.into()),
+                raw(r#"{"type":"run","relay_version":2,"code":"1","announced":[{"server_id":"s","tool_id":"t"},{"server_id":"s","tool_id":"t"}]}"#.into()),
                 invalid,
             ),
-            (raw(format!(r#"{{"type":"run","relay_version":1,"code":"1","announced":[{}]}}"#, pairs.join(","))), invalid),
-            (raw(r#"{"type":"run","relay_version":1,"code":"1","announced":[{"server_id":"","tool_id":"t"}]}"#.into()), invalid),
+            (raw(format!(r#"{{"type":"run","relay_version":2,"code":"1","announced":[{}]}}"#, pairs.join(","))), invalid),
+            (raw(r#"{"type":"run","relay_version":2,"code":"1","announced":[{"server_id":"","tool_id":"t"}]}"#.into()), invalid),
             (
                 run_frame(&format!("{code_cap}a"), ""),
                 (ErrorCode::InvalidRequest, Some((LimitKind::CodeBytes, 65537))),

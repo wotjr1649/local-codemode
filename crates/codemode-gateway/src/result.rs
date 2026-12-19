@@ -7,7 +7,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::downstream::{RequestScope, SendError};
-use crate::guard::{RESPONSE_CAP, RequestReceive, Trip};
+use crate::guard::{RESPONSE_CAP, RequestBudget, Trip};
 use crate::record::Code;
 
 /// The `_meta` key that marks a Gateway-originated result.
@@ -232,7 +232,7 @@ pub(crate) fn result_trip_line(
     id: &Value,
     modern_host: bool,
     trip: Trip,
-    owner: &RequestReceive,
+    owner: &RequestBudget,
     call_state: Option<&str>,
 ) -> Vec<u8> {
     let mut result = gateway_result(trip_code(trip), call_state);

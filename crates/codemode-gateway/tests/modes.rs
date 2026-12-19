@@ -1,4 +1,4 @@
-//! AC-3 (modes, profiles, Host identity), AC-4 (the R4 denial table through the server routes) and AC-7 (`run_code`).
+//! AC-3 (modes and Host identity), AC-4 (the R4 denial table through the server routes) and AC-7 (`run_code`).
 //! Host requests are raw JSON-RPC lines through the I/O guard; downstream is the built synth or a scripted peer.
 
 use std::sync::Arc;
@@ -6,7 +6,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use codemode_gateway::downstream::Launch;
 use codemode_gateway::record::HostCategory;
-use codemode_gateway::server::IDENTITY_REFUSED;
 use codemode_gateway::settings::{Host, Mode};
 use serde_json::{Value, json};
 
@@ -15,7 +14,7 @@ use harness::*;
 use synth::*;
 
 fn never_started(opened: Arc<AtomicU64>) -> Launch {
-    Launch::Pipes(Box::new(move || {
+    Launch::Pipes(Box::new(move |_: &str| {
         opened.fetch_add(1, Ordering::Relaxed);
         Err(std::io::ErrorKind::Unsupported.into())
     }))
@@ -36,7 +35,10 @@ async fn g_lists_three_tools_and_h_only_allowed_ones() {
             g.names().await,
             ["search_tools", "get_tool_definition", "run_code"]
         );
-        assert_eq!((g.starts(), opened.load(Ordering::Relaxed)), (0, 0));
+        // The one start is the link's background start at session start (p4-server-registry S7); the G listing
+        // starts nothing.
+        g.settled().await;
+        assert_eq!((g.starts(), opened.load(Ordering::Relaxed)), (1, 1));
         g.close().await;
     }
     let synth = Synth::new("modes-h-list");
@@ -44,7 +46,7 @@ async fn g_lists_three_tools_and_h_only_allowed_ones() {
         let mut h = session(
             Mode::H,
             rev,
-            registration(&["annotated", "echo"]),
+            synth.registration(&["annotated", "echo"]),
             synth.launch(),
         )
         .await;
@@ -159,13 +161,10 @@ async fn identity_rows_for_both_hosts_and_revisions() {
         assert_eq!(s.record().host, HostCategory::from(host));
         assert_eq!(s.record().client_version, "2.0.1");
         s.close().await;
+        // A version 3 start expects no client name (p4-server-registry S9): the other Host's name is accepted.
         let mut s = start(Rev::Legacy);
         let r = s.initialize(json!({"name": bad, "version": "1"})).await;
-        assert_eq!(r["error"]["message"], IDENTITY_REFUSED, "{r}");
-        assert!(
-            !r.to_string().contains(bad),
-            "the refusal does not echo the name"
-        );
+        assert_eq!(r["result"]["protocolVersion"], "2025-11-25", "{r}");
         s.close().await;
         let mut s = start(Rev::Legacy);
         assert!(
@@ -186,25 +185,28 @@ async fn identity_rows_for_both_hosts_and_revisions() {
                 .get("result")
                 .is_some()
         );
-        // A later contradictory request is refused even after an accepted one.
-        assert_eq!(
-            s.request_raw("tools/list", wrong.clone()).await["error"]["message"],
-            IDENTITY_REFUSED
+        // A later other or malformed name refuses nothing either (p4-server-registry S9).
+        assert!(
+            s.request_raw("tools/list", wrong.clone())
+                .await
+                .get("result")
+                .is_some()
         );
-        assert_eq!(
-            s.request_raw(
+        let run = s
+            .request_raw(
                 "tools/call",
                 json!({"name": "run_code", "arguments": {"code": ""},
-            "_meta": wrong["_meta"]})
+            "_meta": wrong["_meta"]}),
             )
-            .await["error"]["message"],
-            IDENTITY_REFUSED
+            .await;
+        assert!(run.get("result").is_some(), "{run}");
+        assert!(
+            s.request_raw("tools/list", malformed)
+                .await
+                .get("result")
+                .is_some()
         );
-        assert_eq!(
-            s.request_raw("tools/list", malformed).await["error"]["message"],
-            IDENTITY_REFUSED
-        );
-        // The mode never changes: the same profile still serves G.
+        // The mode never changes: the session still serves G.
         assert_eq!(
             s.request_raw("tools/list", ok).await["result"]["tools"]
                 .as_array()
@@ -215,11 +217,6 @@ async fn identity_rows_for_both_hosts_and_revisions() {
         s.close().await;
 
         let mut s = start(Rev::Modern);
-        assert_eq!(
-            s.request_raw("tools/list", wrong).await["error"]["message"],
-            IDENTITY_REFUSED,
-            "first request"
-        );
         let absent = json!({"_meta": {META_VERSION: "2026-07-28", META_CAPS: {}}});
         assert!(
             s.request_raw("tools/list", absent)
@@ -229,6 +226,13 @@ async fn identity_rows_for_both_hosts_and_revisions() {
             "absent: UNVERIFIED"
         );
         assert_eq!(s.record().host, HostCategory::Absent);
+        assert!(
+            s.request_raw("tools/list", wrong)
+                .await
+                .get("result")
+                .is_some(),
+            "another Host's name"
+        );
         let no_caps = json!({"_meta": {META_VERSION: "2026-07-28", META_INFO: {"name": good, "version": "1"}}});
         assert!(
             s.request_raw("tools/list", no_caps)
@@ -300,6 +304,8 @@ async fn denial_is_indistinguishable_on_every_route() {
         catalog_peer(),
     )
     .await;
+    // A search leaves out a link that is still starting (p4-server-registry S7).
+    g.settled().await;
     let items = g.call("search_tools", json!({"query": "o"})).await["result"]["structuredContent"]
         ["items"]
         .clone();
@@ -413,7 +419,7 @@ async fn malformed_arguments_are_answered_without_echo() {
                 }
             }
             if rev == Rev::Modern {
-                // A present per-request identity is still checked first.
+                // A present per-request identity refuses nothing (p4-server-registry S9): the arguments are.
                 let mut meta = s.meta();
                 meta["io.modelcontextprotocol/clientInfo"] =
                     json!({"name": "other", "version": "1"});
@@ -423,16 +429,18 @@ async fn malformed_arguments_are_answered_without_echo() {
                         json!({"name": "synth__echo", "arguments": 1, "_meta": meta}),
                     )
                     .await;
-                assert_eq!(r["error"]["message"], IDENTITY_REFUSED, "{r}");
+                assert_eq!(body(&r), invalid, "{r}");
             }
             let rec = s.record();
             let calls = if rev == Rev::Modern { 13 } else { 12 };
             assert_eq!(rec.methods.tools_call, calls);
             let invalid = if mode == Mode::G { 3 } else { 0 };
             assert_eq!(rec.codes.invalid_request, invalid);
+            // The one start is the link's background start (p4-server-registry S7); nothing here sent anything.
+            s.settled().await;
             assert_eq!(
                 (s.starts(), opened.load(Ordering::Relaxed), s.sent()),
-                (0, 0, [0; 3])
+                (1, 1, [0; 3])
             );
             s.close().await;
         }
@@ -505,8 +513,10 @@ async fn absent_arguments_are_an_empty_object_and_null_is_invalid() {
     }
 }
 
+/// A version 3 start expects no client name (p4-server-registry S9): a request with another name meets the guard's
+/// Busy like any other.
 #[tokio::test]
-async fn identity_is_checked_before_the_guards_busy() {
+async fn another_identity_is_busy_like_any_request() {
     // "slow" holds the only active slot; 32 requests wait; then every slot is taken.
     let peer = scripted(|m| match m["params"]["name"].as_str() {
         Some("slow") => vec![],
@@ -526,19 +536,20 @@ async fn identity_is_checked_before_the_guards_busy() {
     h.send(&call(133, &wrong)).await;
     let refused = h.recv().await;
     assert_eq!(refused["id"], 133);
-    assert_eq!(refused["error"]["message"], IDENTITY_REFUSED, "{refused}");
     assert!(!refused.to_string().contains("other"));
     h.send(&call(134, &meta)).await;
     let busy = h.recv().await;
     assert_eq!(busy["id"], 134);
-    assert_eq!(
-        (busy["error"]["code"].clone(), busy["error"]["data"].clone()),
-        (
-            json!(-32000),
-            json!({"codemode": {"error": "Busy", "call_state": "not_dispatched"}})
-        ),
-        "{busy}"
-    );
+    for r in [refused, busy] {
+        assert_eq!(
+            (r["error"]["code"].clone(), r["error"]["data"].clone()),
+            (
+                json!(-32000),
+                json!({"codemode": {"error": "Busy", "call_state": "not_dispatched"}})
+            ),
+            "{r}"
+        );
+    }
     h.close().await;
 }
 
@@ -553,13 +564,15 @@ async fn run_code_checks_input_and_needs_a_core() {
         catalog_peer(),
     )
     .await;
+    // The one start is the link's background start (p4-server-registry S7), which a search must not race.
+    g.settled().await;
     let run = |code: Value| json!({"code": code, "input": {"a": [1]}});
     assert!(is_state(
         &g.call("run_code", run(json!("1+1"))).await,
         "VerificationFailed",
         None
     ));
-    assert_eq!((g.starts(), g.sent()), (0, [0; 3]));
+    assert_eq!((g.starts(), g.sent()), (1, [0; 3]));
     g.call("search_tools", json!({"query": "echo"})).await;
     assert_eq!((g.starts(), g.sent()), (1, [1, 0, 0]));
     assert!(is_state(
@@ -601,6 +614,8 @@ async fn search_pages_matches_and_rejects_bad_input() {
         vec![tools_reply(m, &Value::Array(tools))]
     });
     let mut g = session(Mode::G, Rev::Modern, registration(&allow), peer).await;
+    // A search leaves out a link that is still starting (p4-server-registry S7).
+    g.settled().await;
     let first =
         g.call("search_tools", json!({"query": "T"})).await["result"]["structuredContent"].clone();
     let page: Vec<_> = first["items"]

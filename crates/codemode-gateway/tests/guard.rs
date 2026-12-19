@@ -22,6 +22,8 @@ use tokio::time::{Instant, sleep, timeout};
 
 #[path = "support/close.rs"]
 mod close;
+#[path = "support/common.rs"]
+mod common;
 
 const BIG: usize = 4 * 1024 * 1024;
 
@@ -1415,125 +1417,135 @@ async fn partial_line_of_an_ended_request_closes_the_connection() {
     assert_eq!(s.state.owed_cancel(&a), None);
 }
 
-/// Through the server route: a malformed tools/list keeps admission and gets the fixed answer with no synth start or
-/// send; a valid list after it is served.
+/// Through the server route: a malformed tools/list keeps admission and gets the fixed answer with no start or send of
+/// its own; a valid list after it is served, with one registered server and with two (p4-server-registry S7, S8).
 #[tokio::test]
 async fn malformed_list_at_the_route_then_a_valid_list() {
-    use codemode_gateway::broker::{Principal, Registration};
+    use codemode_gateway::broker::Principal;
     use codemode_gateway::downstream::{Downstream, Launch, Pipes};
     use codemode_gateway::job::FakeJob;
     use codemode_gateway::record::{JobResult, Record};
     use codemode_gateway::server::{Gateway, Sink, guard_answer};
-    use codemode_gateway::settings::{Host, Mode, ServerEntry, Settings};
+    use codemode_gateway::settings::Mode;
     use codemode_gateway::start::HintResult;
     use std::sync::atomic::AtomicU64;
     use tokio::io::split;
 
-    let opened = Arc::new(AtomicU64::new(0));
-    let count = opened.clone();
-    // A legacy peer: refuses server/discover, answers initialize and lists one tool.
-    let launch = Launch::Pipes(Box::new(move || {
-        count.fetch_add(1, Ordering::Relaxed);
-        let (ours, theirs) = duplex(BIG);
-        tokio::spawn(async move {
-            let (r, mut w) = split(theirs);
-            let mut lines = BufReader::new(r).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                let m: Value = serde_json::from_str(&line).unwrap();
-                let out = match m["method"].as_str() {
-                    Some("server/discover") => {
-                        json!({"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32601, "message": "Method not found"}})
-                    }
-                    Some("initialize") => {
-                        json!({"jsonrpc": "2.0", "id": m["id"], "result": {"protocolVersion": "2025-11-25",
-                        "capabilities": {"tools": {}}, "serverInfo": {"name": "peer", "version": "1"}}})
-                    }
-                    Some("tools/list") => {
-                        json!({"jsonrpc": "2.0", "id": m["id"], "result": {"tools": [{"name": "echo", "inputSchema": {"type": "object"}}]}})
-                    }
-                    _ => continue,
-                };
-                w.write_all(format!("{out}\n").as_bytes()).await.unwrap();
-            }
-        });
-        let (r, w) = split(ours);
-        Ok::<Pipes, std::io::Error>((Box::new(r), Box::new(w)))
-    }));
-    let registration = Registration::from_settings(&Settings {
-        profiles: Default::default(),
-        servers: vec![ServerEntry {
-            server_id: "synth".into(),
-            allow: vec!["echo".into()],
-        }],
-    });
-    let principal = Principal {
-        mode: Mode::H,
-        host: Some(Host::ClaudeCode),
-    };
-    let ds = Arc::new(Downstream::new(
-        registration.clone(),
-        principal,
-        Arc::new(FakeJob(Ok(()))),
-        launch,
-    ));
-    let sink = Sink::new(Record::new(
-        "test",
-        Mode::H,
-        HintResult::Unverified,
-        JobResult::Ok,
-    ));
-    let (mut input, guard_in) = duplex(BIG);
-    let (guard_out, output) = duplex(BIG);
-    let mut output = BufReader::new(output);
-    let guard = HostGuard::spawn(guard_in, guard_out, guard_answer(principal, sink.clone()));
-    let mut serve =
-        tokio::spawn(Gateway::new(registration, principal, ds.clone(), sink).serve(guard));
-    let meta = json!({"io.modelcontextprotocol/protocolVersion": "2026-07-28",
-        "io.modelcontextprotocol/clientCapabilities": {},
-        "io.modelcontextprotocol/clientInfo": {"name": "claude-code", "version": "1"}});
-    for (id, params) in [
-        (1, json!({"_meta": meta, "cursor": 5})),
-        (2, json!({"_meta": meta, "cursor": null})),
-        (3, Value::Null),
-    ] {
+    for ids in [&["synth"][..], &["alpha", "synth"]] {
+        let opened = Arc::new(AtomicU64::new(0));
+        let count = opened.clone();
+        // A legacy peer for each server: refuses server/discover, answers initialize and lists one tool.
+        let launch = Launch::Pipes(Box::new(move |_: &str| {
+            count.fetch_add(1, Ordering::Relaxed);
+            let (ours, theirs) = duplex(BIG);
+            tokio::spawn(async move {
+                let (r, mut w) = split(theirs);
+                let mut lines = BufReader::new(r).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let m: Value = serde_json::from_str(&line).unwrap();
+                    let out = match m["method"].as_str() {
+                        Some("server/discover") => {
+                            json!({"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32601, "message": "Method not found"}})
+                        }
+                        Some("initialize") => {
+                            json!({"jsonrpc": "2.0", "id": m["id"], "result": {"protocolVersion": "2025-11-25",
+                            "capabilities": {"tools": {}}, "serverInfo": {"name": "peer", "version": "1"}}})
+                        }
+                        Some("tools/list") => {
+                            json!({"jsonrpc": "2.0", "id": m["id"], "result": {"tools": [{"name": "echo", "inputSchema": {"type": "object"}}]}})
+                        }
+                        _ => continue,
+                    };
+                    w.write_all(format!("{out}\n").as_bytes()).await.unwrap();
+                }
+            });
+            let (r, w) = split(ours);
+            Ok::<Pipes, std::io::Error>((Box::new(r), Box::new(w)))
+        }));
+        let servers: Vec<(&str, &[&str])> = ids.iter().map(|id| (*id, &["echo"][..])).collect();
+        let registration = common::registration_of(&servers);
+        let principal = Principal { mode: Mode::H };
+        let ds = Arc::new(Downstream::new(
+            registration.clone(),
+            principal,
+            Arc::new(FakeJob(Ok(()))),
+            launch,
+        ));
+        let sink = Sink::new(Record::new(
+            "test",
+            Mode::H,
+            HintResult::Unverified,
+            JobResult::Ok,
+        ));
+        let (mut input, guard_in) = duplex(BIG);
+        let (guard_out, output) = duplex(BIG);
+        let mut output = BufReader::new(output);
+        let guard = HostGuard::spawn(guard_in, guard_out, guard_answer(principal, sink.clone()));
+        let mut serve =
+            tokio::spawn(Gateway::new(registration, principal, ds.clone(), sink).serve(guard));
+        let meta = json!({"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {"name": "claude-code", "version": "1"}});
+        for (id, params) in [
+            (1, json!({"_meta": meta, "cursor": 5})),
+            (2, json!({"_meta": meta, "cursor": null})),
+            (3, Value::Null),
+        ] {
+            send(
+                &mut input,
+                json!({"jsonrpc": "2.0", "id": id, "method": "tools/list", "params": params}),
+            )
+            .await;
+            let r = recv(&mut output).await;
+            assert_eq!(
+                r,
+                json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32602, "message": "invalid arguments"}})
+            );
+        }
+        // Each link's one start is its background start with the session (p4-server-registry S7).
+        let n = ids.len() as u64;
+        let end = Instant::now() + Duration::from_secs(5);
+        while ds.synth_starts() < n {
+            assert!(Instant::now() < end, "the background start did not begin");
+            sleep(Duration::from_millis(10)).await;
+        }
+        ds.started().await;
+        let c = ds.counters();
+        assert_eq!(
+            (
+                ds.synth_starts(),
+                opened.load(Ordering::Relaxed),
+                c.tools_list.load(Ordering::Relaxed)
+            ),
+            (n, n, 0)
+        );
         send(
             &mut input,
-            json!({"jsonrpc": "2.0", "id": id, "method": "tools/list", "params": params}),
+            json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list", "params": {"_meta": meta}}),
         )
         .await;
         let r = recv(&mut output).await;
+        assert_eq!(r["id"], 4);
+        let names: Vec<Value> = r["result"]["tools"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{r}"))
+            .iter()
+            .map(|t| t["name"].clone())
+            .collect();
+        let want: Vec<Value> = ids.iter().map(|id| json!(format!("{id}__echo"))).collect();
+        assert_eq!(names, want, "{r}");
         assert_eq!(
-            r,
-            json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32602, "message": "invalid arguments"}})
+            (ds.synth_starts(), c.tools_list.load(Ordering::Relaxed)),
+            (n, n)
         );
-    }
-    let c = ds.counters();
-    assert_eq!(
-        (
-            ds.synth_starts(),
-            opened.load(Ordering::Relaxed),
-            c.tools_list.load(Ordering::Relaxed)
-        ),
-        (0, 0, 0)
-    );
-    send(
-        &mut input,
-        json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list", "params": {"_meta": meta}}),
-    )
-    .await;
-    let r = recv(&mut output).await;
-    assert_eq!(r["id"], 4);
-    assert_eq!(r["result"]["tools"][0]["name"], "synth__echo", "{r}");
-    assert_eq!(
-        (ds.synth_starts(), c.tools_list.load(Ordering::Relaxed)),
-        (1, 1)
-    );
-    drop(input);
-    // Downstream cleanup runs before a serve task that did not end cleanly within 3 s fails the test.
-    let ended = close::serve_ended(&mut serve).await;
-    ds.shutdown().await;
-    if let Err(why) = ended {
-        panic!("{why}");
+        drop(input);
+        // Downstream cleanup runs before a serve task that did not end cleanly within 3 s fails the test.
+        let ended = close::serve_ended(&mut serve).await;
+        ds.shutdown().await;
+        if let Err(why) = ended {
+            panic!("{why}");
+        }
+        assert!(ds.exit_settled());
     }
 }
 
