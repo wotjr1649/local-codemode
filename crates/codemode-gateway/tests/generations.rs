@@ -28,8 +28,8 @@ use tokio::time::{Instant, sleep, timeout};
 use synth::*;
 
 const MIB: usize = 1024 * 1024;
-/// Every wait of a case is bounded by this.
-const WAIT: Duration = Duration::from_secs(20);
+/// Every wait of a case is bounded by this (longer than the 40 s request deadline).
+const WAIT: Duration = Duration::from_secs(60);
 
 // ------------------------------------------------------------------ approved set
 
@@ -129,8 +129,9 @@ fn approved() -> BTreeMap<String, String> {
         .collect()
 }
 
-/// One read of every file under tests/vectors except the README, the relay vectors (README section 8) and the learn
-/// vectors (their own approved table and SHA-256 check live in support/learn_fake.rs), keyed "<folder>/<file>".
+/// One read of every file under tests/vectors except the README, the relay vectors (README section 8), the learn
+/// vectors and the session vectors (their own approved tables and SHA-256 checks live in support/learn_fake.rs and
+/// support/session_fake.rs), keyed "<folder>/<file>".
 fn read_files() -> BTreeMap<String, Vec<u8>> {
     let mut files = BTreeMap::new();
     let mut dirs = vec![vectors_dir()];
@@ -138,7 +139,8 @@ fn read_files() -> BTreeMap<String, Vec<u8>> {
         for entry in std::fs::read_dir(&dir).unwrap() {
             let path = entry.unwrap().path();
             if path.is_dir() {
-                if path != vectors_dir().join("relay") && path != vectors_dir().join("learn") {
+                let own = ["relay", "learn", "session"];
+                if !own.iter().any(|name| path == vectors_dir().join(name)) {
                     dirs.push(path);
                 }
                 continue;
@@ -1063,13 +1065,25 @@ macro_rules! vectors {
     };
 }
 
+/// Vectors whose scripted peer outlasts the 40 s request deadline: the paused clock makes that wait free. A scripted
+/// peer is in memory only, so nothing here waits for a process.
+macro_rules! paused_vectors {
+    ($($name:ident => $path:literal,)*) => {
+        $(
+            #[tokio::test(start_paused = true)]
+            async fn $name() {
+                run_vector($path).await;
+            }
+        )*
+    };
+}
+
 vectors! {
     v25_g_discovery => "2025-11-25/g-discovery.json",
     v25_g_display_and_closed => "2025-11-25/g-display-and-closed.json",
     v25_g_no_servers => "2025-11-25/g-no-servers.json",
     v25_g_run_code => "2025-11-25/g-run-code.json",
     v25_g_run_code_legacy_synth => "2025-11-25/g-run-code-legacy-synth.json",
-    v25_h_deadline_and_list_changed => "2025-11-25/h-deadline-and-list-changed.json",
     v25_h_legacy_synth => "2025-11-25/h-legacy-synth.json",
     v25_h_modern_synth => "2025-11-25/h-modern-synth.json",
     v25_h_unexpressible_and_null => "2025-11-25/h-unexpressible-and-null.json",
@@ -1088,6 +1102,10 @@ vectors! {
     v26_h_legacy_scripted_peer => "2026-07-28/h-legacy-scripted-peer.json",
     v26_h_modern_synth => "2026-07-28/h-modern-synth.json",
     v26_h_negotiation_third_revision => "2026-07-28/h-negotiation-third-revision.json",
-    v26_h_scripted_replies => "2026-07-28/h-scripted-replies.json",
     v26_lifecycle_discover => "2026-07-28/lifecycle-discover.json",
+}
+
+paused_vectors! {
+    v25_h_deadline_and_list_changed => "2025-11-25/h-deadline-and-list-changed.json",
+    v26_h_scripted_replies => "2026-07-28/h-scripted-replies.json",
 }

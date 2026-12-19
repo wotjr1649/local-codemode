@@ -61,6 +61,29 @@ pub fn run(
     call: impl FnMut(&str, &str, Json) -> CallOutcome + 'static,
     started: Instant,
 ) -> Result<Output, ErrorBody> {
+    run_with(code, call, started, Rc::new(Instant::now))
+}
+
+/// [`run`] with an injectable clock. The engine time limit counts the time since Start minus the time spent waiting
+/// in the shared native bridge (`tools.call`, `tools.search`, `tools.describe`), so a script that waited for a slow
+/// tool keeps its own execution time. Argument handling and result conversion are not deducted.
+fn run_with(
+    code: &str,
+    call: impl FnMut(&str, &str, Json) -> CallOutcome + 'static,
+    started: Instant,
+    clock: Rc<dyn Fn() -> Instant>,
+) -> Result<Output, ErrorBody> {
+    let waited = Rc::new(Cell::new(Duration::ZERO));
+    let call = {
+        let (waited, clock) = (waited.clone(), clock.clone());
+        let mut call = call;
+        move |server: &str, tool: &str, args: Json| {
+            let begin = clock();
+            let outcome = call(server, tool, args);
+            waited.set(waited.get() + clock().saturating_duration_since(begin));
+            outcome
+        }
+    };
     let rt =
         Runtime::new().map_err(|_| fail(ErrorCode::ResourceLimitExceeded, "engine runtime"))?;
     rt.set_memory_limit(limits::JS_HEAP);
@@ -69,7 +92,9 @@ pub fn run(
     let interrupted = Rc::new(Cell::new(None));
     let flag = interrupted.clone();
     rt.set_interrupt_handler(Some(Box::new(move || {
-        let elapsed = started.elapsed();
+        let elapsed = clock()
+            .saturating_duration_since(started)
+            .saturating_sub(waited.get());
         let over = elapsed >= TIME;
         if over && flag.get().is_none() {
             flag.set(Some(observed(elapsed.as_millis())));
@@ -967,6 +992,65 @@ mod tests {
         ] {
             assert_eq!(code_of(eval(forged)), ErrorCode::RuntimeError, "{forged}");
         }
+    }
+
+    type Clock = Rc<dyn Fn() -> Instant>;
+
+    /// A clock that runs ahead of the real one by the simulated bridge waits, and a call that "waits" `wait` per call.
+    fn slow_calls(
+        wait: Duration,
+        outcome: CallOutcome,
+    ) -> (Clock, impl FnMut(&str, &str, Json) -> CallOutcome + 'static) {
+        let skew = Rc::new(Cell::new(Duration::ZERO));
+        let seen = skew.clone();
+        let clock: Rc<dyn Fn() -> Instant> = Rc::new(move || Instant::now() + skew.get());
+        let call = move |_: &str, _: &str, _: Json| {
+            seen.set(seen.get() + wait);
+            outcome.clone()
+        };
+        (clock, call)
+    }
+
+    const WORK: &str = "let n = 0; for (let i = 0; i < 300000; i++) n += i; n";
+
+    /// The engine time is the run's own time: bridge waits (call, search, describe; success or a caught tool error)
+    /// are deducted, and a wait longer than the limit does not end the script.
+    #[test]
+    fn bridge_waits_do_not_count_as_engine_time() {
+        let ok = CallOutcome::Response(json(r#"{"content":[]}"#));
+        let denied = CallOutcome::NotDispatched(body(ErrorCode::AuthorizationDenied, "no", None));
+        let probes = [
+            format!("tools.call('s', 't', {{}}); {WORK}"),
+            format!(
+                "tools.search('q'); tools.describe('s', 't'); tools.call('s', 't', {{}}); {WORK}"
+            ),
+            format!("try {{ tools.call('s', 't', {{}}) }} catch (e) {{}} {WORK}"),
+        ];
+        for (probe, outcome) in probes.iter().zip([ok.clone(), ok, denied]) {
+            let (clock, call) = slow_calls(Duration::from_secs(6), outcome);
+            let result = run_with(probe, call, Instant::now(), clock);
+            assert!(result.is_ok(), "{probe}: {result:?}");
+        }
+    }
+
+    /// Waits mixed with work: only the script's own time counts, so own time over the limit in total still ends
+    /// the run, whatever the waits were.
+    #[test]
+    fn own_time_over_the_limit_ends_the_run_despite_waits() {
+        let ok = CallOutcome::Response(json(r#"{"content":[]}"#));
+        let (clock, call) = slow_calls(Duration::from_secs(6), ok);
+        // 3.8 s of own time are already spent when the first wait starts.
+        let started = started_ago(Duration::from_millis(200));
+        let probe = "tools.call('s', 't', {}); tools.search('q'); for (;;) {}";
+        let error = run_with(probe, call, started, clock).unwrap_err();
+        assert_eq!(error.code, ErrorCode::ResourceLimitExceeded);
+        let limit = error.limit.unwrap();
+        assert_eq!(limit.kind, LimitKind::JsTime);
+        // The 12 s of waits are not in the observed value.
+        assert!(
+            (limits::JS_TIME_MS..limits::JS_TIME_MS + 2_000).contains(&limit.observed),
+            "{limit:?}"
+        );
     }
 
     /// m2-run-code spec R4: the heap limit reports the bytes still allocated (a lower bound) and the time limit the

@@ -1013,7 +1013,7 @@ async fn an_in_code_search_records_what_it_left_out() {
 }
 
 /// AC-7, AC-8: the R6 outcome table on the Worker path: a result, the RPC branch (same code, fixed message, no data),
-/// a forged origin key, and a call still waiting at started + 5 s: outcome_unknown Timeout with one cancel to synth.
+/// a forged origin key, and a call still waiting at started + 20 s: outcome_unknown Timeout with one cancel to synth.
 #[tokio::test(start_paused = true)]
 async fn tool_call_outcomes_follow_the_r6_table() {
     let (launch, mut cores) = cores();
@@ -1042,12 +1042,112 @@ async fn tool_call_outcomes_follow_the_r6_table() {
     );
     assert_eq!(
         started.elapsed(),
-        Duration::from_secs(5),
-        "downstream waits end at started + 5 s"
+        Duration::from_secs(20),
+        "downstream waits end at started + 20 s"
     );
     assert_eq!(s.sent(), [0, 4, 1]);
     core.result(completed(json!(0), json!([]), json!([]))).await;
     assert!(s.recv().await["result"].get("isError").is_none());
+    s.close().await;
+}
+
+/// A synth whose tools answer after the stated wait (paused clock), for the run's 20 s execution bound.
+fn synth_waits() -> Launch {
+    scripted_delayed(|m| match m["method"].as_str() {
+        Some("tools/list") => vec![(
+            Duration::ZERO,
+            tools_reply(m, &json!([tool("wait19"), tool("wait21")])),
+        )],
+        Some("tools/call") => {
+            let secs = match m["params"]["name"].as_str() {
+                Some("wait19") => 19,
+                _ => 21,
+            };
+            vec![(
+                Duration::from_secs(secs),
+                reply(m, json!({"content": [{"type": "text", "text": "waited"}]})),
+            )]
+        }
+        _ => vec![],
+    })
+}
+
+/// S6: a tool call inside a run may wait up to the run's 20 s execution bound, counted from `started`. A 19 s wait
+/// is answered; a 21 s wait ends at exactly 20 s as `Timeout` / `outcome_unknown` with one downstream cancel.
+#[tokio::test(start_paused = true)]
+async fn a_run_waits_19_seconds_but_not_21() {
+    for (tool, secs, answered) in [("wait19", 19, true), ("wait21", 20, false)] {
+        let (launch, mut cores) = cores();
+        let mut s = session(
+            Mode::G,
+            Rev::Modern,
+            registration(&["wait19", "wait21"]),
+            synth_waits(),
+            launch,
+        )
+        .await;
+        s.start_call("run_code", json!({"code": "g"})).await;
+        let mut core = cores.next().await;
+        core.open().await;
+        core.started().await;
+        let started = Instant::now();
+        let outcome = core.call(0, "synth", tool, json!({})).await;
+        assert_eq!(started.elapsed(), Duration::from_secs(secs), "{tool}");
+        if answered {
+            assert_eq!(outcome["status"], "response_received", "{outcome}");
+        } else {
+            assert_eq!(
+                outcome,
+                json!({"status": "outcome_unknown", "error": gw_body("Timeout")})
+            );
+            assert_eq!(s.sent()[2], 1, "one downstream cancel");
+        }
+        core.result(completed(json!(0), json!([]), json!([]))).await;
+        assert!(s.recv().await["result"].get("isError").is_none());
+        s.close().await;
+    }
+}
+
+/// S6: the stages of the longest `run_code` request, on the paused clock. Run B's line completes at 9.9 s from its first
+/// byte, waits 4.9 s for the slot run A holds until 14.8 s, then its core never answers: the 41 s backstop ends it at
+/// 55.8 s from its first byte (at most 61) and 45.9 s from its complete line (at most 51).
+#[tokio::test(start_paused = true)]
+async fn late_input_boundary() {
+    let (launch, mut cores) = cores();
+    let mut s = g(Rev::Modern, &["echo"], launch).await;
+    let t0 = Instant::now();
+    s.start_call("run_code", json!({"code": "a"})).await;
+    let mut a = cores.next().await;
+    a.open().await;
+    a.started().await;
+    let (b, line) = s.call_line("run_code", json!({"code": "b"}));
+    let cut = line.len() / 2;
+    s.write_raw(&line[..cut]).await;
+    sleep_until(t0 + Duration::from_millis(9_900)).await;
+    s.write_raw(&line[cut..]).await;
+    let complete = Instant::now();
+    sleep_until(t0 + Duration::from_millis(14_800)).await;
+    a.result(completed(json!(0), json!([]), json!([]))).await;
+    a.exited().await;
+    assert!(s.recv().await["result"].get("isError").is_none());
+    let mut core = cores.next().await;
+    core.open().await;
+    core.started().await;
+    let r = s.recv_within(LONG).await.expect("a result by the backstop");
+    assert_eq!(r["id"], json!(b), "{r}");
+    assert!(is_state(&r, "CleanupFailed", None), "{r}");
+    assert_eq!(
+        t0.elapsed(),
+        Duration::from_millis(55_800),
+        "10 + 4.9 admission + 41 s"
+    );
+    assert!(t0.elapsed() <= Duration::from_secs(61));
+    assert!(
+        complete.elapsed() <= Duration::from_secs(51),
+        "{:?}",
+        complete.elapsed()
+    );
+    assert_eq!(cores.killed(), 1);
     s.close().await;
 }
 
@@ -1418,8 +1518,8 @@ async fn session_end_timelines() {
     task.await.unwrap();
 
     // (b) EOF at T0 + 9 s, started at T0 + 9.5 s, result at T0 + 20 s: accepted, then the session ends.
-    // (c) EOF at T0 + 12 s during inspection, result at T0 + 25.5 s.
-    for (eof, started, result) in [(9_000, Some(9_500), 20_000), (12_000, Some(1_000), 25_500)] {
+    // (c) EOF at T0 + 12 s during inspection, result at T0 + 40.5 s.
+    for (eof, started, result) in [(9_000, Some(9_500), 20_000), (12_000, Some(1_000), 40_500)] {
         let (launch, mut cores) = self::cores();
         let (task, mut to, mut from) = served(launch);
         let t0 = start_run(&mut to, &mut from).await;
@@ -1458,7 +1558,7 @@ async fn session_end_timelines() {
         assert_eq!(cores.killed(), 0);
     }
 
-    // (d) The same with no result: the core is terminated at T0 + 26 s, CleanupFailed, then the session ends.
+    // (d) The same with no result: the core is terminated at T0 + 41 s, CleanupFailed, then the session ends.
     let (launch, mut cores) = self::cores();
     let (task, mut to, mut from) = served(launch);
     let t0 = start_run(&mut to, &mut from).await;
@@ -1468,14 +1568,14 @@ async fn session_end_timelines() {
     sleep_until(t0 + Duration::from_secs(12)).await;
     to.shutdown().await.unwrap();
     assert_eq!(core.recv().await, cancel("shutdown"));
-    sleep_until(t0 + Duration::from_millis(25_999)).await;
+    sleep_until(t0 + Duration::from_millis(40_999)).await;
     assert_eq!(cores.killed(), 0, "no termination before the backstop");
-    sleep_until(t0 + Duration::from_millis(26_001)).await;
-    assert_eq!(cores.killed(), 1, "terminated at T0 + 26 s");
+    sleep_until(t0 + Duration::from_millis(41_001)).await;
+    assert_eq!(cores.killed(), 1, "terminated at T0 + 41 s");
     let record = timeout(LONG, task).await.unwrap().unwrap();
     let ended = t0.elapsed();
     assert!(
-        ended >= Duration::from_secs(26) && ended <= Duration::from_secs(31),
+        ended >= Duration::from_secs(41) && ended <= Duration::from_secs(46),
         "{ended:?}"
     );
     assert_eq!((cores.killed(), record.codes.cleanup_failed), (1, 1));
@@ -1505,7 +1605,32 @@ async fn session_end_timelines() {
     assert_eq!((cores.killed(), record.codes.cancelled), (0, 1));
 }
 
-/// AC-8: without a result the backstop ends a run at T0 + 26 s with CleanupFailed and no run object, terminating the
+/// S6: Host EOF during a run, the latest the backstop allows: the session ends no later than (T0 + 41 s - event) + 5 s,
+/// at most 46 s from T0, and the silent core is terminated at the 41 s backstop (paused clock).
+#[tokio::test(start_paused = true)]
+async fn shutdown_during_a_run_ends_within_46_seconds() {
+    let (launch, mut cores) = cores();
+    let (task, mut to, mut from) = served(launch);
+    let t0 = start_run(&mut to, &mut from).await;
+    let mut core = cores.next().await;
+    core.open().await;
+    core.started().await;
+    sleep_until(t0 + Duration::from_millis(40_900)).await;
+    to.shutdown().await.unwrap();
+    assert_eq!(
+        core.recv().await,
+        Some(json!({"type": "cancel", "reason": "shutdown"}))
+    );
+    let record = timeout(LONG, task).await.unwrap().unwrap();
+    let ended = t0.elapsed();
+    assert!(
+        ended >= Duration::from_secs(41) && ended <= Duration::from_secs(46),
+        "{ended:?}: the event at 40.9 s allows 5.1 s more at most"
+    );
+    assert_eq!((cores.killed(), record.codes.cleanup_failed), (1, 1));
+}
+
+/// AC-8: without a result the backstop ends a run at T0 + 41 s with CleanupFailed and no run object, terminating the
 /// core; the active phase sends no earlier termination.
 #[tokio::test(start_paused = true)]
 async fn the_backstop_ends_a_silent_core() {
@@ -1517,7 +1642,7 @@ async fn the_backstop_ends_a_silent_core() {
     core.open().await;
     core.started().await;
     let r = s.recv_within(LONG).await.unwrap();
-    assert_eq!(t0.elapsed(), Duration::from_secs(26));
+    assert_eq!(t0.elapsed(), Duration::from_secs(41));
     assert!(is_state(&r, "CleanupFailed", None), "{r}");
     assert!(
         r["result"]["structuredContent"]["codemode"]
@@ -1638,7 +1763,7 @@ async fn a_core_that_stops_reading_meets_the_original_backstop() {
             .await;
     }
     let r = s.recv_within(LONG).await.expect("a result by the backstop");
-    assert_eq!(t0.elapsed(), Duration::from_secs(26));
+    assert_eq!(t0.elapsed(), Duration::from_secs(41));
     assert!(is_state(&r, "CleanupFailed", None), "{r}");
     assert_eq!(cores.killed(), 1);
     s.close().await;
@@ -1693,7 +1818,7 @@ async fn closed_stdout_is_not_process_exit() {
     core.started().await;
     core.to_gateway = duplex(1).0;
     let r = s.recv_within(LONG).await.unwrap();
-    assert_eq!(t0.elapsed(), Duration::from_secs(26));
+    assert_eq!(t0.elapsed(), Duration::from_secs(41));
     assert!(is_state(&r, "CleanupFailed", None), "{r}");
     assert_eq!(cores.killed(), 1);
     let settled = core.take_settled();
@@ -1708,7 +1833,7 @@ async fn closed_stdout_is_not_process_exit() {
         .await;
     core.to_gateway = duplex(1).0;
     let r = s.recv_within(LONG).await.unwrap();
-    assert_eq!(t0.elapsed(), Duration::from_secs(26));
+    assert_eq!(t0.elapsed(), Duration::from_secs(41));
     assert_eq!(gateway_error(&r).0, "CleanupFailed", "{r}");
     assert_eq!(cores.killed(), 2);
     s.close().await;
@@ -1803,7 +1928,7 @@ async fn a_malformed_result_during_session_end_completes() {
     core.result(completed(json!(1), json!([]), json!([]))).await;
     assert_eq!(core.recv().await, None, "one cancel only");
     timeout(LONG, task).await.unwrap().unwrap();
-    assert!(t0.elapsed() < Duration::from_secs(26));
+    assert!(t0.elapsed() < Duration::from_secs(41));
     assert_eq!(cores.killed(), 0);
     assert!(
         rest(&mut from).await.iter().all(|r| r["id"] != 2),
@@ -1828,7 +1953,7 @@ async fn a_failed_exit_observation_is_not_exit() {
     let r = s.recv_within(LONG).await.unwrap();
     assert_eq!(
         t0.elapsed(),
-        Duration::from_secs(26),
+        Duration::from_secs(41),
         "terminated at the original deadline"
     );
     assert_eq!(gateway_error(&r).0, "CleanupFailed", "{r}");

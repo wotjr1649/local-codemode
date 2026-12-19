@@ -29,18 +29,18 @@ use tokio::time::{Instant, sleep_until, timeout_at};
 use crate::broker::{Decision, Principal, Registration, Target, decide};
 pub use crate::guard::REQUEST_MESSAGES;
 use crate::guard::{
-    self, Binding, Gate, LINE_CAP, Receipt, Reply, RequestBudget, RequestReceive, SendCounters,
-    SynthClose, SynthState, Work,
+    self, Binding, Continue, Gate, LINE_CAP, Receipt, Reply, RequestBudget, RequestReceive,
+    SendCounters, SynthClose, SynthState, Work,
 };
 use crate::job::JobProvider;
-use crate::remote::{self, Connector, Report};
+use crate::remote::{self, Connector, Report, StartUp};
 use crate::settings::{Transport, Value};
 use crate::spawn::{self, Child};
 
 pub const SYNTH_EXE: &str = "codemode-synth-server.exe";
 
 pub const KILL_WAIT: Duration = Duration::from_secs(1);
-/// The Host side's two revisions; a stdio link accepts [`STDIO_REVISIONS`] and a remote link the first alone.
+/// The Host side's two revisions; a stdio link accepts [`STDIO_REVISIONS`] and an HTTP link [`HTTP_REVISIONS`].
 pub const REVISIONS: [ProtocolVersion; 2] =
     [ProtocolVersion::V_2026_07_28, ProtocolVersion::V_2025_11_25];
 /// Every revision rmcp 3.13 defines, each accepted for a stdio link (S5): the older ones through the legacy adapter.
@@ -51,6 +51,14 @@ pub const STDIO_REVISIONS: [ProtocolVersion; 5] = [
     ProtocolVersion::V_2025_06_18,
     ProtocolVersion::V_2025_03_26,
     ProtocolVersion::V_2024_11_05,
+];
+/// Every revision an HTTP link accepts (P4b S1): 2026-07-28 (stateless) and, after `initialize`, the three older ones
+/// with a session. Any other negotiated revision, 2024-11-05 included, is a negotiation refusal.
+pub const HTTP_REVISIONS: [ProtocolVersion; 4] = [
+    ProtocolVersion::V_2026_07_28,
+    ProtocolVersion::V_2025_11_25,
+    ProtocolVersion::V_2025_06_18,
+    ProtocolVersion::V_2025_03_26,
 ];
 /// The bound of one link start, its spawn and negotiation together, charged to no request (S7).
 pub const START_BOUND: Duration = Duration::from_secs(30);
@@ -194,10 +202,14 @@ struct Link {
     remote: bool,
     /// Every connection's guard state, the current one last: a restart adds a fresh one.
     states: Mutex<Vec<Arc<SynthState>>>,
+    /// The late replies of connections whose state was reclaimed (see [`reclaim`]).
+    late_done: AtomicU64,
     phase: watch::Sender<Phase>,
     /// The current connection's client: replacing it ends the earlier connection.
     client: Mutex<Option<RunningService<RoleClient, ClientConfig>>>,
     starts: AtomicU64,
+    /// What an HTTP link's peer reports besides the guard's latch (P4b S3, S5).
+    signals: Arc<LinkSignals>,
     child: Mutex<Option<Child>>,
     /// The published child's exit is still unconfirmed: raised together with the child's publication and cleared
     /// only by that child's positive exit observation ([`settle_exit`]). The child leaving its slot, a closed
@@ -205,6 +217,57 @@ struct Link {
     exit_owed: AtomicBool,
     /// An earlier child of this link was released with its exit unconfirmed: never cleared.
     unsettled: AtomicBool,
+}
+
+/// What the peer of an HTTP link reports to the link: the start-completion signal of the initialized notification (P4b
+/// S3) and a session loss with its restart accounting (P4b S5).
+struct LinkSignals {
+    start: watch::Sender<StartUp>,
+    /// The connection closed because a request that carried a session ID got HTTP 404: the one restart that follows
+    /// is not held to [`MAX_STARTS`] and, when it connects, is not counted.
+    lost: AtomicBool,
+    /// A start that follows a session loss is running: a failure counts it, a success does not.
+    restarting: AtomicBool,
+}
+
+/// The peer's view of its connection: the guard's own state plus the link's signals.
+struct LinkReport {
+    state: Arc<SynthState>,
+    signals: Arc<LinkSignals>,
+}
+
+impl Report for LinkReport {
+    fn started(&self, key: &str) -> bool {
+        self.state.started(key)
+    }
+    fn failed(&self, key: &str) {
+        self.state.failed(key);
+    }
+    fn limit(&self, key: &str) {
+        self.state.limit(key);
+    }
+    fn close(&self, why: SynthClose) {
+        self.state.close(why);
+    }
+    fn watch(&self) -> watch::Receiver<Option<SynthClose>> {
+        self.state.watch()
+    }
+    fn lost<'a>(&'a self, key: &'a str) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        self.state.lost(key)
+    }
+    fn resume(&self, key: &str) -> Continue {
+        self.state.resume(key)
+    }
+    fn session_lost(&self) {
+        SynthState::close(&self.state, SynthClose::Exited);
+        // Only a close this loss made is a session loss: a shutdown or a violation that came first stays what it was.
+        if self.state.closed() == Some(SynthClose::Exited) {
+            self.signals.lost.store(true, Ordering::SeqCst);
+        }
+    }
+    fn started_up(&self, outcome: StartUp) {
+        self.signals.start.send_replace(outcome);
+    }
 }
 
 impl Link {
@@ -485,9 +548,15 @@ impl Downstream {
                     ),
                     remote,
                     states: Mutex::new(vec![state]),
+                    late_done: AtomicU64::new(0),
                     phase: watch::channel(Phase::Idle).0,
                     client: Mutex::new(None),
                     starts: AtomicU64::new(0),
+                    signals: Arc::new(LinkSignals {
+                        start: watch::channel(StartUp::Pending).0,
+                        lost: AtomicBool::new(false),
+                        restarting: AtomicBool::new(false),
+                    }),
                     child: Mutex::new(None),
                     exit_owed: AtomicBool::new(false),
                     unsettled: AtomicBool::new(false),
@@ -595,6 +664,12 @@ impl Downstream {
             .collect()
     }
 
+    /// How many connections' guard states the links keep: the current ones, and a closed one only while something still
+    /// refers to it ([`reclaim`]).
+    pub fn connection_states(&self) -> usize {
+        self.states().len()
+    }
+
     /// Downstream messages per method over every connection of every link.
     pub fn counters(&self) -> &SendCounters {
         &self.common.sent
@@ -609,9 +684,18 @@ impl Downstream {
     }
 
     pub fn late(&self) -> u64 {
-        self.states()
+        // Each link's carried total and its retained states are read under the one mutex [`reclaim`] moves them under,
+        // so every late reply is counted exactly once, before, during and after a reclaim.
+        self.links
             .iter()
-            .map(|state| state.late.load(Ordering::Relaxed))
+            .map(|link| {
+                let states = link.states.lock().unwrap();
+                link.late_done.load(Ordering::Relaxed)
+                    + states
+                        .iter()
+                        .map(|state| state.late.load(Ordering::Relaxed))
+                        .sum::<u64>()
+            })
             .sum()
     }
 
@@ -632,7 +716,7 @@ impl Downstream {
     }
 
     /// Waits until no link is starting, each for at most [`START_BOUND`]: an H tools/list waits for every link still
-    /// starting, together, before its own deadline begins (S7).
+    /// starting, together, inside its own deadline (S7, P4b S6).
     pub async fn started(&self) {
         join_all(self.links.iter().map(|link| {
             let mut phase = link.phase.subscribe();
@@ -753,8 +837,8 @@ impl Downstream {
 
     /// Starts `link` in the background when the rules allow (S7): the downstream is not shut down, the server is
     /// allowed, a child has its Job, the link is idle or closed and restartable (an exit, a failed start or the start
-    /// bound; never a violation or a negotiation refusal), and it started fewer than [`MAX_STARTS`] times. True when
-    /// this call started it.
+    /// bound; never a violation or a negotiation refusal), and it started fewer than [`MAX_STARTS`] times (the one restart
+    /// after an HTTP session loss excepted, P4b S5). True when this call started it.
     fn try_start(&self, link: &Arc<Link>) -> bool {
         let common = &self.common;
         if common.shut.load(Ordering::SeqCst)
@@ -770,9 +854,17 @@ impl Downstream {
                 Phase::Ready(..) => link.state().closed() == Some(SynthClose::Exited),
                 Phase::Failed { restart, .. } => *restart,
             };
-            let go = restartable && link.starts.load(Ordering::SeqCst) < MAX_STARTS;
+            // P4b S5: the one restart that follows a session loss is not held to the cap, and is counted only when it fails.
+            let after_loss =
+                matches!(phase, Phase::Ready(..)) && link.signals.lost.load(Ordering::SeqCst);
+            let go = restartable && (after_loss || link.starts.load(Ordering::SeqCst) < MAX_STARTS);
             if go {
-                link.starts.fetch_add(1, Ordering::SeqCst);
+                if after_loss {
+                    link.signals.restarting.store(true, Ordering::SeqCst);
+                } else {
+                    link.starts.fetch_add(1, Ordering::SeqCst);
+                }
+                link.signals.lost.store(false, Ordering::SeqCst);
                 *phase = Phase::Starting;
             }
             go
@@ -850,6 +942,27 @@ fn closed_for(link: &Link, budget: &RequestBudget) -> bool {
         .any(|state| state.closed().is_some() && budget.joined(state))
 }
 
+/// Drops the closed connection states nothing refers to any more (P4b S5): a session loss may restart a link any
+/// number of times, so the history must not grow with it. A state stays while anything holds it (a running task, or
+/// a request that joined it, which keeps its `closed_for` answer), and the current one always stays. Its late
+/// replies are carried over to the link's total first.
+fn reclaim(link: &Link, states: &mut Vec<Arc<SynthState>>) {
+    let last = states.len() - 1;
+    let mut index = 0;
+    states.retain(|state| {
+        let keep = index == last
+            || state.closed().is_none()
+            || Arc::strong_count(state) > 1
+            || SynthState::requests_refer(state);
+        index += 1;
+        if !keep {
+            link.late_done
+                .fetch_add(state.late.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
+        keep
+    });
+}
+
 /// One background start of `link` (S7): an earlier child ends with its Job first, then one spawn and negotiation
 /// within [`START_BOUND`], charged to no request; every request waiting for the link sees the outcome.
 async fn start(common: Arc<Common>, link: Arc<Link>) {
@@ -881,6 +994,7 @@ async fn start(common: Arc<Common>, link: Arc<Link>) {
             #[cfg(test)]
             crate::guard::test_tap::publish(&fresh);
             states.push(fresh.clone());
+            reclaim(&link, &mut states);
             fresh
         }
     };
@@ -890,8 +1004,15 @@ async fn start(common: Arc<Common>, link: Arc<Link>) {
             *link.client.lock().unwrap() = Some(client);
             Phase::Ready(peer, state.generation())
         }
-        Err((restart, error)) => Phase::Failed { restart, error },
+        Err((restart, error)) => {
+            // A failed restart after a session loss is counted and has spent the exemption (P4b S5).
+            if link.signals.restarting.swap(false, Ordering::SeqCst) {
+                link.starts.fetch_add(1, Ordering::SeqCst);
+            }
+            Phase::Failed { restart, error }
+        }
     };
+    link.signals.restarting.store(false, Ordering::SeqCst);
     link.phase.send_replace(phase);
 }
 
@@ -960,16 +1081,11 @@ async fn negotiate(
         Implementation::new("codemode-gateway", env!("CARGO_PKG_VERSION")),
     );
     let remote = link.remote;
-    // A remote link never falls back: Discover with the one revision, never `initialize`.
-    let lifecycle = if remote {
-        ClientLifecycleMode::Discover {
-            preferred_versions: vec![ProtocolVersion::V_2026_07_28],
-        }
-    } else {
-        ClientLifecycleMode::Auto {
-            preferred_versions: vec![ProtocolVersion::V_2026_07_28],
-            legacy_version: Some(ProtocolVersion::V_2025_11_25),
-        }
+    // P4b S1: an HTTP link starts like a stdio one, but the peer sends `initialize` only after a legacy signal of its own
+    // (the reply to the one `server/discover`); the SDK's fallback after 10 s without a reply is refused there.
+    let lifecycle = ClientLifecycleMode::Auto {
+        preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+        legacy_version: Some(ProtocolVersion::V_2025_11_25),
     };
     // A negotiation refusal closes the link for the process.
     let refusal = |e: SendError| {
@@ -992,6 +1108,17 @@ async fn negotiate(
         Ok(Err(
             ClientInitializeError::JsonRpcError(_) | ClientInitializeError::ExpectedInitResult(_),
         )) if remote => return Err(refusal(SendError::Protocol)),
+        // The server's own error answer to `initialize` is a protocol answer too.
+        Ok(Err(ClientInitializeError::LegacyFallbackFailed { fallback, .. }))
+            if remote
+                && matches!(
+                    *fallback,
+                    ClientInitializeError::JsonRpcError(_)
+                        | ClientInitializeError::ExpectedInitResult(_)
+                ) =>
+        {
+            return Err(refusal(SendError::Protocol));
+        }
         // An exit may start again; any other failure the negotiation met is a refusal.
         Ok(Err(_)) => {
             let exited = state.closed() == Some(SynthClose::Exited);
@@ -1006,16 +1133,44 @@ async fn negotiate(
         .map(|i| i.protocol_version.clone());
     let supported = |r: &ProtocolVersion| {
         if remote {
-            *r == ProtocolVersion::V_2026_07_28
+            HTTP_REVISIONS.contains(r)
         } else {
             STDIO_REVISIONS.contains(r)
         }
     };
-    match revision {
-        Some(r) if supported(&r) => {
-            let _ = common.revision.set(r);
-        }
+    // An `initialize` answer the peer refused (a revision outside the accepted legacy ones, a modern one included) is
+    // a negotiation refusal whatever revision the SDK took from it: nothing follows.
+    if remote && *link.signals.start.borrow() == StartUp::Refused {
+        return Err(refusal(SendError::Protocol));
+    }
+    let legacy_http = match &revision {
+        Some(r) if supported(r) => remote && *r != ProtocolVersion::V_2026_07_28,
         _ => return Err(refusal(SendError::Protocol)),
+    };
+    // P4b S3: after `initialize` the link is open only when the initialized notification got its 202 (or an empty 200),
+    // inside the start bound.
+    if legacy_http {
+        let mut done = link.signals.start.subscribe();
+        let finished = timeout_at(deadline, done.wait_for(|s| *s != StartUp::Pending)).await;
+        let outcome = match finished {
+            Err(_) => {
+                state.close(SynthClose::Negotiation);
+                return Err((true, SendError::Timeout { dispatched: false }));
+            }
+            Ok(Ok(outcome)) => *outcome,
+            Ok(Err(_)) => StartUp::Failed,
+        };
+        match outcome {
+            StartUp::Opened => {}
+            StartUp::Refused => return Err(refusal(SendError::Protocol)),
+            StartUp::Failed | StartUp::Pending => {
+                state.close(SynthClose::Exited);
+                return Err((true, SendError::Unavailable));
+            }
+        }
+    }
+    if let Some(r) = revision {
+        let _ = common.revision.set(r);
     }
     client
         .peer()
@@ -1059,7 +1214,11 @@ fn open(
                 Launch::Remote(connect) => connect(&link.id),
                 _ => Connector::to(endpoint.clone()),
             };
-            let report: Arc<dyn Report> = state.clone();
+            link.signals.start.send_replace(StartUp::Pending);
+            let report: Arc<dyn Report> = Arc::new(LinkReport {
+                state: state.clone(),
+                signals: link.signals.clone(),
+            });
             return boundary
                 .enter(|| remote::spawn(report, endpoint, connector))
                 .ok_or(io::ErrorKind::PermissionDenied.into());
@@ -1548,6 +1707,46 @@ mod tests {
         )
     }
 
+    /// F6: the late-reply total stays 1 before, while and after a closed state with one late reply is reclaimed:
+    /// `late()` reads the carried total and the retained states under the mutex the reclaim moves them under.
+    #[test]
+    fn the_late_total_survives_a_reclaim() {
+        let ds = downstream(Arc::new(UncontainedJob), std::path::Path::new("synth.exe"));
+        let link = ds.links[0].clone();
+        let fresh = || {
+            SynthState::for_link(
+                false,
+                ds.common.principal,
+                ds.common.gate.clone(),
+                ds.common.sent.clone(),
+            )
+        };
+        {
+            let old = fresh();
+            old.late.store(1, AtomicOrdering::Relaxed);
+            old.close(SynthClose::Exited);
+            link.states.lock().unwrap().push(old);
+            link.states.lock().unwrap().push(fresh());
+        }
+        assert_eq!(ds.late(), 1, "before");
+        assert_eq!(ds.connection_states(), 3);
+        std::thread::scope(|scope| {
+            let mut states = link.states.lock().unwrap();
+            let reader = scope.spawn(|| ds.late());
+            // The reader waits on the mutex while the transfer and the removal happen.
+            std::thread::sleep(Duration::from_millis(50));
+            reclaim(&link, &mut states);
+            assert_eq!(
+                states.len(),
+                2,
+                "the closed state with a late reply is gone"
+            );
+            drop(states);
+            assert_eq!(reader.join().unwrap(), 1, "during");
+        });
+        assert_eq!(ds.late(), 1, "after");
+    }
+
     fn reap_for_real(kind: Kind) {
         reap(Duration::from_secs(5));
         assert_eq!(
@@ -2025,6 +2224,43 @@ mod tests {
         assert_eq!(ds.closed(), None);
     }
 
+    /// P4b S1: a discover answer that is neither a modern result, a recognized modern rejection nor a legacy signal is a
+    /// failed start: restartable, counted once, never a latch and never an `initialize`.
+    #[tokio::test(start_paused = true)]
+    async fn other_discover_answers_are_failed_starts_not_refusals() {
+        let cases: Vec<(&str, Script)> = vec![
+            (
+                "another error code at 200",
+                answer_error(
+                    "200 OK",
+                    serde_json::json!({"code": -32603, "message": "m"}),
+                ),
+            ),
+            (
+                "404 with -32601",
+                answer_error(
+                    "404 Not Found",
+                    serde_json::json!({"code": -32601, "message": "m"}),
+                ),
+            ),
+        ];
+        for (name, script) in cases {
+            let (ds, server) = learn_downstream(vec![script, discover_ok(), tools_ok()]);
+            let err = ds
+                .begin(five_seconds())
+                .list_tools(&learn_server(), None)
+                .await
+                .unwrap_err();
+            assert_eq!(err, SendError::Unavailable, "{name}");
+            assert_eq!(
+                methods(&server),
+                ["server/discover"],
+                "{name}: no initialize"
+            );
+            assert_eq!(ds.closed(), Some(SynthClose::Exited), "{name}: restartable");
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn every_answer_that_is_not_a_modern_discover_result_is_a_protocol_error() {
         let supports = |v: &str| serde_json::json!({"code": -32022, "message": "m", "data": {"supported": [v]}});
@@ -2052,20 +2288,6 @@ mod tests {
                 answer_error(
                     "400 Bad Request",
                     serde_json::json!({"code": -32020, "message": "m"}),
-                ),
-            ),
-            (
-                "other error, status 200",
-                answer_error(
-                    "200 OK",
-                    serde_json::json!({"code": -32603, "message": "m"}),
-                ),
-            ),
-            (
-                "legacy-only server",
-                answer_error(
-                    "404 Not Found",
-                    serde_json::json!({"code": -32601, "message": "m"}),
                 ),
             ),
         ];

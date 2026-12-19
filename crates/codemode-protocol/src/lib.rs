@@ -201,14 +201,15 @@ pub mod launcher_exit {
 /// 고정 fixture의 자체 안전 상한(plan §4, intent E-04). Worker가 집행하며 Host 감독과 독립된 보조 정지일 뿐 OS 집행
 /// 증거가 아니다.
 pub mod fixture_caps {
-    /// 고정 Worker 전체 수명의 자체 상한(hard stop, plan §2-8). P0 준비 10초 + 실행 5초 + 회수 5초와 cancel-timeout
-    /// 자체 종료 25초보다 길고 harness 30초보다 짧다. lifecycle-fault에서 Host가 죽어도 Worker는 이 안에
-    /// 스스로 끝나며, harness의 회수 관측(Host 종료 뒤 5초)이 이보다 먼저 끝나므로 감독 실패를 가리지 않는다.
-    pub const WORKER_HARD_STOP_MS: u64 = 27_000;
+    /// Self-imposed cap on a fixed Worker's whole life (hard stop, plan §2-8). Longer than P0 prepare 10 s + run 20 s +
+    /// reap 5 s and than the cancel-timeout self-exit of 40 s, shorter than the 50 s harness cap. A Worker ends by
+    /// itself within it even when the Host dies in lifecycle-fault, and the harness's reclaim observation (5 s after
+    /// the Host ends) ends first, so it never hides a supervision failure.
+    pub const WORKER_HARD_STOP_MS: u64 = 45_000;
     /// hard stop으로 끝난 Worker의 종료 코드. [`super::launcher_exit`] 값과 겹치지 않는다.
     pub const HARD_STOP_EXIT: u32 = 14;
-    /// cancel-timeout 고정 연산의 자체 종료 시각.
-    pub const CANCEL_SELF_EXIT_MS: u64 = 25_000;
+    /// Self-exit time of the cancel-timeout fixed operation: longer than run 20 s + reap 5 s.
+    pub const CANCEL_SELF_EXIT_MS: u64 = 40_000;
     /// smoke 입출력과 file-canary 한 번 읽기의 상한.
     pub const SMOKE_IO_BYTES: u64 = 4 * 1024;
     /// file-canary가 받는 다른 볼륨·별칭·볼륨 GUID junction 대상 경로 수와 경로 하나의 길이 상한(plan §2-29 b).
@@ -234,14 +235,14 @@ pub mod fixture_caps {
     /// ipc-handles 핸들 전수 조사에서 마지막으로 보는 값.
     pub const CENSUS_MAX_HANDLE: u64 = 1 << 20;
     /// ipc-handles가 시도를 마친 뒤 fixture 안에 머무는 시간(plan §2-27 b). 그동안 Host가 Worker 핸들 표를 뜬다.
-    /// 실행 deadline 5초보다 짧다.
+    /// Shorter than the 20 s run deadline.
     pub const HANDLE_PARK_MS: u64 = 2_000;
     /// crash fixture가 Start를 받자마자 끝나는 종료 코드(access violation 아님, WER 개입 없음). 다른 종료 코드와 겹치지 않는다.
     pub const CRASH_EXIT: u32 = 15;
     /// 같은 run의 seq 1 Cancel을 받은 Worker가 프레임 없이 스스로 끝나는 종료 코드(plan §2-20 h). 0·Host 정지 코드
     /// 0xC0DE·[`super::launcher_exit`] 10–13·NTSTATUS 형태 값과 겹치지 않는다.
     pub const CANCEL_EXIT: u32 = 16;
-    /// hold fixture가 event를 만든 뒤 기다리는 상한. 실행 deadline 5초보다 짧다.
+    /// Cap on the wait of the hold fixture after it made its event. Shorter than the 20 s run deadline.
     pub const HOLD_WAIT_MS: u64 = 4_000;
     /// concurrent-isolation harness가 hold event를 찾는 양성 대조 상한. 넘으면 blocked다.
     pub const HOLD_CONTROL_WAIT_MS: u64 = 2_000;
@@ -266,7 +267,7 @@ pub mod limits {
     pub const MAX_MCP_ID: usize = 128;
     pub const MAX_ERROR_MESSAGE: usize = 1024;
     /// P0 javascript 엔진 상한(run-code-slice spec §3): heap은 엔진 메모리 한도, stack은 엔진 stack 한도,
-    /// 시간은 Worker가 Start를 받은 때부터의 엔진 interrupt 한도다. 실행 wall time 5초(Host deadline)보다 짧다.
+    /// 시간은 Worker가 Start를 받은 때부터 공유 native bridge 대기를 뺀 엔진 interrupt 한도다. 실행 wall time 20초(Host deadline)보다 짧다.
     pub const JS_HEAP: usize = 64 * 1024 * 1024;
     pub const JS_STACK: usize = 256 * 1024;
     pub const JS_TIME_MS: u64 = 4_000;

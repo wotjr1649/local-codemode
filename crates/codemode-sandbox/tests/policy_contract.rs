@@ -845,15 +845,15 @@ fn fake_prepare_deadline_boundary() {
 
 #[test]
 fn fake_run_deadline_is_separate_from_prepare() {
-    // 준비에 6초를 써도 실행 5초는 Start(전달) 시점부터 따로 잰다.
+    // Even with 6 s spent on preparation, the 20 s run is measured separately from Start (delivery).
     let slow_prepare = Fake {
         prepare_cost: Duration::from_secs(6),
-        run_cost: Duration::from_secs(5),
+        run_cost: Duration::from_secs(20),
         ..Fake::healthy()
     };
     assert_eq!(lifecycle(slow_prepare).result, Ok(RunOutcome::Finished));
     let slow_run = Fake {
-        run_cost: Duration::from_secs(6),
+        run_cost: Duration::from_secs(21),
         ..Fake::healthy()
     };
     assert_eq!(lifecycle(slow_run).result, Ok(RunOutcome::TimedOut));
@@ -1344,7 +1344,7 @@ fn p0_policy_values_are_fixed() {
         (d.prepare, d.run, d.reap),
         (
             Duration::from_secs(10),
-            Duration::from_secs(5),
+            Duration::from_secs(20),
             Duration::from_secs(5)
         )
     );
@@ -1814,12 +1814,12 @@ fn fake_concurrent_profile_does_not_lift_p0_or_other_fixtures() {
     assert!(sandbox.backend().delivered.is_empty());
 }
 
-/// 동시 프로필의 실행 deadline도 P0와 같다(5초). 감독을 마친 시점이 deadline을 넘으면 TimedOut이다.
+/// The concurrent profile's run deadline is the same as P0 (20 s). Supervision finishing after the deadline is TimedOut.
 #[test]
 fn fake_concurrent_run_keeps_the_p0_run_deadline() {
     let entry = ConformanceEntry::open();
     let mut sandbox = Sandbox::new(Fake {
-        run_cost: Duration::from_secs(6),
+        run_cost: Duration::from_secs(21),
         ..Fake::healthy()
     });
     let mut b = spawn_conformance(&mut sandbox, "hold", RUN2).unwrap();
@@ -2408,7 +2408,7 @@ fn fake_dispatch_receives_the_remaining_run_time() {
     assert_eq!(o.result, Ok(RunOutcome::Finished));
     assert_eq!(
         relay.remaining,
-        [Duration::from_secs(5), Duration::from_millis(3500)]
+        [Duration::from_secs(20), Duration::from_millis(18500)]
     );
 }
 

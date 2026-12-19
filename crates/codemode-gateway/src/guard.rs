@@ -1428,6 +1428,17 @@ pub enum SynthClose {
     Transport,
 }
 
+/// What the remote transport may do at the point of a resume GET (P4b S4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Continue {
+    /// The GET may be written; one of the request's messages is spent.
+    Go,
+    /// The request's messages are used up: no GET is written.
+    Spent,
+    /// Nobody waits any more (the request, its connection or its owner ended or reached a limit or its deadline).
+    Gone,
+}
+
 /// Downstream messages per method, counted by the send function at send start, and the messages it never sent.
 #[derive(Debug, Default)]
 pub struct SendCounters {
@@ -2502,6 +2513,19 @@ impl SynthState {
         }
     }
 
+    /// Whether any request still refers to this connection: a scope or a joined-connection entry besides the start's own
+    /// negotiator scope, which the state keeps for itself (two weak references while it is not ended).
+    pub(crate) fn requests_refer(this: &Arc<Self>) -> bool {
+        let own = this
+            .negotiator
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .is_some_and(|n| !n.ended.load(Ordering::Acquire));
+        Arc::weak_count(this) > if own { 2 } else { 0 }
+    }
+
     /// Marks `receive` abandoned by the Host's cancellation and returns its R8 `call_state`, decided in the same
     /// in_flight section as send start and reply acceptance: a call whose complete reply was accepted before is
     /// `response_received`, one sent and not yet answered `outcome_unknown`, and with no call sent `not_dispatched`.
@@ -2898,6 +2922,38 @@ impl SynthState {
                 true
             }
             _ => false,
+        }
+    }
+
+    /// The remote transport is about to write a resume GET for request `key` (P4b S4). Decided under the order gate, like
+    /// [`Self::remote_started`] but with no send start, count or receipt of its own: the request, its connection and
+    /// its owner must still be held and live with no cancellation, limit or deadline reached. A GET spends one of
+    /// the request's messages like any other send, and none is left to spend after they are used up (the reserved
+    /// cancellation stays reserved).
+    pub(crate) fn remote_continue(&self, key: &str) -> Continue {
+        let _gate = self.order().lock().unwrap();
+        if self.closed().is_some() {
+            return Continue::Gone;
+        }
+        let now = Instant::now();
+        match self.in_flight.lock().unwrap().get(key) {
+            Some(f)
+                if f.owner.owner_live()
+                    && !f.owner.tripped()
+                    && f.owed_at.is_none()
+                    && now < f.owner.deadline() =>
+            {
+                if f.owner.room() < 1 {
+                    // The same refusal as a send with no room (§10.7): the request ends over its budget.
+                    f.owner.stamp(now);
+                    f.owner.over_budget.store(true, Ordering::Relaxed);
+                    f.owner.wake.notify_one();
+                    return Continue::Spent;
+                }
+                f.owner.messages.fetch_add(1, Ordering::Relaxed);
+                Continue::Go
+            }
+            _ => Continue::Gone,
         }
     }
 

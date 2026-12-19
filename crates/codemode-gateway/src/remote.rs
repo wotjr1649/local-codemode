@@ -14,19 +14,22 @@ use std::future::Future;
 use std::io;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde_json::Value;
 use tokio::io::{
     AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, simplex,
 };
 use tokio::sync::{mpsc, watch};
+use tokio::time::sleep;
 
 use crate::downstream::Pipes;
-use crate::guard::{LINE_CAP, PIPE_CAP, SynthClose, SynthState};
+use crate::guard::{Continue, LINE_CAP, PIPE_CAP, SynthClose, SynthState};
 use crate::settings::{self, Secret};
 
-/// The only revision spoken; the `MCP-Protocol-Version` header and rmcp's Discover lifecycle both carry it.
+/// The modern revision: the `MCP-Protocol-Version` header of a modern request carries it. A legacy link negotiates
+/// one of three older ones through `initialize` (P4b S1).
 const REVISION: &str = "2026-07-28";
 const HEAD_CAP: usize = 16 * 1024;
 const ERROR_BODY_CAP: usize = 64 * 1024;
@@ -146,6 +149,27 @@ pub(crate) trait Report: Send + Sync {
     /// Resolves when nobody waits for request `key` any more: its owner ended, was cancelled, tripped a limit or
     /// reached its deadline. The guard owes a cancellation line only for a call, so this is what aborts a list.
     fn lost<'a>(&'a self, key: &'a str) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+    /// A resume GET of request `key` is about to be written (P4b S4): asked under the guard's order gate, and one of
+    /// the request's sends is spent when it may go.
+    fn resume(&self, key: &str) -> Continue;
+    /// A request that carried a session ID got HTTP 404 (P4b S5): the connection closes, and the link may start
+    /// again without that start being counted.
+    fn session_lost(&self);
+    /// How the start's last POST, the initialized notification, ended (P4b S3), or that the negotiated revision is
+    /// not accepted.
+    fn started_up(&self, outcome: StartUp);
+}
+
+/// The start-completion signal of an HTTP link that negotiated through `initialize` (P4b S3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StartUp {
+    Pending,
+    /// The initialized notification got 202, or 200 with no body.
+    Opened,
+    /// It got anything else, or the connection ended: a failed start.
+    Failed,
+    /// The `initialize` reply named a revision the link does not accept: a negotiation refusal.
+    Refused,
 }
 
 impl Report for SynthState {
@@ -167,6 +191,13 @@ impl Report for SynthState {
     fn lost<'a>(&'a self, key: &'a str) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
         Box::pin(self.remote_lost(key))
     }
+    fn resume(&self, key: &str) -> Continue {
+        self.remote_continue(key)
+    }
+    fn session_lost(&self) {
+        SynthState::close(self, SynthClose::Exited);
+    }
+    fn started_up(&self, _outcome: StartUp) {}
 }
 
 /// Starts the peer of `endpoint` and returns the pipes the guard reads replies from and writes released lines to.
@@ -189,7 +220,7 @@ pub(crate) fn spawn(
             lines,
             out,
             queue: VecDeque::new(),
-            discovers: 0,
+            conn: Arc::default(),
         }
         .run(),
     );
@@ -244,11 +275,86 @@ enum Item {
 
 enum Why {
     Violation,
-    /// The refused second `server/discover`.
+    /// The refused second `server/discover` or `initialize`.
     Negotiation,
+    /// An `initialize` with no legacy signal before it (P4b S1): a failed start, never sent.
+    Early,
 }
 
 const DISCOVER: &str = "server/discover";
+const INITIALIZE: &str = "initialize";
+const INITIALIZED: &str = "notifications/initialized";
+
+/// The modern JSON-RPC error codes of the 2026-07-28 error table that a modern server answers `server/discover` with:
+/// unsupported version, missing client capability and header mismatch (rmcp's table is the same three). Any other code
+/// is no modern rejection.
+const MODERN_CODES: [i64; 3] = [-32022, -32021, -32020];
+
+/// A legacy revision an HTTP link accepts after `initialize` (P4b S1).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Era {
+    V20250326,
+    V20250618,
+    V20251125,
+}
+
+impl Era {
+    fn parse(version: &str) -> Option<Self> {
+        match version {
+            "2025-03-26" => Some(Self::V20250326),
+            "2025-06-18" => Some(Self::V20250618),
+            "2025-11-25" => Some(Self::V20251125),
+            _ => None,
+        }
+    }
+
+    /// The `MCP-Protocol-Version` value: none for 2025-03-26.
+    fn header(self) -> Option<&'static str> {
+        match self {
+            Self::V20250326 => None,
+            Self::V20250618 => Some("2025-06-18"),
+            Self::V20251125 => Some("2025-11-25"),
+        }
+    }
+}
+
+/// A value read from the server that is never printed: a session ID or a resume cursor.
+#[derive(Clone)]
+struct Opaque(String);
+
+impl std::fmt::Debug for Opaque {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Opaque")
+    }
+}
+
+/// What the peer has learned on this link's connection (P4b S1 to S3), shared by its task and its exchange.
+#[derive(Default)]
+struct Conn {
+    discovers: u8,
+    /// A legacy signal of S1 arrived: an `initialize` may be sent.
+    legacy: bool,
+    initialize: bool,
+    /// The negotiated legacy revision, once the `initialize` reply was complete and its revision accepted.
+    era: Option<Era>,
+    /// The `initialize` reply named a revision the link does not accept: nothing more is sent.
+    refused: bool,
+    initialized: bool,
+    session: Option<Opaque>,
+}
+
+/// How the head of one request is made (P4b S2).
+enum Shape<'a> {
+    /// `server/discover` and, on a modern link, every request: the head of §13.4.
+    Modern,
+    /// The `initialize` POST: no version and no session header.
+    Initialize,
+    /// A request after the legacy negotiation.
+    Legacy {
+        era: Era,
+        session: Option<&'a Opaque>,
+    },
+}
 
 /// S6: a tool name a call may carry, `[A-Za-z0-9_.-]{1,128}`.
 pub(crate) fn tool_name(name: &str) -> bool {
@@ -259,9 +365,10 @@ pub(crate) fn tool_name(name: &str) -> bool {
 }
 
 /// Admits a line only when its form is one the Broker could have released (S6): one of three methods and, for a call,
-/// a tool name of the grammar with absent, null or object arguments; or a cancellation notification. Everything else
-/// is a violation. Which call goes out is the guard's single-use decision, never this check.
-fn admit(line: &[u8], discovers: &mut u8) -> Result<Item, Why> {
+/// a tool name of the grammar with absent, null or object arguments; or a cancellation notification; on a link in the
+/// legacy era also `initialize` and `notifications/initialized` in their order (P4b S3). Everything else is a
+/// violation. Which call goes out is the guard's single-use decision, never this check.
+fn admit(line: &[u8], conn: &mut Conn) -> Result<Item, Why> {
     let value: Value = serde_json::from_slice(line).map_err(|_| Why::Violation)?;
     let obj = value.as_object().ok_or(Why::Violation)?;
     if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
@@ -272,11 +379,21 @@ fn admit(line: &[u8], discovers: &mut u8) -> Result<Item, Why> {
         .and_then(Value::as_str)
         .ok_or(Why::Violation)?;
     let Some(id) = obj.get("id") else {
-        // The only notification that is ever consumed; none is ever sent.
+        // The only notifications that are ever consumed or sent.
         let target = value.pointer("/params/requestId");
         return match (method, target) {
             ("notifications/cancelled", Some(t)) if t.is_string() || t.is_number() => {
                 Ok(Item::Cancel(t.to_string()))
+            }
+            (INITIALIZED, _) if (conn.era.is_some() || conn.refused) && !conn.initialized => {
+                conn.initialized = true;
+                Ok(Item::Request(Request {
+                    key: String::new(),
+                    id: Value::Null,
+                    method: INITIALIZED,
+                    name: None,
+                    body: line.to_vec(),
+                }))
             }
             _ => Err(Why::Violation),
         };
@@ -286,11 +403,21 @@ fn admit(line: &[u8], discovers: &mut u8) -> Result<Item, Why> {
     }
     let (method, name) = match method {
         DISCOVER => {
-            *discovers += 1;
-            if *discovers > 1 {
+            conn.discovers += 1;
+            if conn.discovers > 1 {
                 return Err(Why::Negotiation);
             }
             (DISCOVER, None)
+        }
+        INITIALIZE => {
+            if conn.initialize {
+                return Err(Why::Negotiation);
+            }
+            if !conn.legacy {
+                return Err(Why::Early);
+            }
+            conn.initialize = true;
+            (INITIALIZE, None)
         }
         "tools/list" => ("tools/list", None),
         "tools/call" => {
@@ -320,21 +447,53 @@ fn admit(line: &[u8], discovers: &mut u8) -> Result<Item, Why> {
 }
 
 impl Request {
-    /// The whole request as it leaves (S6): the closed head, built from the endpoint, constants and the admitted method
-    /// and tool name only, then the entry's headers in lower-cased name order, then the released line unchanged.
+    /// A work request: a list or a call.
+    fn work(&self) -> bool {
+        matches!(self.method, "tools/list" | "tools/call")
+    }
+
+    /// The shape of this request's head on the connection as it stands.
+    fn shape<'a>(&self, conn: &'a Conn) -> Shape<'a> {
+        match (self.method, conn.era) {
+            (DISCOVER, _) => Shape::Modern,
+            (INITIALIZE, _) => Shape::Initialize,
+            (_, Some(era)) => Shape::Legacy {
+                era,
+                session: conn.session.as_ref(),
+            },
+            (_, None) => Shape::Modern,
+        }
+    }
+
+    /// The whole request on a modern link as it leaves (S6): the closed head, built from the endpoint, constants and
+    /// the admitted method and tool name only, then the entry's headers in lower-cased name order, then the released
+    /// line unchanged.
+    #[cfg(test)]
     fn bytes(&self, endpoint: &Endpoint) -> Vec<u8> {
+        self.bytes_as(endpoint, &Shape::Modern)
+    }
+
+    fn bytes_as(&self, endpoint: &Endpoint, shape: &Shape<'_>) -> Vec<u8> {
         let mut out = format!(
             "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\n\
              Accept: application/json, text/event-stream\r\nAccept-Encoding: identity\r\n\
-             Connection: close\r\nContent-Length: {}\r\nMCP-Protocol-Version: {REVISION}\r\n\
-             Mcp-Method: {}\r\n",
+             Connection: close\r\nContent-Length: {}\r\n",
             endpoint.target,
             endpoint.authority(),
             self.body.len(),
-            self.method
         );
-        if let Some(name) = &self.name {
-            out.push_str(&format!("Mcp-Name: {name}\r\n"));
+        match shape {
+            Shape::Modern => {
+                out.push_str(&format!(
+                    "MCP-Protocol-Version: {REVISION}\r\nMcp-Method: {}\r\n",
+                    self.method
+                ));
+                if let Some(name) = &self.name {
+                    out.push_str(&format!("Mcp-Name: {name}\r\n"));
+                }
+            }
+            Shape::Initialize => {}
+            Shape::Legacy { era, session } => legacy_headers(&mut out, *era, *session),
         }
         for (name, value) in &endpoint.headers {
             out.push_str(&format!("{name}: {}\r\n", value.expose()));
@@ -346,6 +505,39 @@ impl Request {
     }
 }
 
+/// The version and session headers of a legacy head (P4b S2).
+fn legacy_headers(out: &mut String, era: Era, session: Option<&Opaque>) {
+    if let Some(version) = era.header() {
+        out.push_str(&format!("MCP-Protocol-Version: {version}\r\n"));
+    }
+    if let Some(session) = session {
+        out.push_str(&format!("Mcp-Session-Id: {}\r\n", session.0));
+    }
+}
+
+/// The resume GET of P4b S4: the legacy head, `Accept: text/event-stream`, the cursor, no body. None when the head
+/// would pass the head cap.
+fn get_bytes(
+    endpoint: &Endpoint,
+    era: Era,
+    session: Option<&Opaque>,
+    cursor: &Opaque,
+) -> Option<Vec<u8>> {
+    let mut out = format!(
+        "GET {} HTTP/1.1\r\nHost: {}\r\nAccept: text/event-stream\r\nAccept-Encoding: identity\r\n\
+         Connection: close\r\n",
+        endpoint.target,
+        endpoint.authority(),
+    );
+    legacy_headers(&mut out, era, session);
+    out.push_str(&format!("Last-Event-ID: {}\r\n", cursor.0));
+    for (name, value) in &endpoint.headers {
+        out.push_str(&format!("{name}: {}\r\n", value.expose()));
+    }
+    out.push_str("\r\n");
+    (out.len() <= HEAD_CAP).then(|| out.into_bytes())
+}
+
 enum Fail {
     /// No reply and no violation: connect, the loopback check, TLS, reset, EOF, a write error, or an error status
     /// whose body is no JSON-RPC error for the request (S11 D4). Only this request ends.
@@ -354,6 +546,8 @@ enum Fail {
     Violation,
     /// A raw cap: the request ends as a limit and the binding closes.
     Limit,
+    /// HTTP 404 to a request that carried a session ID (P4b S5): the request ends and the link may start again.
+    SessionLoss,
 }
 
 enum Done {
@@ -369,7 +563,7 @@ struct Peer {
     lines: mpsc::Receiver<Vec<u8>>,
     out: mpsc::Sender<Vec<u8>>,
     queue: VecDeque<Request>,
-    discovers: u8,
+    conn: Arc<Mutex<Conn>>,
 }
 
 impl Peer {
@@ -398,7 +592,8 @@ impl Peer {
     /// Takes one line of the guard: a request joins the queue, a cancellation removes the request it names from the
     /// queue and is returned for the in-flight check. Err: the binding was closed, nothing more happens.
     fn take(&mut self, line: &[u8]) -> Result<Option<String>, ()> {
-        match admit(line, &mut self.discovers) {
+        let admitted = admit(line, &mut self.conn.lock().unwrap());
+        match admitted {
             Ok(Item::Request(req)) if self.queue.len() < QUEUE_CAP => {
                 self.queue.push_back(req);
                 Ok(None)
@@ -409,6 +604,11 @@ impl Peer {
             }
             Err(Why::Negotiation) => {
                 self.report.close(SynthClose::Negotiation);
+                Err(())
+            }
+            // The SDK's unconfirmed fallback: a failed start that ends the connection as an exit does.
+            Err(Why::Early) => {
+                self.report.close(SynthClose::Exited);
                 Err(())
             }
             Ok(Item::Request(_)) | Err(Why::Violation) => {
@@ -424,15 +624,25 @@ impl Peer {
         let endpoint = self.endpoint.clone();
         let connector = self.connector.clone();
         let out = self.out.clone();
+        let conn = self.conn.clone();
         let mut closed = report.watch();
-        let exchange = exchange(&*report, &endpoint, &connector, &out, &req);
+        let exchange = exchange(&*report, &endpoint, &connector, &out, &conn, &req);
         tokio::pin!(exchange);
+        // The initialized notification is no request: nobody waits for it by key.
+        let lost = async {
+            if req.key.is_empty() {
+                std::future::pending::<()>().await;
+            } else {
+                report.lost(&req.key).await;
+            }
+        };
+        tokio::pin!(lost);
         loop {
             tokio::select! {
                 biased;
                 _ = closed.wait_for(Option::is_some) => return false,
                 // Nobody waits any more: abort (or never start) without a report; the connection is dropped.
-                _ = report.lost(&req.key) => return true,
+                _ = &mut lost => return true,
                 done = &mut exchange => return self.finish(&req, done),
                 line = self.lines.recv() => match line {
                     None => return false,
@@ -448,17 +658,32 @@ impl Peer {
     }
 
     fn finish(&self, req: &Request, done: Result<Done, Fail>) -> bool {
+        // Only a request of the start reports the start's completion.
+        let started = |outcome: StartUp| {
+            if req.method == INITIALIZED {
+                self.report.started_up(outcome);
+            }
+        };
         match done {
-            Ok(Done::Reply | Done::Abort) => true,
-            // A failed `server/discover` leaves no negotiated binding: a failed start (S7), which ends the connection as
-            // an exit does, so a later request may start the link again.
-            Err(Fail::Io) if req.method == DISCOVER => {
+            Ok(Done::Reply) => {
+                started(StartUp::Opened);
+                true
+            }
+            Ok(Done::Abort) => true,
+            // A failed start request leaves no negotiated binding: a failed start (S7), which ends the connection as an
+            // exit does, so a later request may start the link again.
+            Err(Fail::Io) if matches!(req.method, DISCOVER | INITIALIZE | INITIALIZED) => {
+                started(StartUp::Failed);
                 self.report.close(SynthClose::Exited);
                 false
             }
             Err(Fail::Io) => {
                 self.report.failed(&req.key);
                 true
+            }
+            Err(Fail::SessionLoss) => {
+                self.report.session_lost();
+                false
             }
             Err(Fail::Violation) => {
                 self.report.close(SynthClose::Transport);
@@ -473,88 +698,338 @@ impl Peer {
     }
 }
 
-/// One POST on a fresh connection, the reply handed to the guard line by line. The connection is dropped when it
+/// The correlated JSON-RPC error of a reply and its code, if it is one.
+fn error_code(raw: &[u8], id: &Value) -> Option<i64> {
+    let value: Value = serde_json::from_slice(raw).ok()?;
+    let obj = value.as_object()?;
+    if obj.get("id") != Some(id) || obj.contains_key("method") {
+        return None;
+    }
+    obj.get("error")?.get("code")?.as_i64()
+}
+
+/// The one line the Gateway makes for a legacy signal (P4b S1): fixed text, never server text.
+fn method_not_found(id: &Value) -> Vec<u8> {
+    format!(
+        r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":-32601,"message":"Method not found"}}}}"#
+    )
+    .into_bytes()
+}
+
+/// One request on fresh connections, the reply handed to the guard line by line. The connection is dropped when it
 /// returns; no byte after the matching reply is read.
 async fn exchange(
     report: &dyn Report,
     endpoint: &Endpoint,
     connector: &Connector,
     out: &mpsc::Sender<Vec<u8>>,
+    conn: &Mutex<Conn>,
     req: &Request,
 ) -> Result<Done, Fail> {
-    let mut io = connector.dial().await.map_err(|_| Fail::Io)?;
-    if !report.started(&req.key) {
-        return Ok(Done::Abort);
+    Exchange {
+        report,
+        endpoint,
+        connector,
+        out,
+        conn,
+        req,
     }
-    io.write_all(&req.bytes(endpoint))
-        .await
-        .map_err(|_| Fail::Io)?;
-    io.flush().await.map_err(|_| Fail::Io)?;
-    let mut wire = Wire {
-        io,
-        buf: Vec::new(),
-        total: 0,
-    };
-    let head = parse_head(&wire.head().await?)?;
-    let mut body = Body::new(&head);
-    let hand = |line: Vec<u8>| async { out.send(to_line(line)).await.map_err(|_| Fail::Violation) };
-    match head.status {
-        200 => {}
-        100..=199 | 300..=399 => return Err(Fail::Violation),
-        _ => {
-            // S11 D4: an error body is read under its own framing and may be of any media type. Only a JSON-RPC error
-            // for this request (for example -32022) is a reply; any other body ends only this request.
-            if matches!(body.framing, Framing::Close) {
-                return Err(Fail::Violation);
+    .run()
+    .await
+}
+
+struct Exchange<'a> {
+    report: &'a dyn Report,
+    endpoint: &'a Endpoint,
+    connector: &'a Connector,
+    out: &'a mpsc::Sender<Vec<u8>>,
+    conn: &'a Mutex<Conn>,
+    req: &'a Request,
+}
+
+impl Exchange<'_> {
+    async fn hand(&self, line: Vec<u8>) -> Result<(), Fail> {
+        self.out
+            .send(to_line(line))
+            .await
+            .map_err(|_| Fail::Violation)
+    }
+
+    async fn run(&self) -> Result<Done, Fail> {
+        let req = self.req;
+        let (bytes, era, session) = {
+            let conn = self.conn.lock().unwrap();
+            if req.method == INITIALIZED && conn.refused {
+                // The refused revision: nothing more is sent, and the start is already reported refused.
+                return Ok(Done::Abort);
             }
-            let raw = body.collect(&mut wire, ERROR_BODY_CAP).await?;
-            let json = head.media.as_deref() == Some("application/json");
-            return match serde_json::from_slice::<Value>(&raw) {
-                Ok(v)
-                    if json
-                        && v.get("error").is_some()
-                        && v.get("method").is_none()
-                        && v.get("id") == Some(&req.id) =>
-                {
-                    hand(raw).await?;
-                    Ok(Done::Reply)
+            let shape = req.shape(&conn);
+            (
+                req.bytes_as(self.endpoint, &shape),
+                conn.era,
+                conn.session.clone(),
+            )
+        };
+        let mut io = self.connector.dial().await.map_err(|_| Fail::Io)?;
+        // The initialized notification has no request to start for the guard.
+        if !req.key.is_empty() && !self.report.started(&req.key) {
+            return Ok(Done::Abort);
+        }
+        io.write_all(&bytes).await.map_err(|_| Fail::Io)?;
+        io.flush().await.map_err(|_| Fail::Io)?;
+        let mut wire = Wire::new(io, 0);
+        let head = parse_head(&wire.head().await?)?;
+        let mut body = Body::new(&head);
+        // P4b S5: a 404 to a request that carried a session ID ends the session.
+        if head.status == 404 && session.is_some() && req.work() {
+            return Err(Fail::SessionLoss);
+        }
+        match req.method {
+            DISCOVER => return self.discover(&head, &mut body, &mut wire).await,
+            INITIALIZED => return self.initialized(&head, &mut body, &mut wire).await,
+            _ => {}
+        }
+        match head.status {
+            200 => {}
+            100..=199 | 300..=399 => return Err(Fail::Violation),
+            _ => {
+                // S11 D4: an error body is read under its own framing and may be of any media type. Only a JSON-RPC
+                // error for this request (for example -32022) is a reply; any other body ends only this request.
+                if matches!(body.framing, Framing::Close) {
+                    return Err(Fail::Violation);
                 }
-                _ => Err(Fail::Io),
-            };
+                let raw = body.collect(&mut wire, ERROR_BODY_CAP).await?;
+                let json = head.media.as_deref() == Some("application/json");
+                return match serde_json::from_slice::<Value>(&raw) {
+                    Ok(v)
+                        if json
+                            && v.get("error").is_some()
+                            && v.get("method").is_none()
+                            && v.get("id") == Some(&req.id) =>
+                    {
+                        self.hand(raw).await?;
+                        Ok(Done::Reply)
+                    }
+                    _ => Err(Fail::Io),
+                };
+            }
+        }
+        // The session ID is read from the `initialize` reply only (P4b S2).
+        let assigned = if req.method == INITIALIZE {
+            head.session_id()?
+        } else {
+            None
+        };
+        match head.media.as_deref() {
+            Some("application/json") => {
+                if matches!(body.framing, Framing::Close) {
+                    return Err(Fail::Violation);
+                }
+                let raw = body.collect(&mut wire, LINE_CAP).await?;
+                match kind(&raw, &req.id) {
+                    Kind::Final => {
+                        self.note_initialize(&raw, assigned);
+                        self.hand(raw).await?;
+                        Ok(Done::Reply)
+                    }
+                    _ => Err(Fail::Violation),
+                }
+            }
+            Some("text/event-stream") => {
+                self.stream(wire, body, assigned, era.zip(Some(session.as_ref())))
+                    .await
+            }
+            _ => Err(Fail::Violation),
         }
     }
-    match head.media.as_deref() {
-        Some("application/json") => {
-            if matches!(body.framing, Framing::Close) {
-                return Err(Fail::Violation);
+
+    /// The `initialize` reply is complete: its revision and the session ID it assigned.
+    fn note_initialize(&self, raw: &[u8], assigned: Option<Opaque>) {
+        if self.req.method != INITIALIZE {
+            return;
+        }
+        let version = serde_json::from_slice::<Value>(raw).ok().and_then(|v| {
+            v.pointer("/result/protocolVersion")?
+                .as_str()
+                .map(str::to_owned)
+        });
+        let Some(version) = version else { return };
+        let mut conn = self.conn.lock().unwrap();
+        match Era::parse(&version) {
+            Some(era) => {
+                conn.era = Some(era);
+                conn.session = assigned;
             }
-            let raw = body.collect(&mut wire, LINE_CAP).await?;
-            match kind(&raw, &req.id) {
-                Kind::Final => {
-                    hand(raw).await?;
-                    Ok(Done::Reply)
-                }
-                _ => Err(Fail::Violation),
+            None => {
+                conn.refused = true;
+                drop(conn);
+                self.report.started_up(StartUp::Refused);
             }
         }
-        Some("text/event-stream") => {
-            let mut sse = Sse::default();
-            while let Some(piece) = body.next(&mut wire).await? {
+    }
+
+    /// An SSE reply, and after a cut the resume GETs of P4b S4 for a work request in the legacy era.
+    async fn stream(
+        &self,
+        mut wire: Wire<Box<dyn Stream>>,
+        mut body: Body,
+        assigned: Option<Opaque>,
+        legacy: Option<(Era, Option<&Opaque>)>,
+    ) -> Result<Done, Fail> {
+        let req = self.req;
+        let mut sse = Sse::default();
+        loop {
+            loop {
+                let piece = match body.next(&mut wire).await {
+                    Ok(Some(piece)) => piece,
+                    // The body ended, or the transport was cut or reset inside it (no violation, no cap): the
+                    // stream is cut either way.
+                    Ok(None) | Err(Fail::Io) => break,
+                    Err(other) => return Err(other),
+                };
                 for event in sse.push(&piece)? {
                     match kind(&event, &req.id) {
-                        Kind::Notification => hand(event).await?,
+                        Kind::Notification => self.hand(event).await?,
                         Kind::Final => {
-                            hand(event).await?;
+                            self.note_initialize(&event, assigned.clone());
+                            self.hand(event).await?;
                             return Ok(Done::Reply);
                         }
                         Kind::Bad => return Err(Fail::Violation),
                     }
                 }
             }
-            // The stream ended with no final reply.
+            // The stream ended with no final reply: only a work request after the legacy negotiation resumes.
+            let (Some((era, session)), true) = (legacy, req.work()) else {
+                return Err(Fail::Io);
+            };
+            let Some(cursor) = sse.cursor() else {
+                return Err(Fail::Io);
+            };
+            let Some(get) = get_bytes(self.endpoint, era, session, &cursor) else {
+                return Err(Fail::Io);
+            };
+            sleep(Duration::from_millis(sse.retry())).await;
+            let mut io = self.connector.dial().await.map_err(|_| Fail::Io)?;
+            match self.report.resume(&req.key) {
+                Continue::Go => {}
+                Continue::Gone => return Ok(Done::Abort),
+                // The guard recorded the budget trip: the request ends over its budget, with nothing more to report.
+                Continue::Spent => return Ok(Done::Abort),
+            }
+            io.write_all(&get).await.map_err(|_| Fail::Io)?;
+            io.flush().await.map_err(|_| Fail::Io)?;
+            // The raw count runs on across connections.
+            wire = Wire::new(io, wire.total);
+            let head = parse_head(&wire.head().await?)?;
+            match head.status {
+                200 => {}
+                404 if session.is_some() => return Err(Fail::SessionLoss),
+                100..=199 | 300..=399 => return Err(Fail::Violation),
+                _ => return Err(Fail::Io),
+            }
+            if head.media.as_deref() != Some("text/event-stream") {
+                return Err(Fail::Io);
+            }
+            body = Body::new(&head);
+            sse = sse.resumed();
+        }
+    }
+
+    /// The reply of the `server/discover` POST (P4b S1): a modern result as before; a modern rejection for the SDK; a
+    /// legacy signal as one made line; anything else a failed start.
+    async fn discover(
+        &self,
+        head: &Head,
+        body: &mut Body,
+        wire: &mut Wire<Box<dyn Stream>>,
+    ) -> Result<Done, Fail> {
+        let req = self.req;
+        let legacy = || async {
+            self.conn.lock().unwrap().legacy = true;
+            self.hand(method_not_found(&req.id)).await?;
+            Ok(Done::Reply)
+        };
+        // One complete reply: a result goes to the SDK, an error by its code.
+        let reply = |raw: Vec<u8>| async {
+            match error_code(&raw, &req.id) {
+                None => {
+                    self.hand(raw).await?;
+                    Ok(Done::Reply)
+                }
+                Some(code) if MODERN_CODES.contains(&code) => {
+                    self.hand(raw).await?;
+                    Ok(Done::Reply)
+                }
+                Some(-32601) => legacy().await,
+                Some(_) => Err(Fail::Io),
+            }
+        };
+        match head.status {
+            100..=199 | 300..=399 => Err(Fail::Violation),
+            200 => match head.media.as_deref() {
+                Some("application/json") => {
+                    if matches!(body.framing, Framing::Close) {
+                        return Err(Fail::Violation);
+                    }
+                    let raw = body.collect(wire, LINE_CAP).await?;
+                    match kind(&raw, &req.id) {
+                        Kind::Final => reply(raw).await,
+                        _ => Err(Fail::Violation),
+                    }
+                }
+                Some("text/event-stream") => {
+                    let mut sse = Sse::default();
+                    while let Some(piece) = body.next(wire).await? {
+                        for event in sse.push(&piece)? {
+                            match kind(&event, &req.id) {
+                                Kind::Notification => self.hand(event).await?,
+                                Kind::Final => return reply(event).await,
+                                Kind::Bad => return Err(Fail::Violation),
+                            }
+                        }
+                    }
+                    Err(Fail::Io)
+                }
+                _ => Err(Fail::Violation),
+            },
+            status => {
+                if matches!(body.framing, Framing::Close) {
+                    return Err(Fail::Violation);
+                }
+                let raw = body.collect(wire, ERROR_BODY_CAP).await?;
+                let json = head.media.as_deref() == Some("application/json");
+                let modern = json
+                    && error_code(&raw, &req.id).is_some_and(|code| MODERN_CODES.contains(&code));
+                match (modern, status) {
+                    (true, _) => {
+                        self.hand(raw).await?;
+                        Ok(Done::Reply)
+                    }
+                    // 400 and 405 with anything but a modern rejection: the server does not know the method.
+                    (false, 400 | 405) => legacy().await,
+                    (false, _) => Err(Fail::Io),
+                }
+            }
+        }
+    }
+
+    /// The reply of the `notifications/initialized` POST: 202, or 200, with no body (P4b S3).
+    async fn initialized(
+        &self,
+        head: &Head,
+        body: &mut Body,
+        wire: &mut Wire<Box<dyn Stream>>,
+    ) -> Result<Done, Fail> {
+        if !matches!(head.status, 200 | 202) {
+            return Err(Fail::Io);
+        }
+        let raw = body.collect(wire, ERROR_BODY_CAP).await?;
+        if raw.is_empty() {
+            Ok(Done::Reply)
+        } else {
             Err(Fail::Io)
         }
-        _ => Err(Fail::Violation),
     }
 }
 
@@ -592,7 +1067,8 @@ fn kind(raw: &[u8], id: &Value) -> Kind {
     }
 }
 
-/// Bytes read from the connection, every one counted before any parsing.
+/// Bytes read from the connection, every one counted before any parsing. A resume GET's connection goes on counting
+/// from the raw bytes the earlier connections of the request read.
 struct Wire<S> {
     io: S,
     buf: Vec<u8>,
@@ -600,6 +1076,14 @@ struct Wire<S> {
 }
 
 impl<S: AsyncRead + Unpin> Wire<S> {
+    fn new(io: S, total: usize) -> Self {
+        Self {
+            io,
+            buf: Vec::new(),
+            total,
+        }
+    }
+
     async fn fill(&mut self) -> Result<(), Fail> {
         let mut chunk = [0u8; 8192];
         let n = self.io.read(&mut chunk).await.map_err(|_| Fail::Io)?;
@@ -665,6 +1149,22 @@ struct Head {
     media: Option<String>,
     length: Option<u64>,
     chunked: bool,
+    /// Every `Mcp-Session-Id` value of the head, in order (read only from an `initialize` reply).
+    sessions: Vec<String>,
+}
+
+impl Head {
+    /// The session ID an `initialize` reply assigns: none when the header is absent; a violation for a duplicate
+    /// header, an empty value or a value that is not visible ASCII (0x21 to 0x7E). No other length limit than the head's.
+    fn session_id(&self) -> Result<Option<Opaque>, Fail> {
+        match self.sessions.as_slice() {
+            [] => Ok(None),
+            [id] if !id.is_empty() && id.bytes().all(|b| (0x21..=0x7e).contains(&b)) => {
+                Ok(Some(Opaque(id.clone())))
+            }
+            _ => Err(Fail::Violation),
+        }
+    }
 }
 
 /// The status line and the four headers that matter; any ambiguity is a violation. Other headers (Set-Cookie,
@@ -685,6 +1185,7 @@ fn parse_head(raw: &[u8]) -> Result<Head, Fail> {
         media: None,
         length: None,
         chunked: false,
+        sessions: Vec::new(),
     };
     for line in lines.take_while(|l| !l.is_empty()) {
         let (name, value) = line.split_once(':').ok_or(Fail::Violation)?;
@@ -711,6 +1212,7 @@ fn parse_head(raw: &[u8]) -> Result<Head, Fail> {
             "content-encoding" if !value.eq_ignore_ascii_case("identity") => {
                 return Err(Fail::Violation);
             }
+            "mcp-session-id" => head.sessions.push(value.to_owned()),
             "content-type" => {
                 if head.media.is_some() {
                     return Err(Fail::Violation);
@@ -822,17 +1324,44 @@ impl Body {
     }
 }
 
-/// Server-sent events: only `data` fields count; `id`, `event`, `retry` and comments are discarded. An event is
-/// its data lines joined by LF, and an event with no data is not dispatched; one event is at most [`LINE_CAP`] bytes.
+/// Server-sent events: `data` fields make events; `id` and `retry` are read for the resume of P4b S4 and never
+/// executed; `event` and comments are discarded. An event is its data lines joined by LF, and an event with no data
+/// (a priming event) is not dispatched; one event is at most [`LINE_CAP`] bytes.
 #[derive(Default)]
 struct Sse {
     line: Vec<u8>,
     data: Vec<u8>,
     has_data: bool,
     after_cr: bool,
+    /// The last `id`: usable only when every byte is visible ASCII; an empty or unusable one clears it.
+    cursor: Option<Opaque>,
+    /// The last valid `retry`, in milliseconds.
+    retry: Option<u64>,
 }
 
+/// The wait before a resume GET when the stream named no valid `retry`.
+const RETRY_DEFAULT_MS: u64 = 1000;
+
 impl Sse {
+    /// The cursor of the next resume GET.
+    fn cursor(&self) -> Option<Opaque> {
+        self.cursor.clone()
+    }
+
+    /// The wait before the next resume GET, in milliseconds.
+    fn retry(&self) -> u64 {
+        self.retry.unwrap_or(RETRY_DEFAULT_MS)
+    }
+
+    /// A fresh parser for the next connection of the same request: the cursor and the retry time go on.
+    fn resumed(self) -> Self {
+        Self {
+            cursor: self.cursor,
+            retry: self.retry,
+            ..Self::default()
+        }
+    }
+
     fn push(&mut self, bytes: &[u8]) -> Result<Vec<Vec<u8>>, Fail> {
         let mut events = Vec::new();
         for &b in bytes {
@@ -862,7 +1391,18 @@ impl Sse {
                 Some(i) => (&line[..i], &line[i + 1..]),
                 None => (&line[..], &line[line.len()..]),
             };
-            if field == b"data" {
+            if field == b"id" {
+                let value = value.strip_prefix(b" ").unwrap_or(value);
+                self.cursor = (!value.is_empty()
+                    && value.iter().all(|b| (0x21..=0x7e).contains(b)))
+                .then(|| Opaque(String::from_utf8_lossy(value).into_owned()));
+            } else if field == b"retry" {
+                let value = value.strip_prefix(b" ").unwrap_or(value);
+                let digits = !value.is_empty() && value.iter().all(u8::is_ascii_digit);
+                if let (true, Ok(ms)) = (digits, String::from_utf8_lossy(value).parse::<u64>()) {
+                    self.retry = Some(ms);
+                }
+            } else if field == b"data" {
                 if self.has_data {
                     self.data.push(b'\n');
                 }
@@ -1148,6 +1688,8 @@ pub(crate) mod testing {
         count: watch::Sender<usize>,
         /// Makes `started` answer false, as the guard does for a request nobody waits for.
         pub(crate) refuse: std::sync::atomic::AtomicBool,
+        /// Makes `resume` answer `Gone`, as the guard does once the request, its connection or its owner has ended.
+        pub(crate) gone: std::sync::atomic::AtomicBool,
     }
 
     impl Recorder {
@@ -1157,6 +1699,7 @@ pub(crate) mod testing {
                 closed: watch::channel(None).0,
                 count: watch::channel(0).0,
                 refuse: Default::default(),
+                gone: Default::default(),
             })
         }
 
@@ -1201,6 +1744,21 @@ pub(crate) mod testing {
         }
         fn lost<'a>(&'a self, _key: &'a str) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
             Box::pin(std::future::pending())
+        }
+        fn resume(&self, key: &str) -> Continue {
+            self.push(format!("resume {key}"));
+            if self.gone.load(Ordering::SeqCst) {
+                Continue::Gone
+            } else {
+                Continue::Go
+            }
+        }
+        fn session_lost(&self) {
+            self.push("session lost".to_owned());
+            self.close(SynthClose::Exited);
+        }
+        fn started_up(&self, outcome: StartUp) {
+            self.push(format!("started up {outcome:?}"));
         }
     }
 }
@@ -1750,7 +2308,6 @@ mod tests {
     async fn lines_the_broker_never_releases_are_never_sent_and_latch_the_binding() {
         let lines = [
             ("other method", r#"{"jsonrpc":"2.0","id":1,"method":"resources/list"}"#.to_owned()),
-            ("initialize", r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#.to_owned()),
             ("ping", r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#.to_owned()),
             ("arguments not an object", r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"microsoft_docs_search","arguments":[]}}"#.to_owned()),
             ("initialized", r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#.to_owned()),
@@ -1773,6 +2330,18 @@ mod tests {
                 "{name}: nothing was dialed, so nothing was sent"
             );
         }
+    }
+
+    /// P4b S1: an `initialize` with no legacy signal before it (the SDK's fallback after 10 s) is no violation: nothing is
+    /// dialed, and the connection ends as an exit does.
+    #[tokio::test(start_paused = true)]
+    async fn an_initialize_without_a_legacy_signal_is_a_failed_start_with_no_byte() {
+        let mut rig = rig(vec![Script::Reply(json_reply(&result(1)))]);
+        rig.send(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)
+            .await;
+        assert_eq!(rig.line().await, None);
+        assert_eq!(rig.rec.events(), ["close Exited"]);
+        assert_eq!(rig.dials(), 0);
     }
 
     #[tokio::test(start_paused = true)]
@@ -2050,7 +2619,13 @@ mod tests {
 
     /// The admitted request of one line.
     fn admitted(line: &[u8], discovers: &mut u8) -> Request {
-        match admit(line, discovers) {
+        let mut conn = Conn {
+            discovers: *discovers,
+            ..Conn::default()
+        };
+        let admitted = admit(line, &mut conn);
+        *discovers = conn.discovers;
+        match admitted {
             Ok(Item::Request(req)) => req,
             _ => panic!("an admitted request"),
         }
@@ -2670,4 +3245,468 @@ mod tests {
     const PINNED_ROOTS: usize = 112;
     const PINNED_ROOT_HASH: &str =
         "0038f823e42a733e48ab423dd30675452126f4a570c4c530f4f738620d2a6e15";
+
+    // ---- P4b: the session peer (S1 to S5) ----
+
+    fn initialize(id: u64) -> String {
+        format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"initialize","params":{{}}}}"#)
+    }
+
+    const INITIALIZED_LINE: &str = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+
+    fn init_result(id: u64, version: &str) -> String {
+        format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"result":{{"protocolVersion":"{version}","capabilities":{{}},"serverInfo":{{"name":"s","version":"1"}}}}}}"#
+        )
+    }
+
+    fn init_reply(id: u64, version: &str, session: &[&str]) -> Vec<u8> {
+        let body = init_result(id, version);
+        let len = format!("Content-Length: {}", body.len());
+        let ids: Vec<String> = session
+            .iter()
+            .map(|s| format!("Mcp-Session-Id: {s}"))
+            .collect();
+        let mut headers = vec!["Content-Type: application/json", len.as_str()];
+        headers.extend(ids.iter().map(String::as_str));
+        http("200 OK", &headers, body.as_bytes())
+    }
+
+    fn accepted() -> Vec<u8> {
+        http("202 Accepted", &["Content-Length: 0"], b"")
+    }
+
+    /// A rig whose discover (id 1) was answered with a legacy signal.
+    async fn legacy_rig(mut script: Vec<Script>) -> Rig {
+        script.insert(
+            0,
+            Script::Reply(http("405 Method Not Allowed", &["Content-Length: 0"], b"")),
+        );
+        let mut rig = rig(script);
+        rig.send(&discover(1)).await;
+        assert_eq!(rig.line().await, Some(format!("{MADE}\n")));
+        rig
+    }
+
+    /// The one line the peer makes for a legacy signal: fixed text.
+    const MADE: &str =
+        r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"Method not found"}}"#;
+
+    #[tokio::test(start_paused = true)]
+    async fn the_made_line_has_fixed_text_whatever_the_server_said() {
+        let body =
+            r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"SERVER-TEXT-CANARY"}}"#;
+        let len = format!("Content-Length: {}", body.len());
+        let mut rig = rig(vec![Script::Reply(http(
+            "400 Bad Request",
+            &["Content-Type: application/json", &len],
+            body.as_bytes(),
+        ))]);
+        rig.send(&discover(1)).await;
+        assert_eq!(rig.line().await, Some(format!("{MADE}\n")));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn initialize_and_initialized_are_admitted_once() {
+        let mut rig = legacy_rig(vec![
+            Script::Reply(init_reply(2, "2025-11-25", &["sid-1"])),
+            Script::Reply(accepted()),
+        ])
+        .await;
+        rig.send(&initialize(2)).await;
+        assert_eq!(
+            rig.line().await,
+            Some(format!("{}\n", init_result(2, "2025-11-25")))
+        );
+        rig.send(INITIALIZED_LINE).await;
+        rig.rec.wait(3).await;
+        assert_eq!(
+            rig.rec.events(),
+            ["started 1", "started 2", "started up Opened"]
+        );
+        // A second initialize is a negotiation refusal before any byte.
+        rig.send(&initialize(3)).await;
+        assert_eq!(rig.line().await, None);
+        assert_eq!(rig.dials(), 3);
+        assert_eq!(rig.rec.events().last().unwrap(), "close Negotiation");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn initialized_before_the_initialize_reply_is_a_violation() {
+        let mut rig = legacy_rig(vec![Script::Reply(init_reply(2, "2025-11-25", &[]))]).await;
+        rig.send(INITIALIZED_LINE).await;
+        assert_eq!(rig.line().await, None);
+        assert_eq!(rig.rec.events().last().unwrap(), "close Transport");
+        assert_eq!(rig.dials(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_revision_sends_no_initialized() {
+        let mut rig =
+            legacy_rig(vec![Script::Reply(init_reply(2, "2024-11-05", &["sid-1"]))]).await;
+        rig.send(&initialize(2)).await;
+        let _ = rig.line().await;
+        rig.send(INITIALIZED_LINE).await;
+        rig.rec.wait(4).await;
+        assert_eq!(rig.dials(), 2, "no initialized POST");
+        assert!(rig.rec.events().contains(&"started up Refused".to_owned()));
+        assert!(!rig.rec.events().contains(&"started up Opened".to_owned()));
+    }
+
+    #[test]
+    fn opaque_values_are_never_printed() {
+        let secret = Opaque("sess-canary-1".to_owned());
+        assert!(!format!("{secret:?}").contains("canary"));
+        let head = Head {
+            status: 200,
+            media: None,
+            length: None,
+            chunked: false,
+            sessions: vec!["sess-canary-1".to_owned()],
+        };
+        assert!(head.session_id().is_ok());
+    }
+
+    #[test]
+    fn session_id_rows() {
+        let head = |sessions: &[&str]| Head {
+            status: 200,
+            media: None,
+            length: None,
+            chunked: false,
+            sessions: sessions.iter().map(|s| (*s).to_owned()).collect(),
+        };
+        assert!(matches!(head(&[]).session_id(), Ok(None)));
+        assert!(matches!(head(&["a"]).session_id(), Ok(Some(_))));
+        assert!(matches!(
+            head(&[&"x".repeat(300)]).session_id(),
+            Ok(Some(_))
+        ));
+        for bad in [vec![""], vec!["a b"], vec!["a\u{e9}"], vec!["a", "a"]] {
+            assert!(head(&bad).session_id().is_err(), "{bad:?}");
+        }
+    }
+
+    fn cursor_of(stream: &str) -> (Option<String>, u64) {
+        let mut sse = Sse::default();
+        assert!(sse.push(stream.as_bytes()).is_ok());
+        (sse.cursor().map(|c| c.0), sse.retry())
+    }
+
+    #[test]
+    fn resume_cursor_rows() {
+        assert_eq!(cursor_of("id: 7\ndata:\n\n").0.as_deref(), Some("7"));
+        assert_eq!(cursor_of("id:7\n\n").0.as_deref(), Some("7"));
+        // The last id wins; an empty one clears; an unusable one leaves none.
+        assert_eq!(cursor_of("id: 7\nid: 8\n\n").0.as_deref(), Some("8"));
+        assert_eq!(cursor_of("id: 7\nid:\n\n").0, None);
+        assert_eq!(cursor_of("id: a b\n\n").0, None);
+        assert_eq!(cursor_of("id: 7\nid: a b\n\n").0, None);
+        assert_eq!(cursor_of("id: a\u{0}b\n\n").0, None);
+        assert_eq!(cursor_of("id: \u{e9}\n\n").0, None);
+        // retry: digits only and in range; the last valid one stands; else 1 s.
+        assert_eq!(cursor_of("data:\n\n").1, 1000);
+        assert_eq!(cursor_of("retry: 250\n\n").1, 250);
+        assert_eq!(cursor_of("retry: 0\n\n").1, 0);
+        assert_eq!(cursor_of("retry: 250\nretry: x\n\n").1, 250);
+        assert_eq!(cursor_of("retry: -5\n\n").1, 1000);
+        assert_eq!(cursor_of("retry: 99999999999999999999999\n\n").1, 1000);
+        assert_eq!(cursor_of("retry: 1.5\n\n").1, 1000);
+    }
+
+    #[test]
+    fn the_resume_head_is_bounded_and_carries_what_s2_names() {
+        let ep = endpoint(LEARN_URL);
+        let cursor = Opaque("7".to_owned());
+        let sid = Opaque("s".to_owned());
+        let get = String::from_utf8(get_bytes(&ep, Era::V20250618, Some(&sid), &cursor).unwrap())
+            .unwrap();
+        assert_eq!(
+            get,
+            "GET /api/mcp HTTP/1.1\r\nHost: learn.microsoft.com\r\nAccept: text/event-stream\r\n\
+             Accept-Encoding: identity\r\nConnection: close\r\nMCP-Protocol-Version: 2025-06-18\r\n\
+             Mcp-Session-Id: s\r\nLast-Event-ID: 7\r\n\r\n"
+        );
+        let long = Opaque("a".repeat(HEAD_CAP));
+        assert!(get_bytes(&ep, Era::V20250618, Some(&sid), &long).is_none());
+    }
+
+    /// RAW_CAP counts the POST and every resume GET together: it is not reset when the connection changes.
+    #[tokio::test(start_paused = true)]
+    async fn the_raw_cap_runs_across_resume_connections() {
+        let comment = format!(": {}\n", "x".repeat(400 * 1024));
+        let cut = |id: u32| sse_reply(&format!("{comment}id: {id}\nretry: 0\ndata:\n\n"));
+        let mut rig = legacy_rig(vec![
+            Script::Reply(init_reply(2, "2025-11-25", &["sid-1"])),
+            Script::Reply(accepted()),
+            Script::Reply(cut(1)),
+            Script::Reply(cut(2)),
+            Script::Reply(cut(3)),
+            Script::Reply(cut(4)),
+        ])
+        .await;
+        rig.send(&initialize(2)).await;
+        let _ = rig.line().await;
+        rig.send(INITIALIZED_LINE).await;
+        rig.rec.wait(3).await;
+        rig.send(&call(5)).await;
+        assert_eq!(rig.line().await, None);
+        let events = rig.rec.events();
+        assert!(events.contains(&"limit 5".to_owned()), "{events:?}");
+        assert!(events.contains(&"resume 5".to_owned()), "{events:?}");
+        assert_eq!(events.last().unwrap(), "close Transport");
+        assert!(
+            rig.dials() < 8,
+            "the cap ended it before the sixth connection"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_404_to_a_get_with_a_session_is_a_session_loss() {
+        let mut rig = legacy_rig(vec![
+            Script::Reply(init_reply(2, "2025-11-25", &["sid-1"])),
+            Script::Reply(accepted()),
+            Script::Reply(sse_reply("id: 1\nretry: 0\ndata:\n\n")),
+            Script::Reply(http("404 Not Found", &["Content-Length: 0"], b"")),
+        ])
+        .await;
+        rig.send(&initialize(2)).await;
+        let _ = rig.line().await;
+        rig.send(INITIALIZED_LINE).await;
+        rig.rec.wait(3).await;
+        rig.send(&call(5)).await;
+        assert_eq!(rig.line().await, None);
+        let events = rig.rec.events();
+        assert!(events.contains(&"session lost".to_owned()), "{events:?}");
+        assert_eq!(events.last().unwrap(), "close Exited");
+    }
+
+    // ---- P4b: resume, violations in a resumed stream, session ID sizes ----
+
+    /// Initializes a legacy rig whose scripts start with the `initialize` reply and the 202 (three events at the end).
+    async fn open_link(rig: &mut Rig) {
+        rig.send(&initialize(2)).await;
+        assert!(rig.line().await.is_some());
+        rig.send(INITIALIZED_LINE).await;
+        rig.rec.wait(3).await;
+    }
+
+    fn gets(rig: &Rig) -> usize {
+        rig.requests()
+            .iter()
+            .filter(|r| r.starts_with("GET "))
+            .count()
+    }
+
+    /// S4: a cancel while the peer waits out `retry` (at 2 s of 60 s, and one millisecond before the GET would go) ends the
+    /// request with no GET, no report and no close; the peer goes on with the next request.
+    #[tokio::test(start_paused = true)]
+    async fn a_cancel_during_the_resume_wait_sends_no_get() {
+        for (retry, cancel_at) in [
+            (60_000u64, Duration::from_secs(2)),
+            (5_000, Duration::from_millis(4_999)),
+        ] {
+            let mut rig = legacy_rig(vec![
+                Script::Reply(init_reply(2, "2025-11-25", &["sid-1"])),
+                Script::Reply(accepted()),
+                Script::Reply(sse_reply(&format!("id: 1\nretry: {retry}\ndata:\n\n"))),
+                Script::Reply(json_reply(&result(6))),
+            ])
+            .await;
+            open_link(&mut rig).await;
+            rig.send(&call(5)).await;
+            tokio::time::sleep(cancel_at).await;
+            assert_eq!(rig.dials(), 4, "the POST's connection only");
+            rig.send(&cancel(5)).await;
+            tokio::time::sleep(Duration::from_secs(120)).await;
+            assert_eq!(gets(&rig), 0);
+            assert_eq!(rig.dials(), 4, "no connection for a GET after the cancel");
+            let events = rig.rec.events();
+            assert_eq!(events.last().unwrap(), "started 5", "{events:?}");
+            // The peer goes on: the next request is served on the open binding.
+            rig.send(&list(6)).await;
+            assert_eq!(rig.line().await, Some(format!("{}\n", result(6))));
+        }
+    }
+
+    /// S4: the guard's answer immediately before the GET decides: once it says the request is gone, nothing is
+    /// written, nothing is reported and the binding stays open.
+    #[tokio::test(start_paused = true)]
+    async fn a_resume_the_guard_no_longer_wants_is_never_written() {
+        let mut rig = legacy_rig(vec![
+            Script::Reply(init_reply(2, "2025-11-25", &["sid-1"])),
+            Script::Reply(accepted()),
+            Script::Reply(sse_reply("id: 1\nretry: 0\ndata:\n\n")),
+            Script::Reply(sse_reply("data: {}\n\n")),
+            Script::Reply(json_reply(&result(6))),
+        ])
+        .await;
+        open_link(&mut rig).await;
+        rig.rec.gone.store(true, Ordering::SeqCst);
+        rig.send(&call(5)).await;
+        rig.rec.wait(4).await;
+        assert_eq!(rig.rec.events().last().unwrap(), "resume 5");
+        assert_eq!(gets(&rig), 0, "the GET was never written");
+        rig.rec.gone.store(false, Ordering::SeqCst);
+        rig.send(&list(6)).await;
+        assert_eq!(rig.line().await, Some(format!("{}\n", result(6))));
+    }
+
+    /// S4: a JSON-RPC request or a JSON array inside a resumed stream is a violation that closes the binding.
+    #[tokio::test(start_paused = true)]
+    async fn a_server_request_or_an_array_in_a_resumed_stream_is_a_violation() {
+        for (name, event) in [
+            (
+                "server request",
+                r#"{"jsonrpc":"2.0","id":99,"method":"sampling/createMessage"}"#,
+            ),
+            ("array", r#"[{"jsonrpc":"2.0","id":5,"result":{}}]"#),
+        ] {
+            let mut rig = legacy_rig(vec![
+                Script::Reply(init_reply(2, "2025-11-25", &["sid-1"])),
+                Script::Reply(accepted()),
+                Script::Reply(sse_reply("id: 1\nretry: 0\ndata:\n\n")),
+                Script::Reply(sse_reply(&format!("data: {event}\n\n"))),
+            ])
+            .await;
+            open_link(&mut rig).await;
+            rig.send(&call(5)).await;
+            assert_eq!(rig.line().await, None, "{name}");
+            let events = rig.rec.events();
+            assert_eq!(
+                events.last().unwrap(),
+                "close Transport",
+                "{name}: {events:?}"
+            );
+            assert_eq!(gets(&rig), 1, "{name}");
+        }
+    }
+
+    /// S4: 2026-07-28 has no resume: a stream cut before the reply ends only its request, with no second connection.
+    #[tokio::test(start_paused = true)]
+    async fn a_cut_modern_stream_has_no_resume() {
+        let mut rig = rig(vec![
+            Script::Reply(sse_reply("id: 7\nretry: 0\ndata:\n\n")),
+            Script::Reply(sse_reply("data: {}\n\n")),
+        ]);
+        rig.send(&call(5)).await;
+        rig.rec.wait(2).await;
+        assert_eq!(rig.rec.events(), ["started 5", "failed 5"]);
+        assert_eq!(rig.dials(), 1);
+    }
+
+    /// S2: an ID that fits the reply head is used whatever its length; one that pushes the head over the 16 KiB cap is a
+    /// violation of the head, never a truncated or partial ID.
+    #[tokio::test(start_paused = true)]
+    async fn session_ids_are_bounded_only_by_the_head_cap() {
+        let long = "a".repeat(15_000);
+        let mut rig = legacy_rig(vec![
+            Script::Reply(init_reply(2, "2025-11-25", &[long.as_str()])),
+            Script::Reply(accepted()),
+            Script::Reply(json_reply(&result(5))),
+        ])
+        .await;
+        open_link(&mut rig).await;
+        rig.send(&list(5)).await;
+        assert_eq!(rig.line().await, Some(format!("{}\n", result(5))));
+        let sent = rig.requests();
+        assert!(
+            sent.last()
+                .unwrap()
+                .contains(&format!("Mcp-Session-Id: {long}\r\n"))
+        );
+        let over = "a".repeat(17_000);
+        let mut rig = legacy_rig(vec![Script::Reply(init_reply(
+            2,
+            "2025-11-25",
+            &[over.as_str()],
+        ))])
+        .await;
+        rig.send(&initialize(2)).await;
+        assert_eq!(rig.line().await, None);
+        assert_eq!(rig.rec.events().last().unwrap(), "close Transport");
+    }
+
+    /// S4: a stream cut inside a framed body (a chunked body with no last chunk, a body shorter than its
+    /// `Content-Length`) with a usable cursor is resumed like a close-delimited one, on the POST and on each GET: one POST,
+    /// two GETs, the final reply. A framing violation or a missing cursor is not resumed.
+    #[tokio::test(start_paused = true)]
+    async fn a_framed_stream_cut_mid_body_is_resumed() {
+        let chunked_cut = |events: &str| {
+            let mut body = format!("{:x}\r\n{events}\r\n", events.len()).into_bytes();
+            body.extend_from_slice(b"");
+            http(
+                "200 OK",
+                &[
+                    "Content-Type: text/event-stream",
+                    "Transfer-Encoding: chunked",
+                ],
+                &body,
+            )
+        };
+        let length_cut = |events: &str| {
+            http(
+                "200 OK",
+                &["Content-Type: text/event-stream", "Content-Length: 4000"],
+                events.as_bytes(),
+            )
+        };
+        let mut rig = legacy_rig(vec![
+            Script::Reply(init_reply(2, "2025-11-25", &["sid-1"])),
+            Script::Reply(accepted()),
+            Script::Reply(chunked_cut("id: 1\nretry: 0\ndata:\n\n")),
+            Script::Reply(length_cut("id: 2\nretry: 0\n\n")),
+            Script::Reply(sse_reply(&format!("data: {}\n\n", result(5)))),
+        ])
+        .await;
+        open_link(&mut rig).await;
+        rig.send(&call(5)).await;
+        assert_eq!(rig.line().await, Some(format!("{}\n", result(5))));
+        assert_eq!(gets(&rig), 2);
+        let posts = rig
+            .requests()
+            .iter()
+            .filter(|r| r.starts_with("POST ") && r.contains("tools/call"))
+            .count();
+        assert_eq!(posts, 1, "the POST is never re-sent");
+        let sent = rig.requests();
+        assert!(
+            sent[4].contains("Last-Event-ID: 1\r\n") && sent[5].contains("Last-Event-ID: 2\r\n")
+        );
+        // No cursor, and a framing violation, are not resumed.
+        let bad_chunk = http(
+            "200 OK",
+            &[
+                "Content-Type: text/event-stream",
+                "Transfer-Encoding: chunked",
+            ],
+            b"zz\r\nid: 1\r\n",
+        );
+        for (name, first, closes) in [
+            ("no cursor", chunked_cut("data:\n\n"), false),
+            ("bad chunk size", bad_chunk, true),
+        ] {
+            let mut rig = legacy_rig(vec![
+                Script::Reply(init_reply(2, "2025-11-25", &["sid-1"])),
+                Script::Reply(accepted()),
+                Script::Reply(first),
+                Script::Reply(sse_reply(&format!("data: {}\n\n", result(5)))),
+            ])
+            .await;
+            open_link(&mut rig).await;
+            rig.send(&call(5)).await;
+            rig.rec.wait(5).await;
+            assert_eq!(gets(&rig), 0, "{name}");
+            let events = rig.rec.events();
+            assert_eq!(
+                events.last().unwrap(),
+                if closes {
+                    "close Transport"
+                } else {
+                    "failed 5"
+                },
+                "{name}: {events:?}"
+            );
+        }
+    }
 }

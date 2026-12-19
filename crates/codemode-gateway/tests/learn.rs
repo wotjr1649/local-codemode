@@ -585,18 +585,9 @@ async fn learn_negotiation() {
     assert_eq!(fake.methods(), ["server/discover", "tools/list"]);
     assert_eq!(fake.requests()[0], req("1-discover"));
 
-    // Every other answer to the one discover ends the start as ProtocolError and closes the binding.
+    // Every other answer to the one discover that is no legacy signal ends the start as ProtocolError and closes the
+    // binding (the legacy signals of P4b S1 start the legacy negotiation instead: tests/session.rs).
     for (why, head, rpc) in [
-        (
-            "legacy-only (non-modern JSON-RPC error)",
-            "head/json-400.http",
-            "rpc/error-method-not-found.json",
-        ),
-        (
-            "legacy-only under 200",
-            "head/json-200.http",
-            "rpc/error-method-not-found.json",
-        ),
         (
             "other revision",
             "head/json-200.http",
@@ -1408,7 +1399,7 @@ async fn learn_time_cancel() {
         h.close().await;
     }
 
-    // Host deadline per phase: five seconds, Timeout with the L7 call state.
+    // Host deadline per phase: forty seconds, Timeout with the L7 call state.
     for name in names {
         let (mut h, fake) =
             host(&learn_file(), vec![discover_ok(), phases(name), answered()]).await;
@@ -1418,7 +1409,7 @@ async fn learn_time_cancel() {
             .await;
         let waited = started.elapsed();
         assert!(
-            waited >= Duration::from_secs(5) && waited < Duration::from_millis(5100),
+            waited >= Duration::from_secs(40) && waited < Duration::from_millis(40_100),
             "{name}: {waited:?}"
         );
         let state = if name == "connect" {

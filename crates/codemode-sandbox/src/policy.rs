@@ -198,7 +198,7 @@ impl Policy {
     pub fn deadlines(&self) -> Deadlines {
         Deadlines {
             prepare: Duration::from_secs(10),
-            run: Duration::from_secs(5),
+            run: Duration::from_secs(20),
             reap: Duration::from_secs(5),
         }
     }

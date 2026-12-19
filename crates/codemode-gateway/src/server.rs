@@ -905,16 +905,17 @@ impl ServerHandler for Gateway {
         g.begin(Method::ToolsList, &context);
         g.identity(&context, None)?;
         let modern = modern(&context);
+        let scope = g.scope(ticket);
         if g.principal.mode == Mode::H {
-            // S7: a due start or restart of every link begins first, and every link still starting is waited for,
-            // together, before the listing's own deadline begins.
+            // S7, P4b S6: a due start or restart of every link begins first, and every link still starting is waited
+            // for, together, inside the listing's own deadline: a link not open when the deadline or the start bound
+            // ends is left out as unavailable.
             g.downstream.start_all();
             tokio::select! {
                 () = context.ct.cancelled() => return Err(ErrorData::internal_error("cancelled", None)),
-                () = g.downstream.started() => {}
+                _ = tokio::time::timeout_at(scope.deadline(), g.downstream.started()) => {}
             }
         }
-        let scope = g.scope(ticket);
         let work = async {
             match g.principal.mode {
                 Mode::G => Ok(tools::list_result(tools::g_tools(), modern)),
@@ -1306,7 +1307,7 @@ mod tests {
 
         async fn recv(&mut self) -> Value {
             let mut line = String::new();
-            timeout(Duration::from_secs(15), self.from.read_line(&mut line))
+            timeout(Duration::from_secs(60), self.from.read_line(&mut line))
                 .await
                 .expect("a Gateway line in time")
                 .unwrap();
@@ -1450,12 +1451,10 @@ mod tests {
         assert_eq!(record.codes, expected, "counted once, no other code");
     }
 
-    /// S7 (review F1): an H tools/list starts a due restart and waits for it before its own 5 s deadline begins. Server
-    /// `b`'s first start failed; its restart is answered only after longer than that deadline, and the listing still
-    /// carries both servers' tools.
-    #[tokio::test(start_paused = true)]
-    async fn an_h_listing_waits_for_a_due_restart_before_its_deadline() {
-        const HOLD: Duration = Duration::from_secs(6);
+    /// An H tools/list while server `b`'s restart is answered only after `hold`: the tool names it carried and how
+    /// long the listing took (paused clock).
+    async fn listing_after_a_restart_held_for(hold: Duration) -> (Vec<String>, Duration) {
+        let hold_for = hold;
         let Launch::Pipes(open) = recipient(Arc::new(AtomicUsize::new(0))) else {
             unreachable!("the recipient is a pipe launch")
         };
@@ -1472,7 +1471,7 @@ mod tests {
             let (ours, theirs) = duplex(1 << 20);
             let (mut from_gateway, mut to_gateway) = split(theirs);
             tokio::spawn(async move {
-                tokio::time::sleep(HOLD).await;
+                tokio::time::sleep(hold_for).await;
                 let _ = tokio::join!(
                     tokio::io::copy(&mut from_gateway, &mut to_recipient),
                     tokio::io::copy(&mut from_recipient, &mut to_gateway),
@@ -1496,16 +1495,15 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
             let begun = Instant::now();
             let (r, _) = host.request("tools/list", json!({})).await;
-            let names: Vec<&str> = r["result"]["tools"]
+            let names: Vec<String> = r["result"]["tools"]
                 .as_array()
                 .unwrap_or_else(|| panic!("a listing: {r}"))
                 .iter()
-                .map(|t| t["name"].as_str().unwrap())
+                .map(|t| t["name"].as_str().unwrap().to_owned())
                 .collect();
-            assert_eq!(names, ["a__echo", "b__echo"], "{r}");
-            assert!(begun.elapsed() >= HOLD, "the restart was waited for");
+            (names, begun.elapsed())
         };
-        let ((end, _, _), ()) = timeout(Duration::from_secs(300), async {
+        let ((end, _, _), listing) = timeout(Duration::from_secs(300), async {
             tokio::join!(
                 run(
                     Registration::listed(&[("a", &["echo"]), ("b", &["echo"])]),
@@ -1529,6 +1527,42 @@ mod tests {
         .await
         .expect("the session ends within the bound");
         assert_eq!(end, SessionEnd::Eof);
+        listing
+    }
+
+    /// S7 (review F1), S6: an H tools/list starts a due restart and waits for it inside its own 40 s deadline. Server
+    /// `b`'s first start failed; its restart is answered only after 25 s (the old 5 s deadline long passed, the 30 s
+    /// start bound not), and the listing still carries both servers' tools.
+    #[tokio::test(start_paused = true)]
+    async fn an_h_listing_waits_for_a_due_restart_inside_its_deadline() {
+        let (names, took) = listing_after_a_restart_held_for(Duration::from_secs(25)).await;
+        assert_eq!(names, ["a__echo", "b__echo"]);
+        assert!(
+            took >= Duration::from_secs(25),
+            "the restart was waited for"
+        );
+    }
+
+    /// S6 row: a start that takes 29 s (just inside the 30 s start bound, far past the old 5 s deadline) is waited for
+    /// inside the 40 s deadline; one that is not open when the 30 s bound passes is left out, not waited for longer.
+    #[tokio::test(start_paused = true)]
+    async fn an_h_listing_with_a_thirty_second_start_stays_inside_the_forty() {
+        let (names, took) = listing_after_a_restart_held_for(Duration::from_secs(29)).await;
+        assert_eq!(names, ["a__echo", "b__echo"]);
+        assert!(
+            took >= Duration::from_secs(29) && took < Duration::from_secs(40),
+            "{took:?}"
+        );
+        let (names, took) = listing_after_a_restart_held_for(Duration::from_secs(36)).await;
+        assert_eq!(
+            names,
+            ["a__echo"],
+            "b was not open when its 30 s start bound passed"
+        );
+        assert!(
+            took >= Duration::from_secs(30) && took < Duration::from_secs(31),
+            "{took:?}: the wait ends at the start bound, inside the 40 s deadline"
+        );
     }
 
     /// S7 (restart is not a retry): an H tools/list starts a link whose start fails once, not twice. Server `b`'s every

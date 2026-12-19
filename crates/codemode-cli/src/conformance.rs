@@ -269,12 +269,13 @@ const MIN_FREE_COMMIT: u64 = 1 << 30;
 const PROCESS_COMMIT: u64 = 128 << 20;
 const STEP: u64 = fixture_caps::MEMORY_STEP_BYTES;
 /// receiver 수신 스레드의 최대 수명(harness 상한).
-const RECEIVER_LIFE: Duration = Duration::from_secs(30);
+const RECEIVER_LIFE: Duration = Duration::from_secs(50);
 /// plan §2-27 b: Start를 보낸 뒤 Worker 핸들 표를 뜨기까지 기다리는 시간. Worker는 그보다 긴
 /// [`fixture_caps::HANDLE_PARK_MS`] 동안 fixture 안에 머문다.
 const SNAPSHOT_SETTLE: Duration = Duration::from_millis(500);
-/// harness가 직접 만든 프로세스(ipc-handles 대조 Worker, lifecycle-fault Host)를 기다리는 상한(plan §4 harness 30초).
-const HARNESS_CAP: Duration = Duration::from_secs(30);
+/// Cap on waiting for the processes the harness made itself (the ipc-handles control Worker, the lifecycle-fault
+/// Host): above the 45 s Worker hard stop.
+const HARNESS_CAP: Duration = Duration::from_secs(50);
 /// lifecycle-fault-host가 자기 잠금 확인을 통과한 뒤 아무것도 만들기 전에 stderr에 쓰는 고정 줄(plan §2-23 f).
 /// 단계 사건(STAGES)이 아니다.
 const ADMITTED: &str = "admitted";
@@ -5934,7 +5935,7 @@ mod tests {
     #[test]
     fn real_manifest_shape_with_section_signs_is_accepted() {
         let entry = format!(
-            r#"{{"version":2,"images":{{"cli_sha256":"{H1}","worker_sha256":"{H2}"}},"cases":[{{"id":"budget","gates":["N-06"],"covers":["spec-8 §11 N-06","plan-4 §7 budget"],"receivers":[],"fixtures":[{{"id":"budget-memory","expected":{{"conformance":"os_limit"}},"caps":{{"worker_hard_stop_ms":27000,"commit_cap_bytes":201326592,"commit_step_bytes":16777216}}}},{{"id":"budget-output","expected":{{"conformance":"rejected"}},"caps":{{"output_overrun_bytes":4096,"worker_hard_stop_ms":27000}}}}]}}]}}"#
+            r#"{{"version":2,"images":{{"cli_sha256":"{H1}","worker_sha256":"{H2}"}},"cases":[{{"id":"budget","gates":["N-06"],"covers":["spec-8 §11 N-06","plan-4 §7 budget"],"receivers":[],"fixtures":[{{"id":"budget-memory","expected":{{"conformance":"os_limit"}},"caps":{{"worker_hard_stop_ms":45000,"commit_cap_bytes":201326592,"commit_step_bytes":16777216}}}},{{"id":"budget-output","expected":{{"conformance":"rejected"}},"caps":{{"output_overrun_bytes":4096,"worker_hard_stop_ms":45000}}}}]}}]}}"#
         );
         let (case, covers, _) = load(entry.as_bytes(), "budget").unwrap();
         assert_eq!(case.id, "budget");

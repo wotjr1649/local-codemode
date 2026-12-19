@@ -123,6 +123,51 @@ pub fn scripted_by(
     }))
 }
 
+/// As [`scripted`], but a message other than the handshake gets its lines each after its own delay, in a task of
+/// its own, so that a slow answer does not stop the peer from reading the cancel that follows. Meant for a paused
+/// clock.
+pub fn scripted_delayed(
+    on: impl Fn(&Value) -> Vec<(std::time::Duration, String)> + Send + Sync + Clone + 'static,
+) -> Launch {
+    Launch::Pipes(Box::new(move |_: &str| {
+        let (ours, theirs) = duplex(4 * MIB);
+        let on = on.clone();
+        tokio::spawn(async move {
+            let (r, w) = split(theirs);
+            let w = std::sync::Arc::new(tokio::sync::Mutex::new(w));
+            let mut lines = BufReader::new(r).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let m: Value = serde_json::from_str(&line).unwrap();
+                let id = m["id"].clone();
+                let out = match m["method"].as_str() {
+                    Some("server/discover") => vec![(std::time::Duration::ZERO, json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "Method not found"}}).to_string())],
+                    Some("initialize") => vec![(std::time::Duration::ZERO, json!({"jsonrpc": "2.0", "id": id, "result": {
+                        "protocolVersion": "2025-11-25", "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "scripted", "version": "1"}}}).to_string())],
+                    Some("notifications/initialized") => vec![],
+                    _ => on(&m),
+                };
+                let w = w.clone();
+                tokio::spawn(async move {
+                    for (delay, l) in out {
+                        tokio::time::sleep(delay).await;
+                        if w.lock()
+                            .await
+                            .write_all(format!("{l}\n").as_bytes())
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        let (r, w) = split(ours);
+        Ok::<Pipes, std::io::Error>((Box::new(r), Box::new(w)))
+    }))
+}
+
 pub fn reply(m: &Value, result: Value) -> String {
     json!({"jsonrpc": "2.0", "id": m["id"], "result": result}).to_string()
 }

@@ -27,7 +27,7 @@ The common envelope is `version=2`, `run_id`, `seq`, `kind`, `body`. A frame wit
 
 ## 3. P0 limits
 
-The following values are the **proposed initial product profile P0** (the [D-4](decisions.md#d-4) test policy uses the same values), not a performance guarantee or a claim that the SDK provides the feature. [native-gate](native-gate.md) defines the enforcement means based on source/API, [conformance](conformance.md) defines the fixed Worker tests, and the Native gate verifies the real enforcement. If enforcement is impossible, the gate does not pass. Changing a value requires a profile revision and re-review of the related evidence. The model/Worker cannot raise a value or change it to 0/unlimited.
+The following values are the **proposed initial product profile P0** (the [D-4](decisions.md#d-4) test policy uses the same values), not a performance guarantee or a claim that the SDK provides the feature. **Profile revision (p4b-session-http, 2026-12-19):** the run wall time is 20 s (it was 5 s) and the engine time of 4 s now counts the Worker's own execution time only, with the waits in the shared native bridge `invoke` deducted; every other value, the profile id `P0`, the IPC version and the frames are unchanged. The Worker's hard stop (45 s) and cancel self-exit (40 s) follow from it ([native-gate §9](native-gate.md#9-implementation-and-preservation)). The Native results of the earlier values credit nothing for the new ones: the owner-authorized C-09 regression on the new bytes matched 9 of the 10 cases before merge, and `network-loopback` stayed blocked on the new and the previous bytes alike, an open environment item for the release conformance ([conformance §6](conformance.md#6-regression-failure-and-retry)). [native-gate](native-gate.md) defines the enforcement means based on source/API, [conformance](conformance.md) defines the fixed Worker tests, and the Native gate verifies the real enforcement. If enforcement is impossible, the gate does not pass. Changing a value requires a profile revision and re-review of the related evidence. The model/Worker cannot raise a value or change it to 0/unlimited.
 
 | Item | P0 limit | Enforcement/verdict |
 |---|---:|---|
@@ -35,11 +35,11 @@ The following values are the **proposed initial product profile P0** (the [D-4](
 | One frame | 1 MiB | Checked before allocation by the decoders on both sides |
 | Cumulative run input | 1 MiB | Code + initial data; bridge inflow is a separate total |
 | Cumulative result/diagnostics and bridge responses | 1 MiB each / run | The Host counts from the raw received amount and fails at once on excess; never succeeds by truncating |
-| Run wall time | 5 s | Host monotonic supervision from Start time; includes MCP waits |
+| Run wall time | 20 s | Host monotonic supervision from Start time; includes MCP waits |
 | Preparation / termination check | 10 s / 5 s respectively | Separate monotonic deadlines; on excess, failure/residual check |
 | Worker process memory | 128 MiB | Windows' enforceable process commit metric (the per-process commit limit of the outer Job); distinct from Working Set measurement |
 | JS heap | 64 MiB | Engine memory limit (`set_memory_limit`), applied together with the OS memory limit; excess is `ResourceLimitExceeded` |
-| Engine time | 4 s | Engine interrupt in the Worker, from Start receipt; excess is `ResourceLimitExceeded`. It does not run while waiting on `tools.call`, so the Host deadline Cancel of the run wall time covers that |
+| Engine time | 4 s | Engine interrupt in the Worker: the time since Start receipt minus the time spent waiting in the shared native bridge `invoke`; excess is `ResourceLimitExceeded`. Waits are not counted, so the Host deadline Cancel of the run wall time covers them |
 | Worker process count | 1 | The OS limits creation with 1 active process in the Worker-only Job (the outer Job's active-process limit of 2 is supplementary); indirect creation is blocked separately |
 | Tool requests / queue / concurrent Workers | 32 / 32 / 1 | Host admission; the M0 tool count is 0, P0 `run-code` is 32; excess is refused immediately. Only the conformance-only profile of native-gate `concurrent-isolation` has 2 concurrent Workers (other values the same, [D-6](decisions.md#d-6)) |
 

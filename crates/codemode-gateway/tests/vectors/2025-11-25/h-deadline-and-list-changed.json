@@ -1,9 +1,83 @@
 {
   "name": "h-deadline-and-list-changed",
-  "purpose": "H slow call ends in Timeout (an ID-less legacy cancel is a dropped no-op) and notify in MetadataChanged, both outcome_unknown with a downstream cancel; the connection stays usable with no retry.",
+  "purpose": "H slow call (a scripted modern peer that answers after 41 s) ends in Timeout at the 40 s deadline (an ID-less legacy cancel is a dropped no-op) and notify in MetadataChanged, both outcome_unknown with a downstream cancel; the connection stays usable with no retry.",
   "host_revision": "2025-11-25",
   "synth": {
-    "kind": "normal"
+    "kind": "scripted",
+    "revision": "2026-07-28",
+    "on": {
+      "server/discover": [
+        [
+          {
+            "jsonrpc": "2.0",
+            "id": "$id",
+            "result": {
+              "resultType": "complete",
+              "supportedVersions": [
+                "2026-07-28"
+              ],
+              "capabilities": {
+                "tools": {}
+              },
+              "ttlMs": 0,
+              "cacheScope": "private",
+              "_meta": {
+                "io.modelcontextprotocol/serverInfo": {
+                  "name": "scripted",
+                  "version": "1"
+                }
+              }
+            }
+          }
+        ]
+      ],
+      "tools/call": [
+        [
+          {
+            "$delay_ms": 41000
+          }
+        ],
+        [
+          {
+            "jsonrpc": "2.0",
+            "method": "notifications/tools/list_changed"
+          },
+          {
+            "jsonrpc": "2.0",
+            "id": "$id",
+            "result": {
+              "resultType": "complete",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "notified"
+                }
+              ],
+              "isError": false
+            }
+          }
+        ],
+        [
+          {
+            "jsonrpc": "2.0",
+            "id": "$id",
+            "result": {
+              "resultType": "complete",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "{\"after\":true}"
+                }
+              ],
+              "isError": false,
+              "structuredContent": {
+                "after": true
+              }
+            }
+          }
+        ]
+      ]
+    }
   },
   "profile": {
     "mode": "H",
