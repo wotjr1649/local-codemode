@@ -54,6 +54,8 @@ powershell.exe -NoProfile -File scripts/install.tests.ps1
 
 Expected: each exits 0; every `test result` line shows 0 failed; the ignored counts equal the base (Native conformance stays ignored); the installer tests print one line per row and no failure. Then the spec table's rows, and: `git diff --stat -- "*Cargo.toml" "*Cargo.lock"` empty; `rg -n "os_check|precheck" crates/codemode-gateway/src/server.rs crates/codemode-gateway/src/run.rs` shows no run-time use; `rg -n "uses:" .github/workflows/release.yml` shows only 40-hex pins; the existing vectors and their set hashes unchanged.
 
+**Correction note (P5a build):** the command `powershell.exe -NoProfile -File scripts/install.tests.ps1` as written above fails on this PC under Windows PowerShell 5.1's default execution policy (the script is not loaded; exit 1, no row runs). It is recorded as failed, not as passed. The P5a check instead runs `powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/install.tests.ps1`, which sets the policy for that one child session only and changes no persistent policy, Host setting or verification; the same flag is used by the plugin hook and the README's manual commands.
+
 ## CI
 
 The workflow of task 9 is the only workflow and only builds releases (`workflow_dispatch`). No pull-request or push workflow is added; the required checks stay the commands above, run locally on each changed workspace's final tree, with valid results reused under the rule at the start of Files and order.
