@@ -11,7 +11,7 @@ local-codemode/
   Cargo.toml / Cargo.lock / rust-toolchain.toml
   .cargo/config.toml  # MXC non-routing, hardened build input and static CRT
   .claude-plugin/marketplace.json  # the one marketplace file, read by both Hosts
-  .github/  # dependabot.yml; workflows/release.yml (workflow_dispatch only) is planned in P5b and does not exist yet
+  .github/  # dependabot.yml; workflows/release.yml (workflow_dispatch only; written in P5b, not yet run)
   .gitignore / .gitattributes
   LICENSE / README.md / README.ko.md
   crates/
@@ -32,7 +32,7 @@ local-codemode/
 
 The installed product runs from the one install root `%LOCALAPPDATA%\local-codemode` (D-17; no option changes it). Its `bin\` directory holds `codemode-gateway.exe`, `codemode.exe` and `codemode-worker.exe` side by side, and the state root is computed from that directory and is the install root itself ([native-gate §6](native-gate.md#6-creation-and-supervision)). The root also holds `install.ps1` (a copy of the release script), `expected-version` (one line written by the plugin hook, [gateway §10.3](gateway.md#103-start-mode-hints-and-host-identity)) and `install.lock`; an install or update works in `<root>\staging` and keeps the previous build as `<root>\bin.old` until it commits. The repository holds no run state, and a Cargo output directory is not an install layout.
 
-A release has exactly five assets: `codemode-gateway.exe`, `codemode.exe`, `codemode-worker.exe`, `install.ps1` and `SHA256SUMS` (lines `<64 lowercase hex> *<name>` for the other four files, nothing else). It is built on a GitHub-hosted runner and attested, and the workflow only creates a draft; publication, the tag and any marketplace listing happen only on the owner's request. The release workflow and the first release are planned in P5b and do not exist yet.
+A release has exactly five assets: `codemode-gateway.exe`, `codemode.exe`, `codemode-worker.exe`, `install.ps1` and `SHA256SUMS` (lines `<64 lowercase hex> *<name>` for the other four files, nothing else). It is built on a GitHub-hosted runner and attested, and the workflow only creates a draft; publication, the tag and any marketplace listing happen only on the owner's request. The release workflow is written (P5b) but has not run, and the first release does not exist yet.
 
 Each member has its own Cargo.toml. Tests live in the member's tests/ or inside the source, and the plan names the command/target. Do not assume Cargo runs tests/*.rs at the virtual workspace root automatically. Shared fixtures are added under tests/fixtures/ only when needed, and only as synthetic data. Real user files, authentication values and raw logs are not fixtures. Do not create empty directories, extra crates, xtask, web UI, DB or benchmark/CI frameworks in advance. The "No VMs" rule of [AGENTS.md](../../AGENTS.md) applies to the development PC: a GitHub-hosted runner may build and attest reviewed code, and no Native run happens there. The one planned workflow (P5b) is `workflow_dispatch` only, pins every `uses:` to a full commit SHA, runs `cargo fetch --locked` and then builds with `--locked --offline`, and never publishes; no pull-request or push workflow is added, and the required checks stay the local commands of AGENTS.md.
 
