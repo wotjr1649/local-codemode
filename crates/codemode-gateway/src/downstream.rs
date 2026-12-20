@@ -64,6 +64,14 @@ pub const HTTP_REVISIONS: [ProtocolVersion; 4] = [
 pub const START_BOUND: Duration = Duration::from_secs(30);
 /// Starts of one link per process (S7).
 pub const MAX_STARTS: u64 = 3;
+/// server-scale S2: at most this many links are live at once, stdio and HTTP together.
+pub const LIVE_LINKS: usize = 8;
+/// server-scale S3: an open link unused this long is stopped.
+pub const IDLE_STOP: Duration = Duration::from_secs(30 * 60);
+/// server-scale S3: a link last used by an earlier request is an eviction candidate only after this long unused.
+pub const EVICT_GRACE: Duration = Duration::from_secs(60);
+/// server-scale S3: how long a start waits for a live place before the capacity refusal.
+pub const CAPACITY_WAIT: Duration = Duration::from_secs(10);
 
 /// synth's stdout and stdin as the guard sees them.
 pub type Pipes = (
@@ -136,6 +144,8 @@ pub enum SendError {
     Rpc(ErrorData),
     /// The guard saw a complete reply to the call, but the SDK could not present it as a supported variant.
     Unsupported,
+    /// server-scale S3: no live place came free within [`CAPACITY_WAIT`]; nothing started or sent.
+    Busy,
 }
 
 impl SendError {
@@ -149,6 +159,7 @@ impl SendError {
             Self::ResourceLimit { .. } => "ResourceLimitExceeded",
             Self::MetadataChanged { .. } => "MetadataChanged",
             Self::Rpc(_) => "DownstreamError",
+            Self::Busy => "Busy",
         }
     }
 
@@ -157,6 +168,7 @@ impl SendError {
             Self::Denied
             | Self::Unavailable
             | Self::Protocol
+            | Self::Busy
             | Self::Timeout { dispatched: false } => "not_dispatched",
             Self::Rpc(_) | Self::Unsupported => "response_received",
             Self::Timeout { dispatched: true } | Self::Closed => "outcome_unknown",
@@ -217,6 +229,15 @@ struct Link {
     exit_owed: AtomicBool,
     /// An earlier child of this link was released with its exit unconfirmed: never cleared.
     unsettled: AtomicBool,
+    /// server-scale S1: never stopped for idleness, eviction or collection cleanup.
+    keep_alive: bool,
+    /// server-scale S4: a tools/call send started on the current connection.
+    called: AtomicBool,
+    /// server-scale S4: the connection was replaced after a call; the next delivered tools/call result says so.
+    restarted: AtomicBool,
+    /// server-scale S3: since when the open link has been unused (set when it opens and at each use); None while it
+    /// is not open.
+    idle_since: Mutex<Option<Instant>>,
 }
 
 /// What the peer of an HTTP link reports to the link: the start-completion signal of the initialized notification (P4b
@@ -297,6 +318,16 @@ struct Common {
     shut: AtomicBool,
     /// The revision negotiated by the first link that connected: the record's `synth_revision` (S7).
     revision: OnceLock<ProtocolVersion>,
+    /// server-scale S2: held while a start checks and takes a live place, so two starts never take the last one.
+    places: Mutex<()>,
+    /// server-scale S2: bumped whenever a live place may have come free.
+    freed: Arc<watch::Sender<u64>>,
+}
+
+impl Common {
+    fn place_freed(&self) {
+        self.freed.send_modify(|n| *n = n.wrapping_add(1));
+    }
 }
 
 impl Common {
@@ -544,7 +575,7 @@ impl Downstream {
                 Arc::new(Link {
                     id: server.id.clone(),
                     kind: spawn::Kind::Server(
-                        spawn::Slot::new(position).expect("at most eight effective servers"),
+                        spawn::Slot::new(position).expect("at most 64 effective servers"),
                     ),
                     remote,
                     states: Mutex::new(vec![state]),
@@ -560,6 +591,10 @@ impl Downstream {
                     child: Mutex::new(None),
                     exit_owed: AtomicBool::new(false),
                     unsettled: AtomicBool::new(false),
+                    keep_alive: server.keep_alive,
+                    called: AtomicBool::new(false),
+                    restarted: AtomicBool::new(false),
+                    idle_since: Mutex::new(None),
                 })
             })
             .collect();
@@ -574,6 +609,8 @@ impl Downstream {
                 sent,
                 shut: AtomicBool::new(false),
                 revision: OnceLock::new(),
+                places: Mutex::new(()),
+                freed: Arc::new(watch::channel(0).0),
             }),
             links,
             core_writer: Mutex::new(None),
@@ -840,24 +877,44 @@ impl Downstream {
     /// bound; never a violation or a negotiation refusal), and it started fewer than [`MAX_STARTS`] times (the one restart
     /// after an HTTP session loss excepted, P4b S5). True when this call started it.
     fn try_start(&self, link: &Arc<Link>) -> bool {
+        self.try_start_live(link) == Begin::Started
+    }
+
+    /// [`Self::try_start`], telling a refusal for want of a live place (server-scale S2) apart: the place check and
+    /// the move to `Starting` are one step under the places lock.
+    fn try_start_live(&self, link: &Arc<Link>) -> Begin {
         let common = &self.common;
         if common.shut.load(Ordering::SeqCst)
             || (!link.remote && !common.job_in_place)
             || !common.allowed(&Target::Server(link.id.clone()))
         {
-            return false;
+            return Begin::Refused;
         }
+        let _places = common.places.lock().unwrap_or_else(|e| e.into_inner());
+        let full = !holds_place(link)
+            && self
+                .links
+                .iter()
+                .filter(|other| !Arc::ptr_eq(other, link) && holds_place(other))
+                .count()
+                >= LIVE_LINKS;
+        let mut wanted = false;
         let started = link.phase.send_if_modified(|phase| {
             let restartable = match phase {
                 Phase::Idle => true,
                 Phase::Starting => false,
-                Phase::Ready(..) => link.state().closed() == Some(SynthClose::Exited),
+                Phase::Ready(..) => matches!(
+                    link.state().closed(),
+                    Some(SynthClose::Exited | SynthClose::Stopped)
+                ),
                 Phase::Failed { restart, .. } => *restart,
             };
             // P4b S5: the one restart that follows a session loss is not held to the cap, and is counted only when it fails.
             let after_loss =
                 matches!(phase, Phase::Ready(..)) && link.signals.lost.load(Ordering::SeqCst);
             let go = restartable && (after_loss || link.starts.load(Ordering::SeqCst) < MAX_STARTS);
+            wanted = go;
+            let go = go && !full;
             if go {
                 if after_loss {
                     link.signals.restarting.store(true, Ordering::SeqCst);
@@ -871,8 +928,75 @@ impl Downstream {
         });
         if started {
             tokio::spawn(start(common.clone(), link.clone()));
+            Begin::Started
+        } else if wanted {
+            Begin::Full
+        } else {
+            Begin::Refused
         }
-        started
+    }
+
+    /// server-scale S3: stops one eviction candidate for a start of the request of `budget`: an open link without
+    /// `keepAlive` and with nothing in flight, that this request used or that no request refers to and has been unused
+    /// for [`EVICT_GRACE`]; the least recently used first. True when one was stopped.
+    fn evict(&self, budget: &RequestBudget) -> bool {
+        let now = Instant::now();
+        let candidate = self
+            .links
+            .iter()
+            .filter_map(|link| {
+                if link.keep_alive || !matches!(&*link.phase.borrow(), Phase::Ready(..)) {
+                    return None;
+                }
+                let state = link.state();
+                let since = (*link.idle_since.lock().unwrap())?;
+                let own = budget.joined(&state);
+                let idle = !SynthState::requests_refer(&state)
+                    && now.saturating_duration_since(since) >= EVICT_GRACE;
+                (state.closed().is_none() && state.flight_idle() && (own || idle))
+                    .then_some((since, link))
+            })
+            .min_by_key(|(since, _)| *since)
+            .map(|(_, link)| link.clone());
+        candidate.is_some_and(|link| self.stop(&link))
+    }
+
+    /// server-scale S3: a normal stop of an open link: its connection closes as `Stopped` (the close watcher ends a
+    /// child and observes its exit), its start bound resets and it may start again on a later need. True when this
+    /// call stopped it.
+    fn stop(&self, link: &Arc<Link>) -> bool {
+        let state = link.state();
+        if state.closed().is_some() || !state.flight_idle() {
+            return false;
+        }
+        state.close(SynthClose::Stopped);
+        if state.closed() != Some(SynthClose::Stopped) {
+            return false;
+        }
+        link.starts.store(0, Ordering::SeqCst);
+        *link.idle_since.lock().unwrap() = None;
+        link.phase.send_replace(Phase::Idle);
+        self.common.place_freed();
+        true
+    }
+
+    /// server-scale S3: stops every open link without `keepAlive`, with nothing in flight and no request referring to
+    /// it, unused for [`IDLE_STOP`]. Called periodically by `serve`.
+    pub fn stop_idle(&self) {
+        let now = Instant::now();
+        for link in &self.links {
+            let state = link.state();
+            let due = (*link.idle_since.lock().unwrap())
+                .is_some_and(|since| now.saturating_duration_since(since) >= IDLE_STOP);
+            if due && !link.keep_alive && !SynthState::requests_refer(&state) {
+                self.stop(link);
+            }
+        }
+    }
+
+    /// How many links hold a live place now (server-scale S2).
+    pub fn live(&self) -> usize {
+        self.links.iter().filter(|link| holds_place(link)).count()
     }
 
     /// The connected peer of `link` with its connection's state, waiting within the request's own deadline for a
@@ -889,31 +1013,45 @@ impl Downstream {
         }
         let mut phase = link.phase.subscribe();
         let mut moved = budget.watch_moved();
+        let mut freed = self.common.freed.subscribe();
         let mut waited = false;
+        // server-scale S3: set when a start first found no live place; the capacity refusal comes at this time.
+        let mut full_until: Option<Instant> = None;
         loop {
             let current = phase.borrow_and_update().clone();
+            freed.borrow_and_update();
             let state = link.state();
             match current {
                 Phase::Ready(peer, generation) if state.closed().is_none() => {
                     return Ok((state, peer, generation));
                 }
-                Phase::Starting => {}
+                Phase::Starting => waited = true,
                 Phase::Failed { error, .. } if waited => return Err(error),
-                _ if !waited
-                    && budget.owner_live()
-                    && !budget.tripped()
-                    && self.try_start(link) => {}
+                _ if !waited && budget.owner_live() && !budget.tripped() => {
+                    match self.try_start_live(link) {
+                        Begin::Started => waited = true,
+                        Begin::Full => {
+                            self.evict(budget);
+                            full_until.get_or_insert(Instant::now() + CAPACITY_WAIT);
+                        }
+                        Begin::Refused => return Err(SendError::Unavailable),
+                    }
+                }
                 _ => return Err(SendError::Unavailable),
             }
-            waited = true;
+            let capacity = full_until.filter(|_| !waited);
             tokio::select! {
                 changed = phase.changed() => if changed.is_err() {
                     return Err(SendError::Unavailable);
                 },
+                _ = freed.changed(), if capacity.is_some() => {}
                 _ = moved.changed() => if !budget.owner_live() {
                     return Err(SendError::Unavailable);
                 },
                 () = sleep_until(budget.deadline()) => return Err(SendError::Timeout { dispatched: false }),
+                () = sleep_until(capacity.unwrap_or_else(|| budget.deadline())), if capacity.is_some() => {
+                    return Err(SendError::Busy);
+                }
             }
         }
     }
@@ -937,9 +1075,67 @@ impl Downstream {
 /// rest of that request, with nothing sent; only a later request starts it again (S7).
 fn closed_for(link: &Link, budget: &RequestBudget) -> bool {
     let states = link.states.lock().unwrap().clone();
-    states
-        .iter()
-        .any(|state| state.closed().is_some() && budget.joined(state))
+    // server-scale S3: a normal stop is not a lost connection; the request may start the link again.
+    states.iter().any(|state| {
+        state.closed().is_some_and(|why| why != SynthClose::Stopped) && budget.joined(state)
+    })
+}
+
+/// Whether `link` holds a live place (server-scale S2): it is starting or open, or a child of it (published or left
+/// in its startup slot) has not had its exit observed.
+fn holds_place(link: &Link) -> bool {
+    let open = match &*link.phase.borrow() {
+        Phase::Starting => true,
+        Phase::Ready(..) => link.state().closed().is_none(),
+        _ => false,
+    };
+    open || (!link.remote
+        && (link
+            .child
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|c| !c.exited())
+            || spawn::occupied(link.kind).is_some()))
+}
+
+/// server-scale S4: after a call that reached send start, marks the link's connection as called; on a complete result,
+/// a downstream `restarted` key is a forgery (presented as `ProtocolError` through the origin key), else a pending
+/// restart signal is added and cleared.
+fn restart_signal(link: &Link, out: &mut Result<CallToolResponse, SendError>) {
+    if out
+        .as_ref()
+        .map_or_else(|e| e.call_state() != "not_dispatched", |_| true)
+    {
+        link.called.store(true, Ordering::SeqCst);
+    }
+    let Ok(CallToolResponse::Complete(result)) = out else {
+        return;
+    };
+    if result
+        .meta
+        .as_ref()
+        .is_some_and(|m| m.contains_key(crate::result::RESTARTED_KEY))
+    {
+        result.meta.get_or_insert_default().insert(
+            crate::result::ORIGIN_KEY.into(),
+            serde_json::json!("forged"),
+        );
+    } else if link.restarted.swap(false, Ordering::SeqCst) {
+        result
+            .meta
+            .get_or_insert_default()
+            .insert(crate::result::RESTARTED_KEY.into(), serde_json::json!(true));
+    }
+}
+
+/// Which way a start request went (server-scale S2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Begin {
+    Started,
+    /// The link would start, but every live place is taken.
+    Full,
+    Refused,
 }
 
 /// Drops the closed connection states nothing refers to any more (P4b S5): a session loss may restart a link any
@@ -1002,6 +1198,10 @@ async fn start(common: Arc<Common>, link: Arc<Link>) {
         Ok(client) => {
             let peer = client.peer().clone();
             *link.client.lock().unwrap() = Some(client);
+            *link.idle_since.lock().unwrap() = Some(Instant::now());
+            if link.called.swap(false, Ordering::SeqCst) {
+                link.restarted.store(true, Ordering::SeqCst);
+            }
             Phase::Ready(peer, state.generation())
         }
         Err((restart, error)) => {
@@ -1014,6 +1214,7 @@ async fn start(common: Arc<Common>, link: Arc<Link>) {
     };
     link.signals.restarting.store(false, Ordering::SeqCst);
     link.phase.send_replace(phase);
+    common.place_freed();
 }
 
 /// One connection of `link` on `state`, negotiated by `deadline`. Its own scope owns the SDK's untagged negotiation
@@ -1062,6 +1263,7 @@ async fn negotiate(
     };
     // A closed connection ends this connection's child and its Job; a later restart has already ended an earlier one.
     let watched = (link.clone(), state.clone());
+    let freed = common.freed.clone();
     let mut closed = state.watch_closed();
     tokio::spawn(async move {
         let _ = closed.wait_for(Option::is_some).await;
@@ -1072,6 +1274,20 @@ async fn negotiate(
             c.start_kill();
             c.close_job();
         }
+        // Waiting starts learn when the place frees: once the child is seen gone (a bounded look), or now. The child
+        // stays with the link, whose next start or the shutdown confirms its exit as before.
+        let until = Instant::now() + KILL_WAIT;
+        while Instant::now() < until
+            && link
+                .child
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|c| !c.exited())
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        freed.send_modify(|n| *n = n.wrapping_add(1));
     });
     let pipes = guard::spawn_synth_guard(state.clone(), from_synth, to_synth);
     let transport = AsyncRwTransport::new_client(pipes.rmcp_input, pipes.rmcp_output)
@@ -1448,8 +1664,13 @@ impl RequestScope<'_> {
         let on = self.prepare(id, 2).await?;
         let (receipt, token) = self.issue(&on, work)?;
         self.tag(&on, &mut params.meta, token.op);
-        self.race(&on, &receipt, true, on.peer.call_tool_once(params))
-            .await
+        let mut out = self
+            .race(&on, &receipt, true, on.peer.call_tool_once(params))
+            .await;
+        if let Some(link) = ds.link(id) {
+            restart_signal(link, &mut out);
+        }
+        out
     }
 
     /// Issues the single-use decision for the one message the SDK is about to queue. The token retires exactly this
@@ -1552,6 +1773,8 @@ impl RequestScope<'_> {
         let link = ds.link(id).ok_or(SendError::Unavailable)?;
         let (state, peer, generation) = ds.ready(link, &self.budget).await?;
         let receive = self.join(&state);
+        // server-scale S3: a send of a request is a use of its link.
+        *link.idle_since.lock().unwrap() = Some(Instant::now());
         // The send boundary enforces the budget; this only skips a send it would withhold.
         if self.budget.room() < need {
             return Err(SendError::ResourceLimit {
@@ -1689,6 +1912,7 @@ mod tests {
                     },
                     allow: Some(["echo".to_owned()].into()),
                     unresolved: false,
+                    keep_alive: false,
                 })
                 .collect(),
         ))
@@ -1705,6 +1929,49 @@ mod tests {
             job,
             Launch::Registry(environment()),
         )
+    }
+
+    /// server-scale S4: a call that reached send start (an unknown outcome included) marks the connection as called, a
+    /// refused one does not; a downstream `restarted` key is presented as a forgery; a pending signal is added once.
+    #[tokio::test]
+    async fn the_restart_signal_rules() {
+        let ds = Downstream::new(
+            registration(&[("synth", std::path::Path::new(r"C:\none\s.exe"))]),
+            Principal { mode: Mode::H },
+            Arc::new(FakeJob(Ok(()))),
+            Launch::Pipes(Box::new(|_: &str| Err(io::ErrorKind::Other.into()))),
+        );
+        let link = &ds.links[0];
+        restart_signal(link, &mut Err(SendError::Unavailable));
+        assert!(!link.called.load(AtomicOrdering::SeqCst));
+        restart_signal(link, &mut Err(SendError::Timeout { dispatched: true }));
+        assert!(link.called.load(AtomicOrdering::SeqCst));
+        let complete = |meta: Option<serde_json::Value>| {
+            let mut r = CallToolResult::success(Vec::new());
+            r.meta = meta.map(|m| serde_json::from_value(m).unwrap());
+            Ok(CallToolResponse::Complete(r))
+        };
+        let meta = |out: &Result<CallToolResponse, SendError>| match out {
+            Ok(CallToolResponse::Complete(r)) => {
+                r.meta.clone().map(|m| serde_json::to_value(m).unwrap())
+            }
+            _ => panic!("complete"),
+        };
+        let mut forged = complete(Some(
+            serde_json::json!({crate::result::RESTARTED_KEY: true}),
+        ));
+        restart_signal(link, &mut forged);
+        assert_eq!(meta(&forged).unwrap()[crate::result::ORIGIN_KEY], "forged");
+        link.restarted.store(true, AtomicOrdering::SeqCst);
+        let mut first = complete(None);
+        restart_signal(link, &mut first);
+        assert_eq!(
+            meta(&first),
+            Some(serde_json::json!({crate::result::RESTARTED_KEY: true}))
+        );
+        let mut second = complete(None);
+        restart_signal(link, &mut second);
+        assert_eq!(meta(&second), None, "once, and no empty _meta added");
     }
 
     /// F6: the late-reply total stays 1 before, while and after a closed state with one late reply is reclaimed:
@@ -2089,6 +2356,7 @@ mod tests {
             },
             allow,
             unresolved: false,
+            keep_alive: false,
         }]));
         // No Job is needed: the remote variant has no child.
         let ds = Downstream::new(

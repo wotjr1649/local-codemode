@@ -819,6 +819,7 @@ mod tests {
                     },
                     allow: None,
                     unresolved: false,
+                    keep_alive: false,
                 })
                 .collect(),
         ))
@@ -878,6 +879,224 @@ mod tests {
 
     fn item(server: &str, tool: &str) -> Value {
         json!({"server_id": server, "tool_id": tool, "description": format!("{tool} tool")})
+    }
+
+    use crate::downstream::{CAPACITY_WAIT, EVICT_GRACE, IDLE_STOP, LIVE_LINKS, MAX_STARTS};
+    use rmcp::model::CallToolResponse;
+    use tokio::time::sleep;
+
+    /// server-scale: `n` servers s00.., each listing `echo`; the first `kept` with `keepAlive`.
+    fn live_registry(n: usize, kept: usize) -> Registration {
+        Registration::from(Registry::new(
+            (0..n)
+                .map(|i| ServerEntry {
+                    id: format!("s{i:02}"),
+                    transport: Transport::Stdio {
+                        command: format!("s{i:02}"),
+                        args: Vec::new(),
+                        env: Vec::new(),
+                    },
+                    allow: None,
+                    unresolved: false,
+                    keep_alive: i < kept,
+                })
+                .collect(),
+        ))
+    }
+
+    fn echo_lists(_: &str) -> Lists {
+        Arc::new(|_: usize, id: &Value| listed(id, json!([plain("echo")]), None))
+    }
+
+    async fn echo(scope: &RequestScope<'_>, id: &str) -> Result<(), SendError> {
+        scope
+            .call_tool(
+                &Target::Tool(id.to_owned(), "echo".to_owned()),
+                CallToolRequestParams::new("echo".to_owned()),
+            )
+            .await
+            .map(|_| ())
+    }
+
+    fn forty_seconds() -> Instant {
+        Instant::now() + Duration::from_secs(40)
+    }
+
+    /// server-scale S2, S3: one request reaches 12 servers in turn while at most 8 links are live: its own idle links
+    /// give way least recently used first, without the grace, and a stopped one starts again within the request.
+    #[tokio::test(start_paused = true)]
+    async fn one_request_reaches_more_servers_than_live_places() {
+        let reg = live_registry(12, 0);
+        let seen = Seen::default();
+        let ds = scripted(&reg, echo_lists, |_: &str| None, &seen);
+        let scope = ds.begin(forty_seconds());
+        for i in 0..12 {
+            echo(&scope, &format!("s{i:02}")).await.unwrap();
+            assert!(ds.live() <= LIVE_LINKS, "{i}: {}", ds.live());
+        }
+        assert!(
+            !scope.open("s00"),
+            "the least recently used own link gave way"
+        );
+        echo(&scope, "s00").await.unwrap();
+        assert_eq!(methods(&seen, "s00 initialize"), 2);
+        assert!(ds.live() <= LIVE_LINKS);
+    }
+
+    /// server-scale S3: links an earlier request used are protected for the grace; the capacity refusal comes after the
+    /// capacity wait, a deadline that ends first is a Timeout, and after the grace the least recently used link goes.
+    #[tokio::test(start_paused = true)]
+    async fn the_grace_protects_links_of_earlier_requests() {
+        let reg = live_registry(9, 0);
+        let seen = Seen::default();
+        let ds = scripted(&reg, echo_lists, |_: &str| None, &seen);
+        {
+            let scope = ds.begin(forty_seconds());
+            for i in 0..8 {
+                echo(&scope, &format!("s{i:02}")).await.unwrap();
+            }
+        }
+        let scope = ds.begin(forty_seconds());
+        let begun = Instant::now();
+        assert_eq!(echo(&scope, "s08").await, Err(SendError::Busy));
+        let waited = Instant::now() - begun;
+        assert!(
+            (CAPACITY_WAIT..CAPACITY_WAIT * 2).contains(&waited),
+            "{waited:?}"
+        );
+        drop(scope);
+        let scope = ds.begin(Instant::now() + Duration::from_secs(5));
+        assert_eq!(
+            echo(&scope, "s08").await,
+            Err(SendError::Timeout { dispatched: false })
+        );
+        drop(scope);
+        tokio::time::advance(EVICT_GRACE).await;
+        let scope = ds.begin(forty_seconds());
+        echo(&scope, "s08").await.unwrap();
+        assert!(!scope.open("s00") && scope.open("s01"));
+        assert!(ds.live() <= LIVE_LINKS);
+    }
+
+    /// server-scale S3: a link with a call in flight is never evicted; the least recently used idle one goes instead.
+    #[tokio::test(start_paused = true)]
+    async fn a_link_with_a_call_in_flight_is_never_evicted() {
+        let reg = live_registry(9, 0);
+        let seen = Seen::default();
+        let hold = Arc::new(Notify::new());
+        let (held, seen2) = (hold.clone(), seen.clone());
+        let ds = Downstream::new(
+            reg.clone(),
+            H,
+            Arc::new(FakeJob(Ok(()))),
+            Launch::Pipes(Box::new(move |id: &str| {
+                peer(
+                    id,
+                    echo_lists(id),
+                    None,
+                    (id == "s00").then(|| held.clone()),
+                    seen2.clone(),
+                )
+            })),
+        );
+        let scope = ds.begin(forty_seconds());
+        for i in 0..8 {
+            echo(&scope, &format!("s{i:02}")).await.unwrap();
+        }
+        let target = Target::Server("s00".to_owned());
+        let list = scope.list_tools(&target, None);
+        let other = async {
+            sleep(Duration::from_millis(100)).await;
+            let out = echo(&scope, "s08").await;
+            hold.notify_one();
+            out
+        };
+        let (listed, called) = tokio::join!(list, other);
+        assert!(listed.is_ok() && called.is_ok(), "{listed:?} {called:?}");
+        assert!(scope.open("s00"), "the link with a call in flight stayed");
+        assert!(!scope.open("s01"), "the least recently used idle link went");
+    }
+
+    /// server-scale S3: an idle link stops after the idle time; a `keepAlive` one never does, and `keepAlive` links are
+    /// never evicted, so a ninth server gets the capacity refusal.
+    #[tokio::test(start_paused = true)]
+    async fn idle_links_stop_and_keep_alive_links_stay() {
+        let reg = live_registry(2, 1);
+        let seen = Seen::default();
+        let ds = scripted(&reg, echo_lists, |_: &str| None, &seen);
+        {
+            let scope = ds.begin(forty_seconds());
+            echo(&scope, "s00").await.unwrap();
+            echo(&scope, "s01").await.unwrap();
+        }
+        tokio::time::advance(IDLE_STOP).await;
+        ds.stop_idle();
+        let scope = ds.begin(forty_seconds());
+        assert!(scope.open("s00") && !scope.open("s01"));
+        drop(scope);
+
+        let reg = live_registry(9, 8);
+        let ds = scripted(&reg, echo_lists, |_: &str| None, &seen);
+        let scope = ds.begin(forty_seconds());
+        for i in 0..8 {
+            echo(&scope, &format!("s{i:02}")).await.unwrap();
+        }
+        assert_eq!(echo(&scope, "s08").await, Err(SendError::Busy));
+    }
+
+    /// server-scale S4: after a link's connection was replaced following a call, the next tools/call result carries the
+    /// `restarted` key once.
+    #[tokio::test(start_paused = true)]
+    async fn the_first_result_after_a_restart_says_so_once() {
+        let reg = live_registry(9, 0);
+        let seen = Seen::default();
+        let ds = scripted(&reg, echo_lists, |_: &str| None, &seen);
+        let scope = ds.begin(forty_seconds());
+        let call = |id: &'static str| {
+            let scope = &scope;
+            async move {
+                match scope
+                    .call_tool(
+                        &Target::Tool(id.to_owned(), "echo".to_owned()),
+                        CallToolRequestParams::new("echo".to_owned()),
+                    )
+                    .await
+                    .unwrap()
+                {
+                    CallToolResponse::Complete(r) => r
+                        .meta
+                        .is_some_and(|m| m.get(crate::result::RESTARTED_KEY) == Some(&json!(true))),
+                    _ => panic!("a complete result"),
+                }
+            }
+        };
+        assert!(!call("s00").await, "a first connection is no restart");
+        for id in ["s01", "s02", "s03", "s04", "s05", "s06", "s07", "s08"] {
+            assert!(!call(id).await);
+        }
+        assert!(!scope.open("s00"));
+        assert!(call("s00").await, "the first result after the restart");
+        assert!(!call("s00").await, "once");
+    }
+
+    /// server-scale S3: a normal stop resets the start bound, so a server that keeps giving way starts again more than
+    /// three times.
+    #[tokio::test(start_paused = true)]
+    async fn a_normal_stop_resets_the_start_bound() {
+        let reg = live_registry(9, 0);
+        let seen = Seen::default();
+        let ds = scripted(&reg, echo_lists, |_: &str| None, &seen);
+        for round in 0..5 {
+            let scope = ds.begin(forty_seconds());
+            for i in 0..9 {
+                echo(&scope, &format!("s{i:02}"))
+                    .await
+                    .unwrap_or_else(|e| panic!("round {round}, s{i:02}: {e:?}"));
+            }
+            drop(scope);
+            tokio::time::advance(EVICT_GRACE).await;
+        }
+        assert!(methods(&seen, "s00 initialize") > usize::try_from(MAX_STARTS).unwrap());
     }
 
     /// S8: hits by server ID, then by tool_id within a server; one send per listing page from the request's budget;

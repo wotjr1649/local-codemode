@@ -344,6 +344,20 @@ where
         job,
         launch,
     ));
+    // server-scale S3: idle links stop on a periodic check; the task ends once the downstream is gone.
+    {
+        let weak = Arc::downgrade(&downstream);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+            loop {
+                tick.tick().await;
+                let Some(downstream) = weak.upgrade() else {
+                    break;
+                };
+                downstream.stop_idle();
+            }
+        });
+    }
     let job_result = if downstream.job_in_place() {
         JobResult::Ok
     } else {

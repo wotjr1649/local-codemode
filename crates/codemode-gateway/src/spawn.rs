@@ -48,8 +48,9 @@ pub const CLEANUP_WAIT: Duration = Duration::from_secs(1);
 /// The exit-detection latency of [`Child::wait`].
 const POLL: Duration = Duration::from_millis(20);
 
-/// The registered servers' startup slots: one per effective server, at most 8 (S1, S5).
-pub const SERVERS: usize = 8;
+/// The registered servers' startup slots: one per effective server, at most 64 (server-scale S1). A slot holds only an
+/// unreaped startup child; how many links are live at once is bounded by the downstream (server-scale S2).
+pub const SERVERS: usize = crate::settings::MAX_SERVERS;
 
 /// A registered server's startup slot: its position in ID order among the effective servers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,6 +139,12 @@ impl Child {
                 _ => return Err(io::Error::last_os_error()),
             }
         }
+    }
+
+    /// server-scale S2: whether the process object is signaled right now. A look only: it confirms nothing, so the exit
+    /// obligation stays with [`Self::wait`].
+    pub fn exited(&self) -> bool {
+        wait_raw(self.raw_handle(), 0) == WAIT_OBJECT_0
     }
 
     /// Requests termination (exit code 1, like Tokio's); the request is not an observation and its error is ignored.
@@ -269,7 +276,6 @@ impl Os for Real {
 // ------------------------------------------------------------------ the slots and the start
 
 /// The owner of an unreaped startup child, one fixed slot per kind: the core's and one per server slot.
-#[derive(Default)]
 struct Slots {
     core: Option<Child>,
     servers: [Option<Child>; SERVERS],
@@ -277,6 +283,16 @@ struct Slots {
     /// start can enter) until its exit is confirmed or it is deposited in `core`, this reservation refuses every other
     /// core start, so no moment leaves a possibly live core unowned. Never both set and `core` occupied.
     core_leased: bool,
+}
+
+impl Default for Slots {
+    fn default() -> Self {
+        Self {
+            core: None,
+            servers: [const { None }; SERVERS],
+            core_leased: false,
+        }
+    }
 }
 
 impl Slots {

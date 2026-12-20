@@ -12,6 +12,8 @@ use crate::record::Code;
 
 /// The `_meta` key that marks a Gateway-originated result.
 pub const ORIGIN_KEY: &str = "io.github.wotjr1649.local-codemode/origin";
+/// server-scale S4: set on the first tools/call result after a link's child or HTTP binding was replaced.
+pub const RESTARTED_KEY: &str = "io.github.wotjr1649.local-codemode/restarted";
 /// JSON-RPC code of the Gateway's own errors that have no tool-result form (Busy and failures of an H tools/list).
 pub const GATEWAY_RPC_CODE: ErrorCode = ErrorCode(-32000);
 pub const UNKNOWN_TOOL: &str = "unknown tool";
@@ -483,6 +485,7 @@ mod tests {
                 Code::UnsupportedFeature,
                 RESPONSE_RECEIVED,
             ),
+            (SendError::Busy, Code::Busy, NOT_DISPATCHED),
         ];
         for (e, code, state) in rows {
             assert_eq!((send_code(&e), e.call_state()), (code, state), "{e:?}");

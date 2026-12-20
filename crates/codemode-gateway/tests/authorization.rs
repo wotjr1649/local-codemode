@@ -9094,8 +9094,15 @@ mod ordered {
                         route.plain(outcome3),
                         "a fresh run on the usable connection"
                     );
+                    // server-scale S4: after a connection that carried call 0 was replaced, the first result on
+                    // the new one carries the restart key.
+                    let mut want = plain_frame(0)?;
+                    if route == RRoute::Tool && cause.restarts() {
+                        want["outcome"]["result"]["_meta"]
+                            [codemode_gateway::result::RESTARTED_KEY] = json!(true);
+                    }
                     need!(
-                        third == plain_frame(0)?,
+                        third == want,
                         "the fresh result is not exactly the original success of call 0"
                     );
                 }

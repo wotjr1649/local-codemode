@@ -2005,10 +2005,12 @@ fn tool_outcome(
         Err(e) => {
             let state = e.call_state();
             let limit = result::send_limit(&e, scope);
-            (
-                json!({"status": state, "error": body(result::send_code(&e), limit)}),
-                state,
-            )
+            // server-scale S3: the IPC's closed error set has no Busy; a capacity refusal is ServerUnavailable here.
+            let code = match e {
+                SendError::Busy => Code::ServerUnavailable,
+                _ => result::send_code(&e),
+            };
+            (json!({"status": state, "error": body(code, limit)}), state)
         }
     }
 }
@@ -3361,6 +3363,7 @@ mod tests {
             },
             allow: allow.map(|a| a.iter().cloned().collect()),
             unresolved: false,
+            keep_alive: false,
         };
         let names = |n: &[&str]| -> Vec<String> { n.iter().map(|s| (*s).to_owned()).collect() };
         let pair = |s: &str, t: &str| (s.to_owned(), t.to_owned());

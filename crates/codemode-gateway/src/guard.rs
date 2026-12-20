@@ -1465,6 +1465,9 @@ pub enum SynthClose {
     WriteStalled,
     /// The remote transport latched the binding: a violation of its closed HTTP contract.
     Transport,
+    /// server-scale S3: the Gateway stopped the link normally (idle, eviction or collection cleanup), with nothing in
+    /// flight. Not a failure: a later need starts the link again.
+    Stopped,
 }
 
 /// What the remote transport may do at the point of a resume GET (P4b S4).
@@ -2475,6 +2478,11 @@ impl SynthState {
 
     pub fn closed(&self) -> Option<SynthClose> {
         *self.closed.borrow()
+    }
+
+    /// server-scale S3: no downstream request of this connection is in flight.
+    pub(crate) fn flight_idle(&self) -> bool {
+        self.in_flight.lock().unwrap().is_empty()
     }
 
     pub fn watch_closed(&self) -> watch::Receiver<Option<SynthClose>> {

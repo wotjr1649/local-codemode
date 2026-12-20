@@ -16,10 +16,9 @@ pub const MAX_SETTINGS_BYTES: usize = 64 * 1024;
 /// m2-run-code R6: the reserved discovery server ID. Outside the name grammar, and refused by name as well.
 pub const RESERVED_ID: &str = "__codemode__";
 /// S1: at most this many servers in the global scope plus any one repository's scope together.
-pub const MAX_SERVERS: usize = 8;
-/// S1: at most this many announced entries over that same union (an explicit `allow` entry counts one, an
-/// omitted `allow` counts one).
-pub const MAX_ANNOUNCED: usize = 62;
+pub const MAX_SERVERS: usize = 64;
+/// server-scale S1: at most this many `keepAlive` servers over that same union, the live-link cap.
+pub const MAX_KEEP_ALIVE: usize = 8;
 /// S2: the first repository-key source; the working directory is the second.
 pub const PROJECT_DIR_VAR: &str = "CLAUDE_PROJECT_DIR";
 /// S1: the longest absolute `command` or repository key, in bytes.
@@ -107,6 +106,8 @@ pub struct ServerEntry {
     /// A value did not resolve or is not valid for its place (S4): the server stays registered and decided, and is
     /// unavailable at the point of use.
     pub unresolved: bool,
+    /// server-scale S1: never stopped for idleness, eviction or collection cleanup.
+    pub keep_alive: bool,
 }
 
 /// The effective registered servers of a start, in ID order (S2, S3).
@@ -612,14 +613,19 @@ fn server(v: &Json, path: &str, id: &str) -> Result<ServerEntry, Refusal> {
         Some(_) => return Err(wrong_type(&transport_path)),
     };
     let members: &[&str] = if stdio {
-        &["transport", "allow", "command", "args", "env"]
+        &["transport", "allow", "keepAlive", "command", "args", "env"]
     } else {
-        &["transport", "allow", "url", "headers"]
+        &["transport", "allow", "keepAlive", "url", "headers"]
     };
     v3_object(v, path, members)?;
     let allow = match o.get("allow") {
         Some(a) => Some(allow(a, &format!("{path}.allow"))?),
         None => None,
+    };
+    let keep_alive = match o.get("keepAlive") {
+        Some(Json::Bool(b)) => *b,
+        Some(_) => return Err(wrong_type(&format!("{path}.keepAlive"))),
+        None => false,
     };
     let member = |name: &str| (o.get(name), format!("{path}.{name}"));
     let transport = if stdio {
@@ -660,6 +666,7 @@ fn server(v: &Json, path: &str, id: &str) -> Result<ServerEntry, Refusal> {
         transport,
         allow,
         unresolved: false,
+        keep_alive,
     })
 }
 
@@ -681,12 +688,9 @@ fn servers(v: &Json, path: &str, ids: &mut HashSet<String>) -> Result<Vec<Server
     Ok(out)
 }
 
-/// The announced entries of a scope (S1, S16): each explicit `allow` entry, and one per omitted `allow`.
-fn announced(servers: &[ServerEntry]) -> usize {
-    servers
-        .iter()
-        .map(|s| s.allow.as_ref().map_or(1, BTreeSet::len))
-        .sum()
+/// The `keepAlive` servers of a scope (server-scale S1).
+fn kept(servers: &[ServerEntry]) -> usize {
+    servers.iter().filter(|s| s.keep_alive).count()
 }
 
 /// The one key source of a start (S2), read once and the same for every Host: `CLAUDE_PROJECT_DIR` when it is a valid
@@ -860,7 +864,7 @@ fn registry(top: &Map<String, Json>, key: Option<&str>) -> Result<Registry, Refu
         Some(v) => servers(v, "$.servers", &mut ids)?,
         None => Vec::new(),
     };
-    if global.len() > MAX_SERVERS || announced(&global) > MAX_ANNOUNCED {
+    if global.len() > MAX_SERVERS || kept(&global) > MAX_KEEP_ALIVE {
         return Err(out_of_range("$.servers"));
     }
     let mut repositories = Vec::new();
@@ -886,7 +890,7 @@ fn registry(top: &Map<String, Json>, key: Option<&str>) -> Result<Registry, Refu
                 &mut ids,
             )?;
             if global.len() + list.len() > MAX_SERVERS
-                || announced(&global) + announced(&list) > MAX_ANNOUNCED
+                || kept(&global) + kept(&list) > MAX_KEEP_ALIVE
             {
                 return Err(out_of_range(path));
             }
@@ -1283,6 +1287,15 @@ mod tests {
                 stdio(json!({"command": long_command})),
                 "value out of range at $.servers.*.command",
             ),
+            // keepAlive.
+            (
+                stdio(json!({"keepAlive": 1})),
+                "wrong type at $.servers.*.keepAlive",
+            ),
+            (
+                http(json!({"keepAlive": "yes"})),
+                "wrong type at $.servers.*.keepAlive",
+            ),
             // allow.
             (
                 stdio(json!({"allow": "a"})),
@@ -1632,57 +1645,41 @@ mod tests {
             ))
         };
         let omitted = |n: usize| vec![stdio(None); n];
-        // Servers: 8 in the global scope plus one repository's, whether or not that repository matches.
-        assert_eq!(result(file(omitted(8), vec![])), Ok(()));
-        assert_eq!(result(file(omitted(9), vec![])), out("$.servers"));
-        assert_eq!(result(file(omitted(5), omitted(3))), Ok(()));
+        // Servers: 64 in the global scope plus one repository's, whether or not that repository matches.
+        assert_eq!(result(file(omitted(64), vec![])), Ok(()));
+        assert_eq!(result(file(omitted(65), vec![])), out("$.servers"));
+        assert_eq!(result(file(omitted(40), omitted(24))), Ok(()));
         assert_eq!(
-            result(file(omitted(5), omitted(4))),
+            result(file(omitted(40), omitted(25))),
             out("$.repositories.*.servers")
         );
         assert_eq!(
-            result(file(vec![], omitted(9))),
+            result(file(vec![], omitted(65))),
             out("$.repositories.*.servers")
         );
-        // Announced entries: one per explicit allow entry, one per omitted allow, none for [].
-        assert_eq!(result(file(vec![stdio(Some(names(62)))], vec![])), Ok(()));
+        // keepAlive: at most 8 over the same union, either transport.
+        let kept = |n: usize| {
+            (0..n)
+                .map(|i| match i % 2 {
+                    0 => json!({"transport": "stdio", "command": "a", "keepAlive": true}),
+                    _ => json!({"transport": "http", "url": "https://example.com/", "keepAlive": true}),
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut eight = kept(8);
+        eight.push(json!({"transport": "stdio", "command": "a", "keepAlive": false}));
+        assert_eq!(result(file(eight, vec![])), Ok(()));
+        assert_eq!(result(file(kept(9), vec![])), out("$.servers"));
+        assert_eq!(result(file(kept(5), kept(3))), Ok(()));
         assert_eq!(
-            result(file(vec![stdio(Some(names(63)))], vec![])),
-            out("$.servers")
-        );
-        assert_eq!(
-            result(file(vec![stdio(Some(names(61))), stdio(None)], vec![])),
-            Ok(())
-        );
-        assert_eq!(
-            result(file(
-                vec![stdio(Some(names(61))), stdio(None), stdio(None)],
-                vec![]
-            )),
-            out("$.servers")
-        );
-        assert_eq!(
-            result(file(
-                vec![stdio(Some(names(62))), stdio(Some(vec![]))],
-                vec![stdio(Some(vec![]))]
-            )),
-            Ok(())
-        );
-        // Over the union of the global scope and one repository's.
-        assert_eq!(
-            result(file(
-                vec![stdio(Some(names(31)))],
-                vec![stdio(Some(names(31)))]
-            )),
-            Ok(())
-        );
-        assert_eq!(
-            result(file(
-                vec![stdio(Some(names(31)))],
-                vec![stdio(Some(names(32)))]
-            )),
+            result(file(kept(5), kept(4))),
             out("$.repositories.*.servers")
         );
+        // The announced count is no longer limited here: 64 servers with 64 allow entries each fit in 64 KiB.
+        let full: Vec<Json> = (0..64).map(|_| stdio(Some(names(64)))).collect();
+        let text = file(full, vec![]);
+        assert!(text.len() <= MAX_SETTINGS_BYTES, "{}", text.len());
+        assert_eq!(result(text), Ok(()));
     }
 
     #[test]
