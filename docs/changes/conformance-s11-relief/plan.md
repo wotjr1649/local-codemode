@@ -9,7 +9,7 @@ Apply the [three rules](spec.md) to the contract text. Documents only.
 
 1. `docs/specs/conformance.md`: §3 Order and stopping (R3), §4 file-canary other volumes (R1), §10 C-09 row (R1), the direct TCP timeout section (R2) and the closing residue sentence (R3).
 2. `docs/specs/native-gate.md`: the §4 Limits sentence on volumes without ACLs (R1), and the unrun-item rules of E-06, the verdict states and the §8 closing sentence.
-3. `docs/changes/p5-distribution/intent.md` (outcome line and P5-11), `spec.md` and `plan.md`: the S11 C-09 row, S12 (iii), the conformance link line and plan items 10 and 11 so they match the above.
+3. `docs/changes/archive/p5-distribution/intent.md` (outcome line and P5-11), `spec.md` and `plan.md`: the S11 C-09 row, S12 (iii), the conformance link line and plan items 10 and 11 so they match the above.
 4. `README.md` and `README.ko.md`: the TCP timeout paragraph (R2), edited together.
 
 ## Git

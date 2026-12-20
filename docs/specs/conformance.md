@@ -324,7 +324,7 @@ The live step is not a row: its one owner-authorized metadata-only contact passe
 
 ## 10. Release run on the release bytes
 
-This section governs each release check under D-17 P5 and [P5 S11](../changes/p5-distribution/spec.md). A release run needs the workflow, a draft release and owner authority for every Native step. Reuse evidence only where the row permits it and all inputs match. Record unrun rows as NOT_RUN or BLOCKED. A case match alone earns no gate credit.
+This section governs each release check under D-17 P5 and [P5 S11](../changes/archive/p5-distribution/spec.md). A release run needs the workflow, a draft release and owner authority for every Native step. Reuse evidence only where the row permits it and all inputs match. Record unrun rows as NOT_RUN or BLOCKED. A case match alone earns no gate credit.
 
 | Item | Handling |
 |---|---|

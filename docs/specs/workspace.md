@@ -11,7 +11,7 @@ local-codemode/
   Cargo.toml / Cargo.lock / rust-toolchain.toml
   .cargo/config.toml  # MXC non-routing, hardened build input and static CRT
   .claude-plugin/marketplace.json  # the one marketplace file, read by both Hosts
-  .github/  # dependabot.yml; workflows/release.yml (workflow_dispatch only; written in P5b, not yet run)
+  .github/  # dependabot.yml; workflows/release.yml (workflow_dispatch only; written in P5b; it has run and built v0.1.1)
   .gitignore / .gitattributes
   LICENSE / README.md / README.ko.md
   crates/

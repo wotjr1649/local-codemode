@@ -36,7 +36,7 @@ Require exit 0, zero failures and no new ignores. Native tests stay ignored. Che
 
 ## CI
 
-No workflow change or dispatch. Source checks establish code behavior only. Build evidence and full release conformance remain separate [P5 S11](../p5-distribution/spec.md) steps.
+No workflow change or dispatch. Source checks establish code behavior only. Build evidence and full release conformance remain separate [P5 S11](../archive/p5-distribution/spec.md) steps.
 
 ## Risks
 

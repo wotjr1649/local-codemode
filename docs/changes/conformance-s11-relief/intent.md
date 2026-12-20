@@ -40,4 +40,4 @@ None for the draft. Design approval and every execution remain separate decision
 
 ## Scope, exclusions, dependencies and permissions
 
-Documents only: [conformance](../../specs/conformance.md), [native-gate](../../specs/native-gate.md), the [p5-distribution](../p5-distribution/spec.md) intent, spec and plan, and both READMEs. It builds on the [TCP evidence](../conformance-tcp-evidence/spec.md) and [optional PAC](../conformance-optional-pac/spec.md) changes, whose approved folders and historical records stay as they are. It authorizes no implementation, Native run, Git action or release step.
+Documents only: [conformance](../../specs/conformance.md), [native-gate](../../specs/native-gate.md), the [p5-distribution](../archive/p5-distribution/spec.md) intent, spec and plan, and both READMEs. It builds on the [TCP evidence](../conformance-tcp-evidence/spec.md) and [optional PAC](../conformance-optional-pac/spec.md) changes, whose approved folders and historical records stay as they are. It authorizes no implementation, Native run, Git action or release step.

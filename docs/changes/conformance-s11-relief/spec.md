@@ -32,7 +32,7 @@ Review by reading and search only; no test runs.
 
 ## Contracts changed
 
-[conformance](../../specs/conformance.md) §3, §4 and §10; [native-gate](../../specs/native-gate.md) §4 limits; [p5-distribution](../p5-distribution/spec.md) S11 and S12, its [intent](../p5-distribution/intent.md) (outcome line and P5-11) and its [plan](../p5-distribution/plan.md); the blanket unrun-item rules of native-gate (E-06, verdict states, §8 closing sentence) and conformance §3; `README.md` and `README.ko.md` network text. These replace only the three rules above.
+[conformance](../../specs/conformance.md) §3, §4 and §10; [native-gate](../../specs/native-gate.md) §4 limits; [p5-distribution](../archive/p5-distribution/spec.md) S11 and S12, its [intent](../archive/p5-distribution/intent.md) (outcome line and P5-11) and its [plan](../archive/p5-distribution/plan.md); the blanket unrun-item rules of native-gate (E-06, verdict states, §8 closing sentence) and conformance §3; `README.md` and `README.ko.md` network text. These replace only the three rules above.
 
 ## Preservation
 
