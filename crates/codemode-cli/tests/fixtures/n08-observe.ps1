@@ -13,6 +13,10 @@
 #   'warmup' 사건을 적은 뒤, 명령 없는 빈 바퀴 2개를 같은 gap 규칙으로 돌고 첫 명령을 시작한다.
 [CmdletBinding()]
 param(
+    # Path to <root>\bin\codemode.exe of the staged install layout (conformance §2); the state root comes from this path.
+    [Parameter(Mandatory)][ValidateScript({ Test-Path -LiteralPath $_ -PathType Leaf })][string]$Codemode,
+    # Path to the C-09 manifest (conformance §4), kept outside the install directory.
+    [Parameter(Mandatory)][ValidateScript({ Test-Path -LiteralPath $_ -PathType Leaf })][string]$Manifest,
     # plan이 정한 주기는 100 ms다. 허용 범위는 100-1000 ms(느릴수록 짧은 활동을 놓친다).
     [ValidateRange(100, 1000)][int]$IntervalMs = 100
 )
@@ -24,10 +28,10 @@ $CommandSeconds = 60
 $IdleLaps = 2   # 첫 명령 전 빈 바퀴 수(예열)
 $Root = (Resolve-Path (Join-Path $PSScriptRoot '..\..\..\..')).Path
 $Proofs = Join-Path $Root '.local\proofs\native-gate\n08'
-# 릴리스 경로는 고정이다(plan §3 C-09·C-08과 같은 경로).
-$Release = (Resolve-Path (Join-Path $Root 'target\x86_64-pc-windows-msvc\release')).Path
-$Codemode = Join-Path $Release 'codemode.exe'
-$Manifest = Join-Path $Root '.local\config\native-fixtures.json'
+# The Release bytes are the ones in the staged install layout the caller names (same as C-09 and C-08).
+$Codemode = (Resolve-Path -LiteralPath $Codemode).Path
+$Manifest = (Resolve-Path -LiteralPath $Manifest).Path
+$Release = Split-Path -Parent $Codemode
 $ControlScript = Join-Path $PSScriptRoot 'n08-control.ps1'
 $Expected = @('codemode.exe', 'codemode-worker.exe')
 
@@ -355,7 +359,8 @@ $cmds = @(
     @{ name = 'smoke'; role = 'product'; procs = 3; exit = $null; exe = $Codemode; args = ('conformance --case smoke --manifest "{0}"' -f $Manifest) }
     @{ name = 'cancel-timeout'; role = 'product'; procs = 7; exit = $null; exe = $Codemode; args = ('conformance --case cancel-timeout --manifest "{0}"' -f $Manifest) }
     @{ name = 'crash'; role = 'product'; procs = 3; exit = $null; exe = $Codemode; args = ('conformance --case crash --manifest "{0}"' -f $Manifest) }
-    @{ name = 'doctor'; role = 'product'; procs = 1; exit = 3; exe = $Codemode; args = 'doctor --json' }
+    # In an install layout doctor is Ready and exits 0 (C-08); the earlier 3 came from the pre-D-17 build-output path, which is not an install layout.
+    @{ name = 'doctor'; role = 'product'; procs = 1; exit = 0; exe = $Codemode; args = 'doctor --json' }
     @{ name = 'control'; role = 'control'; procs = $null; exit = $null; exe = [Environment]::ProcessPath; args = ('-NoProfile -NonInteractive -File "{0}" -ControlFile "{1}"' -f $ControlScript, $Control) }
 )
 
