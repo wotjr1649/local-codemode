@@ -3,6 +3,9 @@
   "owner": {
     "name": "wotjr1649"
   },
+  "metadata": {
+    "description": "A local Code Mode Gateway: restricted JavaScript over the MCP tools you registered, run in a fresh isolated Worker."
+  },
   "plugins": [
     {
       "name": "local-codemode",
