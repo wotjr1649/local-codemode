@@ -18,9 +18,9 @@ Prospective users deciding from the listing; the Gateway and core only through l
 
 ## Constraints
 
-- AGENTS.md Boundaries: generated code runs only inside the MXC Worker through `run_code` in an owner-authorized use. The Native and H arms run model-generated code in the Host's own code mode, outside the MXC Worker (Claude Code documents that the JavaScript and its MCP calls run outside its sandbox; Codex runs it in its own host), so under the current boundary those arms are BLOCKED, distinct from an arm that is merely NOT_RUN, until the owner-approved scoped exception (Decisions) lands in AGENTS.md; real MCP servers only for owner-approved servers and queries; no third-party or untrusted code runs on this PC and no VMs, so cmcp, Skarn, Bifrost and Cloudflare are compared from documentation and published numbers, not run here (gateway §6 already says so).
+- AGENTS.md Boundaries: generated code runs only inside the MXC Worker through `run_code` in an owner-authorized use. The Native and H arms run model-generated code in the Host's own code mode, outside the MXC Worker (Claude Code documents that the JavaScript and its MCP calls run outside its sandbox; Codex runs it in its own host), so they run only under the AGENTS.md exception for measurements against `run_code`: an owner-authorized measurement run with synthetic MCP servers only, a disposable directory, fixed prompts and every other tool and server denied; outside it they are BLOCKED, distinct from NOT_RUN; real MCP servers only for owner-approved servers and queries; no third-party or untrusted code runs on this PC and no VMs, so cmcp, Skarn, Bifrost and Cloudflare are compared from documentation and published numbers, not run here (gateway §6 already says so).
 - gateway §6 claim rules bind: no claim that G replaces Host Code Mode, no promised savings rate, a G advantage only as non-inferiority within a margin approved before measurement, security claims only from conformance PASS items.
-- Model turns cost money and use the owner's accounts; every measurement run needs owner authority. Machine-specific measurements stay out of tracked files.
+- Model turns cost money and use the owner's accounts; every measurement run needs owner authority. Personal data and machine identifiers stay out of tracked files; aggregated results are published with their test conditions only after owner review (AGENTS.md).
 - The report's content is third-party data; every fact used is checked against primary sources (ignored notes in `.local/c-perf/`).
 
 ## Decisions
@@ -31,8 +31,13 @@ Owner decisions of 2026-12-20 on the draft's questions (UI):
 
 - Claim target: G non-inferior to O and to each Host's code mode on task success and total tokens within a margin approved before measurement; latency and memory published as measured; the isolation claim only from conformance PASS items. The listing condition is judged on these results. Superiority on every axis is not the target, because gateway §6 forbids a replacement claim and a fresh MXC Worker per run is expected to cost startup time and memory.
 - Servers: synthetic servers first, scaling the tool count without external access; real servers and queries are a later stage with their own approval.
-- Host code mode arms (Native, H): the owner approves a narrowly scoped boundary exception in AGENTS.md for measuring the Hosts' own code modes (measurement only, synthetic servers only, a disposable directory, fixed prompts, other tools denied), landed by its own reviewed PR; until it lands those arms stay BLOCKED.
-- Repetitions, margin and budget: a small pilot (about three runs per task and arm, separately approved) estimates variance and cost; the spec then fixes the numbers for approval.
+- Host code mode arms (Native, H): the owner approves a narrowly scoped boundary exception in AGENTS.md for measuring the Hosts' own code modes (measurement only, synthetic servers only, a disposable directory, fixed prompts, other tools denied), landed by its own reviewed PR (#36, merged; stated as a durable rule in #37).
+- Repetitions, margin and budget: a small pilot (as the spec fixes it, separately approved) estimates variance and cost; the spec then fixes the numbers for approval.
+
+Owner decisions of 2026-12-20 on the design audit (UI):
+
+- Scale: the released Gateway accepts at most 8 effective servers (gateway §10.2), so the pilot and the first runs use v0.1.1 with at most 8 servers; larger scales follow the separate server-scale change (live-server limits instead of a registration count) and its release, as a later revision of the spec.
+- Publication: aggregated results with their test conditions may be published after owner review (AGENTS.md, PR #37); raw values stay in ignored evidence.
 
 ## Findings that shape the scope (from primary sources; details in ignored notes)
 
