@@ -136,7 +136,7 @@ C-13:
 
 ## 5. N-08 observer
 
-The B-05 cases are the three below, and they run only in B-05 (`elevated-host` may be run again before the review).
+The B-05 cases are the three below, and they run only in B-05 (`elevated-host` may be run again before the review). Each of the three scripts takes two mandatory parameters, `-Codemode <root>\bin\codemode.exe` (the staged install layout of §2, from which the product takes its state root) and `-Manifest <C-09 manifest>`, and refuses to start if either is not an existing file; the scripts hard-code no Release or manifest path. Like the rest of §5 they are test fixtures that need the static review of §4 before running.
 
 | case / gate | Input and limits | Verdict and when not possible |
 |---|---|---|
