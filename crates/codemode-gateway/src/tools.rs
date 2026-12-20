@@ -125,7 +125,7 @@ fn has_header_annotation(schema: &Value) -> bool {
 
 /// Whether a listed tool can be projected (S8): an object-rooted input schema and, for an HTTP server, no
 /// `x-mcp-header` anywhere in it.
-fn projectable(tool: &Tool, http: bool) -> bool {
+pub(crate) fn projectable(tool: &Tool, http: bool) -> bool {
     let schema = &tool.input_schema;
     schema.get("type").and_then(Value::as_str) == Some("object")
         && !(http
@@ -180,9 +180,9 @@ async fn server_tools(
 type Part<'r> = (&'r str, Result<Vec<Tool>, Option<&'static str>>);
 
 /// The tools of every effective server from the catalog, in ID order (server-scale S6); nothing is sent. A server
-/// whose `allow` is `[]` is skipped without a message. A `ready` entry gives its allowed tools that can be projected
-/// (S8; the others count in `omitted`); a server without one is left out under its reason, recorded in `omitted` as
-/// that code (`ServerUnavailable` while pending).
+/// whose `allow` is `[]` is skipped without a message. A `ready` entry gives its allowed tools, projected when they
+/// were stored (S8; the ones left out then count in `omitted`); a server without one is left out under its reason,
+/// recorded in `omitted` as that code (`ServerUnavailable` while pending).
 fn catalogued<'r>(
     registration: &'r Registration,
     principal: &Principal,
@@ -196,21 +196,13 @@ fn catalogued<'r>(
             continue;
         }
         let part = match scope.view(id) {
-            View::Ready(listed) => {
-                let http = matches!(server.transport, Transport::Http { .. });
-                let mut seen = HashSet::new();
-                let mut tools = Vec::new();
-                for t in listed.iter() {
-                    if !allowed(registration, principal, id, &t.name) {
-                        continue;
-                    }
-                    if !seen.insert(t.name.to_string()) || !projectable(t, http) {
-                        omitted.tools += 1;
-                        continue;
-                    }
-                    tools.push(t.clone());
-                }
-                Ok(tools)
+            View::Ready(listed, left_out) => {
+                omitted.tools += left_out;
+                Ok(listed
+                    .iter()
+                    .filter(|t| allowed(registration, principal, id, &t.name))
+                    .cloned()
+                    .collect())
             }
             View::Pending => {
                 omitted.servers.push(Code::ServerUnavailable);
@@ -230,7 +222,7 @@ fn catalogued<'r>(
 
 /// Whether the Host revision can express the definition: an object-rooted input schema, and for 2025-11-25 an
 /// object-rooted output schema (rmcp would drop any other silently).
-fn expressible(tool: &Tool, modern_host: bool) -> bool {
+pub(crate) fn expressible(tool: &Tool, modern_host: bool) -> bool {
     let object_root = |s: &JsonObject| s.get("type").and_then(Value::as_str) == Some("object");
     object_root(&tool.input_schema)
         && (modern_host || tool.output_schema.as_deref().is_none_or(object_root))
@@ -733,8 +725,13 @@ mod tests {
                         if let Some(gate) = &gate {
                             gate.notified().await;
                         }
-                        vec![reply(json!({"protocolVersion": "2025-11-25",
-                            "capabilities": {"tools": {}}, "serverInfo": {"name": "scripted", "version": "1"}}))]
+                        let mut out = vec![reply(json!({"protocolVersion": "2025-11-25",
+                            "capabilities": {"tools": {}}, "serverInfo": {"name": "scripted", "version": "1"}}))];
+                        // `chatty` announces a tools change right after every start.
+                        if server == "chatty" {
+                            out.push(json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}));
+                        }
+                        out
                     }
                     "tools/list" => {
                         if let Some(gate) = &list_gate {
@@ -743,8 +740,12 @@ mod tests {
                         listed += 1;
                         lists(listed - 1, &id)
                     }
-                    // `vanish` closes the connection instead of answering.
+                    // `vanish` closes the connection instead of answering; `announce` answers, then changes its tools.
                     "tools/call" if m["params"]["name"] == "vanish" => vec![Value::Null],
+                    "tools/call" if m["params"]["name"] == "announce" => vec![
+                        reply(json!({"content": []})),
+                        json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}),
+                    ],
                     "tools/call" => vec![reply(json!({"content": [
                         {"type": "text", "text": m["params"]["name"].clone()}]}))],
                     _ => Vec::new(),
@@ -1085,6 +1086,319 @@ mod tests {
         }
     }
 
+    /// server-scale S5, S6: a tools change seen with no request on the link replaces a prepared listing built from the
+    /// entry before its first byte, and reaches the catalog at once: the entry drops and is listed again by a sweep the
+    /// change itself started, so the published set moves without anyone looking.
+    #[tokio::test(start_paused = true)]
+    async fn a_tools_change_reaches_the_catalog_and_a_prepared_listing_at_once() {
+        let reg = live_registry(1, 1);
+        let seen = Seen::default();
+        let ds = Arc::new(scripted(&reg, echo_lists, |_: &str| None, &seen));
+        ds.sweep().await;
+        let listing = ds.begin(five_seconds());
+        let (list, _) = h_list(&reg, &H, &listing, false).await.unwrap();
+        assert_eq!(list.tools.len(), 1);
+        let binding = listing.binding();
+        assert_eq!(listing.owner().trip_for(&binding), None);
+        ds.spawn_collector();
+        for _ in 0..10 {
+            sleep(Duration::from_millis(1)).await;
+        }
+        let before = *ds.changes().borrow();
+        let _ = call_on(&ds.begin(five_seconds()), "s00", "announce").await;
+        for _ in 0..10 {
+            sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(
+            listing.owner().trip_for(&binding),
+            Some(crate::guard::Trip::MetadataChanged)
+        );
+        assert!(
+            *ds.changes().borrow() > before,
+            "the entry dropped by itself"
+        );
+        assert_eq!(methods(&seen, "s00 tools/list"), 2, "and was listed again");
+        assert!(matches!(ds.view("s00"), View::Ready(..)));
+    }
+
+    /// server-scale S5: a tools change on a later connection of the server invalidates an entry listed on an earlier
+    /// one: the count belongs to the server, not to one connection.
+    #[tokio::test(start_paused = true)]
+    async fn a_tools_change_on_a_later_connection_invalidates_the_entry() {
+        let reg = live_registry(1, 1);
+        let seen = Seen::default();
+        let ds = scripted(&reg, echo_lists, |_: &str| None, &seen);
+        ds.sweep().await;
+        let listing = ds.begin(five_seconds());
+        h_list(&reg, &H, &listing, false).await.unwrap();
+        let binding = listing.binding();
+        let _ = call_on(&ds.begin(five_seconds()), "s00", "vanish").await;
+        let scope = ds.begin(five_seconds());
+        call_on(&scope, "s00", "echo").await.unwrap();
+        assert_eq!(methods(&seen, "s00 initialize"), 2, "a second connection");
+        let _ = call_on(&scope, "s00", "announce").await;
+        drop(scope);
+        assert_eq!(
+            listing.owner().trip_for(&binding),
+            Some(crate::guard::Trip::MetadataChanged)
+        );
+        assert!(matches!(ds.view("s00"), View::Pending));
+    }
+
+    /// server-scale S5: a link the first H list started ahead and left still starting is stopped when it opens, never
+    /// left live after the list.
+    #[tokio::test(start_paused = true)]
+    async fn a_start_left_running_by_the_first_list_stops_when_it_opens() {
+        let reg = live_registry(1, 0);
+        let seen = Seen::default();
+        let held = Arc::new(Notify::new());
+        let ds = scripted(
+            &reg,
+            echo_lists,
+            {
+                let held = held.clone();
+                move |_: &str| Some(held.clone())
+            },
+            &seen,
+        );
+        let scope = ds.begin(forty_seconds());
+        scope
+            .collect_first(Instant::now() + Duration::from_secs(1))
+            .await;
+        assert_eq!(ds.live(), 1, "still starting");
+        held.notify_one();
+        for _ in 0..10 {
+            sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(methods(&seen, "s00 initialize"), 1);
+        assert!(!scope.open("s00"));
+        assert_eq!(ds.live(), 0);
+    }
+
+    /// server-scale S6: the first H list stops collecting at its end even inside a step that has no reply, and the
+    /// link it started ahead and never reached is stopped.
+    #[tokio::test(start_paused = true)]
+    async fn the_first_list_ends_its_collection_on_time() {
+        let reg = live_registry(2, 0);
+        let seen = Seen::default();
+        let held = Arc::new(Notify::new());
+        let ds = Downstream::new(
+            reg.clone(),
+            H,
+            Arc::new(FakeJob(Ok(()))),
+            Launch::Pipes(Box::new({
+                let seen = seen.clone();
+                move |id: &str| {
+                    let list_gate = (id == "s00").then(|| held.clone());
+                    peer(id, echo_lists(id), None, list_gate, seen.clone())
+                }
+            })),
+        );
+        let scope = ds.begin(forty_seconds());
+        let begun = Instant::now();
+        scope
+            .collect_first(begun + crate::downstream::FIRST_LIST)
+            .await;
+        let took = Instant::now() - begun;
+        assert!(
+            took < crate::downstream::FIRST_LIST + Duration::from_secs(1),
+            "{took:?}"
+        );
+        assert!(matches!(ds.view("s00"), View::Failed("Timeout")));
+        assert!(!scope.open("s01"), "the link started ahead was cleaned up");
+    }
+
+    /// server-scale S2, S3 (acceptance 2): a stopped link whose exit is not yet observed keeps its place: the start that
+    /// stopped it stops no second link meanwhile, and starts once the exit is seen.
+    #[tokio::test(start_paused = true)]
+    async fn an_unobserved_exit_keeps_its_place_and_no_second_link_is_stopped() {
+        let reg = live_registry(9, 0);
+        let seen = Seen::default();
+        let ds = scripted(&reg, echo_lists, |_: &str| None, &seen);
+        {
+            let scope = ds.begin(forty_seconds());
+            for i in 0..8 {
+                echo(&scope, &format!("s{i:02}")).await.unwrap();
+            }
+        }
+        tokio::time::advance(EVICT_GRACE).await;
+        ds.hold_exit("s00", true);
+        let scope = ds.begin(forty_seconds());
+        let check = async {
+            sleep(Duration::from_secs(1)).await;
+            let others = (1..8).all(|i| scope.open(&format!("s{i:02}")));
+            let live = ds.live();
+            ds.hold_exit("s00", false);
+            (others, live)
+        };
+        let (out, (others, live)) = tokio::join!(echo(&scope, "s08"), check);
+        out.unwrap();
+        assert!(others, "no second link was stopped");
+        assert_eq!(live, LIVE_LINKS, "the stopped link still held its place");
+        assert!(!scope.open("s00") && scope.open("s08"));
+    }
+
+    /// server-scale S3: a start that waits for a place stops a link the moment its grace ends, instead of refusing.
+    #[tokio::test(start_paused = true)]
+    async fn a_waiting_start_takes_a_link_whose_grace_ends() {
+        let reg = live_registry(9, 0);
+        let seen = Seen::default();
+        let ds = scripted(&reg, echo_lists, |_: &str| None, &seen);
+        {
+            let scope = ds.begin(forty_seconds());
+            for i in 0..8 {
+                echo(&scope, &format!("s{i:02}")).await.unwrap();
+            }
+        }
+        tokio::time::advance(EVICT_GRACE - Duration::from_secs(1)).await;
+        let scope = ds.begin(forty_seconds());
+        let begun = Instant::now();
+        echo(&scope, "s08").await.unwrap();
+        let waited = Instant::now() - begun;
+        assert!(waited < Duration::from_secs(2), "{waited:?}");
+        assert!(!scope.open("s00"));
+        assert!(ds.live() <= LIVE_LINKS);
+    }
+
+    /// server-scale S3, S5: the third exit the Gateway did not request closes the link for the process at once: a
+    /// sweep it starts itself drops the entry to `ServerUnavailable`, before anyone looks.
+    #[tokio::test(start_paused = true)]
+    async fn exits_that_spend_the_starts_close_the_entry_at_once() {
+        let reg = live_registry(1, 1);
+        let seen = Seen::default();
+        let ds = Arc::new(scripted(&reg, echo_lists, |_: &str| None, &seen));
+        ds.sweep().await;
+        ds.spawn_collector();
+        for _ in 0..10 {
+            sleep(Duration::from_millis(1)).await;
+        }
+        let before = *ds.changes().borrow();
+        for _ in 0..MAX_STARTS {
+            let lost = call_on(&ds.begin(five_seconds()), "s00", "vanish").await;
+            assert!(lost.is_err(), "{lost:?}");
+        }
+        for _ in 0..10 {
+            sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(*ds.changes().borrow(), before + 1, "dropped by itself");
+        assert!(matches!(ds.view("s00"), View::Failed("ServerUnavailable")));
+    }
+
+    /// server-scale S5: a tools change a collection step already sees asks for no further sweep: a server that
+    /// announces a change on every start and then fails its listing is not collected again and again.
+    #[tokio::test(start_paused = true)]
+    async fn a_change_the_step_sees_starts_no_further_sweep() {
+        let reg = registered(&["chatty"], &[]);
+        let seen = Seen::default();
+        let ds = Arc::new(scripted(
+            &reg,
+            |_: &str| -> Lists {
+                Arc::new(|_: usize, id: &Value| {
+                    vec![json!({"jsonrpc": "2.0", "id": id,
+                        "error": {"code": -32603, "message": "no listing"}})]
+                })
+            },
+            |_: &str| None,
+            &seen,
+        ));
+        ds.spawn_collector();
+        for _ in 0..100 {
+            sleep(Duration::from_millis(10)).await;
+        }
+        let lists = methods(&seen, "chatty tools/list");
+        assert!((1..=2).contains(&lists), "{lists}");
+        sleep(Duration::from_secs(5)).await;
+        assert_eq!(
+            methods(&seen, "chatty tools/list"),
+            lists,
+            "no further sweep"
+        );
+    }
+
+    /// server-scale S5: a server closed for the process cannot keep another server's seen changes collecting.
+    #[tokio::test(start_paused = true)]
+    async fn a_closed_server_leaves_no_uncovered_change() {
+        let reg = live_registry(1, 1);
+        let seen = Seen::default();
+        let ds = Arc::new(scripted(&reg, echo_lists, |_: &str| None, &seen));
+        ds.sweep().await;
+        let scope = ds.begin(five_seconds());
+        let _ = call_on(&scope, "s00", "announce").await;
+        assert!(ds.uncovered("s00"), "a change after the listing");
+        for _ in 0..MAX_STARTS {
+            let lost = call_on(&ds.begin(five_seconds()), "s00", "vanish").await;
+            assert!(lost.is_err(), "{lost:?}");
+        }
+        assert!(!ds.uncovered("s00"), "closed for the process");
+    }
+
+    /// server-scale S5: a first H list cancelled after a server's change was taken over by its pending step leaves
+    /// that change to a sweep.
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_first_list_leaves_a_taken_change_to_a_sweep() {
+        let reg = registered(&["blocked", "chatty"], &[]);
+        let seen = Seen::default();
+        let gate = Arc::new(Notify::new());
+        let ds = Downstream::new(
+            reg.clone(),
+            H,
+            Arc::new(FakeJob(Ok(()))),
+            Launch::Pipes(Box::new({
+                let seen = seen.clone();
+                move |id: &str| {
+                    let list_gate = (id == "blocked").then(|| gate.clone());
+                    peer(id, echo_lists(id), None, list_gate, seen.clone())
+                }
+            })),
+        );
+        let scope = ds.begin(forty_seconds());
+        let first = scope.collect_first(Instant::now() + crate::downstream::FIRST_LIST);
+        tokio::select! {
+            () = first => panic!("the held listing ended"),
+            () = async {
+                while !(scope.open("chatty") && ds.changes_seen("chatty") > 0) {
+                    sleep(Duration::from_millis(1)).await;
+                }
+            } => {}
+        }
+        assert!(ds.uncovered("chatty"), "cancelled before its listing");
+        assert!(ds.sweep_asked().await, "a sweep was asked for");
+    }
+
+    /// server-scale S6: an entry with nothing a Host list could hold changes nothing published.
+    #[tokio::test(start_paused = true)]
+    async fn an_entry_with_nothing_to_publish_changes_nothing() {
+        let reg = live_registry(1, 0);
+        let seen = Seen::default();
+        let ds = scripted(
+            &reg,
+            |_: &str| -> Lists { Arc::new(|_: usize, id: &Value| listed(id, json!([]), None)) },
+            |_: &str| None,
+            &seen,
+        );
+        ds.sweep().await;
+        assert!(matches!(ds.view("s00"), View::Ready(..)));
+        assert_eq!(*ds.changes().borrow(), 0);
+    }
+
+    /// server-scale S4: a result that is not delivered gives its `restarted` key back to the next result of the link.
+    #[tokio::test(start_paused = true)]
+    async fn an_undelivered_result_gives_the_restarted_key_back() {
+        let reg = live_registry(1, 0);
+        let seen = Seen::default();
+        let ds = scripted(&reg, echo_lists, |_: &str| None, &seen);
+        let _ = call_on(&ds.begin(five_seconds()), "s00", "vanish").await;
+        let scope = ds.begin(five_seconds());
+        assert!(says_restarted(call_on(&scope, "s00", "echo").await));
+        // Dropped undelivered, it goes back.
+        drop(scope.take_restart("s00").expect("taken"));
+        assert!(
+            says_restarted(call_on(&scope, "s00", "echo").await),
+            "given back"
+        );
+        assert!(!says_restarted(call_on(&scope, "s00", "echo").await));
+    }
+
     /// server-scale S4 (acceptance 5): a call whose outcome is unknown (the server closed its connection during the
     /// call) marks the connection as called, so the first result after the restart carries the `restarted` key, once.
     #[tokio::test(start_paused = true)]
@@ -1120,7 +1434,7 @@ mod tests {
         tokio::time::advance(IDLE_STOP).await;
         ds.stop_idle();
         ds.sweep().await;
-        assert!(matches!(ds.view("s00"), View::Ready(_)));
+        assert!(matches!(ds.view("s00"), View::Ready(..)));
         assert_eq!(ds.live(), 0, "the step's link was stopped after it");
         let scope = ds.begin(five_seconds());
         assert!(says_restarted(call_on(&scope, "s00", "echo").await));
@@ -1161,10 +1475,10 @@ mod tests {
         );
         ds.sweep().await;
         assert!(matches!(ds.view("s00"), View::Failed(_)));
-        assert!(matches!(ds.view("s01"), View::Ready(_)));
+        assert!(matches!(ds.view("s01"), View::Ready(..)));
         echo(&ds.begin(five_seconds()), "s00").await.unwrap();
         ds.sweep().await;
-        assert!(matches!(ds.view("s00"), View::Ready(_)));
+        assert!(matches!(ds.view("s00"), View::Ready(..)));
     }
 
     /// server-scale S5 (acceptance 6): a catalog entry authorizes nothing: a listed tool outside the server's `allow`
@@ -1194,7 +1508,7 @@ mod tests {
             &seen,
         );
         ds.sweep().await;
-        assert!(matches!(ds.view("s00"), View::Ready(_)));
+        assert!(matches!(ds.view("s00"), View::Ready(..)));
         let scope = ds.begin(five_seconds());
         let (list, _) = h_list(&reg, &H, &scope, false).await.unwrap();
         let names: Vec<_> = list.tools.iter().map(|t| t.name.to_string()).collect();
@@ -1490,7 +1804,7 @@ mod tests {
             |_: &str| None,
             &seen,
         );
-        let ready = |id: &str| matches!(ds.view(id), View::Ready(_));
+        let ready = |id: &str| matches!(ds.view(id), View::Ready(..));
         ds.sweep().await;
         assert!(
             !ready("a") && ready("b") && ready("c"),
@@ -1564,7 +1878,7 @@ mod tests {
             &seen,
         );
         ds.sweep().await;
-        assert!(matches!(ds.view("s00"), View::Ready(_)));
+        assert!(matches!(ds.view("s00"), View::Ready(..)));
         let scope = ds.begin(five_seconds());
         // The change arrives while this request is active, so it also ends the request (S8).
         let listed = scope.list_tools(&Target::Server("s00".into()), None).await;
@@ -1721,6 +2035,12 @@ mod tests {
             &seen,
         );
         ds.sweep().await;
+        // Projection happened before the entry was stored: only what can be published counts against the totals.
+        let View::Ready(stored, left_out) = ds.view("h") else {
+            panic!("ready")
+        };
+        let stored: Vec<_> = stored.iter().map(|t| t.name.to_string()).collect();
+        assert_eq!((stored, left_out), (vec!["echo".into(), "plain".into()], 4));
         let (list, omitted) = h_list(&reg, &H, &ds.begin(five_seconds()), false)
             .await
             .unwrap();

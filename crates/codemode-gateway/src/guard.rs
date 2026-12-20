@@ -352,8 +352,24 @@ pub(crate) type Replace = Arc<dyn Fn(Trip) -> Vec<u8> + Send + Sync>;
 /// The connections a discovery result took its metadata from (p4-server-registry S8): the close of any of them before
 /// the result's first byte replaces the whole result ([`RequestBudget::trip_for`]). A connection the discovery did not
 /// list on, or one lost while its listing across servers still built the result, is not in it. Empty for a delivered
-/// tool reply.
-pub(crate) type Binding = Vec<std::sync::Weak<SynthState>>;
+/// tool reply. A result built from catalog entries (server-scale S6) is bound to each entry's server instead.
+pub(crate) type Binding = Vec<BindingEntry>;
+
+/// What one part of a discovery result took its metadata from.
+#[derive(Clone, Debug)]
+pub(crate) enum BindingEntry {
+    /// A connection the result listed on live: its close before the first byte loses the result.
+    Live(std::sync::Weak<SynthState>),
+    /// A catalog entry: its server's `tools/list_changed` count, and the count its listing saw. A notification beyond
+    /// it, on any connection of that server, replaces the result; a close (a normal stop included) loses nothing.
+    Listed(Arc<AtomicU64>, u64),
+}
+
+/// server-scale S4: what a prepared reply carries that only its delivery spends. Dropped without
+/// [`Delivery::delivered`] (the reply was replaced, suppressed or dropped), it is given back.
+pub(crate) trait Delivery: Send + Sync {
+    fn delivered(&self);
+}
 
 /// One admission of a work request. Its `serial` is its own bounded identity: nothing queued for the Host is ever
 /// matched to a slot by the reusable Host id alone. It retires once, when both halves are settled.
@@ -383,6 +399,8 @@ struct Slot {
     binding: Binding,
     /// The first classified replacement, chosen once and kept for every later poll before the first byte.
     chosen: Option<Vec<u8>>,
+    /// Spent when the prepared reply's first byte is handed off; dropped (given back) otherwise.
+    delivery: Option<Box<dyn Delivery>>,
 }
 
 impl std::fmt::Debug for Slot {
@@ -572,6 +590,8 @@ impl HostShared {
                 .and_then(|r| r.trip_for(&slot.binding))
         {
             slot.chosen = Some(replace(trip));
+            // The prepared reply will not go out.
+            slot.delivery = None;
         }
         if let Some(chosen) = &slot.chosen {
             *line = chosen.clone();
@@ -587,6 +607,9 @@ impl HostShared {
             && slot.serial == *serial
         {
             slot.committed = true;
+            if let Some(delivery) = slot.delivery.take() {
+                delivery.delivered();
+            }
         }
     }
 
@@ -686,6 +709,18 @@ impl HostHandle {
         {
             slot.replace = Some(replace);
             slot.binding = binding;
+        }
+    }
+
+    /// Hands the active request's prepared reply `delivery`, spent with its first byte (server-scale S4); with no such
+    /// reply pending it is dropped, and so given back.
+    pub(crate) fn deliver_with(&self, id: &Value, delivery: Box<dyn Delivery>) {
+        if let Some(slot) = self.shared.active.lock().unwrap().as_mut()
+            && slot.sdk == *id
+            && !slot.freed
+            && !slot.replied
+        {
+            slot.delivery = Some(delivery);
         }
     }
 
@@ -982,6 +1017,7 @@ async fn start(
         replace: None,
         binding: Vec::new(),
         chosen: None,
+        delivery: None,
     });
     let ok = write_line(to_rmcp, &wire).await.is_ok();
     if !ok {
@@ -1529,10 +1565,27 @@ pub(crate) struct Ticket {
 #[derive(Debug, Default)]
 pub struct Receipt {
     started: AtomicBool,
+    /// When send start happened (server-scale S3: a send is a use of its link from then).
+    started_at: std::sync::OnceLock<Instant>,
     reply: Mutex<Option<Reply>>,
 }
 
 impl Receipt {
+    /// A receipt whose send started, for tests of what a started send changes.
+    #[cfg(test)]
+    pub(crate) fn started_for_test() -> Self {
+        Self {
+            started: AtomicBool::new(true),
+            started_at: std::sync::OnceLock::from(Instant::now()),
+            reply: Mutex::new(None),
+        }
+    }
+
+    /// When this call's send started, if it did.
+    pub fn started_at(&self) -> Option<Instant> {
+        self.started_at.get().copied()
+    }
+
     /// The first nonempty write poll of this call's line was made (`10 send start).
     pub fn started(&self) -> bool {
         self.started.load(Ordering::Acquire)
@@ -1625,6 +1678,8 @@ pub struct RequestBudget {
     deadline: Mutex<Instant>,
     /// Messages sent for this request at the send boundary of every link, negotiation and cancellations included.
     messages: AtomicU32,
+    /// The total `messages` may reach: [`REQUEST_MESSAGES`], or less for a collection step ([`Self::cap_sends`]).
+    sends_cap: AtomicU32,
     /// Requests among them: the guard's evidence that a call reached send start.
     requests: AtomicU32,
     /// tools/call requests among them.
@@ -1724,6 +1779,7 @@ impl RequestBudget {
             uncounted: AtomicBool::new(false),
             deadline: Mutex::new(deadline),
             messages: AtomicU32::new(0),
+            sends_cap: AtomicU32::new(REQUEST_MESSAGES),
             requests: AtomicU32::new(0),
             calls: AtomicU32::new(0),
             reserved: AtomicU32::new(0),
@@ -1920,7 +1976,16 @@ impl RequestBudget {
 
     /// Messages this request may still send, the reserved cancellations excluded.
     pub fn room(&self) -> u32 {
-        REQUEST_MESSAGES.saturating_sub(self.messages() + self.reserved.load(Ordering::Relaxed))
+        self.sends_cap
+            .load(Ordering::Relaxed)
+            .saturating_sub(self.messages() + self.reserved.load(Ordering::Relaxed))
+    }
+
+    /// server-scale S5: narrows the messages this request may send in total to `cap` (never above
+    /// [`REQUEST_MESSAGES`]); a collection step's own allowance, enforced at the send boundary like the budget.
+    pub(crate) fn cap_sends(&self, cap: u32) {
+        self.sends_cap
+            .store(cap.min(REQUEST_MESSAGES), Ordering::Relaxed);
     }
 
     pub fn abandoned(&self) -> bool {
@@ -1976,12 +2041,17 @@ impl RequestBudget {
 
     /// [`Self::trip`], and for a discovery result also the loss of a connection of its `binding`: read under the order
     /// gate with the first positive handoff, so a close (latched under the same gate) is ordered with it.
-    pub(crate) fn trip_for(&self, binding: &[std::sync::Weak<SynthState>]) -> Option<Trip> {
+    pub(crate) fn trip_for(&self, binding: &[BindingEntry]) -> Option<Trip> {
         self.trip().or_else(|| {
-            binding
-                .iter()
-                .any(|state| state.upgrade().is_none_or(|state| state.closed().is_some()))
-                .then_some(Trip::Unavailable)
+            binding.iter().find_map(|entry| match entry {
+                BindingEntry::Live(state) => state
+                    .upgrade()
+                    .is_none_or(|state| state.closed().is_some())
+                    .then_some(Trip::Unavailable),
+                BindingEntry::Listed(count, seen) => {
+                    (count.load(Ordering::SeqCst) != *seen).then_some(Trip::MetadataChanged)
+                }
+            })
         })
     }
 
@@ -2323,8 +2393,9 @@ pub struct SynthState {
     epoch: Arc<watch::Sender<u64>>,
     /// Requests sent and not yet answered or cancelled.
     in_flight: Mutex<HashMap<String, Flight>>,
-    /// server-scale S5: `tools/list_changed` notifications delivered on this connection.
-    list_changes: AtomicU64,
+    /// server-scale S5: the server's `tools/list_changed` count, shared by every connection of its link, and the
+    /// catalog's wake for each notification.
+    catalog: std::sync::OnceLock<(Arc<AtomicU64>, Arc<Notify>)>,
     request: Mutex<Option<Arc<RequestReceive>>>,
     /// Requests not yet ended, by serial: the only owners a tagged downstream request can have.
     scopes: Mutex<HashMap<u64, Arc<RequestReceive>>>,
@@ -2447,7 +2518,7 @@ impl SynthState {
             closed: watch::channel(None).0,
             epoch: Arc::new(watch::channel(0).0),
             in_flight: Mutex::new(HashMap::new()),
-            list_changes: AtomicU64::new(0),
+            catalog: std::sync::OnceLock::new(),
             request: Mutex::new(None),
             scopes: Mutex::new(HashMap::new()),
             serials: AtomicU64::new(0),
@@ -2532,8 +2603,10 @@ impl SynthState {
     }
 
     /// server-scale S5: how many `tools/list_changed` notifications this connection has delivered.
-    pub(crate) fn list_changes(&self) -> u64 {
-        self.list_changes.load(Ordering::SeqCst)
+    /// server-scale S5: the server's list-change count this connection's `tools/list_changed` notifications add to,
+    /// and the catalog's wake for each.
+    pub(crate) fn wake_catalog(&self, count: Arc<AtomicU64>, wake: Arc<Notify>) {
+        let _ = self.catalog.set((count, wake));
     }
 
     /// server-scale S3: no downstream request of this connection is in flight.
@@ -3008,6 +3081,7 @@ impl SynthState {
             let calls = owner.calls.fetch_add(1, Ordering::Relaxed) + 1;
             owner.last_call.store(calls, Ordering::Relaxed);
         }
+        let _ = receipt.started_at.set(Instant::now());
         receipt.started.store(true, Ordering::Release);
     }
 
@@ -3633,13 +3707,17 @@ async fn synth_inbound_lines<R: AsyncRead + Unpin>(
             }
             Message::Notification { method } => {
                 let list_changed = method == "notifications/tools/list_changed";
-                if list_changed {
-                    // server-scale S5: the catalog drops this server's entry when it sees the count move.
-                    state.list_changes.fetch_add(1, Ordering::SeqCst);
-                }
                 // Invalidation is ordered with the writer's decision and first poll.
                 let active = {
                     let _gate = state.order().lock().unwrap();
+                    if list_changed {
+                        // server-scale S5, S6: the catalog drops this server's entry, and a prepared result bound to
+                        // its listing sees the count move before its first byte.
+                        if let Some((count, wake)) = state.catalog.get() {
+                            count.fetch_add(1, Ordering::SeqCst);
+                            wake.notify_one();
+                        }
+                    }
                     let active = state.active();
                     if let Some(r) = &active {
                         r.charge(bytes);
@@ -6638,7 +6716,7 @@ mod tests {
         h.rig.state.end_request(owner);
         if let Some(discovery) = registered {
             let binding = if discovery {
-                vec![Arc::downgrade(&h.rig.state)]
+                vec![BindingEntry::Live(Arc::downgrade(&h.rig.state))]
             } else {
                 Vec::new()
             };
@@ -7139,7 +7217,7 @@ mod tests {
         b.synth_out.write_all(&changed).await.unwrap();
         settle().await;
         // The binding of the reply it prepared: the one connection it listed on.
-        let binding = vec![Arc::downgrade(&a.state)];
+        let binding = vec![BindingEntry::Live(Arc::downgrade(&a.state))];
         assert_eq!(
             waiting.trip_for(&binding),
             None,

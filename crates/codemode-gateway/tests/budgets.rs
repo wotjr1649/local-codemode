@@ -169,6 +169,7 @@ async fn receive_cap_and_metadata_changed() {
         .await;
         h.list().await;
         let lists = h.sent()[0];
+        let published = *h.ds.changes().borrow();
         let r = h.call(name, args.clone()).await;
         if code.is_empty() {
             assert_eq!(r["result"]["structuredContent"], args);
@@ -186,6 +187,13 @@ async fn receive_cap_and_metadata_changed() {
         sleep(Duration::from_millis(200)).await;
         assert_eq!(h.sent()[1..], [1, cancels], "{name}");
         assert_eq!(h.ds.closed(), None);
+        if name == "synth__notify" {
+            // The catalog drops the changed entry without a later request, which is what the Host is told of.
+            wait_for("the entry dropped", || {
+                h.ds.changes().borrow().to_owned() > published
+            })
+            .await;
+        }
         h.close().await;
     }
     synth.remove().await;

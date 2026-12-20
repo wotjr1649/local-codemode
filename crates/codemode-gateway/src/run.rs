@@ -22,7 +22,7 @@ use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 
 use crate::broker::{Decision, Principal, Registration, Target, decide};
 use crate::downstream::{
-    Downstream, Fate, KILL_WAIT, ReadFate, ReaderFate, RequestScope, SendError, WriterFate,
+    Downstream, Fate, KILL_WAIT, ReadFate, ReaderFate, RequestScope, Restart, SendError, WriterFate,
 };
 use crate::guard::{
     Binding, EndCause, HostWatch, Ordered, RESPONSE_CAP, Receipt, RequestBudget, Trip,
@@ -886,6 +886,9 @@ struct Alt {
     owner: Arc<RequestBudget>,
     /// The connections this call's discovery listed on; empty for a tool call.
     binding: Binding,
+    /// server-scale S4: the `restarted` key the prepared result carries, spent with its first byte and given back if
+    /// the result is replaced or never written.
+    restart: Option<Restart>,
 }
 
 impl Alt {
@@ -1561,6 +1564,10 @@ impl Out {
                 }
                 Poll::Ready(Ok(n)) if n > 0 => {
                     *off += n;
+                    // server-scale S4: the prepared result is delivered from its first byte on.
+                    if let Some(restart) = frame.alt.as_ref().and_then(|a| a.restart.as_ref()) {
+                        restart.delivered();
+                    }
                     let whole = *off == frame.bytes.len();
                     match frame.kind {
                         Kind::Run => {
@@ -2100,6 +2107,8 @@ thread_local! {
 /// call's future so that every end of the call, abandonment included, settles its ledger entry (R6).
 struct Open {
     call_id: u64,
+    /// The server it names: a `restarted` key its result took is spent only by that result's delivery (S4).
+    server: String,
     tool: bool,
     entry: Value,
     lists: u64,
@@ -2121,6 +2130,7 @@ impl Open {
         let tool = server_id != RESERVED_ID;
         Self {
             call_id,
+            server: server_id.to_owned(),
             tool,
             entry: json!({
                 "route": if tool { "tool" } else { "discovery" },
@@ -2448,6 +2458,10 @@ pub async fn run(
                     } else {
                         outcome
                     };
+                    // A key the outcome no longer carries goes back to its link when this handle drops.
+                    let restart = scope.take_restart(&open.server).filter(|_| {
+                        outcome["result"]["_meta"].get(crate::result::RESTARTED_KEY).is_some()
+                    });
                     // Taken for every call, so that each discovery is bound to the connections it listed on alone.
                     let binding = scope.binding();
                     let alt = replaceable(&outcome).then(|| Alt {
@@ -2455,6 +2469,7 @@ pub async fn run(
                         tool: open.tool,
                         owner: scope.owner().clone(),
                         binding,
+                        restart,
                     });
                     open.settle(&env, state, &mut ledger);
                     to_core.send_replaceable(
@@ -3071,6 +3086,7 @@ mod tests {
                 tool,
                 owner: owner.clone(),
                 binding: Vec::new(),
+                restart: None,
             };
             let frame = alt.frame(crate::guard::Trip::MetadataChanged);
             let value: Value = serde_json::from_slice(&frame[4..]).unwrap();
@@ -4697,6 +4713,7 @@ mod relay_order {
             tool: true,
             owner: owner.clone(),
             binding: Vec::new(),
+            restart: None,
         }
     }
 
@@ -4782,7 +4799,8 @@ mod relay_order {
                 call_id: 0,
                 tool,
                 owner: w.owner.clone(),
-                binding: vec![Arc::downgrade(&lost)],
+                binding: vec![crate::guard::BindingEntry::Live(Arc::downgrade(&lost))],
+                restart: None,
             };
             let expected = if replaced {
                 alt.frame(crate::guard::Trip::Unavailable)
@@ -4841,6 +4859,7 @@ mod relay_order {
                     tool,
                     owner: scope.owner().clone(),
                     binding: binding.clone(),
+                    restart: None,
                 };
                 let expected = if replaced {
                     alt.frame(crate::guard::Trip::Unavailable)

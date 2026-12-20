@@ -40,6 +40,8 @@ pub struct Session {
     pub from: BufReader<DuplexStream>,
     serve: JoinHandle<SessionEnd>,
     next: u64,
+    /// `notifications/tools/list_changed` the Gateway sent the Host between replies (server-scale S6).
+    pub announced: u64,
 }
 
 /// A Gateway session with nothing sent yet; the client name is the Host's expected one.
@@ -81,6 +83,7 @@ pub fn raw(
         from: BufReader::new(host_out),
         serve,
         next: 1,
+        announced: 0,
     }
 }
 
@@ -179,9 +182,16 @@ impl Session {
         let id = self.id();
         self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
             .await;
-        let r = self.recv().await;
-        assert_eq!(r["id"], json!(id), "{r}");
-        r
+        loop {
+            let r = self.recv().await;
+            // An H session is told of a changed tool list whenever it changes, also while a request runs.
+            if r["method"] == "notifications/tools/list_changed" {
+                self.announced += 1;
+                continue;
+            }
+            assert_eq!(r["id"], json!(id), "{r}");
+            return r;
+        }
     }
 
     /// One request; a 2026-07-28 session adds its `_meta`.

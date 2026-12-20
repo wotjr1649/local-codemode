@@ -1019,6 +1019,12 @@ impl ServerHandler for Gateway {
         let scope = g.scope(ticket);
         let (reg, principal) = (&g.registration, &g.principal);
         let mut omitted = tools::Omitted::default();
+        // server-scale S4: the server an H call names, whose `restarted` key only a delivered result spends.
+        let called = request
+            .name
+            .split_once(tools::SEPARATOR)
+            .map(|(server, _)| server.to_owned())
+            .filter(|_| h);
         let mut work = Box::pin(async {
             match principal.mode {
                 Mode::G => {
@@ -1035,6 +1041,9 @@ impl ServerHandler for Gateway {
         };
         let abandoned = out.is_none().then(|| scope.abandon());
         drop(work);
+        let restart = called
+            .as_deref()
+            .and_then(|server| scope.take_restart(server));
         g.sink.omitted(&omitted);
         if h {
             let state = match (&out, abandoned) {
@@ -1044,6 +1053,7 @@ impl ServerHandler for Gateway {
             g.sink.end_call(id.clone(), state);
         }
         // rmcp discards the response of a cancelled request.
+        // A dropped `restart` gives its key back.
         let Some(out) = out else {
             return Err(ErrorData::internal_error("cancelled", None));
         };
@@ -1061,6 +1071,13 @@ impl ServerHandler for Gateway {
             Ok(r) => result::result_code(r),
             Err(e) => result::error_code(e),
         });
+        let mut restart = restart.filter(|_| {
+            out.as_ref().is_ok_and(|r| {
+                r.meta
+                    .as_ref()
+                    .is_some_and(|m| m.contains_key(result::RESTARTED_KEY))
+            })
+        });
         // A downstream result (not a Gateway-classified one) prepared for the Host is replaced by the classified
         // error when a tools change or a cap trip is accepted before its first byte (R6).
         if let Ok(r) = &out
@@ -1076,6 +1093,13 @@ impl ServerHandler for Gateway {
             // A discovery tool's (G) result is bound to the connections it listed on; an H tools/call result is a
             // delivered tool reply, bound to none.
             host.prepare_replacement(&sdk, replace, scope.binding());
+            // server-scale S4: the key is spent with the reply's first byte, and given back if it never goes out.
+            if let Some(restart) = restart.take() {
+                host.deliver_with(&sdk, Box::new(restart));
+            }
+        }
+        if let Some(restart) = restart {
+            restart.delivered();
         }
         out.map(CallToolResponse::from)
     }
