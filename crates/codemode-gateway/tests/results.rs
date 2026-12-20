@@ -326,21 +326,20 @@ async fn hints_ignored_and_no_stale_metadata_after_close() {
         synth.launch(),
     )
     .await;
+    h.settled().await;
     let first = h.list().await;
     assert_eq!(first["result"]["ttlMs"], 0);
     h.list().await;
-    assert_eq!(
-        h.sent()[0],
-        2,
-        "the second list is sent again despite synth's 3,600 s hint"
-    );
+    // Both lists answer from the catalog the collection step filled (server-scale S6): synth's 3,600 s hint is not
+    // used, the catalog refreshes on its own 10 minutes.
+    assert_eq!(h.sent()[0], 0, "the lists sent nothing");
     h.ds.shutdown().await;
     // A server that is gone is left out of the listing and counted under its code (p4-server-registry S8); nothing
     // stale is listed.
     let after = h.list().await;
     assert_eq!(after["result"]["tools"], json!([]), "{after}");
     assert_eq!(h.record().codes.server_unavailable, 1);
-    assert_eq!(h.sent()[0], 2);
+    assert_eq!(h.sent()[0], 0);
     h.close().await;
     let mut g = session(
         Mode::G,
@@ -357,12 +356,12 @@ async fn hints_ignored_and_no_stale_metadata_after_close() {
     let r = g.call("search_tools", json!({"query": "echo"})).await;
     assert_eq!(
         r["result"]["structuredContent"],
-        json!({"items": []}),
+        json!({"incomplete": true, "items": []}),
         "{r}"
     );
     assert_eq!(
         r["result"]["content"][0]["text"],
-        "{\"items\":[]}\nserver synth unavailable: ServerUnavailable",
+        "{\"incomplete\":true,\"items\":[]}\nserver synth unavailable: ServerUnavailable",
         "{r}"
     );
     assert_eq!(g.record().codes.server_unavailable, 1);

@@ -23,7 +23,7 @@ use tokio::time::{Instant, timeout_at};
 
 use crate::broker::{Decision, Principal, Registration, Target, decide};
 use crate::budget;
-use crate::downstream::{Downstream, KILL_WAIT, Launch, REVISIONS, RequestScope};
+use crate::downstream::{self, Downstream, KILL_WAIT, Launch, REVISIONS, RequestScope};
 use crate::guard::{Answer, HostGuard, HostHandle, LINE_CAP, Refusal, Replace, SessionEnd};
 use crate::job::JobProvider;
 use crate::record::{Code, JobResult, Method, Record, Revision};
@@ -344,6 +344,20 @@ where
         job,
         launch,
     ));
+    // server-scale S3: idle links stop on a periodic check; the task ends once the downstream is gone.
+    {
+        let weak = Arc::downgrade(&downstream);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+            loop {
+                tick.tick().await;
+                let Some(downstream) = weak.upgrade() else {
+                    break;
+                };
+                downstream.stop_idle();
+            }
+        });
+    }
     let job_result = if downstream.job_in_place() {
         JobResult::Ok
     } else {
@@ -814,8 +828,8 @@ impl Gateway {
             handle.end(SessionEnd::RmcpClosed);
             return SessionEnd::RmcpClosed;
         }
-        // Every link starts in the background now, charged to no request (S7).
-        self.0.downstream.start_all();
+        // server-scale S5: collection sweeps start now, in the background, charged to no request.
+        self.0.downstream.spawn_collector();
         let transport =
             AsyncRwTransport::new_server(rmcp_input, rmcp_output).with_max_line_length(LINE_CAP);
         // True only when the SDK refused the handshake and has written that refusal to the Host's pipe.
@@ -845,7 +859,8 @@ impl Gateway {
 impl ServerHandler for Gateway {
     fn get_info(&self) -> ServerConfig {
         let mut tools = ToolsCapability::default();
-        tools.list_changed = Some(false);
+        // server-scale S6: H tells the Host when its published set changes; G's three tools never change.
+        tools.list_changed = Some(self.0.principal.mode == Mode::H);
         let mut capabilities = ServerCapabilities::default();
         capabilities.tools = Some(tools);
         ServerConfig::new(capabilities)
@@ -907,15 +922,21 @@ impl ServerHandler for Gateway {
         let modern = modern(&context);
         let scope = g.scope(ticket);
         if g.principal.mode == Mode::H {
-            // S7, P4b S6: a due start or restart of every link begins first, and every link still starting is waited
-            // for, together, inside the listing's own deadline: a link not open when the deadline or the start bound
-            // ends is left out as unavailable.
-            g.downstream.start_all();
+            // server-scale S6: the session's first list collects inside its own admission for at most 30 s.
+            let until = scope
+                .deadline()
+                .min(tokio::time::Instant::now() + downstream::FIRST_LIST);
             tokio::select! {
                 () = context.ct.cancelled() => return Err(ErrorData::internal_error("cancelled", None)),
-                _ = tokio::time::timeout_at(scope.deadline(), g.downstream.started()) => {}
+                () = scope.collect_first(until) => {}
             }
+            // What the list publishes comes from the catalog: links its steps used bind nothing (a step's cleanup stop
+            // must not replace the result).
+            drop(scope.binding());
         }
+        // server-scale S6: a change after what this list reads (its own collection included) is announced once it is
+        // published.
+        let mut changes = g.downstream.changes();
         let work = async {
             match g.principal.mode {
                 Mode::G => Ok(tools::list_result(tools::g_tools(), modern)),
@@ -947,6 +968,18 @@ impl ServerHandler for Gateway {
             out => out,
         };
         g.count(out.as_ref().err().and_then(result::error_code));
+        // server-scale S6: after the first H publication, each change of the published set is announced. 2026-07-28 ties
+        // list changes to a subscription, which this Gateway does not offer: such a Host sees changes on its next list.
+        if out.is_ok() && g.principal.mode == Mode::H && !modern && g.downstream.claim_watch() {
+            let peer = context.peer.clone();
+            tokio::spawn(async move {
+                while changes.changed().await.is_ok() {
+                    if peer.notify_tool_list_changed().await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
         // A listing that reached the Host queue as a success is replaced by the classified error when a tools change
         // is accepted before its first byte (R6). The static G list has no downstream state to go stale.
         if out.is_ok()
@@ -986,6 +1019,12 @@ impl ServerHandler for Gateway {
         let scope = g.scope(ticket);
         let (reg, principal) = (&g.registration, &g.principal);
         let mut omitted = tools::Omitted::default();
+        // server-scale S4: the server an H call names, whose `restarted` key only a delivered result spends.
+        let called = request
+            .name
+            .split_once(tools::SEPARATOR)
+            .map(|(server, _)| server.to_owned())
+            .filter(|_| h);
         let mut work = Box::pin(async {
             match principal.mode {
                 Mode::G => {
@@ -1002,6 +1041,9 @@ impl ServerHandler for Gateway {
         };
         let abandoned = out.is_none().then(|| scope.abandon());
         drop(work);
+        let restart = called
+            .as_deref()
+            .and_then(|server| scope.take_restart(server));
         g.sink.omitted(&omitted);
         if h {
             let state = match (&out, abandoned) {
@@ -1011,6 +1053,7 @@ impl ServerHandler for Gateway {
             g.sink.end_call(id.clone(), state);
         }
         // rmcp discards the response of a cancelled request.
+        // A dropped `restart` gives its key back.
         let Some(out) = out else {
             return Err(ErrorData::internal_error("cancelled", None));
         };
@@ -1028,6 +1071,13 @@ impl ServerHandler for Gateway {
             Ok(r) => result::result_code(r),
             Err(e) => result::error_code(e),
         });
+        let mut restart = restart.filter(|_| {
+            out.as_ref().is_ok_and(|r| {
+                r.meta
+                    .as_ref()
+                    .is_some_and(|m| m.contains_key(result::RESTARTED_KEY))
+            })
+        });
         // A downstream result (not a Gateway-classified one) prepared for the Host is replaced by the classified
         // error when a tools change or a cap trip is accepted before its first byte (R6).
         if let Ok(r) = &out
@@ -1043,6 +1093,13 @@ impl ServerHandler for Gateway {
             // A discovery tool's (G) result is bound to the connections it listed on; an H tools/call result is a
             // delivered tool reply, bound to none.
             host.prepare_replacement(&sdk, replace, scope.binding());
+            // server-scale S4: the key is spent with the reply's first byte, and given back if it never goes out.
+            if let Some(restart) = restart.take() {
+                host.deliver_with(&sdk, Box::new(restart));
+            }
+        }
+        if let Some(restart) = restart {
+            restart.delivered();
         }
         out.map(CallToolResponse::from)
     }
@@ -1565,8 +1622,9 @@ mod tests {
         );
     }
 
-    /// S7 (restart is not a retry): an H tools/list starts a link whose start fails once, not twice. Server `b`'s every
-    /// start fails; each listing adds exactly one start of b (its handler's due restart) and leaves b out.
+    /// server-scale S3, S5, S6: a server whose every start fails is tried once per collection step: the sweep at serve
+    /// start and the session's first H list. That list reached every server, so it leaves nothing to a sweep, and a
+    /// later list answers from the catalog and starts nothing; every list leaves b out.
     #[tokio::test(start_paused = true)]
     async fn an_h_listing_starts_a_failing_link_once() {
         let Launch::Pipes(open) = recipient(Arc::new(AtomicUsize::new(0))) else {
@@ -1592,11 +1650,10 @@ mod tests {
         };
         let script = async move {
             host.ready().await;
-            // b's background start has failed by now.
+            // b's collection step at serve start has failed by now.
             tokio::time::sleep(Duration::from_millis(100)).await;
-            assert_eq!(b_starts.load(Ordering::SeqCst), 1, "b's background start");
+            assert_eq!(b_starts.load(Ordering::SeqCst), 1, "b's collection step");
             for _ in 0..2 {
-                let before = b_starts.load(Ordering::SeqCst);
                 let (r, _) = host.request("tools/list", json!({})).await;
                 let names: Vec<&str> = r["result"]["tools"]
                     .as_array()
@@ -1605,10 +1662,11 @@ mod tests {
                     .map(|t| t["name"].as_str().unwrap())
                     .collect();
                 assert_eq!(names, ["a__echo"], "{r}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
                 assert_eq!(
                     b_starts.load(Ordering::SeqCst),
-                    before + 1,
-                    "one start of b per listing"
+                    2,
+                    "the first list's own step only"
                 );
             }
         };
@@ -1635,6 +1693,154 @@ mod tests {
         })
         .await
         .expect("the session ends within the bound");
+        assert_eq!(end, SessionEnd::Eof);
+    }
+
+    /// One session of `run` in `mode` over `launch` for the servers a and b listing `echo`, with `script` as the
+    /// 2025-11-25 Host.
+    async fn two_server_session<F, Fut>(mode: Mode, launch: Launch, script: F) -> SessionEnd
+    where
+        F: FnOnce(HostWire) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let (host_in, guard_in) = duplex(1 << 20);
+        let (guard_out, host_out) = duplex(1 << 20);
+        let host = HostWire {
+            to: host_in,
+            from: BufReader::new(host_out),
+            next: 1,
+            modern: false,
+            name: expected_client_name(Host::Codex),
+        };
+        let ((end, _, _), ()) = timeout(Duration::from_secs(3600), async {
+            tokio::join!(
+                run(
+                    Registration::listed(&[("a", &["echo"]), ("b", &["echo"])]),
+                    "session",
+                    Profile {
+                        mode,
+                        record: false,
+                    },
+                    HintResult::Unverified,
+                    Arc::new(FakeJob(Ok(()))),
+                    launch,
+                    CoreLaunch::unavailable(),
+                    None,
+                    guard_in,
+                    guard_out,
+                    std::future::pending::<()>(),
+                ),
+                script(host)
+            )
+        })
+        .await
+        .expect("the session ends within the bound");
+        end
+    }
+
+    async fn tool_names(host: &mut HostWire) -> Vec<String> {
+        let (r, _) = host.request("tools/list", json!({})).await;
+        r["result"]["tools"]
+            .as_array()
+            .unwrap_or_else(|| panic!("a listing: {r}"))
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    /// server-scale S5 (acceptance 6): a collection step holds the admission slot for at most `STEP_HOLD`: a Host
+    /// request that arrives while a step waits on a server that never answers its list starts once the step gives the
+    /// slot back, inside the admission wait, and completes.
+    #[tokio::test(start_paused = true)]
+    async fn a_step_gives_the_slot_back_to_a_waiting_host_request() {
+        let Launch::Pipes(open) = recipient(Arc::new(AtomicUsize::new(0))) else {
+            unreachable!("the recipient is a pipe launch")
+        };
+        let listing = Arc::new(tokio::sync::Notify::new());
+        let heard = listing.clone();
+        let launch = Launch::Pipes(Box::new(move |id: &str| {
+            if id != "a" {
+                return open(id);
+            }
+            // a answers its handshake and never its tools/list.
+            let (ours, theirs) = duplex(1 << 20);
+            let heard = heard.clone();
+            tokio::spawn(async move {
+                let (r, mut w) = split(theirs);
+                let mut lines = BufReader::new(r).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let m: Value = serde_json::from_str(&line).unwrap();
+                    let out = match m["method"].as_str() {
+                        Some("server/discover") => json!({"jsonrpc": "2.0", "id": m["id"],
+                            "error": {"code": -32601, "message": "Method not found"}}),
+                        Some("initialize") => json!({"jsonrpc": "2.0", "id": m["id"], "result": {
+                            "protocolVersion": "2025-11-25", "capabilities": {"tools": {}},
+                            "serverInfo": {"name": "scripted", "version": "1"}}}),
+                        Some("tools/list") => {
+                            heard.notify_one();
+                            continue;
+                        }
+                        _ => continue,
+                    };
+                    if w.write_all(format!("{out}\n").as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+            });
+            let (r, w) = split(ours);
+            Ok::<Pipes, std::io::Error>((Box::new(r), Box::new(w)))
+        }));
+        let end = two_server_session(Mode::G, launch, |mut host| async move {
+            host.ready().await;
+            // a's step holds the slot from its tools/list on.
+            listing.notified().await;
+            let asked = tokio::time::Instant::now();
+            let (r, _) = host
+                .request(
+                    "tools/call",
+                    json!({"name": "get_tool_definition", "arguments": {"server_id": "b", "tool_id": "echo"}}),
+                )
+                .await;
+            let waited = tokio::time::Instant::now() - asked;
+            assert!(
+                r["result"].is_object() && r["result"]["isError"] != json!(true),
+                "{r}"
+            );
+            assert!(waited <= downstream::STEP_HOLD, "{waited:?}");
+        })
+        .await;
+        assert_eq!(end, SessionEnd::Eof);
+    }
+
+    /// server-scale S6 (acceptance 7): an entry that becomes ready after the first H publication is announced to a
+    /// 2025-11-25 Host with one `tools/list_changed`, and the next list holds its tools; the refresh of an entry with
+    /// the same tools announces nothing (a second notice would stand where the list's answer is read).
+    #[tokio::test(start_paused = true)]
+    async fn a_later_entry_is_announced_to_the_host_once() {
+        let Launch::Pipes(open) = recipient(Arc::new(AtomicUsize::new(0))) else {
+            unreachable!("the recipient is a pipe launch")
+        };
+        let b_starts = AtomicUsize::new(0);
+        let launch = Launch::Pipes(Box::new(move |id: &str| {
+            // b's first two starts fail: the sweep at serve start and the first list's own step.
+            if id == "b" && b_starts.fetch_add(1, Ordering::SeqCst) < 2 {
+                return Err(std::io::ErrorKind::NotFound.into());
+            }
+            open(id)
+        }));
+        let end = two_server_session(Mode::H, launch, |mut host| async move {
+            host.ready().await;
+            assert_eq!(tool_names(&mut host).await, ["a__echo"]);
+            // The refresh sweep re-lists a (unchanged) and lists b.
+            tokio::time::sleep(downstream::REFRESH + Duration::from_secs(5)).await;
+            let notice = host.recv().await;
+            assert_eq!(
+                notice,
+                json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
+            );
+            assert_eq!(tool_names(&mut host).await, ["a__echo", "b__echo"]);
+        })
+        .await;
         assert_eq!(end, SessionEnd::Eof);
     }
 

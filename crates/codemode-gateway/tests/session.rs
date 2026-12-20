@@ -770,10 +770,17 @@ async fn resume_404_rows() {
 
 // ------------------------------------------------------------------ S4/S5 rows added after the first pass
 
-/// An H Host session over the session fake, with the learn entry registered.
-async fn host(steps: Vec<Step>) -> (Session, Fake) {
+/// An H Host session over the session fake, with the learn entry registered with `keepAlive`: the collection step at
+/// serve start (server-scale S5) lists on the link the steps start, and the link stays for the test's own requests.
+/// `steps` begins with the start; the collection's list answer is put right after it.
+async fn host(mut steps: Vec<Step>) -> (Session, Fake) {
+    steps.insert(3, rpc("tools-list"));
+    let mut file = json!({"version": 3, "servers": {"learn": common::http(LEARN_URL, Some(&[SEARCH, "microsoft_docs_fetch"]))}});
+    file["servers"]["learn"]["keepAlive"] = json!(true);
+    let config = common::select(&file.to_string(), None, None).unwrap();
+    let registration = Registration::from(config.registry(|_| None));
     let (connector, fake) = scripted(steps);
-    let session = harness::session(Mode::H, Rev::Modern, registration(), launch(connector)).await;
+    let session = harness::session(Mode::H, Rev::Modern, registration, launch(connector)).await;
     session.settled().await;
     (session, fake)
 }
@@ -830,7 +837,11 @@ async fn a_host_cancel_during_the_resume_wait_writes_no_get() {
             0,
             "no GET after the cancel"
         );
-        assert_eq!(fake.dials(), 4, "{cancel_at:?}");
+        assert_eq!(
+            fake.dials(),
+            5,
+            "{cancel_at:?}: the start's three, the collection step's list and the call"
+        );
         assert_eq!(h.sent()[1], 1);
         h.close().await;
     }

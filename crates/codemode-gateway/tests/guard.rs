@@ -1648,14 +1648,11 @@ async fn malformed_list_at_the_route_then_a_valid_list() {
                 json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32602, "message": "invalid arguments"}})
             );
         }
-        // Each link's one start is its background start with the session (p4-server-registry S7).
+        // Each link's one start is the collection sweep's at serve start; its listing is not recorded (server-scale S5).
         let n = ids.len() as u64;
-        let end = Instant::now() + Duration::from_secs(5);
-        while ds.synth_starts() < n {
-            assert!(Instant::now() < end, "the background start did not begin");
-            sleep(Duration::from_millis(10)).await;
-        }
-        ds.started().await;
+        tokio::time::timeout(Duration::from_secs(60), ds.swept())
+            .await
+            .expect("the first sweep ends");
         let c = ds.counters();
         assert_eq!(
             (
@@ -1682,7 +1679,8 @@ async fn malformed_list_at_the_route_then_a_valid_list() {
         assert_eq!(names, want, "{r}");
         assert_eq!(
             (ds.synth_starts(), c.tools_list.load(Ordering::Relaxed)),
-            (n, n)
+            (n, 0),
+            "the list answers from the catalog the sweep filled"
         );
         drop(input);
         // Downstream cleanup runs before a serve task that did not end cleanly within 3 s fails the test.

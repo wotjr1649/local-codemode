@@ -129,13 +129,18 @@ async fn a_call_ends_at_the_forty_second_deadline() {
     let r = h.call("synth__after41", json!({})).await;
     assert_eq!(started.elapsed(), Duration::from_secs(40));
     assert!(is_state(&r, "Timeout", Some("outcome_unknown")), "{r}");
-    // The late reply at 41 s is discarded; the connection stays usable and nothing was sent again.
+    // The late reply at 41 s is discarded; the connection stays usable and nothing was sent again (the collection
+    // step's listing is not recorded).
     assert_eq!(h.sent(), [0, 3, 1], "one call each, one cancel, no retry");
     assert_eq!(
         h.call("synth__echo", json!({"a": 1})).await["result"]["content"][0]["text"],
         "done"
     );
-    assert_eq!(h.starts(), 1);
+    assert_eq!(
+        h.starts(),
+        2,
+        "the collection step's start, then the one the first call made"
+    );
     h.close().await;
 }
 
@@ -164,6 +169,7 @@ async fn receive_cap_and_metadata_changed() {
         .await;
         h.list().await;
         let lists = h.sent()[0];
+        let published = *h.ds.changes().borrow();
         let r = h.call(name, args.clone()).await;
         if code.is_empty() {
             assert_eq!(r["result"]["structuredContent"], args);
@@ -181,6 +187,13 @@ async fn receive_cap_and_metadata_changed() {
         sleep(Duration::from_millis(200)).await;
         assert_eq!(h.sent()[1..], [1, cancels], "{name}");
         assert_eq!(h.ds.closed(), None);
+        if name == "synth__notify" {
+            // The catalog drops the changed entry without a later request, which is what the Host is told of.
+            wait_for("the entry dropped", || {
+                h.ds.changes().borrow().to_owned() > published
+            })
+            .await;
+        }
         h.close().await;
     }
     synth.remove().await;
@@ -291,7 +304,8 @@ async fn host_input_cap_is_the_whole_work_line() {
     }
 }
 
-/// A peer that pages each tools/list walk: the page after cursor "p{n}" offers "p{n+1}" until `pages` pages.
+/// A peer that pages each tools/list walk: the page after cursor "p{n}" offers "p{n+1}" until `pages` pages; `echo`
+/// is on the last page only, so a definition of it pages through them all.
 fn paging_peer(pages: u64) -> codemode_gateway::downstream::Launch {
     scripted(move |m| {
         let n = m["params"]["cursor"]
@@ -300,7 +314,12 @@ fn paging_peer(pages: u64) -> codemode_gateway::downstream::Launch {
             .and_then(|c| c.parse::<u64>().ok())
             .unwrap_or(0)
             + 1;
-        let mut result = json!({"tools": [{"name": "echo", "inputSchema": {"type": "object"}}]});
+        let name = if n < pages {
+            format!("pad{n}")
+        } else {
+            "echo".to_owned()
+        };
+        let mut result = json!({"tools": [{"name": name, "inputSchema": {"type": "object"}}]});
         if n < pages {
             result["nextCursor"] = json!(format!("p{n}"));
         }
@@ -308,32 +327,14 @@ fn paging_peer(pages: u64) -> codemode_gateway::downstream::Launch {
     })
 }
 
-fn items(r: &Value) -> usize {
-    r["result"]["structuredContent"]["items"]
-        .as_array()
-        .unwrap_or_else(|| panic!("{r}"))
-        .len()
-}
-
 #[tokio::test]
 async fn thirty_two_downstream_messages_per_request_cold_and_warm() {
-    let search = json!({"query": "echo"});
-    // The legacy negotiation (server/discover, initialize, notifications/initialized) belongs to the link's background
-    // start, charged to no request (p4-server-registry S7): it is sent, but the first request has its whole 32.
-    let mut cold = session(
-        Mode::G,
-        Rev::Legacy,
-        registration(&["echo"]),
-        paging_peer(29),
-    )
-    .await;
-    cold.settled().await;
-    assert_eq!(cold.all_sent(), 3);
-    assert_eq!(items(&cold.call("search_tools", search.clone()).await), 1);
-    assert_eq!((cold.sent()[0], cold.all_sent()), (29, 32));
-    cold.close().await;
-    // 32 pages are within the budget cold and warm; 33 are over it cold and warm. The 33rd message is never sent.
-    for (pages, fits) in [(32, true), (33, false)] {
+    let definition = json!({"server_id": "synth", "tool_id": "echo"});
+    // The collection sweep at serve start is not recorded and stops its link (server-scale S5); the legacy negotiation
+    // (server/discover, initialize, notifications/initialized) of each link start is charged to no request
+    // (p4-server-registry S7): it is sent, but a request has its whole 32. A definition pages until it finds its tool:
+    // 32 pages are within the budget cold and warm; 33 are over it cold and warm, and the 33rd message is never sent.
+    for (pages, fits) in [(29, true), (32, true), (33, false)] {
         let mut s = session(
             Mode::G,
             Rev::Legacy,
@@ -342,14 +343,23 @@ async fn thirty_two_downstream_messages_per_request_cold_and_warm() {
         )
         .await;
         s.settled().await;
+        assert_eq!(
+            s.all_sent(),
+            3,
+            "{pages} pages: the collection step's listing is not recorded"
+        );
         for request in 1..=2 {
-            let r = s.call("search_tools", search.clone()).await;
+            let r = s.call("get_tool_definition", definition.clone()).await;
             if fits {
-                assert_eq!(items(&r), 1);
+                assert_eq!(r["result"]["structuredContent"]["tool_id"], "echo", "{r}");
             } else {
                 assert!(is_state(&r, "ResourceLimitExceeded", None), "{r}");
             }
-            assert_eq!(s.all_sent(), 3 + 32 * request, "{pages} pages");
+            assert_eq!(
+                (s.sent()[0], s.all_sent()),
+                (pages.min(32) * request, 6 + pages.min(32) * request),
+                "{pages} pages, request {request}: the request's link started cold once, then stayed warm"
+            );
         }
         s.close().await;
     }

@@ -288,7 +288,7 @@
           "protocolVersion": "2025-11-25",
           "capabilities": {
             "tools": {
-              "listChanged": false
+              "listChanged": true
             }
           },
           "serverInfo": {
@@ -456,11 +456,11 @@
     ],
     "no_response": [],
     "downstream_sends": {
-      "tools/list": 1,
+      "tools/list": 0,
       "tools/call": 5,
       "notifications/cancelled": 0
     },
-    "synth_starts": 2,
+    "synth_starts": 3,
     "record": {
       "host_revision": "2025-11-25",
       "synth_revision": "2026-07-28",

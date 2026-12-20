@@ -155,7 +155,7 @@
           "protocolVersion": "2025-11-25",
           "capabilities": {
             "tools": {
-              "listChanged": false
+              "listChanged": true
             }
           },
           "serverInfo": {
@@ -352,7 +352,7 @@
       "tools/call": 8,
       "notifications/cancelled": 0
     },
-    "synth_starts": 1,
+    "synth_starts": 2,
     "record": {
       "host_revision": "2025-11-25",
       "synth_revision": "2026-07-28",

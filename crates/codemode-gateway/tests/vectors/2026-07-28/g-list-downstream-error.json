@@ -1,6 +1,6 @@
 {
   "name": "g-list-downstream-error",
-  "purpose": "G list with 2026-07-28 hints; a successful search, then a downstream JSON-RPC error on the same route (no stale fallback), which leaves synth out and names it in the fixed line, and on definition lookup, a DownstreamError result without call_state.",
+  "purpose": "G list with 2026-07-28 hints; a search served from the catalog the collection step at serve start filled; a definition lookup reads the live listing on the link it starts again, and the next one meets a downstream JSON-RPC error: a DownstreamError result without call_state (the catalog is not consulted).",
   "host_revision": "2026-07-28",
   "synth": {
     "kind": "scripted",
@@ -62,16 +62,6 @@
               "code": -32603,
               "message": "SYNTH-CANARY-RPC",
               "data": "SYNTH-CANARY-RPC"
-            }
-          }
-        ],
-        [
-          {
-            "jsonrpc": "2.0",
-            "id": "$id",
-            "error": {
-              "code": -32000,
-              "message": "SYNTH-CANARY-RPC"
             }
           }
         ]
@@ -136,9 +126,10 @@
         "id": 3,
         "method": "tools/call",
         "params": {
-          "name": "search_tools",
+          "name": "get_tool_definition",
           "arguments": {
-            "query": "echo"
+            "server_id": "synth",
+            "tool_id": "echo"
           },
           "_meta": {
             "io.modelcontextprotocol/protocolVersion": "2026-07-28",
@@ -272,16 +263,22 @@
         "jsonrpc": "2.0",
         "id": 3,
         "result": {
-          "resultType": "complete",
           "content": [
             {
-              "type": "text",
-              "text": "{\"items\":[]}\nserver synth unavailable: DownstreamError"
+              "text": "{\"description\":\"Echo.\",\"input_schema\":{\"type\":\"object\"},\"server_id\":\"synth\",\"tool_id\":\"echo\",\"ts\":\"/**\\n * Echo.\\n */\\ntype Input = {};\"}",
+              "type": "text"
             }
           ],
           "isError": false,
+          "resultType": "complete",
           "structuredContent": {
-            "items": []
+            "description": "Echo.",
+            "input_schema": {
+              "type": "object"
+            },
+            "server_id": "synth",
+            "tool_id": "echo",
+            "ts": "/**\n * Echo.\n */\ntype Input = {};"
           }
         }
       },
@@ -310,11 +307,11 @@
     ],
     "no_response": [],
     "downstream_sends": {
-      "tools/list": 3,
+      "tools/list": 2,
       "tools/call": 0,
       "notifications/cancelled": 0
     },
-    "synth_starts": 1,
+    "synth_starts": 2,
     "record": {
       "host_revision": "2026-07-28",
       "synth_revision": "2025-11-25",

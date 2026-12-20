@@ -22,7 +22,7 @@ use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 
 use crate::broker::{Decision, Principal, Registration, Target, decide};
 use crate::downstream::{
-    Downstream, Fate, KILL_WAIT, ReadFate, ReaderFate, RequestScope, SendError, WriterFate,
+    Downstream, Fate, KILL_WAIT, ReadFate, ReaderFate, RequestScope, Restart, SendError, WriterFate,
 };
 use crate::guard::{
     Binding, EndCause, HostWatch, Ordered, RESPONSE_CAP, Receipt, RequestBudget, Trip,
@@ -38,6 +38,9 @@ pub const CORE_EXE: &str = "codemode.exe";
 pub const RELAY_VERSION: u64 = 2;
 /// One relay frame, and each direction's total per run (R2).
 pub const MAX_FRAME: usize = 1024 * 1024 + 64 * 1024;
+/// server-scale S7: the `run` frame: code and input (bounded by the 1 MiB request input) and the largest announcement
+/// a valid settings file yields (under 400 KiB).
+pub const MAX_RUN_FRAME: usize = 1024 * 1024 + 576 * 1024;
 pub const MAX_TOTAL: u64 = 3 * 1024 * 1024;
 /// R8: preparation from T0 (`cancel{deadline}` when no `started`), execution from `started` and the backstop
 /// (10 + 20 + 5 + 5 + 1 s).
@@ -495,7 +498,7 @@ pub struct Env {
 
 /// R3, S8, S16: the explicit `allow` pairs in server-ID order, one `*` pair for each server whose `allow` is omitted,
 /// then the two reserved pairs; fixed before the core starts, with no listing, start or send. The registry limits
-/// (S1) keep it within the core's 64 pairs.
+/// (S1) keep it within the core's 4,098 pairs (server-scale S7).
 pub fn announced(registration: &Registration) -> Vec<(String, String)> {
     let mut pairs = registration.pairs();
     for server in registration.registry().servers() {
@@ -507,6 +510,19 @@ pub fn announced(registration: &Registration) -> Vec<(String, String)> {
         pairs.push((RESERVED_ID.to_owned(), tool.to_owned()));
     }
     pairs
+}
+
+/// The `run` frame (R3): the code, the announcement and the input, if any.
+fn run_request(registration: &Registration, code: String, input: Option<Value>) -> Value {
+    let announced: Vec<Value> = announced(registration)
+        .into_iter()
+        .map(|(s, t)| json!({"server_id": s, "tool_id": t}))
+        .collect();
+    let mut run = json!({"type": "run", "relay_version": RELAY_VERSION, "code": code, "announced": announced});
+    if let Some(input) = input {
+        run["input"] = input;
+    }
+    run
 }
 
 fn gateway(code: Code, modern: bool) -> CallToolResult {
@@ -870,6 +886,9 @@ struct Alt {
     owner: Arc<RequestBudget>,
     /// The connections this call's discovery listed on; empty for a tool call.
     binding: Binding,
+    /// server-scale S4: the `restarted` key the prepared result carries, spent with its first byte and given back if
+    /// the result is replaced or never written.
+    restart: Option<Restart>,
 }
 
 impl Alt {
@@ -1200,7 +1219,12 @@ impl Out {
                 return;
             }
             let len = bytes.len() as u64;
-            if len.saturating_sub(4) > MAX_FRAME as u64 || s.sent + len > MAX_TOTAL {
+            let cap = if kind == Kind::Run {
+                MAX_RUN_FRAME
+            } else {
+                MAX_FRAME
+            };
+            if len.saturating_sub(4) > cap as u64 || s.sent + len > MAX_TOTAL {
                 self.violate_held(s);
             } else {
                 s.sent += len;
@@ -1540,6 +1564,10 @@ impl Out {
                 }
                 Poll::Ready(Ok(n)) if n > 0 => {
                     *off += n;
+                    // server-scale S4: the prepared result is delivered from its first byte on.
+                    if let Some(restart) = frame.alt.as_ref().and_then(|a| a.restart.as_ref()) {
+                        restart.delivered();
+                    }
                     let whole = *off == frame.bytes.len();
                     match frame.kind {
                         Kind::Run => {
@@ -2005,10 +2033,12 @@ fn tool_outcome(
         Err(e) => {
             let state = e.call_state();
             let limit = result::send_limit(&e, scope);
-            (
-                json!({"status": state, "error": body(result::send_code(&e), limit)}),
-                state,
-            )
+            // server-scale S3: the IPC's closed error set has no Busy; a capacity refusal is ServerUnavailable here.
+            let code = match e {
+                SendError::Busy => Code::ServerUnavailable,
+                _ => result::send_code(&e),
+            };
+            (json!({"status": state, "error": body(code, limit)}), state)
         }
     }
 }
@@ -2077,6 +2107,8 @@ thread_local! {
 /// call's future so that every end of the call, abandonment included, settles its ledger entry (R6).
 struct Open {
     call_id: u64,
+    /// The server it names: a `restarted` key its result took is spent only by that result's delivery (S4).
+    server: String,
     tool: bool,
     entry: Value,
     lists: u64,
@@ -2098,6 +2130,7 @@ impl Open {
         let tool = server_id != RESERVED_ID;
         Self {
             call_id,
+            server: server_id.to_owned(),
             tool,
             entry: json!({
                 "route": if tool { "tool" } else { "discovery" },
@@ -2250,17 +2283,7 @@ pub async fn run(
         Some(ticket) => env.downstream.begin_for(t0 + BACKSTOP, *ticket),
         None => env.downstream.begin(t0 + BACKSTOP),
     };
-    let run_frame = {
-        let announced: Vec<Value> = announced(&env.registration)
-            .into_iter()
-            .map(|(s, t)| json!({"server_id": s, "tool_id": t}))
-            .collect();
-        let mut run = json!({"type": "run", "relay_version": RELAY_VERSION, "code": code, "announced": announced});
-        if let Some(input) = input {
-            run["input"] = input;
-        }
-        run
-    };
+    let run_frame = run_request(&env.registration, code, input);
     if ctl.order.set(scope.owner().order.clone()).is_err()
         || ctl.owner.set(scope.owner().clone()).is_err()
     {
@@ -2435,6 +2458,10 @@ pub async fn run(
                     } else {
                         outcome
                     };
+                    // A key the outcome no longer carries goes back to its link when this handle drops.
+                    let restart = scope.take_restart(&open.server).filter(|_| {
+                        outcome["result"]["_meta"].get(crate::result::RESTARTED_KEY).is_some()
+                    });
                     // Taken for every call, so that each discovery is bound to the connections it listed on alone.
                     let binding = scope.binding();
                     let alt = replaceable(&outcome).then(|| Alt {
@@ -2442,6 +2469,7 @@ pub async fn run(
                         tool: open.tool,
                         owner: scope.owner().clone(),
                         binding,
+                        restart,
                     });
                     open.settle(&env, state, &mut ledger);
                     to_core.send_replaceable(
@@ -3058,6 +3086,7 @@ mod tests {
                 tool,
                 owner: owner.clone(),
                 binding: Vec::new(),
+                restart: None,
             };
             let frame = alt.frame(crate::guard::Trip::MetadataChanged);
             let value: Value = serde_json::from_slice(&frame[4..]).unwrap();
@@ -3347,21 +3376,26 @@ mod tests {
         }
     }
 
-    /// S8, S16: the explicit pairs in server-ID order, then one `*` pair per server whose `allow` is omitted (whatever
-    /// it lists: the registration alone decides), then the two reserved pairs; within the core's 64 at the S1 limit.
-    #[test]
-    fn announce_uses_pairs_then_wildcards() {
-        use crate::settings::{Registry, ServerEntry, Transport};
-        let entry = |id: &str, allow: Option<&[String]>| ServerEntry {
+    /// A stdio entry `id` with `allow` as given (None: omitted).
+    fn entry(id: &str, allow: Option<&[String]>) -> crate::settings::ServerEntry {
+        crate::settings::ServerEntry {
             id: id.to_owned(),
-            transport: Transport::Stdio {
+            transport: crate::settings::Transport::Stdio {
                 command: id.to_owned(),
                 args: Vec::new(),
                 env: Vec::new(),
             },
             allow: allow.map(|a| a.iter().cloned().collect()),
             unresolved: false,
-        };
+            keep_alive: false,
+        }
+    }
+
+    /// S8, S16: the explicit pairs in server-ID order, then one `*` pair per server whose `allow` is omitted (whatever
+    /// it lists: the registration alone decides), then the two reserved pairs; within the core's 4,098 at the S1 limit.
+    #[test]
+    fn announce_uses_pairs_then_wildcards() {
+        use crate::settings::Registry;
         let names = |n: &[&str]| -> Vec<String> { n.iter().map(|s| (*s).to_owned()).collect() };
         let pair = |s: &str, t: &str| (s.to_owned(), t.to_owned());
         let registration = Registration::from(Registry::new(vec![
@@ -3383,15 +3417,38 @@ mod tests {
                 pair(RESERVED_ID, GET_TOOL_DEFINITION),
             ]
         );
-        // The most S1 admits: 62 entries over the effective set, so 64 with the reserved pairs.
-        let many: Vec<String> = (0..61).map(|i| format!("t{i:02}")).collect();
-        let full = Registration::from(Registry::new(vec![
-            entry("many", Some(&many)),
-            entry("wild", None),
-        ]));
-        let pairs = announced(&full);
-        assert_eq!(pairs.len(), 64);
-        assert_eq!(pairs[61], pair("wild", "*"));
+        // server-scale S7: the most S1 admits, 64 servers with 64 entries each, is 4,098 pairs with the reserved ones.
+        let pairs = announced(&largest());
+        assert_eq!(pairs.len(), 4098);
+        assert_eq!(pairs[4095].0, format!("{:0>32}", 63));
+    }
+
+    /// server-scale S1, S7: 64 servers with 32-byte IDs, each allowing 64 names that take 32 bytes once escaped: more
+    /// than any valid settings file of 64 KiB yields.
+    fn largest() -> Registration {
+        Registration::from(crate::settings::Registry::new(
+            (0..64)
+                .map(|s| {
+                    let names: Vec<String> = (0..64)
+                        .map(|t| format!("{}{t:02}", "\"".repeat(15)))
+                        .collect();
+                    entry(&format!("{s:0>32}"), Some(&names))
+                })
+                .collect(),
+        ))
+    }
+
+    /// server-scale S7: the `run` frame with 1 MiB of code and the largest announcement fits its cap, with room for the
+    /// JSON the input could add.
+    #[test]
+    fn the_largest_announcement_fits_the_run_frame() {
+        let frame = ToCore::wire(&run_request(&largest(), "a".repeat(1024 * 1024), None));
+        assert!(frame.len() - 4 <= MAX_RUN_FRAME, "{}", frame.len());
+        assert!(
+            frame.len() - 4 - 1024 * 1024 < 400 * 1024,
+            "the announcement stays under 400 KiB: {}",
+            frame.len()
+        );
     }
 
     #[test]
@@ -3655,6 +3712,25 @@ mod tests {
     }
 
     impl Recipient {
+        /// server-scale S5: the collection step at serve start listed once on its own connection, which it then
+        /// stopped; the counts start again from zero for what the test itself causes.
+        pub(super) fn after_collection(&self) {
+            assert_eq!(
+                self.lists.load(Ordering::SeqCst),
+                1,
+                "the collection step listed once"
+            );
+            for n in [
+                &self.calls,
+                &self.lists,
+                &self.discovers,
+                &self.initializes,
+                &self.cancels,
+            ] {
+                n.store(0, Ordering::SeqCst);
+            }
+        }
+
         /// Ends the injection side and observes the recipient task settle within a bound; a task that does not is
         /// aborted (cleanup) and the test fails. Call it after the downstream's shutdown.
         pub(super) async fn settled(self) {
@@ -3709,7 +3785,8 @@ mod tests {
         let lists = Arc::new(AtomicUsize::new(0));
         let cancels = Arc::new(AtomicUsize::new(0));
         let (inject, rx) = mpsc::channel::<String>(4);
-        let rx = Arc::new(Mutex::new(Some(rx)));
+        // Shared by the connections in turn: the collection step's at serve start, then the one a call starts.
+        let rx = Arc::new(tokio::sync::Mutex::new(rx));
         let task = Arc::new(Mutex::new(None));
         let kept = task.clone();
         let counted = calls.clone();
@@ -3719,7 +3796,7 @@ mod tests {
         let on_call = Arc::new(on_call);
         let launch = Launch::Pipes(Box::new(move |_: &str| {
             let (ours, theirs) = duplex(4 * 1024 * 1024);
-            let mut inject = rx.lock().unwrap().take().expect("one connection");
+            let inject = rx.clone();
             let (counted, on_call) = (counted.clone(), on_call.clone());
             let cancelled = cancels_seen.clone();
             let listed = lists_seen.clone();
@@ -3790,7 +3867,7 @@ mod tests {
                                 _ => vec![],
                             }
                         }
-                        Some(raw) = inject.recv() => vec![raw],
+                        Some(raw) = async { inject.lock().await.recv().await } => vec![raw],
                     };
                     for l in out {
                         assert!(l.len() <= RECIPIENT_LINE_MAX, "an oversized recipient line");
@@ -4050,6 +4127,24 @@ mod tests {
         assert_eq!(outcome["status"], json!(RESPONSE_RECEIVED), "G");
         assert!(outcome.get("result").is_some(), "G carries the result");
         assert!(outcome.get("error").is_none(), "G");
+        ds.shutdown().await;
+        probe.settled().await;
+    }
+
+    /// server-scale S4 (acceptance 5): the Worker path hands a run's script the `restarted` key a result carries.
+    #[tokio::test(start_paused = true)]
+    async fn a_run_receives_the_restarted_key() {
+        let (ds, probe) = downstream_with(Box::new(|m| vec![reply_for(m, 8)]));
+        let scope = ds.begin(Instant::now() + Duration::from_secs(5));
+        let mut r = CallToolResult::success(Vec::new());
+        r.meta = Some(serde_json::from_value(json!({crate::result::RESTARTED_KEY: true})).unwrap());
+        let (outcome, state) = tool_outcome(Ok(CallToolResponse::Complete(r)), &scope);
+        assert_eq!(state, RESPONSE_RECEIVED);
+        assert_eq!(
+            outcome["result"]["_meta"],
+            json!({crate::result::RESTARTED_KEY: true})
+        );
+        drop(scope);
         ds.shutdown().await;
         probe.settled().await;
     }
@@ -4618,6 +4713,7 @@ mod relay_order {
             tool: true,
             owner: owner.clone(),
             binding: Vec::new(),
+            restart: None,
         }
     }
 
@@ -4703,7 +4799,8 @@ mod relay_order {
                 call_id: 0,
                 tool,
                 owner: w.owner.clone(),
-                binding: vec![Arc::downgrade(&lost)],
+                binding: vec![crate::guard::BindingEntry::Live(Arc::downgrade(&lost))],
+                restart: None,
             };
             let expected = if replaced {
                 alt.frame(crate::guard::Trip::Unavailable)
@@ -4762,6 +4859,7 @@ mod relay_order {
                     tool,
                     owner: scope.owner().clone(),
                     binding: binding.clone(),
+                    restart: None,
                 };
                 let expected = if replaced {
                     alt.frame(crate::guard::Trip::Unavailable)
@@ -5625,6 +5723,35 @@ mod relay_order {
         assert!(a.bytes().ends_with(&cancel), "only the cancel follows");
         to_core.close();
         ended(&out, &a, task).await;
+    }
+
+    /// server-scale S7: a `run` frame exactly at its own cap is handed off; one byte over is refused as a violation, and
+    /// nothing of it is written.
+    #[tokio::test(start_paused = true)]
+    async fn a_run_frame_over_its_cap_is_refused_and_one_at_the_cap_is_not() {
+        let run = |body: usize| {
+            let mut frame = (body as u32).to_be_bytes().to_vec();
+            frame.resize(4 + body, b' ');
+            frame
+        };
+        let (out, a, task) = rig();
+        a.open();
+        out.enqueue(Kind::Run, run(MAX_RUN_FRAME));
+        let probe = a.clone();
+        until("the run frame at its cap", move || {
+            probe.len() == 4 + MAX_RUN_FRAME
+        })
+        .await;
+        assert!(!out.violation());
+        ToCore { out: out.clone() }.close();
+        ended(&out, &a, task).await;
+        let (out, a, task) = rig();
+        a.open();
+        out.enqueue(Kind::Run, run(MAX_RUN_FRAME + 1));
+        assert!(out.violation());
+        ToCore { out: out.clone() }.close();
+        ended(&out, &a, task).await;
+        assert_eq!(a.len(), 0, "no byte of the refused run frame");
     }
 
     // ------------------------------------------------ invalid inputs by phase (O-F2, O-F3), the consumer held
@@ -9016,13 +9143,9 @@ mod relay_order {
                         let (ds, probe) = downstream_with(Box::new(|m| vec![reply_for(m, 4)]));
                         let ds = Arc::new(ds);
                         // No warm-up: the Host guard must attach before any scope begins, and the call prepares and
-                        // starts the one connection itself. A search lists only an open link (S7): for it the link
-                        // starts first, in the background as at serve start.
+                        // starts the one connection itself. A search reads the cold catalog (server-scale S6) and so
+                        // has a result without any send.
                         let host = host_side(&ds, exact).await;
-                        if !tool {
-                            ds.start_all();
-                            ds.started().await;
-                        }
                         let log: Log = Arc::default();
                         let stdout: Arc<Mutex<Option<DuplexStream>>> = Arc::default();
                         let input = Adapter::default();
@@ -9104,7 +9227,10 @@ mod relay_order {
                             "{label}"
                         );
                         assert_eq!(entry["tool_sends"], u64::from(tool), "{label}");
-                        assert_eq!(entry["metadata_sends"], u64::from(!tool), "{label}");
+                        assert_eq!(
+                            entry["metadata_sends"], 0,
+                            "{label}: a search sends nothing"
+                        );
                         if tool {
                             assert_eq!(entry["downstream_state"], RESPONSE_RECEIVED, "{label}");
                             assert!(*had_reply, "{label}: the receipt holds the reply");
@@ -10338,6 +10464,11 @@ mod relay_order {
                 "arguments": arguments})
         }
 
+        /// The downstream requests this route's call sends: a search reads the catalog only (server-scale S6).
+        fn sends(self) -> usize {
+            usize::from(self != Route::Search)
+        }
+
         /// The recipient's own count of this route's downstream requests.
         fn recipient(self, probe: &Recipient) -> usize {
             if self.discovery() {
@@ -10475,7 +10606,7 @@ mod relay_order {
         assert_eq!(entry["tool_id"], tool_id, "{label}");
         assert_eq!(
             entry["metadata_sends"],
-            u64::from(route.discovery()),
+            u64::from(route == Route::Definition),
             "{label}"
         );
         assert_eq!(
@@ -10559,6 +10690,8 @@ mod relay_order {
         let script = async {
             let mut host = host;
             host.ready().await;
+            ds.swept().await;
+            probe.after_collection();
             let run_id = host.start_call("run_code", json!({"code": "1+1"})).await;
             // The run's own start control and its T0: the original bound is measured from them.
             let registered = gateway.clone();
@@ -10604,8 +10737,8 @@ mod relay_order {
             );
             assert_eq!(
                 route.recipient(&probe),
-                1,
-                "{label}: the recipient's one request"
+                route.sends(),
+                "{label}: the recipient's one request, none for a search"
             );
             // The recipient's own view of the negotiation: the generation the Gateway actually chose.
             let negotiated = (
@@ -10614,7 +10747,11 @@ mod relay_order {
             );
             assert_eq!(
                 negotiated,
-                if down_modern { (1, 0) } else { (1, 1) },
+                match (route.sends(), down_modern) {
+                    (0, _) => (0, 0),
+                    (_, true) => (1, 0),
+                    _ => (1, 1),
+                },
                 "{label}: the negotiated peer generation"
             );
             let before = ledger_seen();
@@ -10675,7 +10812,7 @@ mod relay_order {
             );
             assert_eq!(
                 route.recipient(&probe),
-                1,
+                route.sends(),
                 "{label}: nothing was sent after the stop"
             );
             assert_eq!(
@@ -12276,6 +12413,8 @@ mod relay_order {
                     )
                     .await;
             }
+            ds.swept().await;
+            probe.after_collection();
             let mut params = json!({
                 "name": "synth__echo", "arguments": {"message": "synthetic"}});
             if !legacy {

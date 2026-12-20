@@ -456,8 +456,8 @@ fn schema_violations_are_refused() {
             "unknown member in $.repositories.*",
         ),
         // limits over the global scope with one repository's
-        (many(9, None), "value out of range at $.servers"),
-        (many(1, Some(63)), "value out of range at $.servers"),
+        (many(65, None), "value out of range at $.servers"),
+        (many(1, Some(65)), "value out of range at $.servers.*.allow"),
     ];
     for (text, reason) in &rows {
         let r = t.refusal(text.as_bytes());
@@ -465,23 +465,23 @@ fn schema_violations_are_refused() {
         assert_eq!(r.detail.as_deref(), Some(*reason), "{text}");
         assert!(!r.line().to_lowercase().contains("canary"), "{text}");
     }
-    // The boundaries that pass: an ID of exactly 32 characters, 8 servers, 62 announced entries.
+    // The boundaries that pass: an ID of exactly 32 characters, 64 servers, 64 allow entries on each of them.
     for text in [
         entry(json!({"transport": "stdio", "command": "srv"}))
             .replace("\"s\"", &format!("\"{}\"", "a".repeat(32))),
-        many(8, None),
-        many(1, Some(62)),
-        many(2, Some(31)),
+        many(64, None),
+        many(1, Some(64)),
+        many(64, Some(64)),
     ] {
         loaded(t.load(text.as_bytes()));
     }
-    // A repository's servers count with the global ones: 5 + 4 is over the limit.
+    // A repository's servers count with the global ones: 40 + 25 is over the limit.
     let mut text =
         json!({"version": 3, "servers": {}, "repositories": {r"C:\work\app": {"servers": {}}}});
-    for i in 0..5 {
+    for i in 0..40 {
         text["servers"][format!("g{i}")] = json!({"transport": "stdio", "command": "srv"});
     }
-    for i in 0..4 {
+    for i in 0..25 {
         text["repositories"][r"C:\work\app"]["servers"][format!("r{i}")] =
             json!({"transport": "stdio", "command": "srv"});
     }

@@ -675,20 +675,12 @@ async fn run_case(
         Some("child-membership-fails") => Arc::new(UncontainedJob),
         Some(c) => panic!("condition {c}"),
     };
-    // Links whose background start the serve task begins (p4-server-registry S7): none without a Job.
-    let startable = registration
-        .registry()
-        .servers()
-        .iter()
-        .filter(|s| s.allow.as_ref().is_none_or(|a| !a.is_empty()))
-        .count() as u64;
     let ds = Arc::new(Downstream::new(
         registration.clone(),
         principal,
         job,
         launch,
     ));
-    let startable = if ds.job_in_place() { startable } else { 0 };
     let job_result = if ds.job_in_place() {
         JobResult::Ok
     } else {
@@ -705,11 +697,10 @@ async fn run_case(
         gateway.serve(guard)
     });
     let mut problems = Vec::new();
-    // The first Host message follows the end of that background start (README section 3), so no search races it.
-    if !(until(|| ds.synth_starts() >= startable).await
-        && timeout(WAIT, ds.started()).await.is_ok())
-    {
-        problems.push(format!("the background start did not end within {WAIT:?}"));
+    // The first Host message follows the end of the first collection sweep (README section 3, server-scale S5), so
+    // no search races it.
+    if timeout(WAIT, ds.swept()).await.is_err() {
+        problems.push(format!("the first sweep did not end within {WAIT:?}"));
     }
 
     for step in v["host"].as_array().unwrap() {

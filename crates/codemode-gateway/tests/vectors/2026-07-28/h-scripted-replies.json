@@ -1201,11 +1201,11 @@
     ],
     "no_response": [],
     "downstream_sends": {
-      "tools/list": 1,
+      "tools/list": 0,
       "tools/call": 12,
       "notifications/cancelled": 2
     },
-    "synth_starts": 1,
+    "synth_starts": 2,
     "record": {
       "host_revision": "2026-07-28",
       "synth_revision": "2026-07-28",

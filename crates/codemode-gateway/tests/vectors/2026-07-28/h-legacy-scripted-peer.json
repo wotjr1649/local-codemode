@@ -1,6 +1,6 @@
 {
   "name": "h-legacy-scripted-peer",
-  "purpose": "Legacy scripted peer: a downstream JSON-RPC error behind an H tools/list leaves the server out (an empty list); a legacy wrapped task reply is UnsupportedFeature with no follow-up.",
+  "purpose": "Legacy scripted peer: a downstream JSON-RPC error on the collection step at serve start and again on the first H tools/list's own step leaves the server out (an empty list, also on the next list from the catalog); a legacy wrapped task reply is UnsupportedFeature with no follow-up.",
   "host_revision": "2026-07-28",
   "synth": {
     "kind": "scripted",
@@ -195,11 +195,11 @@
     ],
     "no_response": [],
     "downstream_sends": {
-      "tools/list": 2,
+      "tools/list": 1,
       "tools/call": 1,
       "notifications/cancelled": 0
     },
-    "synth_starts": 1,
+    "synth_starts": 3,
     "record": {
       "host_revision": "2026-07-28",
       "synth_revision": "2025-11-25",

@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use codemode_gateway::broker::{Decision, Principal, Registration, Target, decide};
+use codemode_gateway::downstream::START_BOUND;
 use codemode_gateway::guard::{REQUEST_MESSAGES, SessionEnd, Violation};
 use codemode_gateway::record::{
     HostCategory, JobResult, Record, Revision, read as read_record, write_at,
@@ -64,9 +65,11 @@ impl Root {
         t
     }
     /// A version 3 file in `mode` with no record that registers synth (this layout's copy, by its absolute path)
-    /// with `allow` (None: omitted, every tool synth lists).
+    /// with `allow` (None: omitted, every tool synth lists). synth is `keepAlive`: the collection sweep at serve
+    /// start (server-scale S5) leaves its link open, so these grant and route rows see one link per session, as
+    /// they did with the background start; the stop after a collection step is the downstream and tools tests'.
     fn policy(&self, mode: &str, allow: Option<&[&str]>) -> Value {
-        let mut synth = json!({"transport": "stdio", "command": self.0.synth()});
+        let mut synth = json!({"transport": "stdio", "command": self.0.synth(), "keepAlive": true});
         if let Some(allow) = allow {
             synth["allow"] = json!(allow);
         }
@@ -297,6 +300,7 @@ async fn registration_is_the_grant() {
         let probe = seen.clone();
         h_session(&cfg, rev, seen, |mut w| async move {
             w.ready().await;
+            settled().await;
             assert!(w.names().await.is_empty());
             assert!(denied_h(
                 &w.call("synth__echo", json!({"message": "found"})).await
@@ -318,6 +322,7 @@ async fn registration_is_the_grant() {
         let probe = seen.clone();
         h_session(&cfg, rev, seen, |mut w| async move {
             w.ready().await;
+            settled().await;
             let list = w.list().await;
             let tools = list["result"]["tools"].as_array().unwrap();
             let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
@@ -352,6 +357,7 @@ async fn registration_is_the_grant() {
     let probe = seen.clone();
     h_session(&cfg, Rev::Modern, seen, |mut w| async move {
         w.ready().await;
+        settled().await;
         assert_eq!(
             w.names().await,
             ["synth__echo", "synth__fail", "synth__slow"]
@@ -609,10 +615,11 @@ async fn profile_modes() {
                         let names = w.names().await;
                         if mode == Mode::G {
                             assert_eq!(names, ["search_tools", "get_tool_definition", "run_code"]);
-                            // The link started with the session (p4-server-registry S7); the G list sends nothing.
+                            // The collection sweep started the link and listed once (server-scale S5); the G list
+                            // sends nothing.
                             assert_eq!(
                                 (probe.starts(), probe.lists()),
-                                (1, 0),
+                                (1, 1),
                                 "a list sends nothing"
                             );
                             let found = w.call("search_tools", json!({"query": "o"})).await;
@@ -711,8 +718,10 @@ async fn profile_modes() {
                     )
                     .await;
                     assert!(end == SessionEnd::Eof, "disposition of the initialize");
+                    // The collection sweep at serve start lists once whatever the Host's identity
+                    // (server-scale S5).
                     assert!(
-                        (probe.lists(), probe.calls().len(), peers.starts()) == (0, 0, 0),
+                        (probe.lists(), probe.calls().len(), peers.starts()) == (1, 0, 0),
                         "an initialize lists, calls and starts nothing"
                     );
                 }
@@ -994,7 +1003,8 @@ async fn discovery() {
                 w.names().await,
                 ["search_tools", "get_tool_definition", "run_code"]
             );
-            assert_eq!((probe.starts(), probe.lists()), (1, 0));
+            // The collection sweep's start and list (server-scale S5); the G list sends nothing.
+            assert_eq!((probe.starts(), probe.lists()), (1, 1));
             let negotiation = probe.total();
             // Every miss is the same denial and sends nothing: a tool nobody granted, one that does not exist, another
             // server, and a decision for a tool synth could never list.
@@ -1048,7 +1058,8 @@ async fn discovery() {
                 "no other start, no message"
             );
 
-            // The allowed operations: one list page each, and never a tool call.
+            // The allowed operations: a search reads the catalog the collection step filled (server-scale S5) and
+            // sends nothing, a definition fetches one list page, and neither calls a tool.
             let found = w.call("search_tools", json!({"query": "ECHO"})).await;
             let items = structured(&found)["items"].as_array().unwrap().clone();
             assert_eq!(items.len(), 1);
@@ -1060,7 +1071,7 @@ async fn discovery() {
             assert_eq!((probe.starts(), probe.lists()), (1, 1));
             let none = w.call("search_tools", json!({"query": "zzzz"})).await;
             assert_eq!(structured(&none)["items"], json!([]));
-            assert_eq!(probe.lists(), 2);
+            assert_eq!(probe.lists(), 1);
             let def = w
                 .call(
                     "get_tool_definition",
@@ -1076,15 +1087,14 @@ async fn discovery() {
                 def["input_schema"] == json!({"type": "object"}),
                 "unchanged"
             );
-            assert_eq!(probe.lists(), 3);
-            // A canonical cursor is valid syntax. Its range is judged against the freshly matched set, so one
-            // list page is fetched first and the answer is still InvalidRequest. The malformed cursors above
-            // stopped before any fetch.
+            assert_eq!(probe.lists(), 2);
+            // A canonical cursor is valid syntax. Its range is judged against the matched set from the catalog,
+            // so the answer is still InvalidRequest and nothing is fetched.
             let r = w
                 .call("search_tools", json!({"query": "o", "cursor": "20"}))
                 .await;
             assert_eq!(gateway_error(&r).0, "InvalidRequest");
-            assert_eq!((probe.starts(), probe.lists()), (1, 4));
+            assert_eq!((probe.starts(), probe.lists()), (1, 2));
             // A denial after the start still sends nothing.
             let r = w
                 .call(
@@ -1093,7 +1103,7 @@ async fn discovery() {
                 )
                 .await;
             assert_eq!(gateway_error(&r).0, "AuthorizationDenied");
-            assert_eq!((probe.starts(), probe.lists()), (1, 4));
+            assert_eq!((probe.starts(), probe.lists()), (1, 2));
             assert!(probe.calls().is_empty(), "discovery never calls a tool");
         })
         .await;
@@ -1244,21 +1254,23 @@ async fn search_definition_and_h_across_servers() {
             CoreLaunch::unavailable(),
             |mut w| async move {
                 w.ready().await;
-                settled().await;
+                // The first sweep ends once epsilon's start has passed its bound and gamma's step has failed.
+                tokio::time::sleep(START_BOUND + Duration::from_secs(5)).await;
                 let r = w.call("search_tools", json!({"query": "o"})).await;
                 assert!(ok_h(&r), "{rev:?}: a search with servers left out is a result");
-                let want = found(&[
+                let mut want = found(&[
                     ("alpha", "echo"),
                     ("alpha", "slow"),
                     ("beta", "echo"),
                     ("beta", "fail"),
                     ("beta", "slow"),
                 ]);
+                want["incomplete"] = json!(true);
                 assert_eq!(r["result"]["structuredContent"], want, "{rev:?}");
                 assert_eq!(
                     r["result"]["content"][0]["text"],
                     format!(
-                        "{want}\nserver epsilon unavailable: ServerUnavailable\nserver gamma unavailable: DownstreamError"
+                        "{want}\nserver epsilon unavailable: Timeout\nserver gamma unavailable: DownstreamError"
                     ),
                     "{rev:?}: one fixed line per server left out, in ID order"
                 );
@@ -1379,15 +1391,17 @@ async fn search_definition_and_h_across_servers() {
     }
 }
 
-/// p4-server-registry S8 (review R1): inside one run, a link lost outside a listing leaves only its own server out of
-/// the run's later discoveries. a's call result reaches the core, then a's output ends (its exit) with no listing in
-/// progress; the same run's search returns b's hit with the fixed line for a (not a whole-result ServerUnavailable), a
-/// definition of b is b's own, and one of a is a's own ServerUnavailable. Nothing more reaches a and a is not started
-/// again in the run.
+/// p4-server-registry S8 (review R1), with server-scale S5: inside one run, a link lost outside a listing leaves only
+/// its own server out of the run's later live discoveries. a's call result reaches the core, then a's output ends (its
+/// exit) with no listing in progress; the same run's search still answers from both catalog entries (an exit does not
+/// close a for the process), a definition of b is b's own, and one of a is a's own ServerUnavailable. Nothing more
+/// reaches a and a is not started again in the run.
 #[tokio::test(start_paused = true)]
 async fn a_link_lost_outside_a_listing_leaves_only_its_server_out_in_the_run() {
     let t = Root::new("lost-outside");
-    let entry = json!({"transport": "stdio", "command": t.0.synth(), "allow": ["echo"]});
+    // keepAlive: the collection sweep's connection stays the one the test's SynthCtl drives.
+    let entry =
+        json!({"transport": "stdio", "command": t.0.synth(), "allow": ["echo"], "keepAlive": true});
     let cfg = t
         .load(&json!({"version": 3, "mode": "G", "record": false,
             "servers": {"a": entry.clone(), "b": entry}}))
@@ -1424,15 +1438,17 @@ async fn a_link_lost_outside_a_listing_leaves_only_its_server_out_in_the_run() {
                 let found = core
                     .call(1, "__codemode__", "search_tools", json!({"query": "echo"}))
                     .await;
-                let want = json!({"items": [{"server_id": "b", "tool_id": "echo",
-                    "description": "Returns the arguments as JSON text and as structuredContent."}]});
+                // An exit does not close a for the process: its catalog entry keeps answering until a refresh
+                // (server-scale S5), and the search sends nothing.
+                let echo = "Returns the arguments as JSON text and as structuredContent.";
+                let want = json!({"items": [{"server_id": "a", "tool_id": "echo", "description": echo},
+                    {"server_id": "b", "tool_id": "echo", "description": echo}]});
                 assert_eq!(
                     found,
                     json!({"status": "response_received", "result": {
-                        "content": [{"type": "text",
-                            "text": format!("{want}\nserver a unavailable: ServerUnavailable")}],
+                        "content": [{"type": "text", "text": want.to_string()}],
                         "isError": false, "structuredContent": want}}),
-                    "{rev:?}: b's hit and a's fixed line"
+                    "{rev:?}: both entries from the catalog"
                 );
                 let def = |server: &str| json!({"server_id": server, "tool_id": "echo"});
                 let b = core
@@ -1456,10 +1472,10 @@ async fn a_link_lost_outside_a_listing_leaves_only_its_server_out_in_the_run() {
                 );
                 assert_eq!(
                     (probes[0].lists(), probes[0].calls().len(), probes[0].starts()),
-                    (0, 1, 1),
-                    "{rev:?}: nothing more reached a and a was not started again"
+                    (1, 1, 1),
+                    "{rev:?}: past the collection step's list nothing more reached a and a was not started again"
                 );
-                assert_eq!(probes[1].lists(), 2, "{rev:?}: b listed for the search and the definition");
+                assert_eq!(probes[1].lists(), 2, "{rev:?}: b listed for the collection step and the definition");
                 let calls: Vec<Value> = (0..4).map(|i| call_entry(i, "response_received")).collect();
                 core.result(completed(json!(0), json!([]), json!(calls))).await;
                 let answer = w.recv().await;
@@ -1503,6 +1519,7 @@ async fn bounded_effects() {
 |mut w| async move {
                     // Every Host revision is initialized first; the legacy one cannot start a run before.
                     w.ready().await;
+                    settled().await;
                     let run_id = w.start_call("run_code", json!({"code": "1+1"})).await;
                     let mut core = peers.next().await;
                     core.open().await;
@@ -1525,8 +1542,8 @@ async fn bounded_effects() {
                         states.push(status);
                     }
                     // The recipient's own view fixes the arithmetic. The scripted legacy recipient's negotiation
-                    // (one discover, one initialize and one initialized) belongs to the link's background start,
-                    // charged to no request (p4-server-registry S7). A call needs its own message and one held back
+                    // (one discover, one initialize and one initialized) and its one list belong to the collection
+                    // sweep at serve start, charged to no request (server-scale S5). A call needs its own message and one held back
                     // for its cancellation, so the last one sent leaves exactly that one message unspent.
                     assert_eq!(probe.handshake(), 3, "the negotiation messages");
                     let k = states
@@ -1582,8 +1599,9 @@ async fn bounded_effects() {
                     // The recipient saw exactly the sent calls and, with its cancellation message, never more
                     // than the cap.
                     assert_eq!(probe.calls().len(), k);
-                    assert_eq!(probe.total(), probe.handshake() + k);
-                    assert!(probe.total() - probe.handshake() <= REQUEST_MESSAGES as usize);
+                    assert_eq!(probe.lists(), 1, "the collection step's list");
+                    assert_eq!(probe.total(), probe.handshake() + 1 + k);
+                    assert!(probe.total() - probe.handshake() - 1 <= REQUEST_MESSAGES as usize);
                     assert_eq!(probe.starts(), 1);
                     let ids: Vec<u64> = probe
                         .calls()
@@ -1612,20 +1630,20 @@ fn left_out_list(r: &Value) -> bool {
     r.get("error").is_none() && r["result"]["tools"] == json!([])
 }
 
-/// A G search whose one server is unavailable: no hits, and the fixed line naming the server and its code after the
-/// JSON text (p4-server-registry S8).
+/// A G search whose one server is unavailable: no hits, the incomplete mark and the fixed line naming the server and
+/// its code after the JSON text (p4-server-registry S8, server-scale S6).
 fn left_out_search(r: &Value, code: &str) -> bool {
     ok_h(r)
-        && r["result"]["structuredContent"] == json!({"items": []})
+        && r["result"]["structuredContent"] == json!({"incomplete": true, "items": []})
         && r["result"]["content"][0]["text"]
-            == format!("{{\"items\":[]}}\nserver synth unavailable: {code}")
+            == format!("{{\"incomplete\":true,\"items\":[]}}\nserver synth unavailable: {code}")
 }
 
-/// The relayed result of a search whose one server is left out under `code` (p4-server-registry S8).
+/// The relayed result of a search whose one server is left out under `code` (p4-server-registry S8, server-scale S6).
 fn left_out_relayed(code: &str) -> Value {
     json!({"content": [{"type": "text",
-        "text": format!("{{\"items\":[]}}\nserver synth unavailable: {code}")}],
-        "isError": false, "structuredContent": {"items": []}})
+        "text": format!("{{\"incomplete\":true,\"items\":[]}}\nserver synth unavailable: {code}")}],
+        "isError": false, "structuredContent": {"incomplete": true, "items": []}})
 }
 
 /// One G run over the scripted recipient whose only relayed call is the given one. Returns the core's outcome for
@@ -1678,6 +1696,7 @@ async fn relay_one_peer(
         core,
         |mut w| async move {
             w.ready().await;
+            settled().await;
             w.start_call("run_code", json!({"code": "1+1"})).await;
             let mut core = peers.next().await;
             core.open().await;
@@ -1847,11 +1866,10 @@ async fn controls_f4_g_tool_receipt_survives_a_change_or_limit_before_delivery()
 /// B2-F5. A list page whose reply was never delivered because the connection closed is a discovery failure
 /// (ServerUnavailable or Timeout), not the tool-only UnsupportedFeature, whether the page lost is the only one or
 /// the second of two. The second case is the earlier-page control: page one's accepted reply must not stand in for
-/// the lost page. Covers H tools/list, G search_tools and the relayed reserved discovery. A close accepted while the
-/// listing builds its result leaves the server out under that code (p4-server-registry S8: counted in H, named in a
-/// search); only a close accepted after the listing was built, which one page written together with its closing
-/// request allows, fails the request with that code. Expected on the current draft: UnsupportedFeature wherever a
-/// reply was accepted earlier in the request.
+/// the lost page. The collection step at serve start meets the close (server-scale S5); the recipient's closing
+/// request closes the link for the process, so H tools/list, G search_tools and the relayed reserved discovery each
+/// leave the server out under that class (p4-server-registry S8: counted in H, named in a search), and none of them
+/// sends anything.
 #[tokio::test(start_paused = true)]
 async fn controls_f5_lost_list_page_is_a_discovery_failure() {
     let t = Root::new("f5");
@@ -1862,18 +1880,13 @@ async fn controls_f5_lost_list_page_is_a_discovery_failure() {
         for after in [After::ClosureAfterList, After::SecondPageLost] {
             // The recipient's own count of list requests: the first page, and for the second variant its next page.
             let pages = if after == After::SecondPageLost { 2 } else { 1 };
-            // A lost second page is never answered, so its close always falls inside the listing.
-            let may_fail = after == After::ClosureAfterList;
             let seen = Arc::new(Seen::default());
             let probe = seen.clone();
             h_session_after(&h, rev, seen, after, |mut w| async move {
                 w.ready().await;
+                settled().await;
                 let r = w.list().await;
-                if !left_out_list(&r) {
-                    assert!(may_fail, "an H list leaves the server out");
-                    let code = rpc_code(&r).expect("a Gateway list error");
-                    assert!(discovery_codes.contains(&code), "an H list failure");
-                }
+                assert!(left_out_list(&r), "an H list leaves the server out");
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 assert_eq!(probe.lists(), pages, "the pages the recipient saw");
             })
@@ -1894,31 +1907,20 @@ async fn controls_f5_lost_list_page_is_a_discovery_failure() {
                 CoreLaunch::unavailable(),
                 |mut w| async move {
                     w.ready().await;
+                    settled().await;
                     let r = w.call("search_tools", json!({"query": "o"})).await;
-                    let left = discovery_codes
+                    let code = discovery_codes
                         .iter()
-                        .find(|code| left_out_search(&r, code));
-                    let outcome = match left {
-                        Some(code) => (true, (*code).to_owned()),
-                        None => {
-                            assert!(may_fail, "a G search leaves the server out");
-                            let (code, state) = gateway_error(&r);
-                            assert!(
-                                discovery_codes.contains(&code.as_str()),
-                                "a G search failure"
-                            );
-                            assert_eq!(state, None, "discovery carries no call_state");
-                            (false, code)
-                        }
-                    };
+                        .find(|code| left_out_search(&r, code))
+                        .expect("a G search leaves the server out");
                     tokio::time::sleep(Duration::from_secs(1)).await;
                     assert_eq!(probe.lists(), pages, "the pages the recipient saw");
-                    *keep.lock().unwrap() = Some(outcome);
+                    *keep.lock().unwrap() = Some((*code).to_owned());
                 },
             )
             .await;
             assert_eq!(end, SessionEnd::Eof);
-            let (left_out, public_code) = public.lock().unwrap().take().expect("the public code");
+            let public_code = public.lock().unwrap().take().expect("the public code");
 
             // The reserved relay route: the same discovery outcome in the relay's wrapper, with the Gateway's own
             // ledger.
@@ -1935,27 +1937,15 @@ async fn controls_f5_lost_list_page_is_a_discovery_failure() {
             .await;
             assert_eq!(outcome["status"], "response_received");
             assert!(outcome.get("error").is_none(), "no top-level error");
-            let result = &outcome["result"];
-            if left_out {
-                assert_eq!(
-                    result,
-                    &left_out_relayed(&public_code),
-                    "the server left out under the public route's code"
-                );
-            } else {
-                assert_eq!(result["isError"], true);
-                assert_eq!(
-                    result["_meta"],
-                    json!({codemode_gateway::result::ORIGIN_KEY: "gateway"})
-                );
-                let body = &result["structuredContent"]["codemode"];
-                assert_eq!(body["error"], json!(public_code), "the public route's code");
-                assert!(body.get("call_state").is_none(), "no tool call_state");
-            }
+            assert_eq!(
+                outcome["result"],
+                left_out_relayed(&public_code),
+                "the server left out under the public route's code"
+            );
             assert_eq!(probe.lists(), pages, "the pages the recipient saw");
             let entry = &codemode(&answer)["run"]["calls"][0];
             assert_eq!(entry["route"], "discovery");
-            assert_eq!(entry["metadata_sends"], json!(pages));
+            assert_eq!(entry["metadata_sends"], 0);
             assert_eq!(entry["tool_sends"], 0);
             assert!(entry.get("downstream_state").is_none());
         }
@@ -2012,6 +2002,7 @@ async fn controls_rr1_f7_h_tool_receipt_and_next_call_by_event() {
                         CoreLaunch::unavailable(),
                         |mut w| async move {
                             w.ready().await;
+                            settled().await;
                             let args = json!({"message": "synthetic"});
                             let r = w.call("synth__echo", args.clone()).await;
                             assert_eq!(
@@ -2104,15 +2095,13 @@ async fn controls_rr1_f7_g_relay_receipt_and_ledger_by_event() {
     }
 }
 
-/// RR1-F7, a discovery whose connection closed with the reply behind it, on every route (H list, public G
-/// search_tools, relayed discovery), both Host revisions and peer revisions: historical rows. With
-/// one page the recipient writes the page and its closing request together, so the page may have been published
-/// before the closure was accepted and the first discovery may succeed (R6); with the second page lost it cannot.
-/// What holds either way: the discovery that joined the closing connection leaves the closed server out under the
-/// transport-loss class when the close falls inside its listing (p4-server-registry S8), which a lost second page
-/// always does, and otherwise (one page only) succeeds or fails with that class and no call_state; a later list or
-/// search leaves the closed server out, the recipient saw exactly the pages the scenario has (no retry), no second
-/// start, and the relay's ledger records the pages. The causal order cells are the controls_rr2_f7_* tests.
+/// RR1-F7, a listing whose connection closed with the reply behind it, on every route (H list, public G
+/// search_tools, relayed discovery), both Host revisions and peer revisions: historical rows, now met by the
+/// collection step at serve start (server-scale S5), since a search and an H list read the catalog. The recipient's
+/// closing request is a violation that closes the link for the process, so whatever the step stored, every later
+/// list or search leaves the closed server out under the transport-loss class (p4-server-registry S8) with no
+/// call_state; the recipient saw exactly the pages the scenario has (no retry), no second start, and the relay's
+/// ledger records no metadata send. The causal order cells are the controls_rr2_f7_* tests.
 #[tokio::test(start_paused = true)]
 async fn controls_rr1_f7_lost_discovery_is_stable_on_every_route() {
     let t = Root::new("rr1-f7-lost");
@@ -2121,7 +2110,6 @@ async fn controls_rr1_f7_lost_discovery_is_stable_on_every_route() {
             for down in [Down::V2025, Down::V2026] {
                 for after in [After::ClosureAfterList, After::SecondPageLost] {
                     let pages = if after == After::SecondPageLost { 2 } else { 1 };
-                    let may_succeed = after == After::ClosureAfterList;
                     let cell = format!("{label} host={rev:?} peer={down:?} pages={pages}");
 
                     let seen = Arc::new(Seen::default());
@@ -2136,24 +2124,10 @@ async fn controls_rr1_f7_lost_discovery_is_stable_on_every_route() {
                         CoreLaunch::unavailable(),
                         |mut w| async move {
                             w.ready().await;
+                            settled().await;
                             for round in 0..2 {
                                 let r = w.list().await;
-                                if left_out_list(&r) {
-                                    continue;
-                                }
-                                // Only the first list of one page can be published before the close is accepted, or
-                                // be built before it and fail.
-                                assert!(
-                                    round == 0 && may_succeed,
-                                    "{tag} H list {round}: left out"
-                                );
-                                if r.get("error").is_some() {
-                                    let code = rpc_code(&r).expect("a Gateway list error");
-                                    assert!(
-                                        F7_DISCOVERY_CODES.contains(&code),
-                                        "{tag} H list {round}"
-                                    );
-                                }
+                                assert!(left_out_list(&r), "{tag} H list {round}: left out");
                             }
                             tokio::time::sleep(Duration::from_secs(1)).await;
                             assert_eq!(probe.lists(), pages, "{tag}: no retry, no later page");
@@ -2175,30 +2149,15 @@ async fn controls_rr1_f7_lost_discovery_is_stable_on_every_route() {
                         CoreLaunch::unavailable(),
                         |mut w| async move {
                             w.ready().await;
+                            settled().await;
                             for round in 0..2 {
                                 let r = w.call("search_tools", json!({"query": "o"})).await;
-                                // The first search names the closed server under the transport-loss class; a later
-                                // one finds it closed.
-                                let codes: &[&str] = if round == 0 {
-                                    &F7_DISCOVERY_CODES
-                                } else {
-                                    &["ServerUnavailable"]
-                                };
-                                if codes.iter().any(|code| left_out_search(&r, code)) {
-                                    continue;
-                                }
                                 assert!(
-                                    round == 0 && may_succeed,
+                                    F7_DISCOVERY_CODES
+                                        .iter()
+                                        .any(|code| left_out_search(&r, code)),
                                     "{tag} G {round}: left out and named"
                                 );
-                                if !ok_h(&r) {
-                                    let (code, state) = gateway_error(&r);
-                                    assert!(
-                                        F7_DISCOVERY_CODES.contains(&code.as_str()),
-                                        "{tag} G {round}"
-                                    );
-                                    assert_eq!(state, None, "{tag}: no call_state");
-                                }
                             }
                             tokio::time::sleep(Duration::from_secs(1)).await;
                             assert_eq!(probe.lists(), pages, "{tag}: no retry, no later page");
@@ -2221,24 +2180,16 @@ async fn controls_rr1_f7_lost_discovery_is_stable_on_every_route() {
                     )
                     .await;
                     assert_eq!(outcome["status"], "response_received", "{cell}");
-                    let left_out = F7_DISCOVERY_CODES
-                        .iter()
-                        .any(|code| outcome["result"] == left_out_relayed(code));
-                    if !left_out {
-                        assert!(
-                            may_succeed,
-                            "{cell}: a lost second page leaves the server out"
-                        );
-                        let body = &outcome["result"]["structuredContent"]["codemode"];
-                        if let Some(code) = body["error"].as_str() {
-                            assert!(F7_DISCOVERY_CODES.contains(&code), "{cell}: relayed");
-                            assert!(body.get("call_state").is_none(), "{cell}");
-                        }
-                    }
+                    assert!(
+                        F7_DISCOVERY_CODES
+                            .iter()
+                            .any(|code| outcome["result"] == left_out_relayed(code)),
+                        "{cell}: the closed server is left out"
+                    );
                     assert_eq!(probe.lists(), pages, "{cell}: the relay's recipient count");
                     let entry = &codemode(&answer)["run"]["calls"][0];
                     assert_eq!(entry["route"], "discovery", "{cell}");
-                    assert_eq!(entry["metadata_sends"], json!(pages), "{cell}");
+                    assert_eq!(entry["metadata_sends"], 0, "{cell}");
                     assert_eq!(entry["tool_sends"], 0, "{cell}");
                     assert!(entry.get("downstream_state").is_none(), "{cell}");
                 }
@@ -2268,8 +2219,8 @@ async fn controls_rr1_f7_lost_discovery_is_stable_on_every_route() {
 //    tools/call with a complete result carrying the reserved origin key (After::OriginReply: ProtocolError, received
 //    state kept) or a tools/list with a JSON-RPC error (After::ListRpcError: DownstreamError). The failed frame is
 //    prepared and held, then a later change, close or cap is accepted (Cause::FailedThen*) at the zero-byte and
-//    first-byte holds. A lost second page (Cause::Lost) stays the separate control for a failure on a binding that
-//    is already closed, where no later event can be accepted.
+//    first-byte holds. A lost list page now meets the collection step at serve start (server-scale S5); its
+//    controls are controls_f5_* and controls_rr1_f7_lost_*.
 //  - A tools change or a close AFTER the closed latch: the guard no longer reads the connection, so no event can be
 //    accepted and nothing can be ordered. The only reachable order after a close is the one tested here.
 //  - Physical pipe offsets, EOF and process exit are B4 obligations; every observation here is of a test-owned
@@ -2335,9 +2286,6 @@ enum Cause {
     Close,
     /// Inert notifications that push the active scope past its receive cap (a G run's scope only).
     Cap,
-    /// Nothing is injected: the recipient's second discovery page is lost (it closes the connection instead), so the
-    /// discovery is already a classified failure when it is prepared. Discovery routes only.
-    Lost,
     /// A change, one more poll of the held frame (which decides the replacement), then the close.
     ChangeThenClose,
     /// A change, one more poll, then the cap.
@@ -2369,7 +2317,7 @@ impl Cause {
     fn closed(self) -> bool {
         matches!(
             self,
-            Cause::Close | Cause::ChangeThenClose | Cause::Lost | Cause::FailedThenClose
+            Cause::Close | Cause::ChangeThenClose | Cause::FailedThenClose
         )
     }
 
@@ -2379,17 +2327,6 @@ impl Cause {
             self,
             Cause::FailedThenChange | Cause::FailedThenClose | Cause::FailedThenCap
         )
-    }
-
-    /// The later cause as it meets a prepared success: a failing listing leaves its server out of a list or a search
-    /// (p4-server-registry S8), so the held frame is a success that the later cause replaces like any other (R6).
-    fn on_success(self) -> Cause {
-        match self {
-            Cause::FailedThenChange => Cause::Change,
-            Cause::FailedThenClose => Cause::Close,
-            Cause::FailedThenCap => Cause::Cap,
-            other => other,
-        }
     }
 
     /// The classified code that replaces a prepared success held at zero bytes (R6: the first classified failure
@@ -2402,7 +2339,6 @@ impl Cause {
         match self {
             // An already classified failure is classified before it is held: nothing replaces it.
             Cause::Nothing
-            | Cause::Lost
             | Cause::FailedThenChange
             | Cause::FailedThenClose
             | Cause::FailedThenCap => None,
@@ -2488,8 +2424,17 @@ impl HRoute {
         HRoute::Definition,
     ];
 
+    /// The routes that send downstream: a search and an H list read the catalog and hold no downstream binding
+    /// (server-scale S6), so no downstream event can be ordered against their reply.
+    const LIVE: [HRoute; 2] = [HRoute::Tool, HRoute::Definition];
+
     fn discovery(self) -> bool {
         self != HRoute::Tool
+    }
+
+    /// Read from the catalog, sending nothing (server-scale S6).
+    fn catalogued(self) -> bool {
+        matches!(self, HRoute::List | HRoute::Search)
     }
 
     fn config<'a>(self, h: &'a Configuration, g: &'a Configuration) -> &'a Configuration {
@@ -2535,16 +2480,6 @@ impl HRoute {
         }
     }
 
-    /// A discovery failure the Gateway classified, whatever its code: a Gateway JSON-RPC error for the list, a
-    /// Gateway-origin error result with no call state for search and definition.
-    fn failed(self, v: &Value) -> bool {
-        match self {
-            HRoute::Tool => false,
-            HRoute::List => rpc_code(v).is_some() && v.get("result").is_none(),
-            _ => gateway_pair(v).is_some_and(|(_, state)| state.is_none()),
-        }
-    }
-
     /// The classified replacement of a prepared success: the code, and for a tool the receipt it keeps.
     fn classified(self, v: &Value, code: &str) -> bool {
         match self {
@@ -2570,15 +2505,6 @@ impl HRoute {
             HRoute::List => left_out_list(v),
             HRoute::Search => left_out_search(v, "ServerUnavailable"),
             HRoute::Definition => gateway_pair(v) == Some(("ServerUnavailable".to_owned(), None)),
-        }
-    }
-
-    /// A list or a search that left its one server out (p4-server-registry S8), the search naming it under `code`.
-    fn left_out(self, v: &Value, code: &str) -> bool {
-        match self {
-            HRoute::List => left_out_list(v),
-            HRoute::Search => left_out_search(v, code),
-            _ => false,
         }
     }
 
@@ -2683,28 +2609,12 @@ async fn h_publication_cell(
         ctl.clone(),
     );
     let known = reference.clone();
-    // A lost second page fails the discovery before anything is held: the failure is classified at preparation, and
-    // the recipient has seen both pages. A prior failure is classified at preparation on a usable binding: one
-    // request, one receipt, then the later cause.
-    let lost = cause == Cause::Lost;
+    // A prior failure is classified at preparation on a usable binding: one request, one receipt, then the later
+    // cause. (A definition's peer answers the collection step at serve start the same way first.)
     let prior = cause.prior_failure();
-    // A failing listing leaves its server out of a list or a search (p4-server-registry S8): the held frame is that
-    // prepared success, which a later cause replaces before its first byte like any other (R6).
-    let listing = matches!(route, HRoute::List | HRoute::Search);
-    let replacement = if listing && prior {
-        cause.on_success()
-    } else {
-        cause
-    }
-    .replacement(route.discovery(), phase);
-    // After an exit a search leaves the restarting server out and a definition is the fresh request (below).
-    let restarted = route == HRoute::Search && cause.restarts();
+    let replacement = cause.replacement(route.discovery(), phase);
     let expected = route.initial_line(combo.rev);
-    let definition_line = HRoute::Definition.initial_line(combo.rev);
-    let sent0 = if lost { 2 } else { 1 };
-    let after = if lost {
-        After::SecondPageLost
-    } else if prior {
+    let after = if prior {
         route.initial_after()
     } else {
         After::Nothing
@@ -2720,6 +2630,9 @@ async fn h_publication_cell(
         |mut w| async move {
             let _release = Releasing(o.clone());
             w.ready().await;
+            settled().await;
+            // The collection step's list (server-scale S5) is not this request's receipt.
+            let base = route.recipient(&probe);
             o.arm(phase);
             let id = route.start(&mut w).await;
             observed("the prepared reply is held at the Host adapter", || {
@@ -2731,34 +2644,14 @@ async fn h_publication_cell(
             if let Some(r) = &known {
                 assert_eq!(&prepared, r, "{t}: the held frame is the prepared success");
             }
-            // A listing route's failure, prior or a lost page, is its server left out: that prepared success is the
-            // exact frame expected, and a fresh request answers it again (a definition after a search's restart).
-            let expected = if listing && (prior || lost) {
-                let code = if prior {
-                    route.initial_code()
-                } else {
-                    "ServerUnavailable"
-                };
-                assert!(
-                    route.left_out(&prepared, code),
-                    "{t}: the server is left out"
-                );
-                prepared.clone()
-            } else {
-                expected
-            };
-            let fresh_expected = if restarted {
-                definition_line
-            } else {
-                expected.clone()
-            };
+            let fresh_expected = expected.clone();
             assert_eq!(
-                route.recipient(&probe),
-                sent0,
+                route.recipient(&probe) - base,
+                1,
                 "{t}: the recipient's receipt"
             );
             match cause {
-                Cause::Nothing | Cause::Lost => {}
+                Cause::Nothing => {}
                 Cause::Change => accept_change(&c).await,
                 Cause::Close => observe_close(&c).await,
                 Cause::ChangeThenClose => {
@@ -2833,15 +2726,8 @@ async fn h_publication_cell(
                     "{t}: the classified replacement {code}"
                 ),
                 None => {
-                    if lost && !listing {
-                        // The first classified failure, whatever code the loss gave it, stands unchanged; the
-                        // reference of the route's first (zero-byte) cell is what the later holds must equal.
-                        assert!(
-                            route.failed(&got),
-                            "{t}: the classified failure of the lost discovery"
-                        );
-                    } else if prior || lost {
-                        // The exact initial failure, or the exact left-out result of a listing route, stands.
+                    if prior {
+                        // The exact initial failure stands.
                         assert_eq!(
                             without_id(&got),
                             expected,
@@ -2865,23 +2751,6 @@ async fn h_publication_cell(
             // nothing sent where the link closed for the process.
             let counted = route.recipient(&probe);
             let next = route.send(&mut w).await;
-            // A search never waits for a link that is not open (S7): after an exit it starts the link again in the
-            // background and leaves the server out with nothing sent; a definition then waits for that start and is the
-            // fresh request on the restarted link.
-            let next = if restarted {
-                assert!(
-                    route.refused(&next),
-                    "{t}: the fresh search leaves the restarting server out"
-                );
-                assert_eq!(
-                    route.recipient(&probe),
-                    counted,
-                    "{t}: nothing was sent for the fresh search"
-                );
-                HRoute::Definition.send(&mut w).await
-            } else {
-                next
-            };
             if cause.fresh_usable() {
                 if prior {
                     // The peer still answers as it did: the same failure, on its own request and receipt.
@@ -2949,7 +2818,7 @@ async fn controls_rr2_f7_host_publication_order_by_route() {
                     rev,
                     down,
                 };
-                for route in HRoute::ALL {
+                for route in HRoute::LIVE {
                     let mut reference = None;
                     for phase in PHASES {
                         for cause in H_CAUSES {
@@ -2968,40 +2837,23 @@ async fn controls_rr2_f7_host_publication_order_by_route() {
                     cells += 1;
                     // A call or discovery already classified as failed on a binding that is still usable, then a
                     // later change or close at the zero-byte and first-byte holds (its own reference): the exact
-                    // failure stands, with the original receipt and the connection's continuation. A failing listing
-                    // leaves its server out of a list or a search instead of failing the request (p4-server-registry
-                    // S8): that left-out result is held instead, replaced before its first byte and unchanged after.
+                    // failure stands, with the original receipt and the connection's continuation.
                     let mut prior = None;
-                    let listing = matches!(route, HRoute::List | HRoute::Search);
                     for phase in [Phase::Zero, Phase::First] {
                         for cause in [Cause::FailedThenChange, Cause::FailedThenClose] {
                             h_publication_cell(&combo, route, phase, cause, &mut prior).await;
                             cells += 1;
                         }
                     }
-                    // The discovery already settled when held (its own reference, from its zero-byte cell): every
-                    // hold keeps that very frame, the server left out of a list or a search (p4-server-registry S8).
-                    // A definition reads its server's listing only until the tool is found, so its one cell has the
-                    // tool only on the lost second page: the classified failure stands.
-                    if listing {
-                        let mut lost = None;
-                        for phase in PHASES {
-                            h_publication_cell(&combo, route, phase, Cause::Lost, &mut lost).await;
-                            cells += 1;
-                        }
-                    } else if route == HRoute::Definition {
-                        h_publication_cell(&combo, route, Phase::Zero, Cause::Lost, &mut None)
-                            .await;
-                        cells += 1;
-                    }
                 }
             }
         }
     }
-    // 2 Host revisions x 2 peer revisions x [4 routes x (4 phases x 3 causes + 1 chained) + 4 routes x 2 phases x 2
-    // causes after a prior failure + 2 listing routes x 4 phases of a lost second page + 1 definition cell of a lost
-    // second page] = 4 x (4 x 13 + 16 + 8 + 1) = 308.
-    assert_eq!(cells, 2 * 2 * (4 * 13 + 4 * 2 * 2 + 2 * 4 + 1));
+    // The H list and the search read the catalog (server-scale S6): no downstream event orders against their reply,
+    // and a lost list page is met by the collection step at serve start (controls_f5_*, controls_rr1_f7_lost_*).
+    // 2 Host revisions x 2 peer revisions x [2 live routes x (4 phases x 3 causes + 1 chained) + 2 live routes x 2
+    // phases x 2 causes after a prior failure] = 4 x (2 x 13 + 8) = 136.
+    assert_eq!(cells, 2 * 2 * (2 * 13 + 2 * 2 * 2));
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3035,6 +2887,8 @@ async fn h_host_event_cell(combo: &Combo<'_>, route: HRoute, phase: Phase, event
         |mut w| async move {
             let _release = Releasing(o.clone());
             w.ready().await;
+            settled().await;
+            let base = route.recipient(&probe);
             o.arm(phase);
             let id = route.start(&mut w).await;
             observed("the prepared reply is held at the Host adapter", || {
@@ -3083,7 +2937,9 @@ async fn h_host_event_cell(combo: &Combo<'_>, route: HRoute, phase: Phase, event
                     // The slot retired once: the next admission goes through and is answered.
                     let next = route.send(&mut w).await;
                     assert!(route.plain(&next), "{t}: the next admission");
-                    assert_eq!(route.recipient(&probe), 2, "{t}");
+                    // One receipt per request on a live route; the catalogued routes send nothing.
+                    let sent = if route.catalogued() { 0 } else { 2 };
+                    assert_eq!(route.recipient(&probe), base + sent, "{t}");
                 }
                 HostEvent::End => {
                     w.end_input().await;
@@ -3189,10 +3045,11 @@ async fn controls_f2_g_run_stop_revokes_a_partial_downstream_line() {
                 LABEL,
                 profile,
                 rev,
-                synth_after(seen, After::StallAfterHandshake),
+                synth_after(seen, After::StallAfterCollection),
                 core,
                 |mut w| async move {
                     w.ready().await;
+                    settled().await;
                     w.start_call("run_code", json!({"code": "1+1"})).await;
                     let mut core = peers.next().await;
                     core.open().await;
@@ -3381,6 +3238,7 @@ async fn argument_contract() {
         let inside = probe.clone();
         h_session(&cfg, rev, seen, |mut w| async move {
             w.ready().await;
+            settled().await;
             let mut sent = 0;
             // A missing arguments member and {} are separate positives for slow. A listed tool takes any object
             // and no arguments at all: arguments never take part in a permission (p4-server-registry S2), so the
@@ -3490,8 +3348,8 @@ async fn argument_contract() {
     }
 
     // A repeated decoded name anywhere in a Host message is a framing violation: the session ends at the envelope
-    // with no answer, before any decision, and no request reaches the recipient (its link started with the session,
-    // p4-server-registry S7). The first row is the same raw shape without a repeat, so only the repeat explains the
+    // with no answer, before any decision, and no request reaches the recipient (the collection sweep at serve start
+    // started and listed its link, server-scale S5). The first row is the same raw shape without a repeat, so only the repeat explains the
     // difference.
     let rows = [
         r#""name":"synth__echo","arguments":{"message":"found"}"#,
@@ -3508,6 +3366,7 @@ async fn argument_contract() {
             let probe = seen.clone();
             let end = h_session_end(&cfg, rev, seen, |mut w| async move {
                 w.ready().await;
+                settled().await;
                 let meta = if w.rev == Rev::Modern {
                     format!(r#""_meta":{},"#, w.meta())
                 } else {
@@ -3533,7 +3392,10 @@ async fn argument_contract() {
                     end == SessionEnd::Framing(Violation::Unparsable),
                     "row {i} ends the session at the envelope"
                 );
-                assert!(probe.total() == probe.handshake(), "row {i} reaches nobody");
+                assert!(
+                    probe.lists() == 1 && probe.total() == probe.handshake() + 1,
+                    "row {i} reaches nobody"
+                );
             } else {
                 assert!(end == SessionEnd::Eof, "control row ends cleanly");
                 assert!(
@@ -3562,6 +3424,7 @@ async fn argument_contract() {
             core,
             |mut w| async move {
                 w.ready().await;
+                settled().await;
                 w.start_call("run_code", json!({"code": "1+1"})).await;
                 let mut core = peers.next().await;
                 core.open().await;
@@ -3674,6 +3537,7 @@ async fn evidence_limits() {
                 CoreLaunch::unavailable(),
                 |mut w| async move {
                     w.ready().await;
+                    settled().await;
                     let ok = w.call("synth__echo", json!({"message": SHOWN})).await;
                     assert!(
                         ok_h(&ok) && ok["result"]["structuredContent"] == json!({"message": SHOWN}),
@@ -3749,7 +3613,8 @@ async fn evidence_limits() {
             records.push(record);
             if rev == Rev::Legacy {
                 // A malformed 2025-11-25 client identity is the guard's refusal before the SDK and any request (the
-                // link started with the session, p4-server-registry S7); its raw value is echoed nowhere.
+                // collection sweep at serve start started and listed the link, server-scale S5); its raw value is
+                // echoed nowhere.
                 let seen = Arc::new(Seen::default());
                 let probe = seen.clone();
                 let refusal: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
@@ -3777,8 +3642,9 @@ async fn evidence_limits() {
                     end == SessionEnd::Eof,
                     "peer: the refused initialize leaves the session to the Host's end"
                 );
+                // Only the collection sweep at serve start lists (server-scale S5).
                 assert!(
-                    probe.total() == probe.handshake(),
+                    probe.lists() == 1 && probe.total() == probe.handshake() + 1,
                     "peer: a refused initialize sends nothing"
                 );
                 let texts = std::mem::take(&mut *refusal.lock().unwrap());
@@ -4607,7 +4473,7 @@ fn secrets_stay_out_of_every_output() {
     let (r, _) = host.recv();
     assert!(
         r["id"] == json!(echo) && ok_h(&r),
-        "the server with a resolved reference works"
+        "the server with a resolved reference works: {r}"
     );
     let vault = host.begin(
         "tools/call",
@@ -4621,7 +4487,7 @@ fn secrets_stay_out_of_every_output() {
                     "ServerUnavailable".to_owned(),
                     Some("not_dispatched".to_owned())
                 ),
-        "the server with an unresolved reference is unavailable"
+        "the server with an unresolved reference is unavailable: {r}"
     );
     let (status, lines, stderr) = host.finish();
     assert!(status.success(), "the Gateway exited 0");
@@ -4864,6 +4730,7 @@ async fn evidence_limits_g() {
                     |mut w| async move {
                         let label = label_in;
                         w.ready().await;
+                        settled().await;
                         assert_eq!(
                             w.names().await,
                             ["search_tools", "get_tool_definition", "run_code"],
@@ -5164,7 +5031,7 @@ mod gateway {
             self.starts.load(Ordering::SeqCst)
         }
 
-        /// Lets a recipient stalled by [`After::StallAfterHandshake`] read on.
+        /// Lets a recipient stalled by [`After::StallAfterCollection`] read on.
         pub fn open_gate(&self) {
             self.gate.notify_one();
         }
@@ -5242,10 +5109,11 @@ mod gateway {
         ListChangedAfterInitialized,
         /// A request from the recipient (which closes the connection) right behind every tools/list answer.
         ClosureAfterList,
-        /// After the negotiation the recipient stops reading until the test opens its gate, and its pipe holds only
-        /// 2 KiB, so a larger line is handed off as a prefix and then blocks. If the input ends inside a line
+        /// After the negotiation and its answer to the collection step's tools/list (server-scale S5) the recipient
+        /// stops reading until the test opens its gate, and its pipe holds only 2 KiB, so a larger line is handed off
+        /// as a prefix and then blocks. If the input ends inside a line
         /// that is recorded and is no harness failure.
-        StallAfterHandshake,
+        StallAfterCollection,
         /// The first list page names a next page and lists only `fail` (never granted here), so `echo` would be on
         /// the next page only; the request for it is never answered. Instead the recipient sends a request of its
         /// own, which closes the connection.
@@ -5309,7 +5177,7 @@ mod gateway {
     ) -> Launch {
         Launch::Pipes(Box::new(move |_: &str| {
             seen.starts.fetch_add(1, Ordering::SeqCst);
-            let stall = after == After::StallAfterHandshake;
+            let stall = after == After::StallAfterCollection;
             let (ours, theirs) = duplex(if stall { 2048 } else { 4 * MIB });
             let seen = seen.clone();
             let task_ctl = ctl.clone();
@@ -5372,7 +5240,7 @@ mod gateway {
                         }
                         lines.push(m.clone());
                     }
-                    stalled = stall && m["method"] == "notifications/initialized";
+                    stalled = stall && m["method"] == "tools/list";
                     let id = m["id"].clone();
                     let modern = down == Down::V2026;
                     let result = |mut v: Value| {
@@ -7020,7 +6888,7 @@ mod ordered {
         Nothing,
         /// The reply to the first tools/call is held until released.
         FirstCall,
-        /// The reply to the first tools/list is held until released.
+        /// The reply to the first tools/list after the collection step's (server-scale S5) is held until released.
         FirstList,
     }
 
@@ -7034,6 +6902,8 @@ mod ordered {
         release: Notify,
         broken: AtomicBool,
         tasks: Mutex<Vec<JoinHandle<()>>>,
+        /// The tools/list requests seen on every connection: the first is the collection step's.
+        listed: AtomicU32,
     }
 
     fn recipient(hold: Hold) -> (Launch, Arc<Recipient>) {
@@ -7045,6 +6915,7 @@ mod ordered {
             release: Notify::new(),
             broken: AtomicBool::new(false),
             tasks: Mutex::default(),
+            listed: AtomicU32::new(0),
         });
         let shared = rec.clone();
         let launch = Launch::Pipes(Box::new(move |_: &str| {
@@ -7163,11 +7034,14 @@ mod ordered {
                 _ => None,
             };
             let Some(reply) = reply else { continue };
+            let after_collection =
+                m["method"] == "tools/list" && rec.listed.fetch_add(1, Ordering::SeqCst) == 1;
             let hold_now = !held_once
-                && matches!(
-                    (rec.hold, m["method"].as_str()),
-                    (Hold::FirstCall, Some("tools/call")) | (Hold::FirstList, Some("tools/list"))
-                );
+                && match (rec.hold, m["method"].as_str()) {
+                    (Hold::FirstCall, Some("tools/call")) => true,
+                    (Hold::FirstList, Some("tools/list")) => after_collection,
+                    _ => false,
+                };
             if hold_now {
                 held_once = true;
                 *rec.held.lock().unwrap() = Some(id);
@@ -7341,9 +7215,16 @@ mod ordered {
         async fn call(self, core: &mut CorePeer, id: u64) -> Row {
             match self {
                 First::Tool => core.call(id, "synth", "echo", echo_args()).await,
+                // A search reads the catalog and sends nothing (server-scale S6): the definition is the discovery
+                // that sends.
                 First::Discovery => {
-                    core.call(id, "__codemode__", "search_tools", json!({"query": "o"}))
-                        .await
+                    core.call(
+                        id,
+                        "__codemode__",
+                        "get_tool_definition",
+                        json!({"server_id": "synth", "tool_id": "echo"}),
+                    )
+                    .await
                 }
             }
         }
@@ -7352,7 +7233,8 @@ mod ordered {
         fn request(self, rec: &Recipient) -> Option<Value> {
             match self {
                 First::Tool => rec.calls().first().cloned(),
-                First::Discovery => rec.of("tools/list").first().cloned(),
+                // The first list is the collection step's (server-scale S5).
+                First::Discovery => rec.of("tools/list").get(1).cloned(),
             }
         }
 
@@ -7363,8 +7245,8 @@ mod ordered {
             match self {
                 First::Tool => tool_entry(rec, 0, 0, core_state),
                 First::Discovery => json!({"call_id": 0, "state": core_state, "route": "discovery",
-                    "server_id": "__codemode__", "tool_id": "search_tools",
-                    "metadata_sends": rec.lists(), "tool_sends": 0}),
+                    "server_id": "__codemode__", "tool_id": "get_tool_definition",
+                    "metadata_sends": rec.lists() - 1, "tool_sends": 0}),
             }
         }
     }
@@ -7413,28 +7295,33 @@ mod ordered {
                 );
             }
             First::Discovery => {
-                // Stated independently of the Gateway: only echo is authorized, its description is the
-                // recipient's own text, "o" matches it, and a page of one has no next cursor.
+                // Stated independently of the Gateway: echo's ids, and its description and input schema as the
+                // recipient wrote them.
+                let s = &result["structuredContent"];
                 need!(
-                    result["structuredContent"] == found(),
+                    (
+                        &s["server_id"],
+                        &s["tool_id"],
+                        &s["description"],
+                        &s["input_schema"]
+                    ) == (
+                        &json!("synth"),
+                        &json!("echo"),
+                        &json!("Returns the arguments as JSON text and as structuredContent."),
+                        &json!({"type": "object"})
+                    ),
                     "the discovery result is not the fixed authorized projection"
                 );
                 let text: Option<Value> = result["content"][0]["text"]
                     .as_str()
                     .and_then(|t| serde_json::from_str(t).ok());
                 need!(
-                    text == Some(found()),
+                    text.as_ref() == Some(s),
                     "the discovery text block differs from its structured content"
                 );
             }
         }
         Ok(())
-    }
-
-    /// The search for "o" over the one authorized tool of these policies.
-    fn found() -> Value {
-        json!({"items": [{"server_id": "synth", "tool_id": "echo",
-            "description": "Returns the arguments as JSON text and as structuredContent."}]})
     }
 
     /// The first result of a cell, for each kind of first call, as the receiving peer got it in the positive row.
@@ -7495,6 +7382,8 @@ mod ordered {
         let (g, r, refs) = (gate.clone(), rec.clone(), refs.clone());
         let policy = session_row(cfg, rev, recipient, core, |mut w| async move {
             w.ready().await;
+            // The collection sweep at serve start comes first (server-scale S5).
+            settled().await;
             w.start_call("run_code", json!({"code": "1+1"})).await;
             let mut core = cores.next().await?;
             core.hello().await?;
@@ -7614,6 +7503,8 @@ mod ordered {
             }
             let full = reference.as_ref().map(|b| 4 + b.len());
             w.ready().await;
+            // The collection sweep at serve start comes first (server-scale S5).
+            settled().await;
             w.start_call("run_code", json!({"code": "1+1"})).await;
             let mut core = cores.next().await?;
             core.hello().await?;
@@ -7789,6 +7680,8 @@ mod ordered {
                 .ok_or("premise: no reference result in this cell")?;
             let full = 4 + reference.len();
             w.ready().await;
+            // The collection sweep at serve start comes first (server-scale S5).
+            settled().await;
             w.start_call("run_code", json!({"code": "1+1"})).await;
             let mut core = cores.next().await?;
             core.hello().await?;
@@ -7934,6 +7827,8 @@ mod ordered {
         let (g, r) = (gate.clone(), rec.clone());
         let policy = session_row(cfg, rev, recipient, core, |mut w| async move {
             w.ready().await;
+            // The collection sweep at serve start comes first (server-scale S5).
+            settled().await;
             w.start_call("run_code", json!({"code": "1+1"})).await;
             let mut core = cores.next().await?;
             core.hello().await?;
@@ -8016,6 +7911,8 @@ mod ordered {
         let (f, r) = (first.clone(), rec.clone());
         let policy = session_row(cfg, rev, recipient, core, |mut w| async move {
             w.ready().await;
+            // The collection sweep at serve start comes first (server-scale S5).
+            settled().await;
             w.start_call("run_code", json!({"code": "1+1"})).await;
             let mut one = cores.next().await?;
             one.hello().await?;
@@ -8058,8 +7955,6 @@ mod ordered {
         task: Option<JoinHandle<Value>>,
         /// The run's own clock origin: no time passes between this and the task's first poll.
         t0: Instant,
-        /// The run's downstream, whose links nothing starts before the run's first call.
-        downstream: Arc<Downstream>,
     }
 
     impl Drop for Direct {
@@ -8098,7 +7993,7 @@ mod ordered {
                 recipient,
             ));
             let env = Env {
-                downstream: downstream.clone(),
+                downstream,
                 registration,
                 principal,
                 core: Arc::new(core),
@@ -8115,7 +8010,6 @@ mod ordered {
                 ctl,
                 task: Some(task),
                 t0,
-                downstream,
             }
         }
 
@@ -8466,16 +8360,17 @@ mod ordered {
     // and only then is the adapter released. A G run keeps one downstream scope for the whole run, so a receive-cap
     // trip is reachable here in an ACTIVE scope, which the H routes cannot reach from integration scope.
 
-    /// The relayed routes: the tool, and the two reserved discovery tools.
+    /// The relayed routes that send downstream: the tool and the reserved definition tool.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum RRoute {
         Tool,
-        Search,
         Definition,
     }
 
     impl RRoute {
-        const ALL: [RRoute; 3] = [RRoute::Tool, RRoute::Search, RRoute::Definition];
+        /// The relayed search reads the catalog and sends nothing (server-scale S6), so no downstream event or stop
+        /// orders against its result: the ordering cells cover the routes that send.
+        const LIVE: [RRoute; 2] = [RRoute::Tool, RRoute::Definition];
 
         fn discovery(self) -> bool {
             self != RRoute::Tool
@@ -8484,10 +8379,6 @@ mod ordered {
         async fn call(self, core: &mut CorePeer, id: u64) -> Row {
             match self {
                 RRoute::Tool => core.call(id, "synth", "echo", echo_args()).await,
-                RRoute::Search => {
-                    core.call(id, "__codemode__", "search_tools", json!({"query": "o"}))
-                        .await
-                }
                 RRoute::Definition => {
                     core.call(
                         id,
@@ -8513,7 +8404,6 @@ mod ordered {
         fn ids(self) -> (&'static str, &'static str) {
             match self {
                 RRoute::Tool => ("synth", "echo"),
-                RRoute::Search => ("__codemode__", "search_tools"),
                 RRoute::Definition => ("__codemode__", "get_tool_definition"),
             }
         }
@@ -8587,24 +8477,14 @@ mod ordered {
             self.outcome("not_dispatched", code, limit)
         }
 
-        /// The complete outcome of a later call on a binding closed for the process, with nothing sent: a search leaves
-        /// the server out and names it in its fixed line (p4-server-registry S8); the others are refused.
+        /// The complete outcome of a later call on a binding closed for the process, with nothing sent.
         fn unavailable_outcome(self) -> Value {
-            if self == RRoute::Search {
-                json!({"status": "response_received", "result": left_out_relayed("ServerUnavailable")})
-            } else {
-                self.refusal_outcome("ServerUnavailable")
-            }
+            self.refusal_outcome("ServerUnavailable")
         }
 
-        /// The complete outcome of a call the peer fails as it initially does: a search leaves the server out under
-        /// that code (p4-server-registry S8); the others are that classified failure.
+        /// The complete outcome of a call the peer fails as it initially does.
         fn initial_outcome(self) -> Value {
-            if self == RRoute::Search {
-                json!({"status": "response_received", "result": left_out_relayed(self.initial_code())})
-            } else {
-                self.classified_outcome(self.initial_code(), None)
-            }
+            self.classified_outcome(self.initial_code(), None)
         }
 
         /// The peer behavior that classifies this route's call as failed while the binding stays usable.
@@ -8634,7 +8514,6 @@ mod ordered {
             received
                 && match self {
                     RRoute::Tool => result["structuredContent"] == echo_args(),
-                    RRoute::Search => result["structuredContent"] == found(),
                     RRoute::Definition => result["structuredContent"]["tool_id"] == "echo",
                 }
         }
@@ -8803,34 +8682,23 @@ mod ordered {
         let (core, mut cores) = launch(vec![g1.clone(), g2.clone()]);
         let seen = Arc::new(Seen::default());
         let ctl = SynthCtl::new();
-        // A lost second page makes a discovery fail before anything is held: the recipient has seen both pages.
         // A prior failure is classified on a usable binding: one request, then the later cause.
-        let lost = cause == Cause::Lost;
-        let pages: u64 = if lost { 2 } else { 1 };
-        let after = if lost {
-            After::SecondPageLost
-        } else if cause.prior_failure() {
+        let after = if cause.prior_failure() {
             route.initial_after()
         } else {
             After::Nothing
         };
-        // A failing listing leaves its server out of a search (p4-server-registry S8): the held result is a prepared
-        // success, which a later cause replaces before its first byte like any other (R6).
-        let replacement = if route == RRoute::Search && cause.prior_failure() {
-            cause.on_success()
-        } else {
-            cause
-        }
-        .replacement(route.discovery(), phase);
+        let replacement = cause.replacement(route.discovery(), phase);
         let peer = synth_ctl_after(seen.clone(), after, down, ctl.clone());
         let (s, c, reference) = (seen.clone(), ctl.clone(), reference.clone());
         let (a, b) = (g1.clone(), g2.clone());
         let policy = session_row(cfg, rev, peer, core, |mut w| async move {
             w.ready().await;
-            // The link's startup answers belong to its background start, charged to no request (p4-server-registry
-            // S7): the run's scope reads only what the peer sends after them.
+            // The link's startup answers and the collection step's list belong to the collection sweep at serve start,
+            // charged to no request (server-scale S5): the run's scope reads only what the peer sends after them.
             settled().await;
             let startup = c.sent_bytes();
+            let base = route.recipient(&s);
             w.start_call("run_code", json!({"code": "1+1"})).await;
             let mut core = cores.next().await?;
             core.hello().await?;
@@ -8844,9 +8712,9 @@ mod ordered {
             core.started().await?;
             route.call(&mut core, 0).await?;
             hold_ack(&a, phase).await?;
-            let first_sends = if route.discovery() { pages } else { 1 };
+            let first_sends = 1;
             need!(
-                route.recipient(&s) as u64 == first_sends,
+                (route.recipient(&s) - base) as u64 == first_sends,
                 "the recipient's receipts of the first call"
             );
             // The receive bytes the arranged input made the scope read, by the peer's own count of every byte it
@@ -8855,9 +8723,6 @@ mod ordered {
             let mut observed = None;
             match cause {
                 Cause::Nothing => {}
-                Cause::Lost => {
-                    eventually("the lost page closed the binding", WITHIN, || c.closed()).await?
-                }
                 Cause::Change => relay_change(&c).await?,
                 Cause::Close => relay_close(&c).await?,
                 Cause::Cap => {
@@ -8920,19 +8785,6 @@ mod ordered {
                         "the result is not exactly the first classified failure"
                     );
                 }
-                None if lost => {
-                    // The lost page's close fell inside the listing: the server is left out of the search
-                    // (p4-server-registry S8).
-                    need!(
-                        first == frame(route.unavailable_outcome()),
-                        "the lost discovery did not leave its server out exactly"
-                    );
-                    let known = reference.lock().unwrap().clone();
-                    match known {
-                        None => *reference.lock().unwrap() = Some(body.clone()),
-                        Some(r) => need!(r == body, "the classified failure changed with the hold"),
-                    }
-                }
                 None if cause.prior_failure() => {
                     need!(
                         first == frame(route.initial_outcome()),
@@ -8949,7 +8801,7 @@ mod ordered {
                 }
             }
             need!(
-                route.recipient(&s) as u64 == first_sends,
+                (route.recipient(&s) - base) as u64 == first_sends,
                 "something was sent after the first result was held"
             );
             need!(
@@ -8986,7 +8838,7 @@ mod ordered {
                     "the second result is not exactly the original success of call 1"
                 );
                 need!(
-                    route.recipient(&s) as u64 == first_sends + 1,
+                    (route.recipient(&s) - base) as u64 == first_sends + 1,
                     "the second receipt"
                 );
             } else {
@@ -8997,9 +8849,8 @@ mod ordered {
                 } else {
                     "ResourceLimitExceeded"
                 };
-                // A closed binding is the lost server's alone (p4-server-registry S8): a later search in the same run
-                // leaves that server out as a fresh one does, whether the close fell inside the listing (a lost page)
-                // or after the first result was built; a change or a cap still refuses the scope's later calls.
+                // A closed binding is the lost server's alone (p4-server-registry S8); a change or a cap still refuses
+                // the scope's later calls.
                 let refused = if cause.closed() && !cause.changed() {
                     route.unavailable_outcome()
                 } else {
@@ -9010,7 +8861,7 @@ mod ordered {
                     "the second call in the same run was not refused exactly on its lost scope"
                 );
                 need!(
-                    route.recipient(&s) as u64 == first_sends,
+                    (route.recipient(&s) - base) as u64 == first_sends,
                     "something was sent after the scope lost its authority"
                 );
             }
@@ -9075,11 +8926,7 @@ mod ordered {
                 serde_json::from_slice(&b.frame(1).ok_or("the fresh result is missing")?)
                     .map_err(|_| "the fresh result is not JSON")?;
             let outcome3 = &third["outcome"];
-            // A search never waits for a link that is not open (S7): after an exit it starts the link again in the
-            // background and leaves the server out with nothing sent; a definition then waits for that start and is the
-            // fresh call on the restarted link.
-            let restarted = route == RRoute::Search && cause.restarts();
-            let usable = cause.fresh_usable() && !restarted;
+            let usable = cause.fresh_usable();
             let fresh_frame =
                 |outcome: Value| json!({"type": "tool_result", "call_id": 0, "outcome": outcome});
             if usable {
@@ -9094,8 +8941,15 @@ mod ordered {
                         route.plain(outcome3),
                         "a fresh run on the usable connection"
                     );
+                    // server-scale S4: after a connection that carried call 0 was replaced, the first result on
+                    // the new one carries the restart key.
+                    let mut want = plain_frame(0)?;
+                    if route == RRoute::Tool && cause.restarts() {
+                        want["outcome"]["result"]["_meta"]
+                            [codemode_gateway::result::RESTARTED_KEY] = json!(true);
+                    }
                     need!(
-                        third == plain_frame(0)?,
+                        third == want,
                         "the fresh result is not exactly the original success of call 0"
                     );
                 }
@@ -9110,50 +8964,12 @@ mod ordered {
                 );
                 need!(route.recipient(&s) == before, "nothing more was sent");
             }
-            let mut ledger = vec![if usable {
+            let ledger = vec![if usable {
                 route.entry(0, &state(outcome3), 1, route.kept("response_received"))
             } else {
                 route.entry(0, &state(outcome3), 0, route.kept("not_dispatched"))
             }];
-            let mut states = vec![call_entry(0, &state(outcome3))];
-            if restarted {
-                let definition = RRoute::Definition;
-                definition.call(&mut core2, 1).await?;
-                eventually("the definition's result is out", WITHIN, || {
-                    b.tags().0.len() == 3
-                })
-                .await?;
-                sound_gate(&b).await?;
-                let fourth: Value =
-                    serde_json::from_slice(&b.frame(2).ok_or("the definition result is missing")?)
-                        .map_err(|_| "the definition result is not JSON")?;
-                let outcome4 = &fourth["outcome"];
-                if cause.prior_failure() {
-                    // The peer still answers as it did: the definition's own classified failure.
-                    need!(
-                        fourth
-                            == json!({"type": "tool_result", "call_id": 1,
-                                "outcome": definition.initial_outcome()}),
-                        "a definition on the restarted link did not fail as the peer answers"
-                    );
-                } else {
-                    need!(
-                        definition.plain(outcome4),
-                        "a definition on the restarted link"
-                    );
-                }
-                need!(
-                    definition.recipient(&s) == before + 1,
-                    "an additional independent receipt"
-                );
-                states.push(call_entry(1, &state(outcome4)));
-                ledger.push(definition.entry(
-                    1,
-                    &state(outcome4),
-                    1,
-                    definition.kept("response_received"),
-                ));
-            }
+            let states = vec![call_entry(0, &state(outcome3))];
             need!(
                 cores.starts() == 2,
                 "the fresh run's local admission depends on the downstream binding"
@@ -9294,11 +9110,6 @@ mod ordered {
             gate.hold_flush(true);
         }
         core.started().await?;
-        if route == RRoute::Search {
-            // A search lists only an open link (p4-server-registry S7): the link starts first, as at serve start.
-            d.downstream.start_all();
-            d.downstream.started().await;
-        }
         route.call(&mut core, 0).await?;
         hold_ack(gate, phase).await?;
         need!(route.recipient(seen) == 1, "the recipient's one receipt");
@@ -9470,6 +9281,9 @@ mod ordered {
         };
         let cancel = format!("cancel:{reason}");
         w.ready().await;
+        // The collection step's list (server-scale S5) is no receipt of the run's.
+        settled().await;
+        let base = route.recipient(seen);
         let t0 = Instant::now();
         let run_id = w.start_call("run_code", json!({"code": "1+1"})).await;
         let mut core = cores.next().await?;
@@ -9484,7 +9298,10 @@ mod ordered {
         core.started().await?;
         route.call(&mut core, 0).await?;
         hold_ack(gate, phase).await?;
-        need!(route.recipient(seen) == 1, "the recipient's one receipt");
+        need!(
+            route.recipient(seen) - base == 1,
+            "the recipient's one receipt"
+        );
         let offset = gate.adapter_len();
         let partial = gate.tags().1;
         let flush_polls = gate.flush_polls();
@@ -9602,7 +9419,7 @@ mod ordered {
             );
         }
         need!(
-            route.recipient(seen) == 1,
+            route.recipient(seen) - base == 1,
             "something was sent downstream after the stop"
         );
         need!(
@@ -9629,11 +9446,10 @@ mod ordered {
         for (label, _, cfg) in &configs {
             for rev in [Rev::Legacy, Rev::Modern] {
                 for down in [Down::V2025, Down::V2026] {
-                    for route in RRoute::ALL {
+                    for route in RRoute::LIVE {
                         let reference = Arc::new(Mutex::new(None));
-                        let lost_reference = Arc::new(Mutex::new(None));
                         for phase in PHASES {
-                            for cause in R_CAUSES.into_iter().chain([Cause::Lost]).chain(R_PRIOR) {
+                            for cause in R_CAUSES.into_iter().chain(R_PRIOR) {
                                 let chained = matches!(
                                     cause,
                                     Cause::ChangeThenClose
@@ -9649,11 +9465,6 @@ mod ordered {
                                 {
                                     continue;
                                 }
-                                // A lost second page is a failure of a search only: a definition reads its server's
-                                // listing only until the tool is found (p4-server-registry S8), on the first page.
-                                if cause == Cause::Lost && route != RRoute::Search {
-                                    continue;
-                                }
                                 let tag = format!(
                                     "{label} {rev:?} {down:?} {route:?} {phase:?} {cause:?}"
                                 );
@@ -9664,12 +9475,7 @@ mod ordered {
                                     phase,
                                     cause,
                                 };
-                                let known = if cause == Cause::Lost {
-                                    &lost_reference
-                                } else {
-                                    &reference
-                                };
-                                let report = relay_row(cfg, case, known).await;
+                                let report = relay_row(cfg, case, &reference).await;
                                 ran += 1;
                                 if let Err(why) = report.policy {
                                     out.push(format!("policy {tag}: {why}"));
@@ -9686,9 +9492,9 @@ mod ordered {
                 }
             }
         }
-        // 2 Host revisions x 2 peer revisions x [3 routes x (4 phases x 4 causes + 3 chained) + 3 routes x 2 phases x 3
-        // causes after a prior failure + 4 phases of a lost search] = 4 x (3 x 19 + 18 + 4).
-        let expected = 2 * 2 * (3 * (4 * 4 + 3) + 3 * 2 * 3 + 4);
+        // 2 Host revisions x 2 peer revisions x [2 live routes x (4 phases x 4 causes + 3 chained) + 2 live routes x 2
+        // phases x 3 causes after a prior failure] = 4 x (2 x 19 + 12).
+        let expected = 2 * 2 * (2 * (4 * 4 + 3) + 2 * 2 * 3);
         if ran != expected {
             out.push(format!("ROW COUNT: {ran} rows ran, {expected} expected"));
         }
@@ -9705,7 +9511,7 @@ mod ordered {
         for (label, _, cfg) in &configs {
             for modern in [false, true] {
                 for down in [Down::V2025, Down::V2026] {
-                    for route in RRoute::ALL {
+                    for route in RRoute::LIVE {
                         for phase in PHASES {
                             for stop in [Stop::User, Stop::Shutdown] {
                                 let tag = format!(
@@ -9735,8 +9541,8 @@ mod ordered {
                 }
             }
         }
-        // 2 envelope revisions x 2 peer revisions x 3 routes x 4 phases x 2 stops.
-        let expected = 2 * 2 * 3 * 4 * 2;
+        // 2 envelope revisions x 2 peer revisions x 2 live routes x 4 phases x 2 stops.
+        let expected = 2 * 2 * 2 * 4 * 2;
         if ran != expected {
             out.push(format!("ROW COUNT: {ran} rows ran, {expected} expected"));
         }
@@ -9753,7 +9559,7 @@ mod ordered {
         for (label, _, cfg) in &configs {
             for rev in [Rev::Legacy, Rev::Modern] {
                 for down in [Down::V2025, Down::V2026] {
-                    for route in RRoute::ALL {
+                    for route in RRoute::LIVE {
                         for phase in PHASES {
                             for event in [HostStop::Cancel, HostStop::End] {
                                 let tag = format!(
@@ -9783,8 +9589,8 @@ mod ordered {
                 }
             }
         }
-        // 2 Host revisions x 2 peer revisions x 3 routes x 4 phases x 2 Host events.
-        let expected = 2 * 2 * 3 * 4 * 2;
+        // 2 Host revisions x 2 peer revisions x 2 live routes x 4 phases x 2 Host events.
+        let expected = 2 * 2 * 2 * 4 * 2;
         if ran != expected {
             out.push(format!("ROW COUNT: {ran} rows ran, {expected} expected"));
         }

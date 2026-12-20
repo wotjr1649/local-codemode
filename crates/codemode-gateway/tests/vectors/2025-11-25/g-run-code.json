@@ -962,7 +962,7 @@
                     "route": "discovery",
                     "server_id": "__codemode__",
                     "tool_id": "search_tools",
-                    "metadata_sends": 1,
+                    "metadata_sends": 0,
                     "tool_sends": 0
                   }
                 ]
@@ -1359,11 +1359,11 @@
     ],
     "no_response": [],
     "downstream_sends": {
-      "tools/list": 4,
+      "tools/list": 2,
       "tools/call": 1,
       "notifications/cancelled": 0
     },
-    "synth_starts": 1,
+    "synth_starts": 2,
     "record": {
       "host_revision": "2025-11-25",
       "synth_revision": "2026-07-28",

@@ -124,9 +124,10 @@ async fn capabilities_revisions_and_unrouted_methods() {
         d["result"]["supportedVersions"],
         json!(["2026-07-28", "2025-11-25"])
     );
+    // server-scale S6: H tells the Host when its published set changes.
     assert_eq!(
         d["result"]["capabilities"],
-        json!({"tools": {"listChanged": false}})
+        json!({"tools": {"listChanged": true}})
     );
     let mut other = m.meta();
     other["io.modelcontextprotocol/protocolVersion"] = json!("2025-06-18");
@@ -573,8 +574,9 @@ async fn run_code_checks_input_and_needs_a_core() {
         None
     ));
     assert_eq!((g.starts(), g.sent()), (1, [0; 3]));
+    // A search reads the catalog only (server-scale S6).
     g.call("search_tools", json!({"query": "echo"})).await;
-    assert_eq!((g.starts(), g.sent()), (1, [1, 0, 0]));
+    assert_eq!((g.starts(), g.sent()), (1, [0, 0, 0]));
     assert!(is_state(
         &g.call("run_code", run(json!("1+1"))).await,
         "VerificationFailed",
@@ -592,7 +594,7 @@ async fn run_code_checks_input_and_needs_a_core() {
     ));
     assert_eq!(
         (g.starts(), g.sent()),
-        (1, [1, 0, 0]),
+        (1, [0, 0, 0]),
         "run_code sends nothing downstream"
     );
     g.close().await;
@@ -636,8 +638,8 @@ async fn search_pages_matches_and_rejects_bad_input() {
         .clone();
     assert_eq!(second["items"].as_array().unwrap().len(), 5);
     assert!(second.get("next_cursor").is_none());
-    // Every search fetches the list again: no metadata cache across requests.
-    assert_eq!(g.sent()[0], 2);
+    // Searches read the catalog the sweep filled and send nothing (server-scale S6).
+    assert_eq!(g.sent()[0], 0);
     let alpha =
         g.call("search_tools", json!({"query": "ALPHA"})).await["result"]["structuredContent"]
             .clone();

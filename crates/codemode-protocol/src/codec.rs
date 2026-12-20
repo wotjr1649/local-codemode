@@ -129,6 +129,11 @@ impl<R: Read> FrameReader<R> {
         self.read
     }
 
+    /// Sets the cap of the frames read from now on: a relay reads its `run` frame under a larger one.
+    pub fn set_max_frame(&mut self, max_frame: u32) {
+        self.max_frame = max_frame;
+    }
+
     /// The R4 limit detail of a header refusal, named for the Worker output channel this reader guards: the declared
     /// frame length, or the declared budget charge (bytes read so far plus the refused body length).
     pub fn limit(&self) -> Option<Limit> {

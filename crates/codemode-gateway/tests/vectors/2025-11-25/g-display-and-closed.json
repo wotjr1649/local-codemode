@@ -1,6 +1,6 @@
 {
   "name": "g-display-and-closed",
-  "purpose": "G search and definition over a modern scripted peer: sanitized title and description (cut by Unicode characters), composed input_schema and array output_schema as application JSON, public TTL ignored; then a synth I/O violation latches the connection closed during a search, which leaves synth out and names it in the fixed line, as a later search does.",
+  "purpose": "G search and definition over a modern scripted peer: sanitized title and description (cut by Unicode characters), composed input_schema and array output_schema as application JSON, public TTL ignored; the search reads the catalog the collection step at serve start filled, the definitions read live listings; then a synth I/O violation during a definition latches the connection closed, and a later search leaves synth out and names it in the fixed line.",
   "host_revision": "2025-11-25",
   "synth": {
     "kind": "scripted",
@@ -32,79 +32,6 @@
         ]
       ],
       "tools/list": [
-        [
-          {
-            "jsonrpc": "2.0",
-            "id": "$id",
-            "result": {
-              "resultType": "complete",
-              "tools": [
-                {
-                  "name": "echo",
-                  "title": "Echo\u0007 TITLE-Match",
-                  "description": "Line one\nline\ttwo\u0000😀üüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüü",
-                  "inputSchema": {
-                    "type": "object",
-                    "$defs": {
-                      "n": {
-                        "type": "integer",
-                        "minimum": 0
-                      }
-                    },
-                    "properties": {
-                      "n": {
-                        "$ref": "#/$defs/n"
-                      }
-                    },
-                    "allOf": [
-                      {
-                        "required": [
-                          "n"
-                        ]
-                      }
-                    ],
-                    "if": {
-                      "properties": {
-                        "n": {
-                          "const": 0
-                        }
-                      }
-                    },
-                    "then": {
-                      "additionalProperties": false
-                    }
-                  },
-                  "outputSchema": {
-                    "type": "array",
-                    "items": {
-                      "type": "integer"
-                    }
-                  },
-                  "annotations": {
-                    "destructiveHint": false
-                  }
-                },
-                {
-                  "name": "blocks",
-                  "description": "Plain.",
-                  "inputSchema": {
-                    "type": "object"
-                  }
-                },
-                {
-                  "name": "fail",
-                  "title": "title-match",
-                  "description": "Not allowed.",
-                  "inputSchema": {
-                    "type": "object"
-                  }
-                }
-              ],
-              "ttlMs": 3600000,
-              "cacheScope": "public"
-            }
-          }
-        ],
         [
           {
             "jsonrpc": "2.0",
@@ -255,9 +182,10 @@
         "id": 3,
         "method": "tools/call",
         "params": {
-          "name": "search_tools",
+          "name": "get_tool_definition",
           "arguments": {
-            "query": "plain"
+            "server_id": "synth",
+            "tool_id": "echo"
           }
         }
       }
@@ -378,15 +306,20 @@
         "jsonrpc": "2.0",
         "id": 3,
         "result": {
+          "_meta": {
+            "io.github.wotjr1649.local-codemode/origin": "gateway"
+          },
           "content": [
             {
-              "type": "text",
-              "text": "{\"items\":[]}\nserver synth unavailable: ServerUnavailable"
+              "text": "The tool server is unavailable.",
+              "type": "text"
             }
           ],
-          "isError": false,
+          "isError": true,
           "structuredContent": {
-            "items": []
+            "codemode": {
+              "error": "ServerUnavailable"
+            }
           }
         }
       },
@@ -397,11 +330,12 @@
           "content": [
             {
               "type": "text",
-              "text": "{\"items\":[]}\nserver synth unavailable: ServerUnavailable"
+              "text": "{\"incomplete\":true,\"items\":[]}\nserver synth unavailable: ServerUnavailable"
             }
           ],
           "isError": false,
           "structuredContent": {
+            "incomplete": true,
             "items": []
           }
         }
@@ -409,11 +343,11 @@
     ],
     "no_response": [],
     "downstream_sends": {
-      "tools/list": 3,
+      "tools/list": 2,
       "tools/call": 0,
       "notifications/cancelled": 0
     },
-    "synth_starts": 1,
+    "synth_starts": 2,
     "record": {
       "host_revision": "2025-11-25",
       "synth_revision": "2026-07-28",

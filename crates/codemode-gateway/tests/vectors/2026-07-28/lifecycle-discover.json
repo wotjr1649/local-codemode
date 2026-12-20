@@ -299,7 +299,7 @@
           ],
           "capabilities": {
             "tools": {
-              "listChanged": false
+              "listChanged": true
             }
           },
           "ttlMs": 0,
@@ -544,11 +544,11 @@
     ],
     "no_response": [],
     "downstream_sends": {
-      "tools/list": 3,
+      "tools/list": 0,
       "tools/call": 2,
       "notifications/cancelled": 0
     },
-    "synth_starts": 1,
+    "synth_starts": 2,
     "record": {
       "host_revision": "2026-07-28",
       "synth_revision": "2026-07-28",

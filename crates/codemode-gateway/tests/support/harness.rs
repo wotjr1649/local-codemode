@@ -16,7 +16,7 @@ use codemode_gateway::start::HintResult;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, duplex};
 use tokio::task::JoinHandle;
-use tokio::time::{Instant, sleep, timeout};
+use tokio::time::timeout;
 
 use super::close::serve_ended;
 use super::common::{MIB, gateway_error};
@@ -40,17 +40,8 @@ pub struct Session {
     pub from: BufReader<DuplexStream>,
     serve: JoinHandle<SessionEnd>,
     next: u64,
-    startable: u64,
-}
-
-/// The links a session's serve task starts in the background: servers whose `allow` is not `[]` (S7).
-fn startable(registration: &Registration) -> u64 {
-    registration
-        .registry()
-        .servers()
-        .iter()
-        .filter(|s| s.allow.as_ref().is_none_or(|a| !a.is_empty()))
-        .count() as u64
+    /// `notifications/tools/list_changed` the Gateway sent the Host between replies (server-scale S6).
+    pub announced: u64,
 }
 
 /// A Gateway session with nothing sent yet; the client name is the Host's expected one.
@@ -62,7 +53,6 @@ pub fn raw(
     launch: Launch,
 ) -> Session {
     let principal = Principal { mode };
-    let startable = startable(&registration);
     let ds = Arc::new(Downstream::new(
         registration.clone(),
         principal,
@@ -93,7 +83,7 @@ pub fn raw(
         from: BufReader::new(host_out),
         serve,
         next: 1,
-        startable,
+        announced: 0,
     }
 }
 
@@ -153,15 +143,12 @@ impl Session {
         serde_json::from_str(&self.recv_line().await).unwrap()
     }
 
-    /// Waits until the background start of every link the serve task starts has begun and ended (p4-server-registry
-    /// S7): a G search_tools leaves out a link that is still starting.
+    /// Waits until the first collection sweep of the serve task has ended (server-scale S5): a G search_tools reads
+    /// only the catalog.
     pub async fn settled(&self) {
-        let end = Instant::now() + Duration::from_secs(5);
-        while self.ds.synth_starts() < self.startable {
-            assert!(Instant::now() < end, "the background start did not begin");
-            sleep(Duration::from_millis(10)).await;
-        }
-        self.ds.started().await;
+        timeout(Duration::from_secs(60), self.ds.swept())
+            .await
+            .expect("the first sweep ends within 60 s");
     }
 
     pub fn id(&mut self) -> u64 {
@@ -195,9 +182,16 @@ impl Session {
         let id = self.id();
         self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
             .await;
-        let r = self.recv().await;
-        assert_eq!(r["id"], json!(id), "{r}");
-        r
+        loop {
+            let r = self.recv().await;
+            // An H session is told of a changed tool list whenever it changes, also while a request runs.
+            if r["method"] == "notifications/tools/list_changed" {
+                self.announced += 1;
+                continue;
+            }
+            assert_eq!(r["id"], json!(id), "{r}");
+            return r;
+        }
     }
 
     /// One request; a 2026-07-28 session adds its `_meta`.

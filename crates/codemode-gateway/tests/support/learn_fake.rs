@@ -426,17 +426,30 @@ pub struct Conn {
 pub struct Fake {
     conns: Arc<Mutex<Vec<Conn>>>,
     dials: Arc<AtomicUsize>,
+    /// Connections and dials before [`Fake::mark`], which every reader leaves out.
+    marked: Arc<Mutex<(usize, usize)>>,
 }
 
 impl Fake {
+    /// From now on every reader shows only what happens after this call (a Host session's collection step at serve
+    /// start is behind it).
+    #[allow(dead_code)] // used by the Host rows of some test crates only
+    pub fn mark(&self) {
+        *self.marked.lock().unwrap() = (
+            self.conns.lock().unwrap().len(),
+            self.dials.load(Ordering::SeqCst),
+        );
+    }
+
     /// Dials made so far, refused and never-completed ones included.
     pub fn dials(&self) -> usize {
-        self.dials.load(Ordering::SeqCst)
+        self.dials.load(Ordering::SeqCst) - self.marked.lock().unwrap().1
     }
 
     /// Connections that were opened (a refused dial opens none), in dial order.
     pub fn connections(&self) -> Vec<Conn> {
-        self.conns.lock().unwrap().clone()
+        let from = self.marked.lock().unwrap().0;
+        self.conns.lock().unwrap()[from..].to_vec()
     }
 
     /// Every complete request, in the order the connections were opened.
@@ -501,6 +514,7 @@ pub fn fake_with(steps: Vec<Step>, capacity: usize) -> (Connector, Fake) {
     let fake = Fake {
         conns: Arc::default(),
         dials: Arc::default(),
+        marked: Arc::default(),
     };
     let (conns, dials) = (fake.conns.clone(), fake.dials.clone());
     let connector = Connector::new(move || {
