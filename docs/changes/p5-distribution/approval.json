@@ -2,7 +2,7 @@
   "version": 1,
   "gates": {
     "intent": {
-      "id": "56ea3ca0213b07c9",
+      "id": "032e332e318620f2",
       "files": [
         "intent.md"
       ],
@@ -12,7 +12,7 @@
       "source": "chat"
     },
     "design": {
-      "id": "813ebb95e4680825",
+      "id": "a187c3577b363d17",
       "files": [
         "intent.md",
         "plan.md",
