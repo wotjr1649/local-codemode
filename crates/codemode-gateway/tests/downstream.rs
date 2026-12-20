@@ -1022,7 +1022,7 @@ async fn real_synth_starts_once_and_shutdown_ends_it() {
     );
     let scope = ds.begin(soon());
     let list = scope.list_tools(&server(), None).await.unwrap();
-    assert_eq!(list.tools.len(), 15);
+    assert_eq!(list.tools.len(), 16);
     assert_eq!(ds.negotiated(), Some(ProtocolVersion::V_2026_07_28));
     let mut p = params("echo");
     p.arguments = Some(serde_json::from_value(json!({"a": 1})).unwrap());

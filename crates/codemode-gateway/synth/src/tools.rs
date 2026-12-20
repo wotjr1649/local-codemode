@@ -26,6 +26,9 @@ pub const BIG_LEN: usize = 1024 * 1024 + 1;
 pub const MEDIUM_LEN: usize = 200_000;
 pub const NOTIFY_DURING_MAX_BYTES: i64 = 2 * 1024 * 1024;
 pub const NOTIFY_AFTER_MAX: i64 = 64;
+/// `dataset` serves this many pages of this many records each.
+pub const DATASET_PAGES: i64 = 4;
+pub const DATASET_PAGE_LEN: i64 = 50;
 /// `notify-during` splits its bytes into log notifications whose data strings hold at most this many.
 pub const LOG_CHUNK_BYTES: usize = 64 * 1024;
 pub const INPUT_REQUIRED_STATE: &str = "synth-input-required";
@@ -39,7 +42,7 @@ const PNG_BASE64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQV
 const WAV_BASE64: &str = "UklGRiYAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQIAAACAgA==";
 
 /// Every tool id with its fixed description, in tools/list order.
-pub const CATALOG: [(&str, &str); 15] = [
+pub const CATALOG: [(&str, &str); 16] = [
     (
         "echo",
         "Returns the arguments as JSON text and as structuredContent.",
@@ -76,6 +79,10 @@ pub const CATALOG: [(&str, &str); 15] = [
         "Answers with an additional-input reply (2026-07-28).",
     ),
     ("task", "Answers with a task reply (2026-07-28)."),
+    (
+        "dataset",
+        "Returns page 1-4 (default 1) of 50 fixed records {id, category, amount}.",
+    ),
 ];
 
 pub fn catalog() -> Vec<Tool> {
@@ -110,6 +117,11 @@ fn input_schema(id: &str) -> JsonObject {
         }),
         "notify-during" => field("bytes", 0..=NOTIFY_DURING_MAX_BYTES),
         "notify-after" => field("count", 1..=NOTIFY_AFTER_MAX),
+        "dataset" => json!({
+            "type": "object",
+            "properties": {"page": {"type": "integer", "minimum": 1, "maximum": DATASET_PAGES}},
+            "additionalProperties": false,
+        }),
         _ => json!({"type": "object", "additionalProperties": false}),
     };
     match schema {
@@ -135,6 +147,8 @@ fn check_arguments(id: &str, args: &JsonObject) -> Option<i64> {
         }
         "notify-during" => field("bytes", 0..=NOTIFY_DURING_MAX_BYTES),
         "notify-after" => field("count", 1..=NOTIFY_AFTER_MAX),
+        "dataset" if args.is_empty() => Some(1),
+        "dataset" => field("page", 1..=DATASET_PAGES),
         _ => args.is_empty().then_some(0),
     }
 }
@@ -151,6 +165,18 @@ pub fn blocks_json() -> Value {
          "resource": {"uri": "synth://blocks/embedded", "mimeType": "text/plain", "text": "embedded"},
          "_meta": {"synth/block": "resource"}},
     ])
+}
+
+/// One fixed `dataset` page; the records follow fixed formulas so every call returns the same data.
+pub fn dataset_page(page: i64) -> Value {
+    let first = (page - 1) * DATASET_PAGE_LEN + 1;
+    let records: Vec<Value> = (first..first + DATASET_PAGE_LEN)
+        .map(|id| {
+            let category = ["a", "b", "c", "d"][(id * 3 % 4) as usize];
+            json!({"id": id, "category": category, "amount": id * 37 % 97 + 1})
+        })
+        .collect();
+    json!({"page": page, "records": records})
 }
 
 fn text_result(text: impl Into<String>) -> CallToolResult {
@@ -255,6 +281,12 @@ pub async fn call(
             let mut meta = MetaObject::new();
             meta.insert(ORIGIN_META_KEY.into(), json!("gateway"));
             result.meta = Some(meta);
+            result
+        }
+        "dataset" => {
+            let page = dataset_page(n);
+            let mut result = text_result(page.to_string());
+            result.structured_content = Some(page);
             result
         }
         "input-required" if modern => {

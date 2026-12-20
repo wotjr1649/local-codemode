@@ -1,0 +1,12 @@
+{"t":"2026-01-01T00:00:00.000Z","line":"{\"type\":\"thread.started\",\"thread_id\":\"x\"}"}
+{"t":"2026-01-01T00:00:00.000Z","line":"{\"type\":\"turn.started\"}"}
+{"t":"2026-01-01T00:00:01.000Z","line":"{\"type\":\"item.started\",\"item\":{\"id\":\"i1\",\"type\":\"mcp_tool_call\",\"server\":\"s1\",\"tool\":\"dataset\",\"arguments\":{\"page\":1},\"status\":\"in_progress\"}}"}
+{"t":"2026-01-01T00:00:01.000Z","line":"{\"type\":\"item.completed\",\"item\":{\"id\":\"i1\",\"type\":\"mcp_tool_call\",\"server\":\"s1\",\"tool\":\"dataset\",\"arguments\":{\"page\":1},\"status\":\"completed\",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"page\\\":1,\\\"records\\\":[]}\"}]}}}"}
+{"t":"2026-01-01T00:00:02.000Z","line":"{\"type\":\"item.started\",\"item\":{\"id\":\"i2\",\"type\":\"mcp_tool_call\",\"server\":\"s1\",\"tool\":\"dataset\",\"arguments\":{\"page\":2},\"status\":\"in_progress\"}}"}
+{"t":"2026-01-01T00:00:02.000Z","line":"{\"type\":\"item.completed\",\"item\":{\"id\":\"i2\",\"type\":\"mcp_tool_call\",\"server\":\"s1\",\"tool\":\"dataset\",\"arguments\":{\"page\":2},\"status\":\"completed\",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"page\\\":2,\\\"records\\\":[]}\"}]}}}"}
+{"t":"2026-01-01T00:00:03.000Z","line":"{\"type\":\"item.started\",\"item\":{\"id\":\"i3\",\"type\":\"mcp_tool_call\",\"server\":\"s1\",\"tool\":\"dataset\",\"arguments\":{\"page\":3},\"status\":\"in_progress\"}}"}
+{"t":"2026-01-01T00:00:03.000Z","line":"{\"type\":\"item.completed\",\"item\":{\"id\":\"i3\",\"type\":\"mcp_tool_call\",\"server\":\"s1\",\"tool\":\"dataset\",\"arguments\":{\"page\":3},\"status\":\"completed\",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"page\\\":3,\\\"records\\\":[]}\"}]}}}"}
+{"t":"2026-01-01T00:00:04.000Z","line":"{\"type\":\"item.started\",\"item\":{\"id\":\"i4\",\"type\":\"mcp_tool_call\",\"server\":\"s1\",\"tool\":\"dataset\",\"arguments\":{\"page\":4},\"status\":\"in_progress\"}}"}
+{"t":"2026-01-01T00:00:04.000Z","line":"{\"type\":\"item.completed\",\"item\":{\"id\":\"i4\",\"type\":\"mcp_tool_call\",\"server\":\"s1\",\"tool\":\"dataset\",\"arguments\":{\"page\":4},\"status\":\"completed\",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"page\\\":4,\\\"records\\\":[]}\"}]}}}"}
+{"t":"2026-01-01T00:00:05.000Z","line":"{\"type\":\"item.completed\",\"item\":{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"2,503\"}}"}
+{"t":"2026-01-01T00:00:06.000Z","line":"{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":500,\"cached_input_tokens\":300,\"output_tokens\":40}}"}

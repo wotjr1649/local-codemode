@@ -1,0 +1,146 @@
+{
+  "version": 1,
+  "note": "Fixed tasks of docs/changes/perf-effect-proof/spec.md S6. {N} is the scale's last server. No answer appears in a prompt or a tool description.",
+  "tasks": [
+    {
+      "id": "T1",
+      "prompt": "Use the MCP server s1. Call its tool dataset for page 1 and reply with only the amount of the record whose id is 41.",
+      "answer": "63",
+      "trace": [
+        {
+          "server": "s1",
+          "tool": "dataset",
+          "pages": [
+            1
+          ],
+          "recordId": 41
+        }
+      ]
+    },
+    {
+      "id": "T2",
+      "prompt": "Use the MCP server s1. Find the tool whose result is a JSON number, call it, and reply with only that number.",
+      "answer": "42",
+      "trace": [
+        {
+          "server": "s1",
+          "tool": "scalar",
+          "resultContains": "42"
+        }
+      ]
+    },
+    {
+      "id": "T3",
+      "prompt": "Use the MCP server s1. Its tool dataset returns pages 1 to 4 of records {id, category, amount}. Sum amount over every record of category b on all four pages and reply with only the integer.",
+      "answer": "2503",
+      "trace": [
+        {
+          "server": "s1",
+          "tool": "dataset",
+          "pages": [
+            1,
+            2,
+            3,
+            4
+          ]
+        }
+      ]
+    },
+    {
+      "id": "T4",
+      "prompt": "Count the records of category a on page 1 of the dataset tool of MCP server s1, then call the echo tool of MCP server s{N} with the arguments {\"count\": <that count>}, and reply with only the count value in the echo result.",
+      "answer": "12",
+      "trace": [
+        {
+          "server": "s1",
+          "tool": "dataset",
+          "pages": [
+            1
+          ]
+        },
+        {
+          "server": "s{N}",
+          "tool": "echo",
+          "arguments": {
+            "count": 12
+          },
+          "after": "dataset",
+          "resultContains": "12"
+        }
+      ]
+    },
+    {
+      "id": "T5",
+      "prompt": "Use the MCP server s1. Call its tool fail and reply with only the text of the error it returns.",
+      "answer": "synth fail",
+      "trace": [
+        {
+          "server": "s1",
+          "tool": "fail",
+          "isError": true,
+          "resultContains": "synth fail"
+        }
+      ]
+    },
+    {
+      "id": "T6",
+      "prompt": "Use the MCP server s1. Call its tool medium and reply with only the first character of the text it returns immediately followed by the length of that text, for example x5.",
+      "answer": "m200000",
+      "trace": [
+        {
+          "server": "s1",
+          "tool": "medium",
+          "minResultLength": 200000
+        }
+      ]
+    }
+  ],
+  "pilot": {
+    "tasks": [
+      "T1",
+      "T3",
+      "T6"
+    ],
+    "scale": 8,
+    "repetitions": 2
+  },
+  "claudeDeny": [
+    "Bash",
+    "PowerShell",
+    "Read",
+    "Grep",
+    "Glob",
+    "Edit",
+    "Write",
+    "NotebookEdit",
+    "WebFetch",
+    "WebSearch",
+    "Agent",
+    "Skill",
+    "TodoWrite",
+    "ExitPlanMode",
+    "LSP",
+    "Monitor"
+  ],
+  "codexDisable": [
+    "shell_tool",
+    "unified_exec",
+    "view_image",
+    "image_generation",
+    "apps",
+    "plugins",
+    "tool_suggest",
+    "multi_agent"
+  ],
+  "codexToolItems": [
+    "mcp_tool_call"
+  ],
+  "codexTextItems": [
+    "agent_message",
+    "reasoning"
+  ],
+  "codexCodeTools": [
+    "exec",
+    "wait"
+  ]
+}
