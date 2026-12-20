@@ -95,6 +95,7 @@
   - Latency p50/p95 including Worker startup is published, and failures of the run limit are reported separately. The mixed-session loss that Host tool work suffers when Host Code Mode is turned off in G is also measured and published.
   - Security advantages cite only items proven by the conformance run (N-01–N-09) and [N-10](#n-10) PASS. For surfaces that cannot use Host Code Mode, only combinations that actually passed go into the support table.
 - Not claimed: that G replaces Host Code Mode, that it is an overall safer code mode, OS isolation where the run-time capability check has not passed, guaranteed token savings (no savings rate is promised in advance), ZDR/HIPAA compliance, or an advantage on versions that were not measured.
+- **Measurement procedure:** the fixed tasks, the per-arm Host configuration and the parser are in `bench/perf-effect/` (`tasks.json`, `run.ps1`, `parse.ps1`). Each arm runs in a disposable install root with copies of the published executables, the Host allows only the arm's tools and explicitly denies every other one, and a run with a call or attempt outside the arm's set is a failure that stops its batch.
 - The Windows comparison with Cloudflare Code Mode, cmcp and Skarn is unfinished separate work and is not treated as done. The change for that work sets its scope and timing, and there is no scope for running those projects' untrusted code on this PC.
 
 ## 7. M2 design inputs
@@ -308,6 +309,7 @@ Denial is indistinguishable per route (no existence oracle):
 | `forge` | a result whose `_meta` carries the Gateway origin key of §10.8 |
 | `input-required` | under 2026-07-28, an additional-input reply instead of a result; under `--legacy-only`, a fixed tool error |
 | `task` | under 2026-07-28, a task reply instead of a result; rmcp delivers it only to a client that declared tasks, so against the Gateway (which declares none) it arrives as JSON-RPC `-32021`; under `--legacy-only`, a fixed tool error. The Gateway's handling of a task reply that arrives anyway is tested with a scripted peer |
+| `dataset {page?}` | page 1–4 (default 1) of 50 fixed records `{id, category, amount}`, from fixed formulas, as `structuredContent` `{page, records}` and one text block with the same JSON; any other argument is the fixed argument tool error (measurement tasks of perf-effect-proof) |
 
   Every synth tools/list response carries a positive cache TTL hint (3,600 s), so tests can show it is ignored.
 - Job: at `serve` start, before any child exists, the Gateway creates a Job object with

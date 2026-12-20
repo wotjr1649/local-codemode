@@ -510,3 +510,65 @@ async fn slow_answers_after_seven_seconds() {
     assert_eq!(result.is_error, Some(false));
     session.cancel().await.unwrap();
 }
+
+#[tokio::test]
+async fn dataset_pages_are_fixed() {
+    // Pinned independently of the formulas: the categories and amounts of ids 1-200 in order.
+    const CATEGORIES: &str = "dcbadcbadcbadcbadcbadcbadcbadcbadcbadcbadcbadcbadcbadcbadcbadcbadcbadcbadcbadcbadcbadcbadcbadcbadcbadcbadcbadcbadcbadcbadcbadcbadcbadcbadcbadcbadcbadcbadcbadcbadcbadcbadcbadcbadcbadcbadcbadcbadcbadcba";
+    const AMOUNTS: [i64; 200] = [
+        38, 75, 15, 52, 89, 29, 66, 6, 43, 80, 20, 57, 94, 34, 71, 11, 48, 85, 25, 62, 2, 39, 76,
+        16, 53, 90, 30, 67, 7, 44, 81, 21, 58, 95, 35, 72, 12, 49, 86, 26, 63, 3, 40, 77, 17, 54,
+        91, 31, 68, 8, 45, 82, 22, 59, 96, 36, 73, 13, 50, 87, 27, 64, 4, 41, 78, 18, 55, 92, 32,
+        69, 9, 46, 83, 23, 60, 97, 37, 74, 14, 51, 88, 28, 65, 5, 42, 79, 19, 56, 93, 33, 70, 10,
+        47, 84, 24, 61, 1, 38, 75, 15, 52, 89, 29, 66, 6, 43, 80, 20, 57, 94, 34, 71, 11, 48, 85,
+        25, 62, 2, 39, 76, 16, 53, 90, 30, 67, 7, 44, 81, 21, 58, 95, 35, 72, 12, 49, 86, 26, 63,
+        3, 40, 77, 17, 54, 91, 31, 68, 8, 45, 82, 22, 59, 96, 36, 73, 13, 50, 87, 27, 64, 4, 41,
+        78, 18, 55, 92, 32, 69, 9, 46, 83, 23, 60, 97, 37, 74, 14, 51, 88, 28, 65, 5, 42, 79, 19,
+        56, 93, 33, 70, 10, 47, 84, 24, 61, 1, 38, 75, 15, 52, 89, 29,
+    ];
+    for rev in [Rev::Legacy, Rev::Modern] {
+        let (session, _) = connect(false, rev).await;
+        let mut sums = std::collections::BTreeMap::new();
+        let mut a_on_page_1 = 0;
+        for page in 1..=4_i64 {
+            let result = complete(&session, "dataset", json!({"page": page})).await;
+            let data = result
+                .structured_content
+                .clone()
+                .expect("structuredContent");
+            assert_eq!(texts(&result), vec![data.to_string().as_str()]);
+            assert_eq!(data["page"], json!(page));
+            let records = data["records"].as_array().unwrap();
+            assert_eq!(records.len(), 50);
+            for (i, r) in records.iter().enumerate() {
+                let id = (page - 1) * 50 + i as i64 + 1;
+                let k = (id - 1) as usize;
+                let category = &CATEGORIES[k..=k];
+                assert_eq!(
+                    r,
+                    &json!({"id": id, "category": category, "amount": AMOUNTS[k]})
+                );
+                if page == 1 && category == "a" {
+                    a_on_page_1 += 1;
+                }
+                *sums.entry(category.to_owned()).or_insert(0) += AMOUNTS[k];
+            }
+        }
+        // The answers of the perf-effect-proof tasks T1, T3 and T4.
+        assert_eq!(AMOUNTS[40], 63);
+        let pinned = [("a", 2413), ("b", 2503), ("c", 2496), ("d", 2392)];
+        assert_eq!(sums, pinned.map(|(c, s)| (c.to_owned(), s)).into());
+        assert_eq!(a_on_page_1, 12);
+        let default = complete(&session, "dataset", json!({})).await;
+        assert_eq!(default.structured_content, Some(tools::dataset_page(1)));
+        for bad in [
+            json!({"page": 0}),
+            json!({"page": 5}),
+            json!({"page": 1, "x": 1}),
+        ] {
+            let refused = complete(&session, "dataset", bad).await;
+            assert_eq!(refused.is_error, Some(true));
+        }
+        session.cancel().await.unwrap();
+    }
+}
