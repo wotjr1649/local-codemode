@@ -3,14 +3,23 @@
 # C-09 form command (case elevated-host, one smoke) under tether while sampling the token mode of the codemode.exe chain (elevated parent, demoted
 # child Host, launcher) the same way. The record goes to one file under .local/proofs/elevated-host/ only.
 # 하지 않는 일: 자격 증명 접근, OS·Host 설정 변경, 인자로 받은 명령 실행, 콘솔 제어 이벤트 생성(GenerateConsoleCtrlEvent).
-# 인자는 받지 않는다. 상승 셸이 아니면 아무것도 실행하지 않고 끝난다.
+# The only arguments are the two paths below, used only in the fixed commands. 상승 셸이 아니면 아무것도 실행하지 않고 끝난다.
 # 2단계(plan §2-26 a): 같은 상승 터미널에서 C-09 cancel-timeout을 실행하고, 첫 fixture cancel-timeout이 도는 동안
 # (실행 deadline 5초 안) 소유자가 손으로 Ctrl-C를 한 번 누른다. 스크립트는 신호를 만들지 않는다. 비상승 터미널의 같은 단계는
 # 이 스크립트가 아니라 소유자가 C-09 명령을 직접 실행한다(plan §2-26 a 소유자 실행 단계).
 #Requires -Version 7
+[CmdletBinding()]
+param(
+    # Path to <root>\bin\codemode.exe of the staged install layout (conformance §2); the state root comes from this path.
+    [Parameter(Mandatory)][ValidateScript({ Test-Path -LiteralPath $_ -PathType Leaf })][string]$Codemode,
+    # Path to the C-09 manifest (conformance §4), kept outside the install directory.
+    [Parameter(Mandatory)][ValidateScript({ Test-Path -LiteralPath $_ -PathType Leaf })][string]$Manifest
+)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $Root = (Resolve-Path (Join-Path $PSScriptRoot '..\..\..\..')).Path
+$Codemode = (Resolve-Path -LiteralPath $Codemode).Path
+$Manifest = (Resolve-Path -LiteralPath $Manifest).Path
 Set-Location $Root
 Add-Type -Namespace ElevatedHost -Name Native -MemberDefinition @'
 [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError=true)] public static extern System.IntPtr OpenProcess(uint access, bool inherit, uint pid);
@@ -86,7 +95,7 @@ $sampler = Start-ThreadJob -ArgumentList $state, $TokenMode.ToString() -ScriptBl
         Start-Sleep -Milliseconds 50
     }
 }
-$cmd = @('--timeout', '60', '--', 'target/x86_64-pc-windows-msvc/release/codemode.exe', 'conformance', '--case', 'elevated-host', '--manifest', '.local/config/native-fixtures.json')
+$cmd = @('--timeout', '60', '--', $Codemode, 'conformance', '--case', 'elevated-host', '--manifest', $Manifest)
 try {
     $out = @(& tether @cmd)
     $code = $LASTEXITCODE
@@ -116,7 +125,8 @@ Write-Host "elevated-host record: $([IO.Path]::GetRelativePath($Root, $file))"
 $answer = Read-Host 'Ctrl-C step: press Enter to start cancel-timeout, then press Ctrl-C once within 5 seconds (type skip to end)'
 if ($answer -eq 'skip') { exit $code }
 $reportFile = Join-Path $dir "$stamp.cancel-timeout.report.json"
-$cancelArgs = @('--timeout', '180', '--', 'target/x86_64-pc-windows-msvc/release/codemode.exe', 'conformance', '--case', 'cancel-timeout', '--manifest', '.local/config/native-fixtures.json')
+# Start-Process joins the elements with spaces, so quote the two paths (the direct tether calls above keep each element as one argument).
+$cancelArgs = @('--timeout', '180', '--', ('"{0}"' -f $Codemode), 'conformance', '--case', 'cancel-timeout', '--manifest', ('"{0}"' -f $Manifest))
 $proc = Start-Process -FilePath 'tether' -ArgumentList $cancelArgs -NoNewWindow -PassThru -RedirectStandardOutput $reportFile
 try {
     $proc.WaitForExit()

@@ -1,10 +1,19 @@
 # N-09 host-nested(plan §4 B-05): 설치된 Host(Claude Code·Codex)의 셸에서 사용자가 직접 실행하는 고정 명령이다.
 # What it does: records the parent process lineage and each process's Job membership, and runs one fixed C-09 form command under tether.
-# 하지 않는 일: 자격 증명 접근, Host 설정 변경, 인자로 받은 명령 실행. 인자는 받지 않는다.
+# 하지 않는 일: 자격 증명 접근, Host 설정 변경, 인자로 받은 명령 실행. The only arguments are the two paths below; they are used only as the codemode.exe and manifest arguments of the fixed command.
 #Requires -Version 7
+[CmdletBinding()]
+param(
+    # Path to <root>\bin\codemode.exe of the staged install layout (conformance §2); the state root comes from this path.
+    [Parameter(Mandatory)][ValidateScript({ Test-Path -LiteralPath $_ -PathType Leaf })][string]$Codemode,
+    # Path to the C-09 manifest (conformance §4), kept outside the install directory.
+    [Parameter(Mandatory)][ValidateScript({ Test-Path -LiteralPath $_ -PathType Leaf })][string]$Manifest
+)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $Root = (Resolve-Path (Join-Path $PSScriptRoot '..\..\..\..')).Path
+$Codemode = (Resolve-Path -LiteralPath $Codemode).Path
+$Manifest = (Resolve-Path -LiteralPath $Manifest).Path
 Set-Location $Root
 Add-Type -Namespace HostNested -Name Native -MemberDefinition @'
 [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError=true)] public static extern System.IntPtr OpenProcess(uint access, bool inherit, uint pid);
@@ -70,6 +79,6 @@ for ($i = 0; $i -lt 6 -and $id; $i++) {
 $mods = @((Get-Process -Id $PID).Modules | ForEach-Object { $_.ModuleName.ToLowerInvariant() } | Sort-Object -Unique)
 $modHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($mods -join "`n"))).ToLowerInvariant()
 [pscustomobject]@{ pwsh = "$($PSVersionTable.PSVersion)"; chain = $chain; modules = [pscustomobject]@{ count = $mods.Count; sha256 = $modHash } } | ConvertTo-Json -Compress -Depth 5
-$cmd = @('--timeout', '60', '--', 'target/x86_64-pc-windows-msvc/release/codemode.exe', 'conformance', '--case', 'host-nested', '--manifest', '.local/config/native-fixtures.json')
+$cmd = @('--timeout', '60', '--', $Codemode, 'conformance', '--case', 'host-nested', '--manifest', $Manifest)
 & tether @cmd
 exit $LASTEXITCODE
