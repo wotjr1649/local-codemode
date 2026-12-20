@@ -1,5 +1,5 @@
 {
   "name": "local-codemode",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "A local Code Mode Gateway: restricted JavaScript over the MCP tools you registered, run in a fresh isolated Worker."
 }

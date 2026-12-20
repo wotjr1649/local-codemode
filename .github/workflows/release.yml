@@ -34,9 +34,9 @@ jobs:
       VERSION: ${{ inputs.version }}
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
-      # SHA-256 of the root Cargo.lock approved for C-06: the lock of main at 67183b5 (git show 67183b5:Cargo.lock | sha256sum).
+      # SHA-256 of the root Cargo.lock approved for C-06: the lock of main at ea98ac0 with only the four own-package version lines changed to 0.1.1 (compare git show ea98ac0:Cargo.lock).
       # A dependency change must update this pin together with its trust review.
-      APPROVED_ROOT_LOCK_SHA256: 2ba0ecb17a4aaae90bbf8ff4842b3b88b5e04422bb50b975995027256b46476b
+      APPROVED_ROOT_LOCK_SHA256: edefe8444078ee4a87752e137efb0c06ffb375c0c90bbefdaf430191038faad5
     steps:
       # Keep the files exactly as committed so install.ps1 is released byte for byte.
       - name: Keep line endings as committed
