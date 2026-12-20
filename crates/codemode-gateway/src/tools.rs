@@ -743,6 +743,8 @@ mod tests {
                         listed += 1;
                         lists(listed - 1, &id)
                     }
+                    // `vanish` closes the connection instead of answering.
+                    "tools/call" if m["params"]["name"] == "vanish" => vec![Value::Null],
                     "tools/call" => vec![reply(json!({"content": [
                         {"type": "text", "text": m["params"]["name"].clone()}]}))],
                     _ => Vec::new(),
@@ -1059,6 +1061,158 @@ mod tests {
         assert!(!scope.open("s00"));
         assert!(call("s00").await, "the first result after the restart");
         assert!(!call("s00").await, "once");
+    }
+
+    async fn call_on(
+        scope: &RequestScope<'_>,
+        id: &str,
+        tool: &str,
+    ) -> Result<CallToolResponse, SendError> {
+        scope
+            .call_tool(
+                &Target::Tool(id.to_owned(), tool.to_owned()),
+                CallToolRequestParams::new(tool.to_owned()),
+            )
+            .await
+    }
+
+    fn says_restarted(out: Result<CallToolResponse, SendError>) -> bool {
+        match out {
+            Ok(CallToolResponse::Complete(r)) => r
+                .meta
+                .is_some_and(|m| m.get(crate::result::RESTARTED_KEY) == Some(&json!(true))),
+            other => panic!("a complete result: {other:?}"),
+        }
+    }
+
+    /// server-scale S4 (acceptance 5): a call whose outcome is unknown (the server closed its connection during the
+    /// call) marks the connection as called, so the first result after the restart carries the `restarted` key, once.
+    #[tokio::test(start_paused = true)]
+    async fn an_unknown_outcome_leads_to_the_restarted_key() {
+        let reg = live_registry(1, 0);
+        let seen = Seen::default();
+        let ds = scripted(&reg, echo_lists, |_: &str| None, &seen);
+        let lost = call_on(&ds.begin(five_seconds()), "s00", "vanish")
+            .await
+            .unwrap_err();
+        assert_eq!(lost.call_state(), "outcome_unknown", "{lost:?}");
+        // A later request starts the link again (the closing request may not, gateway section 10.6).
+        let scope = ds.begin(five_seconds());
+        assert!(
+            says_restarted(call_on(&scope, "s00", "echo").await),
+            "the first result after the restart"
+        );
+        assert!(
+            !says_restarted(call_on(&scope, "s00", "echo").await),
+            "once"
+        );
+        assert_eq!(methods(&seen, "s00 initialize"), 2);
+    }
+
+    /// server-scale S4 (acceptance 5): a collection step that starts a called link again does not consume the signal:
+    /// the next tools/call result carries the `restarted` key.
+    #[tokio::test(start_paused = true)]
+    async fn a_collection_step_leaves_the_restarted_key_to_the_next_call() {
+        let reg = live_registry(1, 0);
+        let seen = Seen::default();
+        let ds = scripted(&reg, echo_lists, |_: &str| None, &seen);
+        echo(&ds.begin(five_seconds()), "s00").await.unwrap();
+        tokio::time::advance(IDLE_STOP).await;
+        ds.stop_idle();
+        ds.sweep().await;
+        assert!(matches!(ds.view("s00"), View::Ready(_)));
+        assert_eq!(ds.live(), 0, "the step's link was stopped after it");
+        let scope = ds.begin(five_seconds());
+        assert!(says_restarted(call_on(&scope, "s00", "echo").await));
+        assert!(!says_restarted(call_on(&scope, "s00", "echo").await));
+        assert_eq!(
+            methods(&seen, "s00 initialize"),
+            3,
+            "the call, the step, the call"
+        );
+    }
+
+    /// server-scale S5 (acceptance 6): a connection that closes during a step fails only that step: the other server's
+    /// entry is ready, a call starts the link again, and the next sweep lists it.
+    #[tokio::test(start_paused = true)]
+    async fn a_link_closing_during_a_step_fails_only_that_step() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let reg = live_registry(2, 0);
+        let seen = Seen::default();
+        let first = Arc::new(AtomicBool::new(true));
+        let ds = scripted(
+            &reg,
+            move |id: &str| -> Lists {
+                if id != "s00" {
+                    return echo_lists(id);
+                }
+                let first = first.clone();
+                // The first listing closes the connection instead of answering.
+                Arc::new(move |_: usize, id: &Value| {
+                    if first.swap(false, Ordering::SeqCst) {
+                        vec![Value::Null]
+                    } else {
+                        listed(id, json!([plain("echo")]), None)
+                    }
+                })
+            },
+            |_: &str| None,
+            &seen,
+        );
+        ds.sweep().await;
+        assert!(matches!(ds.view("s00"), View::Failed(_)));
+        assert!(matches!(ds.view("s01"), View::Ready(_)));
+        echo(&ds.begin(five_seconds()), "s00").await.unwrap();
+        ds.sweep().await;
+        assert!(matches!(ds.view("s00"), View::Ready(_)));
+    }
+
+    /// server-scale S5 (acceptance 6): a catalog entry authorizes nothing: a listed tool outside the server's `allow`
+    /// is not published, stays denied and is never sent.
+    #[tokio::test(start_paused = true)]
+    async fn a_catalog_entry_authorizes_nothing() {
+        let reg = Registration::from(Registry::new(vec![ServerEntry {
+            id: "s00".to_owned(),
+            transport: Transport::Stdio {
+                command: "s00".to_owned(),
+                args: Vec::new(),
+                env: Vec::new(),
+            },
+            allow: Some(["echo".to_owned()].into()),
+            unresolved: false,
+            keep_alive: false,
+        }]));
+        let seen = Seen::default();
+        let ds = scripted(
+            &reg,
+            |_: &str| -> Lists {
+                Arc::new(|_: usize, id: &Value| {
+                    listed(id, json!([plain("echo"), plain("secret")]), None)
+                })
+            },
+            |_: &str| None,
+            &seen,
+        );
+        ds.sweep().await;
+        assert!(matches!(ds.view("s00"), View::Ready(_)));
+        let scope = ds.begin(five_seconds());
+        let (list, _) = h_list(&reg, &H, &scope, false).await.unwrap();
+        let names: Vec<_> = list.tools.iter().map(|t| t.name.to_string()).collect();
+        assert_eq!(names, ["s00__echo"]);
+        let denied = h_call(
+            &reg,
+            &H,
+            &scope,
+            CallToolRequestParams::new("s00__secret".to_owned()),
+            false,
+            &json!(2),
+        )
+        .await;
+        assert!(
+            !matches!(&denied, Ok(r) if r.is_error != Some(true)),
+            "{denied:?}"
+        );
+        assert_eq!(methods(&seen, "s00 tools/call secret"), 0);
     }
 
     /// server-scale S3: a normal stop resets the start bound, so a server that keeps giving way starts again more than

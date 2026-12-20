@@ -38,6 +38,9 @@ pub const CORE_EXE: &str = "codemode.exe";
 pub const RELAY_VERSION: u64 = 2;
 /// One relay frame, and each direction's total per run (R2).
 pub const MAX_FRAME: usize = 1024 * 1024 + 64 * 1024;
+/// server-scale S7: the `run` frame: code and input (bounded by the 1 MiB request input) and the largest announcement
+/// a valid settings file yields (under 400 KiB).
+pub const MAX_RUN_FRAME: usize = 1024 * 1024 + 576 * 1024;
 pub const MAX_TOTAL: u64 = 3 * 1024 * 1024;
 /// R8: preparation from T0 (`cancel{deadline}` when no `started`), execution from `started` and the backstop
 /// (10 + 20 + 5 + 5 + 1 s).
@@ -495,7 +498,7 @@ pub struct Env {
 
 /// R3, S8, S16: the explicit `allow` pairs in server-ID order, one `*` pair for each server whose `allow` is omitted,
 /// then the two reserved pairs; fixed before the core starts, with no listing, start or send. The registry limits
-/// (S1) keep it within the core's 64 pairs.
+/// (S1) keep it within the core's 4,098 pairs (server-scale S7).
 pub fn announced(registration: &Registration) -> Vec<(String, String)> {
     let mut pairs = registration.pairs();
     for server in registration.registry().servers() {
@@ -507,6 +510,19 @@ pub fn announced(registration: &Registration) -> Vec<(String, String)> {
         pairs.push((RESERVED_ID.to_owned(), tool.to_owned()));
     }
     pairs
+}
+
+/// The `run` frame (R3): the code, the announcement and the input, if any.
+fn run_request(registration: &Registration, code: String, input: Option<Value>) -> Value {
+    let announced: Vec<Value> = announced(registration)
+        .into_iter()
+        .map(|(s, t)| json!({"server_id": s, "tool_id": t}))
+        .collect();
+    let mut run = json!({"type": "run", "relay_version": RELAY_VERSION, "code": code, "announced": announced});
+    if let Some(input) = input {
+        run["input"] = input;
+    }
+    run
 }
 
 fn gateway(code: Code, modern: bool) -> CallToolResult {
@@ -1200,7 +1216,12 @@ impl Out {
                 return;
             }
             let len = bytes.len() as u64;
-            if len.saturating_sub(4) > MAX_FRAME as u64 || s.sent + len > MAX_TOTAL {
+            let cap = if kind == Kind::Run {
+                MAX_RUN_FRAME
+            } else {
+                MAX_FRAME
+            };
+            if len.saturating_sub(4) > cap as u64 || s.sent + len > MAX_TOTAL {
                 self.violate_held(s);
             } else {
                 s.sent += len;
@@ -2252,17 +2273,7 @@ pub async fn run(
         Some(ticket) => env.downstream.begin_for(t0 + BACKSTOP, *ticket),
         None => env.downstream.begin(t0 + BACKSTOP),
     };
-    let run_frame = {
-        let announced: Vec<Value> = announced(&env.registration)
-            .into_iter()
-            .map(|(s, t)| json!({"server_id": s, "tool_id": t}))
-            .collect();
-        let mut run = json!({"type": "run", "relay_version": RELAY_VERSION, "code": code, "announced": announced});
-        if let Some(input) = input {
-            run["input"] = input;
-        }
-        run
-    };
+    let run_frame = run_request(&env.registration, code, input);
     if ctl.order.set(scope.owner().order.clone()).is_err()
         || ctl.owner.set(scope.owner().clone()).is_err()
     {
@@ -3349,14 +3360,11 @@ mod tests {
         }
     }
 
-    /// S8, S16: the explicit pairs in server-ID order, then one `*` pair per server whose `allow` is omitted (whatever
-    /// it lists: the registration alone decides), then the two reserved pairs; within the core's 64 at the S1 limit.
-    #[test]
-    fn announce_uses_pairs_then_wildcards() {
-        use crate::settings::{Registry, ServerEntry, Transport};
-        let entry = |id: &str, allow: Option<&[String]>| ServerEntry {
+    /// A stdio entry `id` with `allow` as given (None: omitted).
+    fn entry(id: &str, allow: Option<&[String]>) -> crate::settings::ServerEntry {
+        crate::settings::ServerEntry {
             id: id.to_owned(),
-            transport: Transport::Stdio {
+            transport: crate::settings::Transport::Stdio {
                 command: id.to_owned(),
                 args: Vec::new(),
                 env: Vec::new(),
@@ -3364,7 +3372,14 @@ mod tests {
             allow: allow.map(|a| a.iter().cloned().collect()),
             unresolved: false,
             keep_alive: false,
-        };
+        }
+    }
+
+    /// S8, S16: the explicit pairs in server-ID order, then one `*` pair per server whose `allow` is omitted (whatever
+    /// it lists: the registration alone decides), then the two reserved pairs; within the core's 4,098 at the S1 limit.
+    #[test]
+    fn announce_uses_pairs_then_wildcards() {
+        use crate::settings::Registry;
         let names = |n: &[&str]| -> Vec<String> { n.iter().map(|s| (*s).to_owned()).collect() };
         let pair = |s: &str, t: &str| (s.to_owned(), t.to_owned());
         let registration = Registration::from(Registry::new(vec![
@@ -3386,15 +3401,38 @@ mod tests {
                 pair(RESERVED_ID, GET_TOOL_DEFINITION),
             ]
         );
-        // The most S1 admits: 62 entries over the effective set, so 64 with the reserved pairs.
-        let many: Vec<String> = (0..61).map(|i| format!("t{i:02}")).collect();
-        let full = Registration::from(Registry::new(vec![
-            entry("many", Some(&many)),
-            entry("wild", None),
-        ]));
-        let pairs = announced(&full);
-        assert_eq!(pairs.len(), 64);
-        assert_eq!(pairs[61], pair("wild", "*"));
+        // server-scale S7: the most S1 admits, 64 servers with 64 entries each, is 4,098 pairs with the reserved ones.
+        let pairs = announced(&largest());
+        assert_eq!(pairs.len(), 4098);
+        assert_eq!(pairs[4095].0, format!("{:0>32}", 63));
+    }
+
+    /// server-scale S1, S7: 64 servers with 32-byte IDs, each allowing 64 names that take 32 bytes once escaped: more
+    /// than any valid settings file of 64 KiB yields.
+    fn largest() -> Registration {
+        Registration::from(crate::settings::Registry::new(
+            (0..64)
+                .map(|s| {
+                    let names: Vec<String> = (0..64)
+                        .map(|t| format!("{}{t:02}", "\"".repeat(15)))
+                        .collect();
+                    entry(&format!("{s:0>32}"), Some(&names))
+                })
+                .collect(),
+        ))
+    }
+
+    /// server-scale S7: the `run` frame with 1 MiB of code and the largest announcement fits its cap, with room for the
+    /// JSON the input could add.
+    #[test]
+    fn the_largest_announcement_fits_the_run_frame() {
+        let frame = ToCore::wire(&run_request(&largest(), "a".repeat(1024 * 1024), None));
+        assert!(frame.len() - 4 <= MAX_RUN_FRAME, "{}", frame.len());
+        assert!(
+            frame.len() - 4 - 1024 * 1024 < 400 * 1024,
+            "the announcement stays under 400 KiB: {}",
+            frame.len()
+        );
     }
 
     #[test]
@@ -4073,6 +4111,24 @@ mod tests {
         assert_eq!(outcome["status"], json!(RESPONSE_RECEIVED), "G");
         assert!(outcome.get("result").is_some(), "G carries the result");
         assert!(outcome.get("error").is_none(), "G");
+        ds.shutdown().await;
+        probe.settled().await;
+    }
+
+    /// server-scale S4 (acceptance 5): the Worker path hands a run's script the `restarted` key a result carries.
+    #[tokio::test(start_paused = true)]
+    async fn a_run_receives_the_restarted_key() {
+        let (ds, probe) = downstream_with(Box::new(|m| vec![reply_for(m, 8)]));
+        let scope = ds.begin(Instant::now() + Duration::from_secs(5));
+        let mut r = CallToolResult::success(Vec::new());
+        r.meta = Some(serde_json::from_value(json!({crate::result::RESTARTED_KEY: true})).unwrap());
+        let (outcome, state) = tool_outcome(Ok(CallToolResponse::Complete(r)), &scope);
+        assert_eq!(state, RESPONSE_RECEIVED);
+        assert_eq!(
+            outcome["result"]["_meta"],
+            json!({crate::result::RESTARTED_KEY: true})
+        );
+        drop(scope);
         ds.shutdown().await;
         probe.settled().await;
     }
@@ -5648,6 +5704,35 @@ mod relay_order {
         assert!(a.bytes().ends_with(&cancel), "only the cancel follows");
         to_core.close();
         ended(&out, &a, task).await;
+    }
+
+    /// server-scale S7: a `run` frame exactly at its own cap is handed off; one byte over is refused as a violation, and
+    /// nothing of it is written.
+    #[tokio::test(start_paused = true)]
+    async fn a_run_frame_over_its_cap_is_refused_and_one_at_the_cap_is_not() {
+        let run = |body: usize| {
+            let mut frame = (body as u32).to_be_bytes().to_vec();
+            frame.resize(4 + body, b' ');
+            frame
+        };
+        let (out, a, task) = rig();
+        a.open();
+        out.enqueue(Kind::Run, run(MAX_RUN_FRAME));
+        let probe = a.clone();
+        until("the run frame at its cap", move || {
+            probe.len() == 4 + MAX_RUN_FRAME
+        })
+        .await;
+        assert!(!out.violation());
+        ToCore { out: out.clone() }.close();
+        ended(&out, &a, task).await;
+        let (out, a, task) = rig();
+        a.open();
+        out.enqueue(Kind::Run, run(MAX_RUN_FRAME + 1));
+        assert!(out.violation());
+        ToCore { out: out.clone() }.close();
+        ended(&out, &a, task).await;
+        assert_eq!(a.len(), 0, "no byte of the refused run frame");
     }
 
     // ------------------------------------------------ invalid inputs by phase (O-F2, O-F3), the consumer held

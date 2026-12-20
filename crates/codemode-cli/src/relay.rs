@@ -27,8 +27,11 @@ use crate::run_code::{Steps, admitted, body, launch, result_json};
 pub const RELAY_VERSION: u32 = 2;
 /// One relay frame, and each direction's total per run (spec R2).
 const MAX_FRAME: u32 = 1024 * 1024 + 64 * 1024;
+/// The `run` frame: code and input, and the largest announcement a valid settings file yields (server-scale S7).
+const MAX_RUN_FRAME: u32 = 1024 * 1024 + 576 * 1024;
 const MAX_TOTAL: u64 = 3 * 1024 * 1024;
-const MAX_ANNOUNCED: usize = 64;
+/// 64 servers with 64 `allow` entries each, and the two reserved pairs.
+const MAX_ANNOUNCED: usize = 4098;
 /// Code plus serialized input (spec R3).
 const MAX_REQUEST: usize = 1024 * 1024;
 /// How often a wait for a tool_result looks for a console signal.
@@ -85,7 +88,7 @@ fn serve<B: Backend, S: Store>(
     ]);
     out.borrow_mut().send(&hello, false).ok()?;
     let mut frames = FrameReader::new(input, MAX_FRAME, MAX_TOTAL);
-    let request = match frames.read_frame() {
+    let request = match read_run(&mut frames) {
         Ok(Some(bytes)) => validate(&bytes),
         Ok(None) | Err(WireError::Io(_) | WireError::Truncated) => return None,
         Err(e) => Err(form(&e.to_string())),
@@ -229,7 +232,7 @@ fn validate(frame: &[u8]) -> Result<Request, ErrorBody> {
         (1..=limits::MAX_MCP_ID).contains(&id.len()) && !id.chars().any(char::is_control)
     };
     if announced.len() > MAX_ANNOUNCED {
-        return Err(content("announced over 64 pairs", None));
+        return Err(content("announced over 4,098 pairs", None));
     }
     // The reserved discovery server is never announced server-wide.
     if announced
@@ -262,6 +265,14 @@ fn validate(frame: &[u8]) -> Result<Request, ErrorBody> {
         input,
         announced,
     })
+}
+
+/// Reads the `run` frame under its own cap; every later frame keeps the relay frame cap (server-scale S7).
+fn read_run<R: Read>(frames: &mut FrameReader<R>) -> Result<Option<Vec<u8>>, WireError> {
+    frames.set_max_frame(MAX_RUN_FRAME);
+    let run = frames.read_frame();
+    frames.set_max_frame(MAX_FRAME);
+    run
 }
 
 /// The core's stdout: relay frames only, within the frame and direction caps (spec R2). Room for the last `result`
@@ -944,9 +955,58 @@ mod tests {
         let mut reader =
             FrameReader::new(Cursor::new([run, &later].concat()), MAX_FRAME, MAX_TOTAL);
         if !run.is_empty() {
-            assert!(matches!(reader.read_frame(), Ok(Some(_))), "the run frame");
+            assert!(
+                matches!(read_run(&mut reader), Ok(Some(_))),
+                "the run frame"
+            );
         }
         reader
+    }
+
+    /// server-scale S7: the `run` frame may be up to 1 MiB + 576 KiB and one byte more is refused; every later frame
+    /// keeps the 1 MiB + 64 KiB relay frame cap.
+    #[test]
+    fn the_run_frame_has_its_own_cap() {
+        let run = |len: usize| framed(&vec![b' '; len]);
+        let mut at_cap = FrameReader::new(
+            Cursor::new(run(MAX_RUN_FRAME as usize)),
+            MAX_FRAME,
+            MAX_TOTAL,
+        );
+        assert!(matches!(read_run(&mut at_cap), Ok(Some(_))));
+        let mut over = FrameReader::new(
+            Cursor::new(run(MAX_RUN_FRAME as usize + 1)),
+            MAX_FRAME,
+            MAX_TOTAL,
+        );
+        assert!(matches!(read_run(&mut over), Err(WireError::FrameTooLarge)));
+        let mut later = FrameReader::new(
+            Cursor::new([run(2), run(MAX_FRAME as usize + 1)].concat()),
+            MAX_FRAME,
+            MAX_TOTAL,
+        );
+        assert!(matches!(read_run(&mut later), Ok(Some(_))));
+        assert!(matches!(later.read_frame(), Err(WireError::FrameTooLarge)));
+    }
+
+    /// server-scale S7: the announcement holds up to 4,098 pairs; one more is an invalid request.
+    #[test]
+    fn the_announcement_holds_4098_pairs() {
+        let frame = |n: usize| {
+            let pairs: Vec<String> = (0..n)
+                .map(|i| format!(r#"{{"server_id":"s{}","tool_id":"t{}"}}"#, i / 64, i % 64))
+                .collect();
+            format!(
+                r#"{{"type":"run","relay_version":2,"code":"1","announced":[{}]}}"#,
+                pairs.join(",")
+            )
+        };
+        let held = validate(frame(MAX_ANNOUNCED).as_bytes()).map(|r| r.announced.len());
+        assert_eq!(held.ok(), Some(4098));
+        let over = validate(frame(MAX_ANNOUNCED + 1).as_bytes())
+            .err()
+            .map(|e| e.code);
+        assert_eq!(over, Some(ErrorCode::InvalidRequest));
     }
 
     /// Review RR1-C11: frames that each fit, and fit together after `run` alone, exceed the direction total once `run`
@@ -1073,7 +1133,7 @@ mod tests {
             r#","input":"{}""#,
             "b".repeat(MAX_REQUEST - limits::MAX_CODE - 1)
         );
-        let pairs: Vec<String> = (0..65)
+        let pairs: Vec<String> = (0..=MAX_ANNOUNCED)
             .map(|i| format!(r#"{{"server_id":"s","tool_id":"t{i}"}}"#))
             .collect();
         let raw = |text: String| framed(text.as_bytes());

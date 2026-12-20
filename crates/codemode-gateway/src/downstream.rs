@@ -2913,6 +2913,68 @@ mod tests {
             .collect()
     }
 
+    /// server-scale S2 (acceptance 2): HTTP links are live links: one request reaches 10 scripted HTTP peers in turn
+    /// while at most 8 links are live, and the least recently used one negotiates again when it is called again.
+    #[tokio::test(start_paused = true)]
+    async fn http_links_hold_live_places() {
+        let ids: Vec<String> = (0..10).map(|i| format!("h{i:02}")).collect();
+        let call_ok = || answer(serde_json::json!({"content": [{"type": "text", "text": "ok"}]}));
+        let mut connectors = std::collections::HashMap::new();
+        let mut servers = std::collections::HashMap::new();
+        for id in &ids {
+            let (connector, server) =
+                scripted(vec![discover_ok(), call_ok(), discover_ok(), call_ok()]);
+            connectors.insert(id.clone(), connector);
+            servers.insert(id.clone(), server);
+        }
+        let registration = Registration::from(Registry::new(
+            ids.iter()
+                .map(|id| ServerEntry {
+                    id: id.clone(),
+                    transport: Transport::Http {
+                        url: Secret::test(&format!("https://{id}.example.invalid/mcp")),
+                        headers: Vec::new(),
+                    },
+                    allow: None,
+                    unresolved: false,
+                    keep_alive: false,
+                })
+                .collect(),
+        ));
+        let ds = Downstream::new(
+            registration,
+            Principal { mode: Mode::H },
+            Arc::new(UncontainedJob),
+            Launch::Remote(Box::new(move |id: &str| connectors[id].clone())),
+        );
+        let scope = ds.begin(Instant::now() + Duration::from_secs(40));
+        async fn call(scope: &RequestScope<'_>, id: &str) -> bool {
+            let target = Target::Tool(id.to_owned(), "echo".to_owned());
+            matches!(
+                scope
+                    .call_tool(&target, CallToolRequestParams::new("echo".to_owned()))
+                    .await,
+                Ok(CallToolResponse::Complete(_))
+            )
+        }
+        for id in &ids {
+            assert!(call(&scope, id).await, "{id}");
+            assert!(ds.live() <= LIVE_LINKS, "{id}: {}", ds.live());
+        }
+        assert!(call(&scope, "h00").await);
+        assert_eq!(
+            methods(&servers["h00"]),
+            [
+                "server/discover",
+                "tools/call",
+                "server/discover",
+                "tools/call"
+            ]
+        );
+        drop(scope);
+        ds.shutdown().await;
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_remote_downstream_negotiates_once_without_a_job_and_lists() {
         let (ds, server) = learn_downstream(vec![discover_ok(), tools_ok(), tools_ok()]);

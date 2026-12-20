@@ -1672,6 +1672,154 @@ mod tests {
         assert_eq!(end, SessionEnd::Eof);
     }
 
+    /// One session of `run` in `mode` over `launch` for the servers a and b listing `echo`, with `script` as the
+    /// 2025-11-25 Host.
+    async fn two_server_session<F, Fut>(mode: Mode, launch: Launch, script: F) -> SessionEnd
+    where
+        F: FnOnce(HostWire) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let (host_in, guard_in) = duplex(1 << 20);
+        let (guard_out, host_out) = duplex(1 << 20);
+        let host = HostWire {
+            to: host_in,
+            from: BufReader::new(host_out),
+            next: 1,
+            modern: false,
+            name: expected_client_name(Host::Codex),
+        };
+        let ((end, _, _), ()) = timeout(Duration::from_secs(3600), async {
+            tokio::join!(
+                run(
+                    Registration::listed(&[("a", &["echo"]), ("b", &["echo"])]),
+                    "session",
+                    Profile {
+                        mode,
+                        record: false,
+                    },
+                    HintResult::Unverified,
+                    Arc::new(FakeJob(Ok(()))),
+                    launch,
+                    CoreLaunch::unavailable(),
+                    None,
+                    guard_in,
+                    guard_out,
+                    std::future::pending::<()>(),
+                ),
+                script(host)
+            )
+        })
+        .await
+        .expect("the session ends within the bound");
+        end
+    }
+
+    async fn tool_names(host: &mut HostWire) -> Vec<String> {
+        let (r, _) = host.request("tools/list", json!({})).await;
+        r["result"]["tools"]
+            .as_array()
+            .unwrap_or_else(|| panic!("a listing: {r}"))
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    /// server-scale S5 (acceptance 6): a collection step holds the admission slot for at most `STEP_HOLD`: a Host
+    /// request that arrives while a step waits on a server that never answers its list starts once the step gives the
+    /// slot back, inside the admission wait, and completes.
+    #[tokio::test(start_paused = true)]
+    async fn a_step_gives_the_slot_back_to_a_waiting_host_request() {
+        let Launch::Pipes(open) = recipient(Arc::new(AtomicUsize::new(0))) else {
+            unreachable!("the recipient is a pipe launch")
+        };
+        let listing = Arc::new(tokio::sync::Notify::new());
+        let heard = listing.clone();
+        let launch = Launch::Pipes(Box::new(move |id: &str| {
+            if id != "a" {
+                return open(id);
+            }
+            // a answers its handshake and never its tools/list.
+            let (ours, theirs) = duplex(1 << 20);
+            let heard = heard.clone();
+            tokio::spawn(async move {
+                let (r, mut w) = split(theirs);
+                let mut lines = BufReader::new(r).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let m: Value = serde_json::from_str(&line).unwrap();
+                    let out = match m["method"].as_str() {
+                        Some("server/discover") => json!({"jsonrpc": "2.0", "id": m["id"],
+                            "error": {"code": -32601, "message": "Method not found"}}),
+                        Some("initialize") => json!({"jsonrpc": "2.0", "id": m["id"], "result": {
+                            "protocolVersion": "2025-11-25", "capabilities": {"tools": {}},
+                            "serverInfo": {"name": "scripted", "version": "1"}}}),
+                        Some("tools/list") => {
+                            heard.notify_one();
+                            continue;
+                        }
+                        _ => continue,
+                    };
+                    if w.write_all(format!("{out}\n").as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+            });
+            let (r, w) = split(ours);
+            Ok::<Pipes, std::io::Error>((Box::new(r), Box::new(w)))
+        }));
+        let end = two_server_session(Mode::G, launch, |mut host| async move {
+            host.ready().await;
+            // a's step holds the slot from its tools/list on.
+            listing.notified().await;
+            let asked = tokio::time::Instant::now();
+            let (r, _) = host
+                .request(
+                    "tools/call",
+                    json!({"name": "get_tool_definition", "arguments": {"server_id": "b", "tool_id": "echo"}}),
+                )
+                .await;
+            let waited = tokio::time::Instant::now() - asked;
+            assert!(
+                r["result"].is_object() && r["result"]["isError"] != json!(true),
+                "{r}"
+            );
+            assert!(waited <= downstream::STEP_HOLD, "{waited:?}");
+        })
+        .await;
+        assert_eq!(end, SessionEnd::Eof);
+    }
+
+    /// server-scale S6 (acceptance 7): an entry that becomes ready after the first H publication is announced to a
+    /// 2025-11-25 Host with one `tools/list_changed`, and the next list holds its tools; the refresh of an entry with
+    /// the same tools announces nothing (a second notice would stand where the list's answer is read).
+    #[tokio::test(start_paused = true)]
+    async fn a_later_entry_is_announced_to_the_host_once() {
+        let Launch::Pipes(open) = recipient(Arc::new(AtomicUsize::new(0))) else {
+            unreachable!("the recipient is a pipe launch")
+        };
+        let b_starts = AtomicUsize::new(0);
+        let launch = Launch::Pipes(Box::new(move |id: &str| {
+            // b's first two starts fail: the sweep at serve start and the first list's own step.
+            if id == "b" && b_starts.fetch_add(1, Ordering::SeqCst) < 2 {
+                return Err(std::io::ErrorKind::NotFound.into());
+            }
+            open(id)
+        }));
+        let end = two_server_session(Mode::H, launch, |mut host| async move {
+            host.ready().await;
+            assert_eq!(tool_names(&mut host).await, ["a__echo"]);
+            // The refresh sweep re-lists a (unchanged) and lists b.
+            tokio::time::sleep(downstream::REFRESH + Duration::from_secs(5)).await;
+            let notice = host.recv().await;
+            assert_eq!(
+                notice,
+                json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
+            );
+            assert_eq!(tool_names(&mut host).await, ["a__echo", "b__echo"]);
+        })
+        .await;
+        assert_eq!(end, SessionEnd::Eof);
+    }
+
     /// B3B-F5, the handlers. The recipient answers in time; the check that prepares the reply for the Host then reads
     /// the clock past the work deadline. The check is controlled, not timed: the scripted read (in time / past the
     /// deadline) is consumed by the very preparation check of the handler, and the other facts are independent: the

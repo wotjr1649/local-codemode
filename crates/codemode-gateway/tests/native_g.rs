@@ -181,6 +181,28 @@ impl Gw {
         id
     }
 
+    /// Waits until a Host search no longer marks the catalog incomplete (server-scale S5, S6): an in-code search reads
+    /// the same catalog, which the collection sweep at serve start fills in the background.
+    fn catalogued(&mut self) {
+        let until = Instant::now() + Duration::from_secs(30);
+        loop {
+            let id = self.next;
+            self.next += 1;
+            self.send(json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": {"name": "search_tools", "arguments": {"query": "echo"}}}));
+            let r = self.recv(Duration::from_secs(10));
+            assert_eq!(r["id"], json!(id));
+            if r["result"]["structuredContent"].get("incomplete").is_none() {
+                return;
+            }
+            assert!(
+                Instant::now() < until,
+                "blocked: the catalog stayed incomplete: {r}"
+            );
+            thread::sleep(Duration::from_millis(200));
+        }
+    }
+
     /// The result of one run, within the 26 s backstop plus a margin.
     fn run(&mut self, code: &str) -> Value {
         let id = self.start_run(code);
@@ -690,6 +712,7 @@ fn fixed_fixtures_end_to_end() {
     );
     assert_eq!(calls[1]["rpc_error_code"], -32000);
 
+    gw.catalogued();
     let (value, calls) = ok(&gw.run(&fixture("relay", "g-discover")));
     assert_eq!(
         value,
@@ -697,8 +720,10 @@ fn fixed_fixtures_end_to_end() {
     );
     for c in &calls.as_array().unwrap()[..2] {
         assert_eq!(c["route"], "discovery");
-        assert!(c["metadata_sends"].as_u64().unwrap() >= 1);
     }
+    // The search reads the catalog and sends nothing; the definition reads the live listing (server-scale S6).
+    assert_eq!(calls[0]["metadata_sends"], 0);
+    assert!(calls[1]["metadata_sends"].as_u64().unwrap() >= 1);
     assert_eq!(
         (&calls[2]["route"], &calls[2]["tool_sends"]),
         (&json!("tool"), &json!(1))

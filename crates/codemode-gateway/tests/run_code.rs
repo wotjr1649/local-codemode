@@ -824,6 +824,92 @@ async fn forged_and_reserved_calls_are_denied_with_no_send() {
     s.close().await;
 }
 
+/// server-scale S1, S7 (acceptance 8): with 64 servers allowing 64 tools each, the run frame announces all 4,098 pairs;
+/// a run finds a tool of the last-registered server by search and calls it, and is denied a tool outside the
+/// registration with no send.
+#[tokio::test(start_paused = true)]
+async fn a_run_reaches_the_last_of_64_servers() {
+    let mut allow = vec!["echo".to_owned()];
+    allow.extend((1..64).map(|i| format!("t{i:02}")));
+    let allow: Vec<&str> = allow.iter().map(String::as_str).collect();
+    let ids: Vec<String> = (0..64).map(|i| format!("s{i:02}")).collect();
+    let servers: Vec<(&str, &[&str])> = ids.iter().map(|id| (id.as_str(), &allow[..])).collect();
+    let (launch, mut cores) = cores();
+    let mut s = session(
+        Mode::G,
+        Rev::Legacy,
+        registration_of(&servers),
+        synth(),
+        launch,
+    )
+    .await;
+    s.settled().await;
+    s.start_call("run_code", json!({"code": "g"})).await;
+    let mut core = cores.next().await;
+    let run = core.open().await;
+    assert_eq!(run["announced"].as_array().unwrap().len(), 4098);
+    core.started().await;
+    let mut found = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut call_id = 0;
+    loop {
+        let mut args = json!({"query": "echo"});
+        if let Some(c) = &cursor {
+            args["cursor"] = json!(c);
+        }
+        let outcome = core
+            .call(call_id, "__codemode__", "search_tools", args)
+            .await;
+        call_id += 1;
+        let page = &outcome["result"]["structuredContent"];
+        found.extend(
+            page["items"]
+                .as_array()
+                .unwrap_or_else(|| panic!("a search page: {outcome}"))
+                .iter()
+                .map(|i| i["server_id"].as_str().unwrap().to_owned()),
+        );
+        match page["next_cursor"].as_str() {
+            Some(c) => cursor = Some(c.to_owned()),
+            None => break,
+        }
+    }
+    assert_eq!(found, ids, "every server's echo, in server order");
+    let before = s.sent();
+    let echo = core
+        .call(call_id, "s63", "echo", json!({"message": "hi"}))
+        .await;
+    assert_eq!(echo["status"], "response_received", "{echo}");
+    let denied = json!({"status": "not_dispatched", "error": gw_body("AuthorizationDenied")});
+    assert_eq!(
+        core.call(call_id + 1, "s63", "forge", json!({})).await,
+        denied
+    );
+    assert_eq!(
+        core.call(call_id + 2, "s64", "echo", json!({})).await,
+        denied
+    );
+    assert_eq!(
+        s.sent()[1],
+        before[1] + 1,
+        "the one call went out; the denied ones sent nothing"
+    );
+    let mut calls: Vec<Value> = (0..=call_id)
+        .map(|i| call_entry(i, "response_received"))
+        .collect();
+    calls.extend((call_id + 1..call_id + 3).map(|i| call_entry(i, "not_dispatched")));
+    core.result(completed(json!(0), json!([]), json!(calls)))
+        .await;
+    let r = s.recv().await;
+    let ledger = &r["result"]["structuredContent"]["codemode"]["run"]["calls"];
+    assert_eq!(ledger[call_id as usize]["route"], "tool", "{r}");
+    assert_eq!(
+        ledger[call_id as usize]["downstream_state"],
+        "response_received"
+    );
+    s.close().await;
+}
+
 /// AC-6, AC-4: in-code search and definition (with ts) equal the Host result minus resultType, a denied describe is
 /// the Host isError result (returned, not thrown), and discovery sends count as metadata sends.
 #[tokio::test(start_paused = true)]
