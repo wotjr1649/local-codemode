@@ -5,7 +5,7 @@ Status: draft
 
 The fixed Worker already distinguishes a failed connect from a failed loopback write. The CLI can credit a write error as a denial even though the connection succeeded. It also groups the two loopback families, ignores some listener errors and can report a failed collector as a large accept count. An empty receiver and a timeout leave several causes possible.
 
-The [timing change](../conformance-network-timing/spec.md) separated Host setup from Worker admission. [P5 S12](../p5-distribution/spec.md) reserves a change to the verdict for a separate review. The remaining question is what evidence establishes denial on each path.
+The [timing change](../conformance-network-timing/spec.md) separated Host setup from Worker admission. [P5 S12](../archive/p5-distribution/spec.md) reserves a change to the verdict for a separate review. The remaining question is what evidence establishes denial on each path.
 
 ## Outcome
 

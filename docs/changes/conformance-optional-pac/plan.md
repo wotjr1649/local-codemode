@@ -39,7 +39,7 @@ For later, separately authorized live checks use the unmodified C-09 syntax in Â
 
 ## CI
 
-No workflow edit, dispatch or hosted Native run. Release evidence requires the reviewed release bytes under [S11](../p5-distribution/spec.md). No developer build or supplemental observation can replace them.
+No workflow edit, dispatch or hosted Native run. Release evidence requires the reviewed release bytes under [S11](../archive/p5-distribution/spec.md). No developer build or supplemental observation can replace them.
 
 ## Risks
 

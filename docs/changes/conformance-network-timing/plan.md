@@ -18,7 +18,7 @@ Base `main` at `c858543a9bd88f368a02105cf86b57410a24bda1`. Design branch `design
 
 ## Inputs and conditions
 
-The [workspace](../../specs/workspace.md) rules, [Native gates](../../specs/native-gate.md), [C-09](../../specs/conformance.md#c-09) and the [P5 failure and release rules](../p5-distribution/intent.md) apply. Use the pinned toolchain, unchanged locks and reviewed dependencies. Windows x64, pwsh 7. Set `CARGO_NET_OFFLINE=true` and `RUSTUP_AUTO_INSTALL=0` for development. No real endpoints, Worker, install or system changes in the unit tests.
+The [workspace](../../specs/workspace.md) rules, [Native gates](../../specs/native-gate.md), [C-09](../../specs/conformance.md#c-09) and the [P5 failure and release rules](../archive/p5-distribution/intent.md) apply. Use the pinned toolchain, unchanged locks and reviewed dependencies. Windows x64, pwsh 7. Set `CARGO_NET_OFFLINE=true` and `RUSTUP_AUTO_INSTALL=0` for development. No real endpoints, Worker, install or system changes in the unit tests.
 
 ## Commands and expected assertions
 
