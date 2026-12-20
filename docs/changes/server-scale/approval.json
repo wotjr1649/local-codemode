@@ -10,6 +10,18 @@
       "date": "2026-12-20",
       "by": "owner",
       "source": "chat"
+    },
+    "design": {
+      "id": "7540008e498d974e",
+      "files": [
+        "intent.md",
+        "plan.md",
+        "spec.md"
+      ],
+      "digest": "b3a5ff9deb324b9bbbb0f197915c6bd22468a92bb9cbb018bbb6c94a9f36ccfb",
+      "date": "2026-12-20",
+      "by": "owner",
+      "source": "chat"
     }
   }
 }
