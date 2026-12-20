@@ -1,0 +1,21 @@
+{
+  "version": "0.1.1",
+  "assets": {
+    "codemode-gateway.exe": {
+      "url": "https://github.com/wotjr1649/local-codemode/releases/download/v0.1.1/codemode-gateway.exe",
+      "sha256": "1cef3a58e9a348dfcd4e555583b1d41d05dada6e98082e5ea58f8b0a37bd9943"
+    },
+    "codemode.exe": {
+      "url": "https://github.com/wotjr1649/local-codemode/releases/download/v0.1.1/codemode.exe",
+      "sha256": "4dacd710470cf5b87e0fbd4f0f5e59726453ed265da0c48a7d2d36772a10a652"
+    },
+    "codemode-worker.exe": {
+      "url": "https://github.com/wotjr1649/local-codemode/releases/download/v0.1.1/codemode-worker.exe",
+      "sha256": "537757f3172634b0828bf98f338636dc57ec71a0e9f4de6c73e186174f9539ba"
+    },
+    "install.ps1": {
+      "url": "https://github.com/wotjr1649/local-codemode/releases/download/v0.1.1/install.ps1",
+      "sha256": "36ce903b84d574aa3befae211fe46e58671c52be9483b97de5c43e364f3edff0"
+    }
+  }
+}
