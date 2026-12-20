@@ -45,7 +45,7 @@ scalar preservation (2026-07-28 Host) are pinned with the 2026-07-28 synth.
 | D02 | Request metadata, identity, logging | `_meta` optional; identity in `InitializeRequestParams.clientInfo` (required); `logging/setLevel` | `RequestMetaObject` required on every request: `io.modelcontextprotocol/protocolVersion`, `io.modelcontextprotocol/clientCapabilities`; optional `io.modelcontextprotocol/clientInfo`; optional `io.modelcontextprotocol/logLevel` replaces `logging/setLevel`, and without it a server must not send request log notifications; `ListToolsRequest.params` required | Since p4-server-registry S9 no client name is checked: another name, in `initialize` or in any 2026-07-28 request, is accepted, and an absent or malformed request `clientInfo` proceeds; only a 2025-11-25 `initialize` without a well-formed `clientInfo` is refused. Missing, `null` or malformed required metadata (also absent `params`) is refused. The Gateway advertises no logging; `logging/setLevel` gets `-32601`; log notifications from synth in a 2026-07-28 session are deliberate fault injections (`notify-during`, `notify-after`, the receive-cap case) | 25/initialize-identity-mismatch, 25/initialize-identity-missing, 26/lifecycle-discover, 26/h-scripted-replies #10 |
 | D03 | Server and result identity | `InitializeResult.serverInfo` (required); result `_meta` open | `DiscoverResult` has no `serverInfo`; optional `_meta["io.modelcontextprotocol/serverInfo"]` (`ResultMetaObject`) | Gateway identity in the location of the session's revision; result and block `_meta` from synth pass unchanged; the Gateway origin key in a downstream result is `ProtocolError` (R8) | 25/g-discovery, 26/lifecycle-discover, 26/h-scripted-replies #5, 25/h-modern-synth #7 |
 | D04 | Capabilities | `tasks` in client and server capabilities, `Tool.execution`, `ClientCapabilities.roots.listChanged` and `notifications/roots/list_changed` | Core task members and `ToolExecution` removed (task extension in `extensions`); roots list-change capability and notification removed | Gateway advertises only `tools: {listChanged: false}` in both (R3); declares no tasks, extensions or roots downstream and requests no roots feature; capabilities and annotations grant nothing (R4, R5) | 25/g-discovery, 26/lifecycle-discover |
-| D05 | Cache hints | No hint fields on list results | `CacheableResult` (`ListToolsResult`, `DiscoverResult`): required `ttlMs` (integer >= 0), `cacheScope` (`public`/`private`) | Host lists: `ttlMs: 0`, `cacheScope: "private"` for a 2026-07-28 Host, no hint fields for 2025-11-25 (R4); synth's positive hint (3,600 s, also `public` from a scripted peer) is ignored: every search, definition and H list sends a new downstream tools/list, and a failed fetch is an error, never the earlier result (R7) | 25/g-discovery, 25/g-display-and-closed, 26/lifecycle-discover, 26/g-list-downstream-error, 26/h-empty-allow |
+| D05 | Cache hints | No hint fields on list results | `CacheableResult` (`ListToolsResult`, `DiscoverResult`): required `ttlMs` (integer >= 0), `cacheScope` (`public`/`private`) | Host lists: `ttlMs: 0`, `cacheScope: "private"` for a 2026-07-28 Host, no hint fields for 2025-11-25 (R4); synth's positive hint (3,600 s, also `public` from a scripted peer) is ignored: every definition sends a new downstream tools/list; a search and an H list read the catalog that collection steps fill and refresh (server-scale S5), and a failed fetch is an error or a failed entry, never the earlier result (R7) | 25/g-discovery, 25/g-display-and-closed, 26/lifecycle-discover, 26/g-list-downstream-error, 26/h-empty-allow |
 | D06 | Result discriminator | No `resultType` | `Result.resultType` required (`"complete"`, `"input_required"`, extension values such as `"task"`) | `resultType: "complete"` on every result to a 2026-07-28 Host, absent for 2025-11-25; any complete reply that is not a complete tool result, or that cannot be decoded, is `UnsupportedFeature` / `response_received` (R8) | 26/h-inline-legacy-synth, 26/h-scripted-replies |
 | D07 | Tool input schema | `Tool.inputSchema` with root `type: "object"` | Root `type: "object"` still required; any JSON Schema keywords | Passed JSON-equal, including composition, `$ref`/`$defs` and conditional keywords, in H lists and G definitions (R4) | 25/g-display-and-closed #2, 25/h-unexpressible-and-null #1, 26/h-scripted-replies #1 |
 | D08 | Tool output schema | `Tool.outputSchema` root `type: "object"` | Any JSON Schema object (array, scalar, union roots) | H: a tool whose `outputSchema` the Host revision cannot express is left out of that list and counted; a direct call is still decided by R5; a 2026-07-28 Host gets it JSON-equal. G returns it as application JSON (R4). Source in all three cases is a valid 2026-07-28 peer | 25/h-unexpressible-and-null, 25/g-display-and-closed, 26/h-scripted-replies #1 |
@@ -54,7 +54,7 @@ scalar preservation (2026-07-28 Host) are pinned with the 2026-07-28 synth.
 | D11 | Tasks | Core task types, `CallToolRequestParams.task`, wrapped `CreateTaskResult` (`{task: {...}}`, `ttl`, `pollInterval`) | Task extension `io.modelcontextprotocol/tasks`, flattened task reply `resultType: "task"` (`ttlMs`, `pollIntervalMs`) | A task reply of either shape is `UnsupportedFeature` / `response_received` with no polling (R8). Normal synth refuses the undeclared task with JSON-RPC `-32021`, passed as a downstream error (R6) | 26/h-scripted-replies #2, 26/h-legacy-scripted-peer #3, 25/h-modern-synth #9, 26/h-modern-synth #8 |
 | D12 | Content blocks | text, image, audio, resource_link, resource | Same five; `_meta` typed as `MetaObject` | All five blocks, their order, annotations, embedded text and blob resources and block `_meta` (nested `null` included) JSON-equal (R8) | 25/h-legacy-synth #3, 25/h-modern-synth #3, 26/h-inline-legacy-synth #2, 26/h-scripted-replies #5 |
 | D13 | Server-to-client requests, sampling-only blocks | Separate requests (sampling, roots, elicitation); `tool_use` / `tool_result` exist only in sampling messages | No server request type; embedded in `InputRequiredResult`; sampling-only blocks still not ordinary content | A request from synth closes the synth connection (R7); an in-flight call ends `outcome_unknown`. A tool result carrying a sampling-only block is unsupported complete-reply data: `UnsupportedFeature` / `response_received` | 26/h-scripted-replies #8 #12 |
-| D14 | Errors | `Error {code, message, data?}`; `-32002` resource not found | Same envelope; new `-32020`, `-32021` (`data.requiredCapabilities`), `-32022` (`data.requested`, `data.supported`); `-32002` reserved, "replaced by `-32602`" (`schema.ts` comment) | H downstream JSON-RPC error: same code, except `-32002` becomes `-32602` for a 2026-07-28 Host; message `"downstream error"`; data `{"codemode": {"error": "DownstreamError", "call_state": "response_received"}}` on calls. A list error leaves the server out (p4-server-registry S8): of an H list, counted; of a G search, named in its fixed line `server <id> unavailable: DownstreamError`. A G definition error: `DownstreamError` result. `isError: true` stays a result (R8) | 25/h-modern-synth, 26/h-inline-legacy-synth, 26/h-modern-synth, 26/h-legacy-scripted-peer, 26/g-list-downstream-error |
+| D14 | Errors | `Error {code, message, data?}`; `-32002` resource not found | Same envelope; new `-32020`, `-32021` (`data.requiredCapabilities`), `-32022` (`data.requested`, `data.supported`); `-32002` reserved, "replaced by `-32602`" (`schema.ts` comment) | H downstream JSON-RPC error: same code, except `-32002` becomes `-32602` for a 2026-07-28 Host; message `"downstream error"`; data `{"codemode": {"error": "DownstreamError", "call_state": "response_received"}}` on calls. A list error leaves the server out (p4-server-registry S8): of an H list, counted; of a G search, named in its fixed line `server <id> unavailable: DownstreamError` (tools unit tests since server-scale). A G definition error: `DownstreamError` result. `isError: true` stays a result (R8) | 25/h-modern-synth, 26/h-inline-legacy-synth, 26/h-modern-synth, 26/h-legacy-scripted-peer, 26/g-list-downstream-error |
 | D15 | URL elicitation error | `-32042` with `data.elicitations` | Not defined (reserved) | Code kept, message and data replaced (R8); no interaction | 26/h-scripted-replies #6 |
 | D16 | Cancellation, subscriptions | `CancelledNotificationParams.requestId` optional in JSON, but its normative comment requires it for non-task requests; `resources/subscribe` / `unsubscribe` | `requestId` required; only the client cancels ordinary requests (a stdio server cancels only to end a `subscriptions/listen` stream); `subscriptions/listen`, acknowledgement, `io.modelcontextprotocol/subscriptionId` notification metadata; old subscribe/unsubscribe removed; `notifications/tools/list_changed` only on a requested stream | Host cancel: waiting request removed with no response; active request cancelled downstream, `outcome_unknown`, no response; repeat is a no-op. A cancel without `requestId` or with `null` is dropped and counted (no response, no downstream send), in both revisions (R7, R8). `subscriptions/listen` and other unlisted requests get `-32601`; a subscription notification is dropped. A downstream `tools/list_changed` during a request (fault injection under 2026-07-28) ends it with `MetadataChanged` | 26/h-admission-and-cancel, 25/h-deadline-and-list-changed, 26/lifecycle-discover #11 |
 
@@ -95,7 +95,7 @@ One file per case: `<host revision>/<name>.json`. Fields:
   - `no_response`: request ids that get no response. Any other output line, a response to an unlisted id or any
     Gateway-to-Host notification fails the case.
   - `downstream_sends`: the R5 send counters at the end of the case for `tools/list`, `tools/call` and
-    `notifications/cancelled`; `synth_starts`: synth spawn attempts, the background start and each restart included.
+    `notifications/cancelled`; `synth_starts`: synth spawn attempts, the collection step's start and each restart included.
     Lifecycle messages are not compared here; a start's negotiation is charged to no request (p4-server-registry S7).
   - `record`: the in-memory projection of the session's R11 record (`host_revision`, `synth_revision` with `none`
     when not negotiated, `late_replies`, `unexpressible_tools`); every profile has `record: false`, so no file is
@@ -104,8 +104,9 @@ One file per case: `<host revision>/<name>.json`. Fields:
     test observes it through a fixed in-process seam that reports each work request's terminal state; it never infers
     it from missing output, never echoes the expected value, and the product record gains no payload data for it.
   - `null` in a counter or record field means "not compared", allowed only where section 5 says so.
-- Before the first Host message the test waits until the background start of every server whose `allow` is not empty
-  has ended (no start without a Job), so a G search sees a started server.
+- Before the first Host message the test waits until the first collection sweep of the serve task has ended
+  (server-scale S5), so a G search and an H list read a filled catalog. The sweep's own sends are not counted in
+  `downstream_sends`; the link a step started is stopped after it, so a later use starts it again.
 - A case ends when every expected response has arrived, every `after` condition has held, every cancelled handler has
   reached its terminal state and every process the case owns has reached the specified state; the test then closes the
   Host input, drains and checks all remaining output (forbidden extra lines included), and reads counters, effects and
@@ -124,7 +125,7 @@ request id; "long id" is the 3,000-character id in 26/h-scripted-replies.
 | G `search_tools`: match by tool_id, title, description, case-insensitive, sorted, allowed only | 25/g-discovery #2 #3, 25/g-display-and-closed #1, 26/g-list-downstream-error #2 |
 | G `search_tools`: denied or unregistered tools absent, no other signal | 25/g-discovery #3, 25/g-no-servers #2 |
 | G `search_tools`: malformed (empty and 257-character query, `null`, non-numeric and past-the-end `"20"` cursor, non-object arguments) | 25/g-discovery #9–#12 #18 #19 |
-| G `get_tool_definition`: found, with and without title and output_schema | 25/g-discovery #4, 25/g-display-and-closed #2 |
+| G `get_tool_definition`: found, with and without title and output_schema | 25/g-discovery #4, 25/g-display-and-closed #2, 26/g-list-downstream-error #3 |
 | G `get_tool_definition`: not allowed, unknown, unregistered server, no registration (same result) | 25/g-discovery #5–#7, 25/g-no-servers #3 |
 | G `get_tool_definition`: malformed | 25/g-discovery #8 |
 | G `run_code`: synth not started / already started | 25/g-no-servers #4, 25/g-discovery #13 |
@@ -167,7 +168,7 @@ request id; "long id" is the 3,000-character id in 26/h-scripted-replies.
 | `MetadataChanged` | `MetadataChanged` / `outcome_unknown`, one downstream cancel | 25/h-deadline-and-list-changed #2 |
 | Host cancellation | no response, `outcome_unknown` (effects), one downstream cancel | 26/h-admission-and-cancel #1 |
 | Late reply | discarded, counted, no state change | 26/h-scripted-replies #9 #10 #11 (`late_replies: 2`) |
-| G search with a closed or failing server | success: the server left out, `server <id> unavailable: <Code>` after the JSON in the one text block, `isError` false | 25/g-display-and-closed #3 (unparsable line during the search) #4, 26/g-list-downstream-error #3 |
+| G search with a closed or failing server | success: the server left out, `server <id> unavailable: <Code>` after the JSON in the one text block, `isError` false | 25/g-display-and-closed #4 (after an unparsable line during definition #3) |
 | G discovery errors (no `call_state`) | `InvalidRequest`, `AuthorizationDenied`, `DownstreamError`, `ServerUnavailable`, `UnsupportedFeature` | 25/g-discovery, 26/g-list-downstream-error, 25/g-no-servers |
 | H tools/list errors (no `call_state`) | Gateway: `-32000`; a server's own failure leaves it out of the list instead (26/h-legacy-scripted-peer #1 #2, 26/h-job-unavailable #1) | 26/h-modern-synth #11 |
 
@@ -282,6 +283,14 @@ No open disagreement is recorded. These vectors were not run against the impleme
 
 ## 7. Approved vector hashes
 
+Changed by server-scale (owner approval pending; this paragraph is replaced by the approval record): H sessions declare
+`tools.listChanged: true`; a search and an H list read the catalog and send nothing, the collection sweep at serve start
+is not counted and its link is stopped after its step, so a later use starts synth again; in-code searches have no
+metadata sends. `2025-11-25/g-display-and-closed.json`, `2026-07-28/g-list-downstream-error.json` and
+`2026-07-28/h-legacy-scripted-peer.json` also change their steps or purpose (a definition, which reads the live
+listing, takes the place of a search that would have listed again). The new hashes of the 17 changed files are in the
+table below.
+
 Approved by the owner on 2026-12-19 (chat), p4b-session-http: the hashes of `2025-11-25/h-deadline-and-list-changed.json` and
 `2026-07-28/h-scripted-replies.json` below are new. Both encode the old 5 s request deadline, which P4b replaces by
 40 s: the first now scripts a 41 s delay on a synthetic peer, the second changed its one delay from 6000 to 41000 ms.
@@ -322,32 +331,32 @@ SHA-256 of each file's exact bytes (the folder is stored with `-text` in `.gitat
 
 | Vector | SHA-256 |
 |---|---|
-| `2025-11-25/g-discovery.json` | `d4834f52b7922b0a2b3b3779e62d90505b4f711465f3971ca3ccfe708689512d` |
-| `2025-11-25/g-display-and-closed.json` | `9727c5b2fc19a719183118526575e24281bcc67aa7040f55779ac47d5e23a1a9` |
+| `2025-11-25/g-discovery.json` | `2d1c73da582c289cfe95c9a0022934a5d013f2018c4e2b93526339ecaa970906` |
+| `2025-11-25/g-display-and-closed.json` | `edc5c037e4dbd8dfead67384a5823f6d01fae84cdc2228fa7195ca5a40dbe66b` |
 | `2025-11-25/g-no-servers.json` | `e8cb6849b34d5b3533d92acde498b84669b9d0d86d7f5b0a0f9f23a1995157bf` |
-| `2025-11-25/g-run-code-legacy-synth.json` | `f639918d00d48de9875b52ecab37dbe4f2d9d3cd05259b865831b4309b63e30c` |
-| `2025-11-25/g-run-code.json` | `9b15b6b93ecd91afc444aa2561208163ad2e67ad8ffdd3da378b12a61e0e2e2c` |
-| `2025-11-25/h-deadline-and-list-changed.json` | `d1e63760ebc47b1107a0268a2b0ffeef2237f0ff3ae960fd2a95e9b05654d3cd` |
-| `2025-11-25/h-legacy-synth.json` | `da34605d66500b4e165e8cd98bf89ae82302c988b2edfa398e468fc71c3943b5` |
-| `2025-11-25/h-modern-synth.json` | `ae97cb65044a831a700a0230b6fa91ab349e32575bbada78af00dc32b4ad1153` |
-| `2025-11-25/h-unexpressible-and-null.json` | `9769497de1f76d407664fe17fa3a0ca2dd3d6c32dd1ac0cb7e4b39ec3cc97471` |
+| `2025-11-25/g-run-code-legacy-synth.json` | `a0d8bfcdd1ff98f54688c0d54b9a1f607652c458273cca1b419e34b9cc4336c6` |
+| `2025-11-25/g-run-code.json` | `278c73e6c3bcc4bd9bc133ade4c480a2c21c1dd7bcc097cd462ff1f9226a2b6a` |
+| `2025-11-25/h-deadline-and-list-changed.json` | `d90a96c804703c6ea2eda7a35b0b042df6a2c41f130aefa4f9e3909399154027` |
+| `2025-11-25/h-legacy-synth.json` | `7fd05bcb4b5b89035cafd4b7db5b4e03591d35e1c97452ed9927ef18dfb77352` |
+| `2025-11-25/h-modern-synth.json` | `3a0863d7109d889a77293156389f9987513aef537e1a9d7eb0e9f0e7ea2bae5e` |
+| `2025-11-25/h-unexpressible-and-null.json` | `02562708a559a5bef44dc2962b4feffcd87cb388801efbc25a4694a6e1f06c72` |
 | `2025-11-25/initialize-identity-mismatch.json` | `215ca9d27b34e5fa70046e76c3590ec4bcf6b4e8210391091463ea7d7125a773` |
 | `2025-11-25/initialize-identity-missing.json` | `0c917b86e1dc35cf5162905e286751f506c5792c1f8606ecfb5d9f4097bb95be` |
 | `2025-11-25/initialize-proposes-2026.json` | `2a074350bff7738f1ea02910995d0ec8f339796acc777ba1fbe7341fa7402bb4` |
 | `2025-11-25/initialize-third-revision.json` | `2214c9131a44b56a3253d39779d1445e1d62546251c9af60f140812e0207e8ff` |
-| `2026-07-28/g-list-downstream-error.json` | `ac5144150d6c091252626b9bcceb30cdabe670ff2cb72df3736a1bbb022094dc` |
-| `2026-07-28/g-run-code-legacy-synth.json` | `5ca7877323eef17e197e960826e143a92aeed09672bdc095acb80da5678a3c46` |
-| `2026-07-28/g-run-code.json` | `25a4bb234bb2334222df57873319f1c3d15c3e217fc302cbd06fbdd671b7ffec` |
-| `2026-07-28/h-admission-and-cancel.json` | `6f5dc2c8214fec08d626073814802cf7850bb998436f1afed32019ef2df022b7` |
+| `2026-07-28/g-list-downstream-error.json` | `7443a7b7b87cade74886a80fb597f817fa0322bbafd254ab55e7c2f20c4a46a0` |
+| `2026-07-28/g-run-code-legacy-synth.json` | `15f4b783017c428a74c353c113116759d3a2e79a1e98fd52ce8392851f6c6b14` |
+| `2026-07-28/g-run-code.json` | `fc5d69cfd3619bb1188fab1b6e43f18ef2f07e8f5f9943aad2a837c7d13c97df` |
+| `2026-07-28/h-admission-and-cancel.json` | `a8156282baf098b0d5e8a287fc2ace0d4bb495b54459f3ef6a29f3b3f4234cce` |
 | `2026-07-28/h-child-job-membership.json` | `b16c8072ca98662001b703897ff662021da342f38ff75770ecc5712acd5fd87f` |
 | `2026-07-28/h-empty-allow.json` | `61aa32c102f484febba64ebad992dd70352e822d088ecbe3be716a3f5f5a7caa` |
-| `2026-07-28/h-inline-legacy-synth.json` | `ce6ded769c2bd44da4110661b3c9a2e07ccebb9261ae1f87d0bade4abb087834` |
+| `2026-07-28/h-inline-legacy-synth.json` | `de0e5e052f5f613e8ada3deff2d26a1f84f460f3b677b8014f518ce21e6a5b71` |
 | `2026-07-28/h-job-unavailable.json` | `5517b03bdaa8bd3d608d69d602b9411f890a794498b4aedab14a90ec16794fcc` |
-| `2026-07-28/h-legacy-scripted-peer.json` | `32df9dfbbe7fd5e257d4f25633bb85ca6ceeb1ee05419d3bb8074d49a5253b12` |
-| `2026-07-28/h-modern-synth.json` | `34a5d356d44ee98bfc89278db42c12a26c06908e581aae7657c042c8d60d1ff4` |
+| `2026-07-28/h-legacy-scripted-peer.json` | `fa3f1293746d361234125f1f95f958e4dcadbae565e29554812841e86775ea59` |
+| `2026-07-28/h-modern-synth.json` | `5c514e5fbc649a9d21d2c8f6558b9d55c0ddf5dcaba949f49cfccdf070654a53` |
 | `2026-07-28/h-negotiation-third-revision.json` | `e58a4692abb81603eba9da8078ea7383417f3fe5b710f7f4364e1432b893b09e` |
-| `2026-07-28/h-scripted-replies.json` | `822d1429e4410c5118767ec240e4e1673b65801b9d706a45fc9e9c1496b2a6a0` |
-| `2026-07-28/lifecycle-discover.json` | `74706f38d13dc039e8a2d088c5ce739e189e5a85027b0bf8a5fd53a8aa8ef26d` |
+| `2026-07-28/h-scripted-replies.json` | `2a72f272eb7518cceaf5f552eb99522277e83e5726ccc6e3736982966a495703` |
+| `2026-07-28/lifecycle-discover.json` | `49c4172f13a3c9959339856b9bd04f2ab6c945c153f9dc4dc70273fcffd99bad` |
 
 ## 8. Relay vectors (m2-run-code R12)
 

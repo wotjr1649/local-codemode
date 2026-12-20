@@ -2,13 +2,14 @@
 //! Job, the rmcp client over the link's guarded pipes, the revision check, the link's latch and restarts, and the
 //! authorized send API (R5). A request's budget is one object that its scopes on every link share.
 
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::future::Future;
 use std::io;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -16,6 +17,7 @@ use rmcp::RoleClient;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, ClientCapabilities, ClientConfig, ErrorData,
     Implementation, ListToolsResult, PaginatedRequestParams, ProtocolVersion, RequestMetaObject,
+    Tool,
 };
 use rmcp::service::{
     ClientCacheConfig, ClientInitializeError, ClientLifecycleMode, ClientServiceExt, Peer,
@@ -72,6 +74,17 @@ pub const IDLE_STOP: Duration = Duration::from_secs(30 * 60);
 pub const EVICT_GRACE: Duration = Duration::from_secs(60);
 /// server-scale S3: how long a start waits for a live place before the capacity refusal.
 pub const CAPACITY_WAIT: Duration = Duration::from_secs(10);
+/// server-scale S5: the listing pages one collection step reads from a server.
+pub const STEP_PAGES: u32 = 8;
+/// server-scale S5: how long a background collection step holds the admission slot.
+pub const STEP_HOLD: Duration = Duration::from_secs(3);
+/// server-scale S5: the catalog's total entry bytes (serialized JSON) and tools.
+pub const CATALOG_BYTES: usize = 16 * 1024 * 1024;
+pub const CATALOG_TOOLS: usize = 8192;
+/// server-scale S5: an entry older than this is refreshed; sweeps also run this often.
+pub const REFRESH: Duration = Duration::from_secs(10 * 60);
+/// server-scale S6: how long the session's first H tools/list collects before it publishes.
+pub const FIRST_LIST: Duration = Duration::from_secs(30);
 
 /// synth's stdout and stdin as the guard sees them.
 pub type Pipes = (
@@ -238,6 +251,10 @@ struct Link {
     /// server-scale S3: since when the open link has been unused (set when it opens and at each use); None while it
     /// is not open.
     idle_since: Mutex<Option<Instant>>,
+    /// server-scale S5: the last use by a request, kept across stops: the catalog drops the least recently used first.
+    used: Mutex<Option<Instant>>,
+    /// Starts counted as `starts` is, but never reset by a normal stop (for observers).
+    launches: AtomicU64,
 }
 
 /// What the peer of an HTTP link reports to the link: the start-completion signal of the initialized notification (P4b
@@ -341,6 +358,18 @@ impl Common {
 pub struct Downstream {
     common: Arc<Common>,
     links: Vec<Arc<Link>>,
+    /// server-scale S5: the tool catalog, one entry per server that has one.
+    catalog: Mutex<BTreeMap<String, Listing>>,
+    /// server-scale S5: a sweep is wanted; a request during a sweep is kept as the permit and runs after it.
+    sweep_wanted: Arc<tokio::sync::Notify>,
+    /// server-scale S6: the session's first H tools/list has collected.
+    first_listed: AtomicBool,
+    /// server-scale S6: bumped when the published set can change (an entry becomes, changes or stops being ready).
+    revision: watch::Sender<u64>,
+    /// server-scale S6: the list-change watcher was handed out (once per session).
+    watched: AtomicBool,
+    /// server-scale S5: completed sweeps, and whether one runs now (for observers such as tests).
+    sweeps: watch::Sender<(u64, bool)>,
     /// The most recent core writer's fate (m3 R6): while it is not positively settled, no further core starts.
     /// One slot, replaced only by a start that was admitted, so a stuck writer never accumulates history.
     core_writer: Mutex<Option<Arc<WriterFate>>>,
@@ -595,6 +624,8 @@ impl Downstream {
                     called: AtomicBool::new(false),
                     restarted: AtomicBool::new(false),
                     idle_since: Mutex::new(None),
+                    used: Mutex::new(None),
+                    launches: AtomicU64::new(0),
                 })
             })
             .collect();
@@ -613,6 +644,12 @@ impl Downstream {
                 freed: Arc::new(watch::channel(0).0),
             }),
             links,
+            catalog: Mutex::new(BTreeMap::new()),
+            sweep_wanted: Arc::new(tokio::sync::Notify::new()),
+            first_listed: AtomicBool::new(false),
+            revision: watch::Sender::new(0),
+            watched: AtomicBool::new(false),
+            sweeps: watch::Sender::new((0, false)),
             core_writer: Mutex::new(None),
             core_reader: Mutex::new(None),
             #[cfg(test)]
@@ -716,7 +753,7 @@ impl Downstream {
     pub fn synth_starts(&self) -> u64 {
         self.links
             .iter()
-            .map(|link| link.starts.load(Ordering::SeqCst))
+            .map(|link| link.launches.load(Ordering::SeqCst))
             .sum()
     }
 
@@ -781,6 +818,19 @@ impl Downstream {
         RequestScope {
             downstream: self,
             budget: self.common.gate.begin(deadline, None),
+            collect: AtomicBool::new(false),
+            joined: Mutex::new(Vec::new()),
+            listed: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// server-scale S5: the scope of one background collection step, bound to no Host admission.
+    fn begin_collect(&self, deadline: Instant) -> RequestScope<'_> {
+        RequestScope {
+            downstream: self,
+            // Owned by no Host admission: the step holds the admission slot itself (Gate::try_hold).
+            budget: self.common.gate.collection(deadline),
+            collect: AtomicBool::new(true),
             joined: Mutex::new(Vec::new()),
             listed: Mutex::new(Vec::new()),
         }
@@ -791,8 +841,403 @@ impl Downstream {
         RequestScope {
             downstream: self,
             budget: self.common.gate.begin(deadline, Some(ticket)),
+            collect: AtomicBool::new(false),
             joined: Mutex::new(Vec::new()),
             listed: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// server-scale S6: what the catalog says of server `id` now. A `tools/list_changed` seen on the listing's
+    /// connection drops the entry; a replaced connection or an old listing still answers and asks for a sweep; a link
+    /// closed for the process is `ServerUnavailable`.
+    pub fn view(&self, id: &str) -> View {
+        let Some(link) = self.link(id) else {
+            return View::Pending;
+        };
+        let mut catalog = self.catalog.lock().unwrap();
+        // After shutdown every link is closed for the process, a stopped one included.
+        if self.common.shut.load(Ordering::SeqCst) || closed_for_good(link) {
+            self.set(&mut catalog, id, Listing::Failed("ServerUnavailable"));
+            return View::Failed("ServerUnavailable");
+        }
+        match catalog.get(id) {
+            None | Some(Listing::Pending) => View::Pending,
+            Some(Listing::Failed(code)) => View::Failed(code),
+            Some(Listing::Ready(ready)) => {
+                if ready
+                    .conn
+                    .upgrade()
+                    .is_some_and(|conn| conn.list_changes() != ready.changes)
+                {
+                    self.set(&mut catalog, id, Listing::Pending);
+                    self.sweep_wanted.notify_one();
+                    return View::Pending;
+                }
+                if due(link, ready) {
+                    self.sweep_wanted.notify_one();
+                }
+                View::Ready(ready.tools.clone())
+            }
+        }
+    }
+
+    /// server-scale S5: runs collection sweeps in the background for as long as the downstream lives: one at `serve`
+    /// start, one when wanted, one when a live place frees while a server waits for one, and one every [`REFRESH`].
+    pub fn spawn_collector(self: &Arc<Self>) {
+        let weak = Arc::downgrade(self);
+        let wanted = self.sweep_wanted.clone();
+        let mut freed = self.common.freed.subscribe();
+        wanted.notify_one();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    () = wanted.notified() => {}
+                    changed = freed.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                        let Some(ds) = weak.upgrade() else { break };
+                        if !ds.deferred() {
+                            continue;
+                        }
+                    }
+                    () = tokio::time::sleep(REFRESH) => {}
+                }
+                let Some(ds) = weak.upgrade() else { break };
+                if ds.common.shut.load(Ordering::SeqCst) {
+                    break;
+                }
+                ds.sweep().await;
+            }
+        });
+    }
+
+    /// Whether some server waits for a live place to be collected.
+    fn deferred(&self) -> bool {
+        self.catalog
+            .lock()
+            .unwrap()
+            .values()
+            .any(|listing| matches!(listing, Listing::Failed("Busy")))
+    }
+
+    /// The links a sweep or the first H list collects: allowed servers in ID order.
+    fn eligible(&self) -> Vec<Arc<Link>> {
+        self.links
+            .iter()
+            .filter(|link| self.common.allowed(&Target::Server(link.id.clone())))
+            .cloned()
+            .collect()
+    }
+
+    /// Whether `link`'s entry needs a step: no ready entry, or a ready one that is due; a link closed for the process
+    /// never does.
+    fn wants_step(&self, link: &Link) -> bool {
+        if closed_for_good(link) {
+            return false;
+        }
+        match self.catalog.lock().unwrap().get(&link.id) {
+            Some(Listing::Ready(ready)) => {
+                due(link, ready)
+                    || ready
+                        .conn
+                        .upgrade()
+                        .is_some_and(|conn| conn.list_changes() != ready.changes)
+            }
+            _ => true,
+        }
+    }
+
+    /// server-scale S5: one sweep: each eligible server that wants a step gets at most one, in ID order; an entry
+    /// dropped for capacity during the sweep waits for the next one.
+    pub async fn sweep(&self) {
+        self.sweeps.send_modify(|s| s.1 = true);
+        self.sweep_links().await;
+        self.sweeps.send_modify(|s| *s = (s.0 + 1, false));
+    }
+
+    /// Waits until at least one sweep has completed and none runs.
+    pub async fn swept(&self) {
+        let _ = self
+            .sweeps
+            .subscribe()
+            .wait_for(|&(done, running)| done > 0 && !running)
+            .await;
+    }
+
+    async fn sweep_links(&self) {
+        let mut dropped = HashSet::new();
+        for link in self.eligible() {
+            if self.common.shut.load(Ordering::SeqCst) {
+                return;
+            }
+            if dropped.contains(&link.id) || !self.wants_step(&link) {
+                continue;
+            }
+            let started = match self.open_for_step(&link) {
+                Some(started) => started,
+                None => continue,
+            };
+            // The link's own start bound decides; the margin only guards against a start that never reports.
+            if !self
+                .await_open(&link, Instant::now() + START_BOUND + Duration::from_secs(1))
+                .await
+            {
+                continue;
+            }
+            // The step holds the admission slot only while no Host work request is active or waiting.
+            let hold = loop {
+                match self.common.gate.try_hold() {
+                    Ok(hold) => break Some(hold),
+                    Err(ended) if ended || self.common.shut.load(Ordering::SeqCst) => break None,
+                    Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+                }
+            };
+            let Some(hold) = hold else { return };
+            let scope = self.begin_collect(Instant::now() + STEP_HOLD);
+            let listed = list_all(&scope, &link.id).await;
+            let conn = link.state();
+            drop(scope);
+            drop(hold);
+            self.store(&link, listed, &conn, &mut dropped);
+            self.clean_up(&link, started);
+        }
+    }
+
+    /// server-scale S6: the session's first H tools/list collects itself, once, inside its own admission: steps for
+    /// the servers without a ready entry, each charged to `scope`'s budget (the step limits only narrow it), starting
+    /// as many links ahead as live places allow, until every eligible server had one attempt, fewer than
+    /// [`STEP_PAGES`] sends remain, or `until` passes. The rest is left to the sweeps.
+    pub async fn collect_first(&self, scope: &RequestScope<'_>, until: Instant) {
+        if self.first_listed.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let pending: Vec<Arc<Link>> = self
+            .eligible()
+            .into_iter()
+            .filter(|link| self.wants_step(link))
+            .collect();
+        let mut started: HashSet<String> = HashSet::new();
+        let mut dropped = HashSet::new();
+        let mut reached = 0;
+        scope.collect.store(true, Ordering::SeqCst);
+        for (i, link) in pending.iter().enumerate() {
+            if Instant::now() >= until
+                || scope.budget.room() < STEP_PAGES
+                || scope.owner().tripped()
+            {
+                break;
+            }
+            reached = i + 1;
+            for ahead in &pending[i..] {
+                match self.open_for_step(ahead) {
+                    Some(true) => {
+                        started.insert(ahead.id.clone());
+                    }
+                    Some(false) => {}
+                    None => break,
+                }
+            }
+            if !self.await_open(link, until).await {
+                continue;
+            }
+            let listed = list_all(scope, &link.id).await;
+            if scope.owner().tripped() {
+                break;
+            }
+            let conn = link.state();
+            self.store(link, listed, &conn, &mut dropped);
+            self.clean_up(link, started.remove(&link.id));
+        }
+        for id in started {
+            if let Some(link) = self.link(&id) {
+                self.clean_up(link, true);
+            }
+        }
+        scope.collect.store(false, Ordering::SeqCst);
+        // What the first list did not reach is the sweeps' work; a server it tried waits for a later sweep (S5).
+        if reached < pending.len() {
+            self.sweep_wanted.notify_one();
+        }
+    }
+
+    /// Gets `link` open for a collection step: `Some(true)` when this call started it, `Some(false)` when it is open
+    /// or starting already, `None` when it cannot start now (its entry records why: `Busy` for want of a live place).
+    fn open_for_step(&self, link: &Arc<Link>) -> Option<bool> {
+        let phase = link.phase.borrow().clone();
+        match phase {
+            Phase::Ready(..) if link.state().closed().is_none() => return Some(false),
+            Phase::Starting => return Some(false),
+            _ => {}
+        }
+        match self.try_start_live(link) {
+            Begin::Started => Some(true),
+            Begin::Full => {
+                let mut catalog = self.catalog.lock().unwrap();
+                if !matches!(catalog.get(&link.id), Some(Listing::Ready(_))) {
+                    self.set(&mut catalog, &link.id, Listing::Failed("Busy"));
+                }
+                None
+            }
+            Begin::Refused => {
+                let code = match phase {
+                    Phase::Failed { error, .. } => error.code(),
+                    _ => "ServerUnavailable",
+                };
+                self.set(
+                    &mut self.catalog.lock().unwrap(),
+                    &link.id,
+                    Listing::Failed(code),
+                );
+                None
+            }
+        }
+    }
+
+    /// Waits until `link` is open (true) or its start failed or `until` passed (false; a failed start's code goes to
+    /// its entry).
+    async fn await_open(&self, link: &Arc<Link>, until: Instant) -> bool {
+        let mut phase = link.phase.subscribe();
+        loop {
+            let current = phase.borrow_and_update().clone();
+            match current {
+                Phase::Ready(..) if link.state().closed().is_none() => return true,
+                Phase::Starting => {}
+                Phase::Failed { error, .. } => {
+                    self.set(
+                        &mut self.catalog.lock().unwrap(),
+                        &link.id,
+                        Listing::Failed(error.code()),
+                    );
+                    return false;
+                }
+                _ => return false,
+            }
+            tokio::select! {
+                changed = phase.changed() => if changed.is_err() { return false },
+                () = sleep_until(until) => return false,
+            }
+        }
+    }
+
+    /// Stores one step's outcome for `link` within the catalog's totals: to make room, the ready entries of the least
+    /// recently used servers drop to pending (and wait for the next sweep); an entry alone over a total fails.
+    fn store(
+        &self,
+        link: &Link,
+        listed: Result<Vec<Tool>, &'static str>,
+        conn: &Arc<SynthState>,
+        dropped: &mut HashSet<String>,
+    ) {
+        let mut catalog = self.catalog.lock().unwrap();
+        let tools = match listed {
+            Ok(tools) => tools,
+            Err(code) => {
+                if !matches!(catalog.get(&link.id), Some(Listing::Ready(_))) || code != "Busy" {
+                    self.set(&mut catalog, &link.id, Listing::Failed(code));
+                }
+                return;
+            }
+        };
+        // Only the decided, catalogued fields enter (S5): no annotations, icons or `_meta`.
+        let tools: Vec<Tool> = tools
+            .into_iter()
+            .filter(|t| {
+                self.common
+                    .allowed(&Target::Tool(link.id.clone(), t.name.to_string()))
+            })
+            .map(|t| {
+                let mut kept = Tool::new_with_raw(t.name, t.description, t.input_schema);
+                kept.title = t.title;
+                kept.output_schema = t.output_schema;
+                kept
+            })
+            .collect();
+        let bytes = serde_json::to_vec(&tools).map_or(usize::MAX, |b| b.len());
+        if bytes > CATALOG_BYTES || tools.len() > CATALOG_TOOLS {
+            self.set(
+                &mut catalog,
+                &link.id,
+                Listing::Failed("ResourceLimitExceeded"),
+            );
+            return;
+        }
+        // The server's own earlier entry is replaced, so it does not count against the totals.
+        loop {
+            let (total, count) = catalog.iter().filter(|(id, _)| **id != link.id).fold(
+                (0, 0),
+                |(b, n), (_, listing)| match listing {
+                    Listing::Ready(r) => (b + r.bytes, n + r.tools.len()),
+                    _ => (b, n),
+                },
+            );
+            if total + bytes <= CATALOG_BYTES && count + tools.len() <= CATALOG_TOOLS {
+                break;
+            }
+            let victim = catalog
+                .iter()
+                .filter(|(id, _)| **id != link.id)
+                .filter_map(|(id, listing)| match listing {
+                    Listing::Ready(r) => {
+                        let used = self.link(id).and_then(|l| *l.used.lock().unwrap());
+                        Some(((used, r.listed), id.clone()))
+                    }
+                    _ => None,
+                })
+                .min()
+                .map(|(_, id)| id);
+            let Some(victim) = victim else { break };
+            self.set(&mut catalog, &victim, Listing::Pending);
+            dropped.insert(victim);
+        }
+        self.set(
+            &mut catalog,
+            &link.id,
+            Listing::Ready(Ready {
+                tools: Arc::new(tools),
+                bytes,
+                listed: Instant::now(),
+                conn: Arc::downgrade(conn),
+                changes: conn.list_changes(),
+            }),
+        );
+    }
+
+    /// Sets `id`'s entry; a ready entry that appears, changes its tools or goes away bumps the revision (S6). A
+    /// refresh with the same tools changes nothing published.
+    fn set(&self, catalog: &mut BTreeMap<String, Listing>, id: &str, listing: Listing) {
+        let old = catalog.insert(id.to_owned(), listing);
+        let changed = match (&old, &catalog[id]) {
+            (Some(Listing::Ready(was)), Listing::Ready(now)) => was.tools != now.tools,
+            (Some(Listing::Ready(_)), _) | (_, Listing::Ready(_)) => true,
+            _ => false,
+        };
+        if changed {
+            self.revision.send_modify(|r| *r += 1);
+        }
+    }
+
+    /// server-scale S6: the revision of the published set.
+    pub fn changes(&self) -> watch::Receiver<u64> {
+        self.revision.subscribe()
+    }
+
+    /// server-scale S6: true once per session, for the first publication that starts the list-change watcher.
+    pub fn claim_watch(&self) -> bool {
+        !self.watched.swap(true, Ordering::SeqCst)
+    }
+
+    /// server-scale S5: a link a step started is stopped right after it, unless it has `keepAlive` or a request used
+    /// it meanwhile.
+    fn clean_up(&self, link: &Arc<Link>, started: bool) {
+        let used_since = link.used.lock().unwrap().is_some_and(|used| {
+            link.idle_since
+                .lock()
+                .unwrap()
+                .is_some_and(|since| since <= used)
+        });
+        if started && !link.keep_alive && !used_since {
+            self.stop(link);
         }
     }
 
@@ -920,6 +1365,7 @@ impl Downstream {
                     link.signals.restarting.store(true, Ordering::SeqCst);
                 } else {
                     link.starts.fetch_add(1, Ordering::SeqCst);
+                    link.launches.fetch_add(1, Ordering::SeqCst);
                 }
                 link.signals.lost.store(false, Ordering::SeqCst);
                 *phase = Phase::Starting;
@@ -1127,6 +1573,76 @@ fn restart_signal(link: &Link, out: &mut Result<CallToolResponse, SendError>) {
             .get_or_insert_default()
             .insert(crate::result::RESTARTED_KEY.into(), serde_json::json!(true));
     }
+}
+
+/// server-scale S5: one server's catalog entry.
+#[derive(Clone)]
+enum Listing {
+    Pending,
+    Ready(Ready),
+    /// The last step's error code, kept as its reason (`Busy`: it waits for a live place).
+    Failed(&'static str),
+}
+
+#[derive(Clone)]
+struct Ready {
+    tools: Arc<Vec<Tool>>,
+    bytes: usize,
+    listed: Instant,
+    /// The connection the listing came from and its list-change count then.
+    conn: Weak<SynthState>,
+    changes: u64,
+}
+
+/// server-scale S6: what discovery reads of one server.
+#[derive(Clone, Debug)]
+pub enum View {
+    Ready(Arc<Vec<Tool>>),
+    Pending,
+    Failed(&'static str),
+}
+
+/// A ready entry is due for refresh when it is older than [`REFRESH`] or its connection is no longer the link's own.
+fn due(link: &Link, ready: &Ready) -> bool {
+    ready.listed.elapsed() >= REFRESH
+        || !ready
+            .conn
+            .upgrade()
+            .is_some_and(|conn| Arc::ptr_eq(&conn, &link.state()))
+}
+
+/// Whether `link` is closed for the process: a refused restart, a latched violation or its starts spent.
+fn closed_for_good(link: &Link) -> bool {
+    match &*link.phase.borrow() {
+        Phase::Failed { restart: false, .. } => true,
+        Phase::Ready(..) => link
+            .state()
+            .closed()
+            .is_some_and(|why| !matches!(why, SynthClose::Exited | SynthClose::Stopped)),
+        Phase::Failed { restart: true, .. } => link.starts.load(Ordering::SeqCst) >= MAX_STARTS,
+        _ => false,
+    }
+}
+
+/// One collection step's listing of server `id` on `scope`: every page, at most [`STEP_PAGES`]; more is
+/// `ResourceLimitExceeded`.
+async fn list_all(scope: &RequestScope<'_>, id: &str) -> Result<Vec<Tool>, &'static str> {
+    let target = Target::Server(id.to_owned());
+    let mut tools = Vec::new();
+    let mut cursor = None;
+    for _ in 0..STEP_PAGES {
+        let params = cursor.map(|c| PaginatedRequestParams::default().with_cursor(Some(c)));
+        let page = scope
+            .list_tools(&target, params)
+            .await
+            .map_err(|e| e.code())?;
+        tools.extend(page.tools);
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            return Ok(tools);
+        }
+    }
+    Err("ResourceLimitExceeded")
 }
 
 /// Which way a start request went (server-scale S2).
@@ -1502,6 +2018,8 @@ fn open(
 pub struct RequestScope<'a> {
     downstream: &'a Downstream,
     budget: Arc<RequestBudget>,
+    /// server-scale S3, S5: set while the scope runs collection steps: their sends are no use of a link.
+    collect: AtomicBool,
     /// This request's scope on each link connection it used, joined on first use.
     joined: Mutex<Vec<(Arc<SynthState>, Arc<RequestReceive>)>>,
     /// The connections this request listed tools on since its last discovery's binding was taken ([`Self::binding`]).
@@ -1548,6 +2066,16 @@ impl Drop for Token<'_> {
 }
 
 impl RequestScope<'_> {
+    /// server-scale S6: what the catalog says of server `id`.
+    pub fn view(&self, id: &str) -> View {
+        self.downstream.view(id)
+    }
+
+    /// server-scale S6: the session's first H tools/list collects inside this request until `until`.
+    pub async fn collect_first(&self, until: Instant) {
+        self.downstream.collect_first(self, until).await;
+    }
+
     pub(crate) fn owner(&self) -> &Arc<RequestBudget> {
         &self.budget
     }
@@ -1710,11 +2238,6 @@ impl RequestScope<'_> {
         meta.insert(guard::OP_KEY.into(), op.into());
     }
 
-    /// Whether the link of server `id` is starting now (S7).
-    pub fn starting(&self, id: &str) -> bool {
-        self.downstream.starting(id)
-    }
-
     /// Whether the link of server `id` is connected and open now: a search lists only such a link (S7).
     pub fn open(&self, id: &str) -> bool {
         self.downstream.link(id).is_some_and(|link| {
@@ -1722,42 +2245,10 @@ impl RequestScope<'_> {
         })
     }
 
-    /// Whether a connection of server `id`'s link closed after this request joined it (S7): a listing across servers
-    /// leaves that server out (S8).
-    pub fn lost(&self, id: &str) -> bool {
-        self.downstream
-            .link(id)
-            .is_some_and(|link| closed_for(link, &self.budget))
-    }
-
-    /// A listing across servers has built its result (S8): a connection lost while it listed is its server's loss
-    /// alone, which the listing leaves out ([`Self::lost`]), and leaves the binding; a loss from here on, before the
-    /// result's first byte, replaces the whole result.
-    pub(crate) fn listing_built(&self) {
-        self.listed.lock().unwrap().retain(|state| {
-            state
-                .upgrade()
-                .is_some_and(|state| state.closed().is_none())
-        });
-    }
-
     /// The binding of the discovery this request just built (S8): the connections it listed tools on, taken, so that
     /// a later discovery of the same request (a run's) starts with none and is never tied to another's links.
     pub(crate) fn binding(&self) -> Binding {
         std::mem::take(&mut *self.listed.lock().unwrap())
-    }
-
-    /// Starts the link of server `id` in the background when this request may start it, as a request's own wait
-    /// would ([`Downstream::ready`]), and waits for nothing: a search leaves the server out meanwhile (S7).
-    pub fn start_if_due(&self, id: &str) {
-        let ds = self.downstream;
-        if let Some(link) = ds.link(id)
-            && !closed_for(link, &self.budget)
-            && self.budget.owner_live()
-            && !self.budget.tripped()
-        {
-            ds.try_start(link);
-        }
     }
 
     /// The request's scope on the ready link of server `id`, starting or waiting for the link within the request's
@@ -1773,8 +2264,12 @@ impl RequestScope<'_> {
         let link = ds.link(id).ok_or(SendError::Unavailable)?;
         let (state, peer, generation) = ds.ready(link, &self.budget).await?;
         let receive = self.join(&state);
-        // server-scale S3: a send of a request is a use of its link.
-        *link.idle_since.lock().unwrap() = Some(Instant::now());
+        // server-scale S3: a send of a request is a use of its link; a collection step's is not.
+        if !self.collect.load(Ordering::SeqCst) {
+            let now = Some(Instant::now());
+            *link.idle_since.lock().unwrap() = now;
+            *link.used.lock().unwrap() = now;
+        }
         // The send boundary enforces the budget; this only skips a send it would withhold.
         if self.budget.room() < need {
             return Err(SendError::ResourceLimit {

@@ -1341,7 +1341,7 @@
       "tools/call": 32,
       "notifications/cancelled": 1
     },
-    "synth_starts": 1,
+    "synth_starts": 2,
     "record": {
       "host_revision": "2026-07-28",
       "synth_revision": "2026-07-28",

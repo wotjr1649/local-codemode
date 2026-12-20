@@ -750,11 +750,11 @@
     ],
     "no_response": [],
     "downstream_sends": {
-      "tools/list": 4,
+      "tools/list": 1,
       "tools/call": 0,
       "notifications/cancelled": 0
     },
-    "synth_starts": 1,
+    "synth_starts": 2,
     "record": {
       "host_revision": "2025-11-25",
       "synth_revision": "2026-07-28",

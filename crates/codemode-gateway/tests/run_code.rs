@@ -884,7 +884,7 @@ async fn in_code_discovery_equals_the_host_result() {
         assert_eq!(
             sends,
             [
-                (json!(1), json!(0)),
+                (json!(0), json!(0)),
                 (json!(1), json!(0)),
                 (json!(0), json!(0)),
                 (json!(0), json!(0))
@@ -897,7 +897,11 @@ async fn in_code_discovery_equals_the_host_result() {
                 .iter()
                 .all(|c| c["route"] == "discovery")
         );
-        assert_eq!(s.sent(), [before[0] + 2, 0, 0]);
+        assert_eq!(
+            s.sent(),
+            [before[0] + 1, 0, 0],
+            "the definition's list; searches send nothing"
+        );
         s.close().await;
     }
 }
@@ -981,8 +985,8 @@ async fn an_in_code_search_records_what_it_left_out() {
     let found = peer
         .call(0, "__codemode__", "search_tools", json!({"query": "o"}))
         .await;
-    let want =
-        json!({"items": [{"server_id": "a", "tool_id": "echo", "description": "echo tool"}]});
+    let want = json!({"incomplete": true,
+        "items": [{"server_id": "a", "tool_id": "echo", "description": "echo tool"}]});
     assert_eq!(found["result"]["structuredContent"], want, "{found}");
     assert_eq!(
         found["result"]["content"][0]["text"],
@@ -1245,13 +1249,15 @@ async fn a_reply_the_core_cannot_carry_ends_its_call_unsupported() {
 }
 
 /// AC-7, AC-8: discovery send exhaustion (endless pagination) and receive overflow give the same Gateway result with
-/// codemode.limit on the Host and in-code; the sends made stay at most 32.
+/// codemode.limit on the Host and in-code; the sends made stay at most 32. A definition reads the live listing (a search
+/// reads only the catalog, server-scale S6), so it is the route that meets both limits.
 #[tokio::test(start_paused = true)]
 async fn discovery_limits_are_equal_on_the_host_and_in_code() {
+    let definition = json!({"server_id": "synth", "tool_id": "echo"});
     let paging = scripted(|m| match m["method"].as_str() {
         Some("tools/list") => vec![reply(
             m,
-            json!({"tools": [tool("echo")], "nextCursor": "more"}),
+            json!({"tools": [tool("pad")], "nextCursor": "more"}),
         )],
         _ => vec![],
     });
@@ -1266,7 +1272,7 @@ async fn discovery_limits_are_equal_on_the_host_and_in_code() {
     .await;
     // A search leaves out a link still starting (p4-server-registry S7).
     s.settled().await;
-    let host = result_of(&s.call("search_tools", json!({"query": "echo"})).await);
+    let host = result_of(&s.call("get_tool_definition", definition.clone()).await);
     assert_eq!(
         host["structuredContent"],
         json!({"codemode": {"error": "ResourceLimitExceeded", "limit": {"kind": "downstream_sends", "observed": 33}}})
@@ -1278,7 +1284,7 @@ async fn discovery_limits_are_equal_on_the_host_and_in_code() {
     core.open().await;
     core.started().await;
     assert_eq!(
-        core.call(0, "__codemode__", "search_tools", json!({"query": "echo"}))
+        core.call(0, "__codemode__", "get_tool_definition", definition.clone())
             .await,
         json!({"status": "response_received", "result": host})
     );
@@ -1297,7 +1303,7 @@ async fn discovery_limits_are_equal_on_the_host_and_in_code() {
     let (launch, mut cores) = self::cores();
     let mut s = session(Mode::G, Rev::Legacy, registration(&["echo"]), big, launch).await;
     s.settled().await;
-    let host = result_of(&s.call("search_tools", json!({"query": "echo"})).await);
+    let host = result_of(&s.call("get_tool_definition", definition.clone()).await);
     let limit = &host["structuredContent"]["codemode"]["limit"];
     assert_eq!(limit["kind"], "downstream_receive_bytes");
     assert!(limit["observed"].as_u64().unwrap() > MIB as u64);
@@ -1306,7 +1312,7 @@ async fn discovery_limits_are_equal_on_the_host_and_in_code() {
     core.open().await;
     core.started().await;
     let outcome = core
-        .call(0, "__codemode__", "search_tools", json!({"query": "echo"}))
+        .call(0, "__codemode__", "get_tool_definition", definition.clone())
         .await;
     assert_eq!(
         outcome["result"]["structuredContent"]["codemode"]["limit"]["kind"],

@@ -428,6 +428,8 @@ struct HostShared {
     internal: AtomicBool,
     /// Counter of the SDK ids the guard makes up (never reused).
     fresh: AtomicU64,
+    /// server-scale S5: a collection step holds the one admission slot ([`Gate::try_hold`]).
+    held: AtomicBool,
 }
 
 /// The sender (with the SDK id its reply will carry) until that reply is queued, then only the receiver.
@@ -827,6 +829,7 @@ impl HostGuard {
             admitted: AtomicU64::new(0),
             internal: AtomicBool::new(false),
             fresh: AtomicU64::new(0),
+            held: AtomicBool::new(false),
         });
         let (rmcp_input, to_rmcp) = pipe();
         let (from_rmcp, rmcp_output) = pipe();
@@ -1055,7 +1058,7 @@ async fn host_dispatch_loop(
                 if active.as_ref().is_some_and(|s| s.freed) {
                     *active = None;
                 }
-                if active.is_some() {
+                if active.is_some() || shared.held.load(Ordering::SeqCst) {
                     None
                 } else {
                     waiting.pop_front()
@@ -1132,7 +1135,10 @@ async fn host_dispatch_loop(
                         } else {
                             None
                         };
-                        let idle = shared.active.lock().unwrap().is_none() && waiting.is_empty();
+                        let idle = {
+                            let active = shared.active.lock().unwrap();
+                            active.is_none() && !shared.held.load(Ordering::SeqCst) && waiting.is_empty()
+                        };
                         match (idle, why) {
                             (true, None) => {
                                 if !start(&shared, to_rmcp, id, &line).await {
@@ -1611,6 +1617,8 @@ pub(crate) enum EndCause {
 pub struct RequestBudget {
     pub(crate) order: Arc<Mutex<()>>,
     host: Option<std::sync::Weak<HostShared>>,
+    /// server-scale S5: a background collection step's budget: its sends are not recorded.
+    uncounted: AtomicBool,
     pub bytes: AtomicU64,
     pub list_changed: AtomicBool,
     /// Narrowed only, never extended ([`Self::narrow`]).
@@ -1713,6 +1721,7 @@ impl RequestBudget {
             host,
             bytes: AtomicU64::new(0),
             list_changed: AtomicBool::new(false),
+            uncounted: AtomicBool::new(false),
             deadline: Mutex::new(deadline),
             messages: AtomicU32::new(0),
             requests: AtomicU32::new(0),
@@ -2228,7 +2237,39 @@ pub(crate) struct Gate {
     host: std::sync::OnceLock<std::sync::Weak<HostShared>>,
 }
 
+/// server-scale S5: the admission slot held by a collection step; dropping it lets the Host's next request start.
+pub(crate) struct Hold(Arc<HostShared>);
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        self.0.held.store(false, Ordering::SeqCst);
+        self.0.slot_freed.notify_one();
+    }
+}
+
 impl Gate {
+    /// server-scale S5: takes the one admission slot for a collection step, only when no Host work request is active
+    /// or waiting and no Host frame is being handled. `Ok(None)`: no Host is attached, so there is nothing to hold.
+    /// `Err(ended)`: the Host is busy, or (`true`) its session ended, so no slot will ever free.
+    pub(crate) fn try_hold(&self) -> Result<Option<Hold>, bool> {
+        let Some(weak) = self.host.get() else {
+            return Ok(None);
+        };
+        let shared = weak.upgrade().ok_or(true)?;
+        if shared.end.borrow().is_some() {
+            return Err(true);
+        }
+        let active = shared.active.lock().unwrap();
+        let idle = active.is_none()
+            && shared.waiting.load(Ordering::SeqCst) == 0
+            && shared.frames_in.load(Ordering::SeqCst) == shared.frames_done.load(Ordering::SeqCst);
+        if !idle || shared.held.swap(true, Ordering::SeqCst) {
+            return Err(false);
+        }
+        drop(active);
+        Ok(Some(Hold(shared)))
+    }
+
     pub(crate) fn order(&self) -> &Arc<Mutex<()>> {
         self.order.get_or_init(Arc::default)
     }
@@ -2249,6 +2290,13 @@ impl Gate {
     /// A budget no Host admission owns: a link's background start (S7), charged to no request.
     pub(crate) fn unbound(&self, deadline: Instant) -> Arc<RequestBudget> {
         RequestBudget::new(deadline, self.order().clone(), None)
+    }
+
+    /// server-scale S5: the budget of a background collection step: owned by no Host admission and not recorded.
+    pub(crate) fn collection(&self, deadline: Instant) -> Arc<RequestBudget> {
+        let budget = self.unbound(deadline);
+        budget.uncounted.store(true, Ordering::Relaxed);
+        budget
     }
 }
 
@@ -2275,6 +2323,8 @@ pub struct SynthState {
     epoch: Arc<watch::Sender<u64>>,
     /// Requests sent and not yet answered or cancelled.
     in_flight: Mutex<HashMap<String, Flight>>,
+    /// server-scale S5: `tools/list_changed` notifications delivered on this connection.
+    list_changes: AtomicU64,
     request: Mutex<Option<Arc<RequestReceive>>>,
     /// Requests not yet ended, by serial: the only owners a tagged downstream request can have.
     scopes: Mutex<HashMap<u64, Arc<RequestReceive>>>,
@@ -2397,6 +2447,7 @@ impl SynthState {
             closed: watch::channel(None).0,
             epoch: Arc::new(watch::channel(0).0),
             in_flight: Mutex::new(HashMap::new()),
+            list_changes: AtomicU64::new(0),
             request: Mutex::new(None),
             scopes: Mutex::new(HashMap::new()),
             serials: AtomicU64::new(0),
@@ -2478,6 +2529,11 @@ impl SynthState {
 
     pub fn closed(&self) -> Option<SynthClose> {
         *self.closed.borrow()
+    }
+
+    /// server-scale S5: how many `tools/list_changed` notifications this connection has delivered.
+    pub(crate) fn list_changes(&self) -> u64 {
+        self.list_changes.load(Ordering::SeqCst)
     }
 
     /// server-scale S3: no downstream request of this connection is in flight.
@@ -2919,16 +2975,20 @@ impl SynthState {
                         },
                     },
                 );
-                match method.as_str() {
-                    "tools/list" => &c.tools_list,
-                    "tools/call" => &c.tools_call,
-                    _ => &c.other,
+                if !owner.uncounted.load(Ordering::Relaxed) {
+                    match method.as_str() {
+                        "tools/list" => &c.tools_list,
+                        "tools/call" => &c.tools_call,
+                        _ => &c.other,
+                    }
+                    .fetch_add(1, Ordering::Relaxed);
                 }
-                .fetch_add(1, Ordering::Relaxed);
                 Some(key)
             }
             _ => {
-                c.other.fetch_add(1, Ordering::Relaxed);
+                if !owner.uncounted.load(Ordering::Relaxed) {
+                    c.other.fetch_add(1, Ordering::Relaxed);
+                }
                 None
             }
         };
@@ -3573,6 +3633,10 @@ async fn synth_inbound_lines<R: AsyncRead + Unpin>(
             }
             Message::Notification { method } => {
                 let list_changed = method == "notifications/tools/list_changed";
+                if list_changed {
+                    // server-scale S5: the catalog drops this server's entry when it sees the count move.
+                    state.list_changes.fetch_add(1, Ordering::SeqCst);
+                }
                 // Invalidation is ordered with the writer's decision and first poll.
                 let active = {
                     let _gate = state.order().lock().unwrap();

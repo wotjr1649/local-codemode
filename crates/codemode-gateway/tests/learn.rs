@@ -89,10 +89,22 @@ fn downstream(connector: Connector) -> Downstream {
     downstream_of(&learn_file(), connector)
 }
 
-async fn host(value: &Value, steps: Vec<Step>) -> (Session, Fake) {
-    let (connector, fake) = scripted(steps);
+/// A Host session whose collection step at serve start (server-scale S5) is answered with `discover_ok` and `list`;
+/// the step then stops its link, so the next use binds again with a discover of its own.
+async fn host_with_list(value: &Value, list: Step, steps: Vec<Step>) -> (Session, Fake) {
+    let mut all = vec![discover_ok(), list];
+    all.extend(steps);
+    let (connector, fake) = scripted(all);
     let session =
         harness::session(Mode::H, Rev::Modern, registration(value), launch(connector)).await;
+    session.settled().await;
+    (session, fake)
+}
+
+/// As [`host_with_list`] with the clean listing; the fake then shows only what the test itself causes.
+async fn host(value: &Value, steps: Vec<Step>) -> (Session, Fake) {
+    let (session, fake) = host_with_list(value, listed(), steps).await;
+    fake.mark();
     (session, fake)
 }
 
@@ -430,13 +442,12 @@ fn compiled_tools(list: &Value) -> Value {
 async fn learn_projection() {
     // A listing is published in the `host_tool` form (p4-server-registry S8): the allowed tools renamed, their text
     // sanitized and their input schema as listed; no annotations, icons or `_meta`, and no tool outside `allow`.
-    let (mut h, fake) = host(
-        &learn_file(),
-        vec![discover_ok(), listed(), ok("tools-list-hostile")],
-    )
-    .await;
+    let (mut h, fake) = host_with_list(&learn_file(), listed(), Vec::new()).await;
+    let (mut hostile_host, _) =
+        host_with_list(&learn_file(), ok("tools-list-hostile"), Vec::new()).await;
     let clean = h.list().await;
-    let hostile = h.list().await;
+    let hostile = hostile_host.list().await;
+    hostile_host.close().await;
     let tools = compiled_tools(&clean);
     let names = |tools: &Value| -> Vec<Value> {
         tools
@@ -475,26 +486,25 @@ async fn learn_projection() {
     ] {
         assert!(!text.contains(banned), "{banned} in {text}");
     }
-    // Nothing is cached: each Host list sent its own downstream list (one discover, two lists).
-    assert_eq!(
-        fake.methods(),
-        ["server/discover", "tools/list", "tools/list"]
-    );
+    // The collection step listed once; the Host lists answer from the catalog (server-scale S6).
+    h.list().await;
+    assert_eq!(fake.methods(), ["server/discover", "tools/list"]);
     // No Mcp-Param-* or other header: each request is exactly the approved bytes.
     assert_eq!(fake.requests()[..2], [req("1-discover"), req("2-list")]);
     h.close().await;
 
     // A narrowed registration publishes only its effective tool.
     let only_search = file(Some(&[SEARCH]));
-    let (mut h, _) = host(&only_search, vec![discover_ok(), listed()]).await;
+    let (mut h, _) = host(&only_search, Vec::new()).await;
     assert_eq!(
         names(&compiled_tools(&h.list().await)),
         [json!("learn__microsoft_docs_search")]
     );
     h.close().await;
 
-    // A tool that cannot be projected is left out and counted, the server's other tools are published, and nothing
-    // closes the link: the next list and a call go through (p4-server-registry S8).
+    // A tool that cannot be projected is left out and counted on each list, the server's other tools are published, and
+    // nothing closes the link: the next list and a call go through (p4-server-registry S8). The listing is the collection
+    // step's; the lists answer from the catalog and the call binds again with its own discover.
     for (why, bad, published, left_out) in [
         (
             "missing tool",
@@ -524,18 +534,20 @@ async fn learn_projection() {
             1,
         ),
     ] {
-        let (mut h, fake) = host(
-            &learn_file(),
-            vec![discover_ok(), ok(bad), listed(), answered()],
-        )
-        .await;
+        let (mut h, fake) =
+            host_with_list(&learn_file(), ok(bad), vec![discover_ok(), answered()]).await;
         let first = h.list().await;
         assert_eq!(names(&compiled_tools(&first)), published, "{why}: {first}");
         assert_eq!(h.record().unexpressible_tools, left_out, "{why}");
         assert_eq!(fake.dials(), 2, "{why}");
         let second = h.list().await;
-        assert_eq!(names(&compiled_tools(&second)).len(), 2, "{why}: {second}");
-        assert_eq!(fake.dials(), 3, "{why}: the link is intact");
+        assert_eq!(
+            names(&compiled_tools(&second)),
+            published,
+            "{why}: {second}"
+        );
+        assert_eq!(h.record().unexpressible_tools, 2 * left_out, "{why}");
+        assert_eq!(fake.dials(), 2, "{why}: the second list sent nothing");
         let call = h
             .call("learn__microsoft_docs_search", json!({"query": QUERY}))
             .await;
@@ -1507,8 +1519,8 @@ async fn learn_results() {
         "{r}"
     );
     h.close().await;
-    // The 1 MiB boundary. The discover and the list happen in earlier Host requests, so only the call's own reply
-    // counts against the per-request receive cap. The line delimiter counts too: a reply line one byte under the cap
+    // The 1 MiB boundary. The discover and the list are the collection step's and the call's own discover belongs to
+    // its link's start, so only the call's own reply counts against the per-request receive cap. The line delimiter counts too: a reply line one byte under the cap
     // reaches the Host whole, a line of the cap itself is ResourceLimitExceeded and never truncated.
     let cap = codemode_gateway::guard::RESPONSE_CAP;
     for (size, passes) in [(cap - 1, true), (cap, false)] {
@@ -1516,12 +1528,10 @@ async fn learn_results() {
             &learn_file(),
             vec![
                 discover_ok(),
-                listed(),
                 sized("head/json-200.http", "rpc/call-text.json", TEXT, size),
             ],
         )
         .await;
-        h.list().await;
         let r = h
             .call("learn__microsoft_docs_search", json!({"query": QUERY}))
             .await;

@@ -3658,6 +3658,25 @@ mod tests {
     }
 
     impl Recipient {
+        /// server-scale S5: the collection step at serve start listed once on its own connection, which it then
+        /// stopped; the counts start again from zero for what the test itself causes.
+        pub(super) fn after_collection(&self) {
+            assert_eq!(
+                self.lists.load(Ordering::SeqCst),
+                1,
+                "the collection step listed once"
+            );
+            for n in [
+                &self.calls,
+                &self.lists,
+                &self.discovers,
+                &self.initializes,
+                &self.cancels,
+            ] {
+                n.store(0, Ordering::SeqCst);
+            }
+        }
+
         /// Ends the injection side and observes the recipient task settle within a bound; a task that does not is
         /// aborted (cleanup) and the test fails. Call it after the downstream's shutdown.
         pub(super) async fn settled(self) {
@@ -3712,7 +3731,8 @@ mod tests {
         let lists = Arc::new(AtomicUsize::new(0));
         let cancels = Arc::new(AtomicUsize::new(0));
         let (inject, rx) = mpsc::channel::<String>(4);
-        let rx = Arc::new(Mutex::new(Some(rx)));
+        // Shared by the connections in turn: the collection step's at serve start, then the one a call starts.
+        let rx = Arc::new(tokio::sync::Mutex::new(rx));
         let task = Arc::new(Mutex::new(None));
         let kept = task.clone();
         let counted = calls.clone();
@@ -3722,7 +3742,7 @@ mod tests {
         let on_call = Arc::new(on_call);
         let launch = Launch::Pipes(Box::new(move |_: &str| {
             let (ours, theirs) = duplex(4 * 1024 * 1024);
-            let mut inject = rx.lock().unwrap().take().expect("one connection");
+            let inject = rx.clone();
             let (counted, on_call) = (counted.clone(), on_call.clone());
             let cancelled = cancels_seen.clone();
             let listed = lists_seen.clone();
@@ -3793,7 +3813,7 @@ mod tests {
                                 _ => vec![],
                             }
                         }
-                        Some(raw) = inject.recv() => vec![raw],
+                        Some(raw) = async { inject.lock().await.recv().await } => vec![raw],
                     };
                     for l in out {
                         assert!(l.len() <= RECIPIENT_LINE_MAX, "an oversized recipient line");
@@ -9019,13 +9039,9 @@ mod relay_order {
                         let (ds, probe) = downstream_with(Box::new(|m| vec![reply_for(m, 4)]));
                         let ds = Arc::new(ds);
                         // No warm-up: the Host guard must attach before any scope begins, and the call prepares and
-                        // starts the one connection itself. A search lists only an open link (S7): for it the link
-                        // starts first, in the background as at serve start.
+                        // starts the one connection itself. A search reads the cold catalog (server-scale S6) and so
+                        // has a result without any send.
                         let host = host_side(&ds, exact).await;
-                        if !tool {
-                            ds.start_all();
-                            ds.started().await;
-                        }
                         let log: Log = Arc::default();
                         let stdout: Arc<Mutex<Option<DuplexStream>>> = Arc::default();
                         let input = Adapter::default();
@@ -9107,7 +9123,10 @@ mod relay_order {
                             "{label}"
                         );
                         assert_eq!(entry["tool_sends"], u64::from(tool), "{label}");
-                        assert_eq!(entry["metadata_sends"], u64::from(!tool), "{label}");
+                        assert_eq!(
+                            entry["metadata_sends"], 0,
+                            "{label}: a search sends nothing"
+                        );
                         if tool {
                             assert_eq!(entry["downstream_state"], RESPONSE_RECEIVED, "{label}");
                             assert!(*had_reply, "{label}: the receipt holds the reply");
@@ -10341,6 +10360,11 @@ mod relay_order {
                 "arguments": arguments})
         }
 
+        /// The downstream requests this route's call sends: a search reads the catalog only (server-scale S6).
+        fn sends(self) -> usize {
+            usize::from(self != Route::Search)
+        }
+
         /// The recipient's own count of this route's downstream requests.
         fn recipient(self, probe: &Recipient) -> usize {
             if self.discovery() {
@@ -10478,7 +10502,7 @@ mod relay_order {
         assert_eq!(entry["tool_id"], tool_id, "{label}");
         assert_eq!(
             entry["metadata_sends"],
-            u64::from(route.discovery()),
+            u64::from(route == Route::Definition),
             "{label}"
         );
         assert_eq!(
@@ -10562,6 +10586,8 @@ mod relay_order {
         let script = async {
             let mut host = host;
             host.ready().await;
+            ds.swept().await;
+            probe.after_collection();
             let run_id = host.start_call("run_code", json!({"code": "1+1"})).await;
             // The run's own start control and its T0: the original bound is measured from them.
             let registered = gateway.clone();
@@ -10607,8 +10633,8 @@ mod relay_order {
             );
             assert_eq!(
                 route.recipient(&probe),
-                1,
-                "{label}: the recipient's one request"
+                route.sends(),
+                "{label}: the recipient's one request, none for a search"
             );
             // The recipient's own view of the negotiation: the generation the Gateway actually chose.
             let negotiated = (
@@ -10617,7 +10643,11 @@ mod relay_order {
             );
             assert_eq!(
                 negotiated,
-                if down_modern { (1, 0) } else { (1, 1) },
+                match (route.sends(), down_modern) {
+                    (0, _) => (0, 0),
+                    (_, true) => (1, 0),
+                    _ => (1, 1),
+                },
                 "{label}: the negotiated peer generation"
             );
             let before = ledger_seen();
@@ -10678,7 +10708,7 @@ mod relay_order {
             );
             assert_eq!(
                 route.recipient(&probe),
-                1,
+                route.sends(),
                 "{label}: nothing was sent after the stop"
             );
             assert_eq!(
@@ -12279,6 +12309,8 @@ mod relay_order {
                     )
                     .await;
             }
+            ds.swept().await;
+            probe.after_collection();
             let mut params = json!({
                 "name": "synth__echo", "arguments": {"message": "synthetic"}});
             if !legacy {

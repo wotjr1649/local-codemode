@@ -23,7 +23,7 @@ use tokio::time::{Instant, timeout_at};
 
 use crate::broker::{Decision, Principal, Registration, Target, decide};
 use crate::budget;
-use crate::downstream::{Downstream, KILL_WAIT, Launch, REVISIONS, RequestScope};
+use crate::downstream::{self, Downstream, KILL_WAIT, Launch, REVISIONS, RequestScope};
 use crate::guard::{Answer, HostGuard, HostHandle, LINE_CAP, Refusal, Replace, SessionEnd};
 use crate::job::JobProvider;
 use crate::record::{Code, JobResult, Method, Record, Revision};
@@ -828,8 +828,8 @@ impl Gateway {
             handle.end(SessionEnd::RmcpClosed);
             return SessionEnd::RmcpClosed;
         }
-        // Every link starts in the background now, charged to no request (S7).
-        self.0.downstream.start_all();
+        // server-scale S5: collection sweeps start now, in the background, charged to no request.
+        self.0.downstream.spawn_collector();
         let transport =
             AsyncRwTransport::new_server(rmcp_input, rmcp_output).with_max_line_length(LINE_CAP);
         // True only when the SDK refused the handshake and has written that refusal to the Host's pipe.
@@ -859,7 +859,8 @@ impl Gateway {
 impl ServerHandler for Gateway {
     fn get_info(&self) -> ServerConfig {
         let mut tools = ToolsCapability::default();
-        tools.list_changed = Some(false);
+        // server-scale S6: H tells the Host when its published set changes; G's three tools never change.
+        tools.list_changed = Some(self.0.principal.mode == Mode::H);
         let mut capabilities = ServerCapabilities::default();
         capabilities.tools = Some(tools);
         ServerConfig::new(capabilities)
@@ -921,15 +922,21 @@ impl ServerHandler for Gateway {
         let modern = modern(&context);
         let scope = g.scope(ticket);
         if g.principal.mode == Mode::H {
-            // S7, P4b S6: a due start or restart of every link begins first, and every link still starting is waited
-            // for, together, inside the listing's own deadline: a link not open when the deadline or the start bound
-            // ends is left out as unavailable.
-            g.downstream.start_all();
+            // server-scale S6: the session's first list collects inside its own admission for at most 30 s.
+            let until = scope
+                .deadline()
+                .min(tokio::time::Instant::now() + downstream::FIRST_LIST);
             tokio::select! {
                 () = context.ct.cancelled() => return Err(ErrorData::internal_error("cancelled", None)),
-                _ = tokio::time::timeout_at(scope.deadline(), g.downstream.started()) => {}
+                () = scope.collect_first(until) => {}
             }
+            // What the list publishes comes from the catalog: links its steps used bind nothing (a step's cleanup stop
+            // must not replace the result).
+            drop(scope.binding());
         }
+        // server-scale S6: a change after what this list reads (its own collection included) is announced once it is
+        // published.
+        let mut changes = g.downstream.changes();
         let work = async {
             match g.principal.mode {
                 Mode::G => Ok(tools::list_result(tools::g_tools(), modern)),
@@ -961,6 +968,18 @@ impl ServerHandler for Gateway {
             out => out,
         };
         g.count(out.as_ref().err().and_then(result::error_code));
+        // server-scale S6: after the first H publication, each change of the published set is announced. 2026-07-28 ties
+        // list changes to a subscription, which this Gateway does not offer: such a Host sees changes on its next list.
+        if out.is_ok() && g.principal.mode == Mode::H && !modern && g.downstream.claim_watch() {
+            let peer = context.peer.clone();
+            tokio::spawn(async move {
+                while changes.changed().await.is_ok() {
+                    if peer.notify_tool_list_changed().await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
         // A listing that reached the Host queue as a success is replaced by the classified error when a tools change
         // is accepted before its first byte (R6). The static G list has no downstream state to go stale.
         if out.is_ok()
@@ -1579,8 +1598,9 @@ mod tests {
         );
     }
 
-    /// S7 (restart is not a retry): an H tools/list starts a link whose start fails once, not twice. Server `b`'s every
-    /// start fails; each listing adds exactly one start of b (its handler's due restart) and leaves b out.
+    /// server-scale S3, S5, S6: a server whose every start fails is tried once per collection step: the sweep at serve
+    /// start and the session's first H list. That list reached every server, so it leaves nothing to a sweep, and a
+    /// later list answers from the catalog and starts nothing; every list leaves b out.
     #[tokio::test(start_paused = true)]
     async fn an_h_listing_starts_a_failing_link_once() {
         let Launch::Pipes(open) = recipient(Arc::new(AtomicUsize::new(0))) else {
@@ -1606,11 +1626,10 @@ mod tests {
         };
         let script = async move {
             host.ready().await;
-            // b's background start has failed by now.
+            // b's collection step at serve start has failed by now.
             tokio::time::sleep(Duration::from_millis(100)).await;
-            assert_eq!(b_starts.load(Ordering::SeqCst), 1, "b's background start");
+            assert_eq!(b_starts.load(Ordering::SeqCst), 1, "b's collection step");
             for _ in 0..2 {
-                let before = b_starts.load(Ordering::SeqCst);
                 let (r, _) = host.request("tools/list", json!({})).await;
                 let names: Vec<&str> = r["result"]["tools"]
                     .as_array()
@@ -1619,10 +1638,11 @@ mod tests {
                     .map(|t| t["name"].as_str().unwrap())
                     .collect();
                 assert_eq!(names, ["a__echo"], "{r}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
                 assert_eq!(
                     b_starts.load(Ordering::SeqCst),
-                    before + 1,
-                    "one start of b per listing"
+                    2,
+                    "the first list's own step only"
                 );
             }
         };
