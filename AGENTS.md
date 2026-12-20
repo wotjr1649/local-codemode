@@ -65,7 +65,10 @@ Do not bypass the pre-commit privacy hook (`--no-verify`).
 - No VMs. "No VMs" applies to this development PC; a GitHub-hosted runner may build and attest reviewed code, and no Native run happens there. Execute only reviewed fixed own code and explicitly reviewed and trusted dependencies, with synthetic resources,
   finite caps and independent observation/stop controls; never arbitrary generated or untrusted third-party code,
   real exploits or escape attacks. Model-generated code may also run, only inside the MXC
-  Worker through `run_code` and only in an owner-authorized Host smoke or use. Before Native startup, recheck this
+  Worker through `run_code` and only in an owner-authorized Host smoke or use. Measurement exception (owner, change
+  perf-effect-proof): to measure it against `run_code`, a Host's own built-in code mode may run model-generated code outside the
+  MXC Worker only in an owner-authorized measurement run, with synthetic MCP servers only, in a disposable directory,
+  with fixed prompts and every other tool and server denied. Before Native startup, recheck this
   PC's support conditions, start with the synthetic smoke Worker and follow each test's approved gates.
 - Unproven mandatory gates stay BLOCKED; a fixture's own cap is not proof of OS enforcement. Never label unrun checks
   or unmet conditions PASS, or write results into an approved plan.
