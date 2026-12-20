@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "gates": {
+    "intent": {
+      "id": "589ed2690980bd6b",
+      "files": [
+        "intent.md"
+      ],
+      "digest": "5416c8730b780796a30b32869e863185f3bbe052b92eccddc97fa0845f7f991f",
+      "date": "2026-12-20",
+      "by": "owner",
+      "source": "chat"
+    }
+  }
+}
