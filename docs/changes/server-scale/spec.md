@@ -1,0 +1,95 @@
+# Spec: Scale the server registry by live resources
+
+## Goal
+
+Let a user register up to 64 servers while the Gateway's child processes, discovery work and relay announcements stay inside finite caps, as the [intent](intent.md) decides. The Worker, the sandbox, MXC isolation, the IPC, admission and the per-request budgets do not change.
+
+## Rules
+
+### S1. Registry limits and `keepAlive`
+
+- [gateway §10.2](../../specs/gateway.md#102-settings-profiles-and-registration) limits: at most 64 servers in the global scope and any one repository's scope together. The limit of 62 announced entries is removed; each `allow` keeps its own limit of 64 entries, and the settings file keeps its 64 KiB cap.
+- An entry of either transport may have `keepAlive` (`true` or `false`, default `false`). At most 8 entries with `keepAlive: true` in that same union; more refuse at load (`value out of range at <path>`).
+- Every other registration rule, the effective set, the repository key and the reference rules stay as they are.
+
+### S2. Live links
+
+- At most 8 links are live at once, stdio and HTTP together. A link is live from the moment its start takes a live place until it is stopped: for stdio, until its child's exit is observed signaled; for HTTP, until its binding (negotiated state and any legacy session ID) is dropped. A starting link, an open link and a stdio link whose exit is not yet observed each hold a place. A kill request alone never frees a place.
+- For stdio, the fixed array of 8 server slots indexed by server position becomes a pool of 8 slots shared by every stdio link, and a slot is taken under the process-wide start mutex before anything is created (Child start step 1). The core's slot does not change. Stopping an HTTP link drops its binding and sends nothing.
+- Each link still has its own latch, guard state, generation and notification window, and each stdio link its own Job; the self-Job, the Job check, the handle list and `reap` do not change. HTTP connections stay one per send under the 32-send budget ([§13.5](../../specs/gateway.md#135-connection-and-tls)). Shutdown stops every live link as it does today.
+
+### S3. Start on need, idle stop and eviction
+
+- Nothing is started at `serve` start except by catalog collection (S5). A link starts when a call, a `get_tool_definition` or a collection step needs it and it is not open.
+- Use: a link's last use is the last time a Host request or a run sent on it or received its reply. Collection steps are not use.
+- Idle stop: an open link without `keepAlive`, with no downstream request in flight, unused for 30 minutes, is stopped.
+- Eviction: when a start needs a live place and none is free, the Gateway stops one candidate: an open link without `keepAlive` and with no downstream request in flight that was last used by the active request, or that has been unused for at least 60 seconds. The least recently used candidate goes first. The new start proceeds when the stopped link's place is free.
+- With no candidate, the start waits for one for at most 10 s, within the needing request's own deadline. When the 10 s pass first, the call ends with the capacity refusal: for an H tool call, a Gateway result with `Busy` and `not_dispatched`; for a call relayed from a run, `not_dispatched` with `ServerUnavailable` (the IPC's closed error set has no `Busy`); for `get_tool_definition`, the Gateway `isError` result with `Busy`, which a run's `tools.describe` receives as `response_received` with the same result minus `resultType`, as for every discovery result ([§11.6](../../specs/gateway.md#116-reserved-discovery-id-routing-authorization-and-accounting)). When the request's deadline passes first, the request ends with `Timeout` as today. A collection step does not wait (S5).
+- A normal stop (idle, eviction, or collection cleanup in S5) is not a failure: a stdio link's Job is closed and its exit observed for at most 1 s, an HTTP link's binding is dropped, and the link's state becomes stopped. A later need starts it again, also within the request that last used it, since nothing was in flight. The rule that a link whose connection closed after the current request used it stays unavailable for that request applies only to closes the Gateway did not request.
+- Start bound: a link may start at most 3 times since its last normal stop, the first included; a failed start, a start timeout and an exit or session loss the Gateway did not request spend from it, and a normal stop resets it. A spent link is closed for the process (`ServerUnavailable`). A violation or a negotiation refusal still closes the link for the process, and no stop resets that. The HTTP session-loss exemption of §10.6 stays.
+- `keepAlive` links are never stopped for idleness, eviction or collection cleanup. They start on need like any other link.
+
+### S4. The state-loss signal
+
+- When a link's child or HTTP binding is replaced after a tools/call send started on the earlier one (whatever its outcome, `outcome_unknown` included), the next tools/call result from that link that is delivered to the Host (H) or to a run's script carries `_meta` member `io.github.wotjr1649.local-codemode/restarted` with the value `true`, and the flag is then cleared. A Gateway-originated result, a discovery result or a collection step neither carries nor clears it.
+- A downstream result that already carries that key becomes `ProtocolError`, as the origin key does ([§10.8](../../specs/gateway.md#108-results-errors-and-effect-state)).
+
+### S5. The tool catalog
+
+- Content: for each effective server whose `allow` is not `[]`, one entry with the server's complete `tools/list` result after projection ([§12.7](../../specs/gateway.md#127-catalog-projection-and-metadata)) and the decision filter: name, title, description, input schema and output schema. Nothing else enters it: no tool result, run output, definition lookup or Host input. It lives in Gateway memory for the process and is never written to disk.
+- States: `pending` (never listed, or dropped), `ready` (listed; it has a list time), and `failed` (the last collection step ended with an error code, kept as its reason).
+- Limits: a collection step reads at most 8 pages and 1 MiB from one server; over either, that entry is `failed` with `ResourceLimitExceeded` and the others are unaffected. The catalog holds at most 16 MiB of entry bytes (as serialized JSON) and 8,192 tools in total; storing an entry that would exceed either first drops the `ready` entries of the least recently used servers to `pending` (ties: the oldest list time first), and an entry that alone exceeds the total is `failed` with `ResourceLimitExceeded`.
+- Invalidation: a `tools/list_changed` from a server drops its entry to `pending` at once, so metadata the server said is outdated is never served. A replaced child or HTTP binding (S4) and a list time older than 10 minutes mark the entry for refresh; a `ready` entry keeps answering until its refresh completes or fails. A link closed for the process drops its entry to `failed` with `ServerUnavailable`.
+- Sweeps: collection runs in sweeps. A sweep visits each eligible server whose entry is not `ready` or is due for refresh at most once, in server-ID order, and then ends. A sweep starts at `serve` start, when an entry is invalidated, when a live place frees while a deferred server waits, and every 10 minutes; a request for a sweep during one is remembered and runs after it. An entry dropped for capacity during a sweep waits for the next sweep, so a registry larger than the catalog's totals never makes a sweep loop.
+- Steps: one background task runs at most one step at a time. A step first gets the server's link open (a background start, 30 s, §10.6, outside admission); a link that cannot get a live place under S3 is deferred, its entry keeping its state with the reason `Busy`. With the link open, the step takes the admission slot as an internal requester, only when no Host work request is active or waiting, so it never overlaps a Host request or a run on any link. It holds the slot for at most 3 s from admission, with its own budget of 8 sends and 1 MiB received, charged to no Host request; at the 3 s its listing ends as `failed` with `Timeout` and the slot is released. A Host request arriving during a step waits in admission as today (at most 5 s), so a step's 3 s keeps it within that wait. A link that closes during a step ends the step with the link's error.
+- Collection cleanup: a link that a step started is stopped right after the step unless it has `keepAlive` or a request used it meanwhile.
+- A deferred or `failed` server is tried again only in a later sweep; a server whose link is closed for the process is not tried again. So with 8 `keepAlive` links holding every live place, the other entries stay `pending` or `failed` with `Busy` and the sweeps end.
+- The record schema of [§10.11](../../specs/gateway.md#1011-local-records-and-the-host-smoke) does not change: a capacity refusal is counted under its §10.8 code, and collection steps are not recorded.
+
+### S6. Discovery and publication from the catalog
+
+- `search_tools` (G and `tools.search` in a run): reads the catalog only and sends nothing. It matches and pages over the allowed tools of `ready` entries with today's ordering, page size and cursor. When any effective server with a non-empty `allow` has no `ready` entry, `structuredContent` and its JSON text carry `"incomplete": true`, and the text block names each such server on its own line after the JSON: `server <id> pending` or `server <id> unavailable: <Code>` (the entry's reason), in ID order. A search no longer begins restarts.
+- `get_tool_definition` is unchanged: it starts the named server's link on need (S3) and reads its live `tools/list`; it neither reads nor updates the catalog.
+- H `tools/list` publishes the allowed, expressible tools of `ready` entries. The session's first H `tools/list` collects itself: inside its own admission slot it runs collection steps for the servers without a `ready` entry, starting up to 8 links at once and cleaning each up after its step. Each step is charged to the list's own request budget (32 sends, 1 MiB received, shared by all its steps), and the step limits only narrow it. Before a step the list checks that at least 8 sends remain and otherwise leaves the remaining servers to the background sweeps; an actual excess of the request budget ends the list with its explicit error as today. It stops collecting when every eligible server has had one attempt or 30 s from processing start have passed; then it publishes what is `ready`, within its 40 s deadline. Servers it did not reach are left to the background sweeps. Later lists answer at once from the catalog.
+- After an H publication, when the published set changes (an entry becomes `ready`, changes or is dropped), the Gateway sends the Host `notifications/tools/list_changed` where the session's revision lets it: an H session declares `tools.listChanged: true` (G keeps `false`, since its three tools never change), and under a revision that ties list changes to a subscription it sends only what that revision allows. Where the revision allows none, the Host sees the change on its next `tools/list`, and this is recorded as a residual. A notification grants nothing.
+- The catalog is never authority: every call is decided by the registration and the mode (§10.5), needs no prior listing, and the server answers for unknown tools as today.
+
+### S7. The relay announcement
+
+- `announced` keeps its content and order ([§11.3](../../specs/gateway.md#113-relay-frames-phases-handshake-and-versioning)). Its count limit becomes 4,098 entries (64 servers × 64 `allow` entries + the two reserved pairs), in the Gateway and in the core's relay (`codemode-cli` `relay.rs`).
+- The `run` frame may be up to 1 MiB + 576 KiB, in the Gateway's writer and the core's reader; every other relay frame keeps 1 MiB + 64 KiB, and each direction's total keeps 3 MiB. The 512 KiB added cover any announcement a valid settings file yields: per entry at most 29 bytes of JSON syntax and a 32-byte server ID, at most 4,098 entries, plus the tool names, which a 64 KiB settings file bounds to 128 KiB after escaping (under 400 KiB in total). A unit test builds the largest such announcement and checks it.
+- `relay_version` stays 2. The core and the Gateway ship together in one release and the installer checks their hashes, so a Gateway that sends a larger `run` frame to an older core is refused by that core, as an invalid `run`, and cannot run code with fewer checks.
+
+### S8. Unchanged
+
+Admission (1 active, 32 waiting, 5 s), the per-request budgets (1 MiB input and output, 1 MiB receive, 32 sends, 40 s; the run deadlines), the notification windows, the I/O guard, the decision, the Worker JS surface, the IPC and P0 limits, the run lock, shutdown and the doctor's verdicts.
+
+## Owner decisions made during the design
+
+2026-12-20 (UI):
+
+- Links started only for collection are stopped right after their step (collection cleanup), so a cold catalog fills in seconds to minutes instead of waiting the 60 s grace per batch of 8.
+- A request may evict its own idle links without the grace and start them again within the same request, so one run can use more than 8 servers in turn; the grace still protects links used by other requests.
+- Product R-07 and the cross-request cache condition of product §5 are amended for this catalog. A catalog of server-provided tool metadata may back discovery, including `tools.search` in a run; run results, definitions, Host input and any state of an earlier run stay out of anything a run can see. The reason: what a run could change in a server's tool list is visible to the next run through a live listing too, so the catalog opens no new channel. The §5 condition (repeated measurement on approved real read calls) is replaced for tool metadata by this decision and the limits, expiry, invalidation and separation of S5. Caching of run results stays deferred under §5.
+
+## Acceptance criteria and assertions
+
+1. Settings: 64 servers load and 65 refuse; 8 `keepAlive` (stdio and HTTP mixed) load and 9 refuse; an `allow` of 64 entries on each of 64 servers loads within 64 KiB; every existing settings test passes with the 62-entry limit test replaced.
+2. Live links: with 12 synth servers and 2 scripted HTTP peers registered, no more than 8 links are live at any time while calls reach all 14 in turn (stdio children observed through the spawn seam and the process list); a starting link and a stdio link with an unobserved exit hold their places.
+3. Eviction and idle stop (a test clock seam drives time): a link with a `slow` call in flight is never stopped; the least recently used candidate is stopped first; the 60 s grace protects a link used by an earlier request, while a run calls 10 servers in turn and calls the first again; with no candidate the capacity refusal comes after 10 s (H `Busy` with `not_dispatched`, relayed `ServerUnavailable` with `not_dispatched`, and a definition `Busy` result that a run's `tools.describe` receives as `response_received`, equal to the Host result minus `resultType`), and a request whose deadline ends first gets `Timeout`; an idle link stops after 30 minutes; `keepAlive` links are never stopped.
+4. Start bound: a server stopped normally starts again more than 3 times; 3 failed starts or unrequested exits since the last normal stop close it for the process; a protocol violation stays latched across stops; a failing server never closes another link.
+5. State loss: after a restart that follows a result and after one that follows an `outcome_unknown` call, the next tools/call result delivered to the Host and to a run's script carries the `restarted` key once; a collection step does not consume it; a downstream result carrying the key becomes `ProtocolError`.
+6. Catalog: a search sends nothing; with 20 servers and a cold catalog the first search carries `incomplete` and names pending servers, and a later search finds the last server's tools; `tools/list_changed` drops the entry and the next search does not serve it; expiry refreshes; the page, byte, total and tool caps work at their bounds, and with a registry over the totals each sweep visits each server once and ends; with 8 `keepAlive` links holding every place the other entries stay `pending` or `failed` with `Busy` and the sweeps end; a step releases admission by 3 s, a Host request arriving during a step starts within the admission wait with its full budgets, and a link closing during a step fails only that step; a catalog entry never authorizes a call (a denied tool stays denied with an entry present).
+7. H: with a cold catalog the first publication holds what its own collection reached within 30 s, and with fast servers whose listings together exceed 32 sends or 1 MiB its sends and received bytes stay within the request budget (servers beyond it are left to the sweeps, an actual excess ends the list with the explicit error); a later entry triggers `tools/list_changed` where the revision allows it, and the next list holds the last server's tools.
+8. Relay: with 64 servers and more than 62 announced entries, a run searches for and calls a tool of the last-registered server and is refused a tool outside its registration; the largest announcement fits the `run` frame, and a `run` frame 1 byte over is refused by the Gateway writer and the core reader; core tests cover the 4,098-entry limit.
+9. Every existing authorization, isolation, lifecycle, record and doctor test passes, and the AGENTS.md command checks exit 0 for both workspaces.
+
+## Contracts changed
+
+- [gateway](../../specs/gateway.md): §1 and §10.3 (`listChanged` in H), §2 (registration count), §3 (no cache, connections), §10.2 (limits, `keepAlive`), §10.4 (search and H list from the catalog, the incomplete mark, the list change notification), §10.6 (start on need, live slots, normal stops, the start bound), §10.7 (no-cache bullet), §10.8 (`Busy` for a full pool, the `restarted` key), §11.3 and §11.8 (announced limit, `run` frame), §11.6 (the catalog behind discovery; collection is a separate internal requester of the one admission, not a nested one), §12.6 and §12.10 (start rules, registry and live counts, no definition cache), §12.7 (catalog and staleness), §13 (HTTP links are live links, start on need and are collected like stdio links).
+- [product](../../specs/product.md): §1 deferred list, §5 cross-request cache row and R-07, per the owner decision above.
+- [run-code](../../specs/run-code.md) where it repeats the relay limits; README.md and README.ko.md where they describe server limits or start behavior.
+
+## Preservation
+
+AGENTS.md Boundaries bind unchanged. Every Broker path stays authorized from registration on; a catalog entry, an announcement, annotations and tool output grant nothing. The Worker, sandbox, MXC isolation and IPC are untouched. Every new limit is finite and its excess is an explicit error or a recorded state, never a silent widening.
