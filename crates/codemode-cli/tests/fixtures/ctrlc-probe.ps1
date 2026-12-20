@@ -1,5 +1,6 @@
 # ctrlc-probe (spec R9, plan task 8): a fixed, childless synthetic helper that shows how one console Ctrl-C reaches a command run directly
 # and the same command run under tether. The owner starts it twice with the commands of the task 8 report and presses Ctrl-C once.
+# tether is the owner's private supervisor; another supervisor that enforces the timeout and reports the process-tree exit may stand in, with the command adapted by the person running it.
 # What it does: takes one marker directory (an empty, fresh directory directly under .local/tmp/ named with the fixed prefix),
 # creates the synthetic resource.tmp there, writes self.json (its process ID and creation time as UTC ticks), then ready, and waits at most 30 s.
 # One Ctrl-C is seen through a C# CancelKeyPress handler (a volatile flag, Cancel true) that the main loop polls every 200 ms.

@@ -13,7 +13,7 @@ This document owns the command rows (C-nn) of the Windows Native conformance tes
 ## 2. Commands
 
 - **Common conditions:** pwsh 7, repository root as cwd, Windows x64 MSVC target (`x86_64-pc-windows-msvc`), Rust/Cargo `1.100.1`. Commands that start the product run the C-05 Release bytes from a staged install layout: `codemode.exe` and `codemode-worker.exe` copied unchanged into `<root>\bin\` (the SHA-256 of each equals the C-05 output), with the state root `<root>` ([native-gate §6](native-gate.md#6-creation-and-supervision)); a layout whose state root would lie inside a reopened path is refused there.
-- **Required tools:** Git, `tether`, Rust 1.100.1 and MSVC (an MSVC C compiler that supports C11 atomics, including `dumpbin` found through `vswhere`), `gh` (GitHub queries for C-19 and C-21), cargo-deny 0.22.1 (C-23). If a tool is missing, that command is BLOCKED; this is not a reason to install software or to change the global toolchain or global settings.
+- **Required tools:** Git, a process supervisor ([workspace §2 tool prerequisites](workspace.md#2-cargo-and-package-boundaries)), Rust 1.100.1 and MSVC (an MSVC C compiler that supports C11 atomics, including `dumpbin` found through `vswhere`), `gh` (GitHub queries for C-19 and C-21), cargo-deny 0.22.1 (C-23). If a tool is missing, that command is BLOCKED; this is not a reason to install software or to change the global toolchain or global settings.
 - If a file is missing or zero tests are selected, the result is NOT_RUN/failure. Supervise long commands with `tether`, and when they end, confirm that the task-owned process tree is gone.
 
 | ID | Command | Verdict |
