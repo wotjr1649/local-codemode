@@ -2,6 +2,7 @@
 # What it does: records the token mode (integrity, elevation, elevation type, restriction, AppContainer) of this shell and its parent processes, and runs a fixed
 # C-09 form command (case elevated-host, one smoke) under tether while sampling the token mode of the codemode.exe chain (elevated parent, demoted
 # child Host, launcher) the same way. The record goes to one file under .local/proofs/elevated-host/ only.
+# tether is the owner's private supervisor; another supervisor that enforces the timeout and reports the process-tree exit may stand in, with the command adapted by the person running it.
 # 하지 않는 일: 자격 증명 접근, OS·Host 설정 변경, 인자로 받은 명령 실행, 콘솔 제어 이벤트 생성(GenerateConsoleCtrlEvent).
 # The only arguments are the two paths below, used only in the fixed commands. 상승 셸이 아니면 아무것도 실행하지 않고 끝난다.
 # 2단계(plan §2-26 a): 같은 상승 터미널에서 C-09 cancel-timeout을 실행하고, 첫 fixture cancel-timeout이 도는 동안

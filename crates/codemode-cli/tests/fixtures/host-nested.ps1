@@ -1,5 +1,6 @@
 # N-09 host-nested(plan §4 B-05): 설치된 Host(Claude Code·Codex)의 셸에서 사용자가 직접 실행하는 고정 명령이다.
 # What it does: records the parent process lineage and each process's Job membership, and runs one fixed C-09 form command under tether.
+# tether is the owner's private supervisor; another supervisor that enforces the timeout and reports the process-tree exit may stand in, with the command adapted by the person running it.
 # 하지 않는 일: 자격 증명 접근, Host 설정 변경, 인자로 받은 명령 실행. The only arguments are the two paths below; they are used only as the codemode.exe and manifest arguments of the fixed command.
 #Requires -Version 7
 [CmdletBinding()]
