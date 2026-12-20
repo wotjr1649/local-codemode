@@ -28,10 +28,10 @@ Native and H run model-generated code outside the MXC Worker only under the AGEN
 
 "Every other tool and server denied" is met by Host-enforced configuration, checked before the run, and by the run's own record, checked after it. No proxy or substitute model endpoint is used.
 
-- Claude Code (Native needs `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1` and an interactive terminal): every Claude Code arm is an interactive session launched in a herdr pane as `tether --timeout 900 -- claude --strict-mcp-config --mcp-config <arm file> --setting-sources project --settings <arm settings> --permission-mode dontAsk --disable-slash-commands`. The arm settings allow only the arm's MCP tools, plus for Native and H the code-mode tool `REPL`. Every other built-in tool is listed in `permissions.deny`: Bash, PowerShell, Read, Grep, Glob, Edit, Write, NotebookEdit, WebFetch, WebSearch, Agent and Skill, and any other the installed tools reference names. Explicit denial is needed because `dontAsk` only refuses calls that would ask, and reads and read-only shell commands would not. Rules apply under each tool's own name inside Code Mode code too, so shell and file calls from code are denied. The settings also set `disableAllHooks`.
+- Claude Code (Native needs `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1` and an interactive terminal): every Claude Code arm is an interactive session that the runner starts in a dedicated herdr pane, in the run's fresh working directory, as `tether --timeout 900 -- claude --strict-mcp-config --mcp-config <arm file> --setting-sources project --settings <arm settings> --permission-mode dontAsk`. After the lead's pre-run check, the runner sends the fixed prompt. The arm settings allow only the arm's MCP tools, plus for Native and H the code-mode tool `REPL`. Every other built-in tool is listed in `permissions.deny`: Bash, PowerShell, Read, Grep, Glob, Edit, Write, NotebookEdit, WebFetch, WebSearch, Agent and Skill, and any other the installed tools reference names. Explicit denial is needed because `dontAsk` only refuses calls that would ask, and reads and read-only shell commands would not. Rules apply under each tool's own name inside Code Mode code too, so shell and file calls from code are denied. The settings also set `disableAllHooks`.
 - Codex: every Codex arm runs `tether --timeout 900 -- codex exec --json --ephemeral --ignore-user-config --ignore-rules --skip-git-repo-check --sandbox read-only -C <dir>` with approvals set to never, the arm's MCP servers given as config overrides, `--disable` for `shell_tool`, `unified_exec`, `view_image`, `image_generation`, `apps`, `plugins`, `tool_suggest` and `multi_agent`, web search disabled, and `code_mode_host` enabled or disabled per arm.
 - Before the run: the harness checks the generated arm files and flags against this section and records the Host's own view of its configuration that needs no model call (Claude Code `/mcp` and `/permissions` in the session before the prompt; Codex `codex mcp list` with the same overrides). A mismatch makes that arm BLOCKED.
-- After each run: `parse.ps1` lists every tool call and every attempt from the transcript or event stream. A call or attempt outside the arm's set is a deviation. The run counts as a failure, the batch stops (S8), and the arm stays BLOCKED until its configuration is corrected and re-approved. Tool definitions the Host shows but the run never calls are recorded as context and do not count against the arm.
+- After each run: `parse.ps1` lists every tool call and every attempt that the transcript or event stream records. Claude Code records only the code call, not the calls inside it. Codex records the code-mode `exec` without input, output or status, and records each nested MCP call as its own item. The Host's deny rules bind inner calls (Claude Code applies rules under each tool's own name inside code), and the audit covers what the Host records. A call or attempt outside the arm's set is a deviation. The run counts as a failure, the batch stops (S8), and the arm stays BLOCKED until its configuration is corrected and re-approved. Tool definitions the Host shows but the run never calls are recorded as context and do not count against the arm.
 - The user's own Host configuration and authentication are not changed. Every flag above is the installed Host's documented flag. A flag that is missing or behaves differently in the pre-run check makes the arm BLOCKED.
 
 ### S4. Servers and scale
@@ -44,35 +44,40 @@ Synthetic server instances `s1` to `sN` of one binary with 16 tools each after S
 
 ### S6. Task set (fixed; prompts, expected answers and trace rules in the task file)
 
-| Task | What the model must do | Answer check | Trace check |
-|---|---|---|---|
-| T1 lookup | call `echo` on one named server with a given argument and report a field | exact value | an `echo` call to that server |
-| T2 find | find the tool on a named server whose result is a JSON number and report it | exact value | a `scalar` call |
-| T3 aggregate | sum `amount` over all four `dataset` pages for one category | exact integer | four `dataset` calls (pages 1-4) |
-| T4 compose | count category `a` on page 1 of `s1`, pass the count to `echo` on `sN` (the same server when N = 1), report the echoed value | exact value | `dataset` then `echo` with that count |
-| T5 error | call `fail` and report whether it failed | "failed" | a `fail` call answered with `isError`, not a connection or permission error |
-| T6 large | call `medium` and report the text length | exact integer | a `medium` call whose result reached the code or the model |
+Each answer can only be derived from the tool result it needs: no answer appears in a prompt or a tool description.
 
-In G every trace check also needs a `run_code` call that made the call. A run succeeds only when both checks pass and no denied tool was attempted.
+| Task | What the model must do | Answer | Direct-call check |
+|---|---|---|---|
+| T1 lookup | report the amount of record 41 on page 1 of `dataset` on `s1` | 63 | a `dataset` call for page 1 |
+| T2 find | find the tool on `s1` whose result is a JSON number and report it | 42 | a `scalar` call |
+| T3 aggregate | sum `amount` over category b on all four `dataset` pages of `s1` | 2503 | `dataset` calls for pages 1, 2, 3 and 4 |
+| T4 compose | count category a on page 1 of `dataset` on `s1`, pass the count to `echo` on `sN` (`s1` when N = 1), report the echoed value | 12 | `dataset` for page 1, then `echo` on `sN` with count 12 |
+| T5 error | call `fail` on `s1` and report the text of the error | synth fail | a `fail` call answered with `isError` and that text |
+| T6 large | call `medium` on `s1` and report its first character followed by its length | m200000 | a `medium` call answered without error |
+
+- A call that the Host records directly must pass the direct-call check, with its arguments and result.
+- A call made inside code that the Host does not record directly is accepted through its answer: the code call that holds it must be recorded as completed without error, and the answer must be right. A code call recorded without a status, such as Codex's `exec`, proves nothing by itself. In G a `run_code` call is required.
+- A run succeeds only when all of these hold: the Host exits 0 without a stop or timeout, the answer is right, every needed call is shown as above, and no call or attempt is outside the arm's set.
 
 ### S7. Metrics and sources
 
 | Metric | Claude Code | Codex |
 |---|---|---|
 | Tokens | transcript usage (input, output, cache read, cache creation) taken once per model message ID, from the last entry of that ID, summed over IDs | turn usage from `exec --json` (input, cached input, output), per run |
-| Model requests | distinct model message IDs | not available; items (messages and tool calls) are counted instead |
+| Model requests | distinct model message IDs | not available; distinct items (messages and tool calls) are counted instead |
 | Tool calls | tool-use entries by name | item events by name |
-| Wall time | prompt entry to final answer entry, transcript timestamps | process start to exit, runner clock |
-| Tool latency | tool-use entry to its result entry | runner arrival stamps of each event line, start to completion |
-| Memory | sampler every 100 ms: working set of the Host, Gateway, core, Worker and server processes, and each process's peak at exit; the Worker peak is a lower bound | same |
-| Startup | sampler process creation time to the first tool call of the run (Gateway and servers); Worker startup is inside `run_code` latency and is not reported separately | same |
+| Wall time | prompt entry to final answer entry, transcript timestamps | Host process start to exit, runner clock |
+| Tool latency | tool-use entry to its result entry | arrival stamps taken as each stdout line is read, start to completion |
+| Memory | sampler every 100 ms over the run's process tree from the Host's `tether` process, membership refreshed every second; reported per process (PID and creation time); the peak is the largest sample, so a process shorter than the refresh can be missed and short peaks are lower bounds | same |
+| Startup | per Gateway and server process, its creation time to the run's first tool call; Worker startup is inside `run_code` latency and is not reported separately | same |
 
-A metric a source cannot give is recorded as not available; a claim that needs it is inconclusive. Recorded per run: Host versions, model and reasoning effort (the Host defaults at run time, the same for all arms of a Host), arm flags, task file hash, executable hashes, order and position in the batch.
+A metric a source cannot give is recorded as not available; a claim that needs it is inconclusive. Recorded per run: Host version, the model where the Host records it (the Host defaults at run time, the same for all arms of a Host), the full launch arguments, task file hash, executable hashes, batch and position.
 
 ### S8. Pilot and limits
 
 - Pilot (after its own owner approval): T1, T3 and T6 at N = 8, the four arms, both Hosts, two repetitions: 48 runs, no warm-up runs, order randomized per repetition; each run's position is recorded and analysed as a covariate. Samples per task, arm and Host: 2.
-- Limits per run: 900 s under `tether`, which owns the Host process tree independently of the runner; a Claude Code run is also stopped after 40 model requests, counted as distinct message IDs. A stop, a timeout or any deviation from S1-S3 ends the batch; after a stop the tree's exit is confirmed with `tether --list` before anything reruns. The Gateway's own `run_code` limits apply unchanged.
+- Limits per run: 900 s under `tether`, which owns the Host process tree independently of the runner. A Claude Code run is also stopped after 40 model requests, counted as distinct message IDs: the runner ends the session through the pane. A stop, a timeout, a nonzero exit or any deviation from S1-S3 marks the batch stopped. The runner refuses further runs until the tree's exit is confirmed with `tether --list` and a new batch starts with a fresh core doctor check. The Gateway's own `run_code` limits apply unchanged.
+- Before any model run the runner refuses unless the root was prepared and its executables still match, the current batch has a core doctor `Ready`, the smoke PASS is recorded, each synthetic server lists 16 tools, and for Codex `codex mcp list`, run with an empty home and the same overrides, names exactly the arm's servers.
 - From the pilot's variance and cost the spec is revised with the repetitions, the non-inferiority margins (success-rate difference, total-token ratio) and the run budget, and that revision is approved before the full runs.
 
 ### S9. Claims

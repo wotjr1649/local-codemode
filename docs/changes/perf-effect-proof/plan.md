@@ -7,7 +7,7 @@ Build the measurement of the [spec](spec.md), run its pilot after approval, then
 ## Files and order
 
 1. `crates/codemode-gateway/synth/src/tools.rs` and `synth/tests/catalog.rs`: the `dataset` tool and its pinned test; `docs/specs/gateway.md` §10.6 catalog row and §6 procedure.
-2. `bench/perf-effect/tasks.json` (prompts, expected answers, checkers), `bench/perf-effect/run.ps1` (S2 disposable root and preflight, S3 per-arm Host configuration and pre-run check, Codex runs under `tether`, arrival stamps, sampler), `bench/perf-effect/parse.ps1` (transcript and event parsing with usage once per message ID, S6 answer and trace checks, S7 metrics table). Claude Code arms run under `tether` in a herdr pane, driven by the lead with the fixed prompt after the in-session preflight; the runner prepares, watches the request count and samples.
+2. `bench/perf-effect/tasks.json` (prompts, expected answers, checkers), `bench/perf-effect/run.ps1` (S2 disposable root and preflight, S3 per-arm Host configuration and pre-run check, Codex runs under `tether`, arrival stamps, sampler), `bench/perf-effect/parse.ps1` (transcript and event parsing with usage once per message ID, S6 answer and trace checks, S7 metrics table). Claude Code arms run under `tether` in a dedicated herdr pane. The runner starts the session, sends the fixed prompt after the lead's pre-run check, watches the request count and samples.
 3. Pilot (separate owner approval): the S8 matrix; evidence to `.local/c-perf/runs/`, summary to `artifacts/perf-effect-proof/verification.md`.
 4. Spec revision with numbers (approval), full runs (approval), analysis.
 5. Results change (separate approval): S10 results and architecture comparison, candidate dispositions.
