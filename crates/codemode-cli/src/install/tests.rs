@@ -466,7 +466,7 @@ fn a_fresh_install_places_the_version_and_points_to_it() {
     fs::write(t.roots.state.join("settings.json"), b"{\"mine\":1}").unwrap();
     let (mut m, mut r) = (FakeMachine::default(), FakeRelease::default());
     assert_eq!(install(&t, "0.3.0", &mut m, &mut r), 0, "{:?}", m.err);
-    // The hashes pinned by --release-json are the anchor: gh is not run (as install.ps1).
+    // The hashes pinned by --release-json are the anchor: gh is not run.
     assert_eq!(r.calls, ["fetch", "doctor", "setup"]);
     assert!(
         m.out

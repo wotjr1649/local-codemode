@@ -12,10 +12,6 @@
     "codemode-worker.exe": {
       "url": "https://github.com/wotjr1649/local-codemode/releases/download/v0.2.0/codemode-worker.exe",
       "sha256": "6970217844f7dfc95f27a744b016595ce6badedf1e3cbf98873912121cd63873"
-    },
-    "install.ps1": {
-      "url": "https://github.com/wotjr1649/local-codemode/releases/download/v0.2.0/install.ps1",
-      "sha256": "36ce903b84d574aa3befae211fe46e58671c52be9483b97de5c43e364f3edff0"
     }
   }
 }

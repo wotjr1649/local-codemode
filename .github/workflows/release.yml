@@ -1,5 +1,5 @@
 # Release workflow (p5-distribution S10, P5-7, P5-8, P5-14). Manual only: it builds, hashes and collects the runner evidence;
-# a non-dry run also attests the four payloads and creates a DRAFT release. It never publishes; the owner does.
+# a non-dry run also attests the three executables and creates a DRAFT release. It never publishes; the owner does.
 # Prerequisite (owner request): immutable releases are enabled for the repository before the first run.
 name: release
 
@@ -34,11 +34,12 @@ jobs:
       VERSION: ${{ inputs.version }}
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
-      # SHA-256 of the root Cargo.lock approved for C-06: the lock of main at 2868294 with only the four own-package version lines changed to 0.2.0 (compare git show 2868294:Cargo.lock).
+      # SHA-256 of the root Cargo.lock approved for C-06: the lock after the owner-approved routine-rust update (8ea6d7c). The version bump
+      # to the release version changes the own-package version lines and so this pin; set it together with that bump.
       # A dependency change must update this pin together with its trust review.
-      APPROVED_ROOT_LOCK_SHA256: 48f076547332781c9d452cf51c1829662ffe990acdb4e431d4d67906df33ab75
+      APPROVED_ROOT_LOCK_SHA256: f5c623f0b88311ed583f45d3d556fcc3ec477aecd376dcabd5c3ff80bd4b9443
     steps:
-      # Keep the files exactly as committed so install.ps1 is released byte for byte.
+      # Keep the files exactly as committed so the built bytes do not depend on the runner's line-ending setting.
       - name: Keep line endings as committed
         run: git config --global core.autocrlf false
 
@@ -215,15 +216,15 @@ jobs:
           Remove-Item -LiteralPath "$env:RUNNER_TEMP/cc-build.log"
           Note "C-18 images, quickjs.lib and $($cc.Count) cc invocations ($($compile.Count) compiles of quickjs.c; none with /GS-, all with /guard:cf): pass"
 
-      - name: Stage the five assets
+      - name: Stage the four assets
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
           $t = 'x86_64-pc-windows-msvc'
-          Copy-Item -LiteralPath "target/gateway/$t/release/codemode-gateway.exe", "target/$t/release/codemode.exe", "target/$t/release/codemode-worker.exe", 'scripts/install.ps1' -Destination dist
-          $lines = foreach ($n in 'codemode-gateway.exe', 'codemode.exe', 'codemode-worker.exe', 'install.ps1') {
+          Copy-Item -LiteralPath "target/gateway/$t/release/codemode-gateway.exe", "target/$t/release/codemode.exe", "target/$t/release/codemode-worker.exe" -Destination dist
+          $lines = foreach ($n in 'codemode-gateway.exe', 'codemode.exe', 'codemode-worker.exe') {
             "$((Get-FileHash -Algorithm SHA256 -LiteralPath "dist/$n").Hash.ToLowerInvariant()) *$n"
           }
-          # LF lines, ASCII, no BOM: the strict reader of install.ps1 accepts nothing else.
+          # LF lines, ASCII, no BOM: the strict reader of codemode.exe install accepts nothing else.
           [IO.File]::WriteAllText("$PWD/dist/SHA256SUMS", (($lines -join "`n") + "`n"), [Text.UTF8Encoding]::new($false))
           Add-Content -LiteralPath evidence/SUMMARY.txt -Value "SHA256SUMS:", $lines
 
@@ -235,18 +236,21 @@ jobs:
           path: evidence
           if-no-files-found: warn
 
-      - name: Attest the four payloads
+      - name: Attest the three executables
         if: ${{ !inputs.dry_run }}
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-checksums: dist/SHA256SUMS
 
-      # A draft only: the tag is created when the owner publishes it. Release notes carry no verification detail.
+      # A draft only: the tag is created when the owner publishes it. Release notes carry the install steps and the asset hashes.
       - name: Create the draft release
         if: ${{ !inputs.dry_run }}
         run: |
           $rows = Get-Content -LiteralPath dist/SHA256SUMS | ForEach-Object { $h, $n = $_ -split ' \*', 2; "| ${n} | ${h} |" }
-          $notes = @('Windows 11 24H2 or later on x64 (build 26100 or later).', '', '| Asset | SHA-256 |', '| --- | --- |') + $rows + '| SHA256SUMS | (this file lists the other four) |'
+          $verify = 'gh attestation verify codemode.exe --repo wotjr1649/local-codemode --signer-workflow wotjr1649/local-codemode/.github/workflows/release.yml'
+          $notes = @('Windows 11 24H2 or later on x64 (build 26100 or later).', '',
+            'Install: download codemode.exe from this release, check it with `' + $verify + '`, then run `codemode.exe install`. It downloads and checks the other two executables itself. See the README.', '',
+            '| Asset | SHA-256 |', '| --- | --- |') + $rows + '| SHA256SUMS | (this file lists the three executables) |'
           Set-Content -LiteralPath notes.md -Value $notes
-          gh release create "v$env:VERSION" --draft --target $env:GITHUB_SHA --title "v$env:VERSION" --notes-file notes.md dist/codemode-gateway.exe dist/codemode.exe dist/codemode-worker.exe dist/install.ps1 dist/SHA256SUMS
+          gh release create "v$env:VERSION" --draft --target $env:GITHUB_SHA --title "v$env:VERSION" --notes-file notes.md dist/codemode-gateway.exe dist/codemode.exe dist/codemode-worker.exe dist/SHA256SUMS
           if ($LASTEXITCODE) { throw 'draft release failed' }

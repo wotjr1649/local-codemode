@@ -1,12 +1,13 @@
-# local-codemode SessionStart hook body (change p5-distribution, spec S7 "ensure.ps1"). ASCII only, Windows PowerShell 5.1.
+# local-codemode SessionStart hook body (change install-layout, spec S2). ASCII only, Windows PowerShell 5.1.
 # Prints nothing on stdout and never fails the Host: it exits 0 and writes at most one fixed line to stderr.
-# Order: (1) read release.json beside the plugin; (2) create the fixed root, take install.lock and write
-# expected-version (ASCII, no BOM) when it differs, release the lock; (3) read the installed version; (4) equal: stop;
-# (5) different or missing while a process runs from bin: print the deferral line and stop; (6) obtain install.ps1 from
-# release.json (production: the fixed GET of its url; the smoke copy: a local path), check its sha256, run it with
-# -Action Update -ReleaseJson on the plugin's file. The lock is not held during that call.
-# The functions take the root as an argument so tests can dot-source this file; the body runs only when it is not
-# dot-sourced.
+# Order: (1) read and validate release.json beside the plugin; (2) stop when bin\current equals its version and bin\<V>
+# holds the three executables; (3) stop when the guard child-not-reaped exists in the root; (4) obtain codemode.exe of
+# release.json (production: the fixed GET of its url; the smoke copy: a local path) into a new LA\staging\hook-<random>
+# directory, check its sha256 and run it as "codemode.exe install --release-json <the plugin's file>"; (5) remove that
+# directory only after the child is confirmed gone, else delete nothing.
+# The hook takes no lock and never writes or removes the guard: only the installer does. A busy installer (exit 4) is not
+# an error. The functions take the root as an argument so tests can dot-source this file; the body runs only when it is
+# not dot-sourced.
 param()
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -15,23 +16,22 @@ $script:EnsOwner = 'wotjr1649'
 $script:EnsRepo = 'local-codemode'
 $script:EnsClientName = 'local-codemode-installer'
 $script:EnsMaxFileBytes = 64MB
-# Redirects: the first GET is the exact install.ps1 asset URL of release.json; a redirect target must be https on one of
-# these hosts, at most EnsMaxRedirects redirects are followed, every hop is checked before its request. NOTE: these GitHub
-# asset hosts are NOT yet observed against a real release; they must be recorded from a real release in P5b.
+# Redirects: the first GET is the exact codemode.exe asset URL of release.json; a redirect target must be https on one of
+# these hosts, at most EnsMaxRedirects redirects are followed, every hop is checked before its request.
 $script:EnsRedirectHosts = @('github.com', 'objects.githubusercontent.com', 'release-assets.githubusercontent.com', 'github-releases.githubusercontent.com')
 $script:EnsMaxRedirects = 5
 # Child processes: stdout is read concurrently up to this many bytes (an overflow fails the call and kills the child);
 # stderr is drained and dropped; everything runs inside one absolute deadline.
 $script:EnsNativeOutCap = 65536
+$script:EnsInstallerSec = 900
 # After a kill the runner waits at most this long in total (separate from the work deadline) for the child to exit and for both
 # pipes to reach EOF; without that confirmation the result carries NotReaped = $true and the hook deletes nothing.
 $script:EnsReapMs = 2000
-# The in-flight guard of install.ps1 (it creates it before every child and deletes it after a confirmed reap; this hook never
+# The in-flight guard of codemode.exe (it creates it before every child and deletes it after a confirmed reap; this hook never
 # writes or deletes it): while it exists in the root the hook stops before any state change.
 $script:EnsMarker = 'child-not-reaped'
-$script:EnsPayloads = @('codemode-gateway.exe', 'codemode.exe', 'codemode-worker.exe', 'install.ps1')
-$script:EnsProblemLine = 'local-codemode hook: the install or update did not complete; run install.ps1 -Action Update (see the README)'
-$script:EnsDeferLine = 'update deferred: close Host sessions and run install.ps1 -Action Update'
+$script:EnsPayloads = @('codemode-gateway.exe', 'codemode.exe', 'codemode-worker.exe')
+$script:EnsProblemLine = 'local-codemode hook: the install or update did not complete (see the README)'
 
 # ---- Replaceable edges (tests replace these) ------------------------------------------------------------------------
 
@@ -57,11 +57,11 @@ function Invoke-EnsureHttpHop([string]$Url) {
     return @{ Code = $code; Location = $null; Stream = $resp.GetResponseStream() }
 }
 
-# The first URL: the exact install.ps1 asset URL of some release of this repository.
+# The first URL: the exact codemode.exe asset URL of some release of this repository.
 function Test-EnsureFirstUrl([string]$Url) {
     $prefix = 'https://github.com/' + $script:EnsOwner + '/' + $script:EnsRepo + '/releases/download/v'
     if (-not $Url.StartsWith($prefix, [StringComparison]::Ordinal)) { return $false }
-    return ($Url.Substring($prefix.Length) -cmatch '^[0-9]+\.[0-9]+\.[0-9]+/install\.ps1$')
+    return ($Url.Substring($prefix.Length) -cmatch '^[0-9]+\.[0-9]+\.[0-9]+/codemode\.exe$')
 }
 
 # A redirect target: an absolute https URL with no user info and the default port, on one of the recorded asset hosts.
@@ -97,35 +97,10 @@ function Invoke-EnsureHttpGet([string]$Url) {
     }
 }
 
-# Processes whose image lies under the directory.
-function Get-EnsureBinProcesses([string]$BinDir) {
-    $prefix = $BinDir.TrimEnd('\') + '\'
-    $found = @()
-    foreach ($p in @(Get-CimInstance -ClassName Win32_Process -Property ProcessId, Name, ExecutablePath)) {
-        $path = $p.ExecutablePath
-        if ($path -and $path.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { $found += [int]$p.ProcessId }
-    }
-    return $found
-}
-
-# The installed Gateway's version, or $null ("missing") when the file is absent or the command fails.
-function Get-EnsureInstalledVersion([string]$BinDir) {
-    $exe = [IO.Path]::Combine($BinDir, 'codemode-gateway.exe')
-    if (-not [IO.File]::Exists($exe)) { return $null }
-    try { $r = Invoke-EnsureNative $exe @('version') 15 $script:EnsNativeOutCap } catch { return $null }
-    if (Test-EnsureNotReaped $r) { Stop-EnsureNotReaped }
-    if ($r.Exit -ne 0) { return $null }
-    $t = ([string]$r.Out).Trim()
-    if ($t -cmatch '^[0-9]+\.[0-9]+\.[0-9]+$') { return $t }
-    return $null
-}
-
-# Runs the verified install.ps1 with -Action Update -ReleaseJson on the plugin's file; returns its exit code. Its
-# output is discarded (the hook prints nothing on stdout).
-function Invoke-EnsureInstaller([string]$ScriptPath, [string]$ReleaseJsonPath) {
-    $hostExe = [IO.Path]::Combine($PSHOME, 'powershell.exe')
-    if ($PSVersionTable.PSEdition -eq 'Core') { $hostExe = [IO.Path]::Combine($PSHOME, 'pwsh.exe') }
-    $r = Invoke-EnsureNative $hostExe @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $ScriptPath, '-Action', 'Update', '-ReleaseJson', $ReleaseJsonPath) 900 0
+# Runs the verified codemode.exe as "install --release-json <the plugin's file>"; returns its exit code. Its output is
+# discarded (the hook prints nothing on stdout).
+function Invoke-EnsureInstaller([string]$ExePath, [string]$ReleaseJsonPath) {
+    $r = Invoke-EnsureNative $ExePath @('install', '--release-json', $ReleaseJsonPath) $script:EnsInstallerSec 0
     if (Test-EnsureNotReaped $r) { Stop-EnsureNotReaped }
     return [int]$r.Exit
 }
@@ -339,20 +314,11 @@ function Test-EnsureMarker([string]$Root) {
     return ((Get-EnsureAttributes ([IO.Path]::Combine($Root, $script:EnsMarker))) -ge 0)
 }
 
-function Test-EnsureIOException($Ex) {
-    $e = $Ex
-    while ($null -ne $e) {
-        if ($e -is [System.IO.IOException]) { return $true }
-        $e = $e.InnerException
-    }
-    return $false
-}
-
 # Step 1: the plugin's release.json, validated against the whole S1 schema before any state changes (the same rules as
-# install.ps1's -ReleaseJson reader, kept here so the two scripts stay self-contained): exactly the members version and
-# assets; exactly the four payloads; each entry exactly a lowercase sha256 and one of url (the exact asset URL of this
-# version) or path (smoke copy only: a rooted local path), one form for all four. Returns what the hook uses (the install.ps1
-# entry) or $null when absent or malformed.
+# the reader of codemode.exe's --release-json, kept here so the hook stays self-contained): exactly the members version and
+# assets; exactly the three executables; each entry exactly a lowercase sha256 and one of url (the exact asset URL of this
+# version) or path (smoke copy only: a rooted local path), one form for all three. Returns what the hook uses (the
+# codemode.exe entry) or $null when absent or malformed.
 function Read-EnsureRelease([string]$Path) {
     try {
         if (-not [IO.File]::Exists($Path)) { return $null }
@@ -381,7 +347,7 @@ function Read-EnsureRelease([string]$Path) {
             } elseif (-not [IO.Path]::IsPathRooted($value)) {
                 return $null
             }
-            if ($name -eq 'install.ps1') { $result = @{ Version = $ver; Kind = $field; Source = $value; Sha256 = $sha } }
+            if ($name -eq 'codemode.exe') { $result = @{ Version = $ver; Kind = $field; Source = $value; Sha256 = $sha } }
         }
         return $result
     } catch {
@@ -389,42 +355,31 @@ function Read-EnsureRelease([string]$Path) {
     }
 }
 
-# Step 2: create the root, take the lock, write expected-version when it differs, release the lock.
-# Returns 'ok', 'busy' (stop quietly) or 'problem'.
-function Write-EnsureExpectedVersion([string]$Root, [string]$Ver) {
-    if (Test-EnsureReparse $Root) { return 'problem' }
-    [void][IO.Directory]::CreateDirectory($Root)
-    $lockPath = [IO.Path]::Combine($Root, 'install.lock')
-    if (Test-EnsureReparse $lockPath) { return 'problem' }
-    $lock = $null
-    try {
-        try {
-            $lock = New-Object System.IO.FileStream($lockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
-        } catch {
-            if (Test-EnsureIOException $_.Exception) { return 'busy' }
-            throw
-        }
-        $final = [IO.Path]::Combine($Root, 'expected-version')
-        $tmp = [IO.Path]::Combine($Root, 'expected-version.tmp')
-        if ((Test-EnsureReparse $final) -or (Test-EnsureReparse $tmp)) { return 'problem' }
-        $bytes = [Text.Encoding]::ASCII.GetBytes($Ver + [string][char]10)
-        $same = $false
-        if ([IO.File]::Exists($final)) {
-            $old = [IO.File]::ReadAllBytes($final)
-            $same = ([Convert]::ToBase64String($old) -ceq [Convert]::ToBase64String($bytes))
-        }
-        if (-not $same) {
-            [IO.File]::WriteAllBytes($tmp, $bytes)
-            if ([IO.File]::Exists($final)) { [IO.File]::Replace($tmp, $final, [NullString]::Value) } else { [IO.File]::Move($tmp, $final) }
-        }
-        return 'ok'
-    } finally {
-        if ($null -ne $lock) { $lock.Dispose() }
+# Step 2: true when bin\current holds exactly the version (ASCII, no line end) and bin\<V> holds the three executables.
+function Test-EnsureInstalled([string]$Root, [string]$Ver) {
+    $bin = [IO.Path]::Combine($Root, 'bin')
+    $pointer = [IO.Path]::Combine($bin, 'current')
+    if (-not [IO.File]::Exists($pointer)) { return $false }
+    if ((New-Object System.IO.FileInfo $pointer).Length -gt 64) { return $false }
+    if ([Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($pointer)) -cne $Ver) { return $false }
+    foreach ($name in $script:EnsPayloads) {
+        if (-not [IO.File]::Exists([IO.Path]::Combine($bin, $Ver, $name))) { return $false }
     }
+    return $true
 }
 
-# Step 6a: obtain install.ps1 into the work directory and check its sha256 (url: the fixed GET; path: a local copy).
-function Save-EnsureScript($Release, [string]$Dest) {
+# Step 4a: a new LA\staging\hook-<random> directory. Returns its path, or $null when the root or staging is a link (nothing is
+# created then); an existing root or staging directory is reused.
+function New-EnsureStaging([string]$Root) {
+    $staging = [IO.Path]::Combine($Root, 'staging')
+    if ((Test-EnsureReparse $Root) -or (Test-EnsureReparse $staging)) { return $null }
+    $dir = [IO.Path]::Combine($staging, 'hook-' + [Guid]::NewGuid().ToString('N'))
+    [void][IO.Directory]::CreateDirectory($dir)
+    return $dir
+}
+
+# Step 4b: obtain codemode.exe into the staging directory and check its sha256 (url: the fixed GET; path: a local copy).
+function Save-EnsureExe($Release, [string]$Dest) {
     if ($Release.Kind -eq 'url') {
         $in = Invoke-EnsureHttpGet $Release.Source
         try {
@@ -455,39 +410,29 @@ function Save-EnsureScript($Release, [string]$Dest) {
 
 # The hook. Returns a short outcome word (for tests) and never throws.
 function Invoke-Ensure {
-    param([string]$Root, [string]$ReleaseJsonPath, [string]$WorkBase)
+    param([string]$Root, [string]$ReleaseJsonPath)
     $work = $null
     $keep = $false
     try {
         $release = Read-EnsureRelease $ReleaseJsonPath
         if ($null -eq $release) { return 'no-release' }
         if ([string]::IsNullOrEmpty($Root)) { Write-EnsureErr $script:EnsProblemLine; return 'problem' }
-        # An earlier unconfirmed child: stop before any state change (no expected-version write, no installer, no delete).
+        if (Test-EnsureInstalled $Root $release.Version) { return 'current' }
+        # An earlier unconfirmed child: stop before any state change (no staging, no download, no installer, no delete).
         if (Test-EnsureMarker $Root) { Write-EnsureErr $script:EnsProblemLine; return 'marker' }
 
-        $step = Write-EnsureExpectedVersion $Root $release.Version
-        if ($step -eq 'busy') { return 'busy' }
-        if ($step -ne 'ok') { Write-EnsureErr $script:EnsProblemLine; return 'problem' }
-
-        $bin = [IO.Path]::Combine($Root, 'bin')
-        $installed = Get-EnsureInstalledVersion $bin
-        if ($installed -ceq $release.Version) { return 'current' }
-
-        $running = @(Get-EnsureBinProcesses $bin)
-        if ($running.Count -gt 0) { Write-EnsureErr $script:EnsDeferLine; return 'deferred' }
-
-        if ([string]::IsNullOrEmpty($WorkBase)) { $WorkBase = [IO.Path]::GetTempPath() }
-        $work = [IO.Path]::Combine($WorkBase, 'local-codemode-hook-' + [Guid]::NewGuid().ToString('N'))
-        [void][IO.Directory]::CreateDirectory($work)
-        $scriptPath = [IO.Path]::Combine($work, 'install.ps1')
-        Save-EnsureScript $release $scriptPath
-        $code = Invoke-EnsureInstaller $scriptPath $ReleaseJsonPath
-        if ($code -eq 0) { return 'updated' }
-        if ($code -eq 4) { Write-EnsureErr $script:EnsDeferLine; return 'deferred' }
+        $work = New-EnsureStaging $Root
+        if ($null -eq $work) { Write-EnsureErr $script:EnsProblemLine; return 'problem' }
+        $exe = [IO.Path]::Combine($work, 'codemode.exe')
+        Save-EnsureExe $release $exe
+        $code = Invoke-EnsureInstaller $exe $ReleaseJsonPath
+        if ($code -eq 0) { return 'installed' }
+        # Another installer holds the lock: nothing to report, the next session start checks again.
+        if ($code -eq 4) { return 'busy' }
         Write-EnsureErr $script:EnsProblemLine
         return 'problem'
     } catch {
-        # An unconfirmed child may still use the work directory: its files stay where they are.
+        # An unconfirmed child may still use the staging directory: its files stay where they are.
         $notReaped = $_.Exception.Data.Contains('NotReaped')
         if ($notReaped) { $keep = $true }
         try { Write-EnsureErr $script:EnsProblemLine } catch { }
@@ -507,7 +452,7 @@ if ($MyInvocation.InvocationName -ne '.') {
     try {
         $ensureRoot = Get-EnsureRoot
         $pluginDir = [IO.Path]::GetDirectoryName([IO.Path]::GetDirectoryName($MyInvocation.MyCommand.Path))
-        [void](Invoke-Ensure -Root $ensureRoot -ReleaseJsonPath ([IO.Path]::Combine($pluginDir, 'release.json')) -WorkBase '')
+        [void](Invoke-Ensure -Root $ensureRoot -ReleaseJsonPath ([IO.Path]::Combine($pluginDir, 'release.json')))
     } catch {
         try { Write-EnsureErr $script:EnsProblemLine } catch { }
     }

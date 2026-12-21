@@ -132,7 +132,7 @@ fn place(
     r.fetch(target, &staged)?;
     check_hashes(&staged, target)?;
     if request.release_json.is_some() {
-        // As install.ps1: the plugin's release.json pins the three hashes, so it is the anchor and gh is not run.
+        // The plugin's release.json pins the three hashes, so it is the anchor and gh is not run (as the v0.2.0 script did).
         m.say("provenance: the hashes pinned by --release-json are the anchor; gh was not run");
     } else if request.no_provenance {
         m.say(
