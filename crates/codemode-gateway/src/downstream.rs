@@ -266,6 +266,9 @@ struct Link {
     collecting: AtomicBool,
     /// server-scale S5: the list-change count the link's latest collection step saw when its listing began.
     covered: AtomicU64,
+    /// h-first-list S3: a collection start (a background step or the first list) opened the link and no request start
+    /// replaced it since: whichever step lists it cleans it up.
+    collection_started: AtomicBool,
     /// Test only: the link's child exit counts as not yet observed (the scripted pipes have no child).
     #[cfg(test)]
     exit_unobserved: AtomicBool,
@@ -653,6 +656,7 @@ impl Downstream {
                     stop_when_open: AtomicBool::new(false),
                     collecting: AtomicBool::new(false),
                     covered: AtomicU64::new(0),
+                    collection_started: AtomicBool::new(false),
                     #[cfg(test)]
                     exit_unobserved: AtomicBool::new(false),
                 })
@@ -1072,7 +1076,7 @@ impl Downstream {
             }
             // The sweep's own Busy and failure handling decides what it lists again.
             let _collecting = Collecting::on(&link, None);
-            let Ok(started) = self.open_for_step(&link, &mut victim) else {
+            let Ok(started) = self.open_for_step(&link, &mut victim, true) else {
                 continue;
             };
             // The link's own start bound decides; the margin only guards against a start that never reports.
@@ -1091,6 +1095,10 @@ impl Downstream {
                 }
             };
             let Some(hold) = hold else { return };
+            // h-first-list S3: the first list listed it meanwhile and cleaned up the link it found.
+            if !self.wants_step(&link) {
+                continue;
+            }
             let scope = self.begin_collect(Instant::now() + STEP_HOLD);
             let seen = seen(&link);
             let listed = list_all(&scope, &link.id).await;
@@ -1126,18 +1134,29 @@ impl Downstream {
         let mut reached = 0;
         scope.collect.store(true, Ordering::SeqCst);
         for (i, link) in pending.iter().enumerate() {
-            if Instant::now() >= until
-                || scope.budget.room() < STEP_PAGES
-                || scope.owner().tripped()
-            {
+            if Instant::now() >= until || !scope.owner().owner_live() || scope.owner().tripped() {
                 break;
             }
             reached = i + 1;
-            for ahead in &pending[i..] {
+            let _collecting = Collecting::on(link, Some(&self.common.sweep_wanted));
+            // h-first-list S2: the step's own start waits for a place like a request start; one ahead only defers.
+            if tried.insert(link.id.clone()) {
+                match self.start_for_step(scope, link, &mut victim, until).await {
+                    Ok(true) => {
+                        started.ids.insert(link.id.clone());
+                    }
+                    Ok(false) => {}
+                    Err(()) => continue,
+                }
+            }
+            for ahead in &pending[i + 1..] {
+                if !scope.owner().owner_live() || Instant::now() >= until {
+                    break;
+                }
                 if tried.contains(&ahead.id) {
                     continue;
                 }
-                match self.open_for_step(ahead, &mut victim) {
+                match self.open_for_step(ahead, &mut victim, false) {
                     Ok(true) => {
                         ahead.collecting.store(true, Ordering::SeqCst);
                         started.ids.insert(ahead.id.clone());
@@ -1147,24 +1166,25 @@ impl Downstream {
                 }
                 tried.insert(ahead.id.clone());
             }
-            let _collecting = Collecting::on(link, Some(&self.common.sweep_wanted));
             if !self.await_open(link, until).await {
                 continue;
             }
-            // The collection ends at `until` even inside a step that has no reply yet.
+            // h-first-list S1: the step counts its own sends and bytes under the list's authority, and its link
+            // leaves the list's scope when the step ends. The collection ends at `until` even inside a step.
             let seen = seen(link);
-            let listed = timeout_at(until, list_all(scope, &link.id))
+            let step = self.begin_step(scope, until);
+            let listed = timeout_at(until, list_all(&step, &link.id))
                 .await
                 .unwrap_or(Err("Timeout"));
-            if scope.owner().tripped() {
-                // A tools change that ended the list is left to a sweep.
-                if link.list_changes.load(Ordering::SeqCst) != seen.0 {
-                    self.common.sweep_wanted.notify_one();
-                }
+            drop(step);
+            if !scope.owner().owner_live() {
                 break;
             }
             self.store(link, listed, seen, &mut dropped);
-            self.clean_up(link, started.ids.remove(&link.id));
+            // h-first-list S3: a link a background step opened is this step's to clean up too.
+            let mine =
+                started.ids.remove(&link.id) || link.collection_started.load(Ordering::SeqCst);
+            self.clean_up(link, mine);
         }
         drop(started);
         scope.collect.store(false, Ordering::SeqCst);
@@ -1174,14 +1194,85 @@ impl Downstream {
         }
     }
 
+    /// h-first-list S2: starts `link` for a step of the first list, waiting for a live place as a request start does
+    /// (one idle link past its grace may be stopped; at most [`CAPACITY_WAIT`], never past `until`): whether this
+    /// step started it, or `Err` with the entry marked.
+    async fn start_for_step(
+        &self,
+        scope: &RequestScope<'_>,
+        link: &Arc<Link>,
+        victim: &mut Option<Arc<Link>>,
+        until: Instant,
+    ) -> Result<bool, ()> {
+        let mut freed = self.common.freed.subscribe();
+        let mut moved = scope.owner().watch_moved();
+        let give_up = until.min(Instant::now() + CAPACITY_WAIT);
+        loop {
+            freed.borrow_and_update();
+            moved.borrow_and_update();
+            // Every attempt, a retry after a wait included, starts only while the list still owns its authority and
+            // inside its bounds.
+            if !scope.owner().owner_live() || scope.owner().tripped() {
+                return Err(());
+            }
+            if Instant::now() >= give_up {
+                self.mark_busy(link);
+                return Err(());
+            }
+            match self.open_for_step(link, victim, false) {
+                Ok(started) => return Ok(started),
+                Err(Begin::Full) => {}
+                Err(_) => return Err(()),
+            }
+            // A link whose grace ends during the wait is a candidate then.
+            let eligible = victim
+                .as_ref()
+                .is_none_or(|v| !holds_place(v))
+                .then(|| self.next_eligible())
+                .flatten();
+            tokio::select! {
+                () = sleep_until(eligible.unwrap_or(give_up)), if eligible.is_some() => {}
+                _ = freed.changed() => {}
+                _ = moved.changed() => {}
+                // An exit no watcher reported frees a place too.
+                () = tokio::time::sleep(EXIT_LOOK) => {}
+                () = sleep_until(give_up) => {}
+            }
+        }
+    }
+
+    /// A server that got no live place: `failed` with `Busy`, a `ready` entry staying `ready`.
+    fn mark_busy(&self, link: &Link) {
+        let mut catalog = self.catalog.lock().unwrap();
+        if !matches!(catalog.get(&link.id), Some(Listing::Ready(_))) {
+            self.set(&mut catalog, &link.id, Listing::Failed("Busy"));
+        }
+    }
+
+    /// h-first-list S1: the scope of one step of the first list: its own budget of [`STEP_PAGES`] sends and the
+    /// receive cap, the list's authority and deadline.
+    fn begin_step(&self, list: &RequestScope<'_>, until: Instant) -> RequestScope<'_> {
+        let budget = RequestBudget::step(&list.budget, until);
+        budget.cap_sends(STEP_PAGES);
+        RequestScope {
+            downstream: self,
+            budget,
+            collect: AtomicBool::new(true),
+            joined: Mutex::new(Vec::new()),
+            listed: Mutex::new(Vec::new()),
+            restarts: Mutex::new(Vec::new()),
+        }
+    }
+
     /// Gets `link` open for a collection step: `Ok(true)` when this call started it, `Ok(false)` when it is open or
-    /// starting already, `Err` when it cannot start now (its entry records why: `Busy` for want of a live place).
+    /// starting already, `Err` when it cannot start now (with `mark_busy` its entry records `Busy` for want of a live place).
     /// Without a free place it stops one idle candidate past its grace (S3), one at a time: `victim` is the last one
     /// stopped, and no other is stopped while it still holds its place. It never waits for the place (S5).
     fn open_for_step(
         &self,
         link: &Arc<Link>,
         victim: &mut Option<Arc<Link>>,
+        mark_busy: bool,
     ) -> Result<bool, Begin> {
         let phase = link.phase.borrow().clone();
         match phase {
@@ -1197,11 +1288,13 @@ impl Downstream {
             }
         }
         match begin {
-            Begin::Started => Ok(true),
+            Begin::Started => {
+                link.collection_started.store(true, Ordering::SeqCst);
+                Ok(true)
+            }
             Begin::Full => {
-                let mut catalog = self.catalog.lock().unwrap();
-                if !matches!(catalog.get(&link.id), Some(Listing::Ready(_))) {
-                    self.set(&mut catalog, &link.id, Listing::Failed("Busy"));
+                if mark_busy {
+                    self.mark_busy(link);
                 }
                 Err(Begin::Full)
             }
@@ -1594,6 +1687,7 @@ impl Downstream {
             return false;
         }
         link.starts.store(0, Ordering::SeqCst);
+        link.collection_started.store(false, Ordering::SeqCst);
         *link.idle_since.lock().unwrap() = None;
         link.phase.send_replace(Phase::Idle);
         self.common.place_freed();
@@ -1657,7 +1751,10 @@ impl Downstream {
                     // A new attempt: a start ended earlier no longer suppresses the capacity wait.
                     waited = false;
                     match self.try_start_live(link) {
-                        Begin::Started => waited = true,
+                        Begin::Started => {
+                            link.collection_started.store(false, Ordering::SeqCst);
+                            waited = true;
+                        }
                         Begin::Full => {
                             if victim.as_ref().is_none_or(|v| !holds_place(v)) {
                                 victim = self.evict(Some(budget));
@@ -1939,6 +2036,12 @@ impl Downstream {
     /// Test only: server `id` has a tools change no collection step saw.
     pub(crate) fn uncovered(&self, id: &str) -> bool {
         self.link(id).is_some_and(|link| uncovered(link))
+    }
+
+    /// Test only: opens server `id`'s link as a background collection step does.
+    pub(crate) fn open_for_collection(&self, id: &str) {
+        let link = self.link(id).expect("a registered server");
+        let _ = self.open_for_step(link, &mut None, true);
     }
 
     /// Test only: the tools changes server `id` announced.
