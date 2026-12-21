@@ -13,8 +13,8 @@ Status: draft
 
 - A running Host session keeps its own set of executables while a newer version is installed beside it; new sessions use the newer set. No session has to be closed to update.
 - `bin` holds only executables, one directory per version (`bin\<version>\` with the three executables) and a pointer naming the current version. Versions no process runs from are removed later.
-- User state lives in `~/.local-codemode`. An existing v0.2.0 install moves to the new layout without losing `settings.json`.
-- `scripts/install.ps1` is gone. `codemode.exe install`, `update` and `uninstall` replace it; the plugin hook downloads only `codemode.exe` and runs it.
+- User state lives in `~/.local-codemode`. A v0.2.0 install moves by a documented one-time manual step; until then the v0.3.0 installer refuses before any change.
+- `scripts/install.ps1` is gone. `codemode.exe install`, `update` and `uninstall` replace it; the plugin hook downloads only `codemode.exe` (in-process, as today) and runs it.
 - `records` is one overwritten observation file per Host label and mode; `doctor` and the measurement counters still work.
 - A failed run leaves no run directory except the fail-closed `cleanup-uncertain*` locks, and a cleanup deletion failure is reported.
 - v0.3.0 ships with the reviewed PR #41 dependency updates and passes the same release gates as v0.2.0.
@@ -41,7 +41,8 @@ Every installed user (update path from v0.2.0). `codemode.exe` (new installer co
 - Owner, 2026-12-22 (UI): PR #41 joins v0.3.0 after its dependency-update review.
 - Owner, 2026-12-22 (UI), after comparing membaton (`src/daemon.rs` `resolve_home`, `src/upgrade.rs`): the state root is `<Known Folder Profile>\.local-codemode` (`SHGetKnownFolderPath(FOLDERID_Profile)`, never an environment variable) when the executable runs from the installed `bin`; an executable anywhere else keeps today's executable-derived root. Unlike membaton's debug-only test home, this keeps release-byte conformance and tests in their own roots without a test hook.
 - Owner, 2026-12-22 (UI): binaries stay where membaton keeps its own, under `<Known Folder LocalAppData>\local-codemode\bin`, in per-version directories `bin\<version>\` with a current-version pointer (membaton's rename of the running exe does not fit three cooperating executables). As in membaton, install and `doctor` refuse or report when `LOCALAPPDATA` differs from the Known Folder, because the plugin entry finds the executables through that variable. `PATH` stays unchanged.
-- Owner, 2026-12-22 (UI): the first v0.3.0 install moves `settings.json` to the new root when none exists there, then removes the old root's `bin`, `bin.old`, `install.ps1`, `expected-version`, `install.lock` and `records`, and leaves anything it does not know (including `runs` with locks).
+- Owner, 2026-12-22 (UI), after the design review: no automatic move from v0.2.0 (the only user is the developer and nothing is listed in a marketplace). The installer refuses while v0.2.0 members remain; the README gives the one-time steps (close Host sessions, copy `settings.json` to `~/.local-codemode`, run the v0.2.0 `install.ps1 -Action Uninstall -Purge`).
+- Owner, 2026-12-22 (UI): a Host still holding the v0.2.0 plugin can, when no newer process runs, let its old installer move the versioned `bin` aside and install flat v0.2.0 files. Accepted as a residual for now (no external users, no marketplace listing); revisit before any listing.
 - Proposed: a v0.2.0 `install.ps1 -Action Update` that meets the v0.3.0 asset set refuses without changes (its exact asset check); the README names the new update path.
 
 ## Open questions
@@ -50,13 +51,13 @@ None.
 
 ## Acceptance criteria
 
-- With a v0.2.0 Gateway running from `bin\0.2.0\`, the hook installs v0.3.0 into `bin\0.3.0\` and moves the pointer; the running session keeps working and a new session starts v0.3.0 (Host smoke, both Hosts' connect rows).
+- With a Gateway running from one version directory, an install of another version adds its directory and moves the pointer; the running Gateway keeps serving and can still start its own core and Worker, and a new start uses the new version (Rust tests with fixed stand-ins check version selection and paths; Native continuity and the Host smoke of this behavior need a second v0.3.x release and stay NOT_RUN until then).
 - `bin` contains only version directories with exactly the three executables and the pointer; state files exist only under `~/.local-codemode` (installer tests on their own roots).
 - An install, update or uninstall refuses before any change on a hash mismatch, a failed provenance check, a download outside the listed URLs or an unknown root member; an existing `settings.json` is byte-equal afterwards (installer tests).
 - A version directory is removed only when no process runs from it (installer tests).
 - No code path reads the state root from an environment variable, the working directory or project content; an executable outside the installed `bin` uses its executable-derived root (code review and test rows).
 - Install and `doctor` refuse or report a `LOCALAPPDATA` that differs from the Known Folder (installer and doctor tests).
-- Moving a v0.2.0 root keeps `settings.json` byte-equal, never overwrites an existing new one and leaves unknown members and `runs` (installer tests).
+- With any v0.2.0 member in `%LOCALAPPDATA%\local-codemode`, install refuses with a fixed reason and changes nothing (installer tests).
 - `records` holds at most one file per label and mode after many sessions; `doctor` reports the observation as before (Gateway tests).
 - A failed run leaves no run directory except `cleanup-uncertain*`; a deletion failure appears in the cleanup report (sandbox tests).
 - The three AGENTS.md command sets exit 0 for both workspaces; release conformance on the v0.3.0 bytes and a Host smoke pass the same gates as v0.2.0; the asset set is the three executables and `SHA256SUMS`.
