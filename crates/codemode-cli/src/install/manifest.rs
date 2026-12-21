@@ -18,7 +18,7 @@ pub const EXES: [&str; 3] = [
 /// The download and copy cap of one file.
 pub const MAX_FILE_BYTES: u64 = 64 << 20;
 const MAX_RELEASE_JSON: u64 = 1 << 20;
-const REPOSITORY: &str = "wotjr1649/local-codemode";
+pub const REPOSITORY: &str = "wotjr1649/local-codemode";
 
 /// Where one executable comes from: the fixed-form asset URL, or a local path (the smoke-copy form).
 #[derive(Clone, Debug, Eq, PartialEq)]

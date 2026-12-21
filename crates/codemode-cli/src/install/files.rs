@@ -80,7 +80,7 @@ pub fn check_root(la: &Path) -> Result<bool, Stop> {
 
 /// The members of `LA` this installer writes through must not be links (checked under the lock, before any change).
 pub fn refuse_links(la: &Path) -> Result<(), Stop> {
-    for name in ["bin", "staging", "install.lock"] {
+    for name in ["bin", "staging", "install.lock", super::guard::NAME] {
         let meta = entry(&la.join(name)).map_err(|e| io_stop("root_unreadable", &e))?;
         if meta.is_some_and(|m| is_link(&m)) {
             return Err(Stop::new(ERROR, "reparse_refused", name));

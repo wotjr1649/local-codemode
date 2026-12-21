@@ -1,11 +1,11 @@
-//! The two seams of a run. [`Release`] is the network, provenance and child-process edge the next part fills in;
-//! [`Machine`] is every other OS edge of this part (own image, clock, console). Tests replace both.
+//! The two seams of a run. [`Release`] is the network, provenance and child-process edge (`online::Online` in the
+//! product); [`Machine`] is every other OS edge (own image, clock, console). Tests replace both.
 
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use super::{ERROR, REFUSED, Stop, Target};
+use super::{REFUSED, Stop, Target};
 
 /// What a finished child left: its exit code and its capped output.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -24,40 +24,11 @@ pub trait Release {
     /// Writes the three executables of `target` into `dir` (`LA\staging\<V>\bin`), nothing else.
     fn fetch(&mut self, target: &Target, dir: &Path) -> Result<(), Stop>;
     /// Verifies the provenance of the staged files; without a verifier it says so on stdout and succeeds.
-    fn provenance(&mut self, files: &[PathBuf]) -> Result<(), Stop>;
+    fn provenance(&mut self, files: &[PathBuf], m: &mut impl Machine) -> Result<(), Stop>;
     /// Runs the staged `codemode.exe doctor --json`.
     fn staged_doctor(&mut self, core: &Path) -> Result<Child, Stop>;
     /// Runs `codemode-gateway.exe setup` of the placed version.
     fn setup(&mut self, gateway: &Path) -> Result<Child, Stop>;
-}
-
-/// The release edge of this build: none of it exists yet, so every step that needs it stops with exit 1.
-pub struct Unavailable;
-
-fn unavailable() -> Stop {
-    Stop::new(
-        ERROR,
-        "not_available",
-        "downloads and installer child processes are not part of this build",
-    )
-}
-
-impl Release for Unavailable {
-    fn sums(&mut self, _: Option<&str>) -> Result<(String, Vec<u8>), Stop> {
-        Err(unavailable())
-    }
-    fn fetch(&mut self, _: &Target, _: &Path) -> Result<(), Stop> {
-        Err(unavailable())
-    }
-    fn provenance(&mut self, _: &[PathBuf]) -> Result<(), Stop> {
-        Err(unavailable())
-    }
-    fn staged_doctor(&mut self, _: &Path) -> Result<Child, Stop> {
-        Err(unavailable())
-    }
-    fn setup(&mut self, _: &Path) -> Result<Child, Stop> {
-        Err(unavailable())
-    }
 }
 
 /// The OS edges of this part.

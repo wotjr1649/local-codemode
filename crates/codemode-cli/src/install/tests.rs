@@ -12,6 +12,8 @@ use super::args::{Command, Request, parse};
 use super::manifest::{EXES, asset_url, parse_release_json, parse_sums};
 use super::{Child, Machine, Release, Roots, Stop, Target, VERIFY, env, run, sweep};
 
+mod children;
+
 struct TestRoot {
     path: PathBuf,
     roots: Roots,
@@ -150,7 +152,7 @@ impl Release for FakeRelease {
         }
         Ok(())
     }
-    fn provenance(&mut self, files: &[PathBuf]) -> Result<(), Stop> {
+    fn provenance(&mut self, files: &[PathBuf], _: &mut impl Machine) -> Result<(), Stop> {
         self.calls.push("provenance");
         assert!(files.iter().all(|f| f.is_file()));
         self.provenance.clone()
@@ -487,11 +489,11 @@ fn a_fresh_install_places_the_version_and_points_to_it() {
     );
     assert!(m.out.iter().any(|l| l == "local-codemode 0.3.0 installed"));
 
-    // The same version again: only the pointer step (and the sweep) runs.
+    // The same version again: setup (idempotent), the pointer step and the sweep run; nothing is fetched.
     let mut r = FakeRelease::default();
     fs::write(t.la(r"bin\current"), b"0.2.9").unwrap();
     assert_eq!(install(&t, "0.3.0", &mut m, &mut r), 0);
-    assert!(r.calls.is_empty());
+    assert_eq!(r.calls, ["setup"]);
     assert_eq!(pointer(&t).as_deref(), Some(&b"0.3.0"[..]));
 
     // A second version beside it; the first is swept once no serving process holds it.

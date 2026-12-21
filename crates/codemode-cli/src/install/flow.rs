@@ -12,7 +12,7 @@ use codemode_sandbox::windows::{is_version, redact_io};
 use super::args::Request;
 use super::files::{self, Held};
 use super::manifest::{self, EXES};
-use super::{Child, ERROR, Machine, REFUSED, Release, Roots, Stop, Target, VERIFY, sweep};
+use super::{Child, ERROR, Machine, REFUSED, Release, Roots, Stop, Target, VERIFY, guard, sweep};
 
 pub fn install(
     request: &Request,
@@ -26,7 +26,7 @@ pub fn install(
     let _lock = files::lock(la)?;
     files::refuse_legacy(la)?;
     files::refuse_links(la)?;
-    // S3 children: the child-not-reaped guard check of the next part goes here, before anything else is read.
+    guard::refuse(la)?;
     let bin = la.join("bin");
     if request.update && files::read_pointer(&bin).is_none() {
         return Err(Stop::new(
@@ -42,6 +42,12 @@ pub fn install(
         .map_err(|e| Stop::new(ERROR, "version_dir_unreadable", redact_io(&e)))?
     {
         Held::Same => {
+            // setup is idempotent (it never overwrites settings), so it runs again here: a run stopped after
+            // placement still gets its default settings.
+            setup(
+                &r.setup(&bin.join(&version).join("codemode-gateway.exe"))?,
+                m,
+            )?;
             point(&bin, &version)?;
             m.say(&format!(
                 "local-codemode {version} is installed and current"
@@ -59,7 +65,9 @@ pub fn install(
         Held::Absent => {
             let mut undo = Undo::default();
             let placed = place(&target, request, la, m, r, &mut undo);
-            if placed.is_err() {
+            if let Err(stop) = &placed
+                && !guard::keeps_files(stop)
+            {
                 undo.run(la, m);
             }
             placed?;
@@ -131,7 +139,7 @@ fn place(
             "provenance NOT verified (--no-provenance given); only the SHA-256 hashes were checked",
         );
     } else {
-        r.provenance(&EXES.map(|n| staged.join(n)))?;
+        r.provenance(&EXES.map(|n| staged.join(n)), m)?;
     }
     os_check(&r.staged_doctor(&staged.join("codemode.exe"))?, m)?;
     let bin = la.join("bin");

@@ -3,6 +3,7 @@
 #![allow(unsafe_code)]
 
 mod canary;
+mod child;
 pub mod control;
 pub mod demote;
 mod gate;
@@ -16,6 +17,7 @@ mod runs;
 mod volumes;
 
 pub use canary::{IpcCanary, RegistryCanary, UncCanary, open_event_control, open_process_control};
+pub use child::{Bounds, Cause, Ran, run_bounded, system_dir};
 pub use gate::{ProbeFacts, TESTED_DRIVE_KINDS, hex, sha256};
 pub use grants::{
     GrantScan, MAX_DEPTH, MAX_KEYS, MAX_SERVICES, SERVICE_TOTAL, TOTAL, USER_SID,

@@ -7,7 +7,10 @@ mod edges;
 mod env;
 mod files;
 mod flow;
+mod guard;
 mod manifest;
+mod net;
+mod online;
 mod sweep;
 #[cfg(test)]
 mod tests;
@@ -74,7 +77,12 @@ pub fn main(args: &[&str]) -> ExitCode {
     };
     let mut machine = edges::Host;
     let code = match env::roots() {
-        Ok(roots) => run(&command, &roots, &mut machine, &mut edges::Unavailable),
+        Ok(roots) => run(
+            &command,
+            &roots,
+            &mut machine,
+            &mut online::Online::new(&roots.la),
+        ),
         Err(stop) => {
             machine.warn(&stop.line());
             stop.code

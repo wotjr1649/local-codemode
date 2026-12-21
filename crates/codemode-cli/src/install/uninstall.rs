@@ -11,7 +11,7 @@ use super::files::{
     self, canonical, entry, free_name, is_link, millis, names, relative, remove_tree,
 };
 use super::sweep::{self, is_uninstaller};
-use super::{BUSY, ERROR, Machine, Roots, Stop};
+use super::{BUSY, ERROR, Machine, Roots, Stop, guard};
 
 /// What stayed: rule-kept items (unknown members, links) do not fail the run; removal failures do.
 #[derive(Default)]
@@ -27,7 +27,7 @@ pub fn run(purge: bool, yes: bool, roots: &Roots, m: &mut impl Machine) -> Resul
     }
     let lock = files::lock(la)?;
     files::refuse_links(la)?;
-    // S3 children: the child-not-reaped guard check of the next part goes here, before anything else is read.
+    guard::refuse(la)?;
     for line in sweep::run(la, m) {
         m.say(&line);
     }
