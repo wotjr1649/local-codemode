@@ -1,5 +1,5 @@
-//! R11 local records: closed-value run records, published as versions of one file per process and read back strictly
-//! by doctor.
+//! R11 local records: closed-value run records, published as versions of one file per label and mode and read back
+//! strictly by doctor.
 
 use std::fs;
 use std::io::{Read, Write};
@@ -289,6 +289,9 @@ pub struct Record {
     pub late_replies: u64,
     /// Tools left out of an H tools/list because the Host revision cannot express them (R4).
     pub unexpressible_tools: u64,
+    /// The UTC time of the writing process's first successful publication, as `YYYY-MM-DDTHH:MM:SSZ`. None until
+    /// the [`Writer`] sets it; always Some on a parsed record.
+    pub time: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -306,6 +309,7 @@ struct Wire {
     codes: CodeCounts,
     late_replies: u64,
     unexpressible_tools: u64,
+    time: String,
 }
 
 impl Record {
@@ -324,6 +328,7 @@ impl Record {
             codes: CodeCounts::default(),
             late_replies: 0,
             unexpressible_tools: 0,
+            time: None,
         }
     }
 
@@ -381,7 +386,7 @@ impl Record {
             && (self.client_version == INVALID_VERSION || valid_version(&self.client_version))
     }
 
-    fn to_wire(&self) -> Wire {
+    fn to_wire(&self, time: &str) -> Wire {
         Wire {
             profile: self.profile.clone(),
             mode: mode_str(self.mode).into(),
@@ -395,6 +400,7 @@ impl Record {
             codes: self.codes.clone(),
             late_replies: self.late_replies,
             unexpressible_tools: self.unexpressible_tools,
+            time: time.to_owned(),
         }
     }
 
@@ -414,6 +420,7 @@ impl Record {
             codes: w.codes,
             late_replies: w.late_replies,
             unexpressible_tools: w.unexpressible_tools,
+            time: Some(valid_time(&w.time).then_some(w.time)?),
         };
         r.is_valid().then_some(r)
     }
@@ -449,35 +456,17 @@ pub fn records_dir(root: &Path) -> PathBuf {
         .fold(root.to_path_buf(), |p, c| p.join(c))
 }
 
-/// How many record files a start keeps (I9).
-pub const KEPT_RECORD_FILES: usize = 100;
+/// The record file name of a label and mode: `<label>-<mode>.json`.
+pub fn file_name(label: &str, mode: Mode) -> String {
+    format!("{label}-{}.json", mode_str(mode))
+}
 
-/// Keeps the newest [`KEPT_RECORD_FILES`] regular files of `dir` whose names match the record-name grammar of
-/// `doctor::name_time` (ordered by name) and deletes the older ones with their `<name>.tmp`. Every deletion is best
-/// effort. Other names, links and directories are neither counted nor touched, and a directory that is missing or is a
-/// link is left alone.
-pub fn prune(dir: &Path) {
-    if !fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir() && !is_link(&m)) {
-        return;
-    }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    let plain_file =
-        |path: &Path| fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && !is_link(&m));
-    let mut names: Vec<String> = entries
-        .filter_map(Result::ok)
-        .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|n| crate::doctor::name_time(n).is_some() && plain_file(&dir.join(n)))
-        .collect();
-    names.sort_unstable_by(|a, b| b.cmp(a));
-    for name in names.iter().skip(KEPT_RECORD_FILES) {
-        let _ = fs::remove_file(dir.join(name));
-        let tmp = dir.join(format!("{name}.tmp"));
-        if plain_file(&tmp) {
-            let _ = fs::remove_file(tmp);
-        }
-    }
+/// The label and mode of a record file name of the form `<label>-<mode>.json`; None for any other name, which
+/// includes every temporary file.
+pub fn parse_file_name(name: &str) -> Option<(&str, Mode)> {
+    let (label, mode) = name.strip_suffix(".json")?.rsplit_once('-')?;
+    valid_name(label).then_some(())?;
+    Some((label, parse_mode(mode)?))
 }
 
 /// A failed write; every cause maps to the same fixed stderr line, WRITE_FAILED_LINE.
@@ -502,30 +491,73 @@ fn civil(days: i64) -> (i64, i64, i64) {
     (yoe + era * 400 + i64::from(m <= 2), m, d)
 }
 
-/// "YYYYMMDDTHHMMSSmmmZ"; sorts by time as text.
-fn stamp(t: SystemTime) -> String {
-    let d = t.duration_since(UNIX_EPOCH).unwrap_or_default();
-    let (secs, ms) = (d.as_secs(), d.subsec_millis());
+/// "YYYY-MM-DDTHH:MM:SSZ" (RFC 3339, UTC, whole seconds).
+fn rfc3339(t: SystemTime) -> String {
+    let secs = t.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
     let (y, mo, da) = civil(i64::try_from(secs / 86_400).unwrap_or(0));
     let s = secs % 86_400;
     format!(
-        "{y:04}{mo:02}{da:02}T{:02}{:02}{:02}{ms:03}Z",
+        "{y:04}-{mo:02}-{da:02}T{:02}:{:02}:{:02}Z",
         s / 3600,
         s % 3600 / 60,
         s % 60
     )
 }
 
-/// One process's record file (R11). Its name, with its time, is fixed at the first successful publication; the first
-/// publication requires the target to be absent, a later one the regular file holding exactly what this writer last
-/// published. Every attempt rechecks the directory chain (created when absent) and the target for links and reparse
-/// points, and a version appears by renaming a temporary file over the target, so a failure keeps the last good one.
+/// Exactly the form [`rfc3339`] writes, with a real calendar date and time of day.
+fn valid_time(s: &str) -> bool {
+    let b = s.as_bytes();
+    let shape = b.len() == 20
+        && [
+            (4, b'-'),
+            (7, b'-'),
+            (10, b'T'),
+            (13, b':'),
+            (16, b':'),
+            (19, b'Z'),
+        ]
+        .iter()
+        .all(|&(i, c)| b[i] == c)
+        && b.iter()
+            .enumerate()
+            .all(|(i, c)| matches!(i, 4 | 7 | 10 | 13 | 16 | 19) || c.is_ascii_digit());
+    if !shape {
+        return false;
+    }
+    let n = |r: std::ops::Range<usize>| s[r].parse::<i64>().unwrap_or(-1);
+    let (y, mo, da) = (n(0..4), n(5..7), n(8..10));
+    let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    let days = match mo {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => 28 + i64::from(leap),
+        _ => 0,
+    };
+    (1..=days).contains(&da) && n(11..13) < 24 && n(14..16) < 60 && n(17..19) < 60
+}
+
+/// `<name>.<pid>-<random>.tmp`, the temporary file of one publication attempt.
+fn temp_name(name: &str, pid: u32, random: u64) -> String {
+    format!("{name}.{pid}-{random:016x}.tmp")
+}
+
+/// A cheap OS-seeded random number: the standard library seeds each `RandomState` from the OS.
+fn random() -> u64 {
+    use std::hash::{BuildHasher, RandomState};
+    RandomState::new().hash_one(0_u8)
+}
+
+/// One process's publisher of the record file of its label and mode (R11). The file is
+/// `<label>-<mode>.json`, shared by every process of that label and mode, so the newest write wins. The time in the
+/// content is fixed at this writer's first successful publication. Every attempt rechecks the directory chain
+/// (created when absent) and the target for links and reparse points; the target may be absent or a regular file of
+/// any writer. A version appears by renaming this writer's own temporary file over the target, so a failure keeps the
+/// last good one. Only a temporary file this attempt created is ever removed.
 #[derive(Debug)]
 pub struct Writer {
     root: PathBuf,
     pid: u32,
-    name: Option<String>,
-    published: Option<Vec<u8>>,
+    time: Option<String>,
 }
 
 impl Writer {
@@ -533,22 +565,22 @@ impl Writer {
         Self {
             root: root.to_path_buf(),
             pid,
-            name: None,
-            published: None,
+            time: None,
         }
     }
 
-    /// Publishes `rec` as the next version of this process's file.
+    /// Publishes `rec` as the next version of the file of its label and mode.
     pub fn publish(&mut self, rec: &Record) -> Result<PathBuf, RecordError> {
         self.publish_at(rec, SystemTime::now())
     }
 
-    /// publish with the time injected; `now` names the file only until a publication has succeeded.
+    /// publish with the time injected; `now` becomes the record's time only until a publication has succeeded.
     pub fn publish_at(&mut self, rec: &Record, now: SystemTime) -> Result<PathBuf, RecordError> {
         if !rec.is_valid() {
             return Err(RecordError::Invalid);
         }
-        let body = serde_json::to_vec(&rec.to_wire()).map_err(|_| RecordError::Io)?;
+        let time = self.time.clone().unwrap_or_else(|| rfc3339(now));
+        let body = serde_json::to_vec(&rec.to_wire(&time)).map_err(|_| RecordError::Io)?;
         if body.len() > MAX_RECORD_BYTES {
             return Err(RecordError::TooLarge);
         }
@@ -562,20 +594,16 @@ impl Writer {
                 Err(_) => fs::create_dir(&dir).map_err(|_| RecordError::Io)?,
             }
         }
-        // The name and its time become this writer's only with the first successful publication.
-        let name = self
-            .name
-            .clone()
-            .unwrap_or_else(|| format!("{}-{}.json", stamp(now), self.pid));
+        let name = file_name(&rec.profile, rec.mode);
         let target = dir.join(&name);
-        match (&self.published, fs::symlink_metadata(&target)) {
-            (_, Ok(m)) if is_link(&m) => return Err(RecordError::Link),
-            (None, Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
-            (Some(last), Ok(m)) if m.is_file() && read_capped(&target).as_ref() == Some(last) => {}
+        match fs::symlink_metadata(&target) {
+            Ok(m) if is_link(&m) => return Err(RecordError::Link),
+            Ok(m) if m.is_file() => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             _ => return Err(RecordError::Io),
         }
-        let tmp = dir.join(format!("{name}.tmp"));
-        // An existing temporary file is not this attempt's, so it is left alone.
+        // A name no other attempt or process shares, so create_new never meets a file that is not this attempt's.
+        let tmp = dir.join(temp_name(&name, self.pid, random()));
         let mut f = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -587,13 +615,12 @@ impl Writer {
             let _ = fs::remove_file(&tmp);
             return Err(RecordError::Io);
         }
-        self.name = Some(name);
-        self.published = Some(body);
+        self.time = Some(time);
         Ok(target)
     }
 }
 
-/// The first publication of a new writer with the time and pid injected: the file must not exist yet.
+/// The first publication of a new writer with the time and pid injected.
 pub fn write_at(
     root: &Path,
     rec: &Record,
@@ -601,4 +628,20 @@ pub fn write_at(
     pid: u32,
 ) -> Result<PathBuf, RecordError> {
     Writer::new(root, pid).publish_at(rec, now)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn temporary_names_carry_the_pid_and_a_random_part() {
+        assert_eq!(
+            temp_name("claude-code-H.json", 4242, 0xab),
+            "claude-code-H.json.4242-00000000000000ab.tmp"
+        );
+        assert_ne!(random(), random());
+        // A temporary name is never a record name.
+        assert_eq!(parse_file_name(&temp_name("codex-G.json", 1, 2)), None);
+    }
 }

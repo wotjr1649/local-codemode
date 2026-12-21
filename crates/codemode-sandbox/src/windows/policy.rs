@@ -1316,6 +1316,44 @@ mod tests {
         )
     }
 
+    /// S9 staged doctor: the real root rule gives the layout `LA\staging\<V>\bin` the disposable state root
+    /// `LA\staging\<V>` (never S), and that root is clear of the reopened image directory.
+    #[test]
+    fn the_staged_doctor_state_root_is_the_disposable_staging_directory() {
+        use super::super::{Folder, canonical, state_root_of};
+        let t = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-roots/sandbox-staged-doctor");
+        let _ = std::fs::remove_dir_all(&t);
+        let la = t.join("la");
+        let root = la.join("local-codemode");
+        let staged = root.join("staging").join("0.3.0").join("bin");
+        std::fs::create_dir_all(root.join("bin").join("0.3.0")).unwrap();
+        std::fs::create_dir_all(&staged).unwrap();
+        let staged = canonical(&staged).unwrap();
+        let profile = t.join("home");
+        let both = |f: Folder| {
+            Some(if f == Folder::LocalAppData {
+                la.clone()
+            } else {
+                profile.clone()
+            })
+        };
+        let disposable = staged.parent().unwrap().to_path_buf();
+        let got = state_root_of(&staged, both).unwrap();
+        assert_eq!(got, disposable);
+        assert_ne!(got, profile.join(".local-codemode"));
+        // The layout is named `bin`, not a version, so no Known Folder is read for it.
+        assert_eq!(state_root_of(&staged, |_| None).unwrap(), disposable);
+        // The reopened paths of the staged image: its directory and System32. The disposable root is clear of both,
+        // while the image directory itself is not.
+        let reopened =
+            readonly_paths(&staged.join(WORKER_IMAGE), Path::new(r"C:\Windows")).unwrap();
+        assert_eq!(reopened[0], staged.to_str().unwrap());
+        assert!(state_root_clear(&got, &reopened));
+        assert!(!state_root_clear(&staged, &reopened));
+        std::fs::remove_dir_all(&t).unwrap();
+    }
+
     #[test]
     fn deny_list_has_the_four_lists() {
         let entry = |p: &str| (p.to_owned(), String::new());

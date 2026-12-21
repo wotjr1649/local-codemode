@@ -1094,7 +1094,14 @@ fn a_temporary_record_alone_is_not_published() {
             .is_none()
     );
     std::fs::rename(&tmp, &p).unwrap();
-    assert_eq!(root.published(|_| true), base());
+    // The reader returns the record with the time of its first publication.
+    assert_eq!(
+        root.published(|_| true),
+        Record {
+            time: Some("1970-01-01T00:00:01Z".into()),
+            ..base()
+        }
+    );
 }
 
 #[tokio::test]

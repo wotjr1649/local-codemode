@@ -3,22 +3,30 @@
 #![allow(unsafe_code)]
 
 mod canary;
+mod child;
 pub mod control;
 pub mod demote;
 mod gate;
 mod grants;
 mod job;
 pub mod launcher;
+mod layout;
 mod policy;
 mod process;
 mod runs;
 mod volumes;
 
 pub use canary::{IpcCanary, RegistryCanary, UncCanary, open_event_control, open_process_control};
+pub use child::{Bounds, Cause, Ran, run_bounded, system_dir};
 pub use gate::{ProbeFacts, TESTED_DRIVE_KINDS, hex, sha256};
 pub use grants::{
     GrantScan, MAX_DEPTH, MAX_KEYS, MAX_SERVICES, SERVICE_TOTAL, TOTAL, USER_SID,
     capability_grants, redact_user_sids,
+};
+pub use layout::{
+    DISPLACED, DeleteHandle, INSTALL_DIR_NAME, Placement, STATE_DIR_NAME, canonical_path, hold_dir,
+    hold_own_version_dir, is_inside, local_app_data, open_for_delete, placement_of, profile,
+    replace_file,
 };
 pub use policy::{
     APP_WRITABLE_DIRS, DENY_LIST_FILE, GRANTED_CANARY, HOSTS_ENTRY, JUNCTION, LISTED_DENY_ENTRY,
@@ -34,8 +42,8 @@ pub use process::{
     process_parents, process_state, stop_recorded,
 };
 pub use runs::{
-    RunDir, clean_stale_runs, clean_stale_synthetic, create_run_dir, create_synthetic_dir,
-    remove_dir_if_empty,
+    RunDir, StaleRuns, clean_stale_runs, clean_stale_synthetic, create_run_dir,
+    create_synthetic_dir, remove_dir_if_empty,
 };
 pub use volumes::{
     SyntheticParent, TEMP_LABEL, VolumeFacts, short_path, synthetic_parents_now, volume_device,
@@ -170,35 +178,111 @@ pub fn install_dir() -> Result<PathBuf, &'static str> {
     install_dir_of(&exe)
 }
 
-fn install_dir_of(exe: &std::path::Path) -> Result<PathBuf, &'static str> {
-    let canonical = std::fs::canonicalize(exe).map_err(|_| "image path cannot be canonicalized")?;
+/// The canonical form of an existing path, with the verbatim prefix of a drive path dropped.
+fn canonical(path: &std::path::Path) -> Option<PathBuf> {
+    let canonical = std::fs::canonicalize(path).ok()?;
     // std returns the verbatim form; drop the prefix for a drive path so later joins stay plain.
-    let plain = match canonical.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
-        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
-        _ => canonical,
-    };
-    plain
+    Some(
+        match canonical.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+            Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+            _ => canonical,
+        },
+    )
+}
+
+fn install_dir_of(exe: &std::path::Path) -> Result<PathBuf, &'static str> {
+    canonical(exe)
+        .ok_or("image path cannot be canonicalized")?
         .parent()
         .map(std::path::Path::to_path_buf)
         .ok_or("image has no directory")
 }
 
-/// The state root (K1): the parent of the install directory when its final name is `bin` (ASCII case-insensitive),
-/// else the install directory itself. A pure function of the path.
-fn state_root_of(install: &std::path::Path) -> PathBuf {
-    let bin = install
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.eq_ignore_ascii_case("bin"));
-    match install.parent() {
+/// The two Known Folders the state root rule reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Folder {
+    LocalAppData,
+    Profile,
+}
+
+const KNOWN_FOLDER_UNAVAILABLE: &str = "known folder unavailable";
+
+/// The state root (K1). An install directory named as a version `X.Y.Z` directly in
+/// `<LocalAppData>\local-codemode\bin` has the state root `<Profile>\.local-codemode`, both Known Folders and never
+/// the environment; a Known Folder that cannot be read there refuses. Any other install directory keeps the path rule:
+/// its parent when its final name is `bin` (ASCII case-insensitive), else the directory itself.
+fn state_root_of(
+    install: &std::path::Path,
+    folder: impl Fn(Folder) -> Option<PathBuf>,
+) -> Result<PathBuf, &'static str> {
+    let name = install.file_name().and_then(|n| n.to_str());
+    if name.is_some_and(is_version) {
+        let la = folder(Folder::LocalAppData).ok_or(KNOWN_FOLDER_UNAVAILABLE)?;
+        let bin = canonical(&la.join("local-codemode").join("bin"));
+        let parent = install.parent().and_then(std::path::Path::to_str);
+        if let (Some(bin), Some(parent)) =
+            (bin.as_deref().and_then(std::path::Path::to_str), parent)
+            && bin.eq_ignore_ascii_case(parent)
+        {
+            let profile = folder(Folder::Profile).ok_or(KNOWN_FOLDER_UNAVAILABLE)?;
+            return Ok(profile.join(".local-codemode"));
+        }
+    }
+    let bin = name.is_some_and(|n| n.eq_ignore_ascii_case("bin"));
+    Ok(match install.parent() {
         Some(parent) if bin => parent.to_path_buf(),
         _ => install.to_path_buf(),
+    })
+}
+
+/// A version `X.Y.Z`: three decimal parts, none with a leading zero except `0` itself.
+pub fn is_version(name: &str) -> bool {
+    let parts: Vec<&str> = name.split('.').collect();
+    parts.len() == 3
+        && parts.iter().all(|p| {
+            !p.is_empty()
+                && p.bytes().all(|b| b.is_ascii_digit())
+                && (p.len() == 1 || !p.starts_with('0'))
+        })
+}
+
+/// A Known Folder path from `SHGetKnownFolderPath` with `KF_FLAG_DEFAULT_PATH` and no token; None when it cannot be read.
+fn known_folder(folder: Folder) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::{
+        FOLDERID_LocalAppData, FOLDERID_Profile, KF_FLAG_DEFAULT_PATH, SHGetKnownFolderPath,
+    };
+    let id = match folder {
+        Folder::LocalAppData => &FOLDERID_LocalAppData,
+        Folder::Profile => &FOLDERID_Profile,
+    };
+    // SAFETY: the returned string is read up to its terminator only on success, and freed once with CoTaskMemFree
+    // whether the call succeeded or not, as the API requires.
+    unsafe {
+        let mut p = std::ptr::null_mut();
+        // KF_FLAG_DEFAULT_PATH: the default location below the profile. With KF_FLAG_DEFAULT the stored LocalAppData value
+        // (%USERPROFILE%\AppData\Local) is expanded from this process's environment, so USERPROFILE would choose the root.
+        let hr = SHGetKnownFolderPath(
+            id,
+            KF_FLAG_DEFAULT_PATH as u32,
+            std::ptr::null_mut(),
+            &mut p,
+        );
+        let path = (hr >= 0 && !p.is_null()).then(|| {
+            let n = (0..).take_while(|&i| *p.add(i) != 0).count();
+            PathBuf::from(std::ffi::OsString::from_wide(std::slice::from_raw_parts(
+                p, n,
+            )))
+        });
+        CoTaskMemFree(p as *const _);
+        path
     }
 }
 
 /// The state root of the running image: run directories, locks and other state live below it (K2).
 pub fn state_root() -> Result<PathBuf, &'static str> {
-    install_dir().map(|dir| state_root_of(&dir))
+    state_root_of(&install_dir()?, known_folder)
 }
 
 /// 감독 대기 간격. 출력 예산 위반 표시를 이 간격으로 확인한다.
@@ -416,13 +500,21 @@ pub struct WindowsWorker {
 /// 뒤(회수·생성 실패)에 drop한다.
 struct ListFile {
     path: Option<PathBuf>,
+    /// The launcher's diagnostic file; set under the product policy only, because the conformance harness collects it
+    /// first.
+    diagnostic: Option<PathBuf>,
     run_dir: Option<RunDir>,
 }
 
 impl ListFile {
-    fn new(run_id: &RunId, run_dir: Option<RunDir>) -> Self {
+    fn new(run_id: &RunId, run_dir: Option<RunDir>, product: bool) -> Self {
+        let diagnostic = state_root()
+            .ok()
+            .filter(|_| product)
+            .map(|root| launcher::diagnostic_path(&root, run_id));
         Self {
             path: policy::deny_list_path(run_id).ok(),
+            diagnostic,
             run_dir,
         }
     }
@@ -433,11 +525,33 @@ impl Drop for ListFile {
         let Some(path) = &self.path else {
             return;
         };
-        let _ = std::fs::remove_file(path);
-        if let Some(dir) = self.run_dir.take() {
-            let _ = dir.remove();
+        if reclaim_run_dir(path, self.diagnostic.as_deref(), self.run_dir.take()) {
+            // A failed write changes nothing (as `emit_stage`).
+            let _ = io::stderr().write_all(DIAGNOSTIC_LEFT_LINE.as_bytes());
         }
     }
+}
+
+/// The one fixed stderr line when the owned run could not delete the launcher's diagnostic file: no path, run ID, SID or
+/// OS message. The run directory then stays and `doctor` counts it.
+const DIAGNOSTIC_LEFT_LINE: &str = "codemode-diagnostic launcher-diagnostic-not-removed\n";
+
+/// The drop sequence of [`ListFile`]: the list file, then (product policy) the diagnostic file, then the run directory
+/// through the handle that created it (it fails while anything is left). True when the diagnostic file exists and could not be
+/// deleted; one that is not there is the usual case.
+fn reclaim_run_dir(
+    list: &std::path::Path,
+    diagnostic: Option<&std::path::Path>,
+    run_dir: Option<RunDir>,
+) -> bool {
+    let _ = std::fs::remove_file(list);
+    let left = diagnostic.is_some_and(
+        |file| matches!(std::fs::remove_file(file), Err(e) if e.kind() != io::ErrorKind::NotFound),
+    );
+    if let Some(dir) = run_dir {
+        let _ = dir.remove();
+    }
+    left
 }
 
 /// 실행 뒤 회수 전에 Host가 직접 읽은 Job 지표. None은 관측 실패다.
@@ -847,7 +961,7 @@ impl Backend for WindowsBackend {
         let Ok((list_sha256, run_dir)) = written else {
             return Err(Fault::NotEnforceable);
         };
-        let list_file = ListFile::new(run_id, run_dir);
+        let list_file = ListFile::new(run_id, run_dir, policy.fixture().is_none());
         // spec §6 (4): 생성 전 AppContainer 하위 키 이름을 읽어 둔다(읽기만 한다).
         let keys_before = app_container_keys().ok();
         // 실패하면 외부 Job을 끝내고 비었는지 기다린다. 핸들 drop의 kill-on-close가 마지막 방어다.
@@ -1755,6 +1869,67 @@ fn wire_bytes(frame: &[u8]) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
 
+    /// A fresh directory of its own under the temp directory (never the state root), removed with its content at the end.
+    struct Scratch(PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// S7: the owned run's drop sequence on a test directory with a real run directory handle. The product policy also
+    /// removes the launcher's diagnostic file before the directory; conformance leaves it (and so the directory) to its
+    /// harness; a diagnostic that cannot be deleted is reported and the directory stays.
+    #[test]
+    fn the_owned_run_drop_removes_the_diagnostic_under_the_product_policy_only() {
+        use std::fs;
+        use std::os::windows::fs::OpenOptionsExt;
+        let id = new_run_id().unwrap();
+        let scratch =
+            Scratch(std::env::temp_dir().join(format!("codemode-reclaim-{}", id.as_str())));
+        fs::create_dir_all(&scratch.0).unwrap();
+        let run = scratch.0.join(id.as_str());
+        let (list, diag) = (
+            run.join("deny-list.txt"),
+            run.join("launcher-diagnostic.txt"),
+        );
+        let make = |with_diag: bool| {
+            let held = runs::create_synthetic_dir(&scratch.0, &id).unwrap();
+            fs::write(&list, b"x\n").unwrap();
+            if with_diag {
+                fs::write(&diag, b"x\n").unwrap();
+            }
+            held
+        };
+
+        // Product, the launcher failed and left its diagnostic: both files and the directory go.
+        assert!(!reclaim_run_dir(&list, Some(&diag), Some(make(true))));
+        assert!(!run.exists());
+        // Product, the usual run without a diagnostic: nothing to report.
+        assert!(!reclaim_run_dir(&list, Some(&diag), Some(make(false))));
+        assert!(!run.exists());
+        // Conformance: the harness collects the diagnostic, so it stays and the directory fails to go.
+        assert!(!reclaim_run_dir(&list, None, Some(make(true))));
+        assert!(diag.exists() && run.exists() && !list.exists());
+        fs::remove_file(&diag).unwrap();
+        fs::remove_dir(&run).unwrap();
+        // Product, a diagnostic that cannot be deleted (held open without delete sharing): reported, directory kept.
+        let held = make(true);
+        let hold = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x3)
+            .open(&diag)
+            .unwrap();
+        assert!(reclaim_run_dir(&list, Some(&diag), Some(held)));
+        assert!(diag.exists() && run.exists() && !list.exists());
+        drop(hold);
+        // The line is fixed: no path, run ID, SID or OS message.
+        assert!(DIAGNOSTIC_LEFT_LINE.ends_with('\n'));
+        assert!(!DIAGNOSTIC_LEFT_LINE.contains(['\\', ':', '=']));
+        assert!(!DIAGNOSTIC_LEFT_LINE.contains("S-1-"));
+    }
+
     /// plan §2-23 g: Worker 종료 시각은 launcher 종료+250 ms까지(경계 포함)만 창 안이다. 먼저 끝난 Worker도 창 안이다.
     #[test]
     fn the_launcher_exit_window_is_250_ms_inclusive() {
@@ -1933,13 +2108,199 @@ mod tests {
             (r"C:\t\bin\bin", r"C:\t\bin"),
             (r"C:\t\other", r"C:\t\other"),
         ] {
-            let root_of = state_root_of(std::path::Path::new(install));
+            let root_of = state_root_of(std::path::Path::new(install), known_folder).unwrap();
             assert_eq!(root_of, std::path::Path::new(root), "{install}");
         }
         // The running test image is a real file: its install directory is its canonical parent without the verbatim prefix.
         let dir = install_dir().unwrap();
         assert!(dir.is_absolute() && !dir.to_string_lossy().starts_with(r"\\?\"));
-        assert_eq!(state_root().unwrap(), state_root_of(&dir));
+        assert_eq!(
+            state_root().unwrap(),
+            state_root_of(&dir, known_folder).unwrap()
+        );
+    }
+
+    #[test]
+    fn installed_version_directory_uses_the_profile_state_root() {
+        for v in ["0.3.0", "10.20.30", "0.0.0"] {
+            assert!(is_version(v), "{v}");
+        }
+        for v in [
+            "0.3", "0.3.0.1", "01.0.0", "0.03.0", "0.3.a", "0..0", "v0.3.0", "", "current",
+        ] {
+            assert!(!is_version(v), "{v}");
+        }
+        let t = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-roots/sandbox-known-folders");
+        let _ = std::fs::remove_dir_all(&t);
+        let la = t.join("la");
+        let bin = la.join("local-codemode").join("bin");
+        let other = t.join("elsewhere").join("0.3.0");
+        std::fs::create_dir_all(bin.join("0.3.0")).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let bin = canonical(&bin).unwrap();
+        let other = canonical(&other).unwrap();
+        let v = bin.join("0.3.0");
+        let profile = t.join("home");
+        let both = |f: Folder| {
+            Some(if f == Folder::LocalAppData {
+                la.clone()
+            } else {
+                profile.clone()
+            })
+        };
+        let s = profile.join(".local-codemode");
+        assert_eq!(state_root_of(&v, both).unwrap(), s);
+        let upper = PathBuf::from(v.to_str().unwrap().to_ascii_uppercase());
+        assert_eq!(state_root_of(&upper, both).unwrap(), s);
+        assert_eq!(state_root_of(&other, both).unwrap(), other);
+        assert_eq!(
+            state_root_of(&bin.join("current"), both).unwrap(),
+            bin.join("current")
+        );
+        assert_eq!(state_root_of(&v, |_| None), Err(KNOWN_FOLDER_UNAVAILABLE));
+        let no_profile = |f: Folder| (f == Folder::LocalAppData).then(|| la.clone());
+        assert_eq!(state_root_of(&v, no_profile), Err(KNOWN_FOLDER_UNAVAILABLE));
+        assert_eq!(state_root_of(&other, no_profile).unwrap(), other);
+        assert!(known_folder(Folder::LocalAppData).is_some_and(|p| p.is_absolute()));
+        assert!(known_folder(Folder::Profile).is_some_and(|p| p.is_absolute()));
+        std::fs::remove_dir_all(&t).unwrap();
+    }
+
+    /// S9: no environment input chooses the root. The case runs itself again as a child process whose `LOCALAPPDATA`
+    /// (and, when asked, `USERPROFILE`) name decoy directories, so the shared test process never changes its own
+    /// environment. The decoy tree has the installed shape; a root that followed the variables would call it installed.
+    fn environment_decoy(test: &str, override_profile: bool) {
+        const INNER: &str = "CODEMODE_TEST_ENV_INNER";
+        const EXPECT_LA: &str = "CODEMODE_TEST_EXPECT_LA";
+        const EXPECT_PROFILE: &str = "CODEMODE_TEST_EXPECT_PROFILE";
+        const EXPECT_ROOT: &str = "CODEMODE_TEST_EXPECT_ROOT";
+        if std::env::var_os(INNER).is_some() {
+            let (la, profile) = (
+                known_folder(Folder::LocalAppData).unwrap(),
+                known_folder(Folder::Profile).unwrap(),
+            );
+            let decoy_la = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap());
+            // The Known Folders and the running image's root are the outer process's, not the overridden variables.
+            assert_eq!(PathBuf::from(std::env::var_os(EXPECT_LA).unwrap()), la);
+            assert_eq!(
+                PathBuf::from(std::env::var_os(EXPECT_PROFILE).unwrap()),
+                profile
+            );
+            assert_ne!(decoy_la, la);
+            assert_eq!(
+                state_root().unwrap(),
+                PathBuf::from(std::env::var_os(EXPECT_ROOT).unwrap())
+            );
+            let bin = decoy_la.join("local-codemode").join("bin");
+            let v = bin.join("0.3.0");
+            assert!(v.is_dir());
+            assert_eq!(state_root_of(&v, known_folder).unwrap(), v);
+            assert_eq!(
+                state_root_of(&bin, known_folder).unwrap(),
+                decoy_la.join("local-codemode")
+            );
+            println!("env-inner-ran");
+            return;
+        }
+        let (la, profile) = (
+            known_folder(Folder::LocalAppData).unwrap(),
+            known_folder(Folder::Profile).unwrap(),
+        );
+        let t = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-roots")
+            .join(format!("sandbox-{test}"));
+        let _ = std::fs::remove_dir_all(&t);
+        let decoy_la = t.join("decoy-la");
+        let decoy_profile = t.join("decoy-home");
+        std::fs::create_dir_all(decoy_la.join("local-codemode").join("bin").join("0.3.0")).unwrap();
+        // A decoy profile with the default `AppData\Local` below it, so a lookup that expands `USERPROFILE` succeeds.
+        std::fs::create_dir_all(decoy_profile.join("AppData").join("Local")).unwrap();
+        let decoy_la = canonical(&decoy_la).unwrap();
+        let decoy_profile = canonical(&decoy_profile).unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        // The module path of this test, without the crate name, is the libtest filter of the child.
+        let name = format!("{}::{test}", module_path!().split_once("::").unwrap().1);
+        child
+            .args([
+                "--exact",
+                &name,
+                "--include-ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(INNER, "1")
+            .env(EXPECT_LA, &la)
+            .env(EXPECT_PROFILE, &profile)
+            .env(EXPECT_ROOT, state_root().unwrap())
+            .env("LOCALAPPDATA", &decoy_la);
+        if override_profile {
+            child.env("USERPROFILE", &decoy_profile);
+        }
+        let out = child.output().unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let _ = std::fs::remove_dir_all(&t);
+        assert!(out.status.success(), "{text}");
+        // A filter that matched nothing would also exit 0; the sentinel proves the inner assertions ran.
+        assert!(
+            text.contains("env-inner-ran") && text.contains("1 passed"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_local_app_data_variable_does_not_choose_the_root() {
+        environment_decoy(
+            "the_local_app_data_variable_does_not_choose_the_root",
+            false,
+        );
+    }
+
+    #[test]
+    fn the_user_profile_variable_does_not_choose_the_root() {
+        environment_decoy("the_user_profile_variable_does_not_choose_the_root", true);
+    }
+
+    /// S9 side by side, the core's half: a core in `bin\0.3.0` resolves its Worker beside itself, and the shared state
+    /// root is the same for both versions, whichever one the pointer names.
+    #[test]
+    fn an_old_core_resolves_its_worker_beside_itself_after_the_pointer_moves() {
+        let t = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-roots/sandbox-side-by-side");
+        let _ = std::fs::remove_dir_all(&t);
+        let la = t.join("la");
+        let bin = la.join("local-codemode").join("bin");
+        for v in ["0.3.0", "0.3.1"] {
+            std::fs::create_dir_all(bin.join(v)).unwrap();
+            for exe in ["codemode.exe", policy::WORKER_IMAGE] {
+                std::fs::write(bin.join(v).join(exe), "").unwrap();
+            }
+        }
+        std::fs::write(bin.join("current"), "0.3.1").unwrap();
+        let profile = t.join("home");
+        let both = |f: Folder| {
+            Some(if f == Folder::LocalAppData {
+                la.clone()
+            } else {
+                profile.clone()
+            })
+        };
+        let bin = canonical(&bin).unwrap();
+        let s = profile.join(".local-codemode");
+        for v in ["0.3.0", "0.3.1"] {
+            let install = install_dir_of(&bin.join(v).join("codemode.exe")).unwrap();
+            assert_eq!(install, bin.join(v));
+            assert_eq!(
+                install.join(policy::WORKER_IMAGE),
+                bin.join(v).join("codemode-worker.exe")
+            );
+            assert_eq!(state_root_of(&install, both).unwrap(), s);
+        }
+        std::fs::remove_dir_all(&t).unwrap();
     }
 
     #[test]

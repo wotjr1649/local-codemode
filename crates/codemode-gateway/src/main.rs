@@ -10,7 +10,7 @@ use codemode_gateway::downstream::{Environment, Launch, REVISIONS};
 use codemode_gateway::guard::{SessionEnd, first_line};
 use codemode_gateway::job::{self, SelfJob};
 use codemode_gateway::record::{self, JobResult, Record};
-use codemode_gateway::root::{install_dir_from_current_exe, state_root};
+use codemode_gateway::root::{hold_version_dir, install_dir_from_current_exe, pointer, state_root};
 use codemode_gateway::run::CoreLaunch;
 use codemode_gateway::server;
 use codemode_gateway::settings::{self, Configuration, Host};
@@ -68,14 +68,17 @@ fn key_source() -> Option<OsString> {
 
 fn serve(host: Option<Host>) -> Result<Finish, Refusal> {
     let install = install_dir_from_current_exe()?;
-    let root = state_root(&install);
-    if let Some(expected) = start::expected_version(&root)
-        && expected != env!("CARGO_PKG_VERSION")
+    // install-layout S4: held until the process exits (the handle is closed by the OS then), so no sweep or uninstall
+    // can rename the version directory this Gateway and its core and Worker run from.
+    std::mem::forget(hold_version_dir(&install)?);
+    let root = state_root(&install)?;
+    if let Some(current) = pointer(&install)
+        && current != env!("CARGO_PKG_VERSION")
     {
-        // S8: one fixed line; serving goes on and nothing else follows from the file.
+        // S6: one fixed line; serving goes on and nothing else follows from the pointer.
         eprintln!(
             "{}",
-            start::version_notice(env!("CARGO_PKG_VERSION"), &expected)
+            start::version_notice(env!("CARGO_PKG_VERSION"), &current)
         );
     }
     let source = key_source();
@@ -119,8 +122,6 @@ fn serve(host: Option<Host>) -> Result<Finish, Refusal> {
     });
     // The registry snapshot (S2, S4): every reference is read once here, before any stdio is read.
     let registration = Registration::from(settings.registry(|name| std::env::var_os(name)));
-    // Retention (I9): best effort, whether or not this process records, and never a reason to refuse the start.
-    record::prune(&record::records_dir(&root));
     // Each registered server starts from its entry, with what the Gateway's own environment gives it (S5).
     let launch = Launch::Registry(Environment::read(settings::repository_key(
         source.as_deref(),
@@ -163,7 +164,7 @@ async fn console() {
 fn doctor(host: Option<Host>) -> Result<Finish, Refusal> {
     let name = start::label(host);
     let install = install_dir_from_current_exe();
-    let root = install.as_deref().map(state_root).map_err(|e| *e);
+    let root = install.as_deref().map_err(|e| *e).and_then(state_root);
     let settings = root
         .as_deref()
         .map_err(|e| Refusal::from(*e))
@@ -186,7 +187,7 @@ fn doctor(host: Option<Host>) -> Result<Finish, Refusal> {
         .map_or(doctor::OsCheck::UNAVAILABLE, |install| {
             doctor::core_doctor(install, doctor::CORE_DOCTOR_TIMEOUT)
         });
-    let expected = root.as_deref().ok().and_then(start::expected_version);
+    let expected = install.as_deref().ok().and_then(pointer);
     let revisions: Vec<&str> = REVISIONS.iter().map(|r| r.as_str()).collect();
     let inputs = Inputs {
         root: root.as_deref().map_err(|e| *e),

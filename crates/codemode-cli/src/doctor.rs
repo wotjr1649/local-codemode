@@ -67,6 +67,10 @@ pub fn run() -> ExitCode {
         run_locks: crate::latch::Dir::runs().map_or(Json::Null, |store| {
             run_locks(&store, crate::latch::running_since)
         }),
+        run_dirs: crate::latch::Dir::runs()
+            .and_then(|store| store.run_dir_count())
+            .ok(),
+        install: crate::install::doctor_json(),
     };
     let (report, verdict) = report(&seen);
     emit(report, verdict.is_ok())
@@ -88,6 +92,12 @@ struct Seen {
     /// The lock names that block admission (K7, K8); None when nothing blocks.
     blocking: Option<Vec<String>>,
     run_locks: Json,
+    /// S7: the run directories present in `<state root>\runs` (None when they cannot be counted); a left one is the
+    /// residue of a stale cleanup or of an owned run that could not delete the launcher diagnostic. Not part of the verdict.
+    run_dirs: Option<u64>,
+    /// install-layout S3, S4: the `LOCALAPPDATA` check as a closed item and the counts of kept versions and leftovers.
+    /// Not part of the verdict; nothing is deleted.
+    install: Json,
 }
 
 /// The report and the verdict (K9): Ready only when the host is supported, the required capabilities are credited,
@@ -135,6 +145,12 @@ fn report(seen: &Seen) -> (Json, Result<(), codemode_protocol::ErrorCode>) {
             }),
         ),
         ("runLocks", seen.run_locks.clone()),
+        (
+            "runDirs",
+            seen.run_dirs
+                .map_or(Json::Null, |n| Json::Number(n.to_string())),
+        ),
+        ("install", seen.install.clone()),
         (
             "stateRoot",
             opt(seen
@@ -444,6 +460,12 @@ mod tests {
             took_ms: 12,
             blocking: None,
             run_locks: Json::Array(Vec::new()),
+            run_dirs: Some(0),
+            install: obj(vec![
+                ("localAppData", text("match")),
+                ("keptVersions", Json::Number("1".to_owned())),
+                ("leftovers", Json::Number("0".to_owned())),
+            ]),
         }
     }
 
@@ -473,6 +495,8 @@ mod tests {
                 "missing",
                 "cleanupLatch",
                 "runLocks",
+                "runDirs",
+                "install",
                 "stateRoot",
                 "stateRootOk",
                 "denyScan",
@@ -491,7 +515,18 @@ mod tests {
             assert!(!json.contains(removed), "{removed}");
         }
         assert!(json.contains(r#""verdict":"Ready""#));
-        assert!(json.contains(r#""stateRoot":"C:\\t","stateRootOk":true"#));
+        assert!(json.contains(
+            r#""runLocks":[],"runDirs":0,"install":{"localAppData":"match","keptVersions":1,"leftovers":0},"stateRoot":"C:\\t","stateRootOk":true"#
+        ));
+        // The count is not part of the verdict: leftover directories or an uncountable `runs` still read Ready.
+        for run_dirs in [Some(3), None] {
+            let mut s = seen();
+            s.run_dirs = run_dirs;
+            let (json, verdict) = report(&s);
+            assert_eq!(verdict, Ok(()));
+            let want = run_dirs.map_or("null".to_owned(), |n| n.to_string());
+            assert!(text_of(&json).contains(&format!(r#""runDirs":{want},"#)));
+        }
         assert!(
             json.contains(
                 r#""denyScan":{"ok":true,"entries":7,"denied":2,"reparse":1,"took_ms":12}"#

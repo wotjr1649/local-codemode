@@ -19,11 +19,11 @@ use mxc_sdk::v1::{SpawnOptions, WaitResult};
 use windows_sys::Win32::Foundation::{HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation};
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
-    CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DETACHED_PROCESS, DeleteProcThreadAttributeList,
-    EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, InitializeProcThreadAttributeList,
-    LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-    PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW,
-    UpdateProcThreadAttribute,
+    CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DETACHED_PROCESS,
+    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
+    InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION,
+    STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute,
 };
 
 use super::job::Job;
@@ -102,11 +102,15 @@ pub(super) fn failure_line(failure: Failure) -> String {
     format!("{ERROR_PREFIX}{}\n", failure.code())
 }
 
-/// The per-run diagnostic file `<root>/runs/RUN_ID/launcher-diagnostic.txt`. The conformance harness collects and removes it.
+/// The name of the per-run diagnostic file in the run directory.
+pub(super) const DIAGNOSTIC_FILE: &str = "launcher-diagnostic.txt";
+
+/// The per-run diagnostic file `<root>/runs/RUN_ID/launcher-diagnostic.txt`. The conformance harness collects and removes
+/// it; under the product policy the owned run's cleanup removes it.
 pub(super) fn diagnostic_path(root: &Path, run_id: &RunId) -> PathBuf {
     root.join("runs")
         .join(run_id.as_str())
-        .join("launcher-diagnostic.txt")
+        .join(DIAGNOSTIC_FILE)
 }
 
 /// 상세를 기록하는 유일한 경로. 새 파일만 만들고(기존 파일을 덮지 않는다) 상한까지만 쓴다.
@@ -265,7 +269,7 @@ pub(super) fn start(
 /// lifecycle-fault controller의 자식 Host). 생성 때부터 Host 소유 kill-on-close Job 안에 있고, drop하면 Job을 닫아
 /// 그 안(자손 포함)의 프로세스가 모두 끝난다.
 pub struct JobChild {
-    _job: Job,
+    job: Job,
     process: OwnedHandle,
     pid: u32,
     pub stdin: Option<File>,
@@ -298,6 +302,14 @@ impl JobChild {
     pub fn kill(&self) -> io::Result<()> {
         process::terminate(&self.process)
     }
+
+    pub(super) fn job(&self) -> &Job {
+        &self.job
+    }
+
+    pub(super) fn process(&self) -> &OwnedHandle {
+        &self.process
+    }
 }
 
 /// image를 args로, 생성 때부터 새 kill-on-close Job 안에서 만든다(`PROC_THREAD_ATTRIBUTE_JOB_LIST`). piped가 참인
@@ -309,6 +321,31 @@ pub fn spawn_in_job(
     args: &[&str],
     piped: [bool; 3],
     inherit: &[u64],
+) -> io::Result<JobChild> {
+    spawn(image, args, piped, inherit, 0, None)
+}
+
+/// An installer child (install-layout S3 Children): stdin is NUL, stdout and stderr are pipes, it gets no console
+/// window, and it starts in its image's directory; otherwise as [`spawn_in_job`].
+pub(super) fn spawn_quiet(image: &Path, args: &[&str]) -> io::Result<JobChild> {
+    spawn(
+        image,
+        args,
+        [false, true, true],
+        &[],
+        CREATE_NO_WINDOW,
+        image.parent(),
+    )
+}
+
+/// [`spawn_in_job`] with extra creation flags and a working directory (None: the Host's).
+fn spawn(
+    image: &Path,
+    args: &[&str],
+    piped: [bool; 3],
+    inherit: &[u64],
+    flags: u32,
+    cwd: Option<&Path>,
 ) -> io::Result<JobChild> {
     let job = Job::create(super::job::Limits::kill_on_close())?;
     let _serial = CREATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -328,9 +365,11 @@ pub fn spawn_in_job(
     info.lpAttributeList = attrs.ptr();
     let app = wide(image.as_os_str());
     let mut command = command_line(image.as_os_str(), args);
+    let cwd = cwd.map(|dir| wide(dir.as_os_str()));
     let mut pi = PROCESS_INFORMATION::default();
-    // SAFETY: 문자열은 NUL로 끝나는 지역 버퍼이고 attribute list와 그 값(jobs, handles)은 호출 뒤까지 살아 있다.
-    // 환경과 작업 디렉터리는 Host 것을 물려준다(null). HANDLE_LIST 때문에 상속되는 핸들은 handles뿐이다.
+    // SAFETY: the strings are NUL-terminated local buffers, and the attribute list and its values (jobs, handles)
+    // outlive the call. The environment is the Host's; the working directory is cwd, else the Host's. Because of
+    // HANDLE_LIST, only handles are inherited.
     check(unsafe {
         CreateProcessW(
             app.as_ptr(),
@@ -338,9 +377,9 @@ pub fn spawn_in_job(
             null(),
             null(),
             1,
-            EXTENDED_STARTUPINFO_PRESENT,
+            EXTENDED_STARTUPINFO_PRESENT | flags,
             null(),
-            null(),
+            cwd.as_ref().map_or(null(), |c| c.as_ptr()),
             (&raw const info).cast(),
             &mut pi,
         )
@@ -355,7 +394,7 @@ pub fn spawn_in_job(
     drop(child_ends);
     let [stdin, stdout, stderr] = host_ends;
     Ok(JobChild {
-        _job: job,
+        job,
         process,
         pid: pi.dwProcessId,
         stdin,

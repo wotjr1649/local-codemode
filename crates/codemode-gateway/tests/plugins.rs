@@ -1,9 +1,10 @@
-//! S7 plugin files: the marketplace file, the plugin manifest, the one MCP entry, the one hook and the shape of
-//! `release.json`. Read with serde_json only; nothing is run, started or downloaded. The real `release.json` comes with
-//! the first release, so its shape is checked on a fixture.
+//! S2 plugin files: the marketplace file, the plugin manifest, the one MCP entry, the one hook and the shape of
+//! `release.json`. Read with serde_json only; nothing is downloaded. The entry is also run once against a test root
+//! with a stand-in executable from this test build (never the real `LOCALAPPDATA`).
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use serde_json::{Value, json};
 
@@ -20,8 +21,9 @@ fn read(path: &Path) -> Value {
         .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
 }
 
-/// The exact `args` string of P5-2 (S7): it runs only the installed file and exits 9009 when it is missing.
-const ENTRY: &str = r"set NoDefaultCurrentDirectoryInExePath=1&& if exist !LOCALAPPDATA!\local-codemode\bin\codemode-gateway.exe (set PATH=!LOCALAPPDATA!\local-codemode\bin;!PATH!&& codemode-gateway.exe serve) else exit /b 9009";
+/// The exact `args` string of install-layout S2: it reads `bin\current`, runs only `codemode-gateway.exe` of the version
+/// directory that names (its directory first on `PATH`) and exits 9009 when the pointer or the file is missing.
+const ENTRY: &str = r"set NoDefaultCurrentDirectoryInExePath=1& set CM_V=& set /p CM_V=<!LOCALAPPDATA!\local-codemode\bin\current& if not defined CM_V (exit /b 9009) else if exist !LOCALAPPDATA!\local-codemode\bin\!CM_V!\codemode-gateway.exe (set PATH=!LOCALAPPDATA!\local-codemode\bin\!CM_V!;!PATH!& set CM_V=& codemode-gateway.exe serve) else (exit /b 9009)";
 
 fn files_of(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in fs::read_dir(dir).unwrap() {
@@ -134,7 +136,7 @@ fn the_one_session_start_hook() {
     assert!(command.ends_with("\\hooks\\ensure.ps1\""), "{command}");
 }
 
-/// S1 `release.json`: the version and exactly the four payloads, each with a fixed-form URL and a SHA-256.
+/// S2 `release.json`: the version and exactly the three executables, each with a fixed-form URL and a SHA-256.
 fn check_release(release: &Value) -> Result<(), String> {
     let top = release.as_object().ok_or("object")?;
     let version = top
@@ -163,7 +165,6 @@ fn check_release(release: &Value) -> Result<(), String> {
             "codemode-gateway.exe",
             "codemode-worker.exe",
             "codemode.exe",
-            "install.ps1",
         ]
     {
         return Err("asset names".into());
@@ -195,7 +196,7 @@ fn release_json_shape_on_a_fixture() {
     };
     let good = json!({"version": version, "assets": {
         "codemode-gateway.exe": asset("codemode-gateway.exe"), "codemode.exe": asset("codemode.exe"),
-        "codemode-worker.exe": asset("codemode-worker.exe"), "install.ps1": asset("install.ps1")}});
+        "codemode-worker.exe": asset("codemode-worker.exe")}});
     assert_eq!(check_release(&good), Ok(()));
     // The plugin version equals the release version (one number).
     assert_eq!(
@@ -203,22 +204,25 @@ fn release_json_shape_on_a_fixture() {
         read(&plugin().join(".claude-plugin/plugin.json"))["version"]
     );
     type Edit = fn(&mut Value);
-    let cases: [(&str, Edit); 7] = [
+    let cases: [(&str, Edit); 8] = [
         ("extra member", |v: &mut Value| v["note"] = json!(1)),
         ("asset names", |v: &mut Value| {
-            v["assets"]["SHA256SUMS"] = v["assets"]["install.ps1"].clone();
+            v["assets"]["SHA256SUMS"] = v["assets"]["codemode.exe"].clone();
         }),
         ("asset names", |v: &mut Value| {
-            v["assets"].as_object_mut().unwrap().remove("install.ps1");
+            v["assets"]["install.ps1"] = v["assets"]["codemode.exe"].clone();
+        }),
+        ("asset names", |v: &mut Value| {
+            v["assets"].as_object_mut().unwrap().remove("codemode.exe");
         }),
         ("sha256 form", |v: &mut Value| {
-            v["assets"]["install.ps1"]["sha256"] = json!("ABC")
+            v["assets"]["codemode.exe"]["sha256"] = json!("ABC")
         }),
         ("url form", |v: &mut Value| {
-            v["assets"]["install.ps1"]["url"] = json!("http://github.com/x")
+            v["assets"]["codemode.exe"]["url"] = json!("http://github.com/x")
         }),
         ("url form", |v: &mut Value| {
-            v["assets"]["install.ps1"]["path"] = json!("C:/x")
+            v["assets"]["codemode.exe"]["path"] = json!("C:/x")
         }),
         ("version form", |v: &mut Value| v["version"] = json!("1.0")),
     ];
@@ -232,6 +236,114 @@ fn release_json_shape_on_a_fixture() {
     if real.exists() {
         assert_eq!(check_release(&read(&real)), Ok(()));
     }
+}
+
+/// A test root whose `LOCALAPPDATA` has a space, removed on drop. Nothing here touches the real install or state.
+struct EntryRoot {
+    root: PathBuf,
+    local: PathBuf,
+}
+
+impl EntryRoot {
+    fn new(case: &str) -> Self {
+        // One directory per test: the tests of this file run in parallel in one process.
+        let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("entry {} {case}", std::process::id()));
+        let local = root.join("local app data");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(local.join(r"local-codemode\bin")).unwrap();
+        Self { root, local }
+    }
+
+    fn bin(&self) -> PathBuf {
+        self.local.join(r"local-codemode\bin")
+    }
+
+    /// The stand-in Gateway of a version directory: the synthetic server, which refuses the argument `serve` with exit 2
+    /// and its own stderr line, so the exit code shows that this file and no other ran.
+    fn install_stand_in(&self, version: &str) {
+        let synth = Path::new(env!("CARGO_BIN_EXE_codemode-gateway"))
+            .parent()
+            .unwrap()
+            .join("codemode-synth-server.exe");
+        assert!(synth.is_file(), "build the locked Gateway workspace first");
+        fs::create_dir_all(self.bin().join(version)).unwrap();
+        fs::copy(synth, self.bin().join(version).join("codemode-gateway.exe")).unwrap();
+    }
+
+    fn point_at(&self, text: &str) {
+        fs::write(self.bin().join("current"), text).unwrap();
+    }
+
+    /// Runs the entry as the Host does (`cmd.exe /d /v:on /c ENTRY`) from a directory that holds a decoy
+    /// `codemode-gateway.exe`; returns the exit code and stderr.
+    fn run(&self) -> (Option<i32>, String) {
+        let cwd = self.root.join("cwd");
+        fs::create_dir_all(&cwd).unwrap();
+        fs::copy(
+            env!("CARGO_BIN_EXE_codemode-gateway"),
+            cwd.join("codemode-gateway.exe"),
+        )
+        .unwrap();
+        let out = Command::new("cmd.exe")
+            .args(["/d", "/v:on", "/c", ENTRY])
+            .env("LOCALAPPDATA", &self.local)
+            .current_dir(&cwd)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    }
+}
+
+impl Drop for EntryRoot {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+#[test]
+fn the_entry_runs_the_pointed_version_under_a_spaced_localappdata() {
+    let root = EntryRoot::new("pointed");
+    root.install_stand_in("0.3.0");
+    root.install_stand_in("0.3.1");
+    root.point_at("0.3.0");
+    let (code, stderr) = root.run();
+    // The stand-in ran (exit 2 and its own line): not the decoy of the working directory, which would exit 0.
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(stderr.contains("codemode-synth-server"), "{stderr}");
+    // The pointer, not the directory listing, chooses the version.
+    root.point_at("0.3.1");
+    assert_eq!(root.run().0, Some(2));
+}
+
+#[test]
+fn the_entry_exits_9009_without_a_usable_pointer() {
+    let root = EntryRoot::new("no-pointer");
+    // No pointer file, even with a version directory.
+    root.install_stand_in("0.3.0");
+    assert_eq!(root.run().0, Some(9009));
+    // An empty pointer, a pointer naming no directory, and a directory without the Gateway.
+    root.point_at("");
+    assert_eq!(root.run().0, Some(9009));
+    root.point_at("0.9.9");
+    assert_eq!(root.run().0, Some(9009));
+    fs::create_dir_all(root.bin().join("0.4.0")).unwrap();
+    root.point_at("0.4.0");
+    assert_eq!(root.run().0, Some(9009));
+    // The flat layout of v0.2.0 never runs, and a pointer holding a file name finds no directory.
+    fs::copy(
+        root.bin().join("0.3.0").join("codemode-gateway.exe"),
+        root.bin().join("codemode-gateway.exe"),
+    )
+    .unwrap();
+    root.point_at("");
+    assert_eq!(root.run().0, Some(9009));
+    root.point_at("codemode-gateway.exe");
+    assert_eq!(root.run().0, Some(9009));
 }
 
 /// No plugin file holds a drive path or a user name.

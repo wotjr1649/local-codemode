@@ -54,7 +54,10 @@ fn execute(session: &mut HostSession, path: &str) -> Cleanup {
 /// Probed: the orphan cleanup runs once, then a blocking lock refuses before anything is created (K7, K8; the same code
 /// as conformance).
 pub(crate) fn admitted(session: &mut HostSession) -> bool {
-    admit_on(session, latch::at_start(clean_stale_runs))
+    admit_on(
+        session,
+        latch::at_start(|| clean_stale_runs().map(|stale| stale.removed)),
+    )
 }
 
 /// [`admitted`] over the blocking lock names it found; a seam for tests.

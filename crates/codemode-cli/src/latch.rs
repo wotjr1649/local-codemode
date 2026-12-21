@@ -309,6 +309,23 @@ impl Dir {
         }
     }
 
+    /// The number of run directories present, for `doctor`: every entry except a lock name or a plain file, as the
+    /// conformance orphan scan reads them (a link counts, it is not followed). A missing `runs` is none.
+    pub fn run_dir_count(&self) -> io::Result<u64> {
+        let entries = match fs::read_dir(&self.0) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+            entries => entries?,
+        };
+        let mut count = 0;
+        for entry in entries {
+            let entry = entry?;
+            if !is_latch(&entry.file_name().to_string_lossy()) && !entry.file_type()?.is_file() {
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
     /// reparse를 따라가지 않고 열어 보통 파일인지 확인한다.
     fn open(&self, name: &str, options: &mut OpenOptions) -> io::Result<File> {
         let file = options
@@ -400,6 +417,34 @@ pub mod tests {
     }
 
     const RUN: &str = "0123456789abcdef0123456789abcdef";
+
+    /// S7: the doctor's run-directory count skips lock names and plain files, counts directories (leftover or not), and is
+    /// zero for a missing `runs`. It runs on a directory of its own under the temp directory.
+    #[test]
+    fn the_run_directory_count_skips_locks_and_plain_files() {
+        let root = std::env::temp_dir().join(format!(
+            "codemode-latch-test-{}",
+            codemode_sandbox::windows::new_run_id().unwrap().as_str()
+        ));
+        let dir = Dir(root.join("runs"));
+        assert_eq!(dir.run_dir_count().unwrap(), 0);
+        fs::create_dir_all(root.join("runs")).unwrap();
+        assert_eq!(dir.run_dir_count().unwrap(), 0);
+        fs::create_dir(root.join("runs").join(RUN)).unwrap();
+        fs::write(
+            root.join("runs").join(RUN).join("launcher-diagnostic.txt"),
+            b"x",
+        )
+        .unwrap();
+        fs::create_dir(root.join("runs").join("fedcba9876543210fedcba9876543210")).unwrap();
+        fs::write(root.join("runs").join("stray.txt"), b"x").unwrap();
+        for name in [LATCH, "cleanup-uncertain.lf-ctl-1", "Cleanup-Uncertain.x"] {
+            fs::write(root.join("runs").join(name), b"x").unwrap();
+        }
+        fs::create_dir(root.join("runs").join("cleanup-uncertain.dir")).unwrap();
+        assert_eq!(dir.run_dir_count().unwrap(), 2);
+        let _ = fs::remove_dir_all(&root);
+    }
 
     /// 잠금 내용은 run ID·순위·시각뿐이고 덧붙이기만 한다.
     #[test]

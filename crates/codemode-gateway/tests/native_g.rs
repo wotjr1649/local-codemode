@@ -18,6 +18,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use codemode_gateway::record::{self, Record};
 use codemode_gateway::root::state_root;
 use codemode_gateway::run::{CORE_EXE, core_path};
+use codemode_gateway::settings::Mode;
 use codemode_gateway::start::HINT_VAR;
 use serde_json::{Value, json};
 
@@ -34,7 +35,7 @@ const MAIN_LOCK: &str = "cleanup-uncertain";
 
 /// The state root of an install (the parent of its `bin` directory): `settings.json`, `records\` and `runs\` are here.
 fn state_dir(install: &Install) -> PathBuf {
-    state_root(&install.bin)
+    state_root(&install.bin).unwrap()
 }
 
 /// A Release executable Cargo built, at the repository's own target directory.
@@ -392,50 +393,36 @@ fn record_is_final(exit_ok: bool, stderr: &str) -> bool {
     exit_ok && !stderr.contains(record::WRITE_FAILED_LINE)
 }
 
-/// The names in `dir`, listed completely: an entry error or a name that is not UTF-8 fails the whole listing.
-fn list_names(dir: &Path) -> std::io::Result<BTreeSet<String>> {
-    std::fs::read_dir(dir)?
-        .map(|e| {
-            e?.file_name()
-                .into_string()
-                .map_err(|_| std::io::Error::other("a name is not UTF-8"))
-        })
-        .collect()
+/// The record file of the label and mode of these tests' Gateways: one file for every process of that label and mode, so
+/// the newest write wins.
+fn record_file(install: &Install) -> PathBuf {
+    record::records_dir(&state_dir(install)).join(record::file_name(HOST, Mode::G))
 }
 
-/// The record directory's names before a record-writing Gateway starts; a directory not created yet is empty, any
-/// other failure is blocked.
-fn record_names_before(install: &Install) -> BTreeSet<String> {
-    match list_names(&record::records_dir(&state_dir(install))) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeSet::new(),
-        r => r.expect("blocked: the records directory could not be listed"),
+/// The bytes of that file before a record-writing Gateway starts; a file not created yet is None, any other failure
+/// is blocked.
+fn record_before(install: &Install) -> Option<Vec<u8>> {
+    match std::fs::read(record_file(install)) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => panic!("blocked: the record file could not be read ({e})"),
     }
 }
 
-/// R15: the one record file the Gateway process `pid` published, among the names that are new since `before`
-/// (ending `-<pid>.json`); none or several is an error, and an older file with the same ID is never picked.
-fn pick_new(
-    before: &BTreeSet<String>,
-    after: &BTreeSet<String>,
-    pid: u32,
-) -> Result<String, String> {
-    let suffix = format!("-{pid}.json");
-    let new: Vec<&String> = after
-        .difference(before)
-        .filter(|n| n.ends_with(&suffix))
-        .collect();
-    match new[..] {
-        [one] => Ok(one.clone()),
-        _ => Err(format!("{} new record files for the Gateway", new.len())),
+/// R15: the record the closed Gateway published: the file read after its exit must exist, be valid and differ from
+/// what it was before the Gateway started, so an older version is never taken as this Gateway's.
+fn pick_changed(before: Option<&[u8]>, after: Option<&[u8]>) -> Result<Record, String> {
+    let after = after.ok_or("no record file")?;
+    if before == Some(after) {
+        return Err("the record file did not change".to_owned());
     }
+    Record::parse(after).ok_or_else(|| "the record file is not a valid record".to_owned())
 }
 
-/// R15: the record the closed Gateway `pid` published as a new file; anything unproven is blocked.
-fn record_of(install: &Install, pid: u32, before: &BTreeSet<String>) -> Record {
-    let dir = record::records_dir(&state_dir(install));
-    let after = list_names(&dir).expect("blocked: the records directory could not be listed");
-    let name = pick_new(before, &after, pid).unwrap_or_else(|e| panic!("blocked: {e}"));
-    record::read(&dir.join(name)).expect("blocked: the record file could not be read")
+/// R15: the record the closed Gateway published; anything unproven is blocked.
+fn record_of(install: &Install, before: Option<&[u8]>) -> Record {
+    let after = std::fs::read(record_file(install)).ok();
+    pick_changed(before, after.as_deref()).unwrap_or_else(|e| panic!("blocked: {e}"))
 }
 
 /// One process of the independent query: image name, ID, creation time (FILETIME) and parent ID.
@@ -729,12 +716,11 @@ fn fixed_fixtures_end_to_end() {
         (&json!("tool"), &json!(1))
     );
 
-    // g-slow on its own Gateway, whose record (the synthetic settings record) is read by its PID: one tool send and,
+    // g-slow on its own Gateway, whose record (the synthetic settings record) is the file its last write changed: one tool send and,
     // after synth's 7 s delay has passed, no late reply. rmcp in synth drops the reply of a cancelled request, and no Native output
     // counts cancel notifications, so neither is claimed here (spec R1, R15).
-    let known = record_names_before(&install);
+    let known = record_before(&install);
     let mut slow = Gw::start_capturing(&install.gateway());
-    let slow_pid = slow.child.id();
     let r = slow.run(&fixture("relay", "g-slow"));
     let run = &codemode(&r)["run"];
     assert_eq!(codemode(&r)["error"], "Timeout");
@@ -763,7 +749,7 @@ fn fixed_fixtures_end_to_end() {
         record_is_final(exit.success(), &stderr),
         "blocked: the final record version is unproven ({exit})"
     );
-    let rec = record_of(&install, slow_pid, &known);
+    let rec = record_of(&install, known.as_deref());
     assert_eq!((rec.profile.as_str(), rec.methods.tools_call), (HOST, 1));
     assert_eq!(rec.late_replies, 0, "no late reply reached the Gateway");
 
@@ -1210,35 +1196,37 @@ fn only_a_deny_list_file_is_expected() {
     std::fs::remove_dir_all(&base).unwrap();
 }
 
-/// R15 (finding 1): a record counts only as a new file of this Gateway process; every other case is an error.
+/// R15 (finding 1): a record counts only when the one shared record file changed after the Gateway started; every
+/// other case is an error.
 #[test]
-fn record_selection_needs_exactly_one_new_file() {
-    let set = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<BTreeSet<_>>();
-    let old = set(&["20260101T000000000Z-5.json"]);
-    let both = set(&["20260101T000000000Z-5.json", "20261211T000000000Z-5.json"]);
-    // An older file with the same ID is ignored.
-    assert_eq!(
-        pick_new(&old, &both, 5),
-        Ok("20261211T000000000Z-5.json".to_owned())
+fn record_selection_needs_a_changed_valid_file() {
+    let mut rec = Record::new(
+        HOST,
+        Mode::G,
+        codemode_gateway::start::HintResult::Match,
+        record::JobResult::Ok,
     );
-    // No new file: the old one is never taken.
-    assert!(pick_new(&old, &old, 5).is_err());
-    // Two new files for the ID; a new file of another process does not count.
-    let two = set(&["a-5.json", "b-5.json"]);
-    assert!(pick_new(&BTreeSet::new(), &two, 5).is_err());
-    assert!(pick_new(&BTreeSet::new(), &set(&["a-6.json", "b-5.json.tmp"]), 5).is_err());
-    // An enumeration failure is an error.
-    assert!(list_names(&std::env::temp_dir().join("ng-no-such-records-dir")).is_err());
+    rec.time = Some("2026-12-22T03:04:05Z".to_owned());
+    let dir = std::env::temp_dir().join("ng-record-selection");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let written = record::write_at(&dir, &rec, UNIX_EPOCH + Duration::from_secs(1), 5).unwrap();
+    let bytes = std::fs::read(&written).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    // A file that did not exist before is taken; so is a changed one.
+    assert!(pick_changed(None, Some(&bytes)).is_ok());
+    assert!(pick_changed(Some(b"older"), Some(&bytes)).is_ok());
+    // No file, an unchanged file (an older version is never taken) and an invalid file are errors.
+    assert!(pick_changed(None, None).is_err());
+    assert!(pick_changed(Some(&bytes), Some(&bytes)).is_err());
+    assert!(pick_changed(Some(&bytes), None).is_err());
+    assert!(pick_changed(Some(&bytes), Some(b"not a record")).is_err());
 }
 
 /// R15 (RR2-2): a new matching record is final only after a successful exit and a stderr without the failure line;
 /// the exit status is a real one here (no process is started for the failing case's decision).
 #[test]
 fn a_record_is_final_only_after_a_clean_successful_exit() {
-    let old = BTreeSet::new();
-    let new: BTreeSet<String> = ["a-5.json".to_owned()].into();
-    // A matching new record exists, but the Gateway did not exit with success: not final.
-    assert!(pick_new(&old, &new, 5).is_ok());
     assert!(!record_is_final(false, ""));
     assert!(record_is_final(true, ""));
     let line = format!("x\n{}\n", record::WRITE_FAILED_LINE);
