@@ -3,11 +3,11 @@ Status: draft
 
 ## Problem
 
-The released Gateway accepts at most 8 effective servers and 62 announced entries per Host start ([gateway §10.2](../../specs/gateway.md#102-settings-profiles-and-registration)). A user with more servers is refused at start, and the performance measurement of [perf-effect-proof](../perf-effect-proof/intent.md) cannot go beyond 8 servers (128 tools in its configuration of 16 tools per server; the Gateway has no tool-count cap of its own). The count is not a limit chosen for safety on its own. It is tied to four design choices:
+The released Gateway accepts at most 8 effective servers and 62 announced entries per Host start ([gateway §10.2](../../../specs/gateway.md#102-settings-profiles-and-registration)). A user with more servers is refused at start, and the performance measurement of [perf-effect-proof](../../perf-effect-proof/intent.md) cannot go beyond 8 servers (128 tools in its configuration of 16 tools per server; the Gateway has no tool-count cap of its own). The count is not a limit chosen for safety on its own. It is tied to four design choices:
 
-- Every registered server whose `allow` is not `[]` starts in the background at `serve` start ([gateway §10.6](../../specs/gateway.md#106-synthetic-server-child-supervision-and-the-downstream-connection)): a stdio server as a child process, an HTTP server by a contact. Each such stdio server that starts successfully is a child process the Host session keeps for as long as the Gateway lives (a Codex Gateway can outlive its session).
+- Every registered server whose `allow` is not `[]` starts in the background at `serve` start ([gateway §10.6](../../../specs/gateway.md#106-synthetic-server-child-supervision-and-the-downstream-connection)): a stdio server as a child process, an HTTP server by a contact. Each such stdio server that starts successfully is a child process the Host session keeps for as long as the Gateway lives (a Codex Gateway can outlive its session).
 - Child supervision keeps one fixed slot per effective server, in an array of 8.
-- `search_tools` pages through the `tools/list` of every allowed and open server on each request, inside the request-wide budget of 32 downstream sends shared by all servers of the request ([gateway §10.7](../../specs/gateway.md#107-io-guard-admission-and-budgets)).
+- `search_tools` pages through the `tools/list` of every allowed and open server on each request, inside the request-wide budget of 32 downstream sends shared by all servers of the request ([gateway §10.7](../../../specs/gateway.md#107-io-guard-admission-and-budgets)).
 - The core relay accepts at most 64 announced entries per run (`codemode-cli` `relay.rs`). The Gateway announces the whole allowed registry plus two reserved discovery pairs before each run, so 62 entries remain.
 
 ## Outcome
@@ -22,7 +22,7 @@ The released Gateway accepts at most 8 effective servers and 62 announced entrie
 
 ## Affected users and systems
 
-Users with more than 8 MCP servers; the Gateway (settings limits, supervision, links, discovery, the `run_code` announcement), for stdio and HTTP servers alike; possibly the core relay; [gateway](../../specs/gateway.md) §3, §10.2, §10.4, §10.6, §10.7, §11.3, §11.6, §12 and §13 (its no-cache and start rules); the cross-request cache condition of [product §5](../../specs/product.md#5-deferred-items-and-release-conditions) and gateway §3; a new release.
+Users with more than 8 MCP servers; the Gateway (settings limits, supervision, links, discovery, the `run_code` announcement), for stdio and HTTP servers alike; possibly the core relay; [gateway](../../../specs/gateway.md) §3, §10.2, §10.4, §10.6, §10.7, §11.3, §11.6, §12 and §13 (its no-cache and start rules); the cross-request cache condition of [product §5](../../../specs/product.md#5-deferred-items-and-release-conditions) and gateway §3; a new release.
 
 ## Constraints
 

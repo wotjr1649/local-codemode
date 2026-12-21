@@ -89,27 +89,27 @@ const APPROVED: [(&str, &str); 48] = [
     ),
     (
         "request/1-discover.http",
-        "dbe7a3f84c1c4cbf12148d97c2298856ff625c652873926acdce2d9c776f5761",
+        "57f51aa2b38330c15d75b05c09fce12ac1371b3fdcd1773f6492d7f7ea68b9a5",
     ),
     (
         "request/2-list.http",
-        "71c2a1a440c022cc037a308bb9448ca3347432b541aba391bb35931a1acbdb46",
+        "932eb7832ae02dd5951d1e54feb418149fd1e46a482718d94e6f856787857447",
     ),
     (
         "request/3-search.http",
-        "9be6bc167bac682940c9fd182beea3d6285f56b79d302f172fd0def0dea7dda0",
+        "710ff19072073d661973402984063f967e0f5d68d124b16989b4d2620ee576b7",
     ),
     (
         "request/4-fetch-byte.http",
-        "debc6df27c0f5e738c8bb6384989a5b79faf4703087b45468be1d9ef0e04c362",
+        "ef85d908cd29ab81799ed8eefece610a55bce38f9540688a0bad6a5787da25e0",
     ),
     (
         "request/5-fetch-int16.http",
-        "8f8ce53a26e30f9ad95db64c2b04078ac6c289fe9b22300628686d2ead7811bd",
+        "7e9a7ee0cbe78766b997d7a65ed046f864f847c907adb9a73c1f0148274f3667",
     ),
     (
         "request/6-fetch-uint16.http",
-        "d2ecb25e7bf0ff90fd206c955e98ffa2138b734b161277f2250b62bb4f0e9ab5",
+        "f36c686d5ecde25e6b150c79bd29ce148cad0b153f9b8ed31f6a0adbbcf3b9e9",
     ),
     (
         "rpc/call-forged-origin.json",
