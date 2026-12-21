@@ -170,7 +170,7 @@ jobs:
             Note "C-16 $k imports: $($dlls -join ' ')"
           }
 
-          # C-18: the two named images, the QuickJS library, and the real C compile invocations of the second clean build.
+          # C-18: the two named images, the QuickJS library, and the real C compile invocations of the release build.
           foreach ($k in 'codemode-worker.exe', 'codemode.exe') {
             $o = Native { & $dumpbin /nologo /headers /loadconfig $images[$k] } "c18-$k.txt"
             foreach ($p in 'Dynamic base', 'Control Flow Guard', 'CET compatible', 'CF instrumented', 'FID table present') {
