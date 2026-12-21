@@ -213,13 +213,13 @@ pub fn is_version(name: &str) -> bool {
         })
 }
 
-/// A Known Folder path from `SHGetKnownFolderPath` with default flags and no token; None when it cannot be read.
+/// A Known Folder path from `SHGetKnownFolderPath` with `KF_FLAG_DEFAULT_PATH` and no token; None when it cannot be read.
 #[allow(unsafe_code)]
 fn known_folder(folder: Folder) -> Option<PathBuf> {
     use std::os::windows::ffi::OsStringExt;
     use windows::Win32::System::Com::CoTaskMemFree;
     use windows::Win32::UI::Shell::{
-        FOLDERID_LocalAppData, FOLDERID_Profile, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
+        FOLDERID_LocalAppData, FOLDERID_Profile, KF_FLAG_DEFAULT_PATH, SHGetKnownFolderPath,
     };
     let id = match folder {
         Folder::LocalAppData => &FOLDERID_LocalAppData,
@@ -228,7 +228,9 @@ fn known_folder(folder: Folder) -> Option<PathBuf> {
     // SAFETY: on success the returned string is read up to its terminator and then freed once with CoTaskMemFree. A
     // failed call's output is discarded by the wrapper; that path refuses, so it can leak at most one string.
     unsafe {
-        let p = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
+        // KF_FLAG_DEFAULT_PATH: the default location below the profile. With KF_FLAG_DEFAULT the stored LocalAppData value
+        // (%USERPROFILE%\AppData\Local) is expanded from this process's environment, so USERPROFILE would choose the root.
+        let p = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT_PATH, None).ok()?;
         let path = std::ffi::OsString::from_wide(p.as_wide());
         CoTaskMemFree(Some(p.0 as *const _));
         Some(path.into())
@@ -479,6 +481,155 @@ mod tests {
             install_dir_from_current_exe().unwrap().to_str().unwrap(),
             parent.trim_start_matches(r"\\?\")
         );
+    }
+
+    /// S9: no environment input chooses the root. The case runs itself again as a child process whose `LOCALAPPDATA`
+    /// (and, when asked, `USERPROFILE`) name decoy directories, so the shared test process never changes its own
+    /// environment. The decoy tree has the installed shape; a root that followed the variables would call it installed.
+    fn environment_decoy(test: &str, override_profile: bool) {
+        const INNER: &str = "CODEMODE_TEST_ENV_INNER";
+        const EXPECT_LA: &str = "CODEMODE_TEST_EXPECT_LA";
+        const EXPECT_PROFILE: &str = "CODEMODE_TEST_EXPECT_PROFILE";
+        if std::env::var_os(INNER).is_some() {
+            let (la, profile) = (
+                known_folder(Folder::LocalAppData).unwrap(),
+                known_folder(Folder::Profile).unwrap(),
+            );
+            let decoy_la = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap());
+            // The Known Folders are the ones the outer process read, not the overridden variables.
+            assert_eq!(PathBuf::from(std::env::var_os(EXPECT_LA).unwrap()), la);
+            assert_eq!(
+                PathBuf::from(std::env::var_os(EXPECT_PROFILE).unwrap()),
+                profile
+            );
+            assert_ne!(decoy_la, la);
+            let bin = decoy_la.join("local-codemode").join("bin");
+            let v = bin.join("0.3.0");
+            assert!(v.is_dir() && bin.join("current").is_file());
+            assert_eq!(state_root(&v).unwrap(), v);
+            assert_eq!(state_root(&bin).unwrap(), decoy_la.join("local-codemode"));
+            assert_eq!(pointer(&v), None);
+            assert!(matches!(hold_version_dir(&v), Ok(None)));
+            println!("env-inner-ran");
+            return;
+        }
+        let (la, profile) = (
+            known_folder(Folder::LocalAppData).unwrap(),
+            known_folder(Folder::Profile).unwrap(),
+        );
+        let t = TestRoot::new(test);
+        let decoy_la = t.0.join("decoy-la");
+        let decoy_profile = t.0.join("decoy-home");
+        let bin = decoy_la.join("local-codemode").join("bin");
+        fs::create_dir_all(bin.join("0.3.0")).unwrap();
+        fs::write(bin.join("current"), "9.9.9").unwrap();
+        // A decoy profile with the default `AppData\Local` below it, so a lookup that expands `USERPROFILE` succeeds.
+        fs::create_dir_all(decoy_profile.join("AppData").join("Local")).unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        // The module path of this test, without the crate name, is the libtest filter of the child.
+        let name = format!("{}::{test}", module_path!().split_once("::").unwrap().1);
+        child
+            .args([
+                "--exact",
+                &name,
+                "--include-ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(INNER, "1")
+            .env(EXPECT_LA, &la)
+            .env(EXPECT_PROFILE, &profile)
+            .env("LOCALAPPDATA", &decoy_la);
+        if override_profile {
+            child.env("USERPROFILE", &decoy_profile);
+        }
+        let out = child.output().unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.status.success(), "{text}");
+        // A filter that matched nothing would also exit 0; the sentinel proves the inner assertions ran.
+        assert!(
+            text.contains("env-inner-ran") && text.contains("1 passed"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_local_app_data_variable_does_not_choose_the_root() {
+        environment_decoy(
+            "the_local_app_data_variable_does_not_choose_the_root",
+            false,
+        );
+    }
+
+    #[test]
+    fn the_user_profile_variable_does_not_choose_the_root() {
+        environment_decoy("the_user_profile_variable_does_not_choose_the_root", true);
+    }
+
+    /// S9 side by side: a Gateway whose install directory is `bin\0.3.0` keeps its own core and Worker after the
+    /// pointer names 0.3.1. Fixed empty stand-ins and injected Known Folders; version selection and paths only.
+    #[test]
+    fn an_old_gateway_keeps_its_own_core_and_worker_after_the_pointer_moves() {
+        use crate::doctor::{SynthCheck, check_core, check_worker};
+        use crate::run::core_path;
+        let t = TestRoot::new("side-by-side");
+        let la = t.0.join("la");
+        let bin = la.join("local-codemode").join("bin");
+        let profile = t.0.join("home");
+        let exes = [
+            "codemode-gateway.exe",
+            "codemode.exe",
+            "codemode-worker.exe",
+        ];
+        for v in ["0.3.0", "0.3.1"] {
+            fs::create_dir_all(bin.join(v)).unwrap();
+            for exe in exes {
+                fs::write(bin.join(v).join(exe), "").unwrap();
+            }
+        }
+        fs::write(bin.join("current"), "0.3.1").unwrap();
+        let both = |f: Folder| {
+            Some(if f == Folder::LocalAppData {
+                la.clone()
+            } else {
+                profile.clone()
+            })
+        };
+        let resolve = |v: &str| {
+            let install = install_dir_of(&bin.join(v).join("codemode-gateway.exe")).unwrap();
+            (
+                install.clone(),
+                core_path(&install),
+                install.join("codemode-worker.exe"),
+            )
+        };
+        let (install, core, worker) = resolve("0.3.0");
+        assert_eq!(install, bin.join("0.3.0"));
+        assert_eq!(core, bin.join("0.3.0").join("codemode.exe"));
+        assert_eq!(worker, bin.join("0.3.0").join("codemode-worker.exe"));
+        assert_eq!(check_core(&install), SynthCheck::Present);
+        assert_eq!(check_worker(&install), SynthCheck::Present);
+        // The pointer moved on, and that is only a notice; the paths and the shared state root do not follow it.
+        assert_eq!(pointer_with(&install, both).as_deref(), Some("0.3.1"));
+        assert_eq!(placement_with(&install, &both), Ok(Placement::Installed));
+        let s = profile.join(".local-codemode");
+        assert_eq!(state_root_with(&install, both).unwrap(), s);
+        // The version directory stays held while the pointer is replaced, and the new Gateway resolves its own files.
+        let hold = hold_with(&install, both).unwrap().unwrap();
+        fs::write(bin.join("current.tmp"), "0.3.1").unwrap();
+        fs::rename(bin.join("current.tmp"), bin.join("current")).unwrap();
+        assert_eq!(resolve("0.3.0").1, core);
+        assert_eq!(resolve("0.3.0").2, worker);
+        let (new_install, new_core, new_worker) = resolve("0.3.1");
+        assert_eq!(new_install, bin.join("0.3.1"));
+        assert_eq!(new_core, bin.join("0.3.1").join("codemode.exe"));
+        assert_eq!(new_worker, bin.join("0.3.1").join("codemode-worker.exe"));
+        assert_eq!(state_root_with(&new_install, both).unwrap(), s);
+        drop(hold);
     }
 
     #[test]

@@ -596,6 +596,112 @@ fn failures_before_the_pointer_keep_the_previous_one() {
     }
 }
 
+/// S9 staged doctor, the reader half: the installer accepts only `osCheck` with no precheck refusal and probe `ready`
+/// (the full verdict is not required) and refuses every other shape, changing nothing.
+#[test]
+fn the_staged_doctor_reply_is_accepted_only_as_precheck_null_and_probe_ready() {
+    let os = |precheck: &str, probe: &str, hint: &str| {
+        format!(r#"{{"osCheck":{{"precheck":{precheck},"probe":{probe},"hint":{hint}}}}}"#)
+    };
+    // (reply, exit code, refusal identifier).
+    let mut rows: Vec<(String, u8, &str)> = vec![
+        (READY.to_owned(), 0, ""),
+        (os("null", r#""ready""#, "null"), 0, ""),
+        // The full verdict is not read.
+        (
+            r#"{"osCheck":{"precheck":null,"probe":"ready","hint":null},"verdict":"NotReady"}"#
+                .to_owned(),
+            0,
+            "",
+        ),
+    ];
+    // Every precheck refusal, whatever the probe; a null precheck with any other probe.
+    for precheck in ["os_too_old", "arch_not_x64", "os_unreadable"] {
+        for probe in ["ready", "skipped", "MissingCapability"] {
+            rows.push((
+                os(&format!("\"{precheck}\""), &format!("\"{probe}\""), "null"),
+                3,
+                "os_refused",
+            ));
+        }
+    }
+    for probe in ["skipped", "MissingCapability"] {
+        rows.push((os("null", &format!("\"{probe}\""), "null"), 3, "os_refused"));
+    }
+    // A reply outside the closed forms cannot be read: refused as not runnable.
+    for text in [
+        "",
+        "not json",
+        "[]",
+        "{}",
+        r#"{"osCheck":null}"#,
+        r#"{"osCheck":"ready"}"#,
+        r#"{"osCheck":[]}"#,
+        r#"{"osCheck":{}}"#,
+        r#"{"osCheck":{"probe":"ready","hint":null}}"#,
+        r#"{"osCheck":{"precheck":null,"hint":null}}"#,
+        r#"{"osCheck":{"precheck":null,"probe":"ready"}}"#,
+        r#"{"OsCheck":{"precheck":null,"probe":"ready","hint":null}}"#,
+    ] {
+        rows.push((text.to_owned(), 3, "core_not_runnable"));
+    }
+    for (precheck, probe, hint) in [
+        ("null", "null", "null"),
+        ("null", r#""Ready""#, "null"),
+        ("null", r#""unavailable""#, "null"),
+        ("null", "1", "null"),
+        ("null", "true", "null"),
+        (r#""""#, r#""ready""#, "null"),
+        (r#""other""#, r#""ready""#, "null"),
+        ("true", r#""ready""#, "null"),
+        ("0", r#""ready""#, "null"),
+        ("null", r#""ready""#, r#""other""#),
+        ("null", r#""ready""#, "1"),
+        ("null", r#""ready""#, "true"),
+    ] {
+        rows.push((os(precheck, probe, hint), 3, "core_not_runnable"));
+    }
+    for (i, (reply, code, id)) in rows.into_iter().enumerate() {
+        let t = TestRoot::new(&format!("os-check-{i}"));
+        place(&t, "0.2.9");
+        fs::write(t.la(r"bin\current"), b"0.2.9").unwrap();
+        let (mut m, mut r) = (FakeMachine::default(), FakeRelease::default());
+        r.doctor.out = reply.clone().into_bytes();
+        assert_eq!(
+            install(&t, "0.3.0", &mut m, &mut r),
+            code,
+            "row {i}: {reply}: {:?}",
+            m.err
+        );
+        assert!(r.calls.contains(&"doctor"), "row {i}");
+        let mut bin = super::files::names(&t.la("bin")).unwrap();
+        bin.sort();
+        if code == 0 {
+            assert_eq!(
+                pointer(&t).as_deref(),
+                Some(&b"0.3.0"[..]),
+                "row {i}: {reply}"
+            );
+            continue;
+        }
+        let last = m.err.last().unwrap();
+        assert!(
+            last.starts_with(&format!("codemode: {id}")),
+            "row {i}: {reply}: {last}"
+        );
+        assert_eq!(
+            pointer(&t).as_deref(),
+            Some(&b"0.2.9"[..]),
+            "row {i}: {reply}"
+        );
+        assert_eq!(bin, ["0.2.9", "current"], "row {i}: {reply}");
+        assert!(
+            super::files::names(&t.la("staging")).unwrap().is_empty(),
+            "row {i}: {reply}"
+        );
+    }
+}
+
 #[test]
 fn no_provenance_skips_the_verifier_and_update_reads_the_sums() {
     let t = TestRoot::new("update");

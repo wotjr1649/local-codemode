@@ -246,12 +246,12 @@ pub fn is_version(name: &str) -> bool {
         })
 }
 
-/// A Known Folder path from `SHGetKnownFolderPath` with default flags and no token; None when it cannot be read.
+/// A Known Folder path from `SHGetKnownFolderPath` with `KF_FLAG_DEFAULT_PATH` and no token; None when it cannot be read.
 fn known_folder(folder: Folder) -> Option<PathBuf> {
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::System::Com::CoTaskMemFree;
     use windows_sys::Win32::UI::Shell::{
-        FOLDERID_LocalAppData, FOLDERID_Profile, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
+        FOLDERID_LocalAppData, FOLDERID_Profile, KF_FLAG_DEFAULT_PATH, SHGetKnownFolderPath,
     };
     let id = match folder {
         Folder::LocalAppData => &FOLDERID_LocalAppData,
@@ -261,7 +261,14 @@ fn known_folder(folder: Folder) -> Option<PathBuf> {
     // whether the call succeeded or not, as the API requires.
     unsafe {
         let mut p = std::ptr::null_mut();
-        let hr = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT as u32, std::ptr::null_mut(), &mut p);
+        // KF_FLAG_DEFAULT_PATH: the default location below the profile. With KF_FLAG_DEFAULT the stored LocalAppData value
+        // (%USERPROFILE%\AppData\Local) is expanded from this process's environment, so USERPROFILE would choose the root.
+        let hr = SHGetKnownFolderPath(
+            id,
+            KF_FLAG_DEFAULT_PATH as u32,
+            std::ptr::null_mut(),
+            &mut p,
+        );
         let path = (hr >= 0 && !p.is_null()).then(|| {
             let n = (0..).take_while(|&i| *p.add(i) != 0).count();
             PathBuf::from(std::ffi::OsString::from_wide(std::slice::from_raw_parts(
@@ -2157,6 +2164,142 @@ mod tests {
         assert_eq!(state_root_of(&other, no_profile).unwrap(), other);
         assert!(known_folder(Folder::LocalAppData).is_some_and(|p| p.is_absolute()));
         assert!(known_folder(Folder::Profile).is_some_and(|p| p.is_absolute()));
+        std::fs::remove_dir_all(&t).unwrap();
+    }
+
+    /// S9: no environment input chooses the root. The case runs itself again as a child process whose `LOCALAPPDATA`
+    /// (and, when asked, `USERPROFILE`) name decoy directories, so the shared test process never changes its own
+    /// environment. The decoy tree has the installed shape; a root that followed the variables would call it installed.
+    fn environment_decoy(test: &str, override_profile: bool) {
+        const INNER: &str = "CODEMODE_TEST_ENV_INNER";
+        const EXPECT_LA: &str = "CODEMODE_TEST_EXPECT_LA";
+        const EXPECT_PROFILE: &str = "CODEMODE_TEST_EXPECT_PROFILE";
+        const EXPECT_ROOT: &str = "CODEMODE_TEST_EXPECT_ROOT";
+        if std::env::var_os(INNER).is_some() {
+            let (la, profile) = (
+                known_folder(Folder::LocalAppData).unwrap(),
+                known_folder(Folder::Profile).unwrap(),
+            );
+            let decoy_la = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap());
+            // The Known Folders and the running image's root are the outer process's, not the overridden variables.
+            assert_eq!(PathBuf::from(std::env::var_os(EXPECT_LA).unwrap()), la);
+            assert_eq!(
+                PathBuf::from(std::env::var_os(EXPECT_PROFILE).unwrap()),
+                profile
+            );
+            assert_ne!(decoy_la, la);
+            assert_eq!(
+                state_root().unwrap(),
+                PathBuf::from(std::env::var_os(EXPECT_ROOT).unwrap())
+            );
+            let bin = decoy_la.join("local-codemode").join("bin");
+            let v = bin.join("0.3.0");
+            assert!(v.is_dir());
+            assert_eq!(state_root_of(&v, known_folder).unwrap(), v);
+            assert_eq!(
+                state_root_of(&bin, known_folder).unwrap(),
+                decoy_la.join("local-codemode")
+            );
+            println!("env-inner-ran");
+            return;
+        }
+        let (la, profile) = (
+            known_folder(Folder::LocalAppData).unwrap(),
+            known_folder(Folder::Profile).unwrap(),
+        );
+        let t = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-roots")
+            .join(format!("sandbox-{test}"));
+        let _ = std::fs::remove_dir_all(&t);
+        let decoy_la = t.join("decoy-la");
+        let decoy_profile = t.join("decoy-home");
+        std::fs::create_dir_all(decoy_la.join("local-codemode").join("bin").join("0.3.0")).unwrap();
+        // A decoy profile with the default `AppData\Local` below it, so a lookup that expands `USERPROFILE` succeeds.
+        std::fs::create_dir_all(decoy_profile.join("AppData").join("Local")).unwrap();
+        let decoy_la = canonical(&decoy_la).unwrap();
+        let decoy_profile = canonical(&decoy_profile).unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        // The module path of this test, without the crate name, is the libtest filter of the child.
+        let name = format!("{}::{test}", module_path!().split_once("::").unwrap().1);
+        child
+            .args([
+                "--exact",
+                &name,
+                "--include-ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(INNER, "1")
+            .env(EXPECT_LA, &la)
+            .env(EXPECT_PROFILE, &profile)
+            .env(EXPECT_ROOT, state_root().unwrap())
+            .env("LOCALAPPDATA", &decoy_la);
+        if override_profile {
+            child.env("USERPROFILE", &decoy_profile);
+        }
+        let out = child.output().unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let _ = std::fs::remove_dir_all(&t);
+        assert!(out.status.success(), "{text}");
+        // A filter that matched nothing would also exit 0; the sentinel proves the inner assertions ran.
+        assert!(
+            text.contains("env-inner-ran") && text.contains("1 passed"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_local_app_data_variable_does_not_choose_the_root() {
+        environment_decoy(
+            "the_local_app_data_variable_does_not_choose_the_root",
+            false,
+        );
+    }
+
+    #[test]
+    fn the_user_profile_variable_does_not_choose_the_root() {
+        environment_decoy("the_user_profile_variable_does_not_choose_the_root", true);
+    }
+
+    /// S9 side by side, the core's half: a core in `bin\0.3.0` resolves its Worker beside itself, and the shared state
+    /// root is the same for both versions, whichever one the pointer names.
+    #[test]
+    fn an_old_core_resolves_its_worker_beside_itself_after_the_pointer_moves() {
+        let t = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-roots/sandbox-side-by-side");
+        let _ = std::fs::remove_dir_all(&t);
+        let la = t.join("la");
+        let bin = la.join("local-codemode").join("bin");
+        for v in ["0.3.0", "0.3.1"] {
+            std::fs::create_dir_all(bin.join(v)).unwrap();
+            for exe in ["codemode.exe", policy::WORKER_IMAGE] {
+                std::fs::write(bin.join(v).join(exe), "").unwrap();
+            }
+        }
+        std::fs::write(bin.join("current"), "0.3.1").unwrap();
+        let profile = t.join("home");
+        let both = |f: Folder| {
+            Some(if f == Folder::LocalAppData {
+                la.clone()
+            } else {
+                profile.clone()
+            })
+        };
+        let bin = canonical(&bin).unwrap();
+        let s = profile.join(".local-codemode");
+        for v in ["0.3.0", "0.3.1"] {
+            let install = install_dir_of(&bin.join(v).join("codemode.exe")).unwrap();
+            assert_eq!(install, bin.join(v));
+            assert_eq!(
+                install.join(policy::WORKER_IMAGE),
+                bin.join(v).join("codemode-worker.exe")
+            );
+            assert_eq!(state_root_of(&install, both).unwrap(), s);
+        }
         std::fs::remove_dir_all(&t).unwrap();
     }
 
