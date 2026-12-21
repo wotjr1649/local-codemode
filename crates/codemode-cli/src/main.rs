@@ -6,6 +6,8 @@ mod broker;
 mod conformance;
 mod doctor;
 #[cfg(windows)]
+mod install;
+#[cfg(windows)]
 mod latch;
 /// plan §2-29 c: Host 비격리 대조가 Worker 시도와 같은 OS 호출을 쓰도록 Worker의 선언 파일을 그대로 포함한다.
 #[cfg(windows)]
@@ -41,19 +43,17 @@ fn main() -> ExitCode {
         eprintln!("PolicyNotEnforceable: console control handler unavailable");
         return ExitCode::from(codemode_sandbox::windows::launcher::EXIT_NOT_ENFORCEABLE);
     }
-    let code = match args
-        .iter()
-        .map(String::as_str)
-        .collect::<Vec<_>>()
-        .as_slice()
-    {
+    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+    let code = match argv.as_slice() {
         ["doctor", "--json"] => doctor::run(),
+        #[cfg(windows)]
+        [word, ..] if install::is_command(word) => install::main(&argv),
         #[cfg(windows)]
         ["conformance", "--case", case, "--manifest", manifest] => conformance::run(case, manifest),
         #[cfg(windows)]
-        ["run-code", "--code", file] => run_code::run(file),
+        ["run-code", "--code", file] => held(|| run_code::run(file)),
         #[cfg(windows)]
-        ["relay"] => relay::run(),
+        ["relay"] => held(relay::run),
         #[cfg(windows)]
         [
             codemode_sandbox::windows::launcher::MODE,
@@ -69,7 +69,7 @@ fn main() -> ExitCode {
         ] => codemode_sandbox::windows::launcher::run(run_id, list_sha256, true),
         _ => {
             eprintln!(
-                "usage: codemode doctor --json\n       codemode conformance --case ID --manifest PATH\n       codemode run-code --code FILE\n       codemode relay"
+                "usage: codemode doctor --json\n       codemode conformance --case ID --manifest PATH\n       codemode run-code --code FILE\n       codemode relay\n       codemode install [--version vX.Y.Z | --release-json FILE] [--no-provenance]\n       codemode update\n       codemode uninstall [--purge [--yes]]"
             );
             ExitCode::from(2)
         }
@@ -80,4 +80,21 @@ fn main() -> ExitCode {
         codemode_sandbox::windows::control::exit_if_signalled();
     }
     code
+}
+
+/// install-layout S4: a command that starts other images holds its installed version directory for its whole run, so
+/// no sweep or uninstall can remove it, and refuses from a displaced directory before settings or policy are read.
+#[cfg(windows)]
+fn held(run: impl FnOnce() -> ExitCode) -> ExitCode {
+    match codemode_sandbox::windows::hold_own_version_dir() {
+        Ok(hold) => {
+            let code = run();
+            drop(hold);
+            code
+        }
+        Err(reason) => {
+            eprintln!("PolicyNotEnforceable: {reason}");
+            ExitCode::from(codemode_sandbox::windows::launcher::EXIT_NOT_ENFORCEABLE)
+        }
+    }
 }

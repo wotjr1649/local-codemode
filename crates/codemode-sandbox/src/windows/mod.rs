@@ -9,6 +9,7 @@ mod gate;
 mod grants;
 mod job;
 pub mod launcher;
+mod layout;
 mod policy;
 mod process;
 mod runs;
@@ -19,6 +20,11 @@ pub use gate::{ProbeFacts, TESTED_DRIVE_KINDS, hex, sha256};
 pub use grants::{
     GrantScan, MAX_DEPTH, MAX_KEYS, MAX_SERVICES, SERVICE_TOTAL, TOTAL, USER_SID,
     capability_grants, redact_user_sids,
+};
+pub use layout::{
+    DISPLACED, DeleteHandle, INSTALL_DIR_NAME, Placement, STATE_DIR_NAME, canonical_path, hold_dir,
+    hold_own_version_dir, is_inside, local_app_data, open_for_delete, placement_of, profile,
+    replace_file,
 };
 pub use policy::{
     APP_WRITABLE_DIRS, DENY_LIST_FILE, GRANTED_CANARY, HOSTS_ENTRY, JUNCTION, LISTED_DENY_ENTRY,
@@ -228,7 +234,7 @@ fn state_root_of(
 }
 
 /// A version `X.Y.Z`: three decimal parts, none with a leading zero except `0` itself.
-fn is_version(name: &str) -> bool {
+pub fn is_version(name: &str) -> bool {
     let parts: Vec<&str> = name.split('.').collect();
     parts.len() == 3
         && parts.iter().all(|p| {

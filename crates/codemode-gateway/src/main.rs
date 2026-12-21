@@ -10,7 +10,7 @@ use codemode_gateway::downstream::{Environment, Launch, REVISIONS};
 use codemode_gateway::guard::{SessionEnd, first_line};
 use codemode_gateway::job::{self, SelfJob};
 use codemode_gateway::record::{self, JobResult, Record};
-use codemode_gateway::root::{install_dir_from_current_exe, pointer, state_root};
+use codemode_gateway::root::{hold_version_dir, install_dir_from_current_exe, pointer, state_root};
 use codemode_gateway::run::CoreLaunch;
 use codemode_gateway::server;
 use codemode_gateway::settings::{self, Configuration, Host};
@@ -68,6 +68,9 @@ fn key_source() -> Option<OsString> {
 
 fn serve(host: Option<Host>) -> Result<Finish, Refusal> {
     let install = install_dir_from_current_exe()?;
+    // install-layout S4: held until the process exits (the handle is closed by the OS then), so no sweep or uninstall
+    // can rename the version directory this Gateway and its core and Worker run from.
+    std::mem::forget(hold_version_dir(&install)?);
     let root = state_root(&install)?;
     if let Some(current) = pointer(&install)
         && current != env!("CARGO_PKG_VERSION")

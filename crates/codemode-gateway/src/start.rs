@@ -20,6 +20,9 @@ pub enum StartError {
     SettingsMalformed,
     SettingsDuplicate,
     SettingsInvalid,
+    /// install-layout S4: `serve` from under the install root but not from a version directory, or with that
+    /// directory being removed.
+    Displaced,
 }
 
 impl StartError {
@@ -36,6 +39,9 @@ impl StartError {
             | Self::SettingsMalformed
             | Self::SettingsDuplicate
             | Self::SettingsInvalid => "codemode-gateway: settings invalid",
+            Self::Displaced => {
+                "codemode-gateway: this executable is not in an installed version directory, or that directory is being removed; restart the Host session"
+            }
         }
     }
 
@@ -49,6 +55,7 @@ impl StartError {
             Self::SettingsMalformed => "SettingsMalformed",
             Self::SettingsDuplicate => "SettingsDuplicate",
             Self::SettingsInvalid => "SettingsInvalid",
+            Self::Displaced => "Displaced",
         }
     }
 }
@@ -354,6 +361,7 @@ mod tests {
             StartError::SettingsMalformed,
             StartError::SettingsDuplicate,
             StartError::SettingsInvalid,
+            StartError::Displaced,
         ] {
             assert!(!e.to_string().contains('\n'));
             assert!(!Refusal::from(e).line().contains('\n'));

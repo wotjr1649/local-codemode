@@ -121,6 +121,87 @@ fn pointer_with(install: &Path, folder: impl Fn(Folder) -> Option<PathBuf>) -> O
     (text.len() <= 16 && is_version(&text)).then_some(text)
 }
 
+/// True when `path` lies strictly below `dir` (ASCII case-insensitive, both canonical).
+fn is_inside(path: &Path, dir: &Path) -> bool {
+    let (Some(path), Some(dir)) = (path.to_str(), dir.to_str()) else {
+        return false;
+    };
+    path.len() > dir.len() + 1
+        && path.as_bytes()[dir.len()] == b'\\'
+        && path[..dir.len()].eq_ignore_ascii_case(dir)
+}
+
+/// Where the install directory lies relative to `LA` = `<LocalAppData>\local-codemode` (install-layout S4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Placement {
+    /// Not under `LA` (tests, conformance roots): unaffected.
+    Outside,
+    /// Directly in `LA\bin\<V>\`.
+    Installed,
+    /// Under `LA` anywhere else: a staging or swept directory, or `LA` itself.
+    Displaced,
+}
+
+fn placement_with(
+    install: &Path,
+    folder: &impl Fn(Folder) -> Option<PathBuf>,
+) -> Result<Placement, StartError> {
+    let la = folder(Folder::LocalAppData).ok_or(StartError::InstallDir)?;
+    let Some(la) = canonical(&la.join("local-codemode")) else {
+        return Ok(Placement::Outside);
+    };
+    let same = install
+        .to_str()
+        .zip(la.to_str())
+        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
+    if !same && !is_inside(install, &la) {
+        return Ok(Placement::Outside);
+    }
+    Ok(match installed_bin(install, folder)? {
+        Some(_) => Placement::Installed,
+        None => Placement::Displaced,
+    })
+}
+
+/// S4, for `serve` before settings are read: an installed Gateway holds its version directory for as long as the
+/// returned handle lives (read and write shared, delete not), so no sweep or uninstall can rename it; a displaced one
+/// refuses; one outside `LA` holds nothing.
+pub fn hold_version_dir(install: &Path) -> Result<Option<fs::File>, StartError> {
+    hold_with(install, known_folder)
+}
+
+fn hold_with(
+    install: &Path,
+    folder: impl Fn(Folder) -> Option<PathBuf>,
+) -> Result<Option<fs::File>, StartError> {
+    match placement_with(install, &folder)? {
+        Placement::Outside => Ok(None),
+        Placement::Displaced => Err(StartError::Displaced),
+        Placement::Installed => hold_dir(install)
+            .map(Some)
+            .map_err(|_| StartError::Displaced),
+    }
+}
+
+/// Opens a plain directory (not through a link) with a handle that does not share delete.
+fn hold_dir(dir: &Path) -> std::io::Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ_WRITE: u32 = 0x1 | 0x2;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(dir)?;
+    let meta = file.metadata()?;
+    if meta.is_dir() && !is_link(&meta) {
+        Ok(file)
+    } else {
+        Err(std::io::ErrorKind::InvalidInput.into())
+    }
+}
+
 /// A version `X.Y.Z`: three decimal parts, none with a leading zero except `0` itself.
 pub fn is_version(name: &str) -> bool {
     let parts: Vec<&str> = name.split('.').collect();
@@ -328,6 +409,56 @@ mod tests {
         assert_eq!(pointer_with(&v, both), None, "absent");
         fs::create_dir(&current).unwrap();
         assert_eq!(pointer_with(&v, both), None, "a directory");
+    }
+
+    /// S4: the placement rows, and a held version directory blocks a delete open and a rename.
+    #[test]
+    fn an_installed_gateway_holds_its_version_directory() {
+        let t = TestRoot::new("hold");
+        let la = t.0.join("la");
+        let root = la.join("local-codemode");
+        let v = root.join("bin").join("0.3.0");
+        let staged = root.join("staging").join("0.3.0").join("bin");
+        let swept = root.join("staging").join("sweep-1").join("0.3.0");
+        let other = t.0.join("elsewhere").join("0.3.0");
+        for dir in [&v, &staged, &swept, &other] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let folders = |f: Folder| (f == Folder::LocalAppData).then(|| la.clone());
+        let place = |p: &Path| placement_with(p, &folders);
+        assert_eq!(place(&v), Ok(Placement::Installed));
+        let upper = PathBuf::from(v.to_str().unwrap().to_ascii_uppercase());
+        assert_eq!(place(&upper), Ok(Placement::Installed));
+        for displaced in [&staged, &swept, &root, &root.join("bin")] {
+            assert_eq!(place(displaced), Ok(Placement::Displaced), "{displaced:?}");
+        }
+        assert_eq!(place(&other), Ok(Placement::Outside));
+        let none = |_: Folder| None;
+        assert_eq!(placement_with(&other, &none), Err(StartError::InstallDir));
+        let missing = |_: Folder| Some(t.0.join("no-la"));
+        assert_eq!(placement_with(&v, &missing), Ok(Placement::Outside));
+
+        assert!(matches!(hold_with(&other, folders), Ok(None)));
+        assert_eq!(
+            hold_with(&staged, folders).err(),
+            Some(StartError::Displaced)
+        );
+        let hold = hold_with(&v, folders).unwrap().unwrap();
+        use std::os::windows::fs::OpenOptionsExt;
+        let delete_open = || {
+            fs::OpenOptions::new()
+                .access_mode(0x0001_0000)
+                .share_mode(0x7)
+                .custom_flags(0x0200_0000)
+                .open(&v)
+        };
+        assert_eq!(delete_open().err().and_then(|e| e.raw_os_error()), Some(32));
+        assert!(fs::rename(&v, root.join("bin").join("moved")).is_err());
+        drop(hold);
+        drop(delete_open().unwrap());
+        // The running test image lies outside the real install root, so it holds nothing.
+        let own = install_dir_from_current_exe().unwrap();
+        assert!(matches!(hold_version_dir(&own), Ok(None)));
     }
 
     #[test]
