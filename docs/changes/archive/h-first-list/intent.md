@@ -3,7 +3,7 @@ Status: draft
 
 ## Problem
 
-The [server-scale](../server-scale/intent.md) change lets the session's first H `tools/list` collect the catalog itself and publish what is ready, and relies on `notifications/tools/list_changed` for what becomes ready later. A 2026-07-28 Host gets no such notification ([gateway §10.4](../../specs/gateway.md#104-tools-per-mode), server-scale S6 residual), so it keeps its first list for the whole session. The owner-authorized Host smoke of main 00b49e5 (Claude Code, 2026-07-28, 64 synthetic servers) showed the effect: the first list held 34 of the 64 servers, and the Host never saw the other 30, although the background sweep had all 64 entries ready about 3 s after start (artifacts/server-scale/verification.md, ignored).
+The [server-scale](../server-scale/intent.md) change lets the session's first H `tools/list` collect the catalog itself and publish what is ready, and relies on `notifications/tools/list_changed` for what becomes ready later. A 2026-07-28 Host gets no such notification ([gateway §10.4](../../../specs/gateway.md#104-tools-per-mode), server-scale S6 residual), so it keeps its first list for the whole session. The owner-authorized Host smoke of main 00b49e5 (Claude Code, 2026-07-28, 64 synthetic servers) showed the effect: the first list held 34 of the 64 servers, and the Host never saw the other 30, although the background sweep had all 64 entries ready about 3 s after start (artifacts/server-scale/verification.md, ignored).
 
 The first list stops early for two reasons in the approved contract and its implementation:
 
