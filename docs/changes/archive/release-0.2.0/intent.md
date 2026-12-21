@@ -3,7 +3,7 @@ Status: draft
 
 ## Problem
 
-The published release is v0.1.1. Since then main gained the [server-scale](../archive/server-scale/intent.md) change (no registration count cap; live links capped at 8; a background tool catalog) and the [h-first-list](../archive/h-first-list/intent.md) change (the first H tool list collects every server with per-step budgets), plus relay and codec fixes in the core. Installed users still run v0.1.1, which refuses more than 8 effective servers. The owner chose, on 2026-12-21 (UI), to ship these as v0.2.0 after h-first-list.
+The published release is v0.1.1. Since then main gained the [server-scale](../server-scale/intent.md) change (no registration count cap; live links capped at 8; a background tool catalog) and the [h-first-list](../h-first-list/intent.md) change (the first H tool list collects every server with per-step budgets), plus relay and codec fixes in the core. Installed users still run v0.1.1, which refuses more than 8 effective servers. The owner chose, on 2026-12-21 (UI), to ship these as v0.2.0 after h-first-list.
 
 ## Outcome
 
