@@ -102,11 +102,15 @@ pub(super) fn failure_line(failure: Failure) -> String {
     format!("{ERROR_PREFIX}{}\n", failure.code())
 }
 
-/// The per-run diagnostic file `<root>/runs/RUN_ID/launcher-diagnostic.txt`. The conformance harness collects and removes it.
+/// The name of the per-run diagnostic file in the run directory.
+pub(super) const DIAGNOSTIC_FILE: &str = "launcher-diagnostic.txt";
+
+/// The per-run diagnostic file `<root>/runs/RUN_ID/launcher-diagnostic.txt`. The conformance harness collects and removes
+/// it; under the product policy the owned run's cleanup removes it.
 pub(super) fn diagnostic_path(root: &Path, run_id: &RunId) -> PathBuf {
     root.join("runs")
         .join(run_id.as_str())
-        .join("launcher-diagnostic.txt")
+        .join(DIAGNOSTIC_FILE)
 }
 
 /// 상세를 기록하는 유일한 경로. 새 파일만 만들고(기존 파일을 덮지 않는다) 상한까지만 쓴다.

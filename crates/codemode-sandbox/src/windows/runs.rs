@@ -3,6 +3,7 @@
 //! Host는 실행 디렉터리를 한 호출로 만들며 열어 `DELETE`·공유 `READ|WRITE|DELETE`로 지울 때까지 쥔다. 정리는 공유
 //! 없는 `DELETE` 열기로 후보를 여므로 살아 있는 Host의 디렉터리에서는 실패하고, 제품 목록 파일 하나만 남은 죽은
 //! Host의 디렉터리만 엄격한 확인 뒤 지운다. 그 밖의 것은 남겨 orphans()가 보고한다.
+//! A stale directory may also hold the launcher's diagnostic file, alone or beside the list file (see [`remove_stale`]).
 #![allow(unsafe_code)]
 
 use std::io;
@@ -20,8 +21,8 @@ use windows_sys::Wdk::Storage::FileSystem::{
 };
 use windows_sys::Win32::Foundation::{
     ERROR_HANDLE_EOF, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES,
-    ERROR_SUCCESS, INVALID_HANDLE_VALUE, LocalFree, OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError,
-    UNICODE_STRING,
+    ERROR_SHARING_VIOLATION, ERROR_SUCCESS, INVALID_HANDLE_VALUE, LocalFree, OBJ_CASE_INSENSITIVE,
+    RtlNtStatusToDosError, UNICODE_STRING,
 };
 use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
 use windows_sys::Win32::Security::{
@@ -41,6 +42,7 @@ use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 use super::check;
+use super::launcher::DIAGNOSTIC_FILE;
 use super::policy::DENY_LIST_FILE;
 
 /// Host 실행 디렉터리 핸들의 접근. `DELETE`를 쥐므로 정리 쪽의 공유 없는 `DELETE` 열기가 실패한다.
@@ -179,9 +181,17 @@ pub(super) fn held<T>(created: io::Result<T>, readonly_test: bool) -> io::Result
     }
 }
 
-/// Host 시작 때 죽은 Host가 남긴 실행 디렉터리를 정리하고 지운 RUN_ID를 돌려준다(plan §2-24). `<root>\runs`가
-/// reparse이거나 열거하지 못하면 오류(→ blocked)다. 남긴 디렉터리는 orphans()가 찾는다.
-pub fn clean_stale_runs() -> io::Result<Vec<String>> {
+/// The outcome of the start cleanup: the run directories it removed and the names it could not remove (an open, a
+/// check read or a deletion that failed). A directory kept because it is not a stale shape is in neither list.
+#[derive(Debug, Default, Eq, PartialEq)]
+pub struct StaleRuns {
+    pub removed: Vec<String>,
+    pub failed: Vec<String>,
+}
+
+/// Host 시작 때 죽은 Host가 남긴 실행 디렉터리를 정리하고 지운 RUN_ID와 지우지 못한 이름을 돌려준다(plan §2-24).
+/// `<root>\runs`가 reparse이거나 열거하지 못하면 오류(→ blocked)다. 남긴 디렉터리는 orphans()가 찾는다.
+pub fn clean_stale_runs() -> io::Result<StaleRuns> {
     // SAFETY: 현재 프로세스 의사 핸들은 닫을 필요가 없다.
     let user = super::process::token_facts(unsafe { GetCurrentProcess() })?.user;
     clean(&mut NtRuns { user })
@@ -231,48 +241,77 @@ trait RunsFs {
     fn delete(&mut self, h: Self::Handle) -> io::Result<()>;
 }
 
-fn clean<F: RunsFs>(fs: &mut F) -> io::Result<Vec<String>> {
+fn clean<F: RunsFs>(fs: &mut F) -> io::Result<StaleRuns> {
     let Some(runs) = fs.open_runs()? else {
-        return Ok(Vec::new());
+        return Ok(StaleRuns::default());
     };
-    if fs.reparse(&runs)? {
+    clean_in(fs, &runs)
+}
+
+/// [`clean`] over an opened `runs` handle (the seam the real file-system tests use).
+fn clean_in<F: RunsFs>(fs: &mut F, runs: &F::Handle) -> io::Result<StaleRuns> {
+    if fs.reparse(runs)? {
         return Err(redirected());
     }
-    let mut removed = Vec::new();
-    for name in fs.list(&runs)? {
+    let mut out = StaleRuns::default();
+    for name in fs.list(runs)? {
         // (i) RUN_ID 형식과 대소문자까지 같은 이름만 후보다. 잠금 이름(`cleanup-uncertain*`)은 아니다.
-        if RunId::parse(&name).is_ok() && remove_stale(fs, &runs, &name).unwrap_or(false) {
-            removed.push(name);
+        if RunId::parse(&name).is_err() {
+            continue;
+        }
+        // An error is reported, not dropped: the directory stays and the caller lists it.
+        match remove_stale(fs, runs, &name) {
+            Ok(true) => out.removed.push(name),
+            Ok(false) => {}
+            Err(_) => out.failed.push(name),
         }
     }
-    Ok(removed)
+    Ok(out)
 }
 
 /// (ii)–(vi)를 모두 만족하면 파일을 먼저 지우고 쥔 디렉터리 핸들로 디렉터리를 지운다. 하나라도 아니면 아무것도 지우지 않는다.
+/// The entries must be exactly one of {list file}, {launcher diagnostic} or both, and every file passes the per-file checks
+/// before the first deletion. The files go in the order of the owned run's drop (list file, then diagnostic), so a Host
+/// that died between the two deletions leaves a shape this accepts.
 fn remove_stale<F: RunsFs>(fs: &mut F, runs: &F::Handle, name: &str) -> io::Result<bool> {
-    let dir = fs.open(runs, name, true)?;
+    // A live Host holds its run directory, so this open without sharing fails with a sharing violation: the directory
+    // is in use, not stale, and is neither removed nor a failure.
+    let dir = match fs.open(runs, name, true) {
+        Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) => return Ok(false),
+        opened => opened?,
+    };
     if fs.reparse(&dir)? {
         return Ok(false);
     }
     let entries = fs.list(&dir)?;
-    let [entry] = entries.as_slice() else {
-        return Ok(false);
-    };
-    if !entry.eq_ignore_ascii_case(DENY_LIST_FILE) {
-        return Ok(false);
-    }
-    let file = fs.open(&dir, entry, false)?;
-    if fs.reparse(&file)? {
+    let files: Vec<&String> = [DENY_LIST_FILE, DIAGNOSTIC_FILE]
+        .iter()
+        .filter_map(|want| entries.iter().find(|e| e.eq_ignore_ascii_case(want)))
+        .collect();
+    if files.is_empty() || files.len() != entries.len() {
         return Ok(false);
     }
-    let (d, f) = (fs.facts(&dir)?, fs.facts(&file)?);
-    if d.app_ace || f.app_ace || d.named_streams || f.named_streams {
+    let mut held = Vec::new();
+    for entry in files {
+        let file = fs.open(&dir, entry, false)?;
+        if fs.reparse(&file)? {
+            return Ok(false);
+        }
+        held.push(file);
+    }
+    let d = fs.facts(&dir)?;
+    if d.app_ace || d.named_streams {
         return Ok(false);
     }
-    if f.links != 1 || !f.owner_is_host {
-        return Ok(false);
+    for file in &held {
+        let f = fs.facts(file)?;
+        if f.app_ace || f.named_streams || f.links != 1 || !f.owner_is_host {
+            return Ok(false);
+        }
     }
-    fs.delete(file)?;
+    for file in held {
+        fs.delete(file)?;
+    }
     // 확인 뒤 생긴 항목이 있으면 여기서 실패하고 디렉터리는 남는다.
     fs.delete(dir)?;
     Ok(true)
@@ -646,6 +685,7 @@ mod tests {
 
     const ID: &str = "0123456789abcdef0123456789abcdef";
     const DENY: &str = DENY_LIST_FILE;
+    const DIAG: &str = DIAGNOSTIC_FILE;
 
     /// plan §2-29 b 실측(2026-12-09): exFAT F:에서 FileAttributeTagInfo가 87로 실패해 합성 폴더를 만들지 못하고 빈 상위도
     /// 남았다. 87일 때만 FileBasicInfo 속성으로 판단하며(reparse 비트는 그대로 거부), 다른 오류는 그대로 실패다.
@@ -771,6 +811,9 @@ mod tests {
             let path = format!(r"{parent}\{name}");
             match self.nodes.get(&path) {
                 Some(n) if !n.busy && n.dir == dir => Ok(path),
+                Some(n) if n.busy => {
+                    Err(io::Error::from_raw_os_error(ERROR_SHARING_VIOLATION as i32))
+                }
                 _ => Err(io::ErrorKind::PermissionDenied.into()),
             }
         }
@@ -816,16 +859,32 @@ mod tests {
         assert!(held(exists(), false).is_err());
     }
 
-    /// 모두 만족하면 파일을 먼저, 그다음 디렉터리를 지우고 보고한다. 목록 파일 이름은 대소문자를 무시한다.
+    fn outcome(removed: &[&str], failed: &[&str]) -> StaleRuns {
+        let owned = |names: &[&str]| names.iter().map(|n| n.to_string()).collect();
+        StaleRuns {
+            removed: owned(removed),
+            failed: owned(failed),
+        }
+    }
+
+    /// 모두 만족하면 파일을 먼저, 그다음 디렉터리를 지우고 보고한다. 파일 이름은 대소문자를 무시한다. S7: the shapes are
+    /// {list file}, {diagnostic} and both, and both go in the order of the owned run's drop (list file, then diagnostic).
     #[test]
     fn a_stale_run_dir_is_removed_file_first_and_reported() {
-        for entry in [DENY, "DENY-LIST.TXT"] {
-            let mut fs = Mock::with(ID, &[entry]);
-            assert_eq!(clean(&mut fs).unwrap(), [ID]);
-            assert_eq!(
-                fs.deleted,
-                [format!(r"runs\{ID}\{entry}"), format!(r"runs\{ID}")]
-            );
+        let shapes: [&[&str]; 5] = [
+            &[DENY],
+            &["DENY-LIST.TXT"],
+            &[DIAG],
+            &["Launcher-Diagnostic.TXT"],
+            &[DIAG, DENY],
+        ];
+        for entries in shapes {
+            let mut fs = Mock::with(ID, entries);
+            assert_eq!(clean(&mut fs).unwrap(), outcome(&[ID], &[]), "{entries:?}");
+            let mut want: Vec<String> = entries.iter().map(|e| format!(r"runs\{ID}\{e}")).collect();
+            want.sort_by_key(|p| !p.to_ascii_lowercase().ends_with("deny-list.txt"));
+            want.push(format!(r"runs\{ID}"));
+            assert_eq!(fs.deleted, want, "{entries:?}");
         }
     }
 
@@ -834,40 +893,128 @@ mod tests {
     fn stale_run_dirs_failing_any_condition_are_kept() {
         let upper = ID.to_ascii_uppercase();
         let base = || Mock::with(ID, &[DENY]);
+        let diag = || Mock::with(ID, &[DIAG]);
+        let both = || Mock::with(ID, &[DENY, DIAG]);
+        // The last column: the candidate could not be opened or read, so it is listed as failed, not silently dropped.
         let cases = [
-            ("RUN_ID case", Mock::with(&upper, &[DENY])),
-            ("cleanup latch", Mock::with("cleanup-uncertain", &[DENY])),
+            ("RUN_ID case", Mock::with(&upper, &[DENY]), false),
+            (
+                "cleanup latch",
+                Mock::with("cleanup-uncertain", &[DENY]),
+                false,
+            ),
             (
                 "sample latch",
                 Mock::with("cleanup-uncertain.lf-ctl-1", &[DENY]),
+                false,
             ),
-            ("other name", Mock::with("not-a-run", &[DENY])),
-            ("dir in use", base().edit("", |n| n.busy = true)),
-            ("file in use", base().edit(DENY, |n| n.busy = true)),
-            ("hidden entry", Mock::with(ID, &[DENY, "desktop.ini"])),
-            ("empty", Mock::with(ID, &[])),
-            ("other name", Mock::with(ID, &["other.txt"])),
-            ("list is a dir", base().edit(DENY, |n| n.dir = true)),
-            ("dir ACE", base().edit("", |n| n.facts.app_ace = true)),
-            ("file ACE", base().edit(DENY, |n| n.facts.app_ace = true)),
-            ("dir reparse", base().edit("", |n| n.reparse = true)),
-            ("file reparse", base().edit(DENY, |n| n.reparse = true)),
-            ("two links", base().edit(DENY, |n| n.facts.links = 2)),
+            ("other name", Mock::with("not-a-run", &[DENY]), false),
+            ("dir in use", base().edit("", |n| n.busy = true), false),
+            ("file in use", base().edit(DENY, |n| n.busy = true), true),
+            (
+                "diagnostic dir in use",
+                diag().edit("", |n| n.busy = true),
+                false,
+            ),
+            (
+                "diagnostic in use",
+                diag().edit(DIAG, |n| n.busy = true),
+                true,
+            ),
+            (
+                "second file in use",
+                both().edit(DIAG, |n| n.busy = true),
+                true,
+            ),
+            (
+                "hidden entry",
+                Mock::with(ID, &[DENY, "desktop.ini"]),
+                false,
+            ),
+            (
+                "hidden entry beside the diagnostic",
+                Mock::with(ID, &[DIAG, "desktop.ini"]),
+                false,
+            ),
+            (
+                "third entry",
+                Mock::with(ID, &[DENY, DIAG, "desktop.ini"]),
+                false,
+            ),
+            ("empty", Mock::with(ID, &[]), false),
+            ("other name", Mock::with(ID, &["other.txt"]), false),
+            ("list is a dir", base().edit(DENY, |n| n.dir = true), true),
+            (
+                "diagnostic is a dir",
+                diag().edit(DIAG, |n| n.dir = true),
+                true,
+            ),
+            (
+                "dir ACE",
+                base().edit("", |n| n.facts.app_ace = true),
+                false,
+            ),
+            (
+                "file ACE",
+                base().edit(DENY, |n| n.facts.app_ace = true),
+                false,
+            ),
+            (
+                "diagnostic ACE",
+                both().edit(DIAG, |n| n.facts.app_ace = true),
+                false,
+            ),
+            ("dir reparse", base().edit("", |n| n.reparse = true), false),
+            (
+                "file reparse",
+                base().edit(DENY, |n| n.reparse = true),
+                false,
+            ),
+            (
+                "diagnostic reparse",
+                both().edit(DIAG, |n| n.reparse = true),
+                false,
+            ),
+            ("two links", base().edit(DENY, |n| n.facts.links = 2), false),
+            (
+                "diagnostic two links",
+                both().edit(DIAG, |n| n.facts.links = 2),
+                false,
+            ),
             (
                 "file stream",
                 base().edit(DENY, |n| n.facts.named_streams = true),
+                false,
+            ),
+            (
+                "diagnostic stream",
+                diag().edit(DIAG, |n| n.facts.named_streams = true),
+                false,
             ),
             (
                 "dir stream",
                 base().edit("", |n| n.facts.named_streams = true),
+                false,
             ),
             (
                 "other owner",
                 base().edit(DENY, |n| n.facts.owner_is_host = false),
+                false,
+            ),
+            (
+                "diagnostic other owner",
+                both().edit(DIAG, |n| n.facts.owner_is_host = false),
+                false,
             ),
         ];
-        for (why, mut fs) in cases {
-            assert!(clean(&mut fs).unwrap().is_empty(), "{why}");
+        for (why, mut fs, failed) in cases {
+            let want = if failed {
+                outcome(&[], &[ID])
+            } else {
+                StaleRuns::default()
+            };
+            assert_eq!(clean(&mut fs).unwrap(), want, "{why}");
+            // Every check runs before the first deletion, so a refused second file leaves the first one too.
             assert!(fs.deleted.is_empty(), "{why}");
             assert!(fs.nodes.contains_key(&fs.run), "{why}");
         }
@@ -913,13 +1060,95 @@ mod tests {
         assert!(fs.deleted.is_empty());
     }
 
-    /// 확인 뒤 생긴 파일이 있으면 비어 있지 않아 디렉터리 삭제가 실패하고 디렉터리가 남으며 보고하지 않는다. 재귀하지 않는다.
+    /// A file created after the checks makes the directory deletion fail: the directory stays, is listed as failed and is not
+    /// reported as removed. Nothing recurses.
     #[test]
     fn a_file_created_after_the_checks_keeps_the_directory() {
         let mut fs = Mock::with(ID, &[DENY]);
         fs.late = Some("late.txt".to_owned());
-        assert!(clean(&mut fs).unwrap().is_empty());
+        assert_eq!(clean(&mut fs).unwrap(), outcome(&[], &[ID]));
         assert_eq!(fs.deleted, [format!(r"runs\{ID}\{DENY}")]);
         assert_eq!(fs.nodes[&fs.run].entries, ["late.txt"]);
+    }
+
+    /// A directory of its own under the temp directory (never the state root), removed with its content at the end.
+    struct Scratch(std::path::PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            let id = crate::windows::new_run_id().expect("run id");
+            let path = std::env::temp_dir().join(format!("codemode-runs-test-{}", id.as_str()));
+            std::fs::create_dir_all(path.join("runs")).expect("scratch");
+            Self(path)
+        }
+
+        fn runs(&self) -> std::path::PathBuf {
+            self.0.join("runs")
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn real_fs() -> NtRuns {
+        // SAFETY: the current process pseudo handle needs no closing.
+        let user = crate::windows::process::token_facts(unsafe { GetCurrentProcess() })
+            .expect("token")
+            .user;
+        NtRuns { user }
+    }
+
+    /// The real handle-based cleanup on a test directory: the three stale shapes are removed with the files the drop sequence
+    /// leaves; anything else is kept; a directory held by a live Host or a file held open is listed as failed.
+    #[test]
+    fn the_real_cleanup_removes_the_three_shapes_and_lists_what_it_cannot() {
+        use std::fs;
+        use std::os::windows::fs::OpenOptionsExt;
+        let scratch = Scratch::new();
+        let runs = scratch.runs();
+        let id = |n: u8| format!("{n:032x}");
+        let make = |n: u8, files: &[&str]| {
+            let dir = runs.join(id(n));
+            fs::create_dir(&dir).unwrap();
+            for file in files {
+                fs::write(dir.join(file), b"x\n").unwrap();
+            }
+            dir
+        };
+        for (n, files) in [(1, &[DENY][..]), (2, &[DIAG]), (3, &[DENY, DIAG])] {
+            make(n, files);
+        }
+        let other = make(4, &[DENY, "other.txt"]);
+        let empty = make(5, &[]);
+        let handle = open_dir_path(&runs).unwrap();
+        let mut fs_ = real_fs();
+        let done = clean_in(&mut fs_, &handle).unwrap();
+        assert_eq!(done, outcome(&[&id(1), &id(2), &id(3)], &[]));
+        assert!(other.join(DENY).exists() && other.join("other.txt").exists());
+        assert!(empty.exists());
+        for n in 1..=3 {
+            assert!(!runs.join(id(n)).exists(), "{n}");
+        }
+
+        // A live Host holds its run directory handle; a file held open without delete sharing cannot be opened.
+        let held = create_synthetic_dir(&runs, &RunId::parse(&id(6)).unwrap()).unwrap();
+        fs::write(runs.join(id(6)).join(DENY), b"x\n").unwrap();
+        let busy = make(7, &[DIAG]);
+        let hold = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(busy.join(DIAG))
+            .unwrap();
+        let done = clean_in(&mut fs_, &handle).unwrap();
+        // The held directory is in use, not stale: neither removed nor failed.
+        assert_eq!(done, outcome(&[], &[&id(7)]));
+        assert!(runs.join(id(6)).join(DENY).exists() && busy.join(DIAG).exists());
+        drop((held, hold));
+        let done = clean_in(&mut fs_, &handle).unwrap();
+        assert_eq!(done, outcome(&[&id(6), &id(7)], &[]));
+        drop(handle);
     }
 }

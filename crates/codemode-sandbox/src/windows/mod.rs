@@ -34,8 +34,8 @@ pub use process::{
     process_parents, process_state, stop_recorded,
 };
 pub use runs::{
-    RunDir, clean_stale_runs, clean_stale_synthetic, create_run_dir, create_synthetic_dir,
-    remove_dir_if_empty,
+    RunDir, StaleRuns, clean_stale_runs, clean_stale_synthetic, create_run_dir,
+    create_synthetic_dir, remove_dir_if_empty,
 };
 pub use volumes::{
     SyntheticParent, TEMP_LABEL, VolumeFacts, short_path, synthetic_parents_now, volume_device,
@@ -485,13 +485,21 @@ pub struct WindowsWorker {
 /// 뒤(회수·생성 실패)에 drop한다.
 struct ListFile {
     path: Option<PathBuf>,
+    /// The launcher's diagnostic file; set under the product policy only, because the conformance harness collects it
+    /// first.
+    diagnostic: Option<PathBuf>,
     run_dir: Option<RunDir>,
 }
 
 impl ListFile {
-    fn new(run_id: &RunId, run_dir: Option<RunDir>) -> Self {
+    fn new(run_id: &RunId, run_dir: Option<RunDir>, product: bool) -> Self {
+        let diagnostic = state_root()
+            .ok()
+            .filter(|_| product)
+            .map(|root| launcher::diagnostic_path(&root, run_id));
         Self {
             path: policy::deny_list_path(run_id).ok(),
+            diagnostic,
             run_dir,
         }
     }
@@ -502,11 +510,33 @@ impl Drop for ListFile {
         let Some(path) = &self.path else {
             return;
         };
-        let _ = std::fs::remove_file(path);
-        if let Some(dir) = self.run_dir.take() {
-            let _ = dir.remove();
+        if reclaim_run_dir(path, self.diagnostic.as_deref(), self.run_dir.take()) {
+            // A failed write changes nothing (as `emit_stage`).
+            let _ = io::stderr().write_all(DIAGNOSTIC_LEFT_LINE.as_bytes());
         }
     }
+}
+
+/// The one fixed stderr line when the owned run could not delete the launcher's diagnostic file: no path, run ID, SID or
+/// OS message. The run directory then stays and `doctor` counts it.
+const DIAGNOSTIC_LEFT_LINE: &str = "codemode-diagnostic launcher-diagnostic-not-removed\n";
+
+/// The drop sequence of [`ListFile`]: the list file, then (product policy) the diagnostic file, then the run directory
+/// through the handle that created it (it fails while anything is left). True when the diagnostic file exists and could not be
+/// deleted; one that is not there is the usual case.
+fn reclaim_run_dir(
+    list: &std::path::Path,
+    diagnostic: Option<&std::path::Path>,
+    run_dir: Option<RunDir>,
+) -> bool {
+    let _ = std::fs::remove_file(list);
+    let left = diagnostic.is_some_and(
+        |file| matches!(std::fs::remove_file(file), Err(e) if e.kind() != io::ErrorKind::NotFound),
+    );
+    if let Some(dir) = run_dir {
+        let _ = dir.remove();
+    }
+    left
 }
 
 /// 실행 뒤 회수 전에 Host가 직접 읽은 Job 지표. None은 관측 실패다.
@@ -916,7 +946,7 @@ impl Backend for WindowsBackend {
         let Ok((list_sha256, run_dir)) = written else {
             return Err(Fault::NotEnforceable);
         };
-        let list_file = ListFile::new(run_id, run_dir);
+        let list_file = ListFile::new(run_id, run_dir, policy.fixture().is_none());
         // spec §6 (4): 생성 전 AppContainer 하위 키 이름을 읽어 둔다(읽기만 한다).
         let keys_before = app_container_keys().ok();
         // 실패하면 외부 Job을 끝내고 비었는지 기다린다. 핸들 drop의 kill-on-close가 마지막 방어다.
@@ -1823,6 +1853,67 @@ fn wire_bytes(frame: &[u8]) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fresh directory of its own under the temp directory (never the state root), removed with its content at the end.
+    struct Scratch(PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// S7: the owned run's drop sequence on a test directory with a real run directory handle. The product policy also
+    /// removes the launcher's diagnostic file before the directory; conformance leaves it (and so the directory) to its
+    /// harness; a diagnostic that cannot be deleted is reported and the directory stays.
+    #[test]
+    fn the_owned_run_drop_removes_the_diagnostic_under_the_product_policy_only() {
+        use std::fs;
+        use std::os::windows::fs::OpenOptionsExt;
+        let id = new_run_id().unwrap();
+        let scratch =
+            Scratch(std::env::temp_dir().join(format!("codemode-reclaim-{}", id.as_str())));
+        fs::create_dir_all(&scratch.0).unwrap();
+        let run = scratch.0.join(id.as_str());
+        let (list, diag) = (
+            run.join("deny-list.txt"),
+            run.join("launcher-diagnostic.txt"),
+        );
+        let make = |with_diag: bool| {
+            let held = runs::create_synthetic_dir(&scratch.0, &id).unwrap();
+            fs::write(&list, b"x\n").unwrap();
+            if with_diag {
+                fs::write(&diag, b"x\n").unwrap();
+            }
+            held
+        };
+
+        // Product, the launcher failed and left its diagnostic: both files and the directory go.
+        assert!(!reclaim_run_dir(&list, Some(&diag), Some(make(true))));
+        assert!(!run.exists());
+        // Product, the usual run without a diagnostic: nothing to report.
+        assert!(!reclaim_run_dir(&list, Some(&diag), Some(make(false))));
+        assert!(!run.exists());
+        // Conformance: the harness collects the diagnostic, so it stays and the directory fails to go.
+        assert!(!reclaim_run_dir(&list, None, Some(make(true))));
+        assert!(diag.exists() && run.exists() && !list.exists());
+        fs::remove_file(&diag).unwrap();
+        fs::remove_dir(&run).unwrap();
+        // Product, a diagnostic that cannot be deleted (held open without delete sharing): reported, directory kept.
+        let held = make(true);
+        let hold = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x3)
+            .open(&diag)
+            .unwrap();
+        assert!(reclaim_run_dir(&list, Some(&diag), Some(held)));
+        assert!(diag.exists() && run.exists() && !list.exists());
+        drop(hold);
+        // The line is fixed: no path, run ID, SID or OS message.
+        assert!(DIAGNOSTIC_LEFT_LINE.ends_with('\n'));
+        assert!(!DIAGNOSTIC_LEFT_LINE.contains(['\\', ':', '=']));
+        assert!(!DIAGNOSTIC_LEFT_LINE.contains("S-1-"));
+    }
 
     /// plan §2-23 g: Worker 종료 시각은 launcher 종료+250 ms까지(경계 포함)만 창 안이다. 먼저 끝난 Worker도 창 안이다.
     #[test]

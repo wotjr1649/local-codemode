@@ -29,9 +29,9 @@ use codemode_sandbox::windows::launcher::{JobChild, spawn_in_job};
 use codemode_sandbox::windows::{
     APP_WRITABLE_DIRS, GRANTED_CANARY, HandleEntry, IpcCanary, JUNCTION, LONG_GRANTED_CANARY,
     PROTECTED_CANARY, ProbeFacts, ReadyChecks, ReapDetail, RegistryCanary, RunDir,
-    SHARED_ACL_CANARY, STAGES, StageEvent, SubtreeScan, SyntheticParent, TEMP_LABEL, TokenDetail,
-    UncCanary, VOLUME_JUNCTION, VolumeFacts, WindowsBackend, WindowsWorker, WorkerOutput,
-    app_container_moniker, app_container_names, available_commit, clean_stale_runs,
+    SHARED_ACL_CANARY, STAGES, StageEvent, StaleRuns, SubtreeScan, SyntheticParent, TEMP_LABEL,
+    TokenDetail, UncCanary, VOLUME_JUNCTION, VolumeFacts, WindowsBackend, WindowsWorker,
+    WorkerOutput, app_container_moniker, app_container_names, available_commit, clean_stale_runs,
     clean_stale_synthetic, container_aces, create_app_writable_dir, create_granted_canary,
     create_junction, create_protected_canary, create_run_dir, create_shared_acl_canary,
     create_synthetic_dir, create_volume_junction, dacl_entries, new_run_id, observe_process,
@@ -389,8 +389,8 @@ pub fn run(case: &str, manifest: &str) -> ExitCode {
     let sample_host = case.id == "lifecycle-fault-host";
     let admit = || admitted(io::stdin(), HARNESS_CAP);
     match host_start(sample_host, admit, clean_runs, orphans) {
-        Ok(removed) => {
-            let _ = STALE_RUNS.set(removed);
+        Ok(stale) => {
+            let _ = STALE_RUNS.set(stale);
         }
         Err(rest) => return emit(report(case, covers, "blocked", rest), 3),
     }
@@ -542,31 +542,38 @@ fn signal_mark(mut run: Json, signalled: bool) -> Json {
 /// 콘솔 제어 신호 뒤 돌지 않은 fixture의 사유.
 const SIGNAL_ITEM: &str = "console control signal: no new worker after the signal";
 
+/// Report members as (name, value) pairs.
+type ReportFields = Vec<(&'static str, Json)>;
+
 /// plan §2-24: 잠금 확인 뒤의 Host 시작 순서. lifecycle-fault-host는 go를 받은 뒤에만 정리하고, 정리는 orphans()와
 /// 어떤 Worker보다 먼저다. 정리가 실패하면(`<root>\runs` reparse·열거 실패) orphans()를 보지 않고 blocked다. Ok는 지운
-/// RUN_ID 목록, Err는 blocked 보고의 나머지 항목이다.
+/// RUN_ID 목록과 지우지 못한 이름 목록(S7)이고, Err는 blocked 보고의 나머지 항목이다.
 fn host_start(
     sample_host: bool,
     admit: impl FnOnce() -> bool,
-    clean: impl FnOnce() -> io::Result<Vec<String>>,
+    clean: impl FnOnce() -> io::Result<StaleRuns>,
     orphans: impl FnOnce() -> io::Result<Vec<(&'static str, String)>>,
-) -> Result<Json, Vec<(&'static str, Json)>> {
+) -> Result<ReportFields, ReportFields> {
     if sample_host && !admit() {
         return Err(vec![("admission", text("not admitted"))]);
     }
-    let removed = match clean() {
-        Ok(ids) => Json::Array(ids.into_iter().map(text).collect()),
+    let names = |names: Vec<String>| Json::Array(names.into_iter().map(text).collect());
+    let mut stale = match clean() {
+        Ok(stale) => vec![
+            ("stale_runs_removed", names(stale.removed)),
+            ("stale_runs_failed", names(stale.failed)),
+        ],
         Err(e) => {
             let error = obj(vec![("error", text(redact_io(&e)))]);
             return Err(vec![("stale_runs_removed", error)]);
         }
     };
     match orphans() {
-        Ok(found) if found.is_empty() => Ok(removed),
-        found => Err(vec![
-            ("stale_runs_removed", removed),
-            ("orphans", orphans_json(found)),
-        ]),
+        Ok(found) if found.is_empty() => Ok(stale),
+        found => {
+            stale.push(("orphans", orphans_json(found)));
+            Err(stale)
+        }
     }
 }
 
@@ -590,8 +597,9 @@ fn admitted(mut input: impl Read + Send + 'static, cap: Duration) -> bool {
 
 /// 이 프로세스가 lifecycle-fault-host로 돌면 회수 잠금은 표본 잠금 `cleanup-uncertain.lf-<RUN_ID>`다(plan §2-22 a).
 static SAMPLE_HOST: AtomicBool = AtomicBool::new(false);
-/// 이 Host가 시작 때 지운 죽은 Host의 RUN_ID(plan §2-24). 이후 모든 보고서에 남긴다.
-static STALE_RUNS: OnceLock<Json> = OnceLock::new();
+/// The start cleanup's report fields: the dead Hosts' RUN_IDs this Host removed (plan §2-24) and the names it could not
+/// remove (S7). Every later report carries them.
+static STALE_RUNS: OnceLock<Vec<(&'static str, Json)>> = OnceLock::new();
 /// 회수 잠금 쓰기가 한 번이라도 실패했다. 보고서는 CleanupFailed로 0이 아닌 종료를 한다.
 static LATCH_FAILED: AtomicBool = AtomicBool::new(false);
 
@@ -675,11 +683,9 @@ fn invalid(case: &str, reason: &str) -> Json {
     obj(pairs)
 }
 
-/// 시작 때 정리를 했으면 지운 RUN_ID 항목.
-fn stale_runs() -> Option<(&'static str, Json)> {
-    STALE_RUNS
-        .get()
-        .map(|removed| ("stale_runs_removed", removed.clone()))
+/// 시작 때 정리를 했으면 지운 RUN_ID 항목과 지우지 못한 이름 항목.
+fn stale_runs() -> Vec<(&'static str, Json)> {
+    STALE_RUNS.get().cloned().unwrap_or_default()
 }
 
 fn report(case: &Case, covers: Json, verdict: &str, rest: Vec<(&str, Json)>) -> Json {
@@ -4482,16 +4488,16 @@ fn orphans() -> io::Result<Vec<(&'static str, String)>> {
 
 /// plan §2-24·§2-29 b: 죽은 Host가 남긴 실행 디렉터리와 다른 볼륨의 빈 합성 폴더를 정리한다. 합성 폴더는
 /// `보고 이름\local-codemode-test\RUN_ID`로 적는다(사용자 경로 없음).
-fn clean_runs() -> io::Result<Vec<String>> {
-    let mut removed = clean_stale_runs()?;
+fn clean_runs() -> io::Result<StaleRuns> {
+    let mut stale = clean_stale_runs()?;
     let parents = synthetic_parents_now()?;
     let paths: Vec<&Path> = parents.iter().map(|p| p.parent.as_path()).collect();
-    removed.extend(
+    stale.removed.extend(
         clean_stale_synthetic(&paths)?
             .into_iter()
             .map(|(i, id)| format!(r"{}\{SYNTHETIC_DIR}\{id}", parents[i].label)),
     );
-    Ok(removed)
+    Ok(stale)
 }
 
 /// 고아 종류(plan §2-22 a, §2-24): 시작 때 정리가 남긴 실행 디렉터리(`run_dir`, 정리 대상이 아니었거나 조건을 못 맞췄거나
@@ -5883,11 +5889,12 @@ const SAMPLE_PIPES: [bool; 3] = [true; 3];
 /// 표본 Host stdout에서 남기는 앞부분(plan §2-28). 넘는 부분도 EOF까지 읽어 버린다.
 const HOST_OUTPUT_KEEP: usize = 256 * 1024;
 /// host_summary로 복사하는 자식 Host 보고서 필드(plan §2-28). refusal은 code·stage만 복사한다.
-const SUMMARY_FIELDS: [&str; 6] = [
+const SUMMARY_FIELDS: [&str; 7] = [
     "verdict",
     "refusal",
     "admission",
     "stale_runs_removed",
+    "stale_runs_failed",
     "orphans",
     "cleanup_latch",
 ];
@@ -7976,12 +7983,12 @@ mod tests {
     /// 출력이 없거나 파싱되지 않으면 null과 사유다.
     #[test]
     fn host_summary_copies_only_the_allowed_report_fields() {
-        let report = br#"{"case":"lifecycle-fault-host","gates":["G"],"verdict":"blocked","note":"n","probe":{"k":1},"refusal":{"code":"CleanupFailed","stage":"probed","message":"m"},"admission":"not admitted","stale_runs_removed":["a"],"orphans":[{"kind":"run"}],"cleanup_latch":["x"],"limitations":[]}
+        let report = br#"{"case":"lifecycle-fault-host","gates":["G"],"verdict":"blocked","note":"n","probe":{"k":1},"refusal":{"code":"CleanupFailed","stage":"probed","message":"m"},"admission":"not admitted","stale_runs_removed":["a"],"stale_runs_failed":["b"],"orphans":[{"kind":"run"}],"cleanup_latch":["x"],"limitations":[]}
 "#;
         let (summary, why) = host_summary(Ok((report.to_vec(), false)));
         assert_eq!(why, None);
         let want = parse(
-            br#"{"verdict":"blocked","refusal":{"code":"CleanupFailed","stage":"probed"},"admission":"not admitted","stale_runs_removed":["a"],"orphans":[{"kind":"run"}],"cleanup_latch":["x"]}"#,
+            br#"{"verdict":"blocked","refusal":{"code":"CleanupFailed","stage":"probed"},"admission":"not admitted","stale_runs_removed":["a"],"stale_runs_failed":["b"],"orphans":[{"kind":"run"}],"cleanup_latch":["x"]}"#,
         )
         .unwrap();
         assert_eq!(summary, want);
@@ -8218,7 +8225,7 @@ mod tests {
     fn host_start_cleans_after_go_and_before_orphans() {
         use std::cell::RefCell;
         let calls = RefCell::new(Vec::new());
-        let clean = |result: io::Result<Vec<String>>| {
+        let clean = |result: io::Result<StaleRuns>| {
             let calls = &calls;
             move || {
                 calls.borrow_mut().push("clean");
@@ -8234,19 +8241,24 @@ mod tests {
         };
         let id = "0123456789abcdef0123456789abcdef".to_owned();
         // go가 아니면 아무것도 지우지 않고 blocked다.
-        let refused = host_start(true, || false, clean(Ok(vec![id.clone()])), orphans(vec![]));
+        let removed = || StaleRuns {
+            removed: vec![id.clone()],
+            failed: vec![],
+        };
+        let refused = host_start(true, || false, clean(Ok(removed())), orphans(vec![]));
         assert_eq!(refused, Err(vec![("admission", text("not admitted"))]));
         assert!(calls.borrow().is_empty());
         // go 뒤(또는 표본 Host가 아니면) 정리 → orphans() 순서이고 지운 RUN_ID를 돌려준다.
         for sample in [true, false] {
             calls.borrow_mut().clear();
-            let started = host_start(
-                sample,
-                || true,
-                clean(Ok(vec![id.clone()])),
-                orphans(vec![]),
+            let started = host_start(sample, || true, clean(Ok(removed())), orphans(vec![]));
+            assert_eq!(
+                started,
+                Ok(vec![
+                    ("stale_runs_removed", Json::Array(vec![text(id.clone())])),
+                    ("stale_runs_failed", Json::Array(vec![])),
+                ])
             );
-            assert_eq!(started, Ok(Json::Array(vec![text(id.clone())])));
             assert_eq!(*calls.borrow(), ["clean", "orphans"]);
         }
         calls.borrow_mut().clear();
@@ -8258,15 +8270,24 @@ mod tests {
         );
         assert!(failed.is_err_and(|rest| rest[0].0 == "stale_runs_removed"));
         assert_eq!(*calls.borrow(), ["clean"]);
+        // S7: the names it could not remove are reported beside the removed ones, and the orphan blocks.
+        let unremoved = StaleRuns {
+            removed: vec![],
+            failed: vec![id.clone()],
+        };
         let left = host_start(
             false,
             || true,
-            clean(Ok(vec![])),
+            clean(Ok(unremoved)),
             orphans(vec![("run_dir", id.clone())]),
         );
         let rest = left.expect_err("blocked");
         assert_eq!(rest[0], ("stale_runs_removed", Json::Array(vec![])));
-        assert_eq!(rest[1].0, "orphans");
+        assert_eq!(
+            rest[1],
+            ("stale_runs_failed", Json::Array(vec![text(id.clone())]))
+        );
+        assert_eq!(rest[2].0, "orphans");
     }
 
     /// plan §2-22 f: 증거 요약에는 pipe 수와 가린 정렬 목록 해시만 있고 pipe 이름·키 경로는 없다.
