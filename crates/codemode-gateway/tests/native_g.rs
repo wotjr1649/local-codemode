@@ -34,7 +34,7 @@ const MAIN_LOCK: &str = "cleanup-uncertain";
 
 /// The state root of an install (the parent of its `bin` directory): `settings.json`, `records\` and `runs\` are here.
 fn state_dir(install: &Install) -> PathBuf {
-    state_root(&install.bin)
+    state_root(&install.bin).unwrap()
 }
 
 /// A Release executable Cargo built, at the repository's own target directory.

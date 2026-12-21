@@ -68,7 +68,7 @@ fn key_source() -> Option<OsString> {
 
 fn serve(host: Option<Host>) -> Result<Finish, Refusal> {
     let install = install_dir_from_current_exe()?;
-    let root = state_root(&install);
+    let root = state_root(&install)?;
     if let Some(expected) = start::expected_version(&root)
         && expected != env!("CARGO_PKG_VERSION")
     {
@@ -163,7 +163,7 @@ async fn console() {
 fn doctor(host: Option<Host>) -> Result<Finish, Refusal> {
     let name = start::label(host);
     let install = install_dir_from_current_exe();
-    let root = install.as_deref().map(state_root).map_err(|e| *e);
+    let root = install.as_deref().map_err(|e| *e).and_then(state_root);
     let settings = root
         .as_deref()
         .map_err(|e| Refusal::from(*e))

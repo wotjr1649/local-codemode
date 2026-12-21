@@ -24,7 +24,7 @@ pub type Finish = (i32, Option<String>, Option<Instant>);
 /// `setup` for the running executable's own install directory.
 pub fn run() -> Result<Finish, Refusal> {
     let install = install_dir_from_current_exe()?;
-    let root = state_root(&install);
+    let root = state_root(&install)?;
     setup(&install, &root, doctor::CORE_DOCTOR_TIMEOUT)
 }
 

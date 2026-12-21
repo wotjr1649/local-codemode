@@ -170,35 +170,104 @@ pub fn install_dir() -> Result<PathBuf, &'static str> {
     install_dir_of(&exe)
 }
 
-fn install_dir_of(exe: &std::path::Path) -> Result<PathBuf, &'static str> {
-    let canonical = std::fs::canonicalize(exe).map_err(|_| "image path cannot be canonicalized")?;
+/// The canonical form of an existing path, with the verbatim prefix of a drive path dropped.
+fn canonical(path: &std::path::Path) -> Option<PathBuf> {
+    let canonical = std::fs::canonicalize(path).ok()?;
     // std returns the verbatim form; drop the prefix for a drive path so later joins stay plain.
-    let plain = match canonical.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
-        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
-        _ => canonical,
-    };
-    plain
+    Some(
+        match canonical.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+            Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+            _ => canonical,
+        },
+    )
+}
+
+fn install_dir_of(exe: &std::path::Path) -> Result<PathBuf, &'static str> {
+    canonical(exe)
+        .ok_or("image path cannot be canonicalized")?
         .parent()
         .map(std::path::Path::to_path_buf)
         .ok_or("image has no directory")
 }
 
-/// The state root (K1): the parent of the install directory when its final name is `bin` (ASCII case-insensitive),
-/// else the install directory itself. A pure function of the path.
-fn state_root_of(install: &std::path::Path) -> PathBuf {
-    let bin = install
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.eq_ignore_ascii_case("bin"));
-    match install.parent() {
+/// The two Known Folders the state root rule reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Folder {
+    LocalAppData,
+    Profile,
+}
+
+const KNOWN_FOLDER_UNAVAILABLE: &str = "known folder unavailable";
+
+/// The state root (K1). An install directory named as a version `X.Y.Z` directly in
+/// `<LocalAppData>\local-codemode\bin` has the state root `<Profile>\.local-codemode`, both Known Folders and never
+/// the environment; a Known Folder that cannot be read there refuses. Any other install directory keeps the path rule:
+/// its parent when its final name is `bin` (ASCII case-insensitive), else the directory itself.
+fn state_root_of(
+    install: &std::path::Path,
+    folder: impl Fn(Folder) -> Option<PathBuf>,
+) -> Result<PathBuf, &'static str> {
+    let name = install.file_name().and_then(|n| n.to_str());
+    if name.is_some_and(is_version) {
+        let la = folder(Folder::LocalAppData).ok_or(KNOWN_FOLDER_UNAVAILABLE)?;
+        let bin = canonical(&la.join("local-codemode").join("bin"));
+        let parent = install.parent().and_then(std::path::Path::to_str);
+        if let (Some(bin), Some(parent)) =
+            (bin.as_deref().and_then(std::path::Path::to_str), parent)
+            && bin.eq_ignore_ascii_case(parent)
+        {
+            let profile = folder(Folder::Profile).ok_or(KNOWN_FOLDER_UNAVAILABLE)?;
+            return Ok(profile.join(".local-codemode"));
+        }
+    }
+    let bin = name.is_some_and(|n| n.eq_ignore_ascii_case("bin"));
+    Ok(match install.parent() {
         Some(parent) if bin => parent.to_path_buf(),
         _ => install.to_path_buf(),
+    })
+}
+
+/// A version `X.Y.Z`: three decimal parts, none with a leading zero except `0` itself.
+fn is_version(name: &str) -> bool {
+    let parts: Vec<&str> = name.split('.').collect();
+    parts.len() == 3
+        && parts.iter().all(|p| {
+            !p.is_empty()
+                && p.bytes().all(|b| b.is_ascii_digit())
+                && (p.len() == 1 || !p.starts_with('0'))
+        })
+}
+
+/// A Known Folder path from `SHGetKnownFolderPath` with default flags and no token; None when it cannot be read.
+fn known_folder(folder: Folder) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::{
+        FOLDERID_LocalAppData, FOLDERID_Profile, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
+    };
+    let id = match folder {
+        Folder::LocalAppData => &FOLDERID_LocalAppData,
+        Folder::Profile => &FOLDERID_Profile,
+    };
+    // SAFETY: the returned string is read up to its terminator only on success, and freed once with CoTaskMemFree
+    // whether the call succeeded or not, as the API requires.
+    unsafe {
+        let mut p = std::ptr::null_mut();
+        let hr = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT as u32, std::ptr::null_mut(), &mut p);
+        let path = (hr >= 0 && !p.is_null()).then(|| {
+            let n = (0..).take_while(|&i| *p.add(i) != 0).count();
+            PathBuf::from(std::ffi::OsString::from_wide(std::slice::from_raw_parts(
+                p, n,
+            )))
+        });
+        CoTaskMemFree(p as *const _);
+        path
     }
 }
 
 /// The state root of the running image: run directories, locks and other state live below it (K2).
 pub fn state_root() -> Result<PathBuf, &'static str> {
-    install_dir().map(|dir| state_root_of(&dir))
+    state_root_of(&install_dir()?, known_folder)
 }
 
 /// 감독 대기 간격. 출력 예산 위반 표시를 이 간격으로 확인한다.
@@ -1933,13 +2002,63 @@ mod tests {
             (r"C:\t\bin\bin", r"C:\t\bin"),
             (r"C:\t\other", r"C:\t\other"),
         ] {
-            let root_of = state_root_of(std::path::Path::new(install));
+            let root_of = state_root_of(std::path::Path::new(install), known_folder).unwrap();
             assert_eq!(root_of, std::path::Path::new(root), "{install}");
         }
         // The running test image is a real file: its install directory is its canonical parent without the verbatim prefix.
         let dir = install_dir().unwrap();
         assert!(dir.is_absolute() && !dir.to_string_lossy().starts_with(r"\\?\"));
-        assert_eq!(state_root().unwrap(), state_root_of(&dir));
+        assert_eq!(
+            state_root().unwrap(),
+            state_root_of(&dir, known_folder).unwrap()
+        );
+    }
+
+    #[test]
+    fn installed_version_directory_uses_the_profile_state_root() {
+        for v in ["0.3.0", "10.20.30", "0.0.0"] {
+            assert!(is_version(v), "{v}");
+        }
+        for v in [
+            "0.3", "0.3.0.1", "01.0.0", "0.03.0", "0.3.a", "0..0", "v0.3.0", "", "current",
+        ] {
+            assert!(!is_version(v), "{v}");
+        }
+        let t = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-roots/sandbox-known-folders");
+        let _ = std::fs::remove_dir_all(&t);
+        let la = t.join("la");
+        let bin = la.join("local-codemode").join("bin");
+        let other = t.join("elsewhere").join("0.3.0");
+        std::fs::create_dir_all(bin.join("0.3.0")).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let bin = canonical(&bin).unwrap();
+        let other = canonical(&other).unwrap();
+        let v = bin.join("0.3.0");
+        let profile = t.join("home");
+        let both = |f: Folder| {
+            Some(if f == Folder::LocalAppData {
+                la.clone()
+            } else {
+                profile.clone()
+            })
+        };
+        let s = profile.join(".local-codemode");
+        assert_eq!(state_root_of(&v, both).unwrap(), s);
+        let upper = PathBuf::from(v.to_str().unwrap().to_ascii_uppercase());
+        assert_eq!(state_root_of(&upper, both).unwrap(), s);
+        assert_eq!(state_root_of(&other, both).unwrap(), other);
+        assert_eq!(
+            state_root_of(&bin.join("current"), both).unwrap(),
+            bin.join("current")
+        );
+        assert_eq!(state_root_of(&v, |_| None), Err(KNOWN_FOLDER_UNAVAILABLE));
+        let no_profile = |f: Folder| (f == Folder::LocalAppData).then(|| la.clone());
+        assert_eq!(state_root_of(&v, no_profile), Err(KNOWN_FOLDER_UNAVAILABLE));
+        assert_eq!(state_root_of(&other, no_profile).unwrap(), other);
+        assert!(known_folder(Folder::LocalAppData).is_some_and(|p| p.is_absolute()));
+        assert!(known_folder(Folder::Profile).is_some_and(|p| p.is_absolute()));
+        std::fs::remove_dir_all(&t).unwrap();
     }
 
     #[test]
