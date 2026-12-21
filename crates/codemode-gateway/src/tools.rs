@@ -722,7 +722,9 @@ mod tests {
                     "server/discover" => vec![json!({"jsonrpc": "2.0", "id": id,
                         "error": {"code": -32601, "message": "Method not found"}})],
                     "initialize" => {
-                        if let Some(gate) = &gate {
+                        if server != "loud"
+                            && let Some(gate) = &gate
+                        {
                             gate.notified().await;
                         }
                         let mut out = vec![reply(json!({"protocolVersion": "2025-11-25",
@@ -738,7 +740,20 @@ mod tests {
                             gate.notified().await;
                         }
                         listed += 1;
-                        lists(listed - 1, &id)
+                        let out = lists(listed - 1, &id);
+                        // `loud` answers its first list, then, once `gate` is released, sends a 600 KiB notification.
+                        if server == "loud" && listed == 1 {
+                            for v in out {
+                                let _ = w.write_all(format!("{v}\n").as_bytes()).await;
+                            }
+                            if let Some(gate) = &gate {
+                                gate.notified().await;
+                            }
+                            vec![json!({"jsonrpc": "2.0", "method": "notifications/message",
+                                "params": {"level": "info", "data": "n".repeat(600 << 10)}})]
+                        } else {
+                            out
+                        }
                     }
                     // `vanish` closes the connection instead of answering; `announce` answers, then changes its tools.
                     "tools/call" if m["params"]["name"] == "vanish" => vec![Value::Null],
@@ -1365,6 +1380,225 @@ mod tests {
         assert!(ds.sweep_asked().await, "a sweep was asked for");
     }
 
+    /// h-first-list S1, S5: with 64 servers and a cold catalog the session's first H list holds every server.
+    #[tokio::test(start_paused = true)]
+    async fn the_first_h_list_holds_64_servers() {
+        let reg = live_registry(64, 0);
+        let seen = Seen::default();
+        let ds = scripted(&reg, echo_lists, |_: &str| None, &seen);
+        let scope = ds.begin(forty_seconds());
+        scope
+            .collect_first(Instant::now() + crate::downstream::FIRST_LIST)
+            .await;
+        let (list, omitted) = h_list(&reg, &H, &scope, true).await.unwrap();
+        let servers: std::collections::HashSet<&str> = list
+            .tools
+            .iter()
+            .map(|t| t.name.split_once(SEPARATOR).unwrap().0)
+            .collect();
+        assert_eq!((servers.len(), omitted.servers.len()), (64, 0));
+        assert_eq!(ds.live(), 0, "every link the list started was stopped");
+    }
+
+    /// h-first-list S1: a step over its own sends fails its own entry; the list goes on and its budget is untouched.
+    #[tokio::test(start_paused = true)]
+    async fn a_first_list_step_over_its_sends_fails_alone() {
+        let reg = registered(&["a", "b"], &[]);
+        let seen = Seen::default();
+        let ds = scripted(
+            &reg,
+            |id: &str| -> Lists {
+                let pages = if id == "a" { 9 } else { 1 };
+                Arc::new(move |n: usize, rid: &Value| {
+                    let next = (n % pages + 1 < pages).then(|| format!("p{}", n % pages + 1));
+                    listed(rid, json!([plain(&format!("t{n}"))]), next.as_deref())
+                })
+            },
+            |_: &str| None,
+            &seen,
+        );
+        let scope = ds.begin(forty_seconds());
+        scope
+            .collect_first(Instant::now() + crate::downstream::FIRST_LIST)
+            .await;
+        assert!(matches!(
+            ds.view("a"),
+            View::Failed("ResourceLimitExceeded")
+        ));
+        assert!(matches!(ds.view("b"), View::Ready(..)));
+        assert_eq!(methods(&seen, "a tools/list"), 8);
+        assert!(!scope.owner().tripped() && scope.sent() == 0);
+    }
+
+    /// h-first-list S1: the list's authority bounds its steps: once the list has ended, no step sends again.
+    #[tokio::test(start_paused = true)]
+    async fn the_first_list_steps_stop_with_their_list() {
+        let reg = registered(&["blocked", "next"], &[]);
+        let seen = Seen::default();
+        let held = Arc::new(Notify::new());
+        let ds = Downstream::new(
+            reg.clone(),
+            H,
+            Arc::new(FakeJob(Ok(()))),
+            Launch::Pipes(Box::new({
+                let seen = seen.clone();
+                let held = held.clone();
+                move |id: &str| {
+                    let list_gate = (id == "blocked").then(|| held.clone());
+                    peer(id, echo_lists(id), None, list_gate, seen.clone())
+                }
+            })),
+        );
+        let scope = ds.begin(forty_seconds());
+        let stop = async {
+            sleep(Duration::from_secs(1)).await;
+            scope.owner().end();
+            held.notify_one();
+        };
+        tokio::join!(
+            scope.collect_first(Instant::now() + crate::downstream::FIRST_LIST),
+            stop
+        );
+        assert_eq!(
+            methods(&seen, "next tools/list"),
+            0,
+            "no step after the list ended"
+        );
+        assert!(!matches!(ds.view("blocked"), View::Ready(..)));
+    }
+
+    /// h-first-list S1, S2: a step waiting for a place starts nothing once its list has lost its authority, even when
+    /// a place frees later (here: grace ends).
+    #[tokio::test(start_paused = true)]
+    async fn a_waiting_first_list_step_starts_nothing_after_its_list_ended() {
+        let reg = live_registry(9, 0);
+        let seen = Seen::default();
+        let ds = scripted(&reg, echo_lists, |_: &str| None, &seen);
+        {
+            let calls = ds.begin(forty_seconds());
+            for i in 0..8 {
+                echo(&calls, &format!("s{i:02}")).await.unwrap();
+            }
+        }
+        // The places' grace ends 5 s into the step's capacity wait, after the list ended at 2 s.
+        sleep(EVICT_GRACE - Duration::from_secs(5)).await;
+        let scope = ds.begin(forty_seconds());
+        let stop = async {
+            sleep(Duration::from_secs(2)).await;
+            scope.owner().end();
+            sleep(CAPACITY_WAIT).await;
+        };
+        tokio::join!(
+            scope.collect_first(Instant::now() + crate::downstream::FIRST_LIST),
+            stop
+        );
+        assert!(!scope.open("s08"), "no start after the list ended");
+        assert!(
+            (0..8).all(|i| scope.open(&format!("s{i:02}"))),
+            "no link stopped"
+        );
+    }
+
+    /// h-first-list S2, S5: with every live place held by `keepAlive` links, the first list waits for a place within
+    /// its bound only, and leaves the rest `Busy` or `pending`.
+    #[tokio::test(start_paused = true)]
+    async fn a_first_list_with_every_place_kept_ends_on_time() {
+        let reg = live_registry(12, 8);
+        let seen = Seen::default();
+        let ds = scripted(&reg, echo_lists, |_: &str| None, &seen);
+        let scope = ds.begin(forty_seconds());
+        let begun = Instant::now();
+        scope
+            .collect_first(begun + crate::downstream::FIRST_LIST)
+            .await;
+        assert!(Instant::now() - begun <= crate::downstream::FIRST_LIST + Duration::from_secs(1));
+        assert_eq!(ds.live(), LIVE_LINKS);
+        assert!(matches!(ds.view("s08"), View::Failed("Busy")));
+        for i in 9..12 {
+            let view = ds.view(&format!("s{i:02}"));
+            assert!(
+                matches!(view, View::Failed("Busy") | View::Pending),
+                "s{i:02}"
+            );
+        }
+    }
+
+    /// h-first-list S3: a link a background step opened is cleaned up by the first list that lists it, and the
+    /// background sweep does not list it again.
+    #[tokio::test(start_paused = true)]
+    async fn the_first_list_cleans_up_a_link_a_sweep_opened() {
+        let reg = live_registry(2, 0);
+        let seen = Seen::default();
+        let ds = scripted(&reg, echo_lists, |_: &str| None, &seen);
+        ds.open_for_collection("s00");
+        let scope = ds.begin(forty_seconds());
+        scope
+            .collect_first(Instant::now() + crate::downstream::FIRST_LIST)
+            .await;
+        assert!(matches!(ds.view("s00"), View::Ready(..)));
+        assert!(!scope.open("s00"), "cleaned up by the list");
+        drop(scope);
+        ds.sweep().await;
+        assert_eq!(methods(&seen, "s00 tools/list"), 1, "listed once");
+    }
+
+    /// h-first-list S1, S5: an earlier step's open link never charges a later step: `loud` (keepAlive) sends 600 KiB
+    /// during `m`'s step, which receives a 600 KiB listing and is `ready`.
+    #[tokio::test(start_paused = true)]
+    async fn an_earlier_step_link_never_charges_a_later_step() {
+        let mut reg = registered(&["loud", "m"], &[]);
+        reg = Registration::from(Registry::new(
+            reg.registry()
+                .servers()
+                .iter()
+                .cloned()
+                .map(|mut s| {
+                    s.keep_alive = s.id == "loud";
+                    s
+                })
+                .collect(),
+        ));
+        let seen = Seen::default();
+        let loud = Arc::new(Notify::new());
+        let held = Arc::new(Notify::new());
+        let ds = Downstream::new(
+            reg.clone(),
+            H,
+            Arc::new(FakeJob(Ok(()))),
+            Launch::Pipes(Box::new({
+                let seen = seen.clone();
+                let (loud, held) = (loud.clone(), held.clone());
+                move |id: &str| {
+                    if id == "loud" {
+                        peer(id, echo_lists(id), Some(loud.clone()), None, seen.clone())
+                    } else {
+                        let big: Lists = Arc::new(|_: usize, rid: &Value| {
+                            listed(
+                                rid,
+                                json!([{"name": "big", "description": "d".repeat(600 << 10),
+                                    "inputSchema": {"type": "object"}}]),
+                                None,
+                            )
+                        });
+                        peer(id, big, None, Some(held.clone()), seen.clone())
+                    }
+                }
+            })),
+        );
+        let scope = ds.begin(forty_seconds());
+        let drive = async {
+            sleep(Duration::from_secs(1)).await;
+            loud.notify_one();
+            sleep(Duration::from_secs(1)).await;
+            held.notify_one();
+        };
+        tokio::join!(
+            scope.collect_first(Instant::now() + crate::downstream::FIRST_LIST),
+            drive
+        );
+        assert!(matches!(ds.view("m"), View::Ready(..)));
+    }
+
     /// server-scale S6: an entry with nothing a Host list could hold changes nothing published.
     #[tokio::test(start_paused = true)]
     async fn an_entry_with_nothing_to_publish_changes_nothing() {
@@ -1721,7 +1955,7 @@ mod tests {
     /// are left to the sweeps and the next list after a sweep holds them. Its links are stopped after its steps, and a
     /// second first-list collection does nothing.
     #[tokio::test(start_paused = true)]
-    async fn the_first_h_list_collects_within_its_budget() {
+    async fn the_first_h_list_collects_every_server_with_step_budgets() {
         let reg = registered(&["a", "b", "c", "d", "e", "f"], &[]);
         let seen = Seen::default();
         let ds = scripted(
@@ -1740,35 +1974,25 @@ mod tests {
         scope
             .collect_first(Instant::now() + crate::downstream::FIRST_LIST)
             .await;
-        assert_eq!(
-            scope.sent(),
-            32,
-            "four steps of eight pages: the whole request budget"
-        );
+        assert_eq!(scope.sent(), 0, "the steps spend none of the list's budget");
         let (list, omitted) = h_list(&reg, &H, &scope, true).await.unwrap();
-        assert_eq!(list.tools.len(), 32);
-        assert!(
-            list.tools
-                .iter()
-                .all(|t| ["a", "b", "c", "d"].contains(&t.name.split_once(SEPARATOR).unwrap().0))
-        );
         assert_eq!(
-            omitted.servers,
-            [Code::ServerUnavailable; 2],
-            "e and f are pending"
+            (list.tools.len(), omitted.servers.len()),
+            (48, 0),
+            "six steps of eight pages"
         );
         assert_eq!(ds.live(), 0, "every link the list started was stopped");
         scope
             .collect_first(Instant::now() + crate::downstream::FIRST_LIST)
             .await;
-        assert_eq!(scope.sent(), 32, "only the session's first list collects");
+        assert_eq!(
+            methods(&seen, "e tools/list"),
+            8,
+            "only the session's first list collects"
+        );
         drop(scope);
         ds.sweep().await;
-        let (list, omitted) = h_list(&reg, &H, &ds.begin(five_seconds()), true)
-            .await
-            .unwrap();
-        assert_eq!((list.tools.len(), omitted.servers.len()), (48, 0));
-        assert_eq!(methods(&seen, "e tools/list"), 8);
+        assert_eq!(methods(&seen, "f tools/list"), 8);
         assert_eq!(
             methods(&seen, "a tools/list"),
             8,

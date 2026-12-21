@@ -1670,6 +1670,9 @@ pub(crate) enum EndCause {
 pub struct RequestBudget {
     pub(crate) order: Arc<Mutex<()>>,
     host: Option<std::sync::Weak<HostShared>>,
+    /// h-first-list S1: the request a first-list step budget belongs to: its authority (admission, a Host cancel, the
+    /// session end) bounds every send of the step, while the step counts its own sends and received bytes.
+    parent: Option<Arc<RequestBudget>>,
     /// server-scale S5: a background collection step's budget: its sends are not recorded.
     uncounted: AtomicBool,
     pub bytes: AtomicU64,
@@ -1774,6 +1777,7 @@ impl RequestBudget {
         Arc::new(Self {
             order,
             host,
+            parent: None,
             bytes: AtomicU64::new(0),
             list_changed: AtomicBool::new(false),
             uncounted: AtomicBool::new(false),
@@ -1833,12 +1837,28 @@ impl RequestBudget {
     // A Host cancellation is authoritative at guard acceptance. An SDK watcher
     // need not have run yet. The pointer comparison binds this particular slot.
     pub(crate) fn owner_live(&self) -> bool {
-        !self.ended.load(Ordering::Acquire) && !self.abandoned() && self.host_live()
+        !self.ended.load(Ordering::Acquire)
+            && !self.abandoned()
+            && self.host_live()
+            && self.parent.as_ref().is_none_or(|p| p.owner_live())
+    }
+
+    /// h-first-list S1: a step of the first H list: its own counters and caps (the caller narrows its sends), the
+    /// list's authority, never past the list's deadline; its sends are recorded as its list's (gateway §10.11).
+    pub(crate) fn step(parent: &Arc<Self>, deadline: Instant) -> Arc<Self> {
+        let mut budget = Self::new(deadline.min(parent.deadline()), parent.order.clone(), None);
+        let this = Arc::get_mut(&mut budget).expect("a fresh budget");
+        this.parent = Some(parent.clone());
+        this.uncounted = AtomicBool::new(parent.uncounted.load(Ordering::Relaxed));
+        budget
     }
 
     /// This request's Host guard signals, subscribed now: a writer parked in adapter I/O wakes on the Host's own
     /// acceptance of a cancel or the session's end, with no other signal added.
     pub(crate) fn host_watch(&self) -> Option<HostWatch> {
+        if let Some(parent) = &self.parent {
+            return parent.host_watch();
+        }
         let host = self.host.as_ref()?.upgrade()?;
         Some(HostWatch {
             revoked: host.revoked.subscribe(),
@@ -1946,7 +1966,10 @@ impl RequestBudget {
 
     /// Moves with every [`Self::wake_writers`].
     pub(crate) fn watch_moved(&self) -> watch::Receiver<u64> {
-        self.moved.subscribe()
+        // A step's owner moves with its list.
+        self.parent
+            .as_ref()
+            .map_or_else(|| self.moved.subscribe(), |p| p.watch_moved())
     }
 
     pub fn deadline(&self) -> Instant {
