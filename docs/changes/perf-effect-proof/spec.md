@@ -22,7 +22,7 @@ Native and H run model-generated code outside the MXC Worker only under the AGEN
 - `<root>\bin\` holds the three product executables of the published v0.1.1 assets, each equal to the release `SHA256SUMS`; the state root is `<root>` (native-gate §6), with `settings.json` written per arm and scale. The synthetic server copy lives in `<root>\synth\`, outside the image directory.
 - The Host registers `<root>\bin\codemode-gateway.exe serve --host <host>` directly in the run's configuration; the plugin and the real install root are not used, read or listed.
 - Before the first G or H run: the core doctor of C-08, `<root>\bin\codemode.exe doctor --json`, exits 0 with the state root `<root>` and the verdict `Ready`; then the conformance `smoke` case in the C-09 form against the disposable copies must PASS before any model-generated code runs in G. Before each later batch, the core doctor must report `Ready` again.
-- Each run starts from a fresh disposable working directory; transcripts, event streams and records are copied to `.local/c-perf/runs/`.
+- Each run starts from a fresh disposable working directory; transcripts, event streams and the Gateway record file (`<root>\records\<label>-<mode>.json`, one file per label and mode that later runs overwrite, so it is copied after each run; its `time` is the first publication of the process that wrote it last, not the file name) are copied to `.local/c-perf/runs/`.
 
 ### S3. Host configuration and enforcement
 

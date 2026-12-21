@@ -75,9 +75,8 @@ Do not bypass the pre-commit privacy hook (`--no-verify`).
   or unmet conditions PASS, or write results into an approved plan.
 - Raw evidence and local development settings go in ignored .local/, reviewed redacted summaries and hashes in ignored
   artifacts/<id>/verification.md, progress in ignored .work/<id>.md. Do not collect secrets.
-- An installed build keeps its binaries in `%LOCALAPPDATA%\local-codemode\bin` and its state in the install root
-  `%LOCALAPPDATA%\local-codemode`. Automated tests never read or write the real install or state; they use their own
-  install root. Only an owner-authorized smoke, use or release check touches them.
+- Automated tests and agents never read or write the real install `%LOCALAPPDATA%\local-codemode` or the real state
+  `~\.local-codemode`; tests use their own roots, and only an owner-authorized smoke, use or release check touches them.
 - The repository is public: keep personal data and machine identifiers (exact build and UBR, edition, gate key hashes)
   out of tracked files, commits and PR text. Aggregated performance results may be published with their test
   conditions after owner review.
