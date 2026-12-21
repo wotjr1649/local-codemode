@@ -17,7 +17,7 @@ Status: draft
 
 ## S3 Contract
 
-- [conformance §4](../../specs/conformance.md#4-per-case-verdict-rules), network-loopback DNS: replace "(no `getaddrinfo`, LLMNR or unicast)" with "(no `getaddrinfo` or unicast; the flag does not by itself exclude LLMNR, and the check observes mDNS only)". The receiver becomes "receivers on 224.0.0.251:5353 and [ff02::fb]:5353, shared, multicast loopback, joined once on every interface that is up and multicast-capable, per enabled address family, with the joined and failed counts in the report". The verdict sentence adds "an eligible interface the receivers could not join is BLOCKED".
+- [conformance §4](../../../specs/conformance.md#4-per-case-verdict-rules), network-loopback DNS: replace "(no `getaddrinfo`, LLMNR or unicast)" with "(no `getaddrinfo` or unicast; the flag does not by itself exclude LLMNR, and the check observes mDNS only)". The receiver becomes "receivers on 224.0.0.251:5353 and [ff02::fb]:5353, shared, multicast loopback, joined once on every interface that is up and multicast-capable, per enabled address family, with the joined and failed counts in the report". The verdict sentence adds "an eligible interface the receivers could not join is BLOCKED".
 - The `DNS_QUERY_MULTICAST_ONLY` comment in `net_os` says the same (multicast-only query, no unicast; the harness observes mDNS).
 
 ## S4 README
