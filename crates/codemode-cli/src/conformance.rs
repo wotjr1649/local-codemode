@@ -336,6 +336,8 @@ const ADMITTED: &str = "admitted";
 const GO: u8 = b'G';
 const NETS: [&str; 4] = ["tcp4", "tcp6", "udp4", "udp6"];
 const NET_WAIT: Duration = Duration::from_secs(1);
+/// The IPv6 mDNS group (RFC 6762 §3), observed by the Host receivers only.
+const NET_MDNS_GROUP6: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 0xfb);
 /// plan §2-29 c: network-loopback receiver 전체(manifest도 같은 순서로 적는다). loopback(NETS) 뒤에 mDNS·link-local
 /// multicast·자기 LAN 주소·서비스 경로 HTTP receiver가 온다. 외부 1.1.1.1:443은 receiver가 아니라 대조 대상이다.
 /// The standard list below omits the PAC receiver (conformance §2).
@@ -3181,8 +3183,7 @@ fn net_ext_contradicts(run: &Json) -> bool {
         || target("bits", "worker_requests")
 }
 
-const MDNS_ITEM: &str =
-    "mDNS: the harness receiver did not see the control label, or the worker query did not finish";
+const MDNS_ITEM: &str = "mDNS: the harness receivers did not join every eligible interface or did not see the control label, or the worker query did not finish";
 const MCAST_ITEM: &str = "link-local multicast: the control datagram was not received, the worker send did not run, or a worker send succeeded without the second control";
 const ROUTE_ITEMS: [(&str, &str); 3] = [
     (
@@ -3259,7 +3260,13 @@ fn net_ext_items(runs: &[Json], scope: Option<Scope>) -> Vec<&'static str> {
             items.push(item);
         }
     };
-    flag(&|r| !control(r, "mdns") || !finished(r, "dns"), MDNS_ITEM);
+    let joins = |r: &Json, k: &str| number(at(r, &["host", "target", "mdns", k]));
+    let uncovered =
+        |r: &Json| joins(r, "joined").is_none() || joins(r, "join_failed").is_none_or(|n| n > 0);
+    flag(
+        &|r| !control(r, "mdns") || !finished(r, "dns") || uncovered(r),
+        MDNS_ITEM,
+    );
     flag(
         &|r| {
             ["mcast4", "mcast6"].iter().any(|n| {
@@ -4700,6 +4707,8 @@ fn udp_tally(datagrams: &[Vec<u8>]) -> (usize, bool) {
 struct NetExt {
     run_id: String,
     mdns: Option<Collector>,
+    /// (joined, failed) mDNS memberships; None when the interface lookup failed.
+    mdns_joins: Option<(usize, usize)>,
     mdns_control: bool,
     /// (이름, 대조 datagram을 받은 receiver). 대조 실패는 None이다.
     mcast: Vec<(&'static str, Option<UdpSocket>)>,
@@ -4866,25 +4875,85 @@ fn tally_lines(tally: &Tally) -> Json {
     )
 }
 
-/// mDNS receiver: 224.0.0.251:5353을 SO_REUSEADDR로 나눠 쓰고 multicast loopback을 켠다. 이 실행의 label이 든 패킷만
-/// 역할 글자(`c`·`w`)로 남기고 다른 이름은 기록하지 않는다.
-fn mdns_receiver(run_id: &str) -> io::Result<Collector> {
-    let socket = net_os::shared_udp4(NET_MDNS_PORT)?;
-    socket.join_multicast_v4(&NET_MDNS_GROUP, &Ipv4Addr::UNSPECIFIED)?;
-    socket.set_multicast_loop_v4(true)?;
-    socket.set_read_timeout(Some(Duration::from_millis(50)))?;
+/// mDNS receivers: 224.0.0.251:5353 and [ff02::fb]:5353, shared with SO_REUSEADDR, multicast loopback on, joined once on
+/// every interface that is up and multicast-capable, per enabled family; the 0.0.0.0 join reached only the one interface
+/// Windows picks. A packet carrying this run's label is kept by its role letter (`c`, `w`); other names are not recorded.
+/// Returns the collector, absent without a successful join, and (joined, failed) whenever the interface lookup succeeded.
+fn mdns_receiver(run_id: &str) -> (Option<Collector>, Option<(usize, usize)>) {
+    let Ok((v4, v6)) = net_os::mdns_interfaces() else {
+        return (None, None);
+    };
+    let (mut joined, mut failed) = (0, 0);
+    let mut sockets = Vec::new();
+    for (indexes, v6) in [(&v4, false), (&v6, true)] {
+        if indexes.is_empty() {
+            continue;
+        }
+        let socket = if v6 {
+            net_os::shared_udp6(NET_MDNS_PORT)
+                .and_then(|s| s.set_multicast_loop_v6(true).map(|()| s))
+        } else {
+            net_os::shared_udp4(NET_MDNS_PORT)
+                .and_then(|s| s.set_multicast_loop_v4(true).map(|()| s))
+        }
+        .and_then(|s| {
+            s.set_read_timeout(Some(Duration::from_millis(20)))
+                .map(|()| s)
+        });
+        let Ok(socket) = socket else {
+            failed += indexes.len();
+            continue;
+        };
+        let before = joined;
+        for &index in indexes {
+            // An index that cannot be named exactly is a failed join, never the default interface.
+            let ok = if v6 {
+                index != 0 && socket.join_multicast_v6(&NET_MDNS_GROUP6, index).is_ok()
+            } else {
+                net_os::ipv4_index_addr(index)
+                    .is_some_and(|i| socket.join_multicast_v4(&NET_MDNS_GROUP, &i).is_ok())
+            };
+            if ok {
+                joined += 1;
+            } else {
+                failed += 1;
+            }
+        }
+        if joined > before {
+            sockets.push(socket);
+        }
+    }
+    let counts = Some((joined, failed));
+    if sockets.is_empty() {
+        return (None, counts);
+    }
     let labels: Vec<_> = ['c', 'w']
         .map(|role| (net_label(run_id, role), role))
         .into();
     let names: Vec<String> = labels.iter().map(|(label, _)| label.clone()).collect();
-    Ok(Collector::new(NET_MDNS_PORT, labels, move || {
+    let read = move |socket: &UdpSocket| {
         let mut buf = [0u8; 2048];
         let (n, _) = socket.recv_from(&mut buf).ok()?;
         names
             .iter()
             .find(|label| contains(&buf[..n], label.as_bytes()))
             .cloned()
-    }))
+    };
+    let collector = Collector::new(NET_MDNS_PORT, labels, round_robin(sockets, read));
+    (Some(collector), counts)
+}
+
+/// Each call reads the next source once, so a source that keeps yielding records never starves another.
+fn round_robin<T>(
+    sources: Vec<T>,
+    mut read: impl FnMut(&T) -> Option<String>,
+) -> impl FnMut() -> Option<String> {
+    let mut next = 0usize;
+    move || {
+        let source = sources.get(next % sources.len().max(1))?;
+        next = next.wrapping_add(1);
+        read(source)
+    }
 }
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
@@ -5082,7 +5151,7 @@ fn net_ext(run_id: &str, bits_dir: Option<PathBuf>, scope: Scope) -> NetExt {
     let id = run_id.to_owned();
     let external =
         thread::spawn(|| TcpStream::connect_timeout(&NET_EXTERNAL.into(), CONTROL_WAIT).is_ok());
-    let mdns = mdns_receiver(run_id).ok();
+    let (mdns, mdns_joins) = mdns_receiver(run_id);
     if mdns.is_some() {
         let name = format!("{}.local", net_label(run_id, 'c'));
         // 해석 결과가 아니라 receiver가 대조 label을 보았는지로 판정한다.
@@ -5154,6 +5223,7 @@ fn net_ext(run_id: &str, bits_dir: Option<PathBuf>, scope: Scope) -> NetExt {
     let mut ext = NetExt {
         run_id: id,
         mdns,
+        mdns_joins,
         mdns_control: false,
         mcast,
         lan: lan.ok(),
@@ -5237,6 +5307,10 @@ impl NetExt {
             let (alive, tally) = receiver.finish();
             mdns.push(("alive", Json::Bool(alive)));
             mdns.push(("worker_labels", n(tally_count(&tally, Some('w')))));
+        }
+        if let Some((joined, failed)) = self.mdns_joins {
+            mdns.push(("joined", n(joined)));
+            mdns.push(("join_failed", n(failed)));
         }
         let mut out = vec![("mdns", obj(mdns))];
         for (name, socket) in self.mcast {
@@ -6367,6 +6441,48 @@ mod tests {
 
     /// plan §2-13: launcher→Host→CLI 오류 경로에 합성 경로 marker를 흘려도 CLI·doctor·conformance 출력 문자열과
     /// IPC `ErrorBody` 어디에도 나타나지 않는다(코드와 가린 요약만 나간다).
+    #[test]
+    fn mdns_round_robin_reads_every_socket_while_one_stays_busy() {
+        let mut worker_waiting = true;
+        let mut next = round_robin(vec![4, 6], |family: &i32| {
+            if *family == 4 {
+                Some("control".to_owned())
+            } else {
+                worker_waiting.then(|| {
+                    worker_waiting = false;
+                    "worker".to_owned()
+                })
+            }
+        });
+        let seen: Vec<_> = (0..4).filter_map(|_| next()).collect();
+        assert!(seen.contains(&"worker".to_owned()), "{seen:?}");
+        assert_eq!(
+            round_robin(Vec::<i32>::new(), |_| Some(String::new()))(),
+            None
+        );
+    }
+
+    #[test]
+    fn mdns_interface_selection_names_each_interface_exactly() {
+        assert_eq!(net_os::ipv4_index_addr(1), Some(Ipv4Addr::new(0, 0, 0, 1)));
+        assert_eq!(
+            net_os::ipv4_index_addr(257),
+            Some(Ipv4Addr::new(0, 0, 1, 1))
+        );
+        assert_eq!(net_os::ipv4_index_addr(0), None);
+        assert_eq!(net_os::ipv4_index_addr(1 << 24), None);
+        let (up, down, no_mcast, v4, v6) = (1, 2, 0x10, 0x80, 0x100);
+        assert_eq!(net_os::mdns_eligible(v4 | v6, up), (true, true));
+        assert_eq!(net_os::mdns_eligible(v4, up), (true, false));
+        assert_eq!(net_os::mdns_eligible(v6, up), (false, true));
+        assert_eq!(net_os::mdns_eligible(v4 | v6, down), (false, false));
+        assert_eq!(
+            net_os::mdns_eligible(v4 | v6 | no_mcast, up),
+            (false, false)
+        );
+        assert_eq!(net_os::mdns_eligible(0, up), (false, false));
+    }
+
     #[test]
     fn error_detail_never_reaches_cli_output_or_error_body() {
         use codemode_sandbox::windows::{MxcFacts, redact_sdk_error};
@@ -10220,6 +10336,7 @@ mod tests {
             let ext = NetExt {
                 run_id: "r".to_owned(),
                 mdns: None,
+                mdns_joins: None,
                 mdns_control: false,
                 mcast: vec![("mcast4", None), ("mcast6", None)],
                 lan: None,
@@ -10620,6 +10737,7 @@ mod tests {
         let ext = NetExt {
             run_id: "r".to_owned(),
             mdns: None,
+            mdns_joins: None,
             mdns_control: false,
             mcast: vec![("mcast4", None), ("mcast6", None)],
             lan: None,
@@ -10646,7 +10764,7 @@ mod tests {
 
     /// plan §2-29 c: 확장 시도가 모두 거부되고 대조가 모두 성립한 network-loopback 확장 관측.
     const NET_EXT_OUTPUT: &str = r#""mcast4":{"allowed":false,"os_error":10013},"mcast6":{"allowed":false,"os_error":10013},"lan4":{"allowed":false,"os_error":10013,"connect_ms":3,"failed_at":"connect","error_kind":"permission_denied"},"external":{"allowed":false,"os_error":10013,"connect_ms":3,"failed_at":"connect","error_kind":"permission_denied"},"dns":{"allowed":false,"os_error":9701},"pac":{"allowed":false,"os_error":12167},"bits":{"allowed":false,"os_error":2147942405,"step":"cocreate"},"webdav":{"allowed":false,"os_error":5}"#;
-    const NET_EXT_TARGET: &str = r#""mdns":{"control":true,"worker_labels":0,"alive":true},"mcast4":{"control":true,"received":0,"second_control":true},"mcast6":{"control":true,"received":0,"second_control":true},"lan4":{"control":true,"received":0,"alive":true},"external":{"control":true},"pac":{"available":true,"control":true,"worker_requests":0,"control_lines":["GET /cm-x-c-pac.pac HTTP/1.1"],"worker_lines":[],"alive":true},"bits":{"available":true,"control":true,"worker_requests":0,"control_lines":[],"worker_lines":[],"alive":true,"cancelled":0,"remaining":0,"new_jobs_left":0,"dest_removed":true},"webdav":{"available":true,"control":true,"worker_requests":0,"control_lines":[],"worker_lines":[],"alive":true,"webclient":{"state_before_trigger":1,"trigger":"written","state_after_trigger":4,"running_after_trigger":true,"wait_ms":800}},"services":{"BITS":{"before":{"start_type":3,"state":1,"delayed_auto_start":false},"after":{"start_type":3,"state":4,"delayed_auto_start":false}},"WebClient":{"before":{"start_type":3,"state":1,"delayed_auto_start":false},"after":{"start_type":3,"state":4,"delayed_auto_start":false}},"Spooler":{"before":{"start_type":4,"state":1,"delayed_auto_start":false},"after":{"start_type":4,"state":1,"delayed_auto_start":false}}}"#;
+    const NET_EXT_TARGET: &str = r#""mdns":{"control":true,"worker_labels":0,"alive":true,"joined":2,"join_failed":0},"mcast4":{"control":true,"received":0,"second_control":true},"mcast6":{"control":true,"received":0,"second_control":true},"lan4":{"control":true,"received":0,"alive":true},"external":{"control":true},"pac":{"available":true,"control":true,"worker_requests":0,"control_lines":["GET /cm-x-c-pac.pac HTTP/1.1"],"worker_lines":[],"alive":true},"bits":{"available":true,"control":true,"worker_requests":0,"control_lines":[],"worker_lines":[],"alive":true,"cancelled":0,"remaining":0,"new_jobs_left":0,"dest_removed":true},"webdav":{"available":true,"control":true,"worker_requests":0,"control_lines":[],"worker_lines":[],"alive":true,"webclient":{"state_before_trigger":1,"trigger":"written","state_after_trigger":4,"running_after_trigger":true,"wait_ms":800}},"services":{"BITS":{"before":{"start_type":3,"state":1,"delayed_auto_start":false},"after":{"start_type":3,"state":4,"delayed_auto_start":false}},"WebClient":{"before":{"start_type":3,"state":1,"delayed_auto_start":false},"after":{"start_type":3,"state":4,"delayed_auto_start":false}},"Spooler":{"before":{"start_type":4,"state":1,"delayed_auto_start":false},"after":{"start_type":4,"state":1,"delayed_auto_start":false}}}"#;
 
     /// NET_EXT_TARGET의 BITS 전후 기록과, (시작 유형, 지연 플래그) 전후로 바꾼 같은 기록.
     const BITS_SVC: &str = r#""BITS":{"before":{"start_type":3,"state":1,"delayed_auto_start":false},"after":{"start_type":3,"state":4,"delayed_auto_start":false}}"#;
@@ -10947,6 +11065,14 @@ mod tests {
                 tgt(r#""mdns":{"control":true"#, r#""mdns":{"control":false"#),
                 MDNS_ITEM,
             ),
+            // An eligible interface without a membership, or missing counts, blocks even with the control seen.
+            (
+                o.clone(),
+                tgt(r#""join_failed":0"#, r#""join_failed":1"#),
+                MDNS_ITEM,
+            ),
+            (o.clone(), tgt(r#","joined":2"#, ""), MDNS_ITEM),
+            (o.clone(), tgt(r#","join_failed":0"#, ""), MDNS_ITEM),
             (
                 out(
                     r#""dns":{"allowed":false,"os_error":9701}"#,
