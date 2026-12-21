@@ -129,9 +129,20 @@ pub fn is_uninstaller(name: &str) -> bool {
         .is_some_and(|ms| !ms.is_empty() && ms.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// An uninstaller copy: the name of [`is_uninstaller`] on a regular file that is not a link. Anything else with that
+/// name cannot be a renamed image, so it is kept and never removed as a tree.
+pub fn is_uninstaller_copy(la: &Path, name: &str) -> bool {
+    is_uninstaller(name)
+        && matches!(entry(&la.join(name)), Ok(Some(meta)) if !is_link(&meta) && meta.is_file())
+}
+
 fn uninstallers(la: &Path, lines: &mut Vec<String>) {
     for name in names(la).unwrap_or_default() {
         if !is_uninstaller(&name) {
+            continue;
+        }
+        if !is_uninstaller_copy(la, &name) {
+            lines.push(format!("sweep: kept {name} (not a regular file)"));
             continue;
         }
         let mut kept = Vec::new();
@@ -148,6 +159,10 @@ fn uninstallers(la: &Path, lines: &mut Vec<String>) {
 pub fn counts(la: &Path) -> Option<(u64, u64)> {
     let versions = old_versions(&la.join("bin")).ok()?.len() as u64;
     let staging = names(&la.join("staging")).ok()?.len() as u64;
-    let copies = names(la).ok()?.iter().filter(|n| is_uninstaller(n)).count() as u64;
+    let copies = names(la)
+        .ok()?
+        .iter()
+        .filter(|n| is_uninstaller_copy(la, n))
+        .count() as u64;
     Some((versions, staging + copies))
 }

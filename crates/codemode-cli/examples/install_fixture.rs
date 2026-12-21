@@ -50,7 +50,8 @@ fn main() {
 
 /// The hook's bootstrap installer: every mode first takes `install.lock` exclusively (exit 4 when held). `hold` then
 /// waits for `<LOCALAPPDATA>\fixture-release`; `orphan` leaves the guard and a descendant that keeps the output
-/// pipes open, then exits 3; `fail` exits 1; the default installs the version of the release file.
+/// pipes open, then exits 3; `guard` leaves the guard and exits 3 with its pipes closed; `fail` exits 1; the default
+/// installs the version of the release file.
 // The descendant of the `orphan` mode is deliberately never waited for: it must outlive this process.
 #[allow(clippy::zombie_processes)]
 fn hook_installer(release_json: &str) -> i32 {
@@ -86,14 +87,12 @@ fn hook_installer(release_json: &str) -> i32 {
             }
             install_files(&root, release_json)
         }
+        "guard" => {
+            leave_guard(&root);
+            3
+        }
         "orphan" => {
-            fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(root.join("child-not-reaped"))
-                .expect("guard")
-                .write_all(b"fixture")
-                .expect("guard");
+            leave_guard(&root);
             let child = Command::new(std::env::current_exe().expect("own image"))
                 .arg("sleep")
                 .stdin(Stdio::null())
@@ -108,6 +107,16 @@ fn hook_installer(release_json: &str) -> i32 {
     drop(lock);
     note(&format!("exit {code}"));
     code
+}
+
+fn leave_guard(root: &Path) {
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(root.join("child-not-reaped"))
+        .expect("guard")
+        .write_all(b"fixture")
+        .expect("guard");
 }
 
 /// Three placeholder files in `bin\<V>` and the pointer, for the version the release file names.

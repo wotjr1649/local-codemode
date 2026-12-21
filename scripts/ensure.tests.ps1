@@ -115,7 +115,7 @@ function Remove-TestTree([string]$Path) {
 function Reset-Fx {
     $script:Fx = @{
         Err = @(); Urls = @(); UrlMap = @{}; RedirectMap = @{}
-        InstallerCalls = @(); InstallerExit = 0; InstallerThrow = $false; RealInstaller = $false
+        InstallerCalls = @(); InstallerExit = 0; InstallerThrow = $false; RealInstaller = $false; InstallerGuard = $null
     }
 }
 Reset-Fx
@@ -193,6 +193,8 @@ function Invoke-EnsureInstaller([string]$ExePath, [string]$ReleaseJsonPath) {
     if ($f.RealInstaller) { return (& $script:RealEnsureInstaller $ExePath $ReleaseJsonPath) }
     $f.InstallerCalls += @{ Exe = $ExePath; Json = $ReleaseJsonPath; Hash = (Get-EnsureSha256 $ExePath); Dir = [IO.Path]::GetDirectoryName($ExePath) }
     if ($f.InstallerThrow) { throw 'installer failed' }
+    # An installer whose child was not confirmed gone leaves the guard in the root it holds.
+    if ($null -ne $f.InstallerGuard) { [IO.File]::WriteAllText((Member $f.InstallerGuard 'child-not-reaped'), 'left') }
     return $f.InstallerExit
 }
 function Run-Ensure($c) {
@@ -457,12 +459,23 @@ Row 'refusals: a junction as the root or as staging is refused with the one fixe
     Assert-Eq @($script:Fx.InstallerCalls).Count 0 'nothing ran'
 }
 
-Row 'installer result: exit 4 is a quiet busy stop, other failures and a throwing runner give the one fixed line; staging is removed in each' {
+Row 'installer result: exit 4 is a quiet busy stop that keeps its staging (S2); other failures and a throwing runner give the one fixed line and remove it' {
     $c = New-ReleaseCase 'path'
     $script:Fx.InstallerExit = 4
     Assert-Eq (Run-Ensure $c) 'busy' 'exit 4'
     Assert-Quiet $c 'busy'
-    Assert-Eq @(Get-HookDirs $c).Count 0 'staging removed (the child is gone)'
+    $dirs = @(Get-HookDirs $c)
+    Assert-Eq $dirs.Count 1 'busy: the staging directory is kept'
+    Assert-True (Test-Entry (Member $dirs[0] 'codemode.exe')) 'busy: with its codemode.exe'
+    Assert-True (-not (Test-Entry (Member $c.Root 'child-not-reaped'))) 'busy: no guard written'
+    # Busy while another live installer's guard exists: still quiet, staging kept, that guard untouched.
+    $c = New-ReleaseCase 'path'
+    $script:Fx.InstallerExit = 4
+    $script:Fx.InstallerGuard = $c.Root
+    Assert-Eq (Run-Ensure $c) 'busy' 'exit 4 with a live guard'
+    Assert-Quiet $c 'busy with a live guard'
+    Assert-Eq @(Get-HookDirs $c).Count 1 'busy with a live guard: the staging directory is kept'
+    Assert-Eq (Read-Text (Member $c.Root 'child-not-reaped')) 'left' 'busy with a live guard: the guard is untouched'
     foreach ($code in @(1, 2, 3, 5, -1)) {
         $c = New-ReleaseCase 'path'
         $script:Fx.InstallerExit = $code
@@ -494,6 +507,26 @@ Row 'not reaped: an unconfirmed installer keeps the staging files, prints one fi
     Assert-NothingInstalled $c 'not reaped'
     Assert-True (-not (Test-Entry (Member $c.Root 'child-not-reaped'))) 'the hook did not write the guard'
     Assert-True ($null -eq (Get-Command -Name 'Write-EnsureMarker' -ErrorAction SilentlyContinue)) 'the hook has no guard writer'
+}
+
+Row 'installer result: an installer that returns (exit 3, pipes closed) but left the guard keeps the staging files; the guard is untouched and later runs stop on it' {
+    foreach ($code in @(3, 0)) {
+        $c = New-ReleaseCase 'path'
+        $script:Fx.InstallerExit = $code
+        $script:Fx.InstallerGuard = $c.Root
+        Assert-Eq (Run-Ensure $c) 'guard-left' ('exit ' + $code + ' outcome')
+        Assert-Eq @($script:Fx.Err).Count 1 'one line'
+        Assert-Eq $script:Fx.Err[0] $script:EnsProblemLine 'the fixed line'
+        $dirs = @(Get-HookDirs $c)
+        Assert-Eq $dirs.Count 1 'the staging directory is kept'
+        Assert-True (Test-Entry (Member $dirs[0] 'codemode.exe')) 'with its codemode.exe'
+        Assert-Eq (Read-Text (Member $c.Root 'child-not-reaped')) 'left' 'the guard is untouched'
+        $calls = @($script:Fx.InstallerCalls).Count
+        $script:Fx.InstallerGuard = $null
+        Assert-Eq (Run-Ensure $c) 'marker' 'a later run stops on the guard'
+        Assert-Eq @($script:Fx.InstallerCalls).Count $calls 'and starts no installer'
+        Assert-Eq @(Get-HookDirs $c).Count 1 'and makes no staging directory'
+    }
 }
 
 Row 'the hook has no deferral path, no expected-version writer, no lock and no install.ps1 step' {
@@ -861,9 +894,12 @@ Row 'end to end: a live installer holds the lock, so a later run is busy and qui
         Assert-Eq (Get-Result $c 'b') 'busy' 'second run outcome'
         Assert-Eq (Get-ErrText $c 'b') '' 'second run quiet'
         Assert-Eq (@(Get-FixtureLog $c) -join '/') 'start hold/start ok/exit 4' 'the second installer found the lock held (exit 4)'
-        Assert-Eq @(Get-HookDirs $c).Count 1 'only the live installer staging directory remains'
-        Assert-Eq @(Get-HookDirs $c)[0] $dirA 'and it is the live installer one'
+        $dirs = @(Get-HookDirs $c)
+        Assert-Eq $dirs.Count 2 'the busy run kept its staging directory too (S2)'
+        Assert-True ($dirs -contains $dirA) 'the live installer one is there'
+        $dirB = @($dirs | Where-Object { $_ -ne $dirA })[0]
         Assert-True (Test-Entry (Member $dirA 'codemode.exe')) 'its files are kept'
+        Assert-True (Test-Entry (Member $dirB 'codemode.exe')) 'the busy run files are kept'
         Assert-True (Test-LockHeld $c) 'the lock is still held'
         Assert-True (-not (Test-Entry (Member $c.Root 'bin'))) 'nothing installed yet'
         Assert-True (-not (Test-Entry (Member $c.Root 'child-not-reaped'))) 'no guard written by anyone'
@@ -873,7 +909,7 @@ Row 'end to end: a live installer holds the lock, so a later run is busy and qui
         Assert-Eq (Get-Result $c 'a') 'installed' 'live run outcome'
         Assert-Eq (Get-ErrText $c 'a') '' 'live run quiet'
         Assert-Installed $c 'after release'
-        Assert-Eq @(Get-HookDirs $c).Count 0 'its staging directory was removed after the child exited'
+        Assert-Eq (@(Get-HookDirs $c) -join '|') $dirB 'its staging directory was removed after the child exited; the busy one stays'
         Assert-True (-not (Test-LockHeld $c)) 'the lock was released'
     } finally {
         if (-not $a.P.HasExited) { try { $a.P.Kill() } catch { } }
@@ -914,6 +950,29 @@ Row 'end to end: an exited installer with an unconfirmed descendant leaves its g
     } finally {
         Stop-Orphan $c
     }
+}
+
+Row 'end to end: an installer that exits 3 with closed pipes but leaves its guard keeps the hook staging; the guard is untouched and a later run refuses' {
+    $c = New-ReleaseCase 'path'
+    $a = Start-Driver $c 'a' 'guard' 120
+    $ra = Wait-HostProcess $a 120000
+    Assert-Eq $ra.Exit 0 'first run exit code'
+    Assert-Eq (Get-Result $c 'a') 'guard-left' 'first run outcome'
+    Assert-Eq (Get-ErrText $c 'a') ($script:EnsProblemLine + [string][char]10) 'one fixed line'
+    Assert-Eq (@(Get-FixtureLog $c) -join '/') 'start guard/exit 3' 'the installer returned 3'
+    $dirs = @(Get-HookDirs $c)
+    Assert-Eq $dirs.Count 1 'the hook kept its staging directory'
+    Assert-True (Test-Entry (Member $dirs[0] 'codemode.exe')) 'with its files'
+    $guard = Member $c.Root 'child-not-reaped'
+    Assert-Eq (Read-Text $guard) 'fixture' 'the guard the installer left is untouched'
+    $b = Start-Driver $c 'b' 'ok' 120
+    $rb = Wait-HostProcess $b 120000
+    Assert-Eq $rb.Exit 0 'later run exit code'
+    Assert-Eq (Get-Result $c 'b') 'marker' 'later run outcome'
+    Assert-Eq (@(Get-FixtureLog $c) -join '/') 'start guard/exit 3' 'the later run started no installer'
+    Assert-Eq (@(Get-HookDirs $c) -join '|') $dirs[0] 'no new staging directory and the old one is kept'
+    Assert-True (-not (Test-Entry (Member $c.Root 'bin'))) 'nothing installed'
+    Assert-Eq (Read-Text $guard) 'fixture' 'the hook did not touch the guard'
 }
 
 # ==== Summary ============================================================================================================

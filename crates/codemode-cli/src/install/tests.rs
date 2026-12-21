@@ -341,11 +341,19 @@ fn local_app_data_rows() {
 fn doctor_reports_the_check_and_the_counts() {
     let t = TestRoot::new("doctor");
     let known = t.roots.la.parent().unwrap();
+    fs::create_dir_all(&t.roots.la).unwrap();
+    // The image directory of an installed build; it need not exist for the placement check.
+    let installed = t.la(r"bin\0.3.0");
     let json = |env: Option<&str>, known: Option<&Path>| {
         String::from_utf8(
-            env::doctor_json_of(env.map(AsRef::as_ref), known)
-                .to_bytes()
-                .unwrap(),
+            env::doctor_json_of(
+                env.map(AsRef::as_ref),
+                known,
+                Some(&installed),
+                super::sweep::counts,
+            )
+            .to_bytes()
+            .unwrap(),
         )
         .unwrap()
     };
@@ -373,6 +381,106 @@ fn doctor_reports_the_check_and_the_counts() {
         r#"{"localAppData":"match","keptVersions":1,"leftovers":2}"#
     );
     assert_eq!(t.tree(), before);
+
+    // An image outside LA\bin\<V> (a disposable or test copy, or a staged one) never reads the install's inventory,
+    // whatever the environment says; the environment check is still reported.
+    let disposable = t.path.join(r"disposable\bin");
+    fs::create_dir_all(&disposable).unwrap();
+    for image in [
+        Some(disposable.as_path()),
+        Some(t.la(r"staging\hook-x").as_path()),
+        Some(t.roots.la.as_path()),
+        None,
+    ] {
+        for env in [Some(here), Some(disposable.to_str().unwrap()), None] {
+            let report = env::doctor_json_of(env.map(AsRef::as_ref), Some(known), image, |_| {
+                panic!("the inventory of the install was read")
+            });
+            let text = String::from_utf8(report.to_bytes().unwrap()).unwrap();
+            assert!(
+                text.ends_with(r#","keptVersions":null,"leftovers":null}"#),
+                "{text}"
+            );
+        }
+    }
+    assert_eq!(t.tree(), before);
+}
+
+#[test]
+fn an_uninstaller_name_on_a_directory_is_kept_by_sweep_and_purge() {
+    let t = TestRoot::new("uninstaller-dir");
+    place(&t, "0.3.0");
+    fs::write(t.la(r"bin\current"), b"0.3.0").unwrap();
+    let dir = t.la("codemode-uninstall-123.exe");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("keep.txt"), b"mine").unwrap();
+    fs::write(t.la("codemode-uninstall-5.exe"), b"").unwrap();
+    let mut m = FakeMachine::default();
+    let lines = sweep::run(&t.roots.la, &mut m);
+    assert!(
+        lines.contains(&"sweep: kept codemode-uninstall-123.exe (not a regular file)".to_owned()),
+        "{lines:?}"
+    );
+    assert!(lines.contains(&"sweep: removed codemode-uninstall-5.exe".to_owned()));
+    assert_eq!(fs::read(dir.join("keep.txt")).unwrap(), b"mine");
+    let yes = install_cmd(&["uninstall", "--purge", "--yes"]);
+    let mut m = FakeMachine::default();
+    assert_eq!(
+        run(&yes, &t.roots, &mut m, &mut FakeRelease::default()),
+        0,
+        "{:?}",
+        m.err
+    );
+    assert_eq!(fs::read(dir.join("keep.txt")).unwrap(), b"mine");
+    assert!(
+        m.out.contains(
+            &"kept codemode-uninstall-123.exe (not created by the installer, or a link)".to_owned()
+        ),
+        "{:?}",
+        m.out
+    );
+    assert!(!t.la("bin").exists());
+}
+
+#[test]
+fn a_purge_that_cannot_remove_state_is_incomplete() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let t = TestRoot::new("purge-held");
+    fs::create_dir_all(&t.roots.state).unwrap();
+    let settings = t.roots.state.join("settings.json");
+    fs::write(&settings, b"{\"servers\":[]}").unwrap();
+    let outside = t.path.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("x.txt"), b"x").unwrap();
+    junction(&t.roots.state.join("link"), &outside);
+    // Held without delete sharing: its removal fails.
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&settings)
+        .unwrap();
+    let yes = install_cmd(&["uninstall", "--purge", "--yes"]);
+    let mut m = FakeMachine::default();
+    assert_eq!(run(&yes, &t.roots, &mut m, &mut FakeRelease::default()), 1);
+    drop(held);
+    assert!(
+        m.err.contains(&"codemode: purge_incomplete".to_owned()),
+        "{:?}",
+        m.err
+    );
+    assert!(
+        m.out
+            .contains(&r"could not remove .local-codemode\settings.json".to_owned()),
+        "{:?}",
+        m.out
+    );
+    assert!(m.out.contains(
+        &r"kept .local-codemode\link (not created by the installer, or a link)".to_owned()
+    ));
+    assert!(!m.out.iter().any(|l| l.contains("purged")));
+    assert_eq!(fs::read(&settings).unwrap(), b"{\"servers\":[]}");
+    assert_eq!(fs::read(outside.join("x.txt")).unwrap(), b"x");
+    fs::remove_dir(t.roots.state.join("link")).unwrap();
 }
 
 #[test]

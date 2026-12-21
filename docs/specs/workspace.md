@@ -112,7 +112,7 @@ cargo test --locked @gw --workspace --no-fail-fast
 
 The advisory check on the Gateway lock is in [C-23](conformance.md#c-23).
 
-- **Installer and plugin tests** (no network, no real install; each uses its own root under the ignored `.local`): `pwsh -NoProfile -File scripts/install.tests.ps1` and `powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/install.tests.ps1` (Windows PowerShell 5.1) exit 0 and print one line per row; the plugin files are checked by the Gateway workspace test `tests/plugins.rs`.
+- **Plugin hook tests** (no network, no real install; each uses its own root under the ignored `.local`): `pwsh -NoProfile -File scripts/ensure.tests.ps1` and `powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/ensure.tests.ps1` (Windows PowerShell 5.1) exit 0 and print one line per row. They need the `install_fixture` example of codemode-cli at `target/debug/examples/install_fixture.exe`, built by `cargo test --locked --workspace` (or `cargo build --example install_fixture -p codemode-cli`; `CODEMODE_INSTALL_FIXTURE` names another path); without it the suite exits 1; the plugin files are checked by the Gateway workspace test `tests/plugins.rs`.
 
 ## 3. Git, settings and evidence
 

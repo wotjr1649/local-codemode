@@ -4,9 +4,9 @@
 # holds the three executables; (3) stop when the guard child-not-reaped exists in the root; (4) obtain codemode.exe of
 # release.json (production: the fixed GET of its url; the smoke copy: a local path) into a new LA\staging\hook-<random>
 # directory, check its sha256 and run it as "codemode.exe install --release-json <the plugin's file>"; (5) remove that
-# directory only after the child is confirmed gone, else delete nothing.
-# The hook takes no lock and never writes or removes the guard: only the installer does. A busy installer (exit 4) is not
-# an error. The functions take the root as an argument so tests can dot-source this file; the body runs only when it is
+# directory only after the child is confirmed gone, else delete nothing. A busy installer (exit 4, not an error) and an
+# installer that left the guard behind also keep that directory.
+# The hook takes no lock and never writes or removes the guard: only the installer does. The functions take the root as an argument so tests can dot-source this file; the body runs only when it is
 # not dot-sourced.
 param()
 Set-StrictMode -Version Latest
@@ -426,9 +426,16 @@ function Invoke-Ensure {
         $exe = [IO.Path]::Combine($work, 'codemode.exe')
         Save-EnsureExe $release $exe
         $code = Invoke-EnsureInstaller $exe $ReleaseJsonPath
+        # Another installer holds the lock: nothing to report, the next session start checks again; the staging files stay
+        # (S2) and a later installer's sweep removes them. Checked before the guard, which may be that live installer's.
+        if ($code -eq 4) { $keep = $true; return 'busy' }
+        # The installer exited but left the guard: a child of it may still use the staging files (S2).
+        if (Test-EnsureMarker $Root) {
+            $keep = $true
+            Write-EnsureErr $script:EnsProblemLine
+            return 'guard-left'
+        }
         if ($code -eq 0) { return 'installed' }
-        # Another installer holds the lock: nothing to report, the next session start checks again.
-        if ($code -eq 4) { return 'busy' }
         Write-EnsureErr $script:EnsProblemLine
         return 'problem'
     } catch {

@@ -10,7 +10,7 @@ use codemode_sandbox::windows::{DeleteHandle, is_inside, is_version, redact_io};
 use super::files::{
     self, canonical, entry, free_name, is_link, millis, names, relative, remove_tree,
 };
-use super::sweep::{self, is_uninstaller};
+use super::sweep::{self, is_uninstaller_copy};
 use super::{BUSY, ERROR, Machine, Roots, Stop, guard};
 
 /// What stayed: rule-kept items (unknown members, links) do not fail the run; removal failures do.
@@ -141,8 +141,15 @@ fn remove_bin(
 fn remove_state(state: &Path, left: &mut Left) {
     let base = state.parent().unwrap_or(state);
     let mut kept = Vec::new();
-    if !remove_tree(state, base, &mut kept) {
-        left.unknown.extend(kept);
+    if remove_tree(state, base, &mut kept) {
+        return;
+    }
+    // A link stays by rule; anything else that stayed is a failed removal.
+    for item in kept {
+        match entry(&base.join(&item)) {
+            Ok(Some(meta)) if is_link(&meta) => left.unknown.push(item),
+            _ => left.failed.push(item),
+        }
     }
 }
 
@@ -156,7 +163,7 @@ fn remove_members(la: &Path, remaining: Option<&Path>, left: &mut Left) {
         if name.eq_ignore_ascii_case("install.lock") || own.as_deref() == Some(name.as_str()) {
             continue;
         }
-        if name == "staging" || is_uninstaller(&name) {
+        if name == "staging" || is_uninstaller_copy(la, &name) {
             let mut kept = Vec::new();
             remove_tree(&path, la, &mut kept);
             left.failed.extend(kept);
