@@ -20,6 +20,7 @@ git diff main -- Cargo.lock crates/codemode-gateway/Cargo.lock        # only own
 cargo fmt --all -- --check; cargo clippy --locked --workspace --all-targets -- -D warnings; cargo test --locked --workspace --no-fail-fast
 (the same three for the Gateway workspace with its manifest, target and target dir)
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/install.tests.ps1
+pwsh -NoProfile -File scripts/install.tests.ps1
 ```
 
 Each exits 0; every `test result` line shows 0 failed; Native conformance tests stay ignored.
