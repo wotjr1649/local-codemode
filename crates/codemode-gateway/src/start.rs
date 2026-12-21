@@ -207,33 +207,10 @@ pub fn client_name_of(line: &[u8]) -> Option<String> {
     value.pointer(&at)?.as_str().map(str::to_owned)
 }
 
-/// S8: the version the plugin expects, from `<root>\expected-version`: one line of at most 16 bytes in `X.Y.Z` form
-/// (an optional final newline). Anything else, a missing file or an unreadable one is None; it selects no policy.
-pub fn expected_version(root: &std::path::Path) -> Option<String> {
-    use std::io::Read;
-    let mut bytes = Vec::new();
-    std::fs::File::open(root.join("expected-version"))
-        .ok()?
-        .take(17)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    let text = std::str::from_utf8(&bytes).ok()?;
-    let text = text.strip_suffix('\n').unwrap_or(text);
-    let mut parts = text.split('.');
-    let numeric =
-        |p: Option<&str>| p.is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
-    (bytes.len() <= 16
-        && numeric(parts.next())
-        && numeric(parts.next())
-        && numeric(parts.next())
-        && parts.next().is_none())
-    .then(|| text.to_owned())
-}
-
-/// The one stderr line of a start whose version differs from the plugin's expected one (S8).
-pub fn version_notice(own: &str, expected: &str) -> String {
+/// The one stderr line of a start whose version differs from the one the pointer file `bin\current` names (S6).
+pub fn version_notice(own: &str, current: &str) -> String {
     format!(
-        "codemode-gateway: version {own} differs from the version the plugin expects ({expected}); close Host sessions and run install.ps1 -Action Update"
+        "codemode-gateway: version {own} differs from the version the plugin expects ({current}); restart the Host session"
     )
 }
 
@@ -415,31 +392,14 @@ mod tests {
         }
     }
 
-    /// S8: the expected-version file is one line of at most 16 bytes in `X.Y.Z` form; anything else is ignored.
+    /// S6: the notice is one fixed line that names both versions and tells the user to restart the Host session.
     #[test]
-    fn expected_version_rows() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/gateway/test-roots/expected-version-unit");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        assert_eq!(expected_version(&dir), None, "no file");
-        for (bytes, want) in [
-            (&b"0.1.0\n"[..], Some("0.1.0")),
-            (b"0.1.0", Some("0.1.0")),
-            (b"10.20.30\n", Some("10.20.30")),
-            (b"0.1\n", None),
-            (b"0.1.0.1\n", None),
-            (b"0.1.x\n", None),
-            (b"v0.1.0\n", None),
-            (b"0.1.0\r\n", None),
-            (b"0.1.0\nextra\n", None),
-            (b"\xEF\xBB\xBF0.1.0\n", None),
-            (b"", None),
-            (b"123456.123456.1234\n", None),
-        ] {
-            std::fs::write(dir.join("expected-version"), bytes).unwrap();
-            assert_eq!(expected_version(&dir).as_deref(), want, "{bytes:?}");
-        }
-        let _ = std::fs::remove_dir_all(&dir);
+    fn version_notice_is_one_fixed_line() {
+        let line = version_notice("0.3.0", "0.3.1");
+        assert_eq!(
+            line,
+            "codemode-gateway: version 0.3.0 differs from the version the plugin expects (0.3.1); restart the Host session"
+        );
+        assert!(!line.contains('\n') && !line.contains("install.ps1"));
     }
 }

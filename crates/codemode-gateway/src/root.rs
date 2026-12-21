@@ -45,6 +45,33 @@ pub enum Folder {
     Profile,
 }
 
+/// The installed case, written once for the state root and the pointer: the `bin` directory (the parent of
+/// `install`) when `install` is named as a version `X.Y.Z` directly in `<LocalAppData>\local-codemode\bin`
+/// (ASCII case-insensitive), else None. A Known Folder that cannot be read for a version-named directory refuses.
+fn installed_bin(
+    install: &Path,
+    folder: &impl Fn(Folder) -> Option<PathBuf>,
+) -> Result<Option<PathBuf>, StartError> {
+    if !install
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(is_version)
+    {
+        return Ok(None);
+    }
+    let la = folder(Folder::LocalAppData).ok_or(StartError::InstallDir)?;
+    let bin = canonical(&la.join("local-codemode").join("bin"));
+    let parent = install.parent();
+    Ok(match (bin.as_deref().and_then(Path::to_str), parent) {
+        (Some(bin), Some(parent))
+            if parent.to_str().is_some_and(|p| bin.eq_ignore_ascii_case(p)) =>
+        {
+            Some(parent.to_path_buf())
+        }
+        _ => None,
+    })
+}
+
 /// The state root (I2). An install directory named as a version `X.Y.Z` directly in
 /// `<LocalAppData>\local-codemode\bin` has the state root `<Profile>\.local-codemode`, both Known Folders and never
 /// the environment; a Known Folder that cannot be read there refuses. Any other install directory keeps the path rule:
@@ -57,23 +84,41 @@ fn state_root_with(
     install: &Path,
     folder: impl Fn(Folder) -> Option<PathBuf>,
 ) -> Result<PathBuf, StartError> {
-    let name = install.file_name().and_then(|n| n.to_str());
-    if name.is_some_and(is_version) {
-        let la = folder(Folder::LocalAppData).ok_or(StartError::InstallDir)?;
-        let bin = canonical(&la.join("local-codemode").join("bin"));
-        let parent = install.parent().and_then(Path::to_str);
-        if let (Some(bin), Some(parent)) = (bin.as_deref().and_then(Path::to_str), parent)
-            && bin.eq_ignore_ascii_case(parent)
-        {
-            let profile = folder(Folder::Profile).ok_or(StartError::InstallDir)?;
-            return Ok(profile.join(".local-codemode"));
-        }
+    if installed_bin(install, &folder)?.is_some() {
+        let profile = folder(Folder::Profile).ok_or(StartError::InstallDir)?;
+        return Ok(profile.join(".local-codemode"));
     }
+    let name = install.file_name().and_then(|n| n.to_str());
     let bin = name.is_some_and(|n| n.eq_ignore_ascii_case("bin"));
     Ok(match install.parent() {
         Some(parent) if bin => parent.to_path_buf(),
         _ => install.to_path_buf(),
     })
+}
+
+/// The version named by the pointer file `bin\current`, only in the installed case (see [`state_root`]); None when
+/// not installed, when a Known Folder cannot be read, or when the file is absent or invalid. Valid is: a regular
+/// file that is not a link, at most 16 bytes, exactly a version in ASCII (no line end, no BOM).
+pub fn pointer(install: &Path) -> Option<String> {
+    pointer_with(install, known_folder)
+}
+
+fn pointer_with(install: &Path, folder: impl Fn(Folder) -> Option<PathBuf>) -> Option<String> {
+    use std::io::Read;
+    let path = installed_bin(install, &folder).ok()??.join("current");
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if is_link(&meta) || !meta.is_file() {
+        return None;
+    }
+    // One byte over the cap proves oversize without trusting the file length.
+    let mut bytes = Vec::new();
+    fs::File::open(&path)
+        .ok()?
+        .take(17)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let text = String::from_utf8(bytes).ok()?;
+    (text.len() <= 16 && is_version(&text)).then_some(text)
 }
 
 /// A version `X.Y.Z`: three decimal parts, none with a leading zero except `0` itself.
@@ -220,6 +265,69 @@ mod tests {
         // The real lookup reads both folders.
         assert!(known_folder(Folder::LocalAppData).is_some_and(|p| p.is_absolute()));
         assert!(known_folder(Folder::Profile).is_some_and(|p| p.is_absolute()));
+    }
+
+    #[test]
+    fn pointer_is_read_only_in_the_installed_case() {
+        let t = TestRoot::new("pointer");
+        let la = t.0.join("la");
+        let bin = la.join("local-codemode").join("bin");
+        let v = bin.join("0.3.0");
+        let other = t.0.join("elsewhere").join("0.3.0");
+        let flat = t.0.join("flat").join("bin");
+        for dir in [&v, &other, &flat] {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.parent().unwrap().join("current"), "9.9.9").unwrap();
+        }
+        let profile = t.0.join("home");
+        let both = |f: Folder| {
+            Some(if f == Folder::LocalAppData {
+                la.clone()
+            } else {
+                profile.clone()
+            })
+        };
+        assert_eq!(pointer_with(&v, both).as_deref(), Some("9.9.9"));
+        // The comparison is ASCII case-insensitive, as for the state root.
+        let upper = PathBuf::from(v.to_str().unwrap().to_ascii_uppercase());
+        assert_eq!(pointer_with(&upper, both).as_deref(), Some("9.9.9"));
+        // Not installed: no pointer is read, whatever a `current` file beside the directory says.
+        assert_eq!(pointer_with(&other, both), None);
+        assert_eq!(pointer_with(&flat, both), None);
+        assert_eq!(pointer_with(&bin, both), None);
+        // A Known Folder that cannot be read gives none, and so does one without an installed bin.
+        assert_eq!(pointer_with(&v, |_| None), None);
+        assert_eq!(
+            pointer_with(&v, |f| (f == Folder::Profile).then(|| profile.clone())),
+            None
+        );
+        let none = |f: Folder| (f == Folder::LocalAppData).then(|| t.0.join("no-la"));
+        assert_eq!(pointer_with(&v, none), None);
+        // The file: exactly a version, at most 16 bytes, no line end, no BOM, not a link or directory.
+        let current = bin.join("current");
+        for (bytes, want) in [
+            (&b"0.3.0"[..], Some("0.3.0")),
+            (b"10.20.30", Some("10.20.30")),
+            (b"0.3.0\n", None),
+            (b"0.3.0\r\n", None),
+            (b"0.3.0 ", None),
+            (b"0.3", None),
+            (b"0.3.0.1", None),
+            (b"01.3.0", None),
+            (b"v0.3.0", None),
+            (b"\xEF\xBB\xBF0.3.0", None),
+            (b"0.3.0\nextra", None),
+            (b"", None),
+            (b"1234567.1234567.123", None),
+            (b"\xFF\xFE", None),
+        ] {
+            fs::write(&current, bytes).unwrap();
+            assert_eq!(pointer_with(&v, both).as_deref(), want, "{bytes:?}");
+        }
+        fs::remove_file(&current).unwrap();
+        assert_eq!(pointer_with(&v, both), None, "absent");
+        fs::create_dir(&current).unwrap();
+        assert_eq!(pointer_with(&v, both), None, "a directory");
     }
 
     #[test]

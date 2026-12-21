@@ -7,8 +7,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use codemode_gateway::record::{
     Code, CodeCounts, HostCategory, JobResult, Method, MethodCounts, Record, RecordError, Revision,
-    WRITE_FAILED_LINE, Writer, client_version, failure_line, prune, read, records_dir,
-    valid_version, write_at,
+    WRITE_FAILED_LINE, Writer, client_version, failure_line, file_name, parse_file_name, read,
+    records_dir, valid_version, write_at,
 };
 use codemode_gateway::settings::Mode;
 use codemode_gateway::start::HintResult;
@@ -61,6 +61,35 @@ fn base() -> Record {
 
 fn parse(s: &str) -> Option<Record> {
     Record::parse(s.as_bytes())
+}
+
+/// `r` as a reader returns it after a first publication at `secs`: the same record with its time.
+fn timed(r: &Record, secs: u64) -> Record {
+    let mut r = r.clone();
+    r.time = Some(format!(
+        "1970-01-01T{:02}:{:02}:{:02}Z",
+        secs / 3600,
+        secs / 60 % 60,
+        secs % 60
+    ));
+    r
+}
+
+fn untimed(r: Option<Record>) -> Option<Record> {
+    r.map(|mut r| {
+        r.time = None;
+        r
+    })
+}
+
+/// The names in the records directory, sorted.
+fn names(t: &TestRoot) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(t.runs())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
 }
 
 #[test]
@@ -149,9 +178,13 @@ fn written_record_round_trips_with_exact_fields() {
     r.count_late();
     r.unexpressible_tools = 3;
     let p = write_at(&t.0, &r, at(1_000_000_000), 4242).unwrap();
-    assert_eq!(p, t.runs().join("20010909T014640000Z-4242.json"));
-    assert!(!t.runs().join("20010909T014640000Z-4242.json.tmp").exists());
-    assert_eq!(read(&p), Some(r.clone()));
+    assert_eq!(p, t.runs().join("cc-g-G.json"));
+    assert_eq!(names(&t), ["cc-g-G.json"], "no temporary file is left");
+    let published = Record {
+        time: Some("2001-09-09T01:46:40Z".into()),
+        ..r.clone()
+    };
+    assert_eq!(read(&p), Some(published));
     let v: serde_json::Value = serde_json::from_slice(&fs::read(&p).unwrap()).unwrap();
     let mut got: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
     got.sort_unstable();
@@ -168,6 +201,7 @@ fn written_record_round_trips_with_exact_fields() {
         "codes",
         "late_replies",
         "unexpressible_tools",
+        "time",
     ];
     want.sort_unstable();
     assert_eq!(got, want);
@@ -176,6 +210,7 @@ fn written_record_round_trips_with_exact_fields() {
     assert_eq!(v["codes"]["Timeout"], 1);
     assert_eq!(v["late_replies"], 1);
     assert_eq!(v["unexpressible_tools"], 3);
+    assert_eq!(v["time"], "2001-09-09T01:46:40Z");
     assert_eq!(v["host_revision"], "2026-07-28");
     assert_eq!(v["hint"], "UNVERIFIED");
     // The default record is the all-none, all-zero closed form.
@@ -207,7 +242,7 @@ fn canaries_and_raw_client_strings_never_reach_the_file() {
     w.publish_at(&base(), at(5)).unwrap();
     // A later version goes through the same closed forms.
     let p = w.publish_at(&r, at(6)).unwrap();
-    assert_eq!(p, t.runs().join("19700101T000005000Z-1.json"));
+    assert_eq!(p, t.runs().join("cc-g-G.json"));
     let text = fs::read_to_string(&p).unwrap();
     for banned in ["SYNTH-CANARY-RPC", "fake-client-ZZ"] {
         assert!(!text.contains(banned), "{banned}");
@@ -250,7 +285,7 @@ fn size_cap_is_16_kib_and_the_largest_record_fits() {
     w.publish_at(&base(), at(1)).unwrap();
     let p = w.publish_at(&r, at(1)).unwrap();
     assert!(fs::metadata(&p).unwrap().len() < 16 * 1024);
-    assert_eq!(read(&p), Some(r));
+    assert_eq!(read(&p), Some(timed(&r, 1)));
     // A file one byte over the cap is not read, even when it is otherwise a valid record.
     let mut text = fs::read_to_string(&p).unwrap();
     text.push_str(&" ".repeat(16 * 1024 - text.len() + 1));
@@ -269,6 +304,23 @@ fn strict_reader_rejects_schema_deviations() {
     let p = write_at(&t.0, &base(), at(1), 1).unwrap();
     let good = fs::read_to_string(&p).unwrap();
     assert!(parse(&good).is_some());
+    // A real leap day and the last second of a day are exact forms too.
+    for time in [
+        "2024-02-29T23:59:59Z",
+        "2000-02-29T00:00:00Z",
+        "9999-12-31T23:59:59Z",
+    ] {
+        assert!(
+            parse(&good.replace("1970-01-01T00:00:01Z", time)).is_some(),
+            "{time}"
+        );
+    }
+    for time in ["1900-02-29T00:00:00Z", "2023-02-29T00:00:00Z"] {
+        assert!(
+            parse(&good.replace("1970-01-01T00:00:01Z", time)).is_none(),
+            "{time}"
+        );
+    }
     let bad = [
         good.replace("\"profile\":\"cc-g\"", "\"profile\":\"CC\""),
         good.replace("\"mode\":\"G\"", "\"mode\":\"X\""),
@@ -290,6 +342,23 @@ fn strict_reader_rejects_schema_deviations() {
         good.replace("\"unexpressible_tools\":0", "\"unexpressible_tools\":\"0\""),
         good.replacen("\"ping\":0", "\"ping\":0,\"ping\":1", 1),
         good.replace("\"Busy\":0,", ""),
+        good.replace(",\"time\":\"1970-01-01T00:00:01Z\"", ""),
+        good.replace("\"time\":\"1970-01-01T00:00:01Z\"", "\"time\":1"),
+        good.replace("1970-01-01T00:00:01Z", "1970-01-01T00:00:01.000Z"),
+        good.replace("1970-01-01T00:00:01Z", "1970-01-01 00:00:01Z"),
+        good.replace("1970-01-01T00:00:01Z", "1970-01-01T00:00:01+00:00"),
+        good.replace("1970-01-01T00:00:01Z", "1970-01-01t00:00:01z"),
+        good.replace("1970-01-01T00:00:01Z", "19700101T000001Z"),
+        good.replace("1970-01-01T00:00:01Z", "1970-13-01T00:00:01Z"),
+        good.replace("1970-01-01T00:00:01Z", "1970-00-01T00:00:01Z"),
+        good.replace("1970-01-01T00:00:01Z", "1970-02-29T00:00:01Z"),
+        good.replace("1970-01-01T00:00:01Z", "1970-04-31T00:00:01Z"),
+        good.replace("1970-01-01T00:00:01Z", "1970-01-00T00:00:01Z"),
+        good.replace("1970-01-01T00:00:01Z", "1970-01-01T24:00:01Z"),
+        good.replace("1970-01-01T00:00:01Z", "1970-01-01T00:60:01Z"),
+        good.replace("1970-01-01T00:00:01Z", "1970-01-01T00:00:60Z"),
+        good.replace("1970-01-01T00:00:01Z", "+970-01-01T00:00:01Z"),
+        good.replace("1970-01-01T00:00:01Z", ""),
         format!("{good} x"),
         String::new(),
         "[]".into(),
@@ -325,12 +394,11 @@ fn write_failures_return_an_error_and_leave_nothing() {
     assert_eq!(fs::read_dir(&real).unwrap().count(), 0);
     fs::remove_dir(t.0.join("records")).unwrap();
 
-    // The same name twice is refused, and the first file is kept.
-    let t = TestRoot::new("record-fail-twice");
-    let p = write_at(&t.0, &base(), at(1), 1).unwrap();
-    let before = fs::read(&p).unwrap();
+    // A directory at the target name is refused, and nothing is left beside it.
+    let t = TestRoot::new("record-fail-directory");
+    fs::create_dir_all(t.runs().join("cc-g-G.json")).unwrap();
     assert_eq!(write_at(&t.0, &base(), at(1), 1), Err(RecordError::Io));
-    assert_eq!(fs::read(&p).unwrap(), before);
+    assert_eq!(names(&t), ["cc-g-G.json"]);
 
     // A missing root fails: no directory can be created under it.
     assert_eq!(
@@ -349,43 +417,140 @@ fn directory_is_created_when_absent() {
 }
 
 #[test]
-fn writer_rewrites_its_own_file_keeps_the_last_good_version_and_recovers() {
+fn writer_rewrites_the_file_keeps_its_first_time_and_ignores_foreign_temporary_files() {
     let t = TestRoot::new("record-versions");
     let mut w = Writer::new(&t.0, 9);
     let first = w.publish_at(&base(), at(1)).unwrap();
     let mut r = base();
     r.count_method(Method::Ping);
-    // The name is fixed at the first publication: a later time does not rename the file.
+    // The file is named by label and mode, and its time stays the first publication's.
     assert_eq!(w.publish_at(&r, at(2)).unwrap(), first);
-    assert_eq!(read(&first), Some(r.clone()));
+    assert_eq!(first, t.runs().join("cc-g-G.json"));
+    assert_eq!(read(&first), Some(timed(&r, 1)));
 
-    // A temporary file this writer did not create blocks every attempt and is left alone.
-    let blocker = t.runs().join(format!(
-        "{}.tmp",
-        first.file_name().unwrap().to_str().unwrap()
-    ));
-    fs::write(&blocker, "not ours").unwrap();
+    // Temporary files of other writers, even of this writer's own pid and the old fixed name, block nothing and are
+    // left alone.
+    let foreign = [
+        "cc-g-G.json.tmp",
+        "cc-g-G.json.9-0000000000000000.tmp",
+        "cc-g-G.json.8-ffffffffffffffff.tmp",
+    ];
+    for name in foreign {
+        fs::write(t.runs().join(name), "not ours").unwrap();
+    }
     let mut newer = r.clone();
     for _ in 0..3 {
         newer.count_method(Method::ToolsCall);
-        assert_eq!(w.publish_at(&newer, at(3)), Err(RecordError::Io));
-        assert_eq!(
-            read(&first),
-            Some(r.clone()),
-            "the last good version is kept"
-        );
+        assert_eq!(w.publish_at(&newer, at(3)).unwrap(), first);
+        assert_eq!(read(&first), Some(timed(&newer, 1)));
     }
-    assert_eq!(fs::read_to_string(&blocker).unwrap(), "not ours");
-
-    // Once the blocker is gone, the next version recovers under the same name.
-    fs::remove_file(&blocker).unwrap();
-    assert_eq!(w.publish_at(&newer, at(4)).unwrap(), first);
-    assert_eq!(read(&first), Some(newer));
-    assert_eq!(fs::read_dir(t.runs()).unwrap().count(), 1);
+    for name in foreign {
+        assert_eq!(fs::read_to_string(t.runs().join(name)).unwrap(), "not ours");
+    }
+    assert_eq!(names(&t).len(), 1 + foreign.len());
 
     // The failure line is handed out once per process.
     assert_eq!(failure_line(), Some(WRITE_FAILED_LINE));
     assert_eq!(failure_line(), None);
+}
+
+#[test]
+fn a_failed_first_attempt_does_not_fix_the_time() {
+    let t = TestRoot::new("record-first-success-time");
+    // The attempt at t=1 is blocked by a directory at the target name.
+    let target = t.runs().join("cc-g-G.json");
+    fs::create_dir_all(&target).unwrap();
+    let mut w = Writer::new(&t.0, 1);
+    assert_eq!(w.publish_at(&base(), at(1)), Err(RecordError::Io));
+    fs::remove_dir(&target).unwrap();
+    // The first success at t=3 fixes the time, a rewrite at t=4 keeps it.
+    assert_eq!(w.publish_at(&base(), at(3)).unwrap(), target);
+    assert_eq!(read(&target), Some(timed(&base(), 3)));
+    let mut r = base();
+    r.count_method(Method::Ping);
+    w.publish_at(&r, at(4)).unwrap();
+    assert_eq!(read(&target), Some(timed(&r, 3)));
+}
+
+#[test]
+fn the_newest_write_of_a_label_and_mode_wins_whoever_wrote_before() {
+    let t = TestRoot::new("record-newest-write");
+    let p = Writer::new(&t.0, 1).publish_at(&base(), at(1000)).unwrap();
+    // Another process of the same label and mode replaces the regular file and brings its own time.
+    let mut r = base();
+    r.count_method(Method::Ping);
+    assert_eq!(Writer::new(&t.0, 2).publish_at(&r, at(2000)).unwrap(), p);
+    assert_eq!(read(&p), Some(timed(&r, 2000)));
+    // Any regular file at the target is replaced, a record or not.
+    fs::write(&p, "someone else's").unwrap();
+    assert_eq!(
+        Writer::new(&t.0, 3).publish_at(&base(), at(3000)).unwrap(),
+        p
+    );
+    assert_eq!(read(&p), Some(timed(&base(), 3000)));
+    // Another label or mode is another file.
+    let mut h = base();
+    h.mode = Mode::H;
+    let other = Writer::new(&t.0, 1).publish_at(&h, at(1)).unwrap();
+    assert_eq!(other, t.runs().join("cc-g-H.json"));
+    assert_eq!(names(&t), ["cc-g-G.json", "cc-g-H.json"]);
+}
+
+#[test]
+fn concurrent_writers_of_one_file_leave_one_valid_record_and_no_temporary_file() {
+    let t = TestRoot::new("record-concurrent-writers");
+    let root = t.0.clone();
+    let threads: Vec<_> = (1..=4_u32)
+        .map(|pid| {
+            let root = root.clone();
+            std::thread::spawn(move || {
+                let mut w = Writer::new(&root, pid);
+                let mut r = base();
+                let mut ok = 0;
+                // A rename that meets another writer's replacement may fail; the next version is attempted again.
+                for _ in 0..200 {
+                    r.count_method(Method::Ping);
+                    if w.publish_at(&r, at(u64::from(pid))).is_ok() {
+                        ok += 1;
+                    }
+                    if ok == 20 {
+                        break;
+                    }
+                }
+                ok
+            })
+        })
+        .collect();
+    for thread in threads {
+        assert!(thread.join().unwrap() > 0, "a writer never published");
+    }
+    assert_eq!(names(&t), ["cc-g-G.json"]);
+    let got = read(&t.runs().join("cc-g-G.json")).unwrap();
+    assert!((1..=4).any(|pid| got.time == timed(&base(), pid).time));
+}
+
+#[test]
+fn file_names_follow_label_and_mode() {
+    assert_eq!(file_name("claude-code", Mode::H), "claude-code-H.json");
+    assert_eq!(file_name("default", Mode::G), "default-G.json");
+    for (name, want) in [
+        ("claude-code-H.json", Some(("claude-code", Mode::H))),
+        ("codex-G.json", Some(("codex", Mode::G))),
+        ("default-G.json", Some(("default", Mode::G))),
+        ("cc-g-G.json", Some(("cc-g", Mode::G))),
+        ("codex-X.json", None),
+        ("codex-g.json", None),
+        ("codex.json", None),
+        ("-G.json", None),
+        ("Codex-G.json", None),
+        ("codex-G.json.tmp", None),
+        ("codex-G.json.1-00000000000000aa.tmp", None),
+        ("codex-G.json.bak", None),
+        ("20260101T000000000Z-5.json", None),
+        ("codex-G", None),
+    ] {
+        assert_eq!(parse_file_name(name), want, "{name}");
+    }
 }
 
 #[test]
@@ -398,29 +563,29 @@ fn rewrite_under_a_concurrent_read_handle_leaves_complete_json() {
     // Opened as doctor opens it (the default sharing).
     let mut held = fs::File::open(&p).unwrap();
     let rewrite = w.publish_at(&r, at(1));
-    assert!(read(&p).is_some_and(|got| got == r || got == base()));
+    assert!(untimed(read(&p)).is_some_and(|got| got == r || got == base()));
     let mut seen = Vec::new();
     std::io::Read::read_to_end(&mut held, &mut seen).unwrap();
     assert_eq!(
-        Record::parse(&seen),
+        untimed(Record::parse(&seen)),
         Some(base()),
         "the open handle reads the old version whole"
     );
     drop(held);
     if rewrite.is_err() {
         // The allowed failure path: the old version stays, and the next attempt recovers.
-        assert_eq!(read(&p), Some(base()));
+        assert_eq!(read(&p), Some(timed(&base(), 1)));
         assert_eq!(w.publish_at(&r, at(1)).unwrap(), p);
     }
-    assert_eq!(read(&p), Some(r.clone()));
+    assert_eq!(read(&p), Some(timed(&r, 1)));
     r.count_method(Method::Ping);
     assert_eq!(w.publish_at(&r, at(1)).unwrap(), p);
-    assert_eq!(read(&p), Some(r));
-    assert_eq!(fs::read_dir(t.runs()).unwrap().count(), 1);
+    assert_eq!(read(&p), Some(timed(&r, 1)));
+    assert_eq!(names(&t).len(), 1);
 }
 
 #[test]
-fn a_target_substituted_after_the_first_publication_is_refused() {
+fn a_link_or_directory_target_is_refused_and_a_removed_one_is_recreated() {
     // A junction (reparse point) in place of the published file.
     let t = TestRoot::new("record-substituted-junction");
     let mut w = Writer::new(&t.0, 5);
@@ -437,16 +602,18 @@ fn a_target_substituted_after_the_first_publication_is_refused() {
     );
     fs::remove_dir(&p).unwrap();
 
-    // A regular file this writer did not publish, and a missing one, are refused as well.
+    // A missing target is created again; a directory is refused and left alone.
     let t = TestRoot::new("record-substituted-file");
     let mut w = Writer::new(&t.0, 6);
     let p = w.publish_at(&base(), at(1)).unwrap();
-    fs::write(&p, "someone else's").unwrap();
-    assert_eq!(w.publish_at(&base(), at(1)), Err(RecordError::Io));
-    assert_eq!(fs::read_to_string(&p).unwrap(), "someone else's");
     fs::remove_file(&p).unwrap();
-    assert_eq!(w.publish_at(&base(), at(1)), Err(RecordError::Io));
-    assert!(!p.exists());
+    assert_eq!(w.publish_at(&base(), at(2)).unwrap(), p);
+    assert_eq!(read(&p), Some(timed(&base(), 1)));
+    fs::remove_file(&p).unwrap();
+    fs::create_dir(&p).unwrap();
+    assert_eq!(w.publish_at(&base(), at(3)), Err(RecordError::Io));
+    assert!(p.is_dir() && fs::read_dir(&p).unwrap().count() == 0);
+    assert_eq!(names(&t), ["cc-g-G.json"]);
 }
 
 #[test]
@@ -455,9 +622,6 @@ fn a_failure_after_the_writer_created_its_temporary_file_removes_only_that_file(
     let t = TestRoot::new("record-own-tmp");
     let mut w = Writer::new(&t.0, 4);
     let p = w.publish_at(&base(), at(1)).unwrap();
-    let tmp = t
-        .runs()
-        .join(format!("{}.tmp", p.file_name().unwrap().to_str().unwrap()));
     let mut r = base();
     r.count_method(Method::Ping);
     // A reader that shares only reading: the writer creates and fills its temporary file, then the rename fails.
@@ -466,81 +630,25 @@ fn a_failure_after_the_writer_created_its_temporary_file_removes_only_that_file(
         .share_mode(1) // FILE_SHARE_READ
         .open(&p)
         .unwrap();
+    fs::write(
+        t.runs().join("cc-g-G.json.1-0000000000000001.tmp"),
+        "foreign",
+    )
+    .unwrap();
     assert_eq!(w.publish_at(&r, at(2)), Err(RecordError::Io));
-    assert!(!tmp.exists(), "the writer's own temporary file is removed");
+    assert_eq!(
+        names(&t),
+        ["cc-g-G.json", "cc-g-G.json.1-0000000000000001.tmp"],
+        "only the writer's own temporary file is removed"
+    );
+    fs::remove_file(t.runs().join("cc-g-G.json.1-0000000000000001.tmp")).unwrap();
     drop(held);
-    assert_eq!(read(&p), Some(base()), "the last good version is kept");
+    assert_eq!(
+        read(&p),
+        Some(timed(&base(), 1)),
+        "the last good version is kept"
+    );
     assert_eq!(w.publish_at(&r, at(3)).unwrap(), p);
-    assert_eq!(read(&p), Some(r));
-    assert_eq!(fs::read_dir(t.runs()).unwrap().count(), 1);
-}
-
-#[test]
-fn prune_keeps_the_newest_100() {
-    let t = TestRoot::new("record-prune");
-    let dir = t.runs();
-    // Missing directory: nothing happens.
-    prune(&dir);
-    assert!(!dir.exists());
-    fs::create_dir_all(&dir).unwrap();
-    let name = |i: u64| {
-        format!(
-            "19700101T{:02}{:02}{:02}000Z-{i}.json",
-            i / 3600,
-            i / 60 % 60,
-            i % 60
-        )
-    };
-    for i in 1..=105 {
-        fs::write(dir.join(name(i)), "x").unwrap();
-    }
-    // Temporary files of an old and of a kept name, other names, a record-named directory and a link.
-    fs::write(dir.join(format!("{}.tmp", name(2))), "x").unwrap();
-    fs::write(dir.join(format!("{}.tmp", name(105))), "x").unwrap();
-    let others = [
-        "notes.txt",
-        "20700101T000000000Z-1.json.bak",
-        "X20700101T000000000Z-1.json",
-    ];
-    for other in others {
-        fs::write(dir.join(other), "x").unwrap();
-    }
-    let elsewhere = t.0.join("elsewhere");
-    fs::create_dir_all(&elsewhere).unwrap();
-    fs::write(elsewhere.join("keep.txt"), "x").unwrap();
-    let linked = dir.join("19690101T000000000Z-1.json");
-    junction(&linked, &elsewhere);
-    let sub = dir.join("19680101T000000000Z-1.json");
-    fs::create_dir(&sub).unwrap();
-
-    prune(&dir);
-    let left: Vec<String> = fs::read_dir(&dir)
-        .unwrap()
-        .map(|e| e.unwrap().file_name().into_string().unwrap())
-        .collect();
-    // The 100 newest names (6..=105) and the newest name's temporary file remain; 1..=5 and the tmp of 2 are gone.
-    for i in 1..=105 {
-        assert_eq!(left.contains(&name(i)), i > 5, "{i}");
-    }
-    assert!(!left.contains(&format!("{}.tmp", name(2))));
-    assert!(left.contains(&format!("{}.tmp", name(105))));
-    for other in others {
-        assert!(left.contains(&other.to_owned()), "{other}");
-    }
-    assert!(linked.exists() && sub.exists() && elsewhere.join("keep.txt").exists());
-    // A second sweep changes nothing.
-    prune(&dir);
-    assert_eq!(fs::read_dir(&dir).unwrap().count(), left.len());
-    // A records path that is a link is not entered.
-    let other = t.0.join("other-root");
-    fs::create_dir_all(&other).unwrap();
-    for i in 1..=101 {
-        fs::write(other.join(name(i)), "x").unwrap();
-    }
-    let via = t.0.join("via");
-    junction(&via, &other);
-    prune(&via);
-    assert_eq!(fs::read_dir(&other).unwrap().count(), 101);
-    fs::remove_dir(&linked).unwrap();
-    fs::remove_dir(&via).unwrap();
+    assert_eq!(read(&p), Some(timed(&r, 1)));
+    assert_eq!(names(&t).len(), 1);
 }

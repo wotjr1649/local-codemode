@@ -473,59 +473,65 @@ fn version_3_warns_and_observes() {
 }
 
 #[test]
-fn serve_prunes_old_records() {
-    let install = Install::new("install-prune");
+fn serve_keeps_every_file_of_the_records_directory() {
+    let install = Install::new("install-no-retention");
     install.write_settings(r#"{"version":3,"record":false}"#);
     let dir = install.root.join("records");
     std::fs::create_dir_all(&dir).unwrap();
-    let name = |i: u32| {
-        format!(
-            "19700101T{:02}{:02}{:02}000Z-{i}.json",
-            i / 3600,
-            i / 60 % 60,
-            i % 60
-        )
+    // Old-form record files, temporary files and other names: nothing prunes or sweeps them.
+    let mut kept: Vec<String> = (1..=105)
+        .map(|i| format!("19700101T000000{i:03}Z-{i}.json"))
+        .collect();
+    kept.extend(
+        [
+            "notes.txt",
+            "codex-G.json.1-00000000000000aa.tmp",
+            "codex-G.json.tmp",
+            "20700101T000000000Z-1.json.bak",
+        ]
+        .map(str::to_owned),
+    );
+    for name in &kept {
+        std::fs::write(dir.join(name), "x").unwrap();
+    }
+    let listing = || {
+        let mut names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
     };
-    for i in 1..=105 {
-        std::fs::write(dir.join(name(i)), "x").unwrap();
-    }
-    for other in ["notes.txt", "20700101T000000000Z-1.json.bak"] {
-        std::fs::write(dir.join(other), "x").unwrap();
-    }
-    std::fs::write(dir.join(format!("{}.tmp", name(1))), "x").unwrap();
-    // record false: nothing is written, yet the sweep runs.
+    kept.sort();
+    // record false: nothing is written either.
     let mut gw = Gw::serve(&install, &["--host", "codex"]);
     gw.initialize("codex-mcp-client");
     assert_eq!(gw.end(), 0);
-    let mut left: Vec<String> = std::fs::read_dir(&dir)
-        .unwrap()
-        .map(|e| e.unwrap().file_name().into_string().unwrap())
-        .collect();
-    left.sort();
-    assert_eq!(
-        left.iter().filter(|n| n.ends_with(".json")).count(),
-        100,
-        "{left:?}"
-    );
-    assert!(!left.contains(&name(5)) && left.contains(&name(6)));
-    assert!(!left.contains(&format!("{}.tmp", name(1))));
-    assert!(left.contains(&"notes.txt".to_owned()));
-    // With record true the process adds its own file after the sweep, which keeps 100 names first.
-    for i in 106..=108 {
-        std::fs::write(dir.join(name(i)), "x").unwrap();
-    }
+    assert_eq!(listing(), kept);
+    // With record true the process adds only the file of its label and mode.
     install.write_settings(r#"{"version":3}"#);
     let mut gw = Gw::serve(&install, &["--host", "codex"]);
     gw.initialize("codex-mcp-client");
     assert_eq!(gw.end(), 0);
-    let names: Vec<String> = std::fs::read_dir(&dir)
-        .unwrap()
-        .map(|e| e.unwrap().file_name().into_string().unwrap())
-        .filter(|n| n.ends_with(".json"))
-        .collect();
-    assert_eq!(names.len(), 100 + 1, "{names:?}");
-    assert!(names.contains(&name(9)) && !names.contains(&name(8)));
-    assert_eq!(names.iter().filter(|n| !n.starts_with("1970")).count(), 1);
+    let mut with_record = kept.clone();
+    with_record.push("codex-G.json".to_owned());
+    with_record.sort();
+    assert_eq!(listing(), with_record);
+    let record: Value =
+        serde_json::from_slice(&std::fs::read(dir.join("codex-G.json")).unwrap()).unwrap();
+    let time = record["time"].as_str().unwrap();
+    assert_eq!(time.len(), 20, "{time}");
+    // A second process of the same label and mode replaces the file: still one new file, and doctor reports the
+    // time of the record it reads.
+    let mut gw = Gw::serve(&install, &["--host", "codex"]);
+    gw.initialize("codex-mcp-client");
+    assert_eq!(gw.end(), 0);
+    assert_eq!(listing(), with_record);
+    let record: Value =
+        serde_json::from_slice(&std::fs::read(dir.join("codex-G.json")).unwrap()).unwrap();
+    let d = doctor(&install, &["--host", "codex"]);
+    assert_eq!(d["observation"]["time"], record["time"]);
+    assert_eq!(d["invalid_records"], 0);
 }
 
 #[test]
@@ -947,38 +953,23 @@ fn doctor_rows() {
     );
 }
 
-/// S8: one fixed stderr line on a differing valid `expected-version`, nothing for an equal, malformed or oversized one;
-/// serving goes on, and doctor shows only a valid value.
+/// S6: the pointer `bin\current` is read only for an install directory `<Known Folder LocalAppData>\local-codemode\bin\<V>`
+/// (unit-tested with injected Known Folders in `root.rs`), so a copy in a private root prints no notice and doctor
+/// reports no expected version, whatever files lie beside it; an `expected-version` file is not read at all.
 #[test]
-fn version_notice() {
-    let own = env!("CARGO_PKG_VERSION");
-    let notice = format!(
-        "codemode-gateway: version {own} differs from the version the plugin expects (9.9.9); close Host sessions and run install.ps1 -Action Update"
-    );
-    for (content, want_notice, shown) in [
-        ("9.9.9\n".to_owned(), true, Some("9.9.9")),
-        (format!("{own}\n"), false, Some(own)),
-        ("9.9\n".to_owned(), false, None),
-        ("9.9.9\nextra\n".to_owned(), false, None),
-        ("9".repeat(40), false, None),
-    ] {
-        let install = Install::new("version-notice");
-        std::fs::write(install.root.join("expected-version"), &content).unwrap();
-        let mut gw = Gw::serve(&install, &[]);
-        gw.initialize("claude-code");
-        gw.send(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}));
-        assert!(gw.recv()["result"]["tools"].is_array());
-        assert_eq!(gw.end(), 0);
-        let err = gw.stderr_text();
-        assert_eq!(
-            err.lines().filter(|l| *l == notice).count(),
-            usize::from(want_notice),
-            "{content:.20}: {err}"
-        );
-        assert!(!err.contains("expects") || want_notice, "{err}");
-        let d = doctor(&install, &[]);
-        assert_eq!(d["expected_version"].as_str(), shown, "{content:.20}");
-    }
+fn no_version_notice_outside_the_installed_layout() {
+    let install = Install::new("version-notice");
+    // The old file, a pointer in the private bin and one beside it, all naming another version.
+    std::fs::write(install.root.join("expected-version"), "9.9.9\n").unwrap();
+    std::fs::write(install.bin.join("current"), "9.9.9").unwrap();
+    std::fs::write(install.root.join("current"), "9.9.9").unwrap();
+    let mut gw = Gw::serve(&install, &[]);
+    gw.initialize("claude-code");
+    gw.send(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}));
+    assert!(gw.recv()["result"]["tools"].is_array());
+    assert_eq!(gw.end(), 0);
+    assert_eq!(gw.stderr_text(), "");
+    assert_eq!(doctor(&install, &[])["expected_version"], Value::Null);
 }
 
 /// S2 at process level: without `--host` the Host comes from the first client identity, once; the key is the valid

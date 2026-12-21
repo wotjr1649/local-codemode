@@ -16,8 +16,6 @@ use crate::start::{HintResult, Refusal, StartError};
 
 /// Must equal the pinned rmcp version in Cargo.toml (checked by a test).
 pub const RMCP_VERSION: &str = "3.13.0";
-/// doctor reads at most this many of the newest record files by name.
-pub const MAX_RECORD_FILES: usize = 100;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SynthCheck {
@@ -181,7 +179,7 @@ pub struct Inputs<'a> {
     pub core: SynthCheck,
     /// The worker image beside the core (S4), by its leaf.
     pub worker: SynthCheck,
-    /// The value of `<root>\expected-version` when valid (S8), else None.
+    /// The version the pointer file `bin\current` names (S6) in the installed case when it is valid, else None.
     pub expected_version: Option<&'a str>,
     /// The core's OS check (S4), or [`OsCheck::UNAVAILABLE`].
     pub os: OsCheck,
@@ -193,7 +191,7 @@ pub struct Observation {
     pub host_revision: Revision,
     pub synth_revision: Revision,
     pub job: JobResult,
-    /// ISO 8601 UTC, taken from the record file name.
+    /// RFC 3339 UTC, the record's `time` field: the writer's first publication.
     pub time: String,
     /// The record's client category; set only when the profile has no Host (a version 3 start, I7).
     pub host: Option<HostCategory>,
@@ -205,33 +203,10 @@ pub struct Scan {
     pub invalid_records: usize,
 }
 
-/// "YYYYMMDDTHHMMSSmmmZ-<pid>.json" to "YYYY-MM-DDTHH:MM:SS.mmmZ"; None for any other name.
-pub(crate) fn name_time(name: &str) -> Option<String> {
-    let (t, rest) = name.split_once('-')?;
-    let pid = rest.strip_suffix(".json")?;
-    let b = t.as_bytes();
-    let shape = b.len() == 19
-        && b[8] == b'T'
-        && b[18] == b'Z'
-        && b[..8].iter().chain(&b[9..18]).all(u8::is_ascii_digit);
-    (shape && !pid.is_empty() && pid.bytes().all(|c| c.is_ascii_digit())).then(|| {
-        format!(
-            "{}-{}-{}T{}:{}:{}.{}Z",
-            &t[..4],
-            &t[4..6],
-            &t[6..8],
-            &t[9..11],
-            &t[11..13],
-            &t[13..15],
-            &t[15..18]
-        )
-    })
-}
-
-/// The newest valid record, among the 100 newest files by name, whose profile, Host and mode equal the
-/// profile's and whose Host revision is not none. A profile without a Host (version 3) matches on label and mode
-/// only, whatever the record's client category. Every other file in the window that is not a valid record
-/// is counted and never printed; a valid record of another profile is just skipped.
+/// The valid record of the requested label and mode when its Host revision is not none: the one file
+/// `<label>-<mode>.json`. Every other file of that name form (any label, any mode) that is not a valid record of
+/// its own name is counted and never printed; a valid record of another label or mode is just skipped. Files of any
+/// other name, temporary files included, are neither read nor counted.
 pub fn scan(root: &Path, name: &str, profile: &Profile) -> Scan {
     let dir = record::records_dir(root);
     let mut out = Scan::default();
@@ -247,23 +222,19 @@ pub fn scan(root: &Path, name: &str, profile: &Profile) -> Scan {
     let Ok(entries) = fs::read_dir(&dir) else {
         return out;
     };
-    let mut names: Vec<String> = entries
-        .filter_map(Result::ok)
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .collect();
-    names.sort_unstable_by(|a, b| b.cmp(a));
-    names.truncate(MAX_RECORD_FILES);
-    for file in names {
-        let rec = name_time(&file).and_then(|t| record::read(&dir.join(&file)).map(|r| (t, r)));
+    for entry in entries.filter_map(Result::ok) {
+        let file = entry.file_name().to_string_lossy().into_owned();
+        let Some((label, mode)) = record::parse_file_name(&file) else {
+            continue;
+        };
+        let rec = record::read(&dir.join(&file))
+            .filter(|r| r.profile == label && r.mode == mode)
+            .and_then(|r| Some((r.time.clone()?, r)));
         let Some((time, r)) = rec else {
             out.invalid_records += 1;
             continue;
         };
-        if out.observation.is_none()
-            && r.profile == name
-            && r.mode == profile.mode
-            && r.host_revision != Revision::None
-        {
+        if label == name && mode == profile.mode && r.host_revision != Revision::None {
             out.observation = Some(Observation {
                 host_revision: r.host_revision,
                 synth_revision: r.synth_revision,
