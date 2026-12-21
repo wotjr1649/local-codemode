@@ -16,7 +16,8 @@ use std::time::{Duration, Instant};
 
 use codemode_protocol::{NET_MCAST4, NET_MCAST6};
 
-/// DNS_QUERY_MULTICAST_ONLY: mDNS만 쓴다(unicast·LLMNR·NetBIOS·hosts 없음).
+/// DNS_QUERY_MULTICAST_ONLY: a multicast-only query (no unicast DNS). The flag does not by itself exclude LLMNR; the
+/// harness observes mDNS.
 pub const DNS_QUERY_MULTICAST_ONLY: u64 = 0x400;
 const DNS_TYPE_A: u16 = 1;
 const DNS_QUERY_REQUEST_VERSION1: u32 = 1;
@@ -39,6 +40,16 @@ const SO_REUSEADDR: i32 = 4;
 const IPPROTO_IPV6: i32 = 41;
 const IPV6_MULTICAST_HOPS: i32 = 10;
 const AF_INET: i32 = 2;
+const AF_INET6: i32 = 23;
+const AF_UNSPEC: u32 = 0;
+/// GAA_FLAG_SKIP_UNICAST, _ANYCAST, _MULTICAST, _DNS_SERVER and _FRIENDLY_NAME: only the adapter fields are read.
+const GAA_SKIP_LISTS: u32 = 0x01 | 0x02 | 0x04 | 0x08 | 0x20;
+const ERROR_BUFFER_OVERFLOW: u32 = 111;
+const ERROR_NO_DATA: u32 = 232;
+const IF_OPER_STATUS_UP: u32 = 1;
+const IP_ADAPTER_NO_MULTICAST: u32 = 0x0010;
+const IP_ADAPTER_IPV4_ENABLED: u32 = 0x0080;
+const IP_ADAPTER_IPV6_ENABLED: u32 = 0x0100;
 const SOCK_DGRAM: i32 = 2;
 const IPPROTO_UDP: i32 = 17;
 const INVALID_SOCKET: usize = !0;
@@ -109,6 +120,37 @@ struct SockaddrIn {
     zero: [u8; 8],
 }
 
+#[repr(C)]
+struct SockaddrIn6 {
+    family: u16,
+    port: [u8; 2],
+    flowinfo: u32,
+    addr: [u8; 16],
+    scope_id: u32,
+}
+
+/// The head of `IP_ADAPTER_ADDRESSES_LH` (iptypes.h order) up to `Ipv6IfIndex`; only these fields are read.
+#[repr(C)]
+struct AdapterHead {
+    length: u32,
+    if_index: u32,
+    next: *const AdapterHead,
+    adapter_name: *const u8,
+    /// FirstUnicastAddress, FirstAnycastAddress, FirstMulticastAddress, FirstDnsServerAddress, DnsSuffix, Description,
+    /// FriendlyName.
+    pointers: [*const c_void; 7],
+    physical_address: [u8; 8],
+    physical_address_length: u32,
+    flags: u32,
+    mtu: u32,
+    if_type: u32,
+    oper_status: u32,
+    ipv6_if_index: u32,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::offset_of!(AdapterHead, ipv6_if_index) == 108);
+
 type Release = unsafe extern "system" fn(*mut c_void) -> u32;
 
 /// IBackgroundCopyManager(bits.h 순서: IUnknown 3, CreateJob, GetJob, EnumJobs, GetErrorDescription).
@@ -159,6 +201,8 @@ const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
 type DnsQueryExFn =
     unsafe extern "system" fn(*const DnsQueryRequest, *mut DnsQueryResult, *mut c_void) -> i32;
 type DnsFreeFn = unsafe extern "system" fn(*const c_void, i32);
+type GetAdaptersAddressesFn =
+    unsafe extern "system" fn(u32, u32, *mut c_void, *mut AdapterHead, *mut u32) -> u32;
 type WinHttpOpenFn =
     unsafe extern "system" fn(*const u16, u32, *const u16, *const u16, u32) -> *mut c_void;
 type GetProxyForUrlFn = unsafe extern "system" fn(
@@ -204,7 +248,7 @@ fn procs<const N: usize>(dll: &str, names: [&CStr; N]) -> Result<[*mut c_void; N
 unsafe extern "system" {
     fn socket(af: i32, kind: i32, protocol: i32) -> usize;
     fn setsockopt(s: usize, level: i32, name: i32, value: *const u8, len: i32) -> i32;
-    fn bind(s: usize, addr: *const SockaddrIn, len: i32) -> i32;
+    fn bind(s: usize, addr: *const c_void, len: i32) -> i32;
     fn closesocket(s: usize) -> i32;
     fn WSAGetLastError() -> i32;
 }
@@ -610,25 +654,42 @@ pub fn set_multicast_hops_v6(s: &UdpSocket, hops: u32) -> io::Result<()> {
 
 /// 0.0.0.0:port에 SO_REUSEADDR로 묶은 UDP socket(mDNS 5353처럼 다른 수신자와 나눠 쓰는 port, Host 수신기 전용).
 pub fn shared_udp4(port: u16) -> io::Result<UdpSocket> {
-    // std socket을 한 번 만들어 WinSock 초기화(WSAStartup)를 std에 맡긴다.
-    drop(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?);
-    // SAFETY: 고정 인자로 socket을 만든다.
-    let s = unsafe { socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP) };
-    if s == INVALID_SOCKET {
-        // SAFETY: 방금 실패한 WinSock 호출의 오류를 읽기만 한다.
-        return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
-    }
-    let on = 1u32.to_ne_bytes();
     let addr = SockaddrIn {
         family: AF_INET as u16,
         port: port.to_be_bytes(),
         addr: [0; 4],
         zero: [0; 8],
     };
-    // SAFETY: 방금 만든 socket과 지역 값만 넘긴다.
+    shared_udp(AF_INET, (&raw const addr).cast(), size_of::<SockaddrIn>())
+}
+
+/// The IPv6 counterpart of [`shared_udp4`]: `[::]:port` with `SO_REUSEADDR` (IPv6 only, the Windows default), Host
+/// receivers only.
+pub fn shared_udp6(port: u16) -> io::Result<UdpSocket> {
+    let addr = SockaddrIn6 {
+        family: AF_INET6 as u16,
+        port: port.to_be_bytes(),
+        flowinfo: 0,
+        addr: [0; 16],
+        scope_id: 0,
+    };
+    shared_udp(AF_INET6, (&raw const addr).cast(), size_of::<SockaddrIn6>())
+}
+
+fn shared_udp(family: i32, addr: *const c_void, len: usize) -> io::Result<UdpSocket> {
+    // std socket을 한 번 만들어 WinSock 초기화(WSAStartup)를 std에 맡긴다.
+    drop(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?);
+    // SAFETY: 고정 인자로 socket을 만든다.
+    let s = unsafe { socket(family, SOCK_DGRAM, IPPROTO_UDP) };
+    if s == INVALID_SOCKET {
+        // SAFETY: 방금 실패한 WinSock 호출의 오류를 읽기만 한다.
+        return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
+    }
+    let on = 1u32.to_ne_bytes();
+    // SAFETY: The socket just made, a local value and the caller's live address of `len` bytes for this family.
     let ok = unsafe {
         setsockopt(s, SOL_SOCKET, SO_REUSEADDR, on.as_ptr(), 4) == 0
-            && bind(s, &addr, size_of::<SockaddrIn>() as i32) == 0
+            && bind(s, addr, len as i32) == 0
     };
     if !ok {
         // SAFETY: 실패 오류를 읽고 이 socket을 닫는다.
@@ -638,6 +699,64 @@ pub fn shared_udp4(port: u16) -> io::Result<UdpSocket> {
     }
     // SAFETY: 이 함수가 만든 유효한 socket의 소유권을 std로 넘긴다.
     Ok(unsafe { UdpSocket::from_raw_socket(s as RawSocket) })
+}
+
+/// Whether an adapter takes the mDNS receivers, as (IPv4, IPv6): it is up, multicast-capable and has the family enabled.
+pub fn mdns_eligible(flags: u32, oper_status: u32) -> (bool, bool) {
+    let ok = oper_status == IF_OPER_STATUS_UP && flags & IP_ADAPTER_NO_MULTICAST == 0;
+    (
+        ok && flags & IP_ADAPTER_IPV4_ENABLED != 0,
+        ok && flags & IP_ADAPTER_IPV6_ENABLED != 0,
+    )
+}
+
+/// The ip_mreq interface-index form of an IPv4 interface index: an address in 0.0.0.0/8 whose low 24 bits, in network
+/// byte order, are the index. None for 0 or an index above 24 bits, which must never fall back to the default interface.
+pub fn ipv4_index_addr(index: u32) -> Option<Ipv4Addr> {
+    (1..=0x00FF_FFFF)
+        .contains(&index)
+        .then(|| Ipv4Addr::from(index))
+}
+
+/// Host only: the interface indexes for the mDNS receivers, as (IPv4 `IfIndex`es, IPv6 `Ipv6IfIndex`es) of the adapters
+/// [`mdns_eligible`] accepts, from `GetAdaptersAddresses` (loaded dynamically). Err is the failed stage and its code.
+pub fn mdns_interfaces() -> Result<(Vec<u32>, Vec<u32>), Failed> {
+    let [get] = procs("iphlpapi.dll", [c"GetAdaptersAddresses"])?;
+    // SAFETY: 같은 이름 export의 문서화된 서명이다.
+    let get = unsafe { std::mem::transmute::<*mut c_void, GetAdaptersAddressesFn>(get) };
+    let mut size: u32 = 16 * 1024;
+    for _ in 0..4 {
+        // u64 cells keep the list 8-byte aligned for its pointers.
+        let mut buf = vec![0u64; (size as usize).div_ceil(8)];
+        let head = buf.as_mut_ptr().cast::<AdapterHead>();
+        // SAFETY: A writable buffer of at least `size` bytes and a live size cell; the address lists are skipped.
+        let rc = unsafe { get(AF_UNSPEC, GAA_SKIP_LISTS, null_mut(), head, &mut size) };
+        match rc {
+            0 => {}
+            ERROR_BUFFER_OVERFLOW => continue,
+            ERROR_NO_DATA => return Ok((Vec::new(), Vec::new())),
+            _ => return Err(("adapters", rc as i32)),
+        }
+        let (mut v4, mut v6) = (Vec::new(), Vec::new());
+        let mut entry = head.cast_const();
+        while !entry.is_null() {
+            // SAFETY: A node of the list the call just wrote into `buf`, which outlives this loop.
+            let a = unsafe { &*entry };
+            if (a.length as usize) < size_of::<AdapterHead>() {
+                return Err(("adapters", 0));
+            }
+            let (four, six) = mdns_eligible(a.flags, a.oper_status);
+            if four {
+                v4.push(a.if_index);
+            }
+            if six {
+                v6.push(a.ipv6_if_index);
+            }
+            entry = a.next;
+        }
+        return Ok((v4, v6));
+    }
+    Err(("adapters", ERROR_BUFFER_OVERFLOW as i32))
 }
 
 /// 서비스 (시작 유형, 현재 상태, DelayedAutoStart)를 조회 권한으로만 읽는다. Err는 Win32 오류(예: 1060 없음)다.
