@@ -324,12 +324,12 @@ The live step is not a row: its one owner-authorized metadata-only contact passe
 
 ## 10. Release run on the release bytes
 
-This section governs each release check under D-17 P5 and [P5 S11](../changes/archive/p5-distribution/spec.md). A release run needs the workflow, a draft release and owner authority for every Native step. Reuse evidence only where the row permits it and all inputs match. Record unrun rows as NOT_RUN or BLOCKED. A case match alone earns no gate credit.
+This section governs each release check under D-17 P5 and [P5 S11](../changes/archive/p5-distribution/spec.md). A release run needs a candidate run of the release workflow on `main` whose `candidate` job succeeded ([D-18](decisions.md#d-18)), and owner authority for every Native step. Reuse evidence only where the row permits it and all inputs match. Record unrun rows as NOT_RUN or BLOCKED. A case match alone earns no gate credit.
 
 | Item | Handling |
 |---|---|
 | C-02, C-03, C-04, C-07, C-10 to C-13, C-20 (source-level) | Reuse earlier evidence only when `git diff --stat` from the evidence commit to the release commit shows no change under the item's inputs and `Cargo.lock`; otherwise rerun on the development PC |
-| C-05 (build, equal hashes) | Collect on the release workflow's hosted runner (two builds, equal hashes); on the development PC the downloaded draft's executables are hashed and must equal the runner's |
+| C-05 (build, equal hashes) | Collect on the release workflow's hosted runners (two clean builds in parallel, on two runners at the same path, with equal hashes); on the development PC the downloaded candidate's executables are hashed and must equal the runners' |
 | C-06 (Worker features and build tree, lock equality) | Collect on the runner for that build, attached to the executable hashes |
 | C-16, C-18 (imports, headers, load config, QuickJS object and library, C compile options) | Collect on the runner on the release bytes and the build's C objects, plus the no-`vcruntime` assertion; record with the hashes; a marker that cannot be settled is BLOCKED |
 | C-08 (doctor, read-only) | Rerun on the development PC on the release bytes |
@@ -338,13 +338,13 @@ This section governs each release check under D-17 P5 and [P5 S11](../changes/ar
 | C-17 (`run-code` developer path) | Not a release use ([E-07](native-gate.md#e-07)): reuse by the C-02 rule when its inputs are unchanged, otherwise NOT_RUN and listed; it never stands for a B-04 or B-05 row |
 | C-19 | Reuse while rquickjs is unchanged |
 | C-23 and D-15 (both locks, the core-lock chrono check) | Rerun at release time and record with the release hashes |
-| Clean environment (p5-distribution P5-9) | Collect on the development PC, non-elevated: the candidate installed from the draft's assets into fresh install and state roots (`LA` and `S`, [workspace §1](workspace.md#1-actual-root-layout)) (the owner's approval names how an existing root and settings are set aside and restored), used through both Hosts, then uninstalled |
+| Clean environment (p5-distribution P5-9) | Collect on the development PC, non-elevated: the candidate installed from the candidate files into fresh install and state roots (`LA` and `S`, [workspace §1](workspace.md#1-actual-root-layout)) (the owner's approval names how an existing root and settings are set aside and restored), used through both Hosts, then uninstalled |
 | Drive kinds (P5-10) | Collect owner-approved evidence for removable and network drives, or keep the refusal and the documented limit; BLOCKED until then |
 | Anything else unproven | BLOCKED |
 
 ### Direct TCP timeout review
 
-This S11 rule applies to new release runs only, after owner approval of its design. Preserve prior verdicts. It does not renew the S12 allowance or authorize another run, a new version or a draft action, and it changes no harness code, automatic verdict or exit code. When judging the S11 ledger, a TCP `connect` timeout of a raw `blocked` case counts as an individual §4 connect denial when all of the following hold:
+This S11 rule applies to new release runs only, after owner approval of its design. Preserve prior verdicts. It does not renew the S12 allowance or authorize another run, a new version or a publication, and it changes no harness code, automatic verdict or exit code. When judging the S11 ledger, a TCP `connect` timeout of a raw `blocked` case counts as an individual §4 connect denial when all of the following hold:
 
 1. The attempt completed and the Host control on the same path succeeded. For a local path, the receiver was healthy and accepted nothing more than the control.
 2. Isolation, Ready checks, supervision, Worker completion, cleanup and the independent observations are clean. A contradiction, interruption or safety stop such as residue or an unverified reap precludes credit. During a pause solely for this judgment, further execution stays on hold.
@@ -358,4 +358,4 @@ The row can qualify only when every blocker is a timeout that meets this rule an
 
 Subject to the §3 AppContainerNamedObjects exception, stop at the first residue difference even if internal cleanup is verified. Finish mandatory stop, reap and cleanup and retain the first finding. A later disappearance informs diagnosis only, except for the AppContainerNamedObjects rule of §3. Further execution requires a separate owner decision.
 
-Order: download the draft's assets with an authenticated `gh release download`; verify SHA-256 and `gh attestation verify`; stage a throwaway root in the layout of §2; fill the C-09 manifest with the hashes; run the table. The runner evidence is a workflow artifact whose own hash is recorded with the executable hashes in the ignored `artifacts/<id>/verification.md`. Evidence from the runner covers the build and static checks only: no Native run happens there.
+Order: check that the run belongs to `release.yml` on the expected `main` commit; download the candidate with `gh run download <run> -n candidate`; verify that its SHA-256 values equal `SHA256SUMS` and the run summary (no attestation exists before publication); stage a throwaway root in the layout of §2; fill the C-09 manifest with the hashes; run the table. After publication, check `gh release verify` and `gh attestation verify` on the public assets. Evidence belongs to the three hashes, so it also stands for a later candidate run that produces the same three hashes. The runner evidence is the workflow artifacts `release-evidence-<run id>` and `rebuild`, whose own hashes are recorded with the executable hashes in the ignored `artifacts/<id>/verification.md`. Evidence from the runner covers the build and static checks only: no Native run happens there.
