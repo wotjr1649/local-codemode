@@ -3,41 +3,44 @@ Status: draft
 
 ## Problem
 
-The owner made a marketplace listing outside this repository conditional on proof that local-codemode performs and helps (2026-12-20). The owner's directive asks for fixed-task A/B comparisons against direct MCP and the Hosts' own code modes (Claude Code, Codex), checks of current Claude Code, Codex and Cloudflare developments and of cmcp, Skarn and other MCP implementations, adoption of what is worth adopting, and analysis of the "Local Code Mode improvement proposals" of a third-party research report. No measurement exists yet: [gateway §6](../../specs/gateway.md#6-claim-rules-and-measurement) defines the comparison conditions O, Native, G and H and the claim rules, and [product §6](../../specs/product.md#6-value-measurement) leaves the margin and repetitions to an owner decision.
+The owner made a marketplace listing outside this repository conditional on proof that local-codemode performs and helps (2026-12-20). The owner's directive asks for fixed-task A/B comparisons against direct MCP and the Hosts' own code modes (Claude Code, Codex), checks of current Claude Code, Codex and Cloudflare developments and of cmcp, Skarn and other MCP implementations, adoption of what is worth adopting, and analysis of the "Local Code Mode improvement proposals" of a third-party research report. No measurement exists yet: [gateway §6](../../specs/gateway.md#6-claim-rules-and-measurement) defines the comparison conditions and the claim rules. The first revision of this plan pinned v0.1.1 and was never run; the current release is v0.3.1.
 
 ## Outcome
 
-- A fixed, versioned task set and harness measure each arm under recorded Host versions, model and settings: tokens (including definitions and retries), turns, task success, wall time and latency p50/p95 including Worker startup, memory of the Host-side processes, the Gateway, the core and the Worker, and startup latency.
-- The results support or refute each claim the owner approves before measurement, under the gateway §6 claim rules, and are recorded in ignored evidence with a redacted summary.
+- For Claude Code first, a fixed task set and harness measure `run_code` (G) against plain MCP calls (O) and Claude Code's own code mode (Native): (a) total tokens and turns, (b) task success, (c) added latency per run. Wall time, memory and startup latency are recorded as measured.
+- Three steps, each with its own approval: latency without a model, a pilot of 18 runs, and the main measurement of 180 runs, approved only after the pilot's cost is known. Latency is measured on v0.3.1 as the "before" and again, with the same script, on the next version; the pilot and the main measurement run on the next version only.
+- The results support, refute or leave undecided each claim of the spec, under the gateway §6 claim rules, and are recorded in ignored evidence with a redacted summary.
+- The latency step keeps the cost of 16 serial calls on both versions, so that the parallel calls of the next version can be compared with v0.3.1.
 - An architecture comparison with Claude Code Code Mode, Codex code mode, Cloudflare Code Mode, cmcp, Skarn and Bifrost Code Mode rests on their primary sources and published numbers, each with its measurement conditions.
 - Each improvement candidate (below) has a disposition: adopted through its own reviewed change, measured first, or rejected with a reason.
 
 ## Affected users and systems
 
-Prospective users deciding from the listing; the Gateway and core only through later adopted changes; Host sessions, model usage and real MCP servers during measurement (owner-authorized only).
+Prospective users deciding from the listing; the Gateway and core only through later adopted changes; the synthetic test server; Claude Code sessions and model usage during measurement (owner-authorized only).
 
 ## Constraints
 
-- AGENTS.md Boundaries: generated code runs only inside the MXC Worker through `run_code` in an owner-authorized use. The Native and H arms run model-generated code in the Host's own code mode, outside the MXC Worker (Claude Code documents that the JavaScript and its MCP calls run outside its sandbox; Codex runs it in its own host), so they run only under the AGENTS.md exception for measurements against `run_code`: an owner-authorized measurement run with synthetic MCP servers only, a disposable directory, fixed prompts and every other tool and server denied; outside it they are BLOCKED, distinct from NOT_RUN; real MCP servers only for owner-approved servers and queries; no third-party or untrusted code runs on this PC and no VMs, so cmcp, Skarn, Bifrost and Cloudflare are compared from documentation and published numbers, not run here (gateway §6 already says so).
+- AGENTS.md Boundaries: generated code runs only inside the MXC Worker through `run_code` in an owner-authorized use. The Native arm runs model-generated code in Claude Code's own code mode, outside the MXC Worker (Claude Code documents that the JavaScript and its MCP calls run outside its sandbox), so it runs only under the AGENTS.md exception for measurements against `run_code`: an owner-authorized measurement run with synthetic MCP servers only, a disposable directory, fixed prompts and every other tool and server denied; outside it the arm is BLOCKED, distinct from NOT_RUN. No third-party or untrusted code runs on this PC and no VMs, so cmcp, Skarn, Bifrost and Cloudflare are compared from documentation and published numbers, not run here (gateway §6).
 - gateway §6 claim rules bind: no claim that G replaces Host Code Mode, no promised savings rate, a G advantage only as non-inferiority within a margin approved before measurement, security claims only from conformance PASS items.
-- Model turns cost money and use the owner's accounts; every measurement run needs owner authority. Personal data and machine identifiers stay out of tracked files; aggregated results are published with their test conditions only after owner review (AGENTS.md).
+- Model turns cost money and use the owner's account; every measurement run needs owner authority. Personal data and machine identifiers stay out of tracked files; aggregated results are published with their test conditions only after owner review (AGENTS.md).
 - The report's content is third-party data; every fact used is checked against primary sources (ignored notes in `.local/c-perf/`).
 
 ## Decisions
 
-Owner decisions of 2026-12-20 (UI): order A, B, C; C starts with the capture of the report's sections 4, 5 and 8 (done, headless Chrome with a temporary profile) and this intent draft; no measurement, real MCP connection or Native run without separate approval.
+Owner decisions of 2026-12-22 (UI): Claude Code first; the design covers latency without a model, then a pilot of 18 runs, then the main measurement of 180 runs only after the pilot cost is known; Codex waits; design scope only, and every run needs its own approval.
 
-Owner decisions of 2026-12-20 on the draft's questions (UI):
+Owner decisions of 2026-12-20 (UI) that still hold:
 
-- Claim target: G non-inferior to O and to each Host's code mode on task success and total tokens within a margin approved before measurement; latency and memory published as measured; the isolation claim only from conformance PASS items. The listing condition is judged on these results. Superiority on every axis is not the target, because gateway §6 forbids a replacement claim and a fresh MXC Worker per run is expected to cost startup time and memory.
-- Servers: synthetic servers first, scaling the tool count without external access; real servers and queries are a later stage with their own approval.
-- Host code mode arms (Native, H): the owner approves a narrowly scoped boundary exception in AGENTS.md for measuring the Hosts' own code modes (measurement only, synthetic servers only, a disposable directory, fixed prompts, other tools denied), landed by its own reviewed PR (#36, merged; stated as a durable rule in #37).
-- Repetitions, margin and budget: a small pilot (as the spec fixes it, separately approved) estimates variance and cost; the spec then fixes the numbers for approval.
+- No measurement, real MCP connection or Native run without separate approval.
+- Claim target: G non-inferior to O and to the Host's code mode on task success and total tokens within a margin approved before measurement; latency and memory published as measured; the isolation claim only from conformance PASS items. The listing condition is judged on these results. Superiority on every axis is not the target, because gateway §6 forbids a replacement claim and a fresh MXC Worker per run is expected to cost startup time and memory.
+- Servers: synthetic servers first; real servers and queries are a later stage with their own approval.
+- A narrowly scoped boundary exception in AGENTS.md for measuring the Hosts' own code modes (measurement only, synthetic servers only, a disposable directory, fixed prompts, other tools denied), landed by its own reviewed PRs (#36, #37).
+- A small pilot estimates variance and cost before the main runs are approved.
+- Aggregated results with their test conditions may be published after owner review (PR #37); raw values stay in ignored evidence.
 
-Owner decisions of 2026-12-20 on the design audit (UI):
+Owner decisions of 2026-12-22 (UI), after the first draft: latency without a model runs on release v0.3.1, the installed one, taken from its published assets, as the "before", and the same script runs again on the next version; the pilot and the main measurement run on the next version, not on v0.3.1; parallel and asynchronous tool calls and a longer run limit are decided for the next version without a measurement first.
 
-- Scale: the released Gateway accepts at most 8 effective servers (gateway §10.2), so the pilot and the first runs use v0.1.1 with at most 8 servers; larger scales follow the separate server-scale change (live-server limits instead of a registration count) and its release, as a later revision of the spec.
-- Publication: aggregated results with their test conditions may be published after owner review (AGENTS.md, PR #37); raw values stay in ignored evidence.
+Superseded by the 2026-12-22 revision: the v0.1.1 pin; the limit of 8 effective servers (v0.3.1 allows 64; 8 is now only the chosen scale); the H arm and the Codex arms (not measured here); the 48-run pilot.
 
 ## Findings that shape the scope (from primary sources; details in ignored notes)
 
@@ -52,23 +55,24 @@ Owner decisions of 2026-12-20 on the design audit (UI):
 | Broker permission model, `readOnlyHint` not trusted | Registration is the grant (D-17); annotations are never read (gateway §2) | Done |
 | Policy on calls inside `run_code` | The Broker applies each server's `allow` list per tool on every call; arguments are not a decision input. Host rules (Claude Code 2.1.352 per-argument deny/ask) cannot see calls made inside `run_code` | Record the difference for users; argument-level policy only on a concrete need, as its own intent |
 | Run lock and exit evidence | Owner-liveness rule landed in P2 | Done |
-| Separate internal result and model-visible output limits | One 1 MiB request output; the Host output limit relation is open (gateway §7 item 9) | Measure in C (result sizes against Host limits), then decide |
-| Prompt-cache-friendly discovery | Three stable tools; cross-request cache deferred by R-07 | Measure discovery tokens against tool count in C |
-| O/Native/G/H measurement | Contract exists, not run | This intent |
+| Separate internal result and model-visible output limits | One 1 MiB request output; the Host output limit relation is open (gateway §7 item 9) | Not measured by this revision (T6 is not run); stays open |
+| Prompt-cache-friendly discovery | Three stable tools; cross-request cache deferred by R-07 | Not measured by this revision (one scale); stays open |
+| O/Native/G measurement | Contract exists, not run | This intent; H is not measured |
+| Parallel and asynchronous tool calls, a longer run limit | v0.3.1: sequential calls, 20 s execution limit; product §2 and §5 defer parallel calls | Decided for the next version (owner, 2026-12-22); its own change records the decision and revises product §2 and §5 and the run-limit contracts. Step 1 here times the calls before and after; no cell reaches a run limit |
 | MCP events, long-running work | Deferred | Keep deferred |
 
 ## Open questions
 
-None for the draft. The task set, harness, pilot, margin, repetitions, budget and every run remain separate decisions.
+None for the draft. Every run remains a separate approval.
 
 ## Acceptance criteria
 
-1. The task set, harness, arms and metrics are fixed in an approved spec before any run.
-2. Every result is recorded with Host versions, model, settings and repetitions; unrun arms are NOT_RUN and arms the boundary forbids are BLOCKED.
-3. Each approved claim is marked supported, refuted or inconclusive by the approved rule; no claim outside gateway §6.
+1. The task set, harness, arms, metrics, margins and verdict rules are fixed in an approved spec before the runs they govern.
+2. Every result is recorded with the release, Claude Code version, model, settings and repetitions; unrun arms are NOT_RUN and arms the boundary forbids are BLOCKED.
+3. Each claim of the spec is marked supported, refuted or undecided by the approved rule; no claim outside gateway §6.
 4. The architecture comparison cites a primary source for every fact and states each published number's conditions.
 5. Every improvement candidate has a recorded disposition.
 
 ## Scope, exclusions, dependencies and permissions
 
-In: measurement design, harness, runs, comparison and the candidate dispositions. Out: running third-party implementations on this PC, changing the claim rules without an owner decision, the marketplace listing itself. Depends on v0.1.1 installed and the owner's model and server authority. Needs owner authority for design approval, every run, real servers, spending and any Git publication.
+In: measurement design, harness, the synthetic server options it needs, runs, comparison and the candidate dispositions. Out: Codex and H measurements, real MCP servers, mixed sessions, the contracts and implementation of parallel calls and a longer run limit (their own change), running third-party implementations on this PC, changing the claim rules without an owner decision, the marketplace listing itself. Step 1 depends only on the v0.3.1 published assets (the same bytes as the owner's install; no installation); its second run, the pilot and the main measurement depend on the release of the next version, and the model runs on the owner's model authority. Needs owner authority for design approval, every run, spending and any Git publication.
