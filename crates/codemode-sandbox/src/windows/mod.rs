@@ -33,16 +33,16 @@ pub use policy::{
     LONG_GRANTED_CANARY, PROTECTED_CANARY, SHARED_ACL_CANARY, SubtreeScan, VOLUME_JUNCTION,
     container_aces, create_app_writable_dir, create_granted_canary, create_junction,
     create_protected_canary, create_shared_acl_canary, create_volume_junction, dacl_entries,
-    file_canary_deny_list, reopened_roots, restrict_app_writable_dir, scan_failure,
-    state_root_clear, state_root_ok, subtree_dacl_scan, subtree_dacl_scan_until, subtree_scan_dir,
-    windows_dir, worker_image,
+    file_canary_deny_list, image_container_entries, reopened_roots, restrict_app_writable_dir,
+    scan_failure, state_root_clear, state_root_ok, subtree_dacl_scan, subtree_dacl_scan_until,
+    subtree_scan_dir, windows_dir, worker_image,
 };
 pub use process::{
     HandleEntry, HandleProbe, TokenDetail, agentic_capability_sid, observe_process,
-    process_parents, process_state, stop_recorded,
+    process_image_name, process_parents, process_state, stop_recorded,
 };
 pub use runs::{
-    RunDir, StaleRuns, clean_stale_runs, clean_stale_synthetic, create_run_dir,
+    RunDir, StaleRuns, clean_ended_run, clean_stale_runs, clean_stale_synthetic, create_run_dir,
     create_synthetic_dir, remove_dir_if_empty,
 };
 pub use volumes::{
@@ -81,8 +81,8 @@ use windows_sys::Win32::System::Threading::{GetCurrentProcess, IsWow64Process2};
 
 use crate::{
     Arch, Backend, Capability, Fault, HostInfo, LAUNCHER_EXIT_WINDOW, LauncherKill, Observation,
-    Phase, Policy, Reap, RunOutcome, StopSteps, Stopped, WindowsRelease, launcher_kill_window,
-    rank, stop,
+    Phase, Policy, ProcessRecord, ProcessRole, Reap, RunOutcome, StopSteps, Stopped,
+    WindowsRelease, launcher_kill_window, rank, stop,
 };
 use job::{Job, Limits};
 
@@ -338,6 +338,9 @@ pub struct WindowsBackend {
     hash_images: bool,
     /// The time the probe began (`now()` of this backend); the P0 scan deadline is this plus the preparation deadline.
     probe_at: Option<Duration>,
+    /// The preparation deadline counts from the caller's instant (`started`) instead of the probe.
+    counts_from_start: bool,
+    record: Option<ProcessRecord>,
 }
 
 impl WindowsBackend {
@@ -354,6 +357,18 @@ impl WindowsBackend {
             deny: None,
             hash_images: false,
             probe_at: None,
+            counts_from_start: false,
+            record: None,
+        }
+    }
+
+    /// A product backend whose preparation deadline counts from `at`, so a wait before the probe (an earlier run's
+    /// process still ending) does not move the core's deadline past the caller's.
+    pub fn counting_from(at: Instant) -> Self {
+        Self {
+            started: at,
+            counts_from_start: true,
+            ..Self::new()
         }
     }
 
@@ -456,6 +471,10 @@ pub struct WindowsWorker {
     violated: Arc<OnceLock<Limit>>,
     /// run_bridged 중계 중이다. 이때만 WorkerOutput 읽기가 신호·위반에 깬다(Backend::bridge).
     bridged: Arc<AtomicBool>,
+    /// A stop request ends a blocked read before Start too (Backend::wake_on_stop).
+    stop_wakes: Arc<AtomicBool>,
+    /// Product policy: the containers named before the spawn; None when a read failed.
+    seen_before: Option<SeenContainers>,
     policy: Policy,
     /// launcher 생성 전에 잠근 이미지. 회수(drop)까지 쥔다.
     images: gate::Images,
@@ -817,14 +836,14 @@ pub struct WorkerOutput {
 fn output_wake(
     violated: Arc<OnceLock<Limit>>,
     bridged: Arc<AtomicBool>,
+    stop_wakes: Arc<AtomicBool>,
     signalled: impl Fn() -> bool + Send + 'static,
 ) -> Box<dyn Fn() -> Option<io::ErrorKind> + Send> {
     Box::new(move || {
-        if !bridged.load(Ordering::SeqCst) {
-            None
-        } else if violated.get().is_some() {
+        let bridged = bridged.load(Ordering::SeqCst);
+        if bridged && violated.get().is_some() {
             Some(io::ErrorKind::QuotaExceeded)
-        } else if signalled() {
+        } else if (bridged || stop_wakes.load(Ordering::SeqCst)) && signalled() {
             Some(io::ErrorKind::TimedOut)
         } else {
             None
@@ -882,7 +901,7 @@ impl Backend for WindowsBackend {
     /// When MXC reports PSEC and deny-path support, reports the capabilities that `observe` checks on every run (K4, K5).
     /// The host build is no longer checked here: `doctor` and the conformance probe do that.
     fn capabilities(&mut self) -> Vec<Capability> {
-        self.probe_at = Some(self.started.elapsed());
+        self.probe_at = Some(self.prepare_origin());
         let mxc = mxc_facts();
         self.mxc_ok = mxc.psec_api_present && mxc.deny_paths;
         if self.mxc_ok {
@@ -964,6 +983,12 @@ impl Backend for WindowsBackend {
         let list_file = ListFile::new(run_id, run_dir, policy.fixture().is_none());
         // spec §6 (4): 생성 전 AppContainer 하위 키 이름을 읽어 둔다(읽기만 한다).
         let keys_before = app_container_keys().ok();
+        // Read before the spawn: a container this run gets must be one that nothing here names yet.
+        let seen_before = policy
+            .fixture()
+            .is_none()
+            .then(|| seen_containers(keys_before.as_ref()))
+            .flatten();
         // 실패하면 외부 Job을 끝내고 비었는지 기다린다. 핸들 drop의 kill-on-close가 마지막 방어다.
         let Ok(launcher) = launcher::start(&outer, run_id, &list_sha256, policy.readonly_test())
         else {
@@ -974,6 +999,16 @@ impl Backend for WindowsBackend {
         let launched = Instant::now();
         let launcher_entry = ("launcher", &launcher.process, launcher.pid);
         emit_stage(self.stages, "launcher-created", run_id, &[launcher_entry]);
+        if !record(
+            &mut self.record,
+            ProcessRole::Launcher,
+            &launcher.process,
+            launcher.pid,
+        ) {
+            let _ = outer.terminate();
+            let _ = outer.wait_empty(Instant::now() + deadlines.reap);
+            return Err(Fault::NotRecorded);
+        }
         // 결과·진단은 spec §6에 따라 각각 1 MiB 예산이다. 넘치면 위반이다.
         let violated = Arc::new(OnceLock::new());
         let bridged = Arc::new(AtomicBool::new(false));
@@ -993,28 +1028,39 @@ impl Backend for WindowsBackend {
         let (flag, count) = (violated.clone(), diag.clone());
         let stderr = LimitKind::WorkerStderrBytes;
         thread::spawn(move || drain(err, budget, stderr, None, &flag, &count));
-        let until = Instant::now() + deadlines.prepare;
+        let until = match self.probe_at.filter(|_| policy.one_preparation_deadline()) {
+            Some(probe_at) => self.started + probe_at + deadlines.prepare,
+            None => Instant::now() + deadlines.prepare,
+        };
         let read_until = Arc::new(Mutex::new(until));
-        let found = find_worker(&outer, &launcher.process, launcher.pid, until).and_then(|pid| {
-            // PID 재사용을 막으려고 연 핸들이 외부 Job 안인지 다시 보고 생성 시각을 기록한다.
-            let worker = process::open(pid).map_err(|_| (Fault::SetupFailed, Why::Handle))?;
-            match (outer.contains(raw(&worker)), process::created(&worker)) {
-                (Ok(true), Ok(created)) => Ok((worker, pid, created)),
-                _ => Err((Fault::SetupFailed, Why::Handle)),
-            }
-        });
+        // run-code and conformance keep their waits.
+        let stopped = || policy.one_preparation_deadline() && control::stop_requested();
+        let found =
+            find_worker(&outer, &launcher.process, launcher.pid, until, stopped).and_then(|pid| {
+                // PID 재사용을 막으려고 연 핸들이 외부 Job 안인지 다시 보고 생성 시각을 기록한다.
+                let unheld = (Fault::SetupFailed, Some(Why::Handle));
+                let worker = process::open(pid).map_err(|_| unheld)?;
+                match (outer.contains(raw(&worker)), process::created(&worker)) {
+                    (Ok(true), Ok(created)) => Ok((worker, pid, created)),
+                    _ => Err(unheld),
+                }
+            });
         let (worker, worker_pid, worker_created) = match found {
             Ok(found) => found,
             Err((fault, why)) => {
                 // run-code-fixes spec §3: 상태는 정지 전에 모으고 줄은 정지 뒤에 낸다. launcher가 종료 코드 3으로
                 // 끝난 NotEnforceable은 대개 launcher 진단 파일이 있으므로 내지 않는다.
-                let state = matches!(fault, Fault::SetupFailed).then(|| Unidentified {
-                    why,
-                    denied_roots: DeniedRoots::of(denied.get()),
-                    launcher: process::exit_code(&launcher.process)
-                        .map_or(LauncherState::Running, LauncherState::Exited),
-                    waited_ms: u64::try_from(launched.elapsed().as_millis()).unwrap_or(u64::MAX),
-                });
+                // A stop is no identification failure, so it has no line.
+                let state = why
+                    .filter(|_| matches!(fault, Fault::SetupFailed))
+                    .map(|why| Unidentified {
+                        why,
+                        denied_roots: DeniedRoots::of(denied.get()),
+                        launcher: process::exit_code(&launcher.process)
+                            .map_or(LauncherState::Running, LauncherState::Exited),
+                        waited_ms: u64::try_from(launched.elapsed().as_millis())
+                            .unwrap_or(u64::MAX),
+                    });
                 // Worker를 식별하지 못했으므로 바로 외부 종료로 넘어간다(spec §6, 회수 미확인).
                 let mut halt = Halt {
                     started: Instant::now(),
@@ -1038,6 +1084,21 @@ impl Backend for WindowsBackend {
             run_id,
             &[launcher_entry, worker_entry],
         );
+        if !record(&mut self.record, ProcessRole::Worker, &worker, worker_pid) {
+            stop(
+                &mut Halt {
+                    started: Instant::now(),
+                    outer: &outer,
+                    worker_job: &worker_job,
+                    launcher: &launcher.process,
+                    worker: Some((&worker, worker_created)),
+                    first_stop: None,
+                },
+                deadlines.reap,
+            );
+            return Err(Fault::NotRecorded);
+        }
+        let stop_wakes = Arc::new(AtomicBool::new(false));
         Ok(WindowsWorker {
             outer,
             worker_job,
@@ -1053,10 +1114,17 @@ impl Backend for WindowsBackend {
                 until: read_until.clone(),
                 chunk: Vec::new(),
                 pos: 0,
-                wake: output_wake(violated.clone(), bridged.clone(), control::stop_requested),
+                wake: output_wake(
+                    violated.clone(),
+                    bridged.clone(),
+                    stop_wakes.clone(),
+                    control::stop_requested,
+                ),
             }),
             read_until,
             bridged,
+            stop_wakes,
+            seen_before,
             violated,
             policy: *policy,
             images,
@@ -1079,6 +1147,22 @@ impl Backend for WindowsBackend {
             moniker: OnceCell::new(),
             _list_file: list_file,
         })
+    }
+
+    fn record_processes(&mut self, record: ProcessRecord) {
+        self.record = Some(record);
+    }
+
+    fn prepare_origin(&mut self) -> Duration {
+        if self.counts_from_start {
+            Duration::ZERO
+        } else {
+            self.started.elapsed()
+        }
+    }
+
+    fn wake_on_stop(&mut self, p: &mut WindowsWorker) {
+        p.stop_wakes.store(true, Ordering::SeqCst);
     }
 
     /// spec §5 Ready 관측. 호출자는 먼저 worker_output으로 Worker Hello를 받아야 한다(3차 조각에서 연결).
@@ -1159,7 +1243,15 @@ impl Backend for WindowsBackend {
             supervised,
         );
         let _ = p.checks.set(checks);
-        let supervised = checks.supervised == Some(true);
+        let supervised = ready_supervised(
+            &checks,
+            &p.policy,
+            p.seen_before.as_ref(),
+            p.container.get().map(|(sid, _)| sid.as_str()),
+            p.moniker.get().map(Option::as_deref),
+            &p.run_id,
+            &mut io::stderr(),
+        );
         let enforced = credit(&p.policy, supervised, p.mxc_ok);
         Observation {
             alive: checks.alive == Some(true),
@@ -1573,6 +1665,79 @@ impl StopSteps for Halt<'_> {
     }
 }
 
+/// Writes down one created process; true when there is nowhere to write it.
+fn record(
+    record: &mut Option<ProcessRecord>,
+    role: ProcessRole,
+    process: &OwnedHandle,
+    pid: u32,
+) -> bool {
+    record.as_mut().is_none_or(|record| {
+        process::created(process).is_ok_and(|created| record(role, pid, created))
+    })
+}
+
+/// What names a container before the spawn: SIDs from `Mappings` and the image access lists, names from `Storage`
+/// (all lowercase).
+#[derive(Debug)]
+struct SeenContainers {
+    sids: BTreeSet<String>,
+    names: BTreeSet<String>,
+}
+
+fn seen_containers(keys: Option<&AppContainerKeys>) -> Option<SeenContainers> {
+    let keys = keys?;
+    let image = policy::worker_image().ok()?;
+    let mut sids = keys.mappings.clone();
+    for path in [image.parent()?, image.as_path()] {
+        sids.extend(policy::app_container_sids(path).ok()?);
+    }
+    Some(SeenContainers {
+        sids,
+        names: keys.storage.clone(),
+    })
+}
+
+/// Windows chooses the container and no document promises a new one each time; leftovers are harmless only for a SID
+/// and a name that nothing named before. An unread list, SID or name is not fresh.
+fn fresh_container(
+    seen: Option<&SeenContainers>,
+    sid: Option<&str>,
+    name: Option<Option<&str>>,
+) -> bool {
+    let (Some(seen), Some(sid), Some(Some(name))) = (seen, sid, name) else {
+        return false;
+    };
+    !seen.sids.contains(&sid.to_ascii_lowercase())
+        && !seen.names.contains(&name.to_ascii_lowercase())
+}
+
+/// The supervision verdict at Ready. The product policy also needs a container never seen here (conformance fixtures
+/// keep their frozen checks); one that is not fresh is named on `out`, apart from a failed supervision check.
+fn ready_supervised(
+    checks: &ReadyChecks,
+    policy: &Policy,
+    seen: Option<&SeenContainers>,
+    sid: Option<&str>,
+    name: Option<Option<&str>>,
+    run_id: &RunId,
+    out: &mut impl Write,
+) -> bool {
+    if checks.supervised != Some(true) {
+        return false;
+    }
+    let fresh = policy.fixture().is_some() || fresh_container(seen, sid, name);
+    if !fresh {
+        // A failed write changes nothing (as `emit_stage`).
+        let line = format!(
+            "codemode-diagnostic container-not-fresh run={}\n",
+            run_id.as_str()
+        );
+        let _ = out.write_all(line.as_bytes());
+    }
+    fresh
+}
+
 /// spec §6 회수 네 조건. (3)·(4)는 Worker AppContainer SID의 ACE와 AppContainer 키 관측이다.
 fn released(stopped: &Stopped, aces: Option<bool>, keys: Option<bool>) -> [Option<bool>; 4] {
     [stopped.launcher_clean(), stopped.gone(), aces, keys]
@@ -1767,22 +1932,27 @@ fn find_worker(
     launcher: &OwnedHandle,
     launcher_pid: u32,
     until: Instant,
-) -> Result<u32, (Fault, Why)> {
+    stopped: impl Fn() -> bool,
+) -> Result<u32, (Fault, Option<Why>)> {
     loop {
+        if stopped() {
+            return Err((Fault::SetupFailed, None));
+        }
         if let Some(code) = process::exit_code(launcher) {
             let fault = if code == u32::from(launcher::EXIT_NOT_ENFORCEABLE) {
                 Fault::NotEnforceable
             } else {
                 Fault::SetupFailed
             };
-            return Err((fault, Why::LauncherExit));
+            return Err((fault, Some(Why::LauncherExit)));
         }
-        let pids = outer.pids().map_err(|_| (Fault::SetupFailed, Why::Pids))?;
+        let unlisted = (Fault::SetupFailed, Some(Why::Pids));
+        let pids = outer.pids().map_err(|_| unlisted)?;
         if pids != [launcher_pid] {
-            return worker_in(&pids, launcher_pid).ok_or((Fault::SetupFailed, Why::Pids));
+            return worker_in(&pids, launcher_pid).ok_or(unlisted);
         }
         if Instant::now() >= until {
-            return Err((Fault::SetupFailed, Why::Timeout));
+            return Err((Fault::SetupFailed, Some(Why::Timeout)));
         }
         thread::sleep(Duration::from_millis(10));
     }
@@ -2610,6 +2780,23 @@ mod tests {
         }
     }
 
+    /// S6: before Start a stop request ends a blocked Hello read at once; an output overflow there ends it as before.
+    #[test]
+    fn a_stop_wakes_a_read_before_start_when_asked() {
+        let (_tx, rx) = mpsc::channel::<Vec<u8>>();
+        let mut out = output(rx, Duration::from_secs(30));
+        let started = Instant::now();
+        let crossed = Arc::new(OnceLock::from(Limit {
+            kind: STDOUT,
+            observed: 1,
+        }));
+        let flag = |on| Arc::new(AtomicBool::new(on));
+        out.wake = output_wake(crossed, flag(false), flag(true), || true);
+        let err = out.read(&mut [0u8; 4]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
     /// plan §2-26 a: 중계 중이면 실행 deadline까지 막힌 읽기도 콘솔 제어 신호(TimedOut)나 출력 예산
     /// 위반(QuotaExceeded)이 오면 POLL 안팎에 깨어난다.
     #[test]
@@ -2622,7 +2809,8 @@ mod tests {
             let (raised, crossed) = (signal.clone(), violated.clone());
             let seen = signal.clone();
             let bridged = Arc::new(AtomicBool::new(true));
-            out.wake = output_wake(violated, bridged, move || seen.load(Ordering::SeqCst));
+            let off = Arc::new(AtomicBool::new(false));
+            out.wake = output_wake(violated, bridged, off, move || seen.load(Ordering::SeqCst));
             let raise = thread::spawn(move || {
                 thread::sleep(Duration::from_millis(50));
                 if kind == io::ErrorKind::TimedOut {
@@ -2664,6 +2852,7 @@ mod tests {
         out.wake = output_wake(
             violated.clone(),
             Arc::new(AtomicBool::new(bridged)),
+            Arc::new(AtomicBool::new(false)),
             move || seen.load(Ordering::SeqCst),
         );
         let flag = violated.clone();
@@ -2846,7 +3035,8 @@ mod tests {
             kind: STDOUT,
             observed: 1,
         }));
-        out.wake = output_wake(crossed, Arc::new(AtomicBool::new(false)), || true);
+        let off = || Arc::new(AtomicBool::new(false));
+        out.wake = output_wake(crossed, off(), off(), || true);
         let feed = thread::spawn(move || {
             thread::sleep(5 * POLL);
             tx.send(b"late".to_vec()).unwrap();
@@ -3210,5 +3400,85 @@ mod tests {
         for pids in [&[10][..], &[10, 10], &[20, 30], &[10, 20, 30], &[]] {
             assert_eq!(worker_in(pids, 10), None, "{pids:?}");
         }
+    }
+
+    /// S9: a Worker whose container SID or name was named before the spawn, or whose evidence could not be read, is not
+    /// fresh (and so gets no Start).
+    #[test]
+    fn a_container_seen_before_or_unread_evidence_is_not_fresh() {
+        let seen = SeenContainers {
+            sids: ["s-1-15-2-1-2-3-4-5-6-7".to_owned()].into(),
+            names: ["used.name".to_owned()].into(),
+        };
+        let (new_sid, new_name) = ("S-1-15-2-9-9-9-9-9-9-9", "new.name");
+        let fresh = |sid, name| fresh_container(Some(&seen), sid, name);
+        assert!(fresh(Some(new_sid), Some(Some(new_name))));
+        for (case, sid, name) in [
+            (
+                "sid seen",
+                Some("S-1-15-2-1-2-3-4-5-6-7"),
+                Some(Some(new_name)),
+            ),
+            ("name seen", Some(new_sid), Some(Some("Used.Name"))),
+            ("sid unread", None, Some(Some(new_name))),
+            ("name unread", Some(new_sid), None),
+            ("no name", Some(new_sid), Some(None)),
+        ] {
+            assert!(!fresh(sid, name), "{case}");
+        }
+        assert!(
+            !fresh_container(None, Some(new_sid), Some(Some(new_name))),
+            "unreadable list"
+        );
+    }
+
+    /// S9: the verdict observe returns refuses a container that is not fresh, and only that cause writes the line.
+    #[test]
+    fn a_container_that_is_not_fresh_fails_supervision_and_is_named() {
+        let seen = SeenContainers {
+            sids: ["s-1-15-2-1-2-3-4-5-6-7".to_owned()].into(),
+            names: BTreeSet::new(),
+        };
+        let run_id = RunId::parse(UNIDENTIFIED_RUN).unwrap();
+        let verdict = |supervised: bool, policy: &Policy, sid: &str| {
+            let checks = ready_checks(
+                [&|| true, &|| true, &|| true, &|| true],
+                || true,
+                || supervised,
+            );
+            let mut out = Vec::new();
+            let name = Some(Some("new.name"));
+            let fresh = ready_supervised(
+                &checks,
+                policy,
+                Some(&seen),
+                Some(sid),
+                name,
+                &run_id,
+                &mut out,
+            );
+            (fresh, String::from_utf8(out).unwrap())
+        };
+        let (old, new) = ("S-1-15-2-1-2-3-4-5-6-7", "S-1-15-2-9-9-9-9-9-9-9");
+        let line = format!("codemode-diagnostic container-not-fresh run={UNIDENTIFIED_RUN}\n");
+        assert_eq!(verdict(true, &Policy::RELAY, new), (true, String::new()));
+        assert_eq!(verdict(true, &Policy::RELAY, old), (false, line.clone()));
+        assert_eq!(verdict(true, &Policy::P0, old), (false, line));
+        let fixture = Policy::conformance("smoke");
+        assert_eq!(verdict(true, &fixture, old), (true, String::new()));
+        // A failed supervision check is its own cause.
+        assert_eq!(verdict(false, &Policy::RELAY, old), (false, String::new()));
+    }
+
+    /// S9: a stop ends the identification wait; it is no identification failure, so it carries no reason.
+    #[test]
+    fn a_stop_ends_the_wait_for_the_worker() {
+        let outer = Job::create(Limits::outer(&Policy::P0)).unwrap();
+        let launcher = process::open(std::process::id()).unwrap();
+        let until = Instant::now() + Duration::from_secs(30);
+        assert_eq!(
+            find_worker(&outer, &launcher, std::process::id(), until, || true),
+            Err((Fault::SetupFailed, None))
+        );
     }
 }

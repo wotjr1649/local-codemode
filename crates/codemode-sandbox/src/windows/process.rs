@@ -381,6 +381,7 @@ unsafe extern "system" {
 
 /// PROCESSENTRY32W.
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct ProcessEntry {
     size: u32,
     usage: u32,
@@ -398,6 +399,19 @@ const TH32CS_SNAPPROCESS: u32 = 0x2;
 
 /// 지금 있는 프로세스의 (PID, 부모 PID) 목록(Toolhelp 스냅숏). 이름·경로는 읽지 않는다.
 pub fn process_parents() -> io::Result<Vec<(u32, u32)>> {
+    Ok(snapshot()?.iter().map(|e| (e.pid, e.parent)).collect())
+}
+
+/// The image file name of the process with pid from the same snapshot, which needs no access to the process; None when
+/// the list has no such process.
+pub fn process_image_name(pid: u32) -> io::Result<Option<String>> {
+    Ok(snapshot()?.iter().find(|e| e.pid == pid).map(|e| {
+        let len = e.exe.iter().position(|c| *c == 0).unwrap_or(e.exe.len());
+        String::from_utf16_lossy(&e.exe[..len])
+    }))
+}
+
+fn snapshot() -> io::Result<Vec<ProcessEntry>> {
     // SAFETY: 플래그 값만 넘긴다. 실패하면 INVALID_HANDLE_VALUE다.
     let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if raw == INVALID_HANDLE_VALUE {
@@ -411,7 +425,7 @@ pub fn process_parents() -> io::Result<Vec<(u32, u32)>> {
     // SAFETY: 유효 스냅숏과 size를 채운 지역 구조체만 넘긴다.
     let mut more = unsafe { Process32FirstW(snapshot.as_raw_handle(), &mut entry) } != 0;
     while more {
-        found.push((entry.pid, entry.parent));
+        found.push(entry);
         // SAFETY: 위와 같다.
         more = unsafe { Process32NextW(snapshot.as_raw_handle(), &mut entry) } != 0;
     }

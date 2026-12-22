@@ -16,12 +16,13 @@ use codemode_protocol::{
     limits, outcome_from, parse, write_frame,
 };
 use codemode_sandbox::windows::{
-    WindowsBackend, control, new_run_id, observe_process, process_state, redact_io,
+    WindowsBackend, clean_stale_runs, control, new_run_id, observe_process, process_state,
+    redact_io,
 };
-use codemode_sandbox::{Backend, Broker};
+use codemode_sandbox::{Backend, Broker, Policy, ProcessRecord, ProcessRole};
 
 use crate::doctor::{obj, text};
-use crate::latch::{self, Store};
+use crate::latch::{self, Refusal, Store};
 use crate::run_code::{Steps, admitted, body, launch, result_json};
 
 pub const RELAY_VERSION: u32 = 2;
@@ -38,6 +39,7 @@ const MAX_REQUEST: usize = 1024 * 1024;
 const CONSOLE_POLL: Duration = Duration::from_millis(100);
 
 pub fn run() -> ExitCode {
+    control::run_lock_covers_close();
     let Ok(run_id) = new_run_id() else {
         return ExitCode::FAILURE;
     };
@@ -49,9 +51,12 @@ pub fn run() -> ExitCode {
     let shared = Arc::new(Shared::new(control::signalled, control::request_cancel));
     let seams = Seams {
         admit: admitted,
-        backend: WindowsBackend::new,
+        backend: WindowsBackend::counting_from,
         store: latch::Dir::runs(),
         identity,
+        judge: |dir, wait| {
+            latch::judge(dir, || clean_stale_runs().map(|stale| stale.removed), wait)
+        },
     };
     let session = HostSession::new(run_id, Profile::P0);
     match serve(io::stdin(), io::stdout(), session, shared, seams) {
@@ -62,23 +67,28 @@ pub fn run() -> ExitCode {
     }
 }
 
-/// The seams of one relay run: the latch check, the backend (the `execute_on` seam of `run_code`), the run lock's
-/// store and the writing core's identity (process ID, creation time).
+/// The judgement of the locks before Start, given how long it may look again.
+type Judge<S> = fn(&mut S, Duration) -> Option<Refusal>;
+
+/// The seams of one relay run: the latch check, the backend (the `execute_on` seam of `run_code`, given the instant
+/// the preparation deadline counts from), the run lock's store, the writing core's identity (process ID, creation
+/// time) and the judgement before Start.
 struct Seams<A, F, S> {
     admit: A,
     backend: F,
     store: io::Result<S>,
     identity: io::Result<(u32, u64)>,
+    judge: Judge<S>,
 }
 
 /// One relay run over input and out (spec R3). None when no `run` arrived: the relay closed first, which the
 /// Gateway handles as a pre-run fault.
-fn serve<B: Backend, S: Store>(
+fn serve<B: Backend, S: Store + Clone + 'static>(
     input: impl Read + Send + 'static,
     out: impl Write,
     mut session: HostSession,
     shared: Arc<Shared>,
-    seams: Seams<impl FnOnce(&mut HostSession) -> bool, impl FnOnce() -> B, S>,
+    seams: Seams<impl FnOnce(&mut HostSession) -> bool, impl FnOnce(Instant) -> B, S>,
 ) -> Option<ExecutionResult> {
     let out = Rc::new(RefCell::new(Out { w: out, written: 0 }));
     let hello = obj(vec![
@@ -109,6 +119,7 @@ fn serve<B: Backend, S: Store>(
                 out: out.clone(),
                 store: seams.store,
                 identity: seams.identity,
+                judge: seams.judge,
                 validated,
                 locked: false,
                 run_id: session.run_id().as_str().to_owned(),
@@ -132,13 +143,14 @@ fn serve<B: Backend, S: Store>(
                     seen: Cell::new(0),
                 };
                 let input = request.input.unwrap_or(Json::Null);
+                let backend = seams.backend;
                 let cleanup = launch(
                     &mut session,
                     request.code,
                     input,
                     broker,
                     seams.admit,
-                    seams.backend,
+                    move || backend(validated),
                     &mut steps,
                 );
                 // Spec R3, R10: the relay stays active until the result, so a cause recorded during Cancel grace,
@@ -528,12 +540,43 @@ struct Relay<S, W> {
     out: Rc<RefCell<Out<W>>>,
     store: io::Result<S>,
     identity: io::Result<(u32, u64)>,
+    judge: Judge<S>,
     validated: Instant,
     locked: bool,
     run_id: String,
 }
 
-impl<S: Store, W: Write> Steps for Relay<S, W> {
+impl<S: Store, W> Relay<S, W> {
+    /// Removes this core's lock, then its second file; a lock that cannot be removed keeps both.
+    fn release(&mut self) {
+        if let (true, Ok(store)) = (self.locked, &mut self.store)
+            && store.remove(&latch::run_lock_name(&self.run_id)).is_ok()
+        {
+            let _ = store.remove(&latch::processes_name(&self.run_id));
+        }
+    }
+}
+
+impl<S: Store + Clone + 'static, W: Write> Steps for Relay<S, W> {
+    fn policy(&self) -> Policy {
+        Policy::RELAY
+    }
+
+    fn recorder(&mut self) -> Option<ProcessRecord> {
+        let mut store = self.store.as_ref().ok()?.clone();
+        let run_id = self.run_id.clone();
+        Some(Box::new(move |role, pid, created| {
+            let role = match role {
+                ProcessRole::Launcher => "launcher",
+                ProcessRole::Worker => "worker",
+            };
+            latch::record_process(&mut store, &run_id, role, pid, created).is_ok()
+        }))
+    }
+
+    /// The relay core writes no main lock: its run lock stays, and the next start judges what is left.
+    fn unverified(&mut self, _: &mut HostSession, _: Cleanup) {}
+
     fn stopped(&mut self, session: &mut HostSession, stage: Stage) -> bool {
         match self.shared.cause() {
             Some(cause) => {
@@ -550,9 +593,15 @@ impl<S: Store, W: Write> Steps for Relay<S, W> {
         if self.stopped(session, Stage::Prepared) {
             return false;
         }
+        // The second file exists before the lock, so a lock without it is one of an older version.
         let written = match (&mut self.store, &self.identity) {
             (Ok(store), Ok((pid, created))) => {
-                latch::write_run_lock(store, &self.run_id, *pid, *created)
+                let processes = latch::processes_name(&self.run_id);
+                store.append(&processes, "").and_then(|()| {
+                    latch::write_run_lock(store, &self.run_id, *pid, *created).inspect_err(|_| {
+                        let _ = store.remove(&processes);
+                    })
+                })
             }
             (Err(e), _) => Err(io::Error::new(e.kind(), "run lock store unavailable")),
             (_, Err(e)) => Err(io::Error::new(e.kind(), "core identity unavailable")),
@@ -571,6 +620,23 @@ impl<S: Store, W: Write> Steps for Relay<S, W> {
         if self.stopped(session, Stage::Ready) {
             return false;
         }
+        let found = match &mut self.store {
+            // No second look here: the wait belongs to the Worker's start, and a Ready this late has no time for it.
+            Ok(store) => (self.judge)(store, Duration::ZERO),
+            Err(_) => None,
+        };
+        // A stop that ended the judgement's wait decides the outcome.
+        if self.stopped(session, Stage::Ready) {
+            return false;
+        }
+        if let Some(refusal) = found {
+            session.fail(body(
+                ErrorCode::CleanupFailed,
+                Stage::Ready,
+                refusal.message(),
+            ));
+            return false;
+        }
         let started = obj(vec![("type", text("started"))]);
         let Err(cause) = self.out.borrow_mut().send(&started, false) else {
             return true;
@@ -583,18 +649,16 @@ impl<S: Store, W: Write> Steps for Relay<S, W> {
     }
 
     /// Removes the lock this core wrote for this run when the sandbox proved that no Worker creation was attempted; a
-    /// failed removal leaves it for the owner.
+    /// failed removal leaves it for a later start to judge.
     fn entry_not_reached(&mut self) {
-        if let (true, Ok(store)) = (self.locked, &mut self.store) {
-            let _ = store.remove(&latch::run_lock_name(&self.run_id));
-        }
+        self.release();
     }
 
-    /// Only this core deletes its run lock, after a verified cleanup or a proven non-entry; otherwise it stays for
-    /// the owner.
+    /// While this core lives only it deletes its run lock, after a verified cleanup or a proven non-entry; otherwise a
+    /// start removes it once this core and its processes have ended.
     fn settled(&mut self, cleanup: Cleanup) {
-        if let (true, Cleanup::Verified, Ok(store)) = (self.locked, cleanup, &mut self.store) {
-            let _ = store.remove(&latch::run_lock_name(&self.run_id));
+        if cleanup == Cleanup::Verified {
+            self.release();
         }
     }
 }
@@ -699,9 +763,10 @@ mod tests {
                 seen.set(true);
                 true
             },
-            backend: move || Counting(backend),
+            backend: move |_| Counting(backend),
             store: Ok(Mem::default()),
             identity: Ok((1, 2)),
+            judge: |_, _| None,
         };
         let shared = Arc::new(Shared::new(quiet, nothing));
         let (mut to_core, core_in) = pipe();
@@ -1371,6 +1436,7 @@ mod tests {
             })),
             store,
             identity: Ok((10, 20)),
+            judge: |_, _| None,
             validated: Instant::now(),
             locked: false,
             run_id: RUN.to_owned(),
@@ -1476,6 +1542,7 @@ mod tests {
         /// Called with "prepare", "send", "cancel" and "terminate" as the run reaches them.
         hook: Box<dyn FnMut(&str)>,
         wiring: Wiring,
+        record: Option<ProcessRecord>,
     }
 
     /// How a scripted run reaches its stop causes and backend entry (m2-followups spec R3).
@@ -1492,6 +1559,12 @@ mod tests {
         clock: Rc<Cell<Duration>>,
         /// The clock once the run lock has been written: the preparation time expires after the write.
         after_lock: Option<Duration>,
+        /// Only the launcher is recorded before the spawn fails, as when the Worker is never identified.
+        launcher_only: bool,
+        /// Every write to the store fails from the spawn on.
+        lose_store: bool,
+        /// The reap proves nothing, as after a Host stop of the launcher.
+        unconfirmed: bool,
     }
 
     impl Scripted {
@@ -1540,10 +1613,28 @@ mod tests {
         ) -> Result<(), codemode_sandbox::Fault> {
             self.log.0.borrow_mut().events.push("spawn".to_owned());
             self.mark("spawn");
+            self.log.0.borrow_mut().fail |= self.wiring.lose_store;
+            let records = !self.wiring.spawn_fault || self.wiring.launcher_only;
+            if let Some(record) = &mut self.record
+                && records
+            {
+                let launcher = record(ProcessRole::Launcher, LAUNCHER.0, LAUNCHER.1);
+                if !self.wiring.spawn_fault
+                    && !(launcher && record(ProcessRole::Worker, WORKER.0, WORKER.1))
+                {
+                    return Err(codemode_sandbox::Fault::NotRecorded);
+                }
+            }
             match self.wiring.spawn_fault {
                 true => Err(codemode_sandbox::Fault::SetupFailed),
                 false => Ok(()),
             }
+        }
+        fn record_processes(&mut self, record: ProcessRecord) {
+            self.record = Some(record);
+        }
+        fn wake_on_stop(&mut self, _: &mut ()) {
+            (self.hook)("wake");
         }
         fn enter(&mut self, _: &RunId, phase: codemode_sandbox::Phase) -> bool {
             if phase != codemode_sandbox::Phase::Starting {
@@ -1581,6 +1672,9 @@ mod tests {
         fn terminate(&mut self, _: ()) -> Reap {
             self.log.0.borrow_mut().events.push("terminate".to_owned());
             (self.hook)("terminate");
+            if self.wiring.unconfirmed {
+                return Reap::default();
+            }
             Reap {
                 process_gone: Some(true),
                 resources_released: Some(true),
@@ -1637,6 +1731,8 @@ mod tests {
     }
 
     const ECHO: (&str, &str) = ("synth", "echo");
+    const LAUNCHER: (u32, u64) = (40, 400);
+    const WORKER: (u32, u64) = (41, 410);
 
     /// A Gateway reply to each tool_call: a tool_result with outcome.
     fn answer(outcome: &str) -> impl Fn(&str) -> String + Send + 'static {
@@ -1669,7 +1765,7 @@ mod tests {
         log: &Log,
         worker: Box<dyn Read>,
         hook: Box<dyn FnMut(&str)>,
-    ) -> Seams<impl FnOnce(&mut HostSession) -> bool, impl FnOnce() -> Scripted, Log> {
+    ) -> Seams<impl FnOnce(&mut HostSession) -> bool, impl FnOnce(Instant) -> Scripted, Log> {
         scripted_seams_with(log, worker, hook, Wiring::default())
     }
 
@@ -1678,18 +1774,20 @@ mod tests {
         worker: Box<dyn Read>,
         hook: Box<dyn FnMut(&str)>,
         wiring: Wiring,
-    ) -> Seams<impl FnOnce(&mut HostSession) -> bool, impl FnOnce() -> Scripted, Log> {
+    ) -> Seams<impl FnOnce(&mut HostSession) -> bool, impl FnOnce(Instant) -> Scripted, Log> {
         let backend = Scripted {
             log: log.clone(),
             worker: Some(worker),
             hook,
             wiring,
+            record: None,
         };
         Seams {
             admit: |_: &mut HostSession| true,
-            backend: move || backend,
+            backend: move |_| backend,
             store: Ok(log.clone()),
             identity: Ok((10, 20)),
+            judge: |log, wait| judged_waiting(log, &[(10, 20)], wait),
         }
     }
 
@@ -1826,14 +1924,19 @@ mod tests {
         assert_eq!(kinds(&frames), ["hello", "started", "tool_call", "result"]);
         assert!(frames[2].contains(r#""call_id":1,"#), "{}", frames[2]);
         let name = latch::run_lock_name(RUN);
+        let processes = latch::processes_name(RUN);
         let mem = log.0.borrow();
         assert_eq!(
             mem.events,
             [
+                format!("append {processes}"),
                 format!("append {name}"),
                 "spawn".to_owned(),
+                format!("append {processes}"),
+                format!("append {processes}"),
                 "terminate".to_owned(),
-                format!("remove {name}")
+                format!("remove {name}"),
+                format!("remove {processes}")
             ]
         );
         assert!(mem.files.is_empty());
@@ -2007,7 +2110,7 @@ mod tests {
     }
 
     const OTHER: &str = "fedcba9876543210fedcba9876543210";
-    const EXPIRED: Duration = Duration::from_secs(11);
+    const EXPIRED: Duration = Duration::from_secs(31);
 
     /// What stops a run before backend entry: a real preparation expiry on the scripted clock, or a recorded cause.
     #[derive(Clone, Copy, Debug)]
@@ -2022,6 +2125,15 @@ mod tests {
     struct Recording<S>(S, Rc<RefCell<Vec<&'static str>>>);
 
     impl<S: Steps> Steps for Recording<S> {
+        fn policy(&self) -> Policy {
+            self.0.policy()
+        }
+        fn recorder(&mut self) -> Option<ProcessRecord> {
+            self.0.recorder()
+        }
+        fn unverified(&mut self, session: &mut HostSession, cleanup: Cleanup) {
+            self.0.unverified(session, cleanup);
+        }
         fn before_spawn(&mut self, session: &mut HostSession) -> bool {
             self.1.borrow_mut().push("before_spawn");
             self.0.before_spawn(session)
@@ -2079,6 +2191,7 @@ mod tests {
                 })),
                 store: seams.store,
                 identity: seams.identity,
+                judge: seams.judge,
                 validated: Instant::now(),
                 locked: false,
                 run_id: RUN.to_owned(),
@@ -2092,7 +2205,7 @@ mod tests {
             Json::Null,
             Idle,
             seams.admit,
-            seams.backend,
+            move || (seams.backend)(Instant::now()),
             &mut steps,
         );
         let result = session.finish(cleanup);
@@ -2100,13 +2213,14 @@ mod tests {
         (result, order)
     }
 
-    /// A following run on the same store with the relay's latch check: the result and the backend calls it made.
-    fn following_run(log: &Log) -> (ExecutionResult, usize) {
+    /// A following start on the same store, judged while the processes in alive run: the result and the backend calls
+    /// it made.
+    fn following_run(log: &Log, alive: &[(u32, u64)]) -> (ExecutionResult, usize) {
         let counts = Rc::new(RefCell::new(Counts::default()));
         let mut session = session();
-        let seen = log.clone();
+        let mut seen = log.clone();
         let admit = move |session: &mut HostSession| {
-            crate::run_code::admit_on(session, latch::latched(&seen))
+            crate::run_code::admit_on(session, judged(&mut seen, alive))
         };
         let backend = counts.clone();
         let cleanup = launch(
@@ -2121,6 +2235,23 @@ mod tests {
         let result = session.finish(cleanup);
         let calls = counts.borrow().calls;
         (result, calls)
+    }
+
+    /// The judgement over a test store when the processes in alive run and no run directory exists.
+    fn judged(log: &mut Log, alive: &[(u32, u64)]) -> Option<Refusal> {
+        judged_waiting(log, alive, Duration::ZERO)
+    }
+
+    fn judged_waiting(log: &mut Log, alive: &[(u32, u64)], wait: Duration) -> Option<Refusal> {
+        latch::admit_after_cleanup(
+            log,
+            || Ok(Vec::new()),
+            |pid| Ok(alive.iter().find(|p| p.0 == pid).map(|p| p.1)),
+            |_| Ok(false),
+            |_| {},
+            wait,
+            || false,
+        )
     }
 
     fn fields(result: &ExecutionResult) -> Fields {
@@ -2204,6 +2335,7 @@ mod tests {
     #[test]
     fn a_stop_before_backend_entry_removes_the_own_run_lock() {
         let (name, other) = (latch::run_lock_name(RUN), latch::run_lock_name(OTHER));
+        let processes = latch::processes_name(RUN);
         for trigger in triggers() {
             for point in POINTS {
                 let case = format!("{trigger:?} {point}");
@@ -2222,7 +2354,7 @@ mod tests {
                 assert_eq!((result.status, fields(&result)), (status, want), "{case}");
                 if let Some(limit) = result.error.as_ref().and_then(|e| e.limit) {
                     match trigger {
-                        Trigger::Expiry => assert_eq!(limit.observed, 11_000, "{case}"),
+                        Trigger::Expiry => assert_eq!(limit.observed, 31_000, "{case}"),
                         Trigger::Cause(_) => assert!(limit.observed < 10_000, "{case}"),
                     }
                 }
@@ -2230,14 +2362,19 @@ mod tests {
                 let mut mem = log.0.borrow_mut();
                 assert_eq!(
                     mem.events,
-                    [format!("append {name}"), format!("remove {name}")],
+                    [
+                        format!("append {processes}"),
+                        format!("append {name}"),
+                        format!("remove {name}"),
+                        format!("remove {processes}"),
+                    ],
                     "{case}"
                 );
                 assert_eq!(mem.files.keys().collect::<Vec<_>>(), [&other], "{case}");
                 mem.files.clear();
                 drop(mem);
                 // Nothing else blocks a following run, which reaches its backend.
-                let (_, calls) = following_run(&log);
+                let (_, calls) = following_run(&log, &[]);
                 assert!(calls > 0, "{case}");
             }
         }
@@ -2245,10 +2382,11 @@ mod tests {
 
     /// AC-3 negative: a backend entry error is a possible entry, so the hook never runs and the lock stays whatever
     /// cause was recorded before, inside or after the backend call, relay EOF included. The first run keeps its own
-    /// Host-visible result, and a following run on the same store is refused with CleanupFailed before any probe.
+    /// Host-visible result and writes no main lock; once its core has ended a following run goes on (S9).
     #[test]
     fn a_backend_entry_error_keeps_the_run_lock() {
         let name = latch::run_lock_name(RUN);
+        let processes = latch::processes_name(RUN);
         let causes = [
             None,
             Some(CancelReason::User),
@@ -2277,29 +2415,22 @@ mod tests {
                     Some(cause) => expected_stop(Trigger::Cause(cause)),
                 };
                 assert_eq!((result.status, fields(&result)), (status, want), "{case}");
-                // The lock was written, the Worker spawn was attempted once, and the main latch got the line.
-                let mut mem = log.0.borrow_mut();
+                // The lock was written, the Worker spawn was attempted once, and no main lock followed.
+                let mem = log.0.borrow();
                 assert_eq!(
                     mem.events,
                     [
+                        format!("append {processes}"),
                         format!("append {name}"),
                         "spawn".to_owned(),
-                        format!("append {}", latch::LATCH)
                     ],
                     "{case}"
                 );
-                // The run lock alone refuses a following run, with no probe or backend call.
-                mem.files.remove(latch::LATCH);
                 assert_eq!(latch::latched(&*mem), Some(vec![name.clone()]), "{case}");
                 drop(mem);
-                let (next, calls) = following_run(&log);
-                assert_eq!(calls, 0, "{case}");
-                assert_eq!(next.status, RunStatus::Rejected, "{case}");
-                assert_eq!(
-                    fields(&next),
-                    Some((ErrorCode::CleanupFailed, Stage::Probed, None)),
-                    "{case}"
-                );
+                let (_, calls) = following_run(&log, &[]);
+                assert!(calls > 0, "{case}");
+                assert!(log.0.borrow().files.is_empty(), "{case}");
             }
         }
     }
@@ -2331,13 +2462,25 @@ mod tests {
             (kept.status, kept.cleanup),
             (RunStatus::Cancelled, Cleanup::Unknown)
         );
-        let want = [format!("append {name}"), format!("remove {name}")];
-        assert_eq!(removed_log.0.borrow().events, want);
+        let processes = latch::processes_name(RUN);
+        let want = [
+            format!("append {processes}"),
+            format!("append {name}"),
+            format!("remove {name}"),
+        ];
+        let removed_want = [&want[..], &[format!("remove {processes}")]].concat();
+        assert_eq!(removed_log.0.borrow().events, removed_want);
         let mem = kept_log.0.borrow();
         assert_eq!(mem.events, want, "one remove attempt");
-        assert_eq!(mem.files.keys().collect::<Vec<_>>(), [&name, &other]);
+        assert_eq!(
+            mem.files.keys().collect::<Vec<_>>(),
+            [&name, &other, &processes]
+        );
         drop(mem);
-        let (next, calls) = following_run(&kept_log);
+        // The other run's planted line blocks by itself; without it the refusal comes from the own lock, whose removal
+        // still fails.
+        kept_log.0.borrow_mut().files.remove(&other);
+        let (next, calls) = following_run(&kept_log, &[]);
         assert_eq!(calls, 0);
         assert_eq!(
             fields(&next),
@@ -2404,6 +2547,9 @@ mod tests {
                 steps.borrow_mut().push("examine");
                 Ok(present.get())
             },
+            |_| {},
+            Duration::ZERO,
+            || false,
         );
         assert_eq!(found, None);
         assert!(!mem.files.contains_key(&name));
@@ -2415,14 +2561,25 @@ mod tests {
             || Err(io::Error::other("cleanup")),
             ended,
             |_| Ok(false),
+            |_| {},
+            Duration::ZERO,
+            || false,
         );
-        assert_eq!(found, Some(vec![name.clone()]));
+        assert_eq!(found, Some(Refusal::Latched(vec![name.clone()])));
         assert!(mem.files.contains_key(&name));
 
         // A run directory the cleanup left keeps its ended lock.
         let mut mem = planted();
-        let found = latch::admit_after_cleanup(&mut mem, || Ok(Vec::new()), ended, |_| Ok(true));
-        assert_eq!(found, Some(vec![name.clone()]));
+        let found = latch::admit_after_cleanup(
+            &mut mem,
+            || Ok(Vec::new()),
+            ended,
+            |_| Ok(true),
+            |_| {},
+            Duration::ZERO,
+            || false,
+        );
+        assert_eq!(found, Some(Refusal::Latched(vec![name.clone()])));
 
         // A failed removal leaves the lock and blocks until the next start.
         struct NoRemove(Mem);
@@ -2441,8 +2598,16 @@ mod tests {
             }
         }
         let mut store = NoRemove(planted());
-        let found = latch::admit_after_cleanup(&mut store, || Ok(Vec::new()), ended, |_| Ok(false));
-        assert_eq!(found, Some(vec![name.clone()]));
+        let found = latch::admit_after_cleanup(
+            &mut store,
+            || Ok(Vec::new()),
+            ended,
+            |_| Ok(false),
+            |_| {},
+            Duration::ZERO,
+            || false,
+        );
+        assert_eq!(found, Some(Refusal::Latched(vec![name.clone()])));
         assert!(store.0.files.contains_key(&name));
     }
 
@@ -2474,5 +2639,205 @@ mod tests {
         assert_eq!(result.cleanup, Cleanup::Unknown);
         assert!(log.0.borrow().events.is_empty());
         assert_eq!(kinds(&all_frames(&out)), ["hello", "result"]);
+    }
+
+    const FAILED_OK: &str = r#"{"status":"response_received","result":{"content":[]}}"#;
+
+    /// Routes a main-lock write to the test store: the real state root is never touched, and a write would show.
+    fn main_latch_to(log: &Log) -> crate::run_code::tests::LatchSeam {
+        let route = log.clone();
+        crate::run_code::tests::LatchSeam::route(Rc::new(move |id, rank| {
+            latch::record(&mut route.clone(), latch::LATCH, id, rank)
+        }))
+    }
+
+    /// S9: the Worker's line is on disk before Start, and a verified cleanup removes the lock and the second file. S6:
+    /// the relay asks for a stop to wake the Hello read.
+    #[test]
+    fn both_processes_are_on_disk_before_start() {
+        let log = Log::default();
+        let steps = Rc::new(RefCell::new(Vec::new()));
+        let (seen, at) = (log.clone(), steps.clone());
+        let hook = move |step: &str| {
+            let file = seen
+                .0
+                .borrow()
+                .files
+                .get(&latch::processes_name(RUN))
+                .cloned();
+            at.borrow_mut().push((step.to_owned(), file));
+        };
+        let (result, _, _) = relayed_on(
+            log.clone(),
+            Wiring::default(),
+            worker_script(&[]),
+            answer(FAILED_OK),
+            Box::new(hook),
+            Arc::new(Shared::new(quiet, nothing)),
+        );
+        assert_eq!(result.status, RunStatus::Completed, "{:?}", result.error);
+        let steps = steps.borrow();
+        let at = |name: &str| steps.iter().position(|(step, _)| step == name).unwrap();
+        assert!(at("wake") < at("send"));
+        assert_eq!(
+            steps[at("send")].1.as_deref(),
+            Some("launcher\t40\t400\nworker\t41\t410\n")
+        );
+        assert!(log.0.borrow().files.is_empty());
+    }
+
+    /// S9: a line that cannot be written ends the start with CleanupFailed before Start; the lock stays.
+    #[test]
+    fn a_process_that_cannot_be_recorded_gets_no_start() {
+        let log = Log::default();
+        let _seam = main_latch_to(&log);
+        let (hook, steps) = stop_at(
+            "",
+            &Arc::new(Shared::new(quiet, nothing)),
+            CancelReason::User,
+        );
+        let wiring = Wiring {
+            lose_store: true,
+            ..Wiring::default()
+        };
+        let (result, frames, _) = relayed_on(
+            log.clone(),
+            wiring,
+            worker_script(&[]),
+            answer(FAILED_OK),
+            hook,
+            Arc::new(Shared::new(quiet, nothing)),
+        );
+        assert_eq!(
+            fields(&result),
+            Some((ErrorCode::CleanupFailed, Stage::Bootstrapping, None))
+        );
+        assert_eq!(kinds(&frames), ["hello", "result"]);
+        assert!(!steps.borrow().contains(&"send".to_owned()));
+        assert!(
+            log.0
+                .borrow()
+                .files
+                .contains_key(&latch::run_lock_name(RUN))
+        );
+    }
+
+    /// A Worker that says nothing until the preparation deadline has passed.
+    struct Slow(Rc<Cell<Duration>>);
+
+    impl Read for Slow {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            self.0.set(EXPIRED);
+            Err(io::ErrorKind::TimedOut.into())
+        }
+    }
+
+    /// S9: after a slow start, a stop before Hello, a launcher the Host ended and a Worker never identified, the run
+    /// lock stays and no main lock is written; a start is refused while a recorded process runs and goes on after.
+    #[test]
+    fn a_failed_start_is_followed_by_a_start_that_goes_on() {
+        let (name, processes) = (latch::run_lock_name(RUN), latch::processes_name(RUN));
+        for case in [
+            "slow start",
+            "stop before Hello",
+            "launcher ended by the Host",
+            "Worker never identified",
+        ] {
+            let log = Log::default();
+            let _seam = main_latch_to(&log);
+            let shared = Arc::new(Shared::new(quiet, nothing));
+            let clock = Rc::new(Cell::new(Duration::ZERO));
+            let unidentified = case == "Worker never identified";
+            let wiring = Wiring {
+                clock: clock.clone(),
+                spawn_fault: unidentified,
+                launcher_only: unidentified,
+                unconfirmed: true,
+                ..Wiring::default()
+            };
+            let worker: Box<dyn Read> = match case {
+                "slow start" => Box::new(Slow(clock)),
+                "stop before Hello" => Box::new(Stall {
+                    shared: shared.clone(),
+                    cause: CancelReason::User,
+                    eof: false,
+                }),
+                _ => worker_script(&[]),
+            };
+            let (result, _, _) = relayed_on(
+                log.clone(),
+                wiring,
+                worker,
+                answer(FAILED_OK),
+                Box::new(|_| {}),
+                shared,
+            );
+            assert_eq!(result.cleanup, Cleanup::Unknown, "{case}");
+            if case == "slow start" {
+                assert_eq!(
+                    fields(&result),
+                    Some((
+                        ErrorCode::ResourceLimitExceeded,
+                        Stage::Bootstrapping,
+                        Some(LimitKind::PrepareTime)
+                    ))
+                );
+            }
+            assert_eq!(
+                log.0.borrow().files.keys().collect::<Vec<_>>(),
+                [&name, &processes],
+                "{case}"
+            );
+
+            let (next, calls) = following_run(&log, &[LAUNCHER, WORKER]);
+            assert_eq!(calls, 0, "{case}");
+            assert_eq!(
+                next.error.map(|e| (e.code, e.message)),
+                Some((
+                    ErrorCode::CleanupFailed,
+                    "a process of an earlier run still runs".to_owned()
+                )),
+                "{case}"
+            );
+            let (_, calls) = following_run(&log, &[]);
+            assert!(calls > 0, "{case}");
+            assert!(log.0.borrow().files.is_empty(), "{case}");
+        }
+    }
+
+    /// S9: the locks are judged again before each Start.
+    #[test]
+    fn a_lock_found_before_start_stops_it() {
+        let log = Log::default();
+        let _seam = main_latch_to(&log);
+        {
+            // The lock of an ended core (its ID now has another creation time) whose launcher still runs.
+            let mut mem = log.0.borrow_mut();
+            latch::record_process(&mut *mem, OTHER, "launcher", 10, 20).unwrap();
+            latch::write_run_lock(&mut *mem, OTHER, 10, 99).unwrap();
+            mem.events.clear();
+        }
+        let (hook, steps) = stop_at(
+            "",
+            &Arc::new(Shared::new(quiet, nothing)),
+            CancelReason::User,
+        );
+        let started = Instant::now();
+        let (result, frames, _) = relayed_on(
+            log.clone(),
+            Wiring::default(),
+            worker_script(&[]),
+            answer(FAILED_OK),
+            hook,
+            Arc::new(Shared::new(quiet, nothing)),
+        );
+        // The launcher still runs, and the judgement before Start does not look again.
+        assert!(started.elapsed() < latch::RUNNING_WAIT);
+        assert_eq!(
+            fields(&result),
+            Some((ErrorCode::CleanupFailed, Stage::Ready, None))
+        );
+        assert_eq!(kinds(&frames), ["hello", "result"]);
+        assert!(!steps.borrow().contains(&"send".to_owned()));
     }
 }

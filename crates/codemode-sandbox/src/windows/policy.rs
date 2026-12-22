@@ -973,6 +973,40 @@ pub(super) fn has_sid_ace(path: &Path, sid: &str, absent_ok: bool) -> io::Result
     }
 }
 
+/// The `S-1-15-2-*` SIDs (lowercase) that path's DACL names in any ACE.
+pub(super) fn app_container_sids(path: &Path) -> io::Result<Vec<String>> {
+    Ok(dacl_aces(path)?
+        .into_iter()
+        .map(|(_, sid, _)| sid.to_ascii_lowercase())
+        .filter(|sid| sid.starts_with("s-1-15-2-"))
+        .collect())
+}
+
+/// A SID of one container: `S-1-15-2-` and seven numbers. `S-1-15-2-1` and `-2` are the shared package groups.
+pub(super) fn single_container_sid(sid: &str) -> bool {
+    let sid = sid.to_ascii_uppercase();
+    sid.strip_prefix("S-1-15-2-").is_some_and(|rest| {
+        rest.split('-').count() == 7 && rest.split('-').all(|n| n.parse::<u32>().is_ok())
+    })
+}
+
+/// `doctor`: the single-container entries on the image directory and the Worker image. While no Worker runs they are
+/// leftovers.
+pub fn image_container_entries() -> io::Result<u64> {
+    let image = worker_image()?;
+    let dir = image
+        .parent()
+        .ok_or_else(|| refuse("image has no directory"))?;
+    let mut count = 0;
+    for path in [dir, image.as_path()] {
+        count += app_container_sids(path)?
+            .iter()
+            .filter(|sid| single_container_sid(sid))
+            .count() as u64;
+    }
+    Ok(count)
+}
+
 /// lifecycle-fault controller(plan §2-20 f, spec §6 (3)): path DACL의 ACE 중 SID가 `S-1-15-2-`(AppContainer)로 시작하는
 /// 것만 "형식:SID:마스크"로. 읽기만 한다.
 pub fn container_aces(path: &Path) -> io::Result<std::collections::BTreeSet<String>> {
@@ -2438,6 +2472,23 @@ mod tests {
             let err =
                 run_dir_clean(vec![(String::new(), unreadable)], CAP, readonly_test).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        }
+    }
+
+    /// S9: only the SID of one container counts as a leftover entry, not the two package groups or a capability.
+    #[test]
+    fn a_single_container_sid_has_seven_numbers_after_the_prefix() {
+        assert!(single_container_sid("S-1-15-2-1-2-3-4-5-6-7"));
+        assert!(single_container_sid("s-1-15-2-1-2-3-4-5-6-4294967295"));
+        for other in [
+            "S-1-15-2-1",
+            "S-1-15-2-2",
+            "S-1-15-3-1-2-3-4-5-6-7",
+            "S-1-15-2-1-2-3-4-5-6",
+            "S-1-15-2-1-2-3-4-5-6-7-8",
+            "S-1-15-2-1-2-3-4-5-6-x",
+        ] {
+            assert!(!single_container_sid(other), "{other}");
         }
     }
 }

@@ -235,6 +235,7 @@ struct Fake {
     write_ok: bool,
     /// ToolResult 쓰기 하나가 걸리는 시간(늦은 쓰기 뒤의 deadline 재판정 시험).
     write_cost: Duration,
+    origin: Option<Duration>,
     /// The output pump crossing the backend reports (m2-run-code spec R4).
     output_limit: Option<Limit>,
     /// A relay stop cause the core's reader records while supervision waits (m2-run-code spec R10), shared with a
@@ -350,6 +351,7 @@ impl Fake {
             written: Vec::new(),
             write_ok: true,
             write_cost: Duration::ZERO,
+            origin: None,
             output_limit: None,
             cause_at_run: None,
             cause_slot: Rc::default(),
@@ -411,6 +413,9 @@ impl Backend for Fake {
 
     fn now(&mut self) -> Duration {
         self.clock
+    }
+    fn prepare_origin(&mut self) -> Duration {
+        self.origin.unwrap_or(self.clock)
     }
     fn host_info(&mut self) -> HostInfo {
         self.host
@@ -1396,6 +1401,51 @@ fn fake_spawn_fault_refuses_new_runs() {
             .unwrap_err(),
         err(ErrorCode::CleanupFailed, Stage::Prepared)
     );
+}
+
+/// long-parallel-runs S6: the relay core's preparation is one 30 s deadline; everything else is P0.
+#[test]
+fn relay_policy_has_one_30_s_preparation_and_is_p0_otherwise() {
+    let (relay, p0) = (Policy::RELAY.deadlines(), Policy::P0.deadlines());
+    assert_eq!(
+        (relay.prepare, relay.run, relay.reap),
+        (Duration::from_secs(30), p0.run, p0.reap)
+    );
+    assert!(Policy::RELAY.one_preparation_deadline());
+    assert!(!Policy::P0.one_preparation_deadline());
+    assert_eq!(Policy::RELAY.required(), Policy::P0.required());
+}
+
+/// The deadline counts from the backend's origin, so time before the probe is part of it.
+#[test]
+fn fake_preparation_counts_from_the_backend_origin() {
+    for (cost, fits) in [(22, true), (23, false)] {
+        let mut sandbox = Sandbox::new(Fake {
+            clock: Duration::from_secs(8),
+            origin: Some(Duration::ZERO),
+            prepare_cost: Duration::from_secs(cost),
+            ..Fake::healthy()
+        });
+        let caps = sandbox.probe(Policy::RELAY.required()).unwrap();
+        let prepared = sandbox
+            .prepare(caps, Policy::RELAY, RunId::parse(RUN).unwrap())
+            .unwrap();
+        assert_eq!(sandbox.spawn(prepared).is_ok(), fits, "{cost}");
+    }
+}
+
+/// S9: a process that could not be written down stops the start with CleanupFailed.
+#[test]
+fn fake_an_unrecorded_process_is_cleanup_failed() {
+    let o = lifecycle(Fake {
+        spawn: Err(Fault::NotRecorded),
+        ..Fake::healthy()
+    });
+    assert_eq!(
+        o.result,
+        Err(err(ErrorCode::CleanupFailed, Stage::Bootstrapping))
+    );
+    assert!(o.delivered.is_empty());
 }
 
 #[test]

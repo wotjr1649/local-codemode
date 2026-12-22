@@ -18,7 +18,20 @@ pub enum Fault {
     NotEnforceable,
     /// 정책 적용·생성 과정이 실패했다.
     SetupFailed,
+    /// A created process could not be written down, so a later start could not prove that it has ended.
+    NotRecorded,
 }
+
+/// The process a [`ProcessRecord`] call names.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProcessRole {
+    Launcher,
+    Worker,
+}
+
+/// Writes down a created process (role, process ID, creation time) before anything is sent to it. False stops the
+/// start.
+pub type ProcessRecord = Box<dyn FnMut(ProcessRole, u32, u64) -> bool>;
 
 /// Host 자신의 OS 관측. Worker의 Hello/Ready 메시지로 대체하지 않는다.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -240,6 +253,14 @@ pub trait Backend {
     fn observe_probe(&mut self, tested_kinds_only: bool) -> bool;
     /// run_id는 Worker 생성 전 실행 디렉터리 확인(spec §5)에만 쓴다.
     fn prepare(&mut self, policy: &Policy, run_id: &RunId) -> Result<(), Fault>;
+    /// Where this backend's next spawn writes down its processes.
+    fn record_processes(&mut self, _record: ProcessRecord) {}
+    /// The instant the preparation deadline counts from, on [`Backend::now`]'s clock.
+    fn prepare_origin(&mut self) -> Duration {
+        self.now()
+    }
+    /// Lets a blocked read of this Worker's output end on a stop request, before Start too.
+    fn wake_on_stop(&mut self, _process: &mut Self::Process) {}
     /// 고정 Worker 이미지만 payload 없이 생성한다. run_id는 Worker Hello의 귀속에만 쓴다.
     fn spawn_fixed_worker(
         &mut self,
@@ -474,6 +495,7 @@ fn fault(fault: Fault, stage: Stage) -> SandboxError {
     match fault {
         Fault::NotEnforceable => error(ErrorCode::PolicyNotEnforceable, stage),
         Fault::SetupFailed => error(ErrorCode::IsolationSetupFailed, stage),
+        Fault::NotRecorded => error(ErrorCode::CleanupFailed, stage),
     }
 }
 
@@ -526,7 +548,7 @@ impl<B: Backend> Sandbox<B> {
         if self.cleanup_uncertain {
             return Err(error(ErrorCode::CleanupFailed, Stage::Probed));
         }
-        let validated_at = self.backend.now();
+        let validated_at = self.backend.prepare_origin();
         // K5: only the conformance probe checks the host build (E-02); the product probe leaves it to `doctor`.
         if conformance && !self.backend.host_info().is_supported() {
             return Err(error(ErrorCode::UnsupportedHost, Stage::Probed));
@@ -663,6 +685,24 @@ impl<B: Backend> Sandbox<B> {
             }),
             ..error(ErrorCode::ResourceLimitExceeded, stage)
         })
+    }
+
+    /// See [`Backend::record_processes`].
+    pub fn record_processes(&mut self, record: ProcessRecord) {
+        self.backend.record_processes(record);
+    }
+
+    /// See [`Backend::wake_on_stop`].
+    pub fn wake_on_stop(&mut self, worker: &mut IsolatedWorker<B::Process>) {
+        self.backend.wake_on_stop(&mut worker.process);
+    }
+
+    /// The preparation deadline now, for a wait that ran out before Ready.
+    pub fn preparation_expired(
+        &mut self,
+        worker: &IsolatedWorker<B::Process>,
+    ) -> Result<(), SandboxError> {
+        self.prepare_expired(worker.validated_at, worker.policy, Stage::Bootstrapping)
     }
 
     /// Worker Hello·결과를 읽을 FrameReader. 한 번만 받을 수 있고 길이·누계는 protocol이 검사한다.

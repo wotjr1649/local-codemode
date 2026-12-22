@@ -213,14 +213,26 @@ pub struct Deadlines {
 pub struct Policy {
     /// 시험 정책이면 이 정책으로 실행할 수 있는 유일한 fixture.
     fixture: Option<&'static str>,
+    relay: bool,
 }
 
 impl Policy {
-    pub const P0: Self = Self { fixture: None };
+    pub const P0: Self = Self {
+        fixture: None,
+        relay: false,
+    };
+
+    /// P0 as the relay core runs it. A slow start under load must not be cut short by a second, shorter window, so
+    /// preparation has one deadline.
+    pub const RELAY: Self = Self {
+        fixture: None,
+        relay: true,
+    };
 
     pub(crate) fn conformance(fixture: &'static str) -> Self {
         Self {
             fixture: Some(fixture),
+            relay: false,
         }
     }
 
@@ -271,10 +283,16 @@ impl Policy {
         }
     }
 
+    /// Scan, creation, Worker identification, Hello and Ready share the preparation deadline, with no window of their
+    /// own from launcher creation.
+    pub fn one_preparation_deadline(&self) -> bool {
+        self.relay
+    }
+
     /// 준비·실행·회수는 서로 다른 monotonic deadline이다. 한 단계가 일찍 끝나도 다른 단계는 늘지 않는다.
     pub fn deadlines(&self) -> Deadlines {
         Deadlines {
-            prepare: Duration::from_secs(10),
+            prepare: Duration::from_secs(if self.relay { 30 } else { 10 }),
             run: Duration::from_secs(20),
             reap: Duration::from_secs(5),
         }

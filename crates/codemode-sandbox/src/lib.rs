@@ -13,8 +13,8 @@ pub use policy::{
 pub use supervisor::{
     Backend, Broker, CANCEL_GRACE, CHECK_BUDGET, CancelRecord, Capabilities, CleanupReport,
     ConformanceEntry, Fault, HOST_STOP_EXIT, IsolatedWorker, LAUNCHER_EXIT_WINDOW, LauncherKill,
-    Observation, Phase, PreparedSandbox, ReadyWorker, Reap, RunOutcome, SIGNAL_ABORT, Sandbox,
-    StartedRun, StopSteps, Stopped, launcher_kill_window, rank, stop,
+    Observation, Phase, PreparedSandbox, ProcessRecord, ProcessRole, ReadyWorker, Reap, RunOutcome,
+    SIGNAL_ABORT, Sandbox, StartedRun, StopSteps, Stopped, launcher_kill_window, rank, stop,
 };
 
 use codemode_protocol::{ErrorCode, Limit, Stage};
