@@ -383,6 +383,7 @@ impl<B: Backend> SharedWorker<B> {
         // `starting` writes `started`, so what `runs.start` would refuse for its ID or place is settled first. An open ID
         // gets no result either: that would answer the run that has it.
         if self.slots.contains_key(&run_id) {
+            debug_assert!(false, "open run ID");
             return;
         }
         if self.runs.open() >= limits::RUNS_PER_WORKER {
@@ -546,7 +547,8 @@ impl<B: Backend> SharedWorker<B> {
             let stopped = self.slots.get(&run_id).is_some_and(|s| s.stop.is_some());
             if let Some(session) = self.runs.session(&run_id) {
                 match &end {
-                    End::Stopped(reason) if !stopped => {
+                    // A violation also fails a run that was already cancelled: the relay promises it.
+                    End::Stopped(reason) if !stopped || *reason == CancelReason::Violation => {
                         record_stop(session, *reason);
                     }
                     End::Drive => {

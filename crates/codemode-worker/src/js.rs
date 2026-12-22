@@ -239,12 +239,16 @@ impl<'js> Env<'js> {
 
 /// Runs one script to its end. A panic is caught and ends the run as an engine error.
 pub fn run(code: &str, link: &mut impl Link, setup: Setup) -> Ran {
-    let ran = panic::catch_unwind(AssertUnwindSafe(|| engine(code, link, setup)));
+    let gauge = Rc::new(Gauge::default());
+    let ran = panic::catch_unwind(AssertUnwindSafe(|| {
+        engine(code, link, setup, gauge.clone())
+    }));
     let ran =
         ran.unwrap_or_else(|_| Err(End::Engine(fail(ErrorCode::RuntimeError, "engine panic"))));
     let (end, reusable) = match ran {
         Ok(output) => (Some(Ok(output)), true),
-        Err(End::Cancelled) => (None, true),
+        // The cancel may have come after the mark was passed.
+        Err(End::Cancelled) => (None, gauge.marked().is_none()),
         Err(End::Error(e)) => {
             let kept = e.limit.is_none_or(|limit| limit.kind != LimitKind::JsHeap);
             (Some(Err(e)), kept)
@@ -255,7 +259,7 @@ pub fn run(code: &str, link: &mut impl Link, setup: Setup) -> Ran {
 }
 
 /// The Runtime's life: built, the script driven to its end, dropped.
-fn engine(code: &str, link: &mut impl Link, setup: Setup) -> Result<Output, End> {
+fn engine(code: &str, link: &mut impl Link, setup: Setup, gauge: Rc<Gauge>) -> Result<Output, End> {
     let Setup {
         run_id,
         cancel,
@@ -263,7 +267,6 @@ fn engine(code: &str, link: &mut impl Link, setup: Setup) -> Result<Output, End>
         over,
     } = setup;
     let begun = cpu();
-    let gauge = Rc::new(Gauge::default());
     let heap = Heap::new(
         gauge.clone(),
         limits::JS_HEAP,
@@ -1615,11 +1618,27 @@ mod tests {
     #[test]
     fn a_script_that_ends_past_the_mark_still_fails() {
         let ran = go("'x'.repeat(80 << 20).length", &mut Fake::echo());
+        assert!(!ran.reusable);
         assert_eq!(limit_of(ran).kind, LimitKind::JsHeap);
         assert_eq!(
             eval("new ArrayBuffer(48 << 20).byteLength"),
             Ok(json("50331648"))
         );
+    }
+
+    /// The cancel is judged before the mark, but what passing it left in the process stays.
+    #[test]
+    fn a_cancelled_script_past_the_mark_leaves_the_worker_not_reusable() {
+        let setup = setup(NONE, under_the_ceiling());
+        // The reply passes the mark as it becomes a value of the script, and the cancel has arrived by then.
+        let cancel = setup.cancel.clone();
+        let mut fake = Fake::new(move |_| {
+            cancel.store(true, Ordering::Relaxed);
+            Some(CallOutcome::Response(text(&"x".repeat(80 << 20))))
+        });
+        let code = "await tools.call('synth', 'echo', {})";
+        let ran = super::run(code, &mut fake, setup);
+        assert!(ran.end.is_none() && !ran.reusable, "{ran:?}");
     }
 
     /// S8: over the ceiling the allocator does not return; its thread stays parked. Returns what `over` was told.
@@ -1646,6 +1665,52 @@ mod tests {
         ] {
             assert!(over_the_ceiling(code) > limits::JS_HEAP_CEILING, "{code}");
         }
+    }
+
+    /// The Native rows of long-parallel-runs spec S11 run these; here synth is stood in for, without the meeting.
+    #[test]
+    fn the_shared_relay_fixtures_do_what_their_rows_expect() {
+        let synth = || {
+            Fake::new(|call| {
+                let result =
+                    Json::Object(vec![("structuredContent".into(), call.arguments.clone())]);
+                Some(CallOutcome::Response(result))
+            })
+        };
+        let value = |code: &str| {
+            let ran = go(code, &mut synth());
+            ran.end.unwrap().unwrap().value
+        };
+        macro_rules! fixture {
+            ($name:literal) => {
+                include_str!(concat!(
+                    "../../codemode-cli/tests/fixtures/relay/",
+                    $name,
+                    ".js"
+                ))
+            };
+        }
+        for code in [fixture!("g-shared"), fixture!("g-full")] {
+            let value = value(code);
+            let Json::Object(fields) = &value else {
+                panic!("{code}");
+            };
+            for name in ["met", "own"] {
+                assert!(
+                    fields.contains(&(name.into(), Json::Bool(true))),
+                    "{name} {code}"
+                );
+            }
+        }
+        assert_eq!(value(fixture!("g-compute")), json("499999"));
+        assert_eq!(
+            value(fixture!("g-open")),
+            json(r#"{"structuredContent":{"ms":60000}}"#)
+        );
+        let ran = go(fixture!("g-mark"), &mut synth());
+        assert!(!ran.reusable);
+        assert_eq!(limit_of(ran).kind, LimitKind::JsHeap);
+        assert!(over_the_ceiling(fixture!("g-ceiling")) > limits::JS_HEAP_CEILING);
     }
 
     /// A measurement for the owner, not a check: the engine heap of the script `tests/measure.rs` runs for R, to be

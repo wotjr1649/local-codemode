@@ -96,10 +96,11 @@ fn execute_on<B: Backend>(
             return refused(session, ErrorCode::InvalidRequest, Stage::Validated, reason);
         }
     };
-    launch(session, code, Json::Null, broker, admit, backend, &mut ())
+    launch(session, code, Json::Null, broker, admit, backend)
 }
 
-/// The relay-only steps of [`launch`] (m2-run-code spec R3, R10); the defaults are the `run-code` path.
+/// Where `relay` differs from `run-code` up to the spawn (m2-run-code spec R10); the defaults are the `run-code`
+/// path.
 pub(crate) trait Steps {
     /// The policy this path runs under.
     fn policy(&self) -> Policy {
@@ -117,20 +118,6 @@ pub(crate) trait Steps {
     fn before_spawn(&mut self, _session: &mut HostSession) -> bool {
         true
     }
-    /// After Ready, right before Start: false stops before Start (the step recorded why).
-    fn before_start(&mut self, _session: &mut HostSession) -> bool {
-        true
-    }
-    /// A stop cause recorded before Start: true when the step recorded the outcome itself at stage.
-    fn stopped(&mut self, _session: &mut HostSession, _stage: Stage) -> bool {
-        false
-    }
-    /// A sandbox refusal before Start: true when a stop cause decided the outcome instead.
-    fn refused(&mut self, session: &mut HostSession, error: &SandboxError) -> bool {
-        self.stopped(session, error.stage)
-    }
-    /// After the cleanup verdict and the existing lock rules (`unverified`, the CTRL_CLOSE close lock).
-    fn settled(&mut self, _cleanup: Cleanup) {}
     /// A spawn refusal recorded when the sandbox proves that backend entry was not reached: no Worker creation was
     /// attempted. Only that proof calls it.
     fn entry_not_reached(&mut self) {}
@@ -138,19 +125,15 @@ pub(crate) trait Steps {
 
 impl Steps for () {}
 
-/// The run path after validation (run-code §2), shared by `run-code` and `relay`: latch and probe, prepare, spawn,
-/// Hello, Ready, Start through run_bridged, reap.
-pub(crate) fn launch<B: Backend>(
+/// Latch, probe, prepare and spawn, shared by `run-code` and `relay`. None: the cause is on the session.
+pub(crate) fn spawn<B: Backend>(
     session: &mut HostSession,
-    code: String,
-    input: Json,
-    mut broker: impl Broker,
     admit: impl FnOnce(&mut HostSession) -> bool,
     backend: impl FnOnce() -> B,
     steps: &mut impl Steps,
-) -> Cleanup {
+) -> Option<(Sandbox<B>, IsolatedWorker<B::Process>)> {
     if !admit(session) {
-        return Cleanup::Unknown;
+        return None;
     }
     let mut sandbox = Sandbox::new(backend());
     let run_id = session.run_id().clone();
@@ -159,7 +142,7 @@ pub(crate) fn launch<B: Backend>(
         .probe(policy.required())
         .and_then(|caps| sandbox.prepare(caps, policy, run_id.clone()));
     let spawned = match prepared {
-        Ok(_) if !steps.before_spawn(session) => return Cleanup::Unknown,
+        Ok(_) if !steps.before_spawn(session) => return None,
         Ok(prepared) => {
             if let Some(record) = steps.recorder() {
                 sandbox.record_processes(record);
@@ -168,8 +151,8 @@ pub(crate) fn launch<B: Backend>(
         }
         Err(e) => Err(e),
     };
-    let mut worker = match spawned {
-        Ok(worker) => worker,
+    match spawned {
+        Ok(worker) => Some((sandbox, worker)),
         Err(e) => {
             // 생성이 backend에서 실패해 부분 회수를 모르면 잠금 대상이다(conformance와 같다).
             if matches!(
@@ -179,34 +162,33 @@ pub(crate) fn launch<B: Backend>(
             {
                 steps.unverified(session, Cleanup::Unknown);
             }
-            refuse_with(session, e, steps);
+            refuse(session, e);
             // Only the sandbox's own flag proves that no Worker creation was attempted.
             if !sandbox.backend_entered() {
                 steps.entry_not_reached();
             }
-            return Cleanup::Unknown;
+            None
         }
-    };
-    let payload = start_payload(code, input);
-    exchange(
-        &mut sandbox,
-        &mut worker,
-        session,
-        payload,
-        &mut broker,
-        steps,
-    );
-    let report = sandbox.terminate_and_collect(worker);
-    steps.unverified(session, report.cleanup);
-    let cleanup = settle(session, report);
-    steps.settled(cleanup);
-    cleanup
+    }
 }
 
-fn refuse_with(session: &mut HostSession, e: SandboxError, steps: &mut impl Steps) {
-    if !steps.refused(session, &e) {
-        refuse(session, e);
-    }
+/// The `run-code` path after validation (run-code §2): spawn, Hello, Ready, Start through run_bridged, reap.
+fn launch<B: Backend>(
+    session: &mut HostSession,
+    code: String,
+    input: Json,
+    mut broker: impl Broker,
+    admit: impl FnOnce(&mut HostSession) -> bool,
+    backend: impl FnOnce() -> B,
+) -> Cleanup {
+    let Some((mut sandbox, mut worker)) = spawn(session, admit, backend, &mut ()) else {
+        return Cleanup::Unknown;
+    };
+    let payload = start_payload(code, input);
+    exchange(&mut sandbox, &mut worker, session, payload, &mut broker);
+    let report = sandbox.terminate_and_collect(worker);
+    record_latch(session, report.cleanup);
+    settle(session, report)
 }
 
 /// 회수 뒤 처리(run-code-fixes spec §1). 잠금은 [`Steps::unverified`]가 이미 처리했다. probe 뒤 드라이브가 바뀌었으면
@@ -230,7 +212,6 @@ fn exchange<B: Backend>(
     session: &mut HostSession,
     payload: Payload,
     broker: &mut impl Broker,
-    steps: &mut impl Steps,
 ) {
     let Some(mut reader) = sandbox.worker_output(worker) else {
         session.fail(body(
@@ -240,59 +221,25 @@ fn exchange<B: Backend>(
         ));
         return;
     };
-    let one_deadline = steps.policy().one_preparation_deadline();
-    if one_deadline {
-        sandbox.wake_on_stop(worker);
-    }
-    // Under one deadline a read that ran out is the preparation deadline, not a Worker fault.
-    let expired = || {
-        one_deadline
-            .then(|| sandbox.preparation_expired(worker).err())
-            .flatten()
-    };
-    if !hello(&mut reader, session, steps, expired) {
+    if !hello(&mut reader, session) {
         return;
     }
     let ready = match sandbox.verify_ready(worker) {
         Ok(ready) => ready,
-        Err(e) => return refuse_with(session, e, steps),
+        Err(e) => return refuse(session, e),
     };
-    if !steps.before_start(session) {
-        return;
-    }
     if let Err(e) = sandbox.run_bridged(ready, session, payload, &mut reader, broker) {
-        refuse_with(session, e, steps);
+        refuse(session, e);
     }
 }
 
 /// Worker Hello 하나를 받아 session에 넘긴다.
-fn hello(
-    reader: &mut FrameReader<impl Read>,
-    session: &mut HostSession,
-    steps: &mut impl Steps,
-    expired: impl FnOnce() -> Option<SandboxError>,
-) -> bool {
+fn hello(reader: &mut FrameReader<impl Read>, session: &mut HostSession) -> bool {
     let envelope = match reader.read_frame() {
         Ok(Some(bytes)) => decode(&bytes, Side::Worker),
-        // A stop cause recorded while the read waited decides the status; Worker frame faults stay failures.
-        Ok(None)
-        | Err(codemode_protocol::WireError::Io(_) | codemode_protocol::WireError::Truncated)
-            if steps.stopped(session, Stage::Bootstrapping) =>
-        {
-            return false;
-        }
         Ok(None) => {
             session.eof();
             return false;
-        }
-        Err(e @ codemode_protocol::WireError::Io(std::io::ErrorKind::TimedOut)) => {
-            match expired() {
-                Some(refusal) => {
-                    refuse_with(session, refusal, steps);
-                    return false;
-                }
-                None => Err(e),
-            }
         }
         Err(e) => Err(e),
     };
@@ -764,7 +711,7 @@ pub(crate) mod tests {
         let mut reader = FrameReader::new(&bytes[..], limits::MAX_FRAME, limits::MAX_WORKER_OUTPUT);
         let run_id = RunId::parse("0123456789abcdef0123456789abcdef").unwrap();
         let mut session = HostSession::new(run_id, Profile::P0);
-        assert!(!hello(&mut reader, &mut session, &mut (), || None));
+        assert!(!hello(&mut reader, &mut session));
         let error = session.finish(Cleanup::Unknown).error.unwrap();
         assert_eq!(error.stage, Stage::Bootstrapping);
         assert!(error.limit.is_some(), "{error:?}");

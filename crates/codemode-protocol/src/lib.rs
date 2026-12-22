@@ -220,7 +220,7 @@ pub mod fixture_caps {
     pub const FILE_TARGETS_MAX: u64 = 64;
     pub const FILE_TARGET_LEN_MAX: u64 = 1024;
     /// budget-memory: Worker 전체 commit 자체 상한과 한 번에 잡는 크기.
-    pub const MEMORY_CAP_BYTES: u64 = 192 << 20;
+    pub const MEMORY_CAP_BYTES: u64 = (1024 + 64) << 20;
     pub const MEMORY_STEP_BYTES: u64 = 16 << 20;
     /// budget-output이 Worker 출력 예산을 넘기는 최대 양.
     pub const OUTPUT_OVERRUN_BYTES: u64 = 4 * 1024;

@@ -473,14 +473,24 @@ fn a_run_id_is_used_once_and_late_commands_reach_nothing() {
     assert!(rig.closed_for().is_empty());
 }
 
-/// `starting` writes `started`: an open ID gets neither that nor a result under its name, a ninth run only the result.
+/// The core makes a new ID for every run, so an open one that comes again is its bug: caught in a debug build instead of
+/// leaving the Gateway to wait for a `started`.
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "open run ID")]
+fn an_open_run_id_that_comes_again_is_a_bug_of_the_core() {
+    let mut rig = rig();
+    rig.start(1, 100);
+    rig.start(1, 100);
+}
+
+/// `starting` writes `started`: a ninth run gets only the result.
 #[test]
 fn the_core_is_not_asked_to_start_a_run_that_cannot_start() {
     let mut rig = rig();
     for n in 1..=8 {
         rig.start(n, 100);
     }
-    rig.start(1, 100);
     rig.start(9, 100);
     let asked = |n| {
         let starting = rig.core.events.iter();
@@ -894,6 +904,19 @@ fn a_stop_for_a_violation_announces_closing_and_fails_the_runs() {
     assert_eq!(code(rig.of(1)), Some(ErrorCode::VerificationFailed));
 }
 
+/// relay-v3 reading 7: every started run without a result fails, also one already cancelled.
+#[test]
+fn a_stop_for_a_violation_also_fails_a_cancelled_run() {
+    let mut rig = rig();
+    rig.start(1, 100);
+    rig.cancel(1);
+    rig.command(Command::Stop {
+        reason: CancelReason::Violation,
+    });
+    assert_eq!(rig.of(1).status, RunStatus::Failed);
+    assert_eq!(code(rig.of(1)), Some(ErrorCode::VerificationFailed));
+}
+
 #[test]
 fn a_console_signal_stops_the_worker() {
     let mut rig = rig();
@@ -1071,7 +1094,7 @@ fn a_start_that_fails_ends_the_worker() {
     assert_eq!(world.borrow().terminated, 1);
 
     // A one-run policy has a total output cap and 128 MiB: not for several scripts.
-    let ((sandbox, worker), _output, _) = spawned(Policy::RELAY);
+    let ((sandbox, worker), _output, _) = spawned(Policy::P0);
     let Err((error, _)) = SharedWorker::open(sandbox, worker) else {
         panic!("opened a one-run Worker");
     };

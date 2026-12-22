@@ -249,6 +249,24 @@ pub fn admit_after_cleanup<S: Store>(
     }
 }
 
+/// The judgement before each Start (S9). Removing what ended cores left can take over 100 ms, which the deadlines of the
+/// running scripts cannot wait for, so it only reads; a lock that would refuse the Start is worth one
+/// `clean_and_judge`, whose verdict then stands.
+pub fn judge_before_start<S: Store>(
+    store: &mut S,
+    lookup: impl Fn(u32) -> io::Result<Option<u64>>,
+    dir_exists: impl Fn(&str) -> io::Result<bool>,
+    clean_and_judge: impl FnOnce(&mut S) -> Option<Refusal>,
+) -> Option<Refusal> {
+    let Admission {
+        blocking, running, ..
+    } = admission(store, lookup, dir_exists);
+    if !blocking.is_empty() {
+        return clean_and_judge(store);
+    }
+    (!running.is_empty()).then_some(Refusal::StillRunning(running))
+}
+
 /// Removes a lock; one that another judge removed first counts as removed.
 fn remove_lock(store: &mut impl Store, name: &str) -> bool {
     store.remove(name).is_ok() || gone(store, name)
@@ -296,6 +314,20 @@ pub fn judge(
         },
         wait,
         control::stop_requested,
+    )
+}
+
+/// [`judge_before_start`] with the facts of this machine.
+pub fn before_start(
+    dir: &mut Dir,
+    cleanup: impl FnOnce() -> io::Result<Vec<String>>,
+) -> Option<Refusal> {
+    let probe = dir.clone();
+    judge_before_start(
+        dir,
+        running_since,
+        |id| probe.run_dir_exists(id),
+        |dir| judge(dir, cleanup, Duration::ZERO),
     )
 }
 
@@ -637,6 +669,41 @@ pub mod tests {
             Duration::ZERO,
             || false,
         )
+    }
+
+    /// S9: before a Start only a lock that would refuse it calls for the cleaning, whose verdict then stands.
+    #[test]
+    fn only_a_blocking_lock_cleans_before_a_start() {
+        let judged = |mem: &mut Mem, alive: &[(u32, u64)], dir: bool, after: Option<Refusal>| {
+            let mut cleaned = false;
+            let found = judge_before_start(
+                mem,
+                running(alive),
+                |_| Ok(dir),
+                |_| {
+                    cleaned = true;
+                    after
+                },
+            );
+            (found, cleaned)
+        };
+        // An ended lock of each kind: with the second file, and of an older version without its directory.
+        for records in [Some("launcher\t40\t400\n"), None] {
+            let mut mem = planted(records);
+            assert_eq!(judged(&mut mem, &[], false, None), (None, false));
+            assert_eq!(mem.files, planted(records).files);
+        }
+        let mut mem = planted(Some("launcher\t40\t400\n"));
+        let still = Refusal::StillRunning(vec![run_lock_name(RUN)]);
+        assert_eq!(
+            judged(&mut mem, &[(40, 400)], false, None),
+            (Some(still), false)
+        );
+        for after in [None, Some(lock_only())] {
+            let found = judged(&mut planted(None), &[], true, after);
+            let solved = found.0.is_none();
+            assert_eq!(found, ((!solved).then(lock_only), true));
+        }
     }
 
     fn lock_only() -> Refusal {

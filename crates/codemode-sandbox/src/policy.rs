@@ -229,16 +229,9 @@ impl Policy {
         shared: false,
     };
 
-    /// P0 as the relay core runs it. A slow start under load must not be cut short by a second, shorter window, so
-    /// preparation has one deadline.
-    pub const RELAY: Self = Self {
-        fixture: None,
-        relay: true,
-        shared: false,
-    };
-
     /// P0 for a Worker that runs several scripts at once (long-parallel-runs spec S8): its Job limits are for all of
-    /// them together. It is used through [`crate::SharedWorker`] only.
+    /// them together. It is used through [`crate::SharedWorker`] only. A slow start under load must not be cut short by
+    /// a second, shorter window, so preparation has one deadline.
     pub const SHARED: Self = Self {
         fixture: None,
         relay: true,
@@ -288,8 +281,9 @@ impl Policy {
     }
 
     /// Windows process commit 상한. Working Set과 구분한다.
+    /// The `budget-memory` test policy takes the shared limit: that is the one its case must reach.
     pub fn process_memory_bytes(&self) -> u64 {
-        match self.shared {
+        match self.shared || self.fixture == Some("budget-memory") {
             true => SHARED_COMMIT_BYTES,
             false => 128 * 1024 * 1024,
         }

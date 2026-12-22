@@ -1410,17 +1410,17 @@ fn fake_spawn_fault_refuses_new_runs() {
     );
 }
 
-/// long-parallel-runs S6: the relay core's preparation is one 30 s deadline; everything else is P0.
+/// long-parallel-runs S6: the relay core's preparation is one 30 s deadline; its other deadlines are P0's.
 #[test]
-fn relay_policy_has_one_30_s_preparation_and_is_p0_otherwise() {
-    let (relay, p0) = (Policy::RELAY.deadlines(), Policy::P0.deadlines());
+fn shared_policy_has_one_30_s_preparation_and_the_deadlines_of_p0() {
+    let (relay, p0) = (Policy::SHARED.deadlines(), Policy::P0.deadlines());
     assert_eq!(
         (relay.prepare, relay.run, relay.reap),
         (Duration::from_secs(30), p0.run, p0.reap)
     );
-    assert!(Policy::RELAY.one_preparation_deadline());
+    assert!(Policy::SHARED.one_preparation_deadline());
     assert!(!Policy::P0.one_preparation_deadline());
-    assert_eq!(Policy::RELAY.required(), Policy::P0.required());
+    assert_eq!(Policy::SHARED.required(), Policy::P0.required());
 }
 
 /// The deadline counts from the backend's origin, so time before the probe is part of it.
@@ -1433,9 +1433,9 @@ fn fake_preparation_counts_from_the_backend_origin() {
             prepare_cost: Duration::from_secs(cost),
             ..Fake::healthy()
         });
-        let caps = sandbox.probe(Policy::RELAY.required()).unwrap();
+        let caps = sandbox.probe(Policy::SHARED.required()).unwrap();
         let prepared = sandbox
-            .prepare(caps, Policy::RELAY, RunId::parse(RUN).unwrap())
+            .prepare(caps, Policy::SHARED, RunId::parse(RUN).unwrap())
             .unwrap();
         assert_eq!(sandbox.spawn(prepared).is_ok(), fits, "{cost}");
     }

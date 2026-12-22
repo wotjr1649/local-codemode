@@ -583,6 +583,8 @@ pub struct JobMetrics {
     pub worker_total_processes: Option<u32>,
     /// 외부 Job 안 프로세스 하나의 최대 commit(바이트).
     pub peak_process_commit: Option<u64>,
+    /// Readable after the Worker's end too, which shows whether its CPU limit ended it.
+    pub worker_user_time: Option<Duration>,
 }
 
 impl WindowsWorker {
@@ -591,6 +593,7 @@ impl WindowsWorker {
             outer_total_processes: self.outer.accounting().ok().map(|(total, _)| total),
             worker_total_processes: self.worker_job.accounting().ok().map(|(total, _)| total),
             peak_process_commit: self.outer.peak_process_memory().ok().map(|p| p as u64),
+            worker_user_time: process::user_time(&self.worker).ok(),
         }
     }
 
@@ -2738,17 +2741,19 @@ mod tests {
             let policy = Policy::conformance(fixture);
             let two = matches!(fixture, "hold" | "cross-open");
             assert_eq!(policy.max_workers(), if two { 2 } else { 1 }, "{fixture}");
-            assert_eq!(
-                policy.process_memory_bytes(),
-                Policy::P0.process_memory_bytes()
-            );
+            // long-parallel-runs spec S11: `budget-memory` must reach the limit of a shared Worker.
+            let memory = match fixture {
+                "budget-memory" => crate::SHARED_COMMIT_BYTES,
+                _ => Policy::P0.process_memory_bytes(),
+            };
+            assert_eq!(policy.process_memory_bytes(), memory, "{fixture}");
             assert_eq!(policy.max_processes(), Policy::P0.max_processes());
             assert_eq!(policy.deadlines(), Policy::P0.deadlines());
-            assert_eq!(
-                Limits::outer(&policy),
-                Limits::outer(&Policy::P0),
-                "{fixture}"
-            );
+            let outer = Limits {
+                process_memory: memory as usize,
+                ..Limits::outer(&Policy::P0)
+            };
+            assert_eq!(Limits::outer(&policy), outer, "{fixture}");
         }
     }
 
@@ -3567,13 +3572,13 @@ mod tests {
         };
         let (old, new) = ("S-1-15-2-1-2-3-4-5-6-7", "S-1-15-2-9-9-9-9-9-9-9");
         let line = format!("codemode-diagnostic container-not-fresh run={UNIDENTIFIED_RUN}\n");
-        assert_eq!(verdict(true, &Policy::RELAY, new), (true, String::new()));
-        assert_eq!(verdict(true, &Policy::RELAY, old), (false, line.clone()));
+        assert_eq!(verdict(true, &Policy::SHARED, new), (true, String::new()));
+        assert_eq!(verdict(true, &Policy::SHARED, old), (false, line.clone()));
         assert_eq!(verdict(true, &Policy::P0, old), (false, line));
         let fixture = Policy::conformance("smoke");
         assert_eq!(verdict(true, &fixture, old), (true, String::new()));
         // A failed supervision check is its own cause.
-        assert_eq!(verdict(false, &Policy::RELAY, old), (false, String::new()));
+        assert_eq!(verdict(false, &Policy::SHARED, old), (false, String::new()));
     }
 
     /// S9: a stop ends the identification wait; it is no identification failure, so it carries no reason.

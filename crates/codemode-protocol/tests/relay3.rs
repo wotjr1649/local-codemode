@@ -6,13 +6,13 @@ use std::io::Cursor;
 use std::path::Path;
 
 use codemode_protocol::limits::{
-    MAX_ERROR_MESSAGE, MAX_OPEN_CALLS, MAX_TOOL_CALLS, MAX_WORKER_OUTPUT, RUNS_PER_WORKER,
-    WORKERS_PER_SESSION,
+    MAX_CODE, MAX_ERROR_MESSAGE, MAX_OPEN_CALLS, MAX_TOOL_CALLS, MAX_WORKER_OUTPUT,
+    RUNS_PER_WORKER, WORKERS_PER_SESSION,
 };
 use codemode_protocol::relay::{
     CoreFrame, Delivery, GatewayFrame, MAX_FRAME, MAX_RUN_FRAME, Order, VERSION, result_frame,
 };
-use codemode_protocol::{FrameReader, Json, WireError, parse};
+use codemode_protocol::{FrameReader, Json, LimitKind, WireError, parse};
 
 fn get<'a>(value: &'a Json, key: &str) -> Option<&'a Json> {
     let Json::Object(pairs) = value else {
@@ -346,6 +346,105 @@ fn each_run_and_direction_has_its_own_total_and_frame_cap() {
     assert_eq!(o.gateway(&over), Err(WireError::FrameTooLarge));
     let cancel = padded(CANCEL.to_owned(), MAX_FRAME as usize + 1);
     assert_eq!(gateway(&mut o, &cancel), Err(WireError::FrameTooLarge));
+}
+
+/// The Gateway's `run`, `tool_result` and `cancel` frames of one run share its 3 MiB.
+#[test]
+fn what_the_gateway_sends_for_one_run_has_one_total() {
+    let padded = |frame: String, len: u32| frame.clone() + &" ".repeat(len as usize - frame.len());
+    let reply = |run: u32, call_id: u32| {
+        let frame = format!(
+            r#"{{"type":"tool_result","run":{run},"call_id":{call_id},"outcome":{{"status":"response_received","result":{{"content":[]}}}}}}"#
+        );
+        padded(frame, MAX_FRAME)
+    };
+    // Run 0 sent at the cap of a `run`, started, with two calls open and one of them answered.
+    let answered = || {
+        let mut o = Order::default();
+        core(&mut o, HELLO).unwrap();
+        gateway(&mut o, OPEN).unwrap();
+        core(&mut o, READY).unwrap();
+        gateway(&mut o, &padded(run(0, "1"), MAX_RUN_FRAME)).unwrap();
+        core(&mut o, STARTED).unwrap();
+        core(&mut o, &tool_call(0, 0)).unwrap();
+        core(&mut o, &tool_call(1, 0)).unwrap();
+        gateway(&mut o, &reply(0, 0)).unwrap();
+        o
+    };
+    let over = Err(WireError::Limit("run direction"));
+    let mut o = answered();
+    // Another run has its own total.
+    assert!(gateway(&mut o, &padded(run(1, "1"), MAX_RUN_FRAME)).is_ok());
+    assert_eq!(gateway(&mut o, &reply(0, 1)), over);
+    let cancel = padded(CANCEL.to_owned(), 400 * 1024);
+    assert_eq!(gateway(&mut answered(), &cancel), over);
+}
+
+/// A `run` with the next number and bad content is answered alone and uses its number; a bad number is a violation.
+#[test]
+fn a_run_with_bad_content_is_rejected_and_a_bad_number_is_a_violation() {
+    let long = "a".repeat(MAX_CODE + 1);
+    let input = "b".repeat(1 << 20);
+    let cases = [
+        (
+            r#""code":"1","timeout_seconds":1,"x":1"#.to_owned(),
+            "VerificationFailed",
+            None,
+        ),
+        (r#""code":"1""#.to_owned(), "VerificationFailed", None),
+        (
+            r#""timeout_seconds":1"#.to_owned(),
+            "VerificationFailed",
+            None,
+        ),
+        (
+            r#""code":1,"timeout_seconds":1"#.to_owned(),
+            "VerificationFailed",
+            None,
+        ),
+        (
+            r#""code":"1","timeout_seconds":0"#.to_owned(),
+            "InvalidRequest",
+            None,
+        ),
+        (
+            r#""code":"1","timeout_seconds":3601"#.to_owned(),
+            "InvalidRequest",
+            None,
+        ),
+        (
+            r#""code":"1","timeout_seconds":"1""#.to_owned(),
+            "InvalidRequest",
+            None,
+        ),
+        (
+            format!(r#""code":"{long}","timeout_seconds":1"#),
+            "InvalidRequest",
+            Some((LimitKind::CodeBytes, MAX_CODE + 1)),
+        ),
+        (
+            // The input's two quotes and the one byte of code count too.
+            format!(r#""code":"1","input":"{input}","timeout_seconds":1"#),
+            "InvalidRequest",
+            Some((LimitKind::RequestBytes, (1 << 20) + 3)),
+        ),
+    ];
+    for (content, code, limit) in cases {
+        let mut o = sent();
+        let frame = format!(r#"{{"type":"run","run":1,{content}}}"#);
+        let Ok(Delivery::Reject(error)) = gateway(&mut o, &frame) else {
+            panic!("{code} {limit:?}");
+        };
+        assert_eq!(error.code.as_str(), code);
+        let got = error.limit.map(|l| (l.kind, l.observed as usize));
+        assert_eq!(got, limit, "{code}");
+        assert!(gateway(&mut o, &run(1, "1")).is_err(), "the number again");
+    }
+    let content = r#""code":"1","timeout_seconds":1"#;
+    for number in ["", r#""run":"1","#, r#""run":-1,"#, r#""run":2,"#] {
+        let frame = format!(r#"{{"type":"run",{number}{content}}}"#);
+        assert!(gateway(&mut sent(), &frame).is_err(), "{number}");
+    }
 }
 
 /// A run at its limits: an output of almost 1 MiB and every call failed with a message that grows six times in JSON.
