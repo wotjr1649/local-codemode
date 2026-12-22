@@ -3,9 +3,9 @@ Status: draft
 
 ## Problem
 
-- The plugin hook cannot update an existing install under Claude Code. The session's own Gateway starts about 0.2 s after the background `SessionStart` hook, so the hook always finds `bin` in use and defers. Only a manual `install.ps1 -Action Update` with every Host session closed works (v0.2.0 Host smoke, [product §5](../../specs/product.md#5-deferred-items-and-release-conditions)). The three executables cooperate, so replacing one file in place would let an old Gateway start a new core or Worker.
+- The plugin hook cannot update an existing install under Claude Code. The session's own Gateway starts about 0.2 s after the background `SessionStart` hook, so the hook always finds `bin` in use and defers. Only a manual `install.ps1 -Action Update` with every Host session closed works (v0.2.0 Host smoke, [product §5](../../../specs/product.md#5-deferred-items-and-release-conditions)). The three executables cooperate, so replacing one file in place would let an old Gateway start a new core or Worker.
 - The install root mixes executables, the release script and user state (`settings.json`, `records`, `runs`). The owner wants executables only in `bin` and state elsewhere, as membaton does, and no PowerShell installer.
-- `records` keeps one file per Gateway process (up to 101 files of at most 16 KiB, [gateway §10.11](../../specs/gateway.md#1011-local-records-and-the-host-smoke)) that repeat the same fixed fields. The only product reader is the `doctor` observation ([gateway §10.10](../../specs/gateway.md#1010-doctor)); perf-effect-proof reads the per-method counters after each measured run.
+- `records` keeps one file per Gateway process (up to 101 files of at most 16 KiB, [gateway §10.11](../../../specs/gateway.md#1011-local-records-and-the-host-smoke)) that repeat the same fixed fields. The only product reader is the `doctor` observation ([gateway §10.10](../../../specs/gateway.md#1010-doctor)); perf-effect-proof reads the per-method counters after each measured run.
 - A failed run can leave a run directory behind (the launcher diagnostic file), and the stale-run cleanup does not report deletion failures (v0.2.0 handoff finding 4).
 - Dependabot PR #41 updates 8 root dependencies; shipping it separately would need its own release run.
 
@@ -21,7 +21,7 @@ Status: draft
 
 ## Affected users and systems
 
-Every installed user (update path from v0.2.0). `codemode.exe` (new installer commands, network download through `curl.exe`, the state root), the sandbox state-root and run-directory code, the Gateway (state root, records, doctor), the plugin (`.mcp.json` entry, `hooks/ensure.ps1`, `release.json`), the release workflow and asset set, `scripts/install.ps1` and its tests, both READMEs, [workspace](../../specs/workspace.md), [gateway](../../specs/gateway.md), [native-gate](../../specs/native-gate.md), [conformance](../../specs/conformance.md), [decisions D-17](../../specs/decisions.md#d-17), [product](../../specs/product.md) and AGENTS.md (its install-layout line). perf-effect-proof (its record check).
+Every installed user (update path from v0.2.0). `codemode.exe` (new installer commands, network download through `curl.exe`, the state root), the sandbox state-root and run-directory code, the Gateway (state root, records, doctor), the plugin (`.mcp.json` entry, `hooks/ensure.ps1`, `release.json`), the release workflow and asset set, `scripts/install.ps1` and its tests, both READMEs, [workspace](../../../specs/workspace.md), [gateway](../../../specs/gateway.md), [native-gate](../../../specs/native-gate.md), [conformance](../../../specs/conformance.md), [decisions D-17](../../../specs/decisions.md#d-17), [product](../../../specs/product.md) and AGENTS.md (its install-layout line). perf-effect-proof (its record check).
 
 ## Constraints
 
@@ -30,7 +30,7 @@ Every installed user (update path from v0.2.0). `codemode.exe` (new installer co
 - Downloads only from the release asset URLs named in `release.json`, SHA-256 checked against it before anything runs; provenance verification kept; Windows `curl.exe` by its absolute System32 path; no other network access; no diagnostic transmission.
 - No deletion of user state; an existing `settings.json` is never overwritten. Deletion of old version directories only when no process runs from them. Fail-closed locks keep their rules.
 - Automated tests never touch the real install or state; they use their own roots.
-- Dependency updates follow the [workspace](../../specs/workspace.md) dependency-update review before any build with the new lock.
+- Dependency updates follow the [workspace](../../../specs/workspace.md) dependency-update review before any build with the new lock.
 
 ## Decisions
 
