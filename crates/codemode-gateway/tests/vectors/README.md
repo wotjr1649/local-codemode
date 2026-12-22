@@ -283,13 +283,14 @@ No open disagreement is recorded. These vectors were not run against the impleme
 
 ## 7. Approved vector hashes
 
-Changed by long-parallel-runs (owner approval pending; this paragraph is replaced by the approval record): the three
+Approved by the owner on 2026-12-23 (chat), long-parallel-runs: the new hashes of every vector it changed, here and in
+the next paragraph, and of the vectors where only the version became 0.4.0. The three
 vectors that carry the G tool list get the new `run_code` description and the optional `timeout_seconds` member of its
 input schema (`docs/changes/long-parallel-runs`, spec S6 and S10); the next paragraph lists their other changes. Their
 new hashes are in the table below:
 `2025-11-25/g-discovery.json`, `2025-11-25/g-no-servers.json` and `2026-07-28/g-list-downstream-error.json`.
 
-Also changed by long-parallel-runs, G3 (owner approval pending). Relay version 3 (spec S7): the scripted cores write
+Also changed by long-parallel-runs, G3, and approved with them. Relay version 3 (spec S7): the scripted cores write
 `ready` and `run` numbers, read `open`, send `cleanup` `deferred` and serve several runs, and the expected results say
 `deferred`; a run whose core ends without a result is a `failed` run with its calls (spec S6). That is: the four `g-run-code` vectors, `g-discovery` and `g-no-servers`. Admission classes (spec S4): where a case
 relied on one active request, each request now waits for the response before it (`g-list-downstream-error`,

@@ -110,7 +110,7 @@ Sharing a Worker has a price:
 
 **Servers with shared state.** Calls to one server run in parallel. If a server has one browser page, one REPL or one open transaction, set `"parallel": false` in its entry: it then gets one call at a time, across all scripts. The waiting counts toward each script's time.
 
-**Memory.** The Workers of one session are limited to about 8 GiB together (1 GiB each). That is a limit, not the expected use. The Gateway needs memory on top; its computed worst case is about 620 MiB. Measured memory use with 64 scripts: **TO BE MEASURED**.
+**Memory.** The Workers of one session are limited to about 8 GiB together (1 GiB each). That is a limit, not the expected use. The Gateway needs memory on top; its computed worst case is about 620 MiB. Measured once on one Windows 11 PC that was also running other work: with 64 light scripts running at the same time in 8 Workers, the Gateway and all its processes held about 90 MiB of private memory together, and all 64 had answered about 6 s after the first request, starts included. Scripts that hold much data use more.
 
 ## Operator requirements and current limits
 

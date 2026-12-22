@@ -2,7 +2,7 @@
 
 The contract of both sides for relay version 3 (long-parallel-runs spec S7). `codemode-protocol` holds the rules in
 `relay.rs` and `tests/relay3.rs` runs every vector through them. They stand here, not under the Gateway's
-`tests/vectors/`, because both sides read them and `generations.rs` there refuses any added file or folder. Core C4 and Gateway G3 read these files and check the hashes below. Not approved by the owner yet.
+`tests/vectors/`, because both sides read them and `generations.rs` there refuses any added file or folder. Core C4 and Gateway G3 read these files and check the hashes below. Approved by the owner on 2026-12-23 (chat).
 
 ## Frames
 
