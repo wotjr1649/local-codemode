@@ -2241,6 +2241,31 @@ fn fake_bridged_run_fails_closed_on_violation_write_failure_and_deadline() {
     assert_eq!(o.finished.status, RunStatus::TimedOut);
 }
 
+/// A relay failure ends the run by itself: a deadline passed by then changes the outcome, but no Cancel and no grace
+/// go to that Worker (long-parallel-runs review C2-2).
+#[test]
+fn fake_bridged_run_sends_no_cancel_after_a_relay_failure() {
+    use codemode_protocol::{CallState, RunStatus};
+    let o = bridged(
+        Fake {
+            write_ok: false,
+            write_cost: Policy::P0.deadlines().run + Duration::from_secs(1),
+            cancel_exit: Some(Duration::from_millis(100)),
+            ..Fake::healthy()
+        },
+        vec![(0, tool_call(0, "echo"))],
+        None,
+    );
+    assert_eq!(o.result, Ok(RunOutcome::TimedOut));
+    assert!(o.cancels.is_empty());
+    assert_eq!(o.finished.status, RunStatus::Failed);
+    assert_eq!(
+        o.finished.error.as_ref().map(|e| e.message.as_str()),
+        Some("tool result not delivered")
+    );
+    assert_eq!(states(&o.finished), [(0, CallState::ResponseReceived)]);
+}
+
 /// 실행 deadline은 읽기마다, 그리고 감독이 돌아온 뒤 다시 판정한다. 늦은 ToolResult 쓰기 뒤에는 Worker가 EOF만 보여도
 /// timed_out이고 Cancel(deadline) 하나가 가며, 감독 대기가 deadline을 넘겨 돌아오면 결과는 TimedOut이다.
 #[test]

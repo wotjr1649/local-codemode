@@ -223,6 +223,18 @@ pub enum Phase {
 /// 콘솔 제어 신호로 멈춘 실행의 오류 코드(plan §2-26 a: 신호 뒤 새 Worker 없음, starting은 payload 전 중단).
 pub const SIGNAL_ABORT: ErrorCode = ErrorCode::RuntimeError;
 
+/// What the Host sees of a shared Worker now (long-parallel-runs spec S5). The default is "unreadable", which starts
+/// nothing.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Inspection {
+    /// The drive letters differ from the probe's, or could not be read.
+    pub drives_changed: bool,
+    /// The outer Job holds exactly the launcher and the Worker, and both run.
+    pub intact: Option<bool>,
+    /// The Worker's user time, readable after its end too.
+    pub user_time: Option<Duration>,
+}
+
 /// Worker 출력은 전용 채널에서 protocol FrameReader가 길이·누계 검사 후 읽는다. 여기서 버퍼링하지 않는다.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RunOutcome {
@@ -311,6 +323,17 @@ pub trait Backend {
     /// run-code-slice T-4: 이 Worker의 출력 읽기를 중계용으로 바꾼다. 막힌 읽기가 콘솔 제어 신호면 TimedOut, 출력
     /// 예산 위반이면 QuotaExceeded로 깬다(plan §2-26 a). fixture·conformance 읽기는 부르지 않아 예전 그대로다.
     fn bridge(&mut self, _process: &mut Self::Process) {}
+    /// Shared Worker: opens the input channel that [`Backend::write`] uses, lets output reads run for `lifetime` from
+    /// now and no longer wakes them on a stop request.
+    fn serve(&mut self, _process: &mut Self::Process, _lifetime: Duration) -> bool {
+        false
+    }
+    /// Shared Worker: see [`Inspection`].
+    fn inspect(&mut self, _process: &Self::Process) -> Inspection {
+        Inspection::default()
+    }
+    /// Shared Worker: closes its input and waits up to `grace` for it to exit by itself.
+    fn close_input(&mut self, _process: &mut Self::Process, _grace: Duration) {}
     /// plan §2-26 a: 실행 상태 전이를 콘솔 제어 처리기와 같은 잠금 아래 기록한다. starting·running은 신호가 이미
     /// 있으면 들어가지 않고 거짓이다. 콘솔 처리기가 없는 backend(C-04 가짜 포함)는 늘 참이다.
     fn enter(&mut self, _run_id: &RunId, _phase: Phase) -> bool {
@@ -347,12 +370,12 @@ pub struct PreparedSandbox {
 #[derive(Debug)]
 #[must_use = "terminate_and_collect로 회수해야 한다"]
 pub struct IsolatedWorker<P> {
-    process: P,
-    policy: Policy,
+    pub(crate) process: P,
+    pub(crate) policy: Policy,
     validated_at: Duration,
     /// 이 Worker가 속한 실행. run은 같은 run_id의 HostSession만 받는다.
-    run_id: RunId,
-    used: bool,
+    pub(crate) run_id: RunId,
+    pub(crate) used: bool,
     /// 보낸 Cancel의 기록과 보낸 시각(backend 시계). 회수 deadline은 그 시각부터 잰다.
     cancel: Option<(CancelRecord, Duration)>,
 }
@@ -457,7 +480,7 @@ fn error(code: ErrorCode, stage: Stage) -> SandboxError {
 }
 
 /// 실행 중 Host 쪽 원인. message는 고정 문구나 WireError 요약뿐이다.
-fn running(code: ErrorCode, message: &str) -> ErrorBody {
+pub(crate) fn running(code: ErrorCode, message: &str) -> ErrorBody {
     ErrorBody {
         code,
         stage: Stage::Running,
@@ -468,7 +491,7 @@ fn running(code: ErrorCode, message: &str) -> ErrorBody {
 
 /// Records a stop cause in the session (m2-run-code spec R10), a violation's failure included, and returns the run
 /// outcome it selects.
-fn record_stop(session: &mut HostSession, reason: CancelReason) -> RunOutcome {
+pub(crate) fn record_stop(session: &mut HostSession, reason: CancelReason) -> RunOutcome {
     session.stopped(reason);
     match reason {
         CancelReason::Deadline => RunOutcome::TimedOut,
@@ -711,11 +734,12 @@ impl<B: Backend> Sandbox<B> {
         worker: &mut IsolatedWorker<B::Process>,
     ) -> Option<FrameReader<B::Output>> {
         let output = self.backend.take_output(&mut worker.process)?;
-        Some(FrameReader::new(
-            output,
-            limits::MAX_FRAME,
-            limits::MAX_WORKER_OUTPUT,
-        ))
+        // A shared Worker's output is bounded by its runs, each charged in its own session.
+        let total = match worker.policy.shared() {
+            true => u64::MAX,
+            false => limits::MAX_WORKER_OUTPUT,
+        };
+        Some(FrameReader::new(output, limits::MAX_FRAME, total))
     }
 
     /// Host 관측으로 Ready를 확정한다. 정책의 모든 필수 기능이 이 Worker에 적용됐음을 관측해야 한다.
@@ -755,6 +779,10 @@ impl<B: Backend> Sandbox<B> {
         if ready.worker.policy.fixture().is_some() || session.profile() == Profile::CONFORMANCE {
             return Err(error(ErrorCode::InvalidRequest, Stage::Ready));
         }
+        // A shared Worker has no total output cap of its own; only [`crate::SharedWorker`] charges its runs.
+        if ready.worker.policy.shared() {
+            return Err(error(ErrorCode::InvalidRequest, Stage::Ready));
+        }
         self.deliver_start(ready, session, payload)
     }
 
@@ -770,7 +798,10 @@ impl<B: Backend> Sandbox<B> {
         frames: &mut FrameReader<impl Read>,
         broker: &mut impl Broker,
     ) -> Result<RunOutcome, SandboxError> {
-        if ready.worker.policy.fixture().is_some() || session.profile() == Profile::CONFORMANCE {
+        if ready.worker.policy.fixture().is_some()
+            || ready.worker.policy.shared()
+            || session.profile() == Profile::CONFORMANCE
+        {
             return Err(error(ErrorCode::InvalidRequest, Stage::Ready));
         }
         let (worker, frame) = Self::start_frame(ready, session, payload)?;
@@ -780,9 +811,13 @@ impl<B: Backend> Sandbox<B> {
         let deadline = worker.policy.deadlines().run;
         let started = self.backend.now();
         self.backend.bridge(&mut worker.process);
+        let mut relay_failed = false;
         let mut outcome = if self.backend.send(&mut worker.process, &frame, deadline) {
             match self.relay(worker, session, frames, broker, started, deadline) {
-                Some(outcome) => outcome,
+                Some(outcome) => {
+                    relay_failed = outcome == RunOutcome::WorkerTerminated;
+                    outcome
+                }
                 None => self.backend.supervise(&mut worker.process),
             }
         } else {
@@ -811,7 +846,7 @@ impl<B: Backend> Sandbox<B> {
         }
         Ok(match stopped {
             Some(outcome) => outcome,
-            None => self.cancel_if_due(worker, session, outcome, started, cause),
+            None => self.cancel_if_due(worker, session, outcome, started, cause, !relay_failed),
         })
     }
 
@@ -993,7 +1028,7 @@ impl<B: Backend> Sandbox<B> {
         }
         // running에서 받은 신호는 기존 user Cancel 경로로 넘긴다(plan §2-26 a).
         let user = self.backend.signalled().then_some(CancelReason::User);
-        self.cancel_if_due(run.worker, session, outcome, run.started, user)
+        self.cancel_if_due(run.worker, session, outcome, run.started, user, true)
     }
 
     /// Plan §2-20 h: on a stop (TimedOut) sends the session's one Cancel frame and waits for the Worker's own exit
@@ -1008,13 +1043,16 @@ impl<B: Backend> Sandbox<B> {
         outcome: RunOutcome,
         started: Duration,
         cause: Option<CancelReason>,
+        // False after a relay failure: that Worker gets no Cancel and no grace.
+        may_send: bool,
     ) -> RunOutcome {
         if outcome != RunOutcome::TimedOut {
             return outcome;
         }
         let reason = cause.unwrap_or(CancelReason::Deadline);
         let at = self.backend.now();
-        let self_exit = session.cancel(reason).ok().and_then(|frame| {
+        let frame = may_send.then(|| session.cancel(reason).ok()).flatten();
+        let self_exit = frame.and_then(|frame| {
             self.backend
                 .cancel(&mut worker.process, &frame, CANCEL_GRACE)
         });
@@ -1077,7 +1115,7 @@ impl<B: Backend> Sandbox<B> {
         }
         // running에서 받은 콘솔 제어 신호(대기가 깨어 TimedOut)는 기존 user Cancel 경로로 넘긴다(plan §2-26 a).
         let user = (user.is_some() || self.backend.signalled()).then_some(CancelReason::User);
-        Ok(self.cancel_if_due(worker, session, outcome, started, user))
+        Ok(self.cancel_if_due(worker, session, outcome, started, user, true))
     }
 
     /// 종료 명령의 성공만 보지 않고 프로세스 소멸과 자원 회수 관측을 함께 요구한다.

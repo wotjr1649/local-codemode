@@ -281,6 +281,8 @@ pub mod limits {
     /// ipc-protocol §3; the relay vectors hold them for the Gateway.
     pub const RUNS_PER_WORKER: usize = 8;
     pub const WORKERS_PER_SESSION: usize = 8;
+    /// No shared Worker lives longer than this from its start (long-parallel-runs spec S6).
+    pub const WORKER_LIFE: std::time::Duration = std::time::Duration::from_secs(7_260);
     /// `timeout_seconds` of one run.
     pub const TIMEOUT_SECONDS: std::ops::RangeInclusive<u32> = 1..=3600;
     pub const MAX_ASCII_ID: usize = 64;

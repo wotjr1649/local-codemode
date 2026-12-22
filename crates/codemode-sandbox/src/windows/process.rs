@@ -296,13 +296,18 @@ pub fn created(process: &OwnedHandle) -> io::Result<u64> {
     times(process).map(|t| t[0])
 }
 
-/// (생성, 종료) 시각.
-fn times(process: &OwnedHandle) -> io::Result<[u64; 2]> {
+/// User time so far, readable after the process ended too.
+pub fn user_time(process: &OwnedHandle) -> io::Result<Duration> {
+    times(process).map(|t| Duration::from_nanos(t[2].saturating_mul(100)))
+}
+
+/// (created, exited, user time) in 100 ns units.
+fn times(process: &OwnedHandle) -> io::Result<[u64; 3]> {
     let mut t = [FILETIME::default(); 4];
     let [created, exited, kernel, user] = &mut t;
     // SAFETY: 유효 프로세스 핸들과 지역 출력 변수만 넘긴다.
     check(unsafe { GetProcessTimes(process.as_raw_handle(), created, exited, kernel, user) })?;
-    Ok([0, 1].map(|i| u64::from(t[i].dwHighDateTime) << 32 | u64::from(t[i].dwLowDateTime)))
+    Ok([0, 1, 3].map(|i| u64::from(t[i].dwHighDateTime) << 32 | u64::from(t[i].dwLowDateTime)))
 }
 
 /// 이 Host가 만들었거나 소속·생성 시각을 확인한 프로세스 하나를 Host 정지 전용 종료 코드로 끝낸다(spec §6).
@@ -354,7 +359,7 @@ fn open_pid(pid: u32, access: u32) -> io::Result<Option<OwnedHandle>> {
 
 /// (생성 시각, 종료 시각). 아직 돌면 종료 시각은 None이다.
 pub fn process_state(process: &OwnedHandle) -> io::Result<(u64, Option<u64>)> {
-    let [created, exited] = times(process)?;
+    let [created, exited, _] = times(process)?;
     Ok((created, (!running(process)).then_some(exited)))
 }
 

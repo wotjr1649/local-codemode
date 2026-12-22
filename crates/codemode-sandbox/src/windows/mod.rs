@@ -80,8 +80,8 @@ use windows_sys::Win32::System::SystemInformation::{
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, IsWow64Process2};
 
 use crate::{
-    Arch, Backend, Capability, Fault, HostInfo, LAUNCHER_EXIT_WINDOW, LauncherKill, Observation,
-    Phase, Policy, ProcessRecord, ProcessRole, Reap, RunOutcome, StopSteps, Stopped,
+    Arch, Backend, Capability, Fault, HostInfo, Inspection, LAUNCHER_EXIT_WINDOW, LauncherKill,
+    Observation, Phase, Policy, ProcessRecord, ProcessRole, Reap, RunOutcome, StopSteps, Stopped,
     WindowsRelease, launcher_kill_window, rank, stop,
 };
 use job::{Job, Limits};
@@ -287,6 +287,8 @@ pub fn state_root() -> Result<PathBuf, &'static str> {
 
 /// 감독 대기 간격. 출력 예산 위반 표시를 이 간격으로 확인한다.
 const POLL: Duration = Duration::from_millis(20);
+/// The read size of the Worker output pumps.
+const PUMP_CHUNK: usize = 16 * 1024;
 
 /// Host가 발급하는 128비트 OS 난수 run ID(spec §6.1).
 pub fn new_run_id() -> io::Result<RunId> {
@@ -1012,11 +1014,18 @@ impl Backend for WindowsBackend {
         // 결과·진단은 spec §6에 따라 각각 1 MiB 예산이다. 넘치면 위반이다.
         let violated = Arc::new(OnceLock::new());
         let bridged = Arc::new(AtomicBool::new(false));
-        let (tx, rx) = mpsc::channel();
         let budget = limits::MAX_WORKER_OUTPUT;
         let (out, flag) = (launcher.stdout, violated.clone());
         let stdout = LimitKind::WorkerStdoutBytes;
-        thread::spawn(move || drain(out, budget, stdout, Some(tx), &flag, &AtomicU64::new(0)));
+        let rx = if policy.shared() {
+            let (tx, rx) = mpsc::sync_channel(limits::MAX_UNDECODED / PUMP_CHUNK);
+            thread::spawn(move || forward(out, &tx));
+            rx
+        } else {
+            let (tx, rx) = mpsc::channel();
+            thread::spawn(move || drain(out, budget, stdout, Some(tx), &flag, &AtomicU64::new(0)));
+            rx
+        };
         // shortcut: 진단 내용은 버리고 양만 센다. 가린 진단 보존은 3차 조각에서 붙인다.
         let denied = Arc::new(OnceLock::new());
         let err = FirstLine {
@@ -1272,24 +1281,13 @@ impl Backend for WindowsBackend {
     }
 
     fn send(&mut self, p: &mut WindowsWorker, frame: &[u8], deadline: Duration) -> bool {
-        let Some(mut stdin) = p.stdin.take() else {
-            return false;
-        };
         let Some(frame) = wire_bytes(frame) else {
             return false;
         };
         let diag_before = p.diag.load(Ordering::SeqCst);
-        // pipe가 가득 차도 감독이 deadline을 넘기지 않도록 쓰기는 따로 한다. Job 종료 시 쓰기도 끝난다. Start 뒤에도
-        // stdin을 열어 두고 ToolResult(run-code-slice spec §5)와 Cancel을 같은 스레드로 보낸다(plan §2-20 h). 송신자가
-        // 사라지면(회수) stdin을 닫는다.
-        let (tx, rx) = mpsc::channel::<Vec<u8>>();
-        thread::spawn(move || {
-            for frame in rx {
-                if stdin.write_all(&frame).is_err() {
-                    break;
-                }
-            }
-        });
+        let Some(tx) = open_input(p) else {
+            return false;
+        };
         if tx.send(frame).is_err() {
             return false;
         }
@@ -1332,6 +1330,33 @@ impl Backend for WindowsBackend {
 
     fn bridge(&mut self, p: &mut WindowsWorker) {
         p.bridged.store(true, Ordering::SeqCst);
+    }
+
+    fn serve(&mut self, p: &mut WindowsWorker, lifetime: Duration) -> bool {
+        p.input = open_input(p);
+        // A shared Worker's supervisor sees a stop request itself; a woken read would look like the Worker's end.
+        p.stop_wakes.store(false, Ordering::SeqCst);
+        hold_output(&p.read_until, Instant::now() + lifetime);
+        p.input.is_some()
+    }
+
+    fn inspect(&mut self, p: &WindowsWorker) -> Inspection {
+        let intact = p.outer.pids().ok().map(|pids| {
+            worker_in(&pids, p.launcher_pid) == Some(p.worker_pid)
+                && process::running(&p.launcher)
+                && process::running(&p.worker)
+        });
+        Inspection {
+            drives_changed: drives_changed(&p.drives, gate::drive_types()),
+            intact,
+            user_time: process::user_time(&p.worker).ok(),
+        }
+    }
+
+    fn close_input(&mut self, p: &mut WindowsWorker, grace: Duration) {
+        // The writer thread drops stdin when its sender goes; a Worker that does not leave is stopped by the reap.
+        p.input = None;
+        let _ = control::wait(raw(&p.worker), grace);
     }
 
     fn write(&mut self, p: &mut WindowsWorker, frame: &[u8]) -> bool {
@@ -1417,6 +1442,22 @@ impl Backend for WindowsBackend {
             checks,
         }
     }
+}
+
+/// Takes the Worker's stdin for a writer thread and returns its sender, so that a full pipe never keeps the supervising
+/// thread past a deadline; ending the Job ends the write. The same thread sends Start, ToolResult and Cancel
+/// (run-code-slice spec §5, plan §2-20 h), and stdin closes when the sender goes.
+fn open_input(p: &mut WindowsWorker) -> Option<mpsc::Sender<Vec<u8>>> {
+    let mut stdin = p.stdin.take()?;
+    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    thread::spawn(move || {
+        for frame in rx {
+            if stdin.write_all(&frame).is_err() {
+                break;
+            }
+        }
+    });
+    Some(tx)
 }
 
 /// Cancel 유예 안 자체 종료 여부. 감독이 이미 정지 순서의 Worker 정지를 했으면(first_stop) 그 종료는 Host가 한
@@ -1581,6 +1622,15 @@ fn launcher_outlived(p: &WindowsWorker) -> bool {
 /// Drains the pipe to its end through a fixed buffer, counting the bytes; it keeps draining after the receiver is gone
 /// so the Worker never blocks. Over the budget it records the violation and stops: `kind` (the stream) and the bytes
 /// counted, including the crossing chunk; the first pump to cross wins.
+/// The stdout pump of a shared Worker: no total budget, because each run has its own, but a full queue makes the Worker
+/// wait. After the reader has gone it reads on to the end, so that the launcher can exit.
+fn forward(mut from: impl Read, sink: &mpsc::SyncSender<Vec<u8>>) {
+    let mut buf = [0u8; PUMP_CHUNK];
+    while let Ok(n @ 1..) = from.read(&mut buf) {
+        let _ = sink.send(buf[..n].to_vec());
+    }
+}
+
 fn drain(
     mut from: impl Read,
     budget: u64,
@@ -1589,7 +1639,7 @@ fn drain(
     violated: &OnceLock<Limit>,
     total: &AtomicU64,
 ) {
-    let mut buf = [0u8; 16 * 1024];
+    let mut buf = [0u8; PUMP_CHUNK];
     while let Ok(n @ 1..) = from.read(&mut buf) {
         let observed = total.fetch_add(n as u64, Ordering::SeqCst) + n as u64;
         if observed > budget {
@@ -2768,6 +2818,24 @@ mod tests {
                 observed: 6
             })
         );
+    }
+
+    /// A shared Worker's stdout has no total budget: a full queue makes the pump wait, and a reader that left lets the
+    /// pump read to the end.
+    #[test]
+    fn a_full_queue_makes_the_shared_pump_wait() {
+        let total = 3 * PUMP_CHUNK;
+        let (tx, rx) = mpsc::sync_channel(1);
+        let pump = thread::spawn(move || forward(io::Cursor::new(vec![7u8; total]), &tx));
+        thread::sleep(Duration::from_millis(100));
+        assert!(!pump.is_finished(), "the queue held more than one chunk");
+        assert_eq!(rx.iter().map(|chunk| chunk.len()).sum::<usize>(), total);
+        pump.join().unwrap();
+        let (tx, rx) = mpsc::sync_channel(1);
+        drop(rx);
+        let mut from = io::Cursor::new(vec![7u8; total]);
+        forward(&mut from, &tx);
+        assert_eq!(from.position(), total as u64);
     }
 
     fn output(rx: mpsc::Receiver<Vec<u8>>, wait: Duration) -> WorkerOutput {
