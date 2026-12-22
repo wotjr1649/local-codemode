@@ -818,7 +818,11 @@ impl<B: Backend> Sandbox<B> {
                     relay_failed = outcome == RunOutcome::WorkerTerminated;
                     outcome
                 }
-                None => self.backend.supervise(&mut worker.process),
+                // A Worker that ran a script ends when its input closes (long-parallel-runs spec S7).
+                None => {
+                    self.backend.close_input(&mut worker.process, CANCEL_GRACE);
+                    self.backend.supervise(&mut worker.process)
+                }
             }
         } else {
             RunOutcome::WorkerTerminated

@@ -1,21 +1,25 @@
-//! 고정 Worker: 이미지 로딩 완화 → Hello → Start 하나 → 컴파일된 native fixture 또는 P0 javascript → Result/Error
-//! 하나 → 종료. Start 뒤에도 입력을 읽어 기다리는 call_id의 ToolResult와 Cancel 하나만 받는다(plan §2-20 h,
-//! run-code-slice spec §3).
+//! The fixed Worker: image-load mitigations → Hello → the runs of this Worker. A compiled native fixture is the only
+//! run of its Worker: its Result or Error, `Closed`, exit; after its Start only one Cancel is taken (plan §2-20 h).
+//! JavaScript runs get a thread and Runtime each (`scripts`), and that Worker ends when its input closes
+//! (long-parallel-runs spec S5).
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 use std::io::{self, Read, Write};
 use std::panic::{self, AssertUnwindSafe};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use codemode_protocol::{
-    CallOutcome, Envelope, ErrorBody, ErrorCode, FrameReader, Limit, LimitKind, Message,
-    NATIVE_FIXTURES, Output, Payload, ProfileId, RunId, Side, Stage, WireError, decode, encode,
-    encoded_len, fixture_caps, limits, write_frame,
+    Envelope, ErrorBody, ErrorCode, FrameReader, HostInput, Limit, LimitKind, Message,
+    NATIVE_FIXTURES, Output, Payload, ProfileId, RunId, Side, Stage, WireError, WorkerRuns, decode,
+    encode, encoded_len, fixture_caps, limits, write_frame,
 };
 
+mod cpu;
+mod heap;
 mod js;
 #[cfg(windows)]
 mod mitigation;
@@ -24,13 +28,13 @@ mod native_fixture;
 mod net_os;
 #[cfg(windows)]
 mod probe_os;
+mod scripts;
 
 const BUILD_ID: &str = concat!("codemode-worker/", env!("CARGO_PKG_VERSION"));
-/// Worker 전체 수명의 자체 상한(plan §2-8). Host 감독과 독립된 보조 정지다.
+/// The self-imposed cap on a fixture Worker's whole life (plan §2-8), independent of the Host's supervision.
 const HARD_STOP: Duration = Duration::from_millis(fixture_caps::WORKER_HARD_STOP_MS);
-/// Worker 입력 누계(spec §3): Start·Cancel 프레임 상한 둘과 ToolResult 브리지 누계(Host가 길이 머리·envelope까지
-/// 세어 1 MiB로 막는다).
-const INPUT_BUDGET: u64 = 2 * (4 + limits::MAX_FRAME as u64) + limits::MAX_BRIDGE as u64;
+/// Set by a fixture's Start: that Worker keeps [`HARD_STOP`], one that runs scripts lives up to `WORKER_LIFE`.
+static FIXTURE: AtomicBool = AtomicBool::new(false);
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -60,7 +64,7 @@ fn main() -> ExitCode {
     // Host가 죽거나 멈춰도 Worker는 유한 시간 안에 스스로 끝난다. 감시를 시작하지 못하면 진행하지 않는다.
     let stop = || std::process::exit(fixture_caps::HARD_STOP_EXIT as i32);
     if thread::Builder::new()
-        .spawn(move || hard_stop(HARD_STOP, thread::sleep, stop))
+        .spawn(move || hard_stop(&FIXTURE, thread::sleep, stop))
         .is_err()
     {
         eprintln!("RuntimeError: 자체 정지 감시를 시작하지 못했습니다");
@@ -70,6 +74,7 @@ fn main() -> ExitCode {
         Ok(Served::Done) => ExitCode::SUCCESS,
         // Cancel을 받았다: 프레임 없이 전용 코드로 끝나 fixture 스레드도 멈춘다.
         Ok(Served::Cancelled) => ExitCode::from(fixture_caps::CANCEL_EXIT as u8),
+        Ok(Served::Ceiling) => ExitCode::FAILURE,
         Err(e) => {
             eprintln!("{e}");
             ExitCode::FAILURE
@@ -77,9 +82,13 @@ fn main() -> ExitCode {
     }
 }
 
-/// cap만큼 기다린 뒤 stop을 부른다. 단위 검사는 sleep·stop을 바꿔 프로세스 없이 본다.
-fn hard_stop(cap: Duration, sleep: impl FnOnce(Duration), stop: impl FnOnce()) {
-    sleep(cap);
+/// Waits the Worker's own cap, then calls stop. No Worker lives longer than `WORKER_LIFE`, a fixture Worker not
+/// longer than [`HARD_STOP`].
+fn hard_stop(fixture: &AtomicBool, mut sleep: impl FnMut(Duration), stop: impl FnOnce()) {
+    sleep(HARD_STOP);
+    if !fixture.load(Ordering::SeqCst) {
+        sleep(limits::WORKER_LIFE - HARD_STOP);
+    }
     stop();
 }
 
@@ -88,6 +97,8 @@ fn hard_stop(cap: Duration, sleep: impl FnOnce(Duration), stop: impl FnOnce()) {
 enum Served {
     Done,
     Cancelled,
+    /// A script passed the heap ceiling: the process ends with its parked thread.
+    Ceiling,
 }
 
 /// Start 뒤 입력 감시 결과(plan §2-20 h).
@@ -105,63 +116,20 @@ enum Watch {
 enum Event {
     Done(Result<Output, ErrorBody>),
     Input(Watch),
-    /// JS의 `tools.call`: serve가 ToolCall을 쓰고 그 call_id의 ToolResult를 reply로 넘긴다.
-    Call {
-        server_id: String,
-        tool_id: String,
-        arguments: codemode_protocol::Json,
-        reply: mpsc::Sender<CallOutcome>,
-    },
-    /// 입력 감시가 받은 같은 run·다음 seq의 ToolResult.
-    ToolResult(u32, CallOutcome),
 }
 
-/// fixture 스레드가 도구 호출을 serve에 넘기고 결과를 기다리는 통로(spec §3).
-struct Bridge(mpsc::Sender<Event>);
-
-impl Bridge {
-    fn call(
-        &self,
-        server_id: &str,
-        tool_id: &str,
-        arguments: codemode_protocol::Json,
-    ) -> CallOutcome {
-        let (reply, wait) = mpsc::channel();
-        let call = Event::Call {
-            server_id: server_id.to_owned(),
-            tool_id: tool_id.to_owned(),
-            arguments,
-            reply,
-        };
-        // serve가 이미 끝났으면 프로세스도 곧 끝난다. 그 사이 JS에는 보내지 않은 호출로 보인다.
-        self.0
-            .send(call)
-            .ok()
-            .and_then(|()| wait.recv().ok())
-            .unwrap_or_else(|| {
-                CallOutcome::NotDispatched(body(
-                    ErrorCode::VerificationFailed,
-                    Stage::Running,
-                    "bridge closed",
-                ))
-            })
-    }
-}
-
-/// Hello를 쓰고 Start 프레임 하나를 읽어 fixture를 돌린 뒤 종료 메시지 하나를 쓴다. fixture가 도는 동안 입력을 계속
-/// 읽어 Cancel이면 프레임 없이 끝나고, 입력 위반이면 결과 대신 VerificationFailed 오류 하나로 끝난다.
+/// Writes Hello, takes the first Start and serves what it names. A fixture runs alone while its input is watched: a
+/// Cancel ends it without a frame, another frame ends it with one VerificationFailed Error. Scripts go to
+/// [`scripts::serve`]. An input closed before any Start ends the Worker.
 fn serve(
     run_id: &RunId,
     input: impl Read + Send + 'static,
     out: &mut impl Write,
 ) -> Result<Served, WireError> {
     let id = run_id.clone();
-    serve_with(
-        run_id,
-        input,
-        out,
-        move |profile, payload, bridge, started| dispatch(&id, profile, payload, bridge, started),
-    )
+    serve_with(run_id, input, out, move |profile, payload| {
+        dispatch(&id, profile, payload)
+    })
 }
 
 /// serve의 본체. run은 fixture 실행이며 단위 검사가 바꾼다.
@@ -169,27 +137,48 @@ fn serve_with(
     run_id: &RunId,
     input: impl Read + Send + 'static,
     out: &mut impl Write,
-    run: impl FnOnce(ProfileId, Payload, Bridge, Instant) -> Result<Output, ErrorBody> + Send + 'static,
+    run: impl FnOnce(ProfileId, Payload) -> Result<Output, ErrorBody> + Send + 'static,
 ) -> Result<Served, WireError> {
     let hello = Message::Hello {
         worker_build_id: BUILD_ID.to_owned(),
     };
     send(out, &frame(run_id, 0, hello)?)?;
-    let mut reader = FrameReader::new(input, limits::MAX_FRAME, INPUT_BUDGET);
-    let start = read_start(run_id, &mut reader);
-    // 엔진 시간 상한은 Start를 받은 때부터 잰다(spec §3).
-    let started = Instant::now();
+    // The input is bounded per run by the core's bridge and open-call caps, so there is no total of its own.
+    let mut reader = FrameReader::new(input, limits::MAX_FRAME, u64::MAX);
+    let Some(first) = reader.read_frame().transpose() else {
+        return Ok(Served::Done);
+    };
+    let mut runs = WorkerRuns::default();
+    let start = first.and_then(|bytes| match runs.receive(&bytes)? {
+        HostInput::Start {
+            run,
+            profile,
+            payload,
+        } => Ok((run, profile, payload)),
+        _ => Err(WireError::Order("expected Start")),
+    });
+    let start = match start {
+        Ok((run, profile, payload @ Payload::Javascript { .. })) => {
+            let watch = Duration::from_millis(limits::JS_WATCH_MS);
+            return scripts::serve(reader, out, runs, (run, profile, payload), watch);
+        }
+        // A fixture is the one run of its Worker, under the Worker's ID.
+        Ok((run, _, _)) if run != *run_id => Err(WireError::Order("start")),
+        Ok((_, profile, payload)) => Ok((profile, payload)),
+        Err(e) => Err(e),
+    };
     // The next Worker seq of this run; Hello belongs to no run.
-    let mut seq = 0;
-    if let Ok((_, Payload::NativeFixture { fixture_id, input })) = &start
-        && let Some(wire) = forged(run_id, fixture_id, input)
-    {
-        // ipc-limits: 결과 대신 위조 프레임 하나만 보내고 끝난다.
-        return out
-            .write_all(&wire?)
-            .and_then(|()| out.flush())
-            .map_err(|e| WireError::Io(e.kind()))
-            .map(|()| Served::Done);
+    let seq = 0;
+    if let Ok((_, Payload::NativeFixture { fixture_id, input })) = &start {
+        FIXTURE.store(true, Ordering::SeqCst);
+        if let Some(wire) = forged(run_id, fixture_id, input) {
+            // ipc-limits: 결과 대신 위조 프레임 하나만 보내고 끝난다.
+            return out
+                .write_all(&wire?)
+                .and_then(|()| out.flush())
+                .map_err(|e| WireError::Io(e.kind()))
+                .map(|()| Served::Done);
+        }
     }
     let reply = match start {
         Ok((profile, payload)) => {
@@ -203,11 +192,10 @@ fn serve_with(
                     .spawn(f)
                     .map_err(|e| WireError::Io(e.kind()))
             };
-            let bridge = Bridge(tx.clone());
             spawn(
                 "input",
                 Box::new(move || {
-                    let watched = watch(&id, &mut reader, ignore, &tx);
+                    let watched = watch(&id, &mut reader, ignore);
                     let _ = tx.send(Event::Input(watched));
                 }),
             )?;
@@ -215,7 +203,7 @@ fn serve_with(
                 "fixture",
                 Box::new(move || {
                     // fixture panic은 예전처럼 비0 종료다. 감시 스레드가 입력을 쥐고 있어 기다리면 hard stop까지 남는다.
-                    let ran = || run(profile, payload, bridge, started);
+                    let ran = || run(profile, payload);
                     match panic::catch_unwind(AssertUnwindSafe(ran)) {
                         Ok(reply) => {
                             let _ = done.send(Event::Done(reply));
@@ -224,56 +212,9 @@ fn serve_with(
                     }
                 }),
             )?;
-            let mut next_call = 0;
-            let mut awaiting: Option<(u32, mpsc::Sender<CallOutcome>)> = None;
             loop {
                 match rx.recv() {
                     Ok(Event::Done(reply)) => break reply,
-                    Ok(Event::Call {
-                        server_id,
-                        tool_id,
-                        arguments,
-                        reply,
-                    }) => {
-                        let call = Message::ToolCall {
-                            call_id: next_call,
-                            server_id,
-                            tool_id,
-                            arguments,
-                        };
-                        match frame(run_id, seq, call.clone()) {
-                            Ok(bytes) => {
-                                send(out, &bytes)?;
-                                seq += 1;
-                                awaiting = Some((next_call, reply));
-                                next_call += 1;
-                            }
-                            // 보낼 수 없는 호출(ID 형식·깊이·크기)은 Host에 가지 않고 call_id도 쓰지 않는다.
-                            Err(e) => {
-                                let code = match e.code() {
-                                    ErrorCode::ResourceLimitExceeded => e.code(),
-                                    _ => ErrorCode::InvalidRequest,
-                                };
-                                let refused = ErrorBody {
-                                    limit: oversize(run_id, seq, call, e, LimitKind::ArgumentBytes),
-                                    ..body(code, Stage::Running, "tool call not encodable")
-                                };
-                                let _ = reply.send(CallOutcome::NotDispatched(refused));
-                            }
-                        }
-                    }
-                    Ok(Event::ToolResult(call_id, outcome)) => match awaiting.take() {
-                        Some((id, reply)) if id == call_id => {
-                            let _ = reply.send(outcome);
-                        }
-                        _ => {
-                            break Err(body(
-                                ErrorCode::VerificationFailed,
-                                Stage::Running,
-                                "tool result for a call not awaited",
-                            ));
-                        }
-                    },
                     // Start 뒤 EOF는 무시한다(plan §2-20 h).
                     Ok(Event::Input(Watch::Eof)) => {}
                     Ok(Event::Input(Watch::Cancel)) => return Ok(Served::Cancelled),
@@ -303,36 +244,15 @@ fn serve_with(
         frame(run_id, seq, Message::Error(error))
     })?;
     send(out, &last)?;
-    // This process serves one run, so no new script follows.
+    // This process serves one fixture, so no new run follows.
     let closed = frame(run_id, seq + 1, Message::Closed { reusable: false })?;
     send(out, &closed).map(|()| Served::Done)
 }
 
-/// Host→Worker 첫 입력은 Start 하나다.
-fn read_start(
-    run_id: &RunId,
-    reader: &mut FrameReader<impl Read>,
-) -> Result<(ProfileId, Payload), WireError> {
-    let bytes = reader.read_frame()?.ok_or(WireError::Truncated)?;
-    let envelope = decode(&bytes, Side::Host)?;
-    if envelope.run_id != *run_id || envelope.seq != 0 {
-        return Err(WireError::Order("start"));
-    }
-    match envelope.message {
-        Message::Start { profile, payload } => Ok((profile, payload)),
-        _ => Err(WireError::Order("expected Start")),
-    }
-}
-
-/// Start 뒤 입력(plan §2-20 h, spec §3): 같은 run의 다음 seq인 ToolResult(events로 넘겨 serve가 기다리는 call_id와
-/// 대조한다)와 Cancel 하나만 받는다. ignore_cancel(timeout-ignore)이면 Cancel을 읽고 무시한 채 계속 읽는다. 그 밖의
-/// 프레임·다른 seq·run·Cancel 뒤 프레임은 거부다.
-fn watch(
-    run_id: &RunId,
-    reader: &mut FrameReader<impl Read>,
-    ignore_cancel: bool,
-    events: &mpsc::Sender<Event>,
-) -> Watch {
+/// A fixture's input after its Start (plan §2-20 h): only one Cancel, with the run's next seq. A fixture calls no tool,
+/// so a ToolResult is refused too. With ignore_cancel (timeout-ignore) the Cancel is read, ignored and reading goes on.
+/// Any other frame, another seq or run, or a frame after the Cancel is refused.
+fn watch(run_id: &RunId, reader: &mut FrameReader<impl Read>, ignore_cancel: bool) -> Watch {
     let mut cancelled = false;
     let mut seq = 1;
     loop {
@@ -352,10 +272,7 @@ fn watch(
             }) if id == *run_id && got == seq => match message {
                 Message::Cancel { .. } if !ignore_cancel => return Watch::Cancel,
                 Message::Cancel { .. } => cancelled = true,
-                Message::ToolResult { call_id, outcome } => {
-                    let _ = events.send(Event::ToolResult(call_id, outcome));
-                }
-                _ => return Watch::Refused(WireError::Order("expected ToolResult or Cancel")),
+                _ => return Watch::Refused(WireError::Order("expected Cancel")),
             },
             Ok(_) => return Watch::Refused(WireError::Order("input run or seq")),
             Err(e) => return Watch::Refused(e),
@@ -364,26 +281,13 @@ fn watch(
     }
 }
 
-fn dispatch(
-    run_id: &RunId,
-    profile: ProfileId,
-    payload: Payload,
-    bridge: Bridge,
-    started: Instant,
-) -> Result<Output, ErrorBody> {
-    let (fixture_id, input) = match payload {
-        Payload::NativeFixture { fixture_id, input } => (fixture_id, input),
-        // spec §3: P0 javascript만 엔진에서 돈다. conformance JS는 protocol이 이미 거부한다(이중 방어).
-        Payload::Javascript { code, .. } if profile == ProfileId::P0 => {
-            return js::run(&code, move |s, t, a| bridge.call(s, t, a), started);
-        }
-        Payload::Javascript { .. } => {
-            return Err(body(
-                ErrorCode::InvalidRequest,
-                Stage::Running,
-                "conformance runs compiled fixtures only",
-            ));
-        }
+fn dispatch(run_id: &RunId, profile: ProfileId, payload: Payload) -> Result<Output, ErrorBody> {
+    let Payload::NativeFixture { fixture_id, input } = payload else {
+        return Err(body(
+            ErrorCode::InvalidRequest,
+            Stage::Running,
+            "compiled fixtures only",
+        ));
     };
     // 시험 정책(D-4)에서는 컴파일된 fixture만 받는다. Host 결함에 대비한 이중 방어이며 독립 검증이 아니다.
     if profile == ProfileId::Conformance && !NATIVE_FIXTURES.contains(&fixture_id.as_str()) {
@@ -536,6 +440,9 @@ mod tests {
         let sources = [
             ("main.rs", include_str!("main.rs")),
             ("js.rs", include_str!("js.rs")),
+            ("scripts.rs", include_str!("scripts.rs")),
+            ("heap.rs", include_str!("heap.rs")),
+            ("cpu.rs", include_str!("cpu.rs")),
             ("mitigation.rs", include_str!("mitigation.rs")),
             ("native_fixture.rs", include_str!("native_fixture.rs")),
             ("net_os.rs", include_str!("net_os.rs")),
@@ -637,15 +544,21 @@ mod tests {
         }
     }
 
+    /// S6: a fixture Worker keeps its cap; a Worker that runs scripts lives up to `WORKER_LIFE`.
     #[test]
     fn hard_stop_sleeps_exactly_the_cap_then_stops() {
-        let events = std::cell::RefCell::new(Vec::new());
-        hard_stop(
-            Duration::from_secs(45),
-            |d| events.borrow_mut().push(format!("sleep {d:?}")),
-            || events.borrow_mut().push("stop".to_owned()),
-        );
-        assert_eq!(events.into_inner(), ["sleep 45s", "stop"]);
+        for (fixture, want) in [
+            (true, &["sleep 45s", "stop"][..]),
+            (false, &["sleep 45s", "sleep 7215s", "stop"]),
+        ] {
+            let events = std::cell::RefCell::new(Vec::new());
+            hard_stop(
+                &AtomicBool::new(fixture),
+                |d| events.borrow_mut().push(format!("sleep {d:?}")),
+                || events.borrow_mut().push("stop".to_owned()),
+            );
+            assert_eq!(events.into_inner(), want);
+        }
     }
 
     #[test]
@@ -693,8 +606,9 @@ mod tests {
     fn malformed_or_foreign_start_gets_protocol_error() {
         let other = RunId::parse("ffffffffffffffffffffffffffffffff").unwrap();
         let smoke = || fixture("smoke", r#"{"echo":"a","n":3}"#);
-        let cases: [(Vec<u8>, ErrorCode); 5] = [
-            (Vec::new(), ErrorCode::VerificationFailed),
+        // An input closed before any Start is an idle Worker being closed, not an error.
+        assert!(matches!(served(&[]).as_slice(), [Message::Hello { .. }]));
+        let cases: [(Vec<u8>, ErrorCode); 4] = [
             (vec![0, 0, 0, 2, b'{'], ErrorCode::VerificationFailed),
             (
                 (limits::MAX_FRAME + 1).to_be_bytes().to_vec(),
@@ -711,115 +625,9 @@ mod tests {
     }
 
     #[test]
-    fn unknown_fixture_is_invalid_and_p0_javascript_runs_in_the_engine() {
+    fn unknown_fixture_is_invalid() {
         let msgs = served(&start(&run_id(), 0, fixture("no-such-fixture", "{}")));
         assert_eq!(error_code(&msgs[1]), ErrorCode::InvalidRequest);
-        let js = Payload::Javascript {
-            code: "1 + 1".to_owned(),
-            input: Json::Null,
-        };
-        let msgs = served(&start(&run_id(), 0, js));
-        assert!(
-            matches!(&msgs[1], Message::Result { output } if output.value == Json::Number("2".into())),
-            "{:?}",
-            msgs[1]
-        );
-    }
-
-    /// spec §3: conformance 세션의 JS는 Worker도 거부한다(protocol 거부와 이중 방어).
-    #[test]
-    fn conformance_javascript_is_refused_by_the_worker() {
-        let js = Payload::Javascript {
-            code: "1".to_owned(),
-            input: Json::Null,
-        };
-        let (tx, _rx) = mpsc::channel();
-        let refused = dispatch(
-            &run_id(),
-            ProfileId::Conformance,
-            js,
-            Bridge(tx),
-            Instant::now(),
-        );
-        assert_eq!(refused.map_err(|e| e.code), Err(ErrorCode::InvalidRequest));
-    }
-
-    /// 채널 끝을 Read로 읽는다(Host와 Worker 사이 pipe 대신).
-    struct Pipe(mpsc::Receiver<Vec<u8>>, io::Cursor<Vec<u8>>);
-
-    impl Read for Pipe {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            while self.1.position() as usize == self.1.get_ref().len() {
-                match self.0.recv() {
-                    Ok(chunk) => self.1 = io::Cursor::new(chunk),
-                    Err(_) => return Ok(0),
-                }
-            }
-            self.1.read(buf)
-        }
-    }
-
-    struct Tap(mpsc::Sender<Vec<u8>>);
-
-    impl Write for Tap {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            let _ = self.0.send(buf.to_vec());
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    /// spec §3: JS의 tools.call은 ToolCall 하나를 쓰고, Host가 그 call_id의 ToolResult를 보낸 뒤에야 값을 받는다.
-    #[test]
-    fn tool_call_waits_for_its_tool_result_over_the_channel() {
-        let (to_worker, worker_in) = mpsc::channel();
-        let (worker_out, from_worker) = mpsc::channel();
-        let worker = thread::spawn(move || {
-            let input = Pipe(worker_in, io::Cursor::new(Vec::new()));
-            serve(&run_id(), input, &mut Tap(worker_out))
-        });
-        let js = Payload::Javascript {
-            code: "tools.call('mock', 'echo', {a: 1}).structuredContent.a + 1".to_owned(),
-            input: Json::Null,
-        };
-        to_worker.send(start(&run_id(), 0, js)).unwrap();
-        let mut host = FrameReader::new(
-            Pipe(from_worker, io::Cursor::new(Vec::new())),
-            limits::MAX_FRAME,
-            u64::MAX,
-        );
-        let mut next = || decode(&host.read_frame().unwrap().unwrap(), Side::Worker).unwrap();
-        assert!(matches!(next().message, Message::Hello { .. }));
-        let call = next();
-        assert_eq!(call.seq, 0);
-        assert!(
-            matches!(&call.message, Message::ToolCall { call_id: 0, server_id, tool_id, .. } if server_id == "mock" && tool_id == "echo"),
-            "{call:?}"
-        );
-        let result =
-            codemode_protocol::parse(br#"{"content":[],"structuredContent":{"a":41}}"#).unwrap();
-        let outcome = CallOutcome::Response(result);
-        to_worker
-            .send(host_frame(
-                &run_id(),
-                1,
-                Message::ToolResult {
-                    call_id: 0,
-                    outcome,
-                },
-            ))
-            .unwrap();
-        let last = next();
-        assert_eq!(last.seq, 1);
-        assert!(
-            matches!(&last.message, Message::Result { output } if output.value == Json::Number("42".into())),
-            "{last:?}"
-        );
-        assert_eq!(next().message, Message::Closed { reusable: false });
-        drop(to_worker);
-        assert_eq!(worker.join().unwrap(), Ok(Served::Done));
     }
 
     #[test]
@@ -939,12 +747,9 @@ mod tests {
         assert!(size > u64::from(limits::MAX_FRAME));
         let mut out = Vec::new();
         let input = start(&run_id(), 0, fixture("smoke", "{}"));
-        serve_with(
-            &run_id(),
-            io::Cursor::new(input),
-            &mut out,
-            move |_, _, _, _| Ok(big),
-        )
+        serve_with(&run_id(), io::Cursor::new(input), &mut out, move |_, _| {
+            Ok(big)
+        })
         .unwrap();
         let mut reader = FrameReader::new(out.as_slice(), limits::MAX_FRAME, u64::MAX);
         reader.read_frame().unwrap();
@@ -960,26 +765,6 @@ mod tests {
                 observed: size
             })
         );
-    }
-
-    /// m2-run-code spec R5: a ToolCall over 1 MiB is refused in the Worker with `argument_bytes`; nothing is sent or
-    /// charged, and the script sees the limit detail.
-    #[test]
-    fn oversize_tool_call_is_refused_with_argument_bytes() {
-        let code = "try { tools.call('mock', 'echo', {a: 'x'.repeat(1 << 20)}); 'sent' } catch (e) { [e.name, e.status, e.code, e.limit, e.observed > 1048576] }";
-        let js = Payload::Javascript {
-            code: code.to_owned(),
-            input: Json::Null,
-        };
-        let msgs = served(&start(&run_id(), 0, js));
-        let [Message::Hello { .. }, Message::Result { output }] = msgs.as_slice() else {
-            panic!("{msgs:?}")
-        };
-        let want = codemode_protocol::parse(
-            br#"["ToolCallError","not_dispatched","ResourceLimitExceeded","argument_bytes",true]"#,
-        )
-        .unwrap();
-        assert_eq!(output.value, want);
     }
 
     /// Host 쪽 Message 하나의 길이 헤더 붙은 프레임.
@@ -1004,13 +789,12 @@ mod tests {
         host_frame(run, seq, Message::Cancel { reason })
     }
 
-    type Run =
-        Box<dyn FnOnce(ProfileId, Payload, Bridge, Instant) -> Result<Output, ErrorBody> + Send>;
+    type Run = Box<dyn FnOnce(ProfileId, Payload) -> Result<Output, ErrorBody> + Send>;
 
     /// fixture 대신 release가 닫히거나 hold가 지날 때까지 기다렸다가 null을 돌려주는 실행.
     fn held(hold: Duration) -> (mpsc::Sender<()>, Run) {
         let (release, wait) = mpsc::channel::<()>();
-        let run = move |_: ProfileId, _: Payload, _: Bridge, _: Instant| {
+        let run = move |_: ProfileId, _: Payload| {
             let _ = wait.recv_timeout(hold);
             Ok(Output {
                 value: Json::Null,
@@ -1093,7 +877,7 @@ mod tests {
                 1,
                 Message::ToolResult {
                     call_id: 0,
-                    outcome: CallOutcome::Response(
+                    outcome: codemode_protocol::CallOutcome::Response(
                         codemode_protocol::parse(br#"{"content":[]}"#).unwrap(),
                     ),
                 },

@@ -206,8 +206,9 @@ pub struct Deadlines {
     pub reap: Duration,
 }
 
-/// The commit limit of a shared Worker: B + 8 × (96 MiB + R) rounded up to 64 MiB (long-parallel-runs spec S8). An
-/// estimate with B about 2 MiB and R at its 24 MiB floor, until the Worker with its own allocator is measured.
+/// The commit limit of a shared Worker (long-parallel-runs spec S8). Eight scripts' own limits can add up to more than
+/// this (B + 8 × (96 MiB + R) is 1344 MiB with a measured R of 67 MiB), so scripts at their worst together can pass it,
+/// which ends their Worker.
 pub const SHARED_COMMIT_BYTES: u64 = 1024 << 20;
 
 /// P0 프로필. 값을 늘리거나 0/무제한으로 바꾸는 생성자를 제공하지 않는다.

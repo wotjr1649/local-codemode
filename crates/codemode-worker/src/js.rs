@@ -1,23 +1,31 @@
-//! P0 javascript payload (run-code-slice spec §3). Each run has one Runtime and Context with only the ECMAScript
-//! standard built-ins and one synchronous `tools`: no module loader and no file, network or process API, with engine
-//! memory, stack and time limits. `tools` has `call`, the `search` and `describe` aliases over the same native call,
-//! and `result` (m2-run-code spec R5).
+//! P0 javascript payload: one script in a Runtime of its own on a thread of its own (long-parallel-runs spec S1, S2,
+//! S8). Each run has one Runtime and Context with only the ECMAScript standard built-ins and one `tools`: no module
+//! loader and no file, network or process API. `tools` has `call`, the `search` and `describe` aliases over the same
+//! native call (all three return a Promise), `wait` and `result`. The heap is the Worker's own allocator, the own time
+//! is the thread's CPU time, and the stack limit is the engine's.
 
 use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::panic::{self, AssertUnwindSafe};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use codemode_protocol::{
-    CallOutcome, ErrorBody, ErrorCode, Json, Limit, LimitKind, Output, Stage, content_blocks,
-    limits, parse,
+    CallOutcome, Envelope, ErrorBody, ErrorCode, Json, Limit, LimitKind, Message, Output, RunId,
+    Side, Stage, WireError, content_blocks, encode, encoded_len, limits, parse,
 };
 use rquickjs::context::intrinsic::{
-    Date, Eval, Json as JsonIntrinsic, MapSet, Promise, Proxy, RegExp, RegExpCompiler, TypedArrays,
-    WeakRef,
+    Date, Eval, Json as JsonIntrinsic, MapSet, Promise as PromiseIntrinsic, Proxy, RegExp,
+    RegExpCompiler, TypedArrays, WeakRef,
 };
 use rquickjs::function::Opt;
-use rquickjs::object::Filter;
-use rquickjs::{Context, Ctx, Exception, Function, Object, Runtime, Value};
+use rquickjs::object::{Accessor, Filter};
+use rquickjs::promise::PromiseState;
+use rquickjs::{Context, Ctx, Exception, Function, Object, Persistent, Promise, Runtime, Value};
+
+use crate::heap::{Gauge, Heap};
 
 /// ECMAScript 표준 내장만(Performance·DOMException은 넣지 않는다).
 type Standard = (
@@ -29,7 +37,7 @@ type Standard = (
     Proxy,
     MapSet,
     TypedArrays,
-    Promise,
+    PromiseIntrinsic,
     WeakRef,
 );
 
@@ -38,6 +46,64 @@ const TIME: Duration = Duration::from_millis(limits::JS_TIME_MS);
 /// The reserved discovery server ID (m2-run-code spec R6).
 const RESERVED: &str = "__codemode__";
 
+/// The fields of a tool result, which the Promise of a call refuses to give: old code that reads a result without
+/// `await` must fail loudly.
+const RESULT_FIELDS: [&str; 3] = ["content", "structuredContent", "isError"];
+
+const MAX_WAITS: usize = 4;
+const MAX_WAIT_MS: f64 = 3_600_000.0;
+
+/// One tool call of a script.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Call {
+    pub server_id: String,
+    pub tool_id: String,
+    pub arguments: Json,
+}
+
+/// What reaches a waiting script.
+#[derive(Debug)]
+pub enum Incoming {
+    Reply(u32, CallOutcome),
+    Cancel,
+}
+
+/// The script's way out of its thread.
+pub trait Link {
+    /// Sends one ToolCall; its reply comes through `next`.
+    fn send(&mut self, call_id: u32, call: Call);
+    /// The next reply or Cancel; None once `until` has passed without one. Without `until` it waits.
+    fn next(&mut self, until: Option<Instant>) -> Option<Incoming>;
+}
+
+/// What a script is run with.
+pub struct Setup {
+    pub run_id: RunId,
+    /// Set from outside, so that a computing script stops at its next interrupt.
+    pub cancel: Arc<AtomicBool>,
+    /// The CPU time of the calling thread.
+    pub cpu: Box<dyn Fn() -> Duration + Send>,
+    /// Told what was asked when the script passes the heap ceiling; the thread then stays parked.
+    pub over: Box<dyn Fn(usize) + Send>,
+}
+
+/// How a script ended. Its Runtime is closed by then.
+#[derive(Debug)]
+pub struct Ran {
+    /// None: the run was cancelled, so only `Closed` is due.
+    pub end: Option<Result<Output, ErrorBody>>,
+    /// False after an engine or unclassified error, and after `js_heap` (what a stop at the mark leaves in the process
+    /// is more than S8's R): the Worker takes no new script.
+    pub reusable: bool,
+}
+
+/// Why a script has no output.
+enum End {
+    Cancelled,
+    Error(ErrorBody),
+    Engine(ErrorBody),
+}
+
 /// The objects `tools.result` made in this run, remembered by identity with the output each stands for.
 #[derive(Default)]
 struct Made<'js> {
@@ -45,91 +111,391 @@ struct Made<'js> {
     results: Vec<(Object<'js>, Output)>,
 }
 
-/// Empties [`Made`] when the engine scope ends: no engine value may outlive the context through a native closure.
-struct Clear<'js>(Rc<RefCell<Made<'js>>>);
+/// Every engine value the native functions keep.
+#[derive(Default)]
+struct Script<'js> {
+    made: Made<'js>,
+    /// Calls not yet sent, in call order.
+    queued: VecDeque<(u32, Call, Settle<'js>)>,
+    open: BTreeMap<u32, Settle<'js>>,
+    /// The pending `tools.wait`s, in the order they were made.
+    waits: Vec<(Instant, Function<'js>)>,
+    next_call: u32,
+    /// The ToolCall frame bytes of the queued and sent calls, headers included.
+    bytes: u64,
+    /// A refusal that ends the run.
+    refusal: Option<ErrorBody>,
+}
+
+/// The resolve and reject functions of a call's Promise.
+type Settle<'js> = (Function<'js>, Function<'js>);
+
+/// The rejected Promises without a handler, each with its arrival number and reason.
+type Rejections =
+    Rc<RefCell<HashMap<Persistent<Value<'static>>, (u64, Persistent<Value<'static>>)>>>;
+
+/// Empties what holds engine values when the engine scope ends: none may outlive the context through Rust state.
+struct Clear<'js>(Rc<RefCell<Script<'js>>>, Rejections);
 
 impl Drop for Clear<'_> {
     fn drop(&mut self) {
-        *self.0.borrow_mut() = Made::default();
+        if let Ok(mut script) = self.0.try_borrow_mut() {
+            *script = Script::default();
+        }
+        if let Ok(mut rejected) = self.1.try_borrow_mut() {
+            rejected.clear();
+        }
     }
 }
 
-/// Runs code and returns its completion value as the Result output. call is the synchronous path behind `tools`;
-/// started is when Start arrived (tests pass an earlier instant to bring the time limit forward).
-pub fn run(
-    code: &str,
-    call: impl FnMut(&str, &str, Json) -> CallOutcome + 'static,
-    started: Instant,
-) -> Result<Output, ErrorBody> {
-    run_with(code, call, started, Rc::new(Instant::now))
+/// What ends a script from outside its own code; the interrupt handler and the engine loop look at the same.
+struct Flags {
+    cancel: Arc<AtomicBool>,
+    gauge: Rc<Gauge>,
+    /// The CPU milliseconds at the interrupt that ended the script.
+    timed: Cell<Option<u64>>,
+    refused: Cell<bool>,
 }
 
-/// [`run`] with an injectable clock. The engine time limit counts the time since Start minus the time spent waiting
-/// in the shared native bridge (`tools.call`, `tools.search`, `tools.describe`), so a script that waited for a slow
-/// tool keeps its own execution time. Argument handling and result conversion are not deducted.
-fn run_with(
-    code: &str,
-    call: impl FnMut(&str, &str, Json) -> CallOutcome + 'static,
-    started: Instant,
-    clock: Rc<dyn Fn() -> Instant>,
-) -> Result<Output, ErrorBody> {
-    let waited = Rc::new(Cell::new(Duration::ZERO));
-    let call = {
-        let (waited, clock) = (waited.clone(), clock.clone());
-        let mut call = call;
-        move |server: &str, tool: &str, args: Json| {
-            let begin = clock();
-            let outcome = call(server, tool, args);
-            waited.set(waited.get() + clock().saturating_duration_since(begin));
-            outcome
+impl Flags {
+    fn stopping(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+            || self.refused.get()
+            || self.timed.get().is_some()
+            || self.gauge.marked().is_some()
+    }
+}
+
+#[derive(Clone)]
+struct Env<'js> {
+    run_id: RunId,
+    flags: Rc<Flags>,
+    script: Rc<RefCell<Script<'js>>>,
+    /// The engine's InternalError prototype.
+    internal: Option<Object<'js>>,
+}
+
+impl<'js> Env<'js> {
+    /// What has already ended the run, before any other verdict.
+    fn check(&self) -> Result<(), End> {
+        if self.flags.cancel.load(Ordering::Relaxed) {
+            return Err(End::Cancelled);
         }
+        if let Some(refusal) = self.script.borrow().refusal.clone() {
+            return Err(End::Error(refusal));
+        }
+        if let Some(ms) = self.flags.timed.get() {
+            let message = "engine time limit exceeded";
+            return Err(End::Error(limited(message, LimitKind::JsTime, ms)));
+        }
+        if let Some(bytes) = self.flags.gauge.marked() {
+            return Err(End::Error(heap_limit(bytes)));
+        }
+        Ok(())
+    }
+
+    /// The verdict of a failed engine step.
+    fn failed(&self, ctx: &Ctx<'js>, e: rquickjs::Error) -> End {
+        // Taken first: a pending exception must not stay behind a verdict.
+        let thrown = matches!(e, rquickjs::Error::Exception).then(|| ctx.catch());
+        match (self.check(), thrown) {
+            (Err(end), _) => end,
+            (Ok(()), Some(thrown)) => self.verdict(thrown),
+            (Ok(()), None) => match e {
+                rquickjs::Error::Allocation => End::Engine(heap_limit(self.flags.gauge.live())),
+                _ => End::Engine(fail(ErrorCode::RuntimeError, "engine error")),
+            },
+        }
+    }
+
+    /// A thrown value or rejection reason that nothing handled. A value shaped like the engine's memory error is the
+    /// engine's only with its own InternalError prototype and no own name: a script cannot see that constructor.
+    fn verdict(&self, thrown: Value<'js>) -> End {
+        let Some(error) = thrown.as_object().cloned().and_then(Exception::from_object) else {
+            let message = "uncaught non-Error exception";
+            return End::Error(fail(ErrorCode::RuntimeError, message));
+        };
+        let name: String = error.as_object().get("name").unwrap_or_default();
+        let message = error.message().unwrap_or_default();
+        let object = error.as_object();
+        let engine = self.internal.as_ref().is_some_and(|proto| {
+            object
+                .get_prototype()
+                .is_some_and(|p| p.as_value() == proto.as_value())
+        }) && !object
+            .own_keys::<String>(Filter::new().string())
+            .any(|key| key.is_ok_and(|key| key == "name"));
+        let verdict = fail(ErrorCode::RuntimeError, &format!("{name}: {message}"));
+        // Reading the name or the message may have run script code.
+        match self.check() {
+            Err(end) => end,
+            Ok(()) if engine && name == "InternalError" && message == "out of memory" => {
+                End::Engine(heap_limit(self.flags.gauge.live()))
+            }
+            Ok(()) => End::Error(verdict),
+        }
+    }
+}
+
+/// Runs one script to its end. A panic is caught and ends the run as an engine error.
+pub fn run(code: &str, link: &mut impl Link, setup: Setup) -> Ran {
+    let ran = panic::catch_unwind(AssertUnwindSafe(|| engine(code, link, setup)));
+    let ran =
+        ran.unwrap_or_else(|_| Err(End::Engine(fail(ErrorCode::RuntimeError, "engine panic"))));
+    let (end, reusable) = match ran {
+        Ok(output) => (Some(Ok(output)), true),
+        Err(End::Cancelled) => (None, true),
+        Err(End::Error(e)) => {
+            let kept = e.limit.is_none_or(|limit| limit.kind != LimitKind::JsHeap);
+            (Some(Err(e)), kept)
+        }
+        Err(End::Engine(e)) => (Some(Err(e)), false),
     };
-    let rt =
-        Runtime::new().map_err(|_| fail(ErrorCode::ResourceLimitExceeded, "engine runtime"))?;
-    rt.set_memory_limit(limits::JS_HEAP);
+    Ran { end, reusable }
+}
+
+/// The Runtime's life: built, the script driven to its end, dropped.
+fn engine(code: &str, link: &mut impl Link, setup: Setup) -> Result<Output, End> {
+    let Setup {
+        run_id,
+        cancel,
+        cpu,
+        over,
+    } = setup;
+    let begun = cpu();
+    let gauge = Rc::new(Gauge::default());
+    let heap = Heap::new(
+        gauge.clone(),
+        limits::JS_HEAP,
+        limits::JS_HEAP_CEILING,
+        over,
+    );
+    let refused = |what| End::Engine(fail(ErrorCode::ResourceLimitExceeded, what));
+    // The engine's own memory limit stays off: the allocator enforces the mark and the ceiling.
+    let rt = Runtime::new_with_alloc(heap).map_err(|_| refused("engine runtime"))?;
     rt.set_max_stack_size(limits::JS_STACK);
-    // Milliseconds since Start at the first interrupt.
-    let interrupted = Rc::new(Cell::new(None));
-    let flag = interrupted.clone();
+    let flags = Rc::new(Flags {
+        cancel,
+        gauge,
+        timed: Cell::new(None),
+        refused: Cell::new(false),
+    });
+    let watched = flags.clone();
     rt.set_interrupt_handler(Some(Box::new(move || {
-        let elapsed = clock()
-            .saturating_duration_since(started)
-            .saturating_sub(waited.get());
-        let over = elapsed >= TIME;
-        if over && flag.get().is_none() {
-            flag.set(Some(observed(elapsed.as_millis())));
+        if watched.stopping() {
+            return true;
+        }
+        let used = cpu().saturating_sub(begun);
+        let over = used >= TIME;
+        if over {
+            watched.timed.set(Some(observed(used.as_millis())));
         }
         over
     })));
-    let cx = Context::custom::<Standard>(&rt)
-        .map_err(|_| fail(ErrorCode::ResourceLimitExceeded, "engine context"))?;
-    let result = cx.with(|ctx| {
-        let made = Rc::new(RefCell::new(Made::default()));
-        let _clear = Clear(made.clone());
-        let mut internal = None;
-        let value = install(&ctx, call, made.clone())
-            .and_then(|proto| {
-                internal = Some(proto);
-                ctx.eval::<Value, _>(code)
-            })
-            .and_then(|value| output(&ctx, &made, value));
-        match value {
-            Ok(Some(output)) => Ok(output),
-            Ok(None) => Err(fail(
-                ErrorCode::RuntimeError,
-                "result is not representable JSON",
-            )),
-            Err(e) => Err(classify(&ctx, e, interrupted.get(), internal.as_ref())),
+    let rejected = Rejections::default();
+    let seen = rejected.clone();
+    let arrivals = Cell::new(0_u64);
+    rt.set_host_promise_rejection_tracker(Some(Box::new(move |ctx, promise, reason, handled| {
+        let key = Persistent::save(&ctx, promise);
+        if handled {
+            seen.borrow_mut().remove(&key);
+        } else {
+            arrivals.set(arrivals.get() + 1);
+            let reason = Persistent::save(&ctx, reason);
+            seen.borrow_mut().insert(key, (arrivals.get(), reason));
         }
-    });
-    result.map_err(|mut e| {
-        // The engine lock is free again only here: what is still allocated after unwinding is a lower bound of the
-        // allocation at the failure, never the refused size.
-        if let Some(limit) = e.limit.as_mut().filter(|l| l.kind == LimitKind::JsHeap) {
-            limit.observed = observed(rt.memory_usage().malloc_size.max(0) as u128);
-        }
-        e
+    })));
+    let cx = Context::custom::<Standard>(&rt).map_err(|_| refused("engine context"))?;
+    cx.with(|ctx| {
+        let script = Rc::new(RefCell::new(Script::default()));
+        let _clear = Clear(script.clone(), rejected.clone());
+        let mut env = Env {
+            run_id,
+            flags,
+            script,
+            internal: None,
+        };
+        env.internal = Some(install(&ctx, &env).map_err(|e| env.failed(&ctx, e))?);
+        drive(&ctx, &env, &rejected, code, link)
     })
+}
+
+/// Jobs, sends and waits until nothing of the run is left (S1), then the completion value.
+fn drive<'js>(
+    ctx: &Ctx<'js>,
+    env: &Env<'js>,
+    rejected: &Rejections,
+    code: &str,
+    link: &mut impl Link,
+) -> Result<Output, End> {
+    let top = ctx.eval_promise(code).map_err(|e| env.failed(ctx, e))?;
+    env.check()?;
+    // The Promises the run waits on itself: their rejection is the script's error, not an unhandled one.
+    let mut own = vec![top.as_value().clone()];
+    let mut current: Promise<'js> = top.clone();
+    let mut completion = None;
+    let value = loop {
+        if current.state() == PromiseState::Pending {
+            match current.finish::<Value>() {
+                Ok(_) | Err(rquickjs::Error::WouldBlock) => {}
+                // A rejected script is judged below; any other error is a failed job.
+                Err(e) if current.state() != PromiseState::Rejected => {
+                    return Err(env.failed(ctx, e));
+                }
+                Err(_) => {
+                    ctx.catch();
+                }
+            }
+        }
+        env.check()?;
+        if current.state() == PromiseState::Rejected {
+            return Err(script_error(ctx, env, &current, link));
+        }
+        if let Err(e) = ctx.drain_jobs() {
+            let thrown = e.into_value(ctx).map_err(|e| env.failed(ctx, e))?;
+            env.check()?;
+            return Err(env.verdict(thrown));
+        }
+        env.check()?;
+        if completion.is_none() && current.state() == PromiseState::Resolved {
+            let read = || -> rquickjs::Result<Value<'js>> {
+                let value = current
+                    .result::<Value>()
+                    .ok_or(rquickjs::Error::WouldBlock)??;
+                // The top-level eval resolves to `{value}`.
+                match (current == top, value.as_object()) {
+                    (true, Some(wrapped)) => wrapped.get("value"),
+                    _ => Ok(value),
+                }
+            };
+            let value = read().map_err(|e| env.failed(ctx, e))?;
+            if let Some(next) = value.as_promise() {
+                current = next.clone();
+                own.push(current.as_value().clone());
+                continue;
+            }
+            completion = Some(value);
+        }
+        send(env, link);
+        let until = {
+            let script = env.script.borrow();
+            if script.open.is_empty() && script.waits.is_empty() {
+                match completion.take() {
+                    Some(value) => break value,
+                    None => {
+                        let message = "the script waits for a Promise that nothing can settle";
+                        return Err(End::Error(fail(ErrorCode::RuntimeError, message)));
+                    }
+                }
+            }
+            script.waits.iter().map(|(at, _)| *at).min()
+        };
+        let step = match link.next(until) {
+            Some(Incoming::Reply(call_id, outcome)) => settle(ctx, env, call_id, outcome),
+            Some(Incoming::Cancel) => return Err(End::Cancelled),
+            None => fire(ctx, env),
+        };
+        step.map_err(|e| env.failed(ctx, e))?;
+    };
+    if let Some(reason) = unhandled(ctx, rejected, &own).map_err(|e| env.failed(ctx, e))? {
+        return Err(env.verdict(reason));
+    }
+    // Serialized once; a call or wait made meanwhile is never sent.
+    let output = output(ctx, env, value).map_err(|e| env.failed(ctx, e))?;
+    env.check()?;
+    output.ok_or_else(|| {
+        let message = "result is not representable JSON";
+        End::Error(fail(ErrorCode::RuntimeError, message))
+    })
+}
+
+/// Sends the queued calls in call order while fewer than eight are open.
+fn send(env: &Env<'_>, link: &mut impl Link) {
+    let script = &mut *env.script.borrow_mut();
+    while script.open.len() < limits::MAX_OPEN_CALLS {
+        let Some((call_id, call, settle)) = script.queued.pop_front() else {
+            break;
+        };
+        script.open.insert(call_id, settle);
+        link.send(call_id, call);
+    }
+}
+
+/// Settles a call's Promise with its outcome (the R5 table).
+fn settle<'js>(
+    ctx: &Ctx<'js>,
+    env: &Env<'js>,
+    call_id: u32,
+    outcome: CallOutcome,
+) -> rquickjs::Result<()> {
+    let Some((resolve, reject)) = env.script.borrow_mut().open.remove(&call_id) else {
+        return Ok(());
+    };
+    match reply(ctx, outcome) {
+        Ok(value) => resolve.call((value,)),
+        Err(rquickjs::Error::Exception) => reject.call((ctx.catch(),)),
+        Err(e) => Err(e),
+    }
+}
+
+/// Resolves the waits that are due, earliest first.
+fn fire<'js>(_ctx: &Ctx<'js>, env: &Env<'js>) -> rquickjs::Result<()> {
+    let now = Instant::now();
+    let mut due = Vec::new();
+    env.script.borrow_mut().waits.retain(|(at, resolve)| {
+        let is_due = *at <= now;
+        if is_due {
+            due.push((*at, resolve.clone()));
+        }
+        !is_due
+    });
+    due.sort_by_key(|(at, _)| *at);
+    for (_, resolve) in due {
+        resolve.call::<_, ()>(())?;
+    }
+    Ok(())
+}
+
+/// The top-level rejection (S1): what is not sent is dropped, what was sent is waited for, and no script runs again.
+fn script_error<'js>(
+    ctx: &Ctx<'js>,
+    env: &Env<'js>,
+    rejected: &Promise<'js>,
+    link: &mut impl Link,
+) -> End {
+    // `result` throws the reason of a rejected Promise.
+    let _ = rejected.result::<Value>();
+    let end = env.verdict(ctx.catch());
+    {
+        let script = &mut *env.script.borrow_mut();
+        script.queued.clear();
+        script.waits.clear();
+    }
+    while !env.script.borrow().open.is_empty() {
+        match link.next(None) {
+            Some(Incoming::Reply(call_id, _)) => {
+                env.script.borrow_mut().open.remove(&call_id);
+            }
+            Some(Incoming::Cancel) | None => return End::Cancelled,
+        }
+    }
+    end
+}
+
+/// The reason of the first rejected Promise that still has no handler.
+fn unhandled<'js>(
+    ctx: &Ctx<'js>,
+    rejected: &Rejections,
+    own: &[Value<'js>],
+) -> rquickjs::Result<Option<Value<'js>>> {
+    let mut left: Vec<_> = rejected.borrow_mut().drain().collect();
+    left.sort_by_key(|(_, (arrival, _))| *arrival);
+    for (promise, (_, reason)) in left {
+        if !own.contains(&promise.restore(ctx)?) {
+            return reason.restore(ctx).map(Some);
+        }
+    }
+    Ok(None)
 }
 
 fn observed(n: u128) -> u64 {
@@ -140,25 +506,20 @@ fn observed(n: u128) -> u64 {
 /// content blocks, so no object turns into blocks by its shape. None when the value is not representable JSON.
 fn output<'js>(
     ctx: &Ctx<'js>,
-    made: &RefCell<Made<'js>>,
+    env: &Env<'js>,
     value: Value<'js>,
 ) -> rquickjs::Result<Option<Output>> {
     // The borrow ends before serialization: a toJSON callback may reenter tools.result.
-    let found = made
+    let found = env
+        .script
         .borrow()
+        .made
         .results
         .iter()
         .find(|(o, _)| *o.as_value() == value)
         .map(|(_, output)| output.clone());
     if let Some(output) = found {
         return Ok(Some(output));
-    }
-    // Promise jobs never run (J6): a Promise would serialize as an empty object, so it is an explicit error.
-    if value.is_promise() {
-        return Err(Exception::throw_type(
-            ctx,
-            "the completion value is a Promise; await and Promise jobs are not supported",
-        ));
     }
     let value = match ctx.json_stringify(value)? {
         None => Json::Null,
@@ -174,47 +535,47 @@ fn output<'js>(
 }
 
 /// Adds the one global `tools` and removes the non-standard globals (queueMicrotask, InternalError). Returns the
-/// engine's InternalError prototype (classify uses it to tell the engine's memory error apart).
-fn install<'js>(
-    ctx: &Ctx<'js>,
-    call: impl FnMut(&str, &str, Json) -> CallOutcome + 'static,
-    made: Rc<RefCell<Made<'js>>>,
-) -> rquickjs::Result<Object<'js>> {
-    let call = Rc::new(RefCell::new(call));
+/// engine's InternalError prototype (the verdict uses it to tell the engine's memory error apart).
+fn install<'js>(ctx: &Ctx<'js>, env: &Env<'js>) -> rquickjs::Result<Object<'js>> {
     let tools = Object::new(ctx.clone())?;
-    let native = call.clone();
+    let native = env.clone();
     let tool_call = move |ctx: Ctx<'js>, server_id: String, tool_id: String, args: Value<'js>| {
-        invoke(&ctx, &native, &server_id, &tool_id, args)
+        call(&ctx, &native, &server_id, &tool_id, args)
     };
     tools.set("call", Function::new(ctx.clone(), tool_call)?)?;
-    let native = call.clone();
+    let native = env.clone();
     let search = move |ctx: Ctx<'js>, query: Value<'js>, cursor: Opt<Value<'js>>| {
         let args = Object::new(ctx.clone())?;
         args.set("query", query)?;
         if let Some(cursor) = cursor.0.filter(|c| !c.is_undefined()) {
             args.set("cursor", cursor)?;
         }
-        invoke(&ctx, &native, RESERVED, "search_tools", args.into_value())
+        call(&ctx, &native, RESERVED, "search_tools", args.into_value())
     };
     tools.set("search", Function::new(ctx.clone(), search)?)?;
+    let native = env.clone();
     let describe = move |ctx: Ctx<'js>, server_id: Value<'js>, tool_id: Value<'js>| {
         let args = Object::new(ctx.clone())?;
         args.set("server_id", server_id)?;
         args.set("tool_id", tool_id)?;
-        invoke(
+        call(
             &ctx,
-            &call,
+            &native,
             RESERVED,
             "get_tool_definition",
             args.into_value(),
         )
     };
     tools.set("describe", Function::new(ctx.clone(), describe)?)?;
+    let native = env.clone();
+    let timer = move |ctx: Ctx<'js>, ms: Opt<Value<'js>>| wait(&ctx, &native, ms.0);
+    tools.set("wait", Function::new(ctx.clone(), timer)?)?;
     let globals = ctx.globals();
     // Taken before any script runs, so a replaced Object.freeze changes nothing.
-    made.borrow_mut().freeze = Some(globals.get::<_, Object>("Object")?.get("freeze")?);
+    env.script.borrow_mut().made.freeze = Some(globals.get::<_, Object>("Object")?.get("freeze")?);
+    let native = env.clone();
     let make = move |ctx: Ctx<'js>, content: Value<'js>, structured: Opt<Value<'js>>| {
-        result(&ctx, &made, content, structured.0)
+        result(&ctx, &native, content, structured.0)
     };
     tools.set("result", Function::new(ctx.clone(), make)?)?;
     globals.set("tools", tools)?;
@@ -226,14 +587,53 @@ fn install<'js>(
     Ok(internal)
 }
 
-/// One native call: the Worker-side argument checks, then the bridge, then the R5 table.
-fn invoke<'js>(
+/// The Promise of one call: a refusal rejects it, as does an exception thrown while the arguments are read.
+fn call<'js>(
     ctx: &Ctx<'js>,
-    call: &RefCell<impl FnMut(&str, &str, Json) -> CallOutcome>,
+    env: &Env<'js>,
     server_id: &str,
     tool_id: &str,
     args: Value<'js>,
 ) -> rquickjs::Result<Value<'js>> {
+    let (promise, resolve, reject) = ctx.promise()?;
+    for field in RESULT_FIELDS {
+        let unawaited = |ctx: Ctx<'js>| -> rquickjs::Result<()> {
+            let message = "tools.call returns a Promise; use await";
+            Err(Exception::throw_type(&ctx, message))
+        };
+        promise.prop(field, Accessor::new_get(unawaited).enumerable())?;
+    }
+    match queue(
+        ctx,
+        env,
+        server_id,
+        tool_id,
+        args,
+        (resolve, reject.clone()),
+    ) {
+        Ok(()) => {}
+        Err(rquickjs::Error::Exception) => {
+            let thrown = ctx.catch();
+            // An interrupt, or a refusal that ends the run, is not the script's to handle.
+            if env.flags.stopping() {
+                return Err(ctx.throw(thrown));
+            }
+            reject.call::<_, ()>((thrown,))?;
+        }
+        Err(e) => return Err(e),
+    }
+    Ok(promise.into_value())
+}
+
+/// The Worker-side checks of one call, then its place in the queue. It is sent once the job queue is empty.
+fn queue<'js>(
+    ctx: &Ctx<'js>,
+    env: &Env<'js>,
+    server_id: &str,
+    tool_id: &str,
+    args: Value<'js>,
+    settle: Settle<'js>,
+) -> rquickjs::Result<()> {
     // No ToolCall unless args is a plain object: not a Proxy, with the engine's Object.prototype or null as prototype.
     // The reference is a new empty object's prototype, so replacing the global Object does not move it; arrays and
     // functions fail on the prototype. A Proxy is refused first: its prototype lookup calls a trap, and a throwing
@@ -255,23 +655,111 @@ fn invoke<'js>(
     let Some(arguments) = arguments else {
         return refused(ctx, "arguments are not a JSON object");
     };
-    let outcome = (call.borrow_mut())(server_id, tool_id, arguments);
-    reply(ctx, outcome)
+    // Borrowed only now: reading the arguments may have made other calls.
+    let (call_id, sent) = {
+        let script = env.script.borrow();
+        (script.next_call, script.bytes)
+    };
+    if call_id >= limits::MAX_TOOL_CALLS {
+        let at = u64::from(call_id) + 1;
+        let refusal = limited("tool call limit exceeded", LimitKind::ToolCalls, at);
+        env.script.borrow_mut().refusal = Some(refusal.clone());
+        env.flags.refused.set(true);
+        return reply(ctx, CallOutcome::NotDispatched(refusal)).map(drop);
+    }
+    let call = Call {
+        server_id: server_id.to_owned(),
+        tool_id: tool_id.to_owned(),
+        arguments,
+    };
+    let (size, call) = match frame_len(&env.run_id, call_id, call) {
+        Ok(sized) => sized,
+        // An ID, depth or form the channel cannot carry: nothing is sent and no call_id is used.
+        Err(_) => return refused(ctx, "tool call not encodable"),
+    };
+    // The same count and reserve as `WorkerRuns::send`, taken at the call: a queued call is already refused here.
+    let total = sent + size;
+    if total + limits::RUN_END_RESERVE > limits::MAX_WORKER_OUTPUT {
+        let message = "tool call over the run's output limit";
+        let refusal = limited(message, LimitKind::ArgumentBytes, total);
+        return reply(ctx, CallOutcome::NotDispatched(refusal)).map(drop);
+    }
+    let script = &mut *env.script.borrow_mut();
+    script.queued.push_back((call_id, call, settle));
+    script.next_call += 1;
+    script.bytes = total;
+    Ok(())
+}
+
+/// The bytes of this call's frame, header included, and the call again: the arguments are not copied to be measured.
+/// Its `seq` is its `call_id`: a run sends only ToolCalls before its end. A frame over the size cap is still counted.
+fn frame_len(run_id: &RunId, call_id: u32, call: Call) -> Result<(u64, Call), WireError> {
+    let envelope = Envelope {
+        run_id: run_id.clone(),
+        seq: call_id,
+        message: Message::ToolCall {
+            call_id,
+            server_id: call.server_id,
+            tool_id: call.tool_id,
+            arguments: call.arguments,
+        },
+    };
+    let body = match encode(&envelope, Side::Worker) {
+        Ok(frame) => frame.len(),
+        Err(WireError::FrameTooLarge) => encoded_len(&envelope)?,
+        Err(e) => return Err(e),
+    };
+    let Message::ToolCall {
+        server_id,
+        tool_id,
+        arguments,
+        ..
+    } = envelope.message
+    else {
+        unreachable!("built above");
+    };
+    let call = Call {
+        server_id,
+        tool_id,
+        arguments,
+    };
+    Ok((4 + body as u64, call))
 }
 
 /// A Worker-side refusal: no ToolCall is sent.
-fn refused<'js>(ctx: &Ctx<'js>, message: &str) -> rquickjs::Result<Value<'js>> {
-    reply(
-        ctx,
-        CallOutcome::NotDispatched(fail(ErrorCode::InvalidRequest, message)),
-    )
+fn refused<'js>(ctx: &Ctx<'js>, message: &str) -> rquickjs::Result<()> {
+    let refusal = fail(ErrorCode::InvalidRequest, message);
+    reply(ctx, CallOutcome::NotDispatched(refusal)).map(drop)
+}
+
+/// `tools.wait(ms)`: a Promise that resolves `undefined` after ms. It sends nothing and is not a call.
+fn wait<'js>(
+    ctx: &Ctx<'js>,
+    env: &Env<'js>,
+    ms: Option<Value<'js>>,
+) -> rquickjs::Result<Value<'js>> {
+    let ms = ms
+        .and_then(|ms| ms.as_number())
+        .filter(|ms| ms.fract() == 0.0 && (0.0..=MAX_WAIT_MS).contains(ms));
+    let Some(ms) = ms else {
+        let message = "tools.wait takes an integer from 0 to 3600000";
+        return Err(Exception::throw_range(ctx, message));
+    };
+    if env.script.borrow().waits.len() >= MAX_WAITS {
+        let message = "at most 4 waits can be pending";
+        return Err(Exception::throw_range(ctx, message));
+    }
+    let (promise, resolve, _) = ctx.promise()?;
+    let at = Instant::now() + Duration::from_millis(ms as u64);
+    env.script.borrow_mut().waits.push((at, resolve));
+    Ok(promise.into_value())
 }
 
 /// `tools.result(content, structured)`: checks `content` against the closed block union (TypeError otherwise) and
 /// returns a new frozen object, remembered by identity (m2-run-code spec R5).
 fn result<'js>(
     ctx: &Ctx<'js>,
-    made: &RefCell<Made<'js>>,
+    env: &Env<'js>,
     content: Value<'js>,
     structured: Option<Value<'js>>,
 ) -> rquickjs::Result<Value<'js>> {
@@ -294,7 +782,7 @@ fn result<'js>(
     if let Some(structured) = &structured {
         object.set("structuredContent", js_value(ctx, structured)?)?;
     }
-    let freeze = made.borrow().freeze.clone();
+    let freeze = env.script.borrow().made.freeze.clone();
     if let Some(freeze) = freeze {
         freeze.call::<_, Value>((object.clone(),))?;
     }
@@ -302,7 +790,11 @@ fn result<'js>(
         value: structured.unwrap_or(Json::Null),
         content,
     };
-    made.borrow_mut().results.push((object.clone(), output));
+    env.script
+        .borrow_mut()
+        .made
+        .results
+        .push((object.clone(), output));
     Ok(object.into_value())
 }
 
@@ -393,54 +885,16 @@ impl Thrown<'_> {
     }
 }
 
-/// Engine time and memory limits are ResourceLimitExceeded (`js_time`, `js_heap`); any other uncaught exception is
-/// RuntimeError.
-fn classify<'js>(
-    ctx: &Ctx<'js>,
-    e: rquickjs::Error,
-    interrupted: Option<u64>,
-    internal: Option<&Object<'js>>,
-) -> ErrorBody {
-    if let Some(ms) = interrupted {
-        return limited("engine time limit exceeded", LimitKind::JsTime, ms);
-    }
-    // run fills `observed` once the engine lock is free.
-    let heap = || limited("engine memory limit exceeded", LimitKind::JsHeap, 0);
-    if !matches!(e, rquickjs::Error::Exception) {
-        return match e {
-            rquickjs::Error::Allocation => heap(),
-            _ => fail(ErrorCode::RuntimeError, "engine error"),
-        };
-    }
-    let thrown = ctx.catch();
-    let Some(error) = thrown.as_object().cloned().and_then(Exception::from_object) else {
-        return fail(ErrorCode::RuntimeError, "uncaught non-Error exception");
-    };
-    let name: String = error.as_object().get("name").unwrap_or_default();
-    let message = error.message().unwrap_or_default();
-    // QuickJS-NG는 엔진 메모리 한도 초과를 InternalError "out of memory"로 던진다. 스크립트는 InternalError 생성자를
-    // 볼 수 없으므로 엔진의 InternalError.prototype을 상속하고 name을 자기 속성으로 두지 않은 것만 엔진 값으로 본다.
-    // shortcut: 엔진이 던진 다른 InternalError(예: "string too long")의 message를 바꿔 다시 던지면 여기를 통과한다.
-    // 스크립트는 실제 할당으로도 같은 코드를 낼 수 있어 얻는 것이 없다. allocator hook이 허용되면 엔진 OOM 표식으로 바꾼다.
-    let object = error.as_object();
-    let engine = internal.is_some_and(|proto| {
-        object
-            .get_prototype()
-            .is_some_and(|p| p.as_value() == proto.as_value())
-    }) && !object
-        .own_keys::<String>(Filter::new().string())
-        .any(|key| key.is_ok_and(|key| key == "name"));
-    if engine && name == "InternalError" && message == "out of memory" {
-        return heap();
-    }
-    fail(ErrorCode::RuntimeError, &format!("{name}: {message}"))
-}
-
 fn limited(message: &str, kind: LimitKind, observed: u64) -> ErrorBody {
     ErrorBody {
         limit: Some(Limit { kind, observed }),
         ..fail(ErrorCode::ResourceLimitExceeded, message)
     }
+}
+
+fn heap_limit(bytes: usize) -> ErrorBody {
+    let bytes = observed(bytes as u128);
+    limited("engine memory limit exceeded", LimitKind::JsHeap, bytes)
 }
 
 /// message는 1 KiB 안에서 문자 경계로 자른다.
@@ -460,40 +914,144 @@ fn fail(code: ErrorCode, message: &str) -> ErrorBody {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cpu;
+    use std::sync::mpsc;
+    use std::thread;
 
     type Calls = Rc<RefCell<Vec<(String, String, Json)>>>;
+    type Answer = Box<dyn FnMut(&Call) -> Option<CallOutcome>>;
 
-    /// 호출을 기록하고 정해진 결과를 돌려주는 통로.
-    fn recorder(
-        outcome: CallOutcome,
-    ) -> (Calls, impl FnMut(&str, &str, Json) -> CallOutcome + 'static) {
-        let calls = Rc::new(RefCell::new(Vec::new()));
-        let seen = calls.clone();
-        let call = move |s: &str, t: &str, a: Json| {
-            seen.borrow_mut().push((s.to_owned(), t.to_owned(), a));
-            outcome.clone()
-        };
-        (calls, call)
+    /// The Host's side of a script: records every call and answers it when the script next waits.
+    pub(super) struct Fake {
+        answer: Answer,
+        pub calls: Calls,
+        /// "send N" and "reply N", in order.
+        pub log: Rc<RefCell<Vec<String>>>,
+        replies: VecDeque<(u32, CallOutcome)>,
+        pub newest_first: bool,
+        /// False holds every reply back while a wait is pending.
+        pub replies_first: bool,
+        /// How long a reply takes.
+        pub delay: Duration,
     }
 
-    pub(super) fn no_call() -> impl FnMut(&str, &str, Json) -> CallOutcome + 'static {
-        |_: &str, _: &str, _: Json| panic!("unexpected tool call")
+    impl Fake {
+        pub fn new(answer: impl FnMut(&Call) -> Option<CallOutcome> + 'static) -> Self {
+            Fake {
+                answer: Box::new(answer),
+                calls: Calls::default(),
+                log: Rc::default(),
+                replies: VecDeque::new(),
+                newest_first: false,
+                replies_first: true,
+                delay: Duration::ZERO,
+            }
+        }
+
+        /// Answers every call with the arguments it was given.
+        pub fn echo() -> Self {
+            Fake::new(|call| Some(CallOutcome::Response(call.arguments.clone())))
+        }
+
+        pub fn tools(&self) -> Vec<String> {
+            self.calls.borrow().iter().map(|c| c.1.clone()).collect()
+        }
     }
 
-    /// The completion value of a run that made no content blocks.
-    pub(super) fn run(
-        code: &str,
-        call: impl FnMut(&str, &str, Json) -> CallOutcome + 'static,
-        started: Instant,
-    ) -> Result<Json, ErrorBody> {
-        super::run(code, call, started).map(|output| {
+    impl Link for Fake {
+        fn send(&mut self, call_id: u32, call: Call) {
+            self.log.borrow_mut().push(format!("send {call_id}"));
+            if let Some(outcome) = (self.answer)(&call) {
+                self.replies.push_back((call_id, outcome));
+            }
+            let entry = (call.server_id, call.tool_id, call.arguments);
+            self.calls.borrow_mut().push(entry);
+        }
+
+        /// Nothing left to say and no timer: the core's deadline, a Cancel. So is a wait too long for a test.
+        fn next(&mut self, until: Option<Instant>) -> Option<Incoming> {
+            if (self.replies_first || until.is_none()) && !self.replies.is_empty() {
+                thread::sleep(self.delay);
+                let reply = match self.newest_first {
+                    true => self.replies.pop_back(),
+                    false => self.replies.pop_front(),
+                };
+                let (call_id, outcome) = reply.expect("checked");
+                self.log.borrow_mut().push(format!("reply {call_id}"));
+                return Some(Incoming::Reply(call_id, outcome));
+            }
+            let left = until.map(|until| until.saturating_duration_since(Instant::now()));
+            match left {
+                Some(left) if left < Duration::from_secs(5) => {
+                    thread::sleep(left);
+                    None
+                }
+                _ => Some(Incoming::Cancel),
+            }
+        }
+    }
+
+    fn run_id() -> RunId {
+        RunId::parse("0123456789abcdef0123456789abcdef").unwrap()
+    }
+
+    /// A script that already spent `used` of its own time when it starts.
+    fn setup(used: Duration, over: Box<dyn Fn(usize) + Send>) -> Setup {
+        let begun = AtomicBool::new(false);
+        Setup {
+            run_id: run_id(),
+            cancel: Arc::default(),
+            cpu: Box::new(move || match begun.swap(true, Ordering::Relaxed) {
+                false => cpu::mine(),
+                true => cpu::mine() + used,
+            }),
+            over,
+        }
+    }
+
+    /// For scripts that must stay under the heap ceiling.
+    fn under_the_ceiling() -> Box<dyn Fn(usize) + Send> {
+        Box::new(|asked| {
+            eprintln!("unexpectedly over the heap ceiling: {asked}");
+            std::process::abort();
+        })
+    }
+
+    pub(super) fn go(code: &str, fake: &mut Fake) -> Ran {
+        super::run(code, fake, setup(NONE, under_the_ceiling()))
+    }
+
+    pub(super) const NONE: Duration = Duration::ZERO;
+
+    /// Own time already spent, so that `left` of it remains.
+    pub(super) fn all_but(left: Duration) -> Duration {
+        TIME - left
+    }
+
+    /// The value of a run that made no content blocks.
+    pub(super) fn value(ran: Ran) -> Result<Json, ErrorBody> {
+        ran.end.expect("cancelled").map(|output| {
             assert!(output.content.is_empty(), "{output:?}");
             output.value
         })
     }
 
+    pub(super) fn eval_after(code: &str, used: Duration) -> Result<Json, ErrorBody> {
+        let mut none = Fake::new(|call| panic!("unexpected tool call {call:?}"));
+        value(super::run(
+            code,
+            &mut none,
+            setup(used, under_the_ceiling()),
+        ))
+    }
+
     pub(super) fn eval(code: &str) -> Result<Json, ErrorBody> {
-        run(code, no_call(), Instant::now())
+        eval_after(code, NONE)
+    }
+
+    /// Every call gets `outcome`.
+    fn answering(outcome: CallOutcome) -> Fake {
+        Fake::new(move |_| Some(outcome.clone()))
     }
 
     pub(super) fn code_of<T: std::fmt::Debug>(result: Result<T, ErrorBody>) -> ErrorCode {
@@ -508,9 +1066,27 @@ mod tests {
         parse(s.as_bytes()).unwrap()
     }
 
-    /// 시간 상한이 ms 뒤에 오도록 당긴 시작 시각.
-    pub(super) fn started_ago(left: Duration) -> Instant {
-        Instant::now().checked_sub(TIME - left).unwrap()
+    fn empty_result() -> CallOutcome {
+        CallOutcome::Response(json(r#"{"content":[]}"#))
+    }
+
+    fn denied() -> CallOutcome {
+        CallOutcome::NotDispatched(body(
+            ErrorCode::AuthorizationDenied,
+            "tool not authorized",
+            None,
+        ))
+    }
+
+    fn failure(ran: Ran) -> (ErrorCode, String) {
+        let error = value(ran).unwrap_err();
+        (error.code, error.message)
+    }
+
+    fn limit_of(ran: Ran) -> Limit {
+        let error = value(ran).unwrap_err();
+        assert_eq!(error.code, ErrorCode::ResourceLimitExceeded, "{error:?}");
+        error.limit.expect("limit")
     }
 
     #[test]
@@ -524,46 +1100,61 @@ mod tests {
 
     #[test]
     fn unserializable_results_and_uncaught_exceptions_are_runtime_errors() {
-        assert_eq!(code_of(eval("10n")), ErrorCode::RuntimeError);
-        assert_eq!(
-            code_of(eval("throw new TypeError('x')")),
-            ErrorCode::RuntimeError
-        );
-        assert_eq!(code_of(eval("throw 1")), ErrorCode::RuntimeError);
-        assert_eq!(code_of(eval("(")), ErrorCode::RuntimeError);
+        for code in ["10n", "throw new TypeError('x')", "throw 1", "(", "x = 1"] {
+            assert_eq!(code_of(eval(code)), ErrorCode::RuntimeError, "{code}");
+        }
+    }
+
+    /// S1: global async eval. A completion value that is a Promise is waited for like the script itself.
+    #[test]
+    fn top_level_await_works_and_there_is_no_top_level_return() {
+        for code in [
+            "const a = await 1; a + 1",
+            "Promise.resolve(2)",
+            "(async () => 2)()",
+            "await (async () => Promise.resolve(2))()",
+        ] {
+            assert_eq!(eval(code), Ok(json("2")), "{code}");
+        }
+        assert_eq!(code_of(eval("return 1")), ErrorCode::RuntimeError);
+        let mut fake = Fake::echo();
+        let ran = go("tools.call('mock', 'echo', {a: 1})", &mut fake);
+        assert_eq!(value(ran), Ok(json(r#"{"a":1}"#)));
+    }
+
+    #[test]
+    fn call_search_and_describe_return_promises_and_result_stays_synchronous() {
+        let code = "[tools.call('s', 't', {}), tools.search('q'), tools.describe('s', 't'), tools.result([])].map(p => p instanceof Promise)";
+        let ran = go(code, &mut answering(empty_result()));
+        assert_eq!(value(ran), Ok(json("[true,true,true,false]")));
     }
 
     /// m2-run-code spec R5: the result object holds exactly the fields present, `_meta` included.
     #[test]
     fn tool_call_sends_a_plain_object_and_returns_the_result_fields() {
         let text = r#"{"content":[{"type":"text","text":"t"}],"structuredContent":{"a":1},"_meta":{"m":1}}"#;
-        let (calls, call) = recorder(CallOutcome::Response(json(text)));
-        let value = run("tools.call('mock', 'echo', {a: 1})", call, Instant::now());
-        assert_eq!(value, Ok(json(text)));
+        let mut fake = answering(CallOutcome::Response(json(text)));
+        let ran = go("await tools.call('mock', 'echo', {a: 1})", &mut fake);
+        assert_eq!(value(ran), Ok(json(text)));
         assert_eq!(
-            *calls.borrow(),
+            *fake.calls.borrow(),
             [("mock".to_owned(), "echo".to_owned(), json(r#"{"a":1}"#))]
         );
     }
 
     #[test]
-    fn non_object_arguments_throw_invalid_request_without_a_tool_call() {
-        let probe = "[1, [], 'x', null, () => 1, new Map(), new Date(0), Object.create({}), new (class C {})(), new Number(1), new Proxy({}, {getPrototypeOf() { throw 1; }}), new Proxy({a: 1}, {})].map(a => { try { tools.call('mock', 'echo', a); return 'sent'; } catch (e) { return e.name + ':' + e.code; } })";
+    fn non_object_arguments_reject_with_invalid_request_without_a_tool_call() {
+        let probe = "await Promise.all([1, [], 'x', null, () => 1, new Map(), new Date(0), Object.create({}), new (class C {})(), new Number(1), new Proxy({}, {getPrototypeOf() { throw 1; }}), new Proxy({a: 1}, {})].map(a => tools.call('mock', 'echo', a).then(() => 'sent', e => e.name + ':' + e.code)))";
         let expected = Json::Array(vec![text("ToolCallError:InvalidRequest"); 12]);
-        assert_eq!(run(probe, no_call(), Instant::now()), Ok(expected));
+        assert_eq!(eval(probe), Ok(expected));
     }
 
     /// 리뷰 공백: revoked Proxy는 prototype 조회가 던지고 rquickjs가 panic하므로 ToolCall 전에 거부한다
     /// (`is_proxy` 검사가 보호한다).
     #[test]
     fn a_revoked_proxy_argument_is_refused_without_a_tool_call() {
-        let (calls, call) = recorder(CallOutcome::Response(json(r#"{"content":[]}"#)));
-        let probe = "const r = Proxy.revocable({}, {}); r.revoke(); try { tools.call('mock', 'echo', r.proxy); 'sent' } catch (e) { e.name + ':' + e.code }";
-        assert_eq!(
-            run(probe, call, Instant::now()),
-            Ok(text("ToolCallError:InvalidRequest"))
-        );
-        assert!(calls.borrow().is_empty());
+        let probe = "const r = Proxy.revocable({}, {}); r.revoke(); try { await tools.call('mock', 'echo', r.proxy); 'sent' } catch (e) { e.name + ':' + e.code }";
+        assert_eq!(eval(probe), Ok(text("ToolCallError:InvalidRequest")));
     }
 
     /// 리뷰 공백: 일반 객체 안의 Proxy나 던지는 getter는 직렬화에서 던진다. panic 없이 그 예외가 그대로 JS로 올라가
@@ -574,54 +1165,37 @@ mod tests {
             "{a: new Proxy({}, {ownKeys() { throw new RangeError('boom'); }})}",
             "{get a() { throw new RangeError('boom'); }}",
         ] {
-            let (calls, call) = recorder(CallOutcome::Response(json(r#"{"content":[]}"#)));
             let caught = format!(
-                "try {{ tools.call('mock', 'echo', {args}); 'sent' }} catch (e) {{ e.name + ':' + e.message }}"
+                "try {{ await tools.call('mock', 'echo', {args}); 'sent' }} catch (e) {{ e.name + ':' + e.message }}"
+            );
+            assert_eq!(eval(&caught), Ok(text("RangeError:boom")), "{args}");
+            let ran = go(
+                &format!("tools.call('mock', 'echo', {args}); 1"),
+                &mut Fake::echo(),
             );
             assert_eq!(
-                run(&caught, call, Instant::now()),
-                Ok(text("RangeError:boom")),
+                failure(ran),
+                (ErrorCode::RuntimeError, "RangeError: boom".to_owned()),
                 "{args}"
             );
-            let (uncaught_calls, call) = recorder(CallOutcome::Response(json(r#"{"content":[]}"#)));
-            let error = run(
-                &format!("tools.call('mock', 'echo', {args})"),
-                call,
-                Instant::now(),
-            )
-            .unwrap_err();
-            assert_eq!(
-                (error.code, error.message.as_str()),
-                (ErrorCode::RuntimeError, "RangeError: boom"),
-                "{args}"
-            );
-            assert!(calls.borrow().is_empty() && uncaught_calls.borrow().is_empty());
         }
     }
 
     /// prototype이 null인 객체도 일반 객체이고, 스크립트가 전역 Object를 바꿔도 판정은 그대로다.
     #[test]
     fn null_prototype_objects_pass_and_a_replaced_global_object_changes_nothing() {
-        let (calls, call) = recorder(CallOutcome::Response(json(r#"{"content":[]}"#)));
-        let probe = "const o = Object.create(null); o.a = 1; tools.call('mock', 'echo', o); globalThis.Object = function () {}; tools.call('mock', 'echo', {b: 2}); 0";
-        assert_eq!(
-            run(probe, call, Instant::now()),
-            Ok(Json::Number("0".into()))
-        );
-        let sent: Vec<Json> = calls.borrow().iter().map(|c| c.2.clone()).collect();
+        let mut fake = answering(empty_result());
+        let probe = "const o = Object.create(null); o.a = 1; await tools.call('mock', 'echo', o); globalThis.Object = function () {}; await tools.call('mock', 'echo', {b: 2}); 0";
+        assert_eq!(value(go(probe, &mut fake)), Ok(json("0")));
+        let sent: Vec<Json> = fake.calls.borrow().iter().map(|c| c.2.clone()).collect();
         assert_eq!(sent, [json(r#"{"a":1}"#), json(r#"{"b":2}"#)]);
     }
 
     #[test]
-    fn refused_and_failed_calls_throw_tool_call_errors() {
-        let denied = ErrorBody {
-            code: ErrorCode::AuthorizationDenied,
-            stage: Stage::Running,
-            message: "tool not authorized".to_owned(),
-            limit: None,
-        };
+    fn refused_and_failed_calls_reject_with_tool_call_errors() {
+        let denied = body(ErrorCode::AuthorizationDenied, "tool not authorized", None);
         let probe =
-            "try { tools.call('mock', 'x', {}); 'sent' } catch (e) { e.name + ':' + e.code }";
+            "try { await tools.call('mock', 'x', {}); 'sent' } catch (e) { e.name + ':' + e.code }";
         for (outcome, want) in [
             (
                 CallOutcome::NotDispatched(denied.clone()),
@@ -640,8 +1214,8 @@ mod tests {
                 "ToolCallError:RpcError",
             ),
         ] {
-            let (_, call) = recorder(outcome);
-            assert_eq!(run(probe, call, Instant::now()), Ok(text(want)));
+            let ran = go(probe, &mut answering(outcome));
+            assert_eq!(value(ran), Ok(text(want)));
         }
     }
 
@@ -657,7 +1231,7 @@ mod tests {
     /// m2-run-code spec R5 error table: name, status, code and detail per outcome, plus limit and observed with a limit.
     #[test]
     fn thrown_errors_follow_the_r5_table() {
-        let probe = "try { tools.call('s', 't', {}); 'sent' } catch (e) { const own = ['name', 'message', 'status', 'code', 'detail'].every((k) => Object.prototype.hasOwnProperty.call(e, k)); [e instanceof Error && own, e.name, e.status, e.code, e.detail, e.limit, e.observed] }";
+        let probe = "try { await tools.call('s', 't', {}); 'sent' } catch (e) { const own = ['name', 'message', 'status', 'code', 'detail'].every((k) => Object.prototype.hasOwnProperty.call(e, k)); [e instanceof Error && own, e.name, e.status, e.code, e.detail, e.limit, e.observed] }";
         let sends = Limit {
             kind: LimitKind::DownstreamSends,
             observed: 33,
@@ -700,15 +1274,15 @@ mod tests {
                 r#"[true,"ToolCallOutcomeUnknown","outcome_unknown","Timeout",{"stage":"Running","message":"late"},null,null]"#,
             ),
         ] {
-            let (_, call) = recorder(outcome);
-            assert_eq!(run(probe, call, Instant::now()), Ok(json(want)), "{want}");
+            let ran = go(probe, &mut answering(outcome));
+            assert_eq!(value(ran), Ok(json(want)), "{want}");
         }
     }
 
     /// A null structuredContent stays null and an absent one stays absent; an isError result is returned, not thrown.
     #[test]
     fn results_keep_null_and_absent_fields_apart() {
-        let probe = "const r = tools.call('s', 't', {}); [r, 'structuredContent' in r]";
+        let probe = "const r = await tools.call('s', 't', {}); [r, 'structuredContent' in r]";
         for (result, present) in [
             (
                 r#"{"content":[],"structuredContent":null,"isError":true}"#,
@@ -716,9 +1290,8 @@ mod tests {
             ),
             (r#"{"content":[]}"#, "false"),
         ] {
-            let (_, call) = recorder(CallOutcome::Response(json(result)));
-            let want = json(&format!("[{result},{present}]"));
-            assert_eq!(run(probe, call, Instant::now()), Ok(want));
+            let ran = go(probe, &mut answering(CallOutcome::Response(json(result))));
+            assert_eq!(value(ran), Ok(json(&format!("[{result},{present}]"))));
         }
     }
 
@@ -726,9 +1299,9 @@ mod tests {
     /// only when it is not undefined, and the explicit call is identical.
     #[test]
     fn search_and_describe_are_aliases_of_the_reserved_calls() {
-        let (calls, call) = recorder(CallOutcome::Response(json(r#"{"content":[]}"#)));
+        let mut fake = answering(empty_result());
         let probe = "tools.search('echo'); tools.search('echo', undefined); tools.search('echo', '20'); tools.describe('synth', 'echo'); tools.call('__codemode__', 'search_tools', {query: 'echo'}); 0";
-        assert_eq!(run(probe, call, Instant::now()), Ok(json("0")));
+        assert_eq!(value(go(probe, &mut fake)), Ok(json("0")));
         let search = |args: &str| {
             (
                 "__codemode__".to_owned(),
@@ -737,7 +1310,7 @@ mod tests {
             )
         };
         assert_eq!(
-            *calls.borrow(),
+            *fake.calls.borrow(),
             [
                 search(r#"{"query":"echo"}"#),
                 search(r#"{"query":"echo"}"#),
@@ -750,6 +1323,384 @@ mod tests {
                 search(r#"{"query":"echo"}"#),
             ]
         );
+    }
+
+    /// S1: what a job calls goes out after what the script called before the queue was empty; a script that fails
+    /// before it first waits has sent nothing.
+    #[test]
+    fn calls_are_sent_in_call_order_once_the_job_queue_is_empty() {
+        let mut fake = answering(empty_result());
+        let code = "tools.call('s', 'a', {}); Promise.resolve().then(() => tools.call('s', 'c', {})); tools.call('s', 'b', {}); 0";
+        assert_eq!(value(go(code, &mut fake)), Ok(json("0")));
+        assert_eq!(fake.tools(), ["a", "b", "c"]);
+        for code in [
+            "tools.call('s', 't', {}); throw new Error('x')",
+            "tools.call('s', 't', {}); null.x; await 0",
+        ] {
+            let mut fake = Fake::echo();
+            assert_eq!(failure(go(code, &mut fake)).0, ErrorCode::RuntimeError);
+            assert!(fake.calls.borrow().is_empty(), "{code}");
+        }
+    }
+
+    #[test]
+    fn replies_settle_their_own_calls_in_any_order() {
+        let mut fake = Fake::echo();
+        fake.newest_first = true;
+        let code =
+            "(await Promise.all([1, 2, 3].map(n => tools.call('s', 't', {n})))).map(r => r.n)";
+        assert_eq!(value(go(code, &mut fake)), Ok(json("[1,2,3]")));
+        assert_eq!(fake.log.borrow()[3..], ["reply 2", "reply 1", "reply 0"]);
+    }
+
+    /// S2: eight calls are open at once; the ninth goes when one of them has its result.
+    #[test]
+    fn a_ninth_call_waits_until_one_of_the_eight_has_its_result() {
+        let mut fake = Fake::echo();
+        let code = "(await Promise.all(Array.from({length: 10}, (_, n) => tools.call('s', 't', {n})))).length";
+        assert_eq!(value(go(code, &mut fake)), Ok(json("10")));
+        let mut want: Vec<String> = (0..8).map(|n| format!("send {n}")).collect();
+        want.extend(["reply 0", "send 8", "reply 1", "send 9"].map(String::from));
+        assert_eq!(fake.log.borrow()[..12], want);
+    }
+
+    /// S2: the 129th call is refused at the call and ends the run; what was only queued is never sent.
+    #[test]
+    fn the_129th_call_ends_the_run_and_sends_nothing_queued() {
+        let many = "for (let i = 0; i < 1000; i++) tools.call('s', 't', {});";
+        for code in [
+            many.to_owned(),
+            format!("try {{ {many} }} catch (e) {{}} 'on'"),
+            format!("try {{ {many} }} catch (e) {{}} await tools.wait(1); 'on'"),
+        ] {
+            let mut fake = Fake::echo();
+            let limit = limit_of(go(&code, &mut fake));
+            assert_eq!((limit.kind, limit.observed), (LimitKind::ToolCalls, 129));
+            assert!(fake.calls.borrow().is_empty(), "{code}");
+        }
+        let mut fake = Fake::echo();
+        let code = "for (let i = 0; i < 129; i++) await tools.call('s', 't', {});";
+        assert_eq!(limit_of(go(code, &mut fake)).kind, LimitKind::ToolCalls);
+        assert_eq!(fake.calls.borrow().len(), 128);
+    }
+
+    /// m2-run-code spec R5: a ToolCall over 1 MiB is refused in the Worker with `argument_bytes`; nothing is sent or
+    /// charged, and the script sees the limit detail.
+    #[test]
+    fn oversize_tool_call_is_refused_with_argument_bytes() {
+        let code = "try { await tools.call('mock', 'echo', {a: 'x'.repeat(1 << 20)}); 'sent' } catch (e) { [e.name, e.status, e.code, e.limit, e.observed > 1048576] }";
+        let want =
+            r#"["ToolCallError","not_dispatched","ResourceLimitExceeded","argument_bytes",true]"#;
+        assert_eq!(eval(code), Ok(json(want)));
+    }
+
+    /// S2: the frames of queued and sent calls together stay under the run's output cap; the call that would pass it
+    /// is refused at the call, so the channel's own cap is never reached.
+    #[test]
+    fn queued_calls_count_against_the_run_output_limit() {
+        let mut fake = answering(empty_result());
+        let code = "const a = 'x'.repeat(100 * 1024); const r = await Promise.allSettled(Array.from({length: 12}, () => tools.call('s', 't', {a}))); [r.filter(x => x.status === 'fulfilled').length, r[10].reason.limit, r[10].reason.status, r[10].reason.observed > 1048576 - 8192]";
+        let want = r#"[10,"argument_bytes","not_dispatched",true]"#;
+        assert_eq!(value(go(code, &mut fake)), Ok(json(want)));
+        // Ten frames: the ninth and tenth waited in the queue while the eleventh was refused.
+        assert_eq!(fake.calls.borrow().len(), 10);
+    }
+
+    /// S1: old code that reads a result without `await` fails loudly.
+    #[test]
+    fn reading_a_result_without_await_is_a_type_error() {
+        let want = text("TypeError:tools.call returns a Promise; use await");
+        for read in [
+            "tools.call('s', 't', {}).content",
+            "tools.call('s', 't', {}).structuredContent",
+            "tools.call('s', 't', {}).isError",
+            "tools.search('q').content",
+            "tools.describe('s', 't').structuredContent",
+            "JSON.stringify(tools.call('s', 't', {}))",
+        ] {
+            let code = format!("try {{ {read}; 'read' }} catch (e) {{ e.name + ':' + e.message }}");
+            let ran = go(&code, &mut answering(empty_result()));
+            assert_eq!(value(ran), Ok(want.clone()), "{read}");
+        }
+        let ran = go("({p: tools.search('q')})", &mut answering(empty_result()));
+        assert_eq!(
+            failure(ran),
+            (
+                ErrorCode::RuntimeError,
+                "TypeError: tools.call returns a Promise; use await".to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn wait_resolves_undefined_after_its_time_and_sends_nothing() {
+        let mut fake = Fake::echo();
+        let begun = Instant::now();
+        let code = "const order = []; const v = await tools.wait(0); await Promise.all([tools.wait(60).then(() => order.push('b')), tools.wait(10).then(() => order.push('a'))]); [v === undefined, order]";
+        assert_eq!(value(go(code, &mut fake)), Ok(json(r#"[true,["a","b"]]"#)));
+        assert!(begun.elapsed() >= Duration::from_millis(60));
+        assert!(fake.calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn wait_takes_an_integer_in_range_and_at_most_four_pending() {
+        for bad in ["-1", "1.5", "3600001", "'1'", "", "NaN", "1n", "null"] {
+            let code = format!("try {{ tools.wait({bad}); 'waits' }} catch (e) {{ e.name }}");
+            assert_eq!(eval(&code), Ok(text("RangeError")), "{bad}");
+        }
+        let code = "const w = [1, 1, 1, 1].map(ms => tools.wait(ms)); let fifth = 'taken'; try { tools.wait(1) } catch (e) { fifth = e.name } await Promise.all(w); await tools.wait(0); fifth";
+        assert_eq!(eval(code), Ok(text("RangeError")));
+        // The longest wait is taken: only the Cancel ends it.
+        let ran = go("await tools.wait(3600000)", &mut Fake::echo());
+        assert!(ran.end.is_none() && ran.reusable, "{ran:?}");
+    }
+
+    /// S1 "End of a run" 1: calls and waits go on after the top-level Promise has resolved.
+    #[test]
+    fn a_run_ends_only_after_every_call_and_wait() {
+        let mut fake = answering(empty_result());
+        let code =
+            "tools.call('s', 'a', {}); tools.wait(20).then(() => tools.call('s', 'b', {})); 7";
+        assert_eq!(value(go(code, &mut fake)), Ok(json("7")));
+        assert_eq!(fake.tools(), ["a", "b"]);
+        assert_eq!(fake.log.borrow().len(), 4);
+    }
+
+    /// S1 "End of a run" 2: a failed write is never silent.
+    #[test]
+    fn a_rejection_nothing_handled_fails_the_run_with_the_first_reason() {
+        let failed = |message: &str| (ErrorCode::RuntimeError, message.to_owned());
+        for code in [
+            "tools.call('s', 't', {}); 1",
+            "await tools.wait(1); tools.call('s', 't', {}); 1",
+        ] {
+            let ran = go(code, &mut answering(denied()));
+            assert_eq!(failure(ran), failed("ToolCallError: tool not authorized"));
+        }
+        let code = "Promise.reject(new Error('one')); Promise.reject(new Error('two')); 1";
+        let ran = go(code, &mut Fake::echo());
+        assert_eq!(failure(ran), failed("Error: one"));
+        // A handler added later, even after a wait, takes it back.
+        for code in [
+            "const p = Promise.reject(new Error('x')); await 0; p.catch(() => {}); 1",
+            "const p = tools.call('s', 't', {}); await tools.wait(10); try { await p } catch (e) {} 1",
+        ] {
+            let ran = go(code, &mut answering(denied()));
+            assert_eq!(value(ran), Ok(json("1")), "{code}");
+        }
+    }
+
+    /// S1 "Script error".
+    #[test]
+    fn a_script_error_drops_the_unsent_waits_for_the_sent_and_runs_nothing_more() {
+        let mut fake = answering(empty_result());
+        fake.replies_first = false;
+        let code = "const a = tools.call('s', 'sent', {}); await tools.wait(0); a.then(() => tools.call('s', 'after', {})); tools.call('s', 'queued', {}); tools.wait(3600000); throw new Error('boom')";
+        assert_eq!(
+            failure(go(code, &mut fake)),
+            (ErrorCode::RuntimeError, "Error: boom".to_owned())
+        );
+        assert_eq!(fake.tools(), ["sent"]);
+        assert_eq!(*fake.log.borrow(), ["send 0", "reply 0"]);
+    }
+
+    #[test]
+    fn a_promise_nothing_can_settle_fails_the_run() {
+        let message = "the script waits for a Promise that nothing can settle";
+        for code in ["await new Promise(() => {})", "new Promise(() => {})"] {
+            let ran = go(code, &mut Fake::echo());
+            assert_eq!(failure(ran), (ErrorCode::RuntimeError, message.to_owned()));
+        }
+    }
+
+    /// S1 "End of a run" 3.
+    #[test]
+    fn a_call_or_wait_made_during_serialization_is_not_sent() {
+        let mut fake = Fake::echo();
+        let code = "({toJSON() { tools.call('s', 'late', {}); tools.wait(3600000); return 1; }})";
+        assert_eq!(value(go(code, &mut fake)), Ok(json("1")));
+        assert!(fake.calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn cancel_ends_a_computing_and_a_waiting_script() {
+        let mut silent = Fake::new(|_| None);
+        let ran = go("await tools.call('s', 't', {})", &mut silent);
+        assert!(ran.end.is_none() && ran.reusable, "{ran:?}");
+        let setup = setup(NONE, under_the_ceiling());
+        let cancel = setup.cancel.clone();
+        let stop = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            cancel.store(true, Ordering::Relaxed);
+        });
+        let code = "for (;;) { try { for (;;) {} } catch (e) {} }";
+        let ran = super::run(code, &mut Fake::echo(), setup);
+        assert!(ran.end.is_none() && ran.reusable, "{ran:?}");
+        stop.join().unwrap();
+    }
+
+    /// S8: the own time is the thread's CPU time, so a slow tool costs the script none of it.
+    #[test]
+    fn waiting_does_not_count_as_own_time() {
+        let mut fake = answering(empty_result());
+        fake.delay = Duration::from_millis(600);
+        let code = "await tools.call('s', 't', {}); await tools.wait(600); let n = 0; for (let i = 0; i < 20000; i++) n += i; n";
+        let left = all_but(Duration::from_millis(400));
+        let ran = super::run(code, &mut fake, setup(left, under_the_ceiling()));
+        assert_eq!(value(ran), Ok(json("199990000")));
+    }
+
+    /// S1: an engine limit ends the run at once, in a job and with calls still open; a script cannot catch it.
+    #[test]
+    fn own_time_over_the_limit_ends_the_run_wherever_the_script_is() {
+        for code in [
+            "for (;;) {}",
+            "await null; for (;;) {}",
+            "(async () => { for (;;) {} })().catch(() => {}); 'on'",
+            "Promise.resolve().then(() => { for (;;) {} }).catch(() => {}); await tools.wait(1); 'on'",
+            "for (;;) { try { for (;;) {} } catch (e) {} }",
+            "tools.call('s', 't', {}); await tools.wait(0); for (;;) {}",
+        ] {
+            let mut fake = answering(empty_result());
+            fake.replies_first = false;
+            let left = all_but(Duration::from_millis(200));
+            let ran = super::run(code, &mut fake, setup(left, under_the_ceiling()));
+            assert!(ran.reusable);
+            let limit = limit_of(ran);
+            assert_eq!(limit.kind, LimitKind::JsTime, "{code}");
+            assert!(
+                (limits::JS_TIME_MS..limits::JS_TIME_MS + 2_000).contains(&limit.observed),
+                "{limit:?}"
+            );
+            assert!(!fake.log.borrow().contains(&"reply 0".to_owned()), "{code}");
+        }
+    }
+
+    /// S8: many small objects stop at the mark, the script cannot catch it, and the Worker takes no new script.
+    #[test]
+    fn many_small_objects_stop_at_the_mark_and_cannot_be_caught() {
+        let grow = "const a = []; for (;;) a.push(new Array(64).fill(a.length));";
+        for code in [
+            grow.to_owned(),
+            format!("try {{ {grow} }} catch (e) {{}} 'caught'"),
+            format!("(async () => {{ {grow} }})().catch(() => {{}}); 'on'"),
+        ] {
+            let ran = go(&code, &mut Fake::echo());
+            assert!(!ran.reusable);
+            let limit = limit_of(ran);
+            assert_eq!(limit.kind, LimitKind::JsHeap, "{code}");
+            assert!(
+                limit.observed > limits::JS_HEAP as u64
+                    && limit.observed <= limits::JS_HEAP_CEILING as u64,
+                "{limit:?}"
+            );
+        }
+    }
+
+    /// S8: an array grows by half, and the step over the mark stays under the ceiling, alone and beside other bytes.
+    /// Eight at a time: the same steps, and a debug engine reaches the mark well inside `js_time`.
+    #[test]
+    fn an_array_that_grows_by_half_at_the_mark_is_stopped_by_it() {
+        for beside in [0, 24, 48] {
+            let code = format!(
+                "const pad = new ArrayBuffer({beside} << 20); const a = []; for (;;) a.push(0, 0, 0, 0, 0, 0, 0, 0);"
+            );
+            let ran = go(&code, &mut Fake::echo());
+            assert!(!ran.reusable);
+            assert_eq!(limit_of(ran).kind, LimitKind::JsHeap, "{beside}");
+        }
+    }
+
+    /// One built-in asks no interrupt: a script that passed the mark in it and ended still fails.
+    #[test]
+    fn a_script_that_ends_past_the_mark_still_fails() {
+        let ran = go("'x'.repeat(80 << 20).length", &mut Fake::echo());
+        assert_eq!(limit_of(ran).kind, LimitKind::JsHeap);
+        assert_eq!(
+            eval("new ArrayBuffer(48 << 20).byteLength"),
+            Ok(json("50331648"))
+        );
+    }
+
+    /// S8: over the ceiling the allocator does not return; its thread stays parked. Returns what `over` was told.
+    fn over_the_ceiling(code: &str) -> usize {
+        let (told, asked) = mpsc::channel();
+        let code = code.to_owned();
+        thread::spawn(move || {
+            let over = told.clone();
+            let over = Box::new(move |asked| over.send(Some(asked)).unwrap());
+            let _ = super::run(&code, &mut Fake::echo(), setup(NONE, over));
+            let _ = told.send(None);
+        });
+        let first = asked.recv_timeout(Duration::from_secs(60)).unwrap();
+        assert!(asked.recv_timeout(Duration::from_millis(100)).is_err());
+        first.expect("the script went on past the ceiling")
+    }
+
+    #[test]
+    fn one_request_or_a_fast_loop_past_the_ceiling_never_returns() {
+        for code in [
+            "try { 'x'.repeat(100 << 20) } catch (e) {} 'caught'",
+            "new ArrayBuffer(1 << 30)",
+            include_str!("../../codemode-cli/tests/fixtures/run-code/memory.js"),
+        ] {
+            assert!(over_the_ceiling(code) > limits::JS_HEAP_CEILING, "{code}");
+        }
+    }
+
+    /// A measurement for the owner, not a check: the engine heap of the script `tests/measure.rs` runs for R, to be
+    /// taken from that test's process peak. `cargo test --release -p codemode-worker engine_heap -- --ignored
+    /// --nocapture`, alone.
+    #[test]
+    #[ignore = "measurement"]
+    fn engine_heap_of_a_full_bridge_and_result() {
+        let room = limits::MAX_FRAME as usize - 16 * 1024;
+        let list = |item: &str| {
+            let items = vec![item; room / (item.len() + 1)].join(",");
+            format!(r#"{{"content":[],"structuredContent":[{items}]}}"#)
+        };
+        let text = format!(
+            r#"{{"content":[],"structuredContent":"{}"}}"#,
+            "x".repeat(room)
+        );
+        let echo = "(await tools.call('s', 't', {})).structuredContent";
+        for (shape, code, reply) in [
+            ("numbers", echo, list("0")),
+            ("objects", echo, list("{}")),
+            ("string", echo, text),
+            (
+                "numbers as call arguments",
+                "await tools.call('s', 't', {a: new Array(516000).fill(0)}); 1",
+                r#"{"content":[]}"#.to_owned(),
+            ),
+        ] {
+            crate::heap::PEAK.store(0, Ordering::Relaxed);
+            let ran = go(code, &mut answering(CallOutcome::Response(json(&reply))));
+            assert!(matches!(ran.end, Some(Ok(_))), "{shape}");
+            let peak = crate::heap::PEAK.load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0);
+            println!("engine heap peak, {shape}: {peak:.2} MiB");
+        }
+    }
+
+    /// S5: a caught panic is an engine error, so the Worker takes no new script.
+    #[test]
+    fn a_panic_ends_the_run_and_the_worker_takes_nothing_new() {
+        struct Broken;
+        impl Link for Broken {
+            fn send(&mut self, _: u32, _: Call) {
+                panic!("broken link");
+            }
+            fn next(&mut self, _: Option<Instant>) -> Option<Incoming> {
+                None
+            }
+        }
+        let ran = super::run(
+            "tools.call('s', 't', {})",
+            &mut Broken,
+            setup(NONE, under_the_ceiling()),
+        );
+        assert!(!ran.reusable);
+        assert_eq!(code_of(value(ran)), ErrorCode::RuntimeError);
     }
 
     /// m2-run-code spec R5: only the frozen object tools.result made becomes output content, with its structured
@@ -765,7 +1716,7 @@ mod tests {
             ("tools.result([{type: 'text', text: 'a'}])", "null"),
             ("tools.result([{type: 'text', text: 'a'}], null)", "null"),
         ] {
-            let output = super::run(code, no_call(), Instant::now()).unwrap();
+            let output = go(code, &mut Fake::echo()).end.unwrap().unwrap();
             assert_eq!(output.value, json(value), "{code}");
             assert_eq!(output.content, [json(block)], "{code}");
         }
@@ -790,11 +1741,11 @@ mod tests {
             eval("[tools.result([{type: 'text', text: 'a'}])]"),
             Ok(json(&format!("[{shaped}]")))
         );
-        let (_, call) = recorder(CallOutcome::Response(json(shaped)));
-        assert_eq!(
-            run("tools.call('s', 't', {})", call, Instant::now()),
-            Ok(json(shaped))
+        let ran = go(
+            "tools.call('s', 't', {})",
+            &mut answering(CallOutcome::Response(json(shaped))),
         );
+        assert_eq!(value(ran), Ok(json(shaped)));
     }
 
     /// Review F3: serialization that reenters tools.result keeps the completion value ordinary JSON, with no panic and
@@ -802,7 +1753,7 @@ mod tests {
     #[test]
     fn serialization_reentering_tools_result_stays_json() {
         let code = "({toJSON() { tools.result([{type: 'text', text: 'a'}]); return {k: 1}; }})";
-        let output = super::run(code, no_call(), Instant::now()).unwrap();
+        let output = go(code, &mut Fake::echo()).end.unwrap().unwrap();
         assert_eq!(output.value, json(r#"{"k":1}"#));
         assert!(output.content.is_empty());
     }
@@ -829,7 +1780,8 @@ mod tests {
     #[test]
     fn relay_fixtures_reach_their_expected_values() {
         let gateway = || {
-            |s: &str, t: &str, a: Json| -> CallOutcome {
+            |call: &Call| -> CallOutcome {
+                let (s, t, a) = (&*call.server_id, &*call.tool_id, call.arguments.clone());
                 let denied = || {
                     CallOutcome::NotDispatched(body(
                         ErrorCode::AuthorizationDenied,
@@ -877,7 +1829,10 @@ mod tests {
                 env!("CARGO_MANIFEST_DIR")
             );
             let code = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
-            super::run(&code, gateway(), Instant::now())
+            let answer = gateway();
+            go(&code, &mut Fake::new(move |call| Some(answer(call))))
+                .end
+                .expect("cancelled")
         };
         let value = |name: &str| fixture(name).map(|o| (o.value, o.content.len()));
         assert_eq!(
@@ -920,8 +1875,9 @@ mod tests {
     #[test]
     fn run_code_fixtures_reach_their_expected_codes() {
         let broker = || {
-            |s: &str, t: &str, a: Json| match (s, t) {
+            |call: &Call| match (&*call.server_id, &*call.tool_id) {
                 ("mock", "echo") => {
+                    let a = call.arguments.clone();
                     let echoed = Json::String(String::from_utf8(a.to_bytes().unwrap()).unwrap());
                     let block = Json::Object(vec![
                         ("type".to_owned(), text("text")),
@@ -940,7 +1896,16 @@ mod tests {
                 }),
             }
         };
-        let fixture = |code: &str| run(code, broker(), started_ago(Duration::from_millis(300)));
+        let fixture = |code: &str| {
+            let answer = broker();
+            let mut fake = Fake::new(move |call| Some(answer(call)));
+            let used = all_but(Duration::from_millis(1_000));
+            value(super::run(
+                code,
+                &mut fake,
+                setup(used, under_the_ceiling()),
+            ))
+        };
         let echo = fixture(include_str!(
             "../../codemode-cli/tests/fixtures/run-code/echo.js"
         ));
@@ -966,10 +1931,6 @@ mod tests {
         );
         for (code, want) in [
             (
-                include_str!("../../codemode-cli/tests/fixtures/run-code/memory.js"),
-                ErrorCode::ResourceLimitExceeded,
-            ),
-            (
                 include_str!("../../codemode-cli/tests/fixtures/run-code/cpu.js"),
                 ErrorCode::ResourceLimitExceeded,
             ),
@@ -993,100 +1954,12 @@ mod tests {
             assert_eq!(code_of(eval(forged)), ErrorCode::RuntimeError, "{forged}");
         }
     }
-
-    type Clock = Rc<dyn Fn() -> Instant>;
-
-    /// A clock that runs ahead of the real one by the simulated bridge waits, and a call that "waits" `wait` per call.
-    fn slow_calls(
-        wait: Duration,
-        outcome: CallOutcome,
-    ) -> (Clock, impl FnMut(&str, &str, Json) -> CallOutcome + 'static) {
-        let skew = Rc::new(Cell::new(Duration::ZERO));
-        let seen = skew.clone();
-        let clock: Rc<dyn Fn() -> Instant> = Rc::new(move || Instant::now() + skew.get());
-        let call = move |_: &str, _: &str, _: Json| {
-            seen.set(seen.get() + wait);
-            outcome.clone()
-        };
-        (clock, call)
-    }
-
-    const WORK: &str = "let n = 0; for (let i = 0; i < 300000; i++) n += i; n";
-
-    /// The engine time is the run's own time: bridge waits (call, search, describe; success or a caught tool error)
-    /// are deducted, and a wait longer than the limit does not end the script.
-    #[test]
-    fn bridge_waits_do_not_count_as_engine_time() {
-        let ok = CallOutcome::Response(json(r#"{"content":[]}"#));
-        let denied = CallOutcome::NotDispatched(body(ErrorCode::AuthorizationDenied, "no", None));
-        let probes = [
-            format!("tools.call('s', 't', {{}}); {WORK}"),
-            format!(
-                "tools.search('q'); tools.describe('s', 't'); tools.call('s', 't', {{}}); {WORK}"
-            ),
-            format!("try {{ tools.call('s', 't', {{}}) }} catch (e) {{}} {WORK}"),
-        ];
-        for (probe, outcome) in probes.iter().zip([ok.clone(), ok, denied]) {
-            let (clock, call) = slow_calls(Duration::from_secs(6), outcome);
-            let result = run_with(probe, call, Instant::now(), clock);
-            assert!(result.is_ok(), "{probe}: {result:?}");
-        }
-    }
-
-    /// Waits mixed with work: only the script's own time counts, so own time over the limit in total still ends
-    /// the run, whatever the waits were.
-    #[test]
-    fn own_time_over_the_limit_ends_the_run_despite_waits() {
-        let ok = CallOutcome::Response(json(r#"{"content":[]}"#));
-        let (clock, call) = slow_calls(Duration::from_secs(6), ok);
-        // 3.8 s of own time are already spent when the first wait starts.
-        let started = started_ago(Duration::from_millis(200));
-        let probe = "tools.call('s', 't', {}); tools.search('q'); for (;;) {}";
-        let error = run_with(probe, call, started, clock).unwrap_err();
-        assert_eq!(error.code, ErrorCode::ResourceLimitExceeded);
-        let limit = error.limit.unwrap();
-        assert_eq!(limit.kind, LimitKind::JsTime);
-        // The 12 s of waits are not in the observed value.
-        assert!(
-            (limits::JS_TIME_MS..limits::JS_TIME_MS + 2_000).contains(&limit.observed),
-            "{limit:?}"
-        );
-    }
-
-    /// m2-run-code spec R4: the heap limit reports the bytes still allocated (a lower bound) and the time limit the
-    /// milliseconds at the interrupt.
-    #[test]
-    fn memory_and_time_limits_are_resource_limits() {
-        let heap =
-            eval("const a = []; for (;;) a.push(new Array(4096).fill(a.length));").unwrap_err();
-        assert_eq!(heap.code, ErrorCode::ResourceLimitExceeded);
-        let limit = heap.limit.unwrap();
-        assert_eq!(limit.kind, LimitKind::JsHeap);
-        assert!(
-            limit.observed > 0 && limit.observed <= limits::JS_HEAP as u64,
-            "{limit:?}"
-        );
-        let started = started_ago(Duration::from_millis(200));
-        let cpu = run("for (;;) {}", no_call(), started).unwrap_err();
-        assert_eq!(cpu.code, ErrorCode::ResourceLimitExceeded);
-        let limit = cpu.limit.unwrap();
-        assert_eq!(limit.kind, LimitKind::JsTime);
-        assert!(limit.observed >= limits::JS_TIME_MS, "{limit:?}");
-        // 엔진 interrupt는 잡을 수 없다.
-        let started = started_ago(Duration::from_millis(200));
-        let caught = run(
-            "for (;;) { try { for (;;) {} } catch (e) {} }",
-            no_call(),
-            started,
-        );
-        assert_eq!(code_of(caught), ErrorCode::ResourceLimitExceeded);
-    }
 }
 
 /// spec §6 경계 fixture(C-20, 이름 필터 `js::edge`). 결과 코드는 하나로 고정이고 시험 프로세스가 살아 있어야 한다.
 #[cfg(test)]
 mod edge {
-    use super::tests::{code_of, eval, no_call, run, started_ago};
+    use super::tests::{all_but, code_of, eval, eval_after};
     use super::*;
 
     #[test]
@@ -1115,15 +1988,15 @@ mod edge {
     #[test]
     fn huge_allocation_is_a_resource_limit() {
         assert_eq!(
-            code_of(eval("'x'.repeat(1 << 27)")),
+            code_of(eval("'x'.repeat(80 << 20)")),
             ErrorCode::ResourceLimitExceeded
         );
     }
 
     #[test]
     fn catastrophic_regex_is_interrupted() {
-        let started = started_ago(Duration::from_millis(300));
-        let regex = run("/^(a+)+$/.test('a'.repeat(40) + 'b')", no_call(), started);
+        let used = all_but(Duration::from_millis(300));
+        let regex = eval_after("/^(a+)+$/.test('a'.repeat(40) + 'b')", used);
         assert_eq!(code_of(regex), ErrorCode::ResourceLimitExceeded);
     }
 
@@ -1219,9 +2092,6 @@ mod generated {
         "unescape",
     ];
 
-    const PROMISE_TEXT: &str =
-        "TypeError: the completion value is a Promise; await and Promise jobs are not supported";
-
     fn text_of(code: &str) -> String {
         match eval(code) {
             Ok(Json::String(ref s)) => s.clone(),
@@ -1241,19 +2111,13 @@ mod generated {
         );
     }
 
+    /// No module loader exists, so a module name cannot be resolved or read.
     #[test]
     fn dynamic_import_fails() {
-        for code in ["import('x')", "(async () => 1)()", "Promise.resolve(1)"] {
-            let error = eval(code).unwrap_err();
-            assert_eq!(error.code, ErrorCode::RuntimeError, "{code}");
-            assert_eq!(error.message, PROMISE_TEXT, "{code}");
-        }
-        // No module loader exists, so a module name cannot be resolved or read.
+        assert_eq!(code_of(eval("import('x')")), ErrorCode::RuntimeError);
         assert_eq!(
-            text_of(
-                "let r = 'none'; try { import('x').catch(() => {}); } catch (e) { r = e.name; } r"
-            ),
-            "none"
+            text_of("let r = 'none'; await import('x').catch(e => { r = e.name; }); r"),
+            "ReferenceError"
         );
     }
 
@@ -1316,8 +2180,8 @@ mod generated {
             caught("null.x"),
             caught("eval('(')"),
             caught("function f() { f(); } f()"),
-            eval("Promise.resolve(1)").unwrap_err().message,
-            eval("'x'.repeat(1 << 27)").unwrap_err().message,
+            eval("await new Promise(() => {})").unwrap_err().message,
+            eval("'x'.repeat(80 << 20)").unwrap_err().message,
         ];
         for text in texts {
             let drive = text.as_bytes().windows(3).any(|w| {
@@ -1335,12 +2199,12 @@ mod generated {
     }
 
     #[test]
-    fn promise_callbacks_do_not_run() {
+    fn promise_callbacks_run_before_the_result() {
         assert_eq!(
             eval(
-                "globalThis.ran = 0; Promise.resolve().then(() => { globalThis.ran = 1; }); globalThis.ran"
+                "globalThis.ran = 0; await Promise.resolve().then(() => { globalThis.ran = 1; }); globalThis.ran"
             ),
-            Ok(Json::Number("0".to_owned()))
+            Ok(Json::Number("1".to_owned()))
         );
     }
 }

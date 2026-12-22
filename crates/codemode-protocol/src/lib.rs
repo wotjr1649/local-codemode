@@ -288,11 +288,15 @@ pub mod limits {
     pub const MAX_ASCII_ID: usize = 64;
     pub const MAX_MCP_ID: usize = 128;
     pub const MAX_ERROR_MESSAGE: usize = 1024;
-    /// P0 javascript 엔진 상한(run-code-slice spec §3): heap은 엔진 메모리 한도, stack은 엔진 stack 한도,
-    /// 시간은 Worker가 Start를 받은 때부터 공유 native bridge 대기를 뺀 엔진 interrupt 한도다. 실행 wall time 20초(Host deadline)보다 짧다.
+    /// The Worker's own limits of one script (long-parallel-runs spec S8). Past `JS_HEAP` bytes the next engine
+    /// interrupt ends the script and its Worker takes no new one; a request past `JS_HEAP_CEILING` ends its Worker.
     pub const JS_HEAP: usize = 64 * 1024 * 1024;
+    pub const JS_HEAP_CEILING: usize = 96 * 1024 * 1024;
     pub const JS_STACK: usize = 256 * 1024;
+    /// CPU time of the script's thread: the engine interrupt ends it, and at `JS_WATCH_MS` the Worker's watch reports a
+    /// script that did not react.
     pub const JS_TIME_MS: u64 = 4_000;
+    pub const JS_WATCH_MS: u64 = 6_000;
 }
 
 /// spec §7의 닫힌 오류 목록.

@@ -210,6 +210,8 @@ struct Fake {
     cancels: Vec<Vec<u8>>,
     /// Cancel·정지 순서 시작의 순서.
     events: Vec<&'static str>,
+    /// The order of closing the input and supervising the exit.
+    waits: Vec<&'static str>,
     /// Cancel 뒤 Worker가 스스로 끝나기까지 걸리는 시간. None이면 Cancel에 응답하지 않는다.
     cancel_exit: Option<Duration>,
     /// Worker가 유예 안에 스스로 끝났다.
@@ -353,6 +355,7 @@ impl Fake {
             write_cost: Duration::ZERO,
             origin: None,
             output_limit: None,
+            waits: Vec::new(),
             cause_at_run: None,
             cause_slot: Rc::default(),
         }
@@ -454,7 +457,11 @@ impl Backend for Fake {
         true
     }
     fn supervise(&mut self, _: &mut u32) -> RunOutcome {
+        self.waits.push("supervise");
         self.run_path()
+    }
+    fn close_input(&mut self, _: &mut u32, _: Duration) {
+        self.waits.push("close-input");
     }
     fn write(&mut self, _: &mut u32, frame: &[u8]) -> bool {
         self.written.push(frame.to_vec());
@@ -2071,6 +2078,7 @@ struct Bridged {
     written: Vec<Vec<u8>>,
     cancels: Vec<Vec<u8>>,
     dispatched: Vec<String>,
+    waits: Vec<&'static str>,
 }
 
 /// P0 수명주기를 run_bridged로 돌린다. 생성한 Worker는 늘 회수한다.
@@ -2110,6 +2118,7 @@ fn bridged_on(
         written: b.written.clone(),
         cancels: b.cancels.clone(),
         dispatched: Vec::new(),
+        waits: b.waits.clone(),
     }
 }
 
@@ -2123,6 +2132,34 @@ fn tool_result_of(frame: &[u8]) -> (u32, codemode_protocol::CallOutcome) {
 
 fn states(result: &codemode_protocol::ExecutionResult) -> Vec<(u32, codemode_protocol::CallState)> {
     result.calls.iter().map(|c| (c.call_id, c.state)).collect()
+}
+
+/// long-parallel-runs spec S7: a Worker that ran a script ends when its input closes, so a bridged run closes it after
+/// `Closed` and only then supervises the exit.
+#[test]
+fn a_bridged_run_closes_the_input_before_it_waits_for_the_exit() {
+    let o = bridged(Fake::healthy(), vec![(0, result_message())], None);
+    assert_eq!(o.waits, ["close-input", "supervise"]);
+}
+
+/// long-parallel-runs spec S8: at the heap ceiling the Worker ends right after its Error, with no `Closed`; a bridged
+/// run keeps that `js_heap` answer.
+#[test]
+fn a_bridged_run_keeps_js_heap_when_the_worker_ends_without_closed() {
+    let limit = Limit {
+        kind: LimitKind::JsHeap,
+        observed: 97 << 20,
+    };
+    let error = codemode_protocol::ErrorBody {
+        code: ErrorCode::ResourceLimitExceeded,
+        stage: Stage::Running,
+        message: "engine memory limit exceeded".to_owned(),
+        limit: Some(limit),
+    };
+    let o = bridged(Fake::healthy(), vec![(0, Message::Error(error))], None);
+    assert_eq!(o.result, Ok(RunOutcome::Finished));
+    assert_eq!(o.finished.status, codemode_protocol::RunStatus::Failed);
+    assert_eq!(o.finished.error.and_then(|e| e.limit), Some(limit));
 }
 
 /// run-code-slice spec §4·§5: 허용된 호출은 mark_dispatched 뒤 dispatch되어 ToolResult로 답하고, 거부된 호출은

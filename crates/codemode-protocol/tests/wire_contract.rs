@@ -290,6 +290,62 @@ fn every_message_kind_round_trips() {
     assert!(wire(rpc(Some(Json::Null))).contains(r#""data":null"#));
 }
 
+/// `decode` moves each free-form value out of the parsed frame: what it returns is what was encoded, key order, number
+/// text and `null` included.
+#[test]
+fn a_decoded_frame_holds_the_values_it_was_encoded_from() {
+    let nested = |text: &str| parse(text.as_bytes()).unwrap();
+    let value = nested(r#"{"z":[1.50,-0,1e400,null,{"body":"b","output":[]}],"a":{}}"#);
+    let block = nested(r#"{"type":"text","text":"t","_meta":{"k":[2]}}"#);
+    let result = nested(
+        r#"{"content":[{"type":"text","text":"t"}],"structuredContent":[{"value":1}],"_meta":{"m":null}}"#,
+    );
+    let start = |payload| Message::Start {
+        profile: ProfileId::P0,
+        payload,
+    };
+    let reply = |outcome| Message::ToolResult {
+        call_id: 7,
+        outcome,
+    };
+    let host = [
+        start(Payload::Javascript {
+            code: "1".into(),
+            input: value.clone(),
+        }),
+        start(Payload::NativeFixture {
+            fixture_id: "smoke".into(),
+            input: value.clone(),
+        }),
+        reply(CallOutcome::Response(result)),
+        reply(CallOutcome::RpcError {
+            code: -32000,
+            message: "m".into(),
+            data: Some(value.clone()),
+        }),
+    ];
+    let from_worker = [
+        Message::ToolCall {
+            call_id: 7,
+            server_id: "srv".into(),
+            tool_id: "read".into(),
+            arguments: value.clone(),
+        },
+        Message::Result {
+            output: Output {
+                value,
+                content: vec![block.clone(), block],
+            },
+        },
+    ];
+    for (side, messages) in [(Side::Host, &host[..]), (Side::Worker, &from_worker[..])] {
+        for message in messages {
+            let env = worker(3, message.clone());
+            assert_eq!(decode(&encode(&env, side).unwrap(), side).unwrap(), env);
+        }
+    }
+}
+
 fn envelope_json(seq: &str, kind: &str, body: &str) -> String {
     let key = match kind {
         "Hello" => "worker_id",

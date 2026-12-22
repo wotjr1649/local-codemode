@@ -1369,11 +1369,13 @@ impl Backend for WindowsBackend {
     /// 정지했으면 그 종료는 자체 종료가 아니다.
     fn cancel(&mut self, p: &mut WindowsWorker, frame: &[u8], grace: Duration) -> Option<bool> {
         let wire = wire_bytes(frame)?;
-        p.input.as_ref()?.send(wire).ok()?;
-        p.cancelled_at = Some(Instant::now());
-        Some(self_exited(p.first_stop, || {
-            control::wait(raw(&p.worker), grace).unwrap_or(false)
-        }))
+        let bridged = p.bridged.load(Ordering::SeqCst);
+        pass_cancel(&mut p.input, bridged, wire, || {
+            p.cancelled_at = Some(Instant::now());
+            self_exited(p.first_stop, || {
+                control::wait(raw(&p.worker), grace).unwrap_or(false)
+            })
+        })
     }
 
     /// spec §6 정지 순서와 자원 회수 판정. 실행 디렉터리의 ACE는 harness가 그 디렉터리를 지우기 전인 여기서 본다.
@@ -1458,6 +1460,22 @@ fn open_input(p: &mut WindowsWorker) -> Option<mpsc::Sender<Vec<u8>>> {
         }
     });
     Some(tx)
+}
+
+/// Writes the one Cancel, then waits for the Worker's own exit; None when it could not be written. A Worker that ran a
+/// script (`bridged`) leaves only when its input closes, so that happens in between (long-parallel-runs spec S7).
+fn pass_cancel(
+    input: &mut Option<mpsc::Sender<Vec<u8>>>,
+    bridged: bool,
+    cancel: Vec<u8>,
+    wait: impl FnOnce() -> bool,
+) -> Option<bool> {
+    input.as_ref()?.send(cancel).ok()?;
+    if bridged {
+        // The writer thread still writes what it was given, then drops stdin.
+        *input = None;
+    }
+    Some(wait())
 }
 
 /// Cancel 유예 안 자체 종료 여부. 감독이 이미 정지 순서의 Worker 정지를 했으면(first_stop) 그 종료는 Host가 한
@@ -2969,6 +2987,26 @@ mod tests {
         let err = out.read(&mut got).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         assert!(violated.get().is_none());
+    }
+
+    /// long-parallel-runs spec S7: a Worker that ran a script leaves only when its input closes, so a cancelled bridged
+    /// run closes it after the Cancel and before the grace wait. A fixture Worker's input stays open.
+    #[test]
+    fn a_cancelled_bridged_run_closes_the_input_before_the_grace_wait() {
+        for bridged in [true, false] {
+            let (tx, rx) = mpsc::channel();
+            let mut input = Some(tx);
+            let exited = pass_cancel(&mut input, bridged, b"cancel".to_vec(), || {
+                assert_eq!(rx.try_recv(), Ok(b"cancel".to_vec()));
+                let then = match bridged {
+                    true => mpsc::TryRecvError::Disconnected,
+                    false => mpsc::TryRecvError::Empty,
+                };
+                assert_eq!(rx.try_recv(), Err(then), "bridged {bridged}");
+                true
+            });
+            assert_eq!(exited, Some(true));
+        }
     }
 
     const UNIDENTIFIED_RUN: &str = "0123456789abcdef0123456789abcdef";

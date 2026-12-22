@@ -26,7 +26,7 @@ pub const MAX_REQUEST: usize = 1024 * 1024;
 /// Why a core takes no new script (S5).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ClosingReason {
-    /// An engine error or an unclassified error.
+    /// An engine error, an unclassified error or a script stopped at its memory mark.
     Engine,
     /// A script did not react.
     Unresponsive,
