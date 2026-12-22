@@ -1,10 +1,14 @@
 //! S2 plugin files: the marketplace file, the plugin manifest, the one MCP entry, the one hook and the shape of
-//! `release.json`. Read with serde_json only; nothing is downloaded. The entry is also run once against a test root
-//! with a stand-in executable from this test build (never the real `LOCALAPPDATA`).
+//! `release.json`. Read with serde_json only; nothing is downloaded. The entry is also run against a test root (never
+//! the real `LOCALAPPDATA`) with a stand-in: an executable of this test build, or a copy of the system's `findstr.exe`
+//! where standard input and output are checked.
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -22,8 +26,10 @@ fn read(path: &Path) -> Value {
 }
 
 /// The exact `args` string of install-layout S2: it reads `bin\current`, runs only `codemode-gateway.exe` of the version
-/// directory that names (its directory first on `PATH`) and exits 9009 when the pointer or the file is missing.
-const ENTRY: &str = r"set NoDefaultCurrentDirectoryInExePath=1& set CM_V=& set /p CM_V=<!LOCALAPPDATA!\local-codemode\bin\current& if not defined CM_V (exit /b 9009) else if exist !LOCALAPPDATA!\local-codemode\bin\!CM_V!\codemode-gateway.exe (set PATH=!LOCALAPPDATA!\local-codemode\bin\!CM_V!;!PATH!& set CM_V=& codemode-gateway.exe serve) else (exit /b 9009)";
+/// directory that names (its directory first on `PATH`) and exits 9009 when the pointer or the file is missing. While
+/// there is no pointer at all it first looks for one 25 times, so that the first session of an installing plugin
+/// connects.
+const ENTRY: &str = r"set NoDefaultCurrentDirectoryInExePath=1& (for /l %i in (1,1,25) do @if not exist !LOCALAPPDATA!\local-codemode\bin\current !SystemRoot!\System32\ping.exe -n 2 127.0.0.1 >nul)& set CM_V=& set /p CM_V=<!LOCALAPPDATA!\local-codemode\bin\current& if not defined CM_V (exit /b 9009) else if exist !LOCALAPPDATA!\local-codemode\bin\!CM_V!\codemode-gateway.exe (set PATH=!LOCALAPPDATA!\local-codemode\bin\!CM_V!;!PATH!& set CM_V=& codemode-gateway.exe serve) else (exit /b 9009)";
 
 fn files_of(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in fs::read_dir(dir).unwrap() {
@@ -271,13 +277,35 @@ impl EntryRoot {
         fs::copy(synth, self.bin().join(version).join("codemode-gateway.exe")).unwrap();
     }
 
+    /// A stand-in that shows what reaches the started program: `findstr.exe` takes the entry's argument `serve` as its
+    /// pattern and writes every line of its standard input that holds it, unchanged, to its standard output.
+    fn install_echo(&self, version: &str) {
+        let findstr =
+            Path::new(&std::env::var_os("SystemRoot").unwrap()).join(r"System32\findstr.exe");
+        fs::create_dir_all(self.bin().join(version)).unwrap();
+        fs::copy(
+            findstr,
+            self.bin().join(version).join("codemode-gateway.exe"),
+        )
+        .unwrap();
+    }
+
     fn point_at(&self, text: &str) {
         fs::write(self.bin().join("current"), text).unwrap();
     }
 
-    /// Runs the entry as the Host does (`cmd.exe /d /v:on /c ENTRY`) from a directory that holds a decoy
-    /// `codemode-gateway.exe`; returns the exit code and stderr.
+    /// Runs the entry and returns the exit code and stderr.
     fn run(&self) -> (Option<i32>, String) {
+        let out = self.run_with(b"");
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    }
+
+    /// Runs the entry as the Host does (`cmd.exe /d /v:on /c ENTRY`) from a directory that holds a decoy
+    /// `codemode-gateway.exe`, with `input` written to its standard input at once.
+    fn run_with(&self, input: &[u8]) -> Output {
         let cwd = self.root.join("cwd");
         fs::create_dir_all(&cwd).unwrap();
         fs::copy(
@@ -285,17 +313,24 @@ impl EntryRoot {
             cwd.join("codemode-gateway.exe"),
         )
         .unwrap();
-        let out = Command::new("cmd.exe")
+        let mut child = Command::new("cmd.exe")
             .args(["/d", "/v:on", "/c", ENTRY])
             .env("LOCALAPPDATA", &self.local)
             .current_dir(&cwd)
-            .stdin(Stdio::null())
-            .output()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .unwrap();
-        (
-            out.status.code(),
-            String::from_utf8_lossy(&out.stderr).into_owned(),
-        )
+        let mut stdin = child.stdin.take().unwrap();
+        let input = input.to_vec();
+        // An entry that starts nothing never reads, so a failed write is not the finding.
+        let writer = thread::spawn(move || {
+            let _ = stdin.write_all(&input);
+        });
+        let out = child.wait_with_output().unwrap();
+        writer.join().unwrap();
+        out
     }
 }
 
@@ -323,9 +358,7 @@ fn the_entry_runs_the_pointed_version_under_a_spaced_localappdata() {
 #[test]
 fn the_entry_exits_9009_without_a_usable_pointer() {
     let root = EntryRoot::new("no-pointer");
-    // No pointer file, even with a version directory.
     root.install_stand_in("0.3.0");
-    assert_eq!(root.run().0, Some(9009));
     // An empty pointer, a pointer naming no directory, and a directory without the Gateway.
     root.point_at("");
     assert_eq!(root.run().0, Some(9009));
@@ -344,6 +377,63 @@ fn the_entry_exits_9009_without_a_usable_pointer() {
     assert_eq!(root.run().0, Some(9009));
     root.point_at("codemode-gateway.exe");
     assert_eq!(root.run().0, Some(9009));
+}
+
+/// More than a pipe buffer of lines, as the Host's first messages arrive.
+fn messages() -> Vec<u8> {
+    (0..600)
+        .flat_map(|n| format!("{{\"id\":{n},\"method\":\"serve\"}}\n").into_bytes())
+        .collect()
+}
+
+#[test]
+fn the_entry_starts_at_once_and_passes_standard_input_and_output_through() {
+    let root = EntryRoot::new("streams");
+    root.install_echo("0.3.0");
+    root.point_at("0.3.0");
+    let begun = Instant::now();
+    let out = root.run_with(&messages());
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(out.stdout, messages());
+    // The full wait takes about 26 s.
+    assert!(
+        begun.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        begun.elapsed()
+    );
+}
+
+#[test]
+fn the_entry_waits_for_a_first_install_to_finish() {
+    let root = EntryRoot::new("installing");
+    root.install_echo("0.3.0");
+    let bin = root.bin();
+    // As the installer does: the pointer appears whole.
+    let installer = thread::spawn(move || {
+        thread::sleep(Duration::from_secs(2));
+        fs::write(bin.join("current.new"), "0.3.0").unwrap();
+        fs::rename(bin.join("current.new"), bin.join("current")).unwrap();
+    });
+    let out = root.run_with(&messages());
+    installer.join().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(out.stdout, messages());
+}
+
+#[test]
+fn the_entry_gives_up_with_9009_when_no_pointer_ever_appears() {
+    let root = EntryRoot::new("never");
+    // Even with a version directory.
+    root.install_stand_in("0.3.0");
+    let begun = Instant::now();
+    let out = root.run_with(&messages());
+    assert_eq!(out.status.code(), Some(9009), "{out:?}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+    assert!(
+        begun.elapsed() >= Duration::from_secs(20),
+        "{:?}",
+        begun.elapsed()
+    );
 }
 
 /// No plugin file holds a drive path or a user name.

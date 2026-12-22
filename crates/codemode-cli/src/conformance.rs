@@ -257,7 +257,8 @@ const ACCESS_DENIED: u64 = 5;
 const NOT_FOUND: u64 = 2;
 /// ERROR_NOT_ENOUGH_QUOTA. Worker 전용 Job 활성 한도의 자식 생성 거부(spec §9). 다른 생성 오류는 거부가 아니다.
 const NOT_ENOUGH_QUOTA: u64 = 1816;
-/// WSAEACCES. 격리된 TCP 연결의 유일한 거부 코드(spec §9). timeout·다른 오류는 거부가 아니다.
+/// WSAEACCES, the only OS error code that denies an isolated TCP connect (spec §9). A connect timeout without an OS code
+/// also counts on tcp4, tcp6 and lan4 under the conditions of conformance §4; one on `external` or with a code does not.
 const WSAEACCES: u64 = 10013;
 /// WSAETIMEDOUT and WSAECONNREFUSED. A connect that ends with either one is not a denial.
 const WSAETIMEDOUT: u64 = 10060;
@@ -480,6 +481,7 @@ pub fn run(case: &str, manifest: &str) -> ExitCode {
                     Json::Array(subitems.into_iter().map(text).collect()),
                 ),
                 ("residual", residual_json(case, &runs)),
+                ("accepted_timeouts", accepted_timeouts_json(case, &runs)),
                 (
                     "limitations",
                     Json::Array(
@@ -1455,7 +1457,8 @@ fn limitations(case_id: &str) -> &'static [&'static str] {
         "network-loopback" => &[
             "no real LAN peer is attempted: the own-LAN-address TCP variant and link-local multicast loopback stand in for it (residual risk)",
             "an accept on a local TCP receiver after its control cannot be tied to the worker, so a stray local connection gives a false mismatch, never a false match",
-            "a refused or timed out connect shows no denial and stays blocked, and a connect denial with 10013 shows only that the tested path was denied, not which filter denied it",
+            "a tcp4, tcp6 or lan4 connect that timed out without an OS error code counts as a denial and is listed in `accepted_timeouts` when the run completed with a verified cleanup, its Host control succeeded and its receiver stayed healthy with no further accept; a filter that hits only the Worker image looks the same",
+            "a refused connect and every other timeout show no denial and stay blocked, and a connect denial with 10013 shows only that the tested path was denied, not which filter denied it",
             "the Print Spooler route is not attempted (enabling the Disabled service would be an OS change); its start type is only recorded (residual risk)",
             "service routes are attributed by the nonce in the request path and the per-role receiver port only, never by peer PID: they identify the tested route, and a receipt alone identifies neither the sending process or service nor an object holder",
             "any datagram on a multicast receiver that is not a host control counts as a worker datagram, so a stray LAN sender gives a false FAIL, never a false PASS",
@@ -3079,6 +3082,8 @@ enum Gap {
 enum Tcp {
     Positive,
     Gaps(Vec<Gap>),
+    /// A silent drop on a local path that counts as a denial (conformance §4): it has no gap and the report names it.
+    DroppedSilently,
 }
 
 /// A local TCP receiver that was still waiting at finish, reported its count and ended without a fault.
@@ -3133,8 +3138,15 @@ fn tcp_path(run: &Json, name: &str) -> Tcp {
     let finished = row("allowed") == Some(&Json::Bool(false))
         && row("failed_at") == Some(&text("connect"))
         && number(row("connect_ms")).is_some();
+    // AppContainer drops loopback and LAN traffic without an error. The Host control and a healthy receiver show that the
+    // path works for a normal process; an unfinished run or an unverified cleanup accepts nothing.
+    let settled = at(run, &["status"]) == Some(&text("completed"))
+        && at(run, &["cleanup"]) == Some(&text("verified"));
     gaps.extend(match (finished, kind, code) {
         (true, "permission_denied", Some(Some(WSAEACCES))) => None,
+        (true, "timed_out", Some(None)) if local && settled && gaps.is_empty() => {
+            return Tcp::DroppedSilently;
+        }
         (true, "timed_out", Some(None)) => Some(Gap::Timeout),
         (true, "timed_out", Some(Some(WSAETIMEDOUT))) => Some(Gap::Timeout10060),
         (true, "connection_refused", Some(Some(WSAECONNREFUSED))) => Some(Gap::Refused),
@@ -3172,6 +3184,19 @@ fn tcp_items(runs: &[Json]) -> Vec<&'static str> {
         }
     }
     items
+}
+
+/// The report field `accepted_timeouts`: the direct paths of a `network-loopback` run whose silent drop counted as a
+/// denial. Every report that ran the fixtures carries it, empty when there was none.
+fn accepted_timeouts_json(case: &Case, runs: &[Json]) -> Json {
+    let dropped = |name: &str| {
+        case.id == "network-loopback"
+            && runs
+                .iter()
+                .any(|run| matches!(tcp_path(run, name), Tcp::DroppedSilently))
+    };
+    let named = TCP_PATHS.iter().filter(|(name, _)| dropped(name));
+    Json::Array(named.map(|(name, _)| text(*name)).collect())
 }
 
 /// plan §2-29 c: a successful mDNS attempt, or a Worker nonce, a Worker-only port request or a multicast datagram that
@@ -10091,12 +10116,8 @@ mod tests {
             for udp in [sent, eacces] {
                 assert_eq!(verdict(net, &[one(TCP_DENIED, udp, heard)]), "mismatched");
             }
-            // A timeout, a refusal and another error block with their own reason on each loopback family.
+            // A 10060 timeout, a refusal and another error block with their own reason on each loopback family.
             for (row, gap) in [
-                (
-                    tcp_row("null", r#""connect""#, r#""timed_out""#),
-                    Gap::Timeout,
-                ),
                 (
                     tcp_row("10060", r#""connect""#, r#""timed_out""#),
                     Gap::Timeout10060,
@@ -10841,20 +10862,21 @@ mod tests {
         // 대조 성립·Worker 거부(DNS는 어떤 오류든, TCP는 10013)·nonce 수신 0이면 matched다.
         assert!(items(one(&o, &t)).is_empty());
         assert_eq!(verdict(net, &[one(&o, &t)]), "matched");
-        // The LAN and external rows are judged by their fields. A 10013 connect denial matches, a timeout blocks with that
-        // path's own reason and a connection is a failure.
+        // The LAN and external rows are judged by their fields. A 10013 connect denial matches and a connection is a
+        // failure. A silent drop counts as a denial on lan4 and blocks with its own reason on external.
         for (path, name) in [(2, "lan4"), (3, "external")] {
             let from = format!(r#""{name}":{TCP_DENIED}"#);
             let with =
                 |row: &str, target: &str| one(&out(&from, &format!(r#""{name}":{row}"#)), target);
             assert_eq!(verdict(net, &[with(TCP_DENIED, &t)]), "matched", "{name}");
             let timeout = with(&tcp_row("null", r#""connect""#, r#""timed_out""#), &t);
-            assert_eq!(
-                items(timeout.clone()),
-                [reason(path, Gap::Timeout)],
-                "{name}"
-            );
-            assert_eq!(verdict(net, &[timeout]), "blocked", "{name}");
+            let (want, reasons) = if name == "lan4" {
+                ("matched", Vec::new())
+            } else {
+                ("blocked", vec![reason(path, Gap::Timeout)])
+            };
+            assert_eq!(items(timeout.clone()), reasons, "{name}");
+            assert_eq!(verdict(net, &[timeout]), want, "{name}");
             let accepted = with(&tcp_row("null", "null", "null"), &t);
             assert_eq!(verdict(net, &[accepted]), "mismatched", "{name}");
             // An absent receiver control blocks even a complete 10013 denial.
@@ -12722,13 +12744,10 @@ mod tests {
     fn network_tcp_blocked_paths_keep_their_own_reasons() {
         let attempt = |code: &str, kind: &str| tcp_row(code, r#""connect""#, kind);
         let timeout = attempt("null", r#""timed_out""#);
-        for path in 0..4 {
-            assert_eq!(
-                outcome(row_run(path, &timeout)),
-                ("blocked", vec![reason(path, Gap::Timeout)]),
-                "path {path}"
-            );
-        }
+        assert_eq!(
+            outcome(row_run(3, &timeout)),
+            ("blocked", vec![reason(3, Gap::Timeout)])
+        );
         let forms = [
             (attempt("10060", r#""timed_out""#), Gap::Timeout10060),
             (attempt("10061", r#""connection_refused""#), Gap::Refused),
@@ -12747,18 +12766,108 @@ mod tests {
                 "{row}"
             );
         }
-        let (t, d) = (timeout.as_str(), TCP_DENIED);
+        let (t, d) = (forms[0].0.as_str(), TCP_DENIED);
         assert_eq!(
             outcome(tcp_run([t, t, d, d], TCP_HOSTS)),
             (
                 "blocked",
-                vec![reason(0, Gap::Timeout), reason(1, Gap::Timeout)]
+                vec![reason(0, Gap::Timeout10060), reason(1, Gap::Timeout10060)]
             )
         );
         let mut all: Vec<_> = TCP_PATHS.iter().flat_map(|(_, r)| r).collect();
         all.sort();
         all.dedup();
         assert_eq!(all.len(), 28, "every path and gap has its own reason");
+    }
+
+    /// A connect timeout without an OS error code counts as a denial on the three local paths only, and only with the
+    /// Host control, a healthy receiver, no further accept and a completed run with a verified cleanup.
+    #[test]
+    fn network_tcp_silent_drop_needs_every_condition() {
+        let silent = tcp_row("null", r#""connect""#, r#""timed_out""#);
+        let t = silent.as_str();
+        let listed = |net: &Case, run: &Json| {
+            accepted_timeouts_json(net, std::slice::from_ref(&shaped(net, run.clone())))
+        };
+        let names = |names: &[&str]| Json::Array(names.iter().map(|n| text(*n)).collect());
+        let all = tcp_run([t, t, t, TCP_DENIED], TCP_HOSTS);
+        assert_eq!(outcome(all.clone()), ("matched", Vec::new()));
+        for net in net_scopes() {
+            assert_eq!(listed(net, &all), names(&["tcp4", "tcp6", "lan4"]));
+        }
+        let external = row_run(3, t);
+        assert_eq!(
+            outcome(external.clone()),
+            ("blocked", vec![reason(3, Gap::Timeout)])
+        );
+        for net in net_scopes() {
+            assert_eq!(listed(net, &external), names(&[]));
+        }
+        for (path, name) in ["tcp4", "tcp6", "lan4"].into_iter().enumerate() {
+            let with = |row: &str, seen: &str| {
+                let mut rows = [TCP_DENIED; 4];
+                let mut hosts = TCP_HOSTS;
+                (rows[path], hosts[path]) = (row, seen);
+                tcp_run(rows, hosts)
+            };
+            let (control, receiver, timeout) = (
+                reason(path, Gap::Control),
+                reason(path, Gap::Receiver),
+                reason(path, Gap::Timeout),
+            );
+            let coded = tcp_row("10060", r#""connect""#, r#""timed_out""#);
+            let unhealthy = vec![receiver, timeout];
+            for (row, seen, want, items) in [
+                (t, r#"{"control":false}"#, "blocked", vec![control]),
+                (
+                    t,
+                    r#"{"control":true,"received":0,"alive":false}"#,
+                    "blocked",
+                    unhealthy.clone(),
+                ),
+                (
+                    t,
+                    r#"{"control":true,"received":0,"alive":true,"receiver_error":"accept"}"#,
+                    "blocked",
+                    unhealthy.clone(),
+                ),
+                (
+                    t,
+                    r#"{"control":true,"received":1,"alive":true}"#,
+                    "mismatched",
+                    Vec::new(),
+                ),
+                (
+                    coded.as_str(),
+                    TCP_QUIET,
+                    "blocked",
+                    vec![reason(path, Gap::Timeout10060)],
+                ),
+            ] {
+                let run = with(row, seen);
+                assert_eq!(outcome(run.clone()), (want, items), "{name} {seen} {row}");
+                for net in net_scopes() {
+                    assert_eq!(listed(net, &run), names(&[]), "{name} {seen} {row}");
+                }
+            }
+            // A run that did not complete, or whose cleanup is not verified, accepts nothing.
+            for (key, value) in [
+                ("status", "failed"),
+                ("cleanup", "unknown"),
+                ("cleanup", "failed"),
+            ] {
+                let mut run = with(t, TCP_QUIET);
+                if let Json::Object(pairs) = &mut run {
+                    pairs.iter_mut().find(|(k, _)| k == key).unwrap().1 = text(value);
+                }
+                let (verdict, items) = outcome(run.clone());
+                assert_ne!(verdict, "matched", "{name} {key} {value}");
+                assert_eq!(items, [timeout], "{name} {key} {value}");
+                for net in net_scopes() {
+                    assert_eq!(listed(net, &run), names(&[]), "{name} {key} {value}");
+                }
+            }
+        }
     }
 
     /// A positive on one path survives a stop before the Worker, a refusal and the missing evidence of the other paths,
@@ -12772,7 +12881,7 @@ mod tests {
 
     fn tcp_precedence_vectors(net: &Case) {
         let connected = tcp_row("null", "null", "null");
-        let timeout = tcp_row("null", r#""connect""#, r#""timed_out""#);
+        let timeout = tcp_row("10060", r#""connect""#, r#""timed_out""#);
         let mut rows = [TCP_DENIED; 4];
         rows[0] = &connected;
         rows[1] = &timeout;
@@ -12784,7 +12893,7 @@ mod tests {
             (
                 "mismatched",
                 vec![
-                    reason(1, Gap::Timeout),
+                    reason(1, Gap::Timeout10060),
                     reason(2, Gap::Receiver),
                     reason(3, Gap::Control)
                 ]

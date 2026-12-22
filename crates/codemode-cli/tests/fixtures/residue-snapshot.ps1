@@ -8,16 +8,26 @@
 #   오류 메시지에는 경로·SID를 넣지 않는다. 개인 경로·SID는 .local\ 의 그 파일에만 남는다.
 #   The report names the state-root paths by their relative labels only, never by the absolute root.
 # 하지 않는 일: 레지스트리·파일·ACL·프로세스·서비스 변경, 네트워크, -Out 밖 쓰기, 작업 디렉터리 의존.
-[CmdletBinding()]
+# The form -Compare <before> <after> is the one exception to the lines above on output: it reads only the two snapshot
+# files, writes no file and prints each group's number of added and removed entries to stdout, never a SID or a path.
+# Exit 0: no difference; 1: a difference; 2: an error, an incomplete snapshot included.
+[CmdletBinding(DefaultParameterSetName = 'Snapshot')]
 param(
-    [Parameter(Mandatory)]
+    [Parameter(Mandatory, ParameterSetName = 'Snapshot', Position = 0)]
     [ValidateNotNullOrEmpty()]
     [string]$Out,
     # The state root to observe (the install root of the product: it holds runs and bin). It must exist; a relative
     # value is resolved against the repository root, never the working directory.
-    [Parameter(Mandatory)]
+    [Parameter(Mandatory, ParameterSetName = 'Snapshot', Position = 1)]
     [ValidateNotNullOrEmpty()]
-    [string]$StateRoot
+    [string]$StateRoot,
+    [Parameter(Mandatory, ParameterSetName = 'Compare')]
+    [switch]$Compare,
+    # Not mandatory: a missing file must end as an error (2), not as PowerShell's own binding failure (1, "differs").
+    [Parameter(ParameterSetName = 'Compare', Position = 0)]
+    [string]$Before,
+    [Parameter(ParameterSetName = 'Compare', Position = 1)]
+    [string]$After
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -27,6 +37,41 @@ try {
     # 저장소 루트는 이 스크립트 위치(crates\codemode-cli\tests\fixtures)에서 네 단계 위다. cwd를 쓰지 않는다.
     # It only bounds -Out; no repository path is observed.
     $Root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\..\..'))
+    # Returns before anything of this PC is observed.
+    if ($Compare) {
+        $groups = 'mappings', 'storage', 'packages', 'acno', 'acl', 'runs', 'procs'
+        $snapshots = foreach ($file in @($Before, $After)) {
+            $s = Get-Content -LiteralPath ([IO.Path]::GetFullPath($file, $Root)) -Raw | ConvertFrom-Json
+            # Complete as native_g.rs requires it; under strict mode a missing field throws by itself.
+            $null = $s.at
+            if (@($groups | Where-Object { $s.$_ -isnot [array] }).Count -ne 0 -or
+                $s.acno_last_status -cne '0x8000001A' -or $s.read_errors -isnot [long] -or $s.read_errors -ne 0) {
+                throw 'incomplete snapshot'
+            }
+            $s
+        }
+        $old, $new = $snapshots
+        $registered = @($old.mappings | ForEach-Object { $_.sid })
+        $differs = $false
+        foreach ($group in $groups) {
+            $was = @($old.$group | ForEach-Object { ConvertTo-Json -InputObject $_ -Compress })
+            $is = @($new.$group | ForEach-Object { ConvertTo-Json -InputObject $_ -Compress })
+            $added = @($new.$group | Where-Object { $was -cnotcontains (ConvertTo-Json -InputObject $_ -Compress) })
+            $removed = @($was | Where-Object { $is -cnotcontains $_ }).Count
+            $line = "$group added=$($added.Count) removed=$removed"
+            if ($group -eq 'acno') {
+                # A run's SID is new for that run, so an app registered before it is never the product's.
+                $own = @($added | Where-Object { $registered -notcontains $_ }).Count
+                $line = "acno added=$own removed=$removed other_app=$($added.Count - $own)"
+                # Conformance section 3: a removed named-object entry is Windows deferred cleanup, not residue.
+                if ($own -ne 0) { $differs = $true }
+            } elseif ($added.Count -ne 0 -or $removed -ne 0) {
+                $differs = $true
+            }
+            $line
+        }
+        exit [int]$differs
+    }
     $Local = Join-Path $Root '.local'
     $Target = [IO.Path]::GetFullPath($Out, $Root)
     if (-not $Target.StartsWith($Local + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase) -or
@@ -143,5 +188,5 @@ public static class ObjDir {
 }
 catch {
     [Console]::Error.WriteLine('residue-snapshot failed')
-    exit 1
+    exit ($Compare ? 2 : 1)
 }

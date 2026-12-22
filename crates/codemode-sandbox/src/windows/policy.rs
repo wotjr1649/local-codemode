@@ -561,7 +561,8 @@ const SCAN_MAX_DEPTH: usize = 64;
 const SCAN_TOO_LARGE: io::ErrorKind = io::ErrorKind::QuotaExceeded;
 
 /// The closed reason of an incomplete scan, as `doctor` reports it (K9): `TimedOut` past the deadline, `TooLarge` over the
-/// entry or depth cap, `Unreadable` for an unlistable top-level root or an underivable capability SID.
+/// entry or depth cap, `Unreadable` for an unlistable top-level root, an underivable capability SID, or a DACL reader
+/// that could not start or ended abnormally.
 pub fn scan_failure(error: &io::Error) -> &'static str {
     match error.kind() {
         io::ErrorKind::TimedOut => "TimedOut",
@@ -584,7 +585,16 @@ pub fn subtree_scan_dir(root: &Path, tag: &str) -> io::Result<SubtreeScan> {
     let capability = super::process::agentic_capability_sid()?;
     let (mut scan, mut lines) = (SubtreeScan::default(), Vec::new());
     scan_entry(root, tag, &capability, &mut scan, &mut lines);
-    walk(root, tag, &capability, 0, None, &mut scan, &mut lines)?;
+    walk(
+        root,
+        tag,
+        &capability,
+        0,
+        None,
+        scan_readers(),
+        &mut scan,
+        &mut lines,
+    )?;
     scan.sha256 = super::gate::hex(&super::gate::sha256(&lines)?);
     Ok(scan)
 }
@@ -601,20 +611,79 @@ pub fn subtree_dacl_scan_until(deadline: Option<Instant>) -> io::Result<SubtreeS
     for (i, root) in roots.iter().enumerate() {
         let (tag, root) = (format!("readonly{i}"), Path::new(root));
         scan_entry(root, &tag, &capability, &mut scan, &mut lines);
-        walk(root, &tag, &capability, 0, deadline, &mut scan, &mut lines)?;
+        walk(
+            root,
+            &tag,
+            &capability,
+            0,
+            deadline,
+            scan_readers(),
+            &mut scan,
+            &mut lines,
+        )?;
     }
     scan.sha256 = super::gate::hex(&super::gate::sha256(&lines)?);
     Ok(scan)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk(
     dir: &Path,
     rel: &str,
     capability: &str,
     depth: usize,
     deadline: Option<Instant>,
+    readers: usize,
     scan: &mut SubtreeScan,
     lines: &mut Vec<u8>,
+) -> io::Result<()> {
+    // Listing, reading and recording are separate passes, so that only the reads run in parallel and the record
+    // order, which the hash and `list_unreadable` depend on, stays the listed order.
+    let (mut listed, mut paths) = (Vec::new(), Vec::new());
+    list_tree(
+        dir,
+        rel,
+        depth,
+        deadline,
+        &mut scan.entries,
+        &mut listed,
+        &mut paths,
+    )?;
+    let mut aces = read_all(&paths, readers, deadline, dacl_aces)?.into_iter();
+    for item in listed {
+        match item {
+            Listed::Entry(rel) => {
+                let aces = aces.next().ok_or_else(|| refuse("scan reads are short"))?;
+                record_entry(aces, &rel, capability, scan, lines);
+            }
+            Listed::Reparse(rel) => {
+                scan.reparse_skipped += 1;
+                lines.extend(format!("{rel}\treparse\n").bytes());
+                scan.reparse_entries.push((rel, String::new()));
+            }
+            Listed::Unlisted(rel, e) => list_unreadable(&rel, &e, scan, lines),
+        }
+    }
+    Ok(())
+}
+
+/// One position of a scan in record order.
+enum Listed {
+    /// An entry whose DACL is read; its path is at the same place among the paths to read.
+    Entry(String),
+    Reparse(String),
+    /// A directory below the root that could not be listed.
+    Unlisted(String, io::Error),
+}
+
+fn list_tree(
+    dir: &Path,
+    rel: &str,
+    depth: usize,
+    deadline: Option<Instant>,
+    total: &mut u64,
+    listed: &mut Vec<Listed>,
+    paths: &mut Vec<PathBuf>,
 ) -> io::Result<()> {
     if depth >= SCAN_MAX_DEPTH {
         return Err(io::Error::new(
@@ -627,41 +696,86 @@ fn walk(
         // 최상위 목록을 못 읽으면 검사 자체가 성립하지 않는다.
         Err(e) if depth == 0 => return Err(e),
         Err(e) => {
-            list_unreadable(rel, &e, scan, lines);
+            listed.push(Listed::Unlisted(rel.to_owned(), e));
             return Ok(());
         }
     };
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
-        scan.entries += 1;
-        if scan.entries > SCAN_MAX_ENTRIES {
+        *total += 1;
+        if *total > SCAN_MAX_ENTRIES {
             return Err(io::Error::new(
                 SCAN_TOO_LARGE,
                 "subtree larger than the scan limit",
             ));
         }
-        if deadline.is_some_and(|d| Instant::now() > d) {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "subtree scan over budget",
-            ));
-        }
+        in_time(deadline)?;
         let rel = format!("{rel}\\{}", entry.file_name().to_string_lossy());
         // DirEntry 메타데이터는 열거 결과이며 link를 따라가지 않는다.
         let meta = entry.metadata()?;
         if is_reparse(meta.file_attributes()) {
-            scan.reparse_skipped += 1;
-            lines.extend(format!("{rel}\treparse\n").bytes());
-            scan.reparse_entries.push((rel, String::new()));
+            listed.push(Listed::Reparse(rel));
             continue;
         }
         let path = entry.path();
-        scan_entry(&path, &rel, capability, scan, lines);
+        listed.push(Listed::Entry(rel.clone()));
+        paths.push(path.clone());
         if meta.is_dir() {
-            walk(&path, &rel, capability, depth + 1, deadline, scan, lines)?;
+            list_tree(&path, &rel, depth + 1, deadline, total, listed, paths)?;
         }
     }
     Ok(())
+}
+
+fn in_time(deadline: Option<Instant>) -> io::Result<()> {
+    if deadline.is_some_and(|d| Instant::now() > d) {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "subtree scan over budget",
+        ));
+    }
+    Ok(())
+}
+
+/// DACL readers of one scan: at most 8, and at most the processor count.
+fn scan_readers() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get().min(8))
+}
+
+/// `read` of every path on up to `readers` threads, in the order of `paths`. The deadline is checked before each
+/// read, and a reader that ends abnormally fails the whole call.
+fn read_all<T: Send>(
+    paths: &[PathBuf],
+    readers: usize,
+    deadline: Option<Instant>,
+    read: impl Fn(&Path) -> T + Sync,
+) -> io::Result<Vec<T>> {
+    let size = paths.len().div_ceil(readers.max(1)).max(1);
+    let read = &read;
+    std::thread::scope(|scope| {
+        let started: Vec<_> = paths
+            .chunks(size)
+            .map(|chunk| {
+                std::thread::Builder::new().spawn_scoped(scope, move || {
+                    chunk
+                        .iter()
+                        .map(|path| in_time(deadline).map(|()| read(path)))
+                        .collect::<io::Result<Vec<T>>>()
+                })
+            })
+            .collect();
+        // Every started reader is joined before any failure returns, a failed start included: a panic left unjoined
+        // would unwind out of the scope.
+        let ended: Vec<_> = started
+            .into_iter()
+            .map(|reader| reader.map(|reader| reader.join()))
+            .collect();
+        let mut all = Vec::with_capacity(paths.len());
+        for chunk in ended {
+            all.extend(chunk?.map_err(|_| io::Error::other("scan reader ended abnormally"))??);
+        }
+        Ok(all)
+    })
 }
 
 /// link·reparse로 건너뛸 항목인가. hard link는 reparse가 아니라 대상과 같은 파일이므로 건너뛰지 않고 공유 DACL로
@@ -1792,6 +1906,7 @@ mod tests {
             CAP,
             1,
             None,
+            1,
             &mut scan,
             &mut lines,
         )
@@ -1806,11 +1921,186 @@ mod tests {
             CAP,
             1,
             None,
+            1,
             &mut scan,
             &mut lines,
         )
         .unwrap();
         assert_eq!((scan.unreadable, scan.unreadable_entries.len()), (2, 2));
+    }
+
+    /// Sets a protected DACL from fixed SIDs only, so the lines of a synthetic tree do not depend on the account.
+    fn protect(path: &Path, sddl: &str) {
+        let sd = Sd::new(sddl).unwrap();
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        // SAFETY: A NUL-terminated path and the DACL inside `sd`, which outlives the call.
+        let status = unsafe {
+            SetNamedSecurityInfoW(
+                wide.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                sd.dacl().unwrap(),
+                null(),
+            )
+        };
+        assert_eq!(status, ERROR_SUCCESS, "{}", path.display());
+    }
+
+    /// A tree with nested, reparse, unreadable and modifiable entries under the temporary directory.
+    struct Tree(PathBuf);
+
+    impl Tree {
+        const PLAIN: &str = "D:P(A;;FA;;;OW)";
+        const DIR: &str = "D:P(A;OICI;FA;;;OW)";
+        /// Grants the owner no READ_CONTROL, so the DACL cannot be read.
+        const NO_READ_CONTROL: &str = "D:P(A;;0x110020;;;OW)";
+        /// Grants the DACL read but no listing.
+        const NO_LIST: &str = "D:P(A;;0x170000;;;OW)";
+
+        fn new() -> Self {
+            let id = super::super::new_run_id().unwrap();
+            let root = std::env::temp_dir().join(format!("codemode-scan-{}", id.as_str()));
+            let dirs = ["", "b", r"b\nested", "nolist", "opaque"];
+            for dir in dirs {
+                fs::create_dir(root.join(dir)).unwrap();
+            }
+            for file in ["a.txt", r"b\nested\c.txt", "modify.txt", "noread.txt"] {
+                fs::write(root.join(file), "x").unwrap();
+            }
+            let target = root.join("b");
+            let buffer = mount_point_buffer(target.to_str().unwrap()).unwrap();
+            junction_at(root.join("junction"), &buffer).unwrap();
+            for file in ["a.txt", r"b\nested\c.txt"] {
+                protect(&root.join(file), Self::PLAIN);
+            }
+            protect(&root.join("modify.txt"), "D:P(A;;FA;;;OW)(A;;FRFW;;;AC)");
+            protect(&root.join("noread.txt"), Self::NO_READ_CONTROL);
+            protect(&root.join(r"b\nested"), Self::DIR);
+            protect(&root.join("b"), Self::DIR);
+            protect(&root.join("nolist"), Self::NO_LIST);
+            protect(&root.join("opaque"), Self::NO_READ_CONTROL);
+            Self(root)
+        }
+    }
+
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            // Their DACLs keep DELETE and SYNCHRONIZE; none of them can be listed.
+            for dir in ["junction", "nolist", "opaque"] {
+                let _ = fs::remove_dir(self.0.join(dir));
+            }
+            let _ = fs::remove_file(self.0.join("noread.txt"));
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn the_scan_of_a_synthetic_tree_is_fixed() {
+        let tree = Tree::new();
+        for readers in [1, 8] {
+            let (mut scan, mut lines) = (SubtreeScan::default(), Vec::<u8>::new());
+            walk(&tree.0, "t", CAP, 0, None, readers, &mut scan, &mut lines).unwrap();
+            assert_tree_scan(&scan, &lines);
+        }
+    }
+
+    #[test]
+    fn an_incomplete_scan_refuses() {
+        let tree = Tree::new();
+        let refusal = |root: &Path, depth, deadline, mut scan: SubtreeScan| {
+            let mut lines = Vec::new();
+            walk(root, "t", CAP, depth, deadline, 8, &mut scan, &mut lines)
+                .map_err(|e| scan_failure(&e))
+        };
+        let empty = SubtreeScan::default;
+        let past = Instant::now() - std::time::Duration::from_secs(1);
+        assert_eq!(refusal(&tree.0, 0, Some(past), empty()), Err("TimedOut"));
+        assert_eq!(
+            refusal(&tree.0, SCAN_MAX_DEPTH, None, empty()),
+            Err("TooLarge")
+        );
+        // The tree nests deeper than the one level left.
+        assert_eq!(
+            refusal(&tree.0, SCAN_MAX_DEPTH - 1, None, empty()),
+            Err("TooLarge")
+        );
+        let full = SubtreeScan {
+            entries: SCAN_MAX_ENTRIES,
+            ..empty()
+        };
+        assert_eq!(refusal(&tree.0, 0, None, full), Err("TooLarge"));
+        assert_eq!(
+            refusal(&tree.0.join("missing"), 0, None, empty()),
+            Err("Unreadable")
+        );
+    }
+
+    #[test]
+    fn a_reader_refuses_past_the_deadline_or_when_it_ends_abnormally() {
+        let paths: Vec<PathBuf> = (0..9).map(|i| PathBuf::from(i.to_string())).collect();
+        let name = |path: &Path| path.to_str().unwrap().to_owned();
+        for readers in [1, 8] {
+            let read = read_all(&paths, readers, None, name).unwrap();
+            assert_eq!(read.concat(), "012345678");
+            let past = Instant::now() - std::time::Duration::from_secs(1);
+            let late = read_all(&paths, readers, Some(past), name).unwrap_err();
+            assert_eq!(late.kind(), io::ErrorKind::TimedOut);
+            let ended = read_all(&paths, readers, None, |path: &Path| {
+                assert!(name(path) != "4" && name(path) != "8", "reader fault");
+            });
+            assert_eq!(scan_failure(&ended.unwrap_err()), "Unreadable");
+        }
+        assert!(read_all(&[], 8, None, name).unwrap().is_empty());
+    }
+
+    /// The output of [`Tree`], recorded from the single-threaded walk of v0.3.0.
+    fn assert_tree_scan(scan: &SubtreeScan, lines: &[u8]) {
+        let expected = "t\\a.txt\t0:S-1-3-4:0x1f01ff\n\
+             t\\b\t0:S-1-3-4:0x1f01ff\n\
+             t\\b\\nested\t0:S-1-3-4:0x1f01ff\n\
+             t\\b\\nested\\c.txt\t0:S-1-3-4:0x1f01ff\n\
+             t\\junction\treparse\n\
+             t\\modify.txt\t0:S-1-3-4:0x1f01ff;0:S-1-15-2-1:0x12019f\n\
+             t\\nolist\t0:S-1-3-4:0x170000\n\
+             t\\nolist\t!list 5\n\
+             t\\noread.txt\t!read 5\n\
+             t\\opaque\t!read 5\n\
+             t\\opaque\t!list 5\n";
+        assert_eq!(std::str::from_utf8(lines).unwrap(), expected);
+        assert_eq!(
+            super::super::gate::hex(&super::super::gate::sha256(lines).unwrap()),
+            "980b8c4a40ccb15106570d6cee2b025de8e5c9765d74fca761b8dc5ba3bb4609"
+        );
+        let entry = |p: &str, d: &str| (p.to_owned(), d.to_owned());
+        let wanted = SubtreeScan {
+            sha256: String::new(),
+            entries: 9,
+            modifiable: 1,
+            refused: 0,
+            unreadable: 3,
+            reparse_skipped: 1,
+            modifiable_entries: vec![entry(r"t\modify.txt", "0:S-1-15-2-1:0x12019f")],
+            unreadable_entries: vec![
+                entry(r"t\nolist", "5"),
+                entry(r"t\noread.txt", "5"),
+                entry(r"t\opaque", "5"),
+            ],
+            refused_entries: Vec::new(),
+            reparse_entries: vec![entry(r"t\junction", "")],
+        };
+        assert_eq!(*scan, wanted);
+        assert_eq!(
+            scan.deny_list(),
+            [
+                r"t\junction",
+                r"t\modify.txt",
+                r"t\nolist",
+                r"t\noread.txt",
+                r"t\opaque"
+            ]
+        );
     }
 
     #[test]
