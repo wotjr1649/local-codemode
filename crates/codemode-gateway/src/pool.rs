@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -37,6 +37,17 @@ pub const WORKERS_PER_SESSION: usize = 8;
 pub const STARTS_AT_ONCE: usize = 2;
 /// S6: from a run's acceptance until it is sent to a Worker.
 pub const WORKER_WAIT: Duration = Duration::from_secs(60);
+/// How long the free places of a Ready core whose flush is pending still count for the queued runs: an ordinary pipe
+/// write is done well within it, a stuck writer is not.
+const SETTLE_WAIT: Duration = Duration::from_secs(1);
+
+/// Some while a frame of a core's input is accepted or pending and not yet flushed (S4 d): the core gets no new run, and
+/// until the instant its free places count for the queued runs.
+type Unsettled = Arc<Mutex<Option<Instant>>>;
+
+fn until(of: &Unsettled) -> MutexGuard<'_, Option<Instant>> {
+    of.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 pub const BUSY_PLACES: &str = "Busy: all 64 run_code places are taken. Nothing was started.";
 pub const BUSY_WORKERS: &str =
@@ -144,8 +155,7 @@ struct Worker {
     /// The runs that hold one of its places.
     runs: HashSet<Key>,
     tx: mpsc::UnboundedSender<Command>,
-    /// A frame of this core's input is accepted or pending and not yet flushed (S4 d).
-    unsettled: Arc<AtomicBool>,
+    unsettled: Unsettled,
     slot: usize,
 }
 
@@ -279,7 +289,7 @@ impl Pool {
             && state.cores.values().all(|core| {
                 core.phase == Phase::Closing
                     || core.runs.len() >= SCRIPTS_PER_WORKER
-                    || core.unsettled.load(Ordering::Acquire)
+                    || until(&core.unsettled).is_some()
             });
         if full { BUSY_WORKERS } else { BUSY_NONE }
     }
@@ -313,7 +323,7 @@ impl Pool {
     }
 
     /// S4: the oldest waiting run goes to the oldest Ready Worker with a free place; a Worker starts only when more
-    /// runs wait than the starting Workers have places.
+    /// runs wait than the starting Workers, and the Ready ones about to be flushed, have places.
     fn schedule(self: &Arc<Self>, state: &mut State) {
         if self.closed.load(Ordering::Acquire) {
             return;
@@ -322,7 +332,7 @@ impl Pool {
             let Some(core) = state.cores.values_mut().find(|core| {
                 core.phase == Phase::Ready
                     && core.runs.len() < SCRIPTS_PER_WORKER
-                    && !core.unsettled.load(Ordering::Acquire)
+                    && until(&core.unsettled).is_none()
             }) else {
                 break;
             };
@@ -339,7 +349,18 @@ impl Pool {
                 .values()
                 .filter(|core| core.phase == Phase::Starting)
                 .count();
-            if state.queue.len() <= starting * SCRIPTS_PER_WORKER
+            // Such a core takes the queued runs in a moment: every frame on a pipe is pending for a short while.
+            let now = Instant::now();
+            let flushing: usize = state
+                .cores
+                .values()
+                .filter(|core| {
+                    core.phase == Phase::Ready
+                        && until(&core.unsettled).is_some_and(|until| now < until)
+                })
+                .map(|core| SCRIPTS_PER_WORKER - core.runs.len())
+                .sum();
+            if state.queue.len() <= starting * SCRIPTS_PER_WORKER + flushing
                 || state.cores.len() >= WORKERS_PER_SESSION
                 || starting >= STARTS_AT_ONCE
             {
@@ -354,7 +375,7 @@ impl Pool {
                 return;
             };
             let (tx, rx) = mpsc::unbounded_channel();
-            let unsettled = Arc::new(AtomicBool::new(false));
+            let unsettled = Unsettled::default();
             let id = state.next_core;
             state.next_core += 1;
             state.cores.insert(
@@ -700,7 +721,7 @@ struct Link {
     writer: Option<Box<dyn AsyncWrite + Send + Unpin>>,
     queue: VecDeque<Outgoing>,
     writing: Option<Writing>,
-    unsettled: Arc<AtomicBool>,
+    unsettled: Unsettled,
     /// Runs sent to this core, by run number.
     runs: Vec<OnCore>,
     /// Runs given to this core whose `run` frame is not yet written.
@@ -776,7 +797,7 @@ async fn link(
     slot: usize,
     session: Session,
     commands: mpsc::UnboundedReceiver<Command>,
-    unsettled: Arc<AtomicBool>,
+    unsettled: Unsettled,
 ) {
     let mut leave = Leave {
         pool: pool.clone(),
@@ -847,15 +868,21 @@ async fn link(
             break End::Done;
         }
         // Everything taken was flushed, and a frame dropped before its first byte left nothing pending.
-        if link.writer.is_some() && !writes && link.unsettled.swap(false, Ordering::AcqRel) {
+        if link.writer.is_some() && !writes && until(&link.unsettled).take().is_some() {
             pool.update(|_| {});
         }
+        // A flush that outlasts SETTLE_WAIT gives its places up: the schedule is asked again then, with or without
+        // another event. A write in this round may only park inside the select, hence the estimate.
+        let stuck = (*until(&link.unsettled))
+            .or_else(|| writes.then(|| Instant::now() + SETTLE_WAIT))
+            .filter(|until| *until > Instant::now());
         let overdue = link.overdue();
         leave.failed = (!link.ready).then_some(Code::VerificationFailed);
         tokio::select! {
             biased;
             () = sleep_until(link.bound.unwrap_or_else(Instant::now)), if link.bound.is_some() => break End::Done,
             () = sleep_until(overdue.unwrap_or_else(Instant::now)), if overdue.is_some() => break End::Kill,
+            () = sleep_until(stuck.unwrap_or_else(Instant::now)), if stuck.is_some() => pool.update(|_| {}),
             read = frames.recv(), if !eof => match read {
                 Some(Read::Frame(bytes)) => {
                     if let Some(end) = link.frame(&bytes) {
@@ -883,8 +910,9 @@ async fn link(
             written = std::future::poll_fn(|cx| link.poll_write(cx)), if writes => {
                 if written.is_err() {
                     // Nothing more can be written; what the core still writes is read to its end, within a bound. The
-                    // latch stays: a failed writer never settles.
-                    link.unsettled.store(true, Ordering::Release);
+                    // latch stays: a failed writer never settles, and its places count no more.
+                    *until(&link.unsettled) = Some(Instant::now());
+                    pool.update(|_| {});
                     link.writer = None;
                     link.writing = None;
                     link.queue.clear();
@@ -1336,14 +1364,14 @@ impl Link {
                 Poll::Ready(result) => result?,
             }
             self.writing = None;
-            if self.unsettled.swap(false, Ordering::AcqRel) {
+            if until(&self.unsettled).take().is_some() {
                 self.pool.update(|_| {});
             }
         }
     }
 
     fn park(&mut self) -> Poll<io::Result<()>> {
-        self.unsettled.store(true, Ordering::Release);
+        until(&self.unsettled).get_or_insert_with(|| Instant::now() + SETTLE_WAIT);
         Poll::Pending
     }
 
@@ -1538,7 +1566,7 @@ pub(crate) mod seam {
             let state = self.state();
             let cores = state.cores.values();
             cores
-                .map(|core| (core.runs.len(), core.unsettled.load(Ordering::Acquire)))
+                .map(|core| (core.runs.len(), until(&core.unsettled).is_some()))
                 .collect()
         }
     }

@@ -109,6 +109,8 @@ struct Gw {
     /// The whole stderr once the Gateway exits; only when started with `start_capturing`.
     stderr: Option<Receiver<std::io::Result<Vec<u8>>>>,
     next: u64,
+    /// The install's `runs`, which a failed row reports.
+    runs: Option<PathBuf>,
 }
 
 impl Gw {
@@ -158,6 +160,10 @@ impl Gw {
             lines,
             stderr,
             next: 2,
+            runs: exe
+                .parent()
+                .and_then(|bin| state_root(bin).ok())
+                .map(|root| root.join("runs")),
         };
         gw.send(
             json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
@@ -279,6 +285,12 @@ impl Gw {
 /// would kill it, its core and its Worker in the middle of their cleanup.
 impl Drop for Gw {
     fn drop(&mut self) {
+        // Before the session ends: its cores then release their locks, and the test root goes with them.
+        if thread::panicking()
+            && let Some(runs) = &self.runs
+        {
+            eprintln!("{}", evidence_now(runs));
+        }
         self.stdin = None;
         exited_within(&mut self.child, CLOSE);
     }
@@ -741,9 +753,86 @@ fn no_residue(install: &Install, procs: &BTreeSet<(u32, String)>, before: &Value
     assert!(task_processes_gone(procs, Duration::from_secs(10)));
     for name in [MAIN_LOCK, PROCESSES] {
         let left = locks(install, name);
-        assert!(left.is_empty(), "left: {left:?}");
+        assert!(left.is_empty(), "left:\n{}", evidence_now(&runs(install)));
     }
     assert!(unchanged(install, before, label), "residue");
+}
+
+/// What a failed row says about the locks in `runs` before its root is removed: no ID, process ID, SID or path. A lock
+/// whose core still runs is that core's own; one whose core ended was left by a cleanup that was not Verified, or by a
+/// removal that failed. `alive` is (process ID, creation time) of the running processes, None when unknown.
+fn lock_evidence(runs: &Path, alive: Option<&[(u32, u64)]>, now: u64) -> String {
+    let Ok(entries) = std::fs::read_dir(runs) else {
+        return "lock evidence: runs could not be read".into();
+    };
+    // CIM gives creation times to the microsecond, truncated or rounded, the files to 100 ns.
+    let state = |pid: Option<&str>, created: Option<&str>| {
+        let pid: Option<u32> = pid.and_then(|v| v.parse().ok());
+        let created: Option<u64> = created.and_then(|v| v.parse().ok());
+        match (alive, pid, created) {
+            (Some(alive), Some(pid), Some(created)) => {
+                let same = |p: &(u32, u64)| p.0 == pid && p.1.abs_diff(created) <= 10;
+                if alive.iter().any(same) {
+                    "alive"
+                } else {
+                    "ended"
+                }
+            }
+            _ => "unknown",
+        }
+    };
+    let read = |name: String| std::fs::read_to_string(runs.join(name)).ok();
+    let mut ids = BTreeSet::new();
+    let mut said = String::from("lock evidence:");
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if let Some(id) = name
+            .strip_prefix(RUN_LOCK)
+            .or_else(|| name.strip_prefix(PROCESSES))
+        {
+            ids.insert(id.to_owned());
+        } else if name.starts_with(MAIN_LOCK) {
+            said += "\n a lock that is not a run lock";
+        }
+    }
+    for (n, id) in ids.iter().enumerate() {
+        said += &format!("\n core {}: ", n + 1);
+        match read(format!("{RUN_LOCK}{id}")) {
+            Some(lock) => {
+                let f: Vec<&str> = lock.trim_end().split('\t').collect();
+                let age = f.get(2).and_then(|t| t.parse::<u64>().ok());
+                said += &format!(
+                    "lock written {} s ago, core {}",
+                    age.map_or("?".into(), |t| now.saturating_sub(t).to_string()),
+                    state(f.get(3).copied(), f.get(4).copied())
+                );
+            }
+            None => said += "no readable lock",
+        }
+        for line in read(format!("{PROCESSES}{id}")).unwrap_or_default().lines() {
+            let f: Vec<&str> = line.split('\t').collect();
+            let role = match f[0] {
+                "launcher" => "launcher",
+                "worker" => "worker",
+                _ => "unknown role",
+            };
+            said += &format!(", {role} {}", state(f.get(1).copied(), f.get(2).copied()));
+        }
+    }
+    said
+}
+
+/// [`lock_evidence`] of this moment. It does not panic: it also runs while a row unwinds.
+fn evidence_now(runs: &Path) -> String {
+    // The bounded query: a stuck one must not keep a failed row from its verdict.
+    let alive: Option<Vec<(u32, u64)>> = query_procs(QUERY)
+        .ok()
+        .flatten()
+        .map(|all| all.into_iter().map(|p| (p.pid, p.created)).collect());
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    lock_evidence(runs, alive.as_deref(), now)
 }
 
 /// What a row starts from: a warm install with no main lock, its snapshot and the processes already running.
@@ -2064,12 +2153,37 @@ fn a_dropped_gateway_is_closed_and_awaited() {
         lines: mpsc::channel().1,
         stderr: None,
         next: 2,
+        runs: None,
     });
     let stopped = dir.join("stopped").is_file();
     // The stand-in holds the directory while it runs.
     thread::sleep(Duration::from_secs(if stopped { 0 } else { 3 }));
     std::fs::remove_dir_all(&dir).unwrap();
     assert!(stopped, "dropped before the stand-in had stopped");
+}
+
+#[test]
+fn lock_evidence_tells_who_lives_and_names_no_id() {
+    let dir = std::env::temp_dir().join(format!("codemode-evidence-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let id = "0123456789abcdef0123456789abcdef";
+    std::fs::write(
+        dir.join(format!("{RUN_LOCK}{id}")),
+        format!("{id}\tUnknown\t100\t41\t123457\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join(format!("{PROCESSES}{id}")),
+        "launcher\t42\t200001\nworker\t43\t300001\n",
+    )
+    .unwrap();
+    // The core and the Worker run, the times as CIM gives them; the launcher's ID now names a later process.
+    let said = lock_evidence(&dir, Some(&[(41, 123460), (42, 900000), (43, 300000)]), 160);
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(
+        said,
+        "lock evidence:\n core 1: lock written 60 s ago, core alive, launcher ended, worker alive"
+    );
 }
 
 /// R15 (finding 3): the query output is all-or-nothing: empty, partial or malformed output is no observation.

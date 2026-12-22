@@ -22,8 +22,8 @@ use codemode_gateway::settings::{Host, Mode};
 use codemode_gateway::start::HintResult;
 use serde_json::{Value, json};
 use tokio::io::{
-    AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream, ReadBuf,
-    duplex,
+    AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, DuplexStream,
+    ReadBuf, duplex,
 };
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::{Instant, sleep_until, timeout};
@@ -51,6 +51,8 @@ struct Peer {
     /// Reports the release of the Gateway's reader adapter over this core's stdout: its drop, the last step of the
     /// reader's settlement.
     settled: Option<oneshot::Receiver<()>>,
+    /// While held, the Gateway's flush of this core's stdin stays pending.
+    flush: Hold,
 }
 
 /// Every core the Gateway starts, its starts and its terminations through the "child handle".
@@ -85,6 +87,38 @@ impl Drop for Watched {
     }
 }
 
+/// The core's stdin as the Gateway writes it: the peer gets the bytes at once, the flush waits while held, as a pipe
+/// write that is not done does.
+struct Stdin {
+    inner: DuplexStream,
+    flush: Hold,
+}
+
+impl AsyncWrite for Stdin {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.flush.failed.load(Ordering::SeqCst) {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        if self.flush.held.load(Ordering::SeqCst) {
+            *self.flush.waker.lock().unwrap() = Some(cx.waker().clone());
+            return Poll::Pending;
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
 /// Waits, within a bound, until the Gateway's reader has let go of a core's stdout adapter. Another core is started
 /// only after this: the reader's slot admits no start while the earlier read is unresolved.
 async fn released(settled: oneshot::Receiver<()>) {
@@ -112,6 +146,11 @@ fn cores_with(buffer: usize) -> (CoreLaunch, Cores) {
         let (gone, settled) = oneshot::channel();
         let unkillable = Arc::new(AtomicBool::new(false));
         let stubborn = unkillable.clone();
+        let flush = Hold::default();
+        let stdin = Stdin {
+            inner: gateway_in,
+            flush: flush.clone(),
+        };
         let _ = tx.send(Peer {
             run: 0,
             from_gateway,
@@ -119,6 +158,7 @@ fn cores_with(buffer: usize) -> (CoreLaunch, Cores) {
             exit: Some(exit),
             unkillable,
             settled: Some(settled),
+            flush,
         });
         let k = k.clone();
         let kill = Arc::new(Notify::new());
@@ -128,7 +168,7 @@ fn cores_with(buffer: usize) -> (CoreLaunch, Cores) {
                 inner: gateway_out,
                 gone: Some(gone),
             }),
-            input: Box::new(gateway_in),
+            input: Box::new(stdin),
             terminate: Box::new(move || {
                 k.fetch_add(1, Ordering::SeqCst);
                 kill.notify_one();
@@ -2122,11 +2162,13 @@ async fn a_malformed_result_during_session_end_completes() {
 
 // ------------------------------------------------------------------ places and Workers (long-parallel-runs S4)
 
-/// While `held`, the run's task hears and times nothing.
+/// While `held`, the run's task hears and times nothing, or a core's flush stays pending.
 #[derive(Clone, Default)]
 struct Hold {
     held: Arc<AtomicBool>,
     waker: Arc<Mutex<Option<Waker>>>,
+    /// A core's flush fails from now on.
+    failed: Arc<AtomicBool>,
 }
 
 impl Hold {
@@ -2139,6 +2181,11 @@ impl Hold {
         if let Some(waker) = self.waker.lock().unwrap().take() {
             waker.wake();
         }
+    }
+
+    fn fail(&self) {
+        self.failed.store(true, Ordering::SeqCst);
+        self.release();
     }
 }
 
@@ -2310,6 +2357,63 @@ async fn workers_start_as_the_waiting_runs_need_them() {
     second.ready().await;
     assert_eq!(scripts(&mut second, 8).await, named(8..16));
     assert_eq!(p.cores.starts(), 4);
+}
+
+/// A Ready core that has answered its first run.
+async fn warm(p: &mut Places) -> Peer {
+    let _first = p.start("r0").await;
+    let mut core = p.cores.next().await;
+    core.open().await;
+    core.started().await;
+    core.result(completed(json!(0), json!([]), json!([]))).await;
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    core
+}
+
+/// S4: a pipe write is pending for a moment, and the runs of that moment still fill the warm Worker first.
+#[tokio::test(start_paused = true)]
+async fn a_burst_to_a_warm_worker_starts_one_only_past_its_places() {
+    let mut p = places();
+    let mut first = warm(&mut p).await;
+    first.flush.hold();
+    let _eight = p.start_many(1, 9).await;
+    assert_eq!(p.cores.starts(), 1, "eight fit the warm Worker");
+    let _ninth = p.start_many(9, 10).await;
+    assert_eq!(p.cores.starts(), 2);
+    first.flush.release();
+    assert_eq!(scripts(&mut first, 8).await, named(1..9));
+    let mut second = p.cores.next().await;
+    second.ready().await;
+    assert_eq!(scripts(&mut second, 1).await, named(9..10));
+    assert_eq!(p.cores.starts(), 2, "exactly one more");
+}
+
+/// S4 (d): the places of a core whose writer stays stuck, or failed, count no more, so a waiting run gets a new Worker:
+/// after one second at the latest, also when nothing else happens.
+#[tokio::test(start_paused = true)]
+async fn a_stuck_or_failed_writer_gives_its_places_up() {
+    for fails in [false, true] {
+        let mut p = places();
+        let mut first = warm(&mut p).await;
+        first.flush.hold();
+        let t0 = Instant::now();
+        let _runs = p.start_many(1, 3).await;
+        assert_eq!(scripts(&mut first, 1).await, named(1..2));
+        assert_eq!(p.cores.starts(), 1);
+        if fails {
+            first.flush.fail();
+        }
+        let mut second = p.cores.next().await;
+        let waited = t0.elapsed();
+        let second_of = Duration::from_secs(1);
+        assert_eq!(waited >= second_of, !fails, "{waited:?}");
+        assert!(
+            waited < second_of + Duration::from_millis(100),
+            "{waited:?}"
+        );
+        second.ready().await;
+        assert_eq!(scripts(&mut second, 1).await, named(2..3));
+    }
 }
 
 /// S4: a failed start answers the eight oldest waiting runs with its error; the others wait for the next Worker.

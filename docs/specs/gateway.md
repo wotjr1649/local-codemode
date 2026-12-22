@@ -703,6 +703,8 @@ in [ipc-protocol §3](ipc-protocol.md#3-p0-limits); the Gateway enforces both.
   yet flushed gets no new run.
 - A new core starts only when the queued runs are more than the places of the cores now starting, fewer Workers live than
   a session may have, and fewer than 2 are starting. No core starts before the first run.
+  In this count the free places of a Ready core whose written frame has not been flushed for less than 1 s are like
+  those of a starting core; after that they no longer count, and the start is decided again at that moment.
 - A Worker that does not become ready answers the oldest queued runs, as many as one Worker takes, with its error.
   Nothing was started for them and the start is not repeated for them.
 - A run not written to a core 60 s after its acceptance gets `Busy` with one of these texts: "Busy: all 64 run_code places

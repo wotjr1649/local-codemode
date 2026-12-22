@@ -2583,15 +2583,19 @@ async fn the_wait_for_a_running_writer_is_bounded_by_the_deadline_and_the_stop()
             core.send(json!({"type": "ready"})).await;
             ready.push(core);
         }
+        // Each core after the first starts only when the one before it gave its places up.
+        let mut stopped = at;
         if stop {
             tokio::time::sleep(Duration::from_secs(1)).await;
+            stopped = Instant::now();
             ctl.stop(Stop::User);
         }
         let result = task.await.expect("the run ends");
         let waited = Instant::now().saturating_duration_since(at);
         if stop {
             assert_eq!(code_of(&result).as_deref(), Some("Cancelled"));
-            assert!(waited < Duration::from_secs(2), "{waited:?}");
+            let after = Instant::now().saturating_duration_since(stopped);
+            assert!(after < Duration::from_secs(1), "{after:?}");
         } else {
             assert_eq!(code_of(&result).as_deref(), Some("Busy"));
             assert_eq!(text_of(&result), crate::pool::BUSY_WORKERS);
