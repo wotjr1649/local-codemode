@@ -10,11 +10,13 @@ async fn main() -> ExitCode {
     if args == ["doctor", "--json"] {
         return stand_in_core();
     }
-    let Some(legacy_only) = parse_args(&args) else {
-        eprintln!("codemode-synth-server: the only accepted argument is --legacy-only");
+    let Some(options) = parse_args(&args) else {
+        eprintln!(
+            "codemode-synth-server: the accepted arguments are --legacy-only and --delay-ms <0..5000>"
+        );
         return ExitCode::from(2);
     };
-    let Ok(server) = serve(legacy_only, tokio::io::stdin(), tokio::io::stdout()).await else {
+    let Ok(server) = serve(options, tokio::io::stdin(), tokio::io::stdout()).await else {
         return ExitCode::FAILURE;
     };
     match server.waiting().await {

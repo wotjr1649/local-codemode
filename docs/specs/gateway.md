@@ -308,8 +308,10 @@ Denial is indistinguishable per route (no existence oracle):
   files, opens no network, starts no process and reads no environment variable on its server path. Only the test
   scripted core stand-in of p5-distribution S9 differs: when a test copies the binary as `codemode.exe` and runs it with
   `doctor --json`, it answers from a `stand-in-core.txt` beside it and starts no server. It takes no argument, except
-  `--legacy-only` (serve only 2025-11-25, and answer `server/discover` with JSON-RPC `-32601` as a server of that
-  revision does), which only tests use. Catalog:
+  two start options, both off by default and each given at most once: `--legacy-only` (serve only 2025-11-25, and
+  answer `server/discover` with JSON-RPC `-32601` as a server of that revision does), which only tests use, and
+  `--delay-ms <0..5000>` (every `tools/call` waits that long before it answers, and the waits of concurrent calls
+  overlap), which tests and the latency measurement of perf-effect-proof use. Catalog:
 
 | tool_id | Behavior |
 |---|---|

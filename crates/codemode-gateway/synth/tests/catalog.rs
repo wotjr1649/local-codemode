@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use codemode_synth_server::{LIST_TTL_MS, Synth, parse_args, serve, tools};
+use codemode_synth_server::{LIST_TTL_MS, Options, Synth, parse_args, serve, tools};
 use rmcp::{
     ClientHandler, ClientLifecycleMode, ClientServiceExt, RoleClient, ServerHandler, ServiceError,
     model::{
@@ -79,12 +79,19 @@ fn lifecycle(rev: Rev) -> ClientLifecycleMode {
     }
 }
 
+fn legacy(legacy_only: bool) -> Options {
+    Options {
+        legacy_only,
+        ..Options::default()
+    }
+}
+
 /// Starts synth through the binary's own entry point on one end of a duplex pipe.
-fn start_server(legacy_only: bool) -> tokio::io::DuplexStream {
+fn start_server(options: Options) -> tokio::io::DuplexStream {
     let (server_io, client_io) = tokio::io::duplex(64 * 1024);
     tokio::spawn(async move {
         let (read, write) = tokio::io::split(server_io);
-        if let Ok(server) = serve(legacy_only, read, write).await {
+        if let Ok(server) = serve(options, read, write).await {
             let _ = server.waiting().await;
         }
     });
@@ -95,7 +102,7 @@ async fn try_connect(
     legacy_only: bool,
     lifecycle: ClientLifecycleMode,
 ) -> (Result<Session, String>, Client) {
-    let client_io = start_server(legacy_only);
+    let client_io = start_server(legacy(legacy_only));
     let handler = Client::default();
     let start = handler
         .clone()
@@ -412,7 +419,7 @@ async fn legacy_only_auto_client_falls_back_to_2025_11_25() {
 
 /// Sends raw lines and returns one parsed reply per line.
 async fn raw_exchange(legacy_only: bool, lines: &[Value]) -> Vec<Value> {
-    let (read, mut write) = tokio::io::split(start_server(legacy_only));
+    let (read, mut write) = tokio::io::split(start_server(legacy(legacy_only)));
     let mut read = BufReader::new(read).lines();
     let mut replies = Vec::new();
     for line in lines {
@@ -494,11 +501,70 @@ fn supported_revisions_replace_the_sdk_default() {
 
 #[test]
 fn arguments() {
-    assert_eq!(parse_args::<&str>(&[]), Some(false));
-    assert_eq!(parse_args(&["--legacy-only"]), Some(true));
+    assert_eq!(parse_args::<&str>(&[]), Some(Options::default()));
+    assert_eq!(parse_args(&["--legacy-only"]), Some(legacy(true)));
     assert_eq!(parse_args(&["--legacy-only", "--legacy-only"]), None);
     assert_eq!(parse_args(&["--other"]), None);
     assert_eq!(parse_args(&["--LEGACY-ONLY"]), None);
+
+    let delayed = |legacy_only, ms| {
+        Some(Options {
+            legacy_only,
+            delay: Duration::from_millis(ms),
+        })
+    };
+    assert_eq!(parse_args(&["--delay-ms", "0"]), delayed(false, 0));
+    assert_eq!(parse_args(&["--delay-ms", "5000"]), delayed(false, 5000));
+    assert_eq!(
+        parse_args(&["--delay-ms", "1", "--legacy-only"]),
+        delayed(true, 1)
+    );
+    assert_eq!(
+        parse_args(&["--legacy-only", "--delay-ms", "1"]),
+        delayed(true, 1)
+    );
+    for bad in [
+        &["--delay-ms"][..],
+        &["--delay-ms", "5001"],
+        &["--delay-ms", "-1"],
+        &["--delay-ms", "1.5"],
+        &["--delay-ms", "--legacy-only"],
+        &["--delay-ms=1"],
+        &["--delay-ms", "1", "--delay-ms", "1"],
+    ] {
+        assert_eq!(parse_args(bad), None, "{bad:?}");
+    }
+}
+
+#[tokio::test]
+async fn delayed_calls_each_wait_and_overlap() {
+    const DELAY: Duration = Duration::from_millis(500);
+    let client_io = start_server(Options {
+        delay: DELAY,
+        ..Options::default()
+    });
+    let session = tokio::time::timeout(
+        STEP,
+        Client::default().serve_with_lifecycle(client_io, lifecycle(Rev::Modern)),
+    )
+    .await
+    .expect("connect within the step limit")
+    .expect("client starts");
+
+    let start = Instant::now();
+    complete(&session, "echo", json!({})).await;
+    assert!(start.elapsed() >= DELAY);
+
+    let start = Instant::now();
+    tokio::join!(
+        complete(&session, "echo", json!({})),
+        complete(&session, "echo", json!({})),
+        complete(&session, "echo", json!({})),
+        complete(&session, "echo", json!({})),
+    );
+    let elapsed = start.elapsed();
+    assert!(elapsed >= DELAY && elapsed < DELAY * 4, "{elapsed:?}");
+    session.cancel().await.unwrap();
 }
 
 #[tokio::test]

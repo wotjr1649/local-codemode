@@ -1,24 +1,27 @@
 #Requires -Version 7
 <#
 Measurement harness of docs/changes/perf-effect-proof (spec S2, S3, S7, S8). It prepares a disposable install
-root, writes per-arm Host configurations, runs Codex and Claude Code arms and samples memory. It never reads or
-writes the real install root and never changes the user's Host configuration.
+root, times run_code against direct calls without a Host, writes per-arm Host configurations, runs Codex and Claude
+Code arms and samples memory. It never reads or writes the real install root and never changes the user's Host
+configuration.
 
-  Prepare: -Root <new dir> -Assets <dir with the v0.1.1 assets and SHA256SUMS> -Synth <synth exe>
+  Prepare: -Root <new dir> -Assets <dir with one release's published assets and SHA256SUMS> -Synth <synth exe>
   Gate:    -Root -Smoke PASS|FAIL      record the conformance smoke (C-09 form) run on the disposable copies
   Batch:   -Root -TreeConfirmed        new batch after 'tether --list' showed no run left: core doctor again
+  Latency: -Root -Out <new dir> [-Seed <n>]   spec S8.1; run it under 'tether --timeout 3600'
+  SelfTest:                            checks the latency arithmetic and reply matching; starts no process
   Config:  -Root -HostName claude|codex -Arm O|Native|G|H -Scale N -Out <dir>
   Codex:   -Root -Arm -Scale -Task T1..T6 -Position <n> -Out <run dir>
   Claude:  -Root -Arm -Scale -Task -Position <n> -Out <run dir> -Pane <herdr pane id>
   Sample:  -RootPid <pid> -Out <csv> -StopFile <path>
 #>
 param(
-    [Parameter(Mandatory)][ValidateSet('Prepare', 'Gate', 'Batch', 'Config', 'Codex', 'Claude', 'Sample')][string]$Mode,
+    [Parameter(Mandatory)][ValidateSet('Prepare', 'Gate', 'Batch', 'Latency', 'SelfTest', 'Config', 'Codex', 'Claude', 'Sample')][string]$Mode,
     [string]$Root, [string]$Assets, [string]$Synth, [string]$Out, [string]$StopFile, [string]$Pane,
     [ValidateSet('claude', 'codex')][string]$HostName,
     [ValidateSet('O', 'Native', 'G', 'H')][string]$Arm,
     [ValidateRange(1, 8)][int]$Scale = 8,
-    [string]$Task, [int]$Position, [int]$RootPid,
+    [string]$Task, [int]$Position, [int]$RootPid, [int]$Seed = 1,
     [ValidateSet('PASS', 'FAIL')][string]$Smoke,
     [switch]$TreeConfirmed
 )
@@ -31,6 +34,9 @@ $spec = Get-Content -Raw $taskFile | ConvertFrom-Json
 $images = 'codemode-gateway.exe', 'codemode.exe', 'codemode-worker.exe'
 $deadline = 900
 $maxRequests = 40
+$iterations = 30
+# At least the Host-visible worst case of a run_code call (53 s, gateway 11.8).
+$replyWaitMs = 60000
 
 function Fail([string]$why, [int]$code = 2) { Write-Error "perf-effect: $why" -ErrorAction Continue; exit $code }
 function Servers { 1..$Scale | ForEach-Object { "s$_" } }
@@ -54,33 +60,154 @@ function Core-Doctor {
     if ("$($doctor.stateRoot)".TrimEnd('\') -ne (Resolve-Path $Root).Path.TrimEnd('\')) { Fail 'core doctor does not name this root as the state root' }
 }
 
-function Synth-Tool-Count {
-    # S2 preflight: one synthetic server answers tools/list over stdio (revision 2025-11-25).
-    $psi = [System.Diagnostics.ProcessStartInfo]::new((Synth-Path))
+function Start-Stdio([string]$exe, [string[]]$arguments) {
+    $psi = [System.Diagnostics.ProcessStartInfo]::new($exe)
+    foreach ($a in $arguments) { $psi.ArgumentList.Add($a) }
     $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.UseShellExecute = $false
     $p = [System.Diagnostics.Process]::Start($psi)
+    # stderr is drained so that a full pipe cannot stall the server.
+    @{ process = $p; in = $p.StandardInput; out = $p.StandardOutput; errors = $p.StandardError.ReadToEndAsync(); pending = $null; revision = $null }
+}
+
+function Stop-Stdio($s) {
+    # Closing stdin lets the Gateway finish a run and clean up, which takes at most 46 s (gateway 11.8).
+    try { $s.in.Close() } catch { }
+    if (-not $s.process.WaitForExit(60000)) { $s.process.Kill($true) }
+}
+
+function Request-Line([int]$id, [string]$method, $params) {
+    $m = [ordered]@{ jsonrpc = '2.0'; id = $id; method = $method }
+    if ($params) { $m.params = $params }
+    $m | ConvertTo-Json -Depth 5 -Compress
+}
+
+function Send-Line($s, [string]$line) { $s.in.Write("$line`n"); $s.in.Flush() }
+
+# The reply to request $id, or $null after $waitMs or at the end of the stream. Any other line, such as a
+# notification or the late reply of a failed iteration, is skipped.
+function Read-Reply($s, [int]$id, [int]$waitMs) {
+    $clock = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+        if (-not $s.pending) { $s.pending = $s.out.ReadLineAsync() }
+        if (-not $s.pending.Wait([int][Math]::Max(0, $waitMs - $clock.ElapsedMilliseconds))) { return $null }
+        $line = $s.pending.Result; $s.pending = $null
+        if ($null -eq $line) { return $null }
+        if ($line -match "`"id`":$id[,}]") { return $line }
+    }
+}
+
+function Open-Mcp([string]$exe, [string[]]$arguments, [int]$waitMs) {
+    $s = Start-Stdio $exe $arguments
     try {
-        $send = { param($o) $p.StandardInput.WriteLine(($o | ConvertTo-Json -Depth 5 -Compress)); $p.StandardInput.Flush() }
-        $read = { $t = $p.StandardOutput.ReadLineAsync(); if (-not $t.Wait(10000)) { Fail 'synth did not answer within 10 s' }; $t.Result | ConvertFrom-Json }
-        & $send @{ jsonrpc = '2.0'; id = 1; method = 'initialize'; params = @{ protocolVersion = '2025-11-25'; capabilities = @{}; clientInfo = @{ name = 'perf-effect'; version = '0' } } }
-        $null = & $read
-        & $send @{ jsonrpc = '2.0'; method = 'notifications/initialized' }
-        & $send @{ jsonrpc = '2.0'; id = 2; method = 'tools/list' }
-        @((& $read).result.tools).Count
-    } finally { if (-not $p.HasExited) { $p.Kill($true) } }
+        Send-Line $s (Request-Line 1 'initialize' @{ protocolVersion = '2025-11-25'; capabilities = @{}; clientInfo = @{ name = 'perf-effect'; version = '0' } })
+        $reply = Read-Reply $s 1 $waitMs
+        if (-not $reply) { throw "no initialize reply within $waitMs ms" }
+        $s.revision = ($reply | ConvertFrom-Json).result.protocolVersion
+        Send-Line $s '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+    } catch { Stop-Stdio $s; throw }
+    $s
+}
+
+function Synth-Tool-Count {
+    # S2 preflight: one synthetic server answers tools/list over stdio (revision 2025-11-25).
+    try { $s = Open-Mcp (Synth-Path) @() 10000 } catch { Fail 'synth did not answer within 10 s' }
+    try {
+        Send-Line $s (Request-Line 2 'tools/list')
+        $reply = Read-Reply $s 2 10000
+        if (-not $reply) { Fail 'synth did not answer within 10 s' }
+        @(($reply | ConvertFrom-Json).result.tools).Count
+    } finally { Stop-Stdio $s }
+}
+
+# S8.1: the requests of one iteration, built before the timer starts.
+function New-Requests([string]$path, [string]$server, [int]$calls, [ref]$nextId) {
+    if ($path -eq 'direct') {
+        foreach ($i in 0..($calls - 1)) {
+            $id = ++$nextId.Value
+            @{ id = $id; line = (Request-Line $id 'tools/call' @{ name = 'echo'; arguments = @{ i = $i } }) }
+        }
+    } else {
+        $code = "let ok = 0; for (let i = 0; i < $calls; i++) { if (tools.call('$server', 'echo', { i }).structuredContent.i === i) ok++; } ok"
+        $id = ++$nextId.Value
+        @{ id = $id; line = (Request-Line $id 'tools/call' @{ name = 'run_code'; arguments = @{ code = $code } }) }
+    }
+}
+
+# One timed iteration: from writing the first request to reading the last reply. Nothing is parsed inside it.
+function Invoke-Timed($s, [object[]]$requests, [int]$waitMs) {
+    $replies = [System.Collections.Generic.List[string]]::new()
+    $clock = [System.Diagnostics.Stopwatch]::StartNew()
+    try {
+        foreach ($r in $requests) {
+            Send-Line $s $r.line
+            $reply = Read-Reply $s $r.id $waitMs
+            if ($null -eq $reply) { break }
+            $replies.Add($reply)
+        }
+    } catch { } # a broken pipe leaves a reply missing, which fails the iteration
+    $clock.Stop()
+    @{ ms = $clock.Elapsed.TotalMilliseconds; replies = $replies }
+}
+
+function Test-Replies([string]$path, [int]$calls, [string[]]$replies) {
+    $results = @($replies | ForEach-Object { ($_ | ConvertFrom-Json).result })
+    if ($path -ne 'direct') { return $results.Count -eq 1 -and $results[0].isError -ne $true -and $results[0].structuredContent.value -eq $calls }
+    if ($results.Count -ne $calls) { return $false }
+    foreach ($i in 0..($calls - 1)) { if ($results[$i].isError -eq $true -or $results[$i].structuredContent.i -ne $i) { return $false } }
+    $true
+}
+
+# The time of one iteration in ms; a failed one is +Infinity, so that it ranks as the slowest (S8.1).
+function Measure-Call($s, [string]$path, [string]$server, [int]$calls, [ref]$nextId) {
+    $requests = @(New-Requests $path $server $calls $nextId)
+    $timed = Invoke-Timed $s $requests $replyWaitMs
+    if (Test-Replies $path $calls $timed.replies) { $timed.ms } else { [double]::PositiveInfinity }
+}
+
+function Nearest-Rank([double[]]$values, [int]$percent) {
+    $sorted = [double[]]$values.Clone()
+    [Array]::Sort($sorted)
+    $sorted[[int][Math]::Ceiling($percent * $sorted.Length / 100.0) - 1]
+}
+
+function Paired-Difference([double[]]$runCode, [double[]]$direct) {
+    foreach ($i in 0..($runCode.Length - 1)) {
+        if ([double]::IsInfinity($runCode[$i]) -or [double]::IsInfinity($direct[$i])) { [double]::PositiveInfinity } else { $runCode[$i] - $direct[$i] }
+    }
+}
+
+# One seeded Fisher-Yates shuffle of 0..$count-1 per iteration.
+function Shuffled-Order([int]$seed, [int]$iterations, [int]$count) {
+    $random = [Random]::new($seed)
+    foreach ($n in 1..$iterations) {
+        $order = [int[]](0..($count - 1))
+        for ($j = $count - 1; $j -gt 0; $j--) { $k = $random.Next($j + 1); $order[$j], $order[$k] = $order[$k], $order[$j] }
+        , $order
+    }
+}
+
+function Ms([double]$value) { if ([double]::IsInfinity($value)) { 'failed' } else { [Math]::Round($value, 3) } }
+
+function Stats([double[]]$values) {
+    [ordered]@{ p50 = (Ms (Nearest-Rank $values 50)); p95 = (Ms (Nearest-Rank $values 95)); failures = @($values | Where-Object { [double]::IsInfinity($_) }).Count }
+}
+
+function Assert-Prepared {
+    # S2: a prepared root whose files are unchanged and whose smoke passed; returns its state.
+    if (-not $Root -or -not (Test-Path (Join-Path $Root 'state.json'))) { Fail 'BLOCKED: the root was not prepared' }
+    $state = Load (Join-Path $Root 'state.json')
+    foreach ($name in $images) { if ((Hash (Join-Path $Root "bin\$name")) -ne $state.hashes.$name) { Fail "BLOCKED: $name changed since Prepare" } }
+    if ($state.smoke -ne 'PASS') { Fail 'BLOCKED: no conformance smoke PASS recorded' }
+    if ((Hash (Synth-Path)) -ne $state.synthHash) { Fail 'BLOCKED: the synthetic server changed since Prepare' }
+    if ($state.toolCount -ne 16) { Fail 'BLOCKED: the synthetic server does not list 16 tools' }
+    $state
 }
 
 function Assert-Ready([string]$hostName) {
     # S8: no model run unless every S2 and S3 precondition holds; a missing one makes the arm BLOCKED.
-    $statePath = Join-Path $Root 'state.json'
-    if (-not (Test-Path $statePath)) { Fail 'BLOCKED: the root was not prepared' }
-    $state = Load $statePath
-    foreach ($name in $images) { if ((Hash (Join-Path $Root "bin\$name")) -ne $state.hashes.$name) { Fail "BLOCKED: $name changed since Prepare" } }
-    if ($state.smoke -ne 'PASS') { Fail 'BLOCKED: no conformance smoke PASS recorded' }
+    $null = Assert-Prepared
     if (Test-Path (Join-Path $Root 'batch.stopped')) { Fail 'BLOCKED: the batch is stopped; confirm the tree exit and start a new batch' }
     if (-not (Test-Path (Join-Path $Root 'batch.json'))) { Fail 'BLOCKED: no batch with a core doctor Ready' }
-    if ((Hash (Synth-Path)) -ne $state.synthHash) { Fail 'BLOCKED: the synthetic server changed since Prepare' }
-    if ($state.toolCount -ne 16) { Fail 'BLOCKED: the synthetic server does not list 16 tools' }
     if ($hostName -eq 'codex') {
         $homeDir = Join-Path $Root 'codex-empty-home'; New-Item -ItemType Directory -Force $homeDir | Out-Null
         $old = $env:CODEX_HOME; $env:CODEX_HOME = $homeDir
@@ -213,6 +340,101 @@ switch ($Mode) {
         $id = (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ')
         Save ([ordered]@{ id = $id; doctor = 'Ready'; at = (Now) }) (Join-Path $Root 'batch.json')
         "batch $id started"
+    }
+    'Latency' {
+        $state = Assert-Prepared
+        if (-not $Out) { Fail 'Latency needs -Out' }
+        New-RunDir | Remove-Item
+        Core-Doctor
+        $delays = [ordered]@{ nodelay = 0; delay500 = 500 }
+        $servers = [ordered]@{}
+        foreach ($name in $delays.Keys) {
+            $servers[$name] = [ordered]@{ transport = 'stdio'; command = (Synth-Path) }
+            if ($delays[$name]) { $servers[$name].args = @('--delay-ms', "$($delays[$name])") }
+        }
+        Save ([ordered]@{ version = 3; mode = 'G'; servers = $servers }) (Join-Path $Root 'settings.json')
+        $items = foreach ($cell in @(@('nodelay', 1), @('nodelay', 4), @('nodelay', 16), @('delay500', 16))) {
+            foreach ($path in 'direct', 'runCode') { @{ cell = "$($cell[0])-$($cell[1])"; server = $cell[0]; calls = $cell[1]; path = $path; ms = [double[]]::new($iterations) } }
+        }
+        $sessions = [ordered]@{}
+        $first = [ordered]@{}
+        $rows = [System.Collections.Generic.List[object]]::new()
+        $nextId = 1
+        try {
+            foreach ($name in $delays.Keys) {
+                $arguments = @(if ($delays[$name]) { '--delay-ms', "$($delays[$name])" })
+                $sessions[$name] = Open-Mcp (Synth-Path) $arguments $replyWaitMs
+            }
+            $sessions.gateway = Open-Mcp (Gateway-Path) @('serve', '--host', 'claude-code') $replyWaitMs
+            foreach ($name in $delays.Keys) {
+                $first["$name direct"] = Ms (Measure-Call $sessions[$name] 'direct' $name 1 ([ref]$nextId))
+                $first["$name runCode"] = Ms (Measure-Call $sessions.gateway 'runCode' $name 1 ([ref]$nextId))
+            }
+            $iteration = 0
+            foreach ($order in Shuffled-Order $Seed $iterations $items.Count) {
+                $slot = 0
+                foreach ($index in $order) {
+                    $item = $items[$index]
+                    $session = if ($item.path -eq 'direct') { $sessions[$item.server] } else { $sessions.gateway }
+                    $item.ms[$iteration] = Measure-Call $session $item.path $item.server $item.calls ([ref]$nextId)
+                    $rows.Add([ordered]@{ iteration = $iteration + 1; position = ++$slot; cell = $item.cell; path = $item.path; ms = (Ms $item.ms[$iteration]) })
+                    # Kept as the run goes, so that a stopped run still leaves its rows.
+                    Add-Content -Encoding utf8NoBOM (Join-Path $Out 'rows.jsonl') ($rows[-1] | ConvertTo-Json -Compress)
+                }
+                $iteration++
+            }
+        } finally {
+            foreach ($name in $sessions.Keys) {
+                Stop-Stdio $sessions[$name]
+                Set-Content -Encoding utf8NoBOM (Join-Path $Out "$name.stderr.txt") $sessions[$name].errors.Result
+            }
+        }
+        # The Gateway's last record holds the revision it negotiated with the synthetic servers.
+        Copy-Item -ErrorAction Ignore (Join-Path $Root 'records\claude-code-G.json') (Join-Path $Out 'gateway-record.json')
+        $scan = foreach ($n in 1..$iterations) {
+            $reply = tether --timeout 60 -- (Join-Path $Root 'bin\codemode.exe') doctor --json
+            $took = if ($LASTEXITCODE -eq 0) { ($reply | ConvertFrom-Json).denyScan.took_ms }
+            if ($null -eq $took) { [double]::PositiveInfinity } else { [double]$took }
+        }
+        $cells = for ($i = 0; $i -lt $items.Count; $i += 2) {
+            $direct = $items[$i]; $runCode = $items[$i + 1]
+            [ordered]@{ cell = $direct.cell; calls = $direct.calls; delayMs = $delays[$direct.server]
+                direct = (Stats $direct.ms); runCode = (Stats $runCode.ms); added = (Stats (Paired-Difference $runCode.ms $direct.ms)) }
+        }
+        $revisions = [ordered]@{}
+        foreach ($name in $sessions.Keys) { $revisions[$name] = $sessions[$name].revision }
+        Save ([ordered]@{ at = (Now); seed = $Seed; iterations = $iterations; replyWaitMs = $replyWaitMs
+                executableHashes = $state.hashes; synthHash = $state.synthHash; scriptHash = (Hash $PSCommandPath)
+                revisions = $revisions; firstCallMs = $first; cells = @($cells); denyScanMs = (Stats $scan); denyScanRawMs = @($scan | ForEach-Object { Ms $_ })
+                gatewayRecord = (Test-Path (Join-Path $Out 'gateway-record.json')); rows = $rows }) (Join-Path $Out 'latency.json')
+        "latency done: $(@($rows | Where-Object { $_.ms -eq 'failed' }).Count) failed iterations; results in latency.json"
+    }
+    'SelfTest' {
+        function Check([string]$what, $got, $want) { if ("$got" -ne "$want") { Fail "self-test $($what): got '$got', want '$want'" 1 } }
+        $thirty = [double[]](30..1)
+        Check 'p50 of 30' (Nearest-Rank $thirty 50) 15
+        Check 'p95 of 30' (Nearest-Rank $thirty 95) 29
+        # The fastest value turned into a failure: it now ranks last.
+        $thirty[29] = [double]::PositiveInfinity
+        Check 'p50 with a failure' (Nearest-Rank $thirty 50) 16
+        Check 'p95 with a failure' (Nearest-Rank $thirty 95) 30
+        Check 'failure count' (Stats $thirty).failures 1
+        $same = { param($seed) (Shuffled-Order $seed 30 8 | ForEach-Object { $_ -join '' }) -join ' ' }
+        Check 'same seed, same order' (& $same 7) (& $same 7)
+        if ((& $same 7) -eq (& $same 8)) { Fail 'self-test: another seed gave the same order' 1 }
+        foreach ($order in Shuffled-Order 7 30 8) { Check 'each item once' (($order | Sort-Object) -join '') '01234567' }
+        $inf = [double]::PositiveInfinity
+        Check 'paired differences' ((Paired-Difference @(10, 20, $inf, 40) @(1, 2, 3, $inf) | ForEach-Object { Ms $_ }) -join ' ') '9 18 failed failed'
+        $lines = '{"id":4,"result":{}}', '{"method":"notifications/message"}', '{"id":50,"result":{}}', '{"id":5,"result":{}}'
+        $s = @{ out = [System.IO.StringReader]::new($lines -join "`n"); pending = $null }
+        Check 'reply by id' (Read-Reply $s 5 1000) $lines[3]
+        Check 'end of stream' ($null -eq (Read-Reply $s 6 1000)) $true
+        $echo = @(0, 1 | ForEach-Object { "{`"result`":{`"structuredContent`":{`"i`":$_}}}" })
+        Check 'direct replies' (Test-Replies 'direct' 2 $echo) $true
+        Check 'a missing reply' (Test-Replies 'direct' 3 $echo) $false
+        Check 'run_code value' (Test-Replies 'runCode' 16 '{"result":{"structuredContent":{"value":16}}}') $true
+        Check 'run_code error' (Test-Replies 'runCode' 16 '{"result":{"isError":true,"structuredContent":{"value":16}}}') $false
+        'self-test passed'
     }
     'Config' { Write-Config $HostName $Out (Join-Path $Out 'work') }
     'Codex' {

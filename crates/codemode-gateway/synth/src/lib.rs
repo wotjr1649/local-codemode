@@ -4,7 +4,7 @@
 
 pub mod tools;
 
-use std::{borrow::Cow, ffi::OsStr};
+use std::{borrow::Cow, ffi::OsStr, time::Duration};
 
 use rmcp::{
     ErrorData as McpError, RoleServer, ServerHandler, ServiceExt,
@@ -20,8 +20,18 @@ use rmcp::{
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 
-/// The only argument synth accepts: serve MCP revision 2025-11-25 alone.
+/// Serve MCP revision 2025-11-25 alone.
 pub const LEGACY_ONLY_ARG: &str = "--legacy-only";
+/// `--delay-ms <0..=DELAY_MS_MAX>`: every `tools/call` waits this long before it answers.
+pub const DELAY_MS_ARG: &str = "--delay-ms";
+pub const DELAY_MS_MAX: u64 = 5_000;
+
+/// The start options; both are off by default.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Options {
+    pub legacy_only: bool,
+    pub delay: Duration,
+}
 
 /// Cache TTL hint (3,600 s) on every tools/list response whose revision defines one.
 pub const LIST_TTL_MS: u64 = 3_600_000;
@@ -29,18 +39,28 @@ pub const LIST_TTL_MS: u64 = 3_600_000;
 const LEGACY_ONLY: &[ProtocolVersion] = &[ProtocolVersion::V_2025_11_25];
 const BOTH: &[ProtocolVersion] = &[ProtocolVersion::V_2025_11_25, ProtocolVersion::V_2026_07_28];
 
-/// Returns `Some(legacy_only)` for an accepted argument list (program name excluded).
-pub fn parse_args<A: AsRef<OsStr>>(args: &[A]) -> Option<bool> {
-    match args {
-        [] => Some(false),
-        [arg] if arg.as_ref() == OsStr::new(LEGACY_ONLY_ARG) => Some(true),
-        _ => None,
+/// Returns the options of an accepted argument list (program name excluded): each option at most once.
+pub fn parse_args<A: AsRef<OsStr>>(args: &[A]) -> Option<Options> {
+    let mut options = Options::default();
+    let mut delay = None;
+    let mut args = args.iter().map(AsRef::as_ref);
+    while let Some(arg) = args.next() {
+        if arg == LEGACY_ONLY_ARG && !options.legacy_only {
+            options.legacy_only = true;
+        } else if arg == DELAY_MS_ARG && delay.is_none() {
+            let ms = args.next()?.to_str()?.parse().ok()?;
+            delay = Some((ms <= DELAY_MS_MAX).then(|| Duration::from_millis(ms))?);
+        } else {
+            return None;
+        }
     }
+    options.delay = delay.unwrap_or_default();
+    Some(options)
 }
 
 /// Serves synth over one read/write pair through rmcp's async read/write transport.
 pub async fn serve<R, W>(
-    legacy_only: bool,
+    options: Options,
     read: R,
     write: W,
 ) -> Result<RunningService<RoleServer, Synth>, Box<ServerInitializeError>>
@@ -49,10 +69,14 @@ where
     W: AsyncWrite + Send + Unpin + 'static,
 {
     let inner = AsyncRwTransport::new_server(read, write);
-    Synth::new(legacy_only)
-        .serve(SynthTransport { inner, legacy_only })
-        .await
-        .map_err(Box::new)
+    let Options { legacy_only, delay } = options;
+    Synth {
+        delay,
+        ..Synth::new(legacy_only)
+    }
+    .serve(SynthTransport { inner, legacy_only })
+    .await
+    .map_err(Box::new)
 }
 
 /// Under `--legacy-only`, answers `server/discover` with -32601 as a 2025-11-25 server does.
@@ -97,11 +121,15 @@ impl<T: Transport<RoleServer>> Transport<RoleServer> for SynthTransport<T> {
 #[derive(Clone, Copy, Debug)]
 pub struct Synth {
     legacy_only: bool,
+    delay: Duration,
 }
 
 impl Synth {
     pub fn new(legacy_only: bool) -> Self {
-        Self { legacy_only }
+        Self {
+            legacy_only,
+            delay: Duration::ZERO,
+        }
     }
 }
 
@@ -147,6 +175,10 @@ impl ServerHandler for Synth {
         let modern = context
             .protocol_version()
             .is_some_and(|v| v.as_str() >= ProtocolVersion::V_2026_07_28.as_str());
+        // A zero sleep would still wait for a timer tick, which the no-delay cells would measure.
+        if !self.delay.is_zero() {
+            tokio::time::sleep(self.delay).await;
+        }
         tools::call(&request.name, request.arguments, modern, &context.peer).await
     }
 }
