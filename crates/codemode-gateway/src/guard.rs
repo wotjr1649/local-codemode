@@ -1,6 +1,6 @@
 //! R7 I/O guard: the Gateway's own code between each pipe and rmcp.
 //!
-//! Host pipe: framing, the message-class table, admission (1 active + 32 waiting), the control window and the
+//! Host pipe: framing, the message-class table, admission (places by class and one waiting queue), the control window and the
 //! single stdout writer. Synth pipe: framing, reply matching, late replies, the outside-request window and the one
 //! send function every downstream message passes, where each request's message budget and write deadline apply. rmcp only sees lines the guard passed on, through in-memory
 //! pipes of at most [`PIPE_CAP`] bytes each way.
@@ -1372,11 +1372,13 @@ async fn host_dispatch_loop(
                             return shared.end(SessionEnd::RmcpClosed);
                         }
                     }
+                    // A cancel that takes back a waiting or active request is not charged to the control window: there is
+                    // at most one per request, and a Host may cancel more runs at once than one window admits.
                     Message::Notification { method } if method == "notifications/cancelled" => {
-                        if !control() {
-                            return;
-                        }
                         let Some(target) = value.pointer("/params/requestId").filter(|t| !t.is_null()).cloned() else {
+                            if !control() {
+                                return;
+                            }
                             // No request to cancel: dropped in both revisions.
                             shared.stats.dropped.fetch_add(1, Ordering::Relaxed);
                             continue;
@@ -1417,6 +1419,8 @@ async fn host_dispatch_loop(
                         };
                         if pass {
                             shared.revoked.send_modify(|v| *v = v.wrapping_add(1));
+                        } else if !control() {
+                            return;
                         }
                         // The SDK knows the request under its own id, which the cancel must name.
                         let wire = match sdk {
