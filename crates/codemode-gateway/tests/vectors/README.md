@@ -197,7 +197,7 @@ about it.
 Owner decisions of 2026-12-11 (vector review F1, F3, F5 and every recommendation of its section 5 table). These were
 values the spec left open; they are now fixed for these vectors.
 
-1. Gateway identity: `{"name": "codemode-gateway", "version": "0.3.0"}` (the package version; a version bump changes
+1. Gateway identity: `{"name": "codemode-gateway", "version": "0.3.1"}` (the package version; a version bump changes
    every vector that carries an `initialize` or discover result); no `instructions`; for 2026-07-28 it sits in
    `_meta["io.modelcontextprotocol/serverInfo"]` of the discover result.
 2. Discover result: `supportedVersions` newest first, `["2026-07-28", "2025-11-25"]`; `ttlMs: 0`, `cacheScope: "private"`.
@@ -331,19 +331,19 @@ SHA-256 of each file's exact bytes (the folder is stored with `-text` in `.gitat
 
 | Vector | SHA-256 |
 |---|---|
-| `2025-11-25/g-discovery.json` | `f0d80f7c30f493527f2a6bcbe2acf14d8838d0e210ac67aa0a9cb662f0a99745` |
-| `2025-11-25/g-display-and-closed.json` | `92415e1b1150c100dec4b5686e97d9009e8e3815e0a7dc2201258d83bffd8ea8` |
-| `2025-11-25/g-no-servers.json` | `448fe6386572392d672f69ddfd0088da027718a877133a8f987848a9fd967b11` |
-| `2025-11-25/g-run-code-legacy-synth.json` | `e02924a52762636dee190186d7d2be53d371a8de15f8be95e98568a9af119346` |
-| `2025-11-25/g-run-code.json` | `818a24f717450aa88767016d29faaae2e8983f0bf355d4aa44b89909a1854bc3` |
-| `2025-11-25/h-deadline-and-list-changed.json` | `10ea8f1c7fe9120c06f6c02a89bf98108f7c49557b37045642c80bd9fa1e98f4` |
-| `2025-11-25/h-legacy-synth.json` | `f75fdd2a36040d3618724560d96417ad869db955d43d52a3479b21b385bfcb8a` |
-| `2025-11-25/h-modern-synth.json` | `a59894b6273b1fc70eead1aa515949422cd7827a1956e854fe76980f40fe3bd6` |
-| `2025-11-25/h-unexpressible-and-null.json` | `e5debf728f1ab7c59632ea598455e4345f9474a01dbbc24c96e96c750ec12eb7` |
-| `2025-11-25/initialize-identity-mismatch.json` | `753198b91e0a38a45f7dc401223170d67be9ed191aa90d50cf2abf6154d5808d` |
+| `2025-11-25/g-discovery.json` | `ca5d3b56996914e0ccb3d247d9a8b0e605466f274254c97491ea6bfbb700c663` |
+| `2025-11-25/g-display-and-closed.json` | `db4f2d360f989552ab0ef2ba3c38d3c96538789f0cbccf8d0de81e8d29a05b4a` |
+| `2025-11-25/g-no-servers.json` | `216c89ba0935c21d4efd1a3df0df41992550939cd1d2de58eddb86c19ba448dc` |
+| `2025-11-25/g-run-code-legacy-synth.json` | `8d583ed61601fce684afcaecbd425c1ebc47c30069157f40fff62ec742b35302` |
+| `2025-11-25/g-run-code.json` | `13e038a85e4a2b34450f66b2c99baf5cc20cec64abcdba3672668ca8ea64a764` |
+| `2025-11-25/h-deadline-and-list-changed.json` | `9b725d57ba6042ea0cdaf47f30a1c0f55f30809e27d052849374ddaa7d92c0a0` |
+| `2025-11-25/h-legacy-synth.json` | `d90f49871c5ad0ad19d179565381212dfb8dda928cd66f72b2e81ebeaf7c0144` |
+| `2025-11-25/h-modern-synth.json` | `21910afa57a2ccaba19b93dba03c8a5e9b87cb7bfb8cc5c22bc0d419f4af4c81` |
+| `2025-11-25/h-unexpressible-and-null.json` | `671f934d0944124c62cf52e2d9cf3de61d0c337cc0f2090013530b87233fa371` |
+| `2025-11-25/initialize-identity-mismatch.json` | `71334d3dc474db80a97207bf92fd58162db076b041903f557b41e241291e022c` |
 | `2025-11-25/initialize-identity-missing.json` | `0c917b86e1dc35cf5162905e286751f506c5792c1f8606ecfb5d9f4097bb95be` |
-| `2025-11-25/initialize-proposes-2026.json` | `dc3657c1992e2419307c590ac3a82253c9c7d9f05156eece2cc8fe604abe3b46` |
-| `2025-11-25/initialize-third-revision.json` | `53c6c54034a517d318891f901d5bbfe4e321104c1e42c1d638d10c1112ce8f1d` |
+| `2025-11-25/initialize-proposes-2026.json` | `ab9ea49eaf3ae88dd4e029d27c9f835c2610b24ec8970c94005b5558c8a6dcd2` |
+| `2025-11-25/initialize-third-revision.json` | `dcf1894e8d90d62278615384dc30a8dff2d3bb1b5fb295d563d879430a1d6e81` |
 | `2026-07-28/g-list-downstream-error.json` | `7443a7b7b87cade74886a80fb597f817fa0322bbafd254ab55e7c2f20c4a46a0` |
 | `2026-07-28/g-run-code-legacy-synth.json` | `15f4b783017c428a74c353c113116759d3a2e79a1e98fd52ce8392851f6c6b14` |
 | `2026-07-28/g-run-code.json` | `fc5d69cfd3619bb1188fab1b6e43f18ef2f07e8f5f9943aad2a837c7d13c97df` |
@@ -356,7 +356,7 @@ SHA-256 of each file's exact bytes (the folder is stored with `-text` in `.gitat
 | `2026-07-28/h-modern-synth.json` | `5c514e5fbc649a9d21d2c8f6558b9d55c0ddf5dcaba949f49cfccdf070654a53` |
 | `2026-07-28/h-negotiation-third-revision.json` | `e58a4692abb81603eba9da8078ea7383417f3fe5b710f7f4364e1432b893b09e` |
 | `2026-07-28/h-scripted-replies.json` | `2a72f272eb7518cceaf5f552eb99522277e83e5726ccc6e3736982966a495703` |
-| `2026-07-28/lifecycle-discover.json` | `270accfd05494ea9cbec36d46473043954d279e963ab6619db064716d646b235` |
+| `2026-07-28/lifecycle-discover.json` | `7eed8cd8eaac1d6b24018853654eb208c7920a7d4211edab2d12e11799f74ccc` |
 
 ## 8. Relay vectors (m2-run-code R12)
 

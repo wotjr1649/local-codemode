@@ -9,4 +9,4 @@ MCP-Protocol-Version: 2026-07-28
 Mcp-Method: tools/call
 Mcp-Name: microsoft_docs_fetch
 
-{"id":4,"jsonrpc":"2.0","method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"codemode-gateway","version":"0.3.0"},"io.modelcontextprotocol/protocolVersion":"2026-07-28","progressToken":3},"arguments":{"url":"https://learn.microsoft.com/en-us/dotnet/api/system.int16.maxvalue?view=net-10.0"},"name":"microsoft_docs_fetch"}}
+{"id":4,"jsonrpc":"2.0","method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"codemode-gateway","version":"0.3.1"},"io.modelcontextprotocol/protocolVersion":"2026-07-28","progressToken":3},"arguments":{"url":"https://learn.microsoft.com/en-us/dotnet/api/system.int16.maxvalue?view=net-10.0"},"name":"microsoft_docs_fetch"}}
