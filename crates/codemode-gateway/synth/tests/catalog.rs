@@ -577,6 +577,111 @@ async fn slow_answers_after_seven_seconds() {
     session.cancel().await.unwrap();
 }
 
+/// A raw 2026-07-28 `slow` call.
+fn slow(id: u32, arguments: Value) -> Value {
+    let mut call = discover(id, true);
+    call["method"] = json!("tools/call");
+    call["params"]["name"] = json!("slow");
+    call["params"]["arguments"] = arguments;
+    call
+}
+
+/// long-parallel-runs S11: `meet` n holds calls until n of them wait and then answers them newest first, so that a
+/// client's calls overlap and their replies cross. The order is read on the wire.
+#[tokio::test]
+async fn slow_meet_waits_for_all_and_answers_newest_first() {
+    let (read, mut write) = tokio::io::split(start_server(Options::default()));
+    let mut read = BufReader::new(read).lines();
+    for id in 1..=64 {
+        if id == 64 {
+            let early = tokio::time::timeout(Duration::from_millis(200), read.next_line()).await;
+            assert!(early.is_err(), "answered before all 64 wait: {early:?}");
+        }
+        let line = format!("{}\n", slow(id, json!({"meet": 64, "ms": 3_600_000})));
+        write.write_all(line.as_bytes()).await.unwrap();
+    }
+    for id in (1..=64).rev() {
+        let line = tokio::time::timeout(STEP, read.next_line())
+            .await
+            .expect("a reply within the step limit")
+            .unwrap()
+            .expect("a reply line");
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply["id"], json!(id), "{reply}");
+        assert_eq!(
+            reply["result"]["content"][0]["text"], "slow done",
+            "{reply}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_cancelled_meet_call_leaves_the_count_at_once() {
+    let (read, mut write) = tokio::io::split(start_server(Options::default()));
+    let mut read = BufReader::new(read).lines();
+    let cancel =
+        json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}});
+    for line in [
+        slow(1, json!({"meet": 2, "ms": 60_000})),
+        cancel,
+        slow(2, json!({"meet": 2, "ms": 200})),
+    ] {
+        write
+            .write_all(format!("{line}\n").as_bytes())
+            .await
+            .unwrap();
+    }
+    // The cancelled call gets no reply, and the next one finds nobody to meet.
+    let line = tokio::time::timeout(STEP, read.next_line())
+        .await
+        .expect("a reply within the step limit")
+        .unwrap()
+        .expect("a reply line");
+    let reply: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(reply["id"], json!(2), "{reply}");
+    assert_eq!(
+        reply["result"]["content"][0]["text"],
+        tools::MEET_TIMEOUT_TEXT,
+        "{reply}"
+    );
+}
+
+#[tokio::test]
+async fn slow_takes_a_wait_and_a_meeting_that_times_out_leaves_the_count() {
+    let (session, _client) = connect(false, Rev::Modern).await;
+    let start = Instant::now();
+    let result = complete(&session, "slow", json!({"ms": 50})).await;
+    let elapsed = start.elapsed();
+    assert!(elapsed >= Duration::from_millis(50) && elapsed < tools::SLOW_DELAY);
+    assert_eq!(texts(&result), ["slow done"]);
+
+    // Alone, a meeting call answers after its wait with a tool error, and it no longer counts for the next one.
+    for _ in 0..2 {
+        let alone = complete(&session, "slow", json!({"meet": 2, "ms": 50})).await;
+        assert_eq!(alone.is_error, Some(true));
+        assert_eq!(texts(&alone), [tools::MEET_TIMEOUT_TEXT]);
+    }
+    // Calls meet only calls that ask for the same number.
+    let (two, three) = tokio::join!(
+        complete(&session, "slow", json!({"meet": 2, "ms": 100})),
+        complete(&session, "slow", json!({"meet": 3, "ms": 100})),
+    );
+    assert_eq!((two.is_error, three.is_error), (Some(true), Some(true)));
+
+    for bad in [
+        json!({"ms": 0}),
+        json!({"ms": 3_600_001}),
+        json!({"ms": "5"}),
+        json!({"meet": 1}),
+        json!({"meet": 65}),
+        json!({"ms": 5, "x": 1}),
+    ] {
+        let refused = complete(&session, "slow", bad.clone()).await;
+        assert_eq!(texts(&refused), [tools::ARGUMENT_ERROR_TEXT], "{bad}");
+    }
+    session.cancel().await.unwrap();
+}
+
 #[tokio::test]
 async fn dataset_pages_are_fixed() {
     // Pinned independently of the formulas: the categories and amounts of ids 1-200 in order.

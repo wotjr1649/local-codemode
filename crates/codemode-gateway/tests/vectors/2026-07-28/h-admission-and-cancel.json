@@ -1,6 +1,6 @@
 {
   "name": "h-admission-and-cancel",
-  "purpose": "1 active and 32 waiting H calls (one waiting call malformed); the 34th (malformed) gets JSON-RPC Busy; the malformed waiting call is cancelled (and again, a no-op) with no response; ID-less and null-ID cancels and a subscription notification are dropped; the active call is cancelled after send start (outcome_unknown, one downstream cancel); the rest run in order.",
+  "purpose": "4 active (three slow calls hold three of the four places to the end) and 32 waiting H calls (one waiting call malformed); the 34th (malformed) gets JSON-RPC Busy; the malformed waiting call is cancelled (and again, a no-op) with no response; ID-less and null-ID cancels and a subscription notification are dropped; the active call is cancelled after send start (outcome_unknown, one downstream cancel); the rest run in order; the three slow calls are cancelled last.",
   "host_revision": "2026-07-28",
   "synth": {
     "kind": "normal"
@@ -42,6 +42,66 @@
     {
       "send": {
         "jsonrpc": "2.0",
+        "id": 101,
+        "method": "tools/call",
+        "params": {
+          "name": "synth__slow",
+          "arguments": {},
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {
+              "name": "claude-code",
+              "version": "1.0.0"
+            }
+          }
+        }
+      },
+      "after": "downstream:tools/call:1"
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 102,
+        "method": "tools/call",
+        "params": {
+          "name": "synth__slow",
+          "arguments": {},
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {
+              "name": "claude-code",
+              "version": "1.0.0"
+            }
+          }
+        }
+      },
+      "after": "downstream:tools/call:1"
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 103,
+        "method": "tools/call",
+        "params": {
+          "name": "synth__slow",
+          "arguments": {},
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {
+              "name": "claude-code",
+              "version": "1.0.0"
+            }
+          }
+        }
+      },
+      "after": "downstream:tools/call:1"
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
         "id": 2,
         "method": "tools/call",
         "params": {
@@ -59,7 +119,7 @@
           }
         }
       },
-      "after": "downstream:tools/call:1"
+      "after": "downstream:tools/call:4"
     },
     {
       "send": {
@@ -786,6 +846,34 @@
           "requestId": 1
         }
       }
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "method": "notifications/cancelled",
+        "params": {
+          "requestId": 101
+        }
+      },
+      "after": "response:32"
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "method": "notifications/cancelled",
+        "params": {
+          "requestId": 102
+        }
+      }
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "method": "notifications/cancelled",
+        "params": {
+          "requestId": 103
+        }
+      }
     }
   ],
   "expected": {
@@ -1334,12 +1422,15 @@
     ],
     "no_response": [
       1,
-      33
+      33,
+      101,
+      102,
+      103
     ],
     "downstream_sends": {
       "tools/list": 0,
-      "tools/call": 32,
-      "notifications/cancelled": 1
+      "tools/call": 35,
+      "notifications/cancelled": 4
     },
     "synth_starts": 2,
     "record": {

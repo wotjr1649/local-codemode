@@ -118,7 +118,8 @@
             }
           }
         }
-      }
+      },
+      "after": "response:1"
     },
     {
       "send": {
@@ -140,7 +141,8 @@
             }
           }
         }
-      }
+      },
+      "after": "response:2"
     },
     {
       "send": {
@@ -162,7 +164,8 @@
             }
           }
         }
-      }
+      },
+      "after": "response:3"
     }
   ],
   "expected": {
@@ -216,14 +219,19 @@
             },
             {
               "name": "run_code",
-              "description": "Runs JavaScript in a fresh isolated Worker with no file, network or process access. Call allowed tools with the synchronous tools.call(server_id, tool_id, args); tools.search(query) and tools.describe(server_id, tool_id) discover them. The value of the last expression statement is returned as JSON; there is no top-level return. No await: Promises never settle. The input argument is ignored. Limits: 64 KiB code, 20 s, 32 calls, 1 MiB result.",
+              "description": "Runs JavaScript in an isolated Worker with no file, network or process access. Each call gets a fresh JavaScript runtime. Call allowed tools with await tools.call(server_id, tool_id, args); tools.search(query) and tools.describe(server_id, tool_id) discover them. All three return Promises; Promise.all, allSettled and race work. tools.wait(ms) resolves after ms and sends nothing: to poll, wait between status calls. A run ends only after every call and wait it started has finished. At most 8 calls run at once and may finish in any order: await writes one by one when order matters. The value of the last expression statement is returned as JSON; there is no top-level return. No other timers. The input argument is ignored. timeout_seconds: 1 to 3600, default 120. Limits: 64 KiB code, 128 calls, 1 MiB result.",
               "inputSchema": {
                 "type": "object",
                 "properties": {
                   "code": {
                     "type": "string"
                   },
-                  "input": {}
+                  "input": {},
+                  "timeout_seconds": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 3600
+                  }
                 },
                 "required": [
                   "code"

@@ -25,7 +25,7 @@ use rmcp::service::{
 };
 use rmcp::transport::async_rw::AsyncRwTransport;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, SemaphorePermit, watch};
 use tokio::time::{Instant, sleep_until, timeout_at};
 
 use crate::broker::{Decision, Principal, Registration, Target, decide};
@@ -76,7 +76,7 @@ pub const EVICT_GRACE: Duration = Duration::from_secs(60);
 pub const CAPACITY_WAIT: Duration = Duration::from_secs(10);
 /// server-scale S5: the listing pages one collection step reads from a server.
 pub const STEP_PAGES: u32 = 8;
-/// server-scale S5: how long a background collection step holds the admission slot.
+/// server-scale S5: how long a background collection step holds its direct place.
 pub const STEP_HOLD: Duration = Duration::from_secs(3);
 /// server-scale S5: the catalog's total entry bytes (serialized JSON) and tools.
 pub const CATALOG_BYTES: usize = 16 * 1024 * 1024;
@@ -242,6 +242,8 @@ struct Link {
     exit_owed: AtomicBool,
     /// An earlier child of this link was released with its exit unconfirmed: never cleared.
     unsettled: AtomicBool,
+    /// long-parallel-runs S3: the one place in flight of a `"parallel": false` link, taken in arrival order.
+    turn: Option<Semaphore>,
     /// server-scale S1: never stopped for idleness, eviction or collection cleanup.
     keep_alive: bool,
     /// server-scale S4: a tools/call send started on the current connection.
@@ -391,12 +393,6 @@ pub struct Downstream {
     watched: AtomicBool,
     /// server-scale S5: completed sweeps, and whether one runs now (for observers such as tests).
     sweeps: watch::Sender<(u64, bool)>,
-    /// The most recent core writer's fate (m3 R6): while it is not positively settled, no further core starts.
-    /// One slot, replaced only by a start that was admitted, so a stuck writer never accumulates history.
-    core_writer: Mutex<Option<Arc<WriterFate>>>,
-    /// The most recent core stdout reader's slot: like the writer's, replaced only by an admitted start, and only once
-    /// the earlier one was positively resolved.
-    core_reader: Mutex<Option<Arc<ReaderFate>>>,
     /// A unit-test stand-in for a link's child in the shutdown stage ([`StandIn`]).
     #[cfg(test)]
     stand_in: Mutex<Option<Arc<StandIn>>>,
@@ -470,116 +466,18 @@ impl StandIn {
     }
 }
 
-/// How the core's stdout reader stands. Only `Resolved` lets another core start: the reader saw the stream's end
-/// itself, or its owner was lost and the one raw read it left in flight then completed (or none was in flight, or no
-/// reader was ever created). A reader still reading, one whose read stayed unobserved at its bound, and one whose task
-/// failed all keep the refusal; the process's exit is a separate fact.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ReadFate {
-    /// Acquired for a start that has not created its reader.
-    Reserved,
-    Reading,
-    /// The owner was lost with one raw read in flight, which a bounded settlement is observing.
-    Settling,
-    Resolved,
-    Unobserved,
+/// What one relayed call of a run lists. The calls of a run are polled side by side in one task, so what each one
+/// listed is kept in its own log instead of the request's.
+#[derive(Debug, Default)]
+pub(crate) struct CallLog {
+    /// The list pages this call sent.
+    pub lists: AtomicU64,
+    /// The connections a discovery of this call listed on (p4-server-registry S8).
+    pub listed: Mutex<Binding>,
 }
 
-pub(crate) struct ReaderFate {
-    state: Mutex<ReadFate>,
-}
-
-impl ReaderFate {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            state: Mutex::new(ReadFate::Reserved),
-        })
-    }
-
-    pub(crate) fn get(&self) -> ReadFate {
-        *self.state.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// Forward only: an end (`Resolved` or `Unobserved`) is never undone.
-    pub(crate) fn to(&self, next: ReadFate) {
-        let rank = |fate: ReadFate| match fate {
-            ReadFate::Reserved => 0,
-            ReadFate::Reading => 1,
-            ReadFate::Settling => 2,
-            ReadFate::Resolved | ReadFate::Unobserved => 3,
-        };
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if rank(next) > rank(*state) {
-            *state = next;
-        }
-    }
-}
-
-/// How one core writer stands. Only `Settled` lets another core start: it is reached by the writer's own end after
-/// every byte its adapter accepted was observed flushed (or none was accepted). Neither an adapter drop nor a task
-/// that merely ended is a settlement, and the process's exit is a separate fact.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Fate {
-    /// Not ended and not inside adapter I/O (idle, or about to take its next step).
-    Running,
-    /// Inside a write or flush its adapter has not completed.
-    Parked,
-    Settled,
-    /// A write or flush returned an error.
-    Failed,
-    /// The absolute bound passed inside adapter I/O: its outcome was never observed.
-    Unobserved,
-    /// The writer's task was cancelled or unwound before it reached its own end.
-    Lost,
-}
-
-/// The shared, observable fate of one core writer. The first end wins; an end is final.
-pub(crate) struct WriterFate {
-    state: tokio::sync::watch::Sender<Fate>,
-}
-
-impl WriterFate {
-    pub(crate) fn new() -> Arc<Self> {
-        Arc::new(Self {
-            state: tokio::sync::watch::channel(Fate::Running).0,
-        })
-    }
-
-    pub(crate) fn get(&self) -> Fate {
-        *self.state.borrow()
-    }
-
-    /// Moves between `Running` and `Parked` only: an end is never undone.
-    pub(crate) fn park(&self, parked: bool) {
-        let to = if parked { Fate::Parked } else { Fate::Running };
-        self.state.send_if_modified(|f| {
-            let open = matches!(*f, Fate::Running | Fate::Parked) && *f != to;
-            if open {
-                *f = to;
-            }
-            open
-        });
-    }
-
-    /// Records the writer's end (any fate but `Running` and `Parked`); the first one wins.
-    pub(crate) fn end(&self, fate: Fate) {
-        self.state.send_if_modified(|f| {
-            let open = matches!(*f, Fate::Running | Fate::Parked);
-            if open {
-                *f = fate;
-            }
-            open
-        });
-    }
-
-    /// Resolves once the writer is neither idle nor about to move: it ended, or is inside adapter I/O.
-    pub(crate) async fn quiet(&self) -> Fate {
-        let mut rx = self.state.subscribe();
-        match rx.wait_for(|f| *f != Fate::Running).await {
-            Ok(f) => *f,
-            Err(_) => self.get(),
-        }
-    }
+tokio::task_local! {
+    pub(crate) static CALL_LOG: Arc<CallLog>;
 }
 
 /// Drives every future to its end together.
@@ -645,6 +543,7 @@ impl Downstream {
                     child: Mutex::new(None),
                     exit_owed: AtomicBool::new(false),
                     unsettled: AtomicBool::new(false),
+                    turn: (!server.parallel).then(|| Semaphore::new(1)),
                     keep_alive: server.keep_alive,
                     called: AtomicBool::new(false),
                     restarted: AtomicBool::new(false),
@@ -684,8 +583,6 @@ impl Downstream {
             revision: watch::Sender::new(0),
             watched: AtomicBool::new(false),
             sweeps: watch::Sender::new((0, false)),
-            core_writer: Mutex::new(None),
-            core_reader: Mutex::new(None),
             #[cfg(test)]
             stand_in: Mutex::new(None),
         }
@@ -704,51 +601,6 @@ impl Downstream {
     #[cfg(test)]
     pub(crate) fn install_stand_in(&self, stand_in: Arc<StandIn>) {
         *self.stand_in.lock().unwrap_or_else(|e| e.into_inner()) = Some(stand_in);
-    }
-
-    /// The most recent core writer, if any: another core start needs its positive settlement (m3 R6).
-    pub(crate) fn core_writer(&self) -> Option<Arc<WriterFate>> {
-        self.core_writer.lock().unwrap().clone()
-    }
-
-    /// Acquires the one reader slot of the next core start, atomically with the check that the earlier one was
-    /// positively resolved; `None` refuses the start.
-    pub(crate) fn acquire_reader(&self) -> Option<Arc<ReaderFate>> {
-        let mut slot = self.core_reader.lock().unwrap_or_else(|e| e.into_inner());
-        if slot
-            .as_ref()
-            .is_some_and(|earlier| earlier.get() != ReadFate::Resolved)
-        {
-            return None;
-        }
-        let fate = ReaderFate::new();
-        *slot = Some(fate.clone());
-        Some(fate)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn reader_fate(&self) -> Option<ReadFate> {
-        self.core_reader
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .map(|fate| fate.get())
-    }
-
-    /// Records the one core writer whose settlement must be observed before the next core start.
-    pub(crate) fn hold_core_writer(&self, fate: Arc<WriterFate>) {
-        *self.core_writer.lock().unwrap() = Some(fate);
-    }
-
-    /// The guard's retirement of `owner` for a decision the relay takes under the Host's order gate, at the instant a
-    /// core frame completes: the same operation as [`RequestScope::abandon`] without taking the gate again. `held`
-    /// proves the caller holds the downstream's gate; the wake ([`Self::wake_guard`]) follows its release.
-    pub(crate) fn retire_owner(
-        &self,
-        owner: &RequestBudget,
-        held: &guard::Ordered<'_>,
-    ) -> Option<&'static str> {
-        owner.abandon_ordered(held)
     }
 
     /// Wakes every link's blocked downstream writer to look at its owner's authority again. Takes no gate.
@@ -872,7 +724,7 @@ impl Downstream {
     fn begin_collect(&self, deadline: Instant) -> RequestScope<'_> {
         RequestScope {
             downstream: self,
-            // Owned by no Host admission: the step holds the admission slot itself (Gate::try_hold).
+            // Owned by no Host admission: the step holds a direct place itself (Gate::try_hold).
             budget: {
                 let budget = self.common.gate.collection(deadline);
                 budget.cap_sends(STEP_PAGES);
@@ -1086,7 +938,7 @@ impl Downstream {
             {
                 continue;
             }
-            // The step holds the admission slot only while no Host work request is active or waiting.
+            // long-parallel-runs S4: the step takes a direct place only while no direct request waits.
             let hold = loop {
                 match self.common.gate.try_hold() {
                     Ok(hold) => break Some(hold),
@@ -1494,7 +1346,7 @@ impl Downstream {
             if matches!(*link.phase.borrow(), Phase::Starting) {
                 link.stop_when_open.store(true, Ordering::SeqCst);
             } else {
-                self.stop(link);
+                self.stop(link, None);
             }
         }
     }
@@ -1641,11 +1493,12 @@ impl Downstream {
     }
 
     /// server-scale S3: stops one eviction candidate for a start (of the request of `budget`, if any): an open link
-    /// without `keepAlive` and with nothing in flight, that this request used or that no request refers to and has been
-    /// unused for [`EVICT_GRACE`]; the least recently used first. The link it stopped, if any.
+    /// without `keepAlive` and with nothing in flight, that this request used and no other live request did, or that
+    /// no request refers to and has been unused for [`EVICT_GRACE`]; the least recently used first. The link it
+    /// stopped, if any.
     fn evict(&self, budget: Option<&RequestBudget>) -> Option<Arc<Link>> {
         let now = Instant::now();
-        let candidate = self
+        let mut candidates: Vec<_> = self
             .links
             .iter()
             .filter_map(|link| {
@@ -1655,9 +1508,12 @@ impl Downstream {
                     && now.saturating_duration_since(since) >= EVICT_GRACE;
                 (own || idle).then_some((since, link))
             })
-            .min_by_key(|(since, _)| *since)
-            .map(|(_, link)| link.clone())?;
-        self.stop(&candidate).then_some(candidate)
+            .collect();
+        candidates.sort_by_key(|(since, _)| *since);
+        candidates
+            .into_iter()
+            .find(|(_, link)| self.stop(link, budget))
+            .map(|(_, link)| link.clone())
     }
 
     /// server-scale S3: the next instant an open link no request refers to becomes an eviction candidate by its grace.
@@ -1671,19 +1527,12 @@ impl Downstream {
             .min()
     }
 
-    /// server-scale S3: a normal stop of an open link: its connection closes as `Stopped` (the close watcher ends a
+    /// server-scale S3: a normal stop of an open link no other live request than `own` uses: its connection closes as `Stopped` (the close watcher ends a
     /// child and observes its exit), its start bound resets and it may start again on a later need. True when this
     /// call stopped it.
-    fn stop(&self, link: &Arc<Link>) -> bool {
+    fn stop(&self, link: &Arc<Link>, own: Option<&RequestBudget>) -> bool {
         let state = link.state();
-        if matches!(*link.phase.borrow(), Phase::Starting)
-            || state.closed().is_some()
-            || !state.flight_idle()
-        {
-            return false;
-        }
-        state.close(SynthClose::Stopped);
-        if state.closed() != Some(SynthClose::Stopped) {
+        if matches!(*link.phase.borrow(), Phase::Starting) || !state.stop_unused(own) {
             return false;
         }
         link.starts.store(0, Ordering::SeqCst);
@@ -1703,7 +1552,7 @@ impl Downstream {
             let due = (*link.idle_since.lock().unwrap())
                 .is_some_and(|since| now.saturating_duration_since(since) >= IDLE_STOP);
             if due && !link.keep_alive && !SynthState::requests_refer(&state) {
-                self.stop(link);
+                self.stop(link, None);
             }
         }
     }
@@ -1867,6 +1716,9 @@ impl Drop for Sent<'_> {
         let Some(link) = self.link else { return };
         if !self.receipt.started() {
             return;
+        }
+        if !self.call {
+            let _ = CALL_LOG.try_with(|log| log.lists.fetch_add(1, Ordering::Relaxed));
         }
         if self.call {
             link.called.store(true, Ordering::SeqCst);
@@ -2233,11 +2085,8 @@ async fn connect(
     let owner = state.join(&common.gate.unbound(deadline));
     state.set_negotiator(&owner);
     let connected = negotiate(common, link, state, deadline).await;
-    if connected.is_ok() {
-        // It stays the negotiator, so a startup line the SDK queued last is still owned, but no longer takes the
-        // connection's later messages.
-        state.idle(&owner);
-    } else {
+    // A connected link keeps the scope as its negotiator, so a startup line the SDK queued last is still owned.
+    if connected.is_err() {
         state.end_request(&owner);
     }
     connected
@@ -2566,7 +2415,7 @@ impl RequestScope<'_> {
         let (view, bound) = self.downstream.look(id);
         // A result built from a ready entry is bound to its listing (S6).
         if let Some(bound) = bound {
-            self.listed.lock().unwrap().push(bound);
+            self.with_listed(|listed| listed.push(bound));
         }
         view
     }
@@ -2578,6 +2427,19 @@ impl RequestScope<'_> {
 
     pub(crate) fn owner(&self) -> &Arc<RequestBudget> {
         &self.budget
+    }
+
+    /// The bindings of what is being listed: the call's own inside a run's call, else the request's.
+    fn with_listed(&self, f: impl FnOnce(&mut Binding)) {
+        let mut f = Some(f);
+        let _ = CALL_LOG.try_with(|log| {
+            if let Some(f) = f.take() {
+                f(&mut log.listed.lock().unwrap());
+            }
+        });
+        if let Some(f) = f {
+            f(&mut self.listed.lock().unwrap());
+        }
     }
 
     pub fn deadline(&self) -> Instant {
@@ -2626,10 +2488,10 @@ impl RequestScope<'_> {
         self.budget.bytes.load(Ordering::Relaxed)
     }
 
-    /// Makes `call` the relay call this scope serves. The receipt returned is bound to the next tools/call sent for
-    /// it and outlives the call's future: an abandoned call keeps what the guard accepted.
-    pub fn relay(&self, call: u64) -> Arc<Receipt> {
-        self.budget.bind_relay(call)
+    /// Starts a relay call of this scope. The receipt returned is bound to the next tools/call sent for it and
+    /// outlives the call's future: an abandoned call keeps what the guard accepted.
+    pub fn relay(&self) -> Arc<Receipt> {
+        self.budget.bind_relay()
     }
 
     /// One downstream tools/list; needs `Target::Server` allowed. The SDK cache is disabled, so this always sends.
@@ -2649,30 +2511,42 @@ impl RequestScope<'_> {
         let work = Work::List {
             cursor: params.cursor.clone(),
         };
-        let on = self.prepare(id, 1).await?;
+        let (on, _turn) = self.prepare(id, 1).await?;
         // The discovery that reads this page takes its metadata from this connection: part of its binding (S8).
-        {
-            let mut listed = self.listed.lock().unwrap();
+        self.with_listed(|listed| {
             let known = listed.iter().any(|entry| {
                 matches!(entry, guard::BindingEntry::Live(s) if s.as_ptr() == Arc::as_ptr(&on.state))
             });
             if !known {
                 listed.push(guard::BindingEntry::Live(Arc::downgrade(&on.state)));
             }
-        }
-        let (receipt, token) = self.issue(&on, work)?;
+        });
+        let (receipt, token) = self.issue(&on, work, None)?;
         let _sent = self.effects(id, &receipt, false);
         self.tag(&on, &mut params.meta, token.op);
-        self.race(&on, &receipt, false, on.peer.list_tools(Some(params)))
-            .await
+        // The SDK's cache lock spends cooperative budget before it takes the id and queues the line; unconstrained, it
+        // cannot yield in between, so lines reach the writer in id order.
+        let sent = tokio::task::coop::unconstrained(on.peer.list_tools(Some(params)));
+        self.race(&receipt, false, sent).await
     }
 
     /// One downstream tools/call through rmcp's variant-preserving call; needs `Target::Tool` allowed for this name.
-    /// The decision names the tool and the normalized arguments.
-    pub async fn call_tool(
+    /// The decision names the tool and the normalized arguments. The receipt of [`Self::relay`] is taken now, so
+    /// each call keeps its own however the calls are polled.
+    pub fn call_tool<'s>(
+        &'s self,
+        target: &'s Target,
+        params: CallToolRequestParams,
+    ) -> impl Future<Output = Result<CallToolResponse, SendError>> + 's {
+        let receipt = self.budget.take_relay();
+        self.call_with(target, params, receipt)
+    }
+
+    async fn call_with(
         &self,
         target: &Target,
         params: CallToolRequestParams,
+        relay: Option<Arc<Receipt>>,
     ) -> Result<CallToolResponse, SendError> {
         let Target::Tool(id, tool) = target else {
             return Err(SendError::Denied);
@@ -2693,13 +2567,13 @@ impl RequestScope<'_> {
             arguments: serde_json::Value::Object(params.arguments.clone().unwrap_or_default()),
         };
         // The call and its possible cancellation.
-        let on = self.prepare(id, 2).await?;
-        let (receipt, token) = self.issue(&on, work)?;
+        let (on, _turn) = self.prepare(id, 2).await?;
+        let (receipt, token) = self.issue(&on, work, relay)?;
         let _sent = self.effects(id, &receipt, true);
         self.tag(&on, &mut params.meta, token.op);
-        let mut out = self
-            .race(&on, &receipt, true, on.peer.call_tool_once(params))
-            .await;
+        // As for a list page: from taking the id to queueing the line there is no yield.
+        let sent = tokio::task::coop::unconstrained(on.peer.call_tool_once(params));
+        let mut out = self.race(&receipt, true, sent).await;
         if let Some(link) = ds.link(id)
             && restart_signal(link, &mut out)
         {
@@ -2730,9 +2604,14 @@ impl RequestScope<'_> {
 
     /// Issues the single-use decision for the one message the SDK is about to queue. The token retires exactly this
     /// operation's decision when it is dropped, however the operation ends.
-    fn issue<'o>(&self, on: &'o On, work: Work) -> Result<(Arc<Receipt>, Token<'o>), SendError> {
+    fn issue<'o>(
+        &self,
+        on: &'o On,
+        work: Work,
+        receipt: Option<Arc<Receipt>>,
+    ) -> Result<(Arc<Receipt>, Token<'o>), SendError> {
         on.state
-            .issue(&on.receive, work, on.generation)
+            .issue_with(&on.receive, work, on.generation, receipt)
             .map(|(receipt, op)| {
                 (
                     receipt,
@@ -2779,8 +2658,12 @@ impl RequestScope<'_> {
     }
 
     /// The request's scope on the ready link of server `id`, starting or waiting for the link within the request's
-    /// own deadline (S7).
-    async fn prepare(&self, id: &str, need: u32) -> Result<On, SendError> {
+    /// own deadline (S7), and on a `"parallel": false` link its turn, held until the operation ends.
+    async fn prepare(
+        &self,
+        id: &str,
+        need: u32,
+    ) -> Result<(On, Option<SemaphorePermit<'_>>), SendError> {
         if self.budget.list_changed.load(Ordering::Acquire) {
             return Err(SendError::Unavailable);
         }
@@ -2789,8 +2672,36 @@ impl RequestScope<'_> {
         }
         let ds = self.downstream;
         let link = ds.link(id).ok_or(SendError::Unavailable)?;
-        let (state, peer, generation) = ds.ready(link, &self.budget).await?;
-        let receive = self.join(&state);
+        let mut turn = None;
+        let on = loop {
+            let (state, peer, generation) = ds.ready(link, &self.budget).await?;
+            let receive = self.join(&state);
+            // A normal stop that came before this request joined lost nothing: the link starts again.
+            if state.closed() == Some(SynthClose::Stopped) {
+                continue;
+            }
+            let on = On {
+                state,
+                receive,
+                peer,
+                generation,
+            };
+            if let Some(queue) = &link.turn
+                && turn.is_none()
+            {
+                // long-parallel-runs S4: a collection step ignores runs, so it must not wait behind a long call of
+                // one: the server is busy, not failed.
+                turn = if self.collect.load(Ordering::SeqCst) {
+                    Some(queue.try_acquire().map_err(|_| SendError::Busy)?)
+                } else {
+                    self.turn(queue, &on).await?
+                };
+                if on.state.closed() == Some(SynthClose::Stopped) {
+                    continue;
+                }
+            }
+            break on;
+        };
         // The send boundary enforces the budget; this only skips a send it would withhold.
         if self.budget.room() < need {
             return Err(SendError::ResourceLimit {
@@ -2798,12 +2709,41 @@ impl RequestScope<'_> {
                 received: false,
             });
         }
-        Ok(On {
-            state,
-            receive,
-            peer,
-            generation,
-        })
+        Ok((on, turn))
+    }
+
+    /// Waits in arrival order for the one place in flight of a `"parallel": false` link. The wait ends without the
+    /// place when the request may send nothing any more or the connection closed: [`Self::issue`] then refuses with
+    /// nothing sent.
+    async fn turn<'q>(
+        &self,
+        queue: &'q Semaphore,
+        on: &On,
+    ) -> Result<Option<SemaphorePermit<'q>>, SendError> {
+        let mut moved = on.state.watch_epoch();
+        let mut closed = on.state.watch_closed();
+        let mut host = self.budget.host_watch();
+        // Kept across wakes: the place in the queue stays.
+        let mut acquire = std::pin::pin!(queue.acquire());
+        loop {
+            if !self.budget.owner_live() || self.budget.tripped() || on.state.closed().is_some() {
+                return Ok(None);
+            }
+            tokio::select! {
+                biased;
+                () = sleep_until(self.deadline()) => return Err(SendError::Timeout { dispatched: false }),
+                _ = closed.changed() => {}
+                _ = moved.changed() => {}
+                () = async {
+                    match host.take() {
+                        Some(watch) => host = Some(watch.changed().await),
+                        None => std::future::pending().await,
+                    }
+                } => {}
+                () = self.budget.wait_tripped() => {}
+                permit = &mut acquire => return Ok(permit.ok()),
+            }
+        }
     }
 
     /// This request's scope on the connection of `state`, joined on its first use.
@@ -2826,7 +2766,6 @@ impl RequestScope<'_> {
     /// best-effort cancel on drop is then a duplicate that boundary withholds. Nothing here enqueues a cancel.
     async fn race<T>(
         &self,
-        on: &On,
         receipt: &Receipt,
         call: bool,
         work: impl Future<Output = Result<T, ServiceError>>,
@@ -2840,9 +2779,9 @@ impl RequestScope<'_> {
             } else {
                 SendError::ResourceLimit { dispatched: true, received: false }
             }),
-            // The remote transport ended this one request with no reply; classify below maps it by the receipt. A scope
-            // stops at its first failed request: the flag is never cleared, so a later request of it ends at once.
-            _ = on.receive.wait_failed() => Err(SendError::Closed),
+            // The remote transport ended this one operation with no reply; classify below maps it by the receipt. Its
+            // scope starts no further operation ([`SynthState::issue_with`]).
+            () = receipt.wait_failed() => Err(SendError::Closed),
             _ = sleep_until(self.deadline()) => Err(SendError::Timeout { dispatched: true }),
             r = work => r.map_err(|e| match e {
                 ServiceError::McpError(e) => SendError::Rpc(e),
@@ -2929,6 +2868,7 @@ mod tests {
                     allow: Some(["echo".to_owned()].into()),
                     unresolved: false,
                     keep_alive: false,
+                    parallel: true,
                 })
                 .collect(),
         ))
@@ -3113,10 +3053,17 @@ mod tests {
             env: &[],
             kill_on_drop: false,
         };
-        let core_fail = crate::spawn::start(Kind::Core, &core, |_| false);
+        let core_fail = crate::spawn::start(
+            Kind::Core(crate::spawn::Slot::new(0).unwrap()),
+            &core,
+            |_| false,
+        );
         assert_eq!(core_fail.err(), Some(Failure::Job));
         assert_eq!(
-            (occupied(Kind::Core), occupied(FIRST)),
+            (
+                occupied(Kind::Core(crate::spawn::Slot::new(0).unwrap())),
+                occupied(FIRST)
+            ),
             (Some(false), Some(false))
         );
         drop(installed);
@@ -3130,9 +3077,12 @@ mod tests {
             "{elapsed:?}"
         );
         assert_eq!(stall.terminates(), 2);
-        assert!((occupied(Kind::Core).is_some()) && occupied(FIRST).is_some());
+        assert!(
+            (occupied(Kind::Core(crate::spawn::Slot::new(0).unwrap())).is_some())
+                && occupied(FIRST).is_some()
+        );
         drop(installed);
-        reap_for_real(Kind::Core);
+        reap_for_real(Kind::Core(crate::spawn::Slot::new(0).unwrap()));
         reap_for_real(FIRST);
 
         // A caught unwind deposits the synth child, membership proven.
@@ -3396,6 +3346,7 @@ mod tests {
             allow,
             unresolved: false,
             keep_alive: false,
+            parallel: true,
         }]));
         // No Job is needed: the remote variant has no child.
         let ds = Downstream::new(
@@ -3482,6 +3433,7 @@ mod tests {
                     allow: None,
                     unresolved: false,
                     keep_alive: false,
+                    parallel: true,
                 })
                 .collect(),
         ));

@@ -75,7 +75,7 @@ async fn closed<R: AsyncRead + Unpin>(r: &mut BufReader<R>) {
 }
 
 fn call(id: u64) -> Value {
-    json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "echo"}})
+    json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "search_tools"}})
 }
 
 fn cancel(id: u64) -> Value {
@@ -227,10 +227,10 @@ fn well_formed_is_rmcp_decoding_and_raw_shape() {
         well_formed(&serde_json::to_vec(&v).unwrap(), &v)
     };
     for (method, params) in [
-        ("tools/call", Some(json!({"name": "echo"}))),
+        ("tools/call", Some(json!({"name": "search_tools"}))),
         (
             "tools/call",
-            Some(json!({"name": "echo", "arguments": {"a": 1}, "_meta": {"k": 1}})),
+            Some(json!({"name": "search_tools", "arguments": {"a": 1}, "_meta": {"k": 1}})),
         ),
         ("tools/list", None),
         ("tools/list", Some(json!({}))),
@@ -241,23 +241,26 @@ fn well_formed_is_rmcp_decoding_and_raw_shape() {
     for (method, params) in [
         (
             "tools/call",
-            Some(json!({"name": "echo", "arguments": "x"})),
+            Some(json!({"name": "search_tools", "arguments": "x"})),
         ),
         (
             "tools/call",
-            Some(json!({"name": "echo", "arguments": null})),
+            Some(json!({"name": "search_tools", "arguments": null})),
         ),
         ("tools/call", Some(json!({"name": 5}))),
         ("tools/call", Some(json!("x"))),
         ("tools/call", None),
-        ("tools/call", Some(json!({"name": "echo", "_meta": [1]}))),
         (
             "tools/call",
-            Some(json!({"name": "echo", "inputResponses": "x"})),
+            Some(json!({"name": "search_tools", "_meta": [1]})),
         ),
         (
             "tools/call",
-            Some(json!({"name": "echo", "requestState": 5})),
+            Some(json!({"name": "search_tools", "inputResponses": "x"})),
+        ),
+        (
+            "tools/call",
+            Some(json!({"name": "search_tools", "requestState": 5})),
         ),
         ("tools/list", Some(json!({"_meta": "x"}))),
         // rmcp would read these as absent; the raw shape refuses them.
@@ -266,14 +269,17 @@ fn well_formed_is_rmcp_decoding_and_raw_shape() {
         ("tools/list", Some(Value::Null)),
         ("tools/list", Some(json!([]))),
         ("tools/list", Some(json!({"_meta": null}))),
-        ("tools/call", Some(json!({"name": "echo", "_meta": null}))),
         (
             "tools/call",
-            Some(json!({"name": "echo", "requestState": null})),
+            Some(json!({"name": "search_tools", "_meta": null})),
         ),
         (
             "tools/call",
-            Some(json!({"name": "echo", "inputResponses": null})),
+            Some(json!({"name": "search_tools", "requestState": null})),
+        ),
+        (
+            "tools/call",
+            Some(json!({"name": "search_tools", "inputResponses": null})),
         ),
     ] {
         assert!(!ok(method, params.clone()), "{method} {params:?}");
@@ -287,17 +293,17 @@ async fn refused_work_requests_take_their_turn_and_never_reach_rmcp() {
     send(&mut h.input, call(1)).await;
     assert_eq!(recv(&mut h.rmcp_in).await["id"], json!(1));
     let calls = [
-        json!({"name": "echo", "arguments": "SECRET-INPUT"}),
+        json!({"name": "search_tools", "arguments": "SECRET-INPUT"}),
         json!({"name": "nope", "arguments": "SECRET-INPUT"}),
-        json!({"name": "echo", "arguments": null}),
-        json!({"name": "echo", "arguments": [1, 2]}),
-        json!({"name": "echo", "arguments": 7}),
+        json!({"name": "search_tools", "arguments": null}),
+        json!({"name": "search_tools", "arguments": [1, 2]}),
+        json!({"name": "search_tools", "arguments": 7}),
         json!({"name": 5, "arguments": {}}),
         json!("SECRET-INPUT"),
         // Fields rmcp decodes beyond name and arguments.
-        json!({"name": "echo", "arguments": {}, "_meta": [1]}),
-        json!({"name": "echo", "arguments": {}, "inputResponses": "SECRET-INPUT"}),
-        json!({"name": "echo", "requestState": 5}),
+        json!({"name": "search_tools", "arguments": {}, "_meta": [1]}),
+        json!({"name": "search_tools", "arguments": {}, "inputResponses": "SECRET-INPUT"}),
+        json!({"name": "search_tools", "requestState": 5}),
     ];
     let mut rows: Vec<Value> = calls
         .iter()
@@ -309,9 +315,24 @@ async fn refused_work_requests_take_their_turn_and_never_reach_rmcp() {
     rows.push(json!({"jsonrpc": "2.0", "method": "tools/list", "params": null}));
     for (i, row) in rows.iter_mut().enumerate() {
         row["id"] = json!(10 + i);
+    }
+    // long-parallel-runs S4: a request waits only behind its class. Those of another class than the held one are
+    // answered at once.
+    let (rows, at_once): (Vec<Value>, Vec<Value>) = rows
+        .into_iter()
+        .partition(|r| r["params"]["name"] == "search_tools");
+    assert!(!rows.is_empty() && !at_once.is_empty());
+    for row in &at_once {
+        send(&mut h.input, row.clone()).await;
+        assert_eq!(
+            recv(&mut h.output).await,
+            json!({"jsonrpc": "2.0", "id": row["id"], "error": {"code": -32000, "message": "Invalid", "data": row["method"]}})
+        );
+    }
+    for row in &rows {
         send(&mut h.input, row.clone()).await;
     }
-    let valid = json!({"jsonrpc": "2.0", "id": 31, "method": "tools/call", "params": {"name": "echo", "arguments": {"a": 1}}});
+    let valid = json!({"jsonrpc": "2.0", "id": 31, "method": "tools/call", "params": {"name": "search_tools", "arguments": {"a": 1}}});
     send(&mut h.input, valid).await;
     silent(&mut h.output).await;
     assert_eq!(
@@ -332,7 +353,7 @@ async fn refused_work_requests_take_their_turn_and_never_reach_rmcp() {
     silent(&mut h.rmcp_in).await;
     assert_eq!(
         h.guard.stats().invalid_calls.load(Ordering::Relaxed),
-        rows.len() as u64
+        (rows.len() + at_once.len()) as u64
     );
     // With the slot free, a refused request is answered at once; refusals are not control messages.
     send(&mut h.rmcp_out, response(&json!(31))).await;
@@ -340,7 +361,7 @@ async fn refused_work_requests_take_their_turn_and_never_reach_rmcp() {
     for id in 100..140 {
         send(
             &mut h.input,
-            json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "echo", "_meta": []}}),
+            json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "search_tools", "_meta": []}}),
         )
         .await;
         assert_eq!(recv(&mut h.output).await["error"]["message"], "Invalid");
@@ -392,9 +413,9 @@ async fn host_framing_violations_end_the_session() {
 
 /// A tools/call line of exactly `len` bytes, newline excluded.
 fn padded_call(id: u64, len: usize) -> Vec<u8> {
-    let base = serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "echo", "pad": ""}})).unwrap();
+    let base = serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "search_tools", "pad": ""}})).unwrap();
     let pad = len - base.len();
-    let v = json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "echo", "pad": "p".repeat(pad)}});
+    let v = json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "search_tools", "pad": "p".repeat(pad)}});
     let line = serde_json::to_vec(&v).unwrap();
     assert_eq!(line.len(), len);
     line
@@ -455,7 +476,7 @@ async fn host_incomplete_line_ends_after_two_seconds() {
 }
 
 /// S2: a line completing 1.9 s after its first byte is accepted; the same line at 2.1 s is not (paused clock). The
-/// worst case from the first byte stays within Codex's 60 s default, from the exported constants only.
+/// worst case from the first byte stays within the plugin entry's tool time limit, from the exported constants only.
 #[tokio::test(start_paused = true)]
 async fn host_line_receipt_boundary_and_worst_case() {
     let mut line = serde_json::to_vec(&call(1)).unwrap();
@@ -473,10 +494,11 @@ async fn host_line_receipt_boundary_and_worst_case() {
     sleep(Duration::from_millis(2_100)).await;
     assert_eq!(end_of(&h).await, SessionEnd::Framing(Violation::Incomplete));
 
-    let worst = |work: Duration| HOST_LINE_DEADLINE + WAIT_LIMIT + work + WRITE_DEADLINE;
-    assert_eq!(worst(BACKSTOP), Duration::from_secs(53));
-    assert_eq!(worst(DEADLINE), Duration::from_secs(52));
-    assert!(worst(BACKSTOP) <= Duration::from_secs(60));
+    let worst = |work: Duration| HOST_LINE_DEADLINE + work + WRITE_DEADLINE;
+    // A run waits for its place and its Worker inside its backstop (long-parallel-runs S6).
+    assert_eq!(worst(BACKSTOP), Duration::from_secs(3687));
+    assert_eq!(worst(WAIT_LIMIT + DEADLINE), Duration::from_secs(52));
+    assert!(worst(BACKSTOP) <= Duration::from_secs(3720));
 }
 
 /// S2: `first_line` reads the first Host line under the guard's limits. A completed line is replayed with the rest of the
@@ -538,7 +560,7 @@ async fn first_line_reads_and_replays_the_stream() {
 
 /// S2, connected: `first_line` feeds a real `HostGuard`. A line completing 1.9 s after its first byte is accepted; at
 /// 2.1 s the session ends as a terminal framing refusal at 2 s, and bytes that arrive later recover nothing. The worst
-/// case from the first byte through this path stays 53 s (`run_code`) and 52 s (direct), from the exported constants.
+/// case from the first byte through this path is 3687 s (`run_code`) and 52 s (direct), from the exported constants.
 #[tokio::test(start_paused = true)]
 async fn first_line_into_the_guard_keeps_the_two_second_receipt() {
     let mut line = serde_json::to_vec(&call(1)).unwrap();
@@ -592,9 +614,77 @@ async fn first_line_into_the_guard_keeps_the_two_second_receipt() {
         Some(SessionEnd::Framing(Violation::Incomplete))
     );
 
-    let worst = |work: Duration| HOST_LINE_DEADLINE + WAIT_LIMIT + work + WRITE_DEADLINE;
-    assert_eq!(worst(BACKSTOP), Duration::from_secs(53));
-    assert_eq!(worst(DEADLINE), Duration::from_secs(52));
+    let worst = |work: Duration| HOST_LINE_DEADLINE + work + WRITE_DEADLINE;
+    // A run waits for its place and its Worker inside its backstop (long-parallel-runs S6).
+    assert_eq!(worst(BACKSTOP), Duration::from_secs(3687));
+    assert_eq!(worst(WAIT_LIMIT + DEADLINE), Duration::from_secs(52));
+}
+
+fn named(id: u64, name: &str) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name}})
+}
+
+/// long-parallel-runs S4: 64 runs, 4 direct requests and 1 read are active at once. A full class holds back only its
+/// own, oldest first.
+#[tokio::test]
+async fn admission_has_three_classes() {
+    let mut h = host();
+    let list = |id: u64| json!({"jsonrpc": "2.0", "id": id, "method": "tools/list"});
+    // The session's first listing reaches the servers; a later one reads memory only.
+    send(&mut h.input, list(2)).await;
+    assert_eq!(recv(&mut h.rmcp_in).await["id"], json!(2));
+    send(&mut h.rmcp_out, response(&json!(2))).await;
+    assert_eq!(recv(&mut h.output).await["id"], json!(2));
+    for (name, places, first) in [
+        ("run_code", 64, 100),
+        ("echo", 4, 200),
+        ("search_tools", 1, 300),
+    ] {
+        for id in first..first + places {
+            send(&mut h.input, named(id, name)).await;
+            assert_eq!(recv(&mut h.rmcp_in).await["id"], json!(id), "{name}");
+        }
+        send(&mut h.input, named(first + places, name)).await;
+        silent(&mut h.rmcp_in).await;
+    }
+    // A later listing is a read: it waits behind the read that already waits.
+    send(&mut h.input, list(1)).await;
+    silent(&mut h.rmcp_in).await;
+    for (freed, next) in [(300, 301), (200, 204), (100, 164), (301, 1)] {
+        send(&mut h.rmcp_out, response(&json!(freed))).await;
+        assert_eq!(recv(&mut h.output).await["id"], json!(freed));
+        assert_eq!(recv(&mut h.rmcp_in).await["id"], json!(next));
+        silent(&mut h.rmcp_in).await;
+    }
+}
+
+/// S4, S6: a run waits for its place as long as it waits for a Worker, any other request 5 s; a cancelled waiting run
+/// leaves the queue at once.
+#[tokio::test(start_paused = true)]
+async fn a_run_waits_sixty_seconds_for_a_place() {
+    let mut h = host();
+    for id in 0..64 {
+        send(&mut h.input, named(id, "run_code")).await;
+        assert_eq!(recv(&mut h.rmcp_in).await["id"], json!(id));
+    }
+    let t0 = Instant::now();
+    send(&mut h.input, named(64, "run_code")).await;
+    send(&mut h.input, named(65, "run_code")).await;
+    sleep(Duration::from_millis(10)).await;
+    send(&mut h.input, cancel(64)).await;
+    let mut line = String::new();
+    timeout(Duration::from_secs(61), h.output.read_line(&mut line))
+        .await
+        .unwrap()
+        .unwrap();
+    let busy: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(
+        (busy["id"].clone(), t0.elapsed() >= Duration::from_secs(60)),
+        (json!(65), true),
+        "{busy}"
+    );
+    assert!(t0.elapsed() < Duration::from_secs(61));
+    assert_eq!(h.guard.ended(), None);
 }
 
 #[tokio::test]
@@ -617,13 +707,16 @@ async fn admission_one_active_and_thirty_two_waiting() {
         (refused["id"].clone(), refused["error"]["message"].clone()),
         (json!(34), json!("Busy"))
     );
-    send(
-        &mut h.input,
-        json!({"jsonrpc": "2.0", "id": 35, "method": "tools/list"}),
-    )
-    .await;
+    send(&mut h.input, call(35)).await;
     assert_eq!(recv(&mut h.output).await["id"], json!(35));
     silent(&mut h.rmcp_in).await;
+    // long-parallel-runs S4: a request of another class with a free place does not wait behind them.
+    send(
+        &mut h.input,
+        json!({"jsonrpc": "2.0", "id": 36, "method": "tools/list"}),
+    )
+    .await;
+    assert_eq!(recv(&mut h.rmcp_in).await["id"], json!(36));
 
     // The active response frees the slot; the oldest waiting request becomes active.
     send(&mut h.rmcp_out, response(&json!(1))).await;
@@ -666,11 +759,7 @@ async fn expired_waiting_request_is_refused_when_the_slot_frees() {
     let mut a = padded_call(1, 8 * 1024);
     a.push(b'\n');
     h.input.write_all(&a).await.unwrap();
-    send(
-        &mut h.input,
-        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
-    )
-    .await;
+    send(&mut h.input, call(2)).await;
     let base = json!({"jsonrpc": "2.0", "id": "p", "method": "ping", "params": {"pad": ""}});
     let pad = 1024 * 1024 - 64 - base.to_string().len();
     send(
@@ -998,6 +1087,14 @@ fn synth_with(buf: usize) -> Synth {
     }
 }
 
+/// Leaves one request of `r` sent and unanswered: a notification is charged only to a request with something open on
+/// the connection (long-parallel-runs S3).
+async fn open_request(s: &mut Synth, r: &Arc<RequestReceive>) {
+    s.state.set_negotiator(r);
+    send(&mut s.rmcp_out, list(9)).await;
+    recv(&mut s.synth_in).await;
+}
+
 /// A request deadline no test reaches.
 fn far() -> Instant {
     Instant::now() + Duration::from_secs(60)
@@ -1113,6 +1210,7 @@ async fn outside_request_window_and_active_request_accounting() {
     // During a request, notifications are charged to it instead.
     let mut s = synth();
     let receive = s.state.begin_request(far());
+    open_request(&mut s, &receive).await;
     for _ in 0..40 {
         send(&mut s.synth_out, log_note(1)).await;
         recv(&mut s.rmcp_in).await;
@@ -1128,6 +1226,7 @@ async fn outside_request_window_and_active_request_accounting() {
 
     let mut s = synth();
     let receive = s.state.begin_request(far());
+    open_request(&mut s, &receive).await;
     send(
         &mut s.synth_out,
         json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}),
@@ -1146,6 +1245,7 @@ async fn queue_across_windows(first: usize, second: usize) -> Synth {
     let mut s = synth();
     let t0 = Instant::now();
     let receive = s.state.begin_request(far());
+    open_request(&mut s, &receive).await;
     let base = log_note(0).to_string().len();
     let mut filler = serde_json::to_vec(&log_note(LINE_CAP - base)).unwrap();
     assert_eq!(filler.len(), LINE_CAP);
@@ -1371,7 +1471,7 @@ async fn stalled_write_closes_at_the_owning_deadline() {
     let start = Instant::now();
     send(
         &mut s.rmcp_out,
-        owned(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "echo", "arguments": {"pad": "p".repeat(64 * 1024)}}}), &r),
+        owned(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "search_tools", "arguments": {"pad": "p".repeat(64 * 1024)}}}), &r),
     )
     .await;
     assert_eq!(closed_of(&s).await, SynthClose::WriteStalled);
@@ -1498,7 +1598,7 @@ async fn queued_line_of_an_ended_request_is_withheld_not_sent_under_the_next() {
     let (mut s, release) = synth_held(16 * 1024);
     let a = s.state.begin_request(far());
     let big = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-        "params": {"name": "echo", "arguments": {"pad": "p".repeat(8 * 1024)}}});
+        "params": {"name": "search_tools", "arguments": {"pad": "p".repeat(8 * 1024)}}});
     send(&mut s.rmcp_out, owned(big, &a)).await;
     send(&mut s.rmcp_out, owned(call(2), &a)).await;
     sleep(Duration::from_millis(100)).await;
@@ -1538,7 +1638,7 @@ async fn partial_line_of_an_ended_request_closes_the_connection() {
     let mut s = synth_with(1024);
     let a = s.state.begin_request(far());
     let big = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-        "params": {"name": "echo", "arguments": {"pad": "p".repeat(8 * 1024)}}});
+        "params": {"name": "search_tools", "arguments": {"pad": "p".repeat(8 * 1024)}}});
     send(&mut s.rmcp_out, owned(big, &a)).await;
     send(&mut s.rmcp_out, owned(call(2), &a)).await;
     sleep(Duration::from_millis(100)).await;
@@ -2401,7 +2501,7 @@ fn gw(n: u64) -> Value {
 }
 
 fn call_id(id: &Value) -> Value {
-    json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "echo"}})
+    json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "search_tools"}})
 }
 
 fn is_guard_id(id: &Value) -> bool {

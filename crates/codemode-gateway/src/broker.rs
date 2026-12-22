@@ -46,6 +46,7 @@ impl Registration {
                     allow: Some(allow.iter().map(|t| (*t).to_owned()).collect()),
                     unresolved: false,
                     keep_alive: false,
+                    parallel: true,
                 })
                 .collect(),
         ))
@@ -140,6 +141,7 @@ mod tests {
                     allow: allow.map(|a| a.iter().map(|t| (*t).to_owned()).collect()),
                     unresolved: false,
                     keep_alive: false,
+                    parallel: true,
                 })
                 .collect(),
         ))

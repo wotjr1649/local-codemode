@@ -207,6 +207,20 @@ fn registration_is_the_grant() {
     );
 }
 
+/// long-parallel-runs S3: calls to one server run at the same time unless its entry says `"parallel": false`.
+#[test]
+fn parallel_is_true_unless_an_entry_says_false() {
+    let t = TestRoot::new("parallel");
+    let text = br#"{"version":3,"servers":{
+        "a":{"transport":"stdio","command":"a"},
+        "b":{"transport":"stdio","command":"b","parallel":false},
+        "c":{"transport":"http","url":"https://example.com/mcp","parallel":false},
+        "d":{"transport":"http","url":"https://example.com/mcp","parallel":true}}}"#;
+    let registry = loaded(t.load(text)).registry(|_| None);
+    let parallel: Vec<bool> = registry.servers().iter().map(|s| s.parallel).collect();
+    assert_eq!(parallel, [true, false, false, true]);
+}
+
 #[test]
 fn schema_violations_are_refused() {
     let t = TestRoot::new("schema");
@@ -364,6 +378,14 @@ fn schema_violations_are_refused() {
             "unsupported value at $.servers.*.args",
         ),
         // allow
+        (
+            stdio(json!({"parallel": 1})),
+            "wrong type at $.servers.*.parallel",
+        ),
+        (
+            http(json!({"parallel": null})),
+            "wrong type at $.servers.*.parallel",
+        ),
         (
             stdio(json!({"allow": "echo"})),
             "wrong type at $.servers.*.allow",

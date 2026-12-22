@@ -283,6 +283,19 @@ No open disagreement is recorded. These vectors were not run against the impleme
 
 ## 7. Approved vector hashes
 
+Changed by long-parallel-runs (owner approval pending; this paragraph is replaced by the approval record): the three
+vectors that carry the G tool list get the new `run_code` description and the optional `timeout_seconds` member of its
+input schema (`docs/changes/long-parallel-runs`, spec S6 and S10), nothing else. Their new hashes are in the table below:
+`2025-11-25/g-discovery.json`, `2025-11-25/g-no-servers.json` and `2026-07-28/g-list-downstream-error.json`.
+
+Also changed by long-parallel-runs, G3 (owner approval pending). Relay version 3 (spec S7): the scripted cores write
+`ready` and `run` numbers, read `open`, send `cleanup` `deferred` and serve several runs, and the expected results say
+`deferred`; a run whose core ends without a result is a `failed` run with its calls (spec S6). That is: the four `g-run-code` vectors, `g-discovery` and `g-no-servers`. Admission classes (spec S4): where a case
+relied on one active request, each request now waits for the response before it (`g-list-downstream-error`,
+`g-display-and-closed`, `h-unexpressible-and-null`, `h-legacy-scripted-peer`, `h-child-job-membership`,
+`h-scripted-replies`), and `h-admission-and-cancel` holds three of the four H places with three more slow calls. The
+new hashes of the 13 changed files are in the table below.
+
 Changed by server-scale (owner approval pending; this paragraph is replaced by the approval record): H sessions declare
 `tools.listChanged: true`; a search and an H list read the catalog and send nothing, the collection sweep at serve start
 is not counted and its link is stopped after its step, so a later use starts synth again; in-code searches have no
@@ -331,31 +344,31 @@ SHA-256 of each file's exact bytes (the folder is stored with `-text` in `.gitat
 
 | Vector | SHA-256 |
 |---|---|
-| `2025-11-25/g-discovery.json` | `ca5d3b56996914e0ccb3d247d9a8b0e605466f274254c97491ea6bfbb700c663` |
-| `2025-11-25/g-display-and-closed.json` | `db4f2d360f989552ab0ef2ba3c38d3c96538789f0cbccf8d0de81e8d29a05b4a` |
-| `2025-11-25/g-no-servers.json` | `216c89ba0935c21d4efd1a3df0df41992550939cd1d2de58eddb86c19ba448dc` |
-| `2025-11-25/g-run-code-legacy-synth.json` | `8d583ed61601fce684afcaecbd425c1ebc47c30069157f40fff62ec742b35302` |
-| `2025-11-25/g-run-code.json` | `13e038a85e4a2b34450f66b2c99baf5cc20cec64abcdba3672668ca8ea64a764` |
+| `2025-11-25/g-discovery.json` | `5ca300c0ea50e716948559cadc66a217e3b3c83c9ec4716f4ce121a3cac538c8` |
+| `2025-11-25/g-display-and-closed.json` | `cacd9b0332c54b5f558ad6ec4cda6f18dcaf882d8391bafe48730b35a46d4d46` |
+| `2025-11-25/g-no-servers.json` | `6550f414ee407cc9acb1cec6585c813d662d82d55a2a3e278f17c165b8ed5600` |
+| `2025-11-25/g-run-code-legacy-synth.json` | `2029aa903d1764e6e3018a5b169344a3c229a412c409c38a630104b656657b6b` |
+| `2025-11-25/g-run-code.json` | `00618f610057556cc1e0a832bbf3072f32df7eca6a28b0956d55e39a571d44ae` |
 | `2025-11-25/h-deadline-and-list-changed.json` | `9b725d57ba6042ea0cdaf47f30a1c0f55f30809e27d052849374ddaa7d92c0a0` |
 | `2025-11-25/h-legacy-synth.json` | `d90f49871c5ad0ad19d179565381212dfb8dda928cd66f72b2e81ebeaf7c0144` |
 | `2025-11-25/h-modern-synth.json` | `21910afa57a2ccaba19b93dba03c8a5e9b87cb7bfb8cc5c22bc0d419f4af4c81` |
-| `2025-11-25/h-unexpressible-and-null.json` | `671f934d0944124c62cf52e2d9cf3de61d0c337cc0f2090013530b87233fa371` |
+| `2025-11-25/h-unexpressible-and-null.json` | `79c8dcb439302547c0982ecf903ff22552f38d12790a858a2075e5758777b74a` |
 | `2025-11-25/initialize-identity-mismatch.json` | `71334d3dc474db80a97207bf92fd58162db076b041903f557b41e241291e022c` |
 | `2025-11-25/initialize-identity-missing.json` | `0c917b86e1dc35cf5162905e286751f506c5792c1f8606ecfb5d9f4097bb95be` |
 | `2025-11-25/initialize-proposes-2026.json` | `ab9ea49eaf3ae88dd4e029d27c9f835c2610b24ec8970c94005b5558c8a6dcd2` |
 | `2025-11-25/initialize-third-revision.json` | `dcf1894e8d90d62278615384dc30a8dff2d3bb1b5fb295d563d879430a1d6e81` |
-| `2026-07-28/g-list-downstream-error.json` | `7443a7b7b87cade74886a80fb597f817fa0322bbafd254ab55e7c2f20c4a46a0` |
-| `2026-07-28/g-run-code-legacy-synth.json` | `15f4b783017c428a74c353c113116759d3a2e79a1e98fd52ce8392851f6c6b14` |
-| `2026-07-28/g-run-code.json` | `fc5d69cfd3619bb1188fab1b6e43f18ef2f07e8f5f9943aad2a837c7d13c97df` |
-| `2026-07-28/h-admission-and-cancel.json` | `a8156282baf098b0d5e8a287fc2ace0d4bb495b54459f3ef6a29f3b3f4234cce` |
-| `2026-07-28/h-child-job-membership.json` | `b16c8072ca98662001b703897ff662021da342f38ff75770ecc5712acd5fd87f` |
+| `2026-07-28/g-list-downstream-error.json` | `771feb83b7b1fc7bc42313a16c9f4f9e90fab9b224514fbd7708962fb7e69b5e` |
+| `2026-07-28/g-run-code-legacy-synth.json` | `3ce8d59fbbdb63539d8cb278a01ffb74d546d87d318b03193d57a71195386aba` |
+| `2026-07-28/g-run-code.json` | `22a4c65998a155f1911b2c259a43a2155ad86c8910b2ceaa34f00719f96f11e6` |
+| `2026-07-28/h-admission-and-cancel.json` | `912e055c9fc777069069386800c67325b86ac7e603c1bd37ccd7249f950fca91` |
+| `2026-07-28/h-child-job-membership.json` | `235e16be4572d0475bd97bb7cad441c1ce2eaf1eaca9151a9918781194107d4d` |
 | `2026-07-28/h-empty-allow.json` | `61aa32c102f484febba64ebad992dd70352e822d088ecbe3be716a3f5f5a7caa` |
 | `2026-07-28/h-inline-legacy-synth.json` | `de0e5e052f5f613e8ada3deff2d26a1f84f460f3b677b8014f518ce21e6a5b71` |
 | `2026-07-28/h-job-unavailable.json` | `5517b03bdaa8bd3d608d69d602b9411f890a794498b4aedab14a90ec16794fcc` |
-| `2026-07-28/h-legacy-scripted-peer.json` | `fa3f1293746d361234125f1f95f958e4dcadbae565e29554812841e86775ea59` |
+| `2026-07-28/h-legacy-scripted-peer.json` | `f6111793706f6d2fae1408372ae2039f220b49ab06f4873e6952b85225238e1c` |
 | `2026-07-28/h-modern-synth.json` | `5c514e5fbc649a9d21d2c8f6558b9d55c0ddf5dcaba949f49cfccdf070654a53` |
 | `2026-07-28/h-negotiation-third-revision.json` | `e58a4692abb81603eba9da8078ea7383417f3fe5b710f7f4364e1432b893b09e` |
-| `2026-07-28/h-scripted-replies.json` | `2a72f272eb7518cceaf5f552eb99522277e83e5726ccc6e3736982966a495703` |
+| `2026-07-28/h-scripted-replies.json` | `65de4fbc6cecfcacd3ce1f755ac5f0142199baf2b7cd283e99d396a7459c7cfc` |
 | `2026-07-28/lifecycle-discover.json` | `7eed8cd8eaac1d6b24018853654eb208c7920a7d4211edab2d12e11799f74ccc` |
 
 ## 8. Relay vectors (m2-run-code R12)

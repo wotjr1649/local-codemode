@@ -518,7 +518,7 @@ async fn absent_arguments_are_an_empty_object_and_null_is_invalid() {
 /// Busy like any other.
 #[tokio::test]
 async fn another_identity_is_busy_like_any_request() {
-    // "slow" holds the only active slot; 32 requests wait; then every slot is taken.
+    // "slow" holds every direct place; 32 requests wait; then every slot is taken.
     let peer = scripted(|m| match m["params"]["name"].as_str() {
         Some("slow") => vec![],
         _ => vec![tools_reply(m, &json!([]))],
@@ -531,16 +531,17 @@ async fn another_identity_is_busy_like_any_request() {
         json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
             "params": {"name": "synth__slow", "arguments": {}, "_meta": meta}})
     };
-    for id in 100..133 {
+    let full = 100 + codemode_gateway::guard::DIRECT_PLACES as u64 + 32;
+    for id in 100..full {
         h.send(&call(id, &meta)).await;
     }
-    h.send(&call(133, &wrong)).await;
+    h.send(&call(full, &wrong)).await;
     let refused = h.recv().await;
-    assert_eq!(refused["id"], 133);
+    assert_eq!(refused["id"], full);
     assert!(!refused.to_string().contains("other"));
-    h.send(&call(134, &meta)).await;
+    h.send(&call(full + 1, &meta)).await;
     let busy = h.recv().await;
-    assert_eq!(busy["id"], 134);
+    assert_eq!(busy["id"], full + 1);
     for r in [refused, busy] {
         assert_eq!(
             (r["error"]["code"].clone(), r["error"]["data"].clone()),

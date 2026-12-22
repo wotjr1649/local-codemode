@@ -58,7 +58,8 @@
             }
           }
         }
-      }
+      },
+      "after": "response:1"
     }
   ],
   "expected": {

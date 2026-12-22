@@ -532,8 +532,12 @@ fn styled(
     }
 }
 
+fn core_slot() -> Slot {
+    Slot::new(0).expect("core slot 0")
+}
+
 fn core_style(rt: &tokio::runtime::Runtime) -> Result<(), String> {
-    styled(rt, Kind::Core, false, "core-style")
+    styled(rt, Kind::Core(core_slot()), false, "core-style")
 }
 
 fn server_style(rt: &tokio::runtime::Runtime) -> Result<(), String> {
@@ -545,7 +549,7 @@ fn refused_holds(rt: &tokio::runtime::Runtime) -> Result<(), String> {
     let planted = plant()?;
     let marker = scratch("refused");
     match rt.block_on(through_shared(
-        Kind::Core,
+        Kind::Core(core_slot()),
         false,
         false,
         Mode::Normal,
@@ -562,7 +566,7 @@ fn refused_holds(rt: &tokio::runtime::Runtime) -> Result<(), String> {
     }
     // The signaled process object itself is asserted by the spawn.rs unit tests (it needs a handle this test must not
     // touch); here the slot stays empty, which the guard only allows after an observed exit.
-    match spawn::occupied(Kind::Core) {
+    match spawn::occupied(Kind::Core(core_slot())) {
         None => Ok(()),
         Some(_) => Err("the slot is occupied after an observed exit".into()),
     }
@@ -582,12 +586,12 @@ fn missing_executable(rt: &tokio::runtime::Runtime) -> Result<(), String> {
     };
     let _runtime = rt.enter();
     let _ = &planted;
-    match spawn::start(Kind::Core, &spec, |_| true) {
+    match spawn::start(Kind::Core(core_slot()), &spec, |_| true) {
         Err(Failure::Failed) => {}
         Err(other) => return Err(format!("unexpected failure {other:?}")),
         Ok(_) => return Err("a missing executable started".into()),
     }
-    match spawn::occupied(Kind::Core) {
+    match spawn::occupied(Kind::Core(core_slot())) {
         None => Ok(()),
         Some(_) => Err("the slot is occupied after a creation failure".into()),
     }
@@ -601,7 +605,7 @@ fn unchanged_afterwards(rt: &tokio::runtime::Runtime) -> Result<(), String> {
     let seen = rt.block_on(async {
         let between = scratch("between");
         let shared = through_shared(
-            Kind::Core,
+            Kind::Core(core_slot()),
             false,
             true,
             Mode::Normal,
@@ -645,9 +649,17 @@ fn expiry(rt: &tokio::runtime::Runtime, shared: bool) -> Result<(), String> {
         let started = std::time::Instant::now();
         let outcome = rt.block_on(async {
             if shared {
-                through_shared(Kind::Core, false, true, mode, cap, &marker, &planted)
-                    .await
-                    .map(|_| ())
+                through_shared(
+                    Kind::Core(core_slot()),
+                    false,
+                    true,
+                    mode,
+                    cap,
+                    &marker,
+                    &planted,
+                )
+                .await
+                .map(|_| ())
             } else {
                 through_control(mode, cap, &marker, &planted)
                     .await
@@ -675,7 +687,7 @@ fn expiry(rt: &tokio::runtime::Runtime, shared: bool) -> Result<(), String> {
                 "the run was not bounded by one deadline: {elapsed:?}"
             ));
         }
-        if shared && spawn::occupied(Kind::Core).is_some() {
+        if shared && spawn::occupied(Kind::Core(core_slot())).is_some() {
             return Err("a slot is occupied after a probe the test ended itself".into());
         }
     }

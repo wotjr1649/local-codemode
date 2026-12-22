@@ -221,7 +221,8 @@
         "jsonrpc": "2.0",
         "id": 1,
         "method": "tools/list"
-      }
+      },
+      "after": "response:0"
     },
     {
       "send": {
@@ -232,7 +233,8 @@
           "name": "synth__echo",
           "arguments": {}
         }
-      }
+      },
+      "after": "response:1"
     },
     {
       "send": {
@@ -243,7 +245,8 @@
           "name": "synth__fail",
           "arguments": {}
         }
-      }
+      },
+      "after": "response:2"
     },
     {
       "send": {
@@ -254,7 +257,8 @@
           "name": "synth__blocks",
           "arguments": {}
         }
-      }
+      },
+      "after": "response:3"
     },
     {
       "send": {
@@ -265,7 +269,8 @@
           "name": "synth__fail",
           "arguments": {}
         }
-      }
+      },
+      "after": "response:4"
     },
     {
       "send": {
@@ -276,7 +281,8 @@
           "name": "synth__blocks",
           "arguments": {}
         }
-      }
+      },
+      "after": "response:5"
     }
   ],
   "expected": {
