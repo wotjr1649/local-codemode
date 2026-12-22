@@ -39,14 +39,14 @@ pub const PREPARATION: Duration = Duration::from_secs(32);
 /// long-parallel-runs S6: the Gateway's backstop of one run, from `run` to `started`, from `started` past the run's own
 /// time and from a cancel. At a backstop the core is broken and ends with all its runs.
 pub const START_BOUND: Duration = Duration::from_secs(10);
-/// The longest a `run_code` request stays at the Gateway after its acceptance.
+/// The longest a `run_code` request stays at the Gateway after its acceptance: the wait, to `started`, and past the
+/// run's own time. A `cancel` only shortens it. The Host's line and the response write come on top (S6: 3687 s).
 pub const BACKSTOP: Duration = pool::WORKER_WAIT
     .saturating_add(Duration::from_secs(MAX_TIMEOUT_SECONDS))
-    .saturating_add(START_BOUND.saturating_mul(3));
-/// §11.8: a session end before any run byte (terminate the core, then the §10.6 shutdown) is bounded at 5 s from its
-/// accepted event, the whole shutdown included (the core, synth, the final record, the final flush). The active run's
-/// backstop is not borrowed for it. The same five seconds are the most the cleanup after an active run may take.
-pub const PRERUN_END: Duration = Duration::from_secs(5);
+    .saturating_add(START_BOUND.saturating_mul(2));
+/// long-parallel-runs S6: the whole shutdown from the session's accepted end, whatever runs or starts are active. A
+/// core needs up to 11 s of it (1 s grace, 5 s stop, 5 s check) before its runs' backstops could matter.
+pub const PRERUN_END: Duration = Duration::from_secs(16);
 /// What every stage after the core's disposition may take at its own maximum: synth's two bounded observations
 /// ([`KILL_WAIT`] each), the final record and the final flush.
 const AFTER_CORE: Duration = KILL_WAIT
@@ -194,10 +194,12 @@ trait Supervised: Send {
     fn start_kill(&mut self);
     /// Hands a child whose exit was never confirmed to the core slot of its kind, which refuses every later start of
     /// that kind until a real termination is observed. Dropping the handle would close it without proving an exit.
-    fn retain(self)
+    /// The returned future resolves `true` once that exit is confirmed after all.
+    fn retain(self) -> impl Future<Output = bool> + Send + 'static
     where
         Self: Sized,
     {
+        std::future::ready(false)
     }
 }
 
@@ -210,8 +212,10 @@ impl Supervised for (spawn::Child, spawn::Kind) {
         self.0.start_kill();
     }
 
-    fn retain(self) {
-        spawn::retain(self.1, self.0);
+    fn retain(self) -> impl Future<Output = bool> + Send + 'static {
+        let kind = self.1;
+        spawn::retain(kind, self.0);
+        spawn::freed(kind)
     }
 }
 
@@ -237,9 +241,10 @@ async fn supervise(
         }
     };
     if !confirmed && killed {
-        // The slot is filled before the answer is sent: a caller that has the answer sees the next start refused.
-        child.retain();
-        let _ = exited.send(false);
+        // The slot is filled before anything is answered: a caller that has the answer sees the next start refused.
+        // The answer waits for the exit itself, so that the place is used again only once it is confirmed.
+        let later = child.retain();
+        let _ = exited.send(later.await);
         return;
     }
     let _ = exited.send(confirmed);
@@ -249,7 +254,7 @@ async fn supervise(
     request.notified().await;
     child.start_kill();
     if !observe_after_kill(&mut child).await {
-        child.retain();
+        drop(child.retain());
     }
 }
 
@@ -1222,7 +1227,7 @@ pub fn present(
 ) -> CallToolResult {
     let run = run_object(execution, ledger);
     let status = execution["status"].as_str().unwrap_or_default();
-    // A shared Worker's cleanup comes with its end, after the runs' results (long-parallel-runs S6).
+    // `deferred` is the run's success and no claim about the Worker's end, which comes later (S5).
     let verified = execution["cleanup"] == "verified" || execution["cleanup"] == "deferred";
     let mut out = if status == "completed" && verified && execution["output"].is_object() {
         let value = execution["output"]["value"].clone();

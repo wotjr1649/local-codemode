@@ -10,6 +10,8 @@ use std::process::{Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use codemode_gateway::guard::{HOST_LINE_DEADLINE, WRITE_DEADLINE};
+use codemode_gateway::run::BACKSTOP;
 use serde_json::{Value, json};
 
 fn repo() -> PathBuf {
@@ -109,6 +111,11 @@ fn the_one_mcp_entry() {
     assert_eq!(keys, ["args", "command", "timeout", "tool_timeout_sec"]);
     assert_eq!(entry["timeout"], json!(3_720_000));
     assert_eq!(entry["tool_timeout_sec"], json!(3720));
+    // Above the longest answer from the Gateway's own constants, so that neither can move alone.
+    let longest = HOST_LINE_DEADLINE + BACKSTOP + WRITE_DEADLINE;
+    assert_eq!(longest, Duration::from_secs(3687), "long-parallel-runs S6");
+    assert!(Duration::from_millis(entry["timeout"].as_u64().unwrap()) > longest);
+    assert!(Duration::from_secs(entry["tool_timeout_sec"].as_u64().unwrap()) > longest);
     let text = fs::read_to_string(plugin().join(".mcp.json")).unwrap();
     assert!(!text.contains("${"), "no variable reference");
     for key in ["env", "env_vars", "cwd", "startup_timeout_sec"] {

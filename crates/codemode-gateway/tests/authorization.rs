@@ -6450,8 +6450,8 @@ mod ordered {
     const WAIT: Duration = Duration::from_secs(15);
     const LONG: Duration = Duration::from_secs(60);
     const IDLE: Duration = Duration::from_secs(120);
-    /// How long a core that is ending may take before it is terminated.
-    const DRAIN: Duration = Duration::from_secs(1);
+    /// How long a core that is ending may take before it is terminated (long-parallel-runs S6).
+    const DRAIN: Duration = Duration::from_secs(12);
     const LINE_CAP: usize = MIB;
     const TRACE_CAP: usize = 256;
     const POLL_LENS_CAP: usize = 64;
@@ -8486,7 +8486,9 @@ mod ordered {
                     gate.adapter_len() == 1 && gate.tags() == (Vec::new(), 1),
                     "bytes followed the failed write"
                 );
-                backstop_row(d, &cores, gate, (ready + DRAIN, polled + DRAIN), modern).await?;
+                // The run's own backstop to `started` comes before the failed writer's drain does (S6).
+                let bound = (ready + START_BOUND, polled + START_BOUND);
+                backstop_row(d, &cores, gate, bound, modern).await?;
             }
         }
         need!(
@@ -9579,7 +9581,6 @@ mod ordered {
                     gate.exit_waited(),
                     "the Gateway was not waiting for the core's exit"
                 );
-                // Interim until G4: a session's end gives a silent core DRAIN, not yet the bound of S6.
                 let bound = match event {
                     HostStop::Cancel => START_BOUND,
                     HostStop::End => DRAIN,

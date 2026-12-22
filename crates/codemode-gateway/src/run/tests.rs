@@ -589,6 +589,10 @@ fn hello_and_core_frames() {
             ),
             Some(("ended", None, Some(Code::MissingCapability)))
         );
+    assert_eq!(
+        decoded(br#"{"type":"ended","cleanup":"maybe","error":null}"#),
+        None
+    );
     let result = r#"{"type":"result","run":2,"execution":{"run_id":"r","status":"rejected","output":null,"error":{"code":"InvalidRequest","stage":"Validated","message":"m","limit":{"kind":"code_bytes","observed":65537}},"cleanup":"deferred","calls":[]}}"#;
     assert_eq!(decoded(result.as_bytes()), Some(("result", Some(2), None)));
     for (from, to) in [
@@ -596,6 +600,7 @@ fn hello_and_core_frames() {
         ("\"run\":2,", ""),
         // Only a core that keeps one Worker per run can say so (long-parallel-runs S5).
         ("deferred", "verified"),
+        ("deferred", "maybe"),
     ] {
         assert_eq!(decoded(result.replace(from, to).as_bytes()), None, "{to}");
     }

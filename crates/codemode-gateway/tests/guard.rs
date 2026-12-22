@@ -494,10 +494,10 @@ async fn host_line_receipt_boundary_and_worst_case() {
     sleep(Duration::from_millis(2_100)).await;
     assert_eq!(end_of(&h).await, SessionEnd::Framing(Violation::Incomplete));
 
-    let worst = |work: Duration| HOST_LINE_DEADLINE + WAIT_LIMIT + work + WRITE_DEADLINE;
+    let worst = |work: Duration| HOST_LINE_DEADLINE + work + WRITE_DEADLINE;
     // A run waits for its place and its Worker inside its backstop (long-parallel-runs S6).
-    assert_eq!(worst(BACKSTOP), Duration::from_secs(3702));
-    assert_eq!(worst(DEADLINE), Duration::from_secs(52));
+    assert_eq!(worst(BACKSTOP), Duration::from_secs(3687));
+    assert_eq!(worst(WAIT_LIMIT + DEADLINE), Duration::from_secs(52));
     assert!(worst(BACKSTOP) <= Duration::from_secs(3720));
 }
 
@@ -560,7 +560,7 @@ async fn first_line_reads_and_replays_the_stream() {
 
 /// S2, connected: `first_line` feeds a real `HostGuard`. A line completing 1.9 s after its first byte is accepted; at
 /// 2.1 s the session ends as a terminal framing refusal at 2 s, and bytes that arrive later recover nothing. The worst
-/// case from the first byte through this path is 3702 s (`run_code`) and 52 s (direct), from the exported constants.
+/// case from the first byte through this path is 3687 s (`run_code`) and 52 s (direct), from the exported constants.
 #[tokio::test(start_paused = true)]
 async fn first_line_into_the_guard_keeps_the_two_second_receipt() {
     let mut line = serde_json::to_vec(&call(1)).unwrap();
@@ -614,10 +614,10 @@ async fn first_line_into_the_guard_keeps_the_two_second_receipt() {
         Some(SessionEnd::Framing(Violation::Incomplete))
     );
 
-    let worst = |work: Duration| HOST_LINE_DEADLINE + WAIT_LIMIT + work + WRITE_DEADLINE;
+    let worst = |work: Duration| HOST_LINE_DEADLINE + work + WRITE_DEADLINE;
     // A run waits for its place and its Worker inside its backstop (long-parallel-runs S6).
-    assert_eq!(worst(BACKSTOP), Duration::from_secs(3702));
-    assert_eq!(worst(DEADLINE), Duration::from_secs(52));
+    assert_eq!(worst(BACKSTOP), Duration::from_secs(3687));
+    assert_eq!(worst(WAIT_LIMIT + DEADLINE), Duration::from_secs(52));
 }
 
 fn named(id: u64, name: &str) -> Value {

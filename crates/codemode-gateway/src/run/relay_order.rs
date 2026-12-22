@@ -295,6 +295,8 @@ enum Waits {
     Late,
     /// Never observed.
     Never,
+    /// Not observed in the bound; the retention sees the exit once the log says so.
+    Stays,
     /// The observation itself fails at once.
     Fails,
     /// Exits on its own once the log says so (or when killed): a natural exit, whenever the test chooses.
@@ -321,7 +323,9 @@ impl Supervised for Probe {
                 tokio::time::sleep(LATE).await;
                 true
             }
-            Waits::Never | Waits::Confirms | Waits::Late => std::future::pending::<bool>().await,
+            Waits::Never | Waits::Stays | Waits::Confirms | Waits::Late => {
+                std::future::pending::<bool>().await
+            }
             Waits::Natural => loop {
                 if self.killed || self.log.lock().unwrap().contains(&"exits") {
                     return true;
@@ -336,8 +340,17 @@ impl Supervised for Probe {
         self.log.lock().unwrap().push("kill");
     }
 
-    fn retain(self) {
+    fn retain(self) -> impl Future<Output = bool> + Send + 'static {
         self.log.lock().unwrap().push("retain");
+        async move {
+            if self.waits != Waits::Stays {
+                return false;
+            }
+            while !self.log.lock().unwrap().contains(&"exits") {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            true
+        }
     }
 }
 
@@ -763,6 +776,18 @@ async fn an_exit_not_confirmed_in_the_bound_is_retained_before_the_answer() {
         (1, 1),
         "one request, and the child already retained when the answer arrived"
     );
+}
+
+/// A retained child's exit is the answer once it shows, so the place is not given up for good.
+#[tokio::test(start_paused = true)]
+async fn a_retained_exit_confirmed_later_is_answered_then() {
+    let (request, mut exit, log) = supervised(Waits::Stays);
+    request.notify_one();
+    let early = tokio::time::timeout(Duration::from_secs(60), &mut exit).await;
+    assert!(early.is_err(), "no answer while unconfirmed: {early:?}");
+    assert_eq!((count(&log, "kill"), count(&log, "retain")), (1, 1));
+    log.lock().unwrap().push("exits");
+    assert_eq!(exit.await, Ok(true));
 }
 
 /// A failed observation alone kills nothing; a later request kills once and retains a child still unconfirmed.
@@ -1401,7 +1426,7 @@ async fn an_actual_stop_after_a_violation_adds_nothing_to_the_drain() {
     // An adapter that stays blocked: the drain ends at its bound, and nothing more is written.
     let (mut w, prefix) = partial_result().await;
     assert_eq!(w.verdict(call(0, 7)).await, "violation");
-    let bound = Instant::now() + START_BOUND;
+    let bound = Instant::now() + PRERUN_CORE_WAIT;
     w.run.stop(&w.pool, Stop::User);
     tokio::time::sleep_until(bound - Duration::from_millis(100)).await;
     assert!(!w.a.dropped(), "still drained");
@@ -2881,9 +2906,10 @@ async fn a_failed_writer_ends_its_run_only_after_the_drain() {
                 Some("CleanupFailed"),
                 "{label}"
             );
-            // The failure was seen up to one poll of the test after it happened.
+            // The failure was seen up to one poll of the test after it happened. The unanswered cancel's own backstop
+            // (S6) comes before the core's drain does.
             let drained = Instant::now() + Duration::from_millis(1) - failed;
-            assert!(drained >= PRERUN_CORE_WAIT, "{label}: {drained:?}");
+            assert!(drained >= START_BOUND, "{label}: {drained:?}");
         }
         d.pool.stopped(failed + PRERUN_END).await;
         assert_eq!((d.core.kills(), d.pool.cores().len()), (1, 0), "{label}");
@@ -3424,8 +3450,9 @@ async fn an_earlier_end_of_the_stream_is_the_event_not_the_preparation_deadline(
     d.core.out = None;
     let result = d.ended().await;
     let ended = Instant::now();
+    // A core that was never ready has nothing to clean up: it is killed at once and only its exit is waited for.
     assert!(
-        ended >= eof + PRERUN_CORE_WAIT && ended <= eof + PRERUN_CORE_WAIT + tick,
+        ended >= eof + spawn::CLEANUP_WAIT && ended <= eof + spawn::CLEANUP_WAIT + tick,
         "ended {:?} after the end of the stream",
         ended.saturating_duration_since(eof)
     );
@@ -3968,7 +3995,7 @@ async fn a_real_run_tells_a_read_error_from_a_clean_end_with_a_first_call_pendin
                         "violation",
                         "{label}: the ordered violation's stop"
                     );
-                    ("VerificationFailed", START_BOUND)
+                    ("VerificationFailed", PRERUN_CORE_WAIT)
                 }
                 Close::CleanEnd => {
                     d.core.out = None;
@@ -4885,13 +4912,14 @@ async fn a_draining_core_is_terminated_at_the_session_ends_bound() {
     assert_eq!(w.verdict(json!({"type": "ready"})).await, "violation");
     w.core.out = None;
     assert_eq!(w.run.ended().await.0, Code::VerificationFailed);
-    tokio::time::sleep(PRERUN_CORE_WAIT * 2).await;
-    assert_eq!(w.core.kills(), 0, "a violating core has its longer drain");
+    tokio::time::sleep(PRERUN_CORE_WAIT / 2).await;
+    assert_eq!(w.core.kills(), 0, "a violating core has its drain");
     let event = Instant::now();
-    w.pool.stop(event + PRERUN_CORE_WAIT);
+    let sooner = event + PRERUN_CORE_WAIT / 4;
+    w.pool.stop(sooner);
     w.pool.stopped(event + PRERUN_END).await;
     assert_eq!((w.core.kills(), w.pool.cores()), (1, Vec::new()));
-    assert!(Instant::now() <= event + PRERUN_CORE_WAIT + Duration::from_millis(100));
+    assert!(Instant::now() <= sooner + Duration::from_millis(100));
 }
 
 /// O-F3: a run task that ends before its first poll (aborted) or with no core ever created (a fixed test-only panic

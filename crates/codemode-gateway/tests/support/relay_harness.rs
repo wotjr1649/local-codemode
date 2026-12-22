@@ -18,7 +18,6 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, duplex}
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
-use super::close::serve_ended;
 use super::common::{MIB, gateway_error};
 
 pub const META_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
@@ -257,10 +256,15 @@ impl Session {
     }
 
     /// Ends the session: Host EOF, synth shut down. Downstream cleanup runs before a serve task that did not end
-    /// cleanly within 3 s, or a normal synth child whose exit was not confirmed, fails the test.
+    /// cleanly within 17 s (long-parallel-runs S6: a scripted core that says nothing is waited for), or a normal synth
+    /// child whose exit was not confirmed, fails the test.
     pub async fn close(mut self) {
         let _ = self.to.shutdown().await;
-        let ended = serve_ended(&mut self.serve).await;
+        let ended = match timeout(Duration::from_secs(17), &mut self.serve).await {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(e)) => Err(format!("the Gateway serve task failed to join: {e}")),
+            Err(_) => Err("the Gateway serve task did not end within 17 s".to_owned()),
+        };
         self.ds.shutdown().await;
         if let Err(why) = ended {
             panic!("{why}");

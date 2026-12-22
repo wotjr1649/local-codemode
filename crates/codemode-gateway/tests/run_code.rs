@@ -33,6 +33,8 @@ use harness::*;
 
 const RUN_ID: &str = "0123456789abcdef0123456789abcdef";
 const LONG: Duration = Duration::from_secs(90);
+/// long-parallel-runs S6.
+const SESSION_END: Duration = Duration::from_secs(16);
 
 // ------------------------------------------------------------------ the scripted core peer
 
@@ -44,6 +46,8 @@ struct Peer {
     from_gateway: DuplexStream,
     to_gateway: DuplexStream,
     exit: Option<oneshot::Sender<bool>>,
+    /// The kill does not confirm the exit: only `exit` does.
+    unkillable: Arc<AtomicBool>,
     /// Reports the release of the Gateway's reader adapter over this core's stdout: its drop, the last step of the
     /// reader's settlement.
     settled: Option<oneshot::Receiver<()>>,
@@ -106,11 +110,14 @@ fn cores_with(buffer: usize) -> (CoreLaunch, Cores) {
         let (to_gateway, gateway_out) = duplex(8 * MIB);
         let (exit, exited) = oneshot::channel();
         let (gone, settled) = oneshot::channel();
+        let unkillable = Arc::new(AtomicBool::new(false));
+        let stubborn = unkillable.clone();
         let _ = tx.send(Peer {
             run: 0,
             from_gateway,
             to_gateway,
             exit: Some(exit),
+            unkillable,
             settled: Some(settled),
         });
         let k = k.clone();
@@ -128,10 +135,12 @@ fn cores_with(buffer: usize) -> (CoreLaunch, Cores) {
             }),
             // The peer gone is the process's exit; `false` sent is a failed exit observation.
             exit: Box::pin(async move {
+                let mut exited = exited;
                 tokio::select! {
-                    seen = exited => seen.unwrap_or(true),
-                    () = killed.notified() => true,
+                    seen = &mut exited => return seen.unwrap_or(true),
+                    () = killed.notified() => {}
                 }
+                !stubborn.load(Ordering::SeqCst) || exited.await.unwrap_or(true)
             }),
         })
     }));
@@ -1458,6 +1467,14 @@ async fn line(to: &mut DuplexStream, v: Value) {
 
 /// Initializes a 2025-11-25 session and sends run_code (id 2); returns T0.
 async fn start_run(to: &mut DuplexStream, from: &mut BufReader<DuplexStream>) -> Instant {
+    start_run_for(to, from, 120).await
+}
+
+async fn start_run_for(
+    to: &mut DuplexStream,
+    from: &mut BufReader<DuplexStream>,
+    timeout_seconds: u64,
+) -> Instant {
     line(to, json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25",
         "capabilities": {}, "clientInfo": {"name": "claude-code", "version": "1.0.0"}}})).await;
     let mut l = String::new();
@@ -1468,8 +1485,17 @@ async fn start_run(to: &mut DuplexStream, from: &mut BufReader<DuplexStream>) ->
     )
     .await;
     let t0 = Instant::now();
-    line(to, json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "run_code", "arguments": {"code": "g"}}})).await;
+    line(to, run_line(2, timeout_seconds)).await;
     t0
+}
+
+fn run_line(id: u64, timeout_seconds: u64) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "run_code",
+        "arguments": {"code": "g", "timeout_seconds": timeout_seconds}}})
+}
+
+fn stop_frame(reason: &str) -> Value {
+    json!({"type": "stop", "reason": reason})
 }
 
 /// Every remaining Host output line; none may answer the run.
@@ -1515,10 +1541,11 @@ async fn a_console_event_ends_the_session_like_eof() {
     );
 }
 
-/// Interim until G4 (16 s): a session-ending event stops every core and ends the session within 5 s, with no response
-/// to a run; a core that stays silent is terminated.
+/// long-parallel-runs S6: a session-ending event stops every core and ends the session within 16 s, with no response
+/// to a run. A core that answers `ended` after the 11 s its cleanup may take is not killed; a silent one is (the old
+/// scenario (d)), and its run is then a cleanup failure and not a cancel.
 #[tokio::test(start_paused = true)]
-async fn session_end_stops_the_cores_within_five_seconds() {
+async fn session_end_stops_the_cores_within_sixteen_seconds() {
     for (host_error, silent) in [(false, false), (false, true), (true, true)] {
         let (launch, mut cores) = cores();
         let (task, mut to, mut from) = served(launch);
@@ -1527,41 +1554,139 @@ async fn session_end_stops_the_cores_within_five_seconds() {
         core.open().await;
         core.started().await;
         sleep_until(t0 + Duration::from_secs(40)).await;
+        let signal = Instant::now();
         if host_error {
             line(&mut to, json!({"jsonrpc": "2.0", "id": 99, "result": {}})).await;
         } else {
             to.shutdown().await.unwrap();
         }
-        assert_eq!(
-            core.recv().await,
-            Some(json!({"type": "stop", "reason": "shutdown"}))
-        );
-        if !silent {
+        assert_eq!(core.recv().await, Some(stop_frame("shutdown")));
+        assert_eq!(signal.elapsed(), Duration::ZERO, "stop goes at once");
+        if silent {
+            sleep_until(signal + Duration::from_millis(11_999)).await;
+            assert_eq!(cores.killed(), 0, "not before its cleanup time");
+            sleep_until(signal + Duration::from_millis(12_001)).await;
+            assert_eq!(cores.killed(), 1);
+        } else {
+            sleep_until(signal + Duration::from_secs(11)).await;
             core.ended().await;
         }
         let record = timeout(LONG, task).await.unwrap().unwrap();
-        assert!(
-            t0.elapsed() <= Duration::from_secs(45),
-            "{:?}",
-            t0.elapsed()
-        );
+        assert!(signal.elapsed() <= SESSION_END, "{:?}", signal.elapsed());
         assert_eq!(cores.killed(), u32::from(silent));
-        assert_eq!(record.codes.cancelled, 1);
+        assert_eq!(
+            (record.codes.cancelled, record.codes.cleanup_failed),
+            (u64::from(!silent), u64::from(silent))
+        );
         assert!(rest(&mut from).await.iter().all(|r| r["id"] != json!(2)));
     }
 }
 
-/// S6: a run's backstops are 10 s from `run` to `started`, the script's time plus 10 s from `started`, and 10 s after
-/// its `cancel`; past one the core is broken: it is terminated and its run fails with CleanupFailed.
+/// S6, S5: with 64 runs open, or with runs waiting for a Worker that is still starting, each core gets `stop` and its
+/// cleanup time and the runs are cancelled. A core that was never told to open has no Worker and is killed at once.
 #[tokio::test(start_paused = true)]
-async fn the_backstops_break_a_silent_core() {
-    for (started, cancelled, after) in [(false, false, 10), (true, false, 15), (true, true, 13)] {
+async fn session_end_with_every_place_taken_or_runs_waiting() {
+    for waiting in [0u32, 8] {
         let (launch, mut cores) = cores();
-        let mut s = g(Rev::Legacy, &["echo"], launch).await;
-        let t0 = Instant::now();
-        let id = s
-            .start_call("run_code", json!({"code": "g", "timeout_seconds": 5}))
+        let (task, mut to, mut from) = served(launch);
+        start_run(&mut to, &mut from).await;
+        for id in 3..66 {
+            line(&mut to, run_line(id, 120)).await;
+        }
+        let mut open = Vec::new();
+        for _ in 0..8 - waiting / 8 {
+            let mut core = cores.next().await;
+            core.ready().await;
+            scripts(&mut core, 8).await;
+            for run in 0..8 {
+                core.run = run;
+                core.started().await;
+            }
+            open.push(core);
+        }
+        let _starting = match waiting {
+            0 => None,
+            _ => Some(cores.next().await),
+        };
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let signal = Instant::now();
+        to.shutdown().await.unwrap();
+        for core in &mut open {
+            assert_eq!(core.recv().await, Some(stop_frame("shutdown")));
+        }
+        assert_eq!(signal.elapsed(), Duration::ZERO, "every core at once");
+        sleep_until(signal + Duration::from_secs(11)).await;
+        for core in &mut open {
+            core.ended().await;
+        }
+        let record = timeout(LONG, task).await.unwrap().unwrap();
+        assert!(signal.elapsed() <= SESSION_END, "{:?}", signal.elapsed());
+        assert_eq!(cores.killed(), waiting / 8, "{waiting}");
+        assert_eq!(
+            (record.codes.cancelled, record.codes.cleanup_failed),
+            (64, 0),
+            "{waiting}"
+        );
+    }
+}
+
+/// S6: a core 31 s into its start gets the session's bound, not the rest of its preparation, beside an idle core.
+#[tokio::test(start_paused = true)]
+async fn session_end_gives_a_starting_and_an_idle_core_their_cleanup() {
+    let (launch, mut cores) = cores();
+    let (task, mut to, mut from) = served(launch);
+    let t0 = start_run(&mut to, &mut from).await;
+    for id in 3..11 {
+        line(&mut to, run_line(id, 120)).await;
+    }
+    let mut idle = cores.next().await;
+    idle.ready().await;
+    let mut starting = cores.next().await;
+    starting.hello().await;
+    assert_eq!(starting.recv().await.expect("open")["type"], "open");
+    scripts(&mut idle, 8).await;
+    for run in 0..9 {
+        if run == 8 {
+            idle.next_run().await;
+        }
+        idle.run = run;
+        idle.started().await;
+        idle.result(completed(json!(run), json!([]), json!([])))
             .await;
+    }
+    let mut answered = String::new();
+    for _ in 0..9 {
+        from.read_line(&mut answered).await.unwrap();
+    }
+    sleep_until(t0 + Duration::from_secs(31)).await;
+    let signal = Instant::now();
+    to.shutdown().await.unwrap();
+    for core in [&mut idle, &mut starting] {
+        assert_eq!(core.recv().await, Some(stop_frame("shutdown")));
+    }
+    sleep_until(signal + Duration::from_secs(11)).await;
+    idle.ended().await;
+    starting
+        .send(&json!({"type": "ended", "cleanup": "verified",
+            "error": error("WorkerTerminated", "Bootstrapping")}))
+        .await;
+    starting.exit = None;
+    let record = timeout(LONG, task).await.unwrap().unwrap();
+    assert!(signal.elapsed() <= SESSION_END, "{:?}", signal.elapsed());
+    assert_eq!(cores.killed(), 0);
+    assert_eq!(
+        (record.codes.cancelled, record.codes.cleanup_failed),
+        (0, 0)
+    );
+}
+
+/// S6: the backstop of a run (10 s to `started`, T + 10 s, `cancel` + 10 s) does not cut the cleanup of a session end.
+#[tokio::test(start_paused = true)]
+async fn a_runs_backstop_does_not_cut_the_cleanup_of_a_session_end() {
+    for (started, cancelled) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (launch, mut cores) = cores();
+        let (task, mut to, mut from) = served(launch);
+        let t0 = start_run_for(&mut to, &mut from, 1).await;
         let mut core = cores.next().await;
         core.open().await;
         if started {
@@ -1569,23 +1694,184 @@ async fn the_backstops_break_a_silent_core() {
         }
         if cancelled {
             sleep_until(t0 + Duration::from_secs(3)).await;
-            s.send(&json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": id}}))
+            line(
+                &mut to,
+                json!({"jsonrpc": "2.0", "method": "notifications/cancelled",
+                "params": {"requestId": 2}}),
+            )
+            .await;
+            assert_eq!(core.recv().await.expect("cancel")["type"], "cancel");
+        }
+        sleep_until(t0 + Duration::from_secs(8)).await;
+        let signal = Instant::now();
+        to.shutdown().await.unwrap();
+        assert_eq!(core.recv().await, Some(stop_frame("shutdown")));
+        sleep_until(signal + Duration::from_secs(11)).await;
+        assert_eq!(cores.killed(), 0, "{started} {cancelled}");
+        core.ended().await;
+        let record = timeout(LONG, task).await.unwrap().unwrap();
+        assert_eq!(record.codes.cleanup_failed, 0, "{started} {cancelled}");
+    }
+}
+
+/// S6: a Host that goes without a word and a core that neither answers nor lets its exit be confirmed do not hold the
+/// Gateway past the bound, and the record still says what happened.
+#[tokio::test(start_paused = true)]
+async fn session_end_ends_in_time_when_the_host_and_a_core_are_gone_silent() {
+    let (launch, mut cores) = cores();
+    let (task, mut to, mut from) = served(launch);
+    start_run(&mut to, &mut from).await;
+    let mut core = cores.next().await;
+    core.unkillable.store(true, Ordering::SeqCst);
+    core.open().await;
+    core.started().await;
+    let signal = Instant::now();
+    drop((to, from));
+    let record = timeout(LONG, task).await.unwrap().unwrap();
+    assert!(signal.elapsed() <= SESSION_END, "{:?}", signal.elapsed());
+    assert_eq!(cores.killed(), 1);
+    assert_eq!(
+        (record.codes.cancelled, record.codes.cleanup_failed),
+        (0, 1)
+    );
+}
+
+/// S5: the verdict of a Worker's end stays in the counters: once for a core whose runs had their results, and as each
+/// open run's own code, never as a cancel.
+#[tokio::test(start_paused = true)]
+async fn a_cleanup_that_was_not_verified_reaches_the_record() {
+    for (verdict, open, counted) in [
+        ("verified", false, 0),
+        ("failed", false, 1),
+        ("unknown", false, 1),
+        ("failed", true, 1),
+    ] {
+        let (launch, mut cores) = cores();
+        let (task, mut to, mut from) = served(launch);
+        start_run(&mut to, &mut from).await;
+        let mut core = cores.next().await;
+        core.open().await;
+        core.started().await;
+        let ended = json!({"type": "ended", "cleanup": verdict, "error": null});
+        if open {
+            to.shutdown().await.unwrap();
+            assert_eq!(core.recv().await, Some(stop_frame("shutdown")));
+        } else {
+            core.result(completed(json!(1), json!([]), json!([]))).await;
+            let mut answered = String::new();
+            from.read_line(&mut answered).await.unwrap();
+            // The run succeeds with no claim about the Worker's end.
+            let answered: Value = serde_json::from_str(&answered).unwrap();
+            assert!(answered["result"].get("isError").is_none(), "{answered}");
+            assert_eq!(
+                answered["result"]["structuredContent"]["codemode"]["run"]["cleanup"],
+                "deferred"
+            );
+            core.send(&json!({"type": "closing", "reason": "age"}))
                 .await;
         }
-        sleep_until(t0 + Duration::from_secs(after) - Duration::from_millis(1)).await;
-        assert_eq!(cores.killed(), 0, "{started} {cancelled}");
-        sleep_until(t0 + Duration::from_secs(after) + Duration::from_millis(1)).await;
-        assert_eq!(cores.killed(), 1, "{started} {cancelled}");
-        if !cancelled {
-            let r = s.recv().await;
-            assert!(is_state(&r, "CleanupFailed", None), "{r}");
-            let run = &r["result"]["structuredContent"]["codemode"]["run"];
-            assert_eq!(
-                (&run["status"], &run["cleanup"]),
-                (&json!("failed"), &json!("unknown"))
-            );
+        core.send(&ended).await;
+        core.exit = None;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let _ = to.shutdown().await;
+        let record = timeout(LONG, task).await.unwrap().unwrap();
+        assert_eq!(
+            (record.codes.cancelled, record.codes.cleanup_failed),
+            (0, counted),
+            "{verdict} {open}"
+        );
+    }
+}
+
+/// S6: a violating core gets the time of its cleanup, and so does one whose stdin no longer takes frames.
+#[tokio::test(start_paused = true)]
+async fn a_violating_or_deaf_core_gets_its_cleanup_time() {
+    for deaf in [false, true] {
+        let (launch, mut cores) = cores();
+        let mut s = g(Rev::Legacy, &["echo"], launch).await;
+        s.start_call("run_code", json!({"code": "g"})).await;
+        let mut core = cores.next().await;
+        core.open().await;
+        core.started().await;
+        if deaf {
+            core.from_gateway = duplex(1).0;
+            core.tool_call(0, "synth", "echo", json!({})).await;
+        } else {
+            core.started().await;
+            core.violated().await;
         }
+        tokio::time::sleep(Duration::from_secs(11)).await;
+        assert_eq!(cores.killed(), 0, "deaf {deaf}");
+        if deaf {
+            core.result(execution("failed", Value::Null, Value::Null, json!([])))
+                .await;
+            core.send(&json!({"type": "closing", "reason": "failed"}))
+                .await;
+        }
+        core.ended().await;
+        s.recv().await;
+        assert_eq!(cores.killed(), 0, "deaf {deaf}");
         s.close().await;
+    }
+}
+
+/// S6: at T = 1, the default and 3600 a run's backstops are 10 s from `run` to `started`, the script's time plus 10 s
+/// from `started`, and 10 s after its `cancel`, which never moves the end later; past one the core is broken: it is
+/// terminated and its run fails with CleanupFailed. A downstream call ends with the script's time.
+#[tokio::test(start_paused = true)]
+async fn the_backstops_break_a_silent_core() {
+    for timeout_seconds in [Some(1u64), None, Some(3600)] {
+        let t = timeout_seconds.unwrap_or(120);
+        let secs = Duration::from_secs;
+        let half = Duration::from_millis(500);
+        // Whether `started` came, when the Host cancels and when the core is broken.
+        for (started, cancel, after) in [
+            (false, None, secs(10)),
+            (true, None, secs(t + 10)),
+            (true, Some(half), secs(10) + half),
+            (true, Some(secs(t + 5)), secs(t + 10)),
+        ] {
+            let case = format!("T {t}, started {started}, cancel {cancel:?}");
+            let (launch, mut cores) = cores();
+            let mut s = g(Rev::Legacy, &["slow"], launch).await;
+            let t0 = Instant::now();
+            let mut args = json!({"code": "g"});
+            if let Some(t) = timeout_seconds {
+                args["timeout_seconds"] = json!(t);
+            }
+            let id = s.start_call("run_code", args).await;
+            let mut core = cores.next().await;
+            assert_eq!(core.open().await["timeout_seconds"], t, "{case}");
+            if started {
+                core.started().await;
+            }
+            if let Some(at) = cancel {
+                sleep_until(t0 + at).await;
+                s.send(&json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": id}}))
+                    .await;
+            } else if started {
+                core.tool_call(0, "synth", "slow", json!({})).await;
+                sleep_until(t0 + secs(t) - half).await;
+                let result = core.recv().await.expect("tool_result");
+                let outcome = &result["outcome"];
+                assert_eq!(outcome["status"], "outcome_unknown", "{case}: {outcome}");
+                assert_eq!(t0.elapsed(), secs(t), "{case}: the script's time");
+            }
+            sleep_until(t0 + after - Duration::from_millis(1)).await;
+            assert_eq!(cores.killed(), 0, "{case}");
+            sleep_until(t0 + after + Duration::from_millis(1)).await;
+            assert_eq!(cores.killed(), 1, "{case}");
+            if cancel.is_none() {
+                let r = s.recv().await;
+                assert!(is_state(&r, "CleanupFailed", None), "{case}: {r}");
+                let run = &r["result"]["structuredContent"]["codemode"]["run"];
+                assert_eq!(
+                    (&run["status"], &run["cleanup"]),
+                    (&json!("failed"), &json!("unknown"))
+                );
+            }
+            s.close().await;
+        }
     }
 }
 
@@ -1612,7 +1898,10 @@ async fn a_dead_core_fails_its_runs_at_once() {
         (&json!("outcome_unknown"), &json!(1)),
         "{r}"
     );
-    tokio::time::sleep(Duration::from_secs(10)).await;
+    // The drain leaves a core the time of its cleanup (S6).
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    assert_eq!(cores.killed(), 0, "not killed in its cleanup");
+    tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!((cores.killed(), s.sent()[1]), (1, 1), "no retry");
 
     for observer_fails in [false, true] {
@@ -1627,7 +1916,7 @@ async fn a_dead_core_fails_its_runs_at_once() {
         core.to_gateway = duplex(1).0;
         let r = s.recv().await;
         assert_eq!(r["result"]["structuredContent"]["value"], 1, "{r}");
-        tokio::time::sleep(Duration::from_secs(10)).await;
+        tokio::time::sleep(Duration::from_secs(13)).await;
         assert_eq!(
             cores.killed(),
             killed + 1,
@@ -2558,8 +2847,40 @@ async fn a_slot_whose_exit_is_unconfirmed_is_not_used_again() {
     assert_eq!(p.cores.starts(), 8);
 }
 
-#[path = "support/close.rs"]
-mod close;
+/// A core whose exit is confirmed only after the Gateway stopped waiting gives its place back then, and not before.
+#[tokio::test(start_paused = true)]
+async fn a_slot_is_used_again_once_its_exit_is_confirmed_late() {
+    let mut p = places();
+    let (_ctl, first) = p.start("first").await;
+    let mut late = p.cores.next().await;
+    late.unkillable.store(true, Ordering::SeqCst);
+    late.open().await;
+    late.to_gateway = duplex(1).0;
+    assert_eq!(code_of(&answer(first).await), "CleanupFailed");
+    // Its drain and the kill's observation pass.
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert_eq!(p.cores.killed(), 1);
+
+    let _runs = p.start_many(0, 64).await;
+    let mut open = Vec::new();
+    for _ in 0..7 {
+        let mut core = p.cores.next().await;
+        core.ready().await;
+        scripts(&mut core, 8).await;
+        for run in 0..8 {
+            core.run = run;
+            core.started().await;
+        }
+        open.push(core);
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(p.cores.starts(), 8, "no core in an unconfirmed place");
+    let _ = late.exit.take().expect("the exit signal").send(true);
+    let mut eighth = p.cores.next().await;
+    eighth.ready().await;
+    assert_eq!(scripts(&mut eighth, 8).await, named(56..64));
+}
+
 #[path = "support/common.rs"]
 mod common;
 #[path = "support/relay_harness.rs"]

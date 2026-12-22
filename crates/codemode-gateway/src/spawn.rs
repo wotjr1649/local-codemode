@@ -382,6 +382,27 @@ fn retain_in(slots: &Mutex<Slots>, kind: Kind, mut child: Child) {
     }
 }
 
+/// Resolves `true` once nothing of `kind` is left: a retained child is let go only when its process object is seen
+/// signaled, and nothing else frees its slot before a session's end.
+pub(crate) fn freed(kind: Kind) -> impl Future<Output = bool> + Send + 'static {
+    let free = move || {
+        with_os(|os, slots| {
+            let mut held = lock(slots);
+            let held_child = held.of(kind).as_ref();
+            if held_child.is_some_and(|c| os.observe(c.raw_handle(), Duration::ZERO)) {
+                *held.of(kind) = None;
+            }
+            held.of(kind).is_none() && !held.leased(kind)
+        })
+    };
+    async move {
+        while !free() {
+            tokio::time::sleep(POLL).await;
+        }
+        true
+    }
+}
+
 /// Requests termination of every occupied slot and observes the process objects against one deadline of `total` from
 /// the call (the lock acquisition and each wait draw on the same budget); only a signaled object empties its slot.
 pub fn reap(total: Duration) {

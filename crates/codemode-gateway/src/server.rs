@@ -132,6 +132,10 @@ impl Sink {
         });
     }
 
+    pub(crate) fn count_code(&self, code: Code) {
+        self.with(|r| r.count_code(code));
+    }
+
     /// A copy of the record as it stands.
     pub fn snapshot(&self) -> Record {
         self.with(|r| r.clone())
@@ -318,10 +322,9 @@ where
 }
 
 /// [`run`] with its shutdown carried by one absolute deadline: the first accepted end event (the Host guard's own
-/// acceptance of the end, not a later observation of it) plus five seconds when no run was active, or the run's
-/// original backstop plus at most five seconds of cleanup when one was. The run's wait, synth's shutdown, the final
-/// record and the caller's flush each take their own maximum, never into the time the later stages need and never
-/// past that deadline.
+/// acceptance of the end, not a later observation of it) plus [`run::PRERUN_END`] (long-parallel-runs S6). The cores'
+/// wait, synth's shutdown, the final record and the caller's flush each take their own maximum, never into the time the
+/// later stages need and never past that deadline.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_until<R, W, S>(
     settings: impl Into<Registration>,
@@ -751,13 +754,15 @@ impl Gateway {
         sink: Arc<Sink>,
         core: CoreLaunch,
     ) -> Self {
+        let core = Arc::new(Pool::new(core));
+        core.record_to(sink.clone());
         Self(Arc::new(Inner {
             registration,
             principal,
             downstream,
             sink,
             host: OnceLock::new(),
-            core: Arc::new(Pool::new(core)),
+            core,
             runs: Mutex::default(),
         }))
     }
@@ -782,13 +787,12 @@ impl Gateway {
     /// [`Self::end_run`] for a session end accepted at `event` (R8, long-parallel-runs S6): `stop` goes to every core
     /// at once and every run is stopped. Returns the absolute end of the whole shutdown for the stages that follow.
     pub async fn end_run_by(&self, event: Instant) -> Instant {
-        let until = event + run::PRERUN_CORE_WAIT;
-        self.0.core.stop(until);
+        self.0.core.stop(event + run::PRERUN_CORE_WAIT);
         let runs = self.0.runs.lock().unwrap().clone();
         for ctl in &runs {
             ctl.stop(Stop::Shutdown);
         }
-        // A silent core is terminated at `until`; its runs are answered right after.
+        // A silent core is terminated then; its runs are answered right after.
         let end = event + run::PRERUN_END;
         let _ = timeout_at(end, async {
             for ctl in &runs {

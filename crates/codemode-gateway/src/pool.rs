@@ -19,6 +19,7 @@ use crate::downstream::Downstream;
 use crate::guard::Receipt;
 use crate::record::Code;
 use crate::run::{self, CoreLaunch, PREPARATION, RunCtl, StartError};
+use crate::server::Sink;
 use crate::settings::strict_json;
 use crate::spawn;
 
@@ -44,8 +45,13 @@ pub const BUSY_NONE: &str = "Busy: no Worker was ready within 60 s. Nothing was 
 
 /// Room a run's direction keeps for its one `cancel`: more than the longest one.
 const CANCEL_ROOM: u64 = 128;
-/// How long a core that was told to end, or whose pipes ended, is still read and awaited before it is terminated.
+/// How long a core that was told to end, or whose pipes ended, is still read and awaited before it is terminated: its
+/// cleanup takes up to 11 s (long-parallel-runs S6), and a kill in its middle leaves a run lock.
 const DRAIN: Duration = run::PRERUN_CORE_WAIT;
+/// What is left for a core with no cleanup to do, after `ended`, its confirmed exit or a kill: the exit and its pipe.
+const GONE: Duration = spawn::CLEANUP_WAIT;
+/// An exit still to be confirmed, `true` once it is.
+type Exit = Pin<Box<dyn Future<Output = bool> + Send>>;
 /// Core frame verdicts kept, newest last: a diagnostic, never a growing log.
 const VERDICTS: usize = 256;
 
@@ -163,6 +169,8 @@ pub struct Pool {
     closed: AtomicBool,
     verdicts: Mutex<VecDeque<&'static str>>,
     ipc_version: OnceLock<u64>,
+    /// The session's record: it keeps the verdict of a Worker's end that was not verified.
+    record: OnceLock<Arc<Sink>>,
 }
 
 impl Pool {
@@ -174,7 +182,12 @@ impl Pool {
             closed: AtomicBool::new(false),
             verdicts: Mutex::default(),
             ipc_version: OnceLock::new(),
+            record: OnceLock::new(),
         }
+    }
+
+    pub(crate) fn record_to(&self, sink: Arc<Sink>) {
+        let _ = self.record.set(sink);
     }
 
     /// The first core's `ipc_version`: diagnostic only, compared with nothing.
@@ -186,6 +199,12 @@ impl Pool {
     pub fn verdicts(&self) -> Vec<&'static str> {
         let all = self.verdicts.lock().unwrap_or_else(|e| e.into_inner());
         all.iter().copied().collect()
+    }
+
+    fn count(&self, code: Code) {
+        if let Some(sink) = self.record.get() {
+            sink.count_code(code);
+        }
     }
 
     fn verdict(&self, v: &'static str) {
@@ -500,7 +519,8 @@ enum FromCore {
     },
     Result(usize, Value),
     Closing,
-    Ended(Option<Code>),
+    /// Whether the Worker's cleanup was verified, and the error of a start that failed.
+    Ended(bool, Option<Code>),
 }
 
 fn decode(bytes: &[u8]) -> Option<FromCore> {
@@ -547,12 +567,16 @@ fn decode(bytes: &[u8]) -> Option<FromCore> {
             FromCore::Closing
         }
         "ended" if exactly(&["type", "cleanup", "error"]) => {
+            let cleanup = o["cleanup"].as_str()?;
             ["verified", "failed", "unknown"]
-                .contains(&o["cleanup"].as_str()?)
+                .contains(&cleanup)
                 .then_some(())?;
+            let verified = cleanup == "verified";
             match &o["error"] {
-                Value::Null => FromCore::Ended(None),
-                e if run::error_body(e) => FromCore::Ended(Code::from_name(e["code"].as_str()?)),
+                Value::Null => FromCore::Ended(verified, None),
+                e if run::error_body(e) => {
+                    FromCore::Ended(verified, Code::from_name(e["code"].as_str()?))
+                }
                 _ => return None,
             }
         }
@@ -688,6 +712,8 @@ struct Link {
     /// `stop` is queued or written: no frame follows it.
     stopped: Option<&'static str>,
     ended: bool,
+    /// `ended` said that the Worker's cleanup was verified.
+    verified: bool,
     violated: bool,
     /// The start failed with this code.
     refused: Option<Code>,
@@ -707,6 +733,8 @@ struct Leave {
     /// The slot, and whether a core in it may still live.
     slot: usize,
     lost: bool,
+    /// The exit that was not seen in time: it frees the slot once it is confirmed.
+    unconfirmed: Option<Exit>,
 }
 
 impl Drop for Leave {
@@ -717,6 +745,16 @@ impl Drop for Leave {
         if self.lost {
             // Before the core leaves the pool, so that no schedule in between takes the slot.
             self.pool.state().lost.insert(self.slot);
+            if let Some(exit) = self.unconfirmed.take() {
+                let (pool, slot) = (self.pool.clone(), self.slot);
+                tokio::spawn(async move {
+                    if exit.await {
+                        pool.update(|state| {
+                            state.lost.remove(&slot);
+                        });
+                    }
+                });
+            }
         }
         if let Some(commands) = self.commands.take() {
             self.pool.remove(self.id, commands, self.failed);
@@ -748,6 +786,7 @@ async fn link(
         failed: Some(Code::VerificationFailed),
         slot,
         lost: false,
+        unconfirmed: None,
     };
     let core = match pool.start_core(&session, slot) {
         Ok(core) => core,
@@ -759,8 +798,12 @@ async fn link(
                 StartError::Refused => None,
             };
             // A failed start may have left its child in the slot, unobserved.
-            leave.lost = spawn::Slot::new(slot)
-                .is_some_and(|s| spawn::occupied(spawn::Kind::Core(s)).is_some());
+            if let Some(kind) = spawn::Slot::new(slot).map(spawn::Kind::Core)
+                && spawn::occupied(kind).is_some()
+            {
+                leave.lost = true;
+                leave.unconfirmed = Some(Box::pin(spawn::freed(kind)));
+            }
             return;
         }
     };
@@ -790,6 +833,7 @@ async fn link(
         closing: false,
         stopped: None,
         ended: false,
+        verified: false,
         violated: false,
         refused: None,
         bound: Some(Instant::now() + PREPARATION),
@@ -852,7 +896,7 @@ async fn link(
                 // What the core wrote before it exited is still in the pipe. A lost observer proves no exit: the core
                 // goes on.
                 if confirmed {
-                    link.drain(Instant::now() + DRAIN);
+                    link.drain(Instant::now() + GONE);
                 }
             }
         }
@@ -872,7 +916,11 @@ async fn link(
     if link.ready {
         pool.phase(id, Phase::Closing);
     }
-    link.fail();
+    // S5: the counters keep the verdict of a Worker's end, when no run says it. Without `open` there was no Worker.
+    let unproven = link.opened && !link.verified;
+    if !link.fail() && unproven {
+        pool.count(Code::CleanupFailed);
+    }
     if observed == Some(true) {
         leave.terminate = None;
     } else {
@@ -884,11 +932,14 @@ async fn link(
         if !exited && let Some(mut terminate) = terminate {
             terminate();
             if observed.is_none() {
-                observed = timeout_at(Instant::now() + DRAIN, &mut exit).await.ok();
+                observed = timeout_at(Instant::now() + GONE, &mut exit).await.ok();
             }
         }
     }
     leave.lost = observed != Some(true);
+    if observed.is_none() {
+        leave.unconfirmed = Some(exit);
+    }
     leave.failed = (!link.ready && link.stopped != Some("shutdown"))
         .then(|| link.refused.unwrap_or(Code::VerificationFailed));
 }
@@ -922,17 +973,20 @@ impl Link {
         self.bound = Some(self.bound.map_or(until, |b| b.min(until)));
     }
 
-    /// Answers every run this core still holds: a `result` never comes any more.
-    fn fail(&mut self) {
+    /// Answers every run this core still holds: a `result` never comes any more. True when one of them was answered
+    /// with `CleanupFailed`.
+    fn fail(&mut self) -> bool {
         let code = if self.violated {
             Code::VerificationFailed
-        } else if self.stopped == Some("shutdown") {
+        } else if self.stopped == Some("shutdown") && self.verified {
             Code::Cancelled
         } else {
             Code::CleanupFailed
         };
+        let mut said = false;
         for run in &mut self.runs {
             if !run.answered {
+                said = code == Code::CleanupFailed;
                 run.answered = true;
                 run.ctl.retire();
                 let _ = run.events.send(Event::Ended {
@@ -946,6 +1000,7 @@ impl Link {
         for (key, job) in std::mem::take(&mut self.unsent) {
             self.pool.give_back(self.id, key, job);
         }
+        said
     }
 
     /// A violation of the order or the form of the core's frames. Before `ready` the core is terminated; after it the
@@ -969,8 +1024,8 @@ impl Link {
                 run.ctl.retire();
                 let _ = run.events.send(Event::Violated);
             }
-            // It still has to end its Worker: as long as after a cancel.
-            self.stop("violation", Instant::now() + run::START_BOUND);
+            // It still has to end its Worker.
+            self.stop("violation", Instant::now() + DRAIN);
         }
         None
     }
@@ -1026,7 +1081,9 @@ impl Link {
                     self.pool.release(self.id, key);
                 }
             }
-            Command::Break => return Some(End::Kill),
+            // A session end has its own bound: a run's backstop must not cut the core's cleanup short (S6).
+            Command::Break if !self.pool.closed.load(Ordering::Acquire) => return Some(End::Kill),
+            Command::Break => {}
             Command::Stop(deadline) => {
                 for (key, job) in std::mem::take(&mut self.unsent) {
                     let _ = job.events.send(ended(Code::Cancelled));
@@ -1036,6 +1093,10 @@ impl Link {
                     // Nothing was opened: there is no Worker to stop.
                     self.stopped = Some("shutdown");
                     return Some(End::Kill);
+                }
+                // A start that is told to stop ends within the session's bound, not its own.
+                if !self.ready {
+                    self.bound = None;
                 }
                 self.stop("shutdown", deadline);
             }
@@ -1057,6 +1118,9 @@ impl Link {
 
     /// S6: when a core that left a `cancel` unanswered is broken. Kept here, because the run's own task may be gone.
     fn overdue(&self) -> Option<Instant> {
+        if self.pool.closed.load(Ordering::Acquire) {
+            return None;
+        }
         let open = self.runs.iter().filter(|r| !r.answered);
         open.filter_map(|r| r.overdue).min()
     }
@@ -1106,7 +1170,7 @@ impl Link {
                 true
             }
             FromCore::Ready => false,
-            FromCore::Ended(error) => {
+            FromCore::Ended(verified, error) => {
                 let complete = if self.ready {
                     error.is_none()
                         && (self.stopped.is_some()
@@ -1117,9 +1181,10 @@ impl Link {
                 if complete {
                     // The core's last frame: what it did not answer is answered now.
                     self.ended = true;
+                    self.verified = verified;
                     self.refused = error;
                     self.queue.clear();
-                    self.drain(Instant::now() + DRAIN);
+                    self.drain(Instant::now() + GONE);
                     self.pool.verdict("accept");
                     return Some(End::Done);
                 }
@@ -1495,7 +1560,7 @@ pub(crate) mod seam {
             FromCore::Call { run: n, .. } => ("tool_call", run(n), None),
             FromCore::Result(n, _) => ("result", run(n), None),
             FromCore::Closing => ("closing", None, None),
-            FromCore::Ended(code) => ("ended", None, code),
+            FromCore::Ended(_, code) => ("ended", None, code),
         })
     }
 
@@ -1643,5 +1708,57 @@ mod tests {
         assert!(late_heard.try_recv().is_err(), "not answered");
         tokio::time::sleep(Duration::from_millis(1)).await;
         assert_eq!(opened.load(Ordering::SeqCst), 2, "started again");
+    }
+
+    /// review-G3b B: a start that fails and leaves its child keeps the place unused until that child's exit is seen.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_start_that_leaves_a_child_frees_its_place_once_the_child_is_gone() {
+        use crate::spawn::testing::{Fake, Observe, fixture, install};
+        const SLOT: usize = 7;
+        let kind = spawn::Kind::Core(spawn::Slot::new(SLOT).expect("a slot"));
+        let root = fixture("pool-lost-slot", "codemode.exe");
+        let pool = Arc::new(Pool::new(CoreLaunch::Exe(root.to_path_buf())));
+        let downstream = Downstream::new(
+            crate::broker::Registration::default(),
+            crate::broker::Principal {
+                mode: crate::settings::Mode::G,
+            },
+            Arc::new(crate::job::UncontainedJob),
+            crate::downstream::Launch::Pipes(Box::new(|_| Err(io::ErrorKind::NotFound.into()))),
+        );
+        let session = Session {
+            downstream: Arc::new(downstream),
+            announced: Arc::default(),
+            order: Arc::default(),
+        };
+        let (core, commands) = worker(Phase::Starting, SLOT);
+        let unsettled = core.unsettled.clone();
+        let (waiting, mut heard) = job(false);
+        {
+            let mut state = pool.state();
+            state.session = Some(session.clone());
+            state.queue.insert((Instant::now(), 0), waiting);
+            state.next_core = 1;
+            state.cores.insert(0, core);
+        }
+        let installed = install(std::rc::Rc::new(Fake::new(Observe::Never)));
+        link(pool.clone(), 0, SLOT, session, commands, unsettled).await;
+        assert!(matches!(heard.try_recv(), Ok(Event::Ended { .. })));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(
+            pool.state().lost.contains(&SLOT),
+            "not used while unconfirmed"
+        );
+        drop(installed);
+        // The child's end is real; the clock is not.
+        for _ in 0..500 {
+            if pool.state().lost.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(pool.state().lost.is_empty(), "the place is free again");
+        assert_eq!(spawn::occupied(kind), None);
     }
 }
