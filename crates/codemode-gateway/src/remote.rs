@@ -4,7 +4,7 @@
 //! the guard released and performs one HTTP/1.1 POST per line over a fresh connection to the entry's endpoint (TLS
 //! for `https`, plain TCP to a loopback address for `http`), one in flight, in order. It is not a decider: a line
 //! outside the closed set (three methods, a call's tool name of the grammar, a cancellation) is a violation that
-//! latches the binding and is never sent; the authority is the guard's single-use decision. It owns no timer: the
+//! latches the binding and is never sent; the authority is the guard's single-use decision. It owns no deadline: the
 //! guard's deadline and owed cancellation are what abort an operation, and a cancellation line for the in-flight
 //! request is consumed here as that abort and never sent. Nothing in a request comes from line content except the
 //! body, its method and a call's tool name.
@@ -22,7 +22,8 @@ use tokio::io::{
     AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, simplex,
 };
 use tokio::sync::{mpsc, watch};
-use tokio::time::sleep;
+use tokio::task::JoinSet;
+use tokio::time::{sleep, timeout};
 
 use crate::downstream::Pipes;
 use crate::guard::{Continue, LINE_CAP, PIPE_CAP, SynthClose, SynthState};
@@ -36,6 +37,8 @@ const ERROR_BODY_CAP: usize = 64 * 1024;
 /// Raw bytes read per request: head, framing, bodies and everything discarded.
 const RAW_CAP: usize = 1024 * 1024 + HEAD_CAP + ERROR_BODY_CAP;
 const MAX_ADDRESSES: usize = 4;
+/// How long a connection attempt is given before the next address starts beside it (S1).
+const NEXT_ADDRESS: Duration = Duration::from_millis(250);
 /// More lines than the guard could ever release at once: a peer that exceeds it is not the guard.
 const QUEUE_CAP: usize = 64;
 
@@ -1435,9 +1438,46 @@ fn addresses(tls: bool, answer: Vec<SocketAddr>) -> io::Result<Vec<SocketAddr>> 
     Ok(answer.into_iter().take(MAX_ADDRESSES).collect())
 }
 
-/// The production dial: the entry's host resolved by `resolve`, its addresses tried in order, TCP then, for `https`,
-/// TLS 1.3 to the exact name; `http` stays plain TCP to a loopback address. No proxy, no environment, no redirect. A
-/// TCP failure moves to the next address; a TLS failure ends it.
+/// The stream of the first of `answer`'s addresses that `connect` reaches (S1). The first starts at once, the next
+/// after [`NEXT_ADDRESS`] without a connection or as soon as an attempt fails, so an address that never answers does
+/// not use up the request's deadline. Started attempts go on; the ones that did not win are dropped, on return or with
+/// the caller's future, before any byte or TLS. When all fail, the last error is returned.
+async fn connect_any<S, F>(
+    tls: bool,
+    answer: Vec<SocketAddr>,
+    connect: impl Fn(SocketAddr) -> F,
+) -> io::Result<S>
+where
+    S: Send + 'static,
+    F: Future<Output = io::Result<S>> + Send + 'static,
+{
+    let mut rest = addresses(tls, answer)?.into_iter();
+    let mut attempts = JoinSet::new();
+    let mut last = io::Error::from(io::ErrorKind::NotFound);
+    loop {
+        if let Some(addr) = rest.next() {
+            attempts.spawn(connect(addr));
+        }
+        let done = if rest.len() > 0 {
+            match timeout(NEXT_ADDRESS, attempts.join_next()).await {
+                Ok(done) => done,
+                Err(_) => continue,
+            }
+        } else {
+            attempts.join_next().await
+        };
+        match done {
+            Some(Ok(Ok(stream))) => return Ok(stream),
+            Some(Ok(Err(e))) => last = e,
+            Some(Err(e)) => last = io::Error::other(e),
+            None => return Err(last),
+        }
+    }
+}
+
+/// The production dial: the entry's host resolved by `resolve`, one TCP connection to the first of its addresses that
+/// answers ([`connect_any`]) then, for `https`, TLS 1.3 to the exact name; `http` stays plain TCP to a loopback
+/// address. No proxy, no environment, no redirect. A TLS failure ends it: no other address is tried.
 async fn dial(endpoint: Arc<Endpoint>, resolve: Resolve) -> io::Result<Box<dyn Stream>> {
     // The TLS name first: a host it refuses is never resolved or connected.
     let server_name = if endpoint.tls {
@@ -1459,18 +1499,7 @@ async fn dial(endpoint: Arc<Endpoint>, resolve: Resolve) -> io::Result<Box<dyn S
     let answer = tokio::task::spawn_blocking(move || resolve(&name, port))
         .await
         .map_err(io::Error::other)??;
-    let mut last = io::Error::from(io::ErrorKind::NotFound);
-    let mut tcp = None;
-    for addr in addresses(endpoint.tls, answer)? {
-        match tokio::net::TcpStream::connect(addr).await {
-            Ok(s) => {
-                tcp = Some(s);
-                break;
-            }
-            Err(e) => last = e,
-        }
-    }
-    let tcp = tcp.ok_or(last)?;
+    let tcp = connect_any(endpoint.tls, answer, tokio::net::TcpStream::connect).await?;
     let Some(name) = server_name else {
         return Ok(Box::new(tcp));
     };
@@ -1765,7 +1794,7 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     use tokio::time::timeout;
@@ -2812,6 +2841,156 @@ mod tests {
             rec.wait(1).await;
             assert_eq!(rec.events(), [events], "{line}: no byte was sent");
         }
+    }
+
+    /// What one scripted connection attempt does: nothing ever, or after so many milliseconds connect or fail.
+    #[derive(Clone, Copy)]
+    enum Attempt {
+        Silent,
+        Connects(u64),
+        Fails(u64, io::ErrorKind),
+    }
+
+    /// An attempt still running or not yet dropped.
+    struct Alive(Arc<AtomicUsize>);
+
+    impl Drop for Alive {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    /// What a dial over a scripted connector did: how it ended (None: the caller's deadline of 5 s passed), when each
+    /// attempt started as (index of the address, milliseconds), and when the dial ended.
+    struct Raced {
+        end: Option<Result<usize, io::ErrorKind>>,
+        starts: Vec<(usize, u64)>,
+        at: u64,
+    }
+
+    /// [`connect_any`] over `answer`, the attempt to its n-th address doing `script[n]`. No attempt may survive it.
+    async fn race(tls: bool, answer: &[SocketAddr], script: &[Attempt]) -> Raced {
+        let begun = tokio::time::Instant::now();
+        let ms = move || begun.elapsed().as_millis() as u64;
+        let starts = Arc::new(Mutex::new(Vec::new()));
+        let alive = Arc::new(AtomicUsize::new(0));
+        let connect = |addr: SocketAddr| {
+            let n = answer.iter().position(|a| *a == addr).unwrap();
+            starts.lock().unwrap().push((n, ms()));
+            alive.fetch_add(1, Ordering::SeqCst);
+            let (guard, step) = (Alive(alive.clone()), script[n]);
+            async move {
+                let _guard = guard;
+                match step {
+                    Attempt::Silent => std::future::pending().await,
+                    Attempt::Connects(after) => {
+                        tokio::time::sleep(Duration::from_millis(after)).await;
+                        Ok(n)
+                    }
+                    Attempt::Fails(after, kind) => {
+                        tokio::time::sleep(Duration::from_millis(after)).await;
+                        Err(io::Error::from(kind))
+                    }
+                }
+            }
+        };
+        let dial = connect_any(tls, answer.to_vec(), connect);
+        let end = timeout(Duration::from_secs(5), dial).await.ok();
+        let at = ms();
+        // An aborted attempt is dropped when the runtime next turns to it.
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(
+            alive.load(Ordering::SeqCst),
+            0,
+            "an attempt outlived the dial"
+        );
+        let starts = starts.lock().unwrap().clone();
+        Raced {
+            end: end.map(|r| r.map_err(|e| e.kind())),
+            starts,
+            at,
+        }
+    }
+
+    fn documentation_addresses(n: u8) -> Vec<SocketAddr> {
+        (1..=n)
+            .map(|host| SocketAddr::from(([192, 0, 2, host], 443)))
+            .collect()
+    }
+
+    /// S1: an address that does not answer costs 250 ms, not the whole deadline.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_first_address_gives_way_after_250_ms() {
+        let raced = race(
+            true,
+            &documentation_addresses(2),
+            &[Attempt::Silent, Attempt::Connects(0)],
+        )
+        .await;
+        assert_eq!(raced.end, Some(Ok(1)));
+        assert_eq!(raced.starts, [(0, 0), (1, 250)]);
+        assert_eq!(raced.at, 250);
+    }
+
+    /// S1: a failed attempt starts the next one at once; an attempt already started goes on and can still win.
+    #[tokio::test(start_paused = true)]
+    async fn a_failure_starts_the_next_address_and_a_slow_one_goes_on() {
+        let refused = io::ErrorKind::ConnectionRefused;
+        let raced = race(
+            true,
+            &documentation_addresses(2),
+            &[Attempt::Fails(10, refused), Attempt::Connects(0)],
+        )
+        .await;
+        assert_eq!(raced.end, Some(Ok(1)));
+        assert_eq!(raced.starts, [(0, 0), (1, 10)]);
+        let raced = race(
+            true,
+            &documentation_addresses(2),
+            &[Attempt::Connects(400), Attempt::Silent],
+        )
+        .await;
+        assert_eq!(raced.end, Some(Ok(0)));
+        assert_eq!(raced.starts, [(0, 0), (1, 250)]);
+        assert_eq!(raced.at, 400);
+    }
+
+    /// S1: when every attempt fails, the error is that of the one that failed last.
+    #[tokio::test(start_paused = true)]
+    async fn all_failing_addresses_give_the_last_error() {
+        let raced = race(
+            true,
+            &documentation_addresses(3),
+            &[
+                Attempt::Fails(900, io::ErrorKind::TimedOut),
+                Attempt::Fails(0, io::ErrorKind::ConnectionRefused),
+                Attempt::Fails(0, io::ErrorKind::ConnectionReset),
+            ],
+        )
+        .await;
+        assert_eq!(raced.end, Some(Err(io::ErrorKind::TimedOut)));
+        assert_eq!(raced.starts, [(0, 0), (1, 250), (2, 250)]);
+        assert_eq!(raced.at, 900);
+    }
+
+    /// S1: silent addresses are left to the caller's deadline, and no fifth connection is ever started.
+    #[tokio::test(start_paused = true)]
+    async fn silent_addresses_wait_for_the_callers_deadline() {
+        let raced = race(true, &documentation_addresses(5), &[Attempt::Silent; 5]).await;
+        assert_eq!(raced.end, None);
+        assert_eq!(raced.starts, [(0, 0), (1, 250), (2, 500), (3, 750)]);
+    }
+
+    /// S1: an `http` answer with one address that is not loopback starts no connection, not even the loopback one.
+    #[tokio::test(start_paused = true)]
+    async fn a_mixed_http_answer_starts_nothing() {
+        let mixed = [
+            SocketAddr::from(([127, 0, 0, 1], 80)),
+            SocketAddr::from(([192, 0, 2, 1], 80)),
+        ];
+        let raced = race(false, &mixed, &[Attempt::Connects(0); 2]).await;
+        assert_eq!(raced.end, Some(Err(io::ErrorKind::PermissionDenied)));
+        assert_eq!(raced.starts, []);
     }
 
     /// S6: a call of any tool name of the grammar, with absent, null or object arguments, goes out under its own
