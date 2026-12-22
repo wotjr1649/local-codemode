@@ -96,7 +96,7 @@ The Host control shows that the path works for a normal process while the same a
 
 ## S10 Release gates
 
-The gates of [release-pipeline S6](../archive/release-pipeline/spec.md) in that order, each with its own owner approval, plus:
+The gates of [release-pipeline S6](../release-pipeline/spec.md) in that order, each with its own owner approval, plus:
 
 - Release conformance is complete on the new bytes, because the core changes. The RDP step of S5 is its last step and follows a restart of the PC, which ends every open session. The candidate's `doctor` runs first after that restart, before the v0.3.0 `smoke`, and records the cold scan time; a timeout there is recorded and reported, never retried silently.
 - The Host smoke keeps a v0.3.0 session open while v0.3.1 is installed beside it. This is the first side-by-side check.
