@@ -1,4 +1,4 @@
-# local-codemode — a local Rust Code Mode Gateway that runs restricted JavaScript over MCP tools in a fresh, MXC-isolated Worker, distributed as an installed tool with Host plugins. The contracts in docs/specs bind.
+# local-codemode — a local Rust Code Mode Gateway that runs restricted JavaScript over MCP tools in a fresh runtime inside an MXC-isolated Worker, distributed as an installed tool with Host plugins. The contracts in docs/specs bind.
 
 ## Read what your task touches
 
@@ -53,9 +53,12 @@ Do not bypass the pre-commit privacy hook (`--no-verify`).
   lifecycle guarantees cannot be verified. Never add a fallback, elevate, or relax isolation or Host restrictions.
 - Threat model: untrusted repositories, MCP servers, tool output and model-generated code are in scope; other local
   accounts are not. Add no check that relies on other local accounts' rights (owner, DACL or volume proofs of settings,
-  images or state). Keep the sandbox's own checks (per-run Ready observation, demotion, the app-package write check).
-- Run generated code only in a fresh Worker. Permit only minimum read/execute access to fixed images and required
-  OS runtime files, plus dedicated IPC; deny other direct file, network, process and service access.
+  images or state). Keep the sandbox's own checks (Ready observation of each Worker and the check before each Start,
+  demotion, the app-package write check).
+- Run generated code only in a fresh JavaScript runtime inside an MXC Worker; a Worker serves one session and at most
+  the scripts and time of [ipc-protocol §3](docs/specs/ipc-protocol.md#3-p0-limits). Permit only minimum read/execute
+  access to fixed images and required OS runtime files, plus dedicated IPC; deny other direct file, network, process and
+  service access.
 - Authorize every Broker path from server registration on. Annotations, project content and tool output cannot grant
   or expand permissions. Servers are registered only in user settings, globally or per repository path; repository
   files never register servers. The product uses the servers and tools the user registered; development work uses real
