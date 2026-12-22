@@ -1,5 +1,5 @@
-//! The IPC v2 envelope and the closed message union of spec §6.1. Fields are required unless stated optional, and
-//! extra fields are refused.
+//! The IPC v3 envelope and the closed message union (ipc-protocol, long-parallel-runs spec S7). Fields are required
+//! unless stated optional, and extra fields are refused.
 
 use crate::codec::{Json, WireError, parse};
 use crate::{ErrorCode, PROTOCOL_VERSION, limits};
@@ -11,7 +11,7 @@ pub enum Side {
 }
 
 /// Host가 만든 128비트 난수의 소문자 hex 32자.
-#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash, PartialOrd, Ord)]
 pub struct RunId(String);
 
 impl RunId {
@@ -109,12 +109,13 @@ pub enum LimitKind {
     PrepareTime,
     JsHeap,
     JsTime,
+    CpuTime,
     DownstreamSends,
     DownstreamReceiveBytes,
 }
 
 impl LimitKind {
-    const ALL: [Self; 15] = [
+    const ALL: [Self; 16] = [
         Self::ArgumentBytes,
         Self::ToolCalls,
         Self::BridgeBytes,
@@ -128,6 +129,7 @@ impl LimitKind {
         Self::PrepareTime,
         Self::JsHeap,
         Self::JsTime,
+        Self::CpuTime,
         Self::DownstreamSends,
         Self::DownstreamReceiveBytes,
     ];
@@ -147,6 +149,7 @@ impl LimitKind {
             Self::PrepareTime => "prepare_time",
             Self::JsHeap => "js_heap",
             Self::JsTime => "js_time",
+            Self::CpuTime => "cpu_time",
             Self::DownstreamSends => "downstream_sends",
             Self::DownstreamReceiveBytes => "downstream_receive_bytes",
         }
@@ -182,7 +185,7 @@ pub enum CancelReason {
 }
 
 impl CancelReason {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::User => "user",
             Self::Deadline => "deadline",
@@ -264,6 +267,10 @@ pub enum Message {
         reason: CancelReason,
     },
     Error(ErrorBody),
+    /// The last frame of a run; `reusable` false stops new scripts in this Worker (S5).
+    Closed {
+        reusable: bool,
+    },
 }
 
 impl Message {
@@ -276,13 +283,17 @@ impl Message {
             Self::Result { .. } => "Result",
             Self::Cancel { .. } => "Cancel",
             Self::Error(_) => "Error",
+            Self::Closed { .. } => "Closed",
         }
     }
 
     /// 이 메시지를 보낼 수 있는 쪽. Error는 양방향이라 None.
     pub fn sender(&self) -> Option<Side> {
         match self {
-            Self::Hello { .. } | Self::ToolCall { .. } | Self::Result { .. } => Some(Side::Worker),
+            Self::Hello { .. }
+            | Self::ToolCall { .. }
+            | Self::Result { .. }
+            | Self::Closed { .. } => Some(Side::Worker),
             Self::Start { .. } | Self::ToolResult { .. } | Self::Cancel { .. } => Some(Side::Host),
             Self::Error(_) => None,
         }
@@ -291,6 +302,7 @@ impl Message {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Envelope {
+    /// For Hello, which belongs to no run, the Worker's ID: the wire names it `worker_id`.
     pub run_id: RunId,
     pub seq: u32,
     pub message: Message,
@@ -298,19 +310,29 @@ pub struct Envelope {
 
 /// 한 프레임 본문을 envelope로 검증한다. from은 실제 채널에서 이 프레임을 보낸 쪽이다.
 pub fn decode(frame: &[u8], from: Side) -> Result<Envelope, WireError> {
-    let root = parse(frame)?;
+    let mut root = parse(frame)?;
+    // The body is moved out of the parsed frame, and each free-form value out of the body, so that none is held twice.
+    // A frame without a body fails in `fields`.
+    let body = take(&mut root, "body");
     let p = fields(
         &root,
         "envelope",
-        &["version", "run_id", "seq", "kind", "body"],
-        &[],
+        &["version", "seq", "kind", "body"],
+        &["run_id", "worker_id"],
     )?;
     if as_u32(req(p, "version")?, "version")? != PROTOCOL_VERSION {
         return Err(WireError::Schema("version"));
     }
-    let run_id = RunId::parse(as_str(req(p, "run_id")?, "run_id")?)?;
     let seq = as_u32(req(p, "seq")?, "seq")?;
-    let message = message_from(as_str(req(p, "kind")?, "kind")?, req(p, "body")?)?;
+    let message = message_from(as_str(req(p, "kind")?, "kind")?, body?)?;
+    let (key, other) = match id_key(&message) {
+        "worker_id" => ("worker_id", "run_id"),
+        _ => ("run_id", "worker_id"),
+    };
+    if field(p, other).is_some() {
+        return Err(WireError::Schema("envelope"));
+    }
+    let run_id = RunId::parse(as_str(req(p, key)?, key)?)?;
     match &message {
         m if m.sender().is_some_and(|side| side != from) => Err(WireError::Order("direction")),
         Message::Error(body) if from == Side::Worker && !body.code.worker_may_send() => {
@@ -347,7 +369,7 @@ fn serialize(envelope: &Envelope) -> Result<Vec<u8>, WireError> {
     }
     obj(vec![
         ("version", num(PROTOCOL_VERSION)),
-        ("run_id", text(envelope.run_id.as_str())),
+        (id_key(&envelope.message), text(envelope.run_id.as_str())),
         ("seq", num(envelope.seq)),
         ("kind", text(envelope.message.kind())),
         ("body", message_json(&envelope.message)),
@@ -355,9 +377,16 @@ fn serialize(envelope: &Envelope) -> Result<Vec<u8>, WireError> {
     .to_bytes()
 }
 
-type Pairs = [(String, Json)];
+fn id_key(message: &Message) -> &'static str {
+    match message {
+        Message::Hello { .. } => "worker_id",
+        _ => "run_id",
+    }
+}
 
-fn fields<'a>(
+pub(crate) type Pairs = [(String, Json)];
+
+pub(crate) fn fields<'a>(
     value: &'a Json,
     what: &'static str,
     required: &[&str],
@@ -375,15 +404,27 @@ fn fields<'a>(
     Ok(pairs)
 }
 
-fn field<'a>(pairs: &'a Pairs, key: &str) -> Option<&'a Json> {
+pub(crate) fn field<'a>(pairs: &'a Pairs, key: &str) -> Option<&'a Json> {
     pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v)
 }
 
-fn req<'a>(pairs: &'a Pairs, key: &'static str) -> Result<&'a Json, WireError> {
+pub(crate) fn req<'a>(pairs: &'a Pairs, key: &'static str) -> Result<&'a Json, WireError> {
     field(pairs, key).ok_or(WireError::Schema(key))
 }
 
-fn as_str<'a>(value: &'a Json, what: &'static str) -> Result<&'a str, WireError> {
+/// Moves a field's value out of an object and leaves `null` in its place; an error when there is no such field.
+fn take(object: &mut Json, key: &'static str) -> Result<Json, WireError> {
+    let Json::Object(pairs) = object else {
+        return Err(WireError::Schema(key));
+    };
+    pairs
+        .iter_mut()
+        .find(|(k, _)| k == key)
+        .map(|(_, value)| std::mem::replace(value, Json::Null))
+        .ok_or(WireError::Schema(key))
+}
+
+pub(crate) fn as_str<'a>(value: &'a Json, what: &'static str) -> Result<&'a str, WireError> {
     match value {
         Json::String(text) => Ok(text),
         _ => Err(WireError::Schema(what)),
@@ -391,7 +432,7 @@ fn as_str<'a>(value: &'a Json, what: &'static str) -> Result<&'a str, WireError>
 }
 
 /// JSON 정수 0..2^32-1만 받는다(부호·소수점·지수 거부).
-fn as_u32(value: &Json, what: &'static str) -> Result<u32, WireError> {
+pub(crate) fn as_u32(value: &Json, what: &'static str) -> Result<u32, WireError> {
     match value {
         Json::Number(n) if n.bytes().all(|b| b.is_ascii_digit()) => {
             n.parse().map_err(|_| WireError::Schema(what))
@@ -424,7 +465,7 @@ fn as_i64(value: &Json, what: &'static str) -> Result<i64, WireError> {
     }
 }
 
-fn ascii_id(value: &Json, what: &'static str) -> Result<String, WireError> {
+pub(crate) fn ascii_id(value: &Json, what: &'static str) -> Result<String, WireError> {
     let id = as_str(value, what)?;
     if (1..=limits::MAX_ASCII_ID).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_graphic()) {
         Ok(id.to_owned())
@@ -433,7 +474,7 @@ fn ascii_id(value: &Json, what: &'static str) -> Result<String, WireError> {
     }
 }
 
-fn mcp_id(value: &Json, what: &'static str) -> Result<String, WireError> {
+pub(crate) fn mcp_id(value: &Json, what: &'static str) -> Result<String, WireError> {
     let id = as_str(value, what)?;
     if (1..=limits::MAX_MCP_ID).contains(&id.len()) && !id.chars().any(char::is_control) {
         Ok(id.to_owned())
@@ -442,10 +483,15 @@ fn mcp_id(value: &Json, what: &'static str) -> Result<String, WireError> {
     }
 }
 
-fn message_from(kind: &str, body: &Json) -> Result<Message, WireError> {
+fn message_from(kind: &str, mut body: Json) -> Result<Message, WireError> {
     Ok(match kind {
         "Hello" => {
-            let p = fields(body, "Hello", &["protocol_version", "worker_build_id"], &[])?;
+            let p = fields(
+                &body,
+                "Hello",
+                &["protocol_version", "worker_build_id"],
+                &[],
+            )?;
             if as_u32(req(p, "protocol_version")?, "protocol_version")? != PROTOCOL_VERSION {
                 return Err(WireError::Schema("protocol_version"));
             }
@@ -454,13 +500,13 @@ fn message_from(kind: &str, body: &Json) -> Result<Message, WireError> {
             }
         }
         "Start" => {
-            let p = fields(body, "Start", &["profile_id", "payload"], &[])?;
+            let p = fields(&body, "Start", &["profile_id", "payload"], &[])?;
             let profile = match as_str(req(p, "profile_id")?, "profile_id")? {
                 "P0" => ProfileId::P0,
                 "conformance" => ProfileId::Conformance,
                 _ => return Err(WireError::Schema("profile_id")),
             };
-            let payload = payload_from(req(p, "payload")?)?;
+            let payload = payload_from(take(&mut body, "payload")?)?;
             // 시험 정책은 컴파일된 fixture만 실행한다. JavaScript를 실을 수 없다.
             if profile == ProfileId::Conformance
                 && !matches!(payload, Payload::NativeFixture { .. })
@@ -471,41 +517,48 @@ fn message_from(kind: &str, body: &Json) -> Result<Message, WireError> {
         }
         "ToolCall" => {
             let p = fields(
-                body,
+                &body,
                 "ToolCall",
                 &["call_id", "server_id", "tool_id", "arguments"],
                 &[],
             )?;
-            let arguments = req(p, "arguments")?;
-            if !matches!(arguments, Json::Object(_)) {
+            if !matches!(req(p, "arguments")?, Json::Object(_)) {
                 return Err(WireError::Schema("arguments"));
             }
             Message::ToolCall {
                 call_id: as_u32(req(p, "call_id")?, "call_id")?,
                 server_id: mcp_id(req(p, "server_id")?, "server_id")?,
                 tool_id: mcp_id(req(p, "tool_id")?, "tool_id")?,
-                arguments: arguments.clone(),
+                arguments: take(&mut body, "arguments")?,
             }
         }
         "ToolResult" => {
-            let p = fields(body, "ToolResult", &["call_id", "outcome"], &[])?;
+            let p = fields(&body, "ToolResult", &["call_id", "outcome"], &[])?;
             Message::ToolResult {
                 call_id: as_u32(req(p, "call_id")?, "call_id")?,
-                outcome: outcome_from(req(p, "outcome")?)?,
+                outcome: outcome_of(take(&mut body, "outcome")?)?,
             }
         }
         "Result" => {
-            let p = fields(body, "Result", &["output"], &[])?;
+            let p = fields(&body, "Result", &["output"], &[])?;
             let o = fields(req(p, "output")?, "output", &["value", "content"], &[])?;
+            check_content(req(o, "content")?)?;
+            let mut output = take(&mut body, "output")?;
+            let value = take(&mut output, "value")?;
+            // `Json` has a `Drop` of its own, so the blocks are taken through a borrow.
+            let mut content = take(&mut output, "content")?;
+            let Json::Array(blocks) = &mut content else {
+                return Err(WireError::Schema("content"));
+            };
             Message::Result {
                 output: Output {
-                    value: req(o, "value")?.clone(),
-                    content: content_blocks(req(o, "content")?)?,
+                    value,
+                    content: std::mem::take(blocks),
                 },
             }
         }
         "Cancel" => {
-            let p = fields(body, "Cancel", &["reason"], &[])?;
+            let p = fields(&body, "Cancel", &["reason"], &[])?;
             let reason = match as_str(req(p, "reason")?, "reason")? {
                 "user" => CancelReason::User,
                 "deadline" => CancelReason::Deadline,
@@ -515,65 +568,78 @@ fn message_from(kind: &str, body: &Json) -> Result<Message, WireError> {
             };
             Message::Cancel { reason }
         }
-        "Error" => Message::Error(error_body(body)?),
+        "Error" => Message::Error(error_body(&body)?),
+        "Closed" => {
+            let p = fields(&body, "Closed", &["reusable"], &[])?;
+            let Json::Bool(reusable) = *req(p, "reusable")? else {
+                return Err(WireError::Schema("reusable"));
+            };
+            Message::Closed { reusable }
+        }
         _ => return Err(WireError::Schema("kind")),
     })
 }
 
-fn payload_from(value: &Json) -> Result<Payload, WireError> {
-    let Json::Object(p) = value else {
+fn payload_from(mut value: Json) -> Result<Payload, WireError> {
+    let Json::Object(p) = &value else {
         return Err(WireError::Schema("payload"));
     };
-    match as_str(req(p, "kind")?, "payload")? {
-        "native_fixture" => {
-            let p = fields(value, "payload", &["kind", "fixture_id", "input"], &[])?;
-            Ok(Payload::NativeFixture {
-                fixture_id: ascii_id(req(p, "fixture_id")?, "fixture_id")?,
-                input: req(p, "input")?.clone(),
-            })
-        }
-        "javascript" => {
-            let p = fields(value, "payload", &["kind", "code", "input"], &[])?;
-            Ok(Payload::Javascript {
-                code: as_str(req(p, "code")?, "code")?.to_owned(),
-                input: req(p, "input")?.clone(),
-            })
-        }
-        _ => Err(WireError::Schema("payload")),
+    let native = match as_str(req(p, "kind")?, "payload")? {
+        "native_fixture" => true,
+        "javascript" => false,
+        _ => return Err(WireError::Schema("payload")),
+    };
+    if native {
+        let p = fields(&value, "payload", &["kind", "fixture_id", "input"], &[])?;
+        Ok(Payload::NativeFixture {
+            fixture_id: ascii_id(req(p, "fixture_id")?, "fixture_id")?,
+            input: take(&mut value, "input")?,
+        })
+    } else {
+        let p = fields(&value, "payload", &["kind", "code", "input"], &[])?;
+        Ok(Payload::Javascript {
+            code: as_str(req(p, "code")?, "code")?.to_owned(),
+            input: take(&mut value, "input")?,
+        })
     }
 }
 
 /// A CallOutcome as IPC carries it; the relay core reads the Gateway's `tool_result` outcome with it (m2-run-code R3).
 pub fn outcome_from(value: &Json) -> Result<CallOutcome, WireError> {
-    let Json::Object(p) = value else {
+    outcome_of(value.clone())
+}
+
+fn outcome_of(mut value: Json) -> Result<CallOutcome, WireError> {
+    let Json::Object(p) = &value else {
         return Err(WireError::Schema("outcome"));
     };
     let status = as_str(req(p, "status")?, "status")?;
     match status {
         "response_received" if field(p, "result").is_some() => {
-            let p = fields(value, "outcome", &["status", "result"], &[])?;
-            Ok(CallOutcome::Response(tool_result(req(p, "result")?)?))
+            fields(&value, "outcome", &["status", "result"], &[])?;
+            let result = take(&mut value, "result")?;
+            Ok(CallOutcome::Response(tool_result(result)?))
         }
         "response_received" if field(p, "error").is_some() => {
-            let p = fields(value, "outcome", &["status", "error"], &[])?;
+            let p = fields(&value, "outcome", &["status", "error"], &[])?;
             Ok(CallOutcome::ResponseError(error_body(req(p, "error")?)?))
         }
         "response_received" => {
-            let p = fields(value, "outcome", &["status", "rpc_error"], &[])?;
-            let e = fields(
-                req(p, "rpc_error")?,
-                "rpc_error",
-                &["code", "message"],
-                &["data"],
-            )?;
+            fields(&value, "outcome", &["status", "rpc_error"], &[])?;
+            let mut rpc = take(&mut value, "rpc_error")?;
+            let e = fields(&rpc, "rpc_error", &["code", "message"], &["data"])?;
+            let code = as_i64(req(e, "code")?, "rpc_error.code")?;
+            let message = as_str(req(e, "message")?, "rpc_error.message")?.to_owned();
+            // An absent `data` and a `null` one stay apart.
+            let data = take(&mut rpc, "data").ok();
             Ok(CallOutcome::RpcError {
-                code: as_i64(req(e, "code")?, "rpc_error.code")?,
-                message: as_str(req(e, "message")?, "rpc_error.message")?.to_owned(),
-                data: field(e, "data").cloned(),
+                code,
+                message,
+                data,
             })
         }
         "not_dispatched" | "outcome_unknown" => {
-            let p = fields(value, "outcome", &["status", "error"], &[])?;
+            let p = fields(&value, "outcome", &["status", "error"], &[])?;
             let body = error_body(req(p, "error")?)?;
             Ok(if status == "not_dispatched" {
                 CallOutcome::NotDispatched(body)
@@ -585,14 +651,14 @@ pub fn outcome_from(value: &Json) -> Result<CallOutcome, WireError> {
     }
 }
 
-fn tool_result(value: &Json) -> Result<Json, WireError> {
+fn tool_result(value: Json) -> Result<Json, WireError> {
     let p = fields(
-        value,
+        &value,
         "result",
         &["content"],
         &["structuredContent", "isError", "_meta"],
     )?;
-    content_blocks(req(p, "content")?)?;
+    check_content(req(p, "content")?)?;
     // structuredContent is any JSON value, null included.
     let typed = |key, ok: fn(&Json) -> bool| field(p, key).is_none_or(ok);
     if !typed("isError", |v| matches!(v, Json::Bool(_)))
@@ -600,12 +666,17 @@ fn tool_result(value: &Json) -> Result<Json, WireError> {
     {
         return Err(WireError::Schema("result"));
     }
-    Ok(value.clone())
+    Ok(value)
 }
 
 /// MCP ContentBlock 닫힌 union: type과 그 종류의 필수 필드·타입을 확인하고, 선택 필드(annotations·_meta 등)는
 /// 손실 없이 보존한다.
 pub fn content_blocks(value: &Json) -> Result<Vec<Json>, WireError> {
+    check_content(value).map(<[Json]>::to_vec)
+}
+
+/// The blocks of a valid `content` array, borrowed.
+fn check_content(value: &Json) -> Result<&[Json], WireError> {
     let Json::Array(blocks) = value else {
         return Err(WireError::Schema("content"));
     };
@@ -642,7 +713,7 @@ pub fn content_blocks(value: &Json) -> Result<Vec<Json>, WireError> {
             return Err(WireError::Schema("content block"));
         }
     }
-    Ok(blocks.clone())
+    Ok(blocks)
 }
 
 /// Standard base64 alphabet with padding.
@@ -658,7 +729,7 @@ fn is_base64(text: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
 }
 
-fn error_body(value: &Json) -> Result<ErrorBody, WireError> {
+pub(crate) fn error_body(value: &Json) -> Result<ErrorBody, WireError> {
     let p = fields(value, "error", &["code", "stage", "message"], &["limit"])?;
     let code = ErrorCode::from_name(as_str(req(p, "code")?, "error.code")?)
         .ok_or(WireError::Schema("error.code"))?;
@@ -694,19 +765,19 @@ fn limit_from(value: &Json) -> Result<Limit, WireError> {
     })
 }
 
-fn obj(pairs: Vec<(&str, Json)>) -> Json {
+pub(crate) fn obj(pairs: Vec<(&str, Json)>) -> Json {
     Json::Object(pairs.into_iter().map(|(k, v)| (k.to_owned(), v)).collect())
 }
 
-fn num(n: impl ToString) -> Json {
+pub(crate) fn num(n: impl ToString) -> Json {
     Json::Number(n.to_string())
 }
 
-fn text(s: &str) -> Json {
+pub(crate) fn text(s: &str) -> Json {
     Json::String(s.to_owned())
 }
 
-fn error_json(body: &ErrorBody) -> Json {
+pub(crate) fn error_json(body: &ErrorBody) -> Json {
     let mut pairs = vec![
         ("code", text(body.code.as_str())),
         ("stage", text(body.stage.as_str())),
@@ -827,5 +898,6 @@ fn message_json(message: &Message) -> Json {
         )]),
         Message::Cancel { reason } => obj(vec![("reason", text(reason.as_str()))]),
         Message::Error(body) => error_json(body),
+        Message::Closed { reusable } => obj(vec![("reusable", Json::Bool(*reusable))]),
     }
 }

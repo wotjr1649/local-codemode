@@ -81,6 +81,12 @@ fn running(profile: Profile) -> HostSession {
     s
 }
 
+/// The Worker's last frame of a run.
+fn close(s: &mut HostSession, seq: u32) {
+    s.receive(worker(seq, Message::Closed { reusable: false }))
+        .unwrap();
+}
+
 fn states(result: &codemode_protocol::ExecutionResult) -> Vec<(u32, CallState)> {
     result.calls.iter().map(|c| (c.call_id, c.state)).collect()
 }
@@ -284,13 +290,73 @@ fn every_message_kind_round_trips() {
     assert!(wire(rpc(Some(Json::Null))).contains(r#""data":null"#));
 }
 
+/// `decode` moves each free-form value out of the parsed frame: what it returns is what was encoded, key order, number
+/// text and `null` included.
+#[test]
+fn a_decoded_frame_holds_the_values_it_was_encoded_from() {
+    let nested = |text: &str| parse(text.as_bytes()).unwrap();
+    let value = nested(r#"{"z":[1.50,-0,1e400,null,{"body":"b","output":[]}],"a":{}}"#);
+    let block = nested(r#"{"type":"text","text":"t","_meta":{"k":[2]}}"#);
+    let result = nested(
+        r#"{"content":[{"type":"text","text":"t"}],"structuredContent":[{"value":1}],"_meta":{"m":null}}"#,
+    );
+    let start = |payload| Message::Start {
+        profile: ProfileId::P0,
+        payload,
+    };
+    let reply = |outcome| Message::ToolResult {
+        call_id: 7,
+        outcome,
+    };
+    let host = [
+        start(Payload::Javascript {
+            code: "1".into(),
+            input: value.clone(),
+        }),
+        start(Payload::NativeFixture {
+            fixture_id: "smoke".into(),
+            input: value.clone(),
+        }),
+        reply(CallOutcome::Response(result)),
+        reply(CallOutcome::RpcError {
+            code: -32000,
+            message: "m".into(),
+            data: Some(value.clone()),
+        }),
+    ];
+    let from_worker = [
+        Message::ToolCall {
+            call_id: 7,
+            server_id: "srv".into(),
+            tool_id: "read".into(),
+            arguments: value.clone(),
+        },
+        Message::Result {
+            output: Output {
+                value,
+                content: vec![block.clone(), block],
+            },
+        },
+    ];
+    for (side, messages) in [(Side::Host, &host[..]), (Side::Worker, &from_worker[..])] {
+        for message in messages {
+            let env = worker(3, message.clone());
+            assert_eq!(decode(&encode(&env, side).unwrap(), side).unwrap(), env);
+        }
+    }
+}
+
 fn envelope_json(seq: &str, kind: &str, body: &str) -> String {
-    format!(r#"{{"version":2,"run_id":"{RUN}","seq":{seq},"kind":"{kind}","body":{body}}}"#)
+    let key = match kind {
+        "Hello" => "worker_id",
+        _ => "run_id",
+    };
+    format!(r#"{{"version":3,"{key}":"{RUN}","seq":{seq},"kind":"{kind}","body":{body}}}"#)
 }
 
 #[test]
 fn closed_union_rejects_unknown_missing_and_mistyped_fields() {
-    let hello_body = r#"{"protocol_version":2,"worker_build_id":"w"}"#;
+    let hello_body = r#"{"protocol_version":3,"worker_build_id":"w"}"#;
     assert!(
         decode(
             envelope_json("0", "Hello", hello_body).as_bytes(),
@@ -302,9 +368,9 @@ fn closed_union_rejects_unknown_missing_and_mistyped_fields() {
         envelope_json(
             "0",
             "Hello",
-            r#"{"protocol_version":2,"worker_build_id":"w","x":1}"#,
+            r#"{"protocol_version":3,"worker_build_id":"w","x":1}"#,
         ),
-        envelope_json("0", "Hello", r#"{"protocol_version":2}"#),
+        envelope_json("0", "Hello", r#"{"protocol_version":3}"#),
         envelope_json(
             "0",
             "Hello",
@@ -313,12 +379,12 @@ fn closed_union_rejects_unknown_missing_and_mistyped_fields() {
         envelope_json(
             "0",
             "Hello",
-            r#"{"protocol_version":2,"worker_build_id":"has space"}"#,
+            r#"{"protocol_version":3,"worker_build_id":"has space"}"#,
         ),
         envelope_json(
             "0",
             "Hello",
-            r#"{"protocol_version":2,"worker_build_id":""}"#,
+            r#"{"protocol_version":3,"worker_build_id":""}"#,
         ),
         envelope_json("0", "Bye", "{}"),
         envelope_json("\"0\"", "Hello", hello_body),
@@ -327,7 +393,7 @@ fn closed_union_rejects_unknown_missing_and_mistyped_fields() {
         envelope_json("4294967296", "Hello", hello_body),
         envelope_json("0", "Hello", hello_body).replace(RUN, &RUN.to_uppercase()),
         envelope_json("0", "Hello", hello_body).replace(RUN, &RUN[1..]),
-        envelope_json("0", "Hello", hello_body).replace(r#""version":2"#, r#""version":1"#),
+        envelope_json("0", "Hello", hello_body).replace(r#""version":3"#, r#""version":2"#),
         envelope_json("0", "Hello", hello_body).replace(r#","body""#, r#","extra":1,"body""#),
         envelope_json(
             "0",
@@ -471,7 +537,7 @@ fn ordering_requires_hello_first_once_and_consecutive_seq() {
         Err(WireError::Order("unexpected message"))
     );
     assert!(
-        s.receive(worker(1, hello())).is_err(),
+        s.receive(worker(0, hello())).is_err(),
         "violation closes the channel"
     );
     assert_eq!(s.finish(Cleanup::Verified).status, RunStatus::Failed);
@@ -479,11 +545,11 @@ fn ordering_requires_hello_first_once_and_consecutive_seq() {
     let mut s = HostSession::new(run_id(), Profile::M0);
     s.receive(worker(0, hello())).unwrap();
     assert_eq!(
-        s.receive(worker(1, hello())),
+        s.receive(worker(0, hello())),
         Err(WireError::Order("unexpected message"))
     );
 
-    for bad_seq in [0, 2] {
+    for bad_seq in [1, 2] {
         let mut s = HostSession::new(run_id(), Profile::M0);
         s.receive(worker(0, hello())).unwrap();
         s.mark_ready().unwrap();
@@ -512,7 +578,7 @@ fn ordering_requires_hello_first_once_and_consecutive_seq() {
 fn m0_rejects_tool_calls_and_javascript() {
     let mut s = running(Profile::M0);
     assert_eq!(
-        s.receive(worker(1, tool_call(0))),
+        s.receive(worker(0, tool_call(0))),
         Err(WireError::Order("tool call in M0"))
     );
     assert_eq!(
@@ -551,10 +617,10 @@ fn code_limit_is_checked_before_start() {
 #[test]
 fn tool_results_attach_by_call_id_once() {
     let mut s = running(Profile::P0);
-    s.receive(worker(1, tool_call(0))).unwrap();
+    s.receive(worker(0, tool_call(0))).unwrap();
     s.mark_dispatched(0).unwrap();
     assert!(s.tool_result(0, response()).unwrap().is_some());
-    s.receive(worker(2, tool_call(1))).unwrap();
+    s.receive(worker(1, tool_call(1))).unwrap();
     s.mark_dispatched(1).unwrap();
     assert!(s.tool_result(1, response()).unwrap().is_some());
     assert_eq!(
@@ -566,12 +632,13 @@ fn tool_results_attach_by_call_id_once() {
         Err(WireError::Order("unissued call"))
     );
     s.receive(worker(
-        3,
+        2,
         Message::Result {
             output: output("done"),
         },
     ))
     .unwrap();
+    close(&mut s, 3);
     let result = s.finish(Cleanup::Verified);
     assert_eq!(result.status, RunStatus::Completed);
     assert_eq!(
@@ -587,13 +654,13 @@ fn tool_results_attach_by_call_id_once() {
 fn call_ids_must_be_sequential_and_bounded() {
     let mut s = running(Profile::P0);
     assert_eq!(
-        s.receive(worker(1, tool_call(1))),
+        s.receive(worker(0, tool_call(1))),
         Err(WireError::Order("call_id"))
     );
 
     let mut s = running(Profile::P0);
-    for id in 0..32 {
-        s.receive(worker(id + 1, tool_call(id))).unwrap();
+    for id in 0..128 {
+        s.receive(worker(id, tool_call(id))).unwrap();
         s.tool_result(
             id,
             CallOutcome::NotDispatched(err_body(ErrorCode::AuthorizationDenied)),
@@ -601,7 +668,7 @@ fn call_ids_must_be_sequential_and_bounded() {
         .unwrap();
     }
     assert_eq!(
-        s.receive(worker(33, tool_call(32))),
+        s.receive(worker(128, tool_call(128))),
         Err(WireError::Limit("tool calls"))
     );
     let error = s.finish(Cleanup::Verified).error.unwrap();
@@ -611,23 +678,25 @@ fn call_ids_must_be_sequential_and_bounded() {
             ErrorCode::ResourceLimitExceeded,
             Some(Limit {
                 kind: LimitKind::ToolCalls,
-                observed: 33
+                observed: 129
             })
         )
     );
 }
 
-/// m2-run-code spec R4 (decision 7): a ToolCall while an earlier call has no recorded completion is a violation.
+/// long-parallel-runs S2: eight calls may wait for their result; a ninth ToolCall from the Worker is a violation.
 #[test]
-fn second_tool_call_in_flight_is_verification_failed() {
+fn a_ninth_open_call_is_verification_failed() {
     let mut s = running(Profile::P0);
-    s.receive(worker(1, tool_call(0))).unwrap();
+    for id in 0..8 {
+        s.receive(worker(id, tool_call(id))).unwrap();
+    }
     s.mark_forwarded(0).unwrap();
-    let e = s.receive(worker(2, tool_call(1))).unwrap_err();
+    let e = s.receive(worker(8, tool_call(8))).unwrap_err();
     assert_eq!(
         (e, e.code()),
         (
-            WireError::Order("call in flight"),
+            WireError::Order("open calls"),
             ErrorCode::VerificationFailed
         )
     );
@@ -636,13 +705,19 @@ fn second_tool_call_in_flight_is_verification_failed() {
         (r.status, r.error.as_ref().map(|e| e.code)),
         (RunStatus::Failed, Some(ErrorCode::VerificationFailed))
     );
-    assert_eq!(states(&r), vec![(0, CallState::OutcomeUnknown)]);
+    assert_eq!(
+        states(&r)[..2],
+        [
+            (0, CallState::OutcomeUnknown),
+            (1, CallState::NotDispatched)
+        ]
+    );
 }
 
 #[test]
 fn dispatched_call_cannot_be_reported_not_dispatched() {
     let mut s = running(Profile::P0);
-    s.receive(worker(1, tool_call(0))).unwrap();
+    s.receive(worker(0, tool_call(0))).unwrap();
     s.mark_dispatched(0).unwrap();
     assert!(
         s.tool_result(
@@ -656,11 +731,11 @@ fn dispatched_call_cannot_be_reported_not_dispatched() {
 #[test]
 fn result_with_active_call_is_not_success() {
     let mut s = running(Profile::P0);
-    s.receive(worker(1, tool_call(0))).unwrap();
+    s.receive(worker(0, tool_call(0))).unwrap();
     s.mark_dispatched(0).unwrap();
     assert_eq!(
         s.receive(worker(
-            2,
+            1,
             Message::Result {
                 output: output("early")
             }
@@ -676,7 +751,7 @@ fn result_with_active_call_is_not_success() {
 #[test]
 fn late_result_after_cancel_is_evidence_only() {
     let mut s = running(Profile::P0);
-    s.receive(worker(1, tool_call(0))).unwrap();
+    s.receive(worker(0, tool_call(0))).unwrap();
     s.mark_dispatched(0).unwrap();
     let cancel = s.cancel(CancelReason::User).unwrap();
     assert!(matches!(
@@ -689,7 +764,7 @@ fn late_result_after_cancel_is_evidence_only() {
         "not forwarded to the Worker"
     );
     s.receive(worker(
-        2,
+        1,
         Message::Result {
             output: output("late"),
         },
@@ -701,7 +776,7 @@ fn late_result_after_cancel_is_evidence_only() {
     assert_eq!(states(&result), vec![(0, CallState::ResponseReceived)]);
     // Without a late result the dispatched call stays cancel_requested.
     let mut s = running(Profile::P0);
-    s.receive(worker(1, tool_call(0))).unwrap();
+    s.receive(worker(0, tool_call(0))).unwrap();
     s.mark_dispatched(0).unwrap();
     s.cancel(CancelReason::User).unwrap();
     assert_eq!(
@@ -731,14 +806,14 @@ fn deadline_cancel_is_timed_out() {
 fn messages_after_terminal_are_violations() {
     let mut s = running(Profile::M0);
     s.receive(worker(
-        1,
+        0,
         Message::Result {
             output: output("ok"),
         },
     ))
     .unwrap();
     assert_eq!(
-        s.receive(worker(2, Message::Error(err_body(ErrorCode::RuntimeError)))),
+        s.receive(worker(1, Message::Error(err_body(ErrorCode::RuntimeError)))),
         Err(WireError::Order("message after end"))
     );
     assert_eq!(s.finish(Cleanup::Verified).status, RunStatus::Failed);
@@ -758,12 +833,13 @@ fn completed_requires_verified_cleanup_and_keeps_both_causes() {
     let ok = |cleanup| {
         let mut s = running(Profile::M0);
         s.receive(worker(
-            1,
+            0,
             Message::Result {
                 output: output("v"),
             },
         ))
         .unwrap();
+        close(&mut s, 1);
         s.eof();
         s.finish(cleanup)
     };
@@ -781,7 +857,7 @@ fn completed_requires_verified_cleanup_and_keeps_both_causes() {
         assert_eq!(r.error.unwrap().code, ErrorCode::CleanupFailed);
     }
     let mut s = running(Profile::M0);
-    s.receive(worker(1, Message::Error(err_body(ErrorCode::RuntimeError))))
+    s.receive(worker(0, Message::Error(err_body(ErrorCode::RuntimeError))))
         .unwrap();
     let r = s.finish(Cleanup::Failed);
     assert_eq!(
@@ -819,7 +895,7 @@ fn bridge_bytes_accumulate_across_results() {
     let mut outcome = Ok(None);
     let mut sizes = Vec::new();
     for id in 0..3 {
-        s.receive(worker(id + 1, tool_call(id))).unwrap();
+        s.receive(worker(id, tool_call(id))).unwrap();
         outcome = s.tool_result(id, big.clone());
         if let Ok(Some(frame)) = &outcome {
             sizes.push(4 + frame.len() as u64);
@@ -874,7 +950,7 @@ fn host_frames_carry_run_id_and_consecutive_seq() {
     s.receive(worker(0, hello())).unwrap();
     s.mark_ready().unwrap();
     let start = s.start(fixture()).unwrap();
-    s.receive(worker(1, tool_call(0))).unwrap();
+    s.receive(worker(0, tool_call(0))).unwrap();
     s.mark_dispatched(0).unwrap();
     let result = s.tool_result(0, response()).unwrap().unwrap();
     let cancel = s.cancel(CancelReason::User).unwrap();
@@ -908,7 +984,7 @@ fn host_built_input_deeper_than_limit_is_not_sent() {
 #[test]
 fn dispatch_is_refused_once_stopping() {
     let mut s = running(Profile::P0);
-    s.receive(worker(1, tool_call(0))).unwrap();
+    s.receive(worker(0, tool_call(0))).unwrap();
     s.cancel(CancelReason::User).unwrap();
     assert_eq!(s.mark_dispatched(0), Err(WireError::Order("dispatch")));
     assert_eq!(
@@ -920,7 +996,7 @@ fn dispatch_is_refused_once_stopping() {
 #[test]
 fn outcome_unknown_requires_a_dispatched_call() {
     let mut s = running(Profile::P0);
-    s.receive(worker(1, tool_call(0))).unwrap();
+    s.receive(worker(0, tool_call(0))).unwrap();
     let unknown = CallOutcome::OutcomeUnknown(err_body(ErrorCode::WorkerTerminated));
     assert!(s.tool_result(0, unknown.clone()).is_err());
     s.mark_dispatched(0).unwrap();
@@ -930,7 +1006,7 @@ fn outcome_unknown_requires_a_dispatched_call() {
 #[test]
 fn failed_tool_result_encoding_leaves_the_call_open() {
     let mut s = running(Profile::P0);
-    s.receive(worker(1, tool_call(0))).unwrap();
+    s.receive(worker(0, tool_call(0))).unwrap();
     s.mark_dispatched(0).unwrap();
     let bad = CallOutcome::Response(parse(br#"{"content":[{"type":"video"}]}"#).unwrap());
     assert!(s.tool_result(0, bad).is_err());
@@ -946,7 +1022,7 @@ fn failed_tool_result_encoding_leaves_the_call_open() {
 fn tool_call_racing_cancel_is_dropped_not_a_violation() {
     let mut s = running(Profile::P0);
     s.cancel(CancelReason::User).unwrap();
-    s.receive(worker(1, tool_call(0))).unwrap();
+    s.receive(worker(0, tool_call(0))).unwrap();
     let r = s.finish(Cleanup::Verified);
     assert_eq!(
         (r.status, r.error, r.calls.len()),
@@ -957,9 +1033,9 @@ fn tool_call_racing_cancel_is_dropped_not_a_violation() {
 #[test]
 fn first_failure_cause_is_kept() {
     let mut s = running(Profile::M0);
-    s.receive(worker(1, Message::Error(err_body(ErrorCode::RuntimeError))))
+    s.receive(worker(0, Message::Error(err_body(ErrorCode::RuntimeError))))
         .unwrap();
-    assert!(s.receive(worker(2, hello())).is_err());
+    assert!(s.receive(worker(1, hello())).is_err());
     assert_eq!(
         s.finish(Cleanup::Verified).error.unwrap().code,
         ErrorCode::RuntimeError
@@ -983,7 +1059,7 @@ fn first_failure_cause_is_kept() {
 #[test]
 fn call_reports_keep_remote_error_classification() {
     let mut s = running(Profile::P0);
-    s.receive(worker(1, tool_call(0))).unwrap();
+    s.receive(worker(0, tool_call(0))).unwrap();
     s.mark_dispatched(0).unwrap();
     s.tool_result(
         0,
@@ -994,12 +1070,12 @@ fn call_reports_keep_remote_error_classification() {
         },
     )
     .unwrap();
-    s.receive(worker(2, tool_call(1))).unwrap();
+    s.receive(worker(1, tool_call(1))).unwrap();
     let denied = err_body(ErrorCode::AuthorizationDenied);
     s.tool_result(1, CallOutcome::NotDispatched(denied.clone()))
         .unwrap();
     s.receive(worker(
-        3,
+        2,
         Message::Result {
             output: output("v"),
         },
@@ -1076,7 +1152,7 @@ fn start_cancel_and_id_fields_are_closed() {
         envelope_json(
             "0",
             "Hello",
-            &format!(r#"{{"protocol_version":2,"worker_build_id":"{id}"}}"#),
+            &format!(r#"{{"protocol_version":3,"worker_build_id":"{id}"}}"#),
         )
     };
     assert!(decode(hello(&"b".repeat(64)).as_bytes(), Side::Worker).is_ok());
@@ -1188,7 +1264,7 @@ fn worker_result_after_host_failure_is_not_success() {
         limit: None,
     });
     s.receive(worker(
-        1,
+        0,
         Message::Result {
             output: output("late"),
         },
@@ -1206,25 +1282,25 @@ fn tool_calls_racing_cancel_still_follow_order_and_limit() {
     let mut s = running(Profile::P0);
     s.cancel(CancelReason::User).unwrap();
     assert_eq!(
-        s.receive(worker(1, tool_call(1))),
+        s.receive(worker(0, tool_call(1))),
         Err(WireError::Order("call_id"))
     );
 
     let mut s = running(Profile::P0);
-    for id in 0..32 {
-        s.receive(worker(id + 1, tool_call(id))).unwrap();
+    for id in 0..128 {
+        s.receive(worker(id, tool_call(id))).unwrap();
         s.tool_result(id, response()).unwrap();
     }
     s.cancel(CancelReason::User).unwrap();
     assert_eq!(
-        s.receive(worker(33, tool_call(32))),
+        s.receive(worker(128, tool_call(128))),
         Err(WireError::Limit("tool calls"))
     );
 
     let mut s = running(Profile::M0);
     s.cancel(CancelReason::User).unwrap();
     assert_eq!(
-        s.receive(worker(1, tool_call(0))),
+        s.receive(worker(0, tool_call(0))),
         Err(WireError::Order("tool call in M0"))
     );
 }
@@ -1362,7 +1438,7 @@ fn conformance_session_sends_conformance_start_without_javascript() {
     );
     assert_eq!(s.profile(), Profile::CONFORMANCE);
     // 도구 호출은 M0와 같이 위반이다.
-    assert!(s.receive(worker(1, tool_call(0))).is_err());
+    assert!(s.receive(worker(0, tool_call(0))).is_err());
     // 일반 P0 세션의 Start는 P0다.
     let frame = running_frame(Profile::P0);
     assert!(matches!(
@@ -1396,7 +1472,7 @@ fn p0_javascript_start_tool_call_and_result_round_trip() {
             }
         )
     );
-    s.receive(worker(1, tool_call(0))).unwrap();
+    s.receive(worker(0, tool_call(0))).unwrap();
     s.mark_dispatched(0).unwrap();
     let frame = s.tool_result(0, response()).unwrap().unwrap();
     let env = decode(&frame, Side::Host).unwrap();
@@ -1411,12 +1487,13 @@ fn p0_javascript_start_tool_call_and_result_round_trip() {
         )
     );
     s.receive(worker(
-        2,
+        1,
         Message::Result {
             output: output("done"),
         },
     ))
     .unwrap();
+    close(&mut s, 2);
     let result = s.finish(Cleanup::Verified);
     assert_eq!(result.status, RunStatus::Completed);
     assert_eq!(states(&result), [(0, CallState::ResponseReceived)]);
@@ -1433,7 +1510,7 @@ fn running_frame(profile: Profile) -> Vec<u8> {
 /// ToolCall and ToolResult bodies, every CallOutcome branch, limit bodies and absent versus null fields.
 #[test]
 fn v2_bodies_round_trip() {
-    assert_eq!(PROTOCOL_VERSION, 2);
+    assert_eq!(PROTOCOL_VERSION, 3);
     let limited = |code, kind, observed| ErrorBody {
         code,
         stage: Stage::Running,
@@ -1497,9 +1574,9 @@ fn v2_bodies_round_trip() {
     ];
     for (side, messages) in [(Side::Host, &host[..]), (Side::Worker, &from_worker[..])] {
         for message in messages {
-            let env = worker(3, message.clone());
+            let env = worker(2, message.clone());
             let bytes = encode(&env, side).unwrap();
-            assert!(String::from_utf8_lossy(&bytes).contains(r#""version":2"#));
+            assert!(String::from_utf8_lossy(&bytes).contains(r#""version":3"#));
             assert_eq!(decode(&bytes, side).unwrap(), env);
         }
     }
@@ -1517,11 +1594,11 @@ fn v2_bodies_round_trip() {
 fn version_1_envelope_and_hello_are_verification_failed() {
     let hello = |envelope: u32, body: u32| {
         format!(
-            r#"{{"version":{envelope},"run_id":"{RUN}","seq":0,"kind":"Hello","body":{{"protocol_version":{body},"worker_build_id":"w"}}}}"#
+            r#"{{"version":{envelope},"worker_id":"{RUN}","seq":0,"kind":"Hello","body":{{"protocol_version":{body},"worker_build_id":"w"}}}}"#
         )
     };
-    assert!(decode(hello(2, 2).as_bytes(), Side::Worker).is_ok());
-    for (envelope, body) in [(1, 1), (1, 2), (2, 1), (3, 2), (2, 3)] {
+    assert!(decode(hello(3, 3).as_bytes(), Side::Worker).is_ok());
+    for (envelope, body) in [(2, 2), (2, 3), (3, 2), (4, 3), (3, 4)] {
         let e = decode(hello(envelope, body).as_bytes(), Side::Worker).unwrap_err();
         assert_eq!(e.code(), ErrorCode::VerificationFailed, "{envelope} {body}");
     }

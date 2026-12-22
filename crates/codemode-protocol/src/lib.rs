@@ -3,6 +3,8 @@
 
 pub mod codec;
 pub mod message;
+pub mod relay;
+pub mod runs;
 pub mod session;
 
 pub use codec::{FrameReader, Json, WireError, parse, write_frame};
@@ -10,20 +12,22 @@ pub use message::{
     CallOutcome, CancelReason, Envelope, ErrorBody, Limit, LimitKind, Message, Output, Payload,
     ProfileId, RunId, Side, Stage, content_blocks, decode, encode, encoded_len, outcome_from,
 };
+pub use runs::{HostInput, HostRuns, Violation, WorkerRuns};
 pub use session::{
     CallReport, CallState, Cleanup, ExecutionResult, HostSession, Profile, RunStatus,
 };
 
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// Worker에 컴파일된 native fixture ID(plan §7). conformance 진입점과 Worker는 이 목록 밖의 ID를 받지 않는다.
-pub const NATIVE_FIXTURES: [&str; 20] = [
+pub const NATIVE_FIXTURES: [&str; 21] = [
     "smoke",
     "file-canary",
     "network-loopback",
     "child-deny",
     "budget-memory",
     "budget-output",
+    "budget-cpu",
     "cancel-timeout",
     // plan §2-20 h: cancel-timeout과 같은 고정 연산. cancel-user는 Host가 Start 1초 뒤 user Cancel을 보내고,
     // timeout-ignore는 Cancel을 읽고 무시해 Host의 정지 순서를 시험한다.
@@ -216,10 +220,13 @@ pub mod fixture_caps {
     pub const FILE_TARGETS_MAX: u64 = 64;
     pub const FILE_TARGET_LEN_MAX: u64 = 1024;
     /// budget-memory: Worker 전체 commit 자체 상한과 한 번에 잡는 크기.
-    pub const MEMORY_CAP_BYTES: u64 = 192 << 20;
+    pub const MEMORY_CAP_BYTES: u64 = (1024 + 64) << 20;
     pub const MEMORY_STEP_BYTES: u64 = 16 << 20;
     /// budget-output이 Worker 출력 예산을 넘기는 최대 양.
     pub const OUTPUT_OVERRUN_BYTES: u64 = 4 * 1024;
+    /// budget-cpu: how long it burns CPU before giving up. Its test policy's 2 s CPU limit ends it first; shorter than
+    /// the 20 s run deadline.
+    pub const CPU_BURN_MS: u64 = 10_000;
     /// network-loopback TCP 연결 deadline.
     pub const NET_TIMEOUT_MS: u64 = 1_000;
     /// plan §2-29 c: network-loopback 확장 시도(DNS·외부·자기 주소·서비스 경로)를 함께 기다리는 상한. 넘으면 미결로 보고한다.
@@ -258,19 +265,38 @@ pub mod limits {
     pub const MAX_FRAME: u32 = 1024 * 1024;
     pub const MAX_DEPTH: usize = 32;
     pub const MAX_CODE: usize = 64 * 1024;
-    /// Worker→Host 결과/진단 수신 누계(FrameReader 총량으로 집행).
+    /// Worker→Host output of one run, frame headers included.
     pub const MAX_WORKER_OUTPUT: u64 = 1024 * 1024;
+    /// Room a run's output keeps for its Error and Closed; an escaped 1,024 B message is at most 6 KiB.
+    pub const RUN_END_RESERVE: u64 = 8 * 1024;
+    /// Worker bytes the core has read but not decoded; a full queue makes the Worker wait. It is `MAX_FRAME`, so an
+    /// empty queue must always take one frame of that size with its 4 B header.
+    pub const MAX_UNDECODED: usize = 1024 * 1024;
     /// Host→Worker ToolResult 브리지 누계.
     pub const MAX_BRIDGE: usize = 1024 * 1024;
-    pub const MAX_TOOL_CALLS: u32 = 32;
+    pub const MAX_TOOL_CALLS: u32 = 128;
+    /// Calls of one run without a result.
+    pub const MAX_OPEN_CALLS: usize = 8;
+    /// Scripts at once in one Worker, and Workers of one session. These two numbers have their only home here and in
+    /// ipc-protocol §3; the relay vectors hold them for the Gateway.
+    pub const RUNS_PER_WORKER: usize = 8;
+    pub const WORKERS_PER_SESSION: usize = 8;
+    /// No shared Worker lives longer than this from its start (long-parallel-runs spec S6).
+    pub const WORKER_LIFE: std::time::Duration = std::time::Duration::from_secs(7_260);
+    /// `timeout_seconds` of one run.
+    pub const TIMEOUT_SECONDS: std::ops::RangeInclusive<u32> = 1..=3600;
     pub const MAX_ASCII_ID: usize = 64;
     pub const MAX_MCP_ID: usize = 128;
     pub const MAX_ERROR_MESSAGE: usize = 1024;
-    /// P0 javascript 엔진 상한(run-code-slice spec §3): heap은 엔진 메모리 한도, stack은 엔진 stack 한도,
-    /// 시간은 Worker가 Start를 받은 때부터 공유 native bridge 대기를 뺀 엔진 interrupt 한도다. 실행 wall time 20초(Host deadline)보다 짧다.
+    /// The Worker's own limits of one script (long-parallel-runs spec S8). Past `JS_HEAP` bytes the next engine
+    /// interrupt ends the script and its Worker takes no new one; a request past `JS_HEAP_CEILING` ends its Worker.
     pub const JS_HEAP: usize = 64 * 1024 * 1024;
+    pub const JS_HEAP_CEILING: usize = 96 * 1024 * 1024;
     pub const JS_STACK: usize = 256 * 1024;
+    /// CPU time of the script's thread: the engine interrupt ends it, and at `JS_WATCH_MS` the Worker's watch reports a
+    /// script that did not react.
     pub const JS_TIME_MS: u64 = 4_000;
+    pub const JS_WATCH_MS: u64 = 6_000;
 }
 
 /// spec §7의 닫힌 오류 목록.

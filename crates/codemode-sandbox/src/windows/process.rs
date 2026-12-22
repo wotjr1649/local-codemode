@@ -296,13 +296,18 @@ pub fn created(process: &OwnedHandle) -> io::Result<u64> {
     times(process).map(|t| t[0])
 }
 
-/// (생성, 종료) 시각.
-fn times(process: &OwnedHandle) -> io::Result<[u64; 2]> {
+/// User time so far, readable after the process ended too.
+pub fn user_time(process: &OwnedHandle) -> io::Result<Duration> {
+    times(process).map(|t| Duration::from_nanos(t[2].saturating_mul(100)))
+}
+
+/// (created, exited, user time) in 100 ns units.
+fn times(process: &OwnedHandle) -> io::Result<[u64; 3]> {
     let mut t = [FILETIME::default(); 4];
     let [created, exited, kernel, user] = &mut t;
     // SAFETY: 유효 프로세스 핸들과 지역 출력 변수만 넘긴다.
     check(unsafe { GetProcessTimes(process.as_raw_handle(), created, exited, kernel, user) })?;
-    Ok([0, 1].map(|i| u64::from(t[i].dwHighDateTime) << 32 | u64::from(t[i].dwLowDateTime)))
+    Ok([0, 1, 3].map(|i| u64::from(t[i].dwHighDateTime) << 32 | u64::from(t[i].dwLowDateTime)))
 }
 
 /// 이 Host가 만들었거나 소속·생성 시각을 확인한 프로세스 하나를 Host 정지 전용 종료 코드로 끝낸다(spec §6).
@@ -354,7 +359,7 @@ fn open_pid(pid: u32, access: u32) -> io::Result<Option<OwnedHandle>> {
 
 /// (생성 시각, 종료 시각). 아직 돌면 종료 시각은 None이다.
 pub fn process_state(process: &OwnedHandle) -> io::Result<(u64, Option<u64>)> {
-    let [created, exited] = times(process)?;
+    let [created, exited, _] = times(process)?;
     Ok((created, (!running(process)).then_some(exited)))
 }
 
@@ -381,6 +386,7 @@ unsafe extern "system" {
 
 /// PROCESSENTRY32W.
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct ProcessEntry {
     size: u32,
     usage: u32,
@@ -398,6 +404,19 @@ const TH32CS_SNAPPROCESS: u32 = 0x2;
 
 /// 지금 있는 프로세스의 (PID, 부모 PID) 목록(Toolhelp 스냅숏). 이름·경로는 읽지 않는다.
 pub fn process_parents() -> io::Result<Vec<(u32, u32)>> {
+    Ok(snapshot()?.iter().map(|e| (e.pid, e.parent)).collect())
+}
+
+/// The image file name of the process with pid from the same snapshot, which needs no access to the process; None when
+/// the list has no such process.
+pub fn process_image_name(pid: u32) -> io::Result<Option<String>> {
+    Ok(snapshot()?.iter().find(|e| e.pid == pid).map(|e| {
+        let len = e.exe.iter().position(|c| *c == 0).unwrap_or(e.exe.len());
+        String::from_utf16_lossy(&e.exe[..len])
+    }))
+}
+
+fn snapshot() -> io::Result<Vec<ProcessEntry>> {
     // SAFETY: 플래그 값만 넘긴다. 실패하면 INVALID_HANDLE_VALUE다.
     let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if raw == INVALID_HANDLE_VALUE {
@@ -411,7 +430,7 @@ pub fn process_parents() -> io::Result<Vec<(u32, u32)>> {
     // SAFETY: 유효 스냅숏과 size를 채운 지역 구조체만 넘긴다.
     let mut more = unsafe { Process32FirstW(snapshot.as_raw_handle(), &mut entry) } != 0;
     while more {
-        found.push((entry.pid, entry.parent));
+        found.push(entry);
         // SAFETY: 위와 같다.
         more = unsafe { Process32NextW(snapshot.as_raw_handle(), &mut entry) } != 0;
     }

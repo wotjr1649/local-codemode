@@ -6,6 +6,7 @@
 use std::collections::BTreeSet;
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::windows::process::CommandExt;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
@@ -17,7 +18,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use codemode_gateway::record::{self, Record};
 use codemode_gateway::root::state_root;
-use codemode_gateway::run::{CORE_EXE, core_path};
+use codemode_gateway::run::{BACKSTOP, CORE_EXE, PREPARATION, PRERUN_END, core_path};
 use codemode_gateway::settings::Mode;
 use codemode_gateway::start::HINT_VAR;
 use serde_json::{Value, json};
@@ -32,6 +33,17 @@ use install::Install;
 const WORKER_EXE: &str = "codemode-worker.exe";
 const RUN_LOCK: &str = "cleanup-uncertain.relay-";
 const MAIN_LOCK: &str = "cleanup-uncertain";
+const PROCESSES: &str = "processes.";
+/// The session's end bound (long-parallel-runs S6) plus a margin.
+const CLOSE: Duration = PRERUN_END.saturating_add(Duration::from_secs(5));
+/// conformance section 3: an added named object that is gone this much later is Windows' deferred cleanup.
+const RECHECK: Duration = Duration::from_secs(10);
+/// A set of runs of this file that needs no long wait: its longest script makes a 60 s call after a 10 s one.
+const SET_WAIT: Duration = Duration::from_secs(120);
+/// g-full's `timeout_seconds`, above the 120 s its calls may wait (conformance section 10).
+const FULL_TIMEOUT: u64 = 180;
+/// One process query on a busy PC.
+const QUERY: Duration = Duration::from_secs(60);
 
 /// The state root of an install (the parent of its `bin` directory): `settings.json`, `records\` and `runs\` are here.
 fn state_dir(install: &Install) -> PathBuf {
@@ -72,7 +84,7 @@ fn native_warm(case: &str) -> Install {
     let mut gw = gateway(&install);
     let r = gw.run(&fixture("relay", "g-echo"));
     assert!(r.get("isError").is_none(), "blocked: the warm-up run: {r}");
-    gw.close(Duration::from_secs(5));
+    gw.close(CLOSE);
     install
 }
 
@@ -97,6 +109,8 @@ struct Gw {
     /// The whole stderr once the Gateway exits; only when started with `start_capturing`.
     stderr: Option<Receiver<std::io::Result<Vec<u8>>>>,
     next: u64,
+    /// The install's `runs`, which a failed row reports.
+    runs: Option<PathBuf>,
 }
 
 impl Gw {
@@ -146,6 +160,10 @@ impl Gw {
             lines,
             stderr,
             next: 2,
+            runs: exe
+                .parent()
+                .and_then(|bin| state_root(bin).ok())
+                .map(|root| root.join("runs")),
         };
         gw.send(
             json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
@@ -175,11 +193,34 @@ impl Gw {
 
     /// Sends run_code with `code`; returns the request id.
     fn start_run(&mut self, code: &str) -> u64 {
+        self.start_run_with(json!({"code": code}))
+    }
+
+    fn start_run_with(&mut self, arguments: Value) -> u64 {
         let id = self.next;
         self.next += 1;
         self.send(json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
-            "params": {"name": "run_code", "arguments": {"code": code}}}));
+            "params": {"name": "run_code", "arguments": arguments}}));
         id
+    }
+
+    /// The results of the runs `ids`, in their order, whatever order they arrive in; no other response is taken.
+    fn collect(&self, ids: &[u64], wait: Duration) -> Vec<Value> {
+        let until = Instant::now() + wait;
+        let mut got: Vec<Option<Value>> = vec![None; ids.len()];
+        while got.iter().any(Option::is_none) {
+            let r = self.recv(until.saturating_duration_since(Instant::now()));
+            let at = ids.iter().position(|id| r["id"] == json!(id));
+            let slot = &mut got[at.unwrap_or_else(|| panic!("an unexpected response: {r}"))];
+            assert!(slot.is_none(), "answered twice: {r}");
+            *slot = Some(r["result"].clone());
+        }
+        got.into_iter().flatten().collect()
+    }
+
+    /// No response is waiting and the Gateway still answers: no run sent so far has ended.
+    fn all_running(&self) -> bool {
+        matches!(self.lines.try_recv(), Err(mpsc::TryRecvError::Empty))
     }
 
     /// Waits until a Host search no longer marks the catalog incomplete (server-scale S5, S6): an in-code search reads
@@ -204,10 +245,14 @@ impl Gw {
         }
     }
 
-    /// The result of one run, within the 26 s backstop plus a margin.
+    /// The result of one run, within the backstop plus a margin.
     fn run(&mut self, code: &str) -> Value {
-        let id = self.start_run(code);
-        let r = self.recv(Duration::from_secs(31));
+        self.run_with(json!({"code": code}))
+    }
+
+    fn run_with(&mut self, arguments: Value) -> Value {
+        let id = self.start_run_with(arguments);
+        let r = self.recv(BACKSTOP + Duration::from_secs(5));
         assert_eq!(r["id"], json!(id));
         r["result"].clone()
     }
@@ -236,8 +281,97 @@ impl Gw {
     }
 }
 
+/// Every way out of a row, a panic too, ends the session and waits for the Gateway: a test process that ended first
+/// would kill it, its core and its Worker in the middle of their cleanup.
+impl Drop for Gw {
+    fn drop(&mut self) {
+        // Before the session ends: its cores then release their locks, and the test root goes with them.
+        if thread::panicking()
+            && let Some(runs) = &self.runs
+        {
+            eprintln!("{}", evidence_now(runs));
+        }
+        self.stdin = None;
+        exited_within(&mut self.child, CLOSE);
+    }
+}
+
 fn codemode(result: &Value) -> &Value {
     &result["structuredContent"]["codemode"]
+}
+
+/// Whether a `run_code` result is a completed run. Its cleanup is `deferred` (long-parallel-runs S5): the Worker's
+/// verified end shows as its run lock's removal.
+fn completed(result: &Value) -> bool {
+    let run = &codemode(result)["run"];
+    result.get("isError").is_none() && run["status"] == "completed" && run["cleanup"] == "deferred"
+}
+
+/// Every one of `n` results completed with `met` and `own` true and a token of its own (g-shared, g-full).
+fn own_tokens(results: &[Value], n: usize) -> Result<(), String> {
+    let mut tokens = BTreeSet::new();
+    for r in results {
+        let value = &r["structuredContent"]["value"];
+        if !completed(r) || value["met"] != true || value["own"] != true {
+            return Err(format!("not a completed run that met and got its own: {r}"));
+        }
+        match value["token"].as_u64() {
+            Some(token) if tokens.insert(token) => {}
+            _ => return Err(format!("no token of its own: {r}")),
+        }
+    }
+    (results.len() == n)
+        .then_some(())
+        .ok_or_else(|| format!("{} results of {n}", results.len()))
+}
+
+/// Whether a run failed with the core's error `code`.
+fn failed_with(r: &Value, code: &str) -> bool {
+    codemode(r)["error"] == code && codemode(r)["run"]["status"] == "failed"
+}
+
+fn heap_stopped(r: &Value) -> bool {
+    failed_with(r, "ResourceLimitExceeded")
+        && codemode(r)["run"]["error"]["limit"]["kind"] == "js_heap"
+}
+
+/// g-shared-heap, first set: the one script ends with `js_heap`, the seven beside it give their value.
+fn mark_set(one: &Value, others: &[Value]) -> Result<(), String> {
+    if !heap_stopped(one) {
+        return Err(format!("g-mark did not end with js_heap: {one}"));
+    }
+    let good = |r: &&Value| completed(r) && r["structuredContent"]["value"] == json!(499_999);
+    (others.len() == 7 && others.iter().filter(good).count() == 7)
+        .then_some(())
+        .ok_or_else(|| format!("not seven completed neighbours: {others:?}"))
+}
+
+/// g-shared-heap, second set: the one script ends with `js_heap`, the seven beside it with `WorkerTerminated`.
+fn ceiling_set(one: &Value, others: &[Value]) -> Result<(), String> {
+    if !heap_stopped(one) {
+        return Err(format!("g-ceiling did not end with js_heap: {one}"));
+    }
+    let ended = |r: &&Value| failed_with(r, "WorkerTerminated");
+    (others.len() == 7 && others.iter().filter(ended).count() == 7)
+        .then_some(())
+        .ok_or_else(|| format!("not seven ended neighbours: {others:?}"))
+}
+
+/// g-shared-end: each of eight runs failed with its first call answered and its second one, sent once, open when the
+/// Worker ended.
+fn ended_with_calls_open(results: &[Value]) -> Result<(), String> {
+    let open = |r: &&Value| {
+        let calls = &codemode(r)["run"]["calls"];
+        failed_with(r, "WorkerTerminated")
+            && calls.as_array().is_some_and(|c| c.len() == 2)
+            && calls[0]["state"] == "response_received"
+            && calls[0]["tool_sends"] == 1
+            && calls[1]["state"] == "outcome_unknown"
+            && calls[1]["tool_sends"] == 1
+    };
+    (results.len() == 8 && results.iter().filter(open).count() == 8)
+        .then_some(())
+        .ok_or_else(|| format!("not eight runs ended with a call open: {results:?}"))
 }
 
 /// A Gateway started from the install's own copy, on the Install's synthetic version 3 settings.
@@ -301,9 +435,53 @@ fn complete(s: &Value) -> bool {
         && s["read_errors"] == 0
 }
 
-/// Whether `after` equals `before` outside the time field, with `expected` the only new `runs` entries (each
-/// named and present); any other change, or an incomplete snapshot, is residue.
-fn clean(before: &Value, after: &Value, expected: &[String]) -> bool {
+/// The named-object entries a comparison leaves out, by rule of conformance section 3. Counts only: an entry is a SID.
+#[derive(Debug, Default, PartialEq)]
+struct LeftOut {
+    removed: usize,
+    gone_later: usize,
+    other_app: usize,
+}
+
+/// The named-object group of two complete snapshots: what is left out, or None when an addition counts. A removed
+/// entry, an added one of an app that `before` already registers, and an added one that is gone in the snapshot `later`
+/// takes are no residue; without a complete `later` an addition counts.
+fn named_objects(
+    before: &Value,
+    after: &Value,
+    later: impl FnOnce() -> Option<Value>,
+) -> Option<LeftOut> {
+    let names = |s: &Value| serde_json::from_value::<BTreeSet<String>>(s["acno"].clone()).ok();
+    let (was, is) = (names(before)?, names(after)?);
+    let registered = before["mappings"].as_array()?;
+    let (other, own): (Vec<&String>, Vec<&String>) = is.difference(&was).partition(|name| {
+        registered
+            .iter()
+            .filter_map(|m| m["sid"].as_str())
+            .any(|sid| sid.eq_ignore_ascii_case(name))
+    });
+    if !own.is_empty() {
+        let stays = names(&later().filter(complete)?)?;
+        if own.iter().any(|name| stays.contains(*name)) {
+            return None;
+        }
+    }
+    Some(LeftOut {
+        removed: was.difference(&is).count(),
+        gone_later: own.len(),
+        other_app: other.len(),
+    })
+}
+
+/// Whether `after` equals `before` outside the time field and the named-object group, with `expected` the only new
+/// `runs` entries (each named and present); any other change, an addition [`named_objects`] counts, or an incomplete
+/// snapshot is residue. What the named-object group leaves out is printed.
+fn clean(
+    before: &Value,
+    after: &Value,
+    expected: &[String],
+    later: impl FnOnce() -> Option<Value>,
+) -> bool {
     if !complete(before) || !complete(after) {
         return false;
     }
@@ -312,13 +490,37 @@ fn clean(before: &Value, after: &Value, expected: &[String]) -> bool {
     let names = |v: &mut Value| -> Option<BTreeSet<String>> {
         let o = v.as_object_mut()?;
         o.remove("at");
+        o.remove("acno");
         serde_json::from_value(o.remove("runs")?).ok()
     };
     let (Some(rb), Some(ra)) = (names(&mut b), names(&mut a)) else {
         return false;
     };
     let added: BTreeSet<String> = ra.difference(&rb).cloned().collect();
-    a == b && rb.is_subset(&ra) && added == expected.iter().cloned().collect()
+    if a != b || !rb.is_subset(&ra) || added != expected.iter().cloned().collect() {
+        return false;
+    }
+    let Some(left) = named_objects(before, after, later) else {
+        return false;
+    };
+    if left != LeftOut::default() {
+        eprintln!(
+            "residue check, named objects left out (conformance section 3): removed={} gone_after_10s={} other_app={}",
+            left.removed, left.gone_later, left.other_app
+        );
+    }
+    true
+}
+
+/// [`clean`] against the install as it is now, with the second snapshot of conformance section 3 when one is needed; no
+/// snapshot is residue.
+fn unchanged(install: &Install, before: &Value, label: &str) -> bool {
+    snapshot(install, label).is_some_and(|after| {
+        clean(before, &after, &[], || {
+            thread::sleep(RECHECK);
+            snapshot(install, &format!("{label}-recheck"))
+        })
+    })
 }
 
 /// codemode* process identities (PID and creation time) from an independent query; None when the query fails or a
@@ -481,12 +683,168 @@ fn sample_worker(
     let synth = procs
         .iter()
         .any(|p| p.name.eq_ignore_ascii_case("codemode-synth-server.exe") && p.parent == gateway);
-    let worker = procs.iter().find(|p| {
-        p.name.eq_ignore_ascii_case("codemode-worker.exe")
-            && !before.contains(&(p.pid, p.created.to_string()))
-            && descends(procs, p, gateway)
-    })?;
-    synth.then_some((worker.pid, worker.created))
+    let worker = workers_of(procs, gateway, before).into_iter().next();
+    worker.filter(|_| synth)
+}
+
+/// The Workers (PID, creation time), absent `before`, that descend from the Gateway.
+fn workers_of(procs: &[Proc], gateway: u32, before: &BTreeSet<(u32, String)>) -> Vec<(u32, u64)> {
+    procs
+        .iter()
+        .filter(|p| {
+            p.name.eq_ignore_ascii_case("codemode-worker.exe")
+                && !before.contains(&(p.pid, p.created.to_string()))
+                && descends(procs, p, gateway)
+        })
+        .map(|p| (p.pid, p.created))
+        .collect()
+}
+
+/// [`workers_of`] from one query; no observation blocks the row.
+fn workers(gateway: u32, before: &BTreeSet<(u32, String)>) -> Vec<(u32, u64)> {
+    let procs = query_procs(QUERY)
+        .unwrap_or_else(|pid| panic!("blocked: observer {pid} could not be confirmed ended"));
+    workers_of(
+        &procs.expect("blocked: the process query failed"),
+        gateway,
+        before,
+    )
+}
+
+/// The one Worker of the Gateway's session.
+fn only_worker(gateway: u32, before: &BTreeSet<(u32, String)>) -> (u32, u64) {
+    match workers(gateway, before)[..] {
+        [worker] => worker,
+        ref found => panic!("not one Worker: {found:?}"),
+    }
+}
+
+/// Whether `holds` turns true within `bound`, checked twice a second.
+fn within(bound: Duration, mut holds: impl FnMut() -> bool) -> bool {
+    let until = Instant::now() + bound;
+    loop {
+        if holds() {
+            return true;
+        }
+        if Instant::now() > until {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// What every row ends with (conformance section 10): the Gateway exits with success within the session's bound, no
+/// task process or lock is left, and the snapshot equals the one taken before the row.
+fn leaves_nothing(
+    gw: Gw,
+    install: &Install,
+    procs: &BTreeSet<(u32, String)>,
+    before: &Value,
+    label: &str,
+) {
+    assert!(
+        gw.close(CLOSE).success(),
+        "the Gateway did not exit with success"
+    );
+    no_residue(install, procs, before, label);
+}
+
+fn no_residue(install: &Install, procs: &BTreeSet<(u32, String)>, before: &Value, label: &str) {
+    assert!(task_processes_gone(procs, Duration::from_secs(10)));
+    for name in [MAIN_LOCK, PROCESSES] {
+        let left = locks(install, name);
+        assert!(left.is_empty(), "left:\n{}", evidence_now(&runs(install)));
+    }
+    assert!(unchanged(install, before, label), "residue");
+}
+
+/// What a failed row says about the locks in `runs` before its root is removed: no ID, process ID, SID or path. A lock
+/// whose core still runs is that core's own; one whose core ended was left by a cleanup that was not Verified, or by a
+/// removal that failed. `alive` is (process ID, creation time) of the running processes, None when unknown.
+fn lock_evidence(runs: &Path, alive: Option<&[(u32, u64)]>, now: u64) -> String {
+    let Ok(entries) = std::fs::read_dir(runs) else {
+        return "lock evidence: runs could not be read".into();
+    };
+    // CIM gives creation times to the microsecond, truncated or rounded, the files to 100 ns.
+    let state = |pid: Option<&str>, created: Option<&str>| {
+        let pid: Option<u32> = pid.and_then(|v| v.parse().ok());
+        let created: Option<u64> = created.and_then(|v| v.parse().ok());
+        match (alive, pid, created) {
+            (Some(alive), Some(pid), Some(created)) => {
+                let same = |p: &(u32, u64)| p.0 == pid && p.1.abs_diff(created) <= 10;
+                if alive.iter().any(same) {
+                    "alive"
+                } else {
+                    "ended"
+                }
+            }
+            _ => "unknown",
+        }
+    };
+    let read = |name: String| std::fs::read_to_string(runs.join(name)).ok();
+    let mut ids = BTreeSet::new();
+    let mut said = String::from("lock evidence:");
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if let Some(id) = name
+            .strip_prefix(RUN_LOCK)
+            .or_else(|| name.strip_prefix(PROCESSES))
+        {
+            ids.insert(id.to_owned());
+        } else if name.starts_with(MAIN_LOCK) {
+            said += "\n a lock that is not a run lock";
+        }
+    }
+    for (n, id) in ids.iter().enumerate() {
+        said += &format!("\n core {}: ", n + 1);
+        match read(format!("{RUN_LOCK}{id}")) {
+            Some(lock) => {
+                let f: Vec<&str> = lock.trim_end().split('\t').collect();
+                let age = f.get(2).and_then(|t| t.parse::<u64>().ok());
+                said += &format!(
+                    "lock written {} s ago, core {}",
+                    age.map_or("?".into(), |t| now.saturating_sub(t).to_string()),
+                    state(f.get(3).copied(), f.get(4).copied())
+                );
+            }
+            None => said += "no readable lock",
+        }
+        for line in read(format!("{PROCESSES}{id}")).unwrap_or_default().lines() {
+            let f: Vec<&str> = line.split('\t').collect();
+            let role = match f[0] {
+                "launcher" => "launcher",
+                "worker" => "worker",
+                _ => "unknown role",
+            };
+            said += &format!(", {role} {}", state(f.get(1).copied(), f.get(2).copied()));
+        }
+    }
+    said
+}
+
+/// [`lock_evidence`] of this moment. It does not panic: it also runs while a row unwinds.
+fn evidence_now(runs: &Path) -> String {
+    // The bounded query: a stuck one must not keep a failed row from its verdict.
+    let alive: Option<Vec<(u32, u64)>> = query_procs(QUERY)
+        .ok()
+        .flatten()
+        .map(|all| all.into_iter().map(|p| (p.pid, p.created)).collect());
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    lock_evidence(runs, alive.as_deref(), now)
+}
+
+/// What a row starts from: a warm install with no main lock, its snapshot and the processes already running.
+fn row(case: &str) -> (Install, Value, BTreeSet<(u32, String)>) {
+    let install = native_warm(case);
+    assert!(
+        locks(&install, MAIN_LOCK).is_empty(),
+        "a cleanup-uncertain lock exists: owner recovery first"
+    );
+    let before = snapshot(&install, &format!("{case}-before")).expect("snapshot");
+    let procs = processes().expect("blocked: the process query failed");
+    (install, before, procs)
 }
 
 /// How a bounded observer ended.
@@ -589,12 +947,12 @@ fn query_procs(budget: Duration) -> Result<Option<Vec<Proc>>, u32> {
     }
 }
 
-/// Waits within the preparation bound (10 s, one deadline also bounding each query) for [`sample_worker`], then
+/// Waits within the preparation bound ([`PREPARATION`], one deadline also bounding each query) for [`sample_worker`], then
 /// settles 1 s and requires the same Worker to be present again (that query bounded to 5 s). An observer whose end is
 /// unproven is not observed. Process-presence evidence only (shortcut: no output shows that synth received the slow
 /// call, so Native dispatch-before-cancel stays unproven; upgrade when one exists).
 fn wait_slow_in_flight(gateway: u32, before: &BTreeSet<(u32, String)>) -> bool {
-    let until = Instant::now() + Duration::from_secs(10);
+    let until = Instant::now() + PREPARATION;
     let worker_in = |budget| match query_procs(budget) {
         Ok(procs) => Some(procs.and_then(|p| sample_worker(&p, gateway, before))),
         Err(pid) => {
@@ -626,14 +984,14 @@ fn wait_slow_in_flight(gateway: u32, before: &BTreeSet<(u32, String)>) -> bool {
 #[test]
 #[ignore = "Native: owner instruction only (m2-run-code AC-12, R15)"]
 fn fixed_fixtures_end_to_end() {
-    let install = native("native-g-fixed");
+    let (install, before, procs) = row("native-g-fixed");
     let mut gw = gateway(&install);
     let ok = |r: &Value| {
         assert!(r.get("isError").is_none(), "{r}");
         let run = &r["structuredContent"]["codemode"]["run"];
         assert_eq!(
             (&run["status"], &run["cleanup"]),
-            (&json!("completed"), &json!("verified")),
+            (&json!("completed"), &json!("deferred")),
             "{r}"
         );
         (
@@ -721,12 +1079,12 @@ fn fixed_fixtures_end_to_end() {
     // counts cancel notifications, so neither is claimed here (spec R1, R15).
     let known = record_before(&install);
     let mut slow = Gw::start_capturing(&install.gateway());
-    let r = slow.run(&fixture("relay", "g-slow"));
+    let r = slow.run_with(json!({"code": fixture("relay", "g-slow"), "timeout_seconds": 5}));
     let run = &codemode(&r)["run"];
     assert_eq!(codemode(&r)["error"], "Timeout");
     assert_eq!(
         (&run["status"], &run["cleanup"]),
-        (&json!("timed_out"), &json!("verified"))
+        (&json!("timed_out"), &json!("deferred"))
     );
     assert_eq!(
         (
@@ -742,7 +1100,7 @@ fn fixed_fixtures_end_to_end() {
     );
     // The call was sent before the result, so synth's reply (7 s) would be due within 7 s of it.
     thread::sleep(Duration::from_secs(8));
-    let (exit, stderr) = slow.close_stderr(Duration::from_secs(5));
+    let (exit, stderr) = slow.close_stderr(CLOSE);
     // The product keeps its last good version when the final publication fails, and says so on stderr; a Gateway that
     // did not exit with success may never have reached the final publication.
     assert!(
@@ -760,10 +1118,10 @@ fn fixed_fixtures_end_to_end() {
             &codemode(&r)["run"]["status"],
             &codemode(&r)["run"]["cleanup"]
         ),
-        (&json!("failed"), &json!("verified"))
+        (&json!("failed"), &json!("deferred"))
     );
 
-    // The resource fixtures end as a failed run with the limit code; the Worker is reclaimed (cleanup verified).
+    // The resource fixtures end as a failed run with the limit code; the Worker's verified cleanup shows as no run lock at the end.
     for name in ["cpu", "memory"] {
         let r = gw.run(&fixture("run-code", name));
         assert_eq!(
@@ -776,14 +1134,14 @@ fn fixed_fixtures_end_to_end() {
                 &codemode(&r)["run"]["status"],
                 &codemode(&r)["run"]["cleanup"]
             ),
-            (&json!("failed"), &json!("verified")),
+            (&json!("failed"), &json!("deferred")),
             "{name}: {r}"
         );
     }
 
     // Any code is admitted: a reviewed inline expression completes, and a reviewed hostile snippet (60 000 nested
     // parentheses, the code the engine test `hostile_source_ends_as_an_error` records for the same string) ends as a
-    // RuntimeError with the Worker reclaimed.
+    // RuntimeError.
     let (value, calls) = ok(&gw.run("1+1"));
     assert_eq!((value, calls), (json!(2), json!([])));
     let r = gw.run(&"(".repeat(60_000));
@@ -793,21 +1151,21 @@ fn fixed_fixtures_end_to_end() {
             &codemode(&r)["run"]["status"],
             &codemode(&r)["run"]["cleanup"]
         ),
-        (&json!("failed"), &json!("verified")),
+        (&json!("failed"), &json!("deferred")),
         "{r}"
     );
-    gw.close(Duration::from_secs(5));
+    leaves_nothing(gw, &install, &procs, &before, "fixed-after");
     assert!(
         locks(&install, RUN_LOCK).is_empty(),
-        "every verified run deleted its run lock"
+        "every Worker's cleanup was verified and its run lock deleted"
     );
 }
 
-/// AC-13: a Host cancel and an EOF during `g-slow` end the run cooperatively: no response to the run, no task process
+/// AC-13: a Host cancel and an EOF during `g-open`'s calls end the run cooperatively: no response to the run, no task process
 /// left, no run lock and no residue.
 #[test]
 #[ignore = "Native: owner instruction only (m2-run-code AC-13, R15)"]
-fn cooperative_ends_during_g_slow() {
+fn cooperative_ends_during_an_open_call() {
     let install = native_warm("native-g-coop");
     for eof in [false, true] {
         assert!(
@@ -817,36 +1175,66 @@ fn cooperative_ends_during_g_slow() {
         let before = snapshot(&install, "coop-before").expect("snapshot");
         let procs = processes().expect("blocked: the process query failed");
         let mut gw = gateway(&install);
-        let id = gw.start_run(&fixture("relay", "g-slow"));
+        let id = gw.start_run(&fixture("relay", "g-open"));
         // Finding 4: cancel or close only after process presence of this sample's synth and Worker (a proxy for the
         // slow call, not proof of its send), else the sample is blocked.
         if !wait_slow_in_flight(gw.child.id(), &procs) {
-            gw.close(Duration::from_secs(31));
+            gw.close(BACKSTOP + Duration::from_secs(5));
             panic!("blocked: the slow call was not observed in flight in time");
         }
         if eof {
-            gw.close(Duration::from_secs(31));
+            gw.close(BACKSTOP + Duration::from_secs(5));
         } else {
             gw.send(json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": id}}));
             gw.send(json!({"jsonrpc": "2.0", "id": 99, "method": "tools/list", "params": {}}));
             assert_eq!(
-                gw.recv(Duration::from_secs(31))["id"],
+                gw.recv(BACKSTOP + Duration::from_secs(5))["id"],
                 99,
                 "no response to the cancelled run"
             );
-            gw.close(Duration::from_secs(5));
+            gw.close(CLOSE);
         }
         assert!(task_processes_gone(&procs, Duration::from_secs(10)));
         assert!(locks(&install, RUN_LOCK).is_empty());
-        assert!(
-            clean(
-                &before,
-                &snapshot(&install, "coop-after").expect("snapshot"),
-                &[]
-            ),
-            "residue"
-        );
+        assert!(unchanged(&install, &before, "coop-after"), "residue");
     }
+}
+
+/// long-parallel-runs S9: the first Native check of the lock fix. The warm-up is one `run_code` that completes, so its
+/// container passed the check at Ready; then two sessions on one install start at the same time and both complete,
+/// although each may find the other's run lock.
+#[test]
+#[ignore = "Native: owner instruction only (long-parallel-runs S9)"]
+fn two_sessions_starting_together_both_complete() {
+    let install = native_warm("native-g-two");
+    assert!(
+        locks(&install, MAIN_LOCK).is_empty(),
+        "a cleanup-uncertain lock exists: owner recovery first"
+    );
+    let before = snapshot(&install, "two-before").expect("snapshot");
+    let procs = processes().expect("blocked: the process query failed");
+    let mut sessions = [gateway(&install), gateway(&install)];
+    let code = fixture("relay", "g-echo");
+    // Both Gateways are initialized already, so the two starts begin together.
+    let ids = [sessions[0].start_run(&code), sessions[1].start_run(&code)];
+    // Without two run locks at once, a pass would not show that a start goes on beside another's lock.
+    let overlapped = observe_exit(|| locks(&install, RUN_LOCK).len() == 2, PREPARATION);
+    for (gw, id) in sessions.iter().zip(ids) {
+        let r = gw.recv(BACKSTOP + Duration::from_secs(5));
+        assert_eq!(r["id"], json!(id));
+        assert!(completed(&r["result"]), "{r}");
+    }
+    for gw in sessions {
+        gw.close(CLOSE);
+    }
+    assert!(
+        overlapped,
+        "blocked: the two runs were not observed to overlap"
+    );
+    assert!(task_processes_gone(&procs, Duration::from_secs(10)));
+    assert!(locks(&install, MAIN_LOCK).is_empty());
+    assert!(locks(&install, PROCESSES).is_empty());
+    assert!(unchanged(&install, &before, "two-after"), "residue");
 }
 
 /// How a kill sample ends the run.
@@ -909,13 +1297,24 @@ fn lock_owner(install: &Install, name: &str) -> Option<(u32, u64)> {
     }
 }
 
-/// One kill sample under the R15 guard: refuse if any lock exists; wait for the core's run lock within the
-/// preparation bound and tie its owner identity to this Gateway's core (else blocked, nothing killed); write the guard
-/// synchronously before the kill (else kill nothing, CleanupFailed); after a core kill, the run's core-loss result is
-/// verified and the original Gateway closed within a bound; after the kill, every task process is gone, a restarted Gateway's `run_code` and C-17 `echo` are
-/// refused with CleanupFailed, the Unknown sample is appended to the main lock first, and the guard is deleted only
-/// when the after-snapshot shows no residue. The run lock stays for owner recovery.
-fn kill_sample(n: u32, how: Kill) {
+/// What the sample's Gateway holds when it is killed.
+#[derive(Clone, Copy, PartialEq)]
+enum Load {
+    /// One `g-open` in its calls.
+    One,
+    /// Eight `g-open` in one Worker.
+    Eight,
+    /// A Ready Worker without a script.
+    Idle,
+}
+
+/// One kill sample under the R15 guard (long-parallel-runs S11 `g-killed`): refuse if any lock exists; wait for the
+/// core's run lock within the preparation bound, tie its owner identity to this Gateway's core and wait for the load
+/// to be in place (else blocked, nothing killed); write the guard synchronously before the kill (else kill nothing,
+/// CleanupFailed); after a core kill, the run's core-loss result is verified and the original Gateway closed within a
+/// bound; once every task process is gone the sample removes its own guard, and the next start must succeed and leave
+/// nothing of the killed run ([`next_start`]). Only a sample that does not match is appended to the main lock.
+fn kill_sample(n: u32, how: Kill, load: Load) {
     let mut shared = KILL_INSTALL.lock().unwrap_or_else(|e| e.into_inner());
     if shared.is_none() {
         let left = earlier_kill_roots();
@@ -925,7 +1324,7 @@ fn kill_sample(n: u32, how: Kill) {
         );
     }
     let install = shared.get_or_insert_with(|| native_warm("native-g-kill"));
-    let outcome = panic::catch_unwind(AssertUnwindSafe(|| kill_body(install, n, how)));
+    let outcome = panic::catch_unwind(AssertUnwindSafe(|| kill_body(install, n, how, load)));
     // A sample that left no lock or run directory leaves nothing to carry: the root goes (it is removed on drop), and
     // the next sample starts a new one. Otherwise the root stays shared, so the next sample's owner-recovery check
     // finds the lock this one left and refuses, as a lock in a shared state root does.
@@ -956,28 +1355,45 @@ fn earlier_kill_roots() -> Vec<PathBuf> {
         .collect()
 }
 
-/// The `Install` the four kill samples share while one of them leaves state for the owner (see `kill_sample`). The
+/// The `Install` the kill samples share while one of them leaves state for the owner (see `kill_sample`). The
 /// mutex also keeps the samples of one process one after another.
 static KILL_INSTALL: Mutex<Option<Install>> = Mutex::new(None);
 
-fn kill_body(install: &Install, n: u32, how: Kill) {
+fn kill_body(install: &Install, n: u32, how: Kill, load: Load) {
     assert!(
         locks(install, MAIN_LOCK).is_empty(),
         "a cleanup-uncertain lock exists: owner recovery first"
     );
+    // The next start's `run-code` makes one mock call, which this file alone allows (run-code spec section 4).
+    std::fs::write(
+        state_dir(install).join("mock-broker.json"),
+        r#"{"version":1,"allow":[{"server_id":"mock","tool_id":"echo"}]}"#,
+    )
+    .expect("blocked: the allow file could not be written");
     let before = snapshot(install, "kill-before")
         .filter(complete)
         .expect("snapshot before; sample blocked");
     let procs = processes().expect("blocked: the process query failed");
     let mut gw = gateway(install);
-    let id = gw.start_run(&fixture("relay", "g-slow"));
-    let until = Instant::now() + Duration::from_secs(10);
+    if load != Load::One {
+        // The Worker is Ready, so every script of the load goes to it.
+        let r = gw.run(&fixture("relay", "g-echo"));
+        assert!(completed(&r), "blocked: the run before the load: {r}");
+    }
+    let scripts = match load {
+        Load::One => 1,
+        Load::Eight => 8,
+        Load::Idle => 0,
+    };
+    let open = fixture("relay", "g-open");
+    let ids: Vec<u64> = (0..scripts).map(|_| gw.start_run(&open)).collect();
+    let until = Instant::now() + PREPARATION;
     let run_lock = loop {
         if let Some(name) = locks(install, RUN_LOCK).into_iter().next() {
             break name;
         }
         if Instant::now() > until {
-            gw.close(Duration::from_secs(31));
+            gw.close(BACKSTOP + Duration::from_secs(5));
             panic!("blocked: no run lock within the preparation bound; nothing was killed");
         }
         thread::sleep(Duration::from_millis(100));
@@ -985,21 +1401,32 @@ fn kill_body(install: &Install, n: u32, how: Kill) {
     let pid = gw.child.id();
     let core = core_of(pid);
     if core.is_none() || lock_owner(install, &run_lock) != core {
-        gw.close(Duration::from_secs(31));
+        gw.close(BACKSTOP + Duration::from_secs(5));
         panic!("blocked: the run lock is not tied to this sample's core; nothing was killed");
     }
     let (core, _) = core.unwrap();
-    let guard = format!("{MAIN_LOCK}.ng-ctl-{n}");
-    let written = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(runs(install).join(&guard))
-        .and_then(|mut f| {
-            f.write_all(format!("ng-ctl-{n}\tUnknown\n").as_bytes())?;
-            f.sync_all()
-        });
-    if written.is_err() {
-        gw.close(Duration::from_secs(31));
+    // The run lock exists before the launcher does; a kill in mid-run needs the Worker and its scripts' calls.
+    let loaded = match load {
+        Load::One => wait_slow_in_flight(pid, &procs),
+        Load::Eight => {
+            // Past the 10 s of g-open's first call: no run has ended, and one Worker holds all eight. That is evidence
+            // by place and process, not by received calls: synth records none.
+            thread::sleep(Duration::from_secs(12));
+            workers(pid, &procs).len() == 1 && gw.all_running()
+        }
+        Load::Idle => workers(pid, &procs).len() == 1,
+    };
+    if !loaded {
+        gw.close(BACKSTOP + Duration::from_secs(5));
+        panic!("blocked: the load was not observed in time; nothing was killed");
+    }
+    if load == Load::Eight {
+        eprintln!(
+            "g-killed, eight scripts: loaded by place and process (one Worker, no response), not by calls synth received"
+        );
+    }
+    if write_guard(&runs(install), n).is_err() {
+        gw.close(BACKSTOP + Duration::from_secs(5));
         panic!("CleanupFailed: the guard could not be written; nothing was killed");
     }
     match how {
@@ -1007,8 +1434,8 @@ fn kill_body(install: &Install, n: u32, how: Kill) {
         Kill::Core => {
             taskkill(core, false);
             // R8: the core's loss ends the run with CleanupFailed; then the original Gateway closes within a bound.
-            let r = gw.recv(Duration::from_secs(31));
-            assert_eq!(r["id"], json!(id), "{r}");
+            let r = gw.recv(BACKSTOP + Duration::from_secs(5));
+            assert_eq!(r["id"], json!(ids[0]), "{r}");
             assert_eq!(codemode(&r["result"])["error"], "CleanupFailed", "{r}");
             gw.stdin = None;
         }
@@ -1020,45 +1447,115 @@ fn kill_body(install: &Install, n: u32, how: Kill) {
     }
     // The Gateway is killed or closed in every branch; task_processes_gone bounds the wait for it and its core.
     let gone = task_processes_gone(&procs, Duration::from_secs(31));
-    let after = snapshot(install, "kill-after");
-    // R15: the killed core's run directory, holding only its deny list, is the one expected entry besides the locks.
-    let run_dir = run_lock[RUN_LOCK.len()..].to_owned();
-    let lock_kept = runs(install).join(&run_lock).exists();
-    let expected = kill_expected(
-        matches!(how, Kill::EofThenTree),
-        lock_kept,
-        &run_lock,
-        &guard,
-    );
+    // Reap the Gateway only once its exit is established; otherwise end this sample's own child, still bounded.
+    if !gone {
+        let _ = gw.child.kill();
+    }
+    let reaped = exited_within(&mut gw.child, Duration::from_secs(5));
     if matches!(how, Kill::EofThenTree) {
         eprintln!(
             "R15 pair (a) outcome: {}",
-            if lock_kept {
+            if runs(install).join(&run_lock).exists() {
                 "Gateway death"
             } else {
                 "cooperative end"
             }
         );
     }
-    let residue = !gone
-        || (expected.contains(&run_dir) && !holds_only_deny_list(&runs(install).join(&run_dir)))
-        || after.as_ref().is_none_or(|a| !clean(&before, a, &expected));
-    // Reap the Gateway only once its exit is established; otherwise end this sample's own child, still bounded.
-    if !gone {
-        let _ = gw.child.kill();
+    // R15: a killed run's directory, when the core did not remove it, holds only its deny list.
+    let id = &run_lock[RUN_LOCK.len()..];
+    let run_dir = runs(install).join(id);
+    let there = |name: &str| matches!(runs(install).join(name).try_exists(), Ok(true));
+    let processes_file = format!("processes.{id}");
+    let verdict = if !gone {
+        Err("a task process outlived the kill".to_owned())
+    } else if !reaped {
+        Err("the sample's Gateway exit is unproven".to_owned())
+    } else if !left_for_the_next_start(how, there(&run_lock), there(&processes_file)) {
+        Err("the run ended before the kill".to_owned())
+    } else if !matches!(run_dir.try_exists(), Ok(false)) && !holds_only_deny_list(&run_dir) {
+        Err("the killed run's directory holds more than its deny list".to_owned())
+    } else {
+        // Whatever ends the next start early is a sample that does not match, so it is caught, not passed on.
+        panic::catch_unwind(AssertUnwindSafe(|| {
+            // The guard has done its work, and it would refuse the start that has to succeed.
+            std::fs::remove_file(runs(install).join(format!("{MAIN_LOCK}.ng-ctl-{n}"))).unwrap();
+            next_start(install, &before, &procs, &run_lock)
+        }))
+        .unwrap_or_else(|_| Err("the next start was not observed (see the panic above)".to_owned()))
+    };
+    if let Err(why) = settle_sample(&runs(install), n, verdict) {
+        // The root keeps what this sample left for the owner.
+        install.root.uncertain.fetch_add(1, Ordering::SeqCst);
+        panic!("{why}");
     }
-    let reaped = exited_within(&mut gw.child, Duration::from_secs(5));
-    // The run lock refuses both paths before any Worker.
+}
+
+/// The sample's own guard (R15): while it exists every start on this root is refused.
+fn write_guard(runs: &Path, n: u32) -> std::io::Result<()> {
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(runs.join(format!("{MAIN_LOCK}.ng-ctl-{n}")))?;
+    f.write_all(format!("ng-ctl-{n}\tUnknown\n").as_bytes())?;
+    f.sync_all()
+}
+
+/// Whether a kill left its run to the next start: the run lock and the processes file are both there. A run that ended
+/// by itself leaves neither, and every check after the next start would pass on nothing. An EOF before the tree kill
+/// may end the run cooperatively.
+fn left_for_the_next_start(how: Kill, lock: bool, processes: bool) -> bool {
+    matches!(how, Kill::EofThenTree) || (lock && processes)
+}
+
+/// long-parallel-runs S11 `g-killed`: the next start on the same root succeeds without an owner step, and nothing of
+/// the killed run is left: not its run lock, processes file or run directory, no process, and no difference from the
+/// residue snapshot taken before the kill.
+fn next_start(
+    install: &Install,
+    before: &Value,
+    procs: &BTreeSet<(u32, String)>,
+    run_lock: &str,
+) -> Result<(), String> {
     let mut fresh = gateway(install);
     let r = fresh.run(&fixture("relay", "g-echo"));
-    fresh.close(Duration::from_secs(5));
+    fresh.close(CLOSE);
+    if !completed(&r) {
+        return Err(format!("the next run_code did not complete: {r}"));
+    }
     let echo = Command::new(core_path(&install.bin))
         .args(["run-code", "--code"])
         .arg(repo_root().join("crates/codemode-cli/tests/fixtures/run-code/echo.js"))
         .stdin(Stdio::null())
         .output()
         .unwrap();
-    // The fold rule: append the Unknown sample to the main lock before deleting any guard.
+    if !echo.status.success() {
+        let out = String::from_utf8_lossy(&echo.stdout);
+        return Err(format!("the next run-code did not complete: {out}"));
+    }
+    if !task_processes_gone(procs, Duration::from_secs(10)) {
+        return Err("a task process of the next start still runs".to_owned());
+    }
+    let id = &run_lock[RUN_LOCK.len()..];
+    for name in [run_lock, &format!("processes.{id}"), id] {
+        if !matches!(runs(install).join(name).try_exists(), Ok(false)) {
+            return Err(format!("{name} of the killed run is still there"));
+        }
+    }
+    if unchanged(install, before, "kill-after") {
+        Ok(())
+    } else {
+        Err("residue against the snapshot before the kill".to_owned())
+    }
+}
+
+/// native-gate section 9 exception 1: only a sample that does not match adds a main lock line. When that line cannot
+/// be written, the sample's guard is put back, so the root stays refused.
+fn settle_sample(runs: &Path, n: u32, verdict: Result<(), String>) -> Result<(), String> {
+    let why = match verdict {
+        Ok(()) => return Ok(()),
+        Err(why) => why,
+    };
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -1066,70 +1563,213 @@ fn kill_body(install: &Install, n: u32, how: Kill) {
     let folded = OpenOptions::new()
         .append(true)
         .create(true)
-        .open(runs(install).join(MAIN_LOCK))
+        .open(runs.join(MAIN_LOCK))
         .and_then(|mut f| {
             f.write_all(format!("ng-ctl-{n}\tUnknown\t{stamp}\n").as_bytes())?;
             f.sync_all()
         });
-    assert!(
-        folded.is_ok(),
-        "CleanupFailed: the main lock append failed; every guard stays"
-    );
-    if !residue && reaped {
-        std::fs::remove_file(runs(install).join(&guard)).unwrap();
+    if folded.is_err() {
+        // Creation is refused when the guard was never removed: it is there either way.
+        let _ = write_guard(runs, n);
+        return Err(format!("CleanupFailed: the main lock append failed; {why}"));
     }
-    // The install root holds the state this sample leaves (a run lock, the main lock, a guard); it is removed on drop
-    // only when the sample ended clean and left no lock for the owner.
-    if residue || !gone || !reaped || lock_kept {
-        install.root.uncertain.fetch_add(1, Ordering::SeqCst);
-    }
-    assert!(gone, "a task process outlived the kill");
-    assert!(
-        reaped,
-        "the sample's Gateway exit is unproven; the guard stays"
-    );
-    assert!(!residue, "residue after the kill; the guard stays");
-    assert_eq!(codemode(&r)["error"], "CleanupFailed", "{r}");
-    assert!(!echo.status.success());
-    assert!(String::from_utf8_lossy(&echo.stdout).contains("CleanupFailed"));
-    assert!(
-        !expected.contains(&run_lock) || runs(install).join(&run_lock).is_file(),
-        "the run lock stays for owner recovery"
-    );
+    Err(why)
 }
 
 #[test]
-#[ignore = "Native kill sample: owner instruction only, owner recovery before each (m2-run-code R15)"]
+#[ignore = "Native kill sample: owner instruction only, one at a time (m2-run-code R15, long-parallel-runs S11)"]
 fn gateway_killed_mid_run() {
-    kill_sample(1, Kill::Gateway);
+    kill_sample(1, Kill::Gateway, Load::One);
 }
 
 #[test]
-#[ignore = "Native kill sample: owner instruction only, owner recovery before each (m2-run-code R15)"]
+#[ignore = "Native kill sample: owner instruction only, one at a time (m2-run-code R15, long-parallel-runs S11)"]
 fn core_killed_mid_run() {
-    kill_sample(2, Kill::Core);
+    kill_sample(2, Kill::Core, Load::One);
 }
 
 #[test]
-#[ignore = "Native kill sample: owner instruction only, owner recovery before each (m2-run-code R15)"]
+#[ignore = "Native kill sample: owner instruction only, one at a time (m2-run-code R15, long-parallel-runs S11)"]
 fn host_eof_then_tree_termination() {
-    kill_sample(3, Kill::EofThenTree);
+    kill_sample(3, Kill::EofThenTree, Load::One);
 }
 
 #[test]
-#[ignore = "Native kill sample: owner instruction only, owner recovery before each (m2-run-code R15)"]
+#[ignore = "Native kill sample: owner instruction only, one at a time (m2-run-code R15, long-parallel-runs S11)"]
 fn host_tree_termination_without_eof() {
-    kill_sample(4, Kill::TreeWithoutEof);
+    kill_sample(4, Kill::TreeWithoutEof, Load::One);
 }
 
-/// R15: the expected new `runs` entries after a kill sample. Only pair (a) may end cooperatively, and then only
-/// with the run lock gone (its core cleared it after `verified`); every other outcome keeps the run lock and directory.
-fn kill_expected(eof_first: bool, lock_kept: bool, run_lock: &str, guard: &str) -> Vec<String> {
-    if eof_first && !lock_kept {
-        return vec![guard.to_owned()];
+#[test]
+#[ignore = "Native g-killed, eight scripts: owner instruction only, one at a time (long-parallel-runs S11)"]
+fn g_killed_with_eight_scripts() {
+    kill_sample(5, Kill::Gateway, Load::Eight);
+}
+
+#[test]
+#[ignore = "Native g-killed, idle Worker: owner instruction only, one at a time (long-parallel-runs S11)"]
+fn g_killed_with_an_idle_worker() {
+    kill_sample(6, Kill::Gateway, Load::Idle);
+}
+
+/// long-parallel-runs S11 `g-shared`: eight scripts in one Worker, their calls answered together and crossed.
+#[test]
+#[ignore = "Native g-shared: owner instruction only (long-parallel-runs S11)"]
+fn g_shared() {
+    let (install, before, procs) = row("native-g-shared");
+    let mut gw = gateway(&install);
+    let code = fixture("relay", "g-shared");
+    let ids: Vec<u64> = (0..8).map(|_| gw.start_run(&code)).collect();
+    let results = gw.collect(&ids, SET_WAIT);
+    own_tokens(&results, 8).unwrap();
+    // A Worker stays after its runs, so a second one would still be seen.
+    only_worker(gw.child.id(), &procs);
+    assert_eq!(locks(&install, RUN_LOCK).len(), 1);
+    leaves_nothing(gw, &install, &procs, &before, "shared-after");
+    assert!(locks(&install, RUN_LOCK).is_empty());
+}
+
+/// long-parallel-runs S11 `g-shared-heap`: the mark ends one script and closes its Worker; the ceiling ends the Worker.
+#[test]
+#[ignore = "Native g-shared-heap: owner instruction only (long-parallel-runs S11)"]
+fn g_shared_heap() {
+    let (install, before, procs) = row("native-g-heap");
+    let mut gw = gateway(&install);
+    let pid = gw.child.id();
+    // Each set joins a Ready Worker: one Worker takes all eight, and its identity is known before them.
+    let ready = |gw: &mut Gw| {
+        let r = gw.run(&fixture("relay", "g-echo"));
+        assert!(completed(&r), "{r}");
+        only_worker(pid, &procs)
+    };
+    let set = |gw: &mut Gw, one: &str, others: &str| {
+        let (one, others) = (fixture("relay", one), fixture("relay", others));
+        let mut ids = vec![gw.start_run(&one)];
+        ids.extend((0..7).map(|_| gw.start_run(&others)));
+        gw.collect(&ids, SET_WAIT)
+    };
+
+    ready(&mut gw);
+    let results = set(&mut gw, "g-mark", "g-compute");
+    mark_set(&results[0], &results[1..]).unwrap();
+    // It takes no further script, so it ends with its last one, long before an idle Worker would. No Worker left also
+    // shows that all eight were in it.
+    assert!(
+        within(QUERY, || workers(pid, &procs).is_empty()),
+        "a Worker stayed"
+    );
+    assert!(
+        within(QUERY, || locks(&install, RUN_LOCK).is_empty()),
+        "its cleanup was not verified"
+    );
+
+    let second = ready(&mut gw);
+    let results = set(&mut gw, "g-ceiling", "g-open");
+    ceiling_set(&results[0], &results[1..]).unwrap();
+    assert_ne!(ready(&mut gw), second, "the next run gets a new Worker");
+    leaves_nothing(gw, &install, &procs, &before, "heap-after");
+    assert!(locks(&install, RUN_LOCK).is_empty());
+}
+
+/// long-parallel-runs S11 `g-shared-end`: the Worker process is ended with the calls of eight runs open.
+#[test]
+#[ignore = "Native g-shared-end: owner instruction only (long-parallel-runs S11)"]
+fn g_shared_end() {
+    let (install, before, procs) = row("native-g-end");
+    let mut gw = gateway(&install);
+    let pid = gw.child.id();
+    let r = gw.run(&fixture("relay", "g-echo"));
+    assert!(completed(&r), "{r}");
+    let first = only_worker(pid, &procs);
+    let open = fixture("relay", "g-open");
+    let ids: Vec<u64> = (0..8).map(|_| gw.start_run(&open)).collect();
+    // The first Worker is full: these two start a second one.
+    let others: Vec<u64> = (0..2).map(|_| gw.start_run(&open)).collect();
+    assert!(
+        within(PREPARATION, || workers(pid, &procs).len() == 2),
+        "blocked: no second Worker; nothing was ended"
+    );
+    thread::sleep(Duration::from_secs(3));
+    assert!(
+        gw.all_running(),
+        "blocked: a run ended before the Worker did"
+    );
+    taskkill(first.0, false);
+    ended_with_calls_open(&gw.collect(&ids, SET_WAIT)).unwrap();
+    for r in gw.collect(&others, SET_WAIT) {
+        assert!(completed(&r), "{r}");
     }
-    let run_dir = run_lock[RUN_LOCK.len()..].to_owned();
-    vec![run_lock.to_owned(), run_dir, guard.to_owned()]
+    leaves_nothing(gw, &install, &procs, &before, "end-after");
+    // The ended Worker's core lived, so it cleaned up and verified it.
+    assert!(locks(&install, RUN_LOCK).is_empty());
+}
+
+/// `SystemTime` as a FILETIME, the unit of a process's creation time.
+fn filetime(t: SystemTime) -> u64 {
+    let since = t.duration_since(UNIX_EPOCH).unwrap();
+    (since.as_nanos() / 100) as u64 + 116_444_736_000_000_000
+}
+
+/// g-full's measured values (S11, for the README) into a new file under .local: every task process with its creation
+/// after the first submission and its private and peak committed bytes, and when each result arrived. Taken after the
+/// runs, while their Workers are idle.
+fn record_sizes(sent: u64, results_ms: &[u128], others: &BTreeSet<(u32, String)>) {
+    let script = "$ErrorActionPreference = 'Stop'; @(Get-CimInstance Win32_Process | Where-Object { $_.Name -like 'codemode*' } | ForEach-Object { @{ name = $_.Name; pid = $_.ProcessId; created = $_.CreationDate.ToFileTimeUtc(); private_bytes = $_.PrivatePageCount; peak_commit_kib = $_.PeakPageFileUsage } }) | ConvertTo-Json -Compress";
+    let mut cmd = Command::new("pwsh");
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", script]);
+    let Bounded::Output(text) = bounded_output(cmd, QUERY) else {
+        panic!("blocked: the sizes were not observed");
+    };
+    let mut processes: Vec<Value> = serde_json::from_str(&text).expect("blocked: the sizes query");
+    // Another install's processes are not this row's.
+    processes.retain(|p| {
+        let key = (p["pid"].as_u64().unwrap() as u32, p["created"].to_string());
+        !others.contains(&key)
+    });
+    for p in &mut processes {
+        let created = p["created"].as_u64().unwrap();
+        p["created_after_ms"] = json!((created as i64 - sent as i64) / 10_000);
+    }
+    let out = repo_root().join(format!(r".local\native-g\g-full-{}.json", sent));
+    let body = json!({"results_after_ms": results_ms, "processes": processes});
+    std::fs::write(out, serde_json::to_vec_pretty(&body).unwrap()).unwrap();
+}
+
+/// long-parallel-runs S11 `g-full`: 64 scripts at once in 8 Workers.
+#[test]
+#[ignore = "Native g-full: owner instruction only, the last row (long-parallel-runs S11)"]
+fn g_full() {
+    let (install, before, procs) = row("native-g-full");
+    let known = record_before(&install);
+    let mut gw = Gw::start_capturing(&install.gateway());
+    let code = fixture("relay", "g-full");
+    let (sent, started) = (filetime(SystemTime::now()), Instant::now());
+    let ids: Vec<u64> = (0..64)
+        .map(|_| gw.start_run_with(json!({"code": code, "timeout_seconds": FULL_TIMEOUT})))
+        .collect();
+    let until = started + Duration::from_secs(FULL_TIMEOUT + 80);
+    let (mut results, mut results_ms) = (Vec::new(), Vec::new());
+    for _ in &ids {
+        let r = gw.recv(until.saturating_duration_since(Instant::now()));
+        results_ms.push(started.elapsed().as_millis());
+        assert!(ids.iter().any(|id| r["id"] == json!(id)), "{r}");
+        results.push(r["result"].clone());
+    }
+    own_tokens(&results, 64).unwrap();
+    assert_eq!(workers(gw.child.id(), &procs).len(), 8);
+    record_sizes(sent, &results_ms, &procs);
+    // Every cleanup Verified: the record counts no other verdict, and only a verified one deletes a run lock.
+    let (exit, stderr) = gw.close_stderr(CLOSE);
+    assert!(
+        record_is_final(exit.success(), &stderr),
+        "blocked: the final record version is unproven ({exit})"
+    );
+    assert_eq!(
+        record_of(&install, known.as_deref()).codes.cleanup_failed,
+        0
+    );
+    assert!(locks(&install, RUN_LOCK).is_empty());
+    no_residue(&install, &procs, &before, "full-after");
 }
 
 /// R15: whether a killed run's directory holds exactly one entry, the regular file `deny-list.txt`; a read error, a
@@ -1155,7 +1795,7 @@ fn synthetic_snapshot() -> Value {
 #[test]
 fn incomplete_snapshots_are_never_clean() {
     let good = synthetic_snapshot();
-    assert!(clean(&good, &good, &[]));
+    assert!(clean(&good, &good, &[], || None));
     let incomplete: [fn(&mut Value); 5] = [
         |s| s["read_errors"] = json!(1),
         |s| drop(s.as_object_mut().unwrap().remove("runs")),
@@ -1166,8 +1806,68 @@ fn incomplete_snapshots_are_never_clean() {
     for spoil in incomplete {
         let mut s = good.clone();
         spoil(&mut s);
-        assert!(!clean(&s, &s, &[]), "{s}");
-        assert!(!clean(&good, &s, &[]), "{s}");
+        assert!(!clean(&s, &s, &[], || None), "{s}");
+        assert!(!clean(&good, &s, &[], || None), "{s}");
+    }
+}
+
+/// conformance section 3: the named-object group leaves out a removed entry, an addition that is gone 10 s later and an
+/// entry of another app, and nothing else.
+#[test]
+fn named_objects_leave_out_only_what_section_3_names() {
+    let mut before = synthetic_snapshot();
+    before["mappings"] = json!([{"sid": "S-APP", "moniker": "app"}]);
+    before["acno"] = json!(["a", "b"]);
+    let with = |acno: Value| {
+        let mut s = before.clone();
+        s["acno"] = acno;
+        s
+    };
+    let unasked = || -> Option<Value> { panic!("no second snapshot without an addition of ours") };
+    assert!(clean(&before, &with(json!(["a"])), &[], unasked), "removed");
+    let other = with(json!(["a", "b", "S-APP"]));
+    assert!(clean(&before, &other, &[], unasked), "another app's");
+    let ours = with(json!(["a", "b", "ours"]));
+    assert!(
+        clean(&before, &ours, &[], || Some(before.clone())),
+        "gone later"
+    );
+    assert!(
+        !clean(&before, &ours, &[], || Some(ours.clone())),
+        "our lasting addition"
+    );
+    assert!(!clean(&before, &ours, &[], || None), "no second snapshot");
+    let mut partial = before.clone();
+    partial["read_errors"] = json!(1);
+    assert!(
+        !clean(&before, &ours, &[], || Some(partial)),
+        "incomplete second snapshot"
+    );
+    // What is left out is counted by its rule.
+    let mixed = with(json!(["a", "S-APP", "ours", "stays"]));
+    assert_eq!(
+        named_objects(&before, &mixed, || Some(with(json!(["a"])))),
+        Some(LeftOut {
+            removed: 1,
+            gone_later: 2,
+            other_app: 1
+        })
+    );
+    assert!(
+        !clean(&before, &mixed, &[], || Some(with(json!(["a", "stays"])))),
+        "one of ours stays beside the left-out ones"
+    );
+}
+
+/// Every other group stays exactly equal, an addition and a removal alike.
+#[test]
+fn every_other_group_stays_exact() {
+    let before = synthetic_snapshot();
+    for group in ["mappings", "storage", "packages", "acl", "procs", "runs"] {
+        let mut more = before.clone();
+        more[group].as_array_mut().unwrap().push(json!("x"));
+        assert!(!clean(&before, &more, &[], || None), "{group} added");
+        assert!(!clean(&more, &before, &[], || None), "{group} removed");
     }
 }
 
@@ -1313,6 +2013,7 @@ fn sample_worker_needs_own_synth_and_a_descendant_worker() {
         "5 10 1 codemode-gateway.exe\n6 20 5 codemode.exe\n11 30 5 codemode-synth-server.exe\n12 40 6 codemode-worker.exe",
     );
     assert_eq!(sample_worker(&full, 5, &before), Some((12, 40)));
+    assert_eq!(workers_of(&full, 5, &before), [(12, 40)]);
     assert_eq!(
         sample_worker(&full, 6, &before),
         None,
@@ -1338,6 +2039,151 @@ fn sample_worker_needs_own_synth_and_a_descendant_worker() {
         "5 10 1 g.exe\n11 30 5 codemode-synth-server.exe\n12 40 6 codemode-worker.exe\n6 50 5 codemode.exe",
     );
     assert_eq!(sample_worker(&reused, 5, &before), None);
+}
+
+/// A synthetic Host result of a run in the Gateway's form.
+#[cfg(test)]
+fn result_of(status: &str, error: Option<&str>, value: Value) -> Value {
+    let mut codemode = json!({"run": {"status": status, "cleanup": "deferred", "calls": []}});
+    let mut r = json!({"structuredContent": {"value": value}});
+    if let Some(error) = error {
+        r["isError"] = json!(true);
+        codemode["error"] = json!(error);
+    }
+    r["structuredContent"]["codemode"] = codemode;
+    r
+}
+
+#[cfg(test)]
+fn heap_result(kind: &str) -> Value {
+    let mut r = result_of("failed", Some("ResourceLimitExceeded"), Value::Null);
+    r["structuredContent"]["codemode"]["run"]["error"] = json!({"limit": {"kind": kind}});
+    r
+}
+
+/// g-shared and g-full: one missing `met` or `own`, a repeated token, a failed run or a missing result fails.
+#[test]
+fn a_shared_set_needs_every_run_and_its_own_token() {
+    let good = |token: u64| {
+        result_of(
+            "completed",
+            None,
+            json!({"token": token, "met": true, "own": true}),
+        )
+    };
+    assert_eq!(own_tokens(&[good(1), good(2)], 2), Ok(()));
+    assert!(own_tokens(&[good(1)], 2).is_err(), "one result is missing");
+    assert!(
+        own_tokens(&[good(1), good(1)], 2).is_err(),
+        "one token twice"
+    );
+    for (key, spoilt) in [
+        ("met", json!(false)),
+        ("own", json!(false)),
+        ("token", Value::Null),
+    ] {
+        let mut bad = good(2);
+        bad["structuredContent"]["value"][key] = spoilt;
+        assert!(own_tokens(&[good(1), bad], 2).is_err(), "{key}");
+    }
+    let mut unverified = good(2);
+    unverified["structuredContent"]["codemode"]["run"]["status"] = json!("failed");
+    assert!(own_tokens(&[good(1), unverified], 2).is_err());
+}
+
+/// g-shared-heap: the stopped script names `js_heap`, and each neighbour ends as its set says.
+#[test]
+fn heap_sets_need_the_named_end_of_every_script() {
+    let value = result_of("completed", None, json!(499_999));
+    let ended = result_of("failed", Some("WorkerTerminated"), Value::Null);
+    let (heap, cpu) = (heap_result("js_heap"), heap_result("js_time"));
+    let seven = |r: &Value| vec![r.clone(); 7];
+    assert_eq!(mark_set(&heap, &seven(&value)), Ok(()));
+    assert_eq!(ceiling_set(&heap, &seven(&ended)), Ok(()));
+    assert!(mark_set(&cpu, &seven(&value)).is_err());
+    assert!(ceiling_set(&cpu, &seven(&ended)).is_err());
+    assert!(mark_set(&heap, &seven(&ended)).is_err());
+    assert!(ceiling_set(&heap, &seven(&value)).is_err());
+    assert!(mark_set(&heap, &seven(&value)[..6]).is_err());
+    assert!(ceiling_set(&heap, &seven(&ended)[..6]).is_err());
+}
+
+/// g-shared-end: a run that ended before its second call was out, or that sent a call twice, is no sample.
+#[test]
+fn an_ended_worker_needs_every_second_call_open_and_sent_once() {
+    let mut good = result_of("failed", Some("WorkerTerminated"), Value::Null);
+    good["structuredContent"]["codemode"]["run"]["calls"] = json!([
+        {"state": "response_received", "tool_sends": 1},
+        {"state": "outcome_unknown", "tool_sends": 1},
+    ]);
+    let eight = vec![good.clone(); 8];
+    assert_eq!(ended_with_calls_open(&eight), Ok(()));
+    assert!(ended_with_calls_open(&eight[..7]).is_err());
+    let spoilt: [fn(&mut Value); 4] = [
+        |c| drop(c.as_array_mut().unwrap().pop()),
+        |c| c[1]["state"] = json!("response_received"),
+        |c| c[1]["tool_sends"] = json!(2),
+        |c| c[0]["state"] = json!("outcome_unknown"),
+    ];
+    for spoil in spoilt {
+        let mut set = eight.clone();
+        spoil(&mut set[3]["structuredContent"]["codemode"]["run"]["calls"]);
+        assert!(ended_with_calls_open(&set).is_err(), "{:?}", set[3]);
+    }
+}
+
+/// A row that panics drops its `Gw`: the Gateway must get its session end and the time to stop its core and Worker, or
+/// the end of the test process kills them and their state stays behind.
+#[test]
+fn a_dropped_gateway_is_closed_and_awaited() {
+    let dir = std::env::temp_dir().join(format!("codemode-gw-drop-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // Stands in for the Gateway: it reads its stdin to the end, takes about a second to stop, then says that it did.
+    let mut child = Command::new("cmd")
+        .raw_arg(r#"/d /c "%SystemRoot%\System32\more.com >nul & ping -n 2 127.0.0.1 >nul & type nul >stopped""#)
+        .current_dir(&dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let stdin = child.stdin.take();
+    drop(Gw {
+        child,
+        stdin,
+        lines: mpsc::channel().1,
+        stderr: None,
+        next: 2,
+        runs: None,
+    });
+    let stopped = dir.join("stopped").is_file();
+    // The stand-in holds the directory while it runs.
+    thread::sleep(Duration::from_secs(if stopped { 0 } else { 3 }));
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(stopped, "dropped before the stand-in had stopped");
+}
+
+#[test]
+fn lock_evidence_tells_who_lives_and_names_no_id() {
+    let dir = std::env::temp_dir().join(format!("codemode-evidence-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let id = "0123456789abcdef0123456789abcdef";
+    std::fs::write(
+        dir.join(format!("{RUN_LOCK}{id}")),
+        format!("{id}\tUnknown\t100\t41\t123457\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join(format!("{PROCESSES}{id}")),
+        "launcher\t42\t200001\nworker\t43\t300001\n",
+    )
+    .unwrap();
+    // The core and the Worker run, the times as CIM gives them; the launcher's ID now names a later process.
+    let said = lock_evidence(&dir, Some(&[(41, 123460), (42, 900000), (43, 300000)]), 160);
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(
+        said,
+        "lock evidence:\n core 1: lock written 60 s ago, core alive, launcher ended, worker alive"
+    );
 }
 
 /// R15 (finding 3): the query output is all-or-nothing: empty, partial or malformed output is no observation.
@@ -1376,17 +2222,36 @@ fn bounded_output_is_finite_and_needs_success() {
     assert!(started.elapsed() < Duration::from_secs(5));
 }
 
-/// R15 pair (a): the cooperative outcome expects only the guard; every other case expects the run lock and directory.
+/// native-gate section 9 exception 1: a matching sample writes nothing; an unmatched one adds its line to the main
+/// lock, and keeps its guard when that line cannot be written.
 #[test]
-fn only_pair_a_may_end_cooperatively() {
-    let (lock, guard) = ("cleanup-uncertain.relay-r1", "cleanup-uncertain.ng-ctl-3");
-    let full = vec![lock.to_owned(), "r1".to_owned(), guard.to_owned()];
-    assert_eq!(kill_expected(true, true, lock, guard), full);
-    assert_eq!(
-        kill_expected(true, false, lock, guard),
-        vec![guard.to_owned()]
-    );
-    assert_eq!(kill_expected(false, true, lock, guard), full);
-    // A missing run lock outside pair (a) is never cooperative: the full set stays expected, so the sample fails.
-    assert_eq!(kill_expected(false, false, lock, guard), full);
+fn only_an_unmatched_sample_adds_a_main_lock_line() {
+    let dir = std::env::temp_dir().join(format!("ng-settle-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let main = dir.join(MAIN_LOCK);
+    assert_eq!(settle_sample(&dir, 1, Ok(())), Ok(()));
+    assert!(!main.exists(), "a matching sample writes no line");
+    let residue = || Err("residue".to_owned());
+    assert_eq!(settle_sample(&dir, 2, residue()), residue());
+    let line = std::fs::read_to_string(&main).unwrap();
+    assert!(line.starts_with("ng-ctl-2\tUnknown\t") && line.ends_with('\n'));
+    // A directory in the lock's place makes the append fail.
+    std::fs::remove_file(&main).unwrap();
+    std::fs::create_dir(&main).unwrap();
+    assert!(settle_sample(&dir, 3, residue()).is_err());
+    assert!(dir.join(format!("{MAIN_LOCK}.ng-ctl-3")).is_file());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// long-parallel-runs S11 `g-killed`: a kill counts only when the run lock and the processes file outlive it.
+#[test]
+fn a_run_that_ended_before_the_kill_is_no_sample() {
+    for how in [Kill::Gateway, Kill::Core, Kill::TreeWithoutEof] {
+        assert!(left_for_the_next_start(how, true, true));
+        for (lock, processes) in [(false, false), (true, false), (false, true)] {
+            assert!(!left_for_the_next_start(how, lock, processes));
+        }
+    }
+    assert!(left_for_the_next_start(Kill::EofThenTree, false, false));
 }

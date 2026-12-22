@@ -75,8 +75,9 @@ pub fn g_tools() -> Vec<Tool> {
         ),
         tool(
             RUN_CODE,
-            "Runs JavaScript in a fresh isolated Worker with no file, network or process access. Call allowed tools with the synchronous tools.call(server_id, tool_id, args); tools.search(query) and tools.describe(server_id, tool_id) discover them. The value of the last expression statement is returned as JSON; there is no top-level return. No await: Promises never settle. The input argument is ignored. Limits: 64 KiB code, 20 s, 32 calls, 1 MiB result.",
-            json!({"type": "object", "properties": {"code": {"type": "string"}, "input": {}},
+            "Runs JavaScript in an isolated Worker with no file, network or process access. Each call gets a fresh JavaScript runtime. Call allowed tools with await tools.call(server_id, tool_id, args); tools.search(query) and tools.describe(server_id, tool_id) discover them. All three return Promises; Promise.all, allSettled and race work. tools.wait(ms) resolves after ms and sends nothing: to poll, wait between status calls. A run ends only after every call and wait it started has finished. At most 8 calls run at once and may finish in any order: await writes one by one when order matters. The value of the last expression statement is returned as JSON; there is no top-level return. No other timers. The input argument is ignored. timeout_seconds: 1 to 3600, default 120. Limits: 64 KiB code, 128 calls, 1 MiB result.",
+            json!({"type": "object", "properties": {"code": {"type": "string"}, "input": {},
+                "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": MAX_TIMEOUT_SECONDS}},
                 "required": ["code"], "additionalProperties": false}),
         ),
     ]
@@ -541,11 +542,45 @@ async fn definition(
     data_result(def, "")
 }
 
-/// `run_code` arguments (m2-run-code R9): `code` a string and optional `input`; None is `InvalidRequest`.
-pub fn run_code_args(args: &JsonObject) -> Option<(String, Option<Value>)> {
-    let f = fields(args, &["code"], &["input"])?;
+/// long-parallel-runs S6: the run time of a call in seconds, when not asked for and at most.
+pub const DEFAULT_TIMEOUT_SECONDS: u64 = 120;
+pub const MAX_TIMEOUT_SECONDS: u64 = 3600;
+
+/// The checked arguments of one `run_code` call.
+#[derive(Debug)]
+pub struct RunArgs {
+    pub code: String,
+    pub input: Option<Value>,
+    pub timeout_seconds: u64,
+}
+
+/// A run of `code` with no input and the default time.
+impl From<&str> for RunArgs {
+    fn from(code: &str) -> Self {
+        Self {
+            code: code.to_owned(),
+            input: None,
+            timeout_seconds: DEFAULT_TIMEOUT_SECONDS,
+        }
+    }
+}
+
+/// `run_code` arguments (m2-run-code R9): `code` a string, optional `input` and optional `timeout_seconds`; None is
+/// `InvalidRequest`.
+pub fn run_code_args(args: &JsonObject) -> Option<RunArgs> {
+    let f = fields(args, &["code"], &["input", "timeout_seconds"])?;
     let code = f[0]?.as_str()?.to_owned();
-    Some((code, f[1].cloned()))
+    let timeout_seconds = match f[2] {
+        None => DEFAULT_TIMEOUT_SECONDS,
+        Some(t) => t
+            .as_u64()
+            .filter(|t| (1..=MAX_TIMEOUT_SECONDS).contains(t))?,
+    };
+    Some(RunArgs {
+        code,
+        input: f[1].cloned(),
+        timeout_seconds,
+    })
 }
 
 #[cfg(test)]
@@ -559,9 +594,42 @@ mod tests {
         assert_eq!(
             run.description.as_deref(),
             Some(
-                "Runs JavaScript in a fresh isolated Worker with no file, network or process access. Call allowed tools with the synchronous tools.call(server_id, tool_id, args); tools.search(query) and tools.describe(server_id, tool_id) discover them. The value of the last expression statement is returned as JSON; there is no top-level return. No await: Promises never settle. The input argument is ignored. Limits: 64 KiB code, 20 s, 32 calls, 1 MiB result."
+                "Runs JavaScript in an isolated Worker with no file, network or process access. Each call gets a fresh JavaScript runtime. Call allowed tools with await tools.call(server_id, tool_id, args); tools.search(query) and tools.describe(server_id, tool_id) discover them. All three return Promises; Promise.all, allSettled and race work. tools.wait(ms) resolves after ms and sends nothing: to poll, wait between status calls. A run ends only after every call and wait it started has finished. At most 8 calls run at once and may finish in any order: await writes one by one when order matters. The value of the last expression statement is returned as JSON; there is no top-level return. No other timers. The input argument is ignored. timeout_seconds: 1 to 3600, default 120. Limits: 64 KiB code, 128 calls, 1 MiB result."
             )
         );
+        assert_eq!(
+            run.input_schema["properties"]["timeout_seconds"],
+            json!({"type": "integer", "minimum": 1, "maximum": 3600})
+        );
+    }
+
+    /// long-parallel-runs S6: `timeout_seconds` is an integer 1 to 3600, 120 when absent.
+    #[test]
+    fn run_code_time_is_bounded() {
+        let time = |args: Value| {
+            let args = args.as_object().expect("an object").clone();
+            run_code_args(&args).map(|a| a.timeout_seconds)
+        };
+        assert_eq!(time(json!({"code": "1"})), Some(120));
+        for ok in [1, 120, 3600] {
+            assert_eq!(
+                time(json!({"code": "1", "timeout_seconds": ok})),
+                Some(ok),
+                "{ok}"
+            );
+        }
+        for bad in [
+            json!(0),
+            json!(3601),
+            json!(-1),
+            json!(1.5),
+            json!(120.0),
+            json!("120"),
+            json!(null),
+        ] {
+            let args = json!({"code": "1", "timeout_seconds": bad});
+            assert_eq!(time(args), None, "{bad}");
+        }
     }
 
     #[test]
@@ -820,6 +888,7 @@ mod tests {
                     allow: None,
                     unresolved: false,
                     keep_alive: false,
+                    parallel: true,
                 })
                 .collect(),
         ))
@@ -899,6 +968,7 @@ mod tests {
                     allow: None,
                     unresolved: false,
                     keep_alive: i < kept,
+                    parallel: true,
                 })
                 .collect(),
         ))
@@ -1729,6 +1799,7 @@ mod tests {
             allow: Some(["echo".to_owned()].into()),
             unresolved: false,
             keep_alive: false,
+            parallel: true,
         }]));
         let seen = Seen::default();
         let ds = scripted(

@@ -26,7 +26,7 @@ impl Profile {
         javascript: false,
         start: ProfileId::P0,
     };
-    /// P0 상한 전체(도구 요청 32). JavaScript는 M1 이후 단계에서만 쓴다.
+    /// P0 상한 전체(도구 요청 128). JavaScript는 M1 이후 단계에서만 쓴다.
     pub const P0: Self = Self {
         tool_calls: limits::MAX_TOOL_CALLS,
         javascript: true,
@@ -51,6 +51,8 @@ pub enum RunStatus {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Cleanup {
+    /// The Worker lives on, or its end has not been checked yet (S5).
+    Deferred,
     Verified,
     Failed,
     Unknown,
@@ -80,7 +82,7 @@ pub struct CallReport {
 pub struct ExecutionResult {
     pub run_id: RunId,
     pub status: RunStatus,
-    /// completed이면서 cleanup verified일 때만 채운다.
+    /// completed일 때(cleanup verified 또는 deferred)만 채운다.
     pub output: Option<Output>,
     /// 최초 실패 원인. 정리 결과는 cleanup에 따로 남는다.
     pub error: Option<ErrorBody>,
@@ -129,10 +131,16 @@ pub struct HostSession {
     calls: BTreeMap<u32, Call>,
     started: bool,
     terminal: bool,
+    /// The `reusable` flag of the run's `Closed`, once it has arrived.
+    reusable: Option<bool>,
+    /// Worker output charged to this run; only a shared Worker counts it here.
+    output_bytes: u64,
     violated: bool,
     rejected: bool,
     output: Option<Output>,
     cancel: Option<CancelReason>,
+    /// A Cancel frame was produced; a run gets one at most.
+    cancel_sent: bool,
     error: Option<ErrorBody>,
 }
 
@@ -149,12 +157,55 @@ impl HostSession {
             calls: BTreeMap::new(),
             started: false,
             terminal: false,
+            reusable: None,
+            output_bytes: 0,
             violated: false,
             rejected: false,
             output: None,
             cancel: None,
+            cancel_sent: false,
             error: None,
         }
+    }
+
+    /// A run of a shared Worker, whose Hello and Ready are the Worker's.
+    pub(crate) fn opened(run_id: RunId, profile: Profile) -> Self {
+        Self {
+            phase: Phase::Ready,
+            ..Self::new(run_id, profile)
+        }
+    }
+
+    /// What still checks the frames that cross the run's answer: its counters and its end so far, no call or output.
+    pub(crate) fn rest(&self) -> Self {
+        Self {
+            phase: self.phase,
+            rx_seq: self.rx_seq,
+            tx_seq: self.tx_seq,
+            next_call: self.next_call,
+            started: self.started,
+            terminal: self.terminal,
+            output_bytes: self.output_bytes,
+            violated: self.violated,
+            cancel: self.cancel,
+            ..Self::new(self.run_id.clone(), self.profile)
+        }
+    }
+
+    /// The `reusable` flag of the run's `Closed`; None while the run is open on the wire.
+    pub fn closed(&self) -> Option<bool> {
+        self.reusable
+    }
+
+    /// Counts one Worker frame of this run, header included, against the run's output cap.
+    pub(crate) fn charge(&mut self, bytes: usize) -> Result<(), WireError> {
+        self.output_bytes += bytes as u64;
+        if self.output_bytes > limits::MAX_WORKER_OUTPUT {
+            let error = WireError::Limit("run output");
+            self.violate(error);
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub fn run_id(&self) -> &RunId {
@@ -174,7 +225,8 @@ impl HostSession {
         result
     }
 
-    fn violate(&mut self, e: WireError) {
+    /// What a refused frame or an exceeded limit records.
+    fn error_of(&self, e: WireError) -> ErrorBody {
         let stage = self.phase.stage();
         let limit = match e {
             WireError::Limit("tool calls") => {
@@ -183,14 +235,23 @@ impl HostSession {
             WireError::Limit("bridge bytes") => {
                 Some((LimitKind::BridgeBytes, self.bridge_bytes as u64))
             }
+            WireError::Limit("run output") => {
+                Some((LimitKind::WorkerStdoutBytes, self.output_bytes))
+            }
             _ => None,
         };
-        self.error.get_or_insert(ErrorBody {
+        ErrorBody {
             code: e.code(),
             stage,
             message: e.to_string(),
             limit: limit.map(|(kind, observed)| Limit { kind, observed }),
-        });
+        }
+    }
+
+    /// The Worker broke a rule: nothing more is taken from it.
+    fn violate(&mut self, e: WireError) {
+        let body = self.error_of(e);
+        self.error.get_or_insert(body);
         self.violated = true;
         self.stop();
     }
@@ -202,19 +263,31 @@ impl HostSession {
     }
 
     fn accept(&mut self, envelope: Envelope) -> Result<(), WireError> {
-        if self.violated || self.terminal || self.phase == Phase::Closed {
+        if self.violated || self.reusable.is_some() || self.phase == Phase::Closed {
             return Err(WireError::Order("message after end"));
         }
         if envelope.run_id != self.run_id {
             return Err(WireError::Order("run_id"));
         }
+        // Hello belongs to the Worker, not to a run: it takes no number of the run.
+        if matches!(envelope.message, Message::Hello { .. }) {
+            if self.phase != Phase::AwaitHello || envelope.seq != 0 {
+                return Err(WireError::Order("unexpected message"));
+            }
+            self.phase = Phase::AwaitReady;
+            return Ok(());
+        }
         if envelope.seq != self.rx_seq {
             return Err(WireError::Order("seq"));
         }
         self.rx_seq = self.rx_seq.checked_add(1).ok_or(WireError::Order("seq"))?;
+        if self.terminal && !matches!(envelope.message, Message::Closed { .. }) {
+            return Err(WireError::Order("message after end"));
+        }
         match envelope.message {
-            Message::Hello { .. } if self.phase == Phase::AwaitHello => {
-                self.phase = Phase::AwaitReady;
+            Message::Closed { reusable } if self.started => {
+                self.reusable = Some(reusable);
+                self.stop();
             }
             Message::Error(body) if body.code.worker_may_send() => {
                 self.error.get_or_insert(body);
@@ -222,9 +295,8 @@ impl HostSession {
                 self.stop();
             }
             // Cancel과 경쟁해 이미 날아온 호출은 위반이 아니지만 순서·상한에는 포함하고, 전송하지 않고 버린다.
-            Message::ToolCall { call_id, .. }
-                if self.started && (self.phase == Phase::Running || self.cancel.is_some()) =>
-            {
+            // The same holds when the core stopped the run: the Worker has not heard of it yet.
+            Message::ToolCall { call_id, .. } if self.started => {
                 if self.profile.tool_calls == 0 {
                     return Err(WireError::Order("tool call in M0"));
                 }
@@ -234,11 +306,10 @@ impl HostSession {
                 if call_id >= self.profile.tool_calls {
                     return Err(WireError::Limit("tool calls"));
                 }
-                // One in flight (m2-run-code spec R4, decision 7).
-                if self.calls.values().any(|call| !call.done) {
-                    return Err(WireError::Order("call in flight"));
+                if self.calls.values().filter(|call| !call.done).count() >= limits::MAX_OPEN_CALLS {
+                    return Err(WireError::Order("open calls"));
                 }
-                if self.cancel.is_some() {
+                if self.phase != Phase::Running {
                     self.next_call += 1;
                     return Ok(());
                 }
@@ -317,6 +388,7 @@ impl HostSession {
         match self.calls.get_mut(&call_id) {
             Some(call)
                 if self.phase == Phase::Running
+                    && self.error.is_none()
                     && !call.done
                     && call.state == CallState::NotDispatched =>
             {
@@ -382,18 +454,25 @@ impl HostSession {
         let Some(frame) = frame else {
             return Ok(None);
         };
-        self.tx_seq += 1;
         self.bridge_bytes += 4 + frame.len();
         if self.bridge_bytes > limits::MAX_BRIDGE {
-            self.violate(WireError::Limit("bridge bytes"));
-            return Err(WireError::Limit("bridge bytes"));
+            // Tool output, not the Worker, filled the bridge: the run fails but stays open for its Cancel, and the
+            // frame that is not sent takes no number.
+            let error = WireError::Limit("bridge bytes");
+            let body = self.error_of(error);
+            self.error.get_or_insert(body);
+            return Err(error);
         }
+        self.tx_seq += 1;
         Ok(Some(frame))
     }
 
     /// 실행 전체 취소. 전송된 활성 호출은 cancel_requested가 된다.
+    /// Also for a run the core stopped on its own, while the Worker has not answered it.
     pub fn cancel(&mut self, reason: CancelReason) -> Result<Vec<u8>, WireError> {
-        if self.phase != Phase::Running {
+        let answerable = self.started && !self.terminal && !self.violated;
+        let open = self.reusable.is_none() && self.phase != Phase::Closed;
+        if !answerable || !open || self.cancel_sent {
             return Err(WireError::Order("cancel"));
         }
         let frame = self.encode_next(Message::Cancel { reason })?;
@@ -403,8 +482,9 @@ impl HostSession {
                 call.state = CallState::CancelRequested;
             }
         }
-        self.cancel = Some(reason);
-        self.phase = Phase::Stopping;
+        self.cancel_sent = true;
+        // An earlier cause still decides the status.
+        self.stopped(reason);
         Ok(frame)
     }
 
@@ -478,7 +558,19 @@ impl HostSession {
             (Some(_), error, _) => (RunStatus::Cancelled, error, None),
             (None, Some(error), _) if self.rejected => (RunStatus::Rejected, Some(error), None),
             (None, Some(error), _) => (RunStatus::Failed, Some(error), None),
-            (None, None, Some(output)) if cleanup == Cleanup::Verified => {
+            // Without `Closed` nothing says that the script's Runtime was closed.
+            (None, None, Some(_)) if self.reusable.is_none() => (
+                RunStatus::Failed,
+                Some(host_error(
+                    ErrorCode::WorkerTerminated,
+                    stage,
+                    "channel closed before Closed",
+                )),
+                None,
+            ),
+            (None, None, Some(output))
+                if matches!(cleanup, Cleanup::Verified | Cleanup::Deferred) =>
+            {
                 (RunStatus::Completed, None, Some(output))
             }
             (None, None, Some(_)) => (
@@ -565,7 +657,7 @@ mod tests {
             tool_id: "read".into(),
             arguments: Json::Object(vec![]),
         };
-        s.receive(envelope(1, call)).unwrap();
+        s.receive(envelope(0, call)).unwrap();
         s
     }
 

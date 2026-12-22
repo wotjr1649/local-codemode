@@ -1,0 +1,250 @@
+{
+  "name": "active-timeout-bounds",
+  "purpose": "timeout_seconds 0 and 3601 (forged for the core) are refused per run with no started; 1 and 3600 are taken.",
+  "phase": "active",
+  "allow": [
+    "echo"
+  ],
+  "host": [
+    {
+      "code": "await tools.call(\"synth\", \"echo\", { message: \"synthetic\" });\n"
+    },
+    {
+      "code": "await tools.call(\"synth\", \"echo\", { message: \"synthetic\" });\n",
+      "timeout_seconds": 1
+    },
+    {
+      "code": "await tools.call(\"synth\", \"echo\", { message: \"synthetic\" });\n",
+      "timeout_seconds": 3600
+    },
+    {
+      "code": "await tools.call(\"synth\", \"echo\", { message: \"synthetic\" });\n"
+    }
+  ],
+  "frames": [
+    {
+      "from": "core",
+      "json": {
+        "type": "hello",
+        "relay_version": 3,
+        "ipc_version": 3
+      },
+      "gateway": "accept"
+    },
+    {
+      "from": "gateway",
+      "json": {
+        "type": "open",
+        "relay_version": 3,
+        "announced": [
+          {
+            "server_id": "synth",
+            "tool_id": "echo"
+          },
+          {
+            "server_id": "__codemode__",
+            "tool_id": "search_tools"
+          },
+          {
+            "server_id": "__codemode__",
+            "tool_id": "get_tool_definition"
+          }
+        ]
+      },
+      "core": "accept"
+    },
+    {
+      "from": "core",
+      "json": {
+        "type": "ready"
+      },
+      "gateway": "accept"
+    },
+    {
+      "from": "gateway",
+      "json": {
+        "type": "run",
+        "run": 0,
+        "code": "await tools.call(\"synth\", \"echo\", { message: \"synthetic\" });\n",
+        "timeout_seconds": 0
+      },
+      "core": "rejected:InvalidRequest",
+      "gateway_side": "replaced",
+      "written": {
+        "type": "run",
+        "run": 0,
+        "code": "await tools.call(\"synth\", \"echo\", { message: \"synthetic\" });\n",
+        "timeout_seconds": 120
+      }
+    },
+    {
+      "from": "core",
+      "json": {
+        "type": "result",
+        "run": 0,
+        "execution": {
+          "run_id": "11111111111111111111111111111111",
+          "status": "rejected",
+          "output": null,
+          "error": {
+            "code": "InvalidRequest",
+            "stage": "Validated",
+            "message": "timeout_seconds is not 1 to 3600"
+          },
+          "cleanup": "deferred",
+          "calls": []
+        }
+      },
+      "gateway": "accept"
+    },
+    {
+      "from": "gateway",
+      "json": {
+        "type": "run",
+        "run": 1,
+        "code": "await tools.call(\"synth\", \"echo\", { message: \"synthetic\" });\n",
+        "timeout_seconds": 1
+      },
+      "core": "accept"
+    },
+    {
+      "from": "core",
+      "json": {
+        "type": "started",
+        "run": 1
+      },
+      "gateway": "accept"
+    },
+    {
+      "from": "gateway",
+      "json": {
+        "type": "run",
+        "run": 2,
+        "code": "await tools.call(\"synth\", \"echo\", { message: \"synthetic\" });\n",
+        "timeout_seconds": 3600
+      },
+      "core": "accept"
+    },
+    {
+      "from": "core",
+      "json": {
+        "type": "started",
+        "run": 2
+      },
+      "gateway": "accept"
+    },
+    {
+      "from": "gateway",
+      "json": {
+        "type": "run",
+        "run": 3,
+        "code": "await tools.call(\"synth\", \"echo\", { message: \"synthetic\" });\n",
+        "timeout_seconds": 3601
+      },
+      "core": "rejected:InvalidRequest",
+      "gateway_side": "replaced",
+      "written": {
+        "type": "run",
+        "run": 3,
+        "code": "await tools.call(\"synth\", \"echo\", { message: \"synthetic\" });\n",
+        "timeout_seconds": 120
+      }
+    },
+    {
+      "from": "core",
+      "json": {
+        "type": "result",
+        "run": 3,
+        "execution": {
+          "run_id": "44444444444444444444444444444444",
+          "status": "rejected",
+          "output": null,
+          "error": {
+            "code": "InvalidRequest",
+            "stage": "Validated",
+            "message": "timeout_seconds is not 1 to 3600"
+          },
+          "cleanup": "deferred",
+          "calls": []
+        }
+      },
+      "gateway": "accept"
+    },
+    {
+      "from": "core",
+      "json": {
+        "type": "result",
+        "run": 1,
+        "execution": {
+          "run_id": "22222222222222222222222222222222",
+          "status": "completed",
+          "output": {
+            "value": 1,
+            "content": []
+          },
+          "error": null,
+          "cleanup": "deferred",
+          "calls": []
+        }
+      },
+      "gateway": "accept"
+    },
+    {
+      "from": "core",
+      "json": {
+        "type": "result",
+        "run": 2,
+        "execution": {
+          "run_id": "33333333333333333333333333333333",
+          "status": "completed",
+          "output": {
+            "value": 2,
+            "content": []
+          },
+          "error": null,
+          "cleanup": "deferred",
+          "calls": []
+        }
+      },
+      "gateway": "accept"
+    },
+    {
+      "from": "gateway",
+      "json": {
+        "type": "stop",
+        "reason": "shutdown"
+      },
+      "core": "accept"
+    },
+    {
+      "from": "core",
+      "json": {
+        "type": "ended",
+        "cleanup": "verified",
+        "error": null
+      },
+      "gateway": "accept"
+    }
+  ],
+  "expected": {
+    "runs": [
+      {
+        "host_error": "InvalidRequest",
+        "run": true
+      },
+      {
+        "host_error": null,
+        "run": true
+      },
+      {
+        "host_error": null,
+        "run": true
+      },
+      {
+        "host_error": "InvalidRequest",
+        "run": true
+      }
+    ],
+    "terminated": false
+  }
+}

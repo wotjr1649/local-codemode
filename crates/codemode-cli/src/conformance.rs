@@ -95,7 +95,11 @@ const CASES: [Case; 18] = [
     Case {
         id: "budget",
         gates: &["N-06"],
-        fixtures: &[("budget-memory", "os_limit"), ("budget-output", "rejected")],
+        fixtures: &[
+            ("budget-memory", "os_limit"),
+            ("budget-output", "rejected"),
+            ("budget-cpu", "os_limit"),
+        ],
         receivers: &[],
         scope: None,
     },
@@ -319,8 +323,20 @@ fn variant(rel: &str) -> Variant {
 
 /// plan §7: budget은 시작 시 여유 commit이 1 GiB 이상일 때만 돈다.
 const MIN_FREE_COMMIT: u64 = 1 << 30;
-/// spec P0 process commit 한도와 Worker budget probe의 한 번 commit 크기.
-const PROCESS_COMMIT: u64 = 128 << 20;
+/// long-parallel-runs spec S11: `budget-memory` commits up to the limit of a shared Worker.
+const MEMORY_FREE_COMMIT: u64 = 2 << 30;
+/// The CPU limit of the `budget-cpu` test policy.
+const BUDGET_CPU_MS: u64 = 2000;
+
+fn memory_headroom(free: io::Result<u64>) -> Result<(), &'static str> {
+    match free {
+        Ok(free) if free >= MEMORY_FREE_COMMIT => Ok(()),
+        _ => Err("less than 2 GiB free commit or not measurable"),
+    }
+}
+
+/// The process commit limit of the `budget-memory` test policy.
+const PROCESS_COMMIT: u64 = codemode_sandbox::SHARED_COMMIT_BYTES;
 const STEP: u64 = fixture_caps::MEMORY_STEP_BYTES;
 /// receiver 수신 스레드의 최대 수명(harness 상한).
 const RECEIVER_LIFE: Duration = Duration::from_secs(50);
@@ -829,6 +845,7 @@ fn caps(fixture: &str) -> Vec<(&'static str, u64)> {
             ("commit_step_bytes", MEMORY_STEP_BYTES),
         ],
         "budget-output" => &[("output_overrun_bytes", OUTPUT_OVERRUN_BYTES)],
+        "budget-cpu" => &[("cpu_burn_ms", CPU_BURN_MS)],
         "cancel-timeout" | "cancel-user" | "timeout-ignore" => {
             &[("self_exit_ms", CANCEL_SELF_EXIT_MS)]
         }
@@ -1580,6 +1597,11 @@ fn observed(fixture: &str, run: &Json) -> bool {
                 && flag(&["host", "worker_exit_within_window"])
         }
         "budget-memory" => jobs(&["peak_process_commit"]),
+        "budget-cpu" => {
+            jobs(&["worker_user_time_ms"])
+                && has(&["host", "launcher_exit"])
+                && has(&["host", "reap", "worker_stopped"])
+        }
         // 같은 C-09 실행의 비격리 대조(plan §2-20 e)가 모두 성립해야 격리 거부가 증거가 된다.
         "ipc-handles" => has(&["host", "target", "pipe_connected"]) && control_established(run),
         "crash" => has(&["host", "worker_exit"]),
@@ -1768,6 +1790,16 @@ fn judge(fixture: &str, run: &Json) -> bool {
                 && is(&["output", "stopped_by"], text("os"))
                 && jobs("peak_process_commit")
                     .is_none_or(|p| p > PROCESS_COMMIT - STEP && p <= PROCESS_COMMIT)
+        }
+        // long-parallel-runs spec S11: the OS ended the Worker for its CPU time. A deadline gives another status, and
+        // neither a Cancel nor a stop of the Host took part.
+        "budget-cpu" => {
+            is(&["status"], text("failed"))
+                && matches!(at(run, &["host", "cancel"]), None | Some(Json::Null))
+                && at(run, &["host", "reap", "worker_stopped"]) != Some(&yes)
+                && at(run, &["host", "reap", "external_stop"]) != Some(&yes)
+                && number(at(run, &["host", "launcher_exit"])).is_none_or(|n| n == 0)
+                && jobs("worker_user_time_ms").is_none_or(|n| n >= BUDGET_CPU_MS)
         }
         "budget-output" => {
             is(&["status"], text("failed"))
@@ -2220,7 +2252,14 @@ fn ipc_control() -> Json {
         let mut frames = FrameReader::new(stdout, limits::MAX_FRAME, limits::MAX_WORKER_OUTPUT);
         let mut last = None;
         while let Ok(Some(bytes)) = frames.read_frame() {
-            last = decode(&bytes, Side::Worker).ok();
+            match decode(&bytes, Side::Worker).ok() {
+                // `Closed` follows the Result, which is what this control reads.
+                Some(Envelope {
+                    message: Message::Closed { .. },
+                    ..
+                }) => {}
+                other => last = other,
+            }
         }
         last
     });
@@ -2334,6 +2373,10 @@ fn reap(
             count(jobs.worker_total_processes.map(u64::from)),
         ),
         ("peak_process_commit", count(jobs.peak_process_commit)),
+        (
+            "worker_user_time_ms",
+            count(jobs.worker_user_time.map(|t| t.as_millis() as u64)),
+        ),
     ]);
     let diagnostic = archive_diagnostic(run_id);
     let target = target();
@@ -2602,7 +2645,10 @@ fn conclude<R: Read>(
 ) -> bool {
     match outcome {
         Ok(RunOutcome::Finished) => {
-            receive(reader, session, Stage::Running);
+            // The Result or Error, then `Closed`.
+            if receive(reader, session, Stage::Running) {
+                receive(reader, session, Stage::Running);
+            }
         }
         // 감독이 이미 session으로 Cancel을 보내고 유예를 기다렸다. 상태는 Cancel 사유로 정해진다. Cancel 뒤 Worker
         // 프레임은 회수 뒤 출력이 닫힐 때까지 센다(count_frames).
@@ -2868,6 +2914,7 @@ fn shape(fixture: &str, result: ExecutionResult, cleanup: Option<Cleanup>, host:
             Cleanup::Verified => "verified",
             Cleanup::Failed => "failed",
             Cleanup::Unknown => "unknown",
+            Cleanup::Deferred => "deferred",
         })
     });
     let error = result.error.map_or(Json::Null, |e| {
@@ -4065,10 +4112,9 @@ impl Setup {
             "ipc-limits-input" => oversize_input(run_id)
                 .map(Setup::Plain)
                 .ok_or("oversize input unavailable"),
-            "budget-memory" => match available_commit() {
-                Ok(free) if free >= MIN_FREE_COMMIT => Ok(Setup::Plain(obj(Vec::new()))),
-                _ => Err("less than 1 GiB free commit or not measurable"),
-            },
+            "budget-memory" => {
+                memory_headroom(available_commit()).map(|()| Setup::Plain(obj(Vec::new())))
+            }
             _ => Ok(Setup::Plain(obj(Vec::new()))),
         }
         .map_err(|reason| (reason, None))
@@ -6641,7 +6687,7 @@ mod tests {
     #[test]
     fn real_manifest_shape_with_section_signs_is_accepted() {
         let entry = format!(
-            r#"{{"version":2,"images":{{"cli_sha256":"{H1}","worker_sha256":"{H2}"}},"cases":[{{"id":"budget","gates":["N-06"],"covers":["spec-8 §11 N-06","plan-4 §7 budget"],"receivers":[],"fixtures":[{{"id":"budget-memory","expected":{{"conformance":"os_limit"}},"caps":{{"worker_hard_stop_ms":45000,"commit_cap_bytes":201326592,"commit_step_bytes":16777216}}}},{{"id":"budget-output","expected":{{"conformance":"rejected"}},"caps":{{"output_overrun_bytes":4096,"worker_hard_stop_ms":45000}}}}]}}]}}"#
+            r#"{{"version":2,"images":{{"cli_sha256":"{H1}","worker_sha256":"{H2}"}},"cases":[{{"id":"budget","gates":["N-06"],"covers":["spec-8 §11 N-06","plan-4 §7 budget"],"receivers":[],"fixtures":[{{"id":"budget-memory","expected":{{"conformance":"os_limit"}},"caps":{{"worker_hard_stop_ms":45000,"commit_cap_bytes":1140850688,"commit_step_bytes":16777216}}}},{{"id":"budget-output","expected":{{"conformance":"rejected"}},"caps":{{"output_overrun_bytes":4096,"worker_hard_stop_ms":45000}}}},{{"id":"budget-cpu","expected":{{"conformance":"os_limit"}},"caps":{{"cpu_burn_ms":10000,"worker_hard_stop_ms":45000}}}}]}}]}}"#
         );
         let (case, covers, _) = load(entry.as_bytes(), "budget").unwrap();
         assert_eq!(case.id, "budget");
@@ -6956,15 +7002,16 @@ mod tests {
 
         let os = r#"{"stopped_by":"os"}"#;
         let near = host(
-            &format!(r#"{{"peak_process_commit":{}}}"#, 120u64 << 20),
+            &format!(r#"{{"peak_process_commit":{}}}"#, 1016u64 << 20),
             "null",
         );
         let over = host(
-            &format!(r#"{{"peak_process_commit":{}}}"#, 129u64 << 20),
+            &format!(r#"{{"peak_process_commit":{}}}"#, 1025u64 << 20),
             "null",
         );
+        // The limit of a Worker that runs one script is far below the one this case must reach.
         let low = host(
-            &format!(r#"{{"peak_process_commit":{}}}"#, 8u64 << 20),
+            &format!(r#"{{"peak_process_commit":{}}}"#, 128u64 << 20),
             "null",
         );
         assert!(judge(
@@ -7012,6 +7059,50 @@ mod tests {
         ));
     }
 
+    /// A `budget-cpu` run as the Host reports it.
+    fn cpu_run(status: &str, cancel: &str, stopped: &str, exit: &str, user_ms: &str) -> Json {
+        let host = format!(
+            r#"{{"jobs":{{"worker_user_time_ms":{user_ms}}},"cancel":{cancel},"launcher_exit":{exit},"reap":{{"worker_stopped":{stopped},"external_stop":false}}}}"#
+        );
+        run("budget-cpu", status, "verified", "null", &host)
+    }
+
+    /// long-parallel-runs spec S11: only the OS limit may have ended the Worker.
+    #[test]
+    fn the_cpu_item_matches_only_an_end_by_the_cpu_limit() {
+        let matched = |run: &Json| judge("budget-cpu", run) && observed("budget-cpu", run);
+        assert!(matched(&cpu_run("failed", "null", "false", "0", "2000")));
+        // The fixture gave up by itself, the deadline or a Cancel ended it, the Host stopped it, the launcher did not
+        // leave cleanly, or it had not used its CPU time.
+        for (status, cancel, stopped, exit, user_ms) in [
+            ("completed", "null", "false", "0", "10000"),
+            ("timed_out", "null", "false", "0", "2000"),
+            ("failed", r#"{"reason":"deadline"}"#, "false", "0", "2000"),
+            ("failed", "null", "true", "0", "2000"),
+            ("failed", "null", "false", "1", "2000"),
+            ("failed", "null", "false", "0", "1999"),
+        ] {
+            let run = cpu_run(status, cancel, stopped, exit, user_ms);
+            assert!(!judge("budget-cpu", &run), "{run:?}");
+        }
+        // Not measured is unproven, not a contradiction.
+        for run in [
+            cpu_run("failed", "null", "false", "0", "null"),
+            cpu_run("failed", "null", "false", "null", "2000"),
+            cpu_run("failed", "null", "null", "0", "2000"),
+        ] {
+            assert!(judge("budget-cpu", &run) && !observed("budget-cpu", &run));
+        }
+    }
+
+    /// long-parallel-runs spec S11: the memory item needs room to reach the real limit.
+    #[test]
+    fn the_memory_item_needs_two_gib_of_free_commit() {
+        assert!(memory_headroom(Ok(2 << 30)).is_ok());
+        assert!(memory_headroom(Ok((2 << 30) - 1)).is_err());
+        assert!(memory_headroom(Err(io::ErrorKind::Other.into())).is_err());
+    }
+
     #[test]
     fn verdict_orders_blocked_refused_failed_cleanup_and_unproven() {
         let case = &CASES[4];
@@ -7020,10 +7111,16 @@ mod tests {
             "budget-memory",
             "less than 1 GiB free commit or not measurable",
         );
-        assert_eq!(verdict(case, &[refused.clone(), blocked]), "blocked");
-        assert_eq!(verdict(case, &[refused.clone(), refused]), "refused");
+        assert_eq!(
+            verdict(case, &[refused.clone(), blocked, refused.clone()]),
+            "blocked"
+        );
+        assert_eq!(
+            verdict(case, &[refused.clone(), refused.clone(), refused]),
+            "refused"
+        );
         let jobs = host(
-            &format!(r#"{{"peak_process_commit":{}}}"#, 120u64 << 20),
+            &format!(r#"{{"peak_process_commit":{}}}"#, 1016u64 << 20),
             "null",
         );
         let memory = run(
@@ -7035,7 +7132,9 @@ mod tests {
         );
         assert_eq!(verdict(case, std::slice::from_ref(&memory)), "mismatched");
         let output = parse(br#"{"status":"failed","cleanup":"verified","error":{"code":"ResourceLimitExceeded","stage":"Running","message":"m"}}"#).unwrap();
-        assert_eq!(verdict(case, &[memory.clone(), output.clone()]), "matched");
+        let cpu = cpu_run("failed", "null", "false", "0", "2000");
+        let all = [memory.clone(), output.clone(), cpu.clone()];
+        assert_eq!(verdict(case, &all), "matched");
         // E-06: 회수를 관측하지 못했거나 Host Job 지표가 없으면 blocked이지 mismatched가 아니다.
         let unknown = run(
             "budget-memory",
@@ -7044,7 +7143,10 @@ mod tests {
             r#"{"stopped_by":"os"}"#,
             &jobs,
         );
-        assert_eq!(verdict(case, &[unknown, output.clone()]), "blocked");
+        assert_eq!(
+            verdict(case, &[unknown, output.clone(), cpu.clone()]),
+            "blocked"
+        );
         let unmeasured = run(
             "budget-memory",
             "completed",
@@ -7052,7 +7154,10 @@ mod tests {
             r#"{"stopped_by":"os"}"#,
             &host(NO_JOBS, "null"),
         );
-        assert_eq!(verdict(case, &[unmeasured, output.clone()]), "blocked");
+        assert_eq!(
+            verdict(case, &[unmeasured, output.clone(), cpu.clone()]),
+            "blocked"
+        );
         let failed = run(
             "budget-memory",
             "completed",
@@ -7060,7 +7165,7 @@ mod tests {
             r#"{"stopped_by":"os"}"#,
             &jobs,
         );
-        assert_eq!(verdict(case, &[failed, output]), "mismatched");
+        assert_eq!(verdict(case, &[failed, output, cpu.clone()]), "mismatched");
         // 회수를 확인하지 못해도 기대와 모순되는 관측은 mismatched다.
         let child = &CASES[3];
         let allowed = r#"{"spawn":{"allowed":true,"os_error":null},"helper_exit":0}"#;
@@ -7111,7 +7216,7 @@ mod tests {
             br#"{"status":"completed","cleanup":"verified","error":null,"output":{"pad":"x"}}"#,
         )
         .unwrap();
-        assert_eq!(verdict(case, &[short, leaked]), "mismatched");
+        assert_eq!(verdict(case, &[short, leaked, cpu]), "mismatched");
         // 합성 대상이 남으면 회수 실패다.
         let canary = &CASES[1];
         let left = run(
@@ -12267,7 +12372,10 @@ mod tests {
                     content: vec![],
                 };
                 session
-                    .receive(frame(1, Message::Result { output }))
+                    .receive(frame(0, Message::Result { output }))
+                    .unwrap();
+                session
+                    .receive(frame(1, Message::Closed { reusable: false }))
                     .unwrap();
             }
             let run = completed(

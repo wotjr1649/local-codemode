@@ -1,7 +1,8 @@
 //! m2-run-code AC-3, AC-13 and p2-core-install K7: the Gateway executable, the Release core and the Release Worker in
 //! one test root (R2 layouts), with synthetic settings. Ignored: run only on the owner's instruction, one test at a
 //! time with --exact; it starts the real core, which admits valid code and runs it in a Worker, refuses every run while a
-//! blocking run lock exists and releases an ended lock whose run directory is absent.
+//! blocking run lock exists and releases an ended lock whose run directory is absent. Build both workspaces' Release
+//! first. Only the refusal needs no MXC.
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -10,7 +11,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use codemode_gateway::run::{CORE_EXE, core_path};
+use codemode_gateway::run::{CORE_EXE, PRERUN_END, core_path};
 use codemode_gateway::start::HINT_VAR;
 use serde_json::{Value, json};
 
@@ -23,6 +24,8 @@ use install::Install;
 
 const RUN: &str = "0123456789abcdef0123456789abcdef";
 const WORKER_EXE: &str = "codemode-worker.exe";
+/// The session's end bound (long-parallel-runs S6) plus a margin.
+const CLOSE: Duration = PRERUN_END.saturating_add(Duration::from_secs(5));
 
 fn repo_root() -> PathBuf {
     let root = std::fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")).unwrap();
@@ -102,7 +105,7 @@ impl Gw {
         id
     }
 
-    /// The result of one run, within the 26 s backstop plus a margin.
+    /// The result of one quick run, within a bound it never reaches.
     fn run(&mut self, code: &str) -> Value {
         let id = self.start_run(code);
         let r = self.recv(Duration::from_secs(31));
@@ -116,6 +119,18 @@ impl Gw {
         let until = Instant::now() + wait;
         while self.child.try_wait().unwrap().is_none() {
             assert!(Instant::now() < until, "the Gateway did not exit in time");
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+/// A panic too ends the session and waits for the Gateway: a test process that ended first would kill it, its core and
+/// its Worker in the middle of their cleanup.
+impl Drop for Gw {
+    fn drop(&mut self) {
+        self.stdin = None;
+        let until = Instant::now() + CLOSE;
+        while matches!(self.child.try_wait(), Ok(None)) && Instant::now() < until {
             thread::sleep(Duration::from_millis(50));
         }
     }
@@ -140,7 +155,7 @@ fn built(name: &str) -> PathBuf {
 fn test_root(case: &str) -> (Install, PathBuf) {
     let install = Install::new(case);
     let settings = json!({"version": 3, "hosts": {"claude-code": {"mode": "G"}}, "record": false,
-        "servers": {"synth": {"transport": "stdio", "command": install.synth(), "allow": ["echo"]}}});
+        "servers": {"synth": {"transport": "stdio", "command": install.synth(), "allow": ["echo", "slow"]}}});
     install.write_settings(settings.to_string());
     let core = core_path(&install.bin);
     std::fs::copy(built(CORE_EXE), &core).unwrap();
@@ -162,7 +177,7 @@ fn plant_ended_lock(install: &Install) -> PathBuf {
 
 /// AC-3: hello and run between the executables; any code is admitted and `1+1` completes with value 2.
 #[test]
-#[ignore = "starts the real core executable; owner instruction only (m2-run-code AC-3)"]
+#[ignore = "starts the real core and Worker (MXC); owner instruction only (m2-run-code AC-3)"]
 fn handshake_between_executables() {
     let (root, gateway) = test_root("relay-exe-handshake");
     let mut gw = Gw::start(&gateway);
@@ -171,18 +186,48 @@ fn handshake_between_executables() {
     let run = &codemode(&r)["run"];
     assert_eq!(
         (&run["status"], &run["cleanup"]),
-        (&json!("completed"), &json!("verified"))
+        (&json!("completed"), &json!("deferred"))
     );
     assert_eq!(r["structuredContent"]["value"], json!(2));
     assert_eq!(run["calls"], json!([]));
-    gw.close(Duration::from_secs(5));
+    gw.close(CLOSE);
+    drop(root);
+}
+
+/// long-parallel-runs join: two scripts at once on one Gateway, whose calls wait for each other and are answered
+/// newest first; each gets back its own token.
+#[test]
+#[ignore = "starts the real core and Worker (MXC); owner instruction only (long-parallel-runs join)"]
+fn two_crossed_scripts_get_their_own_replies() {
+    let (root, gateway) = test_root("relay-exe-crossed");
+    let mut gw = Gw::start(&gateway);
+    let code = |token: u32| {
+        format!(
+            r#"const met = await tools.call("synth", "slow", {{ meet: 2, ms: 10000 }});
+const echoed = await tools.call("synth", "echo", {{ token: {token} }});
+({{ met: met.isError !== true, token: echoed.structuredContent.token }});"#
+        )
+    };
+    let mut open = vec![(gw.start_run(&code(1)), 1), (gw.start_run(&code(2)), 2)];
+    while !open.is_empty() {
+        let r = gw.recv(Duration::from_secs(60));
+        let at = open.iter().position(|(id, _)| r["id"] == json!(id));
+        let (_, token) = open.remove(at.expect("a response of one of the two runs"));
+        assert!(r["result"].get("isError").is_none(), "{r}");
+        assert_eq!(
+            r["result"]["structuredContent"]["value"],
+            json!({"met": true, "token": token}),
+            "{r}"
+        );
+    }
+    gw.close(CLOSE);
     drop(root);
 }
 
 /// K7: a planted relay run lock whose owner has ended and whose `<root>\runs\<RUN_ID>` directory is absent is released
-/// at the next run: the run completes with cleanup `verified` and no lock name is left.
+/// at the next run: the run completes and, after the session's end, no lock name is left.
 #[test]
-#[ignore = "starts the real core and Worker; owner instruction only (p2-core-install K7)"]
+#[ignore = "starts the real core and Worker (MXC); owner instruction only (p2-core-install K7)"]
 fn ended_lock_without_run_dir_is_released() {
     let (root, gateway) = test_root("relay-exe-lock-free");
     let lock = plant_ended_lock(&root);
@@ -192,10 +237,10 @@ fn ended_lock_without_run_dir_is_released() {
     let run = &codemode(&r)["run"];
     assert_eq!(
         (&run["status"], &run["cleanup"]),
-        (&json!("completed"), &json!("verified")),
+        (&json!("completed"), &json!("deferred")),
         "{r}"
     );
-    gw.close(Duration::from_secs(5));
+    gw.close(CLOSE);
     assert!(
         !lock.exists(),
         "the ended lock without a directory is released"
@@ -212,7 +257,7 @@ fn ended_lock_without_run_dir_is_released() {
 /// Gateway `run_code` and `codemode run-code` refuse with CleanupFailed before any probe. The directory holds a file
 /// besides a deny list, so the start's orphan cleanup keeps it.
 #[test]
-#[ignore = "starts the real core executable; owner instruction only (p2-core-install K7, m2-run-code AC-13)"]
+#[ignore = "starts the real core executable, no Worker or MXC; owner instruction only (p2-core-install K7, m2-run-code AC-13)"]
 fn ended_lock_with_run_dir_stays_and_refuses() {
     let (root, gateway) = test_root("relay-exe-lock-stays");
     let lock = plant_ended_lock(&root);
@@ -223,8 +268,9 @@ fn ended_lock_with_run_dir_stays_and_refuses() {
         let mut gw = Gw::start(&gateway);
         let r = gw.run(&fixture("relay", "g-echo"));
         assert_eq!(codemode(&r)["error"], "CleanupFailed", "{r}");
-        assert_eq!(codemode(&r)["run"]["calls"], json!([]));
-        gw.close(Duration::from_secs(5));
+        // The core has no Worker: the run was never sent to it.
+        assert!(codemode(&r)["run"].is_null(), "{r}");
+        gw.close(CLOSE);
     }
     let echo = repo_root().join("crates/codemode-cli/tests/fixtures/run-code/echo.js");
     let out = Command::new(core_path(&root.bin))

@@ -4,7 +4,7 @@ Status: R9 steps 1–5 done: the owner approved these vectors on 2026-12-11 afte
 section 7 records the SHA-256 of each approved file. `tests/generations.rs` verifies that list before reading any vector.
 
 p4-server-registry: the owner approved the new hashes of the 30 files that change changed (the 18 listed at the head of
-section 7 and the 12 listed at the head of the relay hash table in section 8) on 2026-12-19 after two independent reviews.
+section 7 and 12 relay version 2 vectors, since removed) on 2026-12-19 after two independent reviews.
 The 2026-12-11 approval covers the unchanged files and the earlier hashes of the changed files in Git history.
 
 Every expected value comes from the approved spec (`docs/changes/archive/m2-synthetic-gateway/spec.md`, R3–R9), the pinned
@@ -197,7 +197,7 @@ about it.
 Owner decisions of 2026-12-11 (vector review F1, F3, F5 and every recommendation of its section 5 table). These were
 values the spec left open; they are now fixed for these vectors.
 
-1. Gateway identity: `{"name": "codemode-gateway", "version": "0.3.1"}` (the package version; a version bump changes
+1. Gateway identity: `{"name": "codemode-gateway", "version": "0.4.0"}` (the package version; a version bump changes
    every vector that carries an `initialize` or discover result); no `instructions`; for 2026-07-28 it sits in
    `_meta["io.modelcontextprotocol/serverInfo"]` of the discover result.
 2. Discover result: `supportedVersions` newest first, `["2026-07-28", "2025-11-25"]`; `ttlMs: 0`, `cacheScope: "private"`.
@@ -283,6 +283,21 @@ No open disagreement is recorded. These vectors were not run against the impleme
 
 ## 7. Approved vector hashes
 
+Approved by the owner on 2026-12-23 (chat), long-parallel-runs: the new hashes of every vector it changed, here and in
+the next paragraph, and of the vectors where only the version became 0.4.0. The three
+vectors that carry the G tool list get the new `run_code` description and the optional `timeout_seconds` member of its
+input schema (`docs/changes/long-parallel-runs`, spec S6 and S10); the next paragraph lists their other changes. Their
+new hashes are in the table below:
+`2025-11-25/g-discovery.json`, `2025-11-25/g-no-servers.json` and `2026-07-28/g-list-downstream-error.json`.
+
+Also changed by long-parallel-runs, G3, and approved with them. Relay version 3 (spec S7): the scripted cores write
+`ready` and `run` numbers, read `open`, send `cleanup` `deferred` and serve several runs, and the expected results say
+`deferred`; a run whose core ends without a result is a `failed` run with its calls (spec S6). That is: the four `g-run-code` vectors, `g-discovery` and `g-no-servers`. Admission classes (spec S4): where a case
+relied on one active request, each request now waits for the response before it (`g-list-downstream-error`,
+`g-display-and-closed`, `h-unexpressible-and-null`, `h-legacy-scripted-peer`, `h-child-job-membership`,
+`h-scripted-replies`), and `h-admission-and-cancel` holds three of the four H places with three more slow calls. The
+new hashes of the 13 changed files are in the table below.
+
 Changed by server-scale (owner approval pending; this paragraph is replaced by the approval record): H sessions declare
 `tools.listChanged: true`; a search and an H list read the catalog and send nothing, the collection sweep at serve start
 is not counted and its link is stopped after its step, so a later use starts synth again; in-code searches have no
@@ -331,102 +346,29 @@ SHA-256 of each file's exact bytes (the folder is stored with `-text` in `.gitat
 
 | Vector | SHA-256 |
 |---|---|
-| `2025-11-25/g-discovery.json` | `ca5d3b56996914e0ccb3d247d9a8b0e605466f274254c97491ea6bfbb700c663` |
-| `2025-11-25/g-display-and-closed.json` | `db4f2d360f989552ab0ef2ba3c38d3c96538789f0cbccf8d0de81e8d29a05b4a` |
-| `2025-11-25/g-no-servers.json` | `216c89ba0935c21d4efd1a3df0df41992550939cd1d2de58eddb86c19ba448dc` |
-| `2025-11-25/g-run-code-legacy-synth.json` | `8d583ed61601fce684afcaecbd425c1ebc47c30069157f40fff62ec742b35302` |
-| `2025-11-25/g-run-code.json` | `13e038a85e4a2b34450f66b2c99baf5cc20cec64abcdba3672668ca8ea64a764` |
-| `2025-11-25/h-deadline-and-list-changed.json` | `9b725d57ba6042ea0cdaf47f30a1c0f55f30809e27d052849374ddaa7d92c0a0` |
-| `2025-11-25/h-legacy-synth.json` | `d90f49871c5ad0ad19d179565381212dfb8dda928cd66f72b2e81ebeaf7c0144` |
-| `2025-11-25/h-modern-synth.json` | `21910afa57a2ccaba19b93dba03c8a5e9b87cb7bfb8cc5c22bc0d419f4af4c81` |
-| `2025-11-25/h-unexpressible-and-null.json` | `671f934d0944124c62cf52e2d9cf3de61d0c337cc0f2090013530b87233fa371` |
-| `2025-11-25/initialize-identity-mismatch.json` | `71334d3dc474db80a97207bf92fd58162db076b041903f557b41e241291e022c` |
+| `2025-11-25/g-discovery.json` | `6bf5ce9a817b762885644f49b5fd3b54bc6bed76a420da5a3e3a1751c1ff8ba2` |
+| `2025-11-25/g-display-and-closed.json` | `68a8bd0a03667f61ef6d29a4db3ad5c997d01c5519f720dfad57cbbb0db0a9de` |
+| `2025-11-25/g-no-servers.json` | `dfb46b2d180589392dd5f6a81c300787143a90bf9c4f9807cbcf087ef0f0b77c` |
+| `2025-11-25/g-run-code-legacy-synth.json` | `b02f000585abbe3fcc17406c451e580dabc65b9f4ac869a25f95da768397d511` |
+| `2025-11-25/g-run-code.json` | `995e8074009d409ab4dbf4f20fcf642c4d51114b7a5b2c544ced3a706af1573e` |
+| `2025-11-25/h-deadline-and-list-changed.json` | `ad40f7f555870479e9b63a0785f00b67df826b5a043b3c37149a9789523ce8fc` |
+| `2025-11-25/h-legacy-synth.json` | `1b557ffa202c295b13f045210da38e668fb5f9b733eebc13804e890ef5686fd5` |
+| `2025-11-25/h-modern-synth.json` | `bdcdc9b66d66c9fc6bdf24bf10047e2bba07285e9ba66e77828666d45b839d96` |
+| `2025-11-25/h-unexpressible-and-null.json` | `0b4c63a6711224b2ec876f9d1857c8a9133756ef30f210b6aabe8f65050fb7e5` |
+| `2025-11-25/initialize-identity-mismatch.json` | `a145cb6793a80a195ef4df321594411397a4235f4dd7273ee3bdcfac6d266cf6` |
 | `2025-11-25/initialize-identity-missing.json` | `0c917b86e1dc35cf5162905e286751f506c5792c1f8606ecfb5d9f4097bb95be` |
-| `2025-11-25/initialize-proposes-2026.json` | `ab9ea49eaf3ae88dd4e029d27c9f835c2610b24ec8970c94005b5558c8a6dcd2` |
-| `2025-11-25/initialize-third-revision.json` | `dcf1894e8d90d62278615384dc30a8dff2d3bb1b5fb295d563d879430a1d6e81` |
-| `2026-07-28/g-list-downstream-error.json` | `7443a7b7b87cade74886a80fb597f817fa0322bbafd254ab55e7c2f20c4a46a0` |
-| `2026-07-28/g-run-code-legacy-synth.json` | `15f4b783017c428a74c353c113116759d3a2e79a1e98fd52ce8392851f6c6b14` |
-| `2026-07-28/g-run-code.json` | `fc5d69cfd3619bb1188fab1b6e43f18ef2f07e8f5f9943aad2a837c7d13c97df` |
-| `2026-07-28/h-admission-and-cancel.json` | `a8156282baf098b0d5e8a287fc2ace0d4bb495b54459f3ef6a29f3b3f4234cce` |
-| `2026-07-28/h-child-job-membership.json` | `b16c8072ca98662001b703897ff662021da342f38ff75770ecc5712acd5fd87f` |
+| `2025-11-25/initialize-proposes-2026.json` | `d13166c63ad615347a291431a5fca0da7c0c650c16bf24431ff7fbc76e7a08cc` |
+| `2025-11-25/initialize-third-revision.json` | `447189177ddae2972200a65748fce624ab43f3dcdcf885ddbba8c0ea79af5e9d` |
+| `2026-07-28/g-list-downstream-error.json` | `771feb83b7b1fc7bc42313a16c9f4f9e90fab9b224514fbd7708962fb7e69b5e` |
+| `2026-07-28/g-run-code-legacy-synth.json` | `3ce8d59fbbdb63539d8cb278a01ffb74d546d87d318b03193d57a71195386aba` |
+| `2026-07-28/g-run-code.json` | `22a4c65998a155f1911b2c259a43a2155ad86c8910b2ceaa34f00719f96f11e6` |
+| `2026-07-28/h-admission-and-cancel.json` | `912e055c9fc777069069386800c67325b86ac7e603c1bd37ccd7249f950fca91` |
+| `2026-07-28/h-child-job-membership.json` | `235e16be4572d0475bd97bb7cad441c1ce2eaf1eaca9151a9918781194107d4d` |
 | `2026-07-28/h-empty-allow.json` | `61aa32c102f484febba64ebad992dd70352e822d088ecbe3be716a3f5f5a7caa` |
 | `2026-07-28/h-inline-legacy-synth.json` | `de0e5e052f5f613e8ada3deff2d26a1f84f460f3b677b8014f518ce21e6a5b71` |
 | `2026-07-28/h-job-unavailable.json` | `5517b03bdaa8bd3d608d69d602b9411f890a794498b4aedab14a90ec16794fcc` |
-| `2026-07-28/h-legacy-scripted-peer.json` | `fa3f1293746d361234125f1f95f958e4dcadbae565e29554812841e86775ea59` |
+| `2026-07-28/h-legacy-scripted-peer.json` | `f6111793706f6d2fae1408372ae2039f220b49ab06f4873e6952b85225238e1c` |
 | `2026-07-28/h-modern-synth.json` | `5c514e5fbc649a9d21d2c8f6558b9d55c0ddf5dcaba949f49cfccdf070654a53` |
 | `2026-07-28/h-negotiation-third-revision.json` | `e58a4692abb81603eba9da8078ea7383417f3fe5b710f7f4364e1432b893b09e` |
-| `2026-07-28/h-scripted-replies.json` | `2a72f272eb7518cceaf5f552eb99522277e83e5726ccc6e3736982966a495703` |
-| `2026-07-28/lifecycle-discover.json` | `7eed8cd8eaac1d6b24018853654eb208c7920a7d4211edab2d12e11799f74ccc` |
-
-## 8. Relay vectors (m2-run-code R12)
-
-`relay/*.json` hold relay frame sequences between the Gateway and the core (spec R3). `pre-run-*` files cover the
-handshake before `run`; `active-*` files cover `run` and every later frame. The Gateway reads them in
-`tests/relay.rs` through its run driver against a scripted core peer, with the run's log of its verdict on each core
-frame; the core reads the same files through `include_str!` in the `relay.rs` unit tests. `tests/generations.rs`
-skips this folder.
-
-A file is one object: `name` (the file stem), `purpose`, `phase` (`pre-run` or `active`), `allow` (synth tool
-IDs of the one G server entry), `host` (the `run_code` arguments), `frames` and `expected`.
-
-Each frame has `from` (`core` or `gateway`) and exactly one body: `json` (a JSON value, written compact; an object
-`{"$repeat": [s, n]}` stands for the string `s` repeated `n` times), `raw` (the body as UTF-8 text) or `declared` (a
-header declaring that many bytes, with no body). A `run` frame from the Gateway also has `run: true`.
-
-- A core frame has `gateway`: the Gateway's verdict, recorded for every core frame the Gateway reads. `accept`;
-  `fault` (pre-run: the Gateway terminates the core and writes no `run`); `violation` (active: the Gateway's next
-  frame is `cancel` `violation`, sent once, and later frames are drained).
-- A Gateway frame has `core`: the core's verdict. `accept`; `violation` (the core's reader records a violation);
-  `rejected:<Code>` (a `run` the core refuses with that error code, with no backend call and no latch). Each `run`
-  frame is judged alone; later Gateway frames are judged in order through one reader, so one direction budget spans
-  them, with each earlier core `tool_call` awaited. A `pre-run` file's core gets no `run` and makes no backend call.
-- An optional `gateway_side` on a Gateway frame says the core side is forged: `replaced` (the Gateway writes the
-  frame in `written` here instead, compared exactly) or `none` (the Gateway never writes it; its reader skips the
-  frame).
-
-`expected` is the Host result: `host_error` (the `codemode.error` code, or `null` for a success),
-`run` (whether `codemode.run` is present), optional `calls` (`codemode.run.calls` exactly: the core's call records
-with the Gateway's ledger, spec R6 and R9) and `terminated` (whether the Gateway terminated the core). After the last
-frame the core peer closes its output and exits.
-
-### Approved relay vector hashes
-
-Approved by the owner on 2026-12-19 (chat): the hashes of these 12 files, changed by p4-server-registry. The 2026-12-11
-approval covers the unchanged files and the earlier hashes of these files in Git history.
-
-- `relay/active-call-outcomes.json`
-- `relay/active-discovery-and-denials.json`
-- `relay/active-gateway-faults.json`
-- `relay/active-invalid-run-content.json`
-- `relay/active-invalid-run-version.json`
-- `relay/active-limit-body.json`
-- `relay/active-order-violation.json`
-- `relay/active-oversize.json`
-- `relay/active-second-call.json`
-- `relay/pre-run-hello-different-version.json`
-- `relay/pre-run-hello-good.json`
-- `relay/pre-run-hello-unknown-field.json`
-
-Approved by the owner on 2026-12-11 (chat) after an independent static review, and for the files above on 2026-12-19.
-SHA-256 of each file's exact bytes, in the core's `include_str!` order. `tests/relay.rs` and the core `include_str!` test fail if
-any relay vector is missing, extra or differs from this list.
-
-| Vector | SHA-256 |
-|---|---|
-| `relay/active-call-outcomes.json` | `51a390f8b9868c5be245217132210097942a8c7143f091ec96e2322c6afbd21b` |
-| `relay/active-discovery-and-denials.json` | `d1d478e3539a58bb4f0496582ce4f7866367cf513067324d6eb15e96dcfcd7c8` |
-| `relay/active-gateway-faults.json` | `f350a91473ca45688127024277e53ab4ebf24b768211bdbf54b255e3c4a89d45` |
-| `relay/active-invalid-run-content.json` | `a1eccb678261087bb6550f13576a5663d5a314b9018bfecb0345a7ceb0c2cb17` |
-| `relay/active-invalid-run-version.json` | `a709373555467b48683a538c72a68899eb5a53157885008d6354c80055a454c5` |
-| `relay/active-limit-body.json` | `d863d484a1ff7aedc8fc15f41835ccf60d1fb3c9fe94bbe26ba3486113c02a5b` |
-| `relay/active-order-violation.json` | `d827b6fa8fc470db720cbe125e89c4c31939dfb009a56c304973dba07e2b4ba3` |
-| `relay/active-oversize.json` | `81b47cf50cc0cc9cbbde0fab088529c663ebaf3a20ef6314526f129d5ce46dc7` |
-| `relay/active-second-call.json` | `9bc2bd81c130e6e2ffe17600f1a02b30735157a80e5921d22fcd1c7977614953` |
-| `relay/pre-run-hello-different-version.json` | `8a2081d2f8c2e81c97b73c822b973c93a59df58722297a663eea7566002eb320` |
-| `relay/pre-run-hello-good.json` | `ee846d463892f4fb2e60fb37477b3a5a14aa319c211f901dcca07b8afb93829c` |
-| `relay/pre-run-hello-malformed.json` | `6cfbab8e23aca5d7544931f0f70c2b197962063ec64da2e5975e8af3f324442b` |
-| `relay/pre-run-hello-missing-version.json` | `c5ab76e626db4cd1b56b7054d010d9f3b6fe7456cd434f1b3a17c1625bc57627` |
-| `relay/pre-run-hello-out-of-order.json` | `734673697a2016b6c24a9e28802a4dc88d23ed076ee1881e92774b2c07f3452e` |
-| `relay/pre-run-hello-oversize.json` | `7e933c159159ca5e7f903d0cb073264bd11fb717f763e8a29e52256665acb792` |
-| `relay/pre-run-hello-unknown-field.json` | `08856e3ae5918bba683fff7b5a7b174736e97366129a0c857fe1d63b4b839fd2` |
-| `relay/pre-run-hello-unknown-version.json` | `8ae5f9de79213bee9877099a00772e4e24ebf2ffb3d0e48e1ab892e4838c4799` |
+| `2026-07-28/h-scripted-replies.json` | `65de4fbc6cecfcacd3ce1f755ac5f0142199baf2b7cd283e99d396a7459c7cfc` |
+| `2026-07-28/lifecycle-discover.json` | `896029f8c11b00f8899b134312adaf3860723745a40a56c124e23bf10560a755` |

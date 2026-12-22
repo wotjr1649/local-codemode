@@ -16,7 +16,7 @@ use codemode_sandbox::windows::{
     WindowsBackend, clean_stale_runs, new_run_id, redact_io, state_root,
 };
 use codemode_sandbox::{
-    Backend, Broker, CleanupReport, IsolatedWorker, Policy, Sandbox, SandboxError,
+    Backend, Broker, CleanupReport, IsolatedWorker, Policy, ProcessRecord, Sandbox, SandboxError,
 };
 
 use crate::broker::{MockBroker, Registration};
@@ -61,17 +61,17 @@ pub(crate) fn admitted(session: &mut HostSession) -> bool {
 }
 
 /// [`admitted`] over the blocking lock names it found; a seam for tests.
-pub(crate) fn admit_on(session: &mut HostSession, latched: Option<Vec<String>>) -> bool {
-    if latched.is_some() {
-        refused(
-            session,
-            ErrorCode::CleanupFailed,
-            Stage::Probed,
-            "cleanup latch present",
-        );
-        return false;
-    }
-    true
+pub(crate) fn admit_on(session: &mut HostSession, found: Option<latch::Refusal>) -> bool {
+    let Some(refusal) = found else {
+        return true;
+    };
+    refused(
+        session,
+        ErrorCode::CleanupFailed,
+        Stage::Probed,
+        refusal.message(),
+    );
+    false
 }
 
 /// execute의 본문. root·잠금 확인·backend는 시험 seam이다(가짜 backend로 검증 실패 때 backend 호출 0회를 센다).
@@ -96,29 +96,28 @@ fn execute_on<B: Backend>(
             return refused(session, ErrorCode::InvalidRequest, Stage::Validated, reason);
         }
     };
-    launch(session, code, Json::Null, broker, admit, backend, &mut ())
+    launch(session, code, Json::Null, broker, admit, backend)
 }
 
-/// The relay-only steps of [`launch`] (m2-run-code spec R3, R10); the defaults are the `run-code` path.
+/// Where `relay` differs from `run-code` up to the spawn (m2-run-code spec R10); the defaults are the `run-code`
+/// path.
 pub(crate) trait Steps {
+    /// The policy this path runs under.
+    fn policy(&self) -> Policy {
+        Policy::P0
+    }
+    /// Where the sandbox writes down the processes it creates; `run-code` keeps no such record.
+    fn recorder(&mut self) -> Option<ProcessRecord> {
+        None
+    }
+    /// The cleanup verdict of a Worker that may have existed: unless Verified, `run-code` keeps the main lock.
+    fn unverified(&mut self, session: &mut HostSession, cleanup: Cleanup) {
+        record_latch(session, cleanup);
+    }
     /// After prepare, right before spawn: false stops there (the step recorded why).
     fn before_spawn(&mut self, _session: &mut HostSession) -> bool {
         true
     }
-    /// After Ready, right before Start: false stops before Start (the step recorded why).
-    fn before_start(&mut self, _session: &mut HostSession) -> bool {
-        true
-    }
-    /// A stop cause recorded before Start: true when the step recorded the outcome itself at stage.
-    fn stopped(&mut self, _session: &mut HostSession, _stage: Stage) -> bool {
-        false
-    }
-    /// A sandbox refusal before Start: true when a stop cause decided the outcome instead.
-    fn refused(&mut self, session: &mut HostSession, error: &SandboxError) -> bool {
-        self.stopped(session, error.stage)
-    }
-    /// After the cleanup verdict and the existing lock rules (`record_latch`, the CTRL_CLOSE close lock).
-    fn settled(&mut self, _cleanup: Cleanup) {}
     /// A spawn refusal recorded when the sandbox proves that backend entry was not reached: no Worker creation was
     /// attempted. Only that proof calls it.
     fn entry_not_reached(&mut self) {}
@@ -126,32 +125,34 @@ pub(crate) trait Steps {
 
 impl Steps for () {}
 
-/// The run path after validation (run-code §2), shared by `run-code` and `relay`: latch and probe, prepare, spawn,
-/// Hello, Ready, Start through run_bridged, reap.
-pub(crate) fn launch<B: Backend>(
+/// Latch, probe, prepare and spawn, shared by `run-code` and `relay`. None: the cause is on the session.
+pub(crate) fn spawn<B: Backend>(
     session: &mut HostSession,
-    code: String,
-    input: Json,
-    mut broker: impl Broker,
     admit: impl FnOnce(&mut HostSession) -> bool,
     backend: impl FnOnce() -> B,
     steps: &mut impl Steps,
-) -> Cleanup {
+) -> Option<(Sandbox<B>, IsolatedWorker<B::Process>)> {
     if !admit(session) {
-        return Cleanup::Unknown;
+        return None;
     }
     let mut sandbox = Sandbox::new(backend());
     let run_id = session.run_id().clone();
+    let policy = steps.policy();
     let prepared = sandbox
-        .probe(Policy::P0.required())
-        .and_then(|caps| sandbox.prepare(caps, Policy::P0, run_id.clone()));
+        .probe(policy.required())
+        .and_then(|caps| sandbox.prepare(caps, policy, run_id.clone()));
     let spawned = match prepared {
-        Ok(_) if !steps.before_spawn(session) => return Cleanup::Unknown,
-        Ok(prepared) => sandbox.spawn(prepared),
+        Ok(_) if !steps.before_spawn(session) => return None,
+        Ok(prepared) => {
+            if let Some(record) = steps.recorder() {
+                sandbox.record_processes(record);
+            }
+            sandbox.spawn(prepared)
+        }
         Err(e) => Err(e),
     };
-    let mut worker = match spawned {
-        Ok(worker) => worker,
+    match spawned {
+        Ok(worker) => Some((sandbox, worker)),
         Err(e) => {
             // 생성이 backend에서 실패해 부분 회수를 모르면 잠금 대상이다(conformance와 같다).
             if matches!(
@@ -159,41 +160,41 @@ pub(crate) fn launch<B: Backend>(
                 ErrorCode::IsolationSetupFailed | ErrorCode::PolicyNotEnforceable
             ) && e.stage == Stage::Bootstrapping
             {
-                record_latch(session, Cleanup::Unknown);
+                steps.unverified(session, Cleanup::Unknown);
             }
-            refuse_with(session, e, steps);
+            refuse(session, e);
             // Only the sandbox's own flag proves that no Worker creation was attempted.
             if !sandbox.backend_entered() {
                 steps.entry_not_reached();
             }
-            return Cleanup::Unknown;
+            None
         }
-    };
-    let payload = start_payload(code, input);
-    exchange(
-        &mut sandbox,
-        &mut worker,
-        session,
-        payload,
-        &mut broker,
-        steps,
-    );
-    let cleanup = settle(session, sandbox.terminate_and_collect(worker));
-    steps.settled(cleanup);
-    cleanup
-}
-
-fn refuse_with(session: &mut HostSession, e: SandboxError, steps: &mut impl Steps) {
-    if !steps.refused(session, &e) {
-        refuse(session, e);
     }
 }
 
-/// 회수 뒤 처리(run-code-fixes spec §1). 회수가 Verified가 아니면 잠금을 쓰고, probe 뒤 드라이브가 바뀌었으면
+/// The `run-code` path after validation (run-code §2): spawn, Hello, Ready, Start through run_bridged, reap.
+fn launch<B: Backend>(
+    session: &mut HostSession,
+    code: String,
+    input: Json,
+    mut broker: impl Broker,
+    admit: impl FnOnce(&mut HostSession) -> bool,
+    backend: impl FnOnce() -> B,
+) -> Cleanup {
+    let Some((mut sandbox, mut worker)) = spawn(session, admit, backend, &mut ()) else {
+        return Cleanup::Unknown;
+    };
+    let payload = start_payload(code, input);
+    exchange(&mut sandbox, &mut worker, session, payload, &mut broker);
+    let report = sandbox.terminate_and_collect(worker);
+    record_latch(session, report.cleanup);
+    settle(session, report)
+}
+
+/// 회수 뒤 처리(run-code-fixes spec §1). 잠금은 [`Steps::unverified`]가 이미 처리했다. probe 뒤 드라이브가 바뀌었으면
 /// (목록을 다시 읽지 못한 경우 포함) 실행을 `VerificationFailed`로 실패시킨다. 위반은 잠금을 쓰지 않는다. 먼저 있던
 /// 원인과 취소는 `fail`·`finish`가 그대로 우선한다.
 fn settle(session: &mut HostSession, report: CleanupReport) -> Cleanup {
-    record_latch(session, report.cleanup);
     if report.violation {
         session.fail(body(
             ErrorCode::VerificationFailed,
@@ -211,7 +212,6 @@ fn exchange<B: Backend>(
     session: &mut HostSession,
     payload: Payload,
     broker: &mut impl Broker,
-    steps: &mut impl Steps,
 ) {
     let Some(mut reader) = sandbox.worker_output(worker) else {
         session.fail(body(
@@ -221,36 +221,22 @@ fn exchange<B: Backend>(
         ));
         return;
     };
-    if !hello(&mut reader, session, steps) {
+    if !hello(&mut reader, session) {
         return;
     }
     let ready = match sandbox.verify_ready(worker) {
         Ok(ready) => ready,
-        Err(e) => return refuse_with(session, e, steps),
+        Err(e) => return refuse(session, e),
     };
-    if !steps.before_start(session) {
-        return;
-    }
     if let Err(e) = sandbox.run_bridged(ready, session, payload, &mut reader, broker) {
-        refuse_with(session, e, steps);
+        refuse(session, e);
     }
 }
 
 /// Worker Hello 하나를 받아 session에 넘긴다.
-fn hello(
-    reader: &mut FrameReader<impl Read>,
-    session: &mut HostSession,
-    steps: &mut impl Steps,
-) -> bool {
+fn hello(reader: &mut FrameReader<impl Read>, session: &mut HostSession) -> bool {
     let envelope = match reader.read_frame() {
         Ok(Some(bytes)) => decode(&bytes, Side::Worker),
-        // A stop cause recorded while the read waited decides the status; Worker frame faults stay failures.
-        Ok(None)
-        | Err(codemode_protocol::WireError::Io(_) | codemode_protocol::WireError::Truncated)
-            if steps.stopped(session, Stage::Bootstrapping) =>
-        {
-            return false;
-        }
         Ok(None) => {
             session.eof();
             return false;
@@ -327,7 +313,8 @@ fn record_latch(session: &mut HostSession, cleanup: Cleanup) {
     let rank = match cleanup {
         Cleanup::Verified => return,
         Cleanup::Failed => "Failed",
-        Cleanup::Unknown => "Unknown",
+        // A one-run Worker is never `deferred`; an unchecked end latches like an unknown one.
+        Cleanup::Unknown | Cleanup::Deferred => "Unknown",
     };
     let id = session.run_id().as_str().to_owned();
     if let Err(e) = write_latch(&id, rank) {
@@ -350,6 +337,7 @@ pub(crate) fn result_json(result: &ExecutionResult) -> Json {
         Cleanup::Verified => "verified",
         Cleanup::Failed => "failed",
         Cleanup::Unknown => "unknown",
+        Cleanup::Deferred => "deferred",
     };
     let error = |e: &Option<ErrorBody>| {
         e.as_ref().map_or(Json::Null, |e| {
@@ -621,8 +609,15 @@ pub(crate) mod tests {
         session
             .receive(Envelope {
                 run_id: session.run_id().clone(),
-                seq: 1,
+                seq: 0,
                 message: result,
+            })
+            .unwrap();
+        session
+            .receive(Envelope {
+                run_id: session.run_id().clone(),
+                seq: 1,
+                message: Message::Closed { reusable: false },
             })
             .unwrap();
     }
@@ -716,7 +711,7 @@ pub(crate) mod tests {
         let mut reader = FrameReader::new(&bytes[..], limits::MAX_FRAME, limits::MAX_WORKER_OUTPUT);
         let run_id = RunId::parse("0123456789abcdef0123456789abcdef").unwrap();
         let mut session = HostSession::new(run_id, Profile::P0);
-        assert!(!hello(&mut reader, &mut session, &mut ()));
+        assert!(!hello(&mut reader, &mut session));
         let error = session.finish(Cleanup::Unknown).error.unwrap();
         assert_eq!(error.stage, Stage::Bootstrapping);
         assert!(error.limit.is_some(), "{error:?}");

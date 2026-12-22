@@ -29,7 +29,7 @@ async fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
 }
 
 /// S6: the stages of the longest direct call, on the paused clock. Request B's line is cut in two and completes at 1.9 s
-/// from its first byte (inside the 2 s Host line receipt); request A holds the one active slot until 6.8 s, so B waits
+/// from its first byte (inside the 2 s Host line receipt); four A requests hold the direct places until 6.8 s, so B waits
 /// 4.9 s for admission (inside the 5 s bound), then works to its own 40 s deadline and is answered at once: 46.8 s from
 /// its first byte (at most 60) and 44.9 s from its complete line (at most 50).
 #[tokio::test(start_paused = true)]
@@ -59,18 +59,28 @@ async fn late_input_boundary() {
     .await;
     h.settled().await;
     let t0 = Instant::now();
-    let (a, line) = h.call_line("synth__hold", json!({"ms": 6_800}));
-    h.write_raw(&line).await;
+    let mut holders = Vec::new();
+    for _ in 0..codemode_gateway::guard::DIRECT_PLACES {
+        let (a, line) = h.call_line("synth__hold", json!({"ms": 6_800}));
+        h.write_raw(&line).await;
+        holders.push(a);
+    }
     let (b, line) = h.call_line("synth__after41", json!({}));
     let cut = line.len() / 2;
     h.write_raw(&line[..cut]).await;
     sleep(Duration::from_millis(1_900)).await;
     h.write_raw(&line[cut..]).await;
     let complete = Instant::now();
-    let first = h.recv().await;
-    assert_eq!(first["id"], json!(a), "{first}");
-    assert_eq!(first["result"]["content"][0]["text"], "done", "{first}");
-    assert_eq!(t0.elapsed(), Duration::from_millis(6_800));
+    while !holders.is_empty() {
+        let first = h.recv().await;
+        let at = holders
+            .iter()
+            .position(|a| first["id"] == json!(a))
+            .unwrap_or_else(|| panic!("{first}"));
+        holders.remove(at);
+        assert_eq!(first["result"]["content"][0]["text"], "done", "{first}");
+        assert_eq!(t0.elapsed(), Duration::from_millis(6_800));
+    }
     let second = h.recv().await;
     assert_eq!(second["id"], json!(b), "{second}");
     assert!(

@@ -25,8 +25,16 @@
       {
         "write": {
           "type": "hello",
-          "relay_version": 2,
+          "relay_version": 3,
           "ipc_version": 2
+        }
+      },
+      {
+        "read": "open"
+      },
+      {
+        "write": {
+          "type": "ready"
         }
       },
       {
@@ -35,6 +43,7 @@
       {
         "write": {
           "type": "result",
+          "run": 0,
           "execution": {
             "run_id": "0123456789abcdef0123456789abcdef",
             "status": "rejected",
@@ -44,7 +53,7 @@
               "stage": "Validated",
               "message": "announced pair repeated"
             },
-            "cleanup": "unknown",
+            "cleanup": "deferred",
             "calls": []
           }
         }
@@ -327,7 +336,7 @@
           },
           "serverInfo": {
             "name": "codemode-gateway",
-            "version": "0.3.1"
+            "version": "0.4.0"
           }
         }
       },
@@ -379,14 +388,19 @@
             },
             {
               "name": "run_code",
-              "description": "Runs JavaScript in a fresh isolated Worker with no file, network or process access. Call allowed tools with the synchronous tools.call(server_id, tool_id, args); tools.search(query) and tools.describe(server_id, tool_id) discover them. The value of the last expression statement is returned as JSON; there is no top-level return. No await: Promises never settle. The input argument is ignored. Limits: 64 KiB code, 20 s, 32 calls, 1 MiB result.",
+              "description": "Runs JavaScript in an isolated Worker with no file, network or process access. Each call gets a fresh JavaScript runtime. Call allowed tools with await tools.call(server_id, tool_id, args); tools.search(query) and tools.describe(server_id, tool_id) discover them. All three return Promises; Promise.all, allSettled and race work. tools.wait(ms) resolves after ms and sends nothing: to poll, wait between status calls. A run ends only after every call and wait it started has finished. At most 8 calls run at once and may finish in any order: await writes one by one when order matters. The value of the last expression statement is returned as JSON; there is no top-level return. No other timers. The input argument is ignored. timeout_seconds: 1 to 3600, default 120. Limits: 64 KiB code, 128 calls, 1 MiB result.",
               "inputSchema": {
                 "type": "object",
                 "properties": {
                   "code": {
                     "type": "string"
                   },
-                  "input": {}
+                  "input": {},
+                  "timeout_seconds": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 3600
+                  }
                 },
                 "required": [
                   "code"
@@ -648,7 +662,7 @@
           "content": [
             {
               "type": "text",
-              "text": "The arguments do not match the tool's input rules.\nerror: InvalidRequest at Validated: announced pair repeated\ncleanup: unknown"
+              "text": "The arguments do not match the tool's input rules.\nerror: InvalidRequest at Validated: announced pair repeated\ncleanup: deferred"
             }
           ],
           "isError": true,
@@ -658,7 +672,7 @@
               "run": {
                 "run_id": "0123456789abcdef0123456789abcdef",
                 "status": "rejected",
-                "cleanup": "unknown",
+                "cleanup": "deferred",
                 "error": {
                   "code": "InvalidRequest",
                   "stage": "Validated",

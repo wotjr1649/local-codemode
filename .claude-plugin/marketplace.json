@@ -4,13 +4,13 @@
     "name": "wotjr1649"
   },
   "metadata": {
-    "description": "A local Code Mode Gateway: restricted JavaScript over the MCP tools you registered, run in a fresh isolated Worker."
+    "description": "A local Code Mode Gateway: restricted JavaScript over the MCP tools you registered, run in a fresh runtime inside an isolated Worker."
   },
   "plugins": [
     {
       "name": "local-codemode",
       "source": "./plugins/local-codemode",
-      "description": "A local Code Mode Gateway: restricted JavaScript over the MCP tools you registered, run in a fresh isolated Worker."
+      "description": "A local Code Mode Gateway: restricted JavaScript over the MCP tools you registered, run in a fresh runtime inside an isolated Worker."
     }
   ]
 }

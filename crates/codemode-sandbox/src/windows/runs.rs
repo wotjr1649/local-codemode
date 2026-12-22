@@ -197,6 +197,21 @@ pub fn clean_stale_runs() -> io::Result<StaleRuns> {
     clean(&mut NtRuns { user })
 }
 
+/// The cleanup of one run directory whose core and recorded processes have all ended: the same shape and content rules,
+/// except that a single-container entry on the directory no longer keeps it. True when it was removed.
+pub fn clean_ended_run(run_id: &RunId) -> io::Result<bool> {
+    // SAFETY: 현재 프로세스 의사 핸들은 닫을 필요가 없다.
+    let user = super::process::token_facts(unsafe { GetCurrentProcess() })?.user;
+    let mut fs = NtRuns { user };
+    let Some(runs) = fs.open_runs()? else {
+        return Ok(false);
+    };
+    if fs.reparse(&runs)? {
+        return Err(redirected());
+    }
+    remove_stale(&mut fs, &runs, run_id.as_str(), true)
+}
+
 /// Opens the state root by its own handle and `runs` relative to it. The caller checks `runs` for a reparse point.
 fn open_runs_dir() -> io::Result<OwnedHandle> {
     // No link check applies to the state root (K1); `runs` is opened without following a link and the caller checks it.
@@ -224,6 +239,8 @@ struct Facts {
     owner_is_host: bool,
     /// DACL에 `S-1-15-2-*`·`S-1-15-3-*` ACE가 있다.
     app_ace: bool,
+    /// One of those is not the SID of a single container (a package group or a capability).
+    shared_ace: bool,
 }
 
 /// 정리가 쓰는 파일 시스템 연산. 단위 검사는 프로세스·파일 없이 이 trait로 갈래를 본다.
@@ -260,7 +277,7 @@ fn clean_in<F: RunsFs>(fs: &mut F, runs: &F::Handle) -> io::Result<StaleRuns> {
             continue;
         }
         // An error is reported, not dropped: the directory stays and the caller lists it.
-        match remove_stale(fs, runs, &name) {
+        match remove_stale(fs, runs, &name, false) {
             Ok(true) => out.removed.push(name),
             Ok(false) => {}
             Err(_) => out.failed.push(name),
@@ -273,7 +290,12 @@ fn clean_in<F: RunsFs>(fs: &mut F, runs: &F::Handle) -> io::Result<StaleRuns> {
 /// The entries must be exactly one of {list file}, {launcher diagnostic} or both, and every file passes the per-file checks
 /// before the first deletion. The files go in the order of the owned run's drop (list file, then diagnostic), so a Host
 /// that died between the two deletions leaves a shape this accepts.
-fn remove_stale<F: RunsFs>(fs: &mut F, runs: &F::Handle, name: &str) -> io::Result<bool> {
+fn remove_stale<F: RunsFs>(
+    fs: &mut F,
+    runs: &F::Handle,
+    name: &str,
+    ended: bool,
+) -> io::Result<bool> {
     // A live Host holds its run directory, so this open without sharing fails with a sharing violation: the directory
     // is in use, not stale, and is neither removed nor a failure.
     let dir = match fs.open(runs, name, true) {
@@ -300,7 +322,10 @@ fn remove_stale<F: RunsFs>(fs: &mut F, runs: &F::Handle, name: &str) -> io::Resu
         held.push(file);
     }
     let d = fs.facts(&dir)?;
-    if d.app_ace || d.named_streams {
+    // The caller proved that every process of this run has ended, so the entry of its one container names nothing that
+    // can use it.
+    let entry = if ended { d.shared_ace } else { d.app_ace };
+    if entry || d.named_streams {
         return Ok(false);
     }
     for file in &held {
@@ -364,12 +389,13 @@ impl RunsFs for NtRuns {
 
     fn facts(&mut self, h: &OwnedHandle) -> io::Result<Facts> {
         let standard: FILE_STANDARD_INFO = info(h, FileStandardInfo)?;
-        let (owner, app_ace) = security(h)?;
+        let (owner, app_ace, shared_ace) = security(h)?;
         Ok(Facts {
             links: standard.NumberOfLinks,
             named_streams: named_streams(h)?,
             owner_is_host: owner.eq_ignore_ascii_case(&self.user),
             app_ace,
+            shared_ace,
         })
     }
 
@@ -635,7 +661,7 @@ fn named_streams(h: &OwnedHandle) -> io::Result<bool> {
 }
 
 /// 핸들의 (소유자 SID, DACL에 [`app_sid`] ACE가 있는가). null DACL과 해석하지 못한 ACE는 오류다.
-fn security(h: &OwnedHandle) -> io::Result<(String, bool)> {
+fn security(h: &OwnedHandle) -> io::Result<(String, bool, bool)> {
     let (mut owner, mut dacl, mut sd): (PSID, *mut ACL, PSECURITY_DESCRIPTOR) =
         (null_mut(), null_mut(), null_mut());
     // SAFETY: READ_CONTROL로 연 유효 핸들과 지역 출력 변수만 넘긴다. sd는 아래에서 LocalFree로 해제한다.
@@ -660,7 +686,13 @@ fn security(h: &OwnedHandle) -> io::Result<(String, bool)> {
     let aces = unsafe { super::policy::acl_aces(dacl) };
     // SAFETY: GetSecurityInfo가 LocalAlloc으로 준 기술자를 한 번만 해제한다.
     unsafe { LocalFree(sd) };
-    Ok((owner?, aces?.iter().any(|(_, sid, _)| app_sid(sid))))
+    let aces = aces?;
+    let app = |(_, sid, _): &(u32, String, u32)| app_sid(sid);
+    let shared = aces
+        .iter()
+        .filter(|ace| app(ace))
+        .any(|(_, sid, _)| !super::policy::single_container_sid(sid));
+    Ok((owner?, aces.iter().any(app), shared))
 }
 
 /// 핸들에 삭제 처분(`FileDispositionInfo`)을 걸고 닫는다. 비어 있지 않은 디렉터리는 여기서 실패한다.
@@ -741,6 +773,7 @@ mod tests {
                 named_streams: false,
                 owner_is_host: true,
                 app_ace: false,
+                shared_ace: false,
             },
         }
     }
@@ -1150,5 +1183,28 @@ mod tests {
         let done = clean_in(&mut fs_, &handle).unwrap();
         assert_eq!(done, outcome(&[&id(6), &id(7)], &[]));
         drop(handle);
+    }
+
+    /// S9: the cleanup of an ended run removes its directory although the entry of its one container is still on it; a
+    /// package group or capability entry, a file entry and the other content rules keep it as before.
+    #[test]
+    fn an_ended_run_directory_is_not_kept_by_its_own_container_entry() {
+        let container = |n: &mut Node| n.facts.app_ace = true;
+        let shared = |n: &mut Node| {
+            n.facts.app_ace = true;
+            n.facts.shared_ace = true;
+        };
+        let base = || Mock::with(ID, &[DENY]);
+        let removed = |mut fs: Mock, ended: bool| {
+            remove_stale(&mut fs, &"runs".to_owned(), ID, ended).unwrap()
+        };
+        assert!(!removed(base().edit("", container), false));
+        assert!(removed(base().edit("", container), true));
+        assert!(!removed(base().edit("", shared), true));
+        assert!(!removed(base().edit(DENY, container), true));
+        assert!(!removed(
+            Mock::with(ID, &[DENY, "other.txt"]).edit("", container),
+            true
+        ));
     }
 }

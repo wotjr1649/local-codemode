@@ -590,7 +590,8 @@
             }
           }
         }
-      }
+      },
+      "after": "response:1"
     },
     {
       "send": {
@@ -609,7 +610,8 @@
             }
           }
         }
-      }
+      },
+      "after": "response:2"
     },
     {
       "send": {
@@ -628,7 +630,8 @@
             }
           }
         }
-      }
+      },
+      "after": "response:3"
     },
     {
       "send": {
@@ -647,7 +650,8 @@
             }
           }
         }
-      }
+      },
+      "after": "response:4"
     },
     {
       "send": {
@@ -666,7 +670,8 @@
             }
           }
         }
-      }
+      },
+      "after": "response:5"
     },
     {
       "send": {
@@ -685,7 +690,8 @@
             }
           }
         }
-      }
+      },
+      "after": "response:6"
     },
     {
       "send": {
@@ -704,7 +710,8 @@
             }
           }
         }
-      }
+      },
+      "after": "response:7"
     },
     {
       "send": {
@@ -728,7 +735,8 @@
             }
           }
         }
-      }
+      },
+      "after": "response:8"
     },
     {
       "send": {
@@ -749,7 +757,8 @@
             }
           }
         }
-      }
+      },
+      "after": "script:tools/call:8"
     },
     {
       "send": {
@@ -808,7 +817,8 @@
             }
           }
         }
-      }
+      },
+      "after": "response:11"
     },
     {
       "send": {
@@ -829,7 +839,8 @@
             }
           }
         }
-      }
+      },
+      "after": "response:12"
     }
   ],
   "expected": {

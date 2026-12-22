@@ -4,15 +4,18 @@
 //! absolute path, and by its bare name over `PATH` in the built Gateway (p4-server-registry S5, S13).
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader as StdBufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use codemode_gateway::broker::{Principal, Target};
-use codemode_gateway::downstream::{Downstream, Environment, Launch, Pipes, SYNTH_EXE, SendError};
+use codemode_gateway::downstream::{
+    Downstream, Environment, Launch, Pipes, RequestScope, SYNTH_EXE, SendError, View,
+};
 use codemode_gateway::guard::{Reply, SynthClose};
 use codemode_gateway::job::{FakeJob, JobError, UncontainedJob};
 use codemode_gateway::settings::Mode;
@@ -26,6 +29,7 @@ use rmcp::service::RequestContext;
 use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, duplex, split};
+use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep, timeout};
 
 #[path = "support/common.rs"]
@@ -1125,5 +1129,550 @@ fn the_built_gateway_starts_synth_by_absolute_path_and_by_bare_name() {
             .wait_until(std::time::Instant::now() + Duration::from_secs(5))
             .expect("the Gateway exits at the end of input");
         assert_eq!(status.code(), Some(0));
+    }
+}
+
+// ------------------------------------------- several open requests per link (long-parallel-runs S3, S4 (b), (e))
+
+/// A scripted peer the test drives by hand: the handshake is answered here, every later message of every server
+/// arrives on `seen`, and `reply` writes a line back (an empty line ends that server's peer).
+struct Manual {
+    seen: mpsc::UnboundedReceiver<(String, Value)>,
+    out: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<String>>>>,
+}
+
+impl Manual {
+    async fn next(&mut self) -> Value {
+        self.seen.recv().await.expect("a message").1
+    }
+
+    /// The next two messages, keyed by the `who` argument of each call.
+    async fn pair(&mut self) -> [Value; 2] {
+        let mut two = [self.next().await, self.next().await];
+        two.sort_by_key(|m| who(m).to_owned());
+        two
+    }
+
+    fn send(&self, line: String) {
+        self.out.lock().unwrap()["synth"].send(line).unwrap();
+    }
+
+    /// Answers call `m` with its own `who`.
+    fn answer(&self, m: &Value) {
+        self.send(reply(
+            m,
+            json!({"content": [{"type": "text", "text": who(m)}]}),
+        ));
+    }
+
+    /// No message arrives for a second: nothing else was sent.
+    async fn quiet(&mut self) {
+        assert!(
+            timeout(Duration::from_secs(1), self.seen.recv())
+                .await
+                .is_err(),
+            "nothing more was sent"
+        );
+    }
+}
+
+fn who(m: &Value) -> &str {
+    m["params"]["arguments"]["who"].as_str().unwrap_or_default()
+}
+
+fn manual_launch() -> (Launch, Manual) {
+    let (seen_tx, seen) = mpsc::unbounded_channel();
+    let out: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<String>>>> = Arc::default();
+    let writers = out.clone();
+    let launch = Launch::Pipes(Box::new(move |server: &str| {
+        let (ours, theirs) = duplex(4 * 1024 * 1024);
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        writers
+            .lock()
+            .unwrap()
+            .insert(server.to_owned(), tx.clone());
+        let seen = seen_tx.clone();
+        let server = server.to_owned();
+        tokio::spawn(async move {
+            let (r, mut w) = split(theirs);
+            let writer = tokio::spawn(async move {
+                while let Some(line) = rx.recv().await {
+                    if line.is_empty() || w.write_all(format!("{line}\n").as_bytes()).await.is_err()
+                    {
+                        let _ = w.shutdown().await;
+                        return;
+                    }
+                }
+            });
+            let mut lines = BufReader::new(r).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let m: Value = serde_json::from_str(&line).unwrap();
+                let id = m["id"].clone();
+                match m["method"].as_str() {
+                    Some("server/discover") => tx.send(json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "Method not found"}}).to_string()).unwrap(),
+                    Some("initialize") => tx.send(json!({"jsonrpc": "2.0", "id": id, "result": {
+                        "protocolVersion": "2025-11-25", "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "manual", "version": "1"}}}).to_string()).unwrap(),
+                    Some("notifications/initialized") => {}
+                    _ => {
+                        let _ = seen.send((server.clone(), m));
+                    }
+                }
+                if writer.is_finished() {
+                    break;
+                }
+            }
+        });
+        let (r, w) = split(ours);
+        Ok::<Pipes, std::io::Error>((Box::new(r), Box::new(w)))
+    }));
+    (launch, Manual { seen, out })
+}
+
+/// The `synth` link over a hand-driven peer, with the entry's `parallel` setting.
+fn manual(parallel: bool) -> (Downstream, Manual) {
+    let mut entry = common::stdio("synth", Some(&["echo"]));
+    entry["parallel"] = json!(parallel);
+    let (launch, peer) = manual_launch();
+    let ds = Downstream::new(
+        common::registered(json!({ "synth": entry })),
+        PRINCIPAL,
+        Arc::new(FakeJob(Ok(()))),
+        launch,
+    );
+    (ds, peer)
+}
+
+fn call_as(who: &str) -> CallToolRequestParams {
+    let mut p = params("echo");
+    p.arguments = json!({ "who": who }).as_object().cloned();
+    p
+}
+
+fn far() -> Instant {
+    Instant::now() + Duration::from_secs(60)
+}
+
+/// Starts `work` `ms` later, so that two callers reach the link in a fixed order.
+async fn after<T>(ms: u64, work: impl std::future::Future<Output = T>) -> T {
+    sleep(Duration::from_millis(ms)).await;
+    work.await
+}
+
+fn text(out: Result<CallToolResponse, SendError>) -> String {
+    match out {
+        Ok(CallToolResponse::Complete(result)) => serde_json::to_value(result).unwrap()["content"]
+            [0]["text"]
+            .as_str()
+            .unwrap()
+            .to_owned(),
+        other => panic!("not a complete result: {other:?}"),
+    }
+}
+
+fn outcome(out: Result<CallToolResponse, SendError>) -> (&'static str, &'static str) {
+    let err = out.expect_err("a failed call");
+    (err.code(), err.call_state())
+}
+
+/// Each reply reaches the request that owns its wire id, whichever request joined last and in whatever order.
+#[tokio::test(start_paused = true)]
+async fn crossed_replies_reach_their_own_requests() {
+    let (ds, mut peer) = manual(true);
+    let (a, b) = (ds.begin(far()), ds.begin(far()));
+    let target = tool("echo");
+    let driver = async {
+        let [first, second] = peer.pair().await;
+        peer.answer(&second);
+        peer.answer(&first);
+    };
+    let (one, two, ()) = tokio::join!(
+        a.call_tool(&target, call_as("a")),
+        b.call_tool(&target, call_as("b")),
+        driver
+    );
+    assert_eq!((text(one).as_str(), text(two).as_str()), ("a", "b"));
+    assert_eq!(ds.late(), 0);
+}
+
+/// Two calls of one request are open at once, each with its own decision and receipt: a link that then closes gives
+/// each call its own outcome.
+#[tokio::test(start_paused = true)]
+async fn two_calls_of_one_request_keep_their_own_receipts_when_the_link_closes() {
+    let (ds, mut peer) = manual(true);
+    let scope = ds.begin(far());
+    let target = tool("echo");
+    let first_receipt = scope.relay();
+    let first = scope.call_tool(&target, call_as("1"));
+    let second_receipt = scope.relay();
+    let second = scope.call_tool(&target, call_as("2"));
+    let driver = async {
+        let [_, two] = peer.pair().await;
+        peer.answer(&two);
+        peer.send(String::new());
+    };
+    let (first, second, ()) = tokio::join!(first, second, driver);
+    assert_eq!(outcome(first), ("ServerUnavailable", "outcome_unknown"));
+    assert_eq!(text(second), "2");
+    assert_eq!(first_receipt.state(), "outcome_unknown");
+    assert_eq!(second_receipt.state(), "response_received");
+    assert_eq!(ds.counters().tools_call.load(Ordering::Relaxed), 2);
+}
+
+/// A reply to an id nobody holds, and a second reply to an answered one, reach nobody and keep the link.
+#[tokio::test(start_paused = true)]
+async fn an_unknown_or_repeated_reply_reaches_nobody() {
+    let (ds, mut peer) = manual(true);
+    let (a, b) = (ds.begin(far()), ds.begin(far()));
+    let target = tool("echo");
+    let driver = async {
+        let [first, second] = peer.pair().await;
+        peer.send(json!({"jsonrpc": "2.0", "id": 999, "result": {"content": []}}).to_string());
+        peer.answer(&first);
+        peer.answer(&first);
+        peer.answer(&second);
+    };
+    let (one, two, ()) = tokio::join!(
+        a.call_tool(&target, call_as("a")),
+        b.call_tool(&target, call_as("b")),
+        driver
+    );
+    assert_eq!((text(one).as_str(), text(two).as_str()), ("a", "b"));
+    assert_eq!((ds.late(), ds.closed()), (2, None));
+}
+
+/// A slow call holds no other call of the server, and cancelling it sends one cancellation for it alone.
+#[tokio::test(start_paused = true)]
+async fn cancelling_one_call_leaves_the_others() {
+    let (ds, mut peer) = manual(true);
+    let scope = ds.begin(far());
+    let target = tool("echo");
+    let mut slow = Box::pin(scope.call_tool(&target, call_as("1")));
+    let mut fast = std::pin::pin!(scope.call_tool(&target, call_as("2")));
+    let [one, two] = tokio::select! {
+        _ = &mut slow => panic!("unanswered"),
+        _ = &mut fast => panic!("unanswered"),
+        two = peer.pair() => two,
+    };
+    drop(slow);
+    let driver = async {
+        let cancel = peer.next().await;
+        assert_eq!(cancel["method"], "notifications/cancelled");
+        assert_eq!(cancel["params"]["requestId"], one["id"]);
+        peer.answer(&one);
+        peer.answer(&two);
+        peer.quiet().await;
+    };
+    let (out, ()) = tokio::join!(fast, driver);
+    assert_eq!(text(out), "2");
+    assert_eq!((ds.late(), ds.closed()), (1, None));
+}
+
+/// A `tools/list_changed` is charged to every request with a call open on the link, and ends all of their calls;
+/// a request with none open is not touched.
+#[tokio::test(start_paused = true)]
+async fn a_notification_reaches_every_request_with_a_call_open() {
+    let (ds, mut peer) = manual(true);
+    let (a, b, idle) = (ds.begin(far()), ds.begin(far()), ds.begin(far()));
+    let target = tool("echo");
+    let (out, ()) = tokio::join!(idle.call_tool(&target, call_as("idle")), async {
+        let m = peer.next().await;
+        peer.answer(&m);
+    });
+    assert_eq!(text(out), "idle");
+    let before = idle.received();
+    let started = Instant::now();
+    let driver = async {
+        for _ in 0..3 {
+            peer.next().await;
+        }
+        peer.send(
+            json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}).to_string(),
+        );
+    };
+    let (one, two, three, ()) = tokio::join!(
+        a.call_tool(&target, call_as("1")),
+        a.call_tool(&target, call_as("2")),
+        b.call_tool(&target, call_as("3")),
+        driver
+    );
+    for out in [one, two, three] {
+        assert_eq!(outcome(out), ("MetadataChanged", "outcome_unknown"));
+    }
+    assert!(started.elapsed() < Duration::from_secs(5), "no call waited");
+    assert!(a.received() > 0 && b.received() > 0);
+    assert_eq!(idle.received(), before);
+}
+
+/// `"parallel": false`: one request in flight on the link, first come first served across requests.
+#[tokio::test(start_paused = true)]
+async fn parallel_false_sends_one_at_a_time_in_arrival_order() {
+    let (ds, mut peer) = manual(false);
+    let (a, b, c) = (ds.begin(far()), ds.begin(far()), ds.begin(far()));
+    let target = tool("echo");
+    let synth = server();
+    let driver = async {
+        for expected in ["a", "b"] {
+            let m = peer.next().await;
+            assert_eq!(who(&m), expected);
+            peer.quiet().await;
+            peer.answer(&m);
+        }
+        let list = peer.next().await;
+        assert_eq!(list["method"], "tools/list");
+        peer.quiet().await;
+        peer.send(tools_reply(&list));
+    };
+    let (one, two, three, ()) = tokio::join!(
+        a.call_tool(&target, call_as("a")),
+        after(1, b.call_tool(&target, call_as("b"))),
+        after(2, c.list_tools(&synth, None)),
+        driver
+    );
+    assert_eq!((text(one).as_str(), text(two).as_str()), ("a", "b"));
+    assert_eq!(three.unwrap().tools.len(), 1);
+}
+
+/// long-parallel-runs S4: a collection step ignores runs, so it may meet a `"parallel": false` server held by a long
+/// call. It does not wait for the turn, sends nothing and leaves the entry busy, not failed; a later sweep lists it.
+#[tokio::test(start_paused = true)]
+async fn a_collection_step_does_not_wait_for_a_busy_one_at_a_time_server() {
+    let (ds, mut peer) = manual(false);
+    let a = ds.begin(far());
+    let target = tool("echo");
+    let driver = async {
+        let held = peer.next().await;
+        assert_eq!(who(&held), "a");
+        let start = Instant::now();
+        ds.sweep().await;
+        assert_eq!(start.elapsed(), Duration::ZERO, "no wait for the turn");
+        assert!(matches!(ds.view("synth"), View::Failed("Busy")));
+        peer.quiet().await;
+        peer.answer(&held);
+    };
+    let (one, ()) = tokio::join!(a.call_tool(&target, call_as("a")), driver);
+    assert_eq!(text(one), "a");
+    let listed = async {
+        let list = peer.next().await;
+        assert_eq!(list["method"], "tools/list");
+        peer.send(tools_reply(&list));
+    };
+    tokio::join!(ds.sweep(), listed);
+    assert!(matches!(ds.view("synth"), View::Ready(..)));
+}
+
+/// A queued call whose owner stops, by its deadline or an abandonment, was never sent; the queue behind it goes on.
+#[tokio::test(start_paused = true)]
+async fn a_queued_call_whose_owner_stops_is_not_dispatched() {
+    let (ds, mut peer) = manual(false);
+    let (a, late, cancelled) = (
+        ds.begin(far()),
+        ds.begin(Instant::now() + Duration::from_secs(2)),
+        ds.begin(far()),
+    );
+    let d = ds.begin(far());
+    let target = tool("echo");
+    let driver = async {
+        let first = peer.next().await;
+        sleep(Duration::from_secs(3)).await;
+        assert_eq!(cancelled.abandon(), "not_dispatched");
+        sleep(Duration::from_secs(1)).await;
+        peer.answer(&first);
+        let next = peer.next().await;
+        assert_eq!(who(&next), "d");
+        peer.answer(&next);
+        peer.quiet().await;
+    };
+    let (one, two, three, four, ()) = tokio::join!(
+        a.call_tool(&target, call_as("a")),
+        after(1, late.call_tool(&target, call_as("late"))),
+        after(2, cancelled.call_tool(&target, call_as("cancelled"))),
+        after(3, d.call_tool(&target, call_as("d"))),
+        driver
+    );
+    assert_eq!(text(one), "a");
+    assert_eq!(two.unwrap_err(), SendError::Timeout { dispatched: false });
+    assert_eq!(outcome(three).1, "not_dispatched");
+    assert_eq!(text(four), "d");
+    assert_eq!(ds.counters().tools_call.load(Ordering::Relaxed), 2);
+}
+
+/// A link that closes ends the open call as `outcome_unknown` and the queued one as `not_dispatched`, with no
+/// restart for the queued one.
+#[tokio::test(start_paused = true)]
+async fn a_closed_link_does_not_restart_for_a_queued_call() {
+    let (ds, mut peer) = manual(false);
+    let (a, b) = (ds.begin(far()), ds.begin(far()));
+    let target = tool("echo");
+    let driver = async {
+        peer.next().await;
+        sleep(Duration::from_millis(10)).await;
+        peer.send(String::new());
+    };
+    let (one, two, ()) = tokio::join!(
+        a.call_tool(&target, call_as("a")),
+        after(1, b.call_tool(&target, call_as("b"))),
+        driver
+    );
+    assert_eq!(outcome(one), ("ServerUnavailable", "outcome_unknown"));
+    assert_eq!(outcome(two), ("ServerUnavailable", "not_dispatched"));
+    assert_eq!(ds.synth_starts(), 1);
+}
+
+/// A line not fully handed over 5 s after its first poll closes the link: every open call on it ends then, not at its
+/// own deadline.
+#[tokio::test(start_paused = true)]
+async fn a_stalled_line_closes_the_link_after_five_seconds() {
+    let ds = Downstream::new(
+        registration(&["echo"]),
+        PRINCIPAL,
+        Arc::new(FakeJob(Ok(()))),
+        stalled_launch(16 * 1024, Arc::default()),
+    );
+    let (a, b) = (ds.begin(far()), ds.begin(far()));
+    let target = tool("echo");
+    let mut big = params("echo");
+    big.arguments = json!({"pad": "p".repeat(64 * 1024)}).as_object().cloned();
+    let started = Instant::now();
+    let (one, two) = tokio::join!(
+        a.call_tool(&target, big),
+        after(1_000, b.call_tool(&target, call_as("b")))
+    );
+    assert_eq!(ds.closed(), Some(SynthClose::WriteStalled));
+    assert_eq!(outcome(one).1, "outcome_unknown");
+    assert_eq!(outcome(two).1, "not_dispatched");
+    let took = started.elapsed();
+    assert!(
+        took >= Duration::from_secs(5) && took < Duration::from_secs(11),
+        "{took:?}"
+    );
+}
+
+/// Eight links plus one server, each server answering every call.
+fn nine_servers() -> (Downstream, Vec<String>) {
+    let ids: Vec<String> = (1..=9).map(|n| format!("s{n}")).collect();
+    let servers: Vec<(&str, &[&str])> = ids.iter().map(|id| (id.as_str(), &["echo"][..])).collect();
+    let ds = Downstream::new(
+        common::registration_of(&servers),
+        PRINCIPAL,
+        Arc::new(FakeJob(Ok(()))),
+        common::scripted(|m| match who(m) {
+            "hold" => vec![],
+            _ => vec![ok_call(m)],
+        }),
+    );
+    (ds, ids)
+}
+
+async fn call_on(scope: &RequestScope<'_>, id: &str) -> Result<CallToolResponse, SendError> {
+    // A later use gets a later time.
+    sleep(Duration::from_millis(1)).await;
+    scope
+        .call_tool(&Target::Tool(id.into(), "echo".into()), call_as("x"))
+        .await
+}
+
+/// A link that another live request has used is not an eviction candidate, even for a request that used it too.
+#[tokio::test(start_paused = true)]
+async fn a_link_another_live_request_used_is_not_evicted() {
+    let (ds, ids) = nine_servers();
+    let (a, b) = (ds.begin(far()), ds.begin(far()));
+    call_on(&a, &ids[0]).await.unwrap();
+    for id in &ids {
+        call_on(&b, id).await.unwrap();
+    }
+    assert_eq!((ds.synth_starts(), ds.live()), (9, 8));
+    // The least recently used link is the first one, which the other request used: the second made room.
+    call_on(&a, &ids[0]).await.unwrap();
+    assert_eq!(ds.synth_starts(), 9, "the shared link stayed open");
+    call_on(&b, &ids[1]).await.unwrap();
+    assert_eq!(ds.synth_starts(), 10, "the second link had been stopped");
+}
+
+/// The link cap counts a link with calls of two owners once, and no link with an open call is stopped.
+#[tokio::test(start_paused = true)]
+async fn links_with_open_calls_of_two_requests_hold_their_places() {
+    let (ds, ids) = nine_servers();
+    let (a, b, c) = (ds.begin(far()), ds.begin(far()), ds.begin(far()));
+    let targets: Vec<Target> = ids[..8]
+        .iter()
+        .map(|id| Target::Tool(id.clone(), "echo".into()))
+        .collect();
+    let mut held = Vec::new();
+    for (at, target) in targets.iter().enumerate() {
+        if at < 4 {
+            held.push(Box::pin(a.call_tool(target, call_as("hold"))));
+        }
+        held.push(Box::pin(b.call_tool(target, call_as("hold"))));
+    }
+    let holding = std::future::poll_fn(|cx| {
+        for call in &mut held {
+            assert!(std::future::Future::poll(call.as_mut(), cx).is_pending());
+        }
+        std::task::Poll::<()>::Pending
+    });
+    tokio::select! {
+        () = holding => unreachable!(),
+        out = async {
+            sleep(Duration::from_secs(1)).await;
+            assert_eq!(ds.live(), 8);
+            call_on(&c, &ids[8]).await
+        } => assert_eq!(out.unwrap_err(), SendError::Busy),
+    }
+    assert_eq!(ds.live(), 8);
+}
+
+/// The wire ids stay in order: the SDK takes a request's id before it queues the line, and a discovery fetch spends
+/// cooperative budget before that, so without care another task's later id could be queued first.
+#[tokio::test]
+async fn concurrent_requests_reach_the_wire_in_id_order() {
+    let ds = Arc::new(Downstream::new(
+        registration(&["echo"]),
+        PRINCIPAL,
+        Arc::new(FakeJob(Ok(()))),
+        common::scripted(|m| match m["method"].as_str() {
+            Some("tools/list") => vec![tools_reply(m)],
+            _ => vec![ok_call(m)],
+        }),
+    ));
+    ds.begin(far())
+        .call_tool(&tool("echo"), call_as("warm"))
+        .await
+        .unwrap();
+    for spent in 0..=130 {
+        let lists = ds.clone();
+        let first = tokio::spawn(async move {
+            // Uses up part of the task's cooperative budget, so that the SDK's channel send has to yield.
+            for _ in 0..spent {
+                tokio::task::consume_budget().await;
+            }
+            let scope = lists.begin(far());
+            scope.list_tools(&server(), None).await.map(|_| ())
+        });
+        let calls = ds.clone();
+        let second = tokio::spawn(async move {
+            let scope = calls.begin(far());
+            let target = tool("echo");
+            scope.call_tool(&target, call_as("x")).await.map(|_| ())
+        });
+        assert_eq!(first.await.unwrap(), Ok(()), "{spent}");
+        assert_eq!(second.await.unwrap(), Ok(()), "{spent}");
+        // The mirror case: the calling task has spent its budget, and another task's list takes a later id.
+        let calls = ds.clone();
+        let first = tokio::spawn(async move {
+            for _ in 0..spent {
+                tokio::task::consume_budget().await;
+            }
+            let scope = calls.begin(far());
+            let target = tool("echo");
+            scope.call_tool(&target, call_as("x")).await.map(|_| ())
+        });
+        let lists = ds.clone();
+        let second = tokio::spawn(async move {
+            let scope = lists.begin(far());
+            scope.list_tools(&server(), None).await.map(|_| ())
+        });
+        assert_eq!(first.await.unwrap(), Ok(()), "call {spent}");
+        assert_eq!(second.await.unwrap(), Ok(()), "call {spent}");
     }
 }

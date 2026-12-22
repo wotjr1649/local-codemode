@@ -51,6 +51,8 @@ const POLL: Duration = Duration::from_millis(20);
 /// The registered servers' startup slots: one per effective server, at most 64 (server-scale S1). A slot holds only an
 /// unreaped startup child; how many links are live at once is bounded by the downstream (server-scale S2).
 pub const SERVERS: usize = crate::settings::MAX_SERVERS;
+/// The session's Workers, each with a core of its own.
+const CORES: usize = crate::pool::WORKERS_PER_SESSION;
 
 /// A registered server's startup slot: its position in ID order among the effective servers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,7 +72,8 @@ impl Slot {
 /// Which child a start is for; each kind has one startup slot, and no slot is shared between servers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
-    Core,
+    /// One Worker's core, by its place among the session's [`CORES`].
+    Core(Slot),
     Server(Slot),
 }
 
@@ -115,7 +118,8 @@ pub struct Child {
     proven: bool,
     /// The child's kind is still reserved for it (see [`Slots::core_leased`]): from a successful start until its exit
     /// is confirmed by [`Child::wait`] or it is deposited by [`retain`]. A drop with the reservation unspent is neither.
-    lease: bool,
+    /// The core slot it holds.
+    lease: Option<u8>,
     /// A server's own kill-on-close Job (S5), the only handle to it: closing it, with this owner, ends the child and
     /// every descendant. None for the core.
     job: Option<OwnedHandle>,
@@ -160,15 +164,15 @@ impl Child {
 
     /// The exit is confirmed (the process object is signaled): the only way besides [`retain`] that ends a reservation.
     fn release(&mut self) {
-        if std::mem::take(&mut self.lease) {
-            with_os(|_, slots| lock(slots).core_leased = false);
+        if let Some(core) = self.lease.take() {
+            with_os(|_, slots| lock(slots).core_leased[usize::from(core)] = false);
         }
     }
 }
 
 impl Drop for Child {
     fn drop(&mut self) {
-        if std::mem::take(&mut self.lease) {
+        if let Some(core) = self.lease.take().map(usize::from) {
             // Dropped with its exit unconfirmed (an abandoned supervisor, a runtime that went away): neither a lost
             // handle nor a closed one is an exit. One termination request and one bounded observation; only an
             // observed exit frees the kind. Otherwise a duplicate of the process handle is deposited in the slot, so
@@ -178,18 +182,18 @@ impl Drop for Child {
             with_os(|os, slots| {
                 let _ = os.terminate(raw);
                 if os.observe(raw, CLEANUP_WAIT) {
-                    lock(slots).core_leased = false;
+                    lock(slots).core_leased[core] = false;
                 } else if let Ok(process) = self.process.try_clone() {
                     let mut held = lock(slots);
-                    if held.core.is_none() {
-                        held.core = Some(Child {
+                    if held.core[core].is_none() {
+                        held.core[core] = Some(Child {
                             process,
                             kill_on_drop: self.kill_on_drop,
                             proven: self.proven,
-                            lease: false,
+                            lease: None,
                             job: self.job.take(),
                         });
-                        held.core_leased = false;
+                        held.core_leased[core] = false;
                     }
                 }
             });
@@ -275,22 +279,22 @@ impl Os for Real {
 
 // ------------------------------------------------------------------ the slots and the start
 
-/// The owner of an unreaped startup child, one fixed slot per kind: the core's and one per server slot.
+/// The owner of an unreaped startup child, one fixed slot per kind: one per core slot and one per server slot.
 struct Slots {
-    core: Option<Child>,
+    core: [Option<Child>; CORES],
     servers: [Option<Child>; SERVERS],
     /// A started core is supervised outside these slots. From the successful start (under this lock, before any later
     /// start can enter) until its exit is confirmed or it is deposited in `core`, this reservation refuses every other
     /// core start, so no moment leaves a possibly live core unowned. Never both set and `core` occupied.
-    core_leased: bool,
+    core_leased: [bool; CORES],
 }
 
 impl Default for Slots {
     fn default() -> Self {
         Self {
-            core: None,
+            core: [const { None }; CORES],
             servers: [const { None }; SERVERS],
-            core_leased: false,
+            core_leased: [false; CORES],
         }
     }
 }
@@ -298,13 +302,13 @@ impl Default for Slots {
 impl Slots {
     fn of(&mut self, kind: Kind) -> &mut Option<Child> {
         match kind {
-            Kind::Core => &mut self.core,
+            Kind::Core(slot) => &mut self.core[usize::from(slot.0)],
             Kind::Server(slot) => &mut self.servers[usize::from(slot.0)],
         }
     }
 
     fn leased(&self, kind: Kind) -> bool {
-        kind == Kind::Core && self.core_leased
+        matches!(kind, Kind::Core(slot) if self.core_leased[usize::from(slot.0)])
     }
 }
 
@@ -317,9 +321,9 @@ fn lock(slots: &Mutex<Slots>) -> MutexGuard<'_, Slots> {
 #[cfg(not(test))]
 fn with_os<R>(f: impl FnOnce(&dyn Os, &Mutex<Slots>) -> R) -> R {
     static SLOTS: Mutex<Slots> = Mutex::new(Slots {
-        core: None,
+        core: [const { None }; CORES],
         servers: [const { None }; SERVERS],
-        core_leased: false,
+        core_leased: [false; CORES],
     });
     f(&Real, &SLOTS)
 }
@@ -332,7 +336,7 @@ thread_local!(static OS: std::cell::RefCell<Option<std::rc::Rc<dyn Os>>> = const
 // dropped there, which closes the handle but is not an observed exit: tests empty them with a real `reap`.
 #[cfg(test)]
 thread_local!(static SLOTS: Mutex<Slots> = const {
-    Mutex::new(Slots { core: None, servers: [const { None }; SERVERS], core_leased: false })
+    Mutex::new(Slots { core: [const { None }; CORES], servers: [const { None }; SERVERS], core_leased: [false; CORES] })
 });
 
 #[cfg(test)]
@@ -368,13 +372,34 @@ pub(crate) fn retain(kind: Kind, child: Child) {
 }
 
 fn retain_in(slots: &Mutex<Slots>, kind: Kind, mut child: Child) {
-    let leased = std::mem::take(&mut child.lease);
+    let leased = child.lease.take();
     let mut held = lock(slots);
     if held.of(kind).is_none() {
         *held.of(kind) = Some(child);
-        if leased {
-            held.core_leased = false;
+        if let Some(core) = leased {
+            held.core_leased[usize::from(core)] = false;
         }
+    }
+}
+
+/// Resolves `true` once nothing of `kind` is left: a retained child is let go only when its process object is seen
+/// signaled, and nothing else frees its slot before a session's end.
+pub(crate) fn freed(kind: Kind) -> impl Future<Output = bool> + Send + 'static {
+    let free = move || {
+        with_os(|os, slots| {
+            let mut held = lock(slots);
+            let held_child = held.of(kind).as_ref();
+            if held_child.is_some_and(|c| os.observe(c.raw_handle(), Duration::ZERO)) {
+                *held.of(kind) = None;
+            }
+            held.of(kind).is_none() && !held.leased(kind)
+        })
+    };
+    async move {
+        while !free() {
+            tokio::time::sleep(POLL).await;
+        }
+        true
     }
 }
 
@@ -426,7 +451,17 @@ pub(crate) fn start_bound(
     boundary: &Boundary<'_>,
 ) -> Result<Spawned, Failure> {
     // A core is supervised outside the slots, so its kind stays reserved for it; a server's child is owned by its link.
-    with_os(|os, slots| guarded_start(os, slots, kind, spec, holds, boundary, kind == Kind::Core))
+    with_os(|os, slots| {
+        guarded_start(
+            os,
+            slots,
+            kind,
+            spec,
+            holds,
+            boundary,
+            matches!(kind, Kind::Core(_)),
+        )
+    })
 }
 
 fn guarded_start(
@@ -449,7 +484,10 @@ fn guarded_start(
         core_leased,
     } = &mut *held;
     let (slot, leased) = match kind {
-        Kind::Core => (core, Some(core_leased)),
+        Kind::Core(at) => {
+            let at = usize::from(at.0);
+            (&mut core[at], Some((&mut core_leased[at], at as u8)))
+        }
         Kind::Server(slot) => (&mut servers[usize::from(slot.0)], None),
     };
     let ends = std_ends().map_err(|_| Failure::Failed)?;
@@ -499,7 +537,7 @@ struct Guard<'a> {
     os: &'a dyn Os,
     slot: &'a mut Option<Child>,
     /// The kind's reservation, when this start takes one: set by `finish` under the same lock, never before.
-    leased: Option<&'a mut bool>,
+    leased: Option<(&'a mut bool, u8)>,
     process: Option<OwnedHandle>,
     /// Held open (and closed on drop) so the suspended primary thread's handle never outlives the guard.
     _thread: OwnedHandle,
@@ -514,9 +552,9 @@ impl Guard<'_> {
     fn finish(&mut self) -> Option<Spawned> {
         let (stdin, stdout) = self.ends.take()?;
         let process = self.process.take()?;
-        let lease = self.leased.take().is_some_and(|flag| {
+        let lease = self.leased.take().map(|(flag, core)| {
             *flag = true;
-            true
+            core
         });
         Some(Spawned {
             child: Child {
@@ -547,7 +585,7 @@ impl Drop for Guard<'_> {
             process,
             kill_on_drop: self.kill_on_drop,
             proven: self.proven,
-            lease: false,
+            lease: None,
             job: self.job.take(),
         });
     }
@@ -566,10 +604,10 @@ fn reap_with(os: &dyn Os, slots: &Mutex<Slots>, total: Duration) {
         }
     };
     let Slots { core, servers, .. } = &mut *held;
-    for child in std::iter::once(&*core).chain(&*servers).flatten() {
+    for child in core.iter().chain(&*servers).flatten() {
         let _ = os.terminate(child.raw_handle());
     }
-    for slot in std::iter::once(core).chain(servers) {
+    for slot in core.iter_mut().chain(servers) {
         let left = deadline.saturating_duration_since(Instant::now());
         if slot
             .as_ref()
@@ -1267,13 +1305,15 @@ mod tests {
     use super::testing::{Fake, Observe, cmd_exe};
     use super::*;
 
+    const CORE: Kind = Kind::Core(Slot(0));
+
     /// The first registered server's slot (the slot of the former second kind in the tests below).
     const SERVER: Kind = Kind::Server(Slot::new(0).expect("eight server slots"));
 
     /// Whether every slot, the core's and each server's, is empty.
     fn all_empty(slots: &Mutex<Slots>) -> bool {
         let held = lock(slots);
-        held.core.is_none() && held.servers.iter().all(Option::is_none)
+        held.core.iter().all(Option::is_none) && held.servers.iter().all(Option::is_none)
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1466,7 +1506,7 @@ mod tests {
             let mut evidence = true;
             {
                 let held = lock(self.slots);
-                for child in std::iter::once(&held.core).chain(&held.servers).flatten() {
+                for child in held.core.iter().chain(&held.servers).flatten() {
                     match (self.duplicate)(&child.process) {
                         Ok(dup) => retained.push(dup),
                         Err(_) => evidence = false,
@@ -1539,14 +1579,8 @@ mod tests {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mut cleanup = Cleanup::new(&slots);
                 cleanup.duplicate = |_| Err(io::Error::other("injected duplication failure"));
-                let outcome = start_probe(
-                    &fake,
-                    &slots,
-                    Kind::Core,
-                    &probe,
-                    false,
-                    &AtomicBool::new(false),
-                );
+                let outcome =
+                    start_probe(&fake, &slots, CORE, &probe, false, &AtomicBool::new(false));
                 assert_eq!(outcome.err(), Some(Failure::Job));
             }));
         assert!(
@@ -1563,7 +1597,7 @@ mod tests {
             "the real process was independently observed to end"
         );
         assert!(
-            occupied_in(&slots, Kind::Core).is_none() && occupied_in(&slots, SERVER).is_none(),
+            occupied_in(&slots, CORE).is_none() && occupied_in(&slots, SERVER).is_none(),
             "and its slot is empty"
         );
         release_withheld();
@@ -1595,14 +1629,8 @@ mod tests {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mut cleanup = Cleanup::new(&slots);
                 cleanup.duplicate = |_| Err(io::Error::other("injected duplication failure"));
-                let outcome = start_probe(
-                    &fake,
-                    &slots,
-                    Kind::Core,
-                    &probe,
-                    false,
-                    &AtomicBool::new(false),
-                );
+                let outcome =
+                    start_probe(&fake, &slots, CORE, &probe, false, &AtomicBool::new(false));
                 assert_eq!(outcome.err(), Some(Failure::Job));
                 panic!("original failure");
             }));
@@ -1615,7 +1643,7 @@ mod tests {
         release_or_keep(Deleted(gone.clone()));
         assert!(!gone.load(Ordering::SeqCst), "kept, not deleted");
         assert!(
-            occupied_in(&slots, Kind::Core).is_none() && occupied_in(&slots, SERVER).is_none(),
+            occupied_in(&slots, CORE).is_none() && occupied_in(&slots, SERVER).is_none(),
             "the real reaper emptied the slots"
         );
         assert!(
@@ -1680,7 +1708,7 @@ mod tests {
         guarded_start(
             os,
             slots,
-            Kind::Core,
+            CORE,
             &spec,
             |_| true,
             &Boundary {
@@ -1692,7 +1720,7 @@ mod tests {
     }
 
     fn leased_in(slots: &Mutex<Slots>) -> bool {
-        lock(slots).core_leased
+        lock(slots).core_leased[0]
     }
 
     /// C-F1: a started core keeps its kind reserved with no unowned moment. While its supervisor has not yet run (an
@@ -1718,7 +1746,7 @@ mod tests {
             "created once and resumed once"
         );
         assert_eq!(
-            (occupied_in(&slots, Kind::Core), leased_in(&slots)),
+            (occupied_in(&slots, CORE), leased_in(&slots)),
             (None, true),
             "handed over to its supervisor, the kind reserved in the same step"
         );
@@ -1734,9 +1762,9 @@ mod tests {
         assert!(!refused.exists(), "the refused start never ran");
 
         // The attempted handover: the unconfirmed child is deposited, and the reservation ends in the same step.
-        retain_in(&slots, Kind::Core, started.child);
+        retain_in(&slots, CORE, started.child);
         assert_eq!(
-            (occupied_in(&slots, Kind::Core), leased_in(&slots)),
+            (occupied_in(&slots, CORE), leased_in(&slots)),
             (Some(true), false),
             "one owner at a time: the slot, not both"
         );
@@ -1760,7 +1788,7 @@ mod tests {
         assert_eq!(fake.observed().len(), 1, "one bounded observation");
         assert!(fake.exited(0), "the retained process object is signaled");
         assert_eq!(
-            (occupied_in(&slots, Kind::Core), leased_in(&slots)),
+            (occupied_in(&slots, CORE), leased_in(&slots)),
             (None, false),
             "emptied by the observed exit"
         );
@@ -1772,7 +1800,7 @@ mod tests {
             "the re-admitted start created and resumed once more"
         );
         // Handed to the slot so the cleanup observes it and no reservation outlives the test.
-        retain_in(&slots, Kind::Core, next.child);
+        retain_in(&slots, CORE, next.child);
     }
 
     /// C-F1: a confirmed exit (the process object signaled, observed by the child's own wait) ends the reservation,
@@ -1812,7 +1840,7 @@ mod tests {
             assert!(!leased_in(slots), "the confirmed exit ended it");
             let next = start_leased(&*fake, slots, &second).expect("admitted after the exit");
             cleanup.watch(&next.child);
-            retain_in(slots, Kind::Core, next.child);
+            retain_in(slots, CORE, next.child);
         });
         drop(installed);
     }
@@ -1842,16 +1870,16 @@ mod tests {
                 );
                 if confirmed {
                     assert_eq!(
-                        (occupied_in(slots, Kind::Core), leased_in(slots)),
+                        (occupied_in(slots, CORE), leased_in(slots)),
                         (None, false),
                         "an observed exit opens the kind"
                     );
                     let next = start_leased(&*fake, slots, &second).expect("admitted");
                     cleanup.watch(&next.child);
-                    retain_in(slots, Kind::Core, next.child);
+                    retain_in(slots, CORE, next.child);
                 } else {
                     assert_eq!(
-                        (occupied_in(slots, Kind::Core), leased_in(slots)),
+                        (occupied_in(slots, CORE), leased_in(slots)),
                         (Some(true), false),
                         "deposited, the reservation ended in the same step"
                     );
@@ -1891,7 +1919,7 @@ mod tests {
                 s.spawn(|| {
                     let first = addr();
                     assert_eq!(first, addr());
-                    assert!(occupied(Kind::Core).is_none() && occupied(SERVER).is_none());
+                    assert!(occupied(CORE).is_none() && occupied(SERVER).is_none());
                     first
                 })
                 .join()
@@ -1958,7 +1986,7 @@ mod tests {
         let marker = marker("resumed");
         let mut cleanup = Cleanup::new(&slots);
         let asked = AtomicBool::new(false);
-        let mut spawned = start_probe(&Real, &slots, Kind::Core, &marker, true, &asked).unwrap();
+        let mut spawned = start_probe(&Real, &slots, CORE, &marker, true, &asked).unwrap();
         cleanup.watch(&spawned.child);
         assert!(asked.load(Ordering::SeqCst));
         tokio::time::timeout(Duration::from_secs(10), spawned.child.wait())
@@ -1966,7 +1994,7 @@ mod tests {
             .expect("the probe exits")
             .unwrap();
         assert!(marker.exists(), "a held child runs");
-        assert!(occupied_in(&slots, Kind::Core).is_none());
+        assert!(occupied_in(&slots, CORE).is_none());
     }
 
     /// AC-4: a refused check and a failed resume end the child before it runs, with the exit confirmed by the
@@ -1982,7 +2010,7 @@ mod tests {
             let marker = marker(if resume_fails { "resume" } else { "refused" });
             let _cleanup = Cleanup::new(&slots);
             let asked = AtomicBool::new(false);
-            let err = start_probe(&fake, &slots, Kind::Core, &marker, resume_fails, &asked).err();
+            let err = start_probe(&fake, &slots, CORE, &marker, resume_fails, &asked).err();
             assert_eq!(
                 err,
                 Some(if resume_fails {
@@ -1996,7 +2024,7 @@ mod tests {
             assert_eq!(fake.terminates(), 1);
             assert_eq!(fake.observed(), [CLEANUP_WAIT]);
             assert!(fake.exited(0), "the process object is signaled");
-            assert!(occupied_in(&slots, Kind::Core).is_none());
+            assert!(occupied_in(&slots, CORE).is_none());
         }
     }
 
@@ -2013,10 +2041,10 @@ mod tests {
         let first = marker("wrap");
         let second = marker("proven");
         let _cleanup = Cleanup::new(&slots);
-        let err = start_probe(&fake, &slots, Kind::Core, &first, true, &asked).err();
+        let err = start_probe(&fake, &slots, CORE, &first, true, &asked).err();
         assert_eq!(err, Some(Failure::Failed));
         assert!(!asked.load(Ordering::SeqCst), "the check never ran");
-        assert_eq!(occupied_in(&slots, Kind::Core), Some(false), "not proven");
+        assert_eq!(occupied_in(&slots, CORE), Some(false), "not proven");
 
         let fake = Fake {
             fail_resume: true,
@@ -2049,21 +2077,14 @@ mod tests {
         // The child stays live in its slot until the explicit reaper below; this guard ends it on an unwind too.
         let _cleanup = Cleanup::new(&slots);
         let started = Instant::now();
-        let outcome = start_probe(
-            &fake,
-            &slots,
-            Kind::Core,
-            &probe,
-            false,
-            &AtomicBool::new(false),
-        );
+        let outcome = start_probe(&fake, &slots, CORE, &probe, false, &AtomicBool::new(false));
         assert_eq!(outcome.err(), Some(Failure::Job));
         assert!(
             started.elapsed() >= Duration::from_millis(900),
             "the bounded observation really waited"
         );
         assert_eq!(
-            occupied_in(&slots, Kind::Core),
+            occupied_in(&slots, CORE),
             Some(false),
             "a refused check is not a proven member"
         );
@@ -2074,14 +2095,14 @@ mod tests {
             ..Fake::new(Observe::Never)
         };
         reap_with(&never, &slots, Duration::from_millis(100));
-        assert!(occupied_in(&slots, Kind::Core).is_some());
+        assert!(occupied_in(&slots, CORE).is_some());
         // A kill request that is not observed is not a collection.
         reap_with(
             &Fake::new(Observe::Never),
             &slots,
             Duration::from_millis(100),
         );
-        assert!(occupied_in(&slots, Kind::Core).is_some());
+        assert!(occupied_in(&slots, CORE).is_some());
         // Only a real termination observed signaled empties the slot.
         reap_for_real(&slots);
         assert!(fake.exited(0));
@@ -2103,23 +2124,17 @@ mod tests {
         let caught: std::thread::Result<()> =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let _cleanup = Cleanup::new(&slots);
-                let outcome = start_probe(
-                    &fake,
-                    &slots,
-                    Kind::Core,
-                    &probe,
-                    false,
-                    &AtomicBool::new(false),
-                );
+                let outcome =
+                    start_probe(&fake, &slots, CORE, &probe, false, &AtomicBool::new(false));
                 assert_eq!(outcome.err(), Some(Failure::Job));
                 // The control is only meaningful with the child live in its slot, as in the guarded test.
-                assert_eq!(occupied_in(&slots, Kind::Core), Some(false));
+                assert_eq!(occupied_in(&slots, CORE), Some(false));
                 assert!(!fake.exited(0), "the child is live at the danger point");
                 panic!("injected assertion failure");
             }));
         expect_injected(caught, "injected assertion failure");
         assert!(
-            occupied_in(&slots, Kind::Core).is_none() && occupied_in(&slots, SERVER).is_none(),
+            occupied_in(&slots, CORE).is_none() && occupied_in(&slots, SERVER).is_none(),
             "the slots are empty after the unwind"
         );
         assert!(
@@ -2150,7 +2165,7 @@ mod tests {
                     kill_on_drop: false,
                 };
                 // cmd reads its stdin, which stays open past the unwind, so it runs until it is ended.
-                let spawned = start_with(&Real, &slots, Kind::Core, &spec, |_| true).unwrap();
+                let spawned = start_with(&Real, &slots, CORE, &spec, |_| true).unwrap();
                 cleanup.watch(&spawned.child);
                 let own = spawned.child.process.try_clone().unwrap();
                 assert!(
@@ -2166,7 +2181,7 @@ mod tests {
             signaled(own.as_raw_handle(), Duration::from_secs(1)),
             "the live child was ended by the cleanup, not by closing its pipes"
         );
-        assert!(occupied_in(&slots, Kind::Core).is_none());
+        assert!(occupied_in(&slots, CORE).is_none());
     }
 
     /// R1-F1: a duplicate of the process handle cannot be acquired for a live child held outside the slots, whose
@@ -2194,7 +2209,7 @@ mod tests {
                     env: &[],
                     kill_on_drop: false,
                 };
-                let spawned = start_with(&Real, &slots, Kind::Core, &spec, |_| true).unwrap();
+                let spawned = start_with(&Real, &slots, CORE, &spec, |_| true).unwrap();
                 // Setup: the real registration guards the child until the injected failure.
                 cleanup.watch(&spawned.child);
                 let own = cleanup.watched[0].try_clone().unwrap();
@@ -2227,7 +2242,7 @@ mod tests {
             "the child was ended through the original handle, with its pipes still open"
         );
         assert!(
-            occupied_in(&slots, Kind::Core).is_none() && occupied_in(&slots, SERVER).is_none(),
+            occupied_in(&slots, CORE).is_none() && occupied_in(&slots, SERVER).is_none(),
             "no side effect in the slots"
         );
     }
@@ -2248,22 +2263,16 @@ mod tests {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mut cleanup = Cleanup::new(&slots);
                 cleanup.duplicate = |_| Err(io::Error::other("injected duplication failure"));
-                let outcome = start_probe(
-                    &fake,
-                    &slots,
-                    Kind::Core,
-                    &probe,
-                    false,
-                    &AtomicBool::new(false),
-                );
+                let outcome =
+                    start_probe(&fake, &slots, CORE, &probe, false, &AtomicBool::new(false));
                 assert_eq!(outcome.err(), Some(Failure::Job));
-                assert_eq!(occupied_in(&slots, Kind::Core), Some(false));
+                assert_eq!(occupied_in(&slots, CORE), Some(false));
                 assert!(!fake.exited(0), "the child is live when the guard runs");
                 // No panic here: the guard's own drop must fail with the evidence label.
             }));
         expect_injected(caught, "test child evidence unavailable");
         assert!(
-            occupied_in(&slots, Kind::Core).is_none() && occupied_in(&slots, SERVER).is_none(),
+            occupied_in(&slots, CORE).is_none() && occupied_in(&slots, SERVER).is_none(),
             "the real reaper still emptied the slots"
         );
         assert!(
@@ -2287,16 +2296,16 @@ mod tests {
         let first = start_probe(
             &fake,
             &slots,
-            Kind::Core,
+            CORE,
             &initial,
             false,
             &AtomicBool::new(false),
         );
         assert_eq!(first.err(), Some(Failure::Job));
-        assert_eq!(occupied_in(&slots, Kind::Core), Some(false));
+        assert_eq!(occupied_in(&slots, CORE), Some(false));
         let (wraps, terminates) = (fake.wraps(), fake.terminates());
         let asked = AtomicBool::new(false);
-        let second = start_probe(&fake, &slots, Kind::Core, &occ2, true, &asked);
+        let second = start_probe(&fake, &slots, CORE, &occ2, true, &asked);
         assert_eq!(second.err(), Some(Failure::Failed));
         assert!(
             !asked.load(Ordering::SeqCst),
@@ -2325,20 +2334,13 @@ mod tests {
         let marker = marker("unwind");
         let _cleanup = Cleanup::new(&slots);
         let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            start_probe(
-                &fake,
-                &slots,
-                Kind::Core,
-                &marker,
-                true,
-                &AtomicBool::new(false),
-            )
+            start_probe(&fake, &slots, CORE, &marker, true, &AtomicBool::new(false))
         }));
         assert!(caught.is_err());
         assert!(slots.is_poisoned());
         assert_eq!(fake.terminates(), 1);
         assert_eq!(fake.observed(), [CLEANUP_WAIT]);
-        assert_eq!(occupied_in(&slots, Kind::Core), Some(true));
+        assert_eq!(occupied_in(&slots, CORE), Some(true));
         assert!(!marker.exists());
         reap_for_real(&slots);
         assert!(fake.exited(0));
@@ -2351,7 +2353,7 @@ mod tests {
         let fake = Fake::new(Observe::Never);
         let probe = marker("reap");
         let _cleanup = Cleanup::new(&slots);
-        for kind in [Kind::Core, SERVER] {
+        for kind in [CORE, SERVER] {
             let outcome = start_probe(&fake, &slots, kind, &probe, false, &AtomicBool::new(false));
             assert_eq!(outcome.err(), Some(Failure::Job));
         }
@@ -2371,7 +2373,7 @@ mod tests {
             waits[1] < Duration::from_millis(100),
             "the second wait is the time left: {waits:?}"
         );
-        assert!(occupied_in(&slots, Kind::Core).is_some() && occupied_in(&slots, SERVER).is_some());
+        assert!(occupied_in(&slots, CORE).is_some() && occupied_in(&slots, SERVER).is_some());
         reap_for_real(&slots);
     }
 
@@ -2390,14 +2392,14 @@ mod tests {
             kill_on_drop: false,
         };
         let asked = AtomicBool::new(false);
-        let outcome = start_with(&fake, &slots, Kind::Core, &spec, |_| {
+        let outcome = start_with(&fake, &slots, CORE, &spec, |_| {
             asked.store(true, Ordering::SeqCst);
             true
         });
         assert_eq!(outcome.err(), Some(Failure::Failed));
         assert!(!asked.load(Ordering::SeqCst));
         assert_eq!((fake.wraps(), fake.terminates()), (0, 0));
-        assert!(occupied_in(&slots, Kind::Core).is_none());
+        assert!(occupied_in(&slots, CORE).is_none());
     }
 
     #[tokio::test]
@@ -2415,7 +2417,7 @@ mod tests {
         };
         let mut cleanup = Cleanup::new(&slots);
         // cmd reads its stdin, which this test keeps open, so the child runs until it is killed.
-        let mut running = start_with(&Real, &slots, Kind::Core, &spec(false), |_| true).unwrap();
+        let mut running = start_with(&Real, &slots, CORE, &spec(false), |_| true).unwrap();
         cleanup.watch(&running.child);
         assert!(
             tokio::time::timeout(Duration::from_millis(100), running.child.wait())
@@ -2428,7 +2430,7 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        let dropped = start_with(&Real, &slots, Kind::Core, &spec(true), |_| true).unwrap();
+        let dropped = start_with(&Real, &slots, CORE, &spec(true), |_| true).unwrap();
         cleanup.watch(&dropped.child);
         // SAFETY: the handle is open while `dropped` lives; the duplicate is its own owner.
         let dup = unsafe { BorrowedHandle::borrow_raw(dropped.child.raw_handle()) }
@@ -2521,7 +2523,7 @@ mod tests {
         assert!(!asked.load(Ordering::SeqCst), "nothing was created");
         assert_eq!((fake.wraps(), fake.terminates()), (wraps, terminates));
         assert!(!again.exists());
-        assert!(occupied_in(&slots, Kind::Core).is_none() && occupied_in(&slots, last).is_none());
+        assert!(occupied_in(&slots, CORE).is_none() && occupied_in(&slots, last).is_none());
         let mut started =
             start_probe(&Real, &slots, last, &other, true, &AtomicBool::new(false)).unwrap();
         cleanup.watch(&started.child);

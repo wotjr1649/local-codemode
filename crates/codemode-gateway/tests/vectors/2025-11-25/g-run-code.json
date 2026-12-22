@@ -24,8 +24,16 @@
       {
         "write": {
           "type": "hello",
-          "relay_version": 2,
+          "relay_version": 3,
           "ipc_version": 2
+        }
+      },
+      {
+        "read": "open"
+      },
+      {
+        "write": {
+          "type": "ready"
         }
       },
       {
@@ -33,12 +41,14 @@
       },
       {
         "write": {
-          "type": "started"
+          "type": "started",
+          "run": 0
         }
       },
       {
         "write": {
           "type": "tool_call",
+          "run": 0,
           "call_id": 0,
           "server_id": "synth",
           "tool_id": "echo",
@@ -53,6 +63,7 @@
       {
         "write": {
           "type": "tool_call",
+          "run": 0,
           "call_id": 1,
           "server_id": "__codemode__",
           "tool_id": "get_tool_definition",
@@ -68,6 +79,7 @@
       {
         "write": {
           "type": "result",
+          "run": 0,
           "execution": {
             "run_id": "0123456789abcdef0123456789abcdef",
             "status": "completed",
@@ -76,7 +88,7 @@
               "content": []
             },
             "error": null,
-            "cleanup": "verified",
+            "cleanup": "deferred",
             "calls": [
               {
                 "call_id": 0,
@@ -93,27 +105,20 @@
             ]
           }
         }
-      }
-    ],
-    [
-      {
-        "write": {
-          "type": "hello",
-          "relay_version": 2,
-          "ipc_version": 2
-        }
       },
       {
         "read": "run"
       },
       {
         "write": {
-          "type": "started"
+          "type": "started",
+          "run": 1
         }
       },
       {
         "write": {
           "type": "tool_call",
+          "run": 1,
           "call_id": 0,
           "server_id": "__codemode__",
           "tool_id": "search_tools",
@@ -128,6 +133,7 @@
       {
         "write": {
           "type": "result",
+          "run": 1,
           "execution": {
             "run_id": "0123456789abcdef0123456789abcdef",
             "status": "completed",
@@ -136,7 +142,7 @@
               "content": []
             },
             "error": null,
-            "cleanup": "verified",
+            "cleanup": "deferred",
             "calls": [
               {
                 "call_id": 0,
@@ -147,27 +153,20 @@
             ]
           }
         }
-      }
-    ],
-    [
-      {
-        "write": {
-          "type": "hello",
-          "relay_version": 2,
-          "ipc_version": 2
-        }
       },
       {
         "read": "run"
       },
       {
         "write": {
-          "type": "started"
+          "type": "started",
+          "run": 2
         }
       },
       {
         "write": {
           "type": "result",
+          "run": 2,
           "execution": {
             "run_id": "0123456789abcdef0123456789abcdef",
             "status": "completed",
@@ -189,18 +188,9 @@
               ]
             },
             "error": null,
-            "cleanup": "verified",
+            "cleanup": "deferred",
             "calls": []
           }
-        }
-      }
-    ],
-    [
-      {
-        "write": {
-          "type": "hello",
-          "relay_version": 2,
-          "ipc_version": 2
         }
       },
       {
@@ -209,6 +199,7 @@
       {
         "write": {
           "type": "result",
+          "run": 3,
           "execution": {
             "run_id": "0123456789abcdef0123456789abcdef",
             "status": "rejected",
@@ -222,18 +213,9 @@
                 "observed": 65537
               }
             },
-            "cleanup": "unknown",
+            "cleanup": "deferred",
             "calls": []
           }
-        }
-      }
-    ],
-    [
-      {
-        "write": {
-          "type": "hello",
-          "relay_version": 2,
-          "ipc_version": 2
         }
       },
       {
@@ -242,6 +224,7 @@
       {
         "write": {
           "type": "result",
+          "run": 4,
           "execution": {
             "run_id": "0123456789abcdef0123456789abcdef",
             "status": "rejected",
@@ -251,18 +234,9 @@
               "stage": "Probed",
               "message": "missing capability"
             },
-            "cleanup": "unknown",
+            "cleanup": "deferred",
             "calls": []
           }
-        }
-      }
-    ],
-    [
-      {
-        "write": {
-          "type": "hello",
-          "relay_version": 2,
-          "ipc_version": 2
         }
       },
       {
@@ -270,29 +244,22 @@
       },
       {
         "write": {
-          "type": "started"
+          "type": "started",
+          "run": 5
         }
       },
       {
         "write": {
           "type": "result",
+          "run": 5,
           "execution": {
             "run_id": "0123456789abcdef0123456789abcdef",
             "status": "timed_out",
             "output": null,
             "error": null,
-            "cleanup": "verified",
+            "cleanup": "deferred",
             "calls": []
           }
-        }
-      }
-    ],
-    [
-      {
-        "write": {
-          "type": "hello",
-          "relay_version": 2,
-          "ipc_version": 2
         }
       },
       {
@@ -300,29 +267,22 @@
       },
       {
         "write": {
-          "type": "started"
+          "type": "started",
+          "run": 6
         }
       },
       {
         "write": {
           "type": "result",
+          "run": 6,
           "execution": {
             "run_id": "0123456789abcdef0123456789abcdef",
             "status": "cancelled",
             "output": null,
             "error": null,
-            "cleanup": "verified",
+            "cleanup": "deferred",
             "calls": []
           }
-        }
-      }
-    ],
-    [
-      {
-        "write": {
-          "type": "hello",
-          "relay_version": 2,
-          "ipc_version": 2
         }
       },
       {
@@ -330,12 +290,14 @@
       },
       {
         "write": {
-          "type": "started"
+          "type": "started",
+          "run": 7
         }
       },
       {
         "write": {
           "type": "result",
+          "run": 7,
           "execution": {
             "run_id": "0123456789abcdef0123456789abcdef",
             "status": "failed",
@@ -345,18 +307,9 @@
               "stage": "Running",
               "message": "Error: synthetic"
             },
-            "cleanup": "verified",
+            "cleanup": "deferred",
             "calls": []
           }
-        }
-      }
-    ],
-    [
-      {
-        "write": {
-          "type": "hello",
-          "relay_version": 2,
-          "ipc_version": 2
         }
       },
       {
@@ -364,12 +317,14 @@
       },
       {
         "write": {
-          "type": "started"
+          "type": "started",
+          "run": 8
         }
       },
       {
         "write": {
           "type": "result",
+          "run": 8,
           "execution": {
             "run_id": "0123456789abcdef0123456789abcdef",
             "status": "failed",
@@ -379,18 +334,9 @@
               "stage": "Running",
               "message": "worker exit"
             },
-            "cleanup": "verified",
+            "cleanup": "deferred",
             "calls": []
           }
-        }
-      }
-    ],
-    [
-      {
-        "write": {
-          "type": "hello",
-          "relay_version": 2,
-          "ipc_version": 2
         }
       },
       {
@@ -398,12 +344,14 @@
       },
       {
         "write": {
-          "type": "started"
+          "type": "started",
+          "run": 9
         }
       },
       {
         "write": {
           "type": "result",
+          "run": 9,
           "execution": {
             "run_id": "0123456789abcdef0123456789abcdef",
             "status": "failed",
@@ -413,18 +361,9 @@
               "stage": "Reaped",
               "message": "reap not verified"
             },
-            "cleanup": "failed",
+            "cleanup": "deferred",
             "calls": []
           }
-        }
-      }
-    ],
-    [
-      {
-        "write": {
-          "type": "hello",
-          "relay_version": 2,
-          "ipc_version": 2
         }
       },
       {
@@ -432,12 +371,14 @@
       },
       {
         "write": {
-          "type": "started"
+          "type": "started",
+          "run": 10
         }
       },
       {
         "write": {
           "type": "result",
+          "run": 10,
           "execution": {
             "run_id": "0123456789abcdef0123456789abcdef",
             "status": "failed",
@@ -451,18 +392,9 @@
                 "observed": 1048600
               }
             },
-            "cleanup": "verified",
+            "cleanup": "deferred",
             "calls": []
           }
-        }
-      }
-    ],
-    [
-      {
-        "write": {
-          "type": "hello",
-          "relay_version": 2,
-          "ipc_version": 2
         }
       },
       {
@@ -470,12 +402,20 @@
       },
       {
         "write": {
-          "type": "started"
+          "type": "started",
+          "run": 11
+        }
+      },
+      {
+        "write": {
+          "type": "closing",
+          "reason": "age"
         }
       },
       {
         "write": {
           "type": "result",
+          "run": 11,
           "execution": {
             "run_id": "0123456789abcdef0123456789abcdef",
             "status": "completed",
@@ -489,18 +429,9 @@
               "content": []
             },
             "error": null,
-            "cleanup": "verified",
+            "cleanup": "deferred",
             "calls": []
           }
-        }
-      }
-    ],
-    [
-      {
-        "write": {
-          "type": "hello",
-          "relay_version": 3,
-          "ipc_version": 2
         }
       }
     ],
@@ -511,13 +442,31 @@
           "relay_version": 2,
           "ipc_version": 2
         }
+      }
+    ],
+    [
+      {
+        "write": {
+          "type": "hello",
+          "relay_version": 3,
+          "ipc_version": 2
+        }
+      },
+      {
+        "read": "open"
+      },
+      {
+        "write": {
+          "type": "ready"
+        }
       },
       {
         "read": "run"
       },
       {
         "write": {
-          "type": "started"
+          "type": "started",
+          "run": 0
         }
       }
     ]
@@ -804,7 +753,7 @@
           },
           "serverInfo": {
             "name": "codemode-gateway",
-            "version": "0.3.1"
+            "version": "0.4.0"
           }
         }
       },
@@ -888,7 +837,7 @@
               "run": {
                 "run_id": "0123456789abcdef0123456789abcdef",
                 "status": "completed",
-                "cleanup": "verified",
+                "cleanup": "deferred",
                 "calls": [
                   {
                     "call_id": 0,
@@ -954,7 +903,7 @@
               "run": {
                 "run_id": "0123456789abcdef0123456789abcdef",
                 "status": "completed",
-                "cleanup": "verified",
+                "cleanup": "deferred",
                 "calls": [
                   {
                     "call_id": 0,
@@ -998,7 +947,7 @@
               "run": {
                 "run_id": "0123456789abcdef0123456789abcdef",
                 "status": "completed",
-                "cleanup": "verified",
+                "cleanup": "deferred",
                 "calls": []
               }
             }
@@ -1015,7 +964,7 @@
           "content": [
             {
               "type": "text",
-              "text": "The arguments do not match the tool's input rules.\nerror: InvalidRequest at Validated: code over 64 KiB\ncleanup: unknown"
+              "text": "The arguments do not match the tool's input rules.\nerror: InvalidRequest at Validated: code over 64 KiB\ncleanup: deferred"
             }
           ],
           "isError": true,
@@ -1025,7 +974,7 @@
               "run": {
                 "run_id": "0123456789abcdef0123456789abcdef",
                 "status": "rejected",
-                "cleanup": "unknown",
+                "cleanup": "deferred",
                 "error": {
                   "code": "InvalidRequest",
                   "stage": "Validated",
@@ -1051,7 +1000,7 @@
           "content": [
             {
               "type": "text",
-              "text": "A required isolation capability is missing on this system.\nerror: MissingCapability at Probed: missing capability\ncleanup: unknown"
+              "text": "A required isolation capability is missing on this system.\nerror: MissingCapability at Probed: missing capability\ncleanup: deferred"
             }
           ],
           "isError": true,
@@ -1061,7 +1010,7 @@
               "run": {
                 "run_id": "0123456789abcdef0123456789abcdef",
                 "status": "rejected",
-                "cleanup": "unknown",
+                "cleanup": "deferred",
                 "error": {
                   "code": "MissingCapability",
                   "stage": "Probed",
@@ -1083,7 +1032,7 @@
           "content": [
             {
               "type": "text",
-              "text": "The request did not finish within its deadline.\ncleanup: verified"
+              "text": "The request did not finish within its deadline.\ncleanup: deferred"
             }
           ],
           "isError": true,
@@ -1093,7 +1042,7 @@
               "run": {
                 "run_id": "0123456789abcdef0123456789abcdef",
                 "status": "timed_out",
-                "cleanup": "verified",
+                "cleanup": "deferred",
                 "calls": []
               }
             }
@@ -1110,7 +1059,7 @@
           "content": [
             {
               "type": "text",
-              "text": "The run was cancelled.\ncleanup: verified"
+              "text": "The run was cancelled.\ncleanup: deferred"
             }
           ],
           "isError": true,
@@ -1120,7 +1069,7 @@
               "run": {
                 "run_id": "0123456789abcdef0123456789abcdef",
                 "status": "cancelled",
-                "cleanup": "verified",
+                "cleanup": "deferred",
                 "calls": []
               }
             }
@@ -1137,7 +1086,7 @@
           "content": [
             {
               "type": "text",
-              "text": "The script failed with a runtime error.\nerror: RuntimeError at Running: Error: synthetic\ncleanup: verified"
+              "text": "The script failed with a runtime error.\nerror: RuntimeError at Running: Error: synthetic\ncleanup: deferred"
             }
           ],
           "isError": true,
@@ -1147,7 +1096,7 @@
               "run": {
                 "run_id": "0123456789abcdef0123456789abcdef",
                 "status": "failed",
-                "cleanup": "verified",
+                "cleanup": "deferred",
                 "error": {
                   "code": "RuntimeError",
                   "stage": "Running",
@@ -1169,7 +1118,7 @@
           "content": [
             {
               "type": "text",
-              "text": "The Worker ended before the run finished.\nerror: WorkerTerminated at Running: worker exit\ncleanup: verified"
+              "text": "The Worker ended before the run finished.\nerror: WorkerTerminated at Running: worker exit\ncleanup: deferred"
             }
           ],
           "isError": true,
@@ -1179,7 +1128,7 @@
               "run": {
                 "run_id": "0123456789abcdef0123456789abcdef",
                 "status": "failed",
-                "cleanup": "verified",
+                "cleanup": "deferred",
                 "error": {
                   "code": "WorkerTerminated",
                   "stage": "Running",
@@ -1201,7 +1150,7 @@
           "content": [
             {
               "type": "text",
-              "text": "Cleanup after the run could not be verified; later runs are refused until the owner recovers.\nerror: CleanupFailed at Reaped: reap not verified\ncleanup: failed"
+              "text": "Cleanup after the run could not be verified; later runs are refused until the owner recovers.\nerror: CleanupFailed at Reaped: reap not verified\ncleanup: deferred"
             }
           ],
           "isError": true,
@@ -1211,7 +1160,7 @@
               "run": {
                 "run_id": "0123456789abcdef0123456789abcdef",
                 "status": "failed",
-                "cleanup": "failed",
+                "cleanup": "deferred",
                 "error": {
                   "code": "CleanupFailed",
                   "stage": "Reaped",
@@ -1233,7 +1182,7 @@
           "content": [
             {
               "type": "text",
-              "text": "The request exceeded a Gateway resource limit.\nerror: ResourceLimitExceeded at Running: bridge\ncleanup: verified"
+              "text": "The request exceeded a Gateway resource limit.\nerror: ResourceLimitExceeded at Running: bridge\ncleanup: deferred"
             }
           ],
           "isError": true,
@@ -1243,7 +1192,7 @@
               "run": {
                 "run_id": "0123456789abcdef0123456789abcdef",
                 "status": "failed",
-                "cleanup": "verified",
+                "cleanup": "deferred",
                 "error": {
                   "code": "ResourceLimitExceeded",
                   "stage": "Running",
@@ -1269,7 +1218,7 @@
           "content": [
             {
               "type": "text",
-              "text": "The request exceeded a Gateway resource limit.\ncleanup: verified"
+              "text": "The request exceeded a Gateway resource limit.\ncleanup: deferred"
             }
           ],
           "isError": true,
@@ -1279,7 +1228,7 @@
               "run": {
                 "run_id": "0123456789abcdef0123456789abcdef",
                 "status": "completed",
-                "cleanup": "verified",
+                "cleanup": "deferred",
                 "calls": []
               },
               "limit": {
@@ -1321,13 +1270,19 @@
           "content": [
             {
               "type": "text",
-              "text": "Cleanup after the run could not be verified; later runs are refused until the owner recovers."
+              "text": "Cleanup after the run could not be verified; later runs are refused until the owner recovers.\ncleanup: unknown"
             }
           ],
           "isError": true,
           "structuredContent": {
             "codemode": {
-              "error": "CleanupFailed"
+              "error": "CleanupFailed",
+              "run": {
+                "run_id": null,
+                "status": "failed",
+                "cleanup": "unknown",
+                "calls": []
+              }
             }
           },
           "_meta": {

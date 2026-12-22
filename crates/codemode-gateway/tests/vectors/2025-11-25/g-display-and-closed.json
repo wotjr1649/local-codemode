@@ -160,7 +160,8 @@
             "query": "title-MATCH"
           }
         }
-      }
+      },
+      "after": "response:0"
     },
     {
       "send": {
@@ -174,7 +175,8 @@
             "tool_id": "echo"
           }
         }
-      }
+      },
+      "after": "response:1"
     },
     {
       "send": {
@@ -188,7 +190,8 @@
             "tool_id": "echo"
           }
         }
-      }
+      },
+      "after": "response:2"
     },
     {
       "send": {
@@ -201,7 +204,8 @@
             "query": "plain"
           }
         }
-      }
+      },
+      "after": "response:3"
     }
   ],
   "expected": {
@@ -218,7 +222,7 @@
           },
           "serverInfo": {
             "name": "codemode-gateway",
-            "version": "0.3.1"
+            "version": "0.4.0"
           }
         }
       },

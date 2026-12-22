@@ -5,11 +5,13 @@ const pairs = [
   ["__codemode__", "run_code"],
   ["other", "echo"],
 ];
-pairs.map(([server, tool]) => {
+const refusals = [];
+for (const [server, tool] of pairs) {
   try {
-    tools.call(server, tool, {});
-    return ["dispatched"];
+    await tools.call(server, tool, {});
+    refusals.push(["dispatched"]);
   } catch (e) {
-    return [e.name, e.status, e.code];
+    refusals.push([e.name, e.status, e.code]);
   }
-});
+}
+refusals;

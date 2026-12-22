@@ -24,8 +24,10 @@ pub const NOT_DISPATCHED: &str = "not_dispatched";
 pub const HOST_RESPONSE_BYTES: &str = "host_response_bytes";
 pub const DOWNSTREAM_SENDS: &str = "downstream_sends";
 pub const DOWNSTREAM_RECEIVE_BYTES: &str = "downstream_receive_bytes";
-/// `observed` for exhausted downstream sends: the send that was refused (the sends made stay at most 32).
-pub const SENDS_OBSERVED: u64 = crate::guard::REQUEST_MESSAGES as u64 + 1;
+/// The send that was refused: one past the request's own cap.
+fn sends_observed(owner: &RequestBudget) -> u64 {
+    u64::from(owner.sends_cap()) + 1
+}
 pub const RESPONSE_RECEIVED: &str = "response_received";
 pub const OUTCOME_UNKNOWN: &str = "outcome_unknown";
 
@@ -161,7 +163,7 @@ pub fn send_limit(error: &SendError, scope: &RequestScope<'_>) -> Option<(&'stat
         SendError::ResourceLimit { dispatched, .. } if *dispatched && scope.over_receive_cap() => {
             Some((DOWNSTREAM_RECEIVE_BYTES, scope.received()))
         }
-        SendError::ResourceLimit { .. } => Some((DOWNSTREAM_SENDS, SENDS_OBSERVED)),
+        SendError::ResourceLimit { .. } => Some((DOWNSTREAM_SENDS, sends_observed(scope.owner()))),
         _ => None,
     }
 }
@@ -246,7 +248,7 @@ pub(crate) fn result_trip_line(
                 owner.bytes.load(std::sync::atomic::Ordering::Relaxed),
             )
         } else {
-            (DOWNSTREAM_SENDS, SENDS_OBSERVED)
+            (DOWNSTREAM_SENDS, sends_observed(owner))
         };
         set_limit(&mut result, kind, observed);
     }

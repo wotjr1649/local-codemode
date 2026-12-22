@@ -1,7 +1,7 @@
 # Gateway and Broker design inputs
 
 - This document is design input for the Gateway and Broker (M2 and later), except §10 to §13, which are the binding contract of the implemented part of M2 (§10 the first M2 change: synthetic Gateway; §11 the second: the `run_code` relay, which since P3 runs any code that passes its admission checks inside the restricted Worker), of M3 (§12: the one decision function and the ordering of sends, receipts and cancellation) and of the first M4 change (§13: the HTTP peer, proved against a synthetic fake only), each as [D-17](decisions.md#d-17) phase P4 amends it: the downstream is the set of MCP servers the user registered in the settings file (stdio and HTTP, several at once), registration is the grant, and Microsoft Learn is an ordinary registered HTTP server. §10 and §11 settle the §7 inputs listed in its disposition tables. Everything else stays design input and grants no authority to run anything. The owning M2 or M3 change spec restates and approves it (the change spec of that stage restates M4 and M5 inputs). This document alone does not widen implementation, real MCP connections or execution scope.
-- Current decisions and contracts take precedence over this document: [D-5](decisions.md#d-5), [D-9](decisions.md#d-9)–[D-13](decisions.md#d-13), [product §3–§6](product.md#3-stages). The second M2 change raised the internal IPC to version 2 ([ipc-protocol](ipc-protocol.md)); the Mock Broker inside cli ([run-code §4](run-code.md#4-mock-broker-registration-and-authorization)) stays for `codemode run-code` only, and the relay path uses the Gateway Broker (§11). The Gateway is a separate executable `codemode-gateway.exe` of the library crate `codemode-gateway`, and it communicates with the gate core `codemode.exe` only through a narrow, versioned relay contract ([D-11](decisions.md#d-11)). Within this document §12 binds over §10 and §11 wherever they differ ([§12.1](#121-scope-precedence-and-versions)), and §13 binds over them for a registered HTTP server.
+- Current decisions and contracts take precedence over this document: [D-5](decisions.md#d-5), [D-9](decisions.md#d-9)–[D-13](decisions.md#d-13), [product §3–§6](product.md#3-stages). The internal IPC is at version 3 ([ipc-protocol](ipc-protocol.md)); the Mock Broker inside cli ([run-code §4](run-code.md#4-mock-broker-registration-and-authorization)) stays for `codemode run-code` only, and the relay path uses the Gateway Broker (§11). The Gateway is a separate executable `codemode-gateway.exe` of the library crate `codemode-gateway`, and it communicates with the gate core `codemode.exe` only through a narrow, versioned relay contract ([D-11](decisions.md#d-11)). Within this document §12 binds over §10 and §11 wherever they differ ([§12.1](#121-scope-precedence-and-versions)), and §13 binds over them for a registered HTTP server.
 
 ## 1. Execution modes
 
@@ -10,7 +10,7 @@
 
 | Mode | Public tools | Generated-code execution | Security claim | Deployment condition |
 |---|---|---|---|---|
-| G (default) | Exactly three: `search_tools(query, cursor)`, `get_tool_definition(server_id, tool_id)`, `run_code(code, input)` | A new Native Worker ([native-gate](native-gate.md)) runs any code that passes the admission checks of [§11.1](#111-execution-scope-and-fixtures) (frame, `announced` pairs, size caps); no grant is needed | Worker isolation by the Native requirements N-01–N-09 ([native-gate §8](native-gate.md#8-acceptance-tests-and-residual-risks)), credited at run time from the release conformance run ([native-gate §4](native-gate.md#4-capability-acceptance)); Broker authorization only after [N-10](#n-10) PASS | Host built-in Code Mode OFF. The same downstream server is not registered directly with the Host |
+| G (default) | Exactly three: `search_tools(query, cursor)`, `get_tool_definition(server_id, tool_id)`, `run_code(code, input, timeout_seconds)` | A fresh JavaScript runtime in a Native Worker of this session ([ipc-protocol §1](ipc-protocol.md#1-run-state), [native-gate](native-gate.md)) runs any code that passes the admission checks of [§11.1](#111-execution-scope-and-fixtures) (frame, `announced` pairs, size caps); no grant is needed | Worker isolation by the Native requirements N-01–N-09 ([native-gate §8](native-gate.md#8-acceptance-tests-and-residual-risks)), credited at run time from the release conformance run ([native-gate §4](native-gate.md#4-capability-acceptance)); Broker authorization only after [N-10](#n-10) PASS | Host built-in Code Mode OFF. The same downstream server is not registered directly with the Host |
 | H (optional, user setting) | Each downstream tool the Broker authorized, as its own MCP tool. No `run_code`. `search_tools` and `get_tool_definition` are not exposed until the M2 spec is revised and audited (§7 10) | The product runs nothing. No Worker. Results flow into Host code | No code-isolation claim. Only Broker authorization, credential custody and per-request budgets ([N-10](#n-10)) | Assumes Host built-in Code Mode ON. If it is off, the Host calls Broker-direct tools directly; this is allowed and authorized but is excluded from H measurements and claims. The same downstream server is not registered directly with the Host |
 | X (on hold) | Mixing G and Host Code Mode through Codex `direct_only_tool_namespaces` | — | — | On hold until that Codex feature is stable; reviewed again after it is stable |
 
@@ -53,14 +53,28 @@
 
 ## 3. Budgets
 
-- **admission:** Across the whole Host process, the Gateway has 1 active request and a waiting queue of 32. `search_tools`, `get_tool_definition`, `run_code` and H Broker-direct tool calls all count here. One Broker-direct call is one request. Calls that Host code makes in parallel also follow active 1 / waiting 32, so they are serialized or refused by the waiting deadline. A waiting request that cannot start processing within 5 s of acceptance is also refused. Catalog collection steps ([§12.7](#127-catalog-projection-and-metadata)) are an internal requester of this same admission, not a nested one: a step takes the slot only while no Host work request is active or waiting and holds it for at most 3 s.
-- **Request-owned budget:** Each request has input 1 MiB, output 1 MiB, cumulative bridge receive 1 MiB and 32 downstream requests; the downstream send and receive budgets are totals over every server the request reaches ([§10.7](#107-io-guard-admission-and-budgets)). Worker/bridge bytes and call counts keep accumulating in this budget, and intermediate stage transitions do not reset the counters.
-- **deadline:** `search_tools`, `get_tool_definition` and H Broker-direct calls get 40 s from processing start (the session's first H tools/list collects the catalog inside the 40 s, for at most 30 s, [§10.4](#104-tools-per-mode)). `run_code` gets 10 s of preparation for input validation, probe, prepare and Ready, 20 s of execution activated when Start is sent (including all MCP/bridge waits), and a separate 5 s for reaping. Excluding the waiting queue, the maximum stage time is preparation 10 s + execution 20 s + reaping 5 s; even if preparation takes 6 s, execution can use 20 s after a successful Ready. A stage that ends early does not raise another stage's limit. Slow frames before and after Host input receipt are also bounded by the admission/preparation deadline and size limits. The relay composition is [§11.8](#118-budgets-and-the-deadline-composition): after reaping, a 5 s post-stop inspection and a 1 s result transport allowance give the Gateway backstop T0 + 41 s, and the Host-visible worst case from the complete request line is up to 5 s admission + 41 s + 5 s response write (51 s) for `run_code` and 5 s + 40 s + 5 s (50 s) for a direct call, plus the line receipt (up to 2 s, from the first byte: 53 s and 52 s, within Codex's 60 s default `tool_timeout_sec`).
+- **admission:** Requests of the Host process are admitted by class. Each class has its own active places, and one waiting queue of 32 holds all of them ([§10.7](#107-io-guard-admission-and-budgets)).
+
+  | Class | Requests | Active at once | Waits for a place at most |
+  |---|---|---|---|
+  | Run | `run_code` | scripts per Worker × Workers per session ([ipc-protocol §3](ipc-protocol.md#3-p0-limits)) | 60 s from acceptance |
+  | Direct | `get_tool_definition`, H Broker-direct calls, the session's first H tools/list | 4 | 5 s |
+  | Read | `search_tools`, a later H tools/list (they read memory only) | 1 | 5 s |
+
+  One Broker-direct call is one request. Catalog collection steps ([§12.7](#127-catalog-projection-and-metadata)) are an internal requester of this same admission, not a nested one: a step takes one direct place only while no direct request waits, ignores runs and holds it for at most 3 s.
+- **Request-owned budget:** Each request has input 1 MiB, output 1 MiB, cumulative bridge receive 1 MiB and its own count of downstream requests: 160 for a `run_code` run, 32 for any other request. The downstream send and receive budgets are totals over every server the request reaches ([§10.7](#107-io-guard-admission-and-budgets)). Worker/bridge bytes and call counts keep accumulating in this budget, and intermediate stage transitions do not reset the counters. Each request also has its own deadline and trip.
+- **deadline:** `search_tools`, `get_tool_definition` and H Broker-direct calls get 40 s from processing start (the session's first H tools/list collects the catalog inside the 40 s, for at most 30 s, [§10.4](#104-tools-per-mode)). A `run_code` run has no single fixed deadline: its wait for a Worker, the Worker's answer to it and its run time of `timeout_seconds` are bounded one by one ([§11.8](#118-budgets-and-the-deadline-composition)). The Host-visible worst case, counted from the first byte of the request line, is 52 s for a direct call and `timeout_seconds` + 87 s for `run_code`, at most 3687 s; the plugin entry sets the Host's tool timeout above it.
 - **Charging:** The downstream request of a definition lookup and later authorized resource/prompt calls are charged once per downstream send; the pages of the collection steps of the session's first H tools/list are charged per step (8 sends and 1 MiB received each) under that list's request scope, outside the request's totals ([§10.4](#104-tools-per-mode)); `search_tools` and later H lists read the catalog and send nothing, and the sends of background collection steps are charged to no Host request ([§12.7](#127-catalog-projection-and-metadata)). Local operations with no real send need not charge the remote call count, but they use the request/queue/deadline/input-output budgets. Refused requests also bear admission/input-check costs and limits, and the remote call count is charged when the send starts. On excess, the request does not succeed truncated but ends with an explicit error. Decoders/HTTP bodies also do not allocate the whole body without limit before the cumulative check.
 - **Cache:** There is no cross-request cache of run results, definitions or Host input ([product §5](product.md#5-deferred-items-and-release-conditions)). Metadata that a request fetches itself (a definition lookup) is held only within that request's receive/output budget and is discarded when the request ends. The one cross-request store is the in-memory tool catalog of server-provided tool metadata that backs discovery ([§12.7](#127-catalog-projection-and-metadata)): it has total byte and tool limits, eviction, expiry and invalidation, is never written to disk and grants nothing. Host/model caches in performance comparisons continue to be measured separately from the product cache.
-- **Notifications:** Asynchronous change/progress notifications use the receive budget of the active request when they can be attributed to it. Notifications and control messages outside a request are limited per MCP connection to 32 messages and 1 MiB per fixed 5 s window, plus a queue of 32; on excess or a parse violation that connection is closed for the process (a violation never restarts a link, [§10.6](#106-synthetic-server-child-supervision-and-the-downstream-connection)). When a tools change invalidates the current metadata, that request ends with an explicit error, that server's catalog entry drops to `pending` ([§12.7](#127-catalog-projection-and-metadata)) and no synchronous endless re-discovery is done.
-- **Connections:** At most 32 allowed server connections per session; the registry allows at most 64 effective servers, one link each, and at most 8 links are live at once, stdio and HTTP together ([§10.2](#102-settings-profiles-and-registration), [§10.6](#106-synthetic-server-child-supervision-and-the-downstream-connection)). A link starts on need (a call, a definition lookup or a catalog collection step), charged to no request, and starts again after a normal stop or, for a later request, after an exit, a start timeout or a failed start; 3 failed starts or unrequested exits since the link's last normal stop close it for the process (§10.6). No separate, unaccounted discovery path exists outside the given connections/requests: collection steps carry their own budget ([§12.7](#127-catalog-projection-and-metadata)). A server connection is the MCP binding; for a remote server ([§13](#13-m4-first-change-microsoft-learn-read-only-connection)) the HTTP connections are one per send, are not server connections and are bounded by the 32-send budget with one in flight.
+- **Notifications:** Asynchronous change/progress notifications use the receive budget of every request with an operation open on that link ([§10.6](#106-synthetic-server-child-supervision-and-the-downstream-connection)). Notifications and control messages outside a request are limited per MCP connection to 32 messages and 1 MiB per fixed 5 s window, plus a queue of 32; on excess or a parse violation that connection is closed for the process (a violation never restarts a link, [§10.6](#106-synthetic-server-child-supervision-and-the-downstream-connection)). When a tools change invalidates the current metadata, that request ends with an explicit error, that server's catalog entry drops to `pending` ([§12.7](#127-catalog-projection-and-metadata)) and no synchronous endless re-discovery is done.
+- **Connections:** At most 32 allowed server connections per session; the registry allows at most 64 effective servers, one link each, and at most 8 links are live at once, stdio and HTTP together ([§10.2](#102-settings-profiles-and-registration), [§10.6](#106-synthetic-server-child-supervision-and-the-downstream-connection)). A link starts on need (a call, a definition lookup or a catalog collection step), charged to no request, and starts again after a normal stop or, for a later request, after an exit, a start timeout or a failed start; 3 failed starts or unrequested exits since the link's last normal stop close it for the process (§10.6). No separate, unaccounted discovery path exists outside the given connections/requests: collection steps carry their own budget ([§12.7](#127-catalog-projection-and-metadata)). A server connection is the MCP binding; for a remote server ([§13](#13-m4-first-change-microsoft-learn-read-only-connection)) the HTTP connections are one per send, one per open request at a time ([§13.4](#134-transport-a-gateway-owned-peer-behind-the-guard)), are not server connections and are bounded by each request's send budget.
 - **Meaning:** This does not cap the lifetime total of repeated requests. Finite active/waiting/unit request and notification limits and the bounded catalog without cross-request caches of run results control memory and work. All related limits are part of P0 ([ipc-protocol §3](ipc-protocol.md#3-p0-limits)), and the core sets the isolation policy, P0 limits and per-run call budgets independently of Gateway input ([D-11](decisions.md#d-11)).
+
+**Gateway memory (computed, not measured).** At most 516 downstream calls can be open at once: 64 runs × 8 calls and the
+4 direct places, one of which a collection step may hold. With every one an HTTP POST holding a response at its raw cap (about 1.08 MiB,
+[§13.4](#134-transport-a-gateway-owned-peer-behind-the-guard)) the buffers are about 556 MiB, and the receive budgets of
+64 runs add 64 MiB: about 620 MiB for the Gateway. No separate cap enforces this sum. The memory of the Workers is bounded
+by [ipc-protocol §3](ipc-protocol.md#3-p0-limits).
 
 ## 4. External call semantics
 
@@ -82,7 +96,7 @@
 
 - The M2 change fixes the real MCP tool names and input/output schemas. Full schemas are not injected into context every time; definitions are returned only when needed. Real server commands not chosen yet are not specified as if they were executable.
 - **Compatibility tests (M4–M5):** initialization/version negotiation and capabilities, pagination, tools change notifications, distinguishing JSON-RPC errors from tool isError, text/image/audio/structured results, progress and cancellation, authentication/session isolation, transport termination. The supported generations are [product §4](product.md#4-mcp-version-principles) and [D-10](decisions.md#d-10), fixed by per-generation evidence of what real Hosts/SDKs negotiated (§9). A supported-version mismatch is not ignored. Streamable HTTP origin/authentication/session handling and local stdio lifecycle are checked separately.
-- **Preservation:** An explicit intermediate representation keeps the type, order and metadata of every content block. Binary data that passes through the Worker is handled as base64 plus type information counted in the budget, and is restored to a supported type in the final MCP response. URLs are not fetched automatically, and image/audio is not silently dropped as text. If a version, type or size cannot be handled, it is refused before dispatch or marked as an explicit error after the response is received, and the remote-effect state is preserved (not flattened into success text). The same limits apply to conversion between Runtimes and to held definitions. The result layers (per-revision MCP adapter, Gateway control result, Worker data contract) are in [D-11](decisions.md#d-11), and the result format of the current IPC v2 is in [ipc-protocol §4](ipc-protocol.md#4-message-bodies-and-correlation).
+- **Preservation:** An explicit intermediate representation keeps the type, order and metadata of every content block. Binary data that passes through the Worker is handled as base64 plus type information counted in the budget, and is restored to a supported type in the final MCP response. URLs are not fetched automatically, and image/audio is not silently dropped as text. If a version, type or size cannot be handled, it is refused before dispatch or marked as an explicit error after the response is received, and the remote-effect state is preserved (not flattened into success text). The same limits apply to conversion between Runtimes and to held definitions. The result layers (per-revision MCP adapter, Gateway control result, Worker data contract) are in [D-11](decisions.md#d-11), and the result format of the current IPC is in [ipc-protocol §4](ipc-protocol.md#4-message-bodies-and-correlation).
 - **JS:** The choice to implement the product in Rust does not guarantee that third-party SDKs/interpreters are implemented internally in Rust. Trusted Rust Native bindings are distinct from the FFI ban for generated JS. Hiding Runtime APIs alone does not replace Native blocking tests. The engine-selection criteria are in [workspace §2](workspace.md#2-cargo-and-package-boundaries).
 
 ## 6. Claim rules and measurement
@@ -100,20 +114,20 @@
 
 ## 7. M2 design inputs
 
-These are the M2 design inputs of user decision round 14. This list does not authorize implementation or contract changes; at M2 start it moves into the M2 change spec and gets an independent audit. The first M2 change settled the items as the first disposition table after the list says, and the second M2 change settled the items assigned to it as the second table says (item 11 stays deferred to M4). The same decision's One-shot Worker and the absence of cross-request state visible to generated code remain, with one exception: the catalog of server-provided tool metadata that backs discovery ([§12.7](#127-catalog-projection-and-metadata), [product R-07](product.md#r-07)). [product §2 and §5](product.md#5-deferred-items-and-release-conditions) owns the conditions for reopening the rest.
+These are the M2 design inputs of user decision round 14. This list does not authorize implementation or contract changes; at M2 start it moves into the M2 change spec and gets an independent audit. The first M2 change settled the items as the first disposition table after the list says, and the second M2 change settled the items assigned to it as the second table says (item 11 stays deferred to M4). Of the same decision, the One-shot Worker was replaced by a Worker that serves one session ([D-21](decisions.md#d-21)); the absence of cross-request state visible to generated code remains, each script getting a fresh runtime, with one exception: the catalog of server-provided tool metadata that backs discovery ([§12.7](#127-catalog-projection-and-metadata), [product R-07](product.md#r-07)). [product §2 and §5](product.md#5-deferred-items-and-release-conditions) owns the conditions for reopening the rest.
 
 1. Error semantics for Host callers: returning a failed run as `isError=true` and putting the Host-only ExecutionResult in `structuredContent`. Semantics and diagnostics for the misconfiguration where Host Code Mode is on in G (nesting where Host code calls `run_code`).
 2. JS error model: `tools.call` throws failures as typed exceptions (status, code, detail). outcome_unknown is a separate type and is not retried automatically. Limit-exceeded errors carry the observed size and the kind of limit.
 3. TS declarations: generated from JSON Schema. Downstream descriptions are treated as untrusted text, length-limited and escaped, and grant no permission.
 4. In-code discovery (search/describe): a bridge path that uses the same Broker decision (§2) and the §3 budgets.
-5. A cap on the number of bridge calls in progress at the same time within one run (keeping synchronous `tools.call` and the hold on parallel Promise calls are in [product §5 and §6](product.md#5-deferred-items-and-release-conditions)).
+5. A cap on the number of bridge calls in progress at the same time within one run (synchronous `tools.call` was replaced by Promises, [D-21](decisions.md#d-21)).
 6. Source separation: distinguish Gateway state from downstream content (for example, Gateway state goes only in `structuredContent` fields).
-7. The 20 s execution limit includes all MCP waits. It is to be measured again with real MCP in M4.
+7. A run's time ([§11.8](#118-budgets-and-the-deadline-composition)) includes all MCP waits. It is to be measured again with real MCP in M4.
 8. (Superseded) MCP protocol version: superseded by [product §4](product.md#4-mcp-version-principles) and [D-10](decisions.md#d-10) (latest revision first with compatibility for earlier generations, conservative cache hints, the Host generation judged only by observation). Observation of the negotiated generation is §9.
 9. Host MCP output limit: Claude Code's `MAX_MCP_OUTPUT_TOKENS` defaults to 25,000 tokens, and text over 50,000 characters is saved to a file. Decide its relation to the product's 1 MiB output.
 10. Per-tool exposure in H: the naming rule, list size, whether `search_tools` and `get_tool_definition` are exposed alongside (not exposed until decided), and the relation to Host permission rules (per tool name). The budget gaps are also decided:
     - Do admission and budgets apply to tools/list generation that the Host starts?
-    - The cost of fetching definitions again on each call without a cache, and whether it fits within the budget of 32 downstream requests.
+    - The cost of fetching definitions again on each call without a cache, and whether it fits within the request's budget of downstream requests.
     - Is listChanged sent to the Host when the downstream list changes?
 11. doctor: a warning about direct Host registration of the same downstream server, and a report of the mode hint check result (match, contradiction, UNVERIFIED). Duplicate-registration detection reads only server-identifying fields from Host settings files (`~/.claude.json`, `.mcp.json`, `~/.codex/config.toml` and so on). env and header values are not parsed, stored or printed. If the format cannot be parsed, the result is UNVERIFIED.
 12. Mode profile: fields, location, schema (including the expected Host), and the handling when several Hosts share one Gateway ([R-01](product.md#r-01)).
@@ -140,7 +154,7 @@ These are the M2 design inputs of user decision round 14. This list does not aut
 | 2 JS error model | [§11.5](#115-worker-js-surface-and-result-conversion) |
 | 3 TS declarations | [§11.7](#117-ts-declarations) |
 | 4 In-code discovery | [§11.5](#115-worker-js-surface-and-result-conversion) and [§11.6](#116-reserved-discovery-id-routing-authorization-and-accounting) |
-| 5 Concurrent bridge calls | One in flight ([§11.4](#114-internal-ipc-version-2)) |
+| 5 Concurrent bridge calls | Several open at once within the limits of [ipc-protocol §3](ipc-protocol.md#3-p0-limits) ([§11.6](#116-reserved-discovery-id-routing-authorization-and-accounting)) |
 | 11 Duplicate registration detection | Deferred to M4 and explicitly unresolved; synthetic smoke is no evidence of safety against it |
 
 ## 8. Authorization and verified-build gates and Host support table
@@ -179,7 +193,7 @@ This section is the binding contract of the first M2 change as P4 amends it: the
 
 - "Host" is the Host app (Claude Code or Codex) connected over stdio; a "registered server" is an entry of the settings registry (§10.2), and its "link" is the Gateway's connection state for it (§10.6); "synth" is the synthetic test server (§10.6). Where §10 to §12 describe the downstream as synth (its pipes, I/O, exit, latch and replies), the rule holds for the link of every registered stdio server, and the rules that are not about a child (guard, receipts, results) hold for every link. "install directory" and "state root" are the directories found by §10.2; "send start" is the moment the Gateway begins writing a message to a link (a stdio server's stdin, or the send start of [§13.7](#137-time-cancellation-receipts-and-unknown-outcomes)).
 - The Gateway depends on no sandbox, MXC, protocol or Worker code, and protocol and Worker gain no MCP dependency. `codemode.exe`, `codemode-worker.exe` and the IPC change only as §11 states.
-- Apart from the HTTP peer of the registered HTTP servers ([§13](#13-m4-first-change-microsoft-learn-read-only-connection)), the Gateway has no network client code; it installs no tracing subscriber, sends no diagnostics, and its child processes are the registered stdio servers and, once per `run_code`, the core ([§11.2](#112-process-chain-and-relay-transport)).
+- Apart from the HTTP peer of the registered HTTP servers ([§13](#13-m4-first-change-microsoft-learn-read-only-connection)), the Gateway has no network client code; it installs no tracing subscriber, sends no diagnostics, and its child processes are the registered stdio servers and the cores, one per Worker ([§11.2](#112-process-chain-and-relay-transport)).
 
 ### 10.2 Settings, profiles and registration
 
@@ -187,7 +201,7 @@ This section is the binding contract of the first M2 change as P4 amends it: the
 - State root: one function of the install directory D and the two Known Folders. When D is named as a version `X.Y.Z` (three decimal parts, no leading zero except `0`) and its parent equals the canonical `<Known Folder LocalAppData>\local-codemode\bin` (ASCII case-insensitive), the state root is `<Known Folder Profile>\.local-codemode`; a Known Folder that cannot be read in that case refuses the start (`InstallDir`), with no fallback. Any other D (a test tree, the release-byte conformance root) keeps the path rule: its parent when its final name is `bin` (ASCII case-insensitive), else the install directory itself. The Known Folders come from `SHGetKnownFolderPath` with `KF_FLAG_DEFAULT_PATH` and no token (`KF_FLAG_DEFAULT` would expand `USERPROFILE` from the environment); environment variables, the working directory, marker files, project content and arguments do not choose the root (the rule of [native-gate §6](native-gate.md#6-creation-and-supervision), which the core uses too). It holds `settings.json` and `records\` ([§10.11](#1011-local-records-and-the-host-smoke)). `doctor` and the settings load create nothing; only the record writer creates `records\`. The one `unsafe` call is the Known Folder lookup, `known_folder` in `src/root.rs` ([workspace §2](workspace.md#2-cargo-and-package-boundaries)).
 - File: `<state root>\settings.json`, at most 64 KiB, read once at start and then fixed; a missing file means the defaults `{"version":3}`. `codemode-gateway setup` ([§10.3](#103-start-mode-hints-and-host-identity)) writes `{"version":3,"mode":"G","record":true}` and a newline when there is no file; its effective profile equals the missing-file defaults (a unit test compares them). The load, the version check and the refusal reasons are in [§12.2](#122-settings-origin-and-format-selection). Servers are registered only in this user settings file, globally or per repository path; repository files are never read, searched or followed to choose or register one.
 - Format (version 3, the only one): `{"version":3,"mode":"G"|"H","hosts":{"claude-code":{"mode":"G"|"H"},"codex":{"mode":"G"|"H"}},"record":true|false,"servers":{...},"repositories":{...}}`. Only `version` is required and any other member refuses at every level; each `hosts` entry is an object whose only member is the optional `mode`. The effective mode is `hosts[host].mode`, else `mode`, else G, where `host` is the `--host` value or, without it, the Host selected by the first client identity ([§10.3](#103-start-mode-hints-and-host-identity)); with no Host the `hosts` object is validated and ignored. `record` defaults to true. A file without `servers` and `repositories` registers no server: G reaches `run_code` by its mode alone and H has no `run_code` ([§12.5](#125-the-decision)). The record label (§10.11) is that Host (`claude-code` or `codex`), or `default` when there is none. Versions 1 and 2, their profiles and `--profile` were removed in P4.
-- Registry: `servers` maps server IDs to entries; `repositories` maps repository keys (below) to objects whose one member `servers` has the same form. A server ID matches `[a-z0-9-]{1,32}`, so `<id>__<tool>` splits at its first `__`; the reserved discovery ID `__codemode__` ([§11.6](#116-reserved-discovery-id-routing-authorization-and-accounting)) is outside that grammar and is also refused by name. An ID is unique across `servers` and every repository's `servers` (`SettingsDuplicate`). An entry has `transport` (required, `"stdio"` or `"http"`), the optional `keepAlive` (`true` or `false`, default `false`; a link with `keepAlive: true` is never stopped for idleness, eviction or collection cleanup, [§10.6](#106-synthetic-server-child-supervision-and-the-downstream-connection)) and the optional `allow`: at most 64 distinct non-empty strings of at most 128 bytes without control characters, never `*`; omitted means every tool the server lists, `[]` means none (the server is registered but never started); a repeated name is `SettingsDuplicate`.
+- Registry: `servers` maps server IDs to entries; `repositories` maps repository keys (below) to objects whose one member `servers` has the same form. A server ID matches `[a-z0-9-]{1,32}`, so `<id>__<tool>` splits at its first `__`; the reserved discovery ID `__codemode__` ([§11.6](#116-reserved-discovery-id-routing-authorization-and-accounting)) is outside that grammar and is also refused by name. An ID is unique across `servers` and every repository's `servers` (`SettingsDuplicate`). An entry has `transport` (required, `"stdio"` or `"http"`), the optional `keepAlive` (`true` or `false`, default `false`; a link with `keepAlive: true` is never stopped for idleness, eviction or collection cleanup, [§10.6](#106-synthetic-server-child-supervision-and-the-downstream-connection)), the optional `parallel` (`true` or `false`, default `true`; `false` allows one listing or call in flight on that server's link, [§10.6](#106-synthetic-server-child-supervision-and-the-downstream-connection)) and the optional `allow`: at most 64 distinct non-empty strings of at most 128 bytes without control characters, never `*`; omitted means every tool the server lists, `[]` means none (the server is registered but never started); a repeated name is `SettingsDuplicate`.
   - stdio: `command` (required), `args` (at most 32 strings of at most 1024 bytes, no NUL) and `env` (at most 16 entries; a name matches `[A-Za-z_][A-Za-z0-9_]{0,127}`, is not `SystemRoot` and is unique case-insensitively). `command` is an absolute path (a drive letter, `:` and `\` components, no `.`, `..` or empty component, none of `/ : * ? " < > |`, at most 260 bytes, a last component not ending in `.` or a space, not a drive root, not required to exist at load) or a bare name (1–64 bytes of `[A-Za-z0-9._+-]`, neither `.` nor `..`, not ending in `.`) resolved at the start ([§10.6](#106-synthetic-server-child-supervision-and-the-downstream-connection)). When `command` names a `.cmd` or `.bat` file, `args` may not contain `"`, `%`, CR or LF.
   - http: `url` (required) and `headers` (at most 4), with the rules of [§13.1](#13-m4-first-change-microsoft-learn-read-only-connection).
   - A member of the other transport, or any other member, refuses.
@@ -239,11 +253,11 @@ This section is the binding contract of the first M2 change as P4 amends it: the
     `{server_id, tool_id, title?, description, input_schema, output_schema?, ts}`, where `ts` is the TS declaration of
     [§11.7](#117-ts-declarations). An unknown server and a denied pair give the same denial with no send; an unavailable
     server gives its own error code. It starts the named server's link on need ([§10.6](#106-synthetic-server-child-supervision-and-the-downstream-connection)) and reads that server's live listing; it neither reads nor updates the catalog, and with no live place within 10 s it returns the Gateway `isError` result `Busy`.
-  - `run_code {code: string, input?: any}`, described as "Runs JavaScript in a fresh isolated Worker with no file, network or process access. Call allowed tools with the synchronous tools.call(server_id, tool_id, args); tools.search(query) and tools.describe(server_id, tool_id) discover them. The value of the last expression statement is returned as JSON; there is no top-level return. No await: Promises never settle. The input argument is ignored. Limits: 64 KiB code, 20 s, 32 calls, 1 MiB result.": [§11](#11-m2-second-change-run_code-relay-contract).
+  - `run_code {code: string, input?: any, timeout_seconds?: integer 1–3600}`, described as "Runs JavaScript in an isolated Worker with no file, network or process access. Each call gets a fresh JavaScript runtime. Call allowed tools with await tools.call(server_id, tool_id, args); tools.search(query) and tools.describe(server_id, tool_id) discover them. All three return Promises; Promise.all, allSettled and race work. tools.wait(ms) resolves after ms and sends nothing: to poll, wait between status calls. A run ends only after every call and wait it started has finished. At most 8 calls run at once and may finish in any order: await writes one by one when order matters. The value of the last expression statement is returned as JSON; there is no top-level return. No other timers. The input argument is ignored. timeout_seconds: 1 to 3600, default 120. Limits: 64 KiB code, 128 calls, 1 MiB result.": [§11](#11-m2-second-change-run_code-relay-contract).
 - H lists one tool per tool that is allowed and in the `ready` catalog entries of the effective servers
   ([§12.7](#127-catalog-projection-and-metadata)), in server-ID order and each server's order, named
   `<server_id>__<tool_id>`, with title, description, inputSchema and outputSchema. A later H tools/list answers at once from
-  the catalog and sends nothing. The session's first H tools/list collects itself: inside its own admission slot it runs
+  the catalog and sends nothing. The session's first H tools/list collects itself: holding its direct place it runs
   one collection step for each server without a `ready` entry, in server-ID order, starting the links of the steps ahead
   as live places allow. Each step counts its own sends and received bytes from its start against 8 sends and 1 MiB at
   the send and receive boundaries of the list's request scope, so the list's admission, a Host cancel the guard
@@ -255,7 +269,7 @@ This section is the binding contract of the first M2 change as P4 amends it: the
   its entry `failed` with `Busy`; a start ahead that finds no place only defers to its own step. Each link a collection
   start opened (a background step's or the list's) is stopped after the step that lists it unless it has `keepAlive` or
   a request used it meanwhile. It stops collecting when every such server has had one attempt or 30 s from
-  processing start have passed (a step still waiting for its reply then ends as `Timeout`), then publishes what is `ready`, inside the request's 40 s deadline; a Host request waiting behind it gets `Busy` after its 5 s admission wait. A server without a
+  processing start have passed (a step still waiting for its reply then ends as `Timeout`), then publishes what is `ready`, inside the request's 40 s deadline. It holds one direct place meanwhile ([§10.7](#107-io-guard-admission-and-budgets)); a later list reads the catalog and does not wait for it. A server without a
   `ready` entry is left out (its reason stays in the catalog) and the Host sees the other servers' tools. Annotations are
   not forwarded, so Host permission rules cannot loosen on downstream claims. An H call splits the name at its first
   `__`, runs §10.5, then sends one downstream tools/call for exactly the released name and arguments; it does not fetch
@@ -321,7 +335,7 @@ Denial is indistinguishable per route (no existence oracle):
 | `fail` | `isError: true` with one text block |
 | `rpc-error {code?}` | a JSON-RPC error instead of a result: code `-32000` by default or `-32002` when asked, a fixed message containing a canary string |
 | `scalar` | `structuredContent` that is a JSON number (not an object) |
-| `slow` | answers after 7 s |
+| `slow {ms?, meet?}` | answers after `ms` milliseconds (1–3,600,000; default 7,000). With `meet` n (2–64) it answers as soon as n such calls wait, the last to arrive first and then the others newest first; `ms` is then the longest wait, after which it answers with a tool error |
 | `big` | one text block of 1 MiB + 1 byte |
 | `medium` | one text block of 200,000 ASCII characters (Host output-limit observation) |
 | `notify` | sends `notifications/tools/list_changed`, then answers as `echo` (under 2026-07-28, where list changes need a subscription, this is a deliberate fault injection) |
@@ -360,7 +374,7 @@ Denial is indistinguishable per route (no existence oracle):
   launcher the user registers may. A registered stdio server is trusted user code outside the sandbox, and no isolation
   of its own effects is claimed. The Gateway starts each child through `spawn.rs` with an explicit handle list (Child
   start below) and hands rmcp the guarded pipes. rmcp's child transport is not used, because it cannot take a process
-  created that way. The core is started per `run_code` from `codemode.exe` in the install directory, after the self-Job
+  created that way. A core is started once per Worker ([§11.2](#112-process-chain-and-relay-transport)) from `codemode.exe` in the install directory, after the self-Job
   assignment, and `run_code` is refused with `PolicyNotEnforceable` before any core start when the self-Job is not in place
   ([§11.2](#112-process-chain-and-relay-transport)).
 - Child start: `spawn.rs` is the only place the Gateway's product code creates a child process, for the core and for
@@ -377,9 +391,10 @@ Denial is indistinguishable per route (no existence oracle):
 
   If the wrapping fails, the check refuses, the resume fails or an unwind starts, the guard requests termination and
   observes the process object for at most 1 s. An observed exit closes the handles and the start fails. Otherwise the guard
-  moves the process into the fixed slot of its kind: the core's, or its server's (one slot per effective server, a fixed
-  array of 64 indexed by the server's position in ID order; an occupied slot refuses only that server's start, and no
-  slot is shared). These slots own children; they are not the live places of Links below, which the downstream counts
+  moves the process into the fixed slot of its kind: its core's (one slot for each of the session's Worker places,
+  [ipc-protocol §3](ipc-protocol.md#3-p0-limits)), or its server's (one slot per effective server, a fixed
+  array of 64 indexed by the server's position in ID order; an occupied slot refuses only that server's or that
+  place's start, and no slot is shared). These slots own children; they are not the live places of Links below, which the downstream counts
   over every link. A failed start returns no child, so the slot is its only owner. For the core, a refused check or a
   failed resume is `PolicyNotEnforceable` and every other failure (an occupied slot, creation, wrapping) is
   `VerificationFailed`, with no calls and no Worker. For a server, a failed start closes its link until a later request or
@@ -403,6 +418,17 @@ Denial is indistinguishable per route (no existence oracle):
 - A call or `get_tool_definition` that needs a link that is not open starts it (live places, below) and waits for it
   within its own deadline, a link already starting included; `search_tools` and a later H tools/list read the catalog and
   neither start nor wait for a link (the session's first H tools/list collects, §10.4).
+- Several open requests: one link carries the open requests of unrelated runs and direct requests at once; JSON-RPC
+  pairs replies by ID. A server with shared state (a browser page, a REPL, a transaction) can mix them, so
+  `"parallel": false` (§10.2) allows one `tools/list` or `tools/call` in flight on that link, first come first served
+  across all requests. A call still queued when its owner stops or its deadline passes is `not_dispatched`; a catalog
+  collection step does not queue behind another request and records `Busy`. A stdio line not fully handed over 5 s
+  after its first poll closes the link as `WriteStalled`, since it would hold every other request. Replies and
+  notifications are attributed as [§10.7](#107-io-guard-admission-and-budgets) states.
+- One call can end others: a link closed by a violation, an exit, a write stall or a half-written stopped line ends
+  every open call on it, those of other runs and direct requests included, as `outcome_unknown` (queued ones
+  `not_dispatched`), and a stdio server is ended. The HTTP cases are in
+  [§13.7](#137-time-cancellation-receipts-and-unknown-outcomes). Nothing is retried.
 - Latch and restart: a violation (an I/O rule of §10.7, notification excess, a malformed reply) or a negotiation refusal
   closes the link for the process, and no stop resets that. An exit, a start timeout or a failed start closes it until a
   later request or collection step that needs it starts it again. Start bound: a failed start (a start timeout included) and
@@ -427,8 +453,9 @@ Denial is indistinguishable per route (no existence oracle):
   is not yet observed each hold a place, and a kill request alone never frees one. A link's use is the last time a Host
   request or a run sent on it or received its reply; collection steps are not use. When a start needs a live place and none
   is free, the Gateway stops one candidate and the new start proceeds when that place is free. A candidate is an open link
-  without `keepAlive` and with no downstream request in flight that was last used by the active request, or that has been
-  unused for at least 60 s; the least recently used candidate goes first, and a link with a call in flight is never one.
+  without `keepAlive`, with nothing in flight and no operation open, that no other live request has used, and that the
+  needing request used itself or that no request refers to and has been unused for at least 60 s; the least recently
+  used candidate goes first, and a link with a call in flight is never one.
   With no candidate the start waits for one for at most 10 s, inside the needing request's own deadline. When the 10 s pass
   first, the call ends with the capacity refusal: for an H tool call a Gateway result `Busy` with `not_dispatched`; for a
   call relayed from a run, `not_dispatched` with `ServerUnavailable` (the IPC's closed error set has no `Busy`); for
@@ -444,13 +471,13 @@ Denial is indistinguishable per route (no existence oracle):
   since nothing was in flight.
 - Shutdown: on Host EOF, a session-ending §10.7 violation or a fatal error, the Gateway requests termination of every
   link's child at once (closing each link's Job) and observes each exit, together within at most 1 s, writes the final record version (§10.11) within 1 s (sharing that budget with a write in progress), flushes stdout and stderr, and exits through
-  process exit within 5 s in total, without waiting for the blocked stdin reader thread (a known Tokio limit). Closing the
-  Job handle at process exit then ends anything left in the Job. With a `run_code` run in progress the same events take
-  the state-dependent sequence of [§11.8](#118-budgets-and-the-deadline-composition): with an active run it waits for the
-  core until the backstop, bounded at 46 s from the event only while the Gateway stays alive and runnable. A Host that
+  process exit within 16 s of that event in total, without waiting for the blocked stdin reader thread (a known Tokio limit). Closing the
+  Job handle at process exit then ends anything left in the Job. The cores come first: each is told
+  to stop and given its cleanup time before the links are closed
+  ([§11.8](#118-budgets-and-the-deadline-composition)); the 16 s hold only while the Gateway stays alive and runnable. A Host that
   ends the Gateway's process tree or Job preempts that sequence and takes the Gateway-death path of
-  [§11.10](#1110-lifecycle-stop-causes-and-the-run-lock): the Jobs end the core, launcher and Worker, and the run lock
-  stays when a Worker may have existed.
+  [§11.10](#1110-lifecycle-stop-causes-and-the-run-lock): the Jobs end the cores, launchers and Workers, and a
+  Worker's run lock stays until a later start judges it.
 - Only `serve` assigns a process to a Job. doctor and in-process tests never do: tests use a Job provider seam, and the
   real self-Job is exercised only in disposable Gateway processes.
 
@@ -475,38 +502,49 @@ what the guard admits. The SDK line limits are set as well but are not the enfor
 | Any other notification | Dropped, counted in the control window |
 | A response or error (the Gateway sends the Host no requests) | Protocol violation: the session ends |
 
-- Admission: work requests take a slot; at most 1 active and 32 waiting across the process. The guard keeps waiting
-  requests itself and passes a work request to rmcp only when it becomes the active one, so rmcp holds at most one work
-  request plus control messages. A request arriving with all 33 slots taken gets JSON-RPC `Busy` from the guard; a waiting
-  request that cannot start within 5 s gets `Busy`. A cancel for a waiting request removes it and frees its slot with no
-  response; a cancel for the active request is passed to rmcp, and its slot is freed when the handler has ended (within
-  its deadline) and any response has been written or discarded. A repeated cancel is a no-op counted in the control
-  window. Catalog collection steps ([§12.7](#127-catalog-projection-and-metadata)) are an internal requester of this same admission, not a nested one: a step takes the slot only while no Host work request is active or waiting and holds it for at most 3 s, so a Host request that arrives during a step starts within the 5 s wait.
-- Control window: at most 32 control messages and 1 MiB per fixed 5 s window; excess ends the session.
+- Admission: work requests take a place of their class (Run, Direct or Read, [§3](#3-budgets)), with at most 32 waiting
+  across all classes. A class starts its waiting requests oldest first, and a full class holds no other. The guard keeps
+  waiting requests itself and passes a work request to rmcp only when it gets a place. A request arriving while the
+  queue is full gets JSON-RPC `Busy` from the guard at once. A waiting request that cannot start within its class's wait
+  gets `Busy`; for `run_code` that is 60 s from acceptance, its message is "Busy: all 64 run_code places are taken.
+  Nothing was started.", and an admitted run keeps the same 60 s for its Worker
+  ([§11.2](#112-process-chain-and-relay-transport)). A cancel for a waiting request removes it and frees its slot with no
+  response; a cancel for an active request is passed to rmcp, and its place is freed when the handler has ended (within
+  its bounds) and any response has been written or discarded. A repeated cancel is a no-op counted in the control
+  window. Catalog collection steps ([§12.7](#127-catalog-projection-and-metadata)) are an internal requester of this
+  same admission, not a nested one: a step takes one direct place only while no direct request waits, ignores runs, and
+  holds it for at most 3 s, so a direct request that arrives during a step starts within its 5 s wait.
+- Control window: at most 32 control messages and 1 MiB per fixed 5 s window; excess ends the session. A
+  `notifications/cancelled` that takes back a waiting or active request is not counted: there is at most one per request,
+  and a Host may cancel more runs at once than one window admits. A cancel that hits nothing, repeats or names no request
+  is counted as any control message.
 - Output: one writer task owns stdout and reads one queue of at most 40 messages, fed by rmcp's responses and the guard's
   own `Busy` and `-32601` answers. When the queue is full the guard stops reading stdin until it has room, so a refusal
   never creates a task or an unbounded buffer. Each write must finish within 5 s; a blocked write ends the session. A
   response, Gateway errors included, is at most 1 MiB; the handler turns a larger result into `ResourceLimitExceeded`
   before it reaches the queue, and a larger line reaching the writer ends the session.
 - In-memory pipes between the guard and rmcp hold at most 1 MiB + 4 KiB each way on each side.
-- Per request: Host input 1 MiB, cumulative downstream receive 1 MiB (all bytes received from every link while it is the
-  active request, notifications included), 32 downstream messages counted at send start (cancellations included; a start's negotiation is charged to no request, §10.6), and a 40 s deadline from
-  processing start (`run_code` uses the deadlines of [§11.8](#118-budgets-and-the-deadline-composition) instead). Exceeding any one ends the request with `ResourceLimitExceeded` or `Timeout`, never a truncated
+- Per request: Host input 1 MiB, cumulative downstream receive 1 MiB (the replies to its own requests and the
+  notifications charged to it, from every link), 32 downstream messages counted at send start, 160 for a `run_code` run
+  (cancellations included; a start's negotiation is charged to no request, §10.6), and a 40 s deadline from
+  processing start (`run_code` uses the bounds of [§11.8](#118-budgets-and-the-deadline-composition) instead). Exceeding any one ends the request with `ResourceLimitExceeded` or `Timeout`, never a truncated
   success.
 - The request budget (its messages, receive bytes and deadline, which a scope can only narrow, and the trip conditions:
   receive cap, message budget, list change, a refused message) is one object that the request's scope on every link
-  references, so a send on any link spends from the same 32 and the first link to trip trips the request. A run's one
-  scope serves all links. Each link keeps its own guard state, writer, latch and generation.
-- Every message from a server gets one disposition: a response or error whose id matches the in-flight downstream request
-  goes to rmcp; a response with any other id is late or unknown and is discarded, counted as `late`, and charged to the
-  outside-request window below (it never completes or changes another request; ids are never reused in a process);
+  references, so a send on any link spends from the same count and the first link to trip trips the request. Requests
+  share no budget. A run's one scope serves all links. Each link keeps its own guard state, writer, latch and generation.
+- Every message from a server gets one disposition: a response or error whose id matches an open downstream request
+  whose owner still has its authority is charged to that owner and goes to rmcp; a response with any other id is late or
+  unknown and is discarded, counted as `late`, and charged to the outside-request window below unless its owner was
+  already charged (it never completes or changes another request; ids are never reused in a process);
   a notification goes to rmcp under the rules here; a request from a server closes its link for the process (the Gateway serves
   no downstream-initiated requests).
-- Downstream notifications outside a request: at most 32 messages and 1 MiB per fixed 5 s window, and at most 32 held in
+- A notification is charged, in bytes, to every request with an operation open on its link, and to none of the others.
+- Downstream notifications outside a request (no operation open on the link): at most 32 messages and 1 MiB per fixed 5 s window, and at most 32 held in
   the guard's own queue; the guard's ownership ends when it writes a line into the in-memory pipe to rmcp, which is bounded
   in bytes. Excess in the window or the queue, or a parse violation, closes that link for the process. A
-  `tools/list_changed` ends only the request whose listing it interrupts (a request that used that connection), with
-  `MetadataChanged`; nothing is fetched again inside that request, the link stays usable, the server's catalog entry drops to `pending` at once ([§12.7](#127-catalog-projection-and-metadata)) and a later definition lookup lists again.
+  `tools/list_changed` ends each request with an operation open on that link, or with a reply from it not yet published,
+  with `MetadataChanged`, and no other request; nothing is fetched again inside an ended request, the link stays usable, the server's catalog entry drops to `pending` at once ([§12.7](#127-catalog-projection-and-metadata)) and a later definition lookup lists again.
   A notification on an idle link ends no other request and grants nothing.
 - Cache: every definition lookup sends a new downstream tools/list, and a failed fetch is an error, never older metadata.
   A search and every H list after the session's first (which collects, [§10.4](#104-tools-per-mode)) read the in-memory tool catalog and send nothing; only collection steps fill and refresh it, within the
@@ -548,7 +586,9 @@ what the guard admits. The SDK line limits are set as well but are not the enfor
   `WorkerTerminated`, `CleanupFailed`, `RuntimeError` and `Cancelled` ([§11.9](#119-the-run_code-host-result)).
 - `Busy` is also the capacity refusal of [§10.6](#106-synthetic-server-child-supervision-and-the-downstream-connection): no live
   place came free within 10 s. An H call gets the Gateway result `Busy` with `not_dispatched`, `get_tool_definition` the Gateway
-  `isError` result `Busy`, and a call relayed from a run is `not_dispatched` with `ServerUnavailable` (§11.6).
+  `isError` result `Busy`, and a call relayed from a run is `not_dispatched` with `ServerUnavailable` (§11.6). It is also the
+  admission refusal of §10.7, a JSON-RPC error on every route, and a `run_code` run that got no Worker in time
+  ([§11.2](#112-process-chain-and-relay-transport)).
 - A G result with `ResourceLimitExceeded` for a limit the Gateway enforces (the `run_code` Host response cap and the
   discovery limits) carries the Gateway-owned `codemode.limit` `{kind, observed}`; a core or Worker limit stays only in
   `codemode.run.error.limit` ([§11.9](#119-the-run_code-host-result)). H results do not carry `codemode.limit`.
@@ -569,7 +609,7 @@ A cancel notification is never sent for an ID whose line was proved never handed
 - The Gateway server's supported revisions are exactly `2026-07-28` and `2025-11-25` (the SDK default of five is overridden). Host and synth revisions are negotiated independently; contract tests cover all four combinations, running the Gateway in-process with a Host client fixed to each revision, against synth started normally and with `--legacy-only`. A downstream stdio link also accepts the older revisions rmcp 3.13 defines (2025-06-18, 2025-03-26, 2024-11-05) through the `Auto` lifecycle with its legacy fallback, mapped onto the 2025-11-25 adapter with the missing fields absent; the downstream unit test `older_stdio_revisions_negotiate` covers each with a scripted peer (no golden vector, no full matrix). Any other revision is a negotiation refusal. An HTTP link accepts 2026-07-28, 2025-11-25, 2025-06-18 and 2025-03-26 (never 2024-11-05, [§13.6](#136-negotiation-and-era)).
 - Expected outputs are fixed golden vectors under `crates/codemode-gateway/tests/vectors/`: each is a Host request (or synth reply) with the exact expected Gateway output as JSON values. The `README.md` there pins the official MCP schema commit and the SHA-256 of the two schema files (the schema files are not copied), lists the differences between the two revisions that touch initialize or discovery, tools/list, tools/call, results, errors, cancellation and cache hints, and records the SHA-256 of each owner-approved vector. A test fails if a vector file differs from its recorded hash, and no test reads a vector before the owner has approved it.
 - The vectors cover every §10.4 route, every §10.8 cause, every listed difference, absent versus null fields and the unsupported-revision refusal.
-- The second change adds the relay vectors (`tests/vectors/relay/`, pre-run and active phases) and a `core` field in MCP vectors for a scripted core peer, with `run_code` cases for both revisions ([§11.12](#1112-golden-vectors)).
+- The relay vectors are in `crates/codemode-protocol/tests/vectors/relay-v3/` ([§11.12](#1112-golden-vectors)); MCP vectors keep a `core` field for a scripted core peer, with `run_code` cases for both revisions.
 - P4 changed the vectors that pinned a removed form or a changed rule (the client-name refusal, a whole-request discovery error for one failing server, the first-request start, relay version 1); the vectors README names them, and their new hashes need the owner's approval.
 ### 10.10 doctor
 
@@ -602,7 +642,7 @@ The core child (p5-distribution S4, S5): the core's own `codemode doctor --json`
   changes. Fields, all from closed sets or validated forms: label (the Host from `--host` or the first client identity, else `default`, §10.2, §10.3), mode, `time` (UTC, `YYYY-MM-DDTHH:MM:SSZ`, whole seconds: this process's first publication), Host category
   (`claude-code`, `codex`, `other` or `absent`), client version when it matches `[0-9][0-9A-Za-z.+-]{0,31}` else
   `invalid`, negotiated Host and synth revisions (one of the two or `none`; the synth revision is the one negotiated by the first link that connected, and a revision outside the two is `none`), hint result, Job result, and counters per
-  method (`initialize`, `ping`, `tools/list`, `tools/call`, `other`), per §10.8 code (the `run_code` codes of §11.9 included; nothing else from a run is recorded), of late replies and of tools left out as
+  method (`initialize`, `ping`, `tools/list`, `tools/call`, `other`), per §10.8 code (the `run_code` codes of §11.9 included, and `CleanupFailed` once for a Worker whose end was not verified and that no run's answer says, [§11.11](#1111-records-doctor-and-the-nesting-diagnosis); nothing else from a run is recorded), of late replies and of tools left out as
   unexpressible (§10.4); a capacity refusal is counted under its §10.8 code, and background collection steps are not recorded (the steps of the session's first H `tools/list` belong to that request). Never arguments, results,
   descriptions, peer messages, environment values or raw client strings. A failed write
   prints one fixed stderr line, at most once per process, keeps the last good version and changes nothing else; later
@@ -612,24 +652,24 @@ The core child (p5-distribution S4, S5): the core's own `codemode doctor --json`
 
 ## 11. M2 second change: run_code relay contract
 
-This section is the binding contract of the second M2 change as P3 amends it: in mode G, `run_code` runs JavaScript in a
-fresh Native Worker, verified at Ready, started by `codemode.exe` over a narrow versioned relay,
+This section is the binding contract of the second M2 change as P3 and long-parallel-runs
+([D-21](decisions.md#d-21)) amend it: in mode G, `run_code` runs JavaScript in a fresh runtime of a Native Worker,
+verified at Ready and started by `codemode.exe` over a narrow versioned relay,
 reaches the allowed tools of the registered servers through the Gateway's one Broker decision (§10.5), supports thin in-code discovery,
 and returns an MCP result that preserves content. It settles the §7 items its disposition table assigns to the second
 change. It grants no wider scope: the Worker's surface, caps and isolation are those of P0 and §11.5, and the servers
 it reaches are those the user registered (§10.2).
 
-Terms are those of §10.1. In addition: "core" is `codemode.exe`; "relay" is the pipe pair between the Gateway and the
-core; "run" is one `run_code` request from processing start to its Host response; "T0" is the run's processing start
-(it holds the admission slot); "started" is the relay frame of §11.3 that the core sends right before Start; "reserved
-ID" is the server ID of §11.6.
+Terms are those of §10.1. In addition: "core" is one `codemode.exe relay` process, which serves one Worker; "relay" is the
+pipe pair between the Gateway and a core; "run" is one `run_code` request from acceptance to its Host response; "started"
+is the relay frame of §11.3 that the core sends right before Start; "reserved ID" is the server ID of §11.6.
 
 ### 11.1 Execution scope and fixtures
 
 - The relay admits any code that passes the validation of §11.3 and [run-code §2](run-code.md#2-execution-path): the frame
   form, the `announced` rules, code at most 64 KiB and code plus serialized input at most 1 MiB. The core holds no list of
-  code and computes no hash of it; it never normalizes code. The code runs only in the fresh Worker of the P0 path with its
-  unchanged caps ([ipc-protocol §3](ipc-protocol.md#3-p0-limits)), and its only authority beyond the Worker is the Broker
+  code and computes no hash of it; it never normalizes code. The code runs only in a fresh runtime of a Worker of the P0
+  path, with its caps ([ipc-protocol §3](ipc-protocol.md#3-p0-limits)), and its only authority beyond the Worker is the Broker
   decision of each `tools.call` (§10.5). On this PC, generated code runs only in an owner-authorized Host smoke or use
   ([D-17](decisions.md#d-17) P3, AGENTS.md).
 - The fixtures below are reviewed own code under `crates/codemode-cli/tests/fixtures/relay/` except `throw`, which is the
@@ -639,29 +679,54 @@ ID" is the server ID of §11.6.
 
 | ID | Content summary | Expected ExecutionResult (Native, settings allow `synth` tools `echo`, `blocks`, `fail`, `rpc-error`, `slow`) |
 |---|---|---|
-| `g-echo` | `tools.call("synth", "echo", {message: "synthetic"})` as the completion value | `completed`, `verified`; value is JSON-equal to synth's echo result for those arguments; one call, `response_received`, route `tool`, 1 tool send |
-| `g-blocks` | Calls `synth/blocks` and returns `tools.result(r.content)` (§11.5) | `completed`, `verified`; output content equals synth's five blocks (types, order, annotations, `_meta`) JSON-equal; value `null` |
-| `g-deny` | Catches each of `synth/annotated` (not allowed), `synth/nope`, `__codemode__/run_code` and `other/echo` and returns `[e.name, e.status, e.code]` per attempt | `completed`, `verified`; value four times `["ToolCallError", "not_dispatched", "AuthorizationDenied"]`; calls 0–3 `not_dispatched`, route `none`, 0 sends |
-| `g-errors` | `synth/fail` (returned, not thrown) and `synth/rpc-error` (caught) | `completed`, `verified`; value `{"fail_is_error": true, "rpc": ["ToolCallError", "response_received", "RpcError", -32000]}`; both calls `response_received`, call 1 `rpc_error_code` -32000 |
-| `g-discover` | `tools.search("echo")`, `tools.describe("synth", "echo")`, then `tools.call("synth", "echo", {message: "found"})` | `completed`, `verified`; value `{"has_echo": true, "has_ts": true, "echoed": {"message": "found"}}`; call 0 route `discovery` with no metadata send (it reads the catalog), call 1 route `discovery` with at least 1 metadata send, call 2 route `tool` with 1 tool send |
-| `g-slow` | `tools.call("synth", "slow", {})` | `timed_out`, `verified`; call 0 `cancel_requested`; Gateway downstream state `outcome_unknown`; Native shows one tool send, so no retry (`tool_sends` of call 0 in the run result), and zero late replies once synth's 7 s delay has passed (`late_replies` of the Gateway record). No Native output counts cancel notifications, and synth's rmcp discards the response of a request the client cancelled, so Native claims neither the cancel count nor a late-reply discard; the scripted tests `slow_times_out_and_is_cancelled_downstream` (real synth: one call, one cancel, no retry; `tests/budgets.rs`), `deadline_cancels_and_the_late_reply_is_discarded`, `receive_trip_after_send_cancels_once_and_the_reply_is_late` (`tests/downstream.rs`) and `host_cancel_then_late_reply` (`tests/results.rs`) cover them |
-| `throw` | Existing run-code fixture | `failed`, `RuntimeError`, `verified` |
+| `g-echo` | `tools.call("synth", "echo", {message: "synthetic"})` as the completion value | `completed`, `deferred`; value is JSON-equal to synth's echo result for those arguments; one call, `response_received`, route `tool`, 1 tool send |
+| `g-blocks` | Calls `synth/blocks` and returns `tools.result(r.content)` (§11.5) | `completed`, `deferred`; output content equals synth's five blocks (types, order, annotations, `_meta`) JSON-equal; value `null` |
+| `g-deny` | Catches each of `synth/annotated` (not allowed), `synth/nope`, `__codemode__/run_code` and `other/echo` and returns `[e.name, e.status, e.code]` per attempt | `completed`, `deferred`; value four times `["ToolCallError", "not_dispatched", "AuthorizationDenied"]`; calls 0–3 `not_dispatched`, route `none`, 0 sends |
+| `g-errors` | `synth/fail` (returned, not thrown) and `synth/rpc-error` (caught) | `completed`, `deferred`; value `{"fail_is_error": true, "rpc": ["ToolCallError", "response_received", "RpcError", -32000]}`; both calls `response_received`, call 1 `rpc_error_code` -32000 |
+| `g-discover` | `tools.search("echo")`, `tools.describe("synth", "echo")`, then `tools.call("synth", "echo", {message: "found"})` | `completed`, `deferred`; value `{"has_echo": true, "has_ts": true, "echoed": {"message": "found"}}`; call 0 route `discovery` with no metadata send (it reads the catalog), call 1 route `discovery` with at least 1 metadata send, call 2 route `tool` with 1 tool send |
+| `g-slow` | `tools.call("synth", "slow", {})` | With `timeout_seconds` 5 (`slow` takes 7 s): `timed_out`, `deferred`; call 0 `cancel_requested`; Gateway downstream state `outcome_unknown`; Native shows one tool send, so no retry (`tool_sends` of call 0 in the run result), and zero late replies once synth's 7 s delay has passed (`late_replies` of the Gateway record). No Native output counts cancel notifications, and synth's rmcp discards the response of a request the client cancelled, so Native claims neither the cancel count nor a late-reply discard; the scripted tests `slow_times_out_and_is_cancelled_downstream` (real synth: one call, one cancel, no retry; `tests/budgets.rs`), `deadline_cancels_and_the_late_reply_is_discarded`, `receive_trip_after_send_cancels_once_and_the_reply_is_late` (`tests/downstream.rs`) and `host_cancel_then_late_reply` (`tests/results.rs`) cover them |
+| `throw` | Existing run-code fixture | `failed`, `RuntimeError`, `deferred` |
 
-  When the core's probe finds a required capability missing, any code is `rejected`, `MissingCapability`, `Probed`, with no Worker.
+  The fixtures that run several scripts at once (`g-shared` and the others) are
+  [the G rows of conformance §10](conformance.md#relay-rows-g). When the core's probe finds a required capability missing, any code is `rejected`, `MissingCapability`, `Probed`, with no Worker.
 - `codemode run-code --code FILE` keeps its current behavior. Its scope stays the 7 C-17 fixtures by procedure
   ([C-17](conformance.md#c-17)); the Gateway never invokes it.
 
 
 ### 11.2 Process chain and relay transport
 
-- On each `run_code` that passes §11.9's Gateway checks, the Gateway starts the core once, as its child, from
-  `<install dir>\codemode.exe` (only its leaf is checked: a regular file, not a link or reparse point),
-  with exactly one argument `relay`, cwd = the install directory, environment cleared except
-  `SystemRoot`, stdin and stdout piped, stderr discarded. The core derives its state root from its own path and the Known Folders by the same rule ([native-gate §6](native-gate.md#6-creation-and-supervision)), so a core in the Gateway's directory reaches the same root as the Gateway; a missing core ends the run with `VerificationFailed`. Each core serves one run and exits. The Gateway reuses each
-  link's connection across requests. As described in [§10.6](#106-synthetic-server-child-supervision-and-the-downstream-connection),
-  `spawn.rs` creates each child suspended with an explicit list of its three standard handles and resumes it only
-  after the Job check passes.
-- The core is created after the Gateway's self-Job assignment ([§10.6](#106-synthetic-server-child-supervision-and-the-downstream-connection)),
+**Cores and Workers.** One core serves one Worker. The numbers of scripts in one Worker and of Workers in one session are
+in [ipc-protocol §3](ipc-protocol.md#3-p0-limits); the Gateway enforces both.
+
+- Runs that have a place but no Worker yet form one queue in the order of their acceptance. The oldest goes to the oldest
+  Ready core that takes new scripts and has a free place, so existing Workers fill first. A core with a written frame not
+  yet flushed gets no new run.
+- A new core starts only when the queued runs are more than the places of the cores now starting, fewer Workers live than
+  a session may have, and fewer than 2 are starting. No core starts before the first run.
+  In this count the free places of a Ready core whose written frame has not been flushed for less than 1 s are like
+  those of a starting core; after that they no longer count, and the start is decided again at that moment.
+- A Worker that does not become ready answers the oldest queued runs, as many as one Worker takes, with its error.
+  Nothing was started for them and the start is not repeated for them.
+- A run not written to a core 60 s after its acceptance gets `Busy` with one of these texts: "Busy: all 64 run_code places
+  are taken. Nothing was started.", "Busy: all 8 Workers are full or finishing older scripts. Nothing was started." (every
+  Worker place is taken and none takes it) or "Busy: no Worker was ready within 60 s. Nothing was started."
+- A closing core still counts as one of the Workers, and so does a core whose exit is not confirmed. So the session's
+  product of the two numbers is an upper bound: a closing Worker takes no new script, and if every Worker is closing, each
+  kept by one long run, every new run is refused until one ends.
+- A run that a `closing` core gives back never started. It goes back to the queue at its acceptance order, within the
+  same 60 s.
+
+**Launch and transport.**
+
+- The Gateway starts each core, as its child, from `<install dir>\codemode.exe` (only its leaf is checked: a regular
+  file, not a link or reparse point), with exactly one argument `relay`, cwd = the install directory, environment cleared
+  except `SystemRoot`, stdin and stdout piped, stderr discarded. The core derives its state root from its own path and the
+  Known Folders by the same rule ([native-gate §6](native-gate.md#6-creation-and-supervision)), so a core in the Gateway's
+  directory reaches the same root as the Gateway; a missing core is a failed start with `VerificationFailed`. The Gateway
+  reuses each link's connection across requests. As described in
+  [§10.6](#106-synthetic-server-child-supervision-and-the-downstream-connection), `spawn.rs` creates each child suspended
+  with an explicit list of its three standard handles and resumes it only after the Job check passes.
+- A core is created after the Gateway's self-Job assignment ([§10.6](#106-synthetic-server-child-supervision-and-the-downstream-connection)),
   and must belong to that Job from creation. Its only limit is `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, so the core's
   outer Job, the launcher and the Worker nest under it unchanged. If the self-Job is not in place,
   `run_code` is refused with `PolicyNotEnforceable` before any core starts. The Gateway never leaves, breaks away from
@@ -669,130 +734,139 @@ ID" is the server ID of §11.6.
 - An elevated core demotes itself as before ([native-gate §3](native-gate.md#3-host-token)); the
   demoted child inherits the relay pipes through its handle list. Console control events reach the core as in a shell.
 - Transport: stdin and stdout of the core. Framing equals IPC: a 4-byte big-endian length, then strict UTF-8 JSON
-  (duplicate keys, unknown fields and messages refused). One relay frame is at most 1 MiB + 64 KiB, except the `run` frame, which may be up to 1 MiB + 576 KiB (the Gateway's writer and the core's reader); each direction is at
-  most 3 MiB in total per run; both are checked before allocation. The core writes nothing else to stdout.
-- Seams: the Gateway starts the core through a launch seam like synth's `Launch` (an executable directory or in-memory
-  pipes for tests). The core reaches the backend through the existing `execute_on` seam of `run_code.rs`.
-
+  (duplicate keys, unknown fields and messages refused). The core writes nothing else to stdout.
+- Seams: the Gateway starts a core through a launch seam like synth's `Launch` (an executable directory or in-memory
+  pipes for tests). The core reaches the backend through the sandbox's shared-Worker seam.
 
 ### 11.3 Relay frames, phases, handshake and versioning
 
-Each side defines these frames in its own code ([D-14](decisions.md#d-14) item 9): the core in `codemode-cli` with the protocol codec, the
-Gateway in `codemode-gateway` with serde. Shared golden vectors (§11.12) prove they agree. `relay_version` is 2 (P4, for the server-wide pair below); a frame of version 1 is refused as any other version mismatch is. The relay writer and call-order rules are qualified by [§12.9](#129-ordering-writers-receipts-and-cancellation) for both settings versions.
+Each side defines these frames in its own code ([D-14](decisions.md#d-14) item 9): the core with the protocol crate, the
+Gateway in `codemode-gateway` with serde. Shared golden vectors (§11.12) prove they agree. `relay_version` is 3; a frame
+of any other version is refused. The relay writer and call-order rules are qualified by
+[§12.9](#129-ordering-writers-receipts-and-cancellation) for both settings versions.
 
-| Frame | Direction | Body |
+| Frame | Writer | Fields after `type` |
 |---|---|---|
-| `hello` | core → Gateway, first | `{"type":"hello","relay_version":2,"ipc_version":2}` |
-| `run` | Gateway → core, once after `hello` | `{"type":"run","relay_version":2,"code":string,"input"?:any,"announced":[{"server_id","tool_id"}]}` |
-| `started` | core → Gateway, once, after Ready and right before Start | `{"type":"started"}` |
-| `tool_call` | core → Gateway | `{"type":"tool_call","call_id","server_id","tool_id","arguments"}` (the IPC ToolCall body) |
-| `tool_result` | Gateway → core | `{"type":"tool_result","call_id","outcome"}` (the IPC v2 CallOutcome, §11.4) |
-| `cancel` | Gateway → core, at most once | `{"type":"cancel","reason":"user"\|"deadline"\|"shutdown"\|"violation"}` |
-| `result` | core → Gateway, last | `{"type":"result","execution":ExecutionResult}` (the JSON of `run_code.rs` `result_json`, with §11.4's error fields) |
+| `hello` | core, first | `relay_version` 3, `ipc_version` |
+| `open` | Gateway, once | `relay_version` 3, `announced`; starts the Worker |
+| `ready` | core, once | |
+| `run` | Gateway | `run` (0, 1, 2 … with no gap), `code`, `input` (optional), `timeout_seconds` |
+| `started` | core, right before Start | `run` |
+| `tool_call` | core | `run`, `call_id`, `server_id`, `tool_id`, `arguments` |
+| `tool_result` | Gateway | `run`, `call_id`, `outcome` (the IPC CallOutcome) |
+| `cancel` | Gateway | `run`, `reason`: `user`, `deadline`, `shutdown`, `violation` |
+| `result` | core | `run`, `execution`: `run_id`, `status`, `output`, `error`, `cleanup` (`deferred`), `calls` |
+| `closing` | core, once | `reason`: `engine`, `unresponsive`, `age`, `cpu`, `idle`, `failed` |
+| `stop` | Gateway, once | `reason`: `shutdown`, `violation` |
+| `ended` | core, last | `cleanup` (`verified`, `failed`, `unknown`) of the Worker; `error`: ErrorBody or `null` |
 
-- Order: `hello`, `run`, then at most one `started`, then alternating `tool_call` and `tool_result` (one in flight),
-  `cancel` at any point after `run`, and `result` last; the core exits after writing it. Anything else is a violation.
-- Phases, as the Gateway sees them: **pre-run** until the Gateway starts writing `run`, **active** from the first byte
-  of `run` until `result` or core exit. The start of writing `run` is the Gateway's conservative uncertainty boundary:
-  from then on it assumes a Worker may exist, whether or not `started` arrived. No acknowledgement frame is added.
+- **Bounds.** A frame is at most 1 MiB + 64 KiB; `open` and `run` at most 1 MiB + 576 KiB. The frames of one run are at
+  most 3 MiB in each direction, headers included; before its `result` a core leaves room for one full frame. `hello`,
+  `open`, `ready`, `closing`, `stop` and `ended` count nowhere. All sizes are checked before allocation. A run has the
+  calls of [ipc-protocol §3](ipc-protocol.md#3-p0-limits), `call_id` from 0 in order. One core has at most the scripts of
+  that table without a `result`, not counting those it gives back.
+- **Order.** `ended.error` is set when the core never wrote `ready` and is `null` otherwise: it is how a failed start or
+  a refused `open` reaches the queued runs. A ready core writes `closing` before `ended` (not needed after `stop`);
+  without `stop` every started run has its `result` first. After `closing` no frame speaks of a run without `started`, so
+  a run given back never ran and no call is sent twice.
+- **Crossing frames.** A `cancel` or `tool_result` that crosses its run's `result` is dropped; a call that crosses
+  `cancel` or `stop` is not answered. A second `cancel` of a run, a reply for a call that is not open and any Gateway frame
+  after `stop` are violations.
+- **Results.** A `result` over the frame bound is written with the `message` of every `calls[].error` empty. `calls` lists
+  every `tool_call` written for the run; a call still open is `cancel_requested` after a `cancel` and `outcome_unknown`
+  otherwise. A `result` whose `cleanup` is not `deferred` is a violation.
+- **Phases,** per core, as the Gateway sees them: from the first byte of `open` it assumes a Worker may exist; no run is
+  written before `ready`. A bad core frame before `ready` (wrong or missing `relay_version`, malformed, oversize, out of
+  order) terminates the core through its child handle: a failed start with `VerificationFailed`.
+- **Core violation** after `ready`: the Gateway records it, sends `stop` `violation` once, reads and discards for at most
+  12 s, then ends the core. Every run of that core without a result fails with `VerificationFailed`; a `result` that
+  arrives after the `stop` only adds the account of its calls.
+- **Gateway violation**, as the core sees it: it writes `closing` `failed`, a `failed` result with `VerificationFailed`
+  for each started run without one (the others are given back), and `ended`.
+- **Limits are not violations.** A limit that tool output or the core causes ends its own run: the core records it, sends
+  the Worker `Cancel` and goes on. The Gateway never writes past a run's 3 MiB: a `tool_result` that would not fit ends
+  that run only, with `ResourceLimitExceeded` `bridge_bytes` and a `cancel`, for which room is kept.
+- **A broken relay.** A core that leaves a `cancel` unanswered for 10 s is ended. A core's output that ends cleanly
+  without `ended` ends its runs at once. When a write to a core fails, the Gateway sends nothing more, reads on for at most
+  12 s so that the core can finish its own cleanup, then ends it. A core that does not end holds up no other core.
 - Core preamble: the `relay` entry runs the existing entry preamble (demotion when elevated, then `control::install`,
-  which resolves the state root only to name `<root>\runs`), sends `hello`, then reads `run`. Until `run` has
-  passed validation it makes no latch, probe, prepare or spawn call, runs no cleanup and writes no file.
-- Pre-run faults: a missing, unknown or different `relay_version` in `hello`, a malformed or oversize frame, any frame
-  other than `hello`, or core exit. The Gateway terminates the core through its child handle and the Host result is
-  `VerificationFailed` without a `run` object (§11.9). Only in this phase are immediate termination and the assertion of
-  0 latch, probe, prepare and spawn calls made.
-- An invalid `run` (different `relay_version`, malformed, oversize, or §11.3's `announced` and code rules broken) is
-  answered by the core with a `result` that is `rejected`, `VerificationFailed` (version or form) or
-  `InvalidRequest` (content), stage `Validated`, after 0 latch, probe, prepare and spawn calls; the core then exits.
-- Active-phase faults seen by the Gateway (a malformed, oversize or out-of-order core frame, a second `tool_call` in
-  flight): the Gateway records the violation, sends `cancel{violation}` once, answers no further `tool_call`, and reads
-  and discards frames within the per-direction cap until `result`, core exit or the backstop (§11.8). It does not terminate
-  the core before the backstop. The Host result is `VerificationFailed`; it carries the `run` object only when a
-  well-formed `result` arrives (cleanup as the core reports it). Active-phase faults seen by the core are §11.10 causes.
+  which resolves the state root only to name `<root>\runs`), sends `hello`, then reads `open`. Until `open` has passed
+  validation it makes no latch, probe, prepare or spawn call, runs no cleanup and writes no file.
 - `ipc_version` is diagnostic only: the Gateway records it and compares nothing. The core's own envelope and Hello
   version checks of the Worker (§11.4) still refuse a mismatch before Start.
 - `input`: absent in `run` means absent in `run_code`; it becomes Start's `input` (`null` when absent). The Worker
   exposes no input to scripts; it only counts toward the 1 MiB code-plus-input cap.
 - `announced`: the explicit `allow` pairs of every effective server in server-ID order, then one server-wide pair
   `(server_id, "*")` for each effective server whose `allow` is omitted, then the two reserved pairs of §11.6; at most 4,098
-  entries (64 servers × 64 `allow` entries + the two reserved pairs; the registry limits of §10.2 keep it there), in the Gateway and in the core's relay, no duplicates, IDs within IPC rules; computed before the core
-  starts, with no listing, start or send, and never from tools/list or a search result. A `tool_id` of exactly `*` is a
-  server-wide pair; `*` as a `server_id` is refused, and a server-wide pair together with an exact pair of the same server
-  in one frame is refused like a repeated pair. The core refuses a `run` that breaks these rules (`InvalidRequest`,
-  `Validated`). The wildcard is never a tool: `decide` denies `Tool(id, "*")` and settings refuse an `allow` entry `*`.
-- The `run` frame's extra 512 KiB cover any announcement a valid settings file yields: per entry at most 29 bytes of JSON syntax and a
-  32-byte server ID, at most 4,098 entries, plus the tool names, which a 64 KiB settings file bounds to 128 KiB after escaping
-  (under 400 KiB in total); a unit test builds the largest such announcement and checks it. `relay_version` stays 2: the core
-  and the Gateway ship together and the installer checks their hashes, so a Gateway that sends a larger `run` frame to an
-  older core is refused by that core, as an invalid `run`, and cannot run code with fewer checks.
-- Core validation order after `run`: code over 64 KiB → `InvalidRequest`; code plus serialized input over 1 MiB →
-  `InvalidRequest`; then the lock admission and probe path, after the start orphan cleanup, of
-  [run-code §2](run-code.md#2-execution-path). All are `rejected` with 0 `prepare` and `spawn` calls.
-- Core per call: a pair that is neither announced nor covered by its server's `*` pair (the two reserved pairs stay exact) is refused by the core as `not_dispatched`, `AuthorizationDenied` with no
-  relay frame (comparison only; it grants nothing). Otherwise the core marks the call forwarded (§11.6), sends `tool_call`
-  and waits for the matching `tool_result` at most until the run deadline or a stop cause (§11.10). The core keeps its own caps: 32 ToolCalls, one in flight, 1 MiB bridge.
+  entries (64 servers × 64 `allow` entries + the two reserved pairs; the registry limits of §10.2 keep it there), in the
+  Gateway and in the core, no duplicates, IDs within IPC rules; computed without a listing, start or send, and never from
+  tools/list or a search result. A `tool_id` of exactly `*` is a server-wide pair; `*` as a `server_id` is refused, and a
+  server-wide pair together with an exact pair of the same server in one frame is refused like a repeated pair. The core
+  answers an `open` that breaks these rules with `ended` and the error. The wildcard is never a tool: `decide` denies
+  `Tool(id, "*")` and settings refuse an `allow` entry `*`.
+- The `open` frame's extra 512 KiB cover any announcement a valid settings file yields: per entry at most 29 bytes of JSON
+  syntax and a 32-byte server ID, at most 4,098 entries, plus the tool names, which a 64 KiB settings file bounds to
+  128 KiB after escaping (under 400 KiB in total); a unit test builds the largest such announcement and checks it. The core
+  and the Gateway ship together and the installer checks their hashes.
+- Run validation in the core is [run-code §2](run-code.md#2-execution-path): a `run` with a good number and bad content
+  gets a `rejected` result and reaches no Worker; a bad or wrong number, or a `run` before `ready`, is a violation.
+- Core per call: a pair that is neither announced nor covered by its server's `*` pair (the two reserved pairs stay exact)
+  is refused by the core as `not_dispatched`, `AuthorizationDenied` with no relay frame (comparison only; it grants
+  nothing). Otherwise the core marks the call forwarded (§11.6), sends `tool_call` and waits for the matching
+  `tool_result` at most until the run deadline or a stop cause (§11.10). The core keeps its own caps.
 
-### 11.4 Internal IPC version 2
+### 11.4 Internal IPC version 3
 
-[ipc-protocol](ipc-protocol.md) is at version 2; `PROTOCOL_VERSION` is 2 in the envelope and in Hello. No
-message kind was added; version 2 differs from version 1 only in bodies and checks:
+[ipc-protocol](ipc-protocol.md) is at version 3 and owns the frames, the bodies (`McpToolResult`, `CallOutcome`,
+`ErrorBody`, `ContentBlock`), the states of Workers and runs, the error codes and the limit values. A run has at most the
+open calls of [ipc-protocol §3](ipc-protocol.md#3-p0-limits), in any order of their results; the reserved ID of §11.6
+travels in ordinary ToolCall and ToolResult bodies.
 
-- A frame with version 1 or any other version, in the envelope or Hello, is `VerificationFailed` and ends the run
-  before Start.
-- McpToolResult: `content` (required), `structuredContent` (optional, any JSON value including `null`; absent and
-  `null` differ), `isError` (optional boolean), `_meta` (optional object). Unknown fields are refused, so revision
-  envelope fields such as `resultType` never cross IPC; the Gateway removes them (§11.6).
-- CallOutcome gains one branch: `{status:"response_received", error:ErrorBody}` for a complete reply that cannot be
-  presented (`UnsupportedFeature` for additional-input, task or undecodable replies; `ProtocolError` for a forged
-  origin key). The other branches are unchanged.
-- ErrorBody gains `limit: {kind, observed}` (core and Worker errors). It is allowed with `ResourceLimitExceeded` and
-  required on every `ResourceLimitExceeded` path of this table, and it is allowed with `InvalidRequest` only for the
-  two request-validation kinds `code_bytes` and `request_bytes`, whose code stays `InvalidRequest` ([D-14](decisions.md#d-14)). `observed` is a JSON integer `0..2^53-1` in the unit given. A lower bound is labelled so in the table and
-  never presented as an exact size.
+This section owns the `limit` detail `{kind, observed}` of every `ResourceLimitExceeded` path. `observed` is a JSON integer
+`0..2^53-1` in the unit given. A lower bound is labelled so and never presented as an exact size.
 
 | Path | Layer and carrier | Code | `kind` | `observed` |
 |---|---|---|---|---|
-| ToolCall frame over 1 MiB | Worker, refused call (no ToolCall sent or charged) | `ResourceLimitExceeded` | `argument_bytes` | encoded frame bytes |
-| 33rd ToolCall | core session, run error | `ResourceLimitExceeded` | `tool_calls` | 33 |
+| ToolCall frame over 1 MiB, or the run's queued and sent ToolCall bytes over its output limit | Worker, refused call (no ToolCall sent or charged) | `ResourceLimitExceeded` | `argument_bytes` | encoded frame bytes |
+| 129th ToolCall | Worker, refused call, and the run fails | `ResourceLimitExceeded` | `tool_calls` | 129 |
 | Bridge total over 1 MiB | core session, run error | `ResourceLimitExceeded` | `bridge_bytes` | bridge bytes including length headers and the refused ToolResult frame |
-| Result frame not encodable within 1 MiB (`main.rs` "result not encodable") | Worker, run error sent instead of the Result | `ResourceLimitExceeded` | `worker_result_bytes` | encoded bytes of the refused Result frame |
-| Worker frame header over 1 MiB | core frame reader, run error | `ResourceLimitExceeded` | `worker_frame_bytes` | declared frame length (not received bytes) |
-| Cumulative Worker stdout over 1 MiB, frame reader budget (a valid header whose declared cost exceeds the remaining budget) | core frame reader, run error | `ResourceLimitExceeded` | `worker_stdout_declared_bytes` | stdout bytes already read plus the refused frame's declared cost (4 + declared length): a declared budget charge, neither bytes the Worker wrote nor a lower bound of them |
-| Cumulative Worker stdout over 1 MiB, stdout pump | core, run error | `ResourceLimitExceeded` | `worker_stdout_bytes` | stdout bytes read, including the chunk that crossed: a lower bound of what the Worker wrote |
-| Cumulative Worker stderr over 1 MiB (diagnostic pump) | core, run error | `ResourceLimitExceeded` | `worker_stderr_bytes` | bytes counted at the refusal, including the crossing chunk: a lower bound |
+| Result frame not encodable within its limits ("result not encodable") | Worker, run error sent instead of the Result | `ResourceLimitExceeded` | `worker_result_bytes` | encoded bytes of the refused Result frame |
+| Worker frame header over 1 MiB, a Worker of one run | core frame reader, run error | `ResourceLimitExceeded` | `worker_frame_bytes` | declared frame length (not received bytes) |
+| Cumulative Worker stdout over 1 MiB, a Worker of one run, frame reader budget (a valid header whose declared cost exceeds the remaining budget) | core frame reader, run error | `ResourceLimitExceeded` | `worker_stdout_declared_bytes` | stdout bytes already read plus the refused frame's declared cost (4 + declared length): a declared budget charge, neither bytes the Worker wrote nor a lower bound of them |
+| A run's output over 1 MiB (core session), or the stdout pump of a Worker of one run | core, run error | `ResourceLimitExceeded` | `worker_stdout_bytes` | bytes counted, including the frame or chunk that crossed: a lower bound of what the Worker wrote |
+| Cumulative Worker stderr over 1 MiB, a Worker of one run (diagnostic pump) | core, run error | `ResourceLimitExceeded` | `worker_stderr_bytes` | bytes counted at the refusal, including the crossing chunk: a lower bound |
 | Code over 64 KiB; code plus input over 1 MiB | core, `rejected` | `InvalidRequest` | `code_bytes`; `request_bytes` | bytes |
-| Preparation deadline (own, or Gateway `cancel{deadline}` before Start) | core, run error | `ResourceLimitExceeded` | `prepare_time` | milliseconds since the core's own validation; neither time since the Gateway's T0 nor proof that the core's full 10 s elapsed |
-| JS heap | Worker, run error | `ResourceLimitExceeded` | `js_heap` | bytes the engine reports allocated at the failure (`memory_usage`), excluding the refused allocation: a lower bound, never the attempted allocation size |
-| JS time | Worker, run error | `ResourceLimitExceeded` | `js_time` | milliseconds at the interrupt (the 4 s engine limit, own time with the bridge waits deducted, §11.5; the run deadline is 20 s) |
-| Downstream sends exhausted, tool call | Gateway, `not_dispatched` ErrorBody | `ResourceLimitExceeded` | `downstream_sends` | 33 (sends made stay at most 32) |
+| Preparation deadline of a Worker | core, error of every run that waited for that Worker | `ResourceLimitExceeded` | `prepare_time` | milliseconds since the core's own validation; no proof that the full preparation time elapsed |
+| JS heap | Worker, run error | `ResourceLimitExceeded` | `js_heap` | bytes the script's allocator had been asked to hold when the mark or the ceiling was passed |
+| JS time | Worker, run error | `ResourceLimitExceeded` | `js_time` | milliseconds of CPU time of the script's thread when it was stopped |
+| Worker CPU time | core, error of every open run of that Worker | `ResourceLimitExceeded` | `cpu_time` | milliseconds of user time of the Worker process |
+| Downstream sends exhausted, tool call | Gateway, `not_dispatched` ErrorBody | `ResourceLimitExceeded` | `downstream_sends` | 161 for a run (sends made stay at most 160) |
 | Downstream receive over 1 MiB, tool call | Gateway, `outcome_unknown` ErrorBody | `ResourceLimitExceeded` | `downstream_receive_bytes` | bytes read before the stop: a lower bound |
-| Discovery sends exhausted or receive over 1 MiB | Gateway result `codemode.limit` (§11.9), Host and in-code alike | `ResourceLimitExceeded` | `downstream_sends`; `downstream_receive_bytes` | as the two rows above |
+| Discovery sends exhausted or receive over 1 MiB | Gateway result `codemode.limit` (§11.9), Host and in-code alike | `ResourceLimitExceeded` | `downstream_sends`; `downstream_receive_bytes` | 33 for a direct request's sends; otherwise as the two rows above |
 | Host response over 1 MiB | Gateway result `codemode.limit` (§11.9) | `ResourceLimitExceeded` | `host_response_bytes` | serialized wire bytes of the response counted before the refusal |
 
-  The stdout pump keeps its byte counter and the violation records which stream crossed,
-  so the stdout and stderr rows stay distinct; every cap is unchanged. The frame reader still refuses on the declared
-  cost before it allocates or reads the body, and never reads a refused body to substantiate the number. Named paths without `limit`: engine runtime or
-  context creation failure (no cap was crossed, no measured claim); the Host input cap, which stays the guard's
-  existing refusal and is no tool result; relay frame and total caps, which are violations (`VerificationFailed`).
-- ErrorCode gains `Timeout`, `MetadataChanged`, `ServerUnavailable` and `ProtocolError`. They appear only in
-  ToolResult error bodies; a Worker may never send them, and the core never uses them as a run error.
-- ContentBlock: `image` and `audio` `data` must be standard base64 with padding; the bytes count in every budget as
-  sent. The closed union of five types is unchanged.
-- One in flight: a ToolCall while an earlier call of the run has no recorded completion is `VerificationFailed`
-  ([D-14](decisions.md#d-14) item 7). The session counter and the 32-call cap are unchanged; a refused or local call counts.
-- The reserved ID of §11.6 travels in ordinary ToolCall and ToolResult bodies.
+The heap, time and CPU values and what happens to the other runs of a shared Worker are owned by
+[ipc-protocol §1](ipc-protocol.md#1-run-state) and [§3](ipc-protocol.md#3-p0-limits). The pumps keep separate byte
+counters, so the stdout and stderr rows stay distinct. The frame reader refuses on the declared cost before it allocates
+or reads the body, and never reads a refused body to substantiate the number. Named paths without `limit`: engine
+runtime or context creation failure (no cap was crossed, no measured claim); the Host input cap, which stays the
+guard's existing refusal and is no tool result; relay frame and total caps, which are violations
+(`VerificationFailed`), except the Gateway's own refusal of a ToolResult that would pass a run's cap (§11.3).
 
 ### 11.5 Worker JS surface and result conversion
 
-- Globals stay `tools` only. `tools` has `call`, `search`, `describe` and `result`.
-  `search(query, cursor)` calls the same native function as `call` with `("__codemode__", "search_tools", {query})`,
+[run-code §3](run-code.md#3-worker-js-surface-rquickjs) owns the JS surface: the one global `tools` with `call`, `search`,
+`describe`, `wait` (Promises) and `result` (synchronous), when a run ends and how the completion value is serialized.
+This section owns the thrown errors.
+
+- `search(query, cursor)` calls the same native function as `call` with `("__codemode__", "search_tools", {query})`,
   adding `cursor` only when it is not `undefined`; `describe(server_id, tool_id)` calls it with
-  `("__codemode__", "get_tool_definition", {server_id, tool_id})`. They add no check, state or retry of their own.
-- `response_received` with a result returns an object holding exactly the fields present: `content`,
-  `structuredContent` (also `null`), `isError`, `_meta`. An `isError: true` result is returned, not thrown.
-- Error model ([D-14](decisions.md#d-14) item 6). Every thrown error is an `Error` with own properties `name`, `message`, `status`, `code`,
-  `detail`, and `limit` and `observed` whenever the body has a limit (always on the §11.4 table paths):
+  `("__codemode__", "get_tool_definition", {server_id, tool_id})`.
+- `response_received` with a result resolves to an object holding exactly the fields present: `content`,
+  `structuredContent` (also `null`), `isError`, `_meta`. An `isError: true` result resolves; it does not reject.
+- Error model ([D-14](decisions.md#d-14) item 6). Every other outcome rejects with an `Error` with own properties `name`,
+  `message`, `status`, `code`, `detail`, and `limit` and `observed` whenever the body has a limit (always on the §11.4
+  table paths):
 
 | Outcome | `name` | `status` | `code` | `detail` |
 |---|---|---|---|---|
@@ -801,16 +875,14 @@ message kind was added; version 2 differs from version 1 only in bodies and chec
 | `response_received` with `error` | `ToolCallError` | `response_received` | ErrorCode name | `{stage, message}` |
 | `outcome_unknown` | `ToolCallOutcomeUnknown` | `outcome_unknown` | ErrorCode name | `{stage, message}` |
 
-  Worker-side refusals send no ToolCall: arguments that are not a plain object (`InvalidRequest`) and a
-  ToolCall frame over 1 MiB (`ResourceLimitExceeded`, `limit` `argument_bytes`). Nothing is retried; the `deny`
-  fixture keeps working because `name` and `code` are unchanged for refusals.
-- Result conversion: `tools.result(content, structured)` validates `content` against the §11.4 closed union (throwing
-  `TypeError` otherwise) and returns a new frozen object that the Worker remembers by identity. Only when the completion
-  value is one of those objects does the Worker send `Result{output:{value: structured, or null when absent, content}}`.
-  Any other completion value is serialized into `value` with `content: []`; no object is ever turned into
-  blocks by its shape ([ipc-protocol §4](ipc-protocol.md#4-message-bodies-and-correlation)).
-- Unchanged: one Runtime and Context per run, standard built-ins, engine limits, the interrupt, the 45 s hard stop and
-  [run-code §3](run-code.md#3-worker-js-surface-rquickjs) otherwise. The Worker gains no dependency (C-06).
+  Worker-side refusals send no ToolCall: arguments that are not a plain object (`InvalidRequest`) and the
+  `argument_bytes` path of §11.4. Nothing is retried.
+- Result conversion: `tools.result(content, structured)` validates `content` against the closed block union of
+  [ipc-protocol §4](ipc-protocol.md#4-message-bodies-and-correlation) (throwing `TypeError` otherwise) and returns a new
+  frozen object that the Worker remembers by identity. Only when the completion value is one of those objects does the
+  Worker send `Result{output:{value: structured, or null when absent, content}}`. Any other completion value is
+  serialized into `value` with `content: []`; no object is ever turned into blocks by its shape.
+- The Worker gains no dependency (C-06).
 
 ### 11.6 Reserved discovery ID, routing, authorization and accounting
 
@@ -838,8 +910,9 @@ message kind was added; version 2 differs from version 1 only in bodies and chec
 | Run stops without a Cancel while `forwarded` | `forwarded` → `outcome_unknown` | — |
 | Mock Broker path | unchanged: `dispatched` before `dispatch`; a `dispatched` call still refuses a `not_dispatched` outcome | unchanged |
 
-- Gateway dispatch of a relayed `tool_call` (`src/run.rs`), in this order:
-  1. a second `tool_call` before the `tool_result` of the first is a relay violation;
+- Gateway dispatch of a relayed `tool_call` (`src/run.rs`). The calls of a run are dispatched concurrently, each in this
+  order:
+  1. a `call_id` out of order, or more open calls than a run may have (§11.3), is a relay violation;
   2. `(__codemode__, search_tools)` and `(__codemode__, get_tool_definition)` run the existing `tools.rs` `search` and
      `definition` helpers with the run's scope; those helpers call `decide` for every downstream target as on the Host
      path ([§10.5](#105-broker-decision)). The outcome is always `response_received` with
@@ -880,7 +953,8 @@ message kind was added; version 2 differs from version 1 only in bodies and chec
 | Forged origin or `restarted` key; additional-input, task or undecodable reply | `response_received` with `error` `ProtocolError` or `UnsupportedFeature` |
 | Downstream JSON-RPC error | `response_received` with `rpc_error`: same code, message `downstream error`, no `data` |
 | After send start: deadline, receive cap, I/O violation or exit, `tools/list_changed` | `outcome_unknown` with `Timeout`, `ResourceLimitExceeded` (`limit: downstream_receive_bytes`), `ProtocolError` or `ServerUnavailable`, or `MetadataChanged`; a cancel notification goes to synth first when open |
-| Host cancellation or shutdown during a call | No `tool_result`; the Gateway sends `cancel` and the core records `cancel_requested` |
+| A call still queued for a `"parallel": false` link when its run stops or its deadline passes | `not_dispatched`, no send ([§10.6](#106-synthetic-server-child-supervision-and-the-downstream-connection)) |
+| Host cancellation or shutdown during a call | No `tool_result`; the Gateway sends `cancel` for the run, or `stop` to the core, and the core records `cancel_requested` |
 
 - A complete reply the core cannot carry. After the forged-origin check and before the reply is relayed, the Gateway
   checks the JSON that the relay would send (the typed result serialized with `resultType` removed). A reply that fails
@@ -904,10 +978,11 @@ message kind was added; version 2 differs from version 1 only in bodies and chec
   A reply the core can carry is relayed unchanged.
 
 - Accounting, all in the one run: every discovery invocation is one core ToolCall (local and refused ones included);
-  every downstream tools/list page and tools/call is one of the run's 32 downstream sends at send start; every
+  every downstream tools/list page and tools/call is one of the run's 160 downstream sends at send start, so one run
+  makes at most 128 tool calls; every
   downstream byte counts in the run's 1 MiB receive budget; every ToolResult frame the core writes counts in the 1 MiB
   bridge (the duplicated text and `structuredContent` and the framing included). No discovery call takes admission,
-  starts a deadline or resets a counter.
+  starts a deadline or resets a counter. Runs share none of these counts.
 - Ledger: the Gateway keeps per relayed call `route` (`tool` or `discovery`), `server_id`, `tool_id`,
   `metadata_sends`, `tool_sends` and `downstream_state` (the §10.8 state of its tools/call, absent for discovery).
   A call the core refused has route `none` and no sends.
@@ -929,57 +1004,54 @@ message kind was added; version 2 differs from version 1 only in bodies and chec
 ### 11.8 Budgets and the deadline composition
 
 Values are those of [§3](#3-budgets), [ipc-protocol §3](ipc-protocol.md#3-p0-limits) and
-[native-gate §6](native-gate.md#6-creation-and-supervision); none is raised and no check is cut.
+[native-gate §6](native-gate.md#6-creation-and-supervision). `run_code` takes `timeout_seconds`, an integer 1 to 3600,
+default 120 (T below); the Gateway and the core each refuse anything else.
 
 | Segment | Bound | Enforced by | From |
 |---|---|---|---|
 | Host line receipt | 2 s | guard | first byte |
-| Admission wait | 5 s | guard | acceptance |
-| Preparation (core start, handshake, validation, probe, prepare, spawn, Ready) | 10 s | Gateway from T0 (sends `cancel` `deadline` if no `started`); the core from its own validation | T0 |
-| Execution (all bridge and MCP waits, discovery included) | 20 s | core from Start (deadline Cancel); Gateway downstream waits end at `started` + 20 s | Start |
-| Reaping (Cancel grace 1 s inside) | 5 s | core | Cancel or stop |
-| Post-stop inspection (DACL, registry, drive set) | 5 s | core | `stop()` return |
-| Result transport allowance | 1 s | no timer of its own: part of the backstop, because the Gateway cannot observe the end of inspection | — |
+| Wait for a place and a Worker | 60 s | guard (place), Gateway (Worker) | acceptance |
+| Preparation of a Worker (scan, probe, prepare, spawn, Worker identification, Hello, Ready) | 30 s | the core; the Gateway ends a start 2 s later, without `stop`, so the core decides first | the start's turn |
+| `started` | 10 s | Gateway | `run` written |
+| Run (all bridge and MCP waits, discovery included) | T | core from Start (deadline Cancel); Gateway downstream waits end at `started` + T | Start |
+| Cancel answer | 1 s, then the script counts as not reacting | core | Cancel |
+| Stop of a Worker, and the check after it | 5 s and 5 s | core | stop |
+| Worker's own hard stop | 7,260 s | Worker | process start |
+| Direct request | 40 s | Gateway | processing start |
 | Host response write | 5 s | guard writer | queue |
 
-- Backstop: the one absolute bound the Gateway enforces after the boundary of §11.3 is T0 + 41 s (10 + 20 + 5 + 5 + 1). If
-  neither `result` nor core exit has come by then, the Gateway terminates the core through its child handle and the run
-  ends with `CleanupFailed` without a `run` object (§11.9). The run lock of §11.10 stays, and the next start judges it by its owner across
-  processes. The core's own deadlines end it earlier on every path that follows the contracts; no earlier Gateway bound
-  is claimed, because preparation and Worker creation are synchronous backend calls whose time to the next
-  cancellation check is bounded by their own checks, not proven.
+- Backstops of one run, enforced by the Gateway: 10 s from `run` to `started`, `started` + T + 10 s, and 10 s from a
+  `cancel`. At a backstop the core counts as broken: the Gateway ends it, and every run of it ends with `CleanupFailed`
+  (§11.9). Its run lock stays and the judgement of [native-gate §6](native-gate.md#6-creation-and-supervision) decides.
+- Host-visible worst case, from the first byte of the request line: 2 s line + 60 s wait + 10 s to `started` + T + 10 s +
+  5 s write = T + 87 s for `run_code`, at most 3687 s; a direct request 2 + 5 + 40 + 5 = 52 s. The plugin entry sets the
+  Hosts' tool timeout above it: `"timeout": 3720000` (milliseconds, Claude Code) and `"tool_timeout_sec": 3720` (Codex).
+  The Host smoke observes the real figures; nothing assumes that a Host waits that long.
 - Session-ending events (Host EOF, a guard fatal error, a Host write failure or timeout, Ctrl-C or Ctrl-Break to the
-  Gateway): every one goes through the same state-dependent sequence; bounds count from the event. The Gateway handles
-  only Ctrl-C and Ctrl-Break, through Tokio's `signal` feature (owner decision 2026-12-11); a console close, logoff or
-  shutdown event and forced termination keep the default handling, which ends the process: the §11.10 Gateway-death path.
-
-| Gateway state | Sequence | Bound |
-|---|---|---|
-| No run | [§10.6](#106-synthetic-server-child-supervision-and-the-downstream-connection) shutdown | 5 s |
-| Pre-run (§11.3) | terminate the core, then §10.6 | 5 s |
-| Active | cancel notification to synth for an in-flight tools/call (§10.8); `cancel{shutdown}`; wait for `result` or core exit until the backstop; then §10.6 | (T0 + 41 s − event) + 5 s: at most 46 s, while the Gateway stays alive and runnable |
-
-  The wait covers cancel receipt, the rest of any preparation or creation call, reaping, inspection and result
-  transport in one aggregate; every cleanup check and P0 stage limit stays. A `result` that arrives is discarded for the
-  Host (no request is answered after EOF) but its cleanup verdict is kept for the §11.11 counters.
-- The 46 s figure is the Gateway's own maximum, not a promise about the Host. A Host may end the Gateway's process tree
-  or Job shortly after closing stdin, or without closing it; public Host release notes and source describe such
-  shutdowns on Windows. That preempts the sequence and takes §11.10's Gateway-death path: the core, launcher and Worker end
-  through the Jobs, the run lock stays when a Worker may have existed, and owner recovery (§11.10) may be needed before the
-  next run. The design does not shorten cleanup checks, detach the core, change Host settings or leave an enclosing Job
-  to avoid this. The Host smoke records each Host's version and observed shutdown behavior; reading release notes or
-  source is not a local result.
-- Host-visible worst case: after the complete input, 5 s admission + work + 5 s write is 51 s for `run_code` (5 + 41 + 5)
-  and 50 s for a direct call (5 + 40 + 5); counting the Host line receipt (up to 2 s from the first byte) it is 53 s
-  and 52 s, within Codex's 60 s `tool_timeout_sec` default, so the plugin entry sets no timeout key (p5-distribution P5-4). No start of the
-  Host timer is assumed, and Claude Code's default needs nothing. The Host smoke observes the real figure and the Hosts' own limits;
-  nothing assumes a Host waits that long.
-- Per run: Host input 1 MiB (guard), code 64 KiB and code plus input 1 MiB (core), 32 ToolCalls and one in flight
-  (core), 32 downstream sends and 1 MiB downstream receive (Gateway scope), 1 MiB bridge (core), 1 MiB Worker output
-  (core), 1 MiB Host response (Gateway), relay frame and total caps (§11.2; the `run` frame may be up to 1 MiB + 576 KiB). Each excess ends with an explicit error,
-  never a truncated success; §11.4 lists the limit detail of each.
-- `RequestScope` has `narrow(deadline)`, which only shortens: the run's scope starts at T0 with deadline T0 + 41 s
-  and is narrowed to `started` + 20 s when `started` arrives.
+  Gateway): the Gateway cancels every downstream call and sends `stop` `shutdown` to every core at once. A core ends its
+  Worker without Cancel frames, also during a start; a core that was never sent `open` is ended at once. A core has 12 s
+  for its own end before the Gateway ends it; the rest is for its confirmed exit, the servers
+  ([§10.6](#106-synthetic-server-child-supervision-and-the-downstream-connection)), the record and the output. Bound: 16 s
+  from the event, while the Gateway stays alive and runnable. A `result` that arrives is not sent to the Host (no request
+  is answered after EOF), but its cleanup verdict is kept for the §11.11 counters. The Gateway handles only Ctrl-C and
+  Ctrl-Break, through Tokio's `signal` feature (owner decision 2026-12-11); a console close, logoff or shutdown event and
+  forced termination keep the default handling, which ends the process: the §11.10 Gateway-death path.
+- The 16 s are the Gateway's own maximum, not a promise about the Host. A Host may end the Gateway's process tree or Job
+  sooner: Codex 0.179.0 on Windows
+  [terminates the server's Job at once](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/rmcp-client/src/stdio_server_launcher.rs),
+  the MCP TypeScript SDK
+  [closes stdin and kills after 2 s](https://github.com/modelcontextprotocol/typescript-sdk/blob/main/packages/client/src/client/stdio.ts),
+  and no public source says what Claude Code does. Then the Jobs end every core, launcher and Worker, running scripts
+  included, and the next start clears what is left ([native-gate §6](native-gate.md#6-creation-and-supervision)). The
+  design does not shorten cleanup checks, detach a core, change Host settings or leave an enclosing Job to avoid this.
+  The Host smoke records each Host's version and observed shutdown behavior; reading release notes or source is not a
+  local result.
+- Per run: Host input 1 MiB (guard), code 64 KiB and code plus input 1 MiB (core), the calls of
+  [ipc-protocol §3](ipc-protocol.md#3-p0-limits), 160 downstream sends and 1 MiB downstream receive (Gateway scope), 1 MiB
+  bridge and 1 MiB Worker output (core), 1 MiB Host response (Gateway) and the relay caps (§11.3). Each excess ends with an
+  explicit error, never a truncated success; §11.4 lists the limit detail of each.
+- `RequestScope` has `narrow(deadline)`, which only shortens: a run's scope starts with the sum of the bounds above and is
+  narrowed to `started` + T when `started` arrives.
 - `Broker::dispatch` in codemode-sandbox takes the remaining run time and returns `Option<CallOutcome>`; `None` means
   the call was abandoned by a stop, so `Sandbox::relay` records no completion and returns the timed-out outcome, and
   the stop cause of §11.10 (or the core's own deadline when no cause is recorded) selects the Cancel path. The Mock Broker
@@ -987,15 +1059,19 @@ Values are those of [§3](#3-budgets), [ipc-protocol §3](ipc-protocol.md#3-p0-l
 
 ### 11.9 The `run_code` Host result
 
-- Gateway checks before any core start: the §11.4 schema of [§10.4](#104-tools-per-mode)
-  (`code` a string, optional `input`), the input cap, the self-Job (§11.2). `run_code` needs no grant ([§12.5](#125-the-decision)). Their refusals are
-  the §10.8 Gateway results `{"codemode": {"error": <code>}}` with no `run` object.
+- Gateway checks before a run is queued for a Worker: the schema of [§10.4](#104-tools-per-mode) (`code` a string,
+  optional `input`, optional `timeout_seconds`; outside 1 to 3600 is `InvalidRequest`), the input cap and the self-Job
+  (§11.2). `run_code` needs no grant ([§12.5](#125-the-decision)). Their refusals are the §10.8 Gateway results
+  `{"codemode": {"error": <code>}}` with no `run` object.
+- `Busy` has two forms. A run that got no place is refused by the guard with the JSON-RPC `Busy` error (§10.7). A run that
+  got a place and no Worker is an `isError` result with the code `Busy` and the text of §11.2; nothing was started for it.
 - With a `result` frame, `run` is `{run_id, status, cleanup, error?, calls}`: `error` is the ExecutionResult error
   (`{code, stage, message, limit?}`), and each `calls` entry is the core's `{call_id, state, rpc_error_code?, error?}`
   merged with the §11.6 ledger fields.
-- Completed with cleanup `verified`: `isError` absent; `structuredContent` = `{"value": <output.value>, "codemode":
-  {"run": run}}`; `content` = output.content when it is non-empty (§11.5 explicit form), else one text block holding
-  output.value as compact JSON; `_meta` = the Gateway origin key.
+- Completed with cleanup `deferred` (or `verified`): `isError` absent; `structuredContent` = `{"value": <output.value>,
+  "codemode": {"run": run}}`; `content` = output.content when it is non-empty (§11.5 explicit form), else one text block
+  holding output.value as compact JSON; `_meta` = the Gateway origin key. `deferred` is the run's success and no claim
+  about the Worker's end, which comes later (§11.10).
 - Every other ExecutionResult: `isError: true`; one text block of up to three lines, `<fixed message of the code>`,
   `error: <code> at <stage>: <message>` and `cleanup: <cleanup>`, joined by a newline with none at the end, where
   `<code>`, `<stage>`, `<message>` and `<cleanup>` are `run.error` and `run.cleanup` as the core reported them: the
@@ -1003,117 +1079,66 @@ Values are those of [§3](#3-budgets), [ipc-protocol §3](ipc-protocol.md#3-p0-l
   existing `sanitize` (control characters removed, 1,024 characters at most, §11.7) and has each newline, U+2028 and
   U+2029 replaced by a space, so a script cannot add or imitate a line. The first line is the Gateway's verdict and the
   other two are the core's report, which the Gateway does not rewrite (a Gateway override such as `CleanupFailed` can
-  sit above `cleanup: verified`). The message is script-controlled text, untrusted data for the Host's model. A Gateway
-  result with no `run` object keeps the fixed message alone. `structuredContent` = `{"codemode": {"error": <code>,
-  "run": run}}`; `_meta` = the origin key. The code is `error.code` when present, else `Timeout` for `timed_out` and
-  `Cancelled` for `cancelled`. No output is shown on failure ([ipc-protocol §4](ipc-protocol.md#4-message-bodies-and-correlation)).
+  sit above a `cleanup` line that says otherwise). The message is script-controlled text, untrusted data for the Host's
+  model. A Gateway result with no `run` object keeps the fixed message alone. `structuredContent` =
+  `{"codemode": {"error": <code>, "run": run}}`; `_meta` = the origin key. The code is `error.code` when present, else
+  `Timeout` for `timed_out` and `Cancelled` for `cancelled`. No output is shown on failure
+  ([ipc-protocol §4](ipc-protocol.md#4-message-bodies-and-correlation)).
 - Gateway-owned limit detail: a Gateway result with `ResourceLimitExceeded` carries `codemode.limit` =
   `{kind, observed}` with exactly those two fields, `kind` from the Gateway rows of §11.4 and `observed` a JSON integer
   `0..2^53-1`. It is the Gateway's field, separate from the core's `run.error`, which it never sets or overwrites. It
   appears in `run_code` results and in the G discovery results (Host operations and in-code alike, so parity holds);
   H mode results do not carry it.
 - A response over 1 MiB becomes the failure form with `ResourceLimitExceeded`, `codemode.limit`
-  `host_response_bytes`, and the same `run` without value or content; a completed run keeps `run.error` absent. All blocks of the §11.4 union are expressible in both Host revisions; `structuredContent` is always an object.
-- Relay without a `result`: in the pre-run phase (§11.3), `VerificationFailed`; in the active phase, `CleanupFailed`,
-  even if no Worker was created (the Gateway cannot tell). Neither has a `run` object. The persistent refusal comes from
-  the core's run lock (§11.10). It is written before backend entry and removed again after `verified` or on a proven
-  non-entry, so it normally stays only when a Worker may have been created. It can also stay without a Worker, when the
-  core dies between the write and the backend call or a removal fails, and only the owner recovery clears it.
+  `host_response_bytes`, and the same `run` without value or content; a completed run keeps `run.error` absent. All blocks
+  of the §11.4 union are expressible in both Host revisions; `structuredContent` is always an object.
+- A run without a `result`:
+  - never sent to a core: the Gateway's own result without `run` (`Busy`, `Cancelled`, or the error of the failed Worker
+    start that held it);
+  - sent, and the core's end came instead: `isError` with `run` =
+    `{run_id: null, status: "failed", cleanup: "unknown", error: null, calls}`, the calls from the ledger. The code is
+    `VerificationFailed` after a relay violation, `Cancelled` at a session stop whose Worker end was `verified`, else
+    `CleanupFailed`.
 - The Gateway closed code list ([§10.8](#108-results-errors-and-effect-state)) adds, for
   `run_code` only: `UnsupportedHost`, `MissingCapability`, `PolicyNotEnforceable`, `IsolationSetupFailed`,
   `VerificationFailed`, `WorkerTerminated`, `CleanupFailed`, `RuntimeError` and `Cancelled`, each with a fixed
   message. `run_code` errors carry no `call_state`.
-- The G tool `run_code` keeps its input schema; its description is the text of §10.4. G still lists exactly three tools and H none of them.
+- G still lists exactly three tools and H none of them.
 
 ### 11.10 Lifecycle, stop causes and the run lock
 
-**Run lock (fail-closed across processes).** It reuses the `cleanup-uncertain*` lock family, its writer and its
-refusal rule ([native-gate §9](native-gate.md#9-implementation-and-preservation)), and admission judges it by its owner
-([native-gate §6](native-gate.md#6-creation-and-supervision)):
+**Run lock.** [native-gate §6](native-gate.md#6-creation-and-supervision) owns the relay core's run lock, its process
+record and the judgement, and [native-gate §9](native-gate.md#9-implementation-and-preservation) the owner recovery, which
+both READMEs repeat. In short: there is one lock per Worker, and no new run starts while a process of an ended core's run
+may live. The relay core writes no main lock and no close lock. A shared Worker's end is checked after its runs have
+their results, so a run says `cleanup: deferred`; an end that is not `verified` keeps the lock and is counted (§11.11).
 
-- Creation: the relay core writes `<root>\runs\cleanup-uncertain.relay-<RUN_ID>` (plain file, reparse not followed,
-  one line `<RUN_ID>\tUnknown\t<time>\t<pid>\t<creation time>` with the writing core's process ID and
-  creation time as its bound identity, no path, account or SID, synced) after the lock check, probe and prepare and before `spawn`, the first
-  point at which a Worker may exist. If it cannot write it, the run is refused before Worker creation with
-  `CleanupFailed`, stage `Prepared`.
-- Clearing: the core that wrote it clears it for its own run, and only in one of two cases. The first is after the run's
-  cleanup verdict is `verified` and the existing lock rules (`record_latch`, the CTRL_CLOSE close lock) have run. After
-  backend entry, a verdict that is not `verified` leaves the run lock, and the existing rules decide what is appended
-  to the main lock. The second is when the Sandbox
-  reports that backend entry was not reached. Its per-call flag `backend_entered` is false, because `spawn` returned
-  before the statement that sets the flag immediately before the call of `Backend::spawn_fixed_worker`. The core then
-  removes the lock after the refusal is recorded. Only that flag proves non-entry. An error stage, an error code, a
-  recorded stop cause or the absence of a Worker is never evidence. This is a named deletion exception and not a `verified` verdict. The returned
-  cleanup stays `Unknown`, every Host-visible field of the refusal is unchanged, and `verified` keeps meaning that
-  reclamation of a created Worker was observed. A failed deletion leaves the lock. A core at its start also removes a lock
-  under the owner rule below. Otherwise only the owner deletes it, by the recovery procedure below.
-- What remains: Gateway death, core death and core termination at the backstop leave the run lock whenever a Worker
-  may have existed. The lock can also stay without a Worker, when the core dies after writing it and before the backend
-  call, or when a removal fails. While that lock blocks under the owner rule, each later relay run, `codemode run-code`, conformance
-  call and lifecycle-fault Host that sees it refuses
-  with `CleanupFailed` before the probe, and doctor reports it. If the core dies before writing it, no Worker existed.
-- Owner rule: at the start of `relay` and `run-code`, after validation and before the lock check, the core runs the
-  orphan cleanup of native-gate §6 once. Admission then judges a relay lock by the process ID and creation time it records:
-  `live` (that process runs) does not block; `ended` (none runs and the lookup succeeded) blocks only while its run
-  directory `<root>\runs\<RUN_ID>` still exists after that cleanup, or cannot be examined, and when the directory is
-  absent the lock is removed (best effort; a failed removal leaves it, blocking until the next start); `unproven` (a malformed
-  name or content, or a lookup error) blocks. Every other `cleanup-uncertain*` name keeps blocking by the native-gate §9 rule.
-  A blocking name refuses with `CleanupFailed` at `Probed` before anything is created. Removal never applies to a live
-  or unproven lock, never to another name and never deletes a directory, and process ID reuse is covered by the creation time.
-- Limit: a live run's lock does not block, so the lock is not a global mutex: the lock check comes before prepare and
-  the lock write, so two cores already past their checks may overlap. No P0 limit changes, and recovery never relies on root-wide
-  serialization. The `codemode run-code` path writes no run lock ([D-14](decisions.md#d-14) item 8); "CLI unchanged" means its own path and
-  its C-17 behavior when no blocking lock is present.
+**Stop causes.** A `cancel` stops its one run; the other runs of the Worker go on. `stop`, the end of input, a failed
+write and a relay violation end the Worker and every run of it. For those the core's relay reader thread records a typed
+cause and then calls `control::request_cancel`, which sets a relay-stop flag that `enter(Starting | Running)` refuses
+exactly like a console signal and sets the existing event so blocked waits wake. `signalled()` and `exit_if_signalled`
+stay console-only, so ordinary Ctrl-C keeps its behavior and exit code. A protocol cause is recorded before the stop
+sequence begins. Precedence: `violation` overrides; otherwise the first recorded cause of the run wins; the core's own
+deadline applies only when no cause was recorded.
 
-**Owner recovery of a run lock** (owner only, for a lock that stays blocking, meaning `unproven` or `ended` with its run directory present; native-gate §9 states it next to the exceptions, and both READMEs repeat
-it). Nothing in the product or tests deletes a run lock except its own core, after `verified` or after the Sandbox
-reports that backend entry was not reached, and a later core at its start under the owner rule above.
-
-1. Quiesce the root: end the Host sessions whose Gateway serves it and start no `codemode` command there; check
-   `tether --list` with the root as its directory and the process list for that root's `codemode` and
-   `codemode-gateway` processes.
-2. Identify the owner: run `codemode doctor --json`, which reports each run lock as `live` (a process with the lock's process
-   ID and creation time exists), `ended` (none does, and the lookup succeeded) or `unproven` (anything else).
-   doctor reads the lock text and lists the lock, matching the `cleanup-uncertain.relay-` prefix without regard to case.
-   `relay_owner_state` then parses the name's suffix first, before it examines the supplied line or looks up the process.
-   A suffix that is not exactly 32 lowercase hex digits is `unproven`, as are a malformed or unreadable line, a line whose
-   ID differs from the suffix, and a lookup error. doctor never deletes.
-3. Establish that the task-owned descendants ended: the launcher and Worker live in the core's kill-on-close outer Job,
-   so an `ended` core leaves none by contract; the owner confirms with a `residue-snapshot.ps1` observation compared
-   with the last snapshot before the run when one exists, reading every read failure as unproven, not as clean.
-4. Delete only that identified `cleanup-uncertain.relay-<RUN_ID>` file, and only when step 2 says `ended` and step 3
-   shows no residue. A `live`, `unproven` or unidentified lock stays blocking; its age, a failed request or a missing
-   Worker never authorizes deletion. Without baseline or identity evidence the state stays blocked for investigation.
-   The main `cleanup-uncertain`, CTRL_CLOSE close locks and other controllers' locks keep their own rules.
-
-**Stop causes.** The core's relay reader thread records a typed cause in its own slot and then calls `control::request_cancel`. That sets a relay-stop flag that `enter(Starting | Running)` refuses exactly like a console
-signal and sets the existing event so blocked waits wake. `signalled()` and `exit_if_signalled` stay console-only, so
-ordinary Ctrl-C keeps its behavior and exit code. A protocol cause is recorded in the session before the stop
-sequence begins. Precedence: `violation` overrides; otherwise the first recorded cause (relay or console) wins; the
-core's own deadline applies only when no cause was recorded.
-
-| Cause | Source | Before Start | Worker Cancel reason after Start | Final status and error |
-|---|---|---|---|---|
-| `user` | `cancel{user}` | no new Worker; a Worker already created is stopped and reaped | `user` | `cancelled` |
-| `deadline` | `cancel{deadline}` | as above | `deadline` | `timed_out`; before Start with `ResourceLimitExceeded`, `limit` `prepare_time` |
-| `shutdown` | `cancel{shutdown}` | as above | `shutdown` | `cancelled` |
-| `relay_eof` | relay EOF or read error | as above | `shutdown` | `cancelled`; a failed `result` write is ignored |
-| `violation` | `cancel{violation}`, or a malformed or unexpected Gateway frame | as above | `violation` | `failed`, `VerificationFailed` |
-| own deadline | core clock, no cause recorded | existing preparation expiry | `deadline` | existing |
-| console signal | console handler, no relay cause first | existing | `user` | existing |
-
-A stop never starts another Worker: the core serves one run, and `enter(Starting)` refuses after any cause.
+| Cause | Source | Scope | Final status and error |
+|---|---|---|---|
+| `user` | `cancel{user}`: Host cancel, or a ToolResult that would pass the run's caps (§11.3) | the run | `cancelled`, or the recorded limit error |
+| `shutdown` | `cancel{shutdown}` for its run; `stop{shutdown}`, or relay EOF or read error | the run; the Worker | `cancelled` |
+| `violation` | `stop{violation}`, or a malformed or unexpected Gateway frame | the Worker | `failed`, `VerificationFailed` |
+| deadline | core clock, T from Start | the run | `timed_out` |
+| console signal | console handler | the Worker | `cancelled` |
 
 **Events.**
 
 | Event | Rule |
 |---|---|
-| Host cancel of the active run | The Gateway cancels an in-flight downstream call (§10.8), sends `cancel{user}`, waits for `result` or core exit until the backstop, sends no Host response, then frees the slot |
-| Host EOF or another session-ending event | The §11.8 state-dependent sequence |
-| Gateway death | The self-Job ends the core; the core's kill-on-close outer Job ends the launcher and Worker; the run lock remains when a Worker may have existed |
-| Core loss in the pre-run phase | `VerificationFailed`; no Worker can exist |
-| Core loss in the active phase | `CleanupFailed`; the run lock remains when a Worker may have existed |
-| Relay EOF or violation seen by the core | The cause table; the run's stop sequence, reaping and verdict as usual |
+| Host cancel of a run | A run not yet written to a core leaves the queue; nothing was started. Else the Gateway abandons its downstream calls (§10.8) and sends `cancel{user}` once; no Host response is sent and the places are freed |
+| Host EOF or another session-ending event | The §11.8 sequence |
+| Gateway death | The self-Job ends the cores; each core's kill-on-close outer Job ends its launcher and Worker; a run lock remains when a Worker may have existed |
+| A Worker does not become ready | The 8 oldest queued runs get the start's error; nothing was started for them and the start is not repeated for them |
+| A core is lost after `open` | Its unanswered runs fail (§11.9); other cores go on |
+| Relay violation by a core | That core is told `stop{violation}` (after `ready`) or ended (before it); only its runs fail |
 | Nesting failure | The core refuses before payload (`IsolationSetupFailed` or `PolicyNotEnforceable`); a missing self-Job refuses before any core start (§11.2) |
 
 Downstream unknown states stay `outcome_unknown` without retry in every row.
@@ -1121,9 +1146,12 @@ Downstream unknown states stay `outcome_unknown` without retry in every row.
 ### 11.11 Records, doctor and the nesting diagnosis
 
 - Records ([§10.11](#1011-local-records-and-the-host-smoke)): the per-code counters include the
-  §11.9 codes; nothing else from a run (no code, value, ledger or run ID) is recorded.
+  §11.9 codes; a Worker whose end was not verified, and that no run's answer says, adds one `CleanupFailed`. Nothing else
+  from a run (no code, value, ledger or run ID) is recorded.
 - doctor ([§10.10](#1010-doctor)) also reports whether the core executable is present at the §11.2 path
-  and not a link. The core's `codemode doctor --json` reports each run lock's owner state (`live`, `ended`, `unproven`, §11.10). doctor starts that one bounded child (§10.10) and makes no downstream connection.
+  and not a link. The core's `codemode doctor --json` reports each run lock's owner state (`live`, `ended`, `unproven`,
+  [native-gate §9](native-gate.md#9-implementation-and-preservation)). doctor starts that one bounded child (§10.10) and
+  makes no downstream connection.
 - Nesting diagnosis ([§7](#7-m2-design-inputs) item 1): the start hint check warns on stderr for G with
   `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1` and proceeds, and doctor reports the hint result and `nested_code_mode` ([§10.3](#103-start-mode-hints-and-host-identity), [§10.10](#1010-doctor)). A `run_code` call is never refused on a
   per-request guess; runs in a session whose hint is not `match` are left out of G claims
@@ -1131,21 +1159,15 @@ Downstream unknown states stay `outcome_unknown` without retry in every row.
 
 ### 11.12 Golden vectors
 
-- Relay vectors: `crates/codemode-gateway/tests/vectors/relay/*.json`, each a sequence of relay frames with direction
-  and the expected verdict of each side. Files are split by phase: `pre-run-*.json` (handshake: good, missing, unknown
-  and different versions; malformed and oversize frames before `run`) and `active-*.json` (an invalid `run`, every
-  later frame, discovery traffic with the reserved ID, every CallOutcome branch with absent versus `null`, a limit body,
-  and active-phase order violations and oversize frames with the expected cancel and verdict). The Gateway reads them in `tests/relay.rs`; the core reads the same files
-  through `include_str!` in `relay.rs` unit tests (the pattern the Worker uses for the cli fixtures).
+- Relay vectors: `crates/codemode-protocol/tests/vectors/relay-v3/`, each a sequence of relay frames with direction and
+  the expected verdict of each side; its README states the frames, the readings and the list. `limits.json` holds the two
+  numbers of scripts per Worker and Workers per session. The core's relay tests and the Gateway's `tests/relay.rs` read the
+  same files.
 - MCP vectors have a `core` field (a scripted core peer, like the scripted synth peer) and hold `run_code` cases for both
   Host revisions against normal and `--legacy-only` synth: success with a value, explicit blocks, every §11.9 failure
-  form, discovery parity, and `ts`. The vectors that contain `run_code` or a definition result (`25/g-discovery`, `25/g-display-and-closed`,
-  `25/g-no-servers`, `26/g-list-downstream-error`) were revised with the relay.
-- The vectors README records the SHA-256 of each approved file; changed and new files need the owner's approval before any test
-  reads them, as [§10.9](#109-mcp-generations-and-golden-vectors) requires; the 25 changed and new vector files of the second change were approved
-  on 2026-12-11.
-- P4 (relay version 2) changes the version number of every relay vector and every MCP vector holding a `hello` or `run`
-  frame, and nothing else in them; the vectors README lists them, and their new hashes need the owner's approval.
+  form, discovery parity, and `ts`.
+- The vectors READMEs record the SHA-256 of each file; changed and new files need the owner's approval, as
+  [§10.9](#109-mcp-generations-and-golden-vectors) requires.
 
 ## 12. M3: exact synthetic authorization contract
 
@@ -1201,7 +1223,7 @@ This section is the binding contract of the M3 change as P4 amends it: a common 
 
 - Registration is the grant: the registration holds, per effective server, its transport and its `allow` (omitted or a set), and nothing else decides. Arguments never take part in a permission; the 1 MiB input cap and the object-argument rule stay. A listing never adds a grant: `tools/list` only enumerates, and a tool an omitted `allow` permits that the server does not list is still decided (the server refuses it). A denial gives the existing indistinguishable `AuthorizationDenied` or unknown-tool result with no downstream message.
 - The same decision covers startup eligibility, negotiation, list pages, visibility, definitions, invocation and owned cancellation; a denial at any of them wins. With no allowed server there is no start, no list and no downstream traffic. A server whose references do not resolve or whose start fails is registered and decided as above; it is unavailable (`ServerUnavailable`) at the point of use, never silently dropped. Read-only annotations, descriptions, a Host permission prompt, a server's claimed name, project files, tool output, a previous response, the Worker's requests and the core's announced pair list add no authority.
-- **Run entry.** The G entry `run_code` needs no grant: mode G alone permits it, and H has no `run_code`. A well-formed G request (the §11.9 checks) reaches one core start; the core decides admission by §11.1 and the Broker decides each tool call by this one function. It cannot start a server, discover or reach a tool effect by itself: with no allowed server only the two reserved discovery pairs are announced and no downstream permission exists. The registration is the only permission a script has.
+- **Run entry.** The G entry `run_code` needs no grant: mode G alone permits it, and H has no `run_code`. A well-formed G request (the §11.9 checks) joins the Worker queue of §11.2; the core decides admission by §11.1 and the Broker decides each tool call by this one function. It cannot start a server, discover or reach a tool effect by itself: with no allowed server only the two reserved discovery pairs are announced and no downstream permission exists. The registration is the only permission a script has.
 - **Identity.** The Gateway holds no accounts, tenants or audiences; its only credential material is the environment and header values the user registers (§10.2). For tests only, a typed supplier inside the test build binds one principal, tenant, server, audience, tool, operation, target identity and generation together; a distinct server with the same tool name, or a mismatched or missing proof, cannot consume a decision. These labels are closed in-memory values, are excluded from production inputs and shipped builds, and prove the policy contract, not a real server's path, OAuth or account enforcement.
 - **Target.** A simulated target is an immutable identity plus generation. A decision authorizes and consumes the same binding; a changed identity, link, alias, case ambiguity, unexpected destination or unavailable inspection withholds the effect. A lexical match or a later return to the same name never suffices.
 
@@ -1235,12 +1257,12 @@ Each row needs its decision before its effect, and an expected denial alone neve
 
 - Projection (P4): published tool metadata is the existing `host_tool` form for every server: the name, a description and title sanitized and cut at 1,024 characters, the input schema as the server listed it, and for 2025-11-25 Hosts the output schema; no annotations, icons or `_meta`. No compiled catalog or descriptor exists. A tool the server lists that cannot be projected (a duplicate name in one listing, a non-object input schema, `x-mcp-header` in an HTTP server's input schema, a definition the Host revision cannot express) is left out and counted, and the server's other tools are published; nothing closes the link. Filter by the decision before matching, counting, sorting or building a cursor, never read annotations, result links or text as destinations, keep the page size of 20 and the private zero-TTL hints, and cache nothing across requests except the catalog below. Generate TS only from the published schema under the original caps.
 - A direct H or relay call acquires no permission from a list and needs no prior lookup; its authority is the registration and the current decision.
-- A `tools/list_changed` ends only the request whose listing it interrupts, with the existing `MetadataChanged` outcome, invalidates only that request's pending publication and drops that server's catalog entry to `pending`; a later independently decided request lists again on the intact link. A definition missing from the returned listing keeps the existing `AuthorizationDenied` result and its metadata sends still count. Stale metadata is never published, and nothing is rediscovered or retried within a request. An idle notification grants nothing. A new session establishes its bindings from scratch; no mode-driven list change exists.
+- A `tools/list_changed` ends only the requests with an operation open on that link, or with a reply from it not yet published ([§10.7](#107-io-guard-admission-and-budgets)), with the existing `MetadataChanged` outcome, invalidates only their pending publications and drops that server's catalog entry to `pending`; a later independently decided request lists again on the intact link. A definition missing from the returned listing keeps the existing `AuthorizationDenied` result and its metadata sends still count. Stale metadata is never published, and nothing is rediscovered or retried within a request. An idle notification grants nothing. A new session establishes its bindings from scratch; no mode-driven list change exists.
 - Catalog: the Gateway keeps one tool catalog in memory for the process; it is never written to disk. For each effective server whose `allow` is not `[]` it holds one entry: the server's complete `tools/list` result after the projection above and the decision filter (name, title, description, input schema and output schema). Nothing else enters it: no tool result, run output, definition lookup or Host input. An entry is `pending` (never listed, or dropped), `ready` (listed, with a list time) or `failed` (the last collection step ended with an error code, kept as its reason; `Busy` while the server waits for a live place). A search and every H list but the session's first read the catalog and send nothing ([§10.4](#104-tools-per-mode)). A catalog entry grants nothing: the registration and the decision (§10.5) decide every call, which needs no prior listing, and a denied tool stays denied with an entry present.
 - Catalog limits: a collection step reads at most 8 pages and 1 MiB from one server; over either, that entry is `failed` with `ResourceLimitExceeded` and the other entries are unaffected. The catalog holds at most 16 MiB of entry bytes (as serialized JSON) and 8,192 tools in total; storing an entry that would exceed either first drops the `ready` entries of the least recently used servers to `pending` (ties: the oldest list time first) until it fits, and an entry that alone exceeds a total is `failed` with `ResourceLimitExceeded`.
 - Staleness: a `tools/list_changed` from a server, on any of its connections, drops its entry to `pending` at once (apart from any sweep in progress) and starts a sweep; a listing that saw fewer of them is not stored, so metadata the server said was outdated is never served: a search or H list result built from that entry and not yet published when the notification arrives is replaced by `MetadataChanged` before its first byte. A `ready` entry is refreshed when its list time is older than 10 minutes or its connection was replaced (the state-loss rule of [§10.8](#108-results-errors-and-effect-state)), and it keeps answering until its refresh completes or fails. A link closed for the process drops its entry to `failed` with `ServerUnavailable` and starts a sweep, so the change is published at once.
 - Sweeps: collection runs in the background in sweeps, at `serve` start, when wanted (an entry was invalidated or dropped), when a live place frees while a server waits for one, and every 10 minutes. A sweep gives each eligible server whose entry is not `ready` or is due for refresh at most one step, in server-ID order, and ends; a request for a sweep during one is remembered and runs after it. An entry dropped for capacity during a sweep waits for the next sweep, so a registry larger than the catalog's totals never makes a sweep loop. A deferred or `failed` server is tried again only in a later sweep, and a server whose link is closed for the process is not tried again. With 8 `keepAlive` links holding every live place, the other entries stay `pending` or `failed` with `Busy`, and the sweeps end.
-- Steps: one background task runs at most one step at a time. A step first gets the server's link open (a start of §10.6, 30 s, outside admission); a link that cannot get a live place may stop one eviction candidate past its 60 s grace ([§10.6](#106-synthetic-server-child-supervision-and-the-downstream-connection)), one at a time, but does not wait, and its entry records `Busy` (a step of the session's first H `tools/list` waits as a request start, [§10.4](#104-tools-per-mode)). With the link open, the step takes the one Host admission slot as an internal requester of that same admission, not a nested one, only while no Host work request is active or waiting, so it never overlaps a Host request or a run. It holds the slot for at most 3 s with its own budget of 8 sends and 1 MiB received, and at the 3 s its listing ends as `failed` with `Timeout` and the slot is released; a Host request that arrives during a step therefore starts within its 5 s admission wait, with its own full budgets. A link that closes during a step ends the step with the link's error. A link that a collection start opened is stopped right after the step that lists it (collection cleanup) unless it has `keepAlive` or a request used it meanwhile; one still starting then is stopped when it opens, and a background step whose server the first H `tools/list` listed meanwhile ends without listing. Collection sends are charged to no Host request and are not recorded ([§10.11](#1011-local-records-and-the-host-smoke)), except the steps of the session's first H `tools/list`, which run under that list's request scope with their own step budgets ([§10.4](#104-tools-per-mode)).
+- Steps: one background task runs at most one step at a time. A step first gets the server's link open (a start of §10.6, 30 s, outside admission); a link that cannot get a live place may stop one eviction candidate past its 60 s grace ([§10.6](#106-synthetic-server-child-supervision-and-the-downstream-connection)), one at a time, but does not wait, and its entry records `Busy` (a step of the session's first H `tools/list` waits as a request start, [§10.4](#104-tools-per-mode)). With the link open, the step takes one direct place as an internal requester of the one Host admission ([§10.7](#107-io-guard-admission-and-budgets)), not a nested one, only while no direct request waits and no Host frame is being handled; runs do not stop it. It holds the place for at most 3 s with its own budget of 8 sends and 1 MiB received, and at the 3 s its listing ends as `failed` with `Timeout` and the place is released; a direct request that arrives during a step therefore starts within its 5 s admission wait, with its own full budgets. A step that finds the turn of a `"parallel": false` link taken does not wait and records `Busy`. A link that closes during a step ends the step with the link's error. A link that a collection start opened is stopped right after the step that lists it (collection cleanup) unless it has `keepAlive` or a request used it meanwhile; one still starting then is stopped when it opens, and a background step whose server the first H `tools/list` listed meanwhile ends without listing. Collection sends are charged to no Host request and are not recorded ([§10.11](#1011-local-records-and-the-host-smoke)), except the steps of the session's first H `tools/list`, which run under that list's request scope with their own step budgets ([§10.4](#104-tools-per-mode)).
 
 ### 12.8 Child launch and image proof
 
@@ -1252,7 +1274,7 @@ Each row needs its decision before its effect, and an expected denial alone neve
 
 These rules apply to every link; the request budget that the links of a request share is §10.7's.
 
-- **Decision binding.** Keep a small single-use decision for the exact next work message, bound to the method, normalized arguments or list cursor, policy, Host and route, connection generation, scope serial, optional run and relay call, and the expected operation. Rights are never attached to a bare request ID or user metadata, internal correlation data is stripped before sending, and a stale, repeated or mismatched binding cannot substitute another owner. Revocation means binding invalidation, scope abandonment or termination; editing the file revokes nothing in a running snapshot.
+- **Decision binding.** Keep a small single-use decision for the exact next work message, bound to the method, normalized arguments or list cursor, policy, Host and route, connection generation, scope serial, optional run and relay call, and the expected operation. Rights are never attached to a bare request ID or user metadata, internal correlation data is stripped before sending, and a stale, repeated or mismatched binding cannot substitute another owner. A decision and its receipt are per operation: a run may have as many outstanding on a link as it has open calls, and issuing one never voids another. Revocation means binding invalidation, scope abandonment or termination; editing the file revokes nothing in a running snapshot.
 - **Where work starts.** Validate input, operation, mode and budget before a start that a request triggers; a refusal there creates no child or protocol message. Consult stop state at each boundary even before a handler runs, and recheck owner, authority, invalidation, time and budget after every wait. Use one ordering per competing decision and effect, add no await or queue hop after the final check and never hold a synchronous lock across an await. A blocked writer must not delay a stop decision.
 - **Children.** Check before each suspended create and again before each resume, bound to the selected Host, current request, run or startup owner, and approved image. A stop that wins before create means zero creates. After create and before resume, never resume or send: terminate and observe the child under §10.6 and keep its slot if the exit is uncertain. A failed start closes the link until a later request starts it again (§10.6).
 - **What the Windows writer knows.** The pinned adapter can copy bytes and schedule a blocking write before it returns a positive count. Decide at the last point where the Gateway can still withhold the bytes and keep these observations apart:
@@ -1264,10 +1286,10 @@ These rules apply to every link; the request budget that the links of a request 
 | Successful flush after full handoff | Completion reported by the adapter for that frame |
 | Matching raw reply or independent test receipt | Separate evidence of the peer's behavior |
 
-  Bytes already handed off may reach the pipe after a stop. A later pending poll or a dropped future cannot recall them or prove a handle closed, so physical delivery, non-delivery, EOF and child exit are never inferred from a poll, flush, drop or cancel. After a stop submit no further work bytes. Keep one bounded writer owner per child kind until its pending writes settle; a closed binding rejects new work at once; a failed or unobserved drain forbids binding reuse; while an earlier writer may still hold pending bytes refuse another start of that kind (`VerificationFailed` for the core, `ServerUnavailable` for synth). Do not accumulate orphan tasks or wait past the existing shutdown bounds.
+  Bytes already handed off may reach the pipe after a stop. A later pending poll or a dropped future cannot recall them or prove a handle closed, so physical delivery, non-delivery, EOF and child exit are never inferred from a poll, flush, drop or cancel. After a stop submit no further work bytes. Keep one bounded writer owner per child kind until its pending writes settle; a closed binding rejects new work at once; a failed or unobserved drain forbids binding reuse; while an earlier writer may still hold pending bytes, a core gets no new run (each core has its own latch) and a server refuses another start (`ServerUnavailable`). Do not accumulate orphan tasks or wait past the existing shutdown bounds.
 
-- **Core transport.** Resume, valid `hello` and the queued `run` are pre-run. Recheck the G decision, run owner, stop, deadline and frozen frame at the relay writer, ordered with the poll and progress update. With proven zero handoff of `run` a stop, expiry or failure discards the frame: after resume terminate and observe the core under the pre-run rules, with zero `run` bytes and zero relay cancels. The first handoff, even of one length-prefix byte, makes the run active, and uncertain progress counts as active. If a stop wins before full handoff, withhold the rest and request closure of relay input without depending on immediate EOF, never splicing a cancel behind an incomplete frame. After full handoff let the pending flush finish and send the one applicable cancel in order on a usable relay. In every active case the possible-Worker assumption, process supervision, wait and §11.8 backstop remain, with no early kill, replay or reset.
-- **Relay call order.** Keep the one-call rule of [D-14](decisions.md#d-14) distinct from admission, receipt and publication. Require a fully handed-off `run` and the §11.3 frame order before `started` or bridge work. Reserve the bridge slot at ingress of the first valid `tool_call` and keep it through dispatch, enqueue and partial publication until the last byte of that `tool_result` is irrevocably handed off; flush observation does not hold it. A second call before that point is a relay violation even with a larger ID: never start it, abandon pending work and follow §11.3 with `VerificationFailed` and the one `cancel{violation}` on a usable relay. An unpublished first result is discarded; a partially published one is finished within the existing bounds before the cancel. A stalled consumer cannot turn an early second call into a valid one, and a stopped or abandoned slot never passes to another call or run.
+- **Core transport.** For each `run` frame, recheck the G decision, run owner, stop, deadline and frozen frame at the relay writer, ordered with the poll and progress update. With proven zero handoff a stop, expiry or cancel discards the frame: the run was never sent, and no `cancel` follows. The first handoff, even of one length-prefix byte, means the run may run, and uncertain progress counts as that; the frame is then written in full and the run's `cancel` follows it in order, never spliced behind an incomplete frame. A core whose writer fails gets no further frame and takes the broken-relay rule of §11.3. In every such case the possible-Worker assumption, process supervision, wait and §11.8 backstops remain, with no early kill, replay or reset.
+- **Relay call order.** Keep the open-call rule of [ipc-protocol §3](ipc-protocol.md#3-p0-limits) distinct from admission, receipt and publication. Require a fully handed-off `run` and the §11.3 frame order before `started` or bridge work. Reserve one of the run's bridge places at ingress of each valid `tool_call` and keep it through dispatch, enqueue and partial publication until the last byte of that `tool_result` is irrevocably handed off; flush observation does not hold it. A `call_id` that is repeated or skipped, or a call with no free place, is a relay violation: never start it, abandon the pending work of that core and follow §11.3 with `VerificationFailed` and the one `stop{violation}`. An unpublished result is discarded; a partially published one is finished within the existing bounds before the `stop`. A stalled consumer cannot turn an early call into a valid one, and a stopped or abandoned place never passes to another call or run.
 - **Synth transport.** Prepare the complete bounded line with its delimiter, compare the actual message with the single-use decision at the final writer, and serialize that check, the first nonempty poll, accounting and progress with invalidation, stop and guard receipt.
   - Before the first poll, loss of authority gives zero charges and zero handoff. The first poll counts as a §10.6 send start even when it is pending, zero or an error: bind the wire ID, consume the decision, charge once and reserve one cancellation for a tool call.
   - If authority is lost after only pending polls and zero handoff is proved for the whole line, discard the line atomically, retire the ID, keep the charge and the conservative `outcome_unknown`, release the reservation once and send **no** cancel for an ID never handed off. This qualifies the cancel rule of §10.8. The connection stays framed, and a later request may send on it.
@@ -1298,11 +1320,11 @@ These rules apply to every link; the request budget that the links of a request 
 
 - **Publication.** Guard receipt and publication are different decisions. Carry bounded ownership through the SDK and output queue to the actual Host writer, and through the relay queue to the `tool_result` writer. Check operation serial, binding generation, stop and invalidation at the first irrevocable handoff of that result, including a delimiter or frame prefix; a queued response, SDK completion or initial pending poll has published nothing. Never bind a stale response to a later use of a Host ID, keep downstream IDs unique for the process and keep no history of Host IDs.
   - The first positive handoff commits the result; nothing later replaces it. A list change alone finishes the same frame within bounds. A Host cancel after commitment is a completed-request cancel, and session end stops Host output.
-  - For a user, deadline or shutdown stop during relay publication apply the active `run` rule: with a partial handoff withhold the rest, request closure of relay input and keep the active wait; with full handoff flush, then send the applicable cancel on the usable relay. A broken writer or uncertain progress closes the affected output without appending a frame. Never replay, expose a second result or assume complete reception, and free each admission slot once the handler and its output disposition have both settled.
+  - For a stop during relay publication, a `tool_result` whose frame has not started is replaced by the `cancel` or `stop`; one whose frame has started is written in full and the `cancel` or `stop` follows it on the usable relay. A broken writer or uncertain progress closes the affected output without appending a frame. Never replay, expose a second result or assume complete reception, and free each admission place once the handler and its output disposition have both settled.
 
 ### 12.10 Limits and evidence
 
-- Caps and budgets are those of §10.7 and §11.8: one active request, 32 waiting, one owned downstream operation at a time, one link per effective server (at most 64 servers, at most 8 links live at once) and the 32-message downstream cap including reservations, shared by every link of a request. Every discovery page a request sends is charged, and there is no separate authorization queue, nested quota, reset, definition cache across requests or lifetime history. Count all bytes before conversion so a budget failure never leaves partial success. No policy permits a retry of an unknown result.
+- Caps and budgets are those of §10.7 and §11.8: the places of each class and 32 waiting, a run's open calls, one listing or call in flight on a `"parallel": false` link, one link per effective server (at most 64 servers, at most 8 links live at once) and each request's downstream message cap including reservations (32; 160 for a run), shared by every link of that request. Every discovery page a request sends is charged, and there is no separate authorization queue, nested quota, reset, definition cache across requests or lifetime history. Count all bytes before conversion so a budget failure never leaves partial success. No policy permits a retry of an unknown result.
 - The HTTP peer of [§13](#13-m4-first-change-microsoft-learn-read-only-connection) is the Gateway's only network client. Diagnostics, denials and records contain no argument, target, permission list, raw exception, identity label, path, command, URL or registered value; test counters use closed categories. A registered stdio server's own traffic is its own (trusted user code, §10.6); the Gateway's own outbound traffic is the closed request set of §13.4 to each registered HTTP endpoint, and no live step is authorized by this section.
 - The evidence rows, commands and what each may and may not prove are in [conformance §8](conformance.md#8-n-10-synthetic-authorization-matrix). A fixture's own cap, a scripted peer, a simulator or a poll never proves OS behavior; a missing fixture, absent positive control, contradictory or uncertain observation or an unexercised mandatory path leaves the area BLOCKED. An expected `outcome_unknown` qualifies only with independent evidence of what the mock received and no retry. Evidence for one revision, Host, registry or launch record never stands in for another, and a pass of the synthetic rows proves nothing about a real registered server.
 
@@ -1329,11 +1351,11 @@ This section is the binding contract of the first M4 change (m4-learn-readonly) 
 ### 13.4 Transport: a Gateway-owned peer behind the guard
 
 - rmcp sees only the guard's bounded in-memory pipes, as for synth. Its features stay `server` and `transport-child-process`; no rmcp HTTP, SSE, reqwest or OAuth feature is compiled, so SDK session recovery, re-initialization, SSE resume and the GET listener do not exist in the build. The client starts with `ClientLifecycleMode::Auto` (preferred 2026-07-28, legacy 2025-11-25, as for stdio); because `Auto` also sends `initialize` 10 s after a `server/discover` with no reply, the peer sends `initialize` only after a legacy signal of §13.6 and refuses the SDK's fallback otherwise.
-- `remote.rs` reads the guard's permitted lines and performs one HTTP/1.1 POST per line over a fresh connection to the registered endpoint, one in flight, in order. It is not a decider: it admits a line only when its method is `server/discover`, `tools/list` or `tools/call` (with a tool name matching `[A-Za-z0-9_.-]{1,128}` and an absent, `null` or object `arguments`); which call goes out is the guard's single-use decision for every work message (§12.9), and a line the guard did not release is never written. After a legacy signal (§13.6) it also admits `initialize` once, and `notifications/initialized` once after the `initialize` reply is complete; an `initialize` with no legacy signal is no violation but a failed start that sends nothing, and a second one is a negotiation refusal. Anything else, including any notification other than `notifications/cancelled` with a string or number `requestId`, is a violation that latches the binding and is never sent. A cancel line is never sent either; it is consumed as §13.7 states. It never writes a line twice.
+- `remote.rs` reads the guard's permitted lines and performs one HTTP/1.1 POST per line over a fresh connection to the registered endpoint. The open requests of a link are posted concurrently, each in its own task and connection (one at a time with `"parallel": false`); at most 4 addresses are tried per dial. It is not a decider: it admits a line only when its method is `server/discover`, `tools/list` or `tools/call` (with a tool name matching `[A-Za-z0-9_.-]{1,128}` and an absent, `null` or object `arguments`); which call goes out is the guard's single-use decision for every work message (§12.9), and a line the guard did not release is never written. After a legacy signal (§13.6) it also admits `initialize` once, and `notifications/initialized` once after the `initialize` reply is complete; an `initialize` with no legacy signal is no violation but a failed start that sends nothing, and a second one is a negotiation refusal. Anything else, including any notification other than `notifications/cancelled` with a string or number `requestId`, is a violation that latches the binding and is never sent. A cancel line is never sent either; it is consumed as §13.7 states. It never writes a line twice.
 - Request bytes: `POST <path>[?<query>] HTTP/1.1` and exactly these headers in this order: `Host: <host>` (`<host>:<port>` when the port is not the scheme's default; an IPv6 host in brackets), `Content-Type: application/json`, `Accept: application/json, text/event-stream`, `Accept-Encoding: identity`, `Connection: close`, `Content-Length`, `MCP-Protocol-Version: 2026-07-28`, `Mcp-Method` and, for `tools/call` only, `Mcp-Name` (the tool name), then the entry's headers in lower-cased name order, one `Name: value` line each. A legacy session head (after `initialize`) has no `Mcp-Method` or `Mcp-Name`; it carries `MCP-Protocol-Version: <negotiated>` for 2025-06-18 and 2025-11-25 and none for 2025-03-26, then `Mcp-Session-Id` when the `initialize` reply assigned one (a non-empty value of visible ASCII 0x21–0x7E from that reply's one header; empty, other bytes or a duplicate are a violation), before the entry's headers; the `initialize` POST carries neither. The session ID and the resume cursor are held in secret types and never printed. No `Mcp-Param-*`, `User-Agent`, `Cookie` or other header is sent (`Mcp-Session-Id` and `Last-Event-ID` only as stated here), and no credential enters the head except the entry's resolved headers. The body is the released line without its delimiter, unchanged: rmcp's per-request `_meta` (protocol version, empty client capabilities, client info `codemode-gateway` with the package version, a numeric `progressToken`), the JSON-RPC id and the released arguments. Nothing from the Host, a run, a path or the machine enters a request. For the Learn entry (no headers) the golden vectors under `tests/vectors/learn/request/` pin the full bytes of the requests they cover.
 - Response handling. `remote.rs` enforces its own raw caps before parsing: head at most 16 KiB, one JSON body or one SSE event at most `LINE_CAP` (the guard's line cap, 1 MiB + 4 KiB), an error-status body at most 64 KiB, and raw bytes per request (head, framing, bodies, discarded bytes) at most 1 MiB + 16 KiB + 64 KiB. The guard keeps its 1 MiB per-request receive accounting on the lines it reads. Over any cap the request ends as `ResourceLimitExceeded`, never as truncated success, the binding is latched and no further byte is read. That includes a declared or read error-status body over 64 KiB (a limit, never a violation or a truncated body).
 - A violation (outcome per §13.7) ends the operation and latches the binding: `Content-Encoding` other than identity, a response id other than the request's, a server-initiated request inside a stream, a second final reply, an unsolicited status or content type, a 1xx response, a close-delimited JSON or error-status body, any `3xx`, and a chunk-size or chunk-end line longer than its cap, even when its terminator is already buffered. An error-status body (any status other than 200, 1xx and 3xx) is read under its own framing and may be of any media type: only an `application/json` body within 64 KiB that is a JSON-RPC error for the request's id (for example -32022) is handed to the guard as the reply, and any other body ends that request with no reply (`outcome_unknown`) and leaves the binding open. Statuses `401`, `403`, `404`, `429`, `5xx` and the headers `Retry-After`, `Set-Cookie`, `WWW-Authenticate` and `Location` have no effect beyond that: nothing is retried, authenticated, stored or followed.
-- Each complete JSON reply or SSE event is handed to the guard as one line: the JSON text with every CR and LF byte replaced by a space (in valid JSON they can only be insignificant whitespace), then one LF. The peer never re-encodes or reorders the JSON, but it parses each reply before that replacement: a reply that does not parse as JSON (invalid UTF-8 included) is a violation and nothing is handed to the guard. SSE `data` lines are joined with LF before the parse, and an event whose data buffer is empty is not dispatched. SSE `id` and `retry` fields are read for the resume below and never executed; `event` fields and comments are discarded. **Resume (legacy revisions only, `tools/list` and `tools/call` after the link is `Open`):** when a POST stream ends before the matching reply and a cursor (the last `id`, visible ASCII only, never truncated or transformed; an empty or unusable `id` leaves none) exists, the peer waits the `retry` time (digits only, else 1 s) and sends a GET of the same endpoint with the legacy head, `Accept: text/event-stream`, `Last-Event-ID` and no body, repeatedly until the reply arrives. Each GET spends one of the request's 32 sends; immediately before it the peer asks the guard (`remote_continue`, under the order gate) that the request, connection and owner are still live and unfinished, and that check records no send start, call count or receipt: the POST alone is the tool invocation. The raw cap counts the POST and every GET together. A GET answered by anything but a 200 SSE stream, or a cut with no cursor, is `outcome_unknown`; 2026-07-28 has no resume. A JSON (non-SSE) body needs `Content-Length` or chunked framing. After the matching complete reply the connection is dropped and trailing bytes are never read. Notifications before the reply follow the notification rules of §3, and `tools/list_changed` ends the request with `MetadataChanged`.
+- Each complete JSON reply or SSE event is handed to the guard as one line: the JSON text with every CR and LF byte replaced by a space (in valid JSON they can only be insignificant whitespace), then one LF. The peer never re-encodes or reorders the JSON, but it parses each reply before that replacement: a reply that does not parse as JSON (invalid UTF-8 included) is a violation and nothing is handed to the guard. SSE `data` lines are joined with LF before the parse, and an event whose data buffer is empty is not dispatched. SSE `id` and `retry` fields are read for the resume below and never executed; `event` fields and comments are discarded. **Resume (legacy revisions only, `tools/list` and `tools/call` after the link is `Open`):** when a POST stream ends before the matching reply and a cursor (the last `id`, visible ASCII only, never truncated or transformed; an empty or unusable `id` leaves none) exists, the peer waits the `retry` time (digits only, else 1 s) and sends a GET of the same endpoint with the legacy head, `Accept: text/event-stream`, `Last-Event-ID` and no body, repeatedly until the reply arrives. Each GET spends one of the request's sends; immediately before it the peer asks the guard (`remote_continue`, under the order gate) that the request, connection and owner are still live and unfinished, and that check records no send start, call count or receipt: the POST alone is the tool invocation. The raw cap counts the POST and every GET together. A GET answered by anything but a 200 SSE stream, or a cut with no cursor, is `outcome_unknown`; 2026-07-28 has no resume. A JSON (non-SSE) body needs `Content-Length` or chunked framing. After the matching complete reply the connection is dropped and trailing bytes are never read. Notifications before the reply follow the notification rules of §3, and `tools/list_changed` ends the request with `MetadataChanged`.
 
 ### 13.5 Connection and TLS
 
@@ -1350,10 +1372,10 @@ This section is the binding contract of the first M4 change (m4-learn-readonly) 
 
 ### 13.7 Time, cancellation, receipts and unknown outcomes
 
-- Unchanged limits: 1 active request, 32 waiting, 1 MiB input, output and receive, 32 downstream messages counted at send start (the `server/discover` of a start is charged to no request, §10.6) and forty seconds from processing start for the whole request; a call longer than that fails with an explicit error. DNS, connect, handshake, request and reply all race that one deadline. The resolver runs on the blocking pool and cannot be cancelled: the request ends at the deadline and the thread may outlive it.
+- Limits: those of §10.7 per request (1 MiB input, output and receive; 32 downstream messages counted at send start, the `server/discover` of a start charged to no request, §10.6) and forty seconds from processing start for a direct request; a `run_code` run has 160 messages and the bounds of §11.8. A call longer than its request's time fails with an explicit error. DNS, connect, handshake, request and reply all race that one deadline. The resolver runs on the blocking pool and cannot be cancelled: the request ends at the deadline and the thread may outlive it.
 - **Send start.** The transport reports send start into the operation's receipt just before its single write of head and body, decided under the guard's order gate like a pipe's first poll: only a request the binding still holds, whose owner is live, untripped and before its deadline, is written; otherwise nothing is written. The report precedes the write, so a failed write or flush is already after send start and is `outcome_unknown`: `dispatched` can be overstated, never understated. No request byte is ever sent on 0-RTT. A line the guard released but the transport never reported (resolve, connect, handshake, certificate, decision mismatch, refusal at the gate) is `not_dispatched` and `ServerUnavailable`, except the refused second `server/discover`, which is `ProtocolError`; the send is still charged once.
-- **Cancellation.** A Host cancel, session end, deadline, cap or list change after send start aborts that request's connection. A `notifications/cancelled` line for the in-flight request ID is consumed by the peer as that abort, is never sent, satisfies the guard's one owed cancel and does not latch the binding; a cancel line for a request still queued in the peer removes it unsent, and one for any other ID is discarded. No notification of any kind is ever POSTed, so the closed set does not grow. Whether the server treats a closed connection as cancellation is unverified and irrelevant to a read-only call. The abort is reached by two routes: the cancel line, and the guard's retirement of the flight (an owner that ended, tripped or passed its deadline, or the owed line having been written), which resolves the transport's own loss wait. In production the retirement is polled first and fires on the same condition, so the cancel-line arm is defense in depth that only a unit test of `remote.rs` reaches.
-- **Outcomes** extend the §12.9 table. Refusal or loss before send start is `not_dispatched`. After it and before a complete matching JSON-RPC reply (timeout, reset, EOF, abort, an HTTP error without a JSON-RPC body, `3xx`, any violation or cap) it is `outcome_unknown`, with no retry and no late byte ever read. A complete reply (a full JSON body or a full SSE event) recorded at the guard before SDK decoding is `response_received` and survives a later framing failure, closure or abandonment. A `404` to a POST or resume GET that carried a session ID is a session loss: that request is `outcome_unknown` with nothing replayed and the link closes restartable (§10.6); any other `404` is an ordinary `outcome_unknown`, and a 404 is never a legacy signal. A framing, size or protocol violation latches the binding closed for the process, while a plain connect or timeout failure ends only its request and a later request opens a new connection under a new decision. The start differs: a `server/discover` that fails without a negotiated binding (connect, TLS, timeout, an error status without a JSON-RPC reply) is a failed start, which closes the link until a later request starts it again (within the start bound of [§10.6](#106-synthetic-server-child-supervision-and-the-downstream-connection)), and a negotiation refusal (§13.6) or a violation closes it for the process.
+- **Cancellation.** A Host cancel, session end, deadline, cap or list change after send start aborts that request's connection, and no other request's. A `notifications/cancelled` line for the in-flight request ID is consumed by the peer as that abort, is never sent, satisfies the guard's one owed cancel and does not latch the binding; a cancel line for a request still queued in the peer removes it unsent, and one for any other ID is discarded. No notification of any kind is ever POSTed, so the closed set does not grow. Whether the server treats a closed connection as cancellation is unverified and irrelevant to a read-only call. The abort is reached by two routes: the cancel line, and the guard's retirement of the flight (an owner that ended, tripped or passed its deadline, or the owed line having been written), which resolves the transport's own loss wait. In production the retirement is polled first and fires on the same condition, so the cancel-line arm is defense in depth that only a unit test of `remote.rs` reaches.
+- **Outcomes** extend the §12.9 table. Refusal or loss before send start is `not_dispatched`. After it and before a complete matching JSON-RPC reply (timeout, reset, EOF, abort, an HTTP error without a JSON-RPC body, `3xx`, any violation or cap) it is `outcome_unknown`, with no retry and no late byte ever read. A complete reply (a full JSON body or a full SSE event) recorded at the guard before SDK decoding is `response_received` and survives a later framing failure, closure or abandonment. A `404` to a POST or resume GET that carried a session ID is a session loss: that request is `outcome_unknown` with nothing replayed and the link closes restartable (§10.6); any other `404` is an ordinary `outcome_unknown`, and a 404 is never a legacy signal. A framing, size or protocol violation latches the binding closed for the process and so ends every open request on the link, other runs' included, while a plain connect, I/O or timeout failure of a call ends only its request and a later request opens a new connection under a new decision. The start differs: a `server/discover` that fails without a negotiated binding (connect, TLS, timeout, an error status without a JSON-RPC reply) is a failed start, which closes the link until a later request starts it again (within the start bound of [§10.6](#106-synthetic-server-child-supervision-and-the-downstream-connection)), and a negotiation refusal (§13.6) or a violation closes it for the process.
 
 ### 13.8 Results, errors and provenance
 
@@ -1366,5 +1388,5 @@ This section is the binding contract of the first M4 change (m4-learn-readonly) 
 
 ### 13.10 Evidence and what does not exist
 
-- The proof is synthetic. A fake Streamable HTTP server (own test code under `tests/support`, no socket) sits behind the connector seam of `Launch::Remote`, which takes a connector per server ID in place of the production dial while the endpoint and request head still come from the registered entry; the production path is the registry alone, and the former `Launch::Learn` no longer exists. Wire frames are golden vectors under `tests/vectors/learn/` with owner-approved hashes, unchanged by P4, and the session requests are the vectors under `tests/vectors/session/` (P4b), checked as a set by `tests/support/session_fake.rs`. `tests/generations.rs` skips that folder as it skips `relay/`; `tests/support/learn_fake.rs` checks it as a whole set (the approved file list and a SHA-256 of every file, with a panic on any missing, extra or changed file). The rows and commands are in [conformance §9](conformance.md#9-learn-synthetic-matrix-m4).
+- The proof is synthetic. A fake Streamable HTTP server (own test code under `tests/support`, no socket) sits behind the connector seam of `Launch::Remote`, which takes a connector per server ID in place of the production dial while the endpoint and request head still come from the registered entry; the production path is the registry alone, and the former `Launch::Learn` no longer exists. Wire frames are golden vectors under `tests/vectors/learn/` with owner-approved hashes, unchanged by P4, and the session requests are the vectors under `tests/vectors/session/` (P4b), checked as a set by `tests/support/session_fake.rs`. `tests/generations.rs` skips that folder; `tests/support/learn_fake.rs` checks it as a whole set (the approved file list and a SHA-256 of every file, with a panic on any missing, extra or changed file). The rows and commands are in [conformance §9](conformance.md#9-learn-synthetic-matrix-m4).
 - TLS is covered by the configuration test and static review; end to end it was shown only by the one owner-authorized metadata-only contact of m4-learn-live-root (one `server/discover` and the `tools/list` of the same Host request, through the ignored live driver in a private fixture root, before P4), which passed. The live driver retargeted by P4 (a version 3 file registering the `learn` entry, `--host claude-code`) is NOT_RUN until the owner authorizes and runs it. Every further live step needs its own owner authority and rechecks the Native support conditions; without it no settings file registering the `learn` entry is placed at the settings path of [§10.2](#102-settings-profiles-and-registration) of a real install, and no Host is launched with one. A live request cannot be recalled: the service sees its time, query text, transport metadata and the source address.

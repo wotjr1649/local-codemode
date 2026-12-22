@@ -108,6 +108,8 @@ pub struct ServerEntry {
     pub unresolved: bool,
     /// server-scale S1: never stopped for idleness, eviction or collection cleanup.
     pub keep_alive: bool,
+    /// long-parallel-runs S3: false allows one listing or call in flight on the server's link.
+    pub parallel: bool,
 }
 
 /// The effective registered servers of a start, in ID order (S2, S3).
@@ -613,20 +615,37 @@ fn server(v: &Json, path: &str, id: &str) -> Result<ServerEntry, Refusal> {
         Some(_) => return Err(wrong_type(&transport_path)),
     };
     let members: &[&str] = if stdio {
-        &["transport", "allow", "keepAlive", "command", "args", "env"]
+        &[
+            "transport",
+            "allow",
+            "keepAlive",
+            "parallel",
+            "command",
+            "args",
+            "env",
+        ]
     } else {
-        &["transport", "allow", "keepAlive", "url", "headers"]
+        &[
+            "transport",
+            "allow",
+            "keepAlive",
+            "parallel",
+            "url",
+            "headers",
+        ]
     };
     v3_object(v, path, members)?;
     let allow = match o.get("allow") {
         Some(a) => Some(allow(a, &format!("{path}.allow"))?),
         None => None,
     };
-    let keep_alive = match o.get("keepAlive") {
-        Some(Json::Bool(b)) => *b,
-        Some(_) => return Err(wrong_type(&format!("{path}.keepAlive"))),
-        None => false,
+    let flag = |name: &str, default: bool| match o.get(name) {
+        Some(Json::Bool(b)) => Ok(*b),
+        Some(_) => Err(wrong_type(&format!("{path}.{name}"))),
+        None => Ok(default),
     };
+    let keep_alive = flag("keepAlive", false)?;
+    let parallel = flag("parallel", true)?;
     let member = |name: &str| (o.get(name), format!("{path}.{name}"));
     let transport = if stdio {
         let (value, at) = member("command");
@@ -667,6 +686,7 @@ fn server(v: &Json, path: &str, id: &str) -> Result<ServerEntry, Refusal> {
         allow,
         unresolved: false,
         keep_alive,
+        parallel,
     })
 }
 

@@ -118,10 +118,11 @@ impl<T: Transport<RoleServer>> Transport<RoleServer> for SynthTransport<T> {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Synth {
     legacy_only: bool,
     delay: Duration,
+    meetings: tools::Meetings,
 }
 
 impl Synth {
@@ -129,6 +130,7 @@ impl Synth {
         Self {
             legacy_only,
             delay: Duration::ZERO,
+            meetings: tools::Meetings::default(),
         }
     }
 }
@@ -179,6 +181,13 @@ impl ServerHandler for Synth {
         if !self.delay.is_zero() {
             tokio::time::sleep(self.delay).await;
         }
-        tools::call(&request.name, request.arguments, modern, &context.peer).await
+        tools::call(
+            &request.name,
+            request.arguments,
+            modern,
+            &context,
+            &self.meetings,
+        )
+        .await
     }
 }

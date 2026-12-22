@@ -31,6 +31,8 @@ const HOST: &str = "claude-code";
 /// R6: the Gateway exits within 5 s of the session end; synth is gone within 6 s in every case (AC-10).
 const EXIT_LIMIT: Duration = Duration::from_secs(5);
 const SYNTH_GONE: Duration = Duration::from_secs(6);
+/// Bounds a PowerShell helper against a hang only: no case measures a time with it, and a busy PC takes most of a minute.
+const HELPER: Duration = Duration::from_secs(90);
 
 #[path = "support/private_root.rs"]
 mod private_root;
@@ -120,9 +122,6 @@ impl Root {
 
     /// PIDs of running synth processes started from this root's copy (process identity by executable path).
     fn synth_pids(&self) -> Vec<u32> {
-        self.synth_pids_until(Instant::now() + SYNTH_GONE)
-    }
-    fn synth_pids_until(&self, end: Instant) -> Vec<u32> {
         let exe = self.dir.join(SYNTH_EXE);
         let script = pwsh_script(
             &["CimCmdlets"],
@@ -135,7 +134,7 @@ impl Root {
             pwsh()
                 .args(["-NoProfile", "-NonInteractive", "-Command", &script])
                 .env("CM_TEST_SYNTH", exe),
-            end,
+            Instant::now() + HELPER,
         );
         assert!(
             out.status.success() && out.stderr.is_empty(),
@@ -147,9 +146,24 @@ impl Root {
             .collect()
     }
 
+    /// Whether a process runs this root's synth copy: Windows refuses to open a running image for writing. A process
+    /// query can take longer than the time it has to prove, so no absence is read from one. Never polled while a synth
+    /// may be starting, which the open handle would break.
+    fn synth_runs(&self) -> bool {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .open(self.dir.join(SYNTH_EXE))
+        {
+            Ok(_) => false,
+            // ERROR_ACCESS_DENIED or ERROR_SHARING_VIOLATION.
+            Err(e) if matches!(e.raw_os_error(), Some(5 | 32)) => true,
+            Err(e) => panic!("synth image probe: {e}"),
+        }
+    }
+
     fn assert_synth_gone(&self) {
         let until = Instant::now() + SYNTH_GONE;
-        while !self.synth_pids_until(until).is_empty() {
+        while self.synth_runs() {
             assert!(Instant::now() < until, "synth still runs after 6 s");
             thread::sleep(Duration::from_millis(200));
         }
@@ -310,6 +324,7 @@ fn host_eof_shuts_down_writes_the_record_and_doctor_reads_it() {
     gw.initialize();
     echoed(&gw.call(2));
     assert_eq!(root.synth_pids().len(), 1);
+    assert!(root.synth_runs(), "the probe sees a running synth");
     drop(gw.stdin.take());
     assert_eq!(gw.exit_within_limit(), 0);
     root.assert_synth_gone();
@@ -359,7 +374,7 @@ fn host_eof_shuts_down_writes_the_record_and_doctor_reads_it() {
     assert_eq!(d["observation"]["job"], "ok");
     assert_eq!(d["invalid_records"], 0);
     // doctor started no synth.
-    assert!(root.synth_pids().is_empty());
+    assert!(!root.synth_runs());
 }
 
 #[test]
@@ -502,7 +517,7 @@ fn gateway_killed_after_observed_child_creation() {
         "params": {"name": "synth__echo", "arguments": {}}}));
     // Killed after the child's creation was observed. Startup may or may not have finished by then; this case does
     // not claim to cover the interval before negotiation completes.
-    let until = Instant::now() + Duration::from_secs(10);
+    let until = Instant::now() + HELPER;
     while root.synth_pids().is_empty() {
         assert!(Instant::now() < until, "synth was never created");
     }
@@ -571,7 +586,7 @@ fn kill_synth(root: &Root, pid: u32) {
             .args(["-NoProfile", "-NonInteractive", "-Command", &stop])
             .env("CM_TEST_SYNTH", root.dir.join(SYNTH_EXE))
             .env("CM_FIXTURE_PID", pid.to_string()),
-        Instant::now() + Duration::from_secs(10),
+        Instant::now() + HELPER,
     );
     assert!(killed.status.success() && killed.stderr.is_empty());
 }
@@ -602,7 +617,7 @@ fn synth_exits_restart_until_the_start_cap() {
         }
     }
     // Not restarted.
-    assert!(root.synth_pids().is_empty());
+    assert!(!root.synth_runs());
     drop(gw.stdin.take());
     assert_eq!(gw.exit_within_limit(), 0);
     let rec = record::read(&root.records()[0]).unwrap();
@@ -621,7 +636,7 @@ fn refused_start_writes_one_line_and_nothing_on_stdout() {
     assert!(out.stdout.is_empty());
     // p4-server-registry S9: `--profile` is the usage error.
     assert!(String::from_utf8(out.stderr).unwrap().trim_end() == StartError::Usage.message());
-    assert!(root.synth_pids().is_empty());
+    assert!(!root.synth_runs());
 }
 
 /// One H echo call through `server::run` with the given Job provider, then Host EOF. synth starts from its registered
@@ -698,7 +713,7 @@ async fn failed_job_serves_without_synth() {
     assert_eq!(rec.job, JobResult::Failed);
     assert_eq!(rec.synth_revision, Revision::None);
     assert_eq!(rec.codes.server_unavailable, 1);
-    assert!(root.synth_pids().is_empty());
+    assert!(!root.synth_runs());
 }
 
 /// Negative control for the containment check: the Job step succeeds, but the started child is not in the Job, so
@@ -713,7 +728,7 @@ async fn a_child_outside_the_job_fails_closed() {
     assert_eq!(rec.synth_revision, Revision::None);
     assert_eq!(rec.codes.server_unavailable, 1);
     // run's shutdown waited for the killed child.
-    assert!(root.synth_pids().is_empty());
+    assert!(!root.synth_runs());
 }
 
 // ------------------------------------------------------------------ record versions in-process (R11, AC-10)

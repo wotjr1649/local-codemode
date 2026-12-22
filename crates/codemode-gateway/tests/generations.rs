@@ -129,7 +129,7 @@ fn approved() -> BTreeMap<String, String> {
         .collect()
 }
 
-/// One read of every file under tests/vectors except the README, the relay vectors (README section 8), the learn
+/// One read of every file under tests/vectors except the README, the learn
 /// vectors and the session vectors (their own approved tables and SHA-256 checks live in support/learn_fake.rs and
 /// support/session_fake.rs), keyed "<folder>/<file>".
 fn read_files() -> BTreeMap<String, Vec<u8>> {
@@ -139,7 +139,7 @@ fn read_files() -> BTreeMap<String, Vec<u8>> {
         for entry in std::fs::read_dir(&dir).unwrap() {
             let path = entry.unwrap().path();
             if path.is_dir() {
-                let own = ["relay", "learn", "session"];
+                let own = ["learn", "session"];
                 if !own.iter().any(|name| path == vectors_dir().join(name)) {
                     dirs.push(path);
                 }

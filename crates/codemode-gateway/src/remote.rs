@@ -2,14 +2,14 @@
 //!
 //! rmcp sees only the guard's pipes, as for synth. This module sits on the far end of those pipes: it reads the lines
 //! the guard released and performs one HTTP/1.1 POST per line over a fresh connection to the entry's endpoint (TLS
-//! for `https`, plain TCP to a loopback address for `http`), one in flight, in order. It is not a decider: a line
+//! for `https`, plain TCP to a loopback address for `http`), the open ones at the same time. It is not a decider: a line
 //! outside the closed set (three methods, a call's tool name of the grammar, a cancellation) is a violation that
 //! latches the binding and is never sent; the authority is the guard's single-use decision. It owns no deadline: the
 //! guard's deadline and owed cancellation are what abort an operation, and a cancellation line for the in-flight
 //! request is consumed here as that abort and never sent. Nothing in a request comes from line content except the
 //! body, its method and a call's tool name.
 
-use std::collections::VecDeque;
+use std::collections::HashMap;
 use std::future::Future;
 use std::io;
 use std::net::{SocketAddr, ToSocketAddrs};
@@ -22,7 +22,7 @@ use tokio::io::{
     AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, simplex,
 };
 use tokio::sync::{mpsc, watch};
-use tokio::task::JoinSet;
+use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::{sleep, timeout};
 
 use crate::downstream::Pipes;
@@ -39,8 +39,8 @@ const RAW_CAP: usize = 1024 * 1024 + HEAD_CAP + ERROR_BODY_CAP;
 const MAX_ADDRESSES: usize = 4;
 /// How long a connection attempt is given before the next address starts beside it (S1).
 const NEXT_ADDRESS: Duration = Duration::from_millis(250);
-/// More lines than the guard could ever release at once: a peer that exceeds it is not the guard.
-const QUEUE_CAP: usize = 64;
+/// More open requests than the guard could ever release at once: a peer that exceeds it is not the guard.
+const OPEN_CAP: usize = 1024;
 
 /// A connected byte stream: TLS or loopback TCP in production, an in-memory pipe in tests.
 pub trait Stream: AsyncRead + AsyncWrite + Send + Unpin {}
@@ -222,8 +222,9 @@ pub(crate) fn spawn(
             connector,
             lines,
             out,
-            queue: VecDeque::new(),
             conn: Arc::default(),
+            open: JoinSet::new(),
+            aborts: HashMap::new(),
         }
         .run(),
     );
@@ -565,45 +566,61 @@ struct Peer {
     connector: Connector,
     lines: mpsc::Receiver<Vec<u8>>,
     out: mpsc::Sender<Vec<u8>>,
-    queue: VecDeque<Request>,
     conn: Arc<Mutex<Conn>>,
+    /// One task per open request, each with its own connection; dropping it drops them all. False ends the peer.
+    open: JoinSet<(String, bool)>,
+    aborts: HashMap<String, AbortHandle>,
 }
 
 impl Peer {
     async fn run(mut self) {
         let mut closed = self.report.watch();
         loop {
-            let Some(req) = self.queue.pop_front() else {
-                let line = tokio::select! {
-                    _ = closed.wait_for(Option::is_some) => return,
-                    line = self.lines.recv() => match line {
-                        Some(line) => line,
-                        None => return,
-                    },
-                };
-                if self.take(&line).is_err() {
-                    return;
-                }
-                continue;
-            };
-            if !self.operate(req).await {
-                return;
+            tokio::select! {
+                biased;
+                _ = closed.wait_for(Option::is_some) => return,
+                Some(done) = self.open.join_next() => match done {
+                    Ok((key, true)) => {
+                        self.aborts.remove(&key);
+                    }
+                    Err(e) if e.is_cancelled() => {}
+                    Ok((_, false)) | Err(_) => return,
+                },
+                line = self.lines.recv() => match line {
+                    None => return,
+                    Some(line) => {
+                        if self.take(&line).is_err() {
+                            return;
+                        }
+                    }
+                },
             }
         }
     }
 
-    /// Takes one line of the guard: a request joins the queue, a cancellation removes the request it names from the
-    /// queue and is returned for the in-flight check. Err: the binding was closed, nothing more happens.
-    fn take(&mut self, line: &[u8]) -> Result<Option<String>, ()> {
+    /// Takes one line of the guard: a request starts at once on its own connection, a cancellation aborts the request
+    /// it names, which drops that connection alone. Err: the binding was closed, nothing more happens.
+    fn take(&mut self, line: &[u8]) -> Result<(), ()> {
         let admitted = admit(line, &mut self.conn.lock().unwrap());
         match admitted {
-            Ok(Item::Request(req)) if self.queue.len() < QUEUE_CAP => {
-                self.queue.push_back(req);
-                Ok(None)
+            Ok(Item::Request(req)) if self.open.len() < OPEN_CAP => {
+                let key = req.key.clone();
+                let abort = self.open.spawn(operate(
+                    self.report.clone(),
+                    self.endpoint.clone(),
+                    self.connector.clone(),
+                    self.out.clone(),
+                    self.conn.clone(),
+                    req,
+                ));
+                self.aborts.insert(key, abort);
+                Ok(())
             }
             Ok(Item::Cancel(key)) => {
-                self.queue.retain(|r| r.key != key);
-                Ok(Some(key))
+                if let Some(abort) = self.aborts.remove(&key) {
+                    abort.abort();
+                }
+                Ok(())
             }
             Err(Why::Negotiation) => {
                 self.report.close(SynthClose::Negotiation);
@@ -620,17 +637,19 @@ impl Peer {
             }
         }
     }
+}
 
-    /// One request, racing the guard's later lines and its close. False ends the peer.
-    async fn operate(&mut self, req: Request) -> bool {
-        let report = self.report.clone();
-        let endpoint = self.endpoint.clone();
-        let connector = self.connector.clone();
-        let out = self.out.clone();
-        let conn = self.conn.clone();
-        let mut closed = report.watch();
+/// One request to its end: its key, and false when it closed the binding.
+async fn operate(
+    report: Arc<dyn Report>,
+    endpoint: Arc<Endpoint>,
+    connector: Connector,
+    out: mpsc::Sender<Vec<u8>>,
+    conn: Arc<Mutex<Conn>>,
+    req: Request,
+) -> (String, bool) {
+    let go_on = {
         let exchange = exchange(&*report, &endpoint, &connector, &out, &conn, &req);
-        tokio::pin!(exchange);
         // The initialized notification is no request: nobody waits for it by key.
         let lost = async {
             if req.key.is_empty() {
@@ -639,64 +658,52 @@ impl Peer {
                 report.lost(&req.key).await;
             }
         };
-        tokio::pin!(lost);
-        loop {
-            tokio::select! {
-                biased;
-                _ = closed.wait_for(Option::is_some) => return false,
-                // Nobody waits any more: abort (or never start) without a report; the connection is dropped.
-                _ = &mut lost => return true,
-                done = &mut exchange => return self.finish(&req, done),
-                line = self.lines.recv() => match line {
-                    None => return false,
-                    Some(line) => match self.take(&line) {
-                        Err(()) => return false,
-                        // The abort: dropping the exchange drops its connection.
-                        Ok(Some(key)) if key == req.key => return true,
-                        Ok(_) => {}
-                    },
-                },
-            }
+        tokio::select! {
+            biased;
+            // Nobody waits any more: abort (or never start) without a report; the connection is dropped.
+            () = lost => true,
+            done = exchange => finish(&*report, &req, done),
         }
-    }
+    };
+    (req.key, go_on)
+}
 
-    fn finish(&self, req: &Request, done: Result<Done, Fail>) -> bool {
-        // Only a request of the start reports the start's completion.
-        let started = |outcome: StartUp| {
-            if req.method == INITIALIZED {
-                self.report.started_up(outcome);
-            }
-        };
-        match done {
-            Ok(Done::Reply) => {
-                started(StartUp::Opened);
-                true
-            }
-            Ok(Done::Abort) => true,
-            // A failed start request leaves no negotiated binding: a failed start (S7), which ends the connection as an
-            // exit does, so a later request may start the link again.
-            Err(Fail::Io) if matches!(req.method, DISCOVER | INITIALIZE | INITIALIZED) => {
-                started(StartUp::Failed);
-                self.report.close(SynthClose::Exited);
-                false
-            }
-            Err(Fail::Io) => {
-                self.report.failed(&req.key);
-                true
-            }
-            Err(Fail::SessionLoss) => {
-                self.report.session_lost();
-                false
-            }
-            Err(Fail::Violation) => {
-                self.report.close(SynthClose::Transport);
-                false
-            }
-            Err(Fail::Limit) => {
-                self.report.limit(&req.key);
-                self.report.close(SynthClose::Transport);
-                false
-            }
+fn finish(report: &dyn Report, req: &Request, done: Result<Done, Fail>) -> bool {
+    // Only a request of the start reports the start's completion.
+    let started = |outcome: StartUp| {
+        if req.method == INITIALIZED {
+            report.started_up(outcome);
+        }
+    };
+    match done {
+        Ok(Done::Reply) => {
+            started(StartUp::Opened);
+            true
+        }
+        Ok(Done::Abort) => true,
+        // A failed start request leaves no negotiated binding: a failed start (S7), which ends the connection as an
+        // exit does, so a later request may start the link again.
+        Err(Fail::Io) if matches!(req.method, DISCOVER | INITIALIZE | INITIALIZED) => {
+            started(StartUp::Failed);
+            report.close(SynthClose::Exited);
+            false
+        }
+        Err(Fail::Io) => {
+            report.failed(&req.key);
+            true
+        }
+        Err(Fail::SessionLoss) => {
+            report.session_lost();
+            false
+        }
+        Err(Fail::Violation) => {
+            report.close(SynthClose::Transport);
+            false
+        }
+        Err(Fail::Limit) => {
+            report.limit(&req.key);
+            report.close(SynthClose::Transport);
+            false
         }
     }
 }
@@ -1586,7 +1593,7 @@ pub(crate) mod testing {
     /// Like [`scripted`], with the in-memory pipe of each connection holding `capacity` bytes: with 1, every read of
     /// the Gateway sees at most one byte, so a read boundary falls inside every token of a reply.
     pub(crate) fn scripted_with(script: Vec<Script>, capacity: usize) -> (Connector, Server) {
-        let script = Arc::new(Mutex::new(VecDeque::from(script)));
+        let script = Arc::new(Mutex::new(std::collections::VecDeque::from(script)));
         let server = Server {
             log: Arc::default(),
             dials: Arc::default(),
@@ -2279,8 +2286,6 @@ mod tests {
         rig.send(&cancel(99)).await;
         tokio::task::yield_now().await;
         assert_eq!(rig.server.dropped.load(Ordering::SeqCst), 0);
-        rig.send(&list(2)).await;
-        rig.send(&cancel(2)).await;
         rig.send(&cancel(1)).await;
         // Bounded: the paused clock advances only when every task is idle.
         for _ in 0..1000 {
@@ -2299,11 +2304,7 @@ mod tests {
             ["started 1"],
             "an abort is not a failure and not a latch"
         );
-        assert_eq!(
-            rig.requests().len(),
-            1,
-            "the queued request that was cancelled was never sent"
-        );
+        assert_eq!(rig.requests().len(), 1, "no cancel was ever POSTed");
         // A cancel with nothing in flight, then a new request on a new connection.
         rig.send(&cancel(1)).await;
         rig.send(&list(4)).await;
@@ -2318,18 +2319,31 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn requests_run_one_at_a_time_in_order() {
+    async fn requests_run_at_the_same_time_each_on_its_own_connection() {
         let mut rig = rig(vec![
-            Script::Reply(json_reply(&result(1))),
+            Script::Hold(Vec::new()),
             Script::Reply(json_reply(&result(2))),
             Script::Reply(json_reply(&result(3))),
         ]);
         for id in 1..=3 {
             rig.send(&list(id)).await;
         }
-        for id in 1..=3 {
+        // The unanswered first request holds neither of the others.
+        for id in 2..=3 {
             assert_eq!(rig.line().await, Some(format!("{}\n", result(id))));
         }
+        assert_eq!(rig.rec.events(), ["started 1", "started 2", "started 3"]);
+        assert_eq!(rig.dials(), 3);
+        // A cancel aborts only the request it names.
+        assert_eq!(rig.server.dropped.load(Ordering::SeqCst), 0);
+        rig.send(&cancel(1)).await;
+        for _ in 0..1000 {
+            if rig.server.dropped.load(Ordering::SeqCst) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(rig.server.dropped.load(Ordering::SeqCst), 1);
         assert_eq!(rig.rec.events(), ["started 1", "started 2", "started 3"]);
     }
 
