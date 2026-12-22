@@ -1,0 +1,6 @@
+{
+  "name": "limits",
+  "purpose": "The two numbers of spec S4. Each side compares its own constant with these.",
+  "scripts_per_worker": 8,
+  "workers_per_session": 8
+}

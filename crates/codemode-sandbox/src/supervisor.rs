@@ -873,7 +873,13 @@ impl<B: Backend> Sandbox<B> {
             if session.receive(envelope).is_err() {
                 return Some(RunOutcome::WorkerTerminated);
             }
-            let (call_id, server_id, tool_id, arguments) = call?;
+            let Some((call_id, server_id, tool_id, arguments)) = call else {
+                // A run ends with `Closed`, not with its Result or Error.
+                if session.closed().is_some() {
+                    return None;
+                }
+                continue;
+            };
             let outcome = if !broker.authorize(&server_id, &tool_id) {
                 CallOutcome::NotDispatched(running(
                     ErrorCode::AuthorizationDenied,

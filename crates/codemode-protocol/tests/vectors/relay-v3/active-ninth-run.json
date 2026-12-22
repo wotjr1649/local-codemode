@@ -1,0 +1,449 @@
+{
+  "name": "active-ninth-run",
+  "purpose": "A core takes eight runs without a result; a ninth ends it, and the Gateway keeps that call queued.",
+  "phase": "active",
+  "allow": [
+    "echo"
+  ],
+  "host": [
+    {
+      "code": "await tools.call(\"synth\", \"echo\", { message: \"synthetic\" });\n"
+    },
+    {
+      "code": "await tools.call(\"synth\", \"echo\", { message: \"synthetic\" });\n"
+    },
+    {
+      "code": "await tools.call(\"synth\", \"echo\", { message: \"synthetic\" });\n"
+    },
+    {
+      "code": "await tools.call(\"synth\", \"echo\", { message: \"synthetic\" });\n"
+    },
+    {
+      "code": "await tools.call(\"synth\", \"echo\", { message: \"synthetic\" });\n"
+    },
+    {
+      "code": "await tools.call(\"synth\", \"echo\", { message: \"synthetic\" });\n"
+    },
+    {
+      "code": "await tools.call(\"synth\", \"echo\", { message: \"synthetic\" });\n"
+    },
+    {
+      "code": "await tools.call(\"synth\", \"echo\", { message: \"synthetic\" });\n"
+    },
+    {
+      "code": "await tools.call(\"synth\", \"echo\", { message: \"synthetic\" });\n"
+    }
+  ],
+  "frames": [
+    {
+      "from": "core",
+      "json": {
+        "type": "hello",
+        "relay_version": 3,
+        "ipc_version": 3
+      },
+      "gateway": "accept"
+    },
+    {
+      "from": "gateway",
+      "json": {
+        "type": "open",
+        "relay_version": 3,
+        "announced": [
+          {
+            "server_id": "synth",
+            "tool_id": "echo"
+          },
+          {
+            "server_id": "__codemode__",
+            "tool_id": "search_tools"
+          },
+          {
+            "server_id": "__codemode__",
+            "tool_id": "get_tool_definition"
+          }
+        ]
+      },
+      "core": "accept"
+    },
+    {
+      "from": "core",
+      "json": {
+        "type": "ready"
+      },
+      "gateway": "accept"
+    },
+    {
+      "from": "gateway",
+      "json": {
+        "type": "run",
+        "run": 0,
+        "code": "await tools.call(\"synth\", \"echo\", { message: \"synthetic\" });\n",
+        "timeout_seconds": 120
+      },
+      "core": "accept"
+    },
+    {
+      "from": "core",
+      "json": {
+        "type": "started",
+        "run": 0
+      },
+      "gateway": "accept"
+    },
+    {
+      "from": "gateway",
+      "json": {
+        "type": "run",
+        "run": 1,
+        "code": "await tools.call(\"synth\", \"echo\", { message: \"synthetic\" });\n",
+        "timeout_seconds": 120
+      },
+      "core": "accept"
+    },
+    {
+      "from": "core",
+      "json": {
+        "type": "started",
+        "run": 1
+      },
+      "gateway": "accept"
+    },
+    {
+      "from": "gateway",
+      "json": {
+        "type": "run",
+        "run": 2,
+        "code": "await tools.call(\"synth\", \"echo\", { message: \"synthetic\" });\n",
+        "timeout_seconds": 120
+      },
+      "core": "accept"
+    },
+    {
+      "from": "core",
+      "json": {
+        "type": "started",
+        "run": 2
+      },
+      "gateway": "accept"
+    },
+    {
+      "from": "gateway",
+      "json": {
+        "type": "run",
+        "run": 3,
+        "code": "await tools.call(\"synth\", \"echo\", { message: \"synthetic\" });\n",
+        "timeout_seconds": 120
+      },
+      "core": "accept"
+    },
+    {
+      "from": "core",
+      "json": {
+        "type": "started",
+        "run": 3
+      },
+      "gateway": "accept"
+    },
+    {
+      "from": "gateway",
+      "json": {
+        "type": "run",
+        "run": 4,
+        "code": "await tools.call(\"synth\", \"echo\", { message: \"synthetic\" });\n",
+        "timeout_seconds": 120
+      },
+      "core": "accept"
+    },
+    {
+      "from": "core",
+      "json": {
+        "type": "started",
+        "run": 4
+      },
+      "gateway": "accept"
+    },
+    {
+      "from": "gateway",
+      "json": {
+        "type": "run",
+        "run": 5,
+        "code": "await tools.call(\"synth\", \"echo\", { message: \"synthetic\" });\n",
+        "timeout_seconds": 120
+      },
+      "core": "accept"
+    },
+    {
+      "from": "core",
+      "json": {
+        "type": "started",
+        "run": 5
+      },
+      "gateway": "accept"
+    },
+    {
+      "from": "gateway",
+      "json": {
+        "type": "run",
+        "run": 6,
+        "code": "await tools.call(\"synth\", \"echo\", { message: \"synthetic\" });\n",
+        "timeout_seconds": 120
+      },
+      "core": "accept"
+    },
+    {
+      "from": "core",
+      "json": {
+        "type": "started",
+        "run": 6
+      },
+      "gateway": "accept"
+    },
+    {
+      "from": "gateway",
+      "json": {
+        "type": "run",
+        "run": 7,
+        "code": "await tools.call(\"synth\", \"echo\", { message: \"synthetic\" });\n",
+        "timeout_seconds": 120
+      },
+      "core": "accept"
+    },
+    {
+      "from": "core",
+      "json": {
+        "type": "started",
+        "run": 7
+      },
+      "gateway": "accept"
+    },
+    {
+      "from": "gateway",
+      "json": {
+        "type": "run",
+        "run": 8,
+        "code": "await tools.call(\"synth\", \"echo\", { message: \"synthetic\" });\n",
+        "timeout_seconds": 120
+      },
+      "core": "violation",
+      "gateway_side": "none"
+    },
+    {
+      "from": "core",
+      "json": {
+        "type": "closing",
+        "reason": "failed"
+      },
+      "gateway": "accept"
+    },
+    {
+      "from": "core",
+      "json": {
+        "type": "result",
+        "run": 0,
+        "execution": {
+          "run_id": "11111111111111111111111111111111",
+          "status": "failed",
+          "output": null,
+          "error": {
+            "code": "VerificationFailed",
+            "stage": "Running",
+            "message": "relay violation"
+          },
+          "cleanup": "deferred",
+          "calls": []
+        }
+      },
+      "gateway": "accept"
+    },
+    {
+      "from": "core",
+      "json": {
+        "type": "result",
+        "run": 1,
+        "execution": {
+          "run_id": "22222222222222222222222222222222",
+          "status": "failed",
+          "output": null,
+          "error": {
+            "code": "VerificationFailed",
+            "stage": "Running",
+            "message": "relay violation"
+          },
+          "cleanup": "deferred",
+          "calls": []
+        }
+      },
+      "gateway": "accept"
+    },
+    {
+      "from": "core",
+      "json": {
+        "type": "result",
+        "run": 2,
+        "execution": {
+          "run_id": "33333333333333333333333333333333",
+          "status": "failed",
+          "output": null,
+          "error": {
+            "code": "VerificationFailed",
+            "stage": "Running",
+            "message": "relay violation"
+          },
+          "cleanup": "deferred",
+          "calls": []
+        }
+      },
+      "gateway": "accept"
+    },
+    {
+      "from": "core",
+      "json": {
+        "type": "result",
+        "run": 3,
+        "execution": {
+          "run_id": "44444444444444444444444444444444",
+          "status": "failed",
+          "output": null,
+          "error": {
+            "code": "VerificationFailed",
+            "stage": "Running",
+            "message": "relay violation"
+          },
+          "cleanup": "deferred",
+          "calls": []
+        }
+      },
+      "gateway": "accept"
+    },
+    {
+      "from": "core",
+      "json": {
+        "type": "result",
+        "run": 4,
+        "execution": {
+          "run_id": "55555555555555555555555555555555",
+          "status": "failed",
+          "output": null,
+          "error": {
+            "code": "VerificationFailed",
+            "stage": "Running",
+            "message": "relay violation"
+          },
+          "cleanup": "deferred",
+          "calls": []
+        }
+      },
+      "gateway": "accept"
+    },
+    {
+      "from": "core",
+      "json": {
+        "type": "result",
+        "run": 5,
+        "execution": {
+          "run_id": "66666666666666666666666666666666",
+          "status": "failed",
+          "output": null,
+          "error": {
+            "code": "VerificationFailed",
+            "stage": "Running",
+            "message": "relay violation"
+          },
+          "cleanup": "deferred",
+          "calls": []
+        }
+      },
+      "gateway": "accept"
+    },
+    {
+      "from": "core",
+      "json": {
+        "type": "result",
+        "run": 6,
+        "execution": {
+          "run_id": "77777777777777777777777777777777",
+          "status": "failed",
+          "output": null,
+          "error": {
+            "code": "VerificationFailed",
+            "stage": "Running",
+            "message": "relay violation"
+          },
+          "cleanup": "deferred",
+          "calls": []
+        }
+      },
+      "gateway": "accept"
+    },
+    {
+      "from": "core",
+      "json": {
+        "type": "result",
+        "run": 7,
+        "execution": {
+          "run_id": "88888888888888888888888888888888",
+          "status": "failed",
+          "output": null,
+          "error": {
+            "code": "VerificationFailed",
+            "stage": "Running",
+            "message": "relay violation"
+          },
+          "cleanup": "deferred",
+          "calls": []
+        }
+      },
+      "gateway": "accept"
+    },
+    {
+      "from": "core",
+      "json": {
+        "type": "ended",
+        "cleanup": "verified",
+        "error": null
+      },
+      "gateway": "accept"
+    }
+  ],
+  "expected": {
+    "runs": [
+      {
+        "host_error": "VerificationFailed",
+        "run": true
+      },
+      {
+        "host_error": "VerificationFailed",
+        "run": true
+      },
+      {
+        "host_error": "VerificationFailed",
+        "run": true
+      },
+      {
+        "host_error": "VerificationFailed",
+        "run": true
+      },
+      {
+        "host_error": "VerificationFailed",
+        "run": true
+      },
+      {
+        "host_error": "VerificationFailed",
+        "run": true
+      },
+      {
+        "host_error": "VerificationFailed",
+        "run": true
+      },
+      {
+        "host_error": "VerificationFailed",
+        "run": true
+      },
+      {
+        "requeued": true
+      }
+    ],
+    "terminated": false
+  }
+}

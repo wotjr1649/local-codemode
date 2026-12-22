@@ -65,6 +65,7 @@ const MEMORY_CAP: usize = fixture_caps::MEMORY_CAP_BYTES as usize;
 const MEMORY_STEP: usize = fixture_caps::MEMORY_STEP_BYTES as usize;
 /// cancel-timeout 자체 종료 시각.
 const SELF_EXIT: Duration = Duration::from_millis(fixture_caps::CANCEL_SELF_EXIT_MS);
+const CPU_BURN: Duration = Duration::from_millis(fixture_caps::CPU_BURN_MS);
 const NET_TIMEOUT: Duration = Duration::from_millis(fixture_caps::NET_TIMEOUT_MS);
 const HELPER_WAIT: Duration = Duration::from_millis(fixture_caps::HELPER_WAIT_MS);
 /// child-deny-launcher-exit가 launcher 종료를 기다리는 자체 상한.
@@ -93,9 +94,10 @@ pub fn run(id: &str, input: &Json, cx: &Context<'_>) -> Outcome {
         "ipc-handles" => ipc_handles(input, cx.run_id),
         "budget-memory" => none(input).and_then(|()| budget_memory()),
         "budget-output" => none(input).and_then(|()| budget_output(cx.frame_len)),
+        "budget-cpu" => none(input).map(|()| burn(CPU_BURN)),
         // 세 fixture는 같은 고정 연산이다. Cancel 처리 차이는 serve가 입력에서 정한다(plan §2-20 h).
         "cancel-timeout" | "cancel-user" | "timeout-ignore" => {
-            none(input).map(|()| cancel_timeout())
+            none(input).map(|()| burn(SELF_EXIT))
         }
         "registry-process" => registry_process(input, cx.run_id),
         "hold" => none(input).map(|()| hold(cx.run_id)),
@@ -941,11 +943,12 @@ fn registry_write(_: &str) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
-/// 고정 유한 연산. Host 실행 deadline(5초)이 먼저 끝내야 하며, 25초에 스스로 끝나는 것은 안전 보조다.
-fn cancel_timeout() -> Json {
+/// 고정 유한 연산. Host의 정지(실행 deadline, budget-cpu는 CPU 한도)가 먼저 끝내야 하며, cap에 스스로 끝나는 것은
+/// 안전 보조다.
+fn burn(cap: Duration) -> Json {
     let started = Instant::now();
     let mut x: u64 = 1;
-    while started.elapsed() < SELF_EXIT {
+    while started.elapsed() < cap {
         for _ in 0..1_000_000 {
             x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
         }

@@ -2004,13 +2004,18 @@ impl Broker for MockBroker {
     }
 }
 
-/// Worker가 보낼 프레임들(seq는 Hello 뒤 1부터). tail은 그 뒤 읽기 결과(None이면 EOF, Some이면 그 오류)다.
+/// The frames a Worker sends for one run (`seq` from 0), with the `Closed` that follows its Result. `tail` is what the
+/// next read gives (None: EOF, Some: that error).
 fn worker_frames(
     messages: Vec<(u32, Message)>,
     tail: Option<std::io::ErrorKind>,
 ) -> codemode_protocol::FrameReader<Box<dyn std::io::Read>> {
     let mut wire = Vec::new();
-    for (seq, message) in messages {
+    let closed = match messages.last() {
+        Some((seq, Message::Result { .. })) => Some((seq + 1, Message::Closed { reusable: false })),
+        _ => None,
+    };
+    for (seq, message) in messages.into_iter().chain(closed) {
         let envelope = Envelope {
             run_id: RunId::parse(RUN).unwrap(),
             seq,
@@ -2127,7 +2132,7 @@ fn fake_bridged_run_dispatches_only_authorized_calls() {
     use codemode_protocol::{CallOutcome, CallState, RunStatus};
     let o = bridged(
         Fake::healthy(),
-        vec![(1, tool_call(0, "echo")), (2, result_message())],
+        vec![(0, tool_call(0, "echo")), (1, result_message())],
         None,
     );
     assert_eq!(o.result, Ok(RunOutcome::Finished));
@@ -2142,9 +2147,9 @@ fn fake_bridged_run_dispatches_only_authorized_calls() {
     let o = bridged(
         Fake::healthy(),
         vec![
-            (1, tool_call(0, "annotated")),
-            (2, tool_call(1, "unregistered")),
-            (3, result_message()),
+            (0, tool_call(0, "annotated")),
+            (1, tool_call(1, "unregistered")),
+            (2, result_message()),
         ],
         None,
     );
@@ -2186,7 +2191,7 @@ fn fake_bridged_run_fails_closed_on_violation_write_failure_and_deadline() {
             write_ok: false,
             ..Fake::healthy()
         },
-        vec![(1, tool_call(0, "echo")), (2, result_message())],
+        vec![(0, tool_call(0, "echo")), (1, result_message())],
         None,
     );
     assert_eq!(o.result, Ok(RunOutcome::WorkerTerminated));
@@ -2223,7 +2228,7 @@ fn fake_bridged_run_fails_closed_on_violation_write_failure_and_deadline() {
             cancel_exit: Some(Duration::from_millis(100)),
             ..Fake::healthy()
         },
-        vec![(1, tool_call(0, "echo"))],
+        vec![(0, tool_call(0, "echo"))],
         Some(std::io::ErrorKind::TimedOut),
     );
     assert_eq!(o.result, Ok(RunOutcome::TimedOut));
@@ -2248,7 +2253,7 @@ fn fake_bridged_run_rejudges_the_deadline_after_a_late_tool_result() {
             cancel_exit: Some(Duration::from_millis(100)),
             ..Fake::healthy()
         },
-        vec![(1, tool_call(0, "echo"))],
+        vec![(0, tool_call(0, "echo"))],
         None,
     );
     assert_eq!(o.result, Ok(RunOutcome::TimedOut));
@@ -2261,7 +2266,7 @@ fn fake_bridged_run_rejudges_the_deadline_after_a_late_tool_result() {
             run_cost: late,
             ..Fake::healthy()
         },
-        vec![(1, result_message())],
+        vec![(0, result_message())],
         None,
     );
     assert_eq!(o.result, Ok(RunOutcome::TimedOut));
@@ -2279,7 +2284,7 @@ fn fake_bridged_console_signal_between_frames_cancels_as_user() {
             signal: Some("write"),
             ..Fake::healthy()
         },
-        vec![(1, tool_call(0, "echo"))],
+        vec![(0, tool_call(0, "echo"))],
         None,
     );
     assert_eq!(o.result, Ok(RunOutcome::Cancelled));
@@ -2298,7 +2303,7 @@ fn fake_bridged_blocked_read_woken_by_a_console_signal_is_cancelled() {
             signal: Some("write"),
             ..Fake::healthy()
         },
-        vec![(1, tool_call(0, "echo"))],
+        vec![(0, tool_call(0, "echo"))],
         Some(std::io::ErrorKind::TimedOut),
     );
     assert_eq!(o.result, Ok(RunOutcome::Cancelled));
@@ -2383,9 +2388,9 @@ fn fake_bridged_tool_output_cannot_grant_a_later_call() {
     let o = bridged(
         Fake::healthy(),
         vec![
-            (1, tool_call(0, "echo")),
-            (2, tool_call(1, "unregistered")),
-            (3, result_message()),
+            (0, tool_call(0, "echo")),
+            (1, tool_call(1, "unregistered")),
+            (2, result_message()),
         ],
         None,
     );
@@ -2474,7 +2479,7 @@ fn refused(code: ErrorCode) -> codemode_protocol::CallOutcome {
 #[test]
 fn fake_forwarded_call_accepts_not_dispatched_and_a_dispatched_one_does_not() {
     use codemode_protocol::{CallOutcome, CallState, RunStatus};
-    let frames = || worker_frames(vec![(1, tool_call(0, "echo")), (2, result_message())], None);
+    let frames = || worker_frames(vec![(0, tool_call(0, "echo")), (1, result_message())], None);
     let mut relay = Scripted::<true>::new(vec![Some(refused(ErrorCode::ServerUnavailable))], None);
     let o = bridged_on(Fake::healthy(), frames(), &mut relay);
     assert_eq!(o.result, Ok(RunOutcome::Finished));
@@ -2510,9 +2515,9 @@ fn fake_dispatch_receives_the_remaining_run_time() {
     let mut relay = Scripted::<true>::new(vec![response(), response()], None);
     let frames = worker_frames(
         vec![
-            (1, tool_call(0, "echo")),
-            (2, tool_call(1, "echo")),
-            (3, result_message()),
+            (0, tool_call(0, "echo")),
+            (1, tool_call(1, "echo")),
+            (2, result_message()),
         ],
         None,
     );
@@ -2549,7 +2554,7 @@ fn fake_relay_stop_cause_picks_the_cancel_reason_and_status() {
         };
         // Abandoned while waiting for the tool_result.
         let mut relay = Scripted::<true>::new(vec![None], cause);
-        let frames = worker_frames(vec![(1, tool_call(0, "echo"))], None);
+        let frames = worker_frames(vec![(0, tool_call(0, "echo"))], None);
         let o = bridged_on(fake(), frames, &mut relay);
         assert!(o.written.is_empty(), "{cause:?}");
         assert_eq!(o.cancels.len(), 1);
@@ -2567,7 +2572,7 @@ fn fake_relay_stop_cause_picks_the_cancel_reason_and_status() {
             continue;
         }
         let mut relay = Scripted::<true>::new(vec![Some(response.clone())], cause);
-        let frames = worker_frames(vec![(1, tool_call(0, "echo"))], None);
+        let frames = worker_frames(vec![(0, tool_call(0, "echo"))], None);
         let o = bridged_on(fake(), frames, &mut relay);
         assert_eq!(o.written.len(), 1);
         assert_eq!(cancel_of(&o.cancels[0]), (2, reason));
@@ -2603,7 +2608,7 @@ fn fake_bridged_output_caps_carry_their_limit() {
     // The pump crossed after the Worker's Result: supervision ends the run with the same detail.
     let o = bridged(
         fake(RunOutcome::WorkerTerminated),
-        vec![(1, result_message())],
+        vec![(0, result_message())],
         None,
     );
     assert_eq!(o.finished.status, RunStatus::Failed);
@@ -2671,7 +2676,7 @@ fn after_result(
         signal,
         ..Fake::healthy()
     };
-    let frames = worker_frames(vec![(1, result_message())], None);
+    let frames = worker_frames(vec![(0, result_message())], None);
     bridged_on(fake, frames, &mut SlotBroker(slot))
 }
 

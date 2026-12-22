@@ -1,0 +1,93 @@
+{
+  "name": "active-oversize",
+  "purpose": "A core frame header declaring more than 1 MiB + 64 KiB is a violation; the core output cannot be read further.",
+  "phase": "active",
+  "allow": [
+    "echo"
+  ],
+  "host": [
+    {
+      "code": "await tools.call(\"synth\", \"echo\", { message: \"synthetic\" });\n"
+    }
+  ],
+  "frames": [
+    {
+      "from": "core",
+      "json": {
+        "type": "hello",
+        "relay_version": 3,
+        "ipc_version": 3
+      },
+      "gateway": "accept"
+    },
+    {
+      "from": "gateway",
+      "json": {
+        "type": "open",
+        "relay_version": 3,
+        "announced": [
+          {
+            "server_id": "synth",
+            "tool_id": "echo"
+          },
+          {
+            "server_id": "__codemode__",
+            "tool_id": "search_tools"
+          },
+          {
+            "server_id": "__codemode__",
+            "tool_id": "get_tool_definition"
+          }
+        ]
+      },
+      "core": "accept"
+    },
+    {
+      "from": "core",
+      "json": {
+        "type": "ready"
+      },
+      "gateway": "accept"
+    },
+    {
+      "from": "gateway",
+      "json": {
+        "type": "run",
+        "run": 0,
+        "code": "await tools.call(\"synth\", \"echo\", { message: \"synthetic\" });\n",
+        "timeout_seconds": 120
+      },
+      "core": "accept"
+    },
+    {
+      "from": "core",
+      "json": {
+        "type": "started",
+        "run": 0
+      },
+      "gateway": "accept"
+    },
+    {
+      "from": "core",
+      "declared": 1114113,
+      "gateway": "violation"
+    },
+    {
+      "from": "gateway",
+      "json": {
+        "type": "stop",
+        "reason": "violation"
+      },
+      "core": "accept"
+    }
+  ],
+  "expected": {
+    "runs": [
+      {
+        "host_error": "VerificationFailed",
+        "run": true
+      }
+    ],
+    "terminated": false
+  }
+}

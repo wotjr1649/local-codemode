@@ -1,0 +1,68 @@
+{
+  "name": "pre-run-start-failed",
+  "purpose": "The Worker does not become ready: ended carries the error, and the queued run gets it.",
+  "phase": "pre-run",
+  "allow": [
+    "echo"
+  ],
+  "host": [
+    {
+      "code": "await tools.call(\"synth\", \"echo\", { message: \"synthetic\" });\n"
+    }
+  ],
+  "frames": [
+    {
+      "from": "core",
+      "json": {
+        "type": "hello",
+        "relay_version": 3,
+        "ipc_version": 3
+      },
+      "gateway": "accept"
+    },
+    {
+      "from": "gateway",
+      "json": {
+        "type": "open",
+        "relay_version": 3,
+        "announced": [
+          {
+            "server_id": "synth",
+            "tool_id": "echo"
+          },
+          {
+            "server_id": "__codemode__",
+            "tool_id": "search_tools"
+          },
+          {
+            "server_id": "__codemode__",
+            "tool_id": "get_tool_definition"
+          }
+        ]
+      },
+      "core": "accept"
+    },
+    {
+      "from": "core",
+      "json": {
+        "type": "ended",
+        "cleanup": "verified",
+        "error": {
+          "code": "VerificationFailed",
+          "stage": "Bootstrapping",
+          "message": "not ready"
+        }
+      },
+      "gateway": "accept"
+    }
+  ],
+  "expected": {
+    "runs": [
+      {
+        "host_error": "VerificationFailed",
+        "run": false
+      }
+    ],
+    "terminated": false
+  }
+}

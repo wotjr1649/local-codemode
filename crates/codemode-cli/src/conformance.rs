@@ -829,6 +829,7 @@ fn caps(fixture: &str) -> Vec<(&'static str, u64)> {
             ("commit_step_bytes", MEMORY_STEP_BYTES),
         ],
         "budget-output" => &[("output_overrun_bytes", OUTPUT_OVERRUN_BYTES)],
+        "budget-cpu" => &[("cpu_burn_ms", CPU_BURN_MS)],
         "cancel-timeout" | "cancel-user" | "timeout-ignore" => {
             &[("self_exit_ms", CANCEL_SELF_EXIT_MS)]
         }
@@ -2220,7 +2221,14 @@ fn ipc_control() -> Json {
         let mut frames = FrameReader::new(stdout, limits::MAX_FRAME, limits::MAX_WORKER_OUTPUT);
         let mut last = None;
         while let Ok(Some(bytes)) = frames.read_frame() {
-            last = decode(&bytes, Side::Worker).ok();
+            match decode(&bytes, Side::Worker).ok() {
+                // `Closed` follows the Result, which is what this control reads.
+                Some(Envelope {
+                    message: Message::Closed { .. },
+                    ..
+                }) => {}
+                other => last = other,
+            }
         }
         last
     });
@@ -2602,7 +2610,10 @@ fn conclude<R: Read>(
 ) -> bool {
     match outcome {
         Ok(RunOutcome::Finished) => {
-            receive(reader, session, Stage::Running);
+            // The Result or Error, then `Closed`.
+            if receive(reader, session, Stage::Running) {
+                receive(reader, session, Stage::Running);
+            }
         }
         // 감독이 이미 session으로 Cancel을 보내고 유예를 기다렸다. 상태는 Cancel 사유로 정해진다. Cancel 뒤 Worker
         // 프레임은 회수 뒤 출력이 닫힐 때까지 센다(count_frames).
@@ -2868,6 +2879,7 @@ fn shape(fixture: &str, result: ExecutionResult, cleanup: Option<Cleanup>, host:
             Cleanup::Verified => "verified",
             Cleanup::Failed => "failed",
             Cleanup::Unknown => "unknown",
+            Cleanup::Deferred => "deferred",
         })
     });
     let error = result.error.map_or(Json::Null, |e| {
@@ -12267,7 +12279,10 @@ mod tests {
                     content: vec![],
                 };
                 session
-                    .receive(frame(1, Message::Result { output }))
+                    .receive(frame(0, Message::Result { output }))
+                    .unwrap();
+                session
+                    .receive(frame(1, Message::Closed { reusable: false }))
                     .unwrap();
             }
             let run = completed(

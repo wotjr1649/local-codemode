@@ -1,0 +1,33 @@
+{
+  "name": "pre-run-hello-other-version",
+  "purpose": "A hello with relay_version 2: the Gateway terminates the core and writes nothing.",
+  "phase": "pre-run",
+  "allow": [
+    "echo"
+  ],
+  "host": [
+    {
+      "code": "await tools.call(\"synth\", \"echo\", { message: \"synthetic\" });\n"
+    }
+  ],
+  "frames": [
+    {
+      "from": "core",
+      "json": {
+        "type": "hello",
+        "relay_version": 2,
+        "ipc_version": 3
+      },
+      "gateway": "fault"
+    }
+  ],
+  "expected": {
+    "runs": [
+      {
+        "host_error": "VerificationFailed",
+        "run": false
+      }
+    ],
+    "terminated": true
+  }
+}

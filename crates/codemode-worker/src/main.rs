@@ -179,8 +179,8 @@ fn serve_with(
     let start = read_start(run_id, &mut reader);
     // 엔진 시간 상한은 Start를 받은 때부터 잰다(spec §3).
     let started = Instant::now();
-    // 다음 Worker 프레임 seq(Hello가 0).
-    let mut seq = 1;
+    // The next Worker seq of this run; Hello belongs to no run.
+    let mut seq = 0;
     if let Ok((_, Payload::NativeFixture { fixture_id, input })) = &start
         && let Some(wire) = forged(run_id, fixture_id, input)
     {
@@ -302,7 +302,10 @@ fn serve_with(
         };
         frame(run_id, seq, Message::Error(error))
     })?;
-    send(out, &last).map(|()| Served::Done)
+    send(out, &last)?;
+    // This process serves one run, so no new script follows.
+    let closed = frame(run_id, seq + 1, Message::Closed { reusable: false })?;
+    send(out, &closed).map(|()| Served::Done)
 }
 
 /// Host→Worker 첫 입력은 Start 하나다.
@@ -445,7 +448,7 @@ fn forged(
         // 길이 머리만 보낸다. 본문까지 보내면 Worker 출력 누계 예산(1 MiB)도 넘어 두 한도가 섞인다.
         "ipc-limits-frame" => return Some(Ok((limits::MAX_FRAME + 1).to_be_bytes().to_vec())),
         "ipc-limits-depth" => depth_frame(run_id, limits::MAX_DEPTH + 1),
-        // Hello(seq 0) 다음은 seq 1이어야 한다.
+        // The run's first Worker frame must be seq 0.
         "ipc-limits-order" => frame(
             run_id,
             2,
@@ -458,7 +461,7 @@ fn forged(
         ),
         "ipc-limits-toolcall" => frame(
             run_id,
-            1,
+            0,
             Message::ToolCall {
                 call_id: 0,
                 server_id: "synthetic".to_owned(),
@@ -595,12 +598,27 @@ mod tests {
     fn served(input: &[u8]) -> Vec<Message> {
         let mut out = Vec::new();
         serve(&run_id(), io::Cursor::new(input.to_vec()), &mut out).unwrap();
-        let mut reader = FrameReader::new(out.as_slice(), limits::MAX_FRAME, u64::MAX);
+        run_messages(&out)
+    }
+
+    /// Hello and the run's messages in per-run `seq` order. The `Closed` that must follow a Result or Error is checked
+    /// here and left out.
+    fn run_messages(out: &[u8]) -> Vec<Message> {
+        let mut reader = FrameReader::new(out, limits::MAX_FRAME, u64::MAX);
         let mut messages = Vec::new();
         while let Some(bytes) = reader.read_frame().unwrap() {
             let envelope = decode(&bytes, Side::Worker).unwrap();
-            assert_eq!(envelope.seq as usize, messages.len());
+            assert_eq!(envelope.seq as usize, messages.len().saturating_sub(1));
             messages.push(envelope.message);
+        }
+        if let Some(at) = messages
+            .iter()
+            .position(|m| matches!(m, Message::Result { .. } | Message::Error(_)))
+        {
+            assert_eq!(
+                messages.split_off(at + 1),
+                [Message::Closed { reusable: false }]
+            );
         }
         messages
     }
@@ -775,7 +793,7 @@ mod tests {
         let mut next = || decode(&host.read_frame().unwrap().unwrap(), Side::Worker).unwrap();
         assert!(matches!(next().message, Message::Hello { .. }));
         let call = next();
-        assert_eq!(call.seq, 1);
+        assert_eq!(call.seq, 0);
         assert!(
             matches!(&call.message, Message::ToolCall { call_id: 0, server_id, tool_id, .. } if server_id == "mock" && tool_id == "echo"),
             "{call:?}"
@@ -794,11 +812,12 @@ mod tests {
             ))
             .unwrap();
         let last = next();
-        assert_eq!(last.seq, 2);
+        assert_eq!(last.seq, 1);
         assert!(
             matches!(&last.message, Message::Result { output } if output.value == Json::Number("42".into())),
             "{last:?}"
         );
+        assert_eq!(next().message, Message::Closed { reusable: false });
         drop(to_worker);
         assert_eq!(worker.join().unwrap(), Ok(Served::Done));
     }
@@ -911,7 +930,7 @@ mod tests {
         };
         let refused = Envelope {
             run_id: run_id(),
-            seq: 1,
+            seq: 0,
             message: Message::Result {
                 output: big.clone(),
             },
@@ -1007,12 +1026,7 @@ mod tests {
         let mut out = Vec::new();
         let served = serve_with(&run_id(), io::Cursor::new(input), &mut out, run).unwrap();
         drop(release);
-        let mut reader = FrameReader::new(out.as_slice(), limits::MAX_FRAME, u64::MAX);
-        let mut messages = Vec::new();
-        while let Some(bytes) = reader.read_frame().unwrap() {
-            messages.push(decode(&bytes, Side::Worker).unwrap().message);
-        }
-        (served, messages)
+        (served, run_messages(&out))
     }
 
     fn then(mut first: Vec<u8>, rest: &[Vec<u8>]) -> Vec<u8> {

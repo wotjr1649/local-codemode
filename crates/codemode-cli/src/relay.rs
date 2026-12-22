@@ -702,7 +702,7 @@ mod tests {
     use std::sync::mpsc;
 
     const RUN: &str = "0123456789abcdef0123456789abcdef";
-    const HELLO: &str = r#"{"type":"hello","relay_version":2,"ipc_version":2}"#;
+    const HELLO: &str = r#"{"type":"hello","relay_version":2,"ipc_version":3}"#;
 
     fn quiet() -> bool {
         false
@@ -1693,7 +1693,7 @@ mod tests {
         }
     }
 
-    /// Worker IPC frames: Hello, a ToolCall per pair, then a null Result.
+    /// Worker IPC frames: Hello, a ToolCall per pair, a null Result, then `Closed`.
     fn worker_script(calls: &[(&str, &str)]) -> Box<dyn Read> {
         let run_id = RunId::parse(RUN).unwrap();
         let hello = Message::Hello {
@@ -1716,12 +1716,13 @@ mod tests {
         };
         let bytes: Vec<u8> = std::iter::once(hello)
             .chain(tool_calls)
-            .chain([result])
+            .chain([result, Message::Closed { reusable: false }])
             .enumerate()
-            .flat_map(|(seq, message)| {
+            .flat_map(|(index, message)| {
                 let envelope = Envelope {
                     run_id: run_id.clone(),
-                    seq: seq as u32,
+                    // Hello is outside the run; the run's frames count from 0.
+                    seq: index.saturating_sub(1) as u32,
                     message,
                 };
                 framed(&encode(&envelope, Side::Worker).unwrap())

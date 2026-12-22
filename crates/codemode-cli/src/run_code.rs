@@ -366,7 +366,8 @@ fn record_latch(session: &mut HostSession, cleanup: Cleanup) {
     let rank = match cleanup {
         Cleanup::Verified => return,
         Cleanup::Failed => "Failed",
-        Cleanup::Unknown => "Unknown",
+        // A one-run Worker is never `deferred`; an unchecked end latches like an unknown one.
+        Cleanup::Unknown | Cleanup::Deferred => "Unknown",
     };
     let id = session.run_id().as_str().to_owned();
     if let Err(e) = write_latch(&id, rank) {
@@ -389,6 +390,7 @@ pub(crate) fn result_json(result: &ExecutionResult) -> Json {
         Cleanup::Verified => "verified",
         Cleanup::Failed => "failed",
         Cleanup::Unknown => "unknown",
+        Cleanup::Deferred => "deferred",
     };
     let error = |e: &Option<ErrorBody>| {
         e.as_ref().map_or(Json::Null, |e| {
@@ -660,8 +662,15 @@ pub(crate) mod tests {
         session
             .receive(Envelope {
                 run_id: session.run_id().clone(),
-                seq: 1,
+                seq: 0,
                 message: result,
+            })
+            .unwrap();
+        session
+            .receive(Envelope {
+                run_id: session.run_id().clone(),
+                seq: 1,
+                message: Message::Closed { reusable: false },
             })
             .unwrap();
     }
