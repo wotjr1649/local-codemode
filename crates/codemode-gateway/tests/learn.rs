@@ -831,6 +831,20 @@ async fn learn_wire_closure() {
     );
 }
 
+/// long-parallel-runs (review G2, finding 2): an I/O failure of one operation concerns that operation only; the same
+/// request goes on.
+#[tokio::test(start_paused = true)]
+async fn a_failed_operation_leaves_its_request_usable() {
+    let status = "head/status-429.http";
+    let (connector, _fake) = scripted(vec![discover_ok(), bare(status), listed()]);
+    let ds = downstream(connector);
+    let request = ds.begin(soon());
+    let failed = request.list_tools(&learn(), None).await.unwrap_err();
+    assert_eq!(failed.call_state(), "outcome_unknown", "{failed:?}");
+    let next = request.list_tools(&learn(), None).await;
+    assert!(next.is_ok(), "{:?}", next.err());
+}
+
 #[tokio::test(start_paused = true)]
 async fn learn_chunked_sse() {
     // A streaming server most likely chunks its event stream: the chunk framing, split at every size and read one

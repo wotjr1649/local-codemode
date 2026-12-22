@@ -5,7 +5,7 @@
 //! send function every downstream message passes, where each request's message budget and write deadline apply. rmcp only sees lines the guard passed on, through in-memory
 //! pipes of at most [`PIPE_CAP`] bytes each way.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::{Future, poll_fn};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -34,6 +34,50 @@ pub const RESPONSE_CAP: usize = MIB;
 pub const HOST_LINE_DEADLINE: Duration = Duration::from_secs(2);
 pub const SYNTH_LINE_DEADLINE: Duration = Duration::from_secs(5);
 pub const WAITING_SLOTS: usize = 32;
+/// long-parallel-runs S4: requests active at once, by class. A run waits for its place as long as it waits for a
+/// Worker; any other request [`WAIT_LIMIT`].
+pub const RUN_PLACES: usize = crate::pool::SCRIPTS_PER_WORKER * crate::pool::WORKERS_PER_SESSION;
+pub const DIRECT_PLACES: usize = 4;
+pub const READ_PLACES: usize = 1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Place {
+    /// `run_code`.
+    Run,
+    /// `get_tool_definition`, H calls and the session's first `tools/list`: they reach downstream servers.
+    Direct,
+    /// `search_tools` and a later `tools/list`: they read memory only.
+    Read,
+}
+
+impl Place {
+    fn places(self) -> usize {
+        match self {
+            Self::Run => RUN_PLACES,
+            Self::Direct => DIRECT_PLACES,
+            Self::Read => READ_PLACES,
+        }
+    }
+
+    fn wait(self) -> Duration {
+        match self {
+            Self::Run => crate::pool::WORKER_WAIT,
+            Self::Direct | Self::Read => WAIT_LIMIT,
+        }
+    }
+
+    /// The class of a work request; `listed` says an earlier `tools/list` was admitted to the queue.
+    fn of(method: &str, value: &Value, listed: bool) -> Self {
+        if method == "tools/list" {
+            return if listed { Self::Read } else { Self::Direct };
+        }
+        match value.pointer("/params/name").and_then(Value::as_str) {
+            Some(crate::tools::RUN_CODE) => Self::Run,
+            Some(crate::tools::SEARCH_TOOLS) => Self::Read,
+            _ => Self::Direct,
+        }
+    }
+}
 pub const WAIT_LIMIT: Duration = Duration::from_secs(5);
 pub const OUTPUT_QUEUE: usize = 40;
 pub const WRITE_DEADLINE: Duration = Duration::from_secs(5);
@@ -48,6 +92,8 @@ pub const WINDOW_BYTES: u64 = MIB as u64;
 pub const REQUEST_RECEIVE_CAP: u64 = MIB as u64;
 /// Downstream messages one request may send, counted at the send boundary: negotiation and cancellations included.
 pub const REQUEST_MESSAGES: u32 = 32;
+/// long-parallel-runs S2: a run's own, since each of its 128 calls uses at least one.
+pub const RUN_MESSAGES: u32 = 160;
 /// Request `_meta` key carrying [`RequestReceive::serial`] from the Gateway's own downstream requests to the send
 /// boundary, which removes it before synth sees the line.
 pub const SCOPE_KEY: &str = "io.github.wotjr1649.local-codemode/scope";
@@ -261,8 +307,10 @@ pub enum SessionEnd {
 /// Why the guard answers a work request, or a malformed control request, itself; rmcp never sees that request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal {
-    /// No free slot on arrival, or a waiting request that could not start within [`WAIT_LIMIT`].
+    /// The waiting queue was full on arrival, or a waiting request could not start within its class's wait.
     Busy,
+    /// A `run_code` that found no place within its 60 s.
+    Places,
     /// rmcp would not decode the line as its method's request (see [`well_formed`] and [`control_well_formed`]).
     Invalid,
     /// The line is over [`INPUT_CAP`].
@@ -374,6 +422,9 @@ pub(crate) trait Delivery: Send + Sync {
 /// One admission of a work request. Its `serial` is its own bounded identity: nothing queued for the Host is ever
 /// matched to a slot by the reusable Host id alone. It retires once, when both halves are settled.
 struct Slot {
+    class: Place,
+    /// When the Host's request was accepted, before any wait for this place.
+    accepted: Instant,
     /// The Host's id: what the Host sees on the reply and in its cancel.
     id: Value,
     /// The id the SDK sees: the Host's own unless a retired admission the SDK may still answer carried it.
@@ -420,7 +471,10 @@ struct HostShared {
     end: watch::Sender<Option<SessionEnd>>,
     /// Bumped when the active request is cancelled: it wakes a blocked synth writer.
     revoked: watch::Sender<u64>,
-    active: Mutex<Option<Slot>>,
+    /// The admitted requests; a freed one is removed before the next promotion.
+    active: Mutex<Vec<Slot>>,
+    /// Direct requests that wait: a collection step holds no place while one does.
+    direct_waiting: AtomicUsize,
     /// The instant the first session end was accepted, published under the order together with its reason: whoever
     /// sees the reason sees this instant, whatever watcher or consumer has or has not run.
     ended_at: std::sync::OnceLock<Instant>,
@@ -446,7 +500,7 @@ struct HostShared {
     internal: AtomicBool,
     /// Counter of the SDK ids the guard makes up (never reused).
     fresh: AtomicU64,
-    /// server-scale S5: a collection step holds the one admission slot ([`Gate::try_hold`]).
+    /// server-scale S5: a collection step holds a direct place ([`Gate::try_hold`]).
     held: AtomicBool,
 }
 
@@ -489,12 +543,13 @@ impl HostShared {
             first
         });
         // The loss of authority is stamped by the end itself, with the instant that was published with the reason.
-        if first
-            && let Some(slot) = self.active.lock().unwrap().as_ref()
-            && let Some(request) = &slot.request
-        {
-            request.stamp(at);
-            request.mark_end(at, EndCause::Session);
+        if first {
+            for slot in self.active.lock().unwrap().iter() {
+                if let Some(request) = &slot.request {
+                    request.stamp(at);
+                    request.mark_end(EndCause::Session);
+                }
+            }
         }
     }
 
@@ -528,8 +583,8 @@ impl HostShared {
 
     /// The owner of one reply rmcp wrote, decided now, in the order of the Host's own acceptance, and carried with the
     /// line to the writer; None for a reply nothing owns (it is dropped, never written). A control reply is matched by
-    /// its open control request, a work reply only to the one active admission that has not been answered, so a stale
-    /// reply of an earlier request never takes a later admission that reuses its id.
+    /// its open control request, a work reply only to an active admission with its id that has not been answered, so a
+    /// stale reply of an earlier request never takes a later admission that reuses its id.
     fn bind_reply(&self, id: &Value) -> Option<(Owner, Option<Value>)> {
         let _gate = self.order.lock().unwrap_or_else(|e| e.into_inner());
         if self.end.borrow().is_some() {
@@ -546,8 +601,8 @@ impl HostShared {
         }
         let mut active = self.active.lock().unwrap();
         if let Some(slot) = active
-            .as_mut()
-            .filter(|s| s.sdk == *id && !s.freed && !s.replied)
+            .iter_mut()
+            .find(|s| s.sdk == *id && !s.freed && !s.replied)
         {
             slot.replied = true;
             // A reply from a request whose handler never began is the SDK's own rejection: its handler half ends with it.
@@ -576,8 +631,8 @@ impl HostShared {
         };
         let mut active = self.active.lock().unwrap();
         let Some(slot) = active
-            .as_mut()
-            .filter(|s| s.serial == *serial && !s.freed && !s.cancelled)
+            .iter_mut()
+            .find(|s| s.serial == *serial && !s.freed && !s.cancelled)
         else {
             return false;
         };
@@ -603,8 +658,12 @@ impl HostShared {
     /// The first positive byte of a reply was handed off: it is committed, and nothing later replaces it.
     fn commit(&self, owner: &Owner) {
         if let Owner::Work(serial) = owner
-            && let Some(slot) = self.active.lock().unwrap().as_mut()
-            && slot.serial == *serial
+            && let Some(slot) = self
+                .active
+                .lock()
+                .unwrap()
+                .iter_mut()
+                .find(|s| s.serial == *serial)
         {
             slot.committed = true;
             if let Some(delivery) = slot.delivery.take() {
@@ -616,22 +675,28 @@ impl HostShared {
     /// The reply's disposition is final (written and flushed, suppressed or dropped): the output half is settled.
     fn settle_output(&self, owner: &Owner) {
         if let Owner::Work(serial) = owner
-            && let Some(slot) = self.active.lock().unwrap().as_mut()
-            && slot.serial == *serial
+            && let Some(slot) = self
+                .active
+                .lock()
+                .unwrap()
+                .iter_mut()
+                .find(|s| s.serial == *serial)
         {
             slot.settled = true;
             self.retire(slot);
         }
     }
 
-    /// The request whose reply is still unpublished, once its handler's scope has ended: a tools change that arrives
-    /// now still reaches it.
-    fn awaiting(&self) -> Option<Arc<RequestBudget>> {
-        let active = self.active.lock().unwrap();
-        active
-            .as_ref()
+    /// The requests whose reply is still unpublished, their handler's scope ended or not: a tools change that arrives
+    /// now still reaches them.
+    fn awaiting(&self) -> Vec<Arc<RequestBudget>> {
+        self.active
+            .lock()
+            .unwrap()
+            .iter()
             .filter(|s| !s.freed && !s.cancelled && !s.committed)
-            .and_then(|s| s.request.clone())
+            .filter_map(|s| s.request.clone())
+            .collect()
     }
 }
 
@@ -661,7 +726,7 @@ impl HostHandle {
     pub fn handler_began(&self, id: &Value) -> Option<(u64, Value)> {
         let _gate = self.shared.order.lock().unwrap_or_else(|e| e.into_inner());
         let mut active = self.shared.active.lock().unwrap();
-        let slot = active.as_mut().filter(|s| s.sdk == *id && !s.freed)?;
+        let slot = active.iter_mut().find(|s| s.sdk == *id && !s.freed)?;
         slot.began = true;
         if slot.cancelled || self.shared.end.borrow().is_some() {
             return None;
@@ -677,9 +742,13 @@ impl HostHandle {
     /// alone, as the Gateway's own handlers do through [`Self::handler_exit`]: the id the SDK actually received for
     /// the request. A Host id, or the id of an earlier admission that a later one reuses, completes nothing.
     pub fn handler_ended(&self, id: &Value) {
-        if let Some(slot) = self.shared.active.lock().unwrap().as_mut()
-            && !slot.freed
-            && slot.sdk == *id
+        if let Some(slot) = self
+            .shared
+            .active
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .find(|s| !s.freed && s.sdk == *id)
         {
             slot.handler_done = true;
             self.shared.retire(slot);
@@ -689,9 +758,13 @@ impl HostHandle {
     /// The Gateway handler callback's end, whatever it did: it names the admission by the SDK's id alone, so a callback
     /// of an earlier admission (whose id is never used again) ends nothing of a later one.
     pub(crate) fn handler_exit(&self, id: &Value) {
-        if let Some(slot) = self.shared.active.lock().unwrap().as_mut()
-            && slot.sdk == *id
-            && !slot.freed
+        if let Some(slot) = self
+            .shared
+            .active
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .find(|s| s.sdk == *id && !s.freed)
         {
             slot.handler_done = true;
             self.shared.retire(slot);
@@ -702,10 +775,13 @@ impl HostHandle {
     /// connection of `binding` closes, before the reply's first byte, `replace` builds the classified line that goes
     /// instead.
     pub(crate) fn prepare_replacement(&self, id: &Value, replace: Replace, binding: Binding) {
-        if let Some(slot) = self.shared.active.lock().unwrap().as_mut()
-            && slot.sdk == *id
-            && !slot.freed
-            && !slot.replied
+        if let Some(slot) = self
+            .shared
+            .active
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .find(|s| s.sdk == *id && !s.freed && !s.replied)
         {
             slot.replace = Some(replace);
             slot.binding = binding;
@@ -715,13 +791,25 @@ impl HostHandle {
     /// Hands the active request's prepared reply `delivery`, spent with its first byte (server-scale S4); with no such
     /// reply pending it is dropped, and so given back.
     pub(crate) fn deliver_with(&self, id: &Value, delivery: Box<dyn Delivery>) {
-        if let Some(slot) = self.shared.active.lock().unwrap().as_mut()
-            && slot.sdk == *id
-            && !slot.freed
-            && !slot.replied
+        if let Some(slot) = self
+            .shared
+            .active
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .find(|s| s.sdk == *id && !s.freed && !s.replied)
         {
             slot.delivery = Some(delivery);
         }
+    }
+
+    /// When the Host's request of admission `ticket` was accepted.
+    pub(crate) fn accepted(&self, ticket: u64) -> Option<Instant> {
+        let active = self.shared.active.lock().unwrap();
+        active
+            .iter()
+            .find(|s| s.serial == ticket)
+            .map(|s| s.accepted)
     }
 
     pub fn stats(&self) -> &HostStats {
@@ -736,7 +824,7 @@ impl HostHandle {
         s.framed_bytes.load(Ordering::SeqCst) >= host_bytes
             && s.frames_in.load(Ordering::SeqCst) == s.frames_done.load(Ordering::SeqCst)
             && s.waiting.load(Ordering::SeqCst) == 0
-            && s.active.lock().unwrap().as_ref().is_none_or(|a| a.freed)
+            && s.active.lock().unwrap().iter().all(|a| a.freed)
             && s.open_control.lock().unwrap().is_empty()
             && s.out_pending.load(Ordering::SeqCst) == 0
     }
@@ -824,6 +912,7 @@ impl OutTx {
 }
 
 struct Waiting {
+    class: Place,
     id: Value,
     line: Vec<u8>,
     accepted: Instant,
@@ -850,7 +939,7 @@ impl HostGuard {
             order: Arc::default(),
             end: watch::channel(None).0,
             revoked: watch::channel(0).0,
-            active: Mutex::new(None),
+            active: Mutex::default(),
             ended_at: std::sync::OnceLock::new(),
             slot_freed: Notify::new(),
             stats: HostStats::default(),
@@ -859,6 +948,7 @@ impl HostGuard {
             frames_in: AtomicU64::new(0),
             frames_done: AtomicU64::new(0),
             waiting: AtomicUsize::new(0),
+            direct_waiting: AtomicUsize::new(0),
             open_control: Mutex::new(Vec::new()),
             out_pending: AtomicUsize::new(0),
             admitted: AtomicU64::new(0),
@@ -970,7 +1060,7 @@ fn method_not_found(id: &Value) -> Vec<u8> {
 fn refusal(shared: &HostShared, answer: &Answer, why: Refusal, message: &Value) -> Out {
     let stats = &shared.stats;
     match why {
-        Refusal::Busy => &stats.busy,
+        Refusal::Busy | Refusal::Places => &stats.busy,
         Refusal::Invalid => &stats.invalid_calls,
         Refusal::InputTooLarge => &stats.too_large,
         Refusal::Identity => &stats.identity,
@@ -983,12 +1073,31 @@ fn refusal(shared: &HostShared, answer: &Answer, why: Refusal, message: &Value) 
     }
 }
 
-/// Makes a work request the active one and passes it to rmcp.
+/// Whether `class` has a free place; a collection step holds one of the direct ones.
+fn room(active: &[Slot], class: Place, held: bool) -> bool {
+    let taken = active
+        .iter()
+        .filter(|s| s.class == class && !s.freed)
+        .count();
+    taken + usize::from(held && class == Place::Direct) < class.places()
+}
+
+/// What a request of `class` that found no place in time is told.
+fn busy(class: Place) -> Refusal {
+    match class {
+        Place::Run => Refusal::Places,
+        Place::Direct | Place::Read => Refusal::Busy,
+    }
+}
+
+/// Makes a work request active and passes it to rmcp.
 async fn start(
     shared: &HostShared,
     to_rmcp: &mut WriteHalf<SimplexStream>,
     id: Value,
     line: &[u8],
+    class: Place,
+    accepted: Instant,
 ) -> bool {
     let serial = shared.admitted.fetch_add(1, Ordering::SeqCst) + 1;
     // Bound before anything is sent: the SDK's id for this very admission.
@@ -1002,7 +1111,9 @@ async fn start(
     } else {
         with_id(line, &sdk)
     };
-    *shared.active.lock().unwrap() = Some(Slot {
+    shared.active.lock().unwrap().push(Slot {
+        class,
+        accepted,
         id,
         sdk,
         serial,
@@ -1063,6 +1174,7 @@ async fn host_dispatch_loop(
 ) {
     let mut waiting: VecDeque<Waiting> = VecDeque::new();
     let mut took_frame = false;
+    let mut listed = false;
     let mut window = Window::new();
     let refuse_waiting = |w: Waiting, why: Refusal| {
         let message = serde_json::from_slice(&w.line).unwrap_or(Value::Null);
@@ -1075,8 +1187,8 @@ async fn host_dispatch_loop(
             .active
             .lock()
             .unwrap()
-            .as_ref()
-            .is_some_and(|s| !s.freed && s.id == *id)
+            .iter()
+            .any(|s| !s.freed && s.id == *id)
             || waiting.iter().any(|w| w.id == *id)
             || shared
                 .open_control
@@ -1086,32 +1198,29 @@ async fn host_dispatch_loop(
                 .any(|(_, host)| host == id)
     };
     loop {
-        // Free a finished active slot, then start the oldest waiting request. One past its wait limit gets Busy and a
-        // refused one the guard's answer, decided here so neither reaches rmcp; then the next one is tried.
+        // Free the finished places, then start every waiting request whose class has one, oldest first. One past its
+        // wait limit gets Busy and a refused one the guard's answer, decided here so neither reaches rmcp.
         loop {
             let next = {
                 let mut active = shared.active.lock().unwrap();
-                if active.as_ref().is_some_and(|s| s.freed) {
-                    *active = None;
-                }
-                if active.is_some() || shared.held.load(Ordering::SeqCst) {
-                    None
-                } else {
-                    waiting.pop_front()
-                }
+                active.retain(|s| !s.freed);
+                let held = shared.held.load(Ordering::SeqCst);
+                waiting
+                    .iter()
+                    .position(|w| room(&active, w.class, held))
+                    .and_then(|at| waiting.remove(at))
             };
             let Some(w) = next else { break };
-            let why = if Instant::now() >= w.accepted + WAIT_LIMIT {
-                Some(Refusal::Busy)
+            let why = if Instant::now() >= w.accepted + w.class.wait() {
+                Some(busy(w.class))
             } else {
                 w.refusal
             };
             match why {
                 None => {
-                    if !start(&shared, to_rmcp, w.id, &w.line).await {
+                    if !start(&shared, to_rmcp, w.id, &w.line, w.class, w.accepted).await {
                         return;
                     }
-                    break;
                 }
                 Some(why) => {
                     if out.send(refuse_waiting(w, why)).await.is_err() {
@@ -1125,19 +1234,27 @@ async fn host_dispatch_loop(
         }
         // Published after the frame's effects and any promotion, so a settled observer sees them first.
         shared.waiting.store(waiting.len(), Ordering::SeqCst);
+        let direct = waiting.iter().filter(|w| w.class == Place::Direct).count();
+        shared.direct_waiting.store(direct, Ordering::SeqCst);
         if std::mem::take(&mut took_frame) {
             shared.frames_done.fetch_add(1, Ordering::SeqCst);
         }
-        let expiry = waiting.front().map(|w| w.accepted + WAIT_LIMIT);
+        let expiry = waiting.iter().map(|w| w.accepted + w.class.wait()).min();
         let has_room = out.capacity() > 0;
         tokio::select! {
             biased;
             _ = shared.slot_freed.notified() => {}
             _ = async { sleep_until(expiry.unwrap_or_else(Instant::now)).await }, if expiry.is_some() => {
-                if let Some(w) = waiting.pop_front()
-                    && out.send(refuse_waiting(w, Refusal::Busy)).await.is_err()
+                let now = Instant::now();
+                if let Some(w) = waiting
+                    .iter()
+                    .position(|w| now >= w.accepted + w.class.wait())
+                    .and_then(|at| waiting.remove(at))
                 {
-                    return;
+                    let why = busy(w.class);
+                    if out.send(refuse_waiting(w, why)).await.is_err() {
+                        return;
+                    }
                 }
             }
             // A full output queue stops stdin reading until there is room again.
@@ -1171,22 +1288,26 @@ async fn host_dispatch_loop(
                         } else {
                             None
                         };
-                        let idle = {
+                        let class = Place::of(&method, &value, listed);
+                        listed |= method == "tools/list" && why.is_none();
+                        // Free only when nothing of its class already waits.
+                        let free = {
                             let active = shared.active.lock().unwrap();
-                            active.is_none() && !shared.held.load(Ordering::SeqCst) && waiting.is_empty()
+                            room(&active, class, shared.held.load(Ordering::SeqCst))
+                                && waiting.iter().all(|w| w.class != class)
                         };
-                        match (idle, why) {
+                        match (free, why) {
                             (true, None) => {
-                                if !start(&shared, to_rmcp, id, &line).await {
+                                if !start(&shared, to_rmcp, id, &line, class, Instant::now()).await {
                                     return;
                                 }
                             }
                             (false, _) if waiting.len() < WAITING_SLOTS => {
-                                waiting.push_back(Waiting { id, line, accepted: Instant::now(), refusal: why });
+                                waiting.push_back(Waiting { class, id, line, accepted: Instant::now(), refusal: why });
                                 shared.stats.peak_waiting.fetch_max(waiting.len() as u64, Ordering::Relaxed);
                             }
-                            (idle, why) => {
-                                let why = if idle { why.unwrap_or(Refusal::Busy) } else { Refusal::Busy };
+                            (free, why) => {
+                                let why = if free { why.unwrap_or(Refusal::Busy) } else { Refusal::Busy };
                                 if out.send(refusal(&shared, &answer, why, &value)).await.is_err() {
                                     return;
                                 }
@@ -1271,14 +1392,17 @@ async fn host_dispatch_loop(
                         let (pass, forward, sdk) = {
                             let _gate=shared.order.lock().unwrap();
                             let mut active = shared.active.lock().unwrap();
-                            match active.as_mut() {
-                                Some(slot) if slot.id == target && !slot.cancelled && !slot.freed && !slot.committed => {
+                            let found = active.iter_mut().find(|s| {
+                                s.id == target && !s.cancelled && !s.freed && !s.committed
+                            });
+                            match found {
+                                Some(slot) => {
                                     slot.cancelled = true;
                                     // The loss of authority is stamped by the cancellation itself.
                                     if let Some(request) = &slot.request {
                                         let at = Instant::now();
                                         request.stamp(at);
-                                        request.mark_end(at, EndCause::User);
+                                        request.mark_end(EndCause::User);
                                     }
                                     let answered = slot.replied || (slot.began && slot.handler_done);
                                     if !answered {
@@ -1658,14 +1782,11 @@ impl Flight {
     }
 }
 
-/// What ended a run first, taken with its instant and phase at the one acceptance: a Host cancel, the session's end,
-/// an invalid first frame of the core, or the end of the core's stream before any frame.
+/// What ended a request first, as accepted under the order gate: a Host cancel or the session's end.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EndCause {
     User,
     Session,
-    Fault,
-    Stream,
 }
 
 /// One request's downstream budget, shared by its scope on every link (p4-server-registry S7): the deadline, the
@@ -1689,7 +1810,8 @@ pub struct RequestBudget {
     deadline: Mutex<Instant>,
     /// Messages sent for this request at the send boundary of every link, negotiation and cancellations included.
     messages: AtomicU32,
-    /// The total `messages` may reach: [`REQUEST_MESSAGES`], or less for a collection step ([`Self::cap_sends`]).
+    /// The total `messages` may reach: [`REQUEST_MESSAGES`], [`RUN_MESSAGES`] for a run, or less for a collection step
+    /// ([`Self::cap_sends`]).
     sends_cap: AtomicU32,
     /// Requests among them: the guard's evidence that a call reached send start.
     requests: AtomicU32,
@@ -1715,13 +1837,8 @@ pub struct RequestBudget {
     /// When this request first lost the authority to keep its calls open (stop, Host cancel or end, a tools change, the
     /// receive cap, the message budget, a refusal): recorded by the event itself, once, for every link.
     lost: std::sync::OnceLock<Instant>,
-    /// The first event that ended this request's run (a Host cancel or end, or the run's own stop) and whether a run
-    /// byte had been handed off at that instant, both taken under the order gate. Once the event is accepted no
-    /// further byte is handed off, so the phase it saw is the run's phase for good.
-    first_end: std::sync::OnceLock<(Instant, bool, EndCause)>,
-    /// A byte of the run frame was handed off (or its progress is uncertain): set under the order gate by the run's
-    /// writer, in the same step as that progress.
-    handed: AtomicBool,
+    /// The first event that ended this request (a Host cancel or end, or the run's own stop).
+    first_end: std::sync::OnceLock<EndCause>,
     /// A remote transport met a raw size cap of its own ([`SynthState::remote_limit`]): counted like the receive cap.
     remote_limit: AtomicBool,
     /// This request's scope on each link it used: a request-wide event wakes each of their writers.
@@ -1760,8 +1877,6 @@ pub struct RequestReceive {
     last_call: AtomicU32,
     /// The link's writer wake: a transition of this request reaches the writer directly.
     epoch: Arc<watch::Sender<u64>>,
-    /// The remote transport ended a request of this scope with no reply: the scope starts no further operation.
-    failed: AtomicBool,
 }
 
 impl std::ops::Deref for RequestReceive {
@@ -1810,7 +1925,6 @@ impl RequestBudget {
             held: Mutex::default(),
             lost: std::sync::OnceLock::new(),
             first_end: std::sync::OnceLock::new(),
-            handed: AtomicBool::new(false),
             remote_limit: AtomicBool::new(false),
             links: Mutex::new(Vec::new()),
             connections: Mutex::new(Vec::new()),
@@ -1830,20 +1944,15 @@ impl RequestBudget {
         let budget = Self::new(deadline, order.clone(), host);
         if let Some(host) = budget.host.as_ref().and_then(std::sync::Weak::upgrade) {
             let mut active = host.active.lock().unwrap();
-            match (ticket, active.as_mut()) {
-                (None, Some(slot)) if !slot.freed && slot.request.is_none() => {
-                    slot.request = Some(budget.clone());
-                }
-                (None, _) => {}
-                (Some(ticket), Some(slot))
-                    if slot.serial == ticket
-                        && !slot.freed
-                        && !slot.cancelled
-                        && slot.request.is_none() =>
-                {
-                    slot.request = Some(budget.clone());
-                }
-                (Some(_), _) => budget.abandoned.store(true, Ordering::Relaxed),
+            let slot = active.iter_mut().find(|s| {
+                !s.freed
+                    && s.request.is_none()
+                    && ticket.is_none_or(|t| s.serial == t && !s.cancelled)
+            });
+            match slot {
+                Some(slot) => slot.request = Some(budget.clone()),
+                None if ticket.is_some() => budget.abandoned.store(true, Ordering::Relaxed),
+                None => {}
             }
         }
         budget
@@ -1893,7 +2002,7 @@ impl RequestBudget {
             weak.upgrade().is_some_and(|host| {
                 let running = host.end.borrow().is_none();
                 running
-                    && host.active.lock().unwrap().as_ref().is_some_and(|slot| {
+                    && host.active.lock().unwrap().iter().any(|slot| {
                         !slot.freed
                             && !slot.cancelled
                             && slot
@@ -1940,39 +2049,13 @@ impl RequestBudget {
         self.lost.get().copied()
     }
 
-    /// Records, once and under the order gate, the first event that ended the run and the phase it found.
-    pub(crate) fn mark_end(&self, at: Instant, cause: EndCause) {
-        let _ = self
-            .first_end
-            .set((at, self.handed.load(Ordering::Acquire), cause));
+    /// Records, once and under the order gate, the first event that ended the request.
+    pub(crate) fn mark_end(&self, cause: EndCause) {
+        let _ = self.first_end.set(cause);
     }
 
-    /// As [`Self::mark_end`] for an ending the core itself caused before any run byte (an invalid first frame or the
-    /// end of its stream): only while no run byte has been handed off, so it is never a phase it cannot end.
-    pub(crate) fn mark_prerun_end(&self, at: Instant, cause: EndCause) {
-        if !self.handed.load(Ordering::Acquire) {
-            self.mark_end(at, cause);
-        }
-    }
-
-    /// The first ending event and whether the run was active (a byte handed off) when it was accepted.
-    pub(crate) fn first_end(&self) -> Option<(Instant, bool)> {
-        self.first_end.get().map(|(at, handed, _)| (*at, *handed))
-    }
-
-    /// What the first ending event was: the same single acceptance that [`Self::first_end`] reports.
     pub(crate) fn first_cause(&self) -> Option<EndCause> {
-        self.first_end.get().map(|(_, _, cause)| *cause)
-    }
-
-    /// The run frame's first progress, taken by the writer under the order gate.
-    pub(crate) fn note_handoff(&self) {
-        self.handed.store(true, Ordering::Release);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn handed_off(&self) -> bool {
-        self.handed.load(Ordering::Acquire)
+        self.first_end.get().copied()
     }
 
     /// Wakes the writer of every link this request used, which then rechecks every owner, and a request still waiting
@@ -2028,7 +2111,11 @@ impl RequestBudget {
     /// [`REQUEST_MESSAGES`]); a collection step's own allowance, enforced at the send boundary like the budget.
     pub(crate) fn cap_sends(&self, cap: u32) {
         self.sends_cap
-            .store(cap.min(REQUEST_MESSAGES), Ordering::Relaxed);
+            .store(cap.min(RUN_MESSAGES), Ordering::Relaxed);
+    }
+
+    pub(crate) fn sends_cap(&self) -> u32 {
+        self.root().sends_cap.load(Ordering::Relaxed)
     }
 
     pub fn abandoned(&self) -> bool {
@@ -2173,7 +2260,7 @@ impl RequestBudget {
     /// at the stop and wakes every writer itself, so nothing else has to notice it.
     pub(crate) fn stop(&self, cause: EndCause) {
         let at = Instant::now();
-        self.mark_end(at, cause);
+        self.mark_end(cause);
         self.stamp(at);
         self.abandoned.store(true, Ordering::Release);
         for scope in self.scopes() {
@@ -2205,7 +2292,6 @@ impl RequestReceive {
             issued: AtomicU64::new(0),
             last_call: AtomicU32::new(0),
             epoch: state.epoch.clone(),
-            failed: AtomicBool::new(false),
         });
         let mut links = receive.budget.links.lock().unwrap();
         links.retain(|link| link.strong_count() > 0);
@@ -2352,7 +2438,7 @@ pub(crate) struct Gate {
     host: std::sync::OnceLock<std::sync::Weak<HostShared>>,
 }
 
-/// server-scale S5: the admission slot held by a collection step; dropping it lets the Host's next request start.
+/// server-scale S5: the direct place held by a collection step; dropping it frees the place for a Host request.
 pub(crate) struct Hold(Arc<HostShared>);
 
 impl Drop for Hold {
@@ -2363,8 +2449,8 @@ impl Drop for Hold {
 }
 
 impl Gate {
-    /// server-scale S5: takes the one admission slot for a collection step, only when no Host work request is active
-    /// or waiting and no Host frame is being handled. `Ok(None)`: no Host is attached, so there is nothing to hold.
+    /// server-scale S5, long-parallel-runs S4: takes one direct place for a collection step, only when a place is free,
+    /// no direct request waits and no Host frame is being handled; runs and memory reads are ignored. `Ok(None)`: no Host is attached, so there is nothing to hold.
     /// `Err(ended)`: the Host is busy, or (`true`) its session ended, so no slot will ever free.
     pub(crate) fn try_hold(&self) -> Result<Option<Hold>, bool> {
         let Some(weak) = self.host.get() else {
@@ -2375,8 +2461,8 @@ impl Gate {
             return Err(true);
         }
         let active = shared.active.lock().unwrap();
-        let idle = active.is_none()
-            && shared.waiting.load(Ordering::SeqCst) == 0
+        let idle = room(&active, Place::Direct, false)
+            && shared.direct_waiting.load(Ordering::SeqCst) == 0
             && shared.frames_in.load(Ordering::SeqCst) == shared.frames_done.load(Ordering::SeqCst);
         if !idle || shared.held.swap(true, Ordering::SeqCst) {
             return Err(false);
@@ -2603,8 +2689,9 @@ impl SynthState {
 
     /// The request whose reply the Host guard has not yet published, its scope already ended: a tools change that
     /// arrives now still invalidates that pending publication.
-    fn awaiting(&self) -> Option<Arc<RequestBudget>> {
-        self.gate.host.get()?.upgrade()?.awaiting()
+    fn awaiting(&self) -> Vec<Arc<RequestBudget>> {
+        let host = self.gate.host.get().and_then(std::sync::Weak::upgrade);
+        host.map(|h| h.awaiting()).unwrap_or_default()
     }
 
     /// Moves whenever an owner may have lost authority or its deadline moved.
@@ -2816,21 +2903,26 @@ impl SynthState {
     /// long-parallel-runs S3: the requests with an operation open on this connection: one issued and not yet settled,
     /// or a message sent (a negotiation's too) and neither answered nor cancelled. Read under the order gate.
     fn open_owners(&self) -> Vec<Arc<RequestReceive>> {
-        let flight = self.in_flight.lock().unwrap();
+        let sent: HashSet<*const RequestReceive> = self
+            .in_flight
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|f| f.owed_at.is_none())
+            .map(|f| Arc::as_ptr(&f.owner))
+            .collect();
         self.scopes
             .lock()
             .unwrap()
             .values()
             .filter(|scope| {
-                scope
-                    .open
-                    .lock()
-                    .unwrap()
-                    .values()
-                    .any(|receipt| receipt.strong_count() > 0)
-                    || flight
+                sent.contains(&Arc::as_ptr(scope))
+                    || scope
+                        .open
+                        .lock()
+                        .unwrap()
                         .values()
-                        .any(|f| f.owed_at.is_none() && Arc::ptr_eq(&f.owner, scope))
+                        .any(|receipt| receipt.strong_count() > 0)
             })
             .cloned()
             .collect()
@@ -2859,7 +2951,7 @@ impl SynthState {
 
     /// Issues the single-use decision for one operation of `owner`: the authorized `work` on the connection
     /// generation the caller saw, with `receipt` when the relay call already holds one. It is refused for a dead or
-    /// tripped owner, a scope one of whose requests the transport failed, a closed connection, or a generation that
+    /// tripped owner, a closed connection, or a generation that
     /// is no longer the current one. The decisions of the scope's other operations stay.
     pub(crate) fn issue_with(
         &self,
@@ -2870,11 +2962,7 @@ impl SynthState {
     ) -> Option<(Arc<Receipt>, u64)> {
         let principal = self.principal?;
         let _gate = self.order().lock().unwrap();
-        if !owner.owner_live()
-            || owner.tripped()
-            || owner.failed.load(Ordering::Acquire)
-            || self.closed().is_some()
-        {
+        if !owner.owner_live() || owner.tripped() || self.closed().is_some() {
             return None;
         }
         let op = self.ops.fetch_add(1, Ordering::Relaxed);
@@ -3237,9 +3325,8 @@ impl SynthState {
             .lock()
             .unwrap()
             .get(key)
-            .map(|f| (f.owner.clone(), f.receipt.clone()));
-        if let Some((owner, receipt)) = failed {
-            owner.failed.store(true, Ordering::Release);
+            .map(|f| f.receipt.clone());
+        if let Some(receipt) = failed {
             receipt.failed.store(true, Ordering::Release);
             receipt.failed_wake.notify_one();
         }
@@ -3829,13 +3916,12 @@ async fn synth_inbound_lines<R: AsyncRead + Unpin>(
                     }
                     // A reply that joined this connection may still wait for its first byte: only that publication is
                     // invalidated, never one that did not use this link (S8). Nothing is charged to it.
-                    if list_changed
-                        && let Some(r) = state.awaiting()
-                        && r.joined(state)
-                    {
-                        r.stamp(Instant::now());
-                        r.list_changed.store(true, Ordering::Relaxed);
-                        r.wake.notify_waiters();
+                    for r in state.awaiting() {
+                        if list_changed && r.joined(state) {
+                            r.stamp(Instant::now());
+                            r.list_changed.store(true, Ordering::Relaxed);
+                            r.wake.notify_waiters();
+                        }
                     }
                     open
                 };
@@ -4252,6 +4338,36 @@ mod tests {
 
     use super::*;
     use crate::settings::Mode;
+
+    /// long-parallel-runs S4: a collection step takes a direct place and ignores runs.
+    #[tokio::test(start_paused = true)]
+    async fn a_collection_step_takes_a_direct_place_and_ignores_runs() {
+        let (mut host_in, guard_in) = duplex(1 << 20);
+        let (guard_out, _host_out) = duplex(1 << 20);
+        let guard = HostGuard::for_policy(guard_in, guard_out, quiet_answer(), true);
+        let gate = Arc::new(Gate::default());
+        assert!(gate.attach(&guard.handle));
+        let call = |id: u64, name: &str| {
+            line(json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": {"name": name, "arguments": {}}}))
+        };
+        for id in 0..RUN_PLACES as u64 {
+            let run = call(id, crate::tools::RUN_CODE);
+            host_in.write_all(&run).await.unwrap();
+        }
+        for id in 100..100 + DIRECT_PLACES as u64 - 1 {
+            let direct = call(id, crate::tools::GET_TOOL_DEFINITION);
+            host_in.write_all(&direct).await.unwrap();
+        }
+        settle().await;
+        let step = gate.try_hold();
+        assert!(matches!(step, Ok(Some(_))), "one direct place is free");
+        drop(step);
+        let fourth = call(200, crate::tools::GET_TOOL_DEFINITION);
+        host_in.write_all(&fourth).await.unwrap();
+        settle().await;
+        assert!(matches!(gate.try_hold(), Err(false)), "no direct place");
+    }
 
     /// L-F1: the first end publishes its instant with its reason, under the order, whatever consumer or watcher has
     /// or has not run: the instant is the guard's acceptance, a later end changes neither, and nothing polled the
@@ -7215,7 +7331,7 @@ mod tests {
                 .active
                 .lock()
                 .unwrap()
-                .as_ref()
+                .first()
                 .map(|s| (s.began, s.handler_done))
         };
         assert_eq!(
@@ -7232,7 +7348,7 @@ mod tests {
                 .active
                 .lock()
                 .unwrap()
-                .as_ref()
+                .first()
                 .map(|s| s.serial),
             Some(ticket),
             "the ticket names the active admission"
@@ -7264,8 +7380,9 @@ mod tests {
                 .active
                 .lock()
                 .unwrap()
-                .as_ref()
+                .iter()
                 .map(|s| (s.began, s.handler_done))
+                .collect::<Vec<_>>()
         };
         host_in.write_all(&call(1)).await.unwrap();
         let old = parsed(one_line(&mut rmcp_in).await)["id"].clone();
@@ -7276,17 +7393,24 @@ mod tests {
             json!("notifications/cancelled")
         );
         handle.handler_ended(&old);
-        // The same Host id again, a second request queued behind it.
+        // The same Host id again; three more fill the class's four places and another request is queued behind them.
         host_in.write_all(&call(1)).await.unwrap();
-        host_in.write_all(&call(2)).await.unwrap();
         let current = parsed(one_line(&mut rmcp_in).await)["id"].clone();
         assert_ne!(current, old);
-        assert_eq!(flags(&handle), Some((false, false)));
+        for id in [11, 12, 13] {
+            host_in.write_all(&call(id)).await.unwrap();
+            assert_eq!(
+                parsed(one_line(&mut rmcp_in).await)["method"],
+                json!("tools/call")
+            );
+        }
+        host_in.write_all(&call(2)).await.unwrap();
+        assert_eq!(flags(&handle), [(false, false); 4]);
         handle.handler_ended(&old);
         handle.handler_ended(&json!(1));
         assert_eq!(
             flags(&handle),
-            Some((false, false)),
+            [(false, false); 4],
             "the old SDK id and the Host's text complete nothing of the current use"
         );
         host_in.write_all(&host_cancel()).await.unwrap();
@@ -7302,11 +7426,17 @@ mod tests {
         handle.handler_ended(&current);
         let two = parsed(one_line(&mut rmcp_in).await);
         assert_eq!(two["method"], json!("tools/call"));
+        assert!(
+            [&json!(1), &json!(11), &json!(12), &json!(13)]
+                .iter()
+                .all(|id| two["id"] != **id),
+            "the queued request took the freed place"
+        );
         handle.handler_ended(&current);
         handle.handler_ended(&old);
         assert_eq!(
             flags(&handle),
-            Some((false, false)),
+            [(false, false); 4],
             "a repeat of the finished use's completion ends nothing of the next"
         );
     }

@@ -162,7 +162,7 @@ fn plant_ended_lock(install: &Install) -> PathBuf {
 
 /// AC-3: hello and run between the executables; any code is admitted and `1+1` completes with value 2.
 #[test]
-#[ignore = "starts the real core executable; owner instruction only (m2-run-code AC-3)"]
+#[ignore = "relay 3 core: join; starts the real core executable; owner instruction only (m2-run-code AC-3)"]
 fn handshake_between_executables() {
     let (root, gateway) = test_root("relay-exe-handshake");
     let mut gw = Gw::start(&gateway);
@@ -182,7 +182,7 @@ fn handshake_between_executables() {
 /// K7: a planted relay run lock whose owner has ended and whose `<root>\runs\<RUN_ID>` directory is absent is released
 /// at the next run: the run completes with cleanup `verified` and no lock name is left.
 #[test]
-#[ignore = "starts the real core and Worker; owner instruction only (p2-core-install K7)"]
+#[ignore = "relay 3 core: join; starts the real core and Worker; owner instruction only (p2-core-install K7)"]
 fn ended_lock_without_run_dir_is_released() {
     let (root, gateway) = test_root("relay-exe-lock-free");
     let lock = plant_ended_lock(&root);
@@ -212,7 +212,7 @@ fn ended_lock_without_run_dir_is_released() {
 /// Gateway `run_code` and `codemode run-code` refuse with CleanupFailed before any probe. The directory holds a file
 /// besides a deny list, so the start's orphan cleanup keeps it.
 #[test]
-#[ignore = "starts the real core executable; owner instruction only (p2-core-install K7, m2-run-code AC-13)"]
+#[ignore = "relay 3 core: join; starts the real core executable; owner instruction only (p2-core-install K7, m2-run-code AC-13)"]
 fn ended_lock_with_run_dir_stays_and_refuses() {
     let (root, gateway) = test_root("relay-exe-lock-stays");
     let lock = plant_ended_lock(&root);

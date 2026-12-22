@@ -26,6 +26,7 @@ use crate::budget;
 use crate::downstream::{self, Downstream, KILL_WAIT, Launch, REVISIONS, RequestScope};
 use crate::guard::{Answer, HostGuard, HostHandle, LINE_CAP, Refusal, Replace, SessionEnd};
 use crate::job::JobProvider;
+use crate::pool::{self, Pool};
 use crate::record::{Code, JobResult, Method, Record, Revision};
 use crate::result::{self, NOT_DISPATCHED};
 use crate::run::{self, CoreLaunch, RunCtl, Stop};
@@ -175,7 +176,7 @@ pub fn guard_answer(principal: Principal, sink: Arc<Sink>) -> Answer {
         let code = match why {
             _ if refused => None,
             Refusal::Identity => None,
-            Refusal::Busy => Some(Code::Busy),
+            Refusal::Busy | Refusal::Places => Some(Code::Busy),
             Refusal::InputTooLarge => Some(Code::ResourceLimitExceeded),
             Refusal::Invalid => {
                 (call && g_tool && principal.mode == Mode::G).then_some(Code::InvalidRequest)
@@ -200,7 +201,11 @@ pub fn guard_answer(principal: Principal, sink: Arc<Sink>) -> Answer {
             // R8: Busy is the Gateway JSON-RPC error on every work route; only an H call carries its call state.
             Some(Code::Busy) => {
                 let state = (call && principal.mode == Mode::H).then_some(NOT_DISPATCHED);
-                json!({"jsonrpc": "2.0", "id": id, "error": result::gateway_rpc_error(Code::Busy, state)})
+                let mut error = result::gateway_rpc_error(Code::Busy, state);
+                if why == Refusal::Places {
+                    error.message = pool::BUSY_PLACES.into();
+                }
+                json!({"jsonrpc": "2.0", "id": id, "error": error})
             }
             Some(code) if call => {
                 let state = (principal.mode == Mode::H && code != Code::InvalidRequest)
@@ -495,9 +500,9 @@ struct Inner {
     downstream: Arc<Downstream>,
     sink: Arc<Sink>,
     host: OnceLock<HostHandle>,
-    core: Arc<CoreLaunch>,
-    /// The one active run (m2-run-code R8, R10), so a session end can stop it and wait for it.
-    run: Mutex<Option<Arc<RunCtl>>>,
+    core: Arc<Pool>,
+    /// The runs whose handler has not ended yet, for the session's end.
+    runs: Mutex<Vec<Arc<RunCtl>>>,
 }
 
 /// The handler half of an admission: it began with the handler and ends, however the handler ends, so a cancelled
@@ -591,14 +596,12 @@ impl Inner {
         if let Some(ticket) = ticket {
             ctl.bind_ticket(ticket);
         }
-        let Some(mut task) = self.launch_run(&ctl, args, modern, id) else {
-            // An earlier run is still held by its lifecycle owner: this request is refused before anything starts.
-            let code = Code::VerificationFailed;
-            let mut out = result::gateway_result(code, None);
-            result::shape(&mut out, modern);
-            self.count(Some(code));
-            return Ok(out.into());
-        };
+        if let (Some(host), Some(ticket)) = (self.host.get(), ticket)
+            && let Some(at) = host.accepted(ticket)
+        {
+            ctl.accept(at);
+        }
+        let mut task = self.launch_run(&ctl, args, modern, id);
         let out = tokio::select! {
             () = context.ct.cancelled() => None,
             out = &mut task => Some(out),
@@ -627,26 +630,14 @@ impl Inner {
         }
     }
 
-    /// Registers `ctl` as the one active run and starts its task. However the task ends, `ctl` is told unless the core's
-    /// own lifecycle owner tells it later: a task that failed or was lost after a core exists has not ended that
-    /// core, whose original deadline the independent owner still holds.
     fn launch_run(
         &self,
         ctl: &Arc<RunCtl>,
         args: tools::RunArgs,
         modern: bool,
         id: Value,
-    ) -> Option<tokio::task::JoinHandle<rmcp::model::CallToolResult>> {
-        // One authoritative registration: checked and installed under this one lock. An earlier run whose lifecycle is
-        // not settled (its task failed or was lost with its core still owned) is never replaced; the request is
-        // refused instead and can neither retire nor stop that run.
-        {
-            let mut active = self.run.lock().unwrap();
-            if active.as_ref().is_some_and(|earlier| !earlier.is_done()) {
-                return None;
-            }
-            *active = Some(ctl.clone());
-        }
+    ) -> tokio::task::JoinHandle<rmcp::model::CallToolResult> {
+        self.runs.lock().unwrap().push(ctl.clone());
         ctl.record_to(self.sink.clone());
         let env = run::Env {
             registration: self.registration.clone(),
@@ -658,7 +649,7 @@ impl Inner {
         let task_ctl = ctl.clone();
         // Built here and moved in: a task aborted before its first poll still drops it.
         let settle = run::SettleOnDrop(task_ctl.clone());
-        Some(tokio::spawn(async move {
+        tokio::spawn(async move {
             let _settle = settle;
             let out = run::run(env, args, modern, id, task_ctl.clone()).await;
             // Counted here, so a result discarded after a session end still counts (R8, R11).
@@ -667,15 +658,14 @@ impl Inner {
             }
             task_ctl.ended();
             out
-        }))
+        })
     }
 
     /// Drops the active-run registration once the run's lifecycle is settled. A task that failed with its core still
     /// owned by the independent lifecycle owner stays registered, so a session end still waits for that core.
     fn retire_run(&self, ctl: &Arc<RunCtl>) {
-        let mut active = self.run.lock().unwrap();
-        if ctl.is_done() && active.as_ref().is_some_and(|a| Arc::ptr_eq(a, ctl)) {
-            *active = None;
+        if ctl.is_done() {
+            self.runs.lock().unwrap().retain(|a| !Arc::ptr_eq(a, ctl));
         }
     }
 
@@ -767,12 +757,12 @@ impl Gateway {
             downstream,
             sink,
             host: OnceLock::new(),
-            core: Arc::new(core),
-            run: Mutex::new(None),
+            core: Arc::new(Pool::new(core)),
+            runs: Mutex::default(),
         }))
     }
 
-    /// Starts the one active run's task through the handler's own path (the seam of the lifecycle controls).
+    /// Starts one run's task through the handler's own path (the seam of the lifecycle controls).
     #[cfg(test)]
     pub(crate) fn launch_run(
         &self,
@@ -780,38 +770,34 @@ impl Gateway {
         args: tools::RunArgs,
         modern: bool,
         id: Value,
-    ) -> Option<tokio::task::JoinHandle<rmcp::model::CallToolResult>> {
+    ) -> tokio::task::JoinHandle<rmcp::model::CallToolResult> {
         self.0.launch_run(ctl, args, modern, id)
     }
 
-    /// The one active run's start control, as the handler registered it (a passive read for the stop controls).
-    #[cfg(test)]
-    pub(crate) fn active_ctl(&self) -> Option<Arc<RunCtl>> {
-        self.0.run.lock().unwrap().clone()
-    }
-
-    /// The handler's own registration cleanup after its run task ended (the seam of the lifecycle controls).
-    #[cfg(test)]
-    pub(crate) fn retire_run(&self, ctl: &Arc<RunCtl>) {
-        self.0.retire_run(ctl);
-    }
-
-    /// R8 session end with an active run: `cancel{shutdown}`, then wait for its result, core exit or backstop.
+    /// The session's end, now: every run and Worker is stopped.
     pub async fn end_run(&self) {
         let _ = self.end_run_by(Instant::now()).await;
     }
 
-    /// [`Self::end_run`] for a session end accepted at `event`. The wait for the run is bounded (its own bounds end
-    /// it; this one also covers a run task that vanished without reporting its end). Returns the absolute end of the
-    /// whole shutdown ([`RunCtl::shutdown_deadline`]) for the stages that follow.
+    /// [`Self::end_run`] for a session end accepted at `event` (R8, long-parallel-runs S6): `stop` goes to every core
+    /// at once and every run is stopped. Returns the absolute end of the whole shutdown for the stages that follow.
     pub async fn end_run_by(&self, event: Instant) -> Instant {
-        let active = self.0.run.lock().unwrap().clone();
-        let Some(ctl) = active else {
-            return event + run::PRERUN_END;
-        };
-        ctl.stop(Stop::Shutdown);
-        let _ = timeout_at(ctl.wait_bound(event), ctl.finished()).await;
-        ctl.shutdown_deadline(event)
+        let until = event + run::PRERUN_CORE_WAIT;
+        self.0.core.stop(until);
+        let runs = self.0.runs.lock().unwrap().clone();
+        for ctl in &runs {
+            ctl.stop(Stop::Shutdown);
+        }
+        // A silent core is terminated at `until`; its runs are answered right after.
+        let end = event + run::PRERUN_END;
+        let _ = timeout_at(end, async {
+            for ctl in &runs {
+                ctl.finished().await;
+            }
+        })
+        .await;
+        self.0.core.stopped(end).await;
+        end
     }
 
     /// Serves one Host session through the guard's pipes until the guard or rmcp ends it. The caller then takes the
@@ -1128,9 +1114,8 @@ mod tests {
             let event = handle.ended_at().expect("the accepted end");
             tokio::time::sleep(delay).await;
             let looked = Instant::now();
-            // No run was active: the whole shutdown is five seconds from the accepted end.
-            let deadline = RunCtl::default().shutdown_deadline(event);
-            assert_eq!(deadline, event + run::PRERUN_END, "{delay:?}");
+            // The whole shutdown is five seconds from the accepted end.
+            let deadline = event + run::PRERUN_END;
             sleep_until(event + PRERUN_CORE_WAIT).await;
             let synth = stage_end(
                 Instant::now(),
@@ -1481,15 +1466,17 @@ mod tests {
             Mode::G,
             false,
             Arc::new(AtomicUsize::new(0)),
-            CoreLaunch::PanicsBeforeStart,
+            CoreLaunch::unavailable(),
             |mut host| async move {
                 host.ready().await;
+                run::PANICS.set(true);
                 let (r, _) = host
                     .request(
                         "tools/call",
                         json!({"name": "run_code", "arguments": {"code": "1+1"}}),
                     )
                     .await;
+                run::PANICS.set(false);
                 assert_eq!(r["result"]["isError"], json!(true), "{r}");
                 assert_eq!(
                     r["result"]["structuredContent"]["codemode"]["error"],

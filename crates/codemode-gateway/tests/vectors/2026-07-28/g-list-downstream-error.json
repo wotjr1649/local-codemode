@@ -118,7 +118,8 @@
             }
           }
         }
-      }
+      },
+      "after": "response:1"
     },
     {
       "send": {
@@ -140,7 +141,8 @@
             }
           }
         }
-      }
+      },
+      "after": "response:2"
     },
     {
       "send": {
@@ -162,7 +164,8 @@
             }
           }
         }
-      }
+      },
+      "after": "response:3"
     }
   ],
   "expected": {

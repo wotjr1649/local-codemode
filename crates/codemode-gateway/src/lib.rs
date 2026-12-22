@@ -6,6 +6,7 @@ pub mod doctor;
 pub mod downstream;
 pub mod guard;
 pub mod job;
+pub mod pool;
 pub mod record;
 pub mod remote;
 pub mod result;

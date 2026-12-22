@@ -25,8 +25,16 @@
       {
         "write": {
           "type": "hello",
-          "relay_version": 2,
+          "relay_version": 3,
           "ipc_version": 2
+        }
+      },
+      {
+        "read": "open"
+      },
+      {
+        "write": {
+          "type": "ready"
         }
       },
       {
@@ -35,6 +43,7 @@
       {
         "write": {
           "type": "result",
+          "run": 0,
           "execution": {
             "run_id": "0123456789abcdef0123456789abcdef",
             "status": "rejected",
@@ -44,7 +53,7 @@
               "stage": "Validated",
               "message": "announced pair repeated"
             },
-            "cleanup": "unknown",
+            "cleanup": "deferred",
             "calls": []
           }
         }
@@ -653,7 +662,7 @@
           "content": [
             {
               "type": "text",
-              "text": "The arguments do not match the tool's input rules.\nerror: InvalidRequest at Validated: announced pair repeated\ncleanup: unknown"
+              "text": "The arguments do not match the tool's input rules.\nerror: InvalidRequest at Validated: announced pair repeated\ncleanup: deferred"
             }
           ],
           "isError": true,
@@ -663,7 +672,7 @@
               "run": {
                 "run_id": "0123456789abcdef0123456789abcdef",
                 "status": "rejected",
-                "cleanup": "unknown",
+                "cleanup": "deferred",
                 "error": {
                   "code": "InvalidRequest",
                   "stage": "Validated",

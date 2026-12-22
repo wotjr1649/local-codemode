@@ -76,7 +76,7 @@ pub const EVICT_GRACE: Duration = Duration::from_secs(60);
 pub const CAPACITY_WAIT: Duration = Duration::from_secs(10);
 /// server-scale S5: the listing pages one collection step reads from a server.
 pub const STEP_PAGES: u32 = 8;
-/// server-scale S5: how long a background collection step holds the admission slot.
+/// server-scale S5: how long a background collection step holds its direct place.
 pub const STEP_HOLD: Duration = Duration::from_secs(3);
 /// server-scale S5: the catalog's total entry bytes (serialized JSON) and tools.
 pub const CATALOG_BYTES: usize = 16 * 1024 * 1024;
@@ -393,12 +393,6 @@ pub struct Downstream {
     watched: AtomicBool,
     /// server-scale S5: completed sweeps, and whether one runs now (for observers such as tests).
     sweeps: watch::Sender<(u64, bool)>,
-    /// The most recent core writer's fate (m3 R6): while it is not positively settled, no further core starts.
-    /// One slot, replaced only by a start that was admitted, so a stuck writer never accumulates history.
-    core_writer: Mutex<Option<Arc<WriterFate>>>,
-    /// The most recent core stdout reader's slot: like the writer's, replaced only by an admitted start, and only once
-    /// the earlier one was positively resolved.
-    core_reader: Mutex<Option<Arc<ReaderFate>>>,
     /// A unit-test stand-in for a link's child in the shutdown stage ([`StandIn`]).
     #[cfg(test)]
     stand_in: Mutex<Option<Arc<StandIn>>>,
@@ -472,116 +466,18 @@ impl StandIn {
     }
 }
 
-/// How the core's stdout reader stands. Only `Resolved` lets another core start: the reader saw the stream's end
-/// itself, or its owner was lost and the one raw read it left in flight then completed (or none was in flight, or no
-/// reader was ever created). A reader still reading, one whose read stayed unobserved at its bound, and one whose task
-/// failed all keep the refusal; the process's exit is a separate fact.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ReadFate {
-    /// Acquired for a start that has not created its reader.
-    Reserved,
-    Reading,
-    /// The owner was lost with one raw read in flight, which a bounded settlement is observing.
-    Settling,
-    Resolved,
-    Unobserved,
+/// What one relayed call of a run lists. The calls of a run are polled side by side in one task, so what each one
+/// listed is kept in its own log instead of the request's.
+#[derive(Debug, Default)]
+pub(crate) struct CallLog {
+    /// The list pages this call sent.
+    pub lists: AtomicU64,
+    /// The connections a discovery of this call listed on (p4-server-registry S8).
+    pub listed: Mutex<Binding>,
 }
 
-pub(crate) struct ReaderFate {
-    state: Mutex<ReadFate>,
-}
-
-impl ReaderFate {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            state: Mutex::new(ReadFate::Reserved),
-        })
-    }
-
-    pub(crate) fn get(&self) -> ReadFate {
-        *self.state.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// Forward only: an end (`Resolved` or `Unobserved`) is never undone.
-    pub(crate) fn to(&self, next: ReadFate) {
-        let rank = |fate: ReadFate| match fate {
-            ReadFate::Reserved => 0,
-            ReadFate::Reading => 1,
-            ReadFate::Settling => 2,
-            ReadFate::Resolved | ReadFate::Unobserved => 3,
-        };
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if rank(next) > rank(*state) {
-            *state = next;
-        }
-    }
-}
-
-/// How one core writer stands. Only `Settled` lets another core start: it is reached by the writer's own end after
-/// every byte its adapter accepted was observed flushed (or none was accepted). Neither an adapter drop nor a task
-/// that merely ended is a settlement, and the process's exit is a separate fact.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Fate {
-    /// Not ended and not inside adapter I/O (idle, or about to take its next step).
-    Running,
-    /// Inside a write or flush its adapter has not completed.
-    Parked,
-    Settled,
-    /// A write or flush returned an error.
-    Failed,
-    /// The absolute bound passed inside adapter I/O: its outcome was never observed.
-    Unobserved,
-    /// The writer's task was cancelled or unwound before it reached its own end.
-    Lost,
-}
-
-/// The shared, observable fate of one core writer. The first end wins; an end is final.
-pub(crate) struct WriterFate {
-    state: tokio::sync::watch::Sender<Fate>,
-}
-
-impl WriterFate {
-    pub(crate) fn new() -> Arc<Self> {
-        Arc::new(Self {
-            state: tokio::sync::watch::channel(Fate::Running).0,
-        })
-    }
-
-    pub(crate) fn get(&self) -> Fate {
-        *self.state.borrow()
-    }
-
-    /// Moves between `Running` and `Parked` only: an end is never undone.
-    pub(crate) fn park(&self, parked: bool) {
-        let to = if parked { Fate::Parked } else { Fate::Running };
-        self.state.send_if_modified(|f| {
-            let open = matches!(*f, Fate::Running | Fate::Parked) && *f != to;
-            if open {
-                *f = to;
-            }
-            open
-        });
-    }
-
-    /// Records the writer's end (any fate but `Running` and `Parked`); the first one wins.
-    pub(crate) fn end(&self, fate: Fate) {
-        self.state.send_if_modified(|f| {
-            let open = matches!(*f, Fate::Running | Fate::Parked);
-            if open {
-                *f = fate;
-            }
-            open
-        });
-    }
-
-    /// Resolves once the writer is neither idle nor about to move: it ended, or is inside adapter I/O.
-    pub(crate) async fn quiet(&self) -> Fate {
-        let mut rx = self.state.subscribe();
-        match rx.wait_for(|f| *f != Fate::Running).await {
-            Ok(f) => *f,
-            Err(_) => self.get(),
-        }
-    }
+tokio::task_local! {
+    pub(crate) static CALL_LOG: Arc<CallLog>;
 }
 
 /// Drives every future to its end together.
@@ -687,8 +583,6 @@ impl Downstream {
             revision: watch::Sender::new(0),
             watched: AtomicBool::new(false),
             sweeps: watch::Sender::new((0, false)),
-            core_writer: Mutex::new(None),
-            core_reader: Mutex::new(None),
             #[cfg(test)]
             stand_in: Mutex::new(None),
         }
@@ -707,51 +601,6 @@ impl Downstream {
     #[cfg(test)]
     pub(crate) fn install_stand_in(&self, stand_in: Arc<StandIn>) {
         *self.stand_in.lock().unwrap_or_else(|e| e.into_inner()) = Some(stand_in);
-    }
-
-    /// The most recent core writer, if any: another core start needs its positive settlement (m3 R6).
-    pub(crate) fn core_writer(&self) -> Option<Arc<WriterFate>> {
-        self.core_writer.lock().unwrap().clone()
-    }
-
-    /// Acquires the one reader slot of the next core start, atomically with the check that the earlier one was
-    /// positively resolved; `None` refuses the start.
-    pub(crate) fn acquire_reader(&self) -> Option<Arc<ReaderFate>> {
-        let mut slot = self.core_reader.lock().unwrap_or_else(|e| e.into_inner());
-        if slot
-            .as_ref()
-            .is_some_and(|earlier| earlier.get() != ReadFate::Resolved)
-        {
-            return None;
-        }
-        let fate = ReaderFate::new();
-        *slot = Some(fate.clone());
-        Some(fate)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn reader_fate(&self) -> Option<ReadFate> {
-        self.core_reader
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .map(|fate| fate.get())
-    }
-
-    /// Records the one core writer whose settlement must be observed before the next core start.
-    pub(crate) fn hold_core_writer(&self, fate: Arc<WriterFate>) {
-        *self.core_writer.lock().unwrap() = Some(fate);
-    }
-
-    /// The guard's retirement of `owner` for a decision the relay takes under the Host's order gate, at the instant a
-    /// core frame completes: the same operation as [`RequestScope::abandon`] without taking the gate again. `held`
-    /// proves the caller holds the downstream's gate; the wake ([`Self::wake_guard`]) follows its release.
-    pub(crate) fn retire_owner(
-        &self,
-        owner: &RequestBudget,
-        held: &guard::Ordered<'_>,
-    ) -> Option<&'static str> {
-        owner.abandon_ordered(held)
     }
 
     /// Wakes every link's blocked downstream writer to look at its owner's authority again. Takes no gate.
@@ -875,7 +724,7 @@ impl Downstream {
     fn begin_collect(&self, deadline: Instant) -> RequestScope<'_> {
         RequestScope {
             downstream: self,
-            // Owned by no Host admission: the step holds the admission slot itself (Gate::try_hold).
+            // Owned by no Host admission: the step holds a direct place itself (Gate::try_hold).
             budget: {
                 let budget = self.common.gate.collection(deadline);
                 budget.cap_sends(STEP_PAGES);
@@ -1089,7 +938,7 @@ impl Downstream {
             {
                 continue;
             }
-            // The step holds the admission slot only while no Host work request is active or waiting.
+            // long-parallel-runs S4: the step takes a direct place only while no direct request waits.
             let hold = loop {
                 match self.common.gate.try_hold() {
                     Ok(hold) => break Some(hold),
@@ -1868,6 +1717,9 @@ impl Drop for Sent<'_> {
         if !self.receipt.started() {
             return;
         }
+        if !self.call {
+            let _ = CALL_LOG.try_with(|log| log.lists.fetch_add(1, Ordering::Relaxed));
+        }
         if self.call {
             link.called.store(true, Ordering::SeqCst);
         }
@@ -2563,7 +2415,7 @@ impl RequestScope<'_> {
         let (view, bound) = self.downstream.look(id);
         // A result built from a ready entry is bound to its listing (S6).
         if let Some(bound) = bound {
-            self.listed.lock().unwrap().push(bound);
+            self.with_listed(|listed| listed.push(bound));
         }
         view
     }
@@ -2575,6 +2427,19 @@ impl RequestScope<'_> {
 
     pub(crate) fn owner(&self) -> &Arc<RequestBudget> {
         &self.budget
+    }
+
+    /// The bindings of what is being listed: the call's own inside a run's call, else the request's.
+    fn with_listed(&self, f: impl FnOnce(&mut Binding)) {
+        let mut f = Some(f);
+        let _ = CALL_LOG.try_with(|log| {
+            if let Some(f) = f.take() {
+                f(&mut log.listed.lock().unwrap());
+            }
+        });
+        if let Some(f) = f {
+            f(&mut self.listed.lock().unwrap());
+        }
     }
 
     pub fn deadline(&self) -> Instant {
@@ -2648,15 +2513,14 @@ impl RequestScope<'_> {
         };
         let (on, _turn) = self.prepare(id, 1).await?;
         // The discovery that reads this page takes its metadata from this connection: part of its binding (S8).
-        {
-            let mut listed = self.listed.lock().unwrap();
+        self.with_listed(|listed| {
             let known = listed.iter().any(|entry| {
                 matches!(entry, guard::BindingEntry::Live(s) if s.as_ptr() == Arc::as_ptr(&on.state))
             });
             if !known {
                 listed.push(guard::BindingEntry::Live(Arc::downgrade(&on.state)));
             }
-        }
+        });
         let (receipt, token) = self.issue(&on, work, None)?;
         let _sent = self.effects(id, &receipt, false);
         self.tag(&on, &mut params.meta, token.op);
@@ -2825,7 +2689,13 @@ impl RequestScope<'_> {
             if let Some(queue) = &link.turn
                 && turn.is_none()
             {
-                turn = self.turn(queue, &on).await?;
+                // long-parallel-runs S4: a collection step ignores runs, so it must not wait behind a long call of
+                // one: the server is busy, not failed.
+                turn = if self.collect.load(Ordering::SeqCst) {
+                    Some(queue.try_acquire().map_err(|_| SendError::Busy)?)
+                } else {
+                    self.turn(queue, &on).await?
+                };
                 if on.state.closed() == Some(SynthClose::Stopped) {
                     continue;
                 }
@@ -3183,10 +3053,17 @@ mod tests {
             env: &[],
             kill_on_drop: false,
         };
-        let core_fail = crate::spawn::start(Kind::Core, &core, |_| false);
+        let core_fail = crate::spawn::start(
+            Kind::Core(crate::spawn::Slot::new(0).unwrap()),
+            &core,
+            |_| false,
+        );
         assert_eq!(core_fail.err(), Some(Failure::Job));
         assert_eq!(
-            (occupied(Kind::Core), occupied(FIRST)),
+            (
+                occupied(Kind::Core(crate::spawn::Slot::new(0).unwrap())),
+                occupied(FIRST)
+            ),
             (Some(false), Some(false))
         );
         drop(installed);
@@ -3200,9 +3077,12 @@ mod tests {
             "{elapsed:?}"
         );
         assert_eq!(stall.terminates(), 2);
-        assert!((occupied(Kind::Core).is_some()) && occupied(FIRST).is_some());
+        assert!(
+            (occupied(Kind::Core(crate::spawn::Slot::new(0).unwrap())).is_some())
+                && occupied(FIRST).is_some()
+        );
         drop(installed);
-        reap_for_real(Kind::Core);
+        reap_for_real(Kind::Core(crate::spawn::Slot::new(0).unwrap()));
         reap_for_real(FIRST);
 
         // A caught unwind deposits the synth child, membership proven.

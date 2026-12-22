@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use codemode_gateway::broker::{Principal, Target};
 use codemode_gateway::downstream::{
-    Downstream, Environment, Launch, Pipes, RequestScope, SYNTH_EXE, SendError,
+    Downstream, Environment, Launch, Pipes, RequestScope, SYNTH_EXE, SendError, View,
 };
 use codemode_gateway::guard::{Reply, SynthClose};
 use codemode_gateway::job::{FakeJob, JobError, UncontainedJob};
@@ -1431,6 +1431,34 @@ async fn parallel_false_sends_one_at_a_time_in_arrival_order() {
     );
     assert_eq!((text(one).as_str(), text(two).as_str()), ("a", "b"));
     assert_eq!(three.unwrap().tools.len(), 1);
+}
+
+/// long-parallel-runs S4: a collection step ignores runs, so it may meet a `"parallel": false` server held by a long
+/// call. It does not wait for the turn, sends nothing and leaves the entry busy, not failed; a later sweep lists it.
+#[tokio::test(start_paused = true)]
+async fn a_collection_step_does_not_wait_for_a_busy_one_at_a_time_server() {
+    let (ds, mut peer) = manual(false);
+    let a = ds.begin(far());
+    let target = tool("echo");
+    let driver = async {
+        let held = peer.next().await;
+        assert_eq!(who(&held), "a");
+        let start = Instant::now();
+        ds.sweep().await;
+        assert_eq!(start.elapsed(), Duration::ZERO, "no wait for the turn");
+        assert!(matches!(ds.view("synth"), View::Failed("Busy")));
+        peer.quiet().await;
+        peer.answer(&held);
+    };
+    let (one, ()) = tokio::join!(a.call_tool(&target, call_as("a")), driver);
+    assert_eq!(text(one), "a");
+    let listed = async {
+        let list = peer.next().await;
+        assert_eq!(list["method"], "tools/list");
+        peer.send(tools_reply(&list));
+    };
+    tokio::join!(ds.sweep(), listed);
+    assert!(matches!(ds.view("synth"), View::Ready(..)));
 }
 
 /// A queued call whose owner stops, by its deadline or an abandonment, was never sent; the queue behind it goes on.

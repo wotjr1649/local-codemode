@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use codemode_gateway::broker::{Decision, Principal, Registration, Target, decide};
 use codemode_gateway::downstream::START_BOUND;
-use codemode_gateway::guard::{REQUEST_MESSAGES, SessionEnd, Violation};
+use codemode_gateway::guard::{RUN_MESSAGES, SessionEnd, Violation};
 use codemode_gateway::record::{
     HostCategory, JobResult, Record, Revision, read as read_record, write_at,
 };
@@ -515,7 +515,7 @@ fn rejected() -> Value {
         "rejected",
         Value::Null,
         json!({"code": "InvalidRequest", "stage": "Validated", "message": "m"}),
-        "unknown",
+        "deferred",
         json!([]),
     )
 }
@@ -791,13 +791,17 @@ async fn g_run_code_needs_no_grant() {
                 let mut core = peers.next().await;
                 let run = core.open().await;
                 assert!(
-                    run == json!({"type": "run", "relay_version": 2, "code": "1+1", "announced": announced(&[])}),
+                    run == json!({"type": "run", "run": 0, "code": "1+1", "timeout_seconds": 120}),
                     "the run frame"
                 );
+                assert!(core.announced == announced(&[]), "the announced pairs");
                 core.result(rejected()).await;
                 let r = w.recv().await;
                 assert!(r["id"] == json!(id), "the answer carries the call id");
-                assert!(codemode(&r)["error"] == "InvalidRequest", "the scripted rejection");
+                assert!(
+                    codemode(&r)["error"] == "InvalidRequest",
+                    "the scripted rejection"
+                );
                 assert!(codemode(&r)["run"]["status"] == "rejected");
                 assert!(codemode(&r)["run"]["calls"] == json!([]));
                 assert_eq!(peers.starts(), 1);
@@ -830,8 +834,8 @@ async fn g_run_code_needs_no_grant() {
             ] {
                 w.start_call("run_code", json!({"code": "1+1"})).await;
                 let mut core = peers.next().await;
-                let run = core.open().await;
-                assert_eq!(run["announced"], announced(&[("synth", "echo")]));
+                core.open().await;
+                assert_eq!(core.announced, announced(&[("synth", "echo")]));
                 core.started().await;
                 let outcome = core.call(0, "synth", tool, args.clone()).await;
                 if allowed {
@@ -860,7 +864,7 @@ async fn g_run_code_needs_no_grant() {
     .await;
     assert_eq!(end, SessionEnd::Eof);
 
-    // 3. An omitted `allow` is announced as one wildcard pair of its server (relay version 2, p4-server-registry S8,
+    // 3. An omitted `allow` is announced as one wildcard pair of its server (p4-server-registry S8,
     // S16), from the registry alone: nothing is listed, started or sent for it. Every tool of that server is then decided
     // at the call, any name of the grammar admitted and `*` never a tool.
     let cfg = t.load(&t.policy("G", None)).unwrap();
@@ -883,9 +887,8 @@ async fn g_run_code_needs_no_grant() {
             let mut core = peers.next().await;
             let run = core.open().await;
             assert!(
-                run == json!({"type": "run", "relay_version": 2, "code": "1+1",
-                    "announced": announced(&[("synth", "*")])}),
-                "the run frame with the wildcard pair"
+                run["code"] == "1+1" && core.announced == announced(&[("synth", "*")]),
+                "the announcement with the wildcard pair"
             );
             assert_eq!(probe.total(), total, "the announcement sent nothing");
             core.started().await;
@@ -935,8 +938,8 @@ async fn g_run_code_needs_no_grant() {
         |mut w| async move {
             w.start_call("run_code", json!({"code": "1+1"})).await;
             let mut core = peers.next().await;
-            let run = core.open().await;
-            assert_eq!(run["announced"], announced(&[("synth", "echo")]));
+            core.open().await;
+            assert_eq!(core.announced, announced(&[("synth", "echo")]));
             core.started().await;
             let outcome = core
                 .call(0, "synth", "echo", json!({"message": "Found"}))
@@ -1492,11 +1495,15 @@ async fn a_link_lost_outside_a_listing_leaves_only_its_server_out_in_the_run() {
 /// N10-11 (the integration row of the bounded effects): one run shares one request budget. The calls the core
 /// makes are sent until the per-request message cap is spent, never beyond it; every later call is not dispatched
 /// with the limit code and sends nothing; the recipient never sees more than the cap. The deadline, failed-write,
-/// late-reply and closure accounting of the same budget is covered at the writer by the guard tests; the premature
-/// second call and the remaining send order are B3's.
+/// late-reply and closure accounting of the same budget is covered at the writer by the guard tests; the remaining
+/// send order is B3's.
+///
+/// A run may make 128 calls and send 160 messages (long-parallel-runs S2), so tool calls alone never spend the cap:
+/// definition calls over a two-page listing, two sends each, come first.
 #[tokio::test(start_paused = true)]
 async fn bounded_effects() {
-    const CORE_CALLS: u64 = 40;
+    const CORE_CALLS: u64 = 128;
+    const DEFINITIONS: usize = 40;
     let t = Root::new("bounded");
     for (data, grant) in [
         (t.policy("G", Some(ECHO)), "listed"),
@@ -1514,9 +1521,9 @@ async fn bounded_effects() {
                 LABEL,
                 profile,
                 rev,
-                synth(seen),
+                synth_after(seen, After::TwoPages),
                 core,
-|mut w| async move {
+                |mut w| async move {
                     // Every Host revision is initialized first; the legacy one cannot start a run before.
                     w.ready().await;
                     settled().await;
@@ -1526,9 +1533,20 @@ async fn bounded_effects() {
                     core.started().await;
                     let mut states = Vec::new();
                     for id in 0..CORE_CALLS {
-                        let outcome = core
-                            .call(id, "synth", "echo", json!({"message": "synthetic"}))
-                            .await;
+                        let outcome = if id < DEFINITIONS as u64 {
+                            let args = json!({"server_id": "synth", "tool_id": "echo"});
+                            let outcome = core
+                                .call(id, "__codemode__", "get_tool_definition", args)
+                                .await;
+                            assert_eq!(
+                                outcome["result"]["structuredContent"]["tool_id"], "echo",
+                                "the definition on the second page"
+                            );
+                            outcome
+                        } else {
+                            core.call(id, "synth", "echo", json!({"message": "synthetic"}))
+                                .await
+                        };
                         let status = outcome["status"].as_str().unwrap().to_owned();
                         if status != "response_received" {
                             assert_eq!(status, "not_dispatched");
@@ -1536,13 +1554,13 @@ async fn bounded_effects() {
                             // The limit detail: the sends kind, observed one past the cap.
                             assert_eq!(
                                 outcome["error"]["limit"],
-                                json!({"kind": "downstream_sends", "observed": REQUEST_MESSAGES + 1})
+                                json!({"kind": "downstream_sends", "observed": RUN_MESSAGES + 1})
                             );
                         }
                         states.push(status);
                     }
                     // The recipient's own view fixes the arithmetic. The scripted legacy recipient's negotiation
-                    // (one discover, one initialize and one initialized) and its one list belong to the collection
+                    // (one discover, one initialize and one initialized) and its one two-page list belong to the collection
                     // sweep at serve start, charged to no request (server-scale S5). A call needs its own message and one held back
                     // for its cancellation, so the last one sent leaves exactly that one message unspent.
                     assert_eq!(probe.handshake(), 3, "the negotiation messages");
@@ -1550,9 +1568,10 @@ async fn bounded_effects() {
                         .iter()
                         .take_while(|s| *s == "response_received")
                         .count();
+                    let lists = 2 * DEFINITIONS;
                     assert_eq!(
-                        k as u32,
-                        REQUEST_MESSAGES - 1,
+                        (lists + k - DEFINITIONS) as u32,
+                        RUN_MESSAGES - 1,
                         "the exact send boundary"
                     );
                     assert!(
@@ -1581,11 +1600,21 @@ async fn bounded_effects() {
                         assert_eq!(entry["state"], json!(states[i]));
                         // The Gateway's own record of the call, apart from the core's scripted state: what the
                         // recipient independently received decides it.
+                        if i < DEFINITIONS {
+                            assert_eq!(entry["route"], "discovery", "call {i}");
+                            assert_eq!(entry["metadata_sends"], 2, "call {i}");
+                            assert_eq!(entry["tool_sends"], 0, "call {i}");
+                            continue;
+                        }
                         let sent = i < k;
                         assert_eq!(entry["route"], "tool", "call {i}");
                         assert_eq!(
                             entry["downstream_state"],
-                            if sent { "response_received" } else { "not_dispatched" },
+                            if sent {
+                                "response_received"
+                            } else {
+                                "not_dispatched"
+                            },
                             "call {i}"
                         );
                         assert_eq!(entry["tool_sends"], u32::from(sent), "call {i}");
@@ -1595,13 +1624,21 @@ async fn bounded_effects() {
                         .iter()
                         .map(|e| e["tool_sends"].as_u64().unwrap())
                         .sum();
-                    assert_eq!(counted, k as u64, "the ledger's sends are the recipient's calls");
+                    let calls = k - DEFINITIONS;
+                    assert_eq!(
+                        counted, calls as u64,
+                        "the ledger's sends are the recipient's calls"
+                    );
                     // The recipient saw exactly the sent calls and, with its cancellation message, never more
                     // than the cap.
-                    assert_eq!(probe.calls().len(), k);
-                    assert_eq!(probe.lists(), 1, "the collection step's list");
-                    assert_eq!(probe.total(), probe.handshake() + 1 + k);
-                    assert!(probe.total() - probe.handshake() - 1 <= REQUEST_MESSAGES as usize);
+                    assert_eq!(probe.calls().len(), calls);
+                    assert_eq!(
+                        probe.lists(),
+                        2 + lists,
+                        "the collection step's list and the run's"
+                    );
+                    assert_eq!(probe.total(), probe.handshake() + 2 + lists + calls);
+                    assert!(probe.total() - probe.handshake() - 2 <= RUN_MESSAGES as usize);
                     assert_eq!(probe.starts(), 1);
                     let ids: Vec<u64> = probe
                         .calls()
@@ -3055,7 +3092,7 @@ async fn controls_f2_g_run_stop_revokes_a_partial_downstream_line() {
                     core.open().await;
                     core.started().await;
                     core.send(
-                        &json!({"type": "tool_call", "call_id": 0, "server_id": "synth",
+                        &json!({"type": "tool_call", "run": 0, "call_id": 0, "server_id": "synth",
                         "tool_id": "echo", "arguments": {"pad": "p".repeat(64 * 1024)}}),
                     )
                     .await;
@@ -3063,26 +3100,27 @@ async fn controls_f2_g_run_stop_revokes_a_partial_downstream_line() {
                     tokio::time::sleep(Duration::from_millis(300)).await;
                     assert_eq!(probe.calls().len(), 0, "nothing complete yet");
                     assert_eq!(probe.handshake(), 3, "the negotiation is done");
+                    let mut answer = None;
                     match stop {
                         Stop::Never => {}
                         Stop::Terminal => {
-                            // The result frame alone: the core's exit is signalled later, so the run's own handling of
-                            // the result is what stops the call while the core is still retained.
+                            // The result frame alone: the core lives on, so the run's own handling of the result is
+                            // what stops the call.
                             core.result_held(completed(
                                 json!(null),
                                 json!([]),
                                 json!([call_entry(0, "outcome_unknown")]),
                             ))
                             .await;
-                            // The run took the result, abandoned the call and closed its relay input.
-                            assert_eq!(core.recv().await, None, "the run took the result");
+                            // The answer shows that the run took the result and abandoned the call.
+                            answer = Some(w.recv().await);
                         }
                         Stop::Violation => {
                             core.send(&json!({"type": "not-a-frame"})).await;
                             assert_eq!(
                                 core.recv().await,
-                                Some(json!({"type": "cancel", "reason": "violation"})),
-                                "one violation cancel before the recipient reads on"
+                                Some(json!({"type": "stop", "reason": "violation"})),
+                                "one violation stop before the recipient reads on"
                             );
                         }
                     }
@@ -3110,21 +3148,24 @@ async fn controls_f2_g_run_stop_revokes_a_partial_downstream_line() {
                             "the recipient's input ends inside the line"
                         );
                         match stop {
-                            // The core exits only now: the run's result was read, and its cleanup is verified.
+                            // The core exits only now.
                             Stop::Terminal => core.exit(),
                             _ => {
                                 core.result(execution(
                                     "failed",
                                     Value::Null,
                                     json!({"code": "VerificationFailed", "stage": "Running", "message": "m"}),
-                                    "verified",
+                                    "deferred",
                                     json!([]),
                                 ))
                                 .await;
                             }
                         }
                     }
-                    let r = w.recv().await;
+                    let r = match answer {
+                        Some(r) => r,
+                        None => w.recv().await,
+                    };
                     // The Gateway's own ledger, apart from the core's scripted envelope and the recipient's view.
                     match stop {
                         Stop::Violation => assert_eq!(gateway_error(&r).0, "VerificationFailed"),
@@ -3179,7 +3220,7 @@ async fn controls_rr2_f7_relay_publication_order_by_route() {
 }
 
 /// RR2-F7, direct relay stops (RunCtl only: no Host session, guard or Host event): a user stop and a shutdown stop at
-/// each hold of the first result, for the tool and both reserved discovery tools. See ordered::stop_row.
+/// each hold of the first result, for the tool and the reserved definition tool. See ordered::stop_row.
 #[tokio::test(start_paused = true)]
 async fn controls_rr2_f7_relay_stop_by_phase() {
     let failed = ordered::f7_stop_all().await;
@@ -3192,13 +3233,8 @@ async fn controls_rr2_f7_relay_stop_by_phase() {
 ///
 /// Two separate pieces of evidence, never merged: (1) no Host response follows a cancelled or ended run (an output
 /// constraint, observed as the absence of a Host line), and (2) the ledger of the stopped run, which no Host line can
-/// carry, so these rows do NOT observe it. It is paired with the controls that do: the stopped-run ledger entry of a
-/// direct stop is read from the run result in controls_rr2_f7_relay_stop_by_phase (zero-byte and whole holds), and the
-/// ledger insertion of a run that can present no result is read through the cfg(test) capture SETTLED in
-/// run::tests::a_real_run_tells_a_read_error_from_a_clean_end_with_a_first_call_pending_or_answered. The ledger after
-/// a Host-dispatched stop at a prefix hold is observed by the private in-crate pair of this selector,
-/// run::relay_order::controls_rr2_f7_relay_host_stop_ledger_by_phase (96 cells, both peer generations); its execution
-/// status is separate from these rows.
+/// carry, so these rows do NOT observe it: the entry of a direct stop is read from the run result, at every hold, in
+/// controls_rr2_f7_relay_stop_by_phase.
 #[tokio::test(start_paused = true)]
 async fn controls_rr2_f7_relay_host_stop_by_phase() {
     let failed = ordered::f7_host_stop_all().await;
@@ -3464,17 +3500,17 @@ async fn argument_contract() {
                 let mut core = peers.next().await;
                 core.open().await;
                 core.started().await;
-                core.send(&json!({"type": "tool_call", "call_id": 0, "server_id": "synth", "tool_id": "slow", "arguments": null}))
+                core.send(&json!({"type": "tool_call", "run": 0, "call_id": 0, "server_id": "synth", "tool_id": "slow", "arguments": null}))
                     .await;
                 assert!(
-                    core.recv().await == Some(json!({"type": "cancel", "reason": "violation"})),
-                    "one violation cancel"
+                    core.recv().await == Some(json!({"type": "stop", "reason": "violation"})),
+                    "one violation stop"
                 );
                 core.result(execution(
                     "failed",
                     Value::Null,
                     json!({"code": "VerificationFailed", "stage": "Running", "message": "m"}),
-                    "verified",
+                    "deferred",
                     json!([]),
                 ))
                 .await;
@@ -5125,6 +5161,8 @@ mod gateway {
         /// Every tools/list is answered with a JSON-RPC error: the discovery fails as a DownstreamError, with the
         /// connection still usable.
         ListRpcError,
+        /// Every tools/list takes two pages, `echo` on the second.
+        TwoPages,
     }
 
     /// A 2025-11-25 peer over in-memory pipes. It refuses server/discover, answers initialize, lists the three
@@ -5270,10 +5308,13 @@ mod gateway {
                         Some("tools/list") => match (after, m["params"]["cursor"].as_str()) {
                             (After::ListRpcError, _) => Some(json!({"jsonrpc": "2.0", "id": id,
                                 "error": {"code": -32603, "message": "synthetic downstream failure"}})),
-                            (After::SecondPageLost, None) => Some(result(
+                            (After::SecondPageLost | After::TwoPages, None) => Some(result(
                                 json!({"tools": [catalog()[1].clone()], "nextCursor": "2"}),
                             )),
                             (After::SecondPageLost, Some(_)) => None,
+                            (After::TwoPages, Some(_)) => {
+                                Some(result(json!({"tools": [catalog()[0].clone()]})))
+                            }
                             _ => Some(result(json!({"tools": catalog()}))),
                         },
                         Some("tools/call") => {
@@ -5737,6 +5778,8 @@ mod gateway {
     /// The core's ends of one relay. The process "exits" when this peer is dropped, after its result,
     /// or when the Gateway terminates it.
     pub struct Peer {
+        /// The pairs of the `open` frame.
+        pub announced: Value,
         from_gateway: DuplexStream,
         to_gateway: DuplexStream,
         exit: Option<oneshot::Sender<bool>>,
@@ -5788,6 +5831,7 @@ mod gateway {
             let (exit, exited) = oneshot::channel();
             let (gone, settled) = oneshot::channel();
             tx.try_send(Peer {
+                announced: Value::Null,
                 from_gateway,
                 to_gateway,
                 exit: Some(exit),
@@ -5860,22 +5904,26 @@ mod gateway {
             Some(serde_json::from_slice(&frame).expect("one JSON relay frame"))
         }
 
-        /// hello, then the Gateway's run frame.
+        /// hello, `open`, ready, then the Gateway's first run frame.
         pub async fn open(&mut self) -> Value {
-            self.send(&json!({"type": "hello", "relay_version": 2, "ipc_version": 2}))
+            self.send(&json!({"type": "hello", "relay_version": 3, "ipc_version": 2}))
                 .await;
+            let open = self.recv().await.expect("an open frame");
+            assert!(open["type"] == "open", "the first frame is the open frame");
+            self.announced = open["announced"].clone();
+            self.send(&json!({"type": "ready"})).await;
             let run = self.recv().await.expect("a run frame");
-            assert!(run["type"] == "run", "the first frame is the run frame");
+            assert!(run["type"] == "run", "the second frame is the run frame");
             run
         }
 
         pub async fn started(&mut self) {
-            self.send(&json!({"type": "started"})).await;
+            self.send(&json!({"type": "started", "run": 0})).await;
         }
 
         pub async fn call(&mut self, call_id: u64, server: &str, tool: &str, args: Value) -> Value {
             self.send(
-                &json!({"type": "tool_call", "call_id": call_id, "server_id": server,
+                &json!({"type": "tool_call", "run": 0, "call_id": call_id, "server_id": server,
                 "tool_id": tool, "arguments": args}),
             )
             .await;
@@ -5887,16 +5935,20 @@ mod gateway {
             r["outcome"].clone()
         }
 
-        /// The result frame, after which the core exits.
+        /// The result frame, after which the core ends and exits: each run of these rows has a core of its own.
         pub async fn result(&mut self, execution: Value) {
             self.result_held(execution).await;
+            self.send(&json!({"type": "closing", "reason": "age"}))
+                .await;
+            self.send(&json!({"type": "ended", "cleanup": "verified", "error": null}))
+                .await;
             self.exit();
         }
 
         /// The result frame alone: the process has not exited, so the Gateway's own observation of the result can be
         /// told apart from the confirmed exit that follows [`Self::exit`].
         pub async fn result_held(&mut self, execution: Value) {
-            self.send(&json!({"type": "result", "execution": execution}))
+            self.send(&json!({"type": "result", "run": 0, "execution": execution}))
                 .await;
         }
 
@@ -5937,7 +5989,7 @@ mod gateway {
             "completed",
             json!({"value": value, "content": content}),
             Value::Null,
-            "verified",
+            "deferred",
             calls,
         )
     }
@@ -6378,8 +6430,9 @@ mod ordered {
 
     use codemode_gateway::downstream::{Downstream, Launch, Pipes};
     use codemode_gateway::job::FakeJob;
+    use codemode_gateway::pool::WORKER_WAIT;
     use codemode_gateway::run::{
-        self, BACKSTOP, Core, CoreLaunch, Env, MAX_FRAME, MAX_TOTAL, PREPARATION, RunCtl, Stop,
+        self, Core, CoreLaunch, Env, MAX_FRAME, MAX_TOTAL, RunCtl, START_BOUND, Stop,
     };
     use codemode_gateway::settings::{Configuration, strict_json};
     use serde_json::{Value, json};
@@ -6397,6 +6450,8 @@ mod ordered {
     const WAIT: Duration = Duration::from_secs(15);
     const LONG: Duration = Duration::from_secs(60);
     const IDLE: Duration = Duration::from_secs(120);
+    /// How long a core that is ending may take before it is terminated.
+    const DRAIN: Duration = Duration::from_secs(1);
     const LINE_CAP: usize = MIB;
     const TRACE_CAP: usize = 256;
     const POLL_LENS_CAP: usize = 64;
@@ -6455,6 +6510,9 @@ mod ordered {
         /// A core was created with this gate.
         started: bool,
         reader_dropped: bool,
+        opened: bool,
+        /// The `open` frame's own flush is due.
+        open_flush: bool,
         exit_waited: bool,
         exit_how: Option<&'static str>,
         /// The independent receiving peer: complete frame bodies, the bytes after the last one, its first fault.
@@ -6574,11 +6632,20 @@ mod ordered {
         }
     }
 
+    /// The `open` frame passes outside a row's script and record, so a row's frame 0 is its `run`.
+    fn is_open(frame: &[u8]) -> bool {
+        frame
+            .get(4..)
+            .and_then(|body| serde_json::from_slice::<Value>(body).ok())
+            .is_some_and(|v| v["type"] == "open")
+    }
+
     fn tag(body: &[u8]) -> String {
         let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
         match v["type"].as_str() {
             Some("tool_result") => format!("tool_result:{}", v["call_id"]),
             Some("cancel") => format!("cancel:{}", v["reason"].as_str().unwrap_or("?")),
+            Some("stop") => format!("stop:{}", v["reason"].as_str().unwrap_or("?")),
             Some(t) => t.to_owned(),
             None => "?".to_owned(),
         }
@@ -6596,6 +6663,11 @@ mod ordered {
             buf: &[u8],
         ) -> Poll<io::Result<usize>> {
             self.gate.with(|s| {
+                if is_open(buf) {
+                    s.opened = true;
+                    s.open_flush = true;
+                    return Poll::Ready(Ok(buf.len()));
+                }
                 s.polls += 1;
                 if s.poll_lens.len() < POLL_LENS_CAP {
                     s.poll_lens.push(buf.len());
@@ -6623,6 +6695,9 @@ mod ordered {
 
         fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
             self.gate.with(|s| {
+                if std::mem::take(&mut s.open_flush) {
+                    return Poll::Ready(Ok(()));
+                }
                 s.flush_polls += 1;
                 if s.flush_held {
                     s.flush_waker = Some(cx.waker().clone());
@@ -6678,16 +6753,20 @@ mod ordered {
             |keys: &[&str]| o.len() == keys.len() && keys.iter().all(|k| o.contains_key(*k));
         let sound = match o.get("type").and_then(Value::as_str) {
             Some("run") => {
-                let keys = ["type", "relay_version", "code", "announced"];
+                let keys = ["type", "run", "code", "timeout_seconds"];
                 let base = keys.iter().all(|k| o.contains_key(*k));
                 base && (o.len() == keys.len()
                     || (o.len() == keys.len() + 1 && o.contains_key("input")))
             }
             Some("tool_result") => {
-                exactly(&["type", "call_id", "outcome"]) && o["call_id"].is_u64()
+                exactly(&["type", "run", "call_id", "outcome"]) && o["call_id"].is_u64()
+            }
+            Some("stop") => {
+                exactly(&["type", "reason"])
+                    && matches!(o["reason"].as_str(), Some("shutdown" | "violation"))
             }
             Some("cancel") => {
-                exactly(&["type", "reason"])
+                exactly(&["type", "run", "reason"])
                     && matches!(
                         o["reason"].as_str(),
                         Some("user" | "deadline" | "shutdown" | "violation")
@@ -6746,6 +6825,7 @@ mod ordered {
     }
 
     struct CorePeer {
+        gate: Gate,
         to_gateway: DuplexStream,
         exit: Option<oneshot::Sender<Exit>>,
     }
@@ -6782,6 +6862,7 @@ mod ordered {
             let (exit, exited) = oneshot::channel::<Exit>();
             let (wire, receiving) = mpsc::unbounded_channel();
             tx.try_send(CorePeer {
+                gate: gate.clone(),
                 to_gateway,
                 exit: Some(exit),
             })
@@ -6846,25 +6927,43 @@ mod ordered {
             }
         }
 
+        /// hello, then ready once the `open` frame is in the pipe.
         async fn hello(&mut self) -> Row {
-            self.send(&json!({"type": "hello", "relay_version": 2, "ipc_version": 2}))
-                .await
+            self.send(&json!({"type": "hello", "relay_version": 3, "ipc_version": 2}))
+                .await?;
+            let gate = self.gate.clone();
+            timeout(WAIT, async {
+                while !gate.with(|s| s.opened) {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .map_err(|_| "no open frame")?;
+            self.send(&json!({"type": "ready"})).await
         }
 
         async fn started(&mut self) -> Row {
-            self.send(&json!({"type": "started"})).await
+            self.send(&json!({"type": "started", "run": 0})).await
         }
 
         async fn call(&mut self, id: u64, server: &str, tool: &str, args: Value) -> Row {
             self.send(
-                &json!({"type": "tool_call", "call_id": id, "server_id": server,
+                &json!({"type": "tool_call", "run": 0, "call_id": id, "server_id": server,
                 "tool_id": tool, "arguments": args}),
             )
             .await
         }
 
+        /// The result frame alone: the core still takes runs.
+        async fn result_open(&mut self, execution: Value) -> Row {
+            self.send(&json!({"type": "result", "run": 0, "execution": execution}))
+                .await
+        }
+
+        /// The result frame; the core takes no further run.
         async fn result_raw(&mut self, execution: Value) -> Row {
-            self.send(&json!({"type": "result", "execution": execution}))
+            self.result_open(execution).await?;
+            self.send(&json!({"type": "closing", "reason": "age"}))
                 .await
         }
 
@@ -7463,14 +7562,24 @@ mod ordered {
         Short,
     }
 
-    /// A second increasing-ID call before the first result is fully handed off is a relay violation: no second
-    /// dispatch, the first result finished unchanged when it was partly out (else discarded), and one violation
-    /// cancel behind it.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Second {
+        /// The next call id: a run may have 8 calls open (long-parallel-runs S2).
+        Next,
+        /// A call id that skips one: a violation of the relay order.
+        Skipped,
+    }
+
+    /// A second call before the first result is fully handed off. With the next id it is dispatched at once, and both
+    /// results go out whole and once, the first unchanged. With a skipped id it is a relay violation: no second
+    /// dispatch, the first result finished unchanged when it was partly out (else discarded), and one violation stop
+    /// behind it.
     async fn order_row(
         cfg: &Configuration,
         rev: Rev,
         point: Point,
         first: First,
+        second: Second,
         refs: &Arc<Refs>,
     ) -> Report {
         let gate = Gate::default();
@@ -7495,12 +7604,10 @@ mod ordered {
         let (g, r, refs) = (gate.clone(), rec.clone(), refs.clone());
         let policy = session_row(cfg, rev, recipient, core, |mut w| async move {
             let reference = refs.get(first);
-            if point != Point::Pending {
-                need!(
-                    reference.is_some(),
-                    "premise: no reference result in this cell"
-                );
-            }
+            need!(
+                reference.is_some(),
+                "premise: no reference result in this cell"
+            );
             let full = reference.as_ref().map(|b| 4 + b.len());
             w.ready().await;
             // The collection sweep at serve start comes first (server-scale S5).
@@ -7569,24 +7676,77 @@ mod ordered {
                     );
                 }
             }
-            core.call(1, "synth", "echo", echo_args()).await?;
+            let second_id = if second == Second::Next { 1 } else { 2 };
+            core.call(second_id, "synth", "echo", echo_args()).await?;
             settle().await;
             let tool_calls = usize::from(first == First::Tool);
+            if point == Point::Pending {
+                need!(r.held_id().as_ref() == Some(&id), "the held reply changed");
+            }
+            if second == Second::Next {
+                need!(
+                    r.calls().len() == tool_calls + 1,
+                    "the second call was not dispatched beside the first"
+                );
+                g.release();
+                // Results go out in the order their calls end.
+                let expected: &[&str] = if point == Point::Pending {
+                    eventually("the second result before the held first", WITHIN, || {
+                        g.tags() == (want(&["run", "tool_result:1"]), 0)
+                    })
+                    .await?;
+                    r.release();
+                    &["run", "tool_result:1", "tool_result:0"]
+                } else {
+                    &["run", "tool_result:0", "tool_result:1"]
+                };
+                eventually("both results", WITHIN, || g.tags() == (want(expected), 0)).await?;
+                let (at0, at1) = if point == Point::Pending {
+                    (2, 1)
+                } else {
+                    (1, 2)
+                };
+                need!(g.frame(at0) == reference, "the first result changed");
+                check_result(First::Tool, &g.frame(at1).ok_or("no second result")?)?;
+                need!(
+                    r.cancels().is_empty(),
+                    "a cancellation of an answered request"
+                );
+                sound(&g, &r).await?;
+                core.result(json!([
+                    call_entry(0, "response_received"),
+                    call_entry(1, "response_received")
+                ]))
+                .await?;
+                core.confirm_exit();
+                let answer = w.recv_within(LONG).await.ok_or("no Host answer")?;
+                need!(ok_h(&answer), "the run did not complete");
+                need!(
+                    codemode(&answer)["run"]["calls"]
+                        == json!([
+                            first.entry(&r, "response_received"),
+                            tool_entry(&r, tool_calls, 1, "response_received")
+                        ]),
+                    "the ledger does not match the recipient's record"
+                );
+                return Ok(());
+            }
             need!(
                 r.calls().len() == tool_calls,
                 "a second call was dispatched"
             );
-            if point == Point::Pending {
-                need!(r.held_id().as_ref() == Some(&id), "the held reply changed");
-                if first == First::Tool {
-                    eventually("the owed cancellation", WITHIN, || !r.cancels().is_empty()).await?;
-                    settle().await;
-                    need!(
-                        r.cancels() == [id.clone()],
-                        "the cancellation is not exactly the first request's"
-                    );
-                }
-            } else {
+            if point == Point::Pending && first == First::Tool {
+                // Owed at the violation, not at the core's end.
+                eventually("the owed cancellation", Duration::from_millis(500), || {
+                    !r.cancels().is_empty()
+                })
+                .await?;
+                settle().await;
+                need!(
+                    r.cancels() == [id.clone()],
+                    "the cancellation is not exactly the first request's"
+                );
+            } else if point != Point::Pending {
                 need!(
                     r.cancels().is_empty(),
                     "a cancellation followed an answered request"
@@ -7594,11 +7754,11 @@ mod ordered {
             }
             g.release();
             let expected: &[&str] = match point {
-                Point::Prefix | Point::Short => &["run", "tool_result:0", "cancel:violation"],
-                _ => &["run", "cancel:violation"],
+                Point::Prefix | Point::Short => &["run", "tool_result:0", "stop:violation"],
+                _ => &["run", "stop:violation"],
             };
-            eventually("the violation cancel", WITHIN, || {
-                g.tags().0.last().is_some_and(|t| t == "cancel:violation")
+            eventually("the violation stop", WITHIN, || {
+                g.tags().0.last().is_some_and(|t| t == "stop:violation")
             })
             .await?;
             settle().await;
@@ -7613,10 +7773,17 @@ mod ordered {
                 );
             }
             sound(&g, &r).await?;
-            core.result(json!([
-                call_entry(0, "cancel_requested"),
-                call_entry(1, "not_dispatched")
-            ]))
+            // Only a failed result of a violating core is kept as the run's account.
+            core.result_raw(execution(
+                "failed",
+                Value::Null,
+                json!({"code": "VerificationFailed", "stage": "Running", "message": "m"}),
+                "deferred",
+                json!([
+                    call_entry(0, "cancel_requested"),
+                    call_entry(second_id, "not_dispatched")
+                ]),
+            ))
             .await?;
             core.confirm_exit();
             let answer = w.recv_within(LONG).await.ok_or("no Host answer")?;
@@ -7629,7 +7796,7 @@ mod ordered {
                 *calls
                     == json!([
                         first.entry(&r, "cancel_requested"),
-                        none_entry(1, "not_dispatched")
+                        none_entry(second_id, "not_dispatched")
                     ]),
                 "the ledger does not match the recipient's record"
             );
@@ -7652,9 +7819,9 @@ mod ordered {
 
     /// Premise: a terminal core result with no second call is the run's normal result however much of the first
     /// result is out, and the Gateway's ledger keeps the first call's real downstream state. After the Host answer,
-    /// the held phase checks no progress; the challenge phase then makes the adapter willing and requires zero later
-    /// bytes, frames or cancels and a closed relay input. Expected to fail on the unchanged draft for Prefix and
-    /// ZeroPoll (the detached writer finishes the frame once it can progress).
+    /// the held phase checks no progress; the challenge phase then makes the adapter willing: a started frame is
+    /// finished whole and unchanged (long-parallel-runs S7), one with zero bytes out is dropped, no frame or cancel
+    /// follows, and the relay input closes with the core.
     async fn terminal_row(
         cfg: &Configuration,
         rev: Rev,
@@ -7745,29 +7912,18 @@ mod ordered {
                 "the ledger does not match the recipient's record"
             );
             // Challenge phase, still the measured policy: the adapter becomes willing and flushes may finish.
-            // R6 after a terminal result: the run ends, so nothing more is handed off (zero later bytes, no later
-            // frame, no cancel spliced behind any frame or prefix), the relay input is closed, and the first
-            // result stays what it was when the result arrived. The remainder of an accepted prefix is a
-            // separate observation with its own label.
-            let offset = g.adapter_len();
+            // Frames are whole, so other runs' frames can follow: the remainder of a started one is written, and
+            // nothing else is.
             let held: Vec<Option<Vec<u8>>> = (0..frames.len()).map(|n| g.frame(n)).collect();
+            let (frames, offset): (&[&str], usize) = match term {
+                Term::Prefix => (&["run", "tool_result:0"], g.adapter_len() - partial + full),
+                _ => (frames, g.adapter_len()),
+            };
             g.release();
             settle().await;
-            let now = g.tags();
-            let completed_prefix = matches!(term, Term::Prefix)
-                && now == (want(&["run", "tool_result:0"]), 0)
-                && g.adapter_len() == offset - partial + full;
             need!(
-                !completed_prefix,
-                "the outstanding first-result prefix was completed after the terminal result"
-            );
-            need!(
-                !matches!(term, Term::ZeroPoll) || now != (want(&["run", "tool_result:0"]), 0),
-                "a zero-handoff first result was published after the terminal result"
-            );
-            need!(
-                now == (want(frames), partial) && g.adapter_len() == offset,
-                "a later byte, frame or cancel was handed off after the terminal result"
+                g.tags() == (want(frames), 0) && g.adapter_len() == offset,
+                "the adapter did not get exactly the rest of a started frame after the terminal result"
             );
             eventually(
                 "the relay input was not closed after the terminal result",
@@ -7784,9 +7940,9 @@ mod ordered {
             )
             .await?;
             sound(&g, &r).await?;
-            let settled: Vec<Option<Vec<u8>>> = (0..frames.len()).map(|n| g.frame(n)).collect();
+            let settled: Vec<Option<Vec<u8>>> = (0..held.len()).map(|n| g.frame(n)).collect();
             need!(
-                g.tags() == (want(frames), partial) && g.adapter_len() == offset,
+                g.tags() == (want(frames), 0) && g.adapter_len() == offset,
                 "a byte, frame or cancel was handed off while the input closed"
             );
             need!(
@@ -7806,9 +7962,9 @@ mod ordered {
 
     #[derive(Clone, Copy, Debug)]
     enum Early {
-        /// started and a call before any byte of run is handed off (pre-run).
+        /// started and a call before any byte of run is handed off.
         Zero,
-        /// started and a call after one byte of run is handed off (active, partial).
+        /// started and a call after one byte of run is handed off: the core cannot have read the run.
         Prefix,
         /// started and a call after the whole run is handed off (premise).
         Full,
@@ -7821,8 +7977,10 @@ mod ordered {
             Early::Prefix => gate.push(&[Take::Bytes(1)]),
             Early::Full => gate.open(),
         }
-        let rig = Rig(vec![gate.clone()]);
-        let (core, mut cores) = launch(vec![gate.clone()]);
+        let spare = Gate::default();
+        spare.open();
+        let rig = Rig(vec![gate.clone(), spare.clone()]);
+        let (core, mut cores) = launch(vec![gate.clone(), spare]);
         let (recipient, rec) = recipient(Hold::Nothing);
         let (g, r) = (gate.clone(), rec.clone());
         let policy = session_row(cfg, rev, recipient, core, |mut w| async move {
@@ -7842,21 +8000,21 @@ mod ordered {
                         r.calls().is_empty(),
                         "a call was dispatched before the run was handed off"
                     );
-                    eventually("the core was terminated at once", WITHIN, || {
-                        cores.killed() == 1
-                    })
-                    .await?;
                     g.release();
                     settle().await;
                     need!(
-                        g.adapter_len() == 0 && g.tags() == (Vec::new(), 0),
-                        "run bytes were handed off after the pre-run fault"
+                        g.tags() == (want(&["stop:violation"]), 0),
+                        "run bytes were handed off after the violation"
                     );
+                    core.confirm_exit();
+                    // Nothing of the run was written to the violating core, so it never ran: another core gets it.
+                    let mut other = cores.next().await?;
+                    other.hello().await?;
+                    other.started().await?;
+                    other.result(json!([])).await?;
+                    other.confirm_exit();
                     let answer = w.recv_within(LONG).await.ok_or("no Host answer")?;
-                    need!(
-                        error_code(&answer) == Some("VerificationFailed"),
-                        "the pre-run fault was not VerificationFailed"
-                    );
+                    need!(ok_h(&answer), "the run did not complete on another core");
                 }
                 Early::Prefix => {
                     need!(
@@ -7866,10 +8024,9 @@ mod ordered {
                     g.release();
                     settle().await;
                     need!(
-                        g.tags() == (Vec::new(), 1),
-                        "the remainder of run was handed off after the violation"
+                        g.tags() == (want(&["run", "stop:violation"]), 0),
+                        "the run frame was not finished whole with one stop behind it"
                     );
-                    need!(g.closed(), "the relay input was not closed");
                     core.result(json!([])).await?;
                     core.confirm_exit();
                     let answer = w.recv_within(LONG).await.ok_or("no Host answer")?;
@@ -7898,17 +8055,17 @@ mod ordered {
         Report { policy, cleanup }
     }
 
-    /// A run that ends while its adapter's flush is still pending leaves the writer unsettled; a later start must
-    /// be refused before any core is created, not accumulate another owner.
+    /// A core whose adapter's flush is still pending gets no new run (long-parallel-runs S4 d): it is Ready with free
+    /// places, yet the next run goes to a new core and nothing more is offered to the first.
     async fn lifetime_row(cfg: &Configuration, rev: Rev) -> Report {
         let (first, second) = (Gate::default(), Gate::default());
         first.push(&[Take::All]);
         first.hold_flush(true);
         second.open();
         let rig = Rig(vec![first.clone(), second.clone()]);
-        let (core, mut cores) = launch(vec![first.clone(), second]);
+        let (core, mut cores) = launch(vec![first.clone(), second.clone()]);
         let (recipient, rec) = recipient(Hold::Nothing);
-        let (f, r) = (first.clone(), rec.clone());
+        let (f, s, r) = (first.clone(), second.clone(), rec.clone());
         let policy = session_row(cfg, rev, recipient, core, |mut w| async move {
             w.ready().await;
             // The collection sweep at serve start comes first (server-scale S5).
@@ -7921,24 +8078,35 @@ mod ordered {
             })
             .await?;
             one.started().await?;
-            one.result(json!([])).await?;
-            one.confirm_exit();
+            one.result_open(completed(json!(null), json!([]), json!([])))
+                .await?;
             let answer = w.recv_within(LONG).await.ok_or("no Host answer")?;
             need!(ok_h(&answer), "the first run did not complete");
-            // The first adapter is still inside its flush; the second request must not start another core.
-            let answer = w.call("run_code", json!({"code": "1+1"})).await;
+            // The first adapter is still inside its flush.
+            w.start_call("run_code", json!({"code": "1+1"})).await;
+            let mut two = cores.next().await?;
+            two.hello().await?;
+            eventually("the second run on the new core", WITHIN, || {
+                s.tags() == (want(&["run"]), 0)
+            })
+            .await?;
+            two.result(json!([])).await?;
+            two.confirm_exit();
+            let answer = w.recv_within(LONG).await.ok_or("no Host answer")?;
+            need!(ok_h(&answer), "the second run did not complete");
             need!(
-                cores.starts() == 1,
-                "a core started while the earlier adapter was unsettled"
+                f.tags() == (want(&["run"]), 0) && f.polls() == 1 && f.flushed() == 0,
+                "the unsettled core was offered more than its first run"
             );
             need!(
-                error_code(&answer) == Some("VerificationFailed"),
-                "the refused start was not VerificationFailed"
+                cores.starts() == 2 && cores.killed() == 0,
+                "the cores are not the first and one new one"
             );
             need!(
-                f.rx_fault().is_none() && r.sound(),
+                f.rx_fault().is_none() && s.rx_fault().is_none() && r.sound(),
                 "a peer or the recipient found a fault"
             );
+            one.confirm_exit();
             Ok(())
         })
         .await;
@@ -7996,7 +8164,7 @@ mod ordered {
                 downstream,
                 registration,
                 principal,
-                core: Arc::new(core),
+                core: Arc::new(codemode_gateway::pool::Pool::new(core)),
             };
             let ctl = Arc::new(RunCtl::default());
             before(&ctl);
@@ -8080,13 +8248,15 @@ mod ordered {
         BeforeStart,
         /// A deliberately delayed positive: the first poll stays pending, then the whole run frame arrives.
         Delayed,
-        /// A stop or the preparation deadline with zero bytes of run handed off: the frame is discarded for good.
+        /// A stop or the 60 s wait limit with zero bytes of run handed off: the frame is discarded for good and the
+        /// core lives on.
         Zero(Why),
-        /// A stop after n bytes of run: the remainder is withheld and the input closed.
+        /// A stop after n bytes of run: the frame is finished whole, then one cancel; a core silent from then on is
+        /// left to the backstop.
         Prefix(Stop, usize),
         /// A stop after the whole run frame, flush pending: the flush completes, then one cancel.
         Full(Stop),
-        /// The adapter fails after a prefix: closure and the original backstop.
+        /// The adapter fails after a prefix: closure, and the core's end after its drain.
         Broken,
     }
 
@@ -8126,7 +8296,6 @@ mod ordered {
         case: Case,
         modern: bool,
     ) -> Row {
-        let t0 = d.t0;
         if matches!(case, Case::BeforeStart) {
             let r = d.join(Instant::now() + WITHIN).await?;
             need!(
@@ -8141,7 +8310,10 @@ mod ordered {
         }
         let mut core = cores.next().await?;
         core.hello().await?;
+        // The run frame is offered between these two instants.
+        let ready = Instant::now();
         eventually("run polled", WITHIN, || gate.polls() >= 1).await?;
+        let polled = Instant::now();
         match case {
             Case::BeforeStart => {}
             Case::Delayed => {
@@ -8169,16 +8341,10 @@ mod ordered {
                     Why::User => d.ctl.stop(Stop::User),
                     Why::Shutdown => d.ctl.stop(Stop::Shutdown),
                     Why::Expiry => {
-                        tokio::time::sleep(PREPARATION + Duration::from_secs(1)).await;
+                        sleep_until(d.t0 + WORKER_WAIT + Duration::from_secs(1)).await;
                     }
                 }
                 settle().await;
-                eventually(
-                    "the core was terminated after the pre-run stop",
-                    WITHIN,
-                    || cores.killed() == 1,
-                )
-                .await?;
                 gate.release();
                 settle().await;
                 need!(
@@ -8186,9 +8352,8 @@ mod ordered {
                     "run bytes were handed off after the pre-run stop"
                 );
                 let r = d.join(Instant::now() + WITHIN).await?;
-                // A stop in the pre-run phase ends as the hello-phase stop does; an expiry is a pre-run failure.
                 let code = if matches!(why, Why::Expiry) {
-                    "VerificationFailed"
+                    "Busy"
                 } else {
                     "Cancelled"
                 };
@@ -8196,6 +8361,11 @@ mod ordered {
                     failed_with(&r, code, modern)
                         && r["structuredContent"]["codemode"].get("run").is_none(),
                     "the pre-run stop did not end as its pre-run outcome"
+                );
+                // A run that was never sent leaves its core usable for others.
+                need!(
+                    cores.killed() == 0 && !gate.closed(),
+                    "the core was ended for a run it never had"
                 );
             }
             Case::Prefix(stop, n) => {
@@ -8205,14 +8375,24 @@ mod ordered {
                 .await?;
                 d.ctl.stop(stop);
                 settle().await;
+                need!(
+                    gate.tags() == (Vec::new(), n),
+                    "bytes were handed off by an unwilling adapter"
+                );
                 gate.release();
+                let cancel = cancel_tag(stop);
+                eventually("the whole run and the one cancel", WITHIN, || {
+                    gate.tags() == (want(&["run", cancel]), 0)
+                })
+                .await?;
                 settle().await;
                 need!(
-                    gate.adapter_len() == n && gate.tags() == (Vec::new(), n),
-                    "the remainder of run was handed off after the stop"
+                    gate.tags() == (want(&["run", cancel]), 0),
+                    "a second message followed the one cancel"
                 );
-                need!(gate.closed(), "the relay input was not closed");
-                backstop_row(d, &cores, gate, t0, modern).await?;
+                let bound = (ready + START_BOUND, polled + START_BOUND);
+                let run = backstop_row(d, &cores, gate, bound, modern).await?;
+                need!(run["calls"] == json!([]), "a call in a run that made none");
             }
             Case::Full(stop) => {
                 eventually("run handed off, flush pending", WITHIN, || {
@@ -8264,7 +8444,7 @@ mod ordered {
                 need!(
                     gate.frame(1)
                         .and_then(|f| serde_json::from_slice::<Value>(&f).ok())
-                        == Some(json!({"type": "cancel", "reason": reason})),
+                        == Some(json!({"type": "cancel", "run": 0, "reason": reason})),
                     "the cancel is not the one owed for the stop"
                 );
                 settle().await;
@@ -8281,7 +8461,7 @@ mod ordered {
                     "cancelled",
                     Value::Null,
                     Value::Null,
-                    "verified",
+                    "deferred",
                     json!([]),
                 ))
                 .await?;
@@ -8306,7 +8486,7 @@ mod ordered {
                     gate.adapter_len() == 1 && gate.tags() == (Vec::new(), 1),
                     "bytes followed the failed write"
                 );
-                backstop_row(d, &cores, gate, t0, modern).await?;
+                backstop_row(d, &cores, gate, (ready + DRAIN, polled + DRAIN), modern).await?;
             }
         }
         need!(
@@ -8316,40 +8496,54 @@ mod ordered {
         Ok(())
     }
 
-    /// The run is left to its original backstop (T0 + 26 s): no termination until the instant before it, the
-    /// Gateway has been waiting for the core's exit, and at the bound the run's real result is the active-phase
-    /// CleanupFailed with no run object and the one termination request. A separate outer wait absorbs the tick.
+    /// The tag of the one cancel a stop owes.
+    fn cancel_tag(stop: Stop) -> &'static str {
+        match stop {
+            Stop::User => "cancel:user",
+            Stop::Shutdown => "cancel:shutdown",
+        }
+    }
+
+    /// The core is left silent until its bound, which falls between the two given instants: no termination until the
+    /// instant before it, the Gateway has been waiting for the core's exit, and at the bound the run's real result is
+    /// CleanupFailed with a run object (a Worker may have run it) and the one termination request. A separate outer
+    /// wait absorbs the tick. Returns the run object.
     async fn backstop_row(
         d: &mut Direct,
         cores: &Launched,
         gate: &Gate,
-        t0: Instant,
+        (from, to): (Instant, Instant),
         modern: bool,
-    ) -> Row {
-        sleep_until(t0 + BACKSTOP - Duration::from_millis(1)).await;
+    ) -> Result<Value, &'static str> {
+        sleep_until(from - Duration::from_millis(1)).await;
         need!(
             cores.killed() == 0,
-            "the core was terminated before the original backstop"
+            "the core was terminated before the backstop"
         );
         need!(
             gate.exit_waited(),
             "the Gateway was not waiting for the core's exit"
         );
-        let r = d.join(t0 + BACKSTOP + WITHIN).await?;
+        let r = d.join(to + WITHIN).await?;
+        let now = Instant::now();
         need!(
-            t0.elapsed() == BACKSTOP,
-            "the run did not end at its original backstop"
+            from <= now && now <= to,
+            "the run did not end at its backstop"
         );
+        let run = &r["structuredContent"]["codemode"]["run"];
         need!(
             failed_with(&r, "CleanupFailed", modern)
-                && r["structuredContent"]["codemode"].get("run").is_none(),
+                && run["status"] == "failed"
+                && run["cleanup"] == "unknown",
             "the backstop did not end the run as CleanupFailed"
         );
-        need!(
-            cores.killed() == 1,
-            "the core was not terminated at the backstop"
-        );
-        Ok(())
+        eventually(
+            "the core was not terminated at the backstop",
+            WITHIN,
+            || cores.killed() == 1,
+        )
+        .await?;
+        Ok(run.clone())
     }
 
     // ------------------------------------------------------------- RR2-F7: relay publication and stop cells
@@ -8472,7 +8666,7 @@ mod ordered {
         /// sends limit one past the message cap, not the receive bytes again.
         fn refusal_outcome(self, code: &str) -> Value {
             let limit = (code == "ResourceLimitExceeded").then(
-                || json!({"kind": "downstream_sends", "observed": u64::from(REQUEST_MESSAGES) + 1}),
+                || json!({"kind": "downstream_sends", "observed": u64::from(RUN_MESSAGES) + 1}),
             );
             self.outcome("not_dispatched", code, limit)
         }
@@ -8772,7 +8966,7 @@ mod ordered {
                 serde_json::from_slice(&body).map_err(|_| "the first result is not JSON")?;
             let outcome = &first["outcome"];
             let frame =
-                |outcome: Value| json!({"type": "tool_result", "call_id": 0, "outcome": outcome});
+                |outcome: Value| json!({"type": "tool_result", "run": 0, "call_id": 0, "outcome": outcome});
             match replacement {
                 Some(code) => {
                     let limit = (code == "ResourceLimitExceeded").then_some(observed);
@@ -8800,8 +8994,10 @@ mod ordered {
                     }
                 }
             }
+            // A tools change is collected again beside the run (long-parallel-runs S4), in a list no run is charged.
+            let relisted = u64::from(route.discovery() && cause.changed());
             need!(
-                (route.recipient(&s) - base) as u64 == first_sends,
+                (route.recipient(&s) - base) as u64 == first_sends + relisted,
                 "something was sent after the first result was held"
             );
             need!(
@@ -8857,11 +9053,11 @@ mod ordered {
                     route.refusal_outcome(code)
                 };
                 need!(
-                    second == json!({"type": "tool_result", "call_id": 1, "outcome": refused}),
+                    second == json!({"type": "tool_result", "run": 0, "call_id": 1, "outcome": refused}),
                     "the second call in the same run was not refused exactly on its lost scope"
                 );
                 need!(
-                    (route.recipient(&s) - base) as u64 == first_sends,
+                    (route.recipient(&s) - base) as u64 == first_sends + relisted,
                     "something was sent after the scope lost its authority"
                 );
             }
@@ -8880,7 +9076,7 @@ mod ordered {
             need!(ok_h(&answer), "the run did not complete");
             let run = &codemode(&answer)["run"];
             need!(
-                run["status"] == "completed" && run["cleanup"] == "verified",
+                run["status"] == "completed" && run["cleanup"] == "deferred",
                 "the outer run's status or cleanup changed"
             );
             let ledger_first = route.entry(
@@ -8928,7 +9124,7 @@ mod ordered {
             let outcome3 = &third["outcome"];
             let usable = cause.fresh_usable();
             let fresh_frame =
-                |outcome: Value| json!({"type": "tool_result", "call_id": 0, "outcome": outcome});
+                |outcome: Value| json!({"type": "tool_result", "run": 0, "call_id": 0, "outcome": outcome});
             if usable {
                 if cause.prior_failure() {
                     // The peer still answers as it did: the same exact failure, on its own call and receipt.
@@ -8991,7 +9187,7 @@ mod ordered {
             need!(ok_h(&answer2), "the fresh run did not complete");
             let run2 = &codemode(&answer2)["run"];
             need!(
-                run2["status"] == "completed" && run2["cleanup"] == "verified",
+                run2["status"] == "completed" && run2["cleanup"] == "deferred",
                 "the fresh run's status or cleanup changed"
             );
             need!(
@@ -9003,6 +9199,27 @@ mod ordered {
         .await;
         let cleanup = settle_row(&rig, None).await;
         Report { policy, cleanup }
+    }
+
+    /// A partly written first result is finished whole, a plain success still, with only `last` behind it.
+    async fn finished_result(gate: &Gate, route: RRoute, last: &str) -> Row {
+        let expected = want(&["run", "tool_result:0", last]);
+        eventually(
+            "the whole result and the one frame after it",
+            WITHIN,
+            || gate.tags() == (expected.clone(), 0),
+        )
+        .await?;
+        settle().await;
+        need!(
+            gate.tags() == (expected, 0),
+            "a second message followed the stop"
+        );
+        let body = gate.frame(1).ok_or("the first result is missing")?;
+        let frame: Value =
+            serde_json::from_slice(&body).map_err(|_| "the first result is not JSON")?;
+        need!(route.plain(&frame["outcome"]), "the first result changed");
+        Ok(())
     }
 
     /// The core ends the stopped run with its cancelled result, and the Gateway's own ledger still has the first
@@ -9017,7 +9234,7 @@ mod ordered {
             "cancelled",
             Value::Null,
             Value::Null,
-            "verified",
+            "deferred",
             json!([call_entry(0, "response_received")]),
         ))
         .await?;
@@ -9048,9 +9265,10 @@ mod ordered {
 
     /// One run stopped directly through its RunCtl (user or shutdown; no Host session, guard or Host event is
     /// involved: the Host-dispatched stops are [`host_stop_row`]) while its first result is held at the adapter as the
-    /// phase says: at zero bytes the result is discarded and the one cancel follows; after a prefix the remainder is
-    /// withheld and the relay input closed; once whole the pending flush completes and then the one cancel follows.
-    /// Never a second result, never a downstream send.
+    /// phase says: at zero bytes the result is discarded and the one cancel follows; after a prefix the
+    /// remainder is written whole, then the one cancel, and a core silent from then on is left to the backstop; once
+    /// whole the pending flush completes and then the one cancel follows. Never a second result, never a downstream
+    /// send.
     async fn stop_row(cfg: &Configuration, case: StopCase) -> Report {
         let StopCase {
             modern,
@@ -9093,13 +9311,7 @@ mod ordered {
             stop,
             ..
         } = case;
-        let t0 = d.t0;
-        let reason = if stop == Stop::User {
-            "user"
-        } else {
-            "shutdown"
-        };
-        let cancel = format!("cancel:{reason}");
+        let cancel = cancel_tag(stop);
         let mut core = cores.next().await?;
         core.hello().await?;
         eventually("run received and flushed", WITHIN, || {
@@ -9121,27 +9333,34 @@ mod ordered {
                 settle().await;
                 gate.release();
                 eventually("the one cancel and no result", WITHIN, || {
-                    gate.tags() == (want(&["run", cancel.as_str()]), 0)
+                    gate.tags() == (want(&["run", cancel]), 0)
                 })
                 .await?;
                 settle().await;
                 need!(
-                    gate.tags() == (want(&["run", cancel.as_str()]), 0),
+                    gate.tags() == (want(&["run", cancel]), 0),
                     "a frame followed the cancel"
                 );
                 finish_cancelled(d, &mut core, route, modern).await?;
             }
             Phase::First | Phase::AllButLast => {
+                let at = Instant::now();
                 d.ctl.stop(stop);
-                settle().await;
-                gate.release();
                 settle().await;
                 need!(
                     gate.adapter_len() == offset && gate.tags() == (want(&["run"]), partial),
-                    "the remainder or a cancel was handed off after the stop"
+                    "bytes were handed off by an unwilling adapter"
                 );
-                need!(gate.closed(), "the relay input was not closed");
-                backstop_row(d, &cores, gate, t0, modern).await?;
+                gate.release();
+                finished_result(gate, route, cancel).await?;
+                let bound = at + START_BOUND;
+                let run = backstop_row(d, &cores, gate, (bound, bound), modern).await?;
+                let kept = route.kept("response_received");
+                need!(
+                    run["calls"]
+                        == json!([route.entry(0, kept.unwrap_or("outcome_unknown"), 1, kept)]),
+                    "the Gateway's ledger lost the first call's receipt"
+                );
             }
             Phase::Full => {
                 let flush_polls = gate.flush_polls();
@@ -9159,12 +9378,12 @@ mod ordered {
                 );
                 gate.hold_flush(false);
                 eventually("the one cancel after the flush", WITHIN, || {
-                    gate.tags() == (want(&["run", "tool_result:0", cancel.as_str()]), 0)
+                    gate.tags() == (want(&["run", "tool_result:0", cancel]), 0)
                 })
                 .await?;
                 settle().await;
                 need!(
-                    gate.tags() == (want(&["run", "tool_result:0", cancel.as_str()]), 0),
+                    gate.tags() == (want(&["run", "tool_result:0", cancel]), 0),
                     "a second message followed the one cancel"
                 );
                 finish_cancelled(d, &mut core, route, modern).await?;
@@ -9213,7 +9432,7 @@ mod ordered {
             "cancelled",
             Value::Null,
             Value::Null,
-            "verified",
+            "deferred",
             json!([call_entry(0, "response_received")]),
         ))
         .await?;
@@ -9222,9 +9441,10 @@ mod ordered {
     }
 
     /// One real session whose run is stopped by a Host event while its first result is held at the core adapter as
-    /// the phase says: zero bytes: the result is discarded and the one cancel follows; a prefix: the remainder is
-    /// withheld, the relay input closed and the run left to its original backstop; whole with its flush pending: the
-    /// flush completes and then the one cancel follows. Never a second result, never a downstream send, and the
+    /// the phase says: zero bytes: the result is discarded and the one last frame follows (a cancel for the Host's
+    /// cancellation, the core's stop for the session's end, long-parallel-runs S6); a prefix: the remainder is written
+    /// whole before it and the silent core is terminated at its bound; whole with its flush pending: the flush
+    /// completes and then that frame follows. Never a second result, never a downstream send, and the
     /// Host sees no response of the cancelled run.
     async fn host_stop_row(cfg: &Configuration, case: HostStopCase) -> Report {
         let HostStopCase {
@@ -9274,17 +9494,14 @@ mod ordered {
             event,
             ..
         } = case;
-        let reason = if event == HostStop::Cancel {
-            "user"
-        } else {
-            "shutdown"
+        let last = match event {
+            HostStop::Cancel => "cancel:user",
+            HostStop::End => "stop:shutdown",
         };
-        let cancel = format!("cancel:{reason}");
         w.ready().await;
         // The collection step's list (server-scale S5) is no receipt of the run's.
         settled().await;
         let base = route.recipient(seen);
-        let t0 = Instant::now();
         let run_id = w.start_call("run_code", json!({"code": "1+1"})).await;
         let mut core = cores.next().await?;
         core.hello().await?;
@@ -9305,6 +9522,7 @@ mod ordered {
         let offset = gate.adapter_len();
         let partial = gate.tags().1;
         let flush_polls = gate.flush_polls();
+        let before = Instant::now();
         // The Host's event, observed at the guard before anything is released: the dispatcher takes Host lines in
         // order and its channel holds one, so once the guard read past the second sentinel the cancel was handled;
         // the end is observed as the guard's writer dropping the Host output.
@@ -9337,41 +9555,45 @@ mod ordered {
             Phase::Zero => {
                 settle().await;
                 gate.release();
-                eventually("the one cancel and no result", WITHIN, || {
-                    gate.tags() == (want(&["run", cancel.as_str()]), 0)
+                eventually("the one last frame and no result", WITHIN, || {
+                    gate.tags() == (want(&["run", last]), 0)
                 })
                 .await?;
                 settle().await;
                 need!(
-                    gate.tags() == (want(&["run", cancel.as_str()]), 0),
-                    "a frame followed the cancel"
+                    gate.tags() == (want(&["run", last]), 0),
+                    "a frame followed the last one"
                 );
                 core_cancelled(&mut core).await?;
             }
             Phase::First | Phase::AllButLast => {
-                settle().await;
-                gate.release();
+                let accepted = Instant::now();
                 settle().await;
                 need!(
                     gate.adapter_len() == offset && gate.tags() == (want(&["run"]), partial),
-                    "the remainder or a cancel was handed off after the stop"
+                    "bytes were handed off by an unwilling adapter"
                 );
-                need!(gate.closed(), "the relay input was not closed");
-                sleep_until(t0 + BACKSTOP - Duration::from_millis(1)).await;
-                need!(
-                    cores.killed() == 0,
-                    "the core was terminated before the original backstop"
-                );
+                gate.release();
+                finished_result(gate, route, last).await?;
                 need!(
                     gate.exit_waited(),
                     "the Gateway was not waiting for the core's exit"
                 );
-                eventually(
-                    "the core was not terminated at the original backstop",
-                    WITHIN,
-                    || cores.killed() == 1,
-                )
-                .await?;
+                // Interim until G4: a session's end gives a silent core DRAIN, not yet the bound of S6.
+                let bound = match event {
+                    HostStop::Cancel => START_BOUND,
+                    HostStop::End => DRAIN,
+                };
+                sleep_until(before + bound - Duration::from_millis(1)).await;
+                need!(
+                    cores.killed() == 0,
+                    "the core was terminated before its bound"
+                );
+                sleep_until(accepted + bound + Duration::from_millis(1)).await;
+                need!(
+                    cores.killed() == 1,
+                    "the core was not terminated at its bound"
+                );
             }
             Phase::Full => {
                 eventually(
@@ -9386,14 +9608,14 @@ mod ordered {
                     "a frame was handed off before the pending flush completed"
                 );
                 gate.hold_flush(false);
-                eventually("the one cancel after the flush", WITHIN, || {
-                    gate.tags() == (want(&["run", "tool_result:0", cancel.as_str()]), 0)
+                eventually("the one last frame after the flush", WITHIN, || {
+                    gate.tags() == (want(&["run", "tool_result:0", last]), 0)
                 })
                 .await?;
                 settle().await;
                 need!(
-                    gate.tags() == (want(&["run", "tool_result:0", cancel.as_str()]), 0),
-                    "a second message followed the one cancel"
+                    gate.tags() == (want(&["run", "tool_result:0", last]), 0),
+                    "a second message followed the last one"
                 );
                 core_cancelled(&mut core).await?;
             }
@@ -9599,9 +9821,9 @@ mod ordered {
 
     /// Every row for both Host revisions; the labels of what did not hold. A row's policy failure and its cleanup
     /// failure are reported apart, and an unobserved cleanup stops the aggregate. The rows of a completed aggregate:
-    /// per Host revision (2 legit + 10 second-call + 6 terminal + 3 early + 1 unsettled) x 2 = 44, plus 11 Direct
+    /// per Host revision (2 legit + 20 second-call + 6 terminal + 3 early + 1 unsettled) x 2 = 64, plus 11 Direct
     /// cases x 2 = 22.
-    const ROWS: u32 = 66;
+    const ROWS: u32 = 86;
 
     pub async fn all() -> Vec<String> {
         let t = Root::new("order");
@@ -9644,8 +9866,13 @@ mod ordered {
                         Point::Short,
                         Point::Pending,
                     ] {
-                        let label = format!("{tag} second-call {point:?} {first:?}");
-                        record!(label, order_row(cfg, rev, point, first, &refs).await);
+                        for second in [Second::Next, Second::Skipped] {
+                            let label = format!("{tag} second-call {second:?} {point:?} {first:?}");
+                            record!(
+                                label,
+                                order_row(cfg, rev, point, first, second, &refs).await
+                            );
+                        }
                     }
                 }
                 // The whole terminal matrix: three result positions for each kind of first call.
