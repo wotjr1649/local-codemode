@@ -152,9 +152,9 @@ impl Session {
     /// The next line from the Gateway, as text.
     pub async fn recv_line(&mut self) -> String {
         let mut line = String::new();
-        timeout(Duration::from_secs(15), self.from.read_line(&mut line))
+        timeout(Duration::from_secs(45), self.from.read_line(&mut line))
             .await
-            .expect("a Gateway line within 15 s")
+            .expect("a Gateway line within 45 s")
             .unwrap();
         line
     }

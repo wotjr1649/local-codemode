@@ -43,10 +43,10 @@ pub const MAX_FRAME: usize = 1024 * 1024 + 64 * 1024;
 pub const MAX_RUN_FRAME: usize = 1024 * 1024 + 576 * 1024;
 pub const MAX_TOTAL: u64 = 3 * 1024 * 1024;
 /// R8: preparation from T0 (`cancel{deadline}` when no `started`), execution from `started` and the backstop
-/// (10 + 20 + 5 + 5 + 1 s).
-pub const PREPARATION: Duration = Duration::from_secs(10);
+/// (32 + 20 + 5 + 5 + 1 s).
+pub const PREPARATION: Duration = Duration::from_secs(32);
 pub const EXECUTION: Duration = Duration::from_secs(20);
-pub const BACKSTOP: Duration = Duration::from_secs(41);
+pub const BACKSTOP: Duration = Duration::from_secs(63);
 /// §11.8: a session end before any run byte (terminate the core, then the §10.6 shutdown) is bounded at 5 s from its
 /// accepted event, the whole shutdown included (the core, synth, the final record, the final flush). The active run's
 /// backstop is not borrowed for it. The same five seconds are the most the cleanup after an active run may take.
@@ -8171,8 +8171,8 @@ mod relay_order {
             (false, secs(10), secs(3) + PRERUN_END),
             (true, secs(10), secs(10) + PRERUN_END),
             (true, secs(1), secs(3) + PRERUN_END),
-            (true, secs(41), BACKSTOP + PRERUN_END),
-            (true, secs(45), BACKSTOP + PRERUN_END),
+            (true, secs(63), BACKSTOP + PRERUN_END),
+            (true, secs(67), BACKSTOP + PRERUN_END),
         ] {
             let label = format!("handed={handed} finished={finished:?}");
             let (launch, _fake) = fake_core(false);

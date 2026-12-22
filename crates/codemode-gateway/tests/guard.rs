@@ -455,7 +455,7 @@ async fn host_incomplete_line_ends_after_two_seconds() {
 }
 
 /// S2: a line completing 1.9 s after its first byte is accepted; the same line at 2.1 s is not (paused clock). The
-/// worst case from the first byte stays within Codex's 60 s default, from the exported constants only.
+/// worst case from the first byte stays within the plugin entry's tool time limit, from the exported constants only.
 #[tokio::test(start_paused = true)]
 async fn host_line_receipt_boundary_and_worst_case() {
     let mut line = serde_json::to_vec(&call(1)).unwrap();
@@ -474,9 +474,9 @@ async fn host_line_receipt_boundary_and_worst_case() {
     assert_eq!(end_of(&h).await, SessionEnd::Framing(Violation::Incomplete));
 
     let worst = |work: Duration| HOST_LINE_DEADLINE + WAIT_LIMIT + work + WRITE_DEADLINE;
-    assert_eq!(worst(BACKSTOP), Duration::from_secs(53));
+    assert_eq!(worst(BACKSTOP), Duration::from_secs(75));
     assert_eq!(worst(DEADLINE), Duration::from_secs(52));
-    assert!(worst(BACKSTOP) <= Duration::from_secs(60));
+    assert!(worst(BACKSTOP) <= Duration::from_secs(3720));
 }
 
 /// S2: `first_line` reads the first Host line under the guard's limits. A completed line is replayed with the rest of the
@@ -538,7 +538,7 @@ async fn first_line_reads_and_replays_the_stream() {
 
 /// S2, connected: `first_line` feeds a real `HostGuard`. A line completing 1.9 s after its first byte is accepted; at
 /// 2.1 s the session ends as a terminal framing refusal at 2 s, and bytes that arrive later recover nothing. The worst
-/// case from the first byte through this path stays 53 s (`run_code`) and 52 s (direct), from the exported constants.
+/// case from the first byte through this path stays 75 s (`run_code`) and 52 s (direct), from the exported constants.
 #[tokio::test(start_paused = true)]
 async fn first_line_into_the_guard_keeps_the_two_second_receipt() {
     let mut line = serde_json::to_vec(&call(1)).unwrap();
@@ -593,7 +593,7 @@ async fn first_line_into_the_guard_keeps_the_two_second_receipt() {
     );
 
     let worst = |work: Duration| HOST_LINE_DEADLINE + WAIT_LIMIT + work + WRITE_DEADLINE;
-    assert_eq!(worst(BACKSTOP), Duration::from_secs(53));
+    assert_eq!(worst(BACKSTOP), Duration::from_secs(75));
     assert_eq!(worst(DEADLINE), Duration::from_secs(52));
 }
 
