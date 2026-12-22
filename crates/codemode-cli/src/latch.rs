@@ -10,7 +10,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// 주 잠금 이름. 다른 잠금은 모두 이 이름으로 시작한다.
 pub const LATCH: &str = "cleanup-uncertain";
@@ -20,6 +21,16 @@ pub const SAMPLE_PREFIX: &str = "cleanup-uncertain.lf-";
 /// The relay core's run lock (m2-run-code spec R10): `cleanup-uncertain.relay-<RUN_ID>`, written before spawn and
 /// deleted only by its own core after a verified cleanup, otherwise only by the owner.
 pub const RELAY_PREFIX: &str = "cleanup-uncertain.relay-";
+
+/// The second file of a run lock, `processes.<RUN_ID>`: one line per process the core created. Its name is not a lock
+/// name, so an older version ignores it and reads the lock as before.
+pub const PROCESSES_PREFIX: &str = "processes.";
+
+/// How long a start looks again while a recorded process of an ended core still runs.
+pub const RUNNING_WAIT: Duration = Duration::from_secs(5);
+
+/// The image names of the processes a run records; another name under a recorded process ID is a reused ID.
+const OWN_IMAGES: [&str; 2] = ["codemode.exe", "codemode-worker.exe"];
 
 /// reparse point 자체를 연다(따라가지 않는다).
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
@@ -70,17 +81,23 @@ fn relay_run_id(name: &str) -> Option<&str> {
     prefix.eq_ignore_ascii_case(RELAY_PREFIX).then_some(rest)
 }
 
-/// The names that block admission and the ended relay locks to release (K7, K8).
+/// The judgement over the lock names (K7, K8; long-parallel-runs S9).
 #[derive(Debug, Default, Eq, PartialEq)]
 pub struct Admission {
     pub blocking: Vec<String>,
+    /// Locks of an ended core with a recorded process that still runs: they block, and a start looks again.
+    pub running: Vec<String>,
+    /// Locks of an older version to remove: the core has ended and the run directory is absent.
     pub release: Vec<String>,
+    /// Locks whose core and every recorded process have ended: clean the run, then remove the lock and its second file.
+    pub ended: Vec<String>,
 }
 
-/// Admission over the lock names (K7, K8). Every `cleanup-uncertain*` name blocks except a relay run lock: one whose
-/// owner is live does not block; one whose owner is ended and whose run directory is absent (`dir_exists(run_id)` is
-/// `Ok(false)`) is to be released and does not block; any other (an unproven owner, an ended owner with its directory
-/// present or not examinable) blocks. An unreadable store blocks. Reading never deletes anything.
+/// Admission over the lock names. No new run while a process of an ended core's run may live: every
+/// `cleanup-uncertain*` name blocks except a relay run lock whose core is live (it supervises its Worker), one whose
+/// core and recorded processes have ended, and one without the second file whose core has ended and whose run directory
+/// is absent (`dir_exists(run_id)` is `Ok(false)`). An unproven identity and an unreadable store block. Reading never
+/// deletes anything.
 pub fn admission(
     store: &impl Store,
     lookup: impl Fn(u32) -> io::Result<Option<u64>>,
@@ -92,28 +109,99 @@ pub fn admission(
             out.blocking.push(name);
             continue;
         };
-        let state = store.read(&name).map_or(OwnerState::Unproven, |text| {
-            relay_owner_state(run_id, &text, &lookup)
-        });
-        match state {
+        // Another session judges the same locks at once: one that is gone by now was removed, not left.
+        let text = match store.read(&name) {
+            Ok(text) => text,
+            Err(_) if gone(store, &name) => continue,
+            Err(_) => {
+                out.blocking.push(name);
+                continue;
+            }
+        };
+        match relay_owner_state(run_id, &text, &lookup) {
             OwnerState::Live => {}
-            OwnerState::Ended if matches!(dir_exists(run_id), Ok(false)) => out.release.push(name),
-            OwnerState::Ended | OwnerState::Unproven => out.blocking.push(name),
+            OwnerState::Unproven => out.blocking.push(name),
+            OwnerState::Ended => match store.read(&processes_name(run_id)) {
+                Ok(records) => match recorded_state(&records, &lookup) {
+                    OwnerState::Ended => out.ended.push(name),
+                    OwnerState::Live => out.running.push(name),
+                    OwnerState::Unproven => out.blocking.push(name),
+                },
+                Err(_) if gone(store, &name) => {}
+                Err(e)
+                    if e.kind() == io::ErrorKind::NotFound
+                        && matches!(dir_exists(run_id), Ok(false)) =>
+                {
+                    out.release.push(name);
+                }
+                Err(_) => out.blocking.push(name),
+            },
         }
     }
     out
 }
 
-/// The start-of-run decision of `relay` and `run-code` (K7): the orphan cleanup runs once first, then admission over
-/// the store, then the ended locks without a run directory are removed. A failed cleanup refuses nothing by itself and
-/// releases nothing: the directories are then not examinable, so an ended lock stays blocking. A lock whose removal
-/// fails stays and blocks until the next start. None when nothing blocks.
+fn gone(store: &impl Store, name: &str) -> bool {
+    store
+        .names()
+        .is_ok_and(|names| !names.iter().any(|n| n == name))
+}
+
+/// The state of the recorded processes: Live when one still runs, Unproven when the file or a lookup cannot be read.
+/// An unfinished last line only means that the process was not recorded, so nothing was sent to it.
+fn recorded_state(text: &str, lookup: impl Fn(u32) -> io::Result<Option<u64>>) -> OwnerState {
+    let mut state = OwnerState::Ended;
+    for line in text
+        .split_inclusive('\n')
+        .filter_map(|l| l.strip_suffix('\n'))
+    {
+        let fields: Vec<&str> = line.split('\t').collect();
+        let ["launcher" | "worker", pid, created] = fields.as_slice() else {
+            return OwnerState::Unproven;
+        };
+        let (Ok(pid), Ok(created)) = (pid.parse::<u32>(), created.parse::<u64>()) else {
+            return OwnerState::Unproven;
+        };
+        match lookup(pid) {
+            Ok(Some(running)) if running == created => state = OwnerState::Live,
+            Ok(_) => {}
+            Err(_) => return OwnerState::Unproven,
+        }
+    }
+    state
+}
+
+/// Why a start is refused.
+#[derive(Debug, Eq, PartialEq)]
+pub enum Refusal {
+    Latched(Vec<String>),
+    /// Only processes of ended cores are in the way; the next start looks again.
+    StillRunning(Vec<String>),
+}
+
+impl Refusal {
+    pub fn message(&self) -> &'static str {
+        match self {
+            Self::Latched(_) => "cleanup latch present",
+            Self::StillRunning(_) => "a process of an earlier run still runs",
+        }
+    }
+}
+
+/// The judgement of a Worker start and of each Start (K7, S9): the orphan cleanup runs once, then admission over the
+/// store; the run of an ended lock is cleaned by `clean_ended` and the lock removed, then its second file. While only
+/// recorded processes are in the way it looks again until `wait` has passed or a stop is requested. A failed cleanup
+/// releases no lock of an older version: its directories are then not examinable. A lock whose removal fails stays and
+/// blocks until the next start. None when nothing blocks.
 pub fn admit_after_cleanup<S: Store>(
     store: &mut S,
     cleanup: impl FnOnce() -> io::Result<Vec<String>>,
     lookup: impl Fn(u32) -> io::Result<Option<u64>>,
     dir_exists: impl Fn(&str) -> io::Result<bool>,
-) -> Option<Vec<String>> {
+    clean_ended: impl Fn(&str),
+    wait: Duration,
+    stopped: impl Fn() -> bool,
+) -> Option<Refusal> {
     let cleaned = cleanup().is_ok();
     let exists = |run_id: &str| {
         if cleaned {
@@ -122,16 +210,48 @@ pub fn admit_after_cleanup<S: Store>(
             Err(io::Error::other("run directories not examinable"))
         }
     };
-    let Admission {
-        mut blocking,
-        release,
-    } = admission(&*store, lookup, exists);
-    for name in release {
-        if store.remove(&name).is_err() {
-            blocking.push(name);
+    let started = Instant::now();
+    loop {
+        let Admission {
+            mut blocking,
+            running,
+            release,
+            ended,
+        } = admission(&*store, &lookup, exists);
+        for name in ended {
+            let Some(run_id) = relay_run_id(&name) else {
+                continue;
+            };
+            clean_ended(run_id);
+            if remove_lock(store, &name) {
+                // A left second file blocks nothing.
+                let _ = store.remove(&processes_name(run_id));
+            } else {
+                blocking.push(name);
+            }
         }
+        for name in release {
+            if !remove_lock(store, &name) {
+                blocking.push(name);
+            }
+        }
+        if !blocking.is_empty() {
+            blocking.extend(running);
+            return Some(Refusal::Latched(blocking));
+        }
+        if running.is_empty() {
+            return None;
+        }
+        if started.elapsed() >= wait || stopped() {
+            return Some(Refusal::StillRunning(running));
+        }
+        thread::sleep(Duration::from_millis(100));
     }
-    (!blocking.is_empty()).then_some(blocking)
+}
+
+/// Removes a lock; one that another judge removed first counts as removed.
+fn remove_lock(store: &mut impl Store, name: &str) -> bool {
+    store.remove(name).is_ok() || gone(store, name)
 }
 
 /// `doctor`: the blocking names now, by the same rule and read only (K9). None when nothing blocks.
@@ -139,27 +259,72 @@ pub fn blocking() -> Option<Vec<String>> {
     match Dir::runs() {
         Err(e) => Some(vec![format!("unreadable:{:?}", e.kind())]),
         Ok(dir) => {
-            let found = admission(&dir, running_since, |id| dir.run_dir_exists(id)).blocking;
-            (!found.is_empty()).then_some(found)
+            let found = admission(&dir, running_since, |id| dir.run_dir_exists(id));
+            let mut names = found.blocking;
+            names.extend(found.running);
+            (!names.is_empty()).then_some(names)
         }
     }
 }
 
 /// The start of `relay` and `run-code` on the real store (K7); see [`admit_after_cleanup`].
-pub fn at_start(cleanup: impl FnOnce() -> io::Result<Vec<String>>) -> Option<Vec<String>> {
+pub fn at_start(cleanup: impl FnOnce() -> io::Result<Vec<String>>) -> Option<Refusal> {
     match Dir::runs() {
-        Err(e) => Some(vec![format!("unreadable:{:?}", e.kind())]),
-        Ok(mut dir) => {
-            let probe = Dir(dir.0.clone());
-            admit_after_cleanup(&mut dir, cleanup, running_since, |id| {
-                probe.run_dir_exists(id)
-            })
-        }
+        Err(e) => Some(Refusal::Latched(vec![format!("unreadable:{:?}", e.kind())])),
+        Ok(mut dir) => judge(&mut dir, cleanup, RUNNING_WAIT),
     }
 }
 
-/// The creation time of the running process with pid; None when none runs.
+/// [`admit_after_cleanup`] with the facts of this machine.
+pub fn judge(
+    dir: &mut Dir,
+    cleanup: impl FnOnce() -> io::Result<Vec<String>>,
+    wait: Duration,
+) -> Option<Refusal> {
+    use codemode_sandbox::windows::{clean_ended_run, control};
+    let probe = dir.clone();
+    admit_after_cleanup(
+        dir,
+        cleanup,
+        running_since,
+        |id| probe.run_dir_exists(id),
+        // A directory that cannot be removed stays for `doctor` to count.
+        |id| {
+            if let Ok(id) = RunId::parse(id) {
+                let _ = clean_ended_run(&id);
+            }
+        },
+        wait,
+        control::stop_requested,
+    )
+}
+
+/// The creation time of the running process with pid; None when none of ours runs under that ID.
 pub fn running_since(pid: u32) -> io::Result<Option<u64>> {
+    unless_foreign(
+        pid,
+        opened_since,
+        codemode_sandbox::windows::process_image_name,
+    )
+}
+
+/// A reused process ID can belong to a process this user may not open. The process list still names its image, and an
+/// image that is not ours means the recorded process has ended.
+fn unless_foreign(
+    pid: u32,
+    open: impl FnOnce(u32) -> io::Result<Option<u64>>,
+    image: impl FnOnce(u32) -> io::Result<Option<String>>,
+) -> io::Result<Option<u64>> {
+    match open(pid) {
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => match image(pid)? {
+            Some(name) if !OWN_IMAGES.iter().any(|own| own.eq_ignore_ascii_case(&name)) => Ok(None),
+            _ => Err(e),
+        },
+        other => other,
+    }
+}
+
+fn opened_since(pid: u32) -> io::Result<Option<u64>> {
     use codemode_sandbox::windows::{observe_process, process_state};
     let Some(process) = observe_process(pid)? else {
         return Ok(None);
@@ -168,6 +333,24 @@ pub fn running_since(pid: u32) -> io::Result<Option<u64>> {
         (created, None) => Some(created),
         (_, Some(_)) => None,
     })
+}
+
+pub fn processes_name(run_id: &str) -> String {
+    format!("{PROCESSES_PREFIX}{run_id}")
+}
+
+/// Adds one created process to the second file of this run's lock; `Dir` syncs it before this returns.
+pub fn record_process(
+    store: &mut impl Store,
+    run_id: &str,
+    role: &str,
+    pid: u32,
+    created: u64,
+) -> io::Result<()> {
+    store.append(
+        &processes_name(run_id),
+        &format!("{role}\t{pid}\t{created}\n"),
+    )
 }
 
 pub fn run_lock_name(run_id: &str) -> String {
@@ -292,6 +475,7 @@ pub fn fold(
 }
 
 /// The `<state root>/runs` directory store.
+#[derive(Clone)]
 pub struct Dir(PathBuf);
 
 impl Dir {
@@ -374,7 +558,7 @@ pub mod tests {
     use std::collections::BTreeMap;
 
     /// 메모리 안 저장소. dirs는 같은 이름의 디렉터리(쓰기 실패), fail은 모든 쓰기 실패, events는 쓰기·지우기 순서다.
-    #[derive(Default)]
+    #[derive(Clone, Default)]
     pub struct Mem {
         pub files: BTreeMap<String, String>,
         pub dirs: Vec<String>,
@@ -417,6 +601,327 @@ pub mod tests {
     }
 
     const RUN: &str = "0123456789abcdef0123456789abcdef";
+
+    const CORE: (u32, u64) = (10, 100);
+    const LAUNCHER: (u32, u64) = (20, 200);
+    const WORKER: (u32, u64) = (30, 300);
+    const RECORDS: &str = "launcher\t20\t200\nworker\t30\t300\n";
+
+    /// The run lock of RUN written by CORE, with the second file when records is Some.
+    fn planted(records: Option<&str>) -> Mem {
+        let mut mem = Mem::default();
+        if let Some(records) = records {
+            mem.files.insert(processes_name(RUN), records.to_owned());
+        }
+        write_run_lock(&mut mem, RUN, CORE.0, CORE.1).unwrap();
+        mem.events.clear();
+        mem
+    }
+
+    fn running(alive: &[(u32, u64)]) -> impl Fn(u32) -> io::Result<Option<u64>> + use<'_> {
+        move |pid| Ok(alive.iter().find(|p| p.0 == pid).map(|p| p.1))
+    }
+
+    /// One judgement with no wait; the run directory of RUN is present when dir is true.
+    fn judged<S: Store>(
+        store: &mut S,
+        lookup: impl Fn(u32) -> io::Result<Option<u64>>,
+        dir: bool,
+    ) -> Option<Refusal> {
+        admit_after_cleanup(
+            store,
+            || Ok(Vec::new()),
+            lookup,
+            |_| Ok(dir),
+            |_| {},
+            Duration::ZERO,
+            || false,
+        )
+    }
+
+    fn lock_only() -> Refusal {
+        Refusal::Latched(vec![run_lock_name(RUN)])
+    }
+
+    /// S9 row 1: a live core supervises its Worker, so its lock does not block, whatever its records say.
+    #[test]
+    fn a_live_core_does_not_block() {
+        let mut mem = planted(Some(RECORDS));
+        let before = mem.files.clone();
+        assert_eq!(
+            judged(&mut mem, running(&[CORE, LAUNCHER, WORKER]), true),
+            None
+        );
+        assert_eq!(mem.files, before);
+    }
+
+    /// S9 row 2: core and every recorded process ended: the run is cleaned, then the lock and after it the second file
+    /// are removed, also when the run directory stays.
+    #[test]
+    fn an_ended_run_is_cleaned_and_loses_its_lock_although_the_directory_stays() {
+        let mut mem = planted(Some(RECORDS));
+        let cleaned = std::cell::RefCell::new(Vec::new());
+        let found = admit_after_cleanup(
+            &mut mem,
+            || Ok(Vec::new()),
+            running(&[]),
+            |_| Ok(true),
+            |id| cleaned.borrow_mut().push(id.to_owned()),
+            Duration::ZERO,
+            || false,
+        );
+        assert_eq!(found, None);
+        assert_eq!(*cleaned.borrow(), [RUN]);
+        assert_eq!(
+            mem.events,
+            [
+                format!("remove {}", run_lock_name(RUN)),
+                format!("remove {}", processes_name(RUN)),
+            ]
+        );
+        assert!(mem.files.is_empty());
+    }
+
+    /// S9 row 3: a recorded process that still runs refuses the start and keeps both files; a start looks again, so a
+    /// process that ends late lets it go on, and a stop request ends the wait.
+    #[test]
+    fn a_running_process_blocks_until_it_ends() {
+        let still = Refusal::StillRunning(vec![run_lock_name(RUN)]);
+        assert_eq!(still.message(), "a process of an earlier run still runs");
+        for alive in [LAUNCHER, WORKER] {
+            let mut mem = planted(Some(RECORDS));
+            assert_eq!(
+                judged(&mut mem, running(&[alive]), false).as_ref(),
+                Some(&still)
+            );
+            assert_eq!(mem.files.len(), 2);
+        }
+        let looks = std::cell::Cell::new(0);
+        let ends_late = |pid| {
+            if pid != WORKER.0 {
+                return Ok(None);
+            }
+            looks.set(looks.get() + 1);
+            Ok((looks.get() < 3).then_some(WORKER.1))
+        };
+        let wait = |stop: bool, lookup: &dyn Fn(u32) -> io::Result<Option<u64>>| {
+            let mut mem = planted(Some(RECORDS));
+            admit_after_cleanup(
+                &mut mem,
+                || Ok(Vec::new()),
+                lookup,
+                |_| Ok(false),
+                |_| {},
+                RUNNING_WAIT,
+                || stop,
+            )
+        };
+        assert_eq!(wait(false, &ends_late), None);
+        assert_eq!(looks.get(), 3);
+        let started = Instant::now();
+        assert_eq!(wait(true, &running(&[WORKER])), Some(still));
+        assert!(started.elapsed() < RUNNING_WAIT);
+    }
+
+    /// S9 row 4: an ID that exists but cannot be opened is an ended process only when the process list names an image
+    /// that is not ours.
+    #[test]
+    fn an_access_denied_id_is_ended_only_under_a_foreign_image() {
+        let denied = |_| Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        let named = |name: &'static str| move |_| Ok(Some(name.to_owned()));
+        assert_eq!(
+            unless_foreign(7, denied, named("svchost.exe")).unwrap(),
+            None
+        );
+        // Our own gateway records no process, so its name is a reused ID too.
+        assert_eq!(
+            unless_foreign(7, denied, named("codemode-gateway.exe")).unwrap(),
+            None
+        );
+        for ours in ["codemode.exe", "Codemode.EXE", "codemode-worker.exe"] {
+            assert!(unless_foreign(7, denied, named(ours)).is_err(), "{ours}");
+        }
+        assert!(unless_foreign(7, denied, |_| Ok(None)).is_err());
+        assert!(unless_foreign(7, denied, |_| Err(io::Error::other("list"))).is_err());
+        let other = unless_foreign(
+            7,
+            |_| Err(io::Error::other("lookup")),
+            |_| panic!("only an access-denied lookup reads the list"),
+        );
+        assert!(other.is_err());
+        // The judgement uses the same rule for the core and for a recorded process.
+        for (image, goes_on) in [("svchost.exe", true), ("codemode.exe", false)] {
+            let mut mem = planted(Some(RECORDS));
+            let lookup = |pid| unless_foreign(pid, denied, named(image));
+            assert_eq!(
+                judged(&mut mem, lookup, false).is_none(),
+                goes_on,
+                "{image}"
+            );
+        }
+    }
+
+    /// A process ID used again by another process is an ended process.
+    #[test]
+    fn a_reused_process_id_is_an_ended_process() {
+        let mut mem = planted(Some(RECORDS));
+        let reused = [(CORE.0, 1), (LAUNCHER.0, 2), (WORKER.0, 3)];
+        assert_eq!(judged(&mut mem, running(&reused), false), None);
+        assert!(mem.files.is_empty());
+    }
+
+    /// A store whose second file cannot be read.
+    struct Unreadable(Mem);
+
+    impl Store for Unreadable {
+        fn names(&self) -> io::Result<Vec<String>> {
+            self.0.names()
+        }
+        fn append(&mut self, name: &str, text: &str) -> io::Result<()> {
+            self.0.append(name, text)
+        }
+        fn read(&self, name: &str) -> io::Result<String> {
+            if name.starts_with(PROCESSES_PREFIX) {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            self.0.read(name)
+        }
+        fn remove(&mut self, name: &str) -> io::Result<()> {
+            self.0.remove(name)
+        }
+    }
+
+    /// S9 row 5: another lookup error, an unreadable or a malformed second file block; an unfinished last line only
+    /// means that the process was not recorded.
+    #[test]
+    fn unreadable_records_block_and_an_unfinished_line_is_not_recorded() {
+        for bad in [
+            "\n",
+            "garbage\n",
+            "launcher\t20\n",
+            "host\t20\t200\n",
+            "launcher\t-1\t200\n",
+            "worker\t30\tx\nlauncher\t20\t200\n",
+        ] {
+            let mut mem = planted(Some(bad));
+            assert_eq!(
+                judged(&mut mem, running(&[]), false),
+                Some(lock_only()),
+                "{bad:?}"
+            );
+            assert_eq!(mem.files.len(), 2, "{bad:?}");
+        }
+        let failing = |pid| match pid {
+            10 => Ok(None),
+            _ => Err(io::Error::other("lookup")),
+        };
+        let mut mem = planted(Some(RECORDS));
+        assert_eq!(judged(&mut mem, failing, false), Some(lock_only()));
+        let mut store = Unreadable(planted(Some(RECORDS)));
+        assert_eq!(judged(&mut store, running(&[]), false), Some(lock_only()));
+        for unfinished in ["laun", "launcher\t20\t2", "launcher\t20\t200\nworker\t30"] {
+            let mut mem = planted(Some(unfinished));
+            // The unrecorded process is not looked up, even when something runs under its ID.
+            let alive: &[(u32, u64)] = if unfinished.contains('\n') {
+                &[WORKER]
+            } else {
+                &[LAUNCHER, WORKER]
+            };
+            assert_eq!(
+                judged(&mut mem, running(alive), false),
+                None,
+                "{unfinished:?}"
+            );
+        }
+    }
+
+    /// S9 row 6: a lock of v0.3.1 has no second file and keeps that version's rule.
+    #[test]
+    fn a_lock_without_the_second_file_keeps_the_old_rule() {
+        let mut mem = planted(None);
+        assert_eq!(judged(&mut mem, running(&[]), true), Some(lock_only()));
+        assert_eq!(mem.files.len(), 1);
+        assert_eq!(judged(&mut mem, running(&[]), false), None);
+        assert!(mem.files.is_empty());
+    }
+
+    /// The store as a core leaves it when it ends before each of its writes: nothing is left that blocks for good.
+    #[test]
+    fn a_core_that_ends_before_each_write_does_not_block_for_good() {
+        assert_eq!(judged(&mut Mem::default(), running(&[]), false), None);
+        // Before the lock: a second file alone is not a lock name.
+        let mut mem = Mem::default();
+        mem.files.insert(processes_name(RUN), String::new());
+        assert_eq!(judged(&mut mem, running(&[]), false), None);
+        // Before the launcher line, during it, before the Worker line, during it and before the lock is removed.
+        for (records, recorded) in [
+            ("", &[][..]),
+            ("launcher\t2", &[]),
+            ("launcher\t20\t200\n", &[LAUNCHER]),
+            ("launcher\t20\t200\nworker", &[LAUNCHER]),
+            (RECORDS, &[LAUNCHER, WORKER]),
+        ] {
+            let mut mem = planted(Some(records));
+            let alive = judged(&mut mem, running(recorded), true);
+            assert_eq!(alive.is_some(), !recorded.is_empty(), "{records:?}");
+            assert_eq!(judged(&mut mem, running(&[]), true), None, "{records:?}");
+            assert!(mem.files.is_empty(), "{records:?}");
+        }
+    }
+
+    /// Another judge that removes the lock and the second file just before the at-th access of this one.
+    struct Crossed {
+        mem: std::cell::RefCell<Mem>,
+        accesses: std::cell::Cell<u32>,
+        at: u32,
+    }
+
+    impl Crossed {
+        fn step(&self) {
+            self.accesses.set(self.accesses.get() + 1);
+            if self.accesses.get() == self.at {
+                self.mem.borrow_mut().files.clear();
+            }
+        }
+    }
+
+    impl Store for Crossed {
+        fn names(&self) -> io::Result<Vec<String>> {
+            self.mem.borrow().names()
+        }
+        fn append(&mut self, name: &str, text: &str) -> io::Result<()> {
+            self.mem.borrow_mut().append(name, text)
+        }
+        fn read(&self, name: &str) -> io::Result<String> {
+            self.step();
+            self.mem.borrow().read(name)
+        }
+        fn remove(&mut self, name: &str) -> io::Result<()> {
+            self.step();
+            self.mem.borrow_mut().remove(name)
+        }
+    }
+
+    /// Two judgements of one ended lock cross: what disappears during the judgement or before its removal counts as
+    /// removed, so neither refuses its start. The accesses are: read lock, read second file, remove lock.
+    #[test]
+    fn two_judgements_that_cross_both_go_on() {
+        for records in [Some(RECORDS), None] {
+            for at in [1, 2, 3] {
+                let mut store = Crossed {
+                    mem: planted(records).into(),
+                    accesses: Default::default(),
+                    at,
+                };
+                assert_eq!(
+                    judged(&mut store, running(&[]), false),
+                    None,
+                    "{at} {records:?}"
+                );
+                assert!(store.mem.borrow().files.is_empty());
+            }
+        }
+    }
 
     /// S7: the doctor's run-directory count skips lock names and plain files, counts directories (leftover or not), and is
     /// zero for a missing `runs`. It runs on a directory of its own under the temp directory.

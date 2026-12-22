@@ -11,10 +11,10 @@ use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
-    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JOBOBJECTINFOCLASS, JobObjectBasicAccountingInformation, JobObjectBasicProcessIdList,
-    JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
-    TerminateJobObject,
+    JOB_OBJECT_LIMIT_PROCESS_TIME, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOBOBJECTINFOCLASS, JobObjectBasicAccountingInformation,
+    JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation, QueryInformationJobObject,
+    SetInformationJobObject, TerminateJobObject,
 };
 
 use super::check;
@@ -26,6 +26,8 @@ pub struct Limits {
     pub flags: u32,
     pub active_processes: u32,
     pub process_memory: usize,
+    /// Per-process user time in 100 ns units; 0 is none.
+    pub process_time: i64,
 }
 
 impl Limits {
@@ -38,6 +40,7 @@ impl Limits {
                 | JOB_OBJECT_LIMIT_PROCESS_MEMORY,
             active_processes: policy.max_processes() + 1,
             process_memory: policy.process_memory_bytes() as usize,
+            process_time: 0,
         }
     }
 
@@ -47,14 +50,23 @@ impl Limits {
             flags: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
             active_processes: 0,
             process_memory: 0,
+            process_time: 0,
         }
     }
 
     pub fn worker_only(policy: &Policy) -> Self {
+        let process_time = policy
+            .cpu_limit()
+            .map_or(0, |time| (time.as_nanos() / 100) as i64);
+        let timed = match process_time {
+            0 => 0,
+            _ => JOB_OBJECT_LIMIT_PROCESS_TIME,
+        };
         Self {
-            flags: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
+            flags: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_ACTIVE_PROCESS | timed,
             active_processes: policy.max_processes(),
             process_memory: 0,
+            process_time,
         }
     }
 }
@@ -78,6 +90,7 @@ impl Job {
         info.BasicLimitInformation.LimitFlags = limits.flags;
         info.BasicLimitInformation.ActiveProcessLimit = limits.active_processes;
         info.ProcessMemoryLimit = limits.process_memory;
+        info.BasicLimitInformation.PerProcessUserTimeLimit = limits.process_time;
         // SAFETY: 크기를 알려 준 지역 구조체를 OS가 읽기만 한다.
         check(unsafe {
             SetInformationJobObject(
@@ -137,6 +150,7 @@ impl Job {
             flags: info.BasicLimitInformation.LimitFlags,
             active_processes: info.BasicLimitInformation.ActiveProcessLimit,
             process_memory: info.ProcessMemoryLimit,
+            process_time: info.BasicLimitInformation.PerProcessUserTimeLimit,
         })
     }
 
@@ -199,5 +213,29 @@ mod tests {
         assert_eq!((worker.active_processes, worker.process_memory), (1, 0));
         // breakaway 허용 플래그(BREAKAWAY_OK 0x800, SILENT_BREAKAWAY_OK 0x1000)는 없다.
         assert_eq!((outer.flags | worker.flags) & 0x1800, 0);
+        assert_eq!(worker.process_time, 0);
+    }
+
+    /// long-parallel-runs spec S8: the commit limit is for eight scripts, and the CPU limit is the Worker's alone.
+    #[test]
+    fn shared_job_limits_reach_the_os() {
+        let outer = Limits::outer(&Policy::SHARED);
+        assert_eq!(
+            (outer.active_processes, outer.process_memory as u64),
+            (2, crate::SHARED_COMMIT_BYTES)
+        );
+        assert_eq!(outer.process_time, 0);
+        let worker = Limits::worker_only(&Policy::SHARED);
+        assert_eq!(worker.process_time, 240 * 10_000_000);
+        assert_ne!(worker.flags & JOB_OBJECT_LIMIT_PROCESS_TIME, 0);
+        let cpu = Limits::worker_only(&Policy::conformance("budget-cpu"));
+        assert_eq!(cpu.process_time, 2 * 10_000_000);
+        // A real Job object reads back what was set, as the Ready observation compares it.
+        // The one-run policy too: an unset CPU limit must read back as none.
+        let one = [Limits::outer(&Policy::P0), Limits::worker_only(&Policy::P0)];
+        for limits in [outer, worker, cpu].into_iter().chain(one) {
+            let job = Job::create(limits).unwrap();
+            assert_eq!(job.limits().unwrap(), limits);
+        }
     }
 }

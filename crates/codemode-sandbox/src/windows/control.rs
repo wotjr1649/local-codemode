@@ -52,6 +52,9 @@ struct State {
     exiting: bool,
     /// Relay-stop flag (m2-run-code spec R10): refuses Starting and Running like a signal, but never exits the process.
     relay_stop: bool,
+    /// The core's run lock covers every phase, so CTRL_CLOSE writes no close latch: a left one would block with no
+    /// process alive.
+    run_lock: bool,
 }
 
 impl State {
@@ -63,12 +66,13 @@ impl State {
             close: Vec::new(),
             exiting: false,
             relay_stop: false,
+            run_lock: false,
         }
     }
 
     /// 처리기: 플래그만 세운다. running·reaping의 CTRL_CLOSE는 플래그보다 먼저 close 잠금을 쓴다. 참이면 처리기가 막힌다.
     fn signal(&mut self, kind: u32, write_close: &mut impl FnMut(&str) -> io::Result<()>) -> bool {
-        if kind == CTRL_CLOSE_EVENT {
+        if kind == CTRL_CLOSE_EVENT && !self.run_lock {
             self.close_seen = true;
             for (run, phase) in &self.runs {
                 if *phase != Phase::Starting && !self.close.iter().any(|(r, _)| r == run) {
@@ -189,6 +193,10 @@ impl Control {
         entered
     }
 
+    fn cover_close(&self) {
+        self.lock().run_lock = true;
+    }
+
     /// Sets the relay-stop flag and wakes blocked waits, under the same lock as the console signal.
     fn request_cancel(&self, notify: impl FnOnce()) {
         let mut state = self.lock();
@@ -276,6 +284,11 @@ fn write_close(run: &str) -> io::Result<()> {
 /// 상태 전이(Backend 훅). 거짓이면 신호가 이미 있어 들어가지 않았다.
 pub fn enter(run: &RunId, phase: Phase) -> bool {
     CONTROL.enter(run.as_str(), phase, write_close)
+}
+
+/// The relay core's run lock stands for the close latch from here on. `run-code` and conformance never call this.
+pub fn run_lock_covers_close() {
+    CONTROL.cover_close();
 }
 
 /// A console signal arrived. Console only: a relay stop request does not count.
@@ -584,6 +597,26 @@ pub(crate) mod tests {
             control.lock().reaped(RUN, Cleanup::Verified),
             (Cleanup::Verified, Some(close_name(RUN)))
         );
+    }
+
+    /// long-parallel-runs S9: under a run lock CTRL_CLOSE writes no close latch in any phase, so none can be left
+    /// behind, and the reap keeps its own verdict.
+    #[test]
+    fn ctrl_close_under_a_run_lock_writes_no_close_latch() {
+        for phase in [Phase::Starting, Phase::Running, Phase::Reaping] {
+            let control = Control::new();
+            control.cover_close();
+            assert!(control.lock().enter(RUN, phase));
+            // The handler still blocks until the reap ends.
+            assert!(control.lock().signal(CTRL_CLOSE_EVENT, &mut no_write));
+            assert!(control.enter(RUN, Phase::Reaping, no_write));
+            assert_eq!(
+                control.lock().reaped(RUN, Cleanup::Unknown),
+                (Cleanup::Unknown, None),
+                "{phase:?}"
+            );
+            assert!(control.exit_now());
+        }
     }
 
     /// m2-run-code spec R10: a relay stop request refuses Starting and Running exactly like a console signal and wakes

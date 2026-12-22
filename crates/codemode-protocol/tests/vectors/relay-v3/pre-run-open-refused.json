@@ -1,0 +1,83 @@
+{
+  "name": "pre-run-open-refused",
+  "purpose": "An open with a repeated announced pair (forged for the core): the core answers with ended and the error, never ready. The Gateway answers the queued run with that error.",
+  "phase": "pre-run",
+  "allow": [
+    "echo"
+  ],
+  "host": [
+    {
+      "code": "await tools.call(\"synth\", \"echo\", { message: \"synthetic\" });\n"
+    }
+  ],
+  "frames": [
+    {
+      "from": "core",
+      "json": {
+        "type": "hello",
+        "relay_version": 3,
+        "ipc_version": 3
+      },
+      "gateway": "accept"
+    },
+    {
+      "from": "gateway",
+      "json": {
+        "type": "open",
+        "relay_version": 3,
+        "announced": [
+          {
+            "server_id": "synth",
+            "tool_id": "echo"
+          },
+          {
+            "server_id": "synth",
+            "tool_id": "echo"
+          }
+        ]
+      },
+      "core": "rejected:InvalidRequest",
+      "gateway_side": "replaced",
+      "written": {
+        "type": "open",
+        "relay_version": 3,
+        "announced": [
+          {
+            "server_id": "synth",
+            "tool_id": "echo"
+          },
+          {
+            "server_id": "__codemode__",
+            "tool_id": "search_tools"
+          },
+          {
+            "server_id": "__codemode__",
+            "tool_id": "get_tool_definition"
+          }
+        ]
+      }
+    },
+    {
+      "from": "core",
+      "json": {
+        "type": "ended",
+        "cleanup": "unknown",
+        "error": {
+          "code": "InvalidRequest",
+          "stage": "Validated",
+          "message": "announced pair repeated"
+        }
+      },
+      "gateway": "accept"
+    }
+  ],
+  "expected": {
+    "runs": [
+      {
+        "host_error": "InvalidRequest",
+        "run": false
+      }
+    ],
+    "terminated": false
+  }
+}

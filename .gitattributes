@@ -11,3 +11,4 @@ docs/conversations/** -text
 docs/changes/** -text
 docs/specs/** -text
 crates/codemode-gateway/tests/vectors/** -text
+crates/codemode-protocol/tests/vectors/** -text

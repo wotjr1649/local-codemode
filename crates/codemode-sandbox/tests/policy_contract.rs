@@ -235,6 +235,7 @@ struct Fake {
     write_ok: bool,
     /// ToolResult 쓰기 하나가 걸리는 시간(늦은 쓰기 뒤의 deadline 재판정 시험).
     write_cost: Duration,
+    origin: Option<Duration>,
     /// The output pump crossing the backend reports (m2-run-code spec R4).
     output_limit: Option<Limit>,
     /// A relay stop cause the core's reader records while supervision waits (m2-run-code spec R10), shared with a
@@ -350,6 +351,7 @@ impl Fake {
             written: Vec::new(),
             write_ok: true,
             write_cost: Duration::ZERO,
+            origin: None,
             output_limit: None,
             cause_at_run: None,
             cause_slot: Rc::default(),
@@ -411,6 +413,9 @@ impl Backend for Fake {
 
     fn now(&mut self) -> Duration {
         self.clock
+    }
+    fn prepare_origin(&mut self) -> Duration {
+        self.origin.unwrap_or(self.clock)
     }
     fn host_info(&mut self) -> HostInfo {
         self.host
@@ -1398,6 +1403,51 @@ fn fake_spawn_fault_refuses_new_runs() {
     );
 }
 
+/// long-parallel-runs S6: the relay core's preparation is one 30 s deadline; everything else is P0.
+#[test]
+fn relay_policy_has_one_30_s_preparation_and_is_p0_otherwise() {
+    let (relay, p0) = (Policy::RELAY.deadlines(), Policy::P0.deadlines());
+    assert_eq!(
+        (relay.prepare, relay.run, relay.reap),
+        (Duration::from_secs(30), p0.run, p0.reap)
+    );
+    assert!(Policy::RELAY.one_preparation_deadline());
+    assert!(!Policy::P0.one_preparation_deadline());
+    assert_eq!(Policy::RELAY.required(), Policy::P0.required());
+}
+
+/// The deadline counts from the backend's origin, so time before the probe is part of it.
+#[test]
+fn fake_preparation_counts_from_the_backend_origin() {
+    for (cost, fits) in [(22, true), (23, false)] {
+        let mut sandbox = Sandbox::new(Fake {
+            clock: Duration::from_secs(8),
+            origin: Some(Duration::ZERO),
+            prepare_cost: Duration::from_secs(cost),
+            ..Fake::healthy()
+        });
+        let caps = sandbox.probe(Policy::RELAY.required()).unwrap();
+        let prepared = sandbox
+            .prepare(caps, Policy::RELAY, RunId::parse(RUN).unwrap())
+            .unwrap();
+        assert_eq!(sandbox.spawn(prepared).is_ok(), fits, "{cost}");
+    }
+}
+
+/// S9: a process that could not be written down stops the start with CleanupFailed.
+#[test]
+fn fake_an_unrecorded_process_is_cleanup_failed() {
+    let o = lifecycle(Fake {
+        spawn: Err(Fault::NotRecorded),
+        ..Fake::healthy()
+    });
+    assert_eq!(
+        o.result,
+        Err(err(ErrorCode::CleanupFailed, Stage::Bootstrapping))
+    );
+    assert!(o.delivered.is_empty());
+}
+
 #[test]
 fn p0_policy_values_are_fixed() {
     let p = Policy::P0;
@@ -1954,13 +2004,18 @@ impl Broker for MockBroker {
     }
 }
 
-/// Worker가 보낼 프레임들(seq는 Hello 뒤 1부터). tail은 그 뒤 읽기 결과(None이면 EOF, Some이면 그 오류)다.
+/// The frames a Worker sends for one run (`seq` from 0), with the `Closed` that follows its Result. `tail` is what the
+/// next read gives (None: EOF, Some: that error).
 fn worker_frames(
     messages: Vec<(u32, Message)>,
     tail: Option<std::io::ErrorKind>,
 ) -> codemode_protocol::FrameReader<Box<dyn std::io::Read>> {
     let mut wire = Vec::new();
-    for (seq, message) in messages {
+    let closed = match messages.last() {
+        Some((seq, Message::Result { .. })) => Some((seq + 1, Message::Closed { reusable: false })),
+        _ => None,
+    };
+    for (seq, message) in messages.into_iter().chain(closed) {
         let envelope = Envelope {
             run_id: RunId::parse(RUN).unwrap(),
             seq,
@@ -2077,7 +2132,7 @@ fn fake_bridged_run_dispatches_only_authorized_calls() {
     use codemode_protocol::{CallOutcome, CallState, RunStatus};
     let o = bridged(
         Fake::healthy(),
-        vec![(1, tool_call(0, "echo")), (2, result_message())],
+        vec![(0, tool_call(0, "echo")), (1, result_message())],
         None,
     );
     assert_eq!(o.result, Ok(RunOutcome::Finished));
@@ -2092,9 +2147,9 @@ fn fake_bridged_run_dispatches_only_authorized_calls() {
     let o = bridged(
         Fake::healthy(),
         vec![
-            (1, tool_call(0, "annotated")),
-            (2, tool_call(1, "unregistered")),
-            (3, result_message()),
+            (0, tool_call(0, "annotated")),
+            (1, tool_call(1, "unregistered")),
+            (2, result_message()),
         ],
         None,
     );
@@ -2136,7 +2191,7 @@ fn fake_bridged_run_fails_closed_on_violation_write_failure_and_deadline() {
             write_ok: false,
             ..Fake::healthy()
         },
-        vec![(1, tool_call(0, "echo")), (2, result_message())],
+        vec![(0, tool_call(0, "echo")), (1, result_message())],
         None,
     );
     assert_eq!(o.result, Ok(RunOutcome::WorkerTerminated));
@@ -2173,7 +2228,7 @@ fn fake_bridged_run_fails_closed_on_violation_write_failure_and_deadline() {
             cancel_exit: Some(Duration::from_millis(100)),
             ..Fake::healthy()
         },
-        vec![(1, tool_call(0, "echo"))],
+        vec![(0, tool_call(0, "echo"))],
         Some(std::io::ErrorKind::TimedOut),
     );
     assert_eq!(o.result, Ok(RunOutcome::TimedOut));
@@ -2184,6 +2239,31 @@ fn fake_bridged_run_fails_closed_on_violation_write_failure_and_deadline() {
     assert_eq!(o.cancels.len(), 1);
     assert_eq!(cancel_of(&o.cancels[0]), (2, CancelReason::Deadline));
     assert_eq!(o.finished.status, RunStatus::TimedOut);
+}
+
+/// A relay failure ends the run by itself: a deadline passed by then changes the outcome, but no Cancel and no grace
+/// go to that Worker (long-parallel-runs review C2-2).
+#[test]
+fn fake_bridged_run_sends_no_cancel_after_a_relay_failure() {
+    use codemode_protocol::{CallState, RunStatus};
+    let o = bridged(
+        Fake {
+            write_ok: false,
+            write_cost: Policy::P0.deadlines().run + Duration::from_secs(1),
+            cancel_exit: Some(Duration::from_millis(100)),
+            ..Fake::healthy()
+        },
+        vec![(0, tool_call(0, "echo"))],
+        None,
+    );
+    assert_eq!(o.result, Ok(RunOutcome::TimedOut));
+    assert!(o.cancels.is_empty());
+    assert_eq!(o.finished.status, RunStatus::Failed);
+    assert_eq!(
+        o.finished.error.as_ref().map(|e| e.message.as_str()),
+        Some("tool result not delivered")
+    );
+    assert_eq!(states(&o.finished), [(0, CallState::ResponseReceived)]);
 }
 
 /// 실행 deadline은 읽기마다, 그리고 감독이 돌아온 뒤 다시 판정한다. 늦은 ToolResult 쓰기 뒤에는 Worker가 EOF만 보여도
@@ -2198,7 +2278,7 @@ fn fake_bridged_run_rejudges_the_deadline_after_a_late_tool_result() {
             cancel_exit: Some(Duration::from_millis(100)),
             ..Fake::healthy()
         },
-        vec![(1, tool_call(0, "echo"))],
+        vec![(0, tool_call(0, "echo"))],
         None,
     );
     assert_eq!(o.result, Ok(RunOutcome::TimedOut));
@@ -2211,7 +2291,7 @@ fn fake_bridged_run_rejudges_the_deadline_after_a_late_tool_result() {
             run_cost: late,
             ..Fake::healthy()
         },
-        vec![(1, result_message())],
+        vec![(0, result_message())],
         None,
     );
     assert_eq!(o.result, Ok(RunOutcome::TimedOut));
@@ -2229,7 +2309,7 @@ fn fake_bridged_console_signal_between_frames_cancels_as_user() {
             signal: Some("write"),
             ..Fake::healthy()
         },
-        vec![(1, tool_call(0, "echo"))],
+        vec![(0, tool_call(0, "echo"))],
         None,
     );
     assert_eq!(o.result, Ok(RunOutcome::Cancelled));
@@ -2248,7 +2328,7 @@ fn fake_bridged_blocked_read_woken_by_a_console_signal_is_cancelled() {
             signal: Some("write"),
             ..Fake::healthy()
         },
-        vec![(1, tool_call(0, "echo"))],
+        vec![(0, tool_call(0, "echo"))],
         Some(std::io::ErrorKind::TimedOut),
     );
     assert_eq!(o.result, Ok(RunOutcome::Cancelled));
@@ -2333,9 +2413,9 @@ fn fake_bridged_tool_output_cannot_grant_a_later_call() {
     let o = bridged(
         Fake::healthy(),
         vec![
-            (1, tool_call(0, "echo")),
-            (2, tool_call(1, "unregistered")),
-            (3, result_message()),
+            (0, tool_call(0, "echo")),
+            (1, tool_call(1, "unregistered")),
+            (2, result_message()),
         ],
         None,
     );
@@ -2424,7 +2504,7 @@ fn refused(code: ErrorCode) -> codemode_protocol::CallOutcome {
 #[test]
 fn fake_forwarded_call_accepts_not_dispatched_and_a_dispatched_one_does_not() {
     use codemode_protocol::{CallOutcome, CallState, RunStatus};
-    let frames = || worker_frames(vec![(1, tool_call(0, "echo")), (2, result_message())], None);
+    let frames = || worker_frames(vec![(0, tool_call(0, "echo")), (1, result_message())], None);
     let mut relay = Scripted::<true>::new(vec![Some(refused(ErrorCode::ServerUnavailable))], None);
     let o = bridged_on(Fake::healthy(), frames(), &mut relay);
     assert_eq!(o.result, Ok(RunOutcome::Finished));
@@ -2460,9 +2540,9 @@ fn fake_dispatch_receives_the_remaining_run_time() {
     let mut relay = Scripted::<true>::new(vec![response(), response()], None);
     let frames = worker_frames(
         vec![
-            (1, tool_call(0, "echo")),
-            (2, tool_call(1, "echo")),
-            (3, result_message()),
+            (0, tool_call(0, "echo")),
+            (1, tool_call(1, "echo")),
+            (2, result_message()),
         ],
         None,
     );
@@ -2499,7 +2579,7 @@ fn fake_relay_stop_cause_picks_the_cancel_reason_and_status() {
         };
         // Abandoned while waiting for the tool_result.
         let mut relay = Scripted::<true>::new(vec![None], cause);
-        let frames = worker_frames(vec![(1, tool_call(0, "echo"))], None);
+        let frames = worker_frames(vec![(0, tool_call(0, "echo"))], None);
         let o = bridged_on(fake(), frames, &mut relay);
         assert!(o.written.is_empty(), "{cause:?}");
         assert_eq!(o.cancels.len(), 1);
@@ -2517,7 +2597,7 @@ fn fake_relay_stop_cause_picks_the_cancel_reason_and_status() {
             continue;
         }
         let mut relay = Scripted::<true>::new(vec![Some(response.clone())], cause);
-        let frames = worker_frames(vec![(1, tool_call(0, "echo"))], None);
+        let frames = worker_frames(vec![(0, tool_call(0, "echo"))], None);
         let o = bridged_on(fake(), frames, &mut relay);
         assert_eq!(o.written.len(), 1);
         assert_eq!(cancel_of(&o.cancels[0]), (2, reason));
@@ -2553,7 +2633,7 @@ fn fake_bridged_output_caps_carry_their_limit() {
     // The pump crossed after the Worker's Result: supervision ends the run with the same detail.
     let o = bridged(
         fake(RunOutcome::WorkerTerminated),
-        vec![(1, result_message())],
+        vec![(0, result_message())],
         None,
     );
     assert_eq!(o.finished.status, RunStatus::Failed);
@@ -2621,7 +2701,7 @@ fn after_result(
         signal,
         ..Fake::healthy()
     };
-    let frames = worker_frames(vec![(1, result_message())], None);
+    let frames = worker_frames(vec![(0, result_message())], None);
     bridged_on(fake, frames, &mut SlotBroker(slot))
 }
 

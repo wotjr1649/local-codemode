@@ -206,6 +206,10 @@ pub struct Deadlines {
     pub reap: Duration,
 }
 
+/// The commit limit of a shared Worker: B + 8 × (96 MiB + R) rounded up to 64 MiB (long-parallel-runs spec S8). An
+/// estimate with B about 2 MiB and R at its 24 MiB floor, until the Worker with its own allocator is measured.
+pub const SHARED_COMMIT_BYTES: u64 = 1024 << 20;
+
 /// P0 프로필. 값을 늘리거나 0/무제한으로 바꾸는 생성자를 제공하지 않는다.
 /// [D-4] 시험 정책은 같은 타입이지만 공개 생성자가 없다. `Sandbox::prepare_conformance`만 컴파일된 fixture ID로
 /// 만들며, 자원 상한·deadline·Job 한도·PSEC 요청은 P0와 같고 필수 기능만 실행별 관측분으로 줄어든다.
@@ -213,14 +217,38 @@ pub struct Deadlines {
 pub struct Policy {
     /// 시험 정책이면 이 정책으로 실행할 수 있는 유일한 fixture.
     fixture: Option<&'static str>,
+    relay: bool,
+    shared: bool,
 }
 
 impl Policy {
-    pub const P0: Self = Self { fixture: None };
+    pub const P0: Self = Self {
+        fixture: None,
+        relay: false,
+        shared: false,
+    };
+
+    /// P0 as the relay core runs it. A slow start under load must not be cut short by a second, shorter window, so
+    /// preparation has one deadline.
+    pub const RELAY: Self = Self {
+        fixture: None,
+        relay: true,
+        shared: false,
+    };
+
+    /// P0 for a Worker that runs several scripts at once (long-parallel-runs spec S8): its Job limits are for all of
+    /// them together. It is used through [`crate::SharedWorker`] only.
+    pub const SHARED: Self = Self {
+        fixture: None,
+        relay: true,
+        shared: true,
+    };
 
     pub(crate) fn conformance(fixture: &'static str) -> Self {
         Self {
             fixture: Some(fixture),
+            relay: false,
+            shared: false,
         }
     }
 
@@ -253,9 +281,26 @@ impl Policy {
         }
     }
 
+    /// True for a Worker that runs several scripts.
+    pub fn shared(&self) -> bool {
+        self.shared
+    }
+
     /// Windows process commit 상한. Working Set과 구분한다.
     pub fn process_memory_bytes(&self) -> u64 {
-        128 * 1024 * 1024
+        match self.shared {
+            true => SHARED_COMMIT_BYTES,
+            false => 128 * 1024 * 1024,
+        }
+    }
+
+    /// The user time the Worker Job allows the Worker over its life; none for a one-run Worker, whose deadline bounds it.
+    /// The `budget-cpu` test policy sets a short one so that the OS limit is what ends it.
+    pub fn cpu_limit(&self) -> Option<Duration> {
+        match self.fixture {
+            Some("budget-cpu") => Some(Duration::from_secs(2)),
+            _ => self.shared.then_some(Duration::from_secs(240)),
+        }
     }
 
     pub fn max_processes(&self) -> u32 {
@@ -271,10 +316,16 @@ impl Policy {
         }
     }
 
+    /// Scan, creation, Worker identification, Hello and Ready share the preparation deadline, with no window of their
+    /// own from launcher creation.
+    pub fn one_preparation_deadline(&self) -> bool {
+        self.relay
+    }
+
     /// 준비·실행·회수는 서로 다른 monotonic deadline이다. 한 단계가 일찍 끝나도 다른 단계는 늘지 않는다.
     pub fn deadlines(&self) -> Deadlines {
         Deadlines {
-            prepare: Duration::from_secs(10),
+            prepare: Duration::from_secs(if self.relay { 30 } else { 10 }),
             run: Duration::from_secs(20),
             reap: Duration::from_secs(5),
         }

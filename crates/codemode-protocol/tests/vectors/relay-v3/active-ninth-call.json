@@ -1,0 +1,292 @@
+{
+  "name": "active-ninth-call",
+  "purpose": "Eight calls of one run may be open; a ninth is a violation.",
+  "phase": "active",
+  "allow": [
+    "echo"
+  ],
+  "host": [
+    {
+      "code": "await tools.call(\"synth\", \"echo\", { message: \"synthetic\" });\n"
+    }
+  ],
+  "frames": [
+    {
+      "from": "core",
+      "json": {
+        "type": "hello",
+        "relay_version": 3,
+        "ipc_version": 3
+      },
+      "gateway": "accept"
+    },
+    {
+      "from": "gateway",
+      "json": {
+        "type": "open",
+        "relay_version": 3,
+        "announced": [
+          {
+            "server_id": "synth",
+            "tool_id": "echo"
+          },
+          {
+            "server_id": "__codemode__",
+            "tool_id": "search_tools"
+          },
+          {
+            "server_id": "__codemode__",
+            "tool_id": "get_tool_definition"
+          }
+        ]
+      },
+      "core": "accept"
+    },
+    {
+      "from": "core",
+      "json": {
+        "type": "ready"
+      },
+      "gateway": "accept"
+    },
+    {
+      "from": "gateway",
+      "json": {
+        "type": "run",
+        "run": 0,
+        "code": "await tools.call(\"synth\", \"echo\", { message: \"synthetic\" });\n",
+        "timeout_seconds": 120
+      },
+      "core": "accept"
+    },
+    {
+      "from": "core",
+      "json": {
+        "type": "started",
+        "run": 0
+      },
+      "gateway": "accept"
+    },
+    {
+      "from": "core",
+      "json": {
+        "type": "tool_call",
+        "run": 0,
+        "call_id": 0,
+        "server_id": "synth",
+        "tool_id": "echo",
+        "arguments": {
+          "message": "run 0 call 0"
+        }
+      },
+      "gateway": "accept"
+    },
+    {
+      "from": "core",
+      "json": {
+        "type": "tool_call",
+        "run": 0,
+        "call_id": 1,
+        "server_id": "synth",
+        "tool_id": "echo",
+        "arguments": {
+          "message": "run 0 call 1"
+        }
+      },
+      "gateway": "accept"
+    },
+    {
+      "from": "core",
+      "json": {
+        "type": "tool_call",
+        "run": 0,
+        "call_id": 2,
+        "server_id": "synth",
+        "tool_id": "echo",
+        "arguments": {
+          "message": "run 0 call 2"
+        }
+      },
+      "gateway": "accept"
+    },
+    {
+      "from": "core",
+      "json": {
+        "type": "tool_call",
+        "run": 0,
+        "call_id": 3,
+        "server_id": "synth",
+        "tool_id": "echo",
+        "arguments": {
+          "message": "run 0 call 3"
+        }
+      },
+      "gateway": "accept"
+    },
+    {
+      "from": "core",
+      "json": {
+        "type": "tool_call",
+        "run": 0,
+        "call_id": 4,
+        "server_id": "synth",
+        "tool_id": "echo",
+        "arguments": {
+          "message": "run 0 call 4"
+        }
+      },
+      "gateway": "accept"
+    },
+    {
+      "from": "core",
+      "json": {
+        "type": "tool_call",
+        "run": 0,
+        "call_id": 5,
+        "server_id": "synth",
+        "tool_id": "echo",
+        "arguments": {
+          "message": "run 0 call 5"
+        }
+      },
+      "gateway": "accept"
+    },
+    {
+      "from": "core",
+      "json": {
+        "type": "tool_call",
+        "run": 0,
+        "call_id": 6,
+        "server_id": "synth",
+        "tool_id": "echo",
+        "arguments": {
+          "message": "run 0 call 6"
+        }
+      },
+      "gateway": "accept"
+    },
+    {
+      "from": "core",
+      "json": {
+        "type": "tool_call",
+        "run": 0,
+        "call_id": 7,
+        "server_id": "synth",
+        "tool_id": "echo",
+        "arguments": {
+          "message": "run 0 call 7"
+        }
+      },
+      "gateway": "accept"
+    },
+    {
+      "from": "core",
+      "json": {
+        "type": "tool_call",
+        "run": 0,
+        "call_id": 8,
+        "server_id": "synth",
+        "tool_id": "echo",
+        "arguments": {
+          "message": "run 0 call 8"
+        }
+      },
+      "gateway": "violation"
+    },
+    {
+      "from": "gateway",
+      "json": {
+        "type": "stop",
+        "reason": "violation"
+      },
+      "core": "accept"
+    },
+    {
+      "from": "core",
+      "json": {
+        "type": "result",
+        "run": 0,
+        "execution": {
+          "run_id": "11111111111111111111111111111111",
+          "status": "failed",
+          "output": null,
+          "error": {
+            "code": "VerificationFailed",
+            "stage": "Running",
+            "message": "relay violation"
+          },
+          "cleanup": "deferred",
+          "calls": [
+            {
+              "call_id": 0,
+              "state": "outcome_unknown",
+              "rpc_error_code": null,
+              "error": null
+            },
+            {
+              "call_id": 1,
+              "state": "outcome_unknown",
+              "rpc_error_code": null,
+              "error": null
+            },
+            {
+              "call_id": 2,
+              "state": "outcome_unknown",
+              "rpc_error_code": null,
+              "error": null
+            },
+            {
+              "call_id": 3,
+              "state": "outcome_unknown",
+              "rpc_error_code": null,
+              "error": null
+            },
+            {
+              "call_id": 4,
+              "state": "outcome_unknown",
+              "rpc_error_code": null,
+              "error": null
+            },
+            {
+              "call_id": 5,
+              "state": "outcome_unknown",
+              "rpc_error_code": null,
+              "error": null
+            },
+            {
+              "call_id": 6,
+              "state": "outcome_unknown",
+              "rpc_error_code": null,
+              "error": null
+            },
+            {
+              "call_id": 7,
+              "state": "outcome_unknown",
+              "rpc_error_code": null,
+              "error": null
+            }
+          ]
+        }
+      },
+      "gateway": "accept"
+    },
+    {
+      "from": "core",
+      "json": {
+        "type": "ended",
+        "cleanup": "verified",
+        "error": null
+      },
+      "gateway": "accept"
+    }
+  ],
+  "expected": {
+    "runs": [
+      {
+        "host_error": "VerificationFailed",
+        "run": true
+      }
+    ],
+    "terminated": false
+  }
+}
