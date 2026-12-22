@@ -1,6 +1,7 @@
-# Release workflow (p5-distribution S10, P5-7, P5-8, P5-14). Manual only: it builds, hashes and collects the runner evidence;
-# a non-dry run also attests the three executables and creates a DRAFT release. It never publishes; the owner does.
-# Prerequisite (owner request): immutable releases are enabled for the repository before the first run.
+# Release workflow (decision D-18, docs/changes/release-pipeline; the runner checks are those of p5-distribution S10). Manual only.
+# One run builds the candidate twice in parallel, compares the bytes and waits. The owner tests the candidate artifact and
+# approves the `release` environment; the publish job then attests and publishes the same files. A branch run ends before it.
+# Prerequisites (owner): immutable releases are enabled, and the `release` environment has a required reviewer.
 name: release
 
 on:
@@ -10,30 +11,28 @@ on:
         description: Release version X.Y.Z (the tag is vX.Y.Z and must equal both workspace versions)
         required: true
         type: string
-      dry_run:
-        description: Dry run (build, hash and collect evidence only; no attestation and no release)
-        required: true
-        type: boolean
-        default: true
 
 permissions:
   contents: read
 
+env:
+  VERSION: ${{ inputs.version }}
+
 jobs:
-  release:
+  build:
+    name: build (${{ matrix.role }})
     runs-on: windows-2025
-    timeout-minutes: 90
-    permissions:
-      contents: write
-      id-token: write
-      attestations: write
+    timeout-minutes: 60
+    strategy:
+      # One failed build does not cancel the other's evidence.
+      fail-fast: false
+      matrix:
+        role: [release, rebuild]
     defaults:
       run:
         shell: pwsh
     env:
-      VERSION: ${{ inputs.version }}
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
+      ROLE: ${{ matrix.role }}
       # SHA-256 of the root Cargo.lock approved for C-06: the lock after the owner-approved routine-rust update (8ea6d7c) with
       # the own-package version lines bumped to 0.3.0 (no other line differs).
       # A dependency change must update this pin together with its trust review.
@@ -56,23 +55,12 @@ jobs:
             if (-not $m -or $m.Matches[0].Groups[1].Value -cne $env:VERSION) { throw "$f version differs from the dispatched version" }
           }
 
-      # An existing remote tag must already point at the dispatched commit; this step never creates or moves a tag.
+      # Only the publish job creates the tag, so an existing one means this version is taken.
       - name: Check the remote tag
         run: |
-          $ref = "refs/tags/v$env:VERSION"
-          $out = @(git ls-remote origin $ref "$ref^{}")
+          $out = @(git ls-remote origin "refs/tags/v$env:VERSION")
           if ($LASTEXITCODE) { throw 'tag lookup failed' }
-          if ($out.Count -eq 0) { 'no remote tag: a new draft will target the dispatched commit'; return }
-          $peeled = $null; $direct = $null
-          foreach ($l in $out) {
-            if ($l -cmatch "^([0-9a-f]{40})\t$([regex]::Escape($ref))\^\{\}$") { $peeled = $Matches[1] }
-            elseif ($l -cmatch "^([0-9a-f]{40})\t$([regex]::Escape($ref))$") { $direct = $Matches[1] }
-            else { throw 'unexpected tag lookup line' }
-          }
-          # An annotated tag lists its commit on the peeled line; a lightweight tag points at the commit itself.
-          $commit = if ($peeled) { $peeled } else { $direct }
-          if (-not $commit) { throw 'tag lookup returned no object' }
-          if ($commit -cne $env:GITHUB_SHA) { throw "remote tag $ref does not point at the dispatched commit" }
+          if ($out.Count) { throw "the tag v$env:VERSION already exists" }
 
       - name: Check the approved root lock
         run: |
@@ -94,51 +82,39 @@ jobs:
           cargo fetch --locked --manifest-path crates/codemode-gateway/Cargo.toml --target x86_64-pc-windows-msvc
           if ($LASTEXITCODE) { throw 'gateway fetch failed' }
 
-      # From the repository root so .cargo/config.toml applies. C-06: a Worker-only build in a clean output first, its Worker hash
-      # must equal the integrated one. C-05: delete every output, rebuild, equal hashes or no release. C-18: the second
-      # clean build runs with cc's command logging and cargo -vv so the real QuickJS C invocations can be read (kept in
-      # RUNNER_TEMP; only the filtered lines are uploaded, by the evidence step).
-      - name: Build, rebuild and compare
+      # From the repository root so .cargo/config.toml applies. C-05: the two matrix entries are two clean builds on two fresh
+      # runners at the same path, and the candidate job requires equal hashes. C-06: the rebuild makes a Worker-only build in a clean
+      # output first; its Worker hash must equal the integrated one. C-18: the release build runs with cc's command logging and
+      # cargo -vv so the real QuickJS C invocations can be read (kept in RUNNER_TEMP; only the filtered lines are uploaded, by the
+      # evidence step).
+      - name: Build
         run: |
           $t = 'x86_64-pc-windows-msvc'
-          $exe = [ordered]@{
-            'codemode-gateway.exe' = "target/gateway/$t/release/codemode-gateway.exe"
-            'codemode.exe'         = "target/$t/release/codemode.exe"
-            'codemode-worker.exe'  = "target/$t/release/codemode-worker.exe"
-          }
-          function Build {
+          $worker = "target/$t/release/codemode-worker.exe"
+          New-Item -ItemType Directory -Force evidence | Out-Null
+          if ($env:ROLE -ceq 'rebuild') {
+            cargo build --release --locked --offline --target $t -p codemode-worker
+            if ($LASTEXITCODE) { throw 'Worker-only build failed' }
+            $workerOnly = (Get-FileHash -Algorithm SHA256 -LiteralPath $worker).Hash.ToLowerInvariant()
+            Set-Content -LiteralPath evidence/worker-only.txt -Value "$workerOnly *codemode-worker.exe"
+            Remove-Item -LiteralPath target -Recurse -Force
             cargo build --release --locked --offline --target $t -p codemode-cli -p codemode-worker
             if ($LASTEXITCODE) { throw 'root build failed' }
-            cargo build --release --locked --offline --manifest-path crates/codemode-gateway/Cargo.toml --target $t --target-dir target/gateway
-            if ($LASTEXITCODE) { throw 'gateway build failed' }
+          } else {
+            $env:CC_ENABLE_DEBUG_OUTPUT = '1'
+            cmd /c "cargo build --release --locked --offline --target $t -p codemode-cli -p codemode-worker -vv > $env:RUNNER_TEMP\cc-build.log 2>&1"
+            if ($LASTEXITCODE) { throw 'root build failed' }
+            Remove-Item Env:CC_ENABLE_DEBUG_OUTPUT
           }
-          function Get-Hashes {
-            $h = [ordered]@{}
-            foreach ($k in $exe.Keys) { $h[$k] = (Get-FileHash -Algorithm SHA256 -LiteralPath $exe[$k]).Hash.ToLowerInvariant() }
-            $h
-          }
-          cargo build --release --locked --offline --target $t -p codemode-worker
-          if ($LASTEXITCODE) { throw 'Worker-only build failed' }
-          $workerOnly = (Get-FileHash -Algorithm SHA256 -LiteralPath $exe['codemode-worker.exe']).Hash.ToLowerInvariant()
-          Remove-Item -LiteralPath target -Recurse -Force
-          Build
-          $first = Get-Hashes
-          Remove-Item -LiteralPath target -Recurse -Force
-          $env:CC_ENABLE_DEBUG_OUTPUT = '1'
-          cmd /c "cargo build --release --locked --offline --target $t -p codemode-cli -p codemode-worker -vv > $env:RUNNER_TEMP\cc-build.log 2>&1"
-          if ($LASTEXITCODE) { throw 'root build failed' }
-          Remove-Item Env:CC_ENABLE_DEBUG_OUTPUT
           cargo build --release --locked --offline --manifest-path crates/codemode-gateway/Cargo.toml --target $t --target-dir target/gateway
           if ($LASTEXITCODE) { throw 'gateway build failed' }
-          $second = Get-Hashes
-          New-Item -ItemType Directory -Force evidence | Out-Null
-          $log = foreach ($k in $exe.Keys) { "$($first[$k]) $($second[$k]) $k" }
-          Set-Content -LiteralPath evidence/c05-build-hashes.txt -Value (@('first second name') + $log + "worker-only $workerOnly integrated-worker $($first['codemode-worker.exe'])")
-          foreach ($k in $exe.Keys) { if ($first[$k] -cne $second[$k]) { throw "unequal hashes for ${k}: no release" } }
-          if ($workerOnly -cne $first['codemode-worker.exe']) { throw 'Worker-only and integrated Worker hashes differ: no release' }
+          if ($env:ROLE -ceq 'rebuild' -and (Get-FileHash -Algorithm SHA256 -LiteralPath $worker).Hash.ToLowerInvariant() -cne $workerOnly) {
+            throw 'Worker-only and integrated Worker hashes differ: no release'
+          }
 
       # Runner evidence of S11 (C-06, C-16, C-18) on the bytes just built; the no-vcruntime assertion of P5-8.
       - name: Collect the runner evidence
+        if: matrix.role == 'release'
         run: |
           $t = 'x86_64-pc-windows-msvc'
           $images = [ordered]@{
@@ -158,7 +134,6 @@ jobs:
           foreach ($k in $images.Keys) { Note "$((Get-FileHash -Algorithm SHA256 -LiteralPath $images[$k]).Hash.ToLowerInvariant()) *$k" }
           foreach ($l in 'Cargo.lock', 'crates/codemode-gateway/Cargo.lock') { Note "$((Get-FileHash -Algorithm SHA256 -LiteralPath $l).Hash.ToLowerInvariant()) $l" }
           Note "approved root lock $env:APPROVED_ROOT_LOCK_SHA256"
-          Note (Get-Content -LiteralPath evidence/c05-build-hashes.txt | Select-Object -Last 1)
           Note (rustc -vV | Out-String)
 
           $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
@@ -166,7 +141,7 @@ jobs:
           if (-not $dumpbin) { throw 'dumpbin not found' }
 
           # C-06: the Worker feature tree and build tree equal the approved crate set in both directions; rquickjs stays pinned;
-          # the root lock equals the approved pin (the whole lock, so every package field); the Worker-only build matched.
+          # the root lock equals the approved pin (the whole lock, so every package field). The rebuild compares the Worker-only build.
           $allowed = 'codemode-worker', 'codemode-protocol', 'rquickjs', 'rquickjs-core', 'rquickjs-sys', 'hashbrown', 'foldhash', 'allocator-api2', 'equivalent', 'cc', 'find-msvc-tools', 'shlex'
           foreach ($e in @(@('features', 'c06-features.txt'), @('normal,build', 'c06-build-tree.txt'))) {
             $o = Native { cargo tree --locked --offline --target $t -p codemode-worker -e $e[0] --prefix none } $e[1]
@@ -177,7 +152,7 @@ jobs:
           }
           if ((Get-FileHash -Algorithm SHA256 -LiteralPath Cargo.lock).Hash.ToLowerInvariant() -cne $env:APPROVED_ROOT_LOCK_SHA256) { throw 'root Cargo.lock differs from the approved pin' }
           if (-not (Select-String -Path Cargo.toml -Pattern '^rquickjs = "=0\.15\.0"$' -Quiet)) { throw 'rquickjs is not pinned to =0.15.0' }
-          Note 'C-06 trees, rquickjs pin, root lock pin and Worker-only equality: pass'
+          Note 'C-06 trees, rquickjs pin and root lock pin: pass'
 
           # C-16 and P5-8: imports of every executable (delay imports included).
           $allowedDll = '^(kernel32|ws2_32|advapi32|ntdll|bcryptprimitives|api-ms-win-core-synch-l1-2-0|vcruntime140|api-ms-win-crt-[a-z0-9-]+)\.dll$'
@@ -195,7 +170,7 @@ jobs:
             Note "C-16 $k imports: $($dlls -join ' ')"
           }
 
-          # C-18: the two named images, the QuickJS library, and the real C compile invocations of the second clean build.
+          # C-18: the two named images, the QuickJS library, and the real C compile invocations of the release build.
           foreach ($k in 'codemode-worker.exe', 'codemode.exe') {
             $o = Native { & $dumpbin /nologo /headers /loadconfig $images[$k] } "c18-$k.txt"
             foreach ($p in 'Dynamic base', 'Control Flow Guard', 'CET compatible', 'CF instrumented', 'FID table present') {
@@ -229,22 +204,126 @@ jobs:
           Add-Content -LiteralPath evidence/SUMMARY.txt -Value "SHA256SUMS:", $lines
 
       - name: Upload the runner evidence
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.role == 'release' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-evidence-${{ github.run_id }}
           path: evidence
           if-no-files-found: warn
 
+      # Kept just longer than the 30 days a run may wait for the owner's approval.
+      - name: Upload the candidate
+        if: matrix.role == 'release'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: candidate
+          path: dist
+          if-no-files-found: error
+          retention-days: 35
+
+      - name: Upload the rebuild hashes
+        if: matrix.role == 'rebuild'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rebuild
+          path: |
+            dist/SHA256SUMS
+            evidence/worker-only.txt
+          if-no-files-found: error
+
+  candidate:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      sums: ${{ steps.compare.outputs.sums }}
+    steps:
+      # GitHub creates a missing environment without any protection, and the publish job would then run unattended.
+      - name: Check the publish gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          reviewers=$(gh api "repos/$GITHUB_REPOSITORY/environments/release" --jq '[.protection_rules[] | select(.type == "required_reviewers") | .reviewers[]] | length')
+          if ! [ "$reviewers" -ge 1 ]; then echo 'the release environment has no required reviewer' >&2; exit 1; fi
+
+      - name: Download the candidate
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: candidate
+          path: candidate
+
+      - name: Download the rebuild hashes
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rebuild
+          path: rebuild
+
+      # C-05: equal hashes from both builds, or no candidate.
+      - name: Compare the two builds
+        id: compare
+        run: |
+          cmp candidate/SHA256SUMS rebuild/dist/SHA256SUMS
+          [ "$(ls -A candidate | wc -l)" -eq 4 ]
+          [ "$(wc -l < candidate/SHA256SUMS)" -eq 3 ]
+          (cd candidate && sha256sum --strict -c SHA256SUMS)
+          { echo 'sums<<END'; cat candidate/SHA256SUMS; echo 'END'; } >> "$GITHUB_OUTPUT"
+          { echo "Candidate v$VERSION, commit $GITHUB_SHA"; echo '```'; cat candidate/SHA256SUMS; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+  # Waits for the owner's approval of the environment. No checkout and no build here: only the tested files.
+  publish:
+    needs: candidate
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      SUMS: ${{ needs.candidate.outputs.sums }}
+    steps:
+      - name: Download the candidate
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: candidate
+          path: dist
+
+      - name: Check the candidate bytes
+        run: |
+          printf '%s\n' "$SUMS" | cmp - dist/SHA256SUMS
+          (cd dist && sha256sum --strict -c SHA256SUMS)
+
+      # Before the attestation, which cannot be withdrawn. GITHUB_TOKEN cannot create a release whose commit adds or modifies a
+      # workflow file relative to the default branch.
+      - name: Check the tag and the workflow files
+        run: |
+          tag=$(git ls-remote "https://github.com/$GH_REPO" "refs/tags/v$VERSION")
+          if [ -n "$tag" ]; then echo "the tag v$VERSION already exists" >&2; exit 1; fi
+          workflows() { gh api "repos/$GH_REPO/contents/.github?ref=$1" --jq '.[] | select(.name == "workflows") | .sha'; }
+          candidate=$(workflows "$GITHUB_SHA")
+          main=$(workflows main)
+          if [ -z "$candidate" ] || [ "$candidate" != "$main" ]; then echo 'the workflow files on main changed: run a new candidate' >&2; exit 1; fi
+
       - name: Attest the three executables
-        if: ${{ !inputs.dry_run }}
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-checksums: dist/SHA256SUMS
 
-      # A draft only: the tag is created when the owner publishes it. Release notes carry the install steps and the asset hashes.
-      - name: Create the draft release
-        if: ${{ !inputs.dry_run }}
+      - name: Verify the attestations as the installer does
+        run: |
+          for f in codemode-gateway.exe codemode.exe codemode-worker.exe; do
+            gh attestation verify "dist/$f" --repo "$GH_REPO" --signer-workflow "$GH_REPO/.github/workflows/release.yml"
+          done
+
+      # gh creates a draft, uploads the assets and then publishes it. Release notes carry the install steps and the asset hashes.
+      - name: Publish the release
+        shell: pwsh
         run: |
           $rows = Get-Content -LiteralPath dist/SHA256SUMS | ForEach-Object { $h, $n = $_ -split ' \*', 2; "| ${n} | ${h} |" }
           $verify = 'gh attestation verify codemode.exe --repo wotjr1649/local-codemode --signer-workflow wotjr1649/local-codemode/.github/workflows/release.yml'
@@ -252,5 +331,5 @@ jobs:
             'Install: download codemode.exe from this release, check it with `' + $verify + '`, then run `codemode.exe install`. It downloads and checks the other two executables itself. See the README.', '',
             '| Asset | SHA-256 |', '| --- | --- |') + $rows + '| SHA256SUMS | (this file lists the three executables) |'
           Set-Content -LiteralPath notes.md -Value $notes
-          gh release create "v$env:VERSION" --draft --target $env:GITHUB_SHA --title "v$env:VERSION" --notes-file notes.md dist/codemode-gateway.exe dist/codemode.exe dist/codemode-worker.exe dist/SHA256SUMS
-          if ($LASTEXITCODE) { throw 'draft release failed' }
+          gh release create "v$env:VERSION" --target $env:GITHUB_SHA --title "v$env:VERSION" --notes-file notes.md dist/codemode-gateway.exe dist/codemode.exe dist/codemode-worker.exe dist/SHA256SUMS
+          if ($LASTEXITCODE) { throw 'publication failed' }
