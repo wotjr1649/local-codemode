@@ -37,15 +37,18 @@ use super::check;
 
 /// shortcut: 표준 사용자 토큰의 일반 그룹으로 잡은 잠정 목록이다. B-04에서 관측한 Worker 토큰으로 확정한다.
 /// Administrators(S-1-5-32-544)·Backup Operators(S-1-5-32-551) 같은 고권한 그룹은 넣지 않는다.
-const ALLOWED_GROUPS: [&str; 10] = [
+const ALLOWED_GROUPS: [&str; 13] = [
     "S-1-1-0",      // Everyone
     "S-1-2-0",      // LOCAL
     "S-1-2-1",      // CONSOLE LOGON
+    "S-1-5-2",      // NETWORK: the sign-in type of SSH
     "S-1-5-4",      // INTERACTIVE
     "S-1-5-11",     // Authenticated Users
+    "S-1-5-14",     // REMOTE INTERACTIVE LOGON: the sign-in type of RDP
     "S-1-5-15",     // This Organization
     "S-1-5-113",    // Local account
     "S-1-5-32-545", // Users
+    "S-1-5-32-555", // Remote Desktop Users: only the right to sign in remotely
     "S-1-5-64-10",  // NTLM Authentication
     "S-1-5-64-36",  // Cloud Account Authentication
 ];
@@ -825,6 +828,14 @@ mod tests {
             g("S-1-16-4096", 0x60),
         ];
         assert!(groups_allowed(&groups, HOST));
+    }
+
+    #[test]
+    fn remote_sign_in_groups_pass() {
+        // RDP, SSH, and the group a standard user needs for RDP.
+        for sid in ["S-1-5-14", "S-1-5-2", "S-1-5-32-555"] {
+            assert!(groups_allowed(&[g(sid, ENABLED)], HOST), "{sid}");
+        }
     }
 
     #[test]

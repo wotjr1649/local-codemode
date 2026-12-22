@@ -1298,10 +1298,15 @@ impl Backend for WindowsBackend {
             })
         });
         let moniker = p.moniker.get().map(Option::as_deref);
-        // 회수 뒤에는 열거하지 않고 이 실행의 키를 직접 연다. 열거만 Storage 이름 집합 차이 대체 판정에 쓴다.
-        let keys = keys_released(sid, moniker, p.keys_before.as_ref(), key_exists, || {
-            subkeys("Storage")
-        });
+        // After reclamation this run's keys are opened by name; enumeration serves only the `Storage` name difference.
+        let keys = keys_released(
+            sid,
+            moniker,
+            p.keys_before.as_ref(),
+            key_exists,
+            || subkeys("Storage"),
+            mapping_monikers,
+        );
         let released = released(&stopped, aces_released(aces), keys);
         // 열거 뒤에 붙은 드라이브는 deny 목록에 없으므로 probe 때와 다르면 위반이다(D-4). 읽지 못해도 위반이다.
         let violation = drives_changed(&p.drives, gate::drive_types());
@@ -1593,17 +1598,18 @@ struct AppContainerKeys {
     storage: BTreeSet<String>,
 }
 
-/// spec §6 (4). moniker는 Ready 때 읽은 `Mappings\<SID>`의 Moniker 값이다(Some(None)은 항목 없음, None은 읽지
-/// 못함). 생성 전 키가 이미 있었으면 이 실행의 것인지 모르므로 미확인, 회수 뒤 남았으면 실패다. 회수 뒤 관측은
-/// exists(상위 키, 이름)로 키를 직접 열어 본다. 동시 삭제로 열거 순번이 밀려 이 실행의 키를 건너뛰면 Verified로 새기
-/// 때문이다. Mappings 항목이 없었으면 storage_now(열거)로 생성 전후 Storage 이름 집합의 차이를 본다. 이때 새 Storage
-/// 키는 이 실행의 SID에 묶을 수 없어(다른 AppContainer 앱 것일 수 있다) 실패가 아니라 미확인이다(spec §6 (4)).
+/// spec §6 (4). `moniker` is the `Moniker` of `Mappings\<SID>` read at Ready (Some(None): no entry; None: unread). A key
+/// that existed before creation may not be this run's, so it is unconfirmed; one left after reclamation is a failure.
+/// The keys are opened by name (`exists`), because a concurrent delete shifts the enumeration index and could skip this
+/// run's key. Without a `Mappings` entry, a new `Storage` name cannot be tied to the run's SID: it is ignored only when
+/// the `Mappings` key of another SID carries it as its `Moniker`, and is unconfirmed otherwise.
 fn keys_released(
     sid: Option<&str>,
     moniker: Option<Option<&str>>,
     before: Option<&AppContainerKeys>,
     exists: impl Fn(&str, &str) -> io::Result<bool>,
     storage_now: impl FnOnce() -> io::Result<BTreeSet<String>>,
+    mappings_now: impl FnOnce() -> io::Result<Vec<(String, Option<String>)>>,
 ) -> Option<bool> {
     let (sid, moniker, before) = (sid?.to_ascii_lowercase(), moniker?, before?);
     if before.mappings.contains(&sid) || moniker.is_some_and(|m| before.storage.contains(m)) {
@@ -1613,11 +1619,29 @@ fn keys_released(
         Some(m) => exists("Storage", m).ok(),
         None => match storage_now() {
             Ok(now) if now.is_subset(&before.storage) => Some(false),
-            _ => None,
+            Ok(now) => mappings_now().ok().and_then(|mappings| {
+                let another_apps = |name: &String| {
+                    mappings
+                        .iter()
+                        .any(|(other, m)| *other != sid && m.as_ref() == Some(name))
+                };
+                now.difference(&before.storage)
+                    .all(another_apps)
+                    .then_some(false)
+            }),
+            Err(_) => None,
         },
     };
     let mapping_left = exists("Mappings", &sid).ok();
     rank(&[mapping_left.map(|l| !l), storage_left.map(|l| !l)])
+}
+
+/// Every `Mappings` key (lowercase SID) with its `Moniker`. One unreadable key fails the whole read.
+fn mapping_monikers() -> io::Result<Vec<(String, Option<String>)>> {
+    subkeys("Mappings")?
+        .into_iter()
+        .map(|sid| app_container_moniker(&sid).map(|moniker| (sid, moniker)))
+        .collect()
 }
 
 /// 회수 뒤 `APP_CONTAINER_KEY\parent\name`을 직접 연다. 읽기만 한다.
@@ -2932,9 +2956,56 @@ mod tests {
                 _ => k.storage.contains(name),
             })
         };
-        keys_released(sid, moniker, before, exists, || {
-            after.map(|k| k.storage.clone()).ok_or_else(denied)
-        })
+        keys_released(
+            sid,
+            moniker,
+            before,
+            exists,
+            || after.map(|k| k.storage.clone()).ok_or_else(denied),
+            || Ok(Vec::new()),
+        )
+    }
+
+    /// A run without a `Mappings` entry at Ready: a new `Storage` name is ignored only when a `Mappings` key of another
+    /// SID carries it.
+    #[test]
+    fn a_new_storage_key_is_ignored_only_when_another_app_maps_it() {
+        const SID: &str = "S-1-15-2-1-2-3";
+        let before = keys(&[], &["old"]);
+        type Mappings = io::Result<Vec<(String, Option<String>)>>;
+        let mapped = |sid: &str, moniker: &str| (sid.to_owned(), Some(moniker.to_owned()));
+        let judged = |new: &[&str], own_left: bool, mappings: Mappings| {
+            let now = keys(&[], new).storage;
+            keys_released(
+                Some(SID),
+                Some(None),
+                Some(&before),
+                |_, _| Ok(own_left),
+                || Ok(now),
+                || mappings,
+            )
+        };
+        let other = || Ok(vec![mapped("s-1-15-2-9", "app")]);
+        assert_eq!(judged(&["old", "app"], false, other()), Some(true));
+        assert_eq!(judged(&["app"], true, other()), Some(false));
+        assert_eq!(judged(&["app", "unmapped"], false, other()), None);
+        assert_eq!(judged(&["unmapped"], false, other()), None);
+        let own = Ok(vec![mapped("s-1-15-2-1-2-3", "app")]);
+        assert_eq!(judged(&["app"], false, own), None);
+        let no_moniker = Ok(vec![("s-1-15-2-9".to_owned(), None)]);
+        assert_eq!(judged(&["app"], false, no_moniker), None);
+        let unreadable = Err(io::Error::from_raw_os_error(5));
+        assert_eq!(judged(&["app"], false, unreadable), None);
+        // Without a new name the mappings are not read.
+        let unread = keys_released(
+            Some(SID),
+            Some(None),
+            Some(&before),
+            |_, _| Ok(false),
+            || Ok(before.storage.clone()),
+            || panic!("no new name"),
+        );
+        assert_eq!(unread, Some(true));
     }
 
     /// 리뷰 4: 회수 뒤 키는 직접 열어 보고, 없음(ERROR_FILE_NOT_FOUND) 말고 여는 오류는 Unknown이다. 남은 키가
@@ -2963,6 +3034,7 @@ mod tests {
                     })
                 },
                 || panic!("no enumeration when the moniker is known"),
+                || panic!("no enumeration when the moniker is known"),
             )
         };
         assert_eq!(open(ERROR_FILE_NOT_FOUND, ERROR_FILE_NOT_FOUND), Some(true));
@@ -2978,6 +3050,7 @@ mod tests {
                 Some(&before),
                 |_, _| key_presence(mapping),
                 || now,
+                || panic!("no new name"),
             )
         };
         assert_eq!(
