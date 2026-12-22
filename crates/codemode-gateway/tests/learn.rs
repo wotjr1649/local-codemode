@@ -1634,3 +1634,94 @@ async fn learn_diagnostics() {
         h.close().await;
     }
 }
+
+// ------------------------------------------ several open requests per link (long-parallel-runs S3)
+
+/// The same search query, told apart by its text.
+async fn search(
+    scope: &codemode_gateway::downstream::RequestScope<'_>,
+    query: &str,
+) -> Result<CallToolResponse, SendError> {
+    call(scope, SEARCH, json!({"query": query})).await
+}
+
+/// Starts `work` a moment later, so that the first caller's POST takes the first script step.
+async fn later<T>(work: impl std::future::Future<Output = T>) -> T {
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    work.await
+}
+
+/// One POST per open request, each on its own connection: an unanswered one holds no other, and dropping it drops its
+/// own connection alone.
+#[tokio::test(start_paused = true)]
+async fn learn_posts_run_at_the_same_time() {
+    let (connector, fake) = scripted(vec![discover_ok(), Step::Hold(Vec::new()), answered()]);
+    let ds = downstream(connector);
+    let (a, b) = (ds.begin(soon()), ds.begin(soon()));
+    let mut held = Box::pin(search(&a, "held"));
+    let out = tokio::select! {
+        biased;
+        _ = &mut held => panic!("unanswered"),
+        out = search(&b, "answered") => out,
+    };
+    assert!(out.is_ok(), "{out:?}");
+    assert_eq!(fake.requests().len(), 3);
+    assert_eq!(fake.dropped(), 2, "the discover and the answered call");
+    drop(held);
+    dropped_within(&fake, 1).await;
+    assert_eq!(ds.closed(), None, "one cancelled call closes nothing");
+}
+
+/// A reply over a cap latches the binding: its own call ends as a limit, the other open call as unknown.
+#[tokio::test(start_paused = true)]
+async fn learn_a_cap_on_one_post_ends_every_open_call() {
+    let (connector, fake) = scripted(vec![
+        discover_ok(),
+        Step::Hold(Vec::new()),
+        raw_total(RAW_CAP + 1),
+    ]);
+    let ds = downstream(connector);
+    let (a, b) = (ds.begin(soon()), ds.begin(soon()));
+    let (one, two) = tokio::join!(search(&a, "held"), later(search(&b, "large")));
+    assert_eq!(one.unwrap_err().call_state(), "outcome_unknown");
+    assert!(limited(&two), "{two:?}");
+    assert_eq!(ds.closed(), Some(SynthClose::Transport));
+    assert_eq!(fake.requests().len(), 3, "nothing is retried");
+}
+
+/// A 404 to a request that carried a session ID closes the link: both open calls end as unknown.
+#[tokio::test(start_paused = true)]
+async fn learn_a_session_loss_ends_every_open_call() {
+    let initialize = Step::Answer(Box::new(|req| {
+        let body = json!({"jsonrpc": "2.0", "id": req["id"], "result": {
+            "protocolVersion": "2025-11-25", "capabilities": {"tools": {}},
+            "serverInfo": {"name": "session", "version": "1"}}})
+        .to_string();
+        let mut out = head_of(
+            "200 OK",
+            &[
+                "Content-Type: application/json",
+                "Mcp-Session-Id: synthetic-session",
+                &format!("Content-Length: {}", body.len()),
+            ],
+        );
+        out.extend_from_slice(body.as_bytes());
+        out
+    }));
+    let empty = |status: &str| Step::Raw(head_of(status, &["Content-Length: 0"]));
+    let (connector, fake) = scripted(vec![
+        empty("400 Bad Request"),
+        initialize,
+        empty("202 Accepted"),
+        Step::Hold(Vec::new()),
+        empty("404 Not Found"),
+    ]);
+    let ds = downstream(connector);
+    let (a, b) = (ds.begin(soon()), ds.begin(soon()));
+    let (one, two) = tokio::join!(search(&a, "held"), later(search(&b, "lost")));
+    for out in [one, two] {
+        assert_eq!(out.unwrap_err().call_state(), "outcome_unknown");
+    }
+    assert_eq!(ds.closed(), Some(SynthClose::Exited));
+    assert_eq!(fake.requests().len(), 5, "nothing is retried");
+}

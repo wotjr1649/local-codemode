@@ -25,7 +25,7 @@ use rmcp::service::{
 };
 use rmcp::transport::async_rw::AsyncRwTransport;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, SemaphorePermit, watch};
 use tokio::time::{Instant, sleep_until, timeout_at};
 
 use crate::broker::{Decision, Principal, Registration, Target, decide};
@@ -242,6 +242,8 @@ struct Link {
     exit_owed: AtomicBool,
     /// An earlier child of this link was released with its exit unconfirmed: never cleared.
     unsettled: AtomicBool,
+    /// long-parallel-runs S3: the one place in flight of a `"parallel": false` link, taken in arrival order.
+    turn: Option<Semaphore>,
     /// server-scale S1: never stopped for idleness, eviction or collection cleanup.
     keep_alive: bool,
     /// server-scale S4: a tools/call send started on the current connection.
@@ -645,6 +647,7 @@ impl Downstream {
                     child: Mutex::new(None),
                     exit_owed: AtomicBool::new(false),
                     unsettled: AtomicBool::new(false),
+                    turn: (!server.parallel).then(|| Semaphore::new(1)),
                     keep_alive: server.keep_alive,
                     called: AtomicBool::new(false),
                     restarted: AtomicBool::new(false),
@@ -1494,7 +1497,7 @@ impl Downstream {
             if matches!(*link.phase.borrow(), Phase::Starting) {
                 link.stop_when_open.store(true, Ordering::SeqCst);
             } else {
-                self.stop(link);
+                self.stop(link, None);
             }
         }
     }
@@ -1641,11 +1644,12 @@ impl Downstream {
     }
 
     /// server-scale S3: stops one eviction candidate for a start (of the request of `budget`, if any): an open link
-    /// without `keepAlive` and with nothing in flight, that this request used or that no request refers to and has been
-    /// unused for [`EVICT_GRACE`]; the least recently used first. The link it stopped, if any.
+    /// without `keepAlive` and with nothing in flight, that this request used and no other live request did, or that
+    /// no request refers to and has been unused for [`EVICT_GRACE`]; the least recently used first. The link it
+    /// stopped, if any.
     fn evict(&self, budget: Option<&RequestBudget>) -> Option<Arc<Link>> {
         let now = Instant::now();
-        let candidate = self
+        let mut candidates: Vec<_> = self
             .links
             .iter()
             .filter_map(|link| {
@@ -1655,9 +1659,12 @@ impl Downstream {
                     && now.saturating_duration_since(since) >= EVICT_GRACE;
                 (own || idle).then_some((since, link))
             })
-            .min_by_key(|(since, _)| *since)
-            .map(|(_, link)| link.clone())?;
-        self.stop(&candidate).then_some(candidate)
+            .collect();
+        candidates.sort_by_key(|(since, _)| *since);
+        candidates
+            .into_iter()
+            .find(|(_, link)| self.stop(link, budget))
+            .map(|(_, link)| link.clone())
     }
 
     /// server-scale S3: the next instant an open link no request refers to becomes an eviction candidate by its grace.
@@ -1671,19 +1678,12 @@ impl Downstream {
             .min()
     }
 
-    /// server-scale S3: a normal stop of an open link: its connection closes as `Stopped` (the close watcher ends a
+    /// server-scale S3: a normal stop of an open link no other live request than `own` uses: its connection closes as `Stopped` (the close watcher ends a
     /// child and observes its exit), its start bound resets and it may start again on a later need. True when this
     /// call stopped it.
-    fn stop(&self, link: &Arc<Link>) -> bool {
+    fn stop(&self, link: &Arc<Link>, own: Option<&RequestBudget>) -> bool {
         let state = link.state();
-        if matches!(*link.phase.borrow(), Phase::Starting)
-            || state.closed().is_some()
-            || !state.flight_idle()
-        {
-            return false;
-        }
-        state.close(SynthClose::Stopped);
-        if state.closed() != Some(SynthClose::Stopped) {
+        if matches!(*link.phase.borrow(), Phase::Starting) || !state.stop_unused(own) {
             return false;
         }
         link.starts.store(0, Ordering::SeqCst);
@@ -1703,7 +1703,7 @@ impl Downstream {
             let due = (*link.idle_since.lock().unwrap())
                 .is_some_and(|since| now.saturating_duration_since(since) >= IDLE_STOP);
             if due && !link.keep_alive && !SynthState::requests_refer(&state) {
-                self.stop(link);
+                self.stop(link, None);
             }
         }
     }
@@ -2233,11 +2233,8 @@ async fn connect(
     let owner = state.join(&common.gate.unbound(deadline));
     state.set_negotiator(&owner);
     let connected = negotiate(common, link, state, deadline).await;
-    if connected.is_ok() {
-        // It stays the negotiator, so a startup line the SDK queued last is still owned, but no longer takes the
-        // connection's later messages.
-        state.idle(&owner);
-    } else {
+    // A connected link keeps the scope as its negotiator, so a startup line the SDK queued last is still owned.
+    if connected.is_err() {
         state.end_request(&owner);
     }
     connected
@@ -2626,10 +2623,10 @@ impl RequestScope<'_> {
         self.budget.bytes.load(Ordering::Relaxed)
     }
 
-    /// Makes `call` the relay call this scope serves. The receipt returned is bound to the next tools/call sent for
-    /// it and outlives the call's future: an abandoned call keeps what the guard accepted.
-    pub fn relay(&self, call: u64) -> Arc<Receipt> {
-        self.budget.bind_relay(call)
+    /// Starts a relay call of this scope. The receipt returned is bound to the next tools/call sent for it and
+    /// outlives the call's future: an abandoned call keeps what the guard accepted.
+    pub fn relay(&self) -> Arc<Receipt> {
+        self.budget.bind_relay()
     }
 
     /// One downstream tools/list; needs `Target::Server` allowed. The SDK cache is disabled, so this always sends.
@@ -2649,7 +2646,7 @@ impl RequestScope<'_> {
         let work = Work::List {
             cursor: params.cursor.clone(),
         };
-        let on = self.prepare(id, 1).await?;
+        let (on, _turn) = self.prepare(id, 1).await?;
         // The discovery that reads this page takes its metadata from this connection: part of its binding (S8).
         {
             let mut listed = self.listed.lock().unwrap();
@@ -2660,19 +2657,32 @@ impl RequestScope<'_> {
                 listed.push(guard::BindingEntry::Live(Arc::downgrade(&on.state)));
             }
         }
-        let (receipt, token) = self.issue(&on, work)?;
+        let (receipt, token) = self.issue(&on, work, None)?;
         let _sent = self.effects(id, &receipt, false);
         self.tag(&on, &mut params.meta, token.op);
-        self.race(&on, &receipt, false, on.peer.list_tools(Some(params)))
-            .await
+        // The SDK's cache lock spends cooperative budget before it takes the id and queues the line; unconstrained, it
+        // cannot yield in between, so lines reach the writer in id order.
+        let sent = tokio::task::coop::unconstrained(on.peer.list_tools(Some(params)));
+        self.race(&receipt, false, sent).await
     }
 
     /// One downstream tools/call through rmcp's variant-preserving call; needs `Target::Tool` allowed for this name.
-    /// The decision names the tool and the normalized arguments.
-    pub async fn call_tool(
+    /// The decision names the tool and the normalized arguments. The receipt of [`Self::relay`] is taken now, so
+    /// each call keeps its own however the calls are polled.
+    pub fn call_tool<'s>(
+        &'s self,
+        target: &'s Target,
+        params: CallToolRequestParams,
+    ) -> impl Future<Output = Result<CallToolResponse, SendError>> + 's {
+        let receipt = self.budget.take_relay();
+        self.call_with(target, params, receipt)
+    }
+
+    async fn call_with(
         &self,
         target: &Target,
         params: CallToolRequestParams,
+        relay: Option<Arc<Receipt>>,
     ) -> Result<CallToolResponse, SendError> {
         let Target::Tool(id, tool) = target else {
             return Err(SendError::Denied);
@@ -2693,13 +2703,13 @@ impl RequestScope<'_> {
             arguments: serde_json::Value::Object(params.arguments.clone().unwrap_or_default()),
         };
         // The call and its possible cancellation.
-        let on = self.prepare(id, 2).await?;
-        let (receipt, token) = self.issue(&on, work)?;
+        let (on, _turn) = self.prepare(id, 2).await?;
+        let (receipt, token) = self.issue(&on, work, relay)?;
         let _sent = self.effects(id, &receipt, true);
         self.tag(&on, &mut params.meta, token.op);
-        let mut out = self
-            .race(&on, &receipt, true, on.peer.call_tool_once(params))
-            .await;
+        // As for a list page: from taking the id to queueing the line there is no yield.
+        let sent = tokio::task::coop::unconstrained(on.peer.call_tool_once(params));
+        let mut out = self.race(&receipt, true, sent).await;
         if let Some(link) = ds.link(id)
             && restart_signal(link, &mut out)
         {
@@ -2730,9 +2740,14 @@ impl RequestScope<'_> {
 
     /// Issues the single-use decision for the one message the SDK is about to queue. The token retires exactly this
     /// operation's decision when it is dropped, however the operation ends.
-    fn issue<'o>(&self, on: &'o On, work: Work) -> Result<(Arc<Receipt>, Token<'o>), SendError> {
+    fn issue<'o>(
+        &self,
+        on: &'o On,
+        work: Work,
+        receipt: Option<Arc<Receipt>>,
+    ) -> Result<(Arc<Receipt>, Token<'o>), SendError> {
         on.state
-            .issue(&on.receive, work, on.generation)
+            .issue_with(&on.receive, work, on.generation, receipt)
             .map(|(receipt, op)| {
                 (
                     receipt,
@@ -2779,8 +2794,12 @@ impl RequestScope<'_> {
     }
 
     /// The request's scope on the ready link of server `id`, starting or waiting for the link within the request's
-    /// own deadline (S7).
-    async fn prepare(&self, id: &str, need: u32) -> Result<On, SendError> {
+    /// own deadline (S7), and on a `"parallel": false` link its turn, held until the operation ends.
+    async fn prepare(
+        &self,
+        id: &str,
+        need: u32,
+    ) -> Result<(On, Option<SemaphorePermit<'_>>), SendError> {
         if self.budget.list_changed.load(Ordering::Acquire) {
             return Err(SendError::Unavailable);
         }
@@ -2789,8 +2808,30 @@ impl RequestScope<'_> {
         }
         let ds = self.downstream;
         let link = ds.link(id).ok_or(SendError::Unavailable)?;
-        let (state, peer, generation) = ds.ready(link, &self.budget).await?;
-        let receive = self.join(&state);
+        let mut turn = None;
+        let on = loop {
+            let (state, peer, generation) = ds.ready(link, &self.budget).await?;
+            let receive = self.join(&state);
+            // A normal stop that came before this request joined lost nothing: the link starts again.
+            if state.closed() == Some(SynthClose::Stopped) {
+                continue;
+            }
+            let on = On {
+                state,
+                receive,
+                peer,
+                generation,
+            };
+            if let Some(queue) = &link.turn
+                && turn.is_none()
+            {
+                turn = self.turn(queue, &on).await?;
+                if on.state.closed() == Some(SynthClose::Stopped) {
+                    continue;
+                }
+            }
+            break on;
+        };
         // The send boundary enforces the budget; this only skips a send it would withhold.
         if self.budget.room() < need {
             return Err(SendError::ResourceLimit {
@@ -2798,12 +2839,41 @@ impl RequestScope<'_> {
                 received: false,
             });
         }
-        Ok(On {
-            state,
-            receive,
-            peer,
-            generation,
-        })
+        Ok((on, turn))
+    }
+
+    /// Waits in arrival order for the one place in flight of a `"parallel": false` link. The wait ends without the
+    /// place when the request may send nothing any more or the connection closed: [`Self::issue`] then refuses with
+    /// nothing sent.
+    async fn turn<'q>(
+        &self,
+        queue: &'q Semaphore,
+        on: &On,
+    ) -> Result<Option<SemaphorePermit<'q>>, SendError> {
+        let mut moved = on.state.watch_epoch();
+        let mut closed = on.state.watch_closed();
+        let mut host = self.budget.host_watch();
+        // Kept across wakes: the place in the queue stays.
+        let mut acquire = std::pin::pin!(queue.acquire());
+        loop {
+            if !self.budget.owner_live() || self.budget.tripped() || on.state.closed().is_some() {
+                return Ok(None);
+            }
+            tokio::select! {
+                biased;
+                () = sleep_until(self.deadline()) => return Err(SendError::Timeout { dispatched: false }),
+                _ = closed.changed() => {}
+                _ = moved.changed() => {}
+                () = async {
+                    match host.take() {
+                        Some(watch) => host = Some(watch.changed().await),
+                        None => std::future::pending().await,
+                    }
+                } => {}
+                () = self.budget.wait_tripped() => {}
+                permit = &mut acquire => return Ok(permit.ok()),
+            }
+        }
     }
 
     /// This request's scope on the connection of `state`, joined on its first use.
@@ -2826,7 +2896,6 @@ impl RequestScope<'_> {
     /// best-effort cancel on drop is then a duplicate that boundary withholds. Nothing here enqueues a cancel.
     async fn race<T>(
         &self,
-        on: &On,
         receipt: &Receipt,
         call: bool,
         work: impl Future<Output = Result<T, ServiceError>>,
@@ -2840,9 +2909,9 @@ impl RequestScope<'_> {
             } else {
                 SendError::ResourceLimit { dispatched: true, received: false }
             }),
-            // The remote transport ended this one request with no reply; classify below maps it by the receipt. A scope
-            // stops at its first failed request: the flag is never cleared, so a later request of it ends at once.
-            _ = on.receive.wait_failed() => Err(SendError::Closed),
+            // The remote transport ended this one operation with no reply; classify below maps it by the receipt. Its
+            // scope starts no further operation ([`SynthState::issue_with`]).
+            () = receipt.wait_failed() => Err(SendError::Closed),
             _ = sleep_until(self.deadline()) => Err(SendError::Timeout { dispatched: true }),
             r = work => r.map_err(|e| match e {
                 ServiceError::McpError(e) => SendError::Rpc(e),

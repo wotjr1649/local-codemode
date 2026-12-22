@@ -875,6 +875,9 @@ struct Queued {
     bytes: Vec<u8>,
     /// For a prepared `tool_result` success: what goes instead if a tools change or a cap trip is accepted first.
     alt: Option<Alt>,
+    /// For a `tool_result`: the receipts of its call's operations, held until the frame is written, so that a change
+    /// or cap trip is still charged to the request (long-parallel-runs S3, gateway §12.9).
+    _held: Vec<Arc<Receipt>>,
 }
 
 /// The classified error frame of one relayed call, built only if a tools change or a cap trip is accepted, or for a
@@ -1212,6 +1215,10 @@ impl Out {
     }
 
     fn enqueue_with(&self, kind: Kind, bytes: Vec<u8>, alt: Option<Alt>) {
+        self.enqueue_held(kind, bytes, alt, Vec::new());
+    }
+
+    fn enqueue_held(&self, kind: Kind, bytes: Vec<u8>, alt: Option<Alt>, held: Vec<Arc<Receipt>>) {
         let waker = {
             let mut h = self.held();
             let s = &mut *h;
@@ -1228,7 +1235,12 @@ impl Out {
                 self.violate_held(s);
             } else {
                 s.sent += len;
-                s.queue.push_back(Queued { kind, bytes, alt });
+                s.queue.push_back(Queued {
+                    kind,
+                    bytes,
+                    alt,
+                    _held: held,
+                });
             }
             s.waker.take()
         };
@@ -1261,6 +1273,7 @@ impl Out {
                             kind: Kind::Cancel,
                             bytes,
                             alt: None,
+                            _held: Vec::new(),
                         });
                     } else {
                         s.closing = true;
@@ -2139,7 +2152,7 @@ impl Open {
             }),
             lists: counters.tools_list.load(Ordering::Relaxed),
             calls: counters.tools_call.load(Ordering::Relaxed),
-            receipt: scope.relay(call_id),
+            receipt: scope.relay(),
         }
     }
 
@@ -2187,8 +2200,9 @@ impl ToCore {
     }
 
     /// A `tool_result` that a tools change or cap trip accepted before its first byte replaces with `alt`.
-    fn send_replaceable(&mut self, frame: Value, alt: Option<Alt>) {
-        self.out.enqueue_with(Kind::Result, Self::wire(&frame), alt);
+    fn send_replaceable(&mut self, frame: Value, alt: Option<Alt>, held: Vec<Arc<Receipt>>) {
+        self.out
+            .enqueue_held(Kind::Result, Self::wire(&frame), alt, held);
     }
 
     /// The one cancel, ordered behind a full handoff. True when no `run` byte was ever handed off: the frame is then
@@ -2474,6 +2488,7 @@ pub async fn run(
                     to_core.send_replaceable(
                         json!({"type": "tool_result", "call_id": call_id, "outcome": outcome}),
                         alt,
+                        scope.owner().take_held(),
                     );
                 }
             }
@@ -6069,7 +6084,7 @@ mod relay_order {
             w.send(json!({"type": "started"})).await;
             w.send(call(0)).await;
             w.verdicts(3).await;
-            let receipt = scope.relay(0);
+            let receipt = scope.relay();
             let target = echo_target();
             let mut first = Box::pin(scope.call_tool(&target, echo_params()));
             let calls = probe.calls.clone();
@@ -6197,7 +6212,7 @@ mod relay_order {
             w.send(json!({"type": "started"})).await;
             w.send(call(0)).await;
             w.verdicts(3).await;
-            let receipt = scope.relay(0);
+            let receipt = scope.relay();
             let target = echo_target();
             let mut first = Box::pin(scope.call_tool(&target, echo_params()));
             let answered = drive(&mut first, || false).await;
@@ -9312,7 +9327,7 @@ mod relay_order {
                 w.send(json!({"type": "started"})).await;
                 w.send(call(0)).await;
                 w.verdicts(3).await;
-                let receipt = scope.relay(0);
+                let receipt = scope.relay();
                 let target = echo_target();
                 let mut first = Box::pin(scope.call_tool(&target, echo_params()));
                 if received {
@@ -13429,7 +13444,7 @@ mod relay_order {
             t.clone()
         };
         let scope = ds.begin(Instant::now() + Duration::from_secs(30));
-        let receipt = scope.relay(0);
+        let receipt = scope.relay();
         let target = echo_target();
         let call = scope.call_tool(&target, echo_params());
         let control = async {
@@ -13569,7 +13584,7 @@ mod relay_order {
             t.clone()
         };
         let scope = ds.begin(Instant::now() + Duration::from_secs(30));
-        let receipt = scope.relay(0);
+        let receipt = scope.relay();
         let target = echo_target();
         let call = scope.call_tool(&target, echo_params());
         let control = async {
@@ -13708,7 +13723,7 @@ mod relay_order {
         let parsed = peer.lines().len();
         tally.lock().unwrap().hold_flush = true;
         let scope = ds.begin(Instant::now() + Duration::from_secs(30));
-        let receipt = scope.relay(0);
+        let receipt = scope.relay();
         let target = echo_target();
         let (drop_call, dropped) = tokio::sync::oneshot::channel::<()>();
         let call = async {
@@ -13747,7 +13762,7 @@ mod relay_order {
             drop_call.send(()).ok();
             // Overlapping work while the earlier operation is unsettled: nothing is handed off for it.
             let other = ds.begin(Instant::now() + PROBE);
-            let probe = other.relay(1);
+            let probe = other.relay();
             let refused = other.call_tool(&target, echo_params()).await;
             assert!(
                 refused.is_err(),
@@ -13836,7 +13851,7 @@ mod relay_order {
                     sent_counts(&ds),
                 );
                 let again = ds.begin(Instant::now() + Duration::from_secs(5));
-                let receipt = again.relay(2);
+                let receipt = again.relay();
                 let refused = again.call_tool(&target, echo_params()).await;
                 let error = refused.err();
                 assert_eq!(

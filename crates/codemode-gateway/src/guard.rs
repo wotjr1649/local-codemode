@@ -5,7 +5,7 @@
 //! send function every downstream message passes, where each request's message budget and write deadline apply. rmcp only sees lines the guard passed on, through in-memory
 //! pipes of at most [`PIPE_CAP`] bytes each way.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::{Future, poll_fn};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -1555,7 +1555,6 @@ pub(crate) struct Ticket {
     principal: Principal,
     scope: u64,
     generation: u64,
-    relay: Option<u64>,
     /// The operation's own serial: a queued line of an older operation of the same scope never matches it.
     op: u64,
 }
@@ -1568,6 +1567,9 @@ pub struct Receipt {
     /// When send start happened (server-scale S3: a send is a use of its link from then).
     started_at: std::sync::OnceLock<Instant>,
     reply: Mutex<Option<Reply>>,
+    /// The remote transport ended this operation with no reply (connect, handshake or I/O failure).
+    failed: AtomicBool,
+    failed_wake: Notify,
 }
 
 impl Receipt {
@@ -1577,7 +1579,7 @@ impl Receipt {
         Self {
             started: AtomicBool::new(true),
             started_at: std::sync::OnceLock::from(Instant::now()),
-            reply: Mutex::new(None),
+            ..Self::default()
         }
     }
 
@@ -1589,6 +1591,13 @@ impl Receipt {
     /// The first nonempty write poll of this call's line was made (`10 send start).
     pub fn started(&self) -> bool {
         self.started.load(Ordering::Acquire)
+    }
+
+    /// Resolves once the remote transport reports this operation ended with no reply.
+    pub(crate) async fn wait_failed(&self) {
+        while !self.failed.load(Ordering::Acquire) {
+            self.failed_wake.notified().await;
+        }
     }
 
     /// The complete reply the guard accepted for exactly this call.
@@ -1613,7 +1622,6 @@ impl Receipt {
 struct Pending {
     permit: Permit<Ticket>,
     receipt: Arc<Receipt>,
-    op: u64,
 }
 
 /// One downstream request sent and not yet answered or cancelled.
@@ -1698,8 +1706,12 @@ pub struct RequestBudget {
     /// A writer refused a message that did not match its decision: no later send of this request goes out.
     refused: AtomicBool,
     wake: Notify,
-    /// The relay call this request is serving and its receipt.
-    relay: Mutex<Option<(u64, Arc<Receipt>)>>,
+    /// The receipt of the relay call this request is serving.
+    relay: Mutex<Option<Arc<Receipt>>>,
+    /// A request that relays calls keeps each operation's receipt until that call's result is published
+    /// (long-parallel-runs S3, gateway §12.9): the operation stays open, so a change or cap trip still reaches it.
+    relayed: AtomicBool,
+    held: Mutex<Vec<Arc<Receipt>>>,
     /// When this request first lost the authority to keep its calls open (stop, Host cancel or end, a tools change, the
     /// receive cap, the message budget, a refusal): recorded by the event itself, once, for every link.
     lost: std::sync::OnceLock<Instant>,
@@ -1736,8 +1748,11 @@ pub struct RequestReceive {
     /// The id of the request most recently sent in this scope, and the raw evidence of its reply.
     current: Mutex<Option<String>>,
     reply: Mutex<Option<Reply>>,
-    /// The single-use decision for this scope's next work message.
-    pending: Mutex<Option<Pending>>,
+    /// The single-use decision of each operation whose line is not yet written, by operation serial.
+    pending: Mutex<BTreeMap<u64, Pending>>,
+    /// The operations issued and not yet settled, by serial: one is open while anybody still holds its receipt (its
+    /// consumer, or a relayed result not yet published), whether or not a reply arrived.
+    open: Mutex<BTreeMap<u64, std::sync::Weak<Receipt>>>,
     /// One past the highest operation serial issued for this scope (0: none): older serials are stale.
     issued: AtomicU64,
     /// The request's tools/call count when this scope's most recent call started (0: none): the link with the
@@ -1745,10 +1760,8 @@ pub struct RequestReceive {
     last_call: AtomicU32,
     /// The link's writer wake: a transition of this request reaches the writer directly.
     epoch: Arc<watch::Sender<u64>>,
-    /// The remote transport ended a request of this scope with no reply (connect, handshake or I/O failure): set by
-    /// [`SynthState::remote_failed`] and woken through `failed_wake`, never by the SDK.
+    /// The remote transport ended a request of this scope with no reply: the scope starts no further operation.
     failed: AtomicBool,
-    failed_wake: Notify,
 }
 
 impl std::ops::Deref for RequestReceive {
@@ -1793,6 +1806,8 @@ impl RequestBudget {
             refused: AtomicBool::new(false),
             wake: Notify::new(),
             relay: Mutex::new(None),
+            relayed: AtomicBool::new(false),
+            held: Mutex::default(),
             lost: std::sync::OnceLock::new(),
             first_end: std::sync::OnceLock::new(),
             handed: AtomicBool::new(false),
@@ -1832,6 +1847,11 @@ impl RequestBudget {
             }
         }
         budget
+    }
+
+    /// The request this budget belongs to: a first-list step's is its list.
+    fn root(&self) -> &Self {
+        self.parent.as_deref().map_or(self, Self::root)
     }
 
     // A Host cancellation is authoritative at guard acceptance. An SDK watcher
@@ -2027,14 +2047,14 @@ impl RequestBudget {
     fn refuse(&self) {
         self.stamp(Instant::now());
         self.refused.store(true, Ordering::Release);
-        self.wake.notify_one();
+        self.wake.notify_waiters();
     }
 
     fn charge(&self, bytes: usize) {
         self.bytes.fetch_add(bytes as u64, Ordering::Relaxed);
         if self.over_cap() {
             self.stamp(Instant::now());
-            self.wake.notify_one();
+            self.wake.notify_waiters();
         }
     }
 
@@ -2096,21 +2116,34 @@ impl RequestBudget {
     /// Resolves once the receive cap is exceeded, the tool list changed, the message budget is spent or a message
     /// was refused.
     pub async fn wait_tripped(&self) {
-        while !self.tripped() {
-            self.wake.notified().await;
+        loop {
+            // Every waiting operation of the request wakes: registered before the check, so no trip is missed.
+            let mut woken = std::pin::pin!(self.wake.notified());
+            woken.as_mut().enable();
+            if self.tripped() {
+                return;
+            }
+            woken.await;
         }
     }
 
-    /// Makes `call` the relay call this request serves: the next tools/call decision carries it, and the receipt
-    /// returned here becomes that call's receipt.
-    pub(crate) fn bind_relay(&self, call: u64) -> Arc<Receipt> {
+    /// Starts a relay call of this request: the receipt returned here is that of its next tools/call.
+    pub(crate) fn bind_relay(&self) -> Arc<Receipt> {
         let receipt = Arc::new(Receipt::default());
-        *self.relay.lock().unwrap() = Some((call, receipt.clone()));
+        *self.relay.lock().unwrap() = Some(receipt.clone());
+        self.relayed.store(true, Ordering::Relaxed);
         receipt
     }
 
-    fn relay_call(&self) -> Option<u64> {
-        self.relay.lock().unwrap().as_ref().map(|(call, _)| *call)
+    /// The receipts of the operations made for the relay call whose result is now queued: whoever writes that
+    /// result holds them until its last byte is out.
+    pub(crate) fn take_held(&self) -> Vec<Arc<Receipt>> {
+        std::mem::take(&mut *self.held.lock().unwrap())
+    }
+
+    /// Takes the relay call's receipt for the one operation that serves it.
+    pub(crate) fn take_relay(&self) -> Option<Arc<Receipt>> {
+        self.relay.lock().unwrap().take()
     }
 
     /// The Host cancelled this request, or the relay retires it, under the order gate `held` proves: abandoned on
@@ -2146,7 +2179,7 @@ impl RequestBudget {
         for scope in self.scopes() {
             scope.retire();
         }
-        self.wake.notify_one();
+        self.wake.notify_waiters();
         self.wake_writers();
     }
 
@@ -2167,12 +2200,12 @@ impl RequestReceive {
             ended: AtomicBool::new(false),
             current: Mutex::new(None),
             reply: Mutex::new(None),
-            pending: Mutex::new(None),
+            pending: Mutex::new(BTreeMap::new()),
+            open: Mutex::default(),
             issued: AtomicU64::new(0),
             last_call: AtomicU32::new(0),
             epoch: state.epoch.clone(),
             failed: AtomicBool::new(false),
-            failed_wake: Notify::new(),
         });
         let mut links = receive.budget.links.lock().unwrap();
         links.retain(|link| link.strong_count() > 0);
@@ -2208,27 +2241,16 @@ impl RequestReceive {
         *self.reply.lock().unwrap()
     }
 
-    /// The remote transport ended a request of this scope with no reply.
-    pub(crate) fn failed(&self) -> bool {
-        self.failed.load(Ordering::Acquire)
-    }
-
-    /// Resolves once the remote transport reports a request of this scope ended with no reply.
-    pub(crate) async fn wait_failed(&self) {
-        while !self.failed() {
-            self.failed_wake.notified().await;
-        }
-    }
-
-    /// Retires an unused decision (termination, a dropped future). Called under the order gate or with no gate
-    /// needed; never takes it.
+    /// Retires every unused decision (termination). Called under the order gate or with no gate needed; never takes
+    /// it.
     pub(crate) fn retire(&self) {
-        self.pending.lock().unwrap().take();
+        self.pending.lock().unwrap().clear();
     }
 
+    /// The newest operation with an unused decision.
     #[cfg(test)]
     pub(crate) fn pending_op(&self) -> Option<u64> {
-        self.pending.lock().unwrap().as_ref().map(|p| p.op)
+        self.pending.lock().unwrap().keys().next_back().copied()
     }
 }
 
@@ -2419,7 +2441,6 @@ pub struct SynthState {
     /// server-scale S5: the server's `tools/list_changed` count, shared by every connection of its link, and the
     /// catalog's wake for each notification.
     catalog: std::sync::OnceLock<(Arc<AtomicU64>, Arc<Notify>)>,
-    request: Mutex<Option<Arc<RequestReceive>>>,
     /// Requests not yet ended, by serial: the only owners a tagged downstream request can have.
     scopes: Mutex<HashMap<u64, Arc<RequestReceive>>>,
     serials: AtomicU64,
@@ -2542,7 +2563,6 @@ impl SynthState {
             epoch: Arc::new(watch::channel(0).0),
             in_flight: Mutex::new(HashMap::new()),
             catalog: std::sync::OnceLock::new(),
-            request: Mutex::new(None),
             scopes: Mutex::new(HashMap::new()),
             serials: AtomicU64::new(0),
             ops: AtomicU64::new(0),
@@ -2587,6 +2607,11 @@ impl SynthState {
         self.gate.host.get()?.upgrade()?.awaiting()
     }
 
+    /// Moves whenever an owner may have lost authority or its deadline moved.
+    pub(crate) fn watch_epoch(&self) -> watch::Receiver<u64> {
+        self.epoch.subscribe()
+    }
+
     /// Tells a blocked writer to recheck its owner's authority.
     pub(crate) fn revoke(&self) {
         self.epoch.send_modify(|v| *v = v.wrapping_add(1));
@@ -2602,6 +2627,11 @@ impl SynthState {
     /// reservation exactly once (the sent messages stay charged). Takes the order gate: call it with no gate held.
     pub fn close(&self, why: SynthClose) {
         let _gate = self.order().lock().unwrap();
+        self.latch(why);
+    }
+
+    /// [`Self::close`] with the order gate held. True when this was the first reason.
+    fn latch(&self, why: SynthClose) -> bool {
         let first = self.closed.send_if_modified(|c| {
             let first = c.is_none();
             if first {
@@ -2619,6 +2649,7 @@ impl SynthState {
                 }
             }
         }
+        first
     }
 
     pub fn closed(&self) -> Option<SynthClose> {
@@ -2641,7 +2672,7 @@ impl SynthState {
         self.closed.subscribe()
     }
 
-    /// Makes a request the active one, with its deadline, until [`Self::end_request`].
+    /// A request with its deadline and its scope on this connection, until [`Self::end_request`].
     pub fn begin_request(self: &Arc<Self>, deadline: Instant) -> Arc<RequestReceive> {
         let _gate = self.order().lock().unwrap();
         let budget =
@@ -2668,8 +2699,7 @@ impl SynthState {
         self.join_held(budget)
     }
 
-    /// This connection's scope of the request that owns `budget` (S7), made the active one until
-    /// [`Self::end_request`]. Takes the order gate: call it with no gate held.
+    /// This connection's scope of the request that owns `budget` (S7), until [`Self::end_request`]. Takes the order gate: call it with no gate held.
     pub(crate) fn join(self: &Arc<Self>, budget: &Arc<RequestBudget>) -> Arc<RequestReceive> {
         let _gate = self.order().lock().unwrap();
         self.join_held(budget.clone())
@@ -2679,7 +2709,6 @@ impl SynthState {
         let serial = self.serials.fetch_add(1, Ordering::Relaxed);
         let receive = RequestReceive::new(budget, serial, self);
         self.scopes.lock().unwrap().insert(serial, receive.clone());
-        *self.request.lock().unwrap() = Some(receive.clone());
         receive
     }
 
@@ -2693,23 +2722,8 @@ impl SynthState {
             receive.retire();
             mark_owed(&mut self.in_flight.lock().unwrap(), receive);
             self.scopes.lock().unwrap().remove(&receive.serial);
-            let mut active = self.request.lock().unwrap();
-            if active.as_ref().is_some_and(|a| a.serial == receive.serial) {
-                *active = None;
-            }
         }
         self.revoke();
-    }
-
-    /// A link start's own scope stops being the active request once the start connected: the connection's later
-    /// messages are charged outside any request until a request joins. It stays the negotiator, so a startup line
-    /// the SDK queued last is still owned (S7: the start is charged to no request).
-    pub(crate) fn idle(&self, receive: &RequestReceive) {
-        let _gate = self.order().lock().unwrap();
-        let mut active = self.request.lock().unwrap();
-        if active.as_ref().is_some_and(|a| a.serial == receive.serial) {
-            *active = None;
-        }
     }
 
     /// Whether any request still refers to this connection: a scope or a joined-connection entry besides the start's own
@@ -2758,18 +2772,20 @@ impl SynthState {
     /// metadata request of it is retired. Takes the order gate: call it with no gate held.
     pub(crate) fn retire_op(&self, owner: &RequestReceive, op: u64) {
         let _gate = self.order().lock().unwrap();
-        let mut pending = owner.pending.lock().unwrap();
-        if pending.as_ref().is_some_and(|p| p.op == op) {
-            pending.take();
+        if owner.pending.lock().unwrap().remove(&op).is_some() {
+            owner.open.lock().unwrap().remove(&op);
             return;
         }
-        drop(pending);
         let now = Instant::now();
         let mut flight = self.in_flight.lock().unwrap();
         let ours = |f: &Flight| std::ptr::eq(&*f.owner, owner) && f.op == Some(op);
         let before = flight.len();
         flight.retain(|_, f| f.reserved || !ours(f));
         let mut changed = flight.len() != before;
+        // A cancelled operation is open no more; an answered one stays open for whoever still holds its receipt.
+        if changed || flight.values().any(ours) {
+            owner.open.lock().unwrap().remove(&op);
+        }
         for f in flight.values_mut().filter(|f| ours(f)) {
             changed |= f.owed_at.is_none();
             f.owed_at.get_or_insert(now);
@@ -2797,50 +2813,112 @@ impl SynthState {
         *self.negotiator.lock().unwrap() = Some(Arc::downgrade(receive));
     }
 
-    fn active(&self) -> Option<Arc<RequestReceive>> {
-        self.request.lock().unwrap().clone()
+    /// long-parallel-runs S3: the requests with an operation open on this connection: one issued and not yet settled,
+    /// or a message sent (a negotiation's too) and neither answered nor cancelled. Read under the order gate.
+    fn open_owners(&self) -> Vec<Arc<RequestReceive>> {
+        let flight = self.in_flight.lock().unwrap();
+        self.scopes
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|scope| {
+                scope
+                    .open
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .any(|receipt| receipt.strong_count() > 0)
+                    || flight
+                        .values()
+                        .any(|f| f.owed_at.is_none() && Arc::ptr_eq(&f.owner, scope))
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// server-scale S3, long-parallel-runs S4 (e): latches a normal stop, only when nothing is open or about to be
+    /// sent and no live request other than `own` uses the connection. Decided under the order gate, so a request
+    /// either joined first, and keeps the connection, or finds it closed. True when this call stopped it.
+    pub(crate) fn stop_unused(&self, own: Option<&RequestBudget>) -> bool {
+        let _gate = self.order().lock().unwrap();
+        let negotiator = self.negotiator.lock().unwrap().clone();
+        let used = !self.flight_idle()
+            || self.scopes.lock().unwrap().values().any(|scope| {
+                !scope.pending.lock().unwrap().is_empty()
+                    || (!negotiator
+                        .as_ref()
+                        .is_some_and(|n| std::ptr::eq(n.as_ptr(), Arc::as_ptr(scope)))
+                        && !own.is_some_and(|own| std::ptr::eq(own.root(), scope.budget.root())))
+            });
+        !used && self.latch(SynthClose::Stopped)
     }
 
     fn charge_outside(&self, bytes: usize) -> bool {
         self.window.lock().unwrap().charge(bytes)
     }
 
-    /// Issues the single-use decision for `owner`'s next work message: the authorized `work` on the connection
-    /// generation the caller saw. It is refused for a dead or tripped owner, a closed connection, or a
-    /// generation that is no longer the current one. An unused earlier decision of the scope is retired.
-    pub(crate) fn issue(
+    /// Issues the single-use decision for one operation of `owner`: the authorized `work` on the connection
+    /// generation the caller saw, with `receipt` when the relay call already holds one. It is refused for a dead or
+    /// tripped owner, a scope one of whose requests the transport failed, a closed connection, or a generation that
+    /// is no longer the current one. The decisions of the scope's other operations stay.
+    pub(crate) fn issue_with(
         &self,
         owner: &Arc<RequestReceive>,
         work: Work,
         seen: u64,
+        receipt: Option<Arc<Receipt>>,
     ) -> Option<(Arc<Receipt>, u64)> {
         let principal = self.principal?;
         let _gate = self.order().lock().unwrap();
-        if !owner.owner_live() || owner.tripped() || self.closed().is_some() {
+        if !owner.owner_live()
+            || owner.tripped()
+            || owner.failed.load(Ordering::Acquire)
+            || self.closed().is_some()
+        {
             return None;
         }
-        let relay = owner.relay.lock().unwrap().clone();
         let op = self.ops.fetch_add(1, Ordering::Relaxed);
         let ticket = |generation| Ticket {
             work: work.clone(),
             principal,
             scope: owner.serial,
             generation,
-            relay: relay.as_ref().map(|(call, _)| *call),
             op,
         };
         let permit = Permit::issue(ticket(seen), Some(&ticket(self.generation())))?;
-        let receipt = match (&work, relay) {
-            (Work::Call { .. }, Some((_, receipt))) => receipt,
-            _ => Arc::new(Receipt::default()),
-        };
+        let receipt = receipt.unwrap_or_default();
         owner.issued.store(op + 1, Ordering::Release);
-        *owner.pending.lock().unwrap() = Some(Pending {
-            permit,
-            receipt: receipt.clone(),
+        owner
+            .open
+            .lock()
+            .unwrap()
+            .insert(op, Arc::downgrade(&receipt));
+        if owner.budget.relayed.load(Ordering::Relaxed) {
+            owner.budget.held.lock().unwrap().push(receipt.clone());
+        }
+        owner.pending.lock().unwrap().insert(
             op,
-        });
+            Pending {
+                permit,
+                receipt: receipt.clone(),
+            },
+        );
         Some((receipt, op))
+    }
+
+    /// [`Self::issue_with`] for a call whose relay receipt, if any, is still the request's to take.
+    #[cfg(test)]
+    pub(crate) fn issue(
+        &self,
+        owner: &Arc<RequestReceive>,
+        work: Work,
+        seen: u64,
+    ) -> Option<(Arc<Receipt>, u64)> {
+        let receipt = match work {
+            Work::Call { .. } => owner.take_relay(),
+            Work::List { .. } => None,
+        };
+        self.issue_with(owner, work, seen, receipt)
     }
 
     /// Parses one line rmcp wrote and prepares the complete bounded frame: the tag removed, the delimiter added.
@@ -2894,6 +2972,7 @@ impl SynthState {
             },
             class,
             bound: None,
+            polled: None,
         })
     }
 
@@ -2929,7 +3008,7 @@ impl SynthState {
             if !f.reserved && f.owner.room() < 1 {
                 f.owner.stamp(now);
                 f.owner.over_budget.store(true, Ordering::Relaxed);
-                f.owner.wake.notify_one();
+                f.owner.wake.notify_waiters();
                 return Err(Refused::Quiet);
             }
             f.owner.messages.fetch_add(1, Ordering::Relaxed);
@@ -2965,7 +3044,7 @@ impl SynthState {
         if live && !fits {
             owner.stamp(now);
             owner.over_budget.store(true, Ordering::Relaxed);
-            owner.wake.notify_one();
+            owner.wake.notify_waiters();
         }
         if !(live && fits) {
             return Err(Refused::Quiet);
@@ -2988,25 +3067,14 @@ impl SynthState {
                         principal,
                         scope,
                         generation: self.generation(),
-                        relay: owner.relay_call(),
                         op,
                     };
-                    let pending = {
-                        let mut slot = owner.pending.lock().unwrap();
-                        if slot.as_ref().is_some_and(|p| p.op == op) {
-                            slot.take()
-                        } else {
-                            drop(slot);
-                            // A line of an operation this scope already issued (retired, consumed or replaced) never
-                            // takes, retires or reassigns another operation's decision; an operation never issued
-                            // for it is refused.
-                            if op < owner.issued.load(Ordering::Acquire) {
-                                return Err(Refused::Quiet);
-                            }
-                            owner.refuse();
-                            return Err(Refused::Mismatch);
-                        }
-                    };
+                    let pending = owner.pending.lock().unwrap().remove(&op);
+                    // A line of an operation this scope already issued (retired or consumed) never takes another
+                    // operation's decision; an operation never issued for it is refused.
+                    if pending.is_none() && op < owner.issued.load(Ordering::Acquire) {
+                        return Err(Refused::Quiet);
+                    }
                     let Some(bound) =
                         pending.and_then(|p| p.permit.consume(Some(&actual)).then_some(p.receipt))
                     else {
@@ -3151,7 +3219,7 @@ impl SynthState {
                     // The same refusal as a send with no room (§10.7): the request ends over its budget.
                     f.owner.stamp(now);
                     f.owner.over_budget.store(true, Ordering::Relaxed);
-                    f.owner.wake.notify_one();
+                    f.owner.wake.notify_waiters();
                     return Continue::Spent;
                 }
                 f.owner.messages.fetch_add(1, Ordering::Relaxed);
@@ -3162,17 +3230,18 @@ impl SynthState {
     }
 
     /// The remote transport ended request `key` with no reply and no violation (connect, handshake or I/O failure):
-    /// only that request's scope sees it, and the connection stays usable.
+    /// only that operation sees it, and the connection stays usable.
     pub(crate) fn remote_failed(&self, key: &str) {
-        let owner = self
+        let failed = self
             .in_flight
             .lock()
             .unwrap()
             .get(key)
-            .map(|f| f.owner.clone());
-        if let Some(owner) = owner {
+            .map(|f| (f.owner.clone(), f.receipt.clone()));
+        if let Some((owner, receipt)) = failed {
             owner.failed.store(true, Ordering::Release);
-            owner.failed_wake.notify_one();
+            receipt.failed.store(true, Ordering::Release);
+            receipt.failed_wake.notify_one();
         }
     }
 
@@ -3230,7 +3299,7 @@ impl SynthState {
         if let Some(owner) = owner {
             owner.remote_limit.store(true, Ordering::Release);
             owner.stamp(Instant::now());
-            owner.wake.notify_one();
+            owner.wake.notify_waiters();
         }
     }
 
@@ -3266,6 +3335,7 @@ impl SynthState {
         {
             return Poll::Ready(self.lose(line));
         }
+        line.polled.get_or_insert_with(Instant::now);
         match Pin::new(&mut *w).poll_write(cx, &line.bytes[line.offset..]) {
             Poll::Pending => Poll::Pending,
             // A zero completion on a nonempty buffer or an error: no refund, no replay, no cancel.
@@ -3349,6 +3419,7 @@ impl SynthState {
                 tag: Tag::None,
                 class: Class::Cancel { target: Some(key) },
                 bound: None,
+                polled: None,
             }),
             None,
         )
@@ -3530,6 +3601,8 @@ struct Line {
     tag: Tag,
     class: Class,
     bound: Option<Bound>,
+    /// When the line's first poll was made.
+    polled: Option<Instant>,
 }
 
 enum Refused {
@@ -3673,10 +3746,13 @@ async fn synth_inbound_lines<R: AsyncRead + Unpin>(
                     let _gate = state.order().lock().unwrap();
                     let mut flight = state.in_flight.lock().unwrap();
                     let entry = flight.get(&key).filter(|f| f.handed).cloned();
-                    let active = state
-                        .active()
-                        .filter(|a| entry.as_ref().is_some_and(|f| Arc::ptr_eq(&f.owner, a)));
-                    if let Some(r) = &active {
+                    // long-parallel-runs S3: a reply belongs to the owner of its wire id while that scope has not
+                    // ended, whichever other requests use the connection.
+                    let owner = entry
+                        .as_ref()
+                        .map(|f| f.owner.clone())
+                        .filter(|o| !o.ended.load(Ordering::Acquire));
+                    if let Some(r) = &owner {
                         r.charge(bytes);
                         if r.tripped() {
                             state.revoke();
@@ -3687,7 +3763,7 @@ async fn synth_inbound_lines<R: AsyncRead + Unpin>(
                     // of them is late, whether or not the SDK side has noticed yet.
                     // A call whose own consumer was lost (its flight carries the loss) is late too, though its scope may
                     // be live: its reply never changes the receipt or the owed cancellation.
-                    let accepted = active.clone().filter(|r| {
+                    let accepted = owner.clone().filter(|r| {
                         Instant::now() < r.deadline()
                             && !r.tripped()
                             && r.owner_live()
@@ -3715,7 +3791,7 @@ async fn synth_inbound_lines<R: AsyncRead + Unpin>(
                             if entry.as_ref().is_some_and(|f| !f.reserved) {
                                 flight.remove(&key);
                             }
-                            Some(active.is_some())
+                            Some(owner.is_some())
                         }
                     }
                 };
@@ -3731,7 +3807,7 @@ async fn synth_inbound_lines<R: AsyncRead + Unpin>(
             Message::Notification { method } => {
                 let list_changed = method == "notifications/tools/list_changed";
                 // Invalidation is ordered with the writer's decision and first poll.
-                let active = {
+                let open = {
                     let _gate = state.order().lock().unwrap();
                     if list_changed {
                         // server-scale S5, S6: the catalog drops this server's entry, and a prepared result bound to
@@ -3741,43 +3817,44 @@ async fn synth_inbound_lines<R: AsyncRead + Unpin>(
                             wake.notify_one();
                         }
                     }
-                    let active = state.active();
-                    if let Some(r) = &active {
+                    // long-parallel-runs S3: charged to every request with an operation open here, and a tools change
+                    // ends each of them.
+                    let open = state.open_owners();
+                    for r in &open {
                         r.charge(bytes);
                         if list_changed {
                             r.stamp(Instant::now());
                             r.list_changed.store(true, Ordering::Relaxed);
                         }
-                    } else if list_changed
+                    }
+                    // A reply that joined this connection may still wait for its first byte: only that publication is
+                    // invalidated, never one that did not use this link (S8). Nothing is charged to it.
+                    if list_changed
                         && let Some(r) = state.awaiting()
                         && r.joined(state)
                     {
-                        // Idle for new work, but a reply that joined this connection still waits for its first byte:
-                        // only that publication is invalidated, never one that did not use this link (S8). The
-                        // notification itself is charged outside any request, as before.
                         r.stamp(Instant::now());
                         r.list_changed.store(true, Ordering::Relaxed);
+                        r.wake.notify_waiters();
                     }
-                    active
+                    open
                 };
-                match active {
-                    Some(r) => {
-                        if list_changed {
-                            r.wake.notify_one();
-                        }
-                        if r.tripped() {
-                            state.revoke();
-                        }
+                if open.is_empty() {
+                    if !state.charge_outside(line.len()) {
+                        return Some(SynthClose::OutsideWindow);
                     }
-                    None => {
-                        if !state.charge_outside(line.len()) {
-                            return Some(SynthClose::OutsideWindow);
-                        }
-                        if state.held_outside.load(Ordering::Relaxed) >= OUTSIDE_QUEUE {
-                            return Some(SynthClose::OutsideQueue);
-                        }
-                        state.held_outside.fetch_add(1, Ordering::Relaxed);
-                        outside = true;
+                    if state.held_outside.load(Ordering::Relaxed) >= OUTSIDE_QUEUE {
+                        return Some(SynthClose::OutsideQueue);
+                    }
+                    state.held_outside.fetch_add(1, Ordering::Relaxed);
+                    outside = true;
+                }
+                for r in open {
+                    if list_changed {
+                        r.wake.notify_waiters();
+                    }
+                    if r.tripped() {
+                        state.revoke();
                     }
                 }
             }
@@ -3914,7 +3991,17 @@ async fn deliver<W: AsyncWrite + Unpin>(
             observe_prefix(to_synth, &line).await;
             return false;
         }
+        // long-parallel-runs S3: a stdio line not fully handed over in time would hold every other request of the
+        // link. A remote link's line only goes into the transport's own pipe.
+        let stall =
+            (!state.remote).then(|| line.polled.unwrap_or_else(Instant::now) + WRITE_DEADLINE);
+        if line.polled.is_some() && stall.is_some_and(|end| Instant::now() >= end) {
+            state.close(SynthClose::WriteStalled);
+            observe_prefix(to_synth, &line).await;
+            return false;
+        }
         let stop = owed.map_or_else(|| state.horizon(&line), |end| end.min(state.horizon(&line)));
+        let stop = stall.map_or(stop, |end| end.min(stop));
         let until = owed_horizon.map_or(stop, |h| h.min(stop));
         let step = tokio::select! {
             biased;
@@ -4819,7 +4906,7 @@ mod tests {
         let owner = r.state.begin_request(far());
         r.adapter.push(&[Act::Take(ALL), Act::Take(ALL)]);
         // Call 0 is answered.
-        let first = owner.bind_relay(0);
+        let first = owner.bind_relay();
         issue(&r, &owner, &synthetic());
         put(&mut r, call_line(&owner, json!(1), &synthetic())).await;
         settle().await;
@@ -4827,7 +4914,7 @@ mod tests {
         settle().await;
         assert_eq!(first.state(), crate::result::RESPONSE_RECEIVED);
         // Call 1 starts and is never answered; the scope's latest-send evidence is reset, call 0's receipt is not.
-        let second = owner.bind_relay(1);
+        let second = owner.bind_relay();
         issue(&r, &owner, &synthetic());
         put(&mut r, call_line(&owner, json!(2), &synthetic())).await;
         settle().await;
@@ -4835,11 +4922,78 @@ mod tests {
         assert!(owner.reply().is_none());
         assert_eq!(first.state(), crate::result::RESPONSE_RECEIVED);
         // A call that never reached send start stays not dispatched, and abandoning keeps every receipt.
-        let third = owner.bind_relay(2);
+        let third = owner.bind_relay();
         r.state.abandon(&owner);
         assert_eq!(third.state(), crate::result::NOT_DISPATCHED);
         assert_eq!(second.state(), crate::result::OUTCOME_UNKNOWN);
         assert_eq!(first.state(), crate::result::RESPONSE_RECEIVED);
+    }
+
+    /// long-parallel-runs S4 (b): issuing a decision voids no other; each is consumed by its own operation's line,
+    /// once, and each receipt is that operation's own.
+    #[tokio::test(start_paused = true)]
+    async fn two_unused_decisions_are_each_consumed_once() {
+        let mut r = rig();
+        let owner = r.state.begin_request(far());
+        r.adapter
+            .push(&[Act::Take(ALL), Act::Take(ALL), Act::Take(ALL)]);
+        let first = issue(&r, &owner, &synthetic());
+        let first_op = owner.pending_op().unwrap();
+        let second = issue(&r, &owner, &synthetic());
+        let second_op = owner.pending_op().unwrap();
+        for (op, id) in [(first_op, 1), (second_op, 2), (first_op, 3)] {
+            put(
+                &mut r,
+                queued_line(owner.serial(), op, json!(id), &synthetic()),
+            )
+            .await;
+            settle().await;
+        }
+        let sent = r.adapter.sent();
+        assert_eq!(
+            sent.iter().map(|v| v["id"].clone()).collect::<Vec<_>>(),
+            [json!(1), json!(2)],
+            "a consumed decision serves no second line"
+        );
+        assert!(!owner.tripped(), "the repeated line is only withheld");
+        r.synth_out.write_all(&reply_line(2)).await.unwrap();
+        settle().await;
+        assert_eq!(second.state(), crate::result::RESPONSE_RECEIVED);
+        assert_eq!(first.state(), crate::result::OUTCOME_UNKNOWN);
+    }
+
+    /// long-parallel-runs S3: a line that is stopped after part of it went out closes the connection, which ends the
+    /// other open call as unknown.
+    #[tokio::test(start_paused = true)]
+    async fn a_half_written_stopped_line_ends_every_open_call() {
+        let mut r = rig();
+        let other = r.state.begin_request(far());
+        let stopping = r
+            .state
+            .begin_request(Instant::now() + Duration::from_secs(1));
+        r.adapter.push(&[Act::Take(ALL), Act::Take(10)]);
+        let receipt = issue(&r, &other, &synthetic());
+        put(&mut r, call_line(&other, json!(1), &synthetic())).await;
+        settle().await;
+        assert_eq!(receipt.state(), crate::result::OUTCOME_UNKNOWN);
+        let half = issue(&r, &stopping, &synthetic());
+        put(&mut r, call_line(&stopping, json!(2), &synthetic())).await;
+        settle().await;
+        assert_eq!(r.state.closed(), None, "the second line is half out");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(
+            r.state.closed().is_some(),
+            "the stopped half line closed it"
+        );
+        assert_eq!(half.state(), crate::result::OUTCOME_UNKNOWN);
+        assert_eq!(receipt.state(), crate::result::OUTCOME_UNKNOWN);
+        assert!(
+            r.state.flight_idle(),
+            "no call of the connection stays open"
+        );
+        r.synth_out.write_all(&reply_line(1)).await.ok();
+        settle().await;
+        assert_eq!(receipt.state(), crate::result::OUTCOME_UNKNOWN);
     }
 
     #[tokio::test(start_paused = true)]
@@ -5012,12 +5166,12 @@ mod tests {
         );
 
         let owner = r.state.begin_request(far());
-        let first = owner.bind_relay(0);
+        let first = owner.bind_relay();
         issue(&r, &owner, &synthetic());
         put(&mut r, call_line(&owner, json!(2), &synthetic())).await;
         // The first operation's consumer goes away before its line is polled; an identical one is decided.
         owner.retire();
-        let second = owner.bind_relay(1);
+        let second = owner.bind_relay();
         issue(&r, &owner, &synthetic());
         settle().await;
         assert_eq!(r.adapter.polls(), 1, "still the blocker's line");
@@ -6454,11 +6608,11 @@ mod tests {
 
     /// B2-R2 clock control, a distinct operation's own blocking adapter. A's deadline passes while B's line is a
     /// pending zero-handoff write; no wake is given. A's cancel never gains precedence behind B's pending line (it
-    /// is not polled), and its original window, which started at A's deadline, closes the connection exactly five
-    /// seconds after that deadline. Expected on the product-fix-2 bytes: passes (the in-line horizon wake).
+    /// is not polled), and B's line, not handed over five seconds after its first poll, closes the connection
+    /// (long-parallel-runs S3), which is before A's own window ends.
     #[tokio::test(start_paused = true)]
-    async fn controls_r2_clock_a_deadline_behind_a_pending_distinct_line_keeps_its_original_window()
-    {
+    async fn controls_r2_clock_a_pending_distinct_line_stalls_the_link_before_the_original_window_ends()
+     {
         let mut r = rig();
         let deadline = Instant::now() + Duration::from_secs(3);
         let a = r.state.begin_request(deadline);
@@ -6469,6 +6623,7 @@ mod tests {
         let taken = r.adapter.taken();
         let b = r.state.begin_request(far());
         issue(&r, &b, &synthetic());
+        let first_poll = Instant::now();
         put(&mut r, call_line(&b, json!(4), &synthetic())).await;
         settle().await;
         assert_eq!(
@@ -6480,9 +6635,9 @@ mod tests {
         assert_eq!(r.adapter.taken(), taken);
         assert_eq!(r.adapter.fresh(), 2, "no cancel behind B's pending line");
         assert_eq!(r.state.closed(), None);
-        tokio::time::sleep_until(deadline + WRITE_DEADLINE - Duration::from_millis(200)).await;
-        assert_eq!(r.state.closed(), None, "inside A's original window");
-        tokio::time::sleep_until(deadline + WRITE_DEADLINE + Duration::from_millis(200)).await;
+        tokio::time::sleep_until(first_poll + WRITE_DEADLINE - Duration::from_millis(200)).await;
+        assert_eq!(r.state.closed(), None, "inside B's write window");
+        tokio::time::sleep_until(first_poll + WRITE_DEADLINE + Duration::from_millis(200)).await;
         assert_eq!(r.state.closed(), Some(SynthClose::WriteStalled));
         assert_eq!(r.adapter.fresh(), 2);
         assert_eq!(r.adapter.taken(), taken);

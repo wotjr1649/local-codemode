@@ -998,6 +998,14 @@ fn synth_with(buf: usize) -> Synth {
     }
 }
 
+/// Leaves one request of `r` sent and unanswered: a notification is charged only to a request with something open on
+/// the connection (long-parallel-runs S3).
+async fn open_request(s: &mut Synth, r: &Arc<RequestReceive>) {
+    s.state.set_negotiator(r);
+    send(&mut s.rmcp_out, list(9)).await;
+    recv(&mut s.synth_in).await;
+}
+
 /// A request deadline no test reaches.
 fn far() -> Instant {
     Instant::now() + Duration::from_secs(60)
@@ -1113,6 +1121,7 @@ async fn outside_request_window_and_active_request_accounting() {
     // During a request, notifications are charged to it instead.
     let mut s = synth();
     let receive = s.state.begin_request(far());
+    open_request(&mut s, &receive).await;
     for _ in 0..40 {
         send(&mut s.synth_out, log_note(1)).await;
         recv(&mut s.rmcp_in).await;
@@ -1128,6 +1137,7 @@ async fn outside_request_window_and_active_request_accounting() {
 
     let mut s = synth();
     let receive = s.state.begin_request(far());
+    open_request(&mut s, &receive).await;
     send(
         &mut s.synth_out,
         json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}),
@@ -1146,6 +1156,7 @@ async fn queue_across_windows(first: usize, second: usize) -> Synth {
     let mut s = synth();
     let t0 = Instant::now();
     let receive = s.state.begin_request(far());
+    open_request(&mut s, &receive).await;
     let base = log_note(0).to_string().len();
     let mut filler = serde_json::to_vec(&log_note(LINE_CAP - base)).unwrap();
     assert_eq!(filler.len(), LINE_CAP);
