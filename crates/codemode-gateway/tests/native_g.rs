@@ -1015,6 +1015,12 @@ fn kill_body(install: &Install, n: u32, how: Kill) {
         locks(install, MAIN_LOCK).is_empty(),
         "a cleanup-uncertain lock exists: owner recovery first"
     );
+    // The next start's `run-code` makes one mock call, which this file alone allows (run-code spec section 4).
+    std::fs::write(
+        state_dir(install).join("mock-broker.json"),
+        r#"{"version":1,"allow":[{"server_id":"mock","tool_id":"echo"}]}"#,
+    )
+    .expect("blocked: the allow file could not be written");
     let before = snapshot(install, "kill-before")
         .filter(complete)
         .expect("snapshot before; sample blocked");
