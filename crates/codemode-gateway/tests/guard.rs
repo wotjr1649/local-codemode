@@ -11,8 +11,8 @@ use codemode_gateway::budget::DEADLINE;
 use codemode_gateway::guard::RequestReceive;
 use codemode_gateway::guard::{
     Answer, HOST_LINE_DEADLINE, HostGuard, INPUT_CAP, LINE_CAP, OUTPUT_QUEUE, OUTSIDE_QUEUE,
-    REQUEST_MESSAGES, RESPONSE_CAP, Refusal, SCOPE_KEY, SessionEnd, SynthClose, SynthState,
-    Violation, WAIT_LIMIT, WAITING_SLOTS, WINDOW, WINDOW_MESSAGES, WRITE_DEADLINE,
+    REQUEST_MESSAGES, RESPONSE_CAP, RUN_PLACES, Refusal, SCOPE_KEY, SessionEnd, SynthClose,
+    SynthState, Violation, WAIT_LIMIT, WAITING_SLOTS, WINDOW, WINDOW_MESSAGES, WRITE_DEADLINE,
     control_well_formed, first_line, spawn_synth_guard, well_formed,
 };
 use codemode_gateway::run::BACKSTOP;
@@ -816,6 +816,80 @@ async fn cancels_for_waiting_active_delivered_and_repeated() {
     h.guard.handler_ended(&four);
     silent(&mut h.rmcp_in).await;
     assert_eq!(h.guard.ended(), None);
+}
+
+/// A Host may cancel every run at once: 64 active and 32 waiting cancels in one burst are not window traffic.
+#[tokio::test(start_paused = true)]
+async fn cancelling_every_run_at_once_keeps_the_session() {
+    let mut h = host();
+    let places = RUN_PLACES as u64;
+    let all = places + WAITING_SLOTS as u64;
+    for id in 0..places {
+        send(&mut h.input, named(id, "run_code")).await;
+        assert_eq!(recv(&mut h.rmcp_in).await["id"], json!(id));
+    }
+    for id in places..all {
+        send(&mut h.input, named(id, "run_code")).await;
+    }
+    silent(&mut h.rmcp_in).await;
+    assert_eq!(
+        h.guard.stats().peak_waiting.load(Ordering::Relaxed),
+        WAITING_SLOTS as u64
+    );
+    for id in (places..all).chain(0..places) {
+        send(&mut h.input, cancel(id)).await;
+    }
+    for id in 0..places {
+        assert_eq!(recv(&mut h.rmcp_in).await, cancel(id));
+    }
+    silent(&mut h.rmcp_in).await;
+    silent(&mut h.output).await;
+    assert_eq!(h.guard.ended(), None);
+    for id in 0..places {
+        h.guard.handler_ended(&json!(id));
+    }
+    for name in ["run_code", "echo"] {
+        send(&mut h.input, named(all, name)).await;
+        let seen = next_call(&mut h.rmcp_in).await["id"].clone();
+        send(&mut h.rmcp_out, response(&seen)).await;
+        assert_eq!(recv(&mut h.output).await["id"], json!(all), "{name}");
+    }
+    assert_eq!(h.guard.ended(), None);
+}
+
+/// A cancel that takes nothing back is charged as any control message: an unknown ID, a repeat, or no target.
+#[tokio::test(start_paused = true)]
+async fn cancels_that_take_nothing_back_still_fill_the_window() {
+    let limit = u64::from(WINDOW_MESSAGES);
+
+    let mut h = host();
+    for id in 0..=limit {
+        send(&mut h.input, cancel(1000 + id)).await;
+    }
+    assert_eq!(end_of(&h).await, SessionEnd::ControlWindow);
+
+    // The one cancel that takes the request back is free; its repeats are not.
+    let mut h = host();
+    send(&mut h.input, named(1, "run_code")).await;
+    assert_eq!(recv(&mut h.rmcp_in).await["id"], json!(1));
+    for _ in 0..=limit {
+        send(&mut h.input, cancel(1)).await;
+    }
+    assert_eq!(recv(&mut h.rmcp_in).await, cancel(1));
+    silent(&mut h.rmcp_in).await;
+    assert_eq!(h.guard.ended(), None);
+    send(&mut h.input, cancel(1)).await;
+    assert_eq!(end_of(&h).await, SessionEnd::ControlWindow);
+
+    let mut h = host();
+    for _ in 0..=limit {
+        send(
+            &mut h.input,
+            json!({"jsonrpc": "2.0", "method": "notifications/cancelled"}),
+        )
+        .await;
+    }
+    assert_eq!(end_of(&h).await, SessionEnd::ControlWindow);
 }
 
 #[tokio::test]
