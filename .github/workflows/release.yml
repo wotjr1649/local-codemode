@@ -1,4 +1,4 @@
-# Release workflow (decision D-18, docs/changes/release-pipeline; the runner checks are those of p5-distribution S10). Manual only.
+# Release workflow (decision D-18, docs/changes/archive/release-pipeline; the runner checks are those of p5-distribution S10). Manual only.
 # One run builds the candidate twice in parallel, compares the bytes and waits. The owner tests the candidate artifact and
 # approves the `release` environment; the publish job then attests and publishes the same files. A branch run ends before it.
 # Prerequisites (owner): immutable releases are enabled, and the `release` environment has a required reviewer.
