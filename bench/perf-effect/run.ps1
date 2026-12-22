@@ -9,19 +9,24 @@ configuration.
   Gate:    -Root -Smoke PASS|FAIL      record the conformance smoke (C-09 form) run on the disposable copies
   Batch:   -Root -TreeConfirmed        new batch after 'tether --list' showed no run left: core doctor again
   Latency: -Root -Out <new dir> [-Seed <n>]   spec S8.1; run it under 'tether --timeout 3600'
-  SelfTest:                            checks the latency arithmetic and reply matching; starts no process
+  Concurrency: -Root <new root per -Parallel> -Out <new dir> -Parallel <1..16> [-Repeat 3]
+                                       simultaneous run_code calls, one Gateway each; run it under 'tether --timeout 900'
+  SelfTest:                            checks the arithmetic, stop rule and reply matching; starts no process
   Config:  -Root -HostName claude|codex -Arm O|Native|G|H -Scale N -Out <dir>
   Codex:   -Root -Arm -Scale -Task T1..T6 -Position <n> -Out <run dir>
   Claude:  -Root -Arm -Scale -Task -Position <n> -Out <run dir> -Pane <herdr pane id>
   Sample:  -RootPid <pid> -Out <csv> -StopFile <path>
+Latency and Concurrency exit 4 when they stopped at a CleanupFailed or a lock; their results are written first.
 #>
 param(
-    [Parameter(Mandatory)][ValidateSet('Prepare', 'Gate', 'Batch', 'Latency', 'SelfTest', 'Config', 'Codex', 'Claude', 'Sample')][string]$Mode,
+    [Parameter(Mandatory)][ValidateSet('Prepare', 'Gate', 'Batch', 'Latency', 'Concurrency', 'SelfTest', 'Config', 'Codex', 'Claude', 'Sample')][string]$Mode,
     [string]$Root, [string]$Assets, [string]$Synth, [string]$Out, [string]$StopFile, [string]$Pane,
     [ValidateSet('claude', 'codex')][string]$HostName,
     [ValidateSet('O', 'Native', 'G', 'H')][string]$Arm,
     [ValidateRange(1, 8)][int]$Scale = 8,
     [string]$Task, [int]$Position, [int]$RootPid, [int]$Seed = 1,
+    [ValidateRange(1, 16)][int]$Parallel,
+    [ValidateRange(1, 10)][int]$Repeat = 3,
     [ValidateSet('PASS', 'FAIL')][string]$Smoke,
     [switch]$TreeConfirmed
 )
@@ -37,6 +42,9 @@ $maxRequests = 40
 $iterations = 30
 # At least the Host-visible worst case of a run_code call (53 s, gateway 11.8).
 $replyWaitMs = 60000
+# A concurrency run holds its run_code for three calls of 5 s, below the 20 s execution limit.
+$holdCalls = 3
+$holdDelayMs = 5000
 
 function Fail([string]$why, [int]$code = 2) { Write-Error "perf-effect: $why" -ErrorAction Continue; exit $code }
 function Servers { 1..$Scale | ForEach-Object { "s$_" } }
@@ -157,12 +165,63 @@ function Test-Replies([string]$path, [int]$calls, [string[]]$replies) {
     $true
 }
 
-# The time of one iteration in ms; a failed one is +Infinity, so that it ranks as the slowest (S8.1).
+# The closed fields of a run_code reply; no free text leaves it.
+function Reply-Fields([string]$reply) {
+    $message = if ($reply) { $reply | ConvertFrom-Json }
+    $codemode = $message.result.structuredContent.codemode
+    $limit = if ($codemode.run.error.limit) { $codemode.run.error.limit } else { $codemode.limit }
+    $code = if (-not $reply) { 'NoReply' } elseif ($message.error) { 'RpcError' } else { $codemode.error }
+    [ordered]@{ code = $code; stage = $codemode.run.error.stage; status = $codemode.run.status
+        cleanup = $codemode.run.cleanup; limitKind = $limit.kind; observed = $limit.observed }
+}
+
+# The time of one iteration in ms; a failed one is +Infinity, so that it ranks as the slowest (S8.1), and carries
+# the fields of its last reply, or NoReply when one is missing.
 function Measure-Call($s, [string]$path, [string]$server, [int]$calls, [ref]$nextId) {
     $requests = @(New-Requests $path $server $calls $nextId)
     $timed = Invoke-Timed $s $requests $replyWaitMs
-    if (Test-Replies $path $calls $timed.replies) { $timed.ms } else { [double]::PositiveInfinity }
+    if (Test-Replies $path $calls $timed.replies) { return @{ ms = $timed.ms; failure = $null } }
+    $last = if ($timed.replies.Count -eq $requests.Count) { $timed.replies[-1] }
+    @{ ms = [double]::PositiveInfinity; failure = (Reply-Fields $last) }
 }
+
+# A CleanupFailed reply or a lock left behind ends the measurement: every later run would only be refused.
+function Test-Stop($fields, [int]$locks) { $fields.code -eq 'CleanupFailed' -or $locks -gt 0 }
+
+# Only meaningful between rounds: the Gateway answers after its core exited, so no lock here belongs to a live run.
+function Lock-Count { @(Get-ChildItem -Force -ErrorAction Ignore (Join-Path $Root 'runs') -Filter 'cleanup-uncertain*').Count }
+
+# Writes request i to session i at the same moment and reads every reply; ms runs from that write to its reply, and
+# stays $null with the reply when none came.
+function Invoke-Together([object[]]$sessions, [object[]]$requests, [int]$waitMs) {
+    $sent = [double[]]::new($sessions.Count)
+    $results = @(foreach ($i in 0..($sessions.Count - 1)) { @{ ms = $null; reply = $null } })
+    $open = [System.Collections.Generic.List[int]]::new()
+    $clock = [System.Diagnostics.Stopwatch]::StartNew()
+    foreach ($i in 0..($sessions.Count - 1)) {
+        $sent[$i] = $clock.Elapsed.TotalMilliseconds
+        try { Send-Line $sessions[$i] $requests[$i].line; $open.Add($i) } catch { } # a broken pipe: no reply
+    }
+    while ($open.Count) {
+        $tasks = foreach ($i in $open) {
+            if (-not $sessions[$i].pending) { $sessions[$i].pending = $sessions[$i].out.ReadLineAsync() }
+            $sessions[$i].pending
+        }
+        $done = [System.Threading.Tasks.Task]::WaitAny([System.Threading.Tasks.Task[]]@($tasks), [int][Math]::Max(0, $waitMs - $clock.ElapsedMilliseconds))
+        if ($done -lt 0) { break }
+        $i = $open[$done]
+        $line = $sessions[$i].pending.Result; $sessions[$i].pending = $null
+        if ($null -eq $line) { $open.RemoveAt($done) }
+        elseif ($line -match "`"id`":$($requests[$i].id)[,}]") {
+            $results[$i] = @{ ms = $clock.Elapsed.TotalMilliseconds - $sent[$i]; reply = $line }
+            $open.RemoveAt($done)
+        }
+    }
+    $results
+}
+
+# What a run took beyond the 15 s its calls wait: the start and end cost.
+function Run-Cost([double]$ms) { [Math]::Round($ms - $holdCalls * $holdDelayMs, 3) }
 
 function Nearest-Rank([double[]]$values, [int]$percent) {
     $sorted = [double[]]$values.Clone()
@@ -190,6 +249,56 @@ function Ms([double]$value) { if ([double]::IsInfinity($value)) { 'failed' } els
 
 function Stats([double[]]$values) {
     [ordered]@{ p50 = (Ms (Nearest-Rank $values 50)); p95 = (Ms (Nearest-Rank $values 95)); failures = @($values | Where-Object { [double]::IsInfinity($_) }).Count }
+}
+
+# S8.1: percentiles only for a cell that ran every iteration on both paths.
+function Cell-Stats([double[]]$runCode, [double[]]$direct, [int]$planned) {
+    $complete = $runCode.Length -eq $planned -and $direct.Length -eq $planned
+    [ordered]@{ complete = $complete; ran = [ordered]@{ direct = $direct.Length; runCode = $runCode.Length }
+        direct = $(if ($complete) { Stats $direct }); runCode = $(if ($complete) { Stats $runCode })
+        added = $(if ($complete) { Stats (Paired-Difference $runCode $direct) }) }
+}
+
+# The rows of one sample share its time. Per image: the most processes alive at once, the largest one process and
+# the largest sum over one sample.
+function Memory-Peaks([object[]]$rows) {
+    foreach ($image in $rows | Group-Object image | Sort-Object Name) {
+        $samples = @($image.Group | Group-Object time)
+        $peak = [ordered]@{ image = $image.Name; count = [int]($samples | Measure-Object Count -Maximum).Maximum }
+        foreach ($kind in 'privateBytes', 'workingSet') {
+            $peak["${kind}PeakOne"] = [long]($image.Group | Measure-Object $kind -Maximum).Maximum
+            $peak["${kind}PeakSum"] = [long]($samples | ForEach-Object { ($_.Group | Measure-Object $kind -Sum).Sum } | Measure-Object -Maximum).Maximum
+        }
+        $peak
+    }
+}
+
+# Samples every 200 ms the processes whose executable is one of $paths, so another install's processes stay out.
+function Start-RootSampler([string[]]$paths, [string]$dir) {
+    $stop = Join-Path $dir 'sampler.stop'
+    $job = Start-ThreadJob -ArgumentList $paths, (Join-Path $dir 'memory.csv'), $stop {
+        param([string[]]$paths, [string]$csv, [string]$stop)
+        $names = @($paths | ForEach-Object { [System.IO.Path]::GetFileNameWithoutExtension($_) })
+        $own = @{}
+        'time,pid,image,privateBytes,workingSet' | Set-Content -Encoding utf8NoBOM $csv
+        $clock = [System.Diagnostics.Stopwatch]::StartNew()
+        while (-not (Test-Path $stop)) {
+            $tick = $clock.ElapsedMilliseconds
+            $now = (Get-Date).ToUniversalTime().ToString('o')
+            $lines = foreach ($p in Get-Process -Name $names -ErrorAction Ignore) {
+                $key = "$($p.Id) $($p.ProcessName)"
+                if ($null -eq $own[$key]) {
+                    $path = try { $p.MainModule.FileName } catch { }
+                    if (-not $path) { $path = (Get-CimInstance Win32_Process -Filter "ProcessId = $($p.Id)" -ErrorAction Ignore).ExecutablePath }
+                    if ($path) { $own[$key] = $paths -contains $path }
+                }
+                if ($own[$key]) { "$now,$($p.Id),$($p.ProcessName).exe,$($p.PrivateMemorySize64),$($p.WorkingSet64)" }
+            }
+            if ($lines) { Add-Content -Encoding utf8NoBOM $csv $lines }
+            Start-Sleep -Milliseconds ([int][Math]::Max(0, 200 - ($clock.ElapsedMilliseconds - $tick)))
+        }
+    }
+    @{ job = $job; stop = $stop }
 }
 
 function Assert-Prepared {
@@ -354,12 +463,14 @@ switch ($Mode) {
         }
         Save ([ordered]@{ version = 3; mode = 'G'; servers = $servers }) (Join-Path $Root 'settings.json')
         $items = foreach ($cell in @(@('nodelay', 1), @('nodelay', 4), @('nodelay', 16), @('delay500', 16))) {
-            foreach ($path in 'direct', 'runCode') { @{ cell = "$($cell[0])-$($cell[1])"; server = $cell[0]; calls = $cell[1]; path = $path; ms = [double[]]::new($iterations) } }
+            foreach ($path in 'direct', 'runCode') { @{ cell = "$($cell[0])-$($cell[1])"; server = $cell[0]; calls = $cell[1]; path = $path; ms = [System.Collections.Generic.List[double]]::new() } }
         }
         $sessions = [ordered]@{}
         $first = [ordered]@{}
+        $firstFailures = [ordered]@{}
         $rows = [System.Collections.Generic.List[object]]::new()
         $nextId = 1
+        $stopped = $null
         try {
             foreach ($name in $delays.Keys) {
                 $arguments = @(if ($delays[$name]) { '--delay-ms', "$($delays[$name])" })
@@ -367,17 +478,31 @@ switch ($Mode) {
             }
             $sessions.gateway = Open-Mcp (Gateway-Path) @('serve', '--host', 'claude-code') $replyWaitMs
             foreach ($name in $delays.Keys) {
-                $first["$name direct"] = Ms (Measure-Call $sessions[$name] 'direct' $name 1 ([ref]$nextId))
-                $first["$name runCode"] = Ms (Measure-Call $sessions.gateway 'runCode' $name 1 ([ref]$nextId))
+                foreach ($path in 'direct', 'runCode') {
+                    $label = "$name $path"
+                    if ($stopped) { $first[$label] = 'NOT_RUN'; continue }
+                    $session = if ($path -eq 'direct') { $sessions[$name] } else { $sessions.gateway }
+                    $call = Measure-Call $session $path $name 1 ([ref]$nextId)
+                    $first[$label] = Ms $call.ms
+                    if ($call.failure) { $firstFailures[$label] = $call.failure }
+                    if (Test-Stop $call.failure 0) { $stopped = "CleanupFailed at the warm-up $label" }
+                }
             }
             $iteration = 0
             foreach ($order in Shuffled-Order $Seed $iterations $items.Count) {
                 $slot = 0
                 foreach ($index in $order) {
                     $item = $items[$index]
-                    $session = if ($item.path -eq 'direct') { $sessions[$item.server] } else { $sessions.gateway }
-                    $item.ms[$iteration] = Measure-Call $session $item.path $item.server $item.calls ([ref]$nextId)
-                    $rows.Add([ordered]@{ iteration = $iteration + 1; position = ++$slot; cell = $item.cell; path = $item.path; ms = (Ms $item.ms[$iteration]) })
+                    $row = [ordered]@{ iteration = $iteration + 1; position = ++$slot; cell = $item.cell; path = $item.path; ms = 'NOT_RUN' }
+                    if (-not $stopped) {
+                        $session = if ($item.path -eq 'direct') { $sessions[$item.server] } else { $sessions.gateway }
+                        $call = Measure-Call $session $item.path $item.server $item.calls ([ref]$nextId)
+                        $item.ms.Add($call.ms)
+                        $row.ms = Ms $call.ms
+                        if ($call.failure) { $row += $call.failure }
+                        if (Test-Stop $call.failure 0) { $stopped = "CleanupFailed at iteration $($row.iteration) position $($row.position)" }
+                    }
+                    $rows.Add($row)
                     # Kept as the run goes, so that a stopped run still leaves its rows.
                     Add-Content -Encoding utf8NoBOM (Join-Path $Out 'rows.jsonl') ($rows[-1] | ConvertTo-Json -Compress)
                 }
@@ -392,22 +517,97 @@ switch ($Mode) {
         # The Gateway's last record holds the revision it negotiated with the synthetic servers.
         Copy-Item -ErrorAction Ignore (Join-Path $Root 'records\claude-code-G.json') (Join-Path $Out 'gateway-record.json')
         $scan = foreach ($n in 1..$iterations) {
+            if ($stopped) { break }
             $reply = tether --timeout 60 -- (Join-Path $Root 'bin\codemode.exe') doctor --json
             $took = if ($LASTEXITCODE -eq 0) { ($reply | ConvertFrom-Json).denyScan.took_ms }
             if ($null -eq $took) { [double]::PositiveInfinity } else { [double]$took }
         }
         $cells = for ($i = 0; $i -lt $items.Count; $i += 2) {
             $direct = $items[$i]; $runCode = $items[$i + 1]
-            [ordered]@{ cell = $direct.cell; calls = $direct.calls; delayMs = $delays[$direct.server]
-                direct = (Stats $direct.ms); runCode = (Stats $runCode.ms); added = (Stats (Paired-Difference $runCode.ms $direct.ms)) }
+            [ordered]@{ cell = $direct.cell; calls = $direct.calls; delayMs = $delays[$direct.server] } + (Cell-Stats $runCode.ms $direct.ms $iterations)
         }
         $revisions = [ordered]@{}
         foreach ($name in $sessions.Keys) { $revisions[$name] = $sessions[$name].revision }
         Save ([ordered]@{ at = (Now); seed = $Seed; iterations = $iterations; replyWaitMs = $replyWaitMs
                 executableHashes = $state.hashes; synthHash = $state.synthHash; scriptHash = (Hash $PSCommandPath)
-                revisions = $revisions; firstCallMs = $first; cells = @($cells); denyScanMs = (Stats $scan); denyScanRawMs = @($scan | ForEach-Object { Ms $_ })
+                stopped = $stopped; revisions = $revisions; firstCallMs = $first; firstCallFailures = $firstFailures; cells = @($cells)
+                denyScanMs = $(if ($scan) { Stats $scan } else { 'NOT_RUN' }); denyScanRawMs = @($scan | ForEach-Object { Ms $_ })
                 gatewayRecord = (Test-Path (Join-Path $Out 'gateway-record.json')); rows = $rows }) (Join-Path $Out 'latency.json')
-        "latency done: $(@($rows | Where-Object { $_.ms -eq 'failed' }).Count) failed iterations; results in latency.json"
+        $failed = @($rows | Where-Object { $_.ms -eq 'failed' }).Count
+        if ($stopped) {
+            "latency stopped: $stopped; $failed failed iterations, the rest NOT_RUN; results in latency.json"
+            exit 4
+        }
+        "latency done: $failed failed iterations; results in latency.json"
+    }
+    'Concurrency' {
+        $state = Assert-Prepared
+        if (-not $Out -or -not $Parallel) { Fail 'Concurrency needs -Out and -Parallel' }
+        New-RunDir | Remove-Item
+        Core-Doctor
+        $servers = [ordered]@{ hold = [ordered]@{ transport = 'stdio'; command = (Synth-Path); args = @('--delay-ms', "$holdDelayMs") } }
+        Save ([ordered]@{ version = 3; mode = 'G'; servers = $servers }) (Join-Path $Root 'settings.json')
+        $sessions = [System.Collections.Generic.List[object]]::new()
+        $warmUps = [System.Collections.Generic.List[object]]::new()
+        $runs = [System.Collections.Generic.List[object]]::new()
+        $nextId = 1
+        $stopped = $null
+        $sampler = $null
+        try {
+            foreach ($n in 1..$Parallel) { $sessions.Add((Open-Mcp (Gateway-Path) @('serve', '--host', 'claude-code') $replyWaitMs)) }
+            # One untimed warm-up of one call per Gateway, one after another.
+            foreach ($n in 1..$Parallel) {
+                if ($stopped) { break }
+                $request = @(New-Requests 'runCode' 'hold' 1 ([ref]$nextId))[0]
+                $timed = @(Invoke-Together @($sessions[$n - 1]) @($request) $replyWaitMs)[0]
+                $fields = Reply-Fields $timed.reply
+                $warmUps.Add([ordered]@{ gateway = $n; ms = $timed.ms } + $fields)
+                if (Test-Stop $fields (Lock-Count)) { $stopped = "CleanupFailed or a lock at the warm-up of gateway $n" }
+            }
+            $sampled = @((Join-Path $Root 'bin\codemode.exe'), (Join-Path $Root 'bin\codemode-worker.exe'), (Gateway-Path), (Synth-Path))
+            $sampler = Start-RootSampler $sampled $Out
+            foreach ($round in 1..$Repeat) {
+                $rows = if ($stopped) {
+                    foreach ($n in 1..$Parallel) { [ordered]@{ round = $round; gateway = $n; ms = 'NOT_RUN' } }
+                } else {
+                    $requests = @(foreach ($n in 1..$Parallel) { @(New-Requests 'runCode' 'hold' $holdCalls ([ref]$nextId))[0] })
+                    $timed = @(Invoke-Together $sessions.ToArray() $requests $replyWaitMs)
+                    foreach ($n in 1..$Parallel) {
+                        $reply = $timed[$n - 1].reply
+                        $ok = $reply -and (Test-Replies 'runCode' $holdCalls @($reply))
+                        [ordered]@{ round = $round; gateway = $n; ms = $timed[$n - 1].ms; ok = [bool]$ok
+                            costMs = $(if ($ok) { Run-Cost $timed[$n - 1].ms }) } + (Reply-Fields $reply)
+                    }
+                }
+                $rows = @($rows)
+                foreach ($row in $rows) {
+                    $runs.Add($row)
+                    Add-Content -Encoding utf8NoBOM (Join-Path $Out 'runs.jsonl') ($row | ConvertTo-Json -Compress)
+                }
+                if (-not $stopped) {
+                    $locks = Lock-Count
+                    if (@($rows | Where-Object { Test-Stop $_ $locks }).Count) { $stopped = "CleanupFailed or a lock in round $round" }
+                }
+            }
+        } finally {
+            if ($sampler) { Stop-Sampler $sampler }
+            foreach ($s in $sessions) { try { $s.in.Close() } catch { } }
+            for ($n = 0; $n -lt $sessions.Count; $n++) {
+                Stop-Stdio $sessions[$n]
+                Set-Content -Encoding utf8NoBOM (Join-Path $Out "gateway-$($n + 1).stderr.txt") $sessions[$n].errors.Result
+            }
+        }
+        $memory = @(Memory-Peaks @(Import-Csv (Join-Path $Out 'memory.csv')))
+        Save ([ordered]@{ at = (Now); parallel = $Parallel; repeat = $Repeat; holdMs = $holdCalls * $holdDelayMs; replyWaitMs = $replyWaitMs
+                executableHashes = $state.hashes; synthHash = $state.synthHash; scriptHash = (Hash $PSCommandPath)
+                revisions = @($sessions | ForEach-Object { $_.revision }); stopped = $stopped; locks = (Lock-Count)
+                warmUps = @($warmUps); runs = @($runs); memory = $memory }) (Join-Path $Out 'concurrency.json')
+        $failed = @($runs | Where-Object { $_.ms -ne 'NOT_RUN' -and -not $_.ok }).Count
+        if ($stopped) {
+            "concurrency stopped: $stopped; $failed failed runs; results in concurrency.json"
+            exit 4
+        }
+        "concurrency done: $failed failed runs; results in concurrency.json"
     }
     'SelfTest' {
         function Check([string]$what, $got, $want) { if ("$got" -ne "$want") { Fail "self-test $($what): got '$got', want '$want'" 1 } }
@@ -434,6 +634,32 @@ switch ($Mode) {
         Check 'a missing reply' (Test-Replies 'direct' 3 $echo) $false
         Check 'run_code value' (Test-Replies 'runCode' 16 '{"result":{"structuredContent":{"value":16}}}') $true
         Check 'run_code error' (Test-Replies 'runCode' 16 '{"result":{"isError":true,"structuredContent":{"value":16}}}') $false
+        $fields = { param($reply) (Reply-Fields $reply).Values -join ',' }
+        $locked = '{"id":1,"result":{"isError":true,"content":[{"type":"text","text":"free text"}],"structuredContent":{"codemode":{"error":"CleanupFailed","run":{"status":"failed","cleanup":"unknown","error":{"code":"CleanupFailed","stage":"Probed","message":"free text"}}}}}}'
+        Check 'fields of a refused run' (& $fields $locked) 'CleanupFailed,Probed,failed,unknown,,'
+        $limited = '{"id":1,"result":{"isError":true,"structuredContent":{"codemode":{"error":"ResourceLimitExceeded","run":{"status":"failed","cleanup":"verified","error":{"stage":"Running","limit":{"kind":"js_time","observed":4000}}}}}}}'
+        Check 'fields of a limit' (& $fields $limited) 'ResourceLimitExceeded,Running,failed,verified,js_time,4000'
+        $gatewayLimit = '{"id":1,"result":{"isError":true,"structuredContent":{"codemode":{"error":"ResourceLimitExceeded","limit":{"kind":"host_response_bytes","observed":7}}}}}'
+        Check 'fields of a Gateway limit' (& $fields $gatewayLimit) 'ResourceLimitExceeded,,,,host_response_bytes,7'
+        Check 'fields of no reply' (& $fields $null) 'NoReply,,,,,'
+        Check 'fields of an RPC error' (& $fields '{"id":1,"error":{"code":-32603,"message":"free text"}}') 'RpcError,,,,,'
+        Check 'stop at CleanupFailed' (Test-Stop (Reply-Fields $locked) 0) $true
+        Check 'stop at a lock' (Test-Stop (Reply-Fields $limited) 1) $true
+        Check 'no stop at another failure' (Test-Stop (Reply-Fields $limited) 0) $false
+        Check 'no stop after a pass' (Test-Stop $null 0) $false
+        $whole = Cell-Stats @(3, 4) @(1, 1) 2
+        Check 'a complete cell' "$($whole.complete) $($whole.runCode.p95) $($whole.added.p50)" 'True 4 2'
+        $cut = Cell-Stats @(3) @(1, 1) 2
+        Check 'an incomplete cell' "$($cut.complete) $($null -eq $cut.runCode -and $null -eq $cut.direct -and $null -eq $cut.added)" 'False True'
+        Check 'start and end cost' (Run-Cost 16500.5) 1500.5
+        $samples = @('1,a.exe,10,1', '1,a.exe,20,2', '2,a.exe,25,9', '2,b.exe,7,7') | ConvertFrom-Csv -Header time, image, privateBytes, workingSet
+        Check 'memory peaks' ((Memory-Peaks $samples | ForEach-Object { $_.Values -join ',' }) -join ' ') 'a.exe,2,25,30,9,9 b.exe,1,7,7,7,7'
+        # Two sessions: a notification is skipped, and a stream that ends leaves its run without a reply.
+        $fake = { param($text) @{ in = [System.IO.StringWriter]::new(); out = [System.IO.StringReader]::new($text); pending = $null } }
+        $pair = @((& $fake (@('{"method":"notifications/message"}', '{"id":7,"result":{}}') -join "`n")), (& $fake ''))
+        $both = @(Invoke-Together $pair @(@{ id = 7; line = 'a' }, @{ id = 8; line = 'b' }) 1000)
+        Check 'replies together' "$($both[0].reply)|$($null -eq $both[1].reply)|$($null -eq $both[1].ms)" '{"id":7,"result":{}}|True|True'
+        Check 'each request written' (($pair | ForEach-Object { $_.in.ToString().Trim() }) -join '') 'ab'
         'self-test passed'
     }
     'Config' { Write-Config $HostName $Out (Join-Path $Out 'work') }
