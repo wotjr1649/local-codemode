@@ -109,7 +109,7 @@ If the later cleanup is not Verified, results already given stand. Whether new r
 
 ## S6 Time
 
-`run_code` gets `timeout_seconds`, an optional integer 1 to 3600, default 120. Anything else is `InvalidRequest` and nothing starts. The core checks the range itself. `codemode run-code` and the conformance profile keep today's values (10, 20, 5, 40, 45, 50 s).
+`run_code` gets `timeout_seconds`, an optional integer 1 to 3600, default 120. Anything else is `InvalidRequest` and nothing starts. The core checks the range itself. `codemode run-code` and the conformance profile keep today's values (10, 20, 5, 40, 45, 50 s). One exception: the JavaScript Worker's own hard stop is 7,260 s there too, because the Worker cannot tell the two uses apart; the core's deadline, the Job and the closed input end it before.
 
 | Bound | Today | New |
 | --- | --- | --- |
@@ -125,7 +125,8 @@ If the later cleanup is not Verified, results already given stand. Whether new r
 
 - Preparation has one deadline for scan, creation, Worker identification, Hello and Ready. The separate 10 s window from launcher creation goes. The Gateway stops a start only 2 s after the core's own deadline, so the core always decides first.
 - At a run's backstop the core is broken: the Gateway ends it, and all its runs end as in "ended at once" with `CleanupFailed`.
-- **Session end:** the Gateway cancels all downstream calls and sends `stop` to every core at once. A core ends its Worker without Cancel frames, also during a start. An idle Worker sees its stdin close and exits by itself. Bound: 16 s from the signal (5 stop + 5 check + 1 + 5 shutdown); today 46 s.
+- **Session end:** the Gateway cancels all downstream calls and sends `stop` to every core at once. A core ends its Worker without Cancel frames, also during a start. An idle Worker sees its stdin close and exits by itself. Bound: 16 s from the signal; today 46 s. A core gets 12 s of it for its own end (1 + 5 stop + 5 check, and 1 s of room) before the Gateway ends it; the last 4 s are for the confirmed exit, the servers, the record and the output.
+- A core's output that ends cleanly without `ended` ends its runs at once with `CleanupFailed`. When a write to a core fails, the Gateway sends nothing more and reads on for at most 12 s, so that the core can finish its own cleanup, then ends it. A read of an ended core that has not returned holds up no other core.
 - A Host may not wait that long. Codex 0.179.0 on Windows terminates the server's Job at once ([stdio_server_launcher.rs](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/rmcp-client/src/stdio_server_launcher.rs)). The MCP TypeScript SDK closes stdin and kills after 2 s ([stdio.ts](https://github.com/modelcontextprotocol/typescript-sdk/blob/main/packages/client/src/client/stdio.ts)). No public source says what Claude Code does. Then the Jobs end every set and the next start clears what is left (S9), also when scripts were running.
 
 ## S7 IPC and relay version 3
@@ -166,16 +167,16 @@ File, network and child process rules do not change. No fallback, no elevation.
 | Own time of a script | 4 s CPU time of its thread | Engine interrupt; watch at 6 s | Own limit. Waiting and a busy PC no longer count |
 | Stack | 256 KiB | Engine | Own limit |
 | Calls, bridge, output, T of a run | S2, S6 | Core | Holds against a broken engine in total, but a broken-out script can spend another run's share |
-| Commit of a Worker | MEASURE, below | Job | OS limit for all 8 together |
+| Commit of a Worker | 1024 MiB, below | Job | OS limit for all 8 together |
 | CPU of a Worker | 240 s user time over its life | Worker-only Job (`JOB_OBJECT_LIMIT_PROCESS_TIME`) | OS limit for all together; ends the Worker |
 | Process count | 1 | Job | OS limit, unchanged |
 
-- **Heap.** The Worker uses its own allocator (the `allocator` feature of the present rquickjs), with the engine's own limit off. It never returns NULL, because the open engine errors below lie on that path.
+- **Heap.** The Worker uses its own allocator (the `Allocator` trait of the present rquickjs, given to `Runtime::new_with_alloc`), with the engine's own limit off. It never returns NULL, because the open engine errors below lie on that path.
   - *64 MiB:* it sets a mark, and the next engine interrupt ends the script with `js_heap`. The script cannot catch it.
   - *96 MiB, also by one request, or no memory from Windows:* the allocator does not return. The Worker sends `js_heap` for that run and exits, and its other runs end (S5).
   - The engine asks the interrupt only once per 10,000 loop steps or calls, and never inside many built-ins, for example `repeat`, `concat`, `join`, `fill`, `JSON`, `sort`, typed arrays or the compiler. So many small objects stop at the mark. A loop that adds more than about 3 KiB per step, a long string that doubles, or one very large `repeat` or `ArrayBuffer` can pass the ceiling and end the Worker. 96 is 64 × 1.5, the step by which arrays grow; a `realloc` is checked before the call and by its net growth only.
-  - After a stop at the mark the Worker goes on: no allocation failed, and it is the same path as `js_time`. MEASURE (C3): private bytes after 200 such stops. Rule: if they grow with the number of stops, or stay more than R above B, a stop at the mark closes the Worker.
-- **MEASURE (C3): Worker commit limit** L = B + 8 × (96 MiB + R), rounded up to 64 MiB. B: private bytes of a Ready Worker without scripts. R: most private bytes outside the engine heap for one script that receives a full bridge and returns a full result, and never below 24 MiB (the ×24 decode bound of ipc-protocol §3; the engine's own overhead, about 10 %, is inside). So the sum of the own limits fits and one script cannot take the memory of the others. R is also measured with an array that grows × 1.5 just below the mark, because Windows can hold the old and the new block together for a moment; if that step does not fit into R, the last sentence is deleted here and the README says that such a script can end its Worker. If L is above 1 GiB, mark and ceiling go down to 48 and 72 MiB, then 32 and 48. The outer Job applies L per process, so the launcher gets the same number; it only copies fixed buffers. The commit limit of one session is 8 × L, about 8 GiB at most (today 128 MiB per process and one Worker); the intent and the README name it.
+  - A stop at the mark closes the Worker (S5): its other scripts go on and end normally, but it takes no new one. Measured: after 200 such stops about 80 MiB stay, more than R; no further growth up to 600.
+- **Worker commit limit** L = 1024 MiB, owner decision of 2026-12-22 after the measurement of C3. Measured, outside MXC: a Ready Worker holds 1.2 MiB; one script that returns 1 MiB of numbers holds up to 68 MiB outside the engine heap, and a call with such arguments up to 78 MiB with the engine heap. Eight scripts at the ceiling would need 1.3 to 1.4 GiB, so the sum of the own limits does not fit: several heavy scripts together, or one with an array that grows just below the mark, can pass L. Then the Worker ends and up to 8 runs with it. Lower limits for each script or 12 GiB for a session were the alternatives. The README says this. The outer Job applies L per process, so the launcher gets the same number; it only copies fixed buffers. The commit limit of one session is 8 × L, about 8 GiB at most (before: 128 MiB per process and one Worker); the intent and the README name it.
 - **CPU.** The core closes a Worker at 120 s; 8 scripts at 6 s fit in the rest. When the Worker ended with 240 s of user time or more and no stop is recorded, its open runs get `ResourceLimitExceeded` `cpu_time`.
 - **Drive** letters are compared every second; a change ends every Worker (S5). A window of 1 s remains.
 - **Scan age.** An app-package-writable item created during a Worker's life is seen only by the next Worker: up to 60 minutes plus T.
@@ -197,7 +198,7 @@ Why leftovers give a new Worker no access:
 
 **Records.** Each core writes one run lock per Worker, `cleanup-uncertain.relay-<worker_id>`, in today's form, so an older version beside it still reads it. A second file `processes.<worker_id>` exists before the lock. It gets the process ID and creation time of the launcher when it is created, and of the Worker when it is identified. **No Start is sent before the Worker's line is on disk.** If a line cannot be written, the start ends with `CleanupFailed`.
 
-**Judgement**, at each Worker start and before each Start:
+**Judgement**, at each Worker start and before each Start. Before a Start the core judges first and does the cleanup of the table only when a lock would refuse the Start, then judges again: the cleanup can take some 100 ms, which the deadlines of the running scripts cannot wait for.
 
 | State | Result |
 | --- | --- |
@@ -244,7 +245,7 @@ Several sessions judge the same lock at once: a lock or second file that disappe
 | --- | --- |
 | `g-echo`, `g-deny`, `g-discover`, `g-errors`, `g-slow` | As today with `await` |
 | `g-shared` | 8 scripts in one Worker, their calls answered together (`meet` 8) and crossed; each gets its own result |
-| `g-shared-heap` | One script passes the mark while seven compute: it gets `js_heap`, the seven are right, the Worker goes on. Then one passes the ceiling: it gets `js_heap`, the others `WorkerTerminated`, the next run gets a new Worker |
+| `g-shared-heap` | One script passes the mark while seven compute: it gets `js_heap`, the seven end normally, the Worker takes no new script. Then one passes the ceiling: it gets `js_heap`, the others `WorkerTerminated`, the next run gets a new Worker |
 | `g-shared-end` | The Worker process is ended with calls open: all its runs fail, calls are `outcome_unknown` and were sent once, runs in a second Worker finish |
 | `g-killed` | The Gateway is killed with 8 scripts running, and once with an idle Worker: no process stays, and the next Gateway's `run_code` starts without the owner. After that start the run directories are gone and the snapshot (`Mappings`, `Storage`, `Packages`, named objects, access lists of the image) equals the one before the kill; this shows whether leftovers are rare. It replaces the expected refusal in today's kill samples, which their own guard file causes |
 | `g-full` | 64 scripts at once in 8 Workers, all right; every cleanup Verified; no residue between two snapshots. MEASURE: start times and private bytes per process, for the README |
@@ -271,11 +272,11 @@ The drive change has no Native case: a unit test with the fake backend covers it
 | product.md | §1 (fresh Worker for each run), §2 (Worker reuse, Promise parallel calls), §3 (`run_code` 20 s, load sentence), §5 (rows Worker reuse, Promise parallel calls, Concurrent Workers), §6, §8 R-07 |
 | decisions.md | New D-21: the owner decisions and accepted losses of the intent. Notes on D-1, D-2, D-6, D-9, D-11, D-14(7) and (8), D-17(5), D-19 (scan per Worker) and the round 14 note (one-shot Worker) |
 | native-gate.md | §1 (structure, R-07, R-12), §3 (Ready on every run), §4 (limits, test policy), §5 (scan and drives per Worker), §6 (one Job set per run, output cap, Cancel, preparation, termination, run lock admission, container SID check before Start), §8 (N-05, N-06, N-07), §9 (concurrent limit, hard stop, reclamation lock and owner recovery) |
-| run-code.md | §1 to §7; §3 also the `allocator` feature |
+| run-code.md | §1 to §7; §3 also the own allocator |
 | ipc-protocol.md | §1 to §5: states per Worker and per run, envelope, limits table with the two numbers, `Closed`, meaning of `completed` and `deferred` |
 | gateway.md | §1, §3, §7, §10.2, §10.4, §10.6 to §10.8, §10.11, §11.1 to §11.6, §11.8 to §11.12, §12.7, §12.9, §12.10, §13.4, §13.7 |
 | conformance.md | §3, §4, §6, §7, §9, §10 |
-| workspace.md | §2 (Worker features; the rule that allows `unsafe` in the Worker only for Native checks and image loading gets two more uses: the allocator and the thread CPU time) and the plugin entry paragraph. The rquickjs code that the `allocator` feature turns on goes through the D-8 trust review |
+| workspace.md | §2 (Worker features; the rule that allows `unsafe` in the Worker only for Native checks and image loading gets two more uses: the allocator and the thread CPU time) and the plugin entry paragraph. The rquickjs code behind the `Allocator` trait goes through the D-8 trust review |
 | README.md, README.ko.md | Script form, limits, shared Workers and what is lost, `parallel`, one call can end others, time limits, lock steps (S9), upgrade note |
 | plugins/local-codemode/.mcp.json, versions | The two timeout keys; 0.4.0 in both workspaces and the plugin manifest |
 
