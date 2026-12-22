@@ -3,6 +3,6 @@
   "author": {
     "name": "wotjr1649"
   },
-  "version": "0.3.1",
-  "description": "A local Code Mode Gateway: restricted JavaScript over the MCP tools you registered, run in a fresh isolated Worker."
+  "version": "0.4.0",
+  "description": "A local Code Mode Gateway: restricted JavaScript over the MCP tools you registered, run in a fresh runtime inside an isolated Worker."
 }

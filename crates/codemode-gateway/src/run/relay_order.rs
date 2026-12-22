@@ -2867,10 +2867,11 @@ async fn a_pre_run_ending_is_bounded_from_its_event_not_by_the_active_backstop()
     }
 }
 
-/// A failed writer does not cost its run a result the core can still write: the core is read on for its drain. Only then,
-/// with no result, is the run a cleanup failure and the core terminated; it takes no other run meanwhile.
+/// A failed writer does not cost its run a result the core can still write: the core is read on. With none, the
+/// unanswered cancel's backstop, which comes before the drain ends, makes the run a cleanup failure; the core takes no
+/// other run meanwhile.
 #[tokio::test(start_paused = true)]
-async fn a_failed_writer_ends_its_run_only_after_the_drain() {
+async fn a_failed_writer_reads_its_core_on_until_the_cancel_backstop() {
     for (modern, answered) in [(false, false), (true, false), (false, true), (true, true)] {
         let label = format!("modern={modern} answered={answered}");
         let (launch, cores) = cores(Waits::Confirms);
@@ -3450,7 +3451,7 @@ async fn an_earlier_end_of_the_stream_is_the_event_not_the_preparation_deadline(
     d.core.out = None;
     let result = d.ended().await;
     let ended = Instant::now();
-    // A core that was never ready has nothing to clean up: it is killed at once and only its exit is waited for.
+    // A core that was never ready is killed at once, with no time for a cleanup: a later start judges what it left.
     assert!(
         ended >= eof + spawn::CLEANUP_WAIT && ended <= eof + spawn::CLEANUP_WAIT + tick,
         "ended {:?} after the end of the stream",

@@ -34,9 +34,9 @@ jobs:
     env:
       ROLE: ${{ matrix.role }}
       # SHA-256 of the root Cargo.lock approved for C-06: the lock after the owner-approved routine-rust update (8ea6d7c) with
-      # the own-package version lines bumped to 0.3.1 (no other line differs).
+      # the own-package version lines bumped to 0.4.0 (no other line differs).
       # A dependency change must update this pin together with its trust review.
-      APPROVED_ROOT_LOCK_SHA256: 14a010d5316c7d510c0618259bbd6dcffb832fde181d2d7548f5623d78d6a864
+      APPROVED_ROOT_LOCK_SHA256: 8a70ca3216cb8ebf0071174f04f51e4f8a0f9b4bd55ca5fb5c667c29de46b6f8
     steps:
       # Keep the files exactly as committed so the built bytes do not depend on the runner's line-ending setting.
       - name: Keep line endings as committed

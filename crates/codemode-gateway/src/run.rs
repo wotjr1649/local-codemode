@@ -53,9 +53,9 @@ const AFTER_CORE: Duration = KILL_WAIT
     .saturating_mul(2)
     .saturating_add(RECORD_WAIT)
     .saturating_add(FLUSH_WAIT);
-/// The part of [`PRERUN_END`] the core's exit observation may take: what is left once each later stage has kept its own
-/// maximum. The core's own observer answers earlier, within [`spawn::CLEANUP_WAIT`] of the request; this is only the
-/// requester's outer limit.
+/// How long a core is read and awaited before the session's end terminates it: [`PRERUN_END`] less the later stages'
+/// own maxima. A core killed there is still awaited for [`spawn::CLEANUP_WAIT`], so those stages then share less and
+/// [`crate::server::stage_end`] shortens synth's observation.
 pub(crate) const PRERUN_CORE_WAIT: Duration = PRERUN_END.saturating_sub(AFTER_CORE);
 
 /// The core as the Gateway holds it: its stdout and stdin, termination through its child handle, and the process's

@@ -268,6 +268,19 @@ fn frames_out_of_place_are_refused() {
     assert!(gateway(&mut o, STOP).is_err(), "after stop");
 }
 
+/// A `cancel` names one of the four reasons; anything else is a violation of the Gateway.
+#[test]
+fn a_cancel_with_an_unknown_reason_is_refused() {
+    let cancel = |reason: &str| {
+        let frame = CANCEL.replace("user", reason);
+        gateway(&mut sent(), &frame)
+    };
+    for reason in ["user", "deadline", "shutdown", "violation"] {
+        assert!(cancel(reason).is_ok(), "{reason}");
+    }
+    assert!(cancel("later").is_err());
+}
+
 #[test]
 fn a_result_says_deferred_and_a_refused_open_gets_no_ready() {
     let mut o = sent();
