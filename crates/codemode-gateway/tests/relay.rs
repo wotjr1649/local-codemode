@@ -13,6 +13,7 @@ use codemode_gateway::job::FakeJob;
 use codemode_gateway::result::ORIGIN_KEY;
 use codemode_gateway::run::{self, Core, CoreLaunch, Env, RunCtl};
 use codemode_gateway::settings::Mode;
+use codemode_gateway::tools::RunArgs;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
 use tokio::sync::{Notify, mpsc, oneshot};
@@ -306,14 +307,9 @@ async fn play(name: &str, v: &Value) {
         core: Arc::new(launch),
     };
     let ctl = Arc::new(RunCtl::default());
-    let run = tokio::spawn(run::run(
-        env,
-        v["host"]["code"].as_str().unwrap().to_owned(),
-        v["host"].get("input").cloned(),
-        false,
-        json!(1),
-        ctl.clone(),
-    ));
+    let mut args = RunArgs::from(v["host"]["code"].as_str().unwrap());
+    args.input = v["host"].get("input").cloned();
+    let run = tokio::spawn(run::run(env, args, false, json!(1), ctl.clone()));
     let mut core = cores.next().await;
     let mut verdicts = Vec::new();
     for (i, f) in v["frames"].as_array().unwrap().iter().enumerate() {

@@ -580,7 +580,12 @@ async fn a_response_over_the_cap_has_host_response_bytes() {
 async fn gateway_checks_come_before_any_core() {
     let (launch, cores) = cores();
     let mut s = g(Rev::Legacy, &["echo"], launch).await;
-    for args in [json!({"code": 1}), json!({}), json!({"code": "g", "x": 1})] {
+    for args in [
+        json!({"code": 1}),
+        json!({}),
+        json!({"code": "g", "x": 1}),
+        json!({"code": "g", "timeout_seconds": 3601}),
+    ] {
         assert!(is_state(
             &s.call("run_code", args).await,
             "InvalidRequest",
@@ -1775,14 +1780,7 @@ async fn the_run_keeps_ipc_version_and_frame_verdicts() {
         core: Arc::new(launch),
     };
     let ctl = Arc::new(RunCtl::default());
-    let run = tokio::spawn(run::run(
-        env,
-        "g".into(),
-        None,
-        false,
-        json!(1),
-        ctl.clone(),
-    ));
+    let run = tokio::spawn(run::run(env, "g".into(), false, json!(1), ctl.clone()));
     let mut core = cores.next().await;
     core.send(&json!({"type": "hello", "relay_version": 2, "ipc_version": 7}))
         .await;

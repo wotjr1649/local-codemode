@@ -1,7 +1,13 @@
 //! The fixed R6 catalog: tool definitions and behaviors.
 
-use std::{ops::RangeInclusive, time::Duration};
+use std::{
+    collections::HashMap,
+    ops::RangeInclusive,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
+use rmcp::service::RequestContext;
 use rmcp::{
     ErrorData as McpError, Peer, RoleServer,
     model::{
@@ -10,6 +16,7 @@ use rmcp::{
     },
 };
 use serde_json::{Value, json};
+use tokio::sync::oneshot;
 
 /// The Gateway origin key of spec R8; `forge` puts it into a downstream result.
 pub const ORIGIN_META_KEY: &str = "io.github.wotjr1649.local-codemode/origin";
@@ -22,6 +29,11 @@ pub const ARGUMENT_ERROR_TEXT: &str = "arguments outside the tool's fixed schema
 pub const LEGACY_UNAVAILABLE_TEXT: &str = "not available under MCP revision 2025-11-25";
 pub const SCALAR_VALUE: i64 = 42;
 pub const SLOW_DELAY: Duration = Duration::from_secs(7);
+/// `slow` takes `ms` up to this, its default being [`SLOW_DELAY`], and `meet` in [`MEET`].
+pub const SLOW_MS_MAX: i64 = 3_600_000;
+pub const MEET: RangeInclusive<i64> = 2..=64;
+/// The tool error of a `slow` call that waited its whole time without enough others.
+pub const MEET_TIMEOUT_TEXT: &str = "synth slow: no meeting in time";
 pub const BIG_LEN: usize = 1024 * 1024 + 1;
 pub const MEDIUM_LEN: usize = 200_000;
 pub const NOTIFY_DURING_MAX_BYTES: i64 = 2 * 1024 * 1024;
@@ -122,6 +134,14 @@ fn input_schema(id: &str) -> JsonObject {
             "properties": {"page": {"type": "integer", "minimum": 1, "maximum": DATASET_PAGES}},
             "additionalProperties": false,
         }),
+        "slow" => json!({
+            "type": "object",
+            "properties": {
+                "ms": {"type": "integer", "minimum": 1, "maximum": SLOW_MS_MAX},
+                "meet": {"type": "integer", "minimum": MEET.start(), "maximum": MEET.end()},
+            },
+            "additionalProperties": false,
+        }),
         _ => json!({"type": "object", "additionalProperties": false}),
     };
     match schema {
@@ -208,17 +228,87 @@ async fn send_log(peer: &Peer<RoleServer>, data: Value) -> Result<(), McpError> 
     .map_err(|_| McpError::internal_error("notification send failed", None))
 }
 
+/// The arguments of `slow`: the wait, and the number of calls to meet.
+fn slow_arguments(args: &JsonObject) -> Option<(Duration, Option<i64>)> {
+    let mut wait = SLOW_DELAY;
+    let mut meet = None;
+    for (name, value) in args {
+        let value = value.as_i64()?;
+        match name.as_str() {
+            "ms" if (1..=SLOW_MS_MAX).contains(&value) => {
+                wait = Duration::from_millis(value.unsigned_abs());
+            }
+            "meet" if MEET.contains(&value) => meet = Some(value),
+            _ => return None,
+        }
+    }
+    Some((wait, meet))
+}
+
+/// The `slow` calls waiting to meet, by the number each asks for, in arrival order.
+#[derive(Clone, Debug, Default)]
+pub struct Meetings(Arc<Mutex<HashMap<i64, Vec<oneshot::Sender<()>>>>>);
+
+impl Meetings {
+    /// Waits until `n` calls with this `n` wait, at most `wait`. The last to arrive releases the others newest first and
+    /// answers before them, which on a current-thread runtime also fixes the order of the replies. False when time ran
+    /// out or `cancelled` ended first; such a call no longer counts.
+    async fn meet(&self, n: i64, wait: Duration, cancelled: impl Future<Output = ()>) -> bool {
+        let released = {
+            let mut meetings = self.0.lock().unwrap();
+            let waiting = meetings.entry(n).or_default();
+            // A call that stopped waiting no longer counts.
+            waiting.retain(|call| !call.is_closed());
+            if i64::try_from(waiting.len()).is_ok_and(|len| len + 1 >= n) {
+                for call in waiting.drain(..).rev() {
+                    let _ = call.send(());
+                }
+                return true;
+            }
+            let (call, released) = oneshot::channel();
+            waiting.push(call);
+            released
+        };
+        tokio::select! {
+            () = cancelled => false,
+            met = tokio::time::timeout(wait, released) => matches!(met, Ok(Ok(()))),
+        }
+    }
+}
+
 /// Runs one catalog tool. `modern` is true when the request's revision is 2026-07-28.
 pub async fn call(
     name: &str,
     arguments: Option<JsonObject>,
     modern: bool,
-    peer: &Peer<RoleServer>,
+    context: &RequestContext<RoleServer>,
+    meetings: &Meetings,
 ) -> Result<CallToolResponse, McpError> {
+    let peer = &context.peer;
     if !CATALOG.iter().any(|&(id, _)| id == name) {
         return Err(McpError::invalid_params("unknown tool", None));
     }
     let args = arguments.unwrap_or_default();
+    // A plain wait does not watch cancellation, so it runs to the end; rmcp then drops the response of a request the
+    // client cancelled, so no late reply reaches the client. A meeting call does, or it would still be counted.
+    if name == "slow" {
+        let Some((wait, meet)) = slow_arguments(&args) else {
+            return Ok(tool_error(ARGUMENT_ERROR_TEXT).into());
+        };
+        let met = match meet {
+            Some(n) => meetings.meet(n, wait, context.ct.cancelled()).await,
+            None => {
+                tokio::time::sleep(wait).await;
+                true
+            }
+        };
+        return Ok(if met {
+            text_result("slow done")
+        } else {
+            tool_error(MEET_TIMEOUT_TEXT)
+        }
+        .into());
+    }
     let Some(n) = check_arguments(name, &args) else {
         return Ok(tool_error(ARGUMENT_ERROR_TEXT).into());
     };
@@ -240,12 +330,6 @@ pub async fn call(
             let mut result = text_result(SCALAR_VALUE.to_string());
             result.structured_content = Some(json!(SCALAR_VALUE));
             result
-        }
-        // Does not watch cancellation, so it runs to the end; rmcp then drops the response of a request the client
-        // cancelled, so no late reply reaches the client.
-        "slow" => {
-            tokio::time::sleep(SLOW_DELAY).await;
-            text_result("slow done")
         }
         "big" => text_result("b".repeat(BIG_LEN)),
         "medium" => text_result("m".repeat(MEDIUM_LEN)),

@@ -577,7 +577,7 @@ impl Inner {
                 Some(parsed) => Ok(parsed),
             }
         };
-        let (code, input) = match checked {
+        let args = match checked {
             Ok(parsed) => parsed,
             Err(code) => {
                 let mut out = result::gateway_result(code, None);
@@ -591,7 +591,7 @@ impl Inner {
         if let Some(ticket) = ticket {
             ctl.bind_ticket(ticket);
         }
-        let Some(mut task) = self.launch_run(&ctl, code, input, modern, id) else {
+        let Some(mut task) = self.launch_run(&ctl, args, modern, id) else {
             // An earlier run is still held by its lifecycle owner: this request is refused before anything starts.
             let code = Code::VerificationFailed;
             let mut out = result::gateway_result(code, None);
@@ -633,8 +633,7 @@ impl Inner {
     fn launch_run(
         &self,
         ctl: &Arc<RunCtl>,
-        code: String,
-        input: Option<Value>,
+        args: tools::RunArgs,
         modern: bool,
         id: Value,
     ) -> Option<tokio::task::JoinHandle<rmcp::model::CallToolResult>> {
@@ -661,7 +660,7 @@ impl Inner {
         let settle = run::SettleOnDrop(task_ctl.clone());
         Some(tokio::spawn(async move {
             let _settle = settle;
-            let out = run::run(env, code, input, modern, id, task_ctl.clone()).await;
+            let out = run::run(env, args, modern, id, task_ctl.clone()).await;
             // Counted here, so a result discarded after a session end still counts (R8, R11).
             if let Some(code) = result::result_code(&out) {
                 sink.with(|r| r.count_code(code));
@@ -778,12 +777,11 @@ impl Gateway {
     pub(crate) fn launch_run(
         &self,
         ctl: &Arc<RunCtl>,
-        code: String,
-        input: Option<Value>,
+        args: tools::RunArgs,
         modern: bool,
         id: Value,
     ) -> Option<tokio::task::JoinHandle<rmcp::model::CallToolResult>> {
-        self.0.launch_run(ctl, code, input, modern, id)
+        self.0.launch_run(ctl, args, modern, id)
     }
 
     /// The one active run's start control, as the handler registered it (a passive read for the stop controls).

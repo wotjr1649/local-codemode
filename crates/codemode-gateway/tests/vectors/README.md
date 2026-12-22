@@ -283,6 +283,11 @@ No open disagreement is recorded. These vectors were not run against the impleme
 
 ## 7. Approved vector hashes
 
+Changed by long-parallel-runs (owner approval pending; this paragraph is replaced by the approval record): the three
+vectors that carry the G tool list get the new `run_code` description and the optional `timeout_seconds` member of its
+input schema (`docs/changes/long-parallel-runs`, spec S6 and S10), nothing else. Their new hashes are in the table below:
+`2025-11-25/g-discovery.json`, `2025-11-25/g-no-servers.json` and `2026-07-28/g-list-downstream-error.json`.
+
 Changed by server-scale (owner approval pending; this paragraph is replaced by the approval record): H sessions declare
 `tools.listChanged: true`; a search and an H list read the catalog and send nothing, the collection sweep at serve start
 is not counted and its link is stopped after its step, so a later use starts synth again; in-code searches have no
@@ -331,9 +336,9 @@ SHA-256 of each file's exact bytes (the folder is stored with `-text` in `.gitat
 
 | Vector | SHA-256 |
 |---|---|
-| `2025-11-25/g-discovery.json` | `ca5d3b56996914e0ccb3d247d9a8b0e605466f274254c97491ea6bfbb700c663` |
+| `2025-11-25/g-discovery.json` | `2b1a86438d7fa022716cfe2b0bca9aff132a1feeeb76b688a194b3970f212acf` |
 | `2025-11-25/g-display-and-closed.json` | `db4f2d360f989552ab0ef2ba3c38d3c96538789f0cbccf8d0de81e8d29a05b4a` |
-| `2025-11-25/g-no-servers.json` | `216c89ba0935c21d4efd1a3df0df41992550939cd1d2de58eddb86c19ba448dc` |
+| `2025-11-25/g-no-servers.json` | `982117909f01cc8c033b3bf95e71221dc331ffd0d9be834a8ed684747871ef2a` |
 | `2025-11-25/g-run-code-legacy-synth.json` | `8d583ed61601fce684afcaecbd425c1ebc47c30069157f40fff62ec742b35302` |
 | `2025-11-25/g-run-code.json` | `13e038a85e4a2b34450f66b2c99baf5cc20cec64abcdba3672668ca8ea64a764` |
 | `2025-11-25/h-deadline-and-list-changed.json` | `9b725d57ba6042ea0cdaf47f30a1c0f55f30809e27d052849374ddaa7d92c0a0` |
@@ -344,7 +349,7 @@ SHA-256 of each file's exact bytes (the folder is stored with `-text` in `.gitat
 | `2025-11-25/initialize-identity-missing.json` | `0c917b86e1dc35cf5162905e286751f506c5792c1f8606ecfb5d9f4097bb95be` |
 | `2025-11-25/initialize-proposes-2026.json` | `ab9ea49eaf3ae88dd4e029d27c9f835c2610b24ec8970c94005b5558c8a6dcd2` |
 | `2025-11-25/initialize-third-revision.json` | `dcf1894e8d90d62278615384dc30a8dff2d3bb1b5fb295d563d879430a1d6e81` |
-| `2026-07-28/g-list-downstream-error.json` | `7443a7b7b87cade74886a80fb597f817fa0322bbafd254ab55e7c2f20c4a46a0` |
+| `2026-07-28/g-list-downstream-error.json` | `9cbe4f156beeaae7acd0ba86ef0adcf69541eae55b66e77c9cd887be184ae6d4` |
 | `2026-07-28/g-run-code-legacy-synth.json` | `15f4b783017c428a74c353c113116759d3a2e79a1e98fd52ce8392851f6c6b14` |
 | `2026-07-28/g-run-code.json` | `fc5d69cfd3619bb1188fab1b6e43f18ef2f07e8f5f9943aad2a837c7d13c97df` |
 | `2026-07-28/h-admission-and-cancel.json` | `a8156282baf098b0d5e8a287fc2ace0d4bb495b54459f3ef6a29f3b3f4234cce` |

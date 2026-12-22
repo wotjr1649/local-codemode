@@ -2929,6 +2929,7 @@ mod tests {
                     allow: Some(["echo".to_owned()].into()),
                     unresolved: false,
                     keep_alive: false,
+                    parallel: true,
                 })
                 .collect(),
         ))
@@ -3396,6 +3397,7 @@ mod tests {
             allow,
             unresolved: false,
             keep_alive: false,
+            parallel: true,
         }]));
         // No Job is needed: the remote variant has no child.
         let ds = Downstream::new(
@@ -3482,6 +3484,7 @@ mod tests {
                     allow: None,
                     unresolved: false,
                     keep_alive: false,
+                    parallel: true,
                 })
                 .collect(),
         ));

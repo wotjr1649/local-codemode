@@ -32,7 +32,7 @@ use crate::result::{self, NOT_DISPATCHED, ORIGIN_KEY, RESPONSE_RECEIVED};
 use crate::server::{FLUSH_WAIT, RECORD_WAIT, Sink};
 use crate::settings::{RESERVED_ID, strict_json};
 use crate::spawn;
-use crate::tools::{self, GET_TOOL_DEFINITION, SEARCH_TOOLS};
+use crate::tools::{self, GET_TOOL_DEFINITION, RunArgs, SEARCH_TOOLS};
 
 pub const CORE_EXE: &str = "codemode.exe";
 pub const RELAY_VERSION: u64 = 2;
@@ -2239,8 +2239,7 @@ fn abandon(
 /// for the Host revision and is discarded by the caller when no request is answered.
 pub async fn run(
     env: Env,
-    code: String,
-    input: Option<Value>,
+    args: RunArgs,
     modern: bool,
     id: Value,
     ctl: Arc<RunCtl>,
@@ -2283,7 +2282,7 @@ pub async fn run(
         Some(ticket) => env.downstream.begin_for(t0 + BACKSTOP, *ticket),
         None => env.downstream.begin(t0 + BACKSTOP),
     };
-    let run_frame = run_request(&env.registration, code, input);
+    let run_frame = run_request(&env.registration, args.code, args.input);
     if ctl.order.set(scope.owner().order.clone()).is_err()
         || ctl.owner.set(scope.owner().clone()).is_err()
     {
@@ -3388,6 +3387,7 @@ mod tests {
             allow: allow.map(|a| a.iter().cloned().collect()),
             unresolved: false,
             keep_alive: false,
+            parallel: true,
         }
     }
 
@@ -6663,7 +6663,6 @@ mod relay_order {
             let result = run(
                 env,
                 "1".into(),
-                None,
                 false,
                 json!(1),
                 Arc::new(RunCtl::default()),
@@ -6691,7 +6690,6 @@ mod relay_order {
         let task = tokio::spawn(run(
             env,
             "1".into(),
-            None,
             false,
             json!(1),
             Arc::new(RunCtl::default()),
@@ -6715,7 +6713,6 @@ mod relay_order {
         let result = run(
             env,
             "1".into(),
-            None,
             false,
             json!(1),
             Arc::new(RunCtl::default()),
@@ -6726,7 +6723,7 @@ mod relay_order {
 
         let (env, starts) = admission(Some(WriterFate::new()));
         let ctl = Arc::new(RunCtl::default());
-        let task = tokio::spawn(run(env, "1".into(), None, false, json!(1), ctl.clone()));
+        let task = tokio::spawn(run(env, "1".into(), false, json!(1), ctl.clone()));
         tokio::time::sleep(Duration::from_secs(1)).await;
         ctl.stop(Stop::User);
         let result = task.await.expect("the run ends");
@@ -7041,7 +7038,6 @@ mod relay_order {
         let task = tokio::spawn(run(
             env_over(launch, v2),
             "1".into(),
-            None,
             modern,
             json!(1),
             ctl.clone(),
@@ -7201,7 +7197,7 @@ mod relay_order {
             let env = env_over(launch, false);
             let downstream = env.downstream.clone();
             let ctl = Arc::new(RunCtl::default());
-            let task = tokio::spawn(run(env, "1".into(), None, modern, json!(1), ctl));
+            let task = tokio::spawn(run(env, "1".into(), modern, json!(1), ctl));
             let starts = fake.starts.clone();
             until("the core was created", move || {
                 starts.load(Ordering::SeqCst) == 1
@@ -7478,7 +7474,6 @@ mod relay_order {
                 false,
             ),
             "1".into(),
-            None,
             modern,
             json!(1),
             ctl.clone(),
@@ -7539,7 +7534,6 @@ mod relay_order {
                 false,
             ),
             "1".into(),
-            None,
             false,
             json!(1),
             ctl.clone(),
@@ -7688,7 +7682,6 @@ mod relay_order {
                 false,
             ),
             "1".into(),
-            None,
             false,
             json!(1),
             ctl.clone(),
@@ -7882,7 +7875,7 @@ mod relay_order {
             let ds = env.downstream.clone();
             let host = host_side(&ds, false).await;
             let ctl = Arc::new(RunCtl::default());
-            let task = tokio::spawn(run(env, "1".into(), None, false, json!(1), ctl.clone()));
+            let task = tokio::spawn(run(env, "1".into(), false, json!(1), ctl.clone()));
             let starts = fake.starts.clone();
             until("the core was created", move || {
                 starts.load(Ordering::SeqCst) == 1
@@ -7936,7 +7929,6 @@ mod relay_order {
         let task = tokio::spawn(run(
             env_over(launch, false),
             "1".into(),
-            None,
             false,
             json!(1),
             Arc::new(RunCtl::default()),
@@ -7992,7 +7984,7 @@ mod relay_order {
         );
         let host = host_side(&env.downstream, false).await;
         let ctl = Arc::new(RunCtl::default());
-        let task = tokio::spawn(run(env, "1".into(), None, false, json!(1), ctl.clone()));
+        let task = tokio::spawn(run(env, "1".into(), false, json!(1), ctl.clone()));
         let watching = log.clone();
         until("the observer is watching the child", move || {
             count(&watching, "wait") >= 1
@@ -8111,7 +8103,6 @@ mod relay_order {
             let mut held = Box::pin(run(
                 env_over(launch, false),
                 "1".into(),
-                None,
                 false,
                 json!(1),
                 ctl.clone(),
@@ -8962,7 +8953,7 @@ mod relay_order {
                 };
                 let ctl = Arc::new(RunCtl::default());
                 let start = Instant::now();
-                let task = tokio::spawn(run(env, "1".into(), None, false, json!(1), ctl.clone()));
+                let task = tokio::spawn(run(env, "1".into(), false, json!(1), ctl.clone()));
                 let watching = log.clone();
                 until("the observer is watching the child", move || {
                     count(&watching, "wait") >= 1
@@ -9164,7 +9155,7 @@ mod relay_order {
                         let ctl = Arc::new(RunCtl::default());
                         let start = Instant::now();
                         let task =
-                            tokio::spawn(run(env, "1".into(), None, modern, json!(1), ctl.clone()));
+                            tokio::spawn(run(env, "1".into(), modern, json!(1), ctl.clone()));
                         let watching = log.clone();
                         until("the observer is watching the child", move || {
                             count(&watching, "wait") >= 1
@@ -9623,7 +9614,7 @@ mod relay_order {
         let ctl = Arc::new(RunCtl::default());
         let start = Instant::now();
         let task = gateway
-            .launch_run(&ctl, "1".into(), None, false, json!(1))
+            .launch_run(&ctl, "1".into(), false, json!(1))
             .expect("the first run is admitted");
         if observe {
             let watching = log.clone();
@@ -10145,7 +10136,7 @@ mod relay_order {
             let b = Arc::new(RunCtl::default());
             assert!(
                 s.gateway
-                    .launch_run(&b, "2".into(), None, false, json!(2))
+                    .launch_run(&b, "2".into(), false, json!(2))
                     .is_none(),
                 "{label}: the following request is refused while the earlier lifecycle is unsettled"
             );
@@ -10239,7 +10230,7 @@ mod relay_order {
             gateway.retire_run(&ctl);
             let next = Arc::new(RunCtl::default());
             let task = gateway
-                .launch_run(&next, "2".into(), None, false, json!(2))
+                .launch_run(&next, "2".into(), false, json!(2))
                 .unwrap_or_else(|| panic!("{label}: the next request is admitted"));
             task.abort();
             let _ = task.await;
@@ -10299,7 +10290,7 @@ mod relay_order {
                 .count()
         };
         let ctl = Arc::new(RunCtl::default());
-        let first = tokio::spawn(run(next(), "1".into(), None, false, json!(1), ctl.clone()));
+        let first = tokio::spawn(run(next(), "1".into(), false, json!(1), ctl.clone()));
         let watching = log.clone();
         until("the observer is watching the child", move || {
             count(&watching, "wait") >= 1
@@ -10335,7 +10326,6 @@ mod relay_order {
         let refused = run(
             next(),
             "2".into(),
-            None,
             false,
             json!(2),
             Arc::new(RunCtl::default()),
@@ -10362,7 +10352,7 @@ mod relay_order {
         })
         .await;
         let second_ctl = Arc::new(RunCtl::default());
-        let second = tokio::spawn(run(next(), "3".into(), None, false, json!(3), second_ctl));
+        let second = tokio::spawn(run(next(), "3".into(), false, json!(3), second_ctl));
         let created = helds.clone();
         until("the next core started", move || {
             created.lock().unwrap().len() == 2
@@ -10395,7 +10385,6 @@ mod relay_order {
                     let result = run(
                         env,
                         "1".into(),
-                        None,
                         modern,
                         json!(1),
                         Arc::new(RunCtl::default()),
@@ -11830,7 +11819,6 @@ mod relay_order {
                 }))),
             },
             "1".into(),
-            None,
             false,
             json!(2),
             Arc::new(RunCtl::default()),
@@ -11859,7 +11847,6 @@ mod relay_order {
             let _ = run(
                 env,
                 "1".into(),
-                None,
                 false,
                 json!(3),
                 Arc::new(RunCtl::default()),
@@ -11961,7 +11948,7 @@ mod relay_order {
         let ctl = Arc::new(RunCtl::default());
         let run_ctl = ctl.clone();
         let task = Tracked::new(tokio::spawn(async move {
-            let _ = run(env, "1".into(), None, false, json!(1), run_ctl).await;
+            let _ = run(env, "1".into(), false, json!(1), run_ctl).await;
         }));
         let watching = log.clone();
         pipe_wait("the observer is watching the child", move || {

@@ -102,20 +102,16 @@ fn the_one_mcp_entry() {
     let entry = servers["codemode"].as_object().unwrap();
     assert_eq!(entry["command"], "cmd.exe");
     assert_eq!(entry["args"], json!(["/d", "/v:on", "/c", ENTRY]));
-    // Nothing but the command and its arguments: no environment, working directory or timeout key.
+    // Beside the command, only the two Hosts' tool time limits, above the longest run: no environment or working
+    // directory.
     let mut keys: Vec<&str> = entry.keys().map(String::as_str).collect();
     keys.sort_unstable();
-    assert_eq!(keys, ["args", "command"]);
+    assert_eq!(keys, ["args", "command", "timeout", "tool_timeout_sec"]);
+    assert_eq!(entry["timeout"], json!(3_720_000));
+    assert_eq!(entry["tool_timeout_sec"], json!(3720));
     let text = fs::read_to_string(plugin().join(".mcp.json")).unwrap();
     assert!(!text.contains("${"), "no variable reference");
-    for key in [
-        "env",
-        "env_vars",
-        "cwd",
-        "timeout",
-        "tool_timeout_sec",
-        "startup_timeout_sec",
-    ] {
+    for key in ["env", "env_vars", "cwd", "startup_timeout_sec"] {
         assert!(!text.contains(&format!("\"{key}\"")), "{key}");
     }
 }

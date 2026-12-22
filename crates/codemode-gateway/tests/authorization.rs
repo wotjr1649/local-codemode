@@ -8003,7 +8003,7 @@ mod ordered {
             let run_ctl = ctl.clone();
             let t0 = Instant::now();
             let task = tokio::spawn(async move {
-                let result = run::run(env, "1+1".into(), None, modern, json!(1), run_ctl).await;
+                let result = run::run(env, "1+1".into(), modern, json!(1), run_ctl).await;
                 serde_json::to_value(&result).unwrap_or(Value::Null)
             });
             Self {
