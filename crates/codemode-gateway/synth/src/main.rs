@@ -12,7 +12,7 @@ async fn main() -> ExitCode {
     }
     let Some(options) = parse_args(&args) else {
         eprintln!(
-            "codemode-synth-server: the accepted arguments are --legacy-only and --delay-ms <0..5000>"
+            "codemode-synth-server: the accepted arguments are --legacy-only, --delay-ms <0..5000> and --shift <0..7>"
         );
         return ExitCode::from(2);
     };

@@ -511,6 +511,7 @@ fn arguments() {
         Some(Options {
             legacy_only,
             delay: Duration::from_millis(ms),
+            ..Options::default()
         })
     };
     assert_eq!(parse_args(&["--delay-ms", "0"]), delayed(false, 0));
@@ -531,6 +532,23 @@ fn arguments() {
         &["--delay-ms", "--legacy-only"],
         &["--delay-ms=1"],
         &["--delay-ms", "1", "--delay-ms", "1"],
+    ] {
+        assert_eq!(parse_args(bad), None, "{bad:?}");
+    }
+
+    let shifted = |shift| {
+        Some(Options {
+            shift,
+            ..Options::default()
+        })
+    };
+    assert_eq!(parse_args(&["--shift", "0"]), shifted(0));
+    assert_eq!(parse_args(&["--shift", "7"]), shifted(7));
+    for bad in [
+        &["--shift"][..],
+        &["--shift", "8"],
+        &["--shift", "-1"],
+        &["--shift", "1", "--shift", "1"],
     ] {
         assert_eq!(parse_args(bad), None, "{bad:?}");
     }
@@ -731,7 +749,7 @@ async fn dataset_pages_are_fixed() {
         assert_eq!(sums, pinned.map(|(c, s)| (c.to_owned(), s)).into());
         assert_eq!(a_on_page_1, 12);
         let default = complete(&session, "dataset", json!({})).await;
-        assert_eq!(default.structured_content, Some(tools::dataset_page(1)));
+        assert_eq!(default.structured_content, Some(tools::dataset_page(1, 0)));
         for bad in [
             json!({"page": 0}),
             json!({"page": 5}),
@@ -742,4 +760,39 @@ async fn dataset_pages_are_fixed() {
         }
         session.cancel().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn dataset_shift_gives_each_instance_other_records() {
+    // The category-b sums behind the perf-effect-proof task T7: shifts 0 to 3 are its servers s1 to s4.
+    let mut total = 0;
+    for (shift, sum) in [(0, 2503), (1, 2553), (2, 2506), (3, 2459)] {
+        let client_io = start_server(Options {
+            shift,
+            ..Options::default()
+        });
+        let session = tokio::time::timeout(
+            STEP,
+            Client::default().serve_with_lifecycle(client_io, lifecycle(Rev::Modern)),
+        )
+        .await
+        .expect("connect within the step limit")
+        .expect("client starts");
+        let mut b = 0;
+        for page in 1..=4_i64 {
+            let result = complete(&session, "dataset", json!({"page": page})).await;
+            let data = result.structured_content.expect("structuredContent");
+            b += data["records"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|record| record["category"] == "b")
+                .map(|record| record["amount"].as_i64().unwrap())
+                .sum::<i64>();
+        }
+        assert_eq!(b, sum, "shift {shift}");
+        total += b;
+        session.cancel().await.unwrap();
+    }
+    assert_eq!(total, 10021);
 }
