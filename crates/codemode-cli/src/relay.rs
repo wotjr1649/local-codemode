@@ -971,9 +971,8 @@ mod tests {
                                 }),
                                 ..body(ErrorCode::ResourceLimitExceeded, Stage::Running, "heap")
                             };
+                            // At the ceiling the Worker sends no `Closed` and goes on.
                             self.send(&run, Message::Error(error));
-                            // At the ceiling the Worker ends the process without `Closed`.
-                            self.out = None;
                         }
                         kind @ ("calls" | "stuck") => {
                             let tools: Vec<&str> = words.collect();
@@ -2411,15 +2410,25 @@ mod tests {
         assert!(core.relay.link.lock().runs[0].calls.is_empty());
     }
 
-    /// S8: the run at the ceiling keeps js_heap; the others were ended with the Worker, their sent calls unknown.
+    /// S5, S8: the run at the ceiling gets js_heap alone; its Worker takes nothing new and the other run goes on.
     #[test]
-    fn the_ceiling_gives_its_run_js_heap_and_ends_the_others() {
-        let (cleanup, frames, _) = relayed(Setup::default(), |mut gw| {
+    fn the_ceiling_gives_its_run_js_heap_and_the_others_go_on() {
+        // The core answers the run 1 s after its Error, on the clock.
+        let setup = Setup {
+            wiring: Wiring {
+                real_clock: true,
+                ..Wiring::default()
+            },
+            ..Setup::default()
+        };
+        let (cleanup, frames, _) = relayed(setup, |mut gw| {
             gw.opened();
-            gw.send(&run_frame(0, "stuck echo", 100));
+            gw.send(&run_frame(0, "calls echo", 100));
             gw.until("tool_call");
             gw.send(&run_frame(1, "heap", 100));
             let before = gw.seen.len();
+            gw.until("result");
+            gw.send(&reply(0, 0, OK));
             gw.until("ended");
             gw.seen.split_off(before)
         });
@@ -2432,8 +2441,9 @@ mod tests {
                 .expect("result")
         };
         assert!(of(1).contains(r#""kind":"js_heap""#), "{frames:?}");
-        assert!(of(0).contains(r#""code":"WorkerTerminated""#), "{frames:?}");
-        assert!(of(0).contains(r#""state":"outcome_unknown""#), "{frames:?}");
+        assert!(of(0).contains(r#""status":"completed""#), "{frames:?}");
+        let closing = r#"{"type":"closing","reason":"unresponsive"}"#;
+        assert!(frames.iter().any(|f| f == closing), "{frames:?}");
         assert_eq!(frames.last().unwrap(), ENDED);
     }
 

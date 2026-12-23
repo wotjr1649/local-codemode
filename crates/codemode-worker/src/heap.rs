@@ -40,7 +40,7 @@ pub struct Heap {
     gauge: Rc<Gauge>,
     mark: usize,
     ceiling: usize,
-    /// Told once what was asked when the script must end with its Worker. The thread then stays here.
+    /// Told once the bytes held and asked when the script must end. The thread then stays here.
     over: Box<dyn Fn(usize)>,
 }
 
@@ -84,15 +84,16 @@ impl Heap {
 
     fn stop(&self, asked: usize) -> ! {
         (self.over)(asked);
-        // The Worker ends the process; returning would hand the engine a NULL.
+        // The thread stays until the process ends; returning would hand the engine a NULL.
         loop {
             thread::park();
         }
     }
 
-    fn taken(&self, block: *mut u8, size: usize) -> *mut u8 {
+    fn taken(&self, block: *mut u8) -> *mut u8 {
         if block.is_null() {
-            self.stop(size);
+            // `grow` has counted the request already.
+            self.stop(self.gauge.live());
         }
         block
     }
@@ -103,7 +104,7 @@ unsafe impl Allocator for Heap {
     fn alloc(&mut self, size: usize) -> *mut u8 {
         self.grow(cost(size));
         let block = self.inner.alloc(size);
-        self.taken(block, size)
+        self.taken(block)
     }
 
     fn calloc(&mut self, count: usize, size: usize) -> *mut u8 {
@@ -116,7 +117,7 @@ unsafe impl Allocator for Heap {
         }
         self.grow(cost(total));
         let block = self.inner.calloc(count, size);
-        self.taken(block, total)
+        self.taken(block)
     }
 
     unsafe fn dealloc(&mut self, ptr: *mut u8) {
@@ -141,7 +142,7 @@ unsafe impl Allocator for Heap {
         }
         // SAFETY: `ptr` is a live block of this allocator, and `new_size` passed the ceiling check.
         let block = unsafe { self.inner.realloc(ptr, new_size) };
-        let block = self.taken(block, new_size);
+        let block = self.taken(block);
         if new < old {
             self.shrink(old - new);
         }
@@ -247,9 +248,12 @@ mod tests {
             unsafe { h.realloc(block, 5 * MIB / 2) }
         });
         assert_eq!(grown, 5 * MIB / 2 + 8);
-        // Windows cannot give this, and the ceiling is out of the way.
-        let refused = stops(MIB, usize::MAX, |h| h.alloc(isize::MAX as usize - 64));
-        assert_eq!(refused, isize::MAX as usize - 64);
+        // Windows cannot give this, and the ceiling is out of the way. The bytes held count beside the request.
+        let refused = stops(MIB, usize::MAX, |h| {
+            h.alloc(8);
+            h.alloc(isize::MAX as usize - 64)
+        });
+        assert_eq!(refused, 16 + isize::MAX as usize - 64 + 9);
     }
 
     /// A measurement for the owner, not a check: the time to drop a Runtime with 64 MiB of live data, alone and with

@@ -335,26 +335,15 @@ fn heap_stopped(r: &Value) -> bool {
         && codemode(r)["run"]["error"]["limit"]["kind"] == "js_heap"
 }
 
-/// g-shared-heap, first set: the one script ends with `js_heap`, the seven beside it give their value.
-fn mark_set(one: &Value, others: &[Value]) -> Result<(), String> {
+/// g-shared-heap, either set: the one script ends with `js_heap`, the seven beside it give their value.
+fn heap_set(one: &Value, others: &[Value]) -> Result<(), String> {
     if !heap_stopped(one) {
-        return Err(format!("g-mark did not end with js_heap: {one}"));
+        return Err(format!("the one script did not end with js_heap: {one}"));
     }
     let good = |r: &&Value| completed(r) && r["structuredContent"]["value"] == json!(499_999);
     (others.len() == 7 && others.iter().filter(good).count() == 7)
         .then_some(())
         .ok_or_else(|| format!("not seven completed neighbours: {others:?}"))
-}
-
-/// g-shared-heap, second set: the one script ends with `js_heap`, the seven beside it with `WorkerTerminated`.
-fn ceiling_set(one: &Value, others: &[Value]) -> Result<(), String> {
-    if !heap_stopped(one) {
-        return Err(format!("g-ceiling did not end with js_heap: {one}"));
-    }
-    let ended = |r: &&Value| failed_with(r, "WorkerTerminated");
-    (others.len() == 7 && others.iter().filter(ended).count() == 7)
-        .then_some(())
-        .ok_or_else(|| format!("not seven ended neighbours: {others:?}"))
 }
 
 /// g-shared-end: each of eight runs failed with its first call answered and its second one, sent once, open when the
@@ -1676,7 +1665,7 @@ fn g_shared() {
     assert!(locks(&install, RUN_LOCK).is_empty());
 }
 
-/// long-parallel-runs S11 `g-shared-heap`: the mark ends one script and closes its Worker; the ceiling ends the Worker.
+/// long-parallel-runs S11 `g-shared-heap`: the mark and the ceiling each end one script, and its Worker takes no new one.
 #[test]
 #[ignore = "Native g-shared-heap: owner instruction only (long-parallel-runs S11)"]
 fn g_shared_heap() {
@@ -1696,23 +1685,28 @@ fn g_shared_heap() {
         gw.collect(&ids, SET_WAIT)
     };
 
-    ready(&mut gw);
-    let results = set(&mut gw, "g-mark", "g-compute");
-    mark_set(&results[0], &results[1..]).unwrap();
     // It takes no further script, so it ends with its last one, long before an idle Worker would. No Worker left also
     // shows that all eight were in it.
-    assert!(
-        within(QUERY, || workers(pid, &procs).is_empty()),
-        "a Worker stayed"
-    );
-    assert!(
-        within(QUERY, || locks(&install, RUN_LOCK).is_empty()),
-        "its cleanup was not verified"
-    );
+    let retired = || {
+        assert!(
+            within(QUERY, || workers(pid, &procs).is_empty()),
+            "a Worker stayed"
+        );
+        assert!(
+            within(QUERY, || locks(&install, RUN_LOCK).is_empty()),
+            "its cleanup was not verified"
+        );
+    };
+
+    ready(&mut gw);
+    let results = set(&mut gw, "g-mark", "g-compute");
+    heap_set(&results[0], &results[1..]).unwrap();
+    retired();
 
     let second = ready(&mut gw);
-    let results = set(&mut gw, "g-ceiling", "g-open");
-    ceiling_set(&results[0], &results[1..]).unwrap();
+    let results = set(&mut gw, "g-ceiling", "g-wait");
+    heap_set(&results[0], &results[1..]).unwrap();
+    retired();
     assert_ne!(ready(&mut gw), second, "the next run gets a new Worker");
     leaves_nothing(gw, &install, &procs, &before, "heap-after");
     assert!(locks(&install, RUN_LOCK).is_empty());
@@ -2269,14 +2263,10 @@ fn heap_sets_need_the_named_end_of_every_script() {
     let ended = result_of("failed", Some("WorkerTerminated"), Value::Null);
     let (heap, cpu) = (heap_result("js_heap"), heap_result("js_time"));
     let seven = |r: &Value| vec![r.clone(); 7];
-    assert_eq!(mark_set(&heap, &seven(&value)), Ok(()));
-    assert_eq!(ceiling_set(&heap, &seven(&ended)), Ok(()));
-    assert!(mark_set(&cpu, &seven(&value)).is_err());
-    assert!(ceiling_set(&cpu, &seven(&ended)).is_err());
-    assert!(mark_set(&heap, &seven(&ended)).is_err());
-    assert!(ceiling_set(&heap, &seven(&value)).is_err());
-    assert!(mark_set(&heap, &seven(&value)[..6]).is_err());
-    assert!(ceiling_set(&heap, &seven(&ended)[..6]).is_err());
+    assert_eq!(heap_set(&heap, &seven(&value)), Ok(()));
+    assert!(heap_set(&cpu, &seven(&value)).is_err());
+    assert!(heap_set(&heap, &seven(&ended)).is_err());
+    assert!(heap_set(&heap, &seven(&value)[..6]).is_err());
 }
 
 /// g-shared-end: a run that ended before its second call was out, or that sent a call twice, is no sample.

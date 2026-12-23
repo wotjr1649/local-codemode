@@ -83,7 +83,7 @@ pub struct Setup {
     pub cancel: Arc<AtomicBool>,
     /// The CPU time of the calling thread.
     pub cpu: Box<dyn Fn() -> Duration + Send>,
-    /// Told what was asked when the script passes the heap ceiling; the thread then stays parked.
+    /// Told the bytes held and asked when the script passes the heap ceiling; the thread then stays parked.
     pub over: Box<dyn Fn(usize) + Send>,
 }
 
@@ -176,6 +176,12 @@ struct Env<'js> {
 }
 
 impl<'js> Env<'js> {
+    /// Ends the run with this refusal; the script cannot catch it.
+    fn refuse(&self, refusal: ErrorBody) {
+        self.script.borrow_mut().refusal = Some(refusal);
+        self.flags.refused.set(true);
+    }
+
     /// What has already ended the run, before any other verdict.
     fn check(&self) -> Result<(), End> {
         if self.flags.cancel.load(Ordering::Relaxed) {
@@ -526,9 +532,14 @@ fn output<'js>(
     }
     let value = match ctx.json_stringify(value)? {
         None => Json::Null,
-        Some(text) => match text.to_string().ok().and_then(|t| parse(t.as_bytes()).ok()) {
-            Some(value) => value,
-            None => return Ok(None),
+        Some(text) => match tree(text) {
+            Ok(Some(value)) => value,
+            Ok(None) => return Ok(None),
+            Err(bytes) => {
+                // The check behind this call takes it as the run's end.
+                env.refuse(oversize(bytes));
+                return Ok(None);
+            }
         },
     };
     Ok(Some(Output {
@@ -651,12 +662,10 @@ fn queue<'js>(
         return refused(ctx, "arguments must be a plain object");
     }
     let text = ctx.json_stringify(args)?;
-    let arguments = text
-        .and_then(|text| text.to_string().ok())
-        .and_then(|text| parse(text.as_bytes()).ok())
-        .filter(|json| matches!(json, Json::Object(_)));
-    let Some(arguments) = arguments else {
-        return refused(ctx, "arguments are not a JSON object");
+    let arguments = match text.map_or(Ok(None), tree) {
+        Ok(Some(arguments @ Json::Object(_))) => Ok(arguments),
+        Ok(_) => return refused(ctx, "arguments are not a JSON object"),
+        Err(bytes) => Err(bytes),
     };
     // Borrowed only now: reading the arguments may have made other calls.
     let (call_id, sent) = {
@@ -666,10 +675,18 @@ fn queue<'js>(
     if call_id >= limits::MAX_TOOL_CALLS {
         let at = u64::from(call_id) + 1;
         let refusal = limited("tool call limit exceeded", LimitKind::ToolCalls, at);
-        env.script.borrow_mut().refusal = Some(refusal.clone());
-        env.flags.refused.set(true);
+        env.refuse(refusal.clone());
         return reply(ctx, CallOutcome::NotDispatched(refusal)).map(drop);
     }
+    let over = |total| {
+        let message = "tool call over the run's output limit";
+        let refusal = limited(message, LimitKind::ArgumentBytes, total);
+        reply(ctx, CallOutcome::NotDispatched(refusal)).map(drop)
+    };
+    let arguments = match arguments {
+        Ok(arguments) => arguments,
+        Err(bytes) => return over(sent + bytes as u64),
+    };
     let call = Call {
         server_id: server_id.to_owned(),
         tool_id: tool_id.to_owned(),
@@ -683,9 +700,7 @@ fn queue<'js>(
     // The same count and reserve as `WorkerRuns::send`, taken at the call: a queued call is already refused here.
     let total = sent + size;
     if total + limits::RUN_END_RESERVE > limits::MAX_WORKER_OUTPUT {
-        let message = "tool call over the run's output limit";
-        let refusal = limited(message, LimitKind::ArgumentBytes, total);
-        return reply(ctx, CallOutcome::NotDispatched(refusal)).map(drop);
+        return over(total);
     }
     let script = &mut *env.script.borrow_mut();
     script.queued.push_back((call_id, call, settle));
@@ -801,12 +816,31 @@ fn result<'js>(
     Ok(object.into_value())
 }
 
-/// A JS value as strict JSON; None when it has no JSON form.
+/// A JS value as strict JSON; None when it has no JSON form. A text no frame can carry is thrown, and the script may
+/// catch it.
 fn to_json<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> rquickjs::Result<Option<Json>> {
-    Ok(ctx
-        .json_stringify(value)?
-        .and_then(|text| text.to_string().ok())
-        .and_then(|text| parse(text.as_bytes()).ok()))
+    match ctx.json_stringify(value)?.map_or(Ok(None), tree) {
+        Ok(json) => Ok(json),
+        Err(bytes) => reply(ctx, CallOutcome::NotDispatched(oversize(bytes))).map(|_| None),
+    }
+}
+
+/// A JSON text as strict JSON, None when it is none, or its length when it is over the frame cap. The length is read in
+/// the engine: a tree takes some 50 times the text outside its heap, and a shared array makes a long text from a small
+/// one.
+fn tree(text: rquickjs::String<'_>) -> Result<Option<Json>, usize> {
+    let Ok(text) = text.to_cstring().and_then(|text| text.validate()) else {
+        return Ok(None);
+    };
+    match text.len() > limits::MAX_FRAME as usize {
+        true => Err(text.len()),
+        false => Ok(parse(text.as_bytes()).ok()),
+    }
+}
+
+fn oversize(bytes: usize) -> ErrorBody {
+    let bytes = observed(bytes as u128);
+    limited("result not encodable", LimitKind::WorkerResultBytes, bytes)
 }
 
 fn js_value<'js>(ctx: &Ctx<'js>, json: &Json) -> rquickjs::Result<Value<'js>> {
@@ -1397,6 +1431,14 @@ mod tests {
         assert_eq!(eval(code), Ok(json(want)));
     }
 
+    /// S8: the frame cap is exact. A text of 1 MiB is parsed, and one byte more is refused by its length.
+    #[test]
+    fn a_text_of_the_frame_cap_is_taken_and_one_byte_more_is_refused() {
+        // The JSON text of a string is two quotes longer than the string.
+        let code = "[2, 1].map((short) => { try { tools.result([], 'x'.repeat((1 << 20) - short)); return 'taken' } catch (e) { return e.observed } })";
+        assert_eq!(eval(code), Ok(json(r#"["taken",1048577]"#)));
+    }
+
     /// S2: the frames of queued and sent calls together stay under the run's output cap; the call that would pass it
     /// is refused at the call, so the channel's own cap is never reached.
     #[test]
@@ -1702,7 +1744,9 @@ mod tests {
                 );
             }
         }
-        assert_eq!(value(fixture!("g-compute")), json("499999"));
+        for code in [fixture!("g-compute"), fixture!("g-wait")] {
+            assert_eq!(value(code), json("499999"));
+        }
         assert_eq!(
             value(fixture!("g-open")),
             json(r#"{"structuredContent":{"ms":60000}}"#)
