@@ -1524,3 +1524,55 @@ async fn controls_r2_f3_a_small_reply_then_a_large_trip_is_response_received() {
 async fn controls_r2_f3_a_small_reply_then_a_large_trip_after_forward_acceptance() {
     small_reply_then_large_trip(true).await;
 }
+
+/// long-parallel-runs S3: a reply over 1 MiB, parsed or dropped unparsed, ends its own tool call. H names no limit;
+/// G names the receive bytes read, the newline included; the scope's next call succeeds.
+#[tokio::test(start_paused = true)]
+async fn an_oversized_reply_names_its_bytes_in_g_and_leaves_the_scope_usable() {
+    const MESSAGE: &str = "The tool server sent more than this call may receive and it was discarded. The call may \
+                           have run. Ask for less: filter, page or limit the result.";
+    for text in [1024 * 1024, 1024 * 1024 + 8 * 1024] {
+        let line = Arc::new(AtomicUsize::new(0));
+        let seen = line.clone();
+        let (ds, probe) = downstream_with(Box::new(move |m| {
+            let first = seen.load(Ordering::SeqCst) == 0;
+            let reply = reply_for(m, if first { text } else { 8 });
+            if first {
+                seen.store(reply.len() + 1, Ordering::SeqCst);
+            }
+            vec![reply]
+        }));
+        warm(&ds).await;
+        let scope = ds.begin(Instant::now() + Duration::from_secs(5));
+        let error = scope
+            .call_tool(&echo_target(), echo_params())
+            .await
+            .expect_err("the reply is over the cap");
+        assert_eq!(
+            (error.code(), error.call_state()),
+            ("ResourceLimitExceeded", "outcome_unknown"),
+            "{text}"
+        );
+        for modern in [false, true] {
+            let h = result::present_call(Err(error.clone()), modern, &json!(7)).expect("a result");
+            let h = serde_json::to_value(h).unwrap();
+            assert_eq!(h["content"][0]["text"], json!(MESSAGE), "H");
+            assert_eq!(h["structuredContent"]["codemode"]["limit"], Value::Null);
+        }
+        let (g, _) = tool_outcome(Err(error.clone()), &scope);
+        assert_eq!(g["error"]["message"], json!(MESSAGE), "G");
+        assert_eq!(
+            g["error"]["limit"],
+            json!({"kind": "downstream_receive_bytes", "observed": line.load(Ordering::SeqCst)}),
+            "{text}"
+        );
+        scope
+            .call_tool(&echo_target(), echo_params())
+            .await
+            .expect("later work of the same scope is served");
+        assert!(!scope.over_receive_cap(), "{text}: nothing was charged");
+        assert_eq!(probe.calls.load(Ordering::SeqCst), 2);
+        ds.shutdown().await;
+        probe.settled().await;
+    }
+}

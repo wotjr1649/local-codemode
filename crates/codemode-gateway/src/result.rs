@@ -90,6 +90,10 @@ fn codemode(code: Code, call_state: Option<&str>) -> Value {
     json!({"codemode": inner})
 }
 
+/// long-parallel-runs S3: the message of a tools/call whose reply was refused for its size.
+pub const REPLY_TOO_LARGE: &str = "The tool server sent more than this call may receive and it was discarded. The \
+                                   call may have run. Ask for less: filter, page or limit the result.";
+
 /// A Gateway-originated tool result; `call_state` is given for H tools/call only.
 pub fn gateway_result(code: Code, call_state: Option<&str>) -> CallToolResult {
     let mut result = CallToolResult::error(vec![ContentBlock::text(message(code))]);
@@ -164,6 +168,7 @@ pub fn send_limit(error: &SendError, scope: &RequestScope<'_>) -> Option<(&'stat
             Some((DOWNSTREAM_RECEIVE_BYTES, scope.received()))
         }
         SendError::ResourceLimit { .. } => Some((DOWNSTREAM_SENDS, sends_observed(scope.owner()))),
+        SendError::ReplyTooLarge { bytes } => Some((DOWNSTREAM_RECEIVE_BYTES, *bytes)),
         _ => None,
     }
 }
@@ -186,7 +191,13 @@ pub fn present_call(
         Ok(_) => return Ok(gateway_result(Code::UnsupportedFeature, received)),
         Err(SendError::Rpc(error)) => return Err(downstream_rpc_error(&error, modern_host, true)),
         Err(SendError::Denied) => return Err(unknown_tool()),
-        Err(error) => return Ok(gateway_result(send_code(&error), Some(error.call_state()))),
+        Err(error) => {
+            let mut result = gateway_result(send_code(&error), Some(error.call_state()));
+            if matches!(error, SendError::ReplyTooLarge { .. }) {
+                result.content = vec![ContentBlock::text(REPLY_TOO_LARGE)];
+            }
+            return Ok(result);
+        }
     };
     if result
         .meta

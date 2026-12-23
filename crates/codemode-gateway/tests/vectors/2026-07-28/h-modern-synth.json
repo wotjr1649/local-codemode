@@ -515,7 +515,7 @@
           "content": [
             {
               "type": "text",
-              "text": "The request exceeded a Gateway resource limit."
+              "text": "The tool server sent more than this call may receive and it was discarded. The call may have run. Ask for less: filter, page or limit the result."
             }
           ],
           "isError": true,

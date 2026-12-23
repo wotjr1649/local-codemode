@@ -318,6 +318,10 @@ Also approved by the owner on 2026-12-19 (chat), p4b-session-http (owner-approve
 - `2025-11-25/g-discovery.json` `f9a0e3c6a8cfc399c9d2ce87048167fec36e1e8dcc5f1e931f1c3be7673ad394` (was `4161f27603ade4dea8f5c7ba5a64477d66788d067e5a4c728a6ff55bd7e5cea8`)
 - `2026-07-28/g-list-downstream-error.json` `ac5144150d6c091252626b9bcceb30cdabe670ff2cb72df3736a1bbb022094dc` (was `836c1b7515b569f79687c6a23856ae86b58da5f75d200ba0763f018f03d9717b`)
 
+Approved by the owner on 2026-12-23 (UI) with the long-parallel-runs design, which names this change: the hash of
+`2026-07-28/h-modern-synth.json` below is new. Only the error text of the reply to id 12 changes: a reply over 1 MiB now
+ends its own call with a message of its own.
+
 Approved by the owner on 2026-12-19 (chat): the hashes of these 18 files, changed by p4-server-registry. The 2026-12-11
 approval covers the unchanged files and the earlier hashes of these files in Git history.
 
@@ -368,7 +372,7 @@ SHA-256 of each file's exact bytes (the folder is stored with `-text` in `.gitat
 | `2026-07-28/h-inline-legacy-synth.json` | `de0e5e052f5f613e8ada3deff2d26a1f84f460f3b677b8014f518ce21e6a5b71` |
 | `2026-07-28/h-job-unavailable.json` | `5517b03bdaa8bd3d608d69d602b9411f890a794498b4aedab14a90ec16794fcc` |
 | `2026-07-28/h-legacy-scripted-peer.json` | `f6111793706f6d2fae1408372ae2039f220b49ab06f4873e6952b85225238e1c` |
-| `2026-07-28/h-modern-synth.json` | `5c514e5fbc649a9d21d2c8f6558b9d55c0ddf5dcaba949f49cfccdf070654a53` |
+| `2026-07-28/h-modern-synth.json` | `a8b5b6f0a57a9adab1fe24761ffefb4e339426e993965bcff653d856dfc4025e` |
 | `2026-07-28/h-negotiation-third-revision.json` | `e58a4692abb81603eba9da8078ea7383417f3fe5b710f7f4364e1432b893b09e` |
 | `2026-07-28/h-scripted-replies.json` | `65de4fbc6cecfcacd3ce1f755ac5f0142199baf2b7cd283e99d396a7459c7cfc` |
 | `2026-07-28/lifecycle-discover.json` | `896029f8c11b00f8899b134312adaf3860723745a40a56c124e23bf10560a755` |

@@ -159,6 +159,10 @@ pub enum SendError {
     Unsupported,
     /// server-scale S3: no live place came free within [`CAPACITY_WAIT`]; nothing started or sent.
     Busy,
+    /// long-parallel-runs S3: the reply was refused for its size, `bytes` of it read; this operation alone ended.
+    ReplyTooLarge {
+        bytes: u64,
+    },
 }
 
 impl SendError {
@@ -169,7 +173,7 @@ impl SendError {
             Self::Protocol => "ProtocolError",
             Self::Unsupported => "UnsupportedFeature",
             Self::Timeout { .. } => "Timeout",
-            Self::ResourceLimit { .. } => "ResourceLimitExceeded",
+            Self::ResourceLimit { .. } | Self::ReplyTooLarge { .. } => "ResourceLimitExceeded",
             Self::MetadataChanged { .. } => "MetadataChanged",
             Self::Rpc(_) => "DownstreamError",
             Self::Busy => "Busy",
@@ -184,7 +188,9 @@ impl SendError {
             | Self::Busy
             | Self::Timeout { dispatched: false } => "not_dispatched",
             Self::Rpc(_) | Self::Unsupported => "response_received",
-            Self::Timeout { dispatched: true } | Self::Closed => "outcome_unknown",
+            Self::Timeout { dispatched: true } | Self::Closed | Self::ReplyTooLarge { .. } => {
+                "outcome_unknown"
+            }
             // The error code says why the call ended; the state is the operation's own receipt.
             Self::ResourceLimit {
                 dispatched,
@@ -302,6 +308,9 @@ impl Report for LinkReport {
     }
     fn limit(&self, key: &str) {
         self.state.limit(key);
+    }
+    fn refused(&self, key: &str, bytes: usize) {
+        self.state.refused(key, bytes);
     }
     fn close(&self, why: SynthClose) {
         self.state.close(why);
@@ -2779,9 +2788,11 @@ impl RequestScope<'_> {
             } else {
                 SendError::ResourceLimit { dispatched: true, received: false }
             }),
-            // The remote transport ended this one operation with no reply; classify below maps it by the receipt. Its
-            // scope starts no further operation ([`SynthState::issue_with`]).
-            () = receipt.wait_failed() => Err(SendError::Closed),
+            // This one operation ended with no reply: its reply was refused for its size, or the remote transport failed
+            // it. classify below maps it by the receipt.
+            () = receipt.wait_failed() => Err(receipt
+                .refused()
+                .map_or(SendError::Closed, |bytes| SendError::ReplyTooLarge { bytes })),
             _ = sleep_until(self.deadline()) => Err(SendError::Timeout { dispatched: true }),
             r = work => r.map_err(|e| match e {
                 ServiceError::McpError(e) => SendError::Rpc(e),
@@ -3792,15 +3803,28 @@ mod tests {
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{big}",
             big.len()
         );
-        let (ds, _) = learn_downstream(vec![discover_ok(), Script::Reply(reply.into_bytes())]);
+        let (ds, _) = learn_downstream(vec![
+            discover_ok(),
+            Script::Reply(reply.into_bytes()),
+            tools_ok(),
+        ]);
         let err = ds
             .begin(five_seconds())
             .list_tools(&learn_server(), None)
             .await
             .unwrap_err();
+        assert!(
+            matches!(err, SendError::ReplyTooLarge { bytes } if bytes > 0),
+            "{err:?}"
+        );
         assert_eq!(err.code(), "ResourceLimitExceeded");
         assert_eq!(err.call_state(), "outcome_unknown", "{err:?}");
-        assert_eq!(ds.closed(), Some(SynthClose::Transport));
+        assert_eq!(ds.closed(), None);
+        let next = ds
+            .begin(five_seconds())
+            .list_tools(&learn_server(), None)
+            .await;
+        assert!(next.is_ok(), "{next:?}");
     }
 
     #[tokio::test(start_paused = true)]

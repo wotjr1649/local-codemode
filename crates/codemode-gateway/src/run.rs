@@ -711,7 +711,11 @@ fn tool_outcome(
                 SendError::Busy => Code::ServerUnavailable,
                 _ => result::send_code(&e),
             };
-            (json!({"status": state, "error": body(code, limit)}), state)
+            let mut error = body(code, limit);
+            if matches!(e, SendError::ReplyTooLarge { .. }) {
+                error["message"] = json!(result::REPLY_TOO_LARGE);
+            }
+            (json!({"status": state, "error": error}), state)
         }
     }
 }

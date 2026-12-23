@@ -6016,6 +6016,14 @@ struct Tally {
     dropped: bool,
 }
 
+/// Holds the observation of the next flush. A peer can answer the warm request before its flush ends, and holding that
+/// late one instead would leave the test waiting.
+async fn hold_next_flush(tally: &Arc<Mutex<Tally>>) {
+    let seen = tally.clone();
+    pipe_wait("the warm request's flush ended", move || !relock(&seen).due).await;
+    relock(tally).hold_flush = true;
+}
+
 fn release_flush(tally: &Arc<Mutex<Tally>>) {
     let waker = {
         let mut t = relock(tally);
@@ -8001,11 +8009,8 @@ async fn synth_reply_before_flush(modern: bool, v2: bool) {
     let _close = CloseOnDrop(ds.clone());
     warm(&ds).await;
     let parsed = peer.lines().len();
-    let base = {
-        let mut t = tally.lock().unwrap();
-        t.hold_flush = true;
-        t.clone()
-    };
+    hold_next_flush(&tally).await;
+    let base = relock(&tally).clone();
     let scope = ds.begin(Instant::now() + Duration::from_secs(30));
     let receipt = scope.relay();
     let target = echo_target();
@@ -8141,11 +8146,8 @@ async fn synth_held_before_acceptance(modern: bool, v2: bool) {
     )
     .await;
     let parsed = peer.lines().len();
-    let base = {
-        let mut t = relock(&tally);
-        t.hold_flush = true;
-        t.clone()
-    };
+    hold_next_flush(&tally).await;
+    let base = relock(&tally).clone();
     let scope = ds.begin(Instant::now() + Duration::from_secs(30));
     let receipt = scope.relay();
     let target = echo_target();
@@ -8284,7 +8286,7 @@ async fn synth_stop_cell(modern: bool, in_window: bool, v2: bool) {
     let _close = CloseOnDrop(ds.clone());
     warm(&ds).await;
     let parsed = peer.lines().len();
-    tally.lock().unwrap().hold_flush = true;
+    hold_next_flush(&tally).await;
     let scope = ds.begin(Instant::now() + Duration::from_secs(30));
     let receipt = scope.relay();
     let target = echo_target();

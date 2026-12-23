@@ -1246,7 +1246,8 @@ async fn synth_framing_violations_close() {
         (b"{\"id\":1}\n".to_vec(), Violation::NotJsonRpc),
         (
             [b"{\"x\":\"".to_vec(), vec![b'a'; LINE_CAP]].concat(),
-            Violation::Oversize,
+            // long-parallel-runs S3: still a possible reply, so it waits for its newline until the line deadline.
+            Violation::Incomplete,
         ),
     ] {
         let mut s = synth();
@@ -1264,6 +1265,161 @@ async fn synth_framing_violations_close() {
     let mut s = synth();
     drop(std::mem::replace(&mut s.synth_out, duplex(1).0));
     assert_eq!(closed_of(&s).await, SynthClose::Exited);
+}
+
+const MIB: usize = 1024 * 1024;
+/// The byte bound of a dropped line (long-parallel-runs S3).
+const DROP: usize = 16 * MIB;
+
+/// A reply line of `len` bytes, newline excluded, with the id after the result, as the official TypeScript SDK writes it.
+fn long_reply(id: u64, len: usize) -> Vec<u8> {
+    let head = r#"{"result":{"p":""#;
+    let tail = format!(r#""}},"jsonrpc":"2.0","id":{id}}}"#);
+    let mut line = head.as_bytes().to_vec();
+    line.resize(len - tail.len(), b'p');
+    line.extend_from_slice(tail.as_bytes());
+    line.push(b'\n');
+    line
+}
+
+/// `r` has the calls `ids` sent and unanswered.
+async fn open_calls(s: &mut Synth, r: &Arc<RequestReceive>, ids: &[u64]) {
+    s.state.set_negotiator(r);
+    for &id in ids {
+        send(&mut s.rmcp_out, owned(call(id), r)).await;
+        recv(&mut s.synth_in).await;
+    }
+}
+
+#[tokio::test]
+async fn a_reply_over_one_mib_is_dropped_and_the_link_stays() {
+    // The newline counts: a line of exactly 1 MiB passes; one byte more, parsed or not, is dropped.
+    for (len, delivered) in [
+        (MIB - 1, true),
+        (MIB, false),
+        (LINE_CAP, false),
+        (LINE_CAP + 1, false),
+        (DROP, false),
+    ] {
+        let mut s = synth();
+        let r = s.state.begin_request(far());
+        open_calls(&mut s, &r, &[1, 2]).await;
+        s.synth_out.write_all(&long_reply(1, len)).await.unwrap();
+        if delivered {
+            let mut line = String::new();
+            timeout(Duration::from_secs(3), s.rmcp_in.read_line(&mut line))
+                .await
+                .expect("the line is delivered")
+                .unwrap();
+            assert_eq!(line.len(), len + 1);
+        } else {
+            send(&mut s.synth_out, response(&json!(2))).await;
+            assert_eq!(recv(&mut s.rmcp_in).await["id"], json!(2), "{len}");
+            assert!(
+                !r.tripped(),
+                "{len}: nothing of the dropped reply is charged"
+            );
+        }
+        assert_eq!(
+            (s.state.closed(), s.state.late.load(Ordering::Relaxed)),
+            (None, 0),
+            "{len}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_dropped_line_has_a_byte_and_a_time_bound() {
+    let mut s = synth();
+    let r = s.state.begin_request(far());
+    open_calls(&mut s, &r, &[1]).await;
+    let line = long_reply(1, DROP + 1);
+    // The guard stops reading at the bound, so the rest of the write has nowhere to go.
+    let _ = s.synth_out.write_all(&line).await;
+    assert_eq!(
+        closed_of(&s).await,
+        SynthClose::Framing(Violation::Oversize)
+    );
+
+    let mut s = synth();
+    let r = s.state.begin_request(far());
+    open_calls(&mut s, &r, &[1]).await;
+    let line = long_reply(1, 2 * MIB);
+    let start = Instant::now();
+    s.synth_out
+        .write_all(&line[..line.len() - 2])
+        .await
+        .unwrap();
+    assert_eq!(
+        closed_of(&s).await,
+        SynthClose::Framing(Violation::Incomplete)
+    );
+    assert!(start.elapsed() >= Duration::from_millis(4_900));
+}
+
+/// One window message each, however long the line: late, unknown, or a second reply to a live owner.
+#[tokio::test]
+async fn a_dropped_line_nobody_waits_for_costs_one_window_message() {
+    let mut s = synth();
+    let r = s.state.begin_request(far());
+    open_calls(&mut s, &r, &[1]).await;
+    s.synth_out
+        .write_all(&long_reply(1, LINE_CAP + 1))
+        .await
+        .unwrap();
+    // The second reply to 1, then 31 unknown IDs: 32 messages.
+    for id in std::iter::once(1).chain(100..131) {
+        s.synth_out
+            .write_all(&long_reply(id, LINE_CAP + 1))
+            .await
+            .unwrap();
+    }
+    sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        (s.state.closed(), s.state.late.load(Ordering::Relaxed)),
+        (None, 32)
+    );
+    assert!(!r.tripped());
+    let _ = s.synth_out.write_all(&long_reply(131, LINE_CAP + 1)).await;
+    assert_eq!(closed_of(&s).await, SynthClose::OutsideWindow);
+}
+
+#[tokio::test]
+async fn a_line_over_the_cap_that_is_no_reply_closes_the_link() {
+    let pad = "p".repeat(LINE_CAP);
+    for line in [
+        format!(r#"{{"jsonrpc":"2.0","method":"notifications/message","params":{{"d":"{pad}"}}}}"#),
+        format!(r#"{{"jsonrpc":"2.0","params":{{"d":"{pad}"}},"id":1,"method":"ping"}}"#),
+        format!(r#"{{"jsonrpc":"2.0","id":1,"params":{{"d":"{pad}"}},"m\u0065thod":"ping"}}"#),
+        format!(r#"{{"jsonrpc":"2.0","result":{{"d":"{pad}"}},"\u0069d":1}}"#),
+    ] {
+        let mut s = synth();
+        let r = s.state.begin_request(far());
+        open_calls(&mut s, &r, &[1]).await;
+        let _ = s.synth_out.write_all(format!("{line}\n").as_bytes()).await;
+        assert_eq!(
+            closed_of(&s).await,
+            SynthClose::Framing(Violation::Oversize),
+            "{}",
+            &line[line.len() - 40..]
+        );
+    }
+
+    // The reply to a start request is never dropped.
+    let mut s = synth();
+    let r = s.state.begin_request(far());
+    s.state.set_negotiator(&r);
+    send(
+        &mut s.rmcp_out,
+        json!({"jsonrpc": "2.0", "id": 5, "method": "initialize"}),
+    )
+    .await;
+    recv(&mut s.synth_in).await;
+    let _ = s.synth_out.write_all(&long_reply(5, LINE_CAP + 1)).await;
+    assert_eq!(
+        closed_of(&s).await,
+        SynthClose::Framing(Violation::Oversize)
+    );
 }
 
 fn log_note(pad: usize) -> Value {

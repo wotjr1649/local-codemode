@@ -987,14 +987,14 @@ async fn list_over(
     Fake,
     Downstream,
 ) {
-    let (connector, fake) = scripted(vec![discover_ok(), step]);
+    let (connector, fake) = scripted(vec![discover_ok(), step, listed()]);
     let ds = downstream(connector);
     let r = ds.begin(soon()).list_tools(&learn(), None).await;
     (r, fake, ds)
 }
 
 async fn call_over(step: Step) -> (Result<CallToolResponse, SendError>, Fake, Downstream) {
-    let (connector, fake) = scripted(vec![discover_ok(), step]);
+    let (connector, fake) = scripted(vec![discover_ok(), step, listed()]);
     let ds = downstream(connector);
     let r = call(&ds.begin(soon()), SEARCH, json!({"query": QUERY})).await;
     (r, fake, ds)
@@ -1042,6 +1042,18 @@ fn limited(r: &Result<impl std::fmt::Debug, SendError>) -> bool {
     matches!(r, Err(e @ SendError::ResourceLimit { dispatched: true, .. }) if e.code() == "ResourceLimitExceeded")
 }
 
+/// A size cap of one request: its own error, and the bytes read.
+fn over_cap(r: &Result<impl std::fmt::Debug, SendError>) -> bool {
+    matches!(r, Err(e @ SendError::ReplyTooLarge { bytes }) if *bytes > 0 && e.code() == "ResourceLimitExceeded")
+}
+
+/// long-parallel-runs S3: the link is open and its next request is answered.
+async fn goes_on(ds: &Downstream) {
+    assert_eq!(ds.closed(), None);
+    let next = ds.begin(soon()).list_tools(&learn(), None).await;
+    assert!(next.is_ok(), "the next request: {next:?}");
+}
+
 #[tokio::test(start_paused = true)]
 async fn learn_bounds() {
     let tools = vector("rpc/tools-list.json");
@@ -1066,9 +1078,9 @@ async fn learn_bounds() {
         if passes {
             assert!(r.is_ok(), "head at its cap: {r:?}");
         } else {
-            assert!(limited(&r), "head one over: {r:?}");
-            assert_eq!(ds.closed(), Some(SynthClose::Transport));
-            assert_eq!(fake.dials(), 2);
+            assert!(over_cap(&r), "head one over: {r:?}");
+            goes_on(&ds).await;
+            assert_eq!(fake.dials(), 3);
         }
     }
     // Error body: 64 KiB passes (as the downstream's error), one more byte is a limit with the receipt kept.
@@ -1086,8 +1098,8 @@ async fn learn_bounds() {
                 "error body at its cap: {r:?}"
             );
         } else {
-            assert!(limited(&r), "error body one over: {r:?}");
-            assert_eq!(ds.closed(), Some(SynthClose::Transport));
+            assert!(over_cap(&r), "error body one over: {r:?}");
+            goes_on(&ds).await;
         }
     }
     // One JSON body and one SSE event: a large reply passes, one over LINE_CAP is a limit. (The exact LINE_CAP
@@ -1115,17 +1127,19 @@ async fn learn_bounds() {
         LINE_CAP + 1,
     ))
     .await;
-    assert!(limited(&r), "a JSON body over LINE_CAP: {r:?}");
-    assert_eq!(ds.closed(), Some(SynthClose::Transport));
-    let (r, _, _) = call_over(sse_sized(LINE_CAP + 1)).await;
-    assert!(limited(&r), "an SSE event over LINE_CAP: {r:?}");
+    assert!(over_cap(&r), "a JSON body over LINE_CAP: {r:?}");
+    goes_on(&ds).await;
+    let (r, _, ds) = call_over(sse_sized(LINE_CAP + 1)).await;
+    assert!(over_cap(&r), "an SSE event over LINE_CAP: {r:?}");
+    goes_on(&ds).await;
     // Raw bytes of one request: exactly the cap passes, one more is a limit.
     for (extra, passes) in [(0, true), (1, false)] {
-        let (r, _, _) = list_over(raw_total(RAW_CAP + extra)).await;
+        let (r, _, ds) = list_over(raw_total(RAW_CAP + extra)).await;
         if passes {
             assert!(r.is_ok(), "raw total at its cap: {r:?}");
         } else {
-            assert!(limited(&r), "raw total one over: {r:?}");
+            assert!(over_cap(&r), "raw total one over: {r:?}");
+            goes_on(&ds).await;
         }
     }
     // Chunk framing counts as raw bytes: the same body passes in large chunks and is a limit in one-byte chunks.
@@ -1144,14 +1158,15 @@ async fn learn_bounds() {
                 .replace("\"@id\"", &req["id"].to_string());
             [head, chunked(body.as_bytes(), 1)].concat()
         }));
-        let (r, _, _) = call_over(step).await;
+        let (r, _, ds) = call_over(step).await;
         if passes {
             assert!(
                 matches!(r, Ok(CallToolResponse::Complete(_))),
                 "100 KB in one-byte chunks: {r:?}"
             );
         } else {
-            assert!(limited(&r), "200 KB in one-byte chunks: {r:?}");
+            assert!(over_cap(&r), "200 KB in one-byte chunks: {r:?}");
+            goes_on(&ds).await;
         }
     }
     // A notification flood and an endless stream: the Gateway stops reading within one buffer of the cap.
@@ -1165,15 +1180,16 @@ async fn learn_bounds() {
             )
         })
         .collect();
-    let (r, _, _) = list_over(Step::Raw(
+    let (r, _, ds) = list_over(Step::Raw(
         [vector("head/sse-200.http"), flood.into_bytes()].concat(),
     ))
     .await;
     assert!(limited(&r), "a flood of notifications: {r:?}");
+    goes_on(&ds).await;
     let chunk = [b": ".as_slice(), &[b'p'; 8_000], b"\r\n"].concat();
     let (r, fake, ds) = list_over(Step::Flood(vector("head/sse-200.http"), chunk)).await;
-    assert!(limited(&r), "an endless stream: {r:?}");
-    assert_eq!(ds.closed(), Some(SynthClose::Transport));
+    assert!(over_cap(&r), "an endless stream: {r:?}");
+    assert_eq!(ds.closed(), None);
     sleep(Duration::from_secs(1)).await;
     let flood_conn = &fake.connections()[1];
     assert!(
@@ -1182,6 +1198,7 @@ async fn learn_bounds() {
         flood_conn.written
     );
     assert!(flood_conn.client_dropped, "the connection was dropped");
+    goes_on(&ds).await;
 }
 
 // ================================================================== L6, L7
@@ -1686,21 +1703,30 @@ async fn learn_posts_run_at_the_same_time() {
     assert_eq!(ds.closed(), None, "one cancelled call closes nothing");
 }
 
-/// A reply over a cap latches the binding: its own call ends as a limit, the other open call as unknown.
+/// A reply over a cap ends its own call only: the other open call still waits and the next one is answered.
 #[tokio::test(start_paused = true)]
-async fn learn_a_cap_on_one_post_ends_every_open_call() {
+async fn learn_a_cap_on_one_post_fails_only_that_call() {
     let (connector, fake) = scripted(vec![
         discover_ok(),
         Step::Hold(Vec::new()),
         raw_total(RAW_CAP + 1),
+        answered(),
     ]);
     let ds = downstream(connector);
     let (a, b) = (ds.begin(soon()), ds.begin(soon()));
-    let (one, two) = tokio::join!(search(&a, "held"), later(search(&b, "large")));
-    assert_eq!(one.unwrap_err().call_state(), "outcome_unknown");
-    assert!(limited(&two), "{two:?}");
-    assert_eq!(ds.closed(), Some(SynthClose::Transport));
-    assert_eq!(fake.requests().len(), 3, "nothing is retried");
+    let mut held = Box::pin(search(&a, "held"));
+    let large = tokio::select! {
+        biased;
+        _ = &mut held => panic!("unanswered"),
+        out = later(search(&b, "large")) => out,
+    };
+    assert!(over_cap(&large), "{large:?}");
+    assert_eq!(large.unwrap_err().call_state(), "outcome_unknown");
+    let again = search(&b, "again").await;
+    assert!(again.is_ok(), "{again:?}");
+    assert_eq!(ds.closed(), None);
+    assert_eq!(fake.dropped(), 3, "the held call keeps its connection");
+    assert_eq!(fake.requests().len(), 4, "nothing is retried or cancelled");
 }
 
 /// A 404 to a request that carried a session ID closes the link: both open calls end as unknown.

@@ -589,6 +589,79 @@ async fn receive_cap_boundary() {
     }
 }
 
+/// long-parallel-runs S3: a reply far over the line cap, its id written last, fails its own call. The open call of
+/// another run and the next call of the same scope succeed; a second reply to the id is late.
+#[tokio::test]
+async fn an_oversized_reply_fails_only_its_own_call() {
+    let open: Arc<Mutex<(Option<Value>, Option<Value>)>> = Arc::default();
+    let ds = Downstream::new(
+        registration(&["echo", "big", "hold"]),
+        PRINCIPAL,
+        Arc::new(FakeJob(Ok(()))),
+        pipes_launch(
+            Arc::default(),
+            scripted("2025-11-25", move |m| {
+                let name = m["params"]["name"].as_str();
+                match (m["method"].as_str(), name) {
+                    (Some("tools/call"), Some("hold" | "big")) => {
+                        let mut open = open.lock().unwrap();
+                        if name == Some("big") {
+                            open.0 = Some(m.clone());
+                        } else {
+                            open.1 = Some(m.clone());
+                        }
+                        let (Some(big), Some(hold)) = (&open.0, &open.1) else {
+                            return vec![];
+                        };
+                        let text = "b".repeat(2 * 1024 * 1024);
+                        vec![
+                            format!(
+                                r#"{{"result":{{"content":[{{"type":"text","text":"{text}"}}]}},"jsonrpc":"2.0","id":{}}}"#,
+                                big["id"]
+                            ),
+                            ok_call(big),
+                            ok_call(hold),
+                        ]
+                    }
+                    (Some("notifications/cancelled"), _) => vec![],
+                    (Some("tools/list"), _) => vec![tools_reply(m)],
+                    _ => vec![ok_call(m)],
+                }
+            }),
+        ),
+    );
+    let warmup = ds.begin(soon());
+    warmup.list_tools(&server(), None).await.unwrap();
+    drop(warmup);
+    let (held, big) = (ds.begin(soon()), ds.begin(soon()));
+    let hold_target = tool("hold");
+    let big_target = tool("big");
+    let (one, two) = tokio::join!(
+        held.call_tool(&hold_target, params("hold")),
+        big.call_tool(&big_target, params("big")),
+    );
+    assert!(matches!(one, Ok(CallToolResponse::Complete(_))), "{one:?}");
+    let err = two.unwrap_err();
+    assert_eq!(
+        (err.code(), err.call_state()),
+        ("ResourceLimitExceeded", "outcome_unknown")
+    );
+    assert!(matches!(
+        big.call_tool(&tool("echo"), params("echo")).await,
+        Ok(CallToolResponse::Complete(_))
+    ));
+    let c = ds.counters();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while c.cancelled.load(Ordering::Relaxed) == 0 && Instant::now() < deadline {
+        sleep(Duration::from_millis(20)).await;
+    }
+    sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        (c.cancelled.load(Ordering::Relaxed), ds.late(), ds.closed()),
+        (1, 1, None)
+    );
+}
+
 #[tokio::test]
 async fn over_cap_complete_reply_cancels_once_on_an_open_connection() {
     let ds = Downstream::new(
@@ -638,6 +711,12 @@ async fn over_cap_complete_reply_cancels_once_on_an_open_connection() {
         (1, 1, 2)
     );
     assert_eq!(ds.closed(), None);
+    // long-parallel-runs S3: the refused reply costs its call alone; the same scope calls again.
+    assert!(matches!(
+        scope.call_tool(&tool("echo"), params("echo")).await,
+        Ok(CallToolResponse::Complete(_))
+    ));
+    assert_eq!(scope.sent(), 3);
     drop(scope);
     let next = ds.begin(soon());
     assert!(matches!(
@@ -1431,6 +1510,33 @@ async fn parallel_false_sends_one_at_a_time_in_arrival_order() {
     );
     assert_eq!((text(one).as_str(), text(two).as_str()), ("a", "b"));
     assert_eq!(three.unwrap().tools.len(), 1);
+}
+
+/// long-parallel-runs S3: a refused reply ends its operation, so the turn of a `"parallel": false` link is free.
+#[tokio::test(start_paused = true)]
+async fn a_refused_reply_frees_the_turn_of_a_one_at_a_time_server() {
+    let (ds, mut peer) = manual(false);
+    let (a, b) = (ds.begin(far()), ds.begin(far()));
+    let target = tool("echo");
+    let driver = async {
+        let first = peer.next().await;
+        peer.quiet().await;
+        let text = "a".repeat(2 * 1024 * 1024);
+        peer.send(reply(
+            &first,
+            json!({"content": [{"type": "text", "text": text}]}),
+        ));
+        assert_eq!(peer.next().await["method"], "notifications/cancelled");
+        let second = peer.next().await;
+        peer.answer(&second);
+    };
+    let (one, two, ()) = tokio::join!(
+        a.call_tool(&target, call_as("a")),
+        after(1, b.call_tool(&target, call_as("b"))),
+        driver
+    );
+    assert_eq!(outcome(one), ("ResourceLimitExceeded", "outcome_unknown"));
+    assert_eq!(text(two), "b");
 }
 
 /// long-parallel-runs S4: a collection step ignores runs, so it may meet a `"parallel": false` server held by a long

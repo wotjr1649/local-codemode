@@ -27,6 +27,8 @@ use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 const MIB: usize = 1024 * 1024;
 /// Longest accepted line on either pipe, newline excluded.
 pub const LINE_CAP: usize = MIB + 4 * 1024;
+/// long-parallel-runs S3: a server's line over [`LINE_CAP`] is read and dropped up to this many bytes.
+pub const DROP_CAP: usize = 16 * MIB;
 /// Capacity of each in-memory pipe between the guard and rmcp.
 pub const PIPE_CAP: usize = LINE_CAP;
 /// Longest response line the writer passes to the Host.
@@ -160,17 +162,152 @@ enum Read {
     Line(Vec<u8>),
     Eof,
     Bad(Violation),
+    /// long-parallel-runs S3: a reply over the cap, read to its newline and not kept: its id and its bytes read.
+    Dropped {
+        id: u64,
+        bytes: usize,
+    },
+}
+
+/// long-parallel-runs S3: which request a line over the cap answers, read byte by byte with no copy of the line. It
+/// checks only what decides that: an object that closes at the newline, one top-level `id`, no top-level `method`
+/// and no escape in a top-level key. The line is never parsed, so nothing else about it changes which call it answers.
+#[derive(Default)]
+struct IdScan {
+    opened: bool,
+    /// Open brackets of either kind; 0 after the object closed.
+    depth: usize,
+    string: bool,
+    escaped: bool,
+    /// The current depth-1 string: its first bytes, its length and whether it holds a backslash.
+    text: [u8; 6],
+    len: usize,
+    backslash: bool,
+    /// A depth-1 string has just closed: a `:` makes it a top-level key.
+    key: bool,
+    id: ScanId,
+}
+
+#[derive(Clone, Copy, Default)]
+enum ScanId {
+    #[default]
+    None,
+    /// `"id":` was read.
+    Expected,
+    Digits(u64),
+    /// Whitespace ended the digits.
+    Ended(u64),
+    Done(u64),
+}
+
+impl IdScan {
+    /// False at the first byte that breaks the rule.
+    fn feed(&mut self, bytes: &[u8]) -> bool {
+        bytes.iter().all(|&b| self.byte(b))
+    }
+
+    /// The id, once the whole line was fed.
+    fn id(&self) -> Option<u64> {
+        match self.id {
+            ScanId::Done(id) if self.depth == 0 => Some(id),
+            _ => None,
+        }
+    }
+
+    fn byte(&mut self, b: u8) -> bool {
+        if !self.opened {
+            self.opened = true;
+            self.depth = 1;
+            return b == b'{';
+        }
+        let space = matches!(b, b' ' | b'\t' | b'\r');
+        if self.depth == 0 {
+            return space;
+        }
+        if self.string {
+            if self.escaped {
+                self.escaped = false;
+            } else if b == b'\\' {
+                self.escaped = true;
+                self.backslash = true;
+            } else if b == b'"' {
+                self.string = false;
+                self.key = self.depth == 1;
+                return true;
+            }
+            if self.depth == 1 {
+                if let Some(slot) = self.text.get_mut(self.len) {
+                    *slot = b;
+                }
+                self.len += 1;
+            }
+            return true;
+        }
+        if space {
+            if let ScanId::Digits(n) = self.id {
+                self.id = ScanId::Ended(n);
+            }
+            return true;
+        }
+        let key = std::mem::take(&mut self.key);
+        let digit = b.is_ascii_digit().then(|| u64::from(b.wrapping_sub(b'0')));
+        match (self.id, digit) {
+            (ScanId::Expected, Some(d)) => self.id = ScanId::Digits(d),
+            (ScanId::Expected, None) => return false,
+            // No leading zero, and within u64.
+            (ScanId::Digits(n), Some(d)) => {
+                match n.checked_mul(10).and_then(|m| m.checked_add(d)) {
+                    Some(m) if n != 0 => self.id = ScanId::Digits(m),
+                    _ => return false,
+                }
+            }
+            (ScanId::Digits(n) | ScanId::Ended(n), _) => {
+                if !matches!(b, b',' | b'}' | b']') {
+                    return false;
+                }
+                self.id = ScanId::Done(n);
+            }
+            _ => {}
+        }
+        match b {
+            b'"' => {
+                self.string = true;
+                if self.depth == 1 {
+                    self.len = 0;
+                    self.backslash = false;
+                }
+            }
+            b'{' | b'[' => self.depth += 1,
+            b'}' | b']' => self.depth -= 1,
+            b':' if key => {
+                if self.backslash {
+                    return false;
+                }
+                match self.text.get(..self.len) {
+                    Some(b"id") if matches!(self.id, ScanId::None) => self.id = ScanId::Expected,
+                    Some(b"id" | b"method") => return false,
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        true
+    }
 }
 
 /// Reads one line of at most `cap` bytes. `count` sees every received byte before any parsing; with a
-/// `limit`, the line must complete within it from its first byte. Not cancellation safe: callers drop the reader.
+/// `limit`, the line must complete within it from its first byte. With `drop_long`, a longer line that may be a
+/// reply is scanned to its newline within [`DROP_CAP`] instead. Not cancellation safe: callers drop the reader.
 async fn read_line<R: AsyncRead + Unpin>(
     reader: &mut BufReader<R>,
     cap: usize,
+    drop_long: bool,
     limit: Option<Duration>,
     mut count: impl FnMut(usize),
 ) -> Read {
     let mut line = Vec::new();
+    // Once the line passed the cap: its scan and its bytes so far.
+    let mut dropped: Option<(IdScan, usize)> = None;
     let mut started: Option<Option<Instant>> = None;
     loop {
         let filled = match started {
@@ -194,13 +331,35 @@ async fn read_line<R: AsyncRead + Unpin>(
         };
         count(take);
         let content = if done { take - 1 } else { take };
-        if line.len() + content > cap {
-            return Read::Bad(Violation::Oversize);
+        if dropped.is_none() && line.len() + content > cap {
+            let mut scan = IdScan::default();
+            if !drop_long || !scan.feed(&line) {
+                return Read::Bad(Violation::Oversize);
+            }
+            dropped = Some((scan, line.len()));
+            line = Vec::new();
         }
-        line.extend_from_slice(&buf[..content]);
+        match &mut dropped {
+            None => line.extend_from_slice(&buf[..content]),
+            Some((scan, len)) => {
+                *len += content;
+                if *len > DROP_CAP || !scan.feed(&buf[..content]) {
+                    return Read::Bad(Violation::Oversize);
+                }
+            }
+        }
         reader.consume(take);
         if done {
-            return Read::Line(line);
+            return match dropped {
+                None => Read::Line(line),
+                Some((scan, len)) => {
+                    scan.id()
+                        .map_or(Read::Bad(Violation::Oversize), |id| Read::Dropped {
+                            id,
+                            bytes: len + 1,
+                        })
+                }
+            };
         }
     }
 }
@@ -989,17 +1148,25 @@ async fn host_framer<R: AsyncRead + Unpin>(
 ) {
     let mut reader = BufReader::new(input);
     loop {
-        let read = read_line(&mut reader, LINE_CAP, Some(HOST_LINE_DEADLINE), |n| {
-            shared
-                .stats
-                .received_bytes
-                .fetch_add(n as u64, Ordering::Relaxed);
-        })
+        let read = read_line(
+            &mut reader,
+            LINE_CAP,
+            false,
+            Some(HOST_LINE_DEADLINE),
+            |n| {
+                shared
+                    .stats
+                    .received_bytes
+                    .fetch_add(n as u64, Ordering::Relaxed);
+            },
+        )
         .await;
         let line = match read {
             Read::Line(line) => line,
             Read::Eof => return shared.end(SessionEnd::Eof),
             Read::Bad(v) => return shared.end(SessionEnd::Framing(v)),
+            // The Host's lines are never scanned and dropped.
+            Read::Dropped { .. } => return shared.end(SessionEnd::Framing(Violation::Oversize)),
         };
         match classify_wire(&line, shared.exact) {
             Ok((m, v)) => {
@@ -1460,10 +1627,12 @@ async fn host_dispatch_loop(
 async fn host_responses(shared: Arc<HostShared>, from_rmcp: ReadHalf<SimplexStream>, out: OutTx) {
     let mut reader = BufReader::new(from_rmcp);
     loop {
-        let line = match read_line(&mut reader, RESPONSE_CAP, None, |_| {}).await {
+        let line = match read_line(&mut reader, RESPONSE_CAP, false, None, |_| {}).await {
             Read::Line(line) => line,
             Read::Bad(Violation::Oversize) => return shared.end(SessionEnd::OutputTooLarge),
-            Read::Eof | Read::Bad(_) => return shared.end(SessionEnd::RmcpClosed),
+            Read::Eof | Read::Bad(_) | Read::Dropped { .. } => {
+                return shared.end(SessionEnd::RmcpClosed);
+            }
         };
         let (line, owner, answered) = match classify(&line) {
             Ok((Message::Response { id }, value)) => {
@@ -1697,6 +1866,8 @@ pub struct Receipt {
     reply: Mutex<Option<Reply>>,
     /// The remote transport ended this operation with no reply (connect, handshake or I/O failure).
     failed: AtomicBool,
+    /// long-parallel-runs S3: the bytes read of a reply refused for its size; the operation ends with no reply.
+    refused: std::sync::OnceLock<u64>,
     failed_wake: Notify,
 }
 
@@ -1721,11 +1892,21 @@ impl Receipt {
         self.started.load(Ordering::Acquire)
     }
 
-    /// Resolves once the remote transport reports this operation ended with no reply.
+    /// Resolves once this operation ended with no reply: the remote transport reports it, or its reply was refused.
     pub(crate) async fn wait_failed(&self) {
-        while !self.failed.load(Ordering::Acquire) {
+        while !self.failed.load(Ordering::Acquire) && self.refused.get().is_none() {
             self.failed_wake.notified().await;
         }
+    }
+
+    pub(crate) fn refused(&self) -> Option<u64> {
+        self.refused.get().copied()
+    }
+
+    /// long-parallel-runs S3: the reply is refused for its size, `bytes` of it read.
+    fn refuse(&self, bytes: u64) {
+        let _ = self.refused.set(bytes);
+        self.failed_wake.notify_one();
     }
 
     /// The complete reply the guard accepted for exactly this call.
@@ -1758,6 +1939,8 @@ struct Flight {
     owner: Arc<RequestReceive>,
     /// It holds one message for its cancellation (a tools/call).
     reserved: bool,
+    /// A tools/list or tools/call, not a request of the connection's start.
+    work: bool,
     receipt: Arc<Receipt>,
     /// Its whole line was handed to the adapter: only then can a reply or a cancel refer to it.
     handed: bool,
@@ -3222,6 +3405,7 @@ impl SynthState {
                     Flight {
                         owner: owner.clone(),
                         reserved: call,
+                        work: matches!(method.as_str(), "tools/list" | "tools/call"),
                         receipt,
                         handed: false,
                         owed_at: None,
@@ -3318,6 +3502,13 @@ impl SynthState {
                 Continue::Go
             }
             _ => Continue::Gone,
+        }
+    }
+
+    /// long-parallel-runs S3: the remote transport refused the reply of request `key` over a size cap.
+    pub(crate) fn remote_refused(&self, key: &str, bytes: u64) {
+        if let Some(f) = self.in_flight.lock().unwrap().get(key) {
+            f.receipt.refuse(bytes);
         }
     }
 
@@ -3807,27 +3998,34 @@ async fn synth_inbound_lines<R: AsyncRead + Unpin>(
     let mut closed = state.watch_closed();
     loop {
         let read = tokio::select! {
-            r = read_line(&mut reader, LINE_CAP, Some(SYNTH_LINE_DEADLINE), |n| {
+            r = read_line(&mut reader, LINE_CAP, true, Some(SYNTH_LINE_DEADLINE), |n| {
                 state.received_bytes.fetch_add(n as u64, Ordering::Relaxed);
             }) => r,
             _ = closed.wait_for(Option::is_some) => return None,
         };
-        let line = match read {
-            Read::Line(line) => line,
+        // `bytes`: the line as read, newline included. A dropped line has no content left: its `line` stays empty.
+        let (line, bytes, dropped, message, error) = match read {
+            Read::Line(line) => match classify_wire(&line, state.exact) {
+                Ok((message, value)) => {
+                    let (bytes, error) = (line.len() + 1, value.get("error").is_some());
+                    (line, bytes, false, message, error)
+                }
+                Err(v) => return Some(SynthClose::Framing(v)),
+            },
+            Read::Dropped { id, bytes } => {
+                let message = Message::Response { id: id.into() };
+                (Vec::new(), bytes, true, message, false)
+            }
             Read::Eof => return None,
             Read::Bad(v) => return Some(SynthClose::Framing(v)),
         };
-        let (message, value) = match classify_wire(&line, state.exact) {
-            Ok(m) => m,
-            Err(v) => return Some(SynthClose::Framing(v)),
-        };
         let mut outside = false;
         // Every byte was counted on arrival; the line is attributed to a request only once its id is known, so a late
-        // reply never charges, trips or completes the request active now. The newline counts too.
-        let bytes = line.len() + 1;
+        // reply never charges, trips or completes the request active now.
         match message {
             Message::Response { id } => {
                 let key = id.to_string();
+                let refused;
                 // One order and in_flight section decides acceptance, ordered against send start, handoff, retirement
                 // and `abandon`. Only an accepted completion of a fully handed off request releases the id and its
                 // reserved cancellation. A reply to a request past its deadline or limit, or abandoned, is discarded and
@@ -3836,6 +4034,10 @@ async fn synth_inbound_lines<R: AsyncRead + Unpin>(
                 let discarded = {
                     let _gate = state.order().lock().unwrap();
                     let mut flight = state.in_flight.lock().unwrap();
+                    // long-parallel-runs S3: the reply to a start request is never dropped.
+                    if dropped && flight.get(&key).is_some_and(|f| !f.work) {
+                        return Some(SynthClose::Framing(Violation::Oversize));
+                    }
                     let entry = flight.get(&key).filter(|f| f.handed).cloned();
                     // long-parallel-runs S3: a reply belongs to the owner of its wire id while that scope has not
                     // ended, whichever other requests use the connection.
@@ -3843,32 +4045,54 @@ async fn synth_inbound_lines<R: AsyncRead + Unpin>(
                         .as_ref()
                         .map(|f| f.owner.clone())
                         .filter(|o| !o.ended.load(Ordering::Acquire));
-                    if let Some(r) = &owner {
-                        r.charge(bytes);
-                        if r.tripped() {
-                            state.revoke();
-                        }
-                    }
                     // The owner's authority is decided here, in this one section: the Host slot, its cancellation and the
                     // session end, the scope's own end, abandonment and stop, and the closed latch. A reply after any
                     // of them is late, whether or not the SDK side has noticed yet.
                     // A call whose own consumer was lost (its flight carries the loss) is late too, though its scope may
                     // be live: its reply never changes the receipt or the owed cancellation.
-                    let accepted = owner.clone().filter(|r| {
+                    let live = |r: &Arc<RequestReceive>| {
                         Instant::now() < r.deadline()
                             && !r.tripped()
                             && r.owner_live()
                             && state.closed().is_none()
                             && entry.as_ref().is_some_and(|f| f.owed_at.is_none())
-                    });
+                    };
+                    // long-parallel-runs S3: a reply over the receive cap by itself ends its own operation and is
+                    // charged to nobody.
+                    refused = bytes as u64 > REQUEST_RECEIVE_CAP
+                        && entry.as_ref().is_some_and(|f| f.work)
+                        && owner.as_ref().is_some_and(live);
+                    if let Some(r) = &owner
+                        && !refused
+                        && !dropped
+                    {
+                        r.charge(bytes);
+                        if r.tripped() {
+                            state.revoke();
+                        }
+                    }
+                    let accepted = owner.clone().filter(live);
                     match accepted {
+                        // The operation is retired at once: a second reply is late, and a call owes its one
+                        // cancellation.
+                        Some(_) if refused => {
+                            if let Some(f) = flight.get_mut(&key) {
+                                f.receipt.refuse(bytes as u64);
+                                if f.reserved {
+                                    f.owed_at = Some(Instant::now());
+                                } else {
+                                    flight.remove(&key);
+                                }
+                            }
+                            None
+                        }
                         Some(r) => {
                             if let Some(f) = flight.remove(&key) {
                                 if f.reserved {
                                     r.reserved.fetch_sub(1, Ordering::Relaxed);
                                 }
                                 let reply = Reply {
-                                    error: value.get("error").is_some(),
+                                    error,
                                     bytes: line.len(),
                                 };
                                 *f.receipt.reply.lock().unwrap() = Some(reply);
@@ -3886,10 +4110,21 @@ async fn synth_inbound_lines<R: AsyncRead + Unpin>(
                         }
                     }
                 };
+                if refused {
+                    // The writer looks for the owed cancellation.
+                    state.revoke();
+                    continue;
+                }
                 if let Some(charged) = discarded {
                     state.late.fetch_add(1, Ordering::Relaxed);
                     // Late or unknown: never completes or changes another request.
-                    if !charged && !state.charge_outside(line.len()) {
+                    let fits = if dropped {
+                        // S3: a dropped line costs one message, whatever its size and whether its owner lives.
+                        state.charge_outside(0)
+                    } else {
+                        charged || state.charge_outside(line.len())
+                    };
+                    if !fits {
                         return Some(SynthClose::OutsideWindow);
                     }
                     continue;
@@ -4175,7 +4410,7 @@ async fn synth_read(
     let mut closed = state.watch_closed();
     loop {
         let read = tokio::select! {
-            r = read_line(&mut reader, LINE_CAP, None, |_| {}) => r,
+            r = read_line(&mut reader, LINE_CAP, false, None, |_| {}) => r,
             _ = closed.wait_for(Option::is_some) => return,
         };
         let more = matches!(read, Read::Line(_));
@@ -4342,6 +4577,190 @@ mod tests {
 
     use super::*;
     use crate::settings::Mode;
+
+    fn scanned(parts: &[&[u8]]) -> Option<u64> {
+        let mut scan = IdScan::default();
+        parts
+            .iter()
+            .all(|part| scan.feed(part))
+            .then(|| scan.id())
+            .flatten()
+    }
+
+    /// long-parallel-runs S3: the id of a dropped line, whatever its order and spacing, and every break of the rule.
+    #[test]
+    fn the_id_scan_names_only_an_unambiguous_reply() {
+        for (line, id) in [
+            (r#"{"id":7,"jsonrpc":"2.0","result":{}}"#, 7),
+            (r#"{"result":{},"jsonrpc":"2.0","id":7}"#, 7),
+            ("{ \"id\" :\t0 , \"result\" : {} }\r ", 0),
+            (
+                r#"{"result":{"id":1,"a":[{"id":2,"method":"x"}]},"id":7}"#,
+                7,
+            ),
+            (r#"{"result":"\"id\":1,\\","id":7,"x":"id"}"#, 7),
+            (r#"{"result":{"a\\":"method"},"id":7}"#, 7),
+            (
+                r#"{"x":"method","id":18446744073709551615}"#,
+                18_446_744_073_709_551_615,
+            ),
+        ] {
+            let bytes: Vec<&[u8]> = line.as_bytes().chunks(1).collect();
+            assert_eq!(scanned(&[line.as_bytes()]), Some(id), "{line}");
+            assert_eq!(scanned(&bytes), Some(id), "{line}");
+        }
+        for line in [
+            r#"{"result":{}}"#,
+            r#"{"id":1,"id":1}"#,
+            r#"{"id":1,"method":"ping"}"#,
+            r#"{"method" : "notifications/message","params":{}}"#,
+            r#"{"id":1,"m\u0065thod":"ping"}"#,
+            r#"{"\u0069d":1,"id":1}"#,
+            r#"{"id":"1"}"#,
+            r#"{"id":-1}"#,
+            r#"{"id":1.0}"#,
+            r#"{"id":1e3}"#,
+            r#"{"id":01}"#,
+            r#"{"id":1 2}"#,
+            r#"{"id":null}"#,
+            r#"{"id":{}}"#,
+            r#"{"id":}"#,
+            r#"{"id":18446744073709551616}"#,
+            r#" {"id":1}"#,
+            r#"[{"id":1}]"#,
+            r#"{"id":1}x"#,
+            r#"{"id":1}}"#,
+            r#"{"id":1"#,
+            r#"{"id":1,"a":"}"#,
+            r#"{"id":1,"a":{}"#,
+        ] {
+            assert_eq!(scanned(&[line.as_bytes()]), None, "{line}");
+        }
+    }
+
+    /// Reply-like lines from a fixed seed: any key order, spacing, nesting and escapes.
+    struct Lines(u64);
+
+    impl Lines {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % n
+        }
+
+        fn pick<'a>(&mut self, of: &[&'a str]) -> &'a str {
+            of[self.below(of.len() as u64) as usize]
+        }
+
+        fn space(&mut self) -> &'static str {
+            self.pick(&["", "", "", " ", "\t", "\r", "  "])
+        }
+
+        fn string(&mut self) -> String {
+            let pieces = [
+                "id", "method", "a", "\\\"", "\\\\", "{", "}", "[", "]", ":", ",", " ", "\\u0069d",
+                "é",
+            ];
+            let text: String = (0..self.below(4)).map(|_| self.pick(&pieces)).collect();
+            format!("\"{text}\"")
+        }
+
+        fn value(&mut self, depth: u32) -> String {
+            match self.below(if depth < 3 { 5 } else { 3 }) {
+                0 => self
+                    .pick(&[
+                        "0",
+                        "7",
+                        "42",
+                        "-1",
+                        "1.5",
+                        "1e3",
+                        "18446744073709551615",
+                        "18446744073709551616",
+                    ])
+                    .to_owned(),
+                1 => self.string(),
+                2 => self.pick(&["true", "false", "null"]).to_owned(),
+                3 => self.object(depth + 1).0,
+                _ => {
+                    let items: Vec<String> =
+                        (0..self.below(3)).map(|_| self.value(depth + 1)).collect();
+                    format!("[{}{}]", self.space(), items.join(","))
+                }
+            }
+        }
+
+        /// An object's text and its members as written.
+        fn object(&mut self, depth: u32) -> (String, Vec<(&'static str, String)>) {
+            let keys = [
+                "id",
+                "id",
+                "jsonrpc",
+                "result",
+                "error",
+                "a",
+                "method",
+                "\\u0069d",
+                "m\\u0065thod",
+            ];
+            let members: Vec<(&str, String)> = (0..self.below(5))
+                .map(|_| {
+                    let key = self.pick(&keys);
+                    let value = if key == "id" && self.below(4) != 0 {
+                        self.below(1000).to_string()
+                    } else {
+                        self.value(depth)
+                    };
+                    (key, value)
+                })
+                .collect();
+            let body: Vec<String> = members
+                .iter()
+                .map(|(key, value)| {
+                    let (a, b, c, d) = (self.space(), self.space(), self.space(), self.space());
+                    format!("{a}\"{key}\"{b}:{c}{value}{d}")
+                })
+                .collect();
+            (format!("{{{}}}", body.join(",")), members)
+        }
+    }
+
+    /// long-parallel-runs S3: against the normal parser. Whenever the scan names an id, the parser reads the same id
+    /// and no method, and the scan names one exactly when the members written allow it, at every split point.
+    #[test]
+    fn the_id_scan_agrees_with_the_parser_on_generated_replies() {
+        let mut lines = Lines(0x9e37_79b9_7f4a_7c15);
+        let mut named = 0;
+        for _ in 0..5000 {
+            let (mut line, members) = lines.object(0);
+            line.push_str(lines.space());
+            let ids: Vec<&String> = members
+                .iter()
+                .filter(|(key, _)| *key == "id")
+                .map(|(_, value)| value)
+                .collect();
+            let plain = members
+                .iter()
+                .all(|(key, _)| !key.contains('\\') && *key != "method");
+            let expected = match ids[..] {
+                [id] if plain => id.parse::<u64>().ok(),
+                _ => None,
+            };
+            let bytes = line.as_bytes();
+            assert_eq!(scanned(&[bytes]), expected, "{line}");
+            for at in 0..=bytes.len() {
+                assert_eq!(scanned(&[&bytes[..at], &bytes[at..]]), expected, "{line}");
+            }
+            let parsed: Value = serde_json::from_str(&line).expect("a generated line is JSON");
+            if let Some(id) = expected {
+                named += 1;
+                assert_eq!(parsed["id"].as_u64(), Some(id), "{line}");
+                assert!(parsed.get("method").is_none(), "{line}");
+            }
+        }
+        assert!(named > 300, "{named} lines named an id");
+    }
 
     /// long-parallel-runs S4: a collection step takes a direct place and ignores runs.
     #[tokio::test(start_paused = true)]
