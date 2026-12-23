@@ -25,12 +25,16 @@ pub const LEGACY_ONLY_ARG: &str = "--legacy-only";
 /// `--delay-ms <0..=DELAY_MS_MAX>`: every `tools/call` waits this long before it answers.
 pub const DELAY_MS_ARG: &str = "--delay-ms";
 pub const DELAY_MS_MAX: u64 = 5_000;
+/// `--shift <0..=SHIFT_MAX>`: `dataset` serves other amounts, so that several instances hold different records.
+pub const SHIFT_ARG: &str = "--shift";
+pub const SHIFT_MAX: i64 = 7;
 
-/// The start options; both are off by default.
+/// The start options; all are off by default.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Options {
     pub legacy_only: bool,
     pub delay: Duration,
+    pub shift: i64,
 }
 
 /// Cache TTL hint (3,600 s) on every tools/list response whose revision defines one.
@@ -43,6 +47,7 @@ const BOTH: &[ProtocolVersion] = &[ProtocolVersion::V_2025_11_25, ProtocolVersio
 pub fn parse_args<A: AsRef<OsStr>>(args: &[A]) -> Option<Options> {
     let mut options = Options::default();
     let mut delay = None;
+    let mut shift = None;
     let mut args = args.iter().map(AsRef::as_ref);
     while let Some(arg) = args.next() {
         if arg == LEGACY_ONLY_ARG && !options.legacy_only {
@@ -50,11 +55,15 @@ pub fn parse_args<A: AsRef<OsStr>>(args: &[A]) -> Option<Options> {
         } else if arg == DELAY_MS_ARG && delay.is_none() {
             let ms = args.next()?.to_str()?.parse().ok()?;
             delay = Some((ms <= DELAY_MS_MAX).then(|| Duration::from_millis(ms))?);
+        } else if arg == SHIFT_ARG && shift.is_none() {
+            let value = args.next()?.to_str()?.parse().ok()?;
+            shift = Some((0..=SHIFT_MAX).contains(&value).then_some(value)?);
         } else {
             return None;
         }
     }
     options.delay = delay.unwrap_or_default();
+    options.shift = shift.unwrap_or_default();
     Some(options)
 }
 
@@ -69,9 +78,14 @@ where
     W: AsyncWrite + Send + Unpin + 'static,
 {
     let inner = AsyncRwTransport::new_server(read, write);
-    let Options { legacy_only, delay } = options;
+    let Options {
+        legacy_only,
+        delay,
+        shift,
+    } = options;
     Synth {
         delay,
+        shift,
         ..Synth::new(legacy_only)
     }
     .serve(SynthTransport { inner, legacy_only })
@@ -122,6 +136,7 @@ impl<T: Transport<RoleServer>> Transport<RoleServer> for SynthTransport<T> {
 pub struct Synth {
     legacy_only: bool,
     delay: Duration,
+    shift: i64,
     meetings: tools::Meetings,
 }
 
@@ -130,6 +145,7 @@ impl Synth {
         Self {
             legacy_only,
             delay: Duration::ZERO,
+            shift: 0,
             meetings: tools::Meetings::default(),
         }
     }
@@ -187,6 +203,7 @@ impl ServerHandler for Synth {
             modern,
             &context,
             &self.meetings,
+            self.shift,
         )
         .await
     }

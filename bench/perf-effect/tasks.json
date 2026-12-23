@@ -93,34 +93,129 @@
           "minResultLength": 200000
         }
       ]
+    },
+    {
+      "id": "T7",
+      "prompt": "Use the MCP servers s1, s2, s3 and s4. Each one's tool dataset returns pages 1 to 4 of records {id, category, amount}, and the four servers hold different records. Sum amount over every record of category b on all four pages of all four servers and reply with only the integer.",
+      "answer": "10021",
+      "trace": [
+        {
+          "server": "s1",
+          "tool": "dataset",
+          "pages": [
+            1,
+            2,
+            3,
+            4
+          ]
+        },
+        {
+          "server": "s2",
+          "tool": "dataset",
+          "pages": [
+            1,
+            2,
+            3,
+            4
+          ]
+        },
+        {
+          "server": "s3",
+          "tool": "dataset",
+          "pages": [
+            1,
+            2,
+            3,
+            4
+          ]
+        },
+        {
+          "server": "s4",
+          "tool": "dataset",
+          "pages": [
+            1,
+            2,
+            3,
+            4
+          ]
+        }
+      ]
     }
   ],
   "pilot": {
     "tasks": [
       "T1",
       "T3",
-      "T6"
+      "T7"
     ],
     "scale": 8,
     "repetitions": 2
   },
   "claudeDeny": [
+    "Agent",
+    "Artifact",
+    "AskUserQuestion",
     "Bash",
-    "PowerShell",
-    "Read",
-    "Grep",
-    "Glob",
+    "CodeHost",
+    "CronCreate",
+    "CronDelete",
+    "CronList",
     "Edit",
-    "Write",
+    "EndConversation",
+    "EnterPlanMode",
+    "EnterWorktree",
+    "ExitPlanMode",
+    "ExitWorktree",
+    "Glob",
+    "Grep",
+    "ListAgents",
+    "ListConnectors",
+    "ListMcpResourcesTool",
+    "ListPlugins",
+    "ListSkills",
+    "LSP",
+    "McpEvents",
+    "McpTaskCheck",
+    "Monitor",
     "NotebookEdit",
+    "PowerShell",
+    "propose_skills",
+    "PushNotification",
+    "Read",
+    "ReadMcpResourceTool",
+    "ReadNotifications",
+    "RemoteTrigger",
+    "ReportFindings",
+    "SavePlugin",
+    "ScheduleWakeup",
+    "SearchMcpRegistry",
+    "SearchPlugins",
+    "SearchSkills",
+    "SendFeedback",
+    "SendMessage",
+    "SendToProject",
+    "SendToProjectContext",
+    "SendUserFile",
+    "ShareOnboardingGuide",
+    "Skill",
+    "SubagentHandback",
+    "SuggestConnectors",
+    "SuggestPluginInstall",
+    "SuggestSkills",
+    "Task",
+    "TaskCreate",
+    "TaskGet",
+    "TaskList",
+    "TaskOutput",
+    "TaskStop",
+    "TaskUpdate",
+    "TodoWrite",
+    "WaitForMcpServers",
     "WebFetch",
     "WebSearch",
-    "Agent",
-    "Skill",
-    "TodoWrite",
-    "ExitPlanMode",
-    "LSP",
-    "Monitor"
+    "Workflow",
+    "Write",
+    "mcp__claude-artifacts"
   ],
   "codexDisable": [
     "shell_tool",

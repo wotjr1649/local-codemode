@@ -187,13 +187,14 @@ pub fn blocks_json() -> Value {
     ])
 }
 
-/// One fixed `dataset` page; the records follow fixed formulas so every call returns the same data.
-pub fn dataset_page(page: i64) -> Value {
+/// One fixed `dataset` page; the records follow fixed formulas so every call returns the same data. `shift` moves the
+/// amounts only.
+pub fn dataset_page(page: i64, shift: i64) -> Value {
     let first = (page - 1) * DATASET_PAGE_LEN + 1;
     let records: Vec<Value> = (first..first + DATASET_PAGE_LEN)
         .map(|id| {
             let category = ["a", "b", "c", "d"][(id * 3 % 4) as usize];
-            json!({"id": id, "category": category, "amount": id * 37 % 97 + 1})
+            json!({"id": id, "category": category, "amount": (id * 37 + shift) % 97 + 1})
         })
         .collect();
     json!({"page": page, "records": records})
@@ -283,6 +284,7 @@ pub async fn call(
     modern: bool,
     context: &RequestContext<RoleServer>,
     meetings: &Meetings,
+    shift: i64,
 ) -> Result<CallToolResponse, McpError> {
     let peer = &context.peer;
     if !CATALOG.iter().any(|&(id, _)| id == name) {
@@ -368,7 +370,7 @@ pub async fn call(
             result
         }
         "dataset" => {
-            let page = dataset_page(n);
+            let page = dataset_page(n, shift);
             let mut result = text_result(page.to_string());
             result.structured_content = Some(page);
             result
