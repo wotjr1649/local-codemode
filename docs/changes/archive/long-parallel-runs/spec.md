@@ -1,7 +1,7 @@
 # Spec: Long parallel runs
 Status: draft
 
-Implements the [intent](intent.md). The code of this spec is merged; the isolation fixes of 2026-12-23 (oversized replies in S3, the script at the hard ceiling in S5, long JSON texts in S8, the tables "Isolation fixes" in S11 and S12) are not built yet. `T` is the run time of one run in seconds. No new dependency. "MEASURE" marks a value that a test decides, with the rule for choosing it and the task that closes it. What was measured already is in S14.
+Implements the [intent](intent.md). The code of this spec is merged, the isolation fixes of 2026-12-23 included (oversized replies in S3, the script at the hard ceiling in S5, long JSON texts in S8, the tables "Isolation fixes" in S11 and S12). `T` is the run time of one run in seconds. No new dependency. "MEASURE" marks a value that a test decides, with the rule for choosing it and the task that closes it. What was measured already is in S14.
 
 ## S1 Code form (Worker `js.rs`)
 
