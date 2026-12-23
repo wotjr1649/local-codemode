@@ -1,7 +1,7 @@
 # Spec: Long parallel runs
 Status: draft
 
-Implements the [intent](intent.md). `T` is the run time of one run in seconds. No new dependency. "MEASURE" marks a value that a test decides, with the rule for choosing it and the task that closes it. What was measured already is in S14.
+Implements the [intent](intent.md). The code of this spec is merged; the isolation fixes of 2026-12-23 (oversized replies in S3, the script at the hard ceiling in S5, long JSON texts in S8, the tables "Isolation fixes" in S11 and S12) are not built yet. `T` is the run time of one run in seconds. No new dependency. "MEASURE" marks a value that a test decides, with the rule for choosing it and the task that closes it. What was measured already is in S14.
 
 ## S1 Code form (Worker `js.rs`)
 
@@ -14,7 +14,7 @@ Implements the [intent](intent.md). `T` is the run time of one run in seconds. N
 - **End of a run**, in this order:
   1. Jobs run, queued calls are sent and waits fire until the job queue is empty, no call is queued or open and no wait is pending, also after the top-level Promise resolves. 128 calls and `T` bound it.
   2. A rejected Promise that still has no handler (the top-level one excluded) makes the run `failed`, `RuntimeError`, with the first such reason. So a failed write is never silent.
-  3. The completion value is serialized once. A call or wait made during serialization is not sent.
+  3. The completion value is serialized once. A call or wait made during serialization is not sent. A text over the frame cap is refused before it is parsed (S8).
 - **Script error.** When the top-level Promise rejects, queued calls and pending waits are dropped unsent, the Worker waits for the sent calls, runs no more script and reports `RuntimeError`. If `T` ends first, the run is `timed_out`.
 - **Never settles.** Job queue empty, no call queued or open, no wait pending, top-level still pending: `RuntimeError` "the script waits for a Promise that nothing can settle".
 - An engine limit, a Cancel or a protocol violation ends the run at once, with calls still open.
@@ -41,9 +41,15 @@ MCP lets a client have several requests open: JSON-RPC pairs replies by ID, and 
 - `parallel` is a new optional boolean of a server entry in settings version 3, default `true`. `false`: one `tools/list` or `tools/call` in flight on that link, first come first served, across all requests. A call still queued when its owner stops is `not_dispatched`. An older Gateway refuses the unknown member.
 - A reply is charged to the owner of its wire ID (unique for the process). A late or unknown-ID reply uses the outside-request window as today. Only a notification is charged, in bytes, to every request with a call open on that link; with none it uses that window.
 - A stdio line not fully handed over 5 s after its first poll closes the link as `WriteStalled`.
-- **One call can end others**, from other runs and direct requests. A link closed by a violation, an exit, a write stall or a half-written stopped line ends every open call on it as `outcome_unknown` (queued ones `not_dispatched`); a stdio server is ended. On HTTP, a POST over a cap or in violation latches the binding, and a 404 to a request with a session ID closes the link. A 429 or 5xx without a JSON-RPC body is `outcome_unknown`, with no retry.
+- **One call can end others**, from other runs and direct requests. A link closed by a violation, an exit, a write stall or a half-written stopped line ends every open call on it as `outcome_unknown` (queued ones `not_dispatched`); a stdio server is ended. On HTTP, a POST in violation latches the binding, and a 404 to a request with a session ID closes the link. A 429 or 5xx without a JSON-RPC body is `outcome_unknown`, with no retry.
 - The `tools/list_changed` rule applies to each request with an operation open on the link.
 - The HTTP peer (`remote.rs`) runs one POST per open request at the same time, each with its own connection (at most 4 dials, as today).
+
+**Oversized reply** (2026-12-23). A reply to a `tools/list` or `tools/call` whose line, newline included, is over 1 MiB ends that operation alone, with `ResourceLimitExceeded`, `limit` `downstream_receive_bytes` and the bytes read. A `tools/call` is `outcome_unknown` with the message "The tool server sent more than this call may receive and it was discarded. The call may have run. Ask for less: filter, page or limit the result." A `tools/list` reports `codemode.limit` as today. The reply is not delivered and none of its bytes is charged. Every other dropped line over 1 MiB + 4 KiB (late, unknown ID, a second reply) costs one message of the outside-request window, also when its owner still lives. The link, the request's other operations and its later calls go on. The operation is retired at once, so a second reply is late and a call owes its one cancellation. Nothing is resent. Before, such a reply ended the run's receive budget or the server's link for the session.
+
+- **stdio:** a line over 1 MiB + 4 KiB is read to its newline and dropped when it is a reply: an object that starts with `{` and closes at the newline (trailing whitespace only), with exactly one top-level `id`, no top-level `method` and no `\` in a top-level key. A top-level key is a depth-1 string followed by `:` (whitespace may stand between), compared as raw bytes; `id` is `0|[1-9][0-9]*`, at most 20 digits and within u64, compared with the wire ID as text, and it is not that of a start request. Anything else is the Oversize violation, decided at the first byte that breaks the rule; a line not finished is `Oversize` at 16 MiB and `Incomplete` at 5 s. Not checked: bracket kinds, depth, `jsonrpc`, `result` or `error`, UTF-8; the line is dropped unparsed, so none of these changes which call it answers. A kept prefix is not enough, because the official TypeScript SDK writes the id after the result ([protocol.ts](https://github.com/modelcontextprotocol/typescript-sdk/blob/v1.x/src/shared/protocol.ts), [stdio.ts](https://github.com/modelcontextprotocol/typescript-sdk/blob/v1.x/src/shared/stdio.ts)).
+- **HTTP:** each request has its own connection, so every size cap of a `tools/list` or `tools/call` (head, error body, JSON body, SSE event or field line, raw total) ends that request alone in the same way, also when notifications or an endless stream passed it and no reply was seen: the connection is dropped, the binding and session ID stay, no resume follows and nothing is sent. These caps latched the binding before (conformance L-07). Violations, chunk-size and chunk-end lines over their cap among them, latch as before, and so does a start request over any cap.
+- A hostile server gains the failure of its own calls, as before, and reads of up to 16 MiB that are dropped, one per call and then as many as the window admits; no other link and no memory growth.
 
 ## S4 Places and Workers
 
@@ -92,12 +98,19 @@ If the later cleanup is not Verified, results already given stand. Whether new r
 | Event | How it is seen |
 | --- | --- |
 | An engine error or an unclassified error, a caught panic included | Flag in `Closed`, or no `Closed` |
-| A script does not react (below) | No `Closed` within 1 s |
+| A script does not react, or is at the hard ceiling (below) | No `Closed` within 1 s |
 | 60 minutes since Ready | Core clock |
 | Half of the Worker's CPU limit used (S8) | Job accounting |
 | 10 minutes without a script | Core clock; the Worker then ends |
 
-**Ended at once.** A script at the hard memory ceiling (S8), a protocol violation, a changed drive letter set, the end of the Worker process or a Worker limit of the OS. Each open run of that Worker is `failed`: the run at the ceiling with `js_heap`, the run that caused a violation, if known, and every run after a drive change with `VerificationFailed`, the others with `WorkerTerminated` "the shared Worker ended". Their sent calls are `outcome_unknown` and are never retried. The other Workers are not touched, except that every core sees a drive change.
+**Ended at once.** A protocol violation, a changed drive letter set, the end of the Worker process or a Worker limit of the OS. Each open run of that Worker is `failed`: the run that caused a violation, if known, and every run after a drive change with `VerificationFailed`, the others with `WorkerTerminated` "the shared Worker ended". Their sent calls are `outcome_unknown` and are never retried. The other Workers are not touched, except that every core sees a drive change.
+
+**A script at the hard ceiling** (S8: 96 MiB, or a block of the engine that Windows refuses) is abandoned alone.
+
+- The Worker sends `js_heap` for that run and no `Closed`. The thread stays parked in the allocator, with its heap, until the Worker ends. It is abandoned also when the run's gate refused the Error (a Cancel came first).
+- The core does what it does for a script that does not react: after 1 s without `Closed` it closes the Worker and answers the run. The siblings go on and end normally. A run started in that second runs there to its end, or is `WorkerTerminated`, as today, when the Worker has already ended.
+- When the script at the ceiling is the last one not abandoned, the Worker ends at once, as before.
+- A block on the Rust side that Windows refuses (a parsed tree, a text, a frame) still aborts the process with all its runs, the one that asked included; they are `WorkerTerminated` without a reason.
 
 **A script that does not react.** Some built-in operations never reach the engine's interrupt, for example `indexOf` on very long strings, and Windows has no safe way to end one thread.
 
@@ -173,10 +186,18 @@ File, network and child process rules do not change. No fallback, no elevation.
 
 - **Heap.** The Worker uses its own allocator (the `Allocator` trait of the present rquickjs, given to `Runtime::new_with_alloc`), with the engine's own limit off. It never returns NULL, because the open engine errors below lie on that path.
   - *64 MiB:* it sets a mark, and the next engine interrupt ends the script with `js_heap`. The script cannot catch it.
-  - *96 MiB, also by one request, or no memory from Windows:* the allocator does not return. The Worker sends `js_heap` for that run and exits, and its other runs end (S5).
-  - The engine asks the interrupt only once per 10,000 loop steps or calls, and never inside many built-ins, for example `repeat`, `concat`, `join`, `fill`, `JSON`, `sort`, typed arrays or the compiler. So many small objects stop at the mark. A loop that adds more than about 3 KiB per step, a long string that doubles, or one very large `repeat` or `ArrayBuffer` can pass the ceiling and end the Worker. 96 is 64 × 1.5, the step by which arrays grow; a `realloc` is checked before the call and by its net growth only.
+  - *96 MiB, also by one request, or no memory from Windows:* the allocator does not return. The run ends with `js_heap` alone and the Worker closes (S5). `observed` is the live bytes plus the request.
+  - The engine asks the interrupt only once per 10,000 loop steps or calls, and never inside many built-ins, for example `repeat`, `concat`, `join`, `fill`, `JSON`, `sort`, typed arrays or the compiler. So many small objects stop at the mark. A loop that adds more than about 3 KiB per step, a long string that doubles, or one very large `repeat` or `ArrayBuffer` can pass the ceiling. 96 is 64 × 1.5, the step by which arrays grow; a `realloc` is checked before the call and by its net growth only.
   - A stop at the mark closes the Worker (S5): its other scripts go on and end normally, but it takes no new one. Measured: after 200 such stops about 80 MiB stay, more than R; no further growth up to 600.
-- **Worker commit limit** L = 1024 MiB, owner decision of 2026-12-22 after the measurement of C3. Measured, outside MXC: a Ready Worker holds 1.2 MiB; one script that returns 1 MiB of numbers holds up to 68 MiB outside the engine heap, and a call with such arguments up to 78 MiB with the engine heap. Eight scripts at the ceiling would need 1.3 to 1.4 GiB, so the sum of the own limits does not fit: several heavy scripts together, or one with an array that grows just below the mark, can pass L. Then the Worker ends and up to 8 runs with it. Lower limits for each script or 12 GiB for a session were the alternatives. The README says this. The outer Job applies L per process, so the launcher gets the same number; it only copies fixed buffers. The commit limit of one session is 8 × L, about 8 GiB at most (before: 128 MiB per process and one Worker); the intent and the README name it.
+- **Worker commit limit** L = 1024 MiB, owner decision of 2026-12-22 after the measurement of C3. Measured, outside MXC: a Ready Worker holds 1.2 MiB; one script that returns 1 MiB of numbers holds up to 68 MiB outside the engine heap, and a call with such arguments up to 78 MiB with the engine heap. Eight scripts all at the ceiling would need 1.3 to 1.4 GiB (a sum, not a measurement), so the sum of the own limits does not fit L. Measured on 2026-12-23 with a prototype of the two Worker fixes that also kept `tools.result` as text, which the call-argument case below does not use (a release test build of the Worker with rquickjs 0.15.0, its serving loop against a synthetic host, outside MXC, in a Job with a 1 GiB process commit limit, 5 runs, one PC with 16 logical processors at 23 to 63 % load): eight scripts of about 60 MiB that each send a call with 1 MB of numbers peak at 1007 MiB at worst, 17 MiB below L; with L at 896 MiB the same case aborted in 5 of 5. The margin is small. Eight scripts that each make six `tools.result` objects of 1 MB of numbers still pass L and abort (1.8 GiB without a limit, measured without the fixes, which do not change this), because those objects are also kept as trees (S15). When a Rust block is refused, the Worker ends and up to 8 runs with it (S5). Lower limits for each script or 12 GiB for a session were the alternatives. The README says this. The outer Job applies L per process, so the launcher gets the same number; it only copies fixed buffers. The commit limit of one session is 8 × L, about 8 GiB at most (before: 128 MiB per process and one Worker); the intent and the README name it.
+- **Long JSON texts.** A shared array makes a long JSON text from a small heap, and parsing it takes about 50 times the text outside the engine heap (measured as above: 16 MiB of text, 835 MiB; 24 MiB, an abort of the whole Worker). The Worker measures the text without copying it into Rust memory and compares the length with the 1 MiB frame cap before it parses it; `observed` is that length:
+
+  | Text | Over the cap |
+  | --- | --- |
+  | Completion value | `ResourceLimitExceeded` `worker_result_bytes`; the run ends, as before |
+  | Arguments of a call | The call rejects with `argument_bytes`, as before; `observed` adds the bytes already counted |
+  | `content` or structured value of `tools.result` | It throws the Error of a refused call with `limit` `worker_result_bytes`; the script can catch it and the run goes on. Before, only returning such an object failed |
+
 - **CPU.** The core closes a Worker at 120 s; 8 scripts at 6 s fit in the rest. When the Worker ended with 240 s of user time or more and no stop is recorded, its open runs get `ResourceLimitExceeded` `cpu_time`.
 - **Drive** letters are compared every second; a change ends every Worker (S5). A window of 1 s remains.
 - **Scan age.** An app-package-writable item created during a Worker's life is seen only by the next Worker: up to 60 minutes plus T.
@@ -245,12 +266,44 @@ Several sessions judge the same lock at once: a lock or second file that disappe
 | --- | --- |
 | `g-echo`, `g-deny`, `g-discover`, `g-errors`, `g-slow` | As today with `await` |
 | `g-shared` | 8 scripts in one Worker, their calls answered together (`meet` 8) and crossed; each gets its own result |
-| `g-shared-heap` | One script passes the mark while seven compute: it gets `js_heap`, the seven end normally, the Worker takes no new script. Then one passes the ceiling: it gets `js_heap`, the others `WorkerTerminated`, the next run gets a new Worker |
+| `g-shared-heap` | One script passes the mark while seven compute: it gets `js_heap`, the seven end normally, the Worker takes no new script. Then one passes the ceiling while seven have a call open: the same, and the next run gets a new Worker. Those seven are a new fixture whose open call lasts 10 s; each returns 499999 |
 | `g-shared-end` | The Worker process is ended with calls open: all its runs fail, calls are `outcome_unknown` and were sent once, runs in a second Worker finish |
 | `g-killed` | The Gateway is killed with 8 scripts running, and once with an idle Worker: no process stays, and the next Gateway's `run_code` starts without the owner. After that start the run directories are gone and the snapshot (`Mappings`, `Storage`, `Packages`, named objects, access lists of the image) equals the one before the kill; this shows whether leftovers are rare. It replaces the expected refusal in today's kill samples, which their own guard file causes |
 | `g-full` | 64 scripts at once in 8 Workers, all right; every cleanup Verified; no residue between two snapshots. MEASURE: start times and private bytes per process, for the README |
 
 If `g-full` does not pass, the release lowers the number of Workers to the largest that passed, and the texts with it.
+
+**Isolation fixes: Worker unit tests.** From the measurement matrix (17 ways for one script to fail beside seven and 4 long texts), only the rows whose behaviour changes become tests, each with a sibling that has a call open and ends right. The other rows keep the tests they have; the measurement harness is not kept.
+
+| Test | Shows |
+| --- | --- |
+| One request over the ceiling (`ArrayBuffer`) | `js_heap` and no `Closed` for that run; the sibling ends; alone, or as the last one not abandoned, the Worker ends |
+| Ceiling with its own call open | The reply that comes later changes nothing |
+| Cancel before the ceiling | No frame; the script counts as abandoned |
+| Block that Windows refuses (allocator test) | `observed` is live bytes plus the request |
+| Shared array of 24 MiB of text as completion value, `tools.result` value and call arguments | `worker_result_bytes`; `worker_result_bytes`, caught, and the run completes; `argument_bytes`, caught, nothing sent; each with `observed` the length of the text |
+
+**Isolation fixes: core and relay tests.**
+
+| Test | Change |
+| --- | --- |
+| `relay.rs` `the_ceiling_gives_its_run_js_heap_and_ends_the_others` | The fake Worker goes on after the Error: the run gets `js_heap`, the other one its result, then `ended`. Renamed |
+| `native_g` | The verdict of the second `g-shared-heap` set is that of the first; `heap_sets_need_the_named_end_of_every_script` with it |
+
+The core needs no new test: `a_result_without_closed_is_answered_after_a_second` covers its path.
+
+**Isolation fixes: Gateway reply size.**
+
+| Test | Shows |
+| --- | --- |
+| New, `guard.rs` unit: id scan | `id` first and last, spaces, nested and quoted `id`, escapes in values, one byte per chunk; no id, two ids, `method`, an escaped top-level key, an `id` of another form or over u64, bytes after the object: violation |
+| New, `tests/guard.rs`: long line | A reply over 1 MiB + 4 KiB is dropped, the next line passes, the link is open; over 16 MiB or 5 s closes; an unwanted one keeps the link, the 33rd in a window is `OutsideWindow`. A notification or server request over the line cap, escaped keys included, and an `initialize` reply over it close the link |
+| `synth_framing_violations_close` | The unfinished over-cap line ends as `Incomplete` at 5 s |
+| New, `tests/downstream.rs`: sibling | A 2 MiB reply with `id` last: that call fails, the other run's open call and this scope's next call succeed, one cancellation, a second reply is late; in mode G the error has `limit` and `observed` |
+| `over_cap_complete_reply_cancels_once_on_an_open_connection` | Also: the same scope calls again with success |
+| `remote.rs`: head, error body, JSON, SSE, raw total and resume cap rows | Their events lose the transport close; chunk-line rows keep it. A `server/discover` or `initialize` over a cap still latches |
+| `a_raw_size_cap_is_a_resource_limit_with_the_receipt_kept`, `learn_bounds` | After a size cap the link is open and the next request succeeds |
+| `learn_a_cap_on_one_post_ends_every_open_call` | Renamed `..._fails_only_that_call` |
 
 **Conformance harness.** The full existing run is repeated, because IPC, supervision and Worker change; by D-20 also `host-nested` in both Hosts, `elevated-host` and the Ctrl-C steps. Changes to the frozen set:
 
@@ -280,6 +333,18 @@ The drive change has no Native case: a unit test with the fake backend covers it
 | README.md, README.ko.md | Script form, limits, shared Workers and what is lost, `parallel`, one call can end others, time limits, lock steps (S9), upgrade note |
 | plugins/local-codemode/.mcp.json, versions | The two timeout keys; 0.4.0 in both workspaces and the plugin manifest |
 
+**Isolation fixes, on top of the merged contracts.** No IPC or relay version changes.
+
+| File | Change |
+| --- | --- |
+| ipc-protocol.md | §1: the script at the ceiling moves from "ended at once" to its own rule beside "does not react"; the closing table (a ceiling with neighbours is announced as `unresponsive`). §3: the JS heap row |
+| run-code.md | §3: the heap bullets; a text over the cap is refused before parsing, and `tools.result` throws. §6: `memory` ends at the ceiling, not at the mark |
+| gateway.md | §11.4: `observed` of `argument_bytes`, `worker_result_bytes` (the length of the text) and `js_heap` (also a refused block); `tools.result` as a path of `worker_result_bytes`; a new row for a reply over 1 MiB or an HTTP size cap (bytes read; on HTTP a lower bound). §10.7: the oversized reply rule of S3, excepted from the bytes a request is charged. §10.8 and §11.6: "receive cap, oversized reply" in the outcome tables. §13.4, §13.7: a size cap of a tool request ends it alone; violations and start requests latch |
+| conformance.md | §6 C-12 worker: the ceiling and long texts; §9 L-07 (every row, head, error body, JSON body, SSE event, raw total, one-byte chunk overhead, notification flood and endless stream: the cap ends its request instead of latching, and the next one succeeds) and L-14 (only a session loss ends every open call); §10 `g-shared-heap` |
+| workspace.md | The limit row: at the ceiling the Worker reports the run; it does not exit for it |
+| decisions.md | A note on D-21: the decision of 2026-12-23; the hard heap ceiling leaves the list of what ends other scripts |
+| README.md, README.ko.md | What ends other scripts: a crash, the process memory limit or the CPU limit, not the memory limit of one script; an oversized reply fails only its call, named under limits and no longer under "One call can end others" |
+
 ## S13 Acceptance
 
 - Each rule of S1 to S9 has a test that fails without it; the AGENTS.md commands of both workspaces exit 0.
@@ -290,6 +355,7 @@ The drive change has no Native case: a unit test with the fake backend covers it
 - Every row of the S9 table has a test, with a process ID used again, an access-denied lookup, two judgements crossing, a process that ends late, and a core that dies before each write. After a failed start, a slow start and a forced stop the next run starts once the processes have ended.
 - A Worker whose container SID or name was seen before gets no Start.
 - The allocator never returns NULL to the engine in any heap test.
+- The siblings of a script at the ceiling, of a refused engine block, of a text over the cap and of an oversized server reply end normally, and the server stays usable (S11, "Isolation fixes").
 - The rows of S11 match. An unrun row is reported as NOT_RUN, never PASS. No MEASURE value is left open before the release candidate.
 
 ## S14 Measured facts
@@ -305,3 +371,23 @@ One development PC, 2026-12-22. They are observations, not limits.
 | Runtimes with a typical script in one process | One-off test program with the Worker's engine settings, outside MXC | 8: 11.6 MiB; 64: 75 MiB |
 | Runtime with its thread, created and closed | Same program | 0.4 ms median |
 | One script over its heap limit, seven computing | Same program, engine's own limit, 1,000 rounds | No crash, no wrong neighbour; up to 90 MiB stayed after the end, cause not known |
+| Siblings of a failing script, 2026-12-23 | Conditions of S8, 3 rounds each | 17 ways to fail and 4 long texts: all seven siblings right. Without the fixes no sibling lived at the ceiling or at 24 MiB of text |
+| Worker commit peak, 2026-12-23 | Conditions of S8 | Eight heavy scripts of about 60 MiB: 1007 MiB at worst (S8) |
+
+## S15 Open points
+
+Not in 0.4.0:
+
+- A collection before the `js_heap` verdict: cyclic garbage can fail a script whose live data fits. Whether the engine's collector is safe at every place it asks the interrupt is not examined.
+- `tools.result` kept as text instead of trees: until then heavy use in eight scripts can pass L (S8).
+- A run that loses a server, after a crash of the server or a changed tool list during an open call, stays without it until the run ends.
+- A thrown error's name and message are copied into Rust memory in full before they are cut to 1 KiB; this is no tree, and outside the three fixes.
+
+Rejected:
+
+| Idea | Reason |
+| --- | --- |
+| A lock around JSON conversions | A `toJSON` callback re-enters it and a parked script would hold it: deadlock; it gives no margin |
+| A memory limit as a share of the PC's memory | The limit and its test results would differ from PC to PC, and a share says nothing about what is free |
+| A check of free commit before a Worker starts | A snapshot; a Ready Worker takes 1.2 MiB, so it would refuse starts that work |
+| Higher limits | They move the edge and raise what one session can take |

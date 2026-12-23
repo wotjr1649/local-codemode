@@ -26,7 +26,7 @@ Today each script has its own process, and that process ends with it. With share
 - A script that breaks out of the JavaScript engine can read the code, tool results and output of other scripts in its Worker, forge their results, make calls in their name, and stay until the Worker ends (up to about 2 hours). The Host may not notice. Open memory errors in the engine make this realistic (spec S8).
 - A crash or a forced end stops up to 8 scripts. Their open calls become `outcome_unknown`.
 - The heap, own computing time and output limits of one script are the product's own limits. Windows enforces only the limits of the whole Worker.
-- One script that passes the hard memory ceiling (96 MiB, for example one very large array buffer) ends the other scripts of its Worker.
+- Scripts that are heavy together can still pass the memory limit of their Worker process and end all of them. One script that passes its own hard ceiling (96 MiB) ends alone.
 - One session may use far more memory: its Workers together are limited to 8 times the commit limit of one Worker, about 8 GiB at most (spec S8). Typical use is far below.
 - The access scan and the start checks run once per Worker, not per script, so they can be up to about 2 hours old.
 
@@ -45,6 +45,12 @@ Owner, 2026-12-22:
 - The frozen conformance set gets the item `budget cpu`. MXC SDK stays at v1.2.0.
 - Design only. Implementation, runs and release each need their own approval.
 
+Owner, 2026-12-23: 0.4.0 also gets three isolation fixes, and this design is approved again before they are built:
+
+1. A script at the hard memory ceiling is ended alone; its siblings finish (spec S5).
+2. A JSON text over its cap is refused before it is parsed (spec S8).
+3. A server reply over 1 MiB fails only its own call; the server stays usable (spec S3).
+
 **Lock rule (spec S9), owner, 2026-12-22, decided after the list above:** "no new run while a process of an ended core's run may live. Other leftovers are counted, shown by `doctor`, and removed where the product can prove they are its own."
 
 - Why: with runs of up to an hour and idle Workers, a session closed in mid-run is normal use. For a killed session v0.3.1 already works nearly this way; the main lock does not.
@@ -59,7 +65,10 @@ Proposals of this design, approved with it:
 - 4 direct requests (definitions, H calls) at once, beside the runs.
 - Old code that reads a result without `await` fails with a clear message.
 - The plugin entry sets both Hosts' tool time limits to 3720 s.
-- A script over 64 MiB of heap is stopped without an engine error; over 96 MiB its Worker ends (spec S8).
+- A script over 64 MiB of heap is stopped without an engine error; over 96 MiB it alone is ended and its Worker closes after about 1 s (spec S5, S8).
+- `tools.result` with a text over 1 MiB throws an error the script can catch (spec S8, 2026-12-23).
+- On HTTP every size cap of one tool request, not only that of a reply, ends that request alone (spec S3, 2026-12-23).
+- A refused server reply is recorded `outcome_unknown`, and one Gateway golden vector changes its error text (`2026-07-28/h-modern-synth.json`, id 12; spec S3, 2026-12-23).
 - For the first step, Workers that only finish old scripts count toward the 8, so in a rare case long runs can make new ones `Busy` (spec S4).
 - One more change to the frozen conformance set: a new cap in `budget-memory` (spec S11).
 - The release version is 0.4.0.

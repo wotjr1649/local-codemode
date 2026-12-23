@@ -17,6 +17,8 @@ The tests on v0.3.1 are done (spec S14); starts at once is closed with 2. What i
 | Whether a stop at the mark closes the Worker (S8) | C3; the owner sees it before the join |
 | Memory and start times for the README (S11) | Owner gate 4, `g-full` |
 
+Task 0 to the join are merged. What is new is in "Isolation fixes".
+
 ## Owners
 
 Two implementers. No file has two owners.
@@ -62,6 +64,26 @@ The check column shows selectors after `cargo test --locked @gw` (AGENTS.md defi
 2. All checks of AGENTS.md for both workspaces, each exit 0.
 3. Contracts, READMEs and 0.4.0 (S12).
 4. Independent review of the final head; fixes until ready.
+
+## Isolation fixes (2026-12-23)
+
+On one branch and one PR, after this design is approved. Owners as above; each task starts with its failing test.
+
+| Task | Owner | Content | Check |
+| --- | --- | --- | --- |
+| K1 ceiling | Core | S5: only the script at the ceiling is abandoned; `observed` of a refused block (S8) | `cargo test --locked -p codemode-worker` |
+| K2 long texts | Core | The length check before parse (S8) | same |
+| K3 relay, fixtures | Core | The relay rows of S11; the new `g-shared-heap` neighbour fixture and its Worker test | `-p codemode-cli -p codemode-worker` |
+| H0 test tool (done, reviewed) | Gateway | The residue comparison of `native_g.rs`, `residue-snapshot.ps1`, its tests and conformance.md §3; its own commit in the same PR | done |
+| H1 Native row | Gateway | The second `g-shared-heap` set in `native_g` (S11), on top of H0 | `--test native_g` (Native rows stay ignored) |
+| H2 fixture race | Gateway | `src/run/relay_order.rs`: the fixture waits until the warm request's flush has ended before it holds the next flush. Today the late one can be held and the test times out | `--lib relay_order` |
+| H3 stdio reply size | Gateway | S3: `guard.rs` skip scan, refusal and receipt; `downstream.rs` error; `result.rs`, `run.rs` message and limit; a mark on a start request's `Flight`; the golden vector text and its SHA-256 in the vectors README | `--lib guard`, `--test guard`, `--test downstream`, then the whole Gateway workspace |
+| H4 HTTP size caps | Gateway | S3: in `remote.rs` a size cap of a tool request ends it without closing the link, the raw total at a head or a resume head too; not through `remote_limit` (`guard.rs`), which cuts the whole run | `--lib remote`, `--lib downstream`, `--test learn` |
+| Join | Core | Contracts and READMEs of S12 "Isolation fixes", all checks of AGENTS.md for both workspaces, independent review | each exit 0 |
+
+The measurement prototype is a reference, not the patch: it ends the run at a long `tools.result` and keeps results as text, which S8 and S15 do not.
+
+**Evidence to collect again**, because the Worker and the Gateway change: a new release candidate (the earlier one stays unpublished), all seven Native relay rows, the full conformance run with the owner steps of D-20, then the Host smoke. Owner gates 1, 2 and 4 to 9 below apply to this round.
 
 ## Owner gates
 
