@@ -97,7 +97,7 @@ fn hard_stop(fixture: &AtomicBool, mut sleep: impl FnMut(Duration), stop: impl F
 enum Served {
     Done,
     Cancelled,
-    /// A script passed the heap ceiling: the process ends with its parked thread.
+    /// A script passed the heap ceiling and no other was left: the process ends with its parked thread.
     Ceiling,
 }
 

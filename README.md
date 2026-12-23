@@ -91,7 +91,7 @@ status.structuredContent
 - A run ends only when every call and wait it started has finished. A rejected Promise that nothing handled makes the run fail.
 - Calls that run at once may finish in any order. When writes depend on order, `await` them one by one. A failed `Promise.all` does not stop or undo the other calls. Nothing is ever retried.
 - **Time:** `timeout_seconds` is 1 to 3600, default 120, and includes the time tools take. The script's own computing is limited to 4 s of CPU time; waiting does not count.
-- **Limits of one run:** 64 KiB of code, 128 tool calls with at most 8 at once (a ninth waits), 1 MiB of tool results in total, a 1 MiB result, about 64 MiB of JavaScript memory.
+- **Limits of one run:** 64 KiB of code, 128 tool calls with at most 8 at once (a ninth waits), 1 MiB of tool results in total, a 1 MiB result, about 64 MiB of JavaScript memory. A server reply over 1 MiB fails only its own call, and the server stays usable; the call may have run, so ask for less (filter, page or limit).
 - If a required Windows capability is missing, the run is refused with `MissingCapability` and no Worker is created.
 - No token, round-trip or latency gain is claimed: nothing about model-written code is measured yet.
 
@@ -101,9 +101,9 @@ One session runs up to 64 scripts at once: up to 8 scripts in one Worker process
 
 Sharing a Worker has a price:
 
-- **One script can end up to seven others** in its Worker, through a crash or by using too much memory or CPU. Their calls that were already sent end as `outcome_unknown`: check the state before you repeat a write.
+- **One script can end up to seven others** in its Worker, through a crash or by pushing the whole Worker past its memory or CPU limit. Their calls that were already sent end as `outcome_unknown`: check the state before you repeat a write. A script that only passes its own memory limit ends alone.
 - **The scripts of one Worker are not isolated from each other by Windows.** A script that broke out of the JavaScript engine could read the code, tool results and output of the others, forge their results and call tools in their name until the Worker ends (up to about 2 hours), and the Host might not notice. Use a separate session for work that must not mix.
-- **One call can end others.** If a call breaks a server's connection (the server exits, breaks the protocol or sends an oversized reply), every open call on that connection ends as `outcome_unknown`, including calls of other scripts.
+- **One call can end others.** If a call breaks a server's connection (the server exits or breaks the protocol), every open call on that connection ends as `outcome_unknown`, including calls of other scripts.
 - A result can arrive before its Worker has ended (`cleanup: deferred`). A later cleanup problem does not take the result back.
 - A script's own memory, time and output limits are kept by the product, not by Windows, which limits only the whole Worker.
 - The access scan and the checks at Worker start are made once per Worker, so they can be up to about 2 hours old.

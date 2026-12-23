@@ -21,6 +21,7 @@ function New-Snapshot {
         mappings = @([ordered]@{ sid = $known; moniker = 'app.known' })
         storage = @('app.known')
         packages = @('pkg.one')
+        families = @()
         acno = @('S-1-15-2-3-3')
         acno_last_status = '0x8000001A'
         acl = @([ordered]@{ path = '.'; sddl = 'D:(A;;FA;;;SY)' })
@@ -65,7 +66,7 @@ function Check([string]$Label, [int]$Exit, [string[]]$Files, [string[]]$Lines) {
 
 $same = { }
 $groups = 'mappings', 'storage', 'packages', 'acno', 'acl', 'runs', 'procs'
-$quiet = @($groups | ForEach-Object { if ($_ -eq 'acno') { 'acno added=0 removed=0 other_app=0' } else { "$_ added=0 removed=0" } })
+$quiet = @($groups | ForEach-Object { if ($_ -in 'mappings', 'storage', 'packages', 'acno') { "$_ added=0 removed=0 other_app=0" } else { "$_ added=0 removed=0" } })
 
 Row 'equal snapshots' 0 $same $same $quiet
 Row 'the entry of an app registered before the run' 0 $same { param($s) $s.acno += $known } @('acno added=0 removed=0 other_app=1')
@@ -76,16 +77,73 @@ Row 'an entry registered during the run' 1 $same {
     param($s)
     $s.acno += $unknown
     $s.mappings += [ordered]@{ sid = $unknown; moniker = 'app.new' }
-} @('acno added=1 removed=0 other_app=0', 'mappings added=1 removed=0')
+} @('acno added=1 removed=0 other_app=0', 'mappings added=1 removed=0 other_app=0')
 # Conformance section 3: a removed named-object entry is Windows deferred cleanup.
 Row 'a removed named-object entry' 0 $same { param($s) $s.acno = @() } @('acno added=0 removed=1 other_app=0')
 Row 'a new run directory' 1 $same { param($s) $s.runs = @('run-1') } @('runs added=1 removed=0')
 Row 'a removed run directory' 1 { param($s) $s.runs = @('run-1') } $same @('runs added=0 removed=1')
-Row 'a new mapping' 1 $same { param($s) $s.mappings += [ordered]@{ sid = $unknown; moniker = 'app.new' } } @('mappings added=1 removed=0')
-Row 'a new storage key' 1 $same { param($s) $s.storage += 'app.new' } @('storage added=1 removed=0')
-Row 'a new package directory' 1 $same { param($s) $s.packages += 'pkg.two' } @('packages added=1 removed=0')
+Row 'a new mapping' 1 $same { param($s) $s.mappings += [ordered]@{ sid = $unknown; moniker = 'app.new' } } @('mappings added=1 removed=0 other_app=0')
+Row 'a new storage key' 1 $same { param($s) $s.storage += 'app.new' } @('storage added=1 removed=0 other_app=0')
+Row 'a new package directory' 1 $same { param($s) $s.packages += 'pkg.two' } @('packages added=1 removed=0 other_app=0')
 Row 'a changed access list' 1 $same { param($s) $s.acl[0].sddl = 'D:(A;;FA;;;WD)' } @('acl added=1 removed=1')
 Row 'a new process' 1 $same { param($s) $s.procs = @([ordered]@{ name = 'codemode'; pid = 4 }) } @('procs added=1 removed=0')
+
+# Installed apps (conformance section 3): the snapshot lists each family name with the SID derived from it. The SIDs here
+# are synthetic; $app stands for the derived one.
+$app = 'S-1-15-2-7-7'
+$family = 'Contoso.App_0123456789abc'
+$listed = { param($s) $s.families = @([ordered]@{ name = $family; sid = $app }) }
+function Add-App($s, [string]$Sid = $app, [string]$Moniker = $family) {
+    $s.mappings += [ordered]@{ sid = $Sid; moniker = $Moniker }
+    $s.storage += $Moniker
+    $s.packages += $Moniker
+}
+$installedApp = { param($s) & $listed $s; Add-App $s }
+$otherApp = @('mappings added=0 removed=0 other_app=1', 'storage added=0 removed=0 other_app=1', 'packages added=0 removed=0 other_app=1')
+$appAdded = @('mappings added=1 removed=0 other_app=0', 'storage added=1 removed=0 other_app=0', 'packages added=1 removed=0 other_app=0')
+$appRemoved = @('mappings added=0 removed=1 other_app=0', 'storage added=0 removed=1 other_app=0', 'packages added=0 removed=1 other_app=0')
+
+Row 'an app installed during the run' 0 $same $installedApp $otherApp
+Row 'an app removed during the run' 0 $installedApp $same $otherApp
+Row 'its names in another case' 0 $same {
+    param($s)
+    & $listed $s
+    Add-App $s $app.ToLowerInvariant() $family.ToUpperInvariant()
+} $otherApp
+Row 'an installed app without a mapping' 0 $same { param($s) & $listed $s; $s.packages += $family } @('packages added=0 removed=0 other_app=1')
+Row 'the named object of an app installed during the run' 0 $same { param($s) & $installedApp $s; $s.acno += $app } @('acno added=0 removed=0 other_app=1')
+Row 'a named object by the derived SID alone' 0 $same { param($s) & $listed $s; $s.acno += $app } @('acno added=0 removed=0 other_app=1')
+Row 'a changed family list alone' 0 $same $listed $quiet
+
+Row 'an unknown moniker added' 1 $listed { param($s) & $listed $s; Add-App $s $unknown 'app.new' } $appAdded
+Row 'an unknown moniker removed' 1 { param($s) & $listed $s; Add-App $s $unknown 'app.new' } $listed $appRemoved
+Row 'a mapping without a moniker' 1 $listed { param($s) & $listed $s; $s.mappings += [ordered]@{ sid = $unknown; moniker = $null } } @('mappings added=1 removed=0 other_app=0')
+Row 'an entry of our own beside an app' 1 $same {
+    param($s)
+    & $installedApp $s
+    Add-App $s $unknown 'run.moniker'
+    $s.acno += $app
+    $s.acno += $unknown
+} @('mappings added=1 removed=0 other_app=1', 'storage added=1 removed=0 other_app=1', 'packages added=1 removed=0 other_app=1', 'acno added=1 removed=0 other_app=1')
+Row 'an installed name with another SID, added' 1 $listed { param($s) & $listed $s; Add-App $s $unknown } $appAdded
+Row 'an installed name with another SID, removed' 1 { param($s) & $listed $s; Add-App $s $unknown } $listed $appRemoved
+$foreign = { param($s) & $listed $s; $s.mappings += [ordered]@{ sid = $unknown; moniker = $family } }
+Row 'a storage key whose standing mapping has another SID' 1 $foreign { param($s) & $foreign $s; $s.storage += $family } @('storage added=1 removed=0 other_app=0')
+Row 'a package directory whose standing mapping has another SID' 1 { param($s) & $foreign $s; $s.packages += $family } $foreign @('packages added=0 removed=1 other_app=0')
+Row 'one of two mappings of the name has another SID' 1 $same {
+    param($s)
+    & $installedApp $s
+    $s.mappings += [ordered]@{ sid = $unknown; moniker = $family }
+} @('mappings added=1 removed=0 other_app=1', 'storage added=1 removed=0 other_app=0', 'packages added=1 removed=0 other_app=0')
+# A linguistic comparison would call these two names equal (U+200B is ignorable in it).
+$lookalike = $family.Insert(3, [string][char]0x200B)
+Row 'a name that differs from a family by an ignorable character' 1 $listed { param($s) & $listed $s; $s.packages += $lookalike } @('packages added=1 removed=0 other_app=0')
+# Added entries are judged against the after snapshot, removed ones against the before snapshot.
+Row 'added, the family listed only before' 1 $listed { param($s) Add-App $s } $appAdded
+Row 'removed, the family listed only after' 1 { param($s) Add-App $s } $listed $appRemoved
+Row 'a named object, the family listed only before' 1 $listed { param($s) $s.acno += $app } @('acno added=1 removed=0 other_app=0')
+# The rule is for mappings, storage, packages and named objects only.
+Row 'a run directory named as an installed family' 1 $listed { param($s) & $listed $s; $s.runs = @($family) } @('runs added=1 removed=0')
 
 $failedRead = { param($s) $s.read_errors = 1 }
 Row 'a read error in both' 2 $failedRead $failedRead @()
@@ -97,6 +155,7 @@ foreach ($field in (New-Snapshot).Keys) {
     Row "no $field in the before snapshot" 2 $drop $same @()
 }
 Row 'a group that is no list' 2 $same { param($s) $s.acno = $null } @()
+Row 'a family list that is no list' 2 $same { param($s) $s.families = $null } @()
 
 $good = [IO.Path]::Combine($tBase, 'good.json')
 New-Snapshot | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $good -Encoding utf8NoBOM

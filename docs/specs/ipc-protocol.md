@@ -33,14 +33,16 @@ A **closing** Worker takes no new run. The core announces it, the Worker's other
 |---|---|
 | An engine error or an unclassified error, a caught panic included | `reusable: false` in `Closed`, or no `Closed` |
 | A script stopped at its heap mark (§3) | `reusable: false` in `Closed` |
-| A script does not react | No `Closed` within 1 s of the run's Result, Error or Cancel |
+| A script does not react, or is at the hard heap ceiling | No `Closed` within 1 s of the run's Result, Error or Cancel |
 | 60 minutes since Ready | Core clock |
 | Half of the Worker's CPU limit used | Job accounting |
 | 10 minutes without a script | Core clock; the Worker then ends |
 
 Some built-in operations never reach the engine's interrupt, and Windows has no safe way to end one thread. The Worker therefore reads each script thread's CPU time once a second, and at the watch value of §3 it reports `js_time` for that run itself and leaves the thread. The run is answered at once; the Worker is closing.
 
-A Worker is **ended at once** by a script at the hard heap ceiling, a protocol violation, a changed drive letter set, the end of the Worker process or an OS limit of the Worker. Each open run of it is `failed`: the run at the ceiling with `js_heap`; the run that caused a violation, when known, and every run after a drive change with `VerificationFailed`; the others with `ResourceLimitExceeded` `cpu_time` when the Worker reached its CPU limit, else with `WorkerTerminated` "the shared Worker ended". Their sent calls are `outcome_unknown` and are never retried. Other Workers are not touched, except that every core sees a drive change. A Cancel of one run concerns that run only.
+A script at the hard heap ceiling (§3), or with an engine block that Windows refuses, is abandoned alone. The Worker reports `js_heap` for that run, sends no `Closed` and leaves the thread parked, with its heap, until the Worker ends; the other scripts go on and the Worker is closing. When it is the last script not abandoned, the Worker ends at once.
+
+A Worker is **ended at once** by a protocol violation, a changed drive letter set, the end of the Worker process or an OS limit of the Worker. Each open run of it is `failed`: the run that caused a violation, when known, and every run after a drive change with `VerificationFailed`; the others with `ResourceLimitExceeded` `cpu_time` when the Worker reached its CPU limit, else with `WorkerTerminated` "the shared Worker ended". Their sent calls are `outcome_unknown` and are never retried. Other Workers are not touched, except that every core sees a drive change. A Cancel of one run concerns that run only.
 
 ## 2. Frames and envelope
 
@@ -74,7 +76,7 @@ The following values are the product profile and the profile of `codemode run-co
 | Preparation / termination check | 30 s / 5 s | 10 s / 5 s | Separate monotonic deadlines, preparation per Worker; on excess, failure/residual check |
 | Cancel answer | 1 s | 1 s | After it the script counts as not reacting (§1) or the Worker is stopped |
 | Worker process memory | 1024 MiB | 128 MiB | Windows' enforceable process commit metric (the per-process commit limit of the outer Job); distinct from Working Set measurement |
-| JS heap per script | mark 64 MiB, ceiling 96 MiB | mark 64 MiB, ceiling 96 MiB | The Worker's own allocator counts each Runtime's blocks; the engine's memory limit is off. At the mark the script is stopped with `ResourceLimitExceeded` `js_heap` and the Worker closes. At the ceiling the Worker ends; the allocator never returns NULL to the engine |
+| JS heap per script | mark 64 MiB, ceiling 96 MiB | mark 64 MiB, ceiling 96 MiB | The Worker's own allocator counts each Runtime's blocks; the engine's memory limit is off. At the mark the script is stopped with `ResourceLimitExceeded` `js_heap` and the Worker closes. At the ceiling, also by one request or by a block Windows refuses, the script is abandoned alone with `js_heap` and the Worker closes (§1); the allocator never returns NULL to the engine |
 | JS stack per script | 256 KiB | 256 KiB | Engine stack limit |
 | Engine time per script | 4 s; watch at 6 s | 4 s; watch at 6 s | CPU time of the script's thread: the engine interrupt stops it with `ResourceLimitExceeded` `js_time`; the watch reports a script that no interrupt reaches |
 | Worker CPU time | 240 s user time per Worker | none | A per-process user time limit on the Worker-only Job; at half of it the Worker closes, at the limit the OS ends it (`cpu_time`). The `budget-cpu` test policy sets 2 s |

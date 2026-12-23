@@ -59,7 +59,7 @@ The engine-selection criteria are set in advance, and an engine that fails any o
 |---|---|
 | Engine-internal memory limit | The product bounds the engine's allocations: the Worker gives rquickjs its own allocator through the `Allocator` trait (`Runtime::new_with_alloc`) and leaves `set_memory_limit` off ([run-code §3](run-code.md#3-worker-js-surface-rquickjs)) |
 | Engine-internal time limit | Set through the engine interrupt. A loop iteration limit is not a time limit |
-| Deterministic refusal when a limit is exceeded | The run that exceeds a limit ends as `ResourceLimitExceeded`; at the heap ceiling the Worker reports it before it exits. Ending that run as `WorkerTerminated` or `timed_out` by relying on Job commit termination or the Host deadline is a failure |
+| Deterministic refusal when a limit is exceeded | The run that exceeds a limit ends as `ResourceLimitExceeded`; at the heap ceiling the Worker reports the run and does not exit for it while another script is left. Ending that run as `WorkerTerminated` or `timed_out` by relying on Job commit termination or the Host deadline is a failure |
 | License, MSRV | Permitted license, MSRV at or below the pinned toolchain |
 | Worker boundary | No sandbox, MXC or MCP dependency |
 | Maintenance | The repository is active |

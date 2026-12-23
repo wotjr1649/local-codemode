@@ -34,7 +34,7 @@ struct Script {
     inbox: Sender<Incoming>,
     cancel: Arc<AtomicBool>,
     thread: JoinHandle<()>,
-    /// The watch has reported `js_time` for a script that did not end.
+    /// The run is answered but its thread did not end: `js_time` by the watch, or parked at the heap ceiling.
     abandoned: bool,
 }
 
@@ -71,8 +71,8 @@ struct Scripts<'a, W> {
     notes: Sender<Note>,
 }
 
-/// Serves the runs after the first Start until the input closes or a script passes the heap ceiling. `watch` is the CPU
-/// time at which a script that did not end is reported.
+/// Serves the runs after the first Start until the input closes, or a script at the heap ceiling is the last one not
+/// abandoned. `watch` is the CPU time at which a script that did not end is reported.
 pub fn serve(
     mut reader: FrameReader<impl Read + Send + 'static>,
     out: &mut impl Write,
@@ -113,8 +113,9 @@ pub fn serve(
             },
             Ok(Note::Call(run, call_id, call)) => worker.call(&run, call_id, call)?,
             Ok(Note::Ceiling(run, asked)) => {
-                worker.ceiling(&run, asked)?;
-                return Ok(Served::Ceiling);
+                if !worker.ceiling(&run, asked)? {
+                    return Ok(Served::Ceiling);
+                }
             }
             Ok(Note::Ended(run, ran)) => worker.ended(&run, ran)?,
             Err(RecvTimeoutError::Timeout) => {}
@@ -249,7 +250,9 @@ impl<W: Write> Scripts<'_, W> {
         Ok(())
     }
 
-    fn ceiling(&mut self, run: &RunId, asked: usize) -> Result<(), WireError> {
+    /// Reports `js_heap` for a script parked in the allocator, with no `Closed`. False when no other script is left to
+    /// go on.
+    fn ceiling(&mut self, run: &RunId, asked: usize) -> Result<bool, WireError> {
         let observed = (asked as u64).min(Limit::MAX_OBSERVED);
         let error = ErrorBody {
             limit: Some(Limit {
@@ -262,9 +265,12 @@ impl<W: Write> Scripts<'_, W> {
                 "engine memory limit exceeded",
             )
         };
-        // A gate already closed leaves only the exit.
+        // A Cancel may have closed the gate; the script is parked all the same.
         let _ = self.put(run, Message::Error(error))?;
-        Ok(())
+        if let Some(script) = self.scripts.get_mut(run) {
+            script.abandoned = true;
+        }
+        Ok(self.scripts.values().any(|script| !script.abandoned))
     }
 
     /// The script's Result or Error, then `Closed`: its Runtime is closed by now.
@@ -659,22 +665,152 @@ mod tests {
         assert_eq!(host.close(), Ok(Served::Done));
     }
 
-    /// S8: one request over the ceiling sends `js_heap` for its run first; the Worker then ends, with no `Closed`.
+    /// A script that waits for one reply and returns its value.
+    const NEIGHBOUR: &str = "(await tools.call('m', 'e', {})).structuredContent";
+    const FORTY_ONE: &str = r#"{"content":[],"structuredContent":41}"#;
+
+    /// S5: one request over the ceiling sends `js_heap` for its run alone, with no `Closed`; a neighbour with a call
+    /// open goes on. The Worker ends at once only when no other script is left.
     #[test]
-    fn one_large_request_sends_js_heap_and_ends_the_worker() {
+    fn a_script_at_the_ceiling_ends_the_worker_only_when_it_is_the_last() {
+        const LARGE: &str = "try { new ArrayBuffer(1 << 30) } catch (e) {} 'caught'";
+        let heap = |(run, error): (RunId, Message), n: u32| {
+            assert_eq!(run, id(n));
+            let (code, kind, observed) = limit_of(&error);
+            assert_eq!(
+                (code, kind),
+                (ErrorCode::ResourceLimitExceeded, LimitKind::JsHeap)
+            );
+            assert!(observed >= 1 << 30);
+        };
         let mut host = Host::new();
-        host.start(1, "await tools.call('m', 'e', {})");
+        host.start(1, NEIGHBOUR);
         host.take(1);
-        host.start(2, "try { new ArrayBuffer(1 << 30) } catch (e) {} 'caught'");
-        let (run, error) = host.next();
-        assert_eq!(run, id(2));
-        let (code, kind, observed) = limit_of(&error);
-        assert_eq!(
-            (code, kind),
-            (ErrorCode::ResourceLimitExceeded, LimitKind::JsHeap)
-        );
-        assert!(observed >= 1 << 30);
+        host.start(2, LARGE);
+        heap(host.next(), 2);
+        host.reply(1, 0, FORTY_ONE);
+        assert_eq!(host.next(), (id(1), result("41")));
+        assert_eq!(host.next(), (id(1), closed(true)));
+        assert_eq!(host.close(), Ok(Served::Done));
+
+        let mut host = Host::new();
+        host.start(2, LARGE);
+        heap(host.next(), 2);
         assert_eq!(host.close(), Ok(Served::Ceiling));
+
+        // The last one not abandoned: the other is parked already when this one follows it.
+        let mut host = Host::new();
+        host.start(1, &format!("await tools.call('m', 'e', {{}}); {LARGE}"));
+        host.take(1);
+        host.start(2, LARGE);
+        heap(host.next(), 2);
+        host.reply(1, 0, FORTY_ONE);
+        heap(host.next(), 1);
+        assert_eq!(host.close(), Ok(Served::Ceiling));
+    }
+
+    /// S11: the reply that comes after the ceiling, to the parked script's own call, changes nothing.
+    #[test]
+    fn a_reply_to_a_script_at_the_ceiling_changes_nothing() {
+        let mut host = Host::new();
+        host.start(1, NEIGHBOUR);
+        host.take(1);
+        host.start(
+            2,
+            "tools.call('m', 'e', {}); await tools.wait(1); new ArrayBuffer(1 << 30)",
+        );
+        assert!(matches!(host.next(), (run, Message::ToolCall { .. }) if run == id(2)));
+        assert!(matches!(host.next(), (run, Message::Error(_)) if run == id(2)));
+        host.reply(2, 0, FORTY_ONE);
+        host.reply(1, 0, FORTY_ONE);
+        assert_eq!(host.next(), (id(1), result("41")));
+        assert_eq!(host.next(), (id(1), closed(true)));
+        assert_eq!(host.close(), Ok(Served::Done));
+    }
+
+    /// The ceiling behind a Cancel: nothing is sent, and the parked script still counts as gone.
+    #[test]
+    fn a_cancelled_script_at_the_ceiling_is_abandoned_without_a_frame() {
+        let mut out = Vec::new();
+        let mut worker = opened(&mut out);
+        for n in [1, 2] {
+            let script = Script {
+                inbox: mpsc::channel().0,
+                cancel: Arc::default(),
+                thread: thread::spawn(|| {}),
+                abandoned: false,
+            };
+            worker.scripts.insert(id(n), script);
+        }
+        let reason = CancelReason::User;
+        let cancel = host_frame(&id(1), 1, Message::Cancel { reason });
+        worker.runs.receive(&cancel[4..]).unwrap();
+        assert_eq!(worker.ceiling(&id(1), 1), Ok(true));
+        assert!(worker.scripts[&id(1)].abandoned);
+        worker.scripts.remove(&id(2));
+        assert_eq!(worker.ceiling(&id(1), 1), Ok(false));
+        assert!(out.is_empty());
+    }
+
+    /// S8: a shared array makes a text of 24 MiB from a small heap. Its length is checked before it is parsed, and the
+    /// neighbour goes on.
+    #[test]
+    fn a_text_over_the_frame_cap_is_refused_by_its_length() {
+        // One string shared by every element: `["x..","x..",...]`.
+        const WIDE: &str = "const b = Array(1024).fill('x'.repeat(24 << 10));";
+        const TEXT: u64 = 1024 * (24576 + 3) + 1;
+        let mut host = Host::new();
+        host.start(1, NEIGHBOUR);
+        host.take(1);
+        // The completion value: the run ends.
+        host.start(2, &format!("{WIDE} b"));
+        let (_, refused) = host.next();
+        let (_, kind, observed) = limit_of(&refused);
+        assert_eq!((kind, observed), (LimitKind::WorkerResultBytes, TEXT));
+        assert_eq!(host.next(), (id(2), closed(true)));
+        // The structured value and the content of tools.result: thrown, caught, and the run completes.
+        host.start(
+            3,
+            &format!(
+                "{WIDE} const f = (make) => {{ try {{ make() }} catch (e) \
+                 {{ return [e.code, e.limit, e.observed] }} }}; \
+                 [f(() => tools.result([], b)), f(() => tools.result(b))]"
+            ),
+        );
+        // `content` is measured before its blocks are checked.
+        let caught = format!(r#"["ResourceLimitExceeded","worker_result_bytes",{TEXT}]"#);
+        let both = format!("[{caught},{caught}]");
+        assert_eq!(host.next(), (id(3), result(&both)));
+        assert_eq!(host.next(), (id(3), closed(true)));
+        // Call arguments: refused at the call, so nothing is sent. Their text is `{"b":...}`, counted on top of the frame
+        // of the call before it.
+        host.start(
+            4,
+            &format!(
+                "{WIDE} const sent = tools.call('m', 'e', {{}}); try {{ await tools.call('m', 'e', {{b}}) }} \
+                 catch (e) {{ await sent; [e.limit, e.observed] }}"
+            ),
+        );
+        let (run_id, message) = host.next();
+        assert!(
+            run_id == id(4) && matches!(message, Message::ToolCall { .. }),
+            "{message:?}"
+        );
+        // Its bytes on the wire, the length header included.
+        let envelope = Envelope {
+            run_id,
+            seq: 0,
+            message,
+        };
+        let counted = 4 + encode(&envelope, Side::Worker).unwrap().len() as u64;
+        host.reply(4, 0, FORTY_ONE);
+        let refused = format!(r#"["argument_bytes",{}]"#, counted + TEXT + 6);
+        assert_eq!(host.next(), (id(4), result(&refused)));
+        assert_eq!(host.next(), (id(4), closed(true)));
+        host.reply(1, 0, FORTY_ONE);
+        assert_eq!(host.next(), (id(1), result("41")));
+        assert_eq!(host.next(), (id(1), closed(true)));
+        assert_eq!(host.close(), Ok(Served::Done));
     }
 
     /// S5, S8: a built-in that asks no interrupt. The watch reports `js_time` for that run alone while seven others go

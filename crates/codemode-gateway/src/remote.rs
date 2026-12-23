@@ -147,6 +147,8 @@ pub(crate) trait Report: Send + Sync {
     fn failed(&self, key: &str);
     /// A raw size cap ended the request.
     fn limit(&self, key: &str);
+    /// A size cap ended this one work request with `bytes` of its reply read; the link stays open.
+    fn refused(&self, key: &str, bytes: usize);
     fn close(&self, why: SynthClose);
     fn watch(&self) -> watch::Receiver<Option<SynthClose>>;
     /// Resolves when nobody waits for request `key` any more: its owner ended, was cancelled, tripped a limit or
@@ -184,6 +186,9 @@ impl Report for SynthState {
     }
     fn limit(&self, key: &str) {
         self.remote_limit(key);
+    }
+    fn refused(&self, key: &str, bytes: usize) {
+        self.remote_refused(key, bytes as u64);
     }
     fn close(&self, why: SynthClose) {
         SynthState::close(self, why);
@@ -548,8 +553,9 @@ enum Fail {
     Io,
     /// A framing, size or protocol violation: the binding closes.
     Violation,
-    /// A raw cap: the request ends as a limit and the binding closes.
-    Limit,
+    /// A size cap, with the bytes read: a work request ends alone as a refused reply, a start request closes the
+    /// binding.
+    Limit(usize),
     /// HTTP 404 to a request that carried a session ID (P4b S5): the request ends and the link may start again.
     SessionLoss,
 }
@@ -700,7 +706,12 @@ fn finish(report: &dyn Report, req: &Request, done: Result<Done, Fail>) -> bool 
             report.close(SynthClose::Transport);
             false
         }
-        Err(Fail::Limit) => {
+        Err(Fail::Limit(read)) if req.work() => {
+            // long-parallel-runs S3: the request has its own connection, so its cap is no reason to latch the binding.
+            report.refused(&req.key, read);
+            true
+        }
+        Err(Fail::Limit(_)) => {
             report.limit(&req.key);
             report.close(SynthClose::Transport);
             false
@@ -897,7 +908,7 @@ impl Exchange<'_> {
                     Ok(None) | Err(Fail::Io) => break,
                     Err(other) => return Err(other),
                 };
-                for event in sse.push(&piece)? {
+                for event in sse.push(&piece).map_err(|()| Fail::Limit(wire.total))? {
                     match kind(&event, &req.id) {
                         Kind::Notification => self.hand(event).await?,
                         Kind::Final => {
@@ -991,7 +1002,7 @@ impl Exchange<'_> {
                 Some("text/event-stream") => {
                     let mut sse = Sse::default();
                     while let Some(piece) = body.next(wire).await? {
-                        for event in sse.push(&piece)? {
+                        for event in sse.push(&piece).map_err(|()| Fail::Limit(wire.total))? {
                             match kind(&event, &req.id) {
                                 Kind::Notification => self.hand(event).await?,
                                 Kind::Final => return reply(event).await,
@@ -1102,7 +1113,7 @@ impl<S: AsyncRead + Unpin> Wire<S> {
         }
         self.total += n;
         if self.total > RAW_CAP {
-            return Err(Fail::Limit);
+            return Err(Fail::Limit(self.total));
         }
         self.buf.extend_from_slice(&chunk[..n]);
         Ok(())
@@ -1113,12 +1124,12 @@ impl<S: AsyncRead + Unpin> Wire<S> {
         loop {
             if let Some(i) = self.buf.windows(4).position(|w| w == b"\r\n\r\n") {
                 if i + 4 > HEAD_CAP {
-                    return Err(Fail::Limit);
+                    return Err(Fail::Limit(self.total));
                 }
                 return Ok(self.buf.drain(..i + 4).collect());
             }
             if self.buf.len() >= HEAD_CAP {
-                return Err(Fail::Limit);
+                return Err(Fail::Limit(self.total));
             }
             self.fill().await?;
         }
@@ -1321,12 +1332,12 @@ impl Body {
         cap: usize,
     ) -> Result<Vec<u8>, Fail> {
         if matches!(self.framing, Framing::Length(n) if n > cap as u64) {
-            return Err(Fail::Limit);
+            return Err(Fail::Limit(wire.total));
         }
         let mut all = Vec::new();
         while let Some(piece) = self.next(wire).await? {
             if all.len() + piece.len() > cap {
-                return Err(Fail::Limit);
+                return Err(Fail::Limit(wire.total));
             }
             all.extend_from_slice(&piece);
         }
@@ -1372,7 +1383,8 @@ impl Sse {
         }
     }
 
-    fn push(&mut self, bytes: &[u8]) -> Result<Vec<Vec<u8>>, Fail> {
+    /// Err: a field line or an event over its cap.
+    fn push(&mut self, bytes: &[u8]) -> Result<Vec<Vec<u8>>, ()> {
         let mut events = Vec::new();
         for &b in bytes {
             if b == b'\n' && self.after_cr {
@@ -1384,7 +1396,7 @@ impl Sse {
                 self.line.push(b);
                 // Room for the field name and one space; the event's own data is capped below.
                 if self.line.len() > LINE_CAP + 6 {
-                    return Err(Fail::Limit);
+                    return Err(());
                 }
                 continue;
             }
@@ -1420,7 +1432,7 @@ impl Sse {
                 self.data
                     .extend_from_slice(value.strip_prefix(b" ").unwrap_or(value));
                 if self.data.len() > LINE_CAP {
-                    return Err(Fail::Limit);
+                    return Err(());
                 }
             }
         }
@@ -1766,6 +1778,9 @@ pub(crate) mod testing {
         }
         fn limit(&self, key: &str) {
             self.push(format!("limit {key}"));
+        }
+        fn refused(&self, key: &str, _bytes: usize) {
+            self.push(format!("refused {key}"));
         }
         fn close(&self, why: SynthClose) {
             if self
@@ -2539,17 +2554,19 @@ mod tests {
         // JSON body: LINE_CAP passes, one more byte is a limit.
         for (extra, passes) in [(0, true), (1, false)] {
             let body = padded_reply(1, LINE_CAP + extra);
-            let mut rig = rig(vec![Script::Reply(json_reply(&body))]);
+            let mut rig = rig(vec![
+                Script::Reply(json_reply(&body)),
+                Script::Reply(json_reply(&result(2))),
+            ]);
             rig.send(&list(1)).await;
             if passes {
                 assert_eq!(rig.line().await.map(|l| l.len()), Some(LINE_CAP + 1));
                 assert_eq!(rig.rec.events(), ["started 1"]);
             } else {
                 assert_eq!(rig.line().await, None);
-                assert_eq!(
-                    rig.rec.events(),
-                    ["started 1", "limit 1", "close Transport"]
-                );
+                assert_eq!(rig.rec.events(), ["started 1", "refused 1"]);
+                rig.send(&list(2)).await;
+                assert_eq!(rig.line().await, Some(format!("{}\n", result(2))));
             }
         }
         // One SSE event: its data is capped the same way.
@@ -2561,10 +2578,7 @@ mod tests {
                 assert_eq!(rig.line().await.map(|l| l.len()), Some(LINE_CAP + 1));
             } else {
                 assert_eq!(rig.line().await, None);
-                assert_eq!(
-                    rig.rec.events(),
-                    ["started 1", "limit 1", "close Transport"]
-                );
+                assert_eq!(rig.rec.events(), ["started 1", "refused 1"]);
             }
         }
         // Head: exactly 16 KiB passes, one more byte is a limit.
@@ -2593,10 +2607,7 @@ mod tests {
                 assert!(rig.line().await.is_some(), "head at its cap");
             } else {
                 assert_eq!(rig.line().await, None);
-                assert_eq!(
-                    rig.rec.events(),
-                    ["started 1", "limit 1", "close Transport"]
-                );
+                assert_eq!(rig.rec.events(), ["started 1", "refused 1"]);
             }
         }
         // Error body: 64 KiB passes, one more byte is a limit.
@@ -2620,10 +2631,7 @@ mod tests {
                 assert!(rig.line().await.is_some(), "error body at its cap");
             } else {
                 assert_eq!(rig.line().await, None);
-                assert_eq!(
-                    rig.rec.events(),
-                    ["started 1", "limit 1", "close Transport"]
-                );
+                assert_eq!(rig.rec.events(), ["started 1", "refused 1"]);
             }
         }
     }
@@ -2648,10 +2656,7 @@ mod tests {
             lines > 10 && lines < 24,
             "read until the total cap: {lines}"
         );
-        assert_eq!(
-            rig.rec.events(),
-            ["started 1", "limit 1", "close Transport"]
-        );
+        assert_eq!(rig.rec.events(), ["started 1", "refused 1"]);
     }
 
     // ---- the registered peer (p4-server-registry S6, S11 D4, D5) ----
@@ -3300,11 +3305,7 @@ mod tests {
             let mut rig = rig(vec![Script::Reply(reply)]);
             rig.send(&list(1)).await;
             assert_eq!(rig.line().await, None, "{name}: nothing reaches the guard");
-            assert_eq!(
-                rig.rec.events(),
-                ["started 1", "limit 1", "close Transport"],
-                "{name}"
-            );
+            assert_eq!(rig.rec.events(), ["started 1", "refused 1"], "{name}");
         }
     }
 
@@ -3624,6 +3625,25 @@ mod tests {
         assert!(get_bytes(&ep, Era::V20250618, Some(&sid), &long).is_none());
     }
 
+    /// A start request over a cap still ends the link: there is no binding to keep (long-parallel-runs S3).
+    #[tokio::test(start_paused = true)]
+    async fn a_start_request_over_a_cap_still_latches() {
+        let body = padded_reply(1, LINE_CAP + 1);
+        let mut rig = rig(vec![Script::Reply(json_reply(&body))]);
+        rig.send(&discover(1)).await;
+        assert_eq!(rig.line().await, None);
+        assert_eq!(
+            rig.rec.events(),
+            ["started 1", "limit 1", "close Transport"]
+        );
+
+        let body = padded_reply(2, LINE_CAP + 1);
+        let mut rig = legacy_rig(vec![Script::Reply(json_reply(&body))]).await;
+        rig.send(&initialize(2)).await;
+        assert_eq!(rig.line().await, None);
+        assert_eq!(rig.rec.events().last().unwrap(), "close Transport");
+    }
+
     /// RAW_CAP counts the POST and every resume GET together: it is not reset when the connection changes.
     #[tokio::test(start_paused = true)]
     async fn the_raw_cap_runs_across_resume_connections() {
@@ -3645,9 +3665,8 @@ mod tests {
         rig.send(&call(5)).await;
         assert_eq!(rig.line().await, None);
         let events = rig.rec.events();
-        assert!(events.contains(&"limit 5".to_owned()), "{events:?}");
         assert!(events.contains(&"resume 5".to_owned()), "{events:?}");
-        assert_eq!(events.last().unwrap(), "close Transport");
+        assert_eq!(events.last().unwrap(), "refused 5", "{events:?}");
         assert!(
             rig.dials() < 8,
             "the cap ended it before the sixth connection"
