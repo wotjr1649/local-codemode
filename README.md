@@ -92,7 +92,7 @@ status.structuredContent
 - **Time:** `timeout_seconds` is 1 to 3600, default 120, and includes the time tools take. The script's own computing is limited to 4 s of CPU time; waiting does not count.
 - **Limits of one run:** 64 KiB of code, 128 tool calls with at most 8 at once (a ninth waits), 1 MiB of tool results in total, a 1 MiB result, about 64 MiB of JavaScript memory. A server reply over 1 MiB fails only its own call, and the server stays usable; the call may have run, so ask for less (filter, page or limit).
 - If a required Windows capability is missing, the run is refused with `MissingCapability` and no Worker is created.
-- No token, round-trip or latency gain is claimed: nothing about model-written code is measured yet.
+- Latency, CPU time and memory were measured once without a model ([Measured cost without a model](#measured-cost-without-a-model)); nothing about model-written code is measured yet, so no gain in tokens, round trips, latency or task success is claimed.
 
 ## Parallel runs and shared Workers
 
@@ -110,6 +110,38 @@ Sharing a Worker has a price:
 **Servers with shared state.** Calls to one server run in parallel. If a server has one browser page, one REPL or one open transaction, set `"parallel": false` in its entry: it then gets one call at a time, across all scripts. The waiting counts toward each script's time.
 
 **Memory.** The Workers of one session are limited to about 8 GiB together (1 GiB each). That is a limit, not the expected use. The Gateway needs memory on top; its computed worst case is about 620 MiB. Measured once on one Windows 11 PC that was also running other work: with 64 light scripts running at the same time in 8 Workers, the Gateway and all its processes held about 90 MiB of private memory together, and all 64 had answered about 6 s after the first request, starts included. Scripts that hold much data use more.
+
+### Measured cost without a model
+
+Measured once on 2026-12-23 on one Windows 11 PC, with no Host and no model. A fixed script called each release's Gateway (mode G, a disposable install) over stdio MCP. Both releases were measured in one run, taking turns in a shuffled order. The server was the project's synthetic MCP server (local, small fixed data, no authentication), answering at once or after 500 ms. Each cell ran 30 times after one untimed warm-up, and the table gives medians (nearest rank). v0.4.0 used `timeout_seconds` 20, the run limit of v0.3.1. "Added" means a `run_code` call minus the same calls made directly in the same iteration. CPU time comes from Windows Job accounting of the servers and product processes. It counts in clock ticks of about 15.6 ms, so small values are approximate. Memory is the private memory of `codemode-gateway.exe`, `codemode.exe` and `codemode-worker.exe` added up at the same moment. It was sampled every 200 ms, so it is a lower bound (1 MB = 10^6 bytes). No run failed and no run lock was left.
+
+| Median of 30 | v0.3.1 | v0.4.0 |
+|---|---|---|
+| Added time per run: 1 / 4 / 16 calls without delay | 768 / 782 / 798 ms | 1.8 / 3.1 / 6.6 ms |
+| Added time per run: 16 calls of 500 ms, one by one | 798 ms | 33 ms |
+| 16 calls of 500 ms in one script: one by one / all at once | 8.99 s / no parallel calls | 8.21 s / 1.03 s |
+| First run of a new session (95th percentile) | 800 ms (1027 ms) | 730 ms (995 ms) |
+| Added CPU time per run (mean) | about 1.3 s | about 2 to 21 ms |
+| CPU time of the first run of a new session (mean) | about 1.3 s | about 1.3 s |
+| Memory, highest at one moment: first run / later runs | 17.6 / 25.4 MB | 15.3 / 12.7 MB |
+| Memory, time average: later runs / 10 s idle after them | 12.6 / 2.7 MB | 12.5 / 12.4 MB |
+
+In v0.4.0 the later runs of a session reuse its Worker. Each script still gets a new JavaScript runtime. The first-run cost comes back with every new Worker, which starts:
+- in a new session;
+- after 10 minutes without a run;
+- 60 minutes after the Worker started;
+- when the Worker has used half of its 240 s of CPU time;
+- when the Worker ends itself, 7,260 s after its start;
+- when a crash or a script's memory limit closes the Worker;
+- when more than 8 scripts run at once.
+
+While a Worker lives, it holds about 12 MB even when idle, against about 3 MB for v0.3.1. These numbers leave out:
+- the end of a v0.4.0 Worker and its cleanup check (`cleanup: deferred`), which come after the timed spans;
+- Host and model time;
+- real servers;
+- work that Windows services do for a Worker.
+
+These are measurements under these conditions, not a verdict or a promise.
 
 ## Operator requirements and current limits
 
