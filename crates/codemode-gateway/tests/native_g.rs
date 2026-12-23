@@ -425,7 +425,7 @@ fn snapshot(install: &Install, label: &str) -> Option<Value> {
 /// ran to its end (STATUS_NO_MORE_ENTRIES). Anything else is unproven.
 fn complete(s: &Value) -> bool {
     let arrays = [
-        "mappings", "storage", "packages", "acno", "acl", "runs", "procs",
+        "mappings", "storage", "packages", "families", "acno", "acl", "runs", "procs",
     ];
     s.get("at").is_some()
         && arrays
@@ -443,9 +443,35 @@ struct LeftOut {
     other_app: usize,
 }
 
+/// Whether an entry of `group` in the snapshot `s` is an installed app's (conformance section 3): its name is a family
+/// that `s` lists, and the SID that goes with it (the mapping itself, or every mapping of that moniker) is the one the
+/// snapshot derived from the name.
+fn app_entry(s: &Value, group: &str, entry: &Value) -> bool {
+    let is_mapping = group == "mappings";
+    let Some(name) = (if is_mapping { &entry["moniker"] } else { entry }).as_str() else {
+        return false;
+    };
+    let same = |v: &Value, want: &str| v.as_str().is_some_and(|x| x.eq_ignore_ascii_case(want));
+    let family = |f: &&Value| same(&f["name"], name);
+    let Some(sid) = s["families"]
+        .as_array()
+        .and_then(|all| all.iter().find(family)?["sid"].as_str())
+    else {
+        return false;
+    };
+    if is_mapping {
+        return same(&entry["sid"], sid);
+    }
+    s["mappings"].as_array().is_some_and(|all| {
+        all.iter()
+            .filter(|m| same(&m["moniker"], name))
+            .all(|m| same(&m["sid"], sid))
+    })
+}
+
 /// The named-object group of two complete snapshots: what is left out, or None when an addition counts. A removed
-/// entry, an added one of an app that `before` already registers, and an added one that is gone in the snapshot `later`
-/// takes are no residue; without a complete `later` an addition counts.
+/// entry, an added one of an app that `before` already registers or `after` lists as installed, and an added one that is
+/// gone in the snapshot `later` takes are no residue; without a complete `later` an addition counts.
 fn named_objects(
     before: &Value,
     after: &Value,
@@ -454,9 +480,11 @@ fn named_objects(
     let names = |s: &Value| serde_json::from_value::<BTreeSet<String>>(s["acno"].clone()).ok();
     let (was, is) = (names(before)?, names(after)?);
     let registered = before["mappings"].as_array()?;
+    let installed = after["families"].as_array()?;
     let (other, own): (Vec<&String>, Vec<&String>) = is.difference(&was).partition(|name| {
         registered
             .iter()
+            .chain(installed)
             .filter_map(|m| m["sid"].as_str())
             .any(|sid| sid.eq_ignore_ascii_case(name))
     });
@@ -473,9 +501,10 @@ fn named_objects(
     })
 }
 
-/// Whether `after` equals `before` outside the time field and the named-object group, with `expected` the only new
+/// Whether `after` equals `before` outside the time field, the family list, the named-object group and the entries of
+/// installed apps ([`app_entry`]: added ones judged by `after`, removed ones by `before`), with `expected` the only new
 /// `runs` entries (each named and present); any other change, an addition [`named_objects`] counts, or an incomplete
-/// snapshot is residue. What the named-object group leaves out is printed.
+/// snapshot is residue. What is left out is printed.
 fn clean(
     before: &Value,
     after: &Value,
@@ -491,21 +520,39 @@ fn clean(
         let o = v.as_object_mut()?;
         o.remove("at");
         o.remove("acno");
+        o.remove("families");
         serde_json::from_value(o.remove("runs")?).ok()
     };
     let (Some(rb), Some(ra)) = (names(&mut b), names(&mut a)) else {
         return false;
     };
     let added: BTreeSet<String> = ra.difference(&rb).cloned().collect();
+    let mut apps = 0;
+    for group in ["mappings", "storage", "packages"] {
+        let (Some(was), Some(is)) = (before[group].as_array(), after[group].as_array()) else {
+            return false;
+        };
+        let keep = |s: &Value, entries: &[Value], others: &[Value]| -> Vec<Value> {
+            entries
+                .iter()
+                .filter(|e| others.contains(e) || !app_entry(s, group, e))
+                .cloned()
+                .collect()
+        };
+        let (kept_was, kept_is) = (keep(before, was, is), keep(after, is, was));
+        apps += was.len() - kept_was.len() + is.len() - kept_is.len();
+        b[group] = Value::Array(kept_was);
+        a[group] = Value::Array(kept_is);
+    }
     if a != b || !rb.is_subset(&ra) || added != expected.iter().cloned().collect() {
         return false;
     }
     let Some(left) = named_objects(before, after, later) else {
         return false;
     };
-    if left != LeftOut::default() {
+    if left != LeftOut::default() || apps != 0 {
         eprintln!(
-            "residue check, named objects left out (conformance section 3): removed={} gone_after_10s={} other_app={}",
+            "residue check, left out (conformance section 3): named objects removed={} gone_after_10s={} other_app={}; mappings/storage/packages other_app={apps}",
             left.removed, left.gone_later, left.other_app
         );
     }
@@ -1786,7 +1833,7 @@ fn holds_only_deny_list(dir: &Path) -> bool {
 /// A complete synthetic snapshot in the form of residue-snapshot.ps1.
 #[cfg(test)]
 fn synthetic_snapshot() -> Value {
-    json!({"at": "t", "mappings": [], "storage": [], "packages": ["p"], "acno": ["a"],
+    json!({"at": "t", "mappings": [], "storage": [], "packages": ["p"], "families": [], "acno": ["a"],
         "acno_last_status": "0x8000001A", "acl": [{"path": ".", "sddl": "D:"}], "runs": ["r"],
         "procs": [], "read_errors": 0})
 }
@@ -1796,8 +1843,9 @@ fn synthetic_snapshot() -> Value {
 fn incomplete_snapshots_are_never_clean() {
     let good = synthetic_snapshot();
     assert!(clean(&good, &good, &[], || None));
-    let incomplete: [fn(&mut Value); 5] = [
+    let incomplete: [fn(&mut Value); 6] = [
         |s| s["read_errors"] = json!(1),
+        |s| drop(s.as_object_mut().unwrap().remove("families")),
         |s| drop(s.as_object_mut().unwrap().remove("runs")),
         |s| drop(s.as_object_mut().unwrap().remove("procs")),
         |s| s["acno"] = Value::Null,
@@ -1857,6 +1905,129 @@ fn named_objects_leave_out_only_what_section_3_names() {
         !clean(&before, &mixed, &[], || Some(with(json!(["a", "stays"])))),
         "one of ours stays beside the left-out ones"
     );
+}
+
+/// An installed app's entries are no residue; anything that is not proven to be one stays residue.
+#[test]
+fn only_an_installed_apps_entries_are_left_out() {
+    // Synthetic SIDs: APP stands for the one derived from the family name.
+    const APP: &str = "S-APP";
+    const NAME: &str = "Contoso.App_0123456789abc";
+    fn push(s: &mut Value, group: &str, entry: Value) {
+        s[group].as_array_mut().unwrap().push(entry);
+    }
+    fn add(s: &mut Value, sid: &str, moniker: &str) {
+        push(s, "mappings", json!({"sid": sid, "moniker": moniker}));
+        push(s, "storage", json!(moniker));
+        push(s, "packages", json!(moniker));
+    }
+    let bare = synthetic_snapshot();
+    let edit = |from: &Value, change: &dyn Fn(&mut Value)| {
+        let mut s = from.clone();
+        change(&mut s);
+        s
+    };
+    let listed = edit(&bare, &|s| {
+        push(s, "families", json!({"name": NAME, "sid": APP}))
+    });
+    let installed = edit(&listed, &|s| add(s, APP, NAME));
+    let no_second =
+        || -> Option<Value> { panic!("no second snapshot without an addition of ours") };
+
+    assert!(clean(&bare, &installed, &[], no_second), "installed");
+    assert!(clean(&installed, &bare, &[], no_second), "removed");
+    let other_case = edit(&listed, &|s| {
+        add(s, &APP.to_lowercase(), &NAME.to_uppercase())
+    });
+    assert!(clean(&bare, &other_case, &[], no_second), "another case");
+    let unmapped = edit(&listed, &|s| push(s, "packages", json!(NAME)));
+    assert!(clean(&bare, &unmapped, &[], no_second), "no mapping");
+    assert!(clean(&bare, &listed, &[], no_second), "the list alone");
+    let object = edit(&installed, &|s| push(s, "acno", json!(APP)));
+    assert!(clean(&bare, &object, &[], no_second), "its named object");
+    let by_sid = edit(&listed, &|s| push(s, "acno", json!(APP)));
+    assert!(clean(&bare, &by_sid, &[], no_second), "by the SID alone");
+
+    // Each of these stays residue, added and removed alike.
+    let foreign = edit(&listed, &|s| {
+        push(s, "mappings", json!({"sid": "S-OTHER", "moniker": NAME}))
+    });
+    let two = edit(&listed, &|s| {
+        push(s, "mappings", json!({"sid": APP, "moniker": NAME}));
+        push(s, "mappings", json!({"sid": "S-OTHER", "moniker": NAME}));
+    });
+    let residue = [
+        (
+            "a mapping of an installed name with another SID",
+            &listed,
+            foreign.clone(),
+        ),
+        (
+            "an unknown moniker",
+            &listed,
+            edit(&listed, &|s| add(s, "S-RUN", "run")),
+        ),
+        (
+            "no moniker",
+            &listed,
+            edit(&listed, &|s| {
+                push(s, "mappings", json!({"sid": "S-RUN", "moniker": null}))
+            }),
+        ),
+        (
+            "our own beside an app",
+            &bare,
+            edit(&installed, &|s| add(s, "S-RUN", "run")),
+        ),
+        (
+            "an installed name with another SID",
+            &listed,
+            edit(&listed, &|s| add(s, "S-OTHER", NAME)),
+        ),
+        (
+            "storage beside another SID",
+            &foreign,
+            edit(&foreign, &|s| push(s, "storage", json!(NAME))),
+        ),
+        (
+            "a package beside another SID",
+            &foreign,
+            edit(&foreign, &|s| push(s, "packages", json!(NAME))),
+        ),
+        (
+            "one of two mappings has another SID",
+            &two,
+            edit(&two, &|s| push(s, "storage", json!(NAME))),
+        ),
+        (
+            "a run directory named as a family",
+            &listed,
+            edit(&listed, &|s| push(s, "runs", json!(NAME))),
+        ),
+    ];
+    for (why, from, to) in &residue {
+        assert!(!clean(from, to, &[], || None), "{why}, added");
+        assert!(!clean(to, from, &[], || None), "{why}, removed");
+    }
+    // An addition is judged by the list of `after`, a removal by that of `before`.
+    let unlisted = edit(&bare, &|s| add(s, APP, NAME));
+    assert!(
+        !clean(&listed, &unlisted, &[], || None),
+        "listed before only"
+    );
+    assert!(
+        !clean(&unlisted, &listed, &[], || None),
+        "listed after only"
+    );
+    let late = edit(&bare, &|s| push(s, "acno", json!(APP)));
+    assert!(
+        !clean(&listed, &late, &[], || Some(late.clone())),
+        "a named object, listed before only"
+    );
+    // Our own named object stays residue beside an app's.
+    let both = edit(&object, &|s| push(s, "acno", json!("S-RUN")));
+    let stays = edit(&listed, &|s| push(s, "acno", json!("S-RUN")));
+    assert_eq!(named_objects(&bare, &both, || Some(stays.clone())), None);
 }
 
 /// Every other group stays exactly equal, an addition and a removal alike.
