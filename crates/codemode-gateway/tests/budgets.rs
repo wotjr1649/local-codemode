@@ -209,19 +209,39 @@ async fn receive_cap_and_metadata_changed() {
     synth.remove().await;
 }
 
-#[tokio::test]
+/// The peer sends the notifications 100 ms after its reply, on the paused clock: it advances only when every task is
+/// idle, so the call is closed first on any machine and each notification falls outside a request.
+#[tokio::test(start_paused = true)]
 async fn outside_request_window_thirty_two_and_thirty_three() {
-    let synth = Synth::new("budgets-outside");
     for (count, closes) in [(32, false), (33, true)] {
+        let peer = scripted_delayed(move |m| {
+            if m.get("id").is_none() {
+                return vec![];
+            }
+            if m["method"] == "tools/list" {
+                let tool = |name: &str| json!({"name": name, "inputSchema": {"type": "object"}});
+                let tools = json!([tool("notify-after"), tool("echo")]);
+                return vec![(Duration::ZERO, tools_reply(m, &tools))];
+            }
+            let echo = json!({"content": [], "structuredContent": m["params"]["arguments"]});
+            let mut out = vec![(Duration::ZERO, reply(m, echo))];
+            if m["params"]["name"] == "notify-after" {
+                let log = json!({"jsonrpc": "2.0", "method": "notifications/message",
+                    "params": {"level": "info", "data": "log"}})
+                .to_string();
+                let after = |i| Duration::from_millis(if i == 0 { 100 } else { 0 });
+                out.extend((0..count).map(|i| (after(i), log.clone())));
+            }
+            out
+        });
         let mut h = session(
             Mode::H,
             Rev::Modern,
-            synth.registration(&["notify-after", "echo"]),
-            synth.launch(),
+            registration(&["notify-after", "echo"]),
+            peer,
         )
         .await;
-        // synth starts with the session, so the notifications after the first request fall in the connection's first
-        // window.
+        // The notifications fall in the connection's first window.
         let r = h.call("synth__notify-after", json!({"count": count})).await;
         assert_eq!(r["result"]["structuredContent"], json!({"count": count}));
         if closes {
@@ -243,7 +263,6 @@ async fn outside_request_window_thirty_two_and_thirty_three() {
         assert_eq!(h.starts(), 1, "never restarted");
         h.close().await;
     }
-    synth.remove().await;
 }
 
 fn echo_peer() -> codemode_gateway::downstream::Launch {
