@@ -4,6 +4,9 @@ Parses one recorded run of docs/changes/perf-effect-proof (spec S6, S7, S3 post-
 
   parse.ps1 -HostName claude -Transcript <session .jsonl> [-Run <run dir>] -Arm <arm> -Task <id> -Scale <n>
   parse.ps1 -HostName codex  -Run <run dir>                               -Arm <arm> -Task <id> -Scale <n>
+  parse.ps1 -Summary <dir of run dirs> [-Order <order.json>]
+                             (S9 over every row.json below the directory: with -Order the verdicts of the main rows,
+                             without it the cells of the pilot rows)
   parse.ps1 -SelfTest        (checks the fixtures under fixtures/)
 #>
 param(
@@ -11,6 +14,7 @@ param(
     [string]$Transcript, [string]$Run,
     [ValidateSet('O', 'Native', 'G', 'H')][string]$Arm,
     [string]$Task, [int]$Scale = 8,
+    [string]$Summary, [string]$Order,
     [switch]$SelfTest
 )
 $ErrorActionPreference = 'Stop'
@@ -27,9 +31,12 @@ function Normalize([string]$s) {
 function Allowed([string]$name) {
     $m = [regex]::Match($name, '^mcp__(?:codemode__)?s([0-9]+)__')
     if ($m.Success -and [int]$m.Groups[1].Value -gt $Scale) { return $false }
+    # S3: ToolSearch only loads definitions, in every arm; Poll only returns the results of Native's code, and its
+    # helpers searchTools and describeTool only read definitions.
+    if ($name -eq 'ToolSearch') { return $true }
     switch ($Arm) {
         'O' { $name -match '^mcp__s[0-9]+__' }
-        'Native' { $name -match '^mcp__s[0-9]+__' -or $name -eq 'REPL' }
+        'Native' { $name -match '^mcp__s[0-9]+__' -or $name -in 'REPL', 'Poll', 'searchTools', 'describeTool' }
         'G' { $name -match '^mcp__codemode__(search_tools|get_tool_definition|run_code)$' }
         'H' { $name -match '^mcp__codemode__' -or $name -eq 'REPL' }
     }
@@ -89,16 +96,29 @@ function Trace-Ok($def, $calls, [bool]$answerOk) {
 function Parse-Claude([string]$path) {
     $entries = Get-Content $path | Where-Object { $_.Trim() } | ForEach-Object { $_ | ConvertFrom-Json }
     $usage = [ordered]@{}; $calls = [System.Collections.Generic.List[object]]::new(); $byId = @{}
-    $answer = ''; $first = $null; $last = $null; $model = $null
+    $answer = ''; $first = $null; $last = $null; $model = $null; $apiError = $false
+    $sent = [System.Collections.Generic.List[object]]::new()
+    $models = [System.Collections.Generic.HashSet[string]]::new(); $versions = [System.Collections.Generic.HashSet[string]]::new()
     foreach ($e in $entries) {
+        # What one model request sent; a virtual entry has none.
+        if ($e.type -eq 'api-request') { $sent.Add([pscustomobject]@{ model = $e.params.model; effort = $e.params.output_config.effort }); continue }
         if ($e.type -notin 'user', 'assistant') { continue }
         $ts = [datetime]$e.timestamp
+        if ($e.version) { $null = $versions.Add("$($e.version)") }
         if ($e.type -eq 'user' -and -not $first) { $first = $ts }
         if ($e.type -eq 'assistant') {
-            $last = $ts
-            if ($e.message.model) { $model = $e.message.model }
-            # S7: one model message can span several entries with the same ID; its usage counts once, from the last entry.
-            if ($e.message.id -and $e.message.usage) { $usage[$e.message.id] = $e.message.usage }
+            # A call made inside code is a virtual entry pair with a synthetic model: audited below, but no model request.
+            if (-not $e.isVirtual) {
+                $last = $ts
+                # Claude Code writes an API or rate-limit error as an entry of its own, with a synthetic model. S8.4 asks
+                # whether such an error ended the run, so only the last entry decides.
+                $apiError = [bool]$e.isApiErrorMessage
+            }
+            if (-not $e.isVirtual -and -not $e.isApiErrorMessage) {
+                if ($e.message.model) { $model = $e.message.model; $null = $models.Add($model) }
+                # S7: one model message can span several entries with the same ID; its usage counts once, from the last entry.
+                if ($e.message.id -and $e.message.usage) { $usage[$e.message.id] = $e.message.usage }
+            }
             foreach ($c in @($e.message.content)) {
                 if ($c.type -eq 'text' -and $c.text) { $answer = $c.text }
                 if ($c.type -eq 'tool_use') { $call = New-Call $c.id $c.name $c.input $ts; $calls.Add($call); $byId[$c.id] = $call }
@@ -112,8 +132,10 @@ function Parse-Claude([string]$path) {
         }
     }
     $sum = { param($f) [long](($usage.Values | ForEach-Object { [long]$_.$f } | Measure-Object -Sum).Sum) }
+    $tokens = [ordered]@{ input = & $sum 'input_tokens'; output = & $sum 'output_tokens'; cacheRead = & $sum 'cache_read_input_tokens'; cacheCreation = & $sum 'cache_creation_input_tokens' }
+    $tokens.total = $tokens.input + $tokens.output + $tokens.cacheRead + $tokens.cacheCreation
     [ordered]@{
-        tokens = [ordered]@{ input = & $sum 'input_tokens'; output = & $sum 'output_tokens'; cacheRead = & $sum 'cache_read_input_tokens'; cacheCreation = & $sum 'cache_creation_input_tokens' }
+        tokens = $tokens; apiError = $apiError; models = @($models); versions = @($versions); sent = @($sent)
         requests = $usage.Count; items = $null; calls = $calls; answer = $answer; model = $model; extra = @()
         wallSeconds = $(if ($first -and $last) { ($last - $first).TotalSeconds })
     }
@@ -151,25 +173,97 @@ function Parse-Codex([string]$dir) {
             $c.result = (Text-Of $it.result.content) + "$($it.error.message)"
         }
     }
+    # Codex counts cached input inside input.
+    $tokens.total = $tokens.input + $tokens.output
     [ordered]@{ tokens = $tokens; requests = $null; items = $itemIds.Count; codeItems = $codeItems; calls = $calls; answer = $answer; model = $null; extra = $extra; wallSeconds = $null }
 }
 
+# S7: the four groups. The wrapper is known by its process ID, as the Host may start another pwsh.
+function Group-Of([int]$processId, [string]$image, [int]$wrapperPid) {
+    if ($processId -eq $wrapperPid -or $image -eq 'tether.exe') { 'harness' }
+    elseif ($image -eq 'codemode-synth-server.exe') { 'synth' }
+    elseif ($image -in 'codemode-gateway.exe', 'codemode.exe', 'codemode-worker.exe') { 'product' }
+    else { 'host' }
+}
+
+function Sum-Of($rows, [string]$name) { [double](($rows | ForEach-Object { [double]$_.$name } | Measure-Object -Sum).Sum) }
+function Max-Of($rows, [string]$name) { [double](($rows | ForEach-Object { [double]$_.$name } | Measure-Object -Maximum).Maximum) }
+
+# CPU time and memory of one run (S7), from three files of the run directory:
+#   job.json    wrapperPid, cpuMs (the Job's total at the end), harnessCpuMs, peakCommit (the Job's)
+#   prompt.json time, cpuMs and harnessCpuMs when the prompt was sent
+#   memory.csv  one row per process and sample, every 100 ms (the columns of run.ps1's Job sampler)
+# harnessCpuMs is all of the wrapper's and tether's CPU, as the Job counts it.
 function Resources([string]$dir, $calls) {
-    $csv = if ($dir) { Join-Path $dir 'memory.csv' }
-    if (-not $csv -or -not (Test-Path $csv)) { return @{ memory = 'not available' } }
-    $rows = @(Import-Csv $csv)
-    $firstCall = @($calls | Sort-Object start | Select-Object -First 1)
-    # One entry per process (PID and creation time); startup is creation to the run's first tool call.
-    $memory = @(foreach ($g in $rows | Group-Object pid, startTime) {
+    $files = if ($dir) { 'job.json', 'prompt.json', 'memory.csv' | ForEach-Object { Join-Path $dir $_ } }
+    if (-not $files -or @($files | Where-Object { -not (Test-Path $_) }).Count) { return 'not available' }
+    $job = Get-Content -Raw $files[0] | ConvertFrom-Json
+    $prompt = Get-Content -Raw $files[1] | ConvertFrom-Json
+    $sent = [datetimeoffset]$prompt.time
+    $rows = @(Import-Csv $files[2])
+    foreach ($row in $rows) {
+        $row | Add-Member -NotePropertyName group -NotePropertyValue (Group-Of $row.pid $row.image $job.wrapperPid)
+        $row | Add-Member -NotePropertyName before -NotePropertyValue ([datetimeoffset]$row.time -le $sent)
+    }
+    $firstCall = $calls | Sort-Object start | Select-Object -First 1
+
+    # One entry per process (PID and creation time). Its peaks are the last read ones, as they only rise.
+    $processes = @(foreach ($g in $rows | Group-Object pid, created) {
             $one = $g.Group[0]
+            $alive = @($g.Group | Where-Object alive -eq '1')
+            $server = $one.image -in 'codemode-gateway.exe', 'codemode-synth-server.exe'
             [ordered]@{
-                pid = [int]$one.pid; name = $one.name; startTime = $one.startTime
-                maxWorkingSet = ($g.Group | ForEach-Object { [long]$_.workingSet } | Measure-Object -Maximum).Maximum
-                maxPeakWorkingSet = ($g.Group | ForEach-Object { [long]$_.peakWorkingSet } | Measure-Object -Maximum).Maximum
-                startupSeconds = $(if ($one.name -in 'codemode-gateway', 'codemode-synth-server' -and $one.startTime -and $firstCall) { ($firstCall[0].start - [datetime]$one.startTime).TotalSeconds } else { 'not available' })
+                pid = [int]$one.pid; name = $one.image; group = $one.group
+                startupCpuMs = (Max-Of @($g.Group | Where-Object before) 'cpuMs'); cpuMs = (Max-Of $g.Group 'cpuMs')
+                peakCommit = (Max-Of $alive 'peakCommit'); peakWorkingSet = (Max-Of $alive 'peakWorkingSet')
+                startupSeconds = $(if ($server -and $firstCall) { [Math]::Round(($firstCall.start - [datetime]::FromFileTimeUtc([long]$one.created)).TotalSeconds, 3) } else { 'not available' })
             }
         })
-    @{ memory = $memory }
+
+    $samples = @($rows | Where-Object alive -eq '1' | Group-Object time | Sort-Object Name)
+    $atPrompt = $samples | Where-Object { $_.Group[0].before } | Select-Object -Last 1
+    $groups = [ordered]@{}
+    foreach ($name in 'host', 'synth', 'product', 'harness') {
+        $sums = @(foreach ($sample in $samples) {
+                $of = @($sample.Group | Where-Object group -eq $name)
+                @{ commit = (Sum-Of $of 'privateBytes'); workingSet = (Sum-Of $of 'workingSet') }
+            })
+        $idle = @($atPrompt.Group | Where-Object group -eq $name)
+        $group = [ordered]@{
+            peakCommit = (Max-Of $sums 'commit'); peakWorkingSet = (Max-Of $sums 'workingSet')
+            promptCommit = (Sum-Of $idle 'privateBytes'); promptWorkingSet = (Sum-Of $idle 'workingSet')
+        }
+        # The harness's CPU is left out of every comparison.
+        if ($name -ne 'harness') {
+            $members = @($processes | Where-Object { $_.group -eq $name })
+            $group.startupCpuMs = Sum-Of $members 'startupCpuMs'
+            $group.taskCpuMs = (Sum-Of $members 'cpuMs') - $group.startupCpuMs
+        }
+        $groups[$name] = $group
+    }
+
+    $startup = [double]$prompt.cpuMs - $prompt.harnessCpuMs
+    $task = ([double]$job.cpuMs - $prompt.cpuMs) - ($job.harnessCpuMs - $prompt.harnessCpuMs)
+    $seen = @($groups.host, $groups.synth, $groups.product)
+    [ordered]@{
+        tree = [ordered]@{ peakCommit = [double]$job.peakCommit; startupCpuMs = $startup; taskCpuMs = $task
+            # What no sampled process accounts for.
+            shortLivedStartupCpuMs = $startup - (Sum-Of $seen 'startupCpuMs'); shortLivedTaskCpuMs = $task - (Sum-Of $seen 'taskCpuMs') }
+        groups = $groups; processes = $processes
+    }
+}
+
+# S2, S8.4: a run ended by an API error has no result; one on another version or model is invalid.
+function Status-Of($parsed, $meta) {
+    if ($parsed.apiError) { return 'NOT_RUN' }
+    # A Host that records neither (Codex) gives nothing to compare.
+    if ($meta.model -and @($parsed.models | Where-Object { $_ -and $_ -ne $meta.model }).Count) { return 'invalid' }
+    $version = "$($meta.hostVersion)".Split(' ')[0]
+    if ($version -and @($parsed.versions | Where-Object { $_ -and $_ -ne $version }).Count) { return 'invalid' }
+    # S2: every request is checked by what it sent; a run without that record for each of them is not accepted.
+    if ($meta.effort -and ($parsed.sent.Count -lt [Math]::Max(1, $parsed.requests) -or
+            @($parsed.sent | Where-Object { $_.effort -ne $meta.effort -or $_.model -ne $meta.model }).Count)) { return 'invalid' }
+    'ok'
 }
 
 function Row {
@@ -180,19 +274,214 @@ function Row {
     $deviations = @(@($p.calls | Where-Object { -not (Allowed $_.name) } | ForEach-Object { "tool $($_.name)" }) + @($p.extra | Where-Object { $_ }))
     # Without run metadata the exit is unknown and the run cannot succeed.
     $exitOk = if ($meta) { $meta.exit -eq 0 -and -not $meta.stopped } else { 'unknown' }
+    $status = Status-Of $p $meta
     $answerOk = (Normalize $p.answer) -eq (Normalize $def.answer)
     $traceOk = Trace-Ok $def $p.calls $answerOk
     $counts = [ordered]@{}; foreach ($c in $p.calls) { $counts[$c.name] = 1 + [int]$counts[$c.name] }
-    $res = Resources $Run $p.calls
     [ordered]@{
         host = $HostName; arm = $Arm; task = $Task; scale = $Scale; model = $(if ($p.model) { $p.model } else { 'not recorded by the Host' })
-        success = ($exitOk -eq $true) -and $answerOk -and $traceOk -and $deviations.Count -eq 0
+        stage = $meta.stage; status = $status
+        success = ($status -eq 'ok') -and ($exitOk -eq $true) -and $answerOk -and $traceOk -and $deviations.Count -eq 0
         exitOk = $exitOk; answerOk = $answerOk; traceOk = $traceOk; deviations = $deviations
         tokens = $p.tokens; requests = $(if ($null -ne $p.requests) { $p.requests } else { 'not available' }); items = $(if ($null -ne $p.items) { $p.items } else { 'not available' })
         toolCalls = $counts
         toolLatencyMs = @($p.calls | Where-Object end | ForEach-Object { [math]::Round(($_.end - $_.start).TotalMilliseconds) })
-        codeItems = $p.codeItems; wallSeconds = $p.wallSeconds; processes = $res.memory
+        codeItems = $p.codeItems; wallSeconds = $p.wallSeconds; resources = (Resources $Run $p.calls)
     }
+}
+
+# S9's statistics. The Student quantile is computed here: ln Γ by Lanczos' series, the regularized incomplete beta
+# function by its continued fraction (Lentz), the quantile by bisection.
+function Log-Gamma([double]$x) {
+    $c = 76.18009172947146, -86.50532032941677, 24.01409824083091, -1.231739572450155, 0.1208650973866179e-2, -0.5395239384953e-5
+    $y = $x
+    $t = $x + 5.5
+    $t -= ($x + 0.5) * [Math]::Log($t)
+    $series = 1.000000000190015
+    foreach ($coefficient in $c) { $y += 1; $series += $coefficient / $y }
+    -$t + [Math]::Log(2.5066282746310005 * $series / $x)
+}
+
+function Beta-Fraction([double]$a, [double]$b, [double]$x) {
+    $tiny = 1e-300
+    $limit = { param($v) if ([Math]::Abs($v) -lt $tiny) { $tiny } else { $v } }
+    $c = 1.0
+    $d = 1.0 / (& $limit (1.0 - ($a + $b) * $x / ($a + 1.0)))
+    $h = $d
+    foreach ($m in 1..300) {
+        $even = $m * ($b - $m) * $x / (($a + 2 * $m - 1) * ($a + 2 * $m))
+        $odd = -($a + $m) * ($a + $b + $m) * $x / (($a + 2 * $m) * ($a + 2 * $m + 1))
+        foreach ($term in $even, $odd) {
+            $d = 1.0 / (& $limit (1.0 + $term * $d))
+            $c = & $limit (1.0 + $term / $c)
+            $h *= $d * $c
+        }
+        if ([Math]::Abs($d * $c - 1.0) -lt 1e-14) { break }
+    }
+    $h
+}
+
+function Incomplete-Beta([double]$a, [double]$b, [double]$x) {
+    if ($x -le 0) { return 0.0 }
+    if ($x -ge 1) { return 1.0 }
+    $front = [Math]::Exp((Log-Gamma ($a + $b)) - (Log-Gamma $a) - (Log-Gamma $b) + $a * [Math]::Log($x) + $b * [Math]::Log(1.0 - $x))
+    if ($x -lt ($a + 1.0) / ($a + $b + 2.0)) { $front * (Beta-Fraction $a $b $x) / $a }
+    else { 1.0 - $front * (Beta-Fraction $b $a (1.0 - $x)) / $b }
+}
+
+# The value below which a Student variable with $df degrees of freedom lies with probability $p (above one half).
+function Student-T([double]$p, [double]$df) {
+    $low = 0.0; $high = 1000.0
+    while ($high - $low -gt 1e-9) {
+        $t = ($low + $high) / 2
+        if (1.0 - 0.5 * (Incomplete-Beta ($df / 2) 0.5 ($df / ($df + $t * $t))) -lt $p) { $low = $t } else { $high = $t }
+    }
+    ($low + $high) / 2
+}
+
+# The ratio of two means and what its interval needs: v = s²/(n·m²) per cell and Welch's degrees of freedom.
+function Ratio-Of([double[]]$g, [double[]]$x) {
+    $sides = foreach ($values in $g, $x) {
+        $mean = ($values | Measure-Object -Average).Average
+        if ($mean -le 0) { return $null }
+        $squares = 0.0
+        foreach ($value in $values) { $squares += ($value - $mean) * ($value - $mean) }
+        @{ mean = $mean; n = $values.Length; v = $squares / ($values.Length - 1) / ($values.Length * $mean * $mean) }
+    }
+    $sum = $sides[0].v + $sides[1].v
+    $df = if ($sum) { $sum * $sum / ($sides[0].v * $sides[0].v / ($sides[0].n - 1) + $sides[1].v * $sides[1].v / ($sides[1].n - 1)) } else { $sides[0].n + $sides[1].n - 2 }
+    @{ g = $sides[0].mean; x = $sides[1].mean; ratio = $sides[0].mean / $sides[1].mean; se = [Math]::Sqrt($sum); df = $df }
+}
+
+# exp(ln R ± t·√(vG + vX)), two-sided.
+function Ratio-Interval($r, [double]$level) {
+    $half = (Student-T (1 - (1 - $level) / 2) $r.df) * $r.se
+    @(($r.ratio * [Math]::Exp(-$half)), ($r.ratio * [Math]::Exp($half)))
+}
+
+# Newcombe's interval of the difference of two proportions, from each one's Wilson interval.
+function Newcombe([int]$k1, [int]$n1, [int]$k2, [int]$n2, [double]$z) {
+    $p1 = $k1 / $n1; $p2 = $k2 / $n2
+    $one, $two = foreach ($cell in @(@($p1, $n1), @($p2, $n2))) {
+        $p, $n = $cell
+        $centre = ($p + $z * $z / (2 * $n)) / (1 + $z * $z / $n)
+        $half = $z * [Math]::Sqrt($p * (1 - $p) / $n + $z * $z / (4 * $n * $n)) / (1 + $z * $z / $n)
+        , @(($centre - $half), ($centre + $half))
+    }
+    $d = $p1 - $p2
+    @(($d - [Math]::Sqrt([Math]::Pow($p1 - $one[0], 2) + [Math]::Pow($two[1] - $p2, 2))),
+        ($d + [Math]::Sqrt([Math]::Pow($one[1] - $p1, 2) + [Math]::Pow($p2 - $two[0], 2))))
+}
+
+# A row's number at a dotted path for every run, or $null when one of them lacks it.
+function Values-Of([object[]]$rows, [string]$path) {
+    $values = foreach ($row in $rows) {
+        $value = $row
+        foreach ($name in $path.Split('.')) { $value = $value.$name }
+        if ($null -eq $value -or $value -is [string]) { return $null }
+        [double]$value
+    }
+    , [double[]]$values
+}
+
+function Round4([double]$value) { [Math]::Round($value, 4) }
+
+# A ratio with its 95% interval and no verdict.
+function Measured([object[]]$g, [object[]]$x, [string]$path) {
+    $a = Values-Of $g $path; $b = Values-Of $x $path
+    $r = if ($a.Length -gt 1 -and $b.Length -gt 1) { Ratio-Of $a $b }
+    if (-not $r) { return [ordered]@{ ratio = 'not available' } }
+    $low, $high = Ratio-Interval $r 0.95
+    [ordered]@{ first = (Round4 $r.g); second = (Round4 $r.x); ratio = (Round4 $r.ratio); low = (Round4 $low); high = (Round4 $high) }
+}
+
+# S9 over run rows. A recorded order gives n, and then the main rows are judged; without one the pilot rows give their
+# cells only, so that no verdict comes from the pilot and it is never pooled.
+function Summarize([object[]]$rows, [int]$n) {
+    $stage = if ($n) { 'main' } else { 'pilot' }
+    $all = @($rows | Where-Object stage -eq $stage)
+    $of = { param($arm, $task) @($all | Where-Object { $_.arm -eq $arm -and $_.task -eq $task -and $_.status -eq 'ok' }) }
+    # O runs 20 times per task, G and Native n times (S8.3); a short or overfull cell is judged in no comparison.
+    $whole = { param($arm, $task) @(& $of $arm $task).Count -eq $(if ($arm -eq 'O') { 20 } else { $n }) }
+    $tasks = 'T1', 'T3', 'T7'
+    $cells = foreach ($arm in 'O', 'G', 'Native') {
+        foreach ($task in $tasks) {
+            $runs = @(& $of $arm $task)
+            $mean = { param($path) $v = Values-Of $runs $path; if ($v.Length) { Round4 ($v | Measure-Object -Average).Average } else { 'not available' } }
+            [ordered]@{ arm = $arm; task = $task; runs = $runs.Count; excluded = @($all | Where-Object { $_.arm -eq $arm -and $_.task -eq $task -and $_.status -ne 'ok' }).Count
+                successes = @($runs | Where-Object success).Count; tokens = (& $mean 'tokens.total'); turns = (& $mean 'requests'); wallSeconds = (& $mean 'wallSeconds') }
+        }
+    }
+    # S8.2: the usage of every run of the stage, those without a result included.
+    $summary = [ordered]@{ stage = $stage; totalTokens = [long]($all | ForEach-Object { $_.tokens.total } | Measure-Object -Sum).Sum; cells = @($cells) }
+    if (-not $n) { return $summary }
+
+    $metrics = @('requests', 'wallSeconds', 'resources.tree.startupCpuMs', 'resources.tree.taskCpuMs', 'resources.tree.peakCommit'
+        foreach ($group in 'host', 'synth', 'product', 'harness') {
+            $names = @('peakCommit', 'peakWorkingSet', 'promptCommit', 'promptWorkingSet') + @(if ($group -ne 'harness') { 'startupCpuMs', 'taskCpuMs' })
+            foreach ($name in $names) { "resources.groups.$group.$name" }
+        })
+    $summary.comparisons = @(foreach ($against in 'O', 'Native') {
+            $g = @(foreach ($task in $tasks) { & $of 'G' $task }); $x = @(foreach ($task in $tasks) { & $of $against $task })
+            $ready = -not @($tasks | Where-Object { -not ((& $whole 'G' $_) -and (& $whole $against $_)) }).Count
+            $success = [ordered]@{ nonInferiority = 'NOT_RUN'; superiority = 'not tested' }
+            if ($ready) {
+                $kg = @($g | Where-Object success).Count; $kx = @($x | Where-Object success).Count
+                $low, $high = Newcombe $kg $g.Count $kx $x.Count 1.959964
+                $success.difference = Round4 ($kg / $g.Count - $kx / $x.Count); $success.low = Round4 $low; $success.high = Round4 $high
+                $success.nonInferiority = if ($low -gt -0.10) { 'supported' } elseif ($high -lt -0.10) { 'refuted' } else { 'undecided' }
+                if ($success.nonInferiority -eq 'supported') {
+                    $low, $high = Newcombe $kg $g.Count $kx $x.Count 2.7344
+                    $success.superiorityLow = Round4 $low; $success.superiorityHigh = Round4 $high
+                    $success.superiority = if ($low -gt 0) { 'supported' } else { 'not shown' }
+                }
+            }
+            $perTask = foreach ($task in $tasks) {
+                $a = @(& $of 'G' $task); $b = @(& $of $against $task)
+                $complete = (& $whole 'G' $task) -and (& $whole $against $task)
+                $entry = [ordered]@{ task = $task; nonInferiority = 'NOT_RUN'; superiority = 'not tested'; claim = 'NOT_RUN' }
+                if ($complete) {
+                    $low, $high = Newcombe @($a | Where-Object success).Count $a.Count @($b | Where-Object success).Count $b.Count 1.959964
+                    $entry.successDifference = [ordered]@{ difference = (Round4 (@($a | Where-Object success).Count / $a.Count - @($b | Where-Object success).Count / $b.Count)); low = (Round4 $low); high = (Round4 $high) }
+                    $ga = Values-Of $a 'tokens.total'; $xb = Values-Of $b 'tokens.total'
+                    $r = if ($ga -and $xb) { Ratio-Of $ga $xb }
+                    # A claim whose metric the source cannot give is undecided (S7).
+                    $entry.nonInferiority = 'undecided'
+                    if ($r) {
+                        $low, $high = Ratio-Interval $r 0.95
+                        $entry.ratio = Round4 $r.ratio; $entry.low = Round4 $low; $entry.high = Round4 $high
+                        $entry.nonInferiority = if ($high -le 1.10) { 'supported' } elseif ($low -gt 1.10) { 'refuted' } else { 'undecided' }
+                        if ($entry.nonInferiority -eq 'supported') {
+                            $low, $high = Ratio-Interval $r 0.99375
+                            $entry.superiorityLow = Round4 $low; $entry.superiorityHigh = Round4 $high
+                            $entry.superiority = if ($high -lt 1.00) { 'supported' } else { 'not shown' }
+                        }
+                    }
+                    if ($success.nonInferiority -ne 'NOT_RUN') {
+                        $both = $entry.nonInferiority, $success.nonInferiority
+                        $entry.claim = if ('refuted' -in $both) { 'refuted' } elseif ($both[0] -eq 'supported' -and $both[1] -eq 'supported') { 'supported' } else { 'undecided' }
+                    }
+                }
+                $entry
+            }
+            $measured = foreach ($task in $tasks) {
+                $complete = (& $whole 'G' $task) -and (& $whole $against $task)
+                foreach ($metric in $metrics) {
+                    $entry = [ordered]@{ task = $task; metric = $metric }
+                    $entry + $(if ($complete) { Measured (& $of 'G' $task) (& $of $against $task) $metric } else { [ordered]@{ ratio = 'not available' } })
+                }
+            }
+            [ordered]@{ against = $against; success = $success; tokens = @($perTask); measured = @($measured) }
+        })
+    # Host Code Mode's own effect on these tasks, O over Native, no verdict.
+    $summary.oToNative = @(foreach ($task in $tasks) {
+            $o = @(& $of 'O' $task); $native = @(& $of 'Native' $task)
+            if (-not ((& $whole 'O' $task) -and (& $whole 'Native' $task))) { [ordered]@{ task = $task; tokens = 'NOT_RUN' }; continue }
+            $passed = @($native | Where-Object success).Count
+            [ordered]@{ task = $task; tokens = (Measured $o $native 'tokens.total'); turns = (Measured $o $native 'requests')
+                success = $(if ($passed) { Round4 ((@($o | Where-Object success).Count / $o.Count) / ($passed / $native.Count)) } else { 'not available' }) }
+        })
+    $summary
 }
 
 if ($SelfTest) {
@@ -210,6 +499,31 @@ if ($SelfTest) {
         @{ host = 'claude'; transcript = "$fx\claude-o-t1.jsonl"; arm = 'O'; task = 'T1'; expect = { param($r) -not $r.success -and $r.exitOk -eq 'unknown' } }
         @{ host = 'codex'; run = "$fx\codex-o-timeout"; arm = 'O'; task = 'T3'; expect = { param($r) -not $r.success -and -not $r.exitOk } }
         @{ host = 'codex'; run = "$fx\codex-o-t3"; arm = 'O'; task = 'T3'; scale = 1; expect = { param($r) $r.success } }
+        @{ host = 'claude'; transcript = "$fx\claude-o-toolsearch.jsonl"; run = "$fx\claude-main"; arm = 'O'; task = 'T1'; expect = { param($r) $r.success -and $r.status -eq 'ok' -and $r.stage -eq 'main' -and $r.tokens.total -eq 11 -and $r.toolCalls.ToolSearch -eq 1 } }
+        # The virtual entries of code are audited calls, but no request, no turn and no other model.
+        @{ host = 'claude'; transcript = "$fx\claude-native-poll.jsonl"; run = "$fx\claude-main"; arm = 'Native'; task = 'T1'; expect = { param($r)
+                $r.success -and $r.status -eq 'ok' -and $r.deviations.Count -eq 0 -and $r.requests -eq 3 -and $r.tokens.total -eq 11 -and $r.model -eq 'model-x' -and
+                $r.toolCalls.searchTools -eq 1 -and $r.toolCalls.describeTool -eq 1 -and $r.toolCalls.mcp__s1__dataset -eq 1 } }
+        @{ host = 'claude'; transcript = "$fx\claude-native-poll.jsonl"; run = "$fx\claude-main"; arm = 'O'; task = 'T1'; expect = { param($r)
+                'tool Poll' -in $r.deviations -and 'tool searchTools' -in $r.deviations -and 'tool describeTool' -in $r.deviations } }
+        @{ host = 'claude'; transcript = "$fx\claude-o-toolsearch.jsonl"; run = "$fx\claude-other-model"; arm = 'O'; task = 'T1'; expect = { param($r) -not $r.success -and $r.status -eq 'invalid' } }
+        @{ host = 'claude'; transcript = "$fx\claude-o-toolsearch.jsonl"; run = "$fx\claude-other-version"; arm = 'O'; task = 'T1'; expect = { param($r) -not $r.success -and $r.status -eq 'invalid' } }
+        @{ host = 'claude'; transcript = "$fx\claude-o-toolsearch.jsonl"; run = "$fx\claude-other-effort"; arm = 'O'; task = 'T1'; expect = { param($r) -not $r.success -and $r.status -eq 'invalid' } }
+        # No api-request entry, so neither effort nor model is known.
+        @{ host = 'claude'; transcript = "$fx\claude-o-t1.jsonl"; run = "$fx\claude-main"; arm = 'O'; task = 'T1'; expect = { param($r) -not $r.success -and $r.status -eq 'invalid' } }
+        @{ host = 'claude'; transcript = "$fx\claude-o-apierror.jsonl"; run = "$fx\claude-main"; arm = 'O'; task = 'T1'; expect = { param($r) -not $r.success -and $r.status -eq 'NOT_RUN' -and $r.requests -eq 1 -and $r.model -eq 'model-x' } }
+        @{ host = 'claude'; transcript = "$fx\claude-o-t7.jsonl"; run = "$fx\claude-ok"; arm = 'O'; task = 'T7'; expect = { param($r) $r.success -and $r.toolLatencyMs.Count -eq 16 } }
+        @{ host = 'claude'; transcript = "$fx\claude-o-t7-missing.jsonl"; run = "$fx\claude-ok"; arm = 'O'; task = 'T7'; expect = { param($r) -not $r.traceOk -and -not $r.success -and $r.answerOk } }
+        # Four groups, a process that ends between samples, and the harness CPU left out.
+        @{ host = 'claude'; transcript = "$fx\claude-o-t1.jsonl"; run = "$fx\claude-resources"; arm = 'O'; task = 'T1'; expect = { param($r)
+                $tree = $r.resources.tree; $g = $r.resources.groups
+                $gateway = $r.resources.processes | Where-Object { $_.name -eq 'codemode-gateway.exe' }
+                "$($tree.startupCpuMs) $($tree.taskCpuMs) $($tree.shortLivedStartupCpuMs) $($tree.shortLivedTaskCpuMs) $($tree.peakCommit)" -eq '560 1340 90 5 5000' -and
+                "$($g.host.startupCpuMs) $($g.host.taskCpuMs) $($g.host.peakCommit) $($g.host.peakWorkingSet) $($g.host.promptCommit)" -eq '400 825 1230 920 1000' -and
+                "$($g.synth.taskCpuMs) $($g.synth.peakCommit) $($g.product.startupCpuMs) $($g.product.taskCpuMs) $($g.product.peakCommit) $($g.product.promptWorkingSet)" -eq '60 55 50 450 290 60' -and
+                "$($g.harness.peakCommit) $($g.harness.Contains('taskCpuMs'))" -eq '12 False' -and
+                "$($gateway.startupSeconds) $($gateway.peakCommit) $($gateway.peakWorkingSet) $($gateway.cpuMs)" -eq '0.8 95 75 200' }
+        }
     )
     $failed = 0
     foreach ($c in $checks) {
@@ -218,7 +532,67 @@ if ($SelfTest) {
         $label = "$($c.host) $($c.task) $(Split-Path -Leaf ($c.transcript ?? $c.run))"
         if (& $c.expect $r) { "ok   $label" } else { $failed++; "FAIL $label : $($r | ConvertTo-Json -Depth 5 -Compress)" }
     }
+
+    # S9 on rows with known outcomes.
+    function Check([string]$what, $got, $want) { if ("$got" -eq "$want") { "ok   $what" } else { $script:failed++; "FAIL $($what): got '$got', want '$want'" } }
+    foreach ($case in @(@(0.975, 10, 2.2281), @(0.975, 38, 2.0244), @(0.996875, 38, 2.8951))) {
+        Check "t($($case[0]), $($case[1]))" (Round4 (Student-T $case[0] $case[1])) $case[2]
+    }
+    Check 'Newcombe 60/60 against 60/60' ((Newcombe 60 60 60 60 1.959964 | ForEach-Object { Round4 $_ }) -join ' ') '-0.0602 0.0602'
+    Check 'Newcombe 58/60 against 60/60' ((Newcombe 58 60 60 60 1.959964 | ForEach-Object { Round4 $_ }) -join ' ') '-0.1136 0.0315'
+    # Newcombe 1998, table II: 56/70 against 48/80.
+    Check 'Newcombe 56/70 against 48/80' ((Newcombe 56 70 48 80 1.959964 | ForEach-Object { Round4 $_ }) -join ' ') '0.0524 0.3339'
+
+    Check 'groups by image' (('claude.exe', 'codemode-synth-server.exe', 'codemode-gateway.exe', 'codemode.exe', 'codemode-worker.exe', 'tether.exe' | ForEach-Object { Group-Of 9 $_ 1 }) -join ' ') 'host synth product product product harness'
+    Check 'the wrapper by its process ID' "$(Group-Of 1 'pwsh.exe' 1) $(Group-Of 2 'pwsh.exe' 1)" 'harness host'
+
+    # 20 runs per task: tokens alternate around $mean by $spread; the first $passed of each arm succeed.
+    $make = { param($name, $mean, $spread, [int]$passed, $stage = 'main')
+        $i = 0
+        foreach ($task in 'T1', 'T3', 'T7') {
+            foreach ($run in 1..20) {
+                $tokens = $mean + $(if ($run % 2) { $spread } else { -$spread })
+                $cpu = 100 + $run % 2
+                [pscustomobject]@{ arm = $name; task = $task; stage = $stage; status = 'ok'; success = (++$i -le $passed)
+                    tokens = [pscustomobject]@{ total = $tokens }; requests = 3; wallSeconds = 10
+                    resources = [pscustomobject]@{ tree = [pscustomobject]@{ startupCpuMs = $cpu; taskCpuMs = 2 * $cpu; peakCommit = $cpu }; groups = [pscustomobject]@{} } }
+            }
+        }
+    }
+    $judge = { param($g, $o, $native) (Summarize @(@($g) + @($o) + @($native)) 20) }
+    $first = { param($summary, $index = 0) $c = $summary.comparisons[$index]; $t = $c.tokens[0]
+        "$($t.nonInferiority)/$($t.superiority) $($c.success.nonInferiority)/$($c.success.superiority) $($t.claim)" }
+    $same = & $make 'O' 1000 50 60
+    $native = & $make 'Native' 1000 50 60
+    $s = & $judge (& $make 'G' 600 30 60) (& $make 'O' 1000 50 45) $native
+    Check 'superiority supported' (& $first $s) 'supported/supported supported/supported supported'
+    Check 'non-inferior, superiority not shown; 60/60 against 60/60' (& $first $s 1) 'supported/supported supported/not shown supported'
+    Check 'equal arms' (& $first (& $judge (& $make 'G' 1000 50 60) $same $native)) 'supported/not shown supported/not shown supported'
+    Check 'refuted' (& $first (& $judge (& $make 'G' 1500 30 30) $same $native)) 'refuted/not tested refuted/not tested refuted'
+    Check 'undecided, 58/60 against 60/60' (& $first (& $judge (& $make 'G' 1080 200 58) $same $native)) 'undecided/not tested undecided/not tested undecided'
+    $t = $s.comparisons[0].tokens[0]
+    Check 'token interval' "$($t.ratio) $($t.low) $($t.high)" '0.6 0.5806 0.62'
+    $rows = @($s.comparisons[0].measured | Where-Object { $_.task -eq 'T1' })
+    $cpu = $rows | Where-Object { $_.metric -eq 'resources.tree.taskCpuMs' }
+    Check 'CPU ratio without a verdict' "$($cpu.ratio) $(@($cpu.Keys) -join ',')" '1 task,metric,first,second,ratio,low,high'
+    Check 'a metric the source lacks' ($rows | Where-Object { $_.metric -eq 'resources.groups.host.peakCommit' }).ratio 'not available'
+    Check 'no verdict in any measured row' @($s.comparisons.measured | Where-Object { $_.Contains('nonInferiority') -or $_.Contains('superiority') -or $_.Contains('claim') }).Count 0
+    Check 'O to Native' "$($s.oToNative[0].tokens.ratio) $($s.oToNative[0].turns.ratio) $($s.oToNative[0].success)" '1 1 1'
+    # The first 45 of O succeed, so none of T7's 20.
+    Check 'O to Native success per task' (($s.oToNative | ForEach-Object success) -join ' ') '1 1 0.25'
+    $short = @(& $make 'O' 1000 50 60) | Select-Object -Skip 1
+    $cut = & $judge (& $make 'G' 1000 50 60) $short $native
+    Check 'a short cell is not judged' "$($cut.comparisons[0].tokens[0].claim) $($cut.comparisons[0].success.nonInferiority) $($cut.comparisons[1].tokens[0].claim)" 'NOT_RUN NOT_RUN supported'
+    $pilot = @(& $make 'G' 600 30 60 'pilot') + @(& $make 'O' 1000 50 60 'pilot')
+    Check 'pilot usage' (Summarize $pilot 0).totalTokens ((600 * 60) + (1000 * 60))
+    Check 'no verdict from pilot rows' "$((Summarize $pilot 0).Contains('comparisons')) $((Summarize $pilot 20).comparisons[0].tokens[0].claim)" 'False NOT_RUN'
     exit $failed
 }
 
+if ($Summary) {
+    $rows = @(Get-ChildItem -Recurse -File -Filter row.json $Summary | ForEach-Object { Get-Content -Raw $_.FullName | ConvertFrom-Json })
+    $n = if ($Order) { [int](Get-Content -Raw $Order | ConvertFrom-Json).n } else { 0 }
+    Summarize $rows $n | ConvertTo-Json -Depth 8
+    exit 0
+}
 Row | ConvertTo-Json -Depth 6
