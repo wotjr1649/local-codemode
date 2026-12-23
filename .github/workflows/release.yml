@@ -112,7 +112,8 @@ jobs:
             throw 'Worker-only and integrated Worker hashes differ: no release'
           }
 
-      # Runner evidence of S11 (C-06, C-16, C-18) on the bytes just built; the no-vcruntime assertion of P5-8.
+      # Runner evidence of S11 (C-06, C-16, C-18) on the bytes just built; the no-vcruntime assertion of P5-8; the MXC provider
+      # definition of this build (native-gate section 7, D-22).
       - name: Collect the runner evidence
         if: matrix.role == 'release'
         run: |
@@ -190,6 +191,14 @@ jobs:
           if (@($compile | Where-Object { $_ -notmatch '[/-]guard:cf' }).Count) { throw 'a QuickJS compile invocation lacks /guard:cf: BLOCKED' }
           Remove-Item -LiteralPath "$env:RUNNER_TEMP/cc-build.log"
           Note "C-18 images, quickjs.lib and $($cc.Count) cc invocations ($($compile.Count) compiles of quickjs.c; none with /GS-, all with /guard:cf): pass"
+
+          # Non-routing: the mxc-sdk build script generates this file; a routed build adds a group_id and sets IS_UTC_ROUTED.
+          $defs = @(Get-ChildItem -LiteralPath "target/$t/release/build" -Recurse -Filter provider_def.rs)
+          if ($defs.Count -ne 1) { throw "expected one provider_def.rs, found $($defs.Count): BLOCKED" }
+          Copy-Item -LiteralPath $defs[0].FullName -Destination evidence/mxc-provider_def.rs
+          $nonRouting = 'tracelogging::define_provider!(MXC_PROVIDER, "Microsoft.MXC");', 'pub const IS_UTC_ROUTED: bool = false;', '' -join "`n"
+          if ((Get-Content -LiteralPath evidence/mxc-provider_def.rs -Raw) -cne $nonRouting) { throw 'the MXC provider definition is not the non-routing form' }
+          Note 'MXC provider definition non-routing: pass'
 
       - name: Stage the four assets
         run: |

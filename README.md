@@ -174,7 +174,7 @@ A lock's age, a failed request or a missing Worker is never a reason to delete i
 | [conformance](docs/specs/conformance.md) | Native conformance cases, commands (C-nn), verdicts, N-08 observer, regression rules, synthetic N-10 evidence rows, Learn matrix (§9) |
 | [run-code](docs/specs/run-code.md) | `run-code` and `relay` execution paths, Worker JS surface, Mock Broker authorization, Host relay, fixed and relay fixture expectations, known limitations |
 | [gateway](docs/specs/gateway.md) | Gateway and Broker design inputs (no authority to run; §10 and §11 are the binding contracts of the two M2 changes, §11 the `run_code` relay, §12 the authorization contract of M3 as P4 amended it (registration is the grant), and §13 the HTTP peer of registered servers, first built for Microsoft Learn): execution modes G/H/X, authorization, budgets, staged MCP capabilities, gates N-10–N-12, Host support table |
-| [decisions](docs/specs/decisions.md) | User design decisions D-1–D-22 |
+| [decisions](docs/specs/decisions.md) | User design decisions D-1–D-23 |
 
 The current change is the `docs/changes/<id>/` folder the request or branch names. A finished change moves to `docs/changes/archive/<id>/` and only its intent, spec and plan remain as history; the closing summary is in Git history.
 

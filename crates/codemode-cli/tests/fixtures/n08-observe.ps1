@@ -11,6 +11,7 @@
 # 제품 PID에 귀속된 socket이나 예상 밖 프로세스가 하나라도 보이면 summary가 fail을 적는다.
 # 예열(maint-2026-12 spec §3): stopwatch 전에 조회와 명령 시작 경로를 한 번씩 거치고(프로세스·socket·파일을 만들지 않음)
 #   'warmup' 사건을 적은 뒤, 명령 없는 빈 바퀴 2개를 같은 gap 규칙으로 돌고 첫 명령을 시작한다.
+# Warm-up also runs Read-Port and $Scan once on the observer itself with no log output, then empties their state.
 [CmdletBinding()]
 param(
     # Path to <root>\bin\codemode.exe of the staged install layout (conformance §2); the state root comes from this path.
@@ -426,8 +427,8 @@ function Add-Child($id, $ppid, $ct) {
 }
 
 # Job 완료 포트 알림(6 새 프로세스, 7·8 종료). 전달 보장이 없어 끝에서 TotalProcesses와 대조한다.
-function Read-Port {
-    foreach ($m in @([N08]::Drain())) {
+function Read-Port($messages = [N08]::Drain()) {
+    foreach ($m in @($messages)) {
         $id = [int]$m.Pid
         if ($m.Msg -eq 6) {
             $script:newCount++
@@ -465,11 +466,82 @@ function Test-Sock($id, $port) {
     return $false
 }
 
+# Steps 2 to 4 of a round: process snapshot, modules and sockets. Dot-sourced, so it runs in the script scope and
+# warm-up can run the same code before the stopwatch starts.
+$Scan = {
+    # 2) 프로세스 스냅숏: Job 알림으로 이미 아는 PID만 이름 확인·모듈 조회에 쓴다. 알림 없이 부모 PID만으로 새 항목을 만들지 않는다
+    #    (Job 밖 프로세스는 이 트리의 자식일 수 없고, 낡은 부모 PID 재사용으로 무관한 프로세스가 붙는 것을 막는다). 먼저 생성 시각이 다른 낡은 항목을 퇴역시킨다.
+    $listed = @([N08]::Procs([uint32[]]@($proc.Keys | ForEach-Object { [uint32]$_ })))
+    $cts = @{}; $skipIds = @{}
+    foreach ($p in $listed) {
+        $id = [int]$p.Pid; $ct = [N08]::CreationTime($p.Pid); $cts[$id] = $ct
+        if ($proc.ContainsKey($id) -and -not $proc[$id].gone) {
+            $x = $proc[$id]
+            # 종료 알림을 비우기 전에 PID가 재사용되면 새 프로세스의 생성 시각을 못 읽을 수 있다. 알림 때 확인한 이름이나 부모가 다르면 다른 프로세스로 보고 이번 바퀴만 건너뛴다.
+            if ($x.ct -ne 0 -and $ct -eq 0 -and (($x.named -and $x.name -ne $p.Name) -or ($null -ne $x.ppid -and $x.ppid -ne [int]$p.Ppid))) { $skipIds[$id] = $true; Write-Event 'reuse_skip' @{ pid = $id } }
+            elseif ($x.ct -ne 0 -and $ct -eq 0 -and ($oe = [N08]::OpenError([uint32]$id)) -eq 87) { $skipIds[$id] = $true; Write-Event 'gone_skip' @{ pid = $id } }   # 스냅숏 뒤 끝난 프로세스: 종료 알림이 뒤따른다.
+            elseif ($x.ct -eq 0 -or $ct -eq 0) { Add-Unreadable 'snapshot' $id; [void]$proc.Remove($id) }
+            elseif ($x.ct -ne $ct) { [void]$proc.Remove($id) }
+        }
+    }
+    foreach ($p in $listed) {
+        $id = [int]$p.Pid
+        if (-not $proc.ContainsKey($id) -or $proc[$id].gone -or $skipIds.ContainsKey($id)) { continue }
+        $e = $proc[$id]
+        if (-not $e.polled) {
+            $e.polled = $true
+            if ($null -eq $e.ppid) { $e.ppid = [int]$p.Ppid }
+            $odd = Set-Name $e $p.Name
+            if ($e.named -and -not $odd) { $odd = ($e.role -eq 'product') -and ($Expected -notcontains $e.name) }
+            Write-Event 'process' @{ pid = $id; ppid = [int]$p.Ppid; name = $p.Name; role = $e.role; cmd = $e.cmd; unexpected = $odd }
+        }
+        if ($e.role -eq 'product') {
+            $lastProduct = [DateTime]::UtcNow
+            # 3) 제품 프로세스의 로드 모듈 이름(열 수 있을 때만, 최대 5회 시도).
+            if ($e.modTry -lt 5) {
+                $mods = [N08]::Modules([uint32]$id)
+                if ($mods) { $e.modTry = 99; Write-Event 'modules' @{ pid = $id; names = @($mods) } }
+                else { $e.modTry++; if ($e.modTry -eq 5) { Write-Event 'modules_unavailable' @{ pid = $id; error = [N08]::LastModuleError } } }
+            }
+        }
+    }
+
+    # 4) socket: 소유 PID가 트리에 속한 endpoint를 처음 볼 때 한 번 적는다(PID + 생성 시각으로 귀속).
+    if ($proc.Count -gt 0) {
+        foreach ($s in @([N08]::Socks([uint32[]]@($proc.Keys | ForEach-Object { [uint32]$_ })))) {
+            $id = [int]$s.Pid
+            if (-not $proc.ContainsKey($id) -or $proc[$id].gone -or $skipIds.ContainsKey($id)) { continue }
+            $e = $proc[$id]
+            $k = "$id|$($e.ct)|$($s.Proto)|$($s.Local)"
+            if ($seenSock.ContainsKey($k)) { continue }
+            $seenSock[$k] = $true
+            if ($e.role -eq 'product') { $productSockets++ }
+            $ev = @{ pid = $id; proto = $s.Proto; local = $s.Local; role = $e.role }
+            if ($s.Proto -eq 'tcp') { $ev['remote'] = $s.Remote; $ev['state'] = [int]$s.State }
+            Write-Event 'socket' $ev
+        }
+    }
+}
+
 # 예열: 어떤 바퀴에도 들지 않는다. 시작 경로는 Job 없이, 출력 NUL로, 없는 고정 이미지를 불러 파일 없음(2)을 확인한다.
 $warm = [Diagnostics.Stopwatch]::StartNew()
 $warmPid = [uint32]$PID
 [void][N08]::Procs([uint32[]]@($warmPid)); [void][N08]::Socks([uint32[]]@($warmPid)); [void][N08]::Modules($warmPid)
 [void][N08]::CreationTime($warmPid); [void][N08]::OpenError($warmPid)
+# PowerShell binds each statement the first time it runs, which was most of the time of the first command round. Run the
+# tracking code once on made-up notifications about the observer itself and one scan of it, with no log output, then
+# empty what they filled. $blocked and $unexpected are not emptied: an entry there still shows in the summary.
+$realWriter = $Writer; $Writer = [IO.TextWriter]::Null
+$warmCt = [N08]::CreationTime($warmPid)
+[void](New-Entry ([int]$PID) 0 $warmCt 'product' 0 $true)
+Read-Port @(
+    [N08Msg]@{ Msg = 6; Pid = $warmPid; Ct = $warmCt; Name = $Expected[0] }
+    [N08Msg]@{ Msg = 6; Pid = 1; HasPpid = $true; Ppid = $warmPid; Ct = $warmCt; Name = $Expected[1] }
+    [N08Msg]@{ Msg = 7; Pid = 1 })
+. $Scan
+$proc.Clear(); $all.Clear(); $cmdNew.Clear(); $seenSock.Clear()
+$newCount = 0; $exitCount = 0; $productSockets = 0; $lastProduct = $null
+$Writer = $realWriter
 $warmImage = Join-Path $Proofs 'warmup-missing-image.exe'
 $warmError = $null
 if (Test-Path -LiteralPath $warmImage) { $warmError = 'present' }
@@ -536,59 +608,7 @@ try {
         }
         Read-Port
 
-        # 2) 프로세스 스냅숏: Job 알림으로 이미 아는 PID만 이름 확인·모듈 조회에 쓴다. 알림 없이 부모 PID만으로 새 항목을 만들지 않는다
-        #    (Job 밖 프로세스는 이 트리의 자식일 수 없고, 낡은 부모 PID 재사용으로 무관한 프로세스가 붙는 것을 막는다). 먼저 생성 시각이 다른 낡은 항목을 퇴역시킨다.
-        $listed = @([N08]::Procs([uint32[]]@($proc.Keys | ForEach-Object { [uint32]$_ })))
-        $cts = @{}; $skipIds = @{}
-        foreach ($p in $listed) {
-            $id = [int]$p.Pid; $ct = [N08]::CreationTime($p.Pid); $cts[$id] = $ct
-            if ($proc.ContainsKey($id) -and -not $proc[$id].gone) {
-                $x = $proc[$id]
-                # 종료 알림을 비우기 전에 PID가 재사용되면 새 프로세스의 생성 시각을 못 읽을 수 있다. 알림 때 확인한 이름이나 부모가 다르면 다른 프로세스로 보고 이번 바퀴만 건너뛴다.
-                if ($x.ct -ne 0 -and $ct -eq 0 -and (($x.named -and $x.name -ne $p.Name) -or ($null -ne $x.ppid -and $x.ppid -ne [int]$p.Ppid))) { $skipIds[$id] = $true; Write-Event 'reuse_skip' @{ pid = $id } }
-                elseif ($x.ct -ne 0 -and $ct -eq 0 -and ($oe = [N08]::OpenError([uint32]$id)) -eq 87) { $skipIds[$id] = $true; Write-Event 'gone_skip' @{ pid = $id } }   # 스냅숏 뒤 끝난 프로세스: 종료 알림이 뒤따른다.
-                elseif ($x.ct -eq 0 -or $ct -eq 0) { Add-Unreadable 'snapshot' $id; [void]$proc.Remove($id) }
-                elseif ($x.ct -ne $ct) { [void]$proc.Remove($id) }
-            }
-        }
-        foreach ($p in $listed) {
-            $id = [int]$p.Pid
-            if (-not $proc.ContainsKey($id) -or $proc[$id].gone -or $skipIds.ContainsKey($id)) { continue }
-            $e = $proc[$id]
-            if (-not $e.polled) {
-                $e.polled = $true
-                if ($null -eq $e.ppid) { $e.ppid = [int]$p.Ppid }
-                $odd = Set-Name $e $p.Name
-                if ($e.named -and -not $odd) { $odd = ($e.role -eq 'product') -and ($Expected -notcontains $e.name) }
-                Write-Event 'process' @{ pid = $id; ppid = [int]$p.Ppid; name = $p.Name; role = $e.role; cmd = $e.cmd; unexpected = $odd }
-            }
-            if ($e.role -eq 'product') {
-                $lastProduct = [DateTime]::UtcNow
-                # 3) 제품 프로세스의 로드 모듈 이름(열 수 있을 때만, 최대 5회 시도).
-                if ($e.modTry -lt 5) {
-                    $mods = [N08]::Modules([uint32]$id)
-                    if ($mods) { $e.modTry = 99; Write-Event 'modules' @{ pid = $id; names = @($mods) } }
-                    else { $e.modTry++; if ($e.modTry -eq 5) { Write-Event 'modules_unavailable' @{ pid = $id; error = [N08]::LastModuleError } } }
-                }
-            }
-        }
-
-        # 4) socket: 소유 PID가 트리에 속한 endpoint를 처음 볼 때 한 번 적는다(PID + 생성 시각으로 귀속).
-        if ($proc.Count -gt 0) {
-            foreach ($s in @([N08]::Socks([uint32[]]@($proc.Keys | ForEach-Object { [uint32]$_ })))) {
-                $id = [int]$s.Pid
-                if (-not $proc.ContainsKey($id) -or $proc[$id].gone -or $skipIds.ContainsKey($id)) { continue }
-                $e = $proc[$id]
-                $k = "$id|$($e.ct)|$($s.Proto)|$($s.Local)"
-                if ($seenSock.ContainsKey($k)) { continue }
-                $seenSock[$k] = $true
-                if ($e.role -eq 'product') { $productSockets++ }
-                $ev = @{ pid = $id; proto = $s.Proto; local = $s.Local; role = $e.role }
-                if ($s.Proto -eq 'tcp') { $ev['remote'] = $s.Remote; $ev['state'] = [int]$s.State }
-                Write-Event 'socket' $ev
-            }
-        }
-
+        . $Scan
         $work = $sw.Elapsed.TotalMilliseconds - $t0
         $loops++
         if ($work -gt $maxLoopMs) { $maxLoopMs = $work }
