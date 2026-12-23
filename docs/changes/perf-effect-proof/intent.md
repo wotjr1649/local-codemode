@@ -7,8 +7,8 @@ The owner made a marketplace listing outside this repository conditional on proo
 
 ## Outcome
 
-- For Claude Code first, a fixed task set and harness measure `run_code` (G) against plain MCP calls (O) and Claude Code's own code mode (Native): (a) total tokens and turns, (b) task success, (c) added latency per run. Wall time, memory and startup latency are recorded as measured.
-- Three steps, each with its own approval: latency without a model, a pilot of 18 runs, and the main measurement of 180 runs, approved only after the pilot's cost is known. Latency is measured on v0.3.1 as the "before" and again, with the same script, on the next version; the pilot and the main measurement run on the next version only.
+- For Claude Code first, a fixed task set and harness measure `run_code` (G) against plain MCP calls (O) and Claude Code's own code mode (Native): (a) total tokens and turns, (b) task success, (c) added latency per run, (d) CPU time and memory of the session's whole process tree. Tokens and success are judged for non-inferiority and then, only where that is supported, for superiority, by rules fixed before the runs. Wall time, latency, CPU time, memory and startup latency are published as measured, without a verdict, including results on which local-codemode is worse.
+- Three steps, each with its own approval: latency without a model, a pilot of 18 runs, and the main measurement of 180 to 480 runs (spec S8.3), approved only after the pilot's cost is known. Latency is measured on v0.3.1 as the "before" and again, with CPU time and memory, on v0.3.1 and the next version in one session as the "after" (spec S8.1); the pilot and the main measurement run on the next version only.
 - The results support, refute or leave undecided each claim of the spec, under the gateway §6 claim rules, and are recorded in ignored evidence with a redacted summary.
 - The latency step keeps the cost of 16 serial calls on both versions, so that the parallel calls of the next version can be compared with v0.3.1.
 - An architecture comparison with Claude Code Code Mode, Codex code mode, Cloudflare Code Mode, cmcp, Skarn and Bifrost Code Mode rests on their primary sources and published numbers, each with its measurement conditions.
@@ -21,11 +21,13 @@ Prospective users deciding from the listing; the Gateway and core only through l
 ## Constraints
 
 - AGENTS.md Boundaries: generated code runs only inside the MXC Worker through `run_code` in an owner-authorized use. The Native arm runs model-generated code in Claude Code's own code mode, outside the MXC Worker (Claude Code documents that the JavaScript and its MCP calls run outside its sandbox), so it runs only under the AGENTS.md exception for measurements against `run_code`: an owner-authorized measurement run with synthetic MCP servers only, a disposable directory, fixed prompts and every other tool and server denied; outside it the arm is BLOCKED, distinct from NOT_RUN. No third-party or untrusted code runs on this PC and no VMs, so cmcp, Skarn, Bifrost and Cloudflare are compared from documentation and published numbers, not run here (gateway §6).
-- gateway §6 claim rules bind: no claim that G replaces Host Code Mode, no promised savings rate, a G advantage only as non-inferiority within a margin approved before measurement, security claims only from conformance PASS items.
+- gateway §6 claim rules bind: no claim that G replaces Host Code Mode or is better in general, no promised savings rate, no average over axes or tasks; on tokens and success, non-inferiority within a margin approved before measurement and superiority only after it, by a rule and a correction approved before measurement; a superiority over Native only as the measured result on its task and axis, with the O to Native ratios and the unmeasured mixed-session loss stated beside it, never as G being better than Host Code Mode; security claims only from conformance PASS items.
 - Model turns cost money and use the owner's account; every measurement run needs owner authority. Personal data and machine identifiers stay out of tracked files; aggregated results are published with their test conditions only after owner review (AGENTS.md).
 - The report's content is third-party data; every fact used is checked against primary sources (ignored notes in `.local/c-perf/`).
 
 ## Decisions
+
+Owner decisions of 2026-12-24 (UI): CPU time and memory are measured and compared with Claude Code's own code mode too; tokens and success are judged for non-inferiority first and, only when that is supported, for superiority, with criteria fixed before the runs; results on which local-codemode is worse are published as well. Then, on the reviewed design: a Bonferroni correction over the eight superiority tests; the number of main runs set from the pilot by the rule of spec S8.3, at most 70 per G and Native cell (180 to 480 runs), the main measurement approved separately after the pilot's cost is known; a superiority over Host code mode published only as the measured result on its task and axis, with the statement that the mixed-session loss was not measured, never as "better than Host Code Mode"; CPU time, memory, wall time and latency published without a verdict. These supersede the fixed 180 runs of the main measurement and, for tokens and success only, "Superiority on every axis is not the target" in the 2026-12-20 claim target below; the other axes keep no verdict.
 
 Owner decisions of 2026-12-22 (UI): Claude Code first; the design covers latency without a model, then a pilot of 18 runs, then the main measurement of 180 runs only after the pilot cost is known; Codex waits; design scope only, and every run needs its own approval.
 
@@ -44,7 +46,7 @@ Superseded by the 2026-12-22 revision: the v0.1.1 pin; the limit of 8 effective 
 
 ## Findings that shape the scope (from primary sources; details in ignored notes)
 
-- Claude Code Code Mode is experimental, runs the model's JavaScript in the session process outside the sandbox (the docs advise a container or VM for isolation), and Claude Code also defers MCP tool definitions through tool search by default. Codex code mode runs model code through its own host (sandboxed V8 per its changelog) and wrapped every MCP call in S13. Cloudflare Code Mode exposes search and execute over an OpenAPI spec in Dynamic Worker isolates and publishes token counts measured with tiktoken. cmcp (Rust, QuickJS with a 64 MB limit, ~40k-character result truncation) and Skarn (Rust, QuickJS, AppContainer and a Job Object on Windows) are local aggregators. Bifrost publishes a vendor benchmark with pass rates, cumulative input tokens and wall time at 96, 251 and 508 tools.
+- Claude Code Code Mode is experimental, runs the model's JavaScript in the session, outside the sandbox (the docs advise a container or VM for isolation), and Claude Code also defers MCP tool definitions through tool search by default. Codex code mode runs model code through its own host (sandboxed V8 per its changelog) and wrapped every MCP call in S13. Cloudflare Code Mode exposes search and execute over an OpenAPI spec in Dynamic Worker isolates and publishes token counts measured with tiktoken. cmcp (Rust, QuickJS with a 64 MB limit, ~40k-character result truncation) and Skarn (Rust, QuickJS, AppContainer and a Job Object on Windows) are local aggregators. Bifrost publishes a vendor benchmark with pass rates, cumulative input tokens and wall time at 96, 251 and 508 tools.
 - Expected trade-off: a fresh MXC Worker per run costs startup time and memory that in-process engines do not pay; local-codemode's distinct property is OS-enforced isolation proven by conformance.
 
 ## Improvement candidates (report section 8 and the findings)
@@ -72,6 +74,7 @@ None for the draft. Every run remains a separate approval.
 3. Each claim of the spec is marked supported, refuted or undecided by the approved rule; no claim outside gateway §6.
 4. The architecture comparison cites a primary source for every fact and states each published number's conditions.
 5. Every improvement candidate has a recorded disposition.
+6. CPU time and memory of every latency, footprint and model run are recorded with their source (Job accounting, kept handle or sample) and published per group, without a verdict.
 
 ## Scope, exclusions, dependencies and permissions
 
