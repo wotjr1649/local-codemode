@@ -98,6 +98,8 @@ function Arm-Arguments([string]$catalog) {
         $of = "mcp_servers.$server"
         foreach ($kv in "$of.command='$($registered[$server].command)'", "$of.args=[$(($registered[$server].args | ForEach-Object { "'$_'" }) -join ',')]",
             "$of.required=true", "$of.default_tools_approval_mode='approve'", "$of.tool_timeout_sec=3720") { '-c'; $kv }
+        # next-measurement S6: G loads run_code from the first request, as the plugin entry does (short-tool-text S2).
+        if (Via-Gateway) { '-c'; "$of.omit_tools_from=['deferred']" }
     }
 }
 
@@ -149,9 +151,10 @@ function Offered([string]$json) {
 # S11: the differences between what is offered and the arm's set; none when they are equal.
 function Offered-Differences($offered) {
     $want = @{
-        tools = if ($Arm -eq 'Native') { 'functions.exec', 'functions.wait' } else { @($resourceTools | ForEach-Object { "functions.$_" }) + 'tool_search' }
+        # next-measurement S6: in G run_code is the Gateway's only function, in the request itself and in no deferred namespace.
+        tools = if ($Arm -eq 'Native') { 'functions.exec', 'functions.wait' } else { @($resourceTools | ForEach-Object { "functions.$_" }) + 'tool_search' + @(if (Via-Gateway) { 'mcp__codemode.run_code' }) }
         nested = if ($Arm -eq 'Native') { $resourceTools }
-        namespaces = if (Via-Gateway) { 'mcp__codemode' } else { Servers | ForEach-Object { "mcp__$_" } }
+        namespaces = if (-not (Via-Gateway)) { Servers | ForEach-Object { "mcp__$_" } }
     }
     foreach ($kind in 'tools', 'nested', 'namespaces') {
         $got = @($offered.$kind) -join ' '
@@ -283,7 +286,7 @@ function Row-Of([string]$dir) {
     $timed = @($calls | Where-Object { $_.start })
     [ordered]@{
         host = 'codex'; arm = $Arm; task = $Task; scale = $Scale; model = $meta.model; effort = $meta.effort
-        stage = $meta.stage; status = $status
+        stage = $meta.stage; position = $meta.position; status = $status
         success = ($status -eq 'ok') -and $exitOk -and $answerOk -and $traceOk -and $deviations.Count -eq 0
         exitOk = $exitOk; answerOk = $answerOk; traceOk = $traceOk; deviations = @($deviations | Select-Object -Unique)
         refusedAttempts = $refused; warnings = $warnings
@@ -505,12 +508,13 @@ function Start-Run {
     if ($result.status -eq 'ok') { Set-Content -Encoding utf8NoBOM -Path $marker -Value $Out }
     if ($result.deviations.Count) { Stop-Batch "deviation in $Task position $Position" }
     if ($result.status -eq 'invalid') { Stop-Batch "invalid $Task position $Position" }
+    # next-measurement S1: a run without a result stops the batch; a new batch runs the position again on the owner's word.
+    if ($result.status -eq 'NOT_RUN') { Stop-Batch "NOT_RUN $Task position $Position" }
     Assert-Leftover
-    if ($meta.exit -ne 0 -or $meta.stopped -or $result.deviations.Count -or $result.status -eq 'invalid') {
+    if ($meta.exit -ne 0 -or $meta.stopped -or $result.deviations.Count -or $result.status -ne 'ok') {
         Fail "run ended with exit $($meta.exit), stopped=$($meta.stopped), status $($result.status), deviations $($result.deviations -join '; '); batch stopped" 3
     }
-    if ($result.status -eq 'NOT_RUN') { "run NOT_RUN: an API error ended it; run position $Position once more after the last block" }
-    else { "run done: success=$($result.success), tokens $($result.tokens.total), turns $($result.requests), refused attempts $([int]($result.refusedAttempts.Values | Measure-Object -Sum).Sum)" }
+    "run done: success=$($result.success), tokens $($result.tokens.total), turns $($result.requests), refused attempts $([int]($result.refusedAttempts.Values | Measure-Object -Sum).Sum)"
 }
 
 switch ($Mode) {
@@ -543,7 +547,8 @@ switch ($Mode) {
                 Check "$Arm servers with $setting" @($values | Where-Object { $_ -clike "mcp_servers.*.$setting" }).Count $count
             }
             Check "$Arm server arguments" (@($values | Where-Object { $_ -clike 'mcp_servers.*.args=*' } | ForEach-Object { $_ -replace '^[^=]+=' }) -join ' ') $(
-                if ($Arm -eq 'G') { "['serve','--host','codex']" } else { (0..7 | ForEach-Object { "['--shift','$_']" }) -join ' ' })
+                if ($Arm -eq 'G') { "['serve','--host','codex']" } else { @((0..6 | ForEach-Object { "['--shift','$_']" }) + "['--shift','7','--held-out']") -join ' ' })
+            Check "$Arm omit_tools_from" (@($values | Where-Object { $_ -clike 'mcp_servers.*.omit_tools_from=*' }) -join ' ') $(if ($Arm -eq 'G') { "mcp_servers.codemode.omit_tools_from=['deferred']" })
             Check "$Arm code-mode host" @($values | Where-Object { $_ -ceq 'features.code_mode_host={enabled=true,disable_in_process_fallback=true}' }).Count $([int]($Arm -eq 'Native'))
             foreach ($value in "model_catalog_json='D:\c\catalog.json'", "approval_policy='never'", "web_search='disabled'", 'project_doc_max_bytes=0', 'check_for_update_on_startup=false') {
                 Check "$Arm sets $value" ($value -cin $values) $true
@@ -564,33 +569,38 @@ switch ($Mode) {
         }
 
         # The offered set of each arm, accepted and refused.
-        $render = { param([string[]]$functions, [string[]]$nested, [string[]]$namespaces, [switch]$search)
+        $render = { param([string[]]$functions, [string[]]$nested, [string[]]$namespaces, [switch]$search, [string[]]$gateway)
             $exec = ($nested | ForEach-Object { '### `' + $_ + '`' }) -join "`n"
             $tools = @(@{ type = 'namespace'; name = 'functions'; tools = @($functions | ForEach-Object { @{ type = 'function'; name = $_; description = $(if ($_ -eq 'exec') { $exec }) } }) })
             if ($search) { $tools += @{ type = 'tool_search' } }
+            if ($gateway) { $tools += @{ type = 'namespace'; name = 'mcp__codemode'; tools = @($gateway | ForEach-Object { @{ type = 'function'; name = $_ } }) } }
             $list = "<tools>`nDeferred tool namespaces:`n$(($namespaces | ForEach-Object { "- $_" }) -join "`n")`n</tools>"
             ConvertTo-Json -Depth 8 @(@{ type = 'additional_tools'; role = 'developer'; tools = $tools }, @{ type = 'message'; role = 'developer'; content = @(@{ type = 'input_text'; text = $list }) })
         }
         $s = @(1..8 | ForEach-Object { "mcp__s$_" })
         $judge = { param($arm, $json) $script:Arm = $arm; @(Offered-Differences (Offered $json)).Count }
         Check 'O as S11' (& $judge 'O' (& $render $resourceTools @() $s -search)) 0
-        Check 'G as S11' (& $judge 'G' (& $render $resourceTools @() 'mcp__codemode' -search)) 0
+        Check 'G as S11' (& $judge 'G' (& $render $resourceTools @() @() -search -gateway 'run_code')) 0
+        Check 'G with a deferred codemode namespace' (& $judge 'G' (& $render $resourceTools @() 'mcp__codemode' -search -gateway 'run_code')) 1
+        Check 'G with run_code deferred' (& $judge 'G' (& $render $resourceTools @() 'mcp__codemode' -search)) 2
+        Check 'G with another Gateway tool listed' (& $judge 'G' (& $render $resourceTools @() @() -search -gateway 'run_code', 'search_tools')) 1
         Check 'Native as S11' (& $judge 'Native' (& $render 'exec', 'wait' $resourceTools $s)) 0
         Check 'O with exec' (& $judge 'O' (& $render ($resourceTools + 'exec') @() $s -search)) 1
         Check 'O without tool search' (& $judge 'O' (& $render $resourceTools @() $s)) 1
-        Check 'G with a synthetic server' (& $judge 'G' (& $render $resourceTools @() 'mcp__codemode', 'mcp__s1' -search)) 1
+        Check 'G with a synthetic server' (& $judge 'G' (& $render $resourceTools @() 'mcp__s1' -search -gateway 'run_code')) 1
         Check 'O with a server missing' (& $judge 'O' (& $render $resourceTools @() $s[0..6] -search)) 1
         Check 'Native with a nested shell' (& $judge 'Native' (& $render 'exec', 'wait' ($resourceTools + 'exec_command') $s)) 1
         $line = 'local-codemode gateway: search_tools finds the tools; run_code calls them.'
-        Check 'G with a description' (& $judge 'G' (& $render $resourceTools @() "mcp__codemode: $line" -search)) 0
-        $described = (Offered (& $render $resourceTools @() "mcp__codemode: $line" -search)).descriptions
-        Check 'the description by hash and size only' "$($described.Count) $($described[0].namespace) $($described[0].bytes) $(@($described[0].Keys) -join ' ')" "1 mcp__codemode $($line.Length) namespace bytes sha256"
-        Check 'no description, none recorded' (Offered (& $render $resourceTools @() 'mcp__codemode' -search)).descriptions.Count 0
-        foreach ($wrong in 'mcp__other', "mcp__other: $line", 'mcp__codemode2', "mcp__codemode2: $line", 'mcp__codemode:', 'mcp__codemode : text') {
-            Check "G with the entry '$wrong'" (& $judge 'G' (& $render $resourceTools @() $wrong -search) | ForEach-Object { $_ -gt 0 }) $true
+        $rest = $s[1..7]
+        Check 'O with a description' (& $judge 'O' (& $render $resourceTools @() (@("mcp__s1: $line") + $rest) -search)) 0
+        $described = (Offered (& $render $resourceTools @() "mcp__s1: $line" -search)).descriptions
+        Check 'the description by hash and size only' "$($described.Count) $($described[0].namespace) $($described[0].bytes) $(@($described[0].Keys) -join ' ')" "1 mcp__s1 $($line.Length) namespace bytes sha256"
+        Check 'no description, none recorded' (Offered (& $render $resourceTools @() 'mcp__s1' -search)).descriptions.Count 0
+        foreach ($wrong in 'mcp__other', "mcp__other: $line", 'mcp__s12', "mcp__s12: $line", 'mcp__s1:', 'mcp__s1 : text') {
+            Check "O with the entry '$wrong'" (& $judge 'O' (& $render $resourceTools @() (@($wrong) + $rest) -search) | ForEach-Object { $_ -gt 0 }) $true
         }
-        Check 'a line that is no entry' (& $judge 'G' (& $render $resourceTools @() 'mcp__codemode', "mcp__s1`n3 namespaces omitted" -search) | ForEach-Object { $_ -gt 0 }) $true
-        Check 'an omission line alone' (& $judge 'G' (& $render $resourceTools @() "mcp__codemode: $line`n3 namespaces omitted" -search)) 1
+        Check 'a line that is no entry' (& $judge 'O' (& $render $resourceTools @() ($s[0..6] + "mcp__s8`n3 namespaces omitted") -search) | ForEach-Object { $_ -gt 0 }) $true
+        Check 'an omission line alone' (& $judge 'O' (& $render $resourceTools @() ($s[0..6] + "mcp__s8: $line`n3 namespaces omitted") -search)) 1
         Check 'the instructions by hash and size only' (@((Offered (& $render 'wait' @() 's')).instructions[0].Keys) -join ' ') 'type role bytes sha256'
         Check 'what a home may not hold' (@(Forbidden-Names 'auth.json', 'sessions', 'config.toml', 'AGENTS.md', 'rules', 'hooks') -join ' ') 'config.toml AGENTS.md rules hooks'
 
@@ -620,6 +630,7 @@ switch ($Mode) {
             & $record 'response_item' @{ type = 'custom_tool_call_output'; call_id = 'x'; output = $output } }
         try {
             $o = & $read 'codex-batch-o-t3'
+            Check 'the position of run.json in the row' $o.position 3
             Check 'O T3' "$($o.success) $($o.status) $($o.tokens.total) $($o.tokens.cachedInput) $($o.requests) $($o.toolCalls.tool_search) $($o.wallSeconds) $($o.toolLatencyMs.Count)" 'True ok 1000 300 3 1 6 4'
             $native = & $read 'codex-batch-native-t3'
             Check 'Native T3' "$($native.success) $($native.toolCalls.exec) $($native.toolCalls.wait) $($native.toolCalls.mcp__s1__dataset) $($native.deviations.Count)" 'True 1 1 4 0'
@@ -685,17 +696,19 @@ switch ($Mode) {
             Check 'run_code outside G' "$($asO.deviations -contains 'tool mcp__codemode__run_code')" 'True'
             Check 'a synthetic server in G' "$((& $variant 'codex-batch-o-t3' $null $null 'G').deviations -contains 'tool mcp__s1__dataset')" 'True'
 
-            # parse.ps1's summary over rows of this shape: 20 runs of each arm and task.
+            # parse.ps1's summary over rows of this shape: 15 blocks of each arm and claim task, which is look 1.
             $rows = Join-Path $temp 'rows'
-            $make = { param($template, $arm, $task, $total, $i)
+            $make = { param($template, $arm, $task, $total, $block, $position)
                 $row = $template | ConvertTo-Json -Depth 8 | ConvertFrom-Json
-                $row.arm = $arm; $row.task = $task; $row.stage = 'main'; $row.tokens.total = $total + $(if ($i % 2) { 10 } else { -10 })
-                $dir = Join-Path $rows "$arm-$task-$i"; New-Item -ItemType Directory -Force $dir | Out-Null
+                $row.arm = $arm; $row.task = $task; $row.stage = 'main'; $row.position = $position; $row.tokens.total = $total + $(if ($block % 2) { 10 } else { -10 })
+                $dir = Join-Path $rows "$arm-$task-$block"; New-Item -ItemType Directory -Force $dir | Out-Null
                 Save $row (Join-Path $dir 'row.json') }
-            foreach ($task in 'T1', 'T3', 'T7') { foreach ($i in 1..20) { & $make $o 'O' $task 1000 $i; & $make $native 'Native' $task 600 $i; & $make $o 'G' $task 600 $i } }
-            Save @{ n = 20 } (Join-Path $temp 'order.json')
+            $position = 0
+            $entries = @(foreach ($block in 1..15) { foreach ($task in $spec.main.tasks) { foreach ($cell in @(@($o, 'O', 1000), @($native, 'Native', 600), @($o, 'G', 600))) {
+                            $position++; & $make $cell[0] $cell[1] $task $cell[2] $block $position; @{ position = $position; block = $block } } } })
+            Save @{ stage = 'main'; rows = $entries } (Join-Path $temp 'order.json')
             $summary = & (Join-Path $here 'parse.ps1') -Summary $rows -Order (Join-Path $temp 'order.json') | ConvertFrom-Json -Depth 20
-            Check 'verdicts against O and Native' (($summary.comparisons | ForEach-Object { "$($_.tokens[0].nonInferiority)/$($_.tokens[0].superiority)/$($_.success.nonInferiority)" }) -join ' ') 'supported/supported/supported supported/not shown/supported'
+            Check 'verdicts against O and Native' "$($summary.result): $(($summary.looks[0].comparisons | ForEach-Object { "$($_.against) $($_.tokens[0].verdict)/$($_.success.verdict)" }) -join ', ')" 'undecided: O below/supported, Native undecided/supported'
         } finally {
             if (Test-Path $temp) { Remove-Item -Recurse -Force $temp }
         }

@@ -504,6 +504,12 @@ fn arguments() {
     assert_eq!(parse_args::<&str>(&[]), Some(Options::default()));
     assert_eq!(parse_args(&["--legacy-only"]), Some(legacy(true)));
     assert_eq!(parse_args(&["--legacy-only", "--legacy-only"]), None);
+    let held_out = Options {
+        held_out: true,
+        ..Options::default()
+    };
+    assert_eq!(parse_args(&["--held-out"]), Some(held_out));
+    assert_eq!(parse_args(&["--held-out", "--held-out"]), None);
     assert_eq!(parse_args(&["--other"]), None);
     assert_eq!(parse_args(&["--LEGACY-ONLY"]), None);
 
@@ -795,4 +801,170 @@ async fn dataset_shift_gives_each_instance_other_records() {
         session.cancel().await.unwrap();
     }
     assert_eq!(total, 10021);
+}
+
+/// next-measurement S2: the memo, pinned apart from the server's copy.
+const MEMO: &str = "Planning memo, week 14. The quarterly review moves from Thursday to Friday because the main room is being repainted. Coffee will be served in the small kitchen, not in the lobby. Mira asks everyone to send their slides by Wednesday noon. Facilities will lock the north door at six every evening this week. Last week we agreed that Dana would present the budget, since she prepared most of it. Dana has since been asked to join the client visit, which falls on the same Friday, so she cannot present. In that case the budget goes to whoever joined the team most recently, as the team decided in January. Of the current members, Dana joined in 2021, Mira in 2022, Tomas in 2023, Lena in February of this year and Arjun in May of this year. Lena will still chair the session. Parking passes are at the front desk. Please do not book the main room for the following Monday.";
+
+async fn connect_held_out(rev: Rev) -> Session {
+    let client_io = start_server(Options {
+        held_out: true,
+        ..Options::default()
+    });
+    tokio::time::timeout(
+        STEP,
+        Client::default().serve_with_lifecycle(client_io, lifecycle(rev)),
+    )
+    .await
+    .expect("connect within the step limit")
+    .expect("client starts")
+}
+
+/// The object of a successful result, which its one text block holds too.
+async fn object(session: &Session, name: &str, args: Value) -> Value {
+    let result = complete(session, name, args).await;
+    assert_eq!(result.is_error, Some(false), "{name}: {:?}", texts(&result));
+    let value = result
+        .structured_content
+        .clone()
+        .expect("structuredContent");
+    assert_eq!(texts(&result), [value.to_string()]);
+    value
+}
+
+async fn error_text(session: &Session, name: &str, args: Value) -> String {
+    let result = complete(session, name, args).await;
+    assert_eq!(result.is_error, Some(true), "{name}");
+    texts(&result).concat()
+}
+
+#[tokio::test]
+async fn held_out_adds_four_tools_after_the_default_catalog() {
+    for rev in [Rev::Legacy, Rev::Modern] {
+        let (plain, _) = connect(false, rev).await;
+        let default = plain.list_tools(None).await.unwrap().tools;
+        assert_eq!(default.len(), 16);
+        let held = connect_held_out(rev).await;
+        let all = held.list_tools(None).await.unwrap().tools;
+        assert_eq!(all.len(), 20);
+        assert_eq!(all[..16], default[..]);
+        let added: Vec<_> = all[16..]
+            .iter()
+            .map(|t| (t.name.as_ref(), t.description.as_deref().unwrap()))
+            .collect();
+        assert_eq!(
+            added,
+            [
+                (
+                    "inventory",
+                    "Returns how many units of an item are in stock."
+                ),
+                (
+                    "step",
+                    "Applies step n to this server's running code and returns the new code."
+                ),
+                (
+                    "put",
+                    "Stores a value under a key once and returns a receipt."
+                ),
+                ("memo", "Returns this week's planning memo as text."),
+            ]
+        );
+        // No answer of next-measurement S2 or S3 stands in a description.
+        for tool in &all {
+            let description = tool.description.as_deref().unwrap();
+            for answer in [
+                "63", "2503", "10021", "228", "4514", "23565", "Arjun", "500500",
+            ] {
+                assert!(!description.contains(answer), "{}: {answer}", tool.name);
+            }
+        }
+        // Without the option the four names are unknown tools.
+        for name in ["inventory", "step", "put", "memo"] {
+            let Err(ServiceError::McpError(error)) = call(&plain, name, json!({})).await else {
+                panic!("{name} answered without --held-out")
+            };
+            assert_eq!(error.code.0, -32602, "{name}");
+        }
+        plain.cancel().await.unwrap();
+        held.cancel().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn held_out_tools_give_the_answers_of_their_tasks() {
+    for rev in [Rev::Legacy, Rev::Modern] {
+        let session = connect_held_out(rev).await;
+        assert_eq!(
+            object(&session, "inventory", json!({"item": "CW-1138"})).await,
+            json!({"item": "CW-1138", "count": 228})
+        );
+
+        // One by one, steps 1, 2 and 3 end at the answer of H2.
+        for (n, code) in [(1, 3148), (2, 7865), (3, 4514)] {
+            assert_eq!(
+                object(&session, "step", json!({"n": n})).await,
+                json!({"n": n, "code": code})
+            );
+        }
+
+        for (key, value, receipt) in [("north", 12, 8299), ("south", 7, 8368), ("west", 5, 6898)] {
+            assert_eq!(
+                object(&session, "put", json!({"key": key, "value": value})).await,
+                json!({"key": key, "receipt": receipt})
+            );
+        }
+        assert_eq!(8299 + 8368 + 6898, 23565);
+        assert_eq!(
+            error_text(&session, "put", json!({"key": "east", "value": 30})).await,
+            tools::PUT_QUOTA_TEXT
+        );
+        assert_eq!(
+            error_text(&session, "put", json!({"key": "north", "value": 12})).await,
+            tools::PUT_STORED_TEXT
+        );
+        // The refused value stored nothing, and 25 is still within the quota.
+        assert_eq!(
+            object(&session, "put", json!({"key": "east", "value": 25})).await,
+            json!({"key": "east", "receipt": 6752})
+        );
+
+        let memo = complete(&session, "memo", json!({})).await;
+        assert_eq!(texts(&memo), [MEMO]);
+        assert_eq!(memo.is_error, Some(false));
+        assert_eq!(memo.structured_content, None);
+
+        for (name, bad) in [
+            ("inventory", json!({})),
+            ("inventory", json!({"item": ""})),
+            ("inventory", json!({"item": "x".repeat(33)})),
+            ("step", json!({"n": 0})),
+            ("step", json!({"n": 10})),
+            ("put", json!({"key": "North", "value": 1})),
+            ("put", json!({"key": "a".repeat(17), "value": 1})),
+            ("put", json!({"key": "a", "value": 101})),
+            ("put", json!({"key": "a"})),
+            ("memo", json!({"x": 1})),
+        ] {
+            assert_eq!(
+                error_text(&session, name, bad.clone()).await,
+                tools::ARGUMENT_ERROR_TEXT,
+                "{name} {bad}"
+            );
+        }
+        session.cancel().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn steps_called_together_finish_in_reverse_order() {
+    let session = connect_held_out(Rev::Modern).await;
+    let (one, two, three) = tokio::join!(
+        object(&session, "step", json!({"n": 1})),
+        object(&session, "step", json!({"n": 2})),
+        object(&session, "step", json!({"n": 3})),
+    );
+    assert_eq!(three, json!({"n": 3, "code": 3182}));
+    assert_ne!(one["code"], two["code"]);
+    session.cancel().await.unwrap();
 }
