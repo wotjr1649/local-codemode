@@ -3,7 +3,7 @@ Status: draft
 
 ## Problem
 
-In the first Codex pilot of [perf-effect-proof](../perf-effect-proof/intent.md) (spec S11, codex-cli 0.180.0), 2 of the 6 G runs (T3, T1) gave a wrong answer because the model never found the Gateway's tools: its `tool_search` queries ("+s1 dataset", "mcp__codemode", "dataset") came back empty and it gave up. 3 of the 4 right G runs also began with empty searches. `run_code` itself did not fail.
+In the first Codex pilot of [perf-effect-proof](../../perf-effect-proof/intent.md) (spec S11, codex-cli 0.180.0), 2 of the 6 G runs (T3, T1) gave a wrong answer because the model never found the Gateway's tools: its `tool_search` queries ("+s1 dataset", "mcp__codemode", "dataset") came back empty and it gave up. 3 of the 4 right G runs also began with empty searches. `run_code` itself did not fail.
 
 Codex defers MCP tools and lists the Gateway to the model only as "Deferred tool namespaces: - mcp__codemode", with no description. Read from the rust-v0.180.0 source: the namespace description is the server's `instructions` from the initialize result (`codex-mcp/src/rmcp_client.rs` lines 1189 and 1448); the model sees its first line, at most 250 characters (`core/src/context/world_state/tools.rs`); and the whole text joins the search text of every tool of that server (`core/src/tools/handlers/mcp.rs` line 773), over which `tool_search` ranks with BM25. The Gateway sends no instructions (`crates/codemode-gateway/src/server.rs` `get_info`), and its three tool descriptions name no server. So in O and Native the server names s1 to s8 are in the search text (as server names), while in G no word of them is, and a query naming a server finds nothing.
 
@@ -15,7 +15,7 @@ Codex defers MCP tools and lists the Gateway to the model only as "Deferred tool
 
 ## Affected users and systems
 
-The Gateway's initialize (2025-11-25) and `server/discover` (2026-07-28) results in mode G; the golden vectors that pin them; [gateway §10.4](../../specs/gateway.md#104-tools-per-mode); the model context of every G session in both Hosts (226 characters with 8 servers); the version that perf-effect-proof names for its model runs (listed in the spec, edited by its own revision).
+The Gateway's initialize (2025-11-25) and `server/discover` (2026-07-28) results in mode G; the golden vectors that pin them; [gateway §10.4](../../../specs/gateway.md#104-tools-per-mode); the model context of every G session in both Hosts (226 characters with 8 servers); the version that perf-effect-proof names for its model runs (listed in the spec, edited by its own revision).
 
 ## Constraints
 
