@@ -194,6 +194,24 @@ A lock's age, a failed request or a missing Worker is never a reason to delete i
 ## Troubleshooting
 
 - Claude Code in mode G: when Claude Code passes `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1` to it, the Gateway writes one warning line to stderr and proceeds (otherwise it proceeds; only `0` is reported as a match). A settings `env` value replaces the shell value, and a project `.claude/settings.local.json` value does not reach the Gateway for this variable. Start the session with `--settings <file>` holding `{"env": {"CLAUDE_CODE_EXPERIMENTAL_CODE_MODE": "0"}}`. Details: [gateway §1](docs/specs/gateway.md#1-execution-modes).
+- Codex's code mode (checked with codex-cli 0.180.0): Codex turns on its own code mode by default. The model then calls `run_code` from inside Codex's `exec`, not directly. This works, and the code passed to `run_code` still runs only in our Worker, but the code around it runs in a Codex process outside our isolation. The published measurements do not cover this form. `doctor --host codex` reads no Codex setting, so it reports `nested_code_mode` as `UNVERIFIED`.
+
+  To have `run_code` called directly, signed in to Codex:
+
+  1. Run the lines below in PowerShell 7. If an error appears, stop.
+
+     ```powershell
+     $file = Join-Path ($env:CODEX_HOME ?? "$HOME\.codex") 'catalog-direct.json'
+     [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+     $list = [Text.Json.Nodes.JsonNode]::Parse((codex debug models) -join "`n")
+     foreach ($model in $list['models']) { $model['tool_mode'] = 'direct' }
+     [IO.File]::WriteAllText($file, $list.ToJsonString())
+     "model_catalog_json = '$file'"
+     ```
+
+  2. Put the line printed last at the top of Codex's `config.toml` and restart Codex. If it already has a `model_catalog_json` line, replace that line with this one.
+
+  The file is a fixed copy, so new models do not appear by themselves. To get them, delete that line from `config.toml` and start again at step 1. `tool_mode` is not in Codex's documentation, so it may change in a later version.
 
 ## Development documents
 

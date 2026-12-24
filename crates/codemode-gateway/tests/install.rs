@@ -452,7 +452,7 @@ fn version_3_warns_and_observes() {
 
     let d = doctor_with(&install, &["--host", "codex"], &env);
     assert_eq!(d["hint"], "contradiction");
-    assert_eq!(d["nested_code_mode"], true);
+    assert_eq!(d["nested_code_mode"], "UNVERIFIED");
     assert_eq!(
         (d["host"].as_str(), d["mode"].as_str()),
         (Some("codex"), Some("G"))
@@ -460,11 +460,13 @@ fn version_3_warns_and_observes() {
     assert!(!d.as_object().unwrap().contains_key("profile"));
     assert_eq!(d["observation"]["status"], "observed");
     assert_eq!(d["observation"]["host"], "claude-code");
+    let claude = doctor_with(&install, &["--host", "claude-code"], &env);
+    assert_eq!(claude["nested_code_mode"], true);
     // Without the variable there is no warning and no contradiction.
     let d = doctor(&install, &["--host", "codex"]);
     assert_eq!(
-        (d["hint"].as_str(), d["nested_code_mode"].as_bool()),
-        (Some("UNVERIFIED"), Some(false))
+        (d["hint"].as_str(), d["nested_code_mode"].as_str()),
+        (Some("UNVERIFIED"), Some("UNVERIFIED"))
     );
     let mut gw = Gw::serve(&install, &["--host", "codex"]);
     gw.initialize("codex-mcp-client");

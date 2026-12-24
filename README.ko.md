@@ -194,6 +194,24 @@ IPv4 루프백, IPv6 루프백, 자체 주소에서 OS 오류 코드 없는 연�
 ## 문제 해결
 
 - Claude Code의 G 모드: Claude Code가 Gateway에 `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1`을 넘기면 Gateway는 stderr에 경고 한 줄을 쓰고 진행한다(그 밖에도 진행하며, `0`일 때만 일치로 보고한다). 설정 `env` 값이 셸 값을 대체하고, 프로젝트 `.claude/settings.local.json` 값은 이 변수에 대해 Gateway에 전달되지 않는다. `{"env": {"CLAUDE_CODE_EXPERIMENTAL_CODE_MODE": "0"}}`을 담은 파일로 `--settings <file>`을 주어 세션을 시작한다. 자세한 내용은 [gateway §1](docs/specs/gateway.md#1-execution-modes)을 본다.
+- Codex의 code mode(codex-cli 0.180.0에서 확인): Codex는 기본으로 자신의 code mode를 켠다. 그러면 모델은 `run_code`를 직접 부르지 않고 Codex의 `exec` 안에서 부른다. 이렇게도 동작하고 `run_code`에 넘긴 코드는 여전히 이 도구의 Worker에서만 돌지만, 그 바깥 코드는 이 도구의 격리 밖에 있는 Codex의 프로세스에서 돈다. 공개한 측정 결과는 이 형태를 다루지 않는다. `doctor --host codex`는 Codex 설정을 읽지 않으므로 `nested_code_mode`를 `UNVERIFIED`로 보고한다.
+
+  `run_code`를 직접 부르게 하려면 Codex에 로그인한 상태에서:
+
+  1. PowerShell 7에서 아래 줄을 실행한다. 오류가 나오면 멈춘다.
+
+     ```powershell
+     $file = Join-Path ($env:CODEX_HOME ?? "$HOME\.codex") 'catalog-direct.json'
+     [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+     $list = [Text.Json.Nodes.JsonNode]::Parse((codex debug models) -join "`n")
+     foreach ($model in $list['models']) { $model['tool_mode'] = 'direct' }
+     [IO.File]::WriteAllText($file, $list.ToJsonString())
+     "model_catalog_json = '$file'"
+     ```
+
+  2. 마지막에 출력된 줄을 Codex `config.toml`의 맨 위에 넣고 Codex를 다시 시작한다. 이미 `model_catalog_json` 줄이 있으면 그 줄을 이 줄로 바꾼다.
+
+  이 파일은 고정된 사본이라 새 모델이 자동으로 나타나지 않는다. 새로 받으려면 `config.toml`에서 그 줄을 지우고 1번부터 다시 한다. `tool_mode`는 Codex 문서에 없는 설정이므로 이후 버전에서 달라질 수 있다.
 
 ## 개발 문서
 

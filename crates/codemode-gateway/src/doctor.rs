@@ -295,7 +295,12 @@ pub fn build_for(i: &Inputs, exact: bool) -> Value {
         "settings_detail": settings_failure.and_then(|r| r.detail.as_deref()),
         "host": i.host.map(|h| HostCategory::from(h).as_str()),
         "mode": i.profile.as_ref().map(|(_, p)| mode_str(p.mode)),
-        "nested_code_mode": i.hint == Some(HintResult::Contradiction),
+        // doctor reads no Codex setting, and Codex turns its code mode on by default (gateway §1).
+        "nested_code_mode": if i.host == Some(Host::Codex) {
+            json!("UNVERIFIED")
+        } else {
+            json!(i.hint == Some(HintResult::Contradiction))
+        },
         "hint": i.hint.map(HintResult::as_str),
         "job_probe": i.job_probe.as_str(),
         // Counts only (S12): no server ID, command, URL, argument or value.

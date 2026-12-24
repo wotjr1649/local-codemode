@@ -434,7 +434,7 @@ fn object_shape_and_unresolved_inputs() {
         assert!(none[member].is_null(), "{member}");
     }
     assert_eq!(none["host"], "codex");
-    assert_eq!(none["nested_code_mode"], false);
+    assert_eq!(none["nested_code_mode"], "UNVERIFIED");
     assert!(none["hint"].is_null());
     // With a resolved root the closed name and the reason are reported, and a missing Host entry stays null.
     let refused = build(&Inputs {
@@ -480,7 +480,23 @@ fn object_shape_and_unresolved_inputs() {
         (v3["mode"].as_str(), v3["host"].as_str()),
         (Some("G"), Some("codex"))
     );
-    assert_eq!(v3["nested_code_mode"], true);
+    // Codex nests by default and doctor reads no Codex setting; the variable decides for the other Host.
+    assert_eq!(v3["nested_code_mode"], "UNVERIFIED");
+    let claude = build(&Inputs {
+        root: Ok(&t.0),
+        settings: Ok(()),
+        host: Some(Host::ClaudeCode),
+        profile: Some(("cc-g", profile(Mode::G))),
+        hint: Some(HintResult::Contradiction),
+        job_probe: JobResult::Ok,
+        registry: Some(&none_registered),
+        core: SynthCheck::Present,
+        worker: SynthCheck::Missing,
+        expected_version: None,
+        os: OsCheck::UNAVAILABLE,
+        supported_revisions: &revs,
+    });
+    assert_eq!(claude["nested_code_mode"], true);
     assert_eq!(none["core"], "link");
     // The pointer value is reported as it is given, and null when there is none.
     assert_eq!(full["expected_version"], serde_json::Value::Null);
