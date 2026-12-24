@@ -23,15 +23,15 @@ Registered servers (server_id): <id>, <id>, ...
 
 ### S2. Which names
 
-- Exactly the servers of the start's registry snapshot that the decision of [gateway §10.5](../../specs/gateway.md#105-broker-decision) allows as `Server(id)`: effective (the global servers plus the matched repository's) and with an `allow` other than `[]`. A server with an unresolved reference stays, as `search_tools` names it in its `pending` or `unavailable` lines; a server with `allow: []` is left out, as `search_tools` skips it. So the text never names a server that `search_tools` could not name in the same process.
-- IDs come only from the user settings file and match `[a-z0-9-]{1,32}` ([gateway §10.2](../../specs/gateway.md#102-settings-profiles-and-registration)): no space, line break, quote or punctuation other than `-`. An ID can spell words (`ignore-rules`), but only the user writes it, with the trust of the command line it registers; no repository file, server, tool output or Worker can add or change one.
+- Exactly the servers of the start's registry snapshot that the decision of [gateway §10.5](../../../specs/gateway.md#105-broker-decision) allows as `Server(id)`: effective (the global servers plus the matched repository's) and with an `allow` other than `[]`. A server with an unresolved reference stays, as `search_tools` names it in its `pending` or `unavailable` lines; a server with `allow: []` is left out, as `search_tools` skips it. So the text never names a server that `search_tools` could not name in the same process.
+- IDs come only from the user settings file and match `[a-z0-9-]{1,32}` ([gateway §10.2](../../../specs/gateway.md#102-settings-profiles-and-registration)): no space, line break, quote or punctuation other than `-`. An ID can spell words (`ignore-rules`), but only the user writes it, with the trust of the command line it registers; no repository file, server, tool output or Worker can add or change one.
 
 ### S3. When and where
 
 - Mode G only. Mode H sends no instructions, as today: each H tool is listed under `<server_id>__<tool_id>` with the server's own description, H was not seen failing and is not measured, and its text would need other words (no `run_code`). Mode X does not exist (gateway §1, on hold).
-- The text is built from the registration and the effective mode, both fixed before the Gateway is built: with `--host` from its value, without it from the first client identity, read before the session is built ([gateway §10.3](../../specs/gateway.md#103-start-mode-hints-and-host-identity)); the text itself names no Host. `get_info` carries it, so `initialize` (2025-11-25, `InitializeResult.instructions`) and `server/discover` (2026-07-28, `DiscoverResult.instructions`, which rmcp 3.13.0 copies from `get_info`) carry the same bytes. A 2026-07-28 Host that never sends `server/discover` gets no instructions; that revision has no other place for them.
+- The text is built from the registration and the effective mode, both fixed before the Gateway is built: with `--host` from its value, without it from the first client identity, read before the session is built ([gateway §10.3](../../../specs/gateway.md#103-start-mode-hints-and-host-identity)); the text itself names no Host. `get_info` carries it, so `initialize` (2025-11-25, `InitializeResult.instructions`) and `server/discover` (2026-07-28, `DiscoverResult.instructions`, which rmcp 3.13.0 copies from `get_info`) carry the same bytes. A 2026-07-28 Host that never sends `server/discover` gets no instructions; that revision has no other place for them.
 - Building it reads no file, starts no link, reads no catalog, waits for nothing and sends nothing; `initialize` and `server/discover` keep their sends and starts.
-- Settings changed while the process runs: the text describes the snapshot this process serves, like every Broker decision ([gateway §12.2](../../specs/gateway.md#122-settings-origin-and-format-selection): editing the file does not change a running snapshot). The new set shows from the next Gateway process, a new Host session.
+- Settings changed while the process runs: the text describes the snapshot this process serves, like every Broker decision ([gateway §12.2](../../../specs/gateway.md#122-settings-origin-and-format-selection): editing the file does not change a running snapshot). The new set shows from the next Gateway process, a new Host session.
 
 ### S4. Size
 
@@ -62,7 +62,7 @@ The change is likely to help the G arm find its tools; that is not proven until 
 
 ## Contracts changed
 
-[gateway §10.4](../../specs/gateway.md#104-tools-per-mode) gets one bullet. In `docs/specs/gateway.md`, insert it after the `run_code` item of the G tool list and before the bullet "H lists one tool per tool that is allowed":
+[gateway §10.4](../../../specs/gateway.md#104-tools-per-mode) gets one bullet. In `docs/specs/gateway.md`, insert it after the `run_code` item of the G tool list and before the bullet "H lists one tool per tool that is allowed":
 
 ```text
 - Server instructions (G only): the `initialize` result (2025-11-25) and the `server/discover` result (2026-07-28)
