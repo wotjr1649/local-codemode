@@ -1,0 +1,15 @@
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"turn_context","payload":{"model":"gpt-6.1-sol","effort":"high"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"tool_search_call","call_id":"s","execution":"client","arguments":{"query":"dataset"}}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"tool_search_output","call_id":"s","tools":[]}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":270,"cached_input_tokens":90,"cache_write_input_tokens":0,"output_tokens":30,"reasoning_output_tokens":6,"total_tokens":300}},"rate_limits":null}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call","name":"dataset","call_id":"i1","namespace":"mcp__s1","arguments":"{\"page\":1}"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"i1","output":"page"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call","name":"dataset","call_id":"i2","namespace":"mcp__s1","arguments":"{\"page\":2}"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"i2","output":"page"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call","name":"dataset","call_id":"i3","namespace":"mcp__s1","arguments":"{\"page\":3}"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"i3","output":"page"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call","name":"dataset","call_id":"i4","namespace":"mcp__s1","arguments":"{\"page\":4}"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"i4","output":"page"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":540,"cached_input_tokens":180,"cache_write_input_tokens":0,"output_tokens":60,"reasoning_output_tokens":12,"total_tokens":600}},"rate_limits":null}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":540,"cached_input_tokens":180,"cache_write_input_tokens":0,"output_tokens":60,"reasoning_output_tokens":12,"total_tokens":600}},"rate_limits":null}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":900,"cached_input_tokens":300,"cache_write_input_tokens":0,"output_tokens":100,"reasoning_output_tokens":20,"total_tokens":1000}},"rate_limits":null}}

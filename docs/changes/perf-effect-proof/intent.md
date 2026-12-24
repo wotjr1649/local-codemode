@@ -8,7 +8,7 @@ The owner made a marketplace listing outside this repository conditional on proo
 ## Outcome
 
 - For Claude Code first, a fixed task set and harness measure `run_code` (G) against plain MCP calls (O) and Claude Code's own code mode (Native): (a) total tokens and turns, (b) task success, (c) added latency per run, (d) CPU time and memory of the session's whole process tree. Tokens and success are judged for non-inferiority and then, only where that is supported, for superiority, by rules fixed before the runs. Wall time, latency, CPU time, memory and startup latency are published as measured, without a verdict, including results on which local-codemode is worse.
-- Three steps, each with its own approval: latency without a model, a pilot of 18 runs, and the main measurement of 180 to 480 runs (spec S8.3), approved only after the pilot's cost is known. Latency is measured on v0.3.1 as the "before" and again, with CPU time and memory, on v0.3.1 and the next version in one session as the "after" (spec S8.1); the pilot and the main measurement run on the next version only.
+- Three steps, each with its own approval: latency without a model, a pilot of 18 runs, and the main measurement of 180 to 480 runs (spec S8.3), approved only after the pilot's cost is known. Latency is measured on v0.3.1 as the "before" and again, with CPU time and memory, on v0.3.1 and the next version (v0.4.0) in one session as the "after" (spec S8.1); the pilots and the main measurements run on v0.5.0 only, the release whose Gateway instructions, G tool texts and search were changed after the v0.4.1 pilots (spec S8.2).
 - The results support, refute or leave undecided each claim of the spec, under the gateway §6 claim rules, and are recorded in ignored evidence with a redacted summary.
 - The latency step keeps the cost of 16 serial calls on both versions, so that the parallel calls of the next version can be compared with v0.3.1.
 - An architecture comparison with Claude Code Code Mode, Codex code mode, Cloudflare Code Mode, cmcp, Skarn and Bifrost Code Mode rests on their primary sources and published numbers, each with its measurement conditions.
@@ -31,6 +31,12 @@ Owner decisions of 2026-12-24 (UI): CPU time and memory are measured and compare
 
 Owner decisions of 2026-12-22 (UI): Claude Code first; the design covers latency without a model, then a pilot of 18 runs, then the main measurement of 180 runs only after the pilot cost is known; Codex waits; design scope only, and every run needs its own approval.
 
+Owner decisions of 2026-12-24 (UI): Codex is measured too, as its own batch (spec S11) with its own design and run approvals: model gpt-6.1-sol at effort high (the owner's daily setting, chosen knowing that its instructions name `functions.exec`), the three MCP resource tools accepted in every arm and counted, each Host its own family of eight tests, and a dedicated Codex home in which the owner signs in personally. The Codex pilot comes first, then the main measurements of both Hosts one after the other, each run with its own approval. Claude Code's rules, margins and runs are unchanged, and no claim compares or pools the two Hosts; this supersedes "Codex waits" above.
+
+Owner decision of 2026-12-24 (UI), after the first pilots: v0.4.1 carries the Gateway's MCP instructions ([server-instructions](../archive/server-instructions/intent.md)); after its release both Hosts get a new pilot of 18 runs, then the main runs, each with its own approval. Every model run moves from the next version (v0.4.0) to v0.4.1; the first pilots on v0.4.0 stay on record as the reason for the change, are never pooled with later runs and give no n (spec S8.2). Rules, margins and tasks are unchanged.
+
+Owner decisions of 2026-12-24 (UI), after the v0.4.1 pilots: a new version first, then its measurement, so the Claude Code main measurement on v0.4.1 was stopped before its first run; the Gateway's instructions, G tool texts and search change ([fewer-requests](../archive/fewer-requests/intent.md), D-26) and ship with removable drives as v0.5.0; both Hosts get new pilots of 18 runs on v0.5.0, then the main runs, each with its own approval. This supersedes v0.4.1 as the release of every model run; the v0.4.0 and v0.4.1 pilots and the candidate trials stay on record, are never pooled and give no s or n (spec S8.2). Rules, margins and tasks are unchanged.
+
 Owner decisions of 2026-12-20 (UI) that still hold:
 
 - No measurement, real MCP connection or Native run without separate approval.
@@ -42,7 +48,7 @@ Owner decisions of 2026-12-20 (UI) that still hold:
 
 Owner decisions of 2026-12-22 (UI), after the first draft: latency without a model runs on release v0.3.1, the installed one, taken from its published assets, as the "before", and the same script runs again on the next version; the pilot and the main measurement run on the next version, not on v0.3.1; parallel and asynchronous tool calls and a longer run limit are decided for the next version without a measurement first.
 
-Superseded by the 2026-12-22 revision: the v0.1.1 pin; the limit of 8 effective servers (v0.3.1 allows 64; 8 is now only the chosen scale); the H arm and the Codex arms (not measured here); the 48-run pilot.
+Superseded by the 2026-12-22 revision: the v0.1.1 pin; the limit of 8 effective servers (v0.3.1 allows 64; 8 is now only the chosen scale); the H arm (not measured here); the Codex arms, which return as the separate Codex batch of spec S11; the 48-run pilot.
 
 ## Findings that shape the scope (from primary sources; details in ignored notes)
 
@@ -70,12 +76,13 @@ None for the draft. Every run remains a separate approval.
 ## Acceptance criteria
 
 1. The task set, harness, arms, metrics, margins and verdict rules are fixed in an approved spec before the runs they govern.
-2. Every result is recorded with the release, Claude Code version, model, settings and repetitions; unrun arms are NOT_RUN and arms the boundary forbids are BLOCKED.
+2. Every result is recorded with the release, Host and its version, model, settings and repetitions; unrun arms are NOT_RUN and arms the boundary forbids are BLOCKED.
 3. Each claim of the spec is marked supported, refuted or undecided by the approved rule; no claim outside gateway §6.
 4. The architecture comparison cites a primary source for every fact and states each published number's conditions.
 5. Every improvement candidate has a recorded disposition.
 6. CPU time and memory of every latency, footprint and model run are recorded with their source (Job accounting, kept handle or sample) and published per group, without a verdict.
+7. Codex results come from the Codex batch alone, under the same tasks and rules, with their own runs, n and error statement, and are never compared or pooled with Claude Code results.
 
 ## Scope, exclusions, dependencies and permissions
 
-In: measurement design, harness, the synthetic server options it needs, runs, comparison and the candidate dispositions. Out: Codex and H measurements, real MCP servers, mixed sessions, the contracts and implementation of parallel calls and a longer run limit (their own change), running third-party implementations on this PC, changing the claim rules without an owner decision, the marketplace listing itself. Step 1 depends only on the v0.3.1 published assets (the same bytes as the owner's install; no installation); its second run, the pilot and the main measurement depend on the release of the next version, and the model runs on the owner's model authority. Needs owner authority for design approval, every run, spending and any Git publication.
+In: measurement design, harness, the synthetic server options it needs, runs, comparison and the candidate dispositions. Out: H measurements, any comparison or pooling of Claude Code and Codex results, real MCP servers, mixed sessions, the contracts and implementation of parallel calls and a longer run limit (their own change), running third-party implementations on this PC, changing the claim rules without an owner decision, the marketplace listing itself. Step 1 depends only on the v0.3.1 published assets (the same bytes as the owner's install; no installation); its second run depends on the release of v0.4.0, the pilots and the main measurements on the release of v0.5.0, and the model runs on the owner's model authority. Needs owner authority for design approval, every run, spending and any Git publication.
