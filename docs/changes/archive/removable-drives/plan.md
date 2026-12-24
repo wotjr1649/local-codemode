@@ -60,7 +60,7 @@ The end of the v0.4.1 measurement; the owner's approvals; the owner's NTFS stick
 
 ## Decided
 
-The owner decided the three points in the intent's Decisions on 2026-12-24 (chat and UI), and decided earlier that network drives stay refused ([D-19](../../specs/decisions.md#d-19) (4)).
+The owner decided the three points in the intent's Decisions on 2026-12-24 (chat and UI), and decided earlier that network drives stay refused ([D-19](../../../specs/decisions.md#d-19) (4)).
 
 ## Rejected alternatives
 

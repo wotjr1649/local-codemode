@@ -285,7 +285,7 @@ No open disagreement is recorded. These vectors were not run against the impleme
 
 Approved by the owner on 2026-12-24 (UI), fewer-requests and the version 0.5.0: the new hashes in the table below of
 nine vectors with the new instructions or G tool descriptions
-(`docs/changes/fewer-requests`, spec S1 and S2): `g-discovery`, `g-display-and-closed`, `g-no-servers`, `g-run-code`,
+(`docs/changes/archive/fewer-requests`, spec S1 and S2): `g-discovery`, `g-display-and-closed`, `g-no-servers`, `g-run-code`,
 `g-run-code-legacy-synth`, `initialize-identity-mismatch`, `initialize-proposes-2026`, `initialize-third-revision` and
 `2026-07-28/g-list-downstream-error`. `g-discovery` also appends one `search_tools` step, `{"query": "synth echo"}`, that
 expects the items of its `echo` step. In the version 0.5.0 every other changed vector differs only in the version string,

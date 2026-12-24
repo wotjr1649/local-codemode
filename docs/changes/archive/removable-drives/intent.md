@@ -3,7 +3,7 @@ Status: draft
 
 ## Problem
 
-One lettered drive of kind `removable` refuses every `run_code` at probe, even when nobody uses it, because `TESTED_DRIVE_KINDS` is `["fixed"]` (`crates/codemode-sandbox/src/windows/gate.rs`; [native-gate §9](../../specs/native-gate.md#9-implementation-and-preservation) Volume limits, [conformance §10](../../specs/conformance.md#10-release-run-on-the-release-bytes) P5-10 BLOCKED). People keep data on USB sticks and will query it through an MCP server they registered, which runs outside the Worker. A USB disk that Windows reports as fixed already works (lead check 2026-12-24 on a healthy NTFS disk).
+One lettered drive of kind `removable` refuses every `run_code` at probe, even when nobody uses it, because `TESTED_DRIVE_KINDS` is `["fixed"]` (`crates/codemode-sandbox/src/windows/gate.rs`; [native-gate §9](../../../specs/native-gate.md#9-implementation-and-preservation) Volume limits, [conformance §10](../../../specs/conformance.md#10-release-run-on-the-release-bytes) P5-10 BLOCKED). People keep data on USB sticks and will query it through an MCP server they registered, which runs outside the Worker. A USB disk that Windows reports as fixed already works (lead check 2026-12-24 on a healthy NTFS disk).
 
 ## Outcome
 

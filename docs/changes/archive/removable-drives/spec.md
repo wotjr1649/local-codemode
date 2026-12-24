@@ -23,7 +23,7 @@ These parts need no change (read in `crates/codemode-cli/src/conformance.rs`):
 
 ### R3. Release evidence
 
-The release's full conformance ([conformance §6](../../specs/conformance.md#6-regression-failure-and-retry)) runs with the owner's NTFS USB stick attached, never formatted or reset. In `smoke` and `file-canary`, the report's `probe.drives` must show the stick's letter with kind `removable`, and the `file-canary` `volumes` must show the same letter with file system `NTFS`. Both cases must be matched. P5-10 for removable records what that run shows. If it does not pass, no release is published with `removable` in the set.
+The release's full conformance ([conformance §6](../../../specs/conformance.md#6-regression-failure-and-retry)) runs with the owner's NTFS USB stick attached, never formatted or reset. In `smoke` and `file-canary`, the report's `probe.drives` must show the stick's letter with kind `removable`, and the `file-canary` `volumes` must show the same letter with file system `NTFS`. Both cases must be matched. P5-10 for removable records what that run shows. If it does not pass, no release is published with `removable` in the set.
 
 ### R4. Limits
 
@@ -52,9 +52,9 @@ The release's full conformance ([conformance §6](../../specs/conformance.md#6-r
 
 ## Contracts changed
 
-- [native-gate §9](../../specs/native-gate.md#9-implementation-and-preservation) Volume limits: the set and the R4 limits.
-- [conformance](../../specs/conformance.md): §4 `file-canary` other volumes ("fixed" becomes "fixed or removable"); the §10 P5-10 row (removable recorded from the release run; network stays refused).
-- [decisions](../../specs/decisions.md): a new entry with the owner's three decisions.
+- [native-gate §9](../../../specs/native-gate.md#9-implementation-and-preservation) Volume limits: the set and the R4 limits.
+- [conformance](../../../specs/conformance.md): §4 `file-canary` other volumes ("fixed" becomes "fixed or removable"); the §10 P5-10 row (removable recorded from the release run; network stays refused).
+- [decisions](../../../specs/decisions.md): a new entry with the owner's three decisions.
 - README.md and README.ko.md requirements: the set, the R4 limits and the BitLocker sentence.
 
 ## Preservation

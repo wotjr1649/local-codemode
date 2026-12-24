@@ -3,7 +3,7 @@ Status: draft
 
 ## Problem
 
-In the Codex pilot of [perf-effect-proof](../perf-effect-proof/intent.md) on v0.4.1 (codex-cli 0.180.0, gpt-6.1-sol, high), a G run made 5 to 8 model requests where Native made 3 or 4, and every extra request carries the whole context again. Beyond the one `tool_search` that Codex needs to load a deferred MCP tool, the extra requests come from our own fixed text: the Gateway's instructions, the only text of ours that Codex shows before a tool is loaded, name `search_tools` and `get_tool_definition` first ("search_tools and get_tool_definition find their tools"), so the model loads them first, in pieces, and calls them as Host operations before `run_code`. That `tools.search` and `tools.describe` work inside the code is said only in the `run_code` description, which the model sees after loading `run_code`. In one run the query "s1 dataset" found nothing, because `search_tools` matches the whole query as one substring of tool_id, title or description and never the server ID, which cost another request.
+In the Codex pilot of [perf-effect-proof](../../perf-effect-proof/intent.md) on v0.4.1 (codex-cli 0.180.0, gpt-6.1-sol, high), a G run made 5 to 8 model requests where Native made 3 or 4, and every extra request carries the whole context again. Beyond the one `tool_search` that Codex needs to load a deferred MCP tool, the extra requests come from our own fixed text: the Gateway's instructions, the only text of ours that Codex shows before a tool is loaded, name `search_tools` and `get_tool_definition` first ("search_tools and get_tool_definition find their tools"), so the model loads them first, in pieces, and calls them as Host operations before `run_code`. That `tools.search` and `tools.describe` work inside the code is said only in the `run_code` description, which the model sees after loading `run_code`. In one run the query "s1 dataset" found nothing, because `search_tools` matches the whole query as one substring of tool_id, title or description and never the server ID, which cost another request.
 
 ## Outcome
 
@@ -13,7 +13,7 @@ In the Codex pilot of [perf-effect-proof](../perf-effect-proof/intent.md) on v0.
 
 ## Affected users and systems
 
-Mode G sessions in both Hosts: the instructions, the three G tool descriptions and the search rule in `crates/codemode-gateway/src/tools.rs`; [gateway §10.4](../../specs/gateway.md#104-tools-per-mode); [decisions](../../specs/decisions.md) (D-24 (1) amended); the golden vectors that pin these texts. Mode H is unchanged.
+Mode G sessions in both Hosts: the instructions, the three G tool descriptions and the search rule in `crates/codemode-gateway/src/tools.rs`; [gateway §10.4](../../../specs/gateway.md#104-tools-per-mode); [decisions](../../../specs/decisions.md) (D-24 (1) amended); the golden vectors that pin these texts. Mode H is unchanged.
 
 ## Constraints
 
