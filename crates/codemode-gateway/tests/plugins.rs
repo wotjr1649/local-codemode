@@ -66,9 +66,22 @@ fn manifest_and_layout() {
     assert_eq!(manifest["version"], env!("CARGO_PKG_VERSION"));
     assert!(manifest["description"].is_string());
     assert!(manifest.get("userConfig").is_none());
-    // Either of these would change how Codex parses the plugin.
+    // Codex reads its own manifest, so it never parses `.mcp.json`; a root manifest would change how it reads the
+    // plugin.
     assert!(!plugin().join("plugin.json").exists());
-    assert!(!plugin().join(".codex-plugin").exists());
+    let codex = read(&plugin().join(".codex-plugin/plugin.json"));
+    // Nothing else: a `hooks` key would keep Codex from reading the default `hooks/hooks.json`.
+    let mut keys: Vec<&str> = codex
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["description", "mcpServers", "name", "version"]);
+    for key in ["name", "version", "description"] {
+        assert_eq!(codex[key], manifest[key], "{key}");
+    }
     assert!(plugin().join("hooks/ensure.ps1").is_file());
     // No second server, skill or instruction file.
     let mut files = Vec::new();
@@ -86,6 +99,7 @@ fn manifest_and_layout() {
     assert!(
         names.iter().all(|n| [
             ".claude-plugin/plugin.json",
+            ".codex-plugin/plugin.json",
             ".mcp.json",
             "hooks/hooks.json",
             "hooks/ensure.ps1",
@@ -102,7 +116,9 @@ fn the_one_mcp_entry() {
     let servers = mcp["mcpServers"].as_object().unwrap();
     assert_eq!(servers.len(), 1);
     let entry = servers["codemode"].as_object().unwrap();
-    assert_eq!(entry["command"], "cmd.exe");
+    // Claude Code expands this to the System32 `cmd.exe`, so a project's `PATH` cannot replace it; without
+    // `SystemRoot` the `<` leaves a path that cannot exist.
+    assert_eq!(entry["command"], r"${SystemRoot:-<}\System32\cmd.exe");
     assert_eq!(entry["args"], json!(["/d", "/v:on", "/c", ENTRY]));
     // Beside the command, only the two Hosts' tool time limits, above the longest run: no environment or working
     // directory.
@@ -117,9 +133,19 @@ fn the_one_mcp_entry() {
     assert!(Duration::from_millis(entry["timeout"].as_u64().unwrap()) > longest);
     assert!(Duration::from_secs(entry["tool_timeout_sec"].as_u64().unwrap()) > longest);
     let text = fs::read_to_string(plugin().join(".mcp.json")).unwrap();
-    assert!(!text.contains("${"), "no variable reference");
+    assert_eq!(text.matches("${").count(), 1, "only the command");
+    // Codex expands nothing: a `${` in a file it reads is a relative path below the session directory, which a
+    // repository can fill. Its entry is the same but for the bare command.
+    let codex = fs::read_to_string(plugin().join(".codex-plugin/plugin.json")).unwrap();
+    assert!(!codex.contains("${"), "no variable reference");
+    let mut same = mcp["mcpServers"].clone();
+    same["codemode"]["command"] = json!("cmd.exe");
+    let codex_manifest: Value = serde_json::from_str(&codex).unwrap();
+    assert_eq!(codex_manifest["mcpServers"], same);
     for key in ["env", "env_vars", "cwd", "startup_timeout_sec"] {
-        assert!(!text.contains(&format!("\"{key}\"")), "{key}");
+        for text in [&text, &codex] {
+            assert!(!text.contains(&format!("\"{key}\"")), "{key}");
+        }
     }
 }
 
