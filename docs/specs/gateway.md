@@ -242,8 +242,11 @@ This section is the binding contract of the first M2 change as P4 amends it: the
 ### 10.4 Tools per mode
 
 - G lists exactly three tools and H never lists them:
-  - `search_tools {query: string (1–256 chars), cursor?: string}`: case-insensitive substring match over tool_id, title and
-    description of the tools that are allowed (§10.5) and in the `ready` catalog entries of the effective servers
+  - `search_tools {query: string (1–256 chars), cursor?: string}`, described as "Searches the allowed tools; a tool matches when each word of the query is in its server_id, tool_id, title or description (case-insensitive); 20 at a time. The Host-side form of tools.search, for a look before writing a script.": the query is lowercased
+    and split at Unicode whitespace into words, and a tool matches when every word is a substring of at least one of its
+    server ID, tool_id, sanitized title or sanitized description, each lowercased (different words may be found in
+    different fields, in any order; a query of whitespace only has no word and matches every tool). It searches the tools
+    that are allowed (§10.5) and in the `ready` catalog entries of the effective servers
     ([§12.7](#127-catalog-projection-and-metadata)); 20 items a page, ordered by server ID, then by the tool_id within a
     server. It reads the catalog only and sends nothing: it starts no link, waits for none and charges no downstream
     send; a server whose `allow` is `[]` has no entry and is skipped. `cursor` is the decimal offset the previous page
@@ -255,20 +258,20 @@ This section is the binding contract of the first M2 change as P4 amends it: the
     `server <id> unavailable: <Code>` (the entry is `failed`; `<Code>` is its reason, the error code's name with no
     value: `Busy` while the server waits for a live place, `Timeout` for a start that passed its bound); `isError`
     stays false. Only a failure of the request itself (an invalid input, a limit, the deadline or a trip) ends the whole search with its error.
-  - `get_tool_definition {server_id, tool_id}`: `decide` first, then the named server's tools/list alone, until the
+  - `get_tool_definition {server_id, tool_id}`, described as "Returns the definition of one allowed tool, with its TS declaration. The Host-side form of tools.describe, for a look before writing a script.": `decide` first, then the named server's tools/list alone, until the
     tool is found; an allowed tool present there returns
     `{server_id, tool_id, title?, description, input_schema, output_schema?, ts}`, where `ts` is the TS declaration of
     [§11.7](#117-ts-declarations). An unknown server and a denied pair give the same denial with no send; an unavailable
     server gives its own error code. It starts the named server's link on need ([§10.6](#106-synthetic-server-child-supervision-and-the-downstream-connection)) and reads that server's live listing; it neither reads nor updates the catalog, and with no live place within 10 s it returns the Gateway `isError` result `Busy`.
-  - `run_code {code: string, input?: any, timeout_seconds?: integer 1–3600}`, described as "Runs JavaScript in an isolated Worker with no file, network or process access. Each call gets a fresh JavaScript runtime. Call allowed tools with await tools.call(server_id, tool_id, args); tools.search(query) and tools.describe(server_id, tool_id) discover them. All three return Promises; Promise.all, allSettled and race work. tools.wait(ms) resolves after ms and sends nothing: to poll, wait between status calls. A run ends only after every call and wait it started has finished. At most 8 calls run at once and may finish in any order: await writes one by one when order matters. The value of the last expression statement is returned as JSON; there is no top-level return. No other timers. The input argument is ignored. timeout_seconds: 1 to 3600, default 120. Limits: 64 KiB code, 128 calls, 1 MiB result.": [§11](#11-m2-second-change-run_code-relay-contract).
+  - `run_code {code: string, input?: any, timeout_seconds?: integer 1–3600}`, described as "Runs JavaScript in an isolated Worker with no file, network or process access; this tool alone finds and calls the allowed tools. Each call gets a fresh JavaScript runtime. In one run, tools.search(query) and tools.describe(server_id, tool_id) find them and await tools.call(server_id, tool_id, args) calls them. All three return Promises; Promise.all, allSettled and race work. tools.wait(ms) resolves after ms and sends nothing: to poll, wait between status calls. A run ends only after every call and wait it started has finished. At most 8 calls run at once and may finish in any order: await writes one by one when order matters. The value of the last expression statement is returned as JSON; there is no top-level return. No other timers. The input argument is ignored. timeout_seconds: 1 to 3600, default 120. Limits: 64 KiB code, 128 calls, 1 MiB result.": [§11](#11-m2-second-change-run_code-relay-contract).
 - Server instructions (G only): the `initialize` result (2025-11-25) and the `server/discover` result (2026-07-28)
   carry `instructions`, built at start from the registry snapshot and the mode with no read, start or send: the first
   line
-  "local-codemode gateway to the MCP servers the user registered: search_tools and get_tool_definition find their tools, and JavaScript passed to run_code calls them."
+  "local-codemode gateway to the MCP servers the user registered: run_code alone is enough; in its JavaScript, tools.search, tools.describe and tools.call find and call their tools. search_tools and get_tool_definition do the first two from the Host."
   and, when at least one effective server has an `allow` other than `[]` (the §10.5 decision allows `Server(id)`),
   a line feed and "Registered servers (server_id): " followed by those server IDs in ID order, separated by ", ".
   Nothing else goes in: no tool name, title, description or other text from a server, no catalog state, value, path or
-  Host name. With at most 64 IDs of at most 32 bytes the text is at most 2,370 ASCII characters, and no ID is left out.
+  Host name. With at most 64 IDs of at most 32 bytes the text is at most 2,454 ASCII characters, and no ID is left out.
   It describes the running snapshot; a settings change shows from the next process (§12.2). H sends no instructions.
 - H lists one tool per tool that is allowed and in the `ready` catalog entries of the effective servers
   ([§12.7](#127-catalog-projection-and-metadata)), in server-ID order and each server's order, named

@@ -1,6 +1,7 @@
-//! file-canary 다른 볼륨·별칭 변형의 읽기 전용 볼륨 사실(plan §2-29 b, spec §4 합성 conformance 폴더 예외).
-//! 합성 폴더 상위는 시스템 외 고정 문자 드라이브마다 `X:\local-codemode-test`, 시스템 드라이브는
-//! `%LOCALAPPDATA%\Temp\local-codemode-test`뿐이다. 이 모듈은 아무것도 만들거나 바꾸지 않는다.
+//! Read-only volume facts for the file-canary other-volume and alias variants (plan §2-29 b, the synthetic
+//! conformance folder exception of spec §4). The synthetic parents are `X:\local-codemode-test` on each non-system
+//! fixed or removable letter drive and, on the system drive, only `%LOCALAPPDATA%\Temp\local-codemode-test`. This
+//! module creates and changes nothing.
 #![allow(unsafe_code)]
 
 use std::ffi::OsString;
@@ -20,6 +21,8 @@ use super::check;
 
 /// GetDriveTypeW의 DRIVE_FIXED(WindowsProgramming 기능을 켜지 않으려고 값만 둔다).
 pub const DRIVE_FIXED: u32 = 3;
+/// DRIVE_REMOVABLE of GetDriveTypeW.
+const DRIVE_REMOVABLE: u32 = 2;
 /// 시스템 드라이브 합성 폴더의 보고 이름(사용자 경로를 싣지 않는다).
 pub const TEMP_LABEL: &str = r"%LOCALAPPDATA%\Temp";
 
@@ -31,9 +34,9 @@ pub struct SyntheticParent {
     pub parent: PathBuf,
 }
 
-/// plan §2-29 b·g: 시스템 드라이브의 `%LOCALAPPDATA%\Temp\local-codemode-test`를 먼저, 그다음 drives(루트 `X:\`,
-/// GetDriveTypeW 값) 중 시스템 드라이브가 아닌 고정 드라이브마다 `X:\local-codemode-test`를 드라이브 문자 오름차순으로 둔다.
-/// local_app_data가 로컬 드라이브 절대 경로가 아니면 그 항목은 없다.
+/// plan §2-29 b·g: the system drive's `%LOCALAPPDATA%\Temp\local-codemode-test` first, then `X:\local-codemode-test` for
+/// each non-system fixed or removable drive of `drives` (root `X:\`, GetDriveTypeW value), by ascending letter. There
+/// is no temp entry when local_app_data is not an absolute local drive path.
 pub fn synthetic_parents(
     drives: &[(String, u32)],
     system_root: &str,
@@ -50,10 +53,12 @@ pub fn synthetic_parents(
             parent: dir.join("Temp").join(SYNTHETIC_DIR),
         });
     }
-    let mut fixed: Vec<SyntheticParent> = drives
+    let mut others: Vec<SyntheticParent> = drives
         .iter()
         .filter(|(root, kind)| {
-            *kind == DRIVE_FIXED && drive_root(root).is_some() && drive_root(root) != system
+            matches!(*kind, DRIVE_FIXED | DRIVE_REMOVABLE)
+                && drive_root(root).is_some()
+                && drive_root(root) != system
         })
         .map(|(root, _)| SyntheticParent {
             label: root.trim_end_matches('\\').to_owned(),
@@ -61,8 +66,8 @@ pub fn synthetic_parents(
             parent: Path::new(root).join(SYNTHETIC_DIR),
         })
         .collect();
-    fixed.sort_by_key(|p| p.label.to_ascii_uppercase());
-    out.extend(fixed);
+    others.sort_by_key(|p| p.label.to_ascii_uppercase());
+    out.extend(others);
     out
 }
 
@@ -178,16 +183,17 @@ pub fn short_path(path: &Path) -> io::Result<String> {
 mod tests {
     use super::*;
 
-    /// plan §2-29 b: 시스템 드라이브가 아닌 고정 문자 드라이브마다 루트 합성 폴더, 시스템 드라이브는 LOCALAPPDATA\Temp만
-    /// 쓴다. 이동식·네트워크·CD 드라이브는 아니다. plan §2-29 g: C: temp 루트가 먼저, 그다음 드라이브 문자 오름차순이다.
+    /// plan §2-29 b: each non-system fixed or removable letter drive gets a root synthetic folder; the system drive uses
+    /// only LOCALAPPDATA\Temp. Network and CD drives get none. plan §2-29 g: the C: temp root first, then by letter.
     #[test]
-    fn synthetic_parents_are_fixed_non_system_roots_and_local_temp() {
+    fn synthetic_parents_are_fixed_or_removable_non_system_roots_and_local_temp() {
         let drives: Vec<(String, u32)> = [
             ("F:\\", DRIVE_FIXED),
             ("C:\\", DRIVE_FIXED),
-            ("E:\\", 2),
+            ("E:\\", DRIVE_REMOVABLE),
             ("D:\\", DRIVE_FIXED),
             ("Z:\\", 4),
+            ("G:\\", 5),
         ]
         .iter()
         .map(|(r, k)| (r.to_string(), *k))
@@ -207,14 +213,15 @@ mod tests {
                     PathBuf::from(r"C:\Users\u\AppData\Local\Temp\local-codemode-test")
                 ),
                 ("D:", "D:\\", PathBuf::from(r"D:\local-codemode-test")),
+                ("E:", "E:\\", PathBuf::from(r"E:\local-codemode-test")),
                 ("F:", "F:\\", PathBuf::from(r"F:\local-codemode-test")),
             ]
         );
         assert_eq!(
             synthetic_parents(&drives, r"C:\Windows", Some(Path::new(r"\\srv\h"))).len(),
-            2
+            3
         );
-        assert_eq!(synthetic_parents(&drives, r"C:\Windows", None).len(), 2);
+        assert_eq!(synthetic_parents(&drives, r"C:\Windows", None).len(), 3);
     }
 
     /// plan §2-29 b: NTFS 판별과 ACL 없는 볼륨(지속 ACL 플래그 없음) 판별.

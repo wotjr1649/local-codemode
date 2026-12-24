@@ -320,6 +320,19 @@
           }
         }
       }
+    },
+    {
+      "send": {
+        "jsonrpc": "2.0",
+        "id": 20,
+        "method": "tools/call",
+        "params": {
+          "name": "search_tools",
+          "arguments": {
+            "query": "synth echo"
+          }
+        }
+      }
     }
   ],
   "expected": {
@@ -336,9 +349,9 @@
           },
           "serverInfo": {
             "name": "codemode-gateway",
-            "version": "0.4.1"
+            "version": "0.5.0"
           },
-          "instructions": "local-codemode gateway to the MCP servers the user registered: search_tools and get_tool_definition find their tools, and JavaScript passed to run_code calls them.\nRegistered servers (server_id): synth"
+          "instructions": "local-codemode gateway to the MCP servers the user registered: run_code alone is enough; in its JavaScript, tools.search, tools.describe and tools.call find and call their tools. search_tools and get_tool_definition do the first two from the Host.\nRegistered servers (server_id): synth"
         }
       },
       {
@@ -348,7 +361,7 @@
           "tools": [
             {
               "name": "search_tools",
-              "description": "Searches the allowed tools by tool_id, title and description (case-insensitive), 20 per page.",
+              "description": "Searches the allowed tools; a tool matches when each word of the query is in its server_id, tool_id, title or description (case-insensitive); 20 at a time. The Host-side form of tools.search, for a look before writing a script.",
               "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -369,7 +382,7 @@
             },
             {
               "name": "get_tool_definition",
-              "description": "Returns the definition of one allowed tool.",
+              "description": "Returns the definition of one allowed tool, with its TS declaration. The Host-side form of tools.describe, for a look before writing a script.",
               "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -389,7 +402,7 @@
             },
             {
               "name": "run_code",
-              "description": "Runs JavaScript in an isolated Worker with no file, network or process access. Each call gets a fresh JavaScript runtime. Call allowed tools with await tools.call(server_id, tool_id, args); tools.search(query) and tools.describe(server_id, tool_id) discover them. All three return Promises; Promise.all, allSettled and race work. tools.wait(ms) resolves after ms and sends nothing: to poll, wait between status calls. A run ends only after every call and wait it started has finished. At most 8 calls run at once and may finish in any order: await writes one by one when order matters. The value of the last expression statement is returned as JSON; there is no top-level return. No other timers. The input argument is ignored. timeout_seconds: 1 to 3600, default 120. Limits: 64 KiB code, 128 calls, 1 MiB result.",
+              "description": "Runs JavaScript in an isolated Worker with no file, network or process access; this tool alone finds and calls the allowed tools. Each call gets a fresh JavaScript runtime. In one run, tools.search(query) and tools.describe(server_id, tool_id) find them and await tools.call(server_id, tool_id, args) calls them. All three return Promises; Promise.all, allSettled and race work. tools.wait(ms) resolves after ms and sends nothing: to poll, wait between status calls. A run ends only after every call and wait it started has finished. At most 8 calls run at once and may finish in any order: await writes one by one when order matters. The value of the last expression statement is returned as JSON; there is no top-level return. No other timers. The input argument is ignored. timeout_seconds: 1 to 3600, default 120. Limits: 64 KiB code, 128 calls, 1 MiB result.",
               "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -759,6 +772,28 @@
           },
           "_meta": {
             "io.github.wotjr1649.local-codemode/origin": "gateway"
+          }
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 20,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\"items\":[{\"description\":\"Returns the arguments as JSON text and as structuredContent.\",\"server_id\":\"synth\",\"tool_id\":\"echo\"}]}"
+            }
+          ],
+          "isError": false,
+          "structuredContent": {
+            "items": [
+              {
+                "server_id": "synth",
+                "tool_id": "echo",
+                "description": "Returns the arguments as JSON text and as structuredContent."
+              }
+            ]
           }
         }
       }

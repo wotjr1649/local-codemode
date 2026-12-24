@@ -32,9 +32,9 @@ const DRIVE_TYPES: [&str; 7] = [
     "ramdisk",
 ];
 
-/// The drive kinds the last full conformance covered (P2-11). A product probe refuses when a lettered drive is of any
-/// other kind; widening this set needs conformance evidence on that kind (native-gate §9, Volume limits).
-pub const TESTED_DRIVE_KINDS: &[&str] = &["fixed"];
+/// The drive kinds a release's full conformance must cover (P2-11). A product probe refuses when a lettered drive is of
+/// any other kind; widening this set needs conformance evidence on that kind (native-gate §9, Volume limits).
+pub const TESTED_DRIVE_KINDS: &[&str] = &["fixed", "removable"];
 
 /// True when every lettered drive is of a kind in tested.
 pub(super) fn drive_kinds_ok(drives: &[(String, &'static str)], tested: &[&str]) -> bool {
@@ -203,32 +203,22 @@ mod tests {
     #[test]
     fn drive_kind_rows() {
         let drive = |letter: &str, kind: &'static str| (format!("{letter}:\\"), kind);
-        let tested = ["fixed"];
+        let tested = TESTED_DRIVE_KINDS;
         // No lettered drive, or only tested kinds, is fine.
-        assert!(drive_kinds_ok(&[], &tested));
+        assert!(drive_kinds_ok(&[], tested));
         assert!(drive_kinds_ok(
             &[drive("C", "fixed"), drive("D", "fixed")],
-            &tested
+            tested
         ));
+        assert!(drive_kinds_ok(&[drive("E", "removable")], tested));
         // One drive of any other kind refuses, whatever the others are.
-        for kind in [
-            "removable",
-            "remote",
-            "cdrom",
-            "ramdisk",
-            "unknown",
-            "no_root_dir",
-        ] {
+        for kind in ["remote", "cdrom", "ramdisk", "unknown", "no_root_dir"] {
             assert!(
-                !drive_kinds_ok(&[drive("C", "fixed"), drive("E", kind)], &tested),
+                !drive_kinds_ok(&[drive("C", "fixed"), drive("E", kind)], tested),
                 "{kind}"
             );
         }
-        // A wider set accepts exactly its kinds.
-        let wider = ["fixed", "removable"];
-        assert!(drive_kinds_ok(&[drive("E", "removable")], &wider));
-        assert!(!drive_kinds_ok(&[drive("F", "remote")], &wider));
-        // The compiled set is the kinds the last full conformance covered.
-        assert_eq!(TESTED_DRIVE_KINDS, ["fixed"]);
+        // The compiled set is the kinds a release's full conformance must cover.
+        assert_eq!(TESTED_DRIVE_KINDS, ["fixed", "removable"]);
     }
 }
