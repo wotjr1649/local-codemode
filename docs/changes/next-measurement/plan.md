@@ -1,0 +1,113 @@
+# Plan: Next measurement
+Status: draft
+
+## Goal
+
+Make the fewest harness changes of the [spec](spec.md) S8, record the hashes, then run, each after its own approval, the model-free comparison with v0.5.0 (S4), the pilots and the main measurements of the release in Codex and in Claude Code (S7), and judge each Host by S1.
+
+## Files and order
+
+1. Preconditions. Of the edits (items 2 to 6): the Codex v0.5.0 main measurement analysed and reported, met on 2026-12-24 (its tools are in `f47a8ba`, spec S8); approval of these documents and an implementation decision. Of the runs (items 8 to 13): the release is published; short-tool-text's model-free Host check is recorded (it settles which loading key each Host ships); the automatic-use test has run (its own approval).
+2. `crates/codemode-gateway/synth/src/` and `synth/tests/catalog.rs`: `--held-out` and its four tools (spec S2, S8); `docs/specs/gateway.md` §10.6.
+3. `bench/perf-effect/tasks.json`: H1 to H4 and N1 with their traces; `pilot.tasks`; `main` (`tasks`, `claim`, `looks`); `claudeDeny` against the recorded Claude Code version.
+4. `bench/perf-effect/run.ps1`: s8 `--held-out`; `Order` reads `main.tasks` and `main.looks` (blocks of the last look, O in those of the first); a NOT_RUN stops the batch; SelfTest checks. `Reply-Fields` stays (spec S8).
+5. `bench/perf-effect/codex.ps1`: Codex G `omit_tools_from`; `Check`'s expected sets for G (`run_code` the Gateway's only function); s8 `--held-out`; a NOT_RUN stops the batch; SelfTest.
+6. `bench/perf-effect/parse.ps1`: the `Ratio-Of` fix; `Trace-Ok` for a task without a trace; `Summarize` by spec S1 and S3; SelfTest fixtures: passed, not passed, undecided by an interval and by a short cell, the per-task success difference beside each ratio, the computed base-context ratio, and the ratio "not available" where the other arm has no product group.
+7. Run the commands below.
+8. Before any run (no model call): prepare a root for the release and a root for v0.5.0, both holding the same new synthetic server binary (perf-effect-proof S8.1: equal hashes, else BLOCKED), each as perf-effect-proof S2 (hashes equal `SHA256SUMS`, core doctor `Ready`, smoke PASS); record the release's texts, `_meta`, Codex key and call syntax, the task file hash and the synthetic server hash (spec S6) in `.local/next-measurement/`; read with `codex debug prompt-input` in the Codex G configuration whether the request offers `tool_search`, record it, and if `codex.ps1`'s G set differs, set that set and its SelfTest 'G as S11' to the record and run the SelfTest again before the harness hashes are recorded (spec S6, S8).
+9. Model-free step (approval): `run.ps1 -Mode Latency` as it stands, with both roots in one session under `tether --timeout 3600`; reported are the session-first cell and the CPU per run of the N = 1 cell (spec S4); `tether --list` shows the tree ended.
+10. Codex pilot (approval): pre-run check with the loading check, 48 runs, report.
+11. Claude Code pilot (approval): the same, 48 runs, report.
+12. Codex main (approval, after both pilots' costs are known): blocks 1 to 15 of the six claim tasks (45 runs per task), look 1; blocks 16 to 30 (30 runs per task) and look 2 only if look 1 left the Host undecided, with their own approval. A NOT_RUN stops the batch; it goes on in the recorded order only on the owner's word, and no result of the stage is read in between (spec S1).
+13. Claude Code main (approval), after the Codex main, never overlapping.
+14. Results (approval): each Host by S1, S9's statements and limits, `artifacts/next-measurement/verification.md` (redacted); the owner's acceptance decides the listing gate (marketplace-listing R6 step 5).
+
+## Cost
+
+Computed from the recorded runs: Claude Code from the v0.5.0 main cell means (180 runs) and its pace of 180 runs in 96 minutes (32 s a run); Codex from the v0.5.0 main cell means (480 runs) and, per run, its cell's mean wall time plus 8.35 s, that main's overhead per run (its 204 minutes less the summed walls of its 480 runs). H1 to H4 and N1 have no record and use each arm's T1 mean; G is taken at its v0.5.0 means, which the release is expected to lower. The main runs the six claim tasks; H4 and N1 run in the pilot only.
+
+| Host | Stage | Runs | Tokens | Time |
+|---|---|---|---|---|
+| Claude Code | pilot | 48 | 1.22 million | 26 min, plus about 8 min of pre-run check per batch (the v0.5.0 pilot) |
+| Claude Code | main, look 1 only | 270 | 7.0 million | 2.4 h |
+| Claude Code | main, both looks | 450 | 11.9 million | 4.0 h |
+| Codex | pilot | 48 | 1.79 million | 18 min |
+| Codex | main, look 1 only | 270 | 11.3 million | 1.8 h |
+| Codex | main, both looks | 450 | 17.1 million | 2.9 h |
+
+With spec S1's chances of a pass at look 1 (Claude Code 0.74, Codex 0.91), about 320 Claude Code and 290 Codex main runs are expected. Codex's tokens are mostly cached input (83% in the v0.5.0 main). The model-free step uses no model; it is bounded by `tether --timeout 3600`, and no recorded duration of a v0.5.0 session is used here, so its time is not estimated. Approval and waiting time are not included.
+
+## Git
+
+Worktree `.local/wt-next`, branch `feat/next-measurement`, made from `origin/main`. Items 2 to 6 land in one PR after design approval and an implementation decision. No commit, push or PR without the owner.
+
+## Inputs and conditions
+
+The release's published assets and `SHA256SUMS`; the v0.5.0 assets for the model-free step; the Host versions current at the pilot, recorded and fixed per stage; the models and efforts of spec S6; the Codex home of perf-effect-proof S11, in which the owner signs in personally and of which nothing is read, printed or copied. Native support conditions are rechecked before the first Worker run of each session.
+
+## Commands and expected assertions
+
+Through `tether --timeout 1800 --`, each must exit 0 (AGENTS.md; Native conformance tests stay ignored):
+
+```text
+$gw = @('--manifest-path','crates/codemode-gateway/Cargo.toml','--target','x86_64-pc-windows-msvc','--target-dir','target/gateway')
+cargo fmt --manifest-path crates/codemode-gateway/Cargo.toml --all -- --check
+cargo clippy --locked @gw --workspace --all-targets -- -D warnings
+cargo test --locked @gw --workspace --no-fail-fast
+pwsh bench/perf-effect/run.ps1 -Mode SelfTest
+pwsh bench/perf-effect/parse.ps1 -SelfTest
+pwsh bench/perf-effect/codex.ps1 -Mode SelfTest
+```
+
+fmt prints nothing, clippy ends with "Finished" and no warning, every "test result" shows "0 failed", and each SelfTest prints no FAIL line. Then `git diff --check` and `scripts/privacy-check.ps1`. Before each model run the preflight of perf-effect-proof S8.4 passes and the loading check of spec S6 matches.
+
+## CI
+
+None for the harness; the local commands are the gate.
+
+## Risks
+
+- The pass chance is a calculation from v0.5.0 records used for planning only (short-tool-text's reckoning, spec S1): about 1.0 in Claude Code and 0.99 in Codex on T1, T3 and T7, in Codex only if the model skips its describe run after a search with declarations (0.87 if half of those runs still describe, 0.50 if none skips it), and unknown for H1 to H3. Not passed and undecided remain possible and are published as measured.
+- The estimates assume the runs behave as recorded apart from the calculated changes; no run with S10 or the `run_code`-only listing is on record.
+- A loading key that a Host refuses or ignores changes what is measured: the loading check stops the arm, and the pilot's first requests show it.
+- A usage-limit or API error ends a run without a result: the batch stops and goes on later in the recorded order on the owner's word (spec S1), so such an error costs time, not the measurement.
+- H2 and H3 punish a probing or repeated write; low success in every arm is a possible result and is reported, and the success verdict covers the claim tasks together.
+- Host updates between the stages: versions fixed per stage, perf-effect-proof S2's restart rule.
+- Other work on this PC during runs can shift wall and CPU time: recorded per run as in the v0.5.0 batches.
+- Undo: revert the PR; delete the disposable roots and run folders this change made.
+
+## Dependencies
+
+The release (short-tool-text, lighter-start, marketplace-listing R6 order); short-tool-text's model-free Host check and its S10 and S11 (G lists `run_code` alone); marketplace-listing R6 step 5 (approved) says the rule holds "on every task": that sentence is adjusted there, with its own approval, to the claim tasks of next-measurement S1, and short-tool-text's Dependencies the same way in that design; the automatic-use test; owner approval of these documents (D1 to D4 decided on 2026-12-25), an implementation decision, each run, and any Git publication.
+
+## Evidence links
+
+Under `.local/spike-scan/.work/`: `report-main-claude-050.md` (the Claude Code v0.5.0 main), `report-pilot-8.md` (its pilot), `report-codex-pilot4.md` (the Codex v0.5.0 pilot), `report-main-codex-050.md` (the Codex v0.5.0 main), `opt-3-tokens.md` and `opt-7-short-text.md` (the token calculations), `opt-8-more-savings.md` with `opt-8-calc-onetool.mjs` (spec S1's chances, short-tool-text's reckoning), `report-auto-use.md` (the automatic-use test). Records under `.local/c-perf/` `main-050`, `pilot-050`, `codex-pilot-050` and `codex-main-050`. Results go to `.local/next-measurement/` and `artifacts/next-measurement/verification.md`, never here.
+
+## Decided
+
+Owner, 2026-12-24 (chat): fewer runs from the next measurement on; it takes too long. Owner, 2026-12-24: below 1.0 against direct MCP and against the Host's own code mode, each on its own, in Claude Code and in Codex, with the listing depending on it; less CPU time, waiting and time to the answer than v0.5.0; use of the Gateway by the model itself (intent Decisions). The texts of short-tool-text are final (2026-12-24). Owner, 2026-12-25 (selection UI): D1 looks at 15 and 30 runs per cell; D2 CPU time, waiting and time to the answer reported only, not a condition; D3 T1, T3, T7, H1, H2 and H3 carry the claim, H4 reported (pilot only); D4 the larger base context computed only.
+
+## Rejected alternatives
+
+- Keeping non-inferiority at 1.10 with a Bonferroni superiority step: not the owner's rule.
+- A correction over the 12 comparisons of a Host: the joint claim is an intersection-union test, whose level is that of each comparison; a correction would only lower the chance of passing.
+- Each held-out task of short-tool-text's list: spec S2 names the four that test a risk of the new texts and why the others are left out.
+- A measured filler condition for the base context: spec S3 (owner, D4).
+- The model-free rows of spec S4 as a condition of the listing: the owner chose reported only (D2).
+- T1, T3 and T7 alone carrying the claim, with H1 to H3 reported: the owner chose the six (D3).
+- N1 in the main measurement or as a rate of needless use: its first-request tokens are fixed by the configuration, and the rate under default tools is the automatic-use test's.
+- An interval on model wall time across the v0.5.0 and the new batches: spec S4.
+- H4 in the main: no decision depends on it; it stays in the pilot, reported only.
+- Calling a single comparison below 1.0 in a Host that did not pass (a corrected interval): the listing reads only each Host's result.
+- The model-free cells that lighter-start's own measurement covers (the latency cells of S8.1, the scan time, the footprint runs): not reported here; `Latency` runs unchanged.
+- Changing `Reply-Fields`: in `Latency` it reads only failed replies, which keep `codemode.run`.
+- Repeating a NOT_RUN once after the last block (perf-effect-proof S8.4): a usage limit would make the repeats NOT_RUN too and leave cells short for a reason unrelated to the product.
+Main plans weighed for D1, per Host (the owner chose the looks at 15 and 30; the chances and Codex costs in this list were estimated before the Codex main, from its pilot, and are superseded by spec S1 and the cost above):
+- 20 per cell and one look at 2.5%: 360 runs, Claude Code 9.4 million tokens and 3.2 h, Codex 14.4 million and 1.9 h; chance 0.49 to 0.66 (Claude Code) and 0.12 to 0.19 (Codex).
+- 70 per cell: 960 runs, Claude Code 25.8 million tokens and 8.5 h, Codex 32.8 million and 4.8 h; chance 0.93 to 0.99 (Claude Code) and 0.57 to 0.75 (Codex); too long for the owner.
+- Looks at 20 and 40: 360 or 600 runs (Claude Code 3.2 or 5.3 h, Codex 1.9 or 3.1 h); chance 0.73 to 0.88 (Claude Code) and 0.24 to 0.40 (Codex); about a third more runs than the chosen looks for a modest gain.
+- Fewer claim tasks, such as without T7 (looks at 15 and 30): 225 or 375 runs, Codex 6.0 or 10.0 million tokens and 1.0 or 1.7 h; chance about the same, but many calls across several servers would no longer be tested.
+- Several runs at once: tokens unchanged in total (only the split between cache reads and cache writes moves, so the price changes), but CPU time, wall time and latency would be confounded by the other runs and would have to come from a small sequential part; the runner would need parallel panes and stops, and usage limits are reached sooner.
+- A paired or blocked analysis: the records do not support it; within the blocks of the v0.5.0 Claude Code main, G's and Native's log tokens correlate 0.14, 0.03 and 0.27 on T1, T3 and T7 (20 blocks), so pairing removes almost no spread; the Codex main was not examined for this.
+- perf-effect-proof S8.3's rule from the pilot: its pooled spread follows the low-spread cells (the v0.5.0 Claude Code pilot gave s = 0.0558 and n = 20, while G's spread on T3 in the main was 0.207 on the log scale).
