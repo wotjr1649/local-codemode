@@ -176,11 +176,7 @@ fn serve_starts_from_a_plain_install_dir() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(
-        names,
-        ["search_tools", "get_tool_definition", "run_code"],
-        "{list}"
-    );
+    assert_eq!(names, ["run_code"], "{list}");
     assert_eq!(gw.end(), 0);
 
     let d = doctor(&install, &["--host", "claude-code"]);
@@ -443,7 +439,7 @@ fn version_3_warns_and_observes() {
     assert!(
         gw.recv()["result"]["tools"]
             .as_array()
-            .is_some_and(|t| t.len() == 3)
+            .is_some_and(|t| t.len() == 1)
     );
     assert_eq!(gw.end(), 0);
     let warning = gw.stderr_text();

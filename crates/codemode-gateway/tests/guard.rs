@@ -75,7 +75,32 @@ async fn closed<R: AsyncRead + Unpin>(r: &mut BufReader<R>) {
 }
 
 fn call(id: u64) -> Value {
-    json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "search_tools"}})
+    json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "synth__echo"}})
+}
+
+/// The session's first listing, answered: it may reach the servers, so only a later one is a read, the class with one
+/// place (long-parallel-runs S4).
+async fn listed(h: &mut Host) {
+    send(&mut h.input, list_id(&json!("first"))).await;
+    assert_eq!(recv(&mut h.rmcp_in).await["id"], json!("first"));
+    send(&mut h.rmcp_out, response(&json!("first"))).await;
+    assert_eq!(recv(&mut h.output).await["id"], json!("first"));
+}
+
+/// [`listed`] for a held writer; what it wrote is then forgotten.
+async fn listed_held(h: &mut Held) {
+    h.wire.release(usize::MAX / 2);
+    send(&mut h.input, list_id(&json!("first"))).await;
+    assert_eq!(recv(&mut h.rmcp_in).await["id"], json!("first"));
+    send(&mut h.rmcp_out, response(&json!("first"))).await;
+    let wire = h.wire.clone();
+    until("the first listing's reply", move || {
+        wire.lines().len() == 1 && wire.flush_polls() >= 1
+    })
+    .await;
+    let mut w = h.wire.0.lock().unwrap();
+    w.taken.clear();
+    w.flush_polls = 0;
 }
 
 fn cancel(id: u64) -> Value {
@@ -227,10 +252,10 @@ fn well_formed_is_rmcp_decoding_and_raw_shape() {
         well_formed(&serde_json::to_vec(&v).unwrap(), &v)
     };
     for (method, params) in [
-        ("tools/call", Some(json!({"name": "search_tools"}))),
+        ("tools/call", Some(json!({"name": "synth__echo"}))),
         (
             "tools/call",
-            Some(json!({"name": "search_tools", "arguments": {"a": 1}, "_meta": {"k": 1}})),
+            Some(json!({"name": "synth__echo", "arguments": {"a": 1}, "_meta": {"k": 1}})),
         ),
         ("tools/list", None),
         ("tools/list", Some(json!({}))),
@@ -241,26 +266,26 @@ fn well_formed_is_rmcp_decoding_and_raw_shape() {
     for (method, params) in [
         (
             "tools/call",
-            Some(json!({"name": "search_tools", "arguments": "x"})),
+            Some(json!({"name": "synth__echo", "arguments": "x"})),
         ),
         (
             "tools/call",
-            Some(json!({"name": "search_tools", "arguments": null})),
+            Some(json!({"name": "synth__echo", "arguments": null})),
         ),
         ("tools/call", Some(json!({"name": 5}))),
         ("tools/call", Some(json!("x"))),
         ("tools/call", None),
         (
             "tools/call",
-            Some(json!({"name": "search_tools", "_meta": [1]})),
+            Some(json!({"name": "synth__echo", "_meta": [1]})),
         ),
         (
             "tools/call",
-            Some(json!({"name": "search_tools", "inputResponses": "x"})),
+            Some(json!({"name": "synth__echo", "inputResponses": "x"})),
         ),
         (
             "tools/call",
-            Some(json!({"name": "search_tools", "requestState": 5})),
+            Some(json!({"name": "synth__echo", "requestState": 5})),
         ),
         ("tools/list", Some(json!({"_meta": "x"}))),
         // rmcp would read these as absent; the raw shape refuses them.
@@ -271,15 +296,15 @@ fn well_formed_is_rmcp_decoding_and_raw_shape() {
         ("tools/list", Some(json!({"_meta": null}))),
         (
             "tools/call",
-            Some(json!({"name": "search_tools", "_meta": null})),
+            Some(json!({"name": "synth__echo", "_meta": null})),
         ),
         (
             "tools/call",
-            Some(json!({"name": "search_tools", "requestState": null})),
+            Some(json!({"name": "synth__echo", "requestState": null})),
         ),
         (
             "tools/call",
-            Some(json!({"name": "search_tools", "inputResponses": null})),
+            Some(json!({"name": "synth__echo", "inputResponses": null})),
         ),
     ] {
         assert!(!ok(method, params.clone()), "{method} {params:?}");
@@ -289,21 +314,24 @@ fn well_formed_is_rmcp_decoding_and_raw_shape() {
 #[tokio::test]
 async fn refused_work_requests_take_their_turn_and_never_reach_rmcp() {
     let mut h = host();
-    // An active request holds the only slot: refused requests wait like any work request (R7).
-    send(&mut h.input, call(1)).await;
-    assert_eq!(recv(&mut h.rmcp_in).await["id"], json!(1));
+    listed(&mut h).await;
+    // Active requests hold every direct place: refused requests wait like any work request (R7).
+    for id in 1..=4 {
+        send(&mut h.input, call(id)).await;
+        assert_eq!(recv(&mut h.rmcp_in).await["id"], json!(id));
+    }
     let calls = [
-        json!({"name": "search_tools", "arguments": "SECRET-INPUT"}),
+        json!({"name": "synth__echo", "arguments": "SECRET-INPUT"}),
         json!({"name": "nope", "arguments": "SECRET-INPUT"}),
-        json!({"name": "search_tools", "arguments": null}),
-        json!({"name": "search_tools", "arguments": [1, 2]}),
-        json!({"name": "search_tools", "arguments": 7}),
+        json!({"name": "synth__echo", "arguments": null}),
+        json!({"name": "synth__echo", "arguments": [1, 2]}),
+        json!({"name": "synth__echo", "arguments": 7}),
         json!({"name": 5, "arguments": {}}),
         json!("SECRET-INPUT"),
         // Fields rmcp decodes beyond name and arguments.
-        json!({"name": "search_tools", "arguments": {}, "_meta": [1]}),
-        json!({"name": "search_tools", "arguments": {}, "inputResponses": "SECRET-INPUT"}),
-        json!({"name": "search_tools", "requestState": 5}),
+        json!({"name": "synth__echo", "arguments": {}, "_meta": [1]}),
+        json!({"name": "synth__echo", "arguments": {}, "inputResponses": "SECRET-INPUT"}),
+        json!({"name": "synth__echo", "requestState": 5}),
     ];
     let mut rows: Vec<Value> = calls
         .iter()
@@ -318,9 +346,8 @@ async fn refused_work_requests_take_their_turn_and_never_reach_rmcp() {
     }
     // long-parallel-runs S4: a request waits only behind its class. Those of another class than the held one are
     // answered at once.
-    let (rows, at_once): (Vec<Value>, Vec<Value>) = rows
-        .into_iter()
-        .partition(|r| r["params"]["name"] == "search_tools");
+    let (rows, at_once): (Vec<Value>, Vec<Value>) =
+        rows.into_iter().partition(|r| r["method"] == "tools/call");
     assert!(!rows.is_empty() && !at_once.is_empty());
     for row in &at_once {
         send(&mut h.input, row.clone()).await;
@@ -332,7 +359,7 @@ async fn refused_work_requests_take_their_turn_and_never_reach_rmcp() {
     for row in &rows {
         send(&mut h.input, row.clone()).await;
     }
-    let valid = json!({"jsonrpc": "2.0", "id": 31, "method": "tools/call", "params": {"name": "search_tools", "arguments": {"a": 1}}});
+    let valid = json!({"jsonrpc": "2.0", "id": 31, "method": "tools/call", "params": {"name": "synth__echo", "arguments": {"a": 1}}});
     send(&mut h.input, valid).await;
     silent(&mut h.output).await;
     assert_eq!(
@@ -361,7 +388,7 @@ async fn refused_work_requests_take_their_turn_and_never_reach_rmcp() {
     for id in 100..140 {
         send(
             &mut h.input,
-            json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "search_tools", "_meta": []}}),
+            json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "synth__echo", "_meta": []}}),
         )
         .await;
         assert_eq!(recv(&mut h.output).await["error"]["message"], "Invalid");
@@ -413,9 +440,12 @@ async fn host_framing_violations_end_the_session() {
 
 /// A tools/call line of exactly `len` bytes, newline excluded.
 fn padded_call(id: u64, len: usize) -> Vec<u8> {
-    let base = serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "search_tools", "pad": ""}})).unwrap();
+    let base = serde_json::to_vec(
+        &json!({"jsonrpc": "2.0", "id": id, "method": "tools/list", "params": {"pad": ""}}),
+    )
+    .unwrap();
     let pad = len - base.len();
-    let v = json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "search_tools", "pad": "p".repeat(pad)}});
+    let v = json!({"jsonrpc": "2.0", "id": id, "method": "tools/list", "params": {"pad": "p".repeat(pad)}});
     let line = serde_json::to_vec(&v).unwrap();
     assert_eq!(line.len(), len);
     line
@@ -635,19 +665,23 @@ async fn admission_has_three_classes() {
     assert_eq!(recv(&mut h.rmcp_in).await["id"], json!(2));
     send(&mut h.rmcp_out, response(&json!(2))).await;
     assert_eq!(recv(&mut h.output).await["id"], json!(2));
-    for (name, places, first) in [
-        ("run_code", 64, 100),
-        ("echo", 4, 200),
-        ("search_tools", 1, 300),
+    // An H `search_tools` call is a direct request (short-tool-text S11): it waits when the four places are taken.
+    for (name, over, places, first) in [
+        ("run_code", "run_code", 64, 100),
+        ("echo", "search_tools", 4, 200),
     ] {
         for id in first..first + places {
             send(&mut h.input, named(id, name)).await;
             assert_eq!(recv(&mut h.rmcp_in).await["id"], json!(id), "{name}");
         }
-        send(&mut h.input, named(first + places, name)).await;
+        send(&mut h.input, named(first + places, over)).await;
         silent(&mut h.rmcp_in).await;
     }
-    // A later listing is a read: it waits behind the read that already waits.
+    // A later listing is a read, the third class: it has one place, and the next waits behind the one that waits.
+    send(&mut h.input, list(300)).await;
+    assert_eq!(recv(&mut h.rmcp_in).await["id"], json!(300));
+    send(&mut h.input, list(301)).await;
+    silent(&mut h.rmcp_in).await;
     send(&mut h.input, list(1)).await;
     silent(&mut h.rmcp_in).await;
     for (freed, next) in [(300, 301), (200, 204), (100, 164), (301, 1)] {
@@ -690,8 +724,9 @@ async fn a_run_waits_sixty_seconds_for_a_place() {
 #[tokio::test]
 async fn admission_one_active_and_thirty_two_waiting() {
     let mut h = host();
+    listed(&mut h).await;
     for id in 1..=33 {
-        send(&mut h.input, call(id)).await;
+        send(&mut h.input, list(id)).await;
     }
     assert_eq!(recv(&mut h.rmcp_in).await["id"], json!(1));
     silent(&mut h.rmcp_in).await;
@@ -701,21 +736,17 @@ async fn admission_one_active_and_thirty_two_waiting() {
         WAITING_SLOTS as u64
     );
 
-    send(&mut h.input, call(34)).await;
+    send(&mut h.input, list(34)).await;
     let refused = recv(&mut h.output).await;
     assert_eq!(
         (refused["id"].clone(), refused["error"]["message"].clone()),
         (json!(34), json!("Busy"))
     );
-    send(&mut h.input, call(35)).await;
+    send(&mut h.input, list(35)).await;
     assert_eq!(recv(&mut h.output).await["id"], json!(35));
     silent(&mut h.rmcp_in).await;
     // long-parallel-runs S4: a request of another class with a free place does not wait behind them.
-    send(
-        &mut h.input,
-        json!({"jsonrpc": "2.0", "id": 36, "method": "tools/list"}),
-    )
-    .await;
+    send(&mut h.input, named(36, "run_code")).await;
     assert_eq!(recv(&mut h.rmcp_in).await["id"], json!(36));
 
     // The active response frees the slot; the oldest waiting request becomes active.
@@ -729,8 +760,9 @@ async fn admission_one_active_and_thirty_two_waiting() {
 #[tokio::test]
 async fn waiting_request_gets_busy_after_five_seconds() {
     let mut h = host();
-    send(&mut h.input, call(1)).await;
-    send(&mut h.input, call(2)).await;
+    listed(&mut h).await;
+    send(&mut h.input, list(1)).await;
+    send(&mut h.input, list(2)).await;
     assert_eq!(recv(&mut h.rmcp_in).await["id"], json!(1));
     let start = Instant::now();
     let mut line = String::new();
@@ -754,12 +786,13 @@ async fn waiting_request_gets_busy_after_five_seconds() {
 #[tokio::test]
 async fn expired_waiting_request_is_refused_when_the_slot_frees() {
     let mut h = host();
+    listed(&mut h).await;
     // A holds the slot and B waits. A ping overfills the pipe to rmcp, whose reader is paused, so the dispatcher is
     // stuck writing while B's wait limit passes and A's response frees the slot: both are ready when it runs again.
     let mut a = padded_call(1, 8 * 1024);
     a.push(b'\n');
     h.input.write_all(&a).await.unwrap();
-    send(&mut h.input, call(2)).await;
+    send(&mut h.input, list(2)).await;
     let base = json!({"jsonrpc": "2.0", "id": "p", "method": "ping", "params": {"pad": ""}});
     let pad = 1024 * 1024 - 64 - base.to_string().len();
     send(
@@ -786,8 +819,9 @@ async fn expired_waiting_request_is_refused_when_the_slot_frees() {
 #[tokio::test]
 async fn cancels_for_waiting_active_delivered_and_repeated() {
     let mut h = host();
+    listed(&mut h).await;
     for id in 1..=3 {
-        send(&mut h.input, call(id)).await;
+        send(&mut h.input, list(id)).await;
     }
     let one = recv(&mut h.rmcp_in).await["id"].clone();
     assert_eq!(one, json!(1));
@@ -810,8 +844,8 @@ async fn cancels_for_waiting_active_delivered_and_repeated() {
     send(&mut h.input, cancel(3)).await;
     silent(&mut h.rmcp_in).await;
     // An uncancelled request is not freed by the handler signal alone.
-    send(&mut h.input, call(4)).await;
-    send(&mut h.input, call(5)).await;
+    send(&mut h.input, list(4)).await;
+    send(&mut h.input, list(5)).await;
     let four = recv(&mut h.rmcp_in).await["id"].clone();
     h.guard.handler_ended(&four);
     silent(&mut h.rmcp_in).await;
@@ -1701,7 +1735,7 @@ async fn stalled_write_closes_at_the_owning_deadline() {
     let start = Instant::now();
     send(
         &mut s.rmcp_out,
-        owned(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "search_tools", "arguments": {"pad": "p".repeat(64 * 1024)}}}), &r),
+        owned(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "synth__echo", "arguments": {"pad": "p".repeat(64 * 1024)}}}), &r),
     )
     .await;
     assert_eq!(closed_of(&s).await, SynthClose::WriteStalled);
@@ -1828,7 +1862,7 @@ async fn queued_line_of_an_ended_request_is_withheld_not_sent_under_the_next() {
     let (mut s, release) = synth_held(16 * 1024);
     let a = s.state.begin_request(far());
     let big = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-        "params": {"name": "search_tools", "arguments": {"pad": "p".repeat(8 * 1024)}}});
+        "params": {"name": "synth__echo", "arguments": {"pad": "p".repeat(8 * 1024)}}});
     send(&mut s.rmcp_out, owned(big, &a)).await;
     send(&mut s.rmcp_out, owned(call(2), &a)).await;
     sleep(Duration::from_millis(100)).await;
@@ -1868,7 +1902,7 @@ async fn partial_line_of_an_ended_request_closes_the_connection() {
     let mut s = synth_with(1024);
     let a = s.state.begin_request(far());
     let big = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-        "params": {"name": "search_tools", "arguments": {"pad": "p".repeat(8 * 1024)}}});
+        "params": {"name": "synth__echo", "arguments": {"pad": "p".repeat(8 * 1024)}}});
     send(&mut s.rmcp_out, owned(big, &a)).await;
     send(&mut s.rmcp_out, owned(call(2), &a)).await;
     sleep(Duration::from_millis(100)).await;
@@ -2189,11 +2223,11 @@ async fn until(what: &str, cond: impl Fn() -> bool) {
     panic!("not reached: {what}");
 }
 
-/// The first tools/call line the SDK side receives; the id it carries is the id the SDK knows.
+/// The first work request line the SDK side receives; the id it carries is the id the SDK knows.
 async fn next_call(r: &mut BufReader<tokio::io::ReadHalf<tokio::io::SimplexStream>>) -> Value {
     for _ in 0..8 {
         let line = recv(r).await;
-        if line["method"] == json!("tools/call") {
+        if line["method"] == json!("tools/call") || line["method"] == json!("tools/list") {
             return line;
         }
     }
@@ -2542,8 +2576,9 @@ async fn a_reply_no_admission_owns_is_dropped_and_never_bound_to_a_reused_id() {
 #[tokio::test]
 async fn an_id_already_outstanding_is_refused_not_admitted() {
     let mut h = host();
-    send(&mut h.input, call(1)).await;
-    send(&mut h.input, call(1)).await;
+    listed(&mut h).await;
+    send(&mut h.input, list(1)).await;
+    send(&mut h.input, list(1)).await;
     assert_eq!(recv(&mut h.rmcp_in).await["id"], json!(1));
     send(&mut h.rmcp_out, response(&json!(1))).await;
     assert_eq!(recv(&mut h.output).await["result"], json!({"content": []}));
@@ -2566,10 +2601,11 @@ async fn a_reused_id_after_a_cancel_never_takes_a_stale_reply() {
     // A whole batch of cancels plus the two later ones stays under the cap of one window.
     const BATCH: u32 = WINDOW_MESSAGES - 2;
     let mut h = host();
+    listed(&mut h).await;
     let mut seen: Vec<Value> = Vec::new();
     let mut charged = 0u32;
     for round in 0..70 {
-        send(&mut h.input, call(1)).await;
+        send(&mut h.input, list(1)).await;
         let sdk = next_call(&mut h.rmcp_in).await["id"].clone();
         assert!(
             !seen.contains(&sdk),
@@ -2593,7 +2629,7 @@ async fn a_reused_id_after_a_cancel_never_takes_a_stale_reply() {
         }
     }
     // The current use, then the stale replies of the first and the last earlier use arrive before its own reply.
-    send(&mut h.input, call(1)).await;
+    send(&mut h.input, list(1)).await;
     let current = next_call(&mut h.rmcp_in).await["id"].clone();
     assert!(!seen.contains(&current));
     let dropped = h.guard.stats().dropped.load(Ordering::Relaxed);
@@ -2616,8 +2652,8 @@ async fn a_reused_id_after_a_cancel_never_takes_a_stale_reply() {
     );
     silent(&mut h.output).await;
     // The next use waits behind a second admission; every earlier use's callback, repeated, frees nothing of it.
-    send(&mut h.input, call(1)).await;
-    send(&mut h.input, call(2)).await;
+    send(&mut h.input, list(1)).await;
+    send(&mut h.input, list(2)).await;
     let last = next_call(&mut h.rmcp_in).await["id"].clone();
     assert!(!seen.contains(&last) && last != current);
     send(&mut h.input, cancel(1)).await;
@@ -2643,14 +2679,15 @@ async fn a_reused_id_after_a_cancel_never_takes_a_stale_reply() {
 #[tokio::test]
 async fn a_completion_under_an_old_sdk_id_after_host_id_reuse_ends_nothing_of_the_current_use() {
     let mut h = host();
-    send(&mut h.input, call(1)).await;
+    listed(&mut h).await;
+    send(&mut h.input, list(1)).await;
     let old = recv(&mut h.rmcp_in).await["id"].clone();
     send(&mut h.input, cancel(1)).await;
     assert_eq!(recv(&mut h.rmcp_in).await, cancel(1));
     h.guard.handler_ended(&old);
     // The same Host id again, with another request queued behind it.
-    send(&mut h.input, call(1)).await;
-    send(&mut h.input, call(2)).await;
+    send(&mut h.input, list(1)).await;
+    send(&mut h.input, list(2)).await;
     let current = next_call(&mut h.rmcp_in).await["id"].clone();
     assert_ne!(current, old);
     // The old id, and the Host's id as such, complete nothing of the current use.
@@ -2668,7 +2705,7 @@ async fn a_completion_under_an_old_sdk_id_after_host_id_reuse_ends_nothing_of_th
     // A repeat of the finished use's completion does not end the use that now holds the slot.
     h.guard.handler_ended(&current);
     h.guard.handler_ended(&old);
-    send(&mut h.input, call(3)).await;
+    send(&mut h.input, list(3)).await;
     send(&mut h.input, cancel(2)).await;
     let c = recv(&mut h.rmcp_in).await;
     assert_eq!(c["params"]["requestId"], two);
@@ -2676,7 +2713,7 @@ async fn a_completion_under_an_old_sdk_id_after_host_id_reuse_ends_nothing_of_th
     h.guard.handler_ended(&two);
     assert_eq!(
         next_call(&mut h.rmcp_in).await["method"],
-        json!("tools/call")
+        json!("tools/list")
     );
 }
 
@@ -2730,8 +2767,12 @@ fn gw(n: u64) -> Value {
     json!(format!("codemode-gw-{n}"))
 }
 
+fn list_id(id: &Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "method": "tools/list"})
+}
+
 fn call_id(id: &Value) -> Value {
-    json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "search_tools"}})
+    json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "synth__echo"}})
 }
 
 fn is_guard_id(id: &Value) -> bool {
@@ -2778,13 +2819,14 @@ async fn a_host_id_in_the_guards_namespace_is_remapped_and_answered_under_its_ow
 #[tokio::test]
 async fn a_host_id_equal_to_an_outstanding_sdk_id_is_admitted_and_never_confused() {
     let mut h = host();
+    listed(&mut h).await;
     // The first namespace admission travels as "codemode-gw-1".
-    send(&mut h.input, call_id(&gw(20))).await;
+    send(&mut h.input, list_id(&gw(20))).await;
     let active = next_call(&mut h.rmcp_in).await["id"].clone();
     assert_eq!(active, gw(1));
     // Queued behind it: a Host id equal to the active request's SDK id, and another plain id.
-    send(&mut h.input, call_id(&active)).await;
-    send(&mut h.input, call(3)).await;
+    send(&mut h.input, list_id(&active)).await;
+    send(&mut h.input, list(3)).await;
     silent(&mut h.rmcp_in).await;
     // The Host cancels the active one by the Host's id: the SDK is told the id it knows.
     send(&mut h.input, json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": "codemode-gw-20"}})).await;
@@ -2878,10 +2920,11 @@ async fn a_control_id_in_the_guards_namespace_is_remapped_and_answered_under_its
 #[tokio::test]
 async fn a_pending_flush_keeps_the_slot_unsettled_until_the_flush_completes() {
     let mut h = held();
+    listed_held(&mut h).await;
     h.wire.release(usize::MAX / 2);
     h.wire.set_flush(Flush::Pending);
-    send(&mut h.input, call(1)).await;
-    send(&mut h.input, call(2)).await;
+    send(&mut h.input, list(1)).await;
+    send(&mut h.input, list(2)).await;
     let first = recv(&mut h.rmcp_in).await["id"].clone();
     assert_eq!(first, json!(1));
     send(&mut h.rmcp_out, response(&first)).await;
@@ -2905,10 +2948,11 @@ async fn a_pending_flush_keeps_the_slot_unsettled_until_the_flush_completes() {
 #[tokio::test]
 async fn a_failed_flush_ends_the_session_as_a_blocked_write() {
     let mut h = held();
+    listed_held(&mut h).await;
     h.wire.release(usize::MAX / 2);
     h.wire.set_flush(Flush::Fail);
-    send(&mut h.input, call(1)).await;
-    send(&mut h.input, call(2)).await;
+    send(&mut h.input, list(1)).await;
+    send(&mut h.input, list(2)).await;
     assert_eq!(recv(&mut h.rmcp_in).await["id"], json!(1));
     send(&mut h.rmcp_out, response(&json!(1))).await;
     assert_eq!(end_of_held(&h).await, SessionEnd::WriteBlocked);
@@ -2992,8 +3036,9 @@ async fn a_late_sdk_rejection_of_a_cancelled_request_retires_once_in_both_orders
 #[tokio::test(start_paused = true)]
 async fn a_cancelled_request_is_held_until_its_handler_or_the_sdk_reply_ends_it() {
     let mut h = host();
-    send(&mut h.input, call(1)).await;
-    send(&mut h.input, call(2)).await;
+    listed(&mut h).await;
+    send(&mut h.input, list(1)).await;
+    send(&mut h.input, list(2)).await;
     let first = recv(&mut h.rmcp_in).await["id"].clone();
     assert_eq!(first, json!(1));
     send(&mut h.input, cancel(1)).await;
@@ -3004,7 +3049,7 @@ async fn a_cancelled_request_is_held_until_its_handler_or_the_sdk_reply_ends_it(
         (busy["id"].clone(), busy["error"]["message"].clone()),
         (json!(2), json!("Busy"))
     );
-    send(&mut h.input, call(3)).await;
+    send(&mut h.input, list(3)).await;
     sleep(WAIT_LIMIT + Duration::from_secs(1)).await;
     let busy = recv(&mut h.output).await;
     assert_eq!(
@@ -3013,10 +3058,10 @@ async fn a_cancelled_request_is_held_until_its_handler_or_the_sdk_reply_ends_it(
     );
     silent(&mut h.rmcp_in).await;
     h.guard.handler_ended(&first);
-    send(&mut h.input, call(4)).await;
+    send(&mut h.input, list(4)).await;
     assert_eq!(
         next_call(&mut h.rmcp_in).await["method"],
-        json!("tools/call")
+        json!("tools/list")
     );
 }
 
@@ -3026,8 +3071,9 @@ async fn a_cancelled_request_is_held_until_its_handler_or_the_sdk_reply_ends_it(
 #[tokio::test]
 async fn an_orphan_handler_callback_cannot_enter_retire_or_attach_to_a_later_admission() {
     let mut h = host();
-    send(&mut h.input, call(1)).await;
-    send(&mut h.input, call(2)).await;
+    listed(&mut h).await;
+    send(&mut h.input, list(1)).await;
+    send(&mut h.input, list(2)).await;
     let first = recv(&mut h.rmcp_in).await["id"].clone();
     assert_eq!(first, json!(1));
     send(&mut h.input, cancel(1)).await;
@@ -3040,7 +3086,7 @@ async fn an_orphan_handler_callback_cannot_enter_retire_or_attach_to_a_later_adm
     // The earlier admission's callback arrives again, late: no entry, no retirement of the later slot.
     assert!(h.guard.handler_began(&first).is_none());
     h.guard.handler_ended(&first);
-    send(&mut h.input, call(3)).await;
+    send(&mut h.input, list(3)).await;
     silent(&mut h.rmcp_in).await;
     // The later admission's own handler enters, keeps its slot to its end, and the Host id comes back with its ticket.
     let (_, host_id) = h
@@ -3054,6 +3100,6 @@ async fn an_orphan_handler_callback_cannot_enter_retire_or_attach_to_a_later_adm
     h.guard.handler_ended(&two);
     assert_eq!(
         next_call(&mut h.rmcp_in).await["method"],
-        json!("tools/call")
+        json!("tools/list")
     );
 }

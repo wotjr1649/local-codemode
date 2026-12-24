@@ -135,11 +135,13 @@ fn the_one_mcp_entry() {
     let text = fs::read_to_string(plugin().join(".mcp.json")).unwrap();
     assert_eq!(text.matches("${").count(), 1, "only the command");
     // Codex expands nothing: a `${` in a file it reads is a relative path below the session directory, which a
-    // repository can fill. Its entry is the same but for the bare command.
+    // repository can fill. Its entry is the same but for the bare command and the key that keeps Codex from deferring
+    // the tool (short-tool-text S2).
     let codex = fs::read_to_string(plugin().join(".codex-plugin/plugin.json")).unwrap();
     assert!(!codex.contains("${"), "no variable reference");
     let mut same = mcp["mcpServers"].clone();
     same["codemode"]["command"] = json!("cmd.exe");
+    same["codemode"]["omit_tools_from"] = json!(["deferred"]);
     let codex_manifest: Value = serde_json::from_str(&codex).unwrap();
     assert_eq!(codex_manifest["mcpServers"], same);
     for key in ["env", "env_vars", "cwd", "startup_timeout_sec"] {

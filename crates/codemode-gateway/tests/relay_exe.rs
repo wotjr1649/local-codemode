@@ -11,6 +11,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use codemode_gateway::result::RUN_KEY;
 use codemode_gateway::run::{CORE_EXE, PRERUN_END, core_path};
 use codemode_gateway::start::HINT_VAR;
 use serde_json::{Value, json};
@@ -183,7 +184,7 @@ fn handshake_between_executables() {
     let mut gw = Gw::start(&gateway);
     let r = gw.run("1+1");
     assert!(r.get("isError").is_none(), "{r}");
-    let run = &codemode(&r)["run"];
+    let run = &r["_meta"][RUN_KEY];
     assert_eq!(
         (&run["status"], &run["cleanup"]),
         (&json!("completed"), &json!("deferred"))
@@ -234,7 +235,7 @@ fn ended_lock_without_run_dir_is_released() {
     let mut gw = Gw::start(&gateway);
     let r = gw.run(&fixture("relay", "g-echo"));
     assert!(r.get("isError").is_none(), "{r}");
-    let run = &codemode(&r)["run"];
+    let run = &r["_meta"][RUN_KEY];
     assert_eq!(
         (&run["status"], &run["cleanup"]),
         (&json!("completed"), &json!("deferred")),

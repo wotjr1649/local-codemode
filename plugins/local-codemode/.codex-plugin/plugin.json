@@ -12,7 +12,8 @@
         "set NoDefaultCurrentDirectoryInExePath=1& (for /l %i in (1,1,25) do @if not exist !LOCALAPPDATA!\\local-codemode\\bin\\current !SystemRoot!\\System32\\ping.exe -n 2 127.0.0.1 >nul)& set CM_V=& set /p CM_V=<!LOCALAPPDATA!\\local-codemode\\bin\\current& if not defined CM_V (exit /b 9009) else if exist !LOCALAPPDATA!\\local-codemode\\bin\\!CM_V!\\codemode-gateway.exe (set PATH=!LOCALAPPDATA!\\local-codemode\\bin\\!CM_V!;!PATH!& set CM_V=& codemode-gateway.exe serve) else (exit /b 9009)"
       ],
       "timeout": 3720000,
-      "tool_timeout_sec": 3720
+      "tool_timeout_sec": 3720,
+      "omit_tools_from": ["deferred"]
     }
   }
 }

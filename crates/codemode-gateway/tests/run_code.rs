@@ -15,7 +15,7 @@ use codemode_gateway::guard::SessionEnd;
 use codemode_gateway::job::{FakeJob, JobError};
 use codemode_gateway::pool::Pool;
 use codemode_gateway::record::Record;
-use codemode_gateway::result::ORIGIN_KEY;
+use codemode_gateway::result::{ORIGIN_KEY, RUN_KEY};
 use codemode_gateway::run::{self, Core, CoreLaunch, Env, RunCtl};
 use codemode_gateway::server;
 use codemode_gateway::settings::{Host, Mode};
@@ -394,14 +394,6 @@ async fn g(rev: Rev, allow: &[&str], core: CoreLaunch) -> Session {
     session(Mode::G, rev, registration(allow), synth(), core).await
 }
 
-fn result_of(r: &Value) -> Value {
-    let mut v = r["result"].clone();
-    if let Some(o) = v.as_object_mut() {
-        o.remove("resultType");
-    }
-    v
-}
-
 // ------------------------------------------------------------------ results (R9)
 
 /// AC-4, AC-6, AC-7, long-parallel-runs S7: the `open` frame (the announced pairs fixed from the settings plus the
@@ -446,12 +438,12 @@ async fn a_completed_run_returns_its_value_and_run_object() {
         let r = s.recv().await;
         assert_eq!(r["id"], json!(id));
         let mut want = json!({
-            "content": [{"type": "text", "text": "{\"a\":\"x\",\"b\":1}"}],
-            "structuredContent": {"value": {"a": "x", "b": 1}, "codemode": {"run": {
+            "content": [{"type": "text", "text": "{\"value\":{\"a\":\"x\",\"b\":1}}"}],
+            "structuredContent": {"value": {"a": "x", "b": 1}},
+            "_meta": {ORIGIN_KEY: "gateway", RUN_KEY: {
                 "run_id": RUN_ID, "status": "completed", "cleanup": "deferred",
                 "calls": [{"call_id": 0, "state": "response_received", "route": "tool", "server_id": "synth",
-                    "tool_id": "echo", "metadata_sends": 0, "tool_sends": 1, "downstream_state": "response_received"}]}}},
-            "_meta": {ORIGIN_KEY: "gateway"},
+                    "tool_id": "echo", "metadata_sends": 0, "tool_sends": 1, "downstream_state": "response_received"}]}},
         });
         if rev == Rev::Modern {
             want["resultType"] = json!("complete");
@@ -940,50 +932,88 @@ async fn a_run_reaches_the_last_of_64_servers() {
     s.close().await;
 }
 
-/// AC-6, AC-4: in-code search and definition (with ts) equal the Host result minus resultType, a denied describe is
-/// the Host isError result (returned, not thrown), and discovery sends count as metadata sends.
+/// short-tool-text S6, S10, S11: in-code search and definition give the §10.4 results, a search naming its failed and
+/// its pending server in `incomplete` and giving each item's declaration; a denied describe is the isError result
+/// (returned, not thrown), and discovery sends count as metadata sends.
 #[tokio::test(start_paused = true)]
-async fn in_code_discovery_equals_the_host_result() {
-    for rev in [Rev::Legacy, Rev::Modern] {
-        let (launch, mut cores) = cores();
-        let mut s = g(rev, &["echo", "slow"], launch).await;
-        // A search leaves out a link still starting (p4-server-registry S7).
-        s.settled().await;
-        let ops = [
-            ("search_tools", json!({"query": "o"})),
-            (
-                "get_tool_definition",
-                json!({"server_id": "synth", "tool_id": "echo"}),
-            ),
-            (
-                "get_tool_definition",
-                json!({"server_id": "synth", "tool_id": "forge"}),
-            ),
-            ("search_tools", json!({"query": ""})),
-            ("search_tools", json!({"query": "synth o"})),
-        ];
-        let mut host = Vec::new();
-        for (name, args) in &ops {
-            host.push(result_of(&s.call(name, args.clone()).await));
+async fn in_code_discovery_gives_the_defined_result() {
+    // `broken` fails its listing and `wait` never answers it.
+    let launch = || {
+        scripted_by(|server, m| {
+            match (server, m["method"].as_str()) {
+            ("synth", Some("tools/list")) => vec![tools_reply(
+                m,
+                &json!([tool("echo"), tool("forge"), tool("slow")]),
+            )],
+            ("broken", Some("tools/list")) => vec![
+                json!({"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32000, "message": "failing"}})
+                    .to_string(),
+            ],
+            _ => vec![],
         }
-        assert!(
-            host[1]["structuredContent"]["ts"]
-                .as_str()
-                .unwrap()
-                .contains("type Input")
+        })
+    };
+    let found = |value: Value| {
+        json!({"content": [{"type": "text", "text": value.to_string()}], "isError": false,
+            "structuredContent": value})
+    };
+    let refused = |code: &str| {
+        let message = codemode_gateway::result::message(
+            codemode_gateway::record::Code::from_name(code).unwrap(),
         );
+        json!({"content": [{"type": "text", "text": message}], "isError": true,
+            "structuredContent": {"codemode": {"error": code}}, "_meta": {ORIGIN_KEY: "gateway"}})
+    };
+    let ts = "type Input = { \"message\"?: string };";
+    let item = |name: &str| json!({"server_id": "synth", "tool_id": name, "description": format!("{name} tool"), "ts": ts});
+    let page = found(json!({"items": [item("echo"), item("slow")],
+        "incomplete": {"broken": "unavailable: DownstreamError", "wait": "pending"}}));
+    let definition = found(
+        json!({"server_id": "synth", "tool_id": "echo", "description": "echo tool",
+        "input_schema": {"type": "object", "properties": {"message": {"type": "string"}}},
+        "ts": format!("/**\n * echo tool\n */\n{ts}")}),
+    );
+    let ops = [
+        ("search_tools", json!({"query": "o"}), page.clone()),
+        (
+            "get_tool_definition",
+            json!({"server_id": "synth", "tool_id": "echo"}),
+            definition,
+        ),
+        (
+            "get_tool_definition",
+            json!({"server_id": "synth", "tool_id": "forge"}),
+            refused("AuthorizationDenied"),
+        ),
+        (
+            "search_tools",
+            json!({"query": ""}),
+            refused("InvalidRequest"),
+        ),
+        ("search_tools", json!({"query": "synth o"}), page),
+    ];
+    for rev in [Rev::Legacy, Rev::Modern] {
+        let (core_launch, mut cores) = cores();
+        let registration = registration_of(&[
+            ("broken", &["echo"]),
+            ("synth", &["echo", "slow"]),
+            ("wait", &["echo"]),
+        ]);
+        let mut s = session(Mode::G, rev, registration, launch(), core_launch).await;
+        // The sweep has passed the two first servers and waits for the third's list.
+        tokio::time::sleep(Duration::from_millis(100)).await;
         let before = s.sent();
         s.start_call("run_code", json!({"code": "g"})).await;
         let mut core = cores.next().await;
         core.open().await;
         core.started().await;
-        for (i, (name, args)) in ops.iter().enumerate() {
+        for (i, (name, args, want)) in ops.iter().enumerate() {
             let outcome = core
                 .call(i as u64, "__codemode__", name, args.clone())
                 .await;
             assert_eq!(
                 outcome,
-                json!({"status": "response_received", "result": host[i]}),
+                json!({"status": "response_received", "result": want}),
                 "{rev:?} {name}"
             );
         }
@@ -991,7 +1021,7 @@ async fn in_code_discovery_equals_the_host_result() {
         core.result(completed(json!(0), json!([]), json!(calls)))
             .await;
         let r = s.recv().await;
-        let calls = &r["result"]["structuredContent"]["codemode"]["run"]["calls"];
+        let calls = &r["result"]["_meta"][RUN_KEY]["calls"];
         let sends: Vec<(Value, Value)> = calls
             .as_array()
             .unwrap()
@@ -1025,7 +1055,7 @@ async fn in_code_discovery_equals_the_host_result() {
 }
 
 /// AC-7 describe_metadata_failure_after_send: a downstream failure after the tools/list send is the Gateway isError
-/// result with its code on the Host and in-code alike, with the send counted.
+/// result with its code, with the send counted.
 #[tokio::test(start_paused = true)]
 async fn describe_metadata_failure_after_send() {
     let failing = scripted(|m| {
@@ -1044,11 +1074,6 @@ async fn describe_metadata_failure_after_send() {
     )
     .await;
     let args = json!({"server_id": "synth", "tool_id": "echo"});
-    let host = result_of(&s.call("get_tool_definition", args.clone()).await);
-    assert_eq!(
-        host["structuredContent"],
-        json!({"codemode": {"error": "DownstreamError"}})
-    );
     s.start_call("run_code", json!({"code": "g"})).await;
     let mut core = cores.next().await;
     core.open().await;
@@ -1056,9 +1081,13 @@ async fn describe_metadata_failure_after_send() {
     let outcome = core
         .call(0, "__codemode__", "get_tool_definition", args)
         .await;
+    let message =
+        codemode_gateway::result::message(codemode_gateway::record::Code::DownstreamError);
     assert_eq!(
         outcome,
-        json!({"status": "response_received", "result": host})
+        json!({"status": "response_received", "result": {"content": [{"type": "text", "text": message}],
+            "isError": true, "structuredContent": {"codemode": {"error": "DownstreamError"}},
+            "_meta": {ORIGIN_KEY: "gateway"}}})
     );
     assert!(!outcome.to_string().contains("CANARY"));
     core.result(completed(
@@ -1069,7 +1098,7 @@ async fn describe_metadata_failure_after_send() {
     .await;
     let r = s.recv().await;
     assert_eq!(
-        r["result"]["structuredContent"]["codemode"]["run"]["calls"][0]["metadata_sends"],
+        r["result"]["_meta"][RUN_KEY]["calls"][0]["metadata_sends"],
         1
     );
     s.close().await;
@@ -1103,12 +1132,13 @@ async fn an_in_code_search_records_what_it_left_out() {
     let found = peer
         .call(0, "__codemode__", "search_tools", json!({"query": "o"}))
         .await;
-    let want = json!({"incomplete": true,
-        "items": [{"server_id": "a", "tool_id": "echo", "description": "echo tool"}]});
+    let want = json!({"incomplete": {"b": "unavailable: DownstreamError"},
+        "items": [{"server_id": "a", "tool_id": "echo", "description": "echo tool",
+            "ts": "type Input = { \"message\"?: string };"}]});
     assert_eq!(found["result"]["structuredContent"], want, "{found}");
     assert_eq!(
         found["result"]["content"][0]["text"],
-        format!("{want}\nserver b unavailable: DownstreamError"),
+        want.to_string(),
         "{found}"
     );
     peer.result(completed(
@@ -1118,10 +1148,7 @@ async fn an_in_code_search_records_what_it_left_out() {
     ))
     .await;
     let r = s.recv().await;
-    assert_eq!(
-        r["result"]["structuredContent"]["codemode"]["run"]["status"], "completed",
-        "{r}"
-    );
+    assert_eq!(r["result"]["_meta"][RUN_KEY]["status"], "completed", "{r}");
     let record = s.record();
     assert_eq!(
         record.codes.downstream_error, 1,
@@ -1311,7 +1338,7 @@ async fn a_reply_the_core_cannot_carry_ends_its_call_unsupported() {
         .await;
     let r = s.recv().await;
     assert!(r["result"].get("isError").is_none(), "{r}");
-    for (id, call) in r["result"]["structuredContent"]["codemode"]["run"]["calls"]
+    for (id, call) in r["result"]["_meta"][RUN_KEY]["calls"]
         .as_array()
         .unwrap()
         .iter()
@@ -1325,11 +1352,11 @@ async fn a_reply_the_core_cannot_carry_ends_its_call_unsupported() {
     s.close().await;
 }
 
-/// AC-7, AC-8: discovery send exhaustion (endless pagination) and receive overflow give the same Gateway result with
-/// codemode.limit on the Host and in-code; the sends made stay at most 32. A definition reads the live listing (a search
-/// reads only the catalog, server-scale S6), so it is the route that meets both limits.
+/// AC-7, AC-8: discovery send exhaustion (endless pagination) and receive overflow give the Gateway result with
+/// codemode.limit; the sends made stay within the run's 160. A definition reads the live listing (a search reads only
+/// the catalog, server-scale S6), so it is the route that meets both limits.
 #[tokio::test(start_paused = true)]
-async fn discovery_limits_are_equal_on_the_host_and_in_code() {
+async fn discovery_limits_in_code() {
     let definition = json!({"server_id": "synth", "tool_id": "echo"});
     let paging = scripted(|m| match m["method"].as_str() {
         Some("tools/list") => vec![reply(
@@ -1349,20 +1376,17 @@ async fn discovery_limits_are_equal_on_the_host_and_in_code() {
     .await;
     // A search leaves out a link still starting (p4-server-registry S7).
     s.settled().await;
-    let host = result_of(&s.call("get_tool_definition", definition.clone()).await);
-    assert_eq!(
-        host["structuredContent"],
-        json!({"codemode": {"error": "ResourceLimitExceeded", "limit": {"kind": "downstream_sends", "observed": 33}}})
-    );
-    let host_sends = s.sent()[0];
-    assert!(host_sends <= 32);
     s.start_call("run_code", json!({"code": "g"})).await;
     let mut core = cores.next().await;
     core.open().await;
     core.started().await;
-    let mut want = host.clone();
     // A run has its own send budget (long-parallel-runs S2).
-    want["structuredContent"]["codemode"]["limit"]["observed"] = json!(161);
+    let message =
+        codemode_gateway::result::message(codemode_gateway::record::Code::ResourceLimitExceeded);
+    let want = json!({"content": [{"type": "text", "text": message}], "isError": true,
+        "structuredContent": {"codemode": {"error": "ResourceLimitExceeded",
+            "limit": {"kind": "downstream_sends", "observed": 161}}},
+        "_meta": {ORIGIN_KEY: "gateway"}});
     assert_eq!(
         core.call(0, "__codemode__", "get_tool_definition", definition.clone())
             .await,
@@ -1376,7 +1400,7 @@ async fn discovery_limits_are_equal_on_the_host_and_in_code() {
     .await;
     // Counted per call: catalog collection lists beside a run (long-parallel-runs S4).
     let r = s.recv().await;
-    let call = &r["result"]["structuredContent"]["codemode"]["run"]["calls"][0];
+    let call = &r["result"]["_meta"][RUN_KEY]["calls"][0];
     assert!(call["metadata_sends"].as_u64().unwrap() <= 160, "{r}");
     s.close().await;
 
@@ -1390,10 +1414,6 @@ async fn discovery_limits_are_equal_on_the_host_and_in_code() {
     let (launch, mut cores) = self::cores();
     let mut s = session(Mode::G, Rev::Legacy, registration(&["echo"]), big, launch).await;
     s.settled().await;
-    let host = result_of(&s.call("get_tool_definition", definition.clone()).await);
-    let limit = &host["structuredContent"]["codemode"]["limit"];
-    assert_eq!(limit["kind"], "downstream_receive_bytes");
-    assert!(limit["observed"].as_u64().unwrap() > MIB as u64);
     s.start_call("run_code", json!({"code": "g"})).await;
     let mut core = cores.next().await;
     core.open().await;
@@ -1401,10 +1421,9 @@ async fn discovery_limits_are_equal_on_the_host_and_in_code() {
     let outcome = core
         .call(0, "__codemode__", "get_tool_definition", definition.clone())
         .await;
-    assert_eq!(
-        outcome["result"]["structuredContent"]["codemode"]["limit"]["kind"],
-        "downstream_receive_bytes"
-    );
+    let limit = &outcome["result"]["structuredContent"]["codemode"]["limit"];
+    assert_eq!(limit["kind"], "downstream_receive_bytes");
+    assert!(limit["observed"].as_u64().unwrap() > MIB as u64);
     assert_eq!(
         outcome["result"]["structuredContent"]["codemode"]["error"],
         "ResourceLimitExceeded"
@@ -1805,10 +1824,7 @@ async fn a_cleanup_that_was_not_verified_reaches_the_record() {
             // The run succeeds with no claim about the Worker's end.
             let answered: Value = serde_json::from_str(&answered).unwrap();
             assert!(answered["result"].get("isError").is_none(), "{answered}");
-            assert_eq!(
-                answered["result"]["structuredContent"]["codemode"]["run"]["cleanup"],
-                "deferred"
-            );
+            assert_eq!(answered["result"]["_meta"][RUN_KEY]["cleanup"], "deferred");
             core.send(&json!({"type": "closing", "reason": "age"}))
                 .await;
         }
@@ -2673,10 +2689,10 @@ async fn a_tool_result_over_the_run_total_ends_that_run_only() {
     }
 }
 
-/// S4: with 64 runs open, discovery still answers; the 65th run waits 60 s for a place and gets the `Busy` that says
-/// all are taken, and one that sees a place free in time starts.
+/// S4: with 64 runs open, the 65th run waits 60 s for a place and gets the `Busy` that says all are taken, and one
+/// that sees a place free in time starts.
 #[tokio::test(start_paused = true)]
-async fn discovery_answers_while_all_run_places_are_taken() {
+async fn a_65th_run_waits_60_seconds_for_a_place() {
     let (launch, mut cores) = cores();
     let mut s = g(Rev::Legacy, &["slow"], launch).await;
     let args = json!({"code": "g", "timeout_seconds": 3600});
@@ -2696,16 +2712,6 @@ async fn discovery_answers_while_all_run_places_are_taken() {
         }
         open.push(core);
     }
-    let found = s.call("search_tools", json!({"query": "slow"})).await;
-    assert_eq!(found["result"]["isError"], false, "{found}");
-    let defined = s
-        .call(
-            "get_tool_definition",
-            json!({"server_id": "synth", "tool_id": "slow"}),
-        )
-        .await;
-    assert_eq!(defined["result"]["isError"], false, "{defined}");
-
     let t0 = Instant::now();
     let refused = s.start_call("run_code", args.clone()).await;
     let r = s.recv_within(LONG).await.expect("an answer");

@@ -12,6 +12,7 @@ use codemode_gateway::guard::{RUN_MESSAGES, SessionEnd, Violation};
 use codemode_gateway::record::{
     HostCategory, JobResult, Record, Revision, read as read_record, write_at,
 };
+use codemode_gateway::result::RUN_KEY;
 use codemode_gateway::run::CoreLaunch;
 use codemode_gateway::server::{IDENTITY_REFUSED, INVALID_ARGUMENTS};
 use codemode_gateway::settings::{Configuration, Host, MAX_SETTINGS_BYTES, Mode};
@@ -509,6 +510,16 @@ fn codemode(r: &Value) -> &Value {
     &r["result"]["structuredContent"]["codemode"]
 }
 
+/// The Gateway's ledger of a run: a good run keeps it in `_meta`, any other shows it (short-tool-text S3).
+fn run_ledger(r: &Value) -> &Value {
+    let run = &r["result"]["_meta"][RUN_KEY];
+    if run.is_null() {
+        &codemode(r)["run"]
+    } else {
+        run
+    }
+}
+
 /// The scripted core's reply to an input it does not know: the actual validator is covered by the core's own tests.
 fn rejected() -> Value {
     execution(
@@ -601,20 +612,21 @@ async fn profile_modes() {
                 }
                 let seen = Arc::new(Seen::default());
                 let probe = seen.clone();
+                let (core, mut peers) = fake_cores();
                 let (end, rec) = session(
                     &registration,
                     host_name,
                     profile,
                     rev,
                     synth(seen),
-                    CoreLaunch::unavailable(),
+                    core,
                     |mut w| async move {
                         w.name = expected_client_name(host);
                         w.ready().await;
                         settled().await;
                         let names = w.names().await;
                         if mode == Mode::G {
-                            assert_eq!(names, ["search_tools", "get_tool_definition", "run_code"]);
+                            assert_eq!(names, ["run_code"]);
                             // The collection sweep started the link and listed once (server-scale S5); the G list
                             // sends nothing.
                             assert_eq!(
@@ -622,8 +634,19 @@ async fn profile_modes() {
                                 (1, 1),
                                 "a list sends nothing"
                             );
-                            let found = w.call("search_tools", json!({"query": "o"})).await;
-                            let items = found["result"]["structuredContent"]["items"].clone();
+                            let results = discover(
+                                &mut w,
+                                &mut peers,
+                                &[
+                                    ("search_tools", json!({"query": "o"})),
+                                    (
+                                        "get_tool_definition",
+                                        json!({"server_id": "synth", "tool_id": "fail"}),
+                                    ),
+                                ],
+                            )
+                            .await;
+                            let items = results[0]["result"]["structuredContent"]["items"].clone();
                             let ids: Vec<&str> = items
                                 .as_array()
                                 .unwrap()
@@ -631,14 +654,9 @@ async fn profile_modes() {
                                 .map(|i| i["tool_id"].as_str().unwrap())
                                 .collect();
                             assert_eq!(ids, ["echo", "slow"]);
-                            let hidden = w
-                                .call(
-                                    "get_tool_definition",
-                                    json!({"server_id": "synth", "tool_id": "fail"}),
-                                )
-                                .await;
                             assert!(
-                                gateway_error(&hidden) == ("AuthorizationDenied".to_owned(), None),
+                                gateway_error(&results[1])
+                                    == ("AuthorizationDenied".to_owned(), None),
                                 "a hidden tool is denied"
                             );
                             let h_name = w.call("synth__echo", json!({"message": "found"})).await;
@@ -999,117 +1017,128 @@ async fn discovery() {
     for rev in [Rev::Legacy, Rev::Modern] {
         let seen = Arc::new(Seen::default());
         let probe = seen.clone();
-        h_session(&cfg, rev, seen, |mut w| async move {
-            w.ready().await;
-            settled().await;
-            assert_eq!(
-                w.names().await,
-                ["search_tools", "get_tool_definition", "run_code"]
-            );
-            // The collection sweep's start and list (server-scale S5); the G list sends nothing.
-            assert_eq!((probe.starts(), probe.lists()), (1, 1));
-            let negotiation = probe.total();
-            // Every miss is the same denial and sends nothing: a tool nobody granted, one that does not exist, another
-            // server, and a decision for a tool synth could never list.
-            let mut denials = Vec::new();
-            for (server, tool) in [
-                ("synth", "fail"),
-                ("synth", "slow"),
-                ("synth", "nope"),
-                ("synth", "Echo"),
-                ("other", "echo"),
-                ("__codemode__", "search_tools"),
-            ] {
-                let r = w
-                    .call(
+        let (core, mut peers) = fake_cores();
+        let registration = cfg.registration();
+        let (end, _) = session(
+            &registration,
+            LABEL,
+            cfg.profile(),
+            rev,
+            synth(seen),
+            core,
+            |mut w| async move {
+                w.ready().await;
+                settled().await;
+                assert_eq!(w.names().await, ["run_code"]);
+                // The collection sweep's start and list (server-scale S5); the G list sends nothing.
+                assert_eq!((probe.starts(), probe.lists()), (1, 1));
+                let negotiation = probe.total();
+                // Every miss is the same denial and sends nothing: a tool nobody granted, one that does not exist, another
+                // server, and a decision for a tool synth could never list.
+                let misses = [
+                    ("synth", "fail"),
+                    ("synth", "slow"),
+                    ("synth", "nope"),
+                    ("synth", "Echo"),
+                    ("other", "echo"),
+                    ("__codemode__", "search_tools"),
+                ]
+                .map(|(server, tool)| {
+                    (
                         "get_tool_definition",
                         json!({"server_id": server, "tool_id": tool}),
                     )
-                    .await;
+                });
+                let mut denials = Vec::new();
+                for r in discover(&mut w, &mut peers, &misses).await {
+                    assert!(
+                        gateway_error(&r) == ("AuthorizationDenied".to_owned(), None),
+                        "a denied definition"
+                    );
+                    denials.push(r["result"].clone());
+                }
                 assert!(
-                    gateway_error(&r) == ("AuthorizationDenied".to_owned(), None),
-                    "a denied definition"
+                    denials.len() == 6 && denials.windows(2).all(|p| p[0] == p[1]),
+                    "one answer for every miss"
                 );
-                denials.push(r["result"].clone());
-            }
-            assert!(
-                denials.windows(2).all(|p| p[0] == p[1]),
-                "one answer for every miss"
-            );
-            // Argument shapes are refused before any decision or send.
-            for bad in [
-                json!({"server_id": "synth"}),
-                json!({"server_id": "synth", "tool_id": "echo", "x": 1}),
-                json!({"server_id": 1, "tool_id": "echo"}),
-            ] {
-                let r = w.call("get_tool_definition", bad).await;
-                assert_eq!(gateway_error(&r).0, "InvalidRequest");
-            }
-            for bad in [
-                json!({"query": ""}),
-                json!({"query": "o", "cursor": "7"}),
-                json!({"query": "o", "cursor": "020"}),
-                json!({"query": "o", "cursor": 20}),
-                json!({"query": "o", "extra": 1}),
-            ] {
-                let r = w.call("search_tools", bad).await;
-                assert_eq!(gateway_error(&r).0, "InvalidRequest");
-            }
-            assert_eq!(
-                (probe.starts(), probe.total()),
-                (1, negotiation),
-                "no other start, no message"
-            );
+                // Argument shapes are refused before any decision or send.
+                let bad = [
+                    ("get_tool_definition", json!({"server_id": "synth"})),
+                    (
+                        "get_tool_definition",
+                        json!({"server_id": "synth", "tool_id": "echo", "x": 1}),
+                    ),
+                    (
+                        "get_tool_definition",
+                        json!({"server_id": 1, "tool_id": "echo"}),
+                    ),
+                    ("search_tools", json!({"query": ""})),
+                    ("search_tools", json!({"query": "o", "cursor": "7"})),
+                    ("search_tools", json!({"query": "o", "cursor": "020"})),
+                    ("search_tools", json!({"query": "o", "cursor": 20})),
+                    ("search_tools", json!({"query": "o", "extra": 1})),
+                ];
+                for r in discover(&mut w, &mut peers, &bad).await {
+                    assert_eq!(gateway_error(&r).0, "InvalidRequest");
+                }
+                assert_eq!(
+                    (probe.starts(), probe.total()),
+                    (1, negotiation),
+                    "no other start, no message"
+                );
 
-            // The allowed operations: a search reads the catalog the collection step filled (server-scale S5) and
-            // sends nothing, a definition fetches one list page, and neither calls a tool.
-            let found = w.call("search_tools", json!({"query": "ECHO"})).await;
-            let items = structured(&found)["items"].as_array().unwrap().clone();
-            assert_eq!(items.len(), 1);
-            assert_eq!(
-                (&items[0]["server_id"], &items[0]["tool_id"]),
-                (&json!("synth"), &json!("echo"))
-            );
-            assert!(structured(&found).get("next_cursor").is_none());
-            assert_eq!((probe.starts(), probe.lists()), (1, 1));
-            let none = w.call("search_tools", json!({"query": "zzzz"})).await;
-            assert_eq!(structured(&none)["items"], json!([]));
-            assert_eq!(probe.lists(), 1);
-            let def = w
-                .call(
-                    "get_tool_definition",
-                    json!({"server_id": "synth", "tool_id": "echo"}),
+                // The allowed operations: a search reads the catalog the collection step filled (server-scale S5) and
+                // sends nothing, a definition fetches one list page, and neither calls a tool.
+                let found = &discover(
+                    &mut w,
+                    &mut peers,
+                    &[("search_tools", json!({"query": "ECHO"}))],
                 )
-                .await;
-            let def = structured(&def);
-            assert_eq!(
-                (&def["server_id"], &def["tool_id"]),
-                (&json!("synth"), &json!("echo"))
-            );
-            assert!(
-                def["input_schema"] == json!({"type": "object"}),
-                "unchanged"
-            );
-            assert_eq!(probe.lists(), 2);
-            // A canonical cursor is valid syntax. Its range is judged against the matched set from the catalog,
-            // so the answer is still InvalidRequest and nothing is fetched.
-            let r = w
-                .call("search_tools", json!({"query": "o", "cursor": "20"}))
-                .await;
-            assert_eq!(gateway_error(&r).0, "InvalidRequest");
-            assert_eq!((probe.starts(), probe.lists()), (1, 2));
-            // A denial after the start still sends nothing.
-            let r = w
-                .call(
-                    "get_tool_definition",
-                    json!({"server_id": "synth", "tool_id": "slow"}),
+                .await[0];
+                let items = structured(found)["items"].as_array().unwrap().clone();
+                assert_eq!(items.len(), 1);
+                assert_eq!(
+                    (&items[0]["server_id"], &items[0]["tool_id"]),
+                    (&json!("synth"), &json!("echo"))
+                );
+                assert!(structured(found).get("next_cursor").is_none());
+                assert_eq!((probe.starts(), probe.lists()), (1, 1));
+                let none = &discover(
+                    &mut w,
+                    &mut peers,
+                    &[("search_tools", json!({"query": "zzzz"}))],
                 )
-                .await;
-            assert_eq!(gateway_error(&r).0, "AuthorizationDenied");
-            assert_eq!((probe.starts(), probe.lists()), (1, 2));
-            assert!(probe.calls().is_empty(), "discovery never calls a tool");
-        })
+                .await[0];
+                assert_eq!(structured(none)["items"], json!([]));
+                assert_eq!(probe.lists(), 1);
+                let echo = json!({"server_id": "synth", "tool_id": "echo"});
+                let def = &discover(&mut w, &mut peers, &[("get_tool_definition", echo)]).await[0];
+                let def = structured(def);
+                assert_eq!(
+                    (&def["server_id"], &def["tool_id"]),
+                    (&json!("synth"), &json!("echo"))
+                );
+                assert!(
+                    def["input_schema"] == json!({"type": "object"}),
+                    "unchanged"
+                );
+                assert_eq!(probe.lists(), 2);
+                // A canonical cursor is valid syntax. Its range is judged against the matched set from the catalog,
+                // so the answer is still InvalidRequest and nothing is fetched.
+                let beyond = json!({"query": "o", "cursor": "20"});
+                let r = &discover(&mut w, &mut peers, &[("search_tools", beyond)]).await[0];
+                assert_eq!(gateway_error(r).0, "InvalidRequest");
+                assert_eq!((probe.starts(), probe.lists()), (1, 2));
+                // A denial after the start still sends nothing.
+                let slow = json!({"server_id": "synth", "tool_id": "slow"});
+                let r = &discover(&mut w, &mut peers, &[("get_tool_definition", slow)]).await[0];
+                assert_eq!(gateway_error(r).0, "AuthorizationDenied");
+                assert_eq!((probe.starts(), probe.lists()), (1, 2));
+                assert!(probe.calls().is_empty(), "discovery never calls a tool");
+            },
+        )
         .await;
+        assert_eq!(end, SessionEnd::Eof);
     }
 }
 
@@ -1228,7 +1257,10 @@ async fn search_definition_and_h_across_servers() {
         };
         let items: Vec<Value> = pairs
             .iter()
-            .map(|(s, tool)| json!({"server_id": s, "tool_id": tool, "description": description(tool)}))
+            .map(|(s, tool)| {
+                json!({"server_id": s, "tool_id": tool, "description": description(tool),
+                    "ts": "type Input = {};"})
+            })
             .collect();
         json!({ "items": items })
     };
@@ -1248,19 +1280,35 @@ async fn search_definition_and_h_across_servers() {
             ("gamma", synth_after(seen[3].clone(), After::ListRpcError)),
         ]);
         let probes = seen.clone();
+        let (core, mut peers) = fake_cores();
         let (end, rec) = session(
             &cfg.registration(),
             LABEL,
             cfg.profile(),
             rev,
             launch,
-            CoreLaunch::unavailable(),
+            core,
             |mut w| async move {
                 w.ready().await;
                 // The first sweep ends once epsilon's start has passed its bound and gamma's step has failed.
                 tokio::time::sleep(START_BOUND + Duration::from_secs(5)).await;
-                let r = w.call("search_tools", json!({"query": "o"})).await;
-                assert!(ok_h(&r), "{rev:?}: a search with servers left out is a result");
+                let def = |server: &str, tool: &str| {
+                    (
+                        "get_tool_definition",
+                        json!({"server_id": server, "tool_id": tool}),
+                    )
+                };
+                let results = discover(
+                    &mut w,
+                    &mut peers,
+                    &[("search_tools", json!({"query": "o"})), def("beta", "fail")],
+                )
+                .await;
+                let (r, ok) = (&results[0], &results[1]);
+                assert!(
+                    ok_h(r),
+                    "{rev:?}: a search with servers left out is a result"
+                );
                 let mut want = found(&[
                     ("alpha", "echo"),
                     ("alpha", "slow"),
@@ -1268,31 +1316,34 @@ async fn search_definition_and_h_across_servers() {
                     ("beta", "fail"),
                     ("beta", "slow"),
                 ]);
-                want["incomplete"] = json!(true);
+                want["incomplete"] = json!({"epsilon": "unavailable: Timeout",
+                    "gamma": "unavailable: DownstreamError"});
                 assert_eq!(r["result"]["structuredContent"], want, "{rev:?}");
                 assert_eq!(
                     r["result"]["content"][0]["text"],
-                    format!(
-                        "{want}\nserver epsilon unavailable: Timeout\nserver gamma unavailable: DownstreamError"
-                    ),
-                    "{rev:?}: one fixed line per server left out, in ID order"
+                    want.to_string(),
+                    "{rev:?}: the text names each server left out"
                 );
-                let def = |server: &str, tool: &str| {
-                    json!({"server_id": server, "tool_id": tool})
-                };
-                let ok = w.call("get_tool_definition", def("beta", "fail")).await;
                 assert_eq!(
-                    (&ok["result"]["structuredContent"]["server_id"], &ok["result"]["structuredContent"]["tool_id"]),
+                    (
+                        &ok["result"]["structuredContent"]["server_id"],
+                        &ok["result"]["structuredContent"]["tool_id"]
+                    ),
                     (&json!("beta"), &json!("fail")),
                     "{rev:?}: an omitted allow grants every tool"
                 );
                 let lists = probes.iter().map(|p| p.lists()).collect::<Vec<_>>();
-                for (server, tool) in [("alpha", "fail"), ("delta", "echo"), ("zeta", "echo")] {
-                    let r = w.call("get_tool_definition", def(server, tool)).await;
+                let denied = [
+                    def("alpha", "fail"),
+                    def("delta", "echo"),
+                    def("zeta", "echo"),
+                ];
+                let results = discover(&mut w, &mut peers, &denied).await;
+                for (r, (_, asked)) in results.iter().zip(&denied) {
                     assert_eq!(
-                        gateway_error(&r),
+                        gateway_error(r),
                         ("AuthorizationDenied".to_owned(), None),
-                        "{rev:?}: {server} {tool}"
+                        "{rev:?}: {asked}"
                     );
                 }
                 assert_eq!(
@@ -1300,9 +1351,9 @@ async fn search_definition_and_h_across_servers() {
                     lists,
                     "{rev:?}: a denial sends nothing"
                 );
-                let failing = w.call("get_tool_definition", def("gamma", "echo")).await;
+                let failing = &discover(&mut w, &mut peers, &[def("gamma", "echo")]).await[0];
                 assert_eq!(
-                    gateway_error(&failing),
+                    gateway_error(failing),
                     ("DownstreamError".to_owned(), None),
                     "{rev:?}: an unavailable server gives its own code"
                 );
@@ -1444,8 +1495,10 @@ async fn a_link_lost_outside_a_listing_leaves_only_its_server_out_in_the_run() {
                 // An exit does not close a for the process: its catalog entry keeps answering until a refresh
                 // (server-scale S5), and the search sends nothing.
                 let echo = "Returns the arguments as JSON text and as structuredContent.";
-                let want = json!({"items": [{"server_id": "a", "tool_id": "echo", "description": echo},
-                    {"server_id": "b", "tool_id": "echo", "description": echo}]});
+                let ts = "type Input = {};";
+                let want = json!({"items": [
+                    {"server_id": "a", "tool_id": "echo", "description": echo, "ts": ts},
+                    {"server_id": "b", "tool_id": "echo", "description": echo, "ts": ts}]});
                 assert_eq!(
                     found,
                     json!({"status": "response_received", "result": {
@@ -1667,20 +1720,23 @@ fn left_out_list(r: &Value) -> bool {
     r.get("error").is_none() && r["result"]["tools"] == json!([])
 }
 
-/// A G search whose one server is unavailable: no hits, the incomplete mark and the fixed line naming the server and
-/// its code after the JSON text (p4-server-registry S8, server-scale S6).
-fn left_out_search(r: &Value, code: &str) -> bool {
-    ok_h(r)
-        && r["result"]["structuredContent"] == json!({"incomplete": true, "items": []})
-        && r["result"]["content"][0]["text"]
-            == format!("{{\"incomplete\":true,\"items\":[]}}\nserver synth unavailable: {code}")
+/// The search result whose one server is left out under `code`: no hits, the server named in `incomplete`, the text the
+/// same JSON (p4-server-registry S8, server-scale S6, short-tool-text S6).
+fn left_out_value(code: &str) -> Value {
+    json!({"incomplete": {"synth": format!("unavailable: {code}")}, "items": []})
 }
 
-/// The relayed result of a search whose one server is left out under `code` (p4-server-registry S8, server-scale S6).
+fn left_out_search(r: &Value, code: &str) -> bool {
+    let want = left_out_value(code);
+    ok_h(r)
+        && r["result"]["structuredContent"] == want
+        && r["result"]["content"][0]["text"].as_str() == Some(want.to_string().as_str())
+}
+
+/// The relayed result of that search.
 fn left_out_relayed(code: &str) -> Value {
-    json!({"content": [{"type": "text",
-        "text": format!("{{\"incomplete\":true,\"items\":[]}}\nserver synth unavailable: {code}")}],
-        "isError": false, "structuredContent": {"incomplete": true, "items": []}})
+    let want = left_out_value(code);
+    json!({"content": [{"type": "text", "text": want.to_string()}], "isError": false, "structuredContent": want})
 }
 
 /// One G run over the scripted recipient whose only relayed call is the given one. Returns the core's outcome for
@@ -1904,7 +1960,7 @@ async fn controls_f4_g_tool_receipt_survives_a_change_or_limit_before_delivery()
 /// (ServerUnavailable or Timeout), not the tool-only UnsupportedFeature, whether the page lost is the only one or
 /// the second of two. The second case is the earlier-page control: page one's accepted reply must not stand in for
 /// the lost page. The collection step at serve start meets the close (server-scale S5); the recipient's closing
-/// request closes the link for the process, so H tools/list, G search_tools and the relayed reserved discovery each
+/// request closes the link for the process, so H tools/list, a run's tools.search and the relayed reserved discovery each
 /// leave the server out under that class (p4-server-registry S8: counted in H, named in a search), and none of them
 /// sends anything.
 #[tokio::test(start_paused = true)]
@@ -1935,20 +1991,22 @@ async fn controls_f5_lost_list_page_is_a_discovery_failure() {
             let profile = g.profile();
             let public = Arc::new(std::sync::Mutex::new(None));
             let keep = public.clone();
+            let (core, mut peers) = fake_cores();
             let (end, _) = session(
                 &registration,
                 LABEL,
                 profile,
                 rev,
                 synth_after(seen, after),
-                CoreLaunch::unavailable(),
+                core,
                 |mut w| async move {
                     w.ready().await;
                     settled().await;
-                    let r = w.call("search_tools", json!({"query": "o"})).await;
+                    let search = [("search_tools", json!({"query": "o"}))];
+                    let r = &discover(&mut w, &mut peers, &search).await[0];
                     let code = discovery_codes
                         .iter()
-                        .find(|code| left_out_search(&r, code))
+                        .find(|code| left_out_search(r, code))
                         .expect("a G search leaves the server out");
                     tokio::time::sleep(Duration::from_secs(1)).await;
                     assert_eq!(probe.lists(), pages, "the pages the recipient saw");
@@ -1980,7 +2038,7 @@ async fn controls_f5_lost_list_page_is_a_discovery_failure() {
                 "the server left out under the public route's code"
             );
             assert_eq!(probe.lists(), pages, "the pages the recipient saw");
-            let entry = &codemode(&answer)["run"]["calls"][0];
+            let entry = &run_ledger(&answer)["calls"][0];
             assert_eq!(entry["route"], "discovery");
             assert_eq!(entry["metadata_sends"], 0);
             assert_eq!(entry["tool_sends"], 0);
@@ -2121,7 +2179,7 @@ async fn controls_rr1_f7_g_relay_receipt_and_ledger_by_event() {
                     if got.is_some() {
                         assert_eq!(outcome["error"]["limit"]["kind"].as_str(), kind, "{cell}");
                     }
-                    let entry = &codemode(&answer)["run"]["calls"][0];
+                    let entry = &run_ledger(&answer)["calls"][0];
                     assert_eq!(entry["tool_sends"], 1, "{cell}: the ledger's one send");
                     assert_eq!(entry["metadata_sends"], 0, "{cell}");
                     assert_eq!(entry["downstream_state"], "response_received", "{cell}");
@@ -2177,22 +2235,24 @@ async fn controls_rr1_f7_lost_discovery_is_stable_on_every_route() {
                     let seen = Arc::new(Seen::default());
                     let probe = seen.clone();
                     let tag = cell.clone();
+                    let (core, mut peers) = fake_cores();
                     let (end, _) = session(
                         &g.registration(),
                         LABEL,
                         g.profile(),
                         rev,
                         synth_peer(seen, after, down),
-                        CoreLaunch::unavailable(),
+                        core,
                         |mut w| async move {
                             w.ready().await;
                             settled().await;
-                            for round in 0..2 {
-                                let r = w.call("search_tools", json!({"query": "o"})).await;
+                            let search = || ("search_tools", json!({"query": "o"}));
+                            let found = discover(&mut w, &mut peers, &[search(), search()]).await;
+                            for (round, r) in found.iter().enumerate() {
                                 assert!(
                                     F7_DISCOVERY_CODES
                                         .iter()
-                                        .any(|code| left_out_search(&r, code)),
+                                        .any(|code| left_out_search(r, code)),
                                     "{tag} G {round}: left out and named"
                                 );
                             }
@@ -2224,7 +2284,7 @@ async fn controls_rr1_f7_lost_discovery_is_stable_on_every_route() {
                         "{cell}: the closed server is left out"
                     );
                     assert_eq!(probe.lists(), pages, "{cell}: the relay's recipient count");
-                    let entry = &codemode(&answer)["run"]["calls"][0];
+                    let entry = &run_ledger(&answer)["calls"][0];
                     assert_eq!(entry["route"], "discovery", "{cell}");
                     assert_eq!(entry["metadata_sends"], 0, "{cell}");
                     assert_eq!(entry["tool_sends"], 0, "{cell}");
@@ -2449,21 +2509,15 @@ async fn sentinels(w: &mut Wire, a: u64, b: u64, tag: &str) {
 enum HRoute {
     Tool,
     List,
-    Search,
-    Definition,
 }
 
 impl HRoute {
-    const ALL: [HRoute; 4] = [
-        HRoute::Tool,
-        HRoute::List,
-        HRoute::Search,
-        HRoute::Definition,
-    ];
+    const ALL: [HRoute; 2] = [HRoute::Tool, HRoute::List];
 
-    /// The routes that send downstream: a search and an H list read the catalog and hold no downstream binding
-    /// (server-scale S6), so no downstream event can be ordered against their reply.
-    const LIVE: [HRoute; 2] = [HRoute::Tool, HRoute::Definition];
+    /// The route that sends downstream: an H list reads the catalog and holds no downstream binding (server-scale
+    /// S6), so no downstream event can be ordered against its reply. Mode G has no Host discovery request
+    /// (short-tool-text S11); a run's discovery results are ordered by the relay controls.
+    const LIVE: [HRoute; 1] = [HRoute::Tool];
 
     fn discovery(self) -> bool {
         self != HRoute::Tool
@@ -2471,15 +2525,7 @@ impl HRoute {
 
     /// Read from the catalog, sending nothing (server-scale S6).
     fn catalogued(self) -> bool {
-        matches!(self, HRoute::List | HRoute::Search)
-    }
-
-    fn config<'a>(self, h: &'a Configuration, g: &'a Configuration) -> &'a Configuration {
-        if self.discovery() && self != HRoute::List {
-            g
-        } else {
-            h
-        }
+        self == HRoute::List
     }
 
     /// The request, sent without waiting; its id.
@@ -2490,14 +2536,6 @@ impl HRoute {
                     .await
             }
             HRoute::List => w.start_list().await,
-            HRoute::Search => w.start_call("search_tools", json!({"query": "o"})).await,
-            HRoute::Definition => {
-                w.start_call(
-                    "get_tool_definition",
-                    json!({"server_id": "synth", "tool_id": "echo"}),
-                )
-                .await
-            }
         }
     }
 
@@ -2524,12 +2562,11 @@ impl HRoute {
                 gateway_pair(v) == Some((code.to_owned(), Some("response_received".to_owned())))
             }
             HRoute::List => rpc_code(v) == Some(code),
-            _ => gateway_pair(v) == Some((code.to_owned(), None)),
         }
     }
 
-    /// The answer to a request on a binding that cannot carry it: nothing was sent. A tool or a definition is
-    /// refused; a list or a search leaves the server out (p4-server-registry S8).
+    /// The answer to a request on a binding that cannot carry it: nothing was sent. A tool is refused; a list leaves
+    /// the server out (p4-server-registry S8).
     fn refused(self, v: &Value) -> bool {
         match self {
             HRoute::Tool => {
@@ -2540,8 +2577,6 @@ impl HRoute {
                     ))
             }
             HRoute::List => left_out_list(v),
-            HRoute::Search => left_out_search(v, "ServerUnavailable"),
-            HRoute::Definition => gateway_pair(v) == Some(("ServerUnavailable".to_owned(), None)),
         }
     }
 
@@ -2574,7 +2609,7 @@ impl HRoute {
     }
 
     /// The complete Host line (its id null) of that failure, built from the fixed contract alone: a tool keeps its
-    /// received state, a search or definition is a Gateway-origin error result with no call state, the list is the
+    /// received state, the list is the
     /// downstream's error code with the fixed message and Gateway data; a 2026-07-28 Host also gets its result type.
     fn initial_line(self, rev: Rev) -> Value {
         let code = self.initial_code();
@@ -2583,10 +2618,7 @@ impl HRoute {
                 "message": codemode_gateway::result::DOWNSTREAM_ERROR,
                 "data": {"codemode": {"error": code}}}});
         }
-        let mut inner = json!({"error": code});
-        if self == HRoute::Tool {
-            inner["call_state"] = json!("response_received");
-        }
+        let inner = json!({"error": code, "call_state": "response_received"});
         let mut result = json!({"content": [{"type": "text", "text": gw_body(code)["message"]}],
             "structuredContent": {"codemode": inner}, "isError": true,
             "_meta": {codemode_gateway::result::ORIGIN_KEY: "gateway"}});
@@ -2597,11 +2629,10 @@ impl HRoute {
     }
 }
 
-/// One `allow` form, Host revision and peer revision, with both modes of the form.
+/// One `allow` form, Host revision and peer revision, with the form's H configuration.
 struct Combo<'a> {
     label: &'static str,
     h: &'a Configuration,
-    g: &'a Configuration,
     rev: Rev,
     down: Down,
 }
@@ -2628,7 +2659,7 @@ async fn h_publication_cell(
     reference: &mut Option<Value>,
 ) {
     let tag = combo.tag(route, phase, &format!("{cause:?}"));
-    let cfg = route.config(combo.h, combo.g);
+    let cfg = combo.h;
     let registration = cfg.registration();
     let profile = cfg.profile();
     let seen = Arc::new(Seen::default());
@@ -2845,13 +2876,12 @@ async fn h_publication_cell(
 async fn controls_rr2_f7_host_publication_order_by_route() {
     let t = Root::new("rr2-f7-h");
     let mut cells = 0u32;
-    for (label, h, g) in f7_setups(&t) {
+    for (label, h, _) in f7_setups(&t) {
         for rev in [Rev::Legacy, Rev::Modern] {
             for down in [Down::V2025, Down::V2026] {
                 let combo = Combo {
                     label,
                     h: &h,
-                    g: &g,
                     rev,
                     down,
                 };
@@ -2888,9 +2918,9 @@ async fn controls_rr2_f7_host_publication_order_by_route() {
     }
     // The H list and the search read the catalog (server-scale S6): no downstream event orders against their reply,
     // and a lost list page is met by the collection step at serve start (controls_f5_*, controls_rr1_f7_lost_*).
-    // 2 Host revisions x 2 peer revisions x [2 live routes x (4 phases x 3 causes + 1 chained) + 2 live routes x 2
-    // phases x 2 causes after a prior failure] = 4 x (2 x 13 + 8) = 136.
-    assert_eq!(cells, 2 * 2 * (2 * 13 + 2 * 2 * 2));
+    // 2 Host revisions x 2 peer revisions x [1 live route x (4 phases x 3 causes + 1 chained) + 1 live route x 2
+    // phases x 2 causes after a prior failure] = 4 x (13 + 4) = 68.
+    assert_eq!(cells, 2 * 2 * (13 + 2 * 2));
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2904,7 +2934,7 @@ enum HostEvent {
 /// One cell of a Host-side event at the phase of the target's publication.
 async fn h_host_event_cell(combo: &Combo<'_>, route: HRoute, phase: Phase, event: HostEvent) {
     let tag = combo.tag(route, phase, &format!("{event:?}"));
-    let cfg = route.config(combo.h, combo.g);
+    let cfg = combo.h;
     let registration = cfg.registration();
     let profile = cfg.profile();
     let seen = Arc::new(Seen::default());
@@ -3021,21 +3051,20 @@ async fn h_host_event_cell(combo: &Combo<'_>, route: HRoute, phase: Phase, event
     assert_eq!(end, SessionEnd::Eof, "{tag}");
 }
 
-/// A Host cancel or the Host's end at each phase of a reply's publication, for the H tool, the H list and the public G
-/// search and definition tools, in both `allow` forms: before the first byte the reply is suppressed (the writer moves on), after it the cancel is a
+/// A Host cancel or the Host's end at each phase of a reply's publication, for the H tool and the H list, in both
+/// `allow` forms: before the first byte the reply is suppressed (the writer moves on), after it the cancel is a
 /// completed-request cancel and the end writes nothing more, whatever prefix is out, and nothing is ever forwarded
 /// to the recipient for an answered request.
 #[tokio::test(start_paused = true)]
 async fn controls_rr2_f7_host_cancel_and_end_by_phase() {
     let t = Root::new("rr2-f7-event");
     let mut cells = 0u32;
-    for (label, h, g) in f7_setups(&t) {
+    for (label, h, _) in f7_setups(&t) {
         for rev in [Rev::Legacy, Rev::Modern] {
             for down in [Down::V2025, Down::V2026] {
                 let combo = Combo {
                     label,
                     h: &h,
-                    g: &g,
                     rev,
                     down,
                 };
@@ -3050,8 +3079,8 @@ async fn controls_rr2_f7_host_cancel_and_end_by_phase() {
             }
         }
     }
-    // 2 Host revisions x 2 peer revisions x 4 routes x 4 phases x 2 events.
-    assert_eq!(cells, 2 * 2 * 4 * 4 * 2);
+    // 2 Host revisions x 2 peer revisions x 2 routes x 4 phases x 2 events.
+    assert_eq!(cells, 2 * 2 * 2 * 4 * 2);
 }
 
 /// B2-F2. A G call whose line is only partly handed off (the recipient's pipe holds 2 KiB and it has stopped
@@ -3170,7 +3199,7 @@ async fn controls_f2_g_run_stop_revokes_a_partial_downstream_line() {
                     match stop {
                         Stop::Violation => assert_eq!(gateway_error(&r).0, "VerificationFailed"),
                         _ => {
-                            let run = &codemode(&r)["run"];
+                            let run = run_ledger(&r);
                             assert_eq!(run["status"], "completed");
                             let entry = &run["calls"][0];
                             let (state, sends) = if stop == Stop::Never {
@@ -4767,16 +4796,13 @@ async fn evidence_limits_g() {
                         let label = label_in;
                         w.ready().await;
                         settled().await;
-                        assert_eq!(
-                            w.names().await,
-                            ["search_tools", "get_tool_definition", "run_code"],
-                            "{label}"
-                        );
+                        assert_eq!(w.names().await, ["run_code"], "{label}");
                         // No H exposure in G, and the denial carries nothing of the payload.
                         let h = w.call("synth__echo", json!({"message": WITHHELD})).await;
                         assert!(denied_h(&h), "{label}: no H alias in G");
                         put.lock().unwrap().push(h.to_string());
-                        let found = w.call("search_tools", json!({"query": "o"})).await;
+                        let search = [("search_tools", json!({"query": "o"}))];
+                        let found = discover(&mut w, &mut peers, &search).await.remove(0);
                         put.lock().unwrap().push(found.to_string());
                         let ids: Vec<String> = found["result"]["structuredContent"]["items"]
                             .as_array()
@@ -4802,12 +4828,13 @@ async fn evidence_limits_g() {
                         let lists = probe.lists();
                         let calls_before = probe.total();
                         // Forbidden and unknown destinations: one fixed denial, no raw name, nothing sent.
-                        for args in [
+                        let denied = [
                             json!({"server_id": "synth", "tool_id": "fail"}),
                             json!({"server_id": "synth", "tool_id": WITHHELD}),
                             json!({"server_id": WITHHELD, "tool_id": "echo"}),
-                        ] {
-                            let r = w.call("get_tool_definition", args).await;
+                        ]
+                        .map(|args| ("get_tool_definition", args));
+                        for r in discover(&mut w, &mut peers, &denied).await {
                             assert_eq!(
                                 gateway_error(&r),
                                 ("AuthorizationDenied".to_owned(), None),
@@ -4820,12 +4847,10 @@ async fn evidence_limits_g() {
                             (lists, calls_before),
                             "{label}: a denial sent nothing"
                         );
-                        let def = w
-                            .call(
-                                "get_tool_definition",
-                                json!({"server_id": "synth", "tool_id": "echo"}),
-                            )
-                            .await;
+                        let echo = json!({"server_id": "synth", "tool_id": "echo"});
+                        let def = discover(&mut w, &mut peers, &[("get_tool_definition", echo)])
+                            .await
+                            .remove(0);
                         put.lock().unwrap().push(def.to_string());
                         if granted {
                             assert!(ok_h(&def), "{label}: the permitted definition");
@@ -4845,7 +4870,7 @@ async fn evidence_limits_g() {
                             core.result(rejected()).await;
                             let r = w.recv().await;
                             put.lock().unwrap().push(r.to_string());
-                            assert_eq!(peers.starts(), 1, "{label}: one core was started");
+                            assert_eq!(peers.starts(), 4, "{label}: one core for each run");
                             assert_eq!(
                                 probe.calls().len(),
                                 0,
@@ -4904,7 +4929,7 @@ async fn evidence_limits_g() {
                                 && calls[0]["params"]["arguments"] == json!({"message": SHOWN}),
                             "{label}: exactly the permitted call reached the recipient"
                         );
-                        assert_eq!(peers.starts(), 1, "{label}");
+                        assert_eq!(peers.starts(), 4, "{label}");
                         assert!(
                             !carries(&serde_json::to_string(&calls).unwrap(), &PRIVATE),
                             "{label}: nothing withheld reached the recipient"
@@ -6000,6 +6025,32 @@ mod gateway {
 
     pub fn gw_body(code: &str) -> Value {
         json!({"code": code, "stage": "Running", "message": message(Code::from_name(code).unwrap())})
+    }
+
+    /// One run whose core makes the reserved discovery calls in order (short-tool-text S11): each call's result,
+    /// shaped as a response so the Host's readers apply.
+    pub async fn discover(w: &mut Wire, cores: &mut Cores, calls: &[(&str, Value)]) -> Vec<Value> {
+        let id = w.start_call("run_code", json!({"code": "g"})).await;
+        let mut core = cores.next().await;
+        core.open().await;
+        core.started().await;
+        let (mut results, mut entries) = (Vec::new(), Vec::new());
+        for (i, (name, args)) in calls.iter().enumerate() {
+            let outcome = core
+                .call(i as u64, "__codemode__", name, args.clone())
+                .await;
+            results.push(json!({"result": outcome["result"]}));
+            entries.push(call_entry(i as u64, "response_received"));
+        }
+        core.result(completed(json!(0), json!([]), Value::Array(entries)))
+            .await;
+        let answer = w.recv().await;
+        assert!(
+            answer["id"] == json!(id) && ok_h(&answer),
+            "the run completed"
+        );
+        core.exited().await;
+        results
     }
 
     // ------------------------------------------------------------- the Host side
@@ -7536,7 +7587,7 @@ mod ordered {
                 1,
                 "response_received",
             );
-            let calls = &codemode(&answer)["run"]["calls"];
+            let calls = &run_ledger(&answer)["calls"];
             need!(
                 *calls == json!([first.entry(&r, "response_received"), second]),
                 "the ledger does not match the recipient's record"
@@ -7722,7 +7773,7 @@ mod ordered {
                 let answer = w.recv_within(LONG).await.ok_or("no Host answer")?;
                 need!(ok_h(&answer), "the run did not complete");
                 need!(
-                    codemode(&answer)["run"]["calls"]
+                    run_ledger(&answer)["calls"]
                         == json!([
                             first.entry(&r, "response_received"),
                             tool_entry(&r, tool_calls, 1, "response_received")
@@ -7791,7 +7842,7 @@ mod ordered {
                 error_code(&answer) == Some("VerificationFailed"),
                 "the run did not end as a violation"
             );
-            let calls = &codemode(&answer)["run"]["calls"];
+            let calls = &run_ledger(&answer)["calls"];
             need!(
                 *calls
                     == json!([
@@ -7906,7 +7957,7 @@ mod ordered {
                 );
             }
             sound(&g, &r).await?;
-            let calls = &codemode(&answer)["run"]["calls"];
+            let calls = &run_ledger(&answer)["calls"];
             need!(
                 *calls == json!([first.entry(&r, "response_received")]),
                 "the ledger does not match the recipient's record"
@@ -8327,7 +8378,7 @@ mod ordered {
                 core.result(json!([])).await?;
                 core.confirm_exit();
                 let r = d.join(Instant::now() + WITHIN).await?;
-                let run = &r["structuredContent"]["codemode"]["run"];
+                let run = &r["_meta"][RUN_KEY];
                 need!(
                     r["isError"] != true
                         && envelope(&r, modern)
@@ -9076,7 +9127,7 @@ mod ordered {
             drop(core);
             let answer = w.recv_within(LONG).await.ok_or("no Host answer")?;
             need!(ok_h(&answer), "the run did not complete");
-            let run = &codemode(&answer)["run"];
+            let run = run_ledger(&answer);
             need!(
                 run["status"] == "completed" && run["cleanup"] == "deferred",
                 "the outer run's status or cleanup changed"
@@ -9187,7 +9238,7 @@ mod ordered {
                 .await
                 .ok_or("no Host answer for the fresh run")?;
             need!(ok_h(&answer2), "the fresh run did not complete");
-            let run2 = &codemode(&answer2)["run"];
+            let run2 = run_ledger(&answer2);
             need!(
                 run2["status"] == "completed" && run2["cleanup"] == "deferred",
                 "the fresh run's status or cleanup changed"

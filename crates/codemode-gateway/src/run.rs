@@ -924,7 +924,7 @@ fn lost(
     sent: bool,
     modern: bool,
 ) -> CallToolResult {
-    let mut out = if sent {
+    if sent {
         let execution = execution.unwrap_or_else(|| {
             let calls: Vec<Value> = ledger
                 .iter()
@@ -935,14 +935,14 @@ fn lost(
                 .collect();
             json!({"run_id": null, "status": "failed", "cleanup": "unknown", "error": null, "calls": calls})
         });
-        failure(code, run_object(&execution, ledger), modern)
+        failure(code, run_object(&execution, ledger), limit, modern)
     } else {
-        gateway(code, modern)
-    };
-    if let Some((kind, observed)) = limit {
-        result::set_limit(&mut out, kind, observed);
+        let mut out = gateway(code, modern);
+        if let Some((kind, observed)) = limit {
+            result::set_limit(&mut out, kind, observed);
+        }
+        out
     }
-    out
 }
 
 /// One run from its acceptance to its Host result. `ctl` carries Host cancel and session end; the result is shaped for
@@ -1184,14 +1184,121 @@ fn run_object(execution: &Value, ledger: &BTreeMap<u64, Value>) -> Value {
     run
 }
 
-/// The text block of a failed run (spec J11): the code's fixed message, then the core's error and the cleanup state as
+/// short-tool-text S4: the fixed texts of rows 1 to 6 and the closing sentence.
+const TIMED_OUT: &str =
+    "The run passed timeout_seconds (default 120, at most 3600) and its result is lost.";
+const TOO_MANY_CALLS: &str =
+    "The run stopped at its 129th tool call (at most 128 a run): do the rest in a new run.";
+const RESULT_TOO_LARGE: &str =
+    "The result is over the 1 MiB limit and is lost. Return less: your answer and a short sample.";
+const REPLIES_TOO_LARGE: &str = "The replies to this run's calls passed the run's limit together and the run stopped. Fetch less in one run.";
+const NO_TIMERS: &str = "There are no timers in a run: use await tools.wait(ms).";
+const REFUSED: &str = "A tool call was refused: the tool is unknown or not allowed. Find the allowed tools with tools.search(query).";
+const CHECK_SENT: &str =
+    "Calls with tool_sends 1 ran or may have run: check them before you run again.";
+
+/// short-tool-text S4: what the model needs after a run that did not go well. A failed run (`Some` code) says the first
+/// row that applies, else its code's fixed message; a problem run (`None`) only that a call was refused. The closing
+/// sentence follows when a run made again could repeat a call. `limit` is the kind in `codemode.limit`.
+fn run_message(failed: Option<Code>, run: &Value, limit: Option<&str>) -> Option<String> {
+    let calls = run["calls"].as_array().map_or(&[][..], Vec::as_slice);
+    let refused = calls
+        .iter()
+        .any(|c| c["error"]["code"] == "AuthorizationDenied")
+        .then_some(REFUSED);
+    let (text, check) = match failed {
+        Some(code) => {
+            let kind = run["error"]["limit"]["kind"].as_str();
+            // The one row that reads script-controlled text; all it can do is add this fixed hint.
+            let timers = code == Code::RuntimeError
+                && run["error"]["message"].as_str().is_some_and(|m| {
+                    ["setTimeout", "setInterval", "setImmediate"]
+                        .iter()
+                        .any(|timer| m.contains(timer))
+                });
+            let row = if code == Code::Timeout {
+                Some(TIMED_OUT)
+            } else if kind == Some("tool_calls") {
+                Some(TOO_MANY_CALLS)
+            } else if kind == Some("worker_result_bytes")
+                || limit == Some(result::HOST_RESPONSE_BYTES)
+            {
+                Some(RESULT_TOO_LARGE)
+            } else if kind == Some("bridge_bytes") || limit == Some("bridge_bytes") {
+                Some(REPLIES_TOO_LARGE)
+            } else if timers {
+                Some(NO_TIMERS)
+            } else {
+                refused
+            };
+            let sent = calls.iter().any(|c| c["tool_sends"].as_u64() >= Some(1));
+            (Some(row.unwrap_or(result::message(code))), sent)
+        }
+        None => {
+            let unknown = calls.iter().any(|c| {
+                matches!(
+                    c["state"].as_str(),
+                    Some("outcome_unknown" | "cancel_requested")
+                )
+            });
+            (refused, unknown)
+        }
+    };
+    let parts: Vec<&str> = text
+        .into_iter()
+        .chain(check.then_some(CHECK_SENT))
+        .collect();
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
+
+/// Whether the block is a text that holds the same JSON as `structured`.
+fn is_copy(block: &Value, structured: &Value) -> bool {
+    block.as_object().is_some_and(|b| {
+        b.len() == 2
+            && b.get("type").and_then(Value::as_str) == Some("text")
+            && b.get("text").and_then(Value::as_str).is_some_and(|text| {
+                serde_json::from_str::<Value>(text).is_ok_and(|v| v == *structured)
+            })
+    })
+}
+
+/// short-tool-text S5: takes out of `value` every text block that repeats the non-null `structuredContent` beside its
+/// `content` array. An object is handled before what it holds, so each comparison sees the sibling as returned.
+fn drop_copies(value: &mut Value) {
+    let mut open = vec![value];
+    while let Some(value) = open.pop() {
+        match value {
+            Value::Array(items) => open.extend(items),
+            Value::Object(map) => {
+                let (mut structured, mut content) = (None, None);
+                for (key, member) in map.iter_mut() {
+                    match key.as_str() {
+                        "structuredContent" => structured = Some(member),
+                        "content" => content = Some(member),
+                        _ => open.push(member),
+                    }
+                }
+                if let (Some(Value::Array(blocks)), Some(structured)) =
+                    (content.as_deref_mut(), structured.as_deref())
+                    && !structured.is_null()
+                {
+                    blocks.retain(|block| !is_copy(block, structured));
+                }
+                open.extend(structured.into_iter().chain(content));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The text block of a failed run (spec J11): `first`, the S4 message, then the core's error and the cleanup state as
 /// received, one line each. Each value is untrusted text: sanitized, and newlines and Unicode line separators become
 /// spaces so no value adds or imitates a line.
-fn failure_text(code: Code, run: &Value) -> String {
+fn failure_text(first: &str, run: &Value) -> String {
     let line = |v: &Value| {
         tools::sanitize(v.as_str().unwrap_or_default()).replace(['\n', '\u{2028}', '\u{2029}'], " ")
     };
-    let mut text = result::message(code).to_owned();
+    let mut text = first.to_owned();
     let error = &run["error"];
     if error.is_object() {
         text.push_str(&format!(
@@ -1208,18 +1315,64 @@ fn failure_text(code: Code, run: &Value) -> String {
     text
 }
 
-/// The failure form: `isError`, the J11 text block, `{"codemode": {"error", "run"}}` and no output.
-fn failure(code: Code, run: Value, modern: bool) -> CallToolResult {
+/// The failure form: `isError`, the J11 text block, `{"codemode": {"error", "message", "run"}}`, the Gateway's own
+/// `limit` when it has one, and no output.
+fn failure(code: Code, run: Value, limit: Option<(&str, u64)>, modern: bool) -> CallToolResult {
+    let message = run_message(Some(code), &run, limit.map(|(kind, _)| kind)).unwrap_or_default();
     let mut r = gateway(code, modern);
-    r.content = vec![rmcp::model::ContentBlock::text(failure_text(code, &run))];
+    r.content = vec![rmcp::model::ContentBlock::text(failure_text(
+        &message, &run,
+    ))];
     if let Some(Value::Object(codemode)) = r
         .structured_content
         .as_mut()
         .and_then(|s| s.get_mut("codemode"))
     {
+        codemode.insert("message".into(), message.into());
         codemode.insert("run".into(), run);
     }
+    if let Some((kind, observed)) = limit {
+        result::set_limit(&mut r, kind, observed);
+    }
     r
+}
+
+/// The result of a completed run (short-tool-text S3): the value, its exact text copies taken out. A run whose calls
+/// all returned a result shows only that and keeps its ledger in `_meta`; any other shows the ledger. Content made by
+/// `tools.result` goes instead of `structuredContent`, since a Host shows one of the two.
+fn completed(output: &Value, run: &Value) -> Value {
+    let mut value = output["value"].clone();
+    drop_copies(&mut value);
+    let good = run["calls"].as_array().is_some_and(|calls| {
+        calls.iter().all(|c| {
+            c["state"] == RESPONSE_RECEIVED
+                && c.get("rpc_error_code").is_none()
+                && c.get("error").is_none()
+        })
+    });
+    let mut structured = json!({"value": value});
+    let mut meta = json!({ORIGIN_KEY: "gateway"});
+    if good {
+        meta[result::RUN_KEY] = run.clone();
+    } else {
+        structured["codemode"] = json!({"run": run});
+        if let Some(message) = run_message(None, run, None) {
+            structured["codemode"]["message"] = message.into();
+        }
+    }
+    match output["content"].as_array() {
+        Some(blocks) if !blocks.is_empty() => {
+            let mut content = blocks.clone();
+            if structured != json!({"value": null}) {
+                content.push(json!({"type": "text", "text": structured.to_string()}));
+            }
+            json!({"content": content, "_meta": meta})
+        }
+        _ => {
+            json!({"content": [{"type": "text", "text": structured.to_string()}],
+                "structuredContent": structured, "_meta": meta})
+        }
+    }
 }
 
 /// R9 Host result of a core `result`.
@@ -1234,22 +1387,12 @@ pub fn present(
     // `deferred` is the run's success and no claim about the Worker's end, which comes later (S5).
     let verified = execution["cleanup"] == "verified" || execution["cleanup"] == "deferred";
     let mut out = if status == "completed" && verified && execution["output"].is_object() {
-        let value = execution["output"]["value"].clone();
-        let content = match execution["output"]["content"].as_array() {
-            Some(blocks) if !blocks.is_empty() => Value::Array(blocks.clone()),
-            _ => json!([{"type": "text", "text": value.to_string()}]),
-        };
-        let wire = json!({
-            "content": content,
-            "structuredContent": {"value": value, "codemode": {"run": run.clone()}},
-            "_meta": {ORIGIN_KEY: "gateway"},
-        });
-        match serde_json::from_value::<CallToolResult>(wire) {
+        match serde_json::from_value::<CallToolResult>(completed(&execution["output"], &run)) {
             Ok(mut r) => {
                 result::shape(&mut r, modern);
                 r
             }
-            Err(_) => failure(Code::VerificationFailed, run.clone(), modern),
+            Err(_) => failure(Code::VerificationFailed, run.clone(), None, modern),
         }
     } else {
         let named = execution["error"]["code"]
@@ -1261,14 +1404,12 @@ pub fn present(
             "completed" => Code::CleanupFailed,
             _ => Code::VerificationFailed,
         });
-        failure(code, run.clone(), modern)
+        failure(code, run.clone(), None, modern)
     };
     let observed = result::wire_len(id, &out);
     if observed > RESPONSE_CAP {
-        let observed = observed as u64;
-        let code = Code::ResourceLimitExceeded;
-        out = failure(code, run, modern);
-        result::set_limit(&mut out, result::HOST_RESPONSE_BYTES, observed);
+        let limit = (result::HOST_RESPONSE_BYTES, observed as u64);
+        out = failure(Code::ResourceLimitExceeded, run, Some(limit), modern);
     }
     out
 }

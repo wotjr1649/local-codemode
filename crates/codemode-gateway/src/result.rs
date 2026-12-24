@@ -12,6 +12,8 @@ use crate::record::Code;
 
 /// The `_meta` key that marks a Gateway-originated result.
 pub const ORIGIN_KEY: &str = "io.github.wotjr1649.local-codemode/origin";
+/// short-tool-text S3: where the ledger of a run goes whose result does not show it.
+pub const RUN_KEY: &str = "io.github.wotjr1649.local-codemode/run";
 /// server-scale S4: set on the first tools/call result after a link's child or HTTP binding was replaced.
 pub const RESTARTED_KEY: &str = "io.github.wotjr1649.local-codemode/restarted";
 /// JSON-RPC code of the Gateway's own errors that have no tool-result form (Busy and failures of an H tools/list).

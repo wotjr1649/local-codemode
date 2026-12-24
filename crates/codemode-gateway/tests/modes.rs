@@ -21,7 +21,7 @@ fn never_started(opened: Arc<AtomicU64>) -> Launch {
 }
 
 #[tokio::test]
-async fn g_lists_three_tools_and_h_only_allowed_ones() {
+async fn g_lists_run_code_and_h_only_allowed_ones() {
     for rev in [Rev::Legacy, Rev::Modern] {
         let opened = Arc::new(AtomicU64::new(0));
         let mut g = session(
@@ -31,14 +31,29 @@ async fn g_lists_three_tools_and_h_only_allowed_ones() {
             never_started(opened.clone()),
         )
         .await;
-        assert_eq!(
-            g.names().await,
-            ["search_tools", "get_tool_definition", "run_code"]
-        );
+        assert_eq!(g.names().await, ["run_code"]);
         // The one start is the link's background start at session start (p4-server-registry S7); the G listing
         // starts nothing.
         g.settled().await;
         assert_eq!((g.starts(), opened.load(Ordering::Relaxed)), (1, 1));
+        // short-tool-text S11: the two Host-side names are unknown tools, with valid and with absent arguments.
+        let unknown = json!({"code": -32602, "message": "unknown tool"});
+        for (name, args) in [
+            ("search_tools", json!({"query": "e"})),
+            (
+                "get_tool_definition",
+                json!({"server_id": "synth", "tool_id": "echo"}),
+            ),
+        ] {
+            assert_eq!(g.call(name, args).await["error"], unknown, "{name}");
+            let absent = g.request("tools/call", json!({"name": name})).await;
+            assert_eq!(absent["error"], unknown, "{name}");
+        }
+        assert_eq!(g.names().await, ["run_code"], "a later list");
+        assert_eq!(
+            (g.starts(), opened.load(Ordering::Relaxed), g.sent()),
+            (1, 1, [0; 3])
+        );
         g.close().await;
     }
     let synth = Synth::new("modes-h-list");
@@ -192,7 +207,7 @@ async fn identity_rows_for_both_hosts_and_revisions() {
                 .await["result"]["protocolVersion"],
             "2025-11-25"
         );
-        assert_eq!(s.names().await.len(), 3);
+        assert_eq!(s.names().await.len(), 1);
         assert_eq!(s.record().host, HostCategory::from(host));
         assert_eq!(s.record().client_version, "2.0.1");
         s.close().await;
@@ -247,7 +262,7 @@ async fn identity_rows_for_both_hosts_and_revisions() {
                 .as_array()
                 .unwrap()
                 .len(),
-            3
+            1
         );
         s.close().await;
 
@@ -302,22 +317,23 @@ async fn denial_is_indistinguishable_on_every_route() {
     // No servers and an empty allow list authorize nothing and start nothing.
     for reg in [registration_of(&[]), registration(&[])] {
         let opened = Arc::new(AtomicU64::new(0));
-        let mut g = session(
+        let mut g = calling_session(
             Mode::G,
             Rev::Modern,
             reg.clone(),
             never_started(opened.clone()),
         )
         .await;
-        let search = g.call("search_tools", json!({"query": "e"})).await;
+        let search = g.discover("search_tools", json!({"query": "e"})).await;
         assert_eq!(search["result"]["structuredContent"], json!({"items": []}));
         let def = g
-            .call(
+            .discover(
                 "get_tool_definition",
                 json!({"server_id": "synth", "tool_id": "echo"}),
             )
             .await;
         assert!(is_state(&def, "AuthorizationDenied", None));
+        assert_eq!(opened.load(Ordering::Relaxed), 0);
         g.close().await;
         let mut h = session(Mode::H, Rev::Legacy, reg, never_started(opened.clone())).await;
         assert!(h.names().await.is_empty());
@@ -332,7 +348,7 @@ async fn denial_is_indistinguishable_on_every_route() {
         h.close().await;
     }
 
-    let mut g = session(
+    let mut g = calling_session(
         Mode::G,
         Rev::Modern,
         registration(&["echo", "blocks"]),
@@ -341,8 +357,8 @@ async fn denial_is_indistinguishable_on_every_route() {
     .await;
     // A search leaves out a link that is still starting (p4-server-registry S7).
     g.settled().await;
-    let items = g.call("search_tools", json!({"query": "o"})).await["result"]["structuredContent"]
-        ["items"]
+    let items = g.discover("search_tools", json!({"query": "o"})).await["result"]
+        ["structuredContent"]["items"]
         .clone();
     let ids: Vec<_> = items
         .as_array()
@@ -362,17 +378,20 @@ async fn denial_is_indistinguishable_on_every_route() {
     ];
     let mut bodies = Vec::new();
     for args in denied {
-        bodies.push(body(&g.call("get_tool_definition", args).await));
+        bodies.push(body(&g.discover("get_tool_definition", args).await));
     }
     assert!(bodies.windows(2).all(|w| w[0] == w[1]), "{bodies:?}");
     assert!(is_state(&json!(bodies[0]), "AuthorizationDenied", None));
-    // A synth name in G is an unknown tool.
-    assert_eq!(
-        g.call("synth__echo", json!({})).await["error"]["message"],
-        "unknown tool"
-    );
+    // A synth name in G is an unknown tool, as the two Host-side discovery names are.
+    for name in ["synth__echo", "search_tools", "get_tool_definition"] {
+        assert_eq!(
+            g.call(name, json!({})).await["error"],
+            json!({"code": -32602, "message": "unknown tool"}),
+            "{name}"
+        );
+    }
     let found = g
-        .call(
+        .discover(
             "get_tool_definition",
             json!({"server_id": "synth", "tool_id": "echo"}),
         )
@@ -434,14 +453,21 @@ async fn malformed_arguments_are_answered_without_echo() {
             )
             .await;
             let mut bodies = Vec::new();
-            for name in ["synth__echo", "synth__nope", "search_tools", "nope"] {
+            for name in [
+                "synth__echo",
+                "synth__nope",
+                "run_code",
+                "nope",
+                "search_tools",
+                "get_tool_definition",
+            ] {
                 for args in [json!("SECRET-INPUT"), json!(["SECRET-INPUT"]), Value::Null] {
                     let r = s.call(name, args).await;
                     assert!(!r.to_string().contains("SECRET"), "{r}");
                     bodies.push(body(&r));
                 }
             }
-            // R4: G's own tools in G answer with InvalidRequest; any other name, and every name in H, with -32602.
+            // R4: G's own tool in G answers with InvalidRequest; any other name, and every name in H, with -32602.
             let invalid = json!({"jsonrpc": "2.0", "error": {"code": -32602, "message": "invalid arguments"}});
             for (i, b) in bodies.iter().enumerate() {
                 if mode == Mode::G && (6..9).contains(&i) {
@@ -467,7 +493,7 @@ async fn malformed_arguments_are_answered_without_echo() {
                 assert_eq!(body(&r), invalid, "{r}");
             }
             let rec = s.record();
-            let calls = if rev == Rev::Modern { 13 } else { 12 };
+            let calls = if rev == Rev::Modern { 19 } else { 18 };
             assert_eq!(rec.methods.tools_call, calls);
             let invalid = if mode == Mode::G { 3 } else { 0 };
             assert_eq!(rec.codes.invalid_request, invalid);
@@ -519,7 +545,7 @@ async fn absent_arguments_are_an_empty_object_and_null_is_invalid() {
         for rev in [Rev::Legacy, Rev::Modern] {
             let mut s = session(mode, rev, registration(&["echo"]), peer()).await;
             let names: &[&str] = if mode == Mode::G {
-                &["search_tools", "get_tool_definition", "run_code"]
+                &["run_code"]
             } else {
                 &["synth__echo"]
             };
@@ -541,6 +567,16 @@ async fn absent_arguments_are_an_empty_object_and_null_is_invalid() {
                         json!({}),
                         "{absent}"
                     );
+                }
+            }
+            if mode == Mode::G {
+                for name in ["search_tools", "get_tool_definition"] {
+                    let absent = s.request("tools/call", json!({"name": name})).await;
+                    let empty = s.call(name, json!({})).await;
+                    assert_eq!(body(&absent), body(&empty), "{name}");
+                    assert_eq!(absent["error"]["message"], "unknown tool", "{name}");
+                    let null = s.call(name, Value::Null).await;
+                    assert_eq!(null["error"]["message"], "invalid arguments", "{name}");
                 }
             }
             s.close().await;
@@ -600,7 +636,7 @@ async fn run_code_checks_input_and_needs_a_core() {
         catalog_peer(),
     )
     .await;
-    // The one start is the link's background start (p4-server-registry S7), which a search must not race.
+    // The one start is the link's background start (p4-server-registry S7), which the counts below must not race.
     g.settled().await;
     let run = |code: Value| json!({"code": code, "input": {"a": [1]}});
     assert!(is_state(
@@ -609,8 +645,9 @@ async fn run_code_checks_input_and_needs_a_core() {
         None
     ));
     assert_eq!((g.starts(), g.sent()), (1, [0; 3]));
-    // A search reads the catalog only (server-scale S6).
-    g.call("search_tools", json!({"query": "echo"})).await;
+    // short-tool-text S11: a Host-side discovery name starts and sends nothing.
+    let old = g.call("search_tools", json!({"query": "echo"})).await;
+    assert_eq!(old["error"]["message"], "unknown tool");
     assert_eq!((g.starts(), g.sent()), (1, [0, 0, 0]));
     assert!(is_state(
         &g.call("run_code", run(json!("1+1"))).await,
@@ -650,11 +687,12 @@ async fn search_pages_matches_and_rejects_bad_input() {
         tools[1]["description"] = json!("x".repeat(2000));
         vec![tools_reply(m, &Value::Array(tools))]
     });
-    let mut g = session(Mode::G, Rev::Modern, registration(&allow), peer).await;
+    let mut g = calling_session(Mode::G, Rev::Modern, registration(&allow), peer).await;
     // A search leaves out a link that is still starting (p4-server-registry S7).
     g.settled().await;
     let first =
-        g.call("search_tools", json!({"query": "T"})).await["result"]["structuredContent"].clone();
+        g.discover("search_tools", json!({"query": "T"})).await["result"]["structuredContent"]
+            .clone();
     let page: Vec<_> = first["items"]
         .as_array()
         .unwrap()
@@ -665,10 +703,10 @@ async fn search_pages_matches_and_rejects_bad_input() {
     assert_eq!(first["next_cursor"], "20");
     assert_eq!(
         first["items"][0],
-        json!({"server_id": "synth", "tool_id": "t00", "description": "plain"})
+        json!({"server_id": "synth", "tool_id": "t00", "description": "plain", "ts": "type Input = {};"})
     );
     let second = g
-        .call("search_tools", json!({"query": "t", "cursor": "20"}))
+        .discover("search_tools", json!({"query": "t", "cursor": "20"}))
         .await["result"]["structuredContent"]
         .clone();
     assert_eq!(second["items"].as_array().unwrap().len(), 5);
@@ -676,30 +714,31 @@ async fn search_pages_matches_and_rejects_bad_input() {
     // Searches read the catalog the sweep filled and send nothing (server-scale S6).
     assert_eq!(g.sent()[0], 0);
     let alpha =
-        g.call("search_tools", json!({"query": "ALPHA"})).await["result"]["structuredContent"]
+        g.discover("search_tools", json!({"query": "ALPHA"})).await["result"]["structuredContent"]
             .clone();
     assert_eq!(
         alpha["items"],
-        json!([{"server_id": "synth", "tool_id": "t24", "title": "Alpha[31m Tool", "description": "plain"}])
+        json!([{"server_id": "synth", "tool_id": "t24", "title": "Alpha[31m Tool", "description": "plain",
+            "ts": "type Input = {};"}])
     );
-    let long = g.call("search_tools", json!({"query": "t23"})).await["result"]["structuredContent"]
+    let long = g.discover("search_tools", json!({"query": "t23"})).await["result"]["structuredContent"]
         ["items"][0]["description"]
         .clone();
     assert_eq!(long.as_str().unwrap().chars().count(), 1024);
     // The final page holds the remaining items exactly, the titled one last.
     assert_eq!(
         second["items"][0],
-        json!({"server_id": "synth", "tool_id": "t20", "description": "plain"})
+        json!({"server_id": "synth", "tool_id": "t20", "description": "plain", "ts": "type Input = {};"})
     );
     assert_eq!(second["items"][4], alpha["items"][0]);
     // A match by description alone pages like any other: 24 of the 25 descriptions are "plain".
     let plain =
-        g.call("search_tools", json!({"query": "PLAIN"})).await["result"]["structuredContent"]
+        g.discover("search_tools", json!({"query": "PLAIN"})).await["result"]["structuredContent"]
             .clone();
     assert_eq!(plain["items"].as_array().unwrap().len(), 20);
     assert_eq!(plain["next_cursor"], "20");
     let rest = g
-        .call("search_tools", json!({"query": "plain", "cursor": "20"}))
+        .discover("search_tools", json!({"query": "plain", "cursor": "20"}))
         .await["result"]["structuredContent"]
         .clone();
     assert_eq!(rest["items"].as_array().unwrap().len(), 4);
@@ -716,7 +755,7 @@ async fn search_pages_matches_and_rejects_bad_input() {
     ] {
         assert!(
             is_state(
-                &g.call("search_tools", bad.clone()).await,
+                &g.discover("search_tools", bad.clone()).await,
                 "InvalidRequest",
                 None
             ),
@@ -724,14 +763,14 @@ async fn search_pages_matches_and_rejects_bad_input() {
         );
     }
     assert!(is_state(
-        &g.call("get_tool_definition", json!({"server_id": "synth"}))
+        &g.discover("get_tool_definition", json!({"server_id": "synth"}))
             .await,
         "InvalidRequest",
         None
     ));
     assert_eq!(g.sent(), sent, "malformed input sends nothing");
     assert!(
-        g.call("search_tools", json!({"query": "q".repeat(256)}))
+        g.discover("search_tools", json!({"query": "q".repeat(256)}))
             .await["result"]["structuredContent"]["items"]
             .as_array()
             .unwrap()

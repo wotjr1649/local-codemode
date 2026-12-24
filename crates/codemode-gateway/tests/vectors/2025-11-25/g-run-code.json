@@ -496,35 +496,6 @@
     {
       "send": {
         "jsonrpc": "2.0",
-        "id": 1,
-        "method": "tools/call",
-        "params": {
-          "name": "get_tool_definition",
-          "arguments": {
-            "server_id": "synth",
-            "tool_id": "echo"
-          }
-        }
-      },
-      "after": "response:0"
-    },
-    {
-      "send": {
-        "jsonrpc": "2.0",
-        "id": 2,
-        "method": "tools/call",
-        "params": {
-          "name": "search_tools",
-          "arguments": {
-            "query": "echo"
-          }
-        }
-      },
-      "after": "response:1"
-    },
-    {
-      "send": {
-        "jsonrpc": "2.0",
         "id": 3,
         "method": "tools/call",
         "params": {
@@ -540,7 +511,7 @@
           }
         }
       },
-      "after": "response:2"
+      "after": "response:0"
     },
     {
       "send": {
@@ -755,51 +726,7 @@
             "name": "codemode-gateway",
             "version": "0.5.0"
           },
-          "instructions": "local-codemode gateway to the MCP servers the user registered: run_code alone is enough; in its JavaScript, tools.search, tools.describe and tools.call find and call their tools. search_tools and get_tool_definition do the first two from the Host.\nRegistered servers (server_id): synth"
-        }
-      },
-      {
-        "jsonrpc": "2.0",
-        "id": 1,
-        "result": {
-          "content": [
-            {
-              "type": "text",
-              "text": "{\"description\":\"Returns the arguments as JSON text and as structuredContent.\",\"input_schema\":{\"type\":\"object\"},\"server_id\":\"synth\",\"tool_id\":\"echo\",\"ts\":\"/**\\n * Returns the arguments as JSON text and as structuredContent.\\n */\\ntype Input = {};\"}"
-            }
-          ],
-          "isError": false,
-          "structuredContent": {
-            "server_id": "synth",
-            "tool_id": "echo",
-            "description": "Returns the arguments as JSON text and as structuredContent.",
-            "input_schema": {
-              "type": "object"
-            },
-            "ts": "/**\n * Returns the arguments as JSON text and as structuredContent.\n */\ntype Input = {};"
-          }
-        }
-      },
-      {
-        "jsonrpc": "2.0",
-        "id": 2,
-        "result": {
-          "content": [
-            {
-              "type": "text",
-              "text": "{\"items\":[{\"description\":\"Returns the arguments as JSON text and as structuredContent.\",\"server_id\":\"synth\",\"tool_id\":\"echo\"}]}"
-            }
-          ],
-          "isError": false,
-          "structuredContent": {
-            "items": [
-              {
-                "server_id": "synth",
-                "tool_id": "echo",
-                "description": "Returns the arguments as JSON text and as structuredContent."
-              }
-            ]
-          }
+          "instructions": "Use run_code when a task needs data or actions of the MCP servers the user registered, even if none is named: in its JavaScript, tools.search, tools.describe and tools.call find and call their tools. Not for work that needs no such server.\nRegistered servers (server_id): synth"
         }
       },
       {
@@ -809,19 +736,14 @@
           "content": [
             {
               "type": "text",
-              "text": "{\"result\":{\"content\":[{\"text\":\"{\\\"description\\\":\\\"Returns the arguments as JSON text and as structuredContent.\\\",\\\"input_schema\\\":{\\\"type\\\":\\\"object\\\"},\\\"server_id\\\":\\\"synth\\\",\\\"tool_id\\\":\\\"echo\\\",\\\"ts\\\":\\\"/**\\\\n * Returns the arguments as JSON text and as structuredContent.\\\\n */\\\\ntype Input = {};\\\"}\",\"type\":\"text\"}],\"isError\":false,\"structuredContent\":{\"description\":\"Returns the arguments as JSON text and as structuredContent.\",\"input_schema\":{\"type\":\"object\"},\"server_id\":\"synth\",\"tool_id\":\"echo\",\"ts\":\"/**\\n * Returns the arguments as JSON text and as structuredContent.\\n */\\ntype Input = {};\"}},\"status\":\"response_received\"}"
+              "text": "{\"value\":{\"result\":{\"content\":[],\"isError\":false,\"structuredContent\":{\"description\":\"Returns the arguments as JSON text and as structuredContent.\",\"input_schema\":{\"type\":\"object\"},\"server_id\":\"synth\",\"tool_id\":\"echo\",\"ts\":\"/**\\n * Returns the arguments as JSON text and as structuredContent.\\n */\\ntype Input = {};\"}},\"status\":\"response_received\"}}"
             }
           ],
           "structuredContent": {
             "value": {
               "status": "response_received",
               "result": {
-                "content": [
-                  {
-                    "type": "text",
-                    "text": "{\"description\":\"Returns the arguments as JSON text and as structuredContent.\",\"input_schema\":{\"type\":\"object\"},\"server_id\":\"synth\",\"tool_id\":\"echo\",\"ts\":\"/**\\n * Returns the arguments as JSON text and as structuredContent.\\n */\\ntype Input = {};\"}"
-                  }
-                ],
+                "content": [],
                 "isError": false,
                 "structuredContent": {
                   "server_id": "synth",
@@ -833,38 +755,36 @@
                   "ts": "/**\n * Returns the arguments as JSON text and as structuredContent.\n */\ntype Input = {};"
                 }
               }
-            },
-            "codemode": {
-              "run": {
-                "run_id": "0123456789abcdef0123456789abcdef",
-                "status": "completed",
-                "cleanup": "deferred",
-                "calls": [
-                  {
-                    "call_id": 0,
-                    "state": "response_received",
-                    "route": "tool",
-                    "server_id": "synth",
-                    "tool_id": "echo",
-                    "metadata_sends": 0,
-                    "tool_sends": 1,
-                    "downstream_state": "response_received"
-                  },
-                  {
-                    "call_id": 1,
-                    "state": "response_received",
-                    "route": "discovery",
-                    "server_id": "__codemode__",
-                    "tool_id": "get_tool_definition",
-                    "metadata_sends": 1,
-                    "tool_sends": 0
-                  }
-                ]
-              }
             }
           },
           "_meta": {
-            "io.github.wotjr1649.local-codemode/origin": "gateway"
+            "io.github.wotjr1649.local-codemode/origin": "gateway",
+            "io.github.wotjr1649.local-codemode/run": {
+              "status": "completed",
+              "run_id": "0123456789abcdef0123456789abcdef",
+              "cleanup": "deferred",
+              "calls": [
+                {
+                  "server_id": "synth",
+                  "tool_id": "echo",
+                  "call_id": 0,
+                  "downstream_state": "response_received",
+                  "metadata_sends": 0,
+                  "route": "tool",
+                  "state": "response_received",
+                  "tool_sends": 1
+                },
+                {
+                  "server_id": "__codemode__",
+                  "tool_id": "get_tool_definition",
+                  "call_id": 1,
+                  "metadata_sends": 1,
+                  "route": "discovery",
+                  "state": "response_received",
+                  "tool_sends": 0
+                }
+              ]
+            }
           }
         }
       },
@@ -875,52 +795,46 @@
           "content": [
             {
               "type": "text",
-              "text": "{\"result\":{\"content\":[{\"text\":\"{\\\"items\\\":[{\\\"description\\\":\\\"Returns the arguments as JSON text and as structuredContent.\\\",\\\"server_id\\\":\\\"synth\\\",\\\"tool_id\\\":\\\"echo\\\"}]}\",\"type\":\"text\"}],\"isError\":false,\"structuredContent\":{\"items\":[{\"description\":\"Returns the arguments as JSON text and as structuredContent.\",\"server_id\":\"synth\",\"tool_id\":\"echo\"}]}},\"status\":\"response_received\"}"
+              "text": "{\"value\":{\"result\":{\"content\":[],\"isError\":false,\"structuredContent\":{\"items\":[{\"description\":\"Returns the arguments as JSON text and as structuredContent.\",\"server_id\":\"synth\",\"tool_id\":\"echo\",\"ts\":\"type Input = {};\"}]}},\"status\":\"response_received\"}}"
             }
           ],
           "structuredContent": {
             "value": {
               "status": "response_received",
               "result": {
-                "content": [
-                  {
-                    "type": "text",
-                    "text": "{\"items\":[{\"description\":\"Returns the arguments as JSON text and as structuredContent.\",\"server_id\":\"synth\",\"tool_id\":\"echo\"}]}"
-                  }
-                ],
+                "content": [],
                 "isError": false,
                 "structuredContent": {
                   "items": [
                     {
                       "server_id": "synth",
                       "tool_id": "echo",
-                      "description": "Returns the arguments as JSON text and as structuredContent."
+                      "description": "Returns the arguments as JSON text and as structuredContent.",
+                      "ts": "type Input = {};"
                     }
                   ]
                 }
               }
-            },
-            "codemode": {
-              "run": {
-                "run_id": "0123456789abcdef0123456789abcdef",
-                "status": "completed",
-                "cleanup": "deferred",
-                "calls": [
-                  {
-                    "call_id": 0,
-                    "state": "response_received",
-                    "route": "discovery",
-                    "server_id": "__codemode__",
-                    "tool_id": "search_tools",
-                    "metadata_sends": 0,
-                    "tool_sends": 0
-                  }
-                ]
-              }
             }
           },
           "_meta": {
-            "io.github.wotjr1649.local-codemode/origin": "gateway"
+            "io.github.wotjr1649.local-codemode/origin": "gateway",
+            "io.github.wotjr1649.local-codemode/run": {
+              "status": "completed",
+              "run_id": "0123456789abcdef0123456789abcdef",
+              "cleanup": "deferred",
+              "calls": [
+                {
+                  "server_id": "__codemode__",
+                  "tool_id": "search_tools",
+                  "call_id": 0,
+                  "metadata_sends": 0,
+                  "route": "discovery",
+                  "state": "response_received",
+                  "tool_sends": 0
+                }
+              ]
+            }
           }
         }
       },
@@ -942,19 +856,14 @@
               "mimeType": "image/png"
             }
           ],
-          "structuredContent": {
-            "value": null,
-            "codemode": {
-              "run": {
-                "run_id": "0123456789abcdef0123456789abcdef",
-                "status": "completed",
-                "cleanup": "deferred",
-                "calls": []
-              }
-            }
-          },
           "_meta": {
-            "io.github.wotjr1649.local-codemode/origin": "gateway"
+            "io.github.wotjr1649.local-codemode/origin": "gateway",
+            "io.github.wotjr1649.local-codemode/run": {
+              "status": "completed",
+              "run_id": "0123456789abcdef0123456789abcdef",
+              "cleanup": "deferred",
+              "calls": []
+            }
           }
         }
       },
@@ -986,7 +895,8 @@
                   }
                 },
                 "calls": []
-              }
+              },
+              "message": "The arguments do not match the tool's input rules."
             }
           },
           "_meta": {
@@ -1018,7 +928,8 @@
                   "message": "missing capability"
                 },
                 "calls": []
-              }
+              },
+              "message": "A required isolation capability is missing on this system."
             }
           },
           "_meta": {
@@ -1033,7 +944,7 @@
           "content": [
             {
               "type": "text",
-              "text": "The request did not finish within its deadline.\ncleanup: deferred"
+              "text": "The run passed timeout_seconds (default 120, at most 3600) and its result is lost.\ncleanup: deferred"
             }
           ],
           "isError": true,
@@ -1045,7 +956,8 @@
                 "status": "timed_out",
                 "cleanup": "deferred",
                 "calls": []
-              }
+              },
+              "message": "The run passed timeout_seconds (default 120, at most 3600) and its result is lost."
             }
           },
           "_meta": {
@@ -1072,7 +984,8 @@
                 "status": "cancelled",
                 "cleanup": "deferred",
                 "calls": []
-              }
+              },
+              "message": "The run was cancelled."
             }
           },
           "_meta": {
@@ -1104,7 +1017,8 @@
                   "message": "Error: synthetic"
                 },
                 "calls": []
-              }
+              },
+              "message": "The script failed with a runtime error."
             }
           },
           "_meta": {
@@ -1136,7 +1050,8 @@
                   "message": "worker exit"
                 },
                 "calls": []
-              }
+              },
+              "message": "The Worker ended before the run finished."
             }
           },
           "_meta": {
@@ -1168,7 +1083,8 @@
                   "message": "reap not verified"
                 },
                 "calls": []
-              }
+              },
+              "message": "Cleanup after the run could not be verified; later runs are refused until the owner recovers."
             }
           },
           "_meta": {
@@ -1183,7 +1099,7 @@
           "content": [
             {
               "type": "text",
-              "text": "The request exceeded a Gateway resource limit.\nerror: ResourceLimitExceeded at Running: bridge\ncleanup: deferred"
+              "text": "The replies to this run's calls passed the run's limit together and the run stopped. Fetch less in one run.\nerror: ResourceLimitExceeded at Running: bridge\ncleanup: deferred"
             }
           ],
           "isError": true,
@@ -1204,7 +1120,8 @@
                   }
                 },
                 "calls": []
-              }
+              },
+              "message": "The replies to this run's calls passed the run's limit together and the run stopped. Fetch less in one run."
             }
           },
           "_meta": {
@@ -1219,7 +1136,7 @@
           "content": [
             {
               "type": "text",
-              "text": "The request exceeded a Gateway resource limit.\ncleanup: deferred"
+              "text": "The result is over the 1 MiB limit and is lost. Return less: your answer and a short sample.\ncleanup: deferred"
             }
           ],
           "isError": true,
@@ -1234,8 +1151,9 @@
               },
               "limit": {
                 "kind": "host_response_bytes",
-                "observed": 1200293
-              }
+                "observed": 1200327
+              },
+              "message": "The result is over the 1 MiB limit and is lost. Return less: your answer and a short sample."
             }
           },
           "_meta": {
@@ -1283,7 +1201,8 @@
                 "status": "failed",
                 "cleanup": "unknown",
                 "calls": []
-              }
+              },
+              "message": "Cleanup after the run could not be verified; later runs are refused until the owner recovers."
             }
           },
           "_meta": {
@@ -1315,7 +1234,7 @@
     ],
     "no_response": [],
     "downstream_sends": {
-      "tools/list": 2,
+      "tools/list": 1,
       "tools/call": 1,
       "notifications/cancelled": 0
     },

@@ -162,8 +162,8 @@ impl Session {
         serde_json::from_str(&self.recv_line().await).unwrap()
     }
 
-    /// Waits until the first collection sweep of the serve task has ended (server-scale S5): a G search_tools reads
-    /// only the catalog.
+    /// Waits until the first collection sweep of the serve task has ended (server-scale S5): a search reads only the
+    /// catalog.
     pub async fn settled(&self) {
         timeout(Duration::from_secs(60), self.ds.swept())
             .await

@@ -12,6 +12,7 @@ use codemode_gateway::broker::Principal;
 use codemode_gateway::downstream::{Downstream, Launch};
 use codemode_gateway::job::FakeJob;
 use codemode_gateway::pool::{Pool, SCRIPTS_PER_WORKER, WORKERS_PER_SESSION};
+use codemode_gateway::result::RUN_KEY;
 use codemode_gateway::run::{self, Core, CoreLaunch, Env, RunCtl, Stop};
 use codemode_gateway::settings::Mode;
 use codemode_gateway::tools::RunArgs;
@@ -407,9 +408,11 @@ async fn play(name: &str, v: &Value) {
             Some(code) => assert_eq!(gateway_error(&r).0, code, "{name} run {i}: {r}"),
             None => assert!(r["result"].get("isError").is_none(), "{name} run {i}: {r}"),
         }
-        let has_run = r["result"]["structuredContent"]["codemode"]
-            .get("run")
-            .is_some();
+        // short-tool-text S3: a good run keeps its `run` object in `_meta`, any other shows it.
+        let has_run = r["result"]["_meta"].get(RUN_KEY).is_some()
+            || r["result"]["structuredContent"]["codemode"]
+                .get("run")
+                .is_some();
         assert_eq!(has_run, e["run"] == true, "{name} run {i}: {r}");
     }
     assert_eq!(

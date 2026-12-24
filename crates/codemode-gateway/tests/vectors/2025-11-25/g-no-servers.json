@@ -1,6 +1,6 @@
 {
   "name": "g-no-servers",
-  "purpose": "G with no registered server: three tools listed, empty search, denied definition, cold run_code, no synth start.",
+  "purpose": "G with no registered server: run_code alone listed; a cold run_code whose script searches and describes; no synth start.",
   "host_revision": "2025-11-25",
   "synth": {
     "kind": "normal"
@@ -33,6 +33,78 @@
       },
       {
         "write": {
+          "type": "started",
+          "run": 0
+        }
+      },
+      {
+        "write": {
+          "type": "tool_call",
+          "run": 0,
+          "call_id": 0,
+          "server_id": "__codemode__",
+          "tool_id": "search_tools",
+          "arguments": {
+            "query": "echo"
+          }
+        }
+      },
+      {
+        "read": "tool_result",
+        "outcome": {
+          "result": {
+            "content": [
+              {
+                "type": "text",
+                "text": "{\"items\":[]}"
+              }
+            ],
+            "isError": false,
+            "structuredContent": {
+              "items": []
+            }
+          },
+          "status": "response_received"
+        }
+      },
+      {
+        "write": {
+          "type": "tool_call",
+          "run": 0,
+          "call_id": 1,
+          "server_id": "__codemode__",
+          "tool_id": "get_tool_definition",
+          "arguments": {
+            "server_id": "synth",
+            "tool_id": "echo"
+          }
+        }
+      },
+      {
+        "read": "tool_result",
+        "outcome": {
+          "result": {
+            "content": [
+              {
+                "type": "text",
+                "text": "The tool is not available."
+              }
+            ],
+            "isError": true,
+            "structuredContent": {
+              "codemode": {
+                "error": "AuthorizationDenied"
+              }
+            },
+            "_meta": {
+              "io.github.wotjr1649.local-codemode/origin": "gateway"
+            }
+          },
+          "status": "response_received"
+        }
+      },
+      {
+        "write": {
           "type": "result",
           "run": 0,
           "execution": {
@@ -45,7 +117,20 @@
               "message": "announced pair repeated"
             },
             "cleanup": "deferred",
-            "calls": []
+            "calls": [
+              {
+                "call_id": 0,
+                "state": "response_received",
+                "rpc_error_code": null,
+                "error": null
+              },
+              {
+                "call_id": 1,
+                "state": "response_received",
+                "rpc_error_code": null,
+                "error": null
+              }
+            ]
           }
         }
       }
@@ -83,33 +168,6 @@
     {
       "send": {
         "jsonrpc": "2.0",
-        "id": 2,
-        "method": "tools/call",
-        "params": {
-          "name": "search_tools",
-          "arguments": {
-            "query": "echo"
-          }
-        }
-      }
-    },
-    {
-      "send": {
-        "jsonrpc": "2.0",
-        "id": 3,
-        "method": "tools/call",
-        "params": {
-          "name": "get_tool_definition",
-          "arguments": {
-            "server_id": "synth",
-            "tool_id": "echo"
-          }
-        }
-      }
-    },
-    {
-      "send": {
-        "jsonrpc": "2.0",
         "id": 4,
         "method": "tools/call",
         "params": {
@@ -137,7 +195,7 @@
             "name": "codemode-gateway",
             "version": "0.5.0"
           },
-          "instructions": "local-codemode gateway to the MCP servers the user registered: run_code alone is enough; in its JavaScript, tools.search, tools.describe and tools.call find and call their tools. search_tools and get_tool_definition do the first two from the Host."
+          "instructions": "Use run_code when a task needs data or actions of the MCP servers the user registered, even if none is named: in its JavaScript, tools.search, tools.describe and tools.call find and call their tools. Not for work that needs no such server."
         }
       },
       {
@@ -146,59 +204,17 @@
         "result": {
           "tools": [
             {
-              "name": "search_tools",
-              "description": "Searches the allowed tools; a tool matches when each word of the query is in its server_id, tool_id, title or description (case-insensitive); 20 at a time. The Host-side form of tools.search, for a look before writing a script.",
-              "inputSchema": {
-                "type": "object",
-                "properties": {
-                  "query": {
-                    "type": "string",
-                    "minLength": 1,
-                    "maxLength": 256
-                  },
-                  "cursor": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "query"
-                ],
-                "additionalProperties": false
-              }
-            },
-            {
-              "name": "get_tool_definition",
-              "description": "Returns the definition of one allowed tool, with its TS declaration. The Host-side form of tools.describe, for a look before writing a script.",
-              "inputSchema": {
-                "type": "object",
-                "properties": {
-                  "server_id": {
-                    "type": "string"
-                  },
-                  "tool_id": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "server_id",
-                  "tool_id"
-                ],
-                "additionalProperties": false
-              }
-            },
-            {
               "name": "run_code",
-              "description": "Runs JavaScript in an isolated Worker with no file, network or process access; this tool alone finds and calls the allowed tools. Each call gets a fresh JavaScript runtime. In one run, tools.search(query) and tools.describe(server_id, tool_id) find them and await tools.call(server_id, tool_id, args) calls them. All three return Promises; Promise.all, allSettled and race work. tools.wait(ms) resolves after ms and sends nothing: to poll, wait between status calls. A run ends only after every call and wait it started has finished. At most 8 calls run at once and may finish in any order: await writes one by one when order matters. The value of the last expression statement is returned as JSON; there is no top-level return. No other timers. The input argument is ignored. timeout_seconds: 1 to 3600, default 120. Limits: 64 KiB code, 128 calls, 1 MiB result.",
+              "description": "Runs JavaScript over the registered MCP servers' tools; returns the last expression. await tools.call(server_id, tool_id, args) gives {content, structuredContent, isError}; isError is not thrown. Calls run in parallel, at most 128 a run: await writes one by one. Return your answer and a short sample, not all data, in the same run.",
               "inputSchema": {
                 "type": "object",
                 "properties": {
                   "code": {
                     "type": "string"
                   },
-                  "input": {},
                   "timeout_seconds": {
                     "type": "integer",
-                    "minimum": 1,
+                    "default": 120,
                     "maximum": 3600
                   }
                 },
@@ -206,46 +222,12 @@
                   "code"
                 ],
                 "additionalProperties": false
+              },
+              "_meta": {
+                "anthropic/alwaysLoad": true
               }
             }
           ]
-        }
-      },
-      {
-        "jsonrpc": "2.0",
-        "id": 2,
-        "result": {
-          "content": [
-            {
-              "type": "text",
-              "text": "{\"items\":[]}"
-            }
-          ],
-          "isError": false,
-          "structuredContent": {
-            "items": []
-          }
-        }
-      },
-      {
-        "jsonrpc": "2.0",
-        "id": 3,
-        "result": {
-          "content": [
-            {
-              "type": "text",
-              "text": "The tool is not available."
-            }
-          ],
-          "isError": true,
-          "structuredContent": {
-            "codemode": {
-              "error": "AuthorizationDenied"
-            }
-          },
-          "_meta": {
-            "io.github.wotjr1649.local-codemode/origin": "gateway"
-          }
         }
       },
       {
@@ -271,8 +253,28 @@
                   "stage": "Validated",
                   "message": "announced pair repeated"
                 },
-                "calls": []
-              }
+                "calls": [
+                  {
+                    "server_id": "__codemode__",
+                    "tool_id": "search_tools",
+                    "call_id": 0,
+                    "metadata_sends": 0,
+                    "route": "discovery",
+                    "state": "response_received",
+                    "tool_sends": 0
+                  },
+                  {
+                    "server_id": "__codemode__",
+                    "tool_id": "get_tool_definition",
+                    "call_id": 1,
+                    "metadata_sends": 0,
+                    "route": "discovery",
+                    "state": "response_received",
+                    "tool_sends": 0
+                  }
+                ]
+              },
+              "message": "The arguments do not match the tool's input rules."
             }
           },
           "_meta": {

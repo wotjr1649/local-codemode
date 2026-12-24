@@ -9,10 +9,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use codemode_gateway::broker::Registration;
 use codemode_gateway::downstream::{Launch, Pipes};
 use codemode_gateway::result::ORIGIN_KEY;
+use codemode_gateway::run::{Core, CoreLaunch};
 use codemode_gateway::settings::{Configuration, Host};
 use codemode_gateway::start::Refusal;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, duplex, split};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, duplex, split};
 
 pub const MIB: usize = 1024 * 1024;
 
@@ -166,6 +167,105 @@ pub fn scripted_delayed(
         let (r, w) = split(ours);
         Ok::<Pipes, std::io::Error>((Box::new(r), Box::new(w)))
     }))
+}
+
+/// The next relay frame of the Gateway; None at the end of its output.
+async fn frame(r: &mut (impl AsyncReadExt + Unpin)) -> Option<Value> {
+    let mut header = [0u8; 4];
+    r.read_exact(&mut header).await.ok()?;
+    let mut body = vec![0; u32::from_be_bytes(header) as usize];
+    r.read_exact(&mut body).await.ok()?;
+    Some(serde_json::from_slice(&body).unwrap())
+}
+
+async fn put(w: &mut (impl AsyncWriteExt + Unpin), v: Value) {
+    let body = serde_json::to_vec(&v).unwrap();
+    let _ = w.write_all(&(body.len() as u32).to_be_bytes()).await;
+    let _ = w.write_all(&body).await;
+}
+
+/// A scripted core for tests of what a run can call: each run's `code` is a JSON list of
+/// `[server_id, tool_id, arguments]`, which it calls in order. The run's value is the JSON text of their outcomes: a
+/// string, so the Host result leaves it as it is.
+pub fn calling_core() -> CoreLaunch {
+    CoreLaunch::Pipes(Box::new(|| {
+        let (gateway_in, mut from_gateway) = duplex(8 * MIB);
+        let (mut to_gateway, gateway_out) = duplex(8 * MIB);
+        let (exit, exited) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let _exit = exit;
+            put(
+                &mut to_gateway,
+                json!({"type": "hello", "relay_version": 3, "ipc_version": 2}),
+            )
+            .await;
+            while let Some(f) = frame(&mut from_gateway).await {
+                match f["type"].as_str() {
+                    Some("open") => put(&mut to_gateway, json!({"type": "ready"})).await,
+                    Some("run") => {
+                        let run = f["run"].clone();
+                        put(&mut to_gateway, json!({"type": "started", "run": run})).await;
+                        let calls: Vec<(String, String, Value)> =
+                            serde_json::from_str(f["code"].as_str().unwrap()).unwrap();
+                        let (mut outcomes, mut entries) = (Vec::new(), Vec::new());
+                        for (id, (server, tool, arguments)) in calls.into_iter().enumerate() {
+                            let call = json!({"type": "tool_call", "run": run, "call_id": id,
+                                "server_id": server, "tool_id": tool, "arguments": arguments});
+                            put(&mut to_gateway, call).await;
+                            let Some(mut answer) = frame(&mut from_gateway).await else {
+                                return;
+                            };
+                            assert_eq!(answer["type"], "tool_result", "{answer}");
+                            let outcome = answer["outcome"].take();
+                            entries.push(json!({"call_id": id, "state": outcome["status"],
+                                "rpc_error_code": null, "error": null}));
+                            outcomes.push(outcome);
+                        }
+                        let execution = json!({"run_id": "0123456789abcdef0123456789abcdef", "status": "completed",
+                            "output": {"value": Value::Array(outcomes).to_string(), "content": []},
+                            "error": null, "cleanup": "deferred", "calls": entries});
+                        put(
+                            &mut to_gateway,
+                            json!({"type": "result", "run": run, "execution": execution}),
+                        )
+                        .await;
+                    }
+                    Some("stop") => {
+                        put(
+                            &mut to_gateway,
+                            json!({"type": "ended", "cleanup": "verified", "error": null}),
+                        )
+                        .await;
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        });
+        Ok(Core {
+            output: Box::new(gateway_out),
+            input: Box::new(gateway_in),
+            terminate: Box::new(|| {}),
+            exit: Box::pin(async move {
+                let _ = exited.await;
+                true
+            }),
+        })
+    }))
+}
+
+/// The `run_code` arguments that make [`calling_core`] call the one discovery operation `name` (short-tool-text S11).
+pub fn discovery_run(name: &str, args: &Value) -> Value {
+    json!({"code": json!([["__codemode__", name, args]]).to_string()})
+}
+
+/// The result of the first call of a [`calling_core`] run, held as a Host response holds a result.
+pub fn first_outcome(response: &Value) -> Value {
+    let text = response["result"]["structuredContent"]["value"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{response}"));
+    let mut outcomes: Value = serde_json::from_str(text).unwrap();
+    json!({"result": outcomes[0]["result"].take()})
 }
 
 pub fn reply(m: &Value, result: Value) -> String {

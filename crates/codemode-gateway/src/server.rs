@@ -150,7 +150,7 @@ impl Sink {
 /// checked first (R3; a 2025-11-25 session's was checked at initialize). Then `Busy` is the R8 Gateway JSON-RPC error
 /// on every route (`not_dispatched` for an H tools/call only), and the input cap the R8 Gateway result for tools/call (`not_dispatched` in
 /// H) and the Gateway JSON-RPC error for tools/list; malformed input
-/// is R4's `InvalidRequest` result for G's own tools in G and JSON-RPC `-32602` "invalid arguments" otherwise. The
+/// is R4's `InvalidRequest` result for G's own tool in G and JSON-RPC `-32602` "invalid arguments" otherwise. The
 /// request's revision is its inline one, else the session's. It counts the request and its code in the record.
 pub fn guard_answer(principal: Principal, sink: Arc<Sink>) -> Answer {
     Arc::new(move |why: Refusal, message: &Value| {
@@ -169,14 +169,7 @@ pub fn guard_answer(principal: Principal, sink: Arc<Sink>) -> Answer {
         let g_tool = message
             .pointer("/params/name")
             .and_then(Value::as_str)
-            .is_some_and(|n| {
-                [
-                    tools::SEARCH_TOOLS,
-                    tools::GET_TOOL_DEFINITION,
-                    tools::RUN_CODE,
-                ]
-                .contains(&n)
-            });
+            .is_some_and(|n| n == tools::RUN_CODE);
         let code = match why {
             _ if refused => None,
             Refusal::Identity => None,
@@ -847,7 +840,7 @@ impl Gateway {
 impl ServerHandler for Gateway {
     fn get_info(&self) -> ServerConfig {
         let mut tools = ToolsCapability::default();
-        // server-scale S6: H tells the Host when its published set changes; G's three tools never change.
+        // server-scale S6: H tells the Host when its published set changes; G's one tool never changes.
         tools.list_changed = Some(self.0.principal.mode == Mode::H);
         let mut capabilities = ServerCapabilities::default();
         capabilities.tools = Some(tools);
@@ -1010,7 +1003,6 @@ impl ServerHandler for Gateway {
         }
         let scope = g.scope(ticket);
         let (reg, principal) = (&g.registration, &g.principal);
-        let mut omitted = tools::Omitted::default();
         // server-scale S4: the server an H call names, whose `restarted` key only a delivered result spends.
         let called = request
             .name
@@ -1019,9 +1011,8 @@ impl ServerHandler for Gateway {
             .filter(|_| h);
         let mut work = Box::pin(async {
             match principal.mode {
-                Mode::G => {
-                    tools::g_call(reg, principal, &scope, request, modern, &id, &mut omitted).await
-                }
+                // `run_code` was taken above; G lists no other tool.
+                Mode::G => Err(result::unknown_tool()),
                 Mode::H => tools::h_call(reg, principal, &scope, request, modern, &id).await,
             }
         });
@@ -1036,7 +1027,6 @@ impl ServerHandler for Gateway {
         let restart = called
             .as_deref()
             .and_then(|server| scope.take_restart(server));
-        g.sink.omitted(&omitted);
         if h {
             let state = match (&out, abandoned) {
                 (Some(out), _) => result::call_state(out),
@@ -1053,7 +1043,7 @@ impl ServerHandler for Gateway {
         let out = match out {
             Ok(r) if result::result_code(&r).is_none() && scope.owner().expired() => {
                 let mut late =
-                    result::gateway_result(Code::Timeout, h.then_some(result::RESPONSE_RECEIVED));
+                    result::gateway_result(Code::Timeout, Some(result::RESPONSE_RECEIVED));
                 result::shape(&mut late, modern);
                 Ok(late)
             }
@@ -1078,12 +1068,11 @@ impl ServerHandler for Gateway {
         {
             let line_id = id.clone();
             let owner = scope.owner().clone();
-            let state = h.then_some(result::RESPONSE_RECEIVED);
+            let state = Some(result::RESPONSE_RECEIVED);
             let replace: Replace = Arc::new(move |trip| {
                 result::result_trip_line(&line_id, modern, trip, &owner, state)
             });
-            // A discovery tool's (G) result is bound to the connections it listed on; an H tools/call result is a
-            // delivered tool reply, bound to none.
+            // Only an H tools/call result gets here: a delivered tool reply, bound to no connection.
             host.prepare_replacement(&sdk, replace, scope.binding());
             // server-scale S4: the key is spent with the reply's first byte, and given back if it never goes out.
             if let Some(restart) = restart.take() {
@@ -1783,7 +1772,7 @@ mod tests {
             let (r, w) = split(ours);
             Ok::<Pipes, std::io::Error>((Box::new(r), Box::new(w)))
         }));
-        let end = two_server_session(Mode::G, launch, |mut host| async move {
+        let end = two_server_session(Mode::H, launch, |mut host| async move {
             host.ready().await;
             // a's step holds the slot from its tools/list on.
             listing.notified().await;
@@ -1791,7 +1780,7 @@ mod tests {
             let (r, _) = host
                 .request(
                     "tools/call",
-                    json!({"name": "get_tool_definition", "arguments": {"server_id": "b", "tool_id": "echo"}}),
+                    json!({"name": "b__echo", "arguments": {"message": "synthetic"}}),
                 )
                 .await;
             let waited = tokio::time::Instant::now() - asked;
@@ -1841,20 +1830,20 @@ mod tests {
     /// the clock past the work deadline. The check is controlled, not timed: the scripted read (in time / past the
     /// deadline) is consumed by the very preparation check of the handler, and the other facts are independent: the
     /// recipient's own call count, the Host's response, and the Sink's per-call ending (cfg(test) capture). Both
-    /// policies (H, G), both Host revisions, and each handler that checks: H tools/call (a delivered tool reply keeps
-    /// its received state), H tools/list, G discovery.
+    /// Host revisions and each handler that checks: H tools/call (a delivered tool reply keeps its received state)
+    /// and H tools/list. G discovery runs only inside a run (run/tests.rs checks its deadline).
     #[tokio::test(start_paused = true)]
     async fn a_handler_prepares_past_the_work_deadline_as_a_timeout_that_keeps_the_received_state()
     {
-        for (mode, route) in [(Mode::H, "call"), (Mode::H, "list"), (Mode::G, "discover")] {
+        for route in ["call", "list"] {
             for modern in [false, true] {
                 for late in [false, true] {
-                    let label = format!("{mode:?} {route} modern={modern} late={late}");
+                    let label = format!("{route} modern={modern} late={late}");
                     ENDED.with(|e| e.borrow_mut().clear());
                     test_clock::clear();
                     let calls = Arc::new(AtomicUsize::new(0));
                     let tag = label.clone();
-                    let end = session(mode, modern, calls.clone(), |mut host| async move {
+                    let end = session(Mode::H, modern, calls.clone(), |mut host| async move {
                         host.ready().await;
                         let now = Instant::now();
                         test_clock::script([if late {
@@ -1871,15 +1860,7 @@ mod tests {
                                 )
                                 .await
                             }
-                            "list" => host.request("tools/list", json!({})).await,
-                            _ => {
-                                host.request(
-                                    "tools/call",
-                                    json!({"name": "search_tools",
-                                    "arguments": {"query": "echo"}}),
-                                )
-                                .await
-                            }
+                            _ => host.request("tools/list", json!({})).await,
                         };
                         if late {
                             if route == "list" {
@@ -1891,12 +1872,11 @@ mod tests {
                                 let c = &r["result"]["structuredContent"]["codemode"];
                                 assert_eq!(r["result"]["isError"], json!(true), "{tag}: {r}");
                                 assert_eq!(c["error"], json!("Timeout"), "{tag}: {r}");
-                                let state = if mode == Mode::H {
-                                    json!("response_received")
-                                } else {
-                                    Value::Null
-                                };
-                                assert_eq!(c["call_state"], state, "{tag}: {r}");
+                                assert_eq!(
+                                    c["call_state"],
+                                    json!("response_received"),
+                                    "{tag}: {r}"
+                                );
                             }
                         } else if route == "list" {
                             assert!(r["result"]["tools"].is_array(), "{tag}: {r}");
@@ -1906,7 +1886,7 @@ mod tests {
                         }
                         // The Sink's per-call ending for an H call: the received state, late or not.
                         let ended = ENDED.with(|e| e.borrow().clone());
-                        if mode == Mode::H && route == "call" {
+                        if route == "call" {
                             assert_eq!(ended, [(json!(id), "response_received")], "{tag}");
                         } else {
                             assert!(ended.is_empty(), "{tag}: {ended:?}");
