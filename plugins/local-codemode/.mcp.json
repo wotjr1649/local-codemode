@@ -1,7 +1,7 @@
 {
   "mcpServers": {
     "codemode": {
-      "command": "cmd.exe",
+      "command": "${SystemRoot:-<}\\System32\\cmd.exe",
       "args": [
         "/d",
         "/v:on",
