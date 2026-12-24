@@ -412,6 +412,51 @@ fn exact_copies_leave_the_value() {
         };
         assert_eq!(shown, json!({"value": want}));
     }
+    // The number check. `structuredContent` is what the text itself parses to, so a parse sees no difference.
+    let leaves = [
+        // Shortest forms as JavaScript and Python print them.
+        "0.1",
+        "0.30000000000000004",
+        "0.9149486631096431",
+        "100000000000000000000",
+        "1e+21",
+        "1e-7",
+        "1e-07",
+        "1e+16",
+        "1.0",
+        "1.7976931348623157e+308",
+        // %.17g, a signed exponent with leading zeros, trailing zeros, subnormals, 2^53, -0.
+        "0.10000000000000001",
+        "0.29999999999999999",
+        "1.5E+007",
+        "1.5000000000000000000000",
+        "5e-324",
+        "4.9406564584124654e-324",
+        "9007199254740992",
+        "10000000000000000000000",
+        "-0",
+        "-0.0",
+        // Numbers inside strings are not read.
+        r#"{"s":"0.1000000000000000001 \" 0.1000000000000000001","n":1}"#,
+    ];
+    let stays = [
+        "0.1000000000000000001",
+        // 17 digits that read back to 1.0 without being its rounding.
+        "1.0000000000000001",
+        "9007199254740993",
+        "18446744073709551615",
+        "18446744073709551617",
+        r#"{"s":"\"","n":0.1000000000000000001}"#,
+        r#"{"s":"\\","n":0.1000000000000000001}"#,
+        r#"{"n":1,"n":2}"#,
+    ];
+    let cases = leaves.map(|t| (t, true)).into_iter();
+    for (text, leaves) in cases.chain(stays.map(|t| (t, false))) {
+        let structured: Value = serde_json::from_str(text).unwrap();
+        let mut value = reply(json!([copy(text)]), structured);
+        drop_copies(&mut value);
+        assert_eq!(value["content"] == json!([]), leaves, "{text}");
+    }
 }
 
 /// The work deadline governs preparation: a prepared result found past it is a Timeout that keeps the received

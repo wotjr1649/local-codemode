@@ -91,7 +91,7 @@ codemode-gateway -> rmcp (=3.13.0, D-10; default features off, features server a
       +-----------> tokio (=1.54.1; rt, io-std, io-util, process, sync, time, macros, net; the package adds signal, and test-util as a dev-dependency only)
       +-----------> rustls (=0.23.49; ring and std only), tokio-rustls (=0.26.6; ring only), webpki-roots (=1.0.12); default features off (M4, TLS 1.3 only)
       +-----------> windows (=0.101.0; Win32_Foundation, Win32_Security, Win32_System_Com, Win32_System_JobObjects, Win32_System_Threading, Win32_UI_Shell)
-      +-----------> serde (=1.0.230, derive), serde_json (=1.0.157)
+      +-----------> serde (=1.0.230, derive), serde_json (=1.0.157; float_roundtrip)
 codemode-synth-server -> rmcp, tokio, serde_json (same pins)
 ```
 

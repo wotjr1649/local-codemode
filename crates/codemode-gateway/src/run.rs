@@ -27,7 +27,7 @@ use crate::pool::{self, Event, Job, Key, Pool, Reply, Session};
 use crate::record::Code;
 use crate::result::{self, NOT_DISPATCHED, ORIGIN_KEY, RESPONSE_RECEIVED};
 use crate::server::{FLUSH_WAIT, RECORD_WAIT, Sink};
-use crate::settings::RESERVED_ID;
+use crate::settings::{RESERVED_ID, strict_json};
 use crate::spawn;
 use crate::tools::{self, GET_TOOL_DEFINITION, MAX_TIMEOUT_SECONDS, RunArgs, SEARCH_TOOLS};
 
@@ -1257,8 +1257,36 @@ fn is_copy(block: &Value, structured: &Value) -> bool {
         b.len() == 2
             && b.get("type").and_then(Value::as_str) == Some("text")
             && b.get("text").and_then(Value::as_str).is_some_and(|text| {
-                serde_json::from_str::<Value>(text).is_ok_and(|v| v == *structured)
+                strict_json(text.as_bytes()).is_some_and(|v| v == *structured) && f64_holds(text)
             })
+    })
+}
+
+/// Whether every number of the JSON `text` is an f64 as printed: at most 17 significant digits, equal to
+/// the f64's shortest form or to its form of that length.
+fn f64_holds(text: &str) -> bool {
+    let digits = |n: &str| {
+        let n = n
+            .split(['e', 'E'])
+            .next()
+            .unwrap_or_default()
+            .replace(['-', '.'], "");
+        n.trim_matches('0').to_owned()
+    };
+    let (mut quoted, mut escaped) = (false, false);
+    text.split(|c: char| {
+        let inside = quoted;
+        quoted ^= c == '"' && !escaped;
+        escaped = inside && c == '\\' && !escaped;
+        inside || !matches!(c, '0'..='9' | '-' | '+' | '.' | 'e' | 'E')
+    })
+    .filter(|n| n.starts_with(|c: char| c == '-' || c.is_ascii_digit()))
+    .all(|n| {
+        let (d, f) = (digits(n), n.parse::<f64>().unwrap_or(f64::NAN));
+        d.len() <= 17
+            && [format!("{f:e}"), format!("{f:.*e}", d.len().max(1) - 1)]
+                .iter()
+                .any(|p| digits(p) == d)
     })
 }
 

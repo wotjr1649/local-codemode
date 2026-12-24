@@ -1200,6 +1200,100 @@ async fn tool_call_outcomes_follow_the_r6_table() {
     assert!(s.recv().await["result"].get("isError").is_none());
     s.close().await;
 }
+/// short-tool-text AC7, through the parse of the downstream line: a 16-digit fraction reaches the Host result as the
+/// server wrote it, and a text that says more than its sibling shows stays beside it.
+#[tokio::test(start_paused = true)]
+async fn numbers_of_a_downstream_reply_reach_the_host_as_written() {
+    // The tool; its structuredContent and its text block as the server writes them; whether the text leaves.
+    const ROWS: [(&str, &str, &str, bool); 6] = [
+        (
+            "roundtrip",
+            r#"{"n":0.9149486631096431}"#,
+            r#"{"n":0.9149486631096431}"#,
+            true,
+        ),
+        (
+            "long",
+            r#"{"n":0.1000000000000000001}"#,
+            r#"{"n":0.1000000000000000001}"#,
+            false,
+        ),
+        (
+            "rounding",
+            r#"{"n":1.0000000000000001}"#,
+            r#"{"n":1.0000000000000001}"#,
+            false,
+        ),
+        (
+            "integer",
+            r#"{"n":18446744073709551617}"#,
+            r#"{"n":18446744073709551617}"#,
+            false,
+        ),
+        (
+            "escaped",
+            r#"{"s":"\"","n":0.1000000000000000001}"#,
+            r#"{"s":"\"","n":0.1000000000000000001}"#,
+            false,
+        ),
+        ("duplicate", r#"{"n":2}"#, r#"{"n":1,"n":2}"#, false),
+    ];
+    let block = |text: &str| json!({"type": "text", "text": text});
+    let synth = scripted(move |m| {
+        match m["method"].as_str() {
+        Some("tools/list") => vec![tools_reply(m, &json!(ROWS.map(|row| tool(row.0))))],
+        Some("tools/call") => ROWS
+            .iter()
+            .filter(|row| m["params"]["name"] == row.0)
+            .map(|&(_, structured, text, _)| {
+                // Written by hand: a reply built as a Value would not keep the server's digits.
+                format!(
+                    r#"{{"jsonrpc":"2.0","id":{},"result":{{"content":[{}],"structuredContent":{structured}}}}}"#,
+                    m["id"],
+                    block(text)
+                )
+            })
+            .collect(),
+        _ => vec![],
+    }
+    });
+    let allow = ROWS.map(|row| row.0);
+    let (launch, mut cores) = cores();
+    let mut s = session(Mode::G, Rev::Modern, registration(&allow), synth, launch).await;
+    s.start_call("run_code", json!({"code": "g"})).await;
+    let mut core = cores.next().await;
+    core.open().await;
+    core.started().await;
+    let (mut replies, mut calls) = (Vec::new(), Vec::new());
+    for (id, row) in (0..).zip(ROWS) {
+        let outcome = core.call(id, "synth", row.0, json!({})).await;
+        replies.push(outcome["result"].clone());
+        calls.push(call_entry(id, "response_received"));
+    }
+    core.result(completed(json!(replies), json!([]), json!(calls)))
+        .await;
+    let line = s.recv_line().await;
+    let sent = r#""structuredContent":{"n":0.9149486631096431}"#;
+    assert!(line.contains(sent), "{line}");
+    let r: Value = serde_json::from_str(&line).unwrap();
+    let value = &r["result"]["structuredContent"]["value"];
+    let wrong: Vec<&str> = ROWS
+        .iter()
+        .enumerate()
+        .filter(|&(i, &(_, _, text, leaves))| {
+            let want = if leaves {
+                json!([])
+            } else {
+                json!([block(text)])
+            };
+            value[i]["content"] != want
+        })
+        .map(|(_, row)| row.0)
+        .collect();
+    assert_eq!(wrong, Vec::<&str>::new(), "{line}");
+    s.close().await;
+}
+
 /// A synth whose tools answer after the stated wait (paused clock), for the run's 20 s execution bound.
 fn synth_waits() -> Launch {
     scripted_delayed(|m| match m["method"].as_str() {
