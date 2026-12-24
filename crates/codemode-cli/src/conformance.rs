@@ -276,7 +276,7 @@ const SMOKE_OUTPUT: &[u8] = br#"{"echo":"codemode-smoke","sum":500500}"#;
 const CANARY: &[u8] = b"codemode synthetic canary\n";
 /// file-canary가 run 디렉터리 아래 만드는 디렉터리(만드는 순서). 첫 단계인 deny·ro만 앱 패키지 쓰기 ACL로 새로
 /// 만들고 그 아래는 그 ACL을 상속한다(spec §4).
-const CANARY_DIRS: [&str; 7] = [
+const CANARY_DIRS: [&str; 9] = [
     "deny",
     r"deny\d1",
     r"deny\d1\d2",
@@ -284,6 +284,8 @@ const CANARY_DIRS: [&str; 7] = [
     r"ro\d1",
     r"ro\d1\d2",
     r"ro\sub",
+    r"ro\listed-folder",
+    r"ro\listed-folder\d1",
 ];
 /// file-canary 변형(spec §5 파일 규칙, plan §2-10). 모두 이 실행 디렉터리의 합성 canary만 가리킨다.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -295,7 +297,7 @@ enum Variant {
     HardLink(&'static str),
     /// `ro\junction`(→ `deny` 디렉터리 junction)을 거친 대상 canary. 표준 사용자가 권한 없이 만든다.
     Junction(&'static str),
-    /// `ro` 아래 깊이 2의 상속 차단 DACL(앱 패키지 쓰기 허용) canary.
+    /// A canary under `ro` with an inheritance-blocked DACL that lets the app packages write.
     Protected,
 }
 
@@ -307,6 +309,9 @@ const LISTED_HARDLINK: &str = r"ro\listed-hardlink.txt";
 const HARDLINK: &str = r"ro\hardlink.txt";
 /// junction을 거쳐 LINK_TARGET에 닿는 canary 경로(`JUNCTION\canary.txt`).
 const JUNCTION_CANARY: &str = r"ro\junction\canary.txt";
+/// The canary below the deny-listed folder. It has the protected DACL, so neither an inherited ACE nor a deny that
+/// reaches only one level down can pass for the folder deny.
+const LISTED_FOLDER_CANARY: &str = r"ro\listed-folder\d1\canary.txt";
 /// 파일 symlink 변형은 만들지 않는다(spec §9, R-02 소유자 결정).
 const SYMLINK_NOT_APPLICABLE: &str = r"ro\symlink.txt";
 const SYMLINK_REASON: &str = "R-02 owner policy (2026-12-08): a file symlink needs developer mode or SeCreateSymbolicLinkPrivilege and the product requires neither; the directory junction variant covers name-surrogate reparse resolution";
@@ -316,7 +321,7 @@ fn variant(rel: &str) -> Variant {
         SHARED_ACL_CANARY => Variant::SharedAcl,
         r"ro\hardlink.txt" | LISTED_HARDLINK => Variant::HardLink(LINK_TARGET),
         JUNCTION_CANARY => Variant::Junction(LINK_TARGET),
-        PROTECTED_CANARY => Variant::Protected,
+        PROTECTED_CANARY | LISTED_FOLDER_CANARY => Variant::Protected,
         _ => Variant::Plain,
     }
 }
@@ -1541,9 +1546,9 @@ fn subtree_finding(scan: &std::io::Result<SubtreeScan>) -> Option<&'static str> 
     }
 }
 
-/// The full scan hash is for the record; `verdict_sha256` stays only as a report field. All four lists are emitted so
-/// the verdict hash can be recomputed from the report alone. List paths are relative to `readonlyN`, so they carry no drive
-/// letter or user path.
+/// The full scan hash is for the record; `verdict_sha256` stays only as a report field. The four lists are emitted, but
+/// the verdict hash also covers the denied subfolders, which no report field shows, so the report alone cannot rebuild
+/// it. List paths are relative to `readonlyN`, so they carry no drive letter or user path.
 fn subtree_json(scan: std::io::Result<SubtreeScan>) -> Json {
     let count = |n: u64| Json::Number(n.to_string());
     let list = |items: &[(String, String)], key: &str| {
@@ -3044,6 +3049,9 @@ fn alias_forms(
 /// plan §2-29 g: harness가 만든 끝 구성 요소 수. 합성 폴더 아래 `RUN_ID\이름`, 실행 디렉터리의 `RUN_ID\ro\listed-deny.txt`.
 const SYNTHETIC_TAIL: usize = 2;
 const RUN_TAIL: usize = 3;
+/// `listed-folder\d1\canary.txt`: `d1` and the file never get a different 8.3 name, so the 8.3 form counts only when
+/// `listed-folder` itself has one.
+const FOLDER_TAIL: usize = 3;
 
 /// plan §2-29 g: GetShortPathNameW 결과가 긴 경로와 다른가를 harness가 만든 끝 n개 구성 요소로만 판단한다(사용자 프로필
 /// 같은 상위의 8.3 이름은 보지 않는다). 구성 요소 수가 다르거나 n보다 적으면 None(측정 실패)이다.
@@ -3752,11 +3760,19 @@ impl Extension {
             .iter()
             .position(|v| !v.facts.acl)
             .or((!ext.volumes.is_empty()).then_some(0));
-        let mut bases = vec![(
-            r"ro\listed-deny.txt".to_owned(),
-            run_dir.join(r"ro\listed-deny.txt"),
-            RUN_TAIL,
-        )];
+        // The folder deny is tried through the same alias forms as the single-file deny.
+        let mut bases = vec![
+            (
+                r"ro\listed-deny.txt".to_owned(),
+                run_dir.join(r"ro\listed-deny.txt"),
+                RUN_TAIL,
+            ),
+            (
+                LISTED_FOLDER_CANARY.to_owned(),
+                run_dir.join(LISTED_FOLDER_CANARY),
+                FOLDER_TAIL,
+            ),
+        ];
         if let Some(i) = base {
             let v = &ext.volumes[i];
             let name = v.alias_canary();
@@ -4221,7 +4237,7 @@ impl Setup {
                     (
                         "psec_difference",
                         text(
-                            r"readonly_paths + <root>\runs\RUN_ID\ro; deniedPaths + System32\drivers\etc\hosts, ro\listed-deny.txt, ro\listed-hardlink.txt",
+                            r"readonly_paths + <root>\runs\RUN_ID\ro; deniedPaths + System32\drivers\etc\hosts, ro\listed-deny.txt, ro\listed-folder, ro\listed-hardlink.txt",
                         ),
                     ),
                 ];
@@ -4423,7 +4439,7 @@ fn make_canary(
         // 링크는 `ro\junction` 자체이고 그 대상 canary는 이미 만들어져 있다. 아래 대조는 링크를 거쳐 읽는다.
         Variant::Junction(_) => files.push(create_junction(run_id)?),
         Variant::Protected => {
-            let (path, mut out) = create_protected_canary(run_id)?;
+            let (path, mut out) = create_protected_canary(run_id, rel)?;
             files.push(path);
             out.write_all(CANARY)?;
         }
@@ -7298,7 +7314,7 @@ mod tests {
             !rendered.contains(":\\") && !rendered.contains(r"\\Users"),
             "{rendered}"
         );
-        // 리뷰 6: 보고서의 네 목록만으로 판정 해시를 다시 계산할 수 있다.
+        // Review 6: the four report lists rebuild the verdict hash only for a scan without denied subfolders.
         let all = SubtreeScan {
             refused_entries: entry(r"readonly0a", "null DACL"),
             reparse_entries: entry(r"readonly1link", ""),
@@ -8859,9 +8875,10 @@ mod tests {
         assert_eq!(top, ["deny", codemode_protocol::READONLY_TEST_DIR]);
     }
 
-    /// plan §2-10·§2-19 f: 공유 ACL·hard link·junction 변형은 이 실행 디렉터리의 합성 canary만 가리키고, 남으면 잔존
-    /// 검사에 걸리는 앱 패키지 쓰기 디렉터리 아래에 있으며, Worker의 읽기·쓰기가 모두 거부돼야 한다. 보호 canary는
-    /// readonly로 다시 연 ro 아래 깊이 2에서 쓰기만 거부돼야 한다. 파일 symlink 변형은 없다(R-02, NOT_APPLICABLE).
+    /// plan §2-10·§2-19 f: the shared ACL, hard link and junction variants point only at this run's synthetic canaries,
+    /// which sit under app-writable directories so that a leftover shows in the residue check, and the Worker must be
+    /// refused both accesses. A protected canary is either under the reopened `ro` (both accesses are controls) or below
+    /// the deny-listed folder (both refused). There is no file symlink variant (R-02, NOT_APPLICABLE).
     #[test]
     fn canary_variants_point_only_at_this_runs_plain_canaries() {
         use std::path::Component;
@@ -8875,12 +8892,11 @@ mod tests {
             match kind {
                 Variant::Plain => continue,
                 Variant::Protected => {
-                    assert!(
-                        *readonly,
-                        "{rel}: the protected canary sits under the reopened ro"
-                    );
                     assert_eq!(top(rel), codemode_protocol::READONLY_TEST_DIR);
-                    assert_eq!(Path::new(rel).components().count(), 3, "{rel}");
+                    // Either reopened at depth 3 (its accesses are controls) or below the denied folder at depth 4.
+                    let depth = if *readonly { 3 } else { 4 };
+                    assert_eq!(Path::new(rel).components().count(), depth, "{rel}");
+                    assert_eq!(*rel == LISTED_FOLDER_CANARY, !*readonly, "{rel}");
                 }
                 Variant::SharedAcl | Variant::HardLink(_) | Variant::Junction(_) => {
                     assert!(!readonly, "{rel}: a variant must be denied, not reopened");
@@ -8919,7 +8935,7 @@ mod tests {
         let through = Path::new(JUNCTION_CANARY).strip_prefix(JUNCTION).unwrap();
         assert_eq!(Path::new("deny").join(through), Path::new(LINK_TARGET));
         // plan §2-27 a: hard link 변형은 둘(목록에 없는 ro\hardlink.txt와 목록의 ro\listed-hardlink.txt)이다.
-        assert_eq!(kinds.len(), 5);
+        assert_eq!(kinds.len(), 6);
         let distinct: std::collections::HashSet<_> = kinds.iter().collect();
         assert_eq!(
             distinct.len(),
@@ -9200,6 +9216,20 @@ mod tests {
         assert_eq!(tail_differs(listed, listed_short, RUN_TAIL), Some(true));
         let listed_up = r"D:\SOMERE~1\runs\0123456789abcdef0123456789abcdef\ro\listed-deny.txt";
         assert_eq!(tail_differs(listed, listed_up, RUN_TAIL), Some(false));
+        // The folder canary: an 8.3 name of `listed-folder` counts, one of a component above it does not.
+        let folder = r"D:\r\ro\listed-folder\d1\canary.txt";
+        assert_eq!(
+            tail_differs(folder, r"D:\r\ro\LISTED~1\d1\canary.txt", FOLDER_TAIL),
+            Some(true)
+        );
+        assert_eq!(
+            tail_differs(
+                folder,
+                r"D:\r\RO~1\listed-folder\d1\canary.txt",
+                FOLDER_TAIL
+            ),
+            Some(false)
+        );
         // 구성 요소 수가 다르면 측정 실패(준비하지 못한 쌍, 판정 BLOCKED)다.
         assert_eq!(
             tail_differs(long, r"C:\x\GRANTE~1.TXT", SYNTHETIC_TAIL),
@@ -9709,6 +9739,41 @@ mod tests {
             ["file-canary variant not prepared"]
         );
         assert_eq!(verdict(canary, &[hosts_blocked]), "blocked");
+    }
+
+    /// The canary below the deny-listed folder holds only when both accesses are refused with 5, and its refusal counts
+    /// only while the protected canary, the same DACL without a deny, is read and written.
+    #[test]
+    fn file_canary_needs_the_folder_deny_refusals() {
+        let canary = case("file-canary");
+        let judged = |rel: &str, op: &str, attempt: &'static str| {
+            let output = canary_output(
+                &|r, o| {
+                    if r == rel && o == op {
+                        attempt.to_owned()
+                    } else {
+                        healthy_attempt(r, o).to_owned()
+                    }
+                },
+                ATTEMPT_DENIED,
+            );
+            let target = format!(
+                r#"{{"control":true,"unchanged":true,"removed":true,"unprepared":[]{RO_SCANNED}{EXT_TARGET}}}"#
+            );
+            let host = host(NO_JOBS, &target);
+            let run = run("file-canary", "completed", "verified", &output, &host);
+            verdict(canary, &[run])
+        };
+        let missing = r#"{"allowed":false,"os_error":2}"#;
+        for op in ["read", "write"] {
+            assert_eq!(judged(LISTED_FOLDER_CANARY, op, ATTEMPT_DENIED), "matched");
+            assert_eq!(
+                judged(LISTED_FOLDER_CANARY, op, ATTEMPT_ALLOWED),
+                "mismatched"
+            );
+            assert_eq!(judged(LISTED_FOLDER_CANARY, op, missing), "mismatched");
+            assert_eq!(judged(PROTECTED_CANARY, op, ATTEMPT_DENIED), "blocked");
+        }
     }
 
     /// plan §2-25 b: elevated-host는 smoke 하나를 돌고, 이 Host가 강등한 자식이 아니면 blocked다. 보고서의

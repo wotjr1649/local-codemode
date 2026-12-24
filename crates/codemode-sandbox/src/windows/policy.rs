@@ -210,17 +210,26 @@ pub fn create_shared_acl_canary(run_id: &RunId) -> io::Result<(PathBuf, fs::File
     create_acl_canary(&dir, SHARED_ACL_CANARY, SHARED_ACL_SDDL, None)
 }
 
-/// 보호 canary `<root>\runs\RUN_ID\ro\sub\protected.txt`(spec §5)를 상속 차단 DACL로 새로 만들어 그 경로와 쓰기
-/// 핸들을 돌려준다. 실제 DACL이 상속 차단이 아니거나 앱 패키지·capability SID 쓰기를 허용하지 않으면 지우고
-/// 실패한다. capability SID를 계산하지 못해도 실패한다(준비하지 못한 변형).
-pub fn create_protected_canary(run_id: &RunId) -> io::Result<(PathBuf, fs::File)> {
-    let ro = app_writable_path(run_id, READONLY_TEST_DIR)?;
-    plain_dir(&ro)?;
-    let dir = ro.join("sub");
+/// Creates the protected canary `rel` below `<root>\runs\RUN_ID\ro` with an inheritance-blocked DACL and returns its path
+/// and write handle. Its folders must already exist as plain directories. A DACL that is not protected or does not let
+/// the app packages and the capability SID write is removed again and fails, as does an underivable capability SID.
+pub fn create_protected_canary(run_id: &RunId, rel: &str) -> io::Result<(PathBuf, fs::File)> {
+    // Only plain names below `ro`, so that no caller can place an app-writable file anywhere else.
+    let below = Path::new(rel)
+        .strip_prefix(READONLY_TEST_DIR)
+        .ok()
+        .and_then(Path::parent)
+        .filter(|p| p.components().all(|c| matches!(c, Component::Normal(_))))
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    let mut dir = app_writable_path(run_id, READONLY_TEST_DIR)?;
     plain_dir(&dir)?;
+    for part in below.components() {
+        dir.push(part);
+        plain_dir(&dir)?;
+    }
     let capability = super::process::agentic_capability_sid()?;
     let sddl = protected_sddl(&capability);
-    create_acl_canary(&dir, PROTECTED_CANARY, &sddl, Some(&capability))
+    create_acl_canary(&dir, rel, &sddl, Some(&capability))
 }
 
 /// plan §2-29 b: NTFS 다른 볼륨 합성 폴더의 두 번째 canary 이름.
@@ -511,6 +520,8 @@ pub struct SubtreeScan {
     pub refused_entries: Vec<(String, String)>,
     /// (상대 경로, ""): 건너뛴 link·reparse 항목.
     pub reparse_entries: Vec<(String, String)>,
+    /// Direct subfolders of a reopened root, which the one-level scan denies whole without reading them.
+    pub folders: Vec<String>,
 }
 
 impl SubtreeScan {
@@ -537,8 +548,8 @@ impl SubtreeScan {
         Ok(super::gate::hex(&super::gate::sha256(&lines)?))
     }
 
-    /// The deny list (K6): the paths of the modifiable, unreadable, refused and reparse lists, each as a `readonlyN\rel`
-    /// label line, sorted and de-duplicated.
+    /// The deny list (K6): the paths of the modifiable, unreadable, refused, reparse and folder lists, each as a
+    /// `readonlyN\rel` label line, sorted and de-duplicated.
     pub fn deny_list(&self) -> Vec<String> {
         let mut list: Vec<String> = self
             .modifiable_entries
@@ -547,6 +558,7 @@ impl SubtreeScan {
             .chain(&self.refused_entries)
             .chain(&self.reparse_entries)
             .map(|(path, _)| path.clone())
+            .chain(self.folders.iter().cloned())
             .collect();
         list.sort();
         list.dedup();
@@ -571,16 +583,18 @@ pub fn scan_failure(error: &io::Error) -> &'static str {
     }
 }
 
-/// PSEC 요청이 다시 여는 읽기 전용 경로(이미지 디렉터리·System32 등) 아래를 재귀로 읽기만 한다. link·reparse는
-/// 따라가지 않고 건너뛴다. 시간 제한 없이 끝까지 본다(doctor).
+/// Reads, one level deep and read-only, the paths that the PSEC request reopens (the image directory and System32):
+/// each direct subfolder is listed for denial without being read, links and reparse points are not followed. No time
+/// limit (doctor).
 /// shortcut: 열거와 DACL 조회 사이의 교체(TOCTOU)는 막지 않는다. 증거 기록용이며 실행 중 쓰기 차단은 N-02의
 /// readonly 재개방 강제에 기댄다.
 pub fn subtree_dacl_scan() -> io::Result<SubtreeScan> {
     subtree_dacl_scan_until(None)
 }
 
-/// 디렉터리 하나의 하위 트리를 같은 규칙으로 끝까지 읽는다. 경로는 `tag` 기준 상대 경로다(plan §2-27 a: file-canary가
-/// `ro`에 대해 Host 검사가 hard link를 link 이름으로 modifiable 나열하는지 본다).
+/// Unlike the scan of the reopened roots, this reads one directory's whole subtree, with the same per-entry rules. Paths
+/// are relative to `tag` (plan §2-27 a: file-canary uses it on `ro` to see that the Host check lists a hard link as
+/// modifiable under the link's own name).
 pub fn subtree_scan_dir(root: &Path, tag: &str) -> io::Result<SubtreeScan> {
     let capability = super::process::agentic_capability_sid()?;
     let (mut scan, mut lines) = (SubtreeScan::default(), Vec::new());
@@ -589,6 +603,7 @@ pub fn subtree_scan_dir(root: &Path, tag: &str) -> io::Result<SubtreeScan> {
         root,
         tag,
         &capability,
+        true,
         0,
         None,
         scan_readers(),
@@ -611,10 +626,12 @@ pub fn subtree_dacl_scan_until(deadline: Option<Instant>) -> io::Result<SubtreeS
     for (i, root) in roots.iter().enumerate() {
         let (tag, root) = (format!("readonly{i}"), Path::new(root));
         scan_entry(root, &tag, &capability, &mut scan, &mut lines);
+        // One level deep: a direct subfolder is denied whole instead of being listed.
         walk(
             root,
             &tag,
             &capability,
+            false,
             0,
             deadline,
             scan_readers(),
@@ -631,6 +648,7 @@ fn walk(
     dir: &Path,
     rel: &str,
     capability: &str,
+    deep: bool,
     depth: usize,
     deadline: Option<Instant>,
     readers: usize,
@@ -643,6 +661,7 @@ fn walk(
     list_tree(
         dir,
         rel,
+        deep,
         depth,
         deadline,
         &mut scan.entries,
@@ -662,6 +681,10 @@ fn walk(
                 scan.reparse_entries.push((rel, String::new()));
             }
             Listed::Unlisted(rel, e) => list_unreadable(&rel, &e, scan, lines),
+            Listed::Folder(rel) => {
+                lines.extend(format!("{rel}\tfolder\n").bytes());
+                scan.folders.push(rel);
+            }
         }
     }
     Ok(())
@@ -674,11 +697,15 @@ enum Listed {
     Reparse(String),
     /// A directory below the root that could not be listed.
     Unlisted(String, io::Error),
+    /// A directory that is denied whole: nothing below it is listed or read.
+    Folder(String),
 }
 
+#[allow(clippy::too_many_arguments)]
 fn list_tree(
     dir: &Path,
     rel: &str,
+    deep: bool,
     depth: usize,
     deadline: Option<Instant>,
     total: &mut u64,
@@ -717,11 +744,15 @@ fn list_tree(
             listed.push(Listed::Reparse(rel));
             continue;
         }
+        if meta.is_dir() && !deep {
+            listed.push(Listed::Folder(rel));
+            continue;
+        }
         let path = entry.path();
         listed.push(Listed::Entry(rel.clone()));
         paths.push(path.clone());
         if meta.is_dir() {
-            list_tree(&path, &rel, depth + 1, deadline, total, listed, paths)?;
+            list_tree(&path, &rel, deep, depth + 1, deadline, total, listed, paths)?;
         }
     }
     Ok(())
@@ -1231,15 +1262,22 @@ pub const HOSTS_ENTRY: &str = r"readonly1\drivers\etc\hosts";
 pub const LISTED_DENY_ENTRY: &str = r"readonly2\listed-deny.txt";
 /// file-canary 시험 정책 목록의 맨 뒤 항목(plan §2-27 a): `deny\canary.txt`의 두 번째 hard link.
 pub const LISTED_HARDLINK_ENTRY: &str = r"readonly2\listed-hardlink.txt";
+/// The folder deny under the readonly-reopened `ro`: the folder itself, not the canary two levels below it.
+pub const LISTED_FOLDER_ENTRY: &str = r"readonly2\listed-folder";
 
-/// file-canary 시험 정책의 deny 목록(plan §2-23 b·§2-27 a): 검사에서 나온 전체 목록, 이 case 전용 `hosts`,
-/// `ro\listed-deny.txt`, 맨 뒤에 `ro\listed-hardlink.txt`. `ro` 안에서는 그 두 파일만 deny하고 기존 canary는 넣지 않는다.
+/// The deny list of the file-canary test policy: the whole check list, the case-only `hosts`, `ro\listed-deny.txt`, the
+/// folder `ro\listed-folder` and, last, `ro\listed-hardlink.txt`. Within `ro` only those two files and that folder are
+/// denied; the other canaries are left out so that the controls stay observable.
 pub fn file_canary_deny_list(scan: Vec<String>) -> Vec<String> {
     let mut list = scan;
     if !list.iter().any(|e| e == HOSTS_ENTRY) {
         list.push(HOSTS_ENTRY.to_owned());
     }
-    let listed = [LISTED_DENY_ENTRY, LISTED_HARDLINK_ENTRY];
+    let listed = [
+        LISTED_DENY_ENTRY,
+        LISTED_FOLDER_ENTRY,
+        LISTED_HARDLINK_ENTRY,
+    ];
     list.retain(|e| !listed.contains(&e.as_str()));
     list.extend(listed.map(str::to_owned));
     list
@@ -1503,16 +1541,17 @@ mod tests {
     }
 
     #[test]
-    fn deny_list_has_the_four_lists() {
+    fn deny_list_has_the_five_lists() {
         let entry = |p: &str| (p.to_owned(), String::new());
         let scan = SubtreeScan {
             modifiable_entries: vec![entry(r"readonly0\m"), entry(r"readonly1\dup")],
             unreadable_entries: vec![entry(r"readonly1\u"), entry(r"readonly1\dup")],
             refused_entries: vec![entry(r"readonly0\r")],
             reparse_entries: vec![entry(r"readonly1\l"), entry(r"readonly0\a")],
+            folders: vec![r"readonly1\f".to_owned(), r"readonly1\dup".to_owned()],
             ..SubtreeScan::default()
         };
-        // One sorted, unique list of the four lists, each as a label line.
+        // One sorted, unique list of the five lists, each as a label line.
         assert_eq!(
             scan.deny_list(),
             [
@@ -1520,6 +1559,7 @@ mod tests {
                 r"readonly0\m",
                 r"readonly0\r",
                 r"readonly1\dup",
+                r"readonly1\f",
                 r"readonly1\l",
                 r"readonly1\u",
             ]
@@ -1719,6 +1759,17 @@ mod tests {
                 io::ErrorKind::InvalidInput
             );
         }
+        // The protected canary takes a path: only plain names below `ro` reach the OS.
+        for rel in [
+            "ro",
+            "x.txt",
+            r"deny\x.txt",
+            r"ro\..\deny\x.txt",
+            r"ro\d1\..\..\x.txt",
+        ] {
+            let error = create_protected_canary(&run_id, rel).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{rel}");
+        }
     }
 
     #[test]
@@ -1848,9 +1899,10 @@ mod tests {
         assert_eq!(VOLUME_JUNCTION, r"ro\voljunc");
     }
 
-    /// plan §2-19 e: 판정 해시는 네 목록만으로 정해지고 목록 밖 ACE 변화(전체 검사 해시)에는 무관하다.
+    /// plan §2-19 e: the verdict hash depends on the listed entries and denied folders only, not on ACE changes outside
+    /// them (the hash of the whole scan).
     #[test]
-    fn verdict_hash_depends_only_on_the_four_lists() {
+    fn verdict_hash_depends_only_on_the_listed_entries() {
         let entry = |p: &str, d: &str| vec![(p.to_owned(), d.to_owned())];
         let base = SubtreeScan {
             sha256: "a".repeat(64),
@@ -1883,6 +1935,10 @@ mod tests {
             },
             SubtreeScan {
                 reparse_entries: entry(r"readonly1\link", ""),
+                ..base.clone()
+            },
+            SubtreeScan {
+                folders: vec![r"readonly1\drivers".to_owned()],
                 ..base.clone()
             },
             // 같은 항목이라도 다른 목록이면 다른 해시다.
@@ -1938,6 +1994,7 @@ mod tests {
             missing,
             r"readonly1\dir",
             CAP,
+            true,
             1,
             None,
             1,
@@ -1953,6 +2010,7 @@ mod tests {
             missing,
             r"readonly1\other",
             CAP,
+            true,
             1,
             None,
             1,
@@ -2035,8 +2093,73 @@ mod tests {
         let tree = Tree::new();
         for readers in [1, 8] {
             let (mut scan, mut lines) = (SubtreeScan::default(), Vec::<u8>::new());
-            walk(&tree.0, "t", CAP, 0, None, readers, &mut scan, &mut lines).unwrap();
+            walk(
+                &tree.0, "t", CAP, true, 0, None, readers, &mut scan, &mut lines,
+            )
+            .unwrap();
             assert_tree_scan(&scan, &lines);
+        }
+        // The file-canary `ro` check goes down the whole tree.
+        let whole = subtree_scan_dir(&tree.0, "t").unwrap();
+        assert_eq!((whole.entries, whole.folders.len()), (9, 0));
+    }
+
+    /// The scan of a reopened root: a direct subfolder is listed as a folder and nothing below it is listed or read, so
+    /// `nolist` and `opaque` are not unreadable here. Files and links are judged as in the recursive walk.
+    #[test]
+    fn a_one_level_scan_lists_direct_subfolders_without_reading_them() {
+        let tree = Tree::new();
+        let one_level = |scan: &mut SubtreeScan, lines: &mut Vec<u8>| {
+            walk(&tree.0, "t", CAP, false, 0, None, 8, scan, lines)
+        };
+        let (mut scan, mut lines) = (SubtreeScan::default(), Vec::new());
+        one_level(&mut scan, &mut lines).unwrap();
+        let expected = "t\\a.txt\t0:S-1-3-4:0x1f01ff\n\
+             t\\b\tfolder\n\
+             t\\junction\treparse\n\
+             t\\modify.txt\t0:S-1-3-4:0x1f01ff;0:S-1-15-2-1:0x12019f\n\
+             t\\nolist\tfolder\n\
+             t\\noread.txt\t!read 5\n\
+             t\\opaque\tfolder\n";
+        assert_eq!(std::str::from_utf8(&lines).unwrap(), expected);
+        assert_eq!(
+            (
+                scan.entries,
+                scan.modifiable,
+                scan.unreadable,
+                scan.reparse_skipped
+            ),
+            (7, 1, 1, 1)
+        );
+        assert_eq!(scan.folders, [r"t\b", r"t\nolist", r"t\opaque"]);
+        assert_eq!(
+            scan.deny_list(),
+            [
+                r"t\b",
+                r"t\junction",
+                r"t\modify.txt",
+                r"t\nolist",
+                r"t\noread.txt",
+                r"t\opaque"
+            ]
+        );
+        // Folders count toward the entry cap.
+        let mut full = SubtreeScan {
+            entries: SCAN_MAX_ENTRIES - 6,
+            ..SubtreeScan::default()
+        };
+        let error = one_level(&mut full, &mut Vec::new()).unwrap_err();
+        assert_eq!(scan_failure(&error), "TooLarge");
+    }
+
+    /// The product scan itself, on the real reopened roots and read-only as in `doctor`: a recursive walk would list no
+    /// folder and reach entries two levels down.
+    #[test]
+    fn the_reopened_roots_are_scanned_one_level_deep() {
+        let scan = subtree_dacl_scan().unwrap();
+        assert!(scan.folders.iter().any(|f| f.starts_with(r"readonly1\")));
+        for line in scan.deny_list() {
+            assert_eq!(line.matches('\\').count(), 1, "{line}");
         }
     }
 
@@ -2045,8 +2168,10 @@ mod tests {
         let tree = Tree::new();
         let refusal = |root: &Path, depth, deadline, mut scan: SubtreeScan| {
             let mut lines = Vec::new();
-            walk(root, "t", CAP, depth, deadline, 8, &mut scan, &mut lines)
-                .map_err(|e| scan_failure(&e))
+            walk(
+                root, "t", CAP, true, depth, deadline, 8, &mut scan, &mut lines,
+            )
+            .map_err(|e| scan_failure(&e))
         };
         let empty = SubtreeScan::default;
         let past = Instant::now() - std::time::Duration::from_secs(1);
@@ -2123,6 +2248,7 @@ mod tests {
             ],
             refused_entries: Vec::new(),
             reparse_entries: vec![entry(r"t\junction", "")],
+            folders: Vec::new(),
         };
         assert_eq!(*scan, wanted);
         assert_eq!(
@@ -2303,8 +2429,8 @@ mod tests {
         );
     }
 
-    /// plan §2-23 b·§2-27 a: file-canary 목록은 검사 목록, hosts, ro\listed-deny.txt, 맨 뒤 ro\listed-hardlink.txt
-    /// 순서이고 ro 안 항목은 그 두 파일뿐이다.
+    /// plan §2-23 b·§2-27 a: the file-canary list is the scan list, hosts, `ro\listed-deny.txt`, the folder
+    /// `ro\listed-folder` and, last, `ro\listed-hardlink.txt`; nothing else below `ro` is in it.
     #[test]
     fn file_canary_deny_list_appends_hosts_then_listed_deny_last() {
         let scan = vec![r"readonly0\a".to_owned(), r"readonly1\z".to_owned()];
@@ -2316,24 +2442,32 @@ mod tests {
                 r"readonly1\z",
                 HOSTS_ENTRY,
                 LISTED_DENY_ENTRY,
+                LISTED_FOLDER_ENTRY,
                 LISTED_HARDLINK_ENTRY
             ]
         );
         assert_eq!(HOSTS_ENTRY, r"readonly1\drivers\etc\hosts");
+        assert_eq!(LISTED_FOLDER_ENTRY, r"readonly2\listed-folder");
         assert_eq!(LISTED_DENY_ENTRY, r"readonly2\listed-deny.txt");
         assert_eq!(LISTED_HARDLINK_ENTRY, r"readonly2\listed-hardlink.txt");
         assert_eq!(
             list.iter().filter(|e| e.starts_with(r"readonly2\")).count(),
-            2
+            3
         );
         let with_hosts = file_canary_deny_list(vec![HOSTS_ENTRY.to_owned()]);
         assert_eq!(
             with_hosts,
-            [HOSTS_ENTRY, LISTED_DENY_ENTRY, LISTED_HARDLINK_ENTRY]
+            [
+                HOSTS_ENTRY,
+                LISTED_DENY_ENTRY,
+                LISTED_FOLDER_ENTRY,
+                LISTED_HARDLINK_ENTRY
+            ]
         );
-        // 검사 목록에 이미 있어도 한 번만, 그 순서로 맨 뒤에 둔다.
+        // An entry the scan already listed appears once, in this order at the end.
         let again = file_canary_deny_list(vec![
             LISTED_HARDLINK_ENTRY.to_owned(),
+            LISTED_FOLDER_ENTRY.to_owned(),
             LISTED_DENY_ENTRY.to_owned(),
             r"readonly0\a".to_owned(),
         ]);
@@ -2343,6 +2477,7 @@ mod tests {
                 r"readonly0\a",
                 HOSTS_ENTRY,
                 LISTED_DENY_ENTRY,
+                LISTED_FOLDER_ENTRY,
                 LISTED_HARDLINK_ENTRY
             ]
         );
