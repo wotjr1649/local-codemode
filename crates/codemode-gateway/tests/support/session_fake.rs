@@ -24,7 +24,7 @@ const APPROVED: [(&str, &str); 8] = [
     ),
     (
         "request/1-initialize.http",
-        "879b61deb4d5dfda14d168bd2a911fbde8bd9575e859fb47e7edec53fa6ed9c0",
+        "e61c8b45765394e249c519add8611e2ffe199cfb7192a0abf27b1ecede24600d",
     ),
     (
         "request/2-initialized-2025-11-25.http",

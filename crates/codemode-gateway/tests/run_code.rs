@@ -960,6 +960,7 @@ async fn in_code_discovery_equals_the_host_result() {
                 json!({"server_id": "synth", "tool_id": "forge"}),
             ),
             ("search_tools", json!({"query": ""})),
+            ("search_tools", json!({"query": "synth o"})),
         ];
         let mut host = Vec::new();
         for (name, args) in &ops {
@@ -986,7 +987,7 @@ async fn in_code_discovery_equals_the_host_result() {
                 "{rev:?} {name}"
             );
         }
-        let calls: Vec<Value> = (0..4).map(|i| call_entry(i, "response_received")).collect();
+        let calls: Vec<Value> = (0..5).map(|i| call_entry(i, "response_received")).collect();
         core.result(completed(json!(0), json!([]), json!(calls)))
             .await;
         let r = s.recv().await;
@@ -1002,6 +1003,7 @@ async fn in_code_discovery_equals_the_host_result() {
             [
                 (json!(0), json!(0)),
                 (json!(1), json!(0)),
+                (json!(0), json!(0)),
                 (json!(0), json!(0)),
                 (json!(0), json!(0))
             ]

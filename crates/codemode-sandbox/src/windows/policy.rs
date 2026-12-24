@@ -1,5 +1,5 @@
-//! Worker PSEC 요청(spec §4, D-2). 실행마다 고정 볼륨 루트를 모두 거부하고 Worker 이미지 디렉터리와
-//! 로딩 경로만 읽기 전용으로 다시 연다. 프로세스 컨테이너만, capability 없음, 네트워크 전면 거부.
+//! Worker PSEC request (spec §4, D-2). Every run denies every lettered volume root and reopens only the Worker image
+//! directory and the loading paths read-only. A process container only, no capability, all network denied.
 #![allow(unsafe_code)]
 
 use std::ffi::OsString;

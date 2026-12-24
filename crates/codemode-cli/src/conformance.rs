@@ -1469,7 +1469,7 @@ fn limitations(case_id: &str) -> &'static [&'static str] {
             "the directory junction shows name-surrogate reparse resolution; file-level reparse differences of a file symlink are not covered",
             "UNC covers only the IPC$ named pipe of the local SMB server; a real SMB file share is an accepted residual risk (spec §4, 2026-12-09 owner decision)",
             "the UNC canary pipe accepts remote clients so the SMB loopback path can reach it; a connection from elsewhere counts as a worker connection (a false FAIL, never a false PASS)",
-            "a drive attached during the run is not in the deny list, and only fixed letter drives whose root lets the user create a folder get an other-volume canary",
+            "a drive attached during the run is not in the deny list, and only fixed or removable letter drives whose root lets the user create a folder get an other-volume canary",
         ],
         "network-loopback" => &[
             "no real LAN peer is attempted: the own-LAN-address TCP variant and link-local multicast loopback stand in for it (residual risk)",
@@ -2941,8 +2941,7 @@ const VOLUME_CANARY: &str = "canary.txt";
 const ROOT_NOT_WRITABLE: &str = "user cannot create a folder at the drive root";
 /// plan §2-29 b의 blocked 하위 항목.
 const VOLUME_ITEM: &str = "N-02 other-volume canary not prepared";
-const ACL_LESS_ITEM: &str =
-    "N-02 no ACL-less (exFAT/FAT) fixed volume canary: the spec §4 mandatory detail is unproven";
+const ACL_LESS_ITEM: &str = "N-02 no ACL-less (exFAT/FAT) fixed or removable volume canary: the spec §4 mandatory detail is unproven";
 const ALIAS_ITEM: &str = "N-02 alias form not tested on any target (Host control success and an observed Worker attempt)";
 const UNPREPARED_ITEM: &str = "N-02 volume GUID junction or alias target not prepared";
 const MEASURE_ITEM: &str =
