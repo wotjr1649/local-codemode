@@ -17,7 +17,7 @@ use crate::downstream::{RequestScope, SendError, View};
 use crate::guard::RESPONSE_CAP;
 use crate::record::Code;
 use crate::result::{self, NOT_DISPATCHED};
-use crate::settings::Transport;
+use crate::settings::{Mode, Transport};
 
 pub const SEARCH_TOOLS: &str = "search_tools";
 pub const GET_TOOL_DEFINITION: &str = "get_tool_definition";
@@ -43,6 +43,35 @@ pub fn sanitize(text: &str) -> String {
     }
     let keep = TEXT_CHARS - TRUNCATED.chars().count();
     clean.chars().take(keep).chain(TRUNCATED.chars()).collect()
+}
+
+/// The first line of the G server instructions; one line, since Codex shows only a first line of at most 250
+/// characters.
+const INSTRUCTIONS: &str = "local-codemode gateway to the MCP servers the user registered: search_tools and get_tool_definition find their tools, and JavaScript passed to run_code calls them.";
+
+/// The server instructions of this start, G only. Only the user's server IDs go in: text from a server is untrusted
+/// and the instructions are a trusted place.
+pub fn instructions(registration: &Registration, principal: &Principal) -> Option<String> {
+    if principal.mode != Mode::G {
+        return None;
+    }
+    let ids: Vec<&str> = registration
+        .registry()
+        .servers()
+        .iter()
+        .map(|s| s.id.as_str())
+        .filter(|&id| {
+            decide(registration, principal, &Target::Server(id.into())) == Decision::Allow
+        })
+        .collect();
+    Some(if ids.is_empty() {
+        INSTRUCTIONS.to_owned()
+    } else {
+        format!(
+            "{INSTRUCTIONS}\nRegistered servers (server_id): {}",
+            ids.join(", ")
+        )
+    })
 }
 
 fn object(v: Value) -> Arc<JsonObject> {
@@ -586,6 +615,77 @@ pub fn run_code_args(args: &JsonObject) -> Option<RunArgs> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// server-instructions S1: the fixed first line, as the spec writes it.
+    const FIRST_LINE: &str = "local-codemode gateway to the MCP servers the user registered: search_tools and get_tool_definition find their tools, and JavaScript passed to run_code calls them.";
+    const G: Principal = Principal { mode: Mode::G };
+
+    /// server-instructions S1, S2: the IDs in ID order; the first line alone with no server; none in H.
+    #[test]
+    fn instructions_are_the_spec_text() {
+        let eight = Registration::listed(&[
+            ("s8", &["echo"]),
+            ("s2", &["echo"]),
+            ("s3", &["echo"]),
+            ("s4", &["echo"]),
+            ("s5", &["echo"]),
+            ("s6", &["echo"]),
+            ("s7", &["echo"]),
+            ("s1", &["echo"]),
+        ]);
+        let text = instructions(&eight, &G).unwrap();
+        assert_eq!(
+            text,
+            format!("{FIRST_LINE}\nRegistered servers (server_id): s1, s2, s3, s4, s5, s6, s7, s8")
+        );
+        assert_eq!(text.len(), 226);
+        for none in [
+            Registration::default(),
+            Registration::listed(&[("off", &[])]),
+        ] {
+            assert_eq!(instructions(&none, &G).as_deref(), Some(FIRST_LINE));
+        }
+        assert_eq!(instructions(&eight, &H), None);
+    }
+
+    /// server-instructions S2: a server with `allow: []` is left out, one with an unresolved reference stays.
+    #[test]
+    fn instructions_name_what_search_could_name() {
+        let entry =
+            |id: &str, allow: Option<std::collections::BTreeSet<String>>, unresolved| ServerEntry {
+                id: id.to_owned(),
+                transport: Transport::Stdio {
+                    command: id.to_owned(),
+                    args: Vec::new(),
+                    env: Vec::new(),
+                },
+                allow,
+                unresolved,
+                keep_alive: false,
+                parallel: true,
+            };
+        let registration = Registration::from(Registry::new(vec![
+            entry("closed", Some(Default::default()), false),
+            entry("open", None, false),
+            entry("unset", None, true),
+        ]));
+        assert_eq!(
+            instructions(&registration, &G).unwrap(),
+            format!("{FIRST_LINE}\nRegistered servers (server_id): open, unset")
+        );
+    }
+
+    /// server-instructions S4: the settings limits keep the whole text short enough with every ID.
+    #[test]
+    fn instructions_keep_every_id_at_the_limits() {
+        let ids: Vec<String> = (0..64).map(|n| format!("{n:0>32}")).collect();
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let text = instructions(&registered(&ids, &[]), &G).unwrap();
+        assert!(text.len() <= 2370, "{}", text.len());
+        assert!(ids.iter().all(|id| text.contains(id)));
+        let first = text.lines().next().unwrap();
+        assert_eq!((first, first.len()), (FIRST_LINE, 163));
+    }
 
     /// J3: the model-facing text of `run_code` is the spec text, exactly.
     #[test]

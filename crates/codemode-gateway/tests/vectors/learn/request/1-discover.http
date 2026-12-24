@@ -8,4 +8,4 @@ Content-Length: 258
 MCP-Protocol-Version: 2026-07-28
 Mcp-Method: server/discover
 
-{"jsonrpc":"2.0","id":0,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"codemode-gateway","version":"0.4.0"},"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}
+{"jsonrpc":"2.0","id":0,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"codemode-gateway","version":"0.4.1"},"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}

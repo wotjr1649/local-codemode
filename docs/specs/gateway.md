@@ -18,6 +18,12 @@
 - No mode has a path that bypasses the Broker. H's Broker-direct tools use the same Broker decision function (§2) and per-request admission and budgets (§3) as G. No passthrough that bypasses the Broker is built, and any path added later also goes through the common Broker.
 - The product cannot enforce the deployment conditions. doctor warns within what it can verify and reports items it could not verify as `UNVERIFIED`. If the same server is registered directly with the Host, calls on that path have no Broker guarantee.
 - In G, if Host built-in Code Mode is on, Host code calls `run_code`, which is nesting. The Worker guarantees do not weaken, but it violates the deployment conditions, and its results are not used for G measurements or claims.
+- Codex (codex-cli 0.180.0) turns its code mode on by default: its model catalog gives its models `tool_mode`
+  `code_mode_only`, which wins over the feature flags `code_mode`, `code_mode_only` and `code_mode_host`. So `run_code`
+  in a default Codex session is nested in `exec`, and the JavaScript around it runs in Codex's code-mode host process
+  (`codex-code-mode-host`), outside the Worker. A catalog file set with `model_catalog_json` whose models all have
+  `tool_mode` `direct` turns it off; that file is static and Codex does not document `tool_mode`. The README tells users
+  this and the steps; the product changes no Host setting.
 - H creates no Worker, so Worker isolation ([native-gate](native-gate.md)) does not apply.
 
 **Mode selection.**
@@ -255,6 +261,15 @@ This section is the binding contract of the first M2 change as P4 amends it: the
     [§11.7](#117-ts-declarations). An unknown server and a denied pair give the same denial with no send; an unavailable
     server gives its own error code. It starts the named server's link on need ([§10.6](#106-synthetic-server-child-supervision-and-the-downstream-connection)) and reads that server's live listing; it neither reads nor updates the catalog, and with no live place within 10 s it returns the Gateway `isError` result `Busy`.
   - `run_code {code: string, input?: any, timeout_seconds?: integer 1–3600}`, described as "Runs JavaScript in an isolated Worker with no file, network or process access. Each call gets a fresh JavaScript runtime. Call allowed tools with await tools.call(server_id, tool_id, args); tools.search(query) and tools.describe(server_id, tool_id) discover them. All three return Promises; Promise.all, allSettled and race work. tools.wait(ms) resolves after ms and sends nothing: to poll, wait between status calls. A run ends only after every call and wait it started has finished. At most 8 calls run at once and may finish in any order: await writes one by one when order matters. The value of the last expression statement is returned as JSON; there is no top-level return. No other timers. The input argument is ignored. timeout_seconds: 1 to 3600, default 120. Limits: 64 KiB code, 128 calls, 1 MiB result.": [§11](#11-m2-second-change-run_code-relay-contract).
+- Server instructions (G only): the `initialize` result (2025-11-25) and the `server/discover` result (2026-07-28)
+  carry `instructions`, built at start from the registry snapshot and the mode with no read, start or send: the first
+  line
+  "local-codemode gateway to the MCP servers the user registered: search_tools and get_tool_definition find their tools, and JavaScript passed to run_code calls them."
+  and, when at least one effective server has an `allow` other than `[]` (the §10.5 decision allows `Server(id)`),
+  a line feed and "Registered servers (server_id): " followed by those server IDs in ID order, separated by ", ".
+  Nothing else goes in: no tool name, title, description or other text from a server, no catalog state, value, path or
+  Host name. With at most 64 IDs of at most 32 bytes the text is at most 2,370 ASCII characters, and no ID is left out.
+  It describes the running snapshot; a settings change shows from the next process (§12.2). H sends no instructions.
 - H lists one tool per tool that is allowed and in the `ready` catalog entries of the effective servers
   ([§12.7](#127-catalog-projection-and-metadata)), in server-ID order and each server's order, named
   `<server_id>__<tool_id>`, with title, description, inputSchema and outputSchema. A later H tools/list answers at once from
@@ -633,7 +648,7 @@ A cancel notification is never sent for an ID whose line was proved never handed
 - P4 changed the vectors that pinned a removed form or a changed rule (the client-name refusal, a whole-request discovery error for one failing server, the first-request start, relay version 1); the vectors README names them, and their new hashes need the owner's approval.
 ### 10.10 doctor
 
-`codemode-gateway doctor [--host claude-code|codex]` prints one JSON object and makes no downstream connection, starts no registered server and makes no network connection; it starts one bounded child, the core's own `doctor --json` (below), and exits 0 except for bad arguments (exit 2, §10.3). Members: `root_found` (the install directory resolved) and `root_error` (`null` or `InstallDir`); `settings_path` (the absolute path of the settings file used or, when there is none, that would be used; `null` when `root_error` is set); `settings_valid` (true for the defaults of a missing file), `settings_error` (`null` or the closed name of [§12.2](#122-settings-origin-and-format-selection)) and `settings_detail` (`null` or the reason, byte-equal to the text after `settings invalid: ` on the `serve` line); with no install directory the file is not read and these three settings members are `null` or false; `host` (the `--host` value or `null`); `mode` (the effective mode, or `null` when no valid settings resolved); the environment hint result (`hint`: `contradiction`, `match` or `UNVERIFIED`, §10.3) and `nested_code_mode` (true when the variable is `1` with effective mode G); whether a
+`codemode-gateway doctor [--host claude-code|codex]` prints one JSON object and makes no downstream connection, starts no registered server and makes no network connection; it starts one bounded child, the core's own `doctor --json` (below), and exits 0 except for bad arguments (exit 2, §10.3). Members: `root_found` (the install directory resolved) and `root_error` (`null` or `InstallDir`); `settings_path` (the absolute path of the settings file used or, when there is none, that would be used; `null` when `root_error` is set); `settings_valid` (true for the defaults of a missing file), `settings_error` (`null` or the closed name of [§12.2](#122-settings-origin-and-format-selection)) and `settings_detail` (`null` or the reason, byte-equal to the text after `settings invalid: ` on the `serve` line); with no install directory the file is not read and these three settings members are `null` or false; `host` (the `--host` value or `null`); `mode` (the effective mode, or `null` when no valid settings resolved); the environment hint result (`hint`: `contradiction`, `match` or `UNVERIFIED`, §10.3) and `nested_code_mode` (`"UNVERIFIED"` with `--host codex`, since doctor reads no Codex setting and Codex turns its code mode on by default, §1; otherwise true when the variable is `1` with effective mode G, else false); whether a
 kill-on-close Job can be created and configured (doctor assigns no process to it, so whether `serve` can join it is
 reported only through the records below); `servers` (the number of effective servers) and `servers_unresolved` (those with
 an unresolved reference), both `null` without valid settings; the core executable present at its
@@ -1176,7 +1191,8 @@ Downstream unknown states stay `outcome_unknown` without retry in every row.
   [native-gate §9](native-gate.md#9-implementation-and-preservation)). doctor starts that one bounded child (§10.10) and
   makes no downstream connection.
 - Nesting diagnosis ([§7](#7-m2-design-inputs) item 1): the start hint check warns on stderr for G with
-  `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1` and proceeds, and doctor reports the hint result and `nested_code_mode` ([§10.3](#103-start-mode-hints-and-host-identity), [§10.10](#1010-doctor)). A `run_code` call is never refused on a
+  `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1` and proceeds, and doctor reports the hint result and `nested_code_mode` ([§10.3](#103-start-mode-hints-and-host-identity), [§10.10](#1010-doctor)).
+  With `--host codex` it is `UNVERIFIED` (§10.10); a default Codex session is nested (§1). A `run_code` call is never refused on a
   per-request guess; runs in a session whose hint is not `match` are left out of G claims
   ([§1](#1-execution-modes)).
 

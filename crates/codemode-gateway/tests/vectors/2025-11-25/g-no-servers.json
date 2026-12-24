@@ -135,8 +135,9 @@
           },
           "serverInfo": {
             "name": "codemode-gateway",
-            "version": "0.4.0"
-          }
+            "version": "0.4.1"
+          },
+          "instructions": "local-codemode gateway to the MCP servers the user registered: search_tools and get_tool_definition find their tools, and JavaScript passed to run_code calls them."
         }
       },
       {

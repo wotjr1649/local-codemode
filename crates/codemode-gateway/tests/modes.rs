@@ -136,6 +136,40 @@ async fn capabilities_revisions_and_unrouted_methods() {
     m.close().await;
 }
 
+/// server-instructions S3: both revisions carry the same G instructions; H carries none.
+#[tokio::test]
+async fn instructions_are_g_only_and_equal_in_both_revisions() {
+    let start = |mode, rev| {
+        raw(
+            mode,
+            Host::Codex,
+            rev,
+            registration(&["echo"]),
+            never_started(Arc::default()),
+        )
+    };
+    let mut legacy = start(Mode::G, Rev::Legacy);
+    let init = legacy
+        .initialize(json!({"name": "codex-mcp-client", "version": "1"}))
+        .await;
+    legacy.close().await;
+    let text = init["result"]["instructions"].as_str().unwrap_or_default();
+    assert!(
+        text.ends_with("\nRegistered servers (server_id): synth"),
+        "{init}"
+    );
+    for (mode, want) in [(Mode::G, Some(text)), (Mode::H, None)] {
+        let mut modern = start(mode, Rev::Modern);
+        let meta = modern.meta();
+        let d = modern
+            .request_raw("server/discover", json!({"_meta": meta}))
+            .await;
+        assert!(d.get("result").is_some(), "{d}");
+        assert_eq!(d["result"]["instructions"].as_str(), want, "{mode:?}");
+        modern.close().await;
+    }
+}
+
 #[tokio::test]
 async fn identity_rows_for_both_hosts_and_revisions() {
     for (host, good, bad) in [

@@ -43,7 +43,7 @@ scalar preservation (2026-07-28 Host) are pinned with the 2026-07-28 synth.
 |---|---|---|---|---|---|
 | D01 | Lifecycle | `initialize` / `notifications/initialized`, `ping` | No `initialize`, `notifications/initialized` or `ping`; `server/discover` (`supportedVersions`), or a first request with inline metadata and no discovery | Host side: both lifecycles; supported revisions exactly `2026-07-28`, `2025-11-25` (R9). An inline request naming another revision is refused (`-32022`); an `initialize` proposing another revision (also `2026-07-28`) is answered with `2025-11-25`; `ping` in a 2026-07-28 session gets `-32601`. Synth side (every stdio link since P4): prefer 2026-07-28, fall back to 2025-11-25 or an older revision rmcp defines (2025-06-18, 2025-03-26, 2024-11-05; the downstream unit test `older_stdio_revisions_negotiate`, no vector); any other negotiated revision closes the link for the process, so after a refused background start every request gets `ServerUnavailable` (R6, p4-server-registry S7) | 25/initialize-third-revision, 25/initialize-proposes-2026, 25/g-discovery, 26/lifecycle-discover, 26/h-inline-legacy-synth, 26/h-negotiation-third-revision |
 | D02 | Request metadata, identity, logging | `_meta` optional; identity in `InitializeRequestParams.clientInfo` (required); `logging/setLevel` | `RequestMetaObject` required on every request: `io.modelcontextprotocol/protocolVersion`, `io.modelcontextprotocol/clientCapabilities`; optional `io.modelcontextprotocol/clientInfo`; optional `io.modelcontextprotocol/logLevel` replaces `logging/setLevel`, and without it a server must not send request log notifications; `ListToolsRequest.params` required | Since p4-server-registry S9 no client name is checked: another name, in `initialize` or in any 2026-07-28 request, is accepted, and an absent or malformed request `clientInfo` proceeds; only a 2025-11-25 `initialize` without a well-formed `clientInfo` is refused. Missing, `null` or malformed required metadata (also absent `params`) is refused. The Gateway advertises no logging; `logging/setLevel` gets `-32601`; log notifications from synth in a 2026-07-28 session are deliberate fault injections (`notify-during`, `notify-after`, the receive-cap case) | 25/initialize-identity-mismatch, 25/initialize-identity-missing, 26/lifecycle-discover, 26/h-scripted-replies #10 |
-| D03 | Server and result identity | `InitializeResult.serverInfo` (required); result `_meta` open | `DiscoverResult` has no `serverInfo`; optional `_meta["io.modelcontextprotocol/serverInfo"]` (`ResultMetaObject`) | Gateway identity in the location of the session's revision; result and block `_meta` from synth pass unchanged; the Gateway origin key in a downstream result is `ProtocolError` (R8) | 25/g-discovery, 26/lifecycle-discover, 26/h-scripted-replies #5, 25/h-modern-synth #7 |
+| D03 | Server and result identity | `InitializeResult.serverInfo` (required); result `_meta` open | `DiscoverResult` has no `serverInfo`; optional `_meta["io.modelcontextprotocol/serverInfo"]` (`ResultMetaObject`) | Gateway identity in the location of the session's revision, with `instructions` next to it in G; result and block `_meta` from synth pass unchanged; the Gateway origin key in a downstream result is `ProtocolError` (R8) | 25/g-discovery, 26/lifecycle-discover, 26/h-scripted-replies #5, 25/h-modern-synth #7 |
 | D04 | Capabilities | `tasks` in client and server capabilities, `Tool.execution`, `ClientCapabilities.roots.listChanged` and `notifications/roots/list_changed` | Core task members and `ToolExecution` removed (task extension in `extensions`); roots list-change capability and notification removed | Gateway advertises only `tools: {listChanged: false}` in G and `tools: {listChanged: true}` in H (R3; server-scale S6); declares no tasks, extensions or roots downstream and requests no roots feature; capabilities and annotations grant nothing (R4, R5) | 25/g-discovery, 26/lifecycle-discover |
 | D05 | Cache hints | No hint fields on list results | `CacheableResult` (`ListToolsResult`, `DiscoverResult`): required `ttlMs` (integer >= 0), `cacheScope` (`public`/`private`) | Host lists: `ttlMs: 0`, `cacheScope: "private"` for a 2026-07-28 Host, no hint fields for 2025-11-25 (R4); synth's positive hint (3,600 s, also `public` from a scripted peer) is ignored: every definition sends a new downstream tools/list; a search and an H list read the catalog that collection steps fill and refresh (server-scale S5), and a failed fetch is an error or a failed entry, never the earlier result (R7) | 25/g-discovery, 25/g-display-and-closed, 26/lifecycle-discover, 26/g-list-downstream-error, 26/h-empty-allow |
 | D06 | Result discriminator | No `resultType` | `Result.resultType` required (`"complete"`, `"input_required"`, extension values such as `"task"`) | `resultType: "complete"` on every result to a 2026-07-28 Host, absent for 2025-11-25; any complete reply that is not a complete tool result, or that cannot be decoded, is `UnsupportedFeature` / `response_received` (R8) | 26/h-inline-legacy-synth, 26/h-scripted-replies |
@@ -197,8 +197,8 @@ about it.
 Owner decisions of 2026-12-11 (vector review F1, F3, F5 and every recommendation of its section 5 table). These were
 values the spec left open; they are now fixed for these vectors.
 
-1. Gateway identity: `{"name": "codemode-gateway", "version": "0.4.0"}` (the package version; a version bump changes
-   every vector that carries an `initialize` or discover result); no `instructions`; for 2026-07-28 it sits in
+1. Gateway identity: `{"name": "codemode-gateway", "version": "0.4.1"}` (the package version; a version bump changes
+   every vector that carries an `initialize` or discover result); `instructions` in G only (gateway §10.4); for 2026-07-28 it sits in
    `_meta["io.modelcontextprotocol/serverInfo"]` of the discover result.
 2. Discover result: `supportedVersions` newest first, `["2026-07-28", "2025-11-25"]`; `ttlMs: 0`, `cacheScope: "private"`.
 3. The three G tool definitions: the descriptions and closed object input schemas of 25/g-discovery #1;
@@ -283,6 +283,14 @@ No open disagreement is recorded. These vectors were not run against the impleme
 
 ## 7. Approved vector hashes
 
+Approved by the owner on 2026-12-24 (UI), server-instructions, on the condition that each file without the new member
+equals the old one as parsed JSON: the new hashes in the table below of eight 2025-11-25 G vectors, whose expected
+initialize result gained `instructions` (spec S1) and nothing else:
+`g-discovery`, `g-display-and-closed`, `g-no-servers`, `g-run-code`, `g-run-code-legacy-synth`,
+`initialize-identity-mismatch`, `initialize-proposes-2026`, `initialize-third-revision`.
+The table also holds the new hashes of the version 0.4.1, approved the same day: in it each vector differs only in the
+version string.
+
 Approved by the owner on 2026-12-23 (chat), long-parallel-runs: the new hashes of every vector it changed, here and in
 the next paragraph, and of the vectors where only the version became 0.4.0. The three
 vectors that carry the G tool list get the new `run_code` description and the optional `timeout_seconds` member of its
@@ -350,19 +358,19 @@ SHA-256 of each file's exact bytes (the folder is stored with `-text` in `.gitat
 
 | Vector | SHA-256 |
 |---|---|
-| `2025-11-25/g-discovery.json` | `6bf5ce9a817b762885644f49b5fd3b54bc6bed76a420da5a3e3a1751c1ff8ba2` |
-| `2025-11-25/g-display-and-closed.json` | `68a8bd0a03667f61ef6d29a4db3ad5c997d01c5519f720dfad57cbbb0db0a9de` |
-| `2025-11-25/g-no-servers.json` | `dfb46b2d180589392dd5f6a81c300787143a90bf9c4f9807cbcf087ef0f0b77c` |
-| `2025-11-25/g-run-code-legacy-synth.json` | `b02f000585abbe3fcc17406c451e580dabc65b9f4ac869a25f95da768397d511` |
-| `2025-11-25/g-run-code.json` | `995e8074009d409ab4dbf4f20fcf642c4d51114b7a5b2c544ced3a706af1573e` |
-| `2025-11-25/h-deadline-and-list-changed.json` | `ad40f7f555870479e9b63a0785f00b67df826b5a043b3c37149a9789523ce8fc` |
-| `2025-11-25/h-legacy-synth.json` | `1b557ffa202c295b13f045210da38e668fb5f9b733eebc13804e890ef5686fd5` |
-| `2025-11-25/h-modern-synth.json` | `bdcdc9b66d66c9fc6bdf24bf10047e2bba07285e9ba66e77828666d45b839d96` |
-| `2025-11-25/h-unexpressible-and-null.json` | `0b4c63a6711224b2ec876f9d1857c8a9133756ef30f210b6aabe8f65050fb7e5` |
-| `2025-11-25/initialize-identity-mismatch.json` | `a145cb6793a80a195ef4df321594411397a4235f4dd7273ee3bdcfac6d266cf6` |
+| `2025-11-25/g-discovery.json` | `034ca089a5a85b5e2fafbd2542742296da36d1434b415937a568ba6078b72492` |
+| `2025-11-25/g-display-and-closed.json` | `7b20bdbae083384ffbb71b73dd21eb5aaf6546ab3c5b50b39572919368d420cb` |
+| `2025-11-25/g-no-servers.json` | `4077f8b058491c19b3948c4bae1daa0f3a85016beaccc51f4af152d623fa17c4` |
+| `2025-11-25/g-run-code-legacy-synth.json` | `8a0458bbba563442320fc8716e339b149aad9bb820f27481edef851437f9299f` |
+| `2025-11-25/g-run-code.json` | `c6a77439a996643b56485dd6264021335af8512298f496a36b0f5ad49fef2b58` |
+| `2025-11-25/h-deadline-and-list-changed.json` | `6f7b82cd4882a8b1b57f22ef8f7c4b1e564704dcf8e92e0ea103decf2d8a7054` |
+| `2025-11-25/h-legacy-synth.json` | `5080c46de46cc3578efcad8e38cff129f7f361f914627bca13799a7fd6f8d21c` |
+| `2025-11-25/h-modern-synth.json` | `64dfecfb6d07224a425a35b80f3d7413c9e3912b13865b5d49810caf9b0ae493` |
+| `2025-11-25/h-unexpressible-and-null.json` | `5d09d78bfb118b3023a81c00b200a30b1e55ec0b3ccae988b4ee249c6b6731db` |
+| `2025-11-25/initialize-identity-mismatch.json` | `bd03b9392805c24f52c29a9ff29a64bda8fc7e8509f2a27ce75f9312a1aa8747` |
 | `2025-11-25/initialize-identity-missing.json` | `0c917b86e1dc35cf5162905e286751f506c5792c1f8606ecfb5d9f4097bb95be` |
-| `2025-11-25/initialize-proposes-2026.json` | `d13166c63ad615347a291431a5fca0da7c0c650c16bf24431ff7fbc76e7a08cc` |
-| `2025-11-25/initialize-third-revision.json` | `447189177ddae2972200a65748fce624ab43f3dcdcf885ddbba8c0ea79af5e9d` |
+| `2025-11-25/initialize-proposes-2026.json` | `ed700c127101979b1639e2d1418f26731eb2bed057882e456f32b420c208ea37` |
+| `2025-11-25/initialize-third-revision.json` | `6894cead12bbb98efab85acf1b77cdd2ba9f16bcaa7faa406926a2d39c0508c2` |
 | `2026-07-28/g-list-downstream-error.json` | `771feb83b7b1fc7bc42313a16c9f4f9e90fab9b224514fbd7708962fb7e69b5e` |
 | `2026-07-28/g-run-code-legacy-synth.json` | `3ce8d59fbbdb63539d8cb278a01ffb74d546d87d318b03193d57a71195386aba` |
 | `2026-07-28/g-run-code.json` | `22a4c65998a155f1911b2c259a43a2155ad86c8910b2ceaa34f00719f96f11e6` |
@@ -375,4 +383,4 @@ SHA-256 of each file's exact bytes (the folder is stored with `-text` in `.gitat
 | `2026-07-28/h-modern-synth.json` | `a8b5b6f0a57a9adab1fe24761ffefb4e339426e993965bcff653d856dfc4025e` |
 | `2026-07-28/h-negotiation-third-revision.json` | `e58a4692abb81603eba9da8078ea7383417f3fe5b710f7f4364e1432b893b09e` |
 | `2026-07-28/h-scripted-replies.json` | `65de4fbc6cecfcacd3ce1f755ac5f0142199baf2b7cd283e99d396a7459c7cfc` |
-| `2026-07-28/lifecycle-discover.json` | `896029f8c11b00f8899b134312adaf3860723745a40a56c124e23bf10560a755` |
+| `2026-07-28/lifecycle-discover.json` | `c983df19228c216ee66394c42a01bf015be4d21d2fc1b57dd592992cfc0170dc` |

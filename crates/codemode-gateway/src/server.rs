@@ -851,12 +851,16 @@ impl ServerHandler for Gateway {
         tools.list_changed = Some(self.0.principal.mode == Mode::H);
         let mut capabilities = ServerCapabilities::default();
         capabilities.tools = Some(tools);
-        ServerConfig::new(capabilities)
+        let config = ServerConfig::new(capabilities)
             .with_server_info(Implementation::new(
                 "codemode-gateway",
                 env!("CARGO_PKG_VERSION"),
             ))
-            .with_protocol_version(ProtocolVersion::V_2025_11_25)
+            .with_protocol_version(ProtocolVersion::V_2025_11_25);
+        match tools::instructions(&self.0.registration, &self.0.principal) {
+            Some(text) => config.with_instructions(text),
+            None => config,
+        }
     }
 
     fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
