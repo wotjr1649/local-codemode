@@ -43,3 +43,7 @@ windows-sys = { version = "0.101.0", features = [
 
 [workspace.lints.rust]
 unsafe_code = "deny"
+
+# One codegen unit per crate: with more, ThinLTO can keep another copy of a symbol two units share on each build (C-05).
+[profile.release]
+codegen-units = 1
