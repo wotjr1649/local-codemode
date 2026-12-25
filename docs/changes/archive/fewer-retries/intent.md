@@ -24,7 +24,7 @@ Codex lost 48 of 66 requests (about 431k of 563k tokens), Claude Code 7 of 25 (a
 
 ## Affected users and systems
 
-Mode G in both Hosts: `crates/codemode-gateway/src/tools.rs` (the description and `search`), its tests and golden vectors, [gateway](../../specs/gateway.md) §10.4 and §11.6, [conformance](../../specs/conformance.md) §10 (the P5-10 row and the reuse sentence after the S11 rule), [decisions](../../specs/decisions.md) (a new row). Unchanged: the core, the Worker, the IPC, [run-code](../../specs/run-code.md) §3, the instructions, mode H, the plugins and the README (the release change adds its upgrade line).
+Mode G in both Hosts: `crates/codemode-gateway/src/tools.rs` (the description and `search`), its tests and golden vectors, [gateway](../../../specs/gateway.md) §10.4 and §11.6, [conformance](../../../specs/conformance.md) §10 (the P5-10 row and the reuse sentence after the S11 rule), [decisions](../../../specs/decisions.md) (a new row). Unchanged: the core, the Worker, the IPC, [run-code](../../../specs/run-code.md) §3, the instructions, mode H, the plugins and the README (the release change adds its upgrade line).
 
 ## Constraints
 
