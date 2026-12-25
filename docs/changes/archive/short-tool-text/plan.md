@@ -82,7 +82,7 @@ The release's Host smoke in both Hosts, with these additions:
 
 ## Release evidence
 
-This change touches the Gateway, its tests and vectors, and the Codex manifest; it touches no source of `codemode.exe` or `codemode-worker.exe` and not the root `Cargo.lock`. The judgement on the owner-run B-05 steps and the release evidence of the whole version belong to the release change. What this change adds to them: the relay rows of [conformance §10](../../specs/conformance.md#10-release-run-on-the-release-bytes) run the ignored tests of `tests/native_g.rs` on the release bytes, which step 4 updates, so those rows are the first end-to-end run of the new result forms; the Host smoke additions below; the plugin bytes change, while the open `PATH` note of workspace §1 (D-27) is untouched (the command stays). The new vector hashes need the owner's approval; the version number is the release change's.
+This change touches the Gateway, its tests and vectors, and the Codex manifest; it touches no source of `codemode.exe` or `codemode-worker.exe` and not the root `Cargo.lock`. The judgement on the owner-run B-05 steps and the release evidence of the whole version belong to the release change. What this change adds to them: the relay rows of [conformance §10](../../../specs/conformance.md#10-release-run-on-the-release-bytes) run the ignored tests of `tests/native_g.rs` on the release bytes, which step 4 updates, so those rows are the first end-to-end run of the new result forms; the Host smoke additions below; the plugin bytes change, while the open `PATH` note of workspace §1 (D-27) is untouched (the command stays). The new vector hashes need the owner's approval; the version number is the release change's.
 
 ## CI
 

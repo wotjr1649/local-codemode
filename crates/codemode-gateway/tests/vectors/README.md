@@ -289,7 +289,7 @@ Approved by the owner on 2026-12-25, version 0.6.0: in each vector that carries 
 differs, here and in the `learn/` and `session/` sets. The table below holds the new hashes.
 
 Approved by the owner on 2026-12-25, short-tool-text: the new hashes in the table below of eleven vectors
-(`docs/changes/short-tool-text`, spec S1, S3 to S6, S10 and S11). The three `initialize-*` vectors (identity mismatch,
+(`docs/changes/archive/short-tool-text`, spec S1, S3 to S6, S10 and S11). The three `initialize-*` vectors (identity mismatch,
 proposes 2026, third revision) differ only in the instructions. The four `g-run-code` vectors expect the new result
 forms and drop their two Host discovery steps. `g-discovery`, `g-display-and-closed`, `g-no-servers` and
 `2026-07-28/g-list-downstream-error` list `run_code` alone and make their discovery steps in code.

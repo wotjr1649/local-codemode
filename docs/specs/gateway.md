@@ -1178,7 +1178,9 @@ default 120 (T below); the Gateway and the core each refuse anything else.
   model. A Gateway result with no `run` object keeps the fixed message alone. `structuredContent` =
   `{"codemode": {"error": <code>, "message": <codemode.message>, "run": run}}`; `_meta` = the origin key. The code is `error.code` when present, else
   `Timeout` for `timed_out` and `Cancelled` for `cancelled`. No output is shown on failure
-  ([ipc-protocol §4](ipc-protocol.md#4-message-bodies-and-correlation)).
+  ([ipc-protocol §4](ipc-protocol.md#4-message-bodies-and-correlation)). Claude Code 2.1.358 gives the model only the text
+  block of an `isError` result, so the `run` object, `tool_sends` included, does not reach the model there; Codex sends
+  `structuredContent`.
 - Gateway-owned limit detail: a Gateway result with `ResourceLimitExceeded` carries `codemode.limit` =
   `{kind, observed}` with exactly those two fields, `kind` from the Gateway rows of §11.4 and `observed` a JSON integer
   `0..2^53-1`. It is the Gateway's field, separate from the core's `run.error`, which it never sets or overwrites. It
