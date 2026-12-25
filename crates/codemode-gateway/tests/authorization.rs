@@ -1,7 +1,7 @@
 //! N-10. Closed synthetic inputs. No live account, core or Worker. Every start reads a version 3 file that registers
 //! synth by the absolute path of this layout's copy (p4-server-registry S13), as a `--host codex` start.
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -4331,6 +4331,48 @@ impl Drop for HostStdio {
     }
 }
 
+/// The new entries of the record directory `dir` (those not in `before`) as file name and text, for the caller's
+/// secret search. Records are the entries whose name `record::parse_file_name` knows: at least one, each a complete
+/// valid record. Any other new entry is only the temporary file of a write the Gateway reported failed on `stderr`: a
+/// writer still writing at the process exit leaves it (gateway.md §10.6, §10.11). A silent loss still fails.
+fn fresh_entries(
+    dir: &Path,
+    before: &std::collections::BTreeSet<std::ffi::OsString>,
+    stderr: &str,
+    label: &str,
+) -> Vec<(String, String)> {
+    let fresh: Vec<(String, PathBuf)> = fs::read_dir(dir)
+        .expect("the record directory exists")
+        .filter_map(Result::ok)
+        .filter(|e| !before.contains(&e.file_name()))
+        .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
+        .collect();
+    let mut records = 0;
+    for (name, path) in &fresh {
+        if codemode_gateway::record::parse_file_name(name).is_some() {
+            records += 1;
+            assert!(
+                read_record(path).is_some(),
+                "{label}: the produced record {name} is a complete valid file"
+            );
+        } else {
+            assert!(
+                name.ends_with(".tmp")
+                    && stderr.contains(codemode_gateway::record::WRITE_FAILED_LINE),
+                "{label}: the new entry {name} is the temporary file of a write reported failed"
+            );
+        }
+    }
+    assert!(records > 0, "{label}: the session produced a record");
+    fresh
+        .into_iter()
+        .map(|(name, path)| {
+            let text = String::from_utf8_lossy(&fs::read(&path).unwrap()).into_owned();
+            (name, text)
+        })
+        .collect()
+}
+
 /// N10-12 against the actual executable, finite. Per Host revision and Host read timing (prompt, or
 /// delayed: the Host's reader acknowledges that it stopped at a line boundary before any request is written, and is
 /// released only after every request was written): the permitted echo succeeds at the Host, a denied tool and a case
@@ -4464,22 +4506,10 @@ fn evidence_limits_stdio() {
             "{label}: no marker or policy word on stderr"
         );
         let dir = codemode_gateway::record::records_dir(&t.0.root);
-        let fresh: Vec<PathBuf> = fs::read_dir(&dir)
-            .expect("the record directory exists")
-            .filter_map(Result::ok)
-            .filter(|e| !before.contains(&e.file_name()))
-            .map(|e| e.path())
-            .collect();
-        assert!(!fresh.is_empty(), "{label}: the session produced a record");
-        for path in &fresh {
-            assert!(
-                path.extension().is_some_and(|e| e == "json") && read_record(path).is_some(),
-                "{label}: a produced record is a complete valid file"
-            );
-            let text = String::from_utf8_lossy(&fs::read(path).unwrap()).into_owned();
+        for (name, text) in fresh_entries(&dir, &before, &stderr, &label) {
             assert!(
                 !carries(&text, &PRIVATE) && !text.contains(SHOWN),
-                "{label}: a produced record carries no payload, policy or target word"
+                "{label}: the new entry {name} carries no payload, policy or target word"
             );
         }
         let doctor = t.doctor_json();
@@ -4565,17 +4595,12 @@ fn secrets_stay_out_of_every_output() {
         "stderr carries no canary"
     );
     let dir = codemode_gateway::record::records_dir(&t.0.root);
-    let fresh: Vec<PathBuf> = fs::read_dir(&dir)
-        .expect("the record directory exists")
-        .filter_map(Result::ok)
-        .filter(|e| !before.contains(&e.file_name()))
-        .map(|e| e.path())
-        .collect();
-    assert!(!fresh.is_empty(), "the session produced a record");
-    for path in &fresh {
-        assert!(read_record(path).is_some(), "a produced record is valid");
-        let text = String::from_utf8_lossy(&fs::read(path).unwrap()).into_owned();
-        assert!(!text.contains(CANARY), "a record carries no canary");
+    let err = String::from_utf8_lossy(&stderr);
+    for (name, text) in fresh_entries(&dir, &before, &err, "secrets") {
+        assert!(
+            !text.contains(CANARY),
+            "the new entry {name} carries no canary"
+        );
     }
     let mut doctor = t.command("doctor");
     doctor.env(CANARY_VAR, CANARY);
