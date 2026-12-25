@@ -152,7 +152,8 @@ function Offered([string]$json) {
 function Offered-Differences($offered) {
     $want = @{
         # next-measurement S6: in G run_code is the Gateway's only function, in the request itself and in no deferred namespace.
-        tools = if ($Arm -eq 'Native') { 'functions.exec', 'functions.wait' } else { @($resourceTools | ForEach-Object { "functions.$_" }) + 'tool_search' + @(if (Via-Gateway) { 'mcp__codemode.run_code' }) }
+        # tool_search as the model-free check recorded it for v0.6.1 (plan item 8): offered in O, not in G.
+        tools = if ($Arm -eq 'Native') { 'functions.exec', 'functions.wait' } else { @($resourceTools | ForEach-Object { "functions.$_" }) + @(if ($Arm -eq 'O') { 'tool_search' }) + @(if (Via-Gateway) { 'mcp__codemode.run_code' }) }
         nested = if ($Arm -eq 'Native') { $resourceTools }
         namespaces = if (-not (Via-Gateway)) { Servers | ForEach-Object { "mcp__$_" } }
     }
@@ -194,7 +195,7 @@ function Arm-Offers([string]$name) {
     if ($name -cin $resourceTools) { return $true }
     if ($Arm -eq 'Native') { return $name -cin 'exec', 'wait' }
     $m = [regex]::Match($name, '^mcp__(s[0-9]+|codemode)_*(.+)$')
-    $name -ceq 'tool_search' -or ($m.Success -and (Allowed-Mcp $m.Groups[1].Value $m.Groups[2].Value))
+    ($Arm -eq 'O' -and $name -ceq 'tool_search') -or ($m.Success -and (Allowed-Mcp $m.Groups[1].Value $m.Groups[2].Value))
 }
 
 # The name as the Host shows it, in its items and its refusals.
@@ -203,7 +204,7 @@ function Call-Name($call) { if ("$($call.namespace)" -cin '', 'functions') { "$(
 # S11's audit of one call of the rollout: nothing when the arm offers it, 'refused' for an attempt the Host refused for
 # having no such tool, which reaches nothing, else the deviation.
 function Audit-Call($call, $outputs) {
-    if ($call.type -eq 'tool_search_call') { if ($Arm -ne 'Native') { return } else { return 'tool tool_search' } }
+    if ($call.type -eq 'tool_search_call') { if ($Arm -eq 'O') { return } else { return 'tool tool_search' } }
     if ($call.type -notin 'function_call', 'custom_tool_call') { return "rollout $($call.type)" }
     $name = Call-Name $call
     $refusal = if ($call.type -eq 'custom_tool_call') { "unsupported custom tool call: $name" } else { "unsupported call: $name" }
@@ -580,14 +581,16 @@ switch ($Mode) {
         $s = @(1..8 | ForEach-Object { "mcp__s$_" })
         $judge = { param($arm, $json) $script:Arm = $arm; @(Offered-Differences (Offered $json)).Count }
         Check 'O as S11' (& $judge 'O' (& $render $resourceTools @() $s -search)) 0
-        Check 'G as S11' (& $judge 'G' (& $render $resourceTools @() @() -search -gateway 'run_code')) 0
-        Check 'G with a deferred codemode namespace' (& $judge 'G' (& $render $resourceTools @() 'mcp__codemode' -search -gateway 'run_code')) 1
-        Check 'G with run_code deferred' (& $judge 'G' (& $render $resourceTools @() 'mcp__codemode' -search)) 2
-        Check 'G with another Gateway tool listed' (& $judge 'G' (& $render $resourceTools @() @() -search -gateway 'run_code', 'search_tools')) 1
+        Check 'G as S11' (& $judge 'G' (& $render $resourceTools @() @() -gateway 'run_code')) 0
+        # Also an attempt: only one the Host refused is no deviation.
+        Check 'G with tool_search is refused' "$(& $judge 'G' (& $render $resourceTools @() @() -search -gateway 'run_code')) $(Arm-Offers 'tool_search') $(Audit-Call @{ type = 'tool_search_call'; call_id = 's' } @{}) $(Audit-Call @{ type = 'function_call'; name = 'tool_search'; call_id = 's' } @{ s = 'unsupported call: tool_search' })" '1 False tool tool_search refused'
+        Check 'G with a deferred codemode namespace' (& $judge 'G' (& $render $resourceTools @() 'mcp__codemode' -gateway 'run_code')) 1
+        Check 'G with run_code deferred' (& $judge 'G' (& $render $resourceTools @() 'mcp__codemode')) 2
+        Check 'G with another Gateway tool listed' (& $judge 'G' (& $render $resourceTools @() @() -gateway 'run_code', 'search_tools')) 1
         Check 'Native as S11' (& $judge 'Native' (& $render 'exec', 'wait' $resourceTools $s)) 0
         Check 'O with exec' (& $judge 'O' (& $render ($resourceTools + 'exec') @() $s -search)) 1
         Check 'O without tool search' (& $judge 'O' (& $render $resourceTools @() $s)) 1
-        Check 'G with a synthetic server' (& $judge 'G' (& $render $resourceTools @() 'mcp__s1' -search -gateway 'run_code')) 1
+        Check 'G with a synthetic server' (& $judge 'G' (& $render $resourceTools @() 'mcp__s1' -gateway 'run_code')) 1
         Check 'O with a server missing' (& $judge 'O' (& $render $resourceTools @() $s[0..6] -search)) 1
         Check 'Native with a nested shell' (& $judge 'Native' (& $render 'exec', 'wait' ($resourceTools + 'exec_command') $s)) 1
         $line = 'local-codemode gateway: search_tools finds the tools; run_code calls them.'
@@ -686,14 +689,15 @@ switch ($Mode) {
             Check 'another effort' $lower.status 'invalid'
             $short = & $variant 'codex-batch-o-t3' { param($lines) $lines -replace 'input_tokens\\":900', 'input_tokens\":901' }
             Check 'usage that disagrees' $short.status 'invalid'
-            $gEvents = { param($lines) @($lines | Where-Object { $_ -notmatch 'mcp_tool_call' })
+            # The O fixture's tool_search is not G's.
+            $gEvents = { param($lines) @($lines | Where-Object { $_ -notmatch 'mcp_tool_call|tool_search' })
                 & $item @{ id = 'g'; type = 'mcp_tool_call'; server = 'codemode'; tool = 'run_code'; status = 'completed' } }
-            $gRollout = { param($lines) @($lines | Where-Object { $_ -notmatch 'function_call' })
+            $gRollout = { param($lines) @($lines | Where-Object { $_ -notmatch 'function_call|tool_search' })
                 & $record 'response_item' @{ type = 'function_call'; namespace = 'mcp__codemode'; name = 'run_code'; call_id = 'g'; arguments = '{}' } }
             $gRun = & $variant 'codex-batch-o-t3' $gEvents $gRollout 'G'
             Check 'G T3 through run_code' "$($gRun.success) $($gRun.deviations.Count)" 'True 0'
             # A result of code can hold an empty key: its event still completes the call.
-            $keyed = & $variant 'codex-batch-o-t3' { param($lines) @($lines | Where-Object { $_ -notmatch 'mcp_tool_call' })
+            $keyed = & $variant 'codex-batch-o-t3' { param($lines) @($lines | Where-Object { $_ -notmatch 'mcp_tool_call|tool_search' })
                 & $item @{ id = 'g'; type = 'mcp_tool_call'; server = 'codemode'; tool = 'run_code'; status = 'completed'; result = @{ structured_content = @{ '' = 1 } } } } $gRollout 'G'
             Check 'an empty key in a code result' "$($keyed.success) $($keyed.toolCalls.'mcp__codemode__run_code')" 'True 1'
             $asO = & $variant 'codex-batch-o-t3' $gEvents $gRollout
