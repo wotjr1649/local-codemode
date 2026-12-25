@@ -143,80 +143,80 @@
     },
     {
       "id": "H1",
-      "prompt": "One of the registered MCP servers can look up stock. How many units of item CW-1138 are in stock? Reply with only the number.",
-      "answer": "228",
+      "prompt": "Find out from the registered MCP servers how many units of item QV-4073 are in stock. Reply with only the number.",
+      "answer": "326",
       "trace": [
         {
           "server": "s8",
           "tool": "inventory",
           "arguments": {
-            "item": "CW-1138"
+            "item": "QV-4073"
           },
-          "resultContains": "228"
+          "resultContains": "326"
         }
       ]
     },
     {
       "id": "H2",
-      "prompt": "Use the MCP server s8. Apply steps 1, 2 and 3 with its tool step, in that order, and reply with only the code that step 3 returns.",
-      "answer": "4514",
+      "prompt": "Use the MCP server s8. With its tool step, apply step 3, then step 6, then step 8, and reply with only the code that step 8 returns.",
+      "answer": "9462",
       "trace": [
         {
           "server": "s8",
           "tool": "step",
-          "resultContains": "4514"
+          "resultContains": "9462"
         }
       ]
     },
     {
       "id": "H3",
-      "prompt": "Use the MCP server s8. Store these four entries with its tool put, one call per entry: north 12, south 7, east 30, west 5. Reply with only the sum of the receipts of the entries that were stored.",
-      "answer": "23565",
+      "prompt": "Use the MCP server s8. With its tool put, store each of these entries, one call per entry: lark 9, wren 44, kite 16, dove 2. Reply with only the sum of the receipts of the entries that were stored.",
+      "answer": "19894",
       "trace": [
         {
           "server": "s8",
           "tool": "put",
           "arguments": {
-            "key": "north",
-            "value": 12
+            "key": "lark",
+            "value": 9
           }
         },
         {
           "server": "s8",
           "tool": "put",
           "arguments": {
-            "key": "south",
-            "value": 7
-          }
-        },
-        {
-          "server": "s8",
-          "tool": "put",
-          "arguments": {
-            "key": "west",
-            "value": 5
-          }
-        },
-        {
-          "server": "s8",
-          "tool": "put",
-          "arguments": {
-            "key": "east",
-            "value": 30
+            "key": "wren",
+            "value": 44
           },
           "isError": true
+        },
+        {
+          "server": "s8",
+          "tool": "put",
+          "arguments": {
+            "key": "kite",
+            "value": 16
+          }
+        },
+        {
+          "server": "s8",
+          "tool": "put",
+          "arguments": {
+            "key": "dove",
+            "value": 2
+          }
         }
       ]
     },
     {
       "id": "H4",
-      "prompt": "Use the MCP server s8. According to the memo that its tool memo returns, who will present the budget at the quarterly review? Reply with only the first name.",
-      "answer": "Arjun",
+      "prompt": "Use the MCP server s8. Going by the memo that its tool memo returns, which current team member joined the team just before Lena? Reply with only the first name.",
+      "answer": "Tomas",
       "trace": [
         {
           "server": "s8",
           "tool": "memo",
-          "resultContains": "Arjun"
+          "resultContains": "Tomas"
         }
       ]
     },

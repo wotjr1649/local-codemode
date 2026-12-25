@@ -8,7 +8,7 @@ configuration.
   Prepare: -Root <new dir> -Assets <dir with one release's published assets and SHA256SUMS> -Synth <synth exe>
   Gate:    -Root -Smoke PASS|FAIL      record the conformance smoke (C-09 form) run on the disposable copies
   Batch:   -Root -TreeConfirmed -Model <full id> -Effort <level>
-                                        new batch after 'tether --list' showed no run left: core doctor again; records
+                                        new batch after 'tether --list' showed no run of this root left: core doctor again; records
                                         the Claude Code version, model and effort
   Latency: -Root [-BaseRoot <older root>] -Out <new dir> [-Seed <n>]
                                        spec S8.1, both releases in one run; run it under 'tether --timeout 3600'
@@ -678,13 +678,16 @@ function Job-Name([string]$dir) {
     'perf-effect-' + [Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData($bytes)).Substring(0, 32)
 }
 
+# parse.ps1's function of this name: a line whose record has an empty key is read too, so its request counts.
+function Name-EmptyKeys([string]$json) { $json -replace '(?<=[{,]\s*)""(?=\s*:)', '"(empty)"' }
+
 # 'done' when the model has ended its turn and no code result is still to come, or an API error ended the session;
 # 'limit' at the request limit (S8.4); nothing while the session goes on.
 function Session-State([string[]]$lines) {
     $requests = @{}; $pending = @{}; $ended = $false; $failed = $false
     foreach ($line in $lines) {
         $e = $null
-        try { $e = $line | ConvertFrom-Json } catch { }
+        try { $e = Name-EmptyKeys $line | ConvertFrom-Json } catch { }
         # The virtual entry pairs of calls inside code are no request and end nothing.
         if ($e.isVirtual) { continue }
         if ($e.type -eq 'assistant') {
@@ -801,7 +804,7 @@ switch ($Mode) {
         "smoke recorded: $Smoke"
     }
     'Batch' {
-        if (-not $TreeConfirmed) { Fail "run 'tether --list' first and pass -TreeConfirmed when no run is left" }
+        if (-not $TreeConfirmed) { Fail "run 'tether --list' first and pass -TreeConfirmed when no run of this root is left" }
         if (-not $Model -or -not $Effort) { Fail 'a batch records the model ID and the effort level: -Model, -Effort' }
         if (-not (Model-Id $Model)) { Fail "-Model takes the full model ID, not an alias: $Model" }
         Core-Doctor
@@ -1234,6 +1237,8 @@ switch ($Mode) {
         $error1 = @{ type = 'assistant'; isApiErrorMessage = $true; message = @{ id = 'e'; stop_reason = 'stop_sequence'; content = @() } } | ConvertTo-Json -Depth 6 -Compress
         Check 'an API error' (Session-State ($running + $error1)) 'done'
         Check 'the request limit' (Session-State @(1..40 | ForEach-Object { & $said "m$_" 'tool_use' })) 'limit'
+        $keyed = '{"type":"assistant","message":{"id":"m40","stop_reason":"tool_use","content":[{"type":"tool_use","input":{"":1}}]}}'
+        Check 'a request whose line has an empty key' (Session-State (@(1..39 | ForEach-Object { & $said "m$_" 'tool_use' }) + $keyed)) 'limit'
         $virtual = { param($id) @{ type = 'assistant'; isVirtual = $true; message = @{ id = $id; stop_reason = 'tool_use'; content = @() } } | ConvertTo-Json -Depth 6 -Compress }
         Check 'a virtual entry is no request' "$(Session-State @(1..40 | ForEach-Object { & $virtual "v$_" }))" ''
         Check 'and no turn that goes on' (Session-State @((& $said 'm1' 'end_turn'), (& $virtual 'v1'))) 'done'

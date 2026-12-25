@@ -5,7 +5,7 @@ run.ps1 -Mode Order the run order (a Codex root of its own, a seed of its own); 
 parse.ps1 -Summary computes S9 over the rows written here.
 
   Catalog: -Root -CodexHome <signed-in home> -Model <id> -Effort <level> -TreeConfirmed
-                        new batch after 'tether --list' showed no run left: saves the account's model list and the arm
+                        new batch after 'tether --list' showed no run of this root left: saves the account's model list and the arm
                         catalogs, core doctor. BLOCKED when the list differs from an earlier batch's in the root.
                         -Bundled takes the built-in list without a sign-in; no run accepts it.
   Check:   -Root        the pre-run check of the three arms, with no model call
@@ -53,7 +53,7 @@ function Source-Of([string]$file, [string[]]$names) {
 }
 foreach ($text in @(Source-Of 'run.ps1' 'Fail', 'Test-Under', 'Servers', 'Synth-Path', 'Gateway-Path', 'Code-Mode', 'Via-Gateway', 'Now', 'Save', 'Load', 'Hash',
             'Core-Doctor', 'Use-Accounting', 'Assert-Prepared', 'Arm-Files', 'Quote', 'Job-Name', 'Start-JobSampler', 'Stop-Sampler', 'Stop-Batch', 'New-RunDir') +
-        @(Source-Of 'parse.ps1' 'Normalize', 'Is-Code', 'New-Call', 'Text-Of', 'Direct-Ok', 'Trace-Ok', 'Sum-Of', 'Max-Of')) { . ([scriptblock]::Create($text)) }
+        @(Source-Of 'parse.ps1' 'Normalize', 'Is-Code', 'New-Call', 'Text-Of', 'Direct-Ok', 'Trace-Ok', 'Sum-Of', 'Max-Of', 'Name-EmptyKeys')) { . ([scriptblock]::Create($text)) }
 
 # gateway §6: Codex's code-mode host is a group of its own.
 function Group-Of([int]$processId, [string]$image, [int]$wrapperPid) {
@@ -222,7 +222,7 @@ function Row-Of([string]$dir) {
     $answer = ''; $completed = $null; $failed = $false; $rerouted = $false; $first = $null; $end = $null; $warnings = 0; $attempts = @{}
     foreach ($raw in Get-Content (Join-Path $dir 'events.jsonl')) {
         $record = $raw | ConvertFrom-Json
-        $message = try { $record.line | ConvertFrom-Json -Depth 100 } catch { $null }
+        $message = try { Name-EmptyKeys $record.line | ConvertFrom-Json -Depth 100 } catch { $null }
         if (-not $message) { continue }
         $ts = [datetime]$record.t
         if ($message.type -eq 'thread.started') { $first = $ts }
@@ -350,7 +350,7 @@ function Result-Marker([string]$order, [int]$at) { Join-Path $Root "codex\done-$
 
 function Start-Catalog {
     if (-not $Root -or -not $CodexHome -or -not $Model -or -not $Effort) { Fail 'Catalog needs -Root, -CodexHome, -Model and -Effort' }
-    if (-not $TreeConfirmed) { Fail "run 'tether --list' first and pass -TreeConfirmed when no run is left" }
+    if (-not $TreeConfirmed) { Fail "run 'tether --list' first and pass -TreeConfirmed when no run of this root is left" }
     $null = Assert-Prepared
     $batchFile = Join-Path $Root 'batch.json'
     $previous = if (Test-Path $batchFile) { Load $batchFile }
@@ -692,6 +692,10 @@ switch ($Mode) {
                 & $record 'response_item' @{ type = 'function_call'; namespace = 'mcp__codemode'; name = 'run_code'; call_id = 'g'; arguments = '{}' } }
             $gRun = & $variant 'codex-batch-o-t3' $gEvents $gRollout 'G'
             Check 'G T3 through run_code' "$($gRun.success) $($gRun.deviations.Count)" 'True 0'
+            # A result of code can hold an empty key: its event still completes the call.
+            $keyed = & $variant 'codex-batch-o-t3' { param($lines) @($lines | Where-Object { $_ -notmatch 'mcp_tool_call' })
+                & $item @{ id = 'g'; type = 'mcp_tool_call'; server = 'codemode'; tool = 'run_code'; status = 'completed'; result = @{ structured_content = @{ '' = 1 } } } } $gRollout 'G'
+            Check 'an empty key in a code result' "$($keyed.success) $($keyed.toolCalls.'mcp__codemode__run_code')" 'True 1'
             $asO = & $variant 'codex-batch-o-t3' $gEvents $gRollout
             Check 'run_code outside G' "$($asO.deviations -contains 'tool mcp__codemode__run_code')" 'True'
             Check 'a synthetic server in G' "$((& $variant 'codex-batch-o-t3' $null $null 'G').deviations -contains 'tool mcp__s1__dataset')" 'True'

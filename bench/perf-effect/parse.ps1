@@ -27,6 +27,10 @@ function Normalize([string]$s) {
     $v
 }
 
+# A record can hold an empty key in what the model's code returned, which ConvertFrom-Json refuses; the key gets a name.
+# No string matches: a quote inside one is escaped, so two bare quotes after a brace or comma are a whole string.
+function Name-EmptyKeys([string]$json) { $json -replace '(?<=[{,]\s*)""(?=\s*:)', '"(empty)"' }
+
 # S3: the tool names an arm may call, with server ids limited to the run's scale.
 function Allowed([string]$name) {
     $m = [regex]::Match($name, '^mcp__(?:codemode__)?s([0-9]+)__')
@@ -95,7 +99,7 @@ function Trace-Ok($def, $calls, [bool]$answerOk) {
 }
 
 function Parse-Claude([string]$path) {
-    $entries = Get-Content $path | Where-Object { $_.Trim() } | ForEach-Object { $_ | ConvertFrom-Json }
+    $entries = Get-Content $path | Where-Object { $_.Trim() } | ForEach-Object { Name-EmptyKeys $_ | ConvertFrom-Json }
     $usage = [ordered]@{}; $calls = [System.Collections.Generic.List[object]]::new(); $byId = @{}
     $answer = ''; $first = $null; $last = $null; $model = $null; $apiError = $false
     $sent = [System.Collections.Generic.List[object]]::new()
@@ -597,11 +601,20 @@ if ($SelfTest) {
     $done = { param($tool, $arguments, $result, [bool]$isError)
         $call = New-Call 'c' "mcp__s8__$tool" ([pscustomobject]$arguments) ([datetime]'2026-01-01'); $call.end = $call.start; $call.result = $result; $call.isError = $isError; $call }
     $trace = { param($id, [object[]]$calls, $answer = $true) Trace-Ok ($spec.tasks | Where-Object id -eq $id) $calls $answer }
-    $puts = @(foreach ($p in @(@('north', 12, $false), @('south', 7, $false), @('west', 5, $false), @('east', 30, $true))) { & $done 'put' @{ key = $p[0]; value = $p[1] } '' $p[2] })
-    Check 'held-out traces' "$(& $trace H1 @(& $done 'inventory' @{ item = 'CW-1138' } '{"count":228}' $false)) $(& $trace H2 @(& $done 'step' @{ n = 3 } '{"code":4514,"n":3}' $false)) $(& $trace H3 $puts) $(& $trace H4 @(& $done 'memo' @{} 'Dana joined in 2021, Arjun in May' $false))" 'True True True True'
-    Check 'a refused put that was not tried, a step in another order' "$(& $trace H3 $puts[0..2]) $(& $trace H2 @(& $done 'step' @{ n = 3 } '{"code":3182,"n":3}' $false) $false)" 'False False'
+    $puts = @(foreach ($p in @(@('lark', 9, $false), @('wren', 44, $true), @('kite', 16, $false), @('dove', 2, $false))) { & $done 'put' @{ key = $p[0]; value = $p[1] } '' $p[2] })
+    Check 'held-out traces' "$(& $trace H1 @(& $done 'inventory' @{ item = 'QV-4073' } '{"count":326}' $false)) $(& $trace H2 @(& $done 'step' @{ n = 8 } '{"code":9462,"n":8}' $false)) $(& $trace H3 $puts) $(& $trace H4 @(& $done 'memo' @{} 'Mira in 2022, Tomas in 2023, Lena in February' $false))" 'True True True True'
+    Check 'a refused put that was not tried, a step in another order' "$(& $trace H3 $puts[0, 2, 3]) $(& $trace H2 @(& $done 'step' @{ n = 8 } '{"code":3267,"n":8}' $false) $false)" 'False False'
     $script:Arm = 'G'
     Check 'G without run_code: N1 needs none, T1 does' "$(& $trace N1 @()) $(& $trace T1 @())" 'True False'
+
+    $keyed = New-TemporaryFile
+    try {
+        Set-Content $keyed '{"type":"user","timestamp":"2026-01-01T00:00:00Z","mcpMeta":{"structuredContent":{"":1}},"message":{"content":[]}}'
+        Check 'a record with an empty key' (Parse-Claude $keyed).requests 0
+        # Only an empty key is named: not an empty value, an empty string in an array or a quote inside a string.
+        $text = '{"":",\"","a":[1,""],"b":{"x":1, "": ""}}'
+        Check 'the empty keys of a record' (Name-EmptyKeys $text) '{"(empty)":",\"","a":[1,""],"b":{"x":1, "(empty)": ""}}'
+    } finally { Remove-Item $keyed }
 
     $script:HostName = 'claude'; $script:Transcript = "$fx\claude-o-t1.jsonl"; $script:Run = "$fx\claude-main"; $script:Arm = 'O'; $script:Task = 'T1'
     Check 'the position of run.json in the row' (Row).position 7

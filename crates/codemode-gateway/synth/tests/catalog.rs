@@ -874,7 +874,7 @@ async fn held_out_adds_four_tools_after_the_default_catalog() {
         for tool in &all {
             let description = tool.description.as_deref().unwrap();
             for answer in [
-                "63", "2503", "10021", "228", "4514", "23565", "Arjun", "500500",
+                "63", "2503", "10021", "326", "9462", "19894", "Tomas", "500500",
             ] {
                 assert!(!description.contains(answer), "{}: {answer}", tool.name);
             }
@@ -896,37 +896,37 @@ async fn held_out_tools_give_the_answers_of_their_tasks() {
     for rev in [Rev::Legacy, Rev::Modern] {
         let session = connect_held_out(rev).await;
         assert_eq!(
-            object(&session, "inventory", json!({"item": "CW-1138"})).await,
-            json!({"item": "CW-1138", "count": 228})
+            object(&session, "inventory", json!({"item": "QV-4073"})).await,
+            json!({"item": "QV-4073", "count": 326})
         );
 
-        // One by one, steps 1, 2 and 3 end at the answer of H2.
-        for (n, code) in [(1, 3148), (2, 7865), (3, 4514)] {
+        // One by one, steps 3, 6 and 8 end at the answer of H2.
+        for (n, code) in [(3, 3182), (6, 8987), (8, 9462)] {
             assert_eq!(
                 object(&session, "step", json!({"n": n})).await,
                 json!({"n": n, "code": code})
             );
         }
 
-        for (key, value, receipt) in [("north", 12, 8299), ("south", 7, 8368), ("west", 5, 6898)] {
+        for (key, value, receipt) in [("lark", 9, 6601), ("kite", 16, 6689), ("dove", 2, 6604)] {
             assert_eq!(
                 object(&session, "put", json!({"key": key, "value": value})).await,
                 json!({"key": key, "receipt": receipt})
             );
         }
-        assert_eq!(8299 + 8368 + 6898, 23565);
+        assert_eq!(6601 + 6689 + 6604, 19894);
         assert_eq!(
-            error_text(&session, "put", json!({"key": "east", "value": 30})).await,
+            error_text(&session, "put", json!({"key": "wren", "value": 44})).await,
             tools::PUT_QUOTA_TEXT
         );
         assert_eq!(
-            error_text(&session, "put", json!({"key": "north", "value": 12})).await,
+            error_text(&session, "put", json!({"key": "lark", "value": 9})).await,
             tools::PUT_STORED_TEXT
         );
         // The refused value stored nothing, and 25 is still within the quota.
         assert_eq!(
-            object(&session, "put", json!({"key": "east", "value": 25})).await,
-            json!({"key": "east", "receipt": 6752})
+            object(&session, "put", json!({"key": "wren", "value": 25})).await,
+            json!({"key": "wren", "receipt": 6947})
         );
 
         let memo = complete(&session, "memo", json!({})).await;
@@ -959,12 +959,12 @@ async fn held_out_tools_give_the_answers_of_their_tasks() {
 #[tokio::test]
 async fn steps_called_together_finish_in_reverse_order() {
     let session = connect_held_out(Rev::Modern).await;
-    let (one, two, three) = tokio::join!(
-        object(&session, "step", json!({"n": 1})),
-        object(&session, "step", json!({"n": 2})),
+    let (three, six, eight) = tokio::join!(
         object(&session, "step", json!({"n": 3})),
+        object(&session, "step", json!({"n": 6})),
+        object(&session, "step", json!({"n": 8})),
     );
-    assert_eq!(three, json!({"n": 3, "code": 3182}));
-    assert_ne!(one["code"], two["code"]);
+    assert_eq!(eight, json!({"n": 8, "code": 3267}));
+    assert_ne!(three["code"], six["code"]);
     session.cancel().await.unwrap();
 }
