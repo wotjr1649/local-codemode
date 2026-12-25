@@ -1,27 +1,6 @@
 {
-  "version": 1,
-  "gates": {
-    "intent": {
-      "id": "0e9644af40d88895",
-      "files": [
-        "intent.md"
-      ],
-      "digest": "d825b7f978f4753ea7d9b87c7169299f292b74f7b82036770cb38e9f43dcdfd9",
-      "date": "2026-12-25",
-      "by": "owner",
-      "source": "chat"
-    },
-    "design": {
-      "id": "9767c7adf4043098",
-      "files": [
-        "intent.md",
-        "plan.md",
-        "spec.md"
-      ],
-      "digest": "bdce8e0454a0539949bac196b4661c29fa967c1279d3473b58055b24efa9af2b",
-      "date": "2026-12-25",
-      "by": "owner",
-      "source": "chat"
-    }
-  }
+  "version": 2,
+  "digest": "e71af278123205433a33982c3c672e160dd715e5b484c5a5a0c97d2f9370a91a",
+  "date": "2026-12-26",
+  "by": "owner"
 }
