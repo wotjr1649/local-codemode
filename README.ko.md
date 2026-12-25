@@ -41,7 +41,7 @@ $bin = "$env:LOCALAPPDATA\local-codemode\bin"
 
 상태와 설치 루트까지 지우려면 `--purge`(와 `--yes`)를 덧붙인다.
 
-- v0.6.2로 올릴 때: 이제 `run_code` 스크립트에서 `console.log`(`info`, `warn`, `error`, `debug`도)가 동작하고, 그 글은 끝까지 실행된 run의 결과 앞에 온다. `run_code` 설명은 이제 도구를 알게 된 뒤에는 모든 호출을 한 run에 넣으라고 알린다. 사용자가 바꿀 것은 없다. 모든 Host에서 플러그인을 업데이트하고 Host 세션을 다시 시작한다.
+- v0.6.3으로 올릴 때(v0.6.2는 게시하지 않았고 그 변경이 여기에 들어 있다): 이제 모든 단어를 가진 도구가 없는 `tools.search`는, 빠진 서버가 없고 동률인 도구가 20개 이하이면, 단어를 가장 많이 가진 도구를 그렇다는 표시와 함께 돌려준다. 이제 `run_code` 스크립트에서 `console.log`(`info`, `warn`, `error`, `debug`도)가 동작하고, 그 글은 끝까지 실행된 run의 결과 앞에 온다. `run_code` 설명은 이제 도구를 알게 된 뒤에는 모든 호출을 한 run에 넣으라고 알린다. H 모드는 그대로다. 모든 Host에서 플러그인을 업데이트하고 Host 세션을 다시 시작한다.
 - v0.6.1로 올릴 때: `run_code` 설명이 이제 최상위 `return`이 없다는 것과 `tools.search`를 부르는 법을 알린다. `tools.search('')`는 거절하지 않고 모든 도구를 나열하고, 거절한 검색은 부르는 법을 알리며, 단어를 넣었는데 아무것도 찾지 못한 검색은 빠진 서버가 없을 때 다음에 해 볼 것을 알린다. H 모드는 그대로다. 모든 Host에서 플러그인을 업데이트하고 Host 세션을 다시 시작한다.
 - v0.6.0으로 올릴 때: G 모드에서 Gateway는 `run_code` 하나만 목록에 올린다. `search_tools`와 `get_tool_definition`은 G 모드에서 더 이상 MCP 도구가 아니며(호출하면 unknown-tool 오류), 스크립트가 `run_code` 안에서 `tools.search`와 `tools.describe`를 쓴다. H 모드는 그대로다. 16·17자리 숫자 상당수가 마지막 자리에서 1 어긋나게 읽혔는데(v0.5.0도 같다), 이제 정확히 읽는다. core가 Worker를 시작하기 전에 System32 아래를 덜 검사하므로 첫 실행이 가벼워졌다: PC 1대에서 모델 없이 30회씩 짝지어 비교했을 때 첫 실행의 CPU 시간 중앙값은 1203 ms에서 219 ms로, 걸린 시간은 715 ms에서 205 ms로 줄었다(이 차이에는 codegen unit 하나로 빌드한 효과가 섞여 있다). 모든 Host에서 플러그인을 업데이트하고 Host 세션을 다시 시작한다.
 - v0.4.0으로 올릴 때: `tools.call`, `tools.search`, `tools.describe`가 이제 Promise를 돌려준다. `await` 없이 결과를 쓰는 스크립트는 실패한다. 모든 Host에서 플러그인을 갱신하고 Host 세션을 다시 시작한다. 실행 중인 세션은 이전 Gateway와 이전 시간 제한을 그대로 쓴다. 서버 항목의 `"parallel"`은 모든 Host가 v0.4.0을 쓰게 된 뒤에 추가한다. 이전 Gateway는 모르는 항목이 있으면 거부한다.

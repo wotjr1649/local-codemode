@@ -260,8 +260,12 @@ This section is the binding contract of the first M2 change as P4 amends it: the
     the error code's name with no value: `Busy` while the server waits for a live place, `Timeout` for a start that passed
     its bound); `isError` stays false. Only a failure of the request itself (an invalid input, a limit, the deadline or a
     trip) ends the whole search with its error.
-    A search whose query has at least one word, that matches no tool and has no `incomplete` member, adds the `hint`
-    member "No tool has every word of the query: search fewer or other words, or '' for every tool."
+    A search whose query has at least one word, that matches no tool and has no `incomplete` member, returns instead the
+    tools that hold the most distinct words of the query (each counted once, found as above) when at least one such word
+    is found and at most 20 tools hold that many: those tools, in the same order, on one page with no `next_cursor` (any
+    cursor is past it), and the `hint` member "No tool has every word of the query; these tools have the most of its
+    words." Otherwise it returns no item and adds the `hint` member "No tool has every word of the query: search fewer
+    or other words, or '' for every tool." Only allowed tools in `ready` entries are counted.
     Every refusal of `tools.search` (a `query` that is not a string or is over 256 characters, a bad `cursor`, an unknown
     member, a cursor past the matched set) is the Gateway `isError` result `InvalidRequest` with `structuredContent`
     `{"codemode": {"error": "InvalidRequest", "message": M}}` and one text block holding the same JSON; M is

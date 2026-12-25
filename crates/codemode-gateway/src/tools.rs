@@ -30,9 +30,12 @@ pub const PAGE: usize = 20;
 pub const QUERY_CHARS: std::ops::RangeInclusive<usize> = 0..=256;
 /// fewer-retries S3: the message of a refused `tools.search`.
 pub const SEARCH_USAGE: &str = "Use tools.search(query) with one string of at most 256 characters; a second argument may only be a next_cursor it returned.";
-/// fewer-retries S3: the hint of a search with words that matches nothing.
+/// fewer-retries S3: the hint of a search with words that returns no item.
 pub const NO_HIT_HINT: &str =
     "No tool has every word of the query: search fewer or other words, or '' for every tool.";
+/// search-partial-match S2: the hint of a partial answer.
+pub const PARTIAL_HINT: &str =
+    "No tool has every word of the query; these tools have the most of its words.";
 /// Longest title or description passed on, marker included.
 pub const TEXT_CHARS: usize = 1024;
 pub const TRUNCATED: &str = " [truncated]";
@@ -408,10 +411,12 @@ async fn search(
     let Some(offset) = parse_cursor(f[1]) else {
         return search_refused();
     };
+    // Distinct, so that a repeated word cannot outweigh another (search-partial-match S1).
+    let words: HashSet<&str> = query.split_whitespace().collect();
     let parts = catalogued(registration, principal, scope, omitted);
-    // Hits by server ID, then by tool_id within a server; a server without a `ready` entry is named in `incomplete`,
-    // in ID order (server-scale S6).
-    let mut hits = Vec::new();
+    // Each tool with a word of the query (every tool when it has none) and how many, by server ID, then by tool_id
+    // within a server; a server without a `ready` entry is named in `incomplete`, in ID order (server-scale S6).
+    let mut counted: Vec<(usize, Hit)> = Vec::new();
     let mut incomplete = Map::new();
     for (server_id, tools) in parts {
         let tools = match tools {
@@ -425,7 +430,7 @@ async fn search(
                 continue;
             }
         };
-        let mut matched: Vec<Hit> = tools
+        let mut matched: Vec<(usize, Hit)> = tools
             .into_iter()
             .filter_map(|t| {
                 let title = t.title.as_deref().map(sanitize);
@@ -440,32 +445,47 @@ async fn search(
                 .flatten()
                 .map(str::to_lowercase)
                 .collect();
-                // Every word in some field, in any order; a query with no word, empty or whitespace only, matches.
-                let hit = query
-                    .split_whitespace()
-                    .all(|word| fields.iter().any(|field| field.contains(word)));
-                if !hit {
+                // A word counts when some field holds it, in any order.
+                let count = words
+                    .iter()
+                    .filter(|word| fields.iter().any(|field| field.contains(*word)))
+                    .count();
+                if count == 0 && !words.is_empty() {
                     return None;
                 }
-                Some(Hit {
+                let hit = Hit {
                     server_id: server_id.to_owned(),
                     name: t.name.into_owned(),
                     title,
                     description,
                     input_schema: t.input_schema,
                     output_schema: t.output_schema,
-                })
+                };
+                Some((count, hit))
             })
             .collect();
-        matched.sort_by(|a, b| a.name.cmp(&b.name));
-        hits.append(&mut matched);
+        matched.sort_by(|a, b| a.1.name.cmp(&b.1.name));
+        counted.append(&mut matched);
     }
+    // With no full match, the tools with the most words answer when they fit one page (search-partial-match S1), but
+    // not while a server is missing: it may hold the full match (S3).
+    let most = counted.iter().map(|(count, _)| *count).max().unwrap_or(0);
+    let tied = counted.iter().filter(|(count, _)| *count == most).count();
+    let partial = incomplete.is_empty() && most < words.len() && (1..=PAGE).contains(&tied);
+    let wanted = if partial { most } else { words.len() };
+    let hits: Vec<Hit> = counted
+        .into_iter()
+        .filter(|(count, _)| *count == wanted)
+        .map(|(_, hit)| hit)
+        .collect();
     match page(&hits, offset) {
         Some(mut out) => {
             if !incomplete.is_empty() {
                 // A server left out may hold the tool, so no hint.
                 out["incomplete"] = incomplete.into();
-            } else if hits.is_empty() && query.split_whitespace().next().is_some() {
+            } else if partial {
+                out["hint"] = json!(PARTIAL_HINT);
+            } else if hits.is_empty() && !words.is_empty() {
                 out["hint"] = json!(NO_HIT_HINT);
             }
             data_result(out)
@@ -2049,16 +2069,16 @@ mod tests {
             ("s1 dataset", &dataset),
             ("dataset s1", &dataset),
             ("S1", &s1),
-            ("s1 nothing", &Vec::new()),
+            // search-partial-match AC8: the server ID is a word, so it is a partial answer.
+            ("s1 nothing", &s1),
             (" ", &all),
         ] {
-            let (out, _, _, sent) = search_page(&reg, &ds, json!({"query": query})).await;
+            let out = search_same(&reg, &ds, json!({"query": query})).await;
             let mut expected = json!({"items": want});
-            if want.is_empty() {
-                expected["hint"] = json!(HINT);
+            if query == "s1 nothing" {
+                expected["hint"] = json!(PARTIAL);
             }
             assert_eq!(out, expected, "{query:?}");
-            assert_eq!(sent, 0, "a search sends nothing");
         }
     }
 
@@ -2520,6 +2540,178 @@ mod tests {
             let (out, _, _, _) = search_page(&none, &ds, json!({"query": query})).await;
             assert_eq!(out, json!({"items": []}), "{query:?}");
         }
+    }
+
+    /// search-partial-match S2: the hint of a partial answer, as the spec writes it.
+    const PARTIAL: &str =
+        "No tool has every word of the query; these tools have the most of its words.";
+
+    /// A swept downstream whose servers each list what `tools` gives for their ID.
+    async fn swept(registration: &Registration, tools: fn(&str) -> Value) -> Downstream {
+        let ds = scripted(
+            registration,
+            move |server: &str| -> Lists {
+                let tools = tools(server);
+                Arc::new(move |_: usize, id: &Value| listed(id, tools.clone(), None))
+            },
+            |_: &str| None,
+            &Seen::default(),
+        );
+        ds.sweep().await;
+        ds
+    }
+
+    /// A search that sends nothing and whose text block is its structured JSON.
+    async fn search_same(registration: &Registration, ds: &Downstream, args: Value) -> Value {
+        let (out, text, _, sent) = search_page(registration, ds, args).await;
+        assert_eq!(sent, 0, "a search sends nothing");
+        assert_eq!(text, out.to_string());
+        out
+    }
+
+    /// A listed tool with its own description.
+    fn described(name: &str, description: &str) -> Value {
+        json!({"name": name, "description": description, "inputSchema": {"type": "object"}})
+    }
+
+    /// The search item of a [`described`] tool.
+    fn found(server: &str, tool: &str, description: &str) -> Value {
+        json!({"server_id": server, "tool_id": tool, "description": description, "ts": "type Input = {};"})
+    }
+
+    /// `n` plain tools t00.., which all hold the word "tool".
+    fn numbered(n: usize) -> Value {
+        (0..n).map(|i| plain(&format!("t{i:02}"))).collect()
+    }
+
+    /// search-partial-match AC1: with a word no tool holds, the tools with the other word come back, marked.
+    #[tokio::test(start_paused = true)]
+    async fn partial_answer_is_marked() {
+        let reg = Registration::listed(&[("s", &["dataset", "echo"])]);
+        let ds = swept(&reg, |_| {
+            json!([described("dataset", "Rows of a table."), plain("echo")])
+        })
+        .await;
+        let out = search_same(&reg, &ds, json!({"query": "dataset zz9"})).await;
+        let dataset = found("s", "dataset", "Rows of a table.");
+        assert_eq!(out, json!({"hint": PARTIAL, "items": [dataset]}));
+    }
+
+    /// search-partial-match AC2: only the tools with the most words, ties by server ID then tool_id.
+    #[tokio::test(start_paused = true)]
+    async fn partial_answer_takes_the_most_words_in_order() {
+        let reg = registered(&["b", "a"], &[]);
+        let ds = swept(&reg, |server| match server {
+            "a" => json!([described("one", "Rows.")]),
+            _ => json!([
+                described("two", "Rows of a table."),
+                described("all", "Rows.")
+            ]),
+        })
+        .await;
+        let two = found("b", "two", "Rows of a table.");
+        let out = search_same(&reg, &ds, json!({"query": "rows table zz9"})).await;
+        assert_eq!(out, json!({"hint": PARTIAL, "items": [two.clone()]}));
+        let out = search_same(&reg, &ds, json!({"query": "rows zz9"})).await;
+        let items = [found("a", "one", "Rows."), found("b", "all", "Rows."), two];
+        assert_eq!(out, json!({"hint": PARTIAL, "items": items}));
+    }
+
+    /// search-partial-match AC3: a repeated word counts once.
+    #[tokio::test(start_paused = true)]
+    async fn partial_answer_counts_distinct_words() {
+        let reg = registered(&["s"], &[]);
+        let ds = swept(&reg, |_| json!([plain("zz9"), plain("echo")])).await;
+        let out = search_same(&reg, &ds, json!({"query": "echo echo zz9"})).await;
+        let items = [item("s", "echo"), item("s", "zz9")];
+        assert_eq!(out, json!({"hint": PARTIAL, "items": items}));
+    }
+
+    /// search-partial-match AC4: a full match, no hit, no word and a missing server answer as before.
+    #[tokio::test(start_paused = true)]
+    async fn partial_answer_changes_nothing_else() {
+        let reg = registered(&["s"], &[]);
+        let ds = swept(&reg, |_| {
+            json!([
+                described("dataset", "Rows of a table."),
+                described("some", "Rows."),
+                plain("echo")
+            ])
+        })
+        .await;
+        let dataset = found("s", "dataset", "Rows of a table.");
+        let all = json!({"items": [dataset, item("s", "echo"), found("s", "some", "Rows.")]});
+        let none = json!({"hint": HINT, "items": []});
+        for (query, want) in [
+            ("rows table", json!({"items": [dataset]})),
+            ("zz9", none.clone()),
+            ("zz8 zz9", none),
+            ("", all.clone()),
+            (" ", all),
+        ] {
+            let out = search_same(&reg, &ds, json!({"query": query})).await;
+            assert_eq!(out, want, "{query:?}");
+        }
+        // A server still pending may hold the full match.
+        let reg = registered(&["a", "b"], &[]);
+        let held = Arc::new(Notify::new());
+        let ds = scripted(
+            &reg,
+            echo_lists,
+            {
+                let held = held.clone();
+                move |id: &str| (id == "b").then(|| held.clone())
+            },
+            &Seen::default(),
+        );
+        let (_, out) = tokio::join!(ds.sweep(), async {
+            sleep(Duration::from_millis(1)).await;
+            let out = search_same(&reg, &ds, json!({"query": "echo zz9"})).await;
+            held.notify_one();
+            out
+        });
+        assert_eq!(out, json!({"incomplete": {"b": "pending"}, "items": []}));
+    }
+
+    /// search-partial-match AC5: a partial answer is one page; more tools tied than that give the no-hit hint.
+    #[tokio::test(start_paused = true)]
+    async fn partial_answer_is_at_most_one_page() {
+        let reg = registered(&["s"], &[]);
+        let ds = swept(&reg, |_| numbered(PAGE)).await;
+        let out = search_same(&reg, &ds, json!({"query": "tool zz9"})).await;
+        let items: Vec<Value> = (0..20).map(|i| item("s", &format!("t{i:02}"))).collect();
+        assert_eq!(out, json!({"hint": PARTIAL, "items": items}));
+        let ds = swept(&reg, |_| numbered(PAGE + 1)).await;
+        let out = search_same(&reg, &ds, json!({"query": "tool zz9"})).await;
+        assert_eq!(out, json!({"hint": HINT, "items": []}));
+    }
+
+    /// search-partial-match AC6: every cursor is past a partial set.
+    #[tokio::test(start_paused = true)]
+    async fn partial_answer_has_no_next_page() {
+        let reg = registered(&["s"], &[]);
+        let ds = swept(&reg, |_| numbered(PAGE)).await;
+        let out = search_same(&reg, &ds, json!({"query": "tool zz9", "cursor": "20"})).await;
+        assert_eq!(
+            out,
+            json!({"codemode": {"error": "InvalidRequest", "message": USAGE}})
+        );
+    }
+
+    /// search-partial-match AC7: a tool that is not allowed does not count, so it cannot hide a partial answer.
+    #[tokio::test(start_paused = true)]
+    async fn partial_answer_counts_allowed_tools_only() {
+        let reg = Registration::listed(&[("s", &["some"])]);
+        let ds = swept(&reg, |_| {
+            json!([
+                described("hidden", "Rows of a table."),
+                described("some", "Rows.")
+            ])
+        })
+        .await;
+        let out = search_same(&reg, &ds, json!({"query": "rows table"})).await;
+        let some = found("s", "some", "Rows.");
+        assert_eq!(out, json!({"hint": PARTIAL, "items": [some]}));
     }
 
     /// S8: H names split back at the first `__` (a server ID has no `_`); the call sends exactly the released name.

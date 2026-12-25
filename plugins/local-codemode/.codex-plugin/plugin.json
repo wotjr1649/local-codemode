@@ -1,6 +1,6 @@
 {
   "name": "local-codemode",
-  "version": "0.6.2",
+  "version": "0.6.3",
   "description": "A local Code Mode Gateway: restricted JavaScript over the MCP tools you registered, run in a fresh runtime inside an isolated Worker.",
   "mcpServers": {
     "codemode": {
