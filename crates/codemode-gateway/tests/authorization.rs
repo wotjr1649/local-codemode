@@ -1072,7 +1072,7 @@ async fn discovery() {
                         "get_tool_definition",
                         json!({"server_id": 1, "tool_id": "echo"}),
                     ),
-                    ("search_tools", json!({"query": ""})),
+                    ("search_tools", json!({"query": "q".repeat(257)})),
                     ("search_tools", json!({"query": "o", "cursor": "7"})),
                     ("search_tools", json!({"query": "o", "cursor": "020"})),
                     ("search_tools", json!({"query": "o", "cursor": 20})),

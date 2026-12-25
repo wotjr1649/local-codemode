@@ -20,6 +20,7 @@ use codemode_gateway::run::{self, Core, CoreLaunch, Env, RunCtl};
 use codemode_gateway::server;
 use codemode_gateway::settings::{Host, Mode};
 use codemode_gateway::start::HintResult;
+use codemode_gateway::tools::SEARCH_USAGE;
 use serde_json::{Value, json};
 use tokio::io::{
     AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, DuplexStream,
@@ -964,6 +965,9 @@ async fn in_code_discovery_gives_the_defined_result() {
         json!({"content": [{"type": "text", "text": message}], "isError": true,
             "structuredContent": {"codemode": {"error": code}}, "_meta": {ORIGIN_KEY: "gateway"}})
     };
+    let usage = json!({"codemode": {"error": "InvalidRequest", "message": SEARCH_USAGE}});
+    let search_refused = json!({"content": [{"type": "text", "text": usage.to_string()}], "isError": true,
+        "structuredContent": usage, "_meta": {ORIGIN_KEY: "gateway"}});
     let ts = "type Input = { \"message\"?: string };";
     let item = |name: &str| json!({"server_id": "synth", "tool_id": name, "description": format!("{name} tool"), "ts": ts});
     let page = found(json!({"items": [item("echo"), item("slow")],
@@ -987,9 +991,10 @@ async fn in_code_discovery_gives_the_defined_result() {
         ),
         (
             "search_tools",
-            json!({"query": ""}),
-            refused("InvalidRequest"),
+            json!({"query": "q".repeat(257)}),
+            search_refused,
         ),
+        ("search_tools", json!({"query": ""}), page.clone()),
         ("search_tools", json!({"query": "synth o"}), page),
     ];
     for rev in [Rev::Legacy, Rev::Modern] {
@@ -1017,7 +1022,7 @@ async fn in_code_discovery_gives_the_defined_result() {
                 "{rev:?} {name}"
             );
         }
-        let calls: Vec<Value> = (0..5).map(|i| call_entry(i, "response_received")).collect();
+        let calls: Vec<Value> = (0..6).map(|i| call_entry(i, "response_received")).collect();
         core.result(completed(json!(0), json!([]), json!(calls)))
             .await;
         let r = s.recv().await;
@@ -1033,6 +1038,7 @@ async fn in_code_discovery_gives_the_defined_result() {
             [
                 (json!(0), json!(0)),
                 (json!(1), json!(0)),
+                (json!(0), json!(0)),
                 (json!(0), json!(0)),
                 (json!(0), json!(0)),
                 (json!(0), json!(0))

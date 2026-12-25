@@ -26,7 +26,13 @@ pub const RUN_CODE: &str = "run_code";
 /// H tool names are `<server_id>__<tool_id>`.
 pub const SEPARATOR: &str = "__";
 pub const PAGE: usize = 20;
-pub const QUERY_CHARS: std::ops::RangeInclusive<usize> = 1..=256;
+/// An empty query has no word, like one of whitespace only (fewer-retries S2).
+pub const QUERY_CHARS: std::ops::RangeInclusive<usize> = 0..=256;
+/// fewer-retries S3: the message of a refused `tools.search`.
+pub const SEARCH_USAGE: &str = "Use tools.search(query) with one string of at most 256 characters; a second argument may only be a next_cursor it returned.";
+/// fewer-retries S3: the hint of a search with words that matches nothing.
+pub const NO_HIT_HINT: &str =
+    "No tool has every word of the query: search fewer or other words, or '' for every tool.";
 /// Longest title or description passed on, marker included.
 pub const TEXT_CHARS: usize = 1024;
 pub const TRUNCATED: &str = " [truncated]";
@@ -90,7 +96,7 @@ pub fn g_tools() -> Vec<Tool> {
     // Claude Code otherwise defers an MCP tool behind a search request.
     let mut meta = MetaObject::new();
     meta.insert("anthropic/alwaysLoad".into(), json!(true));
-    let description = "Runs JavaScript over the registered MCP servers' tools; returns the last expression. await tools.call(server_id, tool_id, args) gives {content, structuredContent, isError}; isError is not thrown. Calls run in parallel, at most 128 a run: await writes one by one. Return your answer and a short sample, not all data, in the same run.";
+    let description = "Runs JavaScript over the registered MCP servers' tools; returns the last expression (no top-level return). await tools.call(server_id, tool_id, args) gives {content, structuredContent, isError}; isError is not thrown. await tools.search('word') gives {structuredContent: {items}}. Calls run in parallel, at most 128 a run: await writes one by one. Return your answer and a short sample, not all data, in the same run.";
     vec![Tool::new(RUN_CODE, description, object(schema)).with_meta(meta)]
 }
 
@@ -340,6 +346,17 @@ fn invalid() -> CallToolResult {
     result::gateway_result(Code::InvalidRequest, None)
 }
 
+/// A refused search also says how to call it, in one text block of the same JSON, as a search reply has
+/// (fewer-retries S3).
+fn search_refused() -> CallToolResult {
+    let mut out = invalid();
+    if let Some(value) = &mut out.structured_content {
+        value["codemode"]["message"] = json!(SEARCH_USAGE);
+        out.content = vec![ContentBlock::text(value.to_string())];
+    }
+    out
+}
+
 /// String fields of an argument object with exactly the required keys plus any of the optional ones.
 fn fields<'a>(
     args: &'a JsonObject,
@@ -382,14 +399,14 @@ async fn search(
     omitted: &mut Omitted,
 ) -> CallToolResult {
     let Some(f) = fields(args, &["query"], &["cursor"]) else {
-        return invalid();
+        return search_refused();
     };
     let query = match f[0].and_then(Value::as_str) {
         Some(q) if QUERY_CHARS.contains(&q.chars().count()) => q.to_lowercase(),
-        _ => return invalid(),
+        _ => return search_refused(),
     };
     let Some(offset) = parse_cursor(f[1]) else {
-        return invalid();
+        return search_refused();
     };
     let parts = catalogued(registration, principal, scope, omitted);
     // Hits by server ID, then by tool_id within a server; a server without a `ready` entry is named in `incomplete`,
@@ -423,7 +440,7 @@ async fn search(
                 .flatten()
                 .map(str::to_lowercase)
                 .collect();
-                // Every word in some field, in any order; a query of whitespace only has no word and matches.
+                // Every word in some field, in any order; a query with no word, empty or whitespace only, matches.
                 let hit = query
                     .split_whitespace()
                     .all(|word| fields.iter().any(|field| field.contains(word)));
@@ -446,11 +463,14 @@ async fn search(
     match page(&hits, offset) {
         Some(mut out) => {
             if !incomplete.is_empty() {
+                // A server left out may hold the tool, so no hint.
                 out["incomplete"] = incomplete.into();
+            } else if hits.is_empty() && query.split_whitespace().next().is_some() {
+                out["hint"] = json!(NO_HIT_HINT);
             }
             data_result(out)
         }
-        None => invalid(),
+        None => search_refused(),
     }
 }
 
@@ -666,9 +686,9 @@ mod tests {
         let description = run.description.as_deref().unwrap();
         assert_eq!(
             description,
-            "Runs JavaScript over the registered MCP servers' tools; returns the last expression. await tools.call(server_id, tool_id, args) gives {content, structuredContent, isError}; isError is not thrown. Calls run in parallel, at most 128 a run: await writes one by one. Return your answer and a short sample, not all data, in the same run."
+            "Runs JavaScript over the registered MCP servers' tools; returns the last expression (no top-level return). await tools.call(server_id, tool_id, args) gives {content, structuredContent, isError}; isError is not thrown. await tools.search('word') gives {structuredContent: {items}}. Calls run in parallel, at most 128 a run: await writes one by one. Return your answer and a short sample, not all data, in the same run."
         );
-        assert_eq!(description.len(), 332);
+        assert_eq!(description.len(), 417);
         assert_eq!(
             json!(run.input_schema),
             json!({"type": "object", "properties": {"code": {"type": "string"},
@@ -2033,7 +2053,11 @@ mod tests {
             (" ", &all),
         ] {
             let (out, _, _, sent) = search_page(&reg, &ds, json!({"query": query})).await;
-            assert_eq!(out, json!({"items": want}), "{query:?}");
+            let mut expected = json!({"items": want});
+            if want.is_empty() {
+                expected["hint"] = json!(HINT);
+            }
+            assert_eq!(out, expected, "{query:?}");
             assert_eq!(sent, 0, "a search sends nothing");
         }
     }
@@ -2393,6 +2417,109 @@ mod tests {
             relisted,
             "the same tools change nothing published"
         );
+    }
+
+    /// fewer-retries S3: the message of a refused search and the hint of an empty one, as the spec writes them.
+    const USAGE: &str = "Use tools.search(query) with one string of at most 256 characters; a second argument may only be a next_cursor it returned.";
+    const HINT: &str =
+        "No tool has every word of the query: search fewer or other words, or '' for every tool.";
+
+    /// fewer-retries S2: an empty query has no word, so it gives what whitespace gives: every allowed tool.
+    #[tokio::test(start_paused = true)]
+    async fn empty_query_is_whitespace() {
+        let reg = Registration::listed(&[("s1", &["echo"]), ("s2", &["echo"]), ("s3", &["echo"])]);
+        let seen = Seen::default();
+        let ds = scripted(&reg, echo_lists, |_: &str| None, &seen);
+        ds.sweep().await;
+        let (empty, text, _, sent) = search_page(&reg, &ds, json!({"query": ""})).await;
+        let (space, _, _, _) = search_page(&reg, &ds, json!({"query": " "})).await;
+        let all = json!({"items": [item("s1", "echo"), item("s2", "echo"), item("s3", "echo")]});
+        assert_eq!((&empty, &space), (&all, &all));
+        assert_eq!(text, empty.to_string());
+        assert_eq!(sent, 0, "a search sends nothing");
+    }
+
+    /// fewer-retries S3: every refused search says how to call it, in one text block of the same JSON; a refused
+    /// `tools.describe` keeps the code's message.
+    #[tokio::test(start_paused = true)]
+    async fn refused_search_says_how() {
+        let reg = registered(&["a"], &[]);
+        let seen = Seen::default();
+        let ds = scripted(&reg, echo_lists, |_: &str| None, &seen);
+        ds.sweep().await;
+        let want = json!({"codemode": {"error": "InvalidRequest", "message": USAGE}});
+        for args in [
+            json!({"query": 5}),
+            json!({"query": "q".repeat(257)}),
+            json!({"query": {}}),
+            json!({}),
+            json!({"query": "echo", "cursor": "x"}),
+            json!({"query": "echo", "cursor": 20}),
+            json!({"query": "echo", "cursor": "10"}),
+            json!({"query": "echo", "cursor": "20"}),
+            json!({"query": "echo", "extra": 1}),
+        ] {
+            let scope = ds.begin(five_seconds());
+            let (out, _) = discovery(
+                &reg,
+                &H,
+                &scope,
+                SEARCH_TOOLS,
+                args.as_object().unwrap(),
+                true,
+                &json!(1),
+            )
+            .await;
+            assert_eq!(out.is_error, Some(true), "{args}");
+            assert_eq!(out.structured_content.as_ref(), Some(&want), "{args}");
+            assert_eq!(
+                json!(out.content),
+                json!([{"type": "text", "text": want.to_string()}]),
+                "{args}"
+            );
+            assert_eq!(scope.sent(), 0, "{args}");
+        }
+        let args = json!({"server_id": "a"});
+        let (out, _) = discovery(
+            &reg,
+            &H,
+            &ds.begin(five_seconds()),
+            GET_TOOL_DEFINITION,
+            args.as_object().unwrap(),
+            true,
+            &json!(1),
+        )
+        .await;
+        assert_eq!(
+            out.structured_content,
+            Some(json!({"codemode": {"error": "InvalidRequest"}}))
+        );
+    }
+
+    /// fewer-retries S3: only a search with a word, no hit and no server left out carries the hint.
+    #[tokio::test(start_paused = true)]
+    async fn hint_only_when_nothing_matches() {
+        let reg = registered(&["a"], &[]);
+        let seen = Seen::default();
+        let ds = scripted(&reg, echo_lists, |_: &str| None, &seen);
+        // Not listed yet: the tool may be there.
+        let (out, _, _, _) = search_page(&reg, &ds, json!({"query": "nothing"})).await;
+        assert_eq!(out, json!({"incomplete": {"a": "pending"}, "items": []}));
+        ds.sweep().await;
+        let (out, text, _, _) = search_page(&reg, &ds, json!({"query": "nothing"})).await;
+        assert_eq!(out, json!({"hint": HINT, "items": []}));
+        assert_eq!(text, out.to_string());
+        for query in ["echo", " ", ""] {
+            let (out, _, _, _) = search_page(&reg, &ds, json!({"query": query})).await;
+            assert_eq!(out, json!({"items": [item("a", "echo")]}), "{query:?}");
+        }
+        // With no tool at all, a query with no word finds nothing and still has no hint.
+        let none = Registration::default();
+        let ds = scripted(&none, echo_lists, |_: &str| None, &seen);
+        for query in ["", " "] {
+            let (out, _, _, _) = search_page(&none, &ds, json!({"query": query})).await;
+            assert_eq!(out, json!({"items": []}), "{query:?}");
+        }
     }
 
     /// S8: H names split back at the first `__` (a server ID has no `_`); the call sends exactly the released name.

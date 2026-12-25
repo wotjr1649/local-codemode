@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use codemode_gateway::downstream::Launch;
 use codemode_gateway::record::HostCategory;
 use codemode_gateway::settings::{Host, Mode};
+use codemode_gateway::tools::{NO_HIT_HINT, SEARCH_USAGE};
 use serde_json::{Value, json};
 
 use common::*;
@@ -325,7 +326,10 @@ async fn denial_is_indistinguishable_on_every_route() {
         )
         .await;
         let search = g.discover("search_tools", json!({"query": "e"})).await;
-        assert_eq!(search["result"]["structuredContent"], json!({"items": []}));
+        assert_eq!(
+            search["result"]["structuredContent"],
+            json!({"items": [], "hint": NO_HIT_HINT})
+        );
         let def = g
             .discover(
                 "get_tool_definition",
@@ -745,7 +749,6 @@ async fn search_pages_matches_and_rejects_bad_input() {
     assert!(rest.get("next_cursor").is_none());
     let sent = g.sent();
     for bad in [
-        json!({"query": ""}),
         json!({"query": "q".repeat(257)}),
         json!({"query": 5}),
         json!({"query": "t", "cursor": "10"}),
@@ -753,12 +756,10 @@ async fn search_pages_matches_and_rejects_bad_input() {
         json!({"query": "t", "extra": 1}),
         json!({}),
     ] {
-        assert!(
-            is_state(
-                &g.discover("search_tools", bad.clone()).await,
-                "InvalidRequest",
-                None
-            ),
+        let refused = g.discover("search_tools", bad.clone()).await;
+        assert!(is_state(&refused, "InvalidRequest", None), "{bad}");
+        assert_eq!(
+            refused["result"]["structuredContent"]["codemode"]["message"], SEARCH_USAGE,
             "{bad}"
         );
     }
