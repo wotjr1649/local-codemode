@@ -46,9 +46,10 @@ pub const READ_PLACES: usize = 1;
 enum Place {
     /// `run_code`.
     Run,
-    /// `get_tool_definition`, H calls and the session's first `tools/list`: they reach downstream servers.
+    /// H Broker-direct calls and the session's first `tools/list`, which reach downstream servers; also the default
+    /// for a name no other class takes.
     Direct,
-    /// `search_tools` and a later `tools/list`: they read memory only.
+    /// A later `tools/list`: it reads memory only.
     Read,
 }
 
@@ -75,7 +76,6 @@ impl Place {
         }
         match value.pointer("/params/name").and_then(Value::as_str) {
             Some(crate::tools::RUN_CODE) => Self::Run,
-            Some(crate::tools::SEARCH_TOOLS) => Self::Read,
             _ => Self::Direct,
         }
     }
@@ -4779,14 +4779,14 @@ mod tests {
             host_in.write_all(&run).await.unwrap();
         }
         for id in 100..100 + DIRECT_PLACES as u64 - 1 {
-            let direct = call(id, crate::tools::GET_TOOL_DEFINITION);
+            let direct = call(id, "synth__echo");
             host_in.write_all(&direct).await.unwrap();
         }
         settle().await;
         let step = gate.try_hold();
         assert!(matches!(step, Ok(Some(_))), "one direct place is free");
         drop(step);
-        let fourth = call(200, crate::tools::GET_TOOL_DEFINITION);
+        let fourth = call(200, "synth__echo");
         host_in.write_all(&fourth).await.unwrap();
         settle().await;
         assert!(matches!(gate.try_hold(), Err(false)), "no direct place");

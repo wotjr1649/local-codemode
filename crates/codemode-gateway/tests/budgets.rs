@@ -1,12 +1,12 @@
 //! AC-5 rows that go through the server routes: the request deadline with its late reply, the downstream receive
-//! cap, `MetadataChanged`, the outside-request window, the Host input cap, the 32 downstream messages, the output cap
+//! cap, `MetadataChanged`, the outside-request window, the Host input cap, a run's downstream messages, the output cap
 //! and the guard's own answers in the R4 and R8 shapes.
 
 use std::time::Duration;
 
 use codemode_gateway::broker::Principal;
 use codemode_gateway::budget::INPUT_CAP;
-use codemode_gateway::guard::{Refusal, SynthClose};
+use codemode_gateway::guard::{RUN_MESSAGES, Refusal, SynthClose};
 use codemode_gateway::record::{JobResult, Record, Revision};
 use codemode_gateway::server::{
     CLIENT_INFO_KEY, IDENTITY_REFUSED, INVALID_ARGUMENTS, Sink, guard_answer,
@@ -357,14 +357,17 @@ fn paging_peer(pages: u64) -> codemode_gateway::downstream::Launch {
 }
 
 #[tokio::test]
-async fn thirty_two_downstream_messages_per_request_cold_and_warm() {
+async fn a_runs_downstream_messages_cold_and_warm() {
     let definition = json!({"server_id": "synth", "tool_id": "echo"});
+    // A definition is looked up in a run (short-tool-text S11), which has its own message budget.
+    let cap = u64::from(RUN_MESSAGES);
     // The collection sweep at serve start is not recorded and stops its link (server-scale S5); the legacy negotiation
     // (server/discover, initialize, notifications/initialized) of each link start is charged to no request
-    // (p4-server-registry S7): it is sent, but a request has its whole 32. A definition pages until it finds its tool:
-    // 32 pages are within the budget cold and warm; 33 are over it cold and warm, and the 33rd message is never sent.
-    for (pages, fits) in [(29, true), (32, true), (33, false)] {
-        let mut s = session(
+    // (p4-server-registry S7): it is sent, but a run has its whole budget. A definition pages until it finds its tool:
+    // as many pages as the budget are within it cold and warm; one more is over it cold and warm, and that message is
+    // never sent.
+    for (pages, fits) in [(cap - 3, true), (cap, true), (cap + 1, false)] {
+        let mut s = calling_session(
             Mode::G,
             Rev::Legacy,
             registration(&["echo"]),
@@ -378,7 +381,7 @@ async fn thirty_two_downstream_messages_per_request_cold_and_warm() {
             "{pages} pages: the collection step's listing is not recorded"
         );
         for request in 1..=2 {
-            let r = s.call("get_tool_definition", definition.clone()).await;
+            let r = s.discover("get_tool_definition", definition.clone()).await;
             if fits {
                 assert_eq!(r["result"]["structuredContent"]["tool_id"], "echo", "{r}");
             } else {
@@ -386,7 +389,7 @@ async fn thirty_two_downstream_messages_per_request_cold_and_warm() {
             }
             assert_eq!(
                 (s.sent()[0], s.all_sent()),
-                (pages.min(32) * request, 6 + pages.min(32) * request),
+                (pages.min(cap) * request, 6 + pages.min(cap) * request),
                 "{pages} pages, request {request}: the request's link started cold once, then stayed warm"
             );
         }
@@ -405,9 +408,9 @@ async fn oversized_result_becomes_resource_limit_exceeded() {
             &json!([{"name": "echo", "inputSchema": schema}]),
         )]
     });
-    let mut g = session(Mode::G, Rev::Modern, registration(&["echo"]), peer).await;
+    let mut g = calling_session(Mode::G, Rev::Modern, registration(&["echo"]), peer).await;
     let r = g
-        .call(
+        .discover(
             "get_tool_definition",
             json!({"server_id": "synth", "tool_id": "echo"}),
         )
@@ -456,9 +459,10 @@ fn guard_answers_have_the_r4_and_r8_shapes() {
         big_list["error"]["data"],
         json!({"codemode": {"error": "ResourceLimitExceeded"}})
     );
-    // Malformed input (R4): G's own tools in G get InvalidRequest; any other name, H and tools/list get -32602.
+    // Malformed input (R4): G's own tool in G gets InvalidRequest; any other name, the two Host-side discovery names
+    // included, H and tools/list get -32602.
     assert!(is_state(
-        &line(Mode::G, Refusal::Invalid, &call("search_tools")),
+        &line(Mode::G, Refusal::Invalid, &call("run_code")),
         "InvalidRequest",
         None
     ));
@@ -466,6 +470,8 @@ fn guard_answers_have_the_r4_and_r8_shapes() {
     for (mode, message) in [
         (Mode::G, call("synth__echo")),
         (Mode::G, call("nope")),
+        (Mode::G, call("search_tools")),
+        (Mode::G, call("get_tool_definition")),
         (Mode::H, call("search_tools")),
         (Mode::H, call("synth__echo")),
         (Mode::H, list.clone()),
@@ -500,7 +506,7 @@ fn guard_answers_have_the_r4_and_r8_shapes() {
             record.methods.tools_call,
             record.methods.tools_list,
         ),
-        (7 + 4, 3, 1, 5 + 2 + 1 + 4 + 8, 4)
+        (7 + 4, 3, 1, 5 + 2 + 1 + 6 + 8, 4)
     );
 }
 

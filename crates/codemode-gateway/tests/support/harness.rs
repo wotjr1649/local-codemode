@@ -10,6 +10,7 @@ use codemode_gateway::downstream::{Downstream, Launch};
 use codemode_gateway::guard::{HostGuard, SessionEnd};
 use codemode_gateway::job::FakeJob;
 use codemode_gateway::record::{JobResult, Record};
+use codemode_gateway::run::CoreLaunch;
 use codemode_gateway::server::{Gateway, Sink, guard_answer};
 use codemode_gateway::settings::{Host, Mode};
 use codemode_gateway::start::HintResult;
@@ -19,7 +20,7 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 use super::close::serve_ended;
-use super::common::{MIB, gateway_error};
+use super::common::{MIB, calling_core, discovery_run, first_outcome, gateway_error};
 
 pub const META_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
 pub const META_CAPS: &str = "io.modelcontextprotocol/clientCapabilities";
@@ -52,6 +53,18 @@ pub fn raw(
     registration: Registration,
     launch: Launch,
 ) -> Session {
+    spawned(mode, host, rev, registration, launch, None)
+}
+
+/// As [`raw`], with a core for its runs when `core` is given.
+fn spawned(
+    mode: Mode,
+    host: Host,
+    rev: Rev,
+    registration: Registration,
+    launch: Launch,
+    core: Option<CoreLaunch>,
+) -> Session {
     let principal = Principal { mode };
     let ds = Arc::new(Downstream::new(
         registration.clone(),
@@ -68,8 +81,15 @@ pub fn raw(
     let (host_in, guard_in) = duplex(4 * MIB);
     let (guard_out, host_out) = duplex(4 * MIB);
     let guard = HostGuard::spawn(guard_in, guard_out, guard_answer(principal, sink.clone()));
-    let gateway = Gateway::new(registration, principal, ds.clone(), sink.clone());
-    let serve = tokio::spawn(gateway.serve(guard));
+    let gateway = match core {
+        Some(core) => Gateway::with_core(registration, principal, ds.clone(), sink.clone(), core),
+        None => Gateway::new(registration, principal, ds.clone(), sink.clone()),
+    };
+    let serve = tokio::spawn(async move {
+        let end = gateway.clone().serve(guard).await;
+        gateway.end_run().await;
+        end
+    });
     let name = match host {
         Host::ClaudeCode => "claude-code",
         Host::Codex => "codex-mcp-client",
@@ -89,8 +109,31 @@ pub fn raw(
 
 /// A Claude Code session, initialized when the revision is 2025-11-25.
 pub async fn session(mode: Mode, rev: Rev, registration: Registration, launch: Launch) -> Session {
-    let mut s = raw(mode, Host::ClaudeCode, rev, registration, launch);
-    if rev == Rev::Legacy {
+    initialized(raw(mode, Host::ClaudeCode, rev, registration, launch)).await
+}
+
+/// As [`session`], with a core that calls what each run's code lists ([`calling_core`]).
+#[allow(dead_code)] // used by the discovery rows of some test crates only
+pub async fn calling_session(
+    mode: Mode,
+    rev: Rev,
+    registration: Registration,
+    launch: Launch,
+) -> Session {
+    let core = Some(calling_core());
+    initialized(spawned(
+        mode,
+        Host::ClaudeCode,
+        rev,
+        registration,
+        launch,
+        core,
+    ))
+    .await
+}
+
+async fn initialized(mut s: Session) -> Session {
+    if s.rev == Rev::Legacy {
         let name = s.name.clone();
         let r = s
             .initialize(json!({"name": name, "version": "1.0.0"}))
@@ -143,12 +186,19 @@ impl Session {
         serde_json::from_str(&self.recv_line().await).unwrap()
     }
 
-    /// Waits until the first collection sweep of the serve task has ended (server-scale S5): a G search_tools reads
-    /// only the catalog.
+    /// Waits until the first collection sweep of the serve task has ended (server-scale S5): a search reads only the
+    /// catalog.
     pub async fn settled(&self) {
         timeout(Duration::from_secs(60), self.ds.swept())
             .await
             .expect("the first sweep ends within 60 s");
+    }
+
+    /// One discovery operation from a run of a [`calling_session`]: its in-code result.
+    #[allow(dead_code)] // used by the discovery rows of some test crates only
+    pub async fn discover(&mut self, name: &str, args: Value) -> Value {
+        let ran = self.call("run_code", discovery_run(name, &args)).await;
+        first_outcome(&ran)
     }
 
     pub fn id(&mut self) -> u64 {

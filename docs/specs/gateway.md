@@ -10,7 +10,7 @@
 
 | Mode | Public tools | Generated-code execution | Security claim | Deployment condition |
 |---|---|---|---|---|
-| G (default) | Exactly three: `search_tools(query, cursor)`, `get_tool_definition(server_id, tool_id)`, `run_code(code, input, timeout_seconds)` | A fresh JavaScript runtime in a Native Worker of this session ([ipc-protocol §1](ipc-protocol.md#1-run-state), [native-gate](native-gate.md)) runs any code that passes the admission checks of [§11.1](#111-execution-scope-and-fixtures) (frame, `announced` pairs, size caps); no grant is needed | Worker isolation by the Native requirements N-01–N-09 ([native-gate §8](native-gate.md#8-acceptance-tests-and-residual-risks)), credited at run time from the release conformance run ([native-gate §4](native-gate.md#4-capability-acceptance)); Broker authorization only after [N-10](#n-10) PASS | Host built-in Code Mode OFF. The same downstream server is not registered directly with the Host |
+| G (default) | Exactly one: `run_code(code, timeout_seconds)` | A fresh JavaScript runtime in a Native Worker of this session ([ipc-protocol §1](ipc-protocol.md#1-run-state), [native-gate](native-gate.md)) runs any code that passes the admission checks of [§11.1](#111-execution-scope-and-fixtures) (frame, `announced` pairs, size caps); no grant is needed | Worker isolation by the Native requirements N-01–N-09 ([native-gate §8](native-gate.md#8-acceptance-tests-and-residual-risks)), credited at run time from the release conformance run ([native-gate §4](native-gate.md#4-capability-acceptance)); Broker authorization only after [N-10](#n-10) PASS | Host built-in Code Mode OFF. The same downstream server is not registered directly with the Host |
 | H (optional, user setting) | Each downstream tool the Broker authorized, as its own MCP tool. No `run_code`. `search_tools` and `get_tool_definition` are not exposed until the M2 spec is revised and audited (§7 10) | The product runs nothing. No Worker. Results flow into Host code | No code-isolation claim. Only Broker authorization, credential custody and per-request budgets ([N-10](#n-10)) | Assumes Host built-in Code Mode ON. If it is off, the Host calls Broker-direct tools directly; this is allowed and authorized but is excluded from H measurements and claims. The same downstream server is not registered directly with the Host |
 | X (on hold) | Mixing G and Host Code Mode through Codex `direct_only_tool_namespaces` | — | — | On hold until that Codex feature is stable; reviewed again after it is stable |
 
@@ -64,13 +64,13 @@
   | Class | Requests | Active at once | Waits for a place at most |
   |---|---|---|---|
   | Run | `run_code` | scripts per Worker × Workers per session ([ipc-protocol §3](ipc-protocol.md#3-p0-limits)) | 60 s from acceptance |
-  | Direct | `get_tool_definition`, H Broker-direct calls, the session's first H tools/list | 4 | 5 s |
-  | Read | `search_tools`, a later H tools/list (they read memory only) | 1 | 5 s |
+  | Direct | H Broker-direct calls, the session's first H tools/list | 4 | 5 s |
+  | Read | a later tools/list (it reads memory only) | 1 | 5 s |
 
   One Broker-direct call is one request. Catalog collection steps ([§12.7](#127-catalog-projection-and-metadata)) are an internal requester of this same admission, not a nested one: a step takes one direct place only while no direct request waits, ignores runs and holds it for at most 3 s.
 - **Request-owned budget:** Each request has input 1 MiB, output 1 MiB, cumulative bridge receive 1 MiB and its own count of downstream requests: 160 for a `run_code` run, 32 for any other request. The downstream send and receive budgets are totals over every server the request reaches ([§10.7](#107-io-guard-admission-and-budgets)). Worker/bridge bytes and call counts keep accumulating in this budget, and intermediate stage transitions do not reset the counters. Each request also has its own deadline and trip.
-- **deadline:** `search_tools`, `get_tool_definition` and H Broker-direct calls get 40 s from processing start (the session's first H tools/list collects the catalog inside the 40 s, for at most 30 s, [§10.4](#104-tools-per-mode)). A `run_code` run has no single fixed deadline: its wait for a Worker, the Worker's answer to it and its run time of `timeout_seconds` are bounded one by one ([§11.8](#118-budgets-and-the-deadline-composition)). The Host-visible worst case, counted from the first byte of the request line, is 52 s for a direct call and `timeout_seconds` + 87 s for `run_code`, at most 3687 s; the plugin entry sets the Host's tool timeout above it.
-- **Charging:** The downstream request of a definition lookup and later authorized resource/prompt calls are charged once per downstream send; the pages of the collection steps of the session's first H tools/list are charged per step (8 sends and 1 MiB received each) under that list's request scope, outside the request's totals ([§10.4](#104-tools-per-mode)); `search_tools` and later H lists read the catalog and send nothing, and the sends of background collection steps are charged to no Host request ([§12.7](#127-catalog-projection-and-metadata)). Local operations with no real send need not charge the remote call count, but they use the request/queue/deadline/input-output budgets. Refused requests also bear admission/input-check costs and limits, and the remote call count is charged when the send starts. On excess, the request does not succeed truncated but ends with an explicit error. Decoders/HTTP bodies also do not allocate the whole body without limit before the cumulative check.
+- **deadline:** H Broker-direct calls get 40 s from processing start (the session's first H tools/list collects the catalog inside the 40 s, for at most 30 s, [§10.4](#104-tools-per-mode)). A `run_code` run has no single fixed deadline: its wait for a Worker, the Worker's answer to it and its run time of `timeout_seconds` are bounded one by one ([§11.8](#118-budgets-and-the-deadline-composition)). The Host-visible worst case, counted from the first byte of the request line, is 52 s for a direct call and `timeout_seconds` + 87 s for `run_code`, at most 3687 s; the plugin entry sets the Host's tool timeout above it.
+- **Charging:** The downstream request of a definition lookup and later authorized resource/prompt calls are charged once per downstream send; the pages of the collection steps of the session's first H tools/list are charged per step (8 sends and 1 MiB received each) under that list's request scope, outside the request's totals ([§10.4](#104-tools-per-mode)); a search and later H lists read the catalog and send nothing, and the sends of background collection steps are charged to no Host request ([§12.7](#127-catalog-projection-and-metadata)). Local operations with no real send need not charge the remote call count, but they use the request/queue/deadline/input-output budgets. Refused requests also bear admission/input-check costs and limits, and the remote call count is charged when the send starts. On excess, the request does not succeed truncated but ends with an explicit error. Decoders/HTTP bodies also do not allocate the whole body without limit before the cumulative check.
 - **Cache:** There is no cross-request cache of run results, definitions or Host input ([product §5](product.md#5-deferred-items-and-release-conditions)). Metadata that a request fetches itself (a definition lookup) is held only within that request's receive/output budget and is discarded when the request ends. The one cross-request store is the in-memory tool catalog of server-provided tool metadata that backs discovery ([§12.7](#127-catalog-projection-and-metadata)): it has total byte and tool limits, eviction, expiry and invalidation, is never written to disk and grants nothing. Host/model caches in performance comparisons continue to be measured separately from the product cache.
 - **Notifications:** Asynchronous change/progress notifications use the receive budget of every request with an operation open on that link ([§10.6](#106-synthetic-server-child-supervision-and-the-downstream-connection)). Notifications and control messages outside a request are limited per MCP connection to 32 messages and 1 MiB per fixed 5 s window, plus a queue of 32; on excess or a parse violation that connection is closed for the process (a violation never restarts a link, [§10.6](#106-synthetic-server-child-supervision-and-the-downstream-connection)). When a tools change invalidates the current metadata, that request ends with an explicit error, that server's catalog entry drops to `pending` ([§12.7](#127-catalog-projection-and-metadata)) and no synchronous endless re-discovery is done.
 - **Connections:** At most 32 allowed server connections per session; the registry allows at most 64 effective servers, one link each, and at most 8 links are live at once, stdio and HTTP together ([§10.2](#102-settings-profiles-and-registration), [§10.6](#106-synthetic-server-child-supervision-and-the-downstream-connection)). A link starts on need (a call, a definition lookup or a catalog collection step), charged to no request, and starts again after a normal stop or, for a later request, after an exit, a start timeout or a failed start; 3 failed starts or unrequested exits since the link's last normal stop close it for the process (§10.6). No separate, unaccounted discovery path exists outside the given connections/requests: collection steps carry their own budget ([§12.7](#127-catalog-projection-and-metadata)). A server connection is the MCP binding; for a remote server ([§13](#13-m4-first-change-microsoft-learn-read-only-connection)) the HTTP connections are one per send, one per open request at a time ([§13.4](#134-transport-a-gateway-owned-peer-behind-the-guard)), are not server connections and are bounded by each request's send budget.
@@ -241,8 +241,10 @@ This section is the binding contract of the first M2 change as P4 amends it: the
 
 ### 10.4 Tools per mode
 
-- G lists exactly three tools and H never lists them:
-  - `search_tools {query: string (1–256 chars), cursor?: string}`, described as "Searches the allowed tools; a tool matches when each word of the query is in its server_id, tool_id, title or description (case-insensitive); 20 at a time. The Host-side form of tools.search, for a look before writing a script.": the query is lowercased
+- G lists `run_code` alone and H never lists it:
+  - `run_code {code: string, timeout_seconds?: integer}`, described as "Runs JavaScript over the registered MCP servers' tools; returns the last expression. await tools.call(server_id, tool_id, args) gives {content, structuredContent, isError}; isError is not thrown. Calls run in parallel, at most 128 a run: await writes one by one. Return your answer and a short sample, not all data, in the same run.", with the input schema `{"type":"object","properties":{"code":{"type":"string"},"timeout_seconds":{"type":"integer","maximum":3600,"default":120}},"required":["code"],"additionalProperties":false}` and `_meta` `{"anthropic/alwaysLoad": true}`. The Gateway still accepts and ignores `input` (it counts in the 1 MiB of code plus input) and refuses a `timeout_seconds` outside 1 to 3600 as `InvalidRequest`; the schema only stops advertising them: [§11](#11-m2-second-change-run_code-relay-contract).
+- `search_tools` and `get_tool_definition` are no MCP tools in G: a `tools/call` of either name gets the unknown-tool answer of the table below. They stay the route names of the in-code `tools.search` and `tools.describe` ([§11.6](#116-reserved-discovery-id-routing-authorization-and-accounting)), whose results are defined here:
+  - `tools.search(query, cursor)` (`query` a string of 1–256 characters, `cursor` an optional string): the query is lowercased
     and split at Unicode whitespace into words, and a tool matches when every word is a substring of at least one of its
     server ID, tool_id, sanitized title or sanitized description, each lowercased (different words may be found in
     different fields, in any order; a query of whitespace only has no word and matches every tool). It searches the tools
@@ -251,28 +253,29 @@ This section is the binding contract of the first M2 change as P4 amends it: the
     server. It reads the catalog only and sends nothing: it starts no link, waits for none and charges no downstream
     send; a server whose `allow` is `[]` has no entry and is skipped. `cursor` is the decimal offset the previous page
     returned into that recomputed ordering; any other value is `InvalidRequest`. Result `structuredContent`:
-    `{items:[{server_id, tool_id, title?, description}], next_cursor?, incomplete?}`, and one text block holding the same
-    JSON. When some effective server with a non-empty `allow` has no `ready` entry, `structuredContent` and its JSON
-    text carry `"incomplete": true`, and the text block names each such server after the JSON, one line per server in
-    ID order, each preceded by a newline: `server <id> pending` (the entry is `pending`) or
-    `server <id> unavailable: <Code>` (the entry is `failed`; `<Code>` is its reason, the error code's name with no
-    value: `Busy` while the server waits for a live place, `Timeout` for a start that passed its bound); `isError`
-    stays false. Only a failure of the request itself (an invalid input, a limit, the deadline or a trip) ends the whole search with its error.
-  - `get_tool_definition {server_id, tool_id}`, described as "Returns the definition of one allowed tool, with its TS declaration. The Host-side form of tools.describe, for a look before writing a script.": `decide` first, then the named server's tools/list alone, until the
+    `{items:[{server_id, tool_id, title?, description, ts}], next_cursor?, incomplete?}`, and one text block holding the same
+    JSON. Each item's `ts` is the search form of the TS declaration of [§11.7](#117-ts-declarations). When some effective
+    server with a non-empty `allow` has no `ready` entry, `incomplete` is an object with one member per such server in ID
+    order, `"pending"` (the entry is `pending`) or `"unavailable: <Code>"` (the entry is `failed`; `<Code>` is its reason,
+    the error code's name with no value: `Busy` while the server waits for a live place, `Timeout` for a start that passed
+    its bound); `isError` stays false. Only a failure of the request itself (an invalid input, a limit, the deadline or a
+    trip) ends the whole search with its error.
+  - `tools.describe(server_id, tool_id)`: `decide` first, then the named server's tools/list alone, until the
     tool is found; an allowed tool present there returns
     `{server_id, tool_id, title?, description, input_schema, output_schema?, ts}`, where `ts` is the TS declaration of
     [§11.7](#117-ts-declarations). An unknown server and a denied pair give the same denial with no send; an unavailable
     server gives its own error code. It starts the named server's link on need ([§10.6](#106-synthetic-server-child-supervision-and-the-downstream-connection)) and reads that server's live listing; it neither reads nor updates the catalog, and with no live place within 10 s it returns the Gateway `isError` result `Busy`.
-  - `run_code {code: string, input?: any, timeout_seconds?: integer 1–3600}`, described as "Runs JavaScript in an isolated Worker with no file, network or process access; this tool alone finds and calls the allowed tools. Each call gets a fresh JavaScript runtime. In one run, tools.search(query) and tools.describe(server_id, tool_id) find them and await tools.call(server_id, tool_id, args) calls them. All three return Promises; Promise.all, allSettled and race work. tools.wait(ms) resolves after ms and sends nothing: to poll, wait between status calls. A run ends only after every call and wait it started has finished. At most 8 calls run at once and may finish in any order: await writes one by one when order matters. The value of the last expression statement is returned as JSON; there is no top-level return. No other timers. The input argument is ignored. timeout_seconds: 1 to 3600, default 120. Limits: 64 KiB code, 128 calls, 1 MiB result.": [§11](#11-m2-second-change-run_code-relay-contract).
 - Server instructions (G only): the `initialize` result (2025-11-25) and the `server/discover` result (2026-07-28)
   carry `instructions`, built at start from the registry snapshot and the mode with no read, start or send: the first
   line
-  "local-codemode gateway to the MCP servers the user registered: run_code alone is enough; in its JavaScript, tools.search, tools.describe and tools.call find and call their tools. search_tools and get_tool_definition do the first two from the Host."
+  "Use run_code when a task needs data or actions of the MCP servers the user registered, even if none is named: in its JavaScript, tools.search, tools.describe and tools.call find and call their tools. Not for work that needs no such server."
   and, when at least one effective server has an `allow` other than `[]` (the §10.5 decision allows `Server(id)`),
   a line feed and "Registered servers (server_id): " followed by those server IDs in ID order, separated by ", ".
   Nothing else goes in: no tool name, title, description or other text from a server, no catalog state, value, path or
-  Host name. With at most 64 IDs of at most 32 bytes the text is at most 2,454 ASCII characters, and no ID is left out.
+  Host name. With at most 64 IDs of at most 32 bytes the text is at most 2,446 ASCII characters, and no ID is left out.
   It describes the running snapshot; a settings change shows from the next process (§12.2). H sends no instructions.
+- Loading from the first request: G sets `_meta` `anthropic/alwaysLoad` on `run_code` only, and the Codex plugin manifest
+  sets `omit_tools_from` `["deferred"]` in its server entry ([workspace §1](workspace.md#1-actual-root-layout)).
 - H lists one tool per tool that is allowed and in the `ready` catalog entries of the effective servers
   ([§12.7](#127-catalog-projection-and-metadata)), in server-ID order and each server's order, named
   `<server_id>__<tool_id>`, with title, description, inputSchema and outputSchema. A later H tools/list answers at once from
@@ -293,8 +296,8 @@ This section is the binding contract of the first M2 change as P4 amends it: the
   not forwarded, so Host permission rules cannot loosen on downstream claims. An H call splits the name at its first
   `__`, runs §10.5, then sends one downstream tools/call for exactly the released name and arguments; it does not fetch
   the definition again and needs no prior listing.
-- H list changes: the H tools capability advertises `listChanged: true` (G keeps `false`, since its three tools never
-  change). After the first H publication, each change of the published set (an entry becomes `ready`, its tools change,
+- H list changes: the H tools capability advertises `listChanged: true` (G keeps `false`, since its one tool never
+  changes). After the first H publication, each change of the published set (an entry becomes `ready`, its tools change,
   or it goes away; a refresh with the same tools changes nothing) sends `notifications/tools/list_changed` to a 2025-11-25
   Host. A 2026-07-28 Host gets no notification, because that revision ties list changes to a subscription this Gateway
   does not offer, and sees the change on its next `tools/list`; this is recorded as a residual. A notification grants
@@ -315,10 +318,10 @@ Denial is indistinguishable per route (no existence oracle):
 
 | Route | Not allowed, unknown, or no registration | Malformed input |
 |---|---|---|
-| G `search_tools` | The tool is absent from the items; no other signal | `InvalidRequest` result |
-| G `get_tool_definition` | `AuthorizationDenied` result, same detail for both | `InvalidRequest` result |
+| G `tools.search` in a run | The tool is absent from the items; no other signal | `InvalidRequest` result, received in the run |
+| G `tools.describe` in a run | `AuthorizationDenied` result, same detail for both, received in the run | `InvalidRequest` result, received in the run |
 | H tools/list | The tool is absent | — |
-| H tools/call (also any G-only name in H and any synth name in G) | JSON-RPC `-32602` "unknown tool", same message for both | JSON-RPC `-32602` "invalid arguments" |
+| H tools/call (also any G-only name in H; any synth name, `search_tools` and `get_tool_definition` in G) | JSON-RPC `-32602` "unknown tool", same message for both | JSON-RPC `-32602` "invalid arguments" |
 
 ### 10.5 Broker decision
 
@@ -375,7 +378,7 @@ Denial is indistinguishable per route (no existence oracle):
   the failure. A child created afterwards is in the Job from creation. It is created suspended and resumed only after the
   check that its process is in the Job passes (Child start below), so a child that fails the check never runs. The
   Gateway's death at any moment ends a child that is in the Job.
-- Start (stdio): a registered stdio server whose `allow` is not `[]` starts on need, when a call, a `get_tool_definition` or a catalog collection step needs it and its link is not open (Links below),
+- Start (stdio): a registered stdio server whose `allow` is not `[]` starts on need, when a call, a run's `tools.describe` or a catalog collection step needs it and its link is not open (Links below),
   and `serve` itself starts none. The executable is the entry's
   `command`, resolved once per start: an absolute path is used as written; a bare name is searched in the absolute
   entries of the Gateway's own `PATH`, in order, trying `.exe`, `.cmd` and `.bat` when the name has no extension,
@@ -436,8 +439,8 @@ Denial is indistinguishable per route (no existence oracle):
   prefers 2026-07-28 and accepts every revision rmcp 3.13 defines (§10.9); an HTTP link prefers 2026-07-28 and, after a
   legacy signal, accepts 2025-11-25, 2025-06-18 and 2025-03-26 with a session ([§13.6](#136-negotiation-and-era)). The downstream peer's SDK list cache is disabled before its first request, with no
   stale fallback. Any other negotiated revision closes the link with `ProtocolError`.
-- A call or `get_tool_definition` that needs a link that is not open starts it (live places, below) and waits for it
-  within its own deadline, a link already starting included; `search_tools` and a later H tools/list read the catalog and
+- A call or a run's `tools.describe` that needs a link that is not open starts it (live places, below) and waits for it
+  within its own deadline, a link already starting included; `tools.search` and a later H tools/list read the catalog and
   neither start nor wait for a link (the session's first H tools/list collects, §10.4).
 - Several open requests: one link carries the open requests of unrelated runs and direct requests at once; JSON-RPC
   pairs replies by ID. A server with shared state (a browser page, a REPL, a transaction) can mix them, so
@@ -480,8 +483,8 @@ Denial is indistinguishable per route (no existence oracle):
   With no candidate the start waits for one for at most 10 s, inside the needing request's own deadline. When the 10 s pass
   first, the call ends with the capacity refusal: for an H tool call a Gateway result `Busy` with `not_dispatched`; for a
   call relayed from a run, `not_dispatched` with `ServerUnavailable` (the IPC's closed error set has no `Busy`); for
-  `get_tool_definition`, the Gateway `isError` result `Busy`, which a run's `tools.describe` receives as
-  `response_received` with the same result minus `resultType`, as for every discovery result
+  a run's `tools.describe`, the Gateway `isError` result `Busy`, which the script receives as
+  `response_received`, as for every discovery result
   ([§11.6](#116-reserved-discovery-id-routing-authorization-and-accounting)). When the request's deadline passes first, the
   request ends with `Timeout`. A collection step does not wait ([§12.7](#127-catalog-projection-and-metadata)).
 - Idle stop and normal stops: an open link without `keepAlive` and with no downstream request in flight that has been
@@ -623,7 +626,7 @@ what the guard admits. The SDK line limits are set as well but are not the enfor
   `UnsupportedHost`, `MissingCapability`, `PolicyNotEnforceable`, `IsolationSetupFailed`, `VerificationFailed`,
   `WorkerTerminated`, `CleanupFailed`, `RuntimeError` and `Cancelled` ([§11.9](#119-the-run_code-host-result)).
 - `Busy` is also the capacity refusal of [§10.6](#106-synthetic-server-child-supervision-and-the-downstream-connection): no live
-  place came free within 10 s. An H call gets the Gateway result `Busy` with `not_dispatched`, `get_tool_definition` the Gateway
+  place came free within 10 s. An H call gets the Gateway result `Busy` with `not_dispatched`, a run's `tools.describe` the Gateway
   `isError` result `Busy`, and a call relayed from a run is `not_dispatched` with `ServerUnavailable` (§11.6). It is also the
   admission refusal of §10.7, a JSON-RPC error on every route, and a `run_code` run that got no Worker in time
   ([§11.2](#112-process-chain-and-relay-transport)).
@@ -882,7 +885,7 @@ This section owns the `limit` detail `{kind, observed}` of every `ResourceLimitE
 | Downstream sends exhausted, tool call | Gateway, `not_dispatched` ErrorBody | `ResourceLimitExceeded` | `downstream_sends` | 161 for a run (sends made stay at most 160) |
 | Downstream receive over 1 MiB, tool call | Gateway, `outcome_unknown` ErrorBody | `ResourceLimitExceeded` | `downstream_receive_bytes` | bytes read before the stop: a lower bound |
 | One reply to a `tools/list` or `tools/call` over 1 MiB (§10.7) or over an HTTP size cap (§13.4) | Gateway, `outcome_unknown` ErrorBody, or discovery `codemode.limit` | `ResourceLimitExceeded` | `downstream_receive_bytes` | bytes read; over HTTP a lower bound |
-| Discovery sends exhausted or receive over 1 MiB | Gateway result `codemode.limit` (§11.9), Host and in-code alike | `ResourceLimitExceeded` | `downstream_sends`; `downstream_receive_bytes` | 33 for a direct request's sends; otherwise as the two rows above |
+| Discovery sends exhausted or receive over 1 MiB | Gateway result `codemode.limit` (§11.9) | `ResourceLimitExceeded` | `downstream_sends`; `downstream_receive_bytes` | as the two rows above |
 | Host response over 1 MiB | Gateway result `codemode.limit` (§11.9) | `ResourceLimitExceeded` | `host_response_bytes` | serialized wire bytes of the response counted before the refusal |
 
 The heap, time and CPU values and what happens to the other runs of a shared Worker are owned by
@@ -955,20 +958,20 @@ This section owns the thrown errors.
   order:
   1. a `call_id` out of order, or more open calls than a run may have (§11.3), is a relay violation;
   2. `(__codemode__, search_tools)` and `(__codemode__, get_tool_definition)` run the existing `tools.rs` `search` and
-     `definition` helpers with the run's scope; those helpers call `decide` for every downstream target as on the Host
-     path ([§10.5](#105-broker-decision)). The outcome is always `response_received` with
-     the Host operation's result (discovery mapping below);
+     `definition` helpers with the run's scope; those helpers call `decide` for every downstream target
+     ([§10.5](#105-broker-decision)). The outcome is always `response_received` with
+     the result as §10.4 defines (discovery mapping below);
   3. any other name under `__codemode__` is `not_dispatched`, `AuthorizationDenied`, with no send (the only discovery
      path that throws in the script);
   4. every other pair goes through `decide(Target::Tool)`; a denial is `not_dispatched`, `AuthorizationDenied`, same
      message for unknown and not allowed, with no send; an allowed call sends one downstream tools/call through
      `RequestScope::call_tool`.
   No parallel authorization function, internal-service registry, run-result cache or nested admission exists; catalog collection ([§12.7](#127-catalog-projection-and-metadata)) is a separate internal requester of the one admission, never nested inside a run's.
-- Discovery mapping, separate from downstream tool calls. Each discovery result equals what the Host operation returns
-  in the same session, minus the revision envelope field `resultType`, and reaches the Worker as `response_received`
+- Discovery mapping, separate from downstream tool calls. Each discovery result is the result §10.4 defines, without
+  `resultType`, and reaches the Worker as `response_received`
   with that result, which the script receives as a returned value:
 
-| Discovery event | Result (Host and in-code alike) | Ledger |
+| Discovery event | Result | Ledger |
 |---|---|---|
 | Success | application JSON, its text block and `structuredContent` | metadata sends made |
 | Invalid input (schema, cursor) | Gateway `isError` result, `InvalidRequest` | 0 sends |
@@ -979,7 +982,7 @@ This section owns the thrown errors.
 
   A discovery result with `ResourceLimitExceeded` carries the Gateway's `codemode.limit` (§11.4, §11.9) in both places.
   A search reads the catalog only and makes no send (no `metadata_sends`); a server without a `ready` entry leaves it a
-  success, marked `incomplete` and named in the fixed line of [§10.4](#104-tools-per-mode); only a failure of the request
+  success, named in its `incomplete` object ([§10.4](#104-tools-per-mode)); only a failure of the request
   itself (a limit, the deadline, a trip) gives the error rows above for a search.
   Discovery sends count as `metadata_sends` only, never as `tool_sends`; no discovery outcome is `not_dispatched`
   except the unknown reserved name, which makes no send.
@@ -1030,9 +1033,12 @@ This section owns the thrown errors.
 
 ### 11.7 TS declarations
 
-- `get_tool_definition` results (Host and in-code) carry `ts`: a string generated by `src/ts.rs` from the tool's
+- `tools.describe` results and `tools.search` items carry `ts`: a string generated by `src/ts.rs` from the tool's
   `input_schema` and `output_schema`, never placed in the `run_code` description and never evaluated or compiled.
-- Form: a JSDoc block with the sanitized description, then `type Input = <T>;` and, when an output schema exists,
+- Search form (the `ts` of a search item): no JSDoc block, only `type Input = <T>;` and, when an output schema exists,
+  one line feed and `type Output = <T>;`, with the mapping and limits below. Over 1,024 bytes (UTF-8), `ts` is the fixed
+  text `/* declaration over 1 KiB: use tools.describe */`. The 16 KiB rule below stays for `tools.describe`.
+- `tools.describe` form: a JSDoc block with the sanitized description, then `type Input = <T>;` and, when an output schema exists,
   `type Output = <T>;`. Mapping: `string`, `number` and `integer` (`number`), `boolean`, `null`; `array` with
   `items` (`T[]`); `object` with `properties` and `required` (optional `?`; `additionalProperties` adds
   `[key: string]: unknown`); `enum` and `const` of JSON scalars (literal unions); `anyOf` and `oneOf` (unions);
@@ -1100,7 +1106,7 @@ default 120 (T below); the Gateway and the core each refuse anything else.
 
 ### 11.9 The `run_code` Host result
 
-- Gateway checks before a run is queued for a Worker: the schema of [§10.4](#104-tools-per-mode) (`code` a string,
+- Gateway checks before a run is queued for a Worker: the argument check of [§10.4](#104-tools-per-mode) (`code` a string,
   optional `input`, optional `timeout_seconds`; outside 1 to 3600 is `InvalidRequest`), the input cap and the self-Job
   (§11.2). `run_code` needs no grant ([§12.5](#125-the-decision)). Their refusals are the §10.8 Gateway results
   `{"codemode": {"error": <code>}}` with no `run` object.
@@ -1109,11 +1115,45 @@ default 120 (T below); the Gateway and the core each refuse anything else.
 - With a `result` frame, `run` is `{run_id, status, cleanup, error?, calls}`: `error` is the ExecutionResult error
   (`{code, stage, message, limit?}`), and each `calls` entry is the core's `{call_id, state, rpc_error_code?, error?}`
   merged with the §11.6 ledger fields.
-- Completed with cleanup `deferred` (or `verified`): `isError` absent; `structuredContent` = `{"value": <output.value>,
-  "codemode": {"run": run}}`; `content` = output.content when it is non-empty (§11.5 explicit form), else one text block
-  holding output.value as compact JSON; `_meta` = the Gateway origin key. `deferred` is the run's success and no claim
-  about the Worker's end, which comes later (§11.10).
-- Every other ExecutionResult: `isError: true`; one text block of up to three lines, `<fixed message of the code>`,
+- The Host result of a run with a `result` frame or a `run` object. Terms:
+  - **good run**: status `completed`, cleanup `verified` or `deferred`, an output, and every `calls` entry has state
+    `response_received` with neither `rpc_error_code` nor `error` (no calls at all is good). A downstream `isError: true`
+    result is a received result.
+  - **problem run**: the same, except that at least one entry is refused (`not_dispatched`), failed (`rpc_error_code` or
+    `error`) or has an unknown outcome (`outcome_unknown`, `cancel_requested`).
+  - **failed run**: every other ExecutionResult, and a run without a `result` that has a `run` object (below).
+
+  V is `output.value` after the copy removal below. The explicit form is a completion value made by `tools.result` with
+  non-empty `content` (§11.5). `deferred` is the run's success and no claim about the Worker's end, which comes later
+  (§11.10).
+
+  | Run | `isError` | `structuredContent` | `content` | `_meta` |
+  |---|---|---|---|---|
+  | good | absent | `{"value": V}` | one text block: the compact JSON of `structuredContent` | the origin key and `"io.github.wotjr1649.local-codemode/run": run` |
+  | problem | absent | `{"value": V, "codemode": {"run": run}}`, plus `codemode.message` when the message rule below gives a problem run one (row 6, the closing sentence or both) | one text block: the compact JSON of `structuredContent` | the origin key |
+  | good or problem, explicit form | absent | absent | `output.content`, then, unless the object the row above would hold is exactly `{"value": null}`, one text block with that object's compact JSON | as the row above |
+  | failed | `true` | `{"codemode": {"error": <code>, "message": <codemode.message>, "run": run}}`, plus `codemode.limit` where set below | one text block: the three lines of this section, the first line `codemode.message` in place of the code's fixed message | the origin key |
+  | Gateway refusal without `run` (schema, input cap, self-Job, `Busy`, `Cancelled`, a failed Worker start) | `true` | unchanged (§10.8) | unchanged | unchanged |
+
+- Copy removal (nothing reaches the model twice): in V, for each object that has a `structuredContent` member that is not `null` and a `content` member that is an array, every element of that array that is an object with exactly the members `type` (`"text"`) and `text` (a string) whose text parses as strict JSON (one value, no duplicate member) equal to that `structuredContent` and writes each of its numbers as the f64 it parses to prints (at most 17 significant digits, zeros at either end not counted, the same digits as that f64's shortest form or as its correctly rounded form of that length) is removed from the array. So a text leaves only when the value shows the model all it says, and a copy written with more than 17 significant digits stays. The Gateway's `serde_json` has the feature `float_roundtrip`, because without it the float parse can be one unit off in the last place (`0.9149486631096431` reads as `0.9149486631096432`): that alters such numbers in every result that passes the Gateway and lets the copy check, which parses the text with the same error, drop the correct text beside the altered value. Nothing else changes: other blocks, the order of the rest, every other member and every other value stay, and `1` and `1.0` count as different. The walk is iterative and visits each container of V once (V is at most 1 MiB, so at most 1 MiB of text is parsed). It applies to the Host result of the run only, the explicit form's value included, and never to the script, the Worker, the relay, the ledger or the bridge accounting.
+- `codemode.message` of a failed run is the first row below that applies, else the fixed message of its code (§10.8). After
+  it, separated by one space, comes the closing sentence
+  `Calls with tool_sends 1 ran or may have run: check them before you run again.` when at least one `calls` entry has
+  `tool_sends` 1 or more. A problem run carries row 6 when it applies, then the closing sentence when at least one entry
+  has an unknown outcome (`outcome_unknown`) or a cancelled call (`cancel_requested`); either alone when only it applies,
+  and no message when neither does. Each text is a fixed ASCII string of the Gateway. Only row 5 reads script-controlled
+  text, and all it can do is add its fixed hint.
+
+  | Row | Applies when | `codemode.message` |
+  |---|---|---|
+  | 1 | the code is `Timeout` | `The run passed timeout_seconds (default 120, at most 3600) and its result is lost.` |
+  | 2 | `run.error.limit.kind` is `tool_calls` | `The run stopped at its 129th tool call (at most 128 a run): do the rest in a new run.` |
+  | 3 | `run.error.limit.kind` is `worker_result_bytes`, or `codemode.limit.kind` is `host_response_bytes` | `The result is over the 1 MiB limit and is lost. Return less: your answer and a short sample.` |
+  | 4 | `run.error.limit.kind` or `codemode.limit.kind` is `bridge_bytes` | `The replies to this run's calls passed the run's limit together and the run stopped. Fetch less in one run.` |
+  | 5 | the code is `RuntimeError` and `run.error.message` contains `setTimeout`, `setInterval` or `setImmediate` | `There are no timers in a run: use await tools.wait(ms).` |
+  | 6 | a `calls` entry has `error.code` `AuthorizationDenied` | `A tool call was refused: the tool is unknown or not allowed. Find the allowed tools with tools.search(query).` |
+
+- Every other ExecutionResult: `isError: true`; one text block of up to three lines, `<codemode.message>`,
   `error: <code> at <stage>: <message>` and `cleanup: <cleanup>`, joined by a newline with none at the end, where
   `<code>`, `<stage>`, `<message>` and `<cleanup>` are `run.error` and `run.cleanup` as the core reported them: the
   `error:` line is left out without `run.error` and `: <message>` when it is empty, and each value goes through the
@@ -1122,17 +1162,17 @@ default 120 (T below); the Gateway and the core each refuse anything else.
   other two are the core's report, which the Gateway does not rewrite (a Gateway override such as `CleanupFailed` can
   sit above a `cleanup` line that says otherwise). The message is script-controlled text, untrusted data for the Host's
   model. A Gateway result with no `run` object keeps the fixed message alone. `structuredContent` =
-  `{"codemode": {"error": <code>, "run": run}}`; `_meta` = the origin key. The code is `error.code` when present, else
+  `{"codemode": {"error": <code>, "message": <codemode.message>, "run": run}}`; `_meta` = the origin key. The code is `error.code` when present, else
   `Timeout` for `timed_out` and `Cancelled` for `cancelled`. No output is shown on failure
   ([ipc-protocol §4](ipc-protocol.md#4-message-bodies-and-correlation)).
 - Gateway-owned limit detail: a Gateway result with `ResourceLimitExceeded` carries `codemode.limit` =
   `{kind, observed}` with exactly those two fields, `kind` from the Gateway rows of §11.4 and `observed` a JSON integer
   `0..2^53-1`. It is the Gateway's field, separate from the core's `run.error`, which it never sets or overwrites. It
-  appears in `run_code` results and in the G discovery results (Host operations and in-code alike, so parity holds);
+  appears in `run_code` results and in the in-code discovery results;
   H mode results do not carry it.
 - A response over 1 MiB becomes the failure form with `ResourceLimitExceeded`, `codemode.limit`
-  `host_response_bytes`, and the same `run` without value or content; a completed run keeps `run.error` absent. All blocks
-  of the §11.4 union are expressible in both Host revisions; `structuredContent` is always an object.
+  `host_response_bytes`, its `codemode.message`, and the same `run` without value or content; a completed run keeps `run.error` absent. All blocks
+  of the §11.4 union are expressible in both Host revisions; `structuredContent` is an object whenever present.
 - A run without a `result`:
   - never sent to a core: the Gateway's own result without `run` (`Busy`, `Cancelled`, or the error of the failed Worker
     start that held it);
@@ -1144,7 +1184,7 @@ default 120 (T below); the Gateway and the core each refuse anything else.
   `run_code` only: `UnsupportedHost`, `MissingCapability`, `PolicyNotEnforceable`, `IsolationSetupFailed`,
   `VerificationFailed`, `WorkerTerminated`, `CleanupFailed`, `RuntimeError` and `Cancelled`, each with a fixed
   message. `run_code` errors carry no `call_state`.
-- G still lists exactly three tools and H none of them.
+- G lists `run_code` alone; H never lists it.
 
 ### 11.10 Lifecycle, stop causes and the run lock
 
@@ -1207,7 +1247,7 @@ Downstream unknown states stay `outcome_unknown` without retry in every row.
   same files.
 - MCP vectors have a `core` field (a scripted core peer, like the scripted synth peer) and hold `run_code` cases for both
   Host revisions against normal and `--legacy-only` synth: success with a value, explicit blocks, every §11.9 failure
-  form, discovery parity, and `ts`.
+  form, the in-code discovery results, and `ts`.
 - The vectors READMEs record the SHA-256 of each file; changed and new files need the owner's approval, as
   [§10.9](#109-mcp-generations-and-golden-vectors) requires.
 

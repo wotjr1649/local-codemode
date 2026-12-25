@@ -1,4 +1,4 @@
-//! R4: the G discovery tools, the H Broker-direct list and call, text sanitizing, cache hints and the per-route
+//! R4: the G tool, discovery, the H Broker-direct list and call, text sanitizing, cache hints and the per-route
 //! denial table. Every decision goes through `broker::decide`; every downstream message through [`RequestScope`].
 //! Search and the H list read the Gateway's tool catalog (server-scale S5, S6); a definition is fetched live.
 
@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use rmcp::model::{
     CacheScope, CallToolRequestParams, CallToolResult, ContentBlock, ErrorData, JsonObject,
-    ListToolsResult, PaginatedRequestParams, ResultType, Tool,
+    ListToolsResult, MetaObject, PaginatedRequestParams, ResultType, Tool,
 };
 use serde_json::{Map, Value, json};
 
@@ -19,6 +19,7 @@ use crate::record::Code;
 use crate::result::{self, NOT_DISPATCHED};
 use crate::settings::{Mode, Transport};
 
+/// With [`GET_TOOL_DEFINITION`], the tool IDs of the reserved in-code route; G lists neither.
 pub const SEARCH_TOOLS: &str = "search_tools";
 pub const GET_TOOL_DEFINITION: &str = "get_tool_definition";
 pub const RUN_CODE: &str = "run_code";
@@ -47,7 +48,7 @@ pub fn sanitize(text: &str) -> String {
 
 /// The first line of the G server instructions; one line, since Codex shows only a first line of at most 250
 /// characters.
-const INSTRUCTIONS: &str = "local-codemode gateway to the MCP servers the user registered: run_code alone is enough; in its JavaScript, tools.search, tools.describe and tools.call find and call their tools. search_tools and get_tool_definition do the first two from the Host.";
+const INSTRUCTIONS: &str = "Use run_code when a task needs data or actions of the MCP servers the user registered, even if none is named: in its JavaScript, tools.search, tools.describe and tools.call find and call their tools. Not for work that needs no such server.";
 
 /// The server instructions of this start, G only. Only the user's server IDs go in: text from a server is untrusted
 /// and the instructions are a trusted place.
@@ -81,35 +82,16 @@ fn object(v: Value) -> Arc<JsonObject> {
     }
 }
 
-/// The three G tools.
+/// The G tool.
 pub fn g_tools() -> Vec<Tool> {
-    let tool = |name: &'static str, description: &'static str, schema: Value| {
-        Tool::new(name, description, object(schema))
-    };
-    vec![
-        tool(
-            SEARCH_TOOLS,
-            "Searches the allowed tools; a tool matches when each word of the query is in its server_id, tool_id, title or description (case-insensitive); 20 at a time. The Host-side form of tools.search, for a look before writing a script.",
-            json!({"type": "object", "properties": {
-                "query": {"type": "string", "minLength": 1, "maxLength": 256},
-                "cursor": {"type": "string"}},
-                "required": ["query"], "additionalProperties": false}),
-        ),
-        tool(
-            GET_TOOL_DEFINITION,
-            "Returns the definition of one allowed tool, with its TS declaration. The Host-side form of tools.describe, for a look before writing a script.",
-            json!({"type": "object", "properties": {
-                "server_id": {"type": "string"}, "tool_id": {"type": "string"}},
-                "required": ["server_id", "tool_id"], "additionalProperties": false}),
-        ),
-        tool(
-            RUN_CODE,
-            "Runs JavaScript in an isolated Worker with no file, network or process access; this tool alone finds and calls the allowed tools. Each call gets a fresh JavaScript runtime. In one run, tools.search(query) and tools.describe(server_id, tool_id) find them and await tools.call(server_id, tool_id, args) calls them. All three return Promises; Promise.all, allSettled and race work. tools.wait(ms) resolves after ms and sends nothing: to poll, wait between status calls. A run ends only after every call and wait it started has finished. At most 8 calls run at once and may finish in any order: await writes one by one when order matters. The value of the last expression statement is returned as JSON; there is no top-level return. No other timers. The input argument is ignored. timeout_seconds: 1 to 3600, default 120. Limits: 64 KiB code, 128 calls, 1 MiB result.",
-            json!({"type": "object", "properties": {"code": {"type": "string"}, "input": {},
-                "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": MAX_TIMEOUT_SECONDS}},
-                "required": ["code"], "additionalProperties": false}),
-        ),
-    ]
+    let schema = json!({"type": "object", "properties": {"code": {"type": "string"},
+        "timeout_seconds": {"type": "integer", "maximum": MAX_TIMEOUT_SECONDS, "default": DEFAULT_TIMEOUT_SECONDS}},
+        "required": ["code"], "additionalProperties": false});
+    // Claude Code otherwise defers an MCP tool behind a search request.
+    let mut meta = MetaObject::new();
+    meta.insert("anthropic/alwaysLoad".into(), json!(true));
+    let description = "Runs JavaScript over the registered MCP servers' tools; returns the last expression. await tools.call(server_id, tool_id, args) gives {content, structuredContent, isError}; isError is not thrown. Calls run in parallel, at most 128 a run: await writes one by one. Return your answer and a short sample, not all data, in the same run.";
+    vec![Tool::new(RUN_CODE, description, object(schema)).with_meta(meta)]
 }
 
 /// A Host-facing list with the most conservative cache hints of the Host revision (none in 2025-11-25).
@@ -323,31 +305,9 @@ pub async fn h_call(
     result::present_call(scope.call_tool(&target, call).await, modern_host, id)
 }
 
-/// G tools/call of the two discovery tools (`run_code` is the server's, m2-run-code R9); any other name is an unknown
-/// tool. What the lookup left out goes to `omitted`.
-pub async fn g_call(
-    registration: &Registration,
-    principal: &Principal,
-    scope: &RequestScope<'_>,
-    params: CallToolRequestParams,
-    modern_host: bool,
-    id: &Value,
-    omitted: &mut Omitted,
-) -> Result<CallToolResult, ErrorData> {
-    let name = params.name.as_ref();
-    if ![SEARCH_TOOLS, GET_TOOL_DEFINITION].contains(&name) {
-        return Err(result::unknown_tool());
-    }
-    let args = params.arguments.unwrap_or_default();
-    let (out, left_out) =
-        discovery(registration, principal, scope, name, &args, modern_host, id).await;
-    *omitted = left_out;
-    Ok(out)
-}
-
-/// One discovery operation as the Host gets it, shaped for the Host revision; the in-code path (m2-run-code R6) uses
-/// the same result minus `resultType`. A result over the response cap carries `host_response_bytes` (R9). Returned
-/// with what the lookup left out (S8).
+/// One discovery operation as a run's `tools.search` or `tools.describe` gets it, once the caller has taken off
+/// `resultType`. A result over the response cap carries `host_response_bytes` (R9). Returned with what the lookup
+/// left out (S8).
 pub async fn discovery(
     registration: &Registration,
     principal: &Principal,
@@ -399,10 +359,9 @@ fn fields<'a>(
     )
 }
 
-/// Application JSON: structuredContent and one text block holding the same JSON, then `notes` (S8: the fixed line of
-/// each server a search left out).
-fn data_result(value: Value, notes: &str) -> CallToolResult {
-    let mut r = CallToolResult::success(vec![ContentBlock::text(format!("{value}{notes}"))]);
+/// Application JSON: structuredContent and one text block holding the same JSON.
+fn data_result(value: Value) -> CallToolResult {
+    let mut r = CallToolResult::success(vec![ContentBlock::text(value.to_string())]);
     r.structured_content = Some(value);
     r
 }
@@ -433,19 +392,19 @@ async fn search(
         return invalid();
     };
     let parts = catalogued(registration, principal, scope, omitted);
-    // Hits by server ID, then by tool_id within a server; a server without a `ready` entry gets its line, in ID order
-    // (server-scale S6).
+    // Hits by server ID, then by tool_id within a server; a server without a `ready` entry is named in `incomplete`,
+    // in ID order (server-scale S6).
     let mut hits = Vec::new();
-    let mut notes = String::new();
+    let mut incomplete = Map::new();
     for (server_id, tools) in parts {
         let tools = match tools {
             Ok(tools) => tools,
-            Err(None) => {
-                notes.push_str(&format!("\nserver {server_id} pending"));
-                continue;
-            }
-            Err(Some(code)) => {
-                notes.push_str(&format!("\nserver {server_id} unavailable: {code}"));
+            Err(reason) => {
+                let why = match reason {
+                    None => "pending".to_owned(),
+                    Some(code) => format!("unavailable: {code}"),
+                };
+                incomplete.insert(server_id.to_owned(), why.into());
                 continue;
             }
         };
@@ -476,6 +435,8 @@ async fn search(
                     name: t.name.into_owned(),
                     title,
                     description,
+                    input_schema: t.input_schema,
+                    output_schema: t.output_schema,
                 })
             })
             .collect();
@@ -484,10 +445,10 @@ async fn search(
     }
     match page(&hits, offset) {
         Some(mut out) => {
-            if !notes.is_empty() {
-                out["incomplete"] = json!(true);
+            if !incomplete.is_empty() {
+                out["incomplete"] = incomplete.into();
             }
-            data_result(out, &notes)
+            data_result(out)
         }
         None => invalid(),
     }
@@ -499,11 +460,15 @@ struct Hit {
     name: String,
     title: Option<String>,
     description: String,
+    input_schema: Arc<JsonObject>,
+    output_schema: Option<Arc<JsonObject>>,
 }
 
 impl Hit {
     fn json(&self) -> Value {
-        let mut item = json!({"server_id": self.server_id, "tool_id": self.name, "description": self.description});
+        let output = self.output_schema.as_ref().map(|s| json!(s));
+        let ts = crate::ts::search_form(&json!(self.input_schema), output.as_ref());
+        let mut item = json!({"server_id": self.server_id, "tool_id": self.name, "description": self.description, "ts": ts});
         if let Some(title) = &self.title {
             item["title"] = json!(title);
         }
@@ -574,7 +539,7 @@ async fn definition(
         &def["input_schema"],
         def.get("output_schema"),
     ));
-    data_result(def, "")
+    data_result(def)
 }
 
 /// long-parallel-runs S6: the run time of a call in seconds, when not asked for and at most.
@@ -622,8 +587,8 @@ pub fn run_code_args(args: &JsonObject) -> Option<RunArgs> {
 mod tests {
     use super::*;
 
-    /// server-instructions S1: the fixed first line, as the spec writes it.
-    const FIRST_LINE: &str = "local-codemode gateway to the MCP servers the user registered: run_code alone is enough; in its JavaScript, tools.search, tools.describe and tools.call find and call their tools. search_tools and get_tool_definition do the first two from the Host.";
+    /// short-tool-text S1: the fixed first line, as the spec writes it.
+    const FIRST_LINE: &str = "Use run_code when a task needs data or actions of the MCP servers the user registered, even if none is named: in its JavaScript, tools.search, tools.describe and tools.call find and call their tools. Not for work that needs no such server.";
     const G: Principal = Principal { mode: Mode::G };
 
     /// server-instructions S1, S2: the IDs in ID order; the first line alone with no server; none in H.
@@ -644,7 +609,7 @@ mod tests {
             text,
             format!("{FIRST_LINE}\nRegistered servers (server_id): s1, s2, s3, s4, s5, s6, s7, s8")
         );
-        assert_eq!(text.len(), 310);
+        assert_eq!(text.len(), 302);
         for none in [
             Registration::default(),
             Registration::listed(&[("off", &[])]),
@@ -687,53 +652,31 @@ mod tests {
         let ids: Vec<String> = (0..64).map(|n| format!("{n:0>32}")).collect();
         let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
         let text = instructions(&registered(&ids, &[]), &G).unwrap();
-        assert!(text.len() <= 2454, "{}", text.len());
+        assert!(text.len() <= 2446, "{}", text.len());
         assert!(ids.iter().all(|id| text.contains(id)));
         let first = text.lines().next().unwrap();
-        assert_eq!((first, first.len()), (FIRST_LINE, 247));
+        assert_eq!((first, first.len()), (FIRST_LINE, 239));
     }
 
-    /// J3: the model-facing text of `run_code` is the spec text, exactly.
+    /// short-tool-text S1: the model-facing text and schema of `run_code` are the spec's, exactly; the first line
+    /// names it, and neither text holds a benchmark task word.
     #[test]
     fn run_code_description_is_the_spec_text() {
         let run = g_tools().into_iter().find(|t| t.name == RUN_CODE).unwrap();
+        let description = run.description.as_deref().unwrap();
         assert_eq!(
-            run.description.as_deref(),
-            Some(
-                "Runs JavaScript in an isolated Worker with no file, network or process access; this tool alone finds and calls the allowed tools. Each call gets a fresh JavaScript runtime. In one run, tools.search(query) and tools.describe(server_id, tool_id) find them and await tools.call(server_id, tool_id, args) calls them. All three return Promises; Promise.all, allSettled and race work. tools.wait(ms) resolves after ms and sends nothing: to poll, wait between status calls. A run ends only after every call and wait it started has finished. At most 8 calls run at once and may finish in any order: await writes one by one when order matters. The value of the last expression statement is returned as JSON; there is no top-level return. No other timers. The input argument is ignored. timeout_seconds: 1 to 3600, default 120. Limits: 64 KiB code, 128 calls, 1 MiB result."
-            )
+            description,
+            "Runs JavaScript over the registered MCP servers' tools; returns the last expression. await tools.call(server_id, tool_id, args) gives {content, structuredContent, isError}; isError is not thrown. Calls run in parallel, at most 128 a run: await writes one by one. Return your answer and a short sample, not all data, in the same run."
         );
+        assert_eq!(description.len(), 332);
         assert_eq!(
-            run.input_schema["properties"]["timeout_seconds"],
-            json!({"type": "integer", "minimum": 1, "maximum": 3600})
+            json!(run.input_schema),
+            json!({"type": "object", "properties": {"code": {"type": "string"},
+                "timeout_seconds": {"type": "integer", "maximum": 3600, "default": 120}},
+                "required": ["code"], "additionalProperties": false})
         );
-    }
-
-    /// fewer-requests S2, S3: the two Host-side descriptions; the first line names all three tools, `run` and `code`
-    /// stay in `run_code`'s description only, and no text holds a benchmark task word.
-    #[test]
-    fn discovery_descriptions_are_the_spec_text() {
-        let tools = g_tools();
-        let text = |name: &str| {
-            let tool = tools.iter().find(|t| t.name == name).unwrap();
-            tool.description.as_deref().unwrap().to_owned()
-        };
-        let (search, definition) = (text(SEARCH_TOOLS), text(GET_TOOL_DEFINITION));
-        assert_eq!(
-            search,
-            "Searches the allowed tools; a tool matches when each word of the query is in its server_id, tool_id, title or description (case-insensitive); 20 at a time. The Host-side form of tools.search, for a look before writing a script."
-        );
-        assert_eq!(
-            definition,
-            "Returns the definition of one allowed tool, with its TS declaration. The Host-side form of tools.describe, for a look before writing a script."
-        );
-        for name in [SEARCH_TOOLS, GET_TOOL_DEFINITION, RUN_CODE] {
-            assert!(FIRST_LINE.contains(name), "{name}");
-        }
-        for other in [&search, &definition] {
-            assert!(!other.contains("run") && !other.contains("code"), "{other}");
-        }
-        for model_facing in [FIRST_LINE, &search, &definition, &text(RUN_CODE)] {
+        assert!(FIRST_LINE.contains(RUN_CODE));
+        for model_facing in [FIRST_LINE, description] {
             let lower = model_facing.to_lowercase();
             for word in [
                 "dataset", "page", "record", "amount", "category", "sum", "integer", "reply",
@@ -799,10 +742,15 @@ mod tests {
                     name: format!("t{i:02}"),
                     title: None,
                     description: format!("d{i}"),
+                    input_schema: object(json!({"type": "object"})),
+                    output_schema: None,
                 })
                 .collect()
         };
-        let item = |i: usize| json!({"server_id": "synth", "tool_id": format!("t{i:02}"), "description": format!("d{i}")});
+        let item = |i: usize| {
+            json!({"server_id": "synth", "tool_id": format!("t{i:02}"), "description": format!("d{i}"),
+                "ts": "type Input = {};"})
+        };
         assert_eq!(page(&hits(0), 0), Some(json!({"items": []})));
         assert_eq!(page(&hits(15), 20), None);
         assert_eq!(page(&hits(20), 20), None);
@@ -819,10 +767,12 @@ mod tests {
             name: "a".into(),
             title: Some("T".into()),
             description: "d".into(),
+            input_schema: object(json!({"type": "object"})),
+            output_schema: None,
         };
         assert_eq!(
             titled.json(),
-            json!({"server_id": "synth", "tool_id": "a", "title": "T", "description": "d"})
+            json!({"server_id": "synth", "tool_id": "a", "title": "T", "description": "d", "ts": "type Input = {};"})
         );
     }
 
@@ -872,9 +822,14 @@ mod tests {
     }
 
     #[test]
-    fn g_tools_are_the_three() {
-        let names: Vec<_> = g_tools().into_iter().map(|t| t.name).collect();
-        assert_eq!(names, [SEARCH_TOOLS, GET_TOOL_DEFINITION, RUN_CODE]);
+    fn g_lists_run_code_only() {
+        let listed = g_tools();
+        let names: Vec<_> = listed.iter().map(|t| t.name.to_string()).collect();
+        assert_eq!(names, [RUN_CODE]);
+        assert_eq!(
+            json!(listed[0])["_meta"],
+            json!({"anthropic/alwaysLoad": true})
+        );
         let legacy = serde_json::to_value(list_result(g_tools(), false)).unwrap();
         assert!(legacy.get("ttlMs").is_none() && legacy.get("resultType").is_none());
         let modern = serde_json::to_value(list_result(Vec::new(), true)).unwrap();
@@ -1087,7 +1042,7 @@ mod tests {
     }
 
     fn item(server: &str, tool: &str) -> Value {
-        json!({"server_id": server, "tool_id": tool, "description": format!("{tool} tool")})
+        json!({"server_id": server, "tool_id": tool, "description": format!("{tool} tool"), "ts": "type Input = {};"})
     }
 
     use crate::downstream::{CAPACITY_WAIT, EVICT_GRACE, IDLE_STOP, LIVE_LINKS, MAX_STARTS};
@@ -2083,6 +2038,53 @@ mod tests {
         }
     }
 
+    /// short-tool-text S10: each item carries its tool's declaration without the description; one over 1 KiB gives the
+    /// marker; a tool that is not allowed has no item and nothing is sent.
+    #[tokio::test(start_paused = true)]
+    async fn search_items_carry_the_declaration() {
+        let reg = Registration::listed(&[("s", &["dataset", "echo", "long", "out"])]);
+        let seen = Seen::default();
+        let ds = scripted(
+            &reg,
+            |_: &str| -> Lists {
+                Arc::new(|_: usize, id: &Value| {
+                    let tools = json!([
+                        {"name": "dataset", "description": "Rows.", "inputSchema": {"type": "object",
+                            "properties": {"page": {"type": "integer"}}}},
+                        plain("echo"),
+                        plain("hidden"),
+                        {"name": "long", "inputSchema": {"type": "object",
+                            "properties": {("k".repeat(1024)): {"type": "string"}}}},
+                        {"name": "out", "inputSchema": {"type": "object"}, "outputSchema": {"type": "object",
+                            "properties": {"n": {"type": "number"}}, "required": ["n"]}},
+                    ]);
+                    listed(id, tools, None)
+                })
+            },
+            |_: &str| None,
+            &seen,
+        );
+        ds.sweep().await;
+        let (out, text, _, sent) = search_page(&reg, &ds, json!({"query": " "})).await;
+        let ts: Vec<&str> = out["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["ts"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            ts,
+            [
+                "type Input = { \"page\"?: number };",
+                "type Input = {};",
+                crate::ts::SEARCH_OMITTED,
+                "type Input = {};\ntype Output = { \"n\": number };",
+            ]
+        );
+        assert_eq!(text, out.to_string());
+        assert_eq!(sent, 0, "a search sends nothing");
+    }
+
     /// server-scale S5, S6: a cold catalog makes a search `incomplete` and names every server `pending`; after a sweep a
     /// server whose step failed is named with its code (no value passes), a server whose start did not finish with its
     /// start's code, and the other server's hits are returned. A later sweep tries the failed servers again. Nothing is
@@ -2113,11 +2115,11 @@ mod tests {
             &seen,
         );
         let (out, text, omitted, sent) = search_page(&reg, &ds, json!({"query": "echo"})).await;
-        assert_eq!(out, json!({"incomplete": true, "items": []}));
         assert_eq!(
-            text,
-            format!("{out}\nserver a pending\nserver b pending\nserver c pending")
+            out,
+            json!({"incomplete": {"a": "pending", "b": "pending", "c": "pending"}, "items": []})
         );
+        assert_eq!(text, out.to_string(), "nothing follows the JSON");
         assert_eq!(omitted.servers, [Code::ServerUnavailable; 3]);
         assert_eq!(
             (sent, ds.synth_starts()),
@@ -2128,12 +2130,10 @@ mod tests {
         let (out, text, omitted, sent) = search_page(&reg, &ds, json!({"query": "echo"})).await;
         assert_eq!(
             out,
-            json!({"incomplete": true, "items": [item("b", "echo")]})
+            json!({"incomplete": {"a": "unavailable: DownstreamError", "c": "unavailable: Timeout"},
+                "items": [item("b", "echo")]})
         );
-        assert_eq!(
-            text,
-            format!("{out}\nserver a unavailable: DownstreamError\nserver c unavailable: Timeout")
-        );
+        assert_eq!(text, out.to_string());
         assert!(!text.contains("CANARY"));
         assert_eq!(omitted.servers, [Code::DownstreamError, Code::Timeout]);
         assert_eq!(sent, 0);
@@ -2187,12 +2187,9 @@ mod tests {
             let (out, text, omitted, _) = search_page(&reg, &ds, json!({"query": "echo"})).await;
             assert_eq!(
                 out,
-                json!({"incomplete": true, "items": [item("a", "echo")]})
+                json!({"incomplete": {"b": "unavailable: ServerUnavailable"}, "items": [item("a", "echo")]})
             );
-            assert_eq!(
-                text,
-                format!("{out}\nserver b unavailable: ServerUnavailable")
-            );
+            assert_eq!(text, out.to_string());
             assert_eq!(omitted.servers, [Code::ServerUnavailable]);
             assert_eq!(ds.synth_starts(), starts);
         }
@@ -2317,10 +2314,11 @@ mod tests {
         );
         let (out, text, _, _) = search_page(&reg, &ds, json!({"query": "echo"})).await;
         assert_eq!(out["items"].as_array().unwrap().len(), LIVE_LINKS);
-        assert!(
-            text.ends_with("\nserver s08 unavailable: Busy\nserver s09 unavailable: Busy"),
-            "{text}"
+        assert_eq!(
+            out["incomplete"],
+            json!({"s08": "unavailable: Busy", "s09": "unavailable: Busy"})
         );
+        assert_eq!(text, out.to_string());
         assert_eq!(methods(&seen, "s08 initialize"), 0);
     }
 
@@ -2366,9 +2364,9 @@ mod tests {
         let (out, text, _, _) = search_page(&reg, &ds, json!({"query": "echo"})).await;
         assert_eq!(
             out,
-            json!({"incomplete": true, "items": [item("s01", "echo")]})
+            json!({"incomplete": {"s00": "pending"}, "items": [item("s01", "echo")]})
         );
-        assert_eq!(text, format!("{out}\nserver s00 pending"));
+        assert_eq!(text, out.to_string());
         let dropped = *ds.changes().borrow();
         ds.sweep().await;
         let (out, _, _, _) = search_page(&reg, &ds, json!({"query": "echo"})).await;

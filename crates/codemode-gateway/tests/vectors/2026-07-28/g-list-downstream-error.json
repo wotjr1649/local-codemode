@@ -81,6 +81,180 @@
       }
     ]
   },
+  "core": [
+    [
+      {
+        "write": {
+          "type": "hello",
+          "relay_version": 3,
+          "ipc_version": 2
+        }
+      },
+      {
+        "read": "open"
+      },
+      {
+        "write": {
+          "type": "ready"
+        }
+      },
+      {
+        "read": "run"
+      },
+      {
+        "write": {
+          "type": "started",
+          "run": 0
+        }
+      },
+      {
+        "write": {
+          "type": "tool_call",
+          "run": 0,
+          "call_id": 0,
+          "server_id": "__codemode__",
+          "tool_id": "search_tools",
+          "arguments": {
+            "query": "echo"
+          }
+        }
+      },
+      {
+        "read": "tool_result",
+        "outcome": {
+          "result": {
+            "content": [
+              {
+                "type": "text",
+                "text": "{\"items\":[{\"description\":\"Echo.\",\"server_id\":\"synth\",\"tool_id\":\"echo\",\"ts\":\"type Input = {};\"}]}"
+              }
+            ],
+            "isError": false,
+            "structuredContent": {
+              "items": [
+                {
+                  "server_id": "synth",
+                  "tool_id": "echo",
+                  "description": "Echo.",
+                  "ts": "type Input = {};"
+                }
+              ]
+            }
+          },
+          "status": "response_received"
+        }
+      },
+      {
+        "write": {
+          "type": "tool_call",
+          "run": 0,
+          "call_id": 1,
+          "server_id": "__codemode__",
+          "tool_id": "get_tool_definition",
+          "arguments": {
+            "server_id": "synth",
+            "tool_id": "echo"
+          }
+        }
+      },
+      {
+        "read": "tool_result",
+        "outcome": {
+          "result": {
+            "content": [
+              {
+                "type": "text",
+                "text": "{\"description\":\"Echo.\",\"input_schema\":{\"type\":\"object\"},\"server_id\":\"synth\",\"tool_id\":\"echo\",\"ts\":\"/**\\n * Echo.\\n */\\ntype Input = {};\"}"
+              }
+            ],
+            "isError": false,
+            "structuredContent": {
+              "server_id": "synth",
+              "tool_id": "echo",
+              "description": "Echo.",
+              "ts": "/**\n * Echo.\n */\ntype Input = {};",
+              "input_schema": {
+                "type": "object"
+              }
+            }
+          },
+          "status": "response_received"
+        }
+      },
+      {
+        "write": {
+          "type": "tool_call",
+          "run": 0,
+          "call_id": 2,
+          "server_id": "__codemode__",
+          "tool_id": "get_tool_definition",
+          "arguments": {
+            "server_id": "synth",
+            "tool_id": "echo"
+          }
+        }
+      },
+      {
+        "read": "tool_result",
+        "outcome": {
+          "result": {
+            "content": [
+              {
+                "type": "text",
+                "text": "The tool server returned an error."
+              }
+            ],
+            "isError": true,
+            "structuredContent": {
+              "codemode": {
+                "error": "DownstreamError"
+              }
+            },
+            "_meta": {
+              "io.github.wotjr1649.local-codemode/origin": "gateway"
+            }
+          },
+          "status": "response_received"
+        }
+      },
+      {
+        "write": {
+          "type": "result",
+          "run": 0,
+          "execution": {
+            "run_id": "0123456789abcdef0123456789abcdef",
+            "status": "completed",
+            "output": {
+              "value": null,
+              "content": []
+            },
+            "error": null,
+            "cleanup": "deferred",
+            "calls": [
+              {
+                "call_id": 0,
+                "state": "response_received",
+                "rpc_error_code": null,
+                "error": null
+              },
+              {
+                "call_id": 1,
+                "state": "response_received",
+                "rpc_error_code": null,
+                "error": null
+              },
+              {
+                "call_id": 2,
+                "state": "response_received",
+                "rpc_error_code": null,
+                "error": null
+              }
+            ]
+          }
+        }
+      }
+    ]
+  ],
   "host": [
     {
       "send": {
@@ -105,9 +279,9 @@
         "id": 2,
         "method": "tools/call",
         "params": {
-          "name": "search_tools",
+          "name": "run_code",
           "arguments": {
-            "query": "echo"
+            "code": "g"
           },
           "_meta": {
             "io.modelcontextprotocol/protocolVersion": "2026-07-28",
@@ -120,52 +294,6 @@
         }
       },
       "after": "response:1"
-    },
-    {
-      "send": {
-        "jsonrpc": "2.0",
-        "id": 3,
-        "method": "tools/call",
-        "params": {
-          "name": "get_tool_definition",
-          "arguments": {
-            "server_id": "synth",
-            "tool_id": "echo"
-          },
-          "_meta": {
-            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-            "io.modelcontextprotocol/clientCapabilities": {},
-            "io.modelcontextprotocol/clientInfo": {
-              "name": "claude-code",
-              "version": "1.0.0"
-            }
-          }
-        }
-      },
-      "after": "response:2"
-    },
-    {
-      "send": {
-        "jsonrpc": "2.0",
-        "id": 4,
-        "method": "tools/call",
-        "params": {
-          "name": "get_tool_definition",
-          "arguments": {
-            "server_id": "synth",
-            "tool_id": "echo"
-          },
-          "_meta": {
-            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-            "io.modelcontextprotocol/clientCapabilities": {},
-            "io.modelcontextprotocol/clientInfo": {
-              "name": "claude-code",
-              "version": "1.0.0"
-            }
-          }
-        }
-      },
-      "after": "response:3"
     }
   ],
   "expected": {
@@ -177,59 +305,17 @@
           "resultType": "complete",
           "tools": [
             {
-              "name": "search_tools",
-              "description": "Searches the allowed tools; a tool matches when each word of the query is in its server_id, tool_id, title or description (case-insensitive); 20 at a time. The Host-side form of tools.search, for a look before writing a script.",
-              "inputSchema": {
-                "type": "object",
-                "properties": {
-                  "query": {
-                    "type": "string",
-                    "minLength": 1,
-                    "maxLength": 256
-                  },
-                  "cursor": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "query"
-                ],
-                "additionalProperties": false
-              }
-            },
-            {
-              "name": "get_tool_definition",
-              "description": "Returns the definition of one allowed tool, with its TS declaration. The Host-side form of tools.describe, for a look before writing a script.",
-              "inputSchema": {
-                "type": "object",
-                "properties": {
-                  "server_id": {
-                    "type": "string"
-                  },
-                  "tool_id": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "server_id",
-                  "tool_id"
-                ],
-                "additionalProperties": false
-              }
-            },
-            {
               "name": "run_code",
-              "description": "Runs JavaScript in an isolated Worker with no file, network or process access; this tool alone finds and calls the allowed tools. Each call gets a fresh JavaScript runtime. In one run, tools.search(query) and tools.describe(server_id, tool_id) find them and await tools.call(server_id, tool_id, args) calls them. All three return Promises; Promise.all, allSettled and race work. tools.wait(ms) resolves after ms and sends nothing: to poll, wait between status calls. A run ends only after every call and wait it started has finished. At most 8 calls run at once and may finish in any order: await writes one by one when order matters. The value of the last expression statement is returned as JSON; there is no top-level return. No other timers. The input argument is ignored. timeout_seconds: 1 to 3600, default 120. Limits: 64 KiB code, 128 calls, 1 MiB result.",
+              "description": "Runs JavaScript over the registered MCP servers' tools; returns the last expression. await tools.call(server_id, tool_id, args) gives {content, structuredContent, isError}; isError is not thrown. Calls run in parallel, at most 128 a run: await writes one by one. Return your answer and a short sample, not all data, in the same run.",
               "inputSchema": {
                 "type": "object",
                 "properties": {
                   "code": {
                     "type": "string"
                   },
-                  "input": {},
                   "timeout_seconds": {
                     "type": "integer",
-                    "minimum": 1,
+                    "default": 120,
                     "maximum": 3600
                   }
                 },
@@ -237,6 +323,9 @@
                   "code"
                 ],
                 "additionalProperties": false
+              },
+              "_meta": {
+                "anthropic/alwaysLoad": true
               }
             }
           ],
@@ -252,63 +341,48 @@
           "content": [
             {
               "type": "text",
-              "text": "{\"items\":[{\"description\":\"Echo.\",\"server_id\":\"synth\",\"tool_id\":\"echo\"}]}"
+              "text": "{\"value\":null}"
             }
           ],
-          "isError": false,
           "structuredContent": {
-            "items": [
-              {
-                "server_id": "synth",
-                "tool_id": "echo",
-                "description": "Echo."
-              }
-            ]
-          }
-        }
-      },
-      {
-        "jsonrpc": "2.0",
-        "id": 3,
-        "result": {
-          "content": [
-            {
-              "text": "{\"description\":\"Echo.\",\"input_schema\":{\"type\":\"object\"},\"server_id\":\"synth\",\"tool_id\":\"echo\",\"ts\":\"/**\\n * Echo.\\n */\\ntype Input = {};\"}",
-              "type": "text"
-            }
-          ],
-          "isError": false,
-          "resultType": "complete",
-          "structuredContent": {
-            "description": "Echo.",
-            "input_schema": {
-              "type": "object"
-            },
-            "server_id": "synth",
-            "tool_id": "echo",
-            "ts": "/**\n * Echo.\n */\ntype Input = {};"
-          }
-        }
-      },
-      {
-        "jsonrpc": "2.0",
-        "id": 4,
-        "result": {
-          "resultType": "complete",
-          "content": [
-            {
-              "type": "text",
-              "text": "The tool server returned an error."
-            }
-          ],
-          "isError": true,
-          "structuredContent": {
-            "codemode": {
-              "error": "DownstreamError"
-            }
+            "value": null
           },
           "_meta": {
-            "io.github.wotjr1649.local-codemode/origin": "gateway"
+            "io.github.wotjr1649.local-codemode/origin": "gateway",
+            "io.github.wotjr1649.local-codemode/run": {
+              "status": "completed",
+              "run_id": "0123456789abcdef0123456789abcdef",
+              "cleanup": "deferred",
+              "calls": [
+                {
+                  "server_id": "__codemode__",
+                  "tool_id": "search_tools",
+                  "call_id": 0,
+                  "metadata_sends": 0,
+                  "route": "discovery",
+                  "state": "response_received",
+                  "tool_sends": 0
+                },
+                {
+                  "server_id": "__codemode__",
+                  "tool_id": "get_tool_definition",
+                  "call_id": 1,
+                  "metadata_sends": 1,
+                  "route": "discovery",
+                  "state": "response_received",
+                  "tool_sends": 0
+                },
+                {
+                  "server_id": "__codemode__",
+                  "tool_id": "get_tool_definition",
+                  "call_id": 2,
+                  "metadata_sends": 1,
+                  "route": "discovery",
+                  "state": "response_received",
+                  "tool_sends": 0
+                }
+              ]
+            }
           }
         }
       }

@@ -260,9 +260,9 @@ async fn unexpressible_definitions_are_left_out_and_counted() {
         json!({"type": "array"})
     );
     modern.close().await;
-    let mut g = session(Mode::G, Rev::Legacy, reg(), peer()).await;
+    let mut g = calling_session(Mode::G, Rev::Legacy, reg(), peer()).await;
     let def = g
-        .call(
+        .discover(
             "get_tool_definition",
             json!({"server_id": "synth", "tool_id": "arr"}),
         )
@@ -341,7 +341,7 @@ async fn hints_ignored_and_no_stale_metadata_after_close() {
     assert_eq!(h.record().codes.server_unavailable, 1);
     assert_eq!(h.sent()[0], 0);
     h.close().await;
-    let mut g = session(
+    let mut g = calling_session(
         Mode::G,
         Rev::Legacy,
         synth.registration(&["echo"]),
@@ -349,21 +349,22 @@ async fn hints_ignored_and_no_stale_metadata_after_close() {
     )
     .await;
     g.settled().await;
-    assert_eq!(g.call("search_tools", json!({"query": "echo"})).await["result"]["structuredContent"]["items"]
-        .as_array().map(Vec::len), Some(1));
+    let found = g.discover("search_tools", json!({"query": "echo"})).await;
+    let items = &found["result"]["structuredContent"]["items"];
+    assert_eq!(items.as_array().map(Vec::len), Some(1), "{found}");
+    assert_eq!(
+        items[0]["ts"]
+            .as_str()
+            .map(|ts| ts.starts_with("type Input = ")),
+        Some(true),
+        "{found}"
+    );
     g.ds.shutdown().await;
-    // The search names the server it left out in its fixed line, with no stale hit.
-    let r = g.call("search_tools", json!({"query": "echo"})).await;
-    assert_eq!(
-        r["result"]["structuredContent"],
-        json!({"incomplete": true, "items": []}),
-        "{r}"
-    );
-    assert_eq!(
-        r["result"]["content"][0]["text"],
-        "{\"incomplete\":true,\"items\":[]}\nserver synth unavailable: ServerUnavailable",
-        "{r}"
-    );
+    // The search names the server it left out in its `incomplete` object, with no stale hit.
+    let r = g.discover("search_tools", json!({"query": "echo"})).await;
+    let want = json!({"incomplete": {"synth": "unavailable: ServerUnavailable"}, "items": []});
+    assert_eq!(r["result"]["structuredContent"], want, "{r}");
+    assert_eq!(r["result"]["content"][0]["text"], want.to_string(), "{r}");
     assert_eq!(g.record().codes.server_unavailable, 1);
     g.close().await;
     synth.remove().await;

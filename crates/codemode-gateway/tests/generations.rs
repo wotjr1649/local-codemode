@@ -362,6 +362,15 @@ fn scripted_core(scripts: Value, tasks: Tasks, problems: Arc<Mutex<Vec<String>>>
                     Some(f) if f["type"] == want => {
                         if want == "tool_result" {
                             outcome = f["outcome"].clone();
+                            if let Some(expected) = step.get("outcome")
+                                && outcome != *expected
+                            {
+                                problems.lock().unwrap().push(format!(
+                                    "core: tool_result\n  expected {}\n  actual   {}",
+                                    short(expected),
+                                    short(&outcome)
+                                ));
+                            }
                         }
                     }
                     f => {

@@ -1,5 +1,6 @@
-//! m2-run-code R7: a TypeScript declaration of a tool's input and output schema for `get_tool_definition`. Text only:
-//! it is never evaluated or compiled, and never placed in the `run_code` description.
+//! m2-run-code R7: a TypeScript declaration of a tool's input and output schema for `tools.describe` and, in a
+//! shorter form, for each `tools.search` item. Text only: it is never evaluated or compiled, and never placed in the
+//! `run_code` description.
 
 use serde_json::Value;
 
@@ -9,6 +10,8 @@ pub const MAX_DEPTH: usize = 8;
 pub const MAX_PROPERTIES: usize = 64;
 pub const MAX_BYTES: usize = 16 * 1024;
 pub const OMITTED: &str = "/* declaration omitted: over 16 KiB */ type Input = unknown;";
+pub const SEARCH_MAX_BYTES: usize = 1024;
+pub const SEARCH_OMITTED: &str = "/* declaration over 1 KiB: use tools.describe */";
 
 /// The JSDoc block with the sanitized description, `type Input` and, with an output schema, `type Output`.
 pub fn declaration(description: &str, input: &Value, output: Option<&Value>) -> String {
@@ -20,12 +23,27 @@ pub fn declaration(description: &str, input: &Value, output: Option<&Value>) -> 
         out.push('\n');
     }
     out.push_str(" */\n");
-    out.push_str(&format!("type Input = {};", ty(input, 0)));
-    if let Some(output) = output {
-        out.push_str(&format!("\ntype Output = {};", ty(output, 0)));
-    }
+    out.push_str(&types(input, output));
     if out.len() > MAX_BYTES {
         return OMITTED.to_owned();
+    }
+    out
+}
+
+/// The declaration of a search item: no JSDoc block, since the item's `description` already holds that text.
+pub fn search_form(input: &Value, output: Option<&Value>) -> String {
+    let out = types(input, output);
+    if out.len() > SEARCH_MAX_BYTES {
+        return SEARCH_OMITTED.to_owned();
+    }
+    out
+}
+
+/// `type Input` and, with an output schema, `type Output`.
+fn types(input: &Value, output: Option<&Value>) -> String {
+    let mut out = format!("type Input = {};", ty(input, 0));
+    if let Some(output) = output {
+        out.push_str(&format!("\ntype Output = {};", ty(output, 0)));
     }
     out
 }
@@ -156,6 +174,30 @@ mod tests {
              \"n\"?: number; \"r\"?: unknown; \"s\": string; \"t\"?: (string | number); \"u\"?: (string | null); \
              \"z\"?: null; [key: string]: unknown };\ntype Output = {};"
         );
+    }
+
+    #[test]
+    fn search_form_has_no_doc_and_a_cap() {
+        let dataset = json!({"type": "object", "properties": {"page": {"type": "integer"}}});
+        let form = search_form(&dataset, None);
+        assert_eq!(form, "type Input = { \"page\"?: number };");
+        assert!(declaration("Rows.", &dataset, None).ends_with(&format!(" */\n{form}")));
+        let object = json!({"type": "object"});
+        assert_eq!(
+            search_form(&object, Some(&object)),
+            "type Input = {};\ntype Output = {};"
+        );
+        let named = |length: usize| json!({"type": "object", "properties": {("k".repeat(length)): {"type": "string"}}});
+        let at_cap = SEARCH_MAX_BYTES - search_form(&named(0), None).len();
+        let fits = search_form(&named(at_cap), None);
+        assert_eq!(fits.len(), 1024);
+        assert!(fits.ends_with("?: string };"));
+        assert_eq!(search_form(&named(at_cap + 1), None), SEARCH_OMITTED);
+        assert_eq!(SEARCH_OMITTED.len(), 48);
+        // What the full declaration leaves out at 16 KiB is over the smaller cap too.
+        let huge = named(MAX_BYTES);
+        assert_eq!(declaration("", &huge, None), OMITTED);
+        assert_eq!(search_form(&huge, None), SEARCH_OMITTED);
     }
 
     #[test]

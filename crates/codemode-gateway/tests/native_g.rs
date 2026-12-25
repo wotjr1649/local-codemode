@@ -17,6 +17,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use codemode_gateway::record::{self, Record};
+use codemode_gateway::result::RUN_KEY;
 use codemode_gateway::root::state_root;
 use codemode_gateway::run::{BACKSTOP, CORE_EXE, PREPARATION, PRERUN_END, core_path};
 use codemode_gateway::settings::Mode;
@@ -223,18 +224,14 @@ impl Gw {
         matches!(self.lines.try_recv(), Err(mpsc::TryRecvError::Empty))
     }
 
-    /// Waits until a Host search no longer marks the catalog incomplete (server-scale S5, S6): an in-code search reads
-    /// the same catalog, which the collection sweep at serve start fills in the background.
+    /// Waits until an in-code search no longer marks the catalog incomplete (server-scale S5, S6): the collection sweep
+    /// at serve start fills the catalog in the background.
     fn catalogued(&mut self) {
         let until = Instant::now() + Duration::from_secs(30);
         loop {
-            let id = self.next;
-            self.next += 1;
-            self.send(json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
-                "params": {"name": "search_tools", "arguments": {"query": "echo"}}}));
-            let r = self.recv(Duration::from_secs(10));
-            assert_eq!(r["id"], json!(id));
-            if r["result"]["structuredContent"].get("incomplete").is_none() {
+            let r = self
+                .run(r#"(await tools.search("echo")).structuredContent.incomplete === undefined"#);
+            if r["structuredContent"]["value"] == json!(true) {
                 return;
             }
             assert!(
@@ -300,10 +297,20 @@ fn codemode(result: &Value) -> &Value {
     &result["structuredContent"]["codemode"]
 }
 
+/// A run's ledger: a good run keeps it in `_meta`, any other shows it (short-tool-text S3).
+fn run_of(result: &Value) -> &Value {
+    let run = &result["_meta"][RUN_KEY];
+    if run.is_null() {
+        &codemode(result)["run"]
+    } else {
+        run
+    }
+}
+
 /// Whether a `run_code` result is a completed run. Its cleanup is `deferred` (long-parallel-runs S5): the Worker's
 /// verified end shows as its run lock's removal.
 fn completed(result: &Value) -> bool {
-    let run = &codemode(result)["run"];
+    let run = run_of(result);
     result.get("isError").is_none() && run["status"] == "completed" && run["cleanup"] == "deferred"
 }
 
@@ -1024,7 +1031,7 @@ fn fixed_fixtures_end_to_end() {
     let mut gw = gateway(&install);
     let ok = |r: &Value| {
         assert!(r.get("isError").is_none(), "{r}");
-        let run = &r["structuredContent"]["codemode"]["run"];
+        let run = run_of(r);
         assert_eq!(
             (&run["status"], &run["cleanup"]),
             (&json!("completed"), &json!("deferred")),
@@ -1038,10 +1045,8 @@ fn fixed_fixtures_end_to_end() {
 
     let (value, calls) = ok(&gw.run(&fixture("relay", "g-echo")));
     assert_eq!(value["structuredContent"], json!({"message": "synthetic"}));
-    assert_eq!(
-        value["content"],
-        json!([{"type": "text", "text": "{\"message\":\"synthetic\"}"}])
-    );
+    // The echo's text block is an exact copy of its structuredContent, so it leaves the value (short-tool-text S5).
+    assert_eq!(value["content"], json!([]));
     assert_eq!(
         (
             &calls[0]["state"],
@@ -2209,13 +2214,15 @@ fn sample_worker_needs_own_synth_and_a_descendant_worker() {
 /// A synthetic Host result of a run in the Gateway's form.
 #[cfg(test)]
 fn result_of(status: &str, error: Option<&str>, value: Value) -> Value {
-    let mut codemode = json!({"run": {"status": status, "cleanup": "deferred", "calls": []}});
+    let run = json!({"status": status, "cleanup": "deferred", "calls": []});
     let mut r = json!({"structuredContent": {"value": value}});
-    if let Some(error) = error {
-        r["isError"] = json!(true);
-        codemode["error"] = json!(error);
+    match error {
+        Some(error) => {
+            r["isError"] = json!(true);
+            r["structuredContent"]["codemode"] = json!({"run": run, "error": error});
+        }
+        None => r["_meta"][RUN_KEY] = run,
     }
-    r["structuredContent"]["codemode"] = codemode;
     r
 }
 
@@ -2252,7 +2259,7 @@ fn a_shared_set_needs_every_run_and_its_own_token() {
         assert!(own_tokens(&[good(1), bad], 2).is_err(), "{key}");
     }
     let mut unverified = good(2);
-    unverified["structuredContent"]["codemode"]["run"]["status"] = json!("failed");
+    unverified["_meta"][RUN_KEY]["status"] = json!("failed");
     assert!(own_tokens(&[good(1), unverified], 2).is_err());
 }
 

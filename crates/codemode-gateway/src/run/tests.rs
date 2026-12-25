@@ -3,8 +3,8 @@ use crate::pool::seam;
 use std::collections::VecDeque;
 use std::task::{Context, Waker};
 
-/// J11: a failed run's text block is the fixed message, the core's error line and the cleanup line, one line each;
-/// the rest of the result is unchanged.
+/// J11: a failed run's text block is its S4 message, the core's error line and the cleanup line, one line each;
+/// structuredContent keeps the core's own error.
 #[test]
 fn failure_text_carries_the_core_error() {
     let text = |r: &CallToolResult| {
@@ -52,7 +52,7 @@ fn failure_text_carries_the_core_error() {
     timed_out["status"] = json!("timed_out");
     assert_eq!(
         text(&present(&timed_out)),
-        format!("{}\ncleanup: verified", result::message(Code::Timeout))
+        "The run passed timeout_seconds (default 120, at most 3600) and its result is lost.\ncleanup: verified"
     );
     for message in [json!(""), Value::Null] {
         assert_eq!(
@@ -88,7 +88,7 @@ fn failure_text_carries_the_core_error() {
         Code::VerificationFailed,
         Code::ResourceLimitExceeded,
     ] {
-        let r = failure(code, run.clone(), false);
+        let r = failure(code, run.clone(), None, false);
         assert_eq!(
             text(&r),
             format!(
@@ -97,11 +97,12 @@ fn failure_text_carries_the_core_error() {
             )
         );
     }
-    // structuredContent keeps the core's message exactly, and nothing else of the result changes.
+    // structuredContent keeps the core's message exactly, and carries the text's first line as `message`.
     let raw = "x\ny\u{1}";
     let r = present(&failed(error(json!(raw)), "verified"));
     let structured = r.structured_content.as_ref().unwrap();
     assert_eq!(structured["codemode"]["run"]["error"]["message"], raw);
+    assert_eq!(structured["codemode"]["message"], fixed);
     assert_eq!(structured["codemode"]["error"], "RuntimeError");
     assert_eq!(r.is_error, Some(true));
     assert!(r.meta.as_ref().unwrap().contains_key(ORIGIN_KEY));
@@ -114,7 +115,348 @@ fn failure_text_carries_the_core_error() {
             "output": {"value": 2, "content": []}, "cleanup": "verified", "calls": []});
     let r = present(&done);
     assert_eq!(r.is_error, None);
-    assert_eq!(text(&r), "2");
+    assert_eq!(text(&r), r#"{"value":2}"#);
+}
+
+/// A core result of `status` whose calls are `calls`, numbered from 1.
+fn execution_of(status: &str, output: Value, error: Value, calls: &[Value]) -> Value {
+    let calls: Vec<Value> = (1..)
+        .zip(calls)
+        .map(|(id, call)| {
+            let mut call = call.clone();
+            call["call_id"] = json!(id);
+            call
+        })
+        .collect();
+    json!({"run_id": "0123456789abcdef0123456789abcdef", "status": status, "output": output, "error": error,
+        "cleanup": "verified", "calls": calls})
+}
+
+/// The ledger of `calls` with the given `tool_sends`, numbered from 1.
+fn ledger_of(sends: &[u64]) -> BTreeMap<u64, Value> {
+    (1..)
+        .zip(sends)
+        .map(|(id, sends)| {
+            let entry = json!({"route": "tool", "server_id": "synth", "tool_id": "echo", "metadata_sends": 0,
+                "tool_sends": sends});
+            (id, entry)
+        })
+        .collect()
+}
+
+fn text_of(r: &CallToolResult) -> String {
+    let blocks = serde_json::to_value(&r.content).unwrap();
+    assert_eq!(blocks.as_array().unwrap().len(), 1, "one block");
+    blocks[0]["text"].as_str().unwrap().to_owned()
+}
+
+const CHECK: &str = "Calls with tool_sends 1 ran or may have run: check them before you run again.";
+const REFUSED_TEXT: &str = "A tool call was refused: the tool is unknown or not allowed. Find the allowed tools with tools.search(query).";
+
+fn refused_call() -> Value {
+    json!({"state": "not_dispatched", "error": {"code": "AuthorizationDenied", "stage": "Running", "message": "m"}})
+}
+
+/// short-tool-text S3: a run whose calls all returned a result shows its value alone; the ledger goes to `_meta`.
+#[test]
+fn good_run_hides_the_ledger() {
+    let received = json!({"state": "response_received"});
+    let reply = json!({"content": [{"type": "text", "text": "no"}], "isError": true});
+    for (calls, sends) in [(vec![], vec![]), (vec![received; 3], vec![1, 1, 1])] {
+        let output = json!({"value": reply, "content": []});
+        let execution = execution_of("completed", output, Value::Null, &calls);
+        for cleanup in ["verified", "deferred"] {
+            let mut execution = execution.clone();
+            execution["cleanup"] = json!(cleanup);
+            let ledger = ledger_of(&sends);
+            let r = present(&execution, &ledger, false, &json!(1));
+            assert_eq!(r.is_error, None);
+            assert_eq!(r.structured_content, Some(json!({"value": reply})));
+            assert_eq!(text_of(&r), json!({"value": reply}).to_string());
+            assert_eq!(
+                json!(r.meta),
+                json!({ORIGIN_KEY: "gateway", result::RUN_KEY: run_object(&execution, &ledger)})
+            );
+        }
+    }
+}
+
+/// short-tool-text S3, S4: a refused, failed or unknown call keeps the ledger visible, with a message only for a
+/// refused call or an outcome that is not known.
+#[test]
+fn problem_runs_keep_the_ledger() {
+    let unknown = json!({"state": "outcome_unknown"});
+    let cancelled = json!({"state": "cancel_requested"});
+    let rpc = json!({"state": "response_received", "rpc_error_code": -32000});
+    let failed = json!({"state": "response_received", "error": {"code": "ProtocolError"}});
+    let both = format!("{REFUSED_TEXT} {CHECK}");
+    let rows: [(&[Value], Option<&str>); 6] = [
+        (&[refused_call()], Some(REFUSED_TEXT)),
+        (&[rpc], None),
+        (&[failed], None),
+        (std::slice::from_ref(&unknown), Some(CHECK)),
+        (&[cancelled], Some(CHECK)),
+        (&[refused_call(), unknown.clone()], Some(&both)),
+    ];
+    for (calls, message) in rows {
+        let output = json!({"value": 1, "content": []});
+        let execution = execution_of("completed", output, Value::Null, calls);
+        let ledger = ledger_of(&[1, 1]);
+        let r = present(&execution, &ledger, false, &json!(1));
+        let mut want = json!({"value": 1, "codemode": {"run": run_object(&execution, &ledger)}});
+        if let Some(message) = message {
+            want["codemode"]["message"] = json!(message);
+        }
+        assert_eq!(r.is_error, None);
+        assert_eq!(text_of(&r), want.to_string(), "{calls:?}");
+        assert_eq!(r.structured_content, Some(want), "{calls:?}");
+        assert_eq!(json!(r.meta), json!({ORIGIN_KEY: "gateway"}));
+    }
+}
+
+/// short-tool-text S4: the first row that applies, else the code's message, then the closing sentence after a failed
+/// run that sent a tool call; the failure text's first line is that message.
+#[test]
+fn failure_messages_follow_the_table() {
+    let error = |code: &str, limit: Option<&str>, message: &str| {
+        let mut error = json!({"code": code, "stage": "Running", "message": message});
+        if let Some(kind) = limit {
+            error["limit"] = json!({"kind": kind, "observed": 1});
+        }
+        error
+    };
+    let check = |r: CallToolResult, want: &str| {
+        let structured = r.structured_content.as_ref().unwrap();
+        assert_eq!(structured["codemode"]["message"], want);
+        assert_eq!(text_of(&r).lines().next(), Some(want));
+        assert_eq!(r.is_error, Some(true));
+    };
+    let timeout =
+        "The run passed timeout_seconds (default 120, at most 3600) and its result is lost.";
+    let calls_spent =
+        "The run stopped at its 129th tool call (at most 128 a run): do the rest in a new run.";
+    let too_large = "The result is over the 1 MiB limit and is lost. Return less: your answer and a short sample.";
+    let replies = "The replies to this run's calls passed the run's limit together and the run stopped. Fetch less in one run.";
+    let timers = "There are no timers in a run: use await tools.wait(ms).";
+    let limited = result::message(Code::ResourceLimitExceeded);
+    let runtime = result::message(Code::RuntimeError);
+    let rows = [
+        ("timed_out", Value::Null, timeout),
+        (
+            "failed",
+            error("ResourceLimitExceeded", Some("tool_calls"), ""),
+            calls_spent,
+        ),
+        (
+            "failed",
+            error("ResourceLimitExceeded", Some("worker_result_bytes"), ""),
+            too_large,
+        ),
+        (
+            "failed",
+            error("ResourceLimitExceeded", Some("bridge_bytes"), ""),
+            replies,
+        ),
+        (
+            "failed",
+            error(
+                "RuntimeError",
+                None,
+                "ReferenceError: setTimeout is not defined",
+            ),
+            timers,
+        ),
+        ("failed", error("RuntimeError", None, "setInterval"), timers),
+        (
+            "failed",
+            error("RuntimeError", None, "setImmediate"),
+            timers,
+        ),
+        ("failed", error("RuntimeError", None, "boom"), runtime),
+        (
+            "failed",
+            error("ResourceLimitExceeded", Some("heap_bytes"), "setTimeout"),
+            limited,
+        ),
+    ];
+    for (status, error, message) in rows {
+        // Without a sent call the sentence is left out, with one it follows any message.
+        for (calls, sends, closing) in [
+            (vec![], vec![], false),
+            (vec![json!({"state": "response_received"})], vec![1], true),
+        ] {
+            let execution = execution_of(status, Value::Null, error.clone(), &calls);
+            let r = present(&execution, &ledger_of(&sends), false, &json!(1));
+            let want = if closing {
+                format!("{message} {CHECK}")
+            } else {
+                message.to_owned()
+            };
+            check(r, &want);
+        }
+    }
+    // Two rows at once: the first one. The refused-call row comes last and needs no other.
+    for (status, error, message) in [
+        ("timed_out", Value::Null, timeout),
+        (
+            "failed",
+            error("ResourceLimitExceeded", Some("tool_calls"), ""),
+            calls_spent,
+        ),
+        ("failed", error("RuntimeError", None, "boom"), REFUSED_TEXT),
+    ] {
+        let execution = execution_of(status, Value::Null, error, &[refused_call()]);
+        check(
+            present(&execution, &ledger_of(&[0]), false, &json!(1)),
+            message,
+        );
+    }
+    // The Gateway's own limits: the relay's bridge total, and a response over the Host cap.
+    let lost_run = lost(
+        Code::ResourceLimitExceeded,
+        Some(("bridge_bytes", 1)),
+        None,
+        &ledger_of(&[1]),
+        true,
+        false,
+    );
+    check(lost_run, &format!("{replies} {CHECK}"));
+    let output = json!({"value": "v".repeat(RESPONSE_CAP), "content": []});
+    let execution = execution_of("completed", output, Value::Null, &[]);
+    let r = present(&execution, &BTreeMap::new(), false, &json!(1));
+    let structured = r.structured_content.as_ref().unwrap();
+    assert_eq!(
+        structured["codemode"]["limit"]["kind"],
+        result::HOST_RESPONSE_BYTES
+    );
+    assert!(structured.get("value").is_none());
+    check(r, too_large);
+}
+
+/// short-tool-text S3: `tools.result` blocks go without `structuredContent`; a JSON block follows them only when
+/// there is something besides them.
+#[test]
+fn explicit_content_reaches_the_host() {
+    let blocks = json!([{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]);
+    let received = json!({"state": "response_received"});
+    for (value, call, follows) in [
+        (Value::Null, received.clone(), false),
+        (json!(3), received, true),
+        (Value::Null, refused_call(), true),
+    ] {
+        let output = json!({"value": value, "content": blocks});
+        let execution = execution_of(
+            "completed",
+            output,
+            Value::Null,
+            std::slice::from_ref(&call),
+        );
+        let ledger = ledger_of(&[1]);
+        let r = present(&execution, &ledger, false, &json!(1));
+        assert_eq!(r.structured_content, None);
+        assert_eq!(r.is_error, None);
+        let mut want = blocks.as_array().unwrap().clone();
+        if follows {
+            let mut object = json!({"value": value});
+            if call != json!({"state": "response_received"}) {
+                object["codemode"] =
+                    json!({"run": run_object(&execution, &ledger), "message": REFUSED_TEXT});
+            }
+            want.push(json!({"type": "text", "text": object.to_string()}));
+        }
+        assert_eq!(json!(r.content), Value::Array(want), "{value} {call}");
+    }
+}
+
+/// short-tool-text S5: only a text block equal to its sibling `structuredContent` leaves the value.
+#[test]
+fn exact_copies_leave_the_value() {
+    let copy = |text: &str| json!({"type": "text", "text": text});
+    let same = copy(r#"{ "n": 1 }"#);
+    let kept = [
+        copy(r#"{"n":2}"#),
+        copy("not JSON"),
+        json!({"type": "text", "text": "{\"n\":1}", "annotations": {}}),
+        json!({"type": "resource", "text": "{\"n\":1}"}),
+    ];
+    let mut blocks = vec![same.clone()];
+    blocks.extend(kept.clone());
+    blocks.push(same.clone());
+    let reply = |content: Value, structured: Value| json!({"content": content, "structuredContent": structured, "isError": false});
+    let inner = reply(json!([copy("[1]")]), json!([1]));
+    let value = json!({
+        "list": [reply(json!(blocks), json!({"n": 1}))],
+        // The outer copy holds the sibling as the script returned it, its own inner copy included.
+        "nested": reply(json!([copy(&inner.to_string())]), inner.clone()),
+        "null": reply(json!([copy("null")]), Value::Null),
+        "float": reply(json!([copy("1.0")]), json!(1)),
+        "alone": {"content": [same.clone()]},
+    });
+    let want = json!({
+        "list": [reply(json!(kept), json!({"n": 1}))],
+        "nested": reply(json!([]), reply(json!([]), json!([1]))),
+        "null": reply(json!([copy("null")]), Value::Null),
+        "float": reply(json!([copy("1.0")]), json!(1)),
+        "alone": {"content": [same]},
+    });
+    for content in [json!([]), json!([copy("block")])] {
+        let explicit = content != json!([]);
+        let output = json!({"value": value, "content": content});
+        let execution = execution_of("completed", output, Value::Null, &[]);
+        let r = present(&execution, &BTreeMap::new(), false, &json!(1));
+        let shown = if explicit {
+            let block = json!(r.content)[1]["text"].as_str().unwrap().to_owned();
+            serde_json::from_str::<Value>(&block).unwrap()
+        } else {
+            r.structured_content.unwrap()
+        };
+        assert_eq!(shown, json!({"value": want}));
+    }
+    // The number check. `structuredContent` is what the text itself parses to, so a parse sees no difference.
+    let leaves = [
+        // Shortest forms as JavaScript and Python print them.
+        "0.1",
+        "0.30000000000000004",
+        "0.9149486631096431",
+        "100000000000000000000",
+        "1e+21",
+        "1e-7",
+        "1e-07",
+        "1e+16",
+        "1.0",
+        "1.7976931348623157e+308",
+        // %.17g, a signed exponent with leading zeros, trailing zeros, subnormals, 2^53, -0.
+        "0.10000000000000001",
+        "0.29999999999999999",
+        "1.5E+007",
+        "1.5000000000000000000000",
+        "5e-324",
+        "4.9406564584124654e-324",
+        "9007199254740992",
+        "10000000000000000000000",
+        "-0",
+        "-0.0",
+        // Numbers inside strings are not read.
+        r#"{"s":"0.1000000000000000001 \" 0.1000000000000000001","n":1}"#,
+    ];
+    let stays = [
+        "0.1000000000000000001",
+        // 17 digits that read back to 1.0 without being its rounding.
+        "1.0000000000000001",
+        "9007199254740993",
+        "18446744073709551615",
+        "18446744073709551617",
+        r#"{"s":"\"","n":0.1000000000000000001}"#,
+        r#"{"s":"\\","n":0.1000000000000000001}"#,
+        r#"{"n":1,"n":2}"#,
+    ];
+    let cases = leaves.map(|t| (t, true)).into_iter();
+    for (text, leaves) in cases.chain(stays.map(|t| (t, false))) {
+        let structured: Value = serde_json::from_str(text).unwrap();
+        let mut value = reply(json!([copy(text)]), structured);
+        drop_copies(&mut value);
+        assert_eq!(value["content"] == json!([]), leaves, "{text}");
+    }
 }
 
 /// The work deadline governs preparation: a prepared result found past it is a Timeout that keeps the received

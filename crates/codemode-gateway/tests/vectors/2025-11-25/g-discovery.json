@@ -1,6 +1,6 @@
 {
   "name": "g-discovery",
-  "purpose": "G list, search, definition, run_code (synth warm), denials and malformed input on a 2025-11-25 Host over a 2026-07-28 synth.",
+  "purpose": "G list, a run's search and definition, run_code (synth warm), denials, malformed input and the two removed names on a 2025-11-25 Host over a 2026-07-28 synth.",
   "host_revision": "2025-11-25",
   "synth": {
     "kind": "normal"
@@ -42,8 +42,594 @@
       },
       {
         "write": {
+          "type": "started",
+          "run": 0
+        }
+      },
+      {
+        "write": {
+          "type": "tool_call",
+          "run": 0,
+          "call_id": 0,
+          "server_id": "__codemode__",
+          "tool_id": "search_tools",
+          "arguments": {
+            "query": "RETURNS"
+          }
+        }
+      },
+      {
+        "read": "tool_result",
+        "outcome": {
+          "result": {
+            "content": [
+              {
+                "type": "text",
+                "text": "{\"items\":[{\"description\":\"Returns text, image, audio, resource link and embedded resource blocks.\",\"server_id\":\"synth\",\"tool_id\":\"blocks\",\"ts\":\"type Input = {};\"},{\"description\":\"Returns the arguments as JSON text and as structuredContent.\",\"server_id\":\"synth\",\"tool_id\":\"echo\",\"ts\":\"type Input = {};\"},{\"description\":\"Returns a tool error.\",\"server_id\":\"synth\",\"tool_id\":\"fail\",\"ts\":\"type Input = {};\"}]}"
+              }
+            ],
+            "isError": false,
+            "structuredContent": {
+              "items": [
+                {
+                  "server_id": "synth",
+                  "tool_id": "blocks",
+                  "description": "Returns text, image, audio, resource link and embedded resource blocks.",
+                  "ts": "type Input = {};"
+                },
+                {
+                  "server_id": "synth",
+                  "tool_id": "echo",
+                  "description": "Returns the arguments as JSON text and as structuredContent.",
+                  "ts": "type Input = {};"
+                },
+                {
+                  "server_id": "synth",
+                  "tool_id": "fail",
+                  "description": "Returns a tool error.",
+                  "ts": "type Input = {};"
+                }
+              ]
+            }
+          },
+          "status": "response_received"
+        }
+      },
+      {
+        "write": {
+          "type": "tool_call",
+          "run": 0,
+          "call_id": 1,
+          "server_id": "__codemode__",
+          "tool_id": "search_tools",
+          "arguments": {
+            "query": "echo"
+          }
+        }
+      },
+      {
+        "read": "tool_result",
+        "outcome": {
+          "result": {
+            "content": [
+              {
+                "type": "text",
+                "text": "{\"items\":[{\"description\":\"Returns the arguments as JSON text and as structuredContent.\",\"server_id\":\"synth\",\"tool_id\":\"echo\",\"ts\":\"type Input = {};\"}]}"
+              }
+            ],
+            "isError": false,
+            "structuredContent": {
+              "items": [
+                {
+                  "server_id": "synth",
+                  "tool_id": "echo",
+                  "description": "Returns the arguments as JSON text and as structuredContent.",
+                  "ts": "type Input = {};"
+                }
+              ]
+            }
+          },
+          "status": "response_received"
+        }
+      },
+      {
+        "write": {
+          "type": "tool_call",
+          "run": 0,
+          "call_id": 2,
+          "server_id": "__codemode__",
+          "tool_id": "get_tool_definition",
+          "arguments": {
+            "server_id": "synth",
+            "tool_id": "echo"
+          }
+        }
+      },
+      {
+        "read": "tool_result",
+        "outcome": {
+          "result": {
+            "content": [
+              {
+                "type": "text",
+                "text": "{\"description\":\"Returns the arguments as JSON text and as structuredContent.\",\"input_schema\":{\"type\":\"object\"},\"server_id\":\"synth\",\"tool_id\":\"echo\",\"ts\":\"/**\\n * Returns the arguments as JSON text and as structuredContent.\\n */\\ntype Input = {};\"}"
+              }
+            ],
+            "isError": false,
+            "structuredContent": {
+              "server_id": "synth",
+              "tool_id": "echo",
+              "description": "Returns the arguments as JSON text and as structuredContent.",
+              "ts": "/**\n * Returns the arguments as JSON text and as structuredContent.\n */\ntype Input = {};",
+              "input_schema": {
+                "type": "object"
+              }
+            }
+          },
+          "status": "response_received"
+        }
+      },
+      {
+        "write": {
+          "type": "tool_call",
+          "run": 0,
+          "call_id": 3,
+          "server_id": "__codemode__",
+          "tool_id": "get_tool_definition",
+          "arguments": {
+            "server_id": "synth",
+            "tool_id": "annotated"
+          }
+        }
+      },
+      {
+        "read": "tool_result",
+        "outcome": {
+          "result": {
+            "content": [
+              {
+                "type": "text",
+                "text": "The tool is not available."
+              }
+            ],
+            "isError": true,
+            "structuredContent": {
+              "codemode": {
+                "error": "AuthorizationDenied"
+              }
+            },
+            "_meta": {
+              "io.github.wotjr1649.local-codemode/origin": "gateway"
+            }
+          },
+          "status": "response_received"
+        }
+      },
+      {
+        "write": {
+          "type": "tool_call",
+          "run": 0,
+          "call_id": 4,
+          "server_id": "__codemode__",
+          "tool_id": "get_tool_definition",
+          "arguments": {
+            "server_id": "synth",
+            "tool_id": "no-such-tool"
+          }
+        }
+      },
+      {
+        "read": "tool_result",
+        "outcome": {
+          "result": {
+            "content": [
+              {
+                "type": "text",
+                "text": "The tool is not available."
+              }
+            ],
+            "isError": true,
+            "structuredContent": {
+              "codemode": {
+                "error": "AuthorizationDenied"
+              }
+            },
+            "_meta": {
+              "io.github.wotjr1649.local-codemode/origin": "gateway"
+            }
+          },
+          "status": "response_received"
+        }
+      },
+      {
+        "write": {
+          "type": "tool_call",
+          "run": 0,
+          "call_id": 5,
+          "server_id": "__codemode__",
+          "tool_id": "get_tool_definition",
+          "arguments": {
+            "server_id": "other",
+            "tool_id": "echo"
+          }
+        }
+      },
+      {
+        "read": "tool_result",
+        "outcome": {
+          "result": {
+            "content": [
+              {
+                "type": "text",
+                "text": "The tool is not available."
+              }
+            ],
+            "isError": true,
+            "structuredContent": {
+              "codemode": {
+                "error": "AuthorizationDenied"
+              }
+            },
+            "_meta": {
+              "io.github.wotjr1649.local-codemode/origin": "gateway"
+            }
+          },
+          "status": "response_received"
+        }
+      },
+      {
+        "write": {
+          "type": "tool_call",
+          "run": 0,
+          "call_id": 6,
+          "server_id": "__codemode__",
+          "tool_id": "get_tool_definition",
+          "arguments": {
+            "server_id": "synth"
+          }
+        }
+      },
+      {
+        "read": "tool_result",
+        "outcome": {
+          "result": {
+            "content": [
+              {
+                "type": "text",
+                "text": "The arguments do not match the tool's input rules."
+              }
+            ],
+            "isError": true,
+            "structuredContent": {
+              "codemode": {
+                "error": "InvalidRequest"
+              }
+            },
+            "_meta": {
+              "io.github.wotjr1649.local-codemode/origin": "gateway"
+            }
+          },
+          "status": "response_received"
+        }
+      },
+      {
+        "write": {
+          "type": "tool_call",
+          "run": 0,
+          "call_id": 7,
+          "server_id": "__codemode__",
+          "tool_id": "search_tools",
+          "arguments": {
+            "query": ""
+          }
+        }
+      },
+      {
+        "read": "tool_result",
+        "outcome": {
+          "result": {
+            "content": [
+              {
+                "type": "text",
+                "text": "The arguments do not match the tool's input rules."
+              }
+            ],
+            "isError": true,
+            "structuredContent": {
+              "codemode": {
+                "error": "InvalidRequest"
+              }
+            },
+            "_meta": {
+              "io.github.wotjr1649.local-codemode/origin": "gateway"
+            }
+          },
+          "status": "response_received"
+        }
+      },
+      {
+        "write": {
+          "type": "tool_call",
+          "run": 0,
+          "call_id": 8,
+          "server_id": "__codemode__",
+          "tool_id": "search_tools",
+          "arguments": {
+            "query": "echo",
+            "cursor": null
+          }
+        }
+      },
+      {
+        "read": "tool_result",
+        "outcome": {
+          "result": {
+            "content": [
+              {
+                "type": "text",
+                "text": "The arguments do not match the tool's input rules."
+              }
+            ],
+            "isError": true,
+            "structuredContent": {
+              "codemode": {
+                "error": "InvalidRequest"
+              }
+            },
+            "_meta": {
+              "io.github.wotjr1649.local-codemode/origin": "gateway"
+            }
+          },
+          "status": "response_received"
+        }
+      },
+      {
+        "write": {
+          "type": "tool_call",
+          "run": 0,
+          "call_id": 9,
+          "server_id": "__codemode__",
+          "tool_id": "search_tools",
+          "arguments": {
+            "query": "echo",
+            "cursor": "x"
+          }
+        }
+      },
+      {
+        "read": "tool_result",
+        "outcome": {
+          "result": {
+            "content": [
+              {
+                "type": "text",
+                "text": "The arguments do not match the tool's input rules."
+              }
+            ],
+            "isError": true,
+            "structuredContent": {
+              "codemode": {
+                "error": "InvalidRequest"
+              }
+            },
+            "_meta": {
+              "io.github.wotjr1649.local-codemode/origin": "gateway"
+            }
+          },
+          "status": "response_received"
+        }
+      },
+      {
+        "write": {
+          "type": "tool_call",
+          "run": 0,
+          "call_id": 10,
+          "server_id": "__codemode__",
+          "tool_id": "search_tools",
+          "arguments": {
+            "query": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          }
+        }
+      },
+      {
+        "read": "tool_result",
+        "outcome": {
+          "result": {
+            "content": [
+              {
+                "type": "text",
+                "text": "The arguments do not match the tool's input rules."
+              }
+            ],
+            "isError": true,
+            "structuredContent": {
+              "codemode": {
+                "error": "InvalidRequest"
+              }
+            },
+            "_meta": {
+              "io.github.wotjr1649.local-codemode/origin": "gateway"
+            }
+          },
+          "status": "response_received"
+        }
+      },
+      {
+        "write": {
+          "type": "tool_call",
+          "run": 0,
+          "call_id": 11,
+          "server_id": "__codemode__",
+          "tool_id": "search_tools",
+          "arguments": {
+            "query": "echo",
+            "cursor": "20"
+          }
+        }
+      },
+      {
+        "read": "tool_result",
+        "outcome": {
+          "result": {
+            "content": [
+              {
+                "type": "text",
+                "text": "The arguments do not match the tool's input rules."
+              }
+            ],
+            "isError": true,
+            "structuredContent": {
+              "codemode": {
+                "error": "InvalidRequest"
+              }
+            },
+            "_meta": {
+              "io.github.wotjr1649.local-codemode/origin": "gateway"
+            }
+          },
+          "status": "response_received"
+        }
+      },
+      {
+        "write": {
+          "type": "tool_call",
+          "run": 0,
+          "call_id": 12,
+          "server_id": "__codemode__",
+          "tool_id": "search_tools",
+          "arguments": {
+            "query": "synth echo"
+          }
+        }
+      },
+      {
+        "read": "tool_result",
+        "outcome": {
+          "result": {
+            "content": [
+              {
+                "type": "text",
+                "text": "{\"items\":[{\"description\":\"Returns the arguments as JSON text and as structuredContent.\",\"server_id\":\"synth\",\"tool_id\":\"echo\",\"ts\":\"type Input = {};\"}]}"
+              }
+            ],
+            "isError": false,
+            "structuredContent": {
+              "items": [
+                {
+                  "server_id": "synth",
+                  "tool_id": "echo",
+                  "description": "Returns the arguments as JSON text and as structuredContent.",
+                  "ts": "type Input = {};"
+                }
+              ]
+            }
+          },
+          "status": "response_received"
+        }
+      },
+      {
+        "write": {
           "type": "result",
           "run": 0,
+          "execution": {
+            "run_id": "0123456789abcdef0123456789abcdef",
+            "status": "completed",
+            "output": {
+              "value": null,
+              "content": []
+            },
+            "error": null,
+            "cleanup": "deferred",
+            "calls": [
+              {
+                "call_id": 0,
+                "state": "response_received",
+                "rpc_error_code": null,
+                "error": null
+              },
+              {
+                "call_id": 1,
+                "state": "response_received",
+                "rpc_error_code": null,
+                "error": null
+              },
+              {
+                "call_id": 2,
+                "state": "response_received",
+                "rpc_error_code": null,
+                "error": null
+              },
+              {
+                "call_id": 3,
+                "state": "response_received",
+                "rpc_error_code": null,
+                "error": null
+              },
+              {
+                "call_id": 4,
+                "state": "response_received",
+                "rpc_error_code": null,
+                "error": null
+              },
+              {
+                "call_id": 5,
+                "state": "response_received",
+                "rpc_error_code": null,
+                "error": null
+              },
+              {
+                "call_id": 6,
+                "state": "response_received",
+                "rpc_error_code": null,
+                "error": null
+              },
+              {
+                "call_id": 7,
+                "state": "response_received",
+                "rpc_error_code": null,
+                "error": null
+              },
+              {
+                "call_id": 8,
+                "state": "response_received",
+                "rpc_error_code": null,
+                "error": null
+              },
+              {
+                "call_id": 9,
+                "state": "response_received",
+                "rpc_error_code": null,
+                "error": null
+              },
+              {
+                "call_id": 10,
+                "state": "response_received",
+                "rpc_error_code": null,
+                "error": null
+              },
+              {
+                "call_id": 11,
+                "state": "response_received",
+                "rpc_error_code": null,
+                "error": null
+              },
+              {
+                "call_id": 12,
+                "state": "response_received",
+                "rpc_error_code": null,
+                "error": null
+              }
+            ]
+          }
+        }
+      },
+      {
+        "read": "run"
+      },
+      {
+        "write": {
+          "type": "result",
+          "run": 1,
           "execution": {
             "run_id": "0123456789abcdef0123456789abcdef",
             "status": "rejected",
@@ -95,132 +681,9 @@
         "id": 2,
         "method": "tools/call",
         "params": {
-          "name": "search_tools",
+          "name": "run_code",
           "arguments": {
-            "query": "RETURNS"
-          }
-        }
-      }
-    },
-    {
-      "send": {
-        "jsonrpc": "2.0",
-        "id": 3,
-        "method": "tools/call",
-        "params": {
-          "name": "search_tools",
-          "arguments": {
-            "query": "echo"
-          }
-        }
-      }
-    },
-    {
-      "send": {
-        "jsonrpc": "2.0",
-        "id": 4,
-        "method": "tools/call",
-        "params": {
-          "name": "get_tool_definition",
-          "arguments": {
-            "server_id": "synth",
-            "tool_id": "echo"
-          }
-        }
-      }
-    },
-    {
-      "send": {
-        "jsonrpc": "2.0",
-        "id": 5,
-        "method": "tools/call",
-        "params": {
-          "name": "get_tool_definition",
-          "arguments": {
-            "server_id": "synth",
-            "tool_id": "annotated"
-          }
-        }
-      }
-    },
-    {
-      "send": {
-        "jsonrpc": "2.0",
-        "id": 6,
-        "method": "tools/call",
-        "params": {
-          "name": "get_tool_definition",
-          "arguments": {
-            "server_id": "synth",
-            "tool_id": "no-such-tool"
-          }
-        }
-      }
-    },
-    {
-      "send": {
-        "jsonrpc": "2.0",
-        "id": 7,
-        "method": "tools/call",
-        "params": {
-          "name": "get_tool_definition",
-          "arguments": {
-            "server_id": "other",
-            "tool_id": "echo"
-          }
-        }
-      }
-    },
-    {
-      "send": {
-        "jsonrpc": "2.0",
-        "id": 8,
-        "method": "tools/call",
-        "params": {
-          "name": "get_tool_definition",
-          "arguments": {
-            "server_id": "synth"
-          }
-        }
-      }
-    },
-    {
-      "send": {
-        "jsonrpc": "2.0",
-        "id": 9,
-        "method": "tools/call",
-        "params": {
-          "name": "search_tools",
-          "arguments": {
-            "query": ""
-          }
-        }
-      }
-    },
-    {
-      "send": {
-        "jsonrpc": "2.0",
-        "id": 10,
-        "method": "tools/call",
-        "params": {
-          "name": "search_tools",
-          "arguments": {
-            "query": "echo",
-            "cursor": null
-          }
-        }
-      }
-    },
-    {
-      "send": {
-        "jsonrpc": "2.0",
-        "id": 11,
-        "method": "tools/call",
-        "params": {
-          "name": "search_tools",
-          "arguments": {
-            "query": "echo",
-            "cursor": "x"
+            "code": "g"
           }
         }
       }
@@ -252,7 +715,8 @@
             }
           }
         }
-      }
+      },
+      "after": "response:2"
     },
     {
       "send": {
@@ -297,12 +761,12 @@
     {
       "send": {
         "jsonrpc": "2.0",
-        "id": 18,
+        "id": 21,
         "method": "tools/call",
         "params": {
           "name": "search_tools",
           "arguments": {
-            "query": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            "query": "echo"
           }
         }
       }
@@ -310,26 +774,13 @@
     {
       "send": {
         "jsonrpc": "2.0",
-        "id": 19,
+        "id": 22,
         "method": "tools/call",
         "params": {
-          "name": "search_tools",
+          "name": "get_tool_definition",
           "arguments": {
-            "query": "echo",
-            "cursor": "20"
-          }
-        }
-      }
-    },
-    {
-      "send": {
-        "jsonrpc": "2.0",
-        "id": 20,
-        "method": "tools/call",
-        "params": {
-          "name": "search_tools",
-          "arguments": {
-            "query": "synth echo"
+            "server_id": "synth",
+            "tool_id": "echo"
           }
         }
       }
@@ -351,7 +802,7 @@
             "name": "codemode-gateway",
             "version": "0.5.0"
           },
-          "instructions": "local-codemode gateway to the MCP servers the user registered: run_code alone is enough; in its JavaScript, tools.search, tools.describe and tools.call find and call their tools. search_tools and get_tool_definition do the first two from the Host.\nRegistered servers (server_id): synth"
+          "instructions": "Use run_code when a task needs data or actions of the MCP servers the user registered, even if none is named: in its JavaScript, tools.search, tools.describe and tools.call find and call their tools. Not for work that needs no such server.\nRegistered servers (server_id): synth"
         }
       },
       {
@@ -360,59 +811,17 @@
         "result": {
           "tools": [
             {
-              "name": "search_tools",
-              "description": "Searches the allowed tools; a tool matches when each word of the query is in its server_id, tool_id, title or description (case-insensitive); 20 at a time. The Host-side form of tools.search, for a look before writing a script.",
-              "inputSchema": {
-                "type": "object",
-                "properties": {
-                  "query": {
-                    "type": "string",
-                    "minLength": 1,
-                    "maxLength": 256
-                  },
-                  "cursor": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "query"
-                ],
-                "additionalProperties": false
-              }
-            },
-            {
-              "name": "get_tool_definition",
-              "description": "Returns the definition of one allowed tool, with its TS declaration. The Host-side form of tools.describe, for a look before writing a script.",
-              "inputSchema": {
-                "type": "object",
-                "properties": {
-                  "server_id": {
-                    "type": "string"
-                  },
-                  "tool_id": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "server_id",
-                  "tool_id"
-                ],
-                "additionalProperties": false
-              }
-            },
-            {
               "name": "run_code",
-              "description": "Runs JavaScript in an isolated Worker with no file, network or process access; this tool alone finds and calls the allowed tools. Each call gets a fresh JavaScript runtime. In one run, tools.search(query) and tools.describe(server_id, tool_id) find them and await tools.call(server_id, tool_id, args) calls them. All three return Promises; Promise.all, allSettled and race work. tools.wait(ms) resolves after ms and sends nothing: to poll, wait between status calls. A run ends only after every call and wait it started has finished. At most 8 calls run at once and may finish in any order: await writes one by one when order matters. The value of the last expression statement is returned as JSON; there is no top-level return. No other timers. The input argument is ignored. timeout_seconds: 1 to 3600, default 120. Limits: 64 KiB code, 128 calls, 1 MiB result.",
+              "description": "Runs JavaScript over the registered MCP servers' tools; returns the last expression. await tools.call(server_id, tool_id, args) gives {content, structuredContent, isError}; isError is not thrown. Calls run in parallel, at most 128 a run: await writes one by one. Return your answer and a short sample, not all data, in the same run.",
               "inputSchema": {
                 "type": "object",
                 "properties": {
                   "code": {
                     "type": "string"
                   },
-                  "input": {},
                   "timeout_seconds": {
                     "type": "integer",
-                    "minimum": 1,
+                    "default": 120,
                     "maximum": 3600
                   }
                 },
@@ -420,6 +829,9 @@
                   "code"
                 ],
                 "additionalProperties": false
+              },
+              "_meta": {
+                "anthropic/alwaysLoad": true
               }
             }
           ]
@@ -432,241 +844,147 @@
           "content": [
             {
               "type": "text",
-              "text": "{\"items\":[{\"description\":\"Returns text, image, audio, resource link and embedded resource blocks.\",\"server_id\":\"synth\",\"tool_id\":\"blocks\"},{\"description\":\"Returns the arguments as JSON text and as structuredContent.\",\"server_id\":\"synth\",\"tool_id\":\"echo\"},{\"description\":\"Returns a tool error.\",\"server_id\":\"synth\",\"tool_id\":\"fail\"}]}"
+              "text": "{\"value\":null}"
             }
           ],
-          "isError": false,
           "structuredContent": {
-            "items": [
-              {
-                "server_id": "synth",
-                "tool_id": "blocks",
-                "description": "Returns text, image, audio, resource link and embedded resource blocks."
-              },
-              {
-                "server_id": "synth",
-                "tool_id": "echo",
-                "description": "Returns the arguments as JSON text and as structuredContent."
-              },
-              {
-                "server_id": "synth",
-                "tool_id": "fail",
-                "description": "Returns a tool error."
-              }
-            ]
-          }
-        }
-      },
-      {
-        "jsonrpc": "2.0",
-        "id": 3,
-        "result": {
-          "content": [
-            {
-              "type": "text",
-              "text": "{\"items\":[{\"description\":\"Returns the arguments as JSON text and as structuredContent.\",\"server_id\":\"synth\",\"tool_id\":\"echo\"}]}"
-            }
-          ],
-          "isError": false,
-          "structuredContent": {
-            "items": [
-              {
-                "server_id": "synth",
-                "tool_id": "echo",
-                "description": "Returns the arguments as JSON text and as structuredContent."
-              }
-            ]
-          }
-        }
-      },
-      {
-        "jsonrpc": "2.0",
-        "id": 4,
-        "result": {
-          "content": [
-            {
-              "type": "text",
-              "text": "{\"description\":\"Returns the arguments as JSON text and as structuredContent.\",\"input_schema\":{\"type\":\"object\"},\"server_id\":\"synth\",\"tool_id\":\"echo\",\"ts\":\"/**\\n * Returns the arguments as JSON text and as structuredContent.\\n */\\ntype Input = {};\"}"
-            }
-          ],
-          "isError": false,
-          "structuredContent": {
-            "server_id": "synth",
-            "tool_id": "echo",
-            "description": "Returns the arguments as JSON text and as structuredContent.",
-            "input_schema": {
-              "type": "object"
-            },
-            "ts": "/**\n * Returns the arguments as JSON text and as structuredContent.\n */\ntype Input = {};"
-          }
-        }
-      },
-      {
-        "jsonrpc": "2.0",
-        "id": 5,
-        "result": {
-          "content": [
-            {
-              "type": "text",
-              "text": "The tool is not available."
-            }
-          ],
-          "isError": true,
-          "structuredContent": {
-            "codemode": {
-              "error": "AuthorizationDenied"
-            }
+            "value": null
           },
           "_meta": {
-            "io.github.wotjr1649.local-codemode/origin": "gateway"
-          }
-        }
-      },
-      {
-        "jsonrpc": "2.0",
-        "id": 6,
-        "result": {
-          "content": [
-            {
-              "type": "text",
-              "text": "The tool is not available."
+            "io.github.wotjr1649.local-codemode/origin": "gateway",
+            "io.github.wotjr1649.local-codemode/run": {
+              "status": "completed",
+              "run_id": "0123456789abcdef0123456789abcdef",
+              "cleanup": "deferred",
+              "calls": [
+                {
+                  "server_id": "__codemode__",
+                  "tool_id": "search_tools",
+                  "call_id": 0,
+                  "metadata_sends": 0,
+                  "route": "discovery",
+                  "state": "response_received",
+                  "tool_sends": 0
+                },
+                {
+                  "server_id": "__codemode__",
+                  "tool_id": "search_tools",
+                  "call_id": 1,
+                  "metadata_sends": 0,
+                  "route": "discovery",
+                  "state": "response_received",
+                  "tool_sends": 0
+                },
+                {
+                  "server_id": "__codemode__",
+                  "tool_id": "get_tool_definition",
+                  "call_id": 2,
+                  "metadata_sends": 1,
+                  "route": "discovery",
+                  "state": "response_received",
+                  "tool_sends": 0
+                },
+                {
+                  "server_id": "__codemode__",
+                  "tool_id": "get_tool_definition",
+                  "call_id": 3,
+                  "metadata_sends": 0,
+                  "route": "discovery",
+                  "state": "response_received",
+                  "tool_sends": 0
+                },
+                {
+                  "server_id": "__codemode__",
+                  "tool_id": "get_tool_definition",
+                  "call_id": 4,
+                  "metadata_sends": 0,
+                  "route": "discovery",
+                  "state": "response_received",
+                  "tool_sends": 0
+                },
+                {
+                  "server_id": "__codemode__",
+                  "tool_id": "get_tool_definition",
+                  "call_id": 5,
+                  "metadata_sends": 0,
+                  "route": "discovery",
+                  "state": "response_received",
+                  "tool_sends": 0
+                },
+                {
+                  "server_id": "__codemode__",
+                  "tool_id": "get_tool_definition",
+                  "call_id": 6,
+                  "metadata_sends": 0,
+                  "route": "discovery",
+                  "state": "response_received",
+                  "tool_sends": 0
+                },
+                {
+                  "server_id": "__codemode__",
+                  "tool_id": "search_tools",
+                  "call_id": 7,
+                  "metadata_sends": 0,
+                  "route": "discovery",
+                  "state": "response_received",
+                  "tool_sends": 0
+                },
+                {
+                  "server_id": "__codemode__",
+                  "tool_id": "search_tools",
+                  "call_id": 8,
+                  "metadata_sends": 0,
+                  "route": "discovery",
+                  "state": "response_received",
+                  "tool_sends": 0
+                },
+                {
+                  "server_id": "__codemode__",
+                  "tool_id": "search_tools",
+                  "call_id": 9,
+                  "metadata_sends": 0,
+                  "route": "discovery",
+                  "state": "response_received",
+                  "tool_sends": 0
+                },
+                {
+                  "server_id": "__codemode__",
+                  "tool_id": "search_tools",
+                  "call_id": 10,
+                  "metadata_sends": 0,
+                  "route": "discovery",
+                  "state": "response_received",
+                  "tool_sends": 0
+                },
+                {
+                  "server_id": "__codemode__",
+                  "tool_id": "search_tools",
+                  "call_id": 11,
+                  "metadata_sends": 0,
+                  "route": "discovery",
+                  "state": "response_received",
+                  "tool_sends": 0
+                },
+                {
+                  "server_id": "__codemode__",
+                  "tool_id": "search_tools",
+                  "call_id": 12,
+                  "metadata_sends": 0,
+                  "route": "discovery",
+                  "state": "response_received",
+                  "tool_sends": 0
+                }
+              ]
             }
-          ],
-          "isError": true,
-          "structuredContent": {
-            "codemode": {
-              "error": "AuthorizationDenied"
-            }
-          },
-          "_meta": {
-            "io.github.wotjr1649.local-codemode/origin": "gateway"
-          }
-        }
-      },
-      {
-        "jsonrpc": "2.0",
-        "id": 7,
-        "result": {
-          "content": [
-            {
-              "type": "text",
-              "text": "The tool is not available."
-            }
-          ],
-          "isError": true,
-          "structuredContent": {
-            "codemode": {
-              "error": "AuthorizationDenied"
-            }
-          },
-          "_meta": {
-            "io.github.wotjr1649.local-codemode/origin": "gateway"
-          }
-        }
-      },
-      {
-        "jsonrpc": "2.0",
-        "id": 8,
-        "result": {
-          "content": [
-            {
-              "type": "text",
-              "text": "The arguments do not match the tool's input rules."
-            }
-          ],
-          "isError": true,
-          "structuredContent": {
-            "codemode": {
-              "error": "InvalidRequest"
-            }
-          },
-          "_meta": {
-            "io.github.wotjr1649.local-codemode/origin": "gateway"
-          }
-        }
-      },
-      {
-        "jsonrpc": "2.0",
-        "id": 9,
-        "result": {
-          "content": [
-            {
-              "type": "text",
-              "text": "The arguments do not match the tool's input rules."
-            }
-          ],
-          "isError": true,
-          "structuredContent": {
-            "codemode": {
-              "error": "InvalidRequest"
-            }
-          },
-          "_meta": {
-            "io.github.wotjr1649.local-codemode/origin": "gateway"
-          }
-        }
-      },
-      {
-        "jsonrpc": "2.0",
-        "id": 10,
-        "result": {
-          "content": [
-            {
-              "type": "text",
-              "text": "The arguments do not match the tool's input rules."
-            }
-          ],
-          "isError": true,
-          "structuredContent": {
-            "codemode": {
-              "error": "InvalidRequest"
-            }
-          },
-          "_meta": {
-            "io.github.wotjr1649.local-codemode/origin": "gateway"
-          }
-        }
-      },
-      {
-        "jsonrpc": "2.0",
-        "id": 11,
-        "result": {
-          "content": [
-            {
-              "type": "text",
-              "text": "The arguments do not match the tool's input rules."
-            }
-          ],
-          "isError": true,
-          "structuredContent": {
-            "codemode": {
-              "error": "InvalidRequest"
-            }
-          },
-          "_meta": {
-            "io.github.wotjr1649.local-codemode/origin": "gateway"
           }
         }
       },
       {
         "jsonrpc": "2.0",
         "id": 12,
-        "result": {
-          "content": [
-            {
-              "type": "text",
-              "text": "The arguments do not match the tool's input rules."
-            }
-          ],
-          "isError": true,
-          "structuredContent": {
-            "codemode": {
-              "error": "InvalidRequest"
-            }
-          },
-          "_meta": {
-            "io.github.wotjr1649.local-codemode/origin": "gateway"
-          }
+        "error": {
+          "code": -32602,
+          "message": "invalid arguments"
         }
       },
       {
@@ -693,7 +1011,8 @@
                   "message": "announced pair repeated"
                 },
                 "calls": []
-              }
+              },
+              "message": "The arguments do not match the tool's input rules."
             }
           },
           "_meta": {
@@ -735,66 +1054,18 @@
       },
       {
         "jsonrpc": "2.0",
-        "id": 18,
-        "result": {
-          "content": [
-            {
-              "type": "text",
-              "text": "The arguments do not match the tool's input rules."
-            }
-          ],
-          "isError": true,
-          "structuredContent": {
-            "codemode": {
-              "error": "InvalidRequest"
-            }
-          },
-          "_meta": {
-            "io.github.wotjr1649.local-codemode/origin": "gateway"
-          }
+        "id": 21,
+        "error": {
+          "code": -32602,
+          "message": "unknown tool"
         }
       },
       {
         "jsonrpc": "2.0",
-        "id": 19,
-        "result": {
-          "content": [
-            {
-              "type": "text",
-              "text": "The arguments do not match the tool's input rules."
-            }
-          ],
-          "isError": true,
-          "structuredContent": {
-            "codemode": {
-              "error": "InvalidRequest"
-            }
-          },
-          "_meta": {
-            "io.github.wotjr1649.local-codemode/origin": "gateway"
-          }
-        }
-      },
-      {
-        "jsonrpc": "2.0",
-        "id": 20,
-        "result": {
-          "content": [
-            {
-              "type": "text",
-              "text": "{\"items\":[{\"description\":\"Returns the arguments as JSON text and as structuredContent.\",\"server_id\":\"synth\",\"tool_id\":\"echo\"}]}"
-            }
-          ],
-          "isError": false,
-          "structuredContent": {
-            "items": [
-              {
-                "server_id": "synth",
-                "tool_id": "echo",
-                "description": "Returns the arguments as JSON text and as structuredContent."
-              }
-            ]
-          }
+        "id": 22,
+        "error": {
+          "code": -32602,
+          "message": "unknown tool"
         }
       }
     ],
