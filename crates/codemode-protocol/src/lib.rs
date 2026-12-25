@@ -50,7 +50,7 @@ pub const NATIVE_FIXTURES: [&str; 21] = [
 
 /// file-canary 합성 canary(spec §4): `.local\runs\RUN_ID` 기준 상대 경로와, 그 case에서만 readonly로 다시 여는
 /// [`READONLY_TEST_DIR`] 아래인지. `deny`·`ro`는 ACL이 앱 패키지 쓰기를 허용하는 합성 디렉터리다.
-pub const FILE_CANARIES: [(&str, bool); 11] = [
+pub const FILE_CANARIES: [(&str, bool); 12] = [
     ("canary.txt", false),
     (r"deny\canary.txt", false),
     (r"deny\d1\d2\canary.txt", false),
@@ -68,6 +68,8 @@ pub const FILE_CANARIES: [(&str, bool); 11] = [
     (r"ro\sub\protected.txt", true),
     // plan §2-23 b: 시험 정책 deny 목록의 맨 뒤 항목인 ro 안 AAP 쓰기 허용 canary. 읽기·쓰기 모두 deny가 막아야 한다.
     (r"ro\listed-deny.txt", false),
+    // Below the folder `ro\listed-folder`, which the test deny list names: read and write must both be refused.
+    (r"ro\listed-folder\d1\canary.txt", false),
     // plan §2-27 a: 같은 목록의 맨 뒤 항목인 deny\canary.txt의 두 번째 hard link. 읽기·쓰기 모두 deny가 막아야 하고, 같은
     // 실행에서 목록에 없는 ro\hardlink.txt의 같은 접근이 허용될 때만 그 거부를 deny 항목 탓으로 본다.
     (r"ro\listed-hardlink.txt", false),

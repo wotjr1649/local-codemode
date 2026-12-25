@@ -971,7 +971,7 @@ impl Backend for WindowsBackend {
         // plan §2-23 h: deny 목록을 launcher 생성 전에 보호된 소유자 전용 파일로 쓰고 그 SHA-256만 넘긴다. 목록이
         // 없거나 쓰지 못하면 넣지 못한 것이므로 PolicyNotEnforceable이다.
         let list = match policy.fixture() {
-            // plan §2-23 b: file-canary(readonly 시험)만 hosts와 ro\listed-deny.txt를 더한다.
+            // plan §2-23 b: only file-canary (the readonly test) adds hosts and the `ro` deny lines.
             Some(_) if policy.readonly_test() => {
                 self.test_deny.clone().map(policy::file_canary_deny_list)
             }
