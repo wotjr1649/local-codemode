@@ -818,7 +818,7 @@
           },
           "serverInfo": {
             "name": "codemode-gateway",
-            "version": "0.6.2"
+            "version": "0.6.3"
           },
           "instructions": "Use run_code when a task needs data or actions of the MCP servers the user registered, even if none is named: in its JavaScript, tools.search, tools.describe and tools.call find and call their tools. Not for work that needs no such server.\nRegistered servers (server_id): synth"
         }
