@@ -830,7 +830,7 @@
           "tools": [
             {
               "name": "run_code",
-              "description": "Runs JavaScript over the registered MCP servers' tools; returns the last expression (no top-level return). await tools.call(server_id, tool_id, args) gives {content, structuredContent, isError}; isError is not thrown. await tools.search('word') gives {structuredContent: {items}}. Calls run in parallel, at most 128 a run: await writes one by one. Return your answer and a short sample, not all data, in the same run.",
+              "description": "Runs JavaScript over the registered MCP servers' tools; returns the last expression (no top-level return). await tools.call(server_id, tool_id, args) gives {content, structuredContent, isError}; isError is not thrown. await tools.search('word') gives {structuredContent: {items}}. Once you know the tools, make all calls in one run, at most 128: they run in parallel, so await writes one by one. Return your answer and a short sample, not all data, in the same run.",
               "inputSchema": {
                 "type": "object",
                 "properties": {

@@ -1,8 +1,9 @@
 //! P0 javascript payload: one script in a Runtime of its own on a thread of its own (long-parallel-runs spec S1, S2,
-//! S8). Each run has one Runtime and Context with only the ECMAScript standard built-ins and one `tools`: no module
-//! loader and no file, network or process API. `tools` has `call`, the `search` and `describe` aliases over the same
-//! native call (all three return a Promise), `wait` and `result`. The heap is the Worker's own allocator, the own time
-//! is the thread's CPU time, and the stack limit is the engine's.
+//! S8). Each run has one Runtime and Context with only the ECMAScript standard built-ins, one `tools` and one
+//! `console`: no module loader and no file, network or process API. `tools` has `call`, the `search` and `describe`
+//! aliases over the same native call (all three return a Promise), `wait` and `result`. `console` only keeps text for
+//! the run's Result. The heap is the Worker's own allocator, the own time is the thread's CPU time, and the stack limit
+//! is the engine's.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -20,7 +21,7 @@ use rquickjs::context::intrinsic::{
     Date, Eval, Json as JsonIntrinsic, MapSet, Promise as PromiseIntrinsic, Proxy, RegExp,
     RegExpCompiler, TypedArrays, WeakRef,
 };
-use rquickjs::function::Opt;
+use rquickjs::function::{Opt, Rest};
 use rquickjs::object::{Accessor, Filter};
 use rquickjs::promise::PromiseState;
 use rquickjs::{Context, Ctx, Exception, Function, Object, Persistent, Promise, Runtime, Value};
@@ -121,10 +122,16 @@ struct Script<'js> {
     /// The pending `tools.wait`s, in the order they were made.
     waits: Vec<(Instant, Function<'js>)>,
     next_call: u32,
-    /// The ToolCall frame bytes of the queued and sent calls, headers included.
+    /// The ToolCall frame bytes of the queued and sent calls, headers included, and the bytes of `console`.
     bytes: u64,
     /// A refusal that ends the run.
     refusal: Option<ErrorBody>,
+    /// The console text, its lines joined by `\n`; None before the first line.
+    console: Option<String>,
+    /// Set when the completion value is taken: a console line written after that is dropped.
+    sealed: bool,
+    /// The engine's `String` and its "is an Error" test, taken before any script runs.
+    format: Option<(Function<'js>, Function<'js>)>,
 }
 
 /// The resolve and reject functions of a call's Promise.
@@ -512,8 +519,33 @@ fn observed(n: u128) -> u64 {
 }
 
 /// The completion value as the Result output: a `tools.result` object by identity, any other value as JSON with no
-/// content blocks, so no object turns into blocks by its shape. None when the value is not representable JSON.
+/// content blocks, so no object turns into blocks by its shape. The run's console text, when there is any, is one text
+/// block before them. None when the value is not representable JSON.
 fn output<'js>(
+    ctx: &Ctx<'js>,
+    env: &Env<'js>,
+    value: Value<'js>,
+) -> rquickjs::Result<Option<Output>> {
+    let console = {
+        let script = &mut *env.script.borrow_mut();
+        script.sealed = true;
+        script.console.take().filter(|text| !text.is_empty())
+    };
+    let output = completion(ctx, env, value)?;
+    Ok(output.map(|mut output| {
+        let block = console.map(|text| {
+            Json::Object(vec![
+                ("type".to_owned(), Json::String("text".to_owned())),
+                ("text".to_owned(), Json::String(text)),
+            ])
+        });
+        output.content.splice(0..0, block);
+        output
+    }))
+}
+
+/// The completion value alone.
+fn completion<'js>(
     ctx: &Ctx<'js>,
     env: &Env<'js>,
     value: Value<'js>,
@@ -548,7 +580,176 @@ fn output<'js>(
     }))
 }
 
-/// Adds the one global `tools` and removes the non-standard globals (queueMicrotask, InternalError). Returns the
+/// `console.log` and its four aliases (run-code §3): one line of the run's console text. It sends nothing. A line over
+/// what the run's output has left ends the run.
+fn console_line<'js>(
+    ctx: &Ctx<'js>,
+    env: &Env<'js>,
+    args: Vec<Value<'js>>,
+) -> rquickjs::Result<()> {
+    let Some((string, is_error)) = env.script.borrow().format.clone() else {
+        return Ok(());
+    };
+    // Formatted with no borrow held: a toJSON or a getter may reenter.
+    let mut parts = Vec::with_capacity(args.len());
+    for value in args {
+        let (text, json): (rquickjs::String, bool) = match value.as_string() {
+            Some(text) => (text.clone(), false),
+            None if is_error.call((value.clone(),))? => (string.call((value,))?, false),
+            None => match ctx.json_stringify(value.clone())? {
+                Some(text) => (text, true),
+                None => (string.call((value,))?, false),
+            },
+        };
+        parts.push((text.to_cstring()?, json));
+    }
+    // Read in the engine, before anything is copied out.
+    let line = parts.iter().map(|(text, _)| text.len()).sum::<usize>();
+    let line = line + parts.len().saturating_sub(1);
+    let mut script = env.script.borrow_mut();
+    if env.flags.refused.get() || script.sealed {
+        return Ok(());
+    }
+    let newline = usize::from(script.console.is_some());
+    let total = script.bytes + (newline + line) as u64;
+    if total + limits::RUN_END_RESERVE > limits::MAX_WORKER_OUTPUT {
+        drop(script);
+        env.refuse(oversize(total as usize));
+        return Ok(());
+    }
+    let script = &mut *script;
+    let console = script.console.get_or_insert_default();
+    let before = console.len();
+    if newline == 1 {
+        console.push('\n');
+    }
+    for (i, (text, json)) in parts.iter().enumerate() {
+        if i > 0 {
+            console.push(' ');
+        }
+        // A lone surrogate, as a cut emoji leaves, has no UTF-8 form.
+        let text = String::from_utf8_lossy(text.as_bytes());
+        match json.then(|| without_copies(&text)).flatten() {
+            Some(kept) => console.push_str(&kept),
+            None => console.push_str(&text),
+        }
+    }
+    script.bytes += (console.len() - before) as u64;
+    Ok(())
+}
+
+/// A logged JSON text without its text copies of `structuredContent`; None when it holds none.
+fn without_copies(text: &str) -> Option<String> {
+    let mut value = parse(text.as_bytes()).ok()?;
+    if !drop_copies(&mut value) {
+        return None;
+    }
+    let mut out = String::new();
+    print(&value, &mut out);
+    Some(out)
+}
+
+/// The copy rule of the Host result (gateway §11.9) over the protocol's `Json`: takes out of `value` every text block
+/// that repeats the non-null `structuredContent` beside its `content` array. An object is handled before what it
+/// holds, so each comparison sees the sibling as returned. True when a block was taken out.
+fn drop_copies(value: &mut Json) -> bool {
+    let mut dropped = false;
+    let mut open = vec![value];
+    while let Some(value) = open.pop() {
+        match value {
+            Json::Array(items) => open.extend(items),
+            Json::Object(pairs) => {
+                let (mut structured, mut content) = (None, None);
+                for (key, member) in pairs.iter_mut() {
+                    match key.as_str() {
+                        "structuredContent" => structured = Some(member),
+                        "content" => content = Some(member),
+                        _ => open.push(member),
+                    }
+                }
+                if let (Some(Json::Array(blocks)), Some(structured)) =
+                    (content.as_deref_mut(), structured.as_deref())
+                    && *structured != Json::Null
+                {
+                    let held = blocks.len();
+                    blocks.retain(|block| !is_copy(block, structured));
+                    dropped |= blocks.len() != held;
+                }
+                open.extend(structured.into_iter().chain(content));
+            }
+            _ => {}
+        }
+    }
+    dropped
+}
+
+/// Whether the block is a text that holds the same JSON as `structured`: member order and number literals as written.
+fn is_copy(block: &Json, structured: &Json) -> bool {
+    let Json::Object(pairs) = block else {
+        return false;
+    };
+    pairs.len() == 2
+        && pairs.iter().all(|(key, member)| match (&**key, member) {
+            ("type", Json::String(kind)) => kind == "text",
+            ("text", Json::String(text)) => {
+                parse(text.as_bytes()).is_ok_and(|held| held == *structured)
+            }
+            _ => false,
+        })
+}
+
+/// `value` as compact JSON, escaped as `JSON.stringify` escapes: the protocol's writer spells every control character
+/// `\u00XX`, which would lengthen the kept text.
+fn print(value: &Json, out: &mut String) {
+    match value {
+        Json::Null => out.push_str("null"),
+        Json::Bool(value) => out.push_str(if *value { "true" } else { "false" }),
+        Json::Number(literal) => out.push_str(literal),
+        Json::String(text) => quote(text, out),
+        Json::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                print(item, out);
+            }
+            out.push(']');
+        }
+        Json::Object(pairs) => {
+            out.push('{');
+            for (i, (key, member)) in pairs.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                quote(key, out);
+                out.push(':');
+                print(member, out);
+            }
+            out.push('}');
+        }
+    }
+}
+
+fn quote(text: &str, out: &mut String) {
+    out.push('"');
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{8}' => out.push_str("\\b"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\u{c}' => out.push_str("\\f"),
+            '\r' => out.push_str("\\r"),
+            c if c < ' ' => out.push_str(&format!("\\u{:04x}", u32::from(c))),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+/// Adds the globals `tools` and `console` and removes the non-standard globals (queueMicrotask, InternalError). Returns the
 /// engine's InternalError prototype (the verdict uses it to tell the engine's memory error apart).
 fn install<'js>(ctx: &Ctx<'js>, env: &Env<'js>) -> rquickjs::Result<Object<'js>> {
     let tools = Object::new(ctx.clone())?;
@@ -593,6 +794,18 @@ fn install<'js>(ctx: &Ctx<'js>, env: &Env<'js>) -> rquickjs::Result<Object<'js>>
     };
     tools.set("result", Function::new(ctx.clone(), make)?)?;
     globals.set("tools", tools)?;
+    // Bound now, so a script that replaces `isPrototypeOf` changes nothing.
+    let is_error =
+        ctx.eval("Function.prototype.call.bind(Object.prototype.isPrototypeOf, Error.prototype)")?;
+    env.script.borrow_mut().format = Some((globals.get("String")?, is_error));
+    let native = env.clone();
+    let line = move |ctx: Ctx<'js>, args: Rest<Value<'js>>| console_line(&ctx, &native, args.0);
+    let line = Function::new(ctx.clone(), line)?;
+    let console = Object::new(ctx.clone())?;
+    for name in ["log", "info", "warn", "error", "debug"] {
+        console.set(name, line.clone())?;
+    }
+    globals.set("console", console)?;
     globals.remove("queueMicrotask")?;
     let internal = globals
         .get::<_, Object>("InternalError")?
@@ -1451,6 +1664,168 @@ mod tests {
         assert_eq!(fake.calls.borrow().len(), 10);
     }
 
+    /// The value and content blocks of a completed run.
+    fn logged(code: &str, fake: &mut Fake) -> (Json, Vec<Json>) {
+        let output = go(code, fake).end.expect("cancelled").expect(code);
+        (output.value, output.content)
+    }
+
+    fn block(s: &str) -> Json {
+        Json::Object(vec![
+            ("type".to_owned(), text("text")),
+            ("text".to_owned(), text(s)),
+        ])
+    }
+
+    /// script-console S1: the console text is one block before the content of the completion value.
+    #[test]
+    fn console_text_comes_first() {
+        let run = |code: &str| logged(code, &mut Fake::echo());
+        assert_eq!(
+            run("console.log('a', {b: 1}); 2"),
+            (json("2"), vec![block(r#"a {"b":1}"#)])
+        );
+        assert_eq!(run("console.log(1)"), (Json::Null, vec![block("1")]));
+        assert_eq!(
+            run(
+                "console.log('one'); console.warn('two'); tools.result([{type: 'text', text: 't'}], {k: 1})"
+            ),
+            (json(r#"{"k":1}"#), vec![block("one\ntwo"), block("t")])
+        );
+        assert_eq!(run("2"), (json("2"), Vec::new()));
+        // A line written while the completion value is serialized is dropped.
+        let late = "({toJSON() { console.log('late'); return 1; }})";
+        assert_eq!(
+            run(&format!("console.log('kept'); {late}")),
+            (json("1"), vec![block("kept")])
+        );
+        assert_eq!(run(late), (json("1"), Vec::new()));
+    }
+
+    #[test]
+    fn console_formats_each_argument() {
+        let run = |code: &str| logged(code, &mut Fake::echo());
+        let code = "console.log('s', 1, {a: [1]}, undefined, null, Symbol('x'), new TypeError('m')); console.info(function f() { return 1; }); console.warn('w'); console.error(new RangeError('r')); console.debug(); ['info', 'warn', 'error', 'debug'].every(name => console[name] === console.log)";
+        let lines = "s 1 {\"a\":[1]} undefined null Symbol(x) TypeError: m\nfunction f() { return 1; }\nw\nRangeError: r\n";
+        assert_eq!(run(code), (json("true"), vec![block(lines)]));
+        // Replaced globals change nothing, and half a surrogate pair does not fail the run.
+        let code = "globalThis.String = null; Object.prototype.isPrototypeOf = () => false; console.log(new Error('m'), undefined); 1";
+        assert_eq!(run(code), (json("1"), vec![block("Error: m undefined")]));
+        let (value, content) = run("console.log('\\ud83d'); 1");
+        assert_eq!((value, content.len()), (json("1"), 1));
+        // A toJSON may log while its argument is formatted: its line comes first.
+        let code = "console.log({toJSON() { console.log('in'); return 1; }}); 1";
+        assert_eq!(run(code), (json("1"), vec![block("in\n1")]));
+    }
+
+    /// script-console S1: a logged reply loses its exact text copies of `structuredContent`; what the script reads stays.
+    #[test]
+    fn console_drops_text_copies() {
+        let reply = |block: &str, structured: &str| {
+            format!(
+                r#"{{"content":[{{"type":"text","text":{block}}}],"structuredContent":{structured}}}"#
+            )
+        };
+        let run = |answer: &str, code: &str| {
+            logged(code, &mut answering(CallOutcome::Response(json(answer))))
+        };
+        let code = "const r = await tools.call('s', 't', {}); console.log(r); console.log([r]); r.content.length";
+        let copy = reply(r#""{\"a\":1}""#, r#"{"a":1}"#);
+        let bare = r#"{"content":[],"structuredContent":{"a":1}}"#;
+        assert_eq!(
+            run(&copy, code),
+            (json("1"), vec![block(&format!("{bare}\n[{bare}]"))])
+        );
+        for kept in [
+            reply(r#""{\"b\":2,\"a\":1}""#, r#"{"a":1,"b":2}"#),
+            reply(r#""{\"a\":1.0}""#, r#"{"a":1}"#),
+        ] {
+            assert_eq!(
+                run(&kept, code),
+                (json("1"), vec![block(&format!("{kept}\n[{kept}]"))])
+            );
+        }
+        // The rest of a reply that lost a copy is printed as `JSON.stringify` prints it.
+        let odd = r#"{"content":[{"type":"text","text":"{\"a\":\"x\\ny\"}"},{"type":"text","text":"\"\\\u0001\b\t\n\f\r é"}],"structuredContent":{"a":"x\ny"}}"#;
+        let code = "const r = await tools.call('s', 't', {}); console.log(r); JSON.stringify({content: [r.content[1]], structuredContent: r.structuredContent})";
+        let (value, content) = run(odd, code);
+        let Json::String(ref printed) = value else {
+            panic!("{value:?}")
+        };
+        assert_eq!(content, [block(printed)]);
+    }
+
+    /// script-console S1: the text and the ToolCall frames share the run's output, and nothing is cut.
+    #[test]
+    fn console_over_the_output_ends_the_run() {
+        let over = |code: &str| {
+            let limit = limit_of(go(code, &mut answering(empty_result())));
+            assert_eq!(limit.kind, LimitKind::WorkerResultBytes, "{code}");
+            limit.observed
+        };
+        let caught = "try { console.log('x'.repeat(1 << 20)) } catch (e) { 'caught' }";
+        assert_eq!(over(caught), 1 << 20);
+        // The first refusal stands.
+        let twice = format!("{caught}; console.log('y'.repeat(2 << 20))");
+        assert_eq!(over(&twice), 1 << 20);
+        let call = Call {
+            server_id: "s".to_owned(),
+            tool_id: "t".to_owned(),
+            arguments: json("{}"),
+        };
+        let frame = frame_len(&run_id(), 0, call).expect("frame").0;
+        let mixed = "await tools.call('s', 't', {}); console.log('a'.repeat(1000)); console.log('b', 'c'.repeat(1 << 20))";
+        assert_eq!(over(mixed), frame + 1000 + 1 + (1 << 20) + 2);
+        // The room is exact, and the newline between two lines is text too.
+        let room = limits::MAX_WORKER_OUTPUT - limits::RUN_END_RESERVE;
+        let filled = format!("console.log('x'.repeat({})); console.log()", room - 1);
+        let (_, content) = logged(&filled, &mut Fake::echo());
+        assert_eq!(
+            content,
+            [block(&format!("{}\n", "x".repeat(room as usize - 1)))]
+        );
+        assert_eq!(over(&format!("{filled}; console.log()")), room + 1);
+
+        let mut fake = Fake::echo();
+        let many = "for (let i = 0; i < 200; i++) console.log(i); 1";
+        assert_eq!(logged(many, &mut fake).0, json("1"));
+        let full = format!(
+            "console.log('x'.repeat({room})); try {{ await tools.call('s', 't', {{}}); 'sent' }} catch (e) {{ e.limit }}"
+        );
+        assert_eq!(logged(&full, &mut fake).0, text("argument_bytes"));
+        assert!(fake.calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn console_throws_what_formatting_throws() {
+        let code = "const o = {}; o.self = o; const r = Proxy.revocable({}, {}); r.revoke(); const e = new Error(); e.toString = () => { throw new RangeError('boom'); }; const names = [o, 1n, r.proxy, e].map(v => { try { console.log('lost', v); return 'taken'; } catch (thrown) { return thrown.name; } }); console.log('b'); names";
+        assert_eq!(
+            logged(code, &mut Fake::echo()),
+            (
+                json(r#"["TypeError","TypeError","TypeError","RangeError"]"#),
+                vec![block("b")]
+            )
+        );
+        let ran = go("console.log(tools.call('s', 't', {}))", &mut Fake::echo());
+        assert_eq!(
+            failure(ran),
+            (
+                ErrorCode::RuntimeError,
+                "TypeError: tools.call returns a Promise; use await".to_owned()
+            )
+        );
+    }
+
+    /// script-console S1: an output is disclosed only for a completed run.
+    #[test]
+    fn a_failed_run_shows_no_console_text() {
+        let ran = go("console.log('a'); throw new Error('x')", &mut Fake::echo());
+        assert_eq!(
+            failure(ran),
+            (ErrorCode::RuntimeError, "Error: x".to_owned())
+        );
+    }
+
     /// S1: old code that reads a result without `await` fails loudly.
     #[test]
     fn reading_a_result_without_await_is_a_type_error() {
@@ -2132,7 +2507,8 @@ mod generated {
     use super::*;
 
     /// The own property names of the global object: the ECMAScript names this engine defines (taken from its own
-    /// list, then checked by hand against ECMAScript including Annex B `escape` and `unescape`) plus `tools`.
+    /// list, then checked by hand against ECMAScript including Annex B `escape` and `unescape`) plus `tools` and
+    /// `console`.
     const GLOBAL_NAMES: &[&str] = &[
         "AggregateError",
         "Array",
@@ -2185,6 +2561,7 @@ mod generated {
         "WeakMap",
         "WeakRef",
         "WeakSet",
+        "console",
         "decodeURI",
         "decodeURIComponent",
         "encodeURI",
@@ -2209,7 +2586,7 @@ mod generated {
     }
 
     #[test]
-    fn global_names_are_the_standard_set_plus_tools() {
+    fn global_names_are_the_standard_set_plus_tools_and_console() {
         let names = text_of("Object.getOwnPropertyNames(globalThis).sort().join('\\n')");
         let found: Vec<&str> = names.split('\n').collect();
         let unexpected: Vec<&&str> = found.iter().filter(|n| !GLOBAL_NAMES.contains(n)).collect();

@@ -287,6 +287,13 @@ No open disagreement is recorded. These vectors were not run against the impleme
 
 ## 7. Approved vector hashes
 
+Awaiting the owner's approval, script-console: the hashes of three vectors in the table below
+(`docs/changes/script-console`, spec S3 option A). Only the `run_code` description in them changes:
+
+- `2025-11-25/g-discovery.json` `4c1e8fd27e5f1b69bc3965b339c3604403b316e421b2359bdda4f16ca81137b0` (was `69ef4e5a57f5b346f8829e1f8f5fdda1e4c742dc4ff039d221e133c1baee09f3`)
+- `2025-11-25/g-no-servers.json` `544dafeec010371a6df44a0cfa242573d43afed410f2ec23cd7275b958123318` (was `b0eb178b8c468c0479f37fa66cdc3961018686a37ddd5844c5af6d108c599406`)
+- `2026-07-28/g-list-downstream-error.json` `6e97eb478cc18795f1c6d27aaee308639cdbc33e83c8848e00578c1177195b1e` (was `28d69431261173e544d6103e67f770e27bc882c48d5af762c4f352e8b279dcf5`)
+
 Approved by the owner on 2026-12-25, version 0.6.1, version string only. In each
 vector that carries the version, only the version string differs from the approved bytes, here and in the `learn/` and
 `session/` sets. The table below holds the new hashes.
@@ -388,9 +395,9 @@ SHA-256 of each file's exact bytes (the folder is stored with `-text` in `.gitat
 
 | Vector | SHA-256 |
 |---|---|
-| `2025-11-25/g-discovery.json` | `69ef4e5a57f5b346f8829e1f8f5fdda1e4c742dc4ff039d221e133c1baee09f3` |
+| `2025-11-25/g-discovery.json` | `4c1e8fd27e5f1b69bc3965b339c3604403b316e421b2359bdda4f16ca81137b0` |
 | `2025-11-25/g-display-and-closed.json` | `b0dfcc37356ba6fdba007b6c0a2229fb699e7ba318eb9c714f65224535733d11` |
-| `2025-11-25/g-no-servers.json` | `b0eb178b8c468c0479f37fa66cdc3961018686a37ddd5844c5af6d108c599406` |
+| `2025-11-25/g-no-servers.json` | `544dafeec010371a6df44a0cfa242573d43afed410f2ec23cd7275b958123318` |
 | `2025-11-25/g-run-code-legacy-synth.json` | `8487f1857440277d553b9911619352cb4513c3047c0016f2d34bfc939e0d8b0a` |
 | `2025-11-25/g-run-code.json` | `866d5ad00bd839d8fd8619fee0ae6a2456dc55bf896b128a6a7700c1614594a9` |
 | `2025-11-25/h-deadline-and-list-changed.json` | `502544bfe68d00c2ad4b480dc312adca61931c2e44a0ca17ca3f8d56820aa999` |
@@ -401,7 +408,7 @@ SHA-256 of each file's exact bytes (the folder is stored with `-text` in `.gitat
 | `2025-11-25/initialize-identity-missing.json` | `0c917b86e1dc35cf5162905e286751f506c5792c1f8606ecfb5d9f4097bb95be` |
 | `2025-11-25/initialize-proposes-2026.json` | `1c24433545d022d4f6150a06ebecf63786728b1411bfae414fa9fd09ffd67949` |
 | `2025-11-25/initialize-third-revision.json` | `89ad6205a008fdfb85f97ce8fb505a401b1652a3e366af1523aca2586065af74` |
-| `2026-07-28/g-list-downstream-error.json` | `28d69431261173e544d6103e67f770e27bc882c48d5af762c4f352e8b279dcf5` |
+| `2026-07-28/g-list-downstream-error.json` | `6e97eb478cc18795f1c6d27aaee308639cdbc33e83c8848e00578c1177195b1e` |
 | `2026-07-28/g-run-code-legacy-synth.json` | `333bae9c61823efce041134f81727416c2d6028e91c720ffd970a29cd9778d02` |
 | `2026-07-28/g-run-code.json` | `d779c7678044d43b8426e816cbffbdd98fedc2cf4cf94f3bd153277400207567` |
 | `2026-07-28/h-admission-and-cancel.json` | `912e055c9fc777069069386800c67325b86ac7e603c1bd37ccd7249f950fca91` |
