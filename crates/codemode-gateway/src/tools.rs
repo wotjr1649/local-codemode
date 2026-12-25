@@ -96,7 +96,7 @@ pub fn g_tools() -> Vec<Tool> {
     // Claude Code otherwise defers an MCP tool behind a search request.
     let mut meta = MetaObject::new();
     meta.insert("anthropic/alwaysLoad".into(), json!(true));
-    let description = "Runs JavaScript over the registered MCP servers' tools; returns the last expression (no top-level return). await tools.call(server_id, tool_id, args) gives {content, structuredContent, isError}; isError is not thrown. await tools.search('word') gives {structuredContent: {items}}. Calls run in parallel, at most 128 a run: await writes one by one. Return your answer and a short sample, not all data, in the same run.";
+    let description = "Runs JavaScript over the registered MCP servers' tools; returns the last expression (no top-level return). await tools.call(server_id, tool_id, args) gives {content, structuredContent, isError}; isError is not thrown. await tools.search('word') gives {structuredContent: {items}}. Once you know the tools, make all calls in one run, at most 128: they run in parallel, so await writes one by one. Return your answer and a short sample, not all data, in the same run.";
     vec![Tool::new(RUN_CODE, description, object(schema)).with_meta(meta)]
 }
 
@@ -686,9 +686,9 @@ mod tests {
         let description = run.description.as_deref().unwrap();
         assert_eq!(
             description,
-            "Runs JavaScript over the registered MCP servers' tools; returns the last expression (no top-level return). await tools.call(server_id, tool_id, args) gives {content, structuredContent, isError}; isError is not thrown. await tools.search('word') gives {structuredContent: {items}}. Calls run in parallel, at most 128 a run: await writes one by one. Return your answer and a short sample, not all data, in the same run."
+            "Runs JavaScript over the registered MCP servers' tools; returns the last expression (no top-level return). await tools.call(server_id, tool_id, args) gives {content, structuredContent, isError}; isError is not thrown. await tools.search('word') gives {structuredContent: {items}}. Once you know the tools, make all calls in one run, at most 128: they run in parallel, so await writes one by one. Return your answer and a short sample, not all data, in the same run."
         );
-        assert_eq!(description.len(), 417);
+        assert_eq!(description.len(), 465);
         assert_eq!(
             json!(run.input_schema),
             json!({"type": "object", "properties": {"code": {"type": "string"},

@@ -242,7 +242,7 @@ This section is the binding contract of the first M2 change as P4 amends it: the
 ### 10.4 Tools per mode
 
 - G lists `run_code` alone and H never lists it:
-  - `run_code {code: string, timeout_seconds?: integer}`, described as "Runs JavaScript over the registered MCP servers' tools; returns the last expression (no top-level return). await tools.call(server_id, tool_id, args) gives {content, structuredContent, isError}; isError is not thrown. await tools.search('word') gives {structuredContent: {items}}. Calls run in parallel, at most 128 a run: await writes one by one. Return your answer and a short sample, not all data, in the same run.", with the input schema `{"type":"object","properties":{"code":{"type":"string"},"timeout_seconds":{"type":"integer","maximum":3600,"default":120}},"required":["code"],"additionalProperties":false}` and `_meta` `{"anthropic/alwaysLoad": true}`. The Gateway still accepts and ignores `input` (it counts in the 1 MiB of code plus input) and refuses a `timeout_seconds` outside 1 to 3600 as `InvalidRequest`; the schema only stops advertising them: [§11](#11-m2-second-change-run_code-relay-contract).
+  - `run_code {code: string, timeout_seconds?: integer}`, described as "Runs JavaScript over the registered MCP servers' tools; returns the last expression (no top-level return). await tools.call(server_id, tool_id, args) gives {content, structuredContent, isError}; isError is not thrown. await tools.search('word') gives {structuredContent: {items}}. Once you know the tools, make all calls in one run, at most 128: they run in parallel, so await writes one by one. Return your answer and a short sample, not all data, in the same run.", with the input schema `{"type":"object","properties":{"code":{"type":"string"},"timeout_seconds":{"type":"integer","maximum":3600,"default":120}},"required":["code"],"additionalProperties":false}` and `_meta` `{"anthropic/alwaysLoad": true}`. The Gateway still accepts and ignores `input` (it counts in the 1 MiB of code plus input) and refuses a `timeout_seconds` outside 1 to 3600 as `InvalidRequest`; the schema only stops advertising them: [§11](#11-m2-second-change-run_code-relay-contract).
 - `search_tools` and `get_tool_definition` are no MCP tools in G: a `tools/call` of either name gets the unknown-tool answer of the table below. They stay the route names of the in-code `tools.search` and `tools.describe` ([§11.6](#116-reserved-discovery-id-routing-authorization-and-accounting)), whose results are defined here:
   - `tools.search(query, cursor)` (`query` a string of 0–256 characters, `cursor` an optional string): the query is lowercased
     and split at Unicode whitespace into words, and a tool matches when every word is a substring of at least one of its
@@ -893,6 +893,7 @@ This section owns the `limit` detail `{kind, observed}` of every `ResourceLimitE
 | 129th ToolCall | Worker, refused call, and the run fails | `ResourceLimitExceeded` | `tool_calls` | 129 |
 | Bridge total over 1 MiB | core session, run error | `ResourceLimitExceeded` | `bridge_bytes` | bridge bytes including length headers and the refused ToolResult frame |
 | Completion value whose JSON text is over 1 MiB, or a Result frame not encodable within its limits ("result not encodable") | Worker, run error sent instead of the Result | `ResourceLimitExceeded` | `worker_result_bytes` | length of the text, or encoded bytes of the refused Result frame |
+| A console line that would take the run's console text and queued and sent ToolCall bytes, this line included, over its output limit | Worker, run error sent instead of the Result; the script cannot catch it | `ResourceLimitExceeded` | `worker_result_bytes` | the run's counted ToolCall bytes and console text plus this line's length |
 | `content` or structured value of `tools.result` whose JSON text is over 1 MiB | Worker, thrown Error that the script can catch; the run goes on | `ResourceLimitExceeded` | `worker_result_bytes` | length of the text |
 | Worker frame header over 1 MiB, a Worker of one run | core frame reader, run error | `ResourceLimitExceeded` | `worker_frame_bytes` | declared frame length (not received bytes) |
 | Cumulative Worker stdout over 1 MiB, a Worker of one run, frame reader budget (a valid header whose declared cost exceeds the remaining budget) | core frame reader, run error | `ResourceLimitExceeded` | `worker_stdout_declared_bytes` | stdout bytes already read plus the refused frame's declared cost (4 + declared length): a declared budget charge, neither bytes the Worker wrote nor a lower bound of them |
@@ -919,8 +920,8 @@ guard's existing refusal and is no tool result; relay frame and total caps, whic
 
 ### 11.5 Worker JS surface and result conversion
 
-[run-code §3](run-code.md#3-worker-js-surface-rquickjs) owns the JS surface: the one global `tools` with `call`, `search`,
-`describe`, `wait` (Promises) and `result` (synchronous), when a run ends and how the completion value is serialized.
+[run-code §3](run-code.md#3-worker-js-surface-rquickjs) owns the JS surface: the globals `tools`, with `call`, `search`,
+`describe`, `wait` (Promises) and `result` (synchronous), and `console`, when a run ends and how the completion value is serialized.
 This section owns the thrown errors.
 
 - `search(query, cursor)` calls the same native function as `call` with `("__codemode__", "search_tools", {query})`,
@@ -946,7 +947,8 @@ This section owns the thrown errors.
   frozen object that the Worker remembers by identity. A `content` or structured value
   whose JSON text is over 1 MiB throws the Error of a refused call with `limit` `worker_result_bytes` (§11.4). Only when
   the completion value is one of those objects does the Worker send `Result{output:{value: structured, or null when absent, content}}`. Any other completion value is
-  serialized into `value` with `content: []`; no object is ever turned into blocks by its shape.
+  serialized into `value` with `content: []` unless the run wrote console text, which is one text block before any
+  `tools.result` content; no object is ever turned into blocks by its shape.
 - The Worker gains no dependency (C-06).
 
 ### 11.6 Reserved discovery ID, routing, authorization and accounting
@@ -1144,9 +1146,9 @@ default 120 (T below); the Gateway and the core each refuse anything else.
     `error`) or has an unknown outcome (`outcome_unknown`, `cancel_requested`).
   - **failed run**: every other ExecutionResult, and a run without a `result` that has a `run` object (below).
 
-  V is `output.value` after the copy removal below. The explicit form is a completion value made by `tools.result` with
-  non-empty `content` (§11.5). `deferred` is the run's success and no claim about the Worker's end, which comes later
-  (§11.10).
+  V is `output.value` after the copy removal below. The explicit form is an output with non-empty `content`: console
+  text, a completion value made by `tools.result` with non-empty `content` (§11.5), or both. `deferred` is the run's
+  success and no claim about the Worker's end, which comes later (§11.10).
 
   | Run | `isError` | `structuredContent` | `content` | `_meta` |
   |---|---|---|---|---|
@@ -1156,7 +1158,7 @@ default 120 (T below); the Gateway and the core each refuse anything else.
   | failed | `true` | `{"codemode": {"error": <code>, "message": <codemode.message>, "run": run}}`, plus `codemode.limit` where set below | one text block: the three lines of this section, the first line `codemode.message` in place of the code's fixed message | the origin key |
   | Gateway refusal without `run` (schema, input cap, self-Job, `Busy`, `Cancelled`, a failed Worker start) | `true` | unchanged (§10.8) | unchanged | unchanged |
 
-- Copy removal (nothing reaches the model twice): in V, for each object that has a `structuredContent` member that is not `null` and a `content` member that is an array, every element of that array that is an object with exactly the members `type` (`"text"`) and `text` (a string) whose text parses as strict JSON (one value, no duplicate member) equal to that `structuredContent` and writes each of its numbers as the f64 it parses to prints (at most 17 significant digits, zeros at either end not counted, the same digits as that f64's shortest form or as its correctly rounded form of that length) is removed from the array. So a text leaves only when the value shows the model all it says, and a copy written with more than 17 significant digits stays. The Gateway's `serde_json` has the feature `float_roundtrip`, because without it the float parse can be one unit off in the last place (`0.9149486631096431` reads as `0.9149486631096432`): that alters such numbers in every result that passes the Gateway and lets the copy check, which parses the text with the same error, drop the correct text beside the altered value. Nothing else changes: other blocks, the order of the rest, every other member and every other value stay, and `1` and `1.0` count as different. The walk is iterative and visits each container of V once (V is at most 1 MiB, so at most 1 MiB of text is parsed). It applies to the Host result of the run only, the explicit form's value included, and never to the script, the Worker, the relay, the ledger or the bridge accounting.
+- Copy removal (nothing reaches the model twice): in V, for each object that has a `structuredContent` member that is not `null` and a `content` member that is an array, every element of that array that is an object with exactly the members `type` (`"text"`) and `text` (a string) whose text parses as strict JSON (one value, no duplicate member) equal to that `structuredContent` and writes each of its numbers as the f64 it parses to prints (at most 17 significant digits, zeros at either end not counted, the same digits as that f64's shortest form or as its correctly rounded form of that length) is removed from the array. So a text leaves only when the value shows the model all it says, and a copy written with more than 17 significant digits stays. The Gateway's `serde_json` has the feature `float_roundtrip`, because without it the float parse can be one unit off in the last place (`0.9149486631096431` reads as `0.9149486631096432`): that alters such numbers in every result that passes the Gateway and lets the copy check, which parses the text with the same error, drop the correct text beside the altered value. Nothing else changes: other blocks, the order of the rest, every other member and every other value stay, and `1` and `1.0` count as different. The walk is iterative and visits each container of V once (V is at most 1 MiB, so at most 1 MiB of text is parsed). It applies to the Host result of the run, the explicit form's value included, and in the Worker to console text, compared as the protocol's `Json` compares ([run-code §3](run-code.md#3-worker-js-surface-rquickjs)); never to what the script reads, the relay, the ledger or the bridge accounting.
 - `codemode.message` of a failed run is the first row below that applies, else the fixed message of its code (§10.8). After
   it, separated by one space, comes the closing sentence
   `Calls with tool_sends 1 ran or may have run: check them before you run again.` when at least one `calls` entry has
