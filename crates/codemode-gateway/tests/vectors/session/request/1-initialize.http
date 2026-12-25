@@ -6,4 +6,4 @@ Accept-Encoding: identity
 Connection: close
 Content-Length: 165
 
-{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{},"clientInfo":{"name":"codemode-gateway","version":"0.6.1"},"protocolVersion":"2025-11-25"}}
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{},"clientInfo":{"name":"codemode-gateway","version":"0.6.2"},"protocolVersion":"2025-11-25"}}
