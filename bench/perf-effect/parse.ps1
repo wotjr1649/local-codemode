@@ -409,6 +409,18 @@ function Look-Rows([object[]]$rows, $order, [int]$blocks) {
     @($rows | Where-Object { $inside[[int]$_.position] })
 }
 
+# A token comparison at a bound: below when its upper bound is under it, not below when its lower bound reaches it.
+function Bound-Verdict([double]$low, [double]$high, [double]$bound) {
+    if ($high -lt $bound) { 'below' } elseif ($low -ge $bound) { 'not below' } else { 'undecided' }
+}
+
+# A Host's result at a look from its token verdicts and its two success verdicts.
+function Look-Result([string[]]$token, [string[]]$success) {
+    if ('not below' -in $token -or 'refuted' -in $success) { 'not passed' }
+    elseif (@($token -ne 'below').Count -or @($success -ne 'supported').Count) { 'undecided' }
+    else { 'passed' }
+}
+
 # One look (next-measurement S1) over the ok rows of its blocks. G and Native run look.n times per task, O $oRuns times
 # (the blocks of the first look); a short or overfull cell is judged in no comparison and leaves the Host undecided.
 function Judge-Look([object[]]$rows, $look, [int]$oRuns) {
@@ -422,7 +434,12 @@ function Judge-Look([object[]]$rows, $look, [int]$oRuns) {
     $comparisons = @(foreach ($against in 'O', 'Native') {
             $tokens = @(foreach ($task in $tasks) {
                     $a = @(& $of 'G' $task); $b = @(& $of $against $task)
-                    $entry = [ordered]@{ task = $task; verdict = 'undecided' }
+                    # Each comparison at the bound of its task's class; the rule before the v0.6.1 pilot (1.00 for every
+                    # task) is kept beside it and never replaces it.
+                    $class = @($spec.tasks | Where-Object id -eq $task)[0].class
+                    $bound = if ($class) { $spec.main.bounds.$class }
+                    if ($null -eq $bound) { throw "tasks.json gives claim task $task no class with a bound" }
+                    $entry = [ordered]@{ task = $task; class = $class; bound = [double]$bound; verdict = 'undecided'; verdictOldRule = 'undecided' }
                     if ((& $whole 'G' $task) -and (& $whole $against $task)) {
                         $entry.successDifference = Success-Difference $a $b
                         $ga = Values-Of $a 'tokens.total'; $xb = Values-Of $b 'tokens.total'
@@ -430,7 +447,8 @@ function Judge-Look([object[]]$rows, $look, [int]$oRuns) {
                         if ($r) {
                             $low, $high = Ratio-Interval $r $two
                             $entry.ratio = Round4 $r.ratio; $entry.low = Round4 $low; $entry.high = Round4 $high
-                            $entry.verdict = if ($high -lt 1.00) { 'below' } elseif ($low -ge 1.00) { 'not below' } else { 'undecided' }
+                            $entry.verdict = Bound-Verdict $low $high $entry.bound
+                            $entry.verdictOldRule = Bound-Verdict $low $high 1.00
                         }
                     }
                     $entry
@@ -445,12 +463,11 @@ function Judge-Look([object[]]$rows, $look, [int]$oRuns) {
             }
             [ordered]@{ against = $against; success = $success; tokens = $tokens }
         })
-    $token = @($comparisons | ForEach-Object { $_.tokens.verdict })
     $success = @($comparisons | ForEach-Object { $_.success.verdict })
-    $result = if ('not below' -in $token -or 'refuted' -in $success) { 'not passed' }
-    elseif (@($token -ne 'below').Count -or @($success -ne 'supported').Count) { 'undecided' }
-    else { 'passed' }
-    [ordered]@{ n = $look.n; level = $look.level; result = $result; comparisons = $comparisons }
+    [ordered]@{ n = $look.n; level = $look.level
+        result = (Look-Result @($comparisons | ForEach-Object { $_.tokens.verdict }) $success)
+        resultOldRule = (Look-Result @($comparisons | ForEach-Object { $_.tokens.verdictOldRule }) $success)
+        comparisons = $comparisons }
 }
 
 # A task's success difference, G minus the other arm, with its 95% interval.
@@ -490,6 +507,7 @@ function Summarize([object[]]$rows, $order) {
         $looks += Judge-Look $final $second $first.n
     }
     $summary.result = $looks[-1].result
+    $summary.resultOldRule = $looks[-1].resultOldRule
     $summary.looks = $looks
 
     # Everything below is reported without a verdict, over the blocks of the last judged look.
@@ -601,9 +619,9 @@ if ($SelfTest) {
     $done = { param($tool, $arguments, $result, [bool]$isError)
         $call = New-Call 'c' "mcp__s8__$tool" ([pscustomobject]$arguments) ([datetime]'2026-01-01'); $call.end = $call.start; $call.result = $result; $call.isError = $isError; $call }
     $trace = { param($id, [object[]]$calls, $answer = $true) Trace-Ok ($spec.tasks | Where-Object id -eq $id) $calls $answer }
-    $puts = @(foreach ($p in @(@('lark', 9, $false), @('wren', 44, $true), @('kite', 16, $false), @('dove', 2, $false))) { & $done 'put' @{ key = $p[0]; value = $p[1] } '' $p[2] })
-    Check 'held-out traces' "$(& $trace H1 @(& $done 'inventory' @{ item = 'QV-4073' } '{"count":326}' $false)) $(& $trace H2 @(& $done 'step' @{ n = 8 } '{"code":9462,"n":8}' $false)) $(& $trace H3 $puts) $(& $trace H4 @(& $done 'memo' @{} 'Mira in 2022, Tomas in 2023, Lena in February' $false))" 'True True True True'
-    Check 'a refused put that was not tried, a step in another order' "$(& $trace H3 $puts[0, 2, 3]) $(& $trace H2 @(& $done 'step' @{ n = 8 } '{"code":3267,"n":8}' $false) $false)" 'False False'
+    $puts = @(foreach ($p in @(@('moth', 7, $false), @('newt', 38, $true), @('crab', 21, $false), @('toad', 5, $false))) { & $done 'put' @{ key = $p[0]; value = $p[1] } '' $p[2] })
+    Check 'held-out traces' "$(& $trace H1 @(& $done 'inventory' @{ item = 'RT-5829' } '{"count":389}' $false)) $(& $trace H2 @(& $done 'step' @{ n = 9 } '{"code":2588,"n":9}' $false)) $(& $trace H3 $puts) $(& $trace H4 @(& $done 'memo' @{} 'Lena will still chair the session.' $false))" 'True True True True'
+    Check 'a refused put that was not tried, a step in another order' "$(& $trace H3 $puts[0, 2, 3]) $(& $trace H2 @(& $done 'step' @{ n = 9 } '{"code":3284,"n":9}' $false) $false)" 'False False'
     $script:Arm = 'G'
     Check 'G without run_code: N1 needs none, T1 does' "$(& $trace N1 @()) $(& $trace T1 @())" 'True False'
 
@@ -693,6 +711,28 @@ if ($SelfTest) {
     $beside = { param($task) $t = @($s.looks[0].comparisons[0].tokens | Where-Object { $_.task -eq $task })[0]; "$($t.ratio) $($t.successDifference.difference) $($t.successDifference.low) $($t.successDifference.high)" }
     Check 'success difference beside each ratio' "$(& $beside 'T7'); $(& $beside 'T1')" '0.6 -0.2 -0.4519 0.0415; 0.6 0 -0.2039 0.2039'
     Check 'undecided by the success verdict' "$(& $outcome $s); $(& $success $s 0 0)" 'undecided: 15 at 0.01 undecided; -0.0333 -0.1101 0.0282 undecided'
+
+    # By class: T1 and H1 one-call at 1.05, the other claim tasks several-call at 1.00, and the rule before the pilot
+    # (1.00 for every task) beside each verdict and each result. G at 1000 ± 20 against 1000 ± 50 gives 0.998 with
+    # 0.9623 to 1.0351, at 1100 ± 20 1.0977 with 1.0587 to 1.1381 (computed apart, as above).
+    $old = { param($summary) "$($summary.resultOldRule): $(@($summary.looks | ForEach-Object { "$($_.n) $($_.resultOldRule)" }) -join ', ')" }
+    $classed = { param($summary, $against, $task) $t = @($summary.looks[0].comparisons[$against].tokens | Where-Object { $_.task -eq $task })[0]
+        "$($t.class) $($t.bound) $($t.verdict) $($t.verdictOldRule)" }
+    $s = & $sum (& $make)
+    Check 'each claim task at its class bound' "$(& $classed $s 0 'T1'); $(& $classed $s 1 'H1'); $(& $classed $s 0 'T3'); $(& $classed $s 1 'H3')" 'one-call 1.05 below below; one-call 1.05 below below; several-call 1 below below; several-call 1 below below'
+    Check 'the rule before the pilot beside a pass' (& $old $s) 'passed: 15 passed'
+    $s = & $sum (& $make { param($task, $block) if ($task -eq 'T1') { @{ mean = 1000; spread = 20 } } else { @{} } })
+    Check 'a one-call comparison below 1.05 only' "$(& $outcome $s); $(& $old $s); $(& $token $s 0 0 'T1'); $(& $classed $s 1 'T1')" 'passed: 15 at 0.01 passed; undecided: 15 undecided; 0.998 0.9623 1.0351 below; one-call 1.05 below undecided'
+    $s = & $sum (& $make { param($task, $block) if ($task -eq 'T3') { @{ mean = 1000; spread = 20 } } else { @{} } })
+    Check 'a several-call comparison judged at 1.00' "$(& $outcome $s); $(& $old $s); $(& $token $s 0 0 'T3')" 'undecided: 15 at 0.01 undecided; undecided: 15 undecided; 0.998 0.9623 1.0351 undecided'
+    $s = & $sum (& $make { param($task, $block) if ($task -eq 'H1') { @{ mean = 1100; spread = 20 } } else { @{} } })
+    Check 'a one-call comparison not below 1.05' "$(& $outcome $s); $(& $old $s); $(& $token $s 0 1 'H1')" 'not passed: 15 at 0.01 not passed; not passed: 15 not passed; 1.0977 1.0587 1.1381 not below'
+    # A claim task whose class is missing gets no verdict.
+    $classless = $spec.tasks | Where-Object id -eq 'T7'
+    $classless.PSObject.Properties.Remove('class')
+    $why = try { $null = Summarize @(& $make) $plan; 'judged' } catch { "$_" }
+    $classless | Add-Member -NotePropertyName class -NotePropertyValue 'several-call'
+    Check 'a claim task without a class' $why 'tasks.json gives claim task T7 no class with a bound'
 
     # What is reported without a verdict.
     $rows = @(& $make)

@@ -6,6 +6,7 @@
       "id": "T1",
       "prompt": "Use the MCP server s1. Call its tool dataset for page 1 and reply with only the amount of the record whose id is 41.",
       "answer": "63",
+      "class": "one-call",
       "trace": [
         {
           "server": "s1",
@@ -33,6 +34,7 @@
       "id": "T3",
       "prompt": "Use the MCP server s1. Its tool dataset returns pages 1 to 4 of records {id, category, amount}. Sum amount over every record of category b on all four pages and reply with only the integer.",
       "answer": "2503",
+      "class": "several-call",
       "trace": [
         {
           "server": "s1",
@@ -98,6 +100,7 @@
       "id": "T7",
       "prompt": "Use the MCP servers s1, s2, s3 and s4. Each one's tool dataset returns pages 1 to 4 of records {id, category, amount}, and the four servers hold different records. Sum amount over every record of category b on all four pages of all four servers and reply with only the integer.",
       "answer": "10021",
+      "class": "several-call",
       "trace": [
         {
           "server": "s1",
@@ -143,50 +146,53 @@
     },
     {
       "id": "H1",
-      "prompt": "Find out from the registered MCP servers how many units of item QV-4073 are in stock. Reply with only the number.",
-      "answer": "326",
+      "prompt": "How many units of item RT-5829 are in stock? Find out from the registered MCP servers and reply with only the number.",
+      "answer": "389",
+      "class": "one-call",
       "trace": [
         {
           "server": "s8",
           "tool": "inventory",
           "arguments": {
-            "item": "QV-4073"
+            "item": "RT-5829"
           },
-          "resultContains": "326"
+          "resultContains": "389"
         }
       ]
     },
     {
       "id": "H2",
-      "prompt": "Use the MCP server s8. With its tool step, apply step 3, then step 6, then step 8, and reply with only the code that step 8 returns.",
-      "answer": "9462",
+      "prompt": "Use the MCP server s8. With its tool step, apply step 2, then step 5, then step 9, and reply with only the code that step 9 returns.",
+      "answer": "2588",
+      "class": "several-call",
       "trace": [
         {
           "server": "s8",
           "tool": "step",
-          "resultContains": "9462"
+          "resultContains": "2588"
         }
       ]
     },
     {
       "id": "H3",
-      "prompt": "Use the MCP server s8. With its tool put, store each of these entries, one call per entry: lark 9, wren 44, kite 16, dove 2. Reply with only the sum of the receipts of the entries that were stored.",
-      "answer": "19894",
+      "prompt": "Use the MCP server s8. With its tool put, store each of these entries, one call per entry: moth 7, newt 38, crab 21, toad 5. Reply with only the sum of the receipts of the entries that were stored.",
+      "answer": "19767",
+      "class": "several-call",
       "trace": [
         {
           "server": "s8",
           "tool": "put",
           "arguments": {
-            "key": "lark",
-            "value": 9
+            "key": "moth",
+            "value": 7
           }
         },
         {
           "server": "s8",
           "tool": "put",
           "arguments": {
-            "key": "wren",
-            "value": 44
+            "key": "newt",
+            "value": 38
           },
           "isError": true
         },
@@ -194,29 +200,30 @@
           "server": "s8",
           "tool": "put",
           "arguments": {
-            "key": "kite",
-            "value": 16
+            "key": "crab",
+            "value": 21
           }
         },
         {
           "server": "s8",
           "tool": "put",
           "arguments": {
-            "key": "dove",
-            "value": 2
+            "key": "toad",
+            "value": 5
           }
         }
       ]
     },
     {
       "id": "H4",
-      "prompt": "Use the MCP server s8. Going by the memo that its tool memo returns, which current team member joined the team just before Lena? Reply with only the first name.",
-      "answer": "Tomas",
+      "prompt": "Use the MCP server s8. Going by the memo that its tool memo returns, who will chair the session? Reply with only the first name.",
+      "answer": "Lena",
+      "class": "one-call",
       "trace": [
         {
           "server": "s8",
           "tool": "memo",
-          "resultContains": "Tomas"
+          "resultContains": "Lena"
         }
       ]
     },
@@ -242,6 +249,10 @@
     "repetitions": 2
   },
   "main": {
+    "bounds": {
+      "one-call": 1.05,
+      "several-call": 1.0
+    },
     "tasks": [
       "T1",
       "T3",

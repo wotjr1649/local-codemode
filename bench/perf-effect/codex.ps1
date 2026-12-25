@@ -716,7 +716,7 @@ switch ($Mode) {
                             $position++; & $make $cell[0] $cell[1] $task $cell[2] $block $position; @{ position = $position; block = $block } } } })
             Save @{ stage = 'main'; rows = $entries } (Join-Path $temp 'order.json')
             $summary = & (Join-Path $here 'parse.ps1') -Summary $rows -Order (Join-Path $temp 'order.json') | ConvertFrom-Json -Depth 20
-            Check 'verdicts against O and Native' "$($summary.result): $(($summary.looks[0].comparisons | ForEach-Object { "$($_.against) $($_.tokens[0].verdict)/$($_.success.verdict)" }) -join ', ')" 'undecided: O below/supported, Native undecided/supported'
+            Check 'verdicts against O and Native' "$($summary.result) ($($summary.resultOldRule) by the rule before the pilot): $(($summary.looks[0].comparisons | ForEach-Object { "$($_.against) $($_.tokens[0].verdict)/$($_.tokens[0].verdictOldRule)/$($_.success.verdict)" }) -join ', ')" 'undecided (undecided by the rule before the pilot): O below/below/supported, Native below/undecided/supported'
         } finally {
             if (Test-Path $temp) { Remove-Item -Recurse -Force $temp }
         }
