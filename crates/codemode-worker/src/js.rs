@@ -627,15 +627,28 @@ fn console_line<'js>(
         if i > 0 {
             console.push(' ');
         }
-        // A lone surrogate, as a cut emoji leaves, has no UTF-8 form.
-        let text = String::from_utf8_lossy(text.as_bytes());
-        match json.then(|| without_copies(&text)).flatten() {
+        let bytes = without_lone_surrogates(text.as_bytes());
+        let text = std::str::from_utf8(&bytes)?;
+        match json.then(|| without_copies(text)).flatten() {
             Some(kept) => console.push_str(&kept),
-            None => console.push_str(&text),
+            None => console.push_str(text),
         }
     }
     script.bytes += (console.len() - before) as u64;
     Ok(())
+}
+
+/// The engine's bytes with each lone surrogate, as a cut emoji leaves, turned into U+FFFD. Both take three bytes, so
+/// the length measured in the engine stands.
+fn without_lone_surrogates(bytes: &[u8]) -> Vec<u8> {
+    let mut bytes = bytes.to_vec();
+    for i in 0..bytes.len().saturating_sub(2) {
+        // In UTF-8 0xED leads only U+D000 to U+D7FF, whose second byte is below 0xA0.
+        if bytes[i] == 0xED && bytes[i + 1] >= 0xA0 {
+            bytes[i..i + 3].copy_from_slice("\u{FFFD}".as_bytes());
+        }
+    }
+    bytes
 }
 
 /// A logged JSON text without its text copies of `structuredContent`; None when it holds none.
@@ -1708,11 +1721,13 @@ mod tests {
         let code = "console.log('s', 1, {a: [1]}, undefined, null, Symbol('x'), new TypeError('m')); console.info(function f() { return 1; }); console.warn('w'); console.error(new RangeError('r')); console.debug(); ['info', 'warn', 'error', 'debug'].every(name => console[name] === console.log)";
         let lines = "s 1 {\"a\":[1]} undefined null Symbol(x) TypeError: m\nfunction f() { return 1; }\nw\nRangeError: r\n";
         assert_eq!(run(code), (json("true"), vec![block(lines)]));
-        // Replaced globals change nothing, and half a surrogate pair does not fail the run.
+        // Replaced globals change nothing.
         let code = "globalThis.String = null; Object.prototype.isPrototypeOf = () => false; console.log(new Error('m'), undefined); 1";
         assert_eq!(run(code), (json("1"), vec![block("Error: m undefined")]));
-        let (value, content) = run("console.log('\\ud83d'); 1");
-        assert_eq!((value, content.len()), (json("1"), 1));
+        // Half a surrogate pair is one U+FFFD; a whole pair and U+D7FF, which shares its lead byte, stay.
+        let code = "console.log('a\\ud800b'); console.log('\\udfff', '\\ud83d\\ude00\\ud7ff'); 1";
+        let lines = "a\u{FFFD}b\n\u{FFFD} \u{1F600}\u{D7FF}";
+        assert_eq!(run(code), (json("1"), vec![block(lines)]));
         // A toJSON may log while its argument is formatted: its line comes first.
         let code = "console.log({toJSON() { console.log('in'); return 1; }}); 1";
         assert_eq!(run(code), (json("1"), vec![block("in\n1")]));
@@ -1785,6 +1800,13 @@ mod tests {
             [block(&format!("{}\n", "x".repeat(room as usize - 1)))]
         );
         assert_eq!(over(&format!("{filled}; console.log()")), room + 1);
+
+        // A lone surrogate is kept as long as it was measured.
+        let cut = format!("console.log('x'.repeat({}) + '\\ud800')", room - 3);
+        let (_, content) = logged(&cut, &mut Fake::echo());
+        let kept = format!("{}\u{FFFD}", "x".repeat(room as usize - 3));
+        assert_eq!(content, [block(&kept)]);
+        assert_eq!(over(&format!("{cut}; console.log()")), room + 1);
 
         let mut fake = Fake::echo();
         let many = "for (let i = 0; i < 200; i++) console.log(i); 1";
