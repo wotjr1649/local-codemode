@@ -18,8 +18,8 @@ configuration.
   SelfTest:                            checks the arithmetic, stop rule, reply matching, phases, arm files and run order; starts no process
   Config:  -Root -HostName claude|codex -Arm O|Native|G|H -Scale N -Out <dir>
   Codex:   -Root -Arm -Scale -Task T1..T6 -Position <n> -Out <run dir>
-  Order:   -Root -Seed <n> -Out <new order.json> [-Pilot <dir of pilot run dirs>]
-                                        the seeded blocks of the pilot, or with -Pilot of the main runs (S8.2, S8.3)
+  Order:   -Root -Seed <n> -Out <new order.json> [-Main]
+                                        the seeded blocks of the pilot, or with -Main of the main runs (next-measurement S7)
   Claude:  -Root -OrderFile <order.json> -Position <n> -Out <new run dir> -Pane <herdr pane id>
                                         the first run of an arm in a batch is its pre-run check (S3), without a prompt
   Contain: -Out <run dir> -- <command>  the S3 wrapper: runs the command in a Job named for the run
@@ -30,7 +30,7 @@ not complete, a process refused to be opened or no Worker was seen. Both write t
 param(
     [Parameter(Mandatory)][ValidateSet('Prepare', 'Gate', 'Batch', 'Latency', 'Concurrency', 'SelfTest', 'Config', 'Codex', 'Order', 'Claude', 'Contain')][string]$Mode,
     [string]$Root, [string]$BaseRoot, [string]$Assets, [string]$Synth, [string]$Out, [string]$Pane,
-    [string]$Model, [string]$Effort, [string]$OrderFile, [string]$Pilot,
+    [string]$Model, [string]$Effort, [string]$OrderFile, [switch]$Main,
     [Parameter(ValueFromRemainingArguments)][string[]]$Command,
     [ValidateSet('claude', 'codex')][string]$HostName,
     [ValidateSet('O', 'Native', 'G', 'H')][string]$Arm,
@@ -605,8 +605,8 @@ function Codex-Overrides {
 function Arm-Files {
     $registered = [ordered]@{}
     $shift = 0
-    # S4: instance sK holds other records than s1.
-    foreach ($s in Servers) { $registered[$s] = [ordered]@{ command = (Synth-Path); args = @('--shift', "$(($shift++))") } }
+    # S4: instance sK holds other records than s1. next-measurement S2: s8 alone serves the held-out tools.
+    foreach ($s in Servers) { $registered[$s] = [ordered]@{ command = (Synth-Path); args = @('--shift', "$(($shift++))") + @(if ($s -eq 's8') { '--held-out' }) } }
     $mcp = $registered
     $gateway = $null
     $tools = @(Servers | ForEach-Object { "mcp__$_" })
@@ -706,29 +706,13 @@ function Session-State([string[]]$lines) {
     if ($requests.Count -ge $maxRequests) { 'limit' } elseif ($failed -or ($ended -and -not $pending.Count)) { 'done' }
 }
 
-# S8.3: s pooled over the six G and Native pilot cells, s80 = 1.398·s, n = ⌈1728·s80²⌉ within 20..70.
-function Main-Size([object[]]$rows, [string[]]$tasks) {
-    $squares = 0.0; $df = 0
-    foreach ($cellArm in 'G', 'Native') {
-        foreach ($cellTask in $tasks) {
-            $logs = @($rows | Where-Object { $_.stage -eq 'pilot' -and $_.status -eq 'ok' -and $_.arm -eq $cellArm -and $_.task -eq $cellTask } | ForEach-Object { [Math]::Log($_.tokens.total) })
-            if ($logs.Count -ne $spec.pilot.repetitions) { throw "pilot cell $cellArm $cellTask has $($logs.Count) runs, not $($spec.pilot.repetitions)" }
-            $mean = ($logs | Measure-Object -Average).Average
-            foreach ($x in $logs) { $squares += ($x - $mean) * ($x - $mean) }
-            $df += $logs.Count - 1
-        }
-    }
-    $s = [Math]::Sqrt($squares / $df)
-    @{ s = $s; n = [int][Math]::Min(70, [Math]::Max(20, [Math]::Ceiling(1728 * [Math]::Pow(1.398 * $s, 2)))) }
-}
-
 function New-Block([string[]]$arms, [string[]]$tasks) { foreach ($a in $arms) { foreach ($t in $tasks) { @{ arm = $a; task = $t } } } }
-# S8.2: one block per repetition, each holding the nine cells.
+# S8.2: one block per repetition, each holding every cell.
 function Pilot-Blocks([string[]]$tasks, [int]$repetitions) { foreach ($b in 1..$repetitions) { , @(New-Block 'O', 'G', 'Native' $tasks) } }
-# S8.3: n blocks of the G and Native cells; the O cells join 20 of them, evenly spread.
-function Main-Blocks([int]$n, [string[]]$tasks) {
-    foreach ($b in 1..$n) {
-        $arms = @('G', 'Native') + @(if ([Math]::Floor(20 * $b / $n) -gt [Math]::Floor(20 * ($b - 1) / $n)) { 'O' })
+# next-measurement S7: as many blocks as the last look's n, each with the G and Native cells; O joins those of the first look.
+function Main-Blocks([object[]]$looks, [string[]]$tasks) {
+    foreach ($b in 1..$looks[-1].n) {
+        $arms = @('G', 'Native') + @(if ($b -le $looks[0].n) { 'O' })
         , @(New-Block $arms $tasks)
     }
 }
@@ -767,11 +751,12 @@ function Finish([string]$dir, $meta) {
     if (@($r.deviations).Count -gt 0) { Stop-Batch "deviation in $Task position $Position" }
     # S2: another version or model than recorded.
     if ($r.status -eq 'invalid') { Stop-Batch "invalid $Task position $Position" }
-    if ($meta.exit -ne 0 -or $meta.stopped -or @($r.deviations).Count -gt 0 -or $r.status -eq 'invalid') {
+    # next-measurement S1: a run without a result stops the batch; a new batch runs the position again on the owner's word.
+    if ($r.status -eq 'NOT_RUN') { Stop-Batch "NOT_RUN $Task position $Position" }
+    if ($meta.exit -ne 0 -or $meta.stopped -or @($r.deviations).Count -gt 0 -or $r.status -ne 'ok') {
         Fail "run ended with exit $($meta.exit), stopped=$($meta.stopped), status $($r.status), deviations $(@($r.deviations) -join '; '); batch stopped" 3
     }
-    if ($r.status -eq 'NOT_RUN') { "run NOT_RUN: an API error ended it; run position $Position once more after the last block" }
-    else { "run done: success=$($r.success)" }
+    "run done: success=$($r.success)"
 }
 
 function New-RunDir {
@@ -1191,7 +1176,7 @@ switch ($Mode) {
             $allow = $files.settings.permissions.allow; $deny = $files.settings.permissions.deny
             $registered = if ($Arm -eq 'G') { $files.gateway.servers } else { $files.mcp.mcpServers }
             Check "$Arm servers" (@($files.mcp.mcpServers.Keys) -join ' ') $(if ($Arm -eq 'G') { 'codemode' } else { 's1 s2 s3 s4 s5 s6 s7 s8' })
-            Check "$Arm shifts" (@($registered.Values | ForEach-Object { $_.args -join ' ' }) -join ',') ((0..7 | ForEach-Object { "--shift $_" }) -join ',')
+            Check "$Arm shifts, the held-out tools on s8 alone" (@($registered.Values | ForEach-Object { $_.args -join ' ' }) -join ',') (((0..7 | ForEach-Object { "--shift $_" }) -join ',') + ' --held-out')
             Check "$Arm allows ToolSearch" ('ToolSearch' -in $allow) $true
             Check "$Arm code tools" "$('REPL' -in $allow) $('Poll' -in $allow) $('REPL' -in $deny) $('Poll' -in $deny)" $(if ($Arm -eq 'Native') { 'True True False False' } else { 'False False True True' })
             Check "$Arm denies Bash" ('Bash' -in $deny) $true
@@ -1216,22 +1201,22 @@ switch ($Mode) {
         Check 'the S3 launch' $line.Contains("-Mode Contain -Out ''D:\r u\1'' -- tether --timeout 900 -- claude --strict-mcp-config --mcp-config ''D:\r u\1\mcp.json'' --setting-sources project --settings ''D:\r u\1\settings.json'' --permission-mode dontAsk --model ''m'' --effort ''high''; exit `$LASTEXITCODE'; Set-Content") $true
         Check 'one Job name per run directory' "$((Job-Name 'D:\a') -eq (Job-Name 'd:\A\')) $((Job-Name 'D:\a') -eq (Job-Name 'D:\b'))" 'True False'
 
-        # S8.3's n from pilot spreads: two runs per cell at e^(7±s/√2) have the pooled s.
-        $pilotRows = { param($s) foreach ($a in 'G', 'Native') { foreach ($t in 'T1', 'T3', 'T7') { foreach ($sign in -1, 1) {
-                        [pscustomobject]@{ stage = 'pilot'; status = 'ok'; arm = $a; task = $t; tokens = [pscustomobject]@{ total = [Math]::Exp(7 + $sign * $s / [Math]::Sqrt(2)) } } } } } }
-        Check 'n at the floor, between and at the cap' ((0, 0.12, 0.2 | ForEach-Object { (Main-Size @(& $pilotRows $_) 'T1', 'T3', 'T7').n }) -join ' ') '20 49 70'
-        Check 's of the pilot' ([Math]::Round((Main-Size @(& $pilotRows 0.12) 'T1', 'T3', 'T7').s, 4)) 0.12
         $counts = { param($order) ($order | Group-Object { "$($_.arm)" } | Sort-Object Name | ForEach-Object { "$($_.Name) $($_.Count)" }) -join ', ' }
         $cellCounts = { param($order) @($order | Group-Object { "$($_.arm) $($_.task)" } | ForEach-Object Count | Sort-Object -Unique) -join ' ' }
-        $pilotOrder = @(Block-Order @(Pilot-Blocks 'T1', 'T3', 'T7' 2) 7)
-        Check 'pilot: 18 runs, each cell twice' "$($pilotOrder.Count) $(& $cellCounts $pilotOrder)" '18 2'
-        foreach ($n in 20, 49, 70) {
-            $main = @(Block-Order @(Main-Blocks $n 'T1', 'T3', 'T7') 7)
-            Check "main of n $n" "$($main.Count): $(& $counts $main)" "$(6 * $n + 60): G $(3 * $n), Native $(3 * $n), O 60"
-            Check "O cells of n $n" (@($main | Where-Object { $_.arm -eq 'O' } | Group-Object { $_.task } | ForEach-Object Count | Sort-Object -Unique) -join ' ') 20
-            Check "positions and blocks of n $n" "$($main[0].position) $($main[-1].position) $($main[-1].block)" "1 $(6 * $n + 60) $n"
-        }
-        $written = { param($seed) (Block-Order @(Main-Blocks 20 'T1', 'T3', 'T7') $seed | ForEach-Object { "$($_.arm)$($_.task)" }) -join ' ' }
+        $taskNames = { param($order) @($order | ForEach-Object { $_.task } | Sort-Object -Unique) -join ' ' }
+        $pilotOrder = @(Block-Order @(Pilot-Blocks $spec.pilot.tasks $spec.pilot.repetitions) 7)
+        Check 'pilot: 48 runs, each cell twice' "$($pilotOrder.Count) $(& $cellCounts $pilotOrder)" '48 2'
+        Check 'pilot tasks' (& $taskNames $pilotOrder) 'H1 H2 H3 H4 N1 T1 T3 T7'
+        $mainOrder = @(Block-Order @(Main-Blocks $spec.main.looks $spec.main.tasks) 7)
+        Check 'main: both looks' "$($mainOrder.Count): $(& $counts $mainOrder)" '450: G 180, Native 180, O 90'
+        Check 'main tasks, without H4 and N1' (& $taskNames $mainOrder) 'H1 H2 H3 T1 T3 T7'
+        Check 'main: G and Native cells of each task 30 times, O 15' (@($mainOrder | Group-Object { "$($_.arm) $($_.task)" } | ForEach-Object { "$($_.Name.Split(' ')[0])=$($_.Count)" } | Sort-Object -Unique) -join ' ') 'G=30 Native=30 O=15'
+        Check 'positions and blocks of the main' "$($mainOrder[0].position) $($mainOrder[-1].position) $($mainOrder[-1].block)" '1 450 30'
+        # Look 1 is the first 15 blocks: 18 cells each, O among them; the later blocks hold 12 cells without O.
+        $early = @($mainOrder | Where-Object { $_.block -le 15 }); $late = @($mainOrder | Where-Object { $_.block -gt 15 })
+        Check 'blocks 1 to 15' "$($early.Count) $($early[-1].position): $(& $counts $early)" '270 270: G 90, Native 90, O 90'
+        Check 'blocks 16 to 30' "$($late.Count) $($late[0].position): $(& $counts $late)" '180 271: G 90, Native 90'
+        $written = { param($seed) (Block-Order @(Main-Blocks $spec.main.looks $spec.main.tasks) $seed | ForEach-Object { "$($_.arm)$($_.task)" }) -join ' ' }
         Check 'same seed, same blocks' (& $written 3) (& $written 3)
         Check 'another seed, another order' ((& $written 3) -eq (& $written 4)) $false
 
@@ -1295,21 +1280,18 @@ switch ($Mode) {
         if (Test-Path $Out) { Fail 'an order is recorded once; -Out exists' }
         $null = Assert-Ready 'claude'
         $batch = Load (Join-Path $Root 'batch.json')
-        $tasks = @($spec.pilot.tasks)
-        if ($Pilot) {
-            $rows = @(Get-ChildItem -Recurse -File -Filter row.json $Pilot | ForEach-Object { Load $_.FullName })
-            $size = Main-Size $rows $tasks
-            $plan = [ordered]@{ stage = 'main'; seed = $Seed; s = $size.s; n = $size.n }
-            $blocks = @(Main-Blocks $size.n $tasks)
+        if ($Main) {
+            $plan = [ordered]@{ stage = 'main'; seed = $Seed }
+            $blocks = @(Main-Blocks $spec.main.looks $spec.main.tasks)
         } else {
             $plan = [ordered]@{ stage = 'pilot'; seed = $Seed }
-            $blocks = @(Pilot-Blocks $tasks $spec.pilot.repetitions)
+            $blocks = @(Pilot-Blocks $spec.pilot.tasks $spec.pilot.repetitions)
         }
         # One stage keeps one version, model and effort (S2), so every run is checked against these.
         $plan += [ordered]@{ scale = $spec.pilot.scale; hostVersion = $batch.hostVersion; model = $batch.model; effort = $batch.effort
             taskFileHash = (Hash $taskFile); rows = @(Block-Order $blocks $Seed) }
         Save $plan $Out
-        "order written: $($plan.stage), $($plan.rows.Count) runs$(if ($Pilot) { ", s $([Math]::Round($plan.s, 4)), n $($plan.n)" })"
+        "order written: $($plan.stage), $($plan.rows.Count) runs"
     }
     'Claude' {
         if (-not $Pane -or -not $OrderFile -or -not $Position -or -not $Out) { Fail 'Claude runs need -OrderFile, -Position, -Out and -Pane' }

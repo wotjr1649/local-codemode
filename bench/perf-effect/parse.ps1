@@ -5,8 +5,8 @@ Parses one recorded run of docs/changes/perf-effect-proof (spec S6, S7, S3 post-
   parse.ps1 -HostName claude -Transcript <session .jsonl> [-Run <run dir>] -Arm <arm> -Task <id> -Scale <n>
   parse.ps1 -HostName codex  -Run <run dir>                               -Arm <arm> -Task <id> -Scale <n>
   parse.ps1 -Summary <dir of run dirs> [-Order <order.json>]
-                             (S9 over every row.json below the directory: with -Order the verdicts of the main rows,
-                             without it the cells of the pilot rows)
+                             (every row.json below the directory: with a main order the verdicts of the main rows by
+                             next-measurement S1, without it the cells of the pilot rows)
   parse.ps1 -SelfTest        (checks the fixtures under fixtures/)
 #>
 param(
@@ -85,7 +85,8 @@ function Direct-Ok($need, $calls) {
 }
 
 function Trace-Ok($def, $calls, [bool]$answerOk) {
-    if ($Arm -eq 'G' -and -not ($calls | Where-Object { $_.name -eq 'mcp__codemode__run_code' -and $_.end -and -not $_.isError })) { return $false }
+    # A task without a needed call (next-measurement S3, N1) asks for no code in G either.
+    if ($Arm -eq 'G' -and $def.trace -and -not ($calls | Where-Object { $_.name -eq 'mcp__codemode__run_code' -and $_.end -and -not $_.isError })) { return $false }
     $codeOk = [bool]($calls | Where-Object { $_.code -and $_.end -and -not $_.isError })
     foreach ($need in $def.trace) {
         if (-not (Direct-Ok $need $calls) -and -not ($codeOk -and $answerOk)) { return $false }
@@ -280,7 +281,7 @@ function Row {
     $counts = [ordered]@{}; foreach ($c in $p.calls) { $counts[$c.name] = 1 + [int]$counts[$c.name] }
     [ordered]@{
         host = $HostName; arm = $Arm; task = $Task; scale = $Scale; model = $(if ($p.model) { $p.model } else { 'not recorded by the Host' })
-        stage = $meta.stage; status = $status
+        stage = $meta.stage; position = $meta.position; status = $status
         success = ($status -eq 'ok') -and ($exitOk -eq $true) -and $answerOk -and $traceOk -and $deviations.Count -eq 0
         exitOk = $exitOk; answerOk = $answerOk; traceOk = $traceOk; deviations = $deviations
         tokens = $p.tokens; requests = $(if ($null -ne $p.requests) { $p.requests } else { 'not available' }); items = $(if ($null -ne $p.items) { $p.items } else { 'not available' })
@@ -341,9 +342,10 @@ function Student-T([double]$p, [double]$df) {
 
 # The ratio of two means and what its interval needs: v = s²/(n·m²) per cell and Welch's degrees of freedom.
 function Ratio-Of([double[]]$g, [double[]]$x) {
+    # Both means are checked before a side is emitted: a `return` inside the assigned loop keeps what it emitted.
+    foreach ($values in $g, $x) { if (($values | Measure-Object -Average).Average -le 0) { return $null } }
     $sides = foreach ($values in $g, $x) {
         $mean = ($values | Measure-Object -Average).Average
-        if ($mean -le 0) { return $null }
         $squares = 0.0
         foreach ($value in $values) { $squares += ($value - $mean) * ($value - $mean) }
         @{ mean = $mean; n = $values.Length; v = $squares / ($values.Length - 1) / ($values.Length * $mean * $mean) }
@@ -375,13 +377,14 @@ function Newcombe([int]$k1, [int]$n1, [int]$k2, [int]$n2, [double]$z) {
 
 # A row's number at a dotted path for every run, or $null when one of them lacks it.
 function Values-Of([object[]]$rows, [string]$path) {
-    $values = foreach ($row in $rows) {
+    $values = [System.Collections.Generic.List[double]]::new()
+    foreach ($row in $rows) {
         $value = $row
         foreach ($name in $path.Split('.')) { $value = $value.$name }
         if ($null -eq $value -or $value -is [string]) { return $null }
-        [double]$value
+        $values.Add($value)
     }
-    , [double[]]$values
+    , $values.ToArray()
 }
 
 function Round4([double]$value) { [Math]::Round($value, 4) }
@@ -395,15 +398,72 @@ function Measured([object[]]$g, [object[]]$x, [string]$path) {
     [ordered]@{ first = (Round4 $r.g); second = (Round4 $r.x); ratio = (Round4 $r.ratio); low = (Round4 $low); high = (Round4 $high) }
 }
 
-# S9 over run rows. A recorded order gives n, and then the main rows are judged; without one the pilot rows give their
-# cells only, so that no verdict comes from the pilot and it is never pooled.
-function Summarize([object[]]$rows, [int]$n) {
-    $stage = if ($n) { 'main' } else { 'pilot' }
+# The rows of the positions that the order puts into its first $blocks blocks.
+function Look-Rows([object[]]$rows, $order, [int]$blocks) {
+    $inside = @{}
+    foreach ($entry in $order.rows) { if ($entry.block -le $blocks) { $inside[[int]$entry.position] = $true } }
+    @($rows | Where-Object { $inside[[int]$_.position] })
+}
+
+# One look (next-measurement S1) over the ok rows of its blocks. G and Native run look.n times per task, O $oRuns times
+# (the blocks of the first look); a short or overfull cell is judged in no comparison and leaves the Host undecided.
+function Judge-Look([object[]]$rows, $look, [int]$oRuns) {
+    $tasks = @($spec.main.claim)
+    $of = { param($arm, $task) @($rows | Where-Object { $_.arm -eq $arm -and $_.task -eq $task }) }
+    $whole = { param($arm, $task) @(& $of $arm $task).Count -eq $(if ($arm -eq 'O') { $oRuns } else { $look.n }) }
+    # look.level is one-sided, so the intervals are two-sided at 1 - 2 level: of a ratio by Welch's t, of the success
+    # difference by the normal quantile, which a Student variable of 1e6 degrees of freedom gives to 1e-5.
+    $two = 1 - 2 * $look.level
+    $z = Student-T (1 - $look.level) 1e6
+    $comparisons = @(foreach ($against in 'O', 'Native') {
+            $tokens = @(foreach ($task in $tasks) {
+                    $a = @(& $of 'G' $task); $b = @(& $of $against $task)
+                    $entry = [ordered]@{ task = $task; verdict = 'undecided' }
+                    if ((& $whole 'G' $task) -and (& $whole $against $task)) {
+                        $entry.successDifference = Success-Difference $a $b
+                        $ga = Values-Of $a 'tokens.total'; $xb = Values-Of $b 'tokens.total'
+                        $r = if ($ga -and $xb) { Ratio-Of $ga $xb }
+                        if ($r) {
+                            $low, $high = Ratio-Interval $r $two
+                            $entry.ratio = Round4 $r.ratio; $entry.low = Round4 $low; $entry.high = Round4 $high
+                            $entry.verdict = if ($high -lt 1.00) { 'below' } elseif ($low -ge 1.00) { 'not below' } else { 'undecided' }
+                        }
+                    }
+                    $entry
+                })
+            $success = [ordered]@{ verdict = 'undecided' }
+            if (-not @($tasks | Where-Object { -not ((& $whole 'G' $_) -and (& $whole $against $_)) }).Count) {
+                $g = @(foreach ($task in $tasks) { & $of 'G' $task }); $x = @(foreach ($task in $tasks) { & $of $against $task })
+                $kg = @($g | Where-Object success).Count; $kx = @($x | Where-Object success).Count
+                $low, $high = Newcombe $kg $g.Count $kx $x.Count $z
+                $success.difference = Round4 ($kg / $g.Count - $kx / $x.Count); $success.low = Round4 $low; $success.high = Round4 $high
+                $success.verdict = if ($low -gt -0.10) { 'supported' } elseif ($high -lt -0.10) { 'refuted' } else { 'undecided' }
+            }
+            [ordered]@{ against = $against; success = $success; tokens = $tokens }
+        })
+    $token = @($comparisons | ForEach-Object { $_.tokens.verdict })
+    $success = @($comparisons | ForEach-Object { $_.success.verdict })
+    $result = if ('not below' -in $token -or 'refuted' -in $success) { 'not passed' }
+    elseif (@($token -ne 'below').Count -or @($success -ne 'supported').Count) { 'undecided' }
+    else { 'passed' }
+    [ordered]@{ n = $look.n; level = $look.level; result = $result; comparisons = $comparisons }
+}
+
+# A task's success difference, G minus the other arm, with its 95% interval.
+function Success-Difference([object[]]$g, [object[]]$x) {
+    $kg = @($g | Where-Object success).Count; $kx = @($x | Where-Object success).Count
+    $low, $high = Newcombe $kg $g.Count $kx $x.Count 1.959964
+    [ordered]@{ difference = (Round4 ($kg / $g.Count - $kx / $x.Count)); low = (Round4 $low); high = (Round4 $high) }
+}
+
+# Run rows to the report of one stage. With a main order the main rows are judged at its looks; without one the pilot
+# rows give their cells only, so that no verdict comes from the pilot and it is never pooled.
+function Summarize([object[]]$rows, $order) {
+    $stage = if ($order.stage -eq 'main') { 'main' } else { 'pilot' }
     $all = @($rows | Where-Object stage -eq $stage)
-    $of = { param($arm, $task) @($all | Where-Object { $_.arm -eq $arm -and $_.task -eq $task -and $_.status -eq 'ok' }) }
-    # O runs 20 times per task, G and Native n times (S8.3); a short or overfull cell is judged in no comparison.
-    $whole = { param($arm, $task) @(& $of $arm $task).Count -eq $(if ($arm -eq 'O') { 20 } else { $n }) }
-    $tasks = 'T1', 'T3', 'T7'
+    $ok = @($all | Where-Object status -eq 'ok')
+    $of = { param($arm, $task) @($ok | Where-Object { $_.arm -eq $arm -and $_.task -eq $task }) }
+    $tasks = if ($stage -eq 'main') { @($spec.main.tasks) } else { @($spec.pilot.tasks) }
     $cells = foreach ($arm in 'O', 'G', 'Native') {
         foreach ($task in $tasks) {
             $runs = @(& $of $arm $task)
@@ -414,55 +474,41 @@ function Summarize([object[]]$rows, [int]$n) {
     }
     # S8.2: the usage of every run of the stage, those without a result included.
     $summary = [ordered]@{ stage = $stage; totalTokens = [long]($all | ForEach-Object { $_.tokens.total } | Measure-Object -Sum).Sum; cells = @($cells) }
-    if (-not $n) { return $summary }
+    if ($stage -eq 'pilot') { return $summary }
 
+    # Look 2 is read only for a Host that look 1 left undecided, and only when runs of its blocks exist.
+    $first, $second = $spec.main.looks
+    $ok = @(Look-Rows $ok $order $second.n)
+    $final = @(Look-Rows $ok $order $first.n)
+    $looks = @(Judge-Look $final $first $first.n)
+    if ($looks[0].result -eq 'undecided' -and $ok.Count -gt $final.Count) {
+        $final = $ok
+        $looks += Judge-Look $final $second $first.n
+    }
+    $summary.result = $looks[-1].result
+    $summary.looks = $looks
+
+    # Everything below is reported without a verdict, over the blocks of the last judged look.
+    $ok = $final
+    $n = $looks[-1].n
+    $whole = { param($arm, $task) @(& $of $arm $task).Count -eq $(if ($arm -eq 'O') { $first.n } else { $n }) }
+    # next-measurement S3: every run with a 25,000-token base added to each of its requests.
+    foreach ($row in $ok) {
+        $based = if ($null -ne $row.requests -and $row.requests -isnot [string]) { $row.tokens.total + 25000 * $row.requests }
+        $row | Add-Member -Force -NotePropertyName largerBase -NotePropertyValue $based
+    }
     $metrics = @('requests', 'wallSeconds', 'resources.tree.startupCpuMs', 'resources.tree.taskCpuMs', 'resources.tree.peakCommit'
         foreach ($group in 'host', 'synth', 'product', 'harness') {
             $names = @('peakCommit', 'peakWorkingSet', 'promptCommit', 'promptWorkingSet') + @(if ($group -ne 'harness') { 'startupCpuMs', 'taskCpuMs' })
             foreach ($name in $names) { "resources.groups.$group.$name" }
         })
     $summary.comparisons = @(foreach ($against in 'O', 'Native') {
-            $g = @(foreach ($task in $tasks) { & $of 'G' $task }); $x = @(foreach ($task in $tasks) { & $of $against $task })
-            $ready = -not @($tasks | Where-Object { -not ((& $whole 'G' $_) -and (& $whole $against $_)) }).Count
-            $success = [ordered]@{ nonInferiority = 'NOT_RUN'; superiority = 'not tested' }
-            if ($ready) {
-                $kg = @($g | Where-Object success).Count; $kx = @($x | Where-Object success).Count
-                $low, $high = Newcombe $kg $g.Count $kx $x.Count 1.959964
-                $success.difference = Round4 ($kg / $g.Count - $kx / $x.Count); $success.low = Round4 $low; $success.high = Round4 $high
-                $success.nonInferiority = if ($low -gt -0.10) { 'supported' } elseif ($high -lt -0.10) { 'refuted' } else { 'undecided' }
-                if ($success.nonInferiority -eq 'supported') {
-                    $low, $high = Newcombe $kg $g.Count $kx $x.Count 2.7344
-                    $success.superiorityLow = Round4 $low; $success.superiorityHigh = Round4 $high
-                    $success.superiority = if ($low -gt 0) { 'supported' } else { 'not shown' }
-                }
-            }
-            $perTask = foreach ($task in $tasks) {
-                $a = @(& $of 'G' $task); $b = @(& $of $against $task)
-                $complete = (& $whole 'G' $task) -and (& $whole $against $task)
-                $entry = [ordered]@{ task = $task; nonInferiority = 'NOT_RUN'; superiority = 'not tested'; claim = 'NOT_RUN' }
-                if ($complete) {
-                    $low, $high = Newcombe @($a | Where-Object success).Count $a.Count @($b | Where-Object success).Count $b.Count 1.959964
-                    $entry.successDifference = [ordered]@{ difference = (Round4 (@($a | Where-Object success).Count / $a.Count - @($b | Where-Object success).Count / $b.Count)); low = (Round4 $low); high = (Round4 $high) }
-                    $ga = Values-Of $a 'tokens.total'; $xb = Values-Of $b 'tokens.total'
-                    $r = if ($ga -and $xb) { Ratio-Of $ga $xb }
-                    # A claim whose metric the source cannot give is undecided (S7).
-                    $entry.nonInferiority = 'undecided'
-                    if ($r) {
-                        $low, $high = Ratio-Interval $r 0.95
-                        $entry.ratio = Round4 $r.ratio; $entry.low = Round4 $low; $entry.high = Round4 $high
-                        $entry.nonInferiority = if ($high -le 1.10) { 'supported' } elseif ($low -gt 1.10) { 'refuted' } else { 'undecided' }
-                        if ($entry.nonInferiority -eq 'supported') {
-                            $low, $high = Ratio-Interval $r 0.99375
-                            $entry.superiorityLow = Round4 $low; $entry.superiorityHigh = Round4 $high
-                            $entry.superiority = if ($high -lt 1.00) { 'supported' } else { 'not shown' }
-                        }
-                    }
-                    if ($success.nonInferiority -ne 'NOT_RUN') {
-                        $both = $entry.nonInferiority, $success.nonInferiority
-                        $entry.claim = if ('refuted' -in $both) { 'refuted' } elseif ($both[0] -eq 'supported' -and $both[1] -eq 'supported') { 'supported' } else { 'undecided' }
-                    }
-                }
-                $entry
+            $computed = foreach ($task in $tasks) {
+                $entry = [ordered]@{ task = $task }
+                if ((& $whole 'G' $task) -and (& $whole $against $task)) {
+                    $a = @(& $of 'G' $task); $b = @(& $of $against $task)
+                    $entry + (Measured $a $b 'largerBase') + [ordered]@{ successDifference = (Success-Difference $a $b) }
+                } else { $entry + [ordered]@{ ratio = 'not available' } }
             }
             $measured = foreach ($task in $tasks) {
                 $complete = (& $whole 'G' $task) -and (& $whole $against $task)
@@ -471,7 +517,7 @@ function Summarize([object[]]$rows, [int]$n) {
                     $entry + $(if ($complete) { Measured (& $of 'G' $task) (& $of $against $task) $metric } else { [ordered]@{ ratio = 'not available' } })
                 }
             }
-            [ordered]@{ against = $against; success = $success; tokens = @($perTask); measured = @($measured) }
+            [ordered]@{ against = $against; largerBase = @($computed); measured = @($measured) }
         })
     # Host Code Mode's own effect on these tasks, O over Native, no verdict.
     $summary.oToNative = @(foreach ($task in $tasks) {
@@ -546,53 +592,124 @@ if ($SelfTest) {
     Check 'groups by image' (('claude.exe', 'codemode-synth-server.exe', 'codemode-gateway.exe', 'codemode.exe', 'codemode-worker.exe', 'tether.exe' | ForEach-Object { Group-Of 9 $_ 1 }) -join ' ') 'host synth product product product harness'
     Check 'the wrapper by its process ID' "$(Group-Of 1 'pwsh.exe' 1) $(Group-Of 2 'pwsh.exe' 1)" 'harness host'
 
-    # 20 runs per task: tokens alternate around $mean by $spread; the first $passed of each arm succeed.
-    $make = { param($name, $mean, $spread, [int]$passed, $stage = 'main')
-        $i = 0
-        foreach ($task in 'T1', 'T3', 'T7') {
-            foreach ($run in 1..20) {
-                $tokens = $mean + $(if ($run % 2) { $spread } else { -$spread })
-                $cpu = 100 + $run % 2
-                [pscustomobject]@{ arm = $name; task = $task; stage = $stage; status = 'ok'; success = (++$i -le $passed)
-                    tokens = [pscustomobject]@{ total = $tokens }; requests = 3; wallSeconds = 10
-                    resources = [pscustomobject]@{ tree = [pscustomobject]@{ startupCpuMs = $cpu; taskCpuMs = 2 * $cpu; peakCommit = $cpu }; groups = [pscustomobject]@{} } }
+    # next-measurement S2 and S3: the direct calls that show a held-out task, and N1, which needs none.
+    $script:Arm = 'O'
+    $done = { param($tool, $arguments, $result, [bool]$isError)
+        $call = New-Call 'c' "mcp__s8__$tool" ([pscustomobject]$arguments) ([datetime]'2026-01-01'); $call.end = $call.start; $call.result = $result; $call.isError = $isError; $call }
+    $trace = { param($id, [object[]]$calls, $answer = $true) Trace-Ok ($spec.tasks | Where-Object id -eq $id) $calls $answer }
+    $puts = @(foreach ($p in @(@('north', 12, $false), @('south', 7, $false), @('west', 5, $false), @('east', 30, $true))) { & $done 'put' @{ key = $p[0]; value = $p[1] } '' $p[2] })
+    Check 'held-out traces' "$(& $trace H1 @(& $done 'inventory' @{ item = 'CW-1138' } '{"count":228}' $false)) $(& $trace H2 @(& $done 'step' @{ n = 3 } '{"code":4514,"n":3}' $false)) $(& $trace H3 $puts) $(& $trace H4 @(& $done 'memo' @{} 'Dana joined in 2021, Arjun in May' $false))" 'True True True True'
+    Check 'a refused put that was not tried, a step in another order' "$(& $trace H3 $puts[0..2]) $(& $trace H2 @(& $done 'step' @{ n = 3 } '{"code":3182,"n":3}' $false) $false)" 'False False'
+    $script:Arm = 'G'
+    Check 'G without run_code: N1 needs none, T1 does' "$(& $trace N1 @()) $(& $trace T1 @())" 'True False'
+
+    $script:HostName = 'claude'; $script:Transcript = "$fx\claude-o-t1.jsonl"; $script:Run = "$fx\claude-main"; $script:Arm = 'O'; $script:Task = 'T1'
+    Check 'the position of run.json in the row' (Row).position 7
+
+    # next-measurement S1 on rows with known outcomes. The order holds 30 blocks of the claim cells, O in the first 15.
+    # O and Native have 1000 tokens, plus 50 in an odd block and minus 50 in an even one, in 4 requests; G has 600 ± 30 in
+    # 2 requests where $g gives nothing else. The expected intervals were computed apart from this script (t by numerical
+    # integration of its density, Welch's degrees of freedom and Newcombe's formula written out again).
+    $plan = [pscustomobject]@{ stage = 'main'; rows = @($position = 0
+            foreach ($block in 1..30) {
+                foreach ($name in @('G', 'Native') + @(if ($block -le 15) { 'O' })) {
+                    foreach ($task in $spec.main.tasks) { [pscustomobject]@{ position = ++$position; block = $block; arm = $name; task = $task } }
+                }
+            }) }
+    $make = { param([scriptblock]$g = { @{} }, [int]$blocks = 15)
+        foreach ($entry in $plan.rows) {
+            if ($entry.block -gt $blocks) { continue }
+            $cell = @{ mean = 1000; spread = 50; success = $true; requests = 4; product = 0 }
+            if ($entry.arm -eq 'G') {
+                $cell = @{ mean = 600; spread = 30; success = $true; requests = 2; product = 100 }
+                $other = & $g $entry.task $entry.block
+                foreach ($key in $other.Keys) { $cell[$key] = $other[$key] }
             }
+            $cpu = 100 + $entry.block % 2
+            [pscustomobject]@{ arm = $entry.arm; task = $entry.task; position = $entry.position; stage = 'main'; status = 'ok'; success = $cell.success
+                tokens = [pscustomobject]@{ total = $cell.mean + $(if ($entry.block % 2) { $cell.spread } else { -$cell.spread }) }
+                requests = $cell.requests; wallSeconds = 10
+                resources = [pscustomobject]@{ tree = [pscustomobject]@{ startupCpuMs = $cpu; taskCpuMs = 2 * $cpu; peakCommit = $cpu }
+                    groups = [pscustomobject]@{ product = [pscustomobject]@{ peakCommit = $cell.product } } } }
         }
     }
-    $judge = { param($g, $o, $native) (Summarize @(@($g) + @($o) + @($native)) 20) }
-    $first = { param($summary, $index = 0) $c = $summary.comparisons[$index]; $t = $c.tokens[0]
-        "$($t.nonInferiority)/$($t.superiority) $($c.success.nonInferiority)/$($c.success.superiority) $($t.claim)" }
-    $same = & $make 'O' 1000 50 60
-    $native = & $make 'Native' 1000 50 60
-    $s = & $judge (& $make 'G' 600 30 60) (& $make 'O' 1000 50 45) $native
-    Check 'superiority supported' (& $first $s) 'supported/supported supported/supported supported'
-    Check 'non-inferior, superiority not shown; 60/60 against 60/60' (& $first $s 1) 'supported/supported supported/not shown supported'
-    Check 'equal arms' (& $first (& $judge (& $make 'G' 1000 50 60) $same $native)) 'supported/not shown supported/not shown supported'
-    Check 'refuted' (& $first (& $judge (& $make 'G' 1500 30 30) $same $native)) 'refuted/not tested refuted/not tested refuted'
-    Check 'undecided, 58/60 against 60/60' (& $first (& $judge (& $make 'G' 1080 200 58) $same $native)) 'undecided/not tested undecided/not tested undecided'
-    $t = $s.comparisons[0].tokens[0]
-    Check 'token interval' "$($t.ratio) $($t.low) $($t.high)" '0.6 0.5806 0.62'
-    $rows = @($s.comparisons[0].measured | Where-Object { $_.task -eq 'T1' })
-    $cpu = $rows | Where-Object { $_.metric -eq 'resources.tree.taskCpuMs' }
+    $sum = { param([object[]]$rows) Summarize $rows $plan }
+    $token = { param($summary, $look, $against, $task) $t = @($summary.looks[$look].comparisons[$against].tokens | Where-Object { $_.task -eq $task })[0]
+        "$($t.ratio) $($t.low) $($t.high) $($t.verdict)" }
+    $success = { param($summary, $look, $against) $c = $summary.looks[$look].comparisons[$against].success
+        "$($c.difference) $($c.low) $($c.high) $($c.verdict)" }
+    $outcome = { param($summary) "$($summary.result): $(@($summary.looks | ForEach-Object { "$($_.n) at $($_.level) $($_.result)" }) -join ', ')" }
+    Check 'the normal quantiles of the two looks' "$(Round4 (Student-T 0.99 1e6)) $(Round4 (Student-T 0.985 1e6))" '2.3264 2.1701'
+
+    # Blocks 16 to 30 hold rows that would fail: look 1 does not read them.
+    $s = & $sum (& $make { param($task, $block) if ($block -gt 15) { @{ mean = 5000 } } else { @{} } } 30)
+    Check 'passed at look 1, on its blocks alone' (& $outcome $s) 'passed: 15 at 0.01 passed'
+    Check 'passed: token interval' (& $token $s 0 0 'T1') '0.6 0.5728 0.6285 below'
+    Check 'passed: success over the claim tasks' (& $success $s 0 0) '0 -0.0567 0.0567 supported'
+    Check 'the claim tasks, against O and Native' (@($s.looks[0].comparisons | ForEach-Object { "$($_.against): $($_.tokens.task -join ' ')" }) -join ', ') 'O: T1 T3 T7 H1 H2 H3, Native: T1 T3 T7 H1 H2 H3'
+    $s = & $sum (& $make { @{ mean = 1500 } })
+    Check 'not passed at look 1' (& $outcome $s) 'not passed: 15 at 0.01 not passed'
+    Check 'not passed: token interval' (& $token $s 0 0 'T1') '1.497 1.4434 1.5526 not below'
+    $s = & $sum (& $make { param($task, $block) @{ success = $block -le 7 } })
+    Check 'not passed by a refuted success' "$(& $outcome $s); $(& $success $s 0 0); $(& $token $s 0 0 'T1')" 'not passed: 15 at 0.01 not passed; -0.5333 -0.6503 -0.3999 refuted; 0.6 0.5728 0.6285 below'
+
+    # T3 of G: 900 ± 300 in blocks 1 to 15, which leaves look 1 undecided, then what each case names.
+    $t3 = { param([double]$later) { param($task, $block) if ($task -eq 'T3') { @{ mean = $(if ($block -le 15) { 900 } else { $later }); spread = 300 } } else { @{} } }.GetNewClosure() }
+    $s = & $sum (& $make (& $t3 600) 30)
+    Check 'passed at look 2' (& $outcome $s) 'passed: 15 at 0.01 undecided, 30 at 0.015 passed'
+    Check 'look 1 undecided by an interval' (& $token $s 0 0 'T3') '0.9169 0.7289 1.1536 undecided'
+    Check 'look 2 against O and Native' "$(& $token $s 1 0 'T3'); $(& $token $s 1 1 'T3'); $(& $token $s 1 1 'T1')" '0.7475 0.6142 0.9097 below; 0.75 0.6169 0.9119 below; 0.6 0.5827 0.6178 below'
+    Check 'look 2 success, G 180 and O 90' (& $success $s 1 0) '0 -0.0255 0.0497 supported'
+    $s = & $sum (& $make (& $t3 1800) 30)
+    Check 'not passed at look 2' "$(& $outcome $s); $(& $token $s 1 0 'T3'); $(& $token $s 1 1 'T3')" 'not passed: 15 at 0.01 undecided, 30 at 0.015 not passed; 1.3455 1.1389 1.5896 not below; 1.35 1.144 1.5931 not below'
+    $s = & $sum (& $make { param($task, $block) if ($task -eq 'T3') { @{ mean = 950; spread = 300 } } else { @{} } } 30)
+    Check 'undecided by an interval at look 2' "$(& $outcome $s); $(& $token $s 1 0 'T3'); $(& $token $s 1 1 'T3')" 'undecided: 15 at 0.01 undecided, 30 at 0.015 undecided; 0.9468 0.826 1.0854 undecided; 0.95 0.8299 1.0875 undecided'
+    Check 'look 2 not run' (& $outcome (& $sum (& $make (& $t3 600)))) 'undecided: 15 at 0.01 undecided'
+
+    $cut = { param($rows) @($rows | Where-Object { -not ($_.arm -eq 'O' -and $_.task -eq 'T7' -and $_.position -le 54) }) }
+    $s = & $sum (& $cut (& $make))
+    Check 'undecided by a short cell' "$(& $outcome $s); $(& $token $s 0 0 'T7'); $(& $success $s 0 0); $(& $token $s 0 1 'T7')" 'undecided: 15 at 0.01 undecided;    undecided;    undecided; 0.6 0.5728 0.6285 below'
+    Check 'a cell short at the end of the stage' (& $outcome (& $sum (& $cut (& $make { @{} } 30)))) 'undecided: 15 at 0.01 undecided, 30 at 0.015 undecided'
+
+    $others = foreach ($task in 'H4', 'N1', 'T1') { [pscustomobject]@{ arm = 'G'; task = $task; position = 1; stage = $(if ($task -eq 'T1') { 'pilot' } else { 'main' }); status = 'ok'; success = $false; tokens = [pscustomobject]@{ total = 99999 }; requests = 40 } }
+    $s = & $sum (@(& $make) + $others)
+    Check 'no verdict from pilot rows, H4 or N1' "$(& $outcome $s); $(& $token $s 0 0 'T1'); $(@($s.cells.task | Sort-Object -Unique) -join ' ')" 'passed: 15 at 0.01 passed; 0.6 0.5728 0.6285 below; H1 H2 H3 T1 T3 T7'
+
+    # G fails T7 in blocks 1 to 3: each task's success difference stands beside its ratio.
+    $s = & $sum (& $make { param($task, $block) @{ success = -not ($task -eq 'T7' -and $block -le 3) } })
+    $beside = { param($task) $t = @($s.looks[0].comparisons[0].tokens | Where-Object { $_.task -eq $task })[0]; "$($t.ratio) $($t.successDifference.difference) $($t.successDifference.low) $($t.successDifference.high)" }
+    Check 'success difference beside each ratio' "$(& $beside 'T7'); $(& $beside 'T1')" '0.6 -0.2 -0.4519 0.0415; 0.6 0 -0.2039 0.2039'
+    Check 'undecided by the success verdict' "$(& $outcome $s); $(& $success $s 0 0)" 'undecided: 15 at 0.01 undecided; -0.0333 -0.1101 0.0282 undecided'
+
+    # What is reported without a verdict.
+    $rows = @(& $make)
+    $s = & $sum $rows
+    $based = $s.comparisons[0].largerBase[0]
+    Check 'the ratio at a larger base context' "$($based.task) $($based.ratio) $($based.low) $($based.high) $($based.successDifference.difference)" 'T1 0.501 0.5008 0.5012 0'
+    $of = { param($summary, $metric) @($summary.comparisons[0].measured | Where-Object { $_.task -eq 'T1' -and $_.metric -eq $metric })[0] }
+    $cpu = & $of $s 'resources.tree.taskCpuMs'
     Check 'CPU ratio without a verdict' "$($cpu.ratio) $(@($cpu.Keys) -join ',')" '1 task,metric,first,second,ratio,low,high'
-    Check 'a metric the source lacks' ($rows | Where-Object { $_.metric -eq 'resources.groups.host.peakCommit' }).ratio 'not available'
-    Check 'no verdict in any measured row' @($s.comparisons.measured | Where-Object { $_.Contains('nonInferiority') -or $_.Contains('superiority') -or $_.Contains('claim') }).Count 0
+    Check 'a metric the source lacks' (& $of $s 'resources.groups.host.peakCommit').ratio 'not available'
+    Check 'no product group in the other arm' (& $of $s 'resources.groups.product.peakCommit').ratio 'not available'
+    Check 'no verdict in any reported row' @(@($s.comparisons.measured) + @($s.comparisons.largerBase) | Where-Object { $_.Contains('verdict') }).Count 0
     Check 'O to Native' "$($s.oToNative[0].tokens.ratio) $($s.oToNative[0].turns.ratio) $($s.oToNative[0].success)" '1 1 1'
-    # The first 45 of O succeed, so none of T7's 20.
-    Check 'O to Native success per task' (($s.oToNative | ForEach-Object success) -join ' ') '1 1 0.25'
-    $short = @(& $make 'O' 1000 50 60) | Select-Object -Skip 1
-    $cut = & $judge (& $make 'G' 1000 50 60) $short $native
-    Check 'a short cell is not judged' "$($cut.comparisons[0].tokens[0].claim) $($cut.comparisons[0].success.nonInferiority) $($cut.comparisons[1].tokens[0].claim)" 'NOT_RUN NOT_RUN supported'
-    $pilot = @(& $make 'G' 600 30 60 'pilot') + @(& $make 'O' 1000 50 60 'pilot')
-    Check 'pilot usage' (Summarize $pilot 0).totalTokens ((600 * 60) + (1000 * 60))
-    Check 'no verdict from pilot rows' "$((Summarize $pilot 0).Contains('comparisons')) $((Summarize $pilot 20).comparisons[0].tokens[0].claim)" 'False NOT_RUN'
+    # One G run of T1 without its requests and its product group.
+    $one = $rows | Where-Object { $_.arm -eq 'G' -and $_.task -eq 'T1' } | Select-Object -Last 1
+    $one.requests = 'not available'; $one.resources.groups = [pscustomobject]@{}
+    $rows | Where-Object { $_.arm -eq 'O' } | ForEach-Object { $_.resources.groups.product.peakCommit = 50 }
+    $s = & $sum $rows
+    Check 'a metric one run lacks' "$($s.comparisons[0].largerBase[0].ratio), $((& $of $s 'resources.groups.product.peakCommit').ratio), $($s.looks[0].comparisons[0].tokens[0].ratio)" 'not available, not available, 0.6'
+
+    $pilot = @(& $make | ForEach-Object { $_.stage = 'pilot'; $_ })
+    $s = Summarize $pilot $null
+    Check 'pilot usage, and no verdict' "$($s.totalTokens) $($s.Contains('looks')) $($s.Contains('comparisons'))" "$([long]($pilot | ForEach-Object { $_.tokens.total } | Measure-Object -Sum).Sum) False False"
     exit $failed
 }
 
 if ($Summary) {
     $rows = @(Get-ChildItem -Recurse -File -Filter row.json $Summary | ForEach-Object { Get-Content -Raw $_.FullName | ConvertFrom-Json })
-    $n = if ($Order) { [int](Get-Content -Raw $Order | ConvertFrom-Json).n } else { 0 }
-    Summarize $rows $n | ConvertTo-Json -Depth 8
+    $plan = if ($Order) { Get-Content -Raw $Order | ConvertFrom-Json }
+    Summarize $rows $plan | ConvertTo-Json -Depth 8
     exit 0
 }
 Row | ConvertTo-Json -Depth 6

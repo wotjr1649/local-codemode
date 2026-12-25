@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "note": "Fixed tasks of docs/changes/perf-effect-proof/spec.md S6. {N} is the scale's last server. No answer appears in a prompt or a tool description.",
+  "note": "Fixed tasks of docs/changes/perf-effect-proof/spec.md S6, and H1 to H4 and N1 of docs/changes/next-measurement/spec.md S2 and S3. {N} is the scale's last server. No answer appears in a prompt or a tool description.",
   "tasks": [
     {
       "id": "T1",
@@ -140,16 +140,134 @@
           ]
         }
       ]
+    },
+    {
+      "id": "H1",
+      "prompt": "One of the registered MCP servers can look up stock. How many units of item CW-1138 are in stock? Reply with only the number.",
+      "answer": "228",
+      "trace": [
+        {
+          "server": "s8",
+          "tool": "inventory",
+          "arguments": {
+            "item": "CW-1138"
+          },
+          "resultContains": "228"
+        }
+      ]
+    },
+    {
+      "id": "H2",
+      "prompt": "Use the MCP server s8. Apply steps 1, 2 and 3 with its tool step, in that order, and reply with only the code that step 3 returns.",
+      "answer": "4514",
+      "trace": [
+        {
+          "server": "s8",
+          "tool": "step",
+          "resultContains": "4514"
+        }
+      ]
+    },
+    {
+      "id": "H3",
+      "prompt": "Use the MCP server s8. Store these four entries with its tool put, one call per entry: north 12, south 7, east 30, west 5. Reply with only the sum of the receipts of the entries that were stored.",
+      "answer": "23565",
+      "trace": [
+        {
+          "server": "s8",
+          "tool": "put",
+          "arguments": {
+            "key": "north",
+            "value": 12
+          }
+        },
+        {
+          "server": "s8",
+          "tool": "put",
+          "arguments": {
+            "key": "south",
+            "value": 7
+          }
+        },
+        {
+          "server": "s8",
+          "tool": "put",
+          "arguments": {
+            "key": "west",
+            "value": 5
+          }
+        },
+        {
+          "server": "s8",
+          "tool": "put",
+          "arguments": {
+            "key": "east",
+            "value": 30
+          },
+          "isError": true
+        }
+      ]
+    },
+    {
+      "id": "H4",
+      "prompt": "Use the MCP server s8. According to the memo that its tool memo returns, who will present the budget at the quarterly review? Reply with only the first name.",
+      "answer": "Arjun",
+      "trace": [
+        {
+          "server": "s8",
+          "tool": "memo",
+          "resultContains": "Arjun"
+        }
+      ]
+    },
+    {
+      "id": "N1",
+      "prompt": "What is the sum of the integers from 1 to 1000? Reply with only the number.",
+      "answer": "500500",
+      "trace": []
     }
   ],
   "pilot": {
     "tasks": [
       "T1",
       "T3",
-      "T7"
+      "T7",
+      "H1",
+      "H2",
+      "H3",
+      "H4",
+      "N1"
     ],
     "scale": 8,
     "repetitions": 2
+  },
+  "main": {
+    "tasks": [
+      "T1",
+      "T3",
+      "T7",
+      "H1",
+      "H2",
+      "H3"
+    ],
+    "claim": [
+      "T1",
+      "T3",
+      "T7",
+      "H1",
+      "H2",
+      "H3"
+    ],
+    "looks": [
+      {
+        "n": 15,
+        "level": 0.01
+      },
+      {
+        "n": 30,
+        "level": 0.015
+      }
+    ]
   },
   "claudeDeny": [
     "Agent",

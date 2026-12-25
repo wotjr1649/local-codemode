@@ -1,7 +1,7 @@
 //! The fixed R6 catalog: tool definitions and behaviors.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ops::RangeInclusive,
     sync::{Arc, Mutex},
     time::Duration,
@@ -97,9 +97,34 @@ pub const CATALOG: [(&str, &str); 16] = [
     ),
 ];
 
-pub fn catalog() -> Vec<Tool> {
+/// The tools `--held-out` adds after [`CATALOG`] (next-measurement S2).
+pub const HELD_OUT: [(&str, &str); 4] = [
+    (
+        "inventory",
+        "Returns how many units of an item are in stock.",
+    ),
+    (
+        "step",
+        "Applies step n to this server's running code and returns the new code.",
+    ),
+    (
+        "put",
+        "Stores a value under a key once and returns a receipt.",
+    ),
+    ("memo", "Returns this week's planning memo as text."),
+];
+
+/// The tool errors of `put`.
+pub const PUT_QUOTA_TEXT: &str = "synth put: value over quota";
+pub const PUT_STORED_TEXT: &str = "synth put: key already stored";
+
+/// The text of `memo`, one line.
+const MEMO: &str = "Planning memo, week 14. The quarterly review moves from Thursday to Friday because the main room is being repainted. Coffee will be served in the small kitchen, not in the lobby. Mira asks everyone to send their slides by Wednesday noon. Facilities will lock the north door at six every evening this week. Last week we agreed that Dana would present the budget, since she prepared most of it. Dana has since been asked to join the client visit, which falls on the same Friday, so she cannot present. In that case the budget goes to whoever joined the team most recently, as the team decided in January. Of the current members, Dana joined in 2021, Mira in 2022, Tomas in 2023, Lena in February of this year and Arjun in May of this year. Lena will still chair the session. Parking passes are at the front desk. Please do not book the main room for the following Monday.";
+
+pub fn catalog(held_out: bool) -> Vec<Tool> {
     CATALOG
         .iter()
+        .chain(HELD_OUT.iter().filter(|_| held_out))
         .map(|&(id, description)| {
             let tool = Tool::new(id, description, input_schema(id));
             if id == "annotated" {
@@ -132,6 +157,22 @@ fn input_schema(id: &str) -> JsonObject {
         "dataset" => json!({
             "type": "object",
             "properties": {"page": {"type": "integer", "minimum": 1, "maximum": DATASET_PAGES}},
+            "additionalProperties": false,
+        }),
+        "inventory" => json!({
+            "type": "object",
+            "properties": {"item": {"type": "string", "minLength": 1, "maxLength": 32}},
+            "required": ["item"],
+            "additionalProperties": false,
+        }),
+        "step" => field("n", 1..=9),
+        "put" => json!({
+            "type": "object",
+            "properties": {
+                "key": {"type": "string", "pattern": "^[a-z]{1,16}$"},
+                "value": {"type": "integer", "minimum": 0, "maximum": 100},
+            },
+            "required": ["key", "value"],
             "additionalProperties": false,
         }),
         "slow" => json!({
@@ -208,11 +249,80 @@ fn tool_error(text: &str) -> CallToolResult {
     CallToolResult::error(vec![ContentBlock::text(text)])
 }
 
-fn echo(args: JsonObject) -> CallToolResult {
-    let value = Value::Object(args);
+/// One text block holding the JSON of `value`, and `value` as structuredContent.
+fn object_result(value: Value) -> CallToolResult {
     let mut result = text_result(value.to_string());
     result.structured_content = Some(value);
     result
+}
+
+fn echo(args: JsonObject) -> CallToolResult {
+    object_result(Value::Object(args))
+}
+
+fn byte_sum(text: &str) -> i64 {
+    text.bytes().map(i64::from).sum()
+}
+
+/// The state of the held-out tools, kept for the process: the running code of `step` and the keys `put` stored.
+#[derive(Clone, Debug)]
+pub struct HeldOut(Arc<Mutex<(i64, HashSet<String>)>>);
+
+impl Default for HeldOut {
+    fn default() -> Self {
+        Self(Arc::new(Mutex::new((101, HashSet::new()))))
+    }
+}
+
+impl HeldOut {
+    /// Runs one tool of [`HELD_OUT`].
+    async fn call(&self, name: &str, args: &JsonObject) -> CallToolResult {
+        let refused = || tool_error(ARGUMENT_ERROR_TEXT);
+        match name {
+            "inventory" => {
+                let item = args.get("item").and_then(Value::as_str);
+                match item {
+                    Some(item) if args.len() == 1 && (1..=32).contains(&item.chars().count()) => {
+                        let count = (7 * byte_sum(item)) % 900 + 100;
+                        object_result(json!({"item": item, "count": count}))
+                    }
+                    _ => refused(),
+                }
+            }
+            "step" => {
+                let n = args.get("n").and_then(Value::as_i64);
+                let Some(n) = n.filter(|n| args.len() == 1 && (1..=9).contains(n)) else {
+                    return refused();
+                };
+                // A later step waits less, so that calls made together finish in reverse order.
+                tokio::time::sleep(Duration::from_millis((10 - n).unsigned_abs() * 100)).await;
+                let mut state = self.0.lock().unwrap();
+                state.0 = (state.0 * 31 + 17 * n) % 9973;
+                object_result(json!({"n": n, "code": state.0}))
+            }
+            "put" => {
+                let key = args.get("key").and_then(Value::as_str).filter(|key| {
+                    (1..=16).contains(&key.len()) && key.bytes().all(|b| b.is_ascii_lowercase())
+                });
+                let value = args.get("value").and_then(Value::as_i64);
+                match (key, value.filter(|value| (0..=100).contains(value))) {
+                    (Some(key), Some(value)) if args.len() == 2 => {
+                        if value > 25 {
+                            tool_error(PUT_QUOTA_TEXT)
+                        } else if !self.0.lock().unwrap().1.insert(key.to_owned()) {
+                            tool_error(PUT_STORED_TEXT)
+                        } else {
+                            let receipt = 1000 + (13 * byte_sum(key) + 7 * value) % 9000;
+                            object_result(json!({"key": key, "receipt": receipt}))
+                        }
+                    }
+                    _ => refused(),
+                }
+            }
+            _ if args.is_empty() => text_result(MEMO),
+            _ => refused(),
+        }
+    }
 }
 
 #[expect(
@@ -285,12 +395,17 @@ pub async fn call(
     context: &RequestContext<RoleServer>,
     meetings: &Meetings,
     shift: i64,
+    held_out: Option<&HeldOut>,
 ) -> Result<CallToolResponse, McpError> {
     let peer = &context.peer;
-    if !CATALOG.iter().any(|&(id, _)| id == name) {
+    let held_out = held_out.filter(|_| HELD_OUT.iter().any(|&(id, _)| id == name));
+    if held_out.is_none() && !CATALOG.iter().any(|&(id, _)| id == name) {
         return Err(McpError::invalid_params("unknown tool", None));
     }
     let args = arguments.unwrap_or_default();
+    if let Some(held_out) = held_out {
+        return Ok(held_out.call(name, &args).await.into());
+    }
     // A plain wait does not watch cancellation, so it runs to the end; rmcp then drops the response of a request the
     // client cancelled, so no late reply reaches the client. A meeting call does, or it would still be counted.
     if name == "slow" {
@@ -369,12 +484,7 @@ pub async fn call(
             result.meta = Some(meta);
             result
         }
-        "dataset" => {
-            let page = dataset_page(n, shift);
-            let mut result = text_result(page.to_string());
-            result.structured_content = Some(page);
-            result
-        }
+        "dataset" => object_result(dataset_page(n, shift)),
         "input-required" if modern => {
             return Ok(InputRequiredResult::from_request_state(INPUT_REQUIRED_STATE).into());
         }

@@ -344,11 +344,13 @@ Denial is indistinguishable per route (no existence oracle):
   files, opens no network, starts no process and reads no environment variable on its server path. Only the test
   scripted core stand-in of p5-distribution S9 differs: when a test copies the binary as `codemode.exe` and runs it with
   `doctor --json`, it answers from a `stand-in-core.txt` beside it and starts no server. It takes no argument, except
-  three start options, all off by default and each given at most once: `--legacy-only` (serve only 2025-11-25, and
+  four start options, all off by default and each given at most once: `--legacy-only` (serve only 2025-11-25, and
   answer `server/discover` with JSON-RPC `-32601` as a server of that revision does), which only tests use,
   `--delay-ms <0..5000>` (every `tools/call` waits that long before it answers, and the waits of concurrent calls
-  overlap), which tests and the latency measurement of perf-effect-proof use, and `--shift <0..7>` (other `dataset`
-  amounts, so that several instances hold different records), which tests and the model runs of perf-effect-proof use.
+  overlap), which tests and the latency measurement of perf-effect-proof use, `--shift <0..7>` (other `dataset`
+  amounts, so that several instances hold different records), which tests and the model runs of perf-effect-proof use,
+  and `--held-out` (the four tools of next-measurement below follow the catalog), which tests and the runs of
+  next-measurement use.
   Catalog:
 
 | tool_id | Behavior |
@@ -369,6 +371,18 @@ Denial is indistinguishable per route (no existence oracle):
 | `input-required` | under 2026-07-28, an additional-input reply instead of a result; under `--legacy-only`, a fixed tool error |
 | `task` | under 2026-07-28, a task reply instead of a result; rmcp delivers it only to a client that declared tasks, so against the Gateway (which declares none) it arrives as JSON-RPC `-32021`; under `--legacy-only`, a fixed tool error. The Gateway's handling of a task reply that arrives anyway is tested with a scripted peer |
 | `dataset {page?}` | page 1–4 (default 1) of 50 fixed records `{id, category, amount}`, from fixed formulas (`--shift` moves the amounts: `amount = (id*37 + shift) % 97 + 1`), as `structuredContent` `{page, records}` and one text block with the same JSON; any other argument is the fixed argument tool error (measurement tasks of perf-effect-proof) |
+
+  Only with `--held-out` (tasks H1 to H4 of next-measurement S2; their state lives in the process, and an argument
+  outside a tool's schema is the fixed argument tool error):
+
+| tool_id | Behavior |
+|---|---|
+| `inventory {item}` | `{item, count}` for 1–32 characters, `count = (7 × byte sum of item) % 900 + 100` |
+| `step {n}` | `n` 1–9: waits `(10 − n) × 100` ms, then, under a lock, `code = (code × 31 + 17 × n) % 9973`, the first code being 101; `{n, code}` |
+| `put {key, value}` | `key` 1–16 lowercase ASCII letters, `value` 0–100; above 25 the tool error `synth put: value over quota`, a stored key the tool error `synth put: key already stored`, else `{key, receipt}`, `receipt = 1000 + (13 × byte sum of key + 7 × value) % 9000` |
+| `memo` | one text block holding the fixed planning memo of next-measurement S2, without `structuredContent` |
+
+  A result with an object carries it as `structuredContent` and as one text block of the same JSON, as `dataset` does.
 
   Every synth tools/list response carries a positive cache TTL hint (3,600 s), so tests can show it is ignored.
 - Job: at `serve` start, before any child exists, the Gateway creates a Job object with

@@ -29,12 +29,16 @@ pub const DELAY_MS_MAX: u64 = 5_000;
 pub const SHIFT_ARG: &str = "--shift";
 pub const SHIFT_MAX: i64 = 7;
 
+/// `--held-out`: the four tools of [`tools::HELD_OUT`] follow the catalog.
+pub const HELD_OUT_ARG: &str = "--held-out";
+
 /// The start options; all are off by default.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Options {
     pub legacy_only: bool,
     pub delay: Duration,
     pub shift: i64,
+    pub held_out: bool,
 }
 
 /// Cache TTL hint (3,600 s) on every tools/list response whose revision defines one.
@@ -52,6 +56,8 @@ pub fn parse_args<A: AsRef<OsStr>>(args: &[A]) -> Option<Options> {
     while let Some(arg) = args.next() {
         if arg == LEGACY_ONLY_ARG && !options.legacy_only {
             options.legacy_only = true;
+        } else if arg == HELD_OUT_ARG && !options.held_out {
+            options.held_out = true;
         } else if arg == DELAY_MS_ARG && delay.is_none() {
             let ms = args.next()?.to_str()?.parse().ok()?;
             delay = Some((ms <= DELAY_MS_MAX).then(|| Duration::from_millis(ms))?);
@@ -82,10 +88,12 @@ where
         legacy_only,
         delay,
         shift,
+        held_out,
     } = options;
     Synth {
         delay,
         shift,
+        held_out: held_out.then(tools::HeldOut::default),
         ..Synth::new(legacy_only)
     }
     .serve(SynthTransport { inner, legacy_only })
@@ -138,6 +146,7 @@ pub struct Synth {
     delay: Duration,
     shift: i64,
     meetings: tools::Meetings,
+    held_out: Option<tools::HeldOut>,
 }
 
 impl Synth {
@@ -147,6 +156,7 @@ impl Synth {
             delay: Duration::ZERO,
             shift: 0,
             meetings: tools::Meetings::default(),
+            held_out: None,
         }
     }
 }
@@ -182,7 +192,10 @@ impl ServerHandler for Synth {
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
         // rmcp drops the hint for 2025-11-25 peers: that revision has no cache hint fields.
-        Ok(ListToolsResult::with_all_items(tools::catalog()).with_ttl_ms(LIST_TTL_MS))
+        Ok(
+            ListToolsResult::with_all_items(tools::catalog(self.held_out.is_some()))
+                .with_ttl_ms(LIST_TTL_MS),
+        )
     }
 
     async fn call_tool(
@@ -204,6 +217,7 @@ impl ServerHandler for Synth {
             &context,
             &self.meetings,
             self.shift,
+            self.held_out.as_ref(),
         )
         .await
     }
