@@ -124,7 +124,9 @@ request id; "long id" is the 3,000-character id in 26/h-scripted-replies.
 | G tools/list: `run_code` alone, per-revision hints | 25/g-discovery #1, 25/g-no-servers #1, 26/g-list-downstream-error #1 |
 | G `tools.search` in a run: match by server_id, tool_id, title, description, case-insensitive, each word of the query, sorted, allowed only, each item with `ts` | 25/g-discovery #2 calls 0, 1 and 12 (the appended `synth echo` call: server ID and word), 25/g-display-and-closed #1 call 0, 26/g-list-downstream-error #2 call 0 |
 | G `tools.search`: denied or unregistered tools absent, no other signal | 25/g-discovery #2 call 1, 25/g-no-servers #4 call 0 |
-| G `tools.search`: malformed (empty and 257-character query, `null`, non-numeric and past-the-end `"20"` cursor) | 25/g-discovery #2 calls 7–11 |
+| G `tools.search`: malformed (257-character query, `null`, non-numeric and past-the-end `"20"` cursor), each with the message of gateway §10.4 | 25/g-discovery #2 calls 8–11 |
+| G `tools.search`: an empty query lists every tool | 25/g-discovery #2 call 7 |
+| G `tools.search`: no hit and no `incomplete` server gives the fixed `hint` | 25/g-no-servers #4 call 0 |
 | G `tools.describe`: found, with and without title and output_schema | 25/g-discovery #2 call 2, 25/g-display-and-closed #1 call 1, 26/g-list-downstream-error #2 call 1 |
 | G `tools.describe`: not allowed, unknown, unregistered server, no registration (same result) | 25/g-discovery #2 calls 3–5, 25/g-no-servers #4 call 1 |
 | G `tools.describe`: malformed | 25/g-discovery #2 call 6 |
@@ -215,7 +217,7 @@ values the spec left open; they are now fixed for these vectors.
    code, limit and refused calls, gateway §11.9) and adds `error: <code> at <stage>: <message>` (left out without `run.error`; `: <message>` left out when empty) and
    `cleanup: <cleanup>` from the core's report, one line each, joined by a newline with none at the end. Each value is
    sanitized as in item 7 and each newline, U+2028 and U+2029 becomes a space. A Gateway result with no `run` object keeps
-   the fixed message alone.
+   the fixed message alone, except a refused `tools.search` (gateway §10.4).
 5. The text block holding G application JSON: compact JSON, object keys in lexicographic order, no whitespace; this
    string is compared exactly.
 6. H tools/list order: synth's downstream order.
@@ -284,6 +286,11 @@ Resolved 2026-12-11 (the brief's corrections, confirmed by the vector review's s
 No open disagreement is recorded. These vectors were not run against the implementation.
 
 ## 7. Approved vector hashes
+
+Approved by the owner on 2026-12-25 (UI), fewer-retries: the new hashes
+in the table below of three vectors (`docs/changes/fewer-retries`, spec S1 to S3). All three carry the new `run_code`
+description. In `g-discovery` the empty query of core step 19 is now a page and the refused searches of steps 21, 23,
+25 and 27 carry the message. In `g-no-servers` the search with no server carries the hint.
 
 Approved by the owner on 2026-12-25, version 0.6.0: in each vector that carries the version, only the version string
 differs, here and in the `learn/` and `session/` sets. The table below holds the new hashes.
@@ -377,9 +384,9 @@ SHA-256 of each file's exact bytes (the folder is stored with `-text` in `.gitat
 
 | Vector | SHA-256 |
 |---|---|
-| `2025-11-25/g-discovery.json` | `7495d97321d805127c14c2132665e0861737630019476f6299960eb3ae218ce0` |
+| `2025-11-25/g-discovery.json` | `0bfc8ffc0986f96d8795cd280887ccd594c9d86ff77c2527f5774be5e5a55314` |
 | `2025-11-25/g-display-and-closed.json` | `2453e91d8a186d914a6d9377f33f3df42f4cb6718ed38bea09102724033201ea` |
-| `2025-11-25/g-no-servers.json` | `f5afa7ae6295b102d49853b2ff86f7938049a9cdf65b5988d93d1fa96c5d0afc` |
+| `2025-11-25/g-no-servers.json` | `f5c82720dcb9e3476b149af0fe42e317ebe43372c00bc0851ba726cd3d77e0d2` |
 | `2025-11-25/g-run-code-legacy-synth.json` | `d56a0ebeafb8502672b5621e3624894f394f68c7e43ac3dd9cdabb1e51125e04` |
 | `2025-11-25/g-run-code.json` | `ab32bc2a126e8f258321eedd0737a5a2a1f9028cc8c2b985237cd1d91d72c982` |
 | `2025-11-25/h-deadline-and-list-changed.json` | `6d931530cd7980ca878b45a12bf3c715da77c30fa224a7d541aff53c39812df8` |
@@ -390,7 +397,7 @@ SHA-256 of each file's exact bytes (the folder is stored with `-text` in `.gitat
 | `2025-11-25/initialize-identity-missing.json` | `0c917b86e1dc35cf5162905e286751f506c5792c1f8606ecfb5d9f4097bb95be` |
 | `2025-11-25/initialize-proposes-2026.json` | `21e57cd86c1c22a08f0d151f13a56dd955e08605cbd593fcec5783033a22c9bf` |
 | `2025-11-25/initialize-third-revision.json` | `13ca1a222acacbb99b47d9f4da8f0449f8aefedde4e4c791f3530f76143070f7` |
-| `2026-07-28/g-list-downstream-error.json` | `93854bab461c43fffb195818fd992649585193c2bdceeee34de025c3f802b360` |
+| `2026-07-28/g-list-downstream-error.json` | `28d69431261173e544d6103e67f770e27bc882c48d5af762c4f352e8b279dcf5` |
 | `2026-07-28/g-run-code-legacy-synth.json` | `333bae9c61823efce041134f81727416c2d6028e91c720ffd970a29cd9778d02` |
 | `2026-07-28/g-run-code.json` | `d779c7678044d43b8426e816cbffbdd98fedc2cf4cf94f3bd153277400207567` |
 | `2026-07-28/h-admission-and-cancel.json` | `912e055c9fc777069069386800c67325b86ac7e603c1bd37ccd7249f950fca91` |

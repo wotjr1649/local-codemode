@@ -331,17 +331,31 @@
             "content": [
               {
                 "type": "text",
-                "text": "The arguments do not match the tool's input rules."
+                "text": "{\"items\":[{\"description\":\"Returns text, image, audio, resource link and embedded resource blocks.\",\"server_id\":\"synth\",\"tool_id\":\"blocks\",\"ts\":\"type Input = {};\"},{\"description\":\"Returns the arguments as JSON text and as structuredContent.\",\"server_id\":\"synth\",\"tool_id\":\"echo\",\"ts\":\"type Input = {};\"},{\"description\":\"Returns a tool error.\",\"server_id\":\"synth\",\"tool_id\":\"fail\",\"ts\":\"type Input = {};\"}]}"
               }
             ],
-            "isError": true,
+            "isError": false,
             "structuredContent": {
-              "codemode": {
-                "error": "InvalidRequest"
-              }
-            },
-            "_meta": {
-              "io.github.wotjr1649.local-codemode/origin": "gateway"
+              "items": [
+                {
+                  "server_id": "synth",
+                  "tool_id": "blocks",
+                  "description": "Returns text, image, audio, resource link and embedded resource blocks.",
+                  "ts": "type Input = {};"
+                },
+                {
+                  "server_id": "synth",
+                  "tool_id": "echo",
+                  "description": "Returns the arguments as JSON text and as structuredContent.",
+                  "ts": "type Input = {};"
+                },
+                {
+                  "server_id": "synth",
+                  "tool_id": "fail",
+                  "description": "Returns a tool error.",
+                  "ts": "type Input = {};"
+                }
+              ]
             }
           },
           "status": "response_received"
@@ -367,13 +381,14 @@
             "content": [
               {
                 "type": "text",
-                "text": "The arguments do not match the tool's input rules."
+                "text": "{\"codemode\":{\"error\":\"InvalidRequest\",\"message\":\"Use tools.search(query) with one string of at most 256 characters; a second argument may only be a next_cursor it returned.\"}}"
               }
             ],
             "isError": true,
             "structuredContent": {
               "codemode": {
-                "error": "InvalidRequest"
+                "error": "InvalidRequest",
+                "message": "Use tools.search(query) with one string of at most 256 characters; a second argument may only be a next_cursor it returned."
               }
             },
             "_meta": {
@@ -403,13 +418,14 @@
             "content": [
               {
                 "type": "text",
-                "text": "The arguments do not match the tool's input rules."
+                "text": "{\"codemode\":{\"error\":\"InvalidRequest\",\"message\":\"Use tools.search(query) with one string of at most 256 characters; a second argument may only be a next_cursor it returned.\"}}"
               }
             ],
             "isError": true,
             "structuredContent": {
               "codemode": {
-                "error": "InvalidRequest"
+                "error": "InvalidRequest",
+                "message": "Use tools.search(query) with one string of at most 256 characters; a second argument may only be a next_cursor it returned."
               }
             },
             "_meta": {
@@ -438,13 +454,14 @@
             "content": [
               {
                 "type": "text",
-                "text": "The arguments do not match the tool's input rules."
+                "text": "{\"codemode\":{\"error\":\"InvalidRequest\",\"message\":\"Use tools.search(query) with one string of at most 256 characters; a second argument may only be a next_cursor it returned.\"}}"
               }
             ],
             "isError": true,
             "structuredContent": {
               "codemode": {
-                "error": "InvalidRequest"
+                "error": "InvalidRequest",
+                "message": "Use tools.search(query) with one string of at most 256 characters; a second argument may only be a next_cursor it returned."
               }
             },
             "_meta": {
@@ -474,13 +491,14 @@
             "content": [
               {
                 "type": "text",
-                "text": "The arguments do not match the tool's input rules."
+                "text": "{\"codemode\":{\"error\":\"InvalidRequest\",\"message\":\"Use tools.search(query) with one string of at most 256 characters; a second argument may only be a next_cursor it returned.\"}}"
               }
             ],
             "isError": true,
             "structuredContent": {
               "codemode": {
-                "error": "InvalidRequest"
+                "error": "InvalidRequest",
+                "message": "Use tools.search(query) with one string of at most 256 characters; a second argument may only be a next_cursor it returned."
               }
             },
             "_meta": {
@@ -812,7 +830,7 @@
           "tools": [
             {
               "name": "run_code",
-              "description": "Runs JavaScript over the registered MCP servers' tools; returns the last expression. await tools.call(server_id, tool_id, args) gives {content, structuredContent, isError}; isError is not thrown. Calls run in parallel, at most 128 a run: await writes one by one. Return your answer and a short sample, not all data, in the same run.",
+              "description": "Runs JavaScript over the registered MCP servers' tools; returns the last expression (no top-level return). await tools.call(server_id, tool_id, args) gives {content, structuredContent, isError}; isError is not thrown. await tools.search('word') gives {structuredContent: {items}}. Calls run in parallel, at most 128 a run: await writes one by one. Return your answer and a short sample, not all data, in the same run.",
               "inputSchema": {
                 "type": "object",
                 "properties": {

@@ -242,24 +242,31 @@ This section is the binding contract of the first M2 change as P4 amends it: the
 ### 10.4 Tools per mode
 
 - G lists `run_code` alone and H never lists it:
-  - `run_code {code: string, timeout_seconds?: integer}`, described as "Runs JavaScript over the registered MCP servers' tools; returns the last expression. await tools.call(server_id, tool_id, args) gives {content, structuredContent, isError}; isError is not thrown. Calls run in parallel, at most 128 a run: await writes one by one. Return your answer and a short sample, not all data, in the same run.", with the input schema `{"type":"object","properties":{"code":{"type":"string"},"timeout_seconds":{"type":"integer","maximum":3600,"default":120}},"required":["code"],"additionalProperties":false}` and `_meta` `{"anthropic/alwaysLoad": true}`. The Gateway still accepts and ignores `input` (it counts in the 1 MiB of code plus input) and refuses a `timeout_seconds` outside 1 to 3600 as `InvalidRequest`; the schema only stops advertising them: [§11](#11-m2-second-change-run_code-relay-contract).
+  - `run_code {code: string, timeout_seconds?: integer}`, described as "Runs JavaScript over the registered MCP servers' tools; returns the last expression (no top-level return). await tools.call(server_id, tool_id, args) gives {content, structuredContent, isError}; isError is not thrown. await tools.search('word') gives {structuredContent: {items}}. Calls run in parallel, at most 128 a run: await writes one by one. Return your answer and a short sample, not all data, in the same run.", with the input schema `{"type":"object","properties":{"code":{"type":"string"},"timeout_seconds":{"type":"integer","maximum":3600,"default":120}},"required":["code"],"additionalProperties":false}` and `_meta` `{"anthropic/alwaysLoad": true}`. The Gateway still accepts and ignores `input` (it counts in the 1 MiB of code plus input) and refuses a `timeout_seconds` outside 1 to 3600 as `InvalidRequest`; the schema only stops advertising them: [§11](#11-m2-second-change-run_code-relay-contract).
 - `search_tools` and `get_tool_definition` are no MCP tools in G: a `tools/call` of either name gets the unknown-tool answer of the table below. They stay the route names of the in-code `tools.search` and `tools.describe` ([§11.6](#116-reserved-discovery-id-routing-authorization-and-accounting)), whose results are defined here:
-  - `tools.search(query, cursor)` (`query` a string of 1–256 characters, `cursor` an optional string): the query is lowercased
+  - `tools.search(query, cursor)` (`query` a string of 0–256 characters, `cursor` an optional string): the query is lowercased
     and split at Unicode whitespace into words, and a tool matches when every word is a substring of at least one of its
     server ID, tool_id, sanitized title or sanitized description, each lowercased (different words may be found in
-    different fields, in any order; a query of whitespace only has no word and matches every tool). It searches the tools
+    different fields, in any order; a query with no word, empty or whitespace only, matches every tool). It searches the tools
     that are allowed (§10.5) and in the `ready` catalog entries of the effective servers
     ([§12.7](#127-catalog-projection-and-metadata)); 20 items a page, ordered by server ID, then by the tool_id within a
     server. It reads the catalog only and sends nothing: it starts no link, waits for none and charges no downstream
     send; a server whose `allow` is `[]` has no entry and is skipped. `cursor` is the decimal offset the previous page
     returned into that recomputed ordering; any other value is `InvalidRequest`. Result `structuredContent`:
-    `{items:[{server_id, tool_id, title?, description, ts}], next_cursor?, incomplete?}`, and one text block holding the same
-    JSON. Each item's `ts` is the search form of the TS declaration of [§11.7](#117-ts-declarations). When some effective
+    `{items:[{server_id, tool_id, title?, description, ts}], next_cursor?, incomplete?, hint?}`, and one text block holding
+    the same JSON. Each item's `ts` is the search form of the TS declaration of [§11.7](#117-ts-declarations). When some effective
     server with a non-empty `allow` has no `ready` entry, `incomplete` is an object with one member per such server in ID
     order, `"pending"` (the entry is `pending`) or `"unavailable: <Code>"` (the entry is `failed`; `<Code>` is its reason,
     the error code's name with no value: `Busy` while the server waits for a live place, `Timeout` for a start that passed
     its bound); `isError` stays false. Only a failure of the request itself (an invalid input, a limit, the deadline or a
     trip) ends the whole search with its error.
+    A search whose query has at least one word, that matches no tool and has no `incomplete` member, adds the `hint`
+    member "No tool has every word of the query: search fewer or other words, or '' for every tool."
+    Every refusal of `tools.search` (a `query` that is not a string or is over 256 characters, a bad `cursor`, an unknown
+    member, a cursor past the matched set) is the Gateway `isError` result `InvalidRequest` with `structuredContent`
+    `{"codemode": {"error": "InvalidRequest", "message": M}}` and one text block holding the same JSON; M is
+    "Use tools.search(query) with one string of at most 256 characters; a second argument may only be a next_cursor it returned."
+    `tools.describe` refusals and every other `InvalidRequest` keep the code's fixed message.
   - `tools.describe(server_id, tool_id)`: `decide` first, then the named server's tools/list alone, until the
     tool is found; an allowed tool present there returns
     `{server_id, tool_id, title?, description, input_schema, output_schema?, ts}`, where `ts` is the TS declaration of
@@ -988,7 +995,7 @@ This section owns the thrown errors.
 | Discovery event | Result | Ledger |
 |---|---|---|
 | Success | application JSON, its text block and `structuredContent` | metadata sends made |
-| Invalid input (schema, cursor) | Gateway `isError` result, `InvalidRequest` | 0 sends |
+| Invalid input (schema, cursor) | Gateway `isError` result, `InvalidRequest`; a search's refusal carries the message of [§10.4](#104-tools-per-mode) | 0 sends |
 | `describe` of a target `decide` denies, or an unknown target | Gateway `isError` result, `AuthorizationDenied`, same text for both | 0 sends when `decide` denies |
 | Metadata failure before a send (closed latch, synth start, sends exhausted) | Gateway `isError` result with its code | 0 sends |
 | No live place within 10 s (`describe`) | Gateway `isError` result, `Busy` | 0 sends |
