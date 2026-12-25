@@ -1,17 +1,17 @@
 {
-  "version": "0.6.0",
+  "version": "0.6.1",
   "assets": {
     "codemode-gateway.exe": {
-      "url": "https://github.com/wotjr1649/local-codemode/releases/download/v0.6.0/codemode-gateway.exe",
-      "sha256": "f721ca299a3f7248ff29ccd595048de200cfe26bb842fb1b6fb5f83c40055e80"
+      "url": "https://github.com/wotjr1649/local-codemode/releases/download/v0.6.1/codemode-gateway.exe",
+      "sha256": "b378387530a041a459112c60cba1bccd7dc41505d6cf1b382c1cf0d3363242a5"
     },
     "codemode.exe": {
-      "url": "https://github.com/wotjr1649/local-codemode/releases/download/v0.6.0/codemode.exe",
-      "sha256": "c7ec5e8edd8a2d6c3d39c4a9717932bb85e6578e6fab729ae7339b81f34523f4"
+      "url": "https://github.com/wotjr1649/local-codemode/releases/download/v0.6.1/codemode.exe",
+      "sha256": "d8a5ebf7c707053e215dbba38d1b68b94cee8e4fdc216d23756eaefe6082a3f3"
     },
     "codemode-worker.exe": {
-      "url": "https://github.com/wotjr1649/local-codemode/releases/download/v0.6.0/codemode-worker.exe",
-      "sha256": "acf670df128d88fcf1fa771180990494990a15b37dea317b5662d55da08b7629"
+      "url": "https://github.com/wotjr1649/local-codemode/releases/download/v0.6.1/codemode-worker.exe",
+      "sha256": "bc3019075b6a7aba1deb99271d5debb47faf224693440dd49831642022041257"
     }
   }
 }
