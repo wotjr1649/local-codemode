@@ -619,9 +619,10 @@ if ($SelfTest) {
     $done = { param($tool, $arguments, $result, [bool]$isError)
         $call = New-Call 'c' "mcp__s8__$tool" ([pscustomobject]$arguments) ([datetime]'2026-01-01'); $call.end = $call.start; $call.result = $result; $call.isError = $isError; $call }
     $trace = { param($id, [object[]]$calls, $answer = $true) Trace-Ok ($spec.tasks | Where-Object id -eq $id) $calls $answer }
-    $puts = @(foreach ($p in @(@('moth', 7, $false), @('newt', 38, $true), @('crab', 21, $false), @('toad', 5, $false))) { & $done 'put' @{ key = $p[0]; value = $p[1] } '' $p[2] })
-    Check 'held-out traces' "$(& $trace H1 @(& $done 'inventory' @{ item = 'RT-5829' } '{"count":389}' $false)) $(& $trace H2 @(& $done 'step' @{ n = 9 } '{"code":2588,"n":9}' $false)) $(& $trace H3 $puts) $(& $trace H4 @(& $done 'memo' @{} 'Lena will still chair the session.' $false))" 'True True True True'
-    Check 'a refused put that was not tried, a step in another order' "$(& $trace H3 $puts[0, 2, 3]) $(& $trace H2 @(& $done 'step' @{ n = 9 } '{"code":3284,"n":9}' $false) $false)" 'False False'
+    $puts = @(foreach ($p in @(@('boar', 4, $false), @('mule', 17, $false), @('hawk', 24, $false), @('gull', 95, $true))) { & $done 'put' @{ key = $p[0]; value = $p[1] } '' $p[2] })
+    Check 'held-out traces' "$(& $trace H1 @(& $done 'inventory' @{ item = 'ZG-3249' } '{"count":312}' $false)) $(& $trace H2 @(& $done 'step' @{ n = 7 } '{"code":5109,"n":7}' $false)) $(& $trace H3 $puts) $(& $trace H4 @(& $done 'memo' @{} 'Lena in February of this year and Arjun in May of this year.' $false))" 'True True True True'
+    Check 'memo prefix without the H4 answer' "$(& $trace H4 @(& $done 'memo' @{} 'Planning memo, week 14. The quarterly review moves from Thursday to Friday because the main room is being repainted.' $false))" 'False'
+    Check 'a refused put that was not tried, a step in another order' "$(& $trace H3 $puts[0, 1, 2]) $(& $trace H2 @(& $done 'step' @{ n = 7 } '{"code":3250,"n":7}' $false) $false)" 'False False'
     $script:Arm = 'G'
     Check 'G without run_code: N1 needs none, T1 does' "$(& $trace N1 @()) $(& $trace T1 @())" 'True False'
 
