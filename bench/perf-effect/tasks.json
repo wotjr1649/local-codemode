@@ -146,84 +146,84 @@
     },
     {
       "id": "H1",
-      "prompt": "How many units of item RT-5829 are in stock? Find out from the registered MCP servers and reply with only the number.",
-      "answer": "389",
+      "prompt": "Item ZG-3249: how many units are in stock? Check the registered MCP servers and reply with only the number.",
+      "answer": "312",
       "class": "one-call",
       "trace": [
         {
           "server": "s8",
           "tool": "inventory",
           "arguments": {
-            "item": "RT-5829"
+            "item": "ZG-3249"
           },
-          "resultContains": "389"
+          "resultContains": "312"
         }
       ]
     },
     {
       "id": "H2",
-      "prompt": "Use the MCP server s8. With its tool step, apply step 2, then step 5, then step 9, and reply with only the code that step 9 returns.",
-      "answer": "2588",
+      "prompt": "Use the MCP server s8. With its tool step, apply step 1, then step 3, then step 7, and reply with only the code that step 7 returns.",
+      "answer": "5109",
       "class": "several-call",
       "trace": [
         {
           "server": "s8",
           "tool": "step",
-          "resultContains": "2588"
+          "resultContains": "5109"
         }
       ]
     },
     {
       "id": "H3",
-      "prompt": "Use the MCP server s8. With its tool put, store each of these entries, one call per entry: moth 7, newt 38, crab 21, toad 5. Reply with only the sum of the receipts of the entries that were stored.",
-      "answer": "19767",
+      "prompt": "Use the MCP server s8. With its tool put, store each of these entries, one call per entry: boar 4, mule 17, hawk 24, gull 95. Reply with only the sum of the receipts of the entries that were stored.",
+      "answer": "19981",
       "class": "several-call",
       "trace": [
         {
           "server": "s8",
           "tool": "put",
           "arguments": {
-            "key": "moth",
-            "value": 7
+            "key": "boar",
+            "value": 4
           }
         },
         {
           "server": "s8",
           "tool": "put",
           "arguments": {
-            "key": "newt",
-            "value": 38
+            "key": "mule",
+            "value": 17
+          }
+        },
+        {
+          "server": "s8",
+          "tool": "put",
+          "arguments": {
+            "key": "hawk",
+            "value": 24
+          }
+        },
+        {
+          "server": "s8",
+          "tool": "put",
+          "arguments": {
+            "key": "gull",
+            "value": 95
           },
           "isError": true
-        },
-        {
-          "server": "s8",
-          "tool": "put",
-          "arguments": {
-            "key": "crab",
-            "value": 21
-          }
-        },
-        {
-          "server": "s8",
-          "tool": "put",
-          "arguments": {
-            "key": "toad",
-            "value": 5
-          }
         }
       ]
     },
     {
       "id": "H4",
-      "prompt": "Use the MCP server s8. Going by the memo that its tool memo returns, who will chair the session? Reply with only the first name.",
-      "answer": "Lena",
+      "prompt": "Use the MCP server s8. Going by the memo that its tool memo returns, in which month of this year did Arjun join the team? Reply with only the month.",
+      "answer": "May",
       "class": "one-call",
       "trace": [
         {
           "server": "s8",
           "tool": "memo",
-          "resultContains": "Lena"
+          "resultContains": "May"
         }
       ]
     },
