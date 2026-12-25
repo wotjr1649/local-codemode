@@ -1,6 +1,8 @@
-# Release workflow (decision D-18, docs/changes/archive/release-pipeline; the runner checks are those of p5-distribution S10). Manual only.
-# One run builds the candidate twice in parallel, compares the bytes and waits. The owner tests the candidate artifact and
-# approves the `release` environment; the publish job then attests and publishes the same files. A branch run ends before it.
+# Release workflow (decisions D-18, docs/changes/archive/release-pipeline, and D-31, marketplace-listing; the runner checks are
+# those of p5-distribution S10). Manual only.
+# One run builds the candidate twice in parallel and compares the bytes. It waits only when the release.json of its commit pins
+# them (so a release takes two runs, D-31): the owner tests the candidate artifact and approves the `release` environment, and
+# the publish job attests and publishes the same files. A branch run and an unpinned run end before it.
 # Prerequisites (owner): immutable releases are enabled, and the `release` environment has a required reviewer.
 name: release
 
@@ -249,6 +251,7 @@ jobs:
       actions: read
     outputs:
       sums: ${{ steps.compare.outputs.sums }}
+      pinned: ${{ steps.pin.outputs.pinned }}
     steps:
       # GitHub creates a missing environment without any protection, and the publish job would then run unattended.
       - name: Check the publish gate
@@ -281,10 +284,27 @@ jobs:
           { echo 'sums<<END'; cat candidate/SHA256SUMS; echo 'END'; } >> "$GITHUB_OUTPUT"
           { echo "Candidate v$VERSION, commit $GITHUB_SHA"; echo '```'; cat candidate/SHA256SUMS; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
+      # D-31: the tag will name this commit, so its release.json must pin these very bytes. Whatever goes wrong, a failed read
+      # included, is "false", and the publish job then does not run. The second test refuses a BOM and a repeated key, which jq
+      # drops and the installer rejects.
+      - name: Check that release.json pins the candidate
+        id: pin
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api -H 'Accept: application/vnd.github.raw+json' "repos/$GITHUB_REPOSITORY/contents/plugins/local-codemode/release.json?ref=$GITHUB_SHA" > release.json || : > release.json
+          pinned=false answer=no
+          if jq -es --arg v "$VERSION" --arg base "https://github.com/$GITHUB_REPOSITORY/releases/download/v$VERSION/" --rawfile sums candidate/SHA256SUMS '
+            ($sums | split("\n") | map(select(. != "") | split(" *") | {key: .[1], value: {url: ($base + .[1]), sha256: .[0]}}) | from_entries) as $assets
+            | ($assets | length) == 3 and . == [{version: $v, assets: $assets}]' release.json > /dev/null &&
+            [ "$(jq -c . release.json)" = "$(tr -d ' \t\r\n' < release.json)" ]; then pinned=true answer=yes; fi
+          echo "pinned=$pinned" >> "$GITHUB_OUTPUT"
+          echo "release.json pins this candidate: $answer" >> "$GITHUB_STEP_SUMMARY"
+
   # Waits for the owner's approval of the environment. No checkout and no build here: only the tested files.
   publish:
     needs: candidate
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && needs.candidate.outputs.pinned == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment: release
