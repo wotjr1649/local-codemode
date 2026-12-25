@@ -292,7 +292,7 @@ vector that carries the version, only the version string differs from the approv
 `session/` sets. The table below holds the new hashes.
 
 Approved by the owner on 2026-12-25 (UI), fewer-retries: the new hashes
-in the table below of three vectors (`docs/changes/fewer-retries`, spec S1 to S3). All three carry the new `run_code`
+in the table below of three vectors (`docs/changes/archive/fewer-retries`, spec S1 to S3). All three carry the new `run_code`
 description. In `g-discovery` the empty query of core step 19 is now a page and the refused searches of steps 21, 23,
 25 and 27 carry the message. In `g-no-servers` the search with no server carries the hint.
 
