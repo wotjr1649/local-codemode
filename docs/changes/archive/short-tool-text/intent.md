@@ -30,14 +30,14 @@ The owner asked on 2026-12-24 that a model use the Gateway by itself, without th
 
 ## Affected users and systems
 
-Mode G sessions in both Hosts: `crates/codemode-gateway` (`src/tools.rs`, `src/ts.rs`, `src/run.rs`, `src/server.rs`, `src/guard.rs`), the Codex plugin manifest `plugins/local-codemode/.codex-plugin/plugin.json`, their tests and golden vectors, [gateway](../../specs/gateway.md) §1, §3, §10.4, §10.6, §10.8, §11.4, §11.6, §11.7 and §11.9, [conformance](../../specs/conformance.md) N10-05, [workspace](../../specs/workspace.md) §1, [decisions](../../specs/decisions.md), README.md and README.ko.md. Mode H, the core, the Worker, the IPC, the reserved in-code route names and Claude Code's `.mcp.json` do not change; other plugins and MCP servers registered with a Host are not involved.
+Mode G sessions in both Hosts: `crates/codemode-gateway` (`src/tools.rs`, `src/ts.rs`, `src/run.rs`, `src/server.rs`, `src/guard.rs`), the Codex plugin manifest `plugins/local-codemode/.codex-plugin/plugin.json`, their tests and golden vectors, [gateway](../../../specs/gateway.md) §1, §3, §10.4, §10.6, §10.8, §11.4, §11.6, §11.7 and §11.9, [conformance](../../../specs/conformance.md) N10-05, [workspace](../../../specs/workspace.md) §1, [decisions](../../../specs/decisions.md), README.md and README.ko.md. Mode H, the core, the Worker, the IPC, the reserved in-code route names and Claude Code's `.mcp.json` do not change; other plugins and MCP servers registered with a Host are not involved.
 
 ## Constraints
 
 - Fixed product text only: nothing from a server, repository or tool output goes into a description, instruction or message, and nothing grants or widens a permission (AGENTS.md Boundaries; D-24 (1)).
 - A tool's reply reaches the script unchanged (gateway §11.5); the Host/in-code parity of discovery results stays (gateway §11.6).
 - No new setting or option; the product changes no Host setting; no hook adds text.
-- This change touches no core or Worker source and not the root `Cargo.lock`; the judgement on the owner-run steps ([D-20](../../specs/decisions.md#d-20), [D-23](../../specs/decisions.md#d-23)) for the version is the release change's.
+- This change touches no core or Worker source and not the root `Cargo.lock`; the judgement on the owner-run steps ([D-20](../../../specs/decisions.md#d-20), [D-23](../../../specs/decisions.md#d-23)) for the version is the release change's.
 - No word of the benchmark tasks in any new text (fewer-requests S3).
 - The first line of the instructions stays one line of at most 250 characters (Codex shows no more of a deferred server), names `run_code`, `tools.search`, `tools.describe` and `tools.call`, and invites no use that needs no registered server.
 - Documents only until approved. Nothing is built or run now; the Codex main measurement on this PC stays undisturbed and unseen.

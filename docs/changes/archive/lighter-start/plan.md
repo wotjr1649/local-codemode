@@ -27,7 +27,7 @@ Base `origin/main` at `f47a8ba`, branch `feat/lighter-start`, in a separate loca
 ## Inputs and conditions
 
 - The Codex main measurement has ended and `tether --list` shows none of its processes.
-- A non-elevated pwsh 7 at the worktree root; the PC's support rechecked with C-08 ([native-gate §2](../../specs/native-gate.md#2-support-and-refusal)); no `cleanup-uncertain` lock in either root.
+- A non-elevated pwsh 7 at the worktree root; the PC's support rechecked with C-08 ([native-gate §2](../../../specs/native-gate.md#2-support-and-refusal)); no `cleanup-uncertain` lock in either root.
 - The v0.5.0 published `codemode.exe` and `codemode-worker.exe` with their `SHA256SUMS` (the copies kept for perf-effect-proof; never the real install or state).
 - Two throwaway roots under `.local\lighter-start\`: `B` (v0.5.0) and `C` (the candidate), each with `bin\codemode.exe`, `bin\codemode-worker.exe` and the synthetic `mock-broker.json` of C-17 (only `mock/echo`); paths without spaces.
 - Manifests (conformance §4, version 2) with each root's two image hashes and the receivers and caps of the v0.5.0 release run, statically reviewed; the echo fixture's SHA-256 recorded (run-code §6).
