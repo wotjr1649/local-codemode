@@ -7,27 +7,29 @@
 > **Status:** early development, checked on one development PC ([latest release](https://github.com/wotjr1649/local-codemode/releases/latest)) | Windows 11 24H2 or later, x64
 
 ## Why
-With MCP, the protocol that connects these assistants to outside tools, a tool call usually takes its own model step and its whole result goes into the conversation. With local-codemode the model can write one JavaScript script that calls the tools, filters the results and returns only the answer.
+With MCP, the protocol that connects these assistants to outside tools, every tool result goes into the conversation in full. With local-codemode the model can write one JavaScript script that makes the calls, filters the results and returns only what the task needs.
 
 | Today | With local-codemode |
 |---|---|
-| The model calls a tool sixteen times to read sixteen pages | The model writes one script |
-| All sixteen pages enter the conversation | Only the script's final value enters |
+| The model makes sixteen tool calls to read sixteen pages | The model writes one script |
+| All sixteen pages enter the conversation | Only the script's result enters |
 | The model adds up the numbers | The script adds up the numbers |
 
 ## Results
-The goal is to use fewer tokens (the units a model reads and writes) than direct MCP calls. With v0.5.0 the sixteen-call task used fewer in each app; smaller tasks were mixed, and one-call tasks took longer to answer.
+The goal is to use fewer tokens (the units a model reads and writes) than direct MCP calls. So far the results are mixed, and savings are not promised.
 
-| Tokens, direct calls = 1.00 | Claude Code | Codex, its code mode off |
+| Tokens, direct calls = 1.00 | Claude Code, own code mode off | Codex, own code mode off |
 |---|---|---|
 | One tool call | 0.94 (0.90 to 0.98) | 1.16 (1.04 to 1.29) |
 | Four tool calls | 1.15 (1.05 to 1.26) | 0.99 (0.94 to 1.05) |
 | Sixteen tool calls | 0.94 (0.90 to 0.97) | 0.25 (0.23 to 0.27) |
 
-Lower is better, and parentheses hold the 95% interval. Measured on 2026-12-24 on one PC with synthetic servers, each app on its own (180 and 480 runs). Codex's default setup was not measured, and savings are not promised: see [all results and conditions](docs/guide/run-code.md#token-use-with-a-model).
+Lower is better, and parentheses hold the 95% interval. The one-call task also took 1.68 times as long to answer (1.49 to 1.90) in Claude Code and 1.45 times (1.29 to 1.64) in Codex.
+
+Measured on 2026-12-24 with v0.5.0 on one PC with synthetic servers, each app on its own: Claude Code 2.1.358 with claude-opus-5-6 at medium effort (180 runs), Codex 0.180.0 with gpt-6.1-sol at high effort (480 runs). Codex's default setup was not measured, and a normal session has more context, so its ratios will differ. See [all results, verdicts and limits](docs/guide/run-code.md#token-use-with-a-model).
 
 ## Install
-Needs Windows 11 24H2 (build 26100) or later on x64, Claude Code or Codex, and access to github.com. Add the plugin to the app you use, then start a new session: the plugin downloads the program and checks its hashes.
+Needs Windows 11 24H2 (build 26100) or later on x64, Claude Code or Codex, and access to github.com and its release downloads. Add the plugin to the app you use, start a new session and send a first message: the plugin downloads the program and checks its hashes.
 
 ```sh
 # Claude Code
@@ -39,7 +41,7 @@ codex plugin marketplace add wotjr1649/local-codemode
 codex plugin add local-codemode@local-codemode
 ```
 
-Codex first asks you to review and trust the plugin's startup hook (a command it runs at session start). If the server did not start on the first try, wait for the download to finish and reconnect or start another session, then check the version in PowerShell:
+In Codex, review and trust the plugin's startup hook in `/hooks` first; without it nothing is downloaded. If the server did not start on the first try, wait for the download to finish and reconnect or start another session, then check the version in PowerShell:
 
 ```powershell
 $bin = "$env:LOCALAPPDATA\local-codemode\bin"
@@ -66,7 +68,7 @@ local-codemode reaches only the MCP servers you register yourself. The install c
 }
 ```
 
-Restart the session and paste this request. `run_code` is the tool local-codemode adds.
+Do not also register the same server in the app itself, because those calls skip local-codemode and its `allow` list. Codex runs `run_code` inside its own code mode unless you [turn that off](docs/guide/operations.md#troubleshooting). Then restart the session and paste this request; `run_code` is the tool local-codemode adds.
 
 ```text
 Use run_code to search Microsoft Learn for "Windows AppContainer". Return only the titles and URLs of the first three results.
@@ -87,7 +89,7 @@ flowchart LR
   A["The model writes a script"] --> B["An isolated process runs it"]
   B --> C["The local gateway checks the server is registered"]
   C --> D["Your MCP server answers"]
-  D --> E["Only the final value goes back"]
+  D --> E["The script's result goes back"]
 ```
 
 A script looks like this (the server and tool names are examples):
@@ -104,7 +106,7 @@ The script has no file, network or process access of its own; its only way out i
 ## Limits
 - **Registering a server grants its tools.** Without an `allow` list, scripts can call every tool it offers, including ones that write files or run commands, and a locally started server runs outside the isolation as your user.
 - **Scripts running at the same time can share a process.** Windows does not isolate them from each other, so use a separate session for work that must not mix.
-- **Codex calls `run_code` from inside its own code mode by default.** The script stays isolated, but the code around it does not; see [how to turn that off](docs/guide/operations.md#troubleshooting).
+- **Only code given to `run_code` is isolated.** Codex's own code mode, on by default, runs the code around it outside this isolation.
 - **Isolation has been checked on one development PC only.** Requests that Windows services make on the script's behalf remain a [known risk](docs/guide/operations.md#network-isolation-checks).
 
 ## Documentation
