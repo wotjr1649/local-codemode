@@ -22,7 +22,7 @@
   `code_mode_only`, which wins over the feature flags `code_mode`, `code_mode_only` and `code_mode_host`. So `run_code`
   in a default Codex session is nested in `exec`, and the JavaScript around it runs in Codex's code-mode host process
   (`codex-code-mode-host`), outside the Worker. A catalog file set with `model_catalog_json` whose models all have
-  `tool_mode` `direct` turns it off; that file is static and Codex does not document `tool_mode`. The README tells users
+  `tool_mode` `direct` turns it off; that file is static and Codex does not document `tool_mode`. The [operations guide](../guide/operations.md#troubleshooting) tells users
   this and the steps; the product changes no Host setting.
 - H creates no Worker, so Worker isolation ([native-gate](native-gate.md)) does not apply.
 
@@ -1219,7 +1219,7 @@ default 120 (T below); the Gateway and the core each refuse anything else.
 
 **Run lock.** [native-gate §6](native-gate.md#6-creation-and-supervision) owns the relay core's run lock, its process
 record and the judgement, and [native-gate §9](native-gate.md#9-implementation-and-preservation) the owner recovery, which
-both READMEs repeat. In short: there is one lock per Worker, and no new run starts while a process of an ended core's run
+both operations guides repeat. In short: there is one lock per Worker, and no new run starts while a process of an ended core's run
 may live. The relay core writes no main lock and no close lock. A shared Worker's end is checked after its runs have
 their results, so a run says `cleanup: deferred`; an end that is not `verified` keeps the lock and is counted (§11.11).
 

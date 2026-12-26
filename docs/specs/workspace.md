@@ -121,7 +121,7 @@ The advisory check on the Gateway lock is in [C-23](conformance.md#c-23).
 
 MXC non-routing needs a project-local .cargo/config.toml. Review the build inputs and check the enforcement/propagation of an empty MXC_TELEMETRY_COMPONENT_PATH and the Release artifacts. Do not treat unset and empty as the same. Do not ignore the settings or change global Cargo settings.
 
-The pre-commit privacy check is [scripts/privacy-check.ps1](../../scripts/privacy-check.ps1), called by the pre-commit hook ([README](../../README.md)). Do not bypass it (`--no-verify`).
+The pre-commit privacy check is [scripts/privacy-check.ps1](../../scripts/privacy-check.ps1), called by the pre-commit hook ([development guide](../guide/development.md#pre-commit-check)). Do not bypass it (`--no-verify`).
 
 - The default target is the index (the content to be committed). It looks for this PC's user SID, account path and host name, and for real-format domain SIDs and personal webmail addresses. The `os-build` kind below also scans the tracked working tree. The comparison values are read on this PC at run time and are not stored in the repository.
 - Account paths are searched in three forms (`Users\<name>`, `Users/<name>`, `Users\\<name>`) without the trailing separator, on word boundaries. A match followed by a separator, quote, space or line end is caught; a prefix of a longer name is not. The compared names are the login name and the last folder name of `USERPROFILE` (one if they are equal). The test replaces `USERPROFILE` with a synthetic path to exercise the second-name branch (no new argument or option).

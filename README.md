@@ -1,244 +1,117 @@
 # local-codemode
 
+**Let Claude Code and Codex combine your MCP tools in one short script and get back only the result they need.**
+
 [English](README.md) | [한국어](README.ko.md)
 
-A local Code Mode Gateway developed in Rust. In Claude Code and Codex it explores existing MCP tools, combines them with restricted JS code the model writes, and returns only the needed results. Generated code runs only in a fresh JavaScript runtime inside an isolated Worker process; on Windows the Worker is isolated with MXC Native PSEC, and a run is refused when a required capability or a required observation cannot be verified.
+> **Status:** early development, checked on one development PC ([latest release](https://github.com/wotjr1649/local-codemode/releases/latest)) | Windows 11 24H2 or later, x64
 
-## Current status
+## Why
+With MCP, the protocol that connects these assistants to outside tools, a tool call usually takes its own model step and its whole result goes into the conversation. With local-codemode the model can write one JavaScript script that calls the tools, filters the results and returns only the answer.
 
-- Closed changes: native-gate (Windows Native gate), run-code-slice (P0 `run-code`), run-code-fixes (defect fixes and gate row recollection), maint-2026-12 (dependency updates and regate automation), m2-synthetic-gateway (the first M2 change: the stdio MCP Gateway `codemode-gateway.exe` in its own Cargo workspace, a fixed synthetic MCP server, mode G discovery tools and mode H Broker-direct tools), m2-run-code (the second M2 change: in mode G, `run_code` relays only the reviewed fixed fixtures through `codemode.exe relay` into a fresh gate-verified Worker, which reaches the allowed synthetic tools through the Gateway's Broker decision; internal IPC version 2, in-code discovery (`tools.search`, `tools.describe`), TS declarations in `get_tool_definition` results and explicit content blocks (`tools.result`)), m2-followups (M2 follow-ups: run-ID check, relay result validation, pre-Worker run-lock release, explicit child handle list and supervised regate and fixture commands), m2-resource-checks (resource use and evidence quality), m3-authorization (the M3 server registration and authorization change: an explicit settings version 2 with exact synthetic grants, a settings-origin proof for both versions (since removed by the installed-start redesign), a separate local grant for the fixed `run_code` entry and synthetic evidence rows for N-10; it authorizes nothing real) and its six test-only evidence amendments m3-pressure-observation, m3-pipe-closure, m3-b4-order, m3-closed-order, m3-p6-teardown and m3-peer-death; gateway-run-loop (Gateway run loop maintenance: the preparation-deadline live-lock fix, stop and panic counts, and the B-4 holds marked as ignored tests); m4-learn-readonly (the first M4 change: the fixed read-only Microsoft Learn connection, proved against an in-memory fake only); m4-learn-hardening (stricter Learn reply parsing, a stronger TLS configuration test and the held-flush test fix); m4-learn-first-contact (the Learn live driver and the tools/list vector fix; its one authorized run was refused at start before any request); m4-learn-live-root (the live driver root moved to the private fixture directory with a zero-network start check; its one authorized metadata-only contact passed); p1-installed-start (D-17 P1: the Gateway starts from an install directory with settings version 3 and no account proofs); p2-core-install (D-17 P2: the core and sandbox on the install layout, the gate table removed, the deny list computed per run, liveness-based run locks and conformance verdicts from MXC's documented semantics); p3-generated-code (D-17 P3: `run_code` runs model-generated code in the Worker, the fixture list and the `run-fixed` grant removed, and the failure cause shown to the model); p4-server-registry (D-17 P4: stdio and http servers registered in user settings, globally or per repository path, with registration as the grant; failing servers left out; settings versions 1 and 2, `--profile` and the compiled Learn catalog removed); p4b-session-http (D-17 P4b: HTTP servers that need a Streamable HTTP session, with in-flight stream resume, a 40 s request deadline and a 20 s `run_code` execution); p5-distribution (D-17 P5: `codemode-gateway setup`, `doctor` and `version`, `scripts/install.ps1`, the Host plugin and marketplace file, the Host taken from the first client identity, the OS precheck with the run-time probe deciding, the static CRT, and the immutable GitHub release v0.1.1 with build and release attestations, release conformance on its bytes and a Host smoke in Claude Code and Codex); server-scale (no cap on registered servers: at most 8 live links with idle eviction, and an in-memory tool catalog that searches and H lists read); h-first-list (the session's first H tool list collects every server, each step with its own budget); conformance-mdns-interfaces (the release check's mDNS receivers join every interface over IPv4 and IPv6, and an interface they cannot join is BLOCKED); release-0.2.0 (the immutable GitHub release v0.2.0 with release conformance on its bytes and a reduced Host smoke in Claude Code and Codex); install-layout (`codemode install`, `update` and `uninstall`, a directory per version with a pointer, the state in `~\.local-codemode`, and the immutable GitHub release v0.3.0 with release conformance on its bytes, a Host smoke in Claude Code, and connection and tool listing in Codex); release-pipeline (a release is one candidate run, whose tested files are published after the owner's approval); reliability-0.3.1 (an unanswered server address skipped fast, a faster scan before a run, the remote sign-in groups allowed, code-less local TCP timeouts judged by the harness, a plugin entry that waits for a first install, and the immutable GitHub release v0.3.1 with release conformance on its bytes, a Host smoke in Claude Code, and connection and tool listing in Codex); long-parallel-runs (`await` and `tools.wait`, runs of up to 3600 s, up to 64 scripts at once in shared Workers, parallel calls, a run lock that the next start removes once an ended run's processes are gone, three isolation fixes, and the immutable GitHub release v0.4.0 with release conformance on its bytes and a Host smoke in Claude Code and, through app-server without a model turn, in Codex); server-instructions with codex-nesting-notice (in mode G the Gateway sends MCP server instructions that name the registered servers and hold no text from a server, the README and `doctor` tell how Codex nests `run_code` in its `exec`, and the immutable GitHub release v0.4.1 with release conformance on its bytes, the owner-run steps reused from v0.4.0, and a Host smoke in Claude Code and, through app-server without a model turn, in Codex); removable-drives with fewer-requests (removable drives are treated like fixed ones, the mode G instructions and tool descriptions say that `run_code` alone is enough, tool search also matches the server ID and matches each word of a query on its own, Claude Code's plugin entry names the System32 `cmd.exe`, and the immutable GitHub release v0.5.0 with release conformance on its bytes, the owner-run steps run on them, and a Host smoke in Claude Code and, through app-server without a model turn, in Codex); short-tool-text with lighter-start (mode G lists `run_code` alone, in the first request of both Hosts, a run with no problem shows the model its value only and details come only in the result that needs them, long numbers are read exactly, the core checks less below System32 before it starts a Worker, and the immutable GitHub release v0.6.0 with release conformance on its bytes, the owner-run steps run on them, and a Host smoke in Claude Code and, through app-server without a model turn, in Codex); and fewer-retries (the `run_code` description says that there is no top-level `return` and how `tools.search` answers, an empty query lists every tool, a refused search says how to call it and a search that finds nothing says what to try, the USB stick test runs only when a drive input changed, and the immutable GitHub release v0.6.1 with release conformance on its bytes, the owner-run steps reused from v0.6.0, and a Host smoke in Claude Code and, through app-server without a model turn, in Codex).
-- What exists: a 4-crate core on Rust 1.100.1 (protocol, sandbox, worker, cli), an rquickjs-based Worker JS runtime, Mock Broker authorization for `codemode run-code`, run-time capability acceptance, doctor and conformance, and the Gateway workspace.
-- What does not exist: a listing in any other marketplace than this repository's own marketplace file; authentication beyond the header and environment values the user registers, and, until the owner's live checks, any proof against a real session server (the session Streamable HTTP of D-17 phase P4b is proved only against an in-memory fake). Since phase P4 the Gateway uses the MCP servers the user registers in its settings file, stdio and HTTP, in modes G and H. Automated tests use only synthetic servers and an in-memory HTTP fake; the one owner-authorized live contact of Microsoft Learn (one `server/discover` and the `tools/list` of the same request) passed before P4. Release conformance ran on one development PC, and the WinHTTP PAC route was not run (see [Network isolation checks](#network-isolation-checks)).
-- Capabilities that cannot be observed on every run are credited from the full conformance run on the release bytes, not from a stored per-PC record, and a run is refused (fail-closed) when a per-run observation fails. Checks and limits follow the local evidence record of each change (git-excluded `artifacts/<id>/verification.md`).
-
-## Install, update and uninstall
-
-The installation commands below install from the published releases of this repository, which are immutable GitHub releases whose payloads carry build attestations. They are the commands of v0.3.0 and later; v0.1.1 and v0.2.0 shipped an `install.ps1` script instead (see their release pages).
-
-- Requirements: Windows 11 24H2 or later on x64 (build 26100 or later). That is only a precheck; the run-time probe decides (MXC PSEC and deny-path support, the per-run observations, the tested drive kinds). A refusal prints a fixed reason, and when the cause may only be a missing cumulative update it adds "install the latest Windows cumulative update, then run setup again". Native evidence exists for the development PC's build only. From v0.5.0 on, fixed and removable letter drives are treated the same; a letter drive of any other kind (network, optical, RAM disk, unknown) refuses a run. Limits of removable drives: exFAT and FAT32 volumes are admitted, and were tested as fixed volumes on virtual disks, not on a removable stick; a medium swapped under the same letter while a Worker is alive (for example in a card reader) is not noticed; an empty card reader may be reported as a removable drive, and a start may then work or fail closed (not tested). An unreadable or locked drive can make a start fail closed; repair, unlock or detach it. A BitLocker-encrypted fixed drive works while it is unlocked; a locked drive is not supported. A Windows session signed in over RDP or SSH, or an account in the Remote Desktop Users group, is not a reason to refuse a run; RDP and SSH sign-in are implemented and have not been tested with a fresh sign-in. Other local accounts are outside the threat model: no check relies on another account's rights.
-- Layout: the install root is the Windows Known Folder LocalAppData plus `local-codemode`, normally `%LOCALAPPDATA%\local-codemode` (no option changes it, and install refuses when `LOCALAPPDATA` differs from the Known Folder). `bin\<version>\` holds `codemode-gateway.exe`, `codemode.exe` and `codemode-worker.exe` of one release, and `bin\current` names the version a new session starts, so a running session keeps its own executables while a newer version is installed beside it. The root also holds `install.lock` (and `staging\` while an install runs). The state (`settings.json`, `records`, `runs`) is in `~\.local-codemode` (the Known Folder Profile, never read from an environment variable), outside the install root. A release has exactly four assets: the three executables and `SHA256SUMS`. Nothing edits `PATH`.
-
-- First install: download `codemode.exe` from the release page (https://github.com/wotjr1649/local-codemode/releases), check it with `gh attestation verify`, then run it from its folder (pwsh or Windows PowerShell 5.1). `--version vX.Y.Z` selects a release instead of the latest; `--no-provenance` skips the `gh` check of the downloaded executables. The plugin hook (below) does the same without a manual step.
-
-```powershell
-gh attestation verify .\codemode.exe --repo wotjr1649/local-codemode --signer-workflow wotjr1649/local-codemode/.github/workflows/release.yml
-.\codemode.exe install
-```
-
-- Update takes the latest release (`install --version vX.Y.Z` selects one). No Host session has to be closed: the new version is installed beside the running one, and sessions that start afterwards use it. Run it with the installed `codemode.exe` of the current version:
-
-```powershell
-$bin = "$env:LOCALAPPDATA\local-codemode\bin"
-& "$bin\$((Get-Content -Raw "$bin\current").Trim())\codemode.exe" update
-```
-
-- Uninstall removes the pointer and every version directory and keeps the settings, records and run directories in `~\.local-codemode`. `--purge` also deletes that folder and the install root: it prints both paths and asks for confirmation unless `--yes` is given. It exits 4 and deletes nothing while a Host session still runs one of the versions: close the Host sessions first. Remove the Host plugin first, or its hook installs the binaries again at the next session start. The uninstaller renames its own file to `codemode-uninstall-<number>.exe` in the install root; delete that file after the process exits (the next install also removes it).
-
-```powershell
-$bin = "$env:LOCALAPPDATA\local-codemode\bin"
-& "$bin\$((Get-Content -Raw "$bin\current").Trim())\codemode.exe" uninstall
-```
-
-Append `--purge` (and `--yes`) to delete the state and the install root as well.
-
-- Upgrading to v0.6.3 (v0.6.2 was not published; its changes are here): `tools.search` with words that no tool holds all of now returns the tools that hold the most of them, marked as such, when no server is missing and at most 20 tie. `console.log` (also `info`, `warn`, `error` and `debug`) now works in a `run_code` script, and its text comes before the result of a run that completes. The `run_code` description now asks, once the tools are known, for all calls in one run. Mode H is unchanged. Update the plugin in every Host and restart the Host sessions.
-- Upgrading to v0.6.1: the `run_code` description now says that there is no top-level `return` and how to call `tools.search`. `tools.search('')` lists every tool instead of refusing, a refused search says how to call it, and a search with words that finds nothing, while no server is missing from it, says what to try. Mode H is unchanged. Update the plugin in every Host and restart the Host sessions.
-- Upgrading to v0.6.0: in mode G the Gateway lists `run_code` alone. `search_tools` and `get_tool_definition` are no longer MCP tools there (calling them gives the unknown-tool error): a script uses `tools.search` and `tools.describe` inside `run_code`. Mode H is unchanged. Many 16 and 17 digit numbers were read one unit off in the last place (also in v0.5.0); they are now read exactly. The first run is lighter, because the core checks less below System32 before it starts a Worker: in 30 paired rounds on one PC, without a model, the first run's median CPU time went from 1203 to 219 ms and its wall time from 715 to 205 ms (the one-codegen-unit build is part of that difference). Update the plugin in every Host and restart the Host sessions.
-- Upgrading to v0.4.0: `tools.call`, `tools.search` and `tools.describe` now return Promises, so a script that uses a result without `await` fails. Update the plugin in every Host and restart the Host sessions: a running session keeps its old Gateway and old timeouts. Add `"parallel"` to a server entry only after every Host uses v0.4.0, because an older Gateway refuses the unknown member.
-- Moving from v0.2.0 (one time): v0.3.0 does not move a v0.2.0 install. While `%LOCALAPPDATA%\local-codemode` holds any v0.2.0 member (`install.ps1`, `install.ps1.old`, `install.ps1.new`, `expected-version`, `bin.old`, `records`, `runs`, `settings.json`, or an executable directly in `bin`), `install` and `update` exit 3 and change nothing. First close every Host session; copy `%LOCALAPPDATA%\local-codemode\settings.json` to `~\.local-codemode\settings.json` (create the folder); run the v0.2.0 script, `pwsh -NoProfile -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\local-codemode\install.ps1" -Action Uninstall -Purge`, which deletes the whole old root; then install as above. Update the plugin in every Host: a Host that still holds the v0.2.0 plugin runs its old hook, which can replace the versioned layout with flat v0.2.0 files when no newer process runs.
-
-- What the installer does: under `install.lock` it checks that `LOCALAPPDATA` equals the Known Folder and that the root holds no v0.2.0 member, takes the three hashes from the `SHA256SUMS` of the chosen release (or from the plugin's `release.json` with `--release-json`), downloads the three executables into `<root>\staging\<version>\bin` and checks every file against the hashes; with `gh` on the path it also runs `gh attestation verify` for each executable (a failure, including a `gh` that is too old or not logged in, ends with exit 5: run `gh auth login`, or pass `--no-provenance`; with `--release-json` the pinned hashes are the anchor and `gh` is not run); without `gh` it says that provenance was not verified and continues on the hashes. It runs the staged core's `doctor --json` before placing anything, renames the staged directory to `bin\<version>`, runs `codemode-gateway setup` (also when that version is already placed; it never overwrites settings) and then writes `bin\current`; a failure before that point removes what the run staged and keeps the previous version current. Afterwards it removes what no process uses: version directories other than the current one, `staging` items older than an hour and old uninstaller copies; a version directory that a running Gateway, relay or `run-code` holds stays, and a removal that fails is listed and never changes the exit code. Its only network program is Windows' own `%SystemRoot%\System32\curl.exe` (no config file, https only, no automatic redirect, a 64 MiB cap), and its only requests are the latest-release API URL and the asset URLs of that release on github.com, with the client name `local-codemode-installer`; it follows at most 5 redirects itself, each only to an https URL on a listed GitHub asset host (the hosts are recorded in the program; for v0.1.1 and v0.2.0 the asset URLs redirected to `release-assets.githubusercontent.com`, one of the listed hosts); `gh` makes its own. It never follows or deletes a link or an unknown member of the root, and an install or update never deletes or overwrites a settings file. Exit codes: 0 ok, 1 error, 2 usage, 3 OS, core or environment refused, 4 busy (another install or uninstall runs, or an uninstall found a version in use: close the Host sessions), 5 verification failed. If a child process of the installer cannot be confirmed to have exited, the installer stops without changing anything further (`child_not_reaped`, exit 3) and leaves the file `child-not-reaped` in the root (the installer creates it before it starts such a child and deletes it only once the child is confirmed gone, so a run that was killed in between leaves it too); every later run stops on it until you close the Host sessions or restart Windows and delete that file yourself (the installer never deletes it otherwise, `--purge` refuses too, and the plugin hook never writes it).
-- Trust: running a downloaded `codemode.exe` trusts the release host. Check it first with `gh attestation verify .\codemode.exe --repo wotjr1649/local-codemode --signer-workflow wotjr1649/local-codemode/.github/workflows/release.yml`; the installer then verifies the three executables it downloads by hash and, with `gh`, by attestation.
-- Commands of the Gateway executable: `serve [--host claude-code|codex]` (what a Host starts), `doctor [--host claude-code|codex]`, `setup` and `version`. `version` prints `X.Y.Z`. `setup` checks that `codemode.exe` and `codemode-worker.exe` sit beside it as regular files (exit 1 otherwise), asks the core for the OS check (exit 3 with a closed reason such as `os_too_old`, `arch_not_x64`, `os_unreadable`, `missing_capability` or `core_not_runnable`), reads an existing settings file without changing it (exit 2 when it is invalid) or creates `{"version":3,"mode":"G","record":true}` when there is none, and prints `{"setup":"ok","settings":"written"|"kept","version":"X.Y.Z"}`. It is repeatable, makes no network connection and edits no Host setting.
-- `doctor` prints one JSON object with the members listed in the gateway specification, among them `version`, `expected_version` (the version `bin\current` names, or `null`), `core`, `worker` (the leaf checks of `codemode.exe` and `codemode-worker.exe`) and `os` (`{"precheck":...,"probe":...,"hint":...}`, `probe` `"unavailable"` when the core cannot be run). It makes no network connection and starts no registered server; it starts one bounded child, the core's own `doctor --json` (30 s, output capped at 64 KiB).
-
-## Host plugin
-
-One plugin folder, `plugins/local-codemode`, and one marketplace file, `.claude-plugin/marketplace.json` (marketplace and plugin are both named `local-codemode`), serve both Hosts. Claude Code takes the MCP entry from `.mcp.json` and Codex from `.codex-plugin/plugin.json`; the two differ in how they name `cmd.exe` and in Codex's `omit_tools_from`, and the hook is shared. The plugin starts the installed Gateway through a fixed `cmd.exe` entry that reads `%LOCALAPPDATA%\local-codemode\bin\current` and runs only the `codemode-gateway.exe` in the version directory it names, exiting with 9009 when that file is missing (it never falls back to another `PATH` entry), keeps the Host's working directory and passes no `--host`, `cwd` or environment key. It sets the two tool timeout keys, `timeout` 3720000 (milliseconds, Claude Code) and `tool_timeout_sec` 3720 (Codex), so that a long script is not cut off by the Host; for Codex it also sets `omit_tools_from` `["deferred"]`, so that `run_code` is in the first request. Claude Code starts `%SystemRoot%\System32\cmd.exe` and ignores `LOCALAPPDATA` and `SystemRoot` from project settings, so a project's `PATH` setting cannot replace the entry's `cmd.exe`. Codex finds `cmd.exe` through its own `PATH`: your `PATH` chooses it, and we found no way for a repository to change that (source and test, Codex 0.180.0). Other programs that a Host starts by bare name still follow the Host's `PATH` ([workspace §1](docs/specs/workspace.md#1-actual-root-layout)).
-
-- Claude Code: `claude plugin marketplace add wotjr1649/local-codemode`, then `claude plugin install local-codemode@local-codemode`. For updating and removing the plugin see `claude plugin --help` and the Claude Code plugin documentation. The default install scope is `user`, which loads codemode in every Claude Code session on this PC; `--scope local` (or `project`) limits it to one directory. A running session keeps its Gateway until codemode is disabled there (`/mcp`) or the session ends.
-- Codex: `codex plugin marketplace add wotjr1649/local-codemode`, then `codex plugin add local-codemode@local-codemode` (`codex plugin list` shows it installed and enabled). To remove it: `codex plugin remove local-codemode@local-codemode`, then `codex plugin marketplace remove local-codemode`.
-- With the plugin, every Claude Code request carries the run_code definition (about 250 tokens, an estimate) and every Codex request the same definition (1,095 bytes, about 1 KB, roughly 250 tokens, an estimate), mostly read from the Host's prompt cache, also in a session that never calls the Gateway. Where you do not need codemode, disable it for the session in Claude Code (/mcp) or install the plugin with --scope local; Codex has no setting that defers these tools again, so remove the plugin there.
-- Order and recovery: add the marketplace, install the plugin, then start a session. The plugin's `SessionStart` hook (`async`, so it does not delay the first prompt) checks whether `bin\current` names the version of the plugin's `release.json` and holds its three executables; when not, it downloads only `codemode.exe` of that release (checked against the SHA-256 in `release.json`) into `<root>\staging\hook-<random>` and runs `codemode.exe install --release-json <the plugin's release.json>`, which downloads and installs the rest as above. Nothing has to be closed: the new version is installed beside the one a running session uses, so a session that is already running keeps its own version and a session that starts (or reconnects) afterwards uses the version `bin\current` names. A Gateway whose own version differs from the pointer writes one stderr line telling you to restart the Host session and serves on. The hook stays quiet while another install runs (exit 4); any other failure writes one fixed line, `local-codemode hook: the install or update did not complete (see the README)`, and an install run by hand (above) shows the reason. The stale-version stderr line may not be visible in the Host; `codemode-gateway.exe doctor` (`version` against `expected_version`) shows whether the session runs an older version. On a fresh installation the plugin's server entry, while there is no `bin\current`, waits about 26 s for the install, so in Claude Code the first session connects without a Reconnect when the install finishes within about 26 seconds and within the Host's start limit; a longer install still needs one Reconnect, and when the install is refused or no hook runs the server fails after about 26 s instead of at once. Codex discovers the plugin's `SessionStart` hook and asks you to review it ("Hooks need review") before it runs; after you trust it, Codex runs it asynchronously at the session's first turn, not when the session opens, so on a fresh installation the Gateway can fail to start before the hook has run; after the asynchronous installation completes, reconnect the server or start a new session. Codex users compare `version` and `expected_version` in `codemode-gateway.exe doctor --host codex` to see whether a newer version is waiting.
-- Host and mode: without `--host` the Gateway takes the Host once from the first client identity (`clientInfo.name` of `initialize`, or the identity of the first 2026-07-28 request), by an exact, case-sensitive map: `claude-code` gives `claude-code`, `codex-mcp-client` gives `codex`, anything else or none gives `default`. The mode is the `hosts` entry of that Host, else the top-level `mode`, else G, frozen then. Claude Code was observed to send `claude-code`, so `hosts.claude-code` applies. A name selects only among entries you wrote and authenticates nothing.
-- Registering servers and secrets: servers are registered only in the user settings file (`settings.json` in the state root, `~\.local-codemode`), never by repository files, because some Host modes (`claude -p`, the SDK, bypass-permission sessions) load project servers without a prompt and the Gateway does not rely on Host approval. Under Claude Code a `{"env":"NAME"}` reference reads the Gateway's environment, which holds your variables. Under Codex a plugin server gets no user variables, so put a literal value in the settings file (it lives in your profile; other local accounts are outside the threat model). There is no `env_names`.
-- Repository scope under Codex: Codex gives no repository variable and the plugin entry sets no `cwd`, so the key is the working directory Codex gives the server; when that is not the session's repository directory, only the global servers apply. Codex gives the server the session's working directory: per-repository registration selected the right servers in a repository, in its subdirectory and in another repository.
-
-## What `run_code` runs
-
-`run_code` takes a JavaScript script (`code`) and an optional `timeout_seconds`. The script runs in a restricted Worker with no file, network or process access. Its only way out is the tools you registered.
-
-`tools.call(server_id, tool_id, args)`, `tools.search(query)` and `tools.describe(server_id, tool_id)` return Promises, so use `await`. Top-level `await` works. There is no top-level `return`: the value of the last expression is the result. `console.log` text comes before the result of a run that completes; a run that fails shows only its error.
-
-```js
-const [a, b] = await Promise.all([
-  tools.call("files", "read", { path: "a.txt" }),
-  tools.call("files", "read", { path: "b.txt" }),
-]);
-[a.content, b.content]
-```
-
-(The server and tool names are examples; use your own.)
-
-To wait for something slow, poll with `tools.wait(ms)` and set `timeout_seconds` to cover the whole wait (default 120). It sends nothing and is the only timer.
-
-```js
-let status = await tools.call("ci", "status", { id: 1 });
-while (status.structuredContent.state === "running") {
-  await tools.wait(30000);
-  status = await tools.call("ci", "status", { id: 1 });
-}
-status.structuredContent
-```
-
-- A run ends only when every call and wait it started has finished. A rejected Promise that nothing handled makes the run fail.
-- Calls that run at once may finish in any order. When writes depend on order, `await` them one by one. A failed `Promise.all` does not stop or undo the other calls. Nothing is ever retried.
-- **Time:** `timeout_seconds` is 1 to 3600, default 120, and includes the time tools take. The script's own computing is limited to 4 s of CPU time; waiting does not count.
-- **Limits of one run:** 64 KiB of code, 128 tool calls with at most 8 at once (a ninth waits), 1 MiB of tool results in total, a 1 MiB result, about 64 MiB of JavaScript memory. A server reply over 1 MiB fails only its own call, and the server stays usable; the call may have run, so ask for less (filter, page or limit).
-- If a required Windows capability is missing, the run is refused with `MissingCapability` and no Worker is created.
-- Latency, CPU time and memory were measured once without a model ([Measured cost without a model](#measured-cost-without-a-model)); nothing about model-written code is measured yet, so no gain in tokens, round trips, latency or task success is claimed.
-
-## Parallel runs and shared Workers
-
-One session runs up to 64 scripts at once: up to 8 scripts in one Worker process and up to 8 Workers. Each script gets its own JavaScript runtime. A script waits up to 60 seconds for a free place and then gets `Busy`; nothing was started, so it is safe to try again. A Worker that only finishes old scripts still counts toward the 8, so in a rare case long runs can keep new ones `Busy` for up to an hour. Hosts run the `run_code` calls of one turn one after another by default; parallel runs come from background calls and subagents.
-
-Sharing a Worker has a price:
-
-- **One script can end up to seven others** in its Worker, through a crash or by pushing the whole Worker past its memory or CPU limit. Their calls that were already sent end as `outcome_unknown`: check the state before you repeat a write. A script that only passes its own memory limit ends alone.
-- **The scripts of one Worker are not isolated from each other by Windows.** A script that broke out of the JavaScript engine could read the code, tool results and output of the others, forge their results and call tools in their name until the Worker ends (up to about 2 hours), and the Host might not notice. Use a separate session for work that must not mix.
-- **One call can end others.** If a call breaks a server's connection (the server exits or breaks the protocol), every open call on that connection ends as `outcome_unknown`, including calls of other scripts.
-- A result can arrive before its Worker has ended (`cleanup: deferred`). A later cleanup problem does not take the result back.
-- A script's own memory, time and output limits are kept by the product, not by Windows, which limits only the whole Worker.
-- The access scan and the checks at Worker start are made once per Worker, so they can be up to about 2 hours old.
-
-**Servers with shared state.** Calls to one server run in parallel. If a server has one browser page, one REPL or one open transaction, set `"parallel": false` in its entry: it then gets one call at a time, across all scripts. The waiting counts toward each script's time.
-
-**Memory.** The Workers of one session are limited to about 8 GiB together (1 GiB each). That is a limit, not the expected use. The Gateway needs memory on top; its computed worst case is about 620 MiB. Measured once on one Windows 11 PC that was also running other work: with 64 light scripts running at the same time in 8 Workers, the Gateway and all its processes held about 90 MiB of private memory together, and all 64 had answered about 6 s after the first request, starts included. Scripts that hold much data use more.
-
-### Measured cost without a model
-
-Measured once on 2026-12-23 on one Windows 11 PC, with no Host and no model. A fixed script called each release's Gateway (mode G, a disposable install) over stdio MCP. Both releases were measured in one run, taking turns in a shuffled order. The server was the project's synthetic MCP server (local, small fixed data, no authentication), answering at once or after 500 ms. Each cell ran 30 times after one untimed warm-up, and the table gives medians (nearest rank). v0.4.0 used `timeout_seconds` 20, the run limit of v0.3.1. "Added" means a `run_code` call minus the same calls made directly in the same iteration. CPU time comes from Windows Job accounting of the servers and product processes. It counts in clock ticks of about 15.6 ms, so small values are approximate. Memory is the private memory of `codemode-gateway.exe`, `codemode.exe` and `codemode-worker.exe` added up at the same moment. It was sampled every 200 ms, so it is a lower bound (1 MB = 10^6 bytes). No run failed and no run lock was left.
-
-| Median of 30 | v0.3.1 | v0.4.0 |
-|---|---|---|
-| Added time per run: 1 / 4 / 16 calls without delay | 768 / 782 / 798 ms | 1.8 / 3.1 / 6.6 ms |
-| Added time per run: 16 calls of 500 ms, one by one | 798 ms | 33 ms |
-| 16 calls of 500 ms in one script: one by one / all at once | 8.99 s / no parallel calls | 8.21 s / 1.03 s |
-| First run of a new session (95th percentile) | 800 ms (1027 ms) | 730 ms (995 ms) |
-| Added CPU time per run (mean) | about 1.3 s | about 2 to 21 ms |
-| CPU time of the first run of a new session (mean) | about 1.3 s | about 1.3 s |
-| Memory, highest at one moment: first run / later runs | 17.6 / 25.4 MB | 15.3 / 12.7 MB |
-| Memory, time average: later runs / 10 s idle after them | 12.6 / 2.7 MB | 12.5 / 12.4 MB |
-
-In v0.4.0 the later runs of a session reuse its Worker. Each script still gets a new JavaScript runtime. The first-run cost comes back with every new Worker, which starts:
-- in a new session;
-- after 10 minutes without a run;
-- 60 minutes after the Worker started;
-- when the Worker has used half of its 240 s of CPU time;
-- when the Worker ends itself, 7,260 s after its start;
-- when a crash or a script's memory limit closes the Worker;
-- when more than 8 scripts run at once.
-
-While a Worker lives, it holds about 12 MB even when idle, against about 3 MB for v0.3.1. These numbers leave out:
-- the end of a v0.4.0 Worker and its cleanup check (`cleanup: deferred`), which come after the timed spans;
-- Host and model time;
-- real servers;
-- work that Windows services do for a Worker.
-
-These are measurements under these conditions, not a verdict or a promise.
-
-## Operator requirements and current limits
-
-- The Gateway is a stdio server started by a Host application from its install directory. It reads one settings file, `settings.json`, from its state root and cannot be pointed at another file; `codemode-gateway setup` writes the default one when there is none and never changes an existing one. The state root is computed from the running executable's own path and the Windows Known Folders alone: `~\.local-codemode` (the Known Folder Profile; never an environment variable, and a failed lookup refuses) for an executable in `bin\<version>` of the installed layout, otherwise the parent of the install directory when that directory is named `bin` (any letter case), else the install directory itself. A missing file means the built-in defaults (settings version 3: mode G, records on, which is what `setup` writes); an unreadable, oversized or invalid file refuses to start with one stderr line `codemode-gateway: settings invalid: <reason>` that never prints a value from the file. The Gateway makes no ownership, permission or link check of the file or its directories (other local accounts are outside the threat model), and it never retries or falls back. The Gateway starts from an install directory with no repository around it. The core and the Worker run from the same directory: with `codemode-gateway.exe`, `codemode.exe` and `codemode-worker.exe` side by side in one directory, the core reaches the same state root, which holds its run directories and locks (`runs`), the conformance directories (`bits`, `proofs`) and the developer registration (`mock-broker.json`). If that root equals or lies inside a path the Worker may read (an install outside a `bin` directory), a run is refused before anything is created.
-- The operator fixes the launch (the Gateway executable, at most one `--host claude-code|codex` value and both stdio endpoints) in user-controlled Host settings; the plugin entry passes no `--host`, and a `--host` value wins over the client identity. A `--host` value and a client name do not authenticate a caller, and a party that controls the launch as the same user can choose any Host entry and, through its environment or working directory, any registered repository scope. A project-controlled launch is not a supported deployment. `--profile` is no longer accepted: it exits 2 with the usage line.
-- Settings version 3 is the only form: `mode`, per-Host `hosts.<host>.mode`, `record`, and the server registry `servers` (global) and `repositories` (keyed by a repository path, each with its own `servers`), all optional. Versions 1 and 2 and their profiles were removed in D-17 phase P4 and are refused. A server entry has `transport` `"stdio"` (`command`, an absolute path or a bare name looked up in the Gateway's `PATH`; `args`; `env`) or `"http"` (`url`: `https`, or `http` to a loopback host only; up to 4 `headers`), an optional `parallel` (default `true`; see above) and an optional `allow` list of tool names. At most 64 servers are in effect at once (the global scope and the matching repository's scope together), each `allow` list holds at most 64 names, and at most 8 servers may set `keepAlive: true` (the link is never stopped for idleness, eviction or cleanup). A registered stdio server is trusted user code: it runs as the user, outside the sandbox. Microsoft Learn is an ordinary entry, for example `{"transport":"http","url":"https://learn.microsoft.com/api/mcp","allow":["microsoft_docs_search","microsoft_docs_fetch"]}`. The settings are read once at start; changing them needs a new process.
-- Registration is the grant. An omitted `allow` lets `run_code` scripts (and mode H) call every tool the server lists, including tools that write files or run commands; give such servers an explicit `allow` list. `"allow": []` registers a server that is never started. Arguments never take part in the decision. Registration and `allow` are the only grant, and scripts can use it heavily: up to 128 calls per script and 64 scripts at once. List only the tools you accept being called that way.
-- An `env` or header value is a string or `{"env":"NAME"}`, read from the Gateway's own environment at start; an unresolved reference makes only that server unavailable, and no value is ever printed. Under Codex the Gateway sees only the variables Codex passes, and a plugin server gets none of the user's, so use a literal value in the settings file there (a Codex entry you write yourself may list `NAME` in its `env_vars`).
-- Repository scope: the repository key is the same for every Host: a valid `CLAUDE_PROJECT_DIR`, else a valid working directory of the Gateway, else none. Codex gives no repository variable and sets the working directory to the session directory unless its entry sets `cwd`, so a `cwd` setting changes the key. The longest registered repository path that equals or contains the key adds its servers to the global ones; with no key only the global servers apply. The registry does not depend on the Host. Repository files never register a server.
-- The Gateway runs at once up to 64 `run_code` scripts, 4 direct requests (mode H calls and the first tool list) and 1 later tool list, with one queue of 32 waiting requests. A direct request or tool list that cannot start within 5 seconds gets `Busy`. A direct request has a 40 s deadline and 32 downstream messages; a script has its own `timeout_seconds` and 160 messages. Longer calls return an explicit error. A request line must arrive within 2 s of its first byte.
-- At most 8 server links are live at once, stdio and HTTP together. A link starts when a call, a definition lookup or the background catalog collection needs it; a link started only for collection stops right after it, and an idle link stops after 30 minutes. When all 8 places are taken, the Gateway stops the least recently used link that is idle (one that no other running request has used: one the same request used, or one unused for at least 60 s) and never one with a call in flight or one with `keepAlive`; with none to stop, the call waits up to 10 s and then returns `Busy` (`not_dispatched`; a call relayed from `run_code` gets `ServerUnavailable`). After a server's connection was replaced following a call, the next tool result carries `_meta` key `io.github.wotjr1649.local-codemode/restarted: true` once, so a model can tell that the server's state may have been lost.
-- `tools.search` in `run_code` and every Host tool list after the first read an in-memory catalog of the tool metadata the servers listed (kept per process, never written to disk, at most 16 MiB and 8,192 tools, refreshed after 10 minutes and dropped at once when a server reports a list change) and send nothing. The catalog fills in the background, one server at a time. While a server has no ready entry, a search result carries an `incomplete` object that names it (`{"<id>": "pending"}` or `{"<id>": "unavailable: <Code>"}`). In mode H the first tool list collects the catalog itself for up to 30 s; later changes of the tool set send `notifications/tools/list_changed` to a 2025-11-25 Host, while a 2026-07-28 Host sees them on its next list (that revision ties list changes to a subscription the Gateway does not offer). A catalog entry grants nothing: every call is decided by the registration alone.
-- For HTTP servers that signal a legacy session requirement (2025-03-26, 2025-06-18 or 2025-11-25), the Gateway uses a session and allows one resume GET per interrupted stream within the same message budget. A later request restarts a server that exits; three failed starts or unrequested exits since a link's last normal stop close that server for the process.
-- The unproven N-10 rows and the hold on sustained Native use remain in force. Refusals print one fixed line without machine-specific paths or settings content.
-
-## Network isolation checks
-
-Windows drops loopback and LAN traffic of an AppContainer without an error, so a blocked local connection ends as a timeout. From v0.3.1 the check accepts such a timeout under the conditions below, and `network-loopback` matched in the v0.3.1 release run with a VPN adapter up.
-
-The check evaluates IPv4 loopback, IPv6 loopback, this PC's own IPv4 address and `1.1.1.1:443` separately. The own-address test covers only this PC. It gives no assurance about a separate LAN peer. The external test sends no application data.
-
-The checks observe this PC's own network configuration. The mDNS receivers join every interface that is up, over IPv4 and IPv6, so a VPN or virtual adapter does not hide the control, and an interface they cannot join keeps the check blocked. Software that adds broad Windows Filtering Platform permit filters (some VPN or security products) could weaken the AppContainer network block; a release check proves the block only for the configuration it ran on.
-
-A successful connection fails the check even if a later write fails. An extra connection at a test listener also fails the check, even when the peer is unknown. A consistent permission denial (10013) at connect supports denial when the controls and isolation checks hold. The error alone cannot identify the filter.
-
-On IPv4 loopback, IPv6 loopback and the own address, a connect timeout without an OS error code counts as a denial when the run completed with a verified cleanup, the Host control on the same path succeeded, and the test listener was alive at the end, reported no fault and accepted nothing after the control; the report lists these paths in `accepted_timeouts`. A filter that hit only the Worker's image would look the same, and in both cases the Worker cannot connect. Every other timeout stays `blocked` in the automatic result. For `1.1.1.1:443` only, the [release ledger](docs/specs/conformance.md#10-release-run-on-the-release-bytes) of a new release run can still count a timeout as a connect denial, when the attempt completed, the Host control succeeded, and isolation, supervision, cleanup and the independent observations are clean. Evidence that a separate filter caused a drop rules out credit in the ledger, for an accepted local timeout too. Publication requires proof for all four TCP paths and every other mandatory check, including BITS. Windows services have made PAC and WebDAV requests on the Worker's behalf. These routes remain residual risks. The standard network check no longer observes the WinHTTP PAC route (reported as `WinHTTP PAC NOT_RUN`, which is no evidence of denial); a separately authorized supplemental observation can still record it and earns no release credit. BITS denial and cleanup stay mandatory.
-
-## Run lock and owner recovery
-
-For each Worker the relay core writes a lock, `<state root>\runs\cleanup-uncertain.relay-<id>`, and a record of its processes, `processes.<id>`. No new run starts while a launcher or Worker of a core that has ended may still be running. When those processes have ended, the next start removes the lock by itself, so closing a session in the middle of a run normally needs nothing from you. In the v0.4.0 Host smoke, Codex driven through app-server ended the Gateway process at once, also at a normal end, so a Codex session that ended while its Worker was alive left that Worker's run directory, lock and processes file until the next start removed them (the end of the Codex TUI and daemon was not tested).
-
-A lock keeps blocking, with `CleanupFailed`, when a recorded process still runs or cannot be identified, or when a file is damaged. The main lock `cleanup-uncertain` (written by `codemode run-code` and conformance) and a close lock `cleanup-uncertain.close-<id>` also block until you remove them. Only the owner may do that:
-
-1. End all Host sessions that use the tool and start no `codemode` command. `Get-Process codemode, codemode-gateway, codemode-worker -ErrorAction SilentlyContinue` must print nothing; if it does not become empty, restart Windows. (After a Codex session ends, Codex can keep the Gateway running for a short while.)
-2. In pwsh, run the command below. It must print nothing (`S-1-15-2-1` and `S-1-15-2-2` are normal groups and do not match).
-
-   ```powershell
-   $bin = "$env:LOCALAPPDATA\local-codemode\bin"; $d = "$bin\$((Get-Content -Raw "$bin\current").Trim())"; (Get-Acl $d).Sddl, (Get-Acl "$d\codemode-worker.exe").Sddl | Select-String 'S-1-15-2(-\d+){7}'
-   ```
-
-   If it prints anything, an error included, keep the lock and open an issue that names the failed check; do not paste the output, which contains your account's SID.
-3. In the same window, run `& "$d\codemode.exe" doctor --json` and delete, in `~\.local-codemode\runs`, only the files listed under `cleanupLatch`; for a `cleanup-uncertain.relay-<id>` also delete `processes.<id>` after it. The next `run_code` starts a new Worker.
-
-A lock's age, a failed request or a missing Worker is never a reason to delete it. Details: [native-gate §6](docs/specs/native-gate.md#6-creation-and-supervision), [native-gate §9](docs/specs/native-gate.md#9-implementation-and-preservation) and [gateway §11.10](docs/specs/gateway.md#1110-lifecycle-stop-causes-and-the-run-lock).
-
-## Direction
-
-[product](docs/specs/product.md) owns goals, non-goals, stages, deferral conditions and development operations. The current stage is the MCP Gateway over the servers the user registers (M4, D-17 phase P4): M2 was delivered in two changes, the first (closed) the Gateway and synthetic server, the second (closed) the `run_code` relay, and M3 (server registration and authorization, still synthetic) was delivered in one change plus six test-only amendments (closed), and the first M4 change (the fixed read-only Microsoft Learn connection, proved against an in-memory fake only) was delivered in one change (closed); D-17 phase P4 replaced the synthetic and Learn-only downstream scope with the user's registered servers. D-17 phase P5 (p5-distribution, closed) adds the install and update path and the Host plugin described above.
-
-## Troubleshooting
-
-- Claude Code in mode G: when Claude Code passes `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1` to it, the Gateway writes one warning line to stderr and proceeds (otherwise it proceeds; only `0` is reported as a match). A settings `env` value replaces the shell value, and a project `.claude/settings.local.json` value does not reach the Gateway for this variable. Start the session with `--settings <file>` holding `{"env": {"CLAUDE_CODE_EXPERIMENTAL_CODE_MODE": "0"}}`. Details: [gateway §1](docs/specs/gateway.md#1-execution-modes).
-- Codex's code mode (checked with codex-cli 0.180.0): Codex turns on its own code mode by default. The model then calls `run_code` from inside Codex's `exec`, not directly. This works, and the code passed to `run_code` still runs only in our Worker, but the code around it runs in a Codex process outside our isolation. The published measurements do not cover this form. `doctor --host codex` reads no Codex setting, so it reports `nested_code_mode` as `UNVERIFIED`.
-
-  To have `run_code` called directly, signed in to Codex:
-
-  1. Run the lines below in PowerShell 7. If an error appears, stop.
-
-     ```powershell
-     $file = Join-Path ($env:CODEX_HOME ?? "$HOME\.codex") 'catalog-direct.json'
-     [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
-     $list = [Text.Json.Nodes.JsonNode]::Parse((codex debug models) -join "`n")
-     foreach ($model in $list['models']) { $model['tool_mode'] = 'direct' }
-     [IO.File]::WriteAllText($file, $list.ToJsonString())
-     "model_catalog_json = '$file'"
-     ```
-
-  2. Put the line printed last at the top of Codex's `config.toml` and restart Codex. If it already has a `model_catalog_json` line, replace that line with this one.
-
-  The file is a fixed copy, so new models do not appear by themselves. To get them, delete that line from `config.toml` and start again at step 1. `tool_mode` is not in Codex's documentation, so it may change in a later version.
-
-## Development documents
-
-| Document | Role |
+| Today | With local-codemode |
 |---|---|
-| [product](docs/specs/product.md) | Goals, non-goals, stages, MCP version principles, deferral conditions, value measurement, development operations |
-| [workspace](docs/specs/workspace.md) | Rust packages, build, Git, Host instruction wiring |
-| [ipc-protocol](docs/specs/ipc-protocol.md) | IPC v3, run state, P0 limits, error contract |
-| [native-gate](docs/specs/native-gate.md) | Windows Native gate: support conditions, run-time capability acceptance, Host demotion, Worker isolation, state root and locks, residual risks |
-| [conformance](docs/specs/conformance.md) | Native conformance cases, commands (C-nn), verdicts, N-08 observer, regression rules, synthetic N-10 evidence rows, Learn matrix (§9) |
-| [run-code](docs/specs/run-code.md) | `run-code` and `relay` execution paths, Worker JS surface, Mock Broker authorization, Host relay, fixed and relay fixture expectations, known limitations |
-| [gateway](docs/specs/gateway.md) | Gateway and Broker design inputs (no authority to run; §10 and §11 are the binding contracts of the two M2 changes, §11 the `run_code` relay, §12 the authorization contract of M3 as P4 amended it (registration is the grant), and §13 the HTTP peer of registered servers, first built for Microsoft Learn): execution modes G/H/X, authorization, budgets, staged MCP capabilities, gates N-10–N-12, Host support table |
-| [decisions](docs/specs/decisions.md) | User design decisions D-1–D-34 |
+| The model calls a tool sixteen times to read sixteen pages | The model writes one script |
+| All sixteen pages enter the conversation | Only the script's final value enters |
+| The model adds up the numbers | The script adds up the numbers |
 
-The current change is the `docs/changes/<id>/` folder the request or branch names. A finished change moves to `docs/changes/archive/<id>/` and only its intent, spec and plan remain as history; the closing summary is in Git history.
+## Results
+The goal is to use fewer tokens (the units a model reads and writes) than direct MCP calls. With v0.5.0 the sixteen-call task used fewer in each app; smaller tasks were mixed, and one-call tasks took longer to answer.
 
-Common working instructions follow [AGENTS.md](AGENTS.md). Without VMs, start with the reviewed fixed synthetic checks on the current PC, and do not move to a later stage while a mandatory Native gate is unproven. Document cleanup does not automatically permit product code, execution, OS changes, real MCP, distribution or commit/push.
+| Tokens, direct calls = 1.00 | Claude Code | Codex, its code mode off |
+|---|---|---|
+| One tool call | 0.94 (0.90 to 0.98) | 1.16 (1.04 to 1.29) |
+| Four tool calls | 1.15 (1.05 to 1.26) | 0.99 (0.94 to 1.05) |
+| Sixteen tool calls | 0.94 (0.90 to 0.97) | 0.25 (0.23 to 0.27) |
 
-## Pre-commit check
+Lower is better, and parentheses hold the 95% interval. Measured on 2026-12-24 on one PC with synthetic servers, each app on its own (180 and 480 runs). Codex's default setup was not measured, and savings are not promised: see [all results and conditions](docs/guide/run-code.md#token-use-with-a-model).
 
-The repository is public. Once per clone, create `.git/hooks/pre-commit` with the following content to run the privacy check before each commit.
+## Install
+Needs Windows 11 24H2 (build 26100) or later on x64, Claude Code or Codex, and access to github.com. Add the plugin to the app you use, then start a new session: the plugin downloads the program and checks its hashes.
 
 ```sh
-#!/bin/sh
-exec pwsh -NoProfile -File scripts/privacy-check.ps1
+# Claude Code
+claude plugin marketplace add wotjr1649/local-codemode
+claude plugin install local-codemode@local-codemode
+
+# Codex
+codex plugin marketplace add wotjr1649/local-codemode
+codex plugin add local-codemode@local-codemode
 ```
+
+Codex first asks you to review and trust the plugin's startup hook (a command it runs at session start). If the server did not start on the first try, wait for the download to finish and reconnect or start another session, then check the version in PowerShell:
+
+```powershell
+$bin = "$env:LOCALAPPDATA\local-codemode\bin"
+& "$bin\$((Get-Content -Raw "$bin\current").Trim())\codemode-gateway.exe" version
+```
+
+It prints the installed version, such as `0.6.1`.
+
+## First use
+local-codemode reaches only the MCP servers you register yourself. The install creates `~\.local-codemode\settings.json` (`~` is your user profile folder); keep its first three settings and add `servers`. This example registers the public Microsoft Learn documentation server.
+
+```json
+{
+  "version": 3,
+  "mode": "G",
+  "record": true,
+  "servers": {
+    "learn": {
+      "transport": "http",
+      "url": "https://learn.microsoft.com/api/mcp",
+      "allow": ["microsoft_docs_search", "microsoft_docs_fetch"]
+    }
+  }
+}
+```
+
+Restart the session and paste this request. `run_code` is the tool local-codemode adds.
+
+```text
+Use run_code to search Microsoft Learn for "Windows AppContainer". Return only the titles and URLs of the first three results.
+```
+
+The assistant calls `run_code` with a script that searches the server, and answers with three titles and links instead of the full search result.
+
+| To | Do |
+|---|---|
+| Limit which tools a server offers to scripts | `"allow": ["tool_name"]` |
+| Send a server one call at a time | `"parallel": false` |
+| Diagnose the installation (after the lines above) | `& "$bin\$((Get-Content -Raw "$bin\current").Trim())\codemode-gateway.exe" doctor` |
+| Update or uninstall | [Install guide](docs/guide/install.md#install-update-and-uninstall) |
+
+## How it works
+```mermaid
+flowchart LR
+  A["The model writes a script"] --> B["An isolated process runs it"]
+  B --> C["The local gateway checks the server is registered"]
+  C --> D["Your MCP server answers"]
+  D --> E["Only the final value goes back"]
+```
+
+A script looks like this (the server and tool names are examples):
+
+```js
+const pages = await Promise.all(
+  [1, 2, 3, 4].map((page) => tools.call("shop", "orders", { page })),
+);
+pages.flatMap((p) => p.structuredContent.orders).filter((o) => o.late).length
+```
+
+The script has no file, network or process access of its own; its only way out is the tools you registered. Each script gets a new JavaScript runtime inside an isolated Windows process, and a run is refused when a required protection cannot be verified.
+
+## Limits
+- **Registering a server grants its tools.** Without an `allow` list, scripts can call every tool it offers, including ones that write files or run commands, and a locally started server runs outside the isolation as your user.
+- **Scripts running at the same time can share a process.** Windows does not isolate them from each other, so use a separate session for work that must not mix.
+- **Codex calls `run_code` from inside its own code mode by default.** The script stays isolated, but the code around it does not; see [how to turn that off](docs/guide/operations.md#troubleshooting).
+- **Isolation has been checked on one development PC only.** Requests that Windows services make on the script's behalf remain a [known risk](docs/guide/operations.md#network-isolation-checks).
+
+## Documentation
+- [Install guide](docs/guide/install.md): how to update, uninstall, move from v0.2.0, and what to do when the automatic install fails; also what the plugin adds to each request.
+- [What run_code does](docs/guide/run-code.md): the script functions, limits, parallel runs and measured cost.
+- [Operations and troubleshooting](docs/guide/operations.md): all settings, isolation checks, stuck run locks and Codex code mode.
+- [Project status and development](docs/guide/development.md): history, direction, contracts and the pre-commit check.
+
+## License
+[Apache License 2.0](LICENSE)
