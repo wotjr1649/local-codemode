@@ -55,7 +55,8 @@ using System.Runtime.InteropServices;
 using System.Text;
 
 public sealed class N08Proc { public uint Pid; public uint Ppid; public string Name; }
-public sealed class N08Msg { public uint Msg; public uint Pid; public bool HasPpid; public uint Ppid; public long Ct; public string Name; }
+public sealed class N08Msg { public uint Msg; public uint Pid; public bool HasPpid; public uint Ppid; public long Ct; public string Name; public long SeenFt; public int OpenError;
+    public void Unread() { Ct = 0; HasPpid = false; Name = null; } }
 public sealed class N08Sock { public uint Pid; public string Proto; public string Local; public string Remote; public uint State; }
 
 // 읽기 전용 조회(소켓 표, 프로세스·모듈 스냅숏)와 관측기 자기 Job 관리만 한다. 임의 프로세스 종료·네트워크 접속 없음.
@@ -79,6 +80,10 @@ public static class N08 {
         [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)] public string Name;
         [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string Path; }
 
+    [StructLayout(LayoutKind.Sequential)] struct PBI { public IntPtr ExitStatus, Peb, Affinity, Priority, Pid, Ppid; }
+
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool IsProcessInJob(IntPtr process, IntPtr job, out bool result);
+    [DllImport("ntdll.dll")] static extern int NtQueryInformationProcess(IntPtr h, int cls, out PBI info, int len, IntPtr ret);
     [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern IntPtr CreateJobObjectW(IntPtr sa, string name);
     [DllImport("kernel32.dll", SetLastError = true)] static extern bool SetInformationJobObject(IntPtr job, int cls, IntPtr info, int len);
     [DllImport("kernel32.dll", SetLastError = true)] static extern bool QueryInformationJobObject(IntPtr job, int cls, out ACCT info, int len, IntPtr ret);
@@ -109,6 +114,9 @@ public static class N08 {
 
     static readonly IntPtr Invalid = new IntPtr(-1);
     public static IntPtr Port;
+    public static IntPtr Job;
+    // Creation times recorded by PID: the observer itself (parent of the command roots) and each accepted new process.
+    static readonly System.Collections.Concurrent.ConcurrentDictionary<uint, long> Born = new System.Collections.Concurrent.ConcurrentDictionary<uint, long>();
     public static IntPtr LastProcess;
     public static int LastModuleError;
 
@@ -126,6 +134,8 @@ public static class N08 {
         if (!Environment.Is64BitProcess) throw new InvalidOperationException("64-bit pwsh required");
         IntPtr job = CreateJobObjectW(IntPtr.Zero, null);
         if (job == IntPtr.Zero) throw new Win32Exception();
+        Job = job;
+        Born[(uint)Environment.ProcessId] = CreationTime((uint)Environment.ProcessId);
         EXT e = new EXT();
         e.Basic.LimitFlags = 0x2000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
         Set(job, 9, e);
@@ -149,12 +159,8 @@ public static class N08 {
             if (!GetQueuedCompletionStatus(port, out msg, out key, out ov, 0xFFFFFFFF)) break;
             N08Msg m = new N08Msg(); m.Msg = msg; m.Pid = (uint)ov.ToInt64();
             if (msg == 6) {
-                m.Ct = CreationTime(m.Pid);
-                N08Proc p = Lookup(m.Pid);
-                if (p != null) { m.HasPpid = true; m.Ppid = p.Ppid; }
-                m.Name = ImageName(m.Pid, m.Ct);
-                // 이미지 경로를 못 읽고 생성 시각은 읽었을 때만 스냅숏 이름으로 대신한다(재사용이면 시각을 못 읽거나 달라진다).
-                if (m.Name == null && m.Ct != 0 && p != null) m.Name = p.Name;
+                m.SeenFt = DateTime.UtcNow.ToFileTimeUtc(); Describe(m);
+                long old; if (m.Ct != 0) Born[m.Pid] = m.Ct; else Born.TryRemove(m.Pid, out old);
             }
             Queue.Enqueue(m);
         }
@@ -254,36 +260,34 @@ public static class N08 {
     }
 
     static string NameOf(IntPtr h) {
-        StringBuilder sb = new StringBuilder(1024); uint n = 1024;
-        return QueryFullProcessImageNameW(h, 0, sb, ref n) ? System.IO.Path.GetFileName(sb.ToString()) : null;
+        // Flag 1 (native path) is the fallback for a process that has already exited.
+        for (uint flags = 0; flags <= 1; flags++) {
+            StringBuilder sb = new StringBuilder(1024); uint n = 1024;
+            if (QueryFullProcessImageNameW(h, flags, sb, ref n)) return System.IO.Path.GetFileName(sb.ToString());
+        }
+        return null;
     }
 
-    // 이미지 파일 이름(경로 제외). 이미 끝났거나 열지 못하거나, 같은 핸들의 생성 시각이 ct와 다르거나 ct를 모르면
-    // (PID 재사용을 가릴 수 없음) null이다.
-    static string ImageName(uint pid, long ct) {
-        IntPtr h = OpenProcess(0x1000, false, pid);
-        if (h == IntPtr.Zero) return null;
+    // One open per notification: creation time, parent and image name all come from this handle. The PID may have been
+    // reused before the open, so they are kept only for a process of this Job whose recorded parent is strictly older;
+    // otherwise, or when the times, the membership or the parent cannot be read, all three stay unset. When only the
+    // image name cannot be read, creation time and parent stay.
+    public static void Describe(N08Msg m) {
+        IntPtr h = OpenProcess(0x1000, false, m.Pid);
+        if (h == IntPtr.Zero) { m.OpenError = Marshal.GetLastWin32Error(); return; }
         try {
-            long c, e, k, u;
-            if (ct == 0 || !GetProcessTimes(h, out c, out e, out k, out u) || c != ct) return null;
-            return NameOf(h);
+            long ct, e, k, u, born; PBI b; bool member;
+            bool timed = GetProcessTimes(h, out ct, out e, out k, out u);
+            bool asked = IsProcessInJob(h, Job, out member);
+            bool based = NtQueryInformationProcess(h, 0, out b, Marshal.SizeOf(typeof(PBI)), IntPtr.Zero) == 0;
+            string name = NameOf(h);
+            uint parent = based ? (uint)b.Ppid.ToInt64() : 0;
+            if (timed && asked && member && based && Born.TryGetValue(parent, out born) && born > 0 && born < ct) { m.Ct = ct; m.HasPpid = true; m.Ppid = parent; m.Name = name; }
         } finally { CloseHandle(h); }
     }
 
     // 방금 Start한 명령 루트(LastProcess 핸들)의 이미지 이름. 루트가 이미 끝났어도 핸들이 있어 읽을 수 있다.
     public static string LastImageName() { return NameOf(LastProcess); }
-
-    // 스냅숏에서 PID 하나를 찾는다. 이미 끝났으면 null.
-    public static N08Proc Lookup(uint pid) {
-        IntPtr snap = CreateToolhelp32Snapshot(0x2, 0);
-        if (snap == Invalid) return null;
-        try {
-            PE32 e = new PE32(); e.Size = (uint)Marshal.SizeOf(typeof(PE32));
-            for (bool ok = Process32FirstW(snap, ref e); ok; ok = Process32NextW(snap, ref e))
-                if (e.Pid == pid) { N08Proc p = new N08Proc(); p.Pid = e.Pid; p.Ppid = e.Ppid; p.Name = e.Exe; return p; }
-        } finally { CloseHandle(snap); }
-        return null;
-    }
 
     // 로드 모듈 파일 이름(경로 제외). 열지 못하면 null이고 LastModuleError에 오류 코드를 둔다.
     public static string[] Modules(uint pid) {
@@ -370,6 +374,7 @@ $all = [Collections.Generic.List[object]]::new()   # 재사용·퇴역된 항목
 $cmdEnded = @{}   # 명령 번호 -> 루트 종료(또는 강제 종료) 기록됨
 $cmdNew = @{}     # 명령 번호 -> 제품 새 프로세스 알림 수
 $seenSock = @{}   # 'pid|ct|proto|local' -> true
+$served = @{}     # 'pid|ct' of the notifications read so far
 $productSockets = 0
 $unexpected = 0
 $newCount = 0
@@ -428,6 +433,16 @@ function Add-Child($id, $ppid, $ct) {
 
 # Job 완료 포트 알림(6 새 프로세스, 7·8 종료). 전달 보장이 없어 끝에서 TotalProcesses와 대조한다.
 function Read-Port($messages = [N08]::Drain()) {
+    # One process identity (PID with creation time) serves one notification only: a late read of a reused PID describes
+    # the newer process, whose own notification then reads the same identity.
+    $batch = @{}
+    foreach ($m in @($messages)) {
+        if ($m.Msg -ne 6 -or -not $m.Ct) { continue }
+        $k = "$($m.Pid)|$($m.Ct)"
+        if ($batch.ContainsKey($k)) { $batch[$k].Unread(); $m.Unread() }
+        elseif ($served.ContainsKey($k)) { $blocked.Add("process identity read twice after the first was judged: pid $($m.Pid)"); $m.Unread() }
+        else { $batch[$k] = $m; $served[$k] = $true }
+    }
     foreach ($m in @($messages)) {
         $id = [int]$m.Pid
         if ($m.Msg -eq 6) {
@@ -445,13 +460,17 @@ function Read-Port($messages = [N08]::Drain()) {
                 $e = Add-Child $id $pp $ct
             }
             $e.notified = $true
-            # 알림 시점의 이름(이미지 경로, 실패하면 스냅숏 이름). 못 얻으면 '이름 짓기 전 종료'로 남긴다.
+            # The image name read at notification time from that handle. Without one the entry is marked 'exited before
+            # naming' until a round names it.
             $odd = $false
             if (-not $e.named) {
                 if ($m.Name) { $odd = Set-Name $e $m.Name } else { $e.exited = $true }
             }
             if ($e.role -eq 'product' -and $e.cmd -ge 0) { $cmdNew[$e.cmd] = 1 + [int]$cmdNew[$e.cmd] }
-            Write-Event 'job_new' @{ pid = $id; ppid = $e.ppid; ct = $e.ct; role = $e.role; cmd = $e.cmd; name = $e.name; exited_before_naming = $e.exited; unexpected = $odd }
+            # How long after creation the notification thread handled it, and why it could not open it; null when unread.
+            $seenMs = if ($m.SeenFt -and $m.Ct) { [math]::Round(($m.SeenFt - $m.Ct) / 1e4, 1) } else { $null }
+            $openError = if ($m.OpenError) { $m.OpenError } else { $null }
+            Write-Event 'job_new' @{ pid = $id; ppid = $e.ppid; ct = $e.ct; role = $e.role; cmd = $e.cmd; name = $e.name; exited_before_naming = $e.exited; unexpected = $odd; seen_ms = $seenMs; open_error = $openError }
         } elseif ($m.Msg -eq 7 -or $m.Msg -eq 8) {
             $script:exitCount++
             # 생성 시각을 못 얻은 PID는 종료 알림에서 퇴역시켜 재사용과 섞이지 않게 한다.
@@ -527,7 +546,7 @@ $Scan = {
 $warm = [Diagnostics.Stopwatch]::StartNew()
 $warmPid = [uint32]$PID
 [void][N08]::Procs([uint32[]]@($warmPid)); [void][N08]::Socks([uint32[]]@($warmPid)); [void][N08]::Modules($warmPid)
-[void][N08]::CreationTime($warmPid); [void][N08]::OpenError($warmPid)
+[void][N08]::CreationTime($warmPid); [void][N08]::OpenError($warmPid); [N08]::Describe([N08Msg]@{ Pid = $warmPid })
 # PowerShell binds each statement the first time it runs, which was most of the time of the first command round. Run the
 # tracking code once on made-up notifications about the observer itself and one scan of it, with no log output, then
 # empty what they filled. $blocked and $unexpected are not emptied: an entry there still shows in the summary.
@@ -539,7 +558,7 @@ Read-Port @(
     [N08Msg]@{ Msg = 6; Pid = 1; HasPpid = $true; Ppid = $warmPid; Ct = $warmCt; Name = $Expected[1] }
     [N08Msg]@{ Msg = 7; Pid = 1 })
 . $Scan
-$proc.Clear(); $all.Clear(); $cmdNew.Clear(); $seenSock.Clear()
+$proc.Clear(); $all.Clear(); $cmdNew.Clear(); $seenSock.Clear(); $served.Clear()
 $newCount = 0; $exitCount = 0; $productSockets = 0; $lastProduct = $null
 $Writer = $realWriter
 $warmImage = Join-Path $Proofs 'warmup-missing-image.exe'
