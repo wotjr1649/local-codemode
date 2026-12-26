@@ -818,7 +818,7 @@
           },
           "serverInfo": {
             "name": "codemode-gateway",
-            "version": "0.6.3"
+            "version": "0.6.4"
           },
           "instructions": "Use run_code when a task needs data or actions of the MCP servers the user registered, even if none is named: in its JavaScript, tools.search, tools.describe and tools.call find and call their tools. Not for work that needs no such server.\nRegistered servers (server_id): synth"
         }
@@ -830,7 +830,7 @@
           "tools": [
             {
               "name": "run_code",
-              "description": "Runs JavaScript over the registered MCP servers' tools; returns the last expression (no top-level return). await tools.call(server_id, tool_id, args) gives {content, structuredContent, isError}; isError is not thrown. await tools.search('word') gives {structuredContent: {items}}. Once you know the tools, make all calls in one run, at most 128: they run in parallel, so await writes one by one. Return your answer and a short sample, not all data, in the same run.",
+              "description": "Runs JavaScript over the registered MCP servers' tools; returns the last expression (no top-level return). await tools.call(server_id, tool_id, args) gives {content, structuredContent, isError}; isError is not thrown. await tools.search('word') gives {structuredContent: {items}}. Each run costs a model turn, so do the whole task in as few runs as you can. When the task names the server and tool, call it without searching first. At most 128 calls a run: they run in parallel, or await them one after another in the same run when order matters. Return your answer and a short sample, not all data, in the same run. Await ordered calls in one script and stop on isError or rejection.",
               "inputSchema": {
                 "type": "object",
                 "properties": {
