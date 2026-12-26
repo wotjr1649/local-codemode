@@ -146,69 +146,69 @@
     },
     {
       "id": "H1",
-      "prompt": "Item ZG-3249: how many units are in stock? Check the registered MCP servers and reply with only the number.",
-      "answer": "312",
+      "prompt": "Can you check the registered MCP servers for how many units of item NB-5685 are in stock? Reply with only the number.",
+      "answer": "235",
       "class": "one-call",
       "trace": [
         {
           "server": "s8",
           "tool": "inventory",
           "arguments": {
-            "item": "ZG-3249"
+            "item": "NB-5685"
           },
-          "resultContains": "312"
+          "resultContains": "235"
         }
       ]
     },
     {
       "id": "H2",
-      "prompt": "Use the MCP server s8. With its tool step, apply step 1, then step 3, then step 7, and reply with only the code that step 7 returns.",
-      "answer": "5109",
+      "prompt": "Use the MCP server s8. With its tool step, apply step 1, then step 4, then step 5, and reply with only the code that step 5 returns.",
+      "answer": "5602",
       "class": "several-call",
       "trace": [
         {
           "server": "s8",
           "tool": "step",
-          "resultContains": "5109"
+          "resultContains": "5602"
         }
       ]
     },
     {
       "id": "H3",
-      "prompt": "Use the MCP server s8. With its tool put, store each of these entries, one call per entry: boar 4, mule 17, hawk 24, gull 95. Reply with only the sum of the receipts of the entries that were stored.",
-      "answer": "19981",
+      "prompt": "Use the MCP server s8. With its tool put, store each of these entries, one call per entry: slug 11, hare 15, mink 10, puma 62. Reply with only the sum of the receipts of the entries that were stored.",
+      "answer": "20022",
       "class": "several-call",
       "trace": [
         {
           "server": "s8",
           "tool": "put",
           "arguments": {
-            "key": "boar",
-            "value": 4
+            "key": "slug",
+            "value": 11
           }
         },
         {
           "server": "s8",
           "tool": "put",
           "arguments": {
-            "key": "mule",
-            "value": 17
+            "key": "hare",
+            "value": 15
           }
         },
         {
           "server": "s8",
           "tool": "put",
           "arguments": {
-            "key": "hawk",
-            "value": 24
+            "key": "mink",
+            "value": 10
           }
         },
         {
           "server": "s8",
           "tool": "put",
           "arguments": {
-            "key": "gull",
-            "value": 95
+            "key": "puma",
+            "value": 62
           },
           "isError": true
         }
@@ -216,14 +216,14 @@
     },
     {
       "id": "H4",
-      "prompt": "Use the MCP server s8. Going by the memo that its tool memo returns, in which month of this year did Arjun join the team? Reply with only the month.",
-      "answer": "May",
+      "prompt": "Use the MCP server s8. Going by the memo that its tool memo returns, at which desk are the parking passes? Complete \"the ___ desk\" with one word.",
+      "answer": "front",
       "class": "one-call",
       "trace": [
         {
           "server": "s8",
           "tool": "memo",
-          "resultContains": "May"
+          "resultContains": "front"
         }
       ]
     },
