@@ -3,7 +3,7 @@ Status: draft
 
 ## Problem
 
-The plugin is installed today from this repository's own marketplace file (`local-codemode@local-codemode`), which follows `main`. The owner wants the plugin listed in the owner's marketplace repository [wotjr1649/marketplace](https://github.com/wotjr1649/marketplace), the way membaton is listed there: each catalog entry is a `git-subdir` source pinned to a release tag and its commit, and users install `<name>@wotjr1649`. That only works when the plugin at a release tag installs the release of that tag. It does not today: the tag v0.5.0 (a45ce10) carries a `plugins/local-codemode/release.json` that still names v0.4.1, because the closing PR after publication moves it (a7244ee). Listing that tag would install the old version. membaton avoids this by committing `release.json` first and tagging that commit; our release flow ([D-18](../../specs/decisions.md#d-18)) tags the commit the tested candidate was built from.
+The plugin is installed today from this repository's own marketplace file (`local-codemode@local-codemode`), which follows `main`. The owner wants the plugin listed in the owner's marketplace repository [wotjr1649/marketplace](https://github.com/wotjr1649/marketplace), the way membaton is listed there: each catalog entry is a `git-subdir` source pinned to a release tag and its commit, and users install `<name>@wotjr1649`. That only works when the plugin at a release tag installs the release of that tag. It does not today: the tag v0.5.0 (a45ce10) carries a `plugins/local-codemode/release.json` that still names v0.4.1, because the closing PR after publication moves it (a7244ee). Listing that tag would install the old version. membaton avoids this by committing `release.json` first and tagging that commit; our release flow ([D-18](../../../specs/decisions.md#d-18)) tags the commit the tested candidate was built from.
 
 ## Outcome
 
@@ -19,7 +19,7 @@ Prospective users who install from the listing; the owner's own install from `lo
 ## Constraints
 
 - D-18 stands where not amended: the publish job publishes only the files its run built and the owner tested, after the owner approves the `release` environment; attestation only after that approval; a published version is never reused; agents never approve.
-- `release.json` is a trust anchor: with `--release-json` the installer runs no `gh attestation verify` and trusts the pinned hashes ([workspace §1](../../specs/workspace.md#1-actual-root-layout)). Whatever puts it into a tagged commit must bind it to the tested, attested files.
+- `release.json` is a trust anchor: with `--release-json` the installer runs no `gh attestation verify` and trusts the pinned hashes ([workspace §1](../../../specs/workspace.md#1-actual-root-layout)). Whatever puts it into a tagged commit must bind it to the tested, attested files.
 - Every write to wotjr1649/marketplace (branch push, PR, merge, rollback) needs its own owner approval; it is a public repository, so a pushed entry may be cached or indexed even after a revert.
 - Checks never read or write the real install `%LOCALAPPDATA%\local-codemode` or the real state `~\.local-codemode`; a Host session started with the plugin runs its hook against the real install, so such a step is owner-run.
 - Public repository: no personal data or machine identifiers in tracked files, commits or PR text.

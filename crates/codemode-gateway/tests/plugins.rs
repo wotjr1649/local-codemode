@@ -1,4 +1,4 @@
-//! S2 plugin files: the marketplace file, the plugin manifest, the one MCP entry, the one hook and the shape of
+//! S2 plugin files: the plugin manifest, the one MCP entry, the one hook and the shape of
 //! `release.json`. Read with serde_json only; nothing is downloaded. The entry is also run against a test root (never
 //! the real `LOCALAPPDATA`) with a stand-in: an executable of this test build, or a copy of the system's `findstr.exe`
 //! where standard input and output are checked.
@@ -42,20 +42,6 @@ fn files_of(dir: &Path, out: &mut Vec<PathBuf>) {
             out.push(path);
         }
     }
-}
-
-#[test]
-fn marketplace_lists_the_one_plugin() {
-    let market = read(&repo().join(".claude-plugin/marketplace.json"));
-    assert_eq!(market["name"], "local-codemode");
-    assert!(market["owner"]["name"].is_string());
-    let [one] = market["plugins"].as_array().unwrap().as_slice() else {
-        panic!("one plugin")
-    };
-    assert_eq!(one["name"], "local-codemode");
-    assert_eq!(one["source"], "./plugins/local-codemode");
-    let source = repo().join(one["source"].as_str().unwrap());
-    assert!(source.join(".claude-plugin/plugin.json").is_file());
 }
 
 #[test]
@@ -472,7 +458,6 @@ fn the_entry_gives_up_with_9009_when_no_pointer_ever_appears() {
 fn no_drive_path_or_user_name() {
     let mut files = Vec::new();
     files_of(&plugin(), &mut files);
-    files.push(repo().join(".claude-plugin/marketplace.json"));
     let user = std::env::var("USERNAME").ok().filter(|u| u.len() >= 3);
     for file in files {
         let text = fs::read_to_string(&file).unwrap();
