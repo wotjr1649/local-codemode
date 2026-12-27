@@ -8,6 +8,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use codemode_gateway::record;
 use codemode_gateway::start::StartError;
 use serde_json::{Value, json};
 
@@ -626,13 +627,30 @@ fn registry_never_prints_a_value() {
     );
     out.push(remote.to_string());
     assert_eq!(gw.end(), 0);
-    out.push(gw.stderr_text());
-    let records: Vec<String> = std::fs::read_dir(install.root.join("records"))
-        .unwrap()
-        .map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap())
-        .collect();
-    assert_eq!(records.len(), 1);
-    out.extend(records);
+    let stderr = gw.stderr_text();
+    out.push(stderr.clone());
+    // One published record. Any other entry is only the temporary file of a write the Gateway reported failed: a
+    // writer still writing at the process exit leaves it (gateway.md §10.6, §10.11). A silent loss still fails.
+    let mut records = Vec::new();
+    for entry in std::fs::read_dir(install.root.join("records")).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if record::parse_file_name(&name).is_some() {
+            assert!(
+                record::read(&entry.path()).is_some(),
+                "the record {name} is a complete valid file"
+            );
+            records.push(name.clone());
+        } else {
+            assert!(
+                name.ends_with(".tmp") && stderr.contains(record::WRITE_FAILED_LINE),
+                "the entry {name} is the temporary file of a write reported failed"
+            );
+        }
+        let bytes = std::fs::read(entry.path()).unwrap();
+        out.push(format!("{name}: {}", String::from_utf8_lossy(&bytes)));
+    }
+    assert_eq!(records.len(), 1, "one record: {records:?}");
     let d = doctor_with(&install, &["--host", "claude-code"], &env);
     assert_eq!(
         (d["servers"].as_u64(), d["servers_unresolved"].as_u64()),
