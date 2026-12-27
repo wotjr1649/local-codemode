@@ -290,7 +290,7 @@ No open disagreement is recorded. These vectors were not run against the impleme
 Changed on 2026-12-26 for version 0.6.4 and run-code-v3. Against the approved bytes, only two things changed: the version
 string, in each vector that carries the version, here and in the `learn/` and `session/` sets, and the `run_code`
 description, in the three vectors that carry it (`25/g-discovery`, `25/g-no-servers`, `26/g-list-downstream-error`;
-`docs/changes/run-code-v3`, spec S1). The table below holds the new hashes.
+`docs/changes/archive/run-code-v3`, spec S1). The table below holds the new hashes.
 
 Approved by the owner on 2026-12-26 (UI), each verified by bytes: the 21 hashes, which are the changed rows below and the
 seven request pins in `tests/support/learn_fake.rs` and `session_fake.rs`.
@@ -304,7 +304,7 @@ In each vector that carries the version, only the version string differs from th
 `learn/` and `session/` sets. The table below holds the new hashes.
 
 Approved by the owner on 2026-12-25 (selection UI, ahead, each verified by bytes), script-console: the hashes of the
-three vectors that carry the `run_code` description (`docs/changes/script-console`, spec S3 option A).
+three vectors that carry the `run_code` description (`docs/changes/archive/script-console`, spec S3 option A).
 
 Approved by the owner on 2026-12-25, version 0.6.1, version string only. In each
 vector that carries the version, only the version string differs from the approved bytes, here and in the `learn/` and
