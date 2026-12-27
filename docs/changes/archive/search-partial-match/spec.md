@@ -30,7 +30,7 @@ No tool has every word of the query; these tools have the most of its words.
 
 ### S3. The `incomplete` member
 
-A search with an `incomplete` member answers as today: the full matches of the ready servers, or no item, with no hint and no partial answer. Why: a server that is pending or unavailable may hold the full match; a partial answer from the others could lead to the wrong tool and would switch to the full match once that server is ready, while `incomplete` already tells the model the search was not whole. Residual: `incomplete` is not only a cold-start state. A server whose link was closed for the process stays `failed` (`ServerUnavailable`) and is not tried again, and a server waiting for a live place while `keepAlive` links hold every place stays `Busy` ([§12.7](../../specs/gateway.md#127-catalog-projection-and-metadata), [§10.6](../../specs/gateway.md#106-synthetic-server-child-supervision-and-the-downstream-connection)). While one registered server stays so, every search of that process carries `incomplete`, and partial answers are off for that process: a missed word costs a request as in v0.6.2. This is accepted to keep the rule simple and never to prefer a partial answer over a full match that a missing server may hold.
+A search with an `incomplete` member answers as today: the full matches of the ready servers, or no item, with no hint and no partial answer. Why: a server that is pending or unavailable may hold the full match; a partial answer from the others could lead to the wrong tool and would switch to the full match once that server is ready, while `incomplete` already tells the model the search was not whole. Residual: `incomplete` is not only a cold-start state. A server whose link was closed for the process stays `failed` (`ServerUnavailable`) and is not tried again, and a server waiting for a live place while `keepAlive` links hold every place stays `Busy` ([§12.7](../../../specs/gateway.md#127-catalog-projection-and-metadata), [§10.6](../../../specs/gateway.md#106-synthetic-server-child-supervision-and-the-downstream-connection)). While one registered server stays so, every search of that process carries `incomplete`, and partial answers are off for that process: a missed word costs a request as in v0.6.2. This is accepted to keep the rule simple and never to prefer a partial answer over a full match that a missing server may hold.
 
 ### S4. A weak match
 
@@ -38,7 +38,7 @@ A short common word (one letter, say) can give many tools the highest count. The
 
 ### S5. CPU
 
-Counting needs each distinct word tested against every tool, where today's `all` stops at the first missing word. The bound is the same product as today's worst case (a query whose words every tool holds, which tests them all): at most 128 words (256 characters) times the catalog's text (at most 8,192 tools, 16 MiB, [gateway §12.7](../../specs/gateway.md#127-catalog-projection-and-metadata)). Distinct words make a repeated word cost once, which today it does not. The search keeps its candidates (tools with count ≥ 1) as today's `''` keeps every tool. The request deadline bounds the rest. No new limit.
+Counting needs each distinct word tested against every tool, where today's `all` stops at the first missing word. The bound is the same product as today's worst case (a query whose words every tool holds, which tests them all): at most 128 words (256 characters) times the catalog's text (at most 8,192 tools, 16 MiB, [gateway §12.7](../../../specs/gateway.md#127-catalog-projection-and-metadata)). Distinct words make a repeated word cost once, which today it does not. The search keeps its candidates (tools with count ≥ 1) as today's `''` keeps every tool. The request deadline bounds the rest. No new limit.
 
 ### S6. Security
 
@@ -67,11 +67,11 @@ Golden vectors: none of their search steps changes (each query has one word or a
 
 ## Contracts changed
 
-[gateway §10.4](../../specs/gateway.md#104-tools-per-mode), the sentence on the hint, replaced by:
+[gateway §10.4](../../../specs/gateway.md#104-tools-per-mode), the sentence on the hint, replaced by:
 
 > A search whose query has at least one word, that matches no tool and has no `incomplete` member, returns instead the tools that hold the most distinct words of the query (each counted once, found as above) when at least one such word is found and at most 20 tools hold that many: those tools, in the same order, on one page with no `next_cursor` (any cursor is past it), and the `hint` member "No tool has every word of the query; these tools have the most of its words." Otherwise it returns no item and adds the `hint` member "No tool has every word of the query: search fewer or other words, or '' for every tool." Only allowed tools in `ready` entries are counted.
 
-A [decisions](../../specs/decisions.md) row, D-36 (text in the [plan](plan.md)); README.md and README.ko.md each gain an "Upgrading to v0.6.3" line.
+A [decisions](../../../specs/decisions.md) row, D-36 (text in the [plan](plan.md)); README.md and README.ko.md each gain an "Upgrading to v0.6.3" line.
 
 ## Preservation
 
