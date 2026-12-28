@@ -4,7 +4,7 @@
 
 A local Code Mode Gateway developed in Rust. In Claude Code and Codex it explores existing MCP tools, combines them with restricted JS code the model writes, and returns only the needed results. Generated code runs only in a fresh JavaScript runtime inside an isolated Worker process; on Windows the Worker is isolated with MXC Native PSEC, and a run is refused when a required capability or a required observation cannot be verified.
 
-From the next release a plainly started `codex` or `claude` can run its scripts here instead of in its built-in code mode ([Scripts of the app itself](#scripts-of-the-app-itself)). It is not in v0.6.4 and has not been tried in the original apps yet.
+From the next release a plainly started `codex` or `claude` can run its scripts here instead of in its built-in code mode ([Scripts of the app itself](#scripts-of-the-app-itself)). It is not in v0.6.4. So far it was tried in the original `codex` and `claude` with a stand-in model only.
 
 ## Current status
 
@@ -102,7 +102,7 @@ status.structuredContent
 
 ## Scripts of the app itself
 
-Not in v0.6.4. Not tried in the original apps yet.
+Not in v0.6.4. Tried in the original `codex` 0.180.0 and `claude` 2.1.358 with a stand-in model that gives fixed answers, synthetic files and a synthetic MCP server. Not tried yet: a signed-in app with a real model, setup on a real account, Codex desktop and the Code tab of Claude Desktop.
 
 `run_code` reaches the MCP servers you registered here. The paths below go further: a script uses the tools of the app's own session, such as file edits and commands. The script runs in the same isolated Worker. Each call goes back to the app, which applies its own rules and asks you as usual. In these sessions the app's own tool list decides what a script can reach, so servers of a project you trusted in the app are included.
 
@@ -129,14 +129,17 @@ $gw = "$bin\$((Get-Content -Raw "$bin\current").Trim())\codemode-gateway.exe"
 Setup does not write your Codex settings. It prints two lines for `config.toml` and the lines they replace. One names a model list with the built-in code mode off, the other stops Codex from starting a background server of its own. Close every `codex` and open it again afterwards.
 
 - It works with `codex.exe` 0.180.0 only. With another version the server does not start, and setup refuses. Update local-codemode to a version that supports your Codex, then run `codex setup --add` again. New models appear only then.
-- Without the server, `codex` is meant to open with `run_code` and without a script tool. After a Codex update check that it still does.
+- Without the server, `codex` opens with `run_code` and without a script tool. After a Codex update check that it still does.
+- If the server ends while `codex` is open, the script fails and `codex` tries to reconnect for about two minutes. Start the server again with `& $gw codex start`.
+- Closing `codex` does not stop its task. Codex lets the task and its script go on in the server, so press Esc first.
+- Codex makes the calls to one MCP server one after another, unless the server's entry in `config.toml` has `supports_parallel_tool_calls = true`.
 - `codex setup --add` ends a server that runs, so close every `codex` first.
 - Commands of a script see the variables of your sign-in, not those you set in the terminal.
 - To remove it, take the two lines out or put your old ones back, then run `& $gw codex remove`. Do this before you uninstall local-codemode.
 
 ### Claude Code
 
-The plugin adds `run_script` when a session starts. Claude Code's own Code Mode has to be off. If it is on, `run_script` is not added and a status line says so. Turn it off as in [Troubleshooting](#troubleshooting) and start a new session. For the Code tab of Claude Desktop, install the plugin from a terminal first and start one session there, because Windows may redirect files that the desktop app installs. Claude Code may ask again for a call that you allowed earlier in the same turn.
+The plugin adds `run_script` when a session starts. Claude Code's own Code Mode has to be off. If it is on, `run_script` is not added and a status line says so. Turn it off as in [Troubleshooting](#troubleshooting) and start a new session. For the Code tab of Claude Desktop, install the plugin from a terminal first and start one session there, because Windows may redirect files that the desktop app installs. Claude Code may ask again for a call that you allowed earlier in the same turn. A call that you refuse fails in the script. A script that catches the failure goes on, so press Esc again to stop it.
 
 ### Limits
 

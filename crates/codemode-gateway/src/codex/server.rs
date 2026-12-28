@@ -52,8 +52,8 @@ pub async fn serve(
             "this Codex version was not tested with local-codemode; nothing was started",
         );
     }
-    if os::answers(&places.socket()) != Some(false) {
-        return End::Refused("another Codex server holds the default socket; stop it first");
+    if let Err(why) = places.is_free() {
+        return End::Refused(why);
     }
     let Ok((listener, address)) = os::listen() else {
         return End::Refused("cannot open a loopback port");

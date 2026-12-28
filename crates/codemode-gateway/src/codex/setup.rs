@@ -68,6 +68,19 @@ impl Places {
             .join("app-server-control.sock")
     }
 
+    /// Whether no server listens where a plain `codex` looks for one.
+    pub fn is_free(&self) -> Result<(), &'static str> {
+        match os::answers(&self.socket()) {
+            Some(false) => Ok(()),
+            Some(true) => Err(
+                "another Codex server holds the default socket; stop it first ('codex app-server daemon stop')",
+            ),
+            None => Err(
+                "the default socket of Codex cannot be checked; the path of its folder may be too long",
+            ),
+        }
+    }
+
     /// The model list of the background server alone: code mode on.
     pub fn scripts(&self) -> PathBuf {
         self.state.join("models-scripts.json")
@@ -259,10 +272,8 @@ pub fn preview(places: &Places, codex: Option<&Path>) -> Result<String, &'static
     if version(codex).as_deref() != Some(TESTED) {
         return Err("this Codex version was not tested with local-codemode; nothing was changed");
     }
-    if !places.is_held() && os::answers(&places.socket()) != Some(false) {
-        return Err(
-            "another Codex server holds the default socket; stop it first ('codex app-server daemon stop')",
-        );
+    if !places.is_held() {
+        places.is_free()?;
     }
     if !may_replace(&places.entry()) {
         return Err(NOT_OURS);
@@ -468,6 +479,10 @@ mod tests {
             .join("../../target/gateway/test-roots")
             .join(format!("codex-setup-{case}"));
         let _ = fs::remove_dir_all(&root);
+        places_in(&root)
+    }
+
+    fn places_in(root: &Path) -> Places {
         let places = Places {
             state: root.join("state"),
             home: root.join("home"),
@@ -620,6 +635,31 @@ mod tests {
         assert!(!places.state.exists());
     }
 
+    /// Run with the first `codex` of `PATH` and an empty `CODEX_HOME`, once for each new version.
+    #[test]
+    #[ignore = "starts the original codex.exe; owner instruction only"]
+    fn the_original_codex_passes_setup_and_removal() {
+        // Short: Windows takes a socket path of at most 107 bytes.
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2);
+        let root = root.unwrap().join("target").join("cx");
+        fs::create_dir(&root).expect("move target/cx of an earlier run away first");
+        let places = places_in(&root);
+        let codex = find(std::env::var_os("PATH").as_deref()).unwrap();
+        let text = preview(&places, Some(&codex)).unwrap();
+        assert!(!places.state.exists() || fs::read_dir(&places.state).unwrap().next().is_none());
+        assert!(!places.entry().exists(), "a preview writes nothing");
+        println!("{text}");
+        add(&places, &codex).unwrap();
+        assert!(places.entry().exists());
+        // Kept beside for a run of the app.
+        for list in [places.direct(), places.scripts()] {
+            assert!(fs::metadata(&list).unwrap().len() > 10_000);
+            fs::copy(&list, places.home.join(list.file_name().unwrap())).unwrap();
+        }
+        println!("{}", remove(&places).unwrap());
+        assert!(!places.entry().exists() && !places.state.exists());
+    }
+
     #[test]
     fn codex_is_the_first_one_on_the_path_and_no_script() {
         let places = places("find");
@@ -635,6 +675,7 @@ mod tests {
         assert_eq!(found(&[script, exe]), None);
         assert_eq!(found(&[&places.state]), None);
         assert!(preview(&places, None).is_err());
+        assert!(places.is_free().unwrap_err().contains("too long"));
         assert!(may_replace(&places.startup.join("none.cmd")));
     }
 }

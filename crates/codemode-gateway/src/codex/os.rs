@@ -85,7 +85,7 @@ fn row(table: &[u32], client: SocketAddrV4, server: SocketAddrV4) -> Option<u32>
         .map(|row| row[5])
 }
 
-/// Whether a server listens on the Unix socket at `path`; None when the path cannot be one.
+/// Whether a server listens on the Unix socket at `path`; None when that cannot be told, as with a path too long for one.
 pub fn answers(path: &Path) -> Option<bool> {
     let mut address = SOCKADDR_UN {
         sun_family: ADDRESS_FAMILY(AF_UNIX),
