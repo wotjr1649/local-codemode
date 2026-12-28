@@ -11,7 +11,7 @@ publish = false
 
 # Every version, feature and source below must stay inside the owner-approved trust review record (workspace.md §2).
 [workspace.dependencies]
-rmcp = { version = "=3.13.0", default-features = false, features = ["server", "transport-child-process"] }
+rmcp = { version = "=3.16.0", default-features = false, features = ["server", "transport-child-process"] }
 tokio = { version = "=1.54.1", default-features = false, features = ["rt", "io-std", "io-util", "process", "sync", "time", "macros", "net"] }
 rustls = { version = "=0.23.49", default-features = false, features = ["ring", "std"] }
 tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring"] }
