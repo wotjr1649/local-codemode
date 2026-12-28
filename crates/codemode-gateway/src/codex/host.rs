@@ -45,6 +45,7 @@ pub struct Host {
     sessions: Mutex<HashMap<String, Arc<Open>>>,
     /// What the App Server sent and is still used.
     received: Arc<Backlog>,
+    answered: AtomicU64,
 }
 
 /// A message on its way to the app, with the invocation it makes.
@@ -102,7 +103,7 @@ fn remember(ids: &mut HashSet<String>, id: String) {
 }
 
 /// Unique, not secret: only the verified App Server is ever read.
-fn unique() -> u64 {
+pub fn unique() -> u64 {
     RandomState::new().hash_one(0_u8)
 }
 
@@ -132,7 +133,13 @@ impl Host {
             engine,
             sessions: Mutex::default(),
             received: Arc::default(),
+            answered: AtomicU64::new(0),
         })
+    }
+
+    /// How many calls of scripts that run here got the app's answer.
+    pub fn answered(&self) -> u64 {
+        self.answered.load(Ordering::Relaxed)
     }
 
     /// Serves one connection of the App Server until it ends. Its open sessions end with it.
@@ -460,6 +467,7 @@ impl Host {
         // An answer that crossed the script's end finds no call: that is no fault of the app.
         let call = lock(&open.invocations).remove(&done.invocation);
         if let Some((script, call)) = call {
+            self.answered.fetch_add(1, Ordering::Relaxed);
             script.answer(call, answer);
         }
         Ok(Message::default())
@@ -1019,6 +1027,7 @@ mod tests {
         let mut other = session(&mut client).await;
         assert_ne!(open.id, other.id);
         let (mut run, mut core, call) = calling(&mut client, &mut open, &mut peers, 1).await;
+        assert_eq!(host.answered(), 0, "a script that only started is no proof");
         let texts = texts(&call, [1, 2, 3, 5, 8]).unwrap();
         assert_eq!(
             texts,
@@ -1055,6 +1064,7 @@ mod tests {
             "0"
         );
         assert_eq!(core.answer().await, (0, json!({"v": {"v": 1}})));
+        assert_eq!(host.answered(), 1);
         core.call(0, 1, json!({"n": "note"})).await;
         core.call(0, 2, json!({"d": 1, "o": [{"i": "data:x", "q": "high"}]}))
             .await;

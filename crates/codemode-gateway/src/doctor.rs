@@ -122,11 +122,12 @@ fn run_core_doctor(install: &Path, timeout: Duration) -> Option<Vec<u8>> {
     if let Some(root) = std::env::var_os("SystemRoot") {
         command.env("SystemRoot", root);
     }
-    output(command, CORE_DOCTOR_CAP, timeout)
+    // The core says what it found even when it ends with an error.
+    output(command, CORE_DOCTOR_CAP, timeout).map(|(_, said)| said)
 }
 
-/// What a child wrote to stdout by its end: at most `cap` bytes, within `timeout`; the child is killed otherwise.
-pub fn output(mut command: Command, cap: usize, timeout: Duration) -> Option<Vec<u8>> {
+/// Whether a child ended with success, and what it wrote to stdout by its end: at most `cap` bytes, within `timeout`; the child is killed otherwise.
+pub fn output(mut command: Command, cap: usize, timeout: Duration) -> Option<(bool, Vec<u8>)> {
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -154,7 +155,7 @@ pub fn output(mut command: Command, cap: usize, timeout: Duration) -> Option<Vec
     // The reply ended (EOF or over the cap); the child must also end inside the same bound.
     loop {
         match child.try_wait() {
-            Ok(Some(_)) if bytes.len() <= cap => return Some(bytes),
+            Ok(Some(status)) if bytes.len() <= cap => return Some((status.success(), bytes)),
             Ok(None) if bytes.len() <= cap && Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(10));
             }
