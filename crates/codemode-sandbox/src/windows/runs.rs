@@ -1126,22 +1126,45 @@ mod tests {
         }
     }
 
-    /// With the owner that Windows gives the files of this process: the user, or the Administrators group on an elevated CI
-    /// runner.
     fn real_fs() -> NtRuns {
-        use crate::windows::process::{sid_string, token_info};
+        // SAFETY: the current process pseudo handle needs no closing.
+        let user = crate::windows::process::token_facts(unsafe { GetCurrentProcess() })
+            .expect("token")
+            .user;
+        NtRuns { user }
+    }
+
+    /// Makes the user the owner of the files this process creates, as for a real Host. An elevated process, such as a CI
+    /// runner, gives them to the Administrators group instead.
+    fn own_new_files() {
+        use crate::windows::process::token_info;
         use std::os::windows::io::FromRawHandle;
-        use windows_sys::Win32::Security::{TOKEN_OWNER, TOKEN_QUERY, TokenOwner};
+        use windows_sys::Win32::Security::{
+            SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER,
+            TokenOwner, TokenUser,
+        };
         use windows_sys::Win32::System::Threading::OpenProcessToken;
         let mut raw = null_mut();
+        let access = TOKEN_QUERY | TOKEN_ADJUST_DEFAULT;
         // SAFETY: the current process pseudo handle needs no closing, and the out pointer is a live local.
-        check(unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw) }).unwrap();
+        check(unsafe { OpenProcessToken(GetCurrentProcess(), access, &mut raw) }).unwrap();
         // SAFETY: the call succeeded, so this is the only owner of the handle.
         let token = unsafe { OwnedHandle::from_raw_handle(raw) };
-        let owner = token_info(token.as_raw_handle(), TokenOwner).unwrap();
-        // SAFETY: the aligned buffer was filled for TokenOwner, and it outlives the read of the SID it holds.
-        let user = sid_string(unsafe { (*owner.as_ptr().cast::<TOKEN_OWNER>()).Owner }).unwrap();
-        NtRuns { user }
+        let user = token_info(token.as_raw_handle(), TokenUser).unwrap();
+        let owner = TOKEN_OWNER {
+            // SAFETY: the aligned buffer was filled for TokenUser.
+            Owner: unsafe { (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid },
+        };
+        // SAFETY: the structure has the stated size, and the SID it points to lives in `user` for the whole call.
+        check(unsafe {
+            SetTokenInformation(
+                token.as_raw_handle(),
+                TokenOwner,
+                (&raw const owner).cast(),
+                size_of::<TOKEN_OWNER>() as u32,
+            )
+        })
+        .unwrap();
     }
 
     /// The real handle-based cleanup on a test directory: the three stale shapes are removed with the files the drop sequence
@@ -1150,6 +1173,7 @@ mod tests {
     fn the_real_cleanup_removes_the_three_shapes_and_lists_what_it_cannot() {
         use std::fs;
         use std::os::windows::fs::OpenOptionsExt;
+        own_new_files();
         let scratch = Scratch::new();
         let runs = scratch.runs();
         let id = |n: u8| format!("{n:032x}");
