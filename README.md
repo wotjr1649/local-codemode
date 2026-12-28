@@ -4,7 +4,7 @@
 
 A local Code Mode Gateway developed in Rust. In Claude Code and Codex it explores existing MCP tools, combines them with restricted JS code the model writes, and returns only the needed results. Generated code runs only in a fresh JavaScript runtime inside an isolated Worker process; on Windows the Worker is isolated with MXC Native PSEC, and a run is refused when a required capability or a required observation cannot be verified.
 
-From the next release a plainly started `codex` or `claude` can run its scripts here instead of in its built-in code mode ([Scripts of the app itself](#scripts-of-the-app-itself)). It is not in v0.6.4. So far it was tried in the original `codex` and `claude` with a stand-in model only.
+From the next release a plainly started `codex` or `claude` can run its scripts here instead of in its built-in code mode ([Scripts of the app itself](#scripts-of-the-app-itself)). It is not in v0.6.4. It was tried in the original apps, signed in and with real models, on one PC.
 
 ## Current status
 
@@ -56,7 +56,7 @@ Append `--purge` (and `--yes`) to delete the state and the install root as well.
 
 ## Host plugin
 
-One plugin folder, `plugins/local-codemode`, serves both Hosts. It is listed in the owner's marketplace [wotjr1649/marketplace](https://github.com/wotjr1649/marketplace) as `local-codemode@wotjr1649`, pinned to a release tag; the catalog moves to a new tag only after that release is checked, so the plugin can trail the latest release. Claude Code takes the MCP entry from `.mcp.json` and Codex from `.codex-plugin/plugin.json`; the two differ in how they name `cmd.exe` and in Codex's `omit_tools_from`, and the hook is shared. The plugin starts the installed Gateway through a fixed `cmd.exe` entry that reads `%LOCALAPPDATA%\local-codemode\bin\current` and runs only the `codemode-gateway.exe` in the version directory it names, exiting with 9009 when that file is missing (it never falls back to another `PATH` entry), keeps the Host's working directory and passes no `--host`, `cwd` or environment key. It sets the two tool timeout keys, `timeout` 3720000 (milliseconds, Claude Code) and `tool_timeout_sec` 3720 (Codex), so that a long script is not cut off by the Host; for Codex it also sets `omit_tools_from` `["deferred"]`, so that `run_code` is in the first request. Claude Code starts `%SystemRoot%\System32\cmd.exe` and ignores `LOCALAPPDATA` and `SystemRoot` from project settings, so a project's `PATH` setting cannot replace the entry's `cmd.exe`. Codex finds `cmd.exe` through its own `PATH`: your `PATH` chooses it, and we found no way for a repository to change that (source and test, Codex 0.180.0). Other programs that a Host starts by bare name still follow the Host's `PATH` ([workspace §1](docs/specs/workspace.md#1-actual-root-layout)).
+One plugin folder, `plugins/local-codemode`, serves both Hosts. It is listed in the owner's marketplace [wotjr1649/marketplace](https://github.com/wotjr1649/marketplace) as `local-codemode@wotjr1649`, pinned to a release tag; the catalog moves to a new tag only after that release is checked, so the plugin can trail the latest release. Claude Code takes the MCP entry from `.mcp.json` and Codex from `.codex-plugin/plugin.json`; the two differ in how they name `cmd.exe` and in Codex's `omit_tools_from`, and the hook is shared. The plugin starts the installed Gateway through a fixed `cmd.exe` entry that reads `%LOCALAPPDATA%\local-codemode\bin\current` and runs only the `codemode-gateway.exe` in the version directory it names, exiting with 9009 when that file is missing (it never falls back to another `PATH` entry), keeps the Host's working directory and passes no `--host`, `cwd` or environment key. It sets the two tool timeout keys, `timeout` 3720000 (milliseconds, Claude Code) and `tool_timeout_sec` 3720 (Codex), so that a long script is not cut off by the Host; for Codex it also sets `omit_tools_from` `["deferred", "code_mode"]`, so that `run_code` is in the first request and stays out of Codex's own script tool. Claude Code starts `%SystemRoot%\System32\cmd.exe` and ignores `LOCALAPPDATA` and `SystemRoot` from project settings, so a project's `PATH` setting cannot replace the entry's `cmd.exe`. Codex finds `cmd.exe` through its own `PATH`: your `PATH` chooses it, and we found no way for a repository to change that (source and test, Codex 0.180.0). Other programs that a Host starts by bare name still follow the Host's `PATH` ([workspace §1](docs/specs/workspace.md#1-actual-root-layout)).
 
 - Claude Code: `claude plugin marketplace add wotjr1649/marketplace`, then `claude plugin install local-codemode@wotjr1649`. Update: `claude plugin marketplace update wotjr1649`, then `claude plugin update local-codemode@wotjr1649`; the new version loads in the next session. Remove: `claude plugin uninstall local-codemode@wotjr1649`. The default install scope is `user`, which loads codemode in every Claude Code session on this PC; `--scope local` (or `project`) limits it to one directory. A running session keeps its Gateway until codemode is disabled there (`/mcp`) or the session ends.
 - Codex: `codex plugin marketplace add wotjr1649/marketplace`, then `codex plugin add local-codemode@wotjr1649` (`codex plugin list` shows it installed and enabled); review and trust its hook in `/hooks`. Update: `codex plugin marketplace upgrade wotjr1649`, then `codex plugin add local-codemode@wotjr1649`, and trust a changed hook again. Remove: `codex plugin remove local-codemode@wotjr1649`, and `codex plugin marketplace remove wotjr1649` when no other plugin of that marketplace is used.
@@ -102,7 +102,7 @@ status.structuredContent
 
 ## Scripts of the app itself
 
-Not in v0.6.4. Tried in the original `codex` 0.180.0 and `claude` 2.1.358 with a stand-in model that gives fixed answers, synthetic files and a synthetic MCP server. Not tried yet: a signed-in app with a real model, setup on a real account, Codex desktop and the Code tab of Claude Desktop.
+Not in v0.6.4. Tried on one PC with synthetic files and a synthetic MCP server. Signed in and with real models, `codex` 0.180.0, `claude` 2.1.358 and the Code tab of Claude Desktop each did a mixed task in one script, and Codex desktop called `run_code`. Setup and removal ran once on a real account. Refusing and stopping were tried with a real model in the Code tab, and in the two terminal apps with a stand-in model that gives fixed answers.
 
 `run_code` reaches the MCP servers you registered here. The paths below go further: a script uses the tools of the app's own session, such as file edits and commands. The script runs in the same isolated Worker. Each call goes back to the app, which applies its own rules and asks you as usual. In these sessions the app's own tool list decides what a script can reach, so servers of a project you trusted in the app are included.
 
@@ -110,8 +110,8 @@ Not in v0.6.4. Tried in the original `codex` 0.180.0 and `claude` 2.1.358 with a
 |---|---|
 | Codex CLI | Scripts over the tools that Codex gives them, after the setup below |
 | Claude Code, terminal | The tool `run_script` over the tools of the session, with the plugin. `Workflow` and local-codemode's own tools are left out |
-| Claude Desktop, Code tab (local session) | The same plugin. If the tab cannot run it, `run_code` and MCP tools remain |
-| Codex desktop | `run_code` over your MCP servers. File edits and commands stay separate calls |
+| Claude Desktop, Code tab (local session) | The same plugin and `run_script` |
+| Codex desktop | `run_code` over your MCP servers. File edits and commands stay separate calls. The app's own JavaScript tools `node_repl` and `cua_repl` stay on, and scripts given to them do not run here |
 
 Chat and Cowork in Claude Desktop, Claude's dynamic workflows, cloud, WSL and SSH sessions and elevated terminals are not covered.
 
@@ -132,6 +132,7 @@ Setup does not write your Codex settings. It prints two lines for `config.toml` 
 - Without the server, `codex` opens with `run_code` and without a script tool. After a Codex update check that it still does.
 - If the server ends while `codex` is open, the script fails and `codex` tries to reconnect for about two minutes. Start the server again with `& $gw codex start`.
 - Closing `codex` does not stop its task. Codex lets the task and its script go on in the server, so press Esc first.
+- With the server, `codex` offers `exec` and `run_code` side by side. `exec` reaches files, commands and the servers in `config.toml`, and `run_code` only the servers you registered here. If an AGENTS.md tells the model to use `run_code`, it may fail at a task with files.
 - Codex makes the calls to one MCP server one after another, unless the server's entry in `config.toml` has `supports_parallel_tool_calls = true`.
 - `codex setup --add` ends a server that runs, so close every `codex` first.
 - Commands of a script see the variables of your sign-in, not those you set in the terminal.

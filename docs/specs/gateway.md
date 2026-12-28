@@ -317,7 +317,7 @@ This section is the binding contract of the first M2 change as P4 amends it: the
   Host name. With at most 64 IDs of at most 32 bytes the text is at most 2,446 ASCII characters, and no ID is left out.
   It describes the running snapshot; a settings change shows from the next process (§12.2). H sends no instructions.
 - Loading from the first request: G sets `_meta` `anthropic/alwaysLoad` on `run_code` only, and the Codex plugin manifest
-  sets `omit_tools_from` `["deferred"]` in its server entry ([workspace §1](workspace.md#1-actual-root-layout)).
+  sets `omit_tools_from` `["deferred", "code_mode"]` in its server entry ([workspace §1](workspace.md#1-actual-root-layout)).
 - H lists one tool per tool that is allowed and in the `ready` catalog entries of the effective servers
   ([§12.7](#127-catalog-projection-and-metadata)), in server-ID order and each server's order, named
   `<server_id>__<tool_id>`, with title, description, inputSchema and outputSchema. A later H tools/list answers at once from

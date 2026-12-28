@@ -4,7 +4,7 @@
 
 Rust로 개발하는 로컬 Code Mode Gateway다. Claude Code와 Codex에서 기존 MCP 도구를 탐색하고, 모델이 쓴 제한된 JS 코드로 조합해 필요한 결과만 돌려주도록 한다. 생성 코드는 격리된 Worker 프로세스 안에서 매번 새로 만드는 JavaScript runtime에서만 돈다. Windows에서는 Worker를 MXC Native PSEC로 격리하며, 필요한 capability나 필수 관측을 검증할 수 없으면 실행을 거부한다.
 
-다음 릴리스부터는 옵션 없이 실행한 `codex`나 `claude`의 스크립트를 앱의 내장 코드 모드 대신 여기서 실행할 수 있다([앱 자체의 스크립트](#앱-자체의-스크립트)). v0.6.4에는 들어 있지 않다. 지금까지는 원본 `codex`와 `claude`에서 대역 모델로만 시험했다.
+다음 릴리스부터는 옵션 없이 실행한 `codex`나 `claude`의 스크립트를 앱의 내장 코드 모드 대신 여기서 실행할 수 있다([앱 자체의 스크립트](#앱-자체의-스크립트)). v0.6.4에는 들어 있지 않다. PC 한 대에서, 로그인한 원본 앱과 실제 모델로 시험했다.
 
 ## 현재 상태
 
@@ -56,7 +56,7 @@ $bin = "$env:LOCALAPPDATA\local-codemode\bin"
 
 ## Host 플러그인
 
-플러그인 폴더 `plugins/local-codemode` 하나가 두 Host를 모두 맡는다. 이 플러그인은 소유자의 마켓플레이스 [wotjr1649/marketplace](https://github.com/wotjr1649/marketplace)에 `local-codemode@wotjr1649`로 등록돼 있고 릴리스 태그에 고정된다. 카탈로그는 새 릴리스를 확인한 뒤에야 새 태그로 옮기므로 플러그인이 최신 릴리스보다 뒤처질 수 있다. MCP 진입점은 Claude Code가 `.mcp.json`에서, Codex가 `.codex-plugin/plugin.json`에서 읽는다. 두 진입점은 `cmd.exe`를 지정하는 방식과 Codex의 `omit_tools_from`이 다르며, hook은 두 Host가 같은 것을 쓴다. 플러그인은 고정된 `cmd.exe` 진입점으로 설치된 Gateway를 시작한다. 이 진입점은 `%LOCALAPPDATA%\local-codemode\bin\current`를 읽어 그것이 가리키는 버전 디렉터리의 `codemode-gateway.exe`만 실행하고 그 파일이 없으면 9009로 끝나며(다른 `PATH` 항목으로 대체하지 않는다), Host의 작업 디렉터리를 유지하고, `--host`, `cwd`, 환경 키는 넘기지 않는다. 긴 스크립트를 Host가 중간에 끊지 않도록 도구 시간 제한 키 두 개, `timeout` 3720000(밀리초, Claude Code)과 `tool_timeout_sec` 3720(Codex)을 설정한다. Codex에는 `omit_tools_from` `["deferred"]`도 설정해 `run_code`가 첫 요청에 들어가게 한다. Claude Code는 `%SystemRoot%\System32\cmd.exe`를 바로 지정해 실행하고, 프로젝트 설정에 적힌 `LOCALAPPDATA`와 `SystemRoot`는 무시한다. 그래서 프로젝트의 `PATH` 설정으로는 이 `cmd.exe`를 바꿔치기할 수 없다. Codex는 자신의 `PATH`에서 `cmd.exe`를 찾으므로, 어느 `cmd.exe`를 쓸지는 사용자의 `PATH`가 정한다. 저장소가 이 `PATH`를 바꿀 방법은 찾지 못했다(Codex 0.180.0의 소스와 시험 기준). Host가 이름만으로 실행하는 다른 프로그램은 여전히 Host의 `PATH`를 따른다([workspace §1](docs/specs/workspace.md#1-actual-root-layout)).
+플러그인 폴더 `plugins/local-codemode` 하나가 두 Host를 모두 맡는다. 이 플러그인은 소유자의 마켓플레이스 [wotjr1649/marketplace](https://github.com/wotjr1649/marketplace)에 `local-codemode@wotjr1649`로 등록돼 있고 릴리스 태그에 고정된다. 카탈로그는 새 릴리스를 확인한 뒤에야 새 태그로 옮기므로 플러그인이 최신 릴리스보다 뒤처질 수 있다. MCP 진입점은 Claude Code가 `.mcp.json`에서, Codex가 `.codex-plugin/plugin.json`에서 읽는다. 두 진입점은 `cmd.exe`를 지정하는 방식과 Codex의 `omit_tools_from`이 다르며, hook은 두 Host가 같은 것을 쓴다. 플러그인은 고정된 `cmd.exe` 진입점으로 설치된 Gateway를 시작한다. 이 진입점은 `%LOCALAPPDATA%\local-codemode\bin\current`를 읽어 그것이 가리키는 버전 디렉터리의 `codemode-gateway.exe`만 실행하고 그 파일이 없으면 9009로 끝나며(다른 `PATH` 항목으로 대체하지 않는다), Host의 작업 디렉터리를 유지하고, `--host`, `cwd`, 환경 키는 넘기지 않는다. 긴 스크립트를 Host가 중간에 끊지 않도록 도구 시간 제한 키 두 개, `timeout` 3720000(밀리초, Claude Code)과 `tool_timeout_sec` 3720(Codex)을 설정한다. Codex에는 `omit_tools_from` `["deferred", "code_mode"]`도 설정해 `run_code`가 첫 요청에 들어가고 Codex 자체 스크립트 도구 안에는 나오지 않게 한다. Claude Code는 `%SystemRoot%\System32\cmd.exe`를 바로 지정해 실행하고, 프로젝트 설정에 적힌 `LOCALAPPDATA`와 `SystemRoot`는 무시한다. 그래서 프로젝트의 `PATH` 설정으로는 이 `cmd.exe`를 바꿔치기할 수 없다. Codex는 자신의 `PATH`에서 `cmd.exe`를 찾으므로, 어느 `cmd.exe`를 쓸지는 사용자의 `PATH`가 정한다. 저장소가 이 `PATH`를 바꿀 방법은 찾지 못했다(Codex 0.180.0의 소스와 시험 기준). Host가 이름만으로 실행하는 다른 프로그램은 여전히 Host의 `PATH`를 따른다([workspace §1](docs/specs/workspace.md#1-actual-root-layout)).
 
 - Claude Code: `claude plugin marketplace add wotjr1649/marketplace` 다음에 `claude plugin install local-codemode@wotjr1649`. 갱신: `claude plugin marketplace update wotjr1649` 다음에 `claude plugin update local-codemode@wotjr1649`. 새 버전은 다음 세션에서 불러온다. 제거: `claude plugin uninstall local-codemode@wotjr1649`. 기본 설치 범위는 `user`이며, 이 PC의 모든 Claude Code 세션에 codemode를 불러온다. `--scope local`(또는 `project`)로 한 디렉터리에 한정할 수 있다. 실행 중인 세션은 그 세션에서 codemode를 끄거나(`/mcp`) 세션이 끝날 때까지 Gateway를 유지한다.
 - Codex: `codex plugin marketplace add wotjr1649/marketplace` 다음에 `codex plugin add local-codemode@wotjr1649`(`codex plugin list`에 설치됨·사용 설정됨으로 표시된다). hook은 `/hooks`에서 검토하고 신뢰한다. 갱신: `codex plugin marketplace upgrade wotjr1649` 다음에 `codex plugin add local-codemode@wotjr1649`를 실행하고, 바뀐 hook은 다시 신뢰한다. 제거: `codex plugin remove local-codemode@wotjr1649`, 그리고 그 마켓플레이스의 다른 플러그인을 쓰지 않으면 `codex plugin marketplace remove wotjr1649`.
@@ -102,7 +102,7 @@ status.structuredContent
 
 ## 앱 자체의 스크립트
 
-v0.6.4에는 없다. 원본 `codex` 0.180.0과 `claude` 2.1.358에서, 정해진 답만 하는 대역 모델과 합성 파일, 합성 MCP 서버로 시험했다. 로그인한 앱과 실제 모델, 실제 계정에서의 설정, Codex 데스크톱, Claude Desktop의 Code 탭은 아직 시험하지 않았다.
+v0.6.4에는 없다. PC 한 대에서 합성 파일과 합성 MCP 서버로 시험했다. 로그인한 앱과 실제 모델로, `codex` 0.180.0과 `claude` 2.1.358, Claude Desktop의 Code 탭은 각각 스크립트 하나로 섞인 작업을 마쳤고 Codex 데스크톱은 `run_code`를 불렀다. 설정과 제거는 실제 계정에서 한 번 실행했다. 거절과 중지는 Code 탭에서는 실제 모델로, 터미널 앱 둘에서는 정해진 답만 하는 대역 모델로 시험했다.
 
 `run_code`는 여기에 등록한 MCP 서버만 쓴다. 아래 경로는 더 넓다. 스크립트가 파일 수정이나 명령 실행처럼 앱 세션이 가진 도구를 쓴다. 스크립트는 같은 격리된 Worker에서 돈다. 각 호출은 앱으로 돌아가고, 앱이 자기 규칙을 적용하고 평소처럼 사용자에게 묻는다. 이 세션에서는 앱의 도구 목록이 스크립트가 쓸 수 있는 범위를 정하므로, 앱에서 신뢰한 프로젝트의 서버도 포함된다.
 
@@ -110,8 +110,8 @@ v0.6.4에는 없다. 원본 `codex` 0.180.0과 `claude` 2.1.358에서, 정해진
 |---|---|
 | Codex CLI | 아래 설정을 마치면, Codex가 스크립트에 제공하는 도구를 쓰는 스크립트 |
 | Claude Code 터미널 | 플러그인의 `run_script` 도구로 세션의 도구를 쓰는 스크립트. `Workflow`와 local-codemode 자신의 도구는 빠진다 |
-| Claude Desktop의 Code 탭(로컬 세션) | 같은 플러그인. 탭에서 실행할 수 없으면 `run_code`와 MCP 도구만 남는다 |
-| Codex 데스크톱 | 등록한 MCP 서버를 쓰는 `run_code`. 파일 수정과 명령은 따로 호출한다 |
+| Claude Desktop의 Code 탭(로컬 세션) | 같은 플러그인과 `run_script` |
+| Codex 데스크톱 | 등록한 MCP 서버를 쓰는 `run_code`. 파일 수정과 명령은 따로 호출한다. 앱 자체의 JavaScript 도구 `node_repl`과 `cua_repl`은 켜진 채 남고, 거기에 준 스크립트는 여기서 실행되지 않는다 |
 
 Claude Desktop의 Chat과 Cowork, Claude의 dynamic workflow, 클라우드·WSL·SSH 세션, 관리자 권한 터미널은 다루지 않는다.
 
@@ -132,6 +132,7 @@ Codex 설정은 직접 바꾸지 않는다. `config.toml`에 넣을 두 줄과 �
 - 서버가 없으면 `codex`는 스크립트 도구 없이 `run_code`를 갖고 열린다. Codex를 업데이트한 뒤에는 그대로인지 확인한다.
 - `codex`가 열려 있을 때 서버가 끝나면 스크립트는 실패하고, `codex`는 2분쯤 다시 연결을 시도한다. `& $gw codex start`로 서버를 다시 시작한다.
 - `codex`를 닫아도 작업은 멈추지 않는다. Codex가 작업과 스크립트를 서버에서 계속하므로, 멈추려면 먼저 Esc를 누른다.
+- 서버가 있으면 `codex`에 `exec`와 `run_code`가 함께 나온다. `exec`는 파일, 명령, `config.toml`의 서버를 쓰고, `run_code`는 여기에 등록한 서버만 쓴다. AGENTS.md에 `run_code`를 쓰라고 적혀 있으면 모델이 파일이 필요한 작업에 실패할 수 있다.
 - Codex는 한 MCP 서버로 가는 호출을 하나씩 차례로 한다. 동시에 하려면 `config.toml`의 그 서버 항목에 `supports_parallel_tool_calls = true`를 넣는다.
 - `codex setup --add`는 실행 중인 서버를 끝내므로 열려 있는 `codex`를 먼저 모두 닫는다.
 - 스크립트가 실행한 명령은 터미널에서 지정한 변수가 아니라 로그인할 때의 변수를 본다.
