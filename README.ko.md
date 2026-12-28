@@ -129,7 +129,7 @@ $gw = "$bin\$((Get-Content -Raw "$bin\current").Trim())\codemode-gateway.exe"
 
 Codex 설정은 직접 바꾸지 않는다. `config.toml`에 넣을 두 줄과 그 줄이 대신하는 기존 줄을 출력한다. 하나는 내장 코드 모드를 끈 모델 목록을 가리키고, 다른 하나는 Codex가 자기 백그라운드 서버를 띄우지 않게 한다. 넣은 뒤에는 열려 있는 `codex`를 모두 닫고 다시 연다.
 
-- `codex.exe` 0.180.0에서만 동작한다. 버전이 다르면 서버가 시작하지 않고 설정도 거절된다. 쓰는 Codex를 지원하는 버전으로 local-codemode를 업데이트한 뒤 `codex setup --add`를 다시 실행한다. 새 모델도 그때 나타난다.
+- `codex.exe` 0.180.0 이상에서 동작한다. 서버는 다른 버전으로 처음 시작할 때 모델과 로그인 없이 시험 스크립트 하나를 그 Codex로 실행하고 모델 목록을 새로 만든다. PC 전체에 적용되는 Codex 설정에 MCP 서버가 있으면 이때 한 번 켜질 수 있다. 스크립트가 여기서 실행되지 않으면 서버는 시작하지 않고, `& $gw codex start`가 이유를 알려 준다. 그러면 `codex`는 local-codemode를 업데이트할 때까지 스크립트 없이 동작한다. Codex를 업데이트한 뒤에는 Windows에 다시 로그인하거나 `& $gw codex setup --add`를 실행한다. 이미 실행 중인 서버는 이전 버전으로 계속 동작한다.
 - 서버가 없으면 `codex`는 스크립트 도구 없이 `run_code`를 갖고 열린다. Codex를 업데이트한 뒤에는 그대로인지 확인한다.
 - `codex`가 열려 있을 때 서버가 끝나면 스크립트는 실패하고, `codex`는 2분쯤 다시 연결을 시도한다. `& $gw codex start`로 서버를 다시 시작한다.
 - `codex`를 닫아도 작업은 멈추지 않는다. Codex가 작업과 스크립트를 서버에서 계속하므로, 멈추려면 먼저 Esc를 누른다.
@@ -277,7 +277,7 @@ IPv4 루프백, IPv6 루프백, 자체 주소에서 OS 오류 코드 없는 연�
 | [conformance](docs/specs/conformance.md) | Native conformance case·명령(C-nn)·판정·N-08 관측기·회귀 규칙·합성 N-10 증거 행·Learn 행렬(§9) |
 | [run-code](docs/specs/run-code.md) | `run-code`·`relay` 실행 경로·Worker JS 표면·Mock Broker 인가·Host 중계·고정 fixture와 중계 fixture 기대·알려진 한계 |
 | [gateway](docs/specs/gateway.md) | Gateway·Broker 설계 입력(실행 권한 없음, §10과 §11은 두 M2 change의 구속 계약이며 §11은 `run_code` 중계, §12는 P4가 고친 M3 인가 계약(등록이 곧 권한), §13은 등록한 HTTP 서버의 피어로 처음엔 Microsoft Learn용으로 만든 것): 실행 모드 G/H/X·인가·예산·단계별 MCP 기능·관문 N-10–N-12·Host 지원표 |
-| [decisions](docs/specs/decisions.md) | 사용자 설계 결정 D-1–D-44 |
+| [decisions](docs/specs/decisions.md) | 사용자 설계 결정 D-1–D-45 |
 
 현재 change는 요청이나 브랜치가 가리키는 `docs/changes/<id>/` 폴더다. 끝난 change는 `docs/changes/archive/<id>/`로 옮겨 intent·spec·plan만 이력으로 남고, 종료 요약은 Git 이력에 있다.
 

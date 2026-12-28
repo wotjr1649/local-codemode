@@ -18,8 +18,10 @@ use crate::exec::Engine;
 use crate::job::{JobProvider, SelfJob};
 use crate::run::CoreLaunch;
 
-/// The one Codex version whose connection protocol was tested.
-pub const TESTED: &str = "0.180.0";
+/// The first Codex version whose connection protocol was tested. A later one has to pass the check first.
+const OLDEST: [u32; 3] = [0, 180, 0];
+pub const TOO_OLD: &str =
+    "scripts of Codex need codex 0.180.0 or later; nothing was started or changed";
 
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -36,6 +38,19 @@ pub enum End {
     Refused(&'static str),
 }
 
+/// Whether `version` is not older than the oldest one. A pre-release comes before its release.
+pub fn is_supported(version: &str) -> bool {
+    let version = version.split('+').next().unwrap_or_default();
+    let (numbers, is_release) = match version.split_once('-') {
+        Some((numbers, _)) => (numbers, false),
+        None => (version, true),
+    };
+    let numbers: Option<Vec<u32>> = numbers.split('.').map(|part| part.parse().ok()).collect();
+    numbers.is_some_and(|numbers| {
+        numbers.len() == 3 && (numbers.as_slice(), is_release) >= (&OLDEST[..], true)
+    })
+}
+
 /// Runs the server until its end. The caller holds the `running` file.
 pub async fn serve(
     install: PathBuf,
@@ -47,18 +62,37 @@ pub async fn serve(
     if SelfJob.contain_self().is_err() {
         return End::Refused("cannot keep child processes in a Job");
     }
-    if super::setup::version(codex).as_deref() != Some(TESTED) {
-        return End::Refused(
-            "this Codex version was not tested with local-codemode; nothing was started",
-        );
-    }
+    let version = match super::setup::supported(codex) {
+        Ok(version) => version,
+        Err(why) => return End::Refused(why),
+    };
     if let Err(why) = places.is_free() {
         return End::Refused(why);
+    }
+    tokio::pin!(stop);
+    if !places.has_passed(&version) {
+        // The lists of another version may lack its models.
+        if let Err(why) = super::setup::renew(places, codex) {
+            return End::Refused(why);
+        }
+        match super::check::check(install.clone(), codex, places, &mut stop).await {
+            // An update may have come during the check.
+            Ok(true) if super::setup::supported(codex).as_ref() == Ok(&version) => {
+                places.passed(&version);
+            }
+            Ok(true) => {
+                return End::Refused(
+                    "codex changed during the check; run 'codemode-gateway codex start' again",
+                );
+            }
+            Ok(false) => return End::Asked,
+            Err(why) => return End::Refused(why),
+        }
     }
     let Ok((listener, address)) = os::listen() else {
         return End::Refused("cannot open a loopback port");
     };
-    let Some(mut command) = command(codex, address.port(), &places.scripts()) else {
+    let Some(mut command) = command(codex, "unix://", address.port(), &places.scripts()) else {
         return End::Refused("the path of the model list cannot be used");
     };
     let Ok(child) = command.spawn() else {
@@ -73,12 +107,12 @@ pub async fn serve(
 
 /// The App Server, with this process's port as its script host and code mode on for every model. The user's own settings
 /// stay as they are: both lines go to this child alone.
-fn command(codex: &Path, port: u16, models: &Path) -> Option<Command> {
+pub fn command(codex: &Path, listen: &str, port: u16, models: &Path) -> Option<Command> {
     // A JSON string is also a TOML string.
     let models = serde_json::to_string(models.to_str()?).ok()?;
     let mut command = Command::new(codex);
     command
-        .args(["app-server", "--listen", "unix://", "--code-mode-host"])
+        .args(["app-server", "--listen", listen, "--code-mode-host"])
         .arg(format!("http://127.0.0.1:{port}"))
         .args(["-c", "features.code_mode_host=true", "-c"])
         .arg(format!("model_catalog_json={models}"))
@@ -100,7 +134,7 @@ fn no_proxy(set: Option<String>) -> String {
 }
 
 /// Serves the connections of `child`, and of no other process, until it ends or `stop` does.
-async fn attend(
+pub async fn attend(
     listener: TcpListener,
     address: SocketAddr,
     mut child: Child,
@@ -240,8 +274,33 @@ mod tests {
     }
 
     #[test]
+    fn a_version_from_the_oldest_on_is_supported() {
+        for version in [
+            "0.180.0",
+            "0.180.1",
+            "0.181.0-alpha.33",
+            "0.1000.0",
+            "1.0.0",
+        ] {
+            assert!(is_supported(version), "{version}");
+        }
+        for version in [
+            "0.179.9",
+            "0.180.0-alpha.5.1",
+            "0.18.0",
+            "0.180",
+            "",
+            "x.y.z",
+            "1.0.0.0",
+        ] {
+            assert!(!is_supported(version), "{version}");
+        }
+    }
+
+    #[test]
     fn the_app_server_gets_its_host_and_its_list() {
-        let command = command(Path::new("codex.exe"), 5, Path::new(r"C:\a b\m.json")).unwrap();
+        let models = Path::new(r"C:\a b\m.json");
+        let command = command(Path::new("codex.exe"), "unix://", 5, models).unwrap();
         let args: Vec<_> = command
             .as_std()
             .get_args()

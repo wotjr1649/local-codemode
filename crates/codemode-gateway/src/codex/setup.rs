@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use super::os;
-use super::server::{CREATE_NO_WINDOW, End, TESTED};
+use super::server::{CREATE_NO_WINDOW, End, TOO_OLD, is_supported};
 use super::toml::{self, Setting};
 use crate::doctor::output;
 use crate::root::{Folder, known_folder};
@@ -22,8 +22,8 @@ use crate::root::{Folder, known_folder};
 const ENTRY: &str = "local-codemode-codex.cmd";
 /// The settings keys the user sets.
 const KEYS: [&str; 2] = ["model_catalog_json", "daemon_auto_start"];
-/// How long the server may take to come up, and to end after it was asked to.
-const PATIENCE: Duration = Duration::from_secs(40);
+/// How long the server may take to come up and to end. Three questions to codex.exe of 30 s and the check of 20 s fit in.
+const PATIENCE: Duration = Duration::from_secs(120);
 
 /// ERROR_SHARING_VIOLATION
 const HELD: i32 = 32;
@@ -103,6 +103,26 @@ impl Places {
         self.state.join("stop")
     }
 
+    /// The Codex home of the check, there only while it runs.
+    pub fn check(&self) -> PathBuf {
+        self.state.join("check")
+    }
+
+    /// The versions of the last check that passed.
+    fn checked(&self) -> PathBuf {
+        self.state.join("checked")
+    }
+
+    /// Whether this Codex version passed the check of this version of local-codemode.
+    pub fn has_passed(&self, codex: &str) -> bool {
+        fs::read(self.checked()).is_ok_and(|text| text == versions(codex).as_bytes())
+    }
+
+    /// Without the file the next start checks again.
+    pub fn passed(&self, codex: &str) {
+        let _ = fs::write(self.checked(), versions(codex));
+    }
+
     /// The server's hold on its place: one per user, for as long as the file is open.
     pub fn hold(&self) -> io::Result<File> {
         let held = OpenOptions::new()
@@ -132,6 +152,13 @@ impl Places {
     }
 }
 
+fn versions(codex: &str) -> String {
+    format!(
+        "codex {codex}, local-codemode {}\n",
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
 /// The `codex.exe` that a terminal would start. A `codex` of another kind before it hides it.
 pub fn find(path: Option<&OsStr>) -> Option<PathBuf> {
     for dir in std::env::split_paths(path?).filter(|dir| dir.is_absolute()) {
@@ -152,12 +179,19 @@ pub fn find(path: Option<&OsStr>) -> Option<PathBuf> {
 fn ask(codex: &Path, args: &[&str], cap: usize) -> Option<Vec<u8>> {
     let mut command = Command::new(codex);
     command.args(args).creation_flags(CREATE_NO_WINDOW);
-    output(command, cap, Duration::from_secs(30))
+    let (is_done, said) = output(command, cap, Duration::from_secs(30))?;
+    is_done.then_some(said)
 }
 
-pub fn version(codex: &Path) -> Option<String> {
+fn version(codex: &Path) -> Option<String> {
     let said = String::from_utf8(ask(codex, &["--version"], 1024)?).ok()?;
     Some(said.trim().strip_prefix("codex-cli ")?.to_owned())
+}
+
+/// The version of `codex` when it is not too old.
+pub fn supported(codex: &Path) -> Result<String, &'static str> {
+    let version = version(codex).ok_or("cannot read the version of codex; try again")?;
+    is_supported(&version).then_some(version).ok_or(TOO_OLD)
 }
 
 /// The two model lists, from the one that is built into Codex: every model without code mode, and every model with it.
@@ -214,9 +248,9 @@ fn may_replace(entry: &Path) -> bool {
 }
 
 /// Everything setup adds and everything it asks of the user.
-fn plan(places: &Places, codex: &Path) -> Option<String> {
+fn plan(places: &Places, codex: &Path, version: &str) -> Option<String> {
     let mut text = format!(
-        "Codex {TESTED}: {}\n\nAdded by setup, or replaced when setup ran before:\n",
+        "Codex {version}: {}\n\nAdded by setup, or replaced when setup ran before:\n",
         codex.display()
     );
     for (path, what) in [
@@ -233,6 +267,10 @@ fn plan(places: &Places, codex: &Path) -> Option<String> {
             "model list for the background server alone",
         ),
         (places.running(), "held by the server while it runs"),
+        (
+            places.checked(),
+            "the Codex version whose test script ran here",
+        ),
     ] {
         writeln!(text, "  {}\n      {what}", path.display()).ok()?;
     }
@@ -269,16 +307,14 @@ fn plan(places: &Places, codex: &Path) -> Option<String> {
 /// What setup would add, for the user to see before anything is changed.
 pub fn preview(places: &Places, codex: Option<&Path>) -> Result<String, &'static str> {
     let codex = codex.ok_or("no codex.exe is the first codex on PATH")?;
-    if version(codex).as_deref() != Some(TESTED) {
-        return Err("this Codex version was not tested with local-codemode; nothing was changed");
-    }
+    let version = supported(codex)?;
     if !places.is_held() {
         places.is_free()?;
     }
     if !may_replace(&places.entry()) {
         return Err(NOT_OURS);
     }
-    plan(places, codex).ok_or("a path cannot be written as text")
+    plan(places, codex, &version).ok_or("a path cannot be written as text")
 }
 
 /// Adds the files of an accepted [`preview`]. The caller starts the server then.
@@ -286,31 +322,48 @@ pub fn add(places: &Places, codex: &Path) -> Result<(), &'static str> {
     // What the user has to replace could not be shown.
     named(&places.home)
         .ok_or("Codex's config.toml cannot be read as TOML; mend it first. Nothing was changed")?;
-    let built_in = ask(codex, &["debug", "models", "--bundled"], 32 * 1024 * 1024);
-    let [direct, scripts] = built_in
-        .and_then(|list| lists(&list))
-        .ok_or("cannot read the model list of Codex; nothing was changed")?;
+    let [direct, scripts] = own(codex)?;
     put(places, &direct, &scripts)
 }
 
-/// Everything that can fail for a reason of its own comes before the server ends. Each list is whole by itself, so an old
-/// one beside a new one still works.
-fn put(places: &Places, direct: &[u8], scripts: &[u8]) -> Result<(), &'static str> {
-    let lists = [(places.direct(), direct), (places.scripts(), scripts)];
-    fs::create_dir_all(&places.state)
-        .and_then(|()| {
-            lists
-                .iter()
-                .try_for_each(|(path, list)| fs::write(new(path), list))
-        })
-        .map_err(|_| "cannot write the model lists; 'codemode-gateway codex remove' cleans up")?;
-    enter(&places.entry())?;
-    // A server that runs has the old list.
-    let _held = end(places)?;
-    lists
+fn own(codex: &Path) -> Result<[Vec<u8>; 2], &'static str> {
+    let built_in = ask(codex, &["debug", "models", "--bundled"], 32 * 1024 * 1024);
+    built_in
+        .and_then(|list| lists(&list))
+        .ok_or("cannot read the model list of Codex; nothing was changed")
+}
+
+/// Puts the lists of another Codex version in the place of the old ones. The caller holds the `running` file.
+pub fn renew(places: &Places, codex: &Path) -> Result<(), &'static str> {
+    let [direct, scripts] = own(codex)?;
+    replace(places, &direct, &scripts)
+        .map_err(|_| "cannot replace the model lists; run 'codemode-gateway codex setup --add'")
+}
+
+/// The caller holds the `running` file, so no other setup or server writes these files.
+fn replace(places: &Places, direct: &[u8], scripts: &[u8]) -> io::Result<()> {
+    // The mark is of the version whose lists these were.
+    match fs::remove_file(places.checked()) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    [(places.direct(), direct), (places.scripts(), scripts)]
         .iter()
-        .try_for_each(|(path, _)| fs::rename(new(path), path))
-        .map_err(|_| "cannot replace the model lists; run this again")
+        .try_for_each(|(path, list)| {
+            fs::write(new(path), list)?;
+            fs::rename(new(path), path)
+        })
+}
+
+fn put(places: &Places, direct: &[u8], scripts: &[u8]) -> Result<(), &'static str> {
+    fs::create_dir_all(&places.state).map_err(|_| "cannot open the folder of setup")?;
+    if !may_replace(&places.entry()) {
+        return Err(NOT_OURS);
+    }
+    // A server that runs has the old list, and no removal comes between.
+    let _held = end(places)?;
+    enter(&places.entry())?;
+    replace(places, direct, scripts).map_err(|_| "cannot replace the model lists; run this again")
 }
 
 /// Puts the sign-in entry where there is none. What is there is never written: ours has this text already.
@@ -332,8 +385,16 @@ fn new(list: &Path) -> PathBuf {
 
 /// Starts `codex serve` without a window and waits until Codex can join it.
 pub fn start(places: &Places, gateway: &Path) -> Result<&'static str, String> {
-    if places.is_held() {
-        return Ok("The background server runs already.");
+    let deadline = Instant::now() + PATIENCE;
+    // One that is still coming up may yet end.
+    while places.is_held() {
+        if os::answers(&places.socket()) == Some(true) {
+            return Ok("The background server runs already.");
+        }
+        if Instant::now() >= deadline {
+            return Err("a background server is there but Codex cannot join it; run 'codemode-gateway codex setup --add'".into());
+        }
+        std::thread::sleep(Duration::from_millis(200));
     }
     let mut server = Command::new(gateway)
         .args(["codex", "serve"])
@@ -343,7 +404,6 @@ pub fn start(places: &Places, gateway: &Path) -> Result<&'static str, String> {
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .map_err(|_| "cannot start the background server")?;
-    let deadline = Instant::now() + PATIENCE;
     while Instant::now() < deadline {
         if !matches!(server.try_wait(), Ok(None)) {
             let mut why = String::new();
@@ -406,8 +466,20 @@ pub fn remove(places: &Places) -> Result<String, String> {
         )
     };
     let ours = places.direct();
-    for path in [new(&places.scripts()), new(&ours), places.scripts()] {
+    for path in [
+        new(&places.scripts()),
+        new(&ours),
+        places.scripts(),
+        places.checked(),
+    ] {
         gone(path)?;
+    }
+    // Left only when a check was cut off.
+    match fs::remove_dir_all(places.check()) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+            return Err(format!("cannot delete {}", places.check().display()));
+        }
+        _ => {}
     }
     let name = ours.file_name().and_then(OsStr::to_str).unwrap_or_default();
     let there = named(&places.home);
@@ -516,12 +588,13 @@ mod tests {
         let places = places("plan");
         let settings = "model = 'x'\nmodel_catalog_json = 'old.json' # private\n# daemon_auto_start\n[features]\n  daemon_auto_start = true\n[mcp_servers.a.env]\nKEY = 'private daemon_auto_start'\n[profiles.p]\nmodel_catalog_json = 'p.json'\n";
         fs::write(places.home.join("config.toml"), settings).unwrap();
-        let text = plan(&places, Path::new("codex.exe")).unwrap();
+        let text = plan(&places, Path::new("codex.exe"), "0.180.0").unwrap();
         for path in [
             places.entry(),
             places.direct(),
             places.scripts(),
             places.running(),
+            places.checked(),
         ] {
             assert!(text.contains(path.to_str().unwrap()), "{}", path.display());
         }
@@ -531,7 +604,7 @@ mod tests {
         assert!(!text.contains("private"));
         assert!(!places.entry().exists(), "a plan writes nothing");
         fs::write(places.home.join("config.toml"), "a = 'private").unwrap();
-        let text = plan(&places, Path::new("codex.exe")).unwrap();
+        let text = plan(&places, Path::new("codex.exe"), "0.180.0").unwrap();
         assert!(text.contains("cannot be read as TOML") && !text.contains("private"));
     }
 
@@ -592,7 +665,9 @@ mod tests {
         let read = |path: PathBuf| fs::read(path).unwrap();
         // First time and again.
         for list in [b"1", b"2"] {
+            places.passed("0.180.0");
             put(&places, list, list).unwrap();
+            assert!(!places.has_passed("0.180.0"));
             assert_eq!(read(places.entry()), ENTRY_TEXT.as_bytes());
             assert!([places.direct(), places.scripts()].map(read) == [list, list]);
         }
@@ -613,15 +688,45 @@ mod tests {
     }
 
     #[test]
+    fn another_codex_version_has_to_pass_again() {
+        let places = places("passed");
+        assert!(!places.has_passed("0.180.0"));
+        places.passed("0.180.0");
+        assert!(places.has_passed("0.180.0") && !places.has_passed("0.181.0"));
+        // The lists of a version that does not pass then are not those of the one that did.
+        replace(&places, b"1", b"1").unwrap();
+        assert!(!places.has_passed("0.180.0"));
+        assert_eq!(fs::read(places.scripts()).unwrap(), b"1");
+        fs::create_dir(places.check()).unwrap();
+        remove(&places).unwrap();
+        assert!(!places.state.exists());
+    }
+
+    #[test]
+    fn what_a_failed_command_says_is_not_used() {
+        let cmd = PathBuf::from(std::env::var_os("ComSpec").unwrap());
+        let ask = |line| ask(&cmd, &["/d", "/c", line], 64);
+        assert_eq!(ask("echo ok"), Some(b"ok\r\n".to_vec()));
+        assert_eq!(ask("echo ok& exit 1"), None);
+    }
+
+    #[test]
     fn one_server_holds_the_place_and_ends_when_asked() {
         let places = places("hold");
         assert!(!places.is_held());
         let held = places.hold().unwrap();
         assert!(places.is_held() && places.hold().is_err());
-        assert_eq!(
-            start(&places, Path::new("never-run.exe")),
-            Ok("The background server runs already.")
-        );
+        // Another start waits for it, and tries by itself when it ended.
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(500));
+                drop(held);
+            });
+            let started = start(&places, Path::new("never-run.exe"));
+            assert_eq!(started, Err("cannot start the background server".into()));
+            assert!(!places.is_held());
+        });
+        let held = places.hold().unwrap();
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 let runtime = tokio::runtime::Builder::new_current_thread()

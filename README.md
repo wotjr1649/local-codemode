@@ -129,7 +129,7 @@ $gw = "$bin\$((Get-Content -Raw "$bin\current").Trim())\codemode-gateway.exe"
 
 Setup does not write your Codex settings. It prints two lines for `config.toml` and the lines they replace. One names a model list with the built-in code mode off, the other stops Codex from starting a background server of its own. Close every `codex` and open it again afterwards.
 
-- It works with `codex.exe` 0.180.0 only. With another version the server does not start, and setup refuses. Update local-codemode to a version that supports your Codex, then run `codex setup --add` again. New models appear only then.
+- It works with `codex.exe` 0.180.0 or later. When the server first starts with another version, it runs one test script through that Codex without a model or your sign-in, and renews the model lists. An MCP server in the Codex settings of the whole PC may be started once for it. If the script does not run here, the server does not start and `& $gw codex start` says why. `codex` then works without scripts until local-codemode is updated. After a Codex update, sign in to Windows again or run `& $gw codex setup --add`: a server that is already running goes on with the old version.
 - Without the server, `codex` opens with `run_code` and without a script tool. After a Codex update check that it still does.
 - If the server ends while `codex` is open, the script fails and `codex` tries to reconnect for about two minutes. Start the server again with `& $gw codex start`.
 - Closing `codex` does not stop its task. Codex lets the task and its script go on in the server, so press Esc first.
@@ -277,7 +277,7 @@ A lock's age, a failed request or a missing Worker is never a reason to delete i
 | [conformance](docs/specs/conformance.md) | Native conformance cases, commands (C-nn), verdicts, N-08 observer, regression rules, synthetic N-10 evidence rows, Learn matrix (§9) |
 | [run-code](docs/specs/run-code.md) | `run-code` and `relay` execution paths, Worker JS surface, Mock Broker authorization, Host relay, fixed and relay fixture expectations, known limitations |
 | [gateway](docs/specs/gateway.md) | Gateway and Broker design inputs (no authority to run; §10 and §11 are the binding contracts of the two M2 changes, §11 the `run_code` relay, §12 the authorization contract of M3 as P4 amended it (registration is the grant), and §13 the HTTP peer of registered servers, first built for Microsoft Learn): execution modes G/H/X, authorization, budgets, staged MCP capabilities, gates N-10–N-12, Host support table |
-| [decisions](docs/specs/decisions.md) | User design decisions D-1–D-44 |
+| [decisions](docs/specs/decisions.md) | User design decisions D-1–D-45 |
 
 The current change is the `docs/changes/<id>/` folder the request or branch names. A finished change moves to `docs/changes/archive/<id>/` and only its intent, spec and plan remain as history; the closing summary is in Git history.
 
