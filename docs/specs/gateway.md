@@ -492,7 +492,9 @@ Denial is indistinguishable per route (no existence oracle):
   revision, notification window and generation; the per-session parts (the Job step, the core writer and reader fates,
   the Host attachment, the shutdown stage) are shared. A link starts on need (below), at most one
   start in progress per link, with 30 s for its spawn and negotiation together, charged to no request. A stdio link
-  prefers 2026-07-28 and accepts every revision rmcp 3.13 defines (§10.9); an HTTP link prefers 2026-07-28 and, after a
+  prefers 2026-07-28 and accepts every revision rmcp 3.13 defines (§10.9). When a stdio server answers `server/discover`
+  with older ones of them alone, the guard hands the SDK the -32601 line of a server without that method, and the SDK
+  sends `initialize`; an HTTP link prefers 2026-07-28 and, after a
   legacy signal, accepts 2025-11-25, 2025-06-18 and 2025-03-26 with a session ([§13.6](#136-negotiation-and-era)). The downstream peer's SDK list cache is disabled before its first request, with no
   stale fallback. Any other negotiated revision closes the link with `ProtocolError`.
 - A call or a run's `tools.describe` that needs a link that is not open starts it (live places, below) and waits for it

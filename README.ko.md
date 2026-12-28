@@ -4,7 +4,7 @@
 
 Rust로 개발하는 로컬 Code Mode Gateway다. Claude Code와 Codex에서 기존 MCP 도구를 탐색하고, 모델이 쓴 제한된 JS 코드로 조합해 필요한 결과만 돌려주도록 한다. 생성 코드는 격리된 Worker 프로세스 안에서 매번 새로 만드는 JavaScript runtime에서만 돈다. Windows에서는 Worker를 MXC Native PSEC로 격리하며, 필요한 capability나 필수 관측을 검증할 수 없으면 실행을 거부한다.
 
-다음 릴리스부터는 옵션 없이 실행한 `codex`나 `claude`의 스크립트를 앱의 내장 코드 모드 대신 여기서 실행할 수 있다([앱 자체의 스크립트](#앱-자체의-스크립트)). v0.6.4에는 들어 있지 않다. PC 한 대에서, 로그인한 원본 앱과 실제 모델로 시험했다.
+v0.7.0부터는 옵션 없이 실행한 `codex`나 `claude`의 스크립트를 앱의 내장 코드 모드 대신 여기서 실행할 수 있다([앱 자체의 스크립트](#앱-자체의-스크립트)). PC 한 대에서, 로그인한 원본 앱과 실제 모델로 시험했다.
 
 ## 현재 상태
 
@@ -43,6 +43,7 @@ $bin = "$env:LOCALAPPDATA\local-codemode\bin"
 
 상태와 설치 루트까지 지우려면 `--purge`(와 `--yes`)를 덧붙인다.
 
+- v0.7.0으로 올릴 때: 앱 자체의 스크립트를 Worker에서 실행할 수 있다([앱 자체의 스크립트](#앱-자체의-스크립트)). Claude Code는 자체 Code Mode가 꺼져 있으면 `run_script` 도구를 받는다. Codex CLI에서는 `codex setup`을 실행한다. Codex 플러그인은 `run_code`를 Codex 자체의 `exec` 안에 두지 않으므로 모델이 직접 부른다. `server/discover`에 이전 프로토콜 버전만 답하는 stdio 서버도 이제 동작한다. 전에는 거절했다. 모든 Host에서 플러그인을 업데이트하고 Host 세션을 다시 시작한다.
 - v0.6.4로 올릴 때(v0.6.2와 v0.6.3은 게시하지 않았고 그 변경이 여기에 들어 있다): 이제 `run_code` 설명은 run을 되도록 적게 쓰고, 작업이 서버와 도구를 지정하면 검색 없이 호출하며, 순서가 있는 호출은 한 script에 넣고 `isError`나 거절(rejection)에서 멈추라고 알린다. 이제 모든 단어를 가진 도구가 없는 `tools.search`는, 최소 한 단어가 일치하고, 빠진 서버가 없고 동률인 도구가 20개 이하이면, 단어를 가장 많이 가진 도구를 그렇다는 표시와 함께 돌려준다. 이제 `run_code` 스크립트에서 `console.log`(`info`, `warn`, `error`, `debug`도)가 동작하고, 그 글은 끝까지 실행된 run의 결과 앞에 온다. H 모드는 그대로다. 모든 Host에서 플러그인을 업데이트하고 Host 세션을 다시 시작한다.
 - v0.6.1로 올릴 때: `run_code` 설명이 이제 최상위 `return`이 없다는 것과 `tools.search`를 부르는 법을 알린다. `tools.search('')`는 거절하지 않고 모든 도구를 나열하고, 거절한 검색은 부르는 법을 알리며, 단어를 넣었는데 아무것도 찾지 못한 검색은 빠진 서버가 없을 때 다음에 해 볼 것을 알린다. H 모드는 그대로다. 모든 Host에서 플러그인을 업데이트하고 Host 세션을 다시 시작한다.
 - v0.6.0으로 올릴 때: G 모드에서 Gateway는 `run_code` 하나만 목록에 올린다. `search_tools`와 `get_tool_definition`은 G 모드에서 더 이상 MCP 도구가 아니며(호출하면 unknown-tool 오류), 스크립트가 `run_code` 안에서 `tools.search`와 `tools.describe`를 쓴다. H 모드는 그대로다. 16·17자리 숫자 상당수가 마지막 자리에서 1 어긋나게 읽혔는데(v0.5.0도 같다), 이제 정확히 읽는다. core가 Worker를 시작하기 전에 System32 아래를 덜 검사하므로 첫 실행이 가벼워졌다: PC 1대에서 모델 없이 30회씩 짝지어 비교했을 때 첫 실행의 CPU 시간 중앙값은 1203 ms에서 219 ms로, 걸린 시간은 715 ms에서 205 ms로 줄었다(이 차이에는 codegen unit 하나로 빌드한 효과가 섞여 있다). 모든 Host에서 플러그인을 업데이트하고 Host 세션을 다시 시작한다.
@@ -102,7 +103,7 @@ status.structuredContent
 
 ## 앱 자체의 스크립트
 
-v0.6.4에는 없다. PC 한 대에서 합성 파일과 합성 MCP 서버로 시험했다. 로그인한 앱과 실제 모델로, `codex` 0.180.0과 `claude` 2.1.358, Claude Desktop의 Code 탭은 각각 스크립트 하나로 섞인 작업을 마쳤고 Codex 데스크톱은 `run_code`를 불렀다. 설정과 제거는 실제 계정에서 한 번 실행했다. 거절과 중지는 Code 탭에서는 실제 모델로, 터미널 앱 둘에서는 정해진 답만 하는 대역 모델로 시험했다.
+v0.7.0에 새로 들어갔다. PC 한 대에서 합성 파일과 합성 MCP 서버로 시험했다. 로그인한 앱과 실제 모델로, `codex` 0.180.0과 `claude` 2.1.358, Claude Desktop의 Code 탭은 각각 스크립트 하나로 섞인 작업을 마쳤고 Codex 데스크톱은 `run_code`를 불렀다. 설정과 제거는 실제 계정에서 한 번 실행했다. 거절과 중지는 Code 탭에서는 실제 모델로, 터미널 앱 둘에서는 정해진 답만 하는 대역 모델로 시험했다.
 
 `run_code`는 여기에 등록한 MCP 서버만 쓴다. 아래 경로는 더 넓다. 스크립트가 파일 수정이나 명령 실행처럼 앱 세션이 가진 도구를 쓴다. 스크립트는 같은 격리된 Worker에서 돈다. 각 호출은 앱으로 돌아가고, 앱이 자기 규칙을 적용하고 평소처럼 사용자에게 묻는다. 이 세션에서는 앱의 도구 목록이 스크립트가 쓸 수 있는 범위를 정하므로, 앱에서 신뢰한 프로젝트의 서버도 포함된다.
 
@@ -246,7 +247,7 @@ IPv4 루프백, IPv6 루프백, 자체 주소에서 OS 오류 코드 없는 연�
 ## 문제 해결
 
 - Claude Code의 G 모드: Claude Code가 Gateway에 `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1`을 넘기면 Gateway는 stderr에 경고 한 줄을 쓰고 진행한다(그 밖에도 진행하며, `0`일 때만 일치로 보고한다). 설정 `env` 값이 셸 값을 대체하고, 프로젝트 `.claude/settings.local.json` 값은 이 변수에 대해 Gateway에 전달되지 않는다. `{"env": {"CLAUDE_CODE_EXPERIMENTAL_CODE_MODE": "0"}}`을 담은 파일로 `--settings <file>`을 주어 세션을 시작한다. 자세한 내용은 [gateway §1](docs/specs/gateway.md#1-execution-modes)을 본다.
-- Codex의 code mode(local-codemode v0.6.4, codex-cli 0.180.0에서 확인): Codex는 기본으로 자신의 code mode를 켠다. 그러면 모델은 `run_code`를 직접 부르지 않고 Codex의 `exec` 안에서 부른다. 이렇게도 동작하고 `run_code`에 넘긴 코드는 여전히 이 도구의 Worker에서만 돌지만, 그 바깥 코드는 이 도구의 격리 밖에 있는 Codex의 프로세스에서 돈다. 공개한 측정 결과는 이 형태를 다루지 않는다. `doctor --host codex`는 Codex 설정을 읽지 않으므로 `nested_code_mode`를 `UNVERIFIED`로 보고한다. 다음 릴리스부터는 플러그인이 `run_code`를 `exec` 안에 두지 않는다.
+- Codex의 code mode(local-codemode v0.6.4까지, codex-cli 0.180.0에서 확인): Codex는 기본으로 자신의 code mode를 켠다. 그러면 모델은 `run_code`를 직접 부르지 않고 Codex의 `exec` 안에서 부른다. 이렇게도 동작하고 `run_code`에 넘긴 코드는 여전히 이 도구의 Worker에서만 돌지만, 그 바깥 코드는 이 도구의 격리 밖에 있는 Codex의 프로세스에서 돈다. 공개한 측정 결과는 이 형태를 다루지 않는다. `doctor --host codex`는 Codex 설정을 읽지 않으므로 `nested_code_mode`를 `UNVERIFIED`로 보고한다. v0.7.0부터는 플러그인이 `run_code`를 `exec` 안에 두지 않고, 모델이 직접 부른다.
 
   `run_code`를 직접 부르게 하려면 Codex에 로그인한 상태에서:
 

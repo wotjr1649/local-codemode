@@ -4,7 +4,7 @@
 
 A local Code Mode Gateway developed in Rust. In Claude Code and Codex it explores existing MCP tools, combines them with restricted JS code the model writes, and returns only the needed results. Generated code runs only in a fresh JavaScript runtime inside an isolated Worker process; on Windows the Worker is isolated with MXC Native PSEC, and a run is refused when a required capability or a required observation cannot be verified.
 
-From the next release a plainly started `codex` or `claude` can run its scripts here instead of in its built-in code mode ([Scripts of the app itself](#scripts-of-the-app-itself)). It is not in v0.6.4. It was tried in the original apps, signed in and with real models, on one PC.
+From v0.7.0 on, a plainly started `codex` or `claude` can run its scripts here instead of in its built-in code mode ([Scripts of the app itself](#scripts-of-the-app-itself)). It was tried in the original apps, signed in and with real models, on one PC.
 
 ## Current status
 
@@ -43,6 +43,7 @@ $bin = "$env:LOCALAPPDATA\local-codemode\bin"
 
 Append `--purge` (and `--yes`) to delete the state and the install root as well.
 
+- Upgrading to v0.7.0: scripts of the app itself can run in the Worker ([Scripts of the app itself](#scripts-of-the-app-itself)). Claude Code gets the tool `run_script` when its own Code Mode is off. For Codex CLI, run `codex setup`. The Codex plugin keeps `run_code` out of Codex's own `exec`, so the model calls it directly. A stdio server that answers `server/discover` with older protocol versions alone now works. Before, it was refused. Update the plugin in every Host and restart the Host sessions.
 - Upgrading to v0.6.4 (v0.6.2 and v0.6.3 were not published; their changes are here): the `run_code` description now asks for as few runs as possible, for a call without a search when the task names the server and tool, and for ordered calls in one script that stops on `isError` or a rejection. `tools.search` with words that no tool holds all of now returns the tools that hold the most of them, marked as such, when at least one word is found, no server is missing and at most 20 tie. `console.log` (also `info`, `warn`, `error` and `debug`) now works in a `run_code` script, and its text comes before the result of a run that completes. Mode H is unchanged. Update the plugin in every Host and restart the Host sessions.
 - Upgrading to v0.6.1: the `run_code` description now says that there is no top-level `return` and how to call `tools.search`. `tools.search('')` lists every tool instead of refusing, a refused search says how to call it, and a search with words that finds nothing, while no server is missing from it, says what to try. Mode H is unchanged. Update the plugin in every Host and restart the Host sessions.
 - Upgrading to v0.6.0: in mode G the Gateway lists `run_code` alone. `search_tools` and `get_tool_definition` are no longer MCP tools there (calling them gives the unknown-tool error): a script uses `tools.search` and `tools.describe` inside `run_code`. Mode H is unchanged. Many 16 and 17 digit numbers were read one unit off in the last place (also in v0.5.0); they are now read exactly. The first run is lighter, because the core checks less below System32 before it starts a Worker: in 30 paired rounds on one PC, without a model, the first run's median CPU time went from 1203 to 219 ms and its wall time from 715 to 205 ms (the one-codegen-unit build is part of that difference). Update the plugin in every Host and restart the Host sessions.
@@ -102,7 +103,7 @@ status.structuredContent
 
 ## Scripts of the app itself
 
-Not in v0.6.4. Tried on one PC with synthetic files and a synthetic MCP server. Signed in and with real models, `codex` 0.180.0, `claude` 2.1.358 and the Code tab of Claude Desktop each did a mixed task in one script, and Codex desktop called `run_code`. Setup and removal ran once on a real account. Refusing and stopping were tried with a real model in the Code tab, and in the two terminal apps with a stand-in model that gives fixed answers.
+New in v0.7.0. Tried on one PC with synthetic files and a synthetic MCP server. Signed in and with real models, `codex` 0.180.0, `claude` 2.1.358 and the Code tab of Claude Desktop each did a mixed task in one script, and Codex desktop called `run_code`. Setup and removal ran once on a real account. Refusing and stopping were tried with a real model in the Code tab, and in the two terminal apps with a stand-in model that gives fixed answers.
 
 `run_code` reaches the MCP servers you registered here. The paths below go further: a script uses the tools of the app's own session, such as file edits and commands. The script runs in the same isolated Worker. Each call goes back to the app, which applies its own rules and asks you as usual. In these sessions the app's own tool list decides what a script can reach, so servers of a project you trusted in the app are included.
 
@@ -246,7 +247,7 @@ A lock's age, a failed request or a missing Worker is never a reason to delete i
 ## Troubleshooting
 
 - Claude Code in mode G: when Claude Code passes `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1` to it, the Gateway writes one warning line to stderr and proceeds (otherwise it proceeds; only `0` is reported as a match). A settings `env` value replaces the shell value, and a project `.claude/settings.local.json` value does not reach the Gateway for this variable. Start the session with `--settings <file>` holding `{"env": {"CLAUDE_CODE_EXPERIMENTAL_CODE_MODE": "0"}}`. Details: [gateway §1](docs/specs/gateway.md#1-execution-modes).
-- Codex's code mode (local-codemode v0.6.4, checked with codex-cli 0.180.0): Codex turns on its own code mode by default. The model then calls `run_code` from inside Codex's `exec`, not directly. This works, and the code passed to `run_code` still runs only in our Worker, but the code around it runs in a Codex process outside our isolation. The published measurements do not cover this form. `doctor --host codex` reads no Codex setting, so it reports `nested_code_mode` as `UNVERIFIED`. From the next release the plugin keeps `run_code` out of `exec`.
+- Codex's code mode (up to local-codemode v0.6.4, checked with codex-cli 0.180.0): Codex turns on its own code mode by default. The model then calls `run_code` from inside Codex's `exec`, not directly. This works, and the code passed to `run_code` still runs only in our Worker, but the code around it runs in a Codex process outside our isolation. The published measurements do not cover this form. `doctor --host codex` reads no Codex setting, so it reports `nested_code_mode` as `UNVERIFIED`. From v0.7.0 on, the plugin keeps `run_code` out of `exec`, and the model calls it directly.
 
   To have `run_code` called directly, signed in to Codex:
 

@@ -13,9 +13,12 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use rmcp::model::{ClientJsonRpcMessage, ClientRequest, Implementation, JsonRpcMessage};
+use rmcp::model::{
+    ClientJsonRpcMessage, ClientRequest, Implementation, JsonRpcMessage, ProtocolVersion,
+};
 
 use crate::broker::{Permit, Principal};
+use crate::downstream::STDIO_REVISIONS;
 use serde_json::{Value, json};
 use tokio::io::{
     AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadHalf,
@@ -1212,6 +1215,15 @@ fn inline_2026(value: &Value) -> bool {
         .pointer("/params/_meta")
         .and_then(|m| m.get(crate::server::PROTOCOL_VERSION_KEY))
         .is_some_and(|v| v == "2026-07-28")
+}
+
+/// The line rmcp gets in place of a `server/discover` result that names only older revisions we speak: what a server of
+/// those revisions answers. rmcp would end the start on the result itself; after this line it sends `initialize`.
+fn older_only(value: &Value) -> Option<Vec<u8>> {
+    let named = value.pointer("/result/supportedVersions")?.as_array()?;
+    let has = |r: &ProtocolVersion| named.iter().any(|v| v.as_str() == Some(r.as_str()));
+    let [modern, older @ ..] = &STDIO_REVISIONS;
+    (!has(modern) && older.iter().any(has)).then(|| method_not_found(&value["id"]))
 }
 
 fn method_not_found(id: &Value) -> Vec<u8> {
@@ -2543,6 +2555,11 @@ impl Handshake {
             method,
             "server/discover" | "initialize" | "notifications/initialized"
         )
+    }
+
+    /// Whether a `server/discover` was sent and nothing after it.
+    fn discovering(&self) -> bool {
+        self.discovers > 0 && !self.initialize && !self.done
     }
 
     fn admit(&mut self, method: &str) -> bool {
@@ -4003,10 +4020,19 @@ async fn synth_inbound_lines<R: AsyncRead + Unpin>(
             }) => r,
             _ = closed.wait_for(Option::is_some) => return None,
         };
+        // `instead`: what rmcp gets for this line once it is accepted.
+        let mut instead = None;
         // `bytes`: the line as read, newline included. A dropped line has no content left: its `line` stays empty.
         let (line, bytes, dropped, message, error) = match read {
             Read::Line(line) => match classify_wire(&line, state.exact) {
                 Ok((message, value)) => {
+                    // Only an answer is replaced. An HTTP link decides on its own discover answers (remote.rs).
+                    if matches!(message, Message::Response { .. })
+                        && !state.remote
+                        && state.handshake.lock().unwrap().discovering()
+                    {
+                        instead = older_only(&value);
+                    }
                     let (bytes, error) = (line.len() + 1, value.get("error").is_some());
                     (line, bytes, false, message, error)
                 }
@@ -4185,6 +4211,7 @@ async fn synth_inbound_lines<R: AsyncRead + Unpin>(
             }
             Message::Request { .. } => return Some(SynthClose::SynthRequest),
         }
+        let line = instead.unwrap_or(line);
         let queued = tokio::select! {
             r = queue.send((line, outside)) => r.is_ok(),
             _ = closed.wait_for(Option::is_some) => return None,

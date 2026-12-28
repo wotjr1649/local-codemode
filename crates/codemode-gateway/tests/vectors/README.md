@@ -201,7 +201,7 @@ about it.
 Owner decisions of 2026-12-11 (vector review F1, F3, F5 and every recommendation of its section 5 table). These were
 values the spec left open; they are now fixed for these vectors.
 
-1. Gateway identity: `{"name": "codemode-gateway", "version": "0.6.4"}` (the package version; a version bump changes
+1. Gateway identity: `{"name": "codemode-gateway", "version": "0.7.0"}` (the package version; a version bump changes
    every vector that carries an `initialize` or discover result); `instructions` in G only (gateway §10.4); for 2026-07-28 it sits in
    `_meta["io.modelcontextprotocol/serverInfo"]` of the discover result.
 2. Discover result: `supportedVersions` newest first, `["2026-07-28", "2025-11-25"]`; `ttlMs: 0`, `cacheScope: "private"`.
@@ -287,10 +287,14 @@ No open disagreement is recorded. These vectors were not run against the impleme
 
 ## 7. Approved vector hashes
 
+Changed on 2026-12-28 for version 0.7.0, version string only. In each vector that carries the version, only the version
+string differs from the approved bytes, here and in the `learn/` and `session/` sets. The table below holds the new
+hashes.
+
 Changed on 2026-12-26 for version 0.6.4 and run-code-v3. Against the approved bytes, only two things changed: the version
 string, in each vector that carries the version, here and in the `learn/` and `session/` sets, and the `run_code`
 description, in the three vectors that carry it (`25/g-discovery`, `25/g-no-servers`, `26/g-list-downstream-error`;
-`docs/changes/archive/run-code-v3`, spec S1). The table below holds the new hashes.
+`docs/changes/archive/run-code-v3`, spec S1). The table below held the new hashes.
 
 Approved by the owner on 2026-12-26 (UI), each verified by bytes: the 21 hashes, which are the changed rows below and the
 seven request pins in `tests/support/learn_fake.rs` and `session_fake.rs`.
@@ -407,19 +411,19 @@ SHA-256 of each file's exact bytes (the folder is stored with `-text` in `.gitat
 
 | Vector | SHA-256 |
 |---|---|
-| `2025-11-25/g-discovery.json` | `fc7ae5343b0e730d56d9d32dbfcd9072974dda746d0666ef779d051eac225fac` |
-| `2025-11-25/g-display-and-closed.json` | `0f3c1eff9e7011ba06066807f03c902ccb55eee2f96dc84e8c49b5378419d9fb` |
-| `2025-11-25/g-no-servers.json` | `2a4fc2ff043bacfff9a810f60e2790c3d43a8628f7eec5742cb4631d28dd5cdb` |
-| `2025-11-25/g-run-code-legacy-synth.json` | `62bf5643bbff89663e14ba8c2dcd2dab7a8b50fd967c0c6991c8a464a20e3199` |
-| `2025-11-25/g-run-code.json` | `dcea1ebd6a59d9a2701cbd065bbe1b8862fc94db12ab421def1ea76b652c2ef0` |
-| `2025-11-25/h-deadline-and-list-changed.json` | `7fd5f034db2c01b2fcfc9a251148f7e134e773a1903aa5a2eba1834c0c8f7e39` |
-| `2025-11-25/h-legacy-synth.json` | `1deb70240b9269d505a67bf5c0fdc8cf850ce75600fd7046d58cfde97dfb1230` |
-| `2025-11-25/h-modern-synth.json` | `e1236f5a8d1178afea01ae1204d0141bc13403cc8d457f8ec6c3e92d95cbe804` |
-| `2025-11-25/h-unexpressible-and-null.json` | `4eb36f048fb08789e8306940caa9f6e526bb8d29a1074f87cda132a5aca11f10` |
-| `2025-11-25/initialize-identity-mismatch.json` | `e52f75845273093d3bc2cc041521a48ea0e111655552bcf93e6bd983360e99b4` |
+| `2025-11-25/g-discovery.json` | `849e32e2d11229f7c1169a0aa08f0e2110cb59e5c7de743f20a3cbc43e938684` |
+| `2025-11-25/g-display-and-closed.json` | `36259fdea535cf42132672a54fa87bbb273116e2ca4d3a8d7341f49cda7323c8` |
+| `2025-11-25/g-no-servers.json` | `cacc7eae8c59f6190c05035a27a48766208c76570d41a290974d127e2fd61d37` |
+| `2025-11-25/g-run-code-legacy-synth.json` | `84c71c2fc4cde3bdd91d68ac01c8d0a45082325959d49d1274b894097127b0cc` |
+| `2025-11-25/g-run-code.json` | `629611d072bd522592462a02ff76e037233e1fe72410faa2a6e396bedd9247ca` |
+| `2025-11-25/h-deadline-and-list-changed.json` | `22393cec50e22cb4d2f08d4ecc7c5bd2c550ad660d7f8cb8fbe26c5ba8423007` |
+| `2025-11-25/h-legacy-synth.json` | `31413b860e3d0a32058f4035bc1180d28879838b0391d94ffd0d90f6cf3ab475` |
+| `2025-11-25/h-modern-synth.json` | `d4f4102b62ea7ec6723d784f3626a4c75bc89969c6ce85e5cd412c1e0ddca011` |
+| `2025-11-25/h-unexpressible-and-null.json` | `afc8b9bd3c5a38629d5f9102b4610df1e9bd7c81e84998493bd898301ddebceb` |
+| `2025-11-25/initialize-identity-mismatch.json` | `1fe02491b8568004d2320800eafbf30a986d54c7b7815b25c0e64e0eb6a6445a` |
 | `2025-11-25/initialize-identity-missing.json` | `0c917b86e1dc35cf5162905e286751f506c5792c1f8606ecfb5d9f4097bb95be` |
-| `2025-11-25/initialize-proposes-2026.json` | `9109ae64279972e5625ec9823f96f59d0da1e6572cad981d2652aa5fc94fee87` |
-| `2025-11-25/initialize-third-revision.json` | `96767c47221d9b38ec3c43ee6482bdec1088b30e376fcc6c9ef7c4c3d84e9a88` |
+| `2025-11-25/initialize-proposes-2026.json` | `7db7dffa93c1df042360a5d2c7b86612c2b0dd0c2d5a2c67e7f35e359e46d03f` |
+| `2025-11-25/initialize-third-revision.json` | `c1f00f5b18f5516e3c2a68d4a167db699704bf82045894f2ccf2e89e93110fe2` |
 | `2026-07-28/g-list-downstream-error.json` | `6089674ce5d01efb31e2f48a20fe1c55ac39df76087e7d6facfc02cba6fdcb1f` |
 | `2026-07-28/g-run-code-legacy-synth.json` | `333bae9c61823efce041134f81727416c2d6028e91c720ffd970a29cd9778d02` |
 | `2026-07-28/g-run-code.json` | `d779c7678044d43b8426e816cbffbdd98fedc2cf4cf94f3bd153277400207567` |
@@ -432,4 +436,4 @@ SHA-256 of each file's exact bytes (the folder is stored with `-text` in `.gitat
 | `2026-07-28/h-modern-synth.json` | `a8b5b6f0a57a9adab1fe24761ffefb4e339426e993965bcff653d856dfc4025e` |
 | `2026-07-28/h-negotiation-third-revision.json` | `e58a4692abb81603eba9da8078ea7383417f3fe5b710f7f4364e1432b893b09e` |
 | `2026-07-28/h-scripted-replies.json` | `65de4fbc6cecfcacd3ce1f755ac5f0142199baf2b7cd283e99d396a7459c7cfc` |
-| `2026-07-28/lifecycle-discover.json` | `896946870f8998e42bb52155f675f1f5c93289653445a772d376849b3467c053` |
+| `2026-07-28/lifecycle-discover.json` | `09f4b1ee2e578d3d73a9440a4001a8f86f475c061532fdda57dd8ebada3541ed` |

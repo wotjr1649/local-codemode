@@ -115,7 +115,7 @@ checksum = "579504560394e388085d0c080ea587dfa5c15f7e251b4d5247d1e1a61d1d6928"
 
 [[package]]
 name = "codemode-cli"
-version = "0.6.4"
+version = "0.7.0"
 dependencies = [
  "codemode-protocol",
  "codemode-sandbox",
@@ -123,11 +123,11 @@ dependencies = [
 
 [[package]]
 name = "codemode-protocol"
-version = "0.6.4"
+version = "0.7.0"
 
 [[package]]
 name = "codemode-sandbox"
-version = "0.6.4"
+version = "0.7.0"
 dependencies = [
  "codemode-protocol",
  "mxc-sdk",
@@ -136,7 +136,7 @@ dependencies = [
 
 [[package]]
 name = "codemode-worker"
-version = "0.6.4"
+version = "0.7.0"
 dependencies = [
  "codemode-protocol",
  "rquickjs",
@@ -1494,7 +1494,7 @@ dependencies = [
 
 [[package]]
 name = "writeable"
-version = "0.6.4"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
