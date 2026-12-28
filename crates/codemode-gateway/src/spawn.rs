@@ -51,10 +51,11 @@ const POLL: Duration = Duration::from_millis(20);
 /// The registered servers' startup slots: one per effective server, at most 64 (server-scale S1). A slot holds only an
 /// unreaped startup child; how many links are live at once is bounded by the downstream (server-scale S2).
 pub const SERVERS: usize = crate::settings::MAX_SERVERS;
-/// The session's Workers, each with a core of its own.
-const CORES: usize = crate::pool::WORKERS_PER_SESSION;
+/// The cores of one process: up to 32 sessions with eight Workers each. `serve` has one session, the servers of an app's
+/// own script tool have several.
+pub const CORES: usize = 32 * crate::pool::WORKERS_PER_SESSION;
 
-/// A registered server's startup slot: its position in ID order among the effective servers.
+/// A startup slot: a registered server's position in ID order among the effective servers, or a core's place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Slot(u8);
 
@@ -62,6 +63,15 @@ impl Slot {
     /// The slot of the server at `position`, or None past the last one.
     pub const fn new(position: usize) -> Option<Self> {
         if position < SERVERS {
+            Some(Self(position as u8))
+        } else {
+            None
+        }
+    }
+
+    /// The slot of the core at `position`, or None past the last one.
+    pub const fn core(position: usize) -> Option<Self> {
+        if position < CORES {
             Some(Self(position as u8))
         } else {
             None

@@ -2,6 +2,7 @@
   "name": "local-codemode",
   "version": "0.6.4",
   "description": "A local Code Mode Gateway: restricted JavaScript over the MCP tools you registered, run in a fresh runtime inside an isolated Worker.",
+  "hooks": "./hooks/codex.json",
   "mcpServers": {
     "codemode": {
       "command": "cmd.exe",
@@ -13,7 +14,7 @@
       ],
       "timeout": 3720000,
       "tool_timeout_sec": 3720,
-      "omit_tools_from": ["deferred"]
+      "omit_tools_from": ["deferred", "code_mode"]
     }
   }
 }

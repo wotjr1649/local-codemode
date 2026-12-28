@@ -2,6 +2,27 @@
 
 - This document owns local-codemode's goals, non-goals, development stages, MCP version principles, deferred items and release conditions, value measurement, development operations and the requirement ID index (§8). It was set by the owner decisions of 2026-12-10 ([decisions](decisions.md) D-9–D-12). Each contract document owns its technical contract text, and the change spec of the relevant stage restates any contract not yet implemented.
 
+## App script engine
+
+[D-41](decisions.md#d-41). Besides the MCP path of sections 1 to 8, the scripts of a plainly started app run in local-codemode. The user types `codex` or `claude` with no option or opens the app, its built-in code mode is off, and the app still decides every tool call. The technical contract is [gateway](gateway.md#app-script-engine).
+
+| App | What it offers |
+|---|---|
+| Codex CLI | Scripts over the tools the app gives them, through the [Codex server](gateway.md#codex-server) |
+| Claude Code in the terminal and in a local session of the Desktop Code tab | Scripts over the tools of the session, except those the [plugin tool](gateway.md#claude-code-tool) leaves out. The tab offers `run_code` and MCP tools only if the plugin's process or its calls cannot be verified there |
+| Codex desktop | `run_code` over registered MCP servers. File edits and commands stay separate calls of the app |
+
+Chat and Cowork in Claude Desktop, Claude's dynamic workflows, cloud, WSL and SSH sessions and elevated terminals are not covered. No app executable is replaced or copied, and the product writes no app setting.
+
+A release needs each of these in the original apps, with synthetic files and servers. The automatic tests cover the second and the last too.
+
+- A mixed task: a script finds and edits files, runs a command, calls an MCP tool, makes parallel calls and waits for a long one. The results are right, each accepted script matches one Worker start and the built-in engine runs none. For Codex desktop: `run_code` is called directly and combines tools of registered servers.
+- A refused call fails in the script and has no effect. No new call follows a cancel, a closed session or a lost Worker. A call already sent is recorded as finished or unknown and never sent again.
+- With the Codex server stopped, `codex` opens with `run_code` and without a built-in script tool. When the server or a Worker is lost during a script, that script ends with an error in an app that is still open.
+- Setup shows every file, the sign-in entry and the settings lines before it adds anything. Removal stops our processes and deletes our files, and with the settings put back the app works as before. Checked with test roots, then once for real.
+
+Agents, web, PDF and speed are measured and published and do not hold a release.
+
 ## 1. Goals
 
 Reach a state where Claude Code and Codex fetch the same read-only MCP data and return only the needed results and sources, and where direct calls (O), the Code Mode built into the Host apps (Claude Code, Codex) (Native), Gateway `run_code` (G) and Broker direct (H) can be compared by quality, cost and latency. Throughout, keep the following properties.
@@ -17,10 +38,10 @@ Not built now. Reopening one needs an owner decision, and an item listed in §5 
 - OSes other than Windows, a second JS engine
 - Reuse of a JavaScript runtime, Workers shared across sessions, cross-request caches of run results (the in-memory catalog of server-provided tool metadata that backs discovery is not one of these: [R-07](#r-07), [gateway §12.7](gateway.md#127-catalog-projection-and-metadata))
 - The product changing Host app settings (it only gives setup guidance)
-- Remote or HTTP Gateway and session binding (the Gateway is stdio)
+- Remote or HTTP Gateway and session binding (the Gateway is stdio; the one listener is the loopback port of the [Codex server](gateway.md#codex-server))
 - Claims of full MCP conformance (only the supported subset gets contract tests)
-- Web admin UI and resident services
-- Mutating (write) tools and generic rollback
+- Web admin UI and resident services (the one resident program is the per-user [Codex server](gateway.md#codex-server), which the user adds)
+- Mutating (write) tools of its own and generic rollback (in an [app's own session](#app-script-engine) the app's tools can write, and the app decides each call)
 - Install or download code in the product's serving path (`serve` has none; the installer commands `codemode install`, `update` and `uninstall`, run by the user or by the plugin's background hook, are separate commands of `codemode.exe`), mandatory dependence on WSL, Docker or VMs
 - JIT, FFI, dynamic plugins
 - A Broker inside the Worker (placing server connections, tokens or credentials in the Worker)
@@ -95,7 +116,7 @@ The current form and owning document of the foundation requirements R-01–R-16.
 | ID | Current requirement | Owner |
 |---|---|---|
 | <a id="r-01"></a>R-01 | Be reused across many projects and MCP servers as an independent local Rust Gateway, without requiring individual MCP servers to implement Code Mode | §1, [gateway §1](gateway.md#1-execution-modes) |
-| <a id="r-02"></a>R-02 | Work without a separate Sandbox, VM, resident service or administrator rights, and do not change existing Host security settings | [native-gate R-02](native-gate.md#r-02) |
+| <a id="r-02"></a>R-02 | Work without a separate Sandbox, VM, Windows service or administrator rights, and do not change existing Host security settings. The one resident program is the per-user [Codex server](gateway.md#codex-server) | [native-gate R-02](native-gate.md#r-02) |
 | <a id="r-03"></a>R-03 | A supported OS must satisfy the same contract for mandatory capabilities, results, security, errors, refusal and termination; an environment that cannot be supported refuses to run and is not put on the support list. OSes other than Windows are deferred | §2, §5 |
 | <a id="r-04"></a>R-04 | Windows support minimums and release and build verdicts; success on one PC is not widened to other combinations | [native-gate R-04](native-gate.md#r-04) |
 | <a id="r-05"></a>R-05 | MXC Native PSEC only, no fallback, refuse before payload delivery if it cannot be applied or verified | [native-gate R-05](native-gate.md#r-05) |
@@ -109,4 +130,4 @@ The current form and owning document of the foundation requirements R-01–R-16.
 | <a id="r-13"></a>R-13 | No diagnostic data transmission; no product diagnostics mixed into approved MCP traffic | [native-gate R-13](native-gate.md#r-13), [gateway §2](gateway.md#2-server-registration-and-authorization) |
 | <a id="r-14"></a>R-14 | Pin SDK, JSON contract, commit, features, build environment, toolchain, dependencies and distributable hashes, and verify with the same artifacts | [native-gate R-14](native-gate.md#r-14) |
 | <a id="r-15"></a>R-15 | Reviewed fixed synthetic checks on the current PC, no VM, unmet mandatory gates are BLOCKED | [native-gate R-15](native-gate.md#r-15) |
-| <a id="r-16"></a>R-16 | Each session has one code-execution owner: G by default, H optional, X deferred; the mode is set only by trusted user settings | [D-5](decisions.md#d-5), [gateway §1](gateway.md#1-execution-modes) |
+| <a id="r-16"></a>R-16 | Each session has one code-execution owner: G by default, H optional, X deferred; the mode is set only by trusted user settings. In an [app's own session](#app-script-engine) the owner is that engine: no script starts another, and no other engine takes over when it fails | [D-5](decisions.md#d-5), [gateway §1](gateway.md#1-execution-modes) |

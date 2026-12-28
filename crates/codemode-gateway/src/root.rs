@@ -38,11 +38,12 @@ pub fn install_dir_from_current_exe() -> Result<PathBuf, StartError> {
     install_dir_of(&std::env::current_exe().map_err(|_| StartError::InstallDir)?)
 }
 
-/// The two Known Folders the state root rule reads.
+/// The Known Folders: the first two are read by the state root rule, the last by the setup of the Codex server.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Folder {
     LocalAppData,
     Profile,
+    Startup,
 }
 
 /// The installed case, written once for the state root and the pointer: the `bin` directory (the parent of
@@ -215,22 +216,25 @@ pub fn is_version(name: &str) -> bool {
 
 /// A Known Folder path from `SHGetKnownFolderPath` with `KF_FLAG_DEFAULT_PATH` and no token; None when it cannot be read.
 #[allow(unsafe_code)]
-fn known_folder(folder: Folder) -> Option<PathBuf> {
+pub fn known_folder(folder: Folder) -> Option<PathBuf> {
     use std::os::windows::ffi::OsStringExt;
     use windows::Win32::System::Com::CoTaskMemFree;
     use windows::Win32::UI::Shell::{
-        FOLDERID_LocalAppData, FOLDERID_Profile, KF_FLAG_DEFAULT_PATH, SHGetKnownFolderPath,
+        FOLDERID_LocalAppData, FOLDERID_Profile, FOLDERID_Startup, KF_FLAG_DEFAULT,
+        KF_FLAG_DEFAULT_PATH, SHGetKnownFolderPath,
     };
-    let id = match folder {
-        Folder::LocalAppData => &FOLDERID_LocalAppData,
-        Folder::Profile => &FOLDERID_Profile,
+    // KF_FLAG_DEFAULT_PATH: the default location below the profile. With KF_FLAG_DEFAULT the stored LocalAppData value
+    // (%USERPROFILE%\AppData\Local) is expanded from this process's environment, so USERPROFILE would choose the root.
+    // The Startup folder must be the one that Windows itself reads at sign-in, so it takes the stored value.
+    let (id, flag) = match folder {
+        Folder::LocalAppData => (&FOLDERID_LocalAppData, KF_FLAG_DEFAULT_PATH),
+        Folder::Profile => (&FOLDERID_Profile, KF_FLAG_DEFAULT_PATH),
+        Folder::Startup => (&FOLDERID_Startup, KF_FLAG_DEFAULT),
     };
     // SAFETY: on success the returned string is read up to its terminator and then freed once with CoTaskMemFree. A
     // failed call's output is discarded by the wrapper; that path refuses, so it can leak at most one string.
     unsafe {
-        // KF_FLAG_DEFAULT_PATH: the default location below the profile. With KF_FLAG_DEFAULT the stored LocalAppData value
-        // (%USERPROFILE%\AppData\Local) is expanded from this process's environment, so USERPROFILE would choose the root.
-        let p = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT_PATH, None).ok()?;
+        let p = SHGetKnownFolderPath(id, flag, None).ok()?;
         let path = std::ffi::OsString::from_wide(p.as_wide());
         CoTaskMemFree(Some(p.0 as *const _));
         Some(path.into())

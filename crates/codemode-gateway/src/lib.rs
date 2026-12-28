@@ -2,8 +2,11 @@
 
 pub mod broker;
 pub mod budget;
+pub mod claude;
+pub mod codex;
 pub mod doctor;
 pub mod downstream;
+pub mod exec;
 pub mod guard;
 pub mod job;
 pub mod pool;
