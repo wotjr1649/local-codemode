@@ -1126,11 +1126,21 @@ mod tests {
         }
     }
 
+    /// With the owner that Windows gives the files of this process: the user, or the Administrators group on an elevated CI
+    /// runner.
     fn real_fs() -> NtRuns {
-        // SAFETY: the current process pseudo handle needs no closing.
-        let user = crate::windows::process::token_facts(unsafe { GetCurrentProcess() })
-            .expect("token")
-            .user;
+        use crate::windows::process::{sid_string, token_info};
+        use std::os::windows::io::FromRawHandle;
+        use windows_sys::Win32::Security::{TOKEN_OWNER, TOKEN_QUERY, TokenOwner};
+        use windows_sys::Win32::System::Threading::OpenProcessToken;
+        let mut raw = null_mut();
+        // SAFETY: the current process pseudo handle needs no closing, and the out pointer is a live local.
+        check(unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw) }).unwrap();
+        // SAFETY: the call succeeded, so this is the only owner of the handle.
+        let token = unsafe { OwnedHandle::from_raw_handle(raw) };
+        let owner = token_info(token.as_raw_handle(), TokenOwner).unwrap();
+        // SAFETY: the aligned buffer was filled for TokenOwner, and it outlives the read of the SID it holds.
+        let user = sid_string(unsafe { (*owner.as_ptr().cast::<TOKEN_OWNER>()).Owner }).unwrap();
         NtRuns { user }
     }
 

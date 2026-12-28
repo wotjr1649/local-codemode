@@ -10,7 +10,7 @@ local-codemode/
   AGENTS.md / CLAUDE.md
   Cargo.toml / Cargo.lock / rust-toolchain.toml
   .cargo/config.toml  # MXC non-routing, hardened build input and static CRT
-  .github/  # dependabot.yml; workflows/release.yml (workflow_dispatch only; written in P5b, release flow of D-18)
+  .github/  # dependabot.yml; workflows/release.yml (workflow_dispatch only; written in P5b, release flow of D-18); workflows/checks.yml (pull requests, D-43)
   .gitignore / .gitattributes
   LICENSE / README.md / README.ko.md
   crates/

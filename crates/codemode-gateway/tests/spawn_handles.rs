@@ -20,7 +20,7 @@ use std::time::Duration;
 use codemode_gateway::spawn::{self, Failure, Kind, Slot, Spec};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::time::Instant;
-use windows::Win32::Foundation::{HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation};
+use windows::Win32::Foundation::{HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS, SetHandleInformation};
 
 /// The probe scans handle values 4, 8, ... up to this bound; every planted value must be below it.
 const SCAN_END: usize = 0x4000;
@@ -61,6 +61,7 @@ fn main() {
         }
         _ => {}
     }
+    keep_received_handles();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -179,6 +180,21 @@ fn token(tag: char) -> String {
     let mut hasher = RandomState::new().build_hasher();
     hasher.write_u64(std::process::id().into());
     format!("tok{:016x}{tag}", hasher.finish())
+}
+
+/// The control's default inheritance would also pass on what this process itself inherited. The probe's query blocks on
+/// such a pipe while another process reads it, so the planted handles are the only ones left to inherit.
+fn keep_received_handles() {
+    for value in (4..=SCAN_END).step_by(4) {
+        // SAFETY: only the inherit flag of whatever this process holds at the value; it fails for an unused value.
+        let _ = unsafe {
+            SetHandleInformation(
+                HANDLE(value as *mut c_void),
+                HANDLE_FLAG_INHERIT.0,
+                HANDLE_FLAGS(0),
+            )
+        };
+    }
 }
 
 fn make_inheritable(handle: &OwnedHandle) -> io::Result<()> {
