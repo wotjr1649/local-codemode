@@ -1,5 +1,6 @@
-# Builds the static V8 library of rusty_v8 from its pinned sources, with V8's shadow stack support and pointer
-# compression. Trial only: no crate, release or test of this repository uses the result.
+# Builds the static V8 library of rusty_v8 from its pinned sources, with V8's shadow stack support. Pointer compression
+# is off, as rusty_v8 has it by default: with it each isolate commits tables of its own, also while its script waits.
+# Trial only: no crate, release or test of this repository uses the result.
 # A pull request that changes this file builds it without an attestation. A dispatch on main builds it again and attests it.
 name: v8-library
 
@@ -156,7 +157,7 @@ jobs:
           NINJA: ${{ github.workspace }}/target/x86_64-pc-windows-msvc/release/ninja_gn_binaries/ninja/ninja.exe
           LIBCLANG_PATH: ${{ github.workspace }}/target/x86_64-pc-windows-msvc/release/clang/bin
         run: |
-          cargo build -vv --release --locked --target $env:TARGET --features v8_enable_pointer_compression
+          cargo build -vv --release --locked --target $env:TARGET
           if ($LASTEXITCODE) { throw 'build failed' }
 
       # The build takes hours, so what it made is kept even when the check after it fails.
@@ -195,15 +196,15 @@ jobs:
         run: |
           if (@(Select-String -LiteralPath dist/build.txt -Pattern '^gn .* ended with 0$').Count -ne 3) { throw 'gn failed' }
           $values = Get-Content -LiteralPath dist/gn-args.txt
-          foreach ($line in 'v8_enable_cet_shadow_stack = true', 'v8_enable_pointer_compression = true', 'v8_enable_sandbox = false', 'is_debug = false') {
+          foreach ($line in 'v8_enable_cet_shadow_stack = true', 'v8_enable_pointer_compression = false', 'v8_enable_sandbox = false', 'is_debug = false') {
             if ($values -cnotcontains $line) { throw "the build did not have $line" }
           }
           $targets = @((Get-Content -Raw -LiteralPath dist/gn-defines.txt) -split '(?m)^# ' | Where-Object { $_.Trim() })
           if ($targets.Count -ne 2) { throw 'the defines of two targets are missing' }
           foreach ($target in $targets) {
-            foreach ($name in 'V8_ENABLE_CET_SHADOW_STACK', 'V8_COMPRESS_POINTERS') {
-              if ($target -cnotmatch "(?m)^\s*$name(=1)?\s*$") { throw "$name is not defined for $(($target -split '\r?\n')[0])" }
-            }
+            $of = ($target -split '\r?\n')[0]
+            if ($target -cnotmatch '(?m)^\s*V8_ENABLE_CET_SHADOW_STACK(=1)?\s*$') { throw "no shadow stack support for $of" }
+            if ($target -cmatch '(?m)^\s*V8_COMPRESS_POINTERS') { throw "pointer compression for $of" }
           }
 
   # No checkout and no build here: only the files that the build job made.
