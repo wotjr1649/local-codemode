@@ -291,6 +291,9 @@ Changed on 2026-12-28 for version 0.7.0, version string only. In each vector tha
 string differs from the approved bytes, here and in the `learn/` and `session/` sets. The table below holds the new
 hashes.
 
+Approved by the owner on 2026-12-28 (UI), each verified by bytes: the 20 hashes, which are the changed rows below and the
+seven request pins in `tests/support/learn_fake.rs` and `session_fake.rs`.
+
 Changed on 2026-12-26 for version 0.6.4 and run-code-v3. Against the approved bytes, only two things changed: the version
 string, in each vector that carries the version, here and in the `learn/` and `session/` sets, and the `run_code`
 description, in the three vectors that carry it (`25/g-discovery`, `25/g-no-servers`, `26/g-list-downstream-error`;
