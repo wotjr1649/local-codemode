@@ -3912,6 +3912,18 @@ mod tests {
         gate: Option<Arc<Notify>>,
         seen: Arc<Mutex<Vec<String>>>,
     ) -> io::Result<Pipes> {
+        discovering_peer(&[], revision, on_list, gate, seen)
+    }
+
+    /// [`stdio_peer`], which answers server/discover with the revisions `discovered` when there are any, or sends only a
+    /// notification for `["notified"]`.
+    fn discovering_peer(
+        discovered: &'static [&'static str],
+        revision: &'static str,
+        on_list: OnList,
+        gate: Option<Arc<Notify>>,
+        seen: Arc<Mutex<Vec<String>>>,
+    ) -> io::Result<Pipes> {
         let (ours, theirs) = tokio::io::duplex(1 << 20);
         tokio::spawn(async move {
             let (r, mut w) = tokio::io::split(theirs);
@@ -3927,6 +3939,17 @@ mod tests {
                 let tools = reply(serde_json::json!({
                     "tools": [{"name": "echo", "inputSchema": {"type": "object"}}]}));
                 let out = match method.as_str() {
+                    // The same result in a notification is no answer.
+                    "server/discover" if discovered == ["notified"] => vec![
+                        serde_json::json!({"jsonrpc": "2.0", "method": "notifications/message",
+                            "result": {"supportedVersions": ["2025-11-25"]}})
+                        .to_string(),
+                    ],
+                    "server/discover" if !discovered.is_empty() => {
+                        vec![reply(serde_json::json!({"resultType": "complete",
+                            "supportedVersions": discovered, "capabilities": {"tools": {}},
+                            "ttlMs": 0, "cacheScope": "private"}))]
+                    }
                     "server/discover" => vec![
                         serde_json::json!({"jsonrpc": "2.0", "id": m["id"],
                         "error": {"code": -32601, "message": "Method not found"}})
@@ -4343,6 +4366,49 @@ mod tests {
             assert_eq!(again, SendError::Unavailable);
             assert_eq!(ds.synth_starts(), 1, "never started again");
         }
+    }
+
+    /// A stdio server that answers server/discover with older revisions alone is started by initialize. One that names
+    /// no revision we speak is refused, and a notification with such a result starts nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_stdio_server_that_discovers_only_older_revisions_is_initialized() {
+        let start = |discovered: &'static [&'static str]| {
+            let log = seen();
+            let kept = log.clone();
+            let ds = piped(&["synth"], move |_| {
+                discovering_peer(discovered, "2025-11-25", OnList::Tools, None, kept.clone())
+            });
+            (ds, log)
+        };
+        let (ds, log) = start(&["2024-11-05", "2025-06-18", "2025-11-25"]);
+        let scope = ds.begin(five_seconds());
+        let listed = scope.list_tools(&server("synth"), None).await.unwrap();
+        assert_eq!(listed.tools.len(), 1);
+        assert_eq!(ds.negotiated(), Some(ProtocolVersion::V_2025_11_25));
+        assert_eq!(
+            *log.lock().unwrap(),
+            [
+                "server/discover",
+                "initialize",
+                "notifications/initialized",
+                "tools/list"
+            ]
+        );
+        let (ds, log) = start(&["1999-01-01"]);
+        let err = ds
+            .begin(five_seconds())
+            .list_tools(&server("synth"), None)
+            .await
+            .unwrap_err();
+        assert_eq!(err, SendError::Protocol);
+        assert_eq!(*log.lock().unwrap(), ["server/discover"]);
+        let (ds, log) = start(&["notified"]);
+        let listed = ds
+            .begin(five_seconds())
+            .list_tools(&server("synth"), None)
+            .await;
+        assert!(listed.is_err());
+        assert_eq!(*log.lock().unwrap(), ["server/discover"]);
     }
 
     /// S5 revisions: a stdio link accepts every revision rmcp 3.13 defines; the older ones negotiate through the

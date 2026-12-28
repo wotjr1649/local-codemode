@@ -7,7 +7,7 @@ use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::Poll;
 use std::time::Duration;
@@ -148,7 +148,7 @@ impl CoreLaunch {
             kill_on_drop: false,
         };
         // Created suspended, resumed only after the Job check; a failed start keeps no child but the slot's.
-        let kind = spawn::Kind::Core(spawn::Slot::new(slot).ok_or(StartError::Failed)?);
+        let kind = spawn::Kind::Core(spawn::Slot::core(slot).ok_or(StartError::Failed)?);
         let spawn::Spawned {
             child,
             stdin: input,
@@ -295,6 +295,7 @@ pub struct RunCtl {
     done: watch::Sender<bool>,
     /// The session's record, in which each discovery of this run counts what it left out ([`Self::omitted`]).
     record: OnceLock<Arc<Sink>>,
+    lost: AtomicBool,
 }
 
 impl Default for RunCtl {
@@ -307,6 +308,7 @@ impl Default for RunCtl {
             stop: watch::channel(None).0,
             done: watch::channel(false).0,
             record: OnceLock::new(),
+            lost: AtomicBool::new(false),
         }
     }
 }
@@ -375,6 +377,15 @@ impl RunCtl {
             owner.abandon_ordered(&held);
         }
         owner.wake_writers();
+    }
+
+    /// The core that held the run ended or broke: seen here before any event of it is read.
+    pub(crate) fn lose(&self) {
+        self.lost.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn is_lost(&self) -> bool {
+        self.lost.load(Ordering::Acquire)
     }
 
     pub fn ended(&self) {

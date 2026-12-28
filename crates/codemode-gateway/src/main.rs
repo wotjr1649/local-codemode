@@ -5,6 +5,7 @@ use std::io::Write;
 use std::sync::Arc;
 
 use codemode_gateway::broker::Registration;
+use codemode_gateway::codex::setup::{self as codex_setup, Places};
 use codemode_gateway::doctor::{self, Inputs};
 use codemode_gateway::downstream::{Environment, Launch, REVISIONS};
 use codemode_gateway::guard::{SessionEnd, first_line};
@@ -16,7 +17,7 @@ use codemode_gateway::server;
 use codemode_gateway::settings::{self, Configuration, Host};
 use codemode_gateway::setup;
 use codemode_gateway::start::{
-    self, Command, HINT_VAR, HINT_WARNING, HintResult, Refusal, StartError,
+    self, CodexCommand, Command, HINT_VAR, HINT_WARNING, HintResult, Refusal, StartError,
 };
 
 fn main() {
@@ -32,6 +33,8 @@ fn main() {
             Command::Serve => serve(a.host),
             Command::Doctor => doctor(a.host),
             Command::Setup => setup::run(),
+            Command::Claude => claude(),
+            Command::Codex(command) => codex(command),
             Command::Version => {
                 println!("{}", env!("CARGO_PKG_VERSION"));
                 Ok((0, None, None))
@@ -146,6 +149,113 @@ fn serve(host: Option<Host>) -> Result<Finish, Refusal> {
         done.line.map(str::to_owned),
         Some(done.deadline.into_std()),
     ))
+}
+
+/// The scripts of one Claude Code session, until its plugin closes stdin.
+fn claude() -> Result<Finish, Refusal> {
+    let install = install_dir_from_current_exe()?;
+    // As for `serve`: held until the process exits.
+    std::mem::forget(hold_version_dir(&install)?);
+    let job = Arc::new(SelfJob);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build();
+    // Contained first, so that no Worker can outlive this process.
+    let (Ok(()), Ok(runtime)) = (job::JobProvider::contain_self(&*job), runtime) else {
+        return Ok((1, Some("codemode-gateway: cannot start".into()), None));
+    };
+    let engine = codemode_gateway::exec::Engine::new(CoreLaunch::Exe(install), job);
+    runtime.block_on(codemode_gateway::claude::serve(
+        engine,
+        tokio::io::stdin(),
+        tokio::io::stdout(),
+    ));
+    // As in `serve`: a drop would wait for the blocked stdin reader.
+    std::mem::forget(runtime);
+    Ok((0, None, None))
+}
+
+/// The background server for Codex: its setup, its start at sign-in, the server itself and its removal.
+fn codex(command: CodexCommand) -> Result<Finish, Refusal> {
+    let install = install_dir_from_current_exe()?;
+    let failed = |why: &str| Ok((1, Some(format!("codemode-gateway: {why}")), None));
+    let Some(places) = Places::of(&state_root(&install)?) else {
+        return failed("cannot find the folders of this user");
+    };
+    let program = codex_setup::find(std::env::var_os("PATH").as_deref());
+    let gateway = install.join("codemode-gateway.exe");
+    match command {
+        CodexCommand::Setup { add } => {
+            // The sign-in entry finds the Gateway through the pointer file, which only an installed one has.
+            if pointer(&install).as_deref() != Some(env!("CARGO_PKG_VERSION")) {
+                return failed("run this from the installed version of local-codemode");
+            }
+            match codex_setup::preview(&places, program.as_deref()) {
+                Ok(text) => println!("{text}"),
+                Err(why) => return failed(why),
+            }
+            let Some(program) = program.filter(|_| add) else {
+                println!(
+                    "Nothing was changed. 'codemode-gateway codex setup --add' adds the files and starts the server."
+                );
+                return Ok((0, None, None));
+            };
+            if let Err(why) = codex_setup::add(&places, &program) {
+                return failed(why);
+            }
+            println!(
+                "The files were added. Codex uses them once the lines above are in your settings."
+            );
+            match codex_setup::start(&places, &gateway) {
+                Ok(text) => println!("{text}"),
+                Err(why) => return failed(&why),
+            }
+        }
+        CodexCommand::Start => match codex_setup::start(&places, &gateway) {
+            Ok(text) => println!("{text}"),
+            Err(why) => return failed(&why),
+        },
+        CodexCommand::Remove => match codex_setup::remove(&places) {
+            Ok(text) => println!("{text}"),
+            Err(why) => return failed(&why),
+        },
+        CodexCommand::Serve => {
+            // As for `serve`: held until the process exits.
+            std::mem::forget(hold_version_dir(&install)?);
+            let first = "run 'codemode-gateway codex setup' first";
+            let (Some(program), true) = (program, places.scripts().is_file()) else {
+                return failed(first);
+            };
+            let Ok(held) = places.hold() else {
+                return failed("the background server runs already");
+            };
+            // Removal may have taken the list just before.
+            if !places.scripts().is_file() {
+                return failed(first);
+            }
+            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return failed("cannot start");
+            };
+            let end = runtime.block_on(codemode_gateway::codex::server::serve(
+                install,
+                &places,
+                &program,
+                async {
+                    tokio::select! {
+                        () = places.asked_to_stop() => {}
+                        () = console() => {}
+                    }
+                },
+            ));
+            drop(held);
+            let (code, line) = codex_setup::line(end);
+            return Ok((code, line, None));
+        }
+    }
+    Ok((0, None, None))
 }
 
 /// The cooperative console events (m2-run-code R8): Ctrl-C or Ctrl-Break. Without the handlers the default handling

@@ -29,7 +29,7 @@ impl StartError {
     pub const fn message(self) -> &'static str {
         match self {
             Self::Usage => {
-                "codemode-gateway: bad arguments; run exactly 'serve [--host claude-code|codex]', 'doctor [--host claude-code|codex]', 'setup' or 'version'"
+                "codemode-gateway: bad arguments; run exactly 'serve [--host claude-code|codex]', 'doctor [--host claude-code|codex]', 'setup', 'version', 'claude' or 'codex setup [--add]|start|serve|remove'"
             }
             Self::InstallDir => {
                 "codemode-gateway: cannot resolve the directory of the running executable; run the installed binary from a plain path"
@@ -110,6 +110,21 @@ pub enum Command {
     Setup,
     /// S4: print the Gateway's own version.
     Version,
+    /// The scripts of one Claude Code session, for the plugin's tool.
+    Claude,
+    /// The background server for Codex.
+    Codex(CodexCommand),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CodexCommand {
+    /// Show what is added, and add it when `add` is set.
+    Setup {
+        add: bool,
+    },
+    Start,
+    Serve,
+    Remove,
 }
 
 /// The record label of a start (§10.11): the `--host` value or `default`.
@@ -140,15 +155,30 @@ pub fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<Args, StartError> {
     let command = match cmd.as_ref() {
         "serve" => Command::Serve,
         "doctor" => Command::Doctor,
-        // `setup` and `version` take no other argument.
-        "setup" | "version" if rest.is_empty() => {
-            let command = if cmd.as_ref() == "setup" {
-                Command::Setup
-            } else {
-                Command::Version
+        // These take no other argument.
+        name @ ("setup" | "version" | "claude") if rest.is_empty() => {
+            let command = match name {
+                "setup" => Command::Setup,
+                "version" => Command::Version,
+                _ => Command::Claude,
             };
             return Ok(Args {
                 command,
+                host: None,
+            });
+        }
+        "codex" => {
+            let rest: Vec<&str> = rest.iter().map(AsRef::as_ref).collect();
+            let command = match rest[..] {
+                ["setup"] => CodexCommand::Setup { add: false },
+                ["setup", "--add"] => CodexCommand::Setup { add: true },
+                ["start"] => CodexCommand::Start,
+                ["serve"] => CodexCommand::Serve,
+                ["remove"] => CodexCommand::Remove,
+                _ => return Err(StartError::Usage),
+            };
+            return Ok(Args {
+                command: Command::Codex(command),
                 host: None,
             });
         }
@@ -234,6 +264,32 @@ mod tests {
 
     fn args(forms: &[&str]) -> Result<Args, StartError> {
         parse_args(forms)
+    }
+
+    #[test]
+    fn the_app_commands_take_only_their_own_words() {
+        let command = |forms: &[&str]| args(forms).map(|a| a.command);
+        assert_eq!(command(&["claude"]), Ok(Command::Claude));
+        for (words, expected) in [
+            (&["codex", "setup"][..], CodexCommand::Setup { add: false }),
+            (
+                &["codex", "setup", "--add"],
+                CodexCommand::Setup { add: true },
+            ),
+            (&["codex", "start"], CodexCommand::Start),
+            (&["codex", "serve"], CodexCommand::Serve),
+            (&["codex", "remove"], CodexCommand::Remove),
+        ] {
+            assert_eq!(command(words), Ok(Command::Codex(expected)));
+        }
+        for words in [
+            &["codex"][..],
+            &["codex", "setup", "--yes"],
+            &["codex", "remove", "--add"],
+            &["claude", "x"],
+        ] {
+            assert_eq!(command(words), Err(StartError::Usage));
+        }
     }
 
     #[test]

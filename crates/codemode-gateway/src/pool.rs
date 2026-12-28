@@ -55,7 +55,7 @@ pub const BUSY_WORKERS: &str =
 pub const BUSY_NONE: &str = "Busy: no Worker was ready within 60 s. Nothing was started.";
 
 /// Room a run's direction keeps for its one `cancel`: more than the longest one.
-const CANCEL_ROOM: u64 = 128;
+pub(crate) const CANCEL_ROOM: u64 = 128;
 /// How long a core that was told to end, or whose pipes ended, is still read and awaited before it is terminated: its
 /// cleanup takes up to 11 s (long-parallel-runs S6), and a kill in its middle leaves a run lock.
 const DRAIN: Duration = run::PRERUN_CORE_WAIT;
@@ -172,7 +172,9 @@ struct State {
 
 /// The session's Workers.
 pub struct Pool {
-    launch: CoreLaunch,
+    launch: Arc<CoreLaunch>,
+    /// Its first core slot: pools of one process that run at the same time have blocks of their own.
+    base: usize,
     state: Mutex<State>,
     /// A core went away.
     gone: Notify,
@@ -185,8 +187,14 @@ pub struct Pool {
 
 impl Pool {
     pub fn new(launch: CoreLaunch) -> Self {
+        Self::shared(Arc::new(launch), 0)
+    }
+
+    /// A pool beside others of this process, on the core slots from `base` on.
+    pub(crate) fn shared(launch: Arc<CoreLaunch>, base: usize) -> Self {
         Self {
             launch,
+            base,
             state: Mutex::default(),
             gone: Notify::new(),
             closed: AtomicBool::new(false),
@@ -307,6 +315,22 @@ impl Pool {
         }
     }
 
+    /// Whether the pool takes no more runs.
+    pub(crate) fn retired(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    /// Closes a pool that holds nothing: no waiting run, no core, and no slot whose core was not seen to end. True when
+    /// its slots are free for another pool.
+    pub(crate) fn retire(&self) -> bool {
+        let state = self.state();
+        let empty = state.queue.is_empty() && state.cores.is_empty() && state.lost.is_empty();
+        if empty {
+            self.closed.store(true, Ordering::Release);
+        }
+        empty
+    }
+
     /// Returns when every core is gone, or at `until`.
     pub(crate) async fn stopped(&self, until: Instant) {
         let _ = timeout_at(until, async {
@@ -366,7 +390,8 @@ impl Pool {
             {
                 return;
             }
-            let Some(slot) = (0..WORKERS_PER_SESSION).find(|slot| {
+            let slots = self.base..self.base + WORKERS_PER_SESSION;
+            let Some(slot) = slots.into_iter().find(|slot| {
                 !state.lost.contains(slot) && state.cores.values().all(|core| core.slot != *slot)
             }) else {
                 return;
@@ -527,7 +552,7 @@ impl Pool {
 // ------------------------------------------------------------------ relay 3 frames
 
 /// A core frame of relay 3, its members and their types checked.
-enum FromCore {
+pub(crate) enum FromCore {
     Hello(u64),
     Ready,
     Started(usize),
@@ -544,8 +569,8 @@ enum FromCore {
     Ended(bool, Option<Code>),
 }
 
-fn decode(bytes: &[u8]) -> Option<FromCore> {
-    let Value::Object(o) = strict_json(bytes)? else {
+pub(crate) fn decode(bytes: &[u8]) -> Option<FromCore> {
+    let Value::Object(mut o) = strict_json(bytes)? else {
         return None;
     };
     let exactly = |keys: &[&str]| o.len() == keys.len() && keys.iter().all(|k| o.contains_key(*k));
@@ -574,13 +599,16 @@ fn decode(bytes: &[u8]) -> Option<FromCore> {
                 call_id: number("call_id")?,
                 server_id: text("server_id")?,
                 tool_id: text("tool_id")?,
-                arguments: o["arguments"].as_object()?.clone(),
+                arguments: match o.remove("arguments")? {
+                    Value::Object(arguments) => arguments,
+                    _ => return None,
+                },
             }
         }
         "result" if exactly(&["type", "run", "execution"]) => {
             let execution = &o["execution"];
             (run::execution(execution) && execution["cleanup"] == "deferred").then_some(())?;
-            FromCore::Result(index("run")?, execution.clone())
+            FromCore::Result(index("run")?, o.remove("execution")?)
         }
         "closing" if exactly(&["type", "reason"]) => {
             let reasons = ["engine", "unresponsive", "age", "cpu", "idle", "failed"];
@@ -605,15 +633,19 @@ fn decode(bytes: &[u8]) -> Option<FromCore> {
     })
 }
 
-fn wire(frame: &Value) -> Vec<u8> {
-    let body = serde_json::to_vec(frame).unwrap_or_default();
-    let mut wire = (body.len() as u32).to_be_bytes().to_vec();
-    wire.extend_from_slice(&body);
+pub(crate) fn wire(frame: &Value) -> Vec<u8> {
+    let mut wire = Vec::with_capacity(128);
+    wire.extend_from_slice(&[0; 4]);
+    if serde_json::to_writer(&mut wire, frame).is_err() {
+        wire.truncate(4);
+    }
+    let length = (wire.len() - 4) as u32;
+    wire[..4].copy_from_slice(&length.to_be_bytes());
     wire
 }
 
 /// What the core's stdout yields, one item at a time.
-enum Read {
+pub(crate) enum Read {
     Frame(Vec<u8>),
     /// A header over the frame cap, or a frame cut short or failed: nothing after it can be read as frames.
     Broken,
@@ -621,7 +653,7 @@ enum Read {
 }
 
 /// The core's stdout: frames within the cap, checked before allocation. It ends with its owner, also mid-read.
-async fn read_frames(mut r: Box<dyn AsyncRead + Send + Unpin>, tx: mpsc::Sender<Read>) {
+pub(crate) async fn read_frames(mut r: Box<dyn AsyncRead + Send + Unpin>, tx: mpsc::Sender<Read>) {
     let body = async {
         loop {
             let mut header = [0u8; 4];
@@ -819,7 +851,7 @@ async fn link(
                 StartError::Refused => None,
             };
             // A failed start may have left its child in the slot, unobserved.
-            if let Some(kind) = spawn::Slot::new(slot).map(spawn::Kind::Core)
+            if let Some(kind) = spawn::Slot::core(slot).map(spawn::Kind::Core)
                 && spawn::occupied(kind).is_some()
             {
                 leave.lost = true;
@@ -912,6 +944,9 @@ async fn link(
                     // Nothing more can be written; what the core still writes is read to its end, within a bound. The
                     // latch stays: a failed writer never settles, and its places count no more.
                     *until(&link.unsettled) = Some(Instant::now());
+                    for run in link.runs.iter().filter(|run| !run.answered) {
+                        run.ctl.lose();
+                    }
                     pool.update(|_| {});
                     link.writer = None;
                     link.writing = None;
@@ -924,6 +959,9 @@ async fn link(
                 // What the core wrote before it exited is still in the pipe. A lost observer proves no exit: the core
                 // goes on.
                 if confirmed {
+                    for run in link.runs.iter().filter(|run| !run.answered) {
+                        run.ctl.lose();
+                    }
                     link.drain(Instant::now() + GONE);
                 }
             }
@@ -1016,6 +1054,7 @@ impl Link {
             if !run.answered {
                 said = code == Code::CleanupFailed;
                 run.answered = true;
+                run.ctl.lose();
                 run.ctl.retire();
                 let _ = run.events.send(Event::Ended {
                     code,
@@ -1049,6 +1088,7 @@ impl Link {
                 .collect();
             self.pool.recall(&given_back);
             for run in self.runs.iter().filter(|r| !r.answered) {
+                run.ctl.lose();
                 run.ctl.retire();
                 let _ = run.events.send(Event::Violated);
             }
@@ -1453,6 +1493,7 @@ impl Link {
                     // S2: this run alone ends; its cancel still fits. Its other calls lose their authority now, not when
                     // its task looks. Retiring takes the gate itself.
                     drop(_gate);
+                    run.ctl.lose();
                     run.ctl.retire();
                     let _ = run.events.send(Event::Ended {
                         code: Code::ResourceLimitExceeded,
@@ -1542,8 +1583,8 @@ impl OnCore {
 }
 
 /// Open calls of one run and its calls in all (S2); the core holds the same counts.
-const OPEN_CALLS: usize = 8;
-const TOOL_CALLS: u64 = 128;
+pub(crate) const OPEN_CALLS: usize = 8;
+pub(crate) const TOOL_CALLS: u64 = 128;
 
 /// Whether a core frame of `size` fits its run: what comes before the result leaves it its own room.
 fn fits(run: &OnCore, size: u64, result: bool) -> bool {
@@ -1620,6 +1661,37 @@ mod tests {
     use super::*;
     use crate::run::Stop;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn relay_wire_keeps_the_exact_body_and_big_endian_length() {
+        let frame = json!({"type": "run", "code": "λ\n\"\\".repeat(1024)});
+        let body = serde_json::to_vec(&frame).unwrap();
+        let bytes = wire(&frame);
+        assert_eq!(bytes[..4], (body.len() as u32).to_be_bytes());
+        assert_eq!(&bytes[4..], body.as_slice());
+    }
+
+    #[test]
+    fn relay_decode_preserves_nested_values_and_rejects_invalid_shapes() {
+        let mut call = json!({"type": "tool_call", "run": 2, "call_id": 1,
+            "server_id": "s", "tool_id": "t", "arguments": {"items": [null, {"n": 7}]}});
+        let Some(FromCore::Call { arguments, .. }) = decode(&wire(&call)[4..]) else {
+            panic!("expected tool_call");
+        };
+        assert_eq!(Value::Object(arguments), call["arguments"]);
+        call["arguments"] = json!([]);
+        assert!(decode(&wire(&call)[4..]).is_none());
+
+        let mut result = json!({"type": "result", "run": 2, "execution": {"run_id": "r",
+            "status": "completed", "output": {"value": [14, null], "content": []},
+            "error": null, "cleanup": "deferred", "calls": []}});
+        let Some(FromCore::Result(2, execution)) = decode(&wire(&result)[4..]) else {
+            panic!("expected result");
+        };
+        assert_eq!(execution, result["execution"]);
+        result["execution"]["cleanup"] = json!("verified");
+        assert!(decode(&wire(&result)[4..]).is_none());
+    }
 
     fn job(stopped: bool) -> (Job, mpsc::UnboundedReceiver<Event>) {
         let (events, heard) = mpsc::unbounded_channel();

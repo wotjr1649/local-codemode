@@ -118,13 +118,19 @@ fn run_core_doctor(install: &Path, timeout: Duration) -> Option<Vec<u8>> {
     command
         .args(["doctor", "--json"])
         .env_clear()
-        .envs(crate::spawn::default_env(|name| std::env::var_os(name)))
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .envs(crate::spawn::default_env(|name| std::env::var_os(name)));
     if let Some(root) = std::env::var_os("SystemRoot") {
         command.env("SystemRoot", root);
     }
+    output(command, CORE_DOCTOR_CAP, timeout)
+}
+
+/// What a child wrote to stdout by its end: at most `cap` bytes, within `timeout`; the child is killed otherwise.
+pub fn output(mut command: Command, cap: usize, timeout: Duration) -> Option<Vec<u8>> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
     let mut child = command.spawn().ok()?;
     let stop = |child: &mut std::process::Child| {
         let _ = child.kill();
@@ -138,7 +144,7 @@ fn run_core_doctor(install: &Path, timeout: Duration) -> Option<Vec<u8>> {
     let (done, reply) = mpsc::channel();
     std::thread::spawn(move || {
         let mut bytes = Vec::new();
-        let _ = out.take(CORE_DOCTOR_CAP as u64 + 1).read_to_end(&mut bytes);
+        let _ = out.take(cap as u64 + 1).read_to_end(&mut bytes);
         let _ = done.send(bytes);
     });
     let Ok(bytes) = reply.recv_timeout(timeout) else {
@@ -148,8 +154,8 @@ fn run_core_doctor(install: &Path, timeout: Duration) -> Option<Vec<u8>> {
     // The reply ended (EOF or over the cap); the child must also end inside the same bound.
     loop {
         match child.try_wait() {
-            Ok(Some(_)) if bytes.len() <= CORE_DOCTOR_CAP => return Some(bytes),
-            Ok(None) if bytes.len() <= CORE_DOCTOR_CAP && Instant::now() < deadline => {
+            Ok(Some(_)) if bytes.len() <= cap => return Some(bytes),
+            Ok(None) if bytes.len() <= cap && Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(10));
             }
             _ => {

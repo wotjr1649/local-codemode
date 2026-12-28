@@ -2715,4 +2715,162 @@ mod generated {
             Ok(Json::Number("1".to_owned()))
         );
     }
+
+    /// The globals the Gateway puts before a script of an app's own script tool (its `exec/prelude.js`), in the real
+    /// engine: `script` runs as the Gateway composes it, and the calls it made are returned as JSON text.
+    fn app(
+        script: &str,
+        load: bool,
+        mut tool: impl FnMut(&str) -> Option<String> + 'static,
+    ) -> Vec<String> {
+        let prelude: String = include_str!("../../codemode-gateway/src/exec/prelude.js")
+            .lines()
+            .filter(|line| !line.starts_with("//"))
+            .collect();
+        let code = format!(
+            "{prelude}([\"echo\",\"other_tool\"],{load});let __end;try{{{script}\n}}catch(e){{if(e!==__codemode.stop)__end=[e]}}await __codemode.done(__end);0"
+        );
+        let mut fake = crate::js::tests::Fake::new(move |call| {
+            assert_eq!((&*call.server_id, &*call.tool_id), ("app", "call"));
+            let text = String::from_utf8(call.arguments.to_bytes().unwrap()).unwrap();
+            let answer = if text.starts_with("{\"s\"") {
+                r#"{"v":{"all":[{"name":"echo","description":"says it"}],"stored":{"kept":"[1,2]"}}}"#.to_owned()
+            } else if text.contains("\"t\":") {
+                tool(&text)?
+            } else if text.starts_with("{\"o\"") {
+                // An output call waits until its app looks, which it never does here.
+                return None;
+            } else {
+                "{}".to_owned()
+            };
+            Some(CallOutcome::Response(Json::Object(vec![
+                ("content".to_owned(), Json::Array(Vec::new())),
+                (
+                    "structuredContent".to_owned(),
+                    Json::Object(vec![("j".to_owned(), Json::String(answer))]),
+                ),
+            ])))
+        });
+        let _ = crate::js::tests::go(&code, &mut fake);
+        let calls = fake.calls.borrow();
+        let args = calls
+            .iter()
+            .map(|c| String::from_utf8(c.2.to_bytes().unwrap()).unwrap());
+        args.collect()
+    }
+
+    fn echo(text: &str) -> Option<String> {
+        let _ = text;
+        Some(r#"{"v":{"said":"hi"}}"#.to_owned())
+    }
+
+    #[test]
+    fn an_app_script_has_the_globals_of_the_apps_own_tool() {
+        let calls = app(
+            "const r = await tools.echo({q: [1]}); text(r); text('a'); text(undefined); text(3); text(null);
+             image('data:image/png;base64,AA==', 'low'); image({type: 'image', data: 'BB==', mimeType: 'image/gif'});
+             audio({audio_url: 'data:audio/wav;base64,CC=='});
+             generatedImage({image_url: 'data:image/png;base64,DD==', output_hint: 'saved'});
+             store('k', {z: 1}); text(load('k').z); text(load('none')); text(typeof console);",
+            false,
+            echo,
+        );
+        assert_eq!(
+            calls,
+            [
+                r#"{"t":0,"a":"{\"q\":[1]}"}"#,
+                concat!(
+                    r#"{"d":1,"w":{"k":"{\"z\":1}"},"o":[{"t":"{\"said\":\"hi\"}"},{"t":"a"},{"t":"undefined"},"#,
+                    r#"{"t":"3"},{"t":"null"},{"i":"data:image/png;base64,AA==","q":"low"},"#,
+                    r#"{"i":"data:image/gif;base64,BB=="},{"a":"data:audio/wav;base64,CC=="},"#,
+                    r#"{"i":"data:image/png;base64,DD=="},{"t":"saved"},{"t":"1"},{"t":"undefined"},"#,
+                    r#"{"t":"undefined"}]}"#
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_app_script_reads_the_catalog_and_the_stored_values() {
+        let calls = app(
+            "text(ALL_TOOLS.map((t) => t.name + ':' + t.description).join()); text(load('kept')[1]);",
+            true,
+            echo,
+        );
+        assert_eq!(
+            calls,
+            [
+                r#"{"s":1}"#,
+                r#"{"d":1,"w":{},"o":[{"t":"echo:says it"},{"t":"2"}]}"#
+            ]
+        );
+    }
+
+    #[test]
+    fn an_app_script_keeps_its_line_numbers_and_output_when_it_throws() {
+        let calls = app("text('before');\n\nthrow new Error('boom')", false, echo);
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert!(calls[0].contains(r#""o":[{"t":"before"}]"#), "{calls:?}");
+        assert!(
+            calls[0].contains("Error: boom") && calls[0].contains(":3:"),
+            "{calls:?}"
+        );
+        // A refused call is an error the script can read.
+        let refused = app(
+            "try { await tools.other_tool('x'); } catch (e) { text(e.message); }",
+            false,
+            |_| Some(r#"{"e":"the user said no"}"#.to_owned()),
+        );
+        assert!(
+            refused[1].contains(r#"[{"t":"the user said no"}]"#),
+            "{refused:?}"
+        );
+    }
+
+    #[test]
+    fn an_app_script_ends_at_exit_and_leaves_its_timers() {
+        let calls = app(
+            "setTimeout(() => text('late'), 60000);
+             const dropped = setTimeout(() => text('never'), 1); clearTimeout(dropped);
+             await new Promise((done) => setTimeout(done, 5)); text('one');
+             await new Promise((done) => setTimeout(done, 20, 1));
+             try { exit(); } catch {} text('after'); await tools.echo({});",
+            false,
+            echo,
+        );
+        let last = calls.last().unwrap();
+        assert!(
+            last.starts_with(r#"{"d":1"#) && !last.contains("\"e\""),
+            "{calls:?}"
+        );
+        let said = calls.join("");
+        assert!(said.contains("one") && !said.contains("late"), "{calls:?}");
+        assert!(
+            !said.contains("never") && !said.contains("after"),
+            "{calls:?}"
+        );
+        assert!(!said.contains("\"t\":0"), "{calls:?}");
+    }
+
+    #[test]
+    fn an_app_script_shows_output_early_and_makes_six_calls_at_once() {
+        let calls = app(
+            "text('first'); await tools.echo(); notify({a: 1}); text('x'); yield_control();
+             await Promise.all(Array.from({length: 9}, (_, i) => tools.other_tool({i})));",
+            false,
+            echo,
+        );
+        assert_eq!(calls[0], r#"{"t":0,"o":[{"t":"first"}]}"#);
+        assert_eq!(calls[1], r#"{"n":"{\"a\":1}"}"#);
+        assert_eq!(calls[2], r#"{"y":1,"o":[{"t":"x"}]}"#);
+        assert_eq!(calls.iter().filter(|c| c.contains("\"t\":1,")).count(), 9);
+        // Output while a call is open goes out by itself, once.
+        let held = app(
+            "const r = tools.echo({}); text('a'); text('b'); await null; await null; text('c'); await r;",
+            false,
+            echo,
+        );
+        assert_eq!(held[1], r#"{"o":[{"t":"a"},{"t":"b"}]}"#);
+        assert_eq!(held[2], r#"{"d":1,"w":{},"o":[{"t":"c"}]}"#);
+    }
 }

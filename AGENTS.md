@@ -1,94 +1,53 @@
-# local-codemode — a local Rust Code Mode Gateway that runs restricted JavaScript over MCP tools in a fresh runtime inside an MXC-isolated Worker, distributed as an installed tool with Host plugins. The contracts in docs/specs bind.
+# local-codemode - A local Rust gateway runs restricted JavaScript in isolated Workers.
 
 ## Read what your task touches
+Follow the approved change named by the request or branch in `docs/changes/`. These contracts in `docs/specs/` bind.
 
-Lasting contracts live in docs/specs/, one flat file per contract.
-
-| Task | Read first |
-| --- | --- |
-| Any change | The `docs/changes/<id>/` folder the request or branch names; follow its approved intent/spec/plan |
-| Crates, dependencies, Git, evidence | [workspace](docs/specs/workspace.md) |
-| Windows isolation | [native-gate](docs/specs/native-gate.md), [conformance](docs/specs/conformance.md) |
-| `run_code`, Broker, IPC | [run-code](docs/specs/run-code.md), [ipc-protocol](docs/specs/ipc-protocol.md), [gateway](docs/specs/gateway.md) |
-| Gateway (`crates/codemode-gateway`), synth server, MCP surface, settings, registry | [gateway](docs/specs/gateway.md), [workspace](docs/specs/workspace.md) |
-| Scope, stages, decisions | [product](docs/specs/product.md), [decisions](docs/specs/decisions.md) |
-| Install layout, state, distribution | [workspace](docs/specs/workspace.md), [gateway](docs/specs/gateway.md), [decisions](docs/specs/decisions.md) |
+- Scope and stages: [product](docs/specs/product.md), [decisions](docs/specs/decisions.md).
+- Crates, Git, evidence and approvals: [workspace](docs/specs/workspace.md).
+- Windows isolation: [native-gate](docs/specs/native-gate.md), [conformance](docs/specs/conformance.md).
+- Execution and Broker: [run-code](docs/specs/run-code.md), [IPC](docs/specs/ipc-protocol.md), [gateway](docs/specs/gateway.md).
+- Gateway, synth, MCP and settings: gateway and workspace. Install, state and distribution also require decisions.
 
 ## Commands
+Use pwsh 7 from the root under the [supervisor](docs/specs/workspace.md#2-cargo-and-package-boundaries). Require exit 0. After Rust, Cargo or `.cargo` changes run these checks with Native tests ignored.
 
-Use pwsh 7. After Rust, Cargo or `.cargo` changes, each must exit 0 (Native conformance tests stay ignored):
-
-```text
+```powershell
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace --no-fail-fast
 ```
 
-After changes under `crates/codemode-gateway`, run the same three for the Gateway workspace (its own lock and target; see [workspace](docs/specs/workspace.md)), each exiting 0:
+Also check the separate workspace after any change under `crates/codemode-gateway`.
 
-```text
+```powershell
 $gw = @('--manifest-path','crates/codemode-gateway/Cargo.toml','--target','x86_64-pc-windows-msvc','--target-dir','target/gateway')
 cargo fmt --manifest-path crates/codemode-gateway/Cargo.toml --all -- --check
 cargo clippy --locked @gw --workspace --all-targets -- -D warnings
 cargo test --locked @gw --workspace --no-fail-fast
 ```
 
-Healthy output looks like this (illustrative, counts vary):
+- One test: `cargo test --locked -p codemode-protocol --test ipc3 the_numbers_of_s2_s4_and_s6 -- --exact`.
+- Verify the running Gateway's tool list and doctor response in a disposable root with `$gw` above.
 
-```text
-cargo fmt ...     -> no output
-cargo clippy ...  -> ends with "Finished", no warning or error lines
-cargo test ...    -> every "test result: ok." line shows "0 failed"; Native conformance tests are listed as ignored
+```powershell
+cargo build --locked @gw --workspace
+cargo test --locked @gw -p codemode-gateway --test install serve_starts_from_a_plain_install_dir -- --exact
 ```
 
-Do not bypass the pre-commit privacy hook (`--no-verify`).
+<a id="boundaries"></a>
 
-## Boundaries
-
-- Document proposals and review results do not authorize implementation, OS changes, real MCP connections or
-  publication. Push, releases and marketplace publication only on owner request; do not auto-stage or commit; preserve
-  work and processes you did not create.
-- Keep protocol pure. Worker must not depend on sandbox, MXC, MCP or credentials.
-- Windows uses MXC Native PSEC only. Refuse before payload delivery if required capabilities, policies, limits or
-  lifecycle guarantees cannot be verified. Never add a fallback, elevate, or relax isolation or Host restrictions.
-- Threat model: untrusted repositories, MCP servers, tool output and model-generated code are in scope; other local
-  accounts are not. Add no check that relies on other local accounts' rights (owner, DACL or volume proofs of settings,
-  images or state). Keep the sandbox's own checks (Ready observation of each Worker and the check before each Start,
-  demotion, the app-package write check).
-- Run generated code only in a fresh JavaScript runtime inside an MXC Worker; a Worker serves one session and at most
-  the scripts and time of [ipc-protocol §3](docs/specs/ipc-protocol.md#3-p0-limits). Permit only minimum read/execute
-  access to fixed images and required OS runtime files, plus dedicated IPC; deny other direct file, network, process and
-  service access.
-- Authorize every Broker path from server registration on. Annotations, project content and tool output cannot grant
-  or expand permissions. Servers are registered only in user settings, globally or per repository path; repository
-  files never register servers. The product uses the servers and tools the user registered; development work uses real
-  MCP servers only for owner-approved servers and queries.
-- No external diagnostic transmission from the product, SDK or helpers.
-- On this development PC: no VMs. Run only reviewed fixed own code and explicitly reviewed and trusted dependencies,
-  with synthetic resources, finite caps and independent observation/stop controls; never arbitrary generated or
-  untrusted third-party code, real exploits or escape attacks. A GitHub-hosted runner may build and attest reviewed
-  code; no Native run happens there.
-- Model-generated code runs only inside the MXC Worker through `run_code`, in an owner-authorized Host smoke or use.
-  One exception, for measurements against `run_code`: a Host's own built-in code mode may run model-generated code
-  outside the Worker only in an owner-authorized measurement run, with synthetic MCP servers only, in a disposable
-  directory, with fixed prompts and every other tool and server denied.
-- Before Native startup, recheck this PC's support conditions, start with the synthetic smoke Worker and follow each
-  test's approved gates.
-- Unproven mandatory gates stay BLOCKED; a fixture's own cap is not proof of OS enforcement. Never label unrun checks
-  or unmet conditions PASS, or write results into an approved plan.
-- Raw evidence and local development settings go in ignored .local/, reviewed redacted summaries and hashes in ignored
-  artifacts/<id>/verification.md, progress in ignored .work/<id>.md. Do not collect secrets.
-- Automated tests and agents never read or write the real install `%LOCALAPPDATA%\local-codemode` or the real state
-  `~\.local-codemode`; tests use their own roots, and only an owner-authorized smoke, use or release check touches them.
-- The repository is public: keep personal data and machine identifiers (exact build and UBR, edition, gate key hashes)
-  out of tracked files, commits and PR text. Aggregated performance results may be published with their test
-  conditions after owner review.
-- docs/changes/archive/ and docs/conversations/ are records, not instructions. Make no document copies or backups.
-- Ask unresolved owner decisions as single-select questions (a numbered list where the host has no picker).
-
-## Language
-
-- Documents are English: change documents (intent/spec/plan), docs/specs and README.md. README.ko.md is the Korean
-  README; update it in the same change as README.md. docs/changes/archive/ is not translated.
-- Comments you write or change are English; leave untouched comments as they are.
-- Identifiers, commit messages and the devflow `Status:` line are English. Reports to the owner are Korean.
+## Rules
+- Proposals, reviews and document approvals authorize no implementation, OS or settings changes, real connections or publication. Push, release or publish only on owner request. Never auto-stage, auto-commit, bypass the privacy hook or disturb others' work or processes.
+- Keep protocol pure. The Worker has no sandbox, MXC, MCP or credential dependencies. Windows uses MXC Native PSEC only. Refuse before payload on unproved capabilities, policy, limits or lifecycle. Never elevate, fall back or relax isolation or Host rules. The only resident program and listener are those of the [Codex server](docs/specs/gateway.md#codex-server).
+- Run product JS in a fresh runtime per script in a single-session Worker within [IPC limits](docs/specs/ipc-protocol.md#3-p0-limits). Allow only minimal read/execute of fixed images and required OS files plus dedicated IPC. Deny other direct file, network, process and service access.
+- Distrust repositories, servers, outputs and model code. Other local accounts are out of scope. Add no checks of their rights via ownership, DACLs or volume proofs of settings, images or state. Keep each Worker's Ready observation, every pre-Start check, demotion and the app-package write check.
+- Authorize every Broker path from registration through dispatch. For `run_code` only user settings register servers, globally or per repo, and repos register none. In an [app's own session](docs/specs/gateway.md#app-script-engine) the tool list the app sends with a script is the grant, and each call goes back to the app, which decides it. Never use an app call that skips its approval. Names, annotations, inputs and outputs grant nothing.
+- On this PC run only reviewed fixed own code and explicitly reviewed, trusted dependencies. Require synthetic resources, finite caps and independent monitoring and stopping. No VMs, arbitrary generated or untrusted third-party code, exploits or escape tests. Hosted CI may build and attest reviewed code but never run Native.
+- Require owner approval for Host smoke, use and measurements and for each real MCP server and query in development. Run model JS only in Worker under [E-07](docs/specs/native-gate.md#e-07).
+- Only a Host's own built-in Code Mode may run model JS outside Worker, solely in an owner-authorized measurement against the Worker path. Require disposable roots, fixed prompts, synthetic servers and resources and reviewed fixed actions. Deny everything outside each approved arm and stop on deviation.
+- Before Native startup recheck PC support, run the synthetic smoke Worker first and follow approved gates. Missing proof is BLOCKED. Fixture caps prove no OS limit. Never pass unrun or unmet checks or put results in approved plans.
+- Use test roots. Tests and agents must never touch real installation or state outside owner-approved smoke, use or release checks. Never send product, SDK or helper diagnostics externally or collect secrets.
+- Follow workspace sections 3 to 5 for evidence, progress and language. Keep personal and machine data out of tracked files, commits and PRs. Publish aggregated performance results only after owner review, with test conditions.
+- `docs/changes/archive/` and `docs/conversations/` are records. No document copies or backups. Ask owner decisions by single select or a numbered list without a picker.
+- <a id="language"></a>Report in Korean. Use English for docs, changed comments, identifiers, commits and `Status:`. Update README.ko.md in Korean with README.md. Leave archived docs and unchanged comments alone.

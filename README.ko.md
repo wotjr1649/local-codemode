@@ -4,6 +4,8 @@
 
 Rust로 개발하는 로컬 Code Mode Gateway다. Claude Code와 Codex에서 기존 MCP 도구를 탐색하고, 모델이 쓴 제한된 JS 코드로 조합해 필요한 결과만 돌려주도록 한다. 생성 코드는 격리된 Worker 프로세스 안에서 매번 새로 만드는 JavaScript runtime에서만 돈다. Windows에서는 Worker를 MXC Native PSEC로 격리하며, 필요한 capability나 필수 관측을 검증할 수 없으면 실행을 거부한다.
 
+v0.7.0부터는 옵션 없이 실행한 `codex`나 `claude`의 스크립트를 앱의 내장 코드 모드 대신 여기서 실행할 수 있다([앱 자체의 스크립트](#앱-자체의-스크립트)). PC 한 대에서, 로그인한 원본 앱과 실제 모델로 시험했다.
+
 ## 현재 상태
 
 - 마감한 change: native-gate(Windows Native 관문), run-code-slice(P0 `run-code`), run-code-fixes(결함 수정과 관문 행 재수집), maint-2026-12(의존성 갱신·재관문 자동화), m2-synthetic-gateway(M2 첫 change: 별도 Cargo workspace의 stdio MCP Gateway `codemode-gateway.exe`, 고정 합성 MCP 서버, G 모드 탐색 도구, H 모드 Broker 직접 도구), m2-run-code(M2 두 번째 change: G 모드의 `run_code`는 검토된 고정 fixture만 `codemode.exe relay`를 거쳐 관문 검증된 새 Worker에서 실행하고, Worker는 Gateway의 Broker 판정을 거쳐 허용된 합성 도구에만 닿는다. 내부 IPC 버전 2, 코드 안 탐색(`tools.search`, `tools.describe`), `get_tool_definition` 결과의 TS 선언, 명시적 콘텐츠 블록(`tools.result`)), m2-followups(M2 후속: 실행 ID 확인, 중계 결과 검증, Worker 이전 run 잠금 해제, 자식 프로세스 핸들 목록 명시, 재관문과 fixture 명령 감독), m2-resource-checks(자원 사용과 증거 품질), m3-authorization(M3 서버 등록·인가 change: 명시적 설정 버전 2(정확한 합성 권한), 두 버전 모두에 대한 설정 출처 증명(이후 설치 시작 재설계에서 제거됨), 고정 `run_code` 진입점의 별도 로컬 권한, N-10의 합성 증거 행. 실제 대상에 대해 아무것도 허용하지 않는다)와 그 시험 전용 증거 보정 여섯 건(m3-pressure-observation, m3-pipe-closure, m3-b4-order, m3-closed-order, m3-p6-teardown, m3-peer-death), gateway-run-loop(Gateway 실행 루프 유지보수: 준비 기한 live-lock 수정, stop과 panic 집계, B-4 보류 시험의 ignore 표시), m4-learn-readonly(첫 M4 change: 고정된 읽기 전용 Microsoft Learn 연결, in-memory fake로만 입증), m4-learn-hardening(Learn 응답 파싱 강화, TLS 설정 시험 보강, held-flush 시험 수정), m4-learn-first-contact(Learn 실제 연결 driver와 tools/list vector 보정. 승인된 1회 실행은 요청 전에 시작 단계에서 거부됨), m4-learn-live-root(live driver의 root를 비공개 fixture 폴더로 옮기고 무네트워크 시작 점검 추가. 승인된 메타데이터 전용 접촉 1회 통과), p1-installed-start(D-17 P1: 설치 폴더에서 Gateway 시작, 설정 버전 3, 계정 증명 제거), p2-core-install(D-17 P2: 코어와 샌드박스를 설치 구조로 전환, gate 표 제거, 실행마다 deny 목록 계산, 생존 기준 실행 잠금, MXC 문서 근거의 conformance 판정), p3-generated-code(D-17 P3: `run_code`가 모델 생성 코드를 Worker에서 실행, fixture 목록과 `run-fixed` grant 제거, 실패 원인을 모델에 표시), p4-server-registry(D-17 P4: 사용자 설정에 전역 또는 저장소 경로별로 stdio·http 서버 등록, 등록이 곧 권한, 실패한 서버는 제외, 설정 버전 1·2와 `--profile`, 컴파일된 Learn 목록 제거), p4b-session-http(D-17 P4b: Streamable HTTP 세션이 필요한 HTTP 서버 지원과 진행 중 스트림 이어받기, 요청 기한 40초, `run_code` 실행 20초), p5-distribution(D-17 P5: `codemode-gateway setup`·`doctor`·`version`, `scripts/install.ps1`, Host 플러그인과 마켓플레이스 파일, 첫 클라이언트 신원에서 정하는 Host, OS 사전 점검과 실행 시점 probe의 결정, 정적 CRT, 그리고 빌드·릴리스 증명을 갖춘 변경 불가 GitHub 릴리스 v0.1.1과 그 바이트에 대한 릴리스 conformance, Claude Code와 Codex의 Host 스모크), server-scale(등록 서버 수 상한 제거: 실행 중 연결은 최대 8개이고 유휴 연결은 정리하며, 검색과 H 목록은 메모리 안의 도구 목록을 읽는다), h-first-list(세션의 첫 H 도구 목록이 서버마다 별도 예산으로 모든 서버를 수집한다), conformance-mdns-interfaces(릴리스 검사의 mDNS 수신기가 IPv4와 IPv6로 모든 인터페이스에 가입하고, 가입하지 못한 인터페이스는 BLOCKED), release-0.2.0(변경 불가 GitHub 릴리스 v0.2.0과 그 바이트에 대한 릴리스 conformance, Claude Code와 Codex의 축소한 Host 스모크), install-layout(`codemode install`·`update`·`uninstall`, 버전별 폴더와 현재 버전 포인터, `~\.local-codemode`의 상태 폴더, 그리고 변경 불가 GitHub 릴리스 v0.3.0과 그 바이트에 대한 릴리스 conformance, Claude Code의 Host 스모크, Codex의 연결과 도구 목록 확인), release-pipeline(릴리스는 후보 실행 한 번이며, 시험한 파일을 소유자 승인 뒤 그대로 게시한다), reliability-0.3.1(응답 없는 서버 주소는 빨리 건너뜀, 실행 전 검사 단축, 원격 로그인 그룹 허용, 오류 코드 없는 로컬 TCP 시간 초과를 harness가 판정, 플러그인 entry가 첫 설치를 기다림, 그리고 변경 불가 GitHub 릴리스 v0.3.1과 그 바이트에 대한 릴리스 conformance, Claude Code의 Host 스모크, Codex의 연결과 도구 목록 확인), long-parallel-runs(`await`와 `tools.wait`, 최대 3600초 실행, 공유 Worker에서 동시에 64개까지의 스크립트, 병렬 호출, 끝난 실행의 프로세스가 사라지면 다음 시작이 지우는 실행 잠금, 격리 수정 세 건, 그리고 변경 불가 GitHub 릴리스 v0.4.0과 그 바이트에 대한 릴리스 conformance, Claude Code의 Host 스모크와 모델 turn 없이 app-server로 실행한 Codex의 Host 스모크), server-instructions와 codex-nesting-notice(모드 G의 Gateway가 등록한 서버의 이름을 담고 서버가 보낸 글은 담지 않는 MCP 서버 instructions를 보냄, Codex가 `run_code`를 `exec` 안에서 부르는 것을 README와 `doctor`가 알림, 그리고 변경 불가 GitHub 릴리스 v0.4.1과 그 바이트에 대한 릴리스 conformance(소유자가 실행하는 단계는 v0.4.0의 증거를 다시 씀), Claude Code의 Host 스모크와 모델 turn 없이 app-server로 실행한 Codex의 Host 스모크), removable-drives와 fewer-requests(이동식 드라이브를 고정 드라이브와 똑같이 취급, 모드 G의 instructions와 도구 설명이 `run_code`만으로 충분하다고 알림, 도구 검색이 서버 ID도 보고 여러 단어 질의는 단어마다 따로 찾음, Claude Code의 플러그인 entry가 System32의 `cmd.exe`를 지정, 그리고 변경 불가 GitHub 릴리스 v0.5.0과 그 바이트에 대한 릴리스 conformance(소유자가 실행하는 단계도 이 바이트로 실행), Claude Code의 Host 스모크와 모델 turn 없이 app-server로 실행한 Codex의 Host 스모크), short-tool-text와 lighter-start(G 모드의 목록에는 `run_code` 하나만 있고 두 Host의 첫 요청에 실림, 문제 없는 실행은 모델에게 값만 보여 주고 자세한 내용은 필요한 결과에만 담음, 긴 숫자를 정확히 읽음, core가 Worker를 시작하기 전에 System32 아래를 덜 검사함, 그리고 변경 불가 GitHub 릴리스 v0.6.0과 그 바이트에 대한 릴리스 conformance(소유자가 실행하는 단계도 이 바이트로 실행), Claude Code의 Host 스모크와 모델 turn 없이 app-server로 실행한 Codex의 Host 스모크), fewer-retries(`run_code` 설명이 최상위 `return`이 없다는 것과 `tools.search`의 응답 형태를 알림, 빈 질의는 모든 도구를 나열하고, 거절한 검색은 부르는 법을, 아무것도 찾지 못한 검색은 해 볼 것을 알림, USB stick 시험은 drive 입력이 바뀔 때만 실행, 그리고 변경 불가 GitHub 릴리스 v0.6.1과 그 바이트에 대한 릴리스 conformance(소유자가 실행하는 단계는 v0.6.0의 증거를 다시 씀), Claude Code의 Host 스모크와 모델 turn 없이 app-server로 실행한 Codex의 Host 스모크), run-code-v3와 script-console, search-partial-match(`run_code` 설명이 실행을 되도록 적게 하고, 작업이 서버와 도구를 지목하면 검색 없이 호출하며, 순서가 있는 호출은 script 하나에 담도록 요청함, script에서 `console.log`가 동작하고 그 글은 완료된 실행의 결과보다 앞에 옴, 모든 단어가 맞는 도구가 없는 검색은 가장 가까운 도구를 표시와 함께 돌려줌, 그리고 게시하지 않은 v0.6.2와 v0.6.3의 변경까지 담은 변경 불가 GitHub 릴리스 v0.6.4와 그 바이트에 대한 릴리스 conformance(소유자가 실행하는 단계는 v0.6.0의 증거를 다시 씀), Claude Code의 Host 스모크와 모델 turn 없이 app-server로 실행한 Codex의 Host 스모크), marketplace-listing(릴리스 태그가 가리키는 커밋이 그 릴리스의 `release.json`을 담도록 릴리스 workflow를 두 번 실행하고, 플러그인을 v0.6.4부터 wotjr1649/marketplace에 `local-codemode@wotjr1649`로 등록하며, 이 저장소 자체의 마켓플레이스 파일은 없앰).
@@ -41,6 +43,7 @@ $bin = "$env:LOCALAPPDATA\local-codemode\bin"
 
 상태와 설치 루트까지 지우려면 `--purge`(와 `--yes`)를 덧붙인다.
 
+- v0.7.0으로 올릴 때: 앱 자체의 스크립트를 Worker에서 실행할 수 있다([앱 자체의 스크립트](#앱-자체의-스크립트)). Claude Code는 자체 Code Mode가 꺼져 있으면 `run_script` 도구를 받는다. Codex CLI에서는 `codex setup`을 실행한다. Codex 플러그인은 `run_code`를 Codex 자체의 `exec` 안에 두지 않으므로 모델이 직접 부른다. `server/discover`에 이전 프로토콜 버전만 답하는 stdio 서버도 이제 동작한다. 전에는 거절했다. 모든 Host에서 플러그인을 업데이트하고 Host 세션을 다시 시작한다.
 - v0.6.4로 올릴 때(v0.6.2와 v0.6.3은 게시하지 않았고 그 변경이 여기에 들어 있다): 이제 `run_code` 설명은 run을 되도록 적게 쓰고, 작업이 서버와 도구를 지정하면 검색 없이 호출하며, 순서가 있는 호출은 한 script에 넣고 `isError`나 거절(rejection)에서 멈추라고 알린다. 이제 모든 단어를 가진 도구가 없는 `tools.search`는, 최소 한 단어가 일치하고, 빠진 서버가 없고 동률인 도구가 20개 이하이면, 단어를 가장 많이 가진 도구를 그렇다는 표시와 함께 돌려준다. 이제 `run_code` 스크립트에서 `console.log`(`info`, `warn`, `error`, `debug`도)가 동작하고, 그 글은 끝까지 실행된 run의 결과 앞에 온다. H 모드는 그대로다. 모든 Host에서 플러그인을 업데이트하고 Host 세션을 다시 시작한다.
 - v0.6.1로 올릴 때: `run_code` 설명이 이제 최상위 `return`이 없다는 것과 `tools.search`를 부르는 법을 알린다. `tools.search('')`는 거절하지 않고 모든 도구를 나열하고, 거절한 검색은 부르는 법을 알리며, 단어를 넣었는데 아무것도 찾지 못한 검색은 빠진 서버가 없을 때 다음에 해 볼 것을 알린다. H 모드는 그대로다. 모든 Host에서 플러그인을 업데이트하고 Host 세션을 다시 시작한다.
 - v0.6.0으로 올릴 때: G 모드에서 Gateway는 `run_code` 하나만 목록에 올린다. `search_tools`와 `get_tool_definition`은 G 모드에서 더 이상 MCP 도구가 아니며(호출하면 unknown-tool 오류), 스크립트가 `run_code` 안에서 `tools.search`와 `tools.describe`를 쓴다. H 모드는 그대로다. 16·17자리 숫자 상당수가 마지막 자리에서 1 어긋나게 읽혔는데(v0.5.0도 같다), 이제 정확히 읽는다. core가 Worker를 시작하기 전에 System32 아래를 덜 검사하므로 첫 실행이 가벼워졌다: PC 1대에서 모델 없이 30회씩 짝지어 비교했을 때 첫 실행의 CPU 시간 중앙값은 1203 ms에서 219 ms로, 걸린 시간은 715 ms에서 205 ms로 줄었다(이 차이에는 codegen unit 하나로 빌드한 효과가 섞여 있다). 모든 Host에서 플러그인을 업데이트하고 Host 세션을 다시 시작한다.
@@ -54,7 +57,7 @@ $bin = "$env:LOCALAPPDATA\local-codemode\bin"
 
 ## Host 플러그인
 
-플러그인 폴더 `plugins/local-codemode` 하나가 두 Host를 모두 맡는다. 이 플러그인은 소유자의 마켓플레이스 [wotjr1649/marketplace](https://github.com/wotjr1649/marketplace)에 `local-codemode@wotjr1649`로 등록돼 있고 릴리스 태그에 고정된다. 카탈로그는 새 릴리스를 확인한 뒤에야 새 태그로 옮기므로 플러그인이 최신 릴리스보다 뒤처질 수 있다. MCP 진입점은 Claude Code가 `.mcp.json`에서, Codex가 `.codex-plugin/plugin.json`에서 읽는다. 두 진입점은 `cmd.exe`를 지정하는 방식과 Codex의 `omit_tools_from`이 다르며, hook은 두 Host가 같은 것을 쓴다. 플러그인은 고정된 `cmd.exe` 진입점으로 설치된 Gateway를 시작한다. 이 진입점은 `%LOCALAPPDATA%\local-codemode\bin\current`를 읽어 그것이 가리키는 버전 디렉터리의 `codemode-gateway.exe`만 실행하고 그 파일이 없으면 9009로 끝나며(다른 `PATH` 항목으로 대체하지 않는다), Host의 작업 디렉터리를 유지하고, `--host`, `cwd`, 환경 키는 넘기지 않는다. 긴 스크립트를 Host가 중간에 끊지 않도록 도구 시간 제한 키 두 개, `timeout` 3720000(밀리초, Claude Code)과 `tool_timeout_sec` 3720(Codex)을 설정한다. Codex에는 `omit_tools_from` `["deferred"]`도 설정해 `run_code`가 첫 요청에 들어가게 한다. Claude Code는 `%SystemRoot%\System32\cmd.exe`를 바로 지정해 실행하고, 프로젝트 설정에 적힌 `LOCALAPPDATA`와 `SystemRoot`는 무시한다. 그래서 프로젝트의 `PATH` 설정으로는 이 `cmd.exe`를 바꿔치기할 수 없다. Codex는 자신의 `PATH`에서 `cmd.exe`를 찾으므로, 어느 `cmd.exe`를 쓸지는 사용자의 `PATH`가 정한다. 저장소가 이 `PATH`를 바꿀 방법은 찾지 못했다(Codex 0.180.0의 소스와 시험 기준). Host가 이름만으로 실행하는 다른 프로그램은 여전히 Host의 `PATH`를 따른다([workspace §1](docs/specs/workspace.md#1-actual-root-layout)).
+플러그인 폴더 `plugins/local-codemode` 하나가 두 Host를 모두 맡는다. 이 플러그인은 소유자의 마켓플레이스 [wotjr1649/marketplace](https://github.com/wotjr1649/marketplace)에 `local-codemode@wotjr1649`로 등록돼 있고 릴리스 태그에 고정된다. 카탈로그는 새 릴리스를 확인한 뒤에야 새 태그로 옮기므로 플러그인이 최신 릴리스보다 뒤처질 수 있다. MCP 진입점은 Claude Code가 `.mcp.json`에서, Codex가 `.codex-plugin/plugin.json`에서 읽는다. 두 진입점은 `cmd.exe`를 지정하는 방식과 Codex의 `omit_tools_from`이 다르며, hook은 두 Host가 같은 것을 쓴다. 플러그인은 고정된 `cmd.exe` 진입점으로 설치된 Gateway를 시작한다. 이 진입점은 `%LOCALAPPDATA%\local-codemode\bin\current`를 읽어 그것이 가리키는 버전 디렉터리의 `codemode-gateway.exe`만 실행하고 그 파일이 없으면 9009로 끝나며(다른 `PATH` 항목으로 대체하지 않는다), Host의 작업 디렉터리를 유지하고, `--host`, `cwd`, 환경 키는 넘기지 않는다. 긴 스크립트를 Host가 중간에 끊지 않도록 도구 시간 제한 키 두 개, `timeout` 3720000(밀리초, Claude Code)과 `tool_timeout_sec` 3720(Codex)을 설정한다. Codex에는 `omit_tools_from` `["deferred", "code_mode"]`도 설정해 `run_code`가 첫 요청에 들어가고 Codex 자체 스크립트 도구 안에는 나오지 않게 한다. Claude Code는 `%SystemRoot%\System32\cmd.exe`를 바로 지정해 실행하고, 프로젝트 설정에 적힌 `LOCALAPPDATA`와 `SystemRoot`는 무시한다. 그래서 프로젝트의 `PATH` 설정으로는 이 `cmd.exe`를 바꿔치기할 수 없다. Codex는 자신의 `PATH`에서 `cmd.exe`를 찾으므로, 어느 `cmd.exe`를 쓸지는 사용자의 `PATH`가 정한다. 저장소가 이 `PATH`를 바꿀 방법은 찾지 못했다(Codex 0.180.0의 소스와 시험 기준). Host가 이름만으로 실행하는 다른 프로그램은 여전히 Host의 `PATH`를 따른다([workspace §1](docs/specs/workspace.md#1-actual-root-layout)).
 
 - Claude Code: `claude plugin marketplace add wotjr1649/marketplace` 다음에 `claude plugin install local-codemode@wotjr1649`. 갱신: `claude plugin marketplace update wotjr1649` 다음에 `claude plugin update local-codemode@wotjr1649`. 새 버전은 다음 세션에서 불러온다. 제거: `claude plugin uninstall local-codemode@wotjr1649`. 기본 설치 범위는 `user`이며, 이 PC의 모든 Claude Code 세션에 codemode를 불러온다. `--scope local`(또는 `project`)로 한 디렉터리에 한정할 수 있다. 실행 중인 세션은 그 세션에서 codemode를 끄거나(`/mcp`) 세션이 끝날 때까지 Gateway를 유지한다.
 - Codex: `codex plugin marketplace add wotjr1649/marketplace` 다음에 `codex plugin add local-codemode@wotjr1649`(`codex plugin list`에 설치됨·사용 설정됨으로 표시된다). hook은 `/hooks`에서 검토하고 신뢰한다. 갱신: `codex plugin marketplace upgrade wotjr1649` 다음에 `codex plugin add local-codemode@wotjr1649`를 실행하고, 바뀐 hook은 다시 신뢰한다. 제거: `codex plugin remove local-codemode@wotjr1649`, 그리고 그 마켓플레이스의 다른 플러그인을 쓰지 않으면 `codex plugin marketplace remove wotjr1649`.
@@ -97,6 +100,52 @@ status.structuredContent
 - **실행 하나의 한도:** 코드 64 KiB, 도구 호출 128회(동시에는 8개까지이고 아홉 번째는 기다린다), 도구 결과 합계 1 MiB, 최종 결과 1 MiB, JavaScript 메모리 약 64 MiB. 1 MiB를 넘는 서버 응답은 그 호출 하나만 실패시키고 서버는 계속 쓸 수 있다. 그 호출은 실행됐을 수 있으므로 더 적게 요청한다(필터, 페이지, 개수 제한).
 - 필요한 Windows capability가 없으면 `MissingCapability`로 거부하며 Worker를 만들지 않는다.
 - 모델 없이 지연·CPU 시간·메모리를 한 번 쟀다([모델 없이 잰 비용](#모델-없이-잰-비용)). 모델을 쓴 측정은 여기에 게시하지 않았으므로, 토큰·왕복·지연·작업 성공이 나아진다고 주장하지 않는다.
+
+## 앱 자체의 스크립트
+
+v0.7.0에 새로 들어갔다. PC 한 대에서 합성 파일과 합성 MCP 서버로 시험했다. 로그인한 앱과 실제 모델로, `codex` 0.180.0과 `claude` 2.1.358, Claude Desktop의 Code 탭은 각각 스크립트 하나로 섞인 작업을 마쳤고 Codex 데스크톱은 `run_code`를 불렀다. 설정과 제거는 실제 계정에서 한 번 실행했다. 거절과 중지는 Code 탭에서는 실제 모델로, 터미널 앱 둘에서는 정해진 답만 하는 대역 모델로 시험했다.
+
+`run_code`는 여기에 등록한 MCP 서버만 쓴다. 아래 경로는 더 넓다. 스크립트가 파일 수정이나 명령 실행처럼 앱 세션이 가진 도구를 쓴다. 스크립트는 같은 격리된 Worker에서 돈다. 각 호출은 앱으로 돌아가고, 앱이 자기 규칙을 적용하고 평소처럼 사용자에게 묻는다. 이 세션에서는 앱의 도구 목록이 스크립트가 쓸 수 있는 범위를 정하므로, 앱에서 신뢰한 프로젝트의 서버도 포함된다.
+
+| 앱 | 쓸 수 있는 것 |
+|---|---|
+| Codex CLI | 아래 설정을 마치면, Codex가 스크립트에 제공하는 도구를 쓰는 스크립트 |
+| Claude Code 터미널 | 플러그인의 `run_script` 도구로 세션의 도구를 쓰는 스크립트. `Workflow`와 local-codemode 자신의 도구는 빠진다 |
+| Claude Desktop의 Code 탭(로컬 세션) | 같은 플러그인과 `run_script` |
+| Codex 데스크톱 | 등록한 MCP 서버를 쓰는 `run_code`. 파일 수정과 명령은 따로 호출한다. 앱 자체의 JavaScript 도구 `node_repl`과 `cua_repl`은 켜진 채 남고, 거기에 준 스크립트는 여기서 실행되지 않는다 |
+
+Claude Desktop의 Chat과 Cowork, Claude의 dynamic workflow, 클라우드·WSL·SSH 세션, 관리자 권한 터미널은 다루지 않는다.
+
+### Codex CLI
+
+옵션 없이 실행한 `codex`는 이미 떠 있는 Codex 백그라운드 서버에 연결한다. 설정은 로그인할 때 시작되고 스크립트를 여기로 보내는 서버를 추가한다. 관리자 권한이 아닌 일반 터미널에서 실행한다.
+
+```powershell
+$bin = "$env:LOCALAPPDATA\local-codemode\bin"
+$gw = "$bin\$((Get-Content -Raw "$bin\current").Trim())\codemode-gateway.exe"
+& $gw codex setup        # 추가할 것을 모두 보여 주고 아무것도 바꾸지 않는다
+& $gw codex setup --add  # 다시 보여 준 뒤 파일을 추가하고 서버를 시작한다
+```
+
+Codex 설정은 직접 바꾸지 않는다. `config.toml`에 넣을 두 줄과 그 줄이 대신하는 기존 줄을 출력한다. 하나는 내장 코드 모드를 끈 모델 목록을 가리키고, 다른 하나는 Codex가 자기 백그라운드 서버를 띄우지 않게 한다. 넣은 뒤에는 열려 있는 `codex`를 모두 닫고 다시 연다.
+
+- `codex.exe` 0.180.0에서만 동작한다. 버전이 다르면 서버가 시작하지 않고 설정도 거절된다. 쓰는 Codex를 지원하는 버전으로 local-codemode를 업데이트한 뒤 `codex setup --add`를 다시 실행한다. 새 모델도 그때 나타난다.
+- 서버가 없으면 `codex`는 스크립트 도구 없이 `run_code`를 갖고 열린다. Codex를 업데이트한 뒤에는 그대로인지 확인한다.
+- `codex`가 열려 있을 때 서버가 끝나면 스크립트는 실패하고, `codex`는 2분쯤 다시 연결을 시도한다. `& $gw codex start`로 서버를 다시 시작한다.
+- `codex`를 닫아도 작업은 멈추지 않는다. Codex가 작업과 스크립트를 서버에서 계속하므로, 멈추려면 먼저 Esc를 누른다.
+- 서버가 있으면 `codex`에 `exec`와 `run_code`가 함께 나온다. `exec`는 파일, 명령, `config.toml`의 서버를 쓰고, `run_code`는 여기에 등록한 서버만 쓴다. AGENTS.md에 `run_code`를 쓰라고 적혀 있으면 모델이 파일이 필요한 작업에 실패할 수 있다.
+- Codex는 한 MCP 서버로 가는 호출을 하나씩 차례로 한다. 동시에 하려면 `config.toml`의 그 서버 항목에 `supports_parallel_tool_calls = true`를 넣는다.
+- `codex setup --add`는 실행 중인 서버를 끝내므로 열려 있는 `codex`를 먼저 모두 닫는다.
+- 스크립트가 실행한 명령은 터미널에서 지정한 변수가 아니라 로그인할 때의 변수를 본다.
+- 제거하려면 두 줄을 빼거나 예전 줄로 되돌린 뒤 `& $gw codex remove`를 실행한다. local-codemode를 제거하기 전에 해야 한다.
+
+### Claude Code
+
+세션이 시작되면 플러그인이 `run_script`를 추가한다. Claude Code의 자체 Code Mode는 꺼져 있어야 한다. 켜져 있으면 `run_script`를 추가하지 않고 상태 줄로 알린다. [문제 해결](#문제-해결)의 방법으로 끄고 새 세션을 시작한다. Claude Desktop의 Code 탭에서 쓰려면 먼저 터미널에서 플러그인을 설치하고 세션을 한 번 시작한다. 데스크톱 앱이 설치하는 파일은 Windows가 다른 위치로 돌릴 수 있기 때문이다. 같은 차례에서 이미 허용한 호출도 다시 물을 수 있다. 거절한 호출은 스크립트 안에서 실패한다. 스크립트가 그 실패를 처리하면 계속 진행하므로, 멈추려면 Esc를 한 번 더 누른다.
+
+### 한계
+
+스크립트 하나는 소스 64 KiB, 호출 128회(동시에 6개), 한 시간, 출력 1 MiB까지다. 같은 호출을 다시 보내는 일은 없다. 중지했거나 프로세스를 잃었으면, 열려 있던 호출의 결과를 확인한 뒤에 다시 실행한다.
 
 ## 병렬 실행과 공유 Worker
 
@@ -198,7 +247,7 @@ IPv4 루프백, IPv6 루프백, 자체 주소에서 OS 오류 코드 없는 연�
 ## 문제 해결
 
 - Claude Code의 G 모드: Claude Code가 Gateway에 `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1`을 넘기면 Gateway는 stderr에 경고 한 줄을 쓰고 진행한다(그 밖에도 진행하며, `0`일 때만 일치로 보고한다). 설정 `env` 값이 셸 값을 대체하고, 프로젝트 `.claude/settings.local.json` 값은 이 변수에 대해 Gateway에 전달되지 않는다. `{"env": {"CLAUDE_CODE_EXPERIMENTAL_CODE_MODE": "0"}}`을 담은 파일로 `--settings <file>`을 주어 세션을 시작한다. 자세한 내용은 [gateway §1](docs/specs/gateway.md#1-execution-modes)을 본다.
-- Codex의 code mode(codex-cli 0.180.0에서 확인): Codex는 기본으로 자신의 code mode를 켠다. 그러면 모델은 `run_code`를 직접 부르지 않고 Codex의 `exec` 안에서 부른다. 이렇게도 동작하고 `run_code`에 넘긴 코드는 여전히 이 도구의 Worker에서만 돌지만, 그 바깥 코드는 이 도구의 격리 밖에 있는 Codex의 프로세스에서 돈다. 공개한 측정 결과는 이 형태를 다루지 않는다. `doctor --host codex`는 Codex 설정을 읽지 않으므로 `nested_code_mode`를 `UNVERIFIED`로 보고한다.
+- Codex의 code mode(local-codemode v0.6.4까지, codex-cli 0.180.0에서 확인): Codex는 기본으로 자신의 code mode를 켠다. 그러면 모델은 `run_code`를 직접 부르지 않고 Codex의 `exec` 안에서 부른다. 이렇게도 동작하고 `run_code`에 넘긴 코드는 여전히 이 도구의 Worker에서만 돌지만, 그 바깥 코드는 이 도구의 격리 밖에 있는 Codex의 프로세스에서 돈다. 공개한 측정 결과는 이 형태를 다루지 않는다. `doctor --host codex`는 Codex 설정을 읽지 않으므로 `nested_code_mode`를 `UNVERIFIED`로 보고한다. v0.7.0부터는 플러그인이 `run_code`를 `exec` 안에 두지 않고, 모델이 직접 부른다.
 
   `run_code`를 직접 부르게 하려면 Codex에 로그인한 상태에서:
 

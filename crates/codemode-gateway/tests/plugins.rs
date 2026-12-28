@@ -56,7 +56,9 @@ fn manifest_and_layout() {
     // plugin.
     assert!(!plugin().join("plugin.json").exists());
     let codex = read(&plugin().join(".codex-plugin/plugin.json"));
-    // Nothing else: a `hooks` key would keep Codex from reading the default `hooks/hooks.json`.
+    // Nothing else. The `hooks` key names a file without `modules`, a key only Claude Code knows: Codex refuses a hooks
+    // file with a key it does not know.
+    assert_eq!(codex["hooks"], "./hooks/codex.json");
     let mut keys: Vec<&str> = codex
         .as_object()
         .unwrap()
@@ -64,7 +66,10 @@ fn manifest_and_layout() {
         .map(String::as_str)
         .collect();
     keys.sort_unstable();
-    assert_eq!(keys, ["description", "mcpServers", "name", "version"]);
+    assert_eq!(
+        keys,
+        ["description", "hooks", "mcpServers", "name", "version"]
+    );
     for key in ["name", "version", "description"] {
         assert_eq!(codex[key], manifest[key], "{key}");
     }
@@ -87,8 +92,10 @@ fn manifest_and_layout() {
             ".claude-plugin/plugin.json",
             ".codex-plugin/plugin.json",
             ".mcp.json",
+            "hooks/codex.json",
             "hooks/hooks.json",
             "hooks/ensure.ps1",
+            "hooks/register.ts",
             "release.json"
         ]
         .contains(&n.as_str())),
@@ -122,12 +129,12 @@ fn the_one_mcp_entry() {
     assert_eq!(text.matches("${").count(), 1, "only the command");
     // Codex expands nothing: a `${` in a file it reads is a relative path below the session directory, which a
     // repository can fill. Its entry is the same but for the bare command and the key that keeps Codex from deferring
-    // the tool (short-tool-text S2).
+    // the tool (short-tool-text S2) and from offering it inside a script.
     let codex = fs::read_to_string(plugin().join(".codex-plugin/plugin.json")).unwrap();
     assert!(!codex.contains("${"), "no variable reference");
     let mut same = mcp["mcpServers"].clone();
     same["codemode"]["command"] = json!("cmd.exe");
-    same["codemode"]["omit_tools_from"] = json!(["deferred"]);
+    same["codemode"]["omit_tools_from"] = json!(["deferred", "code_mode"]);
     let codex_manifest: Value = serde_json::from_str(&codex).unwrap();
     assert_eq!(codex_manifest["mcpServers"], same);
     for key in ["env", "env_vars", "cwd", "startup_timeout_sec"] {
@@ -139,7 +146,11 @@ fn the_one_mcp_entry() {
 
 #[test]
 fn the_one_session_start_hook() {
-    let hooks = read(&plugin().join("hooks/hooks.json"));
+    let mut hooks = read(&plugin().join("hooks/hooks.json"));
+    // Claude Code's file has the module of the script tool as well; the rest is what Codex reads.
+    let modules = hooks.as_object_mut().unwrap().remove("modules");
+    assert_eq!(modules, Some(json!(["./register.ts"])));
+    assert_eq!(hooks, read(&plugin().join("hooks/codex.json")));
     let events = hooks["hooks"].as_object().unwrap();
     assert_eq!(events.keys().collect::<Vec<_>>(), ["SessionStart"]);
     let [group] = events["SessionStart"].as_array().unwrap().as_slice() else {
