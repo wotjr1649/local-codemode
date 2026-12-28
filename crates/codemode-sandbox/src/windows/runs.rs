@@ -1134,37 +1134,39 @@ mod tests {
         NtRuns { user }
     }
 
-    /// Makes the user the owner of the files this process creates, as for a real Host. An elevated process, such as a CI
-    /// runner, gives them to the Administrators group instead.
-    fn own_new_files() {
-        use crate::windows::process::token_info;
-        use std::os::windows::io::FromRawHandle;
-        use windows_sys::Win32::Security::{
-            SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER,
-            TokenOwner, TokenUser,
+    /// Writes a file that belongs to the user, as a real Host's do. An elevated process, such as a CI runner, would give it to
+    /// the Administrators group.
+    fn write_owned(path: &Path, user: &str) {
+        use windows_sys::Win32::Security::Authorization::{
+            ConvertStringSidToSidW, SetNamedSecurityInfoW,
         };
-        use windows_sys::Win32::System::Threading::OpenProcessToken;
-        let mut raw = null_mut();
-        let access = TOKEN_QUERY | TOKEN_ADJUST_DEFAULT;
-        // SAFETY: the current process pseudo handle needs no closing, and the out pointer is a live local.
-        check(unsafe { OpenProcessToken(GetCurrentProcess(), access, &mut raw) }).unwrap();
-        // SAFETY: the call succeeded, so this is the only owner of the handle.
-        let token = unsafe { OwnedHandle::from_raw_handle(raw) };
-        let user = token_info(token.as_raw_handle(), TokenUser).unwrap();
-        let owner = TOKEN_OWNER {
-            // SAFETY: the aligned buffer was filled for TokenUser.
-            Owner: unsafe { (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid },
+        std::fs::write(path, b"x\n").unwrap();
+        // A process that is not elevated owns it already, and may lack the right to set an owner.
+        let file = OwnedHandle::from(std::fs::File::open(path).unwrap());
+        if security(&file).unwrap().0 == user {
+            return;
+        }
+        drop(file);
+        let sid_text: Vec<u16> = user.encode_utf16().chain(Some(0)).collect();
+        let name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut sid = null_mut();
+        // SAFETY: a NUL-terminated string and a live out pointer.
+        check(unsafe { ConvertStringSidToSidW(sid_text.as_ptr(), &mut sid) }).unwrap();
+        // SAFETY: a NUL-terminated path and the SID made above, which is freed once, after its only use.
+        let status = unsafe {
+            let status = SetNamedSecurityInfoW(
+                name.as_ptr(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                sid,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+            );
+            LocalFree(sid);
+            status
         };
-        // SAFETY: the structure has the stated size, and the SID it points to lives in `user` for the whole call.
-        check(unsafe {
-            SetTokenInformation(
-                token.as_raw_handle(),
-                TokenOwner,
-                (&raw const owner).cast(),
-                size_of::<TOKEN_OWNER>() as u32,
-            )
-        })
-        .unwrap();
+        assert_eq!(status, ERROR_SUCCESS);
     }
 
     /// The real handle-based cleanup on a test directory: the three stale shapes are removed with the files the drop sequence
@@ -1173,7 +1175,8 @@ mod tests {
     fn the_real_cleanup_removes_the_three_shapes_and_lists_what_it_cannot() {
         use std::fs;
         use std::os::windows::fs::OpenOptionsExt;
-        own_new_files();
+        let mut fs_ = real_fs();
+        let user = fs_.user.clone();
         let scratch = Scratch::new();
         let runs = scratch.runs();
         let id = |n: u8| format!("{n:032x}");
@@ -1181,7 +1184,7 @@ mod tests {
             let dir = runs.join(id(n));
             fs::create_dir(&dir).unwrap();
             for file in files {
-                fs::write(dir.join(file), b"x\n").unwrap();
+                write_owned(&dir.join(file), &user);
             }
             dir
         };
@@ -1191,7 +1194,6 @@ mod tests {
         let other = make(4, &[DENY, "other.txt"]);
         let empty = make(5, &[]);
         let handle = open_dir_path(&runs).unwrap();
-        let mut fs_ = real_fs();
         let done = clean_in(&mut fs_, &handle).unwrap();
         assert_eq!(done, outcome(&[&id(1), &id(2), &id(3)], &[]));
         assert!(other.join(DENY).exists() && other.join("other.txt").exists());
@@ -1202,7 +1204,7 @@ mod tests {
 
         // A live Host holds its run directory handle; a file held open without delete sharing cannot be opened.
         let held = create_synthetic_dir(&runs, &RunId::parse(&id(6)).unwrap()).unwrap();
-        fs::write(runs.join(id(6)).join(DENY), b"x\n").unwrap();
+        write_owned(&runs.join(id(6)).join(DENY), &user);
         let busy = make(7, &[DIAG]);
         let hold = fs::OpenOptions::new()
             .read(true)
