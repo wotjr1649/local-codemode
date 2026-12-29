@@ -143,6 +143,24 @@ Setup does not write your Codex settings. It prints two lines for `config.toml` 
 
 The plugin adds `run_script` when a session starts. Claude Code's own Code Mode has to be off. If it is on, `run_script` is not added and a status line says so. Turn it off as in [Troubleshooting](#troubleshooting) and start a new session. For the Code tab of Claude Desktop, install the plugin from a terminal first and start one session there, because Windows may redirect files that the desktop app installs. Claude Code may ask again for a call that you allowed earlier in the same turn. A call that you refuse fails in the script. A script that catches the failure goes on, so press Esc again to stop it.
 
+In a terminal session a script of the main conversation that runs longer than about ten seconds answers with a number and goes on alone, so a finished script beside it does not have to wait. Claude takes its result later with `wait` or ends it with `stop`, both inputs of `run_script`.
+
+- The status line shows how many scripts go on alone. When one ends while Claude is idle, the plugin asks for a new turn with a line that has its number.
+- Its calls are made only while a turn of the main conversation runs. Between turns they are held.
+- Esc during a turn stops all scripts of the main conversation, also those of earlier turns. Between turns, ask Claude to stop a script or close the session.
+- A rule or a hook for `run_script` applies to `wait` and `stop` too. The call then has the text of the script it is about, and a rule that asks before each `run_script` asks for each of them. An administrator's hook that runs before the call may see the number alone.
+- Subagents, `claude -p` and the Code tab of Claude Desktop get every answer at the end of the script.
+- After the plugin is loaded again, scripts that still ran are lost, and their numbers say so.
+
+In the main conversation of a terminal session Claude is shown `run_script` in place of the tools that scripts can call: `Bash`, `PowerShell`, `Read`, `Write`, `Edit`, `Glob`, `Grep` and the tools of connected MCP servers. So it works through scripts without being told. The hidden tools stay in the session, and scripts call them under the same rules, hooks and prompts as before.
+
+- Claude is told the names of the hidden MCP tools beside your next prompt, once in a conversation and again after a compaction.
+- In plan mode they are shown, because Claude Code asks before each `run_script` there. They are hidden again when you leave it.
+- Before the first answer the plugin runs one small script. If it does not end well, nothing is hidden. If scripts stop running later, or two in a row are refused before they start, the tools come back for the rest of the conversation, and the answer and the status line say so. Claude Code may show them one request late, or only after its next compaction where another plugin's hook interferes.
+- Each of these changes in a running conversation sends it once more without the prompt cache.
+- All other tools stay shown, among them questions, skills, agents, `WebSearch`, `Workflow` and those for a browser or the desktop ([list of the tools of both apps](docs/specs/host-tools.md)). Subagents, `claude -p` and the Code tab of Claude Desktop keep every tool.
+- To keep the direct tools, deny the script tool in your Claude Code settings: `"permissions": { "deny": ["mcp__local-codemode__run_script"] }`.
+
 ### Limits
 
 One script has 64 KiB of source, 128 calls with six at once, one hour, and 1 MiB of output. Nothing is ever sent twice. After a stop or a lost process, check the calls that were open before you repeat them.

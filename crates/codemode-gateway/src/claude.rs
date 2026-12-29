@@ -1,9 +1,10 @@
 //! `claude`: the scripts of one Claude Code session, asked for and answered in lines of JSON on stdin and stdout. The other
 //! end is the body of the plugin's one tool, which makes each call as the app's own. This process has no tool.
 //!
-//! In: `{run,source,tools:[[name,description]]}` starts a script, `{run,call,value|error}` answers a call, `{run,stop:true}`
-//! ends a script. Out: `{run,call,tool,input}`, `{run,drop}` for a call the script no longer waits for, `{run,note}`, and last
-//! `{run,done:[items],error?,stopped?}`.
+//! In: `{run,source,tools:[[name,description]]}` starts a script, `{run,call,value|error}` answers a call, `{run,look:true}`
+//! asks for its output so far, `{run,stop:true}` ends it. Out: `{run,call,tool,input}`, `{run,drop}` for a call the script no
+//! longer waits for, `{run,note}`, `{run,out:[items]}` after a look or when the script gives way, and last
+//! `{run,done:[items],error?,stopped?}` with the output not sent before.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -22,7 +23,9 @@ use crate::exec::{self, Backlog, Cell, Engine, Item, Outcome, Said, Waiting};
 const MAX_LINE: u64 = 4 * 1024 * 1024;
 /// Scripts at the same time; more than have a place in the Workers would only wait.
 const MAX_RUNS: usize = 256;
-const LOOK: Duration = Duration::from_secs(3600);
+/// The name of the one look at each script.
+const LOOK: &str = "app";
+const LOOK_FOR: Duration = Duration::from_secs(3600);
 /// How long the Workers may take to end by themselves after the app is gone.
 const CLOSE: Duration = Duration::from_secs(15);
 
@@ -36,12 +39,16 @@ struct Line {
     value: Option<Value>,
     error: Option<String>,
     #[serde(default)]
+    look: bool,
+    #[serde(default)]
     stop: bool,
 }
 
-type Cells = Arc<Mutex<HashMap<u64, Cell>>>;
+/// A script and the word to end it.
+type Held = (Cell, Arc<Notify>);
+type Cells = Arc<Mutex<HashMap<u64, Held>>>;
 
-fn lock(cells: &Cells) -> MutexGuard<'_, HashMap<u64, Cell>> {
+fn lock(cells: &Cells) -> MutexGuard<'_, HashMap<u64, Held>> {
     cells.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -90,7 +97,11 @@ pub async fn serve(
                 let (call, text) = &line.item;
                 // A call whose script ended while the line waited is not made any more.
                 let run = call["run"].as_u64().unwrap_or_default();
-                if !call["call"].is_null() && lock(&cells).get(&run).is_none_or(Cell::is_over) {
+                if !call["call"].is_null()
+                    && lock(&cells)
+                        .get(&run)
+                        .is_none_or(|(cell, _)| cell.is_over())
+                {
                     continue;
                 }
                 let written = output.write_all(text.as_bytes()).await;
@@ -135,25 +146,31 @@ pub async fn serve(
                 Err("Busy: too many scripts run at the same time. Nothing was started.".into())
             };
             match started {
-                Err(why) => say.send(json!({"run": run, "done": [], "error": why})),
+                // The plugin tells a script that did not start from one that failed.
+                Err(why) => {
+                    say.send(json!({"run": run, "done": [], "error": why, "begun": false}));
+                }
                 Ok(cell) => {
-                    all.insert(run, cell.clone());
+                    let stop = Arc::new(Notify::new());
+                    all.insert(run, (cell.clone(), stop.clone()));
                     drop(all);
                     let (say, cells) = (say.clone(), cells.clone());
                     runs.spawn(async move {
-                        say.send(follow(run, &cell).await);
+                        follow(run, &cell, &stop, &say).await;
                         lock(&cells).remove(&run);
                     });
                 }
             }
-        } else if let Some(cell) = held(run) {
+        } else if let Some((cell, stop)) = held(run) {
             if let Some(call) = line.call {
                 let value = line.value.unwrap_or_default();
                 cell.answer(call, line.error.map_or_else(|| Ok(value.to_string()), Err));
             }
+            if line.look {
+                cell.yield_now(LOOK.into());
+            }
             if line.stop {
-                // Its end comes to the look that follows it.
-                runs.spawn(async move { drop(cell.terminate().await) });
+                stop.notify_one();
             }
         }
     }
@@ -179,28 +196,38 @@ fn voice(run: u64, names: Vec<String>, say: Out) -> exec::Say {
     })
 }
 
-/// Collects the output of a script until its end, counted as unread until then. The app sees it once, so giving way changes nothing here.
-async fn follow(run: u64, cell: &Cell) -> Value {
-    let (mut all, mut held) = (Vec::new(), Vec::new());
-    let none = Vec::new();
+/// Sends the output of a script each time it is handed out, and its end. A stop takes the place of the look, so the output
+/// that is left comes with the end.
+async fn follow(run: u64, cell: &Cell, stop: &Notify, say: &Out) {
     loop {
-        let shown = cell.look("app".into(), LOOK).await;
+        let shown = tokio::select! {
+            shown = cell.look(LOOK.into(), LOOK_FOR) => shown,
+            () = stop.notified() => cell.terminate().await,
+        };
+        let none = Vec::new();
         let (items, end) = match &shown.outcome {
             Outcome::Yielded(items) => (items, None),
             Outcome::Terminated(items) => (items, Some(json!({"stopped": true}))),
             Outcome::Completed(items, error) => (items, Some(json!({"error": error}))),
             Outcome::Missing | Outcome::Watched => (&none, Some(json!({"stopped": true}))),
         };
-        all.extend(items.iter().map(|item| match item {
-            Item::Text(text) => json!({"text": text}),
-            Item::Image { url, .. } => json!({"image": url}),
-            Item::Audio(url) => json!({"audio": url}),
-        }));
-        held.push(shown.arrived());
-        if let Some(mut end) = end {
-            end["run"] = run.into();
-            end["done"] = all.into();
-            return end;
+        let items: Vec<Value> = items
+            .iter()
+            .map(|item| match item {
+                Item::Text(text) => json!({"text": text}),
+                Item::Image { url, .. } => json!({"image": url}),
+                Item::Audio(url) => json!({"audio": url}),
+            })
+            .collect();
+        let is_over = end.is_some();
+        let mut line = end.unwrap_or(json!({}));
+        line["run"] = run.into();
+        line[if is_over { "done" } else { "out" }] = items.into();
+        // The line is counted in place of what it was made from.
+        drop(shown.arrived());
+        say.send(line);
+        if is_over {
+            return;
         }
     }
 }
@@ -281,19 +308,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_script_that_does_not_start_says_so() {
+        let (engine, _peers) = engine();
+        let (mut app, served) = app(engine);
+        app.say(json!({"run": 1, "source": " ".repeat(1 << 16), "tools": []}))
+            .await;
+        let end = app.hear().await;
+        assert_eq!((&end["begun"], &end["done"]), (&json!(false), &json!([])));
+        assert!(end["error"].as_str().unwrap().contains("too long"), "{end}");
+        drop(app);
+        served.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn a_stopped_script_drops_its_calls_and_a_lost_app_ends_the_rest() {
         let (engine, mut peers) = engine();
         let (mut app, served) = app(engine);
         app.say(start(1)).await;
         let mut core = peers.recv().await.unwrap();
         core.open().await;
-        core.call(0, 0, json!({"t": 1})).await;
+        core.call(0, 0, json!({"t": 1, "o": [{"t": "so far"}]}))
+            .await;
         assert_eq!(app.hear().await["input"], Value::Null);
         app.say(json!({"run": 1, "stop": true})).await;
         assert_eq!(app.hear().await, json!({"run": 1, "drop": 1}));
         assert_eq!(
             app.hear().await,
-            json!({"run": 1, "done": [], "stopped": true})
+            json!({"run": 1, "done": [{"text": "so far"}], "stopped": true})
         );
         assert_eq!(core.read().await["type"], "cancel");
         app.say(start(2)).await;
@@ -303,6 +344,32 @@ mod tests {
         drop(app);
         assert_eq!(core.read().await["type"], "stop");
         drop(core);
+        served.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_look_gives_the_output_so_far_and_the_end_only_the_rest() {
+        let (engine, mut peers) = engine();
+        let (mut app, served) = app(engine);
+        app.say(start(3)).await;
+        let mut core = peers.recv().await.unwrap();
+        core.open().await;
+        // Nothing yet: it is answered all the same.
+        app.say(json!({"run": 3, "look": true})).await;
+        assert_eq!(app.hear().await, json!({"run": 3, "out": []}));
+        core.call(0, 0, json!({"t": 1, "o": [{"t": "one"}]})).await;
+        assert_eq!(app.hear().await["call"], 1);
+        app.say(json!({"run": 3, "look": true})).await;
+        let out = json!({"run": 3, "out": [{"text": "one"}]});
+        assert_eq!(app.hear().await, out);
+        core.call(0, 1, json!({"d": 1, "o": [{"t": "two"}]})).await;
+        // The call that is still open is dropped first.
+        assert_eq!(app.hear().await, json!({"run": 3, "drop": 1}));
+        let end = json!({"run": 3, "done": [{"text": "two"}], "error": null});
+        assert_eq!(app.hear().await, end);
+        // A look at a script that has ended changes nothing.
+        app.say(json!({"run": 3, "look": true})).await;
+        drop(app);
         served.await.unwrap();
     }
 

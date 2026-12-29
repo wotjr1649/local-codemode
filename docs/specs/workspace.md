@@ -19,7 +19,7 @@ local-codemode/
     codemode-worker/
     codemode-cli/
     codemode-gateway/  # second Cargo workspace (members . and synth), own Cargo.lock, excluded from the root workspace
-  plugins/local-codemode/  # the one Host plugin: .claude-plugin/plugin.json and .mcp.json (Claude Code), .codex-plugin/plugin.json (Codex), hooks/{hooks.json,register.ts,ensure.ps1} (Claude Code), hooks/{codex.json,ensure.ps1} (Codex); release.json pins the three executables of the release
+  plugins/local-codemode/  # the one Host plugin: .claude-plugin/plugin.json and .mcp.json (Claude Code), .codex-plugin/plugin.json (Codex), hooks/{hooks.json,register.ts,ensure.ps1} and types/state.d.ts (Claude Code), hooks/{codex.json,ensure.ps1} (Codex); release.json pins the three executables of the release
   scripts/  # ensure.tests.ps1 (the plugin hook's tests, Windows PowerShell 5.1 and pwsh 7), residue-snapshot.tests.ps1 (the snapshot comparison's tests), script-tool.test.ts (the tests of the plugin's script tool), privacy-check.ps1
   docs/
     changes/<id>/  # contract.md or the existing intent/spec/plan format
