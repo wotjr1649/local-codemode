@@ -96,7 +96,8 @@ fn manifest_and_layout() {
             "hooks/hooks.json",
             "hooks/ensure.ps1",
             "hooks/register.ts",
-            "release.json"
+            "release.json",
+            "types/state.d.ts"
         ]
         .contains(&n.as_str())),
         "{names:?}"
