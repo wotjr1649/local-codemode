@@ -40,8 +40,8 @@ Rule: a script can call every tool of the session but `REPL`, `Workflow` and the
 | `ToolSearch`, the tools for a browser and the desktop | not tried | The model must load the definitions of such tools itself |
 | `ExitPlanMode`, `EnterWorktree`, `ExitWorktree`, `EndConversation` | not tried | They change the conversation or where it works |
 | `WebSearch`, `WebFetch` | not tried | They need a real network, which no check has used |
-| `CronCreate`, `CronDelete`, `CronList`, `ScheduleWakeup`, `RemoteTrigger`, `Monitor`, `TaskStop`, `McpTaskCheck` | not tried | They act on work that goes on after the script |
-| `ListAgents`, `SendMessage`, `SendToProject`, `SendToProjectContext`, `PushNotification` | not tried | They speak to other agents, sessions or the person |
+| `CronCreate`, `CronDelete`, `CronList`, `ScheduleWakeup`, `RemoteTrigger`, `Monitor`, `TaskStop`, `McpTaskCheck` | not tried | They set up, look up or end work that goes on beside the turn |
+| `ListAgents`, `SendMessage`, `SendToProject`, `SendToProjectContext`, `PushNotification` | not tried | They look up or reach other agents, sessions or the person |
 | `ReportFindings`, `SavePlugin`, any tool not named here, tools of other plugins | not tried | Not known to do the same |
 
 A tool of the app itself moves to the first list only after it was seen to do the same from a script in the original app.
@@ -50,7 +50,7 @@ Nothing is hidden in subagents, `claude -p`, the Code tab of Claude Desktop, pla
 
 ## Codex CLI
 
-Rule: Codex decides. With the [Codex server](gateway.md#codex-server) every model has the tool mode `code_mode_only`. In it Codex offers a tool either inside `exec` or to the model, not both, and inside `exec` unless Codex marks the tool for the model alone. The two lists below are about this case.
+Rule: Codex decides. With the [Codex server](gateway.md#codex-server) every model has the tool mode `code_mode_only`. In it Codex offers a tool either inside `exec` or to the model, not both (`tool_search` below can be an exception), and inside `exec` unless Codex marks the tool for the model alone. The two lists below are about this case.
 
 Without the server, a `codex` that is set up as `codex setup` says has no script tool: no `exec` and no `wait`. Commands, patches, images, MCP servers and the rest are then calls of the model, `run_code` among them (seen).
 
@@ -77,7 +77,7 @@ In a script a dot in a name is two underscores: `tools.clock__curr_time`.
 | `clock.sleep` | seen | It pauses the turn. A script waits with `setTimeout` |
 | `new_context`, the groups `history` and `notes`, the `web_search` that the API runs | by source, where the session has them | They change or read the conversation, or run outside the app |
 
-`tool_search` is in neither list by default: a script finds tools in `ALL_TOOLS`. It stays with the model where Codex holds back its tools for messages to the person until they are searched for (by source). Two settings of Codex move tools: `omit_tools_from` of an MCP server, and `direct_only_tool_namespaces` of `features.code_mode`.
+`tool_search` is in neither list by default: a script finds tools in `ALL_TOOLS`. It stays with the model where Codex holds back its tools for messages to the person until they are searched for, and the feature `code_mode_tool_search` puts it inside `exec`. With both it is in both (by source). Two settings of Codex move tools: `omit_tools_from` of an MCP server, and `direct_only_tool_namespaces` of `features.code_mode`.
 
 ## Codex desktop
 
