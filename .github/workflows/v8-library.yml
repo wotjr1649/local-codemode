@@ -2,7 +2,8 @@
 # is off, as rusty_v8 has it by default: with it each isolate commits tables of its own, also while its script waits.
 # It is built twice, to compare: `plain` leaves V8 as it is, `small` makes four lookup caches of each isolate smaller.
 # Trial only: no crate, release or test of this repository uses the result.
-# A pull request that changes this file builds it without an attestation. A dispatch on main builds it again and attests it.
+# A dispatch on main builds and attests it, which takes over an hour. A pull request that changes this file stops before the
+# build: it fetches and checks the sources and tools, applies the patch and installs the toolchain.
 name: v8-library
 
 on:
@@ -20,6 +21,7 @@ concurrency:
 
 jobs:
   build:
+    name: ${{ github.event_name == 'workflow_dispatch' && 'build' || 'prepare' }} (${{ matrix.variant }})
     strategy:
       fail-fast: false
       matrix:
@@ -184,6 +186,7 @@ jobs:
           if ((Get-PSDrive (Get-Location).Drive.Name).Free -lt 20GB) { throw 'too little space for a build of hours' }
 
       - name: Build
+        if: github.event_name == 'workflow_dispatch'
         env:
           # The checked files, even when the runner has others on its path.
           GN: ${{ github.workspace }}/target/x86_64-pc-windows-msvc/release/ninja_gn_binaries/gn/gn.exe
@@ -195,6 +198,7 @@ jobs:
 
       # The build takes hours, so what it made is kept even when the check after it fails.
       - name: Collect the library and the evidence
+        if: github.event_name == 'workflow_dispatch'
         run: |
           $out = "target/$env:TARGET/release/gn_out"
           $gn = "target/$env:TARGET/release/ninja_gn_binaries/gn/gn.exe"
@@ -219,6 +223,7 @@ jobs:
           exit 0
 
       - name: Upload the library
+        if: github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: v8-library-${{ matrix.variant }}
@@ -226,6 +231,7 @@ jobs:
           if-no-files-found: error
 
       - name: Check the configuration
+        if: github.event_name == 'workflow_dispatch'
         run: |
           if (@(Select-String -LiteralPath dist/build.txt -Pattern '^gn .* ended with 0$').Count -ne 3) { throw 'gn failed' }
           $values = Get-Content -LiteralPath dist/gn-args.txt
