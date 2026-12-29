@@ -1,0 +1,275 @@
+# Builds the static V8 library of rusty_v8 from its pinned sources, with V8's shadow stack support. Pointer compression
+# is off, as rusty_v8 has it by default: with it each isolate commits tables of its own, also while its script waits.
+# It is built twice, to compare: `plain` leaves V8 as it is, `small` makes four lookup caches of each isolate smaller.
+# Trial only: no crate, release or test of this repository uses the result.
+# A pull request that changes this file builds it without an attestation. A dispatch on main builds it again and attests it.
+name: v8-library
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/v8-library.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: v8-library-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [plain, small]
+    # The runner that rusty_v8's own checks use for Windows.
+    runs-on: windows-2022
+    # rusty_v8 allows the same for a build without a cache on this runner size.
+    timeout-minutes: 350
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      TARGET: x86_64-pc-windows-msvc
+      # rusty_v8 158.1.0. Git checks the submodules by the commits this one names.
+      RUSTY_V8_COMMIT: f7258fb721d8c52a96ea366a94f67c17c846fbfe
+      # rusty_v8 leaves this submodule out. The archive is checked against the commit's own tree.
+      TOOLS_WIN_COMMIT: d72db9e3040567a7589e00c0ad7ddf25c3b070bc
+      TOOLS_WIN_TREE: d8511d2b0e0752c0beeecd4a276a3bcaa9708584
+      V8_FROM_SOURCE: '1'
+      GN_ARGS: v8_enable_cet_shadow_stack=true
+      PYTHON: python
+      # The Visual Studio of the runner, as rusty_v8's build script sets it for itself.
+      DEPOT_TOOLS_WIN_TOOLCHAIN: '0'
+      CARGO_TERM_COLOR: never
+    steps:
+      - name: Configure Git
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.symlinks true
+          git config --global core.longpaths true
+
+      - name: Check out rusty_v8
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: denoland/rusty_v8
+          ref: ${{ env.RUSTY_V8_COMMIT }}
+          persist-credentials: false
+
+      - name: Fetch the submodules
+        shell: bash
+        run: ./tools/clone_submodules.sh
+
+      - name: Fetch tools/win
+        shell: bash
+        run: |
+          archive=$(mktemp) files=$(mktemp -d) index=$(mktemp -d)
+          curl -fsSL --proto =https --retry 5 --retry-delay 10 --retry-all-errors -o "$archive" \
+            "https://chromium.googlesource.com/chromium/src/tools/win/+archive/$TOOLS_WIN_COMMIT.tar.gz"
+          tar -xzf "$archive" -C "$files"
+          git init -q "$index"
+          files_git() { git -C "$files" --git-dir="$index/.git" --work-tree=. "$@"; }
+          files_git add -A -f .
+          # Windows keeps no executable bit, which is part of the tree.
+          tar -tvzf "$archive" | awk '$1 ~ /^-..x/ { print $NF }' | files_git update-index --chmod=+x --stdin
+          tree=$(files_git write-tree)
+          if [ "$tree" != "$TOOLS_WIN_TREE" ]; then echo "tools/win has the tree $tree" >&2; exit 1; fi
+          mkdir -p tools/win
+          cp -r "$files/." tools/win/
+
+      # rusty_v8's scripts fetch these by name alone and skip what is already in place. The hashes are those of V8's DEPS at the
+      # pinned commit, except: libclang, which DEPS leaves out, has the hash of the file read on 2026-12-29, and gn and ninja are
+      # the instances that CIPD gave on that day for the versions in DEPS. An instance ID is the SHA-256 of its file.
+      - name: Fetch the build tools
+        shell: python
+        run: |
+          import base64, hashlib, json, os, pathlib, subprocess, tarfile, urllib.parse, urllib.request, zipfile
+          bucket = 'https://storage.googleapis.com/chromium-browser-clang/'
+          cipd = 'https://chrome-infra-packages.appspot.com/_ah/api/repo/v1/instance?'
+          llvm = 'llvmorg-24-init-14453-ge063be79'
+          rust = f'8a9dd7abdf013ec10cfeaaa3685feba18ef1c90c-1-{llvm}.tar.xz'
+          out = f'target/{os.environ["TARGET"]}/release'
+          # URL, SHA-256, folder, the mark that rusty_v8's scripts look for
+          tools = [
+              (f'{bucket}Win/clang-{llvm}-1.tar.xz', '08abce6e1d01c2fff9b25a09e36d9976296f27842196f96411b8220364481818',
+               f'{out}/clang', None),  # it brings its mark
+              (f'{bucket}Win/libclang-{llvm}-1.tar.xz', 'df8164abdf78f26c09bc1c5f0a6384255f6c94f2f402c1da4b57b3e01f44901c',
+               f'{out}/clang', (f'{out}/clang/libclang_revision', f'{llvm}-1')),
+              (f'{bucket}Win/rust-toolchain-{rust}', '8d501e922bc40c4e3bb255e8e31783c027054bff27b17970150c399c80eaf647',
+               'third_party/rust-toolchain', ('third_party/rust-toolchain/.rusty_v8_version', None)),
+              (f'{bucket}Win/rust-libclang-{rust}', 'b0716ed45f80b964b058414a80eb417272cb2e1df684c86efa31edf6ede31211',
+               'third_party/llvm-libclang', ('third_party/llvm-libclang/.rusty_v8_version', None)),
+              ('gn/gn/windows-amd64', '819f01138f8c4530b71f9316c7d16dd9e1f8cc5d72aa08a6e19980f05c857879',
+               f'{out}/ninja_gn_binaries/gn', None),
+              ('infra/3pp/tools/ninja/windows-amd64', '0cf1cb1b9d2b8d2d14a9fd38b984f17dd853115db682880b21ceee45e91deb50',
+               f'{out}/ninja_gn_binaries/ninja', None),
+          ]
+          archive = pathlib.Path(os.environ['RUNNER_TEMP'], 'tool')
+          for name, sha256, folder, mark in tools:
+              url = name
+              if not name.startswith('https:'):
+                  # The ID is the hash and a byte for its kind. The answer holds a signed URL, which stays out of the log.
+                  instance = base64.urlsafe_b64encode(bytes.fromhex(sha256) + b'\x02').decode()
+                  query = urllib.parse.urlencode({'package_name': name, 'instance_id': instance})
+                  url = json.load(urllib.request.urlopen(cipd + query, timeout=60))['fetch_url']
+              curl = ['curl', '-fsSL', '--proto', '=https', '--retry', '5', '--retry-all-errors', '-o', archive, url]
+              if subprocess.run(curl).returncode:
+                  raise SystemExit(f'{name} was not fetched')
+              with open(archive, 'rb') as f:
+                  found = hashlib.file_digest(f, 'sha256').hexdigest()
+              if found != sha256:
+                  raise SystemExit(f'{name} has the SHA-256 {found}')
+              if name.endswith('.tar.xz'):
+                  with tarfile.open(archive) as t:
+                      t.extractall(folder, filter='fully_trusted')
+              else:
+                  zipfile.ZipFile(archive).extractall(folder)
+              if mark:
+                  path = pathlib.Path(mark[0])
+                  path.parent.mkdir(parents=True, exist_ok=True)
+                  path.write_text(mark[1] or name)
+              print(found, name, flush=True)
+
+      - name: Check the sources
+        run: |
+          $head = git rev-parse HEAD
+          if ($LASTEXITCODE -or $head -cne $env:RUSTY_V8_COMMIT) { throw "rusty_v8 is at $head" }
+          $modules = @(git submodule status --recursive)
+          if ($LASTEXITCODE) { throw 'submodule status failed' }
+          # A space marks a module at the commit that rusty_v8 names. Only tools/win is no checkout.
+          $wrong = @($modules | Where-Object { $_ -notmatch '^ ' -and $_ -cne "-$env:TOOLS_WIN_COMMIT tools/win" })
+          if ($wrong.Count) { throw "submodules differ: $($wrong -join '; ')" }
+          New-Item -ItemType Directory dist | Out-Null
+          Set-Content -LiteralPath dist/submodules.txt -Value $modules
+
+      # An isolate allocates these caches in full when it is made. All other code takes the sizes by these names, and the build
+      # generates the builtins that look them up. The patch is part of the evidence, empty for `plain`.
+      - name: Set the sizes of the caches
+        shell: python
+        env:
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          import os, pathlib, subprocess
+          sizes = [
+              ('src/ic/stub-cache.h', 'kPrimaryTableBits', 12, 8),
+              ('src/ic/stub-cache.h', 'kSecondaryTableBits', 10, 6),
+              ('src/execution/frames-inl.h', 'kInnerPointerToCodeCacheSize', 1024, 128),
+              ('src/wasm/wasm-code-manager.h', 'kWasmCodeLookupCacheSize', 1024, 128),
+          ]
+          for name, constant, old, new in sizes if os.environ['VARIANT'] == 'small' else []:
+              path = pathlib.Path('v8', name)
+              line = f'  static const int {constant} = {old};\n'.encode()
+              text = path.read_bytes()
+              if text.count(line) != 1:
+                  raise SystemExit(f'{name} does not have {constant} = {old} once')
+              path.write_bytes(text.replace(line, line.replace(str(old).encode(), str(new).encode())))
+          patch = subprocess.run(['git', '-C', 'v8', 'diff', '--no-ext-diff', '--unified=0'], check=True, capture_output=True).stdout
+          added = [l for l in patch.splitlines() if l.startswith(b'+') and not l.startswith(b'+++')]
+          if len(added) != (len(sizes) if os.environ['VARIANT'] == 'small' else 0):
+              raise SystemExit(f'the patch adds {len(added)} lines')
+          pathlib.Path('dist/v8.patch').write_bytes(patch)
+          print(patch.decode())
+
+      - name: Install the pinned toolchain
+        run: |
+          rustup toolchain install --no-self-update
+          if ($LASTEXITCODE) { throw 'toolchain install failed' }
+
+      - name: Check the machine
+        run: |
+          python --version
+          Get-PSDrive -PSProvider FileSystem | Format-Table Name, Used, Free
+          if ((Get-PSDrive (Get-Location).Drive.Name).Free -lt 20GB) { throw 'too little space for a build of hours' }
+
+      - name: Build
+        env:
+          # The checked files, even when the runner has others on its path.
+          GN: ${{ github.workspace }}/target/x86_64-pc-windows-msvc/release/ninja_gn_binaries/gn/gn.exe
+          NINJA: ${{ github.workspace }}/target/x86_64-pc-windows-msvc/release/ninja_gn_binaries/ninja/ninja.exe
+          LIBCLANG_PATH: ${{ github.workspace }}/target/x86_64-pc-windows-msvc/release/clang/bin
+        run: |
+          cargo build -vv --release --locked --target $env:TARGET
+          if ($LASTEXITCODE) { throw 'build failed' }
+
+      # The build takes hours, so what it made is kept even when the check after it fails.
+      - name: Collect the library and the evidence
+        run: |
+          $out = "target/$env:TARGET/release/gn_out"
+          $gn = "target/$env:TARGET/release/ninja_gn_binaries/gn/gn.exe"
+          Copy-Item -LiteralPath "$out/obj/rusty_v8.lib", "$out/src_binding.rs", "$out/args.gn" -Destination dist
+          & $gn args $out --list --short --script-executable=python | Set-Content -LiteralPath dist/gn-args.txt
+          $ends = @("gn args ended with $LASTEXITCODE")
+          $defines = foreach ($target in '//:rusty_v8', '//v8:v8_base_without_compiler') {
+            "# $target"
+            & $gn desc $out $target defines --script-executable=python
+            $ends += "gn desc $target ended with $LASTEXITCODE"
+          }
+          Set-Content -LiteralPath dist/gn-defines.txt -Value $defines
+          @('variant ${{ matrix.variant }}', "run $env:GITHUB_RUN_ID attempt $env:GITHUB_RUN_ATTEMPT commit $env:GITHUB_SHA", "image $env:ImageOS $env:ImageVersion",
+            "rusty_v8 $env:RUSTY_V8_COMMIT Cargo.lock $((Get-FileHash -Algorithm SHA256 -LiteralPath Cargo.lock).Hash.ToLowerInvariant())",
+            "$(python --version) $((Get-Command python).Source)") + @(rustc -vV) + $ends |
+            Set-Content -LiteralPath dist/build.txt
+          $sums = Get-ChildItem -LiteralPath dist -File | Sort-Object Name |
+            ForEach-Object { "$((Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash.ToLowerInvariant()) *$($_.Name)" }
+          [IO.File]::WriteAllText("$PWD/dist/SHA256SUMS", ($sums -join "`n") + "`n")
+          Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value (@('```text') + $sums + @('```'))
+          # The check below judges how gn ended.
+          exit 0
+
+      - name: Upload the library
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: v8-library-${{ matrix.variant }}
+          path: dist
+          if-no-files-found: error
+
+      - name: Check the configuration
+        run: |
+          if (@(Select-String -LiteralPath dist/build.txt -Pattern '^gn .* ended with 0$').Count -ne 3) { throw 'gn failed' }
+          $values = Get-Content -LiteralPath dist/gn-args.txt
+          foreach ($line in 'v8_enable_cet_shadow_stack = true', 'v8_enable_pointer_compression = false', 'v8_enable_sandbox = false', 'is_debug = false') {
+            if ($values -cnotcontains $line) { throw "the build did not have $line" }
+          }
+          $targets = @((Get-Content -Raw -LiteralPath dist/gn-defines.txt) -split '(?m)^# ' | Where-Object { $_.Trim() })
+          if ($targets.Count -ne 2) { throw 'the defines of two targets are missing' }
+          foreach ($target in $targets) {
+            $of = ($target -split '\r?\n')[0]
+            if ($target -cnotmatch '(?m)^\s*V8_ENABLE_CET_SHADOW_STACK(=1)?\s*$') { throw "no shadow stack support for $of" }
+            if ($target -cmatch '(?m)^\s*V8_COMPRESS_POINTERS') { throw "pointer compression for $of" }
+          }
+
+  # No checkout and no build here: only the files that the build job made.
+  attest:
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [plain, small]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download the library
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: v8-library-${{ matrix.variant }}
+          path: dist
+
+      - name: Check the bytes
+        run: |
+          cd dist
+          files=$(printf '%s\n' args.gn build.txt gn-args.txt gn-defines.txt rusty_v8.lib src_binding.rs submodules.txt v8.patch)
+          test "$(LC_ALL=C ls -A)" = "$(printf 'SHA256SUMS\n%s' "$files")"
+          test "$(cut -d'*' -f2 SHA256SUMS | LC_ALL=C sort)" = "$files"
+          sha256sum --strict -c SHA256SUMS
+
+      - name: Attest the library and its binding
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: dist/SHA256SUMS
